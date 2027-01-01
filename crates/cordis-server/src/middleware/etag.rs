@@ -114,8 +114,7 @@ mod native {
         return;
       }
       #[cfg(feature = "compression")]
-      let will_compress = req.method() != "HEAD"
-        && comp.enabled
+      let will_compress = comp.enabled
         && req
           .headers()
           .get_ntex_joined(&ntex::http::header::ACCEPT_ENCODING)

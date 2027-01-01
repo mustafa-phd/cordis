@@ -2391,3 +2391,62 @@ async fn etag_middleware_compression_ordering_consistent_304_vary_and_if_match_4
 
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn etag_middleware_head_get_parity_with_compression_and_if_match() {
+  use cordis_server::CompressionConfig;
+  use cordis_server::etag::{self, EtagConfig};
+
+  let payload = "compressible-head-get-etag-parity-".repeat(20);
+  let strong_tag = etag::compute_etag(payload.as_bytes(), false);
+  let weak_tag = etag::compute_etag(payload.as_bytes(), true);
+
+  let comp = CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() };
+  let (ctx, srv) = in_mem(ServerConfig { compression: comp, ..ServerConfig::default() });
+  let _etag = etag::register(&ctx, EtagConfig::new().with_weak(false)).unwrap();
+  let body = payload.clone();
+  srv
+    .handle(&ctx, "GET", "/doc", move || {
+      let body = body.clone();
+      async move { body }
+    })
+    .unwrap();
+
+  // With Accept-Encoding: gzip, HEAD and GET must emit the exact same weak ETag
+  let get_gz = srv.inject(Request::get("/doc").with_header("accept-encoding", "gzip")).await;
+  let head_gz = srv.inject(Request::head("/doc").with_header("accept-encoding", "gzip")).await;
+  assert_eq!(get_gz.status, 200);
+  assert_eq!(head_gz.status, 200);
+  assert_eq!(get_gz.headers.get("etag"), Some(weak_tag.as_str()));
+  assert_eq!(head_gz.headers.get("etag"), get_gz.headers.get("etag"));
+  assert!(head_gz.bytes().await.unwrap().is_empty());
+
+  // Conditional HEAD with Accept-Encoding: gzip matches GET behavior (304 + Vary on If-None-Match, 412 on strong If-Match)
+  let head_304 = srv.inject(Request::head("/doc").with_header("accept-encoding", "gzip").with_header("if-none-match", &weak_tag)).await;
+  assert_eq!(head_304.status, 304);
+  assert_eq!(head_304.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(head_304.headers.get_joined("vary").is_some_and(|v| v.contains("Accept-Encoding")));
+
+  let head_412 = srv.inject(Request::head("/doc").with_header("accept-encoding", "gzip").with_header("if-match", &strong_tag)).await;
+  assert_eq!(head_412.status, 412);
+  assert_eq!(head_412.headers.get("etag"), Some(weak_tag.as_str()));
+
+  // Without Accept-Encoding, HEAD and GET both emit the strong ETag and succeed on If-Match
+  let get_plain = srv.inject(Request::get("/doc")).await;
+  let head_plain = srv.inject(Request::head("/doc")).await;
+  assert_eq!(get_plain.status, 200);
+  assert_eq!(head_plain.status, 200);
+  assert_eq!(get_plain.headers.get("etag"), Some(strong_tag.as_str()));
+  assert_eq!(head_plain.headers.get("etag"), get_plain.headers.get("etag"));
+
+  let head_if_match = srv.inject(Request::head("/doc").with_header("if-match", &strong_tag)).await;
+  assert_eq!(head_if_match.status, 200);
+  assert_eq!(head_if_match.headers.get("etag"), Some(strong_tag.as_str()));
+
+  let get_if_match = srv.inject(Request::get("/doc").with_header("if-match", head_plain.headers.get("etag").unwrap())).await;
+  assert_eq!(get_if_match.status, 200);
+  assert_eq!(get_if_match.headers.get("etag"), Some(strong_tag.as_str()));
+
+  ctx.fiber().dispose().await.unwrap();
+}
