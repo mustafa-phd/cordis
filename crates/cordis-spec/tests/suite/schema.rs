@@ -5356,3 +5356,92 @@ fn validation_fallback_combinator() {
   let defs_fb = SchemaType::ref_def("n").with_def("n", s_int()).fallback(9_i64);
   assert_eq!(defs_fb.resolve(&cfg_val!("bad")).unwrap(), cfg_val!(9));
 }
+
+#[test]
+fn all_of_conjunction_soundness_revalidates_transformed_variants() {
+  let parse_int = SchemaType::string().try_transform(|v, _| match v {
+    ConfigValue::String(s) => s.trim().parse::<i64>().ok().map(ConfigValue::Int),
+    _ => None,
+  });
+
+  // 1a. Counterexample 1 (resolve): strict object with `.trim()` field rejects unknown field injected by later default.
+  let strict_trim_default =
+    SchemaType::all_of([SchemaType::object().required_field("a", s_str().trim()).build(), SchemaType::object().field_with_default("b", s_int(), cfg_val!(42)).lenient().build()]);
+  let in_trim = cfg_val!({ "a" => "  hi  " });
+  assert_eq!(strict_trim_default.resolve(&in_trim).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&strict_trim_default, std::slice::from_ref(&in_trim));
+
+  // 1b. Counterexample 1 (validate & resolve): strict object with `.trim()` field rejects unknown field injected by later transform/fallback.
+  let inject_b = SchemaType::object().lenient().build().transform(|v| {
+    let mut obj = v.as_object_ref().unwrap().clone();
+    obj.insert("b".to_owned(), cfg_val!(42));
+    ConfigValue::Object(obj)
+  });
+  let strict_trim_inject = SchemaType::all_of([SchemaType::object().required_field("a", s_str().trim()).build(), inject_b.clone()]);
+  assert_eq!(strict_trim_inject.validate(&in_trim).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_eq!(strict_trim_inject.resolve(&in_trim).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&strict_trim_inject, std::slice::from_ref(&in_trim));
+
+  let strict_trim_fallback = SchemaType::all_of([
+    SchemaType::object().required_field("a", s_str().trim()).build(),
+    SchemaType::object().required_field("b", s_int()).lenient().build().fallback(cfg_val!({ "a" => "hi", "b" => 42 })),
+  ]);
+  assert_eq!(strict_trim_fallback.validate(&in_trim).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_eq!(strict_trim_fallback.resolve(&in_trim).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&strict_trim_fallback, &[in_trim]);
+
+  // 1c. Strict object with custom-transform field also rejects unknown field injected by later variant.
+  let strict_custom_tf = SchemaType::all_of([SchemaType::object().required_field("a", parse_int.clone()).build(), inject_b]);
+  let in_num_obj = cfg_val!({ "a" => "42" });
+  assert_eq!(strict_custom_tf.validate(&in_num_obj).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_eq!(strict_custom_tf.resolve(&in_num_obj).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&strict_custom_tf, &[in_num_obj]);
+
+  // 2. Counterexample 2 (validate & resolve): `.trim().min_len(5)` rejects 1-char `fallback` output from later variant.
+  let trim_min_then_fallback = SchemaType::all_of([s_str().trim().min_len(5), s_str().starts_with("ok:").fallback("x")]);
+  let in_hello = cfg_val!("  hello  ");
+  assert_eq!(trim_min_then_fallback.validate(&in_hello).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(trim_min_then_fallback.resolve(&in_hello).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(trim_min_then_fallback.resolve(&cfg_val!("  ok:hello  ")).unwrap(), cfg_val!("ok:hello"));
+  assert_compiled_parity(&trim_min_then_fallback, &[in_hello, cfg_val!("  ok:hello  ")]);
+
+  // 3. Counterexample 3 (validate & resolve): deferred variant mutation must not bypass V1's `.starts_with("ok:")` when V1 has FLAG_TRANSFORM.
+  let deferred_vs_v1_transform = SchemaType::all_of([s_str().starts_with("ok:").transform(|v| ConfigValue::String(v.as_str().unwrap().to_uppercase())), s_str().trim().starts_with("ok:")]);
+  let in_ok = cfg_val!("  ok:hello  ");
+  assert_eq!(deferred_vs_v1_transform.validate(&in_ok).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_eq!(deferred_vs_v1_transform.resolve(&in_ok).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&deferred_vs_v1_transform, std::slice::from_ref(&in_ok));
+
+  let deferred_pipe_vs_v1 = SchemaType::all_of([SchemaType::pipe(s_str().starts_with("ok:"), s_str().to_uppercase()), s_str().trim().starts_with("ok:")]);
+  assert_eq!(deferred_pipe_vs_v1.validate(&in_ok).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_eq!(deferred_pipe_vs_v1.resolve(&in_ok).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&deferred_pipe_vs_v1, std::slice::from_ref(&in_ok));
+
+  // 4. Post-transform refine and Pipe target constraints are revalidated after later mutations.
+  let post_refine_violated =
+    SchemaType::all_of([parse_int.clone().refine(|v| v.as_i64().is_some_and(|n| n <= 100), "must be <= 100"), s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 100))]);
+  assert_eq!(post_refine_violated.validate(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::Custom);
+  assert_eq!(post_refine_violated.resolve(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::Custom);
+  assert_compiled_parity(&post_refine_violated, &[cfg_val!("42"), cfg_val!("0")]);
+
+  let pipe_target_violated = SchemaType::all_of([SchemaType::pipe(parse_int.clone(), s_ir(Some(0), Some(100))), s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 200))]);
+  assert_eq!(pipe_target_violated.validate(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_eq!(pipe_target_violated.resolve(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_compiled_parity(&pipe_target_violated, &[cfg_val!("42")]);
+
+  // 5. Legitimate idempotent & non-idempotent AllOf transforms continue to pass.
+  let idempotent_chain = SchemaType::all_of([s_str().trim().min_len(3), s_str().to_lowercase(), s_str().starts_with("ok:")]);
+  assert!(idempotent_chain.validate(&cfg_val!("  OK:hi  ")).is_ok());
+  assert_eq!(idempotent_chain.resolve(&cfg_val!("  OK:hi  ")).unwrap(), cfg_val!("ok:hi"));
+  assert_compiled_parity(&idempotent_chain, &[cfg_val!("  OK:hi  "), cfg_val!("  OK  ")]);
+
+  let deferred_pipe_ok = SchemaType::all_of([SchemaType::pipe(s_str().starts_with("ok:"), s_str().to_uppercase()), s_str().trim()]);
+  assert!(deferred_pipe_ok.validate(&in_ok).is_ok());
+  assert_eq!(deferred_pipe_ok.resolve(&in_ok).unwrap(), cfg_val!("OK:HELLO"));
+  assert_compiled_parity(&deferred_pipe_ok, &[in_ok]);
+
+  let non_idem_ok = SchemaType::all_of([parse_int, s_ir(Some(0), Some(100)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 1))]);
+  assert!(non_idem_ok.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(non_idem_ok.resolve(&cfg_val!("42")).unwrap(), cfg_val!(43));
+  assert_compiled_parity(&non_idem_ok, &[cfg_val!("42")]);
+}

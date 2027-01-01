@@ -622,6 +622,167 @@ impl CompiledSchema {
     }
     if let Some(m) = matched { Ok(m) } else { self.union_none::<SILENT, M>(union.variants, v, d, steps) }
   }
+  #[cold]
+  #[inline(never)]
+  fn reval_node<const SILENT: bool>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+    loop {
+      if (self.node_flags[node as usize] & FLAG_CUSTOM_TRANSFORM) == 0 {
+        return self.eval_val::<SILENT>(node, val, d, steps);
+      }
+      if d >= MAX_SCHEMA_DEPTH {
+        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+      }
+      return match self.nodes[node as usize] {
+        CompiledNode::Refine(rid) => {
+          let r = self.refines[rid as usize];
+          let hooks = &self.refine_fns[r.funcs.0 as usize..r.funcs.1 as usize];
+          let post_start = if let Some(last_tf) = hooks.iter().rposition(|h| matches!(h.0, SchemaHook::Transform(_))) {
+            last_tf + 1
+          } else {
+            self.reval_node::<SILENT>(r.inner, val, d + 1, steps)?;
+            0
+          };
+          for hook in &hooks[post_start..] {
+            consume_step(steps)?;
+            if let SchemaHook::Refine(f) = &hook.0 {
+              let mut ctx = RefinementContext::default();
+              f(val, &mut ctx);
+              if let Some((rel_path, msg)) = ctx.into_issue() {
+                return Err(err_custom::<SILENT>(rel_path, msg));
+              }
+            }
+          }
+          Ok(())
+        }
+        CompiledNode::Object(oid, _) => {
+          let ConfigValue::Object(entries) = val else {
+            return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", val.kind())));
+          };
+          let obj = &self.objects[oid as usize];
+          let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
+          let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
+          check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
+          consume_steps(steps, slice.len())?;
+          let (mut stack, mut large) = ([0u64; 4], Vec::new());
+          let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
+          let mut first_unknown = None::<&str>;
+          for (k, v) in slice {
+            let node_id = if let Some(idx) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
+              seen[idx >> 6] |= 1u64 << (idx & 63);
+              fields[idx].1
+            } else if obj.addl >= ADDL_STRIP {
+              if obj.addl == NO_IDX {
+                first_unknown.get_or_insert(k.as_str());
+              }
+              continue;
+            } else {
+              obj.addl
+            };
+            self.reval_node::<SILENT>(node_id, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
+          }
+          let req_m = &self.bitmasks[obj.masks as usize..obj.masks as usize + mw];
+          for (wi, (&r, &s)) in req_m.iter().zip(seen.iter()).enumerate() {
+            let missing = r & !s;
+            (missing == 0).then_some(()).ok_or_else(|| {
+              err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0)))
+            })?;
+          }
+          first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{u}\""))))?;
+          if obj.dep_reqs.0 != obj.dep_reqs.1 {
+            self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
+          }
+          if obj.dep_schemas.0 != obj.dep_schemas.1 {
+            let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
+            consume_steps(steps, ds.len())?;
+            for dep in ds {
+              if self.has_dep_key(dep.trig_field, dep.trig_span, seen, entries) {
+                self.reval_node::<SILENT>(dep.sub_node, val, d + 1, steps)?;
+              }
+            }
+          }
+          Ok(())
+        }
+        CompiledNode::Tuple(tid) => {
+          let ConfigValue::Array(arr) = val else {
+            return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected array, got {}", val.kind())));
+          };
+          let tuple = self.tuples[tid as usize];
+          check_len::<SILENT>(arr.len(), tuple.min_items, tuple.max_items, true)?;
+          let ps = self.variant_slice(tuple.prefix);
+          let head = if tuple.rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
+          if head > 0 {
+            consume_steps(steps, head)?;
+            for (i, item) in arr[..head].iter().enumerate() {
+              let n = ps.get(i).map_or(tuple.rest, |&(n, _)| n);
+              self.reval_node::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
+            }
+          }
+          tuple.unique_items.then(|| check_unique::<SILENT>(arr, d, steps)).transpose()?;
+          if tuple.contains != NO_IDX {
+            self.check_contains::<SILENT>(tuple.contains, arr, d, steps)?;
+          }
+          Ok(())
+        }
+        CompiledNode::Pipe(pid) => {
+          ((node, d) = (self.pipes[pid as usize].1, d + 1));
+          continue;
+        }
+        CompiledNode::Optional(inner) => {
+          if matches!(val, ConfigValue::Null) {
+            return Ok(());
+          }
+          ((node, d) = (inner, d + 1));
+          continue;
+        }
+        CompiledNode::Ref(inner) => {
+          consume_step(steps)?;
+          ((node, d) = (inner, d + 1));
+          continue;
+        }
+        CompiledNode::AllOf(vspan) => {
+          consume_step(steps)?;
+          for &(var, _) in self.variant_slice(vspan) {
+            consume_step(steps)?;
+            self.reval_node::<SILENT>(var, val, d + 1, steps)?;
+          }
+          Ok(())
+        }
+        CompiledNode::Conditional(ci) => {
+          consume_step(steps)?;
+          if d + 1 >= MAX_SCHEMA_DEPTH {
+            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+          }
+          let (if_n, then_n, else_n) = self.conditionals[ci as usize];
+          let branch = match self.eval_val::<true>(if_n, val, d + 1, steps) {
+            Ok(()) => then_n,
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(_) => else_n,
+          };
+          if branch == NO_IDX {
+            Ok(())
+          } else {
+            ((node, d) = (branch, d + 1));
+            continue;
+          }
+        }
+        CompiledNode::Union(uid) => {
+          consume_step(steps)?;
+          let union = &self.unions[uid as usize];
+          for &(var, _) in self.variant_slice(union.variants) {
+            consume_step(steps)?;
+            match self.reval_node::<true>(var, val, d + 1, steps) {
+              Ok(()) => return Ok(()),
+              Err(e) if e.is_fatal() => return Err(e),
+              Err(_) => {}
+            }
+          }
+          self.union_none::<SILENT, ()>(union.variants, val, d, steps)
+        }
+        CompiledNode::Fallback(_) => Ok(()),
+        _ => self.eval_val::<SILENT>(node, val, d, steps),
+      };
+    }
+  }
   #[inline(never)]
   fn eval_all_of_carry<const SILENT: bool, M: EvalMode>(&self, vspan: Span, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     let variants = self.variant_slice(vspan);
@@ -637,7 +798,7 @@ impl CompiledSchema {
       match self.eval_node::<SILENT, M>(var, cur.as_ref().unwrap_or(v), d + 1, steps) {
         Ok(m) => {
           if let Some(next) = m.into_opt() {
-            if (self.node_flags[var as usize] & FLAG_TRANSFORM) != 0 {
+            if (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
               transformed[i >> 6] |= 1u64 << (i & 63);
             }
             (cur, last_changed) = (Some(next), i);
@@ -660,29 +821,36 @@ impl CompiledSchema {
       return Err(err);
     }
     if cur.is_some() && last_changed > 0 {
-      let mut reval_changed = false;
+      let mut last_reval_changed = None::<usize>;
       for (i, &(var, _)) in variants[..last_changed].iter().enumerate() {
         let bit = 1u64 << (i & 63);
+        consume_step(steps)?;
+        let target = cur.as_ref().unwrap_or(v);
         if (deferred[i >> 6] & bit) != 0 {
-          consume_step(steps)?;
-          let target = cur.as_ref().unwrap_or(v);
           if let Some(next) = self.eval_node::<SILENT, M>(var, target, d + 1, steps)?.into_opt() {
-            if (self.node_flags[var as usize] & FLAG_TRANSFORM) != 0 {
+            if (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
               transformed[i >> 6] |= bit;
             }
             cur = Some(next);
-            reval_changed = true;
+            last_reval_changed = Some(i);
           }
-        } else if (transformed[i >> 6] & bit) == 0 {
-          consume_step(steps)?;
-          let target = cur.as_ref().unwrap_or(v);
+        } else if (transformed[i >> 6] & bit) != 0 {
+          self.reval_node::<SILENT>(var, target, d + 1, steps)?;
+        } else {
           self.eval_val::<SILENT>(var, target, d + 1, steps)?;
         }
       }
-      if reval_changed && let Some(ref resolved) = cur {
+      if let Some(last_rc) = last_reval_changed
+        && let Some(ref resolved) = cur
+      {
         for (i, &(var, _)) in variants.iter().enumerate() {
-          if (transformed[i >> 6] & (1u64 << (i & 63))) == 0 {
-            consume_step(steps)?;
+          if i == last_rc {
+            continue;
+          }
+          consume_step(steps)?;
+          if (transformed[i >> 6] & (1u64 << (i & 63))) != 0 {
+            self.reval_node::<SILENT>(var, resolved, d + 1, steps)?;
+          } else {
             self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
           }
         }
