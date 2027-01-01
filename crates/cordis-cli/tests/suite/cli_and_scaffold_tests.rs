@@ -427,6 +427,12 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "otlp-header"
           | "otlp-service-name"
           | "otlp-allow-private-ips"
+          | "username"
+          | "password-stdin"
+          | "token-env"
+          | "ca-cert"
+          | "cache-dir"
+          | "insecure-http"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -3006,4 +3012,39 @@ fn polyglot_scaffolds_drop_wasi_http_request_handles_and_declare_wasi_cloud_sql_
   ] {
     assert!(dts.contents.contains(module), "WASI Cloud wit.d.ts missing {module}");
   }
+}
+
+#[test]
+fn git_template_url_rejects_leading_dash_injection_and_clone_enforces_bounds() {
+  use crate::common::TempDir;
+  use cordis_cli::{fetch_git_template_files_with_bounds, validate_git_template_url};
+  for bad in [
+    "ssh://-oProxyCommand=id/org/repo", "ssh://user@-oProxyCommand=id/org/repo", "ssh://-oProxyCommand=id@example.com/org/repo", "https://-badhost.example.com/org/repo",
+    "http://-bad@127.0.0.1/org/repo", "git@-oProxyCommand=id:org/repo", "-oProxyCommand=id@github.com:org/repo",
+  ] {
+    assert!(validate_git_template_url(bad).is_err(), "must reject leading-dash Git URL: {bad}");
+  }
+  assert!(validate_git_template_url("ssh://git@example.com/org/repo.git").is_ok());
+  assert!(validate_git_template_url("git@example.com:org/repo.git").is_ok());
+
+  // Local git repo clone succeeds under hardened git args & exclusive private temp dir.
+  let repo = TempDir::new("cordis-git-tpl-bounds");
+  wr(repo.path().join("cordis.yml"), "[]\n");
+  let run_git = |args: &[&str]| {
+    let st = std::process::Command::new("git").current_dir(repo.path()).args(args).status().expect("git");
+    assert!(st.success(), "git {args:?} failed");
+  };
+  run_git(&["init", "-q"]);
+  run_git(&["config", "user.email", "test@example.com"]);
+  run_git(&["config", "user.name", "Cordis Test"]);
+  run_git(&["add", "."]);
+  run_git(&["commit", "-q", "-m", "init"]);
+
+  let url = format!("file://{}", repo.path().display());
+  let files = fetch_git_template_files_with_bounds(&url, None, None, std::time::Duration::from_secs(30), 64 * 1024).expect("hardened local clone must succeed");
+  assert!(files.iter().any(|(p, _, _)| p == "cordis.yml"));
+
+  // Zero-duration timeout must fail with a timeout error rather than hanging.
+  let err = fetch_git_template_files_with_bounds(&url, None, None, std::time::Duration::ZERO, 64 * 1024).expect_err("zero timeout must fail");
+  assert!(err.contains("timed out") || err.contains("git clone"), "unexpected timeout error: {err}");
 }

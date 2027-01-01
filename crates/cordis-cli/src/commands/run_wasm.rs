@@ -221,16 +221,60 @@ struct HttpServeHooks {
   shutdown: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
+async fn materialize_run_target(opts: &RunWasmOptions) -> Result<(RunWasmOptions, Option<crate::PrivateTempDir>), String> {
+  let Some(raw_ref) = opts.wasm_path.trim().strip_prefix("oci://") else {
+    return Ok((opts.clone(), None));
+  };
+  let raw_ref = raw_ref.trim();
+  if raw_ref.is_empty() {
+    return Err("empty OCI reference after `oci://`".to_owned());
+  }
+  #[cfg(all(feature = "http", feature = "json"))]
+  {
+    let parsed_ref = crate::oci::OciReference::parse(raw_ref)?;
+    let guard = crate::PrivateTempDir::create("cordis-oci-run")?;
+    let out_path = guard.0.join(parsed_ref.default_wasm_filename());
+    let pull_opts = crate::cli::OciPullOptions {
+      reference: raw_ref.to_owned(),
+      out_path: Some(out_path.to_string_lossy().into_owned()),
+      trust_keys: opts.trust_keys.clone(),
+      allow_unsigned_wasm: opts.allow_unsigned_wasm,
+      require_provenance: opts.require_provenance,
+      provenance_builders: opts.provenance_builders.clone(),
+      provenance_build_types: opts.provenance_build_types.clone(),
+      provenance_max_age_secs: opts.provenance_max_age_secs,
+      provenance_min_finished_on_unix_secs: opts.provenance_min_finished_on_unix_secs,
+      username: opts.oci_username.clone(),
+      password_stdin: opts.oci_password_stdin,
+      token_env: opts.oci_token_env.clone(),
+      ca_cert: opts.oci_ca_cert.clone(),
+      insecure_http: opts.oci_insecure_http,
+      cache_dir: opts.oci_cache_dir.clone(),
+      json: false,
+    };
+    let pulled = crate::oci::run_oci_pull(&pull_opts).await?;
+    let mut effective = opts.clone();
+    effective.wasm_path = pulled.wasm_path.to_string_lossy().into_owned();
+    Ok((effective, Some(guard)))
+  }
+  #[cfg(not(all(feature = "http", feature = "json")))]
+  {
+    Err("running `oci://` references directly requires the `http` and `json` features".to_owned())
+  }
+}
+
 /// Runs a standalone `wasi:cli/run@0.2.x` component or auto-serves a standalone `wasi:http/proxy@0.2.x` component.
 pub async fn run_wasm_command(opts: &RunWasmOptions) -> Result<WasiCommandOutput, String> {
-  let resolved = resolve_standalone_wasm(opts)?;
-  run_wasm_command_resolved(opts, resolved, StdinSource::HostPiped, None, HttpServeHooks { on_ready: None, shutdown: None }).await
+  let (effective_opts, _oci_guard) = materialize_run_target(opts).await?;
+  let resolved = resolve_standalone_wasm(&effective_opts)?;
+  run_wasm_command_resolved(&effective_opts, resolved, StdinSource::HostPiped, None, HttpServeHooks { on_ready: None, shutdown: None }).await
 }
 
 /// Runs a standalone `wasi:cli/run@0.2.x` component with explicit stdin bytes and optional host env map.
 pub async fn run_wasm_command_with_io(opts: &RunWasmOptions, stdin: Option<Vec<u8>>, host_env: Option<&BTreeMap<String, String>>) -> Result<WasiCommandOutput, String> {
-  let resolved = resolve_standalone_wasm(opts)?;
-  run_wasm_command_resolved(opts, resolved, StdinSource::Explicit(stdin), host_env, HttpServeHooks { on_ready: None, shutdown: None }).await
+  let (effective_opts, _oci_guard) = materialize_run_target(opts).await?;
+  let resolved = resolve_standalone_wasm(&effective_opts)?;
+  run_wasm_command_resolved(&effective_opts, resolved, StdinSource::Explicit(stdin), host_env, HttpServeHooks { on_ready: None, shutdown: None }).await
 }
 
 /// Runs a standalone `wasi:http/proxy` (or `wasi:cli/run`) component with custom ready callback and shutdown future.
@@ -239,8 +283,9 @@ where
   F: FnOnce(SocketAddr) + Send + 'static,
   Fut: Future<Output = ()> + Send + 'static,
 {
-  let resolved = resolve_standalone_wasm(opts)?;
-  run_wasm_command_resolved(opts, resolved, StdinSource::Explicit(None), None, HttpServeHooks { on_ready: Some(Box::new(on_ready)), shutdown: Some(Box::pin(shutdown)) }).await
+  let (effective_opts, _oci_guard) = materialize_run_target(opts).await?;
+  let resolved = resolve_standalone_wasm(&effective_opts)?;
+  run_wasm_command_resolved(&effective_opts, resolved, StdinSource::Explicit(None), None, HttpServeHooks { on_ready: Some(Box::new(on_ready)), shutdown: Some(Box::pin(shutdown)) }).await
 }
 
 async fn run_wasm_command_resolved(
@@ -364,9 +409,7 @@ async fn run_wasm_command_resolved(
   }
   let source = match verified_bundle {
     Some(bundle) => {
-      if manifest.as_ref().is_none_or(|m| m.signature.is_none()) {
-        compile_opts.envelope = Some(bundle.envelope);
-      }
+      compile_opts.envelope = Some(bundle.envelope);
       if loader.provenance_policy().is_some() {
         compile_opts.provenance = read_confined_provenance_async(wasm_path.clone(), None).await?;
       }

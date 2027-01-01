@@ -161,6 +161,12 @@ pub struct RunWasmOptions {
   pub otlp_service_name: Option<String>,
   pub otlp_allow_private_ips: bool,
   pub allow_loopback_http: bool,
+  pub oci_username: Option<String>,
+  pub oci_password_stdin: bool,
+  pub oci_token_env: Option<String>,
+  pub oci_ca_cert: Option<String>,
+  pub oci_insecure_http: bool,
+  pub oci_cache_dir: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevOptions {
@@ -720,16 +726,24 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       dry_run: p.fl("dry-run"),
     })),
     "run" => {
-      if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
+      const OCI_RUN_OPTS: &[&str] = &["username", "password-stdin", "token-env", "ca-cert", "insecure-http", "cache-dir"];
+      if let Some(wasm_path) = p.pos.first().filter(|s| is_standalone_run_target(s)).cloned() {
+        let is_oci = is_oci_target_ref(&wasm_path);
         const RUN_WASM_ALLOWED: &[&str] = &[
           "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
           "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "sql-db", "otlp-endpoint", "otlp-traces-endpoint",
-          "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "help",
+          "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "username", "password-stdin", "token-env", "ca-cert",
+          "insecure-http", "cache-dir", "help",
         ];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
-          if (seen & (1u64 << oi)) != 0 && !RUN_WASM_ALLOWED.contains(&opt.long) {
-            return Err(syn(c, format!("option `--{}` is not supported when running a standalone `.wasm` component", opt.long)));
+          if (seen & (1u64 << oi)) != 0 {
+            if !RUN_WASM_ALLOWED.contains(&opt.long) {
+              return Err(syn(c, format!("option `--{}` is not supported when running a standalone `.wasm` component", opt.long)));
+            }
+            if !is_oci && OCI_RUN_OPTS.contains(&opt.long) {
+              return Err(syn(c, format!("option `--{}` is only supported when running an `oci://` reference", opt.long)));
+            }
           }
         }
         let wasm_manifest = {
@@ -786,6 +800,12 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         let otlp_service_name = trim_opt("otlp-service-name", "`--otlp-service-name` requires a non-empty service name")?.or(base.otlp_service_name);
         let otlp_allow_private_ips = base.otlp_allow_private_ips || p.fl("otlp-allow-private-ips");
         let allow_loopback_http = base.allow_loopback_http || p.fl("allow-loopback-http");
+        let oci_username = p.sopt("username");
+        let oci_password_stdin = p.fl("password-stdin");
+        let oci_token_env = trim_opt("token-env", "`--token-env` requires a non-empty environment variable name")?;
+        let oci_ca_cert = p.sopt("ca-cert");
+        let oci_insecure_http = p.fl("insecure-http");
+        let oci_cache_dir = p.sopt("cache-dir");
         return Ok(CliAction::RunWasm(RunWasmOptions {
           wasm_path,
           guest_args: p.guest_args,
@@ -816,7 +836,19 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           otlp_service_name,
           otlp_allow_private_ips,
           allow_loopback_http,
+          oci_username,
+          oci_password_stdin,
+          oci_token_env,
+          oci_ca_cert,
+          oci_insecure_http,
+          oci_cache_dir,
         }));
+      }
+      let seen = p.flags | p.set_vals;
+      for (oi, opt) in spec.options.iter().enumerate() {
+        if (seen & (1u64 << oi)) != 0 && OCI_RUN_OPTS.contains(&opt.long) {
+          return Err(syn(c, format!("option `--{}` is only supported when running an `oci://` reference", opt.long)));
+        }
       }
       ensure(p.vals_iter("env").next().is_none(), || syn(c, "option `--env` is only supported when running a standalone `.wasm` component"))?;
       let env = p.env(c)?;

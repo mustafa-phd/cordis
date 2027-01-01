@@ -308,25 +308,26 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
           }
           let action = {
             let mut st = lock(&u_st);
-            let false = (st.aborted || u_sig.is_aborted() || st.config == next) else { return Ok(()) };
+            let same_and_settled = st.config == next && (is_decl_disabled(&next) || st.inner.as_ref().is_some_and(|f| !f.is_disposed()));
+            let false = (st.aborted || u_sig.is_aborted() || same_and_settled) else { return Ok(()) };
             let name = crate::wasm_host::decl_name(&next);
             let can_in_place =
               decl_structural_eq(&st.config, &next) && !is_decl_disabled(&next) && (name == GROUP_NAME || u_env.components.contains(name)) && st.inner.as_ref().is_some_and(|f| !f.is_disposed());
             if can_in_place {
               let same_config = st.config.get("config") == next.get("config");
-              st.config = next.clone();
               if same_config {
+                st.config = next.clone();
                 UpdateAction::Noop
               } else if let Some(inner) = st.inner.clone() {
                 st.in_place_updating = true;
                 let payload: Arc<dyn Any + Send + Sync> = if name == GROUP_NAME { Arc::new(group_items(&next).to_vec()) } else { Arc::new(next.get("config").cloned().unwrap_or(ConfigValue::Null)) };
                 UpdateAction::InPlace(inner, payload)
               } else {
+                st.config = next.clone();
                 UpdateAction::Noop
               }
             } else {
               let iso = apply_decl_isolates(&u_ctx, &next, &mut st.realms, &u_env.global_realms)?;
-              st.config = next.clone();
               UpdateAction::Restart(st.inner.take(), iso)
             }
           };
@@ -337,7 +338,11 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
               let aborted = {
                 let mut st = lock(&u_st);
                 st.in_place_updating = false;
-                st.aborted || u_sig.is_aborted()
+                let aborted = st.aborted || u_sig.is_aborted();
+                if res.is_ok() && !aborted {
+                  st.config = next;
+                }
+                aborted
               };
               match res {
                 Err(CoreError::Disposed) if aborted => Ok(()),
@@ -350,7 +355,12 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
               let started = start_inner(&iso, &next, &u_env).await?;
               let dispose = {
                 let mut st = lock(&u_st);
-                if st.aborted || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.inner, started) }
+                if st.aborted || u_sig.is_aborted() {
+                  started
+                } else {
+                  st.config = next;
+                  std::mem::replace(&mut st.inner, started)
+                }
               };
               dispose_opt(dispose).await;
               Ok(())

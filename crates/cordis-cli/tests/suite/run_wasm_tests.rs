@@ -1039,3 +1039,37 @@ async fn run_wasm_sidecar_profile_stays_fail_closed_and_explicit_manifest_promot
     .expect("explicit --wasm-manifest with --allow-unsigned-wasm must promote its profile");
   assert_eq!(out.exit_code, 0);
 }
+
+#[tokio::test]
+async fn run_wasm_preserves_verified_sidecar_signature_with_signed_manifest() {
+  use cordis_cli::{SignWasmOptions, load_secret_key, run_sign_wasm};
+  let dir = TempDir::new("cordis-run-wasm-sidecar-sig");
+  let wasm_path = dir.path().join("signed-cli.wasm");
+  wr(&wasm_path, build_wasi_cli_stdio_wasm("sig-ok\n", ""));
+
+  let sk_path = dir.path().join("key.sk");
+  let pk_path = dir.path().join("key.pk");
+  keygen(&sk_path, &pk_path, true).unwrap();
+  let sk = load_secret_key(&sk_path).unwrap();
+
+  // Create a manifest that embeds a valid signature AND also emit a detached .wasm.sig sidecar.
+  let mut m = cordis_package_wasm::WasmPluginManifest::new("signed-cli");
+  let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+  let embedded_env = cordis_package_wasm::sign_wasm_artifact(&sk, &wasm_bytes, Some("signed-cli".into()), Some(&m)).unwrap();
+  m.signature = Some(embedded_env);
+  let manifest_path = dir.path().join("signed-cli.wasm.postcard");
+  wr(&manifest_path, postcard::to_allocvec(&m).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk_path), manifest_path: Some(ps(&manifest_path)), plugin_name: Some("signed-cli".into()), ..Default::default() })
+    .unwrap();
+
+  // Standalone strict run with both embedded manifest signature and .wasm.sig sidecar must succeed.
+  let out = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&wasm_path), wasm_manifest: Some(ps(&manifest_path)), trust_keys: vec![ps(&pk_path)], allow_unsigned_wasm: false, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect("standalone run must preserve verified sidecar signature");
+  assert_eq!(out.exit_code, 0);
+  assert_eq!(out.stdout, b"sig-ok\n");
+}

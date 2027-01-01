@@ -4188,3 +4188,55 @@ async fn native_runtime_wires_wasi_messaging_wildcards_queue_groups_round_robin_
   assert_eq!(backend.subscriber_count("jobs.*"), 0);
   assert_eq!(backend.request_handler_count("jobs.*"), 0);
 }
+
+#[tokio::test]
+async fn in_memory_sql_backend_enforces_resource_caps_and_preserves_tx_semantics() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 2, max_transactions: 1, max_tables: 2, max_rows_per_table: 2, max_total_rows: 3, max_tx_ops: 2 });
+
+  // 1. Connection cap.
+  let c1 = store.open("default").await.unwrap();
+  let c2 = store.open("default").await.unwrap();
+  let err = store.open("default").await.expect_err("3rd connection must exceed cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+  store.close_connection(&c2).await.unwrap();
+  let c3 = store.open("default").await.unwrap();
+
+  // 2. Table cap.
+  store.execute(&c1, "CREATE TABLE t1 (id INTEGER, name TEXT)", &[]).await.unwrap();
+  store.execute(&c1, "CREATE TABLE t2 (id INTEGER, name TEXT)", &[]).await.unwrap();
+  let err = store.execute(&c1, "CREATE TABLE t3 (id INTEGER)", &[]).await.expect_err("3rd table must exceed cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+
+  // 3. Per-table row cap and total row cap.
+  store.execute(&c1, "INSERT INTO t1 VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("a".into())]).await.unwrap();
+  store.execute(&c1, "INSERT INTO t1 VALUES (?, ?)", &[SqlValue::S64(2), SqlValue::Text("b".into())]).await.unwrap();
+  let err = store.execute(&c1, "INSERT INTO t1 VALUES (?, ?)", &[SqlValue::S64(3), SqlValue::Text("c".into())]).await.expect_err("3rd row in t1 must exceed per-table cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+  store.execute(&c1, "INSERT INTO t2 VALUES (?, ?)", &[SqlValue::S64(10), SqlValue::Text("x".into())]).await.unwrap();
+  let err = store.execute(&c1, "INSERT INTO t2 VALUES (?, ?)", &[SqlValue::S64(11), SqlValue::Text("y".into())]).await.expect_err("4th total row must exceed total row cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+
+  // 4. Transaction cap, tx ops cap, and Wave 6H transactional DELETE + WHERE + read-your-own-writes.
+  let tx = store.begin(&c1).await.unwrap();
+  let err = store.begin(&c3).await.expect_err("2nd active tx must exceed cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+
+  let del = store.tx_execute(&tx, "DELETE FROM t1 WHERE id = ?", &[SqlValue::S64(1)]).await.unwrap();
+  assert_eq!(del.rows_affected, 1);
+  // Read-your-own-writes sees only row id=2.
+  let seen = store.tx_query(&tx, "SELECT * FROM t1", &[]).await.unwrap();
+  assert_eq!(seen.rows.len(), 1);
+  assert_eq!(seen.rows[0][0], SqlValue::S64(2));
+  // Deleting a row frees room for an insert within total/table caps.
+  store.tx_execute(&tx, "INSERT INTO t1 VALUES (?, ?)", &[SqlValue::S64(3), SqlValue::Text("c".into())]).await.unwrap();
+  // 3rd staged op exceeds max_tx_ops=2.
+  let err = store.tx_execute(&tx, "DELETE FROM t1 WHERE id = ?", &[SqlValue::S64(2)]).await.expect_err("3rd tx op must exceed cap");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+  store.commit(&tx).await.unwrap();
+
+  let after = store.query(&c1, "SELECT * FROM t1 WHERE name = 'c'", &[]).await.unwrap();
+  assert_eq!(after.rows.len(), 1);
+  assert_eq!(after.rows[0][0], SqlValue::S64(3));
+}

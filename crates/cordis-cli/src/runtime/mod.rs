@@ -553,33 +553,83 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
   reg_async(map, "@cordisjs/include", move |ctx, decl| {
     let (inc_fs, inc_map, inc_base_dir, inc_wasm_loader) = (inc_fs.clone(), inc_map.clone(), inc_base_dir.clone(), inc_wasm_loader.clone());
     async move {
-      let parsed = parse_include_plugin_config(&decl).map_err(|e| ce("@cordisjs/include config", e))?;
-      let resolved_path = if !parsed.path.contains("://")
-        && !Path::new(&parsed.path).is_absolute()
-        && let Some(ref base) = inc_base_dir
-      {
-        resolve_relative_path(base, &parsed.path).to_string_lossy().into_owned()
-      } else {
-        parsed.path.clone()
+      let resolve_path = |raw: &str| {
+        if !raw.contains("://")
+          && !Path::new(raw).is_absolute()
+          && let Some(ref base) = inc_base_dir
+        {
+          resolve_relative_path(base, raw).to_string_lossy().into_owned()
+        } else {
+          raw.to_owned()
+        }
       };
-      let cfg = IncludeConfig { path: resolved_path, mode: parsed.mode, initial: parsed.initial, patches: parsed.patches, watch: parsed.watch, ..Default::default() };
-      let inc = match inc_wasm_loader {
-        Some(loader) => Include::start_with_wasm_loader(ctx.clone(), inc_fs, cfg, inc_map, loader).await,
-        None => Include::start(ctx.clone(), inc_fs, cfg, inc_map).await,
+      let start_inc = |ctx: Context, cfg: IncludeConfig, fs: Fs, map: ComponentMap, loader: Option<WasmPluginLoader>| async move {
+        match loader {
+          Some(l) => Include::start_with_wasm_loader(ctx, fs, cfg, map, l).await,
+          None => Include::start(ctx, fs, cfg, map).await,
+        }
+      };
+      let parsed = parse_include_plugin_config(&decl).map_err(|e| ce("@cordisjs/include config", e))?;
+      let resolved_path = resolve_path(&parsed.path);
+      let cfg = IncludeConfig { path: resolved_path.clone(), mode: parsed.mode.clone(), initial: parsed.initial.clone(), patches: parsed.patches.clone(), watch: parsed.watch, ..Default::default() };
+      let inc = start_inc(ctx.clone(), cfg, inc_fs.clone(), inc_map.clone(), inc_wasm_loader.clone()).await.map_err(|e| ce("@cordisjs/include", e))?;
+      struct IncludePluginState {
+        resolved_path: String,
+        mode: Option<String>,
+        watch: bool,
+        initial: Option<Vec<ConfigValue>>,
+        inc: Option<Include>,
       }
-      .map_err(|e| ce("@cordisjs/include", e))?;
-      let inc_upd = inc.clone();
+      let state = Arc::new(tokio::sync::Mutex::new(IncludePluginState { resolved_path, mode: parsed.mode, watch: parsed.watch, initial: parsed.initial, inc: Some(inc) }));
+      let (st_upd, ctx_upd, fs_upd, map_upd, ldr_upd, base_upd) = (Arc::clone(&state), ctx.clone(), inc_fs, inc_map, inc_wasm_loader, inc_base_dir);
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
-        let inc_upd = inc_upd.clone();
+        let (st_upd, ctx_upd, fs_upd, map_upd, ldr_upd, base_upd) = (Arc::clone(&st_upd), ctx_upd.clone(), fs_upd.clone(), map_upd.clone(), ldr_upd.clone(), base_upd.clone());
         Box::pin(async move {
           let next = next_cfg.downcast::<ConfigValue>().map_err(|_| ce("@cordisjs/include update", "config type mismatch"))?;
           let parsed_next = parse_include_plugin_config(&next).map_err(|e| ce("@cordisjs/include update", e))?;
-          inc_upd.refresh_with_patches(parsed_next.patches).await.map_err(|e| ce("@cordisjs/include update", e))
+          let next_path = if !parsed_next.path.contains("://")
+            && !Path::new(&parsed_next.path).is_absolute()
+            && let Some(ref base) = base_upd
+          {
+            resolve_relative_path(base, &parsed_next.path).to_string_lossy().into_owned()
+          } else {
+            parsed_next.path.clone()
+          };
+          let mut st = st_upd.lock().await;
+          let structural_same = st.resolved_path == next_path && st.mode == parsed_next.mode && st.watch == parsed_next.watch && st.initial == parsed_next.initial;
+          if structural_same && let Some(ref inc) = st.inc {
+            return inc.refresh_with_patches(parsed_next.patches).await.map_err(|e| ce("@cordisjs/include update", e));
+          }
+          if let Some(old) = st.inc.take() {
+            let _ = old.dispose().await;
+          }
+          let cfg = IncludeConfig {
+            path: next_path.clone(),
+            mode: parsed_next.mode.clone(),
+            initial: parsed_next.initial.clone(),
+            patches: parsed_next.patches,
+            watch: parsed_next.watch,
+            ..Default::default()
+          };
+          let next_inc = match ldr_upd {
+            Some(l) => Include::start_with_wasm_loader(ctx_upd, fs_upd, cfg, map_upd, l).await,
+            None => Include::start(ctx_upd, fs_upd, cfg, map_upd).await,
+          }
+          .map_err(|e| ce("@cordisjs/include update", e))?;
+          st.resolved_path = next_path;
+          st.mode = parsed_next.mode;
+          st.watch = parsed_next.watch;
+          st.initial = parsed_next.initial;
+          st.inc = Some(next_inc);
+          Ok(())
         })
       })?;
       Ok(EffectOutput::async_disposer(move || {
         Box::pin(async move {
-          let _ = inc.dispose().await;
+          let prev = state.lock().await.inc.take();
+          if let Some(inc) = prev {
+            let _ = inc.dispose().await;
+          }
           Ok(())
         })
       }))
@@ -800,4 +850,5 @@ use services::{
   EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_kv_store_path, spawn_env_watcher_task,
   sync_disposer, warn_clamped_wasi_preopened_dirs,
 };
+pub use services::{InMemorySqlLimits, sql_store_with_limits};
 pub(crate) use services::{default_sql_store, resolve_host_wasi_preopened_dirs};

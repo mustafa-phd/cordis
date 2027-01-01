@@ -1144,3 +1144,77 @@ async fn oci_pull_rejects_cross_repo_plugin_swap_under_tuf_delegation() {
 
   handle.abort();
 }
+
+#[tokio::test]
+async fn run_oci_direct_cli_parse_and_execute() {
+  use cordis_cli::{CliError, RunWasmOptions, run_wasm_command_with_io};
+  // 1. CLI parser routes `cordis run oci://...` to RunWasm with OCI options and guest args.
+  let act =
+    parse_args(&sv(&["run", "--insecure-http", "--allow-unsigned-wasm", "--cache-dir", "/tmp/oci-cache", "oci://127.0.0.1:5000/org/hello:v1", "--", "--flag", "arg1"]), WorkerConfig::default())
+      .unwrap();
+  match act {
+    CliAction::RunWasm(o) => {
+      assert_eq!(o.wasm_path, "oci://127.0.0.1:5000/org/hello:v1");
+      assert!(o.oci_insecure_http);
+      assert!(o.allow_unsigned_wasm);
+      assert_eq!(o.oci_cache_dir.as_deref(), Some("/tmp/oci-cache"));
+      assert_eq!(o.guest_args, sv(&["--flag", "arg1"]));
+    }
+    other => panic!("expected RunWasm for oci:// target, got {other:?}"),
+  }
+  // OCI-only options are rejected for local .wasm and cordis.yml targets.
+  assert!(matches!(parse_args(&sv(&["run", "--insecure-http", "./tool.wasm"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+  assert!(matches!(parse_args(&sv(&["run", "--insecure-http", "./cordis.yml"]), WorkerConfig::default()), Err(CliError::Syntax(_))));
+
+  // 2. End-to-end pull-and-run of a WASI CLI component via `oci://` against local mock registry.
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (host, handle) = spawn_mock_oci_registry(state).await;
+  let dir = TempDir::new("cordis-run-oci-direct");
+  let wasm_path = dir.path().join("hello.wasm");
+  let cli_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "run") (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m))
+      (func $run (result (result)) (canon lift (core func $i "run")))
+      (instance $cli (export "run" (func $run)))
+      (export "wasi:cli/run@0.2.0" (instance $cli))
+    )"#,
+  )
+  .unwrap();
+  wr(&wasm_path, &cli_wasm);
+
+  let sk_path = dir.path().join("oci.sk");
+  let pk_path = dir.path().join("oci.pk");
+  keygen(&sk_path, &pk_path, true).unwrap();
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk_path), plugin_name: Some("plug".into()), ..Default::default() }).unwrap();
+
+  let oci_ref = format!("{host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: oci_ref.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  // Signed direct OCI run with trust key succeeds.
+  let out = run_wasm_command_with_io(
+    &RunWasmOptions {
+      wasm_path: format!("oci://{oci_ref}"),
+      trust_keys: vec![ps(&pk_path)],
+      allow_unsigned_wasm: false,
+      oci_insecure_http: true,
+      oci_cache_dir: Some(ps(dir.path().join("cache"))),
+      ..Default::default()
+    },
+    None,
+    None,
+  )
+  .await
+  .expect("signed direct oci:// run must succeed");
+  assert_eq!(out.exit_code, 0);
+
+  // Unsigned direct OCI run without trust key or --allow-unsigned-wasm fails closed.
+  let err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: format!("oci://{oci_ref}"), allow_unsigned_wasm: false, oci_insecure_http: true, ..Default::default() }, None, None)
+    .await
+    .expect_err("direct oci:// run without trust key must fail closed");
+  assert!(err.contains("--trust-key") || err.contains("unsigned"), "unexpected error: {err}");
+
+  handle.abort();
+}

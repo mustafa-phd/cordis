@@ -126,6 +126,7 @@ pub enum IncludeError {
   Aggregate(AggregateError),
   NotFound(String),
   InvalidConfig(String),
+  Conflict(String),
   Integrity(IntegrityError),
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +161,7 @@ impl fmt::Display for IncludeError {
       Self::Aggregate(e) => write!(f, "{e}"),
       Self::NotFound(p) => write!(f, "config file not found: {p}"),
       Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
+      Self::Conflict(m) => write!(f, "config write conflict: {m}"),
       Self::Integrity(e) => write!(f, "integrity error: {e}"),
     }
   }
@@ -201,10 +203,12 @@ struct SpecRuntimeEnv {
   wasm: WasmSpawnerState,
   group_path: Vec<String>,
 }
+pub(super) type OverlayLayers = [Option<Vec<ConfigValue>>; 3];
 pub(crate) struct PreloadedInclude {
   digest: Blake3Hash,
+  base_digest: Blake3Hash,
   base_items: Vec<ConfigValue>,
-  overlay_layers: Vec<Vec<ConfigValue>>,
+  overlay_layers: OverlayLayers,
   overlay_digests: [Option<Blake3Hash>; 3],
   pub(crate) effective_tree: Vec<ConfigValue>,
 }
@@ -229,7 +233,8 @@ struct IncludeInner {
   components: ComponentMap,
   wasm: WasmSpawnerState,
   base_items: Vec<ConfigValue>,
-  overlay_layers: Vec<Vec<ConfigValue>>,
+  base_digest: Option<Blake3Hash>,
+  overlay_layers: OverlayLayers,
   overlay_digests: [Option<Blake3Hash>; 3],
   effective_tree: Vec<ConfigValue>,
   programmatic_patches: Vec<PatchOptions>,

@@ -21,19 +21,12 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio::sync::Semaphore;
 pub(crate) type BuildResult<T> = Result<T, BuildError>;
 pub(crate) type SignKeyCache = HashMap<PathBuf, Arc<MlDsa65SecretKey>>;
 pub const DEFAULT_BUILD_CMD_TIMEOUT: Duration = Duration::from_secs(600);
-async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-  let mut out = Vec::new();
-  tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;
-  tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-  Ok(out)
-}
 pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> BuildResult<PluginToolchain> {
   match cfg {
     Some(PluginToolchain::Auto) | None => detect_plugin_toolchain(dir).ok_or_else(|| {
@@ -273,59 +266,12 @@ pub(crate) async fn load_env_async(path: &str, env_opts: &EnvLoadOptions, env_ma
   let (path, env_opts, env_map) = (path.to_owned(), env_opts.clone(), env_map.cloned());
   crate::blocking(move || load_cli_env_for_config(&path, &env_opts, env_map.as_ref()).map_err(|e| bctx("failed to load .env files", e)), |e| bctx("env load task failed", e)).await
 }
-fn cmd_err(verb: &str, prog: &str, detail: impl fmt::Display) -> BuildError {
-  bmsg(format!("{verb} `{prog}`: {detail}"))
-}
-fn cmd_timeout_err(prog: &str, timeout: Duration) -> BuildError {
-  bmsg(format!("command `{prog}` timed out after {}ms", timeout.as_millis()))
-}
-fn take_pipe<T>(pipe: Option<T>, prog: &str, name: &str) -> BuildResult<T> {
-  pipe.ok_or_else(|| cmd_err("spawn", prog, format!("missing {name} pipe")))
-}
-struct CommandRestoreGuard<'a> {
-  target: &'a mut std::process::Command,
-  tokio_cmd: Option<tokio::process::Command>,
-}
-impl Drop for CommandRestoreGuard<'_> {
-  fn drop(&mut self) {
-    if let Some(tc) = self.tokio_cmd.take() {
-      *self.target = tc.into_std();
-    }
-  }
-}
 #[doc(hidden)]
 pub fn run_command_bounded_sync(cmd: &mut std::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-  let owned = std::mem::replace(cmd, std::process::Command::new(""));
-  let mut guard = CommandRestoreGuard { target: cmd, tokio_cmd: Some(tokio::process::Command::from(owned)) };
-  let tokio_cmd = guard.tokio_cmd.as_mut().ok_or_else(|| cmd_err("spawn", prog, "missing command handle"))?;
-  let run_fresh_rt = |cmd: &mut tokio::process::Command| -> BuildResult<_> {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| cmd_err("spawn", prog, e))?;
-    rt.block_on(run_command_bounded(cmd, prog, timeout, max_output_bytes))
-  };
-  match tokio::runtime::Handle::try_current() {
-    Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-      tokio::task::block_in_place(|| handle.block_on(run_command_bounded(tokio_cmd, prog, timeout, max_output_bytes)))
-    }
-    Ok(_) => std::thread::scope(|s| s.spawn(|| run_fresh_rt(tokio_cmd)).join().map_err(|_| cmd_err("run", prog, "command runner thread panicked"))?),
-    Err(_) => run_fresh_rt(tokio_cmd),
-  }
+  crate::run_command_bounded_sync_raw(cmd, prog, timeout, max_output_bytes).map_err(bmsg)
 }
 pub async fn run_command_bounded(cmd: &mut tokio::process::Command, prog: &str, timeout: Duration, max_output_bytes: usize) -> BuildResult<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-  cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-  let mut child = cmd.spawn().map_err(|e| cmd_err("spawn", prog, e))?;
-  let (stdout, stderr) = (take_pipe(child.stdout.take(), prog, "stdout")?, take_pipe(child.stderr.take(), prog, "stderr")?);
-  let fut = async {
-    let (out_res, err_res, wait_res) = tokio::join!(read_stream_bounded(stdout, max_output_bytes), read_stream_bounded(stderr, max_output_bytes), child.wait());
-    Ok::<_, std::io::Error>((wait_res?, out_res?, err_res?))
-  };
-  if tokio::time::Instant::now().checked_add(timeout).is_some() {
-    match tokio::time::timeout(timeout, fut).await {
-      Ok(inner) => inner.map_err(|e| cmd_err("run", prog, e)),
-      Err(_) => (_ = (child.kill().await, child.wait().await), Err(cmd_timeout_err(prog, timeout))).1,
-    }
-  } else {
-    fut.await.map_err(|e| cmd_err("run", prog, e))
-  }
+  crate::run_command_bounded_raw(cmd, prog, timeout, max_output_bytes).await.map_err(bmsg)
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
