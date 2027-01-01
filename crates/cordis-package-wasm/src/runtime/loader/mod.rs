@@ -183,6 +183,8 @@ pub struct WasmPluginLoader {
   messaging_broker: Option<crate::stores::MessagingBroker>,
   #[cfg(feature = "wasi-cloud")]
   sql_store: Option<crate::stores::SqlStore>,
+  #[cfg(feature = "wasi-cloud")]
+  secrets_store: Option<crate::stores::SecretsStore>,
   wasi_policy_error: Option<String>,
   fs_root: Option<Arc<str>>,
   log_sink: Option<WasmLogSink>,
@@ -325,6 +327,8 @@ impl WasmPluginLoader {
       messaging_broker: None,
       #[cfg(feature = "wasi-cloud")]
       sql_store: None,
+      #[cfg(feature = "wasi-cloud")]
+      secrets_store: None,
       wasi_policy_error: None,
       fs_root: None,
       log_sink,
@@ -461,6 +465,8 @@ impl WasmPluginLoader {
     with_messaging_broker(broker: crate::stores::MessagingBroker) => messaging_broker = Some(broker);
     #[cfg(feature = "wasi-cloud")]
     with_sql_store(store: crate::stores::SqlStore) => sql_store = Some(store);
+    #[cfg(feature = "wasi-cloud")]
+    with_secrets_store(store: crate::stores::SecretsStore) => secrets_store = Some(store);
     with_trust_policy(p: WasmTrustPolicy) => trust_policy = p;
     with_capabilities(c: WasmCapabilitySet) => capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(c);
     with_per_plugin_capabilities(c: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) => capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(c);
@@ -482,6 +488,7 @@ impl WasmPluginLoader {
     #[cfg(feature = "wasi-cloud")] blob_store(&self) -> Option<&crate::stores::BlobStore> => self.blob_store.as_ref();
     #[cfg(feature = "wasi-cloud")] messaging_broker(&self) -> Option<&crate::stores::MessagingBroker> => self.messaging_broker.as_ref();
     #[cfg(feature = "wasi-cloud")] sql_store(&self) -> Option<&crate::stores::SqlStore> => self.sql_store.as_ref();
+    #[cfg(feature = "wasi-cloud")] secrets_store(&self) -> Option<&crate::stores::SecretsStore> => self.secrets_store.as_ref();
     wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy.policy;
     module_root(&self) -> Option<&Path> => self.module_root.as_deref();
     capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
@@ -525,7 +532,7 @@ macro_rules! loader_cap_builders {
   };
 }
 loader_cap_builders!(
-  infallible: with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_sql_databases;
+  infallible: with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_sql_databases, with_allowed_secrets;
   fallible: with_allowed_outbound_hosts, with_allowed_messaging_topics;
 );
 impl WasmPluginLoader {

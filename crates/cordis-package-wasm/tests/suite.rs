@@ -55,6 +55,9 @@ mod wasi_messaging;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_otlp.rs"]
 mod wasi_otlp;
+#[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
+#[path = "suite/wasi_secrets.rs"]
+mod wasi_secrets;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_sockets.rs"]
 mod wasi_sockets;

@@ -36,11 +36,13 @@ wasmtime::component::bindgen!({
     "wasi:messaging/types@0.2.0-draft.message": super::wasi_cloud_messaging::WasiMessagingMessage,
     "cordis:sql/store@0.1.0.connection": super::wasi_cloud_sql::WasiSqlConnection,
     "cordis:sql/store@0.1.0.transaction": super::wasi_cloud_sql::WasiSqlTransaction,
+    "wasmcloud:secrets/store@0.1.0-draft.secret": super::wasi_cloud_secrets::WasiSecretHandle,
   },
   imports: { default: async | trappable },
 });
 pub(super) use self::wasi::blobstore as blobstore_wit;
 pub(super) use self::wasi::messaging as messaging_wit;
+pub(super) use self::wasmcloud::secrets as secrets_wit;
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
 pub struct WasiKvBucket {
@@ -1239,5 +1241,6 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   super::wasi_cloud_blob::add_to_linker(linker)?;
   super::wasi_cloud_messaging::add_to_linker(linker)?;
   super::wasi_cloud_sql::add_to_linker(linker)?;
+  super::wasi_cloud_secrets::add_to_linker(linker)?;
   Ok(())
 }

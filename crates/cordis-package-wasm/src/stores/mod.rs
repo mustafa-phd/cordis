@@ -4,6 +4,8 @@ mod kv;
 #[cfg(feature = "wasi-cloud")]
 mod messaging;
 #[cfg(feature = "wasi-cloud")]
+mod secrets;
+#[cfg(feature = "wasi-cloud")]
 mod sql;
 mod variables;
 mod wal;
@@ -31,6 +33,8 @@ pub use messaging::{
   BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS,
   MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError, MessagingSubscription,
 };
+#[cfg(feature = "wasi-cloud")]
+pub use secrets::{SecretValue, SecretsBackend, SecretsError, SecretsFuture, SecretsStore};
 #[cfg(feature = "wasi-cloud")]
 pub use sql::{
   DEFAULT_MAX_SQL_CONCURRENT_QUERIES, DEFAULT_MAX_SQL_DB_NAME_BYTES, DEFAULT_MAX_SQL_PARAM_BYTES, DEFAULT_MAX_SQL_PARAMS, DEFAULT_MAX_SQL_QUERY_BYTES, DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS,

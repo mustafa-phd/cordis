@@ -26,6 +26,9 @@ world wasi-cloud {
     import wasi:messaging/request-reply@0.2.0-draft;
 
     import cordis:sql/store@0.1.0;
+
+    import wasmcloud:secrets/store@0.1.0-draft;
+    import wasmcloud:secrets/reveal@0.1.0-draft;
 }
 
 world wasi-cloud-sdk {
@@ -50,6 +53,9 @@ world wasi-cloud-sdk {
     import wasi:messaging/request-reply@0.2.0-draft;
 
     import cordis:sql/store@0.1.0;
+
+    import wasmcloud:secrets/store@0.1.0-draft;
+    import wasmcloud:secrets/reveal@0.1.0-draft;
 }
 
 world wasi-cloud-plugin {
