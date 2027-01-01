@@ -1,7 +1,7 @@
 use super::*;
 
 fn tag_of(f: &Field) -> Option<&str> {
-  (f.required && f.default.is_none() && !f.schema.has_refinements() && !f.schema.is_coercing()).then(|| match f.schema.kind() {
+  (f.required && f.default.is_none() && !f.schema.has_refinements() && !f.schema.is_coercing() && f.schema.fallback_value().is_none()).then(|| match f.schema.kind() {
     SchemaKind::String { min_len, max_len, one_of: Some(vs), format, starts_with, ends_with, contains, trim, case }
       if !*trim
         && case.is_none()
@@ -22,7 +22,7 @@ fn detect_tag(variants: &[SchemaType]) -> Option<DetectedTag<'_>> {
   'cand: for (k, _) in first.iter().filter(|(_, f)| tag_of(f).is_some()) {
     let (mut tags, mut table) = (Vec::with_capacity(variants.len()), (variants.len() >= INDEX_THRESHOLD).then(|| SlotTable::with_capacity(variants.len())));
     for var in variants {
-      if var.has_refinements() {
+      if var.has_refinements() || var.fallback_value().is_some() {
         return None;
       }
       let SchemaKind::Object { fields, .. } = var.kind() else { return None };
@@ -99,6 +99,7 @@ impl CompiledSchema {
     match self.nodes[u] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) | CompiledNode::Coerce(t) => (idx == 0).then_some(t),
       CompiledNode::Refine(rid) => (idx == 0).then_some(self.refines[rid as usize].inner),
+      CompiledNode::Fallback(fi) => (idx == 0).then_some(self.fallbacks[fi as usize].0),
       CompiledNode::Pipe(pid) => {
         let (from, to) = self.pipes[pid as usize];
         [from, to].get(idx).copied()
@@ -122,6 +123,7 @@ impl CompiledSchema {
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
       CompiledNode::Refine(rid) => masks[self.refines[rid as usize].inner as usize],
+      CompiledNode::Fallback(fi) => 63 | (masks[self.fallbacks[fi as usize].0 as usize] & MASK_FATAL),
       CompiledNode::Pipe(pid) => {
         let (from, to) = self.pipes[pid as usize];
         masks[from as usize] | (masks[to as usize] & MASK_FATAL)
@@ -134,18 +136,18 @@ impl CompiledSchema {
       },
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
       CompiledNode::AllOf(vspan) => {
-        let (mut kind, mut fatal, mut transformed) = (63u8, 0u8, false);
+        let (mut kind, mut tf_kind, mut fatal, mut has_tf) = (63u8, 0u8, 0u8, false);
         for &(v, _) in self.variant_slice(vspan) {
           let m = masks[v as usize];
           fatal |= m & MASK_FATAL;
-          if !transformed {
+          if (self.node_flags[v as usize] & FLAG_TRANSFORM) != 0 {
+            has_tf = true;
+            tf_kind |= m & 63;
+          } else {
             kind &= m;
-            if (self.node_flags[v as usize] & FLAG_TRANSFORM) != 0 {
-              transformed = true;
-            }
           }
         }
-        kind | fatal
+        (if has_tf { tf_kind } else { kind }) | fatal
       }
       CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
       CompiledNode::Enum(ei) => self.enums[ei as usize].1,
@@ -256,6 +258,7 @@ impl CompiledSchema {
     match self.nodes[i] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Coerce(t) => emit(t),
       CompiledNode::Refine(rid) => emit(self.refines[rid as usize].inner),
+      CompiledNode::Fallback(fi) => emit(self.fallbacks[fi as usize].0),
       CompiledNode::Pipe(pid) => {
         let (from, to) = self.pipes[pid as usize];
         emit(from);
@@ -338,6 +341,21 @@ impl CompiledSchema {
     Some(push_idx(&mut self.tuple_contains, (cn, min_contains.unwrap_or(1), max_contains.unwrap_or(usize::MAX))))
   }
   fn compile_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
+    if depth >= MAX_SCHEMA_DEPTH {
+      self.nodes[idx] = CompiledNode::Limit(false);
+      self.node_names[idx] = "schema";
+      return Some(0);
+    }
+    if let Some(fb) = schema.fallback_value() {
+      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      let flags = self.compile_hooks_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)? | FLAG_TRANSFORM;
+      let fi = push_idx(&mut self.fallbacks, (inner_idx, fb.clone()));
+      (self.node_names[idx], self.nodes[idx], self.node_flags[idx]) = (schema.name(), CompiledNode::Fallback(fi), flags);
+      return Some(flags);
+    }
+    self.compile_hooks_into_slot(idx, schema, depth, defs, hr)
+  }
+  fn compile_hooks_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
     if depth >= MAX_SCHEMA_DEPTH {
       self.nodes[idx] = CompiledNode::Limit(false);
       self.node_names[idx] = "schema";

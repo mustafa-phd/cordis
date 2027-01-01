@@ -225,7 +225,11 @@ impl CompiledSchema {
       checks += 1;
       i = if i + 1 == ds.len() { 0 } else { i + 1 };
     }
-    if dep_mutated && let Some(resolved @ ConfigValue::Object(final_obj)) = cur.as_ref() {
+    if dep_mutated {
+      let Some(resolved) = cur.as_ref() else { return Ok(false) };
+      let ConfigValue::Object(final_obj) = resolved else {
+        return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", resolved.kind())));
+      };
       let (base, fin) = (base_obj.as_slice(), final_obj.as_slice());
       if need_full_reval || clean < ds.len() || fin.len() < base.len() || base.iter().zip(fin).any(|((bk, _), (fk, _))| bk != fk) {
         self.eval_object_slow::<SILENT, ()>(obj, resolved, final_obj, d, steps, 0)?;
@@ -244,10 +248,13 @@ impl CompiledSchema {
         };
         for ((_, bv), (fk, fv)) in base.iter().zip(fin) {
           let changed = match (bv, fv) {
-            (ConfigValue::Object(a), ConfigValue::Object(b)) => !a.ptr_eq(b),
-            (ConfigValue::Array(_), _) => true,
+            (ConfigValue::Null, ConfigValue::Null) => false,
+            (ConfigValue::Bool(a), ConfigValue::Bool(b)) => a != b,
+            (ConfigValue::Int(a), ConfigValue::Int(b)) => a != b,
+            (ConfigValue::Float(a), ConfigValue::Float(b)) => a.to_bits() != b.to_bits(),
             (ConfigValue::String(a), ConfigValue::String(b)) => a != b,
-            _ => std::mem::discriminant(bv) != std::mem::discriminant(fv),
+            (ConfigValue::Object(a), ConfigValue::Object(b)) => !a.ptr_eq(b),
+            _ => true,
           };
           if changed {
             check_entry(fk, fv, steps)?;
@@ -615,6 +622,74 @@ impl CompiledSchema {
     }
     if let Some(m) = matched { Ok(m) } else { self.union_none::<SILENT, M>(union.variants, v, d, steps) }
   }
+  #[inline(never)]
+  fn eval_all_of_carry<const SILENT: bool, M: EvalMode>(&self, vspan: Span, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+    let variants = self.variant_slice(vspan);
+    let last_mutating = variants.iter().rposition(|&(var, _)| (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0).unwrap_or(0);
+    let words = variants.len().div_ceil(64).max(1);
+    let (mut stack_def, mut large_def) = ([0u64; 1], Vec::new());
+    let deferred = if words == 1 { &mut stack_def[..] } else { (large_def.resize(words, 0), &mut large_def[..]).1 };
+    let (mut stack_mut, mut large_mut) = ([0u64; 1], Vec::new());
+    let transformed = if words == 1 { &mut stack_mut[..] } else { (large_mut.resize(words, 0), &mut large_mut[..]).1 };
+    let (mut cur, mut last_changed, mut deferred_err, mut last_deferred) = (None::<ConfigValue>, 0usize, None::<EvalErr>, 0usize);
+    for (i, &(var, _)) in variants.iter().enumerate() {
+      consume_step(steps)?;
+      match self.eval_node::<SILENT, M>(var, cur.as_ref().unwrap_or(v), d + 1, steps) {
+        Ok(m) => {
+          if let Some(next) = m.into_opt() {
+            if (self.node_flags[var as usize] & FLAG_TRANSFORM) != 0 {
+              transformed[i >> 6] |= 1u64 << (i & 63);
+            }
+            (cur, last_changed) = (Some(next), i);
+          }
+        }
+        Err(e) if e.is_fatal() => return Err(e),
+        Err(e) if i < last_mutating => {
+          if deferred_err.is_none() || (cur.is_some() && last_changed > last_deferred) {
+            deferred_err = Some(e);
+          }
+          last_deferred = i;
+          deferred[i >> 6] |= 1u64 << (i & 63);
+        }
+        Err(e) => return Err(if cur.is_none() || last_changed <= last_deferred { deferred_err.unwrap_or(e) } else { e }),
+      }
+    }
+    if let Some(err) = deferred_err
+      && (cur.is_none() || last_changed <= last_deferred)
+    {
+      return Err(err);
+    }
+    if cur.is_some() && last_changed > 0 {
+      let mut reval_changed = false;
+      for (i, &(var, _)) in variants[..last_changed].iter().enumerate() {
+        let bit = 1u64 << (i & 63);
+        if (deferred[i >> 6] & bit) != 0 {
+          consume_step(steps)?;
+          let target = cur.as_ref().unwrap_or(v);
+          if let Some(next) = self.eval_node::<SILENT, M>(var, target, d + 1, steps)?.into_opt() {
+            if (self.node_flags[var as usize] & FLAG_TRANSFORM) != 0 {
+              transformed[i >> 6] |= bit;
+            }
+            cur = Some(next);
+            reval_changed = true;
+          }
+        } else if (transformed[i >> 6] & bit) == 0 {
+          consume_step(steps)?;
+          let target = cur.as_ref().unwrap_or(v);
+          self.eval_val::<SILENT>(var, target, d + 1, steps)?;
+        }
+      }
+      if reval_changed && let Some(ref resolved) = cur {
+        for (i, &(var, _)) in variants.iter().enumerate() {
+          if (transformed[i >> 6] & (1u64 << (i & 63))) == 0 {
+            consume_step(steps)?;
+            self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
+          }
+        }
+      }
+    }
+    Ok(M::from_opt(cur))
+  }
   pub(super) fn eval_node<const SILENT: bool, M: EvalMode>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     use ConfigValue as V;
     loop {
@@ -709,25 +784,14 @@ impl CompiledSchema {
             return self.eval_node::<SILENT, TransformOut>(node, val, d, steps).map(|_| M::default());
           }
           consume_step(steps)?;
-          let (variants, mut cur, mut last_changed) = (self.variant_slice(vspan), None::<ConfigValue>, 0usize);
-          for (i, &(var, _)) in variants.iter().enumerate() {
-            consume_step(steps)?;
-            if !M::CARRY_VALUE {
-              self.eval_val::<SILENT>(var, v, d + 1, steps)?;
-            } else if let Some(next) = self.eval_node::<SILENT, M>(var, cur.as_ref().unwrap_or(v), d + 1, steps)?.into_opt() {
-              (cur, last_changed) = (Some(next), i);
-            }
-          }
-          if M::CARRY_VALUE
-            && let Some(ref resolved) = cur
-            && last_changed > 0
-          {
-            for &(var, _) in &variants[..last_changed] {
+          if !M::CARRY_VALUE {
+            for &(var, _) in self.variant_slice(vspan) {
               consume_step(steps)?;
-              self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
+              self.eval_val::<SILENT>(var, v, d + 1, steps)?;
             }
+            return Ok(M::default());
           }
-          Ok(M::from_opt(cur))
+          self.eval_all_of_carry::<SILENT, M>(vspan, v, d, steps)
         }
         (CompiledNode::Conditional(ci), v) => {
           consume_step(steps)?;
@@ -803,6 +867,15 @@ impl CompiledSchema {
             }
           }
           Ok(M::from_opt(cur))
+        }
+        (CompiledNode::Fallback(fi), v) => {
+          consume_step(steps)?;
+          let (inner, ref fb) = self.fallbacks[fi as usize];
+          match self.eval_node::<true, M>(inner, v, d + 1, steps) {
+            Ok(m) => Ok(m),
+            Err(e) if e.is_fatal() => Err(e),
+            Err(_) => Ok(if M::CARRY_VALUE { M::from_opt(Some(fb.clone())) } else { M::default() }),
+          }
         }
         (CompiledNode::Pipe(pid), v) => {
           let (from, to) = self.pipes[pid as usize];

@@ -577,6 +577,7 @@ enum CompiledNode {
   UnresolvedRef(Span),
   Not(u32),
   Refine(u32),
+  Fallback(u32),
   Coerce(u32),
   Pipe(u32),
   Limit(bool),
@@ -660,6 +661,7 @@ pub struct CompiledSchema {
   refines: Vec<CompiledRefine>,
   refine_fns: Vec<RefineHook>,
   pipes: Vec<(u32, u32)>,
+  fallbacks: Vec<(u32, ConfigValue)>,
   node_names: Vec<&'static str>,
 }
 impl CompiledSchema {
