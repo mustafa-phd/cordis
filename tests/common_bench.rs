@@ -23,20 +23,6 @@ pub(crate) fn median_op_ns(samples: usize, warmup: usize, iters: usize, mut f: i
   times[samples / 2].as_secs_f64() * 1e9 / (iters as f64)
 }
 
-/// Runs one warmup call of `f`, then `rounds` timed calls, returning the median nanoseconds per
-/// `iters` operations performed inside each call to `f`.
-pub(crate) fn median_ns(rounds: usize, iters: u64, mut f: impl FnMut()) -> f64 {
-  f();
-  let mut samples = Vec::with_capacity(rounds);
-  for _ in 0..rounds {
-    let t = Instant::now();
-    f();
-    samples.push(t.elapsed().as_nanos() as f64 / iters as f64);
-  }
-  samples.sort_by(f64::total_cmp);
-  samples[rounds / 2]
-}
-
 /// Runs a 7-sample median microbenchmark and prints `{name:<width} {ns:>10.1} ns/op`.
 pub(crate) fn bench_width(name: &str, width: usize, iters: u32, f: impl FnMut()) -> f64 {
   const SAMPLES: usize = 7;

@@ -2864,35 +2864,7 @@ http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation,
   })
   .await;
 
-  let socks_proxy = spawn_raw_server(move |mut sock| async move {
-    let mut head = [0u8; 2];
-    if sock.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
-      return;
-    }
-    let mut methods = vec![0u8; usize::from(head[1])];
-    if sock.read_exact(&mut methods).await.is_err() {
-      return;
-    }
-    if sock.write_all(&[0x05, 0x00]).await.is_err() {
-      return;
-    }
-    let mut req = [0u8; 4];
-    if sock.read_exact(&mut req).await.is_err() || req[0] != 0x05 || req[1] != 0x01 || req[3] != 0x01 {
-      return;
-    }
-    let mut addr = [0u8; 6];
-    if sock.read_exact(&mut addr).await.is_err() {
-      return;
-    }
-    let ip = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
-    let port = u16::from_be_bytes([addr[4], addr[5]]);
-    let Ok(mut up) = tokio::net::TcpStream::connect((ip, port)).await else { return };
-    if sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
-      return;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
-  })
-  .await;
+  let socks_proxy = spawn_minimal_socks5_relay().await;
 
   let socks_cfg = ProxyConfig::all(format!("socks5://127.0.0.1:{}", socks_proxy.port())).header("X-Proxy-Only", "never-leak-over-socks").custom_http_auth("Bearer never-leak-over-socks");
   let (ctx_s, http_s) = single_worker_http(HttpConfig::new().proxy(socks_cfg));

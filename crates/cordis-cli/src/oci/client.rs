@@ -103,6 +103,13 @@ impl OciClient {
     self.base_url.join(path.trim_start_matches('/')).map(String::from).map_err(|e| format!("failed to build OCI URL `{path}`: {e}"))
   }
 
+  fn basic_auth_header(&self) -> Option<String> {
+    self.creds.as_ref().map(|c| {
+      let raw = format!("{}:{}", c.username, c.password);
+      format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw))
+    })
+  }
+
   fn current_auth_header(&self) -> Option<String> {
     if let Some(ref tok) = self.cached_bearer {
       return Some(format!("Bearer {tok}"));
@@ -110,10 +117,7 @@ impl OciClient {
     if let Some(ref tok) = self.static_token {
       return Some(format!("Bearer {tok}"));
     }
-    self.creds.as_ref().map(|c| {
-      let raw = format!("{}:{}", c.username, c.password);
-      format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw))
-    })
+    self.basic_auth_header()
   }
 
   async fn send_once(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, max_bytes: usize, auth: Option<&str>) -> Result<HttpResponse, String> {
@@ -154,10 +158,7 @@ impl OciClient {
             qp.append_pair("scope", sc);
           }
         }
-        let basic = self.creds.as_ref().map(|c| {
-          let raw = format!("{}:{}", c.username, c.password);
-          format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw))
-        });
+        let basic = self.basic_auth_header();
         let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, basic.as_deref()).await?;
         if !tok_resp.is_success() {
           return Err(format!("OCI token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
@@ -173,10 +174,7 @@ impl OciClient {
         self.cached_bearer = Some(token.clone());
         Some(format!("Bearer {token}"))
       }
-      AuthChallenge::Basic { .. } => self.creds.as_ref().map(|c| {
-        let raw = format!("{}:{}", c.username, c.password);
-        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(raw))
-      }),
+      AuthChallenge::Basic { .. } => self.basic_auth_header(),
     };
     let Some(retry_auth) = retry_auth else {
       return Ok(resp);

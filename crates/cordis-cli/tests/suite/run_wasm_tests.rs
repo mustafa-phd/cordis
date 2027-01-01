@@ -413,6 +413,41 @@ async fn run_wasm_command_with_io_enforces_manifest_allowed_env_ceiling() {
   .await
   .expect_err("disallowed --env key must fail against manifest ceiling");
   assert!(err.contains("capability denied") && err.contains("SECRET_KEY") && err.contains("allowed_env"), "unexpected error: {err}");
+
+  // 3. Explicit host_env with opts.env_allow:
+  //    3a. ALLOWED_KEY succeeds and prints value from host_env.
+  let host_env_with_secret = std::collections::BTreeMap::from([("ALLOWED_KEY".to_owned(), "host-ok".to_owned()), ("SECRET_KEY".to_owned(), "host-secret".to_owned())]);
+  let allow_ok = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&manifest_path)), env_allow: vec!["ALLOWED_KEY".into()], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    Some(&host_env_with_secret),
+  )
+  .await
+  .expect("allowed --env-allow key present in host_env must succeed");
+  assert_eq!(allow_ok.exit_code, 0);
+  assert_eq!(String::from_utf8(allow_ok.stdout).unwrap(), format!("stdin=\nargs={}\nenv=ALLOWED_KEY=host-ok\n", ps(&echo_path)));
+
+  //    3b. SECRET_KEY present in host_env fails fast with capability denial.
+  let allow_denied = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&manifest_path)), env_allow: vec!["SECRET_KEY".into()], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    Some(&host_env_with_secret),
+  )
+  .await
+  .expect_err("disallowed --env-allow key present in host_env must fail with capability denial");
+  assert!(allow_denied.contains("capability denied") && allow_denied.contains("SECRET_KEY") && allow_denied.contains("allowed_env"), "unexpected error: {allow_denied}");
+
+  //    3c. SECRET_KEY absent from host_env succeeds without exposing any secret.
+  let host_env_without_secret = std::collections::BTreeMap::from([("ALLOWED_KEY".to_owned(), "host-ok".to_owned())]);
+  let allow_absent = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&manifest_path)), env_allow: vec!["SECRET_KEY".into()], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    Some(&host_env_without_secret),
+  )
+  .await
+  .expect("absent --env-allow key in host_env must succeed without exposing");
+  assert_eq!(allow_absent.exit_code, 0);
+  assert_eq!(String::from_utf8(allow_absent.stdout).unwrap(), format!("stdin=\nargs={}\nenv=\n", ps(&echo_path)));
 }
 
 fn large_memory_wasi_component_wasm(pages: u32) -> Vec<u8> {
@@ -459,7 +494,7 @@ async fn run_wasm_promotes_manifest_profile_and_clamps_explicit_cli_profile() {
   let unsigned_sidecar_err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, allow_unsigned_wasm: true, ..Default::default() }, None, None)
     .await
     .expect_err("unsigned disk sidecar must not promote profile above Minimal");
-  assert!(unsigned_sidecar_err.contains("memory") || unsigned_sidecar_err.contains("limit") || unsigned_sidecar_err.contains("instantiate"), "unexpected error: {unsigned_sidecar_err}");
+  assert!(unsigned_sidecar_err.contains("memory") || unsigned_sidecar_err.contains("limit"), "unexpected error: {unsigned_sidecar_err}");
 
   // 2b. Validly signed Standard sidecar with matching trust key DOES promote profile after signature verification.
   let sk = dir.path().join("sign.sk");
@@ -494,7 +529,7 @@ async fn run_wasm_promotes_manifest_profile_and_clamps_explicit_cli_profile() {
     run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() }, None, None)
       .await
       .expect_err("tampered sidecar must not promote profile under --allow-unsigned-wasm");
-  assert!(tampered_unsigned_err.contains("memory") || tampered_unsigned_err.contains("limit") || tampered_unsigned_err.contains("instantiate"), "unexpected error: {tampered_unsigned_err}");
+  assert!(tampered_unsigned_err.contains("memory") || tampered_unsigned_err.contains("limit"), "unexpected error: {tampered_unsigned_err}");
   let _ = std::fs::remove_file(&sidecar_path);
   let _ = std::fs::remove_file(dir.path().join("big-mem.wasm.ml-dsa-65.sig"));
 
@@ -512,7 +547,7 @@ async fn run_wasm_promotes_manifest_profile_and_clamps_explicit_cli_profile() {
   )
   .await
   .expect_err("explicit --wasm-profile minimal must clamp Standard manifest");
-  assert!(clamped_err.contains("memory") || clamped_err.contains("limit") || clamped_err.contains("instantiate"), "unexpected error: {clamped_err}");
+  assert!(clamped_err.contains("memory") || clamped_err.contains("limit"), "unexpected error: {clamped_err}");
 
   // 4. Invalid manifest limit overrides fail fast before execution.
   let mut bad_manifest = cordis_package_wasm::WasmPluginManifest::new("bad-limits");

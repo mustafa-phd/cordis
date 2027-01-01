@@ -123,8 +123,52 @@ const SHARED_GO_MOD: &str = "module {{project_name}}\n\ngo 1.23\n\nrequire go.by
 const SHARED_PYPROJECT_TOML: &str =
   "[project]\nname = \"{{project_name}}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = []\n\n[project.optional-dependencies]\ndev = [\"componentize-py>=0.16\"]\n";
 const SHARED_TSCONFIG_JSON: &str = "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"module\": \"ES2022\",\n    \"moduleResolution\": \"bundler\",\n    \"outDir\": \"dist\",\n    \"rootDir\": \"src\",\n    \"strict\": true,\n    \"skipLibCheck\": true\n  },\n  \"include\": [\"src/**/*.ts\"]\n}\n";
-const SHARED_JS_PACKAGE_JSON: &str = "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n";
-const SHARED_TS_PACKAGE_JSON: &str = "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n";
+macro_rules! pkg_json {
+  ($scripts:literal, js) => {
+    concat!(
+      "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n", $scripts,
+      "  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n"
+    )
+  };
+  ($scripts:literal, ts) => {
+    concat!(
+      "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n", $scripts,
+      "  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n"
+    )
+  };
+}
+macro_rules! cordis_host_dts {
+  ($extra:literal) => {
+    concat!(
+      "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n",
+      $extra
+    )
+  };
+}
+const SHARED_JS_PACKAGE_JSON: &str = pkg_json!("", js);
+const SHARED_TS_PACKAGE_JSON: &str = pkg_json!("", ts);
+const SHARED_CORDIS_HOST_DTS: &str = cordis_host_dts!("");
+const SHARED_WASI_CLOUD_DTS: &str = cordis_host_dts!(
+  "\ndeclare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n"
+);
+
+fn render_plugin_yaml_entry(tpl: BuiltinTemplate, id: &str, name_yaml: &str, source_yaml: &str, toolchain: &str, profile: &str) -> String {
+  match tpl {
+    BuiltinTemplate::WasmPlugin => format!(
+      "- id: {id}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  profile: {profile}\n  allowed_provides: [{id}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
+    ),
+    BuiltinTemplate::WasiHttp => format!(
+      "- id: {id}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-http\n  profile: {profile}\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
+    ),
+    BuiltinTemplate::WasiCloud => format!(
+      "- id: {id}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-cloud\n  profile: {profile}\n  allowed_provides: [{id}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n  allowed_messaging_topics:\n    - events.>\n"
+    ),
+    BuiltinTemplate::WasiMessagingHandler => format!(
+      "- id: {id}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-messaging-handler\n  profile: {profile}\n  allowed_messaging_topics:\n    - jobs.echo\n  messaging_topics:\n    - jobs.echo\n"
+    ),
+    BuiltinTemplate::RustApp => String::new(),
+  }
+}
 
 fn polyglot_lang_meta(lang: PluginLang) -> (&'static str, &'static str, bool) {
   match lang {
@@ -139,23 +183,21 @@ fn polyglot_lang_meta(lang: PluginLang) -> (&'static str, &'static str, bool) {
 }
 
 fn polyglot_cordis_yml(lang: PluginLang, tpl: BuiltinTemplate) -> String {
-  let (label, _, _) = polyglot_lang_meta(lang);
-  let (tc, prof) = (lang.name(), lang.default_profile());
-  match tpl {
-    BuiltinTemplate::WasmPlugin => format!(
-      "# Cordis {label} WASM plugin ({{{{project_name}}}}, cordis:plugin@1.0.0)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
-    ),
-    BuiltinTemplate::WasiHttp => format!(
-      "# Cordis {label} WASI HTTP proxy plugin ({{{{project_name}}}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-http\n  profile: {prof}\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
-    ),
-    BuiltinTemplate::WasiCloud => format!(
-      "# Cordis {label} WASI Cloud plugin ({{{{project_name}}}}, cordis:wasi-cloud)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-cloud\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n  allowed_messaging_topics:\n    - events.>\n"
-    ),
-    BuiltinTemplate::WasiMessagingHandler => format!(
-      "# Cordis {label} WASI Messaging handler plugin ({{{{project_name}}}}, wasi:messaging/incoming-handler)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-messaging-handler\n  profile: {prof}\n  allowed_messaging_topics:\n    - jobs.echo\n  messaging_topics:\n    - jobs.echo\n"
-    ),
-    BuiltinTemplate::RustApp => String::new(),
+  if tpl == BuiltinTemplate::RustApp {
+    return String::new();
   }
+  let (label, _, _) = polyglot_lang_meta(lang);
+  let header = match tpl {
+    BuiltinTemplate::WasmPlugin => format!("# Cordis {label} WASM plugin ({{{{project_name}}}}, cordis:plugin@1.0.0)\n"),
+    BuiltinTemplate::WasiHttp => {
+      format!("# Cordis {label} WASI HTTP proxy plugin ({{{{project_name}}}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n")
+    }
+    BuiltinTemplate::WasiCloud => format!("# Cordis {label} WASI Cloud plugin ({{{{project_name}}}}, cordis:wasi-cloud)\n"),
+    BuiltinTemplate::WasiMessagingHandler => format!("# Cordis {label} WASI Messaging handler plugin ({{{{project_name}}}}, wasi:messaging/incoming-handler)\n"),
+    BuiltinTemplate::RustApp => String::new(),
+  };
+  let entry = render_plugin_yaml_entry(tpl, "{{project_name}}", "./build/{{crate_name}}.wasm", ".", lang.name(), lang.default_profile());
+  format!("{header}{entry}")
 }
 
 fn polyglot_readme(lang: PluginLang, tpl: BuiltinTemplate) -> String {
@@ -189,10 +231,7 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
       ),
     ],
     (BuiltinTemplate::WasmPlugin, PluginLang::Js) => &[
-      tf(
-        "package.json",
-        "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"build\": \"npx --no-install jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\"\n  }\n}\n",
-      ),
+      tf("package.json", pkg_json!("  \"scripts\": {\n    \"build\": \"npx --no-install jco componentize src/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n", js)),
       tf(
         "src/plugin.js",
         "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply() { provide('{{project_name}}'); },\n  onEvent(_topic, _payload) {},\n  onCall() { return new Uint8Array(); },\n  dispose() { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
@@ -208,13 +247,13 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     (BuiltinTemplate::WasmPlugin, PluginLang::Ts) => &[
       tf(
         "package.json",
-        "{\n  \"name\": \"{{project_name}}\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"typecheck\": \"npx --no-install tsc --noEmit\",\n    \"build\": \"npx --no-install tsc && npx --no-install jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n  \"devDependencies\": {\n    \"@bytecodealliance/componentize-js\": \"^0.18.0\",\n    \"@bytecodealliance/jco\": \"^1.11.0\",\n    \"typescript\": \"^5.7.0\"\n  }\n}\n",
+        pkg_json!(
+          "  \"scripts\": {\n    \"typecheck\": \"npx --no-install tsc --noEmit\",\n    \"build\": \"npx --no-install tsc && npx --no-install jco componentize dist/plugin.js --wit wit --world-name plugin -o build/{{crate_name}}.wasm\"\n  },\n",
+          ts
+        ),
       ),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
-      tf(
-        "src/wit.d.ts",
-        "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n",
-      ),
+      tf("src/wit.d.ts", SHARED_CORDIS_HOST_DTS),
       tf(
         "src/plugin.ts",
         "import { emit, provide } from 'cordis:plugin/host@1.0.0';\n\nexport const guest = {\n  apply(_config: Uint8Array): void { provide('{{project_name}}'); },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void { try { emit('lifecycle:disposed', new Uint8Array()); } catch {} },\n};\n",
@@ -286,10 +325,7 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     (BuiltinTemplate::WasiCloud, PluginLang::Ts) => &[
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
-      tf(
-        "src/wit.d.ts",
-        "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n\ndeclare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n",
-      ),
+      tf("src/wit.d.ts", SHARED_WASI_CLOUD_DTS),
       tf(
         "src/plugin.ts",
         "import { provide } from 'cordis:plugin/host@1.0.0';\nimport { log } from 'wasi:logging/logging@0.1.0-draft';\n\nexport const guest = {\n  apply(_config: Uint8Array): void {\n    provide('{{project_name}}');\n    log('info', '{{project_name}}', 'initialized');\n  },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void {},\n};\n",
@@ -394,11 +430,14 @@ impl PluginLang {
     CACHE[tpl as usize - 1][self as usize - 1].get_or_init(|| build_polyglot_files(self, tpl))
   }
 }
+fn format_unknown_choice(kind: &str, plural: &str, input: &str, names: &[&str], supported: &str, min_len: usize) -> String {
+  let q = input.to_ascii_lowercase();
+  let h = (q.len() >= min_len).then(|| find_closest_match(&q, names)).flatten().map(|n| format!(" Did you mean \"{n}\"? "));
+  format!("unknown {kind} \"{input}\".{}Supported {plural}: {supported}", h.as_deref().unwrap_or(" "))
+}
 pub fn format_unknown_lang_error(lang: &str) -> String {
-  let q = lang.to_ascii_lowercase();
   let names: Vec<&str> = PLUGIN_LANGS.iter().map(|l| l.name()).collect();
-  let h = find_closest_match(&q, &names).map(|n| format!(" Did you mean \"{n}\"? "));
-  format!("unknown language \"{lang}\".{}Supported languages: {SUPPORTED_PLUGIN_LANGS}", h.as_deref().unwrap_or(" "))
+  format_unknown_choice("language", "languages", lang, &names, SUPPORTED_PLUGIN_LANGS, 1)
 }
 impl BuiltinTemplate {
   pub fn from_name(n: &str) -> Option<Self> {
@@ -456,10 +495,8 @@ pub fn validate_template_rel_path(p: &str) -> Result<PathBuf, String> {
   (!clean.as_os_str().is_empty()).then_some(clean).ok_or_else(err)
 }
 pub fn format_unknown_template_error(tpl: &str) -> String {
-  let q = tpl.to_ascii_lowercase();
   let names: Vec<&str> = BUILTIN_TEMPLATES.iter().map(|t| t.name()).collect();
-  let h = (q.len() >= 2).then(|| find_closest_match(&q, &names)).flatten().map(|n| format!(" Did you mean \"{n}\"? "));
-  format!("unknown template \"{tpl}\".{}Supported templates: {SUPPORTED_TEMPLATE_NAMES}", h.as_deref().unwrap_or(" "))
+  format_unknown_choice("template", "templates", tpl, &names, SUPPORTED_TEMPLATE_NAMES, 2)
 }
 impl Default for ScaffoldOptions {
   fn default() -> Self {
@@ -572,31 +609,7 @@ fn render_add_yaml_snippet(tpl: BuiltinTemplate, lang: PluginLang, cargo: &str, 
   }
   let name_yaml = yaml_scalar(wasm_name);
   let source_yaml = yaml_scalar(rel_dir);
-  let toolchain = lang.name();
-  let profile = lang.default_profile();
-  match tpl {
-    BuiltinTemplate::WasmPlugin => {
-      out.push_str(&format!(
-        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  profile: {profile}\n  allowed_provides: [{cargo}]\n  allowed_events: [lifecycle:disposed]\n  config:\n    greeting: Hello\n"
-      ));
-    }
-    BuiltinTemplate::WasiHttp => {
-      out.push_str(&format!(
-        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-http\n  profile: {profile}\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
-      ));
-    }
-    BuiltinTemplate::WasiCloud => {
-      out.push_str(&format!(
-        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-cloud\n  profile: {profile}\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n  allowed_messaging_topics:\n    - events.>\n"
-      ));
-    }
-    BuiltinTemplate::WasiMessagingHandler => {
-      out.push_str(&format!(
-        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-messaging-handler\n  profile: {profile}\n  allowed_messaging_topics:\n    - jobs.echo\n  messaging_topics:\n    - jobs.echo\n"
-      ));
-    }
-    BuiltinTemplate::RustApp => {}
-  }
+  out.push_str(&render_plugin_yaml_entry(tpl, cargo, &name_yaml, &source_yaml, lang.name(), lang.default_profile()));
   out
 }
 fn merge_plugin_yaml(existing: &str, items: &[cordis_spec::value::ConfigValue], snippet: &str, expected_id: &str, expected_name: &str, expected_source: &str) -> Result<String, String> {
@@ -677,11 +690,14 @@ fn prompt_template_choice<R: BufRead>(header: &str, choices: &[BuiltinTemplate],
     eprintln!("Invalid template selection.");
   }
 }
+fn is_nofollow_symlink_err(e: &std::io::Error) -> bool {
+  cordis_integrity::fs_confinement::is_eloop(e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink"))
+}
 fn probe_target_state(path: &Path) -> ScaffoldRes<TargetState> {
   use TargetState::*;
   match cordis_integrity::fs_confinement::open_path_nofollow(path) {
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NotFound),
-    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => Err("refusing symlink target".into()),
+    Err(e) if is_nofollow_symlink_err(&e) => Err("refusing symlink target".into()),
     Err(e) => Err(e.into()),
     Ok(cordis_integrity::fs_confinement::PathTarget::Dir(dir)) => {
       if dir.entries()?.any(|e| !e.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(".git"))) {
@@ -728,7 +744,7 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       return Err(format!("manifest not found at \"{}\"; run `cordis new` or `cordis init` first, or pass --file <path>", manifest_path.display()).into());
     }
-    Err(e) if cordis_integrity::fs_confinement::is_eloop(&e) || (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("symlink")) => {
+    Err(e) if is_nofollow_symlink_err(&e) => {
       return Err(format!("refusing symlink manifest \"{}\"", manifest_path.display()).into());
     }
     Err(e) => return Err(e.into()),

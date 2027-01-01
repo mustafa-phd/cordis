@@ -182,6 +182,8 @@ impl PostcardWalBackend {
     let file_name = Self::validate_wal_leaf(&path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let parent_dir = create_dir_all_leaf_nofollow(parent, None).map_err(|e| format!("failed to create WAL directory {}: {e}", parent.display()))?;
+    let tmp_prefix = format!(".{}.tmp.", file_name.to_string_lossy());
+    cordis_fs::local::safe_open::sweep_temp_files(&parent_dir, &tmp_prefix).map_err(|e| format!("failed to sweep orphaned KV WAL temp files in {}: {e}", parent.display()))?;
     let mut file =
       Self::open_in_parent(&parent_dir, &file_name, SafeOpenOptions { read: true, ..SafeOpenOptions::append_create() }).map_err(|e| format!("failed to open KV WAL {}: {e}", path.display()))?;
     let mut file_bytes = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", path.display()))?.len();

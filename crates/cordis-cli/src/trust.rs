@@ -251,6 +251,16 @@ pub fn run_trust_inspect(o: &TrustInspectOptions) -> Result<TrustInspectOutput, 
   Ok(TrustInspectOutput { store_path, version: store.version(), active_keys, revoked_key_ids })
 }
 
+fn insert_key_with_optional_signer(
+  store: &mut TrustStore, pk: cordis_integrity::MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>, roles: KeyRoles, signer_name: Option<&str>, err_ctx: &str,
+) -> Result<Blake3Hash, String> {
+  match signer_name {
+    Some(name) => store.insert_with_window_roles_and_signer_name(pk, not_before, expires_at, roles, name),
+    None => store.insert_with_window_and_roles(pk, not_before, expires_at, roles),
+  }
+  .map_err(|e| format!("{err_ctx}: {e}"))
+}
+
 pub fn run_trust_init(o: &TrustInitOptions) -> Result<TrustInitOutput, String> {
   if o.public_key_path.is_none() && (o.role.is_some() || o.not_before.is_some() || o.key_expires_at.is_some() || o.signer_name.is_some()) {
     return Err("`trust init` requires `--public-key <path>` when specifying key metadata (`--role`, `--not-before`, `--key-expires-at`, or `--signer-name`)".to_owned());
@@ -260,12 +270,7 @@ pub fn run_trust_init(o: &TrustInitOptions) -> Result<TrustInitOutput, String> {
   let added_key_id = if let Some(pk_path) = o.public_key_path.as_deref() {
     let pk = load_public_key_file(Path::new(pk_path))?;
     let roles = o.role.as_deref().map_or(Ok(KeyRoles::ROOT), parse_key_roles)?;
-    let id = match o.signer_name.as_deref() {
-      Some(name) => store.insert_with_window_roles_and_signer_name(pk, o.not_before, o.key_expires_at, roles, name),
-      None => store.insert_with_window_and_roles(pk, o.not_before, o.key_expires_at, roles),
-    }
-    .map_err(|e| format!("insert key into trust store: {e}"))?;
-    Some(id)
+    Some(insert_key_with_optional_signer(&mut store, pk, o.not_before, o.key_expires_at, roles, o.signer_name.as_deref(), "insert key into trust store")?)
   } else {
     None
   };
@@ -295,34 +300,15 @@ fn finalize_signed_trust_update(
   let signer_key_id = Some(update.key_id);
   let counter_signer_key_id = update.body.counter_signature.as_ref().map(|c| c.key_id);
   store.apply_signed_update_at(&update, now).map_err(|e| format!("apply {err_label}: {e}"))?;
-  if let Some(out) = out_path {
+  let (out_path, applied, version) = if let Some(out) = out_path {
     let out_path = PathBuf::from(out);
     write_signed_update_atomic(&out_path, &update)?;
-    Ok(TrustUpdateOutput {
-      action: action.into(),
-      store_path,
-      out_path: Some(out_path),
-      applied: false,
-      version: next_version,
-      expires_at: Some(expires_at),
-      target_key_id: Some(target_key_id),
-      signer_key_id,
-      counter_signer_key_id,
-    })
+    (Some(out_path), false, next_version)
   } else {
     write_trust_store_atomic(&store_path, store, true)?;
-    Ok(TrustUpdateOutput {
-      action: action.into(),
-      store_path,
-      out_path: None,
-      applied: true,
-      version: store.version(),
-      expires_at: Some(expires_at),
-      target_key_id: Some(target_key_id),
-      signer_key_id,
-      counter_signer_key_id,
-    })
-  }
+    (None, true, store.version())
+  };
+  Ok(TrustUpdateOutput { action: action.into(), store_path, out_path, applied, version, expires_at: Some(expires_at), target_key_id: Some(target_key_id), signer_key_id, counter_signer_key_id })
 }
 
 pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
@@ -331,11 +317,7 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
   let pk = load_public_key_file(Path::new(&o.public_key_path))?;
   let roles = o.role.as_deref().map_or(Ok(KeyRoles::OPERATIONAL), parse_key_roles)?;
   let mut next_store = store.clone();
-  let key_id = match o.signer_name.as_deref() {
-    Some(name) => next_store.insert_with_window_roles_and_signer_name(pk, o.not_before, o.key_expires_at, roles, name),
-    None => next_store.insert_with_window_and_roles(pk, o.not_before, o.key_expires_at, roles),
-  }
-  .map_err(|e| format!("insert key into trust store: {e}"))?;
+  let key_id = insert_key_with_optional_signer(&mut next_store, pk, o.not_before, o.key_expires_at, roles, o.signer_name.as_deref(), "insert key into trust store")?;
 
   let has_signer = o.root_key_path.is_some() || o.key_env.is_some();
   if !has_signer {
@@ -393,11 +375,7 @@ pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, Str
   ensure(old_id != new_id, || "new root key must be different from the current root key".to_owned())?;
 
   let mut next_store = store.clone();
-  match o.signer_name.as_deref() {
-    Some(name) => next_store.insert_with_window_roles_and_signer_name(new_sk.public_key(), o.not_before, o.key_expires_at, KeyRoles::ROOT, name),
-    None => next_store.insert_with_window_and_roles(new_sk.public_key(), o.not_before, o.key_expires_at, KeyRoles::ROOT),
-  }
-  .map_err(|e| format!("insert new root key: {e}"))?;
+  insert_key_with_optional_signer(&mut next_store, new_sk.public_key(), o.not_before, o.key_expires_at, KeyRoles::ROOT, o.signer_name.as_deref(), "insert new root key")?;
   if o.revoke_old {
     next_store.revoke(old_id);
   } else if !o.keep_old {

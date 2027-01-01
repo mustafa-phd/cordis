@@ -1767,10 +1767,10 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 
   let calls = Arc::new(AtomicUsize::new(0));
   let ctx = Context::new();
-  // Reserve = min_retries_per_sec(1) * ttl_ms(5_000) / 1000 = 5 retry tokens per (host, port), zero deposit ratio.
-  // Fresh (or evicted) bucket -> 1 initial + 5 retries = 6 calls; cached exhausted bucket -> 1 call.
-  let budget = RetryBudgetConfig::new().ttl_ms(5_000).min_retries_per_sec(1).retry_ratio(0.0);
-  let retry = RetryConfig::new().max_retries(6).delay(0).max_delay(0).jitter(false).budget(budget);
+  // Reserve = min_retries_per_sec(1) * ttl_ms(60_000) / 1000 = 60 retry tokens per (host, port), zero deposit ratio.
+  // Fresh (or evicted) bucket -> 1 initial + 60 retries = 61 calls; cached exhausted bucket -> 1 call.
+  let budget = RetryBudgetConfig::new().ttl_ms(60_000).min_retries_per_sec(1).retry_ratio(0.0);
+  let retry = RetryConfig::new().max_retries(61).delay(0).max_delay(0).jitter(false).budget(budget);
   let http = Http::register_with_transport(&ctx, HttpConfig::new().retry(retry), Arc::new(Fail503Transport { calls: Arc::clone(&calls) })).unwrap();
 
   async fn probe(client: &Http, calls: &AtomicUsize, url: &str) -> usize {
@@ -1782,13 +1782,13 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 
   // 1. (host, port) isolation: different ports on the same host maintain independent retry budgets,
   //    while explicit :443 and implicit https:// share the same (host, Some(443)) bucket.
-  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8443/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8443/fail").await, 61);
   assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8443/fail").await, 1);
-  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8444/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8444/fail").await, 61);
   assert_eq!(probe(&http, &calls, "https://port-iso.example.com:8444/fail").await, 1);
-  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:443/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://port-iso.example.com:443/fail").await, 61);
   assert_eq!(probe(&http, &calls, "https://port-iso.example.com/fail").await, 1);
-  assert_eq!(probe(&http, &calls, "http://port-iso.example.com/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "http://port-iso.example.com/fail").await, 61);
 
   // 2. Concurrent shard overflow: 8 threads x 40 distinct hosts = 320 hosts > 16 shards x 16/shard (256 total),
   //    forcing per-shard (> 16) LRU eviction by the pigeonhole principle.
@@ -1815,15 +1815,15 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
   });
 
   // A freshly exhausted MRU host remains cached in its shard (1 call on immediate re-probe).
-  assert_eq!(probe(&http, &calls, "https://overflow-mru.example.com/fail").await, 6);
+  assert_eq!(probe(&http, &calls, "https://overflow-mru.example.com/fail").await, 61);
   assert_eq!(probe(&http, &calls, "https://overflow-mru.example.com/fail").await, 1);
 
-  // Re-probing all 320 hosts must observe at least 320 - 256 = 64 shard evictions (fresh 6-call budgets).
+  // Re-probing all 320 hosts must observe at least 320 - 256 = 64 shard evictions (fresh 61-call budgets).
   let mut evicted = 0usize;
   for id in 0..TOTAL_HOSTS {
     let delta = probe(&http, &calls, &format!("https://overflow-{id}.example.com/fail")).await;
-    assert!(delta == 1 || delta == 6, "unexpected call count {delta} for overflow-{id}");
-    if delta == 6 {
+    assert!(delta == 1 || delta == 61, "unexpected call count {delta} for overflow-{id}");
+    if delta == 61 {
       evicted += 1;
     }
   }
@@ -2531,35 +2531,9 @@ async fn native_worker_graceful_shutdown_while_idle_and_saturated() {
 async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   use std::sync::Arc;
-  use std::sync::atomic::{AtomicUsize, Ordering};
 
-  use crate::common::{http_ok_response, http_with_ntex, timed};
+  use crate::common::{http_with_ntex, spawn_keep_alive_server, timed};
   use cordis_http::{DnsResolveFuture, DnsResolver, HttpConfig, NtexTransportConfig};
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
-
-  async fn spawn_ka_server(body: &'static [u8]) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let accepts_s = Arc::clone(&accepts);
-    let resp = Arc::new(http_ok_response(body, true));
-    let handle = tokio::spawn(async move {
-      while let Ok((mut tcp, _)) = listener.accept().await {
-        accepts_s.fetch_add(1, Ordering::SeqCst);
-        let resp = Arc::clone(&resp);
-        tokio::spawn(async move {
-          let mut buf = [0u8; 4096];
-          while let Ok(n) = tcp.read(&mut buf).await {
-            if n == 0 || tcp.write_all(&resp).await.is_err() {
-              break;
-            }
-          }
-        });
-      }
-    });
-    (port, accepts, handle)
-  }
 
   struct FixedPortResolver(u16);
   impl DnsResolver for FixedPortResolver {
@@ -2569,21 +2543,21 @@ async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
     }
   }
 
-  let (port_a, accepts_a, srv_a) = spawn_ka_server(b"alpha").await;
-  let (port_b, accepts_b, srv_b) = spawn_ka_server(b"beta").await;
+  let srv_a = spawn_keep_alive_server("alpha").await;
+  let srv_b = spawn_keep_alive_server("beta").await;
 
   let (ctx, http) = http_with_ntex(HttpConfig::new().keep_alive(true), NtexTransportConfig::new().workers(2));
 
   // 1. Default DNS keep-alive reuse (borrowed ActiveDns::Default + precomputed ClientPoolKeyRef hash)
-  let direct_url = format!("http://127.0.0.1:{port_a}/ka");
+  let direct_url = srv_a.url_for("/ka");
   for _ in 0..4 {
     assert_eq!(timed(http.get(&direct_url).send(), "direct ka").await.unwrap().text().await.unwrap(), "alpha");
   }
-  assert_eq!(accepts_a.load(Ordering::SeqCst), 1, "default-DNS keep-alive requests must reuse a single connection");
+  assert_eq!(srv_a.accepted_conns(), 1, "default-DNS keep-alive requests must reuse a single connection");
 
   // 2. Two distinct custom DNS resolvers for the same logical hostname stay isolated and each reuses keep-alive
-  let res_a: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(port_a));
-  let res_b: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(port_b));
+  let res_a: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(srv_a.server.port()));
+  let res_b: Arc<dyn DnsResolver> = Arc::new(FixedPortResolver(srv_b.server.port()));
   let iso_url = "http://isolated.fast-hash.test:8080/check";
   for _ in 0..4 {
     let body_a = timed(http.get(iso_url).dns_resolver(Arc::clone(&res_a)).send(), "custom res_a").await.unwrap().text().await.unwrap();
@@ -2591,12 +2565,10 @@ async fn native_fast_hash_keepalive_reuse_and_custom_dns_isolation() {
     assert_eq!(body_a, "alpha");
     assert_eq!(body_b, "beta");
   }
-  assert_eq!(accepts_a.load(Ordering::SeqCst), 2, "res_a must open 1 dedicated pooled connection and reuse it across 4 requests");
-  assert_eq!(accepts_b.load(Ordering::SeqCst), 1, "res_b must open 1 isolated pooled connection and reuse it across 4 requests");
+  assert_eq!(srv_a.accepted_conns(), 2, "res_a must open 1 dedicated pooled connection and reuse it across 4 requests");
+  assert_eq!(srv_b.accepted_conns(), 1, "res_b must open 1 isolated pooled connection and reuse it across 4 requests");
 
   ctx.fiber().dispose().await.unwrap();
-  srv_a.abort();
-  srv_b.abort();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

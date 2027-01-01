@@ -345,13 +345,13 @@ impl PendingWatchQueue {
     !self.is_empty() && self.trie.has_overlap(path)
   }
 
-  fn drain_subtree(&mut self, prefix: &Path, out: &mut Vec<PathBuf>) {
+  fn drain_subtree_with(&mut self, prefix: &Path, mut on_removed: impl FnMut(PathBuf)) {
     if self.is_empty() {
       return;
     }
     let mut removed = 0usize;
     self.trie.drain_subtree(prefix, |p| {
-      out.push(p);
+      on_removed(p);
       removed += 1;
     });
     self.len -= removed;
@@ -360,18 +360,12 @@ impl PendingWatchQueue {
     }
   }
 
+  fn drain_subtree(&mut self, prefix: &Path, out: &mut Vec<PathBuf>) {
+    self.drain_subtree_with(prefix, |p| out.push(p));
+  }
+
   fn remove_subtree(&mut self, prefix: &Path) {
-    if self.is_empty() {
-      return;
-    }
-    let mut removed = 0usize;
-    self.trie.drain_subtree(prefix, |_| {
-      removed += 1;
-    });
-    self.len -= removed;
-    if self.trie.is_empty() {
-      self.fifo.clear();
-    }
+    self.drain_subtree_with(prefix, |_| {});
   }
 }
 

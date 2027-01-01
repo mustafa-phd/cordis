@@ -27,19 +27,23 @@ impl PathDelegation {
     Ok(delegation)
   }
 
-  /// Validates and canonicalizes this delegation in place.
-  pub(super) fn normalize_and_validate(&mut self) -> Result<(), IntegrityError> {
+  fn validate_common(&self) -> Result<(), IntegrityError> {
     validate_delegation_name(&self.name)?;
     if self.roles.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
     }
     check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
-    self.key_ids.sort_unstable();
-    self.key_ids.dedup();
     if self.path_patterns.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must contain at least one path pattern", self.name)));
     }
-    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")?;
+    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")
+  }
+
+  /// Validates and canonicalizes this delegation in place.
+  pub(super) fn normalize_and_validate(&mut self) -> Result<(), IntegrityError> {
+    self.validate_common()?;
+    self.key_ids.sort_unstable();
+    self.key_ids.dedup();
     for pattern in &mut self.path_patterns {
       let normalized = normalize_path_pattern(pattern)?;
       if let Cow::Owned(owned) = normalized {
@@ -51,18 +55,10 @@ impl PathDelegation {
 
   /// Validates that this delegation is already in canonical wire form.
   pub(super) fn validate_canonical(&self) -> Result<(), IntegrityError> {
-    validate_delegation_name(&self.name)?;
-    if self.roles.is_empty() {
-      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
-    }
-    check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
+    self.validate_common()?;
     if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
       return Err(IntegrityError::Serialization(format!("path delegation {:?} key_ids must be strictly sorted and unique", self.name)));
     }
-    if self.path_patterns.is_empty() {
-      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must contain at least one path pattern", self.name)));
-    }
-    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")?;
     for pattern in &self.path_patterns {
       let normalized = normalize_path_pattern(pattern)?;
       if normalized.as_ref() != pattern.as_str() {

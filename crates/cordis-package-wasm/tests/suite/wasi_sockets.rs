@@ -2042,6 +2042,8 @@ async fn wasi_udp_receive_clamps_max_results_and_dns_skip_charges_host_calls() {
   } else {
     None
   };
+  #[cfg(target_os = "linux")]
+  assert!(dns_probe_host.is_some(), "expected ip6-localhost or ip6-loopback to resolve on Linux for DNS skip host-call metering");
   if let Some(probe_host) = dns_probe_host {
     let mem_mod = mem_mod_wat(2, 65536, "");
     let dns_imports = wat_sockets_ip_name_lookup(true, true);

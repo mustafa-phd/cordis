@@ -304,14 +304,17 @@ fn parse_server_plugin_config(v: &ConfigValue) -> Result<(cordis_server::ServerC
       _ => rest.insert(k.clone(), val.clone()),
     }
   }
+  fn decode_opt_section<T: serde::de::DeserializeOwned>(raw: Option<&ConfigValue>, name: &str, decode: fn(&ConfigValue) -> Result<T, String>) -> Result<Option<T>, String> {
+    raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode).transpose().map_err(|e| format!("{name}: {e}"))
+  }
   let config: cordis_server::ServerConfig = decode_cv(&ConfigValue::Object(rest))?;
-  let acl = acl_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::acl::AclConfig>).transpose().map_err(|e| format!("acl: {e}"))?;
-  let cors = cors_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::cors::CorsConfig>).transpose().map_err(|e| format!("cors: {e}"))?;
+  let acl = decode_opt_section(acl_raw, "acl", decode_cv::<cordis_server::acl::AclConfig>)?;
+  let cors = decode_opt_section(cors_raw, "cors", decode_cv::<cordis_server::cors::CorsConfig>)?;
   if let Some(ref c) = cors {
     ensure(!(c.credentials && matches!(c.origin, cordis_server::cors::OriginPolicy::Any)), || "cors: CORS credentials cannot be combined with wildcard origin '*'".to_owned())?;
   }
-  let rate_limit = rl_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::rate_limit::RateLimitConfig>).transpose().map_err(|e| format!("rate_limit: {e}"))?;
-  let static_files = match sf_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(crate::config::extract_config::<OneOrManyStatic>).transpose().map_err(|e| format!("static_files: {e}"))? {
+  let rate_limit = decode_opt_section(rl_raw, "rate_limit", decode_cv::<cordis_server::rate_limit::RateLimitConfig>)?;
+  let static_files = match decode_opt_section(sf_raw, "static_files", crate::config::extract_config::<OneOrManyStatic>)? {
     Some(OneOrManyStatic::One(s)) => vec![s],
     Some(OneOrManyStatic::Many(xs)) => xs,
     None => Vec::new(),
@@ -321,7 +324,7 @@ fn parse_server_plugin_config(v: &ConfigValue) -> Result<(cordis_server::ServerC
     ensure(!r.is_empty(), || "static_files: `root` cannot be empty".to_owned())?;
     ensure(!r.as_bytes().contains(&0), || "static_files: `root` cannot contain NUL bytes".to_owned())?;
   }
-  let tracing = tr_raw.filter(|v| !matches!(v, ConfigValue::Null)).map(decode_cv::<cordis_server::tracing::TracingConfig>).transpose().map_err(|e| format!("tracing: {e}"))?;
+  let tracing = decode_opt_section(tr_raw, "tracing", decode_cv::<cordis_server::tracing::TracingConfig>)?;
   Ok((config, ServerMiddlewareConfig { acl, cors, rate_limit, static_files, tracing }))
 }
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {

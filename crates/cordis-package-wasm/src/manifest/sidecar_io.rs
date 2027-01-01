@@ -23,13 +23,9 @@ pub fn find_wasm_sidecar_manifest(p: &Path) -> Option<PathBuf> {
   if ok(&direct) { Some(direct) } else { alt.filter(|x| ok(x)) }
 }
 fn read_open_regular_file_bounded(file: std::fs::File, path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
-  let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
-  if !file.metadata().map_err(io_err)?.is_file() {
-    return Err(io_err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", path.display()))));
-  }
   let mut buf = Vec::new();
   cordis_fs::local::safe_open::read_bounded_file_into(file, max_bytes, &mut buf).map_err(|e| match e {
-    cordis_fs::local::safe_open::BoundedReadError::Io(source) => io_err(source),
+    cordis_fs::local::safe_open::BoundedReadError::Io(source) => WasmHostError::Io { path: path.to_path_buf(), source },
     cordis_fs::local::safe_open::BoundedReadError::TooLarge(actual) => WasmHostError::FileTooLarge { path: path.to_path_buf(), actual_bytes: actual as u64, max_bytes },
   })?;
   Ok(buf)

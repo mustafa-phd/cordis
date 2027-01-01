@@ -480,40 +480,22 @@ pub fn matches_source_watch_path_with_globs(
   }
   let name = p.file_name().and_then(|n| n.to_str());
   let ext = p.extension().and_then(|e| e.to_str());
-  match tc {
-    PluginToolchain::Rust => {
-      name.is_some_and(|n| matches!(n, "Cargo.toml" | "Cargo.lock" | "build.rs")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "rs" | "toml" | "wit")) || has_extra_ext()
-    }
-    PluginToolchain::C => name.is_some_and(|n| matches!(n, "Makefile" | "CMakeLists.txt")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "c" | "h" | "wit")) || has_extra_ext(),
-    PluginToolchain::Cpp => {
-      name.is_some_and(|n| matches!(n, "Makefile" | "CMakeLists.txt"))
-        || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx" | "c" | "hpp" | "hh" | "h" | "wit"))
-        || has_extra_ext()
-    }
-    PluginToolchain::Go => name.is_some_and(|n| matches!(n, "go.mod" | "go.sum")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "go" | "wit")) || has_extra_ext(),
-    PluginToolchain::Js => name.is_some_and(|n| n == "package.json") || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "js" | "mjs" | "cjs" | "jsx" | "wit")) || has_extra_ext(),
-    PluginToolchain::Ts => {
-      name.is_some_and(|n| matches!(n, "package.json" | "tsconfig.json"))
-        || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "wit"))
-        || has_extra_ext()
-    }
-    PluginToolchain::Python => {
-      name.is_some_and(|n| matches!(n, "pyproject.toml" | "requirements.txt")) || ext.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "py" | "wit")) || has_extra_ext()
-    }
-    PluginToolchain::Auto => {
-      name.is_some_and(|n| {
-        matches!(
-          n,
-          "Cargo.toml" | "Cargo.lock" | "go.mod" | "go.sum" | "pyproject.toml" | "requirements.txt" | "package.json" | "tsconfig.json" | "build.zig" | "build.zig.zon" | "Makefile" | "CMakeLists.txt"
-        )
-      }) || ext.is_some_and(|e| {
-        matches!(
-          e.to_ascii_lowercase().as_str(),
-          "go" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" | "py" | "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx" | "zig" | "rs" | "wit" | "toml" | "sh"
-        )
-      }) || has_extra_ext()
-    }
-  }
+  const WATCH_RULES: &[(PluginToolchain, &[&str], &[&str])] = &[
+    (PluginToolchain::Rust, &["Cargo.toml", "Cargo.lock", "build.rs"], &["rs", "toml", "wit"]),
+    (PluginToolchain::C, &["Makefile", "CMakeLists.txt"], &["c", "h", "wit"]),
+    (PluginToolchain::Cpp, &["Makefile", "CMakeLists.txt"], &["cpp", "cc", "cxx", "c", "hpp", "hh", "h", "wit"]),
+    (PluginToolchain::Go, &["go.mod", "go.sum"], &["go", "wit"]),
+    (PluginToolchain::Js, &["package.json"], &["js", "mjs", "cjs", "jsx", "wit"]),
+    (PluginToolchain::Ts, &["package.json", "tsconfig.json"], &["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "wit"]),
+    (PluginToolchain::Python, &["pyproject.toml", "requirements.txt"], &["py", "wit"]),
+    (
+      PluginToolchain::Auto,
+      &["Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "pyproject.toml", "requirements.txt", "package.json", "tsconfig.json", "build.zig", "build.zig.zon", "Makefile", "CMakeLists.txt"],
+      &["go", "c", "cc", "cpp", "cxx", "h", "hpp", "hh", "py", "js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx", "zig", "rs", "wit", "toml", "sh"],
+    ),
+  ];
+  let (_, names, exts) = WATCH_RULES.iter().find(|(k, _, _)| *k == tc).unwrap_or(&WATCH_RULES[WATCH_RULES.len() - 1]);
+  name.is_some_and(|n| names.contains(&n)) || ext.is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e))) || has_extra_ext()
 }
 pub fn matches_source_watch_path_with_filters(rel_path: &str, tc: PluginToolchain, extra_ext: &[String], extra_ignore: &HashSet<String>, ignore_matcher: Option<&GlobMatcher>) -> bool {
   matches_source_watch_path_with_globs(rel_path, tc, None, extra_ext, extra_ignore, ignore_matcher)
@@ -869,9 +851,9 @@ pub async fn run_build_with_trust_keys(opts: &BuildOptions, exec: BuildExec<'_>,
 
 mod exec;
 mod validate;
-use exec::build_single_plugin_with_timeout;
+use exec::{build_single_plugin_with_timeout, collect_build_trust_keys_with_cache};
 pub use exec::{collect_build_trust_keys, collect_build_trust_keys_for_options};
-pub(crate) use exec::{collect_build_trust_keys_async, collect_build_trust_keys_with_cache, prepare_filtered_builds_async, resolve_filtered_specs_sync};
+pub(crate) use exec::{collect_build_trust_keys_async, prepare_filtered_builds_async, resolve_filtered_specs_sync};
 #[cfg(feature = "json")]
 #[doc(hidden)]
 pub use exec::{format_build_summary_json, format_build_summary_json_compact};

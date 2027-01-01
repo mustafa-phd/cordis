@@ -2119,21 +2119,19 @@ crate::common::mt_test!(cli_build_json_watch_emits_valid_single_line_ndjson_per_
 
   let mut line2 = String::new();
   wr(&go_file, "package main // edit 2\n");
-  let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(300), Duration::from_millis(300));
   let mut rev = 3u32;
-  let n2 = tokio::time::timeout(Duration::from_secs(10), async {
-    loop {
-      tokio::select! {
-        res = reader.read_line(&mut line2) => break res.unwrap(),
-        _ = retry.tick() => {
-          wr(&go_file, format!("package main // edit {rev}\n"));
-          rev += 1;
-        }
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+  let n2 = loop {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    assert!(!remaining.is_zero(), "timed out waiting for rebuild NDJSON line");
+    match tokio::time::timeout(remaining.min(Duration::from_millis(300)), reader.read_line(&mut line2)).await {
+      Ok(res) => break res.unwrap(),
+      Err(_) => {
+        wr(&go_file, format!("package main // edit {rev}\n"));
+        rev += 1;
       }
     }
-  })
-  .await
-  .expect("timed out waiting for rebuild NDJSON line");
+  };
   assert!(n2 > 0, "expected second NDJSON line after editing Go source");
   let v2: serde_json::Value = serde_json::from_str(line2.trim_end()).expect("second watch cycle must be valid single-line JSON");
   assert_eq!(v2["ok"], true);

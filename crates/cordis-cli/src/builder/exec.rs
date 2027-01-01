@@ -220,7 +220,7 @@ fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], c
   }
   Ok(selected)
 }
-pub(crate) fn collect_build_trust_keys_with_cache(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild], cache: Option<&SignKeyCache>) -> BuildResult<Vec<MlDsa65PublicKey>> {
+pub(super) fn collect_build_trust_keys_with_cache(cli_key: Option<&MlDsa65SecretKey>, specs: &[ResolvedPluginBuild], cache: Option<&SignKeyCache>) -> BuildResult<Vec<MlDsa65PublicKey>> {
   let (mut keys, mut seen_ids, mut seen_paths) = (Vec::new(), HashSet::<Blake3Hash>::new(), HashSet::<PathBuf>::new());
   let mut push_unique = |pk: MlDsa65PublicKey| _ = seen_ids.insert(pk.key_id()).then(|| keys.push(pk));
   cli_key.into_iter().for_each(|sk| push_unique(sk.public_key()));

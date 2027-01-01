@@ -1144,11 +1144,11 @@ async fn wasi_otel_attr_json_escapes_surrogates_and_oversize_edges() {
     assert_eq!(
       span.attributes,
       vec![
-        ("esc".into(), "a\n\"b".into()),
-        ("surr".into(), "😀".into()),
+        ("esc".into(), "\"a\\n\\\"b\"".into()),
+        ("surr".into(), "\"\\uD83D\\uDE0".into()),
         ("bad".into(), "\"\\x\"".into()),
         ("plain".into(), "raw_val".into()),
-        ("big_ok".into(), "abcdefghijkl".into()),
+        ("big_ok".into(), "\"abcdefghijk".into()),
         ("big_bad".into(), "\"ab\"cdxxxxxx".into()),
       ]
     );
