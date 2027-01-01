@@ -2,6 +2,7 @@ mod request;
 mod response;
 
 pub use self::request::RequestBody;
+pub(crate) use self::response::CacheCaptureResult;
 pub use self::response::{HttpResponse, ResponseBody};
 
 use crate::{error::HttpError, headers::HttpHeaders};

@@ -42,6 +42,50 @@ mod serde_bytes_body {
   }
 }
 
+#[inline]
+pub(crate) fn normalize_cache_url(raw: &str) -> Cow<'_, str> {
+  let base = memchr::memchr(b'#', raw.as_bytes()).map_or(raw, |h| &raw[..h]);
+  if memchr::memchr(b'@', base.as_bytes()).is_none() {
+    return Cow::Borrowed(base);
+  }
+  if let Some(scheme_end) = base.find("://") {
+    let after_scheme = scheme_end + 3;
+    let rest = &base[after_scheme..];
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    if let Some(at) = rest[..auth_end].rfind('@') {
+      let mut out = String::with_capacity(base.len() - at - 1);
+      out.push_str(&base[..after_scheme]);
+      out.push_str(&rest[at + 1..]);
+      return Cow::Owned(out);
+    }
+  }
+  Cow::Borrowed(base)
+}
+
+fn normalize_cache_url_owned(mut raw: String) -> String {
+  match normalize_cache_url(&raw) {
+    Cow::Owned(s) => s,
+    Cow::Borrowed(b) => {
+      let len = b.len();
+      raw.truncate(len);
+      raw
+    }
+  }
+}
+
+#[inline]
+fn normalize_method_borrowed(method: &str) -> Cow<'_, str> {
+  if method.eq_ignore_ascii_case("GET") {
+    Cow::Borrowed("GET")
+  } else if method.eq_ignore_ascii_case("HEAD") {
+    Cow::Borrowed("HEAD")
+  } else if !method.bytes().any(|b| b.is_ascii_lowercase()) {
+    Cow::Borrowed(method)
+  } else {
+    Cow::Owned(method.to_ascii_uppercase())
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
   pub method: String,
@@ -50,7 +94,11 @@ pub struct CacheKey {
 
 impl CacheKey {
   pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
-    Self { method: method.into(), url: url.into() }
+    let mut method = method.into();
+    if method.bytes().any(|b| b.is_ascii_lowercase()) {
+      method.make_ascii_uppercase();
+    }
+    Self { method, url: normalize_cache_url_owned(url.into()) }
   }
 }
 
@@ -171,12 +219,12 @@ const DEFAULT_SHARDS: usize = 16;
 
 #[inline]
 fn method_cow(method: &str) -> Cow<'static, str> {
-  if method == "GET" {
+  if method.eq_ignore_ascii_case("GET") {
     Cow::Borrowed("GET")
-  } else if method == "HEAD" {
+  } else if method.eq_ignore_ascii_case("HEAD") {
     Cow::Borrowed("HEAD")
   } else {
-    Cow::Owned(method.to_owned())
+    Cow::Owned(method.to_ascii_uppercase())
   }
 }
 
@@ -491,18 +539,23 @@ impl MemoryCacheStore {
   }
 
   pub(crate) fn get_sync(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
-    self.shard_for(url).lock().ok().and_then(|mut g| g.get(method, url, req_headers))
+    let method = normalize_method_borrowed(method);
+    let url = normalize_cache_url(url);
+    self.shard_for(&url).lock().ok().and_then(|mut g| g.get(&method, &url, req_headers))
   }
 
   pub(crate) fn put_sync(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
-    if let Ok(mut g) = self.shard_for(url).lock() {
-      g.put(method, url, entry, resp_cc);
+    let method = normalize_method_borrowed(method);
+    let url = normalize_cache_url(url);
+    if let Ok(mut g) = self.shard_for(&url).lock() {
+      g.put(&method, &url, entry, resp_cc);
     }
   }
 
   pub(crate) fn delete_url_sync(&self, url: &str) {
-    if let Ok(mut g) = self.shard_for(url).lock() {
-      g.delete_url(url);
+    let url = normalize_cache_url(url);
+    if let Ok(mut g) = self.shard_for(&url).lock() {
+      g.delete_url(&url);
     }
   }
 

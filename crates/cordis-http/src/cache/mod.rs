@@ -1,15 +1,18 @@
-pub(crate) mod policy;
+mod policy;
 mod store;
 
 pub use self::policy::{CacheControl, FreshnessDecision, parse_cache_control};
 pub use self::store::{CacheFuture, CacheKey, CachedResponse, HttpCacheStore, MemoryCacheStore, SharedCacheStore};
 
-use crate::body::{HttpRequestMeta, HttpResponse, ResponseBody};
+use crate::body::{CacheCaptureResult, HttpRequestMeta, HttpResponse, ResponseBody};
 use crate::error::{ConfigValidationError, HttpError};
-use bytes::{Bytes, BytesMut};
-use futures_util::stream::{self, StreamExt};
+use crate::headers::{HeaderReplay, HttpHeaders};
+use crate::url::sanitize_parsed_url;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use url::Url;
 
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 1024;
 pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -128,8 +131,8 @@ fn format_u64_stack(mut v: u64, buf: &mut [u8; 20]) -> &str {
   std::str::from_utf8(&buf[i..]).unwrap_or("0")
 }
 
-pub(crate) fn build_cached_http_response(entry: std::sync::Arc<CachedResponse>, method: Cow<'static, str>, age_secs: u64) -> HttpResponse {
-  let (status, status_text, mut headers, body_bytes, url) = match std::sync::Arc::try_unwrap(entry) {
+fn build_cached_http_response(entry: Arc<CachedResponse>, method: Cow<'static, str>, age_secs: u64) -> HttpResponse {
+  let (status, status_text, mut headers, body_bytes, url) = match Arc::try_unwrap(entry) {
     Ok(e) => (e.status, e.status_text, e.headers, e.body, e.url),
     Err(e) => (e.status, e.status_text.clone(), e.headers.clone(), e.body.clone(), e.url.clone()),
   };
@@ -141,36 +144,260 @@ pub(crate) fn build_cached_http_response(entry: std::sync::Arc<CachedResponse>, 
   resp
 }
 
-fn rebuild_response_body(mut rebuilt: ResponseBody, max_body: Option<usize>, trailers: Option<crate::body::TrailersFuture>) -> ResponseBody {
-  rebuilt.set_max_body_bytes(max_body);
-  if let Some(t) = trailers {
-    rebuilt.set_trailers(t);
-  }
-  rebuilt
+#[inline]
+fn only_if_cached_504(method: &str, target: &Url) -> HttpError {
+  HttpError::status_error(method, &sanitize_parsed_url(target), 504, "Gateway Timeout", None)
 }
 
-/// Captures a response body into `Bytes` if and only if its total length does not exceed `limit`.
-/// If the body exceeds `limit`, returns `Ok(None)` and reconstructs `resp.body` as a stream
-/// yielding the already-buffered prefix followed by the remaining chunks without losing data.
-pub(crate) async fn capture_body_up_to(resp: &mut HttpResponse, limit: usize) -> Result<Option<Bytes>, HttpError> {
-  if resp.content_length().is_some_and(|cl| cl > limit as u64) {
-    return Ok(None);
+#[inline]
+fn has_cache_bypass_headers(headers: &HttpHeaders) -> bool {
+  const BYPASS: &[&str] = &["range", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"];
+  BYPASS.iter().any(|h| headers.contains(h))
+}
+
+#[inline]
+fn etag_matches_for_304(stored: &HttpHeaders, resp_304: &HttpHeaders) -> bool {
+  fn norm(s: &str) -> &str {
+    let t = s.trim_ascii();
+    t.strip_prefix("W/").or_else(|| t.strip_prefix("w/")).unwrap_or(t)
   }
-  let max_body = resp.body.max_body_bytes();
-  let trailers = resp.body.take_trailers_receiver();
-  let mut stream = resp.body.into_stream();
-  let mut buf = BytesMut::new();
-  while let Some(next) = stream.next().await {
-    let chunk = next?;
-    if buf.len().saturating_add(chunk.len()) > limit {
-      let prefix = buf.freeze();
-      let combined = stream::iter([Ok(prefix), Ok(chunk)]).chain(stream);
-      resp.body = rebuild_response_body(ResponseBody::from_stream(combined), max_body, trailers);
-      return Ok(None);
+  let Some(resp_etag) = resp_304.get("etag") else { return true };
+  let Some(stored_etag) = stored.get("etag") else { return false };
+  norm(stored_etag) == norm(resp_etag)
+}
+
+pub(crate) struct RedirectedCacheTarget {
+  url: String,
+  sanitized_url: String,
+  method: Cow<'static, str>,
+  headers: HttpHeaders,
+}
+
+impl RedirectedCacheTarget {
+  pub(crate) fn from_url(url: &Url, method: Cow<'static, str>, headers: HttpHeaders) -> Self {
+    Self { url: store::normalize_cache_url(url.as_str()).into_owned(), sanitized_url: sanitize_parsed_url(url), method, headers }
+  }
+
+  pub(crate) fn from_final_url(saved_url: Option<&Url>, resp_url: &str, method: Cow<'static, str>, headers: HttpHeaders) -> Self {
+    match saved_url {
+      Some(u) => Self::from_url(u, method, headers),
+      None => Self { url: store::normalize_cache_url(resp_url).into_owned(), sanitized_url: resp_url.to_owned(), method, headers },
     }
-    buf.extend_from_slice(&chunk);
   }
-  let frozen = buf.freeze();
-  resp.body = rebuild_response_body(ResponseBody::from_bytes(frozen.clone()), max_body, trailers);
-  Ok(Some(frozen))
+}
+
+#[inline]
+pub(crate) fn is_active(store: Option<&SharedCacheStore>, mode: CacheMode, method: &str) -> bool {
+  store.is_some() && (mode != CacheMode::NoStore || policy::is_unsafe_method(method))
+}
+
+pub(crate) enum CacheLookup {
+  Hit(HttpResponse),
+  Miss(CacheTx),
+}
+
+pub(crate) struct CacheTx {
+  store: SharedCacheStore,
+  max_entry_bytes: usize,
+  default_ttl_secs: u64,
+  shared: bool,
+  cache_active: bool,
+  needs_invalidation: bool,
+  method: Cow<'static, str>,
+  key_url: String,
+  sanitized_url: String,
+  req_cc: CacheControl,
+  req_headers: Option<HttpHeaders>,
+  stale_entry: Option<Arc<CachedResponse>>,
+  request_time: u64,
+  redirect_target: Arc<Mutex<Option<RedirectedCacheTarget>>>,
+}
+
+pub(crate) async fn begin_request(
+  store: &SharedCacheStore, cfg: &CacheConfig, mode: CacheMode, method: Cow<'static, str>, target: &Url, base_headers: &mut HttpHeaders, header_replay: &mut Option<HeaderReplay>,
+) -> Result<CacheLookup, HttpError> {
+  let key_url = store::normalize_cache_url(target.as_str()).into_owned();
+  let cache_active = mode != CacheMode::NoStore;
+  let needs_invalidation = policy::is_unsafe_method(&method);
+  let req_cc = if cache_active { policy::parse_cache_control(base_headers) } else { CacheControl::default() };
+  let mut stale_entry = None;
+  if cache_active && policy::is_cacheable_method(&method) {
+    let only_if_cached = mode == CacheMode::OnlyIfCached || req_cc.only_if_cached;
+    let caller_bypass = has_cache_bypass_headers(base_headers);
+    if !caller_bypass
+      && mode != CacheMode::Reload
+      && !req_cc.no_store
+      && let Some(hit) = store.get_entry(&method, &key_url, base_headers).await
+    {
+      let now = policy::now_epoch_secs();
+      let (decision, age) = policy::evaluate_freshness(&req_cc, &hit.resp_cc, hit.entry.initial_age, hit.entry.response_time, hit.entry.freshness_lifetime, now);
+      if decision == FreshnessDecision::Fresh {
+        return Ok(CacheLookup::Hit(build_cached_http_response(hit.entry, method, age)));
+      }
+      if only_if_cached {
+        return Err(only_if_cached_504(method.as_ref(), target));
+      }
+      let mut injected = false;
+      if let Some(etag) = hit.entry.headers.get("etag") {
+        base_headers.set_str("if-none-match", etag);
+        *header_replay = None;
+        injected = true;
+      }
+      if let Some(lm) = hit.entry.headers.get("last-modified") {
+        base_headers.set_str("if-modified-since", lm);
+        *header_replay = None;
+        injected = true;
+      }
+      if injected {
+        stale_entry = Some(hit.entry);
+      }
+    } else if only_if_cached {
+      return Err(only_if_cached_504(method.as_ref(), target));
+    }
+  }
+  let req_headers = (cache_active && policy::is_cacheable_method(&method)).then(|| base_headers.clone());
+  let request_time = if cache_active { policy::now_epoch_secs() } else { 0 };
+  Ok(CacheLookup::Miss(CacheTx {
+    store: store.clone(),
+    max_entry_bytes: cfg.effective_max_entry_bytes(),
+    default_ttl_secs: cfg.effective_default_ttl_secs(),
+    shared: cfg.effective_shared(),
+    cache_active,
+    needs_invalidation,
+    method,
+    key_url,
+    sanitized_url: sanitize_parsed_url(target),
+    req_cc,
+    req_headers,
+    stale_entry,
+    request_time,
+    redirect_target: Arc::new(Mutex::new(None)),
+  }))
+}
+
+struct PendingCacheEntry {
+  store: SharedCacheStore,
+  method: String,
+  key_url: String,
+  status: u16,
+  status_text: String,
+  headers: HttpHeaders,
+  url: String,
+  vary: Vec<(String, String)>,
+  request_time: u64,
+  response_time: u64,
+  initial_age: u64,
+  freshness_lifetime: u64,
+  resp_cc: CacheControl,
+}
+
+impl PendingCacheEntry {
+  async fn commit(self, body: Bytes) {
+    let entry = CachedResponse {
+      status: self.status,
+      status_text: self.status_text,
+      headers: self.headers,
+      body,
+      url: self.url,
+      vary: self.vary,
+      request_time: self.request_time,
+      response_time: self.response_time,
+      initial_age: self.initial_age,
+      freshness_lifetime: self.freshness_lifetime,
+    };
+    self.store.put_entry(&self.method, &self.key_url, entry, self.resp_cc).await;
+  }
+}
+
+impl CacheTx {
+  pub(crate) fn redirect_slot(&self) -> Arc<Mutex<Option<RedirectedCacheTarget>>> {
+    Arc::clone(&self.redirect_target)
+  }
+
+  pub(crate) async fn finish(self, resp: HttpResponse) -> HttpResponse {
+    let redirected = self.redirect_target.lock().ok().and_then(|mut g| g.take());
+    if self.needs_invalidation && resp.status < 400 {
+      self.store.delete_url_fast(&self.key_url).await;
+      if let Some(ref rt) = redirected
+        && policy::is_unsafe_method(&rt.method)
+      {
+        self.store.delete_url_fast(&rt.url).await;
+      }
+    }
+    if !self.cache_active {
+      return resp;
+    }
+    let response_time = policy::now_epoch_secs();
+    if let Some(rt) = redirected {
+      if policy::is_cacheable_method(&rt.method) {
+        let mut hop_rcc = policy::parse_cache_control(&rt.headers);
+        hop_rcc.no_store |= self.req_cc.no_store;
+        self.store_response(&rt.method, &rt.url, &rt.sanitized_url, &rt.headers, &hop_rcc, &resp, response_time).await;
+      }
+    } else if policy::is_cacheable_method(&self.method) {
+      if resp.status == 304
+        && let Some(ref stale_arc) = self.stale_entry
+        && etag_matches_for_304(&stale_arc.headers, &resp.headers)
+      {
+        let mut stale = (**stale_arc).clone();
+        let merged_headers = policy::merge_304_headers(&stale.headers, &resp.headers);
+        let merged_cc = policy::parse_cache_control(&merged_headers);
+        let initial_age = policy::compute_initial_age(&merged_headers, self.request_time, response_time);
+        let freshness_lifetime = policy::compute_freshness_lifetime(&merged_headers, &merged_cc, response_time, self.shared, self.default_ttl_secs);
+        stale.headers = merged_headers;
+        stale.request_time = self.request_time;
+        stale.response_time = response_time;
+        stale.initial_age = initial_age;
+        stale.freshness_lifetime = freshness_lifetime;
+        resp.cancel();
+        if let Some(rh) = self.req_headers.as_ref()
+          && let Some(vary_names) = policy::can_store_response(rh, &self.req_cc, stale.status, &stale.headers, &merged_cc, self.shared)
+        {
+          stale.vary = policy::extract_vary_values(rh, &vary_names);
+          self.store.put_entry(&self.method, &self.key_url, stale.clone(), merged_cc).await;
+        } else {
+          self.store.delete_url_fast(&self.key_url).await;
+        }
+        return build_cached_http_response(Arc::new(stale), self.method, initial_age);
+      } else if resp.status != 304
+        && let Some(rh) = self.req_headers.as_ref()
+      {
+        self.store_response(&self.method, &self.key_url, &self.sanitized_url, rh, &self.req_cc, &resp, response_time).await;
+      }
+    }
+    resp
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn store_response(&self, method: &str, key_url: &str, fallback_url: &str, req_headers: &HttpHeaders, req_cc: &CacheControl, resp: &HttpResponse, response_time: u64) {
+    let resp_cc = policy::parse_cache_control(&resp.headers);
+    let Some(vary_names) = policy::can_store_response(req_headers, req_cc, resp.status, &resp.headers, &resp_cc, self.shared) else {
+      return;
+    };
+    let build_pending = || PendingCacheEntry {
+      store: self.store.clone(),
+      method: method.to_owned(),
+      key_url: key_url.to_owned(),
+      status: resp.status,
+      status_text: resp.status_text.as_ref().to_owned(),
+      headers: resp.headers.clone(),
+      url: if resp.url.is_empty() { fallback_url.to_owned() } else { resp.url.clone() },
+      vary: policy::extract_vary_values(req_headers, &vary_names),
+      request_time: self.request_time,
+      response_time,
+      initial_age: policy::compute_initial_age(&resp.headers, self.request_time, response_time),
+      freshness_lifetime: policy::compute_freshness_lifetime(&resp.headers, &resp_cc, response_time, self.shared, self.default_ttl_secs),
+      resp_cc: resp_cc.clone(),
+    };
+    if method.eq_ignore_ascii_case("HEAD") {
+      build_pending().commit(Bytes::new()).await;
+      return;
+    }
+    if let CacheCaptureResult::Immediate(body_bytes) = resp.body.capture_for_cache(self.max_entry_bytes, || {
+      let pending = build_pending();
+      move |bytes| pending.commit(bytes)
+    }) {
+      build_pending().commit(body_bytes).await;
+    }
+  }
 }
