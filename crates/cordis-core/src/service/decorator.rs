@@ -155,78 +155,78 @@ impl ServiceRegistryInner {
     drop(old);
     invalidated
   }
-  #[cold]
-  pub(super) fn recompose_stale_eager(&self, binding: &Arc<ServiceBinding>) -> Result<AnyArc, CoreError> {
-    let si = self.shard_idx(binding.name_hash, binding.realm);
+  fn recompose_eager_inner(&self, si: usize, name: &str, realm: RealmId, target: Option<&Arc<ServiceBinding>>, invalidate_on_err: bool) -> Result<Option<Option<AnyArc>>, (CoreError, bool)> {
     loop {
+      let binding = match target {
+        Some(b) => Arc::clone(b),
+        None => match self.by_name[si].load().get(name, realm).and_then(|c| c.load_full()) {
+          Some(e) => Arc::clone(&e.binding),
+          None => return Ok(None),
+        },
+      };
       let base_ver = binding.base_ver.load(Ordering::Acquire);
       let base_val = match &read(&binding.val).0 {
         SlotData::Eager(v) => Arc::clone(v),
-        _ => return Err(CoreError::NotProvided(binding.name.as_ref().to_owned())),
-      };
-      let (published, dec_ver) = self.compose_for_slot(&binding.name, binding.realm, base_val)?;
-      let (out, old) = {
-        let (_w, guard) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-        let Some(cur_entry) = guard.get(&binding.name, binding.realm).and_then(|c| c.load_full()) else {
-          return Ok(published);
-        };
-        if cur_entry.binding.id != binding.id {
-          return Ok(published);
-        }
-        match &cur_entry.data {
-          SlotData::StaleEager => {
-            if cur_entry.binding.base_ver.load(Ordering::Acquire) != base_ver || self.decorator_version(&binding.name, binding.realm) != dec_ver {
-              continue;
-            }
-            let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(&published)), ..(*cur_entry).clone() });
-            let written = self.write_slot(si, &guard, &cur_entry.binding.name, binding.realm, cur_entry.typed_key, new_entry);
-            (published, Some(written))
-          }
-          SlotData::Eager(existing) => (Arc::clone(existing), None),
-          _ => (published, None),
-        }
-      };
-      drop(old);
-      return Ok(out);
-    }
-  }
-  fn recompose_eager_slot(&self, name: &str, realm: RealmId, invalidate_on_err: bool) -> Result<SlotPresence, (CoreError, bool)> {
-    let si = self.shard_idx(hash_str_const(name), realm);
-    loop {
-      let Some(entry) = self.by_name[si].load().get(name, realm).and_then(|c| c.load_full()) else {
-        return Ok(SlotPresence::Absent);
-      };
-      let binding = Arc::clone(&entry.binding);
-      let base_ver = binding.base_ver.load(Ordering::Acquire);
-      let base_val = match &read(&binding.val).0 {
-        SlotData::Eager(v) => Arc::clone(v),
-        _ => return Ok(SlotPresence::Deferred),
+        _ => return Ok(Some(None)),
       };
       let dec_ver_before = self.decorator_version(name, realm);
       let (published, dec_ver) = match self.compose_for_slot(name, realm, base_val) {
         Ok(pair) => pair,
         Err(err) => {
-          if self.decorator_version(name, realm) != dec_ver_before {
+          if target.is_none() && self.decorator_version(name, realm) != dec_ver_before {
             continue;
           }
           let invalidated = invalidate_on_err && self.invalidate_eager_slot(si, name, realm, &binding, base_ver, dec_ver_before);
           return Err((err, invalidated));
         }
       };
-      let old = {
+      let (out, old) = {
         let (_w, guard) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-        let Some(cur_entry) = guard.get(name, realm).and_then(|c| c.load_full()) else {
-          return Ok(SlotPresence::Absent);
+        let Some(cur) = guard.get(name, realm).and_then(|c| c.load_full()) else {
+          return Ok(target.map(|_| Some(published)));
         };
-        if cur_entry.binding.id != binding.id || cur_entry.binding.base_ver.load(Ordering::Acquire) != base_ver || self.decorator_version(name, realm) != dec_ver {
+        let same_ver = cur.binding.id == binding.id && cur.binding.base_ver.load(Ordering::Acquire) == base_ver && self.decorator_version(name, realm) == dec_ver;
+        let should_write = if target.is_some() {
+          if cur.binding.id != binding.id {
+            return Ok(Some(Some(published)));
+          }
+          match &cur.data {
+            SlotData::StaleEager if !same_ver => continue,
+            SlotData::StaleEager => true,
+            SlotData::Eager(existing) => return Ok(Some(Some(Arc::clone(existing)))),
+            _ => false,
+          }
+        } else if !same_ver {
           continue;
-        }
-        let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(published), ..(*cur_entry).clone() });
-        self.write_slot(si, &guard, &cur_entry.binding.name, realm, cur_entry.typed_key, new_entry)
+        } else {
+          true
+        };
+        let old = should_write.then(|| {
+          let new_entry = Arc::new(SlotEntry { data: SlotData::Eager(Arc::clone(&published)), ..(*cur).clone() });
+          self.write_slot(si, &guard, &cur.binding.name, realm, cur.typed_key, new_entry)
+        });
+        (published, old)
       };
       drop(old);
-      return Ok(SlotPresence::EagerUpdated);
+      return Ok(Some(Some(out)));
     }
+  }
+  #[cold]
+  pub(super) fn recompose_stale_eager(&self, binding: &Arc<ServiceBinding>) -> Result<AnyArc, CoreError> {
+    let si = self.shard_idx(binding.name_hash, binding.realm);
+    match self.recompose_eager_inner(si, &binding.name, binding.realm, Some(binding), false) {
+      Ok(Some(Some(val))) => Ok(val),
+      Ok(_) => Err(CoreError::NotProvided(binding.name.as_ref().to_owned())),
+      Err((err, _)) => Err(err),
+    }
+  }
+  fn recompose_eager_slot(&self, name: &str, realm: RealmId, invalidate_on_err: bool) -> Result<SlotPresence, (CoreError, bool)> {
+    let si = self.shard_idx(hash_str_const(name), realm);
+    self.recompose_eager_inner(si, name, realm, None, invalidate_on_err).map(|r| match r {
+      None => SlotPresence::Absent,
+      Some(None) => SlotPresence::Deferred,
+      Some(Some(_)) => SlotPresence::EagerUpdated,
+    })
   }
   pub(crate) fn dispose_decorator(&self, ctx: &Context, name: &str, realm: RealmId, id: u64) -> Result<(), CoreError> {
     if self.decorator_registry().remove(name, realm, id) {

@@ -28,6 +28,7 @@ pub use lru::LruCache;
 pub(crate) use {
   chain::{Chain, Key},
   collections::{EffectLabel, IdPath, RealmMap, SingleOrMap, hash_str_const},
+  error::fmt_pending_reasons,
 };
 
 pub mod lock {

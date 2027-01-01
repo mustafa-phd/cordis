@@ -389,9 +389,12 @@ pub(super) struct FastEntryGate<'a> {
 }
 impl<'a> FastEntryGate<'a> {
   #[inline(always)]
+  pub(super) fn is_unscoped_fast_for<P: 'static>(shard_ep: &AtomicU64, snap: &HookSnap) -> bool {
+    TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
+  }
+  #[inline(always)]
   pub(super) fn new<P: 'static>(snap: &'a HookSnap, shard_ep: &'a AtomicU64, scope: &'a Scope) -> Self {
-    let unscoped_fast = TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
-    Self { snap, shard_ep, target_scope: &scope.0, snap_ep: snap.dispose_epoch(), all_unscoped: snap.all_unscoped(), unscoped_fast }
+    Self { snap, shard_ep, target_scope: &scope.0, snap_ep: snap.dispose_epoch(), all_unscoped: snap.all_unscoped(), unscoped_fast: Self::is_unscoped_fast_for::<P>(shard_ep, snap) }
   }
   #[inline(always)]
   pub(super) fn eligible<P: 'static>(&self, i: usize, payload: &P) -> bool {

@@ -842,13 +842,10 @@ impl Context {
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()).filter(|e| !(matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id())) {
         let ex = &ex.binding;
-        let registered = register_contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id() && {
-          let mut cs = lock(&inner.contenders);
-          prune_realm_map(&mut cs, &name, realm, None, Some(weak_alive));
-          cs.with_entry_or_default(Arc::clone(&name), realm, |m| m.insert(fiber.id(), fiber.downgrade()));
-          inner.contender_count.store(cs.len(), Ordering::Release);
-          true
-        };
+        let registered = register_contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id();
+        if registered {
+          inner.register_contenders(fiber, [(&name, realm)]);
+        }
         break (Some((ex.ctx.fiber().name(), registered)), None, slot_entry);
       }
       if matches!(&data, SlotData::Eager(_)) && inner.decorator_version(&name, realm) != dec_ver {
@@ -881,6 +878,14 @@ impl Context {
 }
 
 impl ServiceRegistryInner {
+  fn register_contenders<'a>(&self, fiber: &Fiber, keys: impl IntoIterator<Item = (&'a Arc<str>, RealmId)>) {
+    let (mut cs, weak) = (lock(&self.contenders), fiber.downgrade());
+    for (name, realm) in keys {
+      prune_realm_map(&mut cs, name, realm, None, Some(weak_alive));
+      cs.with_entry_or_default(Arc::clone(name), realm, |m| m.insert(fiber.id(), weak.clone()));
+    }
+    self.contender_count.store(cs.len(), Ordering::Release);
+  }
   #[inline]
   pub(crate) fn is_slot_occupied_by_other(&self, name: &str, realm: RealmId, fiber_id: u64) -> bool {
     self.by_name[self.shard_idx(hash_str_const(name), realm)].load().get(name, realm).and_then(|c| c.load_full()).is_some_and(|e| e.provider.id() != fiber_id)
@@ -913,14 +918,7 @@ impl ServiceRegistryInner {
         }
       }
       if !contended_keys.is_empty() {
-        let mut cs = lock(&self.contenders);
-        let weak = fiber.downgrade();
-        for (name, realm) in &contended_keys {
-          prune_realm_map(&mut cs, name, *realm, None, Some(weak_alive));
-          cs.with_entry_or_default(Arc::clone(name), *realm, |m| m.insert(fiber.id(), weak.clone()));
-        }
-        self.contender_count.store(cs.len(), Ordering::Release);
-        drop(cs);
+        self.register_contenders(fiber, contended_keys.iter().map(|(n, r)| (n, *r)));
         let names = contended_keys.iter().map(|(n, _)| n.as_ref().to_owned()).collect();
         (Err(names), contended_keys)
       } else {

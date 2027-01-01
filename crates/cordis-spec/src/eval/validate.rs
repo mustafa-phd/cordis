@@ -15,22 +15,14 @@ fn all_ints_in_range(arr: &[ConfigValue], min: i64, max: i64) -> bool {
 }
 #[inline]
 fn needs_case(s: &str, case: StringCase) -> bool {
+  let lower = matches!(case, StringCase::Lower);
   if s.is_ascii() {
-    match case {
-      StringCase::Lower => s.bytes().any(|b| b.is_ascii_uppercase()),
-      StringCase::Upper => s.bytes().any(|b| b.is_ascii_lowercase()),
-    }
+    s.bytes().any(|b| if lower { b.is_ascii_uppercase() } else { b.is_ascii_lowercase() })
   } else {
-    match case {
-      StringCase::Lower => s.chars().any(|c| {
-        let mut it = c.to_lowercase();
-        it.next() != Some(c) || it.next().is_some()
-      }),
-      StringCase::Upper => s.chars().any(|c| {
-        let mut it = c.to_uppercase();
-        it.next() != Some(c) || it.next().is_some()
-      }),
+    fn differs(c: char, mut it: impl Iterator<Item = char>) -> bool {
+      it.next() != Some(c) || it.next().is_some()
     }
+    s.chars().any(|c| if lower { differs(c, c.to_lowercase()) } else { differs(c, c.to_uppercase()) })
   }
 }
 impl CompiledSchema {

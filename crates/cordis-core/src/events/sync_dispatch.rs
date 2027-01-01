@@ -1,6 +1,6 @@
 use super::{
   async_dispatch::finish_agg,
-  bus::{EventBus, OnceGuard},
+  bus::{EventBus, FastEntryGate, OnceGuard},
   store::*,
   trace::{TraceAcc, TraceOutput},
   types::*,
@@ -320,7 +320,7 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut &mut E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = snap.fast.as_ref()?.downcast_ref::<FastMutSync<E::Payload>>()?;
     let mut state = (&mut **arg, EventControl::default());
-    if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap) {
       match fast {
         FastSlice::One(f) => return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1)).map(|()| usize::from(state.1.is_propagation_stopped()))),
         FastSlice::Two(pair) => {
@@ -611,8 +611,7 @@ impl EventBus {
       return <SyncModeDispatch as SyncDispatch<E>>::run_fast(shard, snap, scope, &mut payload).map(|res| res.map(|n| (0..n).filter_map(|_| unit_output::<E::Output>()).collect()).map_err(|e| *e));
     }
     let fast = snap.output_fast::<TypedSync<E::Payload, E::Output>>(EventListenerKind::Sync)?;
-    let (snap_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>());
-    if !is_err_rep && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
+    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap) {
       if let FastSlice::One(f) = fast {
         return Some(match std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))) {
           Ok(Ok(v)) => Ok(vec![v]),
@@ -620,17 +619,19 @@ impl EventBus {
           Err(p) => Err(Self::make_agg_err(E::NAME, vec![CoreError::from_panic(p, E::NAME).to_string()])),
         });
       }
+      let snap_ep = snap.dispose_epoch();
       return Some(Self::collect_sync_loop(E::NAME, fast.as_slice(), payload, |idx| {
         idx == 0 || shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, idx)
       }));
     }
-    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
-    let len = if all_unscoped { if is_err_rep { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.cold.scopes.len()) };
-    Some(Self::collect_sync_loop(E::NAME, &slice[..len], payload, |idx| {
-      (all_unscoped || scope_tag_matches(snap.cold.scopes[idx], target_scope))
-        && (!is_err_rep || snap.entries[idx].allows_payload(payload))
-        && (shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, idx))
-    }))
+    let gate = FastEntryGate::new::<E::Payload>(snap, &shard.dispose_epoch, scope);
+    let slice = fast.as_slice();
+    let len = if snap.all_unscoped() {
+      if TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>() { slice.len().min(snap.entries.len()) } else { slice.len() }
+    } else {
+      slice.len().min(snap.cold.scopes.len())
+    };
+    Some(Self::collect_sync_loop(E::NAME, &slice[..len], payload, |idx| gate.eligible(idx, payload)))
   }
   #[cold]
   #[inline(never)]

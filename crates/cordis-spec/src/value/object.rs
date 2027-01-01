@@ -274,18 +274,22 @@ impl ConfigObject {
     let idx = self.pos(key, None)?;
     Some(&mut self.data_mut().0[idx].1)
   }
+  #[inline]
+  fn lookup_entry(entries: &[(String, ConfigValue)], key: &str, indexed: Option<(u64, &SlotTable)>) -> (u64, Result<usize, usize>) {
+    let kb = key.as_bytes();
+    match indexed {
+      None => (0, entries.iter().position(|(k, _)| k.as_bytes() == kb).ok_or(0)),
+      Some((seed, tbl)) => {
+        let h = hash_str_with_seed(key, seed);
+        (h, tbl.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb))
+      }
+    }
+  }
   pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
     let mut write = 0usize;
     let mut indexed = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| (hash_seed(), SlotTable::with_capacity(entries.len())));
     for read in 0..entries.len() {
-      let kb = entries[read].0.as_bytes();
-      let (h, found) = match &indexed {
-        None => (0, entries[..write].iter().position(|(k, _)| k.as_bytes() == kb).ok_or(0)),
-        Some((seed, tbl)) => {
-          let h = hash_str_with_seed(&entries[read].0, *seed);
-          (h, tbl.lookup_or_empty(h, |i| entries[i].0.as_bytes() == kb))
-        }
-      };
+      let (h, found) = Self::lookup_entry(&entries[..write], &entries[read].0, indexed.as_ref().map(|(s, t)| (*s, t)));
       match found {
         Ok(pos) => entries[pos].1 = std::mem::replace(&mut entries[read].1, ConfigValue::Null),
         Err(sp) => {
@@ -304,12 +308,7 @@ impl ConfigObject {
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
     let (key, inner) = (key.into(), self.data_mut());
-    let (h, found) = if inner.1.0.is_empty() {
-      (0, inner.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()).ok_or(0))
-    } else {
-      let h = hash_str_with_seed(&key, hash_seed());
-      (h, inner.1.lookup_or_empty(h, |i| inner.0[i].0.as_bytes() == key.as_bytes()))
-    };
+    let (h, found) = Self::lookup_entry(&inner.0, &key, (!inner.1.0.is_empty()).then(|| (hash_seed(), &inner.1)));
     match found {
       Ok(pos) => inner.0[pos].1 = value,
       Err(sp) => {

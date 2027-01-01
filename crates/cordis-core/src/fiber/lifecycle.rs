@@ -131,35 +131,30 @@ impl Fiber {
     }
     Ok(self.push_internal_disposable(&mut d, InternalDisposer::ScopeStore(store), Some(EffectLabel::Borrowed("scope"))))
   }
-  #[cold]
-  #[inline(never)]
-  fn attach_running_disposable_scoped(&self, ctx: &Context, store: &Arc<ScopeStore>, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
+  fn attach_to_scope_store(&self, store: &Arc<ScopeStore>, disp: Disposable, owned: bool) -> Result<Disposable, CoreError> {
+    store.attach_disposable(disp.clone(), owned).inspect_err(|_| self.cleanup_detached_entry(&disp.entry)).map(|()| disp)
+  }
+  fn check_scope_owned<'a>(&self, ctx: &'a Context) -> Result<Option<&'a Arc<ScopeStore>>, CoreError> {
+    let Some(store) = ctx.inner.scoped_instances.as_ref() else { return Ok(None) };
     if store.is_disposed() {
       return Err(CoreError::Disposed);
     }
-    if ctx.inner.scope_owned_disposables {
-      let d = read(&self.inner.data);
-      self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
-      drop(d);
-      let is_async = !disposer.is_sync();
-      let disp = Disposable { entry: EffectEntry::mk(is_async, Vec::new(), Some(disposer), Some(label), None, None) };
-      if let Err(err) = store.attach_disposable(disp.clone(), true) {
-        self.cleanup_detached_entry(&disp.entry);
-        return Err(err);
-      }
-      return Ok(disp);
-    }
-    self.ensure_derived_root_attached()?;
-    let disp = {
+    Ok(ctx.inner.scope_owned_disposables.then_some(store))
+  }
+  #[cold]
+  #[inline(never)]
+  fn attach_running_disposable_scoped(&self, ctx: &Context, store: &Arc<ScopeStore>, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
+    let owned = self.check_scope_owned(ctx)?.is_some();
+    let disp = if owned {
+      self.ensure_running_gen_locked(&read(&self.inner.data), ctx.generation(), stale)?;
+      Disposable { entry: EffectEntry::mk(!disposer.is_sync(), Vec::new(), Some(disposer), Some(label), None, None) }
+    } else {
+      self.ensure_derived_root_attached()?;
       let mut d = write(&self.inner.data);
       self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
       self.push_internal_disposable(&mut d, disposer, Some(label))
     };
-    if let Err(err) = store.attach_disposable(disp.clone(), false) {
-      self.cleanup_detached_entry(&disp.entry);
-      return Err(err);
-    }
-    Ok(disp)
+    self.attach_to_scope_store(store, disp, owned)
   }
   #[inline]
   pub(super) fn attach_running_disposable(&self, ctx: &Context, disposer: InternalDisposer, label: EffectLabel, stale: bool) -> Result<Disposable, CoreError> {
@@ -570,19 +565,9 @@ impl Fiber {
     }));
   }
   pub(super) fn effect_with_entry<F: FnOnce() -> Result<Arc<EffectEntry>, CoreError>>(&self, ctx: &Context, setup: F) -> Result<Disposable, CoreError> {
-    if let Some(store) = ctx.inner.scoped_instances.as_ref() {
-      if store.is_disposed() {
-        return Err(CoreError::Disposed);
-      }
-      if ctx.inner.scope_owned_disposables {
-        self.assert_running_generation(ctx.generation())?;
-        let disp = Disposable { entry: setup()? };
-        if let Err(err) = store.attach_disposable(disp.clone(), true) {
-          self.cleanup_detached_entry(&disp.entry);
-          return Err(err);
-        }
-        return Ok(disp);
-      }
+    if let Some(store) = self.check_scope_owned(ctx)? {
+      self.assert_running_generation(ctx.generation())?;
+      return self.attach_to_scope_store(store, Disposable { entry: setup()? }, true);
     }
     self.ensure_derived_root_attached()?;
     self.assert_running_generation(ctx.generation())?;
@@ -596,13 +581,7 @@ impl Fiber {
       return Err(CoreError::StaleContext { expected: cur, actual: ctx.generation() });
     }
     let disp = Disposable { entry };
-    if let Some(store) = ctx.inner.scoped_instances.as_ref()
-      && let Err(err) = store.attach_disposable(disp.clone(), false)
-    {
-      self.cleanup_detached_entry(&disp.entry);
-      return Err(err);
-    }
-    Ok(disp)
+    if let Some(store) = ctx.inner.scoped_instances.as_ref() { self.attach_to_scope_store(store, disp, false) } else { Ok(disp) }
   }
   pub fn dispose(&self) -> impl Future<Output = Result<(), CoreError>> + Send + 'static {
     let f = self.clone();

@@ -153,40 +153,35 @@ impl ObjectBuilder {
     })
   }
 }
+macro_rules! impl_num_constructors {
+  ($(($variant:ident, $ty:ty, $base:ident, $range:ident, $excl:ident)),+ $(,)?) => {
+    $(
+      pub const fn $base() -> Self {
+        Self::new(SchemaKind::$variant { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None })
+      }
+      pub const fn $range(min: Option<$ty>, max: Option<$ty>) -> Self {
+        Self::new(SchemaKind::$variant { min, max, exclusive_min: None, exclusive_max: None, multiple_of: None })
+      }
+      pub const fn $excl(exclusive_min: Option<$ty>, exclusive_max: Option<$ty>) -> Self {
+        Self::new(SchemaKind::$variant { min: None, max: None, exclusive_min, exclusive_max, multiple_of: None })
+      }
+    )+
+  };
+}
 impl SchemaType {
   pub const fn boolean() -> Self {
     Self::new(SchemaKind::Boolean)
   }
+  const fn string_with(format: Option<StringFormat>, one_of: Option<Vec<String>>) -> Self {
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of, format, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
+  }
   pub const fn string() -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
+    Self::string_with(None, None)
   }
   pub const fn string_format(format: StringFormat) -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format), starts_with: None, ends_with: None, contains: None, trim: false, case: None })
+    Self::string_with(Some(format), None)
   }
-  const fn int_bounds(min: Option<i64>, max: Option<i64>, exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
-    Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
-  }
-  const fn num_bounds(min: Option<f64>, max: Option<f64>, exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
-    Self::new(SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of: None })
-  }
-  pub const fn number() -> Self {
-    Self::num_bounds(None, None, None, None)
-  }
-  pub const fn integer() -> Self {
-    Self::int_bounds(None, None, None, None)
-  }
-  pub const fn integer_range(min: Option<i64>, max: Option<i64>) -> Self {
-    Self::int_bounds(min, max, None, None)
-  }
-  pub const fn number_range(min: Option<f64>, max: Option<f64>) -> Self {
-    Self::num_bounds(min, max, None, None)
-  }
-  pub const fn integer_exclusive_range(exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
-    Self::int_bounds(None, None, exclusive_min, exclusive_max)
-  }
-  pub const fn number_exclusive_range(exclusive_min: Option<f64>, exclusive_max: Option<f64>) -> Self {
-    Self::num_bounds(None, None, exclusive_min, exclusive_max)
-  }
+  impl_num_constructors!((Number, f64, number, number_range, number_exclusive_range), (Integer, i64, integer, integer_range, integer_exclusive_range));
   pub fn array(items: SchemaType) -> ArrayBuilder {
     ArrayBuilder { items, bounds: SeqBounds::default() }
   }
@@ -208,17 +203,7 @@ impl SchemaType {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self::new(SchemaKind::String {
-      min_len: None,
-      max_len: None,
-      one_of: Some(values.into_iter().map(Into::into).collect()),
-      format: None,
-      starts_with: None,
-      ends_with: None,
-      contains: None,
-      trim: false,
-      case: None,
-    })
+    Self::string_with(None, Some(values.into_iter().map(Into::into).collect()))
   }
   pub fn literal(value: impl Into<ConfigValue>) -> Self {
     Self::new(SchemaKind::Const(value.into()))
