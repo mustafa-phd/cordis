@@ -232,7 +232,7 @@ impl CompiledSchema {
       };
       let (base, fin) = (base_obj.as_slice(), final_obj.as_slice());
       if need_full_reval || clean < ds.len() || fin.len() < base.len() || base.iter().zip(fin).any(|((bk, _), (fk, _))| bk != fk) {
-        self.eval_object_slow::<SILENT, ()>(obj, resolved, final_obj, d, steps, 0)?;
+        self.reval_object::<SILENT>(obj, resolved, final_obj, d, steps, false)?;
       } else {
         let check_entry = |k: &str, v: &ConfigValue, steps: &mut usize| -> Result<(), EvalErr> {
           let node_id = if let Some(fi) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
@@ -244,7 +244,7 @@ impl CompiledSchema {
           } else {
             obj.addl
           };
-          self.eval_val::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))
+          self.reval_node::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))
         };
         for ((_, bv), (fk, fv)) in base.iter().zip(fin) {
           let changed = match (bv, fv) {
@@ -624,6 +624,52 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
+  fn reval_object<const SILENT: bool>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize, check_dep_schemas: bool) -> Result<(), EvalErr> {
+    let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
+    let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
+    check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
+    consume_steps(steps, slice.len())?;
+    let (mut stack, mut large) = ([0u64; 4], Vec::new());
+    let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
+    let mut first_unknown = None::<&str>;
+    for (k, v) in slice {
+      let node_id = if let Some(idx) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
+        seen[idx >> 6] |= 1u64 << (idx & 63);
+        fields[idx].1
+      } else if obj.addl >= ADDL_STRIP {
+        if obj.addl == NO_IDX {
+          first_unknown.get_or_insert(k.as_str());
+        }
+        continue;
+      } else {
+        obj.addl
+      };
+      self.reval_node::<SILENT>(node_id, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
+    }
+    let req_m = &self.bitmasks[obj.masks as usize..obj.masks as usize + mw];
+    for (wi, (&r, &s)) in req_m.iter().zip(seen.iter()).enumerate() {
+      let missing = r & !s;
+      (missing == 0)
+        .then_some(())
+        .ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))?;
+    }
+    first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{u}\""))))?;
+    if obj.dep_reqs.0 != obj.dep_reqs.1 {
+      self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
+    }
+    if check_dep_schemas && obj.dep_schemas.0 != obj.dep_schemas.1 {
+      let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
+      consume_steps(steps, ds.len())?;
+      for dep in ds {
+        if self.has_dep_key(dep.trig_field, dep.trig_span, seen, entries) {
+          self.reval_node::<SILENT>(dep.sub_node, val, d + 1, steps)?;
+        }
+      }
+    }
+    Ok(())
+  }
+  #[cold]
+  #[inline(never)]
   fn reval_node<const SILENT: bool>(&self, mut node: u32, val: &ConfigValue, mut d: usize, steps: &mut usize) -> Result<(), EvalErr> {
     loop {
       if (self.node_flags[node as usize] & FLAG_CUSTOM_TRANSFORM) == 0 {
@@ -658,49 +704,7 @@ impl CompiledSchema {
           let ConfigValue::Object(entries) = val else {
             return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", val.kind())));
           };
-          let obj = &self.objects[oid as usize];
-          let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
-          let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
-          check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
-          consume_steps(steps, slice.len())?;
-          let (mut stack, mut large) = ([0u64; 4], Vec::new());
-          let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
-          let mut first_unknown = None::<&str>;
-          for (k, v) in slice {
-            let node_id = if let Some(idx) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
-              seen[idx >> 6] |= 1u64 << (idx & 63);
-              fields[idx].1
-            } else if obj.addl >= ADDL_STRIP {
-              if obj.addl == NO_IDX {
-                first_unknown.get_or_insert(k.as_str());
-              }
-              continue;
-            } else {
-              obj.addl
-            };
-            self.reval_node::<SILENT>(node_id, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
-          }
-          let req_m = &self.bitmasks[obj.masks as usize..obj.masks as usize + mw];
-          for (wi, (&r, &s)) in req_m.iter().zip(seen.iter()).enumerate() {
-            let missing = r & !s;
-            (missing == 0).then_some(()).ok_or_else(|| {
-              err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0)))
-            })?;
-          }
-          first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{u}\""))))?;
-          if obj.dep_reqs.0 != obj.dep_reqs.1 {
-            self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
-          }
-          if obj.dep_schemas.0 != obj.dep_schemas.1 {
-            let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
-            consume_steps(steps, ds.len())?;
-            for dep in ds {
-              if self.has_dep_key(dep.trig_field, dep.trig_span, seen, entries) {
-                self.reval_node::<SILENT>(dep.sub_node, val, d + 1, steps)?;
-              }
-            }
-          }
-          Ok(())
+          self.reval_object::<SILENT>(&self.objects[oid as usize], val, entries, d, steps, true)
         }
         CompiledNode::Tuple(tid) => {
           let ConfigValue::Array(arr) = val else {
@@ -768,15 +772,18 @@ impl CompiledSchema {
         CompiledNode::Union(uid) => {
           consume_step(steps)?;
           let union = &self.unions[uid as usize];
+          let mut matched = false;
           for &(var, _) in self.variant_slice(union.variants) {
             consume_step(steps)?;
             match self.reval_node::<true>(var, val, d + 1, steps) {
-              Ok(()) => return Ok(()),
+              Ok(()) if !union.exclusive => return Ok(()),
+              Ok(()) if matched => return Err(err_plain::<SILENT>(SchemaErrorCode::OneOfAmbiguous, || format!("value matched more than one oneOf variant for a {}", val.kind()))),
+              Ok(()) => matched = true,
               Err(e) if e.is_fatal() => return Err(e),
               Err(_) => {}
             }
           }
-          self.union_none::<SILENT, ()>(union.variants, val, d, steps)
+          if matched { Ok(()) } else { self.union_none::<SILENT, ()>(union.variants, val, d, steps) }
         }
         CompiledNode::Fallback(_) => Ok(()),
         _ => self.eval_val::<SILENT>(node, val, d, steps),
