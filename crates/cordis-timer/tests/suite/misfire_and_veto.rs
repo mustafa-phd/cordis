@@ -1,0 +1,434 @@
+use crate::common::{adv_ms, clock_now_ms, spawn_child_ctx, yield_until};
+use cordis_core::{Context, EventOptions};
+use cordis_timer::{
+  CronSchedule, CustomTrigger, DailyIntervalUnit, DailyTimeIntervalTrigger, JobOptions, MisfirePolicy, OverlapPolicy, TimeOfDay, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerSchedule,
+  TimerService, TimerStartedEvent, TimerVetoEvent, TimerVetoPayload,
+};
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+#[tokio::test(start_paused = true)]
+async fn misfired_event_at_skip_fire_once_now_and_threshold() {
+  let (root, timer) = (Context::new(), TimerService);
+  let events = Arc::new(Mutex::new(Vec::<TimerMisfiredPayload>::new()));
+  let ev_c = Arc::clone(&events);
+  let _sub = root.on_default::<TimerMisfiredEvent, _>(move |ev| {
+    ev_c.lock().unwrap().push(ev.clone());
+    Ok(())
+  });
+
+  let now_ms = clock_now_ms(&root, &timer);
+
+  // 1. At overdue within misfire_threshold -> no TimerMisfiredEvent, runs normally.
+  let ran_within = Arc::new(AtomicUsize::new(0));
+  let rw = Arc::clone(&ran_within);
+  let h_within = timer
+    .schedule_in(&root, TimerSchedule::At(now_ms - 100), JobOptions::new().with_name("at-within").with_misfire(MisfirePolicy::Skip).with_misfire_threshold(Duration::from_millis(500)), move || {
+      let c = Arc::clone(&rw);
+      async move {
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    })
+    .unwrap();
+  adv_ms(1).await;
+  yield_until(|| !h_within.is_active(), "at-within completed").await;
+  assert_eq!(ran_within.load(Ordering::Acquire), 1);
+  assert!(events.lock().unwrap().is_empty(), "within misfire_threshold must not emit TimerMisfiredEvent");
+
+  // 2. At overdue past misfire_threshold with Skip -> emits TimerMisfiredEvent and skips callback.
+  let now2_ms = clock_now_ms(&root, &timer);
+  let target_skip = now2_ms - 600;
+  let ran_skip = Arc::new(AtomicUsize::new(0));
+  let rs = Arc::clone(&ran_skip);
+  let h_skip = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::At(target_skip),
+      JobOptions::new().with_name("at-skip").with_group("grp-a").with_misfire(MisfirePolicy::Skip).with_misfire_threshold(Duration::from_millis(500)),
+      move || {
+        let c = Arc::clone(&rs);
+        async move {
+          c.fetch_add(1, Ordering::AcqRel);
+        }
+      },
+    )
+    .unwrap();
+  assert!(!h_skip.is_active());
+  assert_eq!(ran_skip.load(Ordering::Acquire), 0);
+  {
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].job_id, h_skip.id());
+    assert_eq!(evs[0].name.as_deref(), Some("at-skip"));
+    assert_eq!(evs[0].group.as_deref(), Some("grp-a"));
+    assert_eq!(evs[0].kind, TimerKind::At);
+    assert_eq!(evs[0].scheduled_fire_time_ms, target_skip);
+    assert_eq!(evs[0].policy, MisfirePolicy::Skip);
+    assert!(evs[0].overdue >= Duration::from_millis(600));
+  }
+
+  // 3. At overdue past misfire_threshold with FireOnceNow -> emits TimerMisfiredEvent AND executes once.
+  let now3_ms = clock_now_ms(&root, &timer);
+  let target_fire = now3_ms - 700;
+  let ran_fire = Arc::new(AtomicUsize::new(0));
+  let rf = Arc::clone(&ran_fire);
+  let h_fire = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::At(target_fire),
+      JobOptions::new().with_name("at-fire-once").with_misfire(MisfirePolicy::FireOnceNow).with_misfire_threshold(Duration::from_millis(500)),
+      move || {
+        let c = Arc::clone(&rf);
+        async move {
+          c.fetch_add(1, Ordering::AcqRel);
+        }
+      },
+    )
+    .unwrap();
+  adv_ms(1).await;
+  yield_until(|| !h_fire.is_active(), "at-fire-once completed").await;
+  assert_eq!(ran_fire.load(Ordering::Acquire), 1);
+  {
+    let evs = events.lock().unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[1].job_id, h_fire.id());
+    assert_eq!(evs[1].kind, TimerKind::At);
+    assert_eq!(evs[1].scheduled_fire_time_ms, target_fire);
+    assert_eq!(evs[1].policy, MisfirePolicy::FireOnceNow);
+    assert!(evs[1].overdue >= Duration::from_millis(700));
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn misfired_event_every_policies_and_threshold() {
+  for policy in [MisfirePolicy::Delay, MisfirePolicy::Skip, MisfirePolicy::Burst, MisfirePolicy::FireOnceNow] {
+    let (root, timer) = (Context::new(), TimerService);
+    let events = Arc::new(Mutex::new(Vec::<TimerMisfiredPayload>::new()));
+    let ev_c = Arc::clone(&events);
+    let _sub = root.on_default::<TimerMisfiredEvent, _>(move |ev| {
+      ev_c.lock().unwrap().push(ev.clone());
+      Ok(())
+    });
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let rx_slot = Arc::new(Mutex::new(Some(rx)));
+    let h = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Every(Duration::from_millis(50)),
+        JobOptions::new().with_name("every-misfire").with_overlap(OverlapPolicy::Skip).with_misfire(policy).with_misfire_threshold(Duration::from_millis(10)),
+        move || {
+          let rx = rx_slot.lock().unwrap().take();
+          async move {
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+          }
+        },
+      )
+      .unwrap();
+
+    // Start run 1 at t=50ms, then hold it for 220ms so elapsed % 50ms (20ms) exceeds the 10ms threshold.
+    adv_ms(50).await;
+    adv_ms(220).await;
+    let _ = tx.send(());
+    tokio::task::yield_now().await;
+    adv_ms(1).await;
+
+    {
+      let evs = events.lock().unwrap();
+      assert!(!evs.is_empty(), "policy {policy:?} must emit TimerMisfiredEvent when overdue past threshold");
+      assert_eq!(evs[0].job_id, h.id());
+      assert_eq!(evs[0].kind, TimerKind::Every);
+      assert_eq!(evs[0].policy, policy);
+      assert!(evs[0].overdue >= Duration::from_millis(100), "expected overdue >= 100ms, got {:?}", evs[0].overdue);
+    }
+
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn misfired_event_cron_and_custom_triggers() {
+  let (root, timer) = (Context::new(), TimerService);
+  let events = Arc::new(Mutex::new(Vec::<TimerMisfiredPayload>::new()));
+  let ev_c = Arc::clone(&events);
+  let _sub = root.on_default::<TimerMisfiredEvent, _>(move |ev| {
+    ev_c.lock().unwrap().push(ev.clone());
+    Ok(())
+  });
+
+  // Cron: every minute (* * * * *), block first run for 3 minutes so next tick is overdue.
+  let (tx_c, rx_c) = oneshot::channel::<()>();
+  let rx_c_slot = Arc::new(Mutex::new(Some(rx_c)));
+  let cron = CronSchedule::parse("* * * * *").unwrap();
+  let h_cron = timer
+    .schedule_in(&root, TimerSchedule::Cron(cron), JobOptions::new().with_name("cron-misfire").with_misfire(MisfirePolicy::Skip), move || {
+      let rx = rx_c_slot.lock().unwrap().take();
+      async move {
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+      }
+    })
+    .unwrap();
+
+  // Custom: DailyTimeIntervalTrigger every 1 second all day, block first run for 5 seconds.
+  let (tx_u, rx_u) = oneshot::channel::<()>();
+  let rx_u_slot = Arc::new(Mutex::new(Some(rx_u)));
+  let daily = DailyTimeIntervalTrigger::new(TimeOfDay::new(0, 0, 0).unwrap(), TimeOfDay::new(23, 59, 59).unwrap(), 1, DailyIntervalUnit::Second).unwrap();
+  let h_custom = timer
+    .schedule_in(&root, TimerSchedule::Custom(CustomTrigger::new(daily)), JobOptions::new().with_name("custom-misfire").with_misfire(MisfirePolicy::Skip), move || {
+      let rx = rx_u_slot.lock().unwrap().take();
+      async move {
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+      }
+    })
+    .unwrap();
+
+  // Advance to trigger both first runs.
+  adv_ms(60_000).await;
+  // Advance 180s while both first runs are blocked so both miss subsequent ticks.
+  adv_ms(180_000).await;
+  let _ = tx_c.send(());
+  let _ = tx_u.send(());
+  tokio::task::yield_now().await;
+  adv_ms(1).await;
+
+  {
+    let evs = events.lock().unwrap();
+    assert!(evs.iter().any(|e| e.job_id == h_cron.id() && e.kind == TimerKind::Cron && e.policy == MisfirePolicy::Skip), "expected Cron misfire event, got {evs:?}");
+    assert!(evs.iter().any(|e| e.job_id == h_custom.id() && e.kind == TimerKind::Custom && e.policy == MisfirePolicy::Skip), "expected Custom misfire event, got {evs:?}");
+  }
+
+  h_cron.cancel();
+  h_custom.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn misfired_event_reentrant_cancel_and_jobs_no_deadlock() {
+  let (root, timer) = (Context::new(), TimerService);
+  let handle_slot = Arc::new(Mutex::new(None::<cordis_timer::TimerHandle>));
+  let observed_jobs = Arc::new(AtomicUsize::new(0));
+  let hs = Arc::clone(&handle_slot);
+  let oj = Arc::clone(&observed_jobs);
+
+  let _sub = root.on_default::<TimerMisfiredEvent, _>(move |_ev| {
+    let list = TimerService.jobs();
+    oj.store(list.len(), Ordering::Release);
+    if let Some(h) = hs.lock().unwrap().as_ref() {
+      h.cancel();
+    }
+    Ok(())
+  });
+
+  let (tx, rx) = oneshot::channel::<()>();
+  let rx_slot = Arc::new(Mutex::new(Some(rx)));
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("reentrant-misfire").with_misfire(MisfirePolicy::Skip), move || {
+      let rx = rx_slot.lock().unwrap().take();
+      async move {
+        if let Some(rx) = rx {
+          let _ = rx.await;
+        }
+      }
+    })
+    .unwrap();
+  *handle_slot.lock().unwrap() = Some(h.clone());
+
+  adv_ms(50).await;
+  adv_ms(200).await;
+  let _ = tx.send(());
+  tokio::task::yield_now().await;
+  adv_ms(1).await;
+
+  assert!(observed_jobs.load(Ordering::Acquire) >= 1);
+  assert!(!h.is_active(), "re-entrant cancel inside TimerMisfiredEvent must cancel the job without deadlocking");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn veto_event_skips_oneshot_after_and_at() {
+  let (root, timer) = (Context::new(), TimerService);
+  let started = Arc::new(AtomicUsize::new(0));
+  let st_c = Arc::clone(&started);
+  let _sub_started = root.on_default::<TimerStartedEvent, _>(move |_| {
+    st_c.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+  });
+
+  let veto_seen = Arc::new(Mutex::new(Vec::<TimerVetoPayload>::new()));
+  let vs = Arc::clone(&veto_seen);
+  let _sub_veto = root.on_default::<TimerVetoEvent, _>(move |ev| {
+    vs.lock().unwrap().push(ev.clone());
+    Ok(Some("maintenance window".to_string()))
+  });
+
+  let ran = Arc::new(AtomicUsize::new(0));
+  let r1 = Arc::clone(&ran);
+  let h_after = timer
+    .schedule_in(&root, TimerSchedule::After(Duration::from_millis(50)), JobOptions::new().with_name("veto-after"), move || {
+      let c = Arc::clone(&r1);
+      async move {
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    })
+    .unwrap();
+
+  let now_ms = clock_now_ms(&root, &timer);
+  let r2 = Arc::clone(&ran);
+  let h_at = timer
+    .schedule_in(&root, TimerSchedule::At(now_ms + 80), JobOptions::new().with_name("veto-at"), move || {
+      let c = Arc::clone(&r2);
+      async move {
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    })
+    .unwrap();
+
+  adv_ms(100).await;
+  yield_until(|| !h_after.is_active() && !h_at.is_active(), "vetoed oneshots finished").await;
+
+  assert_eq!(ran.load(Ordering::Acquire), 0);
+  assert_eq!(started.load(Ordering::Acquire), 0, "vetoed runs must not emit TimerStartedEvent");
+  assert_eq!(h_after.runs(), 0);
+  assert_eq!(h_after.previous_run(), None);
+  assert_eq!(h_at.runs(), 0);
+  assert_eq!(h_at.previous_run(), None);
+
+  {
+    let seen = veto_seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].kind, TimerKind::After);
+    assert_eq!(seen[0].runs, 0);
+    assert!(!seen[0].is_manual_trigger);
+    assert_eq!(seen[1].kind, TimerKind::At);
+    assert_eq!(seen[1].runs, 0);
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn veto_event_skips_repeating_tick_and_advances_next_schedule() {
+  for overlap in [OverlapPolicy::Skip, OverlapPolicy::AllowAll, OverlapPolicy::CancelOther] {
+    let (root, timer) = (Context::new(), TimerService);
+    let veto_enabled = Arc::new(AtomicBool::new(true));
+    let started = Arc::new(AtomicUsize::new(0));
+    let manual_seen = Arc::new(AtomicBool::new(false));
+
+    let st_c = Arc::clone(&started);
+    let _sub_started = root.on_default::<TimerStartedEvent, _>(move |_| {
+      st_c.fetch_add(1, Ordering::AcqRel);
+      Ok(())
+    });
+
+    let ve = Arc::clone(&veto_enabled);
+    let ms = Arc::clone(&manual_seen);
+    let _sub_veto = root.on_default::<TimerVetoEvent, _>(move |ev| {
+      if ev.is_manual_trigger {
+        ms.store(true, Ordering::Release);
+      }
+      if ve.load(Ordering::Acquire) { Ok(Some("skip this tick".to_string())) } else { Ok(None) }
+    });
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&runs);
+    let h = timer
+      .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("veto-repeat").with_overlap(overlap), move || {
+        let c = Arc::clone(&rc);
+        async move {
+          c.fetch_add(1, Ordering::AcqRel);
+        }
+      })
+      .unwrap();
+
+    // Tick 1 at t=50ms -> vetoed.
+    adv_ms(50).await;
+    assert_eq!(runs.load(Ordering::Acquire), 0);
+    assert_eq!(started.load(Ordering::Acquire), 0);
+    assert_eq!(h.runs(), 0);
+    assert_eq!(h.previous_run(), None);
+    assert!(h.is_active(), "vetoed repeating job ({overlap:?}) must stay active");
+
+    // Manual trigger while veto is enabled -> also vetoed, is_manual_trigger == true.
+    assert!(h.trigger());
+    tokio::task::yield_now().await;
+    adv_ms(1).await;
+    assert!(manual_seen.load(Ordering::Acquire));
+    assert_eq!(runs.load(Ordering::Acquire), 0);
+    assert_eq!(h.runs(), 0);
+
+    // Disable veto -> next scheduled tick runs normally.
+    veto_enabled.store(false, Ordering::Release);
+    adv_ms(50).await;
+    assert_eq!(runs.load(Ordering::Acquire), 1, "subsequent unvetoed tick must run for {overlap:?}");
+    assert_eq!(started.load(Ordering::Acquire), 1);
+    assert_eq!(h.runs(), 1);
+    assert!(h.previous_run().is_some());
+
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn veto_priority_short_circuit_cross_fiber_and_listener_disposal() {
+  let (root, timer) = (Context::new(), TimerService);
+  let (_lf, listener_fiber) = spawn_child_ctx(&root).await;
+  let (_jf, job_fiber) = spawn_child_ctx(&root).await;
+
+  let high_calls = Arc::new(AtomicUsize::new(0));
+  let low_calls = Arc::new(AtomicUsize::new(0));
+
+  let lc = Arc::clone(&low_calls);
+  let _sub_low = listener_fiber.on_default::<TimerVetoEvent, _>(move |_ev| {
+    lc.fetch_add(1, Ordering::AcqRel);
+    Ok(Some("low-priority veto".to_string()))
+  });
+  let hc = Arc::clone(&high_calls);
+  let _sub_high = listener_fiber.on::<TimerVetoEvent, _>(
+    move |_ev| {
+      hc.fetch_add(1, Ordering::AcqRel);
+      Ok(Some("high-priority veto".to_string()))
+    },
+    EventOptions::prepend(),
+  );
+
+  let runs = Arc::new(AtomicUsize::new(0));
+  let rc = Arc::clone(&runs);
+  let h = timer
+    .schedule_in(&job_fiber, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("cross-fiber-veto"), move || {
+      let c = Arc::clone(&rc);
+      async move {
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    })
+    .unwrap();
+
+  // Tick 1: cross-fiber veto fires; high-priority listener short-circuits low-priority listener.
+  adv_ms(50).await;
+  assert_eq!(runs.load(Ordering::Acquire), 0);
+  assert_eq!(high_calls.load(Ordering::Acquire), 1);
+  assert_eq!(low_calls.load(Ordering::Acquire), 0, "bail must short-circuit lower-priority veto listeners");
+
+  // Dispose the listener fiber -> hooks automatically removed -> tick 2 executes normally.
+  listener_fiber.fiber().dispose().await.unwrap();
+  adv_ms(50).await;
+  assert_eq!(runs.load(Ordering::Acquire), 1, "after listener fiber disposal, job must run unvetoed");
+  assert_eq!(high_calls.load(Ordering::Acquire), 1);
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}

@@ -15,6 +15,8 @@ mod absolute_oneshot;
 #[cfg(not(target_arch = "wasm32"))]
 mod allow_all_caps;
 #[cfg(not(target_arch = "wasm32"))]
+mod async_sleep_interval;
+#[cfg(not(target_arch = "wasm32"))]
 mod cron_serial_overlap;
 mod custom_trigger;
 mod daily_interval_trigger;
@@ -27,6 +29,8 @@ mod interrupt;
 mod lifecycle_events;
 #[cfg(not(target_arch = "wasm32"))]
 mod memory_reclamation;
+#[cfg(not(target_arch = "wasm32"))]
+mod misfire_and_veto;
 #[cfg(not(target_arch = "wasm32"))]
 mod misfire_threshold_and_priority;
 mod regressions_and_tzif;

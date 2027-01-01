@@ -335,8 +335,7 @@ impl JobState {
   #[inline]
   pub(super) fn record_run(&self, ts_ms: i64) -> (u64, Option<i64>) {
     let prev = self.previous_run_ms.swap(ts_ms, Ordering::AcqRel);
-    let next = self.runs.load(Ordering::Relaxed).wrapping_add(1);
-    self.runs.store(next, Ordering::Release);
+    let next = self.runs.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     (next, (prev != NONE_TS).then_some(prev))
   }
   pub(super) fn finish_oneshot(&self, completed_normally: bool, shard: &Shard, sched: &Scheduler) -> bool {

@@ -1,11 +1,11 @@
+use super::{CustomTrigger, MS_PER_DAY, Trigger, TriggerContext, next_target_ms};
 #[cfg(feature = "cron-tz")]
-use super::MAX_DST_SKIP_ITERATIONS;
-use super::{CustomTrigger, MS_PER_DAY, Trigger, TriggerContext};
+use super::{MAX_DST_SKIP_ITERATIONS, first_at_or_after};
 #[cfg(not(feature = "cron-tz"))]
 use crate::cron::check_utc_offset;
 use crate::cron::{CronError, cron_err, dow_from_days, next_dow_delta};
 #[cfg(feature = "cron-tz")]
-use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution};
+use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
@@ -383,22 +383,6 @@ impl DailyTimeIntervalTrigger {
     let init_seg = self.timezone.segment_at_utc_cached(target_utc_secs, &mut seg_cache)?;
     let target_local_ms = i128::from(target) + i128::from(init_seg.offset_secs) * 1_000;
 
-    let first_at_or_after = |res: LocalResolution| -> Option<i64> {
-      match res {
-        LocalResolution::Skipped => None,
-        LocalResolution::Single(ts) => (ts >= target).then_some(ts),
-        LocalResolution::Double(t1, t2) => {
-          if t1 >= target {
-            Some(t1)
-          } else if t2 >= target {
-            Some(t2)
-          } else {
-            None
-          }
-        }
-      }
-    };
-
     let mut best: Option<i64> = None;
 
     // 1. Primary search from target_local_ms, jumping O(1) over DST gaps and first-pass folds.
@@ -407,7 +391,7 @@ impl DailyTimeIntervalTrigger {
       let (day, slot) = self.next_local_slot_at_or_after(cursor_local)?;
       let local_ms = self.local_ms_for(day, slot);
       let res = self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)?;
-      if let Some(ts) = first_at_or_after(res) {
+      if let Some(ts) = first_at_or_after(res, target) {
         best = Some(ts);
         break;
       }
@@ -446,7 +430,7 @@ impl DailyTimeIntervalTrigger {
       {
         let lms = self.local_ms_for(d, s);
         if lms < fold_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(first_at_or_after)
+          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| first_at_or_after(res, target))
         {
           best = Some(best.map_or(ts, |b| b.min(ts)));
         }
@@ -460,7 +444,7 @@ impl DailyTimeIntervalTrigger {
       if let Some((d, s)) = self.next_local_slot_at_or_after(gap_start_local) {
         let lms = self.local_ms_for(d, s);
         if lms < gap_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(first_at_or_after)
+          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| first_at_or_after(res, target))
         {
           best = Some(best.map_or(ts, |b| b.min(ts)));
         }
@@ -480,10 +464,7 @@ impl From<DailyTimeIntervalTrigger> for CustomTrigger {
 impl Trigger for DailyTimeIntervalTrigger {
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {
     ret_if!(self.repeat_count.is_some_and(|limit| ctx.runs > limit), None);
-    let target = match ctx.last_scheduled_ms {
-      Some(last) => last.checked_add(1)?,
-      None => ctx.now_ms,
-    };
+    let target = next_target_ms(ctx)?;
     #[cfg(feature = "cron-tz")]
     {
       match &self.timezone {
@@ -498,16 +479,5 @@ impl Trigger for DailyTimeIntervalTrigger {
     }
   }
 
-  #[cfg(feature = "cron-tz")]
-  fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
-    ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
-    let mut updated = self.clone();
-    if let Some(tz) = timezone {
-      updated = updated.with_timezone(tz.clone())?;
-    }
-    if let Some(policy) = dst_policy {
-      updated = updated.with_dst_policy(policy);
-    }
-    Ok(Some(updated.into_custom()))
-  }
+  impl_apply_timezone_options!();
 }
