@@ -498,4 +498,10 @@ impl WalkBackend for MemWalkBackend<'_> {
       Ok(Some(WalkSymTarget { canonical: key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), entry_type: et, target_dir: target_key, stats: Some(target_entry.stats()) }))
     })())
   }
+  fn read_gitignore(&self, dir: &String, _dir_url: &Url) -> impl Future<Output = Option<String>> {
+    std::future::ready(self.store.and_then(|s| s.entries.get(&join_key(dir, ".gitignore"))).and_then(Entry::file_node).and_then(|n| {
+      let g = read(n);
+      (g.data.len() <= crate::service::MAX_GITIGNORE_BYTES).then(|| std::str::from_utf8(&g.data).ok().map(str::to_owned)).flatten()
+    }))
+  }
 }

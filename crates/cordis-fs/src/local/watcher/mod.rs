@@ -378,6 +378,24 @@ impl DebounceQueue {
   }
 }
 
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DirIdentity = PathBuf;
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+  }
+  #[cfg(not(unix))]
+  {
+    std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
+  }
+}
+
 struct Subscriber {
   id: u64,
   hub_epoch: u64,
@@ -399,6 +417,7 @@ struct Subscriber {
   scheduled_due: Option<Instant>,
   known_dirs: KnownDirs,
   pending_seed: VecDeque<(PathBuf, usize)>,
+  seed_visited: FastHashSet<DirIdentity>,
   weak: Weak<Watcher>,
   last_refresh_gen: u64,
   last_refresh_ok: bool,
@@ -446,6 +465,18 @@ impl Subscriber {
   }
   fn queue_seed(&mut self, start: PathBuf, start_depth: usize) {
     if !self.is_file {
+      if self.follow_symlinks && self.conf.is_none() {
+        if self.pending_seed.is_empty()
+          && let Some(id) = dir_identity(&self.root)
+        {
+          self.seed_visited.insert(id);
+        }
+        if start != self.root
+          && let Some(id) = dir_identity(&start)
+        {
+          self.seed_visited.insert(id);
+        }
+      }
       self.pending_seed.push_back((start, start_depth));
     }
   }
@@ -482,14 +513,23 @@ impl Subscriber {
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let follow = self.follow_symlinks;
-        rd.flatten()
-          .filter_map(|e| {
-            let ft = e.file_type().ok()?;
-            let path = e.path();
-            let is_dir = (ft.is_dir() && !ft.is_symlink()) || (follow && ft.is_symlink() && std::fs::canonicalize(&path).is_ok_and(|canon| canon.is_dir() && !path.starts_with(&canon)));
-            is_dir.then_some(path)
-          })
-          .collect()
+        let mut dirs = Vec::new();
+        for e in rd.flatten() {
+          let Ok(ft) = e.file_type() else { continue };
+          let path = e.path();
+          if !follow {
+            if ft.is_dir() && !ft.is_symlink() {
+              dirs.push(path);
+            }
+          } else if (ft.is_dir() || ft.is_symlink())
+            && self.filter_ok(&path, None)
+            && let Some(id) = dir_identity(&path)
+            && self.seed_visited.insert(id)
+          {
+            dirs.push(path);
+          }
+        }
+        dirs
       };
       for p in subdirs {
         if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
@@ -500,6 +540,9 @@ impl Subscriber {
           self.pending_seed.push_back((p, depth + 1));
         }
       }
+    }
+    if self.pending_seed.is_empty() && !self.seed_visited.is_empty() {
+      self.seed_visited = FastHashSet::default();
     }
     !self.pending_seed.is_empty()
   }
@@ -697,6 +740,7 @@ pub(in crate::local) fn watch_path_with_root(
     scheduled_due: None,
     known_dirs,
     pending_seed: VecDeque::new(),
+    seed_visited: FastHashSet::default(),
     weak: Arc::downgrade(watcher),
     last_refresh_gen: 0,
     last_refresh_ok: true,

@@ -149,6 +149,10 @@ impl GlobMatcher {
     *cost = self.cost;
     res
   }
+  pub(crate) fn push_gitignore_pattern(&mut self, raw: &str) -> FsResult<()> {
+    self.cost = 0;
+    self.push_raw(raw, false)
+  }
   #[inline]
   fn record_prune_prefix(&mut self, prefix: Option<&str>) {
     if !self.prune_disabled {
