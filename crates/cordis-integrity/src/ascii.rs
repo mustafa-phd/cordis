@@ -41,7 +41,7 @@ pub const DEC_DIGITS_LUT: &[u8; 200] = b"\
 4041424344454647484950515253545556575859\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
-#[inline]
+#[inline(always)]
 fn fmt_u64_into<const N: usize>(mut v: u64, buf: &mut [u8; N]) -> usize {
   let mut i = N;
   while v >= 100 {
@@ -62,26 +62,24 @@ fn fmt_u64_into<const N: usize>(mut v: u64, buf: &mut [u8; N]) -> usize {
   }
   i
 }
-#[inline]
+#[inline(always)]
 pub fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &[u8] {
   let i = fmt_u64_into(v, buf);
   &buf[i..]
 }
-#[inline]
+#[inline(always)]
 pub fn push_u64(out: &mut String, v: u64) {
   let mut buf = [0u8; 20];
-  let bytes = fmt_u64(v, &mut buf);
-  out.reserve(bytes.len());
-  for &b in bytes {
-    out.push((b & 0x7f) as char);
+  if let Ok(s) = core::str::from_utf8(fmt_u64(v, &mut buf)) {
+    out.push_str(s);
   }
 }
-#[inline]
+#[inline(always)]
 pub fn push_u64_bytes(out: &mut Vec<u8>, v: u64) {
   let mut buf = [0u8; 20];
   out.extend_from_slice(fmt_u64(v, &mut buf));
 }
-#[inline]
+#[inline(always)]
 pub fn fmt_i64(v: i64, buf: &mut [u8; 21]) -> &[u8] {
   let mut i = fmt_u64_into(v.unsigned_abs(), buf);
   if v < 0 {

@@ -228,6 +228,15 @@ impl From<&HeadKeySet> for Vec<HeadKey> {
     out
   }
 }
+impl HeadKeySet {
+  pub(crate) fn from_slice(keys: &[HeadKey]) -> Self {
+    let mut set = Self::default();
+    for k in keys {
+      set_insert(&mut set.0, k.clone());
+    }
+    set
+  }
+}
 impl From<Vec<HeadKey>> for HeadKeySet {
   fn from(keys: Vec<HeadKey>) -> Self {
     let mut set = Self::default();
@@ -256,14 +265,18 @@ impl TryFrom<&[HeadKey]> for HeadKeySet {
 pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
   pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[BootstrapScript], modules: &[BootstrapScript], extra_raw: &[String], mut on_header: impl FnMut(String)) {
+    for hdr in extra_raw {
+      if self.0.as_deref().is_none_or(|m| !m.contains_key(hdr.as_str())) {
+        set_insert(&mut self.0, hdr.clone());
+        on_header(hdr.clone());
+      }
+    }
     let mut push = |hdr: String| {
-      if set_insert(&mut self.0, hdr.clone()) {
+      if self.0.as_deref().is_none_or(|m| !m.contains_key(hdr.as_str())) {
+        set_insert(&mut self.0, hdr.clone());
         on_header(hdr);
       }
     };
-    for hdr in extra_raw {
-      push(hdr.clone());
-    }
     if let Some(nodes) = nodes {
       let mut stack: Vec<_> = nodes.iter().rev().map(|n| (0usize, n)).collect();
       while let Some((depth, node)) = stack.pop() {

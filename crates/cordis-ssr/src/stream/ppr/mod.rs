@@ -314,34 +314,44 @@ fn splice_slice_nonces(
   };
   let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(map_extra).saturating_add(extra_cap));
   let mut prev = start;
-  let mut pending_map = import_map;
-  for &off in sub {
-    if let Some((pos, map, map_nonce)) = pending_map
-      && pos < off
-    {
-      out.push_str(&src[prev..pos]);
-      write_import_map_tag(&mut out, map, map_nonce);
-      prev = pos;
-      pending_map = None;
-    }
-    out.push_str(&src[prev..off]);
-    out.extend([" nonce=\"", n, "\""]);
-    prev = off;
-    if let Some((pos, map, map_nonce)) = pending_map
-      && pos == off
-    {
-      if src.as_bytes().get(off) == Some(&b'>') {
-        out.push('>');
-        prev = off + 1;
+  if let Some((pos, map, map_nonce)) = import_map {
+    let mut pending_map = Some((pos, map, map_nonce));
+    for &off in sub {
+      if let Some((p, m, mn)) = pending_map
+        && p < off
+      {
+        out.push_str(&src[prev..p]);
+        write_import_map_tag(&mut out, m, mn);
+        prev = p;
+        pending_map = None;
       }
-      write_import_map_tag(&mut out, map, map_nonce);
-      pending_map = None;
+      out.push_str(&src[prev..off]);
+      out.extend([" nonce=\"", n, "\""]);
+      prev = off;
+      if let Some((p, m, mn)) = pending_map
+        && p == off
+      {
+        if src.as_bytes().get(off) == Some(&b'>') {
+          out.push('>');
+          prev = off + 1;
+        }
+        write_import_map_tag(&mut out, m, mn);
+        pending_map = None;
+      }
     }
-  }
-  if let Some((pos, map, map_nonce)) = pending_map {
-    out.push_str(&src[prev..pos]);
-    write_import_map_tag(&mut out, map, map_nonce);
-    prev = pos;
+    if let Some((p, m, mn)) = pending_map {
+      out.push_str(&src[prev..p]);
+      write_import_map_tag(&mut out, m, mn);
+      prev = p;
+    }
+  } else {
+    for &off in sub {
+      out.push_str(&src[prev..off]);
+      out.push_str(" nonce=\"");
+      out.push_str(n);
+      out.push('"');
+      prev = off;
+    }
   }
   out.push_str(&src[prev..end]);
   out
@@ -431,15 +441,14 @@ impl StreamEngine {
     let nonce_ref = nonce.as_deref();
     let mut core = StreamCore::from_owned(opts, 0, to, id_prefix);
     core.nid = state.next_id;
-    core.head_keys = HeadKeySet::from(state.head_keys.clone());
-    if core.opts.emit_link_headers {
+    core.head_keys = HeadKeySet::from_slice(&state.head_keys);
+    if core.opts.emit_link_headers && (!state.link_headers.is_empty() || !core.opts.bootstrap_scripts.is_empty() || !core.opts.bootstrap_modules.is_empty()) {
       let (opts_ref, link_headers) = (&core.opts, &mut core.link_headers);
-      core.emitted_links.collect(None, &[], &[], &state.link_headers, |hdr| {
+      core.emitted_links.collect(None, &opts_ref.bootstrap_scripts, &opts_ref.bootstrap_modules, &state.link_headers, |hdr| {
         if opts_ref.response.append_validated_link_header(hdr.clone()) {
           link_headers.push(hdr);
         }
       });
-      core.synthesize_links_with(None);
     }
     if has_slots && streaming_mode == StreamingMode::InOrder {
       let segs = split_prelude_with_spans(state, nonce_ref, core.opts.max_output_bytes)?;
