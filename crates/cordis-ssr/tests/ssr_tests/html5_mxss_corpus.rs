@@ -1,9 +1,9 @@
 use cordis_ssr::{
   __internal::{CleanHtmlValidator, ForeignNsTracker, decode_entities, decode_entities_strict, find_raw_tag_close, scan_markup_decl_in},
-  FragmentBody, FragmentResponse, HtmlNode, IntoHtml, NoncePolicy, RenderOptions, StreamingMode, classify_attr, h, is_blocked_fragment_id, is_safe_css, raw, render_to_string_with_options,
-  sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr,
+  FragmentBody, FragmentResponse, HtmlNode, IntoHtml, NoncePolicy, RenderOptions, StreamingMode, classify_attr, fragment, h, is_blocked_fragment_id, is_safe_css, raw, render_stream_with_options,
+  render_to_string_with_options, sanitize_style_attr, sanitize_url_slice, suspense, visit_sanitized_srcset_attr,
 };
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 
 fn render_sync(html: cordis_ssr::Html, opts: &RenderOptions) -> String {
   render_to_string_with_options(html, opts).now_or_never().expect("sync render must not yield").unwrap()
@@ -346,4 +346,163 @@ fn owasp_dom_clobbering_and_sanitization_corpus() {
   assert_eq!(classify_attr("imagesrcset"), cordis_ssr::AttrKind::Srcset);
   assert_eq!(classify_attr("xlink:href"), cordis_ssr::AttrKind::Url);
   assert_eq!(classify_attr("STYLE"), cordis_ssr::AttrKind::Style);
+}
+
+#[tokio::test]
+async fn ns_stack_deep_nesting_preserves_integration_points_textarea_and_suspense_f0e15253() {
+  // 1. ForeignNsTracker preserves SVG HTML integration points (<foreignObject>, <desc>, <title>) past depth 64.
+  let depth = 68;
+  let mut ns = ForeignNsTracker::default();
+  for _ in 0..depth {
+    ns.on_open("svg", "", false);
+  }
+  assert!(ns.in_foreign());
+  for ip in ["foreignObject", "desc", "title"] {
+    ns.on_open(ip, "", false);
+    assert!(!ns.in_foreign(), "<{ip}> at SVG depth {depth} must enter HTML integration point");
+    ns.on_close(ip);
+    assert!(ns.in_foreign(), "</{ip}> at SVG depth {depth} must return to SVG foreign namespace");
+  }
+  for _ in 0..depth {
+    ns.on_close("svg");
+  }
+  assert!(!ns.in_foreign() && ns.is_root(), "closing all {depth} </svg> tags must return to root");
+
+  // 2. ForeignNsTracker preserves MathML integration points (<annotation-xml>, <mtext>) and <mglyph> past depth 64.
+  let mut mns = ForeignNsTracker::default();
+  for _ in 0..depth {
+    mns.on_open("math", "", false);
+  }
+  assert!(mns.in_foreign());
+  mns.on_open("annotation-xml", " encoding=\"text/html\"", false);
+  assert!(!mns.in_foreign(), "<annotation-xml encoding=text/html> at MathML depth {depth} must enter HTML integration point");
+  mns.on_close("annotation-xml");
+  assert!(mns.in_foreign());
+
+  mns.on_open("mtext", "", false);
+  assert!(!mns.in_foreign(), "<mtext> at MathML depth {depth} must enter MathML text integration point");
+  mns.on_open("mglyph", "", false);
+  assert!(mns.in_foreign(), "<mglyph> inside <mtext> at depth {depth} must re-enter foreign namespace");
+  mns.on_close("mtext");
+  assert!(mns.in_foreign(), "closing </mtext> past <mglyph> at depth {depth} must return to <math>");
+  for _ in 0..depth {
+    mns.on_close("math");
+  }
+  assert!(!mns.in_foreign() && mns.is_root(), "closing all {depth} </math> tags must return to root");
+
+  // 3. OOO Suspense streaming with >= 65 nested <svg>/<math> + integration points:
+  //    - unclosed <textarea> must be closed before </template><script nonce=...>
+  //    - stray </template> breakout tag must be escaped as &lt;/template>
+  let nonce = "DeepNsNonce1234567890A";
+  let nonce_attr = format!("nonce=\"{nonce}\"");
+  let deep_svg = "<svg>".repeat(66);
+  let deep_math = "<math>".repeat(66);
+
+  for (label, prefix) in [
+    ("svg-foreignObject", format!("{deep_svg}<foreignObject>")),
+    ("svg-desc", format!("{deep_svg}<desc>")),
+    ("svg-title", format!("{deep_svg}<title>")),
+    ("math-annotation-xml", format!("{deep_math}<annotation-xml encoding=\"text/html\">")),
+  ] {
+    let payload_textarea = format!("{prefix}<textarea>user-text");
+    let mut stream =
+      render_stream_with_options(h("div").child(suspense("fb", async move { raw(payload_textarea) })), RenderOptions::new().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest));
+    let mut out = String::new();
+    while let Some(chunk) = stream.next().await {
+      out.push_str(&chunk.expect("stream chunk"));
+    }
+    let ta_open = out.find("<textarea>user-text").expect("textarea open");
+    let ta_close = out[ta_open..].find("</textarea>").map(|i| ta_open + i).unwrap_or_else(|| panic!("{label}: unclosed <textarea> must emit </textarea> before slot close:\n{out}"));
+    let slot_script = out[ta_open..].find(&format!("<script {nonce_attr}")).map(|i| ta_open + i).expect("swap script");
+    assert!(ta_close < slot_script, "{label}: </textarea> must appear before swap <script {nonce_attr}> so nonce cannot leak into textarea:\n{out}");
+
+    let payload_breakout = format!("{prefix}</template><script>evil()</script>");
+    let mut stream =
+      render_stream_with_options(h("div").child(suspense("fb", async move { raw(payload_breakout) })), RenderOptions::new().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest));
+    let mut breakout_out = String::new();
+    while let Some(chunk) = stream.next().await {
+      breakout_out.push_str(&chunk.expect("breakout chunk"));
+    }
+    assert!(breakout_out.contains("&lt;/template>"), "{label}: stray </template> at depth 66+ must be escaped:\n{breakout_out}");
+  }
+
+  // 4. Blocking SSR: unclosed <textarea> inside 66x <svg><foreignObject> must suppress nonce on following <script>,
+  //    while closing </textarea> restores normal nonce injection inside <foreignObject>.
+  let opts = RenderOptions::new().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest);
+  let suppressed = render_to_string_with_options(fragment([raw(format!("{deep_svg}<foreignObject><textarea>")), h("script").text("inert()")]), &opts).await.expect("render suppressed");
+  assert!(!suppressed.contains(&nonce_attr), "script inside <textarea> at SVG depth 66+ must NOT receive CSP nonce:\n{suppressed}");
+
+  let restored = render_to_string_with_options(fragment([raw(format!("{deep_svg}<foreignObject><textarea>ok</textarea>")), h("script").text("active()")]), &opts).await.expect("render restored");
+  assert!(restored.contains(&format!("<script {nonce_attr}>active()</script>")), "script after </textarea> inside <foreignObject> at depth 66+ must receive CSP nonce:\n{restored}");
+}
+
+#[tokio::test]
+async fn fixed_stack_deep_template_nesting_restores_ns_and_protects_nonce_cd92e958() {
+  // 1. ForeignNsTracker with 20 nested <template> tags (>= 18) + unclosed <svg> inside deepest <template>.
+  let depth = 20;
+  let mut tr = ForeignNsTracker::default();
+  for _ in 0..depth {
+    tr.on_open("template", "", false);
+  }
+  let saved_at_20 = tr;
+  tr.on_open("svg", "", false);
+  assert!(tr.in_foreign());
+  tr.on_close("template");
+  assert!(!tr.in_foreign(), "closing 20th </template> after unclosed <svg> must restore HTML namespace");
+
+  // Verify Copy snapshot taken past spill capacity (16) remains intact after subsequent mutations.
+  tr.on_open("template", "", false);
+  tr.on_open("svg", "", false);
+  assert!(tr.in_foreign());
+  tr = saved_at_20;
+  assert!(!tr.in_foreign(), "restoring Copy snapshot at 20 templates must restore non-foreign state");
+  for _ in 0..depth {
+    tr.on_close("template");
+  }
+  assert!(!tr.in_foreign() && tr.is_root(), "closing all {depth} </template> tags must return to root");
+
+  // 2. Foreign <script> and foreign <template> nesting past inline capacity 16 inside <svg>.
+  let mut ftr = ForeignNsTracker::default();
+  ftr.on_open("svg", "", false);
+  for _ in 0..20 {
+    ftr.on_open("script", "", false);
+  }
+  assert!(ftr.suppresses_nonce());
+  for _ in 0..19 {
+    ftr.on_close("script");
+    assert!(ftr.suppresses_nonce(), "19 closes out of 20 nested foreign <script> must still suppress nonce");
+  }
+  ftr.on_close("script");
+  assert!(!ftr.suppresses_nonce() && ftr.in_foreign(), "20th </script> must end foreign raw suppression while staying in <svg>");
+  ftr.on_close("svg");
+  assert!(ftr.is_root());
+
+  // 3. End-to-end SSR (blocking + OOO Suspense): 20 nested <template> tags with unclosed <svg> inside the 20th,
+  //    followed by </template> and <textarea> with CSP nonce.
+  let nonce = "TmplDeepNonce123456789";
+  let nonce_attr = format!("nonce=\"{nonce}\"");
+  let open_20 = "<template>".repeat(depth);
+  let opts = RenderOptions::new().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest);
+
+  let blocking_out = render_to_string_with_options(fragment([raw(format!("{open_20}<svg></template><textarea>")), h("script").text("leaked()")]), &opts).await.expect("blocking deep template");
+  assert!(!blocking_out.contains(&nonce_attr), "<textarea> after closing 20th </template> must enter HTML RCDATA and suppress CSP nonce:\n{blocking_out}");
+
+  let ooo_foreign_close = format!("{open_20}<svg></template><textarea>inside-ta");
+  let mut stream = render_stream_with_options(h("div").child(suspense("fb", async move { raw(ooo_foreign_close) })), opts.clone());
+  let mut ooo_foreign_out = String::new();
+  while let Some(chunk) = stream.next().await {
+    ooo_foreign_out.push_str(&chunk.expect("ooo deep template foreign chunk"));
+  }
+  assert!(ooo_foreign_out.contains("<svg>&lt;/template>"), "OOO slot must conservatively escape </template> inside foreign <svg>:\n{ooo_foreign_out}");
+
+  let ooo_payload = format!("{open_20}<svg></svg></template><textarea>inside-ta");
+  let mut stream = render_stream_with_options(h("div").child(suspense("fb", async move { raw(ooo_payload) })), opts);
+  let mut ooo_out = String::new();
+  while let Some(chunk) = stream.next().await {
+    ooo_out.push_str(&chunk.expect("ooo deep template chunk"));
+  }
+  let ta_open = ooo_out.find("<textarea>inside-ta").expect("textarea open");
+  let ta_close = ooo_out[ta_open..].find("</textarea>").map(|i| ta_open + i).unwrap_or_else(|| panic!("OOO slot must close <textarea> after 20th </template>:\n{ooo_out}"));
+  let swap_script = ooo_out[ta_open..].find(&format!("<script {nonce_attr}")).map(|i| ta_open + i).expect("swap script");
+  assert!(ta_close < swap_script, "</textarea> must precede swap <script {nonce_attr}> in OOO slot:\n{ooo_out}");
 }

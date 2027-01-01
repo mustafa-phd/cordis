@@ -147,7 +147,7 @@ impl ForeignNsTracker {
       return self.0.apply_foreign_open::<true>(tb, pending, self_closing, attr_hit);
     }
     if tb.eq_ignore_ascii_case(b"template") {
-      self.0.tmpl_ns.push((self.0.ns.len, self.0.ns.overflow));
+      self.0.tmpl_ns.push(self.0.ns.len());
       return false;
     }
     if !self_closing {

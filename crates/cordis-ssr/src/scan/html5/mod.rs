@@ -285,7 +285,7 @@ impl Html5Scanner {
         (self.raw_tag, self.script_esc) = (Some(rt), 0);
         self.raw_elem_depth += 1;
       }
-      TagPending::OpenTemplate => self.scope.tmpl_ns.push((self.scope.ns.len, self.scope.ns.overflow)),
+      TagPending::OpenTemplate => self.scope.tmpl_ns.push(self.scope.ns.len()),
       TagPending::OpenNs(_) => self.scope.ns.apply_ns_pending(pending, false, false),
       _ => {}
     }
@@ -471,10 +471,10 @@ impl Html5Scanner {
       TagPending::OpenTemplate => {
         if self.scope.in_foreign() {
           if !self_closing {
-            self.scope.foreign_tmpl.push((self.scope.ns.len, self.scope.ns.overflow));
+            self.scope.foreign_tmpl.push(self.scope.ns.len());
           }
         } else if !ESCAPE_TMPL || self.noscript_depth == 0 {
-          self.scope.tmpl_ns.push((self.scope.ns.len, self.scope.ns.overflow));
+          self.scope.tmpl_ns.push(self.scope.ns.len());
         }
       }
       TagPending::CloseTemplate => {
@@ -492,7 +492,7 @@ impl Html5Scanner {
       TagPending::CloseNoscript => self.noscript_depth = self.noscript_depth.saturating_sub(1),
       TagPending::OpenForeignRaw(rt) => {
         if !self_closing && self.scope.in_foreign() {
-          self.scope.foreign_raw.push((foreign_raw_kind(rt.as_bytes()), self.scope.ns.len, self.scope.ns.overflow));
+          self.scope.foreign_raw.push((foreign_raw_kind(rt.as_bytes()), self.scope.ns.len()));
         }
       }
       TagPending::CloseForeignRaw(rt) => {
@@ -556,7 +556,10 @@ impl Html5Scanner {
     if !escaped {
       match kind {
         ClassifyKind::CloseTemplate => {
-          let _ = self.scope.tmpl_ns.pop();
+          if let Some(saved) = self.scope.tmpl_ns.pop() {
+            self.scope.ns.truncate(self.scope.ns.len().min(saved));
+            self.scope.prune_foreign();
+          }
           self.mode = ScanMode::Tag(1, 0, TagPending::None);
         }
         ClassifyKind::Tag(p) => {
@@ -827,7 +830,7 @@ impl TemplateScanState {
       }
       if self.0.noscript_depth == 0 && flags.has(TagFlag::Template) {
         return if is_open {
-          self.0.scope.tmpl_ns.push((0, 0));
+          self.0.scope.tmpl_ns.push(0);
           true
         } else {
           self.0.scope.tmpl_ns.pop().is_some()
