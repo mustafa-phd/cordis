@@ -4,7 +4,7 @@ use crate::{
   fiber::{Disposable, EffectOutput, Fiber, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
   service::{ScopeStore, Service, ServiceRegistryInner, ValueCheckFn, typed_check},
-  utils::{AnyArc, CachePadded, CoreError, FastMap, SingleOrMap},
+  utils::{AnyArc, CachePadded, CoreError, FastMap, SingleOrMap, hash_str_const},
 };
 use futures_util::future::BoxFuture;
 use std::{
@@ -224,6 +224,10 @@ impl Context {
   #[inline(always)]
   pub fn runtime_id(&self) -> u64 {
     self.inner.root.runtime_id
+  }
+  #[inline(always)]
+  pub fn intercept_epoch<S: Service>(&self) -> (u64, u64) {
+    if self.inner.is_root_fiber || self.inner.is_derived_root { (0, 0) } else { self.inner.root.adm_epochs(const { hash_str_const(S::NAME) }) }
   }
   #[inline(always)]
   pub fn fiber(&self) -> &Fiber {

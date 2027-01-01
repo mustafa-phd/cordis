@@ -2665,3 +2665,334 @@ fn off_runtime_sync_driver_preserves_pending_work_and_recovers_after_runtime_shu
     root.flush().await;
   });
 }
+
+#[tokio::test]
+async fn two_phase_unload_provider_task_waiting_on_dependent_teardown_avoids_timeout() {
+  use cordis_core::Service;
+  use std::sync::atomic::AtomicBool;
+  struct TaskDepSvc;
+  cordis_core::impl_service!(TaskDepSvc => "two_phase.task_dep");
+
+  let root = Context::new();
+  let (dep_done_tx, dep_done_rx) = tokio::sync::oneshot::channel::<()>();
+  let dep_done_rx = Arc::new(Mutex::new(Some(dep_done_rx)));
+  let dep_done_tx = Arc::new(Mutex::new(Some(dep_done_tx)));
+  let task_finished = Arc::new(AtomicBool::new(false));
+  let tf = Arc::clone(&task_finished);
+
+  let provider = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        ctx.provide(Arc::new(TaskDepSvc))?;
+        let rx = dep_done_rx.lock().unwrap().take().unwrap();
+        let tf_c = Arc::clone(&tf);
+        ctx.spawn(Box::pin(async move {
+          let _ = rx.await;
+          tf_c.store(true, Ordering::SeqCst);
+        }));
+        Ok(EffectOutput::None)
+      }),
+      Arc::new(()),
+      FiberOptions { dispose_timeout: Some(Duration::from_millis(500)), ..Default::default() },
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let dependent = root
+    .use_component(
+      Component::new(move |ctx| {
+        let _ = ctx.service::<TaskDepSvc>()?;
+        let tx = Arc::clone(&dep_done_tx);
+        ctx.on_dispose(move || {
+          if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(());
+          }
+          Ok(())
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([TaskDepSvc::NAME]),
+    )
+    .unwrap();
+  dependent.await_active().await.unwrap();
+
+  provider.dispose().await.expect("provider task waiting on dependent teardown must unload before dispose_timeout");
+  assert!(task_finished.load(Ordering::SeqCst));
+  assert_eq!(provider.state(), FiberState::Disposed);
+  dependent.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_phase_unload_dependent_and_child_resolve_unloading_provider_while_root_sees_none() {
+  use cordis_core::Service;
+  use std::sync::atomic::AtomicBool;
+  struct UnloadingReadSvc {
+    tag: &'static str,
+  }
+  cordis_core::impl_service!(UnloadingReadSvc => "two_phase.unloading_read");
+
+  let root = Context::new();
+  let db_closed = Arc::new(AtomicBool::new(false));
+  let dbc = Arc::clone(&db_closed);
+  let provider = root
+    .use_component(Component::new(move |ctx| {
+      ctx.provide(Arc::new(UnloadingReadSvc { tag: "alive" }))?;
+      let c = Arc::clone(&dbc);
+      ctx.on_dispose(move || {
+        c.store(true, Ordering::SeqCst);
+        Ok(())
+      })?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+  let provider_id = provider.id();
+
+  let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+  let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+  let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+  let dep_results = Arc::new(Mutex::new(None::<(&'static str, &'static str, &'static str, Option<u64>, Option<u64>, bool)>));
+  let child_results = Arc::new(Mutex::new(None::<(&'static str, Option<u64>)>));
+  let dr = Arc::clone(&dep_results);
+  let cr = Arc::clone(&child_results);
+
+  let dependent = root
+    .use_component(
+      Component::new(move |ctx| {
+        let _ = ctx.service::<UnloadingReadSvc>()?;
+        let cr_in = Arc::clone(&cr);
+        let child = ctx.use_component(Component::new(move |cctx| {
+          let c2 = cctx.clone();
+          let cr_out = Arc::clone(&cr_in);
+          cctx.on_dispose(move || {
+            let tag = c2.service::<UnloadingReadSvc>()?.tag;
+            let pid = c2.service_provider(UnloadingReadSvc::NAME).map(|f| f.id());
+            *cr_out.lock().unwrap() = Some((tag, pid));
+            Ok(())
+          })?;
+          Ok(EffectOutput::None)
+        }))?;
+        let _ = child;
+        let (c2, etx, rrx, dr_out) = (ctx.clone(), Arc::clone(&entered_tx), Arc::clone(&release_rx), Arc::clone(&dr));
+        let dbc_in = Arc::clone(&db_closed);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_fn(move || async move {
+              let tx = etx.lock().unwrap().take();
+              if let Some(tx) = tx {
+                let _ = tx.send(());
+              }
+              let rx = rrx.lock().unwrap().take();
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              let sync_tag = c2.service::<UnloadingReadSvc>()?.tag;
+              let async_tag = c2.service_async::<UnloadingReadSvc>().await?.tag;
+              let named_tag = c2.service_named::<UnloadingReadSvc>(UnloadingReadSvc::NAME)?.tag;
+              let prov_id = c2.service_provider(UnloadingReadSvc::NAME).map(|f| f.id());
+              let ext_prov_id = c2.extend().service_provider(UnloadingReadSvc::NAME).map(|f| f.id());
+              let closed_now = dbc_in.load(Ordering::SeqCst);
+              *dr_out.lock().unwrap() = Some((sync_tag, async_tag, named_tag, prov_id, ext_prov_id, closed_now));
+              Ok(())
+            }))
+          },
+          Some("dep-async-dispose"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([UnloadingReadSvc::NAME]),
+    )
+    .unwrap();
+  dependent.await_active().await.unwrap();
+
+  let p_task = tokio::spawn({
+    let p = provider.clone();
+    async move { p.dispose().await }
+  });
+  entered_rx.await.unwrap();
+
+  assert!(root.get_service::<UnloadingReadSvc>().is_none(), "root.get_service must return None while provider is unloading");
+  assert!(root.service_provider(UnloadingReadSvc::NAME).is_none(), "root.service_provider must return None while provider is unloading");
+
+  release_tx.send(()).unwrap();
+  p_task.await.unwrap().unwrap();
+
+  assert_eq!(*dep_results.lock().unwrap(), Some(("alive", "alive", "alive", Some(provider_id), Some(provider_id), false)));
+  assert_eq!(*child_results.lock().unwrap(), Some(("alive", Some(provider_id))));
+  dependent.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_phase_unload_concurrent_provide_fails_already_registered_until_unload_finishes() {
+  use cordis_core::Service;
+  struct ContendSvc;
+  cordis_core::impl_service!(ContendSvc => "two_phase.contend");
+
+  let root = Context::new();
+  let (dep_entered_tx, dep_entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (dep_release_tx, dep_release_rx) = tokio::sync::oneshot::channel::<()>();
+  let (disp_entered_tx, disp_entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (disp_release_tx, disp_release_rx) = tokio::sync::oneshot::channel::<()>();
+  let dep_entered_tx = Arc::new(Mutex::new(Some(dep_entered_tx)));
+  let dep_release_rx = Arc::new(Mutex::new(Some(dep_release_rx)));
+  let disp_entered_tx = Arc::new(Mutex::new(Some(disp_entered_tx)));
+  let disp_release_rx = Arc::new(Mutex::new(Some(disp_release_rx)));
+
+  let provider = root
+    .use_component(Component::new(move |ctx| {
+      ctx.provide(Arc::new(ContendSvc))?;
+      let (etx, rrx) = (Arc::clone(&disp_entered_tx), Arc::clone(&disp_release_rx));
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::async_fn(move || async move {
+            let tx = etx.lock().unwrap().take();
+            if let Some(tx) = tx {
+              let _ = tx.send(());
+            }
+            let rx = rrx.lock().unwrap().take();
+            if let Some(rx) = rx {
+              let _ = rx.await;
+            }
+            Ok(())
+          }))
+        },
+        Some("prov-async-dispose"),
+      )?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let dependent = root
+    .use_component(
+      Component::new(move |ctx| {
+        let _ = ctx.service::<ContendSvc>()?;
+        let (etx, rrx) = (Arc::clone(&dep_entered_tx), Arc::clone(&dep_release_rx));
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_fn(move || async move {
+              let tx = etx.lock().unwrap().take();
+              if let Some(tx) = tx {
+                let _ = tx.send(());
+              }
+              let rx = rrx.lock().unwrap().take();
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              Ok(())
+            }))
+          },
+          Some("dep-contend-dispose"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([ContendSvc::NAME]),
+    )
+    .unwrap();
+  dependent.await_active().await.unwrap();
+
+  let p_task = tokio::spawn({
+    let p = provider.clone();
+    async move { p.dispose().await }
+  });
+  dep_entered_rx.await.unwrap();
+
+  assert!(root.get_service::<ContendSvc>().is_none());
+  assert!(matches!(root.provide(Arc::new(ContendSvc)), Err(CoreError::AlreadyRegistered { .. })), "slot must remain occupied while dependents unload");
+
+  dep_release_tx.send(()).unwrap();
+  disp_entered_rx.await.unwrap();
+  assert!(matches!(root.provide(Arc::new(ContendSvc)), Err(CoreError::AlreadyRegistered { .. })), "slot must remain occupied while provider disposers run");
+
+  disp_release_tx.send(()).unwrap();
+  p_task.await.unwrap().unwrap();
+
+  // Slot is now free; verify standalone Disposable::dispose also uses two-phase unregistration.
+  let disp = root.provide(Arc::new(ContendSvc)).expect("slot must be free after unloading finishes");
+  let (s_entered_tx, s_entered_rx) = tokio::sync::oneshot::channel::<()>();
+  let (s_release_tx, s_release_rx) = tokio::sync::oneshot::channel::<()>();
+  let s_entered_tx = Arc::new(Mutex::new(Some(s_entered_tx)));
+  let s_release_rx = Arc::new(Mutex::new(Some(s_release_rx)));
+  let standalone_dep_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let sdok = Arc::clone(&standalone_dep_ok);
+
+  let dep2 = root
+    .use_component(
+      Component::new(move |ctx| {
+        let _ = ctx.service::<ContendSvc>()?;
+        let (c2, etx, rrx, ok) = (ctx.clone(), Arc::clone(&s_entered_tx), Arc::clone(&s_release_rx), Arc::clone(&sdok));
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_fn(move || async move {
+              let tx = etx.lock().unwrap().take();
+              if let Some(tx) = tx {
+                let _ = tx.send(());
+              }
+              let rx = rrx.lock().unwrap().take();
+              if let Some(rx) = rx {
+                let _ = rx.await;
+              }
+              let got = c2.service::<ContendSvc>().is_ok() && c2.service_provider(ContendSvc::NAME).is_some();
+              ok.store(got, Ordering::SeqCst);
+              Ok(())
+            }))
+          },
+          Some("standalone-dep-dispose"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([ContendSvc::NAME]),
+    )
+    .unwrap();
+  dep2.await_active().await.unwrap();
+
+  let d_task = tokio::spawn(async move { disp.dispose().await });
+  s_entered_rx.await.unwrap();
+  assert!(root.get_service::<ContendSvc>().is_none());
+  assert!(matches!(root.provide(Arc::new(ContendSvc)), Err(CoreError::AlreadyRegistered { .. })), "standalone dispose must keep slot occupied until dependents finish");
+
+  s_release_tx.send(()).unwrap();
+  d_task.await.unwrap().unwrap();
+  assert!(standalone_dep_ok.load(Ordering::SeqCst));
+  let disp2 = root.provide(Arc::new(ContendSvc)).expect("slot must be free after standalone dispose finishes");
+  disp2.dispose().await.unwrap();
+  dependent.dispose().await.unwrap();
+  dep2.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn context_intercept_epoch_root_derived_and_structural_bumps() {
+  use cordis_core::Service;
+  struct EpochSvc;
+  cordis_core::impl_service!(EpochSvc => "two_phase.epoch");
+
+  let root = Context::new();
+  assert_eq!(root.intercept_epoch::<EpochSvc>(), (0, 0));
+  let derived = root.isolate::<EpochSvc>(None);
+  assert_eq!(derived.intercept_epoch::<EpochSvc>(), (0, 0));
+
+  let _disp = root.provide(Arc::new(EpochSvc)).unwrap();
+  let observer = root.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  observer.await_active().await.unwrap();
+  let obs_ctx = root.fiber_context(&observer).unwrap();
+
+  let ep_before = obs_ctx.intercept_epoch::<EpochSvc>();
+  let consumer = root
+    .use_component(
+      Component::new(|ctx| {
+        let _ = ctx.service::<EpochSvc>()?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([EpochSvc::NAME]),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  let ep_after_commit = obs_ctx.intercept_epoch::<EpochSvc>();
+  assert!(ep_after_commit.0 > ep_before.0, "commit_and_apply writing committed_inject must bump structural epoch");
+
+  consumer.dispose().await.unwrap();
+  let ep_after_dispose = obs_ctx.intercept_epoch::<EpochSvc>();
+  assert!(ep_after_dispose.0 > ep_after_commit.0, "disposing consumer must bump structural epoch");
+  observer.dispose().await.unwrap();
+}

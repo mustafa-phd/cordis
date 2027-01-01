@@ -419,6 +419,13 @@ impl Fiber {
     signal.into_iter().for_each(|s| s.trigger(None));
     let (mut deadline, mut timeout_err): (Option<Deadline>, Option<CoreError>) = (None, None);
     let mut get_deadline = || *deadline.get_or_insert_with(|| self.deadline(false));
+    provisions.values().for_each(|b| _ = self.inner.root.services.begin_unregister_binding(b, notify));
+    for b in provisions.values() {
+      if let Err(d) = run_before(get_deadline(), b.wait_dependents_empty()).await {
+        timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
+        break;
+      }
+    }
     if self.inner.active_tasks.load(Ordering::Acquire) > 0
       && let Err(d) = run_before(
         get_deadline(),
@@ -428,14 +435,6 @@ impl Fiber {
     {
       tasks_cancel.into_iter().for_each(|c| c.trigger(None));
       timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
-    }
-    provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify, None));
-    let released_res = if reserved_provisions.is_empty() { Vec::new() } else { self.inner.root.services.release_reservations(&reserved_provisions, false) };
-    for b in provisions.values() {
-      if let Err(d) = run_before(get_deadline(), b.wait_dependents_empty()).await {
-        timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
-        break;
-      }
     }
     while let Some(slot) = disposables.pop_back() {
       match slot {
@@ -449,6 +448,8 @@ impl Fiber {
         }
       }
     }
+    provisions.values().for_each(|b| _ = self.inner.root.services.finish_unregister_binding(b, None));
+    let released_res = if reserved_provisions.is_empty() { Vec::new() } else { self.inner.root.services.release_reservations(&reserved_provisions, false) };
     self.detach_dependencies();
     if !provisions.is_empty() || !released_res.is_empty() {
       let wake_now = FiberState::is_disposed_bits(self.inner.state_bits.load(Ordering::Acquire)) || {
@@ -587,18 +588,22 @@ impl Fiber {
   async fn commit_and_apply(
     &self, reserved: Vec<ReservedSlot>, opt_ids: Vec<(String, Option<BindingChainIds>)>, mut deps: Vec<(Arc<str>, RealmId, BindingChain)>, committed_inject: Option<Arc<Inject>>,
   ) {
-    let (committed, stale_contenders) = {
+    let (committed, stale_contenders, bump_adm) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
-        (Err(reserved), Vec::new())
+        (Err(reserved), Vec::new(), false)
       } else {
         let c = d.cold_mut();
+        let bump_adm = c.committed_inject.is_some() || committed_inject.is_some();
         (c.optional_ids, c.dependencies, c.reserved_provisions, c.committed_inject) = (opt_ids, RealmMap::default(), reserved, committed_inject);
         let stale = std::mem::take(&mut c.contender_keys);
         deps.drain(..).for_each(|(n, r, dep)| _ = c.dependencies.insert(n, r, dep));
-        (Ok(self.begin_apply_run(&mut d)), stale)
+        (Ok(self.begin_apply_run(&mut d)), stale, bump_adm)
       }
     };
+    if bump_adm {
+      self.inner.root.bump_adm_structural();
+    }
     if !stale_contenders.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &stale_contenders);
     }
@@ -613,16 +618,17 @@ impl Fiber {
     }
   }
   async fn step_eval(&self, is_live: bool) {
-    let (resolved_inj, provide) = {
+    let (resolved_inj, provide, bump_adm) = {
       let mut d = write(&self.inner.data);
       d.needs_reeval = false;
       let provide = d.runtime.as_deref().map_or_else(Vec::new, |rt| rt.provide.clone());
+      let mut bump_adm = false;
       let resolved = match (&d.inject, is_live) {
         (None, false) if provide.is_empty() => Err((!d.disposed).then(|| {
           if let Some(c) = d.cold.as_deref_mut() {
             c.optional_ids.clear();
             c.dependencies = RealmMap::default();
-            c.committed_inject = None;
+            bump_adm = c.committed_inject.take().is_some();
           }
           self.begin_apply_run(&mut d)
         })),
@@ -638,8 +644,11 @@ impl Fiber {
         }
         (inj, _) => Ok(Some(inj.clone().unwrap_or_else(empty_inject))),
       };
-      (resolved, provide)
+      (resolved, provide, bump_adm)
     };
+    if bump_adm {
+      self.inner.root.bump_adm_structural();
+    }
     let inject = match resolved_inj {
       Err(None) => return,
       Err(Some(run)) => return self.execute_committed_apply(run.ctx, run.config, run.runtime, run.epoch).await,

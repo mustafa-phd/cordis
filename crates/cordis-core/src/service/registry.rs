@@ -23,7 +23,7 @@ use std::{
   hash::BuildHasher,
   sync::{
     Arc, LazyLock, Mutex, OnceLock, RwLock, Weak,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
 use tokio::sync::Notify;
@@ -177,6 +177,7 @@ pub(crate) struct ServiceBinding {
   pub(super) is_override: bool,
   pub(super) val: RwLock<SlotValue>,
   pub(super) base_ver: AtomicU64,
+  pub(super) closing: AtomicBool,
   pub(super) dependents: Mutex<ServiceDependents>,
   release_notify: Notify,
 }
@@ -199,9 +200,19 @@ impl ServiceBinding {
       is_override,
       val: RwLock::new(val),
       base_ver: AtomicU64::new(0),
+      closing: AtomicBool::new(false),
       dependents: Mutex::new((false, SingleOrMap::Empty)),
       release_notify: Notify::new(),
     })
+  }
+  #[inline(always)]
+  pub(super) fn is_closing(&self) -> bool {
+    self.closing.load(Ordering::Acquire)
+  }
+  #[cold]
+  pub(super) fn has_dependent_ancestor(&self, fiber: &Fiber) -> bool {
+    let d = lock(&self.dependents);
+    !d.1.is_empty() && fiber.ancestor_ids().iter().any(|id| d.1.get(id).is_some())
   }
   pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     let mut d = lock(&self.dependents);
@@ -236,6 +247,17 @@ pub(super) fn provider_visible_to(provider_is_root: bool, visibility: ServiceVis
     ServiceVisibility::Public => provider_is_root || provider.is_ready() || provider.is_ancestor_of(ctx.fiber()),
     ServiceVisibility::Private => provider.is_ancestor_of(ctx.fiber()),
   }
+}
+#[inline(always)]
+pub(super) fn binding_visible_to(e: &SlotEntry, ctx: &Context) -> bool {
+  if !e.binding.is_closing() {
+    if provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
+      return true;
+    }
+  } else if !e.provider_is_root && e.provider.is_ancestor_of(ctx.fiber()) {
+    return true;
+  }
+  e.visibility == ServiceVisibility::Public && !ctx.inner.is_root_fiber && e.binding.has_dependent_ancestor(ctx.fiber())
 }
 pub(super) fn prune_realm_map<V>(map: &mut RealmMap<FastMap<u64, V>>, name: &str, realm: RealmId, rm_id: Option<u64>, keep: Option<fn(&V) -> bool>) {
   if map.get_mut(name, realm).is_some_and(|b| {
@@ -412,7 +434,7 @@ pub(super) struct TypedEntry {
   pub(super) visibility: ServiceVisibility,
   pub(super) value: AnyArc,
   pub(super) check: Option<ValueCheckFn>,
-  pub(super) binding_id: u64,
+  pub(super) binding: Arc<ServiceBinding>,
   pub(super) provider: Fiber,
   pub(super) provider_ctx: Context,
   leases: OnceLock<Box<dyn Any + Send + Sync>>,
@@ -429,7 +451,7 @@ impl TypedEntry {
       visibility: entry.visibility,
       value,
       check: entry.check,
-      binding_id: entry.binding.id,
+      binding: Arc::clone(&entry.binding),
       provider: entry.provider.clone(),
       provider_ctx: entry.binding.ctx.clone(),
       leases: OnceLock::new(),
@@ -853,12 +875,7 @@ impl Context {
     {
       return Some(ov.binding.ctx.fiber().clone());
     }
-    reg.by_name[si]
-      .load()
-      .get(name, r)
-      .and_then(|c| c.load_full())
-      .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self))
-      .map(|e| e.provider.clone())
+    reg.by_name[si].load().get(name, r).and_then(|c| c.load_full()).filter(|e| !matches!(e.data, SlotData::Reserved) && binding_visible_to(e, self)).map(|e| e.provider.clone())
   }
   #[inline(always)]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {

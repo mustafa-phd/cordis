@@ -3,8 +3,8 @@ use super::{
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
     BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK,
-    SVC_TLS_SETS, SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to,
-    svc_tls_set,
+    SVC_TLS_SETS, SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, binding_visible_to, empty_hop_checks,
+    provider_visible_to, svc_tls_set,
   },
 };
 use crate::{
@@ -188,9 +188,12 @@ impl ServiceRegistryInner {
       .resolve_named_slot(
         check_ctx,
         NamedSlotLookup { shard_idx: si, name, realm, allow_unmaterialized_lazy: true, override_mode },
-        |e| match e.visibility {
-          ServiceVisibility::Public => e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
-          ServiceVisibility::Private => e.provider.is_ancestor_of(check_ctx.fiber()) && (!strict || e.provider.is_ready()),
+        |e| {
+          !e.binding.is_closing()
+            && match e.visibility {
+              ServiceVisibility::Public => e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
+              ServiceVisibility::Private => e.provider.is_ancestor_of(check_ctx.fiber()) && (!strict || e.provider.is_ready()),
+            }
         },
         |b, ch, val, chk, _, _| Ok(val.is_none_or(|v| chk.is_none_or(|c| c(v.as_ref(), check_ctx))).then(|| ch.unwrap_or_else(|| BindingChain::single(Arc::clone(b))))),
       )
@@ -220,7 +223,8 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_bucket<S: Service, R, F: FnOnce(&AnyArc, &S) -> R>(&self, ctx: &Context, si: usize, realm: RealmId, f: F) -> Result<R, F> {
     self.with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, f, |e, _, f| {
-      if provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
+      if !e.binding.is_closing()
+        && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
         && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)))
         && let Some(svc) = e.value.downcast_ref::<S>()
       {
@@ -234,9 +238,11 @@ impl ServiceRegistryInner {
     self
       .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| {
         Ok(
-          (provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
-            .then(|| e.lease_for::<S>(shard).map(Arc::clone))
-            .flatten(),
+          (!e.binding.is_closing()
+            && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
+            && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
+          .then(|| e.lease_for::<S>(shard).map(Arc::clone))
+          .flatten(),
         )
       })
       .ok()
@@ -507,7 +513,7 @@ impl ServiceRegistryInner {
     let allow_cache = !self.has_shard_overrides(si);
     self
       .with_typed_entry::<true, _, _>(si, tid, l.realm, (), |e, ver, ()| {
-        if !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
+        if e.binding.is_closing() || !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
           return Ok(None);
         }
         if allow_cache {
@@ -585,7 +591,7 @@ impl ServiceRegistryInner {
     self.resolve_named_slot(
       ctx,
       NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false, override_mode: OverrideMode::Normal },
-      |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx),
+      |e| binding_visible_to(e, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(ctx, si, l, typed_key, slow_alias);
         f(val.ok_or_else(|| CoreError::NotProvided(l.name.to_owned()))?, chk)
@@ -626,16 +632,22 @@ impl ServiceRegistryInner {
       guard
         .get(name, realm)
         .and_then(|c| c.load_full())
-        .filter(|e| !matches!(e.data, SlotData::Reserved) && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))
+        .filter(|e| !matches!(e.data, SlotData::Reserved) && binding_visible_to(e, ctx))
         .map(|e| (Arc::clone(&e.binding), e.data.clone(), e.check, e.typed_key))
     };
     let Some((binding, data, check, typed_key)) = loaded else { return Ok(None) };
     match data {
-      SlotData::Alias { target, target_hash, target_realm } => Ok(
-        self
-          .resolve_alias_or_err(ctx, OverrideMode::Normal, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))?
-          .map(|(chain, data, checks)| AsyncSlotTarget { binding: Arc::clone(chain.terminal()), chain: Some(chain), data, checks, value_check: None, typed_key, slow_alias: Some(true) }),
-      ),
+      SlotData::Alias { target, target_hash, target_realm } => {
+        Ok(self.resolve_alias_or_err(ctx, OverrideMode::Normal, &binding, check, (&target, target_hash, target_realm), |e| binding_visible_to(e, ctx))?.map(|(chain, data, checks)| AsyncSlotTarget {
+          binding: Arc::clone(chain.terminal()),
+          chain: Some(chain),
+          data,
+          checks,
+          value_check: None,
+          typed_key,
+          slow_alias: Some(true),
+        }))
+      }
       other => {
         let slow_alias = matches!(other, SlotData::Lazy(_) | SlotData::AsyncLazy(_) | SlotData::StaleEager).then_some(false);
         Ok(Some(AsyncSlotTarget { binding, chain: None, data: other, checks: empty_hop_checks(), value_check: check, typed_key, slow_alias }))
