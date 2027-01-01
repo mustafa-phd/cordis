@@ -3606,9 +3606,32 @@ async fn non_recursive_copy_preserves_symlinks_on_memory_and_cross_mount() {
     assert_eq!(fs.read_link(dst).await.unwrap(), target);
   }
 
-  // Self-copy with force: true preserves the symlink target.
+  // Self-copy with force: true preserves the symlink target; force: false skips or errors.
   assert_eq!(fs.copy("memory:///file_link", "memory:///file_link").await.unwrap(), 0);
   assert_eq!(fs.read_link("memory:///file_link").await.unwrap(), "target.txt");
+  assert_eq!(fs.copy_with("memory:///file_link", "memory:///file_link", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
+  assert_eq!(fs.read_link("memory:///file_link").await.unwrap(), "target.txt");
+  assert_err!(fs.copy_with("memory:///file_link", "memory:///file_link", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.read_link("memory:///file_link").await.unwrap(), "target.txt");
+
+  // File self-copy (direct and via aliased symlinked parent) and conflict options.
+  assert_eq!(fs.copy("memory:///target.txt", "memory:///target.txt").await.unwrap(), 12);
+  assert_eq!(fs.read_text("memory:///target.txt").await.unwrap(), "hello-target");
+  assert_eq!(fs.copy_with("memory:///target.txt", "memory:///target.txt", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
+  assert_err!(fs.copy_with("memory:///target.txt", "memory:///target.txt", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await, AlreadyExists);
+  fs.write_file("memory:///dir/inner.txt", "inner-data").await.unwrap();
+  assert_eq!(fs.copy("memory:///dir/inner.txt", "memory:///dir_link/inner.txt").await.unwrap(), 10);
+  assert_eq!(fs.read_text("memory:///dir/inner.txt").await.unwrap(), "inner-data");
+
+  // File copy onto an existing symlink destination: force: false preserves link; force: true follows link to target.
+  fs.write_file("memory:///sym_dest_target.txt", "before").await.unwrap();
+  fs.symlink("sym_dest_target.txt", "memory:///sym_dest_link").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///dir/inner.txt", "memory:///sym_dest_link", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
+  assert_eq!(fs.read_text("memory:///sym_dest_target.txt").await.unwrap(), "before");
+  assert_err!(fs.copy_with("memory:///dir/inner.txt", "memory:///sym_dest_link", CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.copy("memory:///dir/inner.txt", "memory:///sym_dest_link").await.unwrap(), 10);
+  assert_eq!(fs.lstat("memory:///sym_dest_link").await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.read_text("memory:///sym_dest_target.txt").await.unwrap(), "inner-data");
 
   // force: false, error_on_exist, and force: true replacement on existing destinations.
   assert_eq!(fs.copy_with("memory:///file_link", "memory:///existing.txt", CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
