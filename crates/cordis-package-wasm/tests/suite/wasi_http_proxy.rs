@@ -286,8 +286,8 @@ async fn wasi_http_serves_through_cordis_server_ntex_and_enforces_outbound_allow
   let _route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi/hello", handle, 1024 * 1024).expect("mount wasi-http route");
   let resp = server.inject(Request::new("GET", "/wasi/hello?x=1", Headers::new(), None, BodyLimit::default())).await;
   assert_eq!(resp.status, 201);
-  assert_eq!(resp.headers.get_first("x-wasi-http"), Some("native-ntex"));
-  assert_eq!(resp.headers.get_first("content-type"), Some("text/plain"));
+  assert_eq!(resp.headers.get("x-wasi-http"), Some("native-ntex"));
+  assert_eq!(resp.headers.get("content-type"), Some("text/plain"));
   assert_eq!(resp.into_text().await.expect("body text"), "hello-from-wasi-http-ntex");
   let (fiber_bad, h_bad) = mount_loaded(&ctx, &loader, "wasi-bad", build_wasi_http_minimal_wasm("dropped-outparam", "")).await.expect("mount bad");
   let _bad_route = bridge.mount_wasi_http_route(&ctx, "GET", "/wasi/bad", h_bad, 1024 * 1024).expect("mount bad route");
@@ -337,13 +337,13 @@ async fn wasi_http_blocks_host_override_spoofed_forwarded_proto_host_creds_and_r
   let mut spoof_hdrs = Headers::new();
   spoof_hdrs.set("x-forwarded-proto", "https");
   let r_untrusted = server.inject(Request::new("GET", "/untrusted", spoof_hdrs.clone(), None, BodyLimit::default())).await;
-  assert_eq!((r_untrusted.status, r_untrusted.headers.get_first("x-host-blocked"), r_untrusted.headers.get_first("x-scheme")), (200, Some("yes"), Some("http")));
+  assert_eq!((r_untrusted.status, r_untrusted.headers.get("x-host-blocked"), r_untrusted.headers.get("x-scheme")), (200, Some("yes"), Some("http")));
   let r_trusted = server.inject(Request::new("GET", "/trusted", spoof_hdrs, None, BodyLimit::default())).await;
-  assert_eq!((r_trusted.status, r_trusted.headers.get_first("x-scheme")), (200, Some("https")));
+  assert_eq!((r_trusted.status, r_trusted.headers.get("x-scheme")), (200, Some("https")));
   let mut bogus_hdrs = Headers::new();
   bogus_hdrs.set("x-forwarded-proto", "javascript");
   let r_bogus = server.inject(Request::new("GET", "/trusted", bogus_hdrs, None, BodyLimit::default())).await;
-  assert_eq!(r_bogus.headers.get_first("x-scheme"), Some("http"), "invalid X-Forwarded-Proto must fall back to http");
+  assert_eq!(r_bogus.headers.get("x-scheme"), Some("http"), "invalid X-Forwarded-Proto must fall back to http");
   let captured_req = Arc::new(Mutex::new(String::new()));
   let captured_clone = Arc::clone(&captured_req);
   let (auth, upstream_task) = spawn_tcp_server(2, move |_, mut sock| {
@@ -926,11 +926,11 @@ async fn wasi_http_blocks_forbidden_header_smuggling_and_post_set_mutation_into_
   req_hdrs.set("x-client", "hello");
   let resp = server.inject(Request::new("GET", "/smuggle/clone", req_hdrs, None, BodyLimit::default())).await;
   assert_eq!(resp.status, 200);
-  assert_eq!(resp.headers.get_first("x-seen-incoming"), Some("yes"), "guest must keep read-only access to incoming host/connection headers");
-  assert_eq!(resp.headers.get_first("x-safe"), Some("ok"));
-  assert_eq!(resp.headers.get_first("x-client"), Some("hello"));
+  assert_eq!(resp.headers.get("x-seen-incoming"), Some("yes"), "guest must keep read-only access to incoming host/connection headers");
+  assert_eq!(resp.headers.get("x-safe"), Some("ok"));
+  assert_eq!(resp.headers.get("x-client"), Some("hello"));
   for forbidden in ["host", "connection", "transfer-encoding", "upgrade", "x-post-set"] {
-    assert_eq!(resp.headers.get_first(forbidden), None, "forbidden or post-set header `{forbidden}` leaked into cordis-server response");
+    assert_eq!(resp.headers.get(forbidden), None, "forbidden or post-set header `{forbidden}` leaked into cordis-server response");
   }
   let direct_and_trailers_wasm = compile_wasi_http_component(
     "direct-and-trailers-smuggle",

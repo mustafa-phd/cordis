@@ -585,7 +585,7 @@ fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   assert_eq!(format!("{secret:?}"), "[REDACTED]");
   assert!(secret.ptr_eq(&secret.clone()));
 
-  let cfg_a = HttpConfig::new().with_tls(HttpTlsConfig::new().with_client_identity(id.clone()));
+  let cfg_a = HttpConfig::new().tls(HttpTlsConfig::new().with_client_identity(id.clone()));
   let merged = HttpConfig::merge_all([&cfg_a, &HttpConfig::new().timeout(1_000)]);
   let (Some(ClientIdentity::Pem { private_key_pem: orig_k, .. }), Some(ClientIdentity::Pem { private_key_pem: merged_k, .. })) =
     (cfg_a.tls.as_ref().and_then(HttpTlsConfig::client_identity), merged.tls.as_ref().and_then(HttpTlsConfig::client_identity))

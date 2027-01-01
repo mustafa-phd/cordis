@@ -190,10 +190,9 @@ macro_rules! for_copy_cfg_fields {
   };
 }
 macro_rules! effective_getters {
-  (def: [$($f:ident => $field:ident : $t:ty = $d:expr),*]; nz: [$($nf:ident => $nfield:ident = $nd:expr),*]; alias: [$($af:ident => $at:ident : $aty:ty),*]) => {
+  (def: [$($f:ident => $field:ident : $t:ty = $d:expr),*]; nz: [$($nf:ident => $nfield:ident = $nd:expr),*]) => {
     $(pub fn $f(&self) -> $t { self.$field.unwrap_or($d) })*
     $(pub fn $nf(&self) -> Option<usize> { self.$nfield.map_or(Some($nd), |n| (n > 0).then_some(n)) })*
-    $(pub fn $af(self, v: $aty) -> Self { self.$at(v) })*
   };
 }
 impl HttpConfig {
@@ -213,8 +212,7 @@ impl HttpConfig {
       effective_http_version => http_version: HttpVersionPolicy = HttpVersionPolicy::Auto,
       effective_capture_trailers => capture_trailers: bool = true
     ];
-    nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO];
-    alias: [with_tls => tls: HttpTlsConfig, with_proxy => proxy: ProxyConfig]
+    nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO]
   );
   http_version_setters!();
   pub fn base_url(mut self, v: impl Into<String>) -> Self {

@@ -492,13 +492,13 @@ where
   if version == Version::HTTP_2 {
     if resp.headers.contains_ntex(&header::CONNECTION) {
       let nominated: Vec<String> = resp.headers.get_all_iter("connection").flat_map(|v| v.split(',')).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
-      nominated.iter().for_each(|name| resp.headers.delete(name));
+      nominated.iter().for_each(|name| resp.headers.remove_discard(name));
       resp.headers.remove_ntex(&header::CONNECTION);
     }
     resp.headers.remove_ntex(&header::TRANSFER_ENCODING);
     resp.headers.remove_ntex(&header::UPGRADE);
-    resp.headers.delete("keep-alive");
-    resp.headers.delete("proxy-connection");
+    resp.headers.remove_discard("keep-alive");
+    resp.headers.remove_discard("proxy-connection");
   }
   let mut r = if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);

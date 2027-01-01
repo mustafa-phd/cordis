@@ -507,6 +507,17 @@ async fn rfc9110_live_http_conditional_precedence_matrix() {
 struct CountingLocalFs {
   inner: LocalFs,
   realpath_calls: Arc<AtomicUsize>,
+  stat_batch_calls: Arc<AtomicUsize>,
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+impl CountingLocalFs {
+  fn new(realpath_calls: Arc<AtomicUsize>) -> Self {
+    Self { inner: LocalFs::new(), realpath_calls, stat_batch_calls: Arc::new(AtomicUsize::new(0)) }
+  }
+  fn with_stat_batch(realpath_calls: Arc<AtomicUsize>, stat_batch_calls: Arc<AtomicUsize>) -> Self {
+    Self { inner: LocalFs::new(), realpath_calls, stat_batch_calls }
+  }
 }
 
 #[cfg(all(unix, feature = "static-files"))]
@@ -531,6 +542,7 @@ impl cordis_fs::FsProvider for CountingLocalFs {
     self.inner.resolve_and_stat(url, follow, ctx)
   }
   fn resolve_and_stat_batch(&self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
+    self.stat_batch_calls.fetch_add(1, Ordering::Relaxed);
     self.inner.resolve_and_stat_batch(urls, opts, ctx)
   }
   fn resolve_and_open_batch(
@@ -564,7 +576,7 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
   let static_realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_static, srv_static) = in_mem(no_comp_cfg());
   let fs_static = Fs::new();
-  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&static_realpaths) })).unwrap();
+  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&static_realpaths)))).unwrap();
   ctx_static.provide(Arc::new(fs_static)).unwrap();
   static_files::register(&ctx_static, StaticConfig { root: v1.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
@@ -591,7 +603,7 @@ async fn static_files_and_rooted_single_file_hit_root_cache_without_redundant_re
   let single_realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_single, srv_single) = in_mem(no_comp_cfg());
   let fs_single = Fs::new();
-  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&single_realpaths) })).unwrap();
+  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&single_realpaths)))).unwrap();
   let cur_str = current.to_string_lossy().into_owned();
 
   let fs_send = fs_single.clone();
@@ -685,14 +697,14 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   let static_realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_static, srv_static) = in_mem(no_comp_cfg());
   let fs_static = Fs::new();
-  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&static_realpaths) })).unwrap();
+  let _m1 = fs_static.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&static_realpaths)))).unwrap();
   ctx_static.provide(Arc::new(fs_static)).unwrap();
   static_files::register(&ctx_static, StaticConfig { root: root_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   let single_realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_single, srv_single) = in_mem(no_comp_cfg());
   let fs_single = Fs::new();
-  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&single_realpaths) })).unwrap();
+  let _m2 = fs_single.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&single_realpaths)))).unwrap();
   let fs_send = fs_single.clone();
   let root_send = root_str.clone();
   let _r_send = srv_single
@@ -788,14 +800,14 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   let canon_static_rp = Arc::new(AtomicUsize::new(0));
   let (ctx_cs, srv_cs) = in_mem(no_comp_cfg());
   let fs_cs = Fs::new();
-  let _mc1 = fs_cs.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&canon_static_rp) })).unwrap();
+  let _mc1 = fs_cs.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&canon_static_rp)))).unwrap();
   ctx_cs.provide(Arc::new(fs_cs)).unwrap();
   static_files::register(&ctx_cs, StaticConfig { root: canon_root_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   let canon_single_rp = Arc::new(AtomicUsize::new(0));
   let (ctx_cf, srv_cf) = in_mem(no_comp_cfg());
   let fs_cf = Fs::new();
-  let _mc2 = fs_cf.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&canon_single_rp) })).unwrap();
+  let _mc2 = fs_cf.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&canon_single_rp)))).unwrap();
   let fs_cf_send = fs_cf.clone();
   let canon_root_send = canon_root_str.clone();
   let _rc = srv_cf
@@ -860,7 +872,7 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
   let restricted_root = url::Url::from_directory_path(&alt_leaf).unwrap();
   let restricted_rp = Arc::new(AtomicUsize::new(0));
   let fs_restricted_base = Fs::new();
-  let _mr = fs_restricted_base.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&restricted_rp) })).unwrap();
+  let _mr = fs_restricted_base.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&restricted_rp)))).unwrap();
   let fs_restricted = fs_restricted_base.with_intercept(cordis_fs::FsIntercept::allow(restricted_root.as_str(), cordis_fs::FsPermissionSet::READ)).unwrap();
   let alt_root_str = alt_leaf.to_string_lossy().into_owned();
   // First populate SINGLE_FILE_ROOT_CACHE for alt_leaf via unrestricted fs_single
@@ -877,44 +889,6 @@ async fn root_cache_invalidates_on_ancestor_dir_rename_symlink_retarget_and_cano
 #[tokio::test]
 async fn per_request_root_validation_skips_realpath_and_detects_symlink_swap_immediately() {
   use cordis_server::static_files::{self, StaticConfig};
-
-  struct StatCountingLocalFs {
-    inner: LocalFs,
-    stat_batch_calls: Arc<AtomicUsize>,
-    realpath_calls: Arc<AtomicUsize>,
-  }
-  impl cordis_fs::FsProvider for StatCountingLocalFs {
-    fn capabilities(&self) -> cordis_fs::Capabilities {
-      self.inner.capabilities()
-    }
-    fn supported_ops(&self) -> cordis_fs::SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
-      self.realpath_calls.fetch_add(1, Ordering::Relaxed);
-      self.inner.realpath(url, ctx)
-    }
-    fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
-      self.inner.read(url, opts, ctx)
-    }
-    fn resolve_and_stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>> {
-      self.inner.resolve_and_stat(url, follow, ctx)
-    }
-    fn resolve_and_stat_batch(
-      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext,
-    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
-      self.stat_batch_calls.fetch_add(1, Ordering::Relaxed);
-      self.inner.resolve_and_stat_batch(urls, opts, ctx)
-    }
-    fn resolve_and_open_batch(
-      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, inline_limit: usize, ctx: &cordis_fs::OpContext,
-    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndOpenResult>>> {
-      self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx)
-    }
-  }
 
   let tmp = TempDir::new("per-request-root-validation");
   let v1 = tmp.path().join("v1");
@@ -938,7 +912,7 @@ async fn per_request_root_validation_skips_realpath_and_detects_symlink_swap_imm
   let realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_st, srv_st) = in_mem(no_comp_cfg());
   let fs_st = Fs::new();
-  let _m1 = fs_st.mount("file:///", Arc::new(StatCountingLocalFs { inner: LocalFs::new(), stat_batch_calls: Arc::clone(&stat_batches), realpath_calls: Arc::clone(&realpaths) })).unwrap();
+  let _m1 = fs_st.mount("file:///", Arc::new(CountingLocalFs::with_stat_batch(Arc::clone(&realpaths), Arc::clone(&stat_batches)))).unwrap();
   ctx_st.provide(Arc::new(fs_st)).unwrap();
   static_files::register(&ctx_st, StaticConfig { root: cur_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
@@ -974,7 +948,7 @@ async fn per_request_root_validation_skips_realpath_and_detects_symlink_swap_imm
   let sf_realpaths = Arc::new(AtomicUsize::new(0));
   let (ctx_sf, srv_sf) = in_mem(no_comp_cfg());
   let fs_sf = Fs::new();
-  let _m2 = fs_sf.mount("file:///", Arc::new(StatCountingLocalFs { inner: LocalFs::new(), stat_batch_calls: Arc::clone(&sf_batches), realpath_calls: Arc::clone(&sf_realpaths) })).unwrap();
+  let _m2 = fs_sf.mount("file:///", Arc::new(CountingLocalFs::with_stat_batch(Arc::clone(&sf_realpaths), Arc::clone(&sf_batches)))).unwrap();
   let fs_send = fs_sf.clone();
   let root_send = cur_str.clone();
   srv_sf
@@ -1117,13 +1091,13 @@ async fn wave1_proxy_aware_request_accessors_and_ipv6_supernet_trust_proxy() {
 #[cfg(all(unix, feature = "static-files"))]
 #[tokio::test]
 async fn wave1_single_file_root_cache_eviction_above_64_roots() {
-  use cordis_fs::{Fs, LocalFs};
+  use cordis_fs::Fs;
   use cordis_server::{NamedFile, SendFileOptions};
 
   let tmp = TempDir::new("single-file-root-cache-evict");
   let realpaths = Arc::new(AtomicUsize::new(0));
   let fs = Fs::new();
-  let _m = fs.mount("file:///", Arc::new(CountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&realpaths) })).unwrap();
+  let _m = fs.mount("file:///", Arc::new(CountingLocalFs::new(Arc::clone(&realpaths)))).unwrap();
 
   let mut roots = Vec::with_capacity(70);
   for i in 0..70 {

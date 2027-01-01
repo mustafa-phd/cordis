@@ -138,7 +138,7 @@ mod native_tls_info {
     let url = format!("https://127.0.0.1:{}/direct", srv.addr().port());
 
     // Opt-in enabled: populates full TlsInfo including PQ key exchange and full cert chain.
-    let (_ctx, http) = single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)));
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)));
     let resp = http.get(&url).send().await.unwrap();
     let info = resp.tls_info().expect("expected Some(TlsInfo) when with_tls_info(true)");
     assert_eq!(info.peer_certificate(), Some(leaf_der.as_slice()));
@@ -150,7 +150,7 @@ mod native_tls_info {
     assert_eq!(resp.text().await.unwrap(), "tls-ok");
 
     // Default HttpTlsConfig (tls_info == false): returns None.
-    let (_ctx_def, http_def) = single_worker_http(HttpConfig::default().with_tls(test_tls_config()));
+    let (_ctx_def, http_def) = single_worker_http(HttpConfig::default().tls(test_tls_config()));
     let resp_def = http_def.get(&url).send().await.unwrap();
     assert!(resp_def.tls_info().is_none(), "default HttpTlsConfig must return None for tls_info");
     assert_eq!(resp_def.text().await.unwrap(), "tls-ok");
@@ -187,7 +187,7 @@ mod native_tls_info {
     .await;
     let url = format!("https://127.0.0.1:{}/ka", srv.addr().port());
 
-    let (_ctx, http) = single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)));
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)));
     let r1 = http.get(&url).send().await.unwrap();
     let info1 = r1.tls_info().expect("first request tls_info").clone();
     assert_eq!(r1.text().await.unwrap(), "ka-ok");
@@ -215,8 +215,7 @@ mod native_tls_info {
 
     // HTTP CONNECT proxy
     let (connect_proxy, _connect_targets) = spawn_connect_proxy(None).await;
-    let (_ctx_c, http_c) =
-      single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)).with_proxy(ProxyConfig::https(format!("http://127.0.0.1:{}", connect_proxy.addr().port()))));
+    let (_ctx_c, http_c) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)).proxy(ProxyConfig::https(format!("http://127.0.0.1:{}", connect_proxy.addr().port()))));
     let resp_c = http_c.get(&target_url).send().await.unwrap();
     let info_c = resp_c.tls_info().expect("CONNECT proxy target TlsInfo");
     assert_eq!(info_c.peer_certificate(), Some(leaf_der.as_slice()));
@@ -225,8 +224,7 @@ mod native_tls_info {
 
     // SOCKS5 proxy
     let socks_proxy = spawn_minimal_socks5_relay().await;
-    let (_ctx_s, http_s) =
-      single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)).with_proxy(ProxyConfig::all(format!("socks5://127.0.0.1:{}", socks_proxy.addr().port()))));
+    let (_ctx_s, http_s) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)).proxy(ProxyConfig::all(format!("socks5://127.0.0.1:{}", socks_proxy.addr().port()))));
     let resp_s = http_s.get(&target_url).send().await.unwrap();
     let info_s = resp_s.tls_info().expect("SOCKS5 proxy target TlsInfo");
     assert_eq!(info_s.peer_certificate(), Some(leaf_der.as_slice()));
@@ -260,7 +258,7 @@ mod native_tls_info {
     })
     .await;
 
-    let (_ctx, http) = single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)));
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)));
     let resp = http.get(format!("https://127.0.0.1:{}/start", redir_srv.addr().port())).send().await.unwrap();
     let info = resp.tls_info().expect("final hop TlsInfo");
     assert_eq!(info.version(), Some(TlsVersion::Tls13));
@@ -285,7 +283,7 @@ mod native_tls_info {
     })
     .await;
 
-    let (_ctx, http) = single_worker_http(HttpConfig::default().with_tls(test_tls_config().with_tls_info(true)));
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)));
     let resp = http.get(format!("https://127.0.0.1:{}/gz", srv.addr().port())).send().await.unwrap();
     let info = resp.tls_info().expect("decompressed response must preserve TlsInfo");
     assert_eq!(info.peer_certificate(), Some(leaf_der.as_slice()));

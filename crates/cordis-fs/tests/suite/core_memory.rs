@@ -3375,59 +3375,75 @@ async fn memory_fs_mkdir_with_mode_single_recursive_and_masking() {
 }
 
 #[cfg(feature = "memory")]
+struct BusyRenameProvider {
+  inner: MemoryFs,
+  remaining_busy: Arc<std::sync::atomic::AtomicUsize>,
+  rename_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "memory")]
+impl BusyRenameProvider {
+  fn new(remaining_busy: usize) -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
+    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prov = Arc::new(Self { inner: MemoryFs::new(), remaining_busy: Arc::new(std::sync::atomic::AtomicUsize::new(remaining_busy)), rename_calls: Arc::clone(&rename_calls) });
+    (prov, rename_calls)
+  }
+}
+
+#[cfg(feature = "memory")]
+impl cordis_fs::FsProvider for BusyRenameProvider {
+  fn capabilities(&self) -> cordis_fs::Capabilities {
+    cordis_fs::Capabilities { atomic: false, ..self.inner.capabilities() }
+  }
+  fn supported_ops(&self) -> cordis_fs::SupportedOps {
+    self.inner.supported_ops()
+  }
+  fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+    self.inner.stat(url, follow, ctx)
+  }
+  fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::WriteResult>> {
+    self.inner.write(url, body, opts, ctx)
+  }
+  fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+    self.inner.read_bytes(url, ctx)
+  }
+  fn rename(&self, src: Url, dest: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
+    use std::sync::atomic::Ordering;
+    self.rename_calls.fetch_add(1, Ordering::AcqRel);
+    if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+      return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
+    }
+    self.inner.rename(src, dest, ctx)
+  }
+  fn remove(&self, url: Url, recursive: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
+    self.inner.remove(url, recursive, ctx)
+  }
+  fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+    self.inner.realpath(url, ctx)
+  }
+}
+
+#[cfg(feature = "memory")]
+struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "memory")]
+impl std::task::Wake for CountingWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+  }
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+  }
+}
+
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn atomic_rename_busy_retry_uses_non_spinning_backoff() {
-  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
   use std::future::Future;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::task::{Context, Poll, Wake, Waker};
+  use std::task::{Context, Poll, Waker};
 
-  struct BusyOnceRenameProvider {
-    inner: MemoryFs,
-    rename_calls: Arc<AtomicUsize>,
-  }
-  impl FsProvider for BusyOnceRenameProvider {
-    fn capabilities(&self) -> Capabilities {
-      Capabilities { atomic: false, ..self.inner.capabilities() }
-    }
-    fn supported_ops(&self) -> SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
-      self.inner.write(url, body, opts, ctx)
-    }
-    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-      self.inner.read_bytes(url, ctx)
-    }
-    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      if self.rename_calls.fetch_add(1, Ordering::AcqRel) == 0 {
-        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
-      }
-      self.inner.rename(src, dest, ctx)
-    }
-    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      self.inner.remove(url, recursive, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-  }
-
-  struct CountingWaker(AtomicUsize);
-  impl Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-  }
-
-  let rename_calls = Arc::new(AtomicUsize::new(0));
-  let prov = Arc::new(BusyOnceRenameProvider { inner: MemoryFs::new(), rename_calls: Arc::clone(&rename_calls) });
+  let (prov, rename_calls) = BusyRenameProvider::new(1);
   let fs = Fs::new();
   let _mount = fs.mount("memory:///", prov).unwrap();
 
@@ -3451,62 +3467,13 @@ async fn atomic_rename_busy_retry_uses_non_spinning_backoff() {
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn atomic_rename_busy_retry_dedups_repoll_wakers_and_cancels_on_drop() {
-  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
   use std::future::Future;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::task::{Context, Poll, Wake, Waker};
-
-  struct BusyFirstNProvider {
-    inner: MemoryFs,
-    remaining_busy: Arc<AtomicUsize>,
-    rename_calls: Arc<AtomicUsize>,
-  }
-  impl FsProvider for BusyFirstNProvider {
-    fn capabilities(&self) -> Capabilities {
-      Capabilities { atomic: false, ..self.inner.capabilities() }
-    }
-    fn supported_ops(&self) -> SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
-      self.inner.write(url, body, opts, ctx)
-    }
-    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-      self.inner.read_bytes(url, ctx)
-    }
-    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      self.rename_calls.fetch_add(1, Ordering::AcqRel);
-      if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
-        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
-      }
-      self.inner.rename(src, dest, ctx)
-    }
-    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      self.inner.remove(url, recursive, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-  }
-
-  struct CountingWaker(AtomicUsize);
-  impl Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-  }
+  use std::task::{Context, Poll, Waker};
 
   // 1. Repeated polls with distinct wakers replace the slot waker in place (no duplicate wake of old waker).
   {
-    let remaining_busy = Arc::new(AtomicUsize::new(1));
-    let rename_calls = Arc::new(AtomicUsize::new(0));
-    let prov = Arc::new(BusyFirstNProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+    let (prov, rename_calls) = BusyRenameProvider::new(1);
     let fs = Fs::new();
     let _mount = fs.mount("memory:///", prov).unwrap();
 
@@ -3536,9 +3503,7 @@ async fn atomic_rename_busy_retry_dedups_repoll_wakers_and_cancels_on_drop() {
 
   // 2. Dropping a pending retry future cancels its slot immediately and releases the waker; subsequent retries still work.
   {
-    let remaining_busy = Arc::new(AtomicUsize::new(2));
-    let rename_calls = Arc::new(AtomicUsize::new(0));
-    let prov = Arc::new(BusyFirstNProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+    let (prov, rename_calls) = BusyRenameProvider::new(2);
     let fs = Fs::new();
     let _mount = fs.mount("memory:///", prov).unwrap();
 
@@ -3565,62 +3530,13 @@ async fn atomic_rename_busy_retry_dedups_repoll_wakers_and_cancels_on_drop() {
 #[cfg(feature = "memory")]
 #[test]
 fn atomic_rename_busy_retry_outside_tokio_runtime_does_not_panic_or_spawn_backoff_thread() {
-  use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, OpContext, Stats, SupportedOps};
   use std::future::Future;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::task::{Context, Poll, Wake, Waker};
+  use std::task::{Context, Poll, Waker};
 
   assert!(tokio::runtime::Handle::try_current().is_err(), "test must run outside any Tokio runtime");
 
-  struct BusyTwiceProvider {
-    inner: MemoryFs,
-    remaining_busy: Arc<AtomicUsize>,
-    rename_calls: Arc<AtomicUsize>,
-  }
-  impl FsProvider for BusyTwiceProvider {
-    fn capabilities(&self) -> Capabilities {
-      Capabilities { atomic: false, ..self.inner.capabilities() }
-    }
-    fn supported_ops(&self) -> SupportedOps {
-      self.inner.supported_ops()
-    }
-    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      self.inner.stat(url, follow, ctx)
-    }
-    fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::WriteResult>> {
-      self.inner.write(url, body, opts, ctx)
-    }
-    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
-      self.inner.read_bytes(url, ctx)
-    }
-    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      self.rename_calls.fetch_add(1, Ordering::AcqRel);
-      if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
-        return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
-      }
-      self.inner.rename(src, dest, ctx)
-    }
-    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      self.inner.remove(url, recursive, ctx)
-    }
-    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::RealpathResult>> {
-      self.inner.realpath(url, ctx)
-    }
-  }
-
-  struct CountingWaker(AtomicUsize);
-  impl Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-      self.0.fetch_add(1, Ordering::AcqRel);
-    }
-  }
-
-  let remaining_busy = Arc::new(AtomicUsize::new(2));
-  let rename_calls = Arc::new(AtomicUsize::new(0));
-  let prov = Arc::new(BusyTwiceProvider { inner: MemoryFs::new(), remaining_busy: Arc::clone(&remaining_busy), rename_calls: Arc::clone(&rename_calls) });
+  let (prov, rename_calls) = BusyRenameProvider::new(2);
   let fs = Fs::new();
   let _mount = fs.mount("memory:///", prov).unwrap();
 

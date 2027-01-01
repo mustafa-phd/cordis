@@ -185,10 +185,6 @@ Most prior audit findings (dual-state `RequestConfig` fields, triplicated H1 chu
 - **Observation**: Because `bytes::Bytes` and `ntex::util::Bytes` are distinct types (despite O(1) conversion in `body/mod.rs`), `RequestBody` retains `Bytes`/`NativeBytes` and `Stream`/`NativeStream` variants (partially macro-deduplicated in `#2567`).
 - **Recommendation**: Consider normalizing buffered payloads to a single internal representation if `ntex::util::Bytes` zero-copy conversion benchmarks equivalently.
 
-### 2. Compatibility Module, Builder, and Method Aliases
+### 2. Compatibility Module, Builder, and Method Aliases (Resolved)
 
-- **Locations**:
-  - `crates/cordis-http/src/lib.rs:141, 160`: `pub use self as config;` and `pub use security as ssrf;`
-  - `crates/cordis-http/src/headers.rs:142`: `delete` (alias for `remove_discard`; `has` and `get_first` have already been removed)
-  - `crates/cordis-http/src/settings.rs:217`: `with_tls` and `with_proxy` duplicating `tls` and `proxy`
-- **Recommendation**: Deprecate and consolidate onto one canonical name per operation in a future breaking release.
+- **Resolution**: Removed `pub use self as config` and `pub use security as ssrf` in `crates/cordis-http/src/lib.rs`, `HttpHeaders::{has, get_first, delete}` in `crates/cordis-http/src/headers.rs`, and `HttpConfig::{with_tls, with_proxy}` in `crates/cordis-http/src/settings.rs`, migrating all workspace callers and tests onto the canonical `security`, `contains`, `get`, `remove_discard`, `tls`, and `proxy` APIs.

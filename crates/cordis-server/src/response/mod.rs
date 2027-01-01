@@ -56,7 +56,7 @@ fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) {
     h.set_ntex_header(ntex::http::header::CONTENT_TYPE, ct);
   }
   #[cfg(target_arch = "wasm32")]
-  if overwrite || !h.has("content-type") {
+  if overwrite || !h.contains("content-type") {
     h.set_str("content-type", ct);
   }
 }
@@ -201,7 +201,7 @@ impl ResponseBatch<'_> {
   }
 
   pub fn remove_header(&mut self, name: impl AsRef<str>) -> &mut Self {
-    self.inner.data.headers.delete(name.as_ref());
+    self.inner.data.headers.remove_discard(name.as_ref());
     self
   }
 
@@ -232,7 +232,7 @@ impl ResponseBatch<'_> {
 
   pub fn no_content(&mut self) -> &mut Self {
     self.inner.data.set_status(204);
-    ["content-type", "content-length"].into_iter().for_each(|k| self.inner.data.headers.delete(k));
+    ["content-type", "content-length"].into_iter().for_each(|k| self.inner.data.headers.remove_discard(k));
     self.inner.set_body(FinalizedBody::Empty);
     self.finalized.store(true, Ordering::Release);
     self
@@ -294,7 +294,7 @@ impl Response {
   }
 
   pub fn has_header(&self, name: impl AsRef<str>) -> bool {
-    lock(&self.slot.inner).data.headers.has(name.as_ref())
+    lock(&self.slot.inner).data.headers.contains(name.as_ref())
   }
 
   pub fn with_headers(&self, f: impl FnOnce(&mut Headers)) -> &Self {
@@ -475,7 +475,7 @@ impl cordis_ssr::SsrHeaderSink for HttpResponseData {
     self.set_status(status);
   }
   fn has_header(&self, name: &str) -> bool {
-    self.headers.has(name)
+    self.headers.contains(name)
   }
   fn set_header(&mut self, name: &str, value: &str) {
     self.headers.set_sanitized(name, value);

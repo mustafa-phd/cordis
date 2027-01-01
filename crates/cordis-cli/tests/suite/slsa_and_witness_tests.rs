@@ -1,36 +1,12 @@
-use std::path::Path;
 use std::process::Command;
 
 use cordis_cli::{
-  CliAction, KeygenOptions, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, parse_args, run_keygen, run_sign_ledger, run_sign_wasm,
-  run_verify_ledger, run_verify_wasm,
+  CliAction, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, parse_args, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm,
 };
 use cordis_integrity::{IntegrityLedger, KeyRoles, MlDsa65Keypair, PostcardCodec, TrustStore, blake3_hash};
 use cordis_package_wasm::{DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, wasm_provenance_sidecar_path};
 
-use crate::common::TestProject;
-
-const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
-
-fn ps(p: impl AsRef<Path>) -> String {
-  p.as_ref().to_string_lossy().into_owned()
-}
-fn sv(s: &[&str]) -> Vec<String> {
-  s.iter().map(|v| (*v).to_owned()).collect()
-}
-fn gen_key(dir: &TestProject, stem: &str, role: KeygenRole) -> cordis_cli::KeygenOutput {
-  run_keygen(&KeygenOptions {
-    out_secret: ps(dir.join(format!("{stem}.sk"))),
-    out_public: ps(dir.join(format!("{stem}.pk"))),
-    role,
-    out_trust_store: None,
-    encrypt: false,
-    password_stdin: false,
-    force: true,
-    json: false,
-  })
-  .unwrap()
-}
+use crate::common::{TestProject, VALID_COMPONENT_WASM, gen_key, ps, sv};
 
 #[test]
 fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
@@ -61,7 +37,7 @@ fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
   // 2. Real ML-DSA-65 sign-wasm + verify-wasm round-trip with SLSA provenance sidecar.
   let dir = TestProject::new("cli-slsa-provenance");
   let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM);
-  let kg = gen_key(&dir, "wasm", KeygenRole::WasmPlugin);
+  let kg = gen_key(&dir, "wasm", KeygenRole::WasmPlugin, None, true).unwrap();
   let ts = kg.trust_store_path.as_ref().unwrap();
 
   let builder_id = "https://ci.example.com/builders/cordis-release@v1";
@@ -135,7 +111,7 @@ fn cli_build_emits_verified_slsa_provenance_sidecar() {
   let dir = TestProject::new("cli-build-slsa");
   let _ = dir.create_dir("src");
   let _ = dir.create_dir("out");
-  let kg = gen_key(&dir, "build", KeygenRole::WasmPlugin);
+  let kg = gen_key(&dir, "build", KeygenRole::WasmPlugin, None, true).unwrap();
   let ts = kg.trust_store_path.as_ref().unwrap();
   let fixture = dir.write_file("fixture.wasm", VALID_COMPONENT_WASM);
   let built_wasm = dir.join("out/demo.wasm");
@@ -200,9 +176,9 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ledger.append("audit.event", blake3_hash(&i.to_le_bytes())).unwrap();
   }
   let ledger_path = dir.write_file("audit.ledger.postcard", ledger.to_postcard().unwrap());
-  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint);
-  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint);
-  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint);
+  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint, None, true).unwrap();
+  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint, None, true).unwrap();
+  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint, None, true).unwrap();
   let witness_store = dir.join("witness-store");
   let tile_dir = dir.join("tiles");
   let origin = "example.com/cordis/audit-log";
@@ -507,9 +483,9 @@ fn cli_verify_ledger_witness_directory_roles_and_min_witnesses_zero() {
     ledger.append("dir.event", blake3_hash(&i.to_le_bytes())).unwrap();
   }
   let ledger_path = dir.write_file("dir.ledger.postcard", ledger.to_postcard().unwrap());
-  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint);
-  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint);
-  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint);
+  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint, None, true).unwrap();
+  let w1_kg = gen_key(&dir, "w1", KeygenRole::Checkpoint, None, true).unwrap();
+  let w2_kg = gen_key(&dir, "w2", KeygenRole::Checkpoint, None, true).unwrap();
   let origin = "example.com/cordis/witness-dir";
 
   run_sign_ledger(&SignLedgerOptions {
@@ -636,7 +612,7 @@ async fn cli_provenance_flags_native_runtime_boot_and_witness_keygen() {
 
   // 2. NativeRuntime::boot enforces SLSA provenance sidecar at startup (valid passes; missing, tampered, and disallowed-builder fail).
   let dir = TestProject::new("cli-boot-provenance");
-  let wasm_kg = gen_key(&dir, "plug", KeygenRole::WasmPlugin);
+  let wasm_kg = gen_key(&dir, "plug", KeygenRole::WasmPlugin, None, true).unwrap();
   let wasm_path = dir.write_file("demo.wasm", crate::common::wasm_helpers::build_minimal_plugin_wasm());
   let builder_id = "https://ci.example.com/cordis-builder/v1";
   let build_type = "https://cordis.dev/build/wasm/v1";
@@ -694,8 +670,8 @@ async fn cli_provenance_flags_native_runtime_boot_and_witness_keygen() {
   assert_eq!(kg_args.role, KeygenRole::Witness);
   assert_eq!(KeygenRole::Witness.to_key_roles(), KeyRoles::WITNESS);
 
-  let cp_kg = gen_key(&dir, "cp-w", KeygenRole::Checkpoint);
-  let witness_kg = gen_key(&dir, "wit-role", KeygenRole::Witness);
+  let cp_kg = gen_key(&dir, "cp-w", KeygenRole::Checkpoint, None, true).unwrap();
+  let witness_kg = gen_key(&dir, "wit-role", KeygenRole::Witness, None, true).unwrap();
   let witness_ts_path = witness_kg.trust_store_path.as_ref().expect("witness trust store must be generated");
   let witness_ts = TrustStore::from_postcard(&std::fs::read(witness_ts_path).unwrap()).unwrap();
   assert_eq!(witness_ts.len(), 1);

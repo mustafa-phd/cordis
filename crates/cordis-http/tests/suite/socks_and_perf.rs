@@ -493,7 +493,7 @@ mod native_socks_and_replay {
       observed_domains: Arc::new(Mutex::new(Vec::new())),
     })
     .await;
-    let cfg = HttpConfig::new().block_private_ips(false).with_tls(crate::common::tls_pki::test_tls_config()).proxy(ProxyConfig::all(format!("socks5h://{s5}")));
+    let cfg = HttpConfig::new().block_private_ips(false).tls(crate::common::tls_pki::test_tls_config()).proxy(ProxyConfig::all(format!("socks5h://{s5}")));
     let (ctx, http) = single_worker_http(cfg);
     // TEST_SERVER_CERT_PEM is valid for "localhost"
     let body = http.get(format!("https://localhost:{}/secure", tls_srv.addr().port())).send().await.unwrap().text().await.unwrap();

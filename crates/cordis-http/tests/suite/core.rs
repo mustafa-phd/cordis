@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use cordis_http::ssrf::*;
+use cordis_http::security::*;
 use cordis_http::{
   HeaderPatch, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpHeaders, HttpRequestMeta, HttpResponse, ResolvedRetryPolicy, ResponseBody, RetryConfig, compute_backoff_delay,
   compute_backoff_delay_with_random, from_postcard_bytes, is_valid_http_field_value, is_valid_http_token, mime_type_for_path, resolve_retry_policy, sanitize_header_value, to_postcard_bytes,
@@ -259,7 +259,7 @@ mod ssrf_reexport_interop {
     }
 
     let policy_default: cordis_http::SsrfIpPolicy = cordis_http::security::SsrfIpPolicy::DEFAULT;
-    let policy_loopback: cordis_http::ssrf::SsrfIpPolicy = cordis_http::SsrfIpPolicy::ALLOW_LOOPBACK;
+    let policy_loopback: cordis_http::security::SsrfIpPolicy = cordis_http::SsrfIpPolicy::ALLOW_LOOPBACK;
     let policy_all: cordis_http::SsrfIpPolicy = cordis_http::SsrfIpPolicy::ALLOW_ALL;
     assert_eq!(policy_default, integrity_ssrf::SsrfIpPolicy::default());
     assert_eq!(policy_loopback, integrity_ssrf::SsrfIpPolicy::new(true, true));
@@ -683,14 +683,14 @@ fn header_validators_sanitization_and_mime_types() {
 http_test!(tls_disabled_rejects_tls_and_allows_plain_http, {
   let err = NtexHttpTransport::with_config(NtexTransportConfig::new().tls(HttpTlsConfig::default())).err().unwrap();
   assert_err_code_msg(&err, HttpErrorCode::ConfigError, "tls");
-  let verr = validate_http_config(&HttpConfig::default().with_tls(HttpTlsConfig::default())).unwrap_err();
+  let verr = validate_http_config(&HttpConfig::default().tls(HttpTlsConfig::default())).unwrap_err();
   assert!(verr.path == "tls" && verr.message.contains("tls"));
   let transport = single_worker_transport();
   expect_err_code(transport.fetch(Url::parse("https://example.com/").unwrap(), FetchInit::default()).await, HttpErrorCode::ConfigError);
   expect_err_code(transport.fetch(Url::parse("http://127.0.0.1:9/").unwrap(), FetchInit { tls: Some(Arc::new(HttpTlsConfig::default())), ..Default::default() }).await, HttpErrorCode::ConfigError);
   let (_ctx, http) = http_default();
   expect_err_code(http.get("https://example.com/").send().await, HttpErrorCode::ConfigError);
-  expect_err_code(http.request("http://127.0.0.1:9/", RequestConfig { config: HttpConfig::default().with_tls(HttpTlsConfig::default()), ..req() }).await, HttpErrorCode::ConfigError);
+  expect_err_code(http.request("http://127.0.0.1:9/", RequestConfig { config: HttpConfig::default().tls(HttpTlsConfig::default()), ..req() }).await, HttpErrorCode::ConfigError);
   let server = spawn_http_sync(|_| status_resp(200, b"plain-ok".to_vec())).await;
   assert_eq!(get_text(&http, &server.url_for("/hello")).await, "plain-ok");
 });
@@ -1303,9 +1303,9 @@ async fn tls_delta_cache_and_interceptor_swap() {
   let (server, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
   let url = format!("https://localhost:{}/delta-tls", server.port());
   let unique_tls = mtls_config_a().with_session_cache_capacity(811);
-  let (ctx, http) = single_worker_http(HttpConfig::new().header("x-base", "base-val").with_tls(unique_tls.clone()));
+  let (ctx, http) = single_worker_http(HttpConfig::new().header("x-base", "base-val").tls(unique_tls.clone()));
   let builds_before = validated_tls_cache_builds();
-  for cfg in [req(), req().header("x-request-id", "req-1"), req().timeout(5_000), RequestConfig { config: HttpConfig::default().with_tls(unique_tls), ..req() }] {
+  for cfg in [req(), req().header("x-request-id", "req-1"), req().timeout(5_000), RequestConfig { config: HttpConfig::default().tls(unique_tls), ..req() }] {
     let resp = http.request(&url, cfg).await.unwrap();
     assert_eq!(resp.status, 200);
     assert!(resp.text().await.unwrap().contains("client=client-a"));
@@ -1315,7 +1315,7 @@ async fn tls_delta_cache_and_interceptor_swap() {
 
   let (tls_a, tls_b) = (mtls_config_a().with_session_cache_capacity(812), mtls_config_b().with_session_cache_capacity(813));
   let _ = cached_http_rustls_client_config(&tls_b).unwrap();
-  let (ctx2, http2) = single_worker_http(HttpConfig::default().with_tls(tls_a));
+  let (ctx2, http2) = single_worker_http(HttpConfig::default().tls(tls_a));
   assert!(req_text(&http2, &url, req().header("x-phase", "before")).await.contains("client=client-a"));
   let hook = attach_tls_swap_hook(&ctx2, tls_b);
   let hits_before = validated_tls_cache_hits();
@@ -1342,8 +1342,8 @@ http_test!(invalid_per_request_overrides_match_full_validation_errors_exactly, {
     HttpConfig::new().retry(RetryConfig::new().delay(500)),
     HttpConfig::new().retry(RetryConfig::new().max_delay(5)),
     HttpConfig::new().proxy(ProxyConfig::http("ftp://127.0.0.1:21")),
-    HttpConfig::new().with_tls(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))),
-    HttpConfig::new().with_tls(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())),
+    HttpConfig::new().tls(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))),
+    HttpConfig::new().tls(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())),
   ] {
     let exp = validate_http_config(&base_cfg.merge(&ov)).unwrap_err();
     let act = http.request("/test", RequestConfig { config: ov, ..req() }).await.unwrap_err();
@@ -1421,15 +1421,15 @@ http_test!(http_config_tls_validation_merge_postcard_and_register, {
     HttpTlsConfig::new().with_require_pq_kex(false).with_webpki_roots(true).with_custom_ca_pem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----").with_session_cache_capacity(128);
   let tls_b = HttpTlsConfig::new().with_require_pq_kex(true).with_webpki_roots(false).with_custom_ca_der(vec![0x30, 0x82]).with_session_cache_capacity(256);
   assert_ne!(tls_a, tls_b);
-  let merged = HttpConfig::merge_all(&[HttpConfig::new().with_tls(tls_a), HttpConfig::new().with_tls(tls_b.clone())]);
+  let merged = HttpConfig::merge_all(&[HttpConfig::new().tls(tls_a), HttpConfig::new().tls(tls_b.clone())]);
   assert_eq!((merged.tls.as_ref(), from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&merged).unwrap()).unwrap().tls), (Some(&tls_b), Some(tls_b.clone())));
-  let valid_cfg = HttpConfig::new().with_tls(HttpTlsConfig::default());
+  let valid_cfg = HttpConfig::new().tls(HttpTlsConfig::default());
   #[cfg(feature = "tls")]
   {
     assert!(validate_http_config(&valid_cfg).is_ok());
-    let bad_pem = HttpConfig::new().with_tls(HttpTlsConfig::new().with_custom_ca_pem("not-a-pem"));
+    let bad_pem = HttpConfig::new().tls(HttpTlsConfig::new().with_custom_ca_pem("not-a-pem"));
     assert_eq!(validate_http_config(&bad_pem).unwrap_err().path, "tls");
-    assert_eq!(validate_http_config(&HttpConfig::new().with_tls(HttpTlsConfig::new().with_custom_ca_der(vec![]))).unwrap_err().path, "tls");
+    assert_eq!(validate_http_config(&HttpConfig::new().tls(HttpTlsConfig::new().with_custom_ca_der(vec![]))).unwrap_err().path, "tls");
     assert!(Http::register(&Context::new(), valid_cfg).is_ok());
     assert!(matches!(Http::register(&Context::new(), bad_pem), Err(cordis_core::CoreError::Custom(ref m)) if m.contains("tls")));
   }
@@ -1883,7 +1883,6 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       dns_resolver: None,
     }
   );
-  assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
   validate_http_config(&cfg_f).unwrap();
   assert_eq!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).unwrap_err().path, "base_url");
   let srv = RouteServer::new().fallback(|r| RouteAction::ok_close(r.headers.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>().as_bytes())).spawn().await;
@@ -2654,11 +2653,11 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
   let pq_min12_max13 = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls13);
   let pq_tls12_bounded = HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls12).with_max_tls_version(TlsVersion::Tls12);
   for bad in [&inverted, &pq_tls12, &pq_min_tls12, &pq_min12_max13, &pq_tls12_bounded] {
-    let err = validate_http_config(&HttpConfig::new().with_tls(bad.clone())).unwrap_err();
+    let err = validate_http_config(&HttpConfig::new().tls(bad.clone())).unwrap_err();
     assert_eq!(err.path, "tls");
   }
-  assert!(validate_http_config(&HttpConfig::new().with_tls(pq_min_tls12.clone())).unwrap_err().message.contains("min_tls_version Tls12"));
-  assert!(validate_http_config(&HttpConfig::new().with_tls(pq_tls12.clone())).unwrap_err().message.contains("max_tls_version Tls12"));
+  assert!(validate_http_config(&HttpConfig::new().tls(pq_min_tls12.clone())).unwrap_err().message.contains("min_tls_version Tls12"));
+  assert!(validate_http_config(&HttpConfig::new().tls(pq_tls12.clone())).unwrap_err().message.contains("max_tls_version Tls12"));
 
   // Postcard round-trip serialization
   for v in [TlsVersion::Tls12, TlsVersion::Tls13] {
@@ -2667,7 +2666,7 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
   for cfg in [&base, &min13, &max12, &both] {
     let dec: HttpTlsConfig = from_postcard_bytes(&to_postcard_bytes(cfg).unwrap()).unwrap();
     assert_eq!((&dec, dec.digest()), (cfg, cfg.digest()));
-    let http_cfg = HttpConfig::new().with_tls(cfg.clone());
+    let http_cfg = HttpConfig::new().tls(cfg.clone());
     assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&http_cfg).unwrap()).unwrap(), http_cfg);
   }
 
@@ -2688,7 +2687,7 @@ fn tls_version_bounds_validation_digest_cache_isolation_and_postcard() {
       &HttpTlsConfig::new().with_require_pq_kex(true).with_min_tls_version(TlsVersion::Tls13),
       &HttpTlsConfig::new().with_require_pq_kex(true).with_max_tls_version(TlsVersion::Tls13),
     ] {
-      validate_http_config(&HttpConfig::new().with_tls(ok.clone())).unwrap();
+      validate_http_config(&HttpConfig::new().tls(ok.clone())).unwrap();
     }
 
     // Direct rustls builder and cache reject invalid bounds with ConfigError

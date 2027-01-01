@@ -234,25 +234,6 @@ impl WasmHmr {
   fn resolve_file_root(fs: &Fs, input: &PathInput) -> Option<PathBuf> {
     fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok())
   }
-  /// Starts watching `dir` synchronously; OS watch registration completes asynchronously in the
-  /// background, so callers that emit live file writes must await `watcher.wait_ready().await` or
-  /// prefer [`Self::watch_dir_async`].
-  #[deprecated(note = "use `WasmHmr::watch_dir_async`; synchronous `watch_dir` is unsupported on `LocalFs` inside a Tokio runtime")]
-  pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
-    let _ = self.ensure_debounce_sender()?;
-    #[cfg(feature = "template")]
-    self.record_watch_fs(fs);
-    let input = dir.into();
-    let root = Self::resolve_file_root(fs, &input).map(|p| crate::canonical_key_path(&p));
-    let watcher = fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?;
-    match self.finish_watch_dir(Arc::clone(&watcher), root) {
-      Ok(w) => Ok(w),
-      Err(e) => {
-        watcher.dispose();
-        Err(e)
-      }
-    }
-  }
   pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
     struct PendingWatcherGuard {
       watcher: Arc<Watcher>,

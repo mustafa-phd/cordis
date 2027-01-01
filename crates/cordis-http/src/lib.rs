@@ -167,7 +167,6 @@ mod settings;
 mod sse;
 mod transport;
 mod url;
-pub use self as config;
 pub use addr::{parse_bracketed_ipv6, parse_ip, parse_ip_raw, parse_port_bytes, split_host_port};
 pub use body::{
   BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens, ready_trailers,
@@ -188,7 +187,6 @@ pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
 };
-pub use security as ssrf;
 pub use security::*;
 pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,

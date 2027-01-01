@@ -2023,7 +2023,7 @@ async fn http_json_facade_roundtrips_and_edge_cases() {
   let res = Response::new();
   res.json(&sample).expect("Response::json");
   let data = res.finalize();
-  assert_eq!(data.headers.get_first("content-type"), Some("application/json"));
+  assert_eq!(data.headers.get("content-type"), Some("application/json"));
   let res_decoded: Payload = data.into_json().await.expect("HttpResponseData::into_json");
   assert_eq!(res_decoded, sample);
 

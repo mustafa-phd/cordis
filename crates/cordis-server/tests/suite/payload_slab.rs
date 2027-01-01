@@ -6,7 +6,7 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::common::{dispose, start_with};
+use crate::common::{dispose, read_keep_alive_response, start_with};
 
 fn make_pattern(len: usize, seed: u8) -> Vec<u8> {
   (0..len).map(|i| seed.wrapping_add((i % 251) as u8)).collect()
@@ -332,28 +332,6 @@ async fn payload_slab_off_thread_polling_and_early_drop() {
   }
 
   dispose(&ctx).await;
-}
-
-async fn read_keep_alive_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
-  let mut raw = Vec::new();
-  let mut buf = [0u8; 1024];
-  let hdr_end = loop {
-    let n = stream.read(&mut buf).await.unwrap();
-    assert!(n > 0, "unexpected EOF reading HTTP response headers");
-    raw.extend_from_slice(&buf[..n]);
-    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-      break pos;
-    }
-  };
-  let hdr_str = std::str::from_utf8(&raw[..hdr_end]).unwrap();
-  let status = hdr_str.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
-  let cl = hdr_str.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())).unwrap_or(0);
-  while raw.len() < hdr_end + 4 + cl {
-    let n = stream.read(&mut buf).await.unwrap();
-    assert!(n > 0, "unexpected EOF reading HTTP response body");
-    raw.extend_from_slice(&buf[..n]);
-  }
-  (status, raw[hdr_end + 4..hdr_end + 4 + cl].to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -55,7 +55,7 @@ async fn typed_extractors_on_server_and_route_group() {
   srv.handle(&ctx, "GET", "/raw", |req: Request| async move { format!("method={};path={}", req.method(), req.path()) }).unwrap();
   srv
     .handle(&ctx, "GET", "/users/:id", |Path(p): Path<UserPath>, Query(q): Query<SearchQuery>, State(st): State<AppLabel>, Extension(user): Extension<ReqUser>, hdrs: Headers| async move {
-      format!("id={};q={};page={};app={};user={};hdr={}", p.id, q.q, q.page, st.0, user.0, hdrs.get_first("x-trace").unwrap_or("none"))
+      format!("id={};q={};page={};app={};user={};hdr={}", p.id, q.q, q.page, st.0, user.0, hdrs.get("x-trace").unwrap_or("none"))
     })
     .unwrap();
   srv
@@ -82,7 +82,7 @@ async fn typed_extractors_on_server_and_route_group() {
        h: Headers,
        opt: Option<State<MissingState>>,
        res: Result<Extension<MissingExt>, ServerError>,
-       body: String| async move { format!("{}:{}:{}:{}:{}:{}:{}:{}", p.id, q.q, st.0, u.0, h.get_first("x-k").unwrap_or("-"), opt.is_some(), res.is_err(), body) },
+       body: String| async move { format!("{}:{}:{}:{}:{}:{}:{}:{}", p.id, q.q, st.0, u.0, h.get("x-k").unwrap_or("-"), opt.is_some(), res.is_err(), body) },
     )
     .unwrap();
   let api = srv.group(&ctx, "/api");
