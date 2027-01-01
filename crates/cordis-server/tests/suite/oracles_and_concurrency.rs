@@ -7,11 +7,16 @@ use cordis_server::acl::{self, AclConfig, AllowedHosts};
 use cordis_server::rate_limit::{RateLimitConfig, RateLimitResult, RateLimitStore};
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
+#[cfg(feature = "rate-limit")]
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "rate-limit")]
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Barrier, Notify};
+#[cfg(any(feature = "acl", feature = "static-files"))]
+use tokio::sync::Barrier;
+use tokio::sync::Notify;
 
 struct SplitMix64(u64);
 impl SplitMix64 {
