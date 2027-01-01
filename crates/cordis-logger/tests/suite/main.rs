@@ -7,6 +7,7 @@ pub(crate) mod common_temp_dir;
 mod common;
 
 mod decode_budgets;
+mod exporter_reload;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_reopen;
 mod instrument;

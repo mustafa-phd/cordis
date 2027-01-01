@@ -289,6 +289,40 @@ impl LoggerService {
       .is_some()
   }
 
+  pub fn exporter_config(&self, id: u64) -> Option<ExporterConfig> {
+    self.inner.snapshot.0.load().exporters.iter().find(|e| e.id == id).map(|e| e.config.clone())
+  }
+
+  pub fn update_exporter_config(&self, id: u64, config: ExporterConfig) -> Result<bool, &'static str> {
+    config.validate()?;
+    self.modify_exporter_config(id, |cfg| *cfg = config)
+  }
+
+  pub fn modify_exporter_config(&self, id: u64, f: impl FnOnce(&mut ExporterConfig)) -> Result<bool, &'static str> {
+    let mut err = None;
+    let updated = self
+      .update_snapshot(|_, next| {
+        let entry = next.exporters.iter_mut().find(|e| e.id == id)?;
+        let (queue_capacity, queue_max_bytes) = (entry.config.queue_capacity, entry.config.queue_max_bytes);
+        let mut candidate = entry.config.clone();
+        f(&mut candidate);
+        if let Err(e) = candidate.validate() {
+          err = Some(e);
+          return None;
+        }
+        candidate.queue_capacity = queue_capacity;
+        candidate.queue_max_bytes = queue_max_bytes;
+        entry.rule = classify_levels(&candidate, next.env_filter.as_ref());
+        entry.config = candidate;
+        Some(())
+      })
+      .is_some();
+    match err {
+      Some(e) => Err(e),
+      None => Ok(updated),
+    }
+  }
+
   pub fn exporter(&self, ctx: &Context, exp: Arc<dyn Exporter>) -> Result<Disposable, CoreError> {
     let svc = self.clone();
     ctx.effect(

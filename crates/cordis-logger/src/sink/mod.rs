@@ -149,13 +149,13 @@ macro_rules! impl_exporter_boilerplate {
         self.config.clone()
       }
       fn export(&self, msg: &Message) -> Result<(), String> {
-        self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config))
+        self.write_record(&Arc::new(msg.clone()), &self.config)
       }
       fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
-        self.write_record(msg, FormatOptions::from_config(&self.config))
+        self.write_record(msg, &self.config)
       }
       fn export_with_config(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
-        self.write_record(msg, FormatOptions::from_config(cfg))
+        self.write_record(msg, cfg)
       }
       fn flush(&self) {
         self.backend.sync(false);
@@ -371,9 +371,9 @@ impl ConsoleExporter {
   pub fn with_config(config: ExporterConfig) -> Self {
     Self::try_with_config(config).unwrap_or_else(|err| panic!("invalid console exporter config: {err}"))
   }
-  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    let is_stderr = matches!(self.config.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
-    self.backend.send(msg, opts, self.config.backpressure, is_stderr, &self.last_error)
+  fn write_record(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+    let is_stderr = matches!(cfg.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
+    self.backend.send(msg, FormatOptions::from_config(cfg), cfg.backpressure, is_stderr, &self.last_error)
   }
 }
 impl_exporter_boilerplate!(ConsoleExporter);
@@ -398,8 +398,8 @@ impl WriterExporter {
   pub fn with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Self {
     Self::try_with_config(writer, config).unwrap_or_else(|err| panic!("invalid writer exporter config: {err}"))
   }
-  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)
+  fn write_record(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+    self.backend.send(msg, FormatOptions::from_config(cfg), cfg.backpressure, false, &self.last_error)
   }
 }
 impl_exporter_boilerplate!(WriterExporter);

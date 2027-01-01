@@ -296,8 +296,8 @@ impl FileExporter {
   pub fn reopen(&self) -> io::Result<()> {
     self.backend.reopen().inspect_err(|e| self.last_error.set_err(e.to_string()))
   }
-  fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    self.backend.send(msg, opts, self.config.backpressure, false, &self.last_error)
+  fn write_record(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
+    self.backend.send(msg, FormatOptions::from_config(cfg), cfg.backpressure, false, &self.last_error)
   }
 }
 impl_exporter_boilerplate!(FileExporter);
