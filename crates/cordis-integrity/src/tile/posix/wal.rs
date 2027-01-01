@@ -148,12 +148,6 @@ pub(super) fn write_lock_gen(root: &PosixRoot, lock_rel: &Path, lock_file: &File
   write_all_at_offset(lock_file, 0, &generation.to_le_bytes()).map_err(|e| root.rel_err(lock_rel, &e))
 }
 
-pub(super) struct DiskGenRead {
-  pub(super) disk_gen: Option<u64>,
-  pub(super) new_reader: Option<Arc<File>>,
-  pub(super) unlinked: bool,
-}
-
 pub(super) struct ActiveTile<V> {
   pub(super) items: Vec<V>,
   pub(super) wal_file: Option<Arc<File>>,

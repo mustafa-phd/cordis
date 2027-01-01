@@ -61,6 +61,14 @@ fn validate_tile_coords(level: u8, width: usize) -> Result<(), IntegrityError> {
   check_limit(level as usize, MAX_TILE_LEVEL as usize, "merkle tile level")?;
   validate_tile_width(width)
 }
+#[inline]
+fn valid_subtree_span(width: usize, offset: usize, rem_h: u32) -> Option<usize> {
+  if width > TILE_WIDTH || rem_h > u32::from(TILE_HEIGHT) {
+    return None;
+  }
+  let count = 1usize << rem_h;
+  ((offset & (count - 1)) == 0 && offset.checked_add(count).is_some_and(|end| end <= width)).then_some(count)
+}
 /// Formats a C2SP `tlog-tiles` tile index using base-1000 `xNNN` path chunking without regex.
 pub fn format_tile_index(mut rem: u64) -> String {
   let (mut groups, mut count) = ([0u16; 7], 0usize);
@@ -267,15 +275,70 @@ impl<'a> DataTileAppend<'a> {
     self
   }
 }
+/// Operation-scoped read session for amortized tile validation during Merkle root and proof queries.
+pub trait TileReadSession {
+  fn read_complete_subtree_hash(&mut self, level: u8, index: u64, width: usize, offset: usize, rem_h: u32) -> Result<Option<Blake3Hash>, IntegrityError>;
+}
+struct DefaultTileReadSession<'a, S: MerkleTileStore + ?Sized> {
+  store: &'a S,
+  cache: ProofTileCache,
+}
+impl<S: MerkleTileStore + ?Sized> TileReadSession for DefaultTileReadSession<'_, S> {
+  fn read_complete_subtree_hash(&mut self, level: u8, index: u64, width: usize, offset: usize, rem_h: u32) -> Result<Option<Blake3Hash>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    let Some(count) = valid_subtree_span(width, offset, rem_h) else { return Ok(None) };
+    let slot = &mut self.cache[usize::from(level)];
+    if let Some(cached) = slot.as_mut().filter(|c| c.index == index && c.hashes.len() >= offset + count) {
+      return Ok(cached.complete_subtree_hash(offset, rem_h, count));
+    }
+    let Some(hashes) = self.store.read_tile(level, index, width)? else { return Ok(None) };
+    let mut cached = ledger_store::CachedTile::new(index, hashes);
+    let root = cached.complete_subtree_hash(offset, rem_h, count);
+    if root.is_some() {
+      *slot = Some(cached);
+    }
+    Ok(root)
+  }
+}
 /// Pluggable storage backend for height-8 C2SP `tlog-tiles` Merkle hash and data tiles.
 pub trait MerkleTileStore: Send + Sync {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError>;
+  fn read_encoded_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    let Some(hashes) = self.read_tile(level, index, width)? else { return Ok(None) };
+    (hashes.len() == width).then_some(()).ok_or(IntegrityError::InvalidLength { kind: "merkle tile width", expected: width, actual: hashes.len() })?;
+    Ok(Some(encode_hash_tile(&hashes)))
+  }
+  fn read_tile_hash(&self, level: u8, index: u64, width: usize, offset: usize) -> Result<Option<Blake3Hash>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    if offset >= width {
+      return Ok(None);
+    }
+    Ok(self.read_tile(level, index, width)?.and_then(|v| v.get(offset).copied()))
+  }
   fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError>;
   fn write_tiles(&self, batch: &[TileWrite<'_>]) -> Result<(), IntegrityError> {
     batch.iter().try_for_each(|t| self.write_tile(t.level, t.index, t.hashes))
   }
   fn read_data_tile(&self, _index: u64, _width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
     Ok(None)
+  }
+  fn read_encoded_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    validate_tile_width(width)?;
+    let Some(entries) = self.read_data_tile(index, width)? else { return Ok(None) };
+    (entries.len() == width).then_some(()).ok_or(IntegrityError::InvalidLength { kind: "data tile entries", expected: width, actual: entries.len() })?;
+    encode_data_tile(&entries).map(Some)
+  }
+  fn read_data_tile_entry(&self, index: u64, width: usize, offset: usize) -> Result<Option<LedgerEntry>, IntegrityError> {
+    validate_tile_width(width)?;
+    if offset >= width {
+      return Ok(None);
+    }
+    Ok(self.read_data_tile(index, width)?.and_then(|mut v| (offset < v.len()).then(|| v.swap_remove(offset))))
+  }
+  fn with_tile_read_session(&self, f: &mut dyn FnMut(&mut dyn TileReadSession) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+    let mut session = DefaultTileReadSession { store: self, cache: Default::default() };
+    f(&mut session)
   }
   fn write_data_tile(&self, _index: u64, _entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
     Ok(())
@@ -301,6 +364,12 @@ impl<S: MerkleTileStore + ?Sized> MerkleTileStore for Arc<S> {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     (**self).read_tile(level, index, width)
   }
+  fn read_encoded_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    (**self).read_encoded_tile(level, index, width)
+  }
+  fn read_tile_hash(&self, level: u8, index: u64, width: usize, offset: usize) -> Result<Option<Blake3Hash>, IntegrityError> {
+    (**self).read_tile_hash(level, index, width, offset)
+  }
   fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
     (**self).write_tile(level, index, hashes)
   }
@@ -309,6 +378,15 @@ impl<S: MerkleTileStore + ?Sized> MerkleTileStore for Arc<S> {
   }
   fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
     (**self).read_data_tile(index, width)
+  }
+  fn read_encoded_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    (**self).read_encoded_data_tile(index, width)
+  }
+  fn read_data_tile_entry(&self, index: u64, width: usize, offset: usize) -> Result<Option<LedgerEntry>, IntegrityError> {
+    (**self).read_data_tile_entry(index, width, offset)
+  }
+  fn with_tile_read_session(&self, f: &mut dyn FnMut(&mut dyn TileReadSession) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+    (**self).with_tile_read_session(f)
   }
   fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
     (**self).write_data_tile(index, entries)
