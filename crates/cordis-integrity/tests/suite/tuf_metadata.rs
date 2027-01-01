@@ -257,3 +257,187 @@ fn tuf_canonical_bounded_postcard_decoding_rejects_malformed_inputs() {
   state_trailing.push(0xCC);
   assert!(matches!(TufMetadataState::from_postcard(&state_trailing), Err(IntegrityError::Serialization(_))));
 }
+
+#[test]
+fn tuf_pins_digests_against_equal_version_equivocation_and_allows_idempotent_replay() {
+  let (ts_kp, snap_kp) = (kp(214), kp(215));
+  let store = build_tuf_store(&ts_kp, &snap_kp);
+
+  let payload_a = b"targets-payload-authentic-v1";
+  let payload_evil = b"targets-payload-equivocated!";
+  let entry_good = SnapshotEntry::new("targets", 1, Some(payload_a.len() as u64), Some(blake3_hash(payload_a))).unwrap();
+  let entry_evil = SnapshotEntry::new("targets", 1, Some(payload_evil.len() as u64), Some(blake3_hash(payload_evil))).unwrap();
+
+  let (ts_v5, snap_v5) = sign_pair(&ts_kp, &snap_kp, 5, 2_000, 5, 3_000, vec![entry_good]);
+  let mut state = TufMetadataState::new();
+  state.verify_and_advance_at(&store, &ts_v5, &snap_v5, 1_000).unwrap();
+  assert_eq!(state.timestamp_blake3, Some(blake3_hash(&ts_v5)));
+  assert_eq!(state.snapshot_blake3, Some(blake3_hash(&snap_v5)));
+  let saved_state = state.clone();
+
+  // 1. Idempotent replay of identical signed bytes succeeds.
+  let replayed = state.verify_and_advance_at(&store, &ts_v5, &snap_v5, 1_200).unwrap();
+  assert_eq!(replayed.snapshot_version(), 5);
+  assert_eq!(state, saved_state);
+
+  // 2. Equal-version Timestamp equivocation (same ts_ver=5, different payload/expiry) is rejected.
+  let (ts_v5_equiv, snap_v5_equiv) = sign_pair(&ts_kp, &snap_kp, 5, 2_500, 5, 3_000, vec![entry_evil.clone()]);
+  assert!(matches!(
+    state.verify_and_advance_at(&store, &ts_v5_equiv, &snap_v5_equiv, 1_200),
+    Err(IntegrityError::DigestMismatch { label, expected, actual })
+      if label == "TUF timestamp metadata" && expected == blake3_hash(&ts_v5) && actual == blake3_hash(&ts_v5_equiv)
+  ));
+  assert_eq!(state, saved_state);
+
+  // 3. Equal-version Snapshot equivocation (newer ts_ver=6, same snap_ver=5, swapped targets hash) is rejected.
+  let (ts_v6_equiv_snap, snap_v5_swapped) = sign_pair(&ts_kp, &snap_kp, 6, 2_500, 5, 3_000, vec![entry_evil]);
+  assert!(matches!(
+    state.verify_and_advance_at(&store, &ts_v6_equiv_snap, &snap_v5_swapped, 1_200),
+    Err(IntegrityError::SnapshotDigestMismatch { expected, actual })
+      if expected == blake3_hash(&snap_v5) && actual == blake3_hash(&snap_v5_swapped)
+  ));
+  assert_eq!(state, saved_state);
+
+  // 4. Fresh Timestamp (ts_ver=6) pinning the exact same Snapshot bytes at snap_ver=5 succeeds.
+  let ts_v6_same_snap = TimestampMeta::sign_deterministic(ts_kp.secret_key(), TimestampMeta::for_snapshot_bytes(6, 2_500, 5, &snap_v5)).unwrap().to_postcard().unwrap();
+  state.verify_and_advance_at(&store, &ts_v6_same_snap, &snap_v5, 1_200).unwrap();
+  assert_eq!(state.timestamp_version, 6);
+  assert_eq!(state.snapshot_version, 5);
+  assert_eq!(state.timestamp_blake3, Some(blake3_hash(&ts_v6_same_snap)));
+  assert_eq!(state.snapshot_blake3, Some(blake3_hash(&snap_v5)));
+}
+
+#[test]
+fn tuf_rejects_version_zero_and_invalid_state_invariants() {
+  let (ts_kp, snap_kp) = (kp(216), kp(217));
+  let store = build_tuf_store(&ts_kp, &snap_kp);
+
+  let valid_entry = SnapshotEntry::new("targets", 1, None, None).unwrap();
+  let (valid_ts_bytes, valid_snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 2_000, 1, 2_000, vec![valid_entry.clone()]);
+
+  // Constructors and canonical validators reject version 0.
+  assert!(matches!(SnapshotEntry::new("targets", 0, None, None), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(SnapshotMeta::new(0, 2_000, vec![valid_entry.clone()]), Err(IntegrityError::Serialization(_))));
+  let raw_zero_entry = SnapshotEntry { target_role: "targets".to_owned(), version: 0, length: None, blake3: None };
+  assert!(matches!(SnapshotMeta::new(1, 2_000, vec![raw_zero_entry.clone()]), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(SnapshotMeta { version: 0, expires_at: 2_000, entries: vec![valid_entry.clone()] }.validate_canonical(), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(SnapshotMeta { version: 1, expires_at: 2_000, entries: vec![raw_zero_entry.clone()] }.validate_canonical(), Err(IntegrityError::Serialization(_))));
+
+  // Timestamp signing rejects version == 0 and snapshot_version == 0.
+  let ts_zero_ver = TimestampMeta::for_snapshot_bytes(0, 2_000, 1, &valid_snap_bytes);
+  assert!(matches!(TimestampMeta::sign(ts_kp.secret_key(), ts_zero_ver.clone()), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(TimestampMeta::sign_deterministic(ts_kp.secret_key(), ts_zero_ver.clone()), Err(IntegrityError::Serialization(_))));
+  let ts_zero_snap_ver = TimestampMeta::for_snapshot_bytes(1, 2_000, 0, &valid_snap_bytes);
+  assert!(matches!(TimestampMeta::sign(ts_kp.secret_key(), ts_zero_snap_ver.clone()), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(TimestampMeta::sign_deterministic(ts_kp.secret_key(), ts_zero_snap_ver.clone()), Err(IntegrityError::Serialization(_))));
+
+  // Wire decoders and verify_at reject raw signed envelopes with version 0.
+  let raw_ts_zero_ver =
+    SignedEnvelope::sign_deterministic(ts_kp.secret_key(), TUF_TIMESTAMP_VERSION, ts_zero_ver, TimestampMeta::signing_payload, b"cordis:integrity:tuf-timestamp:v1").unwrap().to_postcard().unwrap();
+  let raw_ts_zero_snap = SignedEnvelope::sign_deterministic(ts_kp.secret_key(), TUF_TIMESTAMP_VERSION, ts_zero_snap_ver, TimestampMeta::signing_payload, b"cordis:integrity:tuf-timestamp:v1")
+    .unwrap()
+    .to_postcard()
+    .unwrap();
+  let raw_snap_zero_ver = SignedEnvelope::sign_deterministic(
+    snap_kp.secret_key(),
+    TUF_SNAPSHOT_VERSION,
+    SnapshotMeta { version: 0, expires_at: 2_000, entries: vec![valid_entry] },
+    SnapshotMeta::signing_payload,
+    b"cordis:integrity:tuf-snapshot:v1",
+  )
+  .unwrap()
+  .to_postcard()
+  .unwrap();
+  let raw_snap_zero_entry = SignedEnvelope::sign_deterministic(
+    snap_kp.secret_key(),
+    TUF_SNAPSHOT_VERSION,
+    SnapshotMeta { version: 1, expires_at: 2_000, entries: vec![raw_zero_entry] },
+    SnapshotMeta::signing_payload,
+    b"cordis:integrity:tuf-snapshot:v1",
+  )
+  .unwrap()
+  .to_postcard()
+  .unwrap();
+
+  assert!(matches!(TimestampMeta::from_postcard(&raw_ts_zero_ver), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(TimestampMeta::from_postcard(&raw_ts_zero_snap), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(SnapshotMeta::from_postcard(&raw_snap_zero_ver), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(SnapshotMeta::from_postcard(&raw_snap_zero_entry), Err(IntegrityError::Serialization(_))));
+
+  let state = TufMetadataState::new();
+  assert!(matches!(state.verify_at(&store, &raw_ts_zero_ver, &valid_snap_bytes, 1_000), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(state.verify_at(&store, &raw_ts_zero_snap, &valid_snap_bytes, 1_000), Err(IntegrityError::Serialization(_))));
+  let ts_pointing_zero_entry = TimestampMeta::sign_deterministic(ts_kp.secret_key(), TimestampMeta::for_snapshot_bytes(1, 2_000, 1, &raw_snap_zero_entry)).unwrap().to_postcard().unwrap();
+  assert!(matches!(state.verify_at(&store, &ts_pointing_zero_entry, &raw_snap_zero_entry, 1_000), Err(IntegrityError::Serialization(_))));
+  assert!(state.verify_at(&store, &valid_ts_bytes, &valid_snap_bytes, 1_000).is_ok());
+
+  // TufMetadataState postcard serialization & deserialization reject inconsistent invariants.
+  let ts_h = blake3_hash(&valid_ts_bytes);
+  let snap_h = blake3_hash(&valid_snap_bytes);
+  let bad_states = [
+    TufMetadataState { timestamp_version: 1, snapshot_version: 0, timestamp_blake3: None, snapshot_blake3: None, target_role_versions: Default::default() },
+    TufMetadataState { timestamp_version: 0, snapshot_version: 0, timestamp_blake3: Some(ts_h), snapshot_blake3: None, target_role_versions: Default::default() },
+    TufMetadataState { timestamp_version: 0, snapshot_version: 1, timestamp_blake3: None, snapshot_blake3: None, target_role_versions: Default::default() },
+    TufMetadataState { timestamp_version: 0, snapshot_version: 0, timestamp_blake3: None, snapshot_blake3: Some(snap_h), target_role_versions: Default::default() },
+    TufMetadataState { timestamp_version: 0, snapshot_version: 1, timestamp_blake3: None, snapshot_blake3: Some(snap_h), target_role_versions: [("targets".to_owned(), 1)].into_iter().collect() },
+    TufMetadataState { timestamp_version: 1, snapshot_version: 0, timestamp_blake3: Some(ts_h), snapshot_blake3: None, target_role_versions: [("targets".to_owned(), 1)].into_iter().collect() },
+    TufMetadataState {
+      timestamp_version: 1,
+      snapshot_version: 1,
+      timestamp_blake3: Some(ts_h),
+      snapshot_blake3: Some(snap_h),
+      target_role_versions: [("targets".to_owned(), 0)].into_iter().collect(),
+    },
+  ];
+  for bad in &bad_states {
+    assert!(matches!(bad.to_postcard(), Err(IntegrityError::Serialization(_))));
+    let wire = encode_postcard(bad).unwrap();
+    assert!(matches!(TufMetadataState::from_postcard(&wire), Err(IntegrityError::Serialization(_))));
+    assert!(matches!(bad.verify_at(&store, &valid_ts_bytes, &valid_snap_bytes, 1_000), Err(IntegrityError::Serialization(_))));
+  }
+}
+
+#[test]
+fn tuf_verify_target_role_fails_closed_when_pinned_bytes_omitted_and_avoids_length_truncation() {
+  let (ts_kp, snap_kp) = (kp(218), kp(219));
+  let store = build_tuf_store(&ts_kp, &snap_kp);
+
+  let payload = b"delegated-targets-metadata-v1";
+  let payload_digest = blake3_hash(payload);
+  let huge_len = (u64::from(u32::MAX) + 1) + payload.len() as u64;
+
+  let entries = vec![
+    SnapshotEntry::new("role/unpinned", 1, None, None).unwrap(),
+    SnapshotEntry::new("role/len-only", 1, Some(payload.len() as u64), None).unwrap(),
+    SnapshotEntry::new("role/hash-only", 1, None, Some(payload_digest)).unwrap(),
+    SnapshotEntry::new("role/both", 1, Some(payload.len() as u64), Some(payload_digest)).unwrap(),
+    SnapshotEntry::new("role/huge-len", 1, Some(huge_len), None).unwrap(),
+  ];
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 2_000, 1, 2_000, entries);
+  let mut state = TufMetadataState::new();
+  let verified = state.verify_and_advance_at(&store, &ts_bytes, &snap_bytes, 1_000).unwrap();
+
+  // Unpinned role continues to allow None bytes.
+  assert!(verified.verify_target_role("role/unpinned", 1, None).is_ok());
+
+  // Length-pinned, BLAKE3-pinned, and dual-pinned entries fail closed when bytes are omitted.
+  for role in ["role/len-only", "role/hash-only", "role/both"] {
+    assert!(matches!(
+      verified.verify_target_role(role, 1, None),
+      Err(IntegrityError::PolicyViolation(msg)) if msg.contains(role)
+    ));
+    assert!(verified.verify_target_role(role, 1, Some(payload)).is_ok());
+  }
+
+  // Length > u32::MAX whose low 32 bits match payload.len() is rejected without truncation.
+  match verified.verify_target_role("role/huge-len", 1, Some(payload)) {
+    Err(IntegrityError::InvalidLength { expected, actual, .. }) => {
+      assert_eq!(expected as u64, huge_len);
+      assert_eq!(actual, payload.len());
+    }
+    Err(IntegrityError::PolicyViolation(msg)) => {
+      assert!(msg.contains(&huge_len.to_string()));
+    }
+    other => panic!("expected lossless length mismatch error, got {other:?}"),
+  }
+}
