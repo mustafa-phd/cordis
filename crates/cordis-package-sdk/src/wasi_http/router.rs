@@ -174,6 +174,30 @@ fn hex_val(b: u8) -> Option<u8> {
   }
 }
 
+fn push_canonical_segment(out: &mut String, seg: &str) {
+  if !seg.as_bytes().iter().any(|&b| matches!(b, b'%' | b'?' | b'#')) {
+    out.push_str(seg);
+    return;
+  }
+  for ch in seg.chars() {
+    match ch {
+      '%' => out.push_str("%25"),
+      '?' => out.push_str("%3F"),
+      '#' => out.push_str("%23"),
+      _ => out.push(ch),
+    }
+  }
+}
+
+fn canonical_segment(seg: &str) -> alloc::borrow::Cow<'_, str> {
+  if !seg.as_bytes().iter().any(|&b| matches!(b, b'%' | b'?' | b'#')) {
+    return alloc::borrow::Cow::Borrowed(seg);
+  }
+  let mut out = String::with_capacity(seg.len() + 2);
+  push_canonical_segment(&mut out, seg);
+  alloc::borrow::Cow::Owned(out)
+}
+
 fn canonical_static_path(segs: &[&str]) -> Box<str> {
   if segs.is_empty() {
     return Box::from("/");
@@ -182,7 +206,7 @@ fn canonical_static_path(segs: &[&str]) -> Box<str> {
   let mut out = String::with_capacity(cap);
   for seg in segs {
     out.push('/');
-    out.push_str(seg);
+    push_canonical_segment(&mut out, seg);
   }
   out.into_boxed_str()
 }
@@ -202,7 +226,7 @@ fn is_clean_path(path: &str) -> bool {
   let mut i = 0;
   while i < bytes.len() {
     match bytes[i] {
-      b'%' | 0 => return false,
+      b'%' | 0 | b'\\' => return false,
       b'/' => {
         let next = i + 1;
         if next < bytes.len() {
@@ -230,7 +254,7 @@ fn is_clean_path(path: &str) -> bool {
 fn decode_path_segment(raw: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
   let bytes = raw.as_bytes();
   if !bytes.contains(&b'%') {
-    if bytes.contains(&0) {
+    if bytes.iter().any(|&b| b == 0 || b == b'\\') {
       return Err(());
     }
     return Ok(alloc::borrow::Cow::Borrowed(raw));
@@ -239,7 +263,7 @@ fn decode_path_segment(raw: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
   let mut i = 0;
   while i < bytes.len() {
     match bytes[i] {
-      0 => return Err(()),
+      0 | b'\\' => return Err(()),
       b'%' => {
         if i + 2 >= bytes.len() {
           return Err(());
@@ -497,11 +521,13 @@ impl Router {
           Box::new(RouteNode::new(id))
         });
       } else {
-        let hash = fx_hash_str(seg);
+        let canonical = canonical_segment(seg);
+        let seg_ref = canonical.as_ref();
+        let hash = fx_hash_str(seg_ref);
         node = node.static_children.get_or_insert_by_hash(
           hash,
-          |k| &**k == seg,
-          || Box::from(seg),
+          |k| &**k == seg_ref,
+          || Box::from(seg_ref),
           || {
             let id = *next_id;
             *next_id += 1;
