@@ -220,36 +220,10 @@ fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops:
   selected
 }
 
-#[inline]
-fn split_quoted<'a>(s: &'a str, delim: u8, mut on_part: impl FnMut(&'a str)) -> bool {
-  let (mut start, mut in_quotes, mut escaped) = (0usize, false, false);
-  for (i, &b) in s.as_bytes().iter().enumerate() {
-    if in_quotes {
-      if escaped {
-        escaped = false;
-      } else if b == b'\\' {
-        escaped = true;
-      } else if b == b'"' {
-        in_quotes = false;
-      }
-    } else if b == b'"' {
-      in_quotes = true;
-    } else if b == delim {
-      on_part(&s[start..i]);
-      start = i + 1;
-    }
-  }
-  if in_quotes {
-    return false;
-  }
-  on_part(&s[start..]);
-  true
-}
-
 fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
   let mut out = crate::InlineBuf::new("");
   // Fail closed on unclosed quoted-string by emitting an invalid empty element at the tail.
-  if !split_quoted(line, b',', |part| out.push(part)) {
+  if !crate::http::split_quoted(line, b',', |part| out.push(part)) {
     out.push("");
   }
   out
@@ -270,52 +244,10 @@ fn parse_forwarded_value(v: &str) -> Option<Cow<'_, str>> {
   if v.is_empty() {
     return None;
   }
-  let bytes = v.as_bytes();
-  if bytes[0] == b'"' {
-    let mut escaped = false;
-    let mut has_escape = false;
-    let mut close_idx = None;
-    for (i, &b) in bytes.iter().enumerate().skip(1) {
-      if escaped {
-        escaped = false;
-      } else if b == b'\\' {
-        escaped = true;
-        has_escape = true;
-      } else if b == b'"' {
-        close_idx = Some(i);
-        break;
-      }
-    }
-    let end = close_idx?;
-    // Reject trailing bytes after the closing quote.
-    if end + 1 != bytes.len() {
-      return None;
-    }
-    let inner = &v[1..end];
-    if inner.is_empty() {
-      return None;
-    }
-    if !has_escape {
-      return Some(Cow::Borrowed(inner));
-    }
-    let mut unescaped = String::with_capacity(inner.len());
-    let mut esc = false;
-    for ch in inner.chars() {
-      if esc {
-        unescaped.push(ch);
-        esc = false;
-      } else if ch == '\\' {
-        esc = true;
-      } else {
-        unescaped.push(ch);
-      }
-    }
-    return (!unescaped.is_empty()).then_some(Cow::Owned(unescaped));
+  if v.starts_with('"') {
+    return crate::http::unquote_http_string(v).filter(|s| !s.is_empty());
   }
-  if bytes.contains(&b'"') {
-    return None;
-  }
-  Some(Cow::Borrowed(v))
+  (!v.as_bytes().contains(&b'"')).then_some(Cow::Borrowed(v))
 }
 
 #[inline]
@@ -325,7 +257,7 @@ fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow
     return None;
   }
   let mut found: Option<Cow<'a, str>> = None;
-  let balanced = split_quoted(elem, b';', |part| {
+  let balanced = crate::http::split_quoted(elem, b';', |part| {
     if found.is_none()
       && let Some((k, v)) = part.trim().split_once('=')
       && k.trim().eq_ignore_ascii_case(key)

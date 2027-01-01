@@ -8,22 +8,6 @@ type SseBuf = ntex::util::BytesMut;
 #[cfg(target_arch = "wasm32")]
 type SseBuf = bytes::BytesMut;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-struct SseBufWriter<'a>(&'a mut ntex::util::BytesMut);
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-impl std::io::Write for SseBufWriter<'_> {
-  #[inline]
-  fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-    self.0.extend_from_slice(buf);
-    Ok(buf.len())
-  }
-  #[inline]
-  fn flush(&mut self) -> std::io::Result<()> {
-    Ok(())
-  }
-}
-
 use cordis_integrity::ascii::{fmt_u128, has_zero_byte};
 const CR_MASK: u64 = u64::from_ne_bytes([b'\r'; 8]);
 const LF_MASK: u64 = u64::from_ne_bytes([b'\n'; 8]);
@@ -128,11 +112,15 @@ impl SseEvent {
     self.buf.reserve(72);
     self.buf.extend_from_slice(b"data: ");
     #[cfg(not(target_arch = "wasm32"))]
-    super::json::to_writer_sse(&mut SseBufWriter(&mut self.buf), &data)?;
+    {
+      let mut w = cordis_http::NativeBytesWriter(std::mem::take(&mut self.buf));
+      serde_json::to_writer(&mut w, &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+      self.buf = w.0;
+    }
     #[cfg(target_arch = "wasm32")]
     {
       use bytes::BufMut;
-      super::json::to_writer_sse((&mut self.buf).writer(), &data)?;
+      serde_json::to_writer((&mut self.buf).writer(), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
     }
     self.buf.extend_from_slice(b"\n");
     Ok(self)

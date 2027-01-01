@@ -1,4 +1,4 @@
-use super::{scan_lut_or, trim_http_ows};
+use super::{scan_lut_or, split_quoted, trim_http_ows, unquote_http_string};
 use std::borrow::Cow;
 
 const MAX_ACCEPT_RANGES: usize = 64;
@@ -68,30 +68,6 @@ fn parse_offered_simple(cand: &str) -> Option<(&str, &str)> {
   if cand.as_bytes().contains(&b';') { parse_media_type_full(cand, false).map(|c| (c.ty, c.sub)) } else { parse_type_subtype(trim_http_ows(cand), false) }
 }
 
-fn split_unquoted(s: &str, delim: u8) -> impl Iterator<Item = &str> {
-  let (bytes, mut pos, mut done) = (s.as_bytes(), 0usize, false);
-  std::iter::from_fn(move || {
-    (!done).then_some(())?;
-    let (start, mut in_q, mut esc) = (pos, false, false);
-    while pos < bytes.len() {
-      match (in_q, esc, bytes[pos]) {
-        (true, true, _) => esc = false,
-        (true, false, b'\\') => esc = true,
-        (true, false, b'"') => in_q = false,
-        (false, _, b'"') => in_q = true,
-        (false, _, b) if b == delim => {
-          let part = &s[start..pos];
-          pos += 1;
-          return Some(part);
-        }
-        _ => {}
-      }
-      pos += 1;
-    }
-    done = true;
-    Some(&s[start..])
-  })
-}
 fn params_subset_sorted(need: &[MediaParam<'_>], have: &[MediaParam<'_>]) -> bool {
   let mut j = 0usize;
   for (rk, rv) in need {
@@ -104,39 +80,57 @@ fn params_subset_sorted(need: &[MediaParam<'_>], have: &[MediaParam<'_>]) -> boo
   true
 }
 fn unquote_param(v: &str) -> Option<Cow<'_, str>> {
-  let Some(rest) = v.strip_prefix('"') else { return cordis_http::is_valid_http_token(v).then_some(Cow::Borrowed(v)) };
-  cordis_http::is_valid_http_field_value(v).then_some(())?;
-  let (mut out, mut chars) = (String::with_capacity(rest.len()), rest.chars());
-  while let Some(c) = chars.next() {
-    match c {
-      '\\' => out.push(chars.next()?),
-      '"' => return chars.next().is_none().then_some(Cow::Owned(out)),
-      _ => out.push(c),
-    }
+  if !v.starts_with('"') {
+    return cordis_http::is_valid_http_token(v).then_some(Cow::Borrowed(v));
   }
-  None
+  cordis_http::is_valid_http_field_value(v).then_some(())?;
+  unquote_http_string(v)
 }
 fn parse_media_type_full(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
-  let mut parts = split_unquoted(item, b';');
-  let (ty, sub) = parse_type_subtype(trim_http_ows(parts.next()?), allow_wc)?;
-  let (mut params, mut q) = (Vec::<MediaParam<'_>>::new(), 1000u16);
-  for part in parts.map(trim_http_ows).filter(|p| !p.is_empty()) {
-    let (pk, pv) = part.split_once('=')?;
+  let Some((head_str, rest)) = item.split_once(';') else {
+    let (ty, sub) = parse_type_subtype(trim_http_ows(item), allow_wc)?;
+    return Some(MediaRange { ty, sub, params: None, q: 1000 });
+  };
+  let (ty, sub) = parse_type_subtype(trim_http_ows(head_str), allow_wc)?;
+  let (mut params, mut q, mut stop, mut valid) = (Vec::<MediaParam<'_>>::new(), 1000u16, false, true);
+  let balanced = split_quoted(rest, b';', |part| {
+    if !valid || stop {
+      return;
+    }
+    let part = trim_http_ows(part);
+    if part.is_empty() {
+      return;
+    }
+    let Some((pk, pv)) = part.split_once('=') else {
+      valid = false;
+      return;
+    };
     let (pk, pv) = (trim_http_ows(pk), trim_http_ows(pv));
-    (!pk.is_empty() && !pv.is_empty() && cordis_http::is_valid_http_token(pk)).then_some(())?;
+    if pk.is_empty() || pv.is_empty() || !cordis_http::is_valid_http_token(pk) {
+      valid = false;
+      return;
+    }
     if allow_wc && pk.eq_ignore_ascii_case("q") {
-      q = parse_qvalue(pv)?;
-      break;
+      match parse_qvalue(pv) {
+        Some(v) => (q, stop) = (v, true),
+        None => valid = false,
+      }
+      return;
     }
     let key = if pk.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(pk.to_ascii_lowercase()) } else { Cow::Borrowed(pk) };
-    let val = unquote_param(pv)?;
+    let Some(val) = unquote_param(pv) else {
+      valid = false;
+      return;
+    };
     if let Some((_, ex)) = params.iter_mut().find(|(ek, _)| ek.as_ref() == key.as_ref()) {
       *ex = val;
-    } else {
-      (params.len() < MAX_MEDIA_PARAMS).then_some(())?;
+    } else if params.len() < MAX_MEDIA_PARAMS {
       params.push((key, val));
+    } else {
+      valid = false;
     }
-  }
+  });
+  (valid && (stop || balanced)).then_some(())?;
   let params = (!params.is_empty()).then(|| {
     params.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
     params.into_boxed_slice()
@@ -181,7 +175,9 @@ fn negotiate_media_type_full<'a, 'b>(trimmed: &'b str, first: &'a str, offered: 
     }
   };
   if trimmed.as_bytes().contains(&b'"') {
-    split_unquoted(trimmed, b',').for_each(&mut push_item)
+    if !split_quoted(trimmed, b',', &mut push_item) {
+      saw_non_empty = true;
+    }
   } else {
     trimmed.split(',').for_each(&mut push_item)
   }

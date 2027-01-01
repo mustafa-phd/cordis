@@ -143,7 +143,7 @@ impl Request {
 
   #[cfg(feature = "json")]
   pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
-    crate::http::json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e).with_code("INVALID_JSON"))
+    serde_json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_JSON"))
   }
 
   pub async fn form(&self) -> Res<Vec<(String, String)>> {

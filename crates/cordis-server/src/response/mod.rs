@@ -102,7 +102,7 @@ impl HttpResponseData {
 
   #[cfg(feature = "json")]
   pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Res<Self> {
-    let mut r = Self::new(status, crate::http::json::to_vec(value)?);
+    let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
     set_static_ct(&mut r.headers, CT_JSON, true);
     Ok(r)
   }
@@ -381,11 +381,11 @@ impl Response {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
-      crate::http::json::to_writer(&mut w, v)?;
+      serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
       Ok(self.finish_with(|d| set_static_ct(&mut d.headers, CT_JSON, true), FinalizedBody::from_native_bytes(w.0.freeze())))
     }
     #[cfg(target_arch = "wasm32")]
-    Ok(self.finish_with_ct(CT_JSON, true, crate::http::json::to_vec(v)?))
+    Ok(self.finish_with_ct(CT_JSON, true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
   }
 
   pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {

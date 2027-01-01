@@ -472,6 +472,14 @@ fn encode_ntex_stream<S: Stream<Item = Res<NativeBytes>> + Unpin + 'static>(mut 
     None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }
+fn body_to_native_stream(body: FinalizedBody) -> crate::BoxNativeByteStream {
+  match body {
+    FinalizedBody::Stream { stream, .. } => Box::pin(stream.map(|x| x.map(bytes_to_native))),
+    FinalizedBody::NativeStream { stream, .. } => stream,
+    FinalizedBody::Bytes(nb) => Box::pin(futures_util::stream::iter([Ok(nb)])),
+    FinalizedBody::Empty | FinalizedBody::Head { .. } => Box::pin(futures_util::stream::empty()),
+  }
+}
 fn encode_ntex_response<F>(mut resp: HttpResponseData, version: Version, h2_trailers: Option<F>) -> HttpResponse
 where
   F: FnOnce(ntex::http::HeaderMap) -> Result<(), std::io::Error> + 'static,
@@ -502,21 +510,12 @@ where
   }
   let mut r = if let Some(trailers) = trailers {
     resp.headers.remove_ntex(&header::CONTENT_LENGTH);
+    let stream = body_to_native_stream(resp.body);
     if let Some(send) = h2_send {
-      match resp.body {
-        FinalizedBody::Stream { stream, .. } => b.streaming(frame_h2_trailer_stream(stream.map(|x| x.map(bytes_to_native)), trailers, send)),
-        FinalizedBody::NativeStream { stream, .. } => b.streaming(frame_h2_trailer_stream(stream, trailers, send)),
-        FinalizedBody::Bytes(nb) => b.streaming(frame_h2_trailer_stream(futures_util::stream::iter([Ok(nb)]), trailers, send)),
-        FinalizedBody::Empty | FinalizedBody::Head { .. } => b.streaming(frame_h2_trailer_stream(futures_util::stream::empty::<Res<NativeBytes>>(), trailers, send)),
-      }
+      b.streaming(frame_h2_trailer_stream(stream, trailers, send))
     } else {
       resp.headers.set_ntex_header(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-      let mut r = match resp.body {
-        FinalizedBody::Stream { stream, .. } => b.streaming(frame_chunked_stream(stream.map(|x| x.map(bytes_to_native)), trailers)),
-        FinalizedBody::NativeStream { stream, .. } => b.streaming(frame_chunked_stream(stream, trailers)),
-        FinalizedBody::Bytes(nb) => b.streaming(frame_chunked_stream(futures_util::stream::iter([Ok(nb)]), trailers)),
-        FinalizedBody::Empty | FinalizedBody::Head { .. } => b.streaming(frame_chunked_stream(futures_util::stream::empty::<Res<NativeBytes>>(), trailers)),
-      };
+      let mut r = b.streaming(frame_chunked_stream(stream, trailers));
       r.head_mut().no_chunking(true);
       r
     }
