@@ -1,6 +1,6 @@
 use crate::common::{DropSignal, ms, recv_msg};
 use cordis_core::Context;
-use cordis_timer::{FailurePolicy, JobContext, JobOptions, OverlapPolicy, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
+use cordis_timer::{DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -561,5 +561,74 @@ async fn interrupt_by_name_and_interrupt_group() {
   h_idle.cancel();
   h_other.cancel();
   assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_other_drain_prevents_chained_run_after_grace_cleanup() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let (removed_tx, mut removed_rx) = mpsc::unbounded_channel::<TimerRemovalReason>();
+  let _sr = root
+    .on_default::<TimerRemovedEvent, _>(move |ev| {
+      let _ = removed_tx.send(ev.reason);
+      Ok(())
+    })
+    .unwrap();
+
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<u64>();
+  let (grace_tx, mut grace_rx) = mpsc::unbounded_channel::<u64>();
+  let (dropped_tx, mut dropped_rx) = mpsc::unbounded_channel::<u64>();
+  let started_count = Arc::new(AtomicUsize::new(0));
+  let started_count_c = Arc::clone(&started_count);
+  let cleanup_gate = Arc::new(Notify::new());
+  let cleanup_gate_c = Arc::clone(&cleanup_gate);
+
+  let handle = timer
+    .schedule_in_with_context(&root, TimerSchedule::Every(ms(30)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther).with_cancel_grace_period(ms(100)), move |jctx: JobContext| {
+      let stx = started_tx.clone();
+      let gtx = grace_tx.clone();
+      let dtx = dropped_tx.clone();
+      let sc = Arc::clone(&started_count_c);
+      let gate = Arc::clone(&cleanup_gate_c);
+      async move {
+        let run = jctx.run_number();
+        sc.fetch_add(1, Ordering::SeqCst);
+        let _drop = DropSignal::unbounded(dtx, run);
+        let _ = stx.send(run);
+        jctx.cancelled().await;
+        let _ = gtx.send(run);
+        gate.notified().await;
+      }
+    })
+    .unwrap();
+
+  // Run 1 starts at 30ms.
+  tokio::time::advance(ms(30)).await;
+  assert_eq!(recv_msg(&mut started_rx, "run 1 start").await, 1);
+
+  // At 60ms, tick 2 preempts run 1 and chains run 2 behind run 1's cooperative grace cleanup.
+  tokio::time::advance(ms(30)).await;
+  assert_eq!(recv_msg(&mut grace_rx, "run 1 entered grace cleanup").await, 1);
+
+  // Initiate timer drain while run 1 is still in cooperative grace cleanup.
+  let mut drain_fut = std::pin::pin!(timer.drain(Some(Duration::from_secs(5))));
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  assert!(std::future::Future::poll(drain_fut.as_mut(), &mut cx).is_pending(), "drain must wait for run 1 grace cleanup");
+
+  // Allow run 1 to exit grace cleanup; chained run 2 must NOT start and drain must complete cleanly.
+  cleanup_gate.notify_one();
+  assert_eq!(recv_msg(&mut dropped_rx, "run 1 dropped").await, 1);
+  assert_eq!(drain_fut.await, DrainOutcome::Idle);
+
+  assert_eq!(started_count.load(Ordering::SeqCst), 1, "chained run 2 must not start after drain");
+  assert!(started_rx.try_recv().is_err(), "no chained run start event expected after drain");
+  assert!(!handle.is_running());
+  assert!(!handle.is_active());
+  assert!(!handle.is_cancelled());
+  assert_eq!(timer.active_count(), 0);
+  assert_eq!(recv_msg(&mut removed_rx, "drained removal event").await, TimerRemovalReason::Drained);
+
   root.fiber().dispose().await.unwrap();
 }
