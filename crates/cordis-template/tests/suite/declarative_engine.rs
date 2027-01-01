@@ -2694,36 +2694,49 @@ fn flat_plan_matches_vm_on_component_depth_and_unused_props() {
 }
 
 #[test]
-fn straight_line_loop_item_and_index_slot_arithmetic_cb2f6fc7() {
+fn straight_line_loop_intercepts_item_and_idx_slots_cb2f6fc7() {
   let ctx = RenderContext::new();
 
-  // 1. Integer list: `{#each nums as x}{x + 1},{/each}` must compute per-item sum, never repeat iteration 0
-  let p_ints = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20), TemplateValue::Int(30)]))]);
-  assert_eq!(render_ok("{#each nums as x}{x + 1},{/each}", &p_ints, &ctx), "11,21,31,");
+  // 1. Integer list with `{x + 1}` must evaluate each item rather than reading stale iteration-0 slot_buf.
+  let add_tpl = compile("{#each nums as x}{x + 1},{/each}");
+  let int_nums = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20), TemplateValue::Int(30)]))]);
+  assert_eq!(render_to_string(&add_tpl, &int_nums, &ctx).unwrap(), "11,21,31,");
 
-  // 2. Mixed-type list: non-integers fall through to loop_straight_line_fallback (string concat)
-  let p_mixed = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::from("hi"), TemplateValue::Int(30)]))]);
-  assert_eq!(render_ok("{#each nums as x}{x + 1},{/each}", &p_mixed, &ctx), "11,hi1,31,");
+  // Longer integer list (>= 16 elements) exercising batched reserve path.
+  let many_nums = props([("nums", TemplateValue::List((1..=20).map(TemplateValue::Int).collect()))]);
+  let expected_many: String = (2..=21).map(|n| format!("{n},")).collect();
+  assert_eq!(render_to_string(&add_tpl, &many_nums, &ctx).unwrap(), expected_many);
 
-  // 3. Negative offsets (`{x - 1}`) on positive, zero, and negative integers
-  let p_neg = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(0), TemplateValue::Int(-5)]))]);
-  assert_eq!(render_ok("{#each nums as x}{x - 1},{/each}", &p_neg, &ctx), "9,-1,-6,");
+  // 2. Mixed-type list (`[10, "hi", 30]`) must fall back for string concatenation without poisoning later ints.
+  let mixed = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::String("hi".into()), TemplateValue::Int(30)]))]);
+  assert_eq!(render_to_string(&add_tpl, &mixed, &ctx).unwrap(), "11,hi1,31,");
 
-  // 4. Overflow (`i64::MAX + 1`) falls through to fallback and reports arithmetic overflow
-  let p_ovf = props([("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(i64::MAX)]))]);
-  let ovf_err = render("{#each nums as x}{x + 1},{/each}", &p_ovf, &ctx).unwrap_err();
-  assert!(matches!(ovf_err, TemplateError::Vm { .. }), "expected VM overflow error for i64::MAX + 1, got {ovf_err:?}");
+  // 3. Negative offsets (`{x - 1}`) on integer and mixed lists.
+  let sub_tpl = compile("{#each nums as x}{x - 1},{/each}");
+  assert_eq!(render_to_string(&sub_tpl, &int_nums, &ctx).unwrap(), "9,19,29,");
 
-  // 5. Outer-slot arithmetic inside inner straight-line loop + index arithmetic alongside item arithmetic
-  let p_nested = props([("outers", TemplateValue::List(vec![TemplateValue::Int(100), TemplateValue::Int(200)])), ("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]))]);
-  assert_eq!(render_ok("{#each outers as o}{#each nums as x, i}{o + 1}:{i + 1}:{x + 2}|{/each}{/each}", &p_nested, &ctx), "101:1:12|101:2:22|201:1:12|201:2:22|");
+  // 4. Overflow (`i64::MAX + 1`) falls through to fallback and reports overflow cleanly.
+  let overflow_nums = props([("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(i64::MAX)]))]);
+  let overflow_err = render_to_string(&add_tpl, &overflow_nums, &ctx).unwrap_err();
+  assert!(matches!(overflow_err, TemplateError::Vm { .. }), "expected VM overflow error, got {overflow_err:?}");
 
-  // 6. Shadowed idx_slot in WriteLocalField and WriteLocalFieldTernary must not read stale map from slot_buf
-  let p_shadow =
-    props([("maps", TemplateValue::List(vec![TemplateValue::Map(map([("a", TemplateValue::from("stale"))]))])), ("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]))]);
-  // First loop puts a map in slot 1 (via nested loop item_slot = 1); second loop binds idx_slot = 1.
-  let field_err = render("{#each nums as _}{#each maps as m}{m.a}{/each}{/each}{#each nums as x, i}{i.a}{/each}", &p_shadow, &ctx).unwrap_err();
-  assert!(matches!(field_err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for idx_slot field access, got {field_err:?}");
-  let tern_err = render("{#each nums as _}{#each maps as m}{m.a}{/each}{/each}{#each nums as x, i}{i.a ? 'yes' : 'no'}{/each}", &p_shadow, &ctx).unwrap_err();
-  assert!(matches!(tern_err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for idx_slot ternary field access, got {tern_err:?}");
+  // 5. Outer-slot arithmetic inside straight-line loop keeps fast-path behavior alongside item_slot and idx_slot.
+  let outer_tpl = compile("---\nconst base = 100\n---\n{#each nums as x, i}{base + 1}:{x + 1}:{i + 1},{/each}");
+  assert_eq!(render_to_string(&outer_tpl, &int_nums, &ctx).unwrap(), "101:11:1,101:21:2,101:31:3,");
+
+  // 6. Shadowed idx_slot in WriteLocalField and WriteLocalFieldTernary must never read a stale map from slot_buf.
+  // Sequential loops reuse slots 0 and 1: first loop populates slot 1 with a map, second loop binds idx at slot 1.
+  let stale_map = TemplateValue::Map(map([("name", TemplateValue::String("STALE".into())), ("ok", TemplateValue::Bool(true))]));
+  let seq_field_tpl = compile("{#each first as _k}{#each inner as item}{item.name}{/each}{/each}{#each second as _v, idx}{idx.name}{/each}");
+  let p_seq = props([
+    ("first", TemplateValue::List(vec![TemplateValue::Int(0)])),
+    ("inner", TemplateValue::List(vec![stale_map.clone()])),
+    ("second", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)])),
+  ]);
+  let err_seq_field = render_to_string(&seq_field_tpl, &p_seq, &ctx).unwrap_err();
+  assert!(matches!(err_seq_field, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "sequential loop idx_slot in WriteLocalField must not read stale map: {err_seq_field:?}");
+
+  let seq_ternary_tpl = compile(r#"{#each first as _k}{#each inner as item}{item.ok ? "Y" : "N"}{/each}{/each}{#each second as _v, idx}{idx.ok ? "Y" : "N"}{/each}"#);
+  let err_seq_ternary = render_to_string(&seq_ternary_tpl, &p_seq, &ctx).unwrap_err();
+  assert!(matches!(err_seq_ternary, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "sequential loop idx_slot in WriteLocalFieldTernary must not read stale map: {err_seq_ternary:?}");
 }

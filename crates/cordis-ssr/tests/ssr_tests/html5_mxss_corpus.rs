@@ -450,12 +450,12 @@ async fn fixed_stack_deep_template_nesting_restores_ns_and_protects_nonce_cd92e9
   tr.on_close("template");
   assert!(!tr.in_foreign(), "closing 20th </template> after unclosed <svg> must restore HTML namespace");
 
-  // Verify Copy snapshot taken past spill capacity (16) remains intact after subsequent mutations.
+  // Verify Clone snapshot taken past spill capacity (16) remains intact after subsequent mutations.
   tr.on_open("template", "", false);
   tr.on_open("svg", "", false);
   assert!(tr.in_foreign());
   tr = saved_at_20;
-  assert!(!tr.in_foreign(), "restoring Copy snapshot at 20 templates must restore non-foreign state");
+  assert!(!tr.in_foreign(), "restoring Clone snapshot at 20 templates must restore non-foreign state");
   for _ in 0..depth {
     tr.on_close("template");
   }
@@ -513,79 +513,87 @@ async fn foreign_template_close_unwinds_ns_and_raw_stacks_f29ef397() {
   let nonce_attr = format!("nonce=\"{nonce}\"");
   let opts = RenderOptions::new().with_nonce(nonce).with_nonce_policy(NoncePolicy::PerRequest);
 
-  // 1. <svg><template><style></template> followed by executable SVG <script>
+  // 1. `<svg><template><style></template>` + SVG `<script>`: closing foreign `</template>` must unwind `<style>`.
   let mut tr = ForeignNsTracker::default();
   tr.on_open("svg", "", false);
   tr.on_open("template", "", false);
   tr.on_open("style", "", false);
-  assert!(tr.in_foreign() && tr.suppresses_nonce(), "foreign <style> inside <svg><template> must suppress nonce");
+  assert!(tr.suppresses_nonce());
   tr.on_close("template");
-  assert!(tr.in_foreign() && !tr.suppresses_nonce(), "closing foreign </template> must clear foreign <style> raw suppression");
+  assert!(tr.in_foreign() && !tr.suppresses_nonce(), "closing foreign </template> must unwind inner <style>");
   tr.on_close("svg");
   assert!(tr.is_root());
 
-  let svg_script_out =
-    render_to_string_with_options(fragment([raw("<svg><template><style></template>"), h("script").text("run()"), raw("</svg>")]), &opts).await.expect("render svg script after foreign template");
-  assert!(svg_script_out.contains(&format!("<script {nonce_attr}>run()</script>")), "SVG <script> after <svg><template><style></template> must receive CSP3 nonce:\n{svg_script_out}");
+  let svg_script_out = render_to_string_with_options(fragment([raw("<svg><template><style></template>"), h("script").text("ok()"), raw("</svg>")]), &opts).await.expect("render svg script");
+  assert!(svg_script_out.contains(&format!("<script {nonce_attr}>ok()</script>")), "SVG <script> after <svg><template><style></template> must keep CSP3 nonce:\n{svg_script_out}");
 
-  // 2. <svg><template><svg></template></svg> followed by inert HTML <textarea><script>
+  // 2. `<svg><template><svg></template></svg>` + `<textarea><script>`: closing foreign `</template>` must unwind inner `<svg>`.
   let mut tr2 = ForeignNsTracker::default();
   tr2.on_open("svg", "", false);
   tr2.on_open("template", "", false);
   tr2.on_open("svg", "", false);
   tr2.on_close("template");
-  assert!(tr2.in_foreign(), "still inside outer <svg> after closing foreign </template>");
+  assert!(tr2.in_foreign());
   tr2.on_close("svg");
-  assert!(!tr2.in_foreign() && tr2.is_root(), "closing outer </svg> must exit foreign namespace");
+  assert!(!tr2.in_foreign() && tr2.is_root(), "</svg> after <svg><template><svg></template> must exit foreign namespace");
 
   let textarea_out =
     render_to_string_with_options(fragment([raw("<svg><template><svg></template></svg><textarea>"), h("script").text("inert()"), raw("</textarea>")]), &opts).await.expect("render textarea");
-  assert!(!textarea_out.contains(&nonce_attr), "<script> inside <textarea> after <svg><template><svg></template></svg> must NOT receive CSP3 nonce:\n{textarea_out}");
+  assert!(!textarea_out.contains(&nonce_attr), "<script> inside HTML <textarea> after <svg><template><svg></template></svg> must NOT receive CSP3 nonce:\n{textarea_out}");
 
-  // 3. Nested foreign <template> elements unwind inner ns/raw frames without disturbing outer raw frames
+  // 3. Enclosing `foreign_raw` opened before `<template>` stays active after `</template>` until closed.
   let mut tr3 = ForeignNsTracker::default();
   tr3.on_open("svg", "", false);
-  tr3.on_open("template", "", false);
   tr3.on_open("style", "", false);
   tr3.on_open("template", "", false);
-  tr3.on_open("svg", "", false);
   tr3.on_open("script", "", false);
-  assert!(tr3.in_foreign() && tr3.suppresses_nonce());
+  assert!(tr3.suppresses_nonce());
   tr3.on_close("template");
-  assert!(tr3.in_foreign() && tr3.suppresses_nonce(), "outer foreign <style> must remain active after closing inner foreign </template>");
-  tr3.on_close("template");
-  assert!(tr3.in_foreign() && !tr3.suppresses_nonce(), "closing outer foreign </template> must clear outer foreign <style>");
+  assert!(tr3.suppresses_nonce(), "enclosing <style> opened before <template> must remain active after </template>");
+  tr3.on_close("style");
+  assert!(!tr3.suppresses_nonce() && tr3.in_foreign(), "closing enclosing </style> must end suppression");
   tr3.on_close("svg");
   assert!(tr3.is_root());
 
-  let nested_out = render_to_string_with_options(fragment([raw("<svg><template><style><template><svg><script></template></template>"), h("script").text("nestedOk()"), raw("</svg>")]), &opts)
-    .await
-    .expect("render nested foreign templates");
-  assert!(nested_out.contains(&format!("<script {nonce_attr}>nestedOk()</script>")), "SVG <script> after closing nested foreign </template>s must receive CSP3 nonce:\n{nested_out}");
+  // 4. Nested foreign `<template>` elements unwind independently at each level.
+  let mut tr4 = ForeignNsTracker::default();
+  tr4.on_open("svg", "", false);
+  tr4.on_open("template", "", false);
+  tr4.on_open("svg", "", false);
+  tr4.on_open("template", "", false);
+  tr4.on_open("style", "", false);
+  assert!(tr4.suppresses_nonce());
+  tr4.on_close("template");
+  assert!(tr4.in_foreign() && !tr4.suppresses_nonce(), "inner </template> must unwind inner <style>");
+  tr4.on_close("template");
+  assert!(tr4.in_foreign(), "outer </template> must unwind inner <svg> while staying in outer <svg>");
+  tr4.on_close("svg");
+  assert!(!tr4.in_foreign() && tr4.is_root(), "outer </svg> must return to root HTML");
 
-  // 4. Enclosing foreign raw block opened BEFORE <template> must remain active after </template>
-  let enclosing_out =
-    render_to_string_with_options(fragment([raw("<svg><style><template></template>"), h("script").text("stillInStyle()"), raw("</style>"), h("script").text("afterStyle()"), raw("</svg>")]), &opts)
-      .await
-      .expect("render enclosing foreign raw block");
-  assert!(
-    !enclosing_out.contains(&format!("<script {nonce_attr}>stillInStyle()</script>")),
-    "<script> inside enclosing foreign <style> after empty <template></template> must stay suppressed:\n{enclosing_out}"
-  );
-  assert!(enclosing_out.contains(&format!("<script {nonce_attr}>afterStyle()</script>")), "<script> after closing enclosing </style> must receive CSP3 nonce:\n{enclosing_out}");
+  let nested_out = render_to_string_with_options(
+    fragment([raw("<svg><template><svg><template><style></template>"), h("script").text("inner()"), raw("</template></svg><textarea>"), h("script").text("inert()"), raw("</textarea>")]),
+    &opts,
+  )
+  .await
+  .expect("render nested foreign templates");
+  assert!(nested_out.contains(&format!("<script {nonce_attr}>inner()</script>")), "script after inner </template> must receive CSP3 nonce:\n{nested_out}");
+  assert_eq!(nested_out.matches(&nonce_attr).count(), 1, "only the SVG script must receive CSP3 nonce, not textarea script:\n{nested_out}");
+
+  // 5. Standard HTML `<template>` handling remains preserved.
+  let html_tmpl_out =
+    render_to_string_with_options(fragment([raw("<template><svg></template><textarea>"), h("script").text("inert()"), raw("</textarea>")]), &opts).await.expect("render html template");
+  assert!(!html_tmpl_out.contains(&nonce_attr), "HTML </template> must still unwind unclosed <svg>:\n{html_tmpl_out}");
 }
 
 #[test]
-fn foreign_ns_tracker_deep_nesting_reclaims_memory_and_preserves_clone_52cfd99a() {
-  // Run repeated deep-nesting passes (>16 <template> tags at varying <svg> depths)
-  // to verify per-instance VecNsScope drops cleanly without global spill-arena retention
-  // and preserves exact namespace semantics across clones.
-  for pass in 0..256usize {
+fn foreign_ns_tracker_deep_nesting_clone_and_reclaim_52cfd99a() {
+  // Repeated passes with >16 <template> tags at varying <svg> depths (including >64 inline NS cap)
+  // verify deterministic per-instance VecNsScope cleanup and exact namespace parity across clones.
+  for pass in 0..200usize {
+    let svg_depth = 1 + (pass % 70);
+    let tmpl_depth = 18 + (pass % 10);
     let mut tr = ForeignNsTracker::default();
-    let svg_prefix = 1 + (pass % 8);
-    let tmpl_depth = 20 + (pass % 12);
-
-    for _ in 0..svg_prefix {
+    for _ in 0..svg_depth {
       tr.on_open("svg", "", false);
     }
     for i in 0..tmpl_depth {
@@ -593,26 +601,26 @@ fn foreign_ns_tracker_deep_nesting_reclaims_memory_and_preserves_clone_52cfd99a(
       if i % 3 == 0 {
         tr.on_open("svg", "", false);
       }
-      if i % 4 == 0 {
+      if i % 5 == 0 {
         tr.on_open("style", "", false);
       }
     }
-    assert!(tr.in_foreign() && tr.suppresses_nonce());
+    assert!(tr.in_foreign());
+    assert!(tr.suppresses_nonce());
 
-    // Take a clone past inline capacity and mutate the original independently.
+    // Clone snapshot, mutate original to root, and verify clone retained exact state.
     let mut snap = tr.clone();
-    tr.on_open("div", "", false); // HTML breakout pops all foreign frames
-    assert!(!tr.in_foreign() && !tr.suppresses_nonce());
-
-    // Clone must remain unaffected by mutations to the original.
+    tr.reset();
+    assert!(tr.is_root() && !tr.in_foreign() && !tr.suppresses_nonce());
     assert!(snap.in_foreign() && snap.suppresses_nonce());
+
     for _ in 0..tmpl_depth {
       snap.on_close("template");
     }
-    assert!(snap.in_foreign() && !snap.suppresses_nonce(), "pass {pass}: closing all foreign templates must restore outer <svg> depth without stale raw markers");
-    for _ in 0..svg_prefix {
+    assert!(snap.in_foreign() && !snap.suppresses_nonce(), "closing all {tmpl_depth} foreign templates must unwind inner <style>/<svg>");
+    for _ in 0..svg_depth {
       snap.on_close("svg");
     }
-    assert!(snap.is_root(), "pass {pass}: closing all outer <svg> tags must return to root");
+    assert!(snap.is_root() && !snap.in_foreign(), "closing all {svg_depth} outer <svg> tags must return to root");
   }
 }

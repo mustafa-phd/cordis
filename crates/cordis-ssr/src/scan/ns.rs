@@ -38,7 +38,7 @@ impl TagMatch {
   }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub(super) struct NsStack<B> {
   stack: B,
 }
@@ -289,14 +289,14 @@ impl<T: Copy> Stack<T> for Vec<T> {
 
 pub(super) type VecNsScope = NsScope<SmallStack<u8, NS_INLINE_CAP>, Vec<usize>, Vec<(usize, usize)>, Vec<(u8, usize)>>;
 
-#[derive(Default, Clone, Copy)]
-pub(super) struct NsScope<N, S, FT, R> {
+#[derive(Default, Clone)]
+pub(super) struct NsScope<N, S, F, R> {
   pub(super) ns: NsStack<N>,
   pub(super) tmpl_ns: S,
-  pub(super) foreign_tmpl: FT,
+  pub(super) foreign_tmpl: F,
   pub(super) foreign_raw: R,
 }
-impl<N: Stack<u8>, S: Stack<usize>, FT: Stack<(usize, usize)>, R: Stack<(u8, usize)>> NsScope<N, S, FT, R> {
+impl<N: Stack<u8>, S: Stack<usize>, F: Stack<(usize, usize)>, R: Stack<(u8, usize)>> NsScope<N, S, F, R> {
   #[inline(always)]
   pub(super) fn in_foreign(&self) -> bool {
     self.ns.in_foreign()
@@ -365,8 +365,9 @@ impl<N: Stack<u8>, S: Stack<usize>, FT: Stack<(usize, usize)>, R: Stack<(u8, usi
     if tag.eq_ignore_ascii_case(b"template") {
       if self.ns.in_foreign() {
         let base = self.ns.foreign_base();
-        if let Some((saved_ns_depth, saved_raw_len)) = self.foreign_tmpl.last().filter(|&(d, _)| d > base) {
-          let _ = self.foreign_tmpl.pop();
+        if self.foreign_tmpl.last().is_some_and(|(d, _)| d > base)
+          && let Some((saved_ns_depth, saved_raw_len)) = self.foreign_tmpl.pop()
+        {
           self.ns.truncate(self.ns.len().min(saved_ns_depth));
           self.foreign_raw.truncate_len(self.foreign_raw.len().min(saved_raw_len));
           self.prune_foreign();

@@ -288,6 +288,8 @@ pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap
   if !state.security_headers.is_empty() || (state.request_id_header.is_some() && req_id_val.is_some()) {
     data.headers.set_ntex_if_absent_batch(state.request_id_header.as_ref().zip(req_id_val.as_ref()), &state.security_headers);
   }
+  #[cfg(feature = "compression")]
+  apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
   if is_head {
     let content_length = match &data.body {
       FinalizedBody::Bytes(b) => Some(b.len() as u64),
@@ -297,31 +299,27 @@ pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap
       FinalizedBody::Empty => single_content_length(&data.headers),
     };
     (data.body, data.trailers) = (FinalizedBody::Head { content_length }, None);
-  } else {
-    #[cfg(feature = "compression")]
-    apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
-    if data.trailers.is_none() {
-      type BoxStream<B> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Res<B>> + Send>>;
-      fn wrap_exact_len<B: AsRef<[u8]> + Send + 'static>(stream: BoxStream<B>, content_length: Option<u64>, headers: &Headers) -> (BoxStream<B>, Option<u64>) {
-        let len = content_length.or_else(|| single_content_length(headers));
-        let stream = match len {
-          Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)),
-          None => stream,
-        };
-        (stream, len)
-      }
-      data.body = match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
-        FinalizedBody::Stream { stream, content_length } => {
-          let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
-          FinalizedBody::Stream { stream, content_length }
-        }
-        FinalizedBody::NativeStream { stream, content_length } => {
-          let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
-          FinalizedBody::NativeStream { stream, content_length }
-        }
-        other => other,
+  } else if data.trailers.is_none() {
+    type BoxStream<B> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Res<B>> + Send>>;
+    fn wrap_exact_len<B: AsRef<[u8]> + Send + 'static>(stream: BoxStream<B>, content_length: Option<u64>, headers: &Headers) -> (BoxStream<B>, Option<u64>) {
+      let len = content_length.or_else(|| single_content_length(headers));
+      let stream = match len {
+        Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)),
+        None => stream,
       };
+      (stream, len)
     }
+    data.body = match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+      FinalizedBody::Stream { stream, content_length } => {
+        let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
+        FinalizedBody::Stream { stream, content_length }
+      }
+      FinalizedBody::NativeStream { stream, content_length } => {
+        let (stream, content_length) = wrap_exact_len(stream, content_length, &data.headers);
+        FinalizedBody::NativeStream { stream, content_length }
+      }
+      other => other,
+    };
   }
   if has_on_response && (!snap.global_hooks.on_response_sync.is_empty() || !snap.global_hooks.on_response.is_empty()) {
     let latency = started_at.map_or(Duration::ZERO, |t| t.elapsed());
