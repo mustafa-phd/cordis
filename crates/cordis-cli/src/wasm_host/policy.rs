@@ -175,7 +175,12 @@ fn load_wasm_dependency_from_path(
   } else {
     None
   };
-  let mut dep = WasmComponentDependency::new(name, bundle.wasm_bytes);
+  let dep_name = sidecar_manifest.map(|m| m.name.trim()).filter(|n| !n.is_empty()).map_or(name, str::to_owned);
+  let expected_blake3 = expected_blake3.or_else(|| sidecar_manifest.and_then(|m| m.expected_blake3.clone()));
+  let mut dep = WasmComponentDependency::new(dep_name, bundle.wasm_bytes);
+  if let Some(m) = sidecar_manifest {
+    dep = dep.with_manifest_digest(cordis_package_wasm::manifest_canonical_digest(m));
+  }
   if let Some(env) = envelope {
     dep = dep.with_envelope(env);
   }

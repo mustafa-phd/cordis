@@ -210,6 +210,8 @@ struct Entry {
   manifest_digest: Option<Blake3Hash>,
   prov_digest: Option<Blake3Hash>,
   canon_sidecar_base: Option<Arc<Path>>,
+  manifest_dir: Option<PathBuf>,
+  dep_paths: Vec<PathBuf>,
   reload_context: Option<WasmDeclReloadContext>,
 }
 struct WatchEntry {
@@ -228,6 +230,7 @@ struct Inner {
   loader: WasmPluginLoader,
   config: HmrConfig,
   plugins: Mutex<HashMap<PathBuf, Entry>>,
+  dep_to_roots: Mutex<HashMap<PathBuf, HashSet<PathBuf>>>,
   reload_lock: AsyncMutex<()>,
   events_tx: broadcast::Sender<HmrEventEnvelope>,
   next_seq: AtomicU64,

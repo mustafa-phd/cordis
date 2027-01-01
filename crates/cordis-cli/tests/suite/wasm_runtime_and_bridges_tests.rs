@@ -4399,3 +4399,125 @@ async fn in_memory_sql_backend_failed_commit_retains_tx_and_if_not_exists_preser
   store.rollback(&tx).await.expect("rollback after failed commit must succeed");
   assert!(store.query(&conn, "SELECT * FROM t1", &[]).await.unwrap().rows.is_empty(), "failed commit must not mutate t1");
 }
+
+#[tokio::test]
+async fn manifest_bound_signed_wasm_dependencies_verify_and_reject_tampering() {
+  use crate::common::{keygen, ps, wr};
+  use cordis_cli::{SignWasmOptions, run_sign_wasm};
+  use cordis_package_wasm::WasmManifestDependency;
+
+  let leaf_wat = r#"(component
+    (core module $m (func (export "base-val") (result i32) (i32.const 42)))
+    (core instance $i (instantiate $m))
+    (func $f (result u32) (canon lift (core func $i "base-val")))
+    (instance $e (export "base-val" (func $f)))
+    (export "acme:test/base@0.1.0" (instance $e))
+  )"#;
+  let root_wat = r#"(component
+    (import "acme:test/base@0.1.0" (instance $base (export "base-val" (func (result u32)))))
+    (alias export $base "base-val" (func $base_val_f))
+    (core func $c_base_val (canon lower (func $base_val_f)))
+    (core module $mem_mod
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 4096))
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get 3)))
+        (local.get $p)))
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $mem))
+    (alias core export $mem_inst "realloc" (core func $realloc))
+    (core module $guest
+      (import "m" "memory" (memory 1))
+      (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+      (import "b" "base-val" (func $base_val (result i32)))
+      (func (export "apply") (param i32 i32) (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.const 512))
+      (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.const 512))
+      (func (export "dispose"))
+      (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+        (i32.store (i32.const 2048) (call $base_val))
+        (i32.store8 (i32.const 512) (i32.const 0))
+        (i32.store (i32.const 516) (i32.const 2048))
+        (i32.store (i32.const 520) (i32.const 4))
+        (i32.const 512)))
+    (core instance $impl_inst (instantiate $guest
+      (with "m" (instance (export "memory" (memory $mem)) (export "realloc" (func $realloc))))
+      (with "b" (instance (export "base-val" (func $c_base_val))))))
+    (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+    (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+    (func $dispose (canon lift (core func $impl_inst "dispose")))
+    (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+    (instance $lifecycle (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "dispose" (func $dispose)) (export "on-call" (func $on_call)))
+    (export "cordis:plugin/guest@1.0.0" (instance $lifecycle))
+  )"#;
+  let (leaf_wasm, root_wasm) = (wat::parse_str(leaf_wat).unwrap(), wat::parse_str(root_wat).unwrap());
+  let leaf_hex = cordis_integrity::blake3_hash(&leaf_wasm).to_hex();
+
+  let proj = TestProject::new("manifest-bound-signed-dep");
+  let deps_dir = proj.path().join("deps");
+  std::fs::create_dir_all(&deps_dir).unwrap();
+  let (sk, pk) = (proj.path().join("k.sk"), proj.path().join("k.pk"));
+  keygen(&sk, &pk, true).unwrap();
+  let trust = cordis_cli::build_runtime_trust_store(&[ps(&pk)], &[], Some(proj.path()), None).unwrap().unwrap();
+
+  let leaf_path = deps_dir.join("leaf.wasm");
+  let leaf_sidecar = deps_dir.join("leaf.wasm.postcard");
+  wr(&leaf_path, &leaf_wasm);
+  let mut leaf_man = WasmPluginManifest::new("leaf-pkg");
+  leaf_man.expected_blake3 = Some(leaf_hex);
+  wr(&leaf_sidecar, encode_postcard(&leaf_man).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&leaf_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&leaf_sidecar)), ..Default::default() }).unwrap();
+
+  let root_path = proj.path().join("root.wasm");
+  let root_sidecar = proj.path().join("root.wasm.postcard");
+  wr(&root_path, &root_wasm);
+  // Intentionally declare dep name "leaf" (different from sidecar m.name "leaf-pkg") and omit expected_blake3.
+  let root_man = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm"));
+  wr(&root_sidecar, encode_postcard(&root_man).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&root_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&root_sidecar)), ..Default::default() }).unwrap();
+  wr(proj.path().join("cordis.yml"), "- id: root-plugin\n  name: ./root.wasm\n");
+
+  let run_with_policy = |policy: WasmTrustPolicy| {
+    let dir = proj.path().to_path_buf();
+    let trust = trust.clone();
+    let root_path = root_path.clone();
+    async move {
+      let fs = Fs::with_base_url(Url::from_directory_path(&dir).unwrap()).unwrap();
+      let _g = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+      let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust).with_trust_policy(policy).with_module_root(dir);
+      let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader).await?;
+      let settle_res = inc.settle().await;
+      let out = match settle_res {
+        Ok(()) => {
+          let active = inc.wasm_plugins().get(&root_path).expect("root plugin active");
+          let res = active.observer.latest_handle().unwrap().call_service("test", "val", Vec::new()).await.unwrap();
+          Ok(res)
+        }
+        Err(e) => Err(e),
+      };
+      let _ = inc.dispose().await;
+      out
+    }
+  };
+
+  // 1. Valid manifest-bound signed dependency loads under both AllowUnsigned and Strict.
+  assert_eq!(run_with_policy(WasmTrustPolicy::AllowUnsigned).await.expect("AllowUnsigned load"), 42u32.to_le_bytes().to_vec());
+  assert_eq!(run_with_policy(WasmTrustPolicy::Strict).await.expect("Strict load"), 42u32.to_le_bytes().to_vec());
+
+  // 2. Tampered dependency sidecar manifest must be rejected (digest mismatch).
+  let mut tampered_man = leaf_man.clone();
+  tampered_man.allowed_env.insert("TAMPERED_ENV".into());
+  wr(&leaf_sidecar, encode_postcard(&tampered_man).unwrap());
+  let tampered_err = run_with_policy(WasmTrustPolicy::Strict).await.expect_err("tampered dep sidecar must fail");
+  assert!(tampered_err.to_string().to_ascii_lowercase().contains("manifest"), "unexpected tampered error: {tampered_err}");
+
+  // 3. Missing dependency sidecar manifest when envelope binds manifest_digest must be rejected.
+  // First verify with matching dep name so the check reaches manifest_digest verification directly.
+  let root_man_match = WasmPluginManifest::new("root-plugin").with_dependency(WasmManifestDependency::new("leaf-pkg", "deps/leaf.wasm"));
+  wr(&root_sidecar, encode_postcard(&root_man_match).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&root_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&root_sidecar)), ..Default::default() }).unwrap();
+  std::fs::remove_file(&leaf_sidecar).unwrap();
+  let missing_err = run_with_policy(WasmTrustPolicy::Strict).await.expect_err("missing dep sidecar must fail");
+  assert!(missing_err.to_string().to_ascii_lowercase().contains("manifest"), "unexpected missing sidecar error: {missing_err}");
+}
