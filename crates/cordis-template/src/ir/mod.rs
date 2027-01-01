@@ -421,6 +421,10 @@ impl ExecProgram {
     }
   }
   #[inline(always)]
+  pub(crate) fn pool(&self) -> &str {
+    &self.pool
+  }
+  #[inline(always)]
   pub(crate) fn pool_str(&self, (off, len): StrSpan) -> &str {
     &self.pool[off as usize..off as usize + len as usize]
   }

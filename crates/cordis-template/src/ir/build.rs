@@ -95,8 +95,8 @@ impl ExecProgram {
       (TemplateValue::Bool(b), _) => tmp.push_str(if *b { "true" } else { "false" }),
       (TemplateValue::Int(n), _) => {
         let mut buf = [0u8; 21];
-        for &b in cordis_integrity::ascii::fmt_i64(*n, &mut buf) {
-          tmp.push((b & 0x7f) as char);
+        if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(*n, &mut buf)) {
+          tmp.push_str(s);
         }
       }
       (TemplateValue::String(s), None) => tmp.push_str(s),

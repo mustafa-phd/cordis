@@ -1702,7 +1702,7 @@ const ISLAND_RUNTIME_VM_TEST_JS: &str = r#"
   const el = env.mount({ 'data-cordis-island': 'PreSync', 'data-cordis-client': 'load', 'data-cordis-props': Buffer.from([7, 8, 9]).toString('base64') }, ['child-a']);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].bytes, [7, 8, 9]);
-  assert.deepEqual(plain(calls[0].meta), { client: 'load', media: null, only: null, margin: null });
+  assert.deepEqual(plain(calls[0].meta), { client: 'load', media: null, only: null, margin: null, events: null });
   assert.deepEqual(calls[0].el.childNodes, ['child-a']);
   env.unmount(el); el.isConnected = true; el.connectedCallback();
   assert.equal(calls.length, 1);
@@ -1742,10 +1742,10 @@ const ISLAND_RUNTIME_VM_TEST_JS: &str = r#"
   const seen = [];
   for (const n of ['IdleW', 'VisMargin', 'VisPlain', 'MediaW']) env.sandbox.$cordisRegisterIsland(n, (_e, _b, m) => seen.push([n, m]));
   assert.deepEqual(plain(seen), [
-    ['IdleW', { client: 'idle', media: null, only: null, margin: null }],
-    ['VisMargin', { client: 'visible', media: null, only: null, margin: '200px 0px' }],
-    ['VisPlain', { client: 'visible', media: null, only: null, margin: null }],
-    ['MediaW', { client: 'media', media: '(min-width: 768px)', only: null, margin: null }],
+    ['IdleW', { client: 'idle', media: null, only: null, margin: null, events: null }],
+    ['VisMargin', { client: 'visible', media: null, only: null, margin: '200px 0px', events: null }],
+    ['VisPlain', { client: 'visible', media: null, only: null, margin: null, events: null }],
+    ['MediaW', { client: 'media', media: '(min-width: 768px)', only: null, margin: null, events: null }],
   ]);
   env.sandbox.$cordisRegisterIsland('VisMargin', () => seen.push('dup'));
   assert.equal(seen.length, 4);
@@ -2447,7 +2447,20 @@ Object.defineProperties(Document.prototype, {
 Document.prototype.getElementById = (id) => realById.get(id) || null;
 Document.prototype.createElement = (tag) => {
   const attrs = {};
-  return { tagName: tag.toUpperCase(), id: '', style: {}, textContent: '', setAttribute(k, v) { attrs[k] = v; }, getAttribute(k) { return attrs[k] ?? null; } };
+  const style = {};
+  Object.defineProperty(style, 'cssText', {
+    configurable: true,
+    get() { return ''; },
+    set() { throw new Error('CSP violation: style.cssText must not be written'); },
+  });
+  return {
+    tagName: tag.toUpperCase(), id: '', style, textContent: '',
+    setAttribute(k, v) {
+      if (String(k).toLowerCase() === 'style') throw new Error('CSP violation: setAttribute(style) must not be called');
+      attrs[k] = v;
+    },
+    getAttribute(k) { return attrs[k] ?? null; },
+  };
 };
 const doc = new Document();
 for (const key of ['getElementById', 'createElement', 'head', 'body', 'activeElement', 'currentScript', 'readyState', 'addEventListener']) {
@@ -2480,6 +2493,14 @@ assert.equal(replaced, true);
 assert.equal(realHeadChildren.length, 1);
 assert.equal(realBodyChildren.length, 1);
 assert.equal(realBodyChildren[0].id, 'cordis-live');
+assert.equal(realBodyChildren[0].style.position, 'absolute');
+assert.equal(realBodyChildren[0].style.width, '1px');
+assert.equal(realBodyChildren[0].style.height, '1px');
+assert.equal(realBodyChildren[0].style.overflow, 'hidden');
+assert.equal(realBodyChildren[0].style.clipPath, 'inset(50%)');
+assert.equal(realBodyChildren[0].style.whiteSpace, 'nowrap');
+assert.equal(swapJs.includes('cssText'), false, 'SWAP_RUNTIME_BODY must not reference cssText');
+assert.equal(swapJs.includes("setAttribute('style'"), false, 'SWAP_RUNTIME_BODY must not call setAttribute(style)');
 assert.equal(currentScriptRemoved, 2);
 
 // 2. Execute ISLAND_RUNTIME_BODY under full DOM clobbering
@@ -11878,4 +11899,205 @@ async fn csp_style_src_nonce_alignment_across_ssr_output_and_headers() {
     ],
   );
   assert!(!html.contains("<style>"), "un-nonced <style> tag found in {html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_meta_events_and_disconnect_during_async_handler() {
+  let html = render_sync(doc([h("title").text("Island Async")], [make_island("AsyncOk", Some(ClientDirective::Load))]));
+  run_node_vm(
+    r#"
+const rt = process.env.CORDIS_RUNTIME_JS;
+function createSimpleEnv() {
+  const docEvents = [], byTag = new Map();
+  class EventTarget {
+    constructor() { this._l = new Map(); }
+    addEventListener(t, fn) { (this._l.get(t) || this._l.set(t, []).get(t)).push(fn); }
+    removeEventListener(t, fn) { const a = this._l.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }
+    dispatchEvent(ev) { for (const fn of [...(this._l.get(ev.type) || [])]) fn(ev); return true; }
+  }
+  class HTMLElement extends EventTarget {
+    constructor(attrs = {}) { super(); this._attrs = { ...attrs }; this.isConnected = false; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+    dispatchEvent(ev) { if (ev.type.startsWith('cordis:')) docEvents.push(ev); return super.dispatchEvent(ev); }
+  }
+  const doc = {
+    readyState: 'complete',
+    currentScript: { remove() {} },
+    addEventListener() {},
+  };
+  const customElements = {
+    get(n) { return byTag.get(n); },
+    define(n, c) { byTag.set(n, c); },
+  };
+  const sandbox = {
+    console, atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    Uint8Array, Set, Promise, Object, CustomEvent, HTMLElement,
+    document: doc, customElements, setTimeout: (fn) => fn(), clearTimeout() {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(rt, sandbox);
+  const Ctor = byTag.get('cordis-island');
+  return {
+    sandbox, docEvents,
+    mount(attrs) { const el = new Ctor(attrs); el.isConnected = true; el.connectedCallback(); return el; },
+    unmount(el) { el.isConnected = false; el.disconnectedCallback(); },
+  };
+}
+(async () => {
+  const env = createSimpleEnv();
+  // 1. meta.events reflects data-cordis-events or null when absent
+  const seenEvents = [];
+  env.sandbox.$cordisRegisterIsland('MetaWithEvents', (_el, _props, meta) => { seenEvents.push(meta.events); });
+  env.sandbox.$cordisRegisterIsland('MetaNoEvents', (_el, _props, meta) => { seenEvents.push(meta.events); });
+  env.mount({ 'data-cordis-island': 'MetaWithEvents', 'data-cordis-events': 'click,keydown', 'data-cordis-props': '' });
+  env.mount({ 'data-cordis-island': 'MetaNoEvents', 'data-cordis-props': '' });
+  assert.deepEqual(seenEvents, ['click,keydown', null]);
+
+  // 2. Async handler resolving after disconnect must not set _k or dispatch cordis:hydrate
+  let resolveOk, rejectErr;
+  env.sandbox.$cordisRegisterIsland('AsyncResolveDisc', () => new Promise((r) => { resolveOk = r; }));
+  env.sandbox.$cordisRegisterIsland('AsyncRejectDisc', () => new Promise((_, j) => { rejectErr = j; }));
+  const elOk = env.mount({ 'data-cordis-island': 'AsyncResolveDisc', 'data-cordis-props': '' });
+  const elErr = env.mount({ 'data-cordis-island': 'AsyncRejectDisc', 'data-cordis-props': '' });
+  env.unmount(elOk);
+  env.unmount(elErr);
+  resolveOk();
+  rejectErr(new Error('late fail'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(elOk._k, 0, 'disconnected resolved island must not mark _k');
+  assert.equal(elErr._k, 0, 'disconnected rejected island must not mark _k');
+  assert.equal(env.docEvents.some((e) => e.detail && (e.detail.name === 'AsyncResolveDisc' || e.detail.name === 'AsyncRejectDisc')), false, 'disconnected async islands must not emit hydrate/error events');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    &[("CORDIS_RUNTIME_JS", extract_script(&html))],
+  );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ppr_split_head_and_import_map_preserve_exact_nonce_offsets() {
+  use cordis_ssr::{PostponedSlots, postpone, prerender, resume};
+  // Full document with leading <meta charset>, head <script> & <style>, body <script>, <template> + raw <script>, and postponed slots
+  let page = fragment([
+    raw("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>PPR Split</title></head><body>"),
+    head([h("script").text("window.__h1=1"), style("body{color:red}"), postpone("head-slot", h("meta").attr("name", "fb").attr("content", "1"))]),
+    h("main").children([h("template").child(h("div").text("tpl-prefix")), h("script").text("window.__b1=1"), postpone("body-slot", h("p").text("loading"))]),
+    raw("</body></html>"),
+  ]);
+  let state = prerender(page).await.expect("prerender");
+
+  let nonce = "SplitHeadNonce12345678";
+  #[cfg(feature = "json")]
+  let opts = RenderOptions::new().with_nonce(nonce).with_import_map(r#"{"imports":{"app":"/app.js"}}"#);
+  #[cfg(not(feature = "json"))]
+  let opts = RenderOptions::new().with_nonce(nonce);
+
+  let slots = PostponedSlots::new().insert("head-slot", async { h("meta").attr("name", "resolved").attr("content", "2") }).insert("body-slot", async { h("p").text("ready") });
+  let html: String = resume(&state, slots, opts).map(|r| r.expect("resume chunk")).collect::<Vec<_>>().await.concat();
+
+  assert_contains_all(
+    &html,
+    &[
+      &format!(r#"<script nonce="{nonce}">window.__h1=1</script>"#),
+      &format!(r#" nonce="{nonce}">body{{color:red}}</style>"#),
+      &format!(r#"<script nonce="{nonce}">window.__b1=1</script>"#),
+      "<p>ready</p>",
+    ],
+  );
+  #[cfg(feature = "json")]
+  assert!(html.contains(&format!(r#"<script nonce="{nonce}" type="importmap">"#)), "importmap missing nonce in: {html}");
+  assert!(!html.contains("<script>window.__h1"), "head script missing nonce in: {html}");
+  assert!(!html.contains("<style>body{color:red}"), "head style missing nonce in: {html}");
+  assert!(!html.contains("<script>window.__b1"), "body script missing nonce in: {html}");
+  assert!(!html.contains(&format!("nonce=\"{nonce}\" nonce=\"")), "duplicate nonce attribute in: {html}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn resource_hint_options_html_and_link_header_validation() {
+  use cordis_ssr::{
+    LinkHeaderOptions, PostponedState, ResourceHintOptions, format_link_header, format_link_header_with_options, preinit_module, preinit_module_with_options, preinit_script,
+    preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options,
+  };
+  let is_valid_link = |hdr: &str| {
+    let mut wire = wire_state_for_html("<p>ok</p>", vec![]);
+    wire.link_headers = vec![hdr.to_owned()];
+    PostponedState::from_bytes(&postcard::to_allocvec(&wire).unwrap()).is_ok()
+  };
+
+  // 1. HTML rendering across all 5 *_with_options helpers
+  let img_opts = ResourceHintOptions::default()
+    .with_crossorigin("anonymous")
+    .with_fetchpriority("high")
+    .with_imagesrcset("/hero-400.webp 400w, /hero-800.webp 800w")
+    .with_imagesizes("(max-width: 600px) 400px, 800px")
+    .with_media("(min-width: 400px)");
+  let mod_opts = ResourceHintOptions::default().with_crossorigin("anonymous").with_integrity("sha384-abc").with_fetchpriority("high");
+  let css_opts = ResourceHintOptions::default().with_crossorigin("anonymous").with_integrity("sha384-css").with_fetchpriority("low").with_media("screen");
+  let script_opts = ResourceHintOptions::default().with_crossorigin("use-credentials").with_integrity("sha384-js").with_fetchpriority("auto");
+
+  let page = doc(
+    [
+      preload_with_options("/hero.webp", "image", img_opts),
+      preload_module_with_options("/entry.js", mod_opts.clone()),
+      preinit_style_with_options("/theme.css", Some("theme"), css_opts),
+      preinit_script_with_options("/boot.js", script_opts),
+      preinit_module_with_options("/app.js", mod_opts),
+    ],
+    [h("p").text("hints")],
+  );
+  let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(true);
+  let html = render_to_string_with_options(page, &opts).await.expect("render hints");
+  assert_contains_all(
+    &html,
+    &[
+      r#"rel="preload""#, r#"as="image""#, r#"fetchpriority="high""#, r#"imagesrcset="/hero-400.webp 400w, /hero-800.webp 800w""#, r#"imagesizes="(max-width: 600px) 400px, 800px""#,
+      r#"media="(min-width: 400px)""#, r#"rel="modulepreload""#, r#"integrity="sha384-abc""#, r#"precedence="theme""#, r#"fetchpriority="low""#, r#"media="screen""#, r#"src="/boot.js""#,
+      r#"crossorigin="use-credentials""#, r#"fetchpriority="auto""#, r#"type="module""#,
+    ],
+  );
+
+  // 2. LinkHeaderSet synthesis + round-trip validation through PostponedState::from_bytes
+  let links = opts.response.header_values("link");
+  assert!(links.len() >= 3, "expected synthesized Link headers, got: {links:?}");
+  for hdr in &links {
+    assert!(is_valid_link(hdr), "synthesized Link header failed validation: {hdr}");
+  }
+  assert!(
+    links.iter().any(|h| h.contains("</hero.webp>; rel=preload; as=image; crossorigin=anonymous; fetchpriority=high; imagesrcset=\"/hero-400.webp 400w, /hero-800.webp 800w\"; imagesizes=\"(max-width: 600px) 400px, 800px\"; media=\"(min-width: 400px)\"")),
+    "expected full image preload Link header in: {links:?}"
+  );
+  assert!(links.iter().any(|h| h.contains("</entry.js>; rel=modulepreload; crossorigin=anonymous; fetchpriority=high")), "expected modulepreload Link header in: {links:?}");
+
+  // 3. format_link_header_with_options & validation edge cases
+  let formatted = format_link_header_with_options(
+    "/hero.webp",
+    "preload",
+    Some("image"),
+    Some("anonymous"),
+    LinkHeaderOptions { fetchpriority: Some("high"), imagesrcset: Some("/hero-1x.webp 1x, /hero-2x.webp 2x"), imagesizes: Some("100vw"), media: Some("(min-width: 640px)") },
+  )
+  .expect("format valid link header");
+  assert!(is_valid_link(&formatted));
+
+  // Invalid fetchpriority rejected
+  assert!(!is_valid_link("</a.js>; rel=preload; as=script; fetchpriority=urgent"));
+  assert!(!is_valid_link("</a.js>; rel=preload; as=script; fetchpriority=HIGH"));
+  // imagesrcset/imagesizes rejected when not rel=preload; as=image
+  assert!(!is_valid_link("</a.js>; rel=preload; as=script; imagesrcset=\"/a.webp 1x\""));
+  assert!(!is_valid_link("</a.js>; rel=modulepreload; imagesizes=\"100vw\""));
+  // Injectable quoted params rejected
+  assert!(!is_valid_link("</a.webp>; rel=preload; as=image; imagesrcset=\"/a.webp\"; evil=1"));
+  assert!(!is_valid_link("</a.webp>; rel=preload; as=image; media=\"screen\r\nX-Injected: 1\""));
+  assert!(!is_valid_link("</a.webp>; rel=preload; as=image; imagesizes=\"\""));
+  assert!(!is_valid_link("</a.webp>; rel=preload; as=image; media=\"screen\\\"bad\""));
+
+  // 4. Backward compatibility of existing helpers
+  assert_eq!(format_link_header("/app.css", "preload", Some("style"), Some("anonymous")).as_deref(), Some("</app.css>; rel=preload; as=style; crossorigin=anonymous"));
+  let legacy = render_sync(doc(
+    [preload("/a.woff2", "font", Some("anonymous")), preload_module("/m.js"), preinit_style("/s.css", Some("base")), preinit_script("/sc.js", None), preinit_module("/sm.js", Some("anonymous"))],
+    [Html::Empty],
+  ));
+  assert_contains_all(&legacy, &[r#"href="/a.woff2""#, r#"href="/m.js""#, r#"href="/s.css""#, r#"src="/sc.js""#, r#"src="/sm.js""#]);
 }

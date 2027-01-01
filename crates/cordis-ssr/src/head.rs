@@ -48,19 +48,28 @@ struct LinkAttrs<'a> {
   href: LinkAttr<'a>,
   as_val: LinkAttr<'a>,
   crossorigin: LinkAttr<'a>,
+  fetchpriority: LinkAttr<'a>,
+  imagesrcset: LinkAttr<'a>,
+  imagesizes: LinkAttr<'a>,
+  media: LinkAttr<'a>,
 }
 fn extract_link_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)]) -> LinkAttrs<'a> {
   let (mut rel, mut href, mut as_val, mut crossorigin) = (None, None, None, None);
+  let (mut fetchpriority, mut imagesrcset, mut imagesizes, mut media) = (None, None, None, None);
   for (k, v) in attrs {
     match k.len() {
       2 if as_val.is_none() && k.eq_ignore_ascii_case("as") => as_val = Some(v),
       3 if rel.is_none() && k.eq_ignore_ascii_case("rel") => rel = Some(v),
       4 if href.is_none() && k.eq_ignore_ascii_case("href") => href = Some(v),
+      5 if media.is_none() && k.eq_ignore_ascii_case("media") => media = Some(v),
+      10 if imagesizes.is_none() && k.eq_ignore_ascii_case("imagesizes") => imagesizes = Some(v),
       11 if crossorigin.is_none() && k.eq_ignore_ascii_case("crossorigin") => crossorigin = Some(v),
+      11 if imagesrcset.is_none() && k.eq_ignore_ascii_case("imagesrcset") => imagesrcset = Some(v),
+      13 if fetchpriority.is_none() && k.eq_ignore_ascii_case("fetchpriority") => fetchpriority = Some(v),
       _ => {}
     }
   }
-  LinkAttrs { rel, href, as_val, crossorigin }
+  LinkAttrs { rel, href, as_val, crossorigin, fetchpriority, imagesrcset, imagesizes, media }
 }
 const JS_MIME_TYPES: &[&str] = &[
   "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript", "text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1",
@@ -192,7 +201,7 @@ fn head_key(node: &Html) -> Option<HeadKey> {
       name.map(|n| HeadKey::MetaName(cow_lower(n.clone()))).or_else(|| prop.map(|p| HeadKey::MetaProp(cow_lower(p.clone())))).or_else(|| he.map(|h| HeadKey::MetaHttpEquiv(cow_lower(h.clone()))))
     }
     4 if tag.eq_ignore_ascii_case("link") => {
-      let LinkAttrs { rel, href, as_val, crossorigin: co } = extract_link_attrs(attrs);
+      let LinkAttrs { rel, href, as_val, crossorigin: co, .. } = extract_link_attrs(attrs);
       let rel = rel?;
       match rel.len() {
         7 if rel.eq_ignore_ascii_case("preload") => Some(HeadKey::Preload(Box::new((as_val.map(|a| cow_lower(a.clone())), href?.clone())))),
@@ -237,15 +246,6 @@ impl HeadKeySet {
     set
   }
 }
-impl From<Vec<HeadKey>> for HeadKeySet {
-  fn from(keys: Vec<HeadKey>) -> Self {
-    let mut set = Self::default();
-    for k in keys {
-      set_insert(&mut set.0, k);
-    }
-    set
-  }
-}
 impl TryFrom<&[HeadKey]> for HeadKeySet {
   type Error = ();
   fn try_from(keys: &[HeadKey]) -> Result<Self, ()> {
@@ -266,14 +266,12 @@ pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
   pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[BootstrapScript], modules: &[BootstrapScript], extra_raw: &[String], mut on_header: impl FnMut(String)) {
     for hdr in extra_raw {
-      if self.0.as_deref().is_none_or(|m| !m.contains_key(hdr.as_str())) {
-        set_insert(&mut self.0, hdr.clone());
+      if set_insert(&mut self.0, hdr.clone()) {
         on_header(hdr.clone());
       }
     }
     let mut push = |hdr: String| {
-      if self.0.as_deref().is_none_or(|m| !m.contains_key(hdr.as_str())) {
-        set_insert(&mut self.0, hdr.clone());
+      if set_insert(&mut self.0, hdr.clone()) {
         on_header(hdr);
       }
     };
@@ -283,9 +281,20 @@ impl LinkHeaderSet {
         match node {
           Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.iter().rev().map(|c| (depth + 1, c))),
           Html::Element(tag, attrs, _) if tag.eq_ignore_ascii_case("link") => {
-            let LinkAttrs { rel, href, as_val, crossorigin: co } = extract_link_attrs(attrs);
+            let LinkAttrs { rel, href, as_val, crossorigin: co, fetchpriority, imagesrcset, imagesizes, media } = extract_link_attrs(attrs);
             if let (Some(href), Some(rel)) = (href, rel)
-              && let Some(hdr) = format_link_header(href.as_ref(), rel.as_ref(), as_val.map(AsRef::as_ref), co.map(AsRef::as_ref))
+              && let Some(hdr) = crate::http::format_link_header_with_options(
+                href.as_ref(),
+                rel.as_ref(),
+                as_val.map(AsRef::as_ref),
+                co.map(AsRef::as_ref),
+                crate::http::LinkHeaderOptions {
+                  fetchpriority: fetchpriority.map(AsRef::as_ref),
+                  imagesrcset: imagesrcset.map(AsRef::as_ref),
+                  imagesizes: imagesizes.map(AsRef::as_ref),
+                  media: media.map(AsRef::as_ref),
+                },
+              )
             {
               push(hdr);
             }

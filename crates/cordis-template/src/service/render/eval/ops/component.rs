@@ -112,6 +112,7 @@ impl<'a> Eval<'_, 'a> {
     }
     Ok(())
   }
+  #[inline]
   pub(super) fn exec_component_call(&mut self, idx: u32, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let EvalFrame { prog, scope, plan_node, .. } = frame;
     let comp = &prog.view().components[idx as usize];

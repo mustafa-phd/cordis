@@ -5829,3 +5829,72 @@ async fn mounted_template_route_disposes_service_listener_and_cleans_up_on_error
   assert!(mount_template_route(&ctx, "/dead", "r.cordis", |_| HashMap::new()).is_err(), "disposed fiber mount must fail");
   assert_eq!(ctx.listener_count_of::<ServiceEvent>(), 0, "failed mount must not leak listener");
 }
+
+#[tokio::test]
+async fn ssr_bypass_gates_identifier_prefix_and_notifies_nonce_generator_errors() {
+  use cordis_ssr::{NoncePolicy, SsrError};
+  use cordis_template::render_to_string;
+
+  // 1. Invalid identifier_prefix must be rejected even on a clean template across all render modes.
+  let bad_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_identifier_prefix("bad\"prefix");
+  let tpl = compile("<p>hello</p>");
+  let rc = RenderContext::new().with_options(bad_opts.clone());
+  assert!(render_to_string(&tpl, &HashMap::new(), &rc).is_err(), "render_to_string must reject invalid identifier_prefix on clean template");
+  assert!(render_to_string_async(&tpl, &HashMap::new(), &rc).await.is_err(), "render_to_string_async must reject invalid identifier_prefix on clean template");
+  let stream_res = render_stream(&tpl, &HashMap::new(), &rc);
+  let stream_err = match stream_res {
+    Err(_) => true,
+    Ok(mut s) => {
+      let mut saw_err = false;
+      while let Some(item) = futures_util::StreamExt::next(&mut s).await {
+        if item.is_err() {
+          saw_err = true;
+          break;
+        }
+      }
+      saw_err
+    }
+  };
+  assert!(stream_err, "render_stream must reject invalid identifier_prefix on clean template");
+
+  let svc_bad = TemplateService::with_config(TemplateConfig { render_options: bad_opts, ..TemplateConfig::default() });
+  svc_bad.register_template("clean.cordis", "<p>hello</p>").unwrap();
+  assert!(svc_bad.render("clean.cordis", &HashMap::new()).is_err(), "TemplateService::render must reject invalid identifier_prefix on clean template");
+
+  // 2. Failing nonce_generator must invoke on_error once across render (bypass & non-bypass), render_context, render_context_for, and render_stream.
+  let make_failing_svc = |with_boot: bool| {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = Arc::clone(&calls);
+    let mut opts = RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_nonce_generator(|| Err(SsrError::from("rng boom"))).with_on_error(move |_| {
+      calls_cl.fetch_add(1, Ordering::SeqCst);
+    });
+    if with_boot {
+      opts = opts.with_bootstrap_scripts(["/boot.js"]);
+    }
+    let svc = TemplateService::with_config(TemplateConfig { render_options: opts, ..TemplateConfig::default() });
+    svc.register_template("clean.cordis", "<p>hello</p>").unwrap();
+    (svc, calls)
+  };
+
+  // Bypass path (clean template, no bootstrap)
+  let (svc, calls) = make_failing_svc(false);
+  assert!(svc.render("clean.cordis", &HashMap::new()).is_err());
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "TemplateService::render bypass path must notify on_error once");
+
+  // Non-bypass path (with bootstrap scripts)
+  let (svc, calls) = make_failing_svc(true);
+  assert!(svc.render("clean.cordis", &HashMap::new()).is_err());
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "TemplateService::render non-bypass path must notify on_error once");
+
+  // render_context & render_context_for
+  let (svc, calls) = make_failing_svc(false);
+  assert!(svc.render_context().is_err());
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "TemplateService::render_context must notify on_error once");
+  assert!(svc.render_context_for("clean.cordis").is_err());
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "TemplateService::render_context_for must notify on_error once");
+
+  // render_stream
+  let (svc, calls) = make_failing_svc(false);
+  assert!(svc.render_stream("clean.cordis", &HashMap::new()).is_err());
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "TemplateService::render_stream must notify on_error once");
+}

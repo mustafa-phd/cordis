@@ -261,14 +261,17 @@ if (!customElements.get('cordis-island')) {
               media: e.getAttribute('data-cordis-media'),
               only: e.getAttribute('data-cordis-only'),
               margin: e.getAttribute('data-cordis-margin'),
+              events: e.getAttribute('data-cordis-events'),
               deferred: window.$cordisData,
             })
             if (res && typeof res.then === 'function') {
               res.then(
                 function () {
+                  if (!e.isConnected) return
                   e._f(n)
                 },
                 function (err) {
+                  if (!e.isConnected) return
                   e._e(n, err)
                 },
               )

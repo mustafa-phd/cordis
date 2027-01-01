@@ -9,7 +9,7 @@ use super::{
   engine::{EngineMode, StreamEngine},
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine_cbs, tail_scripts_extra, validate_bootstrap,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 #[cfg(feature = "json")]
@@ -166,7 +166,10 @@ impl SpliceTrack for PrerenderTrack<'_> {
   fn on_body_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
     shift_region(&mut self.body_offsets, &mut self.slots[self.pre_slot_end..self.body_slot_end], s, old_len, new_len);
   }
-  fn on_join_pre(&mut self, head_base: usize, body_base: usize) {
+  fn on_join_pre(&mut self, head_base: usize, head_map_pos: usize, head_map_len: usize, body_base: usize) {
+    if head_map_len > 0 {
+      shift_region(&mut self.head_offsets, &mut self.slots[self.body_slot_end..], head_map_pos, 0, head_map_len);
+    }
     add_span_base(&mut self.slots[self.body_slot_end..], head_base);
     add_span_base(&mut self.slots[self.pre_slot_end..self.body_slot_end], body_base);
     self.out_offsets = Vec::with_capacity(self.pre_offsets.len() + self.head_offsets.len() + self.body_offsets.len());
@@ -180,15 +183,26 @@ impl SpliceTrack for PrerenderTrack<'_> {
   }
   fn on_doc_splices(&mut self, splices: &[DocSplice]) {
     self.out_offsets = Vec::with_capacity(self.body_offsets.len() + self.head_offsets.len());
-    let (mut bi, mut delta, mut head_base) = (0usize, 0isize, 0usize);
-    for &DocSplice { start: s, end: e, rep_len, is_head } in splices {
+    let (mut bi, mut hi, mut delta) = (0usize, 0usize, 0isize);
+    let mut head_slices = [(0usize, 0usize, 0usize); 2];
+    let mut head_slice_count = 0usize;
+    for &DocSplice { start: s, end: e, rep_len, head_range } in splices {
       while bi < self.body_offsets.len() && self.body_offsets[bi] < s {
         self.out_offsets.push((self.body_offsets[bi] as isize + delta) as usize);
         bi += 1;
       }
-      if is_head {
-        head_base = (s as isize + delta) as usize;
-        self.out_offsets.extend(self.head_offsets.iter().map(|&o| head_base + o));
+      if let Some((h_start, h_end)) = head_range {
+        let slice_base = (s as isize + delta) as usize;
+        if head_slice_count < head_slices.len() {
+          head_slices[head_slice_count] = (h_start, h_end, slice_base);
+          head_slice_count += 1;
+        }
+        while hi < self.head_offsets.len() && self.head_offsets[hi] < h_end {
+          if self.head_offsets[hi] >= h_start {
+            self.out_offsets.push(slice_base + (self.head_offsets[hi] - h_start));
+          }
+          hi += 1;
+        }
       }
       while bi < self.body_offsets.len() && self.body_offsets[bi] < e {
         bi += 1;
@@ -202,7 +216,18 @@ impl SpliceTrack for PrerenderTrack<'_> {
     for slot in &mut self.slots[..self.body_slot_end] {
       slot.prelude_span = (map_body_pos_through_splices(slot.prelude_span.0, splices, false), map_body_pos_through_splices(slot.prelude_span.1, splices, true));
     }
-    add_span_base(&mut self.slots[self.body_slot_end..], head_base);
+    let hs = &head_slices[..head_slice_count];
+    let map_head = |pos: usize, is_end: bool| {
+      for &(h_start, h_end, slice_base) in hs {
+        if if is_end { pos >= h_start && pos <= h_end } else { pos >= h_start && pos < h_end } {
+          return slice_base + (pos - h_start);
+        }
+      }
+      hs.last().map_or(pos, |&(h_start, _, slice_base)| slice_base + pos.saturating_sub(h_start))
+    };
+    for slot in &mut self.slots[self.body_slot_end..] {
+      slot.prelude_span = (map_head(slot.prelude_span.0, false), map_head(slot.prelude_span.1, true));
+    }
     self.used_splices = true;
   }
 }
@@ -330,29 +355,39 @@ fn splice_slice_nonces(
   let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(map_extra).saturating_add(extra_cap));
   let mut prev = start;
   #[cfg(feature = "json")]
-  let mut pending_map = import_map;
-  for &off in sub {
-    #[cfg(feature = "json")]
-    if let Some((p, m, mn)) = pending_map.filter(|&(p, _, _)| p < off) {
-      prev = push_import_map_at(&mut out, src, prev, p, m, mn);
-      pending_map = None;
-    }
-    out.push_str(&src[prev..off]);
-    out.extend([" nonce=\"", n, "\""]);
-    prev = off;
-    #[cfg(feature = "json")]
-    if let Some((_, m, mn)) = pending_map.filter(|&(p, _, _)| p == off) {
-      if src.as_bytes().get(off) == Some(&b'>') {
-        out.push('>');
-        prev = off + 1;
+  if let Some((pos, map, map_nonce)) = import_map {
+    let mut map_emitted = false;
+    for &off in sub {
+      if !map_emitted && pos < off {
+        prev = push_import_map_at(&mut out, src, prev, pos, map, map_nonce);
+        map_emitted = true;
       }
-      write_import_map_tag(&mut out, m, mn);
-      pending_map = None;
+      out.push_str(&src[prev..off]);
+      out.push_str(" nonce=\"");
+      out.push_str(n);
+      out.push('"');
+      prev = off;
+      if !map_emitted && pos == off {
+        if src.as_bytes().get(off) == Some(&b'>') {
+          out.push('>');
+          prev = off + 1;
+        }
+        write_import_map_tag(&mut out, map, map_nonce);
+        map_emitted = true;
+      }
     }
+    if !map_emitted {
+      prev = push_import_map_at(&mut out, src, prev, pos, map, map_nonce);
+    }
+    out.push_str(&src[prev..end]);
+    return out;
   }
-  #[cfg(feature = "json")]
-  if let Some((p, m, mn)) = pending_map {
-    prev = push_import_map_at(&mut out, src, prev, p, m, mn);
+  for &off in sub {
+    out.push_str(&src[prev..off]);
+    out.push_str(" nonce=\"");
+    out.push_str(n);
+    out.push('"');
+    prev = off;
   }
   out.push_str(&src[prev..end]);
   out
@@ -394,7 +429,7 @@ fn split_prelude_with_spans(state: &PostponedState, nonce: Option<&str>, max_byt
 }
 
 fn collect_postponed_pending(state: &PostponedState, slots: &mut PostponedSlots, core: &mut StreamCore) -> Result<Vec<PendItem>, SsrError> {
-  let nonce = validate_opt_nonce(core.opts.nonce.as_deref())?;
+  let nonce = core.opts.nonce.as_deref();
   let mut pending = Vec::with_capacity(state.slots.len());
   for slot in &state.slots {
     let idx = slot_index(slot.id, core.base_id)?;
@@ -438,8 +473,7 @@ impl StreamEngine {
     let has_prelude_nonces = if has_slots && streaming_mode == StreamingMode::InOrder { state.static_nonce_count > 0 } else { !state.nonce_offsets.is_empty() };
     let needs_script = (has_slots && streaming_mode == StreamingMode::OutOfOrder) || has_island || has_boot || has_prelude_nonces || state.has_error_fallback_script;
     let nonce_policy = if needs_script { opts.nonce_policy } else { NoncePolicy::Disabled };
-    let nonce = require_script_nonce(opts.nonce.as_deref(), nonce_policy)?.map(str::to_owned);
-    let nonce_ref = nonce.as_deref();
+    require_script_nonce(opts.nonce.as_deref(), nonce_policy)?;
     let mut core = StreamCore::from_owned(opts, 0, to, id_prefix);
     core.nid = state.next_id;
     core.head_keys = HeadKeySet::from_slice(&state.head_keys);
@@ -452,7 +486,7 @@ impl StreamEngine {
       });
     }
     if has_slots && streaming_mode == StreamingMode::InOrder {
-      let segs = split_prelude_with_spans(state, nonce_ref, core.opts.max_output_bytes)?;
+      let segs = split_prelude_with_spans(state, core.opts.nonce.as_deref(), core.opts.max_output_bytes)?;
       let mut io = Box::<InOrderMode>::default();
       io.has_island = has_island;
       io.buffered_bytes = segs_bytes(&segs);
@@ -462,6 +496,7 @@ impl StreamEngine {
       core.spawn(pending, None);
       return Ok(Self { core, mode: EngineMode::InOrder(io) });
     }
+    let nonce_ref = core.opts.nonce.as_deref();
     #[cfg(feature = "json")]
     let import_map = resolve_import_map(core.opts.has_import_map().then_some(&core.opts), nonce_ref).map(|(m, n)| (state.import_map_pos, m, n));
     #[cfg(not(feature = "json"))]
@@ -489,8 +524,9 @@ impl StreamEngine {
 }
 
 pub fn resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> HtmlStream {
-  let (to, cbs) = (make_to(&opts), opts.clone());
-  stream_from_engine(StreamEngine::try_from_postponed(state, slots, opts, to), &cbs)
+  let to = make_to(&opts);
+  let cbs = (opts.on_shell_ready.clone(), opts.on_shell_error.clone(), opts.on_error.clone());
+  stream_from_engine_cbs(StreamEngine::try_from_postponed(state, slots, opts, to), cbs)
 }
 
 pub fn prepare_resume(state: &PostponedState, slots: PostponedSlots, opts: RenderOptions) -> Result<PreparedStream, SsrError> {

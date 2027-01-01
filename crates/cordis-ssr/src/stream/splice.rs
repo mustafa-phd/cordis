@@ -124,9 +124,6 @@ fn is_valid_json_object(s: &str) -> bool {
   let mut de = serde_json::Deserializer::from_str(s);
   serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok() && has_valid_json_depth_and_surrogates(s)
 }
-#[cfg(feature = "json")]
-pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
-#[cfg(not(feature = "json"))]
 pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
   out.push_str("<script");
@@ -310,12 +307,12 @@ pub(super) struct DocSplice {
   pub(super) start: usize,
   pub(super) end: usize,
   pub(super) rep_len: usize,
-  pub(super) is_head: bool,
+  pub(super) head_range: Option<(usize, usize)>,
 }
 pub(super) trait SpliceTrack {
   fn on_pre_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
   fn on_body_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_join_pre(&mut self, _head_base: usize, _body_base: usize) {}
+  fn on_join_pre(&mut self, _head_base: usize, _head_map_pos: usize, _head_map_len: usize, _body_base: usize) {}
   fn on_final_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
   fn on_doc_splices(&mut self, _splices: &[DocSplice]) {}
 }
@@ -359,7 +356,7 @@ struct PendingSplice<'a> {
   end: usize,
   prio: u8,
   val: SpliceVal<'a>,
-  is_head: bool,
+  head_range: Option<(usize, usize)>,
 }
 fn write_splices_sorted(src: &str, splices: &[PendingSplice<'_>], out: &mut String) {
   let mut pos = 0;
@@ -405,25 +402,25 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
   let map_bytes = 0usize;
   let mut base = post.len().saturating_add(head_html.len()).saturating_add(map_bytes);
   let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let (mut splices, mut n) = ([PendingSplice { start: 0, end: 0, prio: 0, val: SpliceVal::Str(""), is_head: false }; 5], 0);
+  let (mut splices, mut n) = ([PendingSplice { start: 0, end: 0, prio: 0, val: SpliceVal::Str(""), head_range: None }; 5], 0);
   if let Some(hp) = head_pos {
     #[cfg(feature = "json")]
     let hsplit = if map_pos == Some(hp) { leading_charset_meta_end(&head_html) } else { 0 };
     #[cfg(not(feature = "json"))]
     let hsplit = 0usize;
     if hsplit > 0 {
-      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 0, val: SpliceVal::Str(&head_html[..hsplit]), is_head: true }, n + 1);
+      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 0, val: SpliceVal::Str(&head_html[..hsplit]), head_range: Some((0, hsplit)) }, n + 1);
     }
     if hsplit < head_html.len() {
-      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 2, val: SpliceVal::Str(&head_html[hsplit..]), is_head: true }, n + 1);
+      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 2, val: SpliceVal::Str(&head_html[hsplit..]), head_range: Some((hsplit, head_html.len())) }, n + 1);
     }
   }
   #[cfg(feature = "json")]
   if let (Some(mp), Some((map, nonce))) = (map_pos, import_map) {
-    (splices[n], n) = (PendingSplice { start: mp, end: mp, prio: 1, val: SpliceVal::ImportMap(map, nonce), is_head: false }, n + 1);
+    (splices[n], n) = (PendingSplice { start: mp, end: mp, prio: 1, val: SpliceVal::ImportMap(map, nonce), head_range: None }, n + 1);
   }
   for r in [&html_rep, &body_rep].into_iter().flatten() {
-    (splices[n], n) = (PendingSplice { start: r.0, end: r.1, prio: 3, val: SpliceVal::Str(r.2.as_str()), is_head: false }, n + 1);
+    (splices[n], n) = (PendingSplice { start: r.0, end: r.1, prio: 3, val: SpliceVal::Str(r.2.as_str()), head_range: None }, n + 1);
   }
   let res = if n == 0 {
     post.reserve(extra);
@@ -431,9 +428,9 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
   } else {
     let sl = &mut splices[..n];
     sl.sort_unstable_by_key(|sp| (sp.start, sp.end, sp.prio));
-    let mut tracked = [DocSplice { start: 0, end: 0, rep_len: 0, is_head: false }; 5];
+    let mut tracked = [DocSplice { start: 0, end: 0, rep_len: 0, head_range: None }; 5];
     for (dst, sp) in tracked[..n].iter_mut().zip(sl.iter()) {
-      *dst = DocSplice { start: sp.start, end: sp.end, rep_len: sp.val.len(), is_head: sp.is_head };
+      *dst = DocSplice { start: sp.start, end: sp.end, rep_len: sp.val.len(), head_range: sp.head_range };
     }
     track.on_doc_splices(&tracked[..n]);
     if n == 1 && import_map.is_none() && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
@@ -507,9 +504,9 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
   #[cfg(feature = "json")]
   let (head_map_pos, head_map_len) = if head_import_map.is_some() { (leading_charset_meta_end(&head_html), map_len) } else { (0, 0) };
   #[cfg(not(feature = "json"))]
-  let head_map_len = 0usize;
+  let (head_map_pos, head_map_len) = (0usize, 0usize);
   let head_base = p.len();
-  track.on_join_pre(head_base, head_base + head_html.len() + head_map_len + close_len);
+  track.on_join_pre(head_base, head_map_pos, head_map_len, head_base + head_html.len() + head_map_len + close_len);
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
   let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + head_map_len + body_rep_len, extra, |pre_body, out| {
     #[cfg(feature = "json")]

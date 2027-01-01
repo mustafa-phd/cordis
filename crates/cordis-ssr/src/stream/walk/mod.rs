@@ -345,7 +345,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           }) && auto_nonce.is_none_or(|n| write_one_elem_attr::<true>("nonce", n, o, prefix_len, self.budget))
             && {
               if record_nonce {
-                nonce_pos = Some(o.len());
+                nonce_pos = Some(prefix_len + o.len());
               }
               o.push('>');
               true

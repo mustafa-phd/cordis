@@ -27,6 +27,19 @@ pub(crate) fn is_same_origin_path(s: &str) -> bool {
   s.starts_with('/') && !s.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\') && !is_protocol_relative(s)
 }
 const PRELOAD_AS_TYPES: &[&str] = &["audio", "fetch", "font", "image", "script", "style", "track", "video"];
+const FETCH_PRIORITIES: &[&str] = &["auto", "high", "low"];
+/// Optional RFC 8288 parameters for [`format_link_header_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkHeaderOptions<'a> {
+  pub fetchpriority: Option<&'a str>,
+  pub imagesrcset: Option<&'a str>,
+  pub imagesizes: Option<&'a str>,
+  pub media: Option<&'a str>,
+}
+#[inline]
+fn is_valid_quoted_link_param(v: &str) -> bool {
+  !v.is_empty() && v.len() <= 2048 && !v.bytes().any(|b| b < 0x20 || b == 0x7F || matches!(b, b'"' | b'\\' | b';' | b'<' | b'>')) && is_valid_http_field_value(v)
+}
 #[inline]
 fn is_valid_link_href(href: &str) -> bool {
   is_same_origin_path(href) && is_valid_http_field_value(href) && !href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
@@ -73,6 +86,13 @@ pub(crate) fn allowlisted_preload_params(as_type: Option<&str>, crossorigin: Opt
 ///
 /// Rejects unsafe, non-canonical, protocol-relative, or header-injectable target URLs and non-allowlisted parameters.
 pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>) -> Option<String> {
+  format_link_header_with_options(href, rel, as_type, crossorigin, LinkHeaderOptions::default())
+}
+/// Formats an RFC 8288 HTTP `Link` header value with optional `fetchpriority`, `imagesrcset`, `imagesizes`, and `media` parameters.
+///
+/// `imagesrcset` and `imagesizes` are only emitted on `preload` links with `as="image"`.
+/// Rejects non-allowlisted `fetchpriority` values and any parameter containing control characters, newlines, semicolons, quotes, or backslashes.
+pub fn format_link_header_with_options(href: &str, rel: &str, as_type: Option<&str>, crossorigin: Option<&str>, opts: LinkHeaderOptions<'_>) -> Option<String> {
   let (href, rel) = (href.trim(), rel.trim());
   let (out_rel, need_as, fixed_as, is_origin, allow_co) = match () {
     _ if rel.eq_ignore_ascii_case("stylesheet") => ("preload", false, Some("style"), false, true),
@@ -90,17 +110,44 @@ pub fn format_link_header(href: &str, rel: &str, as_type: Option<&str>, crossori
     return None;
   }
   let (parsed_as, out_co) = allowlisted_preload_params(if need_as { Some(as_type?) } else { None }, if allow_co { crossorigin } else { None })?;
-  let mut out = String::with_capacity(href.len() + 32);
+  let eff_as = fixed_as.or(parsed_as);
+  let is_image_preload = out_rel == "preload" && eff_as == Some("image");
+  let out_fp = if !is_origin { opts.fetchpriority.map(|fp| lookup_sorted(fp.trim(), FETCH_PRIORITIES).ok_or(())).transpose().ok()? } else { None };
+  fn parse_quoted(opt: Option<&str>, allowed: bool) -> Option<Option<&str>> {
+    if !allowed {
+      return Some(None);
+    }
+    let Some(raw) = opt else { return Some(None) };
+    let v = raw.trim();
+    is_valid_quoted_link_param(v).then_some(Some(v))
+  }
+  let out_srcset = parse_quoted(opts.imagesrcset, is_image_preload)?;
+  let out_sizes = parse_quoted(opts.imagesizes, is_image_preload)?;
+  let out_media = parse_quoted(opts.media, !is_origin)?;
+  let extra_cap = out_fp.map_or(0, |v| v.len() + 16) + out_srcset.map_or(0, |v| v.len() + 16) + out_sizes.map_or(0, |v| v.len() + 15) + out_media.map_or(0, |v| v.len() + 10);
+  let mut out = String::with_capacity(href.len() + 32 + extra_cap);
   out.extend(["<", href, ">; rel=", out_rel]);
-  if let Some(a) = fixed_as.or(parsed_as) {
+  if let Some(a) = eff_as {
     out.extend(["; as=", a]);
   }
   if let Some(co) = out_co {
     out.extend(["; crossorigin", if co.is_empty() { "" } else { "=" }, co]);
   }
+  if let Some(fp) = out_fp {
+    out.extend(["; fetchpriority=", fp]);
+  }
+  if let Some(srcset) = out_srcset {
+    out.extend(["; imagesrcset=\"", srcset, "\""]);
+  }
+  if let Some(sizes) = out_sizes {
+    out.extend(["; imagesizes=\"", sizes, "\""]);
+  }
+  if let Some(media) = out_media {
+    out.extend(["; media=\"", media, "\""]);
+  }
   Some(out)
 }
-/// Validates that `hdr` is a canonical RFC 8288 `Link` header matching [`format_link_header`].
+/// Validates that `hdr` is a canonical RFC 8288 `Link` header matching [`format_link_header_with_options`].
 #[cfg(feature = "runtime")]
 pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
   let Some(rest) = hdr.strip_prefix('<') else { return false };
@@ -110,18 +157,19 @@ pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
     return false;
   }
   let Some(params) = rest[gt + 1..].strip_prefix("; rel=") else { return false };
-  let (is_origin, allow_co, tail) = if let Some(after) = params.strip_prefix("preload; as=") {
+  let (is_origin, allow_co, is_image_preload, mut tail) = if let Some(after) = params.strip_prefix("preload; as=") {
     let (as_val, tail) = after.split_once(';').map_or((after, ""), |(a, t)| (a, t));
     if PRELOAD_AS_TYPES.binary_search(&as_val).is_err() {
       return false;
     }
-    (false, true, if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") })
+    let next = if tail.is_empty() { "" } else { tail.strip_prefix(' ').unwrap_or("\0") };
+    (false, true, as_val == "image", next)
   } else if let Some(after) = params.strip_prefix("modulepreload") {
-    (false, true, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
+    (false, true, false, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
   } else if let Some(after) = params.strip_prefix("preconnect") {
-    (true, true, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
+    (true, true, false, if after.is_empty() { "" } else { after.strip_prefix("; ").unwrap_or("\0") })
   } else if let Some(after) = params.strip_prefix("dns-prefetch") {
-    (true, false, after)
+    (true, false, false, after)
   } else {
     return false;
   };
@@ -132,7 +180,47 @@ pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
   if !allow_co {
     return tail.is_empty();
   }
-  matches!(tail, "" | "crossorigin" | "crossorigin=anonymous" | "crossorigin=use-credentials")
+  let mut stage = 0u8;
+  while !tail.is_empty() {
+    let (part, rest) = match tail.split_once("; ") {
+      Some((p, r)) => (p, r),
+      None => (tail, ""),
+    };
+    if stage < 1 && matches!(part, "crossorigin" | "crossorigin=anonymous" | "crossorigin=use-credentials") {
+      stage = 1;
+    } else if !is_origin
+      && stage < 2
+      && let Some(fp) = part.strip_prefix("fetchpriority=")
+      && FETCH_PRIORITIES.binary_search(&fp).is_ok()
+    {
+      stage = 2;
+    } else if is_image_preload
+      && stage < 3
+      && let Some(v) = part.strip_prefix("imagesrcset=\"").and_then(|s| s.strip_suffix('"'))
+      && v == v.trim()
+      && is_valid_quoted_link_param(v)
+    {
+      stage = 3;
+    } else if is_image_preload
+      && stage < 4
+      && let Some(v) = part.strip_prefix("imagesizes=\"").and_then(|s| s.strip_suffix('"'))
+      && v == v.trim()
+      && is_valid_quoted_link_param(v)
+    {
+      stage = 4;
+    } else if !is_origin
+      && stage < 5
+      && let Some(v) = part.strip_prefix("media=\"").and_then(|s| s.strip_suffix('"'))
+      && v == v.trim()
+      && is_valid_quoted_link_param(v)
+    {
+      stage = 5;
+    } else {
+      return false;
+    }
+    tail = rest;
+  }
+  true
 }
 /// Returns `true` if `user_agent` identifies an HTML-limited search crawler or social/link-preview bot
 /// that should receive in-order SSR HTML rather than JS-driven out-of-order streaming chunks.
