@@ -1,9 +1,9 @@
 use crate::common;
 #[cfg(any(feature = "builder", feature = "template"))]
 use crate::common::base_worker_config;
-use crate::common::{TestProject, cfg_val, keygen, ps, rd, wr};
+use crate::common::{TestProject, assert_err_contains, cfg_val, keygen, ps, rd, wr};
 #[cfg(feature = "builder")]
-use crate::common::{assert_err_contains, boot_runtime_with_env as boot_rt, build_static_plugin_wasm, dev_opts, no_env_opts, spawn_dev_ready, subscribe_service_notify, wait_notified};
+use crate::common::{boot_runtime_with_env as boot_rt, build_static_plugin_wasm, dev_opts, no_env_opts, spawn_dev_ready, subscribe_service_notify, wait_notified};
 #[cfg(all(feature = "json", feature = "server", feature = "http", feature = "template"))]
 use cordis_cli::export_config_json_schema;
 #[cfg(any(feature = "builder", feature = "template"))]
@@ -2379,5 +2379,54 @@ async fn runtime_boot_wires_otlp_exporter_from_worker_config() {
   wcfg.otlp_headers = vec![("x-test".into(), "1".into())];
   let rt = boot_rt(&wcfg, &BTreeMap::new()).await;
   assert!(rt.otlp_exporter().is_some(), "NativeRuntime::boot must start OtlpExporterHandle when otlp_endpoint is configured");
+  rt.shutdown().await;
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn in_memory_sql_backend_error_safety_atomic_commit_and_insert_parsing() {
+  use cordis_package_wasm::SqlValue;
+  let dir = TestProject::new("in-memory-sql-hardening");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let wcfg = base_worker_config(cfg_path);
+  let rt = boot_rt(&wcfg, &BTreeMap::new()).await;
+  let sql_store = rt.wasm_loader().sql_store().expect("SqlStore wired").clone();
+  let conn = sql_store.open("hardening").await.unwrap();
+
+  sql_store.execute(&conn, "CREATE TABLE items (id INTEGER, title TEXT, note TEXT)", &[]).await.unwrap();
+
+  // 1. Explicit column list (reordered + omitted column defaults to NULL) and quote-aware VALUES with commas & escaped quotes.
+  sql_store.execute(&conn, "INSERT INTO items (title, id) VALUES ('hello, ''world''', 1)", &[]).await.unwrap();
+  sql_store.execute(&conn, "INSERT INTO items (id, note, title) VALUES ($1, ?, 'pinned')", &[SqlValue::S64(2), SqlValue::Text("a, b".into())]).await.unwrap();
+
+  let rows = sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap().rows;
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0], vec![SqlValue::S64(1), SqlValue::Text("hello, 'world'".into()), SqlValue::Null]);
+  assert_eq!(rows[1], vec![SqlValue::S64(2), SqlValue::Text("pinned".into()), SqlValue::Text("a, b".into())]);
+
+  // 2. Reject unknown columns and value-count mismatches on INSERT.
+  let err_unknown_col = sql_store.execute(&conn, "INSERT INTO items (id, bogus) VALUES (3, 'x')", &[]).await.unwrap_err();
+  assert!(err_unknown_col.to_string().contains("bogus"), "expected unknown column error: {err_unknown_col}");
+  let err_count = sql_store.execute(&conn, "INSERT INTO items (id, title) VALUES (3)", &[]).await.unwrap_err();
+  assert!(err_count.to_string().contains("match") || err_count.to_string().contains("column") || err_count.to_string().contains("value"), "expected count mismatch error: {err_count}");
+
+  // 3. Failed DELETE with unknown WHERE column must NOT wipe live rows.
+  let err_del = sql_store.execute(&conn, "DELETE FROM items WHERE nonexistent = 1", &[]).await.unwrap_err();
+  assert!(err_del.to_string().contains("nonexistent"), "expected unknown column error: {err_del}");
+  assert_eq!(sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap().rows.len(), 2, "failed DELETE must leave live table rows intact");
+
+  // 4. Atomic commit: if a second staged op fails at commit time (e.g. concurrent DROP TABLE), first op must NOT partially apply.
+  sql_store.execute(&conn, "CREATE TABLE other (k INTEGER)", &[]).await.unwrap();
+  let tx = sql_store.begin(&conn).await.unwrap();
+  sql_store.tx_execute(&tx, "INSERT INTO items (id, title) VALUES (99, 'atomic-test')", &[]).await.unwrap();
+  sql_store.tx_execute(&tx, "INSERT INTO other (k) VALUES (1)", &[]).await.unwrap();
+  // Change `other`'s schema outside the transaction so the second staged op fails during commit.
+  sql_store.execute(&conn, "CREATE TABLE other (different_col INTEGER)", &[]).await.unwrap();
+  let commit_err = sql_store.commit(&tx).await.unwrap_err();
+  assert!(commit_err.to_string().contains("unknown column `k`"), "expected unknown column error on commit: {commit_err}");
+  // `items` must still have only the original 2 rows (row 99 must NOT have been committed).
+  assert_eq!(sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap().rows.len(), 2, "failed commit must not partially mutate earlier tables");
+
+  sql_store.close_connection(&conn).await.unwrap();
   rt.shutdown().await;
 }

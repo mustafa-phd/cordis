@@ -296,7 +296,7 @@ pub fn run_trust_inspect(o: &TrustInspectOptions) -> Result<TrustInspectOutput, 
 }
 
 fn insert_key_with_optional_signer(
-  store: &mut TrustStore, pk: cordis_integrity::MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>, roles: KeyRoles, signer_name: Option<&str>, err_ctx: &str,
+  store: &mut TrustStore, pk: MlDsa65PublicKey, not_before: Option<u64>, expires_at: Option<u64>, roles: KeyRoles, signer_name: Option<&str>, err_ctx: &str,
 ) -> Result<Blake3Hash, String> {
   match signer_name {
     Some(name) => store.insert_with_window_roles_and_signer_name(pk, not_before, expires_at, roles, name),
@@ -363,6 +363,12 @@ struct TrustSignerOptions<'a> {
   out_path: Option<&'a str>,
 }
 
+impl<'a> TrustSignerOptions<'a> {
+  fn new(root_key_path: &'a Option<String>, key_env: &'a Option<String>, password_stdin: bool, expires_at: Option<u64>, out_path: &'a Option<String>) -> Self {
+    Self { root_key_path: root_key_path.as_deref(), key_env: key_env.as_deref(), password_stdin, expires_at, out_path: out_path.as_deref() }
+  }
+}
+
 struct TrustMutation<'a> {
   action: &'a str,
   err_label: &'a str,
@@ -399,6 +405,16 @@ fn commit_trust_store_mutation(store: &mut TrustStore, next_store: TrustStore, m
   finalize_signed_trust_update((m.action, m.err_label), m.store_path, store, m.target_key_id, m.signer.out_path, m.signer.expires_at, |v, exp| TrustStoreUpdate::sign(&root_sk, v, exp, next_store))
 }
 
+fn mutate_delegations(
+  store_path_raw: &str, action: &str, err_label: &str, signer: TrustSignerOptions<'_>, mutate: impl FnOnce(&mut TrustStore) -> Result<(), String>,
+) -> Result<TrustUpdateOutput, String> {
+  let store_path = PathBuf::from(store_path_raw);
+  let mut store = load_store_file(&store_path)?;
+  let mut next_store = store.clone();
+  mutate(&mut next_store)?;
+  commit_trust_store_mutation(&mut store, next_store, TrustMutation { action, err_label, store_path, target_key_id: None, signer, require_signer: false })
+}
+
 pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
   let store_path = PathBuf::from(&o.store_path);
   let mut store = load_store_file(&store_path)?;
@@ -414,21 +430,13 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
       err_label: "trust store update",
       store_path,
       target_key_id: Some(key_id),
-      signer: TrustSignerOptions {
-        root_key_path: o.root_key_path.as_deref(),
-        key_env: o.key_env.as_deref(),
-        password_stdin: o.password_stdin,
-        expires_at: o.expires_at,
-        out_path: o.out_path.as_deref(),
-      },
+      signer: TrustSignerOptions::new(&o.root_key_path, &o.key_env, o.password_stdin, o.expires_at, &o.out_path),
       require_signer: false,
     },
   )
 }
 
 pub fn run_trust_delegate_add(o: &TrustDelegateAddOptions) -> Result<TrustUpdateOutput, String> {
-  let store_path = PathBuf::from(&o.store_path);
-  let mut store = load_store_file(&store_path)?;
   let roles = o.role.as_deref().map_or(Ok(KeyRoles::WASM_PLUGIN), parse_key_roles)?;
   let mut key_ids = Vec::with_capacity(o.key_ids.len());
   for raw in &o.key_ids {
@@ -449,74 +457,30 @@ pub fn run_trust_delegate_add(o: &TrustDelegateAddOptions) -> Result<TrustUpdate
     PathDelegation::new_hash_prefixes(o.name.clone(), roles, key_ids, o.path_hash_prefixes.clone(), o.terminating)
   }
   .map_err(|e| format!("invalid path delegation: {e}"))?;
-  let mut next_store = store.clone();
-  next_store.add_delegation(delegation).map_err(|e| format!("add path delegation: {e}"))?;
-  commit_trust_store_mutation(
-    &mut store,
-    next_store,
-    TrustMutation {
-      action: "delegate-add",
-      err_label: "trust store delegation update",
-      store_path,
-      target_key_id: None,
-      signer: TrustSignerOptions {
-        root_key_path: o.root_key_path.as_deref(),
-        key_env: o.key_env.as_deref(),
-        password_stdin: o.password_stdin,
-        expires_at: o.expires_at,
-        out_path: o.out_path.as_deref(),
-      },
-      require_signer: false,
-    },
-  )
+  mutate_delegations(&o.store_path, "delegate-add", "trust store delegation update", TrustSignerOptions::new(&o.root_key_path, &o.key_env, o.password_stdin, o.expires_at, &o.out_path), |next_store| {
+    next_store.add_delegation(delegation).map_err(|e| format!("add path delegation: {e}"))
+  })
 }
 
 pub fn run_trust_delegate_remove(o: &TrustDelegateRemoveOptions) -> Result<TrustUpdateOutput, String> {
-  let store_path = PathBuf::from(&o.store_path);
-  let mut store = load_store_file(&store_path)?;
-  let mut next_store = store.clone();
-  ensure(next_store.remove_delegation(&o.name).is_some(), || format!("path delegation {:?} not found in trust store", o.name))?;
-  commit_trust_store_mutation(
-    &mut store,
-    next_store,
-    TrustMutation {
-      action: "delegate-remove",
-      err_label: "trust store delegation removal",
-      store_path,
-      target_key_id: None,
-      signer: TrustSignerOptions {
-        root_key_path: o.root_key_path.as_deref(),
-        key_env: o.key_env.as_deref(),
-        password_stdin: o.password_stdin,
-        expires_at: o.expires_at,
-        out_path: o.out_path.as_deref(),
-      },
-      require_signer: false,
-    },
+  mutate_delegations(
+    &o.store_path,
+    "delegate-remove",
+    "trust store delegation removal",
+    TrustSignerOptions::new(&o.root_key_path, &o.key_env, o.password_stdin, o.expires_at, &o.out_path),
+    |next_store| ensure(next_store.remove_delegation(&o.name).is_some(), || format!("path delegation {:?} not found in trust store", o.name)),
   )
 }
 
 pub fn run_trust_delegate_clear(o: &TrustDelegateClearOptions) -> Result<TrustUpdateOutput, String> {
-  let store_path = PathBuf::from(&o.store_path);
-  let mut store = load_store_file(&store_path)?;
-  let mut next_store = store.clone();
-  next_store.clear_delegations();
-  commit_trust_store_mutation(
-    &mut store,
-    next_store,
-    TrustMutation {
-      action: "delegate-clear",
-      err_label: "trust store delegation clear",
-      store_path,
-      target_key_id: None,
-      signer: TrustSignerOptions {
-        root_key_path: o.root_key_path.as_deref(),
-        key_env: o.key_env.as_deref(),
-        password_stdin: o.password_stdin,
-        expires_at: o.expires_at,
-        out_path: o.out_path.as_deref(),
-      },
-      require_signer: false,
+  mutate_delegations(
+    &o.store_path,
+    "delegate-clear",
+    "trust store delegation clear",
+    TrustSignerOptions::new(&o.root_key_path, &o.key_env, o.password_stdin, o.expires_at, &o.out_path),
+    |next_store| {
+      next_store.clear_delegations();
+      Ok(())
     },
   )
 }
@@ -535,13 +499,7 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
       err_label: "trust store revocation",
       store_path,
       target_key_id: Some(target_id),
-      signer: TrustSignerOptions {
-        root_key_path: o.root_key_path.as_deref(),
-        key_env: o.key_env.as_deref(),
-        password_stdin: o.password_stdin,
-        expires_at: o.expires_at,
-        out_path: o.out_path.as_deref(),
-      },
+      signer: TrustSignerOptions::new(&o.root_key_path, &o.key_env, o.password_stdin, o.expires_at, &o.out_path),
       require_signer: true,
     },
   )

@@ -6,8 +6,8 @@ use crate::cli::{OciAction, OciPullOptions, OciPushOptions};
 use crate::commands::CommandOutput;
 use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy};
 use crate::signing::write_file_atomic;
-use crate::wasm_host::{ManifestCheckMode, verify_wasm_bundle_envelope};
-use crate::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES};
+use crate::wasm_host::{ManifestCheckMode, load_wasm_manifest_file, verify_wasm_bundle_envelope};
+use crate::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, encode_postcard};
 use base64::Engine as _;
 use cordis_core::Context;
 use cordis_fs::{create_dir_all_nofollow, non_empty_parent, read_bounded_bytes, resolve_relative_path};
@@ -31,6 +31,16 @@ fn oci_manifest_sidecar_path(wasm_path: &Path) -> PathBuf {
 
 const MAX_OCI_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
+const MAX_OCI_REDIRECT_HOPS: usize = 10;
+
+fn is_loopback_url(url: &Url) -> bool {
+  match url.host() {
+    Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost") || h.to_ascii_lowercase().ends_with(".localhost"),
+    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    None => false,
+  }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OciDescriptor {
@@ -151,6 +161,7 @@ struct OciClient {
   ctx: Context,
   http: Http,
   base_url: Url,
+  host_is_loopback: bool,
   creds: Option<RegistryCredentials>,
   static_token: Option<String>,
   cached_bearer: RwLock<Option<CachedBearer>>,
@@ -162,16 +173,15 @@ impl OciClient {
   fn new(registry: &str, insecure_http: bool, ca_cert: Option<&Path>, creds: Option<RegistryCredentials>, static_token: Option<String>) -> Result<Self, String> {
     let scheme = if insecure_http { "http" } else { "https" };
     let base_url = Url::parse(&format!("{scheme}://{registry}/")).map_err(|e| format!("invalid registry URL `{registry}`: {e}"))?;
-    let host_is_loopback = base_url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]" || h == "::1");
-    let mut cfg =
-      HttpConfig::new().https_only(!insecure_http).block_private_ips(true).allow_loopback(host_is_loopback).redirect(RedirectMode::Follow).max_redirects(10).max_body_bytes(MAX_WASM_FILE_BYTES);
+    let host_is_loopback = is_loopback_url(&base_url);
+    let mut cfg = HttpConfig::new().https_only(!insecure_http).block_private_ips(true).allow_loopback(false).redirect(RedirectMode::Manual).max_body_bytes(MAX_WASM_FILE_BYTES);
     if let Some(ca_path) = ca_cert {
       let pem = read_bounded_bytes(ca_path, MAX_CA_CERT_BYTES).map_err(|e| format!("failed to read CA cert `{}`: {e}", ca_path.display()))?;
       cfg = cfg.tls(HttpTlsConfig::new().with_custom_ca_pem(pem));
     }
     let ctx = Context::new();
     let http = Http::register(&ctx, cfg).map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
-    Ok(Self { ctx, http, base_url, creds, static_token, cached_bearer: RwLock::new(None), refresh_lock: Mutex::new(()), basic_authorized: AtomicBool::new(false) })
+    Ok(Self { ctx, http, base_url, host_is_loopback, creds, static_token, cached_bearer: RwLock::new(None), refresh_lock: Mutex::new(()), basic_authorized: AtomicBool::new(false) })
   }
 
   async fn dispose(self) {
@@ -196,6 +206,9 @@ impl OciClient {
     if !matches!(token_url.scheme(), "http" | "https") {
       return Err(format!("unsupported Bearer realm scheme `{}` in `{token_url}`", token_url.scheme()));
     }
+    if is_loopback_url(token_url) && !self.is_same_origin(token_url) {
+      return Err(format!("refusing non-same-origin loopback Bearer realm `{token_url}` for registry `{}`", self.base_url));
+    }
     Ok(())
   }
 
@@ -216,6 +229,9 @@ impl OciClient {
     }
     if !matches!(url.scheme(), "http" | "https") {
       return Err(format!("unsupported OCI upload Location scheme `{}` in `{url}`", url.scheme()));
+    }
+    if is_loopback_url(url) && !self.is_same_origin(url) {
+      return Err(format!("refusing non-same-origin loopback OCI upload Location `{url}` for registry `{}`", self.base_url));
     }
     Ok(())
   }
@@ -241,17 +257,52 @@ impl OciClient {
   }
 
   async fn send_once(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<RequestBody>, max_bytes: usize, auth: Option<&str>) -> Result<HttpResponse, String> {
-    let mut req = self.http.request_builder(method, url).max_body_bytes(max_bytes);
-    for &(k, v) in headers {
-      req = req.header(k, v);
+    let mut hop_url = Url::parse(url).map_err(|e| format!("invalid OCI URL `{url}`: {e}"))?;
+    let mut cur_method = method;
+    let mut cur_body = body;
+    let mut cur_auth = auth;
+    for hop in 0..=MAX_OCI_REDIRECT_HOPS {
+      let mut req = self.http.request_builder(cur_method, hop_url.as_str()).max_body_bytes(max_bytes);
+      if self.host_is_loopback && self.is_same_origin(&hop_url) {
+        req = req.allow_loopback(true);
+      }
+      for &(k, v) in headers {
+        req = req.header(k, v);
+      }
+      if let Some(a) = cur_auth {
+        req = req.header("authorization", a);
+      }
+      if let Some(ref b) = cur_body {
+        req = req.body(b.clone());
+      }
+      let resp = req.send().await.map_err(|e| format!("OCI {cur_method} `{hop_url}` failed: {e}"))?;
+      if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+        return Ok(resp);
+      }
+      if hop == MAX_OCI_REDIRECT_HOPS {
+        return Err(format!("OCI {cur_method} `{url}` exceeded maximum redirect limit ({MAX_OCI_REDIRECT_HOPS})"));
+      }
+      let loc = resp.headers.get("location").ok_or_else(|| format!("OCI redirect (HTTP {}) from `{hop_url}` missing `Location` header", resp.status))?;
+      let next_url = hop_url.join(loc).map_err(|e| format!("invalid OCI redirect Location `{loc}` from `{hop_url}`: {e}"))?;
+      if !matches!(next_url.scheme(), "http" | "https") {
+        return Err(format!("unsupported OCI redirect scheme `{}` in `{next_url}`", next_url.scheme()));
+      }
+      if (hop_url.scheme() == "https" || self.base_url.scheme() == "https") && next_url.scheme() != "https" {
+        return Err(format!("refusing HTTPS to HTTP redirect downgrade from `{hop_url}` to `{next_url}`"));
+      }
+      if is_loopback_url(&next_url) && !self.is_same_origin(&next_url) {
+        return Err(format!("refusing non-same-origin loopback redirect from `{hop_url}` to `{next_url}`"));
+      }
+      if next_url.origin() != hop_url.origin() {
+        cur_auth = None;
+      }
+      if resp.status == 303 || (matches!(resp.status, 301 | 302) && !matches!(cur_method, "GET" | "HEAD")) {
+        cur_method = "GET";
+        cur_body = None;
+      }
+      hop_url = next_url;
     }
-    if let Some(a) = auth {
-      req = req.header("authorization", a);
-    }
-    if let Some(b) = body {
-      req = req.body(b);
-    }
-    req.send().await.map_err(|e| format!("OCI {method} `{url}` failed: {e}"))
+    Err(format!("OCI {method} `{url}` exceeded maximum redirect limit ({MAX_OCI_REDIRECT_HOPS})"))
   }
 
   async fn send_authed(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<RequestBody>, max_bytes: usize) -> Result<HttpResponse, String> {
@@ -569,18 +620,27 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
 
       let mut layers = vec![PreparedLayer { media_type: OCI_WASM_LAYER_MEDIA_TYPE, digest: wasm_digest.clone(), body: RequestBody::from(wasm_bytes), len: wasm_len }];
       let mut sidecars = Vec::new();
-      let sidecar_specs: [(&str, Option<PathBuf>, &'static str, usize); 3] = [
-        ("signature", sig_path, OCI_SIG_LAYER_MEDIA_TYPE, MAX_SIGNATURE_FILE_BYTES),
-        ("manifest", manifest_path, OCI_MANIFEST_LAYER_MEDIA_TYPE, MAX_MANIFEST_FILE_BYTES),
-        ("provenance", prov_path, OCI_PROVENANCE_LAYER_MEDIA_TYPE, MAX_DSSE_ENVELOPE_BYTES),
-      ];
-      for (label, path, media_type, max_bytes) in sidecar_specs {
-        if let Some(p) = path {
-          let b = read_bounded_bytes(&p, max_bytes).map_err(|e| format!("failed to read {label} `{}`: {e}", p.display()))?;
-          let len = b.len();
-          layers.push(PreparedLayer { media_type, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-          sidecars.push(label.to_owned());
+      if let Some(p) = sig_path {
+        let b = read_bounded_bytes(&p, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("failed to read signature `{}`: {e}", p.display()))?;
+        let len = b.len();
+        layers.push(PreparedLayer { media_type: OCI_SIG_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
+        sidecars.push("signature".to_owned());
+      }
+      if let Some(p) = manifest_path {
+        let manifest = load_wasm_manifest_file(&p)?;
+        let b = encode_postcard(&manifest).map_err(|e| format!("failed to encode manifest `{}` as postcard: {e}", p.display()))?;
+        if b.len() > MAX_MANIFEST_FILE_BYTES {
+          return Err(format!("encoded manifest `{}` exceeds limit of {MAX_MANIFEST_FILE_BYTES} bytes", p.display()));
         }
+        let len = b.len();
+        layers.push(PreparedLayer { media_type: OCI_MANIFEST_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
+        sidecars.push("manifest".to_owned());
+      }
+      if let Some(p) = prov_path {
+        let b = read_bounded_bytes(&p, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("failed to read provenance `{}`: {e}", p.display()))?;
+        let len = b.len();
+        layers.push(PreparedLayer { media_type: OCI_PROVENANCE_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
+        sidecars.push("provenance".to_owned());
       }
       Ok(PreparedPush { wasm_digest, wasm_len, layers, sidecars })
     },
@@ -676,7 +736,6 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
     }
     let _config = pulled.config.ok_or_else(|| "invalid OCI manifest JSON: missing `config` descriptor".to_owned())?;
     let layers = pulled.layers.ok_or_else(|| "invalid OCI manifest JSON: missing `layers` array".to_owned())?;
-    let wasm_layer = layers.iter().find(|l| l.media_type == OCI_WASM_LAYER_MEDIA_TYPE).ok_or_else(|| format!("OCI manifest `{manifest_digest}` contains no `{OCI_WASM_LAYER_MEDIA_TYPE}` layer"))?;
 
     #[derive(Clone, Copy)]
     enum LayerKind {
@@ -685,14 +744,31 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       Manifest,
       Provenance,
     }
+    let mut wasm_layer: Option<&OciDescriptor> = None;
+    let mut sig_layer: Option<&OciDescriptor> = None;
+    let mut manifest_layer: Option<&OciDescriptor> = None;
+    let mut prov_layer: Option<&OciDescriptor> = None;
+    for layer in &layers {
+      let slot = match layer.media_type.as_str() {
+        OCI_WASM_LAYER_MEDIA_TYPE => Some(&mut wasm_layer),
+        OCI_SIG_LAYER_MEDIA_TYPE => Some(&mut sig_layer),
+        OCI_MANIFEST_LAYER_MEDIA_TYPE => Some(&mut manifest_layer),
+        OCI_PROVENANCE_LAYER_MEDIA_TYPE => Some(&mut prov_layer),
+        _ => None,
+      };
+      if let Some(slot) = slot {
+        if slot.is_some() {
+          return Err(format!("OCI manifest `{manifest_digest}` contains duplicate `{}` layer", layer.media_type));
+        }
+        *slot = Some(layer);
+      }
+    }
+    let wasm_layer = wasm_layer.ok_or_else(|| format!("OCI manifest `{manifest_digest}` contains no `{OCI_WASM_LAYER_MEDIA_TYPE}` layer"))?;
     let mut fetch_plan: Vec<(LayerKind, &str, u64, usize)> = vec![(LayerKind::Wasm, wasm_layer.digest.as_str(), wasm_layer.size, MAX_WASM_FILE_BYTES)];
-    const SIDECAR_LAYERS: [(LayerKind, &str, usize); 3] = [
-      (LayerKind::Sig, OCI_SIG_LAYER_MEDIA_TYPE, MAX_SIGNATURE_FILE_BYTES),
-      (LayerKind::Manifest, OCI_MANIFEST_LAYER_MEDIA_TYPE, MAX_MANIFEST_FILE_BYTES),
-      (LayerKind::Provenance, OCI_PROVENANCE_LAYER_MEDIA_TYPE, MAX_DSSE_ENVELOPE_BYTES),
-    ];
-    for (kind, media_type, max_bytes) in SIDECAR_LAYERS {
-      if let Some(layer) = layers.iter().find(|l| l.media_type == media_type) {
+    for (kind, layer, max_bytes) in
+      [(LayerKind::Sig, sig_layer, MAX_SIGNATURE_FILE_BYTES), (LayerKind::Manifest, manifest_layer, MAX_MANIFEST_FILE_BYTES), (LayerKind::Provenance, prov_layer, MAX_DSSE_ENVELOPE_BYTES)]
+    {
+      if let Some(layer) = layer {
         fetch_plan.push((kind, layer.digest.as_str(), layer.size, max_bytes));
       }
     }
@@ -726,7 +802,12 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       let envelope = decode_bundle_envelope(sig_bytes.as_deref(), decoded_manifest.as_ref())
         .map_err(|e| format!("failed to decode ML-DSA-65 signature from OCI artifact: {e}"))?
         .ok_or_else(|| format!("OCI artifact `{}` is unsigned (missing ML-DSA-65 signature layer)", opts.reference))?;
-      let expected_name = reference.repository.rsplit('/').next().map(|leaf| leaf.strip_suffix(".wasm").unwrap_or(leaf)).filter(|s| !s.is_empty());
+      let expected_name = opts
+        .plugin_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| reference.repository.rsplit('/').next().map(|leaf| leaf.strip_suffix(".wasm").unwrap_or(leaf)).filter(|s| !s.is_empty()));
       verify_wasm_bundle_envelope(store, &out_path, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name, ManifestCheckMode::WithFallback)
         .map_err(|e| format!("ML-DSA-65 signature verification failed for OCI artifact `{}`: {e}", opts.reference))?;
       if let Some(ref pb) = prov_bytes {

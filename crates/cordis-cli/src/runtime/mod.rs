@@ -113,6 +113,7 @@ pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
 pub const WASM_MESSAGING_BROKER_SERVICE: &str = "std:wasm-messaging-broker";
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
+#[derive(Clone, Copy)]
 pub(crate) struct OtlpCliOverrides<'a> {
   pub endpoint: Option<&'a str>,
   pub traces_endpoint: Option<&'a str>,

@@ -2761,14 +2761,16 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_plugins_sharing_external_w
 
   let opts = BuildOptions { path: ps(&cfg_path), watch: true, env: no_env_opts(), ..Default::default() };
   let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let handle = tokio::spawn(async move {
-    run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
+    run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ready: Some(ready_tx), ..Default::default() }, async move {
       let _ = shut_rx.await;
     })
     .await
   });
   let count = |p: &Path| std::fs::read(p).map(|b| b.len()).unwrap_or(0);
   assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || count(&count_a) >= 1 && count(&count_b) >= 1).await, "initial build should run for both plugins");
+  tokio::time::timeout(Duration::from_secs(6), ready_rx).await.expect("watch loop should become ready before timeout").expect("watch ready channel closed prematurely");
   // Editing a non-.wit file in the shared external wit_dir followed by a .wit edit must only rebuild once per plugin.
   wr(&non_wit_file, "notes v2\n");
   wr(&wit_file, format!("{CANONICAL_CORDIS_PLUGIN_WIT}\n// v2\n"));

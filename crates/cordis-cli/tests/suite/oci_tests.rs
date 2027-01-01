@@ -323,7 +323,7 @@ async fn oci_push_and_pull_with_sidecars_cache_trust_and_cross_origin_redirect()
   assert!(bad_err.contains("ML-DSA-65 signature verification failed"), "unexpected verify error: {bad_err}");
   assert!(!pulled_bad.exists());
 
-  // 5. Cross-origin blob redirect must strip the Authorization header.
+  // 5. Non-same-origin loopback blob redirect must be blocked (SSRF protection).
   let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let cdn_addr = cdn_listener.local_addr().unwrap();
   let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
@@ -349,13 +349,12 @@ async fn oci_push_and_pull_with_sidecars_cache_trust_and_cross_origin_redirect()
   });
   state.lock().unwrap().redirect_blob_to = Some(format!("http://127.0.0.1:{}", cdn_addr.port()));
   let pulled_cdn = dir.join("out_cdn/plug.wasm");
-  let pull_cdn =
+  let cdn_err =
     run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&pulled_cdn)), cache_dir: Some(ps(dir.join("empty-cache"))), insecure_http: true, allow_unsigned_wasm: true, ..Default::default() })
       .await
-      .unwrap();
-  assert_eq!(pull_cdn.wasm_bytes, VALID_COMPONENT_WASM_A.len());
-  let observed = seen_auth.lock().unwrap();
-  assert!(!observed.is_empty() && observed.iter().all(Option::is_none), "cross-origin redirect must strip Authorization header: {observed:?}");
+      .unwrap_err();
+  assert!(cdn_err.to_ascii_lowercase().contains("loopback"), "non-same-origin loopback redirect must be blocked: {cdn_err}");
+  assert!(seen_auth.lock().unwrap().is_empty(), "blocked loopback redirect target must never be contacted");
 
   cdn_handle.abort();
   reg_handle.abort();
@@ -429,7 +428,7 @@ async fn oci_security_ssrf_cross_origin_auth_and_deferred_basic() {
   let dir = TestProject::new("oci-security");
   let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
 
-  // 1. Cross-origin WWW-Authenticate Bearer realm must NOT receive Basic credentials.
+  // 1. Non-same-origin loopback Bearer realm and upload Location must be rejected (SSRF protection).
   let realm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let realm_port = realm_listener.local_addr().unwrap().port();
   let realm_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
@@ -446,54 +445,41 @@ async fn oci_security_ssrf_cross_origin_auth_and_deferred_basic() {
     }
   });
 
-  // 2. Cross-origin upload Location (both monolithic PUT and chunked PATCH + relative Location + PUT) must strip Authorization.
   let upload_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let upload_port = upload_listener.local_addr().unwrap().port();
   let upload_auth_seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
   let upload_auth_c = Arc::clone(&upload_auth_seen);
-  let upload_chunked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-  let upload_chunked_c = Arc::clone(&upload_chunked);
   let upload_handle = tokio::spawn(async move {
     loop {
       let Ok((mut s, _)) = upload_listener.accept().await else { break };
       let seen = Arc::clone(&upload_auth_c);
-      let chunked = Arc::clone(&upload_chunked_c);
       tokio::spawn(async move {
-        let Some((method, target, hdrs, _b)) = read_http_request(&mut s).await else { return };
-        seen.lock().unwrap().push((method.clone(), hdrs.get("authorization").cloned()));
-        if chunked.load(std::sync::atomic::Ordering::Relaxed) && method == "PUT" && target.starts_with("/upload/u1?") {
-          write_http_response(&mut s, "405 Method Not Allowed", &[], b"").await;
-        } else if method == "PATCH" {
-          write_http_response(&mut s, "202 Accepted", &[("Location", "/upload/u1-final".into())], b"").await;
-        } else {
-          write_http_response(&mut s, "201 Created", &[], b"").await;
-        }
+        let Some((method, _target, hdrs, _b)) = read_http_request(&mut s).await else { return };
+        seen.lock().unwrap().push((method, hdrs.get("authorization").cloned()));
+        write_http_response(&mut s, "201 Created", &[], b"").await;
       });
     }
   });
 
-  // Main registry delegating Bearer realm to realm_port and blob upload Location to upload_port.
+  let reg_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+  let reg_mode_c = Arc::clone(&reg_mode);
   let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let reg_port = reg_listener.local_addr().unwrap().port();
   let reg_host = format!("127.0.0.1:{reg_port}");
   let reg_handle = tokio::spawn(async move {
     loop {
       let Ok((mut s, _)) = reg_listener.accept().await else { break };
+      let mode = reg_mode_c.load(std::sync::atomic::Ordering::Relaxed);
       tokio::spawn(async move {
-        let Some((method, target, hdrs, body)) = read_http_request(&mut s).await else { return };
+        let Some((method, target, _hdrs, _body)) = read_http_request(&mut s).await else { return };
         let path = target.split('?').next().unwrap_or(&target);
-        if hdrs.get("authorization").map(String::as_str) != Some("Bearer cross-tok") {
+        if mode == 0 {
           let chal = format!("Bearer realm=\"http://127.0.0.1:{realm_port}/token\",service=\"test\"");
           write_http_response(&mut s, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
-          return;
-        }
-        if method == "HEAD" && path.starts_with("/v2/org/plug/blobs/") {
+        } else if method == "HEAD" && path.starts_with("/v2/org/plug/blobs/") {
           write_http_response(&mut s, "404 Not Found", &[], b"").await;
         } else if method == "POST" && path == "/v2/org/plug/blobs/uploads/" {
           write_http_response(&mut s, "202 Accepted", &[("Location", format!("http://127.0.0.1:{upload_port}/upload/u1"))], b"").await;
-        } else if method == "PUT" && path.starts_with("/v2/org/plug/manifests/") {
-          let dig = sha256_digest(&body);
-          write_http_response(&mut s, "201 Created", &[("Docker-Content-Digest", dig)], b"").await;
         } else {
           write_http_response(&mut s, "404 Not Found", &[], b"").await;
         }
@@ -501,19 +487,14 @@ async fn oci_security_ssrf_cross_origin_auth_and_deferred_basic() {
     }
   });
 
-  // Push once (monolithic PUT to cross-origin upload server) and once with chunked PATCH+PUT fallback.
-  let reference = format!("{reg_host}/org/plug:v1");
-  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
-  upload_chunked.store(true, std::sync::atomic::Ordering::Relaxed);
-  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:v2"), insecure_http: true, ..Default::default() }).await.unwrap();
+  let realm_err = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:v1"), insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(realm_err.to_ascii_lowercase().contains("loopback"), "non-same-origin loopback Bearer realm must be rejected: {realm_err}");
+  assert!(realm_auth_seen.lock().unwrap().is_empty(), "blocked loopback Bearer realm must never be contacted");
 
-  {
-    let seen_realm = realm_auth_seen.lock().unwrap();
-    assert!(!seen_realm.is_empty() && seen_realm.iter().all(Option::is_none), "cross-origin Bearer realm must not receive Authorization: {seen_realm:?}");
-    let seen_upload = upload_auth_seen.lock().unwrap();
-    assert!(seen_upload.iter().any(|(m, _)| m == "PATCH"), "expected chunked PATCH upload: {seen_upload:?}");
-    assert!(seen_upload.iter().all(|(_, a)| a.is_none()), "cross-origin upload Location must strip Authorization: {seen_upload:?}");
-  }
+  reg_mode.store(1, std::sync::atomic::Ordering::Relaxed);
+  let upload_err = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:v2"), insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(upload_err.to_ascii_lowercase().contains("loopback"), "non-same-origin loopback upload Location must be rejected: {upload_err}");
+  assert!(upload_auth_seen.lock().unwrap().is_empty(), "blocked loopback upload server must never be contacted");
 
   realm_handle.abort();
   upload_handle.abort();
@@ -698,22 +679,22 @@ async fn oci_concurrent_single_flight_token_sidecar_discovery_and_auth_flag_vali
   let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
 
   let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
-  let stem_manifest = b"stem-manifest-bytes";
-  dir.write_file("plug.manifest.postcard", stem_manifest);
+  let stem_manifest = encode_postcard(&WasmPluginManifest::new("stem-plug")).unwrap();
+  dir.write_file("plug.manifest.postcard", &stem_manifest);
   dir.write_file("plug.wasm.sig", b"sig-bytes");
   dir.write_file("plug.wasm.intoto.json", b"prov-bytes");
 
   let push_stem = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:stem"), insecure_http: true, ..Default::default() }).await.unwrap();
   assert!(push_stem.sidecars.contains(&"manifest".to_owned()), "expected <stem>.manifest.postcard auto-discovery: {:?}", push_stem.sidecars);
   assert_eq!(state.lock().unwrap().token_hits, 1, "concurrent 4-layer push must coalesce /token into 1 single-flight request");
-  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(stem_manifest)));
+  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(&stem_manifest)));
 
   // Adding `<wasm>.postcard` must take precedence over `<stem>.manifest.postcard`.
-  let wasm_postcard = b"wasm-postcard-bytes";
-  dir.write_file("plug.wasm.postcard", wasm_postcard);
+  let wasm_postcard = encode_postcard(&WasmPluginManifest::new("wasm-plug")).unwrap();
+  dir.write_file("plug.wasm.postcard", &wasm_postcard);
   let push_prec = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:prec"), insecure_http: true, ..Default::default() }).await.unwrap();
   assert!(push_prec.sidecars.contains(&"manifest".to_owned()));
-  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(wasm_postcard)));
+  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(&wasm_postcard)));
 
   // Concurrent 4-layer pull must also coalesce `/token` into 1 request.
   state.lock().unwrap().token_hits = 0;
@@ -955,7 +936,7 @@ async fn oci_chunked_upload_empty_blob_omits_content_range() {
   let dir = TestProject::new("oci-empty-blob-chunked");
   let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
   // 0-byte sidecar triggers the body_len == 0 chunked PATCH fallback path.
-  let empty_manifest = dir.write_file("plug.wasm.manifest.bin", b"");
+  let empty_sig = dir.write_file("plug.wasm.sig", b"");
 
   let patch_records = Arc::new(Mutex::new(Vec::<(usize, Option<String>, Option<String>)>::new()));
   let uploads = Arc::new(Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new()));
@@ -1018,11 +999,10 @@ async fn oci_chunked_upload_empty_blob_omits_content_range() {
     }
   });
 
-  let out =
-    run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), manifest_path: Some(ps(&empty_manifest)), reference: format!("{host}/org/plug:empty-test"), insecure_http: true, ..Default::default() })
-      .await
-      .expect("OCI push with 0-byte blob must succeed via chunked PATCH+PUT fallback");
-  assert_eq!(out.sidecars, vec!["manifest"]);
+  let out = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), sig_path: Some(ps(&empty_sig)), reference: format!("{host}/org/plug:empty-test"), insecure_http: true, ..Default::default() })
+    .await
+    .expect("OCI push with 0-byte blob must succeed via chunked PATCH+PUT fallback");
+  assert_eq!(out.sidecars, vec!["signature"]);
 
   let recs = patch_records.lock().unwrap();
   let zero_rec = recs.iter().find(|(len, _, _)| *len == 0).expect("expected a 0-byte PATCH request");
@@ -1465,4 +1445,212 @@ async fn oci_concurrent_upload_enforces_pull_vs_pull_push_bearer_scopes() {
   }
 
   handle.abort();
+}
+
+#[tokio::test]
+async fn oci_pull_rejects_duplicate_layers_and_supports_plugin_name_override() {
+  use cordis_integrity::{KeyRoles, MlDsa65Keypair, PathDelegation, TrustStore};
+  let dir = TestProject::new("oci-dup-and-plugin-name");
+
+  // 1. CLI parsing for `--plugin-name` on `oci pull`.
+  let parsed = parse_args(&sv(&["oci", "pull", "--plugin-name", "custom-plug", "127.0.0.1:5000/org/plug:v1"]), WorkerConfig::default()).unwrap();
+  match parsed {
+    CliAction::Oci(OciAction::Pull(opts)) => assert_eq!(opts.plugin_name.as_deref(), Some("custom-plug")),
+    other => panic!("expected OciPull, got {other:?}"),
+  }
+
+  // 2. Duplicate layer rejection in a single pass.
+  let wasm_digest = sha256_digest(VALID_COMPONENT_WASM_A);
+  let dup_manifest = format!(
+    r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2}},"layers":[{{"mediaType":"{OCI_WASM_LAYER_MEDIA_TYPE}","digest":"{wasm_digest}","size":{len}}},{{"mediaType":"{OCI_WASM_LAYER_MEDIA_TYPE}","digest":"{wasm_digest}","size":{len}}}]}}"#,
+    len = VALID_COMPONENT_WASM_A.len()
+  );
+  let dup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let dup_host = format!("127.0.0.1:{}", dup_listener.local_addr().unwrap().port());
+  let dup_body = dup_manifest.into_bytes();
+  let dup_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = dup_listener.accept().await else { break };
+      let body = dup_body.clone();
+      tokio::spawn(async move {
+        let Some((_m, _t, _h, _b)) = read_http_request(&mut s).await else { return };
+        write_http_response(&mut s, "200 OK", &[("Content-Type", "application/vnd.oci.image.manifest.v1+json".into())], &body).await;
+      });
+    }
+  });
+  let dup_err = run_oci_pull(&OciPullOptions {
+    reference: format!("{dup_host}/org/plug:dup"),
+    out_path: Some(ps(dir.join("dup.wasm"))),
+    cache_dir: Some(ps(dir.join("dup-cache"))),
+    insecure_http: true,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(dup_err.contains("duplicate"), "expected duplicate layer rejection, got: {dup_err}");
+  dup_handle.abort();
+
+  // 3. `--plugin-name` override satisfies TUF path delegation when OCI repo tail differs.
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk_path = dir.write_file("k.sk", kp.secret_key().try_to_bytes().unwrap());
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk_path), plugin_name: Some("delegated-name".into()), ..Default::default() }).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  store
+    .add_delegation(PathDelegation {
+      name: "only-delegated".into(),
+      roles: KeyRoles::WASM_PLUGIN,
+      key_ids: vec![kp.public_key().key_id()],
+      path_patterns: vec!["delegated-name".into()],
+      path_hash_prefixes: vec![],
+      terminating: true,
+    })
+    .unwrap();
+  let store_path = dir.write_file("trust.store", store.to_postcard().unwrap());
+
+  let reference = format!("{reg_host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  // Without `--plugin-name`, repo tail "plug" does not match delegation for "delegated-name".
+  let err_no_override = run_oci_pull(&OciPullOptions {
+    reference: reference.clone(),
+    out_path: Some(ps(dir.join("no-override.wasm"))),
+    trust_keys: vec![ps(&store_path)],
+    cache_dir: Some(ps(dir.join("c1"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err_no_override.contains("delegat") || err_no_override.contains("trust") || err_no_override.contains("signature"), "unexpected err: {err_no_override}");
+
+  // With `--plugin-name delegated-name`, TUF delegation succeeds.
+  let ok_override = run_oci_pull(&OciPullOptions {
+    reference,
+    out_path: Some(ps(dir.join("with-override.wasm"))),
+    trust_keys: vec![ps(&store_path)],
+    plugin_name: Some("delegated-name".into()),
+    cache_dir: Some(ps(dir.join("c2"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .expect("pull with matching --plugin-name override must succeed");
+  assert!(ok_override.verified);
+  reg_handle.abort();
+}
+
+#[tokio::test]
+async fn oci_push_normalizes_yaml_and_json_manifests_and_enforces_redirect_limits() {
+  let dir = TestProject::new("oci-manifest-norm-and-redirects");
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+
+  // 1. YAML manifest normalized to canonical postcard on push.
+  let yaml_manifest = dir.write_file("plug.manifest.yml", "name: yaml-plug\nallowed_events:\n  - demo:evt\n");
+  let push_yaml =
+    run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), manifest_path: Some(ps(&yaml_manifest)), reference: format!("{reg_host}/org/plug:yaml"), insecure_http: true, ..Default::default() })
+      .await
+      .expect("YAML manifest must normalize to postcard on push");
+  assert!(push_yaml.sidecars.contains(&"manifest".to_owned()));
+
+  let pulled_yaml = dir.join("out-yaml/plug.wasm");
+  run_oci_pull(&OciPullOptions {
+    reference: format!("{reg_host}/org/plug:yaml"),
+    out_path: Some(ps(&pulled_yaml)),
+    cache_dir: Some(ps(dir.join("cache-yaml"))),
+    insecure_http: true,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap();
+  let decoded_yaml: WasmPluginManifest = cordis_package_wasm::decode_postcard(&std::fs::read(dir.join("out-yaml/plug.wasm.postcard")).unwrap()).unwrap();
+  assert_eq!(decoded_yaml.name, "yaml-plug");
+
+  // 2. JSON manifest normalized to canonical postcard on push.
+  let json_manifest = dir.write_file("plug.manifest.json", r#"{"name":"json-plug","allowed_events":["demo:evt"]}"#);
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), manifest_path: Some(ps(&json_manifest)), reference: format!("{reg_host}/org/plug:json"), insecure_http: true, ..Default::default() })
+    .await
+    .expect("JSON manifest must normalize to postcard on push");
+  let pulled_json = dir.join("out-json/plug.wasm");
+  run_oci_pull(&OciPullOptions {
+    reference: format!("{reg_host}/org/plug:json"),
+    out_path: Some(ps(&pulled_json)),
+    cache_dir: Some(ps(dir.join("cache-json"))),
+    insecure_http: true,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap();
+  let decoded_json: WasmPluginManifest = cordis_package_wasm::decode_postcard(&std::fs::read(dir.join("out-json/plug.wasm.postcard")).unwrap()).unwrap();
+  assert_eq!(decoded_json.name, "json-plug");
+  reg_handle.abort();
+
+  // 3. Same-origin loopback 307 redirect succeeds, while >10 redirects hit the bounded hop limit.
+  let wasm_digest = sha256_digest(VALID_COMPONENT_WASM_A);
+  let manifest_json = format!(
+    r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2}},"layers":[{{"mediaType":"{OCI_WASM_LAYER_MEDIA_TYPE}","digest":"{wasm_digest}","size":{}}}]}}"#,
+    VALID_COMPONENT_WASM_A.len()
+  );
+  let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let redir_host = format!("127.0.0.1:{}", redir_listener.local_addr().unwrap().port());
+  let manifest_bytes = manifest_json.into_bytes();
+  let redir_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = redir_listener.accept().await else { break };
+      let mb = manifest_bytes.clone();
+      tokio::spawn(async move {
+        let Some((_m, target, _h, _b)) = read_http_request(&mut s).await else { return };
+        if target.contains("/manifests/ok") {
+          write_http_response(&mut s, "200 OK", &[("Content-Type", "application/vnd.oci.image.manifest.v1+json".into())], &mb).await;
+        } else if target.contains("/manifests/loop") {
+          write_http_response(&mut s, "307 Temporary Redirect", &[("Location", "/v2/org/plug/manifests/loop".into())], b"").await;
+        } else if target.contains("/blobs/sha256:") {
+          write_http_response(&mut s, "307 Temporary Redirect", &[("Location", "/same-origin-blob".into())], b"").await;
+        } else if target == "/same-origin-blob" {
+          write_http_response(&mut s, "200 OK", &[], VALID_COMPONENT_WASM_A).await;
+        } else {
+          write_http_response(&mut s, "404 Not Found", &[], b"").await;
+        }
+      });
+    }
+  });
+
+  let ok_pull = run_oci_pull(&OciPullOptions {
+    reference: format!("{redir_host}/org/plug:ok"),
+    out_path: Some(ps(dir.join("redir-ok/plug.wasm"))),
+    cache_dir: Some(ps(dir.join("cache-redir-ok"))),
+    insecure_http: true,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  })
+  .await
+  .expect("same-origin loopback redirect must succeed");
+  assert_eq!(ok_pull.wasm_bytes, VALID_COMPONENT_WASM_A.len());
+
+  let loop_err = run_oci_pull(&OciPullOptions {
+    reference: format!("{redir_host}/org/plug:loop"),
+    out_path: Some(ps(dir.join("redir-loop/plug.wasm"))),
+    cache_dir: Some(ps(dir.join("cache-redir-loop"))),
+    insecure_http: true,
+    allow_unsigned_wasm: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(loop_err.contains("redirect") && loop_err.contains("10"), "expected >10 redirect limit error, got: {loop_err}");
+  redir_handle.abort();
 }

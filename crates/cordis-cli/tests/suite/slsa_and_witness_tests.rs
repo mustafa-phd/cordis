@@ -1,3 +1,4 @@
+#[cfg(feature = "builder")]
 use std::process::Command;
 
 use cordis_cli::{

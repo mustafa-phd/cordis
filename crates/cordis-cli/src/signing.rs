@@ -833,7 +833,7 @@ fn sign_and_write_ledger_checkpoint(
     tile_dir,
   })
 }
-fn cosign_with_witness_store<S: cordis_integrity::WitnessStateStore>(
+fn cosign_with_witness_store<S: WitnessStateStore>(
   wsk: MlDsa65SecretKey, w_name: String, log_cfg: WitnessLogConfig, store: S, ledger: &IntegrityLedger, base_cp: &LedgerCheckpoint, origin: &str,
 ) -> Result<cordis_integrity::WitnessCosignature, String> {
   let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;

@@ -154,12 +154,12 @@ pub(crate) fn hmr_unsigned_harness() -> (cordis_core::Context, cordis_package_wa
   let (ctx, loader) = (cordis_core::Context::new(), allow_unsigned_wasm_loader());
   (ctx.clone(), loader.clone(), cordis_cli::WasmHmr::with_defaults(ctx, loader))
 }
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "builder", feature = "hmr", not(target_arch = "wasm32")))]
 fn is_addr_in_use_msg(msg: &str) -> bool {
   let lower = msg.to_ascii_lowercase();
   lower.contains("address already in use") || lower.contains("addrinuse") || lower.contains("in use") || lower.contains("no port")
 }
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "builder", feature = "hmr", not(target_arch = "wasm32")))]
 pub(crate) async fn spawn_dev_with_port_retry(
   mut make_opts: impl FnMut(u16) -> cordis_cli::DevOptions, penv: Option<BTreeMap<String, String>>, quiet: bool, secs: u64,
 ) -> (u16, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<i32, cordis_cli::BuildError>>) {
@@ -451,7 +451,7 @@ pub(crate) fn subscribe_service_notify(rt: &cordis_cli::NativeRuntime) -> (Arc<t
     .expect("subscribe to service events");
   (notify, sub)
 }
-#[cfg(all(feature = "hmr", feature = "template", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", feature = "template", feature = "builder", not(target_arch = "wasm32")))]
 pub(crate) async fn wait_watcher_ready(watcher: &Arc<cordis_fs::Watcher>) {
   let (signal, rx) = common_async::ready_signal();
   let _unsub = watcher.on_ready(signal);

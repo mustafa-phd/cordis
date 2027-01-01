@@ -560,6 +560,7 @@ pub struct OciPushOptions {
 pub struct OciPullOptions {
   pub reference: String,
   pub out_path: Option<String>,
+  pub plugin_name: Option<String>,
   pub trust_keys: Vec<String>,
   pub allow_unsigned_wasm: bool,
   pub require_provenance: bool,
@@ -1251,6 +1252,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           OciAction::Pull(OciPullOptions {
             reference,
             out_path: p.sopt("out"),
+            plugin_name: p.sopt("plugin-name"),
             trust_keys: p.trust_keys(base.trust_keys),
             allow_unsigned_wasm: base.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"),
             require_provenance: base.require_provenance | p.fl("require-provenance"),
@@ -1283,8 +1285,8 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 
 mod helpers;
 use helpers::{
-  apply_worker, format_invalid_choice, normalize_host_str, parse_for_spec, parse_listen_addr, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs,
-  parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals,
+  apply_worker, format_invalid_choice, parse_for_spec, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint,
+  push_non_empty_vals,
 };
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
-pub(crate) use helpers::{normalize_wasi_guest_path, validate_wasi_dir_paths};
+pub(crate) use helpers::{normalize_host_str, normalize_wasi_guest_path, parse_listen_addr, validate_wasi_dir_paths};
