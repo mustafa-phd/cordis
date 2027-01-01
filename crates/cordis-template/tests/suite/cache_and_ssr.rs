@@ -5620,3 +5620,199 @@ async fn unified_template_ssr_headers_parity_and_sanitization_across_all_four_pa
   assert!(data.headers.get("link").is_some_and(|v| !v.contains('\r') && !v.contains('\n')));
   mctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn clean_chunk_ssr_bypass_under_per_request_nonce_policy() {
+  use cordis_ssr::{NoncePolicy, is_valid_csp_nonce};
+  use cordis_template::render_to_string;
+
+  // 1. Default PerRequest policy: clean template bypasses SSR while returning a valid nonce;
+  //    non-clean {@html} script/style reuses the exact same nonce (generator called once per render).
+  let gen_calls = Arc::new(AtomicUsize::new(0));
+  let gen_calls_cb = Arc::clone(&gen_calls);
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default().with_nonce_generator(move || {
+      let n = gen_calls_cb.fetch_add(1, Ordering::Relaxed) + 1;
+      Ok(format!("nonce-req-{n}"))
+    }),
+    ..Default::default()
+  };
+  let svc = TemplateService::with_config(cfg);
+  svc.register_template("clean.cordis", "<section><h1>{title}</h1><p>{count}</p></section>").unwrap();
+  svc.register_template("script.cordis", "<div><script>ok()</script><style>a{color:red}</style>{@html extra}</div>").unwrap();
+
+  let clean_resp = svc.render("clean.cordis", &props([("title", "Hi".into()), ("count", TemplateValue::Int(42))])).unwrap();
+  assert_eq!(clean_resp.html, "<section><h1>Hi</h1><p>42</p></section>");
+  assert_eq!(clean_resp.nonce.as_deref(), Some("nonce-req-1"));
+  assert!(is_valid_csp_nonce(clean_resp.nonce.as_deref().unwrap()));
+  assert_eq!(gen_calls.load(Ordering::Relaxed), 1);
+
+  let script_resp = svc.render("script.cordis", &props([("extra", "<span>raw</span>".into())])).unwrap();
+  assert_eq!(script_resp.nonce.as_deref(), Some("nonce-req-2"));
+  assert_eq!(gen_calls.load(Ordering::Relaxed), 2, "non-clean fallback must reuse the already-resolved nonce");
+  assert!(script_resp.html.contains(r#"<script nonce="nonce-req-2">ok()</script>"#), "script nonce: {}", script_resp.html);
+  assert!(script_resp.html.contains(r#"<style nonce="nonce-req-2">a{color:red}</style>"#), "style nonce: {}", script_resp.html);
+  assert!(script_resp.html.contains("<span>raw</span>"), "raw html: {}", script_resp.html);
+
+  // 2. max_output_bytes still enforced on clean bypass path.
+  let lim_svc = TemplateService::with_config(TemplateConfig { render_options: RenderOptions::default().with_max_output_bytes(Some(10)), ..Default::default() });
+  lim_svc.register_template("big.cordis", "<p>0123456789abcdef</p>").unwrap();
+  assert!(lim_svc.render("big.cordis", &HashMap::new()).is_err());
+
+  // 3. Direct render_to_string & render_stream: invalid explicit nonce fails, valid explicit nonce works.
+  let clean_tpl = compile("<p>{x}</p>");
+  let script_tpl = compile("<div><script>ok()</script>{@html raw}</div>");
+  let bad_ctx = RenderContext::new().with_options(RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_nonce("bad nonce!"));
+  assert!(render_to_string(&clean_tpl, &props([("x", "ok".into())]), &bad_ctx).is_err());
+  assert!(render_stream(&clean_tpl, &props([("x", "ok".into())]), &bad_ctx).is_err());
+
+  let ok_ctx = RenderContext::new().with_options(RenderOptions::default().with_nonce_policy(NoncePolicy::PerRequest).with_nonce("validNonce123"));
+  assert_eq!(render_to_string(&clean_tpl, &props([("x", "ok".into())]), &ok_ctx).unwrap(), "<p>ok</p>");
+  assert_eq!(collect_stream(render_stream(&clean_tpl, &props([("x", "ok".into())]), &ok_ctx).unwrap()).await, "<p>ok</p>");
+  let script_out = render_to_string(&script_tpl, &props([("raw", "<b>ok</b>".into())]), &ok_ctx).unwrap();
+  assert!(script_out.contains(r#"<script nonce="validNonce123">ok()</script>"#), "script_out={script_out}");
+  assert!(script_out.contains("<b>ok</b>"), "script_out={script_out}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn buffered_async_render_single_ssr_pass_and_callbacks() {
+  use cordis_ssr::h;
+
+  // 1. on_shell_ready and on_all_ready fire exactly once under PerRequest + async slots + RenderHead,
+  //    and nonces are injected into template body scripts while async slots and head nodes resolve cleanly.
+  let shell_hits = Arc::new(AtomicUsize::new(0));
+  let all_hits = Arc::new(AtomicUsize::new(0));
+  let (sh_cb, al_cb) = (Arc::clone(&shell_hits), Arc::clone(&all_hits));
+  let cfg = TemplateConfig {
+    render_options: RenderOptions::default()
+      .with_on_shell_ready(move || {
+        sh_cb.fetch_add(1, Ordering::Relaxed);
+      })
+      .with_on_all_ready(move || {
+        al_cb.fetch_add(1, Ordering::Relaxed);
+      }),
+    ..Default::default()
+  };
+  let (ctx, svc) = start_template_service_with_config(cfg).await;
+  svc.register_template("page.cordis", r#"<!doctype html><html><head></head><body><script>body()</script><slot name="feed">loading</slot></body></html>"#).unwrap();
+  svc.register_async_slot("feed", || async { Ok("<p>done</p>".to_owned()) });
+
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("meta").attr("name", "single-pass").attr("content", "yes")]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+
+  let scoped = ctx.get_service::<TemplateService>().unwrap();
+  let permit = scoped.acquire_render_permit().await.unwrap();
+  let cancel = Arc::new(AtomicBool::new(false));
+  let resp =
+    TemplateService::render_scoped_with_permit_and_cancel_with_scope(&scoped, Some(&ctx), TemplateRequest { path: "page.cordis".into(), props: HashMap::new() }, permit, cancel, || ()).await.unwrap();
+  let nonce = resp.nonce.as_deref().expect("PerRequest nonce");
+  assert_eq!(shell_hits.load(Ordering::Relaxed), 1, "on_shell_ready must fire exactly once");
+  assert_eq!(all_hits.load(Ordering::Relaxed), 1, "on_all_ready must fire exactly once");
+  assert!(resp.html.contains(r#"<meta name="single-pass" content="yes">"#), "head missing: {}", resp.html);
+  assert!(resp.html.contains(&format!(r#"<script nonce="{nonce}">body()</script>"#)), "body script nonce missing: {}", resp.html);
+  assert!(resp.html.contains("<p>done</p>"), "async slot missing: {}", resp.html);
+
+  // 2. Nested-suspense fallback path (slot inside slot fallback) still resolves with single SSR pass and nonce injection.
+  let (ctx2, svc2) = start_template_service().await;
+  svc2.register_template("nested.cordis", r#"<div><script>nested()</script><slot name="outer"><slot name="inner">inner-fb</slot></slot></div>"#).unwrap();
+  svc2.register_async_slot("outer", || async { Ok("<p>outer</p>".to_owned()) });
+  svc2.register_async_slot("inner", || async { Ok("<p>inner</p>".to_owned()) });
+  let scoped2 = ctx2.get_service::<TemplateService>().unwrap();
+  let permit2 = scoped2.acquire_render_permit().await.unwrap();
+  let resp2 = TemplateService::render_scoped_with_permit_and_cancel_with_scope(
+    &scoped2,
+    Some(&ctx2),
+    TemplateRequest { path: "nested.cordis".into(), props: HashMap::new() },
+    permit2,
+    Arc::new(AtomicBool::new(false)),
+    || (),
+  )
+  .await
+  .unwrap();
+  let nonce2 = resp2.nonce.as_deref().expect("PerRequest nonce");
+  assert!(resp2.html.contains(&format!(r#"<script nonce="{nonce2}">nested()</script>"#)), "nested suspense nonce: {}", resp2.html);
+  assert!(resp2.html.contains("<p>outer</p>"), "nested suspense slot: {}", resp2.html);
+
+  // 3. max_output_bytes enforced on buffered async render.
+  let (ctx3, svc3) = start_template_service_with_config(TemplateConfig { render_options: RenderOptions::default().with_max_output_bytes(Some(12)), ..Default::default() }).await;
+  svc3.register_template("lim.cordis", r#"<div><slot name="s">fb</slot></div>"#).unwrap();
+  svc3.register_async_slot("s", || async { Ok("<p>0123456789abcdef</p>".to_owned()) });
+  let scoped3 = ctx3.get_service::<TemplateService>().unwrap();
+  let permit3 = scoped3.acquire_render_permit().await.unwrap();
+  let err3 = TemplateService::render_scoped_with_permit_and_cancel_with_scope(
+    &scoped3,
+    Some(&ctx3),
+    TemplateRequest { path: "lim.cordis".into(), props: HashMap::new() },
+    permit3,
+    Arc::new(AtomicBool::new(false)),
+    || (),
+  )
+  .await;
+  assert!(err3.is_err(), "max_output_bytes must fail buffered async render");
+
+  ctx.fiber().dispose().await.unwrap();
+  ctx2.fiber().dispose().await.unwrap();
+  ctx3.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_template_route_disposes_service_listener_and_cleans_up_on_error() {
+  use crate::{inject_bytes, start_server_with_templates};
+  use cordis_core::ServiceEvent;
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route};
+
+  struct TrackedResolver(Arc<()>);
+  impl TemplateSlotResolver for TrackedResolver {
+    fn has_providers(&self) -> bool {
+      Arc::strong_count(&self.0) > 0
+    }
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
+      let hit = slot_name == "s";
+      Box::pin(async move { Ok(hit.then(|| "<b>resolved</b>".to_owned())) })
+    }
+  }
+
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_template("r.cordis", r#"<div><slot name="s">fb</slot></div>"#).unwrap();
+
+  let base_listeners = ctx.listener_count_of::<ServiceEvent>();
+
+  // 1. mount_template_route and mount_template_stream_route detach their ServiceEvent listener on dispose.
+  let r1 = mount_template_route(&ctx, "/r1", "r.cordis", |_| HashMap::new()).unwrap();
+  assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners + 1);
+  let r2 = mount_template_stream_route(&ctx, "/r2", "r.cordis", |_| HashMap::new()).unwrap();
+  assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners + 2);
+
+  // Registering a resolver after mount updates hooks_cache cleanly.
+  let token = Arc::new(());
+  let weak_token = Arc::downgrade(&token);
+  let rp = ctx.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(TrackedResolver(token))))).unwrap();
+  let (st, _, body) = inject_bytes(&server, "/r1").await;
+  assert_eq!(st, 200);
+  assert!(body.contains("<b>resolved</b>"), "post-mount service registration must refresh cache: {body}");
+
+  // Disposing routes detaches listeners and drops retained MountedHooks handles.
+  r1.dispose();
+  assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners + 1);
+  r2.dispose();
+  assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners);
+
+  rp.dispose().await.unwrap();
+  assert!(weak_token.upgrade().is_none(), "disposed mounted routes must not retain MountedHooks handles");
+
+  // 2. Repeated mount-and-dispose cycles keep listener count flat.
+  for i in 0..8 {
+    let route = mount_template_route(&ctx, format!("/cycle-{i}"), "r.cordis", |_| HashMap::new()).unwrap();
+    assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners + 1);
+    route.dispose();
+    assert_eq!(ctx.listener_count_of::<ServiceEvent>(), base_listeners);
+  }
+
+  // 3. Failed mount on a disposed fiber cleans up cleanly without leaking ServiceEvent listeners.
+  ctx.fiber().dispose().await.unwrap();
+  assert!(mount_template_route(&ctx, "/dead", "r.cordis", |_| HashMap::new()).is_err(), "disposed fiber mount must fail");
+  assert_eq!(ctx.listener_count_of::<ServiceEvent>(), 0, "failed mount must not leak listener");
+}

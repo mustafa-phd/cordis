@@ -9,7 +9,7 @@ use crate::{
   ir::CompiledTemplate,
 };
 use arc_swap::ArcSwap;
-use cordis_core::{Context as CordisContext, Scoped};
+use cordis_core::{Context as CordisContext, Disposable, Scoped, lock};
 use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
 use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
 use futures_util::{
@@ -21,7 +21,7 @@ use std::{
   path::PathBuf,
   pin::Pin,
   sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
   },
   task::{Context, Poll},
@@ -124,6 +124,12 @@ struct MountedHooks {
 fn snapshot_mounted_hooks(ctx: &CordisContext) -> MountedHooks {
   MountedHooks { head: ctx.get_named::<RenderHead>("std:ssr"), slot_resolver: ctx.get_named::<TemplateSlotResolverService>(SERVICE_TEMPLATE_SLOT_RESOLVER).map(|s| (*s).clone()) }
 }
+struct ServiceListenerGuard(Disposable);
+impl Drop for ServiceListenerGuard {
+  fn drop(&mut self) {
+    let _ = self.0.dispose_sync();
+  }
+}
 async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Option<Instant>, &AbortController),
   slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
@@ -138,11 +144,30 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
   let templates = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered".into()))?;
   let (norm_path, ns) = resolve_scoped_entry(&templates, &template_id.into())?;
   let shard_idx = path_shard_idx(&norm_path);
-  let hooks_cache = Arc::new(ArcSwap::from_pointee(snapshot_mounted_hooks(ctx)));
+  let hooks_cache = Arc::new(ArcSwap::from_pointee(MountedHooks { head: None, slot_resolver: None }));
+  let hooks_write = Arc::new(Mutex::new(()));
+  let (hooks_weak, hooks_write_sub, sub_ctx) = (Arc::downgrade(&hooks_cache), Arc::clone(&hooks_write), ctx.clone());
+  let listener_guard = ServiceListenerGuard(
+    ctx
+      .on_service(move |p| {
+        if (p.name == "std:ssr" || p.name == SERVICE_TEMPLATE_SLOT_RESOLVER)
+          && let Some(cache) = hooks_weak.upgrade()
+        {
+          let _guard = lock::lock(&hooks_write_sub);
+          cache.store(Arc::new(snapshot_mounted_hooks(&sub_ctx)));
+        }
+        Ok(())
+      })
+      .map_err(|e| TemplateError::Render(e.to_string()))?,
+  );
+  {
+    let _guard = lock::lock(&hooks_write);
+    hooks_cache.store(Arc::new(snapshot_mounted_hooks(ctx)));
+  }
   let (resolved, pfn) = (Arc::new((norm_path, ns)), Arc::new(props_fn));
-  let hooks_req = Arc::clone(&hooks_cache);
   let h: HttpMiddleware = Arc::new(move |req, res, _| {
-    let (t, hooks_cache, resolved, f) = (templates.clone(), Arc::clone(&hooks_req), Arc::clone(&resolved), Arc::clone(&pfn));
+    let _listener = &listener_guard;
+    let (t, hooks_cache, resolved, f) = (templates.clone(), Arc::clone(&hooks_cache), Arc::clone(&resolved), Arc::clone(&pfn));
     Box::pin(async move {
       let result: Result<(), ServerError> = async {
         let permit = t.acquire_render_permit().await.map_err(|err| HttpError::new(503, Some("Service Unavailable")).with_code(err.redacted_message()).with_header("retry-after", "1"))?;
@@ -247,17 +272,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
       result.map(|()| None)
     })
   });
-  let route = server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))?;
-  let sub_ctx = ctx.clone();
-  let _ = ctx
-    .on_service(move |p| {
-      if p.name == "std:ssr" || p.name == SERVICE_TEMPLATE_SLOT_RESOLVER {
-        hooks_cache.store(Arc::new(snapshot_mounted_hooks(&sub_ctx)));
-      }
-      Ok(())
-    })
-    .map_err(|e| TemplateError::Render(e.to_string()))?;
-  Ok(route)
+  server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
 }
 pub fn mount_template_route<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
   ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F,

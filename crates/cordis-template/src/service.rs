@@ -5,7 +5,7 @@ pub use self::render::{
   RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, TemplateStream, VmBudget, render_stream, render_to_string, render_to_string_async,
   render_via_ssr_document_stream_async,
 };
-use self::render::{can_bypass_ssr, check_render_ready, eval_entry_to_chunk, notify_render_err, render_raw_via_ssr_sync};
+use self::render::{can_bypass_ssr, can_bypass_ssr_for_chunk, check_render_ready, eval_entry_to_chunk, notify_render_err, render_raw_via_ssr_sync};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use self::server::{mount_template_route, mount_template_stream_route};
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,7 +18,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cordis_core::{CallableService, Component, Context as CordisContext, CoreError, EffectOutput, Scoped, Service, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{RenderHead, RenderOptions, TemplateChunkFlags, TemplateValue};
+use cordis_ssr::{RenderHead, RenderOptions, ResponseMeta, TemplateChunkFlags, TemplateValue};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::HashMap,
@@ -414,6 +414,9 @@ impl TemplateService {
   fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
     self.cfg.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
   }
+  fn request_opts_with_nonce(&self, nonce: Option<String>) -> RenderOptions {
+    RenderOptions { response: ResponseMeta::new(), nonce, ..self.cfg.render_options.clone() }
+  }
   #[inline]
   fn eval_entry_with_limits(
     &self, (entry, namespace): (&ResolvedEntry, Option<&Path>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>, opts: &RenderOptions, nonce: Option<&str>,
@@ -430,17 +433,23 @@ impl TemplateService {
     check_render_ready(cancel, None)?;
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
-      if !can_bypass_ssr(&self.cfg.render_options, true) {
-        let opts = self.request_opts()?;
-        let nonce = opts.validate_nonce().map_err(|e| notify_render_err(&opts, &e))?;
-        let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, nonce)?;
+      if can_bypass_ssr(&self.cfg.render_options, true) {
+        let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
+        let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
+        if can_bypass_ssr_for_chunk(&self.cfg.render_options, true, flags) {
+          return Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() });
+        }
+        let opts = self.request_opts_with_nonce(nonce);
         let html = render_raw_via_ssr_sync(html, flags, &opts)?;
         let link_headers = opts.response.header_values("link");
         return Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers });
       }
-      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
-      let (html, _) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
-      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce, link_headers: Vec::new() })
+      let opts = self.request_opts()?;
+      let nonce = opts.validate_nonce().map_err(|e| notify_render_err(&opts, &e))?;
+      let (html, flags) = self.eval_entry_with_limits((entry, namespace), props, self.cfg.limits, cancel, &opts, nonce)?;
+      let html = render_raw_via_ssr_sync(html, flags, &opts)?;
+      let link_headers = opts.response.header_values("link");
+      Ok(TemplateResponse { digest: entry.tpl.hash, html, nonce: opts.nonce, link_headers })
     })
   }
   pub fn render_context(&self) -> Result<RenderContext, TemplateError> {
@@ -558,11 +567,11 @@ impl TemplateService {
           None => eval_fut.await?,
         };
         rc.options.render_timeout = rem();
-        let (body_html, body_flags) = run_ssr(enforce_ssr_deadline, deadline, rc.options.error_mode, cancel_ref, abort, resolve_async_segments_body(seg_buf, &rc)).await?;
-        Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
+        let (body_html, body_flags, ssr_done) = run_ssr(enforce_ssr_deadline, deadline, rc.options.error_mode, cancel_ref, abort, resolve_async_segments_body(seg_buf, &rc)).await?;
+        Ok::<_, TemplateError>((digest, body_html, body_flags, ssr_done, rc.options))
       }
     };
-    let ((digest, body_html, body_flags, mut final_opts), nodes) = match head_opts {
+    let ((digest, body_html, body_flags, ssr_done, mut final_opts), nodes) = match head_opts {
       Some(ref h_opts) => {
         let head_fut = run_ssr(enforce_ssr_deadline, deadline, h_opts.error_mode, cancel.as_ref(), abort, collect_head_nodes(head_path, head.as_ref(), page_title, h_opts, cancel.as_ref()));
         futures_util::future::try_join(render_fut, head_fut).await?
@@ -570,7 +579,8 @@ impl TemplateService {
       None => (render_fut.await?, Vec::new()),
     };
     final_opts.render_timeout = rem();
-    let html = run_ssr(enforce_ssr_deadline, deadline, final_opts.error_mode, cancel.as_ref(), abort, finish_html_with_head(body_html, body_flags, nodes, &final_opts, cancel.as_ref())).await?;
+    let html =
+      run_ssr(enforce_ssr_deadline, deadline, final_opts.error_mode, cancel.as_ref(), abort, finish_html_with_head(body_html, body_flags, ssr_done, nodes, &final_opts, cancel.as_ref())).await?;
     Ok((digest, html, final_opts))
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -624,11 +634,18 @@ impl TemplateService {
     };
     if can_bypass_ssr(&self.cfg.render_options, true) {
       let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
-      return match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &self.cfg.render_options, nonce.as_deref()) {
-        Ok((html, _)) => Ok(Some((html, nonce, Vec::new()))),
-        Err(e) if is_inline_limit(&e) => Ok(None),
-        Err(e) => Err(e),
+      let (html, flags) = match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &self.cfg.render_options, nonce.as_deref()) {
+        Ok(res) => res,
+        Err(e) if is_inline_limit(&e) => return Ok(None),
+        Err(e) => return Err(e),
       };
+      if can_bypass_ssr_for_chunk(&self.cfg.render_options, true, flags) {
+        return Ok(Some((html, nonce, Vec::new())));
+      }
+      let opts = self.request_opts_with_nonce(nonce);
+      let html = render_raw_via_ssr_sync(html, flags, &opts)?;
+      let link_headers = opts.response.header_values("link");
+      return Ok(Some((html, opts.nonce, link_headers)));
     }
     check_render_ready(None, Some(&self.cfg.render_options))?;
     let opts = self.request_opts()?;

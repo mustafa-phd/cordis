@@ -27,13 +27,11 @@ const FUEL_CANCEL_STRIDE: u64 = 64;
 const STR_CMP_CHUNK: usize = 64;
 static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
-#[inline]
+#[inline(always)]
 pub(super) fn push_i64_str(out: &mut String, v: i64) {
   let mut buf = [0u8; 21];
-  let bytes = cordis_integrity::ascii::fmt_i64(v, &mut buf);
-  out.reserve(bytes.len());
-  for &b in bytes {
-    out.push((b & 0x7f) as char);
+  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, &mut buf)) {
+    out.push_str(s);
   }
 }
 
