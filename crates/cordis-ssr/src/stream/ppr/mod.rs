@@ -355,39 +355,29 @@ fn splice_slice_nonces(
   let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(map_extra).saturating_add(extra_cap));
   let mut prev = start;
   #[cfg(feature = "json")]
-  if let Some((pos, map, map_nonce)) = import_map {
-    let mut map_emitted = false;
-    for &off in sub {
-      if !map_emitted && pos < off {
-        prev = push_import_map_at(&mut out, src, prev, pos, map, map_nonce);
-        map_emitted = true;
-      }
-      out.push_str(&src[prev..off]);
-      out.push_str(" nonce=\"");
-      out.push_str(n);
-      out.push('"');
-      prev = off;
-      if !map_emitted && pos == off {
-        if src.as_bytes().get(off) == Some(&b'>') {
-          out.push('>');
-          prev = off + 1;
-        }
-        write_import_map_tag(&mut out, map, map_nonce);
-        map_emitted = true;
-      }
-    }
-    if !map_emitted {
+  let mut pending_map = import_map;
+  for &off in sub {
+    #[cfg(feature = "json")]
+    if let Some((pos, map, map_nonce)) = pending_map.take_if(|(pos, _, _)| *pos < off) {
       prev = push_import_map_at(&mut out, src, prev, pos, map, map_nonce);
     }
-    out.push_str(&src[prev..end]);
-    return out;
-  }
-  for &off in sub {
     out.push_str(&src[prev..off]);
     out.push_str(" nonce=\"");
     out.push_str(n);
     out.push('"');
     prev = off;
+    #[cfg(feature = "json")]
+    if let Some((_, map, map_nonce)) = pending_map.take_if(|(pos, _, _)| *pos == off) {
+      if src.as_bytes().get(off) == Some(&b'>') {
+        out.push('>');
+        prev = off + 1;
+      }
+      write_import_map_tag(&mut out, map, map_nonce);
+    }
+  }
+  #[cfg(feature = "json")]
+  if let Some((pos, map, map_nonce)) = pending_map {
+    prev = push_import_map_at(&mut out, src, prev, pos, map, map_nonce);
   }
   out.push_str(&src[prev..end]);
   out
