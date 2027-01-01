@@ -1,0 +1,514 @@
+use std::sync::Arc;
+
+use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, JsonFormatOptions, LogLevelFilter, LogValue, LoggerLevel, LoggerService, Message, OutputFormat, WriterExporter};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common::{GatedWriter, WriteGate, block_cfg, read_lines};
+use crate::common::{RecordingExporter, SharedBuf, strip_console};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::common_temp_dir::TempDir;
+
+#[test]
+fn single_sink_level_reload_updates_only_target_exporter() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let exp_a = RecordingExporter::with_level(LoggerLevel::Info);
+  let exp_b = RecordingExporter::with_level(LoggerLevel::Info);
+  let id_a = svc.register_exporter(exp_a.clone());
+  let id_b = svc.register_exporter(exp_b.clone());
+
+  assert_eq!(svc.exporter_config(id_a).unwrap().levels, LogLevelFilter::parse("info"));
+  assert_eq!(svc.exporter_config(id_b).unwrap().levels, LogLevelFilter::parse("info"));
+
+  let log = svc.logger("app:web");
+  log.info(vec!["info-1".into()]);
+  log.debug(vec!["debug-1".into()]);
+  assert_eq!(exp_a.len(), 1);
+  assert_eq!(exp_b.len(), 1);
+
+  assert_eq!(
+    svc.modify_exporter_config(id_a, |cfg| {
+      cfg.levels = LogLevelFilter::parse("debug");
+    }),
+    Ok(true)
+  );
+  assert_eq!(svc.exporter_config(id_a).unwrap().levels, LogLevelFilter::parse("debug"));
+  assert_eq!(svc.exporter_config(id_b).unwrap().levels, LogLevelFilter::parse("info"));
+
+  log.debug(vec!["debug-2".into()]);
+  assert_eq!(exp_a.len(), 2);
+  assert_eq!(exp_b.len(), 1);
+
+  let mut target_cfg = ExporterConfig::new();
+  target_cfg.levels = LogLevelFilter::parse("warn,app:db=trace");
+  assert_eq!(svc.update_exporter_config(id_a, target_cfg), Ok(true));
+
+  svc.logger("app:db").trace(vec!["db-trace".into()]);
+  svc.logger("app:web").info(vec!["web-info".into()]);
+
+  let a_msgs: Vec<String> = exp_a.snapshot().into_iter().filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
+  let b_msgs: Vec<String> = exp_b.snapshot().into_iter().filter_map(|m| m.args.first().and_then(LogValue::as_str).map(str::to_owned)).collect();
+  assert_eq!(a_msgs, vec!["info-1", "debug-2", "db-trace"]);
+  assert_eq!(b_msgs, vec!["info-1", "web-info"]);
+}
+
+#[test]
+fn unknown_and_removed_exporter_ids_return_ok_false_without_mutating() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let exp = RecordingExporter::with_level(LoggerLevel::Info);
+  let id = svc.register_exporter(exp.clone());
+
+  assert_eq!(svc.exporter_config(999_999), None);
+  assert_eq!(svc.update_exporter_config(999_999, ExporterConfig::new()), Ok(false));
+
+  let mut called = false;
+  assert_eq!(
+    svc.modify_exporter_config(999_999, |_| {
+      called = true;
+    }),
+    Ok(false)
+  );
+  assert!(!called, "modify_exporter_config closure must not run for unknown exporter ID");
+
+  assert!(svc.remove_exporter(id));
+  assert_eq!(svc.exporter_config(id), None);
+  assert_eq!(svc.update_exporter_config(id, ExporterConfig::new()), Ok(false));
+  assert_eq!(
+    svc.modify_exporter_config(id, |_| {
+      called = true;
+    }),
+    Ok(false)
+  );
+  assert!(!called, "modify_exporter_config closure must not run for removed exporter ID");
+}
+
+#[test]
+fn invalid_config_is_rejected_and_preserves_previous_state() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let exp = RecordingExporter::with_level(LoggerLevel::Info);
+  let id = svc.register_exporter(exp.clone());
+  let initial_cfg = svc.exporter_config(id).expect("registered exporter config");
+
+  let dup_json = JsonFormatOptions::CORDIS.with_level_key("type");
+  let dup_err = dup_json.validate().unwrap_err();
+  let invalid_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json).with_json_options(dup_json);
+
+  assert_eq!(svc.update_exporter_config(id, invalid_cfg), Err(dup_err));
+  assert_eq!(svc.exporter_config(id), Some(initial_cfg.clone()));
+  assert!(!svc.is_enabled(LoggerLevel::Trace.as_u8(), "app", None));
+
+  let reserved_json = JsonFormatOptions::CORDIS.with_bindings_key(Some("code.file.path"));
+  let reserved_err = reserved_json.validate().unwrap_err();
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.levels = LogLevelFilter::parse("trace");
+      cfg.format = OutputFormat::Json;
+      cfg.json = reserved_json;
+      cfg.thread_ids = true;
+    }),
+    Err(reserved_err)
+  );
+
+  assert_eq!(svc.exporter_config(id), Some(initial_cfg));
+  assert!(!svc.is_enabled(LoggerLevel::Trace.as_u8(), "app", None));
+
+  let log = svc.logger("app");
+  log.trace(vec!["trace-blocked".into()]);
+  log.info(vec!["info-allowed".into()]);
+  let msgs = exp.snapshot();
+  assert_eq!(msgs.len(), 1);
+  assert_eq!(msgs[0].args[0].as_str(), Some("info-allowed"));
+  assert_eq!(msgs[0].thread_id, None);
+}
+
+#[test]
+fn reload_preserves_worker_initialized_queue_limits() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let buf = SharedBuf::default();
+  let exp = Arc::new(WriterExporter::with_config(buf, ExporterConfig::new().with_queue_capacity(128).with_queue_max_bytes(65_536).with_backpressure(BackpressureMode::Block)));
+  let id = svc.register_exporter(exp.clone());
+
+  let replacement = ExporterConfig::new().with_queue_capacity(8).with_queue_max_bytes(1_024).with_timestamps(false);
+  assert_eq!(svc.update_exporter_config(id, replacement), Ok(true));
+  let live = svc.exporter_config(id).unwrap();
+  assert_eq!(live.queue_capacity, 128);
+  assert_eq!(live.queue_max_bytes, 65_536);
+  assert!(!live.timestamps);
+
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.queue_capacity = 0;
+      cfg.queue_max_bytes = 0;
+      cfg.ansi = true;
+    }),
+    Ok(true)
+  );
+  let live = svc.exporter_config(id).unwrap();
+  assert_eq!(live.queue_capacity, 128);
+  assert_eq!(live.queue_max_bytes, 65_536);
+  assert!(live.ansi);
+
+  exp.shutdown();
+}
+
+#[test]
+fn writer_exporter_reloads_format_and_source_locations_live() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let buf = SharedBuf::default();
+  let exp = Arc::new(WriterExporter::with_config(buf.clone(), ExporterConfig::new().with_format(OutputFormat::Pretty).with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+  let id = svc.register_exporter(exp.clone());
+
+  let log = svc.logger("reload:fmt");
+  log.info(vec!["plain".into()]);
+  exp.flush();
+  let after_plain = buf.text();
+  assert_eq!(after_plain, "[I] reload:fmt plain\n");
+
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.file = true;
+      cfg.line_number = true;
+    }),
+    Ok(true)
+  );
+  log.info(vec!["with-loc".into()]);
+  exp.flush();
+  let after_loc = buf.text();
+  let loc_line = after_loc.strip_prefix(&after_plain).expect("new line appended");
+  assert!(loc_line.contains("exporter_reload.rs:"), "expected source file and line in {loc_line:?}");
+  assert!(loc_line.contains("with-loc"));
+
+  let offset = buf.bytes().len();
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.format = OutputFormat::Postcard;
+    }),
+    Ok(true)
+  );
+  log.warn(vec!["framed-live".into()]);
+  exp.flush();
+  let raw = buf.bytes();
+  let frame = &raw[offset..];
+  assert!(frame.len() > 4);
+  let frame_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+  assert_eq!(frame.len(), 4 + frame_len);
+  let decoded = Message::from_postcard(&frame[4..]).expect("valid postcard frame after reload");
+  assert_eq!(decoded.name.as_ref(), "reload:fmt");
+  assert_eq!(decoded.args[0].as_str(), Some("framed-live"));
+
+  #[cfg(feature = "json")]
+  {
+    let json_offset = buf.bytes().len();
+    assert_eq!(
+      svc.modify_exporter_config(id, |cfg| {
+        cfg.format = OutputFormat::Json;
+        cfg.timestamps = false;
+      }),
+      Ok(true)
+    );
+    log.info(vec!["as-json".into()]);
+    exp.flush();
+    let json_bytes = &buf.bytes()[json_offset..];
+    let json_str = std::str::from_utf8(json_bytes).expect("valid utf-8 json line");
+    let parsed: serde_json::Value = serde_json::from_str(json_str.trim()).expect("valid json after live reload");
+    assert_eq!(parsed["name"], "reload:fmt");
+    assert_eq!(parsed["args"][0], "as-json");
+  }
+
+  exp.shutdown();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn writer_exporter_reloads_backpressure_mode_and_preserves_dropped_count() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let gate = WriteGate::new();
+  let out = SharedBuf::default();
+  let exp = Arc::new(WriterExporter::with_config(
+    GatedWriter::new(Arc::clone(&gate), out.clone(), true),
+    ExporterConfig::new().with_timestamps(false).with_queue_capacity(2).with_queue_max_bytes(256).with_backpressure(BackpressureMode::Lossy),
+  ));
+  let id = svc.register_exporter(exp.clone());
+
+  let log = svc.logger("reload:bp");
+  for i in 0..32u64 {
+    log.info(vec![LogValue::from(format!("lossy-{i:02}-xxxxxxxxxxxx"))]);
+  }
+  let drops_before = exp.dropped_count();
+  assert!(drops_before > 0, "expected lossy queue to drop records before reload");
+
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.backpressure = BackpressureMode::Block;
+    }),
+    Ok(true)
+  );
+  assert_eq!(exp.dropped_count(), drops_before, "reload must preserve dropped_count()");
+
+  gate.release();
+  exp.flush();
+  let lines_before = out.line_count();
+
+  for i in 0..24u64 {
+    log.info(vec![LogValue::from(format!("block-{i:02}-xxxxxxxxxxxx"))]);
+  }
+  exp.flush();
+  assert_eq!(exp.dropped_count(), drops_before, "reloaded Block mode must not drop records");
+  assert_eq!(out.line_count(), lines_before + 24);
+  exp.shutdown();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn console_exporter_reloads_stream_live() {
+  use std::process::Command;
+
+  use cordis_logger::ConsoleStream;
+
+  const CHILD_ENV: &str = "CORDIS_TEST_CONSOLE_STREAM_RELOAD_CHILD";
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let svc = LoggerService::with_buffer_capacity(0);
+    svc.refresh_env_log_filter_from(|_| None);
+    let console_id = svc.console_exporter_id().expect("default console exporter");
+
+    assert_eq!(
+      svc.modify_exporter_config(console_id, |cfg| {
+        cfg.timestamps = false;
+        cfg.stream = ConsoleStream::Split;
+        cfg.backpressure = BackpressureMode::Block;
+      }),
+      Ok(true)
+    );
+    let log = svc.logger("stream:test");
+    log.info(vec!["goes-stdout".into()]);
+    svc.flush();
+
+    assert_eq!(
+      svc.modify_exporter_config(console_id, |cfg| {
+        cfg.stream = ConsoleStream::Stderr;
+      }),
+      Ok(true)
+    );
+    log.info(vec!["goes-stderr".into()]);
+    svc.flush();
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let output = Command::new(exe).args(["--exact", "exporter_reload::console_exporter_reloads_stream_live", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").output().unwrap();
+  assert!(output.status.success(), "child test failed: {:?}", output.status);
+  let stdout = String::from_utf8(output.stdout).unwrap();
+  let stderr = String::from_utf8(output.stderr).unwrap();
+  assert!(stdout.contains("goes-stdout"), "expected goes-stdout on stdout, got stdout={stdout:?} stderr={stderr:?}");
+  assert!(!stdout.contains("goes-stderr"), "did not expect goes-stderr on stdout, got stdout={stdout:?}");
+  assert!(stderr.contains("goes-stderr"), "expected goes-stderr on stderr, got stdout={stdout:?} stderr={stderr:?}");
+  assert!(!stderr.contains("goes-stdout"), "did not expect goes-stdout on stderr, got stderr={stderr:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn thread_metadata_reload_toggles_capture_thread() {
+  std::thread::Builder::new()
+    .name("reload-thread".into())
+    .spawn(|| {
+      let svc = LoggerService::with_buffer_capacity(0);
+      strip_console(&svc);
+
+      let exp = RecordingExporter::with_level(LoggerLevel::Info);
+      let id = svc.register_exporter(exp.clone());
+      let log = svc.logger("reload:thread");
+
+      log.info(vec!["before".into()]);
+
+      assert_eq!(
+        svc.modify_exporter_config(id, |cfg| {
+          cfg.thread_ids = true;
+          cfg.thread_names = true;
+        }),
+        Ok(true)
+      );
+      log.info(vec!["enabled".into()]);
+
+      assert_eq!(
+        svc.modify_exporter_config(id, |cfg| {
+          cfg.thread_ids = false;
+          cfg.thread_names = false;
+        }),
+        Ok(true)
+      );
+      log.info(vec!["disabled-again".into()]);
+
+      let msgs = exp.snapshot();
+      assert_eq!(msgs.len(), 3);
+      assert_eq!(msgs[0].thread_id, None);
+      assert_eq!(msgs[0].thread_name, None);
+      assert!(msgs[1].thread_id.is_some());
+      assert_eq!(msgs[1].thread_name.as_deref(), Some("reload-thread"));
+      assert_eq!(msgs[2].thread_id, None);
+      assert_eq!(msgs[2].thread_name, None);
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn file_exporter_reload_preserves_open_handle_telemetry_and_skips_drop() {
+  use cordis_logger::{FileExporter, FileExporterConfig};
+
+  let dir = TempDir::new("file-reload-preserve");
+  let active = dir.join("app.log");
+  let moved = dir.join("app.log.moved");
+
+  let exp = Arc::new(
+    FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg().with_default_level(LoggerLevel::Info.as_u8()).with_queue_capacity(32).with_queue_max_bytes(16_384))).unwrap(),
+  );
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let id = svc.register_exporter(exp.clone());
+
+  let log = svc.logger("file:reload");
+  log.info(vec!["initial-info".into()]);
+  log.debug(vec!["filtered-debug".into()]);
+  exp.flush();
+
+  // Move the active path so any reopen/drop would recreate `active` instead of writing to `moved`.
+  std::fs::rename(&active, &moved).unwrap();
+
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.levels = LogLevelFilter::parse("debug");
+      cfg.file = true;
+      cfg.line_number = true;
+      cfg.queue_capacity = 999;
+      cfg.queue_max_bytes = 999_999;
+    }),
+    Ok(true)
+  );
+
+  // Worker-initialized queue limits and telemetry stay intact across reload.
+  let live = svc.exporter_config(id).unwrap();
+  assert_eq!(live.queue_capacity, 32);
+  assert_eq!(live.queue_max_bytes, 16_384);
+  assert!(live.file && live.line_number);
+  assert_eq!(Arc::strong_count(&exp), 2, "FileExporter must remain registered without Drop");
+  assert_eq!(exp.dropped_count(), 0);
+
+  log.debug(vec!["reloaded-debug".into()]);
+  exp.flush();
+  assert!(!active.exists(), "live config reload must not reopen or recreate the log file");
+
+  let lines = read_lines(&moved);
+  assert_eq!(lines.len(), 2, "expected 2 lines written to original open inode: {lines:?}");
+  assert_eq!(lines[0], "[I] file:reload initial-info");
+  assert!(lines[1].starts_with("[D] file:reload "), "unexpected debug line: {:?}", lines[1]);
+  assert!(lines[1].contains("exporter_reload.rs:"), "expected source location in reloaded line: {:?}", lines[1]);
+  assert!(lines[1].contains("reloaded-debug"));
+
+  // Deterministically populate `last_error()` on Unix via a rejected symlink reopen,
+  // then reload again and verify `last_error()` is preserved.
+  #[cfg(unix)]
+  {
+    let outside = dir.join("outside.log");
+    std::fs::write(&outside, b"").unwrap();
+    std::os::unix::fs::symlink(&outside, &active).unwrap();
+    let err = exp.reopen().expect_err("symlink reopen must fail");
+    std::fs::remove_file(&active).unwrap();
+    let expected_err = err.to_string();
+    assert_eq!(exp.last_error().as_deref(), Some(expected_err.as_str()));
+
+    assert_eq!(
+      svc.modify_exporter_config(id, |cfg| {
+        cfg.ansi = true;
+      }),
+      Ok(true)
+    );
+    assert_eq!(exp.last_error().as_deref(), Some(expected_err.as_str()));
+  }
+
+  exp.shutdown();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_reloads_and_logging_lose_zero_records() {
+  use std::sync::Barrier;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  const WRITERS: usize = 4;
+  const PER_WRITER: usize = 200;
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let buf = SharedBuf::default();
+  let exp = Arc::new(WriterExporter::with_config(buf.clone(), ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()).with_timestamps(false).with_backpressure(BackpressureMode::Block)));
+  let id = svc.register_exporter(exp.clone());
+
+  let barrier = Arc::new(Barrier::new(WRITERS + 2));
+  let done = Arc::new(AtomicBool::new(false));
+
+  std::thread::scope(|s| {
+    let mut writer_handles = Vec::with_capacity(WRITERS);
+    for t in 0..WRITERS {
+      let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+      writer_handles.push(s.spawn(move || {
+        let log = svc.logger(format!("mt:reload:{t}"));
+        b.wait();
+        for i in 0..PER_WRITER {
+          log.info(vec![LogValue::from(format!("w{t}-{i}"))]);
+        }
+      }));
+    }
+
+    let mut reloader_handles = Vec::with_capacity(2);
+    for r in 0..2usize {
+      let (svc, b, done) = (svc.clone(), Arc::clone(&barrier), Arc::clone(&done));
+      reloader_handles.push(s.spawn(move || {
+        b.wait();
+        let mut step = 0usize;
+        while !done.load(Ordering::Acquire) || step < 32 {
+          let toggle = (step + r).is_multiple_of(2);
+          let res = svc.modify_exporter_config(id, |cfg| {
+            cfg.levels = LogLevelFilter::parse(if toggle { "debug" } else { "info" });
+            cfg.file = toggle;
+            cfg.line_number = toggle;
+          });
+          assert_eq!(res, Ok(true));
+          if step.is_multiple_of(8) {
+            let bad = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type"));
+            assert!(svc.update_exporter_config(id, bad).is_err());
+          }
+          step += 1;
+        }
+      }));
+    }
+
+    for h in writer_handles {
+      h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in reloader_handles {
+      h.join().unwrap();
+    }
+  });
+
+  exp.flush();
+  assert_eq!(exp.dropped_count(), 0);
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(buf.line_count(), WRITERS * PER_WRITER);
+  exp.shutdown();
+}
