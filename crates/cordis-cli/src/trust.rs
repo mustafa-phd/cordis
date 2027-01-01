@@ -1,22 +1,15 @@
 use crate::cli::{TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions, TrustInspectOptions, TrustRevokeOptions, TrustRotateOptions};
-use crate::signing::{SecretKeySource, load_secret_key_with_password_stdin, resolve_secret_key_source, ser_blake3_hex, ser_opt_blake3_hex};
+use crate::signing::{SecretKeySource, load_secret_key_with_password_stdin, resolve_secret_key_source};
 use crate::{DEFAULT_KEY_PASSWORD_ENV, NEW_KEY_PASSWORD_ENV, ensure, read_bounded_bytes};
-use cordis_integrity::{Blake3Hash, KeyRoles, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, PostcardCodec as _, TrustStore, TrustStoreUpdate, Zeroizing};
+use cordis_integrity::{
+  Blake3Hash, KeyRoles, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, PostcardCodec as _, TrustStore, TrustStoreUpdate, Zeroizing, ser_blake3_hex, ser_blake3_hex_slice, ser_opt_blake3_hex,
+};
 use cordis_package_wasm::parse_blake3_hex;
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_UPDATE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-
-fn ser_blake3_hex_vec<S: serde::Serializer>(hashes: &[Blake3Hash], s: S) -> Result<S::Ok, S::Error> {
-  use serde::ser::SerializeSeq;
-  let mut seq = s.serialize_seq(Some(hashes.len()))?;
-  for h in hashes {
-    seq.serialize_element(&h.to_hex())?;
-  }
-  seq.end()
-}
 
 pub(crate) fn now_unix_secs(at_method: &'static str) -> Result<u64, String> {
   cordis_integrity::current_unix_secs(at_method).map_err(|e| e.to_string())
@@ -103,7 +96,7 @@ pub struct TrustInspectOutput {
   pub store_path: PathBuf,
   pub version: u64,
   pub active_keys: Vec<TrustKeyEntry>,
-  #[serde(serialize_with = "ser_blake3_hex_vec")]
+  #[serde(serialize_with = "ser_blake3_hex_slice")]
   pub revoked_key_ids: Vec<Blake3Hash>,
 }
 

@@ -4,7 +4,7 @@ use crate::{
   runtime::WasmRpcCallerContext,
   wire::services::kv::{KvCasResult, KvListKeysPageResponse, KvSetEntry, KvVersionedValue},
 };
-use cordis_core::lock::{lock, read, write};
+use cordis_core::lock::{lock, read, try_lock, try_write, write};
 use cordis_integrity::{fxhash::FxHashMap, postcard_varint_len};
 use std::{
   cmp::Reverse,

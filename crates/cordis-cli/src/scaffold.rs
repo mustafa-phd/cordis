@@ -780,11 +780,11 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
   }
   let mut created_ancestors: Vec<PathBuf> = Vec::new();
   if matches!(st, NotFound) {
-    let mut cur = target_dir.clone();
+    let mut cur: &Path = &target_dir;
     while cur != manifest_dir && !cur.exists() {
-      created_ancestors.push(cur.clone());
+      created_ancestors.push(cur.to_path_buf());
       let Some(p) = cur.parent() else { break };
-      cur = p.to_path_buf();
+      cur = p;
     }
   }
   prepare_dir(&target_dir, &manifest_dir, &rel_dir, &st, false)?;

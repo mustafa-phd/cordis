@@ -442,7 +442,7 @@ impl H1HeadScanState {
     Ok(())
   }
 
-  fn feed_pages(&mut self, pages: &ntex::util::BytePages, pending_req_is_head: &mut VecDeque<bool>) -> HeadScanOutcome {
+  fn feed_pages(&mut self, pages: &BytePages, pending_req_is_head: &mut VecDeque<bool>) -> HeadScanOutcome {
     for slice in pages.iter() {
       if self.feed_slice(slice, pending_req_is_head).is_err() {
         return if self.method_is_head == Some(false) {

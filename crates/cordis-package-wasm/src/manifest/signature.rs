@@ -258,7 +258,7 @@ pub(crate) type VerifiedSigCacheKey = (Blake3Hash, Blake3Hash, Blake3Hash);
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type VerifiedProvenanceCacheKey = (Blake3Hash, Blake3Hash, u64, u64);
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verified_provenance_cache_key(envelope: &DsseEnvelope, artifact_digest: Blake3Hash, trust_store_gen: u64, subject_name: Option<&str>) -> VerifiedProvenanceCacheKey {
+fn verified_provenance_cache_key(envelope: &DsseEnvelope, artifact_digest: Blake3Hash, trust_store_gen: u64, subject_name: Option<&str>) -> VerifiedProvenanceCacheKey {
   let mut h = Blake3Hasher::new();
   h.update(b"cordis:wasm:prov-cache:v1\0").update_len_prefixed(envelope.payload_type.as_bytes()).update_len_prefixed(envelope.payload.as_bytes());
   for sig in &envelope.signatures {

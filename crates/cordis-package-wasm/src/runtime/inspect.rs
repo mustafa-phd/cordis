@@ -1,13 +1,9 @@
 use super::engine::{build_inspection_engine_and_linker, validate_wasm_component_header};
 use crate::{error::WasmHostError, manifest::WasmPluginManifest};
-use cordis_integrity::{Blake3Hash, blake3_hash};
+use cordis_integrity::{Blake3Hash, blake3_hash, ser_blake3_hex};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, path::Path};
 use wasmtime::component::{Component as WasmComponent, types::ComponentItem};
-
-fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
-  s.serialize_str(&hash.to_hex())
-}
 
 /// Target Cordis or WASI world detected from a component's exported WIT interfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]

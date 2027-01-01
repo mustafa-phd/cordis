@@ -19,7 +19,7 @@ use crate::{
   intercept::UrlPrefixTrie,
   path::{
     append_encoded_segments, assert_location, ensure_trailing_slash, is_hierarchical, is_trailing_dir, is_windows_drive_pipe, needs_name_encode, next_temp_hex, next_temp_name, normalize_prefix,
-    percent_decode_segment, push_encoded_path, resolve_path, split_parent_leaf,
+    percent_decode_segment, push_encoded_path, resolve_path, split_parent_leaf, strip_trailing_slash,
   },
 };
 use cordis_core::{
@@ -61,13 +61,6 @@ pub(crate) fn join_rel_into(buf: &mut String, prefix: &str, name: &str) {
   buf.push_str(prefix);
   buf.push('/');
   buf.push_str(name);
-}
-pub(super) fn strip_trailing_slash(url: &Url) -> Url {
-  let mut u = url.clone();
-  if is_trailing_dir(url) {
-    u.set_path(url.path().trim_end_matches('/'));
-  }
-  u
 }
 pub(super) fn decoded_leaf(url: &Url, trim_slash: bool) -> String {
   let path = if trim_slash { url.path().trim_end_matches('/') } else { url.path() };

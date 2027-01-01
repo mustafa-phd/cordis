@@ -203,21 +203,9 @@ impl KvInner {
     read(&self.stores).snapshot()
   }
   pub(super) fn try_purge_bucket(&self, bucket: &BucketSlot, now: Instant) -> Option<usize> {
-    let _wguard = if self.has_backends.load(Ordering::Acquire) {
-      match bucket.write_mu.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-      }
-    } else {
-      None
-    };
+    let _wguard = if self.has_backends.load(Ordering::Acquire) { Some(try_lock(&bucket.write_mu)?) } else { None };
     let (rk, rb, bytes) = {
-      let mut g = match bucket.data.try_write() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-      };
+      let mut g = try_write(&bucket.data)?;
       let (rk, rb) = if g.expiry_heap.is_empty() { (0, 0) } else { g.purge_expired(now) };
       (rk, rb, g.bytes)
     };

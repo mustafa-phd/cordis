@@ -59,20 +59,7 @@ impl IncomingBodyStream {
 #[cfg(feature = "std")]
 impl std::io::Read for IncomingBodyStream {
   fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-    if buf.is_empty() {
-      return Ok(0);
-    }
-    loop {
-      match self.next_chunk(buf.len()).map_err(|e| std::io::Error::other(e.to_string()))? {
-        Some(chunk) if chunk.is_empty() => continue,
-        Some(chunk) => {
-          let n = chunk.len().min(buf.len());
-          buf[..n].copy_from_slice(&chunk[..n]);
-          return Ok(n);
-        }
-        None => return Ok(0),
-      }
-    }
+    crate::read_chunked_into(buf, |n| self.next_chunk(n))
   }
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
@@ -92,15 +79,11 @@ pub struct OutgoingBodyWriter {
   slot: Rc<RefCell<NativeResponseSlot>>,
 }
 impl OutgoingBodyWriter {
-  pub fn write_chunk(&mut self, mut rem: &[u8]) -> Result<(), HttpError> {
+  pub fn write_chunk(&mut self, rem: &[u8]) -> Result<(), HttpError> {
     if rem.is_empty() || self.suppress_body {
       return Ok(());
     }
-    while !rem.is_empty() {
-      let n = self.write_single_chunk(rem)?;
-      rem = &rem[n..];
-    }
-    self.flush_stream()
+    crate::write_chunked_and_flush(self, rem, Self::write_single_chunk, Self::flush_stream)
   }
   pub fn write_str(&mut self, text: &str) -> Result<(), HttpError> {
     self.write_chunk(text.as_bytes())

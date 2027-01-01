@@ -201,7 +201,7 @@ impl HmrHttpControl {
       Connected { latest_seq: u64 },
       FullReload { reason: String },
       Reloaded { path: String, plugin_name: String, replaced_fibers: usize },
-      Failed { path: String, error: super::ReloadError },
+      Failed { path: String, error: ReloadError },
       Skipped { path: String, reason: String },
       Custom { event: String, payload: String },
       CssUpdated { path: String, href: String, timestamp_ms: u64 },

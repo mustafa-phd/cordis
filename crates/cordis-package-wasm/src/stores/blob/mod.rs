@@ -209,6 +209,7 @@ pub(crate) fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result
   Ok((start, eff_end - start + 1))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct QuotaTotals {
   pub(super) bytes: u64,
   pub(super) in_flight_bytes: u64,

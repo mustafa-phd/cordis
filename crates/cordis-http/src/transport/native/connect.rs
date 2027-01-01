@@ -88,15 +88,15 @@ where
       }
     }
     let ev = future::poll_fn(|cx| {
-      if let std::task::Poll::Ready(Some(res)) = in_flight.poll_next_unpin(cx) {
-        return std::task::Poll::Ready(Ok(res));
+      if let Poll::Ready(Some(res)) = in_flight.poll_next_unpin(cx) {
+        return Poll::Ready(Ok(res));
       }
       if let Some(t) = timer.as_mut()
         && t.as_mut().poll(cx).is_ready()
       {
-        return std::task::Poll::Ready(Err(()));
+        return Poll::Ready(Err(()));
       }
-      std::task::Poll::Pending
+      Poll::Pending
     })
     .await;
     match ev {
@@ -519,17 +519,17 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
 }
 macro_rules! attach_connector {
   ($b:expr, $method:ident, $base:expr, $h2_wrap:ident, $force_h2:expr, $timeout:expr, $registry:expr, $req_trailers:expr, $capture_trailers:expr, $need_h1_wire:expr) => {{
-    let (b, base, timeout) = ($b, $base, $timeout);
+    let (b, base, timeout, req_trailers) = ($b, $base, $timeout, $req_trailers);
     if $force_h2 {
-      if $req_trailers.is_none() {
+      if req_trailers.is_none() {
         b.$method(TimeoutConnector($h2_wrap(base), timeout))
       } else {
-        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers: $req_trailers, capture_trailers: $capture_trailers }), timeout))
+        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers, capture_trailers: $capture_trailers }), timeout))
       }
     } else if !$need_h1_wire {
       b.$method(TimeoutConnector(base, timeout))
     } else {
-      b.$method(TimeoutConnector(TrailerWireConnector { inner: base, registry: $registry, req_trailers: $req_trailers, capture_trailers: $capture_trailers }, timeout))
+      b.$method(TimeoutConnector(TrailerWireConnector { inner: base, registry: $registry, req_trailers, capture_trailers: $capture_trailers }, timeout))
     }
   }};
 }

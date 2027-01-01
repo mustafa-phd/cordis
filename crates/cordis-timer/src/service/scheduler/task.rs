@@ -82,7 +82,7 @@ pub(in crate::service) enum RunOutcome {
   TimedOut(Duration),
 }
 
-pub(super) fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, min_exclusive_ms: Option<i64>) -> Option<i64> {
+fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, min_exclusive_ms: Option<i64>) -> Option<i64> {
   let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
   if let Some(cal) = state.exclusion_calendar() {
     cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, end_at_ms)
@@ -192,8 +192,8 @@ impl RepeatSpec {
       Self::Cron(..) | Self::Custom(..) => saved_rem.map_or(NextSchedule::Cursor(now_ms), |delay| NextSchedule::Delay(delay, now.checked_add(delay))),
     }
   }
-  pub(super) fn plan(&mut self, state: &JobState, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
-    match next {
+  pub(super) fn plan(&mut self, state: &JobState, now: Instant, now_ms: i64, next: &NextSchedule) -> Option<RepeatPlan> {
+    match *next {
       NextSchedule::Delay(delay, logical) => {
         let period_ms = match self {
           Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0),

@@ -389,3 +389,43 @@ fn inject_iter_reports_required_and_optional_entries() {
   let overwritten = inject.with_name("alpha").optional_name("beta");
   assert_eq!(overwritten.iter().collect::<Vec<_>>(), vec![("alpha", true), ("beta", false), ("gamma", true)]);
 }
+
+#[test]
+fn lock_try_lock_and_try_write_handle_contention_and_poison() {
+  use cordis_core::lock::{try_lock, try_write};
+  use std::sync::{Mutex, RwLock};
+
+  let mu = Mutex::new(10u32);
+  {
+    let mut g = try_lock(&mu).expect("uncontended mutex");
+    assert!(try_lock(&mu).is_none());
+    *g = 20;
+  }
+  assert_eq!(*try_lock(&mu).unwrap(), 20);
+
+  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut g = mu.lock().unwrap();
+    *g = 30;
+    panic!("poison mutex");
+  }));
+  assert_eq!(*try_lock(&mu).expect("recover poisoned mutex"), 30);
+
+  let rw = RwLock::new(1u32);
+  {
+    let _r = rw.read().unwrap();
+    assert!(try_write(&rw).is_none());
+  }
+  {
+    let mut g = try_write(&rw).expect("uncontended rwlock");
+    assert!(try_write(&rw).is_none());
+    *g = 2;
+  }
+  assert_eq!(*try_write(&rw).unwrap(), 2);
+
+  let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let mut g = rw.write().unwrap();
+    *g = 3;
+    panic!("poison rwlock");
+  }));
+  assert_eq!(*try_write(&rw).expect("recover poisoned rwlock"), 3);
+}

@@ -25,6 +25,32 @@ pub mod rpc;
 pub mod runtime;
 pub mod wasi_cloud;
 pub mod wasi_http;
+#[cfg(feature = "std")]
+pub(crate) fn read_chunked_into<E: core::fmt::Display>(buf: &mut [u8], mut next_chunk: impl FnMut(usize) -> Result<Option<Vec<u8>>, E>) -> std::io::Result<usize> {
+  if buf.is_empty() {
+    return Ok(0);
+  }
+  loop {
+    match next_chunk(buf.len()).map_err(|e| std::io::Error::other(e.to_string()))? {
+      Some(chunk) if chunk.is_empty() => continue,
+      Some(chunk) => {
+        let n = chunk.len().min(buf.len());
+        buf[..n].copy_from_slice(&chunk[..n]);
+        return Ok(n);
+      }
+      None => return Ok(0),
+    }
+  }
+}
+pub(crate) fn write_chunked_and_flush<W, E>(
+  writer: &mut W, mut rem: &[u8], mut write_single: impl FnMut(&mut W, &[u8]) -> Result<usize, E>, flush: impl FnOnce(&mut W) -> Result<(), E>,
+) -> Result<(), E> {
+  while !rem.is_empty() {
+    let n = write_single(writer, rem)?;
+    rem = &rem[n..];
+  }
+  flush(writer)
+}
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]

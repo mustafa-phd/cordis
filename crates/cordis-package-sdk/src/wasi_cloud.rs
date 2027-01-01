@@ -1225,20 +1225,7 @@ pub mod blobstore {
   #[cfg(feature = "std")]
   impl std::io::Read for IncomingValueStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-      if buf.is_empty() {
-        return Ok(0);
-      }
-      loop {
-        match self.next_chunk(buf.len()).map_err(|e| std::io::Error::other(e.to_string()))? {
-          Some(chunk) if chunk.is_empty() => continue,
-          Some(chunk) => {
-            let n = chunk.len().min(buf.len());
-            buf[..n].copy_from_slice(&chunk[..n]);
-            return Ok(n);
-          }
-          None => return Ok(0),
-        }
-      }
+      crate::read_chunked_into(buf, |n| self.next_chunk(n))
     }
   }
 
@@ -1321,15 +1308,11 @@ pub mod blobstore {
       sink.borrow_mut().extend_from_slice(&buf[..n]);
       Ok(n)
     }
-    pub fn write_chunk(&mut self, mut rem: &[u8]) -> Result<(), BlobError> {
+    pub fn write_chunk(&mut self, rem: &[u8]) -> Result<(), BlobError> {
       if rem.is_empty() {
         return self.write_single_chunk(rem).map(|_| ());
       }
-      while !rem.is_empty() {
-        let n = self.write_single_chunk(rem)?;
-        rem = &rem[n..];
-      }
-      self.flush()
+      crate::write_chunked_and_flush(self, rem, Self::write_single_chunk, Self::flush)
     }
   }
 

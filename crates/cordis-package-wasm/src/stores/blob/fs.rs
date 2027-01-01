@@ -348,13 +348,10 @@ impl BlobWriteStream for FsBlobWriteStream {
       qs.reserve_in_flight(&self.quotas, (&self.container, self.container_generation), &self.object, current_existing, next_written, delta)?;
       self.reserved_bytes = self.reserved_bytes.saturating_add(delta);
     }
-    let file = match self.file.as_mut() {
-      Some(f) => f,
-      None => {
-        lock(&self.quota_state).release_in_flight_bytes(&self.container, self.container_generation, delta);
-        self.reserved_bytes = self.reserved_bytes.saturating_sub(delta);
-        return Err("blob write stream closed".to_owned());
-      }
+    let Some(file) = self.file.as_mut() else {
+      lock(&self.quota_state).release_in_flight_bytes(&self.container, self.container_generation, delta);
+      self.reserved_bytes = self.reserved_bytes.saturating_sub(delta);
+      return Err("blob write stream closed".to_owned());
     };
     if let Err(e) = file.write_all(chunk) {
       lock(&self.quota_state).release_in_flight_bytes(&self.container, self.container_generation, delta);

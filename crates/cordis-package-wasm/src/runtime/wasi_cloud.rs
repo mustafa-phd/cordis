@@ -76,7 +76,7 @@ impl WasiCloudResourceTracker {
     self.live_handles.load(Ordering::Acquire)
   }
   #[inline]
-  pub(super) fn dec(&mut self) {
+  pub(super) fn dec(&self) {
     let _ = self.live_handles.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
   }
   #[inline]
@@ -84,17 +84,17 @@ impl WasiCloudResourceTracker {
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     WasiCloudResourceGuard { live_handles: Arc::clone(&self.live_handles) }
   }
-  pub(super) fn push<T: 'static + Send>(&mut self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
+  pub(super) fn push<T: 'static + Send>(&self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     Ok(res)
   }
-  pub(super) fn take_owned<T: 'static + Send>(&mut self, table: &mut ResourceTable, res: Resource<T>) -> Result<T, wasmtime_wasi::ResourceTableError> {
+  pub(super) fn take_owned<T: 'static + Send>(&self, table: &mut ResourceTable, res: Resource<T>) -> Result<T, wasmtime_wasi::ResourceTableError> {
     let val = table.delete(res)?;
     self.dec();
     Ok(val)
   }
-  pub(super) fn drop_rep<T: 'static + Send>(&mut self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {
+  fn drop_rep<T: 'static + Send>(&self, table: &mut ResourceTable, rep: u32) -> wasmtime::Result<()> {
     let _ = self.take_owned(table, Resource::<T>::new_own(rep))?;
     Ok(())
   }

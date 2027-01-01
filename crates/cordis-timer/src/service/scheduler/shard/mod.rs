@@ -94,7 +94,7 @@ impl JobRecord {
   }
   fn plan_repeat_body(&mut self, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
     let JobBody::Repeat(rb) = &mut self.body else { return None };
-    let plan = rb.spec.plan(&self.state, now, now_ms, next)?;
+    let plan = rb.spec.plan(&self.state, now, now_ms, &next)?;
     self.remaining_delay = plan.remaining;
     self.rec_flags = if plan.wc_anchored { REC_FLAG_WC_ANCHORED } else { 0 };
     self.state.set_next_run_ms(plan.target_ms);

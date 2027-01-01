@@ -176,9 +176,9 @@ impl TemplateWatcher {
       let (keys, root_keys) = ([Some(path.as_path()), alt_raw.as_deref(), alt_canon.as_deref(), rel_path.as_deref()], [Some(raw_root.as_path()), canon_ref, prev_ref]);
       let from_keys = from_path.as_deref().zip(from_resolved.as_ref()).map(|(fp, (_, rel, ar, ac))| [Some(fp), ar.as_deref(), ac.as_deref(), rel.as_deref()]);
       let evict_dir =
-        |prefixes: &[Option<&Path>], include_relative, check_first, non_empty| TemplateCache::apply_watch_evict(&cache, WatchEvict::Dir { prefixes, include_relative, check_first, non_empty });
+        |prefixes: &[Option<&Path>], include_relative, check_first, non_empty| TemplateCache::apply_watch_evict(&cache, &WatchEvict::Dir { prefixes, include_relative, check_first, non_empty });
       let evict_root = || evict_dir(&root_keys, true, false, false);
-      let evict_paths = |p: &[Option<&Path>]| TemplateCache::apply_watch_evict(&cache, WatchEvict::Paths(p));
+      let evict_paths = |p: &[Option<&Path>]| TemplateCache::apply_watch_evict(&cache, &WatchEvict::Paths(p));
       let inv = match ev.kind {
         WatchEventKind::RemoveDir | WatchEventKind::Any | WatchEventKind::CreateDir if is_root => {
           if ev.kind == WatchEventKind::RemoveDir || evict_on_modify {

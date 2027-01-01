@@ -380,7 +380,7 @@ impl Bindings {
   pub(crate) fn try_for_each_entry<E>(&self, mut f: impl FnMut(&str, &LogValue) -> Result<(), E>) -> Result<(), E> {
     if let Some(entries) = self.single_slice() { entries.iter().try_for_each(|(k, v)| f(k, v)) } else { self.iter().try_for_each(|(k, v)| f(k, v)) }
   }
-  pub(crate) fn prepare_validated<E>(&self, mut check: impl FnMut(&LogValue) -> Result<(), E>) -> Result<PreparedBindings<'_>, E> {
+  fn prepare_validated<E>(&self, mut check: impl FnMut(&LogValue) -> Result<(), E>) -> Result<PreparedBindings<'_>, E> {
     if let Some(entries) = self.single_slice() {
       for (_, v) in entries {
         check(v)?;
@@ -526,7 +526,7 @@ impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
   }
 }
 
-pub(crate) enum PreparedBindings<'a> {
+enum PreparedBindings<'a> {
   Single(&'a [(String, LogValue)]),
   Merged(Vec<(&'a str, &'a LogValue)>),
 }

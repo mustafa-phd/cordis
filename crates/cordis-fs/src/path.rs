@@ -132,6 +132,13 @@ fn is_root_path(url: &Url) -> bool {
 pub(crate) fn is_trailing_dir(url: &Url) -> bool {
   is_hierarchical(url) && !is_root_path(url) && url.path().ends_with('/')
 }
+pub fn strip_trailing_slash(url: &Url) -> Url {
+  let mut u = url.clone();
+  if is_trailing_dir(url) {
+    u.set_path(url.path().trim_end_matches('/'));
+  }
+  u
+}
 pub(crate) fn split_parent_leaf(url: &Url) -> Option<(Url, String, bool)> {
   (is_hierarchical(url) && !is_root_path(url)).then_some(())?;
   let (path, tr) = (url.path(), url.path().ends_with('/'));
