@@ -1,6 +1,10 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 mod error;
+#[cfg(feature = "http")]
+mod http_interop;
 mod transport;
+#[cfg(feature = "http")]
+pub use ::http;
 use alloc::{format, string::String, vec::Vec};
 use cordis_package_wasm::wire::codec::{decode, encode};
 pub use cordis_package_wasm::wire::services::http::HttpHeaders;
@@ -11,6 +15,8 @@ use core::{fmt, str::Utf8Error};
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
+#[cfg(feature = "http")]
+pub use http_interop::{headers_from_http_map, headers_to_http_map};
 use serde::{Serialize, de::DeserializeOwned};
 #[doc(hidden)]
 pub use transport::__wait_all_with;
