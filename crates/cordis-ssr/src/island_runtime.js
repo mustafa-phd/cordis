@@ -193,7 +193,8 @@ if (!customElements.get('cordis-island')) {
             t._x()
             t._y()
           }
-          if (!t._k && qs.length < 16) qs.push({ t: evObj && evObj.target ? evObj.target : t, e: evObj })
+          if (!t._k && qs.length < 16)
+            qs.push({ t: evObj && evObj.target ? evObj.target : t, e: evObj })
         }
         for (let i = 0; i < es.length; i++) add.call(t, es[i], f, true)
         t._i = [es, f]
@@ -219,7 +220,12 @@ if (!customElements.get('cordis-island')) {
           const tgt = qs[i].t,
             evObj = qs[i].e
           if (!tgt || !evObj) continue
-          const ok = tgt === this ? this.isConnected : tgt.isConnected !== false && typeof this.contains === 'function' && this.contains(tgt)
+          const ok =
+            tgt === this
+              ? this.isConnected
+              : tgt.isConnected !== false &&
+                typeof this.contains === 'function' &&
+                this.contains(tgt)
           if (!ok) continue
           try {
             tgt.dispatchEvent(evObj)
