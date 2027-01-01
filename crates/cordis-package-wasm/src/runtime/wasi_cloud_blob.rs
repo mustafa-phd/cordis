@@ -364,6 +364,14 @@ fn complete_blocking_write(state_arc: &Arc<Mutex<OutgoingBlobState>>, store_bg: 
   write_done.notify_waiters();
 }
 
+fn run_blocking_write_chunk(
+  mut writer: Box<dyn BlobWriteStream>, bytes: Bytes, permit: tokio::sync::OwnedSemaphorePermit, chunk_res: Option<HostHeapReservation>,
+) -> (Box<dyn BlobWriteStream>, Result<(), String>) {
+  let (_permit, _chunk_res) = (permit, chunk_res);
+  let r = writer.write_chunk(&bytes);
+  (writer, r)
+}
+
 impl OutputStream for BlobOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
     let mut g = lock(&self.state);
@@ -398,7 +406,7 @@ impl OutputStream for BlobOutputStream {
         g.sink = OutgoingSink::StreamingInline { writer, reservation, cap };
         Ok(())
       }
-      OutgoingSink::StreamingIdle { mut writer, store, mut reservation, mut cap } => {
+      OutgoingSink::StreamingIdle { writer, store, mut reservation, mut cap } => {
         let chunk_res = if store.buffers_in_memory() { reservation.try_grow(bytes.len()).then_some(None) } else { g.budget.try_reserve(bytes.len()).map(Some) };
         let Some(chunk_res) = chunk_res else {
           store.spawn_blocking_drop(writer);
@@ -411,27 +419,15 @@ impl OutputStream for BlobOutputStream {
         match sem.clone().try_acquire_owned() {
           Ok(permit) => {
             tokio::task::spawn_blocking(move || {
-              let (_permit, _chunk_res) = (permit, chunk_res);
-              let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let r = writer.write_chunk(&bytes);
-                (writer, r)
-              })) {
-                Ok(pair) => Ok(pair),
-                Err(_) => Err("blobstore write task panicked".to_owned()),
-              };
+              let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run_blocking_write_chunk(writer, bytes, permit, chunk_res))).map_err(|_| "blobstore write task panicked".to_owned());
               complete_blocking_write(&state_arc, &store_bg, &write_done, outcome);
             });
           }
           Err(tokio::sync::TryAcquireError::NoPermits) => {
             tokio::spawn(async move {
               let res = match sem.acquire_owned().await {
-                Ok(permit) => tokio::task::spawn_blocking(move || {
-                  let (_permit, _chunk_res) = (permit, chunk_res);
-                  let r = writer.write_chunk(&bytes);
-                  (writer, r)
-                })
-                .await
-                .map_err(|e| format!("blobstore write task failed: {e}")),
+                Ok(permit) => tokio::task::spawn_blocking(move || run_blocking_write_chunk(writer, bytes, permit, chunk_res)).await.map_err(|e| format!("blobstore write task failed: {e}")),
                 Err(_) => {
                   store_bg.spawn_blocking_drop(writer);
                   Err("blobstore blocking executor closed".to_owned())

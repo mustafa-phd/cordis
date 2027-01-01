@@ -113,9 +113,8 @@ impl SqlStore {
     Ok(())
   }
 
-  fn validate_statement(&self, sql: &str, params: &[SqlValue]) -> Result<(), SqlError> {
-    let param_bytes = params.iter().fold(0usize, |acc, v| acc.saturating_add(v.encoded_byte_len()));
-    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)
+  fn params_byte_len(params: &[SqlValue]) -> usize {
+    params.iter().fold(0usize, |acc, v| acc.saturating_add(v.encoded_byte_len()))
   }
 
   fn validate_row_set(&self, row_set: &SqlRowSet) -> Result<usize, SqlError> {
@@ -129,13 +128,29 @@ impl SqlStore {
     Ok(total_bytes)
   }
 
+  async fn run_with_timeout<T>(&self, fut: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
+    tokio::time::timeout(self.effective_timeout(), fut).await.map_err(|_| SqlError::Timeout)?
+  }
+
   async fn run_guarded<T>(&self, fut: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
-    tokio::time::timeout(self.effective_timeout(), async {
-      let _permit = self.concurrency.acquire().await.map_err(|_| SqlError::Connection("sql store concurrency limiter closed".to_owned()))?;
-      fut.await
-    })
-    .await
-    .map_err(|_| SqlError::Timeout)?
+    self
+      .run_with_timeout(async {
+        let _permit = self.concurrency.acquire().await.map_err(|_| SqlError::Connection("sql store concurrency limiter closed".to_owned()))?;
+        fut.await
+      })
+      .await
+  }
+
+  async fn run_query_checked(&self, sql: &str, params: &[SqlValue], param_bytes: usize, fut: impl Future<Output = Result<SqlRowSet, SqlError>>) -> Result<(SqlRowSet, usize), SqlError> {
+    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
+    let rows = self.run_guarded(fut).await?;
+    let bytes = self.validate_row_set(&rows)?;
+    Ok((rows, bytes))
+  }
+
+  async fn run_execute_checked(&self, sql: &str, params: &[SqlValue], param_bytes: usize, fut: impl Future<Output = Result<SqlExecuteResult, SqlError>>) -> Result<SqlExecuteResult, SqlError> {
+    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
+    self.run_guarded(fut).await
   }
 
   pub async fn open(&self, database: &str) -> Result<String, SqlError> {
@@ -144,7 +159,7 @@ impl SqlStore {
   }
 
   pub async fn close_connection(&self, connection_id: &str) -> Result<(), SqlError> {
-    tokio::time::timeout(self.effective_timeout(), self.backend.close_connection(connection_id)).await.map_err(|_| SqlError::Timeout)?
+    self.run_with_timeout(self.backend.close_connection(connection_id)).await
   }
 
   pub(crate) async fn close_connection_without_timeout(&self, connection_id: &str) -> Result<(), SqlError> {
@@ -152,27 +167,19 @@ impl SqlStore {
   }
 
   pub async fn query(&self, connection_id: &str, sql: &str, params: &[SqlValue]) -> Result<SqlRowSet, SqlError> {
-    self.validate_statement(sql, params)?;
-    let rows = self.run_guarded(self.backend.query(connection_id, sql, params)).await?;
-    let _ = self.validate_row_set(&rows)?;
-    Ok(rows)
+    self.query_prevalidated(connection_id, sql, params, Self::params_byte_len(params)).await.map(|(rows, _)| rows)
   }
 
   pub(crate) async fn query_prevalidated(&self, connection_id: &str, sql: &str, params: &[SqlValue], param_bytes: usize) -> Result<(SqlRowSet, usize), SqlError> {
-    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
-    let rows = self.run_guarded(self.backend.query(connection_id, sql, params)).await?;
-    let bytes = self.validate_row_set(&rows)?;
-    Ok((rows, bytes))
+    self.run_query_checked(sql, params, param_bytes, self.backend.query(connection_id, sql, params)).await
   }
 
   pub async fn execute(&self, connection_id: &str, sql: &str, params: &[SqlValue]) -> Result<SqlExecuteResult, SqlError> {
-    self.validate_statement(sql, params)?;
-    self.run_guarded(self.backend.execute(connection_id, sql, params)).await
+    self.execute_prevalidated(connection_id, sql, params, Self::params_byte_len(params)).await
   }
 
   pub(crate) async fn execute_prevalidated(&self, connection_id: &str, sql: &str, params: &[SqlValue], param_bytes: usize) -> Result<SqlExecuteResult, SqlError> {
-    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
-    self.run_guarded(self.backend.execute(connection_id, sql, params)).await
+    self.run_execute_checked(sql, params, param_bytes, self.backend.execute(connection_id, sql, params)).await
   }
 
   pub async fn begin(&self, connection_id: &str) -> Result<String, SqlError> {
@@ -180,27 +187,19 @@ impl SqlStore {
   }
 
   pub async fn tx_query(&self, tx_id: &str, sql: &str, params: &[SqlValue]) -> Result<SqlRowSet, SqlError> {
-    self.validate_statement(sql, params)?;
-    let rows = self.run_guarded(self.backend.tx_query(tx_id, sql, params)).await?;
-    let _ = self.validate_row_set(&rows)?;
-    Ok(rows)
+    self.tx_query_prevalidated(tx_id, sql, params, Self::params_byte_len(params)).await.map(|(rows, _)| rows)
   }
 
   pub(crate) async fn tx_query_prevalidated(&self, tx_id: &str, sql: &str, params: &[SqlValue], param_bytes: usize) -> Result<(SqlRowSet, usize), SqlError> {
-    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
-    let rows = self.run_guarded(self.backend.tx_query(tx_id, sql, params)).await?;
-    let bytes = self.validate_row_set(&rows)?;
-    Ok((rows, bytes))
+    self.run_query_checked(sql, params, param_bytes, self.backend.tx_query(tx_id, sql, params)).await
   }
 
   pub async fn tx_execute(&self, tx_id: &str, sql: &str, params: &[SqlValue]) -> Result<SqlExecuteResult, SqlError> {
-    self.validate_statement(sql, params)?;
-    self.run_guarded(self.backend.tx_execute(tx_id, sql, params)).await
+    self.tx_execute_prevalidated(tx_id, sql, params, Self::params_byte_len(params)).await
   }
 
   pub(crate) async fn tx_execute_prevalidated(&self, tx_id: &str, sql: &str, params: &[SqlValue], param_bytes: usize) -> Result<SqlExecuteResult, SqlError> {
-    self.validate_statement_with_param_bytes(sql, params.len(), param_bytes)?;
-    self.run_guarded(self.backend.tx_execute(tx_id, sql, params)).await
+    self.run_execute_checked(sql, params, param_bytes, self.backend.tx_execute(tx_id, sql, params)).await
   }
 
   pub async fn commit(&self, tx_id: &str) -> Result<(), SqlError> {
@@ -208,7 +207,7 @@ impl SqlStore {
   }
 
   pub async fn rollback(&self, tx_id: &str) -> Result<(), SqlError> {
-    tokio::time::timeout(self.effective_timeout(), self.backend.rollback(tx_id)).await.map_err(|_| SqlError::Timeout)?
+    self.run_with_timeout(self.backend.rollback(tx_id)).await
   }
 
   pub(crate) async fn rollback_without_timeout(&self, tx_id: &str) -> Result<(), SqlError> {

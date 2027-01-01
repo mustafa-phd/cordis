@@ -450,3 +450,50 @@ async fn otlp_exporter_nonblocking_concurrent_flush_and_direct_protobuf_json() {
   stalled_server.abort();
   metrics_server.abort();
 }
+
+#[tokio::test]
+async fn otlp_exporter_never_leaks_vendor_headers_on_redirect_and_blocks_remote_to_loopback() {
+  let (target_url, target_captured, target_server) = spawn_mock_otlp_collector().await;
+
+  // 1. Custom vendor API keys / auth headers must never be forwarded across 307/308 redirects.
+  for status_line in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect server");
+    let redir_port = redir_listener.local_addr().unwrap().port();
+    let loc = format!("{target_url}/v1/traces");
+    let status = status_line.to_owned();
+    let redir_server = tokio::spawn(async move {
+      while let Ok((mut stream, _)) = redir_listener.accept().await {
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let resp = format!("HTTP/1.1 {status}\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(resp.as_bytes()).await;
+      }
+    });
+
+    let cfg = OtlpExporterConfig::new(format!("http://127.0.0.1:{redir_port}"))
+      .with_header("Authorization", "Bearer top-secret-token")
+      .with_header("DD-API-KEY", "dd-secret-key-123")
+      .with_header("x-api-key", "vendor-secret-key-456")
+      .with_batch_size(1)
+      .with_export_timeout(Duration::from_secs(2));
+    let exporter = OtlpExporterHandle::start(cfg).expect("start redirect header exporter");
+    exporter.record_span(&dummy_span("secret-span"));
+    exporter.flush().await;
+    assert_eq!(exporter.dropped_records(), 1, "{status_line} redirect must drop batch");
+    assert!(target_captured.lock().unwrap().is_empty(), "{status_line} redirect must not forward payload or vendor auth headers to target");
+    exporter.shutdown().await;
+    redir_server.abort();
+  }
+
+  // 2. When allow_loopback is disabled (the remote_http policy), loopback targets are rejected immediately.
+  let mut remote_cfg = OtlpExporterConfig::new(&target_url).with_header("Authorization", "Bearer remote-only-secret").with_batch_size(1).with_export_timeout(Duration::from_secs(2));
+  remote_cfg.allow_loopback = false;
+  let remote_exporter = OtlpExporterHandle::start(remote_cfg).expect("start remote-policy exporter");
+  remote_exporter.record_span(&dummy_span("loopback-blocked"));
+  remote_exporter.flush().await;
+  assert_eq!(remote_exporter.dropped_records(), 1, "remote_http must reject loopback collector target");
+  assert!(target_captured.lock().unwrap().is_empty(), "remote_http must never transmit headers or payload to loopback target");
+  remote_exporter.shutdown().await;
+
+  target_server.abort();
+}

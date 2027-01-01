@@ -27,7 +27,7 @@ use std::collections::HashSet;
 pub const WASM_MANIFEST_SIDECAR_EXT: &str = "postcard";
 pub const DEFAULT_MAX_SIDECAR_MANIFEST_BYTES: usize = 64 * 1024;
 
-pub(super) fn inv(msg: impl Into<String>) -> WasmHostError {
+fn inv(msg: impl Into<String>) -> WasmHostError {
   WasmHostError::InvalidManifest(msg.into())
 }
 

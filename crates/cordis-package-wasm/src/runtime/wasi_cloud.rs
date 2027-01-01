@@ -73,7 +73,7 @@ impl WasiCloudResourceTracker {
     self.live_handles.load(Ordering::Acquire)
   }
   #[inline]
-  pub(super) fn dec(&self) {
+  fn dec(&self) {
     let _ = self.live_handles.try_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
   }
   #[inline]
@@ -81,7 +81,7 @@ impl WasiCloudResourceTracker {
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     WasiCloudResourceGuard { live_handles: Arc::clone(&self.live_handles) }
   }
-  pub(super) fn push<T: 'static + Send>(&self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
+  fn push<T: 'static + Send>(&self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     Ok(res)
@@ -711,9 +711,6 @@ fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
   }
   Some(raw.to_owned())
 }
-fn normalize_otel_attr_value(raw: &str, max_bytes: usize) -> String {
-  if max_bytes == 0 { String::new() } else { trunc_str(raw, max_bytes) }
-}
 fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<U>,
 ) -> wasmtime::Result<Vec<U>> {
@@ -730,7 +727,7 @@ fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
 fn lift_bounded_otel_attrs(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize) -> wasmtime::Result<Vec<(String, String)>> {
   lift_bounded_map(store, list, max_attrs, |store, kv| {
     let k = trunc_str(&kv.key.to_str(&*store)?, max_str);
-    let v = normalize_otel_attr_value(&kv.value.to_str(&*store)?, max_str);
+    let v = trunc_str(&kv.value.to_str(&*store)?, max_str);
     Ok((k, v))
   })
 }
@@ -873,7 +870,7 @@ fn build_bounded_guest_log_record(store: &mut wasmtime::StoreContextMut<'_, Wasm
     (st.max_span_attributes, st.max_span_string_bytes)
   };
   let severity_text = data.severity_text.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
-  let body = data.body.map(|s| Ok::<_, wasmtime::Error>(normalize_otel_attr_value(&s.to_str(&*store)?, max_str))).transpose()?;
+  let body = data.body.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
   let event_name = data.event_name.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
   let attributes = match data.attributes {
     Some(ref list) => lift_bounded_otel_attrs(store, list, max_attrs, max_str)?,

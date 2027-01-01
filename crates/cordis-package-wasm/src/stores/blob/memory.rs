@@ -1,6 +1,6 @@
 use super::{
   BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaLedger, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
-  check_object_size, check_put_quotas, now_unix_secs, resolve_inclusive_range,
+  check_object_size, check_put_quotas, now_unix_secs, resolve_inclusive_range, take_active_stream_bytes,
 };
 use cordis_core::lock::{read, write};
 use cordis_http::Bytes;
@@ -161,9 +161,7 @@ struct MemoryBlobWriteStream {
 
 impl Drop for MemoryBlobWriteStream {
   fn drop(&mut self) {
-    if self.active {
-      self.active = false;
-      let reserved = std::mem::take(&mut self.reserved_bytes);
+    if let Some(reserved) = take_active_stream_bytes(&mut self.active, &mut self.reserved_bytes) {
       write(&self.state).release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
   }
@@ -186,9 +184,7 @@ impl BlobWriteStream for MemoryBlobWriteStream {
   }
   fn finish(mut self: Box<Self>) -> Result<(), String> {
     let mut s = write(&self.state);
-    if self.active {
-      self.active = false;
-      let reserved = std::mem::take(&mut self.reserved_bytes);
+    if let Some(reserved) = take_active_stream_bytes(&mut self.active, &mut self.reserved_bytes) {
       s.release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
     s.container_with_gen(&self.container, self.container_generation)?;

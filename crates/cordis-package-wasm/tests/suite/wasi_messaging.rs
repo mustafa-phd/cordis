@@ -305,6 +305,13 @@ fn build_wasi_messaging_drop_trap_component() -> Vec<u8> {
           (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0)) (then (unreachable)))
           (local.set $client (i32.load (i32.const 516)))
           (local.set $mode (i32.load8_u (local.get $mp)))
+          ;; 'k' (107): keep client open in resource table without disconnect or drop_client
+          (if (i32.eq (local.get $mode) (i32.const 107))
+            (then
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 80))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
           ;; 'd' (100): drop client without calling disconnect
           (if (i32.eq (local.get $mode) (i32.const 100))
             (then
@@ -396,6 +403,74 @@ async fn wasi_messaging_client_drop_and_trap_disconnect_broker() {
   // Connection "mem-1" was created and dropped; disconnecting it again must report already disconnected.
   assert!(mem.disconnect("mem-1").await.is_err(), "dropped MemoryMessagingBackend connection must already be removed");
   mfiber.dispose().await.expect("dispose mem");
+}
+
+#[tokio::test]
+async fn wasi_messaging_client_drop_outside_tokio_runtime_disconnects_via_captured_handle() {
+  let connects = Arc::new(AtomicUsize::new(0));
+  let disconnects = Arc::new(AtomicUsize::new(0));
+  let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+  let broker = MessagingBroker::new(TrackingDisconnectBackend {
+    next_id: Arc::new(AtomicUsize::new(0)),
+    connects: Arc::clone(&connects),
+    disconnects: Arc::clone(&disconnects),
+    disconnect_notify: Arc::clone(&disconnect_notify),
+  });
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["drop.topic"]).expect("allow topics");
+  let wasm = build_wasi_messaging_drop_trap_component();
+  let (ctx, fiber, handle) = load_messaging_handle(&loader, "drop-off-runtime-msg", wasm).await.expect("load drop-off-runtime");
+
+  // Keep a connected client open in the instance's resource table.
+  assert_eq!(handle.call_service_bytes("svc", "keep_open", b"").await.expect("keep_open"), b"ok");
+  assert_eq!(connects.load(Ordering::Acquire), 1);
+  assert_eq!(disconnects.load(Ordering::Acquire), 0);
+
+  // Dispose and drop the plugin on a plain OS thread with NO Tokio runtime context so
+  // WasiMessagingClient::drop executes outside Tokio and must use its captured runtime handle.
+  struct ThreadWaker(std::thread::Thread);
+  impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+      self.0.unpark();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.unpark();
+    }
+  }
+  let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+  std::thread::spawn(move || {
+    assert!(tokio::runtime::Handle::try_current().is_err(), "drop thread must not have a Tokio runtime context");
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fiber.dispose());
+    loop {
+      match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(res) => {
+          res.expect("dispose on non-Tokio thread");
+          break;
+        }
+        std::task::Poll::Pending => std::thread::park(),
+      }
+    }
+    drop(handle);
+    drop(ctx);
+    let _ = dropped_tx.send(());
+  });
+  dropped_rx.await.expect("drop thread must finish");
+
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let notified = disconnect_notify.notified();
+      if disconnects.load(Ordering::Acquire) >= 1 {
+        break;
+      }
+      notified.await;
+    }
+  })
+  .await
+  .expect("WasiMessagingClient::drop must disconnect via captured runtime handle even outside Tokio context");
+
+  assert_eq!(connects.load(Ordering::Acquire), 1);
+  assert_eq!(disconnects.load(Ordering::Acquire), 1);
 }
 
 fn build_wasi_messaging_metadata_bounds_component() -> Vec<u8> {

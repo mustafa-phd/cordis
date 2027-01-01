@@ -465,13 +465,14 @@ loader_cap_builders!(
 );
 impl WasmPluginLoader {
   fn verify_manifest_signature_with_store(
-    &self, trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
+    &self, trust_store: &TrustStore, m: &WasmPluginManifest, fallback_name: Option<&str>, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
   ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    let trimmed = m.name.trim();
-    let expected_name = (!trimmed.is_empty()).then_some(trimmed).filter(|_| env.body.plugin_name.is_some());
-    verify_wasm_envelope_cached_with_precomputed_digest_at(trust_store, digest, env, expected_name, Some(m.name.as_str()), Some(manifest_digest), self.now_unix_secs()?, &self.verified_signatures)
+    let manifest_name = Some(m.name.trim()).filter(|s| !s.is_empty());
+    let resolved_name = manifest_name.or_else(|| fallback_name.map(str::trim).filter(|s| !s.is_empty()));
+    let expected_name = manifest_name.filter(|_| env.body.plugin_name.is_some());
+    verify_wasm_envelope_cached_with_precomputed_digest_at(trust_store, digest, env, expected_name, resolved_name, Some(manifest_digest), self.now_unix_secs()?, &self.verified_signatures)
   }
-  fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest) -> bool {
+  fn manifest_signature_eligible_for_passthrough(&self, m: &WasmPluginManifest, fallback_name: Option<&str>) -> bool {
     let Some(ref env) = m.signature else {
       return false;
     };
@@ -482,7 +483,7 @@ impl WasmPluginLoader {
       return false;
     };
     let (store, _) = self.load_trust_store();
-    self.verify_manifest_signature_with_store(&store, m, digest, env, manifest_canonical_digest(m)).is_ok()
+    self.verify_manifest_signature_with_store(&store, m, fallback_name, digest, env, manifest_canonical_digest(m)).is_ok()
   }
   #[inline]
   fn resolve_canonical_plugin_name<'a>(manifest_name: &'a str, compiled_name: &'a str, manifest_sig_verified: bool) -> &'a str {
@@ -501,7 +502,7 @@ impl WasmPluginLoader {
     let allowed = match &self.capability_ceiling {
       WasmCapabilityCeilingPolicy::Allowlist(ceiling) => ceiling.allowed_inject(),
       WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let sig_verified = m.signature.is_some() && self.manifest_signature_eligible_for_passthrough(m);
+        let sig_verified = m.signature.is_some() && self.manifest_signature_eligible_for_passthrough(m, compiled_name);
         let sig_invalid = m.signature.is_some() && !sig_verified;
         let key = match compiled_name {
           Some(host_label) => Self::resolve_canonical_plugin_name(&m.name, host_label, sig_verified),
@@ -511,7 +512,7 @@ impl WasmPluginLoader {
         ceiling.allowed_inject()
       }
       WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
-        if self.manifest_signature_eligible_for_passthrough(m) {
+        if self.manifest_signature_eligible_for_passthrough(m, compiled_name) {
           return Inject::from_names(m.inject.iter().cloned());
         }
         fallback.allowed_inject()
@@ -632,7 +633,7 @@ impl WasmPluginLoader {
     let Some(key_id) = compiled.signer_key_id else {
       return Ok(());
     };
-    let target = plugin_name.unwrap_or(&compiled.name);
+    let target = plugin_name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&compiled.name);
     if let Err(err) = revalidate_cached_signer_at(trust_store, key_id, compiled.verified_validity_window, Some(target), self.now_unix_secs()?) {
       if self.trust_policy == WasmTrustPolicy::Strict {
         self.record_ledger_event("wasm.rejected", target, compiled.digest, Some(key_id));
@@ -699,7 +700,7 @@ impl WasmPluginLoader {
     let signer_key_id = match manifest.signature {
       Some(ref env) => {
         self
-          .verify_manifest_signature_with_store(trust_store, manifest, digest, env, manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest)))
+          .verify_manifest_signature_with_store(trust_store, manifest, Some(plugin_name), digest, env, manifest_digest.unwrap_or_else(|| manifest_canonical_digest(manifest)))
           .inspect_err(|_| self.record_ledger_event("wasm.rejected", plugin_name, digest, Some(env.key_id)))?
           .signer_key_id
       }

@@ -494,3 +494,72 @@ fn sign_wasm_slsa_provenance_emits_rfc3339_finished_on_and_enforces_freshness() 
   let err_min = verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse_at, Some("plug"), &min_policy, ts + 10).unwrap_err();
   assert!(err_min.to_string().contains("precedes policy minimum"), "unexpected min_finished_on error: {err_min}");
 }
+
+#[tokio::test]
+async fn tuf_delegation_preserves_host_fallback_names_for_manifest_and_confined_bundle() {
+  use cordis_integrity::{PathDelegation, blake3_hash};
+  use cordis_package_wasm::{WASM_MANIFEST_SIDECAR_EXT, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmPluginManifest, encode_postcard, verify_confined_wasm_artifact};
+
+  let wasm = build_static_plugin_wasm(b"delegation-fallback", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust.add_delegation(PathDelegation::new("plugins-allow", KeyRoles::WASM_PLUGIN, vec![key_id], vec!["allowed-plug".into()], true).unwrap()).unwrap();
+
+  // 1. Manifest with empty name + embedded signature (no plugin_name in envelope) must use host-known fallback name.
+  let mut empty_name_manifest = WasmPluginManifest::new("").with_inject(["db"]).with_expected_blake3(blake3_hash(&wasm).to_hex());
+  let sig_with_manifest = sign_wasm_artifact(kp.secret_key(), &wasm, None, Some(&empty_name_manifest)).unwrap();
+  empty_name_manifest.signature = Some(sig_with_manifest);
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_store(trust.clone())
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback: WasmCapabilitySet::deny_all() });
+
+  loader
+    .compile(WasmSource::bytes("allowed-plug", wasm.clone()), CompileOptions::default().with_manifest(empty_name_manifest.clone()))
+    .await
+    .unwrap()
+    .expect("empty-name manifest with delegated host fallback name must compile");
+
+  let denied_err = loader
+    .compile(WasmSource::bytes("denied-plug", wasm.clone()), CompileOptions::default().with_manifest(empty_name_manifest.clone()))
+    .await
+    .err()
+    .expect("non-delegated host fallback name must be rejected");
+  assert!(denied_err.to_string().contains("denied-plug"), "expected path delegation rejection, got: {denied_err}");
+
+  // 2. TrustGatedPassthrough inject resolution must preserve fallback plugin name when manifest.name is empty.
+  let allowed_inject = loader.resolve_manifest_inject_for_plugin(&empty_name_manifest, Some("allowed-plug"));
+  assert!(allowed_inject.contains("db"), "delegated plugin must pass trust-gated inject passthrough");
+
+  let denied_inject = loader.resolve_manifest_inject_for_plugin(&empty_name_manifest, Some("denied-plug"));
+  assert!(!denied_inject.contains("db"), "non-delegated plugin must not pass trust-gated inject passthrough");
+
+  // 3. Confined bundle verification with expected_name: None preserves the .wasm file stem fallback.
+  let tmp = TempDir::new("tuf-confined-fallback");
+  let allowed_path = tmp.path().join("allowed-plug.wasm");
+  let denied_path = tmp.path().join("denied-plug.wasm");
+  let raw_sig = sign_wasm_artifact(kp.secret_key(), &wasm, None, None).unwrap();
+  std::fs::write(&allowed_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&allowed_path), encode_wasm_envelope(&raw_sig).unwrap()).unwrap();
+  std::fs::write(&denied_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&denied_path), encode_wasm_envelope(&raw_sig).unwrap()).unwrap();
+
+  verify_confined_wasm_artifact(&allowed_path, Some(tmp.path()), &trust, None, 1024 * 1024, 64 * 1024, 64 * 1024).expect("confined bundle must fall back to allowed-plug file stem");
+
+  let confined_err = verify_confined_wasm_artifact(&denied_path, Some(tmp.path()), &trust, None, 1024 * 1024, 64 * 1024, 64 * 1024).unwrap_err();
+  assert!(confined_err.to_string().contains("denied-plug"), "expected stem delegation rejection, got: {confined_err}");
+
+  // 4. Confined bundle with an empty-name sidecar manifest also falls back to the .wasm file stem.
+  let mut empty_sidecar_manifest = WasmPluginManifest::new("");
+  let sidecar_sig = sign_wasm_artifact(kp.secret_key(), &wasm, None, Some(&empty_sidecar_manifest)).unwrap();
+  empty_sidecar_manifest.signature = Some(sidecar_sig.clone());
+  let sidecar_manifest_path = tmp.path().join(format!("allowed-plug.wasm.{WASM_MANIFEST_SIDECAR_EXT}"));
+  std::fs::write(&sidecar_manifest_path, encode_postcard(&empty_sidecar_manifest).unwrap()).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&allowed_path), encode_wasm_envelope(&sidecar_sig).unwrap()).unwrap();
+
+  verify_confined_wasm_artifact(&allowed_path, Some(tmp.path()), &trust, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect("confined bundle with empty-name sidecar manifest must fall back to file stem");
+}

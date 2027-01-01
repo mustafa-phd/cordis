@@ -2,7 +2,7 @@ use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
   wasi_cloud::{
     add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, lift_bounded_bytes as lift_cloud_bytes, lift_bounded_str as lift_cloud_str, messaging_wit,
-    push_cloud_resource, spawn_drop_cleanup,
+    push_cloud_resource,
   },
 };
 use crate::stores::{
@@ -23,6 +23,7 @@ type WitReqOpts = messaging_wit::request_reply::RequestOptions;
 pub struct WasiMessagingClient {
   connection_id: String,
   broker: MessagingBroker,
+  runtime: Option<tokio::runtime::Handle>,
   disconnected: bool,
   _reservation: HostHeapReservation,
 }
@@ -33,8 +34,16 @@ impl Drop for WasiMessagingClient {
       return;
     }
     self.disconnected = true;
-    let fut = self.broker.disconnect(&self.connection_id);
-    spawn_drop_cleanup(None, fut, |fut| fut, |fut| fut);
+    let broker = self.broker.clone();
+    let conn_id = std::mem::take(&mut self.connection_id);
+    let mut fut = broker.disconnect(&conn_id);
+    if futures_util::FutureExt::now_or_never(&mut fut).is_none()
+      && let Some(handle) = tokio::runtime::Handle::try_current().ok().or_else(|| self.runtime.take())
+    {
+      handle.spawn(async move {
+        let _ = fut.await;
+      });
+    }
   }
 }
 
@@ -194,9 +203,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           Ok(id) => id,
           Err(err) => return Ok((Err(map_messaging_err(err)),)),
         };
+        let runtime = tokio::runtime::Handle::try_current().ok();
         let res = push_cloud_resource(store.data_mut(), conn_id.len(), HOST_HEAP_BUDGET_ERR, |_reservation| WasiMessagingClient {
           connection_id: conn_id.clone(),
           broker: broker.clone(),
+          runtime,
           disconnected: false,
           _reservation,
         });
