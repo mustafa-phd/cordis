@@ -72,8 +72,34 @@ impl FsProvider for MemoryFs {
       let dl = locate(dest)?;
       check_file_target(sl.trail, sl.segs.is_empty(), false, &sl.url)?;
       check_file_target(dl.trail, dl.segs.is_empty(), false, &dl.url)?;
-      let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let src_node = st.require_entry(&sl.root, &s_key, s_ok, &sl.url)?.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, &sl.url))?;
+      let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, if opts.dereference { FOLLOW } else { NO_FOLLOW })?;
+      let src_entry = st.require_entry(&sl.root, &s_key, s_ok, &sl.url)?;
+      if !opts.dereference
+        && let EntryKind::Symlink(target) = &src_entry.kind
+      {
+        let target = target.clone();
+        let now = now_millis();
+        st.root_mut(&dl.root, now);
+        let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS)?;
+        ensure(!d_key.is_empty(), || err(FsErrorCode::IsADirectory, &dl.url))?;
+        let prev = d_ok.then(|| st.entry(&dl.root, &d_key)).flatten();
+        ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &dl.url))?;
+        if !opts.force && prev.is_some() {
+          return if opts.error_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, None)) };
+        }
+        if opts.force && sl.root == dl.root && s_key == d_key {
+          return Ok((0, None));
+        }
+        let created = prev.is_none();
+        if created {
+          self.inner.quota.entries.reserve(1, &dl.url)?;
+        }
+        let store = st.root_mut(&dl.root, now);
+        store.touch_parent(&d_key, now);
+        store.insert(d_key.clone(), Entry { kind: EntryKind::Symlink(target), meta: Meta::new(now, 0o777) });
+        return Ok((0, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })));
+      }
+      let src_node = src_entry.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, &sl.url))?;
       let (data, mut meta, len) = {
         let g = read(src_node);
         (Arc::clone(&g.data), g.meta, g.data.len() as u64)

@@ -5388,3 +5388,59 @@ async fn local_non_recursive_copy_preserves_symlinks_cross_mount_and_confinement
   assert_eq!(confined.copy(root.url("file_link"), root.url("confined_cp")).await.unwrap(), 0);
   assert_eq!(confined.read_link(root.url("confined_cp")).await.unwrap(), "target.txt");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_copy_symlink_self_copy_atomic_overwrite_and_tree_destinations() {
+  let root = TestDir::new("cp-sym-atomic-tree");
+  root.write("a.txt", "alpha");
+  root.write("b.txt", "beta");
+  root.mkdir("real_dir");
+  root.write("real_dir/target.txt", "inside");
+  root.symlink("target.txt", "real_dir/self_link");
+  root.symlink("real_dir", "alias_dir");
+  root.symlink("a.txt", "src_link");
+  root.symlink("b.txt", "dst_link");
+  root.write("dst_file.txt", "old-file");
+  root.mkdir("dst_dir");
+
+  let fs = local_fs();
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  // Forced self-copy via same path and via aliased parent directory preserves symlink on both unconfined & confined LocalFs.
+  for client in [&fs, &confined] {
+    assert_eq!(client.copy(root.url("real_dir/self_link"), root.url("real_dir/self_link")).await.unwrap(), 0);
+    assert_eq!(client.copy(root.url("real_dir/self_link"), root.url("alias_dir/self_link")).await.unwrap(), 0);
+    assert_eq!(client.lstat(root.url("real_dir/self_link")).await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(client.read_link(root.url("real_dir/self_link")).await.unwrap(), "target.txt");
+  }
+
+  // Forced atomic overwrite of an existing symlink replaces the link itself without touching the old target, leaving no temp siblings.
+  assert_eq!(confined.copy(root.url("src_link"), root.url("dst_link")).await.unwrap(), 0);
+  assert_eq!(confined.lstat(root.url("dst_link")).await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(confined.read_link(root.url("dst_link")).await.unwrap(), "a.txt");
+  assert_eq!(confined.read_text(root.url("b.txt")).await.unwrap(), "beta");
+
+  // Forced atomic overwrite of an existing regular file with a symlink leaves no temp siblings.
+  assert_eq!(confined.copy(root.url("src_link"), root.url("dst_file.txt")).await.unwrap(), 0);
+  assert_eq!(confined.lstat(root.url("dst_file.txt")).await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(confined.read_link(root.url("dst_file.txt")).await.unwrap(), "a.txt");
+  assert_err!(confined.copy(root.url("src_link"), root.url("dst_dir")).await, IsADirectory);
+
+  let leftovers: Vec<_> = std::fs::read_dir(root.path()).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".tmp-")).collect();
+  assert!(leftovers.is_empty(), "unexpected temp symlink leftovers: {leftovers:?}");
+
+  // Recursive copy over fresh directory, existing directory, and existing regular file.
+  root.write("tree_src/sub/f1.txt", "one");
+  root.write("tree_src/f2.txt", "two");
+  assert_eq!(confined.copy_with(root.url("tree_src"), root.url("tree_fresh"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap(), 6);
+  assert_eq!(confined.read_text(root.url("tree_fresh/sub/f1.txt")).await.unwrap(), "one");
+
+  root.write("tree_existing/keep.txt", "keep");
+  assert_eq!(confined.copy_with(root.url("tree_src"), root.url("tree_existing"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap(), 6);
+  assert_eq!(confined.read_text(root.url("tree_existing/keep.txt")).await.unwrap(), "keep");
+  assert_eq!(confined.read_text(root.url("tree_existing/sub/f1.txt")).await.unwrap(), "one");
+
+  root.write("tree_collide_file", "not-a-dir");
+  assert_err!(confined.copy_with(root.url("tree_src"), root.url("tree_collide_file"), CopyOptions { recursive: true, ..Default::default() }).await, NotADirectory);
+}

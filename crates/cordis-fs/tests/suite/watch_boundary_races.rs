@@ -1568,3 +1568,106 @@ async fn linux_watch_tree_enospc_rollback_restores_drained_pending_subtrees() {
   nested.dispose();
   wait_until("tree enospc pending restore cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_watch_tree_and_step_watch_concurrent_mutations_drop_zero_events() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-inotify-locked-reg");
+  dir.create_dir("tree");
+  // > 3x WATCH_SLICE_DIRS (16) so watch_tree_linux registers across multiple locked chunks.
+  const TREE_DIRS: usize = 64;
+  for i in 0..TREE_DIRS {
+    dir.create_dir(format!("tree/d{i:03}"));
+  }
+  let baseline_wd = count_inotify_watches();
+  let tree_path = dir.join("tree");
+  let stop_tree = Arc::new(AtomicBool::new(false));
+  let stop_tree_bg = Arc::clone(&stop_tree);
+  let tree_path_bg = tree_path.clone();
+  let mutator = std::thread::spawn(move || {
+    let mut seq = 0usize;
+    while !stop_tree_bg.load(Ordering::Acquire) {
+      let idx = seq % TREE_DIRS;
+      let _ = std::fs::write(tree_path_bg.join(format!("d{idx:03}/churn_{seq}.txt")), b"x");
+      seq += 1;
+      if seq.is_multiple_of(16) {
+        std::thread::yield_now();
+      }
+    }
+  });
+
+  let tree_url = dir_url(&dir, "tree/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  stop_tree.store(true, Ordering::Release);
+  mutator.join().unwrap();
+
+  assert!(count_inotify_watches() > baseline_wd + TREE_DIRS, "expected all tree dirs watched");
+
+  // Every directory across all chunks must deliver post-registration sentinel writes without drops.
+  let mut expected_tree: std::collections::HashSet<String> = std::collections::HashSet::new();
+  for i in 0..TREE_DIRS {
+    let rel = format!("tree/d{i:03}/sentinel_{i:03}.txt");
+    dir.write_file(&rel, "ok");
+    expected_tree.insert(format!("/{rel}"));
+  }
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !expected_tree.is_empty() {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for tree sentinels; remaining={}", expected_tree.len())).expect("watcher closed");
+    if ev.kind == WatchEventKind::Create {
+      expected_tree.retain(|sfx| !ev.url.as_str().ends_with(sfx));
+    }
+  }
+
+  // Batched step_watch path: move a 48-dir subtree into tree/ so step_watch registers it in slices
+  // while a background thread mutates files concurrently; then verify all burst dirs deliver events.
+  const BURST_DIRS: usize = 48;
+  dir.create_dir("staging/burst");
+  for i in 0..BURST_DIRS {
+    dir.create_dir(format!("staging/burst/b{i:03}"));
+  }
+  let burst_dest = dir.join("tree/burst");
+  let stop_burst = Arc::new(AtomicBool::new(false));
+  let stop_burst_bg = Arc::clone(&stop_burst);
+  let burst_dest_bg = burst_dest.clone();
+  std::fs::rename(dir.join("staging/burst"), &burst_dest).unwrap();
+  let burst_mutator = std::thread::spawn(move || {
+    let mut seq = 0usize;
+    while !stop_burst_bg.load(Ordering::Acquire) {
+      let idx = seq % BURST_DIRS;
+      let _ = std::fs::write(burst_dest_bg.join(format!("b{idx:03}/churn_{seq}.txt")), b"y");
+      seq += 1;
+      if seq.is_multiple_of(16) {
+        std::thread::yield_now();
+      }
+    }
+  });
+
+  wait_until("step_watch registered all burst dirs", || async { count_inotify_watches() >= baseline_wd + TREE_DIRS + BURST_DIRS + 2 }).await;
+  stop_burst.store(true, Ordering::Release);
+  burst_mutator.join().unwrap();
+
+  let mut expected_burst: std::collections::HashSet<String> = std::collections::HashSet::new();
+  for i in 0..BURST_DIRS {
+    let rel = format!("tree/burst/b{i:03}/burst_sentinel_{i:03}.txt");
+    dir.write_file(&rel, "ok");
+    expected_burst.insert(format!("/{rel}"));
+  }
+  let burst_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !expected_burst.is_empty() {
+    let rem = burst_deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for burst sentinels; remaining={}", expected_burst.len())).expect("watcher closed");
+    if ev.kind == WatchEventKind::Create {
+      expected_burst.retain(|sfx| !ev.url.as_str().ends_with(sfx));
+    }
+  }
+
+  wh.dispose();
+  wait_until("locked reg test cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
+}
