@@ -3013,3 +3013,143 @@ fn file_url_fifo_rejected_without_blocking_tokio_pool() {
     ctx.fiber().dispose().await.unwrap();
   });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn dynamic_http_intercept_set_inject_lifecycle_and_fetch_hook() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use cordis_core::{Component, EffectOutput, EventOptions, Inject};
+  use cordis_http::{Http, HttpConfig, HttpErrorCode, HttpFetchEvent};
+  use std::sync::{Arc, Mutex};
+
+  let srv = crate::common::spawn_http_sync(|req| {
+    let body = format!("ic={}|ov={}|base={}", req.header("x-intercept").unwrap_or(""), req.header("x-ov").unwrap_or(""), req.header("x-base").unwrap_or(""));
+    crate::common::ok_text(body.into_bytes())
+  })
+  .await;
+
+  let (ctx, root_http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()).header("x-base", "root"));
+  assert_eq!(ctx.intercept_epoch::<Http>(), (0, 0));
+  assert_eq!(crate::common::get_text(&root_http, "/root").await, "ic=|ov=|base=root");
+
+  let fiber = ctx.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  fiber.await_active().await.unwrap();
+  let fiber_ctx = ctx.fiber_context(&fiber).unwrap();
+  let http = root_http.for_context(&fiber_ctx);
+
+  // Unchanged fast path
+  let ep0 = fiber_ctx.intercept_epoch::<Http>();
+  assert_eq!(crate::common::get_text(&http, "/init").await, "ic=|ov=|base=root");
+  assert_eq!(fiber_ctx.intercept_epoch::<Http>(), ep0);
+
+  // Add intercept dynamically on existing Http handle
+  fiber.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().header("x-intercept", "v1"))).unwrap();
+  fiber.await_active().await.unwrap();
+  let ep1 = fiber_ctx.intercept_epoch::<Http>();
+  assert_ne!(ep1, ep0);
+  let mut resolved_h = HttpHeaders::new();
+  http.resolve_config(None).headers.apply_to(&mut resolved_h);
+  assert_eq!(resolved_h.get("x-intercept"), Some("v1"));
+  assert_eq!(crate::common::get_text(&http, "/v1-fast").await, "ic=v1|ov=|base=root");
+  assert_eq!(http.get("/v1-overlay").header("x-ov", "1").send().await.unwrap().text().await.unwrap(), "ic=v1|ov=1|base=root");
+  assert_eq!(fiber_ctx.intercept_epoch::<Http>(), ep1);
+
+  // Update intercept dynamically
+  fiber.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().header("x-intercept", "v2"))).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(crate::common::get_text(&http, "/v2").await, "ic=v2|ov=|base=root");
+
+  // Invalid intercept surfaces ConfigError on existing Http handle
+  fiber.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().base_url("not-a-valid-url"))).unwrap();
+  fiber.await_active().await.unwrap();
+  crate::common::assert_err_code(&http.get("/bad").send().await.unwrap_err(), HttpErrorCode::ConfigError);
+  crate::common::assert_err_code(&http.get("/bad-ov").header("x-ov", "2").send().await.unwrap_err(), HttpErrorCode::ConfigError);
+
+  // Clear intercept and recover
+  fiber.set_inject(Inject::empty()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(crate::common::get_text(&http, "/cleared").await, "ic=|ov=|base=root");
+
+  // HttpFetchEvent hook path observes dynamically updated intercept
+  fiber.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().header("x-intercept", "hook-v3"))).unwrap();
+  fiber.await_active().await.unwrap();
+  let seen_hook = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+  let seen_hook_c = Arc::clone(&seen_hook);
+  let _hook = ctx
+    .fiber_context(&fiber)
+    .unwrap()
+    .on_cascade_async::<HttpFetchEvent, _>(
+      move |payload, next| {
+        let seen = Arc::clone(&seen_hook_c);
+        Box::pin(async move {
+          seen.lock().unwrap().push(payload.init().headers.get("x-intercept").map(str::to_owned));
+          next().await
+        })
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(crate::common::get_text(&http, "/hook").await, "ic=hook-v3|ov=|base=root");
+  assert_eq!(seen_hook.lock().unwrap().as_slice(), &[Some("hook-v3".to_owned())]);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn dynamic_http_intercept_ancestor_and_cache_store_preservation() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  use cordis_core::{Component, EffectOutput, Inject, Service};
+  use cordis_http::{CacheConfig, Http, HttpConfig};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let hits = Arc::new(AtomicUsize::new(0));
+  let hits_srv = Arc::clone(&hits);
+  let srv = crate::common::spawn_http_sync(move |req| {
+    let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+    let body = format!("hit={n}|ic={}", req.header("x-intercept").unwrap_or(""));
+    (200, vec![("Content-Type".into(), "text/plain".into()), ("Cache-Control".into(), "public, max-age=60".into())], body.into_bytes())
+  })
+  .await;
+
+  let (ctx, root_http) = crate::common::http_client(HttpConfig::new().base_url(srv.url()).cache(CacheConfig::new()));
+  let parent = ctx.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  parent.await_active().await.unwrap();
+  let child_ctx = ctx.fiber_context(&parent).unwrap().extend();
+  let http = root_http.for_context(&child_ctx);
+
+  // Prime cache and verify unchanged fast-path hit
+  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+  // Unrelated fiber inject + dispose bumps adm_struct_epoch without dropping cache_store
+  let ep_before = child_ctx.intercept_epoch::<Http>();
+  let other = ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([Http::NAME])).unwrap();
+  other.await_active().await.unwrap();
+  let ep_after_add = child_ctx.intercept_epoch::<Http>();
+  assert!(ep_after_add.0 > ep_before.0);
+  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+  other.dispose().await.unwrap();
+  let ep_after_dispose = child_ctx.intercept_epoch::<Http>();
+  assert!(ep_after_dispose.0 > ep_after_add.0);
+  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+  // Ancestor intercept update takes effect on child_ctx handle while preserving cache_store
+  parent.set_inject(Inject::empty().require_meta::<Http>(HttpConfig::new().header("x-intercept", "anc-v1"))).unwrap();
+  parent.await_active().await.unwrap();
+  assert_eq!(crate::common::get_text(&http, "/cached").await, "hit=1|ic=");
+  assert_eq!(crate::common::get_text(&http, "/fresh").await, "hit=2|ic=anc-v1");
+  assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+  // Ancestor fiber disposal clears its intercept on the existing handle
+  parent.dispose().await.unwrap();
+  assert_eq!(crate::common::get_text(&http, "/after-dispose").await, "hit=3|ic=");
+  assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
