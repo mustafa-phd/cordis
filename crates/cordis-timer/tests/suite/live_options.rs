@@ -1,4 +1,4 @@
-use crate::common::{adv_ms, clock_now_ms, ms, yield_n, yield_until};
+use crate::common::{adv_ms, clock_now_ms, ms, wait_for_alive_tasks, yield_n, yield_until};
 use cordis_core::Context;
 use cordis_timer::{CronSchedule, ExclusionCalendar, FailurePolicy, JobOptions, JobOptionsUpdate, OverlapPolicy, ScheduleError, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
 use std::sync::{
@@ -458,4 +458,198 @@ async fn live_update_overlap_cancel_other_to_skip_and_buffer_one_while_running()
 async fn live_update_overlap_allow_all_to_skip_and_buffer_one_while_running() {
   assert_live_overlap_transition(OverlapPolicy::AllowAll, OverlapPolicy::Skip).await;
   assert_live_overlap_transition(OverlapPolicy::AllowAll, OverlapPolicy::BufferOne).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn live_overlap_switch_skip_to_allow_all_and_cancel_other_with_trigger_on_current_thread() {
+  let timer = TimerService;
+
+  for target in [OverlapPolicy::AllowAll, OverlapPolicy::CancelOther] {
+    let ctx = Context::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let (st_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&completed), Arc::clone(&gate));
+
+    let handle = timer
+      .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::Skip), move || {
+        let (st, done, gate) = (Arc::clone(&st_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+        async move {
+          let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+          if n == 1 {
+            gate.notified().await;
+          }
+          done.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 1, "initial Skip run started").await;
+    assert!(handle.is_running());
+
+    handle.update_options(JobOptionsUpdate::new().with_overlap(target)).unwrap();
+    assert!(handle.trigger(), "trigger should succeed after live switch to {target:?}");
+
+    if target == OverlapPolicy::AllowAll {
+      yield_until(|| started.load(Ordering::SeqCst) == 2, "AllowAll trigger dispatched concurrently").await;
+      gate.notify_one();
+      yield_until(|| completed.load(Ordering::SeqCst) == 2, "both AllowAll runs completed").await;
+    } else {
+      yield_n(8).await;
+      assert_eq!(started.load(Ordering::SeqCst), 1, "CancelOther trigger waits for non-CancelOther active run without spinning");
+      gate.notify_one();
+      yield_until(|| completed.load(Ordering::SeqCst) == 2, "CancelOther trigger dispatched after active run finished").await;
+    }
+
+    handle.cancel();
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn deferred_heap_job_does_not_starve_concurrent_shard_job() {
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  let a_started = Arc::new(AtomicUsize::new(0));
+  let a_gate = Arc::new(Notify::new());
+  let (a_st_cb, a_gate_cb) = (Arc::clone(&a_started), Arc::clone(&a_gate));
+
+  // BufferAll keeps its next tick armed on the heap while run #1 is in-flight.
+  let handle_a = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::BufferAll), move || {
+      let (st, gate) = (Arc::clone(&a_st_cb), Arc::clone(&a_gate_cb));
+      async move {
+        let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+          gate.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  let b_fired = Arc::new(AtomicUsize::new(0));
+  let b_cb = Arc::clone(&b_fired);
+  let handle_b = timer.after_in(&ctx, ms(110), async move {
+    b_cb.fetch_add(1, Ordering::SeqCst);
+  });
+  assert_eq!((handle_a.id() >> 24) & 31, (handle_b.id() >> 24) & 31, "both jobs must share the same shard");
+
+  adv_ms(50).await;
+  yield_until(|| a_started.load(Ordering::SeqCst) == 1, "job A run #1 started").await;
+  handle_a.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::CancelOther)).unwrap();
+
+  // Advance past job A's due tick (100ms) and job B's deadline (110ms): job A is deferred, job B fires on time.
+  adv_ms(60).await;
+  yield_until(|| b_fired.load(Ordering::SeqCst) == 1, "job B fired while job A was deferred").await;
+  assert_eq!(a_started.load(Ordering::SeqCst), 1, "job A remains deferred while run #1 holds FLAG_RUNNING");
+
+  // Releasing run #1 re-enqueues job A's deferred tick and fires it immediately.
+  a_gate.notify_one();
+  yield_until(|| a_started.load(Ordering::SeqCst) == 2, "deferred job A tick dispatched after release").await;
+
+  handle_a.cancel();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shard_job_fires_while_chained_cancel_other_holds_task_fn() {
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  let run1_started = Arc::new(Notify::new());
+  let inv_count = Arc::new(AtomicUsize::new(0));
+  let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let release_rx = Arc::new(Mutex::new(release_rx));
+  let a_completed = Arc::new(AtomicUsize::new(0));
+
+  let (r1_cb, inv_cb, done_cb, rel_cb) = (Arc::clone(&run1_started), Arc::clone(&inv_count), Arc::clone(&a_completed), Arc::clone(&release_rx));
+
+  let handle_a = timer
+    .schedule_in_with_context(&ctx, TimerSchedule::Every(ms(2)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther), move |jctx| {
+      let n = inv_cb.fetch_add(1, Ordering::SeqCst) + 1;
+      if n == 2 {
+        // Chained CancelOther task holds task_fn across this synchronous factory call.
+        let _ = entered_tx.send(());
+        let _ = rel_cb.lock().unwrap().recv();
+      }
+      let (r1, done) = (Arc::clone(&r1_cb), Arc::clone(&done_cb));
+      async move {
+        if n == 1 {
+          r1.notify_one();
+          jctx.cancelled().await;
+        } else {
+          done.fetch_add(1, Ordering::SeqCst);
+        }
+      }
+    })
+    .unwrap();
+
+  let b_fired = Arc::new(Notify::new());
+  let b_cb = Arc::clone(&b_fired);
+  // Schedule job B on the same thread before any await so it shares the same shard as job A.
+  let handle_b = timer.after_in(&ctx, ms(5), async move {
+    b_cb.notify_one();
+  });
+  assert_eq!((handle_a.id() >> 24) & 31, (handle_b.id() >> 24) & 31, "job A and job B must share the same shard");
+
+  assert!(handle_a.trigger());
+  tokio::time::timeout(Duration::from_secs(5), run1_started.notified()).await.expect("run 1 started");
+
+  // Wait until chained CancelOther run #2 holds task_fn inside invoke_repeat_fn.
+  tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()).await.unwrap();
+
+  // Switch policy to AllowAll and trigger while task_fn is held: must gate queuing and park due heap ticks without starving job B.
+  handle_a.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::AllowAll)).unwrap();
+  assert!(handle_a.trigger());
+
+  // Job B on the same shard must fire promptly while job A's task_fn is still held.
+  tokio::time::timeout(Duration::from_secs(5), b_fired.notified()).await.expect("job B must not starve while job A holds task_fn");
+
+  // Release task_fn: deferred work and gated trigger must wake and complete.
+  let _ = release_tx.send(());
+  yield_until(|| a_completed.load(Ordering::SeqCst) >= 2, "chained run and gated trigger completed after task_fn returned").await;
+
+  handle_a.cancel();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancel_deferred_job_cleans_up_and_allows_idle_driver_exit() {
+  let metrics = tokio::runtime::Handle::current().metrics();
+  let baseline_tasks = metrics.num_alive_tasks();
+
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  let started = Arc::new(AtomicUsize::new(0));
+  let gate = Arc::new(Notify::new());
+  let (st_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&gate));
+
+  let handle = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::BufferAll), move || {
+      let (st, gate) = (Arc::clone(&st_cb), Arc::clone(&gate_cb));
+      async move {
+        st.fetch_add(1, Ordering::SeqCst);
+        gate.notified().await;
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == 1, "initial run started").await;
+
+  // Switch to CancelOther and advance so the due heap entry is popped into deferred_slots.
+  handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::CancelOther)).unwrap();
+  adv_ms(50).await;
+  yield_n(8).await;
+
+  // Cancel the deferred job and release its in-flight run; shard driver and worker must exit cleanly.
+  handle.cancel();
+  gate.notify_one();
+  wait_for_alive_tasks(&metrics, baseline_tasks, "idle shard driver exit after cancelling deferred job").await;
+
+  ctx.fiber().dispose().await.unwrap();
 }
