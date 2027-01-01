@@ -1,8 +1,9 @@
+use super::auth::{StoredCredentialTarget, erase_credentials, normalize_registry_server, resolve_stored_credentials, store_credentials};
 use super::{
   AuthChallenge, OCI_EMPTY_CONFIG_BYTES, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE,
-  OCI_WASM_LAYER_MEDIA_TYPE, OciReference, RegistryCredentials, load_docker_auth_map, normalize_registry_key, parse_www_authenticate, sha256_digest, validate_sha256_digest,
+  OCI_WASM_LAYER_MEDIA_TYPE, OciReference, RegistryCredentials, parse_www_authenticate, sha256_digest, validate_sha256_digest,
 };
-use crate::cli::{OciAction, OciPullOptions, OciPushOptions};
+use crate::cli::{OciAction, OciLoginOptions, OciLogoutOptions, OciPullOptions, OciPushOptions};
 use crate::commands::CommandOutput;
 use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy};
 use crate::signing::write_file_atomic;
@@ -105,6 +106,26 @@ pub struct OciPullOutput {
   pub cache_hits: usize,
   pub verified: bool,
   pub sidecars: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OciLoginOutput {
+  pub server: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub username: Option<String>,
+  pub storage: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub helper: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OciLogoutOutput {
+  pub server: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub helper: Option<String>,
+  pub removed_from_config: bool,
 }
 
 #[derive(Clone)]
@@ -531,7 +552,9 @@ fn read_password_from_stdin() -> Result<String, String> {
   Ok(buf.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-fn resolve_auth(registry: &str, username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<(Option<RegistryCredentials>, Option<String>), String> {
+type ResolvedAuth = (Option<RegistryCredentials>, Option<String>);
+
+fn resolve_explicit_auth(username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<Option<ResolvedAuth>, String> {
   if password_stdin && token_env.is_some() {
     return Err("cannot use `--password-stdin` and `--token-env` together".to_owned());
   }
@@ -541,21 +564,30 @@ fn resolve_auth(registry: &str, username: Option<&str>, password_stdin: bool, to
     if trimmed.is_empty() {
       return Err(format!("environment variable `{var}` referenced by `--token-env` is empty"));
     }
-    if let Some(user) = username {
-      return Ok((Some(RegistryCredentials { username: user.to_owned(), password: trimmed.to_owned() }), None));
+    if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
+      return Ok(Some((Some(RegistryCredentials { username: user.to_owned(), password: trimmed.to_owned() }), None)));
     }
-    return Ok((None, Some(trimmed.to_owned())));
+    return Ok(Some((None, Some(trimmed.to_owned()))));
   }
   if password_stdin {
     let user = username.map(str::trim).filter(|u| !u.is_empty()).ok_or_else(|| "`--password-stdin` requires a non-empty `--username <user>`".to_owned())?;
     let pw = read_password_from_stdin()?;
-    return Ok((Some(RegistryCredentials { username: user.to_owned(), password: pw }), None));
+    return Ok(Some((Some(RegistryCredentials { username: user.to_owned(), password: pw }), None)));
   }
-  let docker_auths = load_docker_auth_map(None);
-  let key = normalize_registry_key(registry);
-  if let Some(mut creds) = docker_auths.get(&key).cloned() {
-    if let Some(user) = username {
+  Ok(None)
+}
+
+async fn resolve_auth(registry: &str, username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<(Option<RegistryCredentials>, Option<String>), String> {
+  if let Some(explicit) = resolve_explicit_auth(username, password_stdin, token_env)? {
+    return Ok(explicit);
+  }
+  if let Some(mut creds) = resolve_stored_credentials(registry, None).await? {
+    if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
       creds.username = user.to_owned();
+      return Ok((Some(creds), None));
+    }
+    if creds.username.is_empty() && !creds.password.is_empty() {
+      return Ok((None, Some(creds.password)));
     }
     return Ok((Some(creds), None));
   }
@@ -585,7 +617,7 @@ fn discover_manifest_sidecar(explicit: Option<&str>, base_dir: &Path, wasm_path:
 pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String> {
   let reference = OciReference::parse(&opts.reference)?;
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-  let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())?;
+  let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref()).await?;
   let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
 
   let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
@@ -699,7 +731,7 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let out_path = opts.out_path.as_deref().map(|p| resolve_relative_path(&base_dir, p)).unwrap_or_else(|| base_dir.join(reference.default_wasm_filename()));
   let cache_root = resolve_cache_dir(opts.cache_dir.as_deref(), &base_dir);
-  let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())?;
+  let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref()).await?;
   let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
   let provenance_policy =
     build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
@@ -861,6 +893,46 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
   res
 }
 
+pub async fn run_oci_login(opts: &OciLoginOptions) -> Result<OciLoginOutput, String> {
+  let server = normalize_registry_server(opts.server.as_deref())?;
+  let Some((creds, static_token)) = resolve_explicit_auth(opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())? else {
+    return Err("`cordis oci login` requires credentials via `--username <user> --password-stdin` or `--token-env <var>`".to_owned());
+  };
+  let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+  let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
+  let client = OciClient::new(&server, opts.insecure_http, ca_path.as_deref(), creds.clone(), static_token.clone())?;
+  let verify_res = async {
+    let url = client.endpoint("v2/")?;
+    let resp = client.send_authed("GET", &url, &[], None, 64 * 1024).await?;
+    if !resp.is_success() {
+      return Err(format!("OCI login to `{server}` failed with HTTP {}", resp.status));
+    }
+    Ok(())
+  }
+  .await;
+  client.dispose().await;
+  verify_res?;
+
+  let (store_user, store_secret, out_user) = match (creds, static_token) {
+    (Some(c), _) => (c.username.clone(), c.password, Some(c.username)),
+    (None, Some(tok)) => (String::new(), tok, None),
+    (None, None) => unreachable!(),
+  };
+  match store_credentials(&server, &store_user, &store_secret, None).await? {
+    StoredCredentialTarget::Helper(helper) => Ok(OciLoginOutput { server, username: out_user, storage: "helper".to_owned(), helper: Some(helper), config_path: None }),
+    StoredCredentialTarget::ConfigFile(path) => {
+      eprintln!("warning: storing unencrypted credentials in `{}` (configure a Docker credential helper to avoid plaintext storage)", path.display());
+      Ok(OciLoginOutput { server, username: out_user, storage: "config".to_owned(), helper: None, config_path: Some(path) })
+    }
+  }
+}
+
+pub async fn run_oci_logout(opts: &OciLogoutOptions) -> Result<OciLogoutOutput, String> {
+  let server = normalize_registry_server(opts.server.as_deref())?;
+  let erased = erase_credentials(&server, None).await?;
+  Ok(OciLogoutOutput { server, helper: erased.helper, removed_from_config: erased.removed_from_config })
+}
+
 pub async fn run_oci(action: &OciAction) -> Result<CommandOutput, String> {
   match action {
     OciAction::Push(o) => {
@@ -878,6 +950,27 @@ pub async fn run_oci(action: &OciAction) -> Result<CommandOutput, String> {
       } else {
         let ver = if out.verified { ", ML-DSA-65 verified" } else { "" };
         Ok(CommandOutput::Status(format!("Pulled {} ({}) -> {} ({} bytes, {} cache hit(s){ver})", out.reference, out.digest, out.wasm_path.display(), out.wasm_bytes, out.cache_hits)))
+      }
+    }
+    OciAction::Login(o) => {
+      let out = run_oci_login(o).await?;
+      if o.json {
+        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
+      } else if let Some(ref helper) = out.helper {
+        Ok(CommandOutput::Status(format!("Logged in to {} (stored via credential helper `{helper}`)", out.server)))
+      } else {
+        let loc = out.config_path.as_deref().map_or_else(|| "Docker config".to_owned(), |p| p.display().to_string());
+        Ok(CommandOutput::Status(format!("Logged in to {} (stored in `{loc}`)", out.server)))
+      }
+    }
+    OciAction::Logout(o) => {
+      let out = run_oci_logout(o).await?;
+      if o.json {
+        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
+      } else if out.helper.is_some() || out.removed_from_config {
+        Ok(CommandOutput::Status(format!("Logged out of {}", out.server)))
+      } else {
+        Ok(CommandOutput::Status(format!("No stored credentials found for {}", out.server)))
       }
     }
   }

@@ -172,7 +172,7 @@ async fn blocking<T: Send + 'static, E: Send + 'static>(f: impl FnOnce() -> Resu
   tokio::task::spawn_blocking(f).await.map_err(on_join)?
 }
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-async fn read_stream_bounded_raw<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) async fn read_stream_bounded_raw<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
   use tokio::io::AsyncReadExt as _;
   let mut out = Vec::new();
   tokio::io::copy(&mut (&mut reader).take(max_bytes as u64), &mut out).await?;

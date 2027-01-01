@@ -577,16 +577,35 @@ pub struct OciPullOptions {
   pub cache_dir: Option<String>,
   pub json: bool,
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OciLoginOptions {
+  pub server: Option<String>,
+  pub username: Option<String>,
+  pub password_stdin: bool,
+  pub token_env: Option<String>,
+  pub ca_cert: Option<String>,
+  pub insecure_http: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OciLogoutOptions {
+  pub server: Option<String>,
+  pub json: bool,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OciAction {
   Push(OciPushOptions),
   Pull(OciPullOptions),
+  Login(OciLoginOptions),
+  Logout(OciLogoutOptions),
 }
 impl OciAction {
   pub fn json(&self) -> bool {
     match self {
       Self::Push(o) => o.json,
       Self::Pull(o) => o.json,
+      Self::Login(o) => o.json,
+      Self::Logout(o) => o.json,
     }
   }
 }
@@ -1205,8 +1224,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       }))
     }
     "oci" => {
-      let sub = p.req(c, 0, "missing subcommand (`push` or `pull`)")?;
-      let reference = p.req(c, 1, "missing required OCI <reference>")?;
+      let sub = p.req(c, 0, "missing subcommand (`push`, `pull`, `login`, or `logout`)")?;
       let token_env = p
         .opt("token-env")
         .map(|raw| -> Result<String, CliError> {
@@ -1220,6 +1238,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       ensure(!password_stdin || username.as_deref().is_some_and(|u| !u.trim().is_empty()), || syn(c, "`--password-stdin` requires a non-empty `--username <user>`"))?;
       Ok(CliAction::Oci(match sub.as_str() {
         "push" => {
+          let reference = p.req(c, 1, "missing required OCI <reference>")?;
           let wasm_path = p.req(c, 2, "missing required <wasm_path>")?;
           let mut annotations = Vec::new();
           for raw in p.vals_iter("annotation") {
@@ -1246,6 +1265,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           })
         }
         "pull" => {
+          let reference = p.req(c, 1, "missing required OCI <reference>")?;
           ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
           let mut provenance_builders = base.provenance_builders;
           let mut provenance_build_types = base.provenance_build_types;
@@ -1272,6 +1292,14 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
             cache_dir: p.sopt("cache-dir"),
             json,
           })
+        }
+        "login" => {
+          ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
+          OciAction::Login(OciLoginOptions { server: p.pos.get(1).cloned(), username, password_stdin, token_env, ca_cert, insecure_http, json })
+        }
+        "logout" => {
+          ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
+          OciAction::Logout(OciLogoutOptions { server: p.pos.get(1).cloned(), json })
         }
         other => return Err(syn(c, format_invalid_choice("unknown oci subcommand", other, spec.subcommands, ""))),
       }))

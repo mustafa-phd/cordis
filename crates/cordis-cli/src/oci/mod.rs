@@ -1,10 +1,10 @@
+mod auth;
 mod client;
 
-pub use client::{OciPullOutput, OciPushOutput, run_oci, run_oci_pull, run_oci_push};
+pub use auth::{default_docker_config_path, load_docker_auth_map, normalize_registry_server, validate_credential_helper_name};
+pub use client::{OciLoginOutput, OciLogoutOutput, OciPullOutput, OciPushOutput, run_oci, run_oci_login, run_oci_logout, run_oci_pull, run_oci_push};
 
-use base64::Engine as _;
 use cordis_integrity::{FxHashMap, encode_hex_lower};
-use std::path::{Path, PathBuf};
 
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const OCI_EMPTY_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
@@ -52,12 +52,14 @@ impl OciReference {
       }
       _ => (name_and_tag, None),
     };
-    let (registry, repository) = match name_part.split_once('/') {
-      Some((first, rest)) if is_registry_host(first) => (first.to_ascii_lowercase(), rest.to_owned()),
-      Some(_) => (DEFAULT_OCI_REGISTRY.to_owned(), name_part.to_owned()),
-      None => (DEFAULT_OCI_REGISTRY.to_owned(), format!("library/{name_part}")),
+    let (raw_registry, raw_repository) = match name_part.split_once('/') {
+      Some((first, rest)) if is_registry_host(first) => (first.to_ascii_lowercase(), rest),
+      Some(_) => (DEFAULT_OCI_REGISTRY.to_owned(), name_part),
+      None => (DEFAULT_OCI_REGISTRY.to_owned(), name_part),
     };
-    validate_registry_host(&registry).map_err(|e| format!("invalid OCI reference `{raw}`: {e}"))?;
+    validate_registry_host(&raw_registry).map_err(|e| format!("invalid OCI reference `{raw}`: {e}"))?;
+    let registry = if matches!(raw_registry.as_str(), "docker.io" | "index.docker.io") { DEFAULT_OCI_REGISTRY.to_owned() } else { raw_registry };
+    let repository = if registry == DEFAULT_OCI_REGISTRY && !raw_repository.contains('/') { format!("library/{raw_repository}") } else { raw_repository.to_owned() };
     validate_repository(&repository).map_err(|e| format!("invalid OCI reference `{raw}`: {e}"))?;
     let tag = if digest.is_none() && tag.is_none() { Some("latest".to_owned()) } else { tag };
     Ok(Self { registry, repository, tag, digest })
@@ -203,51 +205,6 @@ pub fn normalize_registry_key(raw: &str) -> String {
   }
   let lower = s.to_ascii_lowercase();
   if matches!(lower.as_str(), "index.docker.io" | "docker.io") { DEFAULT_OCI_REGISTRY.to_owned() } else { lower }
-}
-
-pub fn load_docker_auth_map(path: Option<&Path>) -> FxHashMap<String, RegistryCredentials> {
-  let mut map = FxHashMap::default();
-  let config_path = match path {
-    Some(p) => p.to_path_buf(),
-    None => {
-      if let Ok(dir) = std::env::var("DOCKER_CONFIG")
-        && !dir.trim().is_empty()
-      {
-        PathBuf::from(dir).join("config.json")
-      } else if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-      {
-        PathBuf::from(home).join(".docker/config.json")
-      } else {
-        return map;
-      }
-    }
-  };
-  let Ok(raw) = cordis_fs::read_bounded_string(&config_path, MAX_DOCKER_CONFIG_BYTES) else {
-    return map;
-  };
-  #[derive(serde::Deserialize)]
-  struct DockerAuthEntry {
-    auth: Option<String>,
-  }
-  #[derive(serde::Deserialize)]
-  struct DockerConfigFile {
-    #[serde(default)]
-    auths: FxHashMap<String, DockerAuthEntry>,
-  }
-  let Ok(cfg) = serde_json::from_str::<DockerConfigFile>(&raw) else {
-    return map;
-  };
-  for (host, entry) in cfg.auths {
-    if let Some(auth_b64) = entry.auth.as_deref()
-      && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(auth_b64.trim())
-      && let Ok(pair) = String::from_utf8(decoded)
-      && let Some((u, p)) = pair.split_once(':')
-    {
-      map.insert(normalize_registry_key(&host), RegistryCredentials { username: u.to_owned(), password: p.to_owned() });
-    }
-  }
-  map
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {

@@ -266,14 +266,15 @@ impl Include {
       return Ok(());
     };
     let (base_items, overlay_layers) = Self::parse_config_sources(st.url.as_str(), &content, ov_texts)?;
-    {
-      let mut i = lock(&st.inner);
-      i.base_items = base_items.clone();
+    self.reconcile_items_async(&base_items, &overlay_layers, None, Some(digest)).await?;
+    let mut i = lock(&st.inner);
+    if !i.disposed {
+      i.base_items = base_items;
       i.base_digest = Some(base_digest);
-      i.overlay_layers = overlay_layers.clone();
+      i.overlay_layers = overlay_layers;
       i.overlay_digests = overlay_digests;
     }
-    self.reconcile_items_async(&base_items, &overlay_layers, None, Some(digest)).await
+    Ok(())
   }
   async fn setup_watch(&self) -> Result<(), IncludeError> {
     let st = &self.state;

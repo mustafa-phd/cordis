@@ -4240,3 +4240,55 @@ async fn in_memory_sql_backend_enforces_resource_caps_and_preserves_tx_semantics
   assert_eq!(after.rows.len(), 1);
   assert_eq!(after.rows[0][0], SqlValue::S64(3));
 }
+
+#[tokio::test]
+async fn in_memory_sql_backend_rejects_trailing_clauses_and_preserves_if_not_exists_schema() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+  let store = sql_store_with_limits(InMemorySqlLimits::default());
+  let conn = store.open("default").await.unwrap();
+
+  store.execute(&conn, "CREATE TABLE users (id INTEGER, name TEXT)", &[]).await.unwrap();
+  store.execute(&conn, "INSERT INTO users VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("alice".into())]).await.unwrap();
+  store.execute(&conn, "INSERT INTO users VALUES (?, ?)", &[SqlValue::S64(2), SqlValue::Text("bob".into())]).await.unwrap();
+
+  // Unsupported trailing clauses on DELETE and SELECT must return InvalidQuery without mutating rows.
+  let err = store.execute(&conn, "DELETE FROM users LIMIT 1", &[]).await.expect_err("DELETE ... LIMIT 1 must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+  let err = store.query(&conn, "SELECT * FROM users ORDER BY id LIMIT 1", &[]).await.expect_err("SELECT ... ORDER BY LIMIT must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+  let err = store.query(&conn, "SELECT * FROM users OFFSET 1", &[]).await.expect_err("SELECT ... OFFSET must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+  let err = store.query(&conn, "SELECT * FROM   ", &[]).await.expect_err("empty table name in SELECT must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+  let err = store.execute(&conn, "DELETE FROM   ", &[]).await.expect_err("empty table name in DELETE must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+  let err = store.execute(&conn, "CREATE TABLE   (id INTEGER)", &[]).await.expect_err("empty table name in CREATE TABLE must fail");
+  assert!(matches!(err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {err:?}");
+
+  // Rows must remain untouched after rejected DELETE ... LIMIT 1.
+  let rows = store.query(&conn, "SELECT * FROM users", &[]).await.unwrap();
+  assert_eq!(rows.rows.len(), 2);
+
+  // CREATE TABLE IF NOT EXISTS must preserve existing columns and rows.
+  store.execute(&conn, "CREATE TABLE IF NOT EXISTS users (other TEXT)", &[]).await.unwrap();
+  let alice = store.query(&conn, "SELECT * FROM users WHERE name = 'alice'", &[]).await.unwrap();
+  assert_eq!(alice.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id", "name"]);
+  assert_eq!(alice.rows.len(), 1);
+  assert_eq!(alice.rows[0][0], SqlValue::S64(1));
+
+  // Duplicate CREATE TABLE without IF NOT EXISTS must return InvalidQuery and leave schema intact.
+  let dup_err = store.execute(&conn, "CREATE TABLE users (other TEXT)", &[]).await.expect_err("duplicate CREATE TABLE must fail");
+  assert!(matches!(dup_err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {dup_err:?}");
+  let bob = store.query(&conn, "SELECT * FROM users WHERE name = 'bob'", &[]).await.unwrap();
+  assert_eq!(bob.rows.len(), 1);
+  assert_eq!(bob.rows[0][0], SqlValue::S64(2));
+
+  // CREATE TABLE IF NOT EXISTS on a table that already has rows inserted before schema creation preserves data safely.
+  store.execute(&conn, "INSERT INTO orphan VALUES (?)", &[SqlValue::S64(42)]).await.unwrap();
+  store.execute(&conn, "CREATE TABLE IF NOT EXISTS orphan (a TEXT, b TEXT)", &[]).await.unwrap();
+  let orphan = store.query(&conn, "SELECT * FROM orphan", &[]).await.unwrap();
+  assert_eq!(orphan.rows, vec![vec![SqlValue::S64(42)]]);
+  let orphan_dup = store.execute(&conn, "CREATE TABLE orphan (a TEXT)", &[]).await.expect_err("CREATE TABLE on existing row-populated table must fail");
+  assert!(matches!(orphan_dup, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {orphan_dup:?}");
+}
