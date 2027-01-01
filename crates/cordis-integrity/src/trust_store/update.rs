@@ -198,6 +198,7 @@ impl TrustStore {
       }
     }
     self.delegations = next_delegations;
+    self.recompute_delegated_roles_mask();
     Ok(())
   }
   fn stage_signed_update_chain_at(&self, updates: &[SignedTrustStoreUpdate], now: u64) -> Result<(Self, Blake3Hash), IntegrityError> {

@@ -132,6 +132,7 @@ pub struct TrustStore {
   signer_names: BTreeMap<Blake3Hash, String>,
   version: u64,
   delegations: Vec<PathDelegation>,
+  delegated_roles_mask: u8,
 }
 
 impl PartialEq for TrustStore {
@@ -392,6 +393,10 @@ impl TrustStore {
       self.shift_active_tags(idx, false);
     }
     self.signer_names.remove(id);
+    for delegation in &mut self.delegations {
+      delegation.key_ids.retain(|k| k != id);
+    }
+    self.recompute_delegated_roles_mask();
     Some(key)
   }
   pub fn revoke(&mut self, id: Blake3Hash) -> bool {
@@ -399,6 +404,7 @@ impl TrustStore {
     for delegation in &mut self.delegations {
       delegation.key_ids.retain(|k| *k != id);
     }
+    self.recompute_delegated_roles_mask();
     if let Some((slot, tag)) = self.probe_slot(&id) {
       if (tag & REVOKED_BIT) != 0 {
         return false;
@@ -489,16 +495,34 @@ impl TrustStore {
   pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
     self.resolve_slot(id, Some(now_unix_secs), None)
   }
+  pub(super) fn recompute_delegated_roles_mask(&mut self) {
+    self.delegated_roles_mask = self.delegations.iter().fold(0u8, |mask, d| mask | d.roles.bits());
+  }
   #[inline]
   pub fn resolve_key_for_role_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
-    self.resolve_slot(id, Some(now_unix_secs), Some(required))
+    self.resolve_key_for_role_opt_path_at(id, required, None, now_unix_secs)
   }
+  #[inline]
   pub fn resolve_key_for_role_and_path_at(&self, id: &Blake3Hash, required: KeyRoles, target_path: &str, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
+    self.resolve_key_for_role_opt_path_at(id, required, Some(target_path), now_unix_secs)
+  }
+  #[inline]
+  pub fn resolve_key_for_role_opt_path_at(&self, id: &Blake3Hash, required: KeyRoles, target_path: Option<&str>, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
     let pk = self.resolve_slot(id, Some(now_unix_secs), Some(required))?;
-    let normalized = normalize_target_path(target_path)?;
-    if self.delegations.is_empty() {
+    if (self.delegated_roles_mask & required.bits()) == 0 {
+      if let Some(path) = target_path {
+        let _ = normalize_target_path(path)?;
+      }
       return Ok(pk);
     }
+    self.resolve_delegated_path(pk, id, required, target_path)
+  }
+  #[inline(never)]
+  fn resolve_delegated_path<'a>(&self, pk: &'a MlDsa65PublicKey, id: &Blake3Hash, required: KeyRoles, target_path: Option<&str>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+    let Some(path) = target_path.filter(|p| !p.is_empty()) else {
+      return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: String::new() });
+    };
+    let normalized = normalize_target_path(path)?;
     let req = required.bits();
     let mut has_delegation: u8 = 0;
     let mut authorized: u8 = 0;
@@ -551,18 +575,23 @@ impl TrustStore {
     }
     if let Some(existing) = self.delegations.iter_mut().find(|d| d.name == delegation.name) {
       *existing = delegation;
+      self.recompute_delegated_roles_mask();
       return Ok(());
     }
     check_limit(self.delegations.len().saturating_add(1), Self::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, "trust store delegations")?;
+    self.delegated_roles_mask |= delegation.roles.bits();
     self.delegations.push(delegation);
     Ok(())
   }
   pub fn remove_delegation(&mut self, name: &str) -> Option<PathDelegation> {
     let pos = self.delegations.iter().position(|d| d.name == name)?;
-    Some(self.delegations.remove(pos))
+    let removed = self.delegations.remove(pos);
+    self.recompute_delegated_roles_mask();
+    Some(removed)
   }
   pub fn clear_delegations(&mut self) {
     self.delegations.clear();
+    self.delegated_roles_mask = 0;
   }
   #[inline]
   pub fn contains(&self, id: &Blake3Hash) -> bool {
@@ -724,6 +753,7 @@ impl TrustStore {
       }
     }
     self.delegations = next_delegations;
+    self.recompute_delegated_roles_mask();
     self.version = self.version.max(other.version);
     Ok(())
   }
@@ -791,6 +821,7 @@ impl TrustStore {
       }
     }
     store.delegations = wire_delegations;
+    store.recompute_delegated_roles_mask();
     Ok(store)
   }
   fn check_limits(&self) -> Result<(), IntegrityError> {

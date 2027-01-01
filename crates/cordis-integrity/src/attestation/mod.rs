@@ -361,7 +361,7 @@ fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwn
   envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
   verify_policy: impl FnOnce(&P) -> Result<(), IntegrityError>,
 ) -> Result<(Blake3Hash, Vec<u8>, InTotoStatement<P>), IntegrityError> {
-  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_at(store, required_role, now_unix_secs)?;
+  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_and_path_at(store, required_role, subject_name, now_unix_secs)?;
   let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
   stmt.verify_subject_blake3_validated(subject_name, artifact_bytes)?;
   verify_policy(&stmt.predicate)?;

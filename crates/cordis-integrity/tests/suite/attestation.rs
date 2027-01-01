@@ -2375,3 +2375,115 @@ fn attestation_json_facade_roundtrips_and_enforces_limits() {
   let env_from_pc: DsseEnvelope = decode_postcard(&env_pc).expect("decode DsseEnvelope postcard");
   assert_eq!(env_from_pc, env);
 }
+
+#[test]
+fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
+  use cordis_integrity::{
+    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
+    verify_slsa_vsa_v1_at,
+  };
+
+  let signer = kp(181);
+  let mut store = TrustStore::new();
+  let kid = store.insert_with_window_and_roles(signer.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.add_delegation(PathDelegation::new("acme-plugins", KeyRoles::WASM_PLUGIN, vec![kid], vec!["acme/*".into()], false).unwrap()).unwrap();
+
+  let now = 1_700_000_500u64;
+  let artifact = b"delegated-wasm-plugin-bytes";
+  let raw_env = DsseEnvelope::sign_deterministic(signer.secret_key(), "application/vnd.cordis.test", b"payload").unwrap();
+
+  // DsseEnvelope::verify_with_trust_store_for_role_and_path_at rejects None, Some(""), and unauthorized paths.
+  let expected_empty = IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: String::new() };
+  assert_eq!(raw_env.verify_with_trust_store_for_role_at(&store, KeyRoles::WASM_PLUGIN, now), Err(expected_empty.clone()));
+  assert_eq!(raw_env.verify_with_trust_store_for_role_and_path_at(&store, KeyRoles::WASM_PLUGIN, None, now), Err(expected_empty.clone()));
+  assert_eq!(raw_env.verify_with_trust_store_for_role_and_path_at(&store, KeyRoles::WASM_PLUGIN, Some(""), now), Err(expected_empty.clone()));
+  assert_eq!(
+    raw_env.verify_with_trust_store_for_role_and_path_at(&store, KeyRoles::WASM_PLUGIN, Some("other/plugin.wasm"), now),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
+  );
+  let (verified_kid, verified_payload) = raw_env.verify_with_trust_store_for_role_and_path_at(&store, KeyRoles::WASM_PLUGIN, Some("acme/plugin.wasm"), now).unwrap();
+  assert_eq!(verified_kid, kid);
+  assert_eq!(verified_payload, b"payload");
+
+  // Build SLSA provenance and VSA statements for an authorized subject ("acme/plugin.wasm").
+  let mut prov_stmt = sample_slsa_statement(artifact);
+  prov_stmt.subject = vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))];
+  let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
+  let prov_policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
+
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(expected_empty.clone()));
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &prov_policy), Err(expected_empty.clone()));
+  assert_eq!(
+    verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &prov_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
+  );
+  let (prov_kid, _) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some("acme/plugin.wasm"), artifact, &prov_policy).unwrap();
+  assert_eq!(prov_kid, kid);
+
+  // SLSA VSA enforces the same active TUF delegations.
+  let vsa_stmt = InTotoStatement::new(
+    vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))],
+    SLSA_VSA_V1_PREDICATE_TYPE,
+    SlsaVerificationSummaryV1 {
+      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+      time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
+      resource_uri: Some("https://cordis.dev/releases/acme/plugin.wasm".to_owned()),
+      policy: None,
+      input_attestations: Vec::new(),
+      verification_result: SlsaVerificationResult::Passed,
+      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+      dependency_levels: BTreeMap::new(),
+      slsa_version: Some("1.0".to_owned()),
+    },
+  );
+  let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
+  let vsa_policy = SlsaVsaPolicy::new()
+    .allow_verifier("https://cordis.dev/verifiers/ci/v1")
+    .require_verified_level("SLSA_BUILD_LEVEL_3")
+    .require_resource_uri("https://cordis.dev/releases/acme/plugin.wasm")
+    .require_slsa_version("1.0");
+
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(expected_empty.clone()));
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &vsa_policy), Err(expected_empty));
+  assert_eq!(
+    verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &vsa_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
+  );
+  let (vsa_kid, _) = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some("acme/plugin.wasm"), artifact, &vsa_policy).unwrap();
+  assert_eq!(vsa_kid, kid);
+}
+
+#[test]
+fn format_rfc3339_utc_round_trips_with_slsa_rfc3339_parser() {
+  use cordis_integrity::{SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, format_rfc3339_utc};
+
+  let cases = [
+    (0u64, "1970-01-01T00:00:00Z"),
+    (951_782_400, "2000-02-29T00:00:00Z"),
+    (951_827_696, "2000-02-29T12:34:56Z"),
+    (1_700_000_000, "2023-11-14T22:13:20Z"),
+    (1_709_251_199, "2024-02-29T23:59:59Z"),
+    (4_107_542_400, "2100-03-01T00:00:00Z"),
+  ];
+  for (unix_secs, expected) in cases {
+    let formatted = format_rfc3339_utc(unix_secs);
+    assert_eq!(formatted, expected);
+    let prov = SlsaProvenanceV1 {
+      build_definition: SlsaBuildDefinition {
+        build_type: "https://cordis.dev/build/v1".to_owned(),
+        external_parameters: BTreeMap::new(),
+        internal_parameters: None,
+        resolved_dependencies: Vec::new(),
+      },
+      run_details: SlsaRunDetails {
+        builder: SlsaBuilder { id: "https://cordis.dev/builder/v1".to_owned(), version: BTreeMap::new(), builder_dependencies: Vec::new() },
+        metadata: Some(SlsaBuildMetadata { invocation_id: None, started_on: None, finished_on: Some(formatted) }),
+        byproducts: Vec::new(),
+      },
+    };
+    assert_eq!(prov.finished_on_unix_secs(), Some(unix_secs));
+  }
+}
