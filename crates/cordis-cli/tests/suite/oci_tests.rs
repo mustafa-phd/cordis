@@ -1218,3 +1218,251 @@ async fn run_oci_direct_cli_parse_and_execute() {
 
   handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_upload_resolves_relative_location_against_start_url() {
+  let dir = TestProject::new("oci-relative-location");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+
+  let blobs = Arc::new(Mutex::new(FxHashMap::<String, Vec<u8>>::default()));
+  let uploads = Arc::new(Mutex::new(FxHashMap::<String, Vec<u8>>::default()));
+  let seen_upload_paths = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+  let next_id = Arc::new(Mutex::new(0usize));
+  let chunked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+  let blobs_c = Arc::clone(&blobs);
+  let uploads_c = Arc::clone(&uploads);
+  let seen_c = Arc::clone(&seen_upload_paths);
+  let next_id_c = Arc::clone(&next_id);
+  let chunked_c = Arc::clone(&chunked);
+  let handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut stream, _)) = listener.accept().await else { break };
+      let blobs = Arc::clone(&blobs_c);
+      let uploads = Arc::clone(&uploads_c);
+      let seen = Arc::clone(&seen_c);
+      let next_id = Arc::clone(&next_id_c);
+      let chunked = Arc::clone(&chunked_c);
+      tokio::spawn(async move {
+        let Some((method, target, _headers, body)) = read_http_request(&mut stream).await else { return };
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let (status, resp_headers): (&str, Vec<(&str, String)>) = if method == "HEAD" && path.starts_with("/v2/org/plug/blobs/") {
+          ("404 Not Found", Vec::new())
+        } else if method == "POST" && path == "/v2/org/plug/blobs/uploads/" {
+          let uid = {
+            let mut n = next_id.lock().unwrap();
+            *n += 1;
+            format!("upload-uuid-{}", *n)
+          };
+          uploads.lock().unwrap().insert(uid.clone(), Vec::new());
+          // Bare non-root-relative UUID (no leading `/`) must resolve against `/v2/org/plug/blobs/uploads/`.
+          ("202 Accepted", vec![("Location", uid)])
+        } else if let Some(uid) = path.strip_prefix("/v2/org/plug/blobs/uploads/") {
+          seen.lock().unwrap().push((method.clone(), path.to_owned()));
+          if method == "PUT" {
+            let mut u = uploads.lock().unwrap();
+            if chunked.load(std::sync::atomic::Ordering::Relaxed) && !uid.ends_with("-final") {
+              ("405 Method Not Allowed", Vec::new())
+            } else {
+              let mut data = u.remove(uid).unwrap_or_default();
+              data.extend_from_slice(&body);
+              let digest = query.split('&').find_map(|p| p.strip_prefix("digest=")).map(|s| s.replace("%3A", ":").replace("%3a", ":")).unwrap_or_else(|| sha256_digest(&data));
+              blobs.lock().unwrap().insert(digest.clone(), data);
+              ("201 Created", vec![("Docker-Content-Digest", digest)])
+            }
+          } else if method == "PATCH" {
+            let mut u = uploads.lock().unwrap();
+            let mut data = u.remove(uid).unwrap_or_default();
+            data.extend_from_slice(&body);
+            let next_uid = format!("{uid}-final");
+            u.insert(next_uid.clone(), data);
+            ("202 Accepted", vec![("Location", next_uid)])
+          } else {
+            ("405 Method Not Allowed", Vec::new())
+          }
+        } else if method == "PUT" && path.starts_with("/v2/org/plug/manifests/") {
+          ("201 Created", vec![("Docker-Content-Digest", sha256_digest(&body))])
+        } else {
+          ("404 Not Found", Vec::new())
+        };
+        write_http_response(&mut stream, status, &resp_headers, b"").await;
+      });
+    }
+  });
+
+  // 1. Monolithic PUT resolves bare UUID Location against start_url.
+  let out1 = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{host}/org/plug:v1"), insecure_http: true, ..Default::default() })
+    .await
+    .expect("OCI push with bare relative Location must succeed");
+  assert_eq!(out1.layers_uploaded, 2);
+  assert!(blobs.lock().unwrap().contains_key(&sha256_digest(VALID_COMPONENT_WASM_A)));
+
+  // 2. Chunked PATCH + relative Location + final PUT also resolves under `/v2/org/plug/blobs/uploads/`.
+  blobs.lock().unwrap().clear();
+  chunked.store(true, std::sync::atomic::Ordering::Relaxed);
+  let out2 = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{host}/org/plug:v2"), insecure_http: true, ..Default::default() })
+    .await
+    .expect("OCI chunked push with bare relative Location must succeed");
+  assert_eq!(out2.layers_uploaded, 2);
+  assert!(blobs.lock().unwrap().contains_key(&sha256_digest(VALID_COMPONENT_WASM_A)));
+
+  let recorded = seen_upload_paths.lock().unwrap();
+  assert!(recorded.iter().any(|(m, p)| m == "PUT" && p.starts_with("/v2/org/plug/blobs/uploads/upload-uuid-")), "expected PUT under start_url path, got: {recorded:?}");
+  assert!(recorded.iter().any(|(m, p)| m == "PATCH" && p.starts_with("/v2/org/plug/blobs/uploads/upload-uuid-")), "expected PATCH under start_url path, got: {recorded:?}");
+  assert!(recorded.iter().any(|(m, p)| m == "PUT" && p.ends_with("-final")), "expected final PUT to relative PATCH Location, got: {recorded:?}");
+
+  handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_concurrent_upload_enforces_pull_vs_pull_push_bearer_scopes() {
+  use tokio::sync::Notify;
+
+  let dir = TestProject::new("oci-bearer-scope");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+  let sig_bytes = b"mock-signature-payload";
+  dir.write_file("plug.wasm.sig", sig_bytes);
+
+  let config_digest = sha256_digest(b"{}");
+  let wasm_digest = sha256_digest(VALID_COMPONENT_WASM_A);
+  let sig_digest = sha256_digest(sig_bytes);
+
+  let blobs = Arc::new(Mutex::new(FxHashMap::<String, Vec<u8>>::default()));
+  let uploads = Arc::new(Mutex::new(FxHashMap::<String, Vec<u8>>::default()));
+  let next_id = Arc::new(Mutex::new(0usize));
+  let pull_token_hits = Arc::new(Mutex::new(0usize));
+  let push_token_hits = Arc::new(Mutex::new(0usize));
+  let pull_token_in_flight = Arc::new(Notify::new());
+  let post_401_sent = Arc::new(Notify::new());
+  let push_token_issued = Arc::new(Notify::new());
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+  let host_c = host.clone();
+
+  let blobs_c = Arc::clone(&blobs);
+  let uploads_c = Arc::clone(&uploads);
+  let next_id_c = Arc::clone(&next_id);
+  let pull_hits_c = Arc::clone(&pull_token_hits);
+  let push_hits_c = Arc::clone(&push_token_hits);
+  let pull_in_flight_c = Arc::clone(&pull_token_in_flight);
+  let post_401_c = Arc::clone(&post_401_sent);
+  let push_issued_c = Arc::clone(&push_token_issued);
+  let cfg_dig_c = config_digest.clone();
+  let sig_dig_c = sig_digest.clone();
+
+  let handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut stream, _)) = listener.accept().await else { break };
+      let reg_host = host_c.clone();
+      let blobs = Arc::clone(&blobs_c);
+      let uploads = Arc::clone(&uploads_c);
+      let next_id = Arc::clone(&next_id_c);
+      let pull_hits = Arc::clone(&pull_hits_c);
+      let push_hits = Arc::clone(&push_hits_c);
+      let pull_in_flight = Arc::clone(&pull_in_flight_c);
+      let post_401 = Arc::clone(&post_401_c);
+      let push_issued = Arc::clone(&push_issued_c);
+      let cfg_dig = cfg_dig_c.clone();
+      let sig_dig = sig_dig_c.clone();
+      tokio::spawn(async move {
+        let Some((method, target, headers, body)) = read_http_request(&mut stream).await else { return };
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        if path == "/token" {
+          let is_push = query.contains("push");
+          if is_push {
+            *push_hits.lock().unwrap() += 1;
+            push_issued.notify_one();
+            write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json".into())], br#"{"token":"tok-pull-push"}"#).await;
+          } else {
+            *pull_hits.lock().unwrap() += 1;
+            // Signal HEAD(config) to proceed to POST while this pull-only refresh holds refresh_lock.
+            pull_in_flight.notify_one();
+            // Wait until POST(config) has received its 401 (pull,push) before returning tok-pull.
+            post_401.notified().await;
+            write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json".into())], br#"{"token":"tok-pull"}"#).await;
+          }
+          return;
+        }
+
+        let auth = headers.get("authorization").map(String::as_str);
+        if method == "HEAD"
+          && let Some(dig) = path.strip_prefix("/v2/org/plug/blobs/")
+        {
+          if dig == cfg_dig && auth.is_none() {
+            // Wait until wasm's pull-only /token request is in-flight, then let config proceed straight to POST without a token.
+            pull_in_flight.notified().await;
+            write_http_response(&mut stream, "404 Not Found", &[], b"").await;
+            return;
+          }
+          if dig == sig_dig && auth.is_none() {
+            // Wait until tok-pull-push has been issued, then challenge sig with pull-only scope to verify reuse without downgrade.
+            push_issued.notified().await;
+            let chal = format!("Bearer realm=\"http://{reg_host}/token\",service=\"mock-reg\",scope=\"repository:org/plug:pull\"");
+            write_http_response(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
+            return;
+          }
+          if !matches!(auth, Some("Bearer tok-pull" | "Bearer tok-pull-push")) {
+            let chal = format!("Bearer realm=\"http://{reg_host}/token\",service=\"mock-reg\",scope=\"repository:org/plug:pull\"");
+            write_http_response(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
+            return;
+          }
+          let status = if blobs.lock().unwrap().contains_key(dig) { "200 OK" } else { "404 Not Found" };
+          write_http_response(&mut stream, status, &[], b"").await;
+          return;
+        }
+
+        // All mutating endpoints strictly require the `pull,push` token.
+        if auth != Some("Bearer tok-pull-push") {
+          let chal = format!("Bearer realm=\"http://{reg_host}/token\",service=\"mock-reg\",scope=\"repository:org/plug:pull,push\"");
+          write_http_response(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
+          if method == "POST" && auth.is_none() {
+            post_401.notify_one();
+          }
+          return;
+        }
+
+        let (status, resp_headers): (&str, Vec<(&str, String)>) = if method == "POST" && path == "/v2/org/plug/blobs/uploads/" {
+          let uid = {
+            let mut n = next_id.lock().unwrap();
+            *n += 1;
+            format!("s{}", *n)
+          };
+          uploads.lock().unwrap().insert(uid.clone(), Vec::new());
+          ("202 Accepted", vec![("Location", format!("/v2/org/plug/blobs/uploads/{uid}"))])
+        } else if let Some(uid) = path.strip_prefix("/v2/org/plug/blobs/uploads/") {
+          if method == "PUT" {
+            let mut data = uploads.lock().unwrap().remove(uid).unwrap_or_default();
+            data.extend_from_slice(&body);
+            let digest = query.split('&').find_map(|p| p.strip_prefix("digest=")).map(|s| s.replace("%3A", ":").replace("%3a", ":")).unwrap_or_else(|| sha256_digest(&data));
+            blobs.lock().unwrap().insert(digest.clone(), data);
+            ("201 Created", vec![("Docker-Content-Digest", digest)])
+          } else {
+            ("405 Method Not Allowed", Vec::new())
+          }
+        } else if method == "PUT" && path.starts_with("/v2/org/plug/manifests/") {
+          ("201 Created", vec![("Docker-Content-Digest", sha256_digest(&body))])
+        } else {
+          ("404 Not Found", Vec::new())
+        };
+        write_http_response(&mut stream, status, &resp_headers, b"").await;
+      });
+    }
+  });
+
+  let out = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{host}/org/plug:v1"), insecure_http: true, ..Default::default() })
+    .await
+    .expect("concurrent OCI push across pull and pull,push scopes must succeed");
+  assert_eq!(out.layers_uploaded, 3);
+  assert_eq!(*pull_token_hits.lock().unwrap(), 1, "pull,push cached token must satisfy subsequent pull challenge without extra /token call");
+  assert_eq!(*push_token_hits.lock().unwrap(), 1, "concurrent push operations must coalesce pull,push /token exchange into 1 call");
+  {
+    let b = blobs.lock().unwrap();
+    assert!(b.contains_key(&config_digest) && b.contains_key(&wasm_digest) && b.contains_key(&sig_digest));
+  }
+
+  handle.abort();
+}
