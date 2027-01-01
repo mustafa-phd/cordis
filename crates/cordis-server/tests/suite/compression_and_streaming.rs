@@ -1711,6 +1711,95 @@ async fn set_prepared_stream_boundary_behavior() {
   dispose(&ctx).await;
 }
 
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_nonce_links_and_prepared_stream_with_sanitized_headers() {
+  use cordis_server::NativeBytes;
+  use cordis_ssr::{NoncePolicy, RenderOptions, ResponseMeta, h};
+  use futures_util::StreamExt;
+
+  let (ctx, server) = start_no_comp().await;
+  server
+    .get_async(&ctx, "/html-nonce-links", |_, res| async move {
+      let links = vec!["</app.js>; rel=preload; as=script".to_owned(), "</evil.js>; rel=preload\r\nX-Injected: pwned".to_owned()];
+      res.set_html_with_nonce_and_links("<p>ok</p>", Some("valid-nonce_123"), NoncePolicy::PerRequest, &links);
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/html-invalid-nonce", |_, res| async move {
+      res.set_html_with_nonce_and_links("<p>fallback</p>", Some("bad;nonce\r\nX-Bad: 1"), NoncePolicy::PerRequest, &[]);
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/html-disabled-preserve", |_, res| async move {
+      res.set_header("cache-control", "public, max-age=30").set_header("content-security-policy", "default-src 'self'");
+      res.set_html_with_nonce_and_links("<p>keep</p>", None, NoncePolicy::Disabled, &[]);
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/ps-with-bytes", |_, res| async move {
+      let meta = ResponseMeta::new();
+      assert!(meta.set_status(202));
+      assert!(meta.insert_header("x-custom", "wrapped-bytes"));
+      let prepared = prep_ssr(h("p").text("stream-bytes"), RenderOptions::new().with_nonce("nonce-bytes-1").with_response_meta(meta)).await?;
+      res.set_prepared_stream_with(prepared, |s| Box::pin(s.map(|r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())))));
+      Ok(())
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/ps-with-native", |_, res| async move {
+      let meta = ResponseMeta::new();
+      assert!(meta.set_status(201));
+      assert!(meta.insert_header("x-custom", "wrapped-native"));
+      let prepared = prep_ssr(h("p").text("stream-native"), RenderOptions::new().with_nonce("nonce-native-1").with_response_meta(meta)).await?;
+      res.set_prepared_native_stream_with(prepared, |s| Box::pin(s.map(|r| r.map(|c| NativeBytes::from(c.into_bytes())).map_err(|e| ServerError::internal(e.to_string())))));
+      Ok(())
+    })
+    .unwrap();
+
+  let r1 = send_get(&server, "/html-nonce-links").await;
+  assert_eq!((r1.status(), r1.text().as_str()), (200, "<p>ok</p>"));
+  r1.assert_headers(&[
+    ("content-type", Some("text/html; charset=utf-8")),
+    ("x-content-type-options", Some("nosniff")),
+    ("cache-control", Some("no-store")),
+    ("content-security-policy", Some("script-src 'nonce-valid-nonce_123' 'strict-dynamic'; object-src 'none'; base-uri 'none'")),
+    ("x-injected", None),
+  ]);
+  let link = r1.header("link").expect("link header");
+  assert!(link.contains("</app.js>; rel=preload; as=script") && !link.contains('\r') && !link.contains('\n'), "link must be sanitized: {link:?}");
+
+  let r2 = send_get(&server, "/html-invalid-nonce").await;
+  r2.assert_headers(&[("content-security-policy", Some("script-src 'none'; object-src 'none'; base-uri 'none'")), ("x-bad", None)]);
+
+  let r3 = send_get(&server, "/html-disabled-preserve").await;
+  r3.assert_headers(&[("cache-control", Some("public, max-age=30")), ("content-security-policy", Some("default-src 'self'")), ("x-content-type-options", Some("nosniff"))]);
+
+  let r4 = send_get(&server, "/ps-with-bytes").await;
+  assert_eq!((r4.status(), r4.text().as_str()), (202, "<p>stream-bytes</p>"));
+  r4.assert_headers(&[
+    ("x-custom", Some("wrapped-bytes")),
+    ("content-type", Some("text/html; charset=utf-8")),
+    ("x-content-type-options", Some("nosniff")),
+    ("cache-control", Some("no-store")),
+    ("content-security-policy", Some("script-src 'nonce-nonce-bytes-1' 'strict-dynamic'; object-src 'none'; base-uri 'none'")),
+  ]);
+
+  let r5 = send_get(&server, "/ps-with-native").await;
+  assert_eq!((r5.status(), r5.text().as_str()), (201, "<p>stream-native</p>"));
+  r5.assert_headers(&[
+    ("x-custom", Some("wrapped-native")),
+    ("content-type", Some("text/html; charset=utf-8")),
+    ("x-content-type-options", Some("nosniff")),
+    ("cache-control", Some("no-store")),
+    ("content-security-policy", Some("script-src 'nonce-nonce-native-1' 'strict-dynamic'; object-src 'none'; base-uri 'none'")),
+  ]);
+  dispose(&ctx).await;
+}
+
 #[cfg(feature = "static-files")]
 async fn mount_confined(root: &Path) -> (Context, Server, cordis_fs::MountGuard) {
   let (ctx, fs) = (Context::new(), Fs::new());

@@ -493,6 +493,18 @@ impl Response {
     self.finish_with(|d| Self::apply_ssr_options_inner(d, opts), FinalizedBody::from_vec(html.into().into_bytes()))
   }
 
+  pub fn set_html_with_nonce_and_links(&self, html: impl Into<String>, nonce: Option<&str>, nonce_policy: cordis_ssr::NoncePolicy, link_headers: &[String]) -> &Self {
+    self.finish_with(
+      |d| {
+        for hdr in link_headers {
+          cordis_ssr::SsrHeaderSink::append_header(d, "link", hdr);
+        }
+        cordis_ssr::apply_html_security_headers_to(d, nonce, nonce_policy);
+      },
+      FinalizedBody::from_vec(html.into().into_bytes()),
+    )
+  }
+
   fn resolve_ssr_nonce(opts: &mut cordis_ssr::RenderOptions) -> Res<()> {
     if opts.nonce.is_none() {
       opts.nonce = opts.try_resolve_nonce().map_err(|e| ServerError::internal(format!("SSR nonce generation failed: {e}")))?;
@@ -504,9 +516,20 @@ impl Response {
     self.finish_with(|d| Self::apply_ssr_options_inner(d, opts), FinalizedBody::Stream { stream: s, content_length: None })
   }
 
+  pub fn set_prepared_stream_with(&self, prepared: cordis_ssr::PreparedStream, wrap: impl FnOnce(cordis_ssr::HtmlStream) -> BoxByteStream) -> &Self {
+    let (opts, stream) = prepared.into_parts();
+    self.finish_ssr_stream(&opts, wrap(stream))
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn set_prepared_native_stream_with(&self, prepared: cordis_ssr::PreparedStream, wrap: impl FnOnce(cordis_ssr::HtmlStream) -> BoxNativeByteStream) -> &Self {
+    let (opts, stream) = prepared.into_parts();
+    self.finish_with(|d| Self::apply_ssr_options_inner(d, &opts), FinalizedBody::NativeStream { stream: wrap(stream), content_length: None })
+  }
+
   pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
-    let opts = prepared.options().clone();
-    self.finish_ssr_stream(&opts, prepared.into_byte_stream(|e| ServerError::internal(e.to_string())))
+    let (opts, stream) = prepared.into_parts();
+    self.finish_ssr_stream(&opts, Box::pin(futures_util::StreamExt::map(stream, |r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())))))
   }
 
   pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {

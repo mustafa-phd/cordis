@@ -5535,3 +5535,88 @@ async fn mounted_route_inline_ssr_bootstrap_links_abort_and_cached_hook_lifecycl
   assert!(!b_after.contains(r#"name="cached""#) && b_after.contains("<span>BOUND</span>"), "disposed context hooks must refresh cache: {b_after}");
   ctx_h.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn unified_template_ssr_headers_parity_and_sanitization_across_all_four_paths() {
+  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use cordis_ssr::{NoncePolicy, h};
+  use cordis_template::{TemplateConfig, VmLimits, mount_template_route, mount_template_stream_route};
+
+  // 1. Parity across all 4 paths: inline fast path, sync-buffered (exceeds inline fuel), async-buffered (RenderHead), and streaming.
+  let cfg = TemplateConfig {
+    limits: VmLimits { max_fuel: 200_000, ..VmLimits::default() },
+    render_options: RenderOptions::default().with_emit_link_headers(true).with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]),
+    ..Default::default()
+  };
+  let (ctx, server, svc) = start_server_with_templates(Some(cfg)).await;
+  svc.register_template("inline.cordis", "<!doctype html><html><head></head><body><script>inline()</script><p>ok</p></body></html>").unwrap();
+  svc.register_template("sync_buf.cordis", "<!doctype html><html><head></head><body><script>sync()</script>{#each items as x}<span>{x}</span>{/each}</body></html>").unwrap();
+  // Warm cache so inline.cordis takes the inline fast path, while sync_buf.cordis exceeds the 1024 inline fuel cap and runs sync-buffered.
+  let _ = svc.render("inline.cordis", &HashMap::new()).unwrap();
+  let big_items = props([("items", TemplateValue::List((0..300).map(TemplateValue::Int).collect()))]);
+  let _ = svc.render("sync_buf.cordis", &big_items).unwrap();
+
+  mount_template_route(&ctx, "/p-inline", "inline.cordis", |_| HashMap::new()).unwrap();
+  mount_template_route(&ctx, "/p-sync", "sync_buf.cordis", move |_| big_items.clone()).unwrap();
+  mount_template_stream_route(&ctx, "/p-stream", "inline.cordis", |_| HashMap::new()).unwrap();
+
+  let assert_parity = |label: &str, status: u16, hdrs: &cordis_server::Headers, body: &str| {
+    assert_eq!(status, 200, "{label} status");
+    assert_eq!(hdrs.get("content-type"), Some("text/html; charset=utf-8"), "{label} content-type");
+    assert_eq!(hdrs.get("x-content-type-options"), Some("nosniff"), "{label} x-content-type-options");
+    assert_eq!(hdrs.get("cache-control"), Some("no-store"), "{label} cache-control");
+    let csp = hdrs.get("content-security-policy").expect("CSP header");
+    let nonce = extract_csp_nonce(csp);
+    assert_eq!(csp, format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"), "{label} canonical CSP");
+    assert!(body.contains(&format!(r#"<script nonce="{nonce}" src="/app.js" async></script>"#)), "{label} nonce script in body");
+    let links: Vec<&str> = hdrs.get_all("link").into_iter().collect();
+    assert_eq!(links, vec!["</app.js>; rel=preload; as=script", "</mod.mjs>; rel=modulepreload"], "{label} link headers");
+  };
+
+  let (st_i, h_i, b_i) = inject_bytes(&server, "/p-inline").await;
+  assert_parity("inline", st_i, &h_i, &b_i);
+  let (st_b, h_b, b_b) = inject_bytes(&server, "/p-sync").await;
+  assert_parity("sync-buffered", st_b, &h_b, &b_b);
+  let (st_s, h_s, b_s) = inject_stream(&server, "/p-stream").await;
+  assert_parity("streaming", st_s, &h_s, &b_s);
+
+  // Activate RenderHead to exercise the async-buffered path (res.set_html_with_options).
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("meta").attr("name", "async-path").attr("content", "1")]);
+  let _hp = ctx.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let (st_a, h_a, b_a) = inject_bytes(&server, "/p-inline").await;
+  assert_parity("async-buffered", st_a, &h_a, &b_a);
+  assert!(b_a.contains(r#"<meta name="async-path" content="1">"#));
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Pre-existing middleware headers and status preservation + CR/LF header injection sanitization.
+  let (mctx, mserver, msvc) = start_server_with_templates(None).await;
+  msvc.register_template("m.cordis", "<p>mw</p>").unwrap();
+  let _ = msvc.render("m.cordis", &HashMap::new()).unwrap();
+  mserver
+    .wrap(&mctx, |_, res, next| async move {
+      res.status(201).set_header("content-security-policy", "default-src 'self'").set_header("cache-control", "private, max-age=10").set_header("x-custom", "ok\r\nX-Injected: bad");
+      next.run().await
+    })
+    .unwrap();
+  mount_template_route(&mctx, "/mw-buf", "m.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&mctx, "/mw-stream", "m.cordis", |_| HashMap::new()).unwrap();
+  for (path, is_stream) in [("/mw-buf", false), ("/mw-stream", true)] {
+    let (st, hdrs, body) = if is_stream { inject_stream(&mserver, path).await } else { inject_bytes(&mserver, path).await };
+    assert_eq!((st, body.as_str()), (201, "<p>mw</p>"), "{path}");
+    assert_eq!(hdrs.get("content-security-policy"), Some("default-src 'self'"), "{path} preserve CSP");
+    assert_eq!(hdrs.get("cache-control"), Some("private, max-age=10"), "{path} preserve cache-control");
+    assert_eq!(hdrs.get("x-content-type-options"), Some("nosniff"), "{path} nosniff");
+    assert_eq!(hdrs.get("x-injected"), None, "{path} must not inject header via CR/LF");
+    assert!(hdrs.get("x-custom").is_some_and(|v| !v.contains('\r') && !v.contains('\n')), "{path} sanitized x-custom");
+  }
+  // Direct Response::set_html_with_nonce_and_links sanitizes CR/LF in link headers and rejects invalid nonces cleanly.
+  let direct = cordis_server::Response::new();
+  direct.set_html_with_nonce_and_links("<p>direct</p>", Some("bad\r\nnonce"), NoncePolicy::PerRequest, &["</ok.js>; rel=preload\r\nX-Smuggled: 1".to_owned()]);
+  let data = direct.finalize();
+  assert_eq!(data.headers.get("content-security-policy"), Some("script-src 'none'; object-src 'none'; base-uri 'none'"));
+  assert_eq!(data.headers.get("x-smuggled"), None);
+  assert!(data.headers.get("link").is_some_and(|v| !v.contains('\r') && !v.contains('\n')));
+  mctx.fiber().dispose().await.unwrap();
+}
