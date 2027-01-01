@@ -171,7 +171,7 @@ impl From<CronSchedule> for crate::trigger::CustomTrigger {
 
 impl crate::trigger::Trigger for CronSchedule {
   fn next_fire_ms(&self, ctx: &crate::trigger::TriggerContext) -> Option<i64> {
-    self.next_utc_millis_after(ctx.last_scheduled_ms.unwrap_or(ctx.now_ms))
+    self.next_utc_millis_after(ctx.last_scheduled_ms.unwrap_or_else(|| ctx.now_ms.saturating_sub(1)))
   }
 
   #[cfg(feature = "cron-tz")]

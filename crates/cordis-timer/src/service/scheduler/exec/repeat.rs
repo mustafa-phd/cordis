@@ -475,6 +475,11 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
           })
           .flatten();
         task_opt.and_then(|mut task_fn| {
+          if shard.sync.draining.load(Ordering::Acquire) {
+            drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
+            early_disp = Some(RepeatDisposition::Stop);
+            return None;
+          }
           let started_at = Instant::now();
           let (fms, start_gen) = (guard.sched.clock.now_ms_at(started_at), guard.state.interrupt_gen());
           if is_run_vetoed(&task_ctx, &guard.state, fms, scheduled_ms, run.is_manual_trigger) {

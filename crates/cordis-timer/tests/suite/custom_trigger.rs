@@ -1255,14 +1255,14 @@ mod tz_native {
 fn cron_schedule_trigger_parity_and_or_and_composites() {
   use cordis_timer::{AndTrigger, CronSchedule, DEFAULT_AND_TRIGGER_MAX_STEPS, DailyIntervalUnit, DailyTimeIntervalTrigger, OrTrigger, TimeOfDay};
 
-  // 1. CronSchedule implements Trigger and matches next_utc_millis_after identically.
+  // 1. CronSchedule implements Trigger: inclusive at initial boundary (last_scheduled_ms: None), strictly after thereafter.
   let cron = CronSchedule::parse("0 */15 * * * *").unwrap();
   let t0 = utc_ms(2026, 6, 1, 10, 0, 0);
   let custom_cron = CustomTrigger::new(cron.clone());
   let mut cursor = t0;
   let mut last = None;
   for _ in 0..5 {
-    let expected = cron.next_utc_millis_after(cursor).unwrap();
+    let expected = cron.next_utc_millis_after(last.unwrap_or_else(|| cursor.saturating_sub(1))).unwrap();
     let got = custom_cron.as_trigger().next_fire_ms(&TriggerContext { last_scheduled_ms: last, ..TriggerContext::initial(cursor) }).unwrap();
     assert_eq!(got, expected);
     cursor = got;
@@ -1285,7 +1285,7 @@ fn cron_schedule_trigger_parity_and_or_and_composites() {
     or_seq.push(next - t0);
     or_last = Some(next);
   }
-  assert_eq!(or_seq, vec![30_000, 120_000, 180_000, 240_000, 360_000]);
+  assert_eq!(or_seq, vec![0, 30_000, 120_000, 180_000, 240_000]);
 
   // Empty or all-exhausted OrTrigger returns None.
   assert_eq!(OrTrigger::new([]).next_fire_ms(&TriggerContext::initial(t0)), None);
@@ -1303,7 +1303,7 @@ fn cron_schedule_trigger_parity_and_or_and_composites() {
     and_seq.push(next - t0);
     and_last = Some(next);
   }
-  assert_eq!(and_seq, vec![360_000, 720_000, 1_080_000]);
+  assert_eq!(and_seq, vec![0, 360_000, 720_000]);
 
   // AndTrigger with disjoint schedules terminates cleanly with None via bounded step cap.
   let at_sec_0 = CronSchedule::parse("0 * * * * *").unwrap().into_custom();
@@ -1324,7 +1324,7 @@ fn cron_schedule_trigger_parity_and_or_and_composites() {
     nested_seq.push(next - t0);
     n_last = Some(next);
   }
-  assert_eq!(nested_seq, vec![120_000, 180_000, 240_000]);
+  assert_eq!(nested_seq, vec![0, 120_000, 180_000]);
 }
 
 #[test]
@@ -1429,5 +1429,47 @@ async fn composite_trigger_single_job_enforces_shared_overlap_max_runs_and_exclu
   assert_eq!(runs.load(Ordering::SeqCst), 3);
   assert!(!handle.is_active());
   assert!(!handle.is_cancelled());
+  root.fiber().dispose().await.unwrap();
+}
+
+#[test]
+fn cron_schedule_trigger_includes_exact_start_at_boundary_and_epoch_zero() {
+  use cordis_timer::CronSchedule;
+
+  let cron = CronSchedule::parse("0 * * * * *").unwrap();
+
+  // Exact matching boundary on initial evaluation fires at now_ms rather than skipping an interval.
+  assert_eq!(cron.next_fire_ms(&TriggerContext::initial(60_000)), Some(60_000));
+  // Subsequent evaluation with last_scheduled_ms advances strictly to the next interval.
+  assert_eq!(cron.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(60_000), ..TriggerContext::initial(60_000) }), Some(120_000));
+  // 1ms past the boundary advances to the next matching minute.
+  assert_eq!(cron.next_fire_ms(&TriggerContext::initial(60_001)), Some(120_000));
+
+  // Epoch 0 edge case: no underflow and no double-match on subsequent evaluation.
+  assert_eq!(cron.next_fire_ms(&TriggerContext::initial(0)), Some(0));
+  assert_eq!(cron.next_fire_ms(&TriggerContext { last_scheduled_ms: Some(0), ..TriggerContext::initial(0) }), Some(60_000));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn cron_schedule_custom_trigger_matches_timer_schedule_cron_start_at_boundary() {
+  use crate::common::clock_now_ms;
+  use cordis_core::Context;
+  use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
+
+  let (root, timer) = (Context::new(), TimerService);
+  let now_ms = clock_now_ms(&root, &timer);
+  // Pick a future exact minute boundary as start_at_ms.
+  let start_at_ms = ((now_ms / 60_000) + 2) * 60_000;
+  let cron = CronSchedule::parse("0 * * * * *").unwrap();
+
+  let h_cron = timer.schedule_in(&root, TimerSchedule::Cron(cron.clone()), JobOptions::new().with_start_at_ms(start_at_ms), || async {}).unwrap();
+  let h_custom = timer.schedule_in(&root, TimerSchedule::Custom(cron.into_custom()), JobOptions::new().with_start_at_ms(start_at_ms), || async {}).unwrap();
+
+  assert_eq!(h_cron.next_run(), Some(start_at_ms));
+  assert_eq!(h_custom.next_run(), Some(start_at_ms));
+
+  h_cron.cancel();
+  h_custom.cancel();
   root.fiber().dispose().await.unwrap();
 }
