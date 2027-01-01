@@ -191,7 +191,7 @@ pub(super) async fn execute_fetch(
     let custom_has_proxy_auth = plain_http_proxy.is_some_and(ResolvedProxy::has_custom_proxy_auth);
     let proxy_auth = plain_http_proxy.filter(|_| !req_has_proxy_auth && !custom_has_proxy_auth).and_then(ResolvedProxy::authorization);
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
-    let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
+    let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !no_ka && !is_https;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
     let ka_lifetime =
       Duration::from_secs(if init.block_private_ips && !no_ka && !env.pin_ttl.is_zero() { env.pin_ttl.as_secs().clamp(1, u16::MAX as u64).min(u64::from(idle_secs)) } else { u64::from(idle_secs) });

@@ -197,12 +197,39 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   let acl = HostPatternSet::from_acl_patterns(&["*.valid.example".into(), "*.*.bad.example".into(), "foo*bar.example".into(), "bad\u{00a0}host.example".into(), "exact.example".into()]);
   assert!(
     acl.matches_host("api.valid.example")
+      && !acl.matches_host("valid.example")
       && acl.matches_host("exact.example")
       && !acl.matches_host("a.b.bad.example")
       && !acl.matches_host("foo*bar.example")
       && !acl.matches_host("fooxbar.example")
       && !acl.matches_host("bad\u{00a0}host.example")
   );
+
+  // Leading-dot ACL patterns match both apex and subdomains while rejecting invalid forms and preserving wildcard subdomain-only semantics.
+  let dot_acl = HostPatternSet::from_acl_patterns(&[
+    ".example.com".into(),
+    ".UPPER.TEST.".into(),
+    "*.wild.example".into(),
+    ".".into(),
+    "..".into(),
+    "..double.example".into(),
+    ".*".into(),
+    ".*.star.example".into(),
+    ".foo*bar.example".into(),
+  ]);
+  for hit in ["example.com", "example.com.", "EXAMPLE.COM", "sub.example.com", "a.b.example.com:8443", "upper.test", "sub.upper.test", "sub.wild.example", "a.b.wild.example:443"] {
+    assert!(dot_acl.matches_host(hit), "expected leading-dot/wildcard ACL match for {hit}");
+  }
+  for miss in [
+    "evil-example.com", "notexample.com", "wild.example", "wild.example.", "double.example", "sub.double.example", "..double.example", "star.example", "sub.star.example", "fooxbar.example",
+    "foo*bar.example",
+  ] {
+    assert!(!dot_acl.matches_host(miss), "expected leading-dot/wildcard ACL rejection for {miss}");
+  }
+  let deny_dot = HostPatternSet::from_acl_patterns(&[".blocked.example.com".into()]);
+  assert!(HostPatternSet::allows_host(&dot_acl, Some(&deny_dot), "api.example.com"));
+  assert!(!HostPatternSet::allows_host(&dot_acl, Some(&deny_dot), "blocked.example.com"));
+  assert!(!HostPatternSet::allows_host(&dot_acl, Some(&deny_dot), "sub.blocked.example.com"));
 }
 
 #[test]

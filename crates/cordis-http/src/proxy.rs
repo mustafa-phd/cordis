@@ -690,11 +690,20 @@ impl HostPatternSet {
         self.exact.insert(domain.to_owned(), port);
         self.suffixes.insert(domain.to_owned(), port);
       }
-      ParsedHost::Domain(host, _) => match host.strip_prefix("*.").filter(|s| !s.is_empty() && !s.contains('*')) {
-        Some(suf) => self.suffixes.insert(suf.to_owned(), None),
-        None if !host.contains('*') => self.exact.insert(host.into_owned(), None),
-        None => {}
-      },
+      ParsedHost::Domain(host, _) => {
+        if let Some(suf) = host.strip_prefix("*.") {
+          if !suf.is_empty() && !suf.contains('*') {
+            self.suffixes.insert(suf.to_owned(), None);
+          }
+        } else if let Some(dom) = host.strip_prefix('.') {
+          if !dom.is_empty() && !dom.starts_with('.') && !dom.contains('*') {
+            self.exact.insert(dom.to_owned(), None);
+            self.suffixes.insert(dom.to_owned(), None);
+          }
+        } else if !host.contains('*') {
+          self.exact.insert(host.into_owned(), None);
+        }
+      }
     }
     Ok(())
   }
