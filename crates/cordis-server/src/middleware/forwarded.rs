@@ -232,19 +232,31 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  fn trusted_hops_from_forwarded(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+  fn resolve_forwarded_param<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers, key: &str) -> Option<Cow<'a, str>> {
     if !self.is_trusted_peer(peer_ip) {
-      return 0;
+      return None;
     }
-    self.walk_forwarded(peer_ip, headers, |_| {})
+    let lines = collect_header_lines(headers, "forwarded");
+    if lines.as_slice().is_empty() {
+      return None;
+    }
+    let elems = collect_forwarded_elements(lines.as_slice());
+    let trusted_hops = self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), |_| {});
+    if trusted_hops == 0 {
+      return None;
+    }
+    let mut selected = None;
+    for &elem in elems.as_slice().iter().rev().take(trusted_hops) {
+      if let Some(v) = extract_forwarded_param_from_elem(elem, key) {
+        selected = Some(v);
+      }
+    }
+    selected
   }
 
   pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
     match self.use_forwarded_for_headers(headers, Some("x-forwarded-proto"))? {
-      true => {
-        let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-        extract_forwarded_param_headers(headers, "proto", fwd_hops)
-      }
+      true => self.resolve_forwarded_param(peer_ip, headers, "proto"),
       false => {
         let xff_hops = self.trusted_hops_from_xff(peer_ip, headers);
         extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed)
@@ -260,8 +272,7 @@ impl TrustProxyMatcher {
         if let Some(cached) = cached_forwarded() {
           return Some(cached);
         }
-        let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-        match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
+        match self.resolve_forwarded_param(peer_ip, headers, "host")? {
           Cow::Borrowed(h) => Some(h),
           Cow::Owned(h) => cache_owned(h),
         }
@@ -300,20 +311,12 @@ fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops:
   selected
 }
 
-fn split_forwarded_elements(line: &str) -> crate::InlineBuf<&str, 8> {
-  let mut out = crate::InlineBuf::new("");
-  // Fail closed on unclosed quoted-string by emitting an invalid empty element at the tail.
-  if !crate::http::split_quoted(line, b',', |part| out.push(part)) {
-    out.push("");
-  }
-  out
-}
-
 fn collect_forwarded_elements<'a>(lines: &[&'a str]) -> crate::InlineBuf<&'a str, 8> {
   let mut out = crate::InlineBuf::new("");
   for &line in lines {
-    for &elem in split_forwarded_elements(line).as_slice() {
-      out.push(elem);
+    // Fail closed on unclosed quoted-string by emitting an invalid empty element at the tail.
+    if !crate::http::split_quoted(line, b',', |part| out.push(part)) {
+      out.push("");
     }
   }
   out
@@ -350,22 +353,6 @@ fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow
     }
   });
   (balanced && !dup).then_some(found).flatten()
-}
-
-#[inline]
-fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<Cow<'a, str>> {
-  if trusted_hops == 0 {
-    return None;
-  }
-  let lines = collect_header_lines(headers, "forwarded");
-  let elems = collect_forwarded_elements(lines.as_slice());
-  let mut selected = None;
-  for &elem in elems.as_slice().iter().rev().take(trusted_hops) {
-    if let Some(v) = extract_forwarded_param_from_elem(elem, key) {
-      selected = Some(v);
-    }
-  }
-  selected
 }
 
 impl TrustProxyConfig {

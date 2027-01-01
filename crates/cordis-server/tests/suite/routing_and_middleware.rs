@@ -1116,9 +1116,7 @@ async fn error_hooks_reset_pre_error_response_and_on_send_inspection() {
       }),
       RouteOptions::new(),
       RouteHooks::new().on_send(move |_, _| async move {
-        if is_panic {
-          panic!("on-send-panic-boom");
-        }
+        assert!(!is_panic, "on-send-panic-boom");
         Err(ServerError::internal("on-send-boom"))
       }),
     )

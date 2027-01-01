@@ -28,6 +28,7 @@ use futures_util::future::BoxFuture;
 use group::{derive_from_outer, join_prefix, run_on_send_hooks, run_pre_handlers, typed_wasm_middleware, wrap_with_hooks};
 use router::{UrlParam, prefix_from_path};
 use state::{ActiveGuard, DispatchMutable, DispatchSnapshot, GlobalHooks, NEXT_SERVER_STATE_ID, OwnedActiveGuard, RouteEntry, ServerFlags, ServerIds, ServerState};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::TypeId, future::Future, time::Duration};
@@ -241,7 +242,9 @@ impl Service for Server {
 }
 
 impl Server {
-  fn build_state(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>) -> Self {
+  fn build_state(
+    ctx: &Context, config: ServerConfig, bound_port: u16, bound_addr: Option<SocketAddr>, bound_unix_socket: Option<String>, #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>,
+  ) -> Self {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
       let sh = &config.security_headers;
@@ -272,6 +275,7 @@ impl Server {
       request_id_header,
       security_headers,
       bound_port,
+      bound_addr,
       bound_unix_socket,
       #[cfg(unix)]
       unix_socket_cleanup: Mutex::new(unix_socket_cleanup),
@@ -307,7 +311,7 @@ impl Server {
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     #[cfg(unix)]
     let mut unix_socket_cleanup = None;
-    let (port, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
+    let (port, bound_addr, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
       ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
       ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
       ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
@@ -328,21 +332,26 @@ impl Server {
         }));
         let (listener, cleanup) = rx.await.map_err(|_| ServerError::internal("bind unix socket task failed"))??;
         unix_socket_cleanup = Some(cleanup);
-        (0, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
+        (0, None, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
       }
       #[cfg(not(unix))]
       return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
     } else {
       ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
       let (host, start_port, end_port) = (cfg.host.clone(), cfg.port, cfg.max_port.unwrap_or(cfg.port));
-      let (port, listener) = tokio::task::spawn_blocking(move || {
+      let (port, addr, listener) = tokio::task::spawn_blocking(move || {
         (start_port..=end_port)
-          .find_map(|p| std::net::TcpListener::bind((host.as_str(), p)).ok().map(|l| (l.local_addr().map_or(p, |a| a.port()), l)))
+          .find_map(|p| {
+            std::net::TcpListener::bind((host.as_str(), p)).ok().map(|l| {
+              let addr = l.local_addr().ok();
+              (addr.map_or(p, |a| a.port()), addr, l)
+            })
+          })
           .ok_or_else(|| ServerError::internal(format!("bind {host}:{start_port}-{end_port}: no port")))
       })
       .await
       .map_err(|e| ServerError::internal(format!("bind tcp listener task failed: {e}")))??;
-      (port, None, ntex::ServerListener::Tcp(listener))
+      (port, addr, None, ntex::ServerListener::Tcp(listener))
     };
     #[cfg(feature = "tls")]
     let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
@@ -351,7 +360,7 @@ impl Server {
     let workers = cfg.workers.unwrap_or(1).max(1);
     let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
     let server = Self::build_state(
-      ctx, cfg, port, bound_unix_socket, #[cfg(unix)]
+      ctx, cfg, port, bound_addr, bound_unix_socket, #[cfg(unix)]
       unix_socket_cleanup,
     );
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
@@ -401,7 +410,7 @@ impl Server {
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
     let server = Self::build_state(
-      ctx, cfg, p, None, #[cfg(unix)]
+      ctx, cfg, p, None, None, #[cfg(unix)]
       None,
     );
     server.register_in_ctx(ctx)?;
@@ -410,6 +419,10 @@ impl Server {
 
   pub fn port(&self) -> u16 {
     self.state.bound_port
+  }
+
+  pub fn local_addr(&self) -> Option<SocketAddr> {
+    self.state.bound_addr
   }
 
   pub fn unix_socket(&self) -> Option<&str> {
