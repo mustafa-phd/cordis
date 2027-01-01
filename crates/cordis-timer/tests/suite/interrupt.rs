@@ -615,7 +615,7 @@ async fn cancel_other_drain_prevents_chained_run_after_grace_cleanup() {
   // Initiate timer drain while run 1 is still in cooperative grace cleanup.
   let mut drain_fut = std::pin::pin!(timer.drain(Some(Duration::from_secs(5))));
   let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-  assert!(std::future::Future::poll(drain_fut.as_mut(), &mut cx).is_pending(), "drain must wait for run 1 grace cleanup");
+  assert!(Future::poll(drain_fut.as_mut(), &mut cx).is_pending(), "drain must wait for run 1 grace cleanup");
 
   // Allow run 1 to exit grace cleanup; chained run 2 must NOT start and drain must complete cleanly.
   cleanup_gate.notify_one();

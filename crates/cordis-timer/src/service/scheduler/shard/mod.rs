@@ -251,35 +251,29 @@ impl Shard {
     empty.then(|| self.sched().inspect(Scheduler::schedule_reclaim_if_idle));
     resumed
   }
+  fn mutate_job_slot(
+    self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, require_active: bool, op: impl FnOnce(&Self, &mut ShardInner, usize, Instant, i64) -> Result<SlotPlanOutcome, ScheduleError>,
+  ) -> Result<bool, ScheduleError> {
+    let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
+    let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
+      Some((slot, _)) => match op(shard, inner, slot, now, now_ms) {
+        Ok((driver_gen, should_notify, evicted, misfired)) => {
+          DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
+        }
+        Err(e) => DrainedStep::new((Err(e), false)),
+      },
+      None => DrainedStep::new((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false)),
+    });
+    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
+    res
+  }
   pub(in crate::service) fn reschedule_job(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, schedule: TimerSchedule, require_active: bool) -> Result<bool, ScheduleError> {
-    let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
-    let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
-      Some((slot, _)) => match shard.reschedule_slot_locked(inner, slot, schedule, now, now_ms) {
-        Ok((driver_gen, should_notify, evicted, misfired)) => {
-          DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
-        }
-        Err(e) => DrainedStep::new((Err(e), false)),
-      },
-      None => DrainedStep::new((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false)),
-    });
-    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
-    res
+    self.mutate_job_slot(sched_opt, job_id, require_active, |shard, inner, slot, now, now_ms| shard.reschedule_slot_locked(inner, slot, schedule, now, now_ms))
   }
-  pub(in crate::service) fn update_options(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, update: JobOptionsUpdate, require_active: bool) -> Result<bool, ScheduleError> {
-    let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
-    let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
-      Some((slot, _)) => match shard.update_options_slot_locked(inner, slot, update, now, now_ms) {
-        Ok((driver_gen, should_notify, evicted, misfired)) => {
-          DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
-        }
-        Err(e) => DrainedStep::new((Err(e), false)),
-      },
-      None => DrainedStep::new((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false)),
-    });
-    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
-    res
+  pub(in crate::service) fn update_options(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, update: &JobOptionsUpdate, require_active: bool) -> Result<bool, ScheduleError> {
+    self.mutate_job_slot(sched_opt, job_id, require_active, |shard, inner, slot, now, now_ms| shard.update_options_slot_locked(inner, slot, update, now, now_ms))
   }
-  fn update_options_slot_locked(&self, inner: &mut ShardInner, slot: usize, update: JobOptionsUpdate, now: Instant, now_ms: i64) -> Result<SlotPlanOutcome, ScheduleError> {
+  fn update_options_slot_locked(&self, inner: &mut ShardInner, slot: usize, update: &JobOptionsUpdate, now: Instant, now_ms: i64) -> Result<SlotPlanOutcome, ScheduleError> {
     ensure!(!self.sync.draining.load(Ordering::Acquire), ScheduleError::Draining);
     let job = inner.get_slot_mut(slot).ok_or(ScheduleError::UnsupportedReschedule)?;
     let flags = job.state.flags.load(Ordering::Acquire);
@@ -576,7 +570,7 @@ impl Shard {
     true
   }
   pub(in crate::service) fn backfill_job(
-    self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, request: BackfillRequest, require_active: bool,
+    self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, request: &BackfillRequest, require_active: bool,
   ) -> Result<Option<BackfillOutcome>, ScheduleError> {
     ensure!(request.start_at_ms <= request.end_at_ms, ScheduleError::InvalidWindow);
     ensure!(request.max_runs > 0, ScheduleError::InvalidConcurrencyLimit);

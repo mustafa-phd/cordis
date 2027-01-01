@@ -394,7 +394,7 @@ async fn assert_live_overlap_transition(from: OverlapPolicy, to: OverlapPolicy) 
   let ctx = Context::new();
   let timer = TimerService;
   let started = Arc::new(AtomicUsize::new(0));
-  let gate = Arc::new(tokio::sync::Notify::new());
+  let gate = Arc::new(Notify::new());
   let started_cb = Arc::clone(&started);
   let gate_cb = Arc::clone(&gate);
 

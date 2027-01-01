@@ -197,18 +197,17 @@ impl RepeatSpec {
     let (cal, job_start, job_end) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.start_at_ms, o.end_at_ms)).unwrap_or((None, None, None));
     let eff_start = job_start.map_or(start_at_ms, |s| start_at_ms.max(s));
     let eff_end = job_end.map_or(end_at_ms, |e| end_at_ms.min(e));
-    if matches!(self, Self::FixedDelay(_)) {
-      return None;
-    }
-    let mut out = Vec::with_capacity(max_runs.min(256));
-    ret_if!(eff_start > eff_end, Some((out, false)));
+    let mut out = Vec::new();
     let mut truncated = false;
     match self {
+      Self::FixedDelay(_) => return None,
+      _ if eff_start > eff_end => return Some((out, false)),
       Self::Every(p) => {
         let Some(period_ms) = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0) else { return Some((out, false)) };
         let Some(mut cur) = (if let Some(cal) = cal.as_deref() { cal.next_allowed_every_ms(eff_start, period_ms, Some(eff_end)) } else { Some(eff_start) }) else {
           return Some((out, false));
         };
+        out.reserve(max_runs.min(256));
         while cur <= eff_end {
           if out.len() == max_runs {
             truncated = true;
@@ -226,6 +225,7 @@ impl RepeatSpec {
         }
       }
       Self::Cron(cron, _) => {
+        out.reserve(max_runs.min(256));
         let mut cursor = eff_start.saturating_sub(1);
         loop {
           let cand = if let Some(cal) = cal.as_deref() { cal.next_allowed_cron_ms(cron, cursor, Some(eff_end)) } else { cron.next_utc_millis_after(cursor).filter(|&ts| ts <= eff_end) };
@@ -260,6 +260,7 @@ impl RepeatSpec {
           };
           cand = jumped;
         }
+        out.reserve(max_runs.min(256));
         while cand <= eff_end {
           if out.len() == max_runs {
             truncated = true;
@@ -278,7 +279,6 @@ impl RepeatSpec {
           cand = next;
         }
       }
-      Self::FixedDelay(_) => return None,
     }
     Some((out, truncated))
   }

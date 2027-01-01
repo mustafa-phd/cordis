@@ -45,7 +45,7 @@ pub enum DstTransition {
   Julian1 { day: u16, time_secs: i32 },
   Julian0 { day: u16, time_secs: i32 },
 }
-fn check_range<T: PartialOrd + fmt::Display>(val: T, min: T, max: T, label: &str) -> Result<(), CronError> {
+fn check_range<T: Copy + PartialOrd + fmt::Display>(val: T, min: T, max: T, label: &str) -> Result<(), CronError> {
   (val >= min && val <= max).then_some(()).ok_or_else(|| cron_err(format!("DST transition {label} {val} out of range ({min}..={max})")))
 }
 impl DstTransition {

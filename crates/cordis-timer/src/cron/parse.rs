@@ -31,9 +31,9 @@ struct ParsedCron {
 const fn compute_uniform_period(second: u64, minute: u64, hour: u32) -> u32 {
   let (mask, span, mul): (u64, u32, u32) = if hour == ALL_24_MASK && minute == ALL_60_MASK {
     (second, 60, 1)
-  } else if hour == ALL_24_MASK && second.count_ones() == 1 {
+  } else if hour == ALL_24_MASK && second.is_power_of_two() {
     (minute, 60, 60)
-  } else if second.count_ones() == 1 && minute.count_ones() == 1 {
+  } else if second.is_power_of_two() && minute.is_power_of_two() {
     (hour as u64, 24, 3600)
   } else {
     return 0;
@@ -139,7 +139,7 @@ impl CronSchedule {
       flags |= FLAG_DOW_ONLY;
     }
     flags |= (u8::from((flags & DOM_WILD) == 0 && (flags & DOW_WILD) != 0 && (flags & DOM_LW) == 0 && masks.dom[1] == 0 && masks.dom[2] == 0) * FLAG_DOM_SIMPLE)
-      | (u8::from(masks.second.count_ones() == 1 && masks.minute.count_ones() == 1 && masks.hour.count_ones() == 1) * FLAG_SINGLE_TOD);
+      | (u8::from(masks.second.is_power_of_two() && masks.minute.is_power_of_two() && masks.hour.is_power_of_two()) * FLAG_SINGLE_TOD);
     let (first_sec, first_min, first_hour) = (masks.second.trailing_zeros() as u8, masks.minute.trailing_zeros() as u8, masks.hour.trailing_zeros() as u8);
     let first_ms = u32::from(first_min) * 60 + u32::from(first_sec);
     let uniform_recip = uniform_recip(uniform_period);

@@ -426,13 +426,13 @@ impl TimerHandle {
   /// in place on this active job without cancelling or recreating it.
   pub fn update_options(&self, update: JobOptionsUpdate) -> Result<(), ScheduleError> {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
-    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.update_options(None, s.id, update, false).map(|_| ())
+    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.update_options(None, s.id, &update, false).map(|_| ())
   }
   /// Deterministically replays missed occurrences of this repeating schedule within `[request.start_at_ms, request.end_at_ms]`,
   /// respecting exclusion calendars, overlap policies, and bounded replay limits.
   pub fn backfill(&self, request: BackfillRequest) -> Result<BackfillOutcome, ScheduleError> {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
-    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.backfill_job(None, s.id, request, false)?.ok_or(ScheduleError::UnsupportedReschedule)
+    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.backfill_job(None, s.id, &request, false)?.ok_or(ScheduleError::UnsupportedReschedule)
   }
   pub fn cancel(&self) {
     let Some(s) = self.0.as_deref() else { return };
