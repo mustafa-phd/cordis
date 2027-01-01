@@ -1797,3 +1797,25 @@ fn wasi_http_crate_interop_round_trips_into_response_and_errors() {
   let dispatched = dispatch_handler::<HttpCrateHandler>(Request::get("/hello"));
   assert_eq!((dispatched.status_code(), dispatched.header_value("x-path"), dispatched.body_text().expect("utf8")), (200, Some("/hello"), "method=GET"));
 }
+
+#[test]
+fn wasi_messaging_message_with_content_type_and_reply_text() {
+  use cordis_package_sdk::wasi_cloud::messaging::{Message, MessagingError, MessagingHandler, dispatch_handler};
+
+  let msg = Message::new(b"hello").with_content_type("text/plain");
+  assert_eq!(msg.data(), b"hello");
+  assert_eq!(msg.content_type().as_deref(), Some("text/plain"));
+
+  struct ReplyTextHandler;
+  impl MessagingHandler for ReplyTextHandler {
+    fn handle(message: Message) -> Result<(), MessagingError> {
+      message.reply_text("pong")
+    }
+  }
+
+  let (res, replies) = dispatch_handler::<ReplyTextHandler>(Message::new(b"ping").with_topic("rpc.echo"));
+  assert!(res.is_ok(), "reply_text must succeed on native: {res:?}");
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].data(), b"pong");
+  assert_eq!(replies[0].content_type().as_deref(), Some("text/plain; charset=utf-8"));
+}

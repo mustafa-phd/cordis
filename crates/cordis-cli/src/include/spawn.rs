@@ -224,7 +224,11 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     }
     return Ok(());
   }
-  let false = is_wasm_path(name) else { return crate::wasm_host::parse_decl_wasi_http_routes(decl).map(|_| ()).map_err(|e| HostError::new("WASI_HTTP_ROUTE_INVALID", e.to_string())) };
+  let false = is_wasm_path(name) else {
+    crate::wasm_host::parse_decl_wasi_http_routes(decl).map_err(|e| HostError::new("WASI_HTTP_ROUTE_INVALID", e.to_string()))?;
+    crate::wasm_host::parse_decl_wasi_messaging_topics(decl).map_err(|e| HostError::new("WASI_MESSAGING_TOPIC_INVALID", e.to_string()))?;
+    return Ok(());
+  };
   if let Some(cap) = builtin_service_feature(name)
     && !cap.enabled
   {

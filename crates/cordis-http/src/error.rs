@@ -31,12 +31,13 @@ pub enum HttpErrorCode {
   ResponseBodyTooLarge,
   HeaderSectionTooLarge,
   ProtocolError,
+  IoError,
 }
 impl HttpErrorCode {
   pub fn as_str(self) -> &'static str {
     [
       "TIMEOUT", "STATUS_ERROR", "NETWORK_ERROR", "CONFIG_ERROR", "DECODE_ERROR", "REDIRECT_ERROR", "ABORTED", "POLICY_DENIED", "DNS_ERROR", "CONNECTION_REFUSED", "TLS_CERTIFICATE_ERROR",
-      "TLS_PROTOCOL_ERROR", "REQUEST_BODY_TOO_LARGE", "RESPONSE_BODY_TOO_LARGE", "HEADER_SECTION_TOO_LARGE", "PROTOCOL_ERROR",
+      "TLS_PROTOCOL_ERROR", "REQUEST_BODY_TOO_LARGE", "RESPONSE_BODY_TOO_LARGE", "HEADER_SECTION_TOO_LARGE", "PROTOCOL_ERROR", "IO_ERROR",
     ][self as usize]
   }
   pub fn is_retryable(self) -> bool {
@@ -92,7 +93,8 @@ impl HttpError {
       request_body_too_large => RequestBodyTooLarge,
       response_body_too_large => ResponseBodyTooLarge,
       header_section_too_large => HeaderSectionTooLarge,
-      protocol_error => ProtocolError
+      protocol_error => ProtocolError,
+      io_error => IoError
     ];
     pred: [
       is_timeout => Timeout,
@@ -110,7 +112,8 @@ impl HttpError {
       is_request_body_too_large => RequestBodyTooLarge,
       is_response_body_too_large => ResponseBodyTooLarge,
       is_header_section_too_large => HeaderSectionTooLarge,
-      is_protocol => ProtocolError
+      is_protocol => ProtocolError,
+      is_io => IoError
     ];
     meta_copy: [code: Option<HttpErrorCode>, status: Option<u16>, timeout_ms: Option<u64>];
     meta_str: [method, url]

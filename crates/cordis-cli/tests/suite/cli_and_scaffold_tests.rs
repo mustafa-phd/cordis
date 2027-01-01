@@ -1375,7 +1375,7 @@ fn scaffold_templates_compile_and_pass_tests_offline() {
   assert!(has_wasip2, "wasm32-wasip2 target must be installed (`rustup target add wasm32-wasip2`) to verify scaffolded wasm templates");
   let shared_tpl = manifest_dir.join("templates/shared");
   assert!(shared_tpl.join("wasm-rust-toolchain.toml").is_file() && shared_tpl.join("gitignore.tmpl").is_file());
-  for (tpl, proj_name) in [("wasm-plugin", "demo-wasm-plugin"), ("wasi-http", "demo-wasi-http"), ("wasi-cloud", "demo-wasi-cloud")] {
+  for (tpl, proj_name) in [("wasm-plugin", "demo-wasm-plugin"), ("wasi-http", "demo-wasi-http"), ("wasi-cloud", "demo-wasi-cloud"), ("wasi-messaging-handler", "demo-wasi-messaging-handler")] {
     assert_eq!(scaf_yes(dir.path(), proj_name, tpl), 0, "scaffolding `{tpl}` failed");
     let proj_dir = dir.path().join(proj_name);
     std::fs::copy(&workspace_lock, proj_dir.join("Cargo.lock")).unwrap();
@@ -2761,5 +2761,48 @@ fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
     let schema = export_config_json_schema(None).unwrap();
     assert!(schema.contains("wasi-messaging-handler"), "JSON schema missing wasi-messaging-handler");
     assert!(schema.contains("wit_dir"), "JSON schema missing wit_dir");
+  }
+
+  // 7. Go `wasi-messaging-handler` scaffold wires real `incominghandler.Exports.Handle` and passes `cordis check` (except missing compiled .wasm).
+  assert_eq!(
+    run_scaffold_with_args(
+      ScaffoldOptions::default(),
+      CreateArgs { project: Some("go-msg-handler".into()), template: Some("wasi-messaging-handler".into()), lang: Some("go".into()), yes: true, ..Default::default() },
+      dir.path(),
+    ),
+    0,
+    "scaffolding Go wasi-messaging-handler failed"
+  );
+  let go_proj = dir.join("go-msg-handler");
+  let main_go = rd(go_proj.join("main.go"));
+  assert!(main_go.contains("internal/gen/wasi/messaging/incoming-handler"), "Go main.go missing incoming-handler import:\n{main_go}");
+  assert!(main_go.contains("internal/gen/wasi/messaging/types"), "Go main.go missing messaging types import:\n{main_go}");
+  assert!(main_go.contains("incominghandler.Exports.Handle ="), "Go main.go missing incominghandler.Exports.Handle registration:\n{main_go}");
+  assert!(main_go.contains("message.ResourceDrop()"), "Go main.go must drop borrowed/owned message resource:\n{main_go}");
+  assert!(!main_go.contains("Scaffold ready"), "Go main.go must not contain placeholder stub:\n{main_go}");
+
+  // Verify preset build steps for Go `wasi-messaging-handler` invoke `wit-bindgen-go` and `tinygo` for world `wasi-messaging-handler`.
+  let go_cfg_raw = rd(go_proj.join("cordis.yml"));
+  let go_doc = parse_yaml(&go_cfg_raw);
+  assert!(go_doc.errors.is_empty());
+  let go_builds = extract_plugin_builds(&go_doc.value).unwrap();
+  assert_eq!(go_builds.len(), 1);
+  assert_eq!(go_builds[0].toolchain.map(cordis_cli::PluginToolchain::as_str), Some("go"));
+  #[cfg(feature = "builder")]
+  {
+    let resolved = cordis_cli::resolve_plugin_builds(&go_proj, &go_builds, &cordis_cli::BuildRunOptions::default()).unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].uses_preset_build);
+    let joined_cmds: String = resolved[0].command_steps.iter().map(|s| s.join(" ")).collect::<Vec<_>>().join("\n");
+    assert!(joined_cmds.contains("wit-bindgen-go") && joined_cmds.contains("wasi-messaging-handler"), "missing wit-bindgen-go step:\n{joined_cmds}");
+    assert!(joined_cmds.contains("tinygo") && joined_cmds.contains("--wit-world wasi-messaging-handler"), "missing tinygo step:\n{joined_cmds}");
+  }
+
+  // Verify `cordis check` reports no non-missing diagnostics on both Rust and Go scaffolded `wasi-messaging-handler` projects.
+  for scaffold_proj in [&proj, &go_proj] {
+    let check_rep =
+      run_check(&cordis_cli::CheckOptions { path: ps(scaffold_proj.join("cordis.yml")), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, None);
+    let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+    assert!(non_missing.is_empty(), "cordis check failed for {}: {non_missing:?}", scaffold_proj.display());
   }
 }

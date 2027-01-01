@@ -2959,3 +2959,44 @@ async fn multipart_part_file_zero_copy_streaming_and_edge_cases() {
     assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn part_file_read_error_is_non_retryable_io_error() {
+  use cordis_http::{Form, HttpError, HttpErrorCode, Part, RequestBody, RetryConfig, resolve_retry_policy};
+  use futures_util::StreamExt;
+  use std::error::Error;
+
+  let policy = resolve_retry_policy(&RetryConfig::new().max_retries(3));
+
+  let err = HttpError::io_error("disk read failed");
+  assert_eq!(err.code(), Some(HttpErrorCode::IoError));
+  assert!(err.is_io());
+  assert!(!err.is_network());
+  assert!(!err.is_retryable());
+  assert!(!policy.should_retry(&Err(err)));
+
+  // On Linux, reading `/proc/self/mem` at offset 0 fails with EIO, exercising the live `Part::file` stream error path.
+  #[cfg(target_os = "linux")]
+  if let Ok(part) = Part::file("/proc/self/mem").await {
+    let body = Form::with_boundary("b-io-err").unwrap().part("mem", part).into_body();
+    let mut stream = match body {
+      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
+      other => panic!("expected streaming RequestBody, got {other:?}"),
+    };
+    let mut read_err = None;
+    while let Some(item) = stream.next().await {
+      if let Err(e) = item {
+        read_err = Some(e);
+        break;
+      }
+    }
+    let io_err = read_err.expect("reading /proc/self/mem must produce an I/O error");
+    assert_eq!(io_err.code(), Some(HttpErrorCode::IoError));
+    assert!(io_err.is_io());
+    assert!(!io_err.is_network());
+    assert!(!io_err.is_retryable());
+    assert!(io_err.source().is_some(), "Part::file read error must preserve underlying io::Error source");
+    assert!(!policy.should_retry(&Err(io_err)));
+  }
+}

@@ -3063,3 +3063,62 @@ fn schema_meta_serde_json_and_json_schema_draft_2020_12_emission() {
   assert_eq!(js_strip.get("type").and_then(ConfigValue::as_str), Some("object"));
   assert!(js_strip.get("additionalProperties").is_none());
 }
+
+#[test]
+fn wasi_messaging_validation_in_check_doctor_include_and_root_schema() {
+  use cordis_cli::{ComponentMap, Group, build_spec_spawner};
+  use cordis_core::Context;
+
+  // 1. Valid snake_case and camelCase messaging configs pass `check_yaml_content`.
+  for yaml in [
+    "- id: h1\n  name: ./handler.wasm\n  allowed_messaging_topics:\n    - jobs.>\n  messaging_queue_group: workers\n  messaging_topics:\n    - jobs.*\n",
+    "- id: h2\n  name: ./handler.wasm\n  allowedMessagingTopics:\n    - orders.>\n  messagingQueueGroup: billing\n  messagingTopics:\n    - topic: orders.created\n      queueGroup: billing-eu\n",
+    // Sidecar-backed declaration omitting inline allowlist passes check_yaml_content cleanly.
+    "- id: h3\n  name: ./handler.wasm\n  messaging_topics:\n    - rpc.echo\n",
+  ] {
+    let rep = check_yaml_content(yaml, "cordis.yml", "development");
+    assert!(rep.is_ok(), "expected valid messaging config:\n{yaml}\ndiagnostics: {:?}", rep.diagnostics);
+  }
+
+  // 2. Malformed topics, invalid queue groups, unknown topic object keys, and inline allowlist mismatches fail `check_yaml_content`.
+  let invalid_cases = [
+    ("- id: bad-topic\n  name: ./handler.wasm\n  messaging_topics:\n    - \"\"\n", "WASI_MESSAGING_TOPIC_INVALID"),
+    ("- id: bad-qgroup\n  name: ./handler.wasm\n  messaging_queue_group: \"bad group\"\n  messaging_topics:\n    - jobs.*\n", "WASI_MESSAGING_TOPIC_INVALID"),
+    ("- id: bad-key\n  name: ./handler.wasm\n  messaging_topics:\n    - topic: jobs.*\n      group: workers\n", "WASI_MESSAGING_TOPIC_INVALID"),
+    ("- id: denied-inline\n  name: ./handler.wasm\n  allowed_messaging_topics:\n    - jobs.*\n  messaging_topics:\n    - jobs.>\n", "WASI_MESSAGING_TOPIC_DENIED"),
+  ];
+  for (yaml, expected_code) in invalid_cases {
+    let rep = check_yaml_content(yaml, "cordis.yml", "development");
+    assert!(!rep.is_ok(), "expected invalid messaging config to fail:\n{yaml}");
+    let joined: String = rep.diagnostics.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join(" | ");
+    assert!(joined.contains(expected_code), "expected {expected_code} in diagnostics for:\n{yaml}\ngot: {joined}");
+  }
+
+  // 3. `run_doctor` surfaces messaging validation failures in the config check.
+  let dir = TestProject::new("doctor-wasi-messaging-validation");
+  dir.write_file("handler.wasm", build_static_plugin_wasm(b"v1", b""));
+  let bad_cfg = dir.write_file("cordis.yml", "- id: bad-key\n  name: ./handler.wasm\n  messaging_topics:\n    - topic: jobs.*\n      group: workers\n");
+  let doc = run_doctor(&doc_opts(&bad_cfg, vec![], true, false, false), Some(&BTreeMap::new()), Some(dir.path()));
+  assert!(doc.has_failures(), "doctor must fail on invalid messaging_topics key");
+
+  // 4. `Group` / `Include` pre-validates messaging_topics on WASM entries before boot.
+  let ctx = Context::new();
+  let grp = Group::new(ctx, build_spec_spawner(ComponentMap::new()));
+  let bad_decl = parse_yaml("id: bad-inc\nname: ./handler.wasm\nmessaging_topics:\n  - topic: jobs.*\n    group: workers\n").value;
+  let err = grp.reconcile(vec![bad_decl]).expect_err("Group::reconcile must reject unknown topic key");
+  assert!(err.to_string().contains("WASI_MESSAGING_TOPIC_INVALID"), "unexpected Group pre-validation error: {err}");
+
+  // 5. Root `builtin_config_schema(None)` exports declarative WASM plugin & build properties on both `plugins` and `wasm_plugins`.
+  let (root_schema, _, _) = builtin_config_schema(None).unwrap();
+  let js = cordis_cli::to_json_schema(root_schema, None, None);
+  let root_props = js.get("properties").unwrap();
+  for list_key in ["plugins", "wasm_plugins"] {
+    let item_props = root_props.get(list_key).unwrap().get("items").unwrap().get("properties").unwrap();
+    for field in [
+      "profile", "limits", "wasi", "manifest", "allowed_events", "allowed_outbound_hosts", "allowed_env", "allowed_kv_stores", "allowed_blob_containers", "allowed_variables", "allowed_provides",
+      "allowed_messaging_topics", "messaging_topics", "messaging_queue_group", "routes", "config_schema", "blake3", "source", "toolchain", "world", "wit_dir", "watch_extensions", "build",
+    ] {
+      assert!(item_props.get(field).is_some(), "root schema {list_key} items missing property `{field}`");
+    }
+  }
+}

@@ -20,6 +20,26 @@ tinygo build -target=wasip2 --wit-package ../wit --wit-world plugin \
   -o build/cordis_example_wasm_plugin_go.wasm .
 ```
 
+## Using with `cordis build` and `cordis dev`
+
+The sibling [`cordis.yml`](./cordis.yml) uses the built-in `toolchain: go` preset:
+
+```yaml
+- id: cordis-example-wasm-plugin-go
+  name: ./build/cordis_example_wasm_plugin_go.wasm
+  source: .
+  toolchain: go
+  wit_dir: ./wit
+  profile: standard
+  watch_extensions: ['go', 'mod', 'wit']
+  allowed_provides: [example]
+  allowed_events: [lifecycle:disposed]
+  config:
+    greeting: Hello
+```
+
+Then run `cordis build` or `cordis dev`.
+
 ## Verify
 
 ```bash

@@ -19,6 +19,26 @@ make
 
 This generates the C WIT bindings into `gen/` and compiles `build/cordis_example_wasm_plugin_c.wasm` (`wasm32-wasip2`).
 
+## Using with `cordis build` and `cordis dev`
+
+The sibling [`cordis.yml`](./cordis.yml) uses the built-in `toolchain: c` preset:
+
+```yaml
+- id: cordis-example-wasm-plugin-c
+  name: ./build/cordis_example_wasm_plugin_c.wasm
+  source: .
+  toolchain: c
+  wit_dir: ./wit
+  profile: standard
+  watch_extensions: ['c', 'h', 'wit']
+  allowed_provides: [example]
+  allowed_events: [lifecycle:disposed]
+  config:
+    greeting: Hello
+```
+
+Then run `cordis build` or `cordis dev`.
+
 ## Verify
 
 ```bash

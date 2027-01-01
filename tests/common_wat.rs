@@ -1024,6 +1024,606 @@ mod imp {
 "#
     )
   }
+
+  /// Encodes a `wasi:messaging` client `on-call("publish", ...)` payload with configurable metadata count and generated payload length.
+  pub(crate) fn enc_wasi_messaging_publish_opts(topic: &str, meta_count: u16, gen_payload_len: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + topic.len() + payload.len());
+    out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+    out.extend_from_slice(&meta_count.to_le_bytes());
+    out.extend_from_slice(&gen_payload_len.to_le_bytes());
+    out.extend_from_slice(topic.as_bytes());
+    out.extend_from_slice(payload);
+    out
+  }
+
+  /// Encodes a standard `wasi:messaging` client `on-call("publish", ...)` payload (1 metadata entry, literal payload).
+  pub(crate) fn enc_wasi_messaging_publish_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
+    enc_wasi_messaging_publish_opts(topic, 1, 0, payload)
+  }
+
+  /// Encodes a `wasi:messaging` client `on-call("request", ...)` payload with configurable expected replies and timeout.
+  pub(crate) fn enc_wasi_messaging_request_opts(topic: &str, expected_replies: u32, timeout_ms: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + topic.len() + payload.len());
+    out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+    out.extend_from_slice(&expected_replies.to_le_bytes());
+    out.extend_from_slice(&timeout_ms.to_le_bytes());
+    out.extend_from_slice(topic.as_bytes());
+    out.extend_from_slice(payload);
+    out
+  }
+
+  /// Encodes a standard `wasi:messaging` client `on-call("request", ...)` payload (1 expected reply).
+  pub(crate) fn enc_wasi_messaging_request_payload(topic: &str, timeout_ms: u32, payload: &[u8]) -> Vec<u8> {
+    enc_wasi_messaging_request_opts(topic, 1, timeout_ms, payload)
+  }
+
+  /// Builds a `cordis:plugin/guest@1.0.0` component importing `wasi:messaging/{types,producer,request-reply}@0.2.0-draft`.
+  pub(crate) fn build_wasi_messaging_client_wasm(content_type: &str, origin: &str) -> Vec<u8> {
+    let off_default = 512usize;
+    let off_ct = off_default + 8;
+    let ct_len = content_type.len();
+    let off_origin_key = off_ct + ct_len + 1;
+    let off_origin_val = off_origin_key + 8;
+    let origin_len = origin.len();
+    let off_ok = off_origin_val + origin_len + 1;
+    let off_timeout = off_ok + 4;
+    assert!(off_timeout + 8 <= 1024, "wasi messaging client string literals exceed scratch region");
+    let ct_esc = escape_wat_bytes(content_type.as_bytes());
+    let origin_esc = escape_wat_bytes(origin.as_bytes());
+    let mem = mem_mod_wat(4, 32768, "");
+    let wat = format!(
+      r#"(component
+      (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
+        (type $meta-def (list (tuple string string)))
+        (export "metadata" (type $meta (eq $meta-def)))
+        (type $err-def (variant
+          (case "timeout")
+          (case "connection" string)
+          (case "permission-denied" string)
+          (case "invalid-data" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (export "client" (type $client (sub resource)))
+        (export "message" (type $msg (sub resource)))
+        (export "[static]client.connect" (func (param "name" string) (result (result (own $client) (error $err)))))
+        (export "[method]client.disconnect" (func (param "self" (borrow $client)) (result (result (error $err)))))
+        (export "[constructor]message" (func (param "data" (list u8)) (result (own $msg))))
+        (export "[method]message.set-content-type" (func (param "self" (borrow $msg)) (param "content-type" string)))
+        (export "[method]message.add-metadata" (func (param "self" (borrow $msg)) (param "key" string) (param "value" string)))
+        (export "[method]message.data" (func (param "self" (borrow $msg)) (result (list u8))))
+      ))
+      (alias export $m-types "error" (type $err-ty))
+      (alias export $m-types "client" (type $client-ty))
+      (alias export $m-types "message" (type $msg-ty))
+      (import "wasi:messaging/producer@0.2.0-draft" (instance $m-prod
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $client-ty (type $c-o))
+        (export "client" (type $c (eq $c-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (export "send" (func (param "c" (borrow $c)) (param "topic" string) (param "message" (own $m)) (result (result (error $e)))))
+      ))
+      (import "wasi:messaging/request-reply@0.2.0-draft" (instance $m-rr
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $client-ty (type $c-o))
+        (export "client" (type $c (eq $c-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (type $ro-def (record (field "expected-replies" (option u32)) (field "timeout-ms" (option u32))))
+        (export "request-options" (type $ro (eq $ro-def)))
+        (export "request" (func (param "c" (borrow $c)) (param "topic" string) (param "message" (own $m)) (param "options" (option $ro)) (result (result (list (own $m)) (error $e)))))
+      ))
+      (alias export $m-types "[static]client.connect" (func $f-connect))
+      (alias export $m-types "[method]client.disconnect" (func $f-disconnect))
+      (alias export $m-types "[constructor]message" (func $f-msg-new))
+      (alias export $m-types "[method]message.set-content-type" (func $f-msg-set-ct))
+      (alias export $m-types "[method]message.add-metadata" (func $f-msg-add-meta))
+      (alias export $m-types "[method]message.data" (func $f-msg-data))
+      (alias export $m-prod "send" (func $f-send))
+      (alias export $m-rr "request" (func $f-request))
+      {mem}
+      (core func $c-connect (canon lower (func $f-connect) (memory $memory) (realloc $realloc)))
+      (core func $c-disconnect (canon lower (func $f-disconnect) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-new (canon lower (func $f-msg-new) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-set-ct (canon lower (func $f-msg-set-ct) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-add-meta (canon lower (func $f-msg-add-meta) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-data (canon lower (func $f-msg-data) (memory $memory) (realloc $realloc)))
+      (core func $c-send (canon lower (func $f-send) (memory $memory) (realloc $realloc)))
+      (core func $c-request (canon lower (func $f-request) (memory $memory) (realloc $realloc)))
+      (core func $c-drop-client (canon resource.drop $client-ty))
+      (core func $c-drop-msg (canon resource.drop $msg-ty))
+      (core module $guest
+        (import "env" "memory" (memory 4))
+        (import "env" "connect" (func $connect (param i32 i32 i32)))
+        (import "env" "disconnect" (func $disconnect (param i32 i32)))
+        (import "env" "msg_new" (func $msg_new (param i32 i32) (result i32)))
+        (import "env" "msg_set_ct" (func $msg_set_ct (param i32 i32 i32)))
+        (import "env" "msg_add_meta" (func $msg_add_meta (param i32 i32 i32 i32 i32)))
+        (import "env" "msg_data" (func $msg_data (param i32 i32)))
+        (import "env" "send" (func $send (param i32 i32 i32 i32 i32)))
+        (import "env" "request" (func $request (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "drop_client" (func $drop_client (param i32)))
+        (import "env" "drop_msg" (func $drop_msg (param i32)))
+        (data (i32.const {off_default}) "default")
+        (data (i32.const {off_ct}) "{ct_esc}")
+        (data (i32.const {off_origin_key}) "origin")
+        (data (i32.const {off_origin_val}) "{origin_esc}")
+        (data (i32.const {off_ok}) "ok")
+        (data (i32.const {off_timeout}) "timeout")
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func $ret_variant_err (param $err_ptr i32) (result i32)
+          (local $tag i32)
+          (local.set $tag (i32.load8_u (local.get $err_ptr)))
+          (i32.store (i32.const 4096) (i32.const 1))
+          (if (i32.eq (local.get $tag) (i32.const 0))
+            (then
+              (i32.store (i32.const 4100) (i32.const {off_timeout}))
+              (i32.store (i32.const 4104) (i32.const 7))
+              (return (i32.const 4096))))
+          (i32.store (i32.const 4100) (i32.load (i32.add (local.get $err_ptr) (i32.const 4))))
+          (i32.store (i32.const 4104) (i32.load (i32.add (local.get $err_ptr) (i32.const 8))))
+          (i32.const 4096))
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $client i32)
+          (local $msg i32)
+          (local $tlen i32)
+          (local $tptr i32)
+          (local $dptr i32)
+          (local $dlen i32)
+          (local $meta_count i32)
+          (local $gen_len i32)
+          (local $expected_replies i32)
+          (local $timeout_ms i32)
+          (local $replies_ptr i32)
+          (local $replies_len i32)
+          (local $reply_h i32)
+          (local $i i32)
+          (local $out_off i32)
+          (local $r_ptr i32)
+          (local $r_len i32)
+          (call $connect (i32.const {off_default}) (i32.const 7) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
+            (then (return (call $ret_variant_err (i32.const 1028)))))
+          (local.set $client (i32.load (i32.const 1028)))
+          (local.set $tlen (i32.load16_u align=1 (local.get $pp)))
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 112))
+            (then
+              (local.set $meta_count (i32.load16_u align=1 (i32.add (local.get $pp) (i32.const 2))))
+              (local.set $gen_len (i32.load align=1 (i32.add (local.get $pp) (i32.const 4))))
+              (local.set $tptr (i32.add (local.get $pp) (i32.const 8)))
+              (if (i32.gt_u (local.get $gen_len) (i32.const 0))
+                (then
+                  (local.set $i (i32.const 0))
+                  (block $fill_done
+                    (loop $fill_lp
+                      (br_if $fill_done (i32.ge_u (local.get $i) (local.get $gen_len)))
+                      (i32.store8 (i32.add (i32.const 8192) (local.get $i)) (i32.const 120))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $fill_lp)))
+                  (local.set $dptr (i32.const 8192))
+                  (local.set $dlen (local.get $gen_len)))
+                (else
+                  (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+                  (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 8) (local.get $tlen))))))
+              (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
+              (if (i32.gt_u (local.get $meta_count) (i32.const 0))
+                (then
+                  (call $msg_set_ct (local.get $msg) (i32.const {off_ct}) (i32.const {ct_len}))
+                  (local.set $i (i32.const 0))
+                  (block $meta_done
+                    (loop $meta_lp
+                      (br_if $meta_done (i32.ge_u (local.get $i) (local.get $meta_count)))
+                      (call $msg_add_meta (local.get $msg) (i32.const {off_origin_key}) (i32.const 6) (i32.const {off_origin_val}) (i32.const {origin_len}))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br $meta_lp)))))
+              (call $send (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1152))
+              (if (i32.ne (i32.load8_u (i32.const 1152)) (i32.const 0))
+                (then
+                  (call $drop_client (local.get $client))
+                  (return (call $ret_variant_err (i32.const 1156)))))
+              (call $disconnect (local.get $client) (i32.const 1280))
+              (call $drop_client (local.get $client))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const {off_ok}))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          (local.set $expected_replies (i32.load align=1 (i32.add (local.get $pp) (i32.const 2))))
+          (local.set $timeout_ms (i32.load align=1 (i32.add (local.get $pp) (i32.const 6))))
+          (local.set $tptr (i32.add (local.get $pp) (i32.const 10)))
+          (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+          (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 10) (local.get $tlen))))
+          (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
+          (call $request (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1) (i32.const 1) (local.get $expected_replies) (i32.const 1) (local.get $timeout_ms) (i32.const 1408))
+          (if (i32.ne (i32.load8_u (i32.const 1408)) (i32.const 0))
+            (then
+              (call $drop_client (local.get $client))
+              (return (call $ret_variant_err (i32.const 1412)))))
+          (local.set $replies_ptr (i32.load (i32.const 1412)))
+          (local.set $replies_len (i32.load (i32.const 1416)))
+          (call $drop_client (local.get $client))
+          (if (i32.eq (local.get $replies_len) (i32.const 0))
+            (then
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 0))
+              (i32.store (i32.const 4104) (i32.const 0))
+              (return (i32.const 4096))))
+          (if (i32.eq (local.get $replies_len) (i32.const 1))
+            (then
+              (local.set $reply_h (i32.load (local.get $replies_ptr)))
+              (call $msg_data (local.get $reply_h) (i32.const 1536))
+              (call $drop_msg (local.get $reply_h))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.load (i32.const 1536)))
+              (i32.store (i32.const 4104) (i32.load (i32.const 1540)))
+              (return (i32.const 4096))))
+          (local.set $out_off (i32.const 8192))
+          (local.set $i (i32.const 0))
+          (block $rep_done
+            (loop $rep_lp
+              (br_if $rep_done (i32.ge_u (local.get $i) (local.get $replies_len)))
+              (if (i32.gt_u (local.get $i) (i32.const 0))
+                (then
+                  (i32.store8 (local.get $out_off) (i32.const 124))
+                  (local.set $out_off (i32.add (local.get $out_off) (i32.const 1)))))
+              (local.set $reply_h (i32.load (i32.add (local.get $replies_ptr) (i32.mul (local.get $i) (i32.const 4)))))
+              (call $msg_data (local.get $reply_h) (i32.const 1536))
+              (local.set $r_ptr (i32.load (i32.const 1536)))
+              (local.set $r_len (i32.load (i32.const 1540)))
+              (memory.copy (local.get $out_off) (local.get $r_ptr) (local.get $r_len))
+              (local.set $out_off (i32.add (local.get $out_off) (local.get $r_len)))
+              (call $drop_msg (local.get $reply_h))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $rep_lp)))
+          (i32.store (i32.const 4096) (i32.const 0))
+          (i32.store (i32.const 4100) (i32.const 8192))
+          (i32.store (i32.const 4104) (i32.sub (local.get $out_off) (i32.const 8192)))
+          (i32.const 4096))
+      )
+      (core instance $impl_inst (instantiate $guest (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "connect" (func $c-connect))
+        (export "disconnect" (func $c-disconnect))
+        (export "msg_new" (func $c-msg-new))
+        (export "msg_set_ct" (func $c-msg-set-ct))
+        (export "msg_add_meta" (func $c-msg-add-meta))
+        (export "msg_data" (func $c-msg-data))
+        (export "send" (func $c-send))
+        (export "request" (func $c-request))
+        (export "drop_client" (func $c-drop-client))
+        (export "drop_msg" (func $c-drop-msg))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi messaging client component WAT")
+  }
+
+  /// Builds a `wasi:messaging/incoming-handler@0.2.0-draft` component that either spins infinitely
+  /// or replies with `<prefix><incoming_data>` (`text/plain`).
+  pub(crate) fn build_wasi_messaging_handler_wasm(prefix: &str, spin_forever: bool) -> Vec<u8> {
+    let off_prefix = 64usize;
+    let prefix_len = prefix.len();
+    let off_ct = off_prefix + prefix_len + 1;
+    assert!(off_ct + 10 <= 1024, "wasi messaging handler prefix exceeds scratch region");
+    let in_dst = 2048 + prefix_len;
+    let prefix_esc = escape_wat_bytes(prefix.as_bytes());
+    let mem = mem_mod_wat(4, 16384, "");
+    let body = if spin_forever {
+      r#"
+      (loop $spin
+        (br $spin))
+      (i32.store (i32.const 1024) (i32.const 0))
+      (i32.const 1024)
+    "#
+      .to_owned()
+    } else {
+      format!(
+        r#"
+      (call $msg_data (local.get $msg) (i32.const 1024))
+      (local.set $in_ptr (i32.load (i32.const 1024)))
+      (local.set $in_len (i32.load (i32.const 1028)))
+      (memory.copy (i32.const 2048) (i32.const {off_prefix}) (i32.const {prefix_len}))
+      (memory.copy (i32.const {in_dst}) (local.get $in_ptr) (local.get $in_len))
+      (local.set $reply_msg (call $msg_new (i32.const 2048) (i32.add (i32.const {prefix_len}) (local.get $in_len))))
+      (call $msg_set_ct (local.get $reply_msg) (i32.const {off_ct}) (i32.const 10))
+      (call $reply (local.get $msg) (local.get $reply_msg) (i32.const 1280))
+      (i32.const 1280)
+    "#
+      )
+    };
+    let wat = format!(
+      r#"(component
+      (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
+        (type $err-def (variant
+          (case "timeout")
+          (case "connection" string)
+          (case "permission-denied" string)
+          (case "invalid-data" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (export "message" (type $msg (sub resource)))
+        (export "[constructor]message" (func (param "data" (list u8)) (result (own $msg))))
+        (export "[method]message.set-content-type" (func (param "self" (borrow $msg)) (param "content-type" string)))
+        (export "[method]message.data" (func (param "self" (borrow $msg)) (result (list u8))))
+      ))
+      (alias export $m-types "error" (type $err-ty))
+      (alias export $m-types "message" (type $msg-ty))
+      (import "wasi:messaging/request-reply@0.2.0-draft" (instance $m-rr
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (export "reply" (func (param "reply-to" (own $m)) (param "message" (own $m)) (result (result (error $e)))))
+      ))
+      (alias export $m-types "[constructor]message" (func $f-msg-new))
+      (alias export $m-types "[method]message.set-content-type" (func $f-msg-set-ct))
+      (alias export $m-types "[method]message.data" (func $f-msg-data))
+      (alias export $m-rr "reply" (func $f-reply))
+      {mem}
+      (core func $c-msg-new (canon lower (func $f-msg-new) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-set-ct (canon lower (func $f-msg-set-ct) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-data (canon lower (func $f-msg-data) (memory $memory) (realloc $realloc)))
+      (core func $c-reply (canon lower (func $f-reply) (memory $memory) (realloc $realloc)))
+      (core module $handler
+        (import "env" "memory" (memory 4))
+        (import "env" "msg_new" (func $msg_new (param i32 i32) (result i32)))
+        (import "env" "msg_set_ct" (func $msg_set_ct (param i32 i32 i32)))
+        (import "env" "msg_data" (func $msg_data (param i32 i32)))
+        (import "env" "reply" (func $reply (param i32 i32 i32)))
+        (data (i32.const {off_prefix}) "{prefix_esc}")
+        (data (i32.const {off_ct}) "text/plain")
+        (func (export "handle") (param $msg i32) (result i32)
+          (local $in_ptr i32)
+          (local $in_len i32)
+          (local $reply_msg i32)
+          {body}
+        )
+      )
+      (core instance $h_inst (instantiate $handler (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "msg_new" (func $c-msg-new))
+        (export "msg_set_ct" (func $c-msg-set-ct))
+        (export "msg_data" (func $c-msg-data))
+        (export "reply" (func $c-reply))
+      ))))
+      (func $lifted-handle (param "message" (own $msg-ty)) (result (result (error $err-ty)))
+        (canon lift (core func $h_inst "handle") (memory $memory) (realloc $realloc))
+      )
+      (instance $ih-export
+        (export "handle" (func $lifted-handle))
+      )
+      (export "wasi:messaging/incoming-handler@0.2.0-draft" (instance $ih-export))
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi messaging incoming-handler component WAT")
+  }
+
+  /// Builds a minimal `wasi:cli/command` component exporting `wasi:cli/run@0.2.0`.
+  pub(crate) fn build_wasi_cli_command_wasm(imports_wat: &str, body_wat: &str, data_wat: &str) -> Vec<u8> {
+    let wat = format!(
+      r#"(component
+      {imports_wat}
+      (core module $m
+        (memory (export "memory") 1)
+        {data_wat}
+        (func (export "run") (result i32)
+          {body_wat}
+        )
+      )
+      (core instance $i (instantiate $m))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi cli command WAT")
+  }
+
+  /// Builds a `wasi:cli/command` component that writes `stdout_text` to stdout and `stderr_text` to stderr.
+  pub(crate) fn build_wasi_cli_stdio_wasm(stdout_text: &str, stderr_text: &str) -> Vec<u8> {
+    let out_off = 1024usize;
+    let out_len = stdout_text.len();
+    let err_off = out_off + out_len + 1;
+    let err_len = stderr_text.len();
+    let ret_out = (err_off + err_len + 16).max(2048);
+    let ret_err = ret_out + 16;
+    assert!(ret_err + 16 <= 65536, "wasi cli stdio text exceeds 1-page memory");
+    let out_esc = escape_wat_bytes(stdout_text.as_bytes());
+    let err_esc = escape_wat_bytes(stderr_text.as_bytes());
+    let wat = format!(
+      r#"(component
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
+      {WAT_CLI_STDERR}
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (data (i32.const {out_off}) "{out_esc}")
+        (data (i32.const {err_off}) "{err_esc}")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias export $stdout "get-stdout" (func $get_out))
+      (alias export $stderr "get-stderr" (func $get_err))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
+      (core func $c_out (canon lower (func $get_out)))
+      (core func $c_err (canon lower (func $get_err)))
+      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
+      (core module $m
+        (import "w" "memory" (memory 1))
+        (import "w" "get-stdout" (func $get_stdout (result i32)))
+        (import "w" "get-stderr" (func $get_stderr (result i32)))
+        (import "w" "write" (func $write (param i32 i32 i32 i32)))
+        (func (export "run") (result i32)
+          (call $write (call $get_stdout) (i32.const {out_off}) (i32.const {out_len}) (i32.const {ret_out}))
+          (call $write (call $get_stderr) (i32.const {err_off}) (i32.const {err_len}) (i32.const {ret_err}))
+          (i32.const 0)
+        )
+      )
+      (core instance $i (instantiate $m (with "w" (instance
+        (export "memory" (memory $mem))
+        (export "get-stdout" (func $c_out))
+        (export "get-stderr" (func $c_err))
+        (export "write" (func $c_write))
+      ))))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi cli stdio WAT")
+  }
+
+  /// Builds a `wasi:cli/command` component that exits via `wasi:cli/exit@0.2.0.exit-with-code(code)`.
+  pub(crate) fn build_wasi_cli_exit_code_wasm(code: u8) -> Vec<u8> {
+    let wat = format!(
+      r#"(component
+      (import "wasi:cli/exit@0.2.0" (instance $exit
+        (export "exit-with-code" (func (param "status-code" u8)))
+      ))
+      (alias export $exit "exit-with-code" (func $exit_fn))
+      (core func $c_exit (canon lower (func $exit_fn)))
+      (core module $m
+        (import "w" "exit" (func $exit (param i32)))
+        (func (export "run") (result i32)
+          (call $exit (i32.const {code}))
+          (i32.const 0)
+        )
+      )
+      (core instance $i (instantiate $m (with "w" (instance (export "exit" (func $c_exit))))))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi cli exit-code WAT")
+  }
+
+  /// Builds a `wasi:cli/command` component that writes `stdin=<bytes>\nargs=<a0>,...\nenv=<k>=<v>,...\n` to stdout.
+  pub(crate) fn build_wasi_cli_echo_wasm() -> Vec<u8> {
+    let wat = format!(
+      r#"(component
+      {WAT_IO_ERROR}
+      (import "wasi:io/streams@0.2.0" (instance $streams
+        (alias outer 1 $error (type $se))
+        (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
+        (export "stream-error" (type $serr (eq $serr_def)))
+        (export "input-stream" (type $in (sub resource)))
+        (export "output-stream" (type $out (sub resource)))
+        (export "[method]input-stream.blocking-read" (func
+          (param "self" (borrow $in))
+          (param "len" u64)
+          (result (result (list u8) (error $serr)))))
+        (export "[method]output-stream.blocking-write-and-flush" (func
+          (param "self" (borrow $out))
+          (param "contents" (list u8))
+          (result (result (error $serr)))))
+      ))
+      (alias export $streams "input-stream" (type $in_stream))
+      (alias export $streams "output-stream" (type $out_stream))
+      {WAT_CLI_STDIN}
+      {WAT_CLI_STDOUT}
+      (import "wasi:cli/environment@0.2.0" (instance $env
+        (export "get-arguments" (func (result (list string))))
+        (export "get-environment" (func (result (list (tuple string string)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 2)
+        (global $bump (mut i32) (i32.const 16384))
+        {REALLOC_WAT}
+        (data (i32.const 1024) "stdin=")
+        (data (i32.const 1040) "\nargs=")
+        (data (i32.const 1056) "\nenv=")
+        (data (i32.const 1072) ",")
+        (data (i32.const 1080) "=")
+        (data (i32.const 1088) "\n")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "realloc" (core func $realloc))
+      (alias export $stdin "get-stdin" (func $get_in))
+      (alias export $stdout "get-stdout" (func $get_out))
+      (alias export $streams "[method]input-stream.blocking-read" (func $read_fn))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
+      (alias export $env "get-arguments" (func $get_args))
+      (alias export $env "get-environment" (func $get_env))
+      (core func $c_in (canon lower (func $get_in)))
+      (core func $c_out (canon lower (func $get_out)))
+      (core func $c_read (canon lower (func $read_fn) (memory $mem) (realloc $realloc)))
+      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
+      (core func $c_args (canon lower (func $get_args) (memory $mem) (realloc $realloc)))
+      (core func $c_env (canon lower (func $get_env) (memory $mem) (realloc $realloc)))
+      (core module $m
+        (import "w" "memory" (memory 2))
+        (import "w" "get-stdin" (func $get_stdin (result i32)))
+        (import "w" "get-stdout" (func $get_stdout (result i32)))
+        (import "w" "read" (func $read (param i32 i64 i32)))
+        (import "w" "write" (func $write (param i32 i32 i32 i32)))
+        (import "w" "get-args" (func $get_args (param i32)))
+        (import "w" "get-env" (func $get_env (param i32)))
+        (func (export "run") (result i32)
+          (local $out i32)
+          (local $in i32)
+          (local $ptr i32)
+          (local $len i32)
+          (local $i i32)
+          (local $entry i32)
+          (local.set $out (call $get_stdout))
+          (local.set $in (call $get_stdin))
+          (call $write (local.get $out) (i32.const 1024) (i32.const 6) (i32.const 4096))
+          (call $read (local.get $in) (i64.const 256) (i32.const 2048))
+          (if (i32.eqz (i32.load8_u (i32.const 2048)))
+            (then
+              (call $write (local.get $out) (i32.load (i32.const 2052)) (i32.load (i32.const 2056)) (i32.const 4096))))
+          (call $write (local.get $out) (i32.const 1040) (i32.const 6) (i32.const 4096))
+          (call $get_args (i32.const 2100))
+          (local.set $ptr (i32.load (i32.const 2100)))
+          (local.set $len (i32.load (i32.const 2104)))
+          (local.set $i (i32.const 0))
+          (block $args_done
+            (loop $args_loop
+              (br_if $args_done (i32.ge_u (local.get $i) (local.get $len)))
+              (if (i32.gt_u (local.get $i) (i32.const 0))
+                (then (call $write (local.get $out) (i32.const 1072) (i32.const 1) (i32.const 4096))))
+              (local.set $entry (i32.add (local.get $ptr) (i32.mul (local.get $i) (i32.const 8))))
+              (call $write (local.get $out) (i32.load (local.get $entry)) (i32.load (i32.add (local.get $entry) (i32.const 4))) (i32.const 4096))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $args_loop)))
+          (call $write (local.get $out) (i32.const 1056) (i32.const 5) (i32.const 4096))
+          (call $get_env (i32.const 2120))
+          (local.set $ptr (i32.load (i32.const 2120)))
+          (local.set $len (i32.load (i32.const 2124)))
+          (local.set $i (i32.const 0))
+          (block $env_done
+            (loop $env_loop
+              (br_if $env_done (i32.ge_u (local.get $i) (local.get $len)))
+              (if (i32.gt_u (local.get $i) (i32.const 0))
+                (then (call $write (local.get $out) (i32.const 1072) (i32.const 1) (i32.const 4096))))
+              (local.set $entry (i32.add (local.get $ptr) (i32.mul (local.get $i) (i32.const 16))))
+              (call $write (local.get $out) (i32.load (local.get $entry)) (i32.load (i32.add (local.get $entry) (i32.const 4))) (i32.const 4096))
+              (call $write (local.get $out) (i32.const 1080) (i32.const 1) (i32.const 4096))
+              (call $write (local.get $out) (i32.load (i32.add (local.get $entry) (i32.const 8))) (i32.load (i32.add (local.get $entry) (i32.const 12))) (i32.const 4096))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $env_loop)))
+          (call $write (local.get $out) (i32.const 1088) (i32.const 1) (i32.const 4096))
+          (i32.const 0)
+        )
+      )
+      (core instance $i (instantiate $m (with "w" (instance
+        (export "memory" (memory $mem))
+        (export "get-stdin" (func $c_in))
+        (export "get-stdout" (func $c_out))
+        (export "read" (func $c_read))
+        (export "write" (func $c_write))
+        (export "get-args" (func $c_args))
+        (export "get-env" (func $c_env))
+      ))))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+    );
+    wat::parse_str(&wat).expect("parse wasi cli echo WAT")
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1031,6 +1631,8 @@ mod imp {
 pub(crate) use imp::{
   GUEST_LIFTS_AND_EXPORT_WAT, HostImports, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, WASI_HTTP_TYPES_IMPORT_DECL, WASI_LOGGING_IMPORT_DECL, WAT_CLI_RUN_EXPORT, WAT_CLI_STDERR,
   WAT_CLI_STDIN, WAT_CLI_STDOUT, WAT_HTTP_CLI_STDERR, WAT_HTTP_CLI_STDOUT, WAT_HTTP_INCOMING_HANDLER_EXPORT, WAT_HTTP_TYPES_FIELDS_IMPORT, WAT_IO_ERROR, WAT_IO_POLL, WAT_STREAMS_OUT_BWF,
-  WasiHttpWatSpec, WasiKvWatSpec, build_apply_calls_wasm, build_guest_component_wasm, build_static_plugin_wasm, build_wasi_http_responder_wasm, compile_plugin, compile_wasi_http_component,
-  compile_wasi_kv_component, escape_wat_bytes, mem_mod_wat, wat_otel_tracing_import,
+  WasiHttpWatSpec, WasiKvWatSpec, build_apply_calls_wasm, build_guest_component_wasm, build_static_plugin_wasm, build_wasi_cli_command_wasm, build_wasi_cli_echo_wasm, build_wasi_cli_exit_code_wasm,
+  build_wasi_cli_stdio_wasm, build_wasi_http_responder_wasm, build_wasi_messaging_client_wasm, build_wasi_messaging_handler_wasm, compile_plugin, compile_wasi_http_component,
+  compile_wasi_kv_component, enc_wasi_messaging_publish_opts, enc_wasi_messaging_publish_payload, enc_wasi_messaging_request_opts, enc_wasi_messaging_request_payload, escape_wat_bytes, mem_mod_wat,
+  wat_otel_tracing_import,
 };
