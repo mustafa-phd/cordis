@@ -161,6 +161,14 @@ fn perf_bench_all() {
   bench("proxy_from_url_with_auth", 50_000, || {
     black_box(ResolvedProxy::from_url(black_box("http://alice:p%40ssw0rd@proxy.corp.example:8080"))).ok();
   });
+  let auth_proxy = ResolvedProxy::from_url("http://alice:p%40ssw0rd@proxy.corp.example:8080").unwrap().with_headers([("Proxy-Region", "us-east"), ("X-Proxy-Tenant", "acme")]).unwrap();
+  bench("proxy_auth_digest_cached", 500_000, || {
+    black_box(black_box(&auth_proxy).auth_digest());
+  });
+  bench("proxy_arc_clone_and_pool_key", 500_000, || {
+    let cloned = black_box(&auth_proxy).clone();
+    black_box((cloned.scheme(), cloned.host(), cloned.port(), cloned.auth_digest(), cloned.has_custom_proxy_auth()));
+  });
 
   // 5. Retry / Backoff / Retry-After
   let retry_cfg = RetryConfig::new().max_retries(3).delay(200).max_delay(10_000);
@@ -367,8 +375,7 @@ fn perf_bench_bytes_bridge() {
     bench(&format!("req_body_from_str_handoff_{label}"), iters, || {
       let body = RequestBody::from(black_box(src_str.as_str()));
       let nb = match body {
-        RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
+        RequestBody::Bytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);
@@ -376,8 +383,7 @@ fn perf_bench_bytes_bridge() {
     bench(&format!("req_body_text_replay_handoff_{label}"), iters, || {
       let body = black_box(&replay_text).clone();
       let nb = match body {
-        RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
+        RequestBody::Bytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);
@@ -385,8 +391,7 @@ fn perf_bench_bytes_bridge() {
     bench(&format!("req_body_vec_replay_handoff_{label}"), iters, || {
       let body = black_box(&replay_vec).clone();
       let nb = match body {
-        RequestBody::Bytes { data, .. } => bytes_to_native(data),
-        RequestBody::NativeBytes { data, .. } => data,
+        RequestBody::Bytes { data, .. } => data,
         _ => unreachable!(),
       };
       black_box(nb);

@@ -745,15 +745,8 @@ http_test!(basic_get_post_put_patch_delete_head_and_auto_json, {
   assert_eq!(http.get("/vnd-json").send().await.unwrap().json::<serde_json::Value>().await.unwrap()["ok"], true);
   let posted: serde_json::Value = http.post("/items").json(&serde_json::json!({"a": 1})).send().await.unwrap().json().await.unwrap();
   assert_eq!((&posted["method"], &posted["contentType"], &posted["body"]), (&serde_json::json!("POST"), &serde_json::json!("application/json"), &serde_json::json!(r#"{"a":1}"#)));
-  let form: serde_json::Value = http
-    .post("/form")
-    .body(RequestBody::Bytes { data: Bytes::from_static(b"foo=bar+baz&n=42"), content_type: Some("application/x-www-form-urlencoded".into()) })
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+  let form: serde_json::Value =
+    http.post("/form").body(RequestBody::bytes_with_content_type(Bytes::from_static(b"foo=bar+baz&n=42"), "application/x-www-form-urlencoded")).send().await.unwrap().json().await.unwrap();
   assert_eq!((&form["contentType"], &form["body"]), (&serde_json::json!("application/x-www-form-urlencoded"), &serde_json::json!("foo=bar+baz&n=42")));
   for (rb, m, b) in [(http.put("/r").body(RequestBody::text("up")), "PUT", "up"), (http.patch("/r").body(RequestBody::bytes(b"bin".as_slice())), "PATCH", "bin"), (http.delete("/r"), "DELETE", "")] {
     let v: serde_json::Value = rb.send().await.unwrap().json().await.unwrap();
@@ -1748,23 +1741,23 @@ async fn bytes_to_native_zero_copy_and_outbound_bodies() {
   let tail_sliced = bytes_to_native(Bytes::from(b"prefix-suffix".to_vec()).slice(..6));
   assert_eq!(tail_sliced.as_ref(), b"prefix");
 
-  // Native RequestBody handoffs preserve heap ntex::util::Bytes pointer identity with zero copies.
+  // Native RequestBody handoffs preserve heap WireBytes pointer identity with zero copies.
   let nb_src = ntex::util::Bytes::from(vec![b'n'; 128]);
   let nb_ptr = nb_src.as_ptr();
   match RequestBody::native_bytes(nb_src) {
-    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
-    other => panic!("expected RequestBody::NativeBytes, got {other:?}"),
+    RequestBody::Bytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
+    other => panic!("expected RequestBody::Bytes, got {other:?}"),
   }
   let nb_clone_src = RequestBody::text("r".repeat(128));
   let nb_clone_ptr = nb_clone_src.as_bytes().unwrap().as_ptr();
   match nb_clone_src.clone() {
-    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_clone_ptr),
-    other => panic!("expected RequestBody::NativeBytes for text(), got {other:?}"),
+    RequestBody::Bytes { data, .. } => assert_eq!(data.as_ptr(), nb_clone_ptr),
+    other => panic!("expected RequestBody::Bytes for text(), got {other:?}"),
   }
   let ns_chunk = ntex::util::Bytes::from(vec![b's'; 128]);
   let ns_ptr = ns_chunk.as_ptr();
   let ns_body = RequestBody::native_stream(stream::iter([Ok(ns_chunk)]), None);
-  let mut ns_taken = ns_body.take_native_stream().expect("native stream");
+  let mut ns_taken = ns_body.take_stream().expect("native stream");
   assert_eq!(ns_taken.next().await.unwrap().unwrap().as_ptr(), ns_ptr);
 
   // Shared/cloned Bytes falls back to copying without affecting the other clone.

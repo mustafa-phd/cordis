@@ -17,18 +17,18 @@ fn socks_proxy_url_parsing_redaction_and_env() {
     ("socks5://[::1]:1080", ProxyScheme::Socks5, 1080),
   ] {
     let rp = ResolvedProxy::from_url(raw).unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
-    assert_eq!(rp.scheme, expected_scheme, "scheme for {raw}");
-    assert_eq!(rp.port, expected_port, "port for {raw}");
+    assert_eq!(rp.scheme(), expected_scheme, "scheme for {raw}");
+    assert_eq!(rp.port(), expected_port, "port for {raw}");
     assert!(rp.is_socks());
     assert!(!rp.is_https());
-    assert_eq!(rp.scheme.default_port(), 1080);
+    assert_eq!(rp.scheme().default_port(), 1080);
   }
 
   let s5_auth = ResolvedProxy::from_url("socks5h://alice:top-secret@proxy.example:1080").unwrap();
   let s5_auth_same = ResolvedProxy::from_url("socks5h://alice:top-secret@proxy.example:1080").unwrap();
   let s5_auth_other = ResolvedProxy::from_url("socks5h://bob:top-secret@proxy.example:1080").unwrap();
-  assert!(s5_auth.authorization.is_none());
-  assert!(!s5_auth.sanitized_url.contains("top-secret"));
+  assert!(s5_auth.authorization().is_none());
+  assert!(!s5_auth.sanitized_url().contains("top-secret"));
   assert!(!format!("{s5_auth:?}").contains("top-secret"));
   let d1 = s5_auth.auth_digest().expect("socks auth digest");
   assert_eq!(s5_auth_same.auth_digest(), Some(d1));
@@ -37,8 +37,8 @@ fn socks_proxy_url_parsing_redaction_and_env() {
   // Env ALL_PROXY with socks5h
   let cfg = ProxyConfig::from_env_with(|k| (k == "ALL_PROXY").then(|| "socks5h://tor-user:tor-pass@127.0.0.1:9050".into()));
   let resolved = cfg.resolve_for(&Url::parse("https://external.example/path").unwrap()).unwrap().unwrap();
-  assert_eq!(resolved.scheme, ProxyScheme::Socks5h);
-  assert_eq!(resolved.port, 9050);
+  assert_eq!(resolved.scheme(), ProxyScheme::Socks5h);
+  assert_eq!(resolved.port(), 9050);
   assert!(!format!("{cfg:?}").contains("tor-pass"));
 }
 

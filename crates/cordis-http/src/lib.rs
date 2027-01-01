@@ -169,7 +169,9 @@ mod transport;
 mod url;
 pub use self as config;
 pub use addr::{parse_bracketed_ipv6, parse_ip, parse_ip_raw, parse_port_bytes, split_host_port};
-pub use body::{BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, iter_content_encoding_tokens, ready_trailers};
+pub use body::{
+  BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens, ready_trailers,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use bytes::Bytes;

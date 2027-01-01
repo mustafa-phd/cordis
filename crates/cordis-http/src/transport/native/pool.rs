@@ -388,7 +388,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRe
     }
     SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
   };
-  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host.clone(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
+  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers, capture_trailers);
   let new_tls_store = || -> Option<TlsInfoStore> {
     #[cfg(feature = "tls")]
@@ -407,12 +407,12 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRe
       (build_ntex_client(UnixSocketConnector { path: uds_path.to_owned() }, tls, cfg("cordis-http-uds-noka", "cordis-http-uds"), connect_to, true, http_version, trailers, store.clone()), store)
     }
     (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
-      let conn = SocksProxyConnector { base: pbase(p, false, pa), scheme, auth: p.socks_auth_zeroizing(), sanitized: p.sanitized_url.clone(), allow_loopback: lb };
+      let conn = SocksProxyConnector { base: pbase(p, false, pa), proxy: p.clone(), allow_loopback: lb };
       let store = new_tls_store();
       (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone()), store)
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
-      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone(), headers: p.headers.clone(), sanitized: p.sanitized_url.clone() };
+      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), proxy: p.clone() };
       let store = new_tls_store();
       (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone()), store)
     }

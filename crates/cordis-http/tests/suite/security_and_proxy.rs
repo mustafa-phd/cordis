@@ -89,11 +89,11 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   let dbg = format!("{cfg:?}");
   assert!(!dbg.contains("top-secret-pw") && !dbg.contains("https-secret") && !dbg.contains("all-secret") && dbg.contains("internal.local"));
   let p_https = cfg.resolve_for(&Url::parse("https://external.example/").unwrap()).unwrap().unwrap();
-  assert!((p_https.host.as_str(), p_https.port) == ("proxy-https.local", 8443) && !format!("{p_https:?}").contains("https-secret"));
+  assert!((p_https.host(), p_https.port()) == ("proxy-https.local", 8443) && !format!("{p_https:?}").contains("https-secret"));
   let p_http = cfg.resolve_for(&Url::parse("http://external.example/").unwrap()).unwrap().unwrap();
-  assert_eq!((p_http.host.as_str(), p_http.port), ("proxy-http.local", 8080));
+  assert_eq!((p_http.host(), p_http.port()), ("proxy-http.local", 8080));
   let p_fb = ProxyConfig::all("http://proxy-all.local:9000").resolve_for(&Url::parse("https://external.example/").unwrap()).unwrap().unwrap();
-  assert_eq!((p_fb.host.as_str(), p_fb.port), ("proxy-all.local", 9000));
+  assert_eq!((p_fb.host(), p_fb.port()), ("proxy-all.local", 9000));
   assert_eq!(ProxyConfig::from_env_with(|k| (k == "no_proxy").then(|| "localhost, .corp.example".into())).no_proxy.as_deref(), Some("localhost, .corp.example"));
   #[cfg(feature = "json")]
   {
@@ -106,14 +106,14 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   let https_auth2 = ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
   let https_bob = ResolvedProxy::from_url("https://bob:secret@proxy.example:8443").unwrap();
   let http_def = ResolvedProxy::from_url("http://proxy.example").unwrap();
-  assert!((https_def.is_https(), https_def.host.as_str(), https_def.port) == (true, "proxy.example", 443));
-  assert!((https_auth.is_https(), https_auth.host.as_str(), https_auth.port, https_auth.authorization.is_some()) == (true, "proxy.example", 8443, true));
-  assert!(!https_auth.sanitized_url.contains("secret") && !format!("{https_auth:?}").contains("secret"));
-  assert!((http_def.is_https(), http_def.port) == (false, 80) && http_def.auth_digest().is_none());
+  assert!((https_def.is_https(), https_def.host(), https_def.port()) == (true, "proxy.example", 443));
+  assert!((https_auth.is_https(), https_auth.host(), https_auth.port(), https_auth.authorization().is_some()) == (true, "proxy.example", 8443, true));
+  assert!(!https_auth.sanitized_url().contains("secret") && !format!("{https_auth:?}").contains("secret"));
+  assert!((http_def.is_https(), http_def.port()) == (false, 80) && http_def.auth_digest().is_none());
   let d1 = https_auth.auth_digest().unwrap();
   assert!(https_auth.auth_digest() == Some(d1) && https_auth2.auth_digest() == Some(d1) && https_bob.auth_digest() != Some(d1));
   let socks_def = ResolvedProxy::from_url("socks5://proxy.example:1080").unwrap();
-  assert_eq!((socks_def.scheme, socks_def.host.as_str(), socks_def.port), (cordis_http::ProxyScheme::Socks5, "proxy.example", 1080));
+  assert_eq!((socks_def.scheme(), socks_def.host(), socks_def.port()), (cordis_http::ProxyScheme::Socks5, "proxy.example", 1080));
   assert_err_code(&ResolvedProxy::from_url("ftp://proxy.example:21").unwrap_err(), HttpErrorCode::ConfigError);
 
   // no_proxy rules, wildcards, IPv4-mapped IPv6, CIDR parity, port merging, large ruleset
@@ -1189,7 +1189,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
 
   // IPv6 proxy URL
   let parsed = cordis_http::ResolvedProxy::from_url("http://[::1]:8080").unwrap();
-  assert_eq!((parsed.host.as_str(), parsed.port), ("::1", 8080));
+  assert_eq!((parsed.host(), parsed.port()), ("::1", 8080));
   let seen_v6 = Arc::new(Mutex::new(String::new()));
   let sv6 = Arc::clone(&seen_v6);
   let v6_srv = RouteServer::new()
@@ -1969,7 +1969,7 @@ http_test!(cross_origin_redirect_clears_custom_proxy_and_reevaluates_no_proxy, {
     fn fetch(&self, url: Url, init: FetchInit) -> cordis_http::FetchFuture {
       let seen = Arc::clone(&self.0);
       Box::pin(async move {
-        seen.lock().unwrap().push((url.as_str().into(), init.proxy.as_ref().map(|p| p.sanitized_url.clone())));
+        seen.lock().unwrap().push((url.as_str().into(), init.proxy.as_ref().map(|p| p.sanitized_url().to_owned())));
         let loc = match (url.host_str(), url.path()) {
           (Some("origin-a.test"), "/same-origin") => Some("/same-target"),
           (Some("origin-a.test"), "/to-bypassed") => Some("http://bypassed.internal/final"),
@@ -2544,9 +2544,10 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
 
   let url_http = Url::parse("http://example.com/resource").unwrap();
   let mut resolved = cfg.resolve_for(&url_http).unwrap().unwrap();
-  assert_eq!(resolved.headers.len(), 4);
-  assert_eq!(resolved.headers[0].0, "X-Proxy-Region");
-  assert_eq!(resolved.headers[0].1.as_str(), "us-east");
+  assert_eq!(resolved.headers().len(), 4);
+  assert_eq!(resolved.headers()[0].0, "X-Proxy-Region");
+  assert_eq!(resolved.headers()[0].1.as_str(), "us-east");
+  assert!(resolved.has_custom_proxy_auth());
   let rp_dbg = format!("{resolved:?}");
   assert!(rp_dbg.contains("X-Proxy-Region") && rp_dbg.contains("Proxy-Authorization") && rp_dbg.contains("[REDACTED]"));
   assert!(!rp_dbg.contains("us-east") && !rp_dbg.contains("trace-123") && !rp_dbg.contains("final-secret-token") && !rp_dbg.contains("url-secret"));
@@ -2565,7 +2566,7 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
     assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
   }
 
-  // Validation: CRLF, NUL, invalid token/value, and forbidden Host / Content-Length / Transfer-Encoding
+  // Validation: CRLF, NUL, invalid token/value, hop-by-hop headers, and sensitive end-to-end headers
   let bad_cases = [
     ("", "value"),
     ("Bad Name", "value"),
@@ -2573,12 +2574,24 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
     ("X-Good", "val\r\nInjected: evil"),
     ("X-Good", "val\nInjected: evil"),
     ("X-Good", "val\0nul"),
+    ("Connection", "close"),
+    ("connection", "keep-alive"),
+    ("Proxy-Connection", "keep-alive"),
+    ("proxy-connection", "close"),
+    ("Keep-Alive", "timeout=5"),
+    ("TE", "trailers"),
+    ("Trailer", "X-Checksum"),
+    ("Upgrade", "websocket"),
+    ("Transfer-Encoding", "chunked"),
+    ("transfer-encoding", "chunked"),
     ("Host", "evil.example"),
     ("host", "evil.example"),
     ("Content-Length", "0"),
     ("content-length", "42"),
-    ("Transfer-Encoding", "chunked"),
-    ("transfer-encoding", "chunked"),
+    ("Authorization", "Bearer secret"),
+    ("authorization", "Basic dXNlcjpwYXNz"),
+    ("Cookie", "session=evil"),
+    ("cookie", "sid=123"),
   ];
   for (k, v) in bad_cases {
     let bad = ProxyConfig::http("http://proxy.local:8080").header(k, v);
@@ -2587,7 +2600,18 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
     assert!(!err_cfg.message.contains("evil"), "error must not leak header value");
     let err_res = bad.resolve_for(&url_http).unwrap_err();
     assert_err_code(&err_res, HttpErrorCode::ConfigError);
+    let err_with = ResolvedProxy::from_url("http://proxy.local:8080").unwrap().with_headers([(k, v)]).unwrap_err();
+    assert_err_code(&err_with, HttpErrorCode::ConfigError);
   }
+
+  // ResolvedProxy::with_headers validates, updates auth_digest & has_custom_proxy_auth, and preserves Arc sharing
+  let base_rp = ResolvedProxy::from_url("http://u:p@proxy.local:8080").unwrap();
+  assert!(!base_rp.has_custom_proxy_auth());
+  let with_rp = base_rp.clone().with_headers([("Proxy-Region", "eu-west"), ("Proxy-Authorization", "Bearer custom")]).unwrap();
+  assert!(with_rp.has_custom_proxy_auth());
+  assert_eq!(with_rp.headers().len(), 2);
+  assert_ne!(base_rp.auth_digest(), with_rp.auth_digest());
+  assert_eq!(base_rp.headers().len(), 0);
 
   // TLS_PROXY bypass when headers are non-empty
   let plain_cfg = ProxyConfig::http("http://cached-proxy.local:8080");
@@ -2595,9 +2619,9 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
   let rp_plain_1 = plain_cfg.resolve_for(&url_http).unwrap().unwrap();
   let rp_hdr = hdr_cfg.resolve_for(&url_http).unwrap().unwrap();
   let rp_plain_2 = plain_cfg.resolve_for(&url_http).unwrap().unwrap();
-  assert!(rp_plain_1.headers.is_empty() && rp_plain_2.headers.is_empty());
-  assert_eq!(rp_hdr.headers.len(), 1);
-  assert_eq!(rp_hdr.headers[0].1.as_str(), "v1");
+  assert!(rp_plain_1.headers().is_empty() && rp_plain_2.headers().is_empty());
+  assert_eq!(rp_hdr.headers().len(), 1);
+  assert_eq!(rp_hdr.headers()[0].1.as_str(), "v1");
 
   // auth_digest pool isolation: case-insensitive names, differing values, delimiter safety
   let d_plain = ResolvedProxy::from_url("http://proxy.local:8080").unwrap().auth_digest();
@@ -2613,11 +2637,12 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
   let d_custom_auth = ProxyConfig::http("http://u:p@proxy.local:8080").custom_http_auth("Bearer tok").resolve_for(&url_http).unwrap().unwrap().auth_digest();
   assert_ne!(d_url_auth, d_custom_auth);
 
-  // Zeroize clears headers on both ProxyConfig and ResolvedProxy
+  // Zeroize clears headers and auth_digest on both ProxyConfig and ResolvedProxy
   cfg.zeroize();
   assert!(cfg.headers.is_empty());
   resolved.zeroize();
-  assert!(resolved.headers.is_empty());
+  assert!(resolved.headers().is_empty() && resolved.auth_digest().is_none() && !resolved.has_custom_proxy_auth());
+  assert_err_code(&resolved.with_headers([("Proxy-Tag", "v1")]).unwrap_err(), HttpErrorCode::ConfigError);
 }
 
 #[test]
@@ -2631,30 +2656,37 @@ fn resolved_proxy_zeroize_on_drop_runs_cleanly_across_variants() {
 
   let target = Url::parse("http://example.com/resource").unwrap();
 
-  // Custom proxy headers + HTTP authorization
-  let with_headers = ProxyConfig::http("http://alice:secret@proxy.local:8080").header("X-Proxy-Secret", "tok-1").resolve_for(&target).unwrap().unwrap();
-  assert!(with_headers.authorization.is_some() && with_headers.headers.len() == 1);
+  // Custom proxy headers + HTTP authorization + shared Arc handle lifecycle
+  let mut with_headers = ProxyConfig::http("http://alice:secret@proxy.local:8080").header("X-Proxy-Secret", "tok-1").resolve_for(&target).unwrap().unwrap();
+  let shared_clone = with_headers.clone();
+  assert_eq!(with_headers, shared_clone);
+  assert!(with_headers.authorization().is_some() && with_headers.headers().len() == 1);
+  with_headers.zeroize();
+  assert!(with_headers.authorization().is_none() && with_headers.headers().is_empty() && with_headers.auth_digest().is_none());
+  // Cloned handle remains valid until its own drop zeroizes the inner Arc allocation
+  assert!(shared_clone.authorization().is_some() && shared_clone.headers().len() == 1 && shared_clone.auth_digest().is_some());
   drop(with_headers);
+  drop(shared_clone);
 
   // HTTP proxy authorization with empty headers
   let http_auth = ResolvedProxy::from_url("http://bob:secret2@proxy.local:8080").unwrap();
-  assert!(http_auth.authorization.is_some() && http_auth.headers.is_empty());
+  assert!(http_auth.authorization().is_some() && http_auth.headers().is_empty());
   drop(http_auth);
 
   // SOCKS5 auth with empty headers
   let socks_auth = ResolvedProxy::from_url("socks5h://socksuser:sockspass@proxy.local:1080").unwrap();
-  assert!(socks_auth.auth_digest().is_some() && socks_auth.headers.is_empty());
+  assert!(socks_auth.auth_digest().is_some() && socks_auth.headers().is_empty());
   drop(socks_auth);
 
   // Unauthenticated proxy with empty headers
   let plain = ResolvedProxy::from_url("http://proxy.local:8080").unwrap();
-  assert!(plain.authorization.is_none() && plain.headers.is_empty());
+  assert!(plain.authorization().is_none() && plain.headers().is_empty());
   drop(plain);
 
   // Explicit zeroize() followed by Drop is idempotent
   let mut explicit = ProxyConfig::http("http://carol:secret3@proxy.local:8080").header("X-Proxy-Key", "tok-2").resolve_for(&target).unwrap().unwrap();
   explicit.zeroize();
-  assert!(explicit.authorization.is_none() && explicit.headers.is_empty());
+  assert!(explicit.authorization().is_none() && explicit.headers().is_empty() && explicit.auth_digest().is_none());
   drop(explicit);
 }
 
@@ -2708,7 +2740,8 @@ http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation,
 
   let proxy_cfg = ProxyConfig::http(format!("http://urluser:urlpass@127.0.0.1:{}", fwd_proxy.port()))
     .with_no_proxy(format!("127.0.0.1:{}", direct_origin.port()))
-    .header("X-Proxy-Trace", "trace-fwd-1")
+    .header("Proxy-Trace", "trace-fwd-1")
+    .header("X-Proxy-Secret", "never-leak-over-plain-http")
     .custom_http_auth("Bearer fwd-bearer-token");
   let (ctx, http) = single_worker_http(HttpConfig::new().proxy(proxy_cfg));
 
@@ -2717,14 +2750,16 @@ http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation,
   {
     let f = fwd_seen.lock().unwrap();
     assert_eq!(f.len(), 1);
-    assert!(f[0].iter().any(|(k, v)| k == "x-proxy-trace" && v == "trace-fwd-1"));
+    assert!(f[0].iter().any(|(k, v)| k == "proxy-trace" && v == "trace-fwd-1"), "explicit Proxy-* hop header must reach plain HTTP proxy");
+    assert!(!f[0].iter().any(|(k, _)| k == "x-proxy-secret"), "non-Proxy-* custom proxy header must not be sent on plain HTTP proxy requests");
     let auths: Vec<&str> = f[0].iter().filter(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()).collect();
     assert_eq!(auths, vec!["Bearer fwd-bearer-token"], "custom_http_auth must suppress URL Basic auth");
   }
   {
     let d = direct_seen.lock().unwrap();
     assert_eq!(d.len(), 1);
-    assert!(!d[0].iter().any(|(k, _)| k == "x-proxy-trace"), "proxy header must not leak to no_proxy redirect target");
+    assert!(!d[0].iter().any(|(k, _)| k == "proxy-trace"), "proxy header must not leak to no_proxy redirect target");
+    assert!(!d[0].iter().any(|(k, _)| k == "x-proxy-secret"), "custom proxy header must not leak to no_proxy redirect target");
     assert!(!d[0].iter().any(|(k, _)| k == "proxy-authorization"), "Proxy-Authorization must not leak to no_proxy redirect target");
   }
 
