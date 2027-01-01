@@ -1,6 +1,6 @@
 use super::{
   BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaLedger, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
-  check_object_size, check_put_quotas, resolve_inclusive_range,
+  check_object_size, check_put_quotas, resolve_inclusive_range, take_active_stream_bytes,
 };
 use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_nofollow, is_symlink_io_error, open_file_nofollow_in_dir};
 use cordis_core::lock::lock;
@@ -399,20 +399,21 @@ struct FsBlobWriteStream {
   committed: bool,
 }
 
-fn release_active_stream(active: &mut bool, reserved_bytes: &mut u64, container: &str, generation: u64, qs: &mut FsQuotaState) {
-  if *active {
-    *active = false;
-    let reserved = std::mem::take(reserved_bytes);
-    qs.release_in_flight_stream(container, generation, reserved);
+impl FsBlobWriteStream {
+  #[allow(clippy::too_many_arguments)]
+  fn new(
+    container_dir: Arc<CapDir>, container_alive: Arc<AtomicBool>, io_lock: Arc<Mutex<()>>, container: String, container_generation: u64, object: String, temp_name: String,
+    file: Option<std::fs::File>, reserved_bytes: u64, quotas: BlobQuotaConfig, quota_state: Arc<Mutex<FsQuotaState>>,
+  ) -> Self {
+    Self { container_dir, container_alive, io_lock, container, container_generation, object, temp_name, file, written: 0, reserved_bytes, quotas, quota_state, active: true, committed: false }
   }
 }
 
 impl Drop for FsBlobWriteStream {
   fn drop(&mut self) {
     self.file = None;
-    if self.active {
-      let mut qs = lock(&self.quota_state);
-      release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
+    if let Some(reserved) = take_active_stream_bytes(&mut self.active, &mut self.reserved_bytes) {
+      lock(&self.quota_state).release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
     if !self.committed {
       let _ = self.container_dir.remove_file(&self.temp_name);
@@ -464,7 +465,9 @@ impl BlobWriteStream for FsBlobWriteStream {
     {
       let mut qs = lock(&self.quota_state);
       if qs.container_with_gen(&self.container, self.container_generation).is_err() {
-        release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
+        if let Some(reserved) = take_active_stream_bytes(&mut self.active, &mut self.reserved_bytes) {
+          qs.release_in_flight_stream(&self.container, self.container_generation, reserved);
+        }
         drop(qs);
         let _ = self.container_dir.remove_file(&self.temp_name);
         self.committed = true;
@@ -485,7 +488,9 @@ impl BlobWriteStream for FsBlobWriteStream {
     self.committed = true;
     {
       let mut qs = lock(&self.quota_state);
-      release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
+      if let Some(reserved) = take_active_stream_bytes(&mut self.active, &mut self.reserved_bytes) {
+        qs.release_in_flight_stream(&self.container, self.container_generation, reserved);
+      }
       qs.record_put(&self.container, self.container_generation, &self.object, self.written);
     }
     cordis_fs::local::safe_open::sync_dir(&self.container_dir).map_err(|e| format!("failed to sync blob container \"{}\": {e}", self.container))?;
@@ -645,22 +650,19 @@ impl BlobBackend for FsBlobBackend {
       open_file_nofollow_in_dir(&cdir, Path::new(&temp_name), SafeOpenOptions::write_create_new()).map_err(|e| format!("failed to create blob temp file in \"{container}\": {e}"))?
     };
     guard.disarm();
-    Ok(Box::new(FsBlobWriteStream {
-      container_dir: cdir,
+    Ok(Box::new(FsBlobWriteStream::new(
+      cdir,
       container_alive,
       io_lock,
-      container: container.to_owned(),
+      container.to_owned(),
       container_generation,
-      object: object.to_owned(),
+      object.to_owned(),
       temp_name,
-      file: Some(file),
-      written: 0,
-      reserved_bytes: 0,
-      quotas: self.quotas,
-      quota_state: Arc::clone(&self.quota_state),
-      active: true,
-      committed: false,
-    }))
+      Some(file),
+      0,
+      self.quotas,
+      Arc::clone(&self.quota_state),
+    )))
   }
   fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
     reject_temp_name(container)?;
@@ -806,22 +808,7 @@ impl BlobBackend for FsBlobBackend {
         open_file_nofollow_in_dir(&dest_dir, Path::new(&temp_name), SafeOpenOptions::write_create_new()).map_err(|e| format!("failed to create blob temp file in \"{}\": {e}", dest.container))?;
       guard.disarm();
       (
-        FsBlobWriteStream {
-          container_dir: dest_dir,
-          container_alive: dest_alive,
-          io_lock: Arc::clone(&io_lock),
-          container: dest.container.clone(),
-          container_generation: dest_gen,
-          object: dest.object.clone(),
-          temp_name,
-          file: None,
-          written: 0,
-          reserved_bytes: src_len,
-          quotas: self.quotas,
-          quota_state: Arc::clone(&self.quota_state),
-          active: true,
-          committed: false,
-        },
+        FsBlobWriteStream::new(dest_dir, dest_alive, Arc::clone(&io_lock), dest.container.clone(), dest_gen, dest.object.clone(), temp_name, None, src_len, self.quotas, Arc::clone(&self.quota_state)),
         tmp_file,
       )
     };

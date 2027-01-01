@@ -31,16 +31,11 @@ pub struct WasiSqlConnection {
   connection_id: String,
   store: SqlStore,
   runtime: Option<tokio::runtime::Handle>,
-  closed: bool,
   _reservation: HostHeapReservation,
 }
 
 impl Drop for WasiSqlConnection {
   fn drop(&mut self) {
-    if self.closed {
-      return;
-    }
-    self.closed = true;
     let store = self.store.clone();
     let conn_id = std::mem::take(&mut self.connection_id);
     let runtime = self.runtime.take();
@@ -89,6 +84,7 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
   };
   let mut borrowed = Vec::with_capacity(count);
   let mut param_bytes = 0usize;
+  let mut total_bytes = sql_str.len();
   for i in 0..count {
     let Some(item) = raw_params.get(&mut *store, i) else {
       break;
@@ -104,20 +100,15 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
     let Some(next_param_bytes) = item_bytes.and_then(|n| param_bytes.checked_add(n)) else {
       return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
     };
-    param_bytes = next_param_bytes;
-    let Some(total_bytes) = sql_str.len().checked_add(param_bytes) else {
+    let Some(next_total_bytes) = sql_str.len().checked_add(next_param_bytes) else {
       return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
     };
-    if let Err(err) = check_payload_len(store.data(), "sql statement", total_bytes) {
+    if let Err(err) = check_payload_len(store.data(), "sql statement", next_total_bytes) {
       return Ok(Err(SqlError::LimitExceeded(err)));
     }
+    param_bytes = next_param_bytes;
+    total_bytes = next_total_bytes;
     borrowed.push(val);
-  }
-  let Some(total_bytes) = sql_str.len().checked_add(param_bytes) else {
-    return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
-  };
-  if let Err(err) = check_payload_len(store.data(), "sql statement", total_bytes) {
-    return Ok(Err(SqlError::LimitExceeded(err)));
   }
   let Some(reservation) = store.data().host_heap_budget.try_reserve(total_bytes) else {
     return Ok(Err(SqlError::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned())));
@@ -149,13 +140,24 @@ fn check_row_set(state: &WasmStoreState, rs: SqlRowSet, bytes: usize) -> Result<
 
 fn resolve_connection(state: &WasmStoreState, this: &Resource<WasiSqlConnection>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>> {
   let entry = state.wasi_table.get(this)?;
-  if entry.closed {
-    return Ok(Err(SqlError::Connection("sql connection is closed".to_owned())));
-  }
   let Some(sql_store) = state.sql_store.clone() else {
     return Ok(Err(SqlError::Connection(NO_STORE_ERR.to_owned())));
   };
   Ok(Ok((entry.connection_id.clone(), sql_store)))
+}
+
+async fn push_sql_resource_or_cleanup<T: 'static + Send, Fut: std::future::Future<Output = Result<(), SqlError>>>(
+  state: &mut WasmStoreState, id_len: usize, build: impl FnOnce(Option<tokio::runtime::Handle>, HostHeapReservation) -> T, cleanup: impl FnOnce() -> Fut,
+) -> Result<Resource<T>, SqlError> {
+  let bytes = id_len.saturating_add(64);
+  let runtime = tokio::runtime::Handle::try_current().ok();
+  match push_cloud_resource(state, bytes, HOST_HEAP_BUDGET_ERR, |res| build(runtime, res)) {
+    Ok(handle) => Ok(handle),
+    Err(err) => {
+      let _ = cleanup().await;
+      Err(SqlError::LimitExceeded(err))
+    }
+  }
 }
 
 fn resolve_transaction(state: &WasmStoreState, this: &Resource<WasiSqlTransaction>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>> {
@@ -260,21 +262,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         Ok(id) => id,
         Err(err) => return Ok((Err(err),)),
       };
-      let bytes = conn_id.len().saturating_add(64);
-      let runtime = tokio::runtime::Handle::try_current().ok();
-      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlConnection {
-        connection_id: conn_id.clone(),
-        store: sql_store.clone(),
-        runtime,
-        closed: false,
-        _reservation: res,
-      }) {
-        Ok(handle) => Ok((Ok(handle),)),
-        Err(err) => {
-          let _ = sql_store.close_connection(&conn_id).await;
-          Ok((Err(SqlError::LimitExceeded(err)),))
-        }
-      }
+      let res = push_sql_resource_or_cleanup(
+        store.data_mut(),
+        conn_id.len(),
+        |runtime, _reservation| WasiSqlConnection { connection_id: conn_id.clone(), store: sql_store.clone(), runtime, _reservation },
+        || sql_store.close_connection(&conn_id),
+      )
+      .await;
+      Ok((res,))
     })
   })?;
 
@@ -294,16 +289,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         Ok(id) => id,
         Err(err) => return Ok((Err(err),)),
       };
-      let bytes = tx_id.len().saturating_add(64);
-      let runtime = tokio::runtime::Handle::try_current().ok();
-      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlTransaction { tx_id: tx_id.clone(), store: sql_store.clone(), runtime, finished: false, _reservation: res })
-      {
-        Ok(handle) => Ok((Ok(handle),)),
-        Err(err) => {
-          let _ = sql_store.rollback(&tx_id).await;
-          Ok((Err(SqlError::LimitExceeded(err)),))
-        }
-      }
+      let res = push_sql_resource_or_cleanup(
+        store.data_mut(),
+        tx_id.len(),
+        |runtime, _reservation| WasiSqlTransaction { tx_id: tx_id.clone(), store: sql_store.clone(), runtime, finished: false, _reservation },
+        || sql_store.rollback(&tx_id),
+      )
+      .await;
+      Ok((res,))
     })
   })?;
 

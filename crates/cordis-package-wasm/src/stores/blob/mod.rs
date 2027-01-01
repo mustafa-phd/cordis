@@ -185,59 +185,69 @@ fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result<(u64, u64)
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct QuotaTotals {
-  pub(super) bytes: u64,
-  pub(super) in_flight_bytes: u64,
-  pub(super) objects: usize,
+struct QuotaTotals {
+  bytes: u64,
+  in_flight_bytes: u64,
+  objects: usize,
 }
 
 #[derive(Default)]
-pub(super) struct QuotaLedger {
+struct QuotaLedger {
   next_generation: u64,
-  pub(super) total_bytes: u64,
-  pub(super) total_in_flight_bytes: u64,
-  pub(super) total_objects: usize,
-  pub(super) in_flight_streams: usize,
+  total_bytes: u64,
+  total_in_flight_bytes: u64,
+  total_objects: usize,
+  in_flight_streams: usize,
 }
 
 impl QuotaLedger {
-  pub(super) fn alloc_generation(&mut self) -> u64 {
+  fn alloc_generation(&mut self) -> u64 {
     let generation = self.next_generation.max(1);
     self.next_generation = generation.saturating_add(1);
     generation
   }
-  pub(super) fn totals(&self) -> QuotaTotals {
+  fn totals(&self) -> QuotaTotals {
     QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
   }
-  pub(super) fn check_stream_limit(&self, quotas: &BlobQuotaConfig) -> Result<(), String> {
+  fn check_stream_limit(&self, quotas: &BlobQuotaConfig) -> Result<(), String> {
     if self.in_flight_streams >= quotas.max_in_flight_streams {
       return Err(format!("blob store in-flight write stream limit ({}) exceeded", quotas.max_in_flight_streams));
     }
     Ok(())
   }
-  pub(super) fn add_in_flight_bytes(&mut self, delta: u64) {
+  fn add_in_flight_bytes(&mut self, delta: u64) {
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
   }
-  pub(super) fn sub_in_flight_bytes(&mut self, bytes: u64) {
+  fn sub_in_flight_bytes(&mut self, bytes: u64) {
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
   }
-  pub(super) fn release_stream(&mut self, bytes: u64) {
+  fn release_stream(&mut self, bytes: u64) {
     self.sub_in_flight_bytes(bytes);
     self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
   }
-  pub(super) fn record_put(&mut self, old_len: u64, new_len: u64, is_new: bool) {
+  fn record_put(&mut self, old_len: u64, new_len: u64, is_new: bool) {
     if is_new {
       self.total_objects = self.total_objects.saturating_add(1);
     }
     self.total_bytes = self.total_bytes.saturating_sub(old_len).saturating_add(new_len);
   }
-  pub(super) fn record_delete(&mut self, removed_bytes: u64, removed_objects: usize) {
+  fn record_delete(&mut self, removed_bytes: u64, removed_objects: usize) {
     self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
     self.total_objects = self.total_objects.saturating_sub(removed_objects);
   }
 }
 
-pub(super) fn check_object_size(quotas: &BlobQuotaConfig, object: &str, len: u64) -> Result<(), String> {
+#[inline]
+fn take_active_stream_bytes(active: &mut bool, reserved_bytes: &mut u64) -> Option<u64> {
+  if *active {
+    *active = false;
+    Some(std::mem::take(reserved_bytes))
+  } else {
+    None
+  }
+}
+
+fn check_object_size(quotas: &BlobQuotaConfig, object: &str, len: u64) -> Result<(), String> {
   if len > quotas.max_object_bytes {
     return Err(format!("blob object \"{object}\" ({len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));
   }
@@ -258,7 +268,7 @@ fn check_container_and_total_bytes(quotas: &BlobQuotaConfig, container: &str, c:
   })
 }
 
-pub(super) fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
+fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
   check_object_size(quotas, object, new_len)?;
   let old_len = match existing_len {
     Some(len) => len,
@@ -276,14 +286,12 @@ pub(super) fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_in_flight_quotas(
-  quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, next_len: u64, delta: u64,
-) -> Result<(), String> {
+fn check_in_flight_quotas(quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, next_len: u64, delta: u64) -> Result<(), String> {
   check_object_size(quotas, object, next_len)?;
   check_container_and_total_bytes(quotas, container, c, total, existing_len.unwrap_or(0), delta)
 }
 
-pub(super) fn check_move_dest_quotas(quotas: &BlobQuotaConfig, dest_container: &str, dest: QuotaTotals, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
+fn check_move_dest_quotas(quotas: &BlobQuotaConfig, dest_container: &str, dest: QuotaTotals, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
   let old_len = match dest_existing {
     Some(len) => len,
     None => {
@@ -304,7 +312,7 @@ fn validate_object_pair(container: &str, object: &str) -> Result<(), String> {
 }
 
 #[inline]
-pub(crate) fn now_unix_secs() -> u64 {
+fn now_unix_secs() -> u64 {
   SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 

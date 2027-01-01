@@ -403,7 +403,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   if expected.digest != env.body.artifact_digest {
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
-  let target_path = expected.name.or(expected.manifest_name);
+  let target_path = expected.name.map(str::trim).filter(|s| !s.is_empty()).or_else(|| expected.manifest_name.map(str::trim).filter(|s| !s.is_empty()));
   let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {
@@ -429,7 +429,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
     (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
     (Some(_) | None, Some(_)) => {
       return Err(WasmHostError::IntegrityMismatch {
-        plugin_name: expected.name.or(expected.manifest_name).unwrap_or("<unknown>").to_owned(),
+        plugin_name: target_path.unwrap_or("<unknown>").to_owned(),
         reason: "signature envelope manifest_digest does not match canonical manifest".into(),
       });
     }
@@ -476,14 +476,15 @@ pub fn verify_confined_wasm_artifact(
   } else {
     return Err(WasmHostError::MissingSignature { path: wasm_signature_sidecar_path(&bundle.wasm_path) });
   };
-  let fallback_name =
-    expected_name.or_else(|| manifest.as_ref().map(|m| m.name.trim()).filter(|s| !s.is_empty())).or_else(|| bundle.wasm_path.file_stem().and_then(|s| s.to_str())).unwrap_or("<unknown>");
+  let manifest_name = manifest.as_ref().map(|m| m.name.trim()).filter(|s| !s.is_empty());
+  let stem_name = bundle.wasm_path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty());
+  let fallback_name = expected_name.map(str::trim).filter(|s| !s.is_empty()).or(manifest_name).or(stem_name).unwrap_or("<unknown>");
   reject_unbound_policy_overrides(manifest.as_ref(), &envelope, fallback_name)?;
   let check_md = manifest_digest.filter(|_| envelope.body.manifest_digest.is_some());
   let verified = verify_wasm_envelope_with_precomputed_digest_at(
     trust_store,
     &envelope,
-    ExpectedWasmArtifact { digest, name: expected_name, manifest_name: manifest.as_ref().map(|m| m.name.as_str()), manifest_digest: check_md },
+    ExpectedWasmArtifact { digest, name: expected_name, manifest_name: manifest_name.or(stem_name), manifest_digest: check_md },
     now_unix_secs()?,
     None,
   )?;
