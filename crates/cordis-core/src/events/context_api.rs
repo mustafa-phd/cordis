@@ -95,6 +95,8 @@ impl Context {
     wait_for_default[E: EventKey<Mode = SyncMode>]() -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| s.wait_for::<E>(EventOptions::default(), None);
     wait_for_async_default[E: EventKey<Mode = AsyncMode>]() -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>> where [E::Output: Default] => |s| s.wait_for_async::<E>(EventOptions::default(), None);
     on_error[F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<ErrorEvent, F>(l);
+    on_new_listener[F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<NewListenerEvent, F>(l);
+    on_remove_listener[F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<RemoveListenerEvent, F>(l);
     bail_traced[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { let (r, rep) = s.bail_inner::<true, E, R>(payload); (r, s.finish_traced_report(E::NAME, rep)) };
     event_trace_limit() -> usize => |s| lock(&s.inner.root.events.trace_state).max_dispatches;
     emit_with[E: EventKey<Mode = SyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| if s.has_lazy::<E>(true) { s.emit::<E>(&make_payload()) } else { Ok(()) };
@@ -286,7 +288,7 @@ impl Context {
       let disp = self.effect(|| Ok(EffectOutput::None), Some(&effect_label))?;
       return (_ = disp.dispose_sync(), Ok(disp)).1;
     }
-    let (bus, fiber, wild_bits) = (&self.inner.root.events, self.fiber(), handler.wild_bits());
+    let (bus, fiber) = (&self.inner.root.events, self.fiber());
     let slot = match &target {
       Ok((nh, name)) => HookSlot::Exact(*nh, name, priority),
       Err(wk) => HookSlot::Wildcard(Box::new(wk.clone()), priority),
@@ -317,9 +319,9 @@ impl Context {
       output_name,
       handler,
     });
-    bus.delta_live(wild_bits, true);
+    bus.delta_live(&entry, true);
     let disp = fiber.attach_event_hook(self, Arc::clone(bus), Arc::clone(&entry), effect_label).inspect_err(|_| {
-      (entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).then(|| bus.delta_live(wild_bits, false));
+      (entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).then(|| bus.delta_live(&entry, false));
     })?;
     let disp_weak = disp.downgrade();
     _ = entry.disposable.set(disp_weak.clone());
@@ -328,6 +330,9 @@ impl Context {
       _ = entry.abort_sub.set(Box::new(Mutex::new(Some(sub))));
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
+    }
+    if entry.is_alive() {
+      bus.emit_meta_event::<NewListenerEvent>(&entry);
     }
     if entry.is_alive() {
       let max = bus.max_listeners.load(Ordering::Relaxed);

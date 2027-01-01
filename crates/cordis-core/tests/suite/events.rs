@@ -2,7 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use cordis_core::prelude::{
-  AsyncWildcardEvent, DispatchReport, EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, SkipReason, SkippedListener,
+  AsyncWildcardEvent, DispatchReport, EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, ListenerTrace, MutAsyncMode, MutSyncMode, NewListenerEvent,
+  RemoveListenerEvent, SkipReason, SkippedListener,
 };
 use cordis_core::{AbortController, AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EventKey, EventOptions, RootHandle, SyncMode};
 
@@ -10536,4 +10537,422 @@ async fn async_in_place_pending_wakeups_stop_errors_disposal_and_tls_invalidatio
   let out_c = root.cascade_async::<PendCascadeEv, _>(Arc::new(1), || Box::pin(std::future::ready(Ok(1000)))).await.unwrap();
   // c2 was disposed before next() reached it, so only c1 (+1) and c3 (+100) ran on top of 1000.
   assert_eq!(out_c, 1101);
+}
+
+#[tokio::test]
+async fn lifecycle_meta_events_new_and_remove_listener_timing_and_metadata() {
+  cordis_core::event_key!(MetaPing => "meta.ping", u32);
+  cordis_core::event_key!(MetaAsyncPing => "meta.async_ping", AsyncMode, u32);
+
+  // Verify top-level re-exports alongside prelude imports.
+  assert_eq!(cordis_core::NewListenerEvent::NAME, "newListener");
+  assert_eq!(cordis_core::RemoveListenerEvent::NAME, "removeListener");
+
+  let root = Context::new();
+  let new_log: Arc<Mutex<Vec<(ListenerInfo, usize)>>> = log_new();
+  let rem_log: Arc<Mutex<Vec<(ListenerInfo, usize)>>> = log_new();
+
+  // First on_new_listener must NOT fire for its own registration.
+  let root_c = root.clone();
+  let nl = Arc::clone(&new_log);
+  let d_new1 = root
+    .on_new_listener(move |info| {
+      let count_during = root_c.listener_count(&info.event);
+      nl.lock().unwrap().push((info.clone(), count_during));
+      Ok(())
+    })
+    .unwrap();
+  assert!(new_log.lock().unwrap().is_empty());
+
+  // Registering a second on_new_listener notifies the first with pre-insertion count == 1.
+  let d_new2 = root.on_new_listener(|_| Ok(())).unwrap();
+  {
+    let items = log_take(&new_log);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0.event, NewListenerEvent::NAME);
+    assert_eq!(items[0].1, 1);
+  }
+  d_new2.dispose_sync().unwrap();
+
+  let root_c = root.clone();
+  let rl = Arc::clone(&rem_log);
+  let d_rem = root
+    .on_remove_listener(move |info| {
+      let count_during = root_c.listener_count(&info.event);
+      rl.lock().unwrap().push((info.clone(), count_during));
+      Ok(())
+    })
+    .unwrap();
+  // Registering d_rem emitted newListener for "removeListener".
+  assert_eq!(log_take(&new_log).iter().map(|(i, _)| i.event.as_str()).collect::<Vec<_>>(), vec!["removeListener"]);
+
+  // Verify pre-insertion timing: emitting MetaPing inside newListener does NOT invoke the new hook.
+  let called = log_new::<u32>();
+  let root_emit = root.clone();
+  let d_emit_on_new = root
+    .on_new_listener(move |info| {
+      if info.event == MetaPing::NAME {
+        root_emit.emit::<MetaPing>(&99).unwrap();
+      }
+      Ok(())
+    })
+    .unwrap();
+  let _ = log_take(&new_log);
+
+  let called_c = Arc::clone(&called);
+  let d1 = root
+    .on::<MetaPing, _>(
+      move |v| {
+        called_c.lock().unwrap().push(*v);
+        Ok(())
+      },
+      EventOptions::priority(-5).with_label("first-ping"),
+    )
+    .unwrap();
+  // Hook was not yet inserted during newListener, so emit(99) did not hit it.
+  assert!(log_take(&called).is_empty());
+  let new_items = log_take(&new_log);
+  assert_eq!(new_items.len(), 1);
+  assert_eq!(new_items[0].1, 0, "listener_count must exclude hook before insertion");
+  let info1 = &new_items[0].0;
+  assert_eq!(info1.event, MetaPing::NAME);
+  assert_eq!(info1.kind, EventListenerKind::Sync);
+  assert_eq!(info1.priority, -5);
+  assert_eq!(info1.label.as_deref(), Some("first-ping"));
+  assert!(!info1.once && !info1.wildcard && info1.remaining_calls.is_none() && info1.matches_scope);
+
+  // Registering a second hook: emit(99) during newListener hits only d1, count is 1.
+  let d2 = root.on::<MetaPing, _>(|_| Ok(()), EventOptions::max_calls(2)).unwrap();
+  assert_eq!(log_take(&called), vec![99]);
+  let new_items = log_take(&new_log);
+  assert_eq!(new_items.len(), 1);
+  assert_eq!(new_items[0].1, 1);
+  assert_eq!(new_items[0].0.remaining_calls, Some(2));
+  d_emit_on_new.dispose_sync().unwrap();
+  let _ = log_take(&rem_log);
+
+  // 1) Manual dispose_sync: removeListener fires once AFTER removal (count == 1).
+  d1.dispose_sync().unwrap();
+  d1.dispose_sync().unwrap();
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 1);
+  assert_eq!(rem_items[0].0.event, MetaPing::NAME);
+  assert_eq!(rem_items[0].0.label.as_deref(), Some("first-ping"));
+  assert_eq!(rem_items[0].1, 1, "listener_count must reflect post-removal count");
+
+  // 2) max_calls(2) exhaustion: first emit does not remove, second emit removes and fires removeListener.
+  root.emit::<MetaPing>(&1).unwrap();
+  assert!(rem_log.lock().unwrap().is_empty());
+  root.emit::<MetaPing>(&2).unwrap();
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 1);
+  assert_eq!(rem_items[0].0.event, MetaPing::NAME);
+  assert_eq!(rem_items[0].0.remaining_calls, Some(0));
+  assert_eq!(rem_items[0].1, 0);
+  // Disposing already-exhausted handle must not emit removeListener again.
+  d2.dispose_sync().unwrap();
+  assert!(rem_log.lock().unwrap().is_empty());
+
+  // 3) once (sync and async) exhaustion.
+  let _d_once_sync = root.once_default::<MetaPing, _>(|_| Ok(())).unwrap();
+  let _d_once_async = root.once_async_default::<MetaAsyncPing, _, _>(|_| async { Ok(()) }).unwrap();
+  let _ = log_take(&new_log);
+  root.emit::<MetaPing>(&3).unwrap();
+  root.emit_async::<MetaAsyncPing>(Arc::new(4)).await.unwrap();
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 2);
+  assert_eq!(rem_items[0].0.event, MetaPing::NAME);
+  assert!(rem_items[0].0.once && rem_items[0].0.remaining_calls == Some(0) && rem_items[0].1 == 0);
+  assert_eq!(rem_items[1].0.event, MetaAsyncPing::NAME);
+  assert!(rem_items[1].0.once && rem_items[1].0.kind == EventListenerKind::Async && rem_items[1].1 == 0);
+
+  // 4) AbortSignal removal.
+  let ctrl = AbortController::new();
+  let _d_sig = root.on::<MetaPing, _>(|_| Ok(()), EventOptions::signal(ctrl.signal())).unwrap();
+  let _ = log_take(&new_log);
+  ctrl.abort();
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 1);
+  assert_eq!(rem_items[0].0.event, MetaPing::NAME);
+  assert_eq!(rem_items[0].1, 0);
+
+  // 5) Fiber teardown removal.
+  let fib = root
+    .use_component(cordis_core::Component::new(|ctx| {
+      let _ = ctx.on_default::<MetaPing, _>(|_| Ok(()))?;
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+  fib.await_active().await.unwrap();
+  let _ = log_take(&new_log);
+  fib.dispose().await.unwrap();
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 1);
+  assert_eq!(rem_items[0].0.event, MetaPing::NAME);
+  assert_eq!(rem_items[0].1, 0);
+
+  // 6) remove_all_listeners (named) emits removeListener for each removed hook after removal.
+  let _a = root.on_default::<MetaPing, _>(|_| Ok(())).unwrap();
+  let _b = root.on_default::<MetaPing, _>(|_| Ok(())).unwrap();
+  let _ = log_take(&new_log);
+  assert_eq!(root.remove_all_listeners_of::<MetaPing>(), 2);
+  let rem_items = log_take(&rem_log);
+  assert_eq!(rem_items.len(), 2);
+  assert!(rem_items.iter().all(|(i, c)| i.event == MetaPing::NAME && *c == 0));
+
+  // 7) Aborting the hook during newListener prevents hook insertion.
+  let cancel_ctrl = AbortController::new();
+  let cancel_ctrl_c = cancel_ctrl.clone();
+  let abort_hits = cnt_new();
+  let d_abort_on_new = root
+    .on_new_listener(move |info| {
+      if info.label.as_deref() == Some("cancel-during-new") {
+        cancel_ctrl_c.abort();
+      }
+      Ok(())
+    })
+    .unwrap();
+  let ah = Arc::clone(&abort_hits);
+  let _d_cancelled = root
+    .on::<MetaPing, _>(
+      move |_| {
+        ah.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_l("cancel-during-new").with_signal(cancel_ctrl.signal()),
+    )
+    .unwrap();
+  assert_eq!(root.listener_count_of::<MetaPing>(), 0);
+  root.emit::<MetaPing>(&42).unwrap();
+  assert_eq!(abort_hits.load(Ordering::SeqCst), 0);
+  d_abort_on_new.dispose_sync().unwrap();
+
+  dispose_all([d_new1, d_rem]);
+}
+
+#[tokio::test]
+async fn lifecycle_meta_events_wildcards_scopes_subscriber_recursion_and_isolation() {
+  cordis_core::event_key!(ScopeEv => "scope.ev", u32);
+  cordis_core::event_key!(RecEv => "rec.ev", u32);
+
+  let root = Context::new();
+
+  // Wildcard hooks emit newListener/removeListener, while on_any/once_any do NOT receive meta-events.
+  let wild_seen = log_new::<String>();
+  let ws = Arc::clone(&wild_seen);
+  let d_any = root
+    .on_any_default(move |ev| {
+      ws.lock().unwrap().push(ev.name.to_owned());
+      Ok(())
+    })
+    .unwrap();
+  let ws2 = Arc::clone(&wild_seen);
+  let d_once_any = root
+    .once_any_default(move |ev| {
+      ws2.lock().unwrap().push(format!("once:{}", ev.name));
+      Ok(())
+    })
+    .unwrap();
+
+  let sub_new = log_new::<(String, bool)>();
+  let sub_rem = log_new::<(String, bool)>();
+  let sn = Arc::clone(&sub_new);
+  let sr = Arc::clone(&sub_rem);
+  let d_sub = root
+    .subscribe(move |reg: &mut EventSubscriptions<'_>| {
+      reg.on_new_listener(move |info| {
+        sn.lock().unwrap().push((info.event.clone(), info.wildcard));
+        Ok(())
+      })?;
+      reg.on_remove_listener(move |info| {
+        sr.lock().unwrap().push((info.event.clone(), info.wildcard));
+        Ok(())
+      })?;
+      Ok(())
+    })
+    .unwrap();
+  let _ = log_take(&sub_new);
+
+  let d_pat = root.on_pattern_default("user.*", |_| Ok(())).unwrap();
+  let d_pat2 = root.on_any_default(|_| Ok(())).unwrap();
+  assert_eq!(log_take(&sub_new), vec![("user.*".to_owned(), true), ("**".to_owned(), true)]);
+  d_pat.dispose_sync().unwrap();
+  d_pat2.dispose_sync().unwrap();
+  assert_eq!(log_take(&sub_rem), vec![("user.*".to_owned(), true), ("**".to_owned(), true)]);
+  // on_any and once_any must NEVER have observed newListener or removeListener.
+  assert!(wild_seen.lock().unwrap().is_empty());
+
+  // once::<NewListenerEvent> and once::<RemoveListenerEvent> fire once and auto-clean.
+  let once_new = cnt_new();
+  let once_rem = cnt_new();
+  let on_c = Arc::clone(&once_new);
+  let or_c = Arc::clone(&once_rem);
+  let _ = root
+    .once_default::<NewListenerEvent, _>(move |_| {
+      on_c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let _ = root
+    .once_default::<RemoveListenerEvent, _>(move |_| {
+      or_c.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let h1 = root.on_default::<ScopeEv, _>(|_| Ok(())).unwrap();
+  let h2 = root.on_default::<ScopeEv, _>(|_| Ok(())).unwrap();
+  // once_new fired once (for the RemoveListenerEvent registration above), not again for h1/h2.
+  assert_eq!(once_new.load(Ordering::SeqCst), 1);
+  h1.dispose_sync().unwrap();
+  h2.dispose_sync().unwrap();
+  // once_rem fired once (for once_new's own auto-removal or h1) and then auto-cleaned.
+  assert_eq!(once_rem.load(Ordering::SeqCst), 1);
+  dispose_all([d_sub, d_any, d_once_any]);
+
+  // Scope isolation: root hears child A/B; child A hears child A and grandchild A, not root or child B.
+  let child_a = root.with_child_scope();
+  let grandchild_a = child_a.with_child_scope();
+  let child_b = root.with_child_scope();
+  let (root_ev, a_ev, b_ev) = (log_new::<String>(), log_new::<String>(), log_new::<String>());
+  let (re, ae, be) = (Arc::clone(&root_ev), Arc::clone(&a_ev), Arc::clone(&b_ev));
+  let _dr = root
+    .on_new_listener(move |i| {
+      re.lock().unwrap().push(i.label.clone().unwrap_or_default());
+      Ok(())
+    })
+    .unwrap();
+  let _da = child_a
+    .on_new_listener(move |i| {
+      ae.lock().unwrap().push(i.label.clone().unwrap_or_default());
+      Ok(())
+    })
+    .unwrap();
+  let _db = child_b
+    .on_new_listener(move |i| {
+      be.lock().unwrap().push(i.label.clone().unwrap_or_default());
+      Ok(())
+    })
+    .unwrap();
+  let _ = (log_take(&root_ev), log_take(&a_ev), log_take(&b_ev));
+
+  let _hr = root.on::<ScopeEv, _>(|_| Ok(()), opt_l("root")).unwrap();
+  let _ha = child_a.on::<ScopeEv, _>(|_| Ok(()), opt_l("a")).unwrap();
+  let _hga = grandchild_a.on::<ScopeEv, _>(|_| Ok(()), opt_l("ga")).unwrap();
+  let _hb = child_b.on::<ScopeEv, _>(|_| Ok(()), opt_l("b")).unwrap();
+  assert_eq!(log_take(&root_ev), vec!["root", "a", "ga", "b"]);
+  assert_eq!(log_take(&a_ev), vec!["a", "ga"]);
+  assert_eq!(log_take(&b_ev), vec!["b"]);
+
+  // Error and panic isolation: failing/panicking meta-listeners do not break registration, teardown, or other meta-listeners.
+  let iso_root = Context::new();
+  let after_err = cnt_new();
+  let ae = Arc::clone(&after_err);
+  let _e1 = iso_root.on_new_listener(|_| Err(CoreError::custom("meta-new-err"))).unwrap();
+  let _e2 = iso_root.on_new_listener(|_| panic!("meta-new-panic")).unwrap();
+  let _e3 = iso_root
+    .on_new_listener(move |_| {
+      ae.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let rem_after_err = cnt_new();
+  let rae = Arc::clone(&rem_after_err);
+  let _r1 = iso_root.on_remove_listener(|_| Err(CoreError::custom("meta-rem-err"))).unwrap();
+  let _r2 = iso_root.on_remove_listener(|_| panic!("meta-rem-panic")).unwrap();
+  let _r3 = iso_root
+    .on_remove_listener(move |_| {
+      rae.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  after_err.store(0, Ordering::SeqCst);
+  let iso_hit = cnt_new();
+  let ih = Arc::clone(&iso_hit);
+  let d_iso = iso_root
+    .on_default::<ScopeEv, _>(move |_| {
+      ih.fetch_add(1, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  assert_eq!(after_err.load(Ordering::SeqCst), 1);
+  iso_root.emit::<ScopeEv>(&1).unwrap();
+  assert_eq!(iso_hit.load(Ordering::SeqCst), 1);
+  d_iso.dispose_sync().unwrap();
+  assert_eq!(rem_after_err.load(Ordering::SeqCst), 1);
+  assert_eq!(iso_root.listener_count_of::<ScopeEv>(), 0);
+
+  // Recursion depth safety: recursive registration inside newListener stops cleanly at MAX_SYNC_EMIT_DEPTH.
+  let rec_root = Context::new();
+  let depth_hits = cnt_new();
+  let dh = Arc::clone(&depth_hits);
+  let rec_ctx = rec_root.clone();
+  let _d_rec = rec_root
+    .on_new_listener(move |info| {
+      if info.event == RecEv::NAME {
+        dh.fetch_add(1, Ordering::SeqCst);
+        let _ = rec_ctx.on_default::<RecEv, _>(|_| Ok(()));
+      }
+      Ok(())
+    })
+    .unwrap();
+  let _ = rec_root.on_default::<RecEv, _>(|_| Ok(())).unwrap();
+  assert_eq!(depth_hits.load(Ordering::SeqCst), 64);
+
+  // remove_all_listeners(None) tears down all hooks without panic even when removeListener itself is removed.
+  assert!(rec_root.remove_all_listeners(None) >= 65);
+  assert_eq!(rec_root.listener_count_of::<RecEv>(), 0);
+}
+
+#[test]
+fn lifecycle_meta_events_lazy_producer_start_and_stop() {
+  cordis_core::event_key!(StreamTick => "stream.tick", u64);
+
+  let root = Context::new();
+  let running = Arc::new(AtomicBool::new(false));
+  let starts = cnt_new();
+  let stops = cnt_new();
+
+  let (r_ctx, run_n, st_n) = (root.clone(), Arc::clone(&running), Arc::clone(&starts));
+  let _d_new = root
+    .on_new_listener(move |info| {
+      if info.event == StreamTick::NAME && r_ctx.listener_count_of::<StreamTick>() == 0 {
+        run_n.store(true, Ordering::SeqCst);
+        st_n.fetch_add(1, Ordering::SeqCst);
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  let (r_ctx, run_r, sp_r) = (root.clone(), Arc::clone(&running), Arc::clone(&stops));
+  let _d_rem = root
+    .on_remove_listener(move |info| {
+      if info.event == StreamTick::NAME && r_ctx.listener_count_of::<StreamTick>() == 0 {
+        run_r.store(false, Ordering::SeqCst);
+        sp_r.fetch_add(1, Ordering::SeqCst);
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  assert!(!running.load(Ordering::SeqCst));
+  let s1 = root.on_default::<StreamTick, _>(|_| Ok(())).unwrap();
+  assert!(running.load(Ordering::SeqCst) && starts.load(Ordering::SeqCst) == 1 && stops.load(Ordering::SeqCst) == 0);
+
+  // Second subscriber does not restart producer.
+  let s2 = root.on_default::<StreamTick, _>(|_| Ok(())).unwrap();
+  assert!(running.load(Ordering::SeqCst) && starts.load(Ordering::SeqCst) == 1 && stops.load(Ordering::SeqCst) == 0);
+
+  // Removing first subscriber keeps producer running.
+  s1.dispose_sync().unwrap();
+  assert!(running.load(Ordering::SeqCst) && stops.load(Ordering::SeqCst) == 0);
+
+  // Removing last subscriber stops producer.
+  s2.dispose_sync().unwrap();
+  assert!(!running.load(Ordering::SeqCst) && stops.load(Ordering::SeqCst) == 1);
+
+  // Re-subscribing restarts producer cleanly.
+  let s3 = root.on_default::<StreamTick, _>(|_| Ok(())).unwrap();
+  assert!(running.load(Ordering::SeqCst) && starts.load(Ordering::SeqCst) == 2);
+  s3.dispose_sync().unwrap();
+  assert!(!running.load(Ordering::SeqCst) && stops.load(Ordering::SeqCst) == 2);
 }

@@ -16,6 +16,7 @@ impl Drop for OnceGuard<'_> {
     if !self.1.is_empty() {
       self.0.cleanup_once(&self.1);
       self.1.iter().for_each(|h| h.teardown(true));
+      self.1.iter().for_each(|h| self.0.emit_meta_event::<RemoveListenerEvent>(h));
     }
   }
 }
@@ -25,6 +26,7 @@ pub(crate) struct EventBus {
   pub(super) wild_counts: [CachePadded<AtomicUsize>; 2],
   pub(super) wild_locks: [Mutex<()>; 2],
   pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
+  pub(super) meta_counts: [AtomicUsize; 2],
   pub(super) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
   pub(super) max_listeners_gen: AtomicU64,
@@ -42,6 +44,7 @@ impl Default for EventBus {
       wild_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
       wild_locks: [Mutex::new(()), Mutex::new(())],
       wildcards: OnceLock::new(),
+      meta_counts: [AtomicUsize::new(0), AtomicUsize::new(0)],
       live_hooks: CachePadded(AtomicUsize::new(0)),
       max_listeners: AtomicUsize::new(0),
       max_listeners_gen: AtomicU64::new(1),
@@ -89,7 +92,33 @@ impl EventBus {
     visit_named(nh: u64, name: &str, sync_only: bool, f: impl FnMut(&[Arc<HookEntry>]) -> bool) -> () => |s| { let mut f = f; if let Some(wk) = Self::parse_wild_name(name) { if s.has_wild_for(sync_only) && let Some(es) = s.wildcards_opt().and_then(|w| w.bucket(&wk)) { f(&es); } } else if !s.shard_hashed(nh).load_topic_snap(name).is_some_and(|sn| f(&sn.entries)) && s.has_wild_for(sync_only) && let Some(w) = s.wildcards_opt() { w.visit_matching(name, |_, _, es| f(es)); } };
   );
   #[inline(always)]
-  pub(super) fn delta_live(&self, wild_bits: u8, add: bool) {
+  const fn str_eq_const(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+      return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+      if a[i] != b[i] {
+        return false;
+      }
+      i += 1;
+    }
+    true
+  }
+  #[inline(always)]
+  fn meta_index(name: &str) -> Option<usize> {
+    if Self::str_eq_fast(name, NewListenerEvent::NAME) {
+      Some(0)
+    } else if Self::str_eq_fast(name, RemoveListenerEvent::NAME) {
+      Some(1)
+    } else {
+      None
+    }
+  }
+  #[inline(always)]
+  pub(super) fn delta_live(&self, entry: &HookEntry, add: bool) {
+    let wild_bits = entry.handler.wild_bits();
     _ = if add { self.live_hooks.fetch_add(1, Ordering::AcqRel) } else { self.live_hooks.fetch_sub(1, Ordering::AcqRel) };
     if (wild_bits & 1) != 0 {
       self.delta_wild_count(0, WILD_ACTIVE_BIT, add);
@@ -97,6 +126,46 @@ impl EventBus {
     if (wild_bits & 2) != 0 {
       self.delta_wild_count(1, ASYNC_WILD_ACTIVE_BIT, add);
     }
+    if let HookSlot::Exact(_, name, _) = &entry.slot
+      && let Some(idx) = Self::meta_index(name)
+    {
+      _ = if add { self.meta_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.meta_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+    }
+  }
+  #[inline(always)]
+  pub(super) fn emit_meta_event<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry) {
+    let idx = const { if Self::str_eq_const(E::NAME, NewListenerEvent::NAME) { 0 } else { 1 } };
+    if self.meta_counts[idx].load(Ordering::Acquire) == 0 {
+      return;
+    }
+    self.emit_meta_event_slow::<E>(entry);
+  }
+  #[cold]
+  #[inline(never)]
+  fn emit_meta_event_slow<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry) {
+    let Some(_depth) = SyncDepthGuard::enter() else {
+      return;
+    };
+    let nh = const { hash_str_const(E::NAME) };
+    let Some(snap) = self.shard_hashed(nh).load_topic_snap(E::NAME) else {
+      return;
+    };
+    let event_name = match &entry.slot {
+      HookSlot::Exact(_, name, _) => *name,
+      HookSlot::Wildcard(wk, _) => wk.as_str(),
+    };
+    let info = entry.to_info(event_name, true);
+    let mut guard = OnceGuard(self, Vec::new());
+    for h in snap.entries.iter() {
+      if !h.matches(&entry.scope) || !h.is_alive() {
+        continue;
+      }
+      if h.claim_capped(self, &mut guard.1).is_err() {
+        continue;
+      }
+      _ = Self::dispatch_sync::<E>(h, &info);
+    }
+    drop(guard);
   }
   fn cleanup_once(&self, fired: &[Arc<HookEntry>]) {
     if let [h] = fired {
@@ -335,8 +404,9 @@ impl EventBus {
       self.shard_hashed(*nh).dispose_epoch.fetch_add(1, Ordering::AcqRel);
     }
     entry.teardown(false);
-    self.delta_live(entry.handler.wild_bits(), false);
+    self.delta_live(entry, false);
     self.remove_entry(entry, true);
+    self.emit_meta_event::<RemoveListenerEvent>(entry);
     true
   }
   pub(super) fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> usize {
@@ -362,7 +432,23 @@ impl EventBus {
       Some((n, None)) => removed.extend(self.shard_hashed(hash_str_const(n)).remove_matching(Some(n), pred)),
       None => (self.shards.iter().for_each(|sh| removed.extend(sh.remove_matching(None, pred))), rm_wild(None, &mut removed)).0,
     }
-    let count = removed.iter().filter(|h| h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).inspect(|h| (h.teardown(true), self.delta_live(h.handler.wild_bits(), false)).0).count();
-    (had_wild.then(|| self.wildcards_opt().map(WildcardRegistry::ensure_clean)), count).1
+    removed.retain(|h| {
+      if h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD {
+        h.teardown(true);
+        self.delta_live(h, false);
+        true
+      } else {
+        false
+      }
+    });
+    if had_wild {
+      _ = self.wildcards_opt().map(WildcardRegistry::ensure_clean);
+    }
+    if !removed.is_empty() && self.meta_counts[1].load(Ordering::Acquire) != 0 {
+      for h in &removed {
+        self.emit_meta_event::<RemoveListenerEvent>(h);
+      }
+    }
+    removed.len()
   }
 }
