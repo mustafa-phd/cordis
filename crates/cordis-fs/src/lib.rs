@@ -15,6 +15,9 @@ pub mod provider;
 mod service;
 pub mod watcher;
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+#[doc(hidden)]
+pub use arc_swap::ArcSwapOption;
 pub use entry::{
   CopyFilter, CopyFilterEntry, CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, OpenOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatFs,
   StatOptions, Stats, VersionedText, WalkComparator, WalkEntry, WalkFilter, WalkFilterEntry, WalkOptions, WriteOptions, WriteResult, now_millis,
@@ -44,7 +47,7 @@ pub use path::{
 };
 pub use provider::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FileHandle, FsProvider, MAX_READ_AT_LEN, OpContext, OpenedBody, RangeCapability, ReadResult, ResolveAndOpenResult,
-  SupportedOps, bytes_stream, collect_stream, empty_stream,
+  SupportedOps, WatchedRoot, bytes_stream, collect_stream, empty_stream,
 };
 pub use service::{FileRef, Fs, MountGuard, OpenedFile, PersistError, TempDir, TempFile, TempFileBuilder, WriteSource};
 pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};

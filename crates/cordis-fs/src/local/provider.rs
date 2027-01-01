@@ -1,6 +1,6 @@
 use super::{
   atomic::{commit_atomic_temp, flush_file, open_atomic_temp},
-  confinement::{ConfinedRoot, RootCache, Target, fast_confined_root, resolve_realpath_sync},
+  confinement::{ConfinedRoot, RootCache, Target, clean_rel_cow, fast_confined_root, get_or_open_root, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
     LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync, open_for_write,
@@ -237,6 +237,21 @@ impl FsProvider for LocalFs {
   fn resolve_policy_url(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, Option<FsResult<Url>>> {
     let fut = self.run(url, ctx, false, |p, t, ctx, r, u| resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&r), &u, true));
     Box::pin(async move { Some(fut.await) })
+  }
+  fn watch_root(&self, url: &Url, ctx: &OpContext) -> BoxFuture<'_, Option<crate::WatchedRoot>> {
+    let Ok((p, _)) = to_path(url) else { return Box::pin(std::future::ready(None)) };
+    let (entry, roots, ctx, url) = (to_entry_owned(p), Arc::clone(&self.roots), self.effective_ctx(ctx), url.clone());
+    Box::pin(async move {
+      spawn_fs(move || {
+        if let Some(conf) = ctx.primary_root() {
+          clean_rel_cow(conf, &entry, &url)?;
+        }
+        Ok(get_or_open_root(Some(&roots), &entry, &url, Op::Other)?.watched_handle())
+      })
+      .await
+      .ok()
+      .flatten()
+    })
   }
   fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
     let max_read_bytes = self.max_read_bytes;

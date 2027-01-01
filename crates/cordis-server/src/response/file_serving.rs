@@ -10,19 +10,18 @@ use crate::http::{PreconditionOutcome, append_vary_accept_encoding, evaluate_pre
 use crate::middleware::static_files::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
 use crate::{Headers, HttpResponseData, NativeBytes, Request, Res, RouteNext, ServerError};
 use bytes::Bytes;
-use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
+use cordis_core::LruCache;
+use cordis_fs::{ArcSwapOption, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, WatchedRoot, glob::GlobMatcher};
 use futures_util::{Stream, StreamExt};
 use ntex::http::header::{self, HeaderName, HeaderValue};
-use std::borrow::{Borrow, Cow};
-use std::hash::{Hash, Hasher};
+use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use url::Url;
 
 const INLINE_STATIC_LIMIT: u64 = 64 * 1024;
 const SINGLE_FILE_ROOT_CACHE_MAX: usize = 64;
-const NONE: usize = usize::MAX;
 
 // ---------------------------------------------------------------------------
 // Path, segment, and error helpers
@@ -225,278 +224,86 @@ impl ConfinedRoot {
 }
 
 #[derive(Clone)]
+enum RootValidity {
+  Watched(WatchedRoot),
+  Stat(Arc<RootValidation>),
+}
+
 struct CachedConfinedRoot {
   cache_identity: (u64, u64),
   raw_root: Url,
   confined: ConfinedRoot,
-  validation: Option<Arc<RootValidation>>,
+  validity: Option<RootValidity>,
 }
 
 /// Per-instance confined-root cache used by static-file middleware.
 struct ConfinedRootCache {
   fs: Fs,
   raw_root: Url,
-  entry: RwLock<Option<CachedConfinedRoot>>,
+  entry: ArcSwapOption<CachedConfinedRoot>,
 }
 
 impl ConfinedRootCache {
   fn new(fs: Fs, root: &str) -> Res<Self> {
-    Ok(Self { fs, raw_root: resolve_root_url(root)?, entry: RwLock::new(None) })
+    Ok(Self { fs, raw_root: resolve_root_url(root)?, entry: ArcSwapOption::empty() })
   }
 
   async fn resolve(&self) -> Result<ConfinedRoot, FsError> {
     let fs = &self.fs;
     let raw_root = &self.raw_root;
     let identity = fs.cache_identity();
-    let candidate = cordis_core::lock::read(&self.entry)
-      .as_ref()
-      .filter(|e| e.cache_identity == identity && e.raw_root == *raw_root)
-      .and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))));
-    if let Some((confined, v)) = candidate
-      && is_cached_root_valid(fs, raw_root, &v).await
-    {
-      return Ok(confined);
-    }
+    let prev_confined = {
+      let loaded = self.entry.load();
+      let mut stat_check = None;
+      let mut prev = None;
+      if let Some(entry) = loaded.as_deref()
+        && entry.cache_identity == identity
+      {
+        if entry.raw_root == *raw_root
+          && let Some(ref validity) = entry.validity
+        {
+          if is_watched_valid(fs, raw_root, validity) {
+            return Ok(entry.confined.clone());
+          }
+          if let RootValidity::Stat(v) = validity {
+            stat_check = Some((entry.confined.clone(), Arc::clone(v)));
+          }
+        }
+        prev = Some(entry.confined.clone());
+      }
+      drop(loaded);
+      if let Some((confined, v)) = stat_check
+        && validation_permitted(fs, &v)
+        && validate_cached_root(fs, raw_root, &v).await
+      {
+        return Ok(confined);
+      }
+      prev
+    };
     let real = fs.realpath(raw_root.clone()).await?;
     let trimmed = real.as_str().trim_end_matches('/');
-    let confined = match cordis_core::lock::read(&self.entry).as_ref().filter(|e| e.cache_identity == identity && e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone())
-    {
+    let confined = match prev_confined.filter(|c| c.root.as_str().trim_end_matches('/') == trimmed) {
       Some(reused) => reused,
       None => confine_root_dir(fs, trimmed)?,
     };
-    let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
+    let validity = capture_root_validity(fs, raw_root, &confined.root).await;
     if fs.cache_identity() == identity {
-      *cordis_core::lock::write(&self.entry) = Some(CachedConfinedRoot { cache_identity: identity, raw_root: raw_root.clone(), confined: confined.clone(), validation });
+      self.entry.store(Some(Arc::new(CachedConfinedRoot { cache_identity: identity, raw_root: raw_root.clone(), confined: confined.clone(), validity })));
     }
     Ok(confined)
   }
 }
 
+#[derive(Clone)]
 struct SharedRootEntry {
   raw_root: Url,
   confined: ConfinedRoot,
-  validation: Arc<RootValidation>,
+  validity: RootValidity,
 }
 
-trait SharedRootKeyLike {
-  fn fs_id(&self) -> u64;
-  fn mount_gen(&self) -> u64;
-  fn policy_id(&self) -> u64;
-  fn root(&self) -> &str;
-}
+type SharedRootKey = (u64, u64, u64, Arc<str>);
 
-impl PartialEq for dyn SharedRootKeyLike + '_ {
-  fn eq(&self, other: &Self) -> bool {
-    self.fs_id() == other.fs_id() && self.mount_gen() == other.mount_gen() && self.policy_id() == other.policy_id() && self.root() == other.root()
-  }
-}
-
-impl Eq for dyn SharedRootKeyLike + '_ {}
-
-impl Hash for dyn SharedRootKeyLike + '_ {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.fs_id().hash(state);
-    self.mount_gen().hash(state);
-    self.policy_id().hash(state);
-    self.root().hash(state);
-  }
-}
-
-#[derive(Clone)]
-struct SharedRootKey {
-  fs_id: u64,
-  mount_gen: u64,
-  policy_id: u64,
-  root: Arc<str>,
-}
-
-impl SharedRootKeyLike for SharedRootKey {
-  #[inline]
-  fn fs_id(&self) -> u64 {
-    self.fs_id
-  }
-
-  #[inline]
-  fn mount_gen(&self) -> u64 {
-    self.mount_gen
-  }
-
-  #[inline]
-  fn policy_id(&self) -> u64 {
-    self.policy_id
-  }
-
-  #[inline]
-  fn root(&self) -> &str {
-    &self.root
-  }
-}
-
-impl PartialEq for SharedRootKey {
-  fn eq(&self, other: &Self) -> bool {
-    self.fs_id == other.fs_id && self.mount_gen == other.mount_gen && self.policy_id == other.policy_id && self.root == other.root
-  }
-}
-
-impl Eq for SharedRootKey {}
-
-impl Hash for SharedRootKey {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.fs_id.hash(state);
-    self.mount_gen.hash(state);
-    self.policy_id.hash(state);
-    self.root.hash(state);
-  }
-}
-
-impl<'a> Borrow<dyn SharedRootKeyLike + 'a> for SharedRootKey {
-  #[inline]
-  fn borrow(&self) -> &(dyn SharedRootKeyLike + 'a) {
-    self
-  }
-}
-
-struct SharedRootKeyRef<'a> {
-  fs_id: u64,
-  mount_gen: u64,
-  policy_id: u64,
-  root: &'a str,
-}
-
-impl SharedRootKeyLike for SharedRootKeyRef<'_> {
-  #[inline]
-  fn fs_id(&self) -> u64 {
-    self.fs_id
-  }
-
-  #[inline]
-  fn mount_gen(&self) -> u64 {
-    self.mount_gen
-  }
-
-  #[inline]
-  fn policy_id(&self) -> u64 {
-    self.policy_id
-  }
-
-  #[inline]
-  fn root(&self) -> &str {
-    self.root
-  }
-}
-
-struct CacheSlot {
-  key: SharedRootKey,
-  entry: SharedRootEntry,
-  prev: usize,
-  next: usize,
-}
-
-/// Bounded O(1) FIFO cache with borrowed `&str` lookups and O(1) removal/eviction.
-struct SharedRootCache {
-  index: cordis_core::FastMap<SharedRootKey, usize>,
-  slots: Vec<Option<CacheSlot>>,
-  free: Vec<usize>,
-  head: usize,
-  tail: usize,
-  cap: usize,
-}
-
-impl SharedRootCache {
-  fn new(cap: usize) -> Self {
-    Self { index: cordis_core::FastMap::default(), slots: Vec::new(), free: Vec::new(), head: NONE, tail: NONE, cap }
-  }
-
-  fn get(&self, fs_id: u64, mount_gen: u64, policy_id: u64, root: &str) -> Option<&SharedRootEntry> {
-    let lookup = SharedRootKeyRef { fs_id, mount_gen, policy_id, root };
-    let &idx = self.index.get(&lookup as &dyn SharedRootKeyLike)?;
-    self.slots[idx].as_ref().map(|s| &s.entry)
-  }
-
-  fn unlink(&mut self, idx: usize) {
-    let Some((prev, next)) = self.slots[idx].as_mut().map(|slot| {
-      let pair = (slot.prev, slot.next);
-      slot.prev = NONE;
-      slot.next = NONE;
-      pair
-    }) else {
-      return;
-    };
-    if prev != NONE {
-      if let Some(p) = self.slots[prev].as_mut() {
-        p.next = next;
-      }
-    } else {
-      self.head = next;
-    }
-    if next != NONE {
-      if let Some(n) = self.slots[next].as_mut() {
-        n.prev = prev;
-      }
-    } else {
-      self.tail = prev;
-    }
-  }
-
-  fn push_tail(&mut self, idx: usize) {
-    let old_tail = self.tail;
-    if let Some(slot) = self.slots[idx].as_mut() {
-      slot.prev = old_tail;
-      slot.next = NONE;
-    }
-    if old_tail != NONE {
-      if let Some(t) = self.slots[old_tail].as_mut() {
-        t.next = idx;
-      }
-    } else {
-      self.head = idx;
-    }
-    self.tail = idx;
-  }
-
-  fn insert(&mut self, fs_id: u64, mount_gen: u64, policy_id: u64, root: &str, entry: SharedRootEntry) {
-    if self.cap == 0 {
-      return;
-    }
-    let lookup = SharedRootKeyRef { fs_id, mount_gen, policy_id, root };
-    if let Some(&idx) = self.index.get(&lookup as &dyn SharedRootKeyLike) {
-      if let Some(slot) = self.slots[idx].as_mut() {
-        slot.entry = entry;
-      }
-      return;
-    }
-    if self.index.len() >= self.cap && self.head != NONE {
-      let evicted = self.head;
-      self.unlink(evicted);
-      if let Some(slot) = self.slots[evicted].take() {
-        self.index.remove(&slot.key);
-      }
-      self.free.push(evicted);
-    }
-    let key = SharedRootKey { fs_id, mount_gen, policy_id, root: Arc::from(root) };
-    let idx = if let Some(free_idx) = self.free.pop() {
-      self.slots[free_idx] = Some(CacheSlot { key: key.clone(), entry, prev: NONE, next: NONE });
-      free_idx
-    } else {
-      let idx = self.slots.len();
-      self.slots.push(Some(CacheSlot { key: key.clone(), entry, prev: NONE, next: NONE }));
-      idx
-    };
-    self.push_tail(idx);
-    self.index.insert(key, idx);
-  }
-
-  fn remove(&mut self, fs_id: u64, mount_gen: u64, policy_id: u64, root: &str) {
-    let lookup = SharedRootKeyRef { fs_id, mount_gen, policy_id, root };
-    if let Some(idx) = self.index.remove(&lookup as &dyn SharedRootKeyLike) {
-      self.unlink(idx);
-      self.slots[idx] = None;
-      self.free.push(idx);
-    }
-  }
-}
-
-static SINGLE_FILE_ROOT_CACHE: LazyLock<RwLock<SharedRootCache>> = LazyLock::new(|| RwLock::new(SharedRootCache::new(SINGLE_FILE_ROOT_CACHE_MAX)));
+static SINGLE_FILE_ROOT_CACHE: LazyLock<Mutex<LruCache<SharedRootKey, SharedRootEntry>>> = LazyLock::new(|| Mutex::new(LruCache::with_capacity(SINGLE_FILE_ROOT_CACHE_MAX)));
 
 fn is_windows_drive_root(path: &str) -> bool {
   let b = path.as_bytes();
@@ -594,8 +401,25 @@ fn confine_root_dir(fs: &Fs, trimmed: &str) -> Result<ConfinedRoot, FsError> {
   Ok(ConfinedRoot { fs: fs.with_intercept(intercept)?, root })
 }
 
-async fn is_cached_root_valid(fs: &Fs, raw_root: &Url, v: &RootValidation) -> bool {
-  validation_permitted(fs, v) && validate_cached_root(fs, raw_root, v).await
+async fn capture_root_validity(fs: &Fs, raw_root: &Url, canonical_root: &Url) -> Option<RootValidity> {
+  if raw_root.as_str().trim_end_matches('/') == canonical_root.as_str().trim_end_matches('/')
+    && let Some(watched) = fs.watch_root(raw_root).await
+  {
+    return Some(RootValidity::Watched(watched));
+  }
+  capture_root_validation(fs, raw_root, canonical_root).await.map(|v| RootValidity::Stat(Arc::new(v)))
+}
+
+#[inline]
+fn is_watched_valid(fs: &Fs, raw_root: &Url, validity: &RootValidity) -> bool {
+  matches!(validity, RootValidity::Watched(w) if w.is_valid()) && fs.policy().is_none_or(|p| p.permits(raw_root, FsPermissionSet::READ))
+}
+
+async fn is_cached_root_valid(fs: &Fs, raw_root: &Url, validity: &RootValidity) -> bool {
+  match validity {
+    RootValidity::Watched(_) => is_watched_valid(fs, raw_root, validity),
+    RootValidity::Stat(v) => validation_permitted(fs, v) && validate_cached_root(fs, raw_root, v).await,
+  }
 }
 
 pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Result<ConfinedRoot, FsError> {
@@ -603,16 +427,14 @@ pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Res
   let initial_raw_root = if direct_key { None } else { Some(resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?) };
   let (fs_id, mount_gen) = fs.cache_identity();
   let policy_id = fs.policy_id();
-  let cached = {
-    let cache_key = initial_raw_root.as_ref().map_or(root_str, Url::as_str);
-    cordis_core::lock::read(&SINGLE_FILE_ROOT_CACHE).get(fs_id, mount_gen, policy_id, cache_key).map(|e| (e.raw_root.clone(), e.confined.clone(), Arc::clone(&e.validation)))
-  };
+  let key: SharedRootKey = (fs_id, mount_gen, policy_id, Arc::from(initial_raw_root.as_ref().map_or(root_str, Url::as_str)));
+  let cached = cordis_core::lock::lock(&SINGLE_FILE_ROOT_CACHE).get(&key).cloned();
   let mut stale_raw_root = None;
-  if let Some((raw_root, confined, v)) = cached {
-    if is_cached_root_valid(fs, &raw_root, &v).await {
-      return Ok(confined);
+  if let Some(entry) = cached {
+    if is_cached_root_valid(fs, &entry.raw_root, &entry.validity).await {
+      return Ok(entry.confined);
     }
-    stale_raw_root = Some(raw_root);
+    stale_raw_root = Some(entry.raw_root);
   }
   let raw_root = match initial_raw_root.or(stale_raw_root) {
     Some(u) => u,
@@ -620,14 +442,14 @@ pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Res
   };
   let real = fs.realpath(raw_root.clone()).await?;
   let confined = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;
-  let validation = capture_root_validation(fs, &raw_root, &confined.root).await.map(Arc::new);
-  let mut cache = cordis_core::lock::write(&SINGLE_FILE_ROOT_CACHE);
+  let validity = capture_root_validity(fs, &raw_root, &confined.root).await;
+  let mut cache = cordis_core::lock::lock(&SINGLE_FILE_ROOT_CACHE);
   if fs.cache_identity() == (fs_id, mount_gen) {
-    let cache_key = if direct_key { root_str } else { raw_root.as_str() };
-    if let Some(validation) = validation {
-      cache.insert(fs_id, mount_gen, policy_id, cache_key, SharedRootEntry { raw_root: raw_root.clone(), confined: confined.clone(), validation });
+    let store_key = if direct_key { key } else { (fs_id, mount_gen, policy_id, Arc::from(raw_root.as_str())) };
+    if let Some(validity) = validity {
+      cache.insert(store_key, SharedRootEntry { raw_root, confined: confined.clone(), validity });
     } else {
-      cache.remove(fs_id, mount_gen, policy_id, cache_key);
+      cache.remove(&store_key);
     }
   }
   Ok(confined)
