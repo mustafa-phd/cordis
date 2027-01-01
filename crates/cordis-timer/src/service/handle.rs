@@ -382,6 +382,7 @@ impl TimerHandle {
     initial_delay => initial_delay: Duration,
     failure_policy => failure_policy: FailurePolicy,
     max_consecutive_failures => max_consecutive_failures: u64,
+    pause_after_consecutive_failures => pause_after_consecutive_failures: u64,
     overlap => overlap: OverlapPolicy,
     cancel_grace_period => cancel_grace_period: Duration,
     max_concurrent_runs => max_concurrent_runs: usize,

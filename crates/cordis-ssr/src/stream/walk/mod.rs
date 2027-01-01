@@ -14,12 +14,12 @@ use crate::{
   response::RenderOptions,
   sanitize::{TagFlag, TagFlags, sanitize_precedence},
   scan::{Html5Op, Html5Scanner, Html5State},
-  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_props, encrypted_server_island_props_len, resolve_server_island_endpoint},
+  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_payload, encrypted_server_island_payload_len, now_epoch_secs, resolve_server_island_endpoint},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::{SymmetricKey, ascii::push_u64};
 use emit::{island_open_min_bytes, server_island_open_min_bytes, take_prefix_keeping_cap, write_budgeted_attr, write_island_open_prefix};
-use std::{borrow::Cow, prelude::v1::*};
+use std::{borrow::Cow, prelude::v1::*, time::Duration};
 
 pub(super) type HeadShell = (Option<String>, Option<&'static str>);
 
@@ -73,6 +73,7 @@ pub(super) struct WalkBudget {
   last_raw_end: usize,
   pub(in crate::stream) server_island_key: Option<SymmetricKey>,
   pub(in crate::stream) server_island_base_path: Option<String>,
+  pub(in crate::stream) server_island_ttl: Option<Duration>,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {
@@ -92,6 +93,7 @@ impl WalkBudget {
       last_raw_end: 0,
       server_island_key: None,
       server_island_base_path: None,
+      server_island_ttl: None,
       err: None,
     };
     b.set_base_bytes(base);
@@ -100,7 +102,15 @@ impl WalkBudget {
   pub(in crate::stream) fn with_server_island_opts(mut self, opts: &RenderOptions) -> Self {
     self.server_island_key = opts.server_island_keys.as_ref().map(|r| r.primary().clone());
     self.server_island_base_path = opts.server_island_base_path.clone();
+    self.server_island_ttl = opts.server_island_ttl;
     self
+  }
+  pub(in crate::stream) fn child_budget(&self, base_bytes: usize) -> Self {
+    let mut b = Self::new(base_bytes, self.max_bytes, self.max_suspense);
+    b.server_island_key = self.server_island_key.clone();
+    b.server_island_base_path = self.server_island_base_path.clone();
+    b.server_island_ttl = self.server_island_ttl;
+    b
   }
   #[inline(always)]
   pub(in crate::stream) fn tail_root_data(&self, idx: usize) -> Option<bool> {
@@ -480,19 +490,39 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             return;
           }
         };
-        let enc_props_len = (!island.props.is_empty()).then(|| encrypted_server_island_props_len(island.props.len()));
+        let mut rendered_slots: Vec<(String, String)> = Vec::new();
+        let mut slot_payload_bytes = 0usize;
+        if !island.slots.is_empty() {
+          let raw_slots = std::mem::take(&mut island.slots);
+          rendered_slots.reserve(raw_slots.len());
+          for (slot_name, slot_node) in raw_slots {
+            match render_static_slot_html(slot_node, self.budget) {
+              Ok(html) => {
+                slot_payload_bytes = slot_payload_bytes.saturating_add(8).saturating_add(slot_name.len()).saturating_add(html.len());
+                rendered_slots.push((slot_name.into_owned(), html));
+              }
+              Err(e) => {
+                self.budget.err.get_or_insert(e);
+                return;
+              }
+            }
+          }
+        }
+        let needs_token = self.budget.server_island_key.is_some() || !island.props.is_empty() || !rendered_slots.is_empty();
+        let enc_props_len = needs_token.then(|| encrypted_server_island_payload_len(island.props.len().saturating_add(slot_payload_bytes)));
         let min_bytes = server_island_open_min_bytes(island, &endpoint, enc_props_len);
         if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
           return;
         }
-        let enc_props = if island.props.is_empty() {
+        let enc_props = if !needs_token {
           None
         } else {
           let Some(key) = self.budget.server_island_key.as_ref() else {
             self.budget.err.get_or_insert_with(|| SsrError::Codec("server island props require server_island_keys on RenderOptions".into()));
             return;
           };
-          match encrypt_server_island_props(key, &island.name, &island.props) {
+          let exp_secs = self.budget.server_island_ttl.map(|ttl| now_epoch_secs().saturating_add(ttl.as_secs()));
+          match encrypt_server_island_payload(key, &island.name, &island.props, &rendered_slots, exp_secs) {
             Ok(tok) => Some(tok),
             Err(e) => {
               self.budget.err.get_or_insert(e);
@@ -586,4 +616,29 @@ pub(super) fn walk_body_then_head<S>(
   (budget.saw_raw, budget.body_root_data, budget.last_raw_end) = (body_tail.0 || head_saw_raw, body_tail.1, body_tail.2);
   budget.head_non_root_data = head_non_root_data;
   Ok((hs.shell, head_html, body, root_attrs))
+}
+
+struct StaticSlotMode;
+impl WalkMode for StaticSlotMode {
+  fn on_async<T: TmplSink>(&mut self, _: (Option<Html>, Option<Box<Html>>), _: super::SuspFut, _: &mut String, _: &mut T, budget: &mut WalkBudget, _: bool) -> Option<(Option<Html>, Option<u64>)> {
+    budget.err.get_or_insert_with(|| SsrError::Codec("server island slots must be static HTML".into()));
+    None
+  }
+  fn on_postponed<T: TmplSink>(&mut self, _: Cow<'static, str>, _: Html, _: Option<Box<Html>>, _: &mut String, _: &mut T, budget: &mut WalkBudget) -> Option<(Option<Html>, Option<u64>)> {
+    budget.err.get_or_insert_with(|| SsrError::Codec("server island slots must be static HTML".into()));
+    None
+  }
+  fn on_deferred<T: TmplSink>(&mut self, _: Cow<'static, str>, _: super::DeferFut, _: &mut String, _: &T, budget: &mut WalkBudget, _: bool) {
+    budget.err.get_or_insert_with(|| SsrError::Codec("server island slots must be static HTML".into()));
+  }
+}
+
+fn render_static_slot_html(node: Html, parent_budget: &WalkBudget) -> Result<String, SsrError> {
+  let mut out = String::with_capacity(initial_capacity(&node));
+  let mut has_island = false;
+  let mut mode = StaticSlotMode;
+  let mut slot_budget = parent_budget.child_budget(0);
+  walk_with_sink::<_, _, _, false>(std::iter::once(node), &mut out, &mut has_island, (None, false), &mut slot_budget, &mut mode, ());
+  slot_budget.check_err()?;
+  Ok(out)
 }

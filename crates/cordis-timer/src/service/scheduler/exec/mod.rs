@@ -1,11 +1,10 @@
 mod repeat;
-use super::task::{advance_custom_until, eval_custom_cursor};
+use super::task::{advance_custom_until, eval_custom_cursor, skip_active_exclusion, trigger_context};
 use super::{
   AfterTask, EvictedJob, FiberKey, FiberMeta, IntoRunOutcome, JobBody, MAX_SLEEP_CHUNK, NextSchedule, PENDING_EVICT_WAKE_THRESHOLD, REC_FLAG_SAVED_REM, RepeatBody, RepeatPlan, RepeatSpec, RepeatTask,
   RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, THREAD_SHARD_IDX, cached_scheduler, check_cancelled_or_disposed, delay_to_ms, drop_evicted, fiber_key_of, fiber_shard_idx,
   get_or_create_scheduler_for, is_context_live, is_fiber_live, name_shard_idx, note_fiber_disposed, remove_name_if_matches, split_sleep_chunk,
 };
-use crate::TriggerContext;
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobExtra, JobState, TimerHandle, VirtualClock, load_ts};
 use crate::service::types::{
   JobOptions, MisfireInfo, MisfireNotice, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind,
@@ -489,27 +488,13 @@ pub(super) fn compute_next_repeat_schedule(
         }
         if overdue_ms > threshold_ms && !matches!(policy, MisfirePolicy::Burst) {
           let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms) } else { now_ms.saturating_add(1) };
-          let ctx = TriggerContext {
-            now_ms,
-            last_scheduled_ms: Some(cand),
-            last_actual_ms: load_ts(&state.previous_run_ms),
-            last_completion_ms: load_ts(&state.last_completion_ms),
-            runs: state.runs(),
-            consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
-          };
-          let Some(mut skipped) = advance_custom_until(trigger, state, ctx, cand, cutoff_ms) else {
+          let ctx = trigger_context(state, now_ms, Some(cand));
+          let Some(skipped) = advance_custom_until(trigger, state, ctx, cand, cutoff_ms) else {
             return (NextSchedule::None, info);
           };
-          if skipped <= now_ms
-            && let Some(cal) = state.exclusion_calendar_arc()
-            && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
-          {
-            ret_if!(excl_end == i64::MAX, (NextSchedule::None, info));
-            let Some(next) = advance_custom_until(trigger, state, ctx, skipped, excl_end) else {
-              return (NextSchedule::None, info);
-            };
-            skipped = next;
-          }
+          let Some(skipped) = skip_active_exclusion(trigger, state, state.exclusion_calendar_arc().as_deref(), ctx, skipped, now_ms) else {
+            return (NextSchedule::None, info);
+          };
           return (if state.is_within_end_at(skipped) { NextSchedule::CustomTarget(skipped) } else { NextSchedule::None }, info);
         }
       }
@@ -566,6 +551,7 @@ pub(super) fn prepare_after_dispatch_slot(
 pub(in crate::service::scheduler) enum RepeatDisposition {
   Cancelled,
   Stop,
+  Pause,
   Continue,
   Backoff(Duration, u64),
 }

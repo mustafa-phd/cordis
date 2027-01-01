@@ -13,7 +13,7 @@ impl SourceSpan {
   pub const fn new(line: usize, column: usize, offset: usize) -> Self {
     Self { line, column, offset }
   }
-  fn advance(self, src: &str, off: usize) -> Self {
+  pub(crate) fn advance(self, src: &str, off: usize) -> Self {
     let (bytes, mut nl, mut last, mut pos) = (&src.as_bytes()[..off.min(src.len())], 0usize, None, 0usize);
     while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
       (nl, last, pos) = (nl + 1, Some(pos + rel), pos + rel + 1);

@@ -566,9 +566,17 @@ impl LoggerService {
       self.now_ms()
     };
     let (mut match_mask, mut extra_matches) = (0u64, Vec::new());
+    let check_st = !is_report && level_allows(snap.stacktrace_level, level);
+    let mut capture_stacktrace = false;
     if first_idx < exporters.len() {
+      if check_st && level_allows(exporters[first_idx].config.stacktrace_level.as_u8(), level) {
+        capture_stacktrace = true;
+      }
       for (offset, entry) in exporters[first_idx + 1..].iter().enumerate() {
         if level_allows(snap.entry_limit(entry, name, ov, span_meta, &mut fb), level) {
+          if check_st && !capture_stacktrace && level_allows(entry.config.stacktrace_level.as_u8(), level) {
+            capture_stacktrace = true;
+          }
           if offset < 64 {
             match_mask |= 1u64 << offset;
           } else {
@@ -580,7 +588,6 @@ impl LoggerService {
     let push_buffer = buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level));
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let capture_thread = if is_report { 0 } else { snap.capture_thread };
-    let capture_stacktrace = !is_report && level_allows(snap.stacktrace_level, level);
     let make =
       |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, (capture_thread, capture_stacktrace), pooled, fill_bindings);
     let msg = if is_report {

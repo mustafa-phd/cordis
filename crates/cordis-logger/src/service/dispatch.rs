@@ -54,16 +54,7 @@ pub(crate) const fn level_allows(limit: u8, level: u8) -> bool {
   level < limit.wrapping_add(1)
 }
 
-#[inline(always)]
-const fn max_non_off(a: u8, b: u8) -> u8 {
-  if a == u8::MAX {
-    b
-  } else if b == u8::MAX || a >= b {
-    a
-  } else {
-    b
-  }
-}
+use crate::level::max_non_off_level as max_non_off;
 
 const CAPTURE_THREAD_ID: u8 = 1 << 0;
 const CAPTURE_THREAD_NAME: u8 = 1 << 1;

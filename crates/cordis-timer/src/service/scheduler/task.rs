@@ -83,9 +83,19 @@ pub(in crate::service) enum RunOutcome {
   TimedOut(Duration),
 }
 
-fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, min_exclusive_ms: Option<i64>) -> Option<i64> {
-  let (cal, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.end_at_ms)).unwrap_or((None, None));
-  if let Some(cal) = cal.as_deref() {
+pub(super) fn trigger_context(state: &JobState, now_ms: i64, last_scheduled_ms: Option<i64>) -> TriggerContext {
+  TriggerContext {
+    now_ms,
+    last_scheduled_ms,
+    last_actual_ms: load_ts(&state.previous_run_ms),
+    last_completion_ms: load_ts(&state.last_completion_ms),
+    runs: state.runs(),
+    consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
+  }
+}
+
+fn eval_custom_with_cal(trigger: &CustomTrigger, cal: Option<&ExclusionCalendar>, ctx: TriggerContext, min_exclusive_ms: Option<i64>, end_at_ms: Option<i64>) -> Option<i64> {
+  if let Some(cal) = cal {
     cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, end_at_ms)
   } else {
     let cand = trigger.safe_next_fire_ms(&ctx)?;
@@ -94,56 +104,49 @@ fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: Trig
   }
 }
 
-fn eval_custom_in_window(trigger: &CustomTrigger, cal: Option<&ExclusionCalendar>, ctx: TriggerContext, min_exclusive_ms: Option<i64>, end_at_ms: i64) -> Option<i64> {
-  if let Some(cal) = cal {
-    cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, Some(end_at_ms))
-  } else {
-    let cand = trigger.safe_next_fire_ms(&ctx)?;
-    ret_if!(min_exclusive_ms.is_some_and(|m| cand <= m) || cand > end_at_ms, None);
-    Some(cand)
-  }
-}
-
-pub(super) fn advance_custom_until(trigger: &CustomTrigger, state: &JobState, mut ctx: TriggerContext, mut cand: i64, target_ms: i64) -> Option<i64> {
+fn advance_custom_until_with_cal(trigger: &CustomTrigger, cal: Option<&ExclusionCalendar>, end_at_ms: Option<i64>, mut ctx: TriggerContext, mut cand: i64, target_ms: i64) -> Option<i64> {
   for _ in 0..MAX_CALENDAR_SKIP_ITERATIONS {
     ret_if!(cand >= target_ms, Some(cand));
     ctx.last_scheduled_ms = Some(cand);
-    cand = eval_custom_trigger_once(trigger, state, ctx, Some(cand))?;
+    cand = eval_custom_with_cal(trigger, cal, ctx, Some(cand), end_at_ms)?;
   }
   ret_if!(cand >= target_ms, Some(cand));
   ctx.last_scheduled_ms = Some(target_ms.saturating_sub(1).max(cand));
   ctx.now_ms = ctx.now_ms.max(target_ms);
-  let jumped = eval_custom_trigger_once(trigger, state, ctx, Some(cand))?;
+  let jumped = eval_custom_with_cal(trigger, cal, ctx, Some(cand), end_at_ms)?;
   (jumped >= target_ms).then_some(jumped)
 }
 
-pub(super) fn eval_custom_cursor(trigger: &CustomTrigger, state: &JobState, now_ms: i64, last_scheduled_ms: Option<i64>, skip_past_now: bool) -> Option<i64> {
-  let (start_at_ms, cal) = state.with_opts(|o| (o.start_at_ms, o.exclusion_calendar.clone())).unwrap_or((None, None));
-  let eff_now_ms = if last_scheduled_ms.is_none() { start_at_ms.map_or(now_ms, |s| now_ms.max(s)) } else { now_ms };
-  let ctx = TriggerContext {
-    now_ms: eff_now_ms,
-    last_scheduled_ms,
-    last_actual_ms: load_ts(&state.previous_run_ms),
-    last_completion_ms: load_ts(&state.last_completion_ms),
-    runs: state.runs(),
-    consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
-  };
-  let mut cand = eval_custom_trigger_once(trigger, state, ctx, last_scheduled_ms)?;
-  if let Some(start) = start_at_ms
-    && cand < start
-  {
-    cand = advance_custom_until(trigger, state, ctx, cand, start)?;
-  }
-  if skip_past_now && cand < now_ms {
-    cand = advance_custom_until(trigger, state, ctx, cand, now_ms)?;
-  }
+pub(super) fn advance_custom_until(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, cand: i64, target_ms: i64) -> Option<i64> {
+  let (cal, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.end_at_ms)).unwrap_or((None, None));
+  advance_custom_until_with_cal(trigger, cal.as_deref(), end_at_ms, ctx, cand, target_ms)
+}
+
+pub(super) fn skip_active_exclusion(trigger: &CustomTrigger, state: &JobState, cal: Option<&ExclusionCalendar>, ctx: TriggerContext, cand: i64, now_ms: i64) -> Option<i64> {
   if cand <= now_ms
-    && let Some(cal) = cal.as_deref()
+    && let Some(cal) = cal
     && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
   {
     ret_if!(excl_end == i64::MAX, None);
-    cand = advance_custom_until(trigger, state, ctx, cand, excl_end)?;
+    return advance_custom_until(trigger, state, ctx, cand, excl_end);
   }
+  Some(cand)
+}
+
+pub(super) fn eval_custom_cursor(trigger: &CustomTrigger, state: &JobState, now_ms: i64, last_scheduled_ms: Option<i64>, skip_past_now: bool) -> Option<i64> {
+  let (start_at_ms, cal, end_at_ms) = state.with_opts(|o| (o.start_at_ms, o.exclusion_calendar.clone(), o.end_at_ms)).unwrap_or((None, None, None));
+  let eff_now_ms = if last_scheduled_ms.is_none() { start_at_ms.map_or(now_ms, |s| now_ms.max(s)) } else { now_ms };
+  let ctx = trigger_context(state, eff_now_ms, last_scheduled_ms);
+  let mut cand = eval_custom_with_cal(trigger, cal.as_deref(), ctx, last_scheduled_ms, end_at_ms)?;
+  if let Some(start) = start_at_ms
+    && cand < start
+  {
+    cand = advance_custom_until_with_cal(trigger, cal.as_deref(), end_at_ms, ctx, cand, start)?;
+  }
+  if skip_past_now && cand < now_ms {
+    cand = advance_custom_until_with_cal(trigger, cal.as_deref(), end_at_ms, ctx, cand, now_ms)?;
+  }
+  cand = skip_active_exclusion(trigger, state, cal.as_deref(), ctx, cand, now_ms)?;
   state.is_within_end_at(cand).then_some(cand)
 }
 
@@ -182,11 +185,11 @@ impl RepeatSpec {
       Self::Custom(trigger, _) => {
         let eff_now_ms = start_at_ms.map_or(cur_ms, |s| cur_ms.max(s));
         let ctx = TriggerContext { now_ms: eff_now_ms, last_scheduled_ms: Some(cur_ms), last_actual_ms: Some(cur_ms), last_completion_ms: Some(cur_ms), runs: sim_runs, consecutive_failures: 0 };
-        let mut cand = eval_custom_trigger_once(trigger, state, ctx, Some(cur_ms))?;
+        let mut cand = eval_custom_with_cal(trigger, cal.as_deref(), ctx, Some(cur_ms), end_at_ms)?;
         if let Some(start) = start_at_ms
           && cand < start
         {
-          cand = advance_custom_until(trigger, state, ctx, cand, start)?;
+          cand = advance_custom_until_with_cal(trigger, cal.as_deref(), end_at_ms, ctx, cand, start)?;
         }
         Some(cand)
       }
@@ -243,23 +246,8 @@ impl RepeatSpec {
       }
       Self::Custom(trigger, _) => {
         let mut ctx = TriggerContext { now_ms: eff_start, last_scheduled_ms: None, last_actual_ms: None, last_completion_ms: None, runs: state.runs(), consecutive_failures: 0 };
-        let Some(mut cand) = eval_custom_in_window(trigger, cal.as_deref(), ctx, None, eff_end) else { return Some((out, false)) };
-        for _ in 0..MAX_CALENDAR_SKIP_ITERATIONS {
-          if cand >= eff_start {
-            break;
-          }
-          ctx.last_scheduled_ms = Some(cand);
-          let Some(next) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end) else { return Some((out, false)) };
-          cand = next;
-        }
-        if cand < eff_start {
-          ctx.last_scheduled_ms = Some(eff_start.saturating_sub(1).max(cand));
-          ctx.now_ms = ctx.now_ms.max(eff_start);
-          let Some(jumped) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end).filter(|&ts| ts >= eff_start) else {
-            return Some((out, false));
-          };
-          cand = jumped;
-        }
+        let Some(first) = eval_custom_with_cal(trigger, cal.as_deref(), ctx, None, Some(eff_end)) else { return Some((out, false)) };
+        let Some(mut cand) = advance_custom_until_with_cal(trigger, cal.as_deref(), Some(eff_end), ctx, first, eff_start) else { return Some((out, false)) };
         out.reserve(max_runs.min(256));
         while cand <= eff_end {
           if out.len() == max_runs {
@@ -272,7 +260,7 @@ impl RepeatSpec {
           ctx.last_actual_ms = Some(cand);
           ctx.last_completion_ms = Some(cand);
           ctx.runs = ctx.runs.saturating_add(1);
-          let Some(next) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end) else { break };
+          let Some(next) = eval_custom_with_cal(trigger, cal.as_deref(), ctx, Some(cand), Some(eff_end)) else { break };
           if next <= cand {
             break;
           }
@@ -418,7 +406,7 @@ impl JobBody {
 pub(super) fn validate_job_options(options: &mut JobOptions) -> Result<(), ScheduleError> {
   ensure!(options.start_at_ms.zip(options.end_at_ms).is_none_or(|(s, e)| s <= e), ScheduleError::InvalidWindow);
   ensure!(!options.run_timeout.is_some_and(|d| d.is_zero()), ScheduleError::InvalidTimeout);
-  ensure!(options.max_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);
+  ensure!(options.max_consecutive_failures != Some(0) && options.pause_after_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);
   ensure!(options.max_concurrent_runs != Some(0) && options.max_pending_triggers != Some(0) && options.max_buffered_runs != Some(0), ScheduleError::InvalidConcurrencyLimit);
   ensure!(
     !matches!(options.failure_policy, Some(FailurePolicy::Backoff { initial_delay, max_delay, multiplier }) if initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0),
