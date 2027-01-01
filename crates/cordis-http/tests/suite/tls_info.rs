@@ -242,4 +242,78 @@ mod native_tls_info {
     assert_eq!(info.peer_certificate(), Some(leaf_der.as_slice()));
     assert_eq!(resp.text().await.unwrap(), "compressed-tls-payload");
   }
+
+  #[tokio::test]
+  async fn tls_pinning_spki_leaf_and_chain_enforcement() {
+    use cordis_http::{TlsPinScope, cert_sha256, cert_spki_sha256, format_sha256_pin, parse_sha256_pin};
+
+    let _guard = tls_cache_read_guard().await;
+    let leaf_der = pem_certs(TEST_SERVER_CERT_PEM)[0].as_ref().to_vec();
+    let ca_der = pem_certs(TEST_CA_CERT_PEM)[0].as_ref().to_vec();
+    let leaf_spki = cert_spki_sha256(&leaf_der).expect("extract leaf SPKI SHA-256");
+    let ca_spki = cert_spki_sha256(&ca_der).expect("extract CA SPKI SHA-256");
+    let leaf_hash = cert_sha256(&leaf_der);
+    let wrong_pin = [0x5Au8; 32];
+    assert_ne!(leaf_spki, ca_spki);
+
+    // Pin parser validation and digest differentiation.
+    let leaf_pin_str = format_sha256_pin(&leaf_spki);
+    assert_eq!(parse_sha256_pin(&leaf_pin_str).unwrap(), leaf_spki);
+    assert_eq!(parse_sha256_pin(&leaf_pin_str.replacen("sha256", "SHA256", 1)).unwrap(), leaf_spki);
+    assert!(parse_sha256_pin("sha1//AAAA").is_err());
+    assert!(parse_sha256_pin("sha256//not-valid-base64!!!").is_err());
+    assert!(parse_sha256_pin("sha256//AAAA").is_err()); // too short (< 32 bytes)
+
+    let base_tls = test_tls_config();
+    let pinned_spki_tls = base_tls.clone().with_spki_pin(&leaf_pin_str).unwrap();
+    let pinned_leaf_tls = base_tls.clone().with_leaf_cert_pin_bytes(leaf_hash);
+    let pinned_chain_tls = base_tls.clone().with_spki_pin_bytes(ca_spki).with_pin_scope(TlsPinScope::Chain);
+    assert_ne!(base_tls.digest(), pinned_spki_tls.digest());
+    assert_ne!(pinned_spki_tls.digest(), pinned_leaf_tls.digest());
+    assert_ne!(pinned_chain_tls.digest(), base_tls.clone().with_spki_pin_bytes(ca_spki).digest());
+
+    // Serde round-trip preserves pins and scope.
+    let enc = cordis_http::to_postcard_bytes(&pinned_chain_tls).unwrap();
+    let dec: cordis_http::HttpTlsConfig = cordis_http::from_postcard_bytes(&enc).unwrap();
+    assert_eq!((&dec, dec.digest()), (&pinned_chain_tls, pinned_chain_tls.digest()));
+
+    // Spawn HTTPS server presenting [leaf, CA] chain.
+    static ALL: [&rustls::SupportedProtocolVersion; 2] = [&rustls::version::TLS13, &rustls::version::TLS12];
+    let srv = spawn_tls_raw_server(build_chain_tls_server_config(&ALL, true), |stream| {
+      let mut buf = Vec::new();
+      if read_sync_http_head(stream, &mut buf).is_some() {
+        let _ = stream.write_all(&http_ok_response(b"pinned-ok", false));
+        let _ = stream.flush();
+      }
+    })
+    .await;
+    let url = format!("https://127.0.0.1:{}/pin", srv.addr().port());
+
+    // 1. Matching leaf SPKI pin succeeds.
+    let (_c1, h1) = single_worker_http(HttpConfig::default().tls(pinned_spki_tls));
+    assert_eq!(h1.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");
+
+    // 2. Matching leaf cert SHA-256 pin succeeds.
+    let (_c2, h2) = single_worker_http(HttpConfig::default().tls(pinned_leaf_tls));
+    assert_eq!(h2.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");
+
+    // 3. Pin rotation (wrong primary + matching backup SPKI) succeeds.
+    let (_c3, h3) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_spki_pins([wrong_pin, leaf_spki])));
+    assert_eq!(h3.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");
+
+    // 4. Wrong SPKI pin fails handshake.
+    let (_c4, h4) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_spki_pin_bytes(wrong_pin)));
+    assert!(h4.get(&url).send().await.is_err(), "wrong SPKI pin must fail TLS handshake");
+
+    // 5. Wrong leaf cert pin fails handshake.
+    let (_c5, h5) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_leaf_cert_pin_bytes(wrong_pin)));
+    assert!(h5.get(&url).send().await.is_err(), "wrong leaf cert pin must fail TLS handshake");
+
+    // 6. CA SPKI pin fails under default TlsPinScope::Leaf, succeeds under TlsPinScope::Chain.
+    let (_c6, h6) = single_worker_http(HttpConfig::default().tls(base_tls.clone().with_spki_pin_bytes(ca_spki)));
+    assert!(h6.get(&url).send().await.is_err(), "CA SPKI pin must fail under TlsPinScope::Leaf");
+
+    let (_c7, h7) = single_worker_http(HttpConfig::default().tls(pinned_chain_tls));
+    assert_eq!(h7.get(&url).send().await.unwrap().text().await.unwrap(), "pinned-ok");
+  }
 }

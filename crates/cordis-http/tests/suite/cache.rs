@@ -422,3 +422,159 @@ async fn custom_cache_store_trait_integration() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_hardening_slow_path_store_redaction_and_no_store_invalidation() {
+  // 1. Base client default cache store is preserved across slow-path per-request overrides.
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("slow-{n}")).with_header("cache-control", "max-age=60")));
+  let r1 = http.get("http://slowpath.test/item").timeout(5_000).send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "slow-0");
+  let r2 = http.get("http://slowpath.test/item").timeout(5_000).send().await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "slow-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "slow-path override must reuse base client's cache store");
+
+  // 2. OnlyIfCached 504 error redacts URL credentials and sensitive query parameters.
+  let secret_url = "http://alice:SuperSecretPass@slowpath.test/miss?api_key=TopSecretKey&page=1";
+  let err = http.get(secret_url).cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(err.status(), Some(504));
+  let msg = err.to_string();
+  assert!(!msg.contains("SuperSecretPass"), "504 error leaked password: {msg}");
+  assert!(!msg.contains("TopSecretKey"), "504 error leaked api_key: {msg}");
+  assert!(msg.contains("page=1"), "504 error should preserve non-sensitive query params: {msg}");
+
+  // 3. Unsafe method with CacheMode::NoStore still invalidates the cached GET entry.
+  let _ = http.post("http://slowpath.test/item").cache_mode(CacheMode::NoStore).send().await.unwrap();
+  let r3 = http.get("http://slowpath.test/item").send().await.unwrap();
+  assert_eq!(r3.text().await.unwrap(), "slow-2", "POST with CacheMode::NoStore must invalidate cached GET");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_hardening_range_206_304_poisoning_fragment_and_redirect_keys() {
+  // 1. 206 Partial Content and Content-Range responses are never cached; Range requests bypass cache.
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, init, n| {
+    let path = url.path();
+    if path.contains("/partial") {
+      return Ok(HttpResponse::new(206, "Partial Content", format!("part-{n}")).with_header("cache-control", "max-age=60").with_header("content-range", "bytes 0-5/100"));
+    }
+    if path.contains("/content-range-200") {
+      return Ok(HttpResponse::new(200, "OK", format!("cr-{n}")).with_header("cache-control", "max-age=60").with_header("content-range", "bytes 0-3/10"));
+    }
+    if path.contains("/standalone-304") {
+      return Ok(HttpResponse::new(304, "Not Modified", "").with_header("cache-control", "max-age=60"));
+    }
+    if init.headers.contains("range") {
+      return Ok(HttpResponse::new(200, "OK", format!("ranged-{n}")).with_header("cache-control", "max-age=60"));
+    }
+    Ok(HttpResponse::new(200, "OK", format!("full-{n}")).with_header("cache-control", "max-age=60"))
+  });
+
+  // 206 must not be cached.
+  assert_eq!(http.get("http://poison.test/partial").send().await.unwrap().text().await.unwrap(), "part-0");
+  assert_eq!(http.get("http://poison.test/partial").send().await.unwrap().text().await.unwrap(), "part-1");
+
+  // 200 with Content-Range must not be cached.
+  assert_eq!(http.get("http://poison.test/content-range-200").send().await.unwrap().text().await.unwrap(), "cr-2");
+  assert_eq!(http.get("http://poison.test/content-range-200").send().await.unwrap().text().await.unwrap(), "cr-3");
+
+  // Caller Range request bypasses cache and does not poison it.
+  assert_eq!(http.get("http://poison.test/resource").header("range", "bytes=0-3").send().await.unwrap().text().await.unwrap(), "ranged-4");
+  assert_eq!(http.get("http://poison.test/resource").send().await.unwrap().text().await.unwrap(), "full-5");
+  assert_eq!(http.get("http://poison.test/resource").send().await.unwrap().text().await.unwrap(), "full-5");
+  // Range request on already-cached URL must still bypass cache.
+  assert_eq!(http.get("http://poison.test/resource").header("range", "bytes=0-3").send().await.unwrap().text().await.unwrap(), "ranged-6");
+
+  // Standalone 304 from caller conditional request must not be cached.
+  let r304 = http.get("http://poison.test/standalone-304").header("if-none-match", "\"x\"").send().await.unwrap();
+  assert_eq!(r304.status, 304);
+  let r304_2 = http.get("http://poison.test/standalone-304").header("if-none-match", "\"x\"").send().await.unwrap();
+  assert_eq!(r304_2.status, 304);
+
+  // Fragment stripping: #frag1 and #frag2 hit the exact same cache entry.
+  let before = calls.load(Ordering::SeqCst);
+  assert_eq!(http.get("http://poison.test/frag#one").send().await.unwrap().text().await.unwrap(), format!("full-{before}"));
+  assert_eq!(http.get("http://poison.test/frag#two").send().await.unwrap().text().await.unwrap(), format!("full-{before}"));
+  assert_eq!(calls.load(Ordering::SeqCst), before + 1, "#fragment must be stripped from cache keys");
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Mismatched ETag on 304 revalidation must NOT merge into the stale entry.
+  let (ctx2, http2, _, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| {
+    if n == 0 {
+      Ok(HttpResponse::new(200, "OK", "v1-body").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\""))
+    } else {
+      Ok(HttpResponse::new(304, "Not Modified", "").with_header("etag", "\"v2\"").with_header("cache-control", "max-age=60"))
+    }
+  });
+  assert_eq!(http2.get("http://etag.test/item").send().await.unwrap().text().await.unwrap(), "v1-body");
+  let reval = http2.get("http://etag.test/item").send().await.unwrap();
+  assert_eq!(reval.status, 304, "mismatched 304 ETag must not merge into stale 200 entry");
+  ctx2.fiber().dispose().await.unwrap();
+
+  // 3. Followed redirect caches under final target URL, NOT under initial redirect URL.
+  let (ctx3, http3, redir_calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, _init, n| {
+    if url.path().ends_with("/old") {
+      Ok(HttpResponse::new(302, "Found", "").with_header("location", "http://redir.test/new"))
+    } else {
+      Ok(HttpResponse::new(200, "OK", format!("target-{n}")).with_header("cache-control", "max-age=60"))
+    }
+  });
+  assert_eq!(http3.get("http://redir.test/old").send().await.unwrap().text().await.unwrap(), "target-1");
+  assert_eq!(redir_calls.load(Ordering::SeqCst), 2);
+  // Requesting /new directly should hit the cache stored under /new.
+  assert_eq!(http3.get("http://redir.test/new").send().await.unwrap().text().await.unwrap(), "target-1");
+  assert_eq!(redir_calls.load(Ordering::SeqCst), 2, "redirect target body should be cached under final URL /new");
+  // Requesting /old with OnlyIfCached must miss (body was NOT cached under /old).
+  let miss = http3.get("http://redir.test/old").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(miss.status(), Some(504), "redirect target body must not be cached under initial redirect URL /old");
+  ctx3.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_sharded_memory_store_concurrent_and_tiny_caps() {
+  let now = 1_700_000_000u64;
+  let mk = move |url: &str, b: Vec<u8>| CachedResponse {
+    url: url.to_owned(),
+    status: 200,
+    status_text: "OK".into(),
+    headers: HttpHeaders::new().with("cache-control", "max-age=60"),
+    body: cordis_http::Bytes::from(b),
+    vary: Vec::new(),
+    request_time: now,
+    response_time: now,
+    initial_age: 0,
+    freshness_lifetime: 60,
+  };
+
+  // Tiny max_entries=1 falls back to 1 shard and enforces exact cap.
+  let tiny = MemoryCacheStore::from_config(&CacheConfig::new().max_entries(1));
+  tiny.put("GET", "http://tiny.test/a", mk("http://tiny.test/a", b"a".to_vec())).await;
+  tiny.put("GET", "http://tiny.test/b", mk("http://tiny.test/b", b"b".to_vec())).await;
+  assert_eq!(tiny.len(), 1);
+  assert!(tiny.get("GET", "http://tiny.test/a", &HttpHeaders::new()).await.is_none());
+  assert!(tiny.get("GET", "http://tiny.test/b", &HttpHeaders::new()).await.is_some());
+
+  // Concurrent 8-task stress across 32 URLs.
+  let store = Arc::new(MemoryCacheStore::from_config(&CacheConfig::new().max_entries(256)));
+  let mut handles = Vec::new();
+  for t in 0..8usize {
+    let s = Arc::clone(&store);
+    handles.push(tokio::spawn(async move {
+      let empty = HttpHeaders::new();
+      for i in 0..32usize {
+        let url = format!("http://conc.test/{}", (t * 7 + i) % 32);
+        s.put("GET", &url, mk(&url, vec![t as u8; 16])).await;
+        let _ = s.get("GET", &url, &empty).await;
+        if i % 8 == 0 {
+          s.delete_url(&url).await;
+        }
+      }
+    }));
+  }
+  for h in handles {
+    h.await.unwrap();
+  }
+  assert!(store.len() <= 32);
+}

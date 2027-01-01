@@ -31,9 +31,7 @@ impl Default for SseConfig {
 }
 
 impl SseConfig {
-  pub fn new() -> Self {
-    Self::default()
-  }
+  default_new!();
 
   pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
     self.max_line_bytes = max_line_bytes;

@@ -108,6 +108,44 @@ fn run_perf_benchmarks() {
     black_box(resp.status);
   });
 
+  #[cfg(feature = "json")]
+  {
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct BenchQuery {
+      page: u32,
+      sort: String,
+    }
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct BenchBody {
+      title: String,
+      priority: u32,
+    }
+    let jb_ctx = Context::new();
+    let jb_srv = Server::new_in_memory(&jb_ctx, ServerConfig::default()).unwrap();
+    jb_srv
+      .handle(
+        &jb_ctx,
+        "POST",
+        "/api/v1/typed/orgs/:org/repos/:repo/issues/:id",
+        |cordis_server::Path(p): cordis_server::Path<IssueParams>,
+         cordis_server::Query(q): cordis_server::Query<BenchQuery>,
+         _h: Headers,
+         cordis_server::Json(b): cordis_server::Json<BenchBody>| async move { format!("{}:{}:{}", p.org, q.page, b.priority) },
+      )
+      .unwrap();
+    let req_typed_json = Request::post("/api/v1/typed/orgs/acme/repos/cordis/issues/42?page=2&sort=asc")
+      .with_header("content-type", "application/json")
+      .with_header("x-request-id", "bench-req-1")
+      .with_body(r#"{"title":"fix bug","priority":1}"#);
+    assert_eq!(rt.block_on(jb_srv.inject(req_typed_json.clone())).status, 200);
+    bench("inject_typed_parts_with_json", 15_000, || {
+      let resp = rt.block_on(jb_srv.inject(black_box(req_typed_json.clone())));
+      black_box(resp.status);
+    });
+  }
+
   let req_405 = Request::delete("/api/v1/health");
   bench("inject_method_not_allowed", 15_000, || {
     let resp = rt.block_on(srv.inject(black_box(req_405.clone())));
