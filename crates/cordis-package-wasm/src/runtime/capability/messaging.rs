@@ -1,9 +1,9 @@
 use crate::{
   error::WasmHostError,
-  topic_trie::{TopicTrie, intersect_topic_patterns, validate_messaging_topic, validate_messaging_topic_pattern},
+  topic_trie::{DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS, TopicTrie, validate_messaging_topic, validate_messaging_topic_pattern},
 };
 
-/// Compiled NATS-compatible messaging topic allowlist matcher backed by [`TopicTrie`].
+/// Compiled NATS-compatible messaging topic allowlist matcher backed by `TopicTrie`.
 ///
 /// Exact literal topics resolve in O(1) via `FxHashMap`; `*` and trailing `>` wildcard patterns
 /// resolve in O(segment depth) with zero heap allocations during lookup.
@@ -19,7 +19,12 @@ impl MessagingTopicMatcher {
 
   pub fn compile<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Self, WasmHostError> {
     let mut matcher = Self::empty();
+    let mut count = 0usize;
     for raw in patterns {
+      count += 1;
+      if count > DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS {
+        return Err(WasmHostError::InvalidManifest(format!("messaging topic allowlist pattern count exceeds maximum ({DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS})")));
+      }
       validate_messaging_topic_pattern(raw).map_err(WasmHostError::InvalidManifest)?;
       let _ = matcher.trie.get_or_insert_with(raw, || ());
     }
@@ -110,12 +115,8 @@ impl MessagingTopicMatcher {
       }
     });
     if self.trie.wildcard_count() > 0 && ceiling.trie.wildcard_count() > 0 {
-      self.trie.for_each_wildcard_pattern(|pa| {
-        ceiling.trie.for_each_wildcard_pattern(|pb| {
-          if let Some(inter) = intersect_topic_patterns(pa, pb) {
-            let _ = out.trie.get_or_insert_with(&inter, || ());
-          }
-        });
+      self.trie.intersect_wildcards(&ceiling.trie, |inter| {
+        let _ = out.trie.get_or_insert_with(inter, || ());
       });
     }
     out

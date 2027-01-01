@@ -2637,3 +2637,362 @@ async fn wasi_blocking_write_and_flush_enforces_max_payload_bytes_and_hard_cap()
   assert!(err.contains("blocking-write-and-flush") && err.contains("4096"), "expected blocking-write-and-flush trap citing 4096, got: {err}");
   f2.dispose().await.expect("dispose bwf-8192");
 }
+
+#[tokio::test]
+async fn wasi_monotonic_clock_denial_saturation_and_random_policy_enforcement() {
+  let mem_mod = mem_mod_wat(4, 65536, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/poll@0.2.0" (instance $io_poll
+        (export "pollable" (type $pollable (sub resource)))
+        (export "[method]pollable.ready" (func (param "self" (borrow $pollable)) (result bool)))
+        (export "[method]pollable.block" (func (param "self" (borrow $pollable))))
+      ))
+      (alias export $io_poll "pollable" (type $pollable_t))
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono
+        (export "pollable" (type $mp (eq $pollable_t)))
+        (export "subscribe-duration" (func (param "when" u64) (result (own $mp))))
+        (export "subscribe-instant" (func (param "when" u64) (result (own $mp))))
+      ))
+      (import "wasi:random/random@0.2.0" (instance $rnd
+        (export "get-random-u64" (func (result u64)))
+        (export "get-random-bytes" (func (param "len" u64) (result (list u8))))
+      ))
+      (import "wasi:random/insecure@0.2.0" (instance $ins
+        (export "get-insecure-random-u64" (func (result u64)))
+        (export "get-insecure-random-bytes" (func (param "len" u64) (result (list u8))))
+      ))
+      (import "wasi:random/insecure-seed@0.2.0" (instance $seed
+        (export "insecure-seed" (func (result (tuple u64 u64))))
+      ))
+      {mem_mod}
+      (alias export $io_poll "[method]pollable.ready" (func $p_ready))
+      (alias export $io_poll "[method]pollable.block" (func $p_block))
+      (alias export $mono "subscribe-duration" (func $sub_dur))
+      (alias export $mono "subscribe-instant" (func $sub_ins))
+      (alias export $rnd "get-random-u64" (func $rand_u64))
+      (alias export $rnd "get-random-bytes" (func $rand_bytes))
+      (alias export $ins "get-insecure-random-u64" (func $ins_u64))
+      (alias export $ins "get-insecure-random-bytes" (func $ins_bytes))
+      (alias export $seed "insecure-seed" (func $ins_seed))
+      (core func $c_ready (canon lower (func $p_ready)))
+      (core func $c_block (canon lower (func $p_block)))
+      (core func $c_pdrop (canon resource.drop $pollable_t))
+      (core func $c_sub_dur (canon lower (func $sub_dur)))
+      (core func $c_sub_ins (canon lower (func $sub_ins)))
+      (core func $c_rand_u64 (canon lower (func $rand_u64)))
+      (core func $c_rand_bytes (canon lower (func $rand_bytes) (memory $memory) (realloc $realloc)))
+      (core func $c_ins_u64 (canon lower (func $ins_u64)))
+      (core func $c_ins_bytes (canon lower (func $ins_bytes) (memory $memory) (realloc $realloc)))
+      (core func $c_ins_seed (canon lower (func $ins_seed) (memory $memory)))
+      (core module $impl_mod
+        (import "env" "memory" (memory 4))
+        (import "env" "ready" (func $ready (param i32) (result i32)))
+        (import "env" "block" (func $block (param i32)))
+        (import "env" "pdrop" (func $pdrop (param i32)))
+        (import "env" "sub_dur" (func $sub_dur (param i64) (result i32)))
+        (import "env" "sub_ins" (func $sub_ins (param i64) (result i32)))
+        (import "env" "rand_u64" (func $rand_u64 (result i64)))
+        (import "env" "rand_bytes" (func $rand_bytes (param i64 i32)))
+        (import "env" "ins_u64" (func $ins_u64 (result i64)))
+        (import "env" "ins_bytes" (func $ins_bytes (param i64 i32)))
+        (import "env" "ins_seed" (func $ins_seed (param i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+          (local $mode i32) (local $arg i64) (local $p i32) (local $r i32)
+          (local.set $mode (i32.load8_u (local.get $payload_ptr)))
+          (if (i32.ge_u (local.get $payload_len) (i32.const 9)) (then
+            (local.set $arg (i64.load (i32.add (local.get $payload_ptr) (i32.const 1))))
+          ))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 2048))
+          (i32.store (i32.const 264) (i32.const 0))
+          (if (i32.eq (local.get $mode) (i32.const 0)) (then
+            (local.set $p (call $sub_dur (local.get $arg)))
+            (local.set $r (call $ready (local.get $p)))
+            (call $pdrop (local.get $p))
+            (i32.store8 (i32.const 2048) (local.get $r))
+            (i32.store (i32.const 264) (i32.const 1))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 1)) (then
+            (local.set $p (call $sub_ins (local.get $arg)))
+            (local.set $r (call $ready (local.get $p)))
+            (call $pdrop (local.get $p))
+            (i32.store8 (i32.const 2048) (local.get $r))
+            (i32.store (i32.const 264) (i32.const 1))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 2)) (then
+            (local.set $p (call $sub_dur (local.get $arg)))
+            (call $block (local.get $p))
+            (call $pdrop (local.get $p))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 3)) (then
+            (i64.store (i32.const 2048) (call $rand_u64))
+            (i32.store (i32.const 264) (i32.const 8))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 4)) (then
+            (call $rand_bytes (local.get $arg) (i32.const 1024))
+            (i32.store (i32.const 260) (i32.load (i32.const 1024)))
+            (i32.store (i32.const 264) (i32.load (i32.const 1028)))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 5)) (then
+            (i64.store (i32.const 2048) (call $ins_u64))
+            (i32.store (i32.const 264) (i32.const 8))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 6)) (then
+            (call $ins_bytes (local.get $arg) (i32.const 1024))
+            (i32.store (i32.const 260) (i32.load (i32.const 1024)))
+            (i32.store (i32.const 264) (i32.load (i32.const 1028)))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 7)) (then
+            (call $ins_seed (i32.const 2048))
+            (i32.store (i32.const 264) (i32.const 16))
+          ))
+          (if (i32.eq (local.get $mode) (i32.const 8)) (then
+            (local.set $p (call $sub_ins (local.get $arg)))
+            (call $block (local.get $p))
+            (call $pdrop (local.get $p))
+          ))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "ready" (func $c_ready))
+        (export "block" (func $c_block))
+        (export "pdrop" (func $c_pdrop))
+        (export "sub_dur" (func $c_sub_dur))
+        (export "sub_ins" (func $c_sub_ins))
+        (export "rand_u64" (func $c_rand_u64))
+        (export "rand_bytes" (func $c_rand_bytes))
+        (export "ins_u64" (func $c_ins_u64))
+        (export "ins_bytes" (func $c_ins_bytes))
+        (export "ins_seed" (func $c_ins_seed))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse clock/random probe WAT");
+  let enc = |mode: u8, arg: u64| -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(mode);
+    out.extend_from_slice(&arg.to_le_bytes());
+    out
+  };
+  let ctx = Context::new();
+
+  // 1. Denied monotonic clock: 0 is immediately ready; >0 is never ready and never wakes on host wall-clock time.
+  let denied_clock_limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(40)), max_payload_bytes: 128, ..Default::default() };
+  let denied_clock_loader = permissive_loader(denied_clock_limits).with_wasi_policy(WasmWasiPolicy::bounded_logger());
+  let (f1, h1) = common::mount_loaded(&ctx, &denied_clock_loader, "clock-denied", wasm.clone()).await.expect("mount clock-denied");
+  assert_eq!(h1.call_service("p", "r", enc(0, 0)).await.expect("sub_dur(0)"), vec![1]);
+  assert_eq!(h1.call_service("p", "r", enc(1, 0)).await.expect("sub_ins(0)"), vec![1]);
+  assert_eq!(h1.call_service("p", "r", enc(0, 1_000_000)).await.expect("sub_dur(1ms)"), vec![0]);
+  assert_eq!(h1.call_service("p", "r", enc(1, 1)).await.expect("sub_ins(1)"), vec![0]);
+  let block_err = h1.call_service("p", "r", enc(2, 1_000_000)).await.expect_err("denied subscribe-duration(1ms).block() must never wake on host timer").to_string();
+  assert!(block_err.contains("timeout") || block_err.contains("timed out") || block_err.contains("deadline") || block_err.contains("epoch"), "expected call deadline abort, got: {block_err}");
+
+  // Random length bounds & insecure-seed per-instance stability on default allow_random=true.
+  assert_eq!(h1.call_service("p", "r", enc(4, 64)).await.expect("get-random-bytes(64)").len(), 64);
+  assert_eq!(h1.call_service("p", "r", enc(6, 64)).await.expect("get-insecure-random-bytes(64)").len(), 64);
+  let _ = h1.call_service("p", "r", enc(6, 256)).await.expect_err("get-insecure-random-bytes(>max_payload_bytes) must trap");
+  let seed_a = h1.call_service("p", "r", enc(7, 0)).await.expect("insecure-seed 1");
+  let seed_b = h1.call_service("p", "r", enc(7, 0)).await.expect("insecure-seed 2");
+  assert_eq!(seed_a.len(), 16);
+  assert_eq!(seed_a, seed_b, "insecure-seed must be stable across repeated calls in one instance");
+  f1.dispose().await.expect("dispose clock-denied");
+
+  // 2. Enabled monotonic clock: subscribe-duration(u64::MAX) saturates; subscribe-instant(0) unblocks immediately.
+  let clock_on_limits = WasmResourceLimits { wasi_allow_monotonic_clock: true, max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
+  let clock_on_loader = permissive_loader(clock_on_limits).with_wasi_policy(WasmWasiPolicy::bounded_logger().with_monotonic_clock(true));
+  let (f2, h2) = common::mount_loaded(&ctx, &clock_on_loader, "clock-enabled", wasm.clone()).await.expect("mount clock-enabled");
+  assert_eq!(h2.call_service("p", "r", enc(0, u64::MAX)).await.expect("sub_dur(u64::MAX) saturates"), vec![0]);
+  h2.call_service("p", "r", enc(8, 0)).await.expect("sub_ins(0).block() past instant returns immediately");
+  f2.dispose().await.expect("dispose clock-enabled");
+
+  // 3. Deterministic random seed produces identical outputs across independent instances.
+  let det_loader = permissive_loader(WasmResourceLimits::default()).with_wasi_policy(WasmWasiPolicy::bounded_logger().with_deterministic_random_seed(0xC0_0D15));
+  let (fd1, hd1) = common::mount_loaded(&ctx, &det_loader, "det-rand-1", wasm.clone()).await.expect("mount det 1");
+  let (fd2, hd2) = common::mount_loaded(&ctx, &det_loader, "det-rand-2", wasm.clone()).await.expect("mount det 2");
+  for req in [enc(3, 0), enc(4, 32), enc(5, 0), enc(7, 0)] {
+    let a = hd1.call_service("p", "r", req.clone()).await.expect("det call 1");
+    let b = hd2.call_service("p", "r", req).await.expect("det call 2");
+    assert_eq!(a, b, "deterministic random outputs must match across instances");
+  }
+  fd1.dispose().await.expect("dispose det 1");
+  fd2.dispose().await.expect("dispose det 2");
+
+  // 4. Denied random via policy AND via WasmResourceLimits.wasi_allow_random ceiling clamping.
+  let deny_rnd_limits = WasmResourceLimits { wasi_allow_random: false, ..Default::default() };
+  let deny_rnd_loader = permissive_loader(deny_rnd_limits).with_wasi_policy(WasmWasiPolicy::bounded_logger().with_random(true));
+  let (f3, h3) = common::mount_loaded(&ctx, &deny_rnd_loader, "rand-denied", wasm).await.expect("mount rand-denied");
+  for mode in [3u8, 4, 5, 6, 7] {
+    let err = h3.call_service("p", "r", enc(mode, 16)).await.expect_err("denied random call must fail").to_string();
+    assert!(err.contains("random") && err.contains("denied"), "expected random denial error for mode={mode}, got: {err}");
+  }
+  f3.dispose().await.expect("dispose rand-denied");
+}
+
+#[tokio::test]
+async fn wasm_component_max_tables_and_max_memories_pooling_and_ondemand() {
+  let multi_table_wat = format!(
+    r#"(component
+      (core module $impl_mod
+        (memory (export "memory") 1)
+        (table 1 funcref)
+        (table 1 funcref)
+        (table 1 funcref)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32) (param $new_size i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get $new_size)))
+          (local.get $p)
+        )
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param i32 i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod))
+      (alias core export $impl_inst "memory" (core memory $memory))
+      (alias core export $impl_inst "cabi_realloc" (core func $realloc))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let multi_mem_wat = format!(
+    r#"(component
+      (core module $impl_mod
+        (memory (export "memory") 1)
+        (memory 1)
+        (memory 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "cabi_realloc") (param i32 i32 i32) (param $new_size i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get $new_size)))
+          (local.get $p)
+        )
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param i32 i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod))
+      (alias core export $impl_inst "memory" (core memory $memory))
+      (alias core export $impl_inst "cabi_realloc" (core func $realloc))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let multi_table_wasm = wat::parse_str(&multi_table_wat).expect("parse multi-table WAT");
+  let multi_mem_wasm = wat::parse_str(&multi_mem_wat).expect("parse multi-memory WAT");
+  let ctx = Context::new();
+
+  for pooling in [false, true] {
+    // Multi-table: fails with max_tables = 2, succeeds with max_tables = 4.
+    let tight_t = WasmResourceLimits { max_tables: 2, enable_pooling_allocator: pooling, ..Default::default() };
+    let wide_t = WasmResourceLimits { max_tables: 4, enable_pooling_allocator: pooling, ..Default::default() };
+    let l_tight_t = permissive_loader(tight_t);
+    let l_wide_t = permissive_loader(wide_t);
+    assert!(common::mount_loaded(&ctx, &l_tight_t, &format!("tbl-tight-{pooling}"), multi_table_wasm.clone()).await.is_err(), "pooling={pooling}: 3 tables must fail when max_tables=2");
+    let (ft, ht) = common::mount_loaded(&ctx, &l_wide_t, &format!("tbl-wide-{pooling}"), multi_table_wasm.clone()).await.expect("3 tables must succeed when max_tables=4");
+    ht.call_service("svc", "ping", vec![]).await.expect("call multi-table component");
+    ft.dispose().await.expect("dispose multi-table");
+
+    // Multi-memory: fails with max_memories = 2, succeeds with max_memories = 4.
+    let tight_m = WasmResourceLimits { max_memories: 2, enable_pooling_allocator: pooling, ..Default::default() };
+    let wide_m = WasmResourceLimits { max_memories: 4, enable_pooling_allocator: pooling, ..Default::default() };
+    let l_tight_m = permissive_loader(tight_m);
+    let l_wide_m = permissive_loader(wide_m);
+    assert!(common::mount_loaded(&ctx, &l_tight_m, &format!("mem-tight-{pooling}"), multi_mem_wasm.clone()).await.is_err(), "pooling={pooling}: 3 memories must fail when max_memories=2");
+    let (fm, hm) = common::mount_loaded(&ctx, &l_wide_m, &format!("mem-wide-{pooling}"), multi_mem_wasm.clone()).await.expect("3 memories must succeed when max_memories=4");
+    hm.call_service("svc", "ping", vec![]).await.expect("call multi-memory component");
+    fm.dispose().await.expect("dispose multi-memory");
+  }
+}
+
+#[tokio::test]
+async fn wasm_nested_composed_component_canonical_calls_fuel_and_trap_isolation() {
+  let mem_mod = mem_mod_wat(2, 4096, "");
+  let wat = format!(
+    r#"(component
+      (component $inner
+        (core module $inner_mod
+          (func (export "transform") (param $x i32) (result i32)
+            (local $i i32) (local $acc i32)
+            (if (i32.eq (local.get $x) (i32.const -1)) (then (unreachable)))
+            (loop $l
+              (if (i32.lt_u (local.get $i) (local.get $x)) (then
+                (local.set $acc (i32.add (local.get $acc) (i32.const 3)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $l)
+              ))
+            )
+            (i32.add (local.get $acc) (i32.const 7))
+          )
+        )
+        (core instance $inner_inst (instantiate $inner_mod))
+        (func (export "transform") (param "x" u32) (result u32) (canon lift (core func $inner_inst "transform")))
+      )
+      (instance $inner_comp (instantiate $inner))
+      (alias export $inner_comp "transform" (func $xform))
+      (core func $c_xform (canon lower (func $xform)))
+      {mem_mod}
+      (core module $impl_mod
+        (import "env" "memory" (memory 2))
+        (import "env" "xform" (func $xform (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
+          (local $x i32) (local $res i32)
+          (local.set $x (i32.load (local.get $payload_ptr)))
+          (local.set $res (call $xform (local.get $x)))
+          (i32.store (i32.const 1024) (local.get $res))
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 1024))
+          (i32.store (i32.const 264) (i32.const 4))
+          (i32.const 256)
+        )
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "xform" (func $c_xform))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse nested composed component WAT");
+  let ctx = Context::new();
+
+  // 1. Canonical lift/lower across sub-components returns exact result, and tight fuel traps inside $inner.
+  let limits = WasmResourceLimits { initial_fuel: Some(2_000), ..Default::default() };
+  let loader = permissive_loader(limits);
+  let (fiber, handle) = common::mount_loaded(&ctx, &loader, "nested-composed", wasm).await.expect("mount nested component");
+
+  let ok_bytes = handle.call_service("svc", "xform", 10u32.to_le_bytes().to_vec()).await.expect("small canonical call succeeds");
+  assert_eq!(u32::from_le_bytes(ok_bytes.try_into().expect("4 bytes")), 37);
+
+  let fuel_err = handle.call_service("svc", "xform", 10_000u32.to_le_bytes().to_vec()).await.expect_err("large loop in sub-component must exhaust shared fuel").to_string();
+  assert!(fuel_err.contains("fuel"), "expected fuel exhaustion across sub-component, got: {fuel_err}");
+
+  // 2. Trap inside $inner is isolated and subsequent calls succeed cleanly.
+  let trap_err = handle.call_service("svc", "xform", u32::MAX.to_le_bytes().to_vec()).await.expect_err("inner unreachable must trap").to_string();
+  assert!(trap_err.contains("unreachable") || trap_err.contains("trap"), "expected inner trap, got: {trap_err}");
+
+  let recovered = handle.call_service("svc", "xform", 5u32.to_le_bytes().to_vec()).await.expect("subsequent call must succeed after inner trap");
+  assert_eq!(u32::from_le_bytes(recovered.try_into().expect("4 bytes")), 22);
+  fiber.dispose().await.expect("dispose nested component");
+}

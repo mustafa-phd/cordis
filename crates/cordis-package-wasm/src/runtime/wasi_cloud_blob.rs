@@ -16,6 +16,7 @@ use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, InputStream, OutputStre
 
 const HOST_HEAP_BUDGET_ERR: &str = "WASI blobstore host heap budget exceeded";
 const NO_STORE_ERR: &str = "blob store is not attached";
+const MAX_READ_AHEAD_BYTES: usize = 256 * 1024;
 
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
@@ -141,12 +142,12 @@ pub struct WasiBlobOutgoingValue {
   _reservation: HostHeapReservation,
 }
 
-type ReadTaskResult = (Box<dyn BlobReadStream>, Result<Option<Vec<u8>>, String>);
+type ReadTaskResult = (Box<dyn BlobReadStream>, Result<Option<Bytes>, String>);
 
 enum BlobReadState {
   Inline(Box<dyn BlobReadStream>),
   Idle(Box<dyn BlobReadStream>),
-  Reading(tokio::task::JoinHandle<ReadTaskResult>),
+  Reading(tokio::task::JoinHandle<ReadTaskResult>, usize),
   Done,
 }
 
@@ -154,6 +155,7 @@ struct BlobInputStream {
   store: BlobStore,
   state: BlobReadState,
   pending: Bytes,
+  read_ahead_reservation: HostHeapReservation,
   cap: ByteCapTracker,
   max_chunk_bytes: usize,
   eof: bool,
@@ -175,8 +177,12 @@ impl BlobInputStream {
     self.eof = true;
     self.error = err;
     self.state = BlobReadState::Done;
+    if self.pending.is_empty() {
+      self.read_ahead_reservation.release_all();
+    }
   }
   fn fail_now(&mut self, err: String) -> StreamError {
+    self.pending.clear();
     self.finish_with(None);
     StreamError::LastOperationFailed(wasmtime::Error::msg(err))
   }
@@ -196,19 +202,21 @@ impl InputStream for BlobInputStream {
     }
     if !self.pending.is_empty() {
       let take = size.min(self.pending.len());
-      return Ok(self.pending.split_to(take));
+      let out = self.pending.split_to(take);
+      self.read_ahead_reservation.shrink(take);
+      return Ok(out);
     }
     match &mut self.state {
       BlobReadState::Inline(reader) => {
         let want = size.min(self.max_chunk_bytes);
-        match reader.read_chunk(want) {
+        match reader.read_chunk_bytes(want) {
           Ok(Some(chunk)) if chunk.len() > want => {
             let msg = format!("blob read stream returned {} bytes, exceeding requested limit ({want} bytes)", chunk.len());
             Err(self.fail_now(msg))
           }
           Ok(Some(chunk)) => {
             let _ = self.cap.try_advance(chunk.len());
-            Ok(Bytes::from(chunk))
+            Ok(chunk)
           }
           Ok(None) => {
             self.finish_with(None);
@@ -217,7 +225,7 @@ impl InputStream for BlobInputStream {
           Err(err) => Err(self.fail_now(err)),
         }
       }
-      BlobReadState::Idle(_) | BlobReadState::Reading(_) => Ok(Bytes::new()),
+      BlobReadState::Idle(_) | BlobReadState::Reading(_, _) => Ok(Bytes::new()),
       BlobReadState::Done => {
         self.eof = true;
         Err(StreamError::Closed)
@@ -233,7 +241,7 @@ impl Pollable for BlobInputStream {
     Self: 'async_trait,
   {
     if self.eof || self.error.is_some() || !self.pending.is_empty() || matches!(self.state, BlobReadState::Inline(_) | BlobReadState::Done) {
-      return Box::pin(async {});
+      return Box::pin(std::future::ready(()));
     }
     Box::pin(async move {
       if !self.pending.is_empty() || self.eof || self.error.is_some() {
@@ -247,23 +255,39 @@ impl Pollable for BlobInputStream {
         let BlobReadState::Idle(mut reader) = std::mem::replace(&mut self.state, BlobReadState::Done) else {
           return;
         };
-        let max_chunk = self.max_chunk_bytes;
-        self.state = BlobReadState::Reading(tokio::task::spawn_blocking(move || {
-          let _permit = permit;
-          let res = reader.read_chunk(max_chunk);
-          (reader, res)
-        }));
+        let remaining = usize::try_from(reader.size()).unwrap_or(usize::MAX);
+        let want_window = self.max_chunk_bytes.saturating_mul(4).min(MAX_READ_AHEAD_BYTES);
+        let target = if remaining == 0 { self.max_chunk_bytes } else { want_window.min(remaining) };
+        let fallback = if remaining == 0 { self.max_chunk_bytes } else { self.max_chunk_bytes.min(remaining) };
+        let want = if self.read_ahead_reservation.try_resize(target) {
+          target
+        } else if self.read_ahead_reservation.try_resize(fallback) {
+          fallback
+        } else {
+          self.store.spawn_blocking_drop(reader);
+          self.finish_with(Some(HOST_HEAP_BUDGET_ERR.to_owned()));
+          return;
+        };
+        self.state = BlobReadState::Reading(
+          tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let res = reader.read_chunk_bytes(want);
+            (reader, res)
+          }),
+          want,
+        );
       }
-      if let BlobReadState::Reading(ref mut handle) = self.state {
+      if let BlobReadState::Reading(ref mut handle, want) = self.state {
         match handle.await {
-          Ok((reader, Ok(Some(chunk)))) if chunk.len() > self.max_chunk_bytes => {
-            let msg = format!("blob read stream returned {} bytes, exceeding requested limit ({} bytes)", chunk.len(), self.max_chunk_bytes);
+          Ok((reader, Ok(Some(chunk)))) if chunk.len() > want => {
+            let msg = format!("blob read stream returned {} bytes, exceeding requested limit ({want} bytes)", chunk.len());
             self.finish_with(Some(msg));
             self.store.spawn_blocking_drop(reader);
           }
           Ok((reader, Ok(Some(chunk)))) => {
             let _ = self.cap.try_advance(chunk.len());
-            self.pending = Bytes::from(chunk);
+            let _ = self.read_ahead_reservation.try_resize(chunk.len());
+            self.pending = chunk;
             self.state = BlobReadState::Idle(reader);
           }
           Ok((_, Ok(None))) => self.finish_with(None),
@@ -316,6 +340,31 @@ async fn wait_not_in_flight(state: &Arc<Mutex<OutgoingBlobState>>) {
   }
 }
 
+type BlockingWriteOutcome = Result<(Box<dyn BlobWriteStream>, Result<(), String>), String>;
+
+fn complete_blocking_write(state_arc: &Arc<Mutex<OutgoingBlobState>>, store_bg: &BlobStore, write_done: &tokio::sync::Notify, res: BlockingWriteOutcome) {
+  let mut g = lock(state_arc);
+  match res {
+    Ok((writer, Ok(()))) => {
+      if g.finished || g.error.is_some() {
+        g.sink = OutgoingSink::Done;
+        store_bg.spawn_blocking_drop(writer);
+      } else if let OutgoingSink::StreamingInFlight { store, reservation, cap } = std::mem::replace(&mut g.sink, OutgoingSink::Done) {
+        g.sink = OutgoingSink::StreamingIdle { writer, store, reservation, cap };
+      } else {
+        store_bg.spawn_blocking_drop(writer);
+      }
+    }
+    Ok((writer, Err(err))) => {
+      g.abort_with(err);
+      store_bg.spawn_blocking_drop(writer);
+    }
+    Err(err) => g.abort_with(err),
+  }
+  drop(g);
+  write_done.notify_waiters();
+}
+
 impl OutputStream for BlobOutputStream {
   fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
     let mut g = lock(&self.state);
@@ -360,41 +409,37 @@ impl OutputStream for BlobOutputStream {
         let (sem, store_bg, state_arc, write_done) = (store.blocking_sem(), store.clone(), Arc::clone(&self.state), Arc::clone(&g.write_done));
         g.sink = OutgoingSink::StreamingInFlight { store, reservation, cap };
         drop(g);
-        tokio::spawn(async move {
-          let res = match sem.acquire_owned().await {
-            Ok(permit) => tokio::task::spawn_blocking(move || {
+        match sem.clone().try_acquire_owned() {
+          Ok(permit) => {
+            tokio::task::spawn_blocking(move || {
               let (_permit, _chunk_res) = (permit, chunk_res);
               let r = writer.write_chunk(&bytes);
-              (writer, r)
-            })
-            .await
-            .map_err(|e| format!("blobstore write task failed: {e}")),
-            Err(_) => {
-              store_bg.spawn_blocking_drop(writer);
-              Err("blobstore blocking executor closed".to_owned())
-            }
-          };
-          let mut g = lock(&state_arc);
-          match res {
-            Ok((writer, Ok(()))) => {
-              if g.finished || g.error.is_some() {
-                g.sink = OutgoingSink::Done;
-                store_bg.spawn_blocking_drop(writer);
-              } else if let OutgoingSink::StreamingInFlight { store, reservation, cap } = std::mem::replace(&mut g.sink, OutgoingSink::Done) {
-                g.sink = OutgoingSink::StreamingIdle { writer, store, reservation, cap };
-              } else {
-                store_bg.spawn_blocking_drop(writer);
-              }
-            }
-            Ok((writer, Err(err))) => {
-              g.abort_with(err);
-              store_bg.spawn_blocking_drop(writer);
-            }
-            Err(err) => g.abort_with(err),
+              complete_blocking_write(&state_arc, &store_bg, &write_done, Ok((writer, r)));
+            });
           }
-          drop(g);
-          write_done.notify_waiters();
-        });
+          Err(tokio::sync::TryAcquireError::NoPermits) => {
+            tokio::spawn(async move {
+              let res = match sem.acquire_owned().await {
+                Ok(permit) => tokio::task::spawn_blocking(move || {
+                  let (_permit, _chunk_res) = (permit, chunk_res);
+                  let r = writer.write_chunk(&bytes);
+                  (writer, r)
+                })
+                .await
+                .map_err(|e| format!("blobstore write task failed: {e}")),
+                Err(_) => {
+                  store_bg.spawn_blocking_drop(writer);
+                  Err("blobstore blocking executor closed".to_owned())
+                }
+              };
+              complete_blocking_write(&state_arc, &store_bg, &write_done, res);
+            });
+          }
+          Err(tokio::sync::TryAcquireError::Closed) => {
+            store_bg.spawn_blocking_drop(writer);
+            complete_blocking_write(&state_arc, &store_bg, &write_done, Err("blobstore blocking executor closed".to_owned()));
+          }
+        }
         Ok(())
       }
       OutgoingSink::StreamingInFlight { store, reservation, cap } => {
@@ -424,6 +469,9 @@ impl Pollable for BlobOutputStream {
     'life0: 'async_trait,
     Self: 'async_trait,
   {
+    if !matches!(lock(&self.state).sink, OutgoingSink::StreamingInFlight { .. }) {
+      return Box::pin(std::future::ready(()));
+    }
     let state = Arc::clone(&self.state);
     Box::pin(async move {
       wait_not_in_flight(&state).await;
@@ -640,10 +688,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       let max_chunk_bytes = d.caller_context.max_payload_bytes().clamp(1, BLOB_STREAM_CHUNK_BYTES);
       let state = if blob_store.is_blocking() { BlobReadState::Idle(reader) } else { BlobReadState::Inline(reader) };
       let cloud_guard = d.wasi_cloud_resources.acquire_guard();
+      let read_ahead_reservation = d.host_heap_budget.empty_reservation();
       let stream: DynInputStream = Box::new(BlobInputStream {
         store: blob_store,
         state,
         pending: Bytes::new(),
+        read_ahead_reservation,
         cap: ByteCapTracker::new(None),
         max_chunk_bytes,
         eof: false,

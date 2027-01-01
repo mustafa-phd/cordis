@@ -226,6 +226,9 @@ impl WasmPluginManifest {
         return Err(inv(msg));
       }
     }
+    if self.allowed_messaging_topics.len() > crate::topic_trie::DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS {
+      return Err(inv(format!("manifest allowed_messaging_topics count {} exceeds maximum ({})", self.allowed_messaging_topics.len(), crate::topic_trie::DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS)));
+    }
     for topic in &self.allowed_messaging_topics {
       crate::topic_trie::validate_messaging_topic_pattern(topic).map_err(|e| inv(format!("manifest allowed_messaging_topics: {e}")))?;
     }

@@ -1,6 +1,10 @@
 use super::capability::MAX_HOST_IDENT_BYTES;
 use super::store::{TransientKind, WasmStoreState, reconcile_wasi_fuel};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+  future::Future,
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+  pin::Pin,
+};
 use wasmtime::{
   StoreContextMut,
   component::{ComponentType, HasData, Lift, Linker, Resource, ResourceType, WasmList, WasmStr},
@@ -10,8 +14,9 @@ use wasmtime_wasi::{
   clocks::WasiClocksView,
   filesystem::WasiFilesystemView,
   p2::{
-    FsResult, SocketError, SocketResult, StreamResult,
+    FsResult, Pollable, SocketError, SocketResult, StreamResult,
     bindings::{cli, clocks, filesystem, io, random, sockets},
+    subscribe as wasi_subscribe,
   },
   random::WasiRandomView,
   sockets::WasiSocketsView,
@@ -27,6 +32,25 @@ struct MeteredWasiData;
 impl HasData for MeteredWasiData {
   type Data<'a> = MeteredWasi<'a>;
 }
+struct ConfinedClockPollable {
+  ready: bool,
+}
+
+impl Pollable for ConfinedClockPollable {
+  fn ready<'life0, 'async_trait>(&'life0 mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+  where
+    'life0: 'async_trait,
+    Self: 'async_trait,
+  {
+    if self.ready { Box::pin(std::future::ready(())) } else { Box::pin(std::future::pending()) }
+  }
+}
+
+fn push_confined_clock_pollable(state: &mut WasmStoreState, ready: bool) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+  let inner = state.wasi_table.push(ConfinedClockPollable { ready })?;
+  wasi_subscribe(&mut state.wasi_table, inner)
+}
+
 impl MeteredWasi<'_> {
   #[inline]
   fn charge(&self, import_name: &str) -> wasmtime::Result<()> {
@@ -35,6 +59,13 @@ impl MeteredWasi<'_> {
   #[inline]
   fn charge_socket(&self, import_name: &str) -> SocketResult<()> {
     self.0.charge_wasi_host_call(import_name).map_err(SocketError::trap)
+  }
+  #[inline]
+  fn check_random_allowed(&self, import_name: &str) -> wasmtime::Result<()> {
+    if !self.0.allow_random {
+      return Err(wasmtime::Error::msg(format!("{import_name} denied by WASI random policy")));
+    }
+    Ok(())
   }
   #[inline]
   fn check_random_len(&self, len: u64, import_name: &str) -> wasmtime::Result<()> {
@@ -145,7 +176,10 @@ macro_rules! meter_methods {
     fn $fn(&mut self, $($a: $t),*) -> $ret { $($tr)::+::$fn(wasi_view!(self.0, $view), $($a),*) }
   };
   (@one $($tr:ident)::+, $view:ident, (sync_random $label:literal fn $fn:ident($a:ident : $t:ty) -> $ret:ty)) => {
-    fn $fn(&mut self, $a: $t) -> $ret { self.charge($label)?; self.check_random_len($a, $label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $a) }
+    fn $fn(&mut self, $a: $t) -> $ret { self.charge($label)?; self.check_random_allowed($label)?; self.check_random_len($a, $label)?; $($tr)::+::$fn(wasi_view!(self.0, $view), $a) }
+  };
+  (@one $($tr:ident)::+, $view:ident, (sync_random0 $label:literal fn $fn:ident() -> $ret:ty)) => {
+    fn $fn(&mut self) -> $ret { self.charge($label)?; self.check_random_allowed($label)?; $($tr)::+::$fn(wasi_view!(self.0, $view)) }
   };
   (@one $($tr:ident)::+, $view:ident, (pollable $label:literal fn $fn:ident($($a:ident : $t:ty),*))) => {
     fn $fn(&mut self, $($a: $t),*) -> wasmtime::Result<Resource<io::poll::Pollable>> { self.track_pollable($label, |s| $($tr)::+::$fn(wasi_view!(s, $view), $($a),*)) }
@@ -237,22 +271,36 @@ meter_methods!(clocks::wall_clock::Host, clocks;
   (sync charge "wasi:clocks/wall-clock.now" fn now() -> wasmtime::Result<clocks::wall_clock::Datetime>)
   (sync charge "wasi:clocks/wall-clock.resolution" fn resolution() -> wasmtime::Result<clocks::wall_clock::Datetime>)
 );
-meter_methods!(clocks::monotonic_clock::Host, clocks;
-  (sync charge "wasi:clocks/monotonic-clock.now" fn now() -> wasmtime::Result<clocks::monotonic_clock::Instant>)
-  (sync charge "wasi:clocks/monotonic-clock.resolution" fn resolution() -> wasmtime::Result<clocks::monotonic_clock::Instant>)
-  (pollable "wasi:clocks/monotonic-clock.subscribe-instant" fn subscribe_instant(when: clocks::monotonic_clock::Instant))
-  (pollable "wasi:clocks/monotonic-clock.subscribe-duration" fn subscribe_duration(when: clocks::monotonic_clock::Duration))
-);
+impl clocks::monotonic_clock::Host for MeteredWasi<'_> {
+  fn now(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Instant> {
+    self.charge("wasi:clocks/monotonic-clock.now")?;
+    clocks::monotonic_clock::Host::now(&mut self.0.clocks())
+  }
+  fn resolution(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Instant> {
+    self.charge("wasi:clocks/monotonic-clock.resolution")?;
+    clocks::monotonic_clock::Host::resolution(&mut self.0.clocks())
+  }
+  fn subscribe_instant(&mut self, when: clocks::monotonic_clock::Instant) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.track_pollable("wasi:clocks/monotonic-clock.subscribe-instant", |s| {
+      if !s.allow_monotonic_clock { push_confined_clock_pollable(s, when == 0) } else { clocks::monotonic_clock::Host::subscribe_instant(&mut s.clocks(), when) }
+    })
+  }
+  fn subscribe_duration(&mut self, when: clocks::monotonic_clock::Duration) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.track_pollable("wasi:clocks/monotonic-clock.subscribe-duration", |s| {
+      if !s.allow_monotonic_clock { push_confined_clock_pollable(s, when == 0) } else { clocks::monotonic_clock::Host::subscribe_duration(&mut s.clocks(), when) }
+    })
+  }
+}
 meter_methods!(random::random::Host, random;
   (sync_random "wasi:random/random.get-random-bytes" fn get_random_bytes(len: u64) -> wasmtime::Result<Vec<u8>>)
-  (sync charge "wasi:random/random.get-random-u64" fn get_random_u64() -> wasmtime::Result<u64>)
+  (sync_random0 "wasi:random/random.get-random-u64" fn get_random_u64() -> wasmtime::Result<u64>)
 );
 meter_methods!(random::insecure::Host, random;
   (sync_random "wasi:random/insecure.get-insecure-random-bytes" fn get_insecure_random_bytes(len: u64) -> wasmtime::Result<Vec<u8>>)
-  (sync charge "wasi:random/insecure.get-insecure-random-u64" fn get_insecure_random_u64() -> wasmtime::Result<u64>)
+  (sync_random0 "wasi:random/insecure.get-insecure-random-u64" fn get_insecure_random_u64() -> wasmtime::Result<u64>)
 );
 meter_methods!(random::insecure_seed::Host, random;
-  (sync charge "wasi:random/insecure-seed.insecure-seed" fn insecure_seed() -> wasmtime::Result<(u64, u64)>)
+  (sync_random0 "wasi:random/insecure-seed.insecure-seed" fn insecure_seed() -> wasmtime::Result<(u64, u64)>)
 );
 meter_methods!(cli::stdin::Host, cli; (sync charge "wasi:cli/stdin.get-stdin" fn get_stdin() -> wasmtime::Result<Resource<io::streams::InputStream>>));
 meter_methods!(cli::stdout::Host, cli; (sync charge "wasi:cli/stdout.get-stdout" fn get_stdout() -> wasmtime::Result<Resource<io::streams::OutputStream>>));

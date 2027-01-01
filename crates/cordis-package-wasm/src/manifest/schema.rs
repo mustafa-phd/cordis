@@ -40,10 +40,10 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
           "args allowed_socket_addrs allowed_bind_addrs allowed_dns_hosts",
           &sa,
         ),
-        "allow_stdin allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
+        "allow_stdin allow_stdout allow_stderr allow_wall_clock allow_monotonic_clock allow_random allow_tcp allow_udp allow_ip_name_lookup block_private_ips allow_loopback",
         &SchemaType::boolean,
       ),
-      "max_stdio_line_bytes max_stdio_buffer_bytes",
+      "max_stdio_line_bytes max_stdio_buffer_bytes deterministic_random_seed",
       &u,
     )
     .build();

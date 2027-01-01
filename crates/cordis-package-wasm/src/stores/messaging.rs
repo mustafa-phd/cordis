@@ -2,11 +2,18 @@ use crate::{
   runtime::WasmPluginHandle,
   topic_trie::{DEFAULT_MAX_MESSAGING_TOPIC_BYTES, TopicTrie, validate_messaging_topic, validate_messaging_topic_pattern, validate_queue_group},
 };
-use cordis_core::lock::{lock, read, write};
-use cordis_integrity::fxhash::{FxHashMap, FxHashSet};
-use futures_util::future::{BoxFuture, try_join_all};
+use cordis_core::{
+  LruCache,
+  lock::{lock, read, write},
+};
+use cordis_integrity::fxhash::{FxHashMap, FxHashSet, FxHasher};
+use futures_util::{
+  future::{BoxFuture, try_join_all},
+  stream::{FuturesUnordered, StreamExt},
+};
 use std::{
   fmt,
+  hash::Hasher,
   sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +27,8 @@ pub const DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES: u32 = 64;
 pub const DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS: u32 = 5_000;
 pub const DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS: u32 = 30_000;
 const MAX_WILDCARD_ROUTE_CACHE_ENTRIES: usize = 1_024;
+const WILDCARD_CACHE_SHARDS: usize = 16;
+const WILDCARD_CACHE_SHARD_CAP: usize = MAX_WILDCARD_ROUTE_CACHE_ENTRIES / WILDCARD_CACHE_SHARDS;
 
 /// Errors returned by [`MessagingBackend`] and `wasi:messaging@0.2.0-draft` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,18 +247,55 @@ fn release_group_cursor(cursors: &mut FxHashMap<String, (Arc<AtomicUsize>, usize
   }
 }
 
-struct CachedRoute<T> {
-  ungrouped: Vec<T>,
-  groups: Vec<(Arc<AtomicUsize>, Vec<T>)>,
+type CachedGroupRoutes<T> = Box<[(Arc<AtomicUsize>, Box<[T]>)]>;
+
+struct CachedPubSubRoute {
+  channels: Box<[mpsc::Sender<BrokerMessage>]>,
+  handlers: Box<[AsyncPubSubHandler]>,
+  groups: CachedGroupRoutes<PubSubSubscriber>,
 }
 
-type WildcardCache<T> = Arc<RwLock<FxHashMap<String, Arc<CachedRoute<T>>>>>;
+struct CachedRequestRoute {
+  ungrouped: Box<[AsyncRequestHandler]>,
+  groups: CachedGroupRoutes<AsyncRequestHandler>,
+}
+
+struct ShardedWildcardCache<T> {
+  shards: [Mutex<LruCache<Box<str>, Arc<T>>>; WILDCARD_CACHE_SHARDS],
+}
+
+impl<T> ShardedWildcardCache<T> {
+  fn new() -> Self {
+    Self { shards: std::array::from_fn(|_| Mutex::new(LruCache::with_capacity(WILDCARD_CACHE_SHARD_CAP))) }
+  }
+
+  #[inline]
+  fn shard(&self, topic: &str) -> &Mutex<LruCache<Box<str>, Arc<T>>> {
+    let mut h = FxHasher::new();
+    h.write(topic.as_bytes());
+    &self.shards[(h.finish_avalanching() as usize) & (WILDCARD_CACHE_SHARDS - 1)]
+  }
+
+  fn get_or_build(&self, topic: &str, build: impl FnOnce() -> T) -> Arc<T> {
+    let shard = self.shard(topic);
+    if let Some(hit) = lock(shard).get(topic) {
+      return Arc::clone(hit);
+    }
+    let route = Arc::new(build());
+    let mut guard = lock(shard);
+    if let Some(existing) = guard.get(topic) {
+      return Arc::clone(existing);
+    }
+    guard.insert(Box::from(topic), Arc::clone(&route));
+    route
+  }
+}
 
 struct RoutingSnapshot {
   pubsub: Arc<TopicTrie<TopicBucket<PubSubSubscriber>>>,
   request_handlers: Arc<TopicTrie<TopicBucket<AsyncRequestHandler>>>,
-  pubsub_wildcard_cache: WildcardCache<PubSubSubscriber>,
-  request_wildcard_cache: WildcardCache<AsyncRequestHandler>,
+  pubsub_wildcard_cache: Arc<ShardedWildcardCache<CachedPubSubRoute>>,
+  request_wildcard_cache: Arc<ShardedWildcardCache<CachedRequestRoute>>,
 }
 
 impl RoutingSnapshot {
@@ -257,8 +303,8 @@ impl RoutingSnapshot {
     Self {
       pubsub: Arc::new(TopicTrie::default()),
       request_handlers: Arc::new(TopicTrie::default()),
-      pubsub_wildcard_cache: Arc::new(RwLock::new(FxHashMap::default())),
-      request_wildcard_cache: Arc::new(RwLock::new(FxHashMap::default())),
+      pubsub_wildcard_cache: Arc::new(ShardedWildcardCache::new()),
+      request_wildcard_cache: Arc::new(ShardedWildcardCache::new()),
     }
   }
 }
@@ -286,12 +332,9 @@ impl RoutingRegistry {
     let mut slot = write(snapshot);
     let prev = &**slot;
     let (pubsub, pubsub_wildcard_cache) =
-      if update_pubsub { (Arc::new(self.pubsub.clone()), Arc::new(RwLock::new(FxHashMap::default()))) } else { (Arc::clone(&prev.pubsub), Arc::clone(&prev.pubsub_wildcard_cache)) };
-    let (request_handlers, request_wildcard_cache) = if update_request {
-      (Arc::new(self.request_handlers.clone()), Arc::new(RwLock::new(FxHashMap::default())))
-    } else {
-      (Arc::clone(&prev.request_handlers), Arc::clone(&prev.request_wildcard_cache))
-    };
+      if update_pubsub { (Arc::new(self.pubsub.clone()), Arc::new(ShardedWildcardCache::new())) } else { (Arc::clone(&prev.pubsub), Arc::clone(&prev.pubsub_wildcard_cache)) };
+    let (request_handlers, request_wildcard_cache) =
+      if update_request { (Arc::new(self.request_handlers.clone()), Arc::new(ShardedWildcardCache::new())) } else { (Arc::clone(&prev.request_handlers), Arc::clone(&prev.request_wildcard_cache)) };
     *slot = Arc::new(RoutingSnapshot { pubsub, request_handlers, pubsub_wildcard_cache, request_wildcard_cache });
   }
 
@@ -538,30 +581,7 @@ impl MemoryMessagingBackend {
   }
 }
 
-fn push_pubsub(sub: &PubSubSubscriber, channels: &mut Vec<mpsc::Sender<BrokerMessage>>, handlers: &mut Vec<AsyncPubSubHandler>) {
-  match sub {
-    PubSubSubscriber::Channel(tx) => channels.push(tx.clone()),
-    PubSubSubscriber::Handler(h) => handlers.push(Arc::clone(h)),
-  }
-}
-
-fn resolve_cached_wildcard_route<T: Clone>(trie: &TopicTrie<TopicBucket<T>>, cache: &RwLock<FxHashMap<String, Arc<CachedRoute<T>>>>, topic: &str) -> Arc<CachedRoute<T>> {
-  if let Some(hit) = read(cache).get(topic) {
-    return Arc::clone(hit);
-  }
-  let mut ungrouped = Vec::new();
-  let mut group_candidates: FxHashMap<&str, GroupSlot<T>> = FxHashMap::default();
-  trie.for_each_match(topic, |bucket| {
-    for (_, item) in &bucket.ungrouped {
-      ungrouped.push(item.clone());
-    }
-    for (group, (cursor, members)) in &bucket.groups {
-      let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
-      for (sid, item) in members {
-        entry.1.push((*sid, item.clone()));
-      }
-    }
-  });
+fn collect_sorted_groups<T>(group_candidates: FxHashMap<&str, GroupSlot<T>>) -> CachedGroupRoutes<T> {
   let mut groups = Vec::with_capacity(group_candidates.len());
   for (_, (cursor, mut members)) in group_candidates {
     if members.is_empty() {
@@ -570,76 +590,124 @@ fn resolve_cached_wildcard_route<T: Clone>(trie: &TopicTrie<TopicBucket<T>>, cac
     if members.len() > 1 {
       members.sort_unstable_by_key(|(sid, _)| *sid);
     }
-    groups.push((cursor, members.into_iter().map(|(_, item)| item).collect()));
+    groups.push((cursor, members.into_iter().map(|(_, item)| item).collect::<Vec<_>>().into_boxed_slice()));
   }
-  let route = Arc::new(CachedRoute { ungrouped, groups });
-  let mut guard = write(cache);
-  if let Some(existing) = guard.get(topic) {
-    return Arc::clone(existing);
-  }
-  if guard.len() < MAX_WILDCARD_ROUTE_CACHE_ENTRIES {
-    guard.insert(topic.to_owned(), Arc::clone(&route));
-  }
-  route
+  groups.into_boxed_slice()
 }
 
-fn resolve_pubsub_targets(snap: &RoutingSnapshot, topic: &str) -> (Vec<mpsc::Sender<BrokerMessage>>, Vec<AsyncPubSubHandler>) {
+fn build_cached_pubsub_route(trie: &TopicTrie<TopicBucket<PubSubSubscriber>>, topic: &str) -> CachedPubSubRoute {
   let mut channels = Vec::new();
   let mut handlers = Vec::new();
-  if snap.pubsub.wildcard_count() == 0 {
-    let Some(bucket) = snap.pubsub.get_exact(topic) else {
-      return (channels, handlers);
-    };
+  let mut group_candidates: FxHashMap<&str, GroupSlot<PubSubSubscriber>> = FxHashMap::default();
+  trie.for_each_match(topic, |bucket| {
     for (_, sub) in &bucket.ungrouped {
-      push_pubsub(sub, &mut channels, &mut handlers);
-    }
-    for (cursor, members) in bucket.groups.values() {
-      if !members.is_empty() {
-        let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
-        push_pubsub(&members[idx].1, &mut channels, &mut handlers);
+      match sub {
+        PubSubSubscriber::Channel(tx) => channels.push(tx.clone()),
+        PubSubSubscriber::Handler(h) => handlers.push(Arc::clone(h)),
       }
     }
-    return (channels, handlers);
-  }
-  let route = resolve_cached_wildcard_route(&snap.pubsub, &snap.pubsub_wildcard_cache, topic);
-  for sub in &route.ungrouped {
-    push_pubsub(sub, &mut channels, &mut handlers);
-  }
-  for (cursor, members) in &route.groups {
-    let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
-    push_pubsub(&members[idx], &mut channels, &mut handlers);
-  }
-  (channels, handlers)
+    for (group, (cursor, members)) in &bucket.groups {
+      let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
+      for (sid, item) in members {
+        entry.1.push((*sid, item.clone()));
+      }
+    }
+  });
+  CachedPubSubRoute { channels: channels.into_boxed_slice(), handlers: handlers.into_boxed_slice(), groups: collect_sorted_groups(group_candidates) }
 }
 
-fn resolve_request_targets(snap: &RoutingSnapshot, topic: &str) -> Vec<AsyncRequestHandler> {
-  let mut handlers = Vec::new();
-  if snap.request_handlers.wildcard_count() == 0 {
-    let Some(bucket) = snap.request_handlers.get_exact(topic) else {
-      return handlers;
-    };
-    handlers.reserve(bucket.ungrouped.len() + bucket.groups.len());
+fn build_cached_request_route(trie: &TopicTrie<TopicBucket<AsyncRequestHandler>>, topic: &str) -> CachedRequestRoute {
+  let mut ungrouped = Vec::new();
+  let mut group_candidates: FxHashMap<&str, GroupSlot<AsyncRequestHandler>> = FxHashMap::default();
+  trie.for_each_match(topic, |bucket| {
     for (_, h) in &bucket.ungrouped {
-      handlers.push(Arc::clone(h));
+      ungrouped.push(Arc::clone(h));
     }
-    for (cursor, members) in bucket.groups.values() {
-      if !members.is_empty() {
-        let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
-        handlers.push(Arc::clone(&members[idx].1));
+    for (group, (cursor, members)) in &bucket.groups {
+      let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
+      for (sid, item) in members {
+        entry.1.push((*sid, Arc::clone(item)));
       }
     }
-    return handlers;
+  });
+  CachedRequestRoute { ungrouped: ungrouped.into_boxed_slice(), groups: collect_sorted_groups(group_candidates) }
+}
+
+fn dispatch_pubsub_slices(
+  channels: &[mpsc::Sender<BrokerMessage>], handlers: &[AsyncPubSubHandler], extra_channels: &[&mpsc::Sender<BrokerMessage>], extra_handlers: &[&AsyncPubSubHandler], message: BrokerMessage,
+) -> BoxFuture<'static, Result<(), MessagingError>> {
+  let total_channels = channels.len() + extra_channels.len();
+  let total_handlers = handlers.len() + extra_handlers.len();
+  if total_channels == 0 && total_handlers == 0 {
+    return Box::pin(std::future::ready(Ok(())));
   }
-  let route = resolve_cached_wildcard_route(&snap.request_handlers, &snap.request_wildcard_cache, topic);
-  handlers.reserve(route.ungrouped.len() + route.groups.len());
-  for h in &route.ungrouped {
-    handlers.push(Arc::clone(h));
+  if total_handlers == 0 {
+    let mut sent = 0usize;
+    let mut msg = Some(message);
+    for tx in channels.iter().chain(extra_channels.iter().copied()) {
+      sent += 1;
+      let m = if sent == total_channels { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
+      let _ = tx.try_send(m);
+    }
+    return Box::pin(std::future::ready(Ok(())));
   }
-  for (cursor, members) in &route.groups {
-    let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
-    handlers.push(Arc::clone(&members[idx]));
+  for tx in channels.iter().chain(extra_channels.iter().copied()) {
+    let _ = tx.try_send(message.clone());
   }
-  handlers
+  if total_handlers == 1 {
+    let handler = handlers.first().unwrap_or_else(|| extra_handlers[0]);
+    return handler(message);
+  }
+  let mut futs = Vec::with_capacity(total_handlers);
+  let mut idx = 0usize;
+  let mut msg = Some(message);
+  for h in handlers.iter().chain(extra_handlers.iter().copied()) {
+    idx += 1;
+    let m = if idx == total_handlers { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
+    futs.push(h(m));
+  }
+  Box::pin(async move {
+    try_join_all(futs).await?;
+    Ok(())
+  })
+}
+
+fn dispatch_request_slices(
+  ungrouped: &[AsyncRequestHandler], extra: &[&AsyncRequestHandler], message: BrokerMessage, expected: usize, timeout: Duration,
+) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
+  let total = ungrouped.len() + extra.len();
+  if total == 1 {
+    let handler = ungrouped.first().unwrap_or_else(|| extra[0]);
+    let call = handler(message);
+    return Box::pin(async move {
+      let mut replies = tokio::time::timeout(timeout, call).await.map_err(|_| MessagingError::Timeout)??;
+      replies.truncate(expected);
+      Ok(replies)
+    });
+  }
+  let mut futs = FuturesUnordered::new();
+  let mut idx = 0usize;
+  let mut msg = Some(message);
+  for handler in ungrouped.iter().chain(extra.iter().copied()) {
+    idx += 1;
+    let m = if idx == total { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
+    futs.push(handler(m));
+  }
+  Box::pin(async move {
+    let gather = async move {
+      let mut replies = Vec::with_capacity(expected.min(total));
+      while let Some(res) = futs.next().await {
+        for reply in res? {
+          replies.push(reply);
+          if replies.len() >= expected {
+            return Ok::<Vec<BrokerMessage>, MessagingError>(replies);
+          }
+        }
+      }
+      Ok(replies)
+    };
+    tokio::time::timeout(timeout, gather).await.map_err(|_| MessagingError::Timeout)?
+  })
 }
 
 impl MessagingBackend for MemoryMessagingBackend {
@@ -665,39 +733,51 @@ impl MessagingBackend for MemoryMessagingBackend {
       return Box::pin(std::future::ready(Err(MessagingError::Connection("messaging client is disconnected".to_owned()))));
     }
     let snap = Arc::clone(&read(&self.snapshot));
-    let (channels, handlers) = resolve_pubsub_targets(&snap, &topic);
-    if channels.is_empty() && handlers.is_empty() {
+    if snap.pubsub.wildcard_count() == 0 {
+      let Some(bucket) = snap.pubsub.get_exact(&topic) else {
+        return Box::pin(std::future::ready(Ok(())));
+      };
+      let mut channels = Vec::new();
+      let mut handlers = Vec::new();
+      for (_, sub) in &bucket.ungrouped {
+        match sub {
+          PubSubSubscriber::Channel(tx) => channels.push(tx),
+          PubSubSubscriber::Handler(h) => handlers.push(h),
+        }
+      }
+      for (cursor, members) in bucket.groups.values() {
+        if !members.is_empty() {
+          let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
+          match &members[idx].1 {
+            PubSubSubscriber::Channel(tx) => channels.push(tx),
+            PubSubSubscriber::Handler(h) => handlers.push(h),
+          }
+        }
+      }
+      if channels.is_empty() && handlers.is_empty() {
+        return Box::pin(std::future::ready(Ok(())));
+      }
+      message.topic = Some(topic);
+      return dispatch_pubsub_slices(&[], &[], &channels, &handlers, message);
+    }
+    let route = snap.pubsub_wildcard_cache.get_or_build(&topic, || build_cached_pubsub_route(&snap.pubsub, &topic));
+    if route.channels.is_empty() && route.handlers.is_empty() && route.groups.is_empty() {
       return Box::pin(std::future::ready(Ok(())));
     }
     message.topic = Some(topic);
-    if handlers.is_empty() {
-      let mut iter = channels.into_iter();
-      if let Some(last) = iter.next_back() {
-        for tx in iter {
-          let _ = tx.try_send(message.clone());
-        }
-        let _ = last.try_send(message);
-      }
-      return Box::pin(std::future::ready(Ok(())));
+    if route.groups.is_empty() {
+      return dispatch_pubsub_slices(&route.channels, &route.handlers, &[], &[], message);
     }
-    for tx in channels {
-      let _ = tx.try_send(message.clone());
-    }
-    Box::pin(async move {
-      let mut iter = handlers.into_iter();
-      if let Some(last) = iter.next_back() {
-        if iter.len() == 0 {
-          return last(message).await;
-        }
-        let mut futs = Vec::with_capacity(iter.len() + 1);
-        for handler in iter {
-          futs.push(handler(message.clone()));
-        }
-        futs.push(last(message));
-        try_join_all(futs).await?;
+    let mut group_channels = Vec::new();
+    let mut group_handlers = Vec::new();
+    for (cursor, members) in &route.groups {
+      let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
+      match &members[idx] {
+        PubSubSubscriber::Channel(tx) => group_channels.push(tx),
+        PubSubSubscriber::Handler(h) => group_handlers.push(h),
       }
-      Ok(())
-    })
+    }
+    dispatch_pubsub_slices(&route.channels, &route.handlers, &group_channels, &group_handlers, message)
   }
 
   fn request(&self, connection_id: &str, topic: String, mut message: BrokerMessage, options: Option<BrokerRequestOptions>) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
@@ -711,35 +791,42 @@ impl MessagingBackend for MemoryMessagingBackend {
     if expected == 0 {
       return Box::pin(std::future::ready(Ok(Vec::new())));
     }
+    let timeout_ms = options.and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS).min(DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS);
+    let timeout = Duration::from_millis(u64::from(timeout_ms));
     let snap = Arc::clone(&read(&self.snapshot));
-    let handlers = resolve_request_targets(&snap, &topic);
-    if handlers.is_empty() {
+    if snap.request_handlers.wildcard_count() == 0 {
+      let Some(bucket) = snap.request_handlers.get_exact(&topic) else {
+        return Box::pin(std::future::ready(Err(MessagingError::Other(format!("no responders for topic \"{topic}\"")))));
+      };
+      let mut handlers = Vec::with_capacity(bucket.ungrouped.len() + bucket.groups.len());
+      for (_, h) in &bucket.ungrouped {
+        handlers.push(h);
+      }
+      for (cursor, members) in bucket.groups.values() {
+        if !members.is_empty() {
+          let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
+          handlers.push(&members[idx].1);
+        }
+      }
+      if handlers.is_empty() {
+        return Box::pin(std::future::ready(Err(MessagingError::Other(format!("no responders for topic \"{topic}\"")))));
+      }
+      message.topic = Some(topic);
+      return dispatch_request_slices(&[], &handlers, message, expected, timeout);
+    }
+    let route = snap.request_wildcard_cache.get_or_build(&topic, || build_cached_request_route(&snap.request_handlers, &topic));
+    if route.ungrouped.is_empty() && route.groups.is_empty() {
       return Box::pin(std::future::ready(Err(MessagingError::Other(format!("no responders for topic \"{topic}\"")))));
     }
     message.topic = Some(topic);
-    let timeout_ms = options.and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS).min(DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS);
-    let timeout = Duration::from_millis(u64::from(timeout_ms));
-    Box::pin(async move {
-      let fut = async move {
-        let mut replies = Vec::with_capacity(expected.min(handlers.len()));
-        let mut msg = Some(message);
-        let mut iter = handlers.into_iter().peekable();
-        while let Some(handler) = iter.next() {
-          if replies.len() >= expected {
-            break;
-          }
-          let req_msg = if iter.peek().is_none() { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
-          let batch = handler(req_msg).await?;
-          for reply in batch {
-            if replies.len() >= expected {
-              break;
-            }
-            replies.push(reply);
-          }
-        }
-        Ok::<Vec<BrokerMessage>, MessagingError>(replies)
-      };
-      tokio::time::timeout(timeout, fut).await.map_err(|_| MessagingError::Timeout)?
-    })
+    if route.groups.is_empty() {
+      return dispatch_request_slices(&route.ungrouped, &[], message, expected, timeout);
+    }
+    let mut group_handlers = Vec::with_capacity(route.groups.len());
+    for (cursor, members) in &route.groups {
+      let idx = cursor.fetch_add(1, Ordering::Relaxed) % members.len();
+      group_handlers.push(&members[idx]);
+    }
+    dispatch_request_slices(&route.ungrouped, &group_handlers, message, expected, timeout)
   }
 }

@@ -68,6 +68,7 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
       allow_args: l.wasi_allow_args,
       allow_wall_clock: l.wasi_allow_wall_clock,
       allow_monotonic_clock: l.wasi_allow_monotonic_clock,
+      allow_random: l.wasi_allow_random,
       allow_tcp: l.wasi_allow_tcp,
       allow_udp: l.wasi_allow_udp,
       allow_ip_name_lookup: l.wasi_allow_ip_name_lookup,

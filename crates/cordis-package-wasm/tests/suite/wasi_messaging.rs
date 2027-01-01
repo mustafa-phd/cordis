@@ -1019,14 +1019,17 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
   assert!(zero_resp.is_empty());
   assert_eq!(zero_hits.load(Ordering::Acquire), 0);
 
-  // 2. Multi-reply collection across responders (2 of 3 stops before 3rd handler; 3 of 3 collects all).
+  // 2. Multi-reply collection across concurrent responders (2 of 3 stops once 2 replies arrive; 3 of 3 collects all).
   let two_resp = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.multi", 2, 1_000, b"q")).await.expect("expected_replies=2 succeeds");
-  assert_eq!(two_resp, b"r1|r2");
-  assert_eq!(third_hits.load(Ordering::Acquire), 0);
+  let two_parts: Vec<&[u8]> = two_resp.split(|&b| b == b'|').collect();
+  assert_eq!(two_parts.len(), 2, "expected exactly 2 replies, got: {:?}", String::from_utf8_lossy(&two_resp));
+  assert!(two_parts.iter().all(|p| matches!(*p, b"r1" | b"r2" | b"r3")));
 
   let three_resp = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.multi", 3, 1_000, b"q")).await.expect("expected_replies=3 succeeds");
-  assert_eq!(three_resp, b"r1|r2|r3");
-  assert_eq!(third_hits.load(Ordering::Acquire), 1);
+  let mut three_parts: Vec<&[u8]> = three_resp.split(|&b| b == b'|').collect();
+  three_parts.sort_unstable();
+  assert_eq!(three_parts, vec![b"r1".as_slice(), b"r2".as_slice(), b"r3".as_slice()]);
+  assert!(third_hits.load(Ordering::Acquire) >= 1);
 
   // 3. Zero-handler request error.
   let no_handler_err = handle.call_service_bytes("svc", "request", &enc_request_opts("rr.nobody", 1, 1_000, b"q")).await.expect_err("zero-handler request must fail");
@@ -1186,14 +1189,14 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["trap.topic"]).expect("allow topics");
   let (_cctx, cfiber, client_handle) = load_messaging_handle(&client_loader, "trap-client", build_wasi_messaging_client_component()).await.expect("load trap client");
 
-  // Fuel-exhausting handler traps on publish (propagating error while concurrent fan-out runs) and short-circuits sequential request.
+  // Fuel-exhausting handler traps on both publish and concurrent scatter-gather request while isolating host state.
   let pub_err = client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("trap.topic", b"boom")).await.expect_err("trapping handler must fail publish");
   assert!(pub_err.to_string().contains("fuel"), "expected fuel trap error on publish, got: {pub_err}");
   assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 1);
 
   let req_err = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"boom")).await.expect_err("trapping handler must fail request");
   assert!(req_err.to_string().contains("fuel"), "expected fuel trap error on request, got: {req_err}");
-  assert_eq!(downstream_req_hits.load(Ordering::Acquire), 0);
+  let hits_before_recover = downstream_req_hits.load(Ordering::Acquire);
 
   // Removing the trapping handler leaves the host and healthy handler completely intact.
   drop(spin_sub);
@@ -1201,8 +1204,10 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 2);
 
   let reply = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"recover")).await.expect("request recovers");
-  assert_eq!(reply, b"echo:recover|downstream");
-  assert_eq!(downstream_req_hits.load(Ordering::Acquire), 1);
+  let mut parts: Vec<&[u8]> = reply.split(|&b| b == b'|').collect();
+  parts.sort_unstable();
+  assert_eq!(parts, vec![b"downstream".as_slice(), b"echo:recover".as_slice()]);
+  assert_eq!(downstream_req_hits.load(Ordering::Acquire), hits_before_recover + 1);
 
   cfiber.dispose().await.expect("dispose client");
   hfiber.dispose().await.expect("dispose healthy handler");
@@ -1864,4 +1869,146 @@ fn wasi_messaging_topic_matcher_pattern_subsumption_and_queue_group_validation()
   assert!(cordis_package_wasm::validate_queue_group("bad group").is_err());
   assert!(cordis_package_wasm::validate_queue_group("bad\0group").is_err());
   assert!(cordis_package_wasm::validate_queue_group(&"g".repeat(257)).is_err());
+}
+
+#[tokio::test]
+async fn wasi_messaging_sharded_wildcard_lru_saturation_and_queue_fairness() {
+  use cordis_package_wasm::MemoryMessagingBackend;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let mem = Arc::new(MemoryMessagingBackend::new());
+  let conn_id = mem.connect("default").await.expect("connect");
+  let ungrouped_hits = Arc::new(AtomicUsize::new(0));
+  let uh = Arc::clone(&ungrouped_hits);
+  let _ungrouped = mem.subscribe_handler("events.*", move |_msg| {
+    uh.fetch_add(1, Ordering::Relaxed);
+    Box::pin(std::future::ready(Ok(())))
+  });
+
+  let group_hits: Vec<Arc<AtomicUsize>> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+  let mut _group_subs = Vec::new();
+  for hits in &group_hits {
+    let h = Arc::clone(hits);
+    _group_subs.push(
+      mem
+        .subscribe_handler_in_group("events.*", "workers", move |_msg| {
+          h.fetch_add(1, Ordering::Relaxed);
+          Box::pin(std::future::ready(Ok(())))
+        })
+        .expect("subscribe queue handler"),
+    );
+  }
+
+  // Saturate all 16 LRU shards (> 1,024 unique concrete topics) concurrently across 4 publisher tasks.
+  let mut tasks = Vec::new();
+  for worker in 0..4usize {
+    let b = Arc::clone(&mem);
+    let cid = conn_id.clone();
+    tasks.push(tokio::spawn(async move {
+      for i in 0..512usize {
+        let topic = format!("events.t{}", worker * 512 + i);
+        b.publish(&cid, topic, BrokerMessage::new(b"ev".to_vec())).await.expect("publish");
+      }
+    }));
+  }
+  for t in tasks {
+    t.await.expect("join publisher");
+  }
+
+  // Re-publish 64 hot topics (evicted earlier, now re-cached cleanly).
+  for i in 0..64usize {
+    let topic = format!("events.t{i}");
+    mem.publish(&conn_id, topic, BrokerMessage::new(b"hot".to_vec())).await.expect("publish hot");
+  }
+
+  let expected_total = 4 * 512 + 64; // 2112 (divisible by 3 -> 704 each)
+  assert_eq!(ungrouped_hits.load(Ordering::Acquire), expected_total);
+  for (idx, hits) in group_hits.iter().enumerate() {
+    assert_eq!(hits.load(Ordering::Acquire), expected_total / 3, "queue group member {idx} must receive exact round-robin share");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_messaging_concurrent_scatter_gather_request_skips_stalled_responder() {
+  use cordis_package_wasm::{BrokerRequestOptions, MemoryMessagingBackend};
+  let mem = Arc::new(MemoryMessagingBackend::new());
+  let conn_id = mem.connect("default").await.expect("connect");
+
+  // 1. Stalled responder registered FIRST must not block fast responder for expected_replies = 1.
+  let _stalled1 = mem.register_request_handler("sg.one", |_| Box::pin(std::future::pending()));
+  let _fast1 = mem.register_request_handler("sg.one", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"fast-1".to_vec())]))));
+  let replies = mem
+    .request(&conn_id, "sg.one".into(), BrokerMessage::new(b"q".to_vec()), Some(BrokerRequestOptions { timeout_ms: Some(5_000), expected_replies: Some(1) }))
+    .await
+    .expect("fast responder fulfills expected_replies=1");
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].data, b"fast-1");
+
+  // 2. Two fast responders + one stalled responder fulfill expected_replies = 2 immediately.
+  let _stalled2 = mem.register_request_handler("sg.two", |_| Box::pin(std::future::pending()));
+  let _fast2a = mem.register_request_handler("sg.two", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"a".to_vec())]))));
+  let _fast2b = mem.register_request_handler("sg.two", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"b".to_vec())]))));
+  let replies2 = mem
+    .request(&conn_id, "sg.two".into(), BrokerMessage::new(b"q".to_vec()), Some(BrokerRequestOptions { timeout_ms: Some(5_000), expected_replies: Some(2) }))
+    .await
+    .expect("two fast responders fulfill expected_replies=2");
+  let mut bodies: Vec<&[u8]> = replies2.iter().map(|m| m.data.as_slice()).collect();
+  bodies.sort_unstable();
+  assert_eq!(bodies, vec![b"a".as_slice(), b"b".as_slice()]);
+
+  // 3. All-stalled responders time out cleanly under paused virtual time.
+  let _stalled3a = mem.register_request_handler("sg.timeout", |_| Box::pin(std::future::pending()));
+  let _stalled3b = mem.register_request_handler("sg.timeout", |_| Box::pin(std::future::pending()));
+  let err = mem
+    .request(&conn_id, "sg.timeout".into(), BrokerMessage::new(b"q".to_vec()), Some(BrokerRequestOptions { timeout_ms: Some(50), expected_replies: Some(1) }))
+    .await
+    .expect_err("all stalled responders must time out")
+    .to_string();
+  assert!(err.contains("timed out") || err.contains("timeout"), "expected timeout error, got: {err}");
+}
+
+#[test]
+fn wasi_messaging_topic_allowlist_cap_and_direct_trie_intersection() {
+  use cordis_package_wasm::{DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS, manifest::WasmPluginManifest};
+
+  let max_patterns: Vec<String> = (0..DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS).map(|i| format!("svc.t{i}")).collect();
+  assert!(MessagingTopicMatcher::compile(max_patterns.iter().map(String::as_str)).is_ok());
+
+  let mut manifest_ok = WasmPluginManifest::new("cap-ok");
+  manifest_ok.allowed_messaging_topics = max_patterns.iter().cloned().collect();
+  assert!(manifest_ok.validate().is_ok());
+
+  let mut over_patterns = max_patterns;
+  over_patterns.push("svc.overflow".into());
+  let compile_err = MessagingTopicMatcher::compile(over_patterns.iter().map(String::as_str)).expect_err("257 patterns must be rejected by compile").to_string();
+  assert!(compile_err.contains("exceeds maximum"), "unexpected compile cap error: {compile_err}");
+
+  let mut manifest_err = WasmPluginManifest::new("cap-over");
+  manifest_err.allowed_messaging_topics = over_patterns.into_iter().collect();
+  let val_err = manifest_err.validate().expect_err("257 patterns must be rejected by manifest validate").to_string();
+  assert!(val_err.contains("exceeds maximum"), "unexpected manifest cap error: {val_err}");
+
+  // Direct TopicTrie wildcard intersections via clamp_to:
+  let m1 = MessagingTopicMatcher::compile(["a.*"]).unwrap().clamp_to(&MessagingTopicMatcher::compile(["*.>"]).unwrap());
+  assert!(m1.is_allowed("a.b"));
+  assert!(!m1.is_allowed("a.b.c"));
+  assert!(!m1.is_allowed("x.b"));
+
+  let m2 = MessagingTopicMatcher::compile([">"]).unwrap().clamp_to(&MessagingTopicMatcher::compile(["a.b.*"]).unwrap());
+  assert!(m2.is_allowed("a.b.c"));
+  assert!(!m2.is_allowed("a.b"));
+  assert!(!m2.is_allowed("a.b.c.d"));
+
+  let m3 = MessagingTopicMatcher::compile(["a.*.c"]).unwrap().clamp_to(&MessagingTopicMatcher::compile(["a.b.*"]).unwrap());
+  assert!(m3.is_allowed("a.b.c"));
+  assert!(!m3.is_allowed("a.x.c"));
+  assert!(!m3.is_allowed("a.b.x"));
+
+  let m4 = MessagingTopicMatcher::compile(["a.*.c"]).unwrap().clamp_to(&MessagingTopicMatcher::compile(["x.*.c"]).unwrap());
+  assert!(m4.is_empty());
+
+  let m5 = MessagingTopicMatcher::compile(["a.>"]).unwrap().clamp_to(&MessagingTopicMatcher::compile(["a.b.>"]).unwrap());
+  assert!(m5.is_allowed("a.b.c"));
+  assert!(m5.is_allowed("a.b.c.d"));
+  assert!(!m5.is_allowed("a.x"));
 }
