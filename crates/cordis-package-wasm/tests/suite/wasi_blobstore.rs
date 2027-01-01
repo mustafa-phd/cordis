@@ -3349,3 +3349,115 @@ fn fs_blob_write_chunk_queries_live_target_size_after_delete_and_refill() {
   assert_eq!(backend.total_bytes(), 128);
   assert_eq!(backend.total_objects(), 1);
 }
+
+#[test]
+fn fs_blob_copy_object_native_quotas_self_copy_symlinks_and_concurrent_writes() {
+  use cordis_package_wasm::BlobObjectId;
+
+  let tmp = TempDir::new("cordis-blob-fs-copy-and-concurrent");
+  let quotas = BlobQuotaConfig::default()
+    .with_max_object_bytes(3 * 1024 * 1024)
+    .with_max_container_bytes(4 * 1024 * 1024)
+    .with_max_total_bytes(8 * 1024 * 1024)
+    .with_max_objects_per_container(16)
+    .with_max_total_objects(64);
+  let backend = Arc::new(FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("open FsBlobBackend"));
+  for c in ["c0", "c1", "c2", "c3", "src", "dest"] {
+    backend.create_container(c).expect("create container");
+  }
+
+  // 1. Concurrent multi-container streaming writes update in-memory object sizes without mutex-held syscalls.
+  std::thread::scope(|s| {
+    for idx in 0..4usize {
+      let b = Arc::clone(&backend);
+      s.spawn(move || {
+        let cname = format!("c{idx}");
+        let payload = vec![b'A' + idx as u8; 192 * 1024];
+        let mut w = b.begin_write(&cname, "stream.bin").expect("begin concurrent write");
+        for chunk in payload.chunks(64 * 1024) {
+          w.write_chunk(chunk).expect("write concurrent chunk");
+        }
+        w.finish().expect("finish concurrent write");
+      });
+    }
+  });
+  assert_eq!(backend.total_objects(), 4);
+  assert_eq!(backend.total_bytes(), 4 * 192 * 1024);
+
+  // 2. Multi-megabyte cross-container and intra-container native copy_object.
+  let big_len = 2 * 1024 * 1024usize;
+  let big_data: Vec<u8> = (0..big_len).map(|i| (i % 251) as u8).collect();
+  let mut w = backend.begin_write("src", "big.bin").expect("begin big");
+  for chunk in big_data.chunks(64 * 1024) {
+    w.write_chunk(chunk).expect("write big chunk");
+  }
+  w.finish().expect("finish big");
+
+  let src_id = BlobObjectId { container: "src".into(), object: "big.bin".into() };
+  let dest_id = BlobObjectId { container: "dest".into(), object: "big-copy.bin".into() };
+  let same_container_copy = BlobObjectId { container: "src".into(), object: "big-dup.bin".into() };
+  backend.copy_object(&src_id, &dest_id).expect("cross-container copy");
+  backend.copy_object(&src_id, &same_container_copy).expect("intra-container copy");
+  assert_eq!(backend.object_info("dest", "big-copy.bin").expect("dest info").size, big_len as u64);
+  assert_eq!(backend.object_info("src", "big-dup.bin").expect("dup info").size, big_len as u64);
+
+  let mut rd = backend.open_read("dest", "big-copy.bin", 0, (big_len - 1) as u64).expect("open copied");
+  let mut read_back = Vec::with_capacity(big_len);
+  while let Some(chunk) = rd.read_chunk(64 * 1024).expect("read copied") {
+    read_back.extend_from_slice(&chunk);
+  }
+  assert_eq!(read_back, big_data, "copied multi-megabyte blob must match source byte-for-byte");
+
+  // 3. Self-copy (src == dest) succeeds without rewriting or altering quota totals; missing self-copy errors.
+  let bytes_before_self = backend.total_bytes();
+  let objs_before_self = backend.total_objects();
+  backend.copy_object(&src_id, &src_id).expect("self-copy existing");
+  assert_eq!(backend.total_bytes(), bytes_before_self);
+  assert_eq!(backend.total_objects(), objs_before_self);
+  let missing = BlobObjectId { container: "src".into(), object: "missing.bin".into() };
+  assert!(backend.copy_object(&missing, &missing).expect_err("missing self-copy must fail").contains("does not exist"));
+
+  // 4. Quota exhaustion during copy_object fails cleanly, leaves zero temp files, and releases in-flight counters.
+  // `src` currently holds 4 MiB (max_container_bytes = 4 MiB), so copying another 2 MiB into `src` must fail.
+  let over_id = BlobObjectId { container: "src".into(), object: "over.bin".into() };
+  let q_err = backend.copy_object(&dest_id, &over_id).expect_err("over-quota copy must fail");
+  assert!(q_err.contains("byte quota"), "expected byte quota error, got: {q_err}");
+  for entry in std::fs::read_dir(tmp.path().join("src")).expect("read_dir src") {
+    let name = entry.expect("entry").file_name();
+    assert!(!name.to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")), "no temp file may remain after failed copy: {name:?}");
+  }
+
+  // 5. Symlink rejection on copy_object source and destination.
+  #[cfg(unix)]
+  {
+    let outside = tmp.path().join("outside-secret.txt");
+    std::fs::write(&outside, b"secret").expect("write outside");
+    std::os::unix::fs::symlink(&outside, tmp.path().join("src").join("sym-src.bin")).expect("symlink src");
+    std::os::unix::fs::symlink(&outside, tmp.path().join("dest").join("sym-dest.bin")).expect("symlink dest");
+    let sym_src = BlobObjectId { container: "src".into(), object: "sym-src.bin".into() };
+    let sym_dest = BlobObjectId { container: "dest".into(), object: "sym-dest.bin".into() };
+    let ok_dest = BlobObjectId { container: "dest".into(), object: "ok.bin".into() };
+    let s_err = backend.copy_object(&sym_src, &ok_dest).expect_err("symlink source must be rejected");
+    assert!(s_err.contains("symlink"), "expected symlink error for source, got: {s_err}");
+    let d_err = backend.copy_object(&src_id, &sym_dest).expect_err("symlink dest must be rejected");
+    assert!(d_err.contains("symlink"), "expected symlink error for dest, got: {d_err}");
+    let _ = std::fs::remove_file(tmp.path().join("src").join("sym-src.bin"));
+    let _ = std::fs::remove_file(tmp.path().join("dest").join("sym-dest.bin"));
+  }
+
+  // 6. Overwrite, move_object, delete_object, and clear keep the in-memory size index exact.
+  let small_id = BlobObjectId { container: "dest".into(), object: "small.bin".into() };
+  let mut sw = backend.begin_write("dest", "small.bin").expect("begin small");
+  sw.write_chunk(b"tiny").expect("write small");
+  sw.finish().expect("finish small");
+  // Overwrite 2 MiB `dest/big-copy.bin` with 4-byte `dest/small.bin` via copy_object.
+  backend.copy_object(&small_id, &dest_id).expect("overwrite big with small");
+  assert_eq!(backend.object_info("dest", "big-copy.bin").expect("overwritten info").size, 4);
+  // Move `src/big-dup.bin` (2 MiB) -> `dest/moved.bin`, delete `src/big.bin`, clear `dest`, and verify exact totals.
+  let moved_id = BlobObjectId { container: "dest".into(), object: "moved.bin".into() };
+  backend.move_object(&same_container_copy, &moved_id).expect("move big-dup");
+  backend.delete_object("src", "big.bin").expect("delete src/big.bin");
+  backend.clear("dest").expect("clear dest");
+  assert_eq!(backend.total_objects(), 4);
+  assert_eq!(backend.total_bytes(), 4 * 192 * 1024);
+}

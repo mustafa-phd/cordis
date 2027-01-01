@@ -39,24 +39,24 @@ fn parent_has_exact_child<T: Send + 'static>(table: &ResourceTable, parent_rep: 
   table.iter_children(&Resource::<T>::new_borrow(parent_rep)).is_ok_and(|mut children| children.any(|child| child.downcast_ref::<DynPollable>().is_some_and(|p| std::ptr::eq(p, target))))
 }
 
-struct TrackedChildPollable {
-  pollable_rep: u32,
-  parent_rep: u32,
-  has_exact_child: fn(&ResourceTable, u32, u32) -> bool,
-  _meta: HostHeapReservation,
+enum TrackedHandle {
+  Resource { delete: fn(&mut ResourceTable, u32) -> bool },
+  Stream { alive: Weak<()>, is_output: bool },
+  ChildPollable { parent_rep: u32, has_exact_child: fn(&ResourceTable, u32, u32) -> bool },
 }
 
-struct TrackedStream {
-  rep: u32,
-  alive: Weak<()>,
-  is_output: bool,
-  _meta: HostHeapReservation,
+fn delete_stream(table: &mut ResourceTable, rep: u32, alive: &Weak<()>, is_output: bool) -> bool {
+  if alive.strong_count() == 0 {
+    return false;
+  }
+  if is_output { delete_typed_resource::<DynOutputStream>(table, rep) } else { delete_typed_resource::<DynInputStream>(table, rep) }
 }
 
-struct TrackedTypedResource {
-  rep: u32,
-  delete: fn(&mut ResourceTable, u32) -> bool,
-  _meta: HostHeapReservation,
+fn collect_stream_child_pollables(table: &ResourceTable, rep: u32, alive: &Weak<()>, is_output: bool, out: &mut FxHashSet<usize>) {
+  if alive.strong_count() == 0 {
+    return;
+  }
+  if is_output { collect_child_pollables::<DynOutputStream>(table, rep, out) } else { collect_child_pollables::<DynInputStream>(table, rep, out) }
 }
 
 struct TaskEntry {
@@ -77,37 +77,13 @@ pub(super) struct TaskSlotGuard {
 
 pub(in super::super) struct WasiHttpTaskTracker {
   task_slab: Option<(Arc<Mutex<TaskSlab>>, Arc<AtomicUsize>)>,
-  child_pollables: FxHashMap<u32, TrackedChildPollable>,
-  streams: FxHashMap<u32, TrackedStream>,
-  resources: FxHashMap<u32, TrackedTypedResource>,
+  handles: FxHashMap<u32, TrackedHandle>,
+  handle_meta: HostHeapReservation,
   heap_budget: HostHeapBudget,
   max_resources: usize,
   pub(super) buffered_response: Option<Result<CapturedOutgoingResponse, CapturedResponseError>>,
   pub(super) streaming_response: bool,
   pub(super) chain_depth: u8,
-}
-
-impl TrackedChildPollable {
-  fn delete_from(&self, table: &mut ResourceTable) {
-    if (self.has_exact_child)(table, self.parent_rep, self.pollable_rep) {
-      let _ = delete_typed_resource::<DynPollable>(table, self.pollable_rep);
-    }
-  }
-}
-
-impl TrackedStream {
-  fn delete_from(&self, table: &mut ResourceTable) -> bool {
-    if self.alive.strong_count() == 0 {
-      return false;
-    }
-    if self.is_output { delete_typed_resource::<DynOutputStream>(table, self.rep) } else { delete_typed_resource::<DynInputStream>(table, self.rep) }
-  }
-  fn collect_child_pollables(&self, table: &ResourceTable, out: &mut FxHashSet<usize>) {
-    if self.alive.strong_count() == 0 {
-      return;
-    }
-    if self.is_output { collect_child_pollables::<DynOutputStream>(table, self.rep, out) } else { collect_child_pollables::<DynInputStream>(table, self.rep, out) }
-  }
 }
 
 impl TaskSlab {
@@ -152,17 +128,8 @@ impl Drop for TaskSlotGuard {
 
 impl WasiHttpTaskTracker {
   pub(in super::super) fn new(heap_budget: HostHeapBudget, max_resources: usize) -> Self {
-    Self {
-      task_slab: None,
-      child_pollables: FxHashMap::default(),
-      streams: FxHashMap::default(),
-      resources: FxHashMap::default(),
-      heap_budget,
-      max_resources: max_resources.max(1),
-      buffered_response: None,
-      streaming_response: false,
-      chain_depth: 0,
-    }
+    let handle_meta = heap_budget.empty_reservation();
+    Self { task_slab: None, handles: FxHashMap::default(), handle_meta, heap_budget, max_resources: max_resources.max(1), buffered_response: None, streaming_response: false, chain_depth: 0 }
   }
   #[inline]
   pub(super) fn budget(&self) -> &HostHeapBudget {
@@ -174,7 +141,7 @@ impl WasiHttpTaskTracker {
   }
   #[inline]
   pub(in super::super) fn is_active(&self) -> bool {
-    self.streaming_response || self.buffered_response.is_some() || !self.child_pollables.is_empty() || !self.streams.is_empty() || !self.resources.is_empty() || self.has_active_tasks()
+    self.streaming_response || self.buffered_response.is_some() || !self.handles.is_empty() || self.has_active_tasks()
   }
   #[inline]
   pub(super) fn is_streaming_response(&self) -> bool {
@@ -184,26 +151,47 @@ impl WasiHttpTaskTracker {
   pub(in super::super) fn take_buffered_response(&mut self) -> Option<Result<CapturedOutgoingResponse, CapturedResponseError>> {
     self.buffered_response.take()
   }
-  #[inline]
-  fn tracked_count(&self) -> usize {
-    self.resources.len() + self.streams.len() + self.child_pollables.len()
-  }
   fn prune_stale_handles(&mut self, table: &ResourceTable) {
-    if !self.streams.is_empty() {
-      self.streams.retain(|_, s| s.alive.strong_count() > 0);
-    }
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.retain(|_, p| (p.has_exact_child)(table, p.parent_rep, p.pollable_rep));
+    let before = self.handles.len();
+    self.handles.retain(|&rep, handle| match handle {
+      TrackedHandle::Resource { .. } => true,
+      TrackedHandle::Stream { alive, .. } => alive.strong_count() > 0,
+      TrackedHandle::ChildPollable { parent_rep, has_exact_child } => has_exact_child(table, *parent_rep, rep),
+    });
+    let pruned = before - self.handles.len();
+    if pruned > 0 {
+      self.handle_meta.shrink(pruned * WASI_HTTP_HANDLE_META_BYTES);
     }
   }
-  fn reserve_handle_slot(&mut self, table: &ResourceTable) -> wasmtime::Result<HostHeapReservation> {
-    if self.tracked_count() >= self.max_resources {
-      self.prune_stale_handles(table);
-      if self.tracked_count() >= self.max_resources {
-        return Err(wasmtime::Error::msg(format!("WASI HTTP resource limit exceeded (max {})", self.max_resources)));
-      }
+  fn reserve_handle_slot(&mut self, table: &ResourceTable) -> wasmtime::Result<()> {
+    if self.handles.len() < self.max_resources && self.handle_meta.try_grow(WASI_HTTP_HANDLE_META_BYTES) {
+      return Ok(());
     }
-    self.heap_budget.try_reserve(WASI_HTTP_HANDLE_META_BYTES).ok_or_else(|| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))
+    self.prune_stale_handles(table);
+    if self.handles.len() >= self.max_resources {
+      return Err(wasmtime::Error::msg(format!("WASI HTTP resource limit exceeded (max {})", self.max_resources)));
+    }
+    if !self.handle_meta.try_grow(WASI_HTTP_HANDLE_META_BYTES) {
+      return Err(wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR));
+    }
+    Ok(())
+  }
+  fn insert_existing_rep(&mut self, table: &ResourceTable, rep: u32, handle: TrackedHandle) -> wasmtime::Result<()> {
+    if self.handles.len() < self.max_resources && self.handle_meta.try_grow(WASI_HTTP_HANDLE_META_BYTES) {
+      if self.handles.insert(rep, handle).is_some() {
+        self.handle_meta.shrink(WASI_HTTP_HANDLE_META_BYTES);
+      }
+      return Ok(());
+    }
+    if let Some(slot) = self.handles.get_mut(&rep) {
+      *slot = handle;
+      return Ok(());
+    }
+    self.reserve_handle_slot(table)?;
+    if self.handles.insert(rep, handle).is_some() {
+      self.handle_meta.shrink(WASI_HTTP_HANDLE_META_BYTES);
+    }
+    Ok(())
   }
   pub(super) fn reserve_task_slot(&mut self, permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>) -> (usize, TaskSlotGuard) {
     let (slab, _) = self.task_slab.get_or_insert_with(|| {
@@ -220,7 +208,9 @@ impl WasiHttpTaskTracker {
   }
   #[inline]
   pub(super) fn untrack_resource(&mut self, rep: u32) {
-    self.remove_rep_from_maps(rep);
+    if self.handles.remove(&rep).is_some() {
+      self.handle_meta.shrink(WASI_HTTP_HANDLE_META_BYTES);
+    }
   }
   fn abort_all(&self) {
     if let Some((slab, active)) = &self.task_slab
@@ -229,31 +219,16 @@ impl WasiHttpTaskTracker {
       lock(slab).abort_all();
     }
   }
-  fn remove_rep_from_maps(&mut self, rep: u32) {
-    if !self.child_pollables.is_empty() {
-      self.child_pollables.remove(&rep);
-    }
-    if !self.streams.is_empty() {
-      self.streams.remove(&rep);
-    }
-    if !self.resources.is_empty() {
-      self.resources.remove(&rep);
-    }
-  }
   pub(super) fn track_stream(&mut self, table: &mut ResourceTable, rep: u32, token: &Arc<()>, is_output: bool) -> wasmtime::Result<()> {
-    self.remove_rep_from_maps(rep);
-    let meta = match self.reserve_handle_slot(table) {
-      Ok(m) => m,
-      Err(e) => {
-        if is_output {
-          let _ = delete_typed_resource::<DynOutputStream>(table, rep);
-        } else {
-          let _ = delete_typed_resource::<DynInputStream>(table, rep);
-        }
-        return Err(e);
+    let handle = TrackedHandle::Stream { alive: Arc::downgrade(token), is_output };
+    if let Err(e) = self.insert_existing_rep(table, rep, handle) {
+      if is_output {
+        let _ = delete_typed_resource::<DynOutputStream>(table, rep);
+      } else {
+        let _ = delete_typed_resource::<DynInputStream>(table, rep);
       }
-    };
-    self.streams.insert(rep, TrackedStream { rep, alive: Arc::downgrade(token), is_output, _meta: meta });
+      return Err(e);
+    }
     Ok(())
   }
   /// Aborts all in-flight outbound HTTP tasks and deletes only transient per-call
@@ -262,48 +237,68 @@ impl WasiHttpTaskTracker {
   pub(in super::super) fn reset(&mut self, table: &mut ResourceTable) {
     (self.streaming_response, self.buffered_response) = (false, None);
     let has_tasks = self.has_active_tasks();
-    if !has_tasks && self.child_pollables.is_empty() && self.streams.is_empty() && self.resources.is_empty() {
+    if !has_tasks && self.handles.is_empty() {
       return;
     }
     if has_tasks {
       self.abort_all();
     }
-    self.child_pollables.drain().for_each(|(_, e)| e.delete_from(table));
-    let deferred: Vec<_> = self.streams.drain().filter_map(|(_, e)| e.delete_from(table).then_some(e)).collect();
-    if !deferred.is_empty() {
-      let mut child_ptrs = FxHashSet::default();
-      deferred.iter().for_each(|e| e.collect_child_pollables(table, &mut child_ptrs));
-      if !child_ptrs.is_empty() {
-        let reps: Vec<u32> = table.iter_mut().filter_map(|(r, e)| child_ptrs.contains(&(std::ptr::from_ref(e.downcast_ref::<DynPollable>()?) as usize)).then_some(r)).collect();
-        reps.into_iter().for_each(|r| {
-          let _ = delete_typed_resource::<DynPollable>(table, r);
-        });
+    let mut streams = Vec::new();
+    let mut resources = Vec::new();
+    for (rep, handle) in self.handles.drain() {
+      match handle {
+        TrackedHandle::ChildPollable { parent_rep, has_exact_child } => {
+          if has_exact_child(table, parent_rep, rep) {
+            let _ = delete_typed_resource::<DynPollable>(table, rep);
+          }
+        }
+        TrackedHandle::Stream { alive, is_output } => streams.push((rep, alive, is_output)),
+        TrackedHandle::Resource { delete } => resources.push((rep, delete)),
       }
-      deferred.into_iter().for_each(|e| {
-        let _ = e.delete_from(table);
-      });
     }
-    self.resources.drain().for_each(|(_, e)| {
-      let _ = (e.delete)(table, e.rep);
-    });
+    self.handle_meta.release_all();
+    if !streams.is_empty() {
+      let deferred: Vec<_> = streams.into_iter().filter(|(rep, alive, is_output)| delete_stream(table, *rep, alive, *is_output)).collect();
+      if !deferred.is_empty() {
+        let mut child_ptrs = FxHashSet::default();
+        for (rep, alive, is_output) in &deferred {
+          collect_stream_child_pollables(table, *rep, alive, *is_output, &mut child_ptrs);
+        }
+        if !child_ptrs.is_empty() {
+          let reps: Vec<u32> = table.iter_mut().filter_map(|(r, e)| child_ptrs.contains(&(std::ptr::from_ref(e.downcast_ref::<DynPollable>()?) as usize)).then_some(r)).collect();
+          for r in reps {
+            let _ = delete_typed_resource::<DynPollable>(table, r);
+          }
+        }
+        for (rep, alive, is_output) in deferred {
+          let _ = delete_stream(table, rep, &alive, is_output);
+        }
+      }
+    }
+    for (rep, delete) in resources {
+      let _ = delete(table, rep);
+    }
   }
   pub(super) fn push_resource<T: Send + 'static>(&mut self, table: &mut ResourceTable, val: T) -> wasmtime::Result<Resource<T>> {
-    let meta = self.reserve_handle_slot(table)?;
-    let res = table.push(val)?;
-    self.remove_rep_from_maps(res.rep());
-    self.resources.insert(res.rep(), TrackedTypedResource { rep: res.rep(), delete: delete_typed_resource::<T>, _meta: meta });
+    self.reserve_handle_slot(table)?;
+    let res = match table.push(val) {
+      Ok(r) => r,
+      Err(e) => {
+        self.handle_meta.shrink(WASI_HTTP_HANDLE_META_BYTES);
+        return Err(e.into());
+      }
+    };
+    if self.handles.insert(res.rep(), TrackedHandle::Resource { delete: delete_typed_resource::<T> }).is_some() {
+      self.handle_meta.shrink(WASI_HTTP_HANDLE_META_BYTES);
+    }
     Ok(res)
   }
   pub(super) fn track_child_pollable<P: Send + 'static>(&mut self, table: &mut ResourceTable, pollable_rep: u32, parent_rep: u32) -> wasmtime::Result<()> {
-    self.remove_rep_from_maps(pollable_rep);
-    let meta = match self.reserve_handle_slot(table) {
-      Ok(m) => m,
-      Err(e) => {
-        let _ = delete_typed_resource::<DynPollable>(table, pollable_rep);
-        return Err(e);
-      }
-    };
-    self.child_pollables.insert(pollable_rep, TrackedChildPollable { pollable_rep, parent_rep, has_exact_child: parent_has_exact_child::<P>, _meta: meta });
+    let handle = TrackedHandle::ChildPollable { parent_rep, has_exact_child: parent_has_exact_child::<P> };
+    if let Err(e) = self.insert_existing_rep(table, pollable_rep, handle) {
+      let _ = delete_typed_resource::<DynPollable>(table, pollable_rep);
+      return Err(e);
+    }
     Ok(())
   }
 }
