@@ -42,12 +42,15 @@ impl AclMatcher {
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  fn allows_request_entry(&self, raw: &str, is_options_star: bool) -> bool {
-    if is_options_star {
-      return self.allows_host(raw);
+  fn allows_request_entry(&self, raw: &str, check: &crate::server::dispatch::EntryHostCheck) -> bool {
+    if self.allows_host(raw) {
+      return true;
+    }
+    if check.is_options_star() || !check.has_route_host_acl() {
+      return false;
     }
     static WILDCARD_ALLOW: std::sync::LazyLock<HostPatternSet> = std::sync::LazyLock::new(|| HostPatternSet::from_acl_patterns(&["*".into()]));
-    self.allows_host_with_allow(&WILDCARD_ALLOW, raw)
+    self.allows_host_with_allow(&WILDCARD_ALLOW, raw) && check.route_override_allows_host(|allow| self.allows_host_with_allow(allow, raw))
   }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
@@ -69,16 +72,30 @@ pub(super) fn config_schema() -> cordis_spec::SchemaType {
   SchemaType::object().field("allowed_hosts", allowed_hosts.optional(), false).field("deny_hosts", sa(), false).build()
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ServerHostCheckEvent;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl cordis_core::EventKey for ServerHostCheckEvent {
+  const NAME: &'static str = "server/host-check";
+  type Mode = cordis_core::SyncMode;
+  type Payload = crate::server::dispatch::EntryHostCheck;
+  type Output = Option<bool>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
   let global = std::sync::Arc::new(cfg.compile());
   let req_global = std::sync::Arc::clone(&global);
-  let req_disp = on_request!(ctx, move |p, next| {
-    let is_options_star = p.req.method().as_bytes() == b"OPTIONS" && p.req.path() == "*";
-    if matches!(p.req.headers().get_ntex_joined(&ntex::http::header::HOST), Some(std::borrow::Cow::Borrowed(h)) if req_global.allows_request_entry(h, is_options_star)) {
-      return next();
-    }
-    Box::pin(std::future::ready(Ok(Err(crate::ServerError::not_found("Not Found")))))
-  })?;
+  let req_disp = ctx.on::<ServerHostCheckEvent, _>(
+    move |p| {
+      let allowed = matches!(
+        p.req().headers().get_ntex_joined(&ntex::http::header::HOST),
+        Some(std::borrow::Cow::Borrowed(h)) if req_global.allows_request_entry(h, p)
+      );
+      Ok((!allowed).then_some(true))
+    },
+    Default::default(),
+  )?;
   let route_disp = match ctx.on::<crate::ServerRouteCheckEvent, _>(
     move |p| {
       let Some(std::borrow::Cow::Borrowed(host)) = p.req.headers().get_ntex_joined(&ntex::http::header::HOST) else {

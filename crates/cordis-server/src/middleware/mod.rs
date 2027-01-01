@@ -1,6 +1,6 @@
 //! Server middlewares: built-in `etag`, `tracing` and feature-gated `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "acl", feature = "cors", feature = "rate-limit")))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "cors", feature = "rate-limit")))]
 macro_rules! on_request {
   ($ctx:expr, $f:expr) => {
     $ctx.on_cascade_async::<crate::ServerRequestEvent, _>($f, Default::default())
