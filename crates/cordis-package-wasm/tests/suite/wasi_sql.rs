@@ -828,3 +828,32 @@ fn wasi_sql_non_tokio_drop_and_single_deadline_under_semaphore_contention() {
   .join()
   .expect("dropping SQL handles on non-Tokio thread after runtime shutdown must not panic");
 }
+
+#[tokio::test]
+async fn wasi_sql_database_name_hardening_manifest_validation_and_param_byte_limit() {
+  // 1. validate_sql_database_name rejects '.', '..', leading '.', '..' substrings, path separators, URIs, and oversized names.
+  for valid in ["app", "analytics.v1", "db_main-01", "a.b.c"] {
+    assert!(validate_sql_database_name(valid).is_ok(), "expected valid sql db name {valid:?}");
+  }
+  let oversized = "a".repeat(cordis_package_wasm::DEFAULT_MAX_SQL_DB_NAME_BYTES + 1);
+  for invalid in ["", ".", "..", ".hidden", ".env", "a..b", "..a", "a..", "a/b", "a\\b", "postgres://user:pass@host/db", "file:test.db", oversized.as_str()] {
+    assert!(validate_sql_database_name(invalid).is_err(), "expected invalid sql db name {invalid:?}");
+    let manifest = WasmPluginManifest::new("sql-bad").with_allowed_sql_databases([invalid]);
+    let err = manifest.validate().expect_err(&format!("manifest must reject invalid sql db {invalid:?}")).to_string();
+    assert!(err.contains("allowed_sql_databases"), "unexpected manifest error for {invalid:?}: {err}");
+  }
+
+  // 2. SqlStore parameter byte limit is enforced via max_param_bytes independently of max_result_bytes.
+  let backend = InMemorySqlBackend::new();
+  let small_result_wide_params = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_result_bytes(64).with_max_param_bytes(128));
+  let conn1 = small_result_wide_params.open("app").await.expect("open app");
+  let payload_96 = "x".repeat(96);
+  let exec_ok = small_result_wide_params.execute(&conn1, "INSERT", &[SqlValue::Text(payload_96), SqlValue::S64(1)]).await;
+  assert!(exec_ok.is_ok(), "96-byte param must pass when max_param_bytes=128 even if max_result_bytes=64: {exec_ok:?}");
+
+  let wide_result_small_params = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_result_bytes(4 * 1024 * 1024).with_max_param_bytes(64));
+  let conn2 = wide_result_small_params.open("app").await.expect("open app 2");
+  let payload_96_over = "y".repeat(96);
+  let err = wide_result_small_params.execute(&conn2, "INSERT", &[SqlValue::Text(payload_96_over), SqlValue::S64(2)]).await.expect_err("96-byte param must exceed max_param_bytes=64");
+  assert!(matches!(err, SqlError::LimitExceeded(ref m) if m.contains("sql parameters")), "unexpected param limit error: {err:?}");
+}

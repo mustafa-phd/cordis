@@ -12,7 +12,6 @@ use futures_util::{
   stream::{FuturesUnordered, StreamExt},
 };
 use std::{
-  fmt,
   hash::Hasher,
   sync::{
     Arc, Mutex, RwLock,
@@ -30,29 +29,7 @@ const MAX_WILDCARD_ROUTE_CACHE_ENTRIES: usize = 1_024;
 const WILDCARD_CACHE_SHARDS: usize = 16;
 const WILDCARD_CACHE_SHARD_CAP: usize = MAX_WILDCARD_ROUTE_CACHE_ENTRIES / WILDCARD_CACHE_SHARDS;
 
-/// Errors returned by [`MessagingBackend`] and `wasi:messaging@0.2.0-draft` operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MessagingError {
-  Timeout,
-  Connection(String),
-  PermissionDenied(String),
-  InvalidData(String),
-  Other(String),
-}
-
-impl fmt::Display for MessagingError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Timeout => f.write_str("messaging operation timed out"),
-      Self::Connection(msg) => write!(f, "messaging connection error: {msg}"),
-      Self::PermissionDenied(msg) => write!(f, "messaging permission denied: {msg}"),
-      Self::InvalidData(msg) => write!(f, "invalid messaging data: {msg}"),
-      Self::Other(msg) => f.write_str(msg),
-    }
-  }
-}
-
-impl std::error::Error for MessagingError {}
+pub use crate::wire::cloud::{BrokerRequestOptions, MessagingError};
 
 /// A message exchanged over [`MessagingBroker`] and `wasi:messaging@0.2.0-draft`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,27 +63,6 @@ impl BrokerMessage {
   pub fn encoded_byte_len(&self) -> usize {
     let meta_bytes: usize = self.metadata.iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
     self.data.len().saturating_add(self.topic.as_ref().map_or(0, String::len)).saturating_add(self.content_type.as_ref().map_or(0, String::len)).saturating_add(meta_bytes)
-  }
-}
-
-/// Request-reply options matching `wasi:messaging/request-reply@0.2.0-draft.request-options`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BrokerRequestOptions {
-  pub expected_replies: Option<u32>,
-  pub timeout_ms: Option<u32>,
-}
-
-impl BrokerRequestOptions {
-  pub const fn new() -> Self {
-    Self { expected_replies: None, timeout_ms: None }
-  }
-  pub const fn with_expected_replies(mut self, expected_replies: u32) -> Self {
-    self.expected_replies = Some(expected_replies);
-    self
-  }
-  pub const fn with_timeout_ms(mut self, timeout_ms: u32) -> Self {
-    self.timeout_ms = Some(timeout_ms);
-    self
   }
 }
 

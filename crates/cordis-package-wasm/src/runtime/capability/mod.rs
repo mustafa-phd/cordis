@@ -229,7 +229,11 @@ impl WasmCapabilitySet {
   pub fn with_allowed_messaging_topics<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, topics: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = topics.into_iter().collect();
     let compiled = MessagingTopicMatcher::compile(pats.iter().map(AsRef::as_ref))?;
-    extend_arc_matcher(&mut self.allowed_messaging_topics, compiled, MessagingTopicMatcher::is_empty, |dst, c| dst.merge(&c));
+    if self.allowed_messaging_topics.is_empty() {
+      self.allowed_messaging_topics = Arc::new(compiled);
+    } else {
+      Arc::make_mut(&mut self.allowed_messaging_topics).try_merge(&compiled)?;
+    }
     Ok(self)
   }
 }

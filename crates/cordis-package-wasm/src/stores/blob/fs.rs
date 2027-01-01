@@ -473,11 +473,13 @@ impl BlobWriteStream for FsBlobWriteStream {
       qs.check_put_excluding_reserved(&self.quotas, (&self.container, self.container_generation), &self.object, current_existing, self.reserved_bytes, self.written)?;
     }
     self.container_dir.rename(&self.temp_name, &self.container_dir, &self.object).map_err(|e| format!("failed to commit blob object \"{}/{}\": {e}", self.container, self.object))?;
-    cordis_fs::local::safe_open::sync_dir(&self.container_dir).map_err(|e| format!("failed to sync blob container \"{}\": {e}", self.container))?;
     self.committed = true;
-    let mut qs = lock(&self.quota_state);
-    release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
-    qs.record_put(&self.container, self.container_generation, &self.object, self.written);
+    {
+      let mut qs = lock(&self.quota_state);
+      release_active_stream(&mut self.active, &mut self.reserved_bytes, &self.container, self.container_generation, &mut qs);
+      qs.record_put(&self.container, self.container_generation, &self.object, self.written);
+    }
+    cordis_fs::local::safe_open::sync_dir(&self.container_dir).map_err(|e| format!("failed to sync blob container \"{}\": {e}", self.container))?;
     Ok(())
   }
 }

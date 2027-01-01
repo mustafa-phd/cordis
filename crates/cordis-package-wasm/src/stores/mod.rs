@@ -33,8 +33,9 @@ pub use messaging::{
 };
 #[cfg(feature = "wasi-cloud")]
 pub use sql::{
-  DEFAULT_MAX_SQL_CONCURRENT_QUERIES, DEFAULT_MAX_SQL_DB_NAME_BYTES, DEFAULT_MAX_SQL_PARAMS, DEFAULT_MAX_SQL_QUERY_BYTES, DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS, DEFAULT_MAX_SQL_RESULT_BYTES,
-  DEFAULT_MAX_SQL_RESULT_ROWS, DEFAULT_SQL_QUERY_TIMEOUT_MS, SqlBackend, SqlColumn, SqlError, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue, validate_sql_database_name,
+  DEFAULT_MAX_SQL_CONCURRENT_QUERIES, DEFAULT_MAX_SQL_DB_NAME_BYTES, DEFAULT_MAX_SQL_PARAM_BYTES, DEFAULT_MAX_SQL_PARAMS, DEFAULT_MAX_SQL_QUERY_BYTES, DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS,
+  DEFAULT_MAX_SQL_RESULT_BYTES, DEFAULT_MAX_SQL_RESULT_ROWS, DEFAULT_SQL_QUERY_TIMEOUT_MS, SqlBackend, SqlColumn, SqlError, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue,
+  validate_sql_database_name,
 };
 pub use variables::VariablesStore;
 pub use wal::PostcardWalBackend;

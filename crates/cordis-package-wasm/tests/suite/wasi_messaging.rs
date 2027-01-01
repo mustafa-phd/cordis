@@ -1822,3 +1822,39 @@ async fn wasi_messaging_barrier_concurrent_queue_group_membership_churn() {
   baseline_pub_sub.unsubscribe();
   baseline_rpc_sub.unsubscribe();
 }
+
+#[test]
+fn messaging_topic_matcher_enforces_pattern_cap_on_clamp_to_and_merge() {
+  use cordis_package_wasm::{DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS, MessagingTopicMatcher, WasmCapabilitySet};
+
+  // 256 x 256 wildcard counterexample: clamping 256 `a{i}.*` patterns against 256 `*.b{j}` patterns
+  // would produce 65,536 intersected patterns without cap enforcement.
+  let left_pats: Vec<String> = (0..DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS).map(|i| format!("a{i}.*")).collect();
+  let right_pats: Vec<String> = (0..DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS).map(|j| format!("*.b{j}")).collect();
+  let left = MessagingTopicMatcher::compile(left_pats.iter().map(String::as_str)).expect("compile 256 left wildcards");
+  let right = MessagingTopicMatcher::compile(right_pats.iter().map(String::as_str)).expect("compile 256 right wildcards");
+
+  let err = left.try_clamp_to(&right).expect_err("256x256 wildcard intersection must exceed pattern cap").to_string();
+  assert!(err.contains("exceeds maximum"), "unexpected try_clamp_to error: {err}");
+
+  // Infallible clamp_to fails closed (empty deny-all matcher) and never explodes to 65,536 patterns.
+  let clamped = left.clamp_to(&right);
+  assert!(clamped.is_empty(), "overflowing clamp_to must fail closed to empty");
+  assert_eq!(clamped.len(), 0);
+  assert!(!clamped.is_allowed("a0.b0"));
+
+  // Chained WasmCapabilitySet::with_allowed_messaging_topics enforces the pattern cap during merge.
+  let merge_err = WasmCapabilitySet::deny_all()
+    .with_allowed_messaging_topics(&left_pats)
+    .expect("first 256 patterns")
+    .with_allowed_messaging_topics(&right_pats)
+    .expect_err("merging another 256 disjoint patterns must exceed cap")
+    .to_string();
+  assert!(merge_err.contains("exceeds maximum"), "unexpected merge error: {merge_err}");
+
+  // Infallible WasmCapabilitySet::merge also fails closed when merged pattern count exceeds cap.
+  let set_a = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(&left_pats[..200]).expect("200 patterns a");
+  let set_b = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(&right_pats[..200]).expect("200 patterns b");
+  let merged = set_a.merge(&set_b);
+  assert!(merged.allowed_messaging_topics().is_empty(), "overflowing merge must fail closed to empty");
+}

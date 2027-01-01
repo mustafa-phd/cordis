@@ -511,9 +511,12 @@ impl KvBackend for PostcardWalBackend {
       return Err(format!("corrupt KV WAL {}: incomplete multi-chunk snapshot at EOF", self.path.display()));
     }
     if truncated {
-      if let Ok(trunc_file) = self.open_wal_write_file() {
-        let _ = trunc_file.set_len(offset as u64);
+      let trunc_file = self.open_wal_write_file().map_err(|e| format!("failed to open KV WAL {} for truncation: {e}", self.path.display()))?;
+      trunc_file.set_len(offset as u64).map_err(|e| format!("failed to truncate corrupt KV WAL {}: {e}", self.path.display()))?;
+      if self.sync_on_write.load(Ordering::Acquire) {
+        trunc_file.sync_data().map_err(|e| format!("failed to sync truncated KV WAL {}: {e}", self.path.display()))?;
       }
+      drop(trunc_file);
       state.file = None;
       let reopened = self.open_wal_append_file().map_err(|e| format!("failed to reopen KV WAL {}: {e}", self.path.display()))?;
       state.file = Some(reopened);
