@@ -2025,3 +2025,259 @@ fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoke
     Err(IntegrityError::RevokedKey(short_lived_signer.public_key().key_id()))
   );
 }
+
+#[test]
+fn slsa_provenance_v1_rejects_inverted_build_windows_and_allows_equal() {
+  use cordis_integrity::InTotoPredicate;
+
+  let base = sample_slsa_statement(b"build-window-ordering").predicate;
+
+  // Equal timestamps (sub-second build) in UTC and across different timezone offsets pass.
+  for (started, finished) in [("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T10:00:00Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T05:00:01-05:00")] {
+    let mut s = base.clone();
+    let meta = s.run_details.metadata.as_mut().unwrap();
+    meta.started_on = Some(started.to_owned());
+    meta.finished_on = Some(finished.to_owned());
+    s.validate().unwrap_or_else(|e| panic!("expected valid build window ({started}..={finished}), got {e:?}"));
+  }
+
+  // Single-sided timestamps (only startedOn or only finishedOn) pass.
+  let mut started_only = base.clone();
+  started_only.run_details.metadata.as_mut().unwrap().finished_on = None;
+  started_only.validate().unwrap();
+
+  let mut finished_only = base.clone();
+  finished_only.run_details.metadata.as_mut().unwrap().started_on = None;
+  finished_only.validate().unwrap();
+
+  // Inverted build windows (UTC and cross-timezone offsets) fail with Serialization error.
+  for (started, finished) in [("2026-01-01T00:01:00Z", "2026-01-01T00:00:59Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T09:59:59Z"), ("2026-01-01T05:00:00-05:00", "2026-01-01T11:59:59+02:00")] {
+    let mut s = base.clone();
+    let meta = s.run_details.metadata.as_mut().unwrap();
+    meta.started_on = Some(started.to_owned());
+    meta.finished_on = Some(finished.to_owned());
+    assert!(matches!(s.validate(), Err(IntegrityError::Serialization(_))), "expected Serialization error for inverted build window ({started}..{finished})");
+  }
+}
+
+#[test]
+fn slsa_provenance_policy_enforces_finished_on_freshness_and_byproducts() {
+  use cordis_integrity::{SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
+
+  let signer = kp(120);
+  let artifact = b"slsa-freshness-byproducts-artifact";
+  let byproduct_uri = "https://cordis.dev/builds/inv-0001/build.log";
+  let byproduct_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  let byproduct_blake3 = blake3_hash(b"hermetic-build-log-bytes").to_hex();
+
+  // sample_slsa_statement sets finished_on = "2026-01-01T00:01:00Z" = 1_767_225_660 Unix seconds.
+  let finished_ts: u64 = 1_767_225_660;
+  let now_secs: u64 = finished_ts + 300;
+
+  let mut stmt = sample_slsa_statement(artifact);
+  stmt.predicate.run_details.byproducts = vec![ResourceDescriptor {
+    name: Some("build.log".to_owned()),
+    uri: Some(byproduct_uri.to_owned()),
+    digest: BTreeMap::from([("sha256".to_owned(), byproduct_sha256.to_owned()), ("blake3".to_owned(), byproduct_blake3.clone())]),
+    media_type: Some("text/plain".to_owned()),
+    ..ResourceDescriptor::default()
+  }];
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_min_finished_on(finished_ts - 60)
+    .with_max_age_secs(600)
+    .require_byproduct_digest(byproduct_uri, "sha256", byproduct_sha256)
+    .require_byproduct_digest(byproduct_uri, "blake3", &byproduct_blake3);
+
+  // Direct verify_at and DSSE verify_slsa_provenance_v1_at pass within freshness window & exact boundaries.
+  policy.verify_at(&stmt.predicate, finished_ts).unwrap();
+  policy.verify_at(&stmt.predicate, now_secs).unwrap();
+  policy.verify_at(&stmt.predicate, finished_ts + 600).unwrap();
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+
+  // Timezone-offset finishedOn converts identically to UTC for freshness checks.
+  let mut tz_prov = stmt.predicate.clone();
+  tz_prov.run_details.metadata.as_mut().unwrap().finished_on = Some("2026-01-01T02:01:00+02:00".to_owned());
+  policy.verify_at(&tz_prov, now_secs).unwrap();
+
+  // Stale finishedOn (exceeds max_age_secs) and future-dated finishedOn fail closed.
+  assert!(matches!(policy.verify_at(&stmt.predicate, finished_ts + 601), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(policy.verify_at(&stmt.predicate, finished_ts - 1), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts + 601, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts - 1, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
+
+  // min_finished_on_unix_secs rejects older finishedOn in both verify and verify_at.
+  let min_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_min_finished_on(finished_ts + 1);
+  assert!(matches!(min_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(min_policy.verify_at(&stmt.predicate, now_secs), Err(IntegrityError::PolicyViolation(_))));
+
+  // Policy with max_age_secs fails closed when verify() is called without an explicit timestamp.
+  assert!(matches!(policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  // Missing metadata or missing finishedOn fails closed when freshness bounds are configured.
+  let mut no_meta = stmt.predicate.clone();
+  no_meta.run_details.metadata = None;
+  assert!(matches!(policy.verify_at(&no_meta, now_secs), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(min_policy.verify(&no_meta), Err(IntegrityError::PolicyViolation(_))));
+
+  let mut no_finished = stmt.predicate.clone();
+  no_finished.run_details.metadata.as_mut().unwrap().finished_on = None;
+  assert!(matches!(policy.verify_at(&no_finished, now_secs), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(min_policy.verify(&no_finished), Err(IntegrityError::PolicyViolation(_))));
+
+  // Byproduct pinning: missing URI, digest mismatch, and invalid policy hex fail closed.
+  let missing_bp_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_byproduct_digest("https://cordis.dev/builds/missing.log", "sha256", byproduct_sha256);
+  assert!(matches!(missing_bp_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  let wrong_bp_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_byproduct_digest(byproduct_uri, "sha256", "f".repeat(64));
+  assert!(matches!(wrong_bp_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+
+  for bad_hex in ["", &"A".repeat(64), "zzzz", "abc"] {
+    let bad_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_byproduct_digest(byproduct_uri, "sha256", bad_hex);
+    assert!(matches!(bad_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))), "expected PolicyViolation for byproduct hex {bad_hex:?}");
+  }
+
+  // Split-entry bypass prevention & duplicate-URI .all() semantics for byproducts.
+  let bp_only_policy = SlsaProvenancePolicy::new()
+    .allow_any_builder()
+    .allow_any_build_type()
+    .require_byproduct_digest(byproduct_uri, "sha256", byproduct_sha256)
+    .require_byproduct_digest(byproduct_uri, "blake3", &byproduct_blake3);
+
+  let mut split_prov = stmt.predicate.clone();
+  split_prov.run_details.byproducts = vec![
+    ResourceDescriptor { uri: Some(byproduct_uri.to_owned()), digest: BTreeMap::from([("sha256".to_owned(), byproduct_sha256.to_owned())]), ..ResourceDescriptor::default() },
+    ResourceDescriptor { uri: Some(byproduct_uri.to_owned()), digest: BTreeMap::from([("blake3".to_owned(), byproduct_blake3.clone())]), ..ResourceDescriptor::default() },
+  ];
+  assert!(matches!(bp_only_policy.verify(&split_prov), Err(IntegrityError::PolicyViolation(_))));
+
+  split_prov.run_details.byproducts.push(ResourceDescriptor {
+    uri: Some(byproduct_uri.to_owned()),
+    digest: BTreeMap::from([("sha256".to_owned(), byproduct_sha256.to_owned()), ("blake3".to_owned(), byproduct_blake3.clone())]),
+    ..ResourceDescriptor::default()
+  });
+  assert!(matches!(bp_only_policy.verify(&split_prov), Err(IntegrityError::PolicyViolation(_))));
+
+  split_prov.run_details.byproducts = vec![
+    ResourceDescriptor {
+      uri: Some(byproduct_uri.to_owned()),
+      digest: BTreeMap::from([("sha256".to_owned(), byproduct_sha256.to_owned()), ("blake3".to_owned(), byproduct_blake3.clone())]),
+      ..ResourceDescriptor::default()
+    },
+    ResourceDescriptor {
+      uri: Some(byproduct_uri.to_owned()),
+      digest: BTreeMap::from([("sha256".to_owned(), byproduct_sha256.to_owned()), ("blake3".to_owned(), byproduct_blake3)]),
+      ..ResourceDescriptor::default()
+    },
+  ];
+  bp_only_policy.verify(&split_prov).unwrap();
+
+  #[cfg(feature = "ledger")]
+  {
+    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance};
+    let mut ledger = IntegrityLedger::new();
+    anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+    assert!(matches!(
+      anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, finished_ts + 601, Some("cordis-plugin.wasm"), artifact, &policy),
+      Err(IntegrityError::PolicyViolation(_))
+    ));
+    assert_eq!(ledger.total_count(), 1);
+  }
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn verify_slsa_provenance_v1_with_log_inclusion_enforces_freshness_and_byproducts() {
+  use cordis_integrity::{AttestationLogInclusion, IntegrityLedger, SlsaProvenancePolicy, VerifyPolicy, anchor_verified_slsa_provenance, verify_slsa_provenance_v1_with_log_inclusion};
+
+  let signer = kp(121);
+  let log_signer = kp(122);
+  let witness_1 = kp(123);
+  let witness_2 = kp(124);
+  let witness_3 = kp(125);
+
+  // finished_on = "2026-01-01T00:01:00Z" = 1_767_225_660.
+  let finished_ts: u64 = 1_767_225_660;
+  let sign_time: u64 = finished_ts + 120;
+  let far_future: u64 = finished_ts + 100_000;
+
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(signer.public_key().clone(), Some(finished_ts - 600), Some(finished_ts + 3_600), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let mut witness_store = TrustStore::new();
+  for w in [&witness_1, &witness_2, &witness_3] {
+    witness_store.insert_with_roles(w.public_key().clone(), KeyRoles::WITNESS).unwrap();
+  }
+
+  let artifact = b"slsa-log-inclusion-freshness-byproducts";
+  let byproduct_uri = "https://cordis.dev/builds/inv-0001/sbom.cdx.json";
+  let byproduct_blake3 = blake3_hash(b"sbom-payload").to_hex();
+
+  let mut stmt = sample_slsa_statement(artifact);
+  stmt.predicate.run_details.byproducts = vec![ResourceDescriptor {
+    name: Some("sbom.cdx.json".to_owned()),
+    uri: Some(byproduct_uri.to_owned()),
+    digest: BTreeMap::from([("blake3".to_owned(), byproduct_blake3.clone())]),
+    ..ResourceDescriptor::default()
+  }];
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_min_finished_on(finished_ts)
+    .with_max_age_secs(300)
+    .require_byproduct_digest(byproduct_uri, "blake3", &byproduct_blake3);
+
+  let mut ledger = IntegrityLedger::new();
+  let (_, _, entry) = anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, sign_time, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+  let entry = entry.clone();
+  let proof = ledger.merkle_inclusion_proof(entry.seq).unwrap();
+
+  // Checkpoint with median witness timestamp = finished_ts + 200 (within max_age_secs = 300).
+  let mut cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  cp.cosign(witness_1.secret_key(), "w1", finished_ts + 150).unwrap();
+  cp.cosign(witness_2.secret_key(), "w2", finished_ts + 200).unwrap();
+  cp.cosign(witness_3.secret_key(), "w3", finished_ts + 260).unwrap();
+
+  let cp_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(3).at(far_future);
+  let inc = AttestationLogInclusion { entry: &entry, inclusion_proof: &proof, checkpoint: &cp, checkpoint_policy: &cp_policy };
+
+  let (_, verified_stmt, log_ts) = verify_slsa_provenance_v1_with_log_inclusion(&env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &policy, &inc).unwrap();
+  assert_eq!(verified_stmt, stmt);
+  assert_eq!(log_ts, finished_ts + 200);
+
+  // Tighter max_age_secs (< 200s) fails closed against log_timestamp.
+  let stale_policy = policy.clone().with_max_age_secs(199);
+  assert!(matches!(
+    verify_slsa_provenance_v1_with_log_inclusion(&env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &stale_policy, &inc),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
+
+  // Wrong byproduct digest fails closed during log-inclusion verification.
+  let bad_bp_policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .with_max_age_secs(300)
+    .require_byproduct_digest(byproduct_uri, "blake3", "f".repeat(64));
+  assert!(matches!(
+    verify_slsa_provenance_v1_with_log_inclusion(&env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &bad_bp_policy, &inc),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
+
+  // Checkpoint whose median witness timestamp precedes finished_on rejects future-dated finishedOn.
+  let mut cp_early = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+  cp_early.cosign(witness_1.secret_key(), "w1", finished_ts - 10).unwrap();
+  let cp_early_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(1).at(far_future);
+  let early_inc = AttestationLogInclusion { entry: &entry, inclusion_proof: &proof, checkpoint: &cp_early, checkpoint_policy: &cp_early_policy };
+  assert!(matches!(
+    verify_slsa_provenance_v1_with_log_inclusion(&env, &store, KeyRoles::WASM_PLUGIN, Some("cordis-plugin.wasm"), artifact, &policy, &early_inc),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
+}
