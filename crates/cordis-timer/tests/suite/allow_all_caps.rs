@@ -1,8 +1,8 @@
 use crate::common::{ActiveGuard, ms, recv_msg, wait_notified};
 use cordis_core::Context;
 use cordis_timer::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerFailedEvent, TimerRemovalReason,
-  TimerRemovedEvent, TimerSchedule, TimerService,
+  BackfillRequest, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DrainOutcome, FailurePolicy, JobContext, JobOptions, JobOptionsUpdate, OverlapPolicy, ScheduleError, TimerFailedEvent,
+  TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -729,4 +729,106 @@ async fn immediate_schedule_in_after_drain_never_returns_draining() {
     h_new.cancel();
     root.fiber().dispose().await.unwrap();
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn allow_all_completion_drains_queued_buffer_one_backfill_below_concurrency_cap() {
+  let root = Context::new();
+  let timer = TimerService;
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(bool, i64, Arc<Notify>)>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(bool, i64)>();
+
+  let handle = timer
+    .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(4), move |jctx: JobContext| {
+      let stx = started_tx.clone();
+      let dtx = done_tx.clone();
+      async move {
+        let gate = Arc::new(Notify::new());
+        let _ = stx.send((jctx.is_backfill(), jctx.scheduled_fire_time_ms(), Arc::clone(&gate)));
+        gate.notified().await;
+        let _ = dtx.send((jctx.is_backfill(), jctx.scheduled_fire_time_ms()));
+      }
+    })
+    .unwrap();
+
+  // Start 1 active AllowAll run (prev = 1 < max_concurrent_runs = 4).
+  assert!(handle.trigger());
+  let (is_bf1, _, gate1) = recv_msg(&mut started_rx, "initial AllowAll run start").await;
+  assert!(!is_bf1);
+
+  // Queue a BufferOne backfill while run #1 is active: 1 entry is buffered, the rest are skipped.
+  let out = handle.backfill(BackfillRequest::new(10_000, 130_000).with_overlap(OverlapPolicy::BufferOne)).unwrap();
+  assert_eq!(out.scheduled_times_ms, vec![10_000]);
+  assert_eq!(out.skipped, 2);
+
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "BufferOne backfill must wait for active AllowAll run");
+
+  // Completing run #1 drops concurrency 1 -> 0 and must immediately re-enqueue and run the buffered backfill.
+  gate1.notify_one();
+  let (done_bf1, _) = recv_msg(&mut done_rx, "initial AllowAll run completion").await;
+  assert!(!done_bf1);
+
+  let (is_bf2, bf_ts, gate2) = recv_msg(&mut started_rx, "queued BufferOne backfill start").await;
+  assert!(is_bf2);
+  assert_eq!(bf_ts, 10_000);
+  gate2.notify_one();
+  assert_eq!(recv_msg(&mut done_rx, "queued BufferOne backfill completion").await, (true, 10_000));
+  assert_eq!(handle.runs(), 2);
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn allow_all_switched_to_buffer_one_drains_buffered_trigger_and_unblocks_future_triggers() {
+  let root = Context::new();
+  let timer = TimerService;
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(4), move || {
+      let stx = started_tx.clone();
+      let dtx = done_tx.clone();
+      async move {
+        let gate = Arc::new(Notify::new());
+        let _ = stx.send(Arc::clone(&gate));
+        gate.notified().await;
+        let _ = dtx.send(());
+      }
+    })
+    .unwrap();
+
+  // Start 1 active AllowAll run (prev = 1 < max_concurrent_runs = 4).
+  assert!(handle.trigger());
+  let gate1 = recv_msg(&mut started_rx, "initial AllowAll run start").await;
+
+  // Switch the running job to BufferOne and buffer a manual trigger.
+  handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::BufferOne)).unwrap();
+  assert!(handle.trigger(), "first trigger under BufferOne while running must be buffered");
+  assert!(!handle.trigger(), "second trigger while BufferOne already has a buffered trigger must return false");
+
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "buffered trigger must wait for active run");
+
+  // Completing run #1 drops concurrency 1 -> 0 and must execute the buffered trigger.
+  gate1.notify_one();
+  recv_msg(&mut done_rx, "initial AllowAll run completion").await;
+
+  let gate2 = recv_msg(&mut started_rx, "buffered trigger run start").await;
+  gate2.notify_one();
+  recv_msg(&mut done_rx, "buffered trigger run completion").await;
+  assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
+  assert_eq!(handle.runs(), 2);
+
+  // Subsequent trigger() calls must work normally (not permanently return false).
+  assert!(handle.trigger(), "subsequent trigger after buffered run must succeed");
+  let gate3 = recv_msg(&mut started_rx, "subsequent trigger run start").await;
+  gate3.notify_one();
+  recv_msg(&mut done_rx, "subsequent trigger run completion").await;
+  assert_eq!(handle.runs(), 3);
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
 }
