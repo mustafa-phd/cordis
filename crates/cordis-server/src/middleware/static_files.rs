@@ -103,9 +103,8 @@ mod native {
   use super::{DotfilesPolicy, StaticConfig};
   use crate::http::sanitized_header_value;
   use crate::response::FinalizedBody;
-  use crate::response::file::native::{
-    ConfinedRoot, FileProbeBatch, FileServePolicy, RequestFileParams, RootCache, SegBuf, apply_file_outcome, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status,
-    prepare_file_outcome, push_segments, request_file_params, resolve_confined_root, resolve_root_url, retry_fs_transient, validate_rel_path,
+  use crate::response::file_serving::{
+    ConfinedRoot, ConfinedRootCache, FileProbeBatch, FileRequest, SegBuf, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status, push_segments, retry_fs_transient, validate_rel_path,
   };
   use crate::server::router::prefix_from_path;
   use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
@@ -117,9 +116,7 @@ mod native {
   use url::Url;
 
   struct State {
-    fs: Fs,
-    root: Url,
-    root_cache: RootCache,
+    root_cache: ConfinedRootCache,
     prefix: String,
     cfg: StaticConfig,
     index_segs: Vec<Box<[Box<str>]>>,
@@ -145,7 +142,7 @@ mod native {
     let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
     let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
     let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
-    let root = resolve_root_url(&cfg.root)?;
+    let root_cache = ConfinedRootCache::new(fs, &cfg.root)?;
     let prefix = srv.resolve_intercept().path.map_or_default(prefix_from_path);
     let has_excludes = !cfg.exclude.is_empty();
     let cache_control_hv = cfg.cache_control.then(|| HeaderValue::from_str(&format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" })).ok()).flatten();
@@ -154,20 +151,7 @@ mod native {
     let index_segs = cfg.index.iter().map(|i| i.split('/').filter(|s| !s.is_empty()).map(Box::from).collect()).collect();
     let extensions = cfg.extensions.iter().map(|x| Box::from(x.trim_start_matches('.'))).collect();
     let spa_fallback = cfg.spa_fallback.as_deref().map(|fb| (fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").map(Box::from).collect(), fb.ends_with('/')));
-    let st = Arc::new(State {
-      fs,
-      root,
-      root_cache: RootCache::new(None),
-      prefix,
-      excludes: GlobMatcher::new(&cfg.exclude),
-      has_excludes,
-      index_segs,
-      extensions,
-      spa_fallback,
-      cache_control_hv,
-      custom_headers,
-      cfg,
-    });
+    let st = Arc::new(State { root_cache, prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, index_segs, extensions, spa_fallback, cache_control_hv, custom_headers, cfg });
     srv.all(
       ctx,
       "/*path",
@@ -201,44 +185,33 @@ mod native {
     if let Err(e) = check_segments_access(segs, &st.excludes, st.has_excludes, st.cfg.dotfiles) {
       return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
-    let Ok(mut confined) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
-    let RequestFileParams { req_hdrs, is_head, pre_buf, pre_len, inline_limit } = request_file_params(Some(&req), st.cfg.precompressed);
-    let policy = FileServePolicy { etag: st.cfg.etag, last_modified: st.cfg.last_modified, accept_ranges: st.cfg.accept_ranges, content_type: None };
-    let outcome = loop {
-      let rctx = ResolveCtx { st, confined: &confined, pre_encs: &pre_buf[..pre_len], inline_limit };
-      match retry_fs_transient(|| async {
-        match rctx.resolve(segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
-          ResolveOutcome::RedirectDir => Ok(None),
-          ResolveOutcome::File(f) => prepare_file_outcome(&confined.fs, req_hdrs, is_head, &policy, f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
-        }
-      })
-      .await
-      {
-        Ok(Some(outcome)) => break outcome,
-        Ok(None) => {
-          let base = raw_path.trim_start_matches('/');
-          let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
-          res.finish_with(
-            |d| {
-              d.set_status(301);
-              d.headers.set_sanitized("location", &loc);
-            },
-            FinalizedBody::Empty,
-          );
-          return Ok(None);
-        }
-        Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::InterceptDenied | FsErrorCode::VersionMismatch) && confined.invalidate_if_skipped() => {
-          let Ok(revalidated) = resolve_confined_root(&st.fs, &st.root, Some(&st.root_cache)).await else { return empty(500) };
-          if revalidated.root != confined.root {
-            confined = revalidated;
-            continue;
-          }
-          return map_fs_error(e.code, st.cfg.fallthrough, next).await;
-        }
-        Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
+    let Ok(confined) = st.root_cache.resolve().await else { return empty(500) };
+    let file_req = FileRequest::new(Some(&req), st.cfg.precompressed, st.cfg.etag, st.cfg.last_modified, st.cfg.accept_ranges, None);
+    let rctx = ResolveCtx { st, confined: &confined, pre_encs: file_req.pre_encs(), inline_limit: file_req.inline_limit() };
+    let outcome = match retry_fs_transient(|| async {
+      match rctx.resolve(segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await? {
+        ResolveOutcome::RedirectDir => Ok(None),
+        ResolveOutcome::File(f) => file_req.prepare(confined.fs(), f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
       }
+    })
+    .await
+    {
+      Ok(Some(outcome)) => outcome,
+      Ok(None) => {
+        let base = raw_path.trim_start_matches('/');
+        let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
+        res.finish_with(
+          |d| {
+            d.set_status(301);
+            d.headers.set_sanitized("location", &loc);
+          },
+          FinalizedBody::Empty,
+        );
+        return Ok(None);
+      }
+      Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
     };
-    apply_file_outcome(outcome, &res, st.cfg.accept_ranges, st.cfg.precompressed, st.cache_control_hv.as_ref(), None, &st.custom_headers);
+    outcome.apply(&res, st.cfg.accept_ranges, st.cfg.precompressed, st.cache_control_hv.as_ref(), None, &st.custom_headers);
     Ok(None)
   }
   fn check_segments_access(segs: &[&str], excludes: &GlobMatcher, has_excludes: bool, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
@@ -263,7 +236,7 @@ mod native {
   }
   impl ResolveCtx<'_> {
     fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
-      let (root_str, root_trimmed, err_excl) = (self.confined.root.as_str(), self.confined.root.as_str().trim_end_matches('/'), || FsError::new(FsErrorCode::NotFound, None, "excluded"));
+      let (root_str, root_trimmed, err_excl) = (self.confined.root().as_str(), self.confined.root().as_str().trim_end_matches('/'), || FsError::new(FsErrorCode::NotFound, None, "excluded"));
       for url in std::iter::once(logical).chain((canonical.as_str() != logical.as_str()).then_some(canonical)) {
         let s = url.as_str();
         if let Some(enc) = s.strip_prefix(root_str) {
@@ -281,33 +254,28 @@ mod native {
       }
       Ok(())
     }
-    fn eval_probe_batch(&self, mut batch: FileProbeBatch, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
-      for ((logical_idx, precompressed), res) in batch.meta.into_iter().zip(results) {
-        match res {
-          Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(&batch.logical_urls[logical_idx], &r.url) {
-            Ok(()) => {
-              let logical = batch.logical_urls.swap_remove(logical_idx);
-              return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed }))));
-            }
-            Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
-            Err(_) => {}
-          },
+    fn eval_probe_batch(&self, batch: FileProbeBatch, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<ResolveOutcome>, FsError> {
+      let matched = batch.select_match(results, |logical, precompressed, res| match res {
+        Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(logical, &r.url) {
+          Ok(()) => Ok(Some(r)),
+          Err(e) if e.code == FsErrorCode::PermissionDenied => Err(e),
+          Err(_) => Ok(None),
+        },
+        Err(e)
+          if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy)
+            || (precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)) =>
+        {
           Err(e)
-            if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy)
-              || (precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)) =>
-          {
-            return Err(e);
-          }
-          _ => {}
         }
-      }
-      Ok(None)
+        _ => Ok(None),
+      })?;
+      Ok(matched.map(|(logical, r, precompressed)| ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed }))))
     }
     async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<ResolveOutcome>, FsError> {
       let mut batch = FileProbeBatch::new();
       urls.into_iter().for_each(|u| batch.push_variants(u, self.pre_encs));
-      bail_if!(batch.probe_urls.is_empty(), Ok(None));
-      let results = self.confined.fs.resolve_and_open_batch(&batch.probe_urls, StatOptions::default(), self.inline_limit).await?;
+      bail_if!(batch.is_empty(), Ok(None));
+      let results = self.confined.fs().resolve_and_open_batch(batch.probe_urls(), StatOptions::default(), self.inline_limit).await?;
       self.eval_probe_batch(batch, results)
     }
     async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> {
@@ -322,14 +290,12 @@ mod native {
       }
     }
     async fn resolve_phase<S: AsRef<str>>(&self, segs: &[S], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
-      let (fs, root, not_found) = (&self.confined.fs, &self.confined.root, || FsError::new(FsErrorCode::NotFound, None, "not found"));
+      let (fs, root, not_found) = (self.confined.fs(), self.confined.root(), || FsError::new(FsErrorCode::NotFound, None, "not found"));
       let t = push_segments(root, segs)?;
       let (pre_batch, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
         let mut batch = FileProbeBatch::single(t.clone(), self.pre_encs);
-        let total = batch.probe_urls.len();
-        let mut results = fs.resolve_and_open_batch(&batch.probe_urls, StatOptions::default(), self.inline_limit).await?;
-        let direct_res = if results.len() >= total { results.swap_remove(total - 1) } else { Err(not_found()) };
-        batch.meta.pop();
+        let mut results = fs.resolve_and_open_batch(batch.probe_urls(), StatOptions::default(), self.inline_limit).await?;
+        let direct_res = batch.take_last_result(&mut results).unwrap_or_else(|| Err(not_found()));
         (batch, results, direct_res)
       } else {
         let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
