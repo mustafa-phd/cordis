@@ -437,7 +437,7 @@ impl DailyTimeIntervalTrigger {
     }
 
     // 2. Fall-back fold approaching: check earliest slot in the fold whose second pass is >= target.
-    if init_seg.next_offset_secs < init_seg.offset_secs && self.dst_policy.fold != DstFoldPolicy::First {
+    if init_seg.next_offset_secs < init_seg.offset_secs && self.dst_policy.fold != DstFoldPolicy::First && best.is_none_or(|b| i128::from(b) > i128::from(init_seg.end_utc) * 1_000) {
       let fold_start_local = i128::from(init_seg.end_utc) * 1_000 + i128::from(init_seg.next_offset_secs) * 1_000;
       let fold_end_local = i128::from(init_seg.end_utc) * 1_000 + i128::from(init_seg.offset_secs) * 1_000;
       let search_start = (i128::from(target) + i128::from(init_seg.next_offset_secs) * 1_000).max(fold_start_local);

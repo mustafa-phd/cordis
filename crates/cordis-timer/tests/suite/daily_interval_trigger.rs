@@ -276,6 +276,39 @@ mod tz {
     assert_eq!(bound.as_trigger().next_fire_ms(&TriggerContext::initial(utc_ms(2025, 11, 2, 4, 30, 0))), Some(utc_ms(2025, 11, 2, 6, 0, 0)));
     assert_eq!(bound.as_trigger().next_fire_ms(&TriggerContext::initial(i64::MAX)), None);
   }
+
+  #[test]
+  fn daily_trigger_summer_dst_skips_redundant_fold_probe_and_preserves_second_pass() {
+    // America/New_York 2025 summer EDT segment ends at 2025-11-02 06:00:00 UTC (fall-back fold 01:00..02:00).
+    let summer = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(9, 0, 0).unwrap(), TimeOfDay::new(10, 0, 0).unwrap(), 30).unwrap().in_timezone("America/New_York").unwrap();
+    for fold in [DstFoldPolicy::First, DstFoldPolicy::Second, DstFoldPolicy::Both] {
+      let trig = summer.clone().with_dst_policy(DstPolicy::default().with_fold(fold));
+      // Mid-summer query (2025-07-15 12:30 UTC = 08:30 EDT) resolves well before init_seg.end_utc * 1_000.
+      assert_eq!(collect_runs(&trig, utc_ms(2025, 7, 15, 12, 30, 0), 3), vec![utc_ms(2025, 7, 15, 13, 0, 0), utc_ms(2025, 7, 15, 13, 30, 0), utc_ms(2025, 7, 15, 14, 0, 0)]);
+    }
+
+    // Window entirely inside the fold (01:15..01:45): when queried at 05:50 UTC (01:50 EDT, late first pass),
+    // Step 1 finds the next day's slot (> init_seg.end_utc * 1_000), so Step 2 must still return the second pass (06:15 UTC = 01:15 EST).
+    let fold_only = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(1, 15, 0).unwrap(), TimeOfDay::new(1, 45, 0).unwrap(), 30).unwrap().in_timezone("America/New_York").unwrap();
+    for fold in [DstFoldPolicy::Second, DstFoldPolicy::Both] {
+      let trig = fold_only.clone().with_dst_policy(DstPolicy::default().with_fold(fold));
+      assert_eq!(collect_runs(&trig, utc_ms(2025, 11, 2, 5, 50, 0), 3), vec![utc_ms(2025, 11, 2, 6, 15, 0), utc_ms(2025, 11, 2, 6, 45, 0), utc_ms(2025, 11, 3, 6, 15, 0)]);
+    }
+    // Under DstFoldPolicy::First, second pass is skipped and next fire is the following day (01:15 EST = 06:15 UTC).
+    let fold_first = fold_only.with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::First));
+    assert_eq!(collect_runs(&fold_first, utc_ms(2025, 11, 2, 5, 50, 0), 2), vec![utc_ms(2025, 11, 3, 6, 15, 0), utc_ms(2025, 11, 3, 6, 45, 0)]);
+
+    // Exact transition boundary:
+    // - At 04:45 UTC (00:45 EDT) under Second, Step 1 resolves 01:00 to 06:00 UTC (== init_seg.end_utc * 1_000) and skips Step 2.
+    // - At 05:45 UTC (01:45 EDT) under Second/Both, Step 1 lands on the next day (> init_seg.end_utc * 1_000) and Step 2 returns 06:00 UTC.
+    let at_boundary = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(1, 0, 0).unwrap(), TimeOfDay::new(1, 30, 0).unwrap(), 30).unwrap().in_timezone("America/New_York").unwrap();
+    let boundary_second = at_boundary.clone().with_dst_policy(DstPolicy::default().with_fold(DstFoldPolicy::Second));
+    assert_eq!(collect_runs(&boundary_second, utc_ms(2025, 11, 2, 4, 45, 0), 3), vec![utc_ms(2025, 11, 2, 6, 0, 0), utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 11, 3, 6, 0, 0)]);
+    for fold in [DstFoldPolicy::Second, DstFoldPolicy::Both] {
+      let trig = at_boundary.clone().with_dst_policy(DstPolicy::default().with_fold(fold));
+      assert_eq!(collect_runs(&trig, utc_ms(2025, 11, 2, 5, 45, 0), 3), vec![utc_ms(2025, 11, 2, 6, 0, 0), utc_ms(2025, 11, 2, 6, 30, 0), utc_ms(2025, 11, 3, 6, 0, 0)]);
+    }
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
