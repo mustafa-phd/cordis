@@ -230,34 +230,18 @@ fn run_linux_inotify_reader(
         }
       }
     }
-    if rem.contains(ReadFlags::CREATE) {
-      rem.remove(ReadFlags::CREATE);
-      for p in take_paths(!rem.is_empty()) {
-        emit(Event::new(EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::DELETE) {
-      rem.remove(ReadFlags::DELETE);
-      for p in take_paths(!rem.is_empty()) {
-        emit(Event::new(EventKind::Remove(if is_dir { RK::Folder } else { RK::File })).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::DELETE_SELF) {
-      rem.remove(ReadFlags::DELETE_SELF);
-      for p in take_paths(!rem.is_empty()) {
-        emit(Event::new(EventKind::Remove(RK::Folder)).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::MODIFY) {
-      rem.remove(ReadFlags::MODIFY);
-      for p in take_paths(!rem.is_empty()) {
-        emit(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(p));
-      }
-    }
-    if rem.contains(ReadFlags::ATTRIB) {
-      rem.remove(ReadFlags::ATTRIB);
-      for p in take_paths(false) {
-        emit(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::Any))).add_path(p));
+    for (flag, kind) in [
+      (ReadFlags::CREATE, EventKind::Create(if is_dir { CreateKind::Folder } else { CreateKind::File })),
+      (ReadFlags::DELETE, EventKind::Remove(if is_dir { RK::Folder } else { RK::File })),
+      (ReadFlags::DELETE_SELF, EventKind::Remove(RK::Folder)),
+      (ReadFlags::MODIFY, EventKind::Modify(MK::Data(DataChange::Any))),
+      (ReadFlags::ATTRIB, EventKind::Modify(MK::Metadata(MetadataKind::Any))),
+    ] {
+      if rem.contains(flag) {
+        rem.remove(flag);
+        for p in take_paths(!rem.is_empty()) {
+          emit(Event::new(kind).add_path(p));
+        }
       }
     }
     ControlFlow::Continue(())

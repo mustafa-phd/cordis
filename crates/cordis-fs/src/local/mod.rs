@@ -79,7 +79,7 @@ pub mod safe_open {
   pub use cordis_integrity::fs_confinement::CapMetadataExt;
   pub use cordis_integrity::fs_confinement::{
     BoundedReadError, CapDir, PathTarget, SafeOpenOptions, create_dir_all_nofollow as create_dir_all_nofollow_temp, has_trailing_separator, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir,
-    open_path_nofollow, open_regular_file_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow,
+    open_path_nofollow, open_regular_file_in_dir, read_bounded_file_into, rename_noreplace, split_anchor_comps, sweep_temp_files, sync_dir, walk_dirs_nofollow,
   };
 }
 #[cfg(not(target_arch = "wasm32"))]

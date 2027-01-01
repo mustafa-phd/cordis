@@ -1,5 +1,5 @@
 use super::*;
-use crate::fs_confinement::open_dir_step;
+use crate::fs_confinement::{open_dir_step, sweep_temp_files};
 use std::io::ErrorKind;
 
 impl PosixTileStore {
@@ -40,6 +40,7 @@ impl PosixTileStore {
     let mut found_data: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
     let mut superseded_pdirs: Vec<PathBuf> = Vec::new();
     let _ = self.root.with_dir(&base, false, |tile_dir| {
+      let _ = sweep_temp_files(tile_dir, ".tmp.");
       let mut scan = |seg: &str, on_active: &mut dyn FnMut(u64, PathBuf, PathBuf)| {
         if let Ok(sub) = open_dir_step(tile_dir, OsStr::new(seg), false) {
           Self::scan_wal_tree(&sub, &base.join(seg), 0, &mut |idx, full_exists, pdir, wal_rel| {
@@ -63,6 +64,7 @@ impl PosixTileStore {
     Ok(())
   }
   fn scan_wal_tree(dir: &CapDir, rel_dir: &Path, acc: u64, on_wal: &mut impl FnMut(u64, bool, PathBuf, PathBuf)) {
+    let _ = sweep_temp_files(dir, ".tmp.");
     let Ok(entries) = dir.entries() else { return };
     for entry in entries.flatten() {
       let Ok(ft) = entry.file_type() else { continue };
@@ -81,12 +83,14 @@ impl PosixTileStore {
         && let Some(chunk) = parse_3_digits(stem.as_bytes())
         && let Some(idx) = acc.checked_mul(1000).and_then(|v| v.checked_add(chunk))
         && let Ok(pdir_cap) = open_dir_step(dir, &name, false)
-        && pdir_cap.symlink_metadata(Path::new(WAL_FILE_NAME)).is_ok_and(|m| m.is_file())
       {
-        let full_exists = dir.symlink_metadata(Path::new(stem)).is_ok_and(|m| m.is_file());
-        let pdir_rel = rel_dir.join(&name);
-        let wal_rel = wal_rel_for_pdir(&pdir_rel);
-        on_wal(idx, full_exists, pdir_rel, wal_rel);
+        let _ = sweep_temp_files(&pdir_cap, ".tmp.");
+        if pdir_cap.symlink_metadata(Path::new(WAL_FILE_NAME)).is_ok_and(|m| m.is_file()) {
+          let full_exists = dir.symlink_metadata(Path::new(stem)).is_ok_and(|m| m.is_file());
+          let pdir_rel = rel_dir.join(&name);
+          let wal_rel = wal_rel_for_pdir(&pdir_rel);
+          on_wal(idx, full_exists, pdir_rel, wal_rel);
+        }
       }
     }
   }

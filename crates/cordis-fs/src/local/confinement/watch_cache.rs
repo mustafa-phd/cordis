@@ -406,34 +406,14 @@ impl RootWatchHub {
         Some(RootWatchGuard { id, paths })
       }
       Err((to_unwatch, drop_watcher)) => {
-        if !drop_watcher && let Some(nw) = watcher_slot.as_mut() {
-          for p in &to_unwatch {
-            #[cfg(target_os = "linux")]
-            nw.unwatch_path(p);
-            #[cfg(not(target_os = "linux"))]
-            let _ = nw.unwatch(p);
-          }
-        }
-        let dropped = if drop_watcher {
-          #[cfg(target_os = "linux")]
-          if let Some(nw) = watcher_slot.as_ref() {
-            nw.signal_shutdown();
-          }
-          watcher_slot.take()
-        } else {
-          None
-        };
-        drop(watcher_slot);
-        drop(dropped);
+        Self::release_watches(watcher_slot, &to_unwatch, drop_watcher);
         None
       }
     }
   }
-  fn unregister(&self, id: u64, paths: &[PathBuf]) {
-    let mut watcher_slot = lock(&self.watcher);
-    let (to_unwatch, should_drop) = lock(&self.registry).remove_refs(id, paths);
+  fn release_watches(mut watcher_slot: std::sync::MutexGuard<'_, Option<PlatformRootWatcher>>, to_unwatch: &[PathBuf], should_drop: bool) {
     if !should_drop && let Some(nw) = watcher_slot.as_mut() {
-      for p in &to_unwatch {
+      for p in to_unwatch {
         #[cfg(target_os = "linux")]
         nw.unwatch_path(p);
         #[cfg(not(target_os = "linux"))]
@@ -451,6 +431,11 @@ impl RootWatchHub {
     };
     drop(watcher_slot);
     drop(dropped);
+  }
+  fn unregister(&self, id: u64, paths: &[PathBuf]) {
+    let watcher_slot = lock(&self.watcher);
+    let (to_unwatch, should_drop) = lock(&self.registry).remove_refs(id, paths);
+    Self::release_watches(watcher_slot, &to_unwatch, should_drop);
   }
 }
 

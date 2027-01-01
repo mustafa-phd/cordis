@@ -351,119 +351,109 @@ struct AttestationValueSeed<'a> {
   depth: usize,
 }
 
+impl<'a> AttestationValueSeed<'a> {
+  #[inline]
+  fn check_depth<E: de::Error>(self) -> Result<(), E> {
+    if self.depth >= self.limits.max_depth {
+      return Err(de::Error::custom(depth_exceeded_err(self.limits.max_depth)));
+    }
+    Ok(())
+  }
+  #[inline]
+  fn seq_seed(self) -> AttestationSeqSeed<'a> {
+    AttestationSeqSeed { limits: self.limits, budget: self.budget, child_depth: self.depth + 1 }
+  }
+  #[inline]
+  fn map_seed(self) -> AttestationMapSeed<'a> {
+    AttestationMapSeed { limits: self.limits, budget: self.budget, child_depth: self.depth + 1 }
+  }
+}
+
+struct HumanVisitor<'a>(AttestationValueSeed<'a>);
+impl<'de> Visitor<'de> for HumanVisitor<'_> {
+  type Value = AttestationValue;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a valid JSON attestation value")
+  }
+  fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, 4, self.0.limits)?;
+    Ok(AttestationValue::Null)
+  }
+  fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+    self.visit_unit()
+  }
+  fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, if v { 4 } else { 5 }, self.0.limits)?;
+    Ok(AttestationValue::Bool(v))
+  }
+  fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, i64_decimal_len(v), self.0.limits)?;
+    Ok(AttestationValue::Int(v))
+  }
+  fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, u64_decimal_len(v), self.0.limits)?;
+    Ok(AttestationValue::Uint(v))
+  }
+  fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+    let len = float_encoded_len(v).ok_or_else(|| E::custom("non-finite float in attestation value"))?;
+    charge_budget(self.0.budget, len, self.0.limits)?;
+    Ok(AttestationValue::Float(v))
+  }
+  fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, json_str_encoded_len(v), self.0.limits)?;
+    Ok(AttestationValue::String(v.to_owned()))
+  }
+  fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+    charge_budget(self.0.budget, json_str_encoded_len(&v), self.0.limits)?;
+    Ok(AttestationValue::String(v))
+  }
+  fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+    self.0.check_depth()?;
+    self.0.seq_seed().visit_seq(seq).map(AttestationValue::Array)
+  }
+  fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+    self.0.check_depth()?;
+    self.0.map_seed().visit_map(map).map(AttestationValue::Object)
+  }
+}
+
+struct BinaryVisitor<'a>(AttestationValueSeed<'a>);
+impl<'de> Visitor<'de> for BinaryVisitor<'_> {
+  type Value = AttestationValue;
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("a binary tagged AttestationValue")
+  }
+  fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+    let (tag, variant) = data.variant::<u32>()?;
+    let hv = HumanVisitor(self.0);
+    match tag {
+      0 => {
+        variant.unit_variant()?;
+        hv.visit_unit()
+      }
+      1 => hv.visit_bool(variant.newtype_variant()?),
+      2 => hv.visit_i64(variant.newtype_variant()?),
+      3 => hv.visit_u64(variant.newtype_variant()?),
+      4 => hv.visit_f64(variant.newtype_variant()?),
+      5 => variant.newtype_variant_seed(AttestationStrSeed { limits: self.0.limits, budget: self.0.budget }).map(AttestationValue::String),
+      6 => {
+        self.0.check_depth()?;
+        variant.newtype_variant_seed(self.0.seq_seed()).map(AttestationValue::Array)
+      }
+      7 => {
+        self.0.check_depth()?;
+        variant.newtype_variant_seed(self.0.map_seed()).map(AttestationValue::Object)
+      }
+      other => Err(de::Error::custom(format!("unknown AttestationValue variant tag {other}"))),
+    }
+  }
+}
+
 impl<'de> DeserializeSeed<'de> for AttestationValueSeed<'_> {
   type Value = AttestationValue;
 
   fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-    if d.is_human_readable() {
-      struct HumanVisitor<'a>(AttestationValueSeed<'a>);
-      impl<'de> Visitor<'de> for HumanVisitor<'_> {
-        type Value = AttestationValue;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-          f.write_str("a valid JSON attestation value")
-        }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, 4, self.0.limits)?;
-          Ok(AttestationValue::Null)
-        }
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, 4, self.0.limits)?;
-          Ok(AttestationValue::Null)
-        }
-        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, if v { 4 } else { 5 }, self.0.limits)?;
-          Ok(AttestationValue::Bool(v))
-        }
-        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, i64_decimal_len(v), self.0.limits)?;
-          Ok(AttestationValue::Int(v))
-        }
-        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, u64_decimal_len(v), self.0.limits)?;
-          Ok(AttestationValue::Uint(v))
-        }
-        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-          let len = float_encoded_len(v).ok_or_else(|| E::custom("non-finite float in attestation value"))?;
-          charge_budget(self.0.budget, len, self.0.limits)?;
-          Ok(AttestationValue::Float(v))
-        }
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, json_str_encoded_len(v), self.0.limits)?;
-          Ok(AttestationValue::String(v.to_owned()))
-        }
-        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-          charge_budget(self.0.budget, json_str_encoded_len(&v), self.0.limits)?;
-          Ok(AttestationValue::String(v))
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-          if self.0.depth >= self.0.limits.max_depth {
-            return Err(de::Error::custom(depth_exceeded_err(self.0.limits.max_depth)));
-          }
-          AttestationSeqSeed { limits: self.0.limits, budget: self.0.budget, child_depth: self.0.depth + 1 }.visit_seq(seq).map(AttestationValue::Array)
-        }
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-          if self.0.depth >= self.0.limits.max_depth {
-            return Err(de::Error::custom(depth_exceeded_err(self.0.limits.max_depth)));
-          }
-          AttestationMapSeed { limits: self.0.limits, budget: self.0.budget, child_depth: self.0.depth + 1 }.visit_map(map).map(AttestationValue::Object)
-        }
-      }
-      d.deserialize_any(HumanVisitor(self))
-    } else {
-      struct BinaryVisitor<'a>(AttestationValueSeed<'a>);
-      impl<'de> Visitor<'de> for BinaryVisitor<'_> {
-        type Value = AttestationValue;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-          f.write_str("a binary tagged AttestationValue")
-        }
-        fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
-          let (tag, variant) = data.variant::<u32>()?;
-          match tag {
-            0 => {
-              variant.unit_variant()?;
-              charge_budget(self.0.budget, 4, self.0.limits)?;
-              Ok(AttestationValue::Null)
-            }
-            1 => {
-              let b: bool = variant.newtype_variant()?;
-              charge_budget(self.0.budget, if b { 4 } else { 5 }, self.0.limits)?;
-              Ok(AttestationValue::Bool(b))
-            }
-            2 => {
-              let i: i64 = variant.newtype_variant()?;
-              charge_budget(self.0.budget, i64_decimal_len(i), self.0.limits)?;
-              Ok(AttestationValue::Int(i))
-            }
-            3 => {
-              let u: u64 = variant.newtype_variant()?;
-              charge_budget(self.0.budget, u64_decimal_len(u), self.0.limits)?;
-              Ok(AttestationValue::Uint(u))
-            }
-            4 => {
-              let f: f64 = variant.newtype_variant()?;
-              let len = float_encoded_len(f).ok_or_else(|| de::Error::custom("non-finite float in attestation value"))?;
-              charge_budget(self.0.budget, len, self.0.limits)?;
-              Ok(AttestationValue::Float(f))
-            }
-            5 => variant.newtype_variant_seed(AttestationStrSeed { limits: self.0.limits, budget: self.0.budget }).map(AttestationValue::String),
-            6 => {
-              if self.0.depth >= self.0.limits.max_depth {
-                return Err(de::Error::custom(depth_exceeded_err(self.0.limits.max_depth)));
-              }
-              variant.newtype_variant_seed(AttestationSeqSeed { limits: self.0.limits, budget: self.0.budget, child_depth: self.0.depth + 1 }).map(AttestationValue::Array)
-            }
-            7 => {
-              if self.0.depth >= self.0.limits.max_depth {
-                return Err(de::Error::custom(depth_exceeded_err(self.0.limits.max_depth)));
-              }
-              variant.newtype_variant_seed(AttestationMapSeed { limits: self.0.limits, budget: self.0.budget, child_depth: self.0.depth + 1 }).map(AttestationValue::Object)
-            }
-            other => Err(de::Error::custom(format!("unknown AttestationValue variant tag {other}"))),
-          }
-        }
-      }
-      d.deserialize_enum("AttestationValue", VARIANTS, BinaryVisitor(self))
-    }
+    if d.is_human_readable() { d.deserialize_any(HumanVisitor(self)) } else { d.deserialize_enum("AttestationValue", VARIANTS, BinaryVisitor(self)) }
   }
 }
 

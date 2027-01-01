@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_integrity::fs_confinement::{
   BoundedReadError, PathTarget, SafeOpenOptions, create_dir_all_nofollow, create_temp_file, is_eloop, open_ambient_dir, open_dir_step, open_leaf_nofollow_in_dir, open_path_nofollow,
-  read_bounded_file_into, split_anchor_comps, step_or_create_dir_status, sync_dir, walk_dirs_nofollow,
+  read_bounded_file_into, rename_noreplace, split_anchor_comps, step_or_create_dir_status, sweep_temp_files, sync_dir, walk_dirs_nofollow,
 };
 
 use crate::common_temp_dir::TempDir;
@@ -22,19 +22,17 @@ fn split_anchor_comps_canonicalizes_temp_prefixes_and_rejects_parent_traversal()
   let temp_dir = std::env::temp_dir();
   let sample_under_temp = temp_dir.join("cordis-fs-confinement-check/sub");
   let (base, comps) = split_anchor_comps(&sample_under_temp, true, "empty").unwrap();
-  if let Ok(canon) = fs::canonicalize(&temp_dir) {
-    assert_eq!(base, canon);
-    assert_eq!(comps, vec![OsStr::new("cordis-fs-confinement-check"), OsStr::new("sub")]);
-  }
+  let canon = fs::canonicalize(&temp_dir).unwrap();
+  assert_eq!(base, canon);
+  assert_eq!(comps, vec![OsStr::new("cordis-fs-confinement-check"), OsStr::new("sub")]);
 
   #[cfg(unix)]
   {
     let sample_under_tmp = Path::new("/tmp/cordis-fs-confinement-tmp/nested");
     let (tmp_base, tmp_comps) = split_anchor_comps(sample_under_tmp, true, "empty").unwrap();
-    if let Ok(canon_tmp) = fs::canonicalize("/tmp") {
-      assert_eq!(tmp_base, canon_tmp);
-      assert_eq!(tmp_comps, vec![OsStr::new("cordis-fs-confinement-tmp"), OsStr::new("nested")]);
-    }
+    let canon_tmp = fs::canonicalize("/tmp").unwrap();
+    assert_eq!(tmp_base, canon_tmp);
+    assert_eq!(tmp_comps, vec![OsStr::new("cordis-fs-confinement-tmp"), OsStr::new("nested")]);
   }
 }
 
@@ -311,4 +309,54 @@ fn temp_file_guard_concurrent_exclusive_commit_allows_single_winner() {
 
   let leftover_temps = fs::read_dir(tmp.path()).unwrap().flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp.")));
   assert!(!leftover_temps, "all losing temp files must be cleaned up on drop");
+}
+
+#[test]
+fn rename_noreplace_preserves_existing_target() {
+  let tmp = TempDir::new("fs-confinement-rename-noreplace");
+  let dir = create_dir_all_nofollow(tmp.path(), true).unwrap();
+  fs::write(tmp.path().join("src.txt"), b"new-payload").unwrap();
+  fs::write(tmp.path().join("dst.txt"), b"existing-payload").unwrap();
+
+  let err = rename_noreplace(&dir, OsStr::new("src.txt"), OsStr::new("dst.txt")).expect_err("rename_noreplace must fail when destination exists");
+  assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+  assert_eq!(fs::read(tmp.path().join("dst.txt")).unwrap(), b"existing-payload");
+  assert_eq!(fs::read(tmp.path().join("src.txt")).unwrap(), b"new-payload");
+
+  rename_noreplace(&dir, OsStr::new("src.txt"), OsStr::new("fresh.txt")).unwrap();
+  assert!(!tmp.path().join("src.txt").exists());
+  assert_eq!(fs::read(tmp.path().join("fresh.txt")).unwrap(), b"new-payload");
+}
+
+#[test]
+fn sweep_temp_files_removes_matching_files_only_and_never_follows_symlinks() {
+  let tmp = TempDir::new("fs-confinement-sweep-temps");
+  let dir = create_dir_all_nofollow(tmp.path(), true).unwrap();
+  fs::write(tmp.path().join(".tmp.a"), b"orphan-a").unwrap();
+  fs::write(tmp.path().join(".tmp.b"), b"orphan-b").unwrap();
+  fs::write(tmp.path().join("keep.txt"), b"keep").unwrap();
+  fs::create_dir(tmp.path().join(".tmp.dir")).unwrap();
+  fs::write(tmp.path().join(".tmp.dir/nested.txt"), b"nested").unwrap();
+
+  let outside = TempDir::new("fs-confinement-sweep-outside");
+  let outside_file = outside.path().join("precious.txt");
+  fs::write(&outside_file, b"precious").unwrap();
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(&outside_file, tmp.path().join(".tmp.link")).unwrap();
+  }
+
+  let err = sweep_temp_files(&dir, "").expect_err("empty prefix must be rejected");
+  assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+  let removed = sweep_temp_files(&dir, ".tmp.").unwrap();
+  assert_eq!(removed, 2, "should unlink only regular files .tmp.a and .tmp.b");
+
+  assert!(!tmp.path().join(".tmp.a").exists());
+  assert!(!tmp.path().join(".tmp.b").exists());
+  assert!(tmp.path().join("keep.txt").exists());
+  assert!(tmp.path().join(".tmp.dir/nested.txt").exists(), "sweep_temp_files must skip directories");
+  #[cfg(unix)]
+  assert!(fs::symlink_metadata(tmp.path().join(".tmp.link")).unwrap().file_type().is_symlink(), "sweep_temp_files must skip symlinks");
+  assert_eq!(fs::read(&outside_file).unwrap(), b"precious", "sweep_temp_files must never follow symlinks");
 }

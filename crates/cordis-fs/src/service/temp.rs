@@ -281,33 +281,26 @@ impl TempFile {
     }
   }
   async fn persist_cross_device(mut self, target: Url, noclobber: bool) -> Result<Url, PersistError> {
-    let Some((dest_parent, _, trailing)) = crate::path::split_parent_leaf(&target) else {
-      return Err(PersistError { error: inv_path(&target, format!("missing parent for {target}")), file: self });
-    };
-    if trailing {
-      return Err(PersistError { error: fserr(FsErrorCode::IsADirectory, &target, "expected file"), file: self });
+    match self.persist_cross_device_inner(target, noclobber).await {
+      Ok(url) => Ok(url),
+      Err(error) => Err(PersistError { error, file: self }),
     }
-    let dest_supports_open = match self.0.fs.check_cross_device_persist(&self.0.url, &target, noclobber) {
-      Ok(open) => open,
-      Err(error) => return Err(PersistError { error, file: self }),
-    };
+  }
+  async fn persist_cross_device_inner(&mut self, target: Url, noclobber: bool) -> FsResult<Url> {
+    let (dest_parent, _, trailing) = crate::path::split_parent_leaf(&target).ok_or_else(|| inv_path(&target, format!("missing parent for {target}")))?;
+    ensure(!trailing, || fserr(FsErrorCode::IsADirectory, &target, "expected file"))?;
+    let dest_supports_open = self.0.fs.check_cross_device_persist(&self.0.url, &target, noclobber)?;
     let src_mode = match self.0.fs.lstat(&self.0.url).await {
       Ok(st) => st.mode.map_or(0o600, |m| m & 0o7777),
       Err(e) if e.code == FsErrorCode::NotSupported => 0o600,
-      Err(error) => return Err(PersistError { error, file: self }),
+      Err(error) => return Err(error),
     };
-    let stage_prefix = match super::join_child_url(&dest_parent, ".cordis-persist-") {
-      Ok(u) => u,
-      Err(error) => return Err(PersistError { error, file: self }),
-    };
-    let staged = match self.0.fs.temp_file(stage_prefix).await {
-      Ok(file) => file,
-      Err(error) => return Err(PersistError { error, file: self }),
-    };
+    let stage_prefix = super::join_child_url(&dest_parent, ".cordis-persist-")?;
+    let staged = self.0.fs.temp_file(stage_prefix).await?;
     let mut staged_dev_ino = None;
     if let Err(error) = self.copy_and_sync_to_staged(&staged, src_mode, dest_supports_open, &mut staged_dev_ino).await {
       cleanup_staged(staged, staged_dev_ino).await;
-      return Err(PersistError { error, file: self });
+      return Err(error);
     }
     let commit = if noclobber { self.0.fs.hard_link(staged.url(), &target).await } else { self.0.fs.rename_same_mount(staged.url(), &target).await };
     match commit {
@@ -324,7 +317,7 @@ impl TempFile {
       }
       Err(error) => {
         cleanup_staged(staged, staged_dev_ino).await;
-        Err(PersistError { error, file: self })
+        Err(error)
       }
     }
   }

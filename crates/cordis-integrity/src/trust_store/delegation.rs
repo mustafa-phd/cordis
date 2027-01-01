@@ -150,7 +150,7 @@ pub(super) fn normalize_path_pattern(raw: &str) -> Result<Cow<'_, str>, Integrit
 
 /// Deterministic zero-regex, linear-time matcher supporting exact paths, segment prefixes (`dir/`),
 /// and `*` / `?` wildcards over UTF-8 target paths.
-pub(super) fn pattern_matches(pattern: &str, text: &str) -> bool {
+fn pattern_matches(pattern: &str, text: &str) -> bool {
   let has_wildcards = pattern.bytes().any(|b| b == b'*' || b == b'?');
   if !has_wildcards {
     return if pattern.ends_with('/') { text.starts_with(pattern) } else { text == pattern };

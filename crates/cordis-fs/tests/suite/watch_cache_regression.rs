@@ -254,9 +254,11 @@ async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() 
   }
 
   done.store(true, Ordering::Release);
+  let mut total_ok_reads = 0usize;
   for r in readers {
-    r.await.unwrap();
+    total_ok_reads += r.await.unwrap();
   }
+  assert!(total_ok_reads > 0, "expected concurrent readers to complete at least one successful read during root rotation");
 
   // Final read must recover cleanly onto the live root without leaking fds.
   std::fs::write(root.join("data.txt"), "v-final").unwrap();
