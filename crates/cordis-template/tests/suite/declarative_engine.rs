@@ -2665,3 +2665,31 @@ fn prop_field_text_fast_paths_respect_nested_props_key_and_budget_parity() {
   assert!(matches!(err_straight, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted on straight-line path, got {err_straight:?}");
   assert!(matches!(err_non_straight, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted on non-straight-line path, got {err_non_straight:?}");
 }
+
+#[test]
+fn flat_plan_matches_vm_on_component_depth_and_unused_props() {
+  // 1. Static nested component chains must enforce limits.max_depth identically to the VM even after FlatPlan warmup.
+  let svc = TemplateService::with_config(cordis_template::TemplateConfig { limits: VmLimits { max_depth: 1, ..VmLimits::default() }, ..Default::default() });
+  svc.register_template("components/Leaf.cordis", "<span>leaf</span>").unwrap();
+  svc.register_template("components/Mid.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<Leaf />").unwrap();
+  svc.register_template("pages/depth.cordis", "---\nimport Mid from \"../components/Mid.cordis\";\n---\n<Mid />").unwrap();
+  let empty = HashMap::new();
+  // First render warms resolved_plan; subsequent renders exercise FlatPlan if built.
+  for attempt in 0..3 {
+    let err = svc.render("pages/depth.cordis", &empty).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 1 }, .. }), "attempt {attempt}: expected DepthExceeded(1), got {err:?}");
+  }
+
+  // 2. Unused `{props.foo}` passed to a child component must still check `"props"` key after FlatPlan warmup.
+  let svc2 = TemplateService::new();
+  svc2.register_template("components/StaticLeaf.cordis", "<b>ok</b>").unwrap();
+  svc2.register_template("pages/unused_prop.cordis", "---\nimport StaticLeaf from \"../components/StaticLeaf.cordis\";\n---\n<StaticLeaf unused={props.foo} />").unwrap();
+  let ok_props = props([("foo", TemplateValue::String("bar".into()))]);
+  // Warm up FlatPlan with two valid renders
+  assert_eq!(svc2.render("pages/unused_prop.cordis", &ok_props).unwrap().html, "<b>ok</b>");
+  assert_eq!(svc2.render("pages/unused_prop.cordis", &ok_props).unwrap().html, "<b>ok</b>");
+  // Now pass a non-object `"props"` key: VM returns TypeMismatch on `props.foo`, so FlatPlan must not silently succeed.
+  let bad_props = props([("props", TemplateValue::Int(42))]);
+  let err = svc2.render("pages/unused_prop.cordis", &bad_props).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for unused props.foo with scalar props, got {err:?}");
+}

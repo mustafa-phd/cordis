@@ -148,10 +148,6 @@ pub fn raw(s: impl Into<Cow<'static, str>>) -> Html {
   Html::Raw(s.into())
 }
 #[inline]
-pub fn typed_chunk(s: impl Into<Cow<'static, str>>, flags: TemplateChunkFlags) -> Html {
-  Html::TypedChunk(VerifiedHtmlChunk(s.into(), flags))
-}
-#[inline]
 pub fn verified_chunk(s: impl Into<Cow<'static, str>>) -> Html {
   let s = s.into();
   let mut v = CleanHtmlValidator::default();

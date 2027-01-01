@@ -168,10 +168,25 @@ if (!customElements.get('cordis-island')) {
         }
       }
       disconnectedCallback() {
+        this._g = (this._g || 0) + 1
         this._x()
         this._d(1)
         deq(this)
         this._l = null
+        const wasHydrated = this._k === 1
+        if (this._k) this._k = 0
+        this._m()
+        if (wasHydrated) ev(this, 'cordis:unmount', { name: this.getAttribute('data-cordis-island') })
+      }
+      _m() {
+        const us = this._u
+        this._u = null
+        if (!us) return
+        for (let i = 0; i < us.length; i++) {
+          try {
+            us[i]()
+          } catch (_) {}
+        }
       }
       _x() {
         if (this._c) {
@@ -239,8 +254,9 @@ if (!customElements.get('cordis-island')) {
         this._r()
       }
       _e(n, err) {
-        this._k = 1
+        this._k = 2
         this._d(1)
+        this._m()
         ev(this, 'cordis:hydrate-error', { name: n, error: err })
       }
       _y() {
@@ -254,6 +270,17 @@ if (!customElements.get('cordis-island')) {
           deq(e)
           if (!e.isConnected) return
           e._h = 1
+          const g = (e._g = (e._g || 0) + 1)
+          const reg = function (cb) {
+            if (typeof cb !== 'function') return
+            if (!e.isConnected || e._g !== g) {
+              try {
+                cb()
+              } catch (_) {}
+              return
+            }
+            ;(e._u || (e._u = [])).push(cb)
+          }
           try {
             const p = e.getAttribute('data-cordis-props')
             let b
@@ -269,21 +296,42 @@ if (!customElements.get('cordis-island')) {
               margin: e.getAttribute('data-cordis-margin'),
               events: e.getAttribute('data-cordis-events'),
               deferred: window.$cordisData,
+              onUnmount: reg,
             })
             if (res && typeof res.then === 'function') {
               res.then(
-                function () {
-                  if (!e.isConnected) return
+                function (cl) {
+                  if (!e.isConnected || e._g !== g) {
+                    if (typeof cl === 'function') {
+                      try {
+                        cl()
+                      } catch (_) {}
+                    }
+                    return
+                  }
+                  if (typeof cl === 'function') reg(cl)
                   e._f(n)
                 },
                 function (err) {
-                  if (!e.isConnected) return
+                  if (!e.isConnected || e._g !== g) return
                   e._e(n, err)
                 },
               )
-            } else e._f(n)
+            } else {
+              if (!e.isConnected || e._g !== g) {
+                if (typeof res === 'function') {
+                  try {
+                    res()
+                  } catch (_) {}
+                }
+                return
+              }
+              if (typeof res === 'function') reg(res)
+              e._f(n)
+            }
           } catch (err) {
-            e._e(n, err)
+            if (e.isConnected && e._g === g) e._e(n, err)
+            else e._m()
           }
         } else if (n && e.isConnected) {
           enq(n, e)

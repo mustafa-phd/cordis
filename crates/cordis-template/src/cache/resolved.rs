@@ -40,13 +40,21 @@ pub(crate) struct FlatPlan {
   pub fuel: u64,
   pub static_bytes: usize,
   pub max_depth: usize,
+  pub max_comp_depth: usize,
   pub chunk_flags: TemplateChunkFlags,
   pub has_check_props_key: bool,
 }
 impl FlatPlan {
   #[inline]
-  pub(crate) fn try_render(&self, props: &std::collections::HashMap<String, TemplateValue>, max_fuel: u64, max_depth: usize, max_allocations: usize) -> Option<(String, TemplateChunkFlags)> {
-    if max_fuel < self.fuel || max_depth < self.max_depth || max_allocations < self.static_bytes || (self.has_check_props_key && props.contains_key("props")) {
+  pub(crate) fn try_render(
+    &self, props: &std::collections::HashMap<String, TemplateValue>, max_fuel: u64, max_depth: usize, max_component_depth: usize, max_allocations: usize,
+  ) -> Option<(String, TemplateChunkFlags)> {
+    if max_fuel < self.fuel
+      || max_depth < self.max_depth
+      || max_component_depth < self.max_comp_depth
+      || max_allocations < self.static_bytes
+      || (self.has_check_props_key && props.contains_key("props"))
+    {
       return None;
     }
     let mut alloc_rem = max_allocations - self.static_bytes;
@@ -83,6 +91,7 @@ impl FlatPlan {
       fuel: u64,
       static_bytes: usize,
       max_depth: usize,
+      max_comp_depth: usize,
       chunk_flags: TemplateChunkFlags,
       has_check_props_key: bool,
     }
@@ -96,6 +105,8 @@ impl FlatPlan {
         if depth > 8 {
           return None;
         }
+        self.max_depth = self.max_depth.max(depth);
+        self.max_comp_depth = self.max_comp_depth.max(depth);
         let node = &nodes[node_idx];
         let pv = node.program.view();
         if !node.template.prop_schema.is_empty() || pv.max_slots != 0 || !pv.fm_bindings.is_empty() || node.template.has_host() {
@@ -170,6 +181,7 @@ impl FlatPlan {
                   if !matches!(arg, ChildArg::Root) {
                     return None;
                   }
+                  self.has_check_props_key |= *pchk;
                   self.fuel = self.fuel.saturating_add(if *pchk { 2 } else { 1 });
                   self.max_depth = self.max_depth.max(depth + if *pchk { 2 } else { 1 });
                   ChildArg::SingleProp(node.program.pool_str(*kspan), node.program.pool_str(pv.prop_names[*pid as usize]), *pchk)
@@ -185,10 +197,18 @@ impl FlatPlan {
       }
     }
     let root = nodes.first()?;
-    let mut b = Builder { steps: Vec::new(), pending: String::new(), fuel: 0, static_bytes: 0, max_depth: 0, chunk_flags: root.template.chunk_flags(), has_check_props_key: false };
+    let mut b = Builder { steps: Vec::new(), pending: String::new(), fuel: 0, static_bytes: 0, max_depth: 0, max_comp_depth: 0, chunk_flags: root.template.chunk_flags(), has_check_props_key: false };
     b.visit(nodes, 0, ChildArg::Root, 0)?;
     b.flush();
-    Some(Self { steps: b.steps.into_boxed_slice(), fuel: b.fuel, static_bytes: b.static_bytes, max_depth: b.max_depth, chunk_flags: b.chunk_flags, has_check_props_key: b.has_check_props_key })
+    Some(Self {
+      steps: b.steps.into_boxed_slice(),
+      fuel: b.fuel,
+      static_bytes: b.static_bytes,
+      max_depth: b.max_depth,
+      max_comp_depth: b.max_comp_depth,
+      chunk_flags: b.chunk_flags,
+      has_check_props_key: b.has_check_props_key,
+    })
   }
 }
 #[derive(Default)]
