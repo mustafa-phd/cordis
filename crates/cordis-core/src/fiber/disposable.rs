@@ -425,14 +425,22 @@ impl EffectEntry {
       Self::run_sync_steps(self.id, state, detach, mode, Some(self), &mut done)
     })
   }
+  fn unregister_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) -> (bool, bool) {
+    svcs.unregister_binding(binding, binding.provider_fiber().is_ready(), inline_detach)
+  }
+  async fn wait_provider_and_wake(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, had_deps: bool) {
+    let _wake = DropGuard(Some(|| {
+      let key = binding.key_info();
+      svcs.wake_contenders(key.name, key.realm);
+    }));
+    if had_deps {
+      binding.wait_dependents_empty().await;
+    }
+  }
   async fn dispose_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) {
-    let key = binding.key_info();
-    let (removed, had_deps) = svcs.unregister_binding(binding, binding.provider_fiber().is_ready(), inline_detach);
+    let (removed, had_deps) = Self::unregister_provider(svcs, binding, inline_detach);
     if removed {
-      let _wake = DropGuard(Some(|| svcs.wake_contenders(key.name, key.realm)));
-      if had_deps {
-        binding.wait_dependents_empty().await;
-      }
+      Self::wait_provider_and_wake(svcs, binding, had_deps).await;
     }
   }
   pub(super) async fn run_async_parts(id: u64, state: EffectState, detach: bool, user_timeout_owner: Option<Option<Fiber>>) -> Result<(), CoreError> {
@@ -560,7 +568,7 @@ impl Disposable {
     {
       let done = self.entry.done_guard();
       let inline_detach = p.owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.provider_fiber().inner))).then(|| p.key.map(|k| (k, self.entry.id))).flatten();
-      let (removed, had_deps) = svcs.unregister_binding(&binding, binding.provider_fiber().is_ready(), inline_detach);
+      let (removed, had_deps) = EffectEntry::unregister_provider(&svcs, &binding, inline_detach);
       if !removed || !had_deps {
         if removed {
           let key = binding.key_info();
@@ -575,11 +583,7 @@ impl Disposable {
       let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.owner.take(), p.key.take()));
       return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
-        let _wake = DropGuard(Some(|| {
-          let key = binding.key_info();
-          svcs.wake_contenders(key.name, key.realm);
-        }));
-        binding.wait_dependents_empty().await;
+        EffectEntry::wait_provider_and_wake(&svcs, &binding, true).await;
         if let Some((id, owner, key)) = fallback_detach {
           EffectEntry::detach_step(id, owner, key);
         }

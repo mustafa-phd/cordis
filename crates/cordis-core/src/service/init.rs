@@ -497,36 +497,36 @@ impl ScopeStore {
       SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
       _ => {}
     }
-    let Some(inner) = self.state.get() else {
-      if !self.try_claim_checking()? {
-        return Ok(());
-      }
-      let Some(inner) = self.state.get() else {
-        self.finish_checking(SCOPE_DISPOSED);
-        return Ok(());
-      };
-      let (drained, prior_err) = {
-        let mut state = lock(&inner.disposables);
-        if state.items.iter().any(|d| !d.is_sync_disposable()) {
-          drop(state);
-          self.finish_checking(SCOPE_OPEN);
-          return Err(CoreError::AsyncDisposalRequired);
+    let (inner, claimed) = match self.state.get() {
+      Some(inner) => (inner, false),
+      None => {
+        if !self.try_claim_checking()? {
+          return Ok(());
         }
-        (std::mem::take(&mut state.items), state.pending_err.take())
-      };
-      return self.finish_dispose_sync(inner, drained, prior_err);
+        let Some(inner) = self.state.get() else {
+          self.finish_checking(SCOPE_DISPOSED);
+          return Ok(());
+        };
+        (inner, true)
+      }
     };
     let (drained, prior_err) = {
       let mut state = lock(&inner.disposables);
-      match self.disposed.load(Ordering::SeqCst) {
-        SCOPE_DISPOSED => return Ok(()),
-        SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
-        _ => {}
+      if !claimed {
+        match self.disposed.load(Ordering::SeqCst) {
+          SCOPE_DISPOSED => return Ok(()),
+          SCOPE_CHECKING => return Err(CoreError::AsyncDisposalRequired),
+          _ => {}
+        }
       }
       if state.items.iter().any(|d| !d.is_sync_disposable()) {
+        drop(state);
+        if claimed {
+          self.finish_checking(SCOPE_OPEN);
+        }
         return Err(CoreError::AsyncDisposalRequired);
       }
-      if !self.try_claim_checking()? {
+      if !claimed && !self.try_claim_checking()? {
         return Ok(());
       }
       (std::mem::take(&mut state.items), state.pending_err.take())

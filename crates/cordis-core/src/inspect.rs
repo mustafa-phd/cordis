@@ -110,12 +110,10 @@ pub enum ValidationIssue {
 impl fmt::Display for ValidationIssue {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::PendingFiber { fiber_id, fiber_name, missing, contended } => match (missing.is_empty(), contended.is_empty()) {
-        (true, true) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending"),
-        (false, true) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: missing {}", missing.join(", ")),
-        (true, false) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: contended {}", contended.join(", ")),
-        (false, false) => write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending: missing {}; contended {}", missing.join(", "), contended.join(", ")),
-      },
+      Self::PendingFiber { fiber_id, fiber_name, missing, contended } => {
+        write!(f, "fiber <{fiber_name}> (#{fiber_id}) is pending")?;
+        crate::utils::fmt_pending_reasons(f, missing, contended)
+      }
       Self::MissingRequiredDependency { fiber_id, fiber_name, service_name, .. } => write!(f, "fiber <{fiber_name}> (#{fiber_id}) has missing required dependency \"{service_name}\""),
       Self::FailedFiber { fiber_id, fiber_name, reason } => write!(f, "fiber <{fiber_name}> (#{fiber_id}) failed: {reason}"),
       Self::DanglingAlias { alias, target, hop_limit_exceeded: true, .. } => write!(f, "alias \"{alias}\" exceeded hop limit resolving \"{target}\""),

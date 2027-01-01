@@ -12,7 +12,6 @@ use crate::{
 };
 use futures_util::future::{BoxFuture, Either, ready};
 use std::{
-  any::TypeId,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
@@ -113,58 +112,37 @@ type BailAsyncStep<R> = Result<Result<Option<R>, CoreError>, (usize, CatchFuture
 
 impl Context {
   #[inline(always)]
+  fn run_fast_bail_loop<P, R>(name: &'static str, slice: &[TypedSync<P, Option<R>>], payload: &P, mut eligible: impl FnMut(usize) -> bool) -> Result<Option<R>, CoreError> {
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+      for (idx, f) in slice.iter().enumerate() {
+        if !eligible(idx) {
+          continue;
+        }
+        match f(payload) {
+          Ok(None) => {}
+          res => return res,
+        }
+      }
+      Ok(None)
+    }))
+    .unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
+  }
+  #[inline(always)]
   fn run_fast_bail_sync<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     shard: &EventShard, snap: &HookSnap, scope: &Scope, payload: &E::Payload,
   ) -> Option<Result<Option<R>, CoreError>> {
     let fast = snap.output_fast::<TypedSync<E::Payload, Option<R>>>(EventListenerKind::Sync)?;
-    let (snap_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>());
-    if !is_err_rep && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
-      return Some(
-        std::panic::catch_unwind(AssertUnwindSafe(|| match fast {
-          FastSlice::One(f) => f(payload),
-          FastSlice::Two([f0, f1]) => match f0(payload) {
-            Ok(None) if shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, 1) => f1(payload),
-            res => res,
-          },
-          FastSlice::Many(slice) => {
-            if let Some((first, rest)) = slice.split_first() {
-              match first(payload) {
-                Ok(None) => {}
-                res => return res,
-              }
-              for (off, f) in rest.iter().enumerate() {
-                let idx = off.wrapping_add(1);
-                if shard.dispose_epoch.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(&snap.entries, idx) {
-                  continue;
-                }
-                match f(payload) {
-                  Ok(None) => {}
-                  res => return res,
-                }
-              }
-            }
-            Ok(None)
-          }
-        }))
-        .unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))),
-      );
+    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap) {
+      if let FastSlice::One(f) = fast {
+        return Some(std::panic::catch_unwind(AssertUnwindSafe(|| f(payload))).unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))));
+      }
+      let snap_ep = snap.dispose_epoch();
+      return Some(Self::run_fast_bail_loop(E::NAME, fast.as_slice(), payload, |idx| {
+        idx == 0 || shard.dispose_epoch.load(Ordering::Relaxed) == snap_ep || EventBus::check_entry_alive_cold(&snap.entries, idx)
+      }));
     }
-    let (all_unscoped, target_scope, slice) = (snap.all_unscoped(), &*scope.0, fast.as_slice());
-    Some(
-      std::panic::catch_unwind(AssertUnwindSafe(|| {
-        for (idx, f) in slice.iter().enumerate() {
-          if !EventBus::fast_entry_eligible(snap, &shard.dispose_epoch, all_unscoped, target_scope, snap_ep, idx, payload) {
-            continue;
-          }
-          match f(payload) {
-            Ok(None) => {}
-            res => return res,
-          }
-        }
-        Ok(None)
-      }))
-      .unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME))),
-    )
+    let gate = FastEntryGate::new::<E::Payload>(snap, &shard.dispose_epoch, scope);
+    Some(Self::run_fast_bail_loop(E::NAME, fast.as_slice(), payload, |idx| gate.eligible(idx, payload)))
   }
   fn run_bail_sync_entries<const TRACED: bool, E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &self, entries: &[Arc<HookEntry>], payload: &E::Payload,
@@ -233,8 +211,7 @@ impl Context {
       |_| Ok(None),
       |ctx, shard, cx, snap, inp| {
         let fast = snap.output_fast::<TypedAsync<E::Payload, Option<R>>>(EventListenerKind::Async)?;
-        if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>()
-          && (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
+        if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap)
           && let FastSlice::One(f) = fast
         {
           return Some(match f(inp.take()?, cx) {

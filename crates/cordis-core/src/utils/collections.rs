@@ -417,6 +417,16 @@ impl<V> RealmMap<V> {
     self.0.with_entry_or_default(name, |sl| sl.with_entry_or_default(realm, f))
   }
 }
+impl<K, V> SingleOrMap<K, V> {
+  #[inline]
+  fn into_values(self) -> OneOrManyIter<V, std::collections::hash_map::IntoValues<K, V>> {
+    match self {
+      Self::Empty => OneOrManyIter::One(None),
+      Self::Single(_, v) => OneOrManyIter::One(Some(v)),
+      Self::Map(m) => OneOrManyIter::Many(m.into_values()),
+    }
+  }
+}
 type RealmInnerIter<V> = OneOrManyIter<V, std::collections::hash_map::IntoValues<RealmId, V>>;
 type RealmOuterIter<V> = OneOrManyIter<SingleOrMap<RealmId, V>, std::collections::hash_map::IntoValues<Arc<str>, SingleOrMap<RealmId, V>>>;
 pub(crate) struct RealmMapIntoIter<V> {
@@ -431,11 +441,7 @@ impl<V> Iterator for RealmMapIntoIter<V> {
       if let Some(v) = self.cur.as_mut().and_then(Iterator::next) {
         return Some(v);
       }
-      self.cur = Some(match self.outer.next()? {
-        SingleOrMap::Empty => OneOrManyIter::One(None),
-        SingleOrMap::Single(_, v) => OneOrManyIter::One(Some(v)),
-        SingleOrMap::Map(m) => OneOrManyIter::Many(m.into_values()),
-      });
+      self.cur = Some(self.outer.next()?.into_values());
     }
   }
 }
@@ -443,11 +449,6 @@ impl<V> IntoIterator for RealmMap<V> {
   type Item = V;
   type IntoIter = RealmMapIntoIter<V>;
   fn into_iter(self) -> Self::IntoIter {
-    let outer = match self.0 {
-      SingleOrMap::Empty => OneOrManyIter::One(None),
-      SingleOrMap::Single(_, v) => OneOrManyIter::One(Some(v)),
-      SingleOrMap::Map(m) => OneOrManyIter::Many(m.into_values()),
-    };
-    RealmMapIntoIter { outer, cur: None }
+    RealmMapIntoIter { outer: self.0.into_values(), cur: None }
   }
 }

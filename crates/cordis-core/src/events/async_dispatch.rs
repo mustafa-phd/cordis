@@ -847,25 +847,26 @@ impl EventBus {
       .await;
     (res.map(|()| ordered.into_iter().flatten().collect()), trace)
   }
-  #[cold]
-  fn emit_mut_async_slow<'a, E: EventKey<Mode = MutAsyncMode>>(&'a self, ctx: &'a Context, payload: E::Payload) -> BoxFuture<'a, Result<(E::Payload, bool), CoreError>> {
-    Box::pin(async move {
-      let (scope, e) = (&ctx.inner.scope, self.merged_entries_hashed_for(const { hash_str_const(E::NAME) }, E::NAME, true));
-      dispatch_traced!(self, scope, ctx.fiber().ancestor_ids(), |T| self.run_mut_async_entries::<T, E>(e.as_deref(), scope, payload).await)
-    })
-  }
-  #[cold]
-  fn emit_async_slow<'a, E: EventKey<Mode = AsyncMode>>(&'a self, ctx: &'a Context, payload: Arc<E::Payload>, concurrency: usize) -> BoxFuture<'a, Result<(), AggregateError>> {
-    Box::pin(async move {
-      let (scope, e) = (&ctx.inner.scope, self.merged_entries_hashed(const { hash_str_const(E::NAME) }, E::NAME));
-      dispatch_traced!(self, scope, ctx.fiber().ancestor_ids(), |T| self.run_async_entries::<T, E>(e.as_deref(), scope, payload, concurrency).await)
-    })
-  }
-  #[cold]
-  fn parallel_collect_slow<'a, E: EventKey<Mode = AsyncMode>>(&'a self, ctx: &'a Context, payload: Arc<E::Payload>, concurrency: usize) -> BoxFuture<'a, Result<Vec<E::Output>, AggregateError>> {
-    Box::pin(async move {
-      let (scope, e) = (&ctx.inner.scope, self.merged_entries_hashed(const { hash_str_const(E::NAME) }, E::NAME));
-      dispatch_traced!(self, scope, ctx.fiber().ancestor_ids(), |T| self.run_async_collect::<T, E>(e.as_deref(), scope, payload, concurrency).await)
-    })
-  }
+}
+
+macro_rules! impl_async_slow {
+  ($(fn $name:ident<$mode:ty>($($arg:ident: $ty:ty),*) -> $ret:ty => ($entries:ident($($ef:expr),*), $runner:ident($($call:expr),*));)+) => {
+    $(
+      #[cold]
+      fn $name<'a, E: EventKey<Mode = $mode>>(&'a self, ctx: &'a Context, $($arg: $ty),*) -> BoxFuture<'a, $ret> {
+        Box::pin(async move {
+          let (scope, e) = (&ctx.inner.scope, self.$entries(const { hash_str_const(E::NAME) }, E::NAME $(, $ef)*));
+          dispatch_traced!(self, scope, ctx.fiber().ancestor_ids(), |T| self.$runner::<T, E>(e.as_deref(), scope, $($call),*).await)
+        })
+      }
+    )+
+  };
+}
+
+impl EventBus {
+  impl_async_slow!(
+    fn emit_mut_async_slow<MutAsyncMode>(payload: E::Payload) -> Result<(E::Payload, bool), CoreError> => (merged_entries_hashed_for(true), run_mut_async_entries(payload));
+    fn emit_async_slow<AsyncMode>(payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> => (merged_entries_hashed(), run_async_entries(payload, concurrency));
+    fn parallel_collect_slow<AsyncMode>(payload: Arc<E::Payload>, concurrency: usize) -> Result<Vec<E::Output>, AggregateError> => (merged_entries_hashed(), run_async_collect(payload, concurrency));
+  );
 }

@@ -455,20 +455,16 @@ fn check_str<const SILENT: bool>(s: &str, min_len: usize, max_len: usize, format
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn check_str_affixes<const SILENT: bool>(s: &str, starts_with: Option<&str>, ends_with: Option<&str>, contains: Option<&str>) -> Result<(), EvalErr> {
-  if let Some(prefix) = starts_with
-    && !s.starts_with(prefix)
-  {
-    return Err(err_plain::<SILENT>(SchemaErrorCode::StartsWith, || format!("string must start with {prefix:?}")));
-  }
-  if let Some(suffix) = ends_with
-    && !s.ends_with(suffix)
-  {
-    return Err(err_plain::<SILENT>(SchemaErrorCode::EndsWith, || format!("string must end with {suffix:?}")));
-  }
-  if let Some(needle) = contains
-    && !s.contains(needle)
-  {
-    return Err(err_plain::<SILENT>(SchemaErrorCode::StringContains, || format!("string must contain {needle:?}")));
+  for (pat, pred, code, verb) in [
+    (starts_with, (|a, b| a.starts_with(b)) as fn(&str, &str) -> bool, SchemaErrorCode::StartsWith, "start with"),
+    (ends_with, (|a, b| a.ends_with(b)) as fn(&str, &str) -> bool, SchemaErrorCode::EndsWith, "end with"),
+    (contains, (|a, b| a.contains(b)) as fn(&str, &str) -> bool, SchemaErrorCode::StringContains, "contain"),
+  ] {
+    if let Some(p) = pat
+      && !pred(s, p)
+    {
+      return Err(err_plain::<SILENT>(code, || format!("string must {verb} {p:?}")));
+    }
   }
   Ok(())
 }

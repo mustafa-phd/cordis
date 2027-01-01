@@ -66,17 +66,23 @@ impl CoreError {
     }
   }
 }
+pub(crate) fn fmt_pending_reasons(f: &mut fmt::Formatter<'_>, missing: &[String], contended: &[String]) -> fmt::Result {
+  match (missing.is_empty(), contended.is_empty()) {
+    (true, true) => Ok(()),
+    (false, true) => write!(f, ": missing {}", missing.join(", ")),
+    (true, false) => write!(f, ": contended {}", contended.join(", ")),
+    (false, false) => write!(f, ": missing {}; contended {}", missing.join(", "), contended.join(", ")),
+  }
+}
 impl fmt::Display for CoreError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NotRunning => f.write_str("fiber is not running"),
       Self::Disposed => f.write_str("fiber has been disposed"),
-      Self::Pending { missing, contended } => match (missing.is_empty(), contended.is_empty()) {
-        (true, true) => f.write_str("fiber is pending"),
-        (false, true) => write!(f, "fiber is pending: missing {}", missing.join(", ")),
-        (true, false) => write!(f, "fiber is pending: contended {}", contended.join(", ")),
-        (false, false) => write!(f, "fiber is pending: missing {}; contended {}", missing.join(", "), contended.join(", ")),
-      },
+      Self::Pending { missing, contended } => {
+        f.write_str("fiber is pending")?;
+        fmt_pending_reasons(f, missing, contended)
+      }
       Self::AsyncDisposalRequired => f.write_str("async disposal required: call dispose().await instead of dispose_sync()"),
       Self::StaleContext { expected, actual } => write!(f, "stale context: fiber is at generation {expected}, but context has generation {actual}"),
       Self::Timeout { component, phase, timeout_ms } => {
