@@ -202,20 +202,22 @@ fn looks_like_env_var_name(s: &str) -> bool {
     && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
     && bytes.iter().any(u8::is_ascii_uppercase)
 }
+pub(super) fn normalize_host_str(cmd: &str, raw: &str) -> Result<String, CliError> {
+  let trimmed = raw.trim();
+  let unbracketed = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed).trim();
+  ensure(!unbracketed.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
+  Ok(unbracketed.to_owned())
+}
 fn apply_bind_overrides(cmd: &str, p: &Parsed, overrides: &mut Vec<(String, String)>) -> Result<(), CliError> {
   if let Some((host, port)) = p.opt("listen").map(|raw| parse_listen_addr(cmd, raw)).transpose()? {
     overrides.extend([("server.host".to_owned(), host), ("server.port".to_owned(), port.to_string())]);
   }
   if p.fl("host") {
     let host = match p.opt("host") {
-      Some(raw) => {
-        let trimmed = raw.trim();
-        ensure(!trimmed.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;
-        trimmed
-      }
-      None => "0.0.0.0",
+      Some(raw) => normalize_host_str(cmd, raw)?,
+      None => "0.0.0.0".to_owned(),
     };
-    overrides.push(("server.host".to_owned(), host.to_owned()));
+    overrides.push(("server.host".to_owned(), host));
   }
   if let Some(raw) = p.opt("port") {
     overrides.push(("server.port".to_owned(), raw.trim().parse::<u16>().map_err(|_| syn(cmd, format!("invalid `--port` `{raw}`: expected 0..=65535")))?.to_string()));
@@ -380,6 +382,25 @@ pub(super) fn push_non_empty_vals<'a>(cmd: &str, flag: &str, vals: impl IntoIter
   }
   Ok(())
 }
+pub(super) fn parse_sql_db_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<String>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    let trimmed = raw.trim();
+    cordis_package_wasm::validate_sql_database_name(trimmed).map_err(|e| syn(cmd, format!("invalid `--sql-db` `{raw}`: {e}")))?;
+    if !out.iter().any(|existing| existing == trimmed) {
+      out.push(trimmed.to_owned());
+    }
+  }
+  Ok(())
+}
+pub(super) fn parse_otlp_header_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--otlp-header` `{raw}`: expected `KEY=VALUE`")))?;
+    let key = k.trim();
+    ensure(!key.is_empty(), || syn(cmd, format!("invalid `--otlp-header` `{raw}`: header name cannot be empty")))?;
+    out.push((key.to_owned(), v.trim().to_owned()));
+  }
+  Ok(())
+}
 pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   p.pos.first().filter(|s| !s.is_empty()).into_iter().for_each(|path| c.path = path.clone());
   (c.daemon.enabled, c.watch, c.allow_unsigned_wasm, c.allow_loopback_http) =
@@ -408,6 +429,14 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   parse_variable_specs(cmd, p.vals_iter("variable"), &mut c.variables)?;
   c.kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(c.kv_store);
   c.blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(c.blob_store);
+  parse_sql_db_specs(cmd, p.vals_iter("sql-db"), &mut c.sql_databases)?;
+  c.otlp_endpoint = trim_opt("otlp-endpoint", "`--otlp-endpoint` requires a non-empty URL")?.or(c.otlp_endpoint);
+  c.otlp_traces_endpoint = trim_opt("otlp-traces-endpoint", "`--otlp-traces-endpoint` requires a non-empty URL")?.or(c.otlp_traces_endpoint);
+  c.otlp_metrics_endpoint = trim_opt("otlp-metrics-endpoint", "`--otlp-metrics-endpoint` requires a non-empty URL")?.or(c.otlp_metrics_endpoint);
+  c.otlp_logs_endpoint = trim_opt("otlp-logs-endpoint", "`--otlp-logs-endpoint` requires a non-empty URL")?.or(c.otlp_logs_endpoint);
+  parse_otlp_header_specs(cmd, p.vals_iter("otlp-header"), &mut c.otlp_headers)?;
+  c.otlp_service_name = trim_opt("otlp-service-name", "`--otlp-service-name` requires a non-empty service name")?.or(c.otlp_service_name);
+  c.otlp_allow_private_ips |= p.fl("otlp-allow-private-ips");
   c.trust_keys = p.trust_keys(c.trust_keys);
   c.require_provenance |= p.fl("require-provenance");
   push_non_empty_vals(cmd, "provenance-builder", p.vals_iter("provenance-builder"), &mut c.provenance_builders)?;

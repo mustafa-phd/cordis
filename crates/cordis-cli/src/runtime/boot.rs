@@ -32,6 +32,9 @@ impl NativeRuntime {
   pub fn ledger_out(&self) -> Option<&Path> {
     self.ledger_out.as_deref()
   }
+  pub fn otlp_exporter(&self) -> Option<&cordis_package_wasm::OtlpExporterHandle> {
+    self.otlp_exporter.as_ref()
+  }
   pub async fn boot(config: &WorkerConfig, logger: &Logger, opts: BootOptions<'_>) -> Result<Self, StartupError> {
     config.validate_plugins().map_err(StartupError::boot)?;
     let base_dir = config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
@@ -173,7 +176,24 @@ impl NativeRuntime {
     } else {
       (Vec::new(), EnvWatchGuard::new(), None)
     };
-    let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot)).await.map_err(StartupError::boot)?;
+    let otlp_exporter = build_otlp_exporter_config(
+      OtlpCliOverrides {
+        endpoint: config.otlp_endpoint.as_deref(),
+        traces_endpoint: config.otlp_traces_endpoint.as_deref(),
+        metrics_endpoint: config.otlp_metrics_endpoint.as_deref(),
+        logs_endpoint: config.otlp_logs_endpoint.as_deref(),
+        headers: &config.otlp_headers,
+        service_name: config.otlp_service_name.as_deref(),
+        allow_private_ips: config.otlp_allow_private_ips,
+        allow_loopback: config.allow_loopback_http,
+      },
+      |k| env_map.get(k).or_else(|| penv.get(k)).cloned(),
+    )
+    .map(|otlp_cfg| cordis_package_wasm::OtlpExporterHandle::start(otlp_cfg).map_err(|e| StartupError::boot(format!("failed to start OTLP exporter: {e}"))))
+    .transpose()?;
+    let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone()))
+      .await
+      .map_err(StartupError::boot)?;
     include.settle().await.map_err(StartupError::boot)?;
     include.clear_verified_boot_cache();
     let env_watch_task = env_watch_rx.map(|rx| {
@@ -202,6 +222,7 @@ impl NativeRuntime {
       logger: logger.clone(),
       ledger_out,
       kv_store_path,
+      otlp_exporter,
       _fs_mount,
       _wasm_fs_mount,
       watched_env_paths,
@@ -223,6 +244,9 @@ impl NativeRuntime {
     }
     if let Some(kv_path) = self.kv_store_path.clone().filter(|p| !self.bridges.kv_store.is_empty() || p.exists()) {
       persist_artifact_async(kv_path, "kv store snapshot", self.bridges.kv_store.export_snapshot(), &self.logger).await;
+    }
+    if let Some(exporter) = self.otlp_exporter.take() {
+      exporter.shutdown().await;
     }
     if let Some(out_path) = self.ledger_out.clone() {
       let mut unified = IntegrityLedger::new();

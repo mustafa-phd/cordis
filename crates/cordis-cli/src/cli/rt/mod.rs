@@ -1,5 +1,5 @@
 use super::*;
-const MAX_CMD_OPTS: usize = 48;
+const MAX_CMD_OPTS: usize = 64;
 struct Parsed {
   idx: &'static CmdOptIndex,
   pos: Vec<String>,
@@ -152,6 +152,14 @@ pub struct RunWasmOptions {
   pub variables: Vec<(String, String)>,
   pub kv_store: Option<String>,
   pub blob_store: Option<String>,
+  pub sql_databases: Vec<String>,
+  pub otlp_endpoint: Option<String>,
+  pub otlp_traces_endpoint: Option<String>,
+  pub otlp_metrics_endpoint: Option<String>,
+  pub otlp_logs_endpoint: Option<String>,
+  pub otlp_headers: Vec<(String, String)>,
+  pub otlp_service_name: Option<String>,
+  pub otlp_allow_private_ips: bool,
   pub allow_loopback_http: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -715,7 +723,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
         const RUN_WASM_ALLOWED: &[&str] = &[
           "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
-          "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "allow-loopback-http", "help",
+          "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "sql-db", "otlp-endpoint", "otlp-traces-endpoint",
+          "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "help",
         ];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
@@ -754,11 +763,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         };
         let host = if p.fl("host") {
           Some(match p.opt("host") {
-            Some(raw) => {
-              let trimmed = raw.trim();
-              ensure(!trimmed.is_empty(), || syn(c, "`--host` cannot be empty"))?;
-              trimmed.to_owned()
-            }
+            Some(raw) => normalize_host_str(c, raw)?,
             None => "0.0.0.0".to_owned(),
           })
         } else {
@@ -770,6 +775,16 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(c, msg))).transpose();
         let kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(base.kv_store);
         let blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(base.blob_store);
+        let mut sql_databases = base.sql_databases;
+        parse_sql_db_specs(c, p.vals_iter("sql-db"), &mut sql_databases)?;
+        let otlp_endpoint = trim_opt("otlp-endpoint", "`--otlp-endpoint` requires a non-empty URL")?.or(base.otlp_endpoint);
+        let otlp_traces_endpoint = trim_opt("otlp-traces-endpoint", "`--otlp-traces-endpoint` requires a non-empty URL")?.or(base.otlp_traces_endpoint);
+        let otlp_metrics_endpoint = trim_opt("otlp-metrics-endpoint", "`--otlp-metrics-endpoint` requires a non-empty URL")?.or(base.otlp_metrics_endpoint);
+        let otlp_logs_endpoint = trim_opt("otlp-logs-endpoint", "`--otlp-logs-endpoint` requires a non-empty URL")?.or(base.otlp_logs_endpoint);
+        let mut otlp_headers = base.otlp_headers;
+        parse_otlp_header_specs(c, p.vals_iter("otlp-header"), &mut otlp_headers)?;
+        let otlp_service_name = trim_opt("otlp-service-name", "`--otlp-service-name` requires a non-empty service name")?.or(base.otlp_service_name);
+        let otlp_allow_private_ips = base.otlp_allow_private_ips || p.fl("otlp-allow-private-ips");
         let allow_loopback_http = base.allow_loopback_http || p.fl("allow-loopback-http");
         return Ok(CliAction::RunWasm(RunWasmOptions {
           wasm_path,
@@ -792,6 +807,14 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           variables,
           kv_store,
           blob_store,
+          sql_databases,
+          otlp_endpoint,
+          otlp_traces_endpoint,
+          otlp_metrics_endpoint,
+          otlp_logs_endpoint,
+          otlp_headers,
+          otlp_service_name,
+          otlp_allow_private_ips,
           allow_loopback_http,
         }));
       }
@@ -1000,6 +1023,10 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         }
         Ok(())
       };
+      let check_root_key = |required: bool| -> Result<(), CliError> {
+        check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, required)?;
+        ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))
+      };
       Ok(CliAction::Trust(match sub.as_str() {
         "inspect" => TrustAction::Inspect(TrustInspectOptions { store_path, json }),
         "init" => TrustAction::Init(TrustInitOptions {
@@ -1013,8 +1040,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           json,
         }),
         "add" => {
-          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
-          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          check_root_key(false)?;
           let public_key_path = p.sopt("public-key").ok_or_else(|| syn(c, "missing required `--public-key <path>`"))?;
           TrustAction::Add(TrustAddOptions {
             store_path,
@@ -1032,8 +1058,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           })
         }
         "revoke" => {
-          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, true)?;
-          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          check_root_key(true)?;
           let key_id = p.sopt("key-id").ok_or_else(|| syn(c, "missing required `--key-id <hex>`"))?;
           TrustAction::Revoke(TrustRevokeOptions { store_path, key_id, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
         }
@@ -1074,8 +1099,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           TrustAction::Apply(TrustApplyOptions { store_path, update_path, now, json })
         }
         "delegate-add" => {
-          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
-          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          check_root_key(false)?;
           let name = p.sopt("name").ok_or_else(|| syn(c, "missing required `--name <name>`"))?;
           let mut key_ids = Vec::new();
           push_non_empty_vals(c, "key-id", p.vals_iter("key-id"), &mut key_ids)?;
@@ -1107,14 +1131,12 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           })
         }
         "delegate-remove" => {
-          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
-          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          check_root_key(false)?;
           let name = p.sopt("name").ok_or_else(|| syn(c, "missing required `--name <name>`"))?;
           TrustAction::DelegateRemove(TrustDelegateRemoveOptions { store_path, name, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
         }
         "delegate-clear" => {
-          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
-          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          check_root_key(false)?;
           TrustAction::DelegateClear(TrustDelegateClearOptions { store_path, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
         }
         other => return Err(syn(c, format_invalid_choice("unknown trust subcommand", other, spec.subcommands, ""))),
@@ -1229,7 +1251,8 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 
 mod helpers;
 use helpers::{
-  apply_worker, format_invalid_choice, parse_for_spec, parse_listen_addr, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals,
+  apply_worker, format_invalid_choice, normalize_host_str, parse_for_spec, parse_listen_addr, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs,
+  parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals,
 };
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_wasi_guest_path, validate_wasi_dir_paths};

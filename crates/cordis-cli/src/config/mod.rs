@@ -60,6 +60,22 @@ pub struct WorkerConfig {
   #[serde(default)]
   pub blob_store: Option<String>,
   #[serde(default)]
+  pub sql_databases: Vec<String>,
+  #[serde(default)]
+  pub otlp_endpoint: Option<String>,
+  #[serde(default)]
+  pub otlp_traces_endpoint: Option<String>,
+  #[serde(default)]
+  pub otlp_metrics_endpoint: Option<String>,
+  #[serde(default)]
+  pub otlp_logs_endpoint: Option<String>,
+  #[serde(default)]
+  pub otlp_headers: Vec<(String, String)>,
+  #[serde(default)]
+  pub otlp_service_name: Option<String>,
+  #[serde(default)]
+  pub otlp_allow_private_ips: bool,
+  #[serde(default)]
   pub color: crate::cli::ColorChoice,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +208,14 @@ impl Default for WorkerConfig {
       variables: vec![],
       kv_store: None,
       blob_store: None,
+      sql_databases: vec![],
+      otlp_endpoint: None,
+      otlp_traces_endpoint: None,
+      otlp_metrics_endpoint: None,
+      otlp_logs_endpoint: None,
+      otlp_headers: vec![],
+      otlp_service_name: None,
+      otlp_allow_private_ips: false,
       color: crate::cli::ColorChoice::default(),
     }
   }

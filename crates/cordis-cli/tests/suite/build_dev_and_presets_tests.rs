@@ -2780,3 +2780,54 @@ crate::common::mt_test!(run_build_watch_loop_rebuilds_plugins_sharing_external_w
   let _ = shut_tx.send(());
   assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
 });
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_unselected_preflight_uses_fallback_plugin_name_for_tuf_delegation() {
+  use cordis_integrity::{KeyRoles, MlDsa65Keypair, PathDelegation, TrustStore};
+  let dir = TestProject::new("build-unselected-tuf-fallback");
+  let _ = dir.create_dir("plug-a");
+  let _ = dir.create_dir("plug-b");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let out_a = dir.join("plug-a.wasm");
+  let out_b = dir.join("plug-b.wasm");
+  wr(&out_b, VALID_COMPONENT_WASM);
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk_path = dir.join("plug-b.sk");
+  wr(&sk_path, kp.secret_key().try_to_bytes().unwrap());
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&out_b), secret_key_path: ps(&sk_path), plugin_name: Some("plug-b".into()), ..Default::default() }).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  store
+    .add_delegation(PathDelegation {
+      name: "plug-b-only".into(),
+      roles: KeyRoles::WASM_PLUGIN,
+      key_ids: vec![kp.public_key().key_id()],
+      path_patterns: vec!["plug-b".into()],
+      path_hash_prefixes: vec![],
+      terminating: true,
+    })
+    .unwrap();
+  let store_path = dir.join("trust.store");
+  wr(&store_path, store.to_postcard().unwrap());
+
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "builds:\n  - id: plug-a\n    source: ./plug-a\n    output: ./plug-a.wasm\n    build: [cp, '{}', '{}']\n  - id: plug-b\n    source: ./plug-b\n    output: ./plug-b.wasm\n    build: [cp, '{}', '{}']\n",
+      stub_wasm.display(),
+      out_a.display(),
+      stub_wasm.display(),
+      out_b.display()
+    ),
+  );
+  let opts = BuildOptions { path: ps(&cfg_path), plugins: vec!["plug-a".into()], trust_keys: vec![ps(&store_path)], env: no_env_opts(), ..Default::default() };
+  let code = run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending()).await.unwrap();
+  assert_eq!(code, 0, "unselected plugin preflight must resolve fallback plugin name for TUF delegation");
+}

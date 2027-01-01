@@ -56,6 +56,7 @@ pub struct NativeRuntime {
   logger: Logger,
   ledger_out: Option<PathBuf>,
   kv_store_path: Option<PathBuf>,
+  otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>,
   _fs_mount: MountGuard,
   _wasm_fs_mount: MountGuard,
   watched_env_paths: Vec<PathBuf>,
@@ -112,6 +113,52 @@ pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
 pub const WASM_MESSAGING_BROKER_SERVICE: &str = "std:wasm-messaging-broker";
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
+pub(crate) struct OtlpCliOverrides<'a> {
+  pub endpoint: Option<&'a str>,
+  pub traces_endpoint: Option<&'a str>,
+  pub metrics_endpoint: Option<&'a str>,
+  pub logs_endpoint: Option<&'a str>,
+  pub headers: &'a [(String, String)],
+  pub service_name: Option<&'a str>,
+  pub allow_private_ips: bool,
+  pub allow_loopback: bool,
+}
+pub(crate) fn build_otlp_exporter_config(overrides: OtlpCliOverrides<'_>, env_lookup: impl Fn(&str) -> Option<String>) -> Option<cordis_package_wasm::OtlpExporterConfig> {
+  let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+  let endpoint = clean(overrides.endpoint);
+  let traces_endpoint = clean(overrides.traces_endpoint);
+  let metrics_endpoint = clean(overrides.metrics_endpoint);
+  let logs_endpoint = clean(overrides.logs_endpoint);
+  let has_cli_ep = endpoint.is_some() || traces_endpoint.is_some() || metrics_endpoint.is_some() || logs_endpoint.is_some();
+  let mut cfg = cordis_package_wasm::OtlpExporterConfig::from_env_lookup(env_lookup).or_else(|| has_cli_ep.then(cordis_package_wasm::OtlpExporterConfig::default))?;
+  if let Some(ep) = endpoint {
+    let base = cordis_package_wasm::OtlpExporterConfig::new(ep);
+    cfg.endpoint = base.endpoint;
+    cfg.allow_loopback |= base.allow_loopback;
+  }
+  if let Some(ep) = traces_endpoint {
+    cfg = cfg.with_traces_endpoint(ep);
+  }
+  if let Some(ep) = metrics_endpoint {
+    cfg = cfg.with_metrics_endpoint(ep);
+  }
+  if let Some(ep) = logs_endpoint {
+    cfg = cfg.with_logs_endpoint(ep);
+  }
+  for (k, v) in overrides.headers {
+    cfg = cfg.with_header(k.clone(), v.clone());
+  }
+  if let Some(name) = clean(overrides.service_name) {
+    cfg = cfg.with_service_name(name);
+  }
+  if overrides.allow_private_ips {
+    cfg = cfg.with_allow_private_ips(true);
+  }
+  if overrides.allow_loopback {
+    cfg = cfg.with_allow_loopback(true);
+  }
+  Some(cfg)
+}
 pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {
   decode_cv(v)
 }

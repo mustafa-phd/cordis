@@ -2233,3 +2233,151 @@ async fn runtime_boot_wires_sql_store_onto_wasm_loader() {
   sql_store.close_connection(&conn).await.unwrap();
   rt.shutdown().await;
 }
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn in_memory_sql_backend_transactional_delete_read_your_own_writes_and_where_filtering() {
+  use cordis_package_wasm::SqlValue;
+  let dir = TestProject::new("runtime-sql-tx-where");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let rt = boot_rt(&base_worker_config(cfg_path), &BTreeMap::new()).await;
+  let sql_store = rt.wasm_loader().sql_store().expect("SqlStore wired").clone();
+  let conn = sql_store.open("app").await.unwrap();
+
+  sql_store.execute(&conn, "CREATE TABLE users (id INT, name TEXT, note TEXT)", &[]).await.unwrap();
+  sql_store.execute(&conn, "INSERT INTO users VALUES ($1, $2, $3)", &[SqlValue::S64(1), SqlValue::Text("alice".into()), SqlValue::Text("admin".into())]).await.unwrap();
+  sql_store.execute(&conn, "INSERT INTO users VALUES ($1, $2, $3)", &[SqlValue::S64(2), SqlValue::Text("bob".into()), SqlValue::Null]).await.unwrap();
+  sql_store.execute(&conn, "INSERT INTO users VALUES ($1, $2, $3)", &[SqlValue::S64(3), SqlValue::Text("carol".into()), SqlValue::Text("member".into())]).await.unwrap();
+
+  // WHERE filtering on SELECT: parameter, literal, IS NULL, IS NOT NULL, AND.
+  let by_name = sql_store.query(&conn, "SELECT * FROM users WHERE name = $1", &[SqlValue::Text("bob".into())]).await.unwrap();
+  assert_eq!(by_name.rows.len(), 1);
+  assert_eq!(by_name.rows[0][0], SqlValue::S64(2));
+
+  let null_notes = sql_store.query(&conn, "SELECT * FROM users WHERE note IS NULL", &[]).await.unwrap();
+  assert_eq!(null_notes.rows.len(), 1);
+  assert_eq!(null_notes.rows[0][1], SqlValue::Text("bob".into()));
+
+  let non_null = sql_store.query(&conn, "SELECT * FROM users WHERE note IS NOT NULL", &[]).await.unwrap();
+  assert_eq!(non_null.rows.len(), 2);
+
+  let compound = sql_store.query(&conn, "SELECT * FROM users WHERE id = 3 AND name = 'carol'", &[]).await.unwrap();
+  assert_eq!(compound.rows.len(), 1);
+
+  // Transaction: read-your-own-writes for INSERT and DELETE + isolation + rollback.
+  let tx1 = sql_store.begin(&conn).await.unwrap();
+  sql_store.tx_execute(&tx1, "INSERT INTO users VALUES ($1, $2, $3)", &[SqlValue::S64(4), SqlValue::Text("dave".into()), SqlValue::Null]).await.unwrap();
+  let del1 = sql_store.tx_execute(&tx1, "DELETE FROM users WHERE name = $1", &[SqlValue::Text("alice".into())]).await.unwrap();
+  assert_eq!(del1.rows_affected, 1);
+
+  let in_tx1 = sql_store.tx_query(&tx1, "SELECT * FROM users", &[]).await.unwrap();
+  let tx1_names: Vec<&str> = in_tx1
+    .rows
+    .iter()
+    .filter_map(|r| match &r[1] {
+      SqlValue::Text(s) => Some(s.as_str()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(tx1_names, vec!["bob", "carol", "dave"]);
+
+  let outside_before = sql_store.query(&conn, "SELECT * FROM users", &[]).await.unwrap();
+  assert_eq!(outside_before.rows.len(), 3, "uncommitted tx writes must not leak outside tx");
+
+  sql_store.rollback(&tx1).await.unwrap();
+  let after_rb = sql_store.query(&conn, "SELECT * FROM users", &[]).await.unwrap();
+  assert_eq!(after_rb.rows.len(), 3, "rolled-back tx must leave committed state unchanged");
+
+  // Transaction: commit must apply both staged INSERT and staged DELETE.
+  let tx2 = sql_store.begin(&conn).await.unwrap();
+  sql_store.tx_execute(&tx2, "DELETE FROM users WHERE name = $1", &[SqlValue::Text("alice".into())]).await.unwrap();
+  sql_store.tx_execute(&tx2, "INSERT INTO users VALUES ($1, $2, $3)", &[SqlValue::S64(5), SqlValue::Text("eve".into()), SqlValue::Text("ops".into())]).await.unwrap();
+  sql_store.commit(&tx2).await.unwrap();
+
+  let after_commit = sql_store.query(&conn, "SELECT * FROM users", &[]).await.unwrap();
+  let committed_names: Vec<&str> = after_commit
+    .rows
+    .iter()
+    .filter_map(|r| match &r[1] {
+      SqlValue::Text(s) => Some(s.as_str()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(committed_names, vec!["bob", "carol", "eve"]);
+
+  // Auto-commit DELETE with WHERE.
+  let del_auto = sql_store.execute(&conn, "DELETE FROM users WHERE id = 2", &[]).await.unwrap();
+  assert_eq!(del_auto.rows_affected, 1);
+  assert_eq!(sql_store.query(&conn, "SELECT * FROM users", &[]).await.unwrap().rows.len(), 2);
+
+  sql_store.close_connection(&conn).await.unwrap();
+  rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn include_crud_concurrency_rollback_and_same_parent_reorder() {
+  let dir = TestProject::new("include-crud-concurrency-rollback-reorder");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let fs = Fs::new();
+  let _mount = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let components = ComponentMap::new();
+  components.register("demo:noop", Component::new(|_| Ok(EffectOutput::None)));
+  let inc = Include::start(Context::new(), fs.clone(), IncludeConfig { path: url::Url::from_file_path(&cfg_path).unwrap().to_string(), ..IncludeConfig::default() }, components.clone()).await.unwrap();
+
+  // 1. 64 concurrent creates must serialize cleanly with zero lost writes.
+  let futs = (0..64).map(|i| {
+    let inc = inc.clone();
+    async move { inc.create(cordis_cli::parse_yaml(&format!("id: item-{i:02}\nname: demo:noop\n")).value, None, None).await }
+  });
+  let results = futures_util::future::join_all(futs).await;
+  for (i, res) in results.into_iter().enumerate() {
+    assert_eq!(res.unwrap(), format!("item-{i:02}"));
+  }
+  assert_eq!(inc.children().len(), 64);
+  let persisted = cordis_cli::parse_yaml(&rd(&cfg_path)).value;
+  assert_eq!(persisted.as_array().unwrap().len(), 64, "all 64 concurrent creates must be persisted on disk");
+  inc.dispose().await.unwrap();
+
+  // 2. Same-parent reorder (`parent: None, position: Some(pos)`) for root and nested group items.
+  let reorder_cfg = dir.write_file(
+    "reorder.yml",
+    "- id: a\n  name: demo:noop\n- id: b\n  name: demo:noop\n- id: c\n  name: demo:noop\n- id: grp\n  name: \"@cordisjs/group\"\n  config:\n    - id: x\n      name: demo:noop\n    - id: y\n      name: demo:noop\n    - id: z\n      name: demo:noop\n",
+  );
+  let inc_r =
+    Include::start(Context::new(), fs.clone(), IncludeConfig { path: url::Url::from_file_path(&reorder_cfg).unwrap().to_string(), ..IncludeConfig::default() }, components.clone()).await.unwrap();
+  inc_r.update("c", cordis_spec::value::ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
+  inc_r.update("z", cordis_spec::value::ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
+  let reordered = cordis_cli::parse_yaml(&rd(&reorder_cfg)).value;
+  let root_ids: Vec<&str> = reordered.as_array().unwrap().iter().filter_map(|v| v.spec_id()).collect();
+  assert_eq!(root_ids, vec!["c", "a", "b", "grp"]);
+  let grp_members: Vec<&str> = reordered.as_array().unwrap()[3].get("config").unwrap().as_array().unwrap().iter().filter_map(|v| v.spec_id()).collect();
+  assert_eq!(grp_members, vec!["z", "x", "y"], "nested item must reorder within its current group when parent is None");
+  inc_r.dispose().await.unwrap();
+
+  // 3. Rollback in-memory and reconciled state when disk flush fails.
+  let fail_cfg = dir.write_file("rollback.yml", "- id: keep\n  name: demo:noop\n");
+  let inc_f = Include::start(Context::new(), fs, IncludeConfig { path: url::Url::from_file_path(&fail_cfg).unwrap().to_string(), ..IncludeConfig::default() }, components).await.unwrap();
+  // Replace the target file with a non-empty directory so atomic rename fails deterministically even as root.
+  std::fs::remove_file(&fail_cfg).unwrap();
+  std::fs::create_dir_all(fail_cfg.join("blocker")).unwrap();
+  let err = inc_f.create(cordis_cli::parse_yaml("id: transient\nname: demo:noop\n").value, None, None).await.unwrap_err();
+  assert!(!err.to_string().is_empty());
+  assert!(inc_f.resolve("transient").is_none(), "failed create must roll back in-memory state");
+  assert!(inc_f.resolve("keep").is_some(), "existing item must remain intact after rollback");
+  assert_eq!(inc_f.children().len(), 1, "reconciled children must roll back after flush failure");
+  inc_f.dispose().await.unwrap();
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn runtime_boot_wires_otlp_exporter_from_worker_config() {
+  let dir = TestProject::new("runtime-otlp-wiring");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let mut wcfg = base_worker_config(cfg_path);
+  wcfg.otlp_endpoint = Some("http://127.0.0.1:4318".into());
+  wcfg.otlp_service_name = Some("cordis-test-svc".into());
+  wcfg.otlp_headers = vec![("x-test".into(), "1".into())];
+  let rt = boot_rt(&wcfg, &BTreeMap::new()).await;
+  assert!(rt.otlp_exporter().is_some(), "NativeRuntime::boot must start OtlpExporterHandle when otlp_endpoint is configured");
+  rt.shutdown().await;
+}

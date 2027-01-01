@@ -201,6 +201,7 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
       kv_store: None,
       blob_store: None,
       allow_loopback_http: false,
+      ..Default::default()
     })
   );
 
@@ -957,5 +958,84 @@ async fn run_wasm_http_proxy_receives_user_env_vars() {
 
   let _ = shutdown_tx.send(());
   let out = tokio::time::timeout(std::time::Duration::from_secs(10), server_task).await.expect("timed out waiting for shutdown").unwrap().unwrap();
+  assert_eq!(out.exit_code, 0);
+}
+
+#[test]
+fn parse_args_accepts_sql_db_otlp_flags_and_normalizes_ipv6_host() {
+  // Standalone .wasm mode.
+  let act = parse_args(
+    &sv(&[
+      "run", "--sql-db", "default", "--sql-db", "analytics", "--otlp-endpoint", "http://127.0.0.1:4318", "--otlp-traces-endpoint", "http://127.0.0.1:4318/v1/traces", "--otlp-metrics-endpoint",
+      "http://127.0.0.1:4318/v1/metrics", "--otlp-logs-endpoint", "http://127.0.0.1:4318/v1/logs", "--otlp-header", "authorization=Bearer tok", "--otlp-service-name", "my-tool",
+      "--otlp-allow-private-ips", "--host", "[::1]", "./tool.wasm",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  match act {
+    CliAction::RunWasm(o) => {
+      assert_eq!(o.sql_databases, sv(&["default", "analytics"]));
+      assert_eq!(o.otlp_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+      assert_eq!(o.otlp_traces_endpoint.as_deref(), Some("http://127.0.0.1:4318/v1/traces"));
+      assert_eq!(o.otlp_metrics_endpoint.as_deref(), Some("http://127.0.0.1:4318/v1/metrics"));
+      assert_eq!(o.otlp_logs_endpoint.as_deref(), Some("http://127.0.0.1:4318/v1/logs"));
+      assert_eq!(o.otlp_headers, vec![("authorization".into(), "Bearer tok".into())]);
+      assert_eq!(o.otlp_service_name.as_deref(), Some("my-tool"));
+      assert!(o.otlp_allow_private_ips);
+      assert_eq!(o.host.as_deref(), Some("::1"));
+    }
+    other => panic!("expected RunWasm, got {other:?}"),
+  }
+
+  // App `run` mode.
+  let app_act = parse_args(
+    &sv(&[
+      "run", "--sql-db", "default", "--otlp-endpoint", "http://127.0.0.1:4318", "--otlp-header", "x-key=val", "--otlp-service-name", "app-svc", "--otlp-allow-private-ips", "--host", "[::1]",
+      "cordis.yml",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  match app_act {
+    CliAction::Run(r) => {
+      assert_eq!(r.config.sql_databases, sv(&["default"]));
+      assert_eq!(r.config.otlp_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+      assert_eq!(r.config.otlp_headers, vec![("x-key".into(), "val".into())]);
+      assert_eq!(r.config.otlp_service_name.as_deref(), Some("app-svc"));
+      assert!(r.config.otlp_allow_private_ips);
+      assert!(r.config.config_overrides.contains(&("server.host".into(), "::1".into())));
+    }
+    other => panic!("expected Run, got {other:?}"),
+  }
+
+  // Invalid --sql-db and --otlp-header values are rejected.
+  let bad_sql = parse_args(&sv(&["run", "--sql-db", "../escape", "./tool.wasm"]), WorkerConfig::default()).unwrap_err();
+  assert!(matches!(bad_sql, CliError::Syntax(_)), "expected syntax error for invalid --sql-db, got {bad_sql:?}");
+  let bad_hdr = parse_args(&sv(&["run", "--otlp-header", "missing-equals", "./tool.wasm"]), WorkerConfig::default()).unwrap_err();
+  assert!(matches!(bad_hdr, CliError::Syntax(_)), "expected syntax error for invalid --otlp-header, got {bad_hdr:?}");
+}
+
+#[tokio::test]
+async fn run_wasm_sidecar_profile_stays_fail_closed_and_explicit_manifest_promotes() {
+  let dir = TempDir::new("cordis-run-wasm-sidecar-profile");
+  let wasm_path = dir.path().join("sidecar-prof.wasm");
+  // 300 pages (~19.2 MiB) exceeds Minimal (16 MiB) and requires Polyglot/Standard profile.
+  wr(&wasm_path, large_memory_wasi_component_wasm(300));
+  let mut m = cordis_package_wasm::WasmPluginManifest::new("sidecar-prof");
+  m.profile = Some(cordis_package_wasm::WasmResourceProfile::Polyglot);
+  let sidecar = dir.path().join("sidecar-prof.wasm.postcard");
+  wr(&sidecar, postcard::to_allocvec(&m).unwrap());
+
+  // Without --wasm-manifest, an unsigned disk sidecar must NOT promote profile above Minimal.
+  let err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect_err("unsigned sidecar manifest must not promote profile without explicit --wasm-manifest");
+  assert!(err.contains("memory") || err.contains("limit"), "unexpected error: {err}");
+
+  // With explicit --wasm-manifest and --allow-unsigned-wasm, profile promotion succeeds.
+  let out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), wasm_manifest: Some(ps(&sidecar)), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect("explicit --wasm-manifest with --allow-unsigned-wasm must promote its profile");
   assert_eq!(out.exit_code, 0);
 }

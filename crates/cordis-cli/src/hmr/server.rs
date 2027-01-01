@@ -195,118 +195,16 @@ impl HmrHttpControl {
   }
   #[doc(hidden)]
   pub fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
-    struct StructAsVariant<T>(T);
-    impl<T: serde::ser::SerializeStruct> serde::ser::SerializeStructVariant for StructAsVariant<T> {
-      type Ok = T::Ok;
-      type Error = T::Error;
-      fn serialize_field<V: ?Sized + Serialize>(&mut self, k: &'static str, v: &V) -> Result<(), Self::Error> {
-        self.0.serialize_field(k, v)
-      }
-      fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.0.end()
-      }
-    }
-    struct UntaggedStructVariant<S>(S);
-    impl<S: serde::Serializer> serde::Serializer for UntaggedStructVariant<S> {
-      type Ok = S::Ok;
-      type Error = S::Error;
-      type SerializeSeq = S::SerializeSeq;
-      type SerializeTuple = S::SerializeTuple;
-      type SerializeTupleStruct = S::SerializeTupleStruct;
-      type SerializeTupleVariant = S::SerializeTupleVariant;
-      type SerializeMap = S::SerializeMap;
-      type SerializeStruct = S::SerializeStruct;
-      type SerializeStructVariant = StructAsVariant<S::SerializeStruct>;
-      fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_bool(v)
-      }
-      fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i8(v)
-      }
-      fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i16(v)
-      }
-      fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i32(v)
-      }
-      fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_i64(v)
-      }
-      fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u8(v)
-      }
-      fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u16(v)
-      }
-      fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u32(v)
-      }
-      fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_u64(v)
-      }
-      fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_f32(v)
-      }
-      fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_f64(v)
-      }
-      fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_char(v)
-      }
-      fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_str(v)
-      }
-      fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_bytes(v)
-      }
-      fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_none()
-      }
-      fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_some(v)
-      }
-      fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_unit()
-      }
-      fn serialize_unit_struct(self, n: &'static str) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_unit_struct(n)
-      }
-      fn serialize_unit_variant(self, n: &'static str, i: u32, v: &'static str) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_unit_variant(n, i, v)
-      }
-      fn serialize_newtype_struct<T: ?Sized + Serialize>(self, n: &'static str, v: &T) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_newtype_struct(n, v)
-      }
-      fn serialize_newtype_variant<T: ?Sized + Serialize>(self, n: &'static str, i: u32, v: &'static str, val: &T) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_newtype_variant(n, i, v, val)
-      }
-      fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        self.0.serialize_seq(len)
-      }
-      fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        self.0.serialize_tuple(len)
-      }
-      fn serialize_tuple_struct(self, n: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        self.0.serialize_tuple_struct(n, len)
-      }
-      fn serialize_tuple_variant(self, n: &'static str, i: u32, v: &'static str, len: usize) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        self.0.serialize_tuple_variant(n, i, v, len)
-      }
-      fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        self.0.serialize_map(len)
-      }
-      fn serialize_struct(self, n: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
-        self.0.serialize_struct(n, len)
-      }
-      fn serialize_struct_variant(self, _n: &'static str, _i: u32, variant: &'static str, len: usize) -> Result<Self::SerializeStructVariant, Self::Error> {
-        self.0.serialize_struct(variant, len).map(StructAsVariant)
-      }
-    }
-    struct UntaggedEvent<'a>(&'a ReloadEvent);
-    impl Serialize for UntaggedEvent<'_> {
-      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(UntaggedStructVariant(s))
-      }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum SseEventBody<'a> {
+      Connected { latest_seq: u64 },
+      FullReload { reason: &'a str },
+      Reloaded { path: &'a str, plugin_name: &'a str, replaced_fibers: usize },
+      Failed { path: &'a str, error: &'a ReloadError },
+      Skipped { path: &'a str, reason: &'a str },
+      Custom { event: &'a str, payload: &'a str },
+      CssUpdated { path: &'a str, href: &'a str, timestamp_ms: u64 },
     }
     #[derive(Serialize)]
     struct SsePayload<'a> {
@@ -314,10 +212,18 @@ impl HmrHttpControl {
       timestamp_ms: u64,
       #[serde(rename = "type")]
       kind: &'static str,
-      event: UntaggedEvent<'a>,
+      event: SseEventBody<'a>,
     }
-    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event: UntaggedEvent(&env.event) })
-      .map_err(|e| ServerError::internal(e.to_string()))?;
+    let event = match &env.event {
+      ReloadEvent::Connected { latest_seq } => SseEventBody::Connected { latest_seq: *latest_seq },
+      ReloadEvent::FullReload { reason } => SseEventBody::FullReload { reason },
+      ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => SseEventBody::Reloaded { path, plugin_name, replaced_fibers: *replaced_fibers },
+      ReloadEvent::Failed { path, error } => SseEventBody::Failed { path, error },
+      ReloadEvent::Skipped { path, reason } => SseEventBody::Skipped { path, reason },
+      ReloadEvent::Custom { event, payload } => SseEventBody::Custom { event, payload },
+      ReloadEvent::CssUpdated { path, href, timestamp_ms } => SseEventBody::CssUpdated { path, href, timestamp_ms: *timestamp_ms },
+    };
+    let data = serde_json::to_string(&SsePayload { seq: env.seq, timestamp_ms: env.timestamp_ms, kind: env.event.event_type(), event }).map_err(|e| ServerError::internal(e.to_string()))?;
     Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
   }
 }

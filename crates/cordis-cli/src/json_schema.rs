@@ -149,7 +149,8 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     | SchemaKind::Conditional { .. }
     | SchemaKind::Ref(_)
     | SchemaKind::Defs { .. }
-    | SchemaKind::Not { .. } => None,
+    | SchemaKind::Not { .. }
+    | SchemaKind::Pipe { .. } => None,
     SchemaKind::Integer { .. } => Some("integer"),
     SchemaKind::Map { .. } => Some("object"),
     _ => Some(schema.name()),
@@ -242,7 +243,8 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
       _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
     }
     SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
-    SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } => {}
+    SchemaKind::Pipe { from, .. } if depth + 1 < MAX_SCHEMA_DEPTH => write_json_schema(from, depth + 1, em, out, skip_meta),
+    SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } | SchemaKind::Pipe { .. } => {}
   }
 }
 
