@@ -9,7 +9,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{BindingChain, ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
-    AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, FastSet, Key, RealmMap, catch_async_res, catch_sync,
+    AbortSignal, AggregateError, AnyArc, CoreError, DropGuard, EffectLabel, FastSet, Key, RealmMap, catch_async_res, catch_sync,
     lock::{lock, read, write},
   },
 };
@@ -715,7 +715,11 @@ impl Fiber {
       let owned = ctx.inner.scope_owned_disposables;
       let disposer = InternalDisposer::Override { svcs, binding: Arc::clone(&binding) };
       let disp = if owned {
-        self.assert_running_generation(ctx.generation())?;
+        {
+          let mut d = write(&self.inner.data);
+          self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
+          d.cold_mut().overrides.push(binding);
+        }
         Disposable { entry: EffectEntry::mk(true, Vec::new(), Some(disposer), Some(EffectLabel::Borrowed("override")), None, None) }
       } else {
         self.ensure_derived_root_attached()?;
@@ -826,14 +830,25 @@ impl Fiber {
     self.shutdown_with_timeout(self.inner.options.dispose_timeout.or(Some(DEFAULT_TIMEOUT))).await
   }
   pub async fn shutdown_with_timeout(&self, drain_timeout: Option<Duration>) -> Result<(), CoreError> {
+    struct DrainGuard(Vec<Fiber>);
+    impl Drop for DrainGuard {
+      fn drop(&mut self) {
+        for fiber in &self.0 {
+          if fiber.inner.is_root || !fiber.is_disposed() {
+            fiber.inner.draining.store(false, Ordering::Release);
+          }
+        }
+      }
+    }
     let subtree = self.collect_subtree_post_order();
     for fiber in &subtree {
       fiber.inner.draining.store(true, Ordering::Release);
     }
+    let guard = DrainGuard(subtree);
     let dl = start_deadline(drain_timeout);
-    let mut first_err: Option<CoreError> = None;
+    let mut errors: Vec<CoreError> = Vec::new();
     let mut timed_out = false;
-    for fiber in &subtree {
+    for fiber in &guard.0 {
       let mut hooks = write(&fiber.inner.data).cold.as_deref_mut().map_or_else(Default::default, |c| std::mem::take(&mut c.drain_hooks));
       while let Some(entry) = hooks.pop_back() {
         if !entry.0.swap(false, Ordering::AcqRel) {
@@ -854,15 +869,27 @@ impl Fiber {
           },
         };
         if let Err(e) = res {
-          first_err = first_err.or(Some(e));
+          errors.push(e);
         }
       }
     }
-    let dispose_res = self.dispose().await;
-    if self.inner.is_root {
-      self.inner.draining.store(false, Ordering::Release);
+    if let Err(e) = self.dispose().await {
+      errors.push(e);
     }
-    first_err.map_or(dispose_res, Err)
+    match errors.len() {
+      0 => Ok(()),
+      1 => Err(errors.pop().unwrap()),
+      _ => {
+        let mut errs = Vec::with_capacity(errors.len());
+        for e in errors {
+          match e {
+            CoreError::Aggregate(agg) if !agg.errors.is_empty() => errs.extend(agg.errors),
+            other => errs.push(other.to_string()),
+          }
+        }
+        Err(CoreError::Aggregate(AggregateError::new("shutdown", errs)))
+      }
+    }
   }
   pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
     if self.ensure_derived_root_attached().is_err() {

@@ -4808,3 +4808,203 @@ async fn wave4a_keyed_service_locator_full_lifecycle_visibility_check_inject_rea
   d_alpha2.dispose_sync()?;
   Ok(())
 }
+
+#[tokio::test]
+async fn scope_owned_override_notifies_dependents_on_activation_and_cleans_up() -> Result<(), CoreError> {
+  struct ScopeTrigger;
+  cordis_core::impl_service!(ScopeTrigger => "scope.override.trigger");
+  struct ScopedTarget(String);
+  cordis_core::impl_service!(ScopedTarget => "scope.override.target");
+
+  let root = Context::new();
+  let scope_slot = Arc::new(Mutex::new(None::<Context>));
+  let ss = Arc::clone(&scope_slot);
+  let dep_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let ds = Arc::clone(&dep_seen);
+  let dep_fiber_slot = Arc::new(Mutex::new(None::<cordis_core::Fiber>));
+  let dfs = Arc::clone(&dep_fiber_slot);
+
+  // Provider fiber registers a scope-owned override while Loading (before becoming Active).
+  // A child dependent requiring ScopedTarget is spawned before the provider activates and must
+  // receive the activation notification once the provider finishes loading.
+  let provider = root.use_component(Component::new(move |ctx| {
+    let _d_trig = ctx.provide_scoped::<ScopeTrigger, _>(move |exec_ctx| {
+      let _ov = exec_ctx.override_service(Arc::new(ScopedTarget("from-scope-override".into())))?;
+      Ok(Arc::new(ScopeTrigger))
+    })?;
+    let child_scope = ctx.with_child_scope();
+    let _ = child_scope.service::<ScopeTrigger>()?;
+    *ss.lock().unwrap() = Some(child_scope);
+
+    let ds2 = Arc::clone(&ds);
+    let dep = ctx.use_component(
+      Component::new(move |c| {
+        let t = c.service::<ScopedTarget>()?;
+        ds2.lock().unwrap().push(t.0.clone());
+        Ok(EffectOutput::None)
+      })
+      .require::<ScopedTarget>(),
+    )?;
+    *dfs.lock().unwrap() = Some(dep);
+    Ok(EffectOutput::None)
+  }))?;
+
+  provider.await_active().await?;
+  let dep = dep_fiber_slot.lock().unwrap().clone().expect("dependent fiber");
+  dep.await_active().await?;
+  assert_eq!(*dep_seen.lock().unwrap(), vec!["from-scope-override".to_owned()]);
+
+  // Disposing the child scope removes the scope-owned override cleanly and moves dependent to Pending.
+  let child_scope = scope_slot.lock().unwrap().take().expect("child scope");
+  child_scope.dispose_scope().await?;
+  root.flush().await;
+  assert_eq!(dep.state(), FiberState::Pending);
+
+  // Attempting to register a scope-owned override on an already-disposed scope fails with Disposed and rolls back cleanly.
+  let disposed_err = child_scope.service::<ScopeTrigger>();
+  assert!(matches!(disposed_err, Err(CoreError::Disposed)));
+
+  provider.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn scoped_service_seeding_resolution_isolation_errors_and_disposal() -> Result<(), CoreError> {
+  struct ReqEnv {
+    id: String,
+  }
+  cordis_core::impl_service!(ReqEnv => "seed.req_env");
+
+  struct AuthPrincipal {
+    user: String,
+  }
+  cordis_core::impl_service!(AuthPrincipal => "seed.auth_principal");
+
+  struct DerivedHandler {
+    summary: String,
+  }
+  cordis_core::impl_service!(DerivedHandler => "seed.derived_handler");
+
+  struct AsyncDerived {
+    summary: String,
+  }
+  cordis_core::impl_service!(AsyncDerived => "seed.async_derived");
+
+  struct CheckedSeed {
+    allowed: bool,
+  }
+  impl Service for CheckedSeed {
+    const NAME: &'static str = "seed.checked";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      self.allowed
+    }
+  }
+
+  let root = Context::new();
+  // Global fallback for ReqEnv to verify late seeding does not hit stale TLS cache.
+  let global_req = Arc::new(ReqEnv { id: "global-req".into() });
+  let _d_global = root.provide(Arc::clone(&global_req))?;
+
+  // Scoped factories (sync + async) resolve seeded values from their execution context.
+  let _d_sync_fac = root.provide_scoped::<DerivedHandler, _>(|ctx| {
+    let req = ctx.service::<ReqEnv>()?;
+    let auth = ctx.service::<AuthPrincipal>()?;
+    Ok(Arc::new(DerivedHandler { summary: format!("{}:{}", req.id, auth.user) }))
+  })?;
+  let _d_async_fac = root.provide_scoped_async::<AsyncDerived, _, _>(|ctx| async move {
+    let req = ctx.service_async::<ReqEnv>().await?;
+    let tag = ctx.service_named_async::<String>("seed.named.tag").await?;
+    Ok(Arc::new(AsyncDerived { summary: format!("{}:{}", req.id, *tag) }))
+  })?;
+
+  // 1. Seeding on root without a child scope returns InactiveContext.
+  assert!(matches!(root.seed_scoped(Arc::new(AuthPrincipal { user: "nope".into() })), Err(CoreError::InactiveContext(_))));
+  assert!(matches!(root.seed_scoped_named("seed.named.tag", Arc::new("nope".to_owned())), Err(CoreError::InactiveContext(_))));
+
+  // 2. Late seeding after prior global resolution on the same child scope must NOT return stale TLS-cached global.
+  let scope = root.with_child_scope();
+  assert!(std::ptr::eq(&*scope.service::<ReqEnv>()?, &*global_req));
+  assert_eq!(scope.with_service::<ReqEnv, _>(|r| r.id.clone())?, "global-req");
+
+  let req1 = Arc::new(ReqEnv { id: "req-1".into() });
+  let auth1 = Arc::new(AuthPrincipal { user: "alice".into() });
+  let tag1 = Arc::new("v1".to_owned());
+  scope.seed_scoped(Arc::clone(&req1))?;
+  scope.seed_scoped(Arc::clone(&auth1))?;
+  scope.seed_scoped_named("seed.named.tag", Arc::clone(&tag1))?;
+
+  // Duplicate seed in same scope returns AlreadyRegistered.
+  assert!(matches!(scope.seed_scoped(Arc::new(ReqEnv { id: "dup".into() })), Err(CoreError::AlreadyRegistered { .. })));
+  assert!(matches!(scope.seed_scoped_named("seed.named.tag", Arc::new("dup".to_owned())), Err(CoreError::AlreadyRegistered { .. })));
+
+  // Exact Arc resolution via all sync & async APIs.
+  assert!(std::ptr::eq(&*scope.service::<ReqEnv>()?, &*req1));
+  assert!(std::ptr::eq(&*scope.service_async::<ReqEnv>().await?, &*req1));
+  assert_eq!(scope.with_service::<ReqEnv, _>(|r| r.id.clone())?, "req-1");
+  assert!(std::ptr::eq(&*scope.service_named::<String>("seed.named.tag")?, &*tag1));
+  assert!(std::ptr::eq(&*scope.service_named_async::<String>("seed.named.tag").await?, &*tag1));
+  assert_eq!(scope.with_service_named::<String, _>("seed.named.tag", |s| s.clone())?, "v1");
+
+  // Service::check gating works on seeded services.
+  scope.seed_scoped(Arc::new(CheckedSeed { allowed: false }))?;
+  assert!(matches!(scope.service::<CheckedSeed>(), Err(CoreError::NotProvided(_))));
+
+  // Scoped sync and async factories resolve seeded values cleanly.
+  assert_eq!(scope.service::<DerivedHandler>()?.summary, "req-1:alice");
+  assert_eq!(scope.service_async::<AsyncDerived>().await?.summary, "req-1:v1");
+
+  // Child fiber spawned from seeded scope inherits seeded values.
+  let child_seen = Arc::new(Mutex::new(None::<String>));
+  let cs = Arc::clone(&child_seen);
+  let child_fiber = scope.use_component(
+    Component::new(move |ctx| {
+      *cs.lock().unwrap() = Some(ctx.service::<ReqEnv>()?.id.clone());
+      Ok(EffectOutput::None)
+    })
+    .optional::<ReqEnv>(),
+  )?;
+  child_fiber.await_active().await?;
+  assert_eq!(child_seen.lock().unwrap().as_deref(), Some("req-1"));
+  child_fiber.dispose().await?;
+
+  // Parent root is unaffected by child scope seeding.
+  assert!(std::ptr::eq(&*root.service::<ReqEnv>()?, &*global_req));
+  assert!(root.get_service::<AuthPrincipal>().is_none());
+
+  // 3. Concurrent sibling scopes on the same fiber isolate seeded instances cleanly.
+  let sib_a = root.with_child_scope();
+  let sib_b = root.with_child_scope();
+  sib_a.seed_scoped(Arc::new(ReqEnv { id: "sib-a".into() }))?;
+  sib_a.seed_scoped(Arc::new(AuthPrincipal { user: "u-a".into() }))?;
+  sib_b.seed_scoped(Arc::new(ReqEnv { id: "sib-b".into() }))?;
+  sib_b.seed_scoped(Arc::new(AuthPrincipal { user: "u-b".into() }))?;
+  let (res_a, res_b) = tokio::join!(async { sib_a.service::<DerivedHandler>().map(|s| s.summary.clone()) }, async { sib_b.service::<DerivedHandler>().map(|s| s.summary.clone()) });
+  assert_eq!(res_a?, "sib-a:u-a");
+  assert_eq!(res_b?, "sib-b:u-b");
+
+  // 4. dispose_scope and dispose_scope_sync drop strong Arc refs and reject further seeding/resolution.
+  let weak_req1 = Arc::downgrade(&req1);
+  drop(req1);
+  assert!(weak_req1.upgrade().is_some(), "scope holds strong reference before disposal");
+  scope.dispose_scope().await?;
+  assert!(weak_req1.upgrade().is_none(), "dispose_scope must drop strong Arc refs to seeded values");
+  assert!(matches!(scope.seed_scoped(Arc::new(ReqEnv { id: "after".into() })), Err(CoreError::Disposed)));
+  assert!(matches!(scope.service::<ReqEnv>(), Err(CoreError::Disposed)));
+  assert!(matches!(scope.service_async::<ReqEnv>().await, Err(CoreError::Disposed)));
+
+  let sync_val = Arc::new(ReqEnv { id: "sync-drop".into() });
+  let weak_sync = Arc::downgrade(&sync_val);
+  let sync_scope = root.with_child_scope();
+  sync_scope.seed_scoped(sync_val)?;
+  assert!(weak_sync.upgrade().is_some());
+  sync_scope.dispose_scope_sync()?;
+  assert!(weak_sync.upgrade().is_none(), "dispose_scope_sync must drop strong Arc refs to seeded values");
+  assert!(matches!(sync_scope.seed_scoped(Arc::new(ReqEnv { id: "after-sync".into() })), Err(CoreError::Disposed)));
+  assert!(matches!(sync_scope.service::<ReqEnv>(), Err(CoreError::Disposed)));
+
+  sib_a.dispose_scope().await?;
+  sib_b.dispose_scope().await?;
+  Ok(())
+}

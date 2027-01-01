@@ -429,3 +429,27 @@ fn lock_try_lock_and_try_write_handle_contention_and_poison() {
   }));
   assert_eq!(*try_write(&rw).expect("recover poisoned rwlock"), 3);
 }
+
+#[test]
+fn lru_cache_insert_with_evicted_reports_capacity_evictions_only() {
+  use cordis_core::LruCache;
+
+  let mut zero = LruCache::<&str, u32>::with_capacity(0);
+  assert_eq!(zero.insert_with_evicted("a", 1), None);
+  assert!(zero.is_empty());
+
+  let mut lru = LruCache::<&str, u32>::with_capacity(2);
+  assert_eq!(lru.insert_with_evicted("a", 1), None);
+  assert_eq!(lru.insert_with_evicted("b", 2), None);
+  // Updating an existing key refreshes recency and does not report an eviction.
+  assert_eq!(lru.insert_with_evicted("a", 10), None);
+  assert_eq!(lru.len(), 2);
+  // Capacity eviction returns the least-recently-used (key, value) pair ("b", 2).
+  assert_eq!(lru.insert_with_evicted("c", 3), Some(("b", 2)));
+  assert_eq!(lru.get("b"), None);
+  assert_eq!(lru.get("a"), Some(&10));
+  assert_eq!(lru.get("c"), Some(&3));
+  // Existing insert() behavior remains unchanged (returns old value on update).
+  assert_eq!(lru.insert("a", 100), Some(10));
+  assert_eq!(lru.get("a"), Some(&100));
+}

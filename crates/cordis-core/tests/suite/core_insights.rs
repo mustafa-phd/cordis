@@ -2826,3 +2826,72 @@ async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_
   assert!(disposed_after_timeout.load(Ordering::SeqCst), "Phase 2 dispose must still run after drain timeout");
   assert!(child_to.is_disposed());
 }
+
+#[tokio::test]
+async fn shutdown_cancellation_clears_draining_and_aggregates_errors() {
+  use tokio::sync::Notify;
+
+  // 1. Mid-drain cancellation resets is_draining() on root and undisposed children.
+  let root = Context::new();
+  let entered = Arc::new(Notify::new());
+  let en = Arc::clone(&entered);
+  let child = root
+    .use_component(Component::new(move |ctx: Context| {
+      let en2 = Arc::clone(&en);
+      let _ = ctx.on_drain(move || async move {
+        en2.notify_one();
+        std::future::pending::<Result<(), CoreError>>().await
+      })?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  child.await_active().await.unwrap();
+
+  {
+    let mut fut = Box::pin(root.shutdown_with_timeout(None));
+    tokio::select! {
+      biased;
+      _ = &mut fut => panic!("shutdown completed unexpectedly while drain was pending"),
+      _ = entered.notified() => {
+        assert!(root.fiber().is_draining(), "root must be draining while mid-drain");
+        assert!(child.is_draining(), "child must be draining while mid-drain");
+      }
+    }
+    // Dropping fut cancels shutdown mid-drain; DrainGuard must reset draining flags.
+  }
+  assert!(!root.fiber().is_draining(), "cancelled shutdown must clear root draining flag");
+  assert!(!child.is_draining(), "cancelled shutdown must clear undisposed child draining flag");
+  assert!(!child.is_disposed());
+  root.shutdown().await.unwrap();
+  assert!(!root.fiber().is_draining());
+  assert!(child.is_disposed());
+
+  // 2. Multiple drain failures return CoreError::Aggregate with all messages (flattening nested Aggregate).
+  let root_agg = Context::new();
+  let _ = root_agg.on_drain_sync(|| Err(CoreError::Aggregate(cordis_core::AggregateError::new("drain", vec!["root-drain-a".into(), "root-drain-b".into()])))).unwrap();
+  let child_agg = root_agg
+    .use_component(Component::new(|ctx: Context| {
+      let _ = ctx.on_drain_sync(|| Err(CoreError::custom("child-drain-fail")))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  child_agg.await_active().await.unwrap();
+
+  let err = root_agg.shutdown().await.unwrap_err();
+  match err {
+    CoreError::Aggregate(agg) => {
+      assert_eq!(agg.event, "shutdown");
+      assert!(agg.errors.iter().any(|m| m.contains("child-drain-fail")), "missing child drain error: {:?}", agg.errors);
+      assert!(agg.errors.iter().any(|m| m.contains("root-drain-a")), "missing flattened root-drain-a: {:?}", agg.errors);
+      assert!(agg.errors.iter().any(|m| m.contains("root-drain-b")), "missing flattened root-drain-b: {:?}", agg.errors);
+    }
+    other => panic!("expected CoreError::Aggregate, got {other:?}"),
+  }
+  assert!(!root_agg.fiber().is_draining());
+
+  // 3. Single drain failure preserves its exact CoreError variant.
+  let root_single_drain = Context::new();
+  let _ = root_single_drain.on_drain_sync(|| Err(CoreError::NotProvided("single-drain".into()))).unwrap();
+  let single_drain_err = root_single_drain.shutdown().await.unwrap_err();
+  assert_eq!(single_drain_err, CoreError::NotProvided("single-drain".into()));
+}

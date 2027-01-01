@@ -1,6 +1,8 @@
+use super::ValueCheckFn;
 use crate::{
   context::Context,
   fiber::{Disposable, Fiber, WeakFiber},
+  reflect::RealmId,
   utils::{
     AnyArc, CoreError, DropGuard, FastMap, FastSet, SingleOrMap, catch_async_res,
     lock::{lock, read, write},
@@ -364,9 +366,13 @@ struct ScopeDisposables {
   pending_err: Option<CoreError>,
 }
 
+type SeededEntry = (AnyArc, Option<ValueCheckFn>);
+type SeededMap = FastMap<Arc<str>, FastMap<RealmId, SeededEntry>>;
+
 #[derive(Default)]
 struct ScopeStoreInner {
   instances: RwLock<FastMap<u64, AnyArc>>,
+  seeded: RwLock<SeededMap>,
   disposables: Mutex<ScopeDisposables>,
   owner_hook: Mutex<Option<Disposable>>,
   checking_done: Notify,
@@ -377,19 +383,55 @@ const SCOPE_DISPOSED: u8 = 2;
 
 pub(crate) struct ScopeStore {
   disposed: AtomicU8,
+  has_seeds: AtomicBool,
   owner_fiber: WeakFiber,
   state: OnceLock<Box<ScopeStoreInner>>,
 }
 impl From<WeakFiber> for ScopeStore {
   #[inline]
   fn from(owner_fiber: WeakFiber) -> Self {
-    Self { disposed: AtomicU8::new(SCOPE_OPEN), owner_fiber, state: OnceLock::new() }
+    Self { disposed: AtomicU8::new(SCOPE_OPEN), has_seeds: AtomicBool::new(false), owner_fiber, state: OnceLock::new() }
   }
 }
 impl ScopeStore {
   #[inline]
   fn inner(&self) -> &ScopeStoreInner {
     self.state.get_or_init(|| Box::new(ScopeStoreInner::default()))
+  }
+  #[inline(always)]
+  pub(crate) fn has_seeds(&self) -> bool {
+    self.has_seeds.load(Ordering::Acquire)
+  }
+  pub(crate) fn seed(&self, name: Arc<str>, realm: RealmId, value: AnyArc, check: Option<ValueCheckFn>, owner: &str) -> Result<(), CoreError> {
+    if !self.is_open() {
+      return Err(CoreError::Disposed);
+    }
+    let inner = self.inner();
+    let mut seeded = write(&inner.seeded);
+    if self.disposed.load(Ordering::SeqCst) != SCOPE_OPEN {
+      return Err(CoreError::Disposed);
+    }
+    let bucket = seeded.entry(Arc::clone(&name)).or_default();
+    if bucket.contains_key(&realm) {
+      return Err(CoreError::AlreadyRegistered { service: name.as_ref().to_owned(), owner: owner.to_owned() });
+    }
+    bucket.insert(realm, (value, check));
+    self.has_seeds.store(true, Ordering::Release);
+    Ok(())
+  }
+  #[inline]
+  pub(crate) fn get_seeded(&self, name: &str, realm: RealmId) -> Result<Option<(AnyArc, Option<ValueCheckFn>)>, CoreError> {
+    if !self.is_open() {
+      return Err(CoreError::Disposed);
+    }
+    let Some(inner) = self.state.get() else {
+      return Ok(None);
+    };
+    let guard = read(&inner.seeded);
+    if !self.is_open() {
+      return Err(CoreError::Disposed);
+    }
+    Ok(guard.get(name).and_then(|m| m.get(&realm)).cloned())
   }
   #[inline(always)]
   pub(crate) fn is_disposed(&self) -> bool {
@@ -478,6 +520,7 @@ impl ScopeStore {
       return Err(CoreError::AsyncDisposalRequired);
     }
     write(&inner.instances).clear();
+    write(&inner.seeded).clear();
     self.disposed.store(SCOPE_DISPOSED, Ordering::SeqCst);
     Self::detach_owner_hook(inner);
     inner.checking_done.notify_waiters();
@@ -560,6 +603,7 @@ impl ScopeStore {
         }
       }
       write(&inner.instances).clear();
+      write(&inner.seeded).clear();
       first_err.map_or(Ok(()), Err)
     })
   }
