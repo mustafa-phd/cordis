@@ -89,6 +89,17 @@ fn wd_map_remove(map: &mut WdMap, wd: i32, path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn wd_map_remove_tracked(map: &mut WdMap, counts: &mut FastHashMap<i32, usize>, wd: i32, path: &Path) -> bool {
+  let emptied = wd_map_remove(map, wd, path);
+  if emptied {
+    counts.remove(&wd);
+  } else if let Some(paths) = map.get(&wd) {
+    counts.insert(wd, paths.len());
+  }
+  emptied
+}
+
+#[cfg(target_os = "linux")]
 const LINUX_EMIT_FLAGS: ReadFlags = ReadFlags::MOVED_FROM
   .union(ReadFlags::MOVED_TO)
   .union(ReadFlags::MOVE_SELF)
@@ -296,6 +307,90 @@ impl OsWatchTrie {
   }
 }
 
+#[cfg(target_os = "linux")]
+struct PendingWatchQueue {
+  trie: crate::local::path_trie::PathTrie<PathBuf>,
+  fifo: VecDeque<PathBuf>,
+  len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingWatchQueue {
+  fn new() -> Self {
+    Self { trie: crate::local::path_trie::PathTrie::new(), fifo: VecDeque::new(), len: 0 }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  fn len(&self) -> usize {
+    self.len
+  }
+
+  fn clear(&mut self) {
+    self.trie.clear();
+    self.fifo.clear();
+    self.len = 0;
+  }
+
+  fn push(&mut self, path: PathBuf) -> bool {
+    if self.trie.insert_if_absent(&path, path.clone()) {
+      self.fifo.push_back(path);
+      self.len += 1;
+      true
+    } else {
+      false
+    }
+  }
+
+  fn pop_front(&mut self) -> Option<PathBuf> {
+    while let Some(path) = self.fifo.pop_front() {
+      if let Some(live) = self.trie.take(&path) {
+        self.len -= 1;
+        if self.trie.is_empty() {
+          self.fifo.clear();
+        }
+        return Some(live);
+      }
+    }
+    None
+  }
+
+  fn overlaps(&self, path: &Path) -> bool {
+    !self.is_empty() && self.trie.has_overlap(path)
+  }
+
+  fn drain_subtree(&mut self, prefix: &Path, out: &mut Vec<PathBuf>) {
+    if self.is_empty() {
+      return;
+    }
+    let mut removed = 0usize;
+    self.trie.drain_subtree(prefix, |p| {
+      out.push(p);
+      removed += 1;
+    });
+    self.len -= removed;
+    if self.trie.is_empty() {
+      self.fifo.clear();
+    }
+  }
+
+  fn remove_subtree(&mut self, prefix: &Path) {
+    if self.is_empty() {
+      return;
+    }
+    let mut removed = 0usize;
+    self.trie.drain_subtree(prefix, |_| {
+      removed += 1;
+    });
+    self.len -= removed;
+    if self.trie.is_empty() {
+      self.fifo.clear();
+    }
+  }
+}
+
 pub(super) struct OsWatchTable {
   #[cfg(not(target_os = "linux"))]
   nw: RecommendedWatcher,
@@ -303,12 +398,14 @@ pub(super) struct OsWatchTable {
   thread: InotifyThread,
   #[cfg(target_os = "linux")]
   wd_to_path: Arc<RwLock<WdMap>>,
+  #[cfg(target_os = "linux")]
+  wd_ref_counts: FastHashMap<i32, usize>,
   watches: FastHashMap<PathBuf, OsWatchRef>,
   trie: OsWatchTrie,
   #[cfg(target_os = "linux")]
   os_dirs: BTreeMap<PathBuf, i32>,
   #[cfg(target_os = "linux")]
-  pending_watch: VecDeque<PathBuf>,
+  pending_watch: PendingWatchQueue,
   #[cfg(target_os = "linux")]
   batch_watch_budget: usize,
   #[cfg(target_os = "linux")]
@@ -329,6 +426,7 @@ impl Drop for OsWatchTable {
       let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
     write(&self.wd_to_path).clear();
+    self.wd_ref_counts.clear();
   }
 }
 
@@ -348,10 +446,11 @@ impl OsWatchTable {
       Ok(Self {
         thread,
         wd_to_path,
+        wd_ref_counts: FastHashMap::default(),
         watches: FastHashMap::default(),
         trie: OsWatchTrie::new(),
         os_dirs: BTreeMap::new(),
-        pending_watch: VecDeque::new(),
+        pending_watch: PendingWatchQueue::new(),
         batch_watch_budget: WATCH_SLICE_DIRS,
         pending_unwatch: VecDeque::new(),
         nospc_paths: Vec::new(),
@@ -382,15 +481,16 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>) -> Result<i32, Errno> {
+  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>, staged_new_wds: Option<&FastHashSet<i32>>) -> Result<i32, Errno> {
     let wd = inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS)?;
     let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
     if cap < usize::MAX {
-      let map = read(&self.wd_to_path);
-      let frees_old = replacing.is_some_and(|old| old != wd && map.get(&old).is_some_and(|paths| paths.len() == 1 && paths[0].as_ref() == path));
-      let effective_len = if frees_old { map.len().saturating_sub(1) } else { map.len() };
-      if !map.contains_key(&wd) && effective_len >= cap {
-        drop(map);
+      let staged_count = staged_new_wds.map_or(0, FastHashSet::len);
+      let already_active = self.wd_ref_counts.contains_key(&wd) || staged_new_wds.is_some_and(|s| s.contains(&wd));
+      let frees_old = replacing.is_some_and(|old| old != wd && self.wd_ref_counts.get(&old) == Some(&1));
+      let total_active = self.wd_ref_counts.len() + staged_count;
+      let effective_len = if frees_old { total_active.saturating_sub(1) } else { total_active };
+      if !already_active && effective_len >= cap {
         let _ = inotify::remove_watch(&*self.thread.fd, wd);
         return Err(Errno::NOSPC);
       }
@@ -399,18 +499,27 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn register_watch_linux(&mut self, path: &Path) -> Result<i32, Errno> {
-    let wd = self.add_watch_linux(path, self.os_dirs.get(path).copied())?;
-    let old_wd = self.os_dirs.insert(path.to_path_buf(), wd);
-    let mut map = write(&self.wd_to_path);
-    if let Some(prev_wd) = old_wd
-      && prev_wd != wd
-      && wd_map_remove(&mut map, prev_wd, path)
-    {
-      let _ = inotify::remove_watch(&*self.thread.fd, prev_wd);
+  fn stage_watch_linux(&mut self, path: &Path, staged: &mut Vec<(PathBuf, i32)>, staged_new_wds: &mut FastHashSet<i32>) -> Result<i32, Errno> {
+    let wd = self.add_watch_linux(path, None, Some(staged_new_wds))?;
+    let prev = self.os_dirs.insert(path.to_path_buf(), wd);
+    debug_assert!(prev.is_none());
+    staged.push((path.to_path_buf(), wd));
+    if !self.wd_ref_counts.contains_key(&wd) {
+      staged_new_wds.insert(wd);
     }
-    wd_map_insert(&mut map, wd, Arc::from(path));
     Ok(wd)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn commit_linux_watches(&mut self, staged: Vec<(PathBuf, i32)>) {
+    if staged.is_empty() {
+      return;
+    }
+    let mut map = write(&self.wd_to_path);
+    for (path, wd) in staged {
+      wd_map_insert(&mut map, wd, Arc::from(path.as_path()));
+      self.wd_ref_counts.insert(wd, map[&wd].len());
+    }
   }
 
   pub(super) fn reset_watch_budget(&mut self, budget: usize) {
@@ -437,17 +546,19 @@ impl OsWatchTable {
     #[cfg(target_os = "linux")]
     {
       let mut to_scan = Vec::with_capacity(budget.min(self.pending_watch.len()));
+      let mut staged: Vec<(PathBuf, i32)> = Vec::new();
+      let mut staged_new_wds: FastHashSet<i32> = FastHashSet::default();
       while to_scan.len() < budget {
         let Some(dir) = self.pending_watch.pop_front() else { break };
         if !self.is_covered_recursive(&dir) {
           continue;
         }
         if !self.os_dirs.contains_key(&dir) {
-          match self.register_watch_linux(&dir) {
+          match self.stage_watch_linux(&dir, &mut staged, &mut staged_new_wds) {
             Ok(_) => {}
             Err(Errno::NOSPC) => {
               let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
-              self.pending_watch.retain(|p| !p.starts_with(&drop_prefix));
+              self.pending_watch.remove_subtree(&drop_prefix);
               self.nospc_paths.push(dir);
               break;
             }
@@ -456,11 +567,12 @@ impl OsWatchTable {
         }
         to_scan.push(dir);
       }
+      self.commit_linux_watches(staged);
       let stepped = to_scan.len();
       for dir in to_scan {
         let _ = for_each_subdir_nofollow::<std::convert::Infallible>(&dir, |child| {
           if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) || !self.os_dirs.contains_key(&child) {
-            self.pending_watch.push_back(child);
+            self.pending_watch.push(child);
           }
           Ok(())
         });
@@ -476,9 +588,7 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn queue_watch_linux(&mut self, root: PathBuf) {
-    if self.pending_watch.back().is_none_or(|last| last != &root) {
-      self.pending_watch.push_back(root);
-    }
+    self.pending_watch.push(root);
     while self.batch_watch_budget > 0 && !self.pending_watch.is_empty() {
       let used = self.step_watch(self.batch_watch_budget);
       if used == 0 {
@@ -505,7 +615,7 @@ impl OsWatchTable {
       let mut map = write(&self.wd_to_path);
       for _ in 0..budget {
         let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
-        if self.os_dirs.get(&p) != Some(&wd) && wd_map_remove(&mut map, wd, &p) {
+        if self.os_dirs.get(&p) != Some(&wd) && wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
           let _ = inotify::remove_watch(&*self.thread.fd, wd);
         }
       }
@@ -524,38 +634,41 @@ impl OsWatchTable {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    self.register_watch_linux(path).map(|_| ()).map_err(|e| errno_to_notify(e, Some(path)))
+    let mut staged = Vec::with_capacity(1);
+    let mut staged_new_wds = FastHashSet::default();
+    self.stage_watch_linux(path, &mut staged, &mut staged_new_wds).map_err(|e| errno_to_notify(e, Some(path)))?;
+    self.commit_linux_watches(staged);
+    Ok(())
   }
 
   #[cfg(target_os = "linux")]
-  fn rollback_linux_added(&mut self, added: Vec<(PathBuf, i32)>) {
-    let mut map = write(&self.wd_to_path);
-    for (p, wd) in added.into_iter().rev() {
+  fn rollback_staged_linux(&mut self, staged: Vec<(PathBuf, i32)>, staged_new_wds: FastHashSet<i32>) {
+    for (p, _) in staged.into_iter().rev() {
       self.os_dirs.remove(&p);
-      if wd_map_remove(&mut map, wd, &p) {
-        let _ = inotify::remove_watch(&*self.thread.fd, wd);
-      }
+    }
+    for wd in staged_new_wds {
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
   }
 
   #[cfg(target_os = "linux")]
   fn watch_tree_linux(&mut self, root: &Path) -> notify::Result<()> {
-    let mut added: Vec<(PathBuf, i32)> = Vec::new();
     let _ = open_dir_nofollow(root).map_err(|e| {
       if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound).add_path(root.to_path_buf()) } else { notify::Error::io(e).add_path(root.to_path_buf()) }
     })?;
+    let mut staged: Vec<(PathBuf, i32)> = Vec::new();
+    let mut staged_new_wds: FastHashSet<i32> = FastHashSet::default();
     if !self.os_dirs.contains_key(root) {
-      let wd = self.register_watch_linux(root).map_err(|e| errno_to_notify(e, Some(root)))?;
-      added.push((root.to_path_buf(), wd));
+      self.stage_watch_linux(root, &mut staged, &mut staged_new_wds).map_err(|e| errno_to_notify(e, Some(root)))?;
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    let mut seeded: Vec<bool> = Vec::new();
+    let mut drained_pending: Vec<PathBuf> = Vec::new();
     while let Some(dir) = stack.pop() {
       let scan_res = for_each_subdir_nofollow(&dir, |child| {
         let was_watched = self.os_dirs.contains_key(&child);
         if !was_watched {
-          match self.register_watch_linux(&child) {
-            Ok(wd) => added.push((child.clone(), wd)),
+          match self.stage_watch_linux(&child, &mut staged, &mut staged_new_wds) {
+            Ok(_) => {}
             Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(&child))),
             Err(_) => return Ok(()),
           }
@@ -563,32 +676,30 @@ impl OsWatchTable {
         if !was_watched || !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
           stack.push(child);
         } else if !self.pending_watch.is_empty() {
-          if seeded.is_empty() {
-            seeded.resize(self.pending_watch.len(), false);
-          }
-          for idx in 0..self.pending_watch.len() {
-            if seeded[idx] || !self.pending_watch[idx].starts_with(&child) {
-              continue;
-            }
-            seeded[idx] = true;
-            let p = self.pending_watch[idx].clone();
-            if !self.os_dirs.contains_key(&p) {
-              match self.register_watch_linux(&p) {
-                Ok(wd) => added.push((p.clone(), wd)),
-                Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(&p))),
+          let start = drained_pending.len();
+          self.pending_watch.drain_subtree(&child, &mut drained_pending);
+          for p in &drained_pending[start..] {
+            if !self.os_dirs.contains_key(p) {
+              match self.stage_watch_linux(p, &mut staged, &mut staged_new_wds) {
+                Ok(_) => {}
+                Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(p))),
                 Err(_) => continue,
               }
             }
-            stack.push(p);
+            stack.push(p.clone());
           }
         }
         Ok(())
       });
       if let Err(err) = scan_res {
-        self.rollback_linux_added(added);
+        self.rollback_staged_linux(staged, staged_new_wds);
+        for p in drained_pending {
+          self.pending_watch.push(p);
+        }
         return Err(err);
       }
     }
+    self.commit_linux_watches(staged);
     Ok(())
   }
 
@@ -626,7 +737,7 @@ impl OsWatchTable {
     let mut map = write(&self.wd_to_path);
     for (p, wd) in keys {
       self.os_dirs.remove(&p);
-      if wd_map_remove(&mut map, wd, &p) {
+      if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
         let _ = inotify::remove_watch(&*self.thread.fd, wd);
       }
     }
@@ -673,9 +784,9 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool) -> notify::Result<()> {
-    if !covered || !self.os_dirs.contains_key(root) || self.pending_watch.iter().any(|p| root.starts_with(p) || p.starts_with(root)) {
+    if !covered || !self.os_dirs.contains_key(root) || self.pending_watch.overlaps(root) {
       self.watch_tree_linux(root)?;
-      self.pending_watch.retain(|p| !p.starts_with(root));
+      self.pending_watch.remove_subtree(root);
     }
     Ok(())
   }
@@ -689,7 +800,7 @@ impl OsWatchTable {
   fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
     let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
-      let wd = self.add_watch_linux(root, Some(old_wd)).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.add_watch_linux(root, Some(old_wd), None).map_err(|e| errno_to_notify(e, Some(root)))?;
       if wd == old_wd {
         return Ok(());
       }
@@ -697,13 +808,13 @@ impl OsWatchTable {
       probe_wd = Some(wd);
     }
     let res = if want_rec {
-      self.watch_tree_linux(root).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(root)))
+      self.watch_tree_linux(root).inspect(|()| self.pending_watch.remove_subtree(root))
     } else {
       self.watch_single_linux(root).and_then(|()| {
         let mut descendants = Vec::new();
         self.trie.maximal_descendants(root, &mut descendants);
         for (desc, desc_rec) in descendants {
-          let desc_res = if desc_rec { self.watch_tree_linux(&desc).inspect(|()| self.pending_watch.retain(|p| !p.starts_with(&desc))) } else { self.watch_single_linux(&desc) };
+          let desc_res = if desc_rec { self.watch_tree_linux(&desc).inspect(|()| self.pending_watch.remove_subtree(&desc)) } else { self.watch_single_linux(&desc) };
           match desc_res {
             Ok(()) => {}
             Err(err) if Self::is_not_found_notify_err(&err) => {}
@@ -714,7 +825,7 @@ impl OsWatchTable {
       })
     };
     if let Some(wd) = probe_wd
-      && !read(&self.wd_to_path).contains_key(&wd)
+      && !self.wd_ref_counts.contains_key(&wd)
     {
       let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
@@ -817,7 +928,7 @@ impl OsWatchTable {
         {
           if let Some(wd) = self.os_dirs.remove(root) {
             let mut map = write(&self.wd_to_path);
-            if wd_map_remove(&mut map, wd, root) {
+            if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, root) {
               let _ = inotify::remove_watch(&*self.thread.fd, wd);
             }
           }

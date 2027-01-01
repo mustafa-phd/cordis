@@ -769,3 +769,218 @@ fn bench_copy_tree() {
   println!("copy_tree_1000f_55d_ms: median={:.3} min={:.3}", samples[samples.len() / 2], samples[0]);
   let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-fs --bench fs_perf bench_linux_watch_registration_and_burst -- --ignored --nocapture --test-threads=1"]
+fn bench_linux_watch_registration_and_burst() {
+  use cordis_fs::{WatchFilter, WatchOptions};
+  use std::io::Write;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+  use tokio::sync::oneshot;
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let base = PathBuf::from(format!("/tmp/cordis-fs-watch-reg-bench-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&base);
+  std::fs::create_dir_all(&base).expect("mkdir base");
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
+
+  let start_ready = |url: &Url, recursive: bool| {
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).expect("watch");
+    rt.block_on(async {
+      tokio::time::timeout(Duration::from_secs(30), w.wait_ready()).await.expect("ready timeout").unwrap();
+    });
+    w
+  };
+
+  // 1. Recursive tree registration (500 dirs) under concurrent inotify reader activity.
+  let reg_tree = base.join("reg_tree");
+  let hot_dir = base.join("hot_reader");
+  std::fs::create_dir_all(&reg_tree).expect("mkdir reg_tree");
+  std::fs::create_dir_all(&hot_dir).expect("mkdir hot_dir");
+  for a in 0..10usize {
+    for b in 0..10usize {
+      for c in 0..5usize {
+        std::fs::create_dir_all(reg_tree.join(format!("a{a:02}/b{b:02}/c{c:02}"))).expect("mkdir reg sub");
+      }
+    }
+  }
+  let hot_file_path = hot_dir.join("hot.txt");
+  std::fs::write(&hot_file_path, b"0").expect("init hot");
+  let hot_w = start_ready(&Url::from_directory_path(&hot_dir).unwrap(), false);
+  let stop_hot = Arc::new(AtomicBool::new(false));
+  let stop_hot_bg = Arc::clone(&stop_hot);
+  let hot_thread = std::thread::spawn(move || {
+    let mut f = std::fs::OpenOptions::new().write(true).open(&hot_file_path).expect("open hot");
+    while !stop_hot_bg.load(Ordering::Acquire) {
+      let _ = f.write_all(b"x");
+    }
+  });
+
+  let reg_url = Url::from_directory_path(&reg_tree).unwrap();
+  let sync_url = Url::from_directory_path(&hot_dir).unwrap();
+  let mut reg_samples = Vec::with_capacity(9);
+  for iter in 0..11usize {
+    let t0 = Instant::now();
+    let w = start_ready(&reg_url, true);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if iter >= 2 {
+      reg_samples.push(elapsed_ms);
+    }
+    w.dispose();
+    // Synchronize so the dispose/prune completes before the next iteration.
+    let s = start_ready(&sync_url, false);
+    s.dispose();
+  }
+  stop_hot.store(true, Ordering::Release);
+  hot_thread.join().expect("hot join");
+  hot_w.dispose();
+  reg_samples.sort_by(f64::total_cmp);
+  println!("linux_watch_tree_reg_500d_with_reader_ms: median={:.3} min={:.3}", reg_samples[reg_samples.len() / 2], reg_samples[0]);
+
+  // 2. Directory creation burst (400 nested dirs) under an active recursive watch with concurrent reader activity.
+  let burst_staging = base.join("burst_staging");
+  let burst_hot_dir = base.join("burst_hot");
+  std::fs::create_dir_all(&burst_staging).expect("mkdir burst_staging");
+  std::fs::create_dir_all(&burst_hot_dir).expect("mkdir burst_hot");
+  let burst_hot_file = burst_hot_dir.join("hot.txt");
+  std::fs::write(&burst_hot_file, b"0").expect("init burst hot");
+  let burst_iters = 7usize;
+  for iter in 0..burst_iters {
+    let run = burst_staging.join(format!("run_{iter}"));
+    for a in 0..8usize {
+      for b in 0..10usize {
+        for c in 0..5usize {
+          std::fs::create_dir_all(run.join(format!("a{a:02}/b{b:02}/c{c:02}"))).expect("mkdir burst");
+        }
+      }
+    }
+  }
+  let count_inotify = || -> usize {
+    std::fs::read_dir("/proc/self/fdinfo")
+      .ok()
+      .map(|rd| rd.flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).map(|c| c.lines().filter(|l| l.starts_with("inotify wd:")).count()).sum())
+      .unwrap_or(0)
+  };
+  let burst_hot_w = start_ready(&Url::from_directory_path(&burst_hot_dir).unwrap(), false);
+  let stop_burst_hot = Arc::new(AtomicBool::new(false));
+  let stop_burst_hot_bg = Arc::clone(&stop_burst_hot);
+  let burst_hot_thread = std::thread::spawn(move || {
+    let mut f = std::fs::OpenOptions::new().write(true).open(&burst_hot_file).expect("open burst hot");
+    while !stop_burst_hot_bg.load(Ordering::Acquire) {
+      let _ = f.write_all(b"x");
+    }
+  });
+  // Each run has 1 + 8 + 80 + 400 = 489 directories.
+  let mut burst_samples = Vec::with_capacity(burst_iters - 2);
+  for iter in 0..burst_iters {
+    let burst_root = base.join(format!("burst_root_{iter}"));
+    std::fs::create_dir_all(&burst_root).expect("mkdir burst_root");
+    let burst_w = start_ready(&Url::from_directory_path(&burst_root).unwrap(), true);
+    let dst = burst_root.join(format!("run_{iter}"));
+    let before_wd = count_inotify();
+    let t0 = Instant::now();
+    std::fs::rename(burst_staging.join(format!("run_{iter}")), &dst).expect("rename burst");
+    while count_inotify() < before_wd + 489 {
+      std::thread::yield_now();
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if iter >= 2 {
+      burst_samples.push(elapsed_ms);
+    }
+    burst_w.dispose();
+    while count_inotify() > before_wd {
+      std::thread::yield_now();
+    }
+    let _ = std::fs::remove_dir_all(&burst_root);
+  }
+  stop_burst_hot.store(true, Ordering::Release);
+  burst_hot_thread.join().expect("burst hot join");
+  burst_hot_w.dispose();
+  burst_samples.sort_by(f64::total_cmp);
+  println!("linux_watch_dir_burst_400d_ms:            median={:.3} min={:.3}", burst_samples[burst_samples.len() / 2], burst_samples[0]);
+
+  // 3. Overlapping recursive watch registration while a nested watch has a large pending_watch queue.
+  let overlap_iters = 7usize;
+  let mut overlap_samples = Vec::with_capacity(overlap_iters - 2);
+  for iter in 0..overlap_iters {
+    let case = base.join(format!("overlap_{iter}"));
+    let root = case.join("root");
+    let staging = case.join("staging/burst");
+    std::fs::create_dir_all(&root).expect("mkdir overlap root");
+    for s in 0..40usize {
+      std::fs::create_dir_all(root.join(format!("nested_{s:02}"))).expect("mkdir nested");
+    }
+    for a in 0..20usize {
+      for b in 0..20usize {
+        std::fs::create_dir_all(staging.join(format!("a{a:02}/b{b:02}"))).expect("mkdir overlap burst");
+      }
+    }
+    let (pause_tx, pause_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+    let nested0_url = Url::from_directory_path(root.join("nested_00")).unwrap();
+    let nested0 = fs
+      .watch_with(
+        &nested0_url,
+        WatchOptions {
+          debounce_ms: Some(0),
+          filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+            if rel == "burst"
+              && let Some(tx) = pause_tx.lock().unwrap().take()
+            {
+              let _ = tx.send(());
+              if let Some(rx) = resume_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+              }
+            }
+            true
+          }))),
+          recursive: true,
+        },
+      )
+      .expect("watch nested0");
+    rt.block_on(async {
+      tokio::time::timeout(Duration::from_secs(10), nested0.wait_ready()).await.expect("nested0 ready").unwrap();
+    });
+    let mut other_nested = Vec::with_capacity(39);
+    for s in 1..40usize {
+      other_nested.push(start_ready(&Url::from_directory_path(root.join(format!("nested_{s:02}"))).unwrap(), true));
+    }
+
+    // Rename 420-dir burst into nested_00; worker pauses with ~400 dirs queued in pending_watch.
+    std::fs::rename(&staging, root.join("nested_00/burst")).expect("rename overlap burst");
+    rt.block_on(async {
+      tokio::time::timeout(Duration::from_secs(10), pause_rx).await.expect("pause timeout").unwrap();
+    });
+
+    // Queue overlapping ancestor recursive watch on root/ while pending_watch is populated.
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let ancestor = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).expect("watch ancestor");
+    let t0 = Instant::now();
+    let _ = resume_tx.send(());
+    rt.block_on(async {
+      tokio::time::timeout(Duration::from_secs(30), ancestor.wait_ready()).await.expect("ancestor ready").unwrap();
+    });
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if iter >= 2 {
+      overlap_samples.push(elapsed_ms);
+    }
+
+    ancestor.dispose();
+    nested0.dispose();
+    for w in other_nested {
+      w.dispose();
+    }
+    let _ = std::fs::remove_dir_all(&case);
+  }
+  overlap_samples.sort_by(f64::total_cmp);
+  println!("linux_watch_overlapping_pending_queue_ms: median={:.3} min={:.3}", overlap_samples[overlap_samples.len() / 2], overlap_samples[0]);
+
+  let _ = std::fs::remove_dir_all(&base);
+}
