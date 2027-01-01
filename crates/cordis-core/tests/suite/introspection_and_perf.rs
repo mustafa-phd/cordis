@@ -553,3 +553,82 @@ async fn startup_validation_healthy_and_all_defect_classes() {
   d_scoped_alias.dispose().await.unwrap();
   root.flush_and_validate(ValidationOptions::strict()).await.unwrap();
 }
+
+#[tokio::test]
+async fn fiber_name_inheritance_in_fiber_api_introspection_and_validation() {
+  let root = RootHandle::new();
+  assert_eq!(root.fiber().name(), "root");
+
+  // Multi-level inheritance: "parent-svc" -> "" -> "apply" -> unnamed (pending on missing dep).
+  let leaf_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let mid_empty_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let mid_apply_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let (ls, mes, mas) = (Arc::clone(&leaf_slot), Arc::clone(&mid_empty_slot), Arc::clone(&mid_apply_slot));
+
+  let f_parent = root
+    .use_component(
+      Component::new(move |ctx| {
+        let (ls, mas) = (Arc::clone(&ls), Arc::clone(&mas));
+        let f_empty = ctx.use_component(
+          Component::new(move |ctx| {
+            let ls = Arc::clone(&ls);
+            let f_apply = ctx.use_component(
+              Component::new(move |ctx| {
+                let f_leaf = ctx.use_component(Component::new(|_| Ok(EffectOutput::None)).require_name("missing.inherited"))?;
+                *ls.lock().unwrap() = Some(f_leaf);
+                Ok(EffectOutput::None)
+              })
+              .with_name("apply"),
+            )?;
+            *mas.lock().unwrap() = Some(f_apply);
+            Ok(EffectOutput::None)
+          })
+          .with_name(""),
+        )?;
+        *mes.lock().unwrap() = Some(f_empty);
+        Ok(EffectOutput::None)
+      })
+      .with_name("parent-svc"),
+    )
+    .unwrap();
+  f_parent.await_active().await.unwrap();
+
+  let f_empty = mid_empty_slot.lock().unwrap().clone().unwrap();
+  let f_apply = mid_apply_slot.lock().unwrap().clone().unwrap();
+  let f_leaf = leaf_slot.lock().unwrap().clone().unwrap();
+
+  assert_eq!(f_parent.name(), "parent-svc");
+  assert_eq!(f_empty.name(), "parent-svc");
+  assert_eq!(f_apply.name(), "parent-svc");
+  assert_eq!(f_leaf.name(), "parent-svc");
+
+  // Direct unnamed / "apply" / "" children of root fall back to "root".
+  let f_unnamed_root = root.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  let f_apply_root = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("apply")).unwrap();
+  let f_empty_root = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("")).unwrap();
+  assert_eq!(f_unnamed_root.name(), "root");
+  assert_eq!(f_apply_root.name(), "root");
+  assert_eq!(f_empty_root.name(), "root");
+
+  // Introspection & validation report inherited names (never "fiber#<id>").
+  let snap = root.container_snapshot();
+  assert_eq!(snap.fibers.iter().find(|f| f.id == f_leaf.id()).unwrap().name, "parent-svc");
+  assert_eq!(snap.fibers.iter().find(|f| f.id == f_unnamed_root.id()).unwrap().name, "root");
+  let rep = snap.validate(ValidationOptions::strict());
+  assert!(rep.issues.iter().any(|i| matches!(i, ValidationIssue::PendingFiber { fiber_id, fiber_name, .. } if *fiber_id == f_leaf.id() && fiber_name == "parent-svc")));
+  assert!(rep.issues.iter().any(|i| matches!(i, ValidationIssue::MissingRequiredDependency { fiber_id, fiber_name, .. } if *fiber_id == f_leaf.id() && fiber_name == "parent-svc")));
+
+  // Synthetic snapshot with an edge whose consumer fiber is missing from fiber_map falls back to "root".
+  let orphan_snap = ContainerSnapshot {
+    fibers: Vec::new(),
+    services: Vec::new(),
+    edges: vec![DependencyEdge { consumer_fiber_id: 9999, service_name: "orphan.dep".to_owned(), realm: RealmId::SHARED, required: true, provider_fiber_id: None }],
+  };
+  let orphan_rep = orphan_snap.validate(ValidationOptions::strict());
+  assert!(orphan_rep.issues.iter().any(|i| matches!(i, ValidationIssue::MissingRequiredDependency { fiber_id: 9999, fiber_name, .. } if fiber_name == "root")));
+
+  for f in [f_empty_root, f_apply_root, f_unnamed_root, f_parent] {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+}

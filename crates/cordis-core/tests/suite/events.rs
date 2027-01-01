@@ -11231,3 +11231,103 @@ async fn cascade_async_traced_raw_panic_recovery_and_inner_await_attribution() {
   let exits = obs_exits.lock().unwrap();
   assert!(exits.iter().all(|(_, e)| e.is_none()), "inner().await panic must not be blamed on middleware observer exits: {:?}", *exits);
 }
+
+#[tokio::test]
+async fn event_hooks_inherit_nearest_named_ancestor_and_fallback_to_root() {
+  use cordis_core::{Component, EffectOutput};
+  let root = RootHandle::new();
+
+  // 1. Named ancestor -> "" -> "apply" -> unnamed child: listener inherits "outer-plugin".
+  let f_named = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.use_component(
+          Component::new(|ctx| {
+            ctx.use_component(
+              Component::new(|ctx| {
+                ctx.use_component(Component::new(|ctx| {
+                  ctx.on::<Ping, _>(|_| Ok(()), opt_pl(0, "deep-unnamed"))?;
+                  Ok(EffectOutput::None)
+                }))?;
+                Ok(EffectOutput::None)
+              })
+              .with_name("apply"),
+            )?;
+            Ok(EffectOutput::None)
+          })
+          .with_name(""),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("outer-plugin"),
+    )
+    .unwrap();
+  f_named.await_active().await.unwrap();
+
+  // 2. Root -> "apply" -> "" -> unnamed child: falls back to "root".
+  let f_root_fallback = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.use_component(
+          Component::new(|ctx| {
+            ctx.use_component(Component::new(|ctx| {
+              let scoped = ctx.with_child_scope();
+              scoped.on::<Ping, _>(|_| Ok(()), opt_pl(1, "root-fallback-scoped"))?;
+              Ok(EffectOutput::None)
+            }))?;
+            Ok(EffectOutput::None)
+          })
+          .with_name(""),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("apply"),
+    )
+    .unwrap();
+  f_root_fallback.await_active().await.unwrap();
+
+  // Verify ListenerInfo names.
+  let listeners = root.listeners_of::<Ping>();
+  let deep = listeners.iter().find(|l| l.label.as_deref() == Some("deep-unnamed")).expect("deep listener");
+  let fallback = listeners.iter().find(|l| l.label.as_deref() == Some("root-fallback-scoped")).expect("fallback listener");
+  assert_eq!(deep.fiber_name, "outer-plugin");
+  assert_eq!(fallback.fiber_name, "root");
+
+  // Verify ListenerTrace & SkippedListener names.
+  let trace = root.trace_events();
+  root.emit::<Ping>(&42).unwrap();
+  let report = trace.finish();
+  let dispatch = report.dispatches.iter().find(|d| d.event == Ping::NAME).expect("ping dispatch");
+  assert_eq!(dispatch.called.iter().find(|c| c.label.as_deref() == Some("deep-unnamed")).unwrap().fiber_name, "outer-plugin");
+  assert_eq!(dispatch.skipped.iter().find(|s| s.label.as_deref() == Some("root-fallback-scoped")).unwrap().fiber_name, "root");
+
+  // Verify MaxListenersWarning inherits ancestor name.
+  let warnings: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let w_ref = Arc::clone(&warnings);
+  root.set_max_listeners(1);
+  root.set_max_listeners_hook(move |w| {
+    w_ref.lock().unwrap().push(w.fiber_name.clone());
+  });
+  let f_warn = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.use_component(
+          Component::new(|ctx| {
+            ctx.on_default::<Ping, _>(|_| Ok(()))?;
+            Ok(EffectOutput::None)
+          })
+          .with_name("apply"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("warn-parent"),
+    )
+    .unwrap();
+  f_warn.await_active().await.unwrap();
+  assert!(warnings.lock().unwrap().iter().any(|n| n == "warn-parent"));
+
+  for f in [f_warn, f_root_fallback, f_named] {
+    f.dispose().await.unwrap();
+  }
+  root.flush().await;
+}

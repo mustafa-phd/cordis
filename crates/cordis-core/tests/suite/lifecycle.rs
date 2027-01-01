@@ -2197,3 +2197,182 @@ async fn superseded_non_cancellation_error_reports_without_blocking_reload_and_c
   }
   root.flush().await;
 }
+
+#[tokio::test]
+async fn fiber_set_inject_narrowing_adding_optional_failed_and_error_guards() {
+  use cordis_core::Service;
+  use std::sync::atomic::AtomicBool;
+  struct DynA;
+  cordis_core::impl_service!(DynA => "dyn.a");
+  struct DynB;
+  cordis_core::impl_service!(DynB => "dyn.b");
+  struct DynC;
+  cordis_core::impl_service!(DynC => "dyn.c");
+  struct DynOpt;
+  cordis_core::impl_service!(DynOpt => "dyn.opt");
+
+  let root = Context::new();
+
+  // 1. Root fiber and derived root fiber reject set_inject.
+  assert!(root.fiber().set_inject(Inject::of::<DynA>()).is_err());
+  let derived = root.extend();
+  assert!(derived.fiber().set_inject(Inject::of::<DynA>()).is_err());
+
+  // 2. Disposed fiber returns CoreError::Disposed and leaves inject unchanged.
+  let disp_fiber = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("disposed-set-inject")).unwrap();
+  disp_fiber.await_active().await.unwrap();
+  disp_fiber.dispose().await.unwrap();
+  assert!(matches!(disp_fiber.set_inject(Inject::of::<DynA>()), Err(CoreError::Disposed)));
+  assert!(disp_fiber.inject().is_empty());
+
+  // 3. Disjointness (declared & live provisions) and cycle detection reject without mutating inject.
+  let prov_a = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(DynA))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("prov-a")
+      .provide_service::<DynA>(),
+    )
+    .unwrap();
+  prov_a.await_active().await.unwrap();
+
+  let prov_b = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(DynB))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("prov-b")
+      .require::<DynA>()
+      .provide_service::<DynB>(),
+    )
+    .unwrap();
+  prov_b.await_active().await.unwrap();
+
+  // Self-disjointness (declared provision).
+  assert!(prov_a.set_inject(Inject::of::<DynA>()).is_err());
+  assert!(prov_a.inject().is_empty());
+  // Cycle: prov_a provides DynA, prov_b requires DynA and provides DynB -> prov_a requiring DynB forms cycle.
+  assert!(matches!(prov_a.set_inject(Inject::of::<DynB>()), Err(CoreError::CircularDependency { .. })));
+  assert!(prov_a.inject().is_empty());
+
+  // Live (undeclared) provision disjointness.
+  let live_prov = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(DynC))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("live-prov-c"),
+    )
+    .unwrap();
+  live_prov.await_active().await.unwrap();
+  assert!(live_prov.set_inject(Inject::of::<DynC>()).is_err());
+  assert!(live_prov.inject().is_empty());
+
+  // 4. Narrowing required dependencies keeps Active + same generation, enforces immediate admission, and detaches removed provider.
+  let runs = Arc::new(AtomicUsize::new(0));
+  let saved_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let (r_c, ctx_c) = (Arc::clone(&runs), Arc::clone(&saved_ctx));
+  let consumer = root
+    .use_component(
+      Component::new(move |ctx| {
+        r_c.fetch_add(1, Ordering::SeqCst);
+        let _a = ctx.service::<DynA>()?;
+        *ctx_c.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("dyn-consumer")
+      .require::<DynA>()
+      .require::<DynB>(),
+    )
+    .unwrap();
+  consumer.await_active().await.unwrap();
+  let gen_before = consumer.generation();
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+  // Narrow from [DynA, DynB] -> [DynA].
+  consumer.set_inject(Inject::of::<DynA>()).unwrap();
+  assert_eq!(consumer.inject().names(), vec![DynA::NAME.to_owned()]);
+  // Admission immediately rejects removed service DynB before settle.
+  let cctx = saved_ctx.lock().unwrap().clone().unwrap();
+  assert!(matches!(cctx.service::<DynB>(), Err(CoreError::NotInjected(_))));
+  assert!(cctx.service::<DynA>().is_ok());
+
+  let snap = consumer.settle().await;
+  assert_eq!((snap, consumer.state(), consumer.generation(), runs.load(Ordering::SeqCst)), (FiberSnapshot::Active, FiberState::Active, gen_before, 1));
+
+  // Disposing prov_b must NOT block or unload consumer since DynB dependent was detached.
+  tokio::time::timeout(Duration::from_secs(5), prov_b.dispose()).await.expect("prov_b dispose must not stall").unwrap();
+  assert_eq!((consumer.state(), consumer.generation(), runs.load(Ordering::SeqCst)), (FiberState::Active, gen_before, 1));
+
+  // 5. Adding an unavailable optional dependency stays Active with same generation; providing it later reloads.
+  consumer.set_inject(Inject::of::<DynA>().optional::<DynOpt>()).unwrap();
+  assert_eq!(consumer.settle().await, FiberSnapshot::Active);
+  assert_eq!((consumer.generation(), runs.load(Ordering::SeqCst)), (gen_before, 1));
+
+  let opt_disp = root.provide(Arc::new(DynOpt)).unwrap();
+  consumer.await_active().await.unwrap();
+  let gen_after_opt = consumer.generation();
+  assert!(gen_after_opt > gen_before);
+  assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+  // Removing optional dependency keeps Active with same generation.
+  consumer.set_inject(Inject::of::<DynA>()).unwrap();
+  assert_eq!(consumer.settle().await, FiberSnapshot::Active);
+  assert_eq!((consumer.generation(), runs.load(Ordering::SeqCst)), (gen_after_opt, 2));
+  opt_disp.dispose().await.unwrap();
+
+  // 6. Adding an already-available required dependency reloads so the component observes it.
+  consumer.set_inject(Inject::of::<DynA>().require::<DynC>()).unwrap();
+  consumer.await_active().await.unwrap();
+  let gen_after_add_c = consumer.generation();
+  assert!(gen_after_add_c > gen_after_opt);
+  assert_eq!(runs.load(Ordering::SeqCst), 3);
+  assert!(saved_ctx.lock().unwrap().as_ref().unwrap().service::<DynC>().is_ok());
+
+  // 7. Adding a missing required dependency unloads to Pending with missing service listed, then reloads once provided.
+  consumer.set_inject(Inject::of::<DynA>().require::<DynB>()).unwrap();
+  let pending_snap = consumer.settle().await;
+  assert_eq!(pending_snap, FiberSnapshot::Pending { missing: vec![DynB::NAME.to_owned()], contended: Vec::new() });
+  assert_eq!(consumer.state(), FiberState::Pending);
+
+  let d_b = root.provide(Arc::new(DynB)).unwrap();
+  consumer.await_active().await.unwrap();
+  assert!(consumer.generation() > gen_after_add_c);
+  assert_eq!(runs.load(Ordering::SeqCst), 4);
+
+  // 8. Failed fiber stays Failed on set_inject while persisting new inject for future restart.
+  let fail_flag = Arc::new(AtomicBool::new(true));
+  let ff = Arc::clone(&fail_flag);
+  let fail_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        if ff.load(Ordering::SeqCst) {
+          return Err(CoreError::custom("initial failure"));
+        }
+        let _c = ctx.service::<DynC>()?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("failed-set-inject"),
+    )
+    .unwrap();
+  assert_eq!(fail_fiber.state(), FiberState::Failed);
+  fail_fiber.set_inject(Inject::of::<DynC>()).unwrap();
+  assert_eq!(fail_fiber.state(), FiberState::Failed);
+  assert_eq!(fail_fiber.inject().names(), vec![DynC::NAME.to_owned()]);
+  assert!(matches!(fail_fiber.settle().await, FiberSnapshot::Failed { .. }));
+
+  fail_flag.store(false, Ordering::SeqCst);
+  fail_fiber.restart().unwrap();
+  fail_fiber.await_active().await.unwrap();
+  assert_eq!(fail_fiber.state(), FiberState::Active);
+
+  for f in [fail_fiber, consumer, live_prov, prov_a] {
+    f.dispose().await.unwrap();
+  }
+  d_b.dispose().await.unwrap();
+  root.flush().await;
+}

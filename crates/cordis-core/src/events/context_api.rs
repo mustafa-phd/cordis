@@ -293,10 +293,7 @@ impl Context {
       Ok((nh, name)) => HookSlot::Exact(*nh, name, priority),
       Err(wk) => HookSlot::Wildcard(Box::new(wk.clone()), priority),
     };
-    let fiber_name = OnceLock::new();
-    if let Some(n) = fiber.explicit_name() {
-      _ = fiber_name.set(n);
-    }
+    let fiber_name = fiber.inherited_name();
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
       meta_flags: AtomicU8::new(0),

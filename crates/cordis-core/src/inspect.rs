@@ -194,7 +194,7 @@ impl ContainerSnapshot {
     }
     for edge in &self.edges {
       let fiber = fiber_map.get(&edge.consumer_fiber_id).copied();
-      let fiber_name = || fiber.map_or_else(|| format!("fiber#{}", edge.consumer_fiber_id), |f| f.name.clone());
+      let fiber_name = || fiber.map_or_else(|| "root".to_owned(), |f| f.name.clone());
       if options.check_pending && edge.required && edge.provider_fiber_id.is_none() {
         issues.push(ValidationIssue::MissingRequiredDependency { fiber_id: edge.consumer_fiber_id, fiber_name: fiber_name(), service_name: edge.service_name.clone(), realm: edge.realm });
       }
