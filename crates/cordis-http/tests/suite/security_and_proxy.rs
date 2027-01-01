@@ -2620,6 +2620,44 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
   assert!(resolved.headers.is_empty());
 }
 
+#[test]
+fn resolved_proxy_zeroize_on_drop_runs_cleanly_across_variants() {
+  use cordis_http::ResolvedProxy;
+  use zeroize::{Zeroize, ZeroizeOnDrop};
+
+  const fn assert_zeroize_on_drop<T: Zeroize + ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<ResolvedProxy>();
+  assert!(std::mem::needs_drop::<ResolvedProxy>());
+
+  let target = Url::parse("http://example.com/resource").unwrap();
+
+  // Custom proxy headers + HTTP authorization
+  let with_headers = ProxyConfig::http("http://alice:secret@proxy.local:8080").header("X-Proxy-Secret", "tok-1").resolve_for(&target).unwrap().unwrap();
+  assert!(with_headers.authorization.is_some() && with_headers.headers.len() == 1);
+  drop(with_headers);
+
+  // HTTP proxy authorization with empty headers
+  let http_auth = ResolvedProxy::from_url("http://bob:secret2@proxy.local:8080").unwrap();
+  assert!(http_auth.authorization.is_some() && http_auth.headers.is_empty());
+  drop(http_auth);
+
+  // SOCKS5 auth with empty headers
+  let socks_auth = ResolvedProxy::from_url("socks5h://socksuser:sockspass@proxy.local:1080").unwrap();
+  assert!(socks_auth.auth_digest().is_some() && socks_auth.headers.is_empty());
+  drop(socks_auth);
+
+  // Unauthenticated proxy with empty headers
+  let plain = ResolvedProxy::from_url("http://proxy.local:8080").unwrap();
+  assert!(plain.authorization.is_none() && plain.headers.is_empty());
+  drop(plain);
+
+  // Explicit zeroize() followed by Drop is idempotent
+  let mut explicit = ProxyConfig::http("http://carol:secret3@proxy.local:8080").header("X-Proxy-Key", "tok-2").resolve_for(&target).unwrap().unwrap();
+  explicit.zeroize();
+  assert!(explicit.authorization.is_none() && explicit.headers.is_empty());
+  drop(explicit);
+}
+
 http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation, {
   // 1. Plain-HTTP forward proxy: delivers custom headers + custom_http_auth (suppressing URL Basic auth),
   //    does NOT leak proxy headers across redirect to a no_proxy origin, and avoids duplicate Proxy-Authorization.

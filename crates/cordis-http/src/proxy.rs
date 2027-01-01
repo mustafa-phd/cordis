@@ -134,6 +134,11 @@ impl Zeroize for ResolvedProxy {
   }
 }
 impl ZeroizeOnDrop for ResolvedProxy {}
+impl Drop for ResolvedProxy {
+  fn drop(&mut self) {
+    self.zeroize();
+  }
+}
 impl ResolvedProxy {
   pub const fn is_https(&self) -> bool {
     self.scheme.is_https()
@@ -179,9 +184,11 @@ impl ResolvedProxy {
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     if let Some((u, p)) = &self.socks_auth {
-      let mut raw = Zeroizing::new(Vec::with_capacity(u.len() + 1 + p.len()));
+      let mut raw = Zeroizing::new(Vec::with_capacity(17 + u.len() + p.len()));
+      raw.push(2);
+      raw.extend_from_slice(&(u.len() as u64).to_le_bytes());
       raw.extend_from_slice(u.as_bytes());
-      raw.push(0);
+      raw.extend_from_slice(&(p.len() as u64).to_le_bytes());
       raw.extend_from_slice(p.as_bytes());
       return Some(*cordis_integrity::blake3_hash(&raw).as_bytes());
     }
