@@ -455,6 +455,9 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
       preopened_dirs: vec![WasmWasiPreopenDir { host_path: ".".into(), guest_path: ".".into(), mode: WasmWasiPreopenMode::ReadOnly }],
       trust_keys: vec![],
       allow_unsigned_wasm: true,
+      require_provenance: false,
+      provenance_builders: vec![],
+      provenance_build_types: vec![],
     })
   );
 
@@ -716,13 +719,50 @@ async fn run_wasm_promotes_manifest_profile_and_clamps_explicit_cli_profile() {
   .expect("omitted --wasm-profile must promote to Standard manifest profile");
   assert_eq!(ok_out.exit_code, 0);
 
-  // 2. Sidecar manifest also promotes when --wasm-profile and --wasm-manifest are omitted.
+  // 2. Unverified disk sidecar MUST NOT promote profile when --wasm-manifest is omitted (even with --allow-unsigned-wasm).
   let sidecar_path = dir.path().join("big-mem.wasm.postcard");
   wr(&sidecar_path, postcard::to_allocvec(&std_manifest).unwrap());
-  let sidecar_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, allow_unsigned_wasm: true, ..Default::default() }, None, None)
+  let unsigned_sidecar_err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, allow_unsigned_wasm: true, ..Default::default() }, None, None)
     .await
-    .expect("sidecar Standard manifest must promote when --wasm-profile is omitted");
-  assert_eq!(sidecar_out.exit_code, 0);
+    .expect_err("unsigned disk sidecar must not promote profile above Minimal");
+  assert!(unsigned_sidecar_err.contains("memory") || unsigned_sidecar_err.contains("limit") || unsigned_sidecar_err.contains("instantiate"), "unexpected error: {unsigned_sidecar_err}");
+
+  // 2b. Validly signed Standard sidecar with matching trust key DOES promote profile after signature verification.
+  let sk = dir.path().join("sign.sk");
+  let pk = dir.path().join("sign.pk");
+  cordis_cli::run_keygen(&cordis_cli::KeygenOptions {
+    out_secret: ps(&sk),
+    out_public: ps(&pk),
+    role: Default::default(),
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&big_mem_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&sidecar_path)), ..Default::default() }).unwrap();
+  let verified_sidecar_out =
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, trust_keys: vec![ps(&pk)], allow_unsigned_wasm: false, ..Default::default() }, None, None)
+      .await
+      .expect("validly signed sidecar Standard manifest must promote after verification");
+  assert_eq!(verified_sidecar_out.exit_code, 0);
+
+  // 2c. Tampered sidecar claiming Polyglot is rejected in strict mode and refused promotion under --allow-unsigned-wasm.
+  let mut poly_manifest = std_manifest.clone();
+  poly_manifest.profile = Some(cordis_package_wasm::WasmResourceProfile::Polyglot);
+  wr(&sidecar_path, postcard::to_allocvec(&poly_manifest).unwrap());
+  assert_err_contains(
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, trust_keys: vec![ps(&pk)], allow_unsigned_wasm: false, ..Default::default() }, None, None).await,
+    "verification failed",
+  );
+  let tampered_unsigned_err =
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() }, None, None)
+      .await
+      .expect_err("tampered sidecar must not promote profile under --allow-unsigned-wasm");
+  assert!(tampered_unsigned_err.contains("memory") || tampered_unsigned_err.contains("limit") || tampered_unsigned_err.contains("instantiate"), "unexpected error: {tampered_unsigned_err}");
+  let _ = std::fs::remove_file(&sidecar_path);
+  let _ = std::fs::remove_file(dir.path().join("big-mem.wasm.ml-dsa-65.sig"));
 
   // 3. Explicit --wasm-profile minimal still clamps Standard manifest back to Minimal ceiling.
   let clamped_err = run_wasm_command_with_io(

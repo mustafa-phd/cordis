@@ -5,7 +5,7 @@
   name: ./build/cordis_example_wasm_plugin_cpp.wasm
   source: .
   toolchain: cpp
-  wit_dir: ../wit
+  wit_dir: ./wit
   profile: standard
   watch_extensions: ['cpp', 'cc', 'cxx', 'hpp', 'h', 'wit']
   allowed_provides: [example]

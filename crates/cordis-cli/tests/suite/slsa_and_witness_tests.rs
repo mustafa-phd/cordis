@@ -702,3 +702,157 @@ async fn cli_provenance_flags_native_runtime_boot_and_witness_keygen() {
   .unwrap();
   assert_eq!(verified.verified_witnesses, 1);
 }
+
+#[tokio::test]
+async fn blank_provenance_flags_fail_closed_and_standalone_run_forwards_provenance() {
+  use cordis_cli::{NativeRuntime, RunWasmOptions, run_wasm_command_with_io};
+
+  // 1. CLI parsing rejects empty/whitespace --provenance-builder and --provenance-build-type on run, dev, and standalone wasm run.
+  for args in [
+    &["run", "cordis.yml", "--provenance-builder", ""][..],
+    &["run", "cordis.yml", "--provenance-builder", "   "][..],
+    &["run", "cordis.yml", "--provenance-build-type", ""][..],
+    &["run", "cordis.yml", "--provenance-build-type", "\t  "][..],
+    &["dev", "cordis.yml", "--provenance-builder", "   "][..],
+    &["run", "--provenance-builder", "", "./tool.wasm"][..],
+    &["run", "--provenance-build-type", "  ", "./tool.wasm"][..],
+  ] {
+    let err = parse_args(&sv(args), WorkerConfig::default()).unwrap_err();
+    assert!(err.to_string().contains("non-empty"), "expected non-empty error for {args:?}, got: {err}");
+  }
+
+  // 2. Standalone `run` parses and forwards SLSA provenance flags & WorkerConfig defaults.
+  let base =
+    WorkerConfig { require_provenance: true, provenance_builders: vec!["https://ci.example.com/base".into()], provenance_build_types: vec!["https://cordis.dev/base".into()], ..Default::default() };
+  let CliAction::RunWasm(rw) = parse_args(&sv(&["run", "--provenance-builder", "https://ci.example.com/cli", "./tool.wasm"]), base).unwrap() else {
+    panic!("expected RunWasm");
+  };
+  assert!(rw.require_provenance);
+  assert_eq!(rw.provenance_builders, vec!["https://ci.example.com/base", "https://ci.example.com/cli"]);
+  assert_eq!(rw.provenance_build_types, vec!["https://cordis.dev/base"]);
+
+  // 3. Programmatic WorkerConfig with blank/mixed provenance entries fails NativeRuntime::boot closed.
+  let dir = TestProject::new("blank-prov-boot");
+  let cfg_path = dir.write_config("- id: demo\n  name: ./demo.wasm\n");
+  let empty_env = std::collections::BTreeMap::new();
+  let log_svc = cordis_logger::LoggerService::default();
+  let boot_opts = || cordis_cli::BootOptions { base_process_env: Some(&empty_env), ..Default::default() };
+  for (builders, build_types) in
+    [(vec!["".into()], vec![]), (vec!["https://ci.example.com/ok".into(), "   ".into()], vec![]), (vec![], vec!["  ".into()]), (vec![], vec!["https://cordis.dev/ok".into(), "".into()])]
+  {
+    let cfg = WorkerConfig { path: ps(&cfg_path), require_provenance: true, provenance_builders: builders, provenance_build_types: build_types, ..Default::default() };
+    let err = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), boot_opts()).await.err().expect("blank provenance entry must fail boot");
+    assert!(err.to_string().contains("empty") || err.to_string().contains("whitespace"), "unexpected error: {err}");
+  }
+
+  // 4. Standalone `run_wasm_command_with_io` enforces SLSA provenance (valid passes; missing/wrong builder fails).
+  let kg = gen_key(&dir, "standalone-prov", KeygenRole::WasmPlugin, None, true).unwrap();
+  let echo_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "run") (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m))
+      (func $run (result (result)) (canon lift (core func $i "run")))
+      (instance $run_inst (export "run" (func $run)))
+      (export "wasi:cli/run@0.2.0" (instance $run_inst))
+    )"#,
+  )
+  .unwrap();
+  let wasm_path = dir.write_file("cmd.wasm", &echo_wasm);
+  let builder_id = "https://ci.example.com/standalone";
+  let build_type = "https://cordis.dev/build/v1";
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    provenance: true,
+    builder_id: Some(builder_id.into()),
+    build_type: Some(build_type.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  let prov_path = signed.provenance_path.expect("provenance file");
+  let ts = ps(kg.trust_store_path.as_ref().unwrap());
+
+  // Wildcard (--require-provenance with empty builders/build_types) succeeds.
+  let ok_wild = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ts.clone()], require_provenance: true, ..Default::default() }, None, None).await.unwrap();
+  assert_eq!(ok_wild.exit_code, 0);
+
+  // Matching builder & buildType succeeds.
+  let ok_pin = run_wasm_command_with_io(
+    &RunWasmOptions {
+      wasm_path: ps(&wasm_path),
+      trust_keys: vec![ts.clone()],
+      require_provenance: true,
+      provenance_builders: vec![builder_id.into()],
+      provenance_build_types: vec![build_type.into()],
+      ..Default::default()
+    },
+    None,
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(ok_pin.exit_code, 0);
+
+  // Disallowed builder fails.
+  let bad_builder = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ts.clone()], require_provenance: true, provenance_builders: vec!["https://other.example/b".into()], ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .unwrap_err();
+  assert!(bad_builder.contains("builder") || bad_builder.contains("provenance"), "unexpected error: {bad_builder}");
+
+  // Missing provenance fails.
+  std::fs::remove_file(&prov_path).unwrap();
+  let missing_prov = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ts], require_provenance: true, ..Default::default() }, None, None).await.unwrap_err();
+  assert!(missing_prov.contains("provenance"), "unexpected error: {missing_prov}");
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn provenance_build_validates_signing_keys_upfront_before_running_commands() {
+  use cordis_cli::{BuildRunOptions, PluginBuildConfig, build_all_plugins_with_signing_and_env, resolve_plugin_builds};
+
+  let dir = TestProject::new("prov-key-preflight");
+  let kg = gen_key(&dir, "p1-key", KeygenRole::WasmPlugin, None, false).unwrap();
+  let marker_a = dir.path().join("plugin-a-ran.txt");
+  let marker_b = dir.path().join("plugin-b-ran.txt");
+  let out_a = dir.path().join("build/a.wasm");
+  let out_b = dir.path().join("build/b.wasm");
+
+  let mk_cfg = |id: &str, out: &str, marker: &std::path::Path, sign_key: Option<String>| PluginBuildConfig {
+    id: Some(id.into()),
+    source: ".".into(),
+    output: out.into(),
+    artifact: None,
+    toolchain: None,
+    world: None,
+    wit_dir: None,
+    build: vec!["sh".into(), "-c".into(), format!("echo ran > '{}'", marker.display())],
+    sign_key,
+    watch: vec![],
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec![],
+    allowed_crates: vec![],
+  };
+
+  // 1. resolve_plugin_builds fails immediately when --provenance is set and any plugin lacks a signing key.
+  let mixed = vec![mk_cfg("a", "./build/a.wasm", &marker_a, Some(ps(&kg.secret_key_path))), mk_cfg("b", "./build/b.wasm", &marker_b, None)];
+  let err = resolve_plugin_builds(dir.path(), &mixed, &BuildRunOptions { provenance: true, ..Default::default() }).unwrap_err();
+  assert!(err.to_string().contains("--provenance") && err.to_string().contains("signing key"), "unexpected error: {err}");
+
+  // 2. build_all_plugins_with_signing_and_env fails before running any command in a mixed config if emit_provenance is true without a key.
+  let mut resolved = resolve_plugin_builds(dir.path(), &mixed, &BuildRunOptions { provenance: false, ..Default::default() }).unwrap();
+  for spec in &mut resolved {
+    spec.emit_provenance = true;
+  }
+  let summary = build_all_plugins_with_signing_and_env(&resolved, None, None, None).await;
+  assert!(!summary.all_succeeded(), "mixed provenance build without key for plugin b must fail");
+  assert!(!marker_a.exists(), "plugin a build command must NOT run when plugin b fails provenance key preflight");
+  assert!(!marker_b.exists(), "plugin b build command must NOT run when provenance key is missing");
+  assert!(!out_a.exists() && !out_b.exists(), "no .wasm files may be written on provenance key preflight failure");
+}

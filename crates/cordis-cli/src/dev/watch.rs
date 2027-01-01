@@ -391,12 +391,18 @@ impl WatchReloadSpec {
     }
   }
 }
-async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: WatchOptions, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
+async fn push_dir_watcher_events(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: WatchOptions, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), events: Vec<DevWatchEvent>) {
   if let Ok(url) = Url::from_directory_path(dir)
     && let Ok(w) = fs.watch_async_with(url, opts).await
   {
     let (tx_i, ov_i) = (sink.0.clone(), Arc::clone(sink.1));
-    let unsub = w.on_change(move |_| _ = matches!(tx_i.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))).then(|| ov_i.store(true, Ordering::Release)));
+    let unsub = w.on_change(move |_| {
+      for event in &events {
+        if matches!(tx_i.try_send(event.clone()), Err(mpsc::error::TrySendError::Full(_))) {
+          ov_i.store(true, Ordering::Release);
+        }
+      }
+    });
     if w.wait_ready().await.is_ok() {
       ws.push(w, unsub);
     } else {
@@ -404,6 +410,9 @@ async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: Wat
       w.dispose();
     }
   }
+}
+async fn push_dir_watcher(ws: &mut EnvWatchGuard, fs: &Fs, dir: &Path, opts: WatchOptions, sink: (&mpsc::Sender<DevWatchEvent>, &Arc<AtomicBool>), event: DevWatchEvent) {
+  push_dir_watcher_events(ws, fs, dir, opts, sink, vec![event]).await;
 }
 async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>) -> EnvWatchGuard {
   let (mut ws, cfg) = (EnvWatchGuard::new(), Path::new(config_path));
@@ -442,16 +451,55 @@ pub async fn reload_dev_specs_with_env_on_watch_batch(
 async fn spawn_plugin_watchers(
   fs: &Fs, specs: &[ResolvedPluginBuild], fs_debounce_ms: u64, tx: &mpsc::Sender<DevWatchEvent>, overflow: &Arc<AtomicBool>,
 ) -> crate::builder::BuildResult<EnvWatchGuard> {
-  let dirs: Vec<PathBuf> = specs.iter().map(|sp| sp.source_dir.clone()).collect();
-  let canonicals = tokio::task::spawn_blocking(move || dirs.into_iter().map(|d| std::fs::canonicalize(&d).ok()).collect::<Vec<_>>())
-    .await
-    .map_err(|e| crate::builder::bctx("canonicalize plugin watch dirs task failed", e))?;
+  let raw_paths: Vec<(PathBuf, Option<PathBuf>)> = specs.iter().map(|sp| (sp.source_dir.clone(), sp.has_explicit_wit_dir.then(|| sp.wit_dir.clone()))).collect();
+  let canonicals = tokio::task::spawn_blocking(move || {
+    raw_paths
+      .into_iter()
+      .map(|(src, wit)| {
+        let sc = std::fs::canonicalize(&src).ok();
+        let wc = wit.and_then(|w| std::fs::canonicalize(&w).ok().map(|c| (c.is_dir(), c)));
+        (sc, wc)
+      })
+      .collect::<Vec<_>>()
+  })
+  .await
+  .map_err(|e| crate::builder::bctx("canonicalize plugin watch dirs task failed", e))?;
   let mut ws = EnvWatchGuard::new();
-  for (sp, canon) in specs.iter().zip(canonicals) {
-    let Some(canon) = canon else { continue };
-    let filter = crate::builder::try_source_watch_filter(sp.toolchain, &sp.watch, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+  let mut ext_wit_dirs: cordis_integrity::FxHashMap<PathBuf, Vec<String>> = Default::default();
+  let mut ext_wit_files: cordis_integrity::FxHashMap<(PathBuf, String), Vec<String>> = Default::default();
+  for (sp, (src_canon, wit_canon)) in specs.iter().zip(canonicals) {
+    if let Some(ref canon) = src_canon {
+      let filter = crate::builder::try_source_watch_filter(sp.toolchain, &sp.watch, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+      let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true };
+      push_dir_watcher(&mut ws, fs, canon, opts, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
+    }
+    if let Some((is_dir, wc)) = wit_canon {
+      if src_canon.as_ref().is_some_and(|sc| wc.starts_with(sc)) {
+        continue;
+      }
+      if is_dir {
+        let ids = ext_wit_dirs.entry(wc).or_default();
+        if !ids.contains(&sp.id) {
+          ids.push(sp.id.clone());
+        }
+      } else if let Some(fname) = wc.file_name().and_then(|s| s.to_str()).map(str::to_owned) {
+        let parent = parent_dir_or_dot(&wc).to_path_buf();
+        let ids = ext_wit_files.entry((parent, fname)).or_default();
+        if !ids.contains(&sp.id) {
+          ids.push(sp.id.clone());
+        }
+      }
+    }
+  }
+  for (wit_dir, ids) in ext_wit_dirs {
+    let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| !is_dir && Path::new(rel).extension().is_some_and(|e| e.eq_ignore_ascii_case("wit"))));
     let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true };
-    push_dir_watcher(&mut ws, fs, &canon, opts, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
+    push_dir_watcher_events(&mut ws, fs, &wit_dir, opts, (tx, overflow), ids.into_iter().map(DevWatchEvent::Plugin).collect()).await;
+  }
+  for ((parent, fname), ids) in ext_wit_files {
+    let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && !rel.contains(['/', '\\']) && rel == fname));
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false };
+    push_dir_watcher_events(&mut ws, fs, &parent, opts, (tx, overflow), ids.into_iter().map(DevWatchEvent::Plugin).collect()).await;
   }
   Ok(ws)
 }

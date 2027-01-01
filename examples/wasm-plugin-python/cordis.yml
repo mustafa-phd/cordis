@@ -5,7 +5,7 @@
   name: ./build/cordis_example_wasm_plugin_python.wasm
   source: .
   toolchain: python
-  wit_dir: ../wit
+  wit_dir: ./wit
   profile: polyglot
   watch_extensions: ['py', 'toml', 'wit']
   allowed_provides: [example]

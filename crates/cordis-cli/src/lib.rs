@@ -21,6 +21,8 @@ mod include;
 mod ipc;
 #[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
 mod json_schema;
+#[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
+mod oci;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -123,6 +125,8 @@ pub use env::*;
 pub use hmr::*;
 #[cfg(all(feature = "runtime", feature = "json", not(target_arch = "wasm32")))]
 pub use json_schema::to_json_schema;
+#[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
+pub use oci::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "builder"))]
 pub use {builder::*, dev::*};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

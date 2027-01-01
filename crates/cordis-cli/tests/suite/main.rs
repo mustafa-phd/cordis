@@ -16,6 +16,8 @@ mod config_and_diagnostics_tests;
 mod env_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod hmr_and_bridges_tests;
+#[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
+mod oci_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod run_wasm_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

@@ -5,7 +5,7 @@
   name: ./build/cordis_example_wasm_plugin_go.wasm
   source: .
   toolchain: go
-  wit_dir: ../wit
+  wit_dir: ./wit
   profile: standard
   watch_extensions: ['go', 'mod', 'wit']
   allowed_provides: [example]

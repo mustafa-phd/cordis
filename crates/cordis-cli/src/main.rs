@@ -300,6 +300,20 @@ mod app {
         vdiag(out_opts, "manifest", detail);
         emit_cmd_output("manifest", run_manifest_output(&a), quiet, c_out, c_err)
       }
+      CliAction::Oci(a) => {
+        let json = a.json();
+        reject_json("oci", json, c_err);
+        #[cfg(all(feature = "http", feature = "json"))]
+        {
+          let out = run_async(run_oci(&a), c_err);
+          emit_cmd_output("oci", out, quiet, c_out, c_err)
+        }
+        #[cfg(not(all(feature = "http", feature = "json")))]
+        {
+          let _ = a;
+          die("oci", "`cordis oci` requires the `http` and `json` features", c_err)
+        }
+      }
       CliAction::Completions(sh) => {
         vdiag(out_opts, "completions", format!("shell={sh:?}"));
         print!("{}", generate_completions(sh))

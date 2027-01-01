@@ -680,6 +680,7 @@ pub struct LiveEnvReader(LiveEnvMap);
 
 mod boot;
 mod services;
+pub(crate) use boot::build_slsa_provenance_policy;
 #[cfg(feature = "builder")]
 pub(crate) use boot::flush_logger_async;
 pub use boot::{

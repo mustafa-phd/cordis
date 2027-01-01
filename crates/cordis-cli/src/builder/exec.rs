@@ -17,6 +17,15 @@ pub(super) async fn build_single_plugin_with_resolved_key(
 async fn build_single_plugin_inner(
   spec: &ResolvedPluginBuild, signing_key: PluginSigningKey, env_map: Option<&BTreeMap<String, String>>, cmd_timeout: Duration, max_output_bytes: usize,
 ) -> BuildResult<PluginBuildSuccess> {
+  if spec.emit_provenance {
+    let has_key = match &signing_key {
+      PluginSigningKey::Resolved(k) => k.is_some(),
+      PluginSigningKey::FallbackCli(cli_key) => spec.sign_key_path.is_some() || cli_key.is_some(),
+    };
+    if !has_key {
+      return Err(bmsg(MISSING_PROVENANCE_KEY_ERR));
+    }
+  }
   let start = Instant::now();
   let (prep_spec, prep_env) = (spec.clone(), env_map.cloned());
   let (cargo_target_root, expected_wasm_name, resolved_steps) = crate::blocking(

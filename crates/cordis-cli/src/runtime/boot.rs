@@ -126,28 +126,7 @@ impl NativeRuntime {
     let allow_loopback_http = config.allow_loopback_http;
     let (allow_unsigned_wasm, kv_store, variables_store, messaging_broker, preopen_for_loader) =
       (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), bridges.messaging_broker.clone(), resolved_preopened_dirs);
-    let provenance_policy = if config.require_provenance || !config.provenance_builders.is_empty() || !config.provenance_build_types.is_empty() {
-      let mut policy = cordis_package_wasm::SlsaProvenancePolicy::new();
-      let builders: Vec<&str> = config.provenance_builders.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-      if builders.is_empty() {
-        policy = policy.allow_any_builder();
-      } else {
-        for bid in builders {
-          policy = policy.allow_builder(bid);
-        }
-      }
-      let build_types: Vec<&str> = config.provenance_build_types.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-      if build_types.is_empty() {
-        policy = policy.allow_any_build_type();
-      } else {
-        for bt in build_types {
-          policy = policy.allow_build_type(bt);
-        }
-      }
-      Some(policy)
-    } else {
-      None
-    };
+    let provenance_policy = build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types).map_err(StartupError::boot)?;
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let loader = boot_blocking("WASM loader init", move || {
       let blob_store = match blob_store_path {
@@ -417,6 +396,39 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut mpsc::Receiver<T>, over
       }
     }
   }
+}
+pub(crate) fn build_slsa_provenance_policy(require_provenance: bool, builders: &[String], build_types: &[String]) -> Result<Option<cordis_package_wasm::SlsaProvenancePolicy>, String> {
+  let mut trimmed_builders = Vec::with_capacity(builders.len());
+  for raw in builders {
+    let t = raw.trim();
+    ensure(!t.is_empty(), || "SLSA provenance builder URI cannot be empty or whitespace-only".to_owned())?;
+    trimmed_builders.push(t);
+  }
+  let mut trimmed_build_types = Vec::with_capacity(build_types.len());
+  for raw in build_types {
+    let t = raw.trim();
+    ensure(!t.is_empty(), || "SLSA provenance buildType URI cannot be empty or whitespace-only".to_owned())?;
+    trimmed_build_types.push(t);
+  }
+  if !require_provenance && trimmed_builders.is_empty() && trimmed_build_types.is_empty() {
+    return Ok(None);
+  }
+  let mut policy = cordis_package_wasm::SlsaProvenancePolicy::new();
+  if trimmed_builders.is_empty() {
+    policy = policy.allow_any_builder();
+  } else {
+    for bid in trimmed_builders {
+      policy = policy.allow_builder(bid);
+    }
+  }
+  if trimmed_build_types.is_empty() {
+    policy = policy.allow_any_build_type();
+  } else {
+    for bt in trimmed_build_types {
+      policy = policy.allow_build_type(bt);
+    }
+  }
+  Ok(Some(policy))
 }
 pub async fn run_debounced_channel_loop<T: Eq + Hash, F: FnMut(WatchBatch<T>) -> Fut, Fut: Future<Output = bool>>(
   mut rx: mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F,

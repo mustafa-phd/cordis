@@ -359,6 +359,14 @@ pub fn parse_wasi_dir_spec(raw: &str) -> Result<WasmWasiPreopenDir, String> {
   let (host, guest) = validate_wasi_dir_paths(host_raw, guest_raw, Some(raw))?;
   Ok(WasmWasiPreopenDir { host_path: host.to_owned(), guest_path: guest.to_owned(), mode })
 }
+pub(super) fn push_non_empty_vals<'a>(cmd: &str, flag: &str, vals: impl IntoIterator<Item = &'a str>, dst: &mut Vec<String>) -> Result<(), CliError> {
+  for raw in vals {
+    let trimmed = raw.trim();
+    ensure(!trimmed.is_empty(), || syn(cmd, format!("`--{flag}` requires a non-empty value")))?;
+    dst.push(trimmed.to_owned());
+  }
+  Ok(())
+}
 pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
   p.pos.first().filter(|s| !s.is_empty()).into_iter().for_each(|path| c.path = path.clone());
   (c.daemon.enabled, c.watch, c.allow_unsigned_wasm, c.allow_loopback_http) =
@@ -389,8 +397,8 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(c.blob_store);
   c.trust_keys = p.trust_keys(c.trust_keys);
   c.require_provenance |= p.fl("require-provenance");
-  c.provenance_builders.extend(p.vals_iter("provenance-builder").map(str::to_owned));
-  c.provenance_build_types.extend(p.vals_iter("provenance-build-type").map(str::to_owned));
+  push_non_empty_vals(cmd, "provenance-builder", p.vals_iter("provenance-builder"), &mut c.provenance_builders)?;
+  push_non_empty_vals(cmd, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut c.provenance_build_types)?;
   c.config_overrides = p.merge_overrides(c.config_overrides, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

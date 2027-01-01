@@ -524,6 +524,41 @@ fn map_confine(e: ConfineError, lbl: &str, scope: &str, pol: &impl Fn(String) ->
     ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
   }
 }
+pub(super) const MISSING_PROVENANCE_KEY_ERR: &str = "`--provenance` requires a signing key (`--sign-key <path>` or plugin `sign_key` in cordis.yml)";
+const MAX_WIT_WALK_DEPTH: usize = 16;
+const MAX_WIT_WALK_ENTRIES: usize = 1024;
+fn validate_wit_tree_recursive(confine_root: &Path, start_dir: &Path, display_prefix: &str, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
+  let mut queue = std::collections::VecDeque::new();
+  let mut visited_dirs = HashSet::new();
+  visited_dirs.insert(start_dir.to_path_buf());
+  queue.push_back((start_dir.to_path_buf(), String::new(), 0usize));
+  let mut entries_seen = 0usize;
+  while let Some((cur_dir, rel_prefix, depth)) = queue.pop_front() {
+    let rd = std::fs::read_dir(&cur_dir).map_err(|e| pol(format!("WIT directory `{display_prefix}` unreadable: {e}")))?;
+    for entry in rd {
+      entries_seen += 1;
+      if entries_seen > MAX_WIT_WALK_ENTRIES {
+        return Err(pol(format!("WIT directory `{display_prefix}` exceeds maximum entry limit ({MAX_WIT_WALK_ENTRIES})")));
+      }
+      let entry = entry.map_err(|e| pol(format!("WIT directory `{display_prefix}` entry unreadable: {e}")))?;
+      let cand = entry.path();
+      let name = entry.file_name();
+      let name_s = name.to_string_lossy();
+      let entry_rel = if rel_prefix.is_empty() { name_s.into_owned() } else { format!("{rel_prefix}/{name_s}") };
+      let lbl = format!("WIT path `{display_prefix}/{entry_rel}`");
+      let canon = canonicalize_under_canon_root(confine_root, &cand, true).map_err(|e| map_confine(e, &lbl, scope, pol))?;
+      if canon.is_dir() {
+        if depth + 1 > MAX_WIT_WALK_DEPTH {
+          return Err(pol(format!("WIT directory `{display_prefix}` exceeds maximum nesting depth ({MAX_WIT_WALK_DEPTH})")));
+        }
+        if visited_dirs.insert(canon.clone()) {
+          queue.push_back((canon, entry_rel, depth + 1));
+        }
+      }
+    }
+  }
+  Ok(())
+}
 pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> BuildResult<()> {
   let pol = |r: String| BuildError::Policy(PluginPolicyError { path: format!("{} ({})", spec.id, spec.source_dir.display()), reason: r });
   for step in steps {
@@ -536,33 +571,25 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
   ensure(root.is_dir(), || pol("plugin source path is not a directory".into()))?;
   if spec.has_explicit_wit_dir {
     let lbl = format!("WIT path `{}`", spec.wit_dir_arg);
-    let meta = std::fs::symlink_metadata(&spec.wit_dir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
-    if meta.file_type().is_symlink() {
-      let parent_canon = std::fs::canonicalize(parent_dir_or_dot(&spec.wit_dir)).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
-      canonicalize_under_canon_root(&parent_canon, &spec.wit_dir, true).map_err(|e| map_confine(e, &lbl, "configured WIT directory root", &pol))?;
-    }
-    let wit_canon = std::fs::canonicalize(&spec.wit_dir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
+    let project_canon = std::fs::canonicalize(&spec.project_root).map_err(|e| pol(format!("cannot canonicalize project root: {e}")))?;
+    let wit_canon = canonicalize_under_canon_root(&project_canon, &spec.wit_dir, true).map_err(|e| map_confine(e, &lbl, "project root", &pol))?;
     let valid_target = wit_canon.is_dir() || (wit_canon.is_file() && wit_canon.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")));
     ensure(valid_target, || pol(format!("{lbl} must be an existing directory or .wit file")))?;
     if wit_canon.is_dir() {
-      let entries = std::fs::read_dir(&wit_canon).map_err(|e| pol(format!("WIT directory `{}` unreadable: {e}", spec.wit_dir_arg)))?;
-      for entry in entries.take(256) {
-        let entry = entry.map_err(|e| pol(format!("WIT directory `{}` entry unreadable: {e}", spec.wit_dir_arg)))?;
-        let cand = entry.path();
-        let name = entry.file_name();
-        canonicalize_under_canon_root(&wit_canon, &cand, true)
-          .map_err(|e| map_confine(e, &format!("WIT path `{}/{}`", spec.wit_dir_arg, name.to_string_lossy()), "configured WIT directory root", &pol))?;
-      }
+      validate_wit_tree_recursive(&wit_canon, &wit_canon, &spec.wit_dir_arg, "configured WIT directory root", &pol)?;
     }
   } else {
-    ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"].into_iter().try_for_each(|rel| {
-      let cand = spec.source_dir.join(rel);
-      std::fs::symlink_metadata(&cand)
-        .is_ok()
-        .then(|| canonicalize_under_canon_root(&root, &cand, true).map_err(|e| map_confine(e, &format!("WIT path `{rel}`"), "plugin source directory", &pol)))
-        .transpose()
-        .map(|_| ())
-    })?;
+    let top_wit = spec.source_dir.join("cordis-plugin.wit");
+    if std::fs::symlink_metadata(&top_wit).is_ok() {
+      canonicalize_under_canon_root(&root, &top_wit, true).map_err(|e| map_confine(e, "WIT path `cordis-plugin.wit`", "plugin source directory", &pol))?;
+    }
+    let default_wit = spec.source_dir.join("wit");
+    if std::fs::symlink_metadata(&default_wit).is_ok() {
+      let wit_canon = canonicalize_under_canon_root(&root, &default_wit, true).map_err(|e| map_confine(e, "WIT path `wit`", "plugin source directory", &pol))?;
+      if wit_canon.is_dir() {
+        validate_wit_tree_recursive(&root, &wit_canon, "wit", "plugin source directory", &pol)?;
+      }
+    }
   }
   for prog in steps.iter().filter_map(|s| s.first()).filter(|p| matches!(p.as_str(), "jco" | "tsc")) {
     for suffix in NODE_BIN_SUFFIXES {
@@ -617,7 +644,15 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
       let artifact_path = c.artifact.as_deref().map(|a| confine_build_wasm_path(&canon_base, a, "artifact", &id)).transpose()?;
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
       let (wit_dir, wit_dir_arg, has_explicit_wit_dir) = match c.wit_dir.as_deref().map(str::trim) {
-        Some(raw) => (resolve_relative_path(&source_dir, raw), raw.replace('\\', "/"), true),
+        Some(raw) => {
+          let src_rel = canonicalize_best_effort(&source_dir)
+            .and_then(|cs| cs.strip_prefix(&canon_base).ok().map(Path::to_path_buf))
+            .or_else(|| source_dir.strip_prefix(&canon_base).ok().map(Path::to_path_buf))
+            .or_else(|| source_dir.strip_prefix(base).ok().map(Path::to_path_buf))
+            .ok_or_else(|| BuildError::Policy(PluginPolicyError { path: format!("{id} ({raw})"), reason: format!("wit_dir `{raw}` escapes project root") }))?;
+          let confined = confine_rel_path(&canon_base, &src_rel.join(raw), &raw, "wit_dir", &format!("{id} ({raw})"))?;
+          (confined, raw.replace('\\', "/"), true)
+        }
         None => (source_dir.join("wit"), "wit".to_owned(), false),
       };
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
@@ -639,6 +674,9 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         (tc, vec![c.build.clone()], false, false)
       };
       let sign_key_path = c.sign_key.as_deref().map(join).or_else(|| opts.sign_key.as_deref().map(resolve_cli_sign_key_path));
+      if opts.provenance && sign_key_path.is_none() {
+        return Err(bmsg(MISSING_PROVENANCE_KEY_ERR));
+      }
       let (watch, watch_ignore, ignore_dirs, watch_extensions, allowed_crates) = (c.watch.clone(), c.watch_ignore.clone(), c.ignore_dirs.clone(), c.watch_extensions.clone(), c.allowed_crates.clone());
       Ok(ResolvedPluginBuild {
         id,
@@ -701,13 +739,12 @@ pub(crate) async fn build_all_plugins_with_key_cache(
     .await
     .unwrap_or_default()
   };
-  let sem = Arc::new(Semaphore::new(jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get)).max(1)));
-  let shared_env = env_map.map(|m| Arc::new(m.clone()));
-  let hs: Vec<_> = specs
+  type PlannedKey = Result<Option<Arc<MlDsa65SecretKey>>, BuildError>;
+  let planned: Vec<(ResolvedPluginBuild, PlannedKey)> = specs
     .iter()
     .cloned()
     .map(|spec| {
-      let resolved_key: Result<Option<Arc<MlDsa65SecretKey>>, BuildError> = match spec.sign_key_path.as_deref() {
+      let resolved_key: PlannedKey = match spec.sign_key_path.as_deref() {
         Some(p) => {
           let canon = canonical_key_path(p);
           if let Some(k) = preloaded.and_then(|c| c.get(&canon)) {
@@ -722,6 +759,31 @@ pub(crate) async fn build_all_plugins_with_key_cache(
         }
         None => Ok(cli_key.clone()),
       };
+      let resolved_key = match resolved_key {
+        Ok(None) if spec.emit_provenance => Err(bmsg(MISSING_PROVENANCE_KEY_ERR)),
+        other => other,
+      };
+      (spec, resolved_key)
+    })
+    .collect();
+  if planned.iter().any(|(spec, rk)| spec.emit_provenance && rk.is_err()) {
+    let outcomes = planned
+      .into_iter()
+      .map(|(spec, rk)| {
+        let error = match rk {
+          Err(e) => e,
+          Ok(_) => bmsg("aborted build because another plugin failed provenance signing key preflight"),
+        };
+        PluginBuildOutcome::Failed { id: spec.id, error }
+      })
+      .collect();
+    return BuildSummary { outcomes };
+  }
+  let sem = Arc::new(Semaphore::new(jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get)).max(1)));
+  let shared_env = env_map.map(|m| Arc::new(m.clone()));
+  let hs: Vec<_> = planned
+    .into_iter()
+    .map(|(spec, resolved_key)| {
       let (sem, env) = (Arc::clone(&sem), shared_env.clone());
       tokio::spawn(async move {
         let key = match resolved_key {

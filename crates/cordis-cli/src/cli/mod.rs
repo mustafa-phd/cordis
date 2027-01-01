@@ -370,6 +370,15 @@ const TRUST_APPLY_O: &[OptSpec] = &[TR_UPD, TR_NOW, JS, H];
 const TRUST_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_KID, TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_EXP, TR_KEEP, TR_REV, TR_UPD, TR_NOW, OUT, TR_FORCE, JS, H];
 const MANIFEST_COMPILE_O: &[OptSpec] = &[OUT, H];
 const MANIFEST_READ_O: &[OptSpec] = &[JS, H];
+const OCI_USER: OptSpec = OptSpec::vl("username", Some('u'), "user", "Registry username");
+const OCI_TOKEN_ENV: OptSpec = OptSpec::vl("token-env", None, "var", "Read registry bearer token or password from env var");
+const OCI_CA_CERT: OptSpec = OptSpec::vl("ca-cert", None, "path", "Custom CA certificate bundle PEM path");
+const OCI_INSECURE_HTTP: OptSpec = OptSpec::fl("insecure-http", None, "Allow plain HTTP registry connections (local/dev only)");
+const OCI_ANNOTATION: OptSpec = OptSpec::ml("annotation", Some('a'), "key=val", "OCI manifest annotation (repeatable)");
+const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI digest cache directory");
+const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
+const OCI_PULL_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, OCI_CACHE_DIR, JS, H];
+const OCI_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, OCI_CACHE_DIR, JS, H];
 pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
   match (cmd, sub) {
     ("key", "inspect") => Some(KEY_INSPECT_O),
@@ -383,6 +392,8 @@ pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSp
     ("trust", "apply") => Some(TRUST_APPLY_O),
     ("manifest", "compile") => Some(MANIFEST_COMPILE_O),
     ("manifest", "inspect" | "validate") => Some(MANIFEST_READ_O),
+    ("oci", "push") => Some(OCI_PUSH_O),
+    ("oci", "pull") => Some(OCI_PULL_O),
     _ => None,
   }
 }
@@ -445,6 +456,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
+  cmd("oci", &[], &["push", "pull"], "cordis oci <push|pull> <ref> [path] [options]", "Push or pull signed WASM plugins via OCI v1.1 registries", OCI_O),
   cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
 ];
 pub fn is_valid_external_subcommand_name(name: &str) -> bool {
