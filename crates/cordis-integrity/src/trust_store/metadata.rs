@@ -24,6 +24,10 @@ fn validate_target_role(role: &str) -> Result<(), IntegrityError> {
   (!role.chars().any(char::is_control)).then_some(()).ok_or_else(|| ser_err(format!("TUF snapshot target role must not contain control characters: {role:?}")))
 }
 
+fn validate_positive_version(version: u64, label: &str) -> Result<(), IntegrityError> {
+  (version >= 1).then_some(()).ok_or_else(|| ser_err(format!("{label} version must be >= 1")))
+}
+
 /// Short-lived TUF Timestamp metadata pinning the latest signed [`SnapshotMeta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimestampMeta {
@@ -62,12 +66,19 @@ impl TimestampMeta {
     h.finalize()
   }
 
+  fn validate(&self) -> Result<(), IntegrityError> {
+    validate_positive_version(self.version, TUF_TIMESTAMP_LABEL)?;
+    validate_positive_version(self.snapshot_version, "TUF timestamp snapshot")
+  }
+
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, meta: Self) -> Result<SignedTimestampMeta, IntegrityError> {
+    meta.validate()?;
     SignedEnvelope::sign_with(sk, TUF_TIMESTAMP_VERSION, meta, Self::signing_payload, TUF_TIMESTAMP_CONTEXT, false)
   }
 
   pub fn sign_deterministic(sk: &MlDsa65SecretKey, meta: Self) -> Result<SignedTimestampMeta, IntegrityError> {
+    meta.validate()?;
     SignedEnvelope::sign_with(sk, TUF_TIMESTAMP_VERSION, meta, Self::signing_payload, TUF_TIMESTAMP_CONTEXT, true)
   }
 
@@ -77,7 +88,7 @@ impl TimestampMeta {
 
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTimestampMeta, IntegrityError> {
     let err = ErrorSlot::default();
-    let seed = SignedEnvelope::de_seed(TUF_TIMESTAMP_VERSION, TUF_TIMESTAMP_LABEL, &err, TimestampMetaSeed);
+    let seed = SignedEnvelope::de_seed(TUF_TIMESTAMP_VERSION, TUF_TIMESTAMP_LABEL, &err, TimestampMetaSeed(&err));
     decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", TUF_TIMESTAMP_LABEL, &err)
   }
 }
@@ -97,6 +108,7 @@ impl SnapshotEntry {
   pub fn new(target_role: impl Into<String>, version: u64, length: Option<u64>, blake3: Option<Blake3Hash>) -> Result<Self, IntegrityError> {
     let target_role = target_role.into();
     validate_target_role(&target_role)?;
+    validate_positive_version(version, "TUF snapshot entry")?;
     Ok(Self { target_role, version, length, blake3 })
   }
 }
@@ -117,9 +129,11 @@ impl SnapshotMeta {
   /// Builds a canonical [`SnapshotMeta`] by validating and sorting `entries` by `target_role`,
   /// rejecting duplicate target role names.
   pub fn new(version: u64, expires_at: u64, mut entries: Vec<SnapshotEntry>) -> Result<Self, IntegrityError> {
+    validate_positive_version(version, TUF_SNAPSHOT_LABEL)?;
     check_limit(entries.len(), Self::MAX_ENTRIES, "TUF snapshot entries")?;
     for entry in &entries {
       validate_target_role(&entry.target_role)?;
+      validate_positive_version(entry.version, "TUF snapshot entry")?;
     }
     entries.sort_by(|a, b| a.target_role.cmp(&b.target_role));
     let meta = Self { version, expires_at, entries };
@@ -129,10 +143,12 @@ impl SnapshotMeta {
 
   /// Validates that `entries` are within bounds, have valid names, and are strictly sorted and unique.
   pub fn validate_canonical(&self) -> Result<(), IntegrityError> {
+    validate_positive_version(self.version, TUF_SNAPSHOT_LABEL)?;
     check_limit(self.entries.len(), Self::MAX_ENTRIES, "TUF snapshot entries")?;
     let mut prev: Option<&str> = None;
     for entry in &self.entries {
       validate_target_role(&entry.target_role)?;
+      validate_positive_version(entry.version, "TUF snapshot entry")?;
       if let Some(p) = prev.replace(entry.target_role.as_str()).filter(|&p| entry.target_role.as_str() <= p) {
         return Err(ser_err(format!("{} TUF snapshot entry for target role {:?}", if entry.target_role.as_str() == p { "duplicate" } else { "out-of-order" }, entry.target_role)));
       }
@@ -198,6 +214,7 @@ impl SnapshotMeta {
 pub struct VerifiedSnapshot {
   timestamp_key_id: Blake3Hash,
   snapshot_key_id: Blake3Hash,
+  timestamp_blake3: Blake3Hash,
   timestamp: TimestampMeta,
   snapshot_version: u64,
   snapshot_expires_at: u64,
@@ -259,21 +276,34 @@ impl VerifiedSnapshot {
     if actual_version < entry.version {
       return Err(IntegrityError::TargetRoleRollback { target_role: target_role.to_owned(), current_version: entry.version, incoming_version: actual_version });
     }
+    if actual_version == 0 {
+      return Err(IntegrityError::PolicyViolation(format!("target role {target_role:?} version must be >= 1")));
+    }
     if actual_version != entry.version {
       return Err(IntegrityError::PolicyViolation(format!("target role {target_role:?} version {actual_version} does not match snapshot pinned version {}", entry.version)));
     }
-    if let Some(bytes) = raw_target_bytes {
-      if let Some(expected_len) = entry.length
-        && bytes.len() as u64 != expected_len
-      {
-        return Err(IntegrityError::InvalidLength { kind: "TUF target role metadata", expected: expected_len as usize, actual: bytes.len() });
-      }
-      if let Some(expected_digest) = entry.blake3 {
-        let actual_digest = blake3_hash(bytes);
-        if !constant_time_eq_32(actual_digest.as_bytes(), expected_digest.as_bytes()) {
-          return Err(IntegrityError::DigestMismatch { label: format!("TUF target role {target_role:?}"), expected: expected_digest, actual: actual_digest });
+    match raw_target_bytes {
+      Some(bytes) => {
+        if let Some(expected_len) = entry.length {
+          let actual_len = bytes.len() as u64;
+          if actual_len != expected_len {
+            return Err(match usize::try_from(expected_len) {
+              Ok(expected) => IntegrityError::InvalidLength { kind: "TUF target role metadata", expected, actual: bytes.len() },
+              Err(_) => IntegrityError::PolicyViolation(format!("TUF target role {target_role:?} length mismatch: expected {expected_len} bytes, got {actual_len}")),
+            });
+          }
+        }
+        if let Some(expected_digest) = entry.blake3 {
+          let actual_digest = blake3_hash(bytes);
+          if !constant_time_eq_32(actual_digest.as_bytes(), expected_digest.as_bytes()) {
+            return Err(IntegrityError::DigestMismatch { label: format!("TUF target role {target_role:?}"), expected: expected_digest, actual: actual_digest });
+          }
         }
       }
+      None if entry.length.is_some() || entry.blake3.is_some() => {
+        return Err(IntegrityError::PolicyViolation(format!("target role {target_role:?} requires raw metadata bytes to verify snapshot-pinned length/BLAKE3")));
+      }
+      None => {}
     }
     Ok(entry)
   }
@@ -284,6 +314,8 @@ impl VerifiedSnapshot {
 pub struct TufMetadataState {
   pub timestamp_version: u64,
   pub snapshot_version: u64,
+  pub timestamp_blake3: Option<Blake3Hash>,
+  pub snapshot_blake3: Option<Blake3Hash>,
   pub target_role_versions: BTreeMap<String, u64>,
 }
 
@@ -293,18 +325,40 @@ impl TufMetadataState {
     Self::default()
   }
 
+  fn validate_invariants(&self) -> Result<(), IntegrityError> {
+    if (self.timestamp_version == 0) != self.timestamp_blake3.is_none() {
+      return Err(ser_err("TUF metadata state timestamp_version and timestamp_blake3 presence mismatch"));
+    }
+    if (self.snapshot_version == 0) != self.snapshot_blake3.is_none() {
+      return Err(ser_err("TUF metadata state snapshot_version and snapshot_blake3 presence mismatch"));
+    }
+    if !self.target_role_versions.is_empty() && (self.timestamp_version == 0 || self.snapshot_version == 0) {
+      return Err(ser_err("TUF metadata state cannot record target_role_versions with zero timestamp_version or snapshot_version"));
+    }
+    Ok(())
+  }
+
   /// Verifies a signed Timestamp and raw signed Snapshot pair at an explicit Unix timestamp without
   /// mutating `self`.
   pub fn verify_at(&self, store: &TrustStore, timestamp_bytes: &[u8], snapshot_bytes: &[u8], now_unix_secs: u64) -> Result<VerifiedSnapshot, IntegrityError> {
+    self.validate_invariants()?;
     let signed_ts = TimestampMeta::from_postcard(timestamp_bytes)?;
     let timestamp_key_id =
       signed_ts.verify_with_trust_store_for_role_at(TUF_TIMESTAMP_VERSION, store, KeyRoles::TIMESTAMP, now_unix_secs, TimestampMeta::signing_payload, TUF_TIMESTAMP_CONTEXT, TUF_TIMESTAMP_LABEL)?;
     let ts = signed_ts.body;
+    ts.validate()?;
     if now_unix_secs > ts.expires_at {
       return Err(IntegrityError::TimestampExpired { version: ts.version, expires_at: ts.expires_at, now: now_unix_secs });
     }
     if ts.version < self.timestamp_version {
       return Err(IntegrityError::TimestampRollback { current_version: self.timestamp_version, incoming_version: ts.version });
+    }
+    let timestamp_blake3 = blake3_hash(timestamp_bytes);
+    if ts.version == self.timestamp_version {
+      let expected = self.timestamp_blake3.ok_or_else(|| ser_err("TUF metadata state missing pinned timestamp_blake3"))?;
+      if !constant_time_eq_32(timestamp_blake3.as_bytes(), expected.as_bytes()) {
+        return Err(IntegrityError::DigestMismatch { label: TUF_TIMESTAMP_LABEL.to_owned(), expected, actual: timestamp_blake3 });
+      }
     }
     if ts.snapshot_version < self.snapshot_version {
       return Err(IntegrityError::SnapshotRollback { current_version: self.snapshot_version, incoming_version: ts.snapshot_version });
@@ -317,11 +371,18 @@ impl TufMetadataState {
     if !constant_time_eq_32(actual_digest.as_bytes(), ts.snapshot_blake3.as_bytes()) {
       return Err(IntegrityError::SnapshotDigestMismatch { expected: ts.snapshot_blake3, actual: actual_digest });
     }
+    if ts.snapshot_version == self.snapshot_version {
+      let expected = self.snapshot_blake3.ok_or_else(|| ser_err("TUF metadata state missing pinned snapshot_blake3"))?;
+      if !constant_time_eq_32(actual_digest.as_bytes(), expected.as_bytes()) {
+        return Err(IntegrityError::SnapshotDigestMismatch { expected, actual: actual_digest });
+      }
+    }
 
     let signed_snap = SnapshotMeta::from_postcard(snapshot_bytes)?;
     let snapshot_key_id =
       signed_snap.verify_with_trust_store_for_role_at(TUF_SNAPSHOT_VERSION, store, KeyRoles::SNAPSHOT, now_unix_secs, SnapshotMeta::signing_payload, TUF_SNAPSHOT_CONTEXT, TUF_SNAPSHOT_LABEL)?;
     let snap = signed_snap.body;
+    validate_positive_version(snap.version, TUF_SNAPSHOT_LABEL)?;
     if snap.version != ts.snapshot_version {
       return Err(IntegrityError::SnapshotVersionMismatch { expected: ts.snapshot_version, actual: snap.version });
     }
@@ -334,9 +395,11 @@ impl TufMetadataState {
 
     let mut entries = FxHashMap::with_capacity_and_hasher(snap.entries.len(), Default::default());
     for entry in snap.entries {
+      validate_positive_version(entry.version, "TUF snapshot entry")?;
       entries.insert(entry.target_role.clone(), entry);
     }
     for (role, &prev_version) in &self.target_role_versions {
+      validate_positive_version(prev_version, "TUF target role")?;
       match entries.get(role.as_str()) {
         Some(entry) if entry.version >= prev_version => {}
         Some(entry) => {
@@ -348,7 +411,7 @@ impl TufMetadataState {
       }
     }
 
-    Ok(VerifiedSnapshot { timestamp_key_id, snapshot_key_id, timestamp: ts, snapshot_version: snap.version, snapshot_expires_at: snap.expires_at, entries })
+    Ok(VerifiedSnapshot { timestamp_key_id, snapshot_key_id, timestamp_blake3, timestamp: ts, snapshot_version: snap.version, snapshot_expires_at: snap.expires_at, entries })
   }
 
   /// Verifies a signed Timestamp and Snapshot pair using the system clock without mutating `self`.
@@ -362,6 +425,8 @@ impl TufMetadataState {
     let verified = self.verify_at(store, timestamp_bytes, snapshot_bytes, now_unix_secs)?;
     self.timestamp_version = verified.timestamp.version;
     self.snapshot_version = verified.snapshot_version;
+    self.timestamp_blake3 = Some(verified.timestamp_blake3);
+    self.snapshot_blake3 = Some(verified.timestamp.snapshot_blake3);
     for (role, entry) in &verified.entries {
       self.target_role_versions.insert(role.clone(), entry.version);
     }
@@ -375,9 +440,11 @@ impl TufMetadataState {
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+    self.validate_invariants()?;
     check_limit(self.target_role_versions.len(), SnapshotMeta::MAX_ENTRIES, "TUF snapshot entries")?;
-    for role in self.target_role_versions.keys() {
+    for (role, &version) in &self.target_role_versions {
       validate_target_role(role)?;
+      validate_positive_version(version, "TUF target role")?;
     }
     encode_postcard_bounded(self, DEFAULT_MAX_POSTCARD_BYTES).map_err(|err| map_encode_bounded_err(self, err, "TUF metadata state bytes"))
   }
@@ -393,15 +460,17 @@ impl TufMetadataState {
 }
 
 #[derive(Clone, Copy)]
-struct TimestampMetaSeed;
+struct TimestampMetaSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
-  TimestampMetaSeed => TimestampMeta,
+  TimestampMetaSeed<'_> => TimestampMeta,
   expecting: "TUF timestamp metadata",
   de: |s, d| d.deserialize_struct("TimestampMeta", &["version", "expires_at", "snapshot_version", "snapshot_length", "snapshot_blake3"], s),
   visit_seq: |s, seq| {
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    slot_check(Some(s.0), validate_positive_version(version, TUF_TIMESTAMP_LABEL))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let snapshot_version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    slot_check(Some(s.0), validate_positive_version(snapshot_version, "TUF timestamp snapshot"))?;
     let snapshot_length: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     let snapshot_blake3: Blake3Hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &s))?;
     Ok(TimestampMeta { version, expires_at, snapshot_version, snapshot_length, snapshot_blake3 })
@@ -420,6 +489,7 @@ impl_seq_seed!(
       .ok_or_else(|| de::Error::invalid_length(0, &s))?;
     slot_check(Some(s.0), validate_target_role(&target_role))?;
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    slot_check(Some(s.0), validate_positive_version(version, "TUF snapshot entry"))?;
     let length: Option<u64> = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let blake3: Option<Blake3Hash> = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
     Ok(SnapshotEntry { target_role, version, length, blake3 })
@@ -462,6 +532,7 @@ impl_seq_seed!(
   de: |s, d| d.deserialize_struct("SnapshotMeta", &["version", "expires_at", "entries"], s),
   visit_seq: |s, seq| {
     let version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    slot_check(Some(s.0), validate_positive_version(version, TUF_SNAPSHOT_LABEL))?;
     let expires_at: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let entries = seq.next_element_seed(SortedSnapshotEntriesSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     Ok(SnapshotMeta { version, expires_at, entries })
@@ -495,6 +566,7 @@ impl<'de> de::Visitor<'de> for TargetRoleMapSeed<'_> {
         return slot_check(Some(self.0), Err(ser_err(format!("{kind} TUF metadata state target role {role:?}"))));
       }
       let version: u64 = map.next_value()?;
+      slot_check(Some(self.0), validate_positive_version(version, "TUF target role"))?;
       prev = Some(role.clone());
       out.insert(role, version);
     }
@@ -511,11 +583,15 @@ struct TufMetadataStateSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   TufMetadataStateSeed<'_> => TufMetadataState,
   expecting: "TUF metadata state",
-  de: |s, d| d.deserialize_struct("TufMetadataState", &["timestamp_version", "snapshot_version", "target_role_versions"], s),
+  de: |s, d| d.deserialize_struct("TufMetadataState", &["timestamp_version", "snapshot_version", "timestamp_blake3", "snapshot_blake3", "target_role_versions"], s),
   visit_seq: |s, seq| {
     let timestamp_version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &s))?;
     let snapshot_version: u64 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
-    let target_role_versions = seq.next_element_seed(TargetRoleMapSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
-    Ok(TufMetadataState { timestamp_version, snapshot_version, target_role_versions })
+    let timestamp_blake3: Option<Blake3Hash> = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let snapshot_blake3: Option<Blake3Hash> = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let target_role_versions = seq.next_element_seed(TargetRoleMapSeed(s.0))?.ok_or_else(|| de::Error::invalid_length(4, &s))?;
+    let state = TufMetadataState { timestamp_version, snapshot_version, timestamp_blake3, snapshot_blake3, target_role_versions };
+    slot_check(Some(s.0), state.validate_invariants())?;
+    Ok(state)
   }
 );
