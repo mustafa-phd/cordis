@@ -857,3 +857,27 @@ async fn wasi_sql_database_name_hardening_manifest_validation_and_param_byte_lim
   let err = wide_result_small_params.execute(&conn2, "INSERT", &[SqlValue::Text(payload_96_over), SqlValue::S64(2)]).await.expect_err("96-byte param must exceed max_param_bytes=64");
   assert!(matches!(err, SqlError::LimitExceeded(ref m) if m.contains("sql parameters")), "unexpected param limit error: {err:?}");
 }
+
+#[tokio::test]
+async fn wasi_sql_host_heap_budget_enforced_for_query_results_and_released_after_call() {
+  let backend = InMemorySqlBackend::new();
+  // Set max_result_bytes generously (64KiB) so the tight host_heap_budget (1024B) is what enforces the limit.
+  let store = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_result_bytes(64 * 1024));
+  let limits = WasmResourceLimits { max_wasi_http_host_bytes: 1024, ..Default::default() };
+  let loader = permissive_loader(limits).with_sql_store(store).with_allowed_sql_databases(["app"]);
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "sql-heap-budget", build_wasi_sql_component()).await.expect("mount sql component");
+
+  // SELECT_OVERSIZED_BYTES returns a 4096-byte blob row, which must be rejected by the 1024-byte host heap budget.
+  let err = handle.call_service("sql", "query", b"SELECT_OVERSIZED_BYTES".to_vec()).await.expect_err("4096B row set must exceed 1024B host heap budget").to_string();
+  assert!(err.contains("host heap budget") || err.contains("limit"), "unexpected sql host heap error: {err}");
+
+  // Normal execute + query within budget must succeed, and lowering reservation must be released across subsequent calls.
+  let ok = handle.call_service("sql", "exec_query", Vec::new()).await.expect("exec_query within budget must succeed");
+  assert_eq!(ok, b"ok");
+  for _ in 0..8 {
+    let q = handle.call_service("sql", "query", b"SELECT_TOO_MANY_ROWS".to_vec()).await.expect("repeated query must not see leaked reservation");
+    assert_eq!(q, b"ok");
+  }
+  let _ = fiber.dispose().await;
+}

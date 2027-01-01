@@ -1,5 +1,5 @@
 use super::super::{decode_validated, encode_validated, map_decode_err, map_encode_err};
-use super::http::{HttpHeaderValues, HttpHeaders};
+use super::http::{HttpHeaderValues, HttpHeaders, http_header_mutators, http_header_readers};
 use crate::wire::codec::GuestError;
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 pub use cordis_integrity::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
@@ -14,13 +14,18 @@ wire_dto! {
   copy UnregisterRouteResponse { removed: bool };
 }
 pub type UnregisterRouteRequest = RegisterRouteResponse;
+macro_rules! validated_postcard_codec {
+  (bounded) => {
+    pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
+      encode_validated(self, self.validate_headers())
+    }
+    pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
+      decode_validated(bytes, Self::validate_headers)
+    }
+  };
+}
 impl HttpStreamingRequestEnvelope {
-  pub fn header(&self, name: &str) -> Option<&str> {
-    self.headers.get(name)
-  }
-  pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
-    self.headers.values(name)
-  }
+  http_header_readers!();
   pub fn query_param(&self, name: &str) -> Option<&str> {
     self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
   }
@@ -30,18 +35,9 @@ impl HttpStreamingRequestEnvelope {
   pub fn param(&self, name: &str) -> Option<&str> {
     self.params.get(name).map(String::as_str)
   }
-  #[inline]
-  pub fn validate_headers(&self) -> Result<(), &'static str> {
-    self.headers.validate()
-  }
+  validated_postcard_codec!(bounded);
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
     self.to_postcard_bounded().map_err(map_encode_err)
-  }
-  pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-    encode_validated(self, self.validate_headers())
-  }
-  pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-    decode_validated(bytes, Self::validate_headers)
   }
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
     Self::from_postcard_bounded(bytes).map_err(map_decode_err)
@@ -61,18 +57,7 @@ impl HttpStreamRouteResponse {
     self.status = status;
     self
   }
-  pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-    self.headers.append(name, value);
-    self
-  }
-  pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-    self.headers.set(name, value);
-    self
-  }
-  pub fn remove_header(mut self, name: &str) -> Self {
-    self.headers.remove(name);
-    self
-  }
+  http_header_mutators!();
   #[inline]
   pub fn validate_headers(&self) -> Result<(), &'static str> {
     if !super::http::is_valid_http_field_value(&self.status_text) {
@@ -80,12 +65,7 @@ impl HttpStreamRouteResponse {
     }
     self.headers.validate()
   }
-  pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-    encode_validated(self, self.validate_headers())
-  }
-  pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-    decode_validated(bytes, Self::validate_headers)
-  }
+  validated_postcard_codec!(bounded);
   pub fn initial_chunk(mut self, chunk: impl Into<Vec<u8>>) -> Self {
     self.initial_chunk = chunk.into();
     self

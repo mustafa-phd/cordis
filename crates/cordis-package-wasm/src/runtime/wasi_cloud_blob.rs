@@ -658,19 +658,34 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       let Some(blob_store) = store.data().blob_store.clone() else {
         ready_ret!(Ok((Err(NO_STORE_ERR.to_owned()),)));
       };
+      let initial_cap = usize::try_from(size).unwrap_or(0).min(max);
+      let Some(mut payload_reservation) = store.data().host_heap_budget.try_reserve(initial_cap) else {
+        ready_ret!(Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),)));
+      };
       Box::new(async move {
         let res = blob_store
           .run_blocking(move |_| {
-            let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(max));
+            let mut out = Vec::with_capacity(initial_cap);
             let mut cap = ByteCapTracker::new(Some(max));
             while let Some(chunk) = reader.read_chunk(BLOB_STREAM_CHUNK_BYTES)? {
               cap.try_advance(chunk.len()).map_err(|m| format!("blob incoming-value exceeds maximum allowed ({m} bytes)"))?;
+              let next_len = out.len().saturating_add(chunk.len());
+              if next_len > payload_reservation.bytes() && !payload_reservation.try_resize(next_len) {
+                return Err(HOST_HEAP_BUDGET_ERR.to_owned());
+              }
               out.extend_from_slice(&chunk);
             }
-            Ok(out)
+            payload_reservation.try_resize(out.len());
+            Ok((out, payload_reservation))
           })
           .await;
-        Ok((res,))
+        match res {
+          Ok((out, reservation)) => {
+            store.data_mut().retain_lowering_reservation(reservation);
+            Ok((Ok(out),))
+          }
+          Err(err) => Ok((Err(err),)),
+        }
       })
     })?;
     inst.func_wrap("[static]incoming-value.incoming-value-consume-async", |mut store, (this,): (Resource<WasiBlobIncomingValue>,)| {

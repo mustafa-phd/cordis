@@ -214,7 +214,7 @@ impl WasmPluginLoader {
   }
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
     let PreparedWasmModule { bytes, meta } = prepared;
-    let digest = meta.digest;
+    let digest = composition_cache_key(meta.digest, &self.dependencies);
     if let Some(c) = self.lookup_cached_component(&digest) {
       drop(bytes);
       return Ok(meta.into_compiled(c));
@@ -259,8 +259,8 @@ impl WasmPluginLoader {
         CompileRole::Leader(tx) => tx,
       };
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
-      let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
-      let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes))
+      let (engine, linker, deps) = (self.engine.clone(), Arc::clone(&self.linker), Arc::clone(&self.dependencies));
+      let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes, &deps))
         .await
         .map_err(|e| WasmHostError::from(e).with_context(ctx()))
         .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));

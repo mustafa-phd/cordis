@@ -184,7 +184,7 @@ impl HostHeapReservation {
   pub(in crate::runtime) fn budget(&self) -> &HostHeapBudget {
     &self.budget
   }
-  #[cfg(feature = "wasi-http")]
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   #[inline]
   pub(in crate::runtime) fn bytes(&self) -> usize {
     self.bytes

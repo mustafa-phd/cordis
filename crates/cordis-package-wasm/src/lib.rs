@@ -58,10 +58,10 @@ pub mod loader {
   #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
   pub use crate::runtime::WasmHttpPolicy;
   pub use crate::runtime::{
-    CompileOptions, CompiledWasmPlugin, ComponentOptions, DetectedWasmWorld, InferredCapability, WasiCommandInput, WasiCommandOutput, WasmComponentInspection, WasmComponentInterface,
-    WasmComponentWorld, WasmLinkCheckResult, WasmManifestCapabilityDiff, WasmOtelHistogramDataPoint, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricDataPoint, WasmOtelMetricRecord,
-    WasmOtelMetricValue, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, WasmSpanEvent, WasmSpanKind,
-    WasmSpanRecord, WasmSpanStatus, WasmTraceContext, current_trace_context, detect_component_world_from_exports, diff_manifest_capabilities, infer_capability_for_wit_interface,
+    CompileOptions, CompiledWasmPlugin, ComponentOptions, DetectedWasmWorld, InferredCapability, WasiCommandInput, WasiCommandOutput, WasmComponentDependency, WasmComponentInspection,
+    WasmComponentInterface, WasmComponentWorld, WasmLinkCheckResult, WasmManifestCapabilityDiff, WasmOtelHistogramDataPoint, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricDataPoint,
+    WasmOtelMetricRecord, WasmOtelMetricValue, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, WasmSpanEvent,
+    WasmSpanKind, WasmSpanRecord, WasmSpanStatus, WasmTraceContext, current_trace_context, detect_component_world_from_exports, diff_manifest_capabilities, infer_capability_for_wit_interface,
     inspect_wasm_component, validate_fs_root, validate_wasm_component_header, with_trace_context,
   };
   #[cfg(feature = "wasi-http")]

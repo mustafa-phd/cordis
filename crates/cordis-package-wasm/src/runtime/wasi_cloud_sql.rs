@@ -137,14 +137,14 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
   Ok(Ok((sql_str, params, param_bytes, reservation)))
 }
 
-fn check_row_set(state: &WasmStoreState, rs: SqlRowSet, bytes: usize) -> Result<SqlRowSet, SqlError> {
+fn check_row_set(state: &WasmStoreState, rs: SqlRowSet, bytes: usize) -> Result<(SqlRowSet, HostHeapReservation), SqlError> {
   if let Err(err) = check_payload_len(state, "sql result", bytes) {
     return Err(SqlError::LimitExceeded(err));
   }
-  let Some(_res) = state.host_heap_budget.try_reserve(bytes) else {
+  let Some(res) = state.host_heap_budget.try_reserve(bytes) else {
     return Err(SqlError::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned()));
   };
-  Ok(rs)
+  Ok((rs, res))
 }
 
 fn resolve_connection(state: &WasmStoreState, this: &Resource<WasiSqlConnection>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>> {
@@ -171,31 +171,59 @@ fn resolve_transaction(state: &WasmStoreState, this: &Resource<WasiSqlTransactio
 
 type SqlResourceResolver<R> = fn(&WasmStoreState, &Resource<R>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>>;
 
-fn run_sql_query<'a, R: 'static>(
-  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
-) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlRowSet, SqlError>,)>> + Send + 'a> {
+fn run_sql_op<'a, R: 'static, Raw: Send + 'static, Out: Send + 'static, Fut>(
+  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, (this, sql, params): (Resource<R>, WasmStr, WasmList<BorrowedWitSqlValue>), resolve: SqlResourceResolver<R>,
+  op: impl FnOnce(SqlStore, String, String, Vec<SqlValue>, usize) -> Fut + Send + 'static, map_ok: impl FnOnce(&mut WasmStoreState, Raw) -> Result<Out, SqlError> + Send + 'static,
+) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<Out, SqlError>,)>> + Send + 'a>
+where
+  Fut: std::future::Future<Output = Result<Raw, SqlError>> + Send + 'static,
+{
   charge_async!(store, metric, SqlError::Other);
-  let (sql_str, params, param_bytes, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
+  let (sql_str, params, param_bytes, req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
   let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
   Box::new(async move {
-    let res = if is_tx { sql_store.tx_query_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.query_prevalidated(&id, &sql_str, &params, param_bytes).await };
-    match res {
-      Ok((rs, bytes)) => Ok((check_row_set(store.data(), rs, bytes),)),
-      Err(err) => Ok((Err(err),)),
-    }
+    let res = op(sql_store, id, sql_str, params, param_bytes).await;
+    drop(req_res);
+    let out = match res {
+      Ok(raw) => map_ok(store.data_mut(), raw),
+      Err(err) => Err(err),
+    };
+    Ok((out,))
   })
 }
 
+fn run_sql_query<'a, R: 'static>(
+  store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
+) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlRowSet, SqlError>,)>> + Send + 'a> {
+  run_sql_op(
+    store,
+    metric,
+    (this, sql, params),
+    resolve,
+    move |sql_store, id, sql_str, params, param_bytes| async move {
+      if is_tx { sql_store.tx_query_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.query_prevalidated(&id, &sql_str, &params, param_bytes).await }
+    },
+    |state, (rs, bytes)| {
+      let (rs, row_res) = check_row_set(state, rs, bytes)?;
+      state.retain_lowering_reservation(row_res);
+      Ok(rs)
+    },
+  )
+}
+
 fn run_sql_execute<'a, R: 'static>(
-  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
+  store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
 ) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlExecuteResult, SqlError>,)>> + Send + 'a> {
-  charge_async!(store, metric, SqlError::Other);
-  let (sql_str, params, param_bytes, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
-  let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
-  Box::new(async move {
-    let res = if is_tx { sql_store.tx_execute_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.execute_prevalidated(&id, &sql_str, &params, param_bytes).await };
-    Ok((res,))
-  })
+  run_sql_op(
+    store,
+    metric,
+    (this, sql, params),
+    resolve,
+    move |sql_store, id, sql_str, params, param_bytes| async move {
+      if is_tx { sql_store.tx_execute_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.execute_prevalidated(&id, &sql_str, &params, param_bytes).await }
+    },
+    |_state, res| Ok(res),
+  )
 }
 
 fn finish_transaction<'a>(

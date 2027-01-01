@@ -59,6 +59,7 @@ macro_rules! charge_async {
   };
 }
 mod capability;
+mod composition;
 mod engine;
 mod handle;
 #[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
@@ -102,6 +103,7 @@ pub enum WasmComponentWorld {
   WasiCliCommand,
 }
 pub use capability::{CapabilitySource, MessagingTopicMatcher, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
+pub use composition::WasmComponentDependency;
 #[cfg(feature = "bridges")]
 pub(crate) use engine::validate_fs_root_str;
 pub use engine::{validate_fs_root, validate_wasm_component_header};

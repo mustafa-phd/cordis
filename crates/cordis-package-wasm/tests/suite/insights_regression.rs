@@ -1512,3 +1512,170 @@ async fn ssr_slot_failover_across_providers_and_head_hook_error_propagation() {
     f.dispose().await.unwrap();
   }
 }
+
+#[test]
+fn messaging_topic_matcher_prunes_redundant_wildcards_and_deduplicates_exact_topics() {
+  use cordis_package_wasm::MessagingTopicMatcher;
+
+  let mut a_patterns = vec!["a.>".to_owned(), "exact.shared".to_owned()];
+  let mut b_patterns = vec!["a.>".to_owned(), "exact.shared".to_owned()];
+  for i in 0..100 {
+    a_patterns.push(format!("a.sub{i}.*"));
+    a_patterns.push(format!("a.sub{i}.leaf"));
+    b_patterns.push(format!("a.sub{i}.*"));
+    b_patterns.push(format!("a.sub{i}.leaf"));
+  }
+  let a = MessagingTopicMatcher::compile(a_patterns.iter().map(String::as_str)).expect("build matcher a");
+  let b = MessagingTopicMatcher::compile(b_patterns.iter().map(String::as_str)).expect("build matcher b");
+
+  let clamped = a.try_clamp_to(&b).expect("overlapping wildcard allowlists must prune redundant descendants instead of exceeding 256-pattern cap");
+  assert_eq!(clamped.len(), 2, "expected only `a.>` and `exact.shared`, got len={}", clamped.len());
+  assert!(clamped.is_allowed("a.sub50.leaf"));
+  assert!(clamped.is_allowed("a.deep.nested.topic"));
+  assert!(clamped.is_allowed("exact.shared"));
+  assert!(!clamped.is_allowed("b.other"));
+
+  let wide = MessagingTopicMatcher::compile(["a.>"]).unwrap();
+  let narrow = MessagingTopicMatcher::compile(["a.x.>", "a.x.y.*", "a.x.y.z", "a.exact"]).unwrap();
+  let asym = wide.try_clamp_to(&narrow).expect("asymmetric clamp");
+  assert_eq!(asym.len(), 2, "expected `a.x.>` and `a.exact`, got len={}", asym.len());
+  assert!(asym.is_allowed("a.x.anything.here"));
+  assert!(asym.is_allowed("a.exact"));
+  assert!(!asym.is_allowed("a.other.topic"));
+}
+
+#[tokio::test]
+async fn component_dependency_composition_direct_transitive_and_error_cases() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::WasmComponentDependency;
+
+  let leaf_wat = r#"(component
+    (core module $m
+      (func (export "base-val") (result i32) (i32.const 20))
+    )
+    (core instance $i (instantiate $m))
+    (func $base_val (result u32) (canon lift (core func $i "base-val")))
+    (instance $exp (export "base-val" (func $base_val)))
+    (export "cordis:test/base@0.1.0" (instance $exp))
+  )"#;
+  let leaf_wasm = wat::parse_str(leaf_wat).expect("parse leaf component");
+
+  let mid_wat = r#"(component
+    (import "cordis:test/base@0.1.0" (instance $base
+      (export "base-val" (func (result u32)))
+    ))
+    (alias export $base "base-val" (func $base_val_f))
+    (core func $c_base_val (canon lower (func $base_val_f)))
+    (core module $m
+      (import "b" "base-val" (func $base_val (result i32)))
+      (func (export "add-base") (param $x i32) (result i32)
+        (i32.add (call $base_val) (local.get $x)))
+    )
+    (core instance $i (instantiate $m (with "b" (instance (export "base-val" (func $c_base_val))))))
+    (func $add_base (param "x" u32) (result u32) (canon lift (core func $i "add-base")))
+    (instance $exp (export "add-base" (func $add_base)))
+    (export "cordis:test/math@0.1.0" (instance $exp))
+  )"#;
+  let mid_wasm = wat::parse_str(mid_wat).expect("parse mid component");
+
+  let mem = mem_mod_wat(2, 4096, "");
+  let root_wat = format!(
+    r#"(component
+      (import "cordis:test/math@0.1.0" (instance $math
+        (export "add-base" (func (param "x" u32) (result u32)))
+      ))
+      (alias export $math "add-base" (func $add_base_f))
+      (core func $c_add_base (canon lower (func $add_base_f)))
+      {mem}
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "math" "add-base" (func $add_base (param i32) (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $sum i32)
+          (local.set $sum (call $add_base (i32.const 22)))
+          (i32.store (i32.const 2048) (local.get $sum))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "math" (instance (export "add-base" (func $c_add_base))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse root component");
+
+  // 1. Transitive composition (root -> mid -> leaf) executes end-to-end and returns 20 + 22 = 42.
+  let loader =
+    permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("leaf", leaf_wasm.clone())).with_dependency(WasmComponentDependency::new("mid", mid_wasm.clone()));
+  let compiled = compile_bytes(&loader, "composed-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile composed root");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let out = handle.call_service("math", "compute", Vec::new()).await.expect("composed call must succeed");
+  assert_eq!(out, 42u32.to_le_bytes().to_vec());
+  let _ = fiber.dispose().await;
+
+  // 2. Duplicate provider for the same interface is rejected clearly.
+  let dup_loader = permissive_loader(WasmResourceLimits::default()).with_dependencies([WasmComponentDependency::new("leaf-1", leaf_wasm.clone()), WasmComponentDependency::new("leaf-2", leaf_wasm)]);
+  let dup_err = match dup_loader.compile(cordis_package_wasm::WasmSource::bytes("root", root_wasm.clone()), CompileOptions::default()).await {
+    Err(err) => err.to_string(),
+    Ok(_) => panic!("duplicate provider must fail"),
+  };
+  assert!(dup_err.contains("duplicate"), "unexpected duplicate provider error: {dup_err}");
+
+  // 3. Cyclic dependency graph (cyc_a <-> cyc_b) is detected and rejected.
+  let cyc_a = wat::parse_str(
+    r#"(component
+      (import "cordis:test/b@0.1.0" (instance $b (export "f" (func (result u32)))))
+      (core module $m (func (export "f") (result i32) (i32.const 1)))
+      (core instance $i (instantiate $m))
+      (func $f (result u32) (canon lift (core func $i "f")))
+      (instance $e (export "f" (func $f)))
+      (export "cordis:test/a@0.1.0" (instance $e))
+    )"#,
+  )
+  .expect("parse cyc_a");
+  let cyc_b = wat::parse_str(
+    r#"(component
+      (import "cordis:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
+      (core module $m (func (export "f") (result i32) (i32.const 2)))
+      (core instance $i (instantiate $m))
+      (func $f (result u32) (canon lift (core func $i "f")))
+      (instance $e (export "f" (func $f)))
+      (export "cordis:test/b@0.1.0" (instance $e))
+    )"#,
+  )
+  .expect("parse cyc_b");
+  let cyc_root = wat::parse_str(format!(
+    r#"(component
+      (import "cordis:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
+      {mem}
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $guest (with "m" (instance $mem_inst))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  ))
+  .expect("parse cyc_root");
+  let cyc_loader = permissive_loader(WasmResourceLimits::default()).with_dependencies([WasmComponentDependency::new("cyc-a", cyc_a), WasmComponentDependency::new("cyc-b", cyc_b)]);
+  let cyc_err = match cyc_loader.compile(cordis_package_wasm::WasmSource::bytes("cyc-root", cyc_root), CompileOptions::default()).await {
+    Err(err) => err.to_string(),
+    Ok(_) => panic!("cyclic dependencies must fail"),
+  };
+  assert!(cyc_err.contains("cyclic"), "unexpected cycle error: {cyc_err}");
+}

@@ -3761,3 +3761,75 @@ fn fs_blob_writer_finish_keeps_quota_consistent_when_sync_dir_fails() {
   w_fit.write_chunk(b"1234").expect("write 4 bytes");
   w_fit.finish().expect("finish obj2 fit");
 }
+
+#[tokio::test]
+async fn wasi_blobstore_consume_sync_enforces_host_heap_budget() {
+  let store = BlobStore::new();
+  store.create_container("alpha").expect("create alpha");
+  let mut w_big = store.begin_write("alpha", "big.bin").expect("begin big");
+  w_big.write_chunk(&vec![0xAA; 4096]).expect("write big");
+  w_big.finish().expect("finish big");
+  let mut w_small = store.begin_write("alpha", "small.bin").expect("begin small");
+  w_small.write_chunk(b"tiny-payload").expect("write small");
+  w_small.finish().expect("finish small");
+
+  let limits = WasmResourceLimits { max_wasi_http_host_bytes: 2048, ..Default::default() };
+  let loader = permissive_loader(limits).with_blob_store(store).with_allowed_blob_containers(["alpha"]);
+  let (_ctx, fiber, handle) = load_blob_handle(&loader, "blob-sync-budget", build_wasi_blobstore_component()).await.expect("load blob component");
+
+  let big_res = handle.call_service("s", "get_sync", enc_range("alpha", "big.bin", 0, u64::MAX)).await.expect("call get_sync big");
+  assert_ne!(big_res[0], 0, "4096-byte sync read must fail when max_wasi_http_host_bytes=2048");
+  let err_msg = String::from_utf8_lossy(&big_res[1..]);
+  assert!(err_msg.contains("host heap budget"), "expected host heap budget error, got: {err_msg}");
+
+  let small_res = handle.call_service("s", "get_sync", enc_range("alpha", "small.bin", 0, u64::MAX)).await.expect("call get_sync small");
+  assert_eq!(small_res[0], 0, "small sync read within budget must succeed: {}", String::from_utf8_lossy(&small_res[1..]));
+  assert_eq!(u64::from_le_bytes(small_res[1..9].try_into().unwrap()), 12);
+  assert_eq!(&small_res[9..], b"tiny-payload");
+  let _ = fiber.dispose().await;
+}
+
+#[test]
+fn fs_blob_move_object_concurrent_write_never_exceeds_max_container_bytes() {
+  use cordis_package_wasm::BlobObjectId;
+  use std::sync::Barrier;
+
+  let dir = TempDir::new("cordis-blob-move-quota-race");
+  let quotas = BlobQuotaConfig::default().with_max_container_bytes(100).with_max_total_bytes(500).with_max_object_bytes(100);
+  let backend = Arc::new(FsBlobBackend::open_with_quotas(dir.path(), quotas).expect("open fs backend"));
+  backend.create_container("src").expect("create src");
+  backend.create_container("dest").expect("create dest");
+
+  for i in 0..20usize {
+    backend.clear("src").expect("clear src");
+    backend.clear("dest").expect("clear dest");
+    let mut w = backend.begin_write("src", "obj").expect("begin src obj");
+    w.write_chunk(&[b'M'; 80]).expect("write 80B src obj");
+    w.finish().expect("finish src obj");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&backend);
+    let bar1 = Arc::clone(&barrier);
+    let move_thread = std::thread::spawn(move || {
+      bar1.wait();
+      b1.move_object(&BlobObjectId { container: "src".into(), object: "obj".into() }, &BlobObjectId { container: "dest".into(), object: format!("moved-{i}") })
+    });
+
+    let b2 = Arc::clone(&backend);
+    let bar2 = Arc::clone(&barrier);
+    let write_thread = std::thread::spawn(move || {
+      let mut writer = b2.begin_write("dest", &format!("other-{i}")).expect("begin dest write");
+      bar2.wait();
+      writer.write_chunk(&[b'W'; 60])?;
+      writer.finish()
+    });
+
+    let move_res = move_thread.join().expect("move thread join");
+    let write_res = write_thread.join().expect("write thread join");
+    assert!(!(move_res.is_ok() && write_res.is_ok()), "iteration {i}: both 80B move and 60B write succeeded, exceeding max_container_bytes=100");
+
+    let dest_objs = backend.list_objects("dest").expect("list dest");
+    let dest_bytes: u64 = dest_objs.iter().map(|o| backend.object_info("dest", o).expect("stat dest obj").size).sum();
+    assert!(dest_bytes <= 100, "iteration {i}: dest container exceeded max_container_bytes=100 with {dest_bytes} bytes");
+  }
+}

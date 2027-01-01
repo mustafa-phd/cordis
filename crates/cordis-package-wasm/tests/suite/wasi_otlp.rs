@@ -266,3 +266,187 @@ async fn otlp_exporter_drops_records_when_bounded_queue_is_saturated_or_closed()
   }
   assert_eq!(exporter.dropped_records(), 5);
 }
+
+fn dummy_span(name: &str) -> WasmSpanRecord {
+  WasmSpanRecord {
+    name: name.into(),
+    trace_id: "00000000000000000000000000000001".into(),
+    span_id: "0000000000000001".into(),
+    parent_span_id: None,
+    kind: WasmSpanKind::Internal,
+    status: WasmSpanStatus::Ok,
+    start_time_unix_nanos: Some(10),
+    end_time_unix_nanos: Some(20),
+    duration_us: 10,
+    is_error: false,
+    attributes: vec![],
+    events: vec![],
+  }
+}
+
+#[tokio::test]
+async fn otlp_exporter_blocks_redirects_tracks_http_errors_and_supports_private_ip_opt_in() {
+  // 1. Private IP opt-in config & env parsing.
+  let env_cfg = OtlpExporterConfig::from_env_lookup(|k| match k {
+    "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://collector.internal:4318".into()),
+    "OTEL_EXPORTER_OTLP_ALLOW_PRIVATE_IPS" => Some("true".into()),
+    _ => None,
+  })
+  .expect("from_env_lookup");
+  assert!(env_cfg.allow_private_ips);
+  assert!(!env_cfg.allow_loopback);
+  assert!(OtlpExporterConfig::new("http://10.0.0.5:4318").with_allow_private_ips(true).allow_private_ips);
+
+  // 2. Redirects are blocked and counted as dropped records; target is never hit.
+  let (target_url, target_captured, target_server) = spawn_mock_otlp_collector().await;
+  let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect server");
+  let redir_port = redir_listener.local_addr().unwrap().port();
+  let loc = format!("{target_url}/v1/traces");
+  let redir_server = tokio::spawn(async move {
+    while let Ok((mut stream, _)) = redir_listener.accept().await {
+      let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      let _ = stream.write_all(resp.as_bytes()).await;
+    }
+  });
+  let redir_exporter =
+    OtlpExporterHandle::start(OtlpExporterConfig::new(format!("http://127.0.0.1:{redir_port}")).with_batch_size(1).with_export_timeout(Duration::from_secs(2))).expect("start redirect exporter");
+  redir_exporter.record_span(&dummy_span("redir-span"));
+  redir_exporter.flush().await;
+  assert_eq!(redir_exporter.dropped_records(), 1, "redirected OTLP POST must be rejected and counted as dropped");
+  assert!(target_captured.lock().unwrap().is_empty(), "redirect target must not receive OTLP payload");
+  redir_exporter.shutdown().await;
+  redir_server.abort();
+  target_server.abort();
+
+  // 3. Non-2xx HTTP responses increment dropped_records by batch size.
+  let err_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 500 server");
+  let err_port = err_listener.local_addr().unwrap().port();
+  let err_server = tokio::spawn(async move {
+    while let Ok((mut stream, _)) = err_listener.accept().await {
+      let mut buf = [0u8; 2048];
+      let _ = stream.read(&mut buf).await;
+      let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    }
+  });
+  let err_exporter =
+    OtlpExporterHandle::start(OtlpExporterConfig::new(format!("http://127.0.0.1:{err_port}")).with_batch_size(2).with_export_timeout(Duration::from_secs(2))).expect("start 500 exporter");
+  err_exporter.record_span(&dummy_span("s1"));
+  err_exporter.record_span(&dummy_span("s2"));
+  err_exporter.flush().await;
+  assert_eq!(err_exporter.dropped_records(), 2, "500 response must count both records in batch as dropped");
+  err_exporter.shutdown().await;
+  err_server.abort();
+}
+
+#[tokio::test]
+async fn otlp_exporter_nonblocking_concurrent_flush_and_direct_protobuf_json() {
+  use tokio::sync::Notify;
+
+  // 1. Stalled traces endpoint does NOT block metrics export or hang shutdown.
+  let stalled_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled traces");
+  let stalled_port = stalled_listener.local_addr().unwrap().port();
+  let release_stall = Arc::new(Notify::new());
+  let release_clone = Arc::clone(&release_stall);
+  let stalled_server = tokio::spawn(async move {
+    while let Ok((_stream, _)) = stalled_listener.accept().await {
+      let notify = Arc::clone(&release_clone);
+      tokio::spawn(async move {
+        notify.notified().await;
+        drop(_stream);
+      });
+    }
+  });
+
+  let metrics_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind metrics collector");
+  let metrics_port = metrics_listener.local_addr().unwrap().port();
+  let metrics_received = Arc::new(Notify::new());
+  let metrics_received_clone = Arc::clone(&metrics_received);
+  let captured_metrics: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+  let captured_metrics_clone = Arc::clone(&captured_metrics);
+  let metrics_server = tokio::spawn(async move {
+    while let Ok((mut stream, _)) = metrics_listener.accept().await {
+      let notify = Arc::clone(&metrics_received_clone);
+      let cap = Arc::clone(&captured_metrics_clone);
+      tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+          let Ok(n) = stream.read(&mut chunk).await else { return };
+          if n == 0 {
+            break;
+          }
+          buf.extend_from_slice(&chunk[..n]);
+          if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+          {
+            header_end = Some(pos + 4);
+            for line in String::from_utf8_lossy(&buf[..pos]).lines().skip(1) {
+              if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+              {
+                content_len = v.trim().parse().unwrap_or(0);
+              }
+            }
+          }
+          if let Some(hend) = header_end
+            && buf.len() >= hend + content_len
+          {
+            let body_bytes = &buf[hend..(hend + content_len).min(buf.len())];
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+              cap.lock().unwrap().push(v);
+            }
+            break;
+          }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+        notify.notify_one();
+      });
+    }
+  });
+
+  let cfg = OtlpExporterConfig::default()
+    .with_traces_endpoint(format!("http://127.0.0.1:{stalled_port}/v1/traces"))
+    .with_metrics_endpoint(format!("http://127.0.0.1:{metrics_port}/v1/metrics"))
+    .with_batch_size(1)
+    .with_export_timeout(Duration::from_millis(120));
+  let exporter = OtlpExporterHandle::start(cfg).expect("start concurrent exporter");
+
+  // Enqueue a span to the stalled endpoint, then immediately enqueue a metric with non-finite floats & large u64.
+  exporter.record_span(&dummy_span("stalled"));
+  exporter.record_metric(&WasmOtelMetricRecord {
+    scope_name: "proto-test".into(),
+    name: "edge.values".into(),
+    description: "non-finite & u64".into(),
+    unit: "1".into(),
+    time_unix_nanos: 12345,
+    data: WasmOtelMetricData::Gauge(vec![
+      WasmOtelMetricDataPoint { value: WasmOtelMetricValue::F64(f64::NAN), attributes: vec![] },
+      WasmOtelMetricDataPoint { value: WasmOtelMetricValue::F64(f64::INFINITY), attributes: vec![] },
+      WasmOtelMetricDataPoint { value: WasmOtelMetricValue::F64(f64::NEG_INFINITY), attributes: vec![] },
+      WasmOtelMetricDataPoint { value: WasmOtelMetricValue::U64(u64::MAX), attributes: vec![] },
+      WasmOtelMetricDataPoint { value: WasmOtelMetricValue::U64(42), attributes: vec![] },
+    ]),
+  });
+
+  // Metrics must arrive promptly even while traces is stalled!
+  tokio::time::timeout(Duration::from_secs(2), metrics_received.notified()).await.expect("metrics export must not be blocked by stalled traces endpoint");
+
+  let payloads = captured_metrics.lock().unwrap().clone();
+  assert_eq!(payloads.len(), 1);
+  let dps = payloads[0]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["gauge"]["dataPoints"].as_array().expect("dataPoints array");
+  assert_eq!(dps[0]["asDouble"], "NaN");
+  assert_eq!(dps[1]["asDouble"], "Infinity");
+  assert_eq!(dps[2]["asDouble"], "-Infinity");
+  assert!(dps[3]["asDouble"].is_number(), "u64::MAX must serialize as asDouble, got: {}", dps[3]);
+  assert!(dps[3].get("asInt").is_none(), "u64::MAX must not serialize as sfixed64 asInt");
+  assert_eq!(dps[4]["asInt"], "42");
+
+  // Shutdown must complete cleanly without hanging, and count the stalled span as dropped.
+  exporter.shutdown().await;
+  assert!(exporter.dropped_records() >= 1, "stalled span must be counted in dropped_records");
+  release_stall.notify_waiters();
+  stalled_server.abort();
+  metrics_server.abort();
+}

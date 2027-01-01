@@ -1,0 +1,197 @@
+use super::{
+  engine::{instantiate_plugin_pre, validate_wasm_component_header},
+  handle::PluginPre,
+  store::WasmStoreState,
+};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
+use std::{collections::HashMap, sync::Arc};
+use wasmtime::{
+  Engine,
+  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, types::ComponentItem},
+};
+
+/// A local or configured WASM component whose exported WIT interfaces can be imported
+/// by another component compiled and instantiated in the same runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmComponentDependency {
+  pub name: String,
+  pub bytes: Arc<[u8]>,
+}
+
+impl WasmComponentDependency {
+  pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+    Self { name: name.into(), bytes: Arc::from(bytes.into()) }
+  }
+
+  pub fn digest(&self) -> Blake3Hash {
+    blake3_hash(&self.bytes)
+  }
+}
+
+pub(super) fn composition_cache_key(root_digest: Blake3Hash, deps: &[WasmComponentDependency]) -> Blake3Hash {
+  if deps.is_empty() {
+    return root_digest;
+  }
+  let mut h = Blake3Hasher::new();
+  h.update(b"cordis:wasm:composed:v1\0").update(root_digest.as_bytes());
+  for dep in deps {
+    h.update_len_prefixed(dep.name.as_bytes()).update(dep.digest().as_bytes());
+  }
+  h.finalize()
+}
+
+enum ExportProvider {
+  Instance { dep_idx: usize, funcs: Vec<(String, ComponentExportIndex)> },
+  Func { dep_idx: usize, export_idx: ComponentExportIndex },
+}
+
+impl ExportProvider {
+  fn dep_idx(&self) -> usize {
+    match self {
+      Self::Instance { dep_idx, .. } | Self::Func { dep_idx, .. } => *dep_idx,
+    }
+  }
+}
+
+fn collect_dependency_providers(engine: &Engine, deps: &[WasmComponentDependency], compiled: &[WasmComponent]) -> wasmtime::Result<HashMap<String, ExportProvider>> {
+  let mut providers: HashMap<String, ExportProvider> = HashMap::new();
+  for (dep_idx, comp) in compiled.iter().enumerate() {
+    for (export_name, item) in comp.component_type().exports(engine) {
+      let provider = match item.ty {
+        ComponentItem::ComponentInstance(inst_ty) => {
+          let Some(iface_idx) = comp.get_export_index(None, export_name) else {
+            continue;
+          };
+          let mut funcs = Vec::new();
+          for (fn_name, fn_item) in inst_ty.exports(engine) {
+            if matches!(fn_item.ty, ComponentItem::ComponentFunc(_))
+              && let Some(fn_idx) = comp.get_export_index(Some(&iface_idx), fn_name)
+            {
+              funcs.push((fn_name.to_owned(), fn_idx));
+            }
+          }
+          if funcs.is_empty() {
+            continue;
+          }
+          ExportProvider::Instance { dep_idx, funcs }
+        }
+        ComponentItem::ComponentFunc(_) => {
+          let Some(export_idx) = comp.get_export_index(None, export_name) else {
+            continue;
+          };
+          ExportProvider::Func { dep_idx, export_idx }
+        }
+        _ => continue,
+      };
+      if let Some(prev) = providers.insert(export_name.to_owned(), provider) {
+        return Err(wasmtime::Error::msg(format!("duplicate component dependency provider for export `{export_name}`: both `{}` and `{}` export it", deps[prev.dep_idx()].name, deps[dep_idx].name)));
+      }
+    }
+  }
+  Ok(providers)
+}
+
+fn resolve_topo_order(
+  engine: &Engine, root: &WasmComponent, deps: &[WasmComponentDependency], compiled: &[WasmComponent], providers: &HashMap<String, ExportProvider>,
+) -> wasmtime::Result<Vec<usize>> {
+  let mut state = vec![0u8; compiled.len()]; // 0 = unvisited, 1 = visiting, 2 = visited
+  let mut order = Vec::new();
+  fn visit(
+    engine: &Engine, comp: &WasmComponent, deps: &[WasmComponentDependency], compiled: &[WasmComponent], providers: &HashMap<String, ExportProvider>, state: &mut [u8], order: &mut Vec<usize>,
+  ) -> wasmtime::Result<()> {
+    for (import_name, _) in comp.component_type().imports(engine) {
+      let Some(provider) = providers.get(import_name) else {
+        continue;
+      };
+      let idx = provider.dep_idx();
+      match state[idx] {
+        1 => return Err(wasmtime::Error::msg(format!("cyclic component dependency detected involving `{}` (interface `{import_name}`)", deps[idx].name))),
+        2 => continue,
+        _ => {
+          state[idx] = 1;
+          visit(engine, &compiled[idx], deps, compiled, providers, state, order)?;
+          state[idx] = 2;
+          order.push(idx);
+        }
+      }
+    }
+    Ok(())
+  }
+  visit(engine, root, deps, compiled, providers, &mut state, &mut order)?;
+  Ok(order)
+}
+
+type ForwardFut<'a> = Box<dyn std::future::Future<Output = wasmtime::Result<()>> + Send + 'a>;
+
+fn forward_dep_func(
+  slot: usize, export_idx: ComponentExportIndex,
+) -> impl for<'a> Fn(wasmtime::StoreContextMut<'a, WasmStoreState>, wasmtime::component::types::ComponentFunc, &'a [wasmtime::component::Val], &'a mut [wasmtime::component::Val]) -> ForwardFut<'a>
++ Send
++ Sync
++ 'static {
+  move |mut store, _ty, params, results| {
+    let dep_inst = match store.data().dep_instances.get(slot).copied() {
+      Some(inst) => inst,
+      None => return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized")))),
+    };
+    Box::new(async move {
+      let func = dep_inst.get_func(&mut store, export_idx).ok_or_else(|| wasmtime::Error::msg("composed dependency export function not found"))?;
+      func.call_async(&mut store, params, results).await?;
+      Ok(())
+    })
+  }
+}
+
+fn bind_dependency_imports(
+  engine: &Engine, base_linker: &Linker<WasmStoreState>, consumer: &WasmComponent, providers: &HashMap<String, ExportProvider>, slot_map: &HashMap<usize, usize>,
+) -> wasmtime::Result<Linker<WasmStoreState>> {
+  let mut linker = base_linker.clone();
+  for (import_name, _) in consumer.component_type().imports(engine) {
+    let Some(provider) = providers.get(import_name) else {
+      continue;
+    };
+    let Some(&slot) = slot_map.get(&provider.dep_idx()) else {
+      continue;
+    };
+    match provider {
+      ExportProvider::Instance { funcs, .. } => {
+        let mut inst = linker.instance(import_name)?;
+        for (fn_name, export_idx) in funcs {
+          inst.func_new_async(fn_name, forward_dep_func(slot, *export_idx))?;
+        }
+      }
+      ExportProvider::Func { export_idx, .. } => {
+        linker.root().func_new_async(import_name, forward_dep_func(slot, *export_idx))?;
+      }
+    }
+  }
+  Ok(linker)
+}
+
+pub(super) fn compile_composed_pre(engine: &Engine, base_linker: &Linker<WasmStoreState>, root_bytes: &[u8], deps: &[WasmComponentDependency]) -> wasmtime::Result<PluginPre> {
+  let root = WasmComponent::new(engine, root_bytes)?;
+  if deps.is_empty() {
+    return instantiate_plugin_pre(base_linker, &root);
+  }
+  let mut compiled_deps = Vec::with_capacity(deps.len());
+  for dep in deps {
+    validate_wasm_component_header(None, &dep.bytes).map_err(|e| wasmtime::Error::msg(format!("invalid dependency component `{}`: {e}", dep.name)))?;
+    let comp = WasmComponent::new(engine, &dep.bytes).map_err(|e| wasmtime::Error::msg(format!("failed to compile dependency component `{}`: {e}", dep.name)))?;
+    compiled_deps.push(comp);
+  }
+  let providers = collect_dependency_providers(engine, deps, &compiled_deps)?;
+  let topo = resolve_topo_order(engine, &root, deps, &compiled_deps, &providers)?;
+  if topo.is_empty() {
+    return instantiate_plugin_pre(base_linker, &root);
+  }
+  let slot_map: HashMap<usize, usize> = topo.iter().enumerate().map(|(slot, &dep_idx)| (dep_idx, slot)).collect();
+  let mut dep_pres: Vec<InstancePre<WasmStoreState>> = Vec::with_capacity(topo.len());
+  for &dep_idx in &topo {
+    let dep_linker = bind_dependency_imports(engine, base_linker, &compiled_deps[dep_idx], &providers, &slot_map)?;
+    let dep_pre = dep_linker.instantiate_pre(&compiled_deps[dep_idx]).map_err(|e| wasmtime::Error::msg(format!("failed to link dependency component `{}`: {e}", deps[dep_idx].name)))?;
+    dep_pres.push(dep_pre);
+  }
+  let root_linker = bind_dependency_imports(engine, base_linker, &root, &providers, &slot_map)?;
+  let root_pre = instantiate_plugin_pre(&root_linker, &root)?;
+  Ok(PluginPre::Composed { deps: dep_pres, root: Box::new(root_pre) })
+}
