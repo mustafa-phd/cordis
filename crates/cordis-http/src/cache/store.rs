@@ -228,6 +228,14 @@ fn method_cow(method: &str) -> Cow<'static, str> {
   }
 }
 
+#[inline]
+fn same_vary_header_names(a: &[(String, String)], b: &[(String, String)]) -> bool {
+  if a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, _), (kb, _))| ka.eq_ignore_ascii_case(kb)) {
+    return true;
+  }
+  a.iter().all(|(ka, _)| b.iter().any(|(kb, _)| ka.eq_ignore_ascii_case(kb))) && b.iter().all(|(kb, _)| a.iter().any(|(ka, _)| ka.eq_ignore_ascii_case(kb)))
+}
+
 struct SlabEntry {
   url: Arc<str>,
   method: Cow<'static, str>,
@@ -310,7 +318,7 @@ impl MemoryCacheShard {
   fn detach_from_index(&mut self, url: &str, idx: u32) {
     let remove_url = if let Some(slots) = self.url_index.get_mut(url) {
       if let Some(pos) = slots.iter().position(|&s| s == idx) {
-        slots.swap_remove(pos);
+        slots.remove(pos);
       }
       slots.is_empty()
     } else {
@@ -335,7 +343,7 @@ impl MemoryCacheShard {
   fn get(&mut self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
     let slots = self.url_index.get(url)?;
     let mut matched = None;
-    for &idx in slots {
+    for &idx in slots.iter().rev() {
       if let Some(se) = &self.nodes[idx as usize].slot
         && se.method.as_ref() == method
         && vary_matches(req_headers, &se.entry.vary)
@@ -352,6 +360,23 @@ impl MemoryCacheShard {
   fn put(&mut self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     let size_bytes = entry.estimated_bytes();
     bail_if!(self.max_entries == 0 || self.max_bytes == 0 || size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes);
+    // Evict existing slots for this (url, method) whose Vary header name set conflicts with the new response
+    let mut incompatible = Vec::new();
+    if let Some(slots) = self.url_index.get(url) {
+      for &idx in slots {
+        if let Some(se) = &self.nodes[idx as usize].slot
+          && se.method.as_ref() == method
+          && !same_vary_header_names(&se.entry.vary, &entry.vary)
+        {
+          incompatible.push(idx);
+        }
+      }
+    }
+    for idx in incompatible {
+      if let Some(removed) = self.remove_node(idx) {
+        self.detach_from_index(&removed.url, idx);
+      }
+    }
     // Replace existing matching variant in-place if present
     let existing_idx =
       self.url_index.get(url).and_then(|slots| slots.iter().copied().find(|&idx| self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary)));
@@ -365,6 +390,12 @@ impl MemoryCacheShard {
       }
       self.total_bytes = self.total_bytes.saturating_add(size_bytes);
       self.move_to_back(idx);
+      if let Some(slots) = self.url_index.get_mut(url)
+        && let Some(pos) = slots.iter().position(|&s| s == idx)
+        && pos + 1 < slots.len()
+      {
+        slots[pos..].rotate_left(1);
+      }
       while self.total_bytes > self.max_bytes && self.len > 1 {
         if !self.evict_lru_one() {
           break;

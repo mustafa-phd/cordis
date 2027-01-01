@@ -1177,3 +1177,124 @@ async fn cache_hits_and_304_revalidations_enforce_auto_decompress_and_decompress
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_304_adding_vary_does_not_shadow_with_old_unvaried_slot() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |_url, init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "hello-en").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\"")),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"v1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language"))
+    }
+    2 => {
+      let lang = init.headers.get("accept-language").unwrap_or("none");
+      Ok(HttpResponse::new(200, "OK", format!("hello-{lang}")).with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language"))
+    }
+    _ => panic!("unexpected origin call {n}"),
+  });
+
+  // 1. Initial unvaried stale response stored with vary=[].
+  let r1 = http.get("http://vary-evolve.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "hello-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 2. Revalidation returns 304 adding Vary: Accept-Language and max-age=3600.
+  let r2 = http.get("http://vary-evolve.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.text().await.unwrap(), "hello-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  assert_eq!(store.len(), 1, "old unvaried slot must be evicted when Vary schema changes");
+
+  // 3. Next matching request (Accept-Language: en) must hit the fresh revalidated entry (0 origin calls).
+  let r3 = http.get("http://vary-evolve.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r3.status, 200);
+  assert_eq!(r3.text().await.unwrap(), "hello-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "matching Accept-Language: en must hit fresh entry without origin call");
+
+  // 4. Different Accept-Language must NOT serve the old unvaried slot; it must miss and fetch fr variant.
+  let r4 = http.get("http://vary-evolve.test/page").header("accept-language", "fr").send().await.unwrap();
+  assert_eq!(r4.status, 200);
+  assert_eq!(r4.text().await.unwrap(), "hello-fr");
+  assert_eq!(calls.load(Ordering::SeqCst), 3, "different Accept-Language must miss cache");
+  assert_eq!(store.len(), 2, "distinct variants sharing the same Vary header names must coexist");
+
+  // 5. Both en and fr variants now hit cache independently with 0 additional origin calls.
+  assert_eq!(http.get("http://vary-evolve.test/page").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "hello-en");
+  assert_eq!(http.get("http://vary-evolve.test/page").header("accept-language", "fr").send().await.unwrap().text().await.unwrap(), "hello-fr");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_200_tightening_vary_evicts_superseded_slots_and_preserves_other_methods() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |_url, init, n| {
+    if init.method == "HEAD" {
+      return Ok(HttpResponse::empty(200, "OK").with_header("cache-control", "max-age=3600").with_header("x-head", "1"));
+    }
+    let lang = init.headers.get("accept-language").unwrap_or("none");
+    let enc = init.headers.get("x-format").unwrap_or("none");
+    match n {
+      0 => Ok(HttpResponse::new(200, "OK", "unvaried-v0").with_header("cache-control", "max-age=0")),
+      2 => Ok(HttpResponse::new(200, "OK", format!("lang-{lang}-v1")).with_header("cache-control", "max-age=0").with_header("vary", "Accept-Language")),
+      3 => Ok(HttpResponse::new(200, "OK", format!("lang-{lang}-fmt-{enc}-v2")).with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language, X-Format")),
+      4 => Ok(HttpResponse::new(200, "OK", format!("lang-{lang}-fmt-{enc}-v3")).with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language, X-Format")),
+      _ => panic!("unexpected origin call {n}"),
+    }
+  });
+
+  // Store initial unvaried GET (stale) and unvaried HEAD (fresh).
+  assert_eq!(http.get("http://tighten.test/item").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "unvaried-v0");
+  assert_eq!(http.head("http://tighten.test/item").send().await.unwrap().headers.get("x-head"), Some("1"));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  assert_eq!(store.len(), 2);
+
+  // 200 OK tightens GET from vary=[] to Vary: Accept-Language -> evicts old GET slot, keeps HEAD slot.
+  assert_eq!(http.get("http://tighten.test/item").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "lang-en-v1");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+  assert_eq!(store.len(), 2);
+
+  // 200 OK tightens GET further to Vary: Accept-Language, X-Format -> evicts Vary: Accept-Language slot.
+  assert_eq!(http.get("http://tighten.test/item").header("accept-language", "en").header("x-format", "json").send().await.unwrap().text().await.unwrap(), "lang-en-fmt-json-v2");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+  assert_eq!(store.len(), 2, "only newest GET schema slot and HEAD slot should remain");
+
+  // Matching GET hits cache (0 origin calls).
+  assert_eq!(http.get("http://tighten.test/item").header("accept-language", "en").header("x-format", "json").send().await.unwrap().text().await.unwrap(), "lang-en-fmt-json-v2");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+  // Mismatched X-Format must miss cache (old Accept-Language-only slot was evicted).
+  assert_eq!(http.get("http://tighten.test/item").header("accept-language", "en").header("x-format", "xml").send().await.unwrap().text().await.unwrap(), "lang-en-fmt-xml-v3");
+  assert_eq!(calls.load(Ordering::SeqCst), 5);
+  assert_eq!(store.len(), 3, "both GET variants under new Vary schema plus HEAD slot");
+
+  // HEAD entry is still cached and unaffected by GET Vary updates.
+  assert_eq!(http.head("http://tighten.test/item").send().await.unwrap().headers.get("x-head"), Some("1"));
+  assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_304_adding_vary_wildcard_evicts_prior_entry() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |_url, _init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "v1").with_header("cache-control", "max-age=0").with_header("etag", "\"w1\"")),
+    1 => Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=3600").with_header("vary", "*")),
+    2 => Ok(HttpResponse::new(200, "OK", "v2").with_header("cache-control", "max-age=3600")),
+    _ => panic!("unexpected origin call {n}"),
+  });
+
+  assert_eq!(http.get("http://wild304.test/doc").send().await.unwrap().text().await.unwrap(), "v1");
+  assert_eq!(store.len(), 1);
+
+  assert_eq!(http.get("http://wild304.test/doc").send().await.unwrap().text().await.unwrap(), "v1");
+  assert!(store.is_empty(), "304 adding Vary: * must evict prior cached entry");
+
+  assert_eq!(http.get("http://wild304.test/doc").send().await.unwrap().text().await.unwrap(), "v2");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
