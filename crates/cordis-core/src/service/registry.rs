@@ -646,11 +646,11 @@ impl OverrideRegistry {
     removed
   }
   #[inline]
-  fn lookup(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
+  fn lookup(&self, ctx: &Context, name: &str, realm: RealmId, strict_ancestor: bool) -> Option<OverrideEntry> {
     let guard = self.entries.load();
     let list = guard.get(name, realm)?;
     let caller_path = ctx.fiber().ancestor_ids();
-    list.iter().filter(|e| e.scope_path.is_ancestor_of(caller_path)).max_by_key(|e| (e.scope_path.len(), e.id)).cloned()
+    list.iter().filter(|e| (!strict_ancestor || e.scope_path.len() < caller_path.len()) && e.scope_path.is_ancestor_of(caller_path)).max_by_key(|e| (e.scope_path.len(), e.id)).cloned()
   }
   #[inline]
   fn has_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
@@ -675,12 +675,12 @@ impl ServiceRegistryInner {
     self.overrides.get_or_init(|| Box::new(OverrideRegistry::default()))
   }
   #[inline]
-  pub(super) fn lookup_override_in_realm(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
-    self.overrides.get()?.lookup(ctx, name, realm)
+  pub(super) fn lookup_ancestor_override_in_realm(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
+    self.overrides.get()?.lookup(ctx, name, realm, true)
   }
   #[inline]
   pub(super) fn lookup_override(&self, ctx: &Context, name: &str) -> Option<OverrideEntry> {
-    self.lookup_override_in_realm(ctx, name, ctx.realm_id(name))
+    self.overrides.get()?.lookup(ctx, name, ctx.realm_id(name), false)
   }
   #[inline]
   pub(super) fn has_override_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
