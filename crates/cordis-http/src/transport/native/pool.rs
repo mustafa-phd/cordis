@@ -412,7 +412,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRe
       (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone()), store)
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
-      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone(), sanitized: p.sanitized_url.clone() };
+      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), auth: p.authorization.clone(), headers: p.headers.clone(), sanitized: p.sanitized_url.clone() };
       let store = new_tls_store();
       (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone()), store)
     }

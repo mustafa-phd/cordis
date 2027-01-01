@@ -211,6 +211,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
 pub(super) struct ProxyConnectConnector {
   pub(super) base: ProxyBase,
   pub(super) auth: Option<zeroize::Zeroizing<String>>,
+  pub(super) headers: Vec<(String, zeroize::Zeroizing<String>)>,
   pub(super) sanitized: String,
 }
 impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
@@ -218,13 +219,21 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     use std::fmt::Write as _;
+    for (k, v) in &self.headers {
+      crate::proxy::validate_proxy_header(k, v).map_err(|msg| typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, msg))?;
+    }
     let (h, p) = proxy_target(&req, self.base.bp, "missing pinned address for proxied CONNECT")?;
     let authority = format!("{}:{p}", fmt_host(&h));
     let io = self.base.wrap_io(self.base.connect_tcp(ctx.st().clone()).await?).await?;
-    let mut wire = zeroize::Zeroizing::new(String::with_capacity(64 + authority.len() * 2 + self.auth.as_ref().map_or(0, |a| a.len() + 24)));
+    let has_custom_auth = self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"));
+    let headers_cap: usize = self.headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let mut wire = zeroize::Zeroizing::new(String::with_capacity(64 + authority.len() * 2 + if has_custom_auth { 0 } else { self.auth.as_ref().map_or(0, |a| a.len() + 24) } + headers_cap));
     let _ = write!(&mut *wire, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let Some(a) = self.auth.as_deref() {
+    if !has_custom_auth && let Some(a) = self.auth.as_deref() {
       let _ = write!(&mut *wire, "Proxy-Authorization: {a}\r\n");
+    }
+    for (k, v) in &self.headers {
+      let _ = write!(&mut *wire, "{k}: {}\r\n", v.as_str());
     }
     wire.push_str("\r\n");
     let encode_res = io.encode_slice(wire.as_bytes());

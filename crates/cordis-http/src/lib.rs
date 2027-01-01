@@ -205,7 +205,9 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let any = || SchemaType::object().lenient().build();
     let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
     let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
-    let proxy = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).build();
+    let proxy_headers = SchemaType::array(SchemaType::tuple([s(), s()]).closed().build()).build();
+    let proxy =
+      ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).field("headers", proxy_headers.optional(), false).build();
     let b = [
       ("base_url", s().optional(), Some("Default base URL for outbound requests")),
       ("headers", headers, Some("Default request headers")),

@@ -1,4 +1,5 @@
 use crate::addr::{parse_bracketed_ipv6, split_host_port};
+use crate::headers::{is_valid_http_field_value, is_valid_http_token};
 use crate::url::{LOWER_HOST_BYTE, TlsSlotCache, sanitize_parsed_url, sanitize_url};
 use crate::{error::ConfigValidationError, error::HttpError, security::normalize_hostname, security::normalize_hostname_cow, security::normalize_ip};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -87,12 +88,38 @@ fn decode_socks_auth(raw_u: &str, raw_p: Option<&str>) -> Result<(Zeroizing<Stri
   let pass = Zeroizing::new(raw_p.map_or(Ok(String::new()), |p| decode_percent_strict_cow(p).map(Cow::into_owned).map_err(|e| err("password", e)))?);
   Ok((user, pass))
 }
+struct RedactedHeaders<'a, V>(&'a [(String, V)]);
+impl<V> fmt::Debug for RedactedHeaders<'_, V> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut list = f.debug_list();
+    for (k, _) in self.0 {
+      list.entry(&(k.as_str(), "[REDACTED]"));
+    }
+    list.finish()
+  }
+}
+pub(crate) fn validate_proxy_header(name: &str, value: &str) -> Result<(), String> {
+  ensure!(is_valid_http_token(name), "invalid proxy header name".into());
+  ensure!(!name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("content-length") && !name.eq_ignore_ascii_case("transfer-encoding"), format!("forbidden proxy header '{name}'"));
+  ensure!(is_valid_http_field_value(value), format!("invalid proxy header value for '{name}'"));
+  Ok(())
+}
+fn validate_proxy_headers(headers: &[(String, String)]) -> Result<(), String> {
+  for (name, value) in headers {
+    validate_proxy_header(name, value)?;
+  }
+  Ok(())
+}
+fn clone_proxy_headers(headers: &[(String, String)]) -> Vec<(String, Zeroizing<String>)> {
+  headers.iter().map(|(k, v)| (k.clone(), Zeroizing::new(v.clone()))).collect()
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedProxy {
   pub scheme: ProxyScheme,
   pub host: String,
   pub port: u16,
   pub authorization: Option<Zeroizing<String>>,
+  pub headers: Vec<(String, Zeroizing<String>)>,
   pub sanitized_url: String,
   socks_auth: Option<(Zeroizing<String>, Zeroizing<String>)>,
 }
@@ -100,6 +127,10 @@ impl Zeroize for ResolvedProxy {
   fn zeroize(&mut self) {
     self.authorization = None;
     self.socks_auth = None;
+    for (mut k, v) in self.headers.drain(..) {
+      k.zeroize();
+      drop(v);
+    }
   }
 }
 impl ZeroizeOnDrop for ResolvedProxy {}
@@ -123,6 +154,7 @@ impl fmt::Debug for ResolvedProxy {
       .field("host", &self.host)
       .field("port", &self.port)
       .field("authorization", &has_auth.then_some("[REDACTED]"))
+      .field("headers", &RedactedHeaders(&self.headers))
       .field("sanitized_url", &self.sanitized_url)
       .finish()
   }
@@ -143,7 +175,7 @@ impl ResolvedProxy {
       (Some(decode_proxy_auth(parsed.username(), parsed.password())?), None)
     };
     let (host, port, sanitized_url) = (normalize_hostname(raw_host), parsed.port().unwrap_or_else(|| scheme.default_port()), sanitize_parsed_url(&parsed));
-    Ok(Self { scheme, host, port, authorization, sanitized_url, socks_auth })
+    Ok(Self { scheme, host, port, authorization, headers: Vec::new(), sanitized_url, socks_auth })
   }
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     if let Some((u, p)) = &self.socks_auth {
@@ -153,7 +185,27 @@ impl ResolvedProxy {
       raw.extend_from_slice(p.as_bytes());
       return Some(*cordis_integrity::blake3_hash(&raw).as_bytes());
     }
-    self.authorization.as_deref().map(|a| *cordis_integrity::blake3_hash(a.as_bytes()).as_bytes())
+    if self.authorization.is_none() && self.headers.is_empty() {
+      return None;
+    }
+    let cap = 16 + self.authorization.as_deref().map_or(0, String::len) + self.headers.iter().map(|(k, v)| 16 + k.len() + v.len()).sum::<usize>();
+    let mut raw = Zeroizing::new(Vec::with_capacity(cap));
+    match self.authorization.as_deref() {
+      Some(a) => {
+        raw.push(1);
+        raw.extend_from_slice(&(a.len() as u64).to_le_bytes());
+        raw.extend_from_slice(a.as_bytes());
+      }
+      None => raw.push(0),
+    }
+    raw.extend_from_slice(&(self.headers.len() as u64).to_le_bytes());
+    for (k, v) in &self.headers {
+      raw.extend_from_slice(&(k.len() as u64).to_le_bytes());
+      raw.extend(k.bytes().map(|b| b.to_ascii_lowercase()));
+      raw.extend_from_slice(&(v.len() as u64).to_le_bytes());
+      raw.extend_from_slice(v.as_bytes());
+    }
+    Some(*cordis_integrity::blake3_hash(&raw).as_bytes())
   }
 }
 #[inline]
@@ -519,8 +571,18 @@ pub(crate) struct CompiledProxy {
 }
 impl CompiledProxy {
   pub(crate) fn compile(p: &ProxyConfig) -> Result<Arc<Self>, ConfigValidationError> {
-    let parse_p =
-      |path: &str, raw: &Option<String>| raw.as_deref().map(|s| ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().into() })).transpose();
+    validate_proxy_headers(&p.headers).map_err(|message| ConfigValidationError { path: "proxy.headers".into(), message })?;
+    let headers = clone_proxy_headers(&p.headers);
+    let parse_p = |path: &str, raw: &Option<String>| {
+      raw
+        .as_deref()
+        .map(|s| {
+          let mut rp = ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().into() })?;
+          rp.headers = headers.clone();
+          Ok(rp)
+        })
+        .transpose()
+    };
     let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
     let no_proxy = p.no_proxy.as_deref().map(|np| with_no_proxy_cached(np, Arc::clone).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()?.flatten();
     Ok(Arc::new(Self { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
@@ -541,6 +603,8 @@ pub struct ProxyConfig {
   pub all_proxy: Option<String>,
   #[serde(default)]
   pub no_proxy: Option<String>,
+  #[serde(default)]
+  pub headers: Vec<(String, String)>,
 }
 impl Zeroize for ProxyConfig {
   fn zeroize(&mut self) {
@@ -548,6 +612,10 @@ impl Zeroize for ProxyConfig {
       if let Some(mut s) = slot.take() {
         s.zeroize();
       }
+    }
+    for (mut k, mut v) in self.headers.drain(..) {
+      k.zeroize();
+      v.zeroize();
     }
   }
 }
@@ -564,6 +632,7 @@ impl fmt::Debug for ProxyConfig {
       .field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url))
       .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
       .field("no_proxy", &self.no_proxy)
+      .field("headers", &RedactedHeaders(&self.headers))
       .finish()
   }
 }
@@ -576,9 +645,41 @@ macro_rules! proxy_builders {
 impl ProxyConfig {
   default_new!();
   proxy_builders!(ctor: [http => http_proxy, https => https_proxy, all => all_proxy]; with: [with_https_proxy => https_proxy, with_no_proxy => no_proxy]);
+  pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    self.headers.push((name.into(), value.into()));
+    self
+  }
+  pub fn headers<I, K, V>(mut self, headers: I) -> Self
+  where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<String>,
+    V: Into<String>,
+  {
+    self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+    self
+  }
+  pub fn custom_http_auth(mut self, value: impl Into<String>) -> Self {
+    self.headers.retain_mut(|(k, v)| {
+      if k.eq_ignore_ascii_case("proxy-authorization") {
+        k.zeroize();
+        v.zeroize();
+        false
+      } else {
+        true
+      }
+    });
+    self.headers.push(("Proxy-Authorization".into(), value.into()));
+    self
+  }
   pub fn from_env_with(lookup: impl Fn(&str) -> Option<String>) -> Self {
     let pick = |u: &str, l: &str| lookup(u).or_else(|| lookup(l)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
+    Self {
+      http_proxy: pick("HTTP_PROXY", "http_proxy"),
+      https_proxy: pick("HTTPS_PROXY", "https_proxy"),
+      all_proxy: pick("ALL_PROXY", "all_proxy"),
+      no_proxy: pick("NO_PROXY", "no_proxy"),
+      headers: Vec::new(),
+    }
   }
   pub fn from_env() -> Self {
     #[cfg(not(target_arch = "wasm32"))]
@@ -587,6 +688,7 @@ impl ProxyConfig {
     Self::default()
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    validate_proxy_headers(&self.headers).map_err(HttpError::config_error)?;
     bail_if!(self.no_proxy.as_deref().map(|np| with_no_proxy_cached(np, |m| m.matches_url(url)).map_err(HttpError::config_error)).transpose()?.flatten() == Some(true), Ok(None));
     thread_local! { static TLS_PROXY: TlsSlotCache<ResolvedProxy, 4> = TlsSlotCache::new(); }
     match url.scheme() {
@@ -594,11 +696,15 @@ impl ProxyConfig {
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
       _ => None,
     }
-    .map(
-      |raw| {
-        if memchr::memchr(b'@', raw.as_bytes()).is_some() { ResolvedProxy::from_url(raw) } else { TLS_PROXY.with(|c| c.with_or_try_insert(raw, || ResolvedProxy::from_url(raw), |v| Ok(v.clone()))) }
-      },
-    )
+    .map(|raw| {
+      if !self.headers.is_empty() || memchr::memchr(b'@', raw.as_bytes()).is_some() {
+        let mut rp = ResolvedProxy::from_url(raw)?;
+        rp.headers = clone_proxy_headers(&self.headers);
+        Ok(rp)
+      } else {
+        TLS_PROXY.with(|c| c.with_or_try_insert(raw, || ResolvedProxy::from_url(raw), |v| Ok(v.clone())))
+      }
+    })
     .transpose()
   }
 }
