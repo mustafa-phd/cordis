@@ -103,11 +103,28 @@ pub(super) fn posint(cmd: &str, flag: &str, raw: &str) -> Result<usize, CliError
 }
 pub(super) fn parse_for_spec<S: AsRef<str>>(cmd_idx: usize, args: &[S]) -> Result<Parsed, CliError> {
   let (spec, idx) = (&CMD_SPECS[cmd_idx], opt_index_for_idx(cmd_idx));
-  let (mut p, mut parser) = (Parsed::new(idx), lexopt_parser(args));
-  while let Some(arg) = parser.next().map_err(|e| syn(spec.name, e.to_string()))? {
+  let (mut p, mut parser, mut seen_double_dash) = (Parsed::new(idx), lexopt_parser(args), false);
+  loop {
+    if !seen_double_dash && parser.try_raw_args().is_some_and(|raw| raw.peek().is_some_and(|a| a == "--")) {
+      seen_double_dash = true;
+    }
+    let Some(arg) = parser.next().map_err(|e| syn(spec.name, e.to_string()))? else {
+      break;
+    };
     let (oi, opt, short_ch) = match arg {
       lexopt::Arg::Value(v) => {
-        p.pos.push(os_to_string(v));
+        let tok = os_to_string(v);
+        let is_first_run_wasm = spec.name == "run" && p.pos.is_empty() && is_wasm_target_path(&tok);
+        p.pos.push(tok);
+        if is_first_run_wasm {
+          if let Some(mut raw) = parser.try_raw_args() {
+            if !seen_double_dash && raw.peek().is_some_and(|a| a == "--") {
+              let _ = raw.next();
+            }
+            p.guest_args.extend(raw.map(os_to_string));
+          }
+          break;
+        }
         continue;
       }
       lexopt::Arg::Long(name) => {
@@ -176,7 +193,7 @@ fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   Ok((host.to_owned(), port))
 }
 fn looks_like_config_path(s: &str) -> bool {
-  s.contains(['/', '\\']) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+  s.contains(['/', '\\']) || is_wasm_target_path(s) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 fn looks_like_env_var_name(s: &str) -> bool {
   let bytes = s.as_bytes();
@@ -289,7 +306,22 @@ fn validate_log_level_directive(raw: &str) -> Result<String, String> {
   cordis_logger::LogLevelFilter::parse_strict(trimmed)?;
   Ok(if !trimmed.contains(',') && !trimmed.contains('=') { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() })
 }
-fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
+pub(super) fn parse_wasi_profile(cmd: &str, pr: &str) -> Result<WasmResourceProfile, CliError> {
+  const PROFS: &[(WasmResourceProfile, &[&str])] =
+    &[(WasmResourceProfile::Minimal, &["minimal", "strict"]), (WasmResourceProfile::Standard, &["standard", "balanced"]), (WasmResourceProfile::Polyglot, &["polyglot", "permissive"])];
+  parse_enum(pr, PROFS, "").map_err(|_| syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
+}
+pub(super) fn parse_wasi_env_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--env` `{raw}`: expected `KEY=VALUE`")))?;
+    let key = k.trim();
+    ensure(!key.is_empty(), || syn(cmd, format!("invalid `--env` `{raw}`: key cannot be empty")))?;
+    ensure(!key.as_bytes().contains(&0) && !v.as_bytes().contains(&0), || syn(cmd, format!("invalid `--env` `{raw}`: NUL bytes are not allowed")))?;
+    out.push((key.to_owned(), v.to_owned()));
+  }
+  Ok(())
+}
+pub(super) fn parse_wasi_dir_specs<'a>(cmd: &str, mut raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<WasmWasiPreopenDir>) -> Result<(), CliError> {
   let Some(first) = raw_specs.next() else { return Ok(()) };
   let mut seen: cordis_integrity::FxHashSet<String> = out.iter().map(|d| normalize_wasi_guest_path(&d.guest_path)).collect();
   for raw in std::iter::once(first).chain(raw_specs) {
@@ -346,11 +378,7 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   })?;
   let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(cmd, msg))).transpose();
   c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
-  c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, |cmd, pr| {
-    const PROFS: &[(WasmResourceProfile, &[&str])] =
-      &[(WasmResourceProfile::Minimal, &["minimal", "strict"]), (WasmResourceProfile::Standard, &["standard", "balanced"]), (WasmResourceProfile::Polyglot, &["polyglot", "permissive"])];
-    parse_enum(pr, PROFS, "").map_err(|_| syn(cmd, format_invalid_choice("invalid wasm profile", pr, WP.values, "")))
-  })?;
+  c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, parse_wasi_profile)?;
   c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
   c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));
   c.wasm_inject.extend(p.vals_iter("wasm-inject").map(str::to_owned));

@@ -53,7 +53,7 @@ pub(super) fn take_lexopt_val(parser: &mut lexopt::Parser, is_short: bool, cmd: 
 /// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   let (mut globals, mut out) = (GlobalOptions::default(), Vec::with_capacity(args.len()));
-  let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd) = (None::<usize>, None::<&'static CmdOptIndex>, false);
+  let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd, mut seen_cmd_pos) = (None::<usize>, None::<&'static CmdOptIndex>, false, false);
   let mut parser = lexopt_parser(args);
   let mut kept = String::new();
   loop {
@@ -81,6 +81,15 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
             break;
           };
           (seen_cmd, active_cmd_idx, active_opt_idx) = (true, Some(ci), Some(opt_index_for_idx(ci)));
+        } else if !seen_cmd_pos {
+          seen_cmd_pos = true;
+          if active_cmd_idx.is_some_and(|ci| CMD_SPECS[ci].name == "run") && is_wasm_target_path(&tok) {
+            out.push(tok);
+            if let Some(raw) = parser.try_raw_args() {
+              out.extend(raw.map(os_to_string));
+            }
+            break;
+          }
         }
         out.push(tok);
       }

@@ -351,6 +351,19 @@ mod app {
         (o.config.mode, o.config.env) = (Some(env.mode.clone()), o.env.clone());
         launch_dev("dev", *o, &env, out_opts, c_err);
       }
+      CliAction::RunWasm(o) => {
+        vdiag(out_opts, "run", format!("wasm={} args={:?}", o.wasm_path, o.guest_args));
+        let out = run_async(run_wasm_command(&o), c_err).unwrap_or_else(|e| die("run", e, c_err));
+        if !out.stdout.is_empty() {
+          let mut stdout = std::io::stdout().lock();
+          stdout.write_all(&out.stdout).and_then(|()| stdout.flush()).unwrap_or_else(|e| die("run", e, c_err));
+        }
+        if !out.stderr.is_empty() {
+          let mut stderr = std::io::stderr().lock();
+          stderr.write_all(&out.stderr).and_then(|()| stderr.flush()).unwrap_or_else(|e| die("run", e, c_err));
+        }
+        exit_if(out.exit_code);
+      }
       CliAction::Run(mut r) => {
         let cp = r.config.path.clone();
         let env = load_env(&cp, &r.env, quiet, c_err);

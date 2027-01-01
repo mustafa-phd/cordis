@@ -218,6 +218,7 @@ const WS: OptSpec = OptSpec::ml("wasm", None, "path", "Load .wasm plugin");
 const WM: OptSpec = OptSpec::ml("wasm-manifest", None, "path", "Explicit .wasm manifest");
 const WI: OptSpec = OptSpec::ml("wasm-inject", None, "svc", "Inject host service");
 const EA: OptSpec = OptSpec::ml("env-allow", None, "key", "Allow env var for WASM");
+const WASI_ENV: OptSpec = OptSpec::ml("env", None, "KEY=VALUE", "Set env var for standalone WASI component (repeatable)");
 const TK: OptSpec = OptSpec::ml("trust-key", None, "path", "Trusted ML-DSA-65 pubkey, trust store, or dir (repeatable)");
 const TS: OptSpec = OptSpec::ml("trust-store", None, "path", "Trusted ML-DSA-65 postcard trust store (repeatable)");
 const UW: OptSpec = OptSpec::fl("allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
@@ -316,7 +317,7 @@ const ADD_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
-const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
+const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
 const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
@@ -387,7 +388,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
   cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
   cmd("add", &[], &[], "cordis add [name] [options]", "Add a WASM plugin to an existing Cordis project", ADD_O),
-  cmd("run", &["start"], &[], "cordis run [config] [options]", "Start a Cordis application", RUN_O),
+  cmd("run", &["start"], &[], "cordis run [config | wasm] [options] [-- args...]", "Start a Cordis application or run a standalone WASI component", RUN_O),
   cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
   cmd(
     "build",
@@ -459,6 +460,19 @@ pub(crate) fn validate_open_path(raw: &str) -> Result<&str, String> {
   ensure(!trimmed.contains('\\'), || inv("backslashes are not allowed"))?;
   ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || inv("expected a relative path"))?;
   Ok(trimmed)
+}
+
+pub(crate) fn is_wasm_target_path(path: &str) -> bool {
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  {
+    cordis_package_wasm::is_wasm_path(path)
+  }
+  #[cfg(not(all(feature = "runtime", not(target_arch = "wasm32"))))]
+  {
+    let s = path.split('#').next().unwrap_or(path);
+    let clean = s.split('?').next().unwrap_or(s).trim();
+    clean.len() >= 5 && clean.as_bytes()[clean.len() - 5..].eq_ignore_ascii_case(b".wasm")
+  }
 }
 
 mod parse;
