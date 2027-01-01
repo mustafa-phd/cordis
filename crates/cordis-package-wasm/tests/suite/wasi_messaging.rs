@@ -1802,3 +1802,66 @@ async fn wasi_messaging_snapshot_wildcard_cache_invalidation_and_concurrent_fano
   drop(sub_r1);
   broker.disconnect(&conn).await.expect("disconnect");
 }
+
+#[test]
+fn wasi_messaging_topic_matcher_pattern_subsumption_and_queue_group_validation() {
+  // 1. `events.>` subsumes narrower wildcard and concrete patterns, rejects broader/disjoint ones.
+  let m_gt = MessagingTopicMatcher::compile(["events.>"]).expect("compile events.>");
+  assert!(m_gt.is_pattern_allowed("events.*"));
+  assert!(m_gt.is_pattern_allowed("events.us.>"));
+  assert!(m_gt.is_pattern_allowed("events.us.*"));
+  assert!(m_gt.is_pattern_allowed("events.us.created"));
+  assert!(m_gt.is_pattern_allowed("events.>"));
+  assert!(!m_gt.is_pattern_allowed("events"));
+  assert!(!m_gt.is_pattern_allowed(">"));
+  assert!(!m_gt.is_pattern_allowed("*.*"));
+  assert!(!m_gt.is_pattern_allowed("admin.>"));
+
+  // 2. `events.*` and `events.*.>` reject `events.>`.
+  let m_star = MessagingTopicMatcher::compile(["events.*"]).expect("compile events.*");
+  assert!(m_star.is_pattern_allowed("events.*"));
+  assert!(m_star.is_pattern_allowed("events.created"));
+  assert!(!m_star.is_pattern_allowed("events.>"));
+  assert!(!m_star.is_pattern_allowed("events.*.*"));
+  assert!(!m_star.is_pattern_allowed("events"));
+
+  let m_star_gt = MessagingTopicMatcher::compile(["events.*.>"]).expect("compile events.*.>");
+  assert!(m_star_gt.is_pattern_allowed("events.us.>"));
+  assert!(m_star_gt.is_pattern_allowed("events.*.>"));
+  assert!(m_star_gt.is_pattern_allowed("events.*.*"));
+  assert!(m_star_gt.is_pattern_allowed("events.us.created"));
+  assert!(!m_star_gt.is_pattern_allowed("events.>"));
+  assert!(!m_star_gt.is_pattern_allowed("events.*"));
+  assert!(!m_star_gt.is_pattern_allowed("events.us"));
+
+  // 3. Exact-only and empty matchers.
+  let m_exact = MessagingTopicMatcher::compile(["orders.created"]).expect("compile exact");
+  assert!(m_exact.is_pattern_allowed("orders.created"));
+  assert!(!m_exact.is_pattern_allowed("orders.*"));
+  assert!(!m_exact.is_pattern_allowed("orders.>"));
+  assert!(!MessagingTopicMatcher::empty().is_pattern_allowed("orders.created"));
+
+  // 4. Root `>` subsumes all valid patterns, rejects malformed patterns, and `is_allowed` stays strict.
+  let m_all = MessagingTopicMatcher::compile([">"]).expect("compile >");
+  assert!(m_all.is_pattern_allowed("a"));
+  assert!(m_all.is_pattern_allowed("*"));
+  assert!(m_all.is_pattern_allowed(">"));
+  assert!(m_all.is_pattern_allowed("a.*.>"));
+  assert!(!m_all.is_pattern_allowed(""));
+  assert!(!m_all.is_pattern_allowed("a..b"));
+  assert!(!m_all.is_pattern_allowed(">.a"));
+  assert!(!m_all.is_pattern_allowed("a*"));
+  assert!(!m_all.is_pattern_allowed("a b"));
+  assert!(m_all.is_allowed("events.created"));
+  assert!(!m_all.is_allowed("events.*"), "is_allowed must stay strict for concrete topics");
+  assert!(!m_all.is_allowed("events.>"), "is_allowed must stay strict for concrete topics");
+  assert!(!m_all.is_allowed(">"), "is_allowed must stay strict for concrete topics");
+
+  // 5. Public `validate_queue_group` validation.
+  assert!(cordis_package_wasm::validate_queue_group("workers").is_ok());
+  assert!(cordis_package_wasm::validate_queue_group("pool-1.us").is_ok());
+  assert!(cordis_package_wasm::validate_queue_group("").is_err());
+  assert!(cordis_package_wasm::validate_queue_group("bad group").is_err());
+  assert!(cordis_package_wasm::validate_queue_group("bad\0group").is_err());
+  assert!(cordis_package_wasm::validate_queue_group(&"g".repeat(257)).is_err());
+}

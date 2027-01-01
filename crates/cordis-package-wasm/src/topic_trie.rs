@@ -53,8 +53,8 @@ pub fn validate_messaging_topic_pattern(pattern: &str) -> Result<(), String> {
   Ok(())
 }
 
-#[cfg(all(feature = "wasi-cloud", not(target_arch = "wasm32")))]
-pub(crate) fn validate_queue_group(group: &str) -> Result<(), String> {
+/// Validates a `wasi:messaging` queue group name.
+pub fn validate_queue_group(group: &str) -> Result<(), String> {
   validate_topic_base(group, "queue group")
 }
 
@@ -314,6 +314,34 @@ impl<V> TopicTrie<V> {
     let (seg, rest) = split_first_segment(remaining);
     match rest {
       Some(next) => node.children.get(seg).is_some_and(|c| Self::any_wildcard(c, next)) || node.star.as_deref().is_some_and(|s| Self::any_wildcard(s, next)),
+      None => node.children.get(seg).is_some_and(|c| c.value.is_some()) || node.star.as_deref().is_some_and(|s| s.value.is_some()),
+    }
+  }
+
+  /// Zero-allocation short-circuiting wildcard subsumption check (assumes `pattern` is a validated topic pattern).
+  pub(crate) fn subsumes_pattern(&self, pattern: &str) -> bool {
+    if self.wildcard_count == 0 {
+      return false;
+    }
+    self.wildcard_root.as_deref().is_some_and(|root| Self::any_subsumes_pattern(root, pattern))
+  }
+
+  fn any_subsumes_pattern(node: &TrieNode<V>, remaining: &str) -> bool {
+    if node.gt.is_some() {
+      return true;
+    }
+    let (seg, rest) = split_first_segment(remaining);
+    if seg == ">" {
+      return false;
+    }
+    if seg == "*" {
+      return match rest {
+        Some(next) => node.star.as_deref().is_some_and(|s| Self::any_subsumes_pattern(s, next)),
+        None => node.star.as_deref().is_some_and(|s| s.value.is_some()),
+      };
+    }
+    match rest {
+      Some(next) => node.children.get(seg).is_some_and(|c| Self::any_subsumes_pattern(c, next)) || node.star.as_deref().is_some_and(|s| Self::any_subsumes_pattern(s, next)),
       None => node.children.get(seg).is_some_and(|c| c.value.is_some()) || node.star.as_deref().is_some_and(|s| s.value.is_some()),
     }
   }

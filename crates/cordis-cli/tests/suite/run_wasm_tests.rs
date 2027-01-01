@@ -677,3 +677,116 @@ async fn run_wasm_command_with_io_enforces_manifest_allowed_env_ceiling() {
   .expect_err("disallowed --env key must fail against manifest ceiling");
   assert!(err.contains("capability denied") && err.contains("SECRET_KEY") && err.contains("allowed_env"), "unexpected error: {err}");
 }
+
+fn large_memory_wasi_component_wasm(pages: u32) -> Vec<u8> {
+  let wat = format!(
+    r#"
+    (component
+      (core module $m
+        (memory {pages})
+        (func (export "run") (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $m))
+      {WAT_CLI_RUN_EXPORT}
+    )
+  "#
+  );
+  wat::parse_str(&wat).expect("parse large-memory WASI component WAT")
+}
+
+#[tokio::test]
+async fn run_wasm_promotes_manifest_profile_and_clamps_explicit_cli_profile() {
+  let dir = TempDir::new("cordis-run-wasm-profile-promote");
+  let big_mem_path = dir.path().join("big-mem.wasm");
+  let manifest_path = dir.path().join("big-mem.manifest.postcard");
+  // 300 pages = 19.2 MiB (> 16 MiB Minimal limit, < 64 MiB Standard limit).
+  wr(&big_mem_path, large_memory_wasi_component_wasm(300));
+
+  let mut std_manifest = cordis_package_wasm::WasmPluginManifest::new("big-mem-tool");
+  std_manifest.profile = Some(cordis_package_wasm::WasmResourceProfile::Standard);
+  wr(&manifest_path, postcard::to_allocvec(&std_manifest).unwrap());
+
+  // 1. Omitted --wasm-profile promotes to manifest.profile (Standard) and succeeds.
+  let ok_out = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_manifest: Some(ps(&manifest_path)), wasm_profile: None, allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect("omitted --wasm-profile must promote to Standard manifest profile");
+  assert_eq!(ok_out.exit_code, 0);
+
+  // 2. Sidecar manifest also promotes when --wasm-profile and --wasm-manifest are omitted.
+  let sidecar_path = dir.path().join("big-mem.wasm.postcard");
+  wr(&sidecar_path, postcard::to_allocvec(&std_manifest).unwrap());
+  let sidecar_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_profile: None, allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect("sidecar Standard manifest must promote when --wasm-profile is omitted");
+  assert_eq!(sidecar_out.exit_code, 0);
+
+  // 3. Explicit --wasm-profile minimal still clamps Standard manifest back to Minimal ceiling.
+  let clamped_err = run_wasm_command_with_io(
+    &RunWasmOptions {
+      wasm_path: ps(&big_mem_path),
+      wasm_manifest: Some(ps(&manifest_path)),
+      wasm_profile: Some(cordis_package_wasm::WasmResourceProfile::Minimal),
+      allow_unsigned_wasm: true,
+      ..Default::default()
+    },
+    None,
+    None,
+  )
+  .await
+  .expect_err("explicit --wasm-profile minimal must clamp Standard manifest");
+  assert!(clamped_err.contains("memory") || clamped_err.contains("limit") || clamped_err.contains("instantiate"), "unexpected error: {clamped_err}");
+
+  // 4. Invalid manifest limit overrides fail fast before execution.
+  let mut bad_manifest = cordis_package_wasm::WasmPluginManifest::new("bad-limits");
+  bad_manifest.limits = Some(cordis_package_wasm::WasmManifestLimits { max_memory_bytes: Some(0), ..Default::default() });
+  let bad_manifest_path = dir.path().join("bad-limits.postcard");
+  wr(&bad_manifest_path, postcard::to_allocvec(&bad_manifest).unwrap());
+  assert_err_contains(
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_manifest: Some(ps(&bad_manifest_path)), allow_unsigned_wasm: true, ..Default::default() }, None, None).await,
+    "max_memory_bytes",
+  );
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn cordis_binary_run_wasm_applies_manifest_max_payload_bytes_to_piped_stdin() {
+  let dir = TempDir::new("cordis-run-wasm-stdin-limit");
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let echo_path = dir.path().join("echo.wasm");
+  let manifest_path = dir.path().join("echo.manifest.postcard");
+  wr(&echo_path, echo_wasi_component_wasm());
+
+  let mut manifest = cordis_package_wasm::WasmPluginManifest::new("stdin-bounded");
+  manifest.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(256), ..Default::default() });
+  wr(&manifest_path, postcard::to_allocvec(&manifest).unwrap());
+
+  // 1. Piped stdin within manifest max_payload_bytes (256) succeeds.
+  let mut ok_child = Command::new(bin)
+    .args(["run", "--allow-unsigned-wasm", "--wasm-manifest", manifest_path.to_str().unwrap(), echo_path.to_str().unwrap()])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  ok_child.stdin.take().unwrap().write_all(b"12345678").unwrap();
+  let ok_out = ok_child.wait_with_output().unwrap();
+  assert_eq!(ok_out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&ok_out.stderr));
+  assert!(String::from_utf8_lossy(&ok_out.stdout).starts_with("stdin=12345678\n"));
+
+  // 2. Piped stdin exceeding manifest max_payload_bytes (256) fails with clear size error.
+  let mut err_child = Command::new(bin)
+    .args(["run", "--allow-unsigned-wasm", "--wasm-manifest", manifest_path.to_str().unwrap(), echo_path.to_str().unwrap()])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+  let _ = err_child.stdin.take().unwrap().write_all(&[b'x'; 300]);
+  let err_out = err_child.wait_with_output().unwrap();
+  assert_eq!(err_out.status.code(), Some(1));
+  assert!(String::from_utf8_lossy(&err_out.stderr).contains("256 bytes"), "unexpected stderr: {}", String::from_utf8_lossy(&err_out.stderr));
+}

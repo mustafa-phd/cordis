@@ -4,13 +4,42 @@ use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
 use cordis_core::{Context, FiberOptions};
 use cordis_fs::resolve_relative_path;
 use cordis_package_wasm::{
-  CapabilitySource, CompileOptions, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmSource,
-  WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source,
+  CapabilitySource, CompileOptions, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
+  WasmResourceLimits, WasmSource, WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+struct ResolvedStandaloneWasm {
+  base_dir: PathBuf,
+  wasm_path: PathBuf,
+  manifest: Option<WasmPluginManifest>,
+  loader_limits: WasmResourceLimits,
+  effective_limits: WasmResourceLimits,
+}
+
+fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWasm, String> {
+  let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+  let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
+  let manifest = match opts.wasm_manifest.as_deref() {
+    Some(mp) => Some(load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?),
+    None => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+  };
+  let effective_profile = opts.wasm_profile.or_else(|| manifest.as_ref().and_then(|m| m.profile)).unwrap_or_default();
+  let mut loader_limits = WasmResourceLimits::from_profile(effective_profile);
+  loader_limits.wasi_allow_stdin = true;
+  loader_limits.wasi_allow_stdout = true;
+  loader_limits.wasi_allow_stderr = true;
+  loader_limits.wasi_allow_args = true;
+  loader_limits.wasi_allow_env = true;
+  let effective_limits = match manifest.as_ref() {
+    Some(m) => loader_limits.apply_manifest_profile_and_limits(m.profile, m.limits.as_ref()).map_err(|e| e.to_string())?,
+    None => loader_limits.clone(),
+  };
+  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, manifest, loader_limits, effective_limits })
+}
 
 fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
   let stdin = std::io::stdin();
@@ -28,21 +57,22 @@ fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
 
 /// Runs a standalone `wasi:cli/run@0.2.x` component using piped host stdin (when non-TTY) and host env.
 pub async fn run_wasm_command(opts: &RunWasmOptions) -> Result<WasiCommandOutput, String> {
-  let max_stdin = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or_default()).max_payload_bytes;
+  let resolved = resolve_standalone_wasm(opts)?;
+  let max_stdin = resolved.effective_limits.max_payload_bytes;
   let stdin = crate::blocking(move || read_piped_stdin(max_stdin), |e| format!("stdin read task failed: {e}")).await?;
-  run_wasm_command_with_io(opts, stdin, None).await
+  run_wasm_command_resolved(opts, resolved, stdin, None).await
 }
 
 /// Runs a standalone `wasi:cli/run@0.2.x` component with explicit stdin bytes and optional host env map.
 pub async fn run_wasm_command_with_io(opts: &RunWasmOptions, stdin: Option<Vec<u8>>, host_env: Option<&BTreeMap<String, String>>) -> Result<WasiCommandOutput, String> {
-  let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-  let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
+  let resolved = resolve_standalone_wasm(opts)?;
+  run_wasm_command_resolved(opts, resolved, stdin, host_env).await
+}
+
+async fn run_wasm_command_resolved(opts: &RunWasmOptions, resolved: ResolvedStandaloneWasm, stdin: Option<Vec<u8>>, host_env: Option<&BTreeMap<String, String>>) -> Result<WasiCommandOutput, String> {
+  let ResolvedStandaloneWasm { base_dir, wasm_path, manifest, loader_limits, effective_limits: _ } = resolved;
   let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
   let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
-  let manifest = match opts.wasm_manifest.as_deref() {
-    Some(mp) => Some(load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?),
-    None => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
-  };
 
   let mut merged_env = BTreeMap::new();
   for key in &opts.env_allow {
@@ -71,19 +101,12 @@ pub async fn run_wasm_command_with_io(opts: &RunWasmOptions, stdin: Option<Vec<u
     }
   }
 
-  let mut limits = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or_default());
-  limits.wasi_allow_stdin = true;
-  limits.wasi_allow_stdout = true;
-  limits.wasi_allow_stderr = true;
-  limits.wasi_allow_args = true;
-  limits.wasi_allow_env = true;
-
   let mut wasi_policy = WasmWasiPolicy::bounded_logger().with_stdin(true);
   wasi_policy.preopened_dirs = resolved_preopened_dirs;
 
   let effective_allowed_env: Vec<String> =
     opts.env_allow.iter().map(String::as_str).chain(opts.env.iter().map(|(k, _)| k.as_str())).map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).collect();
-  let mut loader = WasmPluginLoader::new(limits)
+  let mut loader = WasmPluginLoader::new(loader_limits)
     .map_err(|e| format!("failed to initialize WASM loader: {e}"))?
     .with_wasi_policy(wasi_policy)
     .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict })

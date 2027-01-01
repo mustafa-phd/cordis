@@ -51,6 +51,21 @@ impl MessagingTopicMatcher {
     validate_messaging_topic(topic).is_ok() && self.trie.matches_wildcard(topic)
   }
 
+  /// Returns `true` if concrete topic or wildcard `pattern` is subsumed by this matcher.
+  #[inline]
+  pub fn is_pattern_allowed(&self, pattern: &str) -> bool {
+    if self.trie.is_empty() {
+      return false;
+    }
+    if self.trie.contains_exact(pattern) {
+      return true;
+    }
+    if self.trie.wildcard_count() == 0 {
+      return false;
+    }
+    validate_messaging_topic_pattern(pattern).is_ok() && self.trie.subsumes_pattern(pattern)
+  }
+
   /// Alias for [`Self::is_allowed`] for ergonomic exact and wildcard checks.
   #[inline]
   pub fn contains(&self, topic: &str) -> bool {

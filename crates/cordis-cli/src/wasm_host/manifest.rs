@@ -1,4 +1,4 @@
-use super::{DeclarativeWasiHttpRoute, cerr, decl_name, wasm_stem};
+use super::{DeclarativeWasiHttpRoute, DeclarativeWasiMessagingTopic, cerr, decl_name, wasm_stem};
 #[cfg(feature = "template")]
 use crate::env::validate_rel_path;
 use crate::{MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_MANIFEST_FILE_BYTES, MAX_MANIFEST_YAML_EXPANDED_BYTES, ensure};
@@ -496,33 +496,69 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
     })
     .collect()
 }
-pub fn parse_decl_wasi_messaging_topics(decl: &ConfigValue) -> Result<Vec<String>, CoreError> {
+fn parse_decl_wasi_messaging_topic_entry(item: &ConfigValue) -> Result<(&str, Option<&str>), CoreError> {
+  match item {
+    ConfigValue::String(s) => Ok((s.as_str(), None)),
+    ConfigValue::Object(obj) => {
+      let topic = match obj.get("topic") {
+        Some(ConfigValue::String(s)) => s.as_str(),
+        Some(other) => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string for topic, got {}", other.kind()))),
+        None => return Err(cerr("WASI_MESSAGING_TOPIC_INVALID: missing required `topic` field")),
+      };
+      let queue_group = match obj.get("queue_group").or_else(|| obj.get("queueGroup")) {
+        None | Some(ConfigValue::Null) => None,
+        Some(ConfigValue::String(g)) => Some(g.as_str()),
+        Some(other) => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string for queue_group, got {}", other.kind()))),
+      };
+      Ok((topic, queue_group))
+    }
+    other => Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string or object, got {}", other.kind()))),
+  }
+}
+pub fn parse_decl_wasi_messaging_topics(decl: &ConfigValue) -> Result<Vec<DeclarativeWasiMessagingTopic>, CoreError> {
+  let default_group = match [Some(decl), decl.get("manifest")].into_iter().flatten().find_map(|v| ["messaging_queue_group", "messagingQueueGroup"].into_iter().find_map(|k| v.get(k))) {
+    None | Some(ConfigValue::Null) => None,
+    Some(ConfigValue::String(g)) => {
+      cordis_package_wasm::validate_queue_group(g).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
+      Some(g.as_str())
+    }
+    Some(other) => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string for messaging_queue_group, got {}", other.kind()))),
+  };
   let Some(raw) = [Some(decl), decl.get("manifest")].into_iter().flatten().find_map(|v| ["messaging_topics", "messagingTopics"].into_iter().find_map(|k| v.get(k))) else {
     return Ok(Vec::new());
   };
-  let raw_topics: Vec<&str> = match raw {
+  let entries: Vec<(&str, Option<&str>)> = match raw {
     ConfigValue::Null => return Ok(Vec::new()),
-    ConfigValue::String(s) => vec![s.as_str()],
-    ConfigValue::Array(xs) => xs.iter().map(|it| it.as_str().ok_or_else(|| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string, got {}", it.kind())))).collect::<Result<_, _>>()?,
-    other => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string or array of strings, got {}", other.kind()))),
+    ConfigValue::String(_) | ConfigValue::Object(_) => vec![parse_decl_wasi_messaging_topic_entry(raw)?],
+    ConfigValue::Array(xs) => xs.iter().map(parse_decl_wasi_messaging_topic_entry).collect::<Result<_, _>>()?,
+    other => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string, object, or array, got {}", other.kind()))),
   };
-  let mut seen = HashSet::with_capacity(raw_topics.len());
-  let mut out = Vec::with_capacity(raw_topics.len());
-  for raw_topic in raw_topics {
-    cordis_package_wasm::validate_messaging_topic(raw_topic).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
-    if seen.insert(raw_topic) {
-      out.push(raw_topic.to_owned());
+  let mut seen = HashSet::with_capacity(entries.len());
+  let mut out = Vec::with_capacity(entries.len());
+  for (raw_topic, entry_group) in entries {
+    cordis_package_wasm::validate_messaging_topic_pattern(raw_topic).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
+    let queue_group = match entry_group {
+      Some(g) => {
+        cordis_package_wasm::validate_queue_group(g).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
+        Some(g)
+      }
+      None => default_group,
+    };
+    if seen.insert((raw_topic, queue_group)) {
+      out.push(DeclarativeWasiMessagingTopic { topic: raw_topic.to_owned(), queue_group: queue_group.map(str::to_owned) });
     }
   }
   Ok(out)
 }
-pub fn validate_decl_wasi_messaging_topics(topics: &[String], manifest: &WasmPluginManifest) -> Result<(), CoreError> {
+pub fn validate_decl_wasi_messaging_topics(topics: &[DeclarativeWasiMessagingTopic], manifest: &WasmPluginManifest) -> Result<(), CoreError> {
   if topics.is_empty() {
     return Ok(());
   }
   let matcher = cordis_package_wasm::MessagingTopicMatcher::compile(manifest.allowed_messaging_topics.iter().map(String::as_str)).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
-  for topic in topics {
-    ensure(matcher.is_allowed(topic), || cerr(format!("WASI_MESSAGING_TOPIC_DENIED: messaging topic `{topic}` is not allowed by allowed_messaging_topics for `{}`", manifest.name)))?;
+  for entry in topics {
+    ensure(matcher.is_pattern_allowed(&entry.topic), || {
+      cerr(format!("WASI_MESSAGING_TOPIC_DENIED: messaging topic `{}` is not allowed by allowed_messaging_topics for `{}`", entry.topic, manifest.name))
+    })?;
   }
   Ok(())
 }
