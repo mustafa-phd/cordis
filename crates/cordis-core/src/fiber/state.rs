@@ -5,7 +5,7 @@ use crate::{
   events::{EventBus, HookEntry},
   inspect::{DependencyEdge, FiberInfo},
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
-  service::{BindingChain, BindingChainIds, ReservedSlot, ServiceBinding},
+  service::{BindingChain, BindingChainIds, ReservedSlot, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortSignal, AnyArc, Chain, CoreError, EffectLabel, IdPath, Key, RealmMap, catch_sync,
     lock::{read, write},
@@ -427,6 +427,14 @@ impl Fiber {
   #[inline]
   pub(crate) fn attach_event_hook(&self, ctx: &Context, bus: Arc<EventBus>, entry: Arc<HookEntry>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::EventHook { bus, entry }, label, true)
+  }
+  #[inline]
+  pub(crate) fn attach_multi_service(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::MultiService { svcs, name, realm, id }, EffectLabel::Borrowed("dispose"), true)
+  }
+  #[inline]
+  pub(crate) fn attach_decorator(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::Decorator { svcs, name, realm, id, ctx: ctx.clone() }, EffectLabel::Borrowed("dispose"), true)
   }
   #[inline]
   fn detach_direct_child(parent: &FiberInner, child_id: u64, key: Key) {

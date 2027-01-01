@@ -1,6 +1,8 @@
 use super::state::{DisposableSlot, Fiber, FiberInner, FiberState};
 use crate::{
+  context::Context,
   events::{AsyncNext, EventBus, HookEntry},
+  reflect::RealmId,
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AnyArc, CoreError, DropGuard, EffectLabel, Key, catch_async_res, catch_sync,
@@ -84,7 +86,15 @@ pub(super) enum InternalDisposer {
   Provider { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
   ChildFiber(Fiber),
   EventHook { bus: Arc<EventBus>, entry: Arc<HookEntry> },
+  MultiService { svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64 },
+  Decorator { svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64, ctx: Context },
   ScopeStore(Arc<ScopeStore>),
+}
+impl InternalDisposer {
+  #[inline(always)]
+  pub(super) fn is_sync(&self) -> bool {
+    matches!(self, Self::User(DisposerFn::Sync(_)) | Self::EventHook { .. } | Self::MultiService { .. } | Self::Decorator { .. })
+  }
 }
 
 #[derive(Default)]
@@ -247,6 +257,14 @@ impl EffectEntry {
         _ = bus.dispose_hook(&entry);
         SyncDisposerResult::Ok
       }
+      Some(InternalDisposer::MultiService { svcs, name, realm, id }) => {
+        svcs.remove_multi(&name, realm, id);
+        SyncDisposerResult::Ok
+      }
+      Some(InternalDisposer::Decorator { svcs, name, realm, id, ctx }) => match svcs.dispose_decorator(&ctx, &name, realm, id) {
+        Ok(()) => SyncDisposerResult::Ok,
+        Err(e) => SyncDisposerResult::Err(e),
+      },
       Some(InternalDisposer::Provider { svcs, binding }) if matches!(mode, SyncMode::Fallback) => {
         let (name, realm, _, _) = binding.key_info();
         _ = svcs.unregister_binding(&binding, false, None).0.then(|| svcs.wake_contenders(name, realm));
@@ -381,7 +399,8 @@ impl EffectEntry {
       }
       let cs = lock(&c.state);
       let ok = match (&cs.disposer, child_depth) {
-        (Some(InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. }) | None, _) => true,
+        (Some(d), _) if d.is_sync() => true,
+        (None, _) => true,
         (Some(InternalDisposer::ScopeStore(store)), _) => store.is_sync_disposable(),
         (Some(InternalDisposer::ChildFiber(child)), Some(depth)) => !depth.is_some_and(|d| d > 64) && cs.children.is_empty() && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
         _ => false,

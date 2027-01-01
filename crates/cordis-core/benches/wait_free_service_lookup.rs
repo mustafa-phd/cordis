@@ -721,6 +721,7 @@ fn main() {
   );
 
   run_bail_and_collect_benchmarks(&rt);
+  run_multi_and_decorator_benchmarks();
 }
 
 fn bench_med_p99(rounds: usize, iters: u64, mut f: impl FnMut()) -> (f64, f64) {
@@ -821,4 +822,87 @@ fn run_bail_and_collect_benchmarks(rt: &tokio::runtime::Runtime) {
   for (name, med, p99) in &res {
     eprintln!("  {name:<24} med={med:10.2}  p99={p99:10.2} ns/op");
   }
+}
+
+fn run_multi_and_decorator_benchmarks() {
+  struct MultiBenchSvc(u64);
+  impl Service for MultiBenchSvc {
+    const NAME: &'static str = "bench-multi-svc";
+    type Metadata = ();
+  }
+  struct DecTransSvc(u64);
+  impl Service for DecTransSvc {
+    const NAME: &'static str = "bench-dec-trans-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let _m1 = root.provide_multi(Arc::new(MultiBenchSvc(1))).unwrap();
+  let _m2 = root.provide_multi(Arc::new(MultiBenchSvc(2))).unwrap();
+  let _m3 = root.provide_multi(Arc::new(MultiBenchSvc(3))).unwrap();
+
+  const READ_ITERS: u64 = 500_000;
+  let t = Instant::now();
+  let mut acc = 0u64;
+  for _ in 0..READ_ITERS {
+    acc = acc.wrapping_add(root.with_multi_services::<MultiBenchSvc, _>(|s| s[0].0).unwrap());
+  }
+  black_box(acc);
+  let st_multi_ns = t.elapsed().as_nanos() as f64 / READ_ITERS as f64;
+
+  let mt_multi_ns = {
+    let threads = 8usize;
+    let iters = 250_000u64;
+    let t = Instant::now();
+    std::thread::scope(|s| {
+      for _ in 0..threads {
+        let r = root.clone();
+        s.spawn(move || {
+          let mut a = 0u64;
+          for _ in 0..iters {
+            a = a.wrapping_add(r.with_multi_services::<MultiBenchSvc, _>(|v| v.len() as u64).unwrap());
+          }
+          black_box(a);
+        });
+      }
+    });
+    t.elapsed().as_nanos() as f64 / (iters as f64)
+  };
+  let mt_multi_mops = (8.0 * 1e3) / mt_multi_ns;
+
+  let _tr = root.provide_transient(|_| Ok(Arc::new(DecTransSvc(1)))).unwrap();
+  let _dec = root.decorate::<DecTransSvc, _>(|prev, _| Ok(Arc::new(DecTransSvc(prev.0 + 1)))).unwrap();
+  const DEC_ITERS: u64 = 200_000;
+  let t = Instant::now();
+  let mut dacc = 0u64;
+  for _ in 0..DEC_ITERS {
+    dacc = dacc.wrapping_add(root.service::<DecTransSvc>().unwrap().0);
+  }
+  black_box(dacc);
+  let st_dec_trans_ns = t.elapsed().as_nanos() as f64 / DEC_ITERS as f64;
+
+  const CHURN_ITERS: usize = 10_000;
+  let churn_root = Context::new();
+  let svc = Arc::new(MultiBenchSvc(7));
+  let t = Instant::now();
+  for _ in 0..CHURN_ITERS {
+    let d = churn_root.provide_multi(Arc::clone(&svc)).unwrap();
+    d.dispose_sync().unwrap();
+  }
+  let multi_churn_ms = t.elapsed().as_secs_f64() * 1e3;
+
+  let dec_root = Context::new();
+  let _base = dec_root.provide(Arc::new(DecTransSvc(1))).unwrap();
+  let t = Instant::now();
+  for _ in 0..CHURN_ITERS {
+    let d = dec_root.decorate::<DecTransSvc, _>(|prev, _| Ok(Arc::new(DecTransSvc(prev.0 + 1)))).unwrap();
+    d.dispose_sync().unwrap();
+  }
+  let dec_churn_ms = t.elapsed().as_secs_f64() * 1e3;
+
+  eprintln!(
+    "\nmulti-service & decorator benchmark:\n  1T multi_services (borr): {st_multi_ns:.2} ns/call ({:.2} Mops/s)\n  8T multi_services (borr): {mt_multi_ns:.2} ns/call ({mt_multi_mops:.2} Mops/s)\n  1T decorated transient:   {st_dec_trans_ns:.2} ns/call ({:.2} Mops/s)\n  10k multi reg+disp:       {multi_churn_ms:.3} ms\n  10k decorator reg+disp:   {dec_churn_ms:.3} ms",
+    1e3 / st_multi_ns,
+    1e3 / st_dec_trans_ns,
+  );
 }

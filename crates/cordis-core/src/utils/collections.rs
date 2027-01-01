@@ -185,6 +185,19 @@ impl IdPath {
       Self::Many(s) => Self::Many(s.iter().copied().chain([id]).collect()),
     }
   }
+  #[inline]
+  pub(crate) fn parent(&self) -> Self {
+    match self {
+      Self::Empty | Self::One(_) => Self::Empty,
+      Self::Two([a, _]) => Self::One(*a),
+      Self::Many(s) => match &s[..s.len() - 1] {
+        [] => Self::Empty,
+        [a] => Self::One(*a),
+        [a, b] => Self::Two([*a, *b]),
+        rest => Self::Many(Arc::from(rest)),
+      },
+    }
+  }
   #[inline(always)]
   pub(crate) fn is_ancestor_of(&self, other: &Self) -> bool {
     let (a, b): (&[u64], &[u64]) = (self, other);

@@ -13,7 +13,7 @@ use std::{
   collections::BTreeMap,
   sync::{
     Arc, LazyLock, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
 };
@@ -57,6 +57,7 @@ impl HookHandler {
 
 pub(crate) struct HookEntry {
   pub(super) state: AtomicUsize,
+  pub(super) meta_flags: AtomicU8,
   pub(super) chain_key: AtomicU64,
   pub(super) is_root: bool,
   pub(super) global: bool,

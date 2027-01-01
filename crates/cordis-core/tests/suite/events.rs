@@ -10358,7 +10358,7 @@ async fn trace_dropped_log_overlapping_windows_clear_and_overflow_fail_closed() 
   assert_eq!(scope_a.event_trace_report().dropped_dispatches, 4200);
   assert_eq!(scope_b.event_trace_report().dropped_dispatches, 0);
 
-  // Create >8,192 distinct child scopes and drop 1 event from each to trigger overflow_untracked fail-closed reporting.
+  // Create >8,192 distinct child scopes and drop 1 event from each to trigger parent-scope overflow aggregation.
   let probe_scope = root.with_child_scope();
   root.clear_event_trace();
   for i in 0..8300u32 {
@@ -10366,7 +10366,9 @@ async fn trace_dropped_log_overlapping_windows_clear_and_overflow_fail_closed() 
     sc.emit::<RingEv>(&i).unwrap();
   }
   let probe_rep = probe_scope.event_trace_report();
-  assert!(probe_rep.is_truncated() && probe_rep.dropped_dispatches > 0, "must fail closed when overflow_untracked > 0");
+  assert_eq!(probe_rep.dropped_dispatches, 0, "sibling scope must not inherit unrelated overflow drops");
+  let root_rep = root.event_trace_report();
+  assert_eq!(root_rep.dropped_dispatches, 8300, "parent scope must receive all overflow drops from its children");
 }
 
 #[tokio::test]
@@ -10955,4 +10957,277 @@ fn lifecycle_meta_events_lazy_producer_start_and_stop() {
   assert!(running.load(Ordering::SeqCst) && starts.load(Ordering::SeqCst) == 2);
   s3.dispose_sync().unwrap();
   assert!(!running.load(Ordering::SeqCst) && stops.load(Ordering::SeqCst) == 2);
+}
+
+#[tokio::test]
+async fn meta_events_fiber_subtree_isolation_lazy_skip_and_error_surfacing() {
+  use cordis_core::{Component, EffectOutput};
+  cordis_core::event_key!(IsoEv => "meta/iso-ev", i32);
+
+  let root = RootHandle::new();
+  let (a_new, a_rem) = (log_new::<String>(), log_new::<String>());
+  let (b_new, root_new) = (log_new::<String>(), log_new::<String>());
+  let (an, ar, bn, rn) = (Arc::clone(&a_new), Arc::clone(&a_rem), Arc::clone(&b_new), Arc::clone(&root_new));
+
+  let child_a_ctx = Arc::new(Mutex::new(None::<Context>));
+  let grand_a_ctx = Arc::new(Mutex::new(None::<Context>));
+  let child_b_ctx = Arc::new(Mutex::new(None::<Context>));
+  let (ca_slot, ga_slot, cb_slot) = (Arc::clone(&child_a_ctx), Arc::clone(&grand_a_ctx), Arc::clone(&child_b_ctx));
+
+  let _fa = root
+    .use_component(
+      Component::new(move |ctx| {
+        *ca_slot.lock().unwrap() = Some(ctx.clone());
+        let an2 = Arc::clone(&an);
+        let ar2 = Arc::clone(&ar);
+        ctx
+          .on_new_listener(move |info| {
+            an2.lock().unwrap().push(info.label.clone().unwrap_or_default());
+            Ok(())
+          })
+          .unwrap();
+        ctx
+          .on_remove_listener(move |info| {
+            ar2.lock().unwrap().push(info.label.clone().unwrap_or_default());
+            Ok(())
+          })
+          .unwrap();
+        let ga_slot2 = Arc::clone(&ga_slot);
+        ctx
+          .use_component(
+            Component::new(move |gctx| {
+              *ga_slot2.lock().unwrap() = Some(gctx);
+              Ok(EffectOutput::None)
+            })
+            .with_static_name("grand-a"),
+          )
+          .unwrap();
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("fiber-a"),
+    )
+    .unwrap();
+  let _fb = root
+    .use_component(
+      Component::new(move |ctx| {
+        *cb_slot.lock().unwrap() = Some(ctx.clone());
+        let bn2 = Arc::clone(&bn);
+        ctx
+          .on_new_listener(move |info| {
+            bn2.lock().unwrap().push(info.label.clone().unwrap_or_default());
+            Ok(())
+          })
+          .unwrap();
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("fiber-b"),
+    )
+    .unwrap();
+  root.flush().await;
+
+  let _dr = root
+    .on_new_listener(move |info| {
+      rn.lock().unwrap().push(info.label.clone().unwrap_or_default());
+      Ok(())
+    })
+    .unwrap();
+  let _ = log_take(&a_new);
+  let _ = log_take(&b_new);
+  let _ = log_take(&root_new);
+
+  let ca = child_a_ctx.lock().unwrap().clone().unwrap();
+  let ga = grand_a_ctx.lock().unwrap().clone().unwrap();
+  let cb = child_b_ctx.lock().unwrap().clone().unwrap();
+
+  let d_root = root.on::<IsoEv, _>(|_| Ok(()), opt_l("from-root")).unwrap();
+  let d_a = ca.on::<IsoEv, _>(|_| Ok(()), opt_l("from-a")).unwrap();
+  let d_ga = ga.on::<IsoEv, _>(|_| Ok(()), opt_l("from-ga")).unwrap();
+  let d_b = cb.on::<IsoEv, _>(|_| Ok(()), opt_l("from-b")).unwrap();
+
+  assert_eq!(log_take(&a_new), vec!["from-a", "from-ga"]);
+  assert_eq!(log_take(&b_new), vec!["from-b"]);
+  assert_eq!(log_take(&root_new), vec!["from-root", "from-a", "from-ga", "from-b"]);
+
+  dispose_all([d_root, d_b, d_ga, d_a]);
+  assert_eq!(log_take(&a_rem), vec!["from-ga", "from-a"]);
+
+  // Meta-listener error surfacing: captured in trace and observer, does not block subsequent meta-listeners.
+  let seen_after_err = cnt_new();
+  let obs_errors = log_new::<String>();
+  struct MetaErrObs(Arc<Mutex<Vec<String>>>);
+  impl cordis_core::EventListenerObserver for MetaErrObs {
+    fn on_enter(&self, _ev: &cordis_core::ListenerEvent<'_>) {}
+    fn on_exit(&self, _ev: &cordis_core::ListenerEvent<'_>, _duration: std::time::Duration, _stopped: bool, error: Option<&str>) {
+      if let Some(e) = error {
+        self.0.lock().unwrap().push(e.to_owned());
+      }
+    }
+  }
+  root.set_event_listener_observer(MetaErrObs(Arc::clone(&obs_errors)));
+  let sess = root.trace_events();
+  let sae = Arc::clone(&seen_after_err);
+  let _d_err = root.on::<NewListenerEvent, _>(|_| Err(CoreError::custom("meta-boom")), opt_p(1)).unwrap();
+  let _d_ok = root
+    .on::<NewListenerEvent, _>(
+      move |_| {
+        sae.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      opt_p(2),
+    )
+    .unwrap();
+  let _probe = root.on::<IsoEv, _>(|_| Ok(()), opt_l("probe")).unwrap();
+  assert!(seen_after_err.load(Ordering::SeqCst) >= 1);
+  assert!(obs_errors.lock().unwrap().iter().any(|e| e.contains("meta-boom")));
+  let rep = sess.finish();
+  assert!(rep.dispatches.iter().any(|d| d.event == NewListenerEvent::NAME && d.called.iter().any(|c| c.error.as_deref().is_some_and(|e| e.contains("meta-boom")))));
+}
+
+#[tokio::test]
+async fn meta_events_pairing_abort_trace_observer_non_sync_and_remove_all() {
+  cordis_core::event_key!(PairEv => "meta/pair-ev", i32);
+  cordis_core::event_key!(NonSyncNew => "newListener", AsyncMode, i32);
+
+  let root = RootHandle::new();
+  // Non-sync listener on "newListener" must not break or interfere with sync meta-event tracking.
+  let _ns = root.on_async_default::<NonSyncNew, _, _>(|_| async { Ok(()) }).unwrap();
+
+  // Abort during NewListenerEvent callback pairs NewListenerEvent + RemoveListenerEvent cleanly.
+  let events = log_new::<(&'static str, String)>();
+  let ev_n = Arc::clone(&events);
+  let ev_r = Arc::clone(&events);
+  let ctrl = AbortController::new();
+  let ctrl_in_cb = ctrl.clone();
+  let _dn = root
+    .on_new_listener(move |info| {
+      ev_n.lock().unwrap().push(("new", info.label.clone().unwrap_or_default()));
+      if info.label.as_deref() == Some("abort-mid-reg") {
+        ctrl_in_cb.abort();
+      }
+      Ok(())
+    })
+    .unwrap();
+  let _dr = root
+    .on_remove_listener(move |info| {
+      ev_r.lock().unwrap().push(("rem", info.label.clone().unwrap_or_default()));
+      Ok(())
+    })
+    .unwrap();
+  let _ = log_take(&events);
+
+  let _d_aborted = root.on::<PairEv, _>(|_| Ok(()), EventOptions::default().with_label("abort-mid-reg").with_signal(ctrl.signal())).unwrap();
+  assert_eq!(log_take(&events), vec![("new", "abort-mid-reg".to_owned()), ("rem", "abort-mid-reg".to_owned())]);
+  assert_eq!(root.listener_count_of::<PairEv>(), 0, "mid-registration aborted listener must not remain registered");
+
+  // once() exhaustion and remove_all_listeners emit paired meta-events.
+  let _d_once = root.once::<PairEv, _>(|_| Ok(()), opt_l("once-pair")).unwrap();
+  let _d_keep = root.on::<PairEv, _>(|_| Ok(()), opt_l("bulk-rem")).unwrap();
+  root.emit::<PairEv>(&1).unwrap();
+  assert_eq!(root.remove_all_listeners(Some(PairEv::NAME)), 1);
+  let log = log_take(&events);
+  assert_eq!(log.iter().filter(|(k, l)| *k == "new" && l == "once-pair").count(), 1);
+  assert_eq!(log.iter().filter(|(k, l)| *k == "rem" && l == "once-pair").count(), 1);
+  assert_eq!(log.iter().filter(|(k, l)| *k == "new" && l == "bulk-rem").count(), 1);
+  assert_eq!(log.iter().filter(|(k, l)| *k == "rem" && l == "bulk-rem").count(), 1);
+}
+
+#[tokio::test]
+async fn trace_drop_epochs_post_overflow_clear_and_parent_sibling_isolation() {
+  cordis_core::event_key!(DropEpEv => "trace/drop-epoch", u32);
+  let root = RootHandle::new();
+  root.set_event_tracing(true);
+  root.set_event_trace_limit(0);
+
+  let parent_a = root.with_child_scope();
+  let parent_b = root.with_child_scope();
+  // Overflow >4,096 drops into overflow_by_origin on parent_a.
+  for i in 0..4200u32 {
+    parent_a.emit::<DropEpEv>(&i).unwrap();
+  }
+  assert_eq!(parent_a.event_trace_report().dropped_dispatches, 4200);
+
+  // Clear and start a new session: pre-epoch overflow must NOT bleed into post-clear or new session reports.
+  root.clear_event_trace();
+  assert_eq!(parent_a.event_trace_report().dropped_dispatches, 0);
+  let sess = root.trace_events();
+  parent_a.emit::<DropEpEv>(&1).unwrap();
+  assert_eq!(parent_a.event_trace_report().dropped_dispatches, 1);
+  let srep = sess.finish();
+  assert_eq!(srep.dropped_dispatches, 1);
+
+  // Create >8,192 distinct grandchild scopes under parent_a: parent_a and root see all 8,300 drops, sibling parent_b sees 0.
+  root.clear_event_trace();
+  for i in 0..8300u32 {
+    let gc = parent_a.with_child_scope();
+    gc.emit::<DropEpEv>(&i).unwrap();
+  }
+  assert_eq!(parent_b.event_trace_report().dropped_dispatches, 0);
+  assert_eq!(parent_a.event_trace_report().dropped_dispatches, 8300);
+  assert_eq!(root.event_trace_report().dropped_dispatches, 8300);
+}
+
+#[tokio::test]
+async fn cascade_async_traced_raw_panic_recovery_and_inner_await_attribution() {
+  use futures_util::FutureExt;
+  use std::panic::AssertUnwindSafe;
+
+  cordis_core::event_key!(RawPanicCasc => "cascade/raw-panic", AsyncCascadeMode, String, String);
+
+  // 1. Outer middleware catching unwind from next().await receives the exact raw panic payload under tracing.
+  for traced in [false, true] {
+    let root = RootHandle::new();
+    let _sess = traced.then(|| root.trace_events());
+    let _outer = root
+      .on_cascade_async::<RawPanicCasc, _>(
+        |_, next| {
+          Box::pin(async move {
+            match AssertUnwindSafe(next()).catch_unwind().await {
+              Ok(res) => res,
+              Err(payload) => {
+                let msg = payload.downcast_ref::<&str>().copied().unwrap_or("wrong-payload-type");
+                Ok(format!("recovered:{msg}"))
+              }
+            }
+          })
+        },
+        opt_pl(1, "outer-catcher"),
+      )
+      .unwrap();
+    let _inner_mw = root.on_cascade_async::<RawPanicCasc, _>(|_, _| Box::pin(async { panic!("raw-boom-msg") }), opt_pl(2, "inner-panicker")).unwrap();
+    let out = root.cascade_async::<RawPanicCasc, _>(Arc::new("in".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
+    assert_eq!(out, "recovered:raw-boom-msg", "traced={traced}: outer catch_unwind must recover raw panic payload");
+  }
+
+  // 2. Async panic inside inner().await must NOT be attributed to middleware ListenerTrace or EventListenerObserver.
+  type CascExitLog = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+  let root = RootHandle::new();
+  let obs_exits: CascExitLog = log_new();
+  struct CascObs(CascExitLog);
+  impl cordis_core::EventListenerObserver for CascObs {
+    fn on_enter(&self, _ev: &cordis_core::ListenerEvent<'_>) {}
+    fn on_exit(&self, ev: &cordis_core::ListenerEvent<'_>, _duration: std::time::Duration, _stopped: bool, error: Option<&str>) {
+      self.0.lock().unwrap().push((ev.label.map(str::to_owned), error.map(str::to_owned)));
+    }
+  }
+  root.set_event_listener_observer(CascObs(Arc::clone(&obs_exits)));
+  let sess = root.trace_events();
+  let _mw1 = root.on_cascade_async::<RawPanicCasc, _>(|_, next| Box::pin(async move { next().await }), opt_pl(1, "mw1")).unwrap();
+  let _mw2 = root.on_cascade_async::<RawPanicCasc, _>(|_, next| Box::pin(async move { next().await }), opt_pl(2, "mw2")).unwrap();
+
+  let err = root
+    .cascade_async::<RawPanicCasc, _>(Arc::new("in".into()), || {
+      Box::pin(async {
+        tokio::task::yield_now().await;
+        panic!("inner-await-boom")
+      })
+    })
+    .await
+    .unwrap_err();
+  assert!(matches!(err, CoreError::Panic(ref m) if m.contains("inner-await-boom")));
+
+  let rep = sess.finish();
+  let d = rep.dispatches.iter().find(|d| d.event == RawPanicCasc::NAME).expect("cascade dispatch traced");
+  assert!(d.called.iter().all(|c| c.error.is_none()), "inner().await panic must not be blamed on middleware spans: {:?}", d.called);
+  let exits = obs_exits.lock().unwrap();
+  assert!(exits.iter().all(|(_, e)| e.is_none()), "inner().await panic must not be blamed on middleware observer exits: {:?}", *exits);
 }

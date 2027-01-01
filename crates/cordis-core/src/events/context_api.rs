@@ -20,7 +20,7 @@ use std::{
   future::Future,
   sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
   },
   task::Context as TaskContext,
 };
@@ -56,7 +56,7 @@ impl RootHandle {
     set_max_listeners_hook[F: Fn(&MaxListenersWarning) + Send + Sync + 'static](hook: F) -> () => |s| s.ctx.inner.root.events.max_listeners_hook.store(Some(Arc::new(Box::new(hook))));
     clear_max_listeners_hook() -> () => |s| s.ctx.inner.root.events.max_listeners_hook.store(None);
     set_event_trace_limit(limit: usize) -> () => |s| { let mut st = lock(&s.ctx.inner.root.events.trace_state); st.max_dispatches = limit; st.trim_to(limit); };
-    clear_event_trace() -> () => |s| { let mut st = lock(&s.ctx.inner.root.events.trace_state); if st.sessions == 0 { st.reset_buf(); } else { st.manual_start_seq = st.next_seq(); } };
+    clear_event_trace() -> () => |s| { let mut st = lock(&s.ctx.inner.root.events.trace_state); if st.sessions == 0 { st.reset_buf(); } else { let (seq, ep) = st.advance_epoch(); (st.manual_start_seq, st.manual_start_epoch) = (seq, ep); } };
     set_max_listeners(max: usize) -> () => |s| { let b = &s.ctx.inner.root.events; if b.max_listeners.swap(max, Ordering::Relaxed) != max { b.max_listeners_gen.fetch_add(1, Ordering::Relaxed); } };
     set_event_tracing(enabled: bool) -> () => |s| s.ctx.inner.root.events.set_tracing(enabled);
     set_event_listener_observer[O: EventListenerObserver](observer: O) -> () => |s| s.ctx.inner.root.events.set_listener_observer(Some(Arc::new(Box::new(observer))));
@@ -187,7 +187,7 @@ impl Context {
   }
   #[inline(always)]
   pub fn emit_collect<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> {
-    self.inner.root.events.emit_collect_sync::<E>(self, payload).map_err(|e| *e)
+    self.inner.root.events.emit_collect_sync::<E>(self, payload)
   }
   #[inline(always)]
   pub fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {
@@ -299,6 +299,7 @@ impl Context {
     }
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
+      meta_flags: AtomicU8::new(0),
       chain_key: AtomicU64::new(u64::MAX),
       id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
       slot,
@@ -319,9 +320,9 @@ impl Context {
       output_name,
       handler,
     });
-    bus.delta_live(&entry, true);
     let disp = fiber.attach_event_hook(self, Arc::clone(bus), Arc::clone(&entry), effect_label).inspect_err(|_| {
-      (entry.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD).then(|| bus.delta_live(&entry, false));
+      entry.state.swap(STATE_DEAD, Ordering::SeqCst);
+      entry.meta_flags.fetch_or(META_DISPOSED, Ordering::AcqRel);
     })?;
     let disp_weak = disp.downgrade();
     _ = entry.disposable.set(disp_weak.clone());
@@ -331,18 +332,26 @@ impl Context {
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
     }
-    if entry.is_alive() {
+    if entry.meta_flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| ((f & META_DISPOSED) == 0).then_some(f | META_ANNOUNCED)).is_ok() {
       bus.emit_meta_event::<NewListenerEvent>(&entry);
     }
-    if entry.is_alive() {
-      let max = bus.max_listeners.load(Ordering::Relaxed);
-      let max_guard = (max != 0).then(|| (max, bus.max_listeners_gen.load(Ordering::Relaxed)));
-      match target {
-        Ok((nh, name)) => _ = bus.shard_hashed(nh).insert(name, priority, Arc::clone(&entry), is_prepend, max_guard).map(|c| bus.warn_max_listeners(name, c, max, fiber)),
-        Err(wk) => {
-          let pat = max_guard.map(|_| wk.as_str().to_owned());
-          bus.wildcards_init().insert(wk, priority, Arc::clone(&entry), is_prepend, max_guard).zip(pat).into_iter().for_each(|(c, p)| bus.warn_max_listeners(&p, c, max, fiber));
+    if (entry.meta_flags.load(Ordering::Acquire) & META_DISPOSED) == 0 {
+      bus.delta_live(&entry, true);
+      if entry.meta_flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| ((f & META_DISPOSED) == 0).then_some(f | META_LIVE)).is_ok() {
+        let max = bus.max_listeners.load(Ordering::Relaxed);
+        let max_guard = (max != 0).then(|| (max, bus.max_listeners_gen.load(Ordering::Relaxed)));
+        match target {
+          Ok((nh, name)) => _ = bus.shard_hashed(nh).insert(name, priority, Arc::clone(&entry), is_prepend, max_guard).map(|c| bus.warn_max_listeners(name, c, max, fiber)),
+          Err(wk) => {
+            let pat = max_guard.map(|_| wk.as_str().to_owned());
+            bus.wildcards_init().insert(wk, priority, Arc::clone(&entry), is_prepend, max_guard).zip(pat).into_iter().for_each(|(c, p)| bus.warn_max_listeners(&p, c, max, fiber));
+          }
         }
+        if !entry.is_alive() {
+          bus.remove_entry(&entry, false);
+        }
+      } else {
+        bus.delta_live(&entry, false);
       }
     }
     Ok(disp)

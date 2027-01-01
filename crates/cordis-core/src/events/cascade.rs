@@ -22,8 +22,6 @@ use std::{
   time::Duration,
 };
 
-struct AlreadyTracedPanic(Box<dyn std::any::Any + Send>);
-
 type CascadeCalled = Result<AtomicU64, Box<[AtomicBool]>>;
 type TracedCascadeLayer<P, O> = (usize, Arc<HookEntry>, Option<TypedAsyncCascade<P, O>>);
 type TracedCascadeFuture<'a, O> = BoxFuture<'a, (Result<O, CoreError>, Option<TraceOutput>)>;
@@ -110,52 +108,43 @@ pub(crate) fn run_cascade<
   drive_cascade_step(&state, 0)
 }
 
-struct FastCascadeStep<P, O, F> {
-  bus: Arc<EventBus>,
-  shard_idx: usize,
-  snap_ep: u64,
+struct FastCascadeRun<P: 'static, O: 'static, F> {
   snap: Arc<HookSnap>,
+  fast: FastCascade<P, O>,
   payload: Arc<P>,
   scope: Option<Box<Scope>>,
   name: &'static str,
-  inner: F,
-  _out: std::marker::PhantomData<fn() -> O>,
+  inner: Mutex<Option<F>>,
+  called: CascadeCalled,
 }
 #[inline]
-fn fast_cascade_next<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  step: FastCascadeStep<P, O, F>, idx: usize,
-) -> AsyncNext<O> {
-  let name = step.name;
-  let slot = Mutex::new(Some(step));
-  Arc::new(move || {
-    let Some(step) = lock(&slot).take() else { return cascade_dup_err(name) };
-    let Some(fast) = step.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
-      return cascade_invoke_inner(name, Some(step.inner));
-    };
-    let slice = fast.as_slice();
-    let len = slice.len();
-    let shard_ep = &step.bus.shards[step.shard_idx].dispose_epoch;
-    for cur in idx..len {
-      if let Some(sc) = step.scope.as_ref()
-        && !scope_tag_matches(step.snap.cold.scopes[cur], &sc.0)
-      {
-        continue;
-      }
-      if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !step.snap.entries[cur].allows_payload(&*step.payload) {
-        continue;
-      }
-      if shard_ep.load(Ordering::Relaxed) != step.snap_ep && !EventBus::check_entry_alive_cold(&step.snap.entries, cur) {
-        continue;
-      }
-      if cur + 1 >= len {
-        return (slice[cur])(step.payload, terminal_next(name, step.inner));
-      }
-      let f = Arc::clone(&slice[cur]);
-      let p = Arc::clone(&step.payload);
-      return f(p, fast_cascade_next(step, cur + 1));
+fn drive_fast_cascade<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  run: &Arc<FastCascadeRun<P, O, F>>, idx: usize,
+) -> BoxFuture<'static, Result<O, CoreError>> {
+  let slice = run.fast.as_slice();
+  let len = slice.len();
+  if idx >= len {
+    return invoke_inner_slot(&run.inner, run.name, idx > 0);
+  }
+  if let Some(err) = cascade_mark_dup(&run.called, idx, run.name) {
+    return err;
+  }
+  for cur in idx..len {
+    if let Some(sc) = run.scope.as_ref()
+      && !scope_tag_matches(run.snap.cold.scopes[cur], &sc.0)
+    {
+      continue;
     }
-    cascade_invoke_inner(name, Some(step.inner))
-  })
+    let entry = &run.snap.entries[cur];
+    if (TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !entry.allows_payload(&*run.payload)) || !entry.is_alive() {
+      continue;
+    }
+    let next_idx = cur + 1;
+    let r = Arc::clone(run);
+    let next: AsyncNext<O> = if next_idx >= len { Arc::new(move || invoke_inner_slot(&r.inner, r.name, true)) } else { Arc::new(move || drive_fast_cascade(&r, next_idx)) };
+    return (slice[cur])(Arc::clone(&run.payload), next);
+  }
+  invoke_inner_slot(&run.inner, run.name, false)
 }
 
 #[cold]
@@ -208,18 +197,17 @@ impl Context {
             return Ok(Some((slice[i0])(payload, terminal_next(E::NAME, inner))));
           }
           let p0 = Arc::clone(&payload);
-          let step = FastCascadeStep {
-            bus: Arc::clone(bus),
-            shard_idx: EventBus::shard_idx(nh),
-            snap_ep,
+          let run = Arc::new(FastCascadeRun {
             snap: Arc::clone(snap),
+            fast: fast.clone(),
             payload,
             scope: (!all_unscoped).then(|| Box::new(scope.clone())),
             name: E::NAME,
-            inner,
-            _out: std::marker::PhantomData,
-          };
-          Ok(Some((slice[i0])(p0, fast_cascade_next(step, next_idx))))
+            inner: Mutex::new(Some(inner)),
+            called: new_cascade_called(slice.len()),
+          });
+          let next: AsyncNext<E::Output> = Arc::new(move || drive_fast_cascade(&run, next_idx));
+          Ok(Some((slice[i0])(p0, next)))
         }
       }
     };
@@ -278,8 +266,28 @@ impl Context {
         let (fired_drop, bus_drop) = (Arc::clone(f), Arc::clone(&bus));
         crate::utils::DropGuard(Some(move || _ = OnceGuard(&bus_drop, std::mem::take(&mut *lock(&fired_drop)))))
       });
-      let trace_st = TRACED.then(|| (Arc::new(Mutex::new((Vec::with_capacity(layers_arc.len()), Vec::new(), 0usize, None::<u64>, false))), acc.observer.clone()));
+      let trace_st = TRACED.then(|| (Arc::new(Mutex::new((Vec::with_capacity(layers_arc.len()), Vec::new(), 0usize, None::<u64>, false, None::<usize>))), acc.observer.clone()));
       let (fired_cb, bus_cb, trace_cb) = (fired, Arc::clone(&bus), trace_st.clone());
+      let trace_inner = trace_st.as_ref().map(|(st, _)| Arc::clone(st));
+      let wrapped_inner = move || -> BoxFuture<'static, Result<E::Output, CoreError>> {
+        let fut = inner();
+        match trace_inner {
+          None => fut,
+          Some(st_inner) => Box::pin(async move {
+            match AssertUnwindSafe(fut).catch_unwind().await {
+              Ok(res) => res,
+              Err(p) => {
+                let ptr = (&*p as *const (dyn std::any::Any + Send) as *const ()).addr();
+                {
+                  let mut s = lock(&st_inner);
+                  (s.4, s.5) = (true, Some(ptr));
+                }
+                std::panic::resume_unwind(p);
+              }
+            }
+          }),
+        }
+      };
       let fut = run_cascade(
         layers_arc,
         E::NAME,
@@ -308,9 +316,14 @@ impl Context {
                 let (span, fut, e, st_fut) = (TraceSpan::start(obs, e, E::NAME), f(Arc::clone(&payload), tracked), Arc::clone(e), Arc::clone(st));
                 Box::pin(async move {
                   let res = match AssertUnwindSafe(fut).catch_unwind().await {
-                    Ok(res) => res,
+                    Ok(res) => {
+                      lock(&st_fut).5 = None;
+                      res
+                    }
                     Err(p) => {
-                      if p.is::<AlreadyTracedPanic>() {
+                      let ptr = (&*p as *const (dyn std::any::Any + Send) as *const ()).addr();
+                      let already = lock(&st_fut).5 == Some(ptr);
+                      if already {
                         lock(&st_fut).0[slot_idx].1 = Some(span.finish(false, None));
                         std::panic::resume_unwind(p);
                       }
@@ -318,9 +331,9 @@ impl Context {
                       let err_str = CoreError::from_panic(Box::new(msg), E::NAME).to_string();
                       {
                         let mut s = lock(&st_fut);
-                        (s.4, s.0[slot_idx].1) = (true, Some(span.finish(false, Some(err_str))));
+                        (s.4, s.5, s.0[slot_idx].1) = (true, Some(ptr), Some(span.finish(false, Some(err_str))));
                       }
-                      std::panic::resume_unwind(Box::new(AlreadyTracedPanic(p)));
+                      std::panic::resume_unwind(p);
                     }
                   };
                   let (stopped, mut s) = (!next_called.load(Ordering::Acquire) && res.is_ok(), lock(&st_fut));
@@ -331,15 +344,9 @@ impl Context {
             (res, _) => (trace_cb.as_ref().map(|(st, _)| lock(st).1.push((e.to_skipped(E::NAME, res.err().unwrap_or(SkipReason::OutOfScope)), e.clone_fiber_path()))), None).1,
           }
         },
-        inner,
+        wrapped_inner,
       );
-      let res = AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| {
-        let raw = match p.downcast::<AlreadyTracedPanic>() {
-          Ok(wrapped) => wrapped.0,
-          Err(orig) => orig,
-        };
-        Err(CoreError::from_panic(raw, E::NAME))
-      });
+      let res = AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME)));
       let rep = trace_st.and_then(|(st, _)| {
         let mut s = lock(&st);
         let reason = if s.4 || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };
