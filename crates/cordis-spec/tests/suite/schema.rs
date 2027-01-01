@@ -4524,3 +4524,255 @@ fn string_trim_and_case_normalization_constraints_composition_and_serde() {
     assert_postcard_rt(schema);
   }
 }
+
+#[test]
+fn validate_propagates_string_transforms_without_applying_defaults() {
+  // 1. AllOf propagates trimmed/case-folded strings during validate()
+  let s_all_of = SchemaType::all_of([SchemaType::string().trim(), SchemaType::string().to_lowercase(), SchemaType::string().starts_with("hi")]);
+  assert!(s_all_of.validate(&cfg_val!("  HI THERE  ")).is_ok());
+  assert_eq!(s_all_of.resolve(&cfg_val!("  HI THERE  ")).unwrap(), cfg_val!("hi there"));
+  assert_eq!(s_all_of.validate(&cfg_val!("  BYE  ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_eq!(s_all_of.resolve(&cfg_val!("  BYE  ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+
+  // 2. Array unique_items & contains observe transformed strings during validate()
+  let s_uniq = SchemaType::array(SchemaType::string().trim().to_lowercase()).unique_items(true).build();
+  assert_eq!(s_uniq.validate(&cfg_val!(["  AbC ", "abc"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert_eq!(s_uniq.resolve(&cfg_val!(["  AbC ", "abc"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert!(s_uniq.validate(&cfg_val!(["  AbC ", "def"])).is_ok());
+  assert_eq!(s_uniq.resolve(&cfg_val!(["  AbC ", "def"])).unwrap(), cfg_val!(["abc", "def"]));
+
+  let s_contains = SchemaType::array(SchemaType::string().trim().to_lowercase()).contains(SchemaType::literal("target")).build();
+  assert!(s_contains.validate(&cfg_val!(["other", "  TARGET  "])).is_ok());
+  assert_eq!(s_contains.resolve(&cfg_val!(["other", "  TARGET  "])).unwrap(), cfg_val!(["other", "target"]));
+  assert_eq!(s_contains.validate(&cfg_val!(["other"])).unwrap_err().code, SchemaErrorCode::Contains);
+
+  // 3. Tuple unique_items observes transformed strings during validate()
+  let s_tuple = SchemaType::tuple([SchemaType::string().trim(), SchemaType::string().to_lowercase()]).unique_items(true).build();
+  assert_eq!(s_tuple.validate(&cfg_val!([" foo ", "FOO"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert_eq!(s_tuple.resolve(&cfg_val!([" foo ", "FOO"])).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert!(s_tuple.validate(&cfg_val!([" foo ", "BAR"])).is_ok());
+
+  // 4. Conditional re-evaluates if_schema on transformed output during validate()
+  let s_cond = SchemaType::conditional(SchemaType::string().starts_with("a"), Some(SchemaType::string().starts_with("ab")), Some(SchemaType::string().trim().to_lowercase()));
+  // "  A_BAD " fails `if` (starts with space), enters `else` -> transforms to "a_bad", re-evaluates `if` -> matches `if`, checks `then` (starts_with "ab") -> fails!
+  assert_eq!(s_cond.validate(&cfg_val!("  A_BAD ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_eq!(s_cond.resolve(&cfg_val!("  A_BAD ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert!(s_cond.validate(&cfg_val!("  AB_OK ")).is_ok());
+  assert_eq!(s_cond.resolve(&cfg_val!("  AB_OK ")).unwrap(), cfg_val!("ab_ok"));
+
+  // 5. dependent_schemas propagates transforms and re-validates parent constraints during validate()
+  let s_dep = SchemaType::object()
+    .optional_field("strict_mode", SchemaType::boolean())
+    .required_field("code", SchemaType::string().min_len(3))
+    .dependent_schema("strict_mode", SchemaType::object().lenient().required_field("code", SchemaType::string().trim().to_uppercase()).build())
+    .build();
+  let dep_ok = cfg_val!({ "strict_mode" => true, "code" => "  abc  " });
+  let dep_too_short = cfg_val!({ "strict_mode" => true, "code" => "  a  " });
+  assert!(s_dep.validate(&dep_ok).is_ok());
+  assert_eq!(s_dep.validate(&dep_too_short).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(s_dep.resolve(&dep_too_short).unwrap_err().code, SchemaErrorCode::MinLength);
+
+  // 6. Not observes transformed AllOf during validate()
+  let s_not = SchemaType::not(SchemaType::all_of([SchemaType::string().trim().to_lowercase(), SchemaType::literal("secret")]));
+  assert_eq!(s_not.validate(&cfg_val!("  SECRET  ")).unwrap_err().code, SchemaErrorCode::NotMatched);
+  assert_eq!(s_not.resolve(&cfg_val!("  SECRET  ")).unwrap_err().code, SchemaErrorCode::NotMatched);
+  assert!(s_not.validate(&cfg_val!("  public  ")).is_ok());
+
+  // 7. Recursive $defs with string transforms propagate FLAG_TRANSFORM to ancestors
+  let s_rec = SchemaType::defs(
+    [(
+      "node",
+      SchemaType::object()
+        .required_field("tags", SchemaType::array(SchemaType::string().trim().to_lowercase()).unique_items(true).build())
+        .optional_field("child", SchemaType::ref_def("node"))
+        .build(),
+    )],
+    SchemaType::ref_def("node"),
+  );
+  let dup_nested = cfg_val!({ "tags" => ["a"], "child" => { "tags" => ["  B ", "b"] } });
+  assert_eq!(s_rec.validate(&dup_nested).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert_eq!(s_rec.resolve(&dup_nested).unwrap_err().code, SchemaErrorCode::UniqueItems);
+
+  // 8. validate() still does NOT inject object defaults or strip fields even when transforms are present
+  let s_obj_def =
+    SchemaType::object().required_field("name", SchemaType::string().trim().to_lowercase()).field("role", SchemaType::string(), true).with_default(cfg_val!("guest")).strip().min_properties(2).build();
+  // Missing required field with default: validate() rejects, resolve() succeeds
+  let missing_req = cfg_val!({ "name" => "  Alice  " });
+  assert_eq!(s_obj_def.validate(&missing_req).unwrap_err().code, SchemaErrorCode::MinProperties);
+  assert_eq!(s_obj_def.resolve(&missing_req).unwrap(), cfg_val!({ "name" => "alice", "role" => "guest" }));
+  // Extra field under strip mode with min_properties(2) and missing required field:
+  let extra_only = cfg_val!({ "name" => "  Alice  ", "extra" => 1 });
+  assert_eq!(s_obj_def.validate(&extra_only).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_eq!(s_obj_def.resolve(&extra_only).unwrap(), cfg_val!({ "name" => "alice", "role" => "guest" }));
+}
+
+#[test]
+fn eval_str_rule_max_len_before_case_folding_and_unicode_expansion() {
+  // 1. Oversized 10 MiB uppercase ASCII string rejects immediately with MaxLength
+  let s_lower_max = SchemaType::string().to_lowercase().max_len(16);
+  let huge = ConfigValue::String("A".repeat(10 * 1024 * 1024));
+  assert_eq!(s_lower_max.validate(&huge).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(s_lower_max.resolve(&huge).unwrap_err().code, SchemaErrorCode::MaxLength);
+
+  // 2. Multi-byte UTF-8 boundary: byte len > max_len but <= max_len * 4
+  let s_utf8 = SchemaType::string().to_lowercase().min_len(2).max_len(4);
+  let ok_4 = ConfigValue::String("É".repeat(4)); // 8 bytes, 4 chars
+  let bad_5 = ConfigValue::String("É".repeat(5)); // 10 bytes, 5 chars
+  let bad_1 = ConfigValue::String("É".to_owned()); // 2 bytes, 1 char
+  assert!(s_utf8.validate(&ok_4).is_ok());
+  assert_eq!(s_utf8.resolve(&ok_4).unwrap(), ConfigValue::String("é".repeat(4)));
+  assert_eq!(s_utf8.validate(&bad_5).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(s_utf8.resolve(&bad_5).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(s_utf8.validate(&bad_1).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(s_utf8.resolve(&bad_1).unwrap_err().code, SchemaErrorCode::MinLength);
+
+  // 3. Unicode expansion: 'ß'.to_uppercase() -> "SS" (2 chars)
+  let s_expand_max1 = SchemaType::string().to_uppercase().max_len(1);
+  assert_eq!(s_expand_max1.validate(&cfg_val!("ß")).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(s_expand_max1.resolve(&cfg_val!("ß")).unwrap_err().code, SchemaErrorCode::MaxLength);
+
+  let s_expand_min2 = SchemaType::string().to_uppercase().min_len(2).max_len(2);
+  assert!(s_expand_min2.validate(&cfg_val!("ß")).is_ok());
+  assert_eq!(s_expand_min2.resolve(&cfg_val!("ß")).unwrap(), cfg_val!("SS"));
+
+  let s_expand_min3 = SchemaType::string().to_uppercase().min_len(3);
+  assert_eq!(s_expand_min3.validate(&cfg_val!("ß")).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(s_expand_min3.resolve(&cfg_val!("ß")).unwrap_err().code, SchemaErrorCode::MinLength);
+
+  // 4. Trim + case + length bounds parity
+  let s_trim_case = SchemaType::string().trim().to_uppercase().min_len(2).max_len(4);
+  assert!(s_trim_case.validate(&cfg_val!("   ab   ")).is_ok());
+  assert_eq!(s_trim_case.resolve(&cfg_val!("   ab   ")).unwrap(), cfg_val!("AB"));
+  assert_eq!(s_trim_case.validate(&cfg_val!("   abcde   ")).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(s_trim_case.resolve(&cfg_val!("   abcde   ")).unwrap_err().code, SchemaErrorCode::MaxLength);
+}
+
+#[test]
+fn schema_refine_and_super_refine_hooks() {
+  // 1. Cross-field port range validation with refine
+  let port_range =
+    SchemaType::object().required_field("min_port", SchemaType::integer_range(Some(1), Some(65535))).required_field("max_port", SchemaType::integer_range(Some(1), Some(65535))).build().refine(
+      |v| match (v.get("min_port").and_then(ConfigValue::as_i64), v.get("max_port").and_then(ConfigValue::as_i64)) {
+        (Some(lo), Some(hi)) => lo <= hi,
+        _ => false,
+      },
+      "min_port must not exceed max_port",
+    );
+  assert!(port_range.validate(&cfg_val!({ "min_port" => 80, "max_port" => 443 })).is_ok());
+  let err = port_range.validate(&cfg_val!({ "min_port" => 8080, "max_port" => 80 })).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::Custom);
+  assert_eq!(err.code.as_str(), "custom");
+  assert_eq!(err.path, "$");
+  assert!(err.segments.is_empty());
+  assert_eq!(err.message, "min_port must not exceed max_port");
+  // Structural validation runs before refine
+  let struct_err = port_range.validate(&cfg_val!({ "min_port" => "bad", "max_port" => 80 })).unwrap_err();
+  assert_eq!(struct_err.code, SchemaErrorCode::TypeMismatch);
+
+  // 2. super_refine and refine_at with nested relative path targeting
+  let auth_schema = SchemaType::object()
+    .required_field(
+      "server",
+      SchemaType::object()
+        .required_field("password", SchemaType::string().min_len(4))
+        .required_field("confirm_password", SchemaType::string().min_len(4))
+        .required_field("ports", SchemaType::array(SchemaType::integer()).build())
+        .build()
+        .super_refine(|v, ctx| {
+          if v.get("password") != v.get("confirm_password") {
+            ctx.add_issue_at_key("confirm_password", "passwords must match");
+            assert!(ctx.has_issues());
+          }
+        })
+        .refine_at(
+          |v| v.get("ports").and_then(ConfigValue::as_array).is_some_and(|a| a.get(1).and_then(ConfigValue::as_i64) != Some(0)),
+          [PathSegment::Key("ports".into()), PathSegment::Index(1)],
+          "secondary port cannot be 0",
+        ),
+    )
+    .build();
+
+  let bad_pw = cfg_val!({ "server" => { "password" => "secret", "confirm_password" => "other", "ports" => [80, 443] } });
+  let err_pw = auth_schema.validate(&bad_pw).unwrap_err();
+  assert_eq!(err_pw.code, SchemaErrorCode::Custom);
+  assert_eq!(err_pw.path, "$.server.confirm_password");
+  assert_eq!(err_pw.segments, vec![PathSegment::Key("server".into()), PathSegment::Key("confirm_password".into())]);
+  assert_eq!(err_pw.message, "passwords must match");
+
+  let bad_port = cfg_val!({ "server" => { "password" => "secret", "confirm_password" => "secret", "ports" => [80, 0] } });
+  let err_port = auth_schema.validate(&bad_port).unwrap_err();
+  assert_eq!(err_port.code, SchemaErrorCode::Custom);
+  assert_eq!(err_port.path, "$.server.ports[1]");
+  assert_eq!(err_port.segments, vec![PathSegment::Key("server".into()), PathSegment::Key("ports".into()), PathSegment::Index(1)]);
+  assert_eq!(err_port.message, "secondary port cannot be 0");
+
+  // 3. Refinements receive resolved defaults in resolve/resolve_cow/resolve_owned and transformed strings in validate/resolve
+  let with_defaults_and_trim = SchemaType::object()
+    .required_field("host", SchemaType::string().trim().to_lowercase())
+    .field_with_default("port", SchemaType::integer(), cfg_val!(8080))
+    .build()
+    .refine(|v| v.get("host").and_then(ConfigValue::as_str) == Some("localhost") && v.get("port").and_then(ConfigValue::as_i64) == Some(8080), "must be localhost:8080");
+  let input = cfg_val!({ "host" => "  LOCALHOST  " });
+  // validate() does not inject default port, so port is None -> fails refine
+  assert_eq!(with_defaults_and_trim.validate(&input).unwrap_err().code, SchemaErrorCode::Custom);
+  // resolve / resolve_cow / resolve_owned inject default 8080 and transform host -> passes refine
+  let expected = cfg_val!({ "host" => "localhost", "port" => 8080 });
+  assert_eq!(with_defaults_and_trim.resolve(&input).unwrap(), expected);
+  assert_eq!(with_defaults_and_trim.resolve_cow(&input).unwrap().into_owned(), expected);
+  assert_eq!(with_defaults_and_trim.resolve_owned(input).unwrap(), expected);
+
+  // 4. Chained refinements execute in registration order
+  let chained = SchemaType::integer().refine(|v| v.as_i64().is_some_and(|n| n > 0), "first: positive").refine(|v| v.as_i64().is_some_and(|n| n % 2 == 0), "second: even");
+  assert_eq!(chained.validate(&cfg_val!(-3)).unwrap_err().message, "first: positive");
+  assert_eq!(chained.validate(&cfg_val!(3)).unwrap_err().message, "second: even");
+  assert!(chained.validate(&cfg_val!(4)).is_ok());
+
+  // 5. Union & OneOf backtracking with refined object variants (including tagged-like schemas)
+  let refined_union = SchemaType::union([
+    SchemaType::object()
+      .required_field("kind", SchemaType::literal("range"))
+      .required_field("n", SchemaType::integer())
+      .build()
+      .refine(|v| v.get("n").and_then(ConfigValue::as_i64).is_some_and(|n| n < 10), "must be < 10"),
+    SchemaType::object()
+      .required_field("kind", SchemaType::literal("range"))
+      .required_field("n", SchemaType::integer())
+      .build()
+      .refine(|v| v.get("n").and_then(ConfigValue::as_i64).is_some_and(|n| n >= 10), "must be >= 10"),
+  ]);
+  assert!(refined_union.validate(&cfg_val!({ "kind" => "range", "n" => 5 })).is_ok());
+  assert!(refined_union.validate(&cfg_val!({ "kind" => "range", "n" => 20 })).is_ok());
+
+  // Tagged-union candidate where a variant has a refinement must NOT bypass the refinement
+  let tagged_refined = SchemaType::union([
+    SchemaType::object()
+      .required_field("kind", SchemaType::literal("a"))
+      .required_field("n", SchemaType::integer())
+      .build()
+      .refine(|v| v.get("n").and_then(ConfigValue::as_i64).is_some_and(|n| n > 0), "a.n must be positive"),
+    SchemaType::object().required_field("kind", SchemaType::literal("b")).required_field("n", SchemaType::integer()).build(),
+  ]);
+  assert!(tagged_refined.validate(&cfg_val!({ "kind" => "a", "n" => 1 })).is_ok());
+  assert_eq!(tagged_refined.validate(&cfg_val!({ "kind" => "a", "n" => -1 })).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+
+  // 6. Optional bypasses refinement on Null
+  let opt_refined = SchemaType::integer().refine(|v| v.as_i64().is_some_and(|n| n > 0), "positive").optional();
+  assert!(opt_refined.validate(&ConfigValue::Null).is_ok());
+  assert_eq!(opt_refined.validate(&cfg_val!(0)).unwrap_err().code, SchemaErrorCode::Custom);
+
+  // 7. Step budget enforcement across many refined array items
+  let budget_schema = SchemaType::array(SchemaType::integer().refine(|_| true, "ok")).build();
+  let big_arr = ConfigValue::Array(vec![cfg_val!(1); 10_000]);
+  assert_eq!(budget_schema.validate(&big_arr).unwrap_err().code, SchemaErrorCode::StepBudgetExceeded);
+
+  // 8. Clone, PartialEq, and Serialize rejection (root and nested)
+  let cloned = port_range.clone();
+  assert_eq!(port_range, cloned);
+  assert_ne!(
+    port_range,
+    SchemaType::object().required_field("min_port", SchemaType::integer_range(Some(1), Some(65535))).required_field("max_port", SchemaType::integer_range(Some(1), Some(65535))).build()
+  );
+  assert_eq!(postcard::to_allocvec(&port_range), Err(postcard::Error::SerdeSerCustom));
+  assert_eq!(postcard::to_allocvec(&auth_schema), Err(postcard::Error::SerdeSerCustom));
+  assert!(format!("{port_range:?}").contains("refinements"));
+}

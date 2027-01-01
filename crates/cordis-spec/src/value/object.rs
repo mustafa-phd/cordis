@@ -1,4 +1,4 @@
-use super::{ConfigValue, eq_loop, eq_objects};
+use super::{ConfigValue, eq_child, eq_objects};
 use crate::schema::{MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES};
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, ops::Deref, slice, sync::Arc};
@@ -377,6 +377,6 @@ impl<'de> Deserialize<'de> for ConfigObject {
 }
 impl PartialEq for ConfigObject {
   fn eq(&self, other: &Self) -> bool {
-    self.ptr_eq(other) || (self.len() == other.len() && eq_loop::<false>(&mut 0, |st, s| eq_objects::<false>(self, other, 0, s, st)) == Ok(true))
+    self.ptr_eq(other) || (self.len() == other.len() && eq_objects(self, other, |p, q| eq_child::<false>(p, q, 1, &mut 0)) == Ok(true))
   }
 }

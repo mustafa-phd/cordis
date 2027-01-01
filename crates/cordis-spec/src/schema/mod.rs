@@ -1,10 +1,10 @@
 use crate::eval::CompiledSchema;
 pub use crate::eval::{SchemaError, SchemaErrorCode};
-use crate::value::{ConfigValue, SerdeGuard, guarded};
+use crate::value::{ConfigValue, PathSegment, SerdeGuard, guarded};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 pub(crate) const MAX_SCHEMA_DEPTH: usize = 128;
 pub(crate) const MAX_SCHEMA_NODES: usize = 4_096;
 macro_rules! string_formats {
@@ -240,17 +240,42 @@ macro_rules! impl_hr_serialize {
   (@val $e:expr, GuardedRef) => { GuardedRef($e) };
 }
 impl_hr_serialize!(SchemaMeta, "SchemaMeta"; req: []; opt: [title, description, default, examples as GuardedRef, deprecated, read_only, write_only]);
+#[derive(Debug, Default)]
+pub struct RefinementContext {
+  issue: Option<(Vec<PathSegment>, String)>,
+}
+impl RefinementContext {
+  pub fn add_issue(&mut self, message: impl Into<String>) {
+    self.add_issue_at(std::iter::empty(), message);
+  }
+  pub fn add_issue_at(&mut self, path: impl IntoIterator<Item = PathSegment>, message: impl Into<String>) {
+    if self.issue.is_none() {
+      self.issue = Some((path.into_iter().collect(), message.into()));
+    }
+  }
+  pub fn add_issue_at_key(&mut self, key: impl Into<String>, message: impl Into<String>) {
+    self.add_issue_at([PathSegment::Key(key.into())], message);
+  }
+  pub fn has_issues(&self) -> bool {
+    self.issue.is_some()
+  }
+  pub(crate) fn into_issue(self) -> Option<(Vec<PathSegment>, String)> {
+    self.issue
+  }
+}
+pub(crate) type RefineFn = Arc<dyn Fn(&ConfigValue, &mut RefinementContext) + Send + Sync>;
 pub struct SchemaType {
   kind: SchemaKind,
   meta: Option<Box<SchemaMeta>>,
+  refinements: Vec<RefineFn>,
   pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
 }
 impl SchemaType {
   const fn new(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, compiled: OnceLock::new() }
+    Self { kind, meta: None, refinements: Vec::new(), compiled: OnceLock::new() }
   }
   fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>) -> Self {
-    Self { kind, meta: meta.filter(|m| !m.is_empty()), compiled: OnceLock::new() }
+    Self { kind, meta: meta.filter(|m| !m.is_empty()), refinements: Vec::new(), compiled: OnceLock::new() }
   }
   pub fn kind(&self) -> &SchemaKind {
     &self.kind
@@ -265,6 +290,43 @@ impl SchemaType {
   pub fn meta(&self) -> Option<&SchemaMeta> {
     self.meta.as_deref()
   }
+  pub(crate) fn refinements(&self) -> Option<&[RefineFn]> {
+    (!self.refinements.is_empty()).then_some(self.refinements.as_slice())
+  }
+  pub(crate) fn has_refinements(&self) -> bool {
+    !self.refinements.is_empty()
+  }
+  pub fn refine<F>(self, predicate: F, message: impl Into<String>) -> Self
+  where
+    F: Fn(&ConfigValue) -> bool + Send + Sync + 'static,
+  {
+    let msg = message.into();
+    self.super_refine(move |val, ctx| {
+      if !predicate(val) {
+        ctx.add_issue(msg.clone());
+      }
+    })
+  }
+  pub fn refine_at<F>(self, predicate: F, path: impl IntoIterator<Item = PathSegment>, message: impl Into<String>) -> Self
+  where
+    F: Fn(&ConfigValue) -> bool + Send + Sync + 'static,
+  {
+    let path: Vec<PathSegment> = path.into_iter().collect();
+    let msg = message.into();
+    self.super_refine(move |val, ctx| {
+      if !predicate(val) {
+        ctx.add_issue_at(path.iter().cloned(), msg.clone());
+      }
+    })
+  }
+  pub fn super_refine<F>(mut self, refinement: F) -> Self
+  where
+    F: Fn(&ConfigValue, &mut RefinementContext) + Send + Sync + 'static,
+  {
+    self.compiled.take();
+    self.refinements.push(Arc::new(refinement));
+    self
+  }
 }
 impl From<SchemaKind> for SchemaType {
   fn from(kind: SchemaKind) -> Self {
@@ -273,24 +335,43 @@ impl From<SchemaKind> for SchemaType {
 }
 impl Clone for SchemaType {
   fn clone(&self) -> Self {
-    Self { kind: self.kind.clone(), meta: self.meta.clone(), compiled: OnceLock::new() }
+    Self { kind: self.kind.clone(), meta: self.meta.clone(), refinements: self.refinements.clone(), compiled: OnceLock::new() }
   }
 }
 impl PartialEq for SchemaType {
   fn eq(&self, other: &Self) -> bool {
-    self.kind == other.kind && self.meta == other.meta
+    self.kind == other.kind
+      && self.meta == other.meta
+      && match (self.refinements(), other.refinements()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y)),
+        _ => false,
+      }
   }
 }
 impl fmt::Debug for SchemaType {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match &self.meta {
-      None => self.kind.fmt(f),
-      Some(meta) => f.debug_struct("SchemaType").field("kind", &self.kind).field("meta", meta).finish(),
+    match (&self.meta, self.refinements()) {
+      (None, None) => self.kind.fmt(f),
+      (meta, refs) => {
+        let mut ds = f.debug_struct("SchemaType");
+        ds.field("kind", &self.kind);
+        if let Some(meta) = meta {
+          ds.field("meta", meta);
+        }
+        if let Some(refs) = refs {
+          ds.field("refinements", &refs.len());
+        }
+        ds.finish()
+      }
     }
   }
 }
 impl Serialize for SchemaType {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    if self.has_refinements() {
+      return Err(serde::ser::Error::custom("cannot serialize SchemaType with runtime refinements"));
+    }
     if !s.is_human_readable() {
       (&self.kind, &self.meta).serialize(s)
     } else if let Some(meta) = &self.meta {

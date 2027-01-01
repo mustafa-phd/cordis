@@ -275,13 +275,13 @@ impl SchemaType {
     self.mod_self(|s| s.meta_mut().default = Some(default))
   }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    let Self { kind, meta, .. } = self;
+    let Self { kind, meta, refinements, .. } = self;
     match kind {
       SchemaKind::Defs { defs: mut e, root } => {
         e.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
-        Self { kind: SchemaKind::Defs { defs: e, root }, meta, compiled: OnceLock::new() }
+        Self { kind: SchemaKind::Defs { defs: e, root }, meta, refinements, compiled: OnceLock::new() }
       }
-      kind => Self { kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self::new(kind)) }, meta, compiled: OnceLock::new() },
+      kind => Self { kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self::new(kind)) }, meta, refinements, compiled: OnceLock::new() },
     }
   }
   schema_mutators! {

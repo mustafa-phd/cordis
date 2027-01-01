@@ -528,3 +528,51 @@ fn serde_guard_fails_closed_on_depth_and_node_limits() {
   let ok_schema = SchemaType::array(SchemaType::integer()).contains(SchemaType::integer_range(Some(1), None)).min_contains(1).max_contains(3).build();
   assert_rt(&ok_schema);
 }
+
+#[test]
+fn deep_equal_bounded_stack_and_deep_heap_fallback() {
+  // Flat arrays and reordered objects (both linear and hash-indexed > 8 keys)
+  assert!(deep_equal(&cfg_val!([1, 2.0, "a", true, null]), &cfg_val!([1.0, 2, "a", true, null])));
+  assert!(!deep_equal(&cfg_val!([1, 2, 3]), &cfg_val!([1, 2, 4])));
+  assert!(deep_equal(&cfg_val!({ "a" => 1, "b" => 2 }), &cfg_val!({ "b" => 2.0, "a" => 1 })));
+  assert!(!deep_equal(&cfg_val!({ "a" => 1, "b" => 2 }), &cfg_val!({ "b" => 3, "a" => 1 })));
+
+  let mut obj_a = ConfigObject::new();
+  let mut obj_b = ConfigObject::new();
+  for i in 0..16 {
+    obj_a.insert(format!("k{i}"), cfg_val!(i as i64));
+  }
+  for i in (0..16).rev() {
+    obj_b.insert(format!("k{i}"), cfg_val!(i as f64));
+  }
+  assert_eq!(obj_a, obj_b);
+  assert!(deep_equal(&ConfigValue::Object(obj_a.clone()), &ConfigValue::Object(obj_b.clone())));
+  obj_b.insert("k7", cfg_val!(999));
+  assert_ne!(obj_a, obj_b);
+
+  // Deeply nested arrays beyond INLINE_EQ_DEPTH (500 levels) transition to heap fallback without stack overflow
+  let deep_a = nested_array(500);
+  let deep_b = nested_array(500);
+  assert!(deep_equal(&deep_a, &deep_b));
+  assert_eq!(deep_a, deep_b);
+
+  let mut deep_diff = cfg_val!(99);
+  for _ in 0..500 {
+    deep_diff = ConfigValue::Array(vec![deep_diff]);
+  }
+  assert!(!deep_equal(&deep_a, &deep_diff));
+
+  // Deeply nested objects beyond INLINE_EQ_DEPTH (200 levels)
+  let build_nested_obj = |leaf: ConfigValue| {
+    let mut cur = leaf;
+    for _ in 0..200 {
+      cur = ConfigValue::object(vec![("n".into(), cur)]);
+    }
+    cur
+  };
+  let dobj_a = build_nested_obj(cfg_val!(42));
+  let dobj_b = build_nested_obj(cfg_val!(42.0));
+  let dobj_c = build_nested_obj(cfg_val!(43));
+  assert!(deep_equal(&dobj_a, &dobj_b));
+  assert!(!deep_equal(&dobj_a, &dobj_c));
+}

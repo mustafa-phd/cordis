@@ -106,6 +106,7 @@ pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
     f => Some(i.cmp(&(f as i64))).filter(|&o| o != Ordering::Equal).or_else(|| 0.0_f64.partial_cmp(&(f - (f as i64) as f64))),
   }
 }
+const INLINE_EQ_DEPTH: usize = 32;
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
   eq_pair::<false>(a, b, 0, &mut 0) == Ok(true)
 }
@@ -123,17 +124,21 @@ fn eq_pair<const BUDGETED: bool>(a: &ConfigValue, b: &ConfigValue, depth: usize,
     }
     *steps -= 1;
   }
-  eq_flat(a, b).map_or_else(|| eq_loop::<BUDGETED>(steps, |st, _| (st.push((a, b, depth)), Ok(true)).1), Ok)
+  eq_flat(a, b).map_or_else(|| eq_containers::<BUDGETED>(a, b, depth, steps), Ok)
 }
 #[inline(always)]
-fn eq_or_push<'a, const BUDGETED: bool>(a: &'a ConfigValue, b: &'a ConfigValue, next_d: usize, steps: &mut usize, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>) -> Result<bool, bool> {
+fn eq_child<const BUDGETED: bool>(a: &ConfigValue, b: &ConfigValue, next_d: usize, steps: &mut usize) -> Result<bool, bool> {
   if BUDGETED {
     if *steps == 0 {
       return Err(true);
     }
     *steps -= 1;
   }
-  eq_flat(a, b).map_or_else(|| if BUDGETED && next_d >= MAX_SCHEMA_DEPTH { Err(false) } else { (st.push((a, b, next_d)), Ok(true)).1 }, Ok)
+  match eq_flat(a, b) {
+    Some(res) => Ok(res),
+    None if BUDGETED && next_d >= MAX_SCHEMA_DEPTH => Err(false),
+    None => eq_containers::<BUDGETED>(a, b, next_d, steps),
+  }
 }
 #[inline(always)]
 fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
@@ -151,10 +156,10 @@ fn eq_flat(a: &ConfigValue, b: &ConfigValue) -> Option<bool> {
   }
 }
 #[inline]
-fn eq_objects<'a, const BUDGETED: bool>(x: &'a ConfigObject, y: &'a ConfigObject, next_d: usize, steps: &mut usize, st: &mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>) -> Result<bool, bool> {
+fn eq_objects<'a>(x: &'a ConfigObject, y: &'a ConfigObject, mut cmp: impl FnMut(&'a ConfigValue, &'a ConfigValue) -> Result<bool, bool>) -> Result<bool, bool> {
   let (xs, ys, mut i) = (x.as_slice(), y.as_slice(), 0);
   while i < xs.len() && ys[i].0.as_bytes() == xs[i].0.as_bytes() {
-    if !eq_or_push::<BUDGETED>(&xs[i].1, &ys[i].1, next_d, steps, st)? {
+    if !cmp(&xs[i].1, &ys[i].1)? {
       return Ok(false);
     }
     i += 1;
@@ -174,37 +179,54 @@ fn eq_objects<'a, const BUDGETED: bool>(x: &'a ConfigObject, y: &'a ConfigObject
         yv
       }
     };
-    if !eq_or_push::<BUDGETED>(v, yv, next_d, steps, st)? {
+    if !cmp(v, yv)? {
       return Ok(false);
     }
   }
   Ok(true)
 }
-#[inline(never)]
-fn eq_loop<'a, const BUDGETED: bool>(steps: &mut usize, first: impl FnOnce(&mut Vec<(&'a ConfigValue, &'a ConfigValue, usize)>, &mut usize) -> Result<bool, bool>) -> Result<bool, bool> {
-  let mut st = Vec::new();
-  if !first(&mut st, steps)? {
-    return Ok(false);
+fn eq_containers<const BUDGETED: bool>(a: &ConfigValue, b: &ConfigValue, depth: usize, steps: &mut usize) -> Result<bool, bool> {
+  if !BUDGETED && depth >= INLINE_EQ_DEPTH {
+    return Ok(eq_loop(a, b));
   }
-  while let Some((a, b, cur_d)) = st.pop() {
-    let next_d = cur_d + 1;
+  let next_d = depth + 1;
+  match (a, b) {
+    (ConfigValue::Array(x), ConfigValue::Array(y)) => {
+      for (p, q) in x.iter().zip(y) {
+        if !eq_child::<BUDGETED>(p, q, next_d, steps)? {
+          return Ok(false);
+        }
+      }
+      Ok(true)
+    }
+    (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, |p, q| eq_child::<BUDGETED>(p, q, next_d, steps)),
+    _ => Ok(false),
+  }
+}
+#[cold]
+#[inline(never)]
+fn eq_loop(a: &ConfigValue, b: &ConfigValue) -> bool {
+  let mut st = vec![(a, b)];
+  while let Some((a, b)) = st.pop() {
     let ok = match (a, b) {
       (ConfigValue::Array(x), ConfigValue::Array(y)) => {
+        let mut all = true;
         for (p, q) in x.iter().zip(y) {
-          if !eq_or_push::<BUDGETED>(p, q, next_d, steps, &mut st)? {
-            return Ok(false);
+          if !eq_flat(p, q).unwrap_or_else(|| (st.push((p, q)), true).1) {
+            all = false;
+            break;
           }
         }
-        true
+        all
       }
-      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects::<BUDGETED>(x, y, next_d, steps, &mut st)?,
+      (ConfigValue::Object(x), ConfigValue::Object(y)) => eq_objects(x, y, |p, q| Ok(eq_flat(p, q).unwrap_or_else(|| (st.push((p, q)), true).1))) == Ok(true),
       _ => false,
     };
     if !ok {
-      return Ok(false);
+      return false;
     }
   }
-  Ok(true)
+  true
 }
 pub(crate) fn hash_config_value_budgeted(v: &ConfigValue, depth: usize, seed: u64, steps: &mut usize) -> Result<u64, bool> {
   if depth >= MAX_SCHEMA_DEPTH {
