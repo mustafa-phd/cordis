@@ -990,9 +990,42 @@ fn sign_wasm_validity_window_cli_parsing_signing_verification_and_completions() 
   assert_eq!((env.body.not_before, env.body.expires_at), (Some(1_000), Some(2_000)));
   let store = cordis_package_wasm::load_trust_store_from_path(kg.trust_store_path.as_ref().unwrap()).unwrap();
   let digest = blake3_hash(&wasm_bytes);
+  verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 1_000).unwrap();
   verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 1_500).unwrap();
+  verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 2_000).unwrap();
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
   assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-cli"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
+
+  // End-to-end run_verify_wasm expiration & not-yet-valid rejections using deterministic extreme timestamps.
+  let ts_path = ps(kg.trust_store_path.as_ref().unwrap());
+  let expired_sig = dir.path().join("expired.wasm.sig");
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    out_path: Some(ps(&expired_sig)),
+    plugin_name: Some("win-cli".into()),
+    expires_at: Some(1),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_err_contains(
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: Some(ps(&expired_sig)), trust_keys: vec![ts_path.clone()], plugin_name: Some("win-cli".into()), ..Default::default() }),
+    "expired",
+  );
+  let future_sig = dir.path().join("future.wasm.sig");
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    out_path: Some(ps(&future_sig)),
+    plugin_name: Some("win-cli".into()),
+    not_before: Some(u64::MAX - 1),
+    ..Default::default()
+  })
+  .unwrap();
+  assert_err_contains(
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), sig_path: Some(ps(&future_sig)), trust_keys: vec![ts_path], plugin_name: Some("win-cli".into()), ..Default::default() }),
+    "not yet valid",
+  );
 
   for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
     let script = generate_completions(sh);
@@ -1064,6 +1097,41 @@ fn cli_inspect_wasm_component_text_wit_json_manifest_diff_link_check_and_complet
   let core_path = dir.write_file("core.wasm", b"\0asm\x01\x00\x00\x00");
   assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&core_path), json: false, wit: false, manifest_path: None, check_link: false }), "Component Model");
   assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&man_path), json: false, wit: false, manifest_path: None, check_link: false }), "WebAssembly magic header");
+
+  // Auto-discovered postcard sidecar manifest (<wasm>.postcard).
+  let auto_wasm_path = dir.write_file("auto.wasm", &cap_wasm);
+  let mut auto_manifest = cordis_package_wasm::WasmPluginManifest::new("auto-plug");
+  auto_manifest.allowed_kv_stores.insert("default".into());
+  let auto_man_bytes = cordis_package_wasm::encode_postcard(&auto_manifest).unwrap();
+  let auto_man_path = dir.write_file(&format!("auto.wasm.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT), &auto_man_bytes);
+  let auto_res = run_inspect(&InspectOptions { wasm_path: ps(&auto_wasm_path), json: false, wit: false, manifest_path: None, check_link: false }).unwrap();
+  assert_eq!(auto_res.manifest_path.as_deref(), Some(auto_man_path.as_path()));
+  assert_eq!(auto_res.manifest_diff.as_ref().map(|d| d.missing_capabilities.as_slice()), Some(&["allowed_env"][..]));
+
+  // Corrupt Component Model payload must fail inspection cleanly.
+  let corrupt_path = dir.write_file("corrupt.wasm", b"\0asm\x0d\x00\x01\x00\xff\xff\xff\xff");
+  assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&corrupt_path), json: false, wit: false, manifest_path: None, check_link: false }), "invalid WASM component");
+
+  // MAX_WASM_FILE_BYTES enforcement (sparse file of MAX_WASM_FILE_BYTES + 1 bytes).
+  let oversized_path = dir.path().join("oversized.wasm");
+  {
+    let f = std::fs::File::create(&oversized_path).unwrap();
+    f.set_len(cordis_cli::MAX_WASM_FILE_BYTES as u64 + 1).unwrap();
+  }
+  assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&oversized_path), json: false, wit: false, manifest_path: None, check_link: false }), "exceeds maximum allowed size");
+
+  // Unix symlink confinement on .wasm files and auto-discovered sidecar manifests.
+  #[cfg(unix)]
+  {
+    let sym_wasm = dir.path().join("sym.wasm");
+    std::os::unix::fs::symlink(&cap_path, &sym_wasm).unwrap();
+    assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&sym_wasm), json: false, wit: false, manifest_path: None, check_link: false }), "symbolic link");
+
+    let sym_sidecar_wasm = dir.write_file("sym_sidecar.wasm", &cap_wasm);
+    let sym_sidecar_man = dir.path().join(format!("sym_sidecar.wasm.{}", cordis_package_wasm::WASM_MANIFEST_SIDECAR_EXT));
+    std::os::unix::fs::symlink(&auto_man_path, &sym_sidecar_man).unwrap();
+    assert_err_contains(run_inspect(&InspectOptions { wasm_path: ps(&sym_sidecar_wasm), json: false, wit: false, manifest_path: None, check_link: false }), "symbolic link");
+  }
 
   for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
     let script = generate_completions(sh);

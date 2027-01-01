@@ -114,15 +114,15 @@ pub fn infer_capability_for_wit_interface(iface: &str) -> Option<&'static str> {
   None
 }
 
-fn is_wasi_http_incoming_handler(name: &str) -> bool {
+pub(super) fn is_wasi_http_incoming_handler(name: &str) -> bool {
   name == "wasi:http/incoming-handler" || name.strip_prefix("wasi:http/incoming-handler@0.2.").is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn is_wasi_messaging_incoming_handler(name: &str) -> bool {
+pub(super) fn is_wasi_messaging_incoming_handler(name: &str) -> bool {
   name == "wasi:messaging/incoming-handler" || name == "wasi:messaging/incoming-handler@0.2.0-draft"
 }
 
-fn is_wasi_cli_run(name: &str) -> bool {
+pub(super) fn is_wasi_cli_run(name: &str) -> bool {
   name == "wasi:cli/run" || name.starts_with("wasi:cli/run@0.2.")
 }
 

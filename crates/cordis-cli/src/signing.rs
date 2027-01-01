@@ -797,36 +797,28 @@ fn verify_ledger_tiles(ledger: &mut IntegrityLedger, tile_dir: &Path, cp: Option
   }
   Ok(())
 }
-pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
-  ensure(o.witness_names.is_empty() || o.witness_names.len() == o.witness_keys.len(), || "`--witness-name` count must match `--witness-key` count".to_owned())?;
-  ensure(o.witness_store.is_none() || !o.witness_keys.is_empty(), || "`--witness-store` requires at least one `--witness-key <path>`".to_owned())?;
-  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
-  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  let ledger_path = Path::new(&o.ledger_path);
-  let ledger = read_verified_ledger(ledger_path)?;
-  let origin = o.origin.as_deref().unwrap_or(DEFAULT_LEDGER_ORIGIN);
-  let mut cp = ledger.sign_checkpoint_for_origin(&sk, origin).map_err(|e| format!("sign checkpoint: {e}"))?;
-  let base_cp = cp.clone();
-  for (idx, wk_path) in o.witness_keys.iter().enumerate() {
-    let wsk = load_secret_key(Path::new(wk_path))?;
-    let w_name = o.witness_names.get(idx).cloned().unwrap_or_else(|| format!("witness-{}", &wsk.key_id().to_hex()[..16]));
-    let log_cfg = WitnessLogConfig::with_public_key(origin, sk.public_key()).map_err(|e| format!("configure witness log origin: {e}"))?;
-    let cosig = if let Some(ref store_dir) = o.witness_store {
-      let dir = if o.witness_keys.len() == 1 { PathBuf::from(store_dir) } else { Path::new(store_dir).join(wsk.key_id().to_hex()) };
-      let store = PosixWitnessStore::new(&dir).map_err(|e| format!("open witness store {}: {e}", dir.display()))?;
-      let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;
-      cosign_checkpoint_with_witness(&witness, &ledger, &base_cp, origin)?
-    } else {
-      let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], MemoryWitnessStore::new()).map_err(|e| format!("init witness: {e}"))?;
-      cosign_checkpoint_with_witness(&witness, &ledger, &base_cp, origin)?
-    };
-    cp.add_cosignature(cosig).map_err(|e| format!("attach witness cosignature: {e}"))?;
+fn merge_trust_stores_from_paths<F, M>(paths: &[String], mut load: F, merge_err: M) -> Result<TrustStore, String>
+where
+  F: FnMut(&str) -> Result<(PathBuf, TrustStore), String>,
+  M: Fn(&Path, cordis_integrity::IntegrityError) -> String,
+{
+  let mut store = TrustStore::new();
+  for raw in paths {
+    let (resolved, loaded) = load(raw)?;
+    store.try_extend_from(loaded).map_err(|e| merge_err(&resolved, e))?;
   }
-  let tile_dir_out = o.tile_dir.as_deref().map(PathBuf::from);
-  if let Some(ref td) = tile_dir_out {
+  Ok(store)
+}
+fn sign_and_write_ledger_checkpoint(
+  ledger_path: &Path, sk: &MlDsa65SecretKey, origin: &str, out_path: Option<&Path>, tile_dir: Option<PathBuf>, decorate: impl FnOnce(&IntegrityLedger, &mut LedgerCheckpoint) -> Result<(), String>,
+) -> Result<SignLedgerOutput, String> {
+  let ledger = read_verified_ledger(ledger_path)?;
+  let mut cp = ledger.sign_checkpoint_for_origin(sk, origin).map_err(|e| format!("sign checkpoint: {e}"))?;
+  decorate(&ledger, &mut cp)?;
+  if let Some(ref td) = tile_dir {
     export_ledger_tiles(&ledger, td)?;
   }
-  let sp = o.out_path.as_deref().map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), PathBuf::from);
+  let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
   write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
   let witness_count = cp.cosignatures().len();
   Ok(SignLedgerOutput {
@@ -837,17 +829,45 @@ pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String
     head_hash: cp.head_hash,
     signer_key_id: cp.key_id,
     witness_count,
-    tile_dir: tile_dir_out,
+    tile_dir,
+  })
+}
+pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
+  ensure(o.witness_names.is_empty() || o.witness_names.len() == o.witness_keys.len(), || "`--witness-name` count must match `--witness-key` count".to_owned())?;
+  ensure(o.witness_store.is_none() || !o.witness_keys.is_empty(), || "`--witness-store` requires at least one `--witness-key <path>`".to_owned())?;
+  let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
+  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
+  let origin = o.origin.as_deref().unwrap_or(DEFAULT_LEDGER_ORIGIN);
+  sign_and_write_ledger_checkpoint(Path::new(&o.ledger_path), &sk, origin, o.out_path.as_deref().map(Path::new), o.tile_dir.as_deref().map(PathBuf::from), |ledger, cp| {
+    let base_cp = cp.clone();
+    for (idx, wk_path) in o.witness_keys.iter().enumerate() {
+      let wsk = load_secret_key(Path::new(wk_path))?;
+      let w_name = o.witness_names.get(idx).cloned().unwrap_or_else(|| format!("witness-{}", &wsk.key_id().to_hex()[..16]));
+      let log_cfg = WitnessLogConfig::with_public_key(origin, sk.public_key()).map_err(|e| format!("configure witness log origin: {e}"))?;
+      let cosig = if let Some(ref store_dir) = o.witness_store {
+        let dir = if o.witness_keys.len() == 1 { PathBuf::from(store_dir) } else { Path::new(store_dir).join(wsk.key_id().to_hex()) };
+        let store = PosixWitnessStore::new(&dir).map_err(|e| format!("open witness store {}: {e}", dir.display()))?;
+        let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;
+        cosign_checkpoint_with_witness(&witness, ledger, &base_cp, origin)?
+      } else {
+        let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], MemoryWitnessStore::new()).map_err(|e| format!("init witness: {e}"))?;
+        cosign_checkpoint_with_witness(&witness, ledger, &base_cp, origin)?
+      };
+      cp.add_cosignature(cosig).map_err(|e| format!("attach witness cosignature: {e}"))?;
+    }
+    Ok(())
   })
 }
 fn load_witness_trust_store_from_paths(paths: &[String]) -> Result<TrustStore, String> {
-  let mut store = TrustStore::new();
-  for raw in paths {
-    let p = Path::new(raw);
-    let loaded = cordis_package_wasm::load_trust_store_from_path_with_roles(p, KeyRoles::WITNESS).map_err(|e| format!("load witness trust store {}: {e}", p.display()))?;
-    store.try_extend_from(loaded).map_err(|e| format!("merge witness trust store {}: {e}", p.display()))?;
-  }
-  Ok(store)
+  merge_trust_stores_from_paths(
+    paths,
+    |raw| {
+      let p = PathBuf::from(raw);
+      let loaded = cordis_package_wasm::load_trust_store_from_path_with_roles(&p, KeyRoles::WITNESS).map_err(|e| format!("load witness trust store {}: {e}", p.display()))?;
+      Ok((p, loaded))
+    },
+    |p, e| format!("merge witness trust store {}: {e}", p.display()),
+  )
 }
 pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
   run_verify_ledger_inner(Path::new(&o.ledger_path), o.sig_path.as_deref().map(Path::new), o)
@@ -948,17 +968,20 @@ fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
   Ok(file)
 }
 pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<TrustStore, String> {
-  let mut store = TrustStore::new();
-  for raw in paths {
-    let res = if Path::new(raw).is_absolute() {
-      PathBuf::from(raw)
-    } else {
-      let primary = primary_base.map_or_else(|| PathBuf::from(raw), |b| cordis_fs::resolve_relative_path(b, raw));
-      if primary.exists() { primary } else { fallback_base.map(|fb| cordis_fs::resolve_relative_path(fb, raw)).filter(|s| s.exists()).unwrap_or(primary) }
-    };
-    store.try_extend_from(cordis_package_wasm::load_trust_store_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
-  }
-  Ok(store)
+  merge_trust_stores_from_paths(
+    paths,
+    |raw| {
+      let res = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+      } else {
+        let primary = primary_base.map_or_else(|| PathBuf::from(raw), |b| cordis_fs::resolve_relative_path(b, raw));
+        if primary.exists() { primary } else { fallback_base.map(|fb| cordis_fs::resolve_relative_path(fb, raw)).filter(|s| s.exists()).unwrap_or(primary) }
+      };
+      let loaded = cordis_package_wasm::load_trust_store_from_path(&res).map_err(|e| format!("load trust key: {e}"))?;
+      Ok((res, loaded))
+    },
+    |_, e| format!("merge trust store: {e}"),
+  )
 }
 pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
   let pw = if o.encrypt || o.password_stdin {
@@ -1059,19 +1082,7 @@ pub fn run_sign_wasm(o: &SignWasmOptions) -> Result<SignWasmOutput, String> {
   run_sign_wasm_with_key(o, &sk)
 }
 pub fn run_sign_ledger_with_key(ledger_path: &Path, sk: &MlDsa65SecretKey, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
-  let cp = read_verified_ledger(ledger_path)?.sign_checkpoint(sk).map_err(|e| format!("sign checkpoint: {e}"))?;
-  let sp = out_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
-  write_file_atomic(&sp, &cp.to_postcard().map_err(|e| e.to_string())?, "checkpoint")?;
-  Ok(SignLedgerOutput {
-    ledger_path: ledger_path.to_path_buf(),
-    signature_path: sp,
-    origin: cp.origin,
-    entry_count: cp.entry_count,
-    head_hash: cp.head_hash,
-    signer_key_id: cp.key_id,
-    witness_count: 0,
-    tile_dir: None,
-  })
+  sign_and_write_ledger_checkpoint(ledger_path, sk, DEFAULT_LEDGER_ORIGIN, out_path, None, |_, _| Ok(()))
 }
 pub fn run_sign_ledger_at(ledger_path: &Path, secret_key_path: &Path, out_path: Option<&Path>) -> Result<SignLedgerOutput, String> {
   let sk = load_secret_key(secret_key_path)?;

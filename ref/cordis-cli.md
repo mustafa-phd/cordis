@@ -172,7 +172,7 @@ Documents the crate's role (`cordis` binary + library), feature-flag matrix, and
 
 Most crate-root and submodule findings from the initial audit have been resolved on `main`:
 
-- **Resolved**: Removed duplicate constant aliases (`CORDIS_PLUGIN_WIT_V1_0_0`, `DEFAULT_MAX_PENDING`), replaced ad-hoc help colorization with structural rendering in `src/cli/mod.rs`, added `OptSpec::takes_value()`, removed `WARM_OBJECT_HASH_SEED`, removed `SseEventBody`, extracted `build_v2_aad`, unified bounded subprocess execution via `run_command_bounded_sync`, and deduplicated shared scaffold templates into `templates/shared/{gitignore.tmpl,wasm-rust-toolchain.toml}`.
+- **Resolved**: Removed duplicate constant aliases (`CORDIS_PLUGIN_WIT_V1_0_0`, `DEFAULT_MAX_PENDING`), replaced ad-hoc help colorization with structural rendering in `src/cli/mod.rs`, added `OptSpec::takes_value()`, removed `WARM_OBJECT_HASH_SEED`, removed `SseEventBody`, extracted `build_v2_aad`, unified bounded subprocess execution via `run_command_bounded_sync`, deduplicated shared scaffold templates into `templates/shared/{gitignore.tmpl,wasm-rust-toolchain.toml}`, and unified ledger checkpoint signing/output (`sign_and_write_ledger_checkpoint`) and trust-store path merge loops (`merge_trust_stores_from_paths`) in `src/signing.rs`.
 
 1. **`crates/cordis-cli/Cargo.toml` — Intentional dual `serde_json` dependency entry**
    - `serde_json` is declared with `features = ["std"]` under `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]` (optional via `json`) and again under `[dev-dependencies]` so `--no-default-features` tests can still parse `env_expansion_parity.json`.

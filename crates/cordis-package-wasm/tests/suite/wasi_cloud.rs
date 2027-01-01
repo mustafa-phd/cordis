@@ -2,7 +2,7 @@
 use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, WasiKvWatSpec, compile_wasi_kv_component, default_loader, escape_wat_bytes, mem_mod_wat, mount_loaded, permissive_loader};
 #[cfg(feature = "wasi-http")]
 use crate::common::{WasiHttpWatSpec, compile_wasi_http_component, wasi_get_request};
-use crate::common_wat::{WAT_OTEL_TRACING_IMPORT, WAT_OTEL_TRACING_SHARED_TYPES_IMPORT};
+use crate::common_wat::wat_otel_tracing_import;
 use cordis_core::{Context, Fiber};
 use cordis_package_wasm::{KvStore, VariablesStore, WasmHostError, WasmLogLevel, WasmPluginHandle, WasmPluginLoader, WasmResourceLimits, WasmTrapKind};
 use std::sync::{Arc, Mutex};
@@ -1179,9 +1179,10 @@ fn build_wasi_otel_tracing_component() -> Vec<u8> {
        (data (i32.const 2240) "guest-boom")
        (data (i32.const 2272) "guest-sdk")"#,
   );
+  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wat = format!(
     r#"(component
-      {WAT_OTEL_TRACING_IMPORT}
+      {otel_tracing}
       (alias export $tr "outer-span-context" (func $f-outer))
       (alias export $tr "on-start" (func $f-start))
       (alias export $tr "on-end" (func $f-end))
@@ -1446,6 +1447,7 @@ async fn wasi_http_component_correlates_otel_child_span_with_inbound_traceparent
   use cordis_core::Inject;
   use cordis_package_wasm::{CompileOptions, WasiHttpIncomingRequestData, WasmPluginConfig, WasmPluginObserver, WasmSpanKind, WasmSpanRecord};
 
+  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wasm = compile_wasi_http_component(
     "wasi:http + wasi:otel component",
     WasiHttpWatSpec {
@@ -1453,7 +1455,7 @@ async fn wasi_http_component_correlates_otel_child_span_with_inbound_traceparent
       bump_start: 16384,
       data: r#"(data (i32.const 2048) "aabbccddeeff0011") (data (i32.const 2080) "http.guest.span") (data (i32.const 2112) "ok")"#,
       imports: &["fields-new", "resp-new", "resp-body", "body-write", "stream-write", "stream-drop", "body-finish", "outparam-set"],
-      extra_imports: WAT_OTEL_TRACING_IMPORT,
+      extra_imports: &otel_tracing,
       extra_aliases: r#"(alias export $tr "outer-span-context" (func $f-outer)) (alias export $tr "on-end" (func $f-end))"#,
       extra_lowers: r#"(core func $c-outer (canon lower (func $f-outer) (memory $memory) (realloc $realloc))) (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))"#,
       extra_core_imports: r#"(import "env" "outer" (func $outer (param i32))) (import "env" "on-end" (func $on-end (param i32)))"#,
@@ -1539,9 +1541,10 @@ fn build_wasi_otel_amplification_component() -> Vec<u8> {
        (data (i32.const 2096) "1122334455667788")
        (data (i32.const 2128) "00f067aa0ba902b7")"#,
   );
+  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wat = format!(
     r#"(component
-      {WAT_OTEL_TRACING_IMPORT}
+      {otel_tracing}
       (alias export $tr "on-start" (func $f-start))
       (alias export $tr "on-end" (func $f-end))
       {mem}
@@ -1716,9 +1719,10 @@ async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
   // Guest writes caller-supplied (trace_id, span_id, parent_span_id) from payload `[tlen, tid.., slen, sid.., plen, pid..]`
   // into `on-end`.
   let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "id.check")"#);
+  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wat = format!(
     r#"(component
-      {WAT_OTEL_TRACING_IMPORT}
+      {otel_tracing}
       (alias export $tr "on-end" (func $f-end))
       {mem}
       (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
@@ -2045,9 +2049,10 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
   use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord};
 
   let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "s")(data (i32.const 2064) "k")(data (i32.const 2080) "e")"#);
+  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wat = format!(
     r#"(component
-      {WAT_OTEL_TRACING_IMPORT}
+      {otel_tracing}
       (alias export $tr "on-end" (func $f-end))
       {mem}
       (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
@@ -2166,6 +2171,7 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
       r#"(data (i32.const 1310) "\"hello-otel-log\"")"#, r#"(data (i32.const 1340) "evt.boot")"#,
     ),
   );
+  let otel_tracing = wat_otel_tracing_import("$otel_tracing", Some(("$dt", "$kv", "$is")), false);
   let wat = format!(
     r#"(component
       (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
@@ -2184,7 +2190,7 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
       (alias export $otel_types "key-value" (type $kv))
       (alias export $otel_types "resource" (type $res))
       (alias export $otel_types "instrumentation-scope" (type $is))
-      {WAT_OTEL_TRACING_SHARED_TYPES_IMPORT}
+      {otel_tracing}
       (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
         (alias outer 1 $dt (type $mdt))
         (alias outer 1 $kv (type $mkv))
@@ -2417,6 +2423,7 @@ async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
       r#"(data (i32.const 1300) "INFO")"#, r#"(data (i32.const 1310) "\"hello-log\"")"#, r#"(data (i32.const 1340) "evt.log")"#,
     ),
   );
+  let otel_tracing = wat_otel_tracing_import("$otel_tracing", Some(("$dt", "$kv", "$is")), false);
   let wat = format!(
     r#"(component
       (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
@@ -2435,7 +2442,7 @@ async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
       (alias export $otel_types "key-value" (type $kv))
       (alias export $otel_types "resource" (type $res))
       (alias export $otel_types "instrumentation-scope" (type $is))
-      {WAT_OTEL_TRACING_SHARED_TYPES_IMPORT}
+      {otel_tracing}
       (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
         (alias outer 1 $dt (type $mdt))
         (alias outer 1 $kv (type $mkv))

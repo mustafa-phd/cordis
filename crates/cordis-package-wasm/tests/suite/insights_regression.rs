@@ -1077,6 +1077,7 @@ async fn wasi_otel_attr_json_escapes_surrogates_and_oversize_edges() {
     ));
   }
   let attr_count = attrs_data.len();
+  let otel_tracing = crate::common_wat::wat_otel_tracing_import("$ot-trace", Some(("$dt", "$kv", "$scope")), false);
   let wat = format!(
     r#"(component
       (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
@@ -1092,41 +1093,7 @@ async fn wasi_otel_attr_json_escapes_surrogates_and_oversize_edges() {
       ))
       (alias export $ot-types "key-value" (type $kv))
       (alias export $ot-types "instrumentation-scope" (type $scope))
-      (import "wasi:otel/tracing@0.2.0-rc.2" (instance $ot-trace
-        (alias outer 1 $dt (type $tdt))
-        (alias outer 1 $kv (type $tkv))
-        (alias outer 1 $scope (type $tscope))
-        (type $tf (flags "sampled"))
-        (export "trace-flags" (type $trace-flags (eq $tf)))
-        (type $sc (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $trace-flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
-        (export "span-context" (type $span-context (eq $sc)))
-        (type $sk (enum "client" "server" "producer" "consumer" "internal"))
-        (export "span-kind" (type $span-kind (eq $sk)))
-        (type $ev (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
-        (export "event" (type $event (eq $ev)))
-        (type $lk (record (field "span-context" $span-context) (field "attributes" (list $tkv))))
-        (export "link" (type $link (eq $lk)))
-        (type $st (variant (case "unset") (case "ok") (case "error" string)))
-        (export "status" (type $status (eq $st)))
-        (type $sd (record
-          (field "name" string)
-          (field "span-context" $span-context)
-          (field "parent-span-id" string)
-          (field "span-kind" $span-kind)
-          (field "start-time" $tdt)
-          (field "end-time" $tdt)
-          (field "attributes" (list $tkv))
-          (field "events" (list $event))
-          (field "links" (list $link))
-          (field "status" $status)
-          (field "instrumentation-scope" $tscope)
-          (field "dropped-attributes" u32)
-          (field "dropped-events" u32)
-          (field "dropped-links" u32)
-        ))
-        (export "span-data" (type $span-data (eq $sd)))
-        (export "on-end" (func (param "span-data" $span-data)))
-      ))
+      {otel_tracing}
       {mem}
       (core func $c-on-end (canon lower (func $ot-trace "on-end") (memory $memory)))
       (core module $impl

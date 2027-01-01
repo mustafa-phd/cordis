@@ -13,6 +13,8 @@ mod fs_confinement;
 mod integrity;
 #[cfg(feature = "pqc")]
 mod mldsa65_acvp;
+#[cfg(feature = "pqc")]
+mod mlkem768_acvp;
 mod perf_boundaries;
 mod shared_primitives;
 mod ssrf;

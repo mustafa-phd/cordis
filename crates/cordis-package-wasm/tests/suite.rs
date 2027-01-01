@@ -16,7 +16,8 @@ mod common;
 #[path = "../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
-#[path = "common_wat.rs"]
+#[allow(clippy::needless_pass_by_value)]
+#[path = "../../../tests/common_wat.rs"]
 pub(crate) mod common_wat;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/insights_regression.rs"]
