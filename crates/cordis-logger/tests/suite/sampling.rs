@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_logger::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, SamplingPolicy};
+use cordis_logger::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerService, Message, SamplingDecision, SamplingPolicy};
 
 use crate::common::{CountingExporter, PINNED_EPOCH_MS, RecordingExporter, new_test_service, strip_console};
 
@@ -27,7 +27,7 @@ fn none_policy_emits_all_level_matched_records() {
 fn active_policy_emits_initial_and_every_thereafter() {
   let (svc, cap) = new_test_service(256, LoggerLevel::Info);
   let policy = SamplingPolicy::new(60_000, 3, 5).with_min_level(LoggerLevel::Error.as_u8());
-  svc.set_sampling_policy(Some(policy));
+  svc.set_sampling_policy(Some(policy.clone()));
   assert_eq!(svc.sampling_policy(), Some(policy));
 
   let log = svc.logger("svc:worker");
@@ -554,7 +554,7 @@ fn concurrent_sampling_and_runtime_policy_updates() {
       updater_svc.set_sampling_policy(next);
     }
     let final_policy = SamplingPolicy::new(5_000, 3, 10);
-    updater_svc.set_sampling_policy(Some(final_policy));
+    updater_svc.set_sampling_policy(Some(final_policy.clone()));
     final_policy
   });
 
@@ -951,4 +951,88 @@ fn thereafter_divisibility_edge_values_match_modulo() {
     }
     assert_eq!(cap.snapshot().len(), initial as usize, "thereafter={thereafter} must only emit initial burst for small offsets");
   }
+}
+
+#[test]
+fn sampling_hook_receives_per_target_and_per_level_decisions() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Debug);
+  let events: Arc<Mutex<Vec<(String, u8, SamplingDecision)>>> = Arc::new(Mutex::new(Vec::new()));
+  let events_cl = Arc::clone(&events);
+
+  let policy = SamplingPolicy::new(60_000, 2, 3).with_hook(move |target, level, decision| {
+    events_cl.lock().unwrap().push((target.to_owned(), level, decision));
+  });
+  assert!(policy.has_hook());
+  assert!(!SamplingPolicy::new(60_000, 2, 3).has_hook());
+  svc.set_sampling_policy(Some(policy.clone()));
+  assert_eq!(svc.sampling_policy(), Some(policy.clone()));
+
+  // Serde ignores the hook and round-trips numeric fields cleanly.
+  let encoded = serde_json::to_string(&policy).unwrap();
+  let decoded: SamplingPolicy = serde_json::from_str(&encoded).unwrap();
+  assert!(!decoded.has_hook());
+  assert_eq!(decoded, SamplingPolicy::new(60_000, 2, 3));
+
+  let api = svc.logger("svc:api");
+  let worker = svc.logger("svc:worker");
+
+  // Error/Warn are below default min_level (Info) and must NOT invoke the hook;
+  // Trace is filtered by exporter level (Debug) and must NOT invoke the hook.
+  api.error(vec!["exempt-error".into()]);
+  api.warn(vec!["exempt-warn".into()]);
+  api.trace(vec!["filtered-trace".into()]);
+  assert!(events.lock().unwrap().is_empty());
+
+  // Info on svc:api: 1=Emit, 2=Emit, 3=Drop, 4=Drop, 5=Emit, 6=Drop.
+  for _ in 0..6 {
+    api.info(vec!["req".into()]);
+  }
+  // Debug on svc:worker: 1=Emit, 2=Emit, 3=Drop.
+  for _ in 0..3 {
+    worker.debug(vec!["tick".into()]);
+  }
+
+  assert_eq!(cap.snapshot().len(), 2 + 3 + 2);
+  let recorded = events.lock().unwrap().clone();
+  assert_eq!(
+    recorded,
+    vec![
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Emitted),
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Emitted),
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Dropped),
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Dropped),
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Emitted),
+      ("svc:api".into(), LoggerLevel::Info.as_u8(), SamplingDecision::Dropped),
+      ("svc:worker".into(), LoggerLevel::Debug.as_u8(), SamplingDecision::Emitted),
+      ("svc:worker".into(), LoggerLevel::Debug.as_u8(), SamplingDecision::Emitted),
+      ("svc:worker".into(), LoggerLevel::Debug.as_u8(), SamplingDecision::Dropped),
+    ]
+  );
+}
+
+#[test]
+fn sampling_hook_reentrant_logging_does_not_recurse() {
+  let (svc, cap) = new_test_service(0, LoggerLevel::Info);
+  let hook_calls = Arc::new(AtomicUsize::new(0));
+  let hook_calls_cl = Arc::clone(&hook_calls);
+  let svc_cl = svc.clone();
+
+  let policy = SamplingPolicy::new(60_000, 1, 0).with_hook(move |target, _level, decision| {
+    hook_calls_cl.fetch_add(1, Ordering::Relaxed);
+    if decision == SamplingDecision::Dropped {
+      svc_cl.logger("metrics:sampler").info(vec![format!("dropped:{target}").into()]);
+    }
+  });
+  svc.set_sampling_policy(Some(policy));
+
+  let log = svc.logger("svc:reentrant");
+  log.info(vec!["burst".into()]);
+  log.info(vec!["burst".into()]);
+
+  // First call emits (hook=1), second call drops (hook=2) and logs re-entrantly without re-invoking hook.
+  assert_eq!(hook_calls.load(Ordering::Relaxed), 2);
+  let msgs = cap.snapshot();
+  assert_eq!(msgs.len(), 2);
+  assert_eq!(msgs[0].name.as_ref(), "svc:reentrant");
+  assert_eq!(msgs[1].name.as_ref(), "metrics:sampler");
 }

@@ -128,6 +128,92 @@ impl JobOptions {
     with_dst_policy => dst_policy: DstPolicy,
   );
 }
+/// Partial live update applied in place to an active scheduled job's options.
+///
+/// Unset fields (`None`) preserve the job's current setting; `Some(Some(v))` sets or
+/// replaces the option; `Some(None)` clears an optional setting back to its default.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct JobOptionsUpdate {
+  pub exclusion_calendar: Option<Option<Arc<ExclusionCalendar>>>,
+  pub jitter: Option<Option<Duration>>,
+  pub overlap: Option<OverlapPolicy>,
+  pub end_at_ms: Option<Option<i64>>,
+  pub max_consecutive_failures: Option<Option<u64>>,
+  pub failure_policy: Option<FailurePolicy>,
+  pub max_runs: Option<Option<u64>>,
+  pub misfire: Option<Option<MisfirePolicy>>,
+  pub misfire_threshold: Option<Option<Duration>>,
+  pub priority: Option<Option<i32>>,
+  pub run_timeout: Option<Option<Duration>>,
+  pub cancel_grace_period: Option<Option<Duration>>,
+  pub max_concurrent_runs: Option<Option<usize>>,
+  pub max_pending_triggers: Option<Option<u32>>,
+}
+impl JobOptionsUpdate {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  job_option_setters!(
+    with_exclusion_calendar => exclusion_calendar: Option<Arc<ExclusionCalendar>>,
+    with_jitter => jitter: Option<Duration>,
+    with_overlap => overlap: OverlapPolicy,
+    with_end_at_ms => end_at_ms: Option<i64>,
+    with_max_consecutive_failures => max_consecutive_failures: Option<u64>,
+    with_failure_policy => failure_policy: FailurePolicy,
+    with_max_runs => max_runs: Option<u64>,
+    with_misfire => misfire: Option<MisfirePolicy>,
+    with_misfire_threshold => misfire_threshold: Option<Duration>,
+    with_priority => priority: Option<i32>,
+    with_run_timeout => run_timeout: Option<Duration>,
+    with_cancel_grace_period => cancel_grace_period: Option<Duration>,
+    with_max_concurrent_runs => max_concurrent_runs: Option<usize>,
+    with_max_pending_triggers => max_pending_triggers: Option<u32>,
+  );
+  pub(super) fn apply_to(&self, opts: &mut JobOptions) {
+    if let Some(cal) = &self.exclusion_calendar {
+      opts.exclusion_calendar = cal.clone();
+    }
+    if let Some(jitter) = self.jitter {
+      opts.jitter = jitter;
+    }
+    if let Some(overlap) = self.overlap {
+      opts.overlap = Some(overlap);
+    }
+    if let Some(end_at_ms) = self.end_at_ms {
+      opts.end_at_ms = end_at_ms;
+    }
+    if let Some(max) = self.max_consecutive_failures {
+      opts.max_consecutive_failures = max;
+    }
+    if let Some(policy) = self.failure_policy {
+      opts.failure_policy = Some(policy);
+    }
+    if let Some(max_runs) = self.max_runs {
+      opts.max_runs = max_runs;
+    }
+    if let Some(misfire) = self.misfire {
+      opts.misfire = misfire;
+    }
+    if let Some(threshold) = self.misfire_threshold {
+      opts.misfire_threshold = threshold;
+    }
+    if let Some(priority) = self.priority {
+      opts.priority = priority;
+    }
+    if let Some(timeout) = self.run_timeout {
+      opts.run_timeout = timeout;
+    }
+    if let Some(grace) = self.cancel_grace_period {
+      opts.cancel_grace_period = grace;
+    }
+    if let Some(max) = self.max_concurrent_runs {
+      opts.max_concurrent_runs = max;
+    }
+    if let Some(max) = self.max_pending_triggers {
+      opts.max_pending_triggers = max;
+    }
+  }
+}
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimerSchedule {

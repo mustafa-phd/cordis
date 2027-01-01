@@ -191,7 +191,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
         return (None, None, Err(Box::pin(std::future::ready(RunOutcome::Cancelled)) as BoxFuture<'static, RunOutcome>));
       };
       sched.sync.draining.load(Ordering::Acquire).then(|| jctx.cancel());
-      (state.opts().and_then(|o| o.run_timeout).and_then(|d| jctx.deadline().map(|dl| (d, dl))), Some(jctx.clone()), Err(factory(jctx)))
+      (state.with_opts(|o| o.run_timeout).flatten().and_then(|d| jctx.deadline().map(|dl| (d, dl))), Some(jctx.clone()), Err(factory(jctx)))
     }
   });
   let ready_outcome = match invoked {
@@ -424,11 +424,12 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
   let end_ms = sched.clock.now_ms_at(end);
   let (ev, dt, dec, misfired) = match kind {
     InlineRepeatKind::AllowAll { was_cron_backoff } => {
-      let prev_active = state.allow_all_active().map_or(0, release_allow_all_counter);
+      let counter = state.allow_all_active();
+      let prev_active = release_allow_all_counter(counter);
       let mut inner = lock(&shard.inner);
       let dt = return_repeat_task_locked(&mut inner, state.id, task_fn);
       let (_, _, mf) = apply_allow_all_disposition_locked(shard, &mut inner, &state, (end, end_ms), was_cron_backoff, disposition);
-      let ev = state.allow_all_active().and_then(|counter| post_allow_all_release_locked(shard, &mut inner, &state, counter, prev_active).2);
+      let ev = post_allow_all_release_locked(shard, &mut inner, &state, counter, prev_active).2;
       (ev, dt, true, mf)
     }
     InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {

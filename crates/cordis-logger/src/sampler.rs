@@ -1,11 +1,18 @@
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher as _;
+use std::fmt;
+use std::hash::{BuildHasher as _, Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::level::LoggerLevel;
 use crate::message::LogValue;
+
+thread_local! {
+  static IN_SAMPLING_HOOK: Cell<bool> = const { Cell::new(false) };
+}
 
 const SAMPLER_SETS: usize = 4_096;
 const SAMPLER_WAYS: usize = 2;
@@ -75,8 +82,20 @@ const fn default_min_level() -> u8 {
   LoggerLevel::Info.as_u8()
 }
 
+/// Decision made by the log sampler for an evaluated record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SamplingDecision {
+  /// The record was emitted.
+  Emitted,
+  /// The record was suppressed by the sampling policy.
+  Dropped,
+}
+
+/// Per-decision callback invoked by the log sampler with `(target, level, decision)`.
+pub type SamplingHook = Arc<dyn Fn(&str, u8, SamplingDecision) + Send + Sync>;
+
 /// Configuration for lock-free per-key log sampling within fixed tick windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SamplingPolicy {
   /// Duration of each sampling window in milliseconds.
   pub tick_ms: u64,
@@ -87,22 +106,74 @@ pub struct SamplingPolicy {
   /// Minimum numeric severity level subject to sampling (defaults to `LoggerLevel::Info`, exempting `Error` and `Warn`).
   #[serde(default = "default_min_level")]
   pub min_level: u8,
+  /// Optional per-decision hook invoked on each evaluated record (zero overhead when unset).
+  #[serde(skip)]
+  hook: Option<SamplingHook>,
+}
+
+impl fmt::Debug for SamplingPolicy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SamplingPolicy")
+      .field("tick_ms", &self.tick_ms)
+      .field("initial", &self.initial)
+      .field("thereafter", &self.thereafter)
+      .field("min_level", &self.min_level)
+      .field("has_hook", &self.hook.is_some())
+      .finish()
+  }
+}
+
+impl PartialEq for SamplingPolicy {
+  fn eq(&self, other: &Self) -> bool {
+    self.tick_ms == other.tick_ms
+      && self.initial == other.initial
+      && self.thereafter == other.thereafter
+      && self.min_level == other.min_level
+      && match (&self.hook, &other.hook) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+      }
+  }
+}
+
+impl Eq for SamplingPolicy {}
+
+impl Hash for SamplingPolicy {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.tick_ms.hash(state);
+    self.initial.hash(state);
+    self.thereafter.hash(state);
+    self.min_level.hash(state);
+    self.hook.as_ref().map(|h| Arc::as_ptr(h).cast::<()>() as usize).hash(state);
+  }
 }
 
 impl Default for SamplingPolicy {
   fn default() -> Self {
-    Self { tick_ms: 1_000, initial: 100, thereafter: 100, min_level: default_min_level() }
+    Self { tick_ms: 1_000, initial: 100, thereafter: 100, min_level: default_min_level(), hook: None }
   }
 }
 
 impl SamplingPolicy {
   pub const fn new(tick_ms: u64, initial: u32, thereafter: u32) -> Self {
-    Self { tick_ms, initial, thereafter, min_level: default_min_level() }
+    Self { tick_ms, initial, thereafter, min_level: default_min_level(), hook: None }
   }
 
   pub const fn with_min_level(mut self, min_level: u8) -> Self {
     self.min_level = min_level;
     self
+  }
+
+  /// Attaches a per-decision callback invoked with `(target, level, decision)` for each record evaluated by the sampler.
+  pub fn with_hook(mut self, hook: impl Fn(&str, u8, SamplingDecision) + Send + Sync + 'static) -> Self {
+    self.hook = Some(Arc::new(hook));
+    self
+  }
+
+  /// Returns `true` if a sampling decision hook is attached.
+  pub const fn has_hook(&self) -> bool {
+    self.hook.is_some()
   }
 }
 
@@ -117,7 +188,7 @@ const fn unpack_state(raw: u64) -> (u32, u32, u32) {
 }
 
 #[inline(always)]
-fn next_counter(policy: SamplingPolicy, cur_count: u32) -> Option<u32> {
+fn next_counter(policy: &SamplingPolicy, cur_count: u32) -> Option<u32> {
   if cur_count < COUNT_MASK {
     return Some(cur_count + 1);
   }
@@ -183,8 +254,13 @@ impl Sampler {
   }
 
   #[inline(always)]
-  pub(crate) const fn policy(&self) -> SamplingPolicy {
-    self.policy
+  pub(crate) fn policy(&self) -> SamplingPolicy {
+    self.policy.clone()
+  }
+
+  #[inline(always)]
+  pub(crate) const fn min_level(&self) -> u8 {
+    self.policy.min_level
   }
 
   #[inline(always)]
@@ -194,6 +270,16 @@ impl Sampler {
 
   #[inline]
   pub(crate) fn allow_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
+    let allowed = self.decide_at(level, target, first_arg, now_ms);
+    if let Some(hook) = self.policy.hook.as_deref() {
+      let decision = if allowed { SamplingDecision::Emitted } else { SamplingDecision::Dropped };
+      crate::with_reentrancy_guard(&IN_SAMPLING_HOOK, || hook(target, level, decision));
+    }
+    allowed
+  }
+
+  #[inline]
+  fn decide_at(&self, level: u8, target: &str, first_arg: Option<&LogValue>, now_ms: u64) -> bool {
     let window = match now_ms.checked_div(self.policy.tick_ms) {
       Some(w) => w,
       None => {
@@ -258,7 +344,7 @@ impl Sampler {
           }
           continue;
         }
-        let Some(next_count) = next_counter(self.policy, cur_count) else {
+        let Some(next_count) = next_counter(&self.policy, cur_count) else {
           if slot.state.load(Ordering::Acquire) == cur {
             return true;
           }

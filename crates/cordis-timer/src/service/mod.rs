@@ -9,9 +9,9 @@ pub use handle::{JobContext, TimerHandle};
 #[doc(hidden)]
 pub use scheduler::__reclaim_test;
 pub use types::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError,
-  TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent,
-  TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, DrainOutcome, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy,
+  ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason,
+  TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
 };
 
 use crate::CronSchedule;
@@ -201,22 +201,22 @@ macro_rules! oneshot_in_pair {
   ($plain:ident, $plain_doc:literal, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $target:expr) => {
     #[doc = $plain_doc]
     pub fn $plain<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: Fut) -> TimerHandle {
-      schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), $target, None).unwrap_or(TimerHandle(None))
+      schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), $target, (None, None)).unwrap_or(TimerHandle(None))
     }
     #[doc = $ctx_doc]
     pub fn $ctx_fn<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), $target, None).unwrap_or(TimerHandle(None))
+      schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), $target, (None, None)).unwrap_or(TimerHandle(None))
     }
   };
 }
 macro_rules! repeat_in_pair {
   ($plain:ident, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $spec:expr) => {
     pub fn $plain<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_repeat_job(ctx, $spec, None, ZeroArgTask(task)).unwrap_or(TimerHandle(None))
+      schedule_repeat_job(ctx, $spec, (None, None), ZeroArgTask(task)).unwrap_or(TimerHandle(None))
     }
     #[doc = $ctx_doc]
     pub fn $ctx_fn<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_repeat_job(ctx, $spec, None, CtxTask(task)).unwrap_or(TimerHandle(None))
+      schedule_repeat_job(ctx, $spec, (None, None), CtxTask(task)).unwrap_or(TimerHandle(None))
     }
   };
 }
@@ -265,17 +265,17 @@ impl TimerService {
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T, wrap_after: impl FnOnce(T) -> AfterTask,
   ) -> Result<TimerHandle, ScheduleError> {
-    let extra = validate_options(options)?;
+    let (extra, opts) = validate_options(options)?;
     match schedule {
-      TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), extra),
-      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), extra),
-      TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), extra, task),
+      TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), (extra, opts)),
+      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), (extra, opts)),
+      TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), (extra, opts), task),
       TimerSchedule::FixedDelay(delay) => {
-        ensure!(!matches!(extra.as_deref().and_then(|e| e.options.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
-        schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), extra, task)
+        ensure!(!matches!(opts.as_ref().and_then(|o| o.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
+        schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), (extra, opts), task)
       }
-      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, extra.as_deref())?), NONE_TS), extra, task),
-      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(apply_custom_options(trigger, extra.as_deref())?, NONE_TS), extra, task),
+      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, opts.as_ref())?), NONE_TS), (extra, opts), task),
+      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(apply_custom_options(trigger, opts.as_ref())?, NONE_TS), (extra, opts), task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
@@ -331,6 +331,11 @@ impl TimerService {
   }
   pub fn reschedule_by_name(&self, name: &str, schedule: TimerSchedule) -> Result<bool, ScheduleError> {
     current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).reschedule_job(Some(&s), id, schedule, true)))
+  }
+  /// Updates schedule options in place on the active timer job registered under `name`.
+  /// Returns `Ok(true)` if an active job was found and updated, or `Ok(false)` if no active job matched `name`.
+  pub fn update_options_by_name(&self, name: &str, update: JobOptionsUpdate) -> Result<bool, ScheduleError> {
+    current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).update_options(Some(&s), id, update, true)))
   }
   pub fn pause_group(&self, group: &str) -> usize {
     current_scheduler().map_or(0, |s| {

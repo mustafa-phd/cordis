@@ -22,13 +22,15 @@ use std::sync::atomic::{Ordering, fence};
 use std::{future::Future, panic::AssertUnwindSafe, pin::pin, task::Poll, time::Duration};
 use tokio::{runtime::Handle as RuntimeHandle, sync::Notify, time::Instant};
 
-pub(in crate::service) fn schedule_after_job(ctx: &Context, task: AfterTask, target: Result<Duration, i64>, extra: Option<Box<JobExtra>>) -> Result<TimerHandle, ScheduleError> {
-  register_job(ctx, Ok((task, target)), extra).map(|state| TimerHandle(Some(state)))
+pub(in crate::service) fn schedule_after_job(
+  ctx: &Context, task: AfterTask, target: Result<Duration, i64>, extra_opts: (Option<Box<JobExtra>>, Option<JobOptions>),
+) -> Result<TimerHandle, ScheduleError> {
+  register_job(ctx, Ok((task, target)), extra_opts).map(|state| TimerHandle(Some(state)))
 }
 pub(in crate::service) fn schedule_repeat_job<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
-  ctx: &Context, spec: RepeatSpec, extra: Option<Box<JobExtra>>, task: T,
+  ctx: &Context, spec: RepeatSpec, extra_opts: (Option<Box<JobExtra>>, Option<JobOptions>), task: T,
 ) -> Result<TimerHandle, ScheduleError> {
-  register_job(ctx, Err((spec, task.into_repeat_fn())), extra).map(|state| TimerHandle(Some(state)))
+  register_job(ctx, Err((spec, task.into_repeat_fn())), extra_opts).map(|state| TimerHandle(Some(state)))
 }
 pub(super) fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, run_number: u64, started_at: Instant, ended_at: Instant, outcome: RunOutcome) -> bool {
   let label = if state.kind() == TimerKind::At { "timer at" } else { "timer after" };
@@ -70,7 +72,7 @@ pub(super) fn apply_start_and_calendar(opts: &JobOptions, mut cand_ms: i64, peri
 }
 pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>, period_ms: Option<i64>) -> Option<RepeatPlan> {
   let mut target_ms = delay_to_ms(delay).and_then(|ms| now_ms.checked_add(ms));
-  let Some(opts) = state.opts() else {
+  let Some(opts) = state.opts_cloned() else {
     let (chunk, rem) = split_sleep_chunk(now, delay);
     return Some(RepeatPlan {
       deadline: chunk,
@@ -80,6 +82,7 @@ pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, de
       wc_anchored: false,
     });
   };
+  let opts = &opts;
   ret_if!(opts.max_runs.is_some_and(|max| state.runs() >= max), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
   let (mut eff, mut logical_dl, mut wc_anchored) = (delay, logical.or_else(|| now.checked_add(delay)), false);
   if let Some(ts) = target_ms {
@@ -97,7 +100,8 @@ pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, de
   Some(finalize_plan(state, (now, now_ms), eff, logical_dl, target_ms, target_ms, wc_anchored))
 }
 pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, timestamp_ms: i64) -> (Option<RepeatPlan>, Option<MisfireInfo>) {
-  let opts = state.opts();
+  let opts_owned = state.opts_cloned();
+  let opts = opts_owned.as_ref();
   ret_if!(opts.is_some_and(|o| o.max_runs.is_some_and(|max| state.runs() >= max)), (state.set_removal_reason(TimerRemovalReason::MaxRuns), (None, None)).1);
   let mut target_ms = opts.and_then(|o| o.start_at_ms).map_or(timestamp_ms, |s| timestamp_ms.max(s));
   let mut misfire = None;
@@ -154,13 +158,13 @@ fn should_stop_repeat(state: &JobState, shard: &Shard, now_ms: Option<i64>, chec
   now_ms.is_some_and(|ms| if state.has_reached_max_runs() { (state.set_removal_reason(TimerRemovalReason::MaxRuns), true).1 } else { !state.is_within_end_at(ms) })
 }
 pub(super) fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms: Option<i64>) -> Duration {
-  let Some(opts) = state.opts() else { return Duration::ZERO };
-  let Some(mut max_jitter) = opts.jitter.filter(|d| !d.is_zero()) else { return Duration::ZERO };
-  if let (Some(end), Some(target)) = (opts.end_at_ms, target_ms) {
+  let Some((jitter, end_at_ms, cal)) = state.with_opts(|o| (o.jitter, o.end_at_ms, o.exclusion_calendar.clone())) else { return Duration::ZERO };
+  let Some(mut max_jitter) = jitter.filter(|d| !d.is_zero()) else { return Duration::ZERO };
+  if let (Some(end), Some(target)) = (end_at_ms, target_ms) {
     max_jitter = max_jitter.min(Duration::from_millis(end.saturating_sub(target).max(0) as u64));
     ret_if!(max_jitter.is_zero(), Duration::ZERO);
   }
-  if let (Some(cal), Some(target)) = (opts.exclusion_calendar.as_deref(), target_ms) {
+  if let (Some(cal), Some(target)) = (cal.as_deref(), target_ms) {
     let jitter_ms = delay_to_ms(max_jitter).unwrap_or(i64::MAX);
     let max_end_ms = target.saturating_add(jitter_ms).saturating_add(1);
     if let Some(excl_start) = cal.next_exclusion_start_after(target, max_end_ms) {
@@ -261,12 +265,14 @@ fn check_and_evict_stale_name(sched: &Scheduler, by_name: &mut FastMap<Arc<str>,
   Ok(())
 }
 
-fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), (RepeatSpec, RepeatTaskFn)>, extra: Option<Box<JobExtra>>) -> Result<Arc<JobState>, ScheduleError> {
+fn register_job(
+  ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), (RepeatSpec, RepeatTaskFn)>, (extra, opts): (Option<Box<JobExtra>>, Option<JobOptions>),
+) -> Result<Arc<JobState>, ScheduleError> {
   let (fiber, signal) = (ctx.fiber(), ctx.fiber().signal());
   ensure!(!signal.is_aborted() && is_fiber_live(fiber, ctx), ScheduleError::InactiveContext);
   let handle = RuntimeHandle::try_current().map_err(|_| ScheduleError::RuntimeUnavailable)?;
   let (fk, shard_idx) = (fiber_key_of(fiber, ctx), THREAD_SHARD_IDX.try_with(Cell::get).unwrap_or(0));
-  let (mut kind_opt, mut extra_opt, mut signal_opt, mut fiber_meta_opt) = (Some(kind), extra, Some(signal), None::<(Arc<Scheduler>, Arc<FiberMeta>)>);
+  let (mut kind_opt, mut extra_opt, mut opts_opt, mut signal_opt, mut fiber_meta_opt) = (Some(kind), extra, opts, Some(signal), None::<(Arc<Scheduler>, Arc<FiberMeta>)>);
   loop {
     let has_name = extra_opt.as_deref().and_then(|e| e.name.as_ref()).is_some();
     fiber_meta_opt.take_if(|(s, _)| s.sync.detached.load(Ordering::Acquire));
@@ -316,7 +322,8 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
         Some(Err((spec, task_fn))) => (JobBody::Repeat(Box::new(RepeatBody::new(spec, task_fn))), None),
         None => return Err(ScheduleError::RuntimeUnavailable),
       };
-      let (slot, state) = inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take().map(|(_, m)| m)), body, extra_opt.take(), signal_opt.take().unwrap_or_else(|| fiber.signal()));
+      let (slot, state) =
+        inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take().map(|(_, m)| m)), body, (extra_opt.take(), opts_opt.take()), signal_opt.take().unwrap_or_else(|| fiber.signal()));
       if state.signal.is_aborted() || !is_fiber_live(fiber, ctx) {
         state.suppress_removal_event();
         pending_evicted.extend(inner.terminal_evict_slot(slot, &shard, FLAG_CANCELLED | FLAG_FINISHED));
@@ -331,9 +338,9 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
       let (driver_gen, should_notify, ev, misfired) = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
       } else {
-        let next = inner
-          .get_slot_mut(slot)
-          .map_or(NextSchedule::None, |j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.opts().and_then(|o| o.initial_delay)) } else { NextSchedule::None });
+        let next = inner.get_slot_mut(slot).map_or(NextSchedule::None, |j| {
+          if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.with_opts(|o| o.initial_delay).flatten()) } else { NextSchedule::None }
+        });
         let (dg, notify, ev) = inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true);
         (dg, notify, ev, None)
       };
@@ -367,7 +374,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
 pub(super) fn compute_next_repeat_schedule(
   spec: &mut RepeatSpec, state: &JobState, now: Instant, now_ms: i64, was_rescheduled: bool, due_deadline: Option<Instant>, cron_target_ms: Option<i64>,
 ) -> (NextSchedule, Option<MisfireInfo>) {
-  let (misfire, threshold, buffer_one) = (state.opts().and_then(|o| o.misfire), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
+  let (misfire, threshold, buffer_one) = (state.with_opts(|o| o.misfire).flatten(), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
   match spec {
     RepeatSpec::FixedDelay(d) => {
       let delay = *d;
@@ -415,8 +422,8 @@ pub(super) fn compute_next_repeat_schedule(
       let policy = misfire.unwrap_or(MisfirePolicy::Skip);
       let mut info = None;
       if !was_rescheduled && let Some(target) = cron_target_ms {
-        let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
-        let cal = state.exclusion_calendar();
+        let (cal, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.end_at_ms)).unwrap_or((None, None));
+        let cal = cal.as_deref();
         let next = if policy == MisfirePolicy::FireOnceNow || buffer_one || target < now_ms {
           if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, target, end_at_ms) } else { cron.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts))
         } else {
@@ -494,7 +501,7 @@ pub(super) fn compute_next_repeat_schedule(
             return (NextSchedule::None, info);
           };
           if skipped <= now_ms
-            && let Some(cal) = state.exclusion_calendar()
+            && let Some(cal) = state.exclusion_calendar_arc()
             && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
           {
             ret_if!(excl_end == i64::MAX, (NextSchedule::None, info));
@@ -512,7 +519,7 @@ pub(super) fn compute_next_repeat_schedule(
 }
 
 fn pending_rearm_delay(state: &JobState, rem: Duration, now_ms: i64) -> Option<Duration> {
-  (!rem.is_zero()).then_some(rem).or_else(|| state.opts().and_then(|o| o.start_at_ms).filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)))
+  (!rem.is_zero()).then_some(rem).or_else(|| state.with_opts(|o| o.start_at_ms).flatten().filter(|&s| now_ms < s).map(|s| Duration::from_millis((s - now_ms) as u64)))
 }
 
 pub(super) fn prepare_after_dispatch_slot(
@@ -534,7 +541,7 @@ pub(super) fn prepare_after_dispatch_slot(
       inner.rearm_slot_delay(slot, now, Duration::from_millis(rem_ms as u64));
       return (None, false, None, None);
     }
-    if let Some(cal) = job.state.exclusion_calendar()
+    if let Some(cal) = job.state.exclusion_calendar_arc()
       && cal.is_excluded_ms(now_ms)
     {
       let target = if matches!(job.body, JobBody::After(_, Some(_))) { Err(now_ms) } else { Ok(Duration::ZERO) };
@@ -551,7 +558,7 @@ pub(super) fn prepare_after_dispatch_slot(
   let newly_running = job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0;
   let (state, ctx) = (Arc::clone(&job.state), job.ctx.clone());
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-  let timeout_deadline = state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d));
+  let timeout_deadline = state.with_opts(|o| o.run_timeout).flatten().and_then(|d| now.checked_add(d));
   (Some(OneshotDispatch { state, ctx, scheduled_ms, fire_time_ms: now_ms, is_manual_trigger, task, timeout_deadline }), newly_running, None, None)
 }
 
@@ -666,7 +673,7 @@ async fn run_guarded_poll(
   sched: &Scheduler, st: &JobState, task_ctx: &Context, timeout_at: Option<(Duration, Instant)>, job_ctx: Option<&JobContext>, start_gen: u64,
   poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>,
 ) -> RunOutcome {
-  let timeout_at = timeout_at.or_else(|| st.opts().and_then(|o| o.run_timeout).and_then(|d| Instant::now().checked_add(d).map(|dl| (d, dl))));
+  let timeout_at = timeout_at.or_else(|| st.with_opts(|o| o.run_timeout).flatten().and_then(|d| Instant::now().checked_add(d).map(|dl| (d, dl))));
   let Ok(out) = run_guarded_poll_with_interrupt(sched, st, task_ctx, (timeout_at, start_gen), job_ctx, poll_once, |_| Poll::<std::convert::Infallible>::Pending).await;
   out
 }

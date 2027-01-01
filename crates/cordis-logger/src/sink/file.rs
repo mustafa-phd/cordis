@@ -25,6 +25,11 @@ struct CachedArchive {
   bytes: u64,
   ts_ms: u64,
 }
+impl CachedArchive {
+  fn sort_key(&self) -> (u64, [u8; 16], u64, &OsStr) {
+    (self.ts_ms, self.stamp, self.seq, self.name.as_os_str())
+  }
+}
 fn parse_digits(b: &[u8]) -> Option<u32> {
   let mut v = 0u32;
   for &c in b {
@@ -309,7 +314,7 @@ impl FileState {
             Some(a)
           })
           .collect();
-        found.sort_unstable_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.name.cmp(&b.name)));
+        found.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
         (self.archives.insert(VecDeque::from(found)), trunc)
       }
@@ -357,11 +362,8 @@ impl FileState {
       if let Some(arch) = self.archive_active_file(archive_bucket, archive_ts_ms)? {
         if let Some(archives) = self.archives.as_mut() {
           self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
-          let pos = if archives.back().is_none_or(|l| (l.ts_ms, l.name.as_os_str()) <= (arch.ts_ms, arch.name.as_os_str())) {
-            archives.len()
-          } else {
-            archives.iter().position(|c| (c.ts_ms, c.name.as_os_str()) > (arch.ts_ms, arch.name.as_os_str())).unwrap_or(archives.len())
-          };
+          let pos =
+            if archives.back().is_none_or(|l| l.sort_key() <= arch.sort_key()) { archives.len() } else { archives.iter().position(|c| c.sort_key() > arch.sort_key()).unwrap_or(archives.len()) };
           archives.insert(pos, arch);
         } else {
           just_archived = Some(arch);

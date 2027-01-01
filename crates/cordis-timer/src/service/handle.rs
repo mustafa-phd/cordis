@@ -1,7 +1,7 @@
 use super::scheduler::{FiberKey, JobBody, Scheduler, Shard};
 use super::types::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind,
-  TimerRemovalReason, TimerSchedule,
+  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError,
+  TimerKind, TimerRemovalReason, TimerSchedule,
 };
 use crate::ExclusionCalendar;
 #[cfg(feature = "cron-tz")]
@@ -10,7 +10,7 @@ use cordis_core::AbortSignal;
 use cordis_core::lock::lock;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use tokio::{sync::Notify, time::Instant};
 
@@ -166,8 +166,6 @@ impl VirtualClock {
 pub(super) struct JobExtra {
   pub(super) name: Option<Arc<str>>,
   pub(super) group: Option<Arc<str>>,
-  pub(super) options: JobOptions,
-  pub(super) allow_all_active: AtomicUsize,
 }
 
 struct ActiveCancelInner {
@@ -227,6 +225,8 @@ pub(super) struct JobState {
   pub(super) id: u64,
   pub(super) fiber_key: FiberKey,
   pub(super) extra: Option<Box<JobExtra>>,
+  pub(super) options: OnceLock<RwLock<JobOptions>>,
+  pub(super) allow_all_active: AtomicUsize,
   pub(super) kind: AtomicU8,
   pub(super) flags: AtomicU8,
   pub(super) removal_reason: AtomicU8,
@@ -247,15 +247,30 @@ pub(super) struct JobState {
 
 impl JobState {
   #[inline]
-  pub(super) fn allow_all_active(&self) -> Option<&AtomicUsize> {
-    self.extra.as_deref().map(|e| &e.allow_all_active)
+  pub(super) fn with_opts<R>(&self, f: impl FnOnce(&JobOptions) -> R) -> Option<R> {
+    self.options.get().map(|rw| f(&rw.read().unwrap_or_else(std::sync::PoisonError::into_inner)))
+  }
+  #[inline]
+  pub(super) fn opts_cloned(&self) -> Option<JobOptions> {
+    self.with_opts(Clone::clone)
+  }
+  pub(super) fn write_opts(&self, opts: JobOptions) {
+    if let Some(rw) = self.options.get() {
+      *rw.write().unwrap_or_else(std::sync::PoisonError::into_inner) = opts;
+    } else {
+      let _ = self.options.set(RwLock::new(opts));
+    }
+  }
+  #[inline]
+  pub(super) fn allow_all_active(&self) -> &AtomicUsize {
+    &self.allow_all_active
   }
   #[inline]
   pub(super) fn is_running(&self) -> bool {
-    if self.overlap_policy() == OverlapPolicy::AllowAll { self.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0) } else { self.has_flag(FLAG_RUNNING) }
+    self.has_flag(FLAG_RUNNING) || self.allow_all_active.load(Ordering::Acquire) > 0
   }
   pub(super) fn wake_cancel_waiters(&self, prev: u8) {
-    if prev & FLAG_RUNNING != 0 || (self.overlap_policy() == OverlapPolicy::AllowAll && self.allow_all_active().is_some_and(|c| c.load(Ordering::Acquire) > 0)) {
+    if prev & FLAG_RUNNING != 0 || self.allow_all_active.load(Ordering::Acquire) > 0 {
       fence(Ordering::SeqCst);
       self.cancel_notify.get().inspect(|n| n.notify_waiters());
     }
@@ -283,23 +298,22 @@ impl JobState {
     pub(super) group -> Option<&str>: |s| s.extra.as_deref().and_then(|e| e.group.as_deref()),
     pub(super) name_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.name.clone()),
     pub(super) group_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.group.clone()),
-    pub(super) opts -> Option<&JobOptions>: |s| s.extra.as_deref().map(|e| &e.options),
-    pub(super) exclusion_calendar -> Option<&ExclusionCalendar>: |s| s.opts().and_then(|o| o.exclusion_calendar.as_deref()),
-    pub(super) overlap_policy -> OverlapPolicy: |s| s.opts().and_then(|o| o.overlap).unwrap_or_default(),
+    pub(super) exclusion_calendar_arc -> Option<Arc<ExclusionCalendar>>: |s| s.with_opts(|o| o.exclusion_calendar.clone()).flatten(),
+    pub(super) overlap_policy -> OverlapPolicy: |s| s.with_opts(|o| o.overlap).flatten().unwrap_or_default(),
     pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay, TimerKind::Custom][s.kind.load(Ordering::Acquire).min(5) as usize],
-    pub(super) has_reached_max_runs -> bool: |s| s.opts().and_then(|o| o.max_runs).is_some_and(|max| s.runs() >= max),
+    pub(super) has_reached_max_runs -> bool: |s| s.with_opts(|o| o.max_runs).flatten().is_some_and(|max| s.runs() >= max),
     pub(super) is_active -> bool: |s| !s.has_flag(FLAG_CANCELLED | FLAG_FINISHED) && !s.signal.is_aborted(),
     pub(super) is_paused -> bool: |s| s.has_flag(FLAG_PAUSED) && s.is_active(),
     pub(super) runs -> u64: |s| s.runs.load(Ordering::Acquire),
-    pub(super) cancel_grace_period -> Option<Duration>: |s| s.opts().and_then(|o| o.cancel_grace_period),
-    pub(super) max_concurrent_runs -> usize: |s| s.opts().and_then(|o| o.max_concurrent_runs).unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
-    pub(super) max_pending_triggers -> u32: |s| s.opts().and_then(|o| o.max_pending_triggers).unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
-    pub(super) misfire_threshold -> Duration: |s| s.opts().and_then(|o| o.misfire_threshold).unwrap_or(DEFAULT_MISFIRE_THRESHOLD),
-    pub(super) priority -> i32: |s| s.opts().and_then(|o| o.priority).unwrap_or(DEFAULT_PRIORITY),
+    pub(super) cancel_grace_period -> Option<Duration>: |s| s.with_opts(|o| o.cancel_grace_period).flatten(),
+    pub(super) max_concurrent_runs -> usize: |s| s.with_opts(|o| o.max_concurrent_runs).flatten().unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
+    pub(super) max_pending_triggers -> u32: |s| s.with_opts(|o| o.max_pending_triggers).flatten().unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
+    pub(super) misfire_threshold -> Duration: |s| s.with_opts(|o| o.misfire_threshold).flatten().unwrap_or(DEFAULT_MISFIRE_THRESHOLD),
+    pub(super) priority -> i32: |s| s.with_opts(|o| o.priority).flatten().unwrap_or(DEFAULT_PRIORITY),
   );
   #[inline]
   pub(super) fn is_within_end_at(&self, ts_ms: i64) -> bool {
-    self.opts().and_then(|o| o.end_at_ms).is_none_or(|end| ts_ms <= end)
+    self.with_opts(|o| o.end_at_ms).flatten().is_none_or(|end| ts_ms <= end)
   }
   #[inline]
   pub(super) fn has_flag(&self, mask: u8) -> bool {
@@ -364,7 +378,7 @@ macro_rules! timer_handle_opt_getters {
     $(
       $(#[$meta])*
       pub fn $fn_name(&self) -> Option<$ty> {
-        self.0.as_deref().and_then(JobState::opts).and_then(|o| o.$field)
+        self.0.as_deref().and_then(|s| s.with_opts(|o| o.$field).flatten())
       }
     )*
   };
@@ -392,11 +406,11 @@ impl TimerHandle {
   );
   #[cfg(feature = "cron-tz")]
   pub fn timezone(&self) -> Option<CronTimeZone> {
-    self.0.as_deref().and_then(JobState::opts).and_then(|o| o.timezone.clone())
+    self.0.as_deref().and_then(|s| s.with_opts(|o| o.timezone.clone()).flatten())
   }
   field_getters!(
     pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.id),
-    pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::opts).and_then(|o| o.exclusion_calendar.clone()),
+    pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::exclusion_calendar_arc),
     pub name -> Option<&str>: |h| h.0.as_deref().and_then(JobState::name),
     pub group -> Option<&str>: |h| h.0.as_deref().and_then(JobState::group),
     pub kind -> Option<TimerKind>: |h| h.0.as_deref().map(JobState::kind),
@@ -425,6 +439,12 @@ impl TimerHandle {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
     s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.reschedule_job(None, s.id, schedule, false).map(|_| ())
   }
+  /// Updates schedule options (exclusion calendar, jitter, overlap policy, end bounds, failure limits, etc.)
+  /// in place on this active job without cancelling or recreating it.
+  pub fn update_options(&self, update: JobOptionsUpdate) -> Result<(), ScheduleError> {
+    let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
+    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.update_options(None, s.id, update, false).map(|_| ())
+  }
   pub fn cancel(&self) {
     let Some(s) = self.0.as_deref() else { return };
     s.set_removal_reason(TimerRemovalReason::Cancelled);
@@ -434,7 +454,7 @@ impl TimerHandle {
   }
   pub fn next_runs(&self, count: usize) -> Vec<i64> {
     let Some(s) = self.0.as_deref().filter(|_| count > 0) else { return Vec::new() };
-    let limit = s.opts().and_then(|o| o.max_runs).map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
+    let limit = s.with_opts(|o| o.max_runs).flatten().map_or(count, |max| usize::try_from(max.saturating_sub(s.runs())).map_or(count, |r| count.min(r)));
     let Some(mut cur) = (limit > 0).then(|| s.next_run_ms()).flatten() else { return Vec::new() };
     ret_if!(matches!(s.kind(), TimerKind::After | TimerKind::At | TimerKind::FixedDelay) || limit == 1, vec![cur]);
     let Some(shard) = s.shard.upgrade() else { return Vec::new() };
