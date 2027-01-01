@@ -1158,7 +1158,7 @@ impl OsWatchTable {
       }
       NativeMode::FollowConfined => {
         let Some(canon_root) = self.refs.confine_root_for(p) else { return false };
-        resolve_confined_dir_path(&canon_root, p).is_some_and(|canon| !p.starts_with(&canon))
+        resolve_confined_dir_path(&canon_root, p).is_some_and(|canon| canon == p || !p.starts_with(&canon))
       }
     }
   }
@@ -1555,6 +1555,8 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
     return out;
   }
   let max_depth = if recursive { usize::MAX } else { 1 };
+  let mut visited = FastHashSet::default();
+  visited.insert(canon_start.clone());
   let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(root.to_path_buf(), canon_start, 0)];
   while let Some((logical_dir, canon_dir, depth)) = stack.pop() {
     out.insert(logical_dir.clone(), ConfinedPathData { mtime: None, len: 0, hash: None });
@@ -1573,7 +1575,9 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         if target_meta.is_dir() {
           if !child_logical.starts_with(&canon_target) {
             if depth + 1 < max_depth {
-              stack.push((child_logical, canon_target, depth + 1));
+              if visited.insert(canon_target.clone()) {
+                stack.push((child_logical, canon_target, depth + 1));
+              }
             } else {
               out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
             }
@@ -1585,7 +1589,9 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
       } else if ft.is_dir() {
         let child_canon = canon_dir.join(entry.file_name());
         if depth + 1 < max_depth {
-          stack.push((child_logical, child_canon, depth + 1));
+          if visited.insert(child_canon.clone()) {
+            stack.push((child_logical, child_canon, depth + 1));
+          }
         } else {
           out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
         }
