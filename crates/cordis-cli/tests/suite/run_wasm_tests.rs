@@ -645,3 +645,35 @@ fn cordis_binary_run_wasm_cli_end_to_end() {
   assert_eq!(unsigned.status.code(), Some(1));
   assert!(unsigned.stdout.is_empty());
 }
+
+#[tokio::test]
+async fn run_wasm_command_with_io_enforces_manifest_allowed_env_ceiling() {
+  let dir = TempDir::new("cordis-run-wasm-env-ceiling");
+  let echo_path = dir.path().join("echo.wasm");
+  let manifest_path = dir.path().join("echo.manifest.postcard");
+  wr(&echo_path, echo_wasi_component_wasm());
+
+  let manifest = cordis_package_wasm::WasmPluginManifest::new("echo-tool").with_allowed_env(["ALLOWED_KEY"]);
+  wr(&manifest_path, postcard::to_allocvec(&manifest).unwrap());
+
+  // 1. Explicit --env key inside manifest allowed_env succeeds.
+  let ok_out = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&manifest_path)), env: vec![("ALLOWED_KEY".into(), "ok-val".into())], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect("allowed --env key must succeed");
+  assert_eq!(ok_out.exit_code, 0);
+  assert_eq!(String::from_utf8(ok_out.stdout).unwrap(), format!("stdin=\nargs={}\nenv=ALLOWED_KEY=ok-val\n", ps(&echo_path)));
+
+  // 2. Explicit --env key outside manifest allowed_env fails fast with capability error.
+  let err = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&manifest_path)), env: vec![("SECRET_KEY".into(), "leaked".into())], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect_err("disallowed --env key must fail against manifest ceiling");
+  assert!(err.contains("capability denied") && err.contains("SECRET_KEY") && err.contains("allowed_env"), "unexpected error: {err}");
+}

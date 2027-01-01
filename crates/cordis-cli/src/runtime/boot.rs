@@ -126,6 +126,28 @@ impl NativeRuntime {
     let allow_loopback_http = config.allow_loopback_http;
     let (allow_unsigned_wasm, kv_store, variables_store, messaging_broker, preopen_for_loader) =
       (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), bridges.messaging_broker.clone(), resolved_preopened_dirs);
+    let provenance_policy = if config.require_provenance || !config.provenance_builders.is_empty() || !config.provenance_build_types.is_empty() {
+      let mut policy = cordis_package_wasm::SlsaProvenancePolicy::new();
+      let builders: Vec<&str> = config.provenance_builders.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+      if builders.is_empty() {
+        policy = policy.allow_any_builder();
+      } else {
+        for bid in builders {
+          policy = policy.allow_builder(bid);
+        }
+      }
+      let build_types: Vec<&str> = config.provenance_build_types.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+      if build_types.is_empty() {
+        policy = policy.allow_any_build_type();
+      } else {
+        for bt in build_types {
+          policy = policy.allow_build_type(bt);
+        }
+      }
+      Some(policy)
+    } else {
+      None
+    };
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let loader = boot_blocking("WASM loader init", move || {
       let blob_store = match blob_store_path {
@@ -149,6 +171,7 @@ impl NativeRuntime {
       let mut loader = loader.with_allow_loopback_http(allow_loopback_http);
       loader = if let Some(root) = validated_wasm_fs_root { loader.with_fs_root(root).map_err(StartupError::boot)? } else { loader };
       loader = if let Some(store) = trust_store { loader.with_trust_store(store) } else { loader };
+      loader = if let Some(policy) = provenance_policy { loader.with_provenance_policy(policy) } else { loader };
       Ok(loader)
     })
     .await?;

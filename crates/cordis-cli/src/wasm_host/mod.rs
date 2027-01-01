@@ -328,7 +328,8 @@ pub(crate) async fn spawn_wasm_inner_fiber(
       let cur_routes = parse_decl_wasi_http_routes(&cur)?;
       let cur_messaging_topics = parse_decl_wasi_messaging_topics(&cur)?;
       validate_decl_wasi_messaging_topics(&cur_messaging_topics, manifest)?;
-      let (source, envelope) = match lock(pre_verified).take() {
+      let taken_pre_verified = lock(pre_verified).take();
+      let (source, envelope, provenance) = match taken_pre_verified {
         Some((bytes, env)) => {
           if let Some(expected_md) = env.body.manifest_digest {
             ensure(expected_md == cordis_package_wasm::manifest_canonical_digest(manifest), || {
@@ -339,12 +340,32 @@ pub(crate) async fn spawn_wasm_inner_fiber(
               ))
             })?;
           }
-          (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env))
+          let provenance = if loader.provenance_policy().is_some() {
+            let (path_b, base_dir_b) = (path.clone(), base_dir.clone());
+            crate::blocking(
+              move || -> Result<Option<cordis_package_wasm::DsseEnvelope>, CoreError> {
+                match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_provenance(&path_b, base_dir_b.as_deref(), cordis_package_wasm::MAX_DSSE_ENVELOPE_BYTES) {
+                  Ok(Some((p, prov_bytes))) => {
+                    let json = std::str::from_utf8(&prov_bytes).map_err(|e| cerr(format!("WASM_COMPILE_FAILED: invalid provenance UTF-8 {}: {e}", p.display())))?;
+                    let prov_env = cordis_package_wasm::DsseEnvelope::from_json(json).map_err(|e| cerr(format!("WASM_COMPILE_FAILED: invalid provenance envelope {}: {e}", p.display())))?;
+                    Ok(Some(prov_env))
+                  }
+                  Ok(None) => Ok(None),
+                  Err(e) => Err(cerr(format!("WASM_COMPILE_FAILED: {e}"))),
+                }
+              },
+              |e| cerr(format!("WASM_PROVENANCE_JOIN_ERROR: {e}")),
+            )
+            .await?
+          } else {
+            None
+          };
+          (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env), provenance)
         }
-        None => (WasmSource::File(path.clone()), None),
+        None => (WasmSource::File(path.clone()), None, None),
       };
       let compiled = loader
-        .compile(source, CompileOptions { envelope, manifest: Some((**manifest).clone()), ..Default::default() })
+        .compile(source, CompileOptions { envelope, manifest: Some((**manifest).clone()), provenance, ..Default::default() })
         .await
         .map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?
         .ok_or_else(|| cerr("WASM_COMPILE_FAILED: unexpected cache skip"))?;

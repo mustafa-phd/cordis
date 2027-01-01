@@ -502,6 +502,9 @@ impl WasmPluginHandle {
         if v.as_bytes().contains(&0) {
           return Err(invalid(format!("wasi.env value for key {k:?} cannot contain NUL")));
         }
+        if !spec.capabilities.allowed_env().contains(k.as_str()) {
+          return Err(denied(crate::runtime::capability::format_capability_denial_with_source(Some(&self.plugin_name), "env key", k, "allowed_env", spec.capability_source)));
+        }
         total = total.saturating_add(k.len()).saturating_add(v.len());
       }
       self.check_payload_size(stage, || Cow::Borrowed(label), total, limits.max_payload_bytes)?;

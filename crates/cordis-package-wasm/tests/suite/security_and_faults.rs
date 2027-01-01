@@ -616,9 +616,11 @@ async fn wasi_stdio_forwarding_trap_excerpts_caps_env_args_clocks_and_linker_iso
   assert_eq!(decode_probe_output(&h1.call_service("p", "r", Vec::new()).await.unwrap()), (0, 0, 0, 0));
   f1.dispose().await.unwrap();
   let clock_loader = permissive_loader(WasmResourceLimits { wasi_allow_env: true, wasi_allow_args: true, wasi_allow_wall_clock: true, wasi_allow_monotonic_clock: true, ..Default::default() })
+    .with_allowed_env(["APP_MODE"])
     .with_wasi_policy(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "allowed").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
-  let exp_m =
-    WasmPluginManifest::new("explicit-wasi").with_wasi(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "staging").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
+  let exp_m = WasmPluginManifest::new("explicit-wasi")
+    .with_allowed_env(["APP_MODE"])
+    .with_wasi(WasmWasiPolicy::bounded_logger().with_env("APP_MODE", "staging").with_args(["--mode", "fast"]).with_wall_clock(true).with_monotonic_clock(true));
   let (f2, h2, _) = mount_active(&ctx, &clock_loader, "explicit-wasi", probe_wasm.clone(), Inject::default(), Some(exp_m.clone()), None).await;
   let (ec, ac, ws, mn) = decode_probe_output(&h2.call_service("p", "r", Vec::new()).await.unwrap());
   assert!(ec == 1 && ac == 2 && ws > 0 && mn > 0);

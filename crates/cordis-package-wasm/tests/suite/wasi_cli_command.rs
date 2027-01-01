@@ -336,9 +336,10 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
     max_wasi_env_entries: 4,
     ..Default::default()
   };
-  let loader = permissive_loader(allowed_limits).with_wasi_policy(base_policy.clone());
-  let manifest = WasmPluginManifest::new("cli-echo").with_wasi(base_policy);
-  let compiled = compile_bytes(&loader, "cli-echo", echo_wasm, CompileOptions::default()).await.unwrap();
+  let allowed_keys = ["BASE", "SHARED", "EXTRA", "E1", "E2", "K1"];
+  let loader = permissive_loader(allowed_limits).with_wasi_policy(base_policy.clone()).with_allowed_env(allowed_keys);
+  let manifest = WasmPluginManifest::new("cli-echo").with_wasi(base_policy).with_allowed_env(allowed_keys);
+  let compiled = compile_bytes(&loader, "cli-echo", echo_wasm.clone(), CompileOptions::default()).await.unwrap();
   let (f, h, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(manifest), WasmPluginConfig::default(), None).await;
 
   // 3a. Default invocation sees empty stdin, base args, and base env.
@@ -402,4 +403,37 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
   assert!(matches!(root_err(&over_env_bytes), WasmHostError::PayloadTooLarge { actual_bytes: 65, max_bytes: 64 }), "expected PayloadTooLarge for env bytes, got: {over_env_bytes:?}");
 
   f.dispose().await.unwrap();
+
+  // 4. Fail-closed allowed_env enforcement for WasiCommandInput::env and WasmWasiPolicy::env.
+  let gate_limits = WasmResourceLimits { wasi_allow_stdin: true, wasi_allow_stdout: true, wasi_allow_args: true, wasi_allow_env: true, max_wasi_env_entries: 8, ..Default::default() };
+  let gate_policy = WasmWasiPolicy::bounded_logger().with_env("BASE_OK", "1");
+  let gate_loader = permissive_loader(gate_limits.clone()).with_wasi_policy(gate_policy.clone()).with_allowed_env(["BASE_OK", "INPUT_OK", "SECRET"]);
+  let gate_manifest = WasmPluginManifest::new("env-gate").with_wasi(gate_policy).with_allowed_env(["BASE_OK", "INPUT_OK"]);
+  let gate_compiled = compile_bytes(&gate_loader, "env-gate", echo_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (fg, hg, _) = common::mount_compiled(&ctx, &gate_loader, gate_compiled, Inject::default(), Some(gate_manifest), WasmPluginConfig::default(), None).await;
+
+  let ok_out = hg.run_wasi_command_with(WasiCommandInput::new().with_env([("INPUT_OK", "2")])).await.expect("allowed env keys must succeed");
+  assert_eq!(ok_out.exit_code, 0);
+  assert_eq!(String::from_utf8(ok_out.stdout).unwrap(), "stdin=\nargs=\nenv=BASE_OK=1,INPUT_OK=2\n");
+
+  let denied_input = hg.run_wasi_command_with(WasiCommandInput::new().with_env([("SECRET", "leak")])).await.expect_err("disallowed WasiCommandInput::env key must fail");
+  assert!(
+    matches!(root_err(&denied_input), WasmHostError::CapabilityDenied(msg) if msg.contains("SECRET") && msg.contains("allowed_env")),
+    "expected CapabilityDenied naming SECRET and allowed_env, got: {denied_input:?}"
+  );
+  fg.dispose().await.unwrap();
+
+  let bad_policy = WasmWasiPolicy::bounded_logger().with_env("LEAKED_POLICY_KEY", "secret");
+  let policy_loader = permissive_loader(gate_limits).with_wasi_policy(bad_policy.clone()).with_allowed_env(["OTHER_ONLY"]);
+  let bad_manifest = WasmPluginManifest::new("env-policy-gate").with_wasi(bad_policy).with_allowed_env(["OTHER_ONLY"]);
+  let bad_compiled = compile_bytes(&policy_loader, "env-policy-gate", echo_wasm, CompileOptions::default()).await.unwrap();
+  let bad_comp = policy_loader.into_component(bad_compiled, cordis_package_wasm::ComponentOptions::new().with_manifest(bad_manifest)).unwrap();
+  let fp = ctx.use_component_with(bad_comp, std::sync::Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
+  let denied_policy = fp.await_active().await.expect_err("disallowed WasmWasiPolicy::env key must fail in WasmStoreState::new");
+  let denied_msg = denied_policy.to_string();
+  assert!(
+    denied_msg.contains("capability denied") && denied_msg.contains("LEAKED_POLICY_KEY") && denied_msg.contains("allowed_env"),
+    "expected CapabilityDenied naming LEAKED_POLICY_KEY and allowed_env, got: {denied_msg}"
+  );
+  let _ = fp.dispose().await;
 }

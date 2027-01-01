@@ -407,6 +407,9 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "no-clear-screen"
           | "lang"
           | "blob-store"
+          | "require-provenance"
+          | "provenance-builder"
+          | "provenance-build-type"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2152,8 +2155,10 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let wit_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit");
 
   let disk_cloud = walk_wit_tree(&wit_root.join("wasi-cloud"));
-  assert_eq!(disk_cloud.len(), 17, "expected 17 canonical wasi-cloud .wit files on disk");
+  assert_eq!(disk_cloud.len(), 18, "expected 18 canonical wasi-cloud .wit files on disk");
   assert_eq!(cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES[0].0, "world.wit");
+  assert!(disk_cloud.contains_key("deps/cordis-plugin/plugin.wit"), "expected deps/cordis-plugin/plugin.wit in canonical wasi-cloud WIT tree");
+  has_all(&disk_cloud["world.wit"], &["world wasi-cloud-plugin", "include wasi-cloud-sdk;", "import cordis:plugin/host@1.0.0;", "export cordis:plugin/guest@1.0.0;"]);
   let embedded_cloud: std::collections::BTreeMap<String, String> = cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES.iter().map(|&(rel, body)| (rel.to_owned(), body.to_owned())).collect();
   assert_eq!(embedded_cloud, disk_cloud, "CANONICAL_WASI_CLOUD_WIT_FILES drifted from disk");
 
@@ -2166,7 +2171,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let dir = TestProject::new("wit-disk-parity");
   let exported_dir = dir.path().join("exported-cloud");
   let msg = run_wit_for_world("0.1.0", "wasi-cloud", Some(&ps(&exported_dir))).unwrap();
-  assert!(msg.contains("17 files"), "unexpected export status: {msg}");
+  assert!(msg.contains("18 files"), "unexpected export status: {msg}");
   assert_eq!(walk_wit_tree(&exported_dir), disk_cloud);
 
   assert_eq!(scaf_yes(dir.path(), "cloud-parity", "wasi-cloud"), 0);
@@ -2598,7 +2603,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
     ("python", "app.py", "polyglot"),
     ("ts", "src/plugin.ts", "polyglot"),
   ] {
-    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 17)] {
+    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 18)] {
       let proj_name = format!("init-{tpl}-{lang}");
       assert_eq!(
         scaf(dir.path(), CreateArgs { project: Some(proj_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, ..Default::default() }),
@@ -2607,13 +2612,33 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
       );
       let proj = dir.path().join(&proj_name);
       assert!(proj.join(expected_src).is_file(), "missing {expected_src} for {tpl}/{lang}");
+      if tpl == "wasi-cloud" && lang != "rust" {
+        let src_body = rd(proj.join(expected_src));
+        let expected_src_needles: &[&str] = match lang {
+          "c" | "cpp" => &[
+            "wasi_cloud_plugin.h", "exports_cordis_plugin_guest_apply", "exports_cordis_plugin_guest_on_event", "exports_cordis_plugin_guest_on_call", "exports_cordis_plugin_guest_dispose",
+            "cordis_plugin_host_provide", "wasi_logging_logging_log",
+          ],
+          "go" => &[
+            "internal/gen/cordis/plugin/guest", "internal/gen/cordis/plugin/host", "internal/gen/wasi/logging/logging", "guest.Exports.Apply", "guest.Exports.OnEvent", "guest.Exports.OnCall",
+            "guest.Exports.Dispose", "host.Provide", "logging.Log",
+          ],
+          "js" | "ts" => &["cordis:plugin/host@1.0.0", "wasi:logging/logging@0.1.0-draft", "export const guest", "provide(", "log(", "onEvent", "onCall", "dispose"],
+          "python" => &[
+            "from wasi_cloud_plugin.exports import Guest as BaseGuest", "from wasi_cloud_plugin.imports import host, logging", "def apply(", "def on_event(", "def on_call(", "def dispose(",
+            "host.provide(", "logging.log(",
+          ],
+          _ => unreachable!(),
+        };
+        has_all(&src_body, expected_src_needles);
+      }
       if lang == "ts" {
         let wit_dts = proj.join("src/wit.d.ts");
         assert!(wit_dts.is_file(), "ts scaffold for {tpl} must include src/wit.d.ts");
         let expected_dts_needles: &[&str] = match tpl {
           "wasm-plugin" => &["declare module 'cordis:plugin/host@1.0.0'", "export function emit(", "export function provide("],
           "wasi-http" => &["declare module 'wasi:http/types@0.2.0'", "export class Fields", "export class OutgoingBody", "export class OutgoingResponse", "export class ResponseOutparam"],
-          "wasi-cloud" => &["declare module 'wasi:logging/logging@0.1.0-draft'", "export type Level", "export function log("],
+          "wasi-cloud" => &["declare module 'cordis:plugin/host@1.0.0'", "export function provide(", "declare module 'wasi:logging/logging@0.1.0-draft'", "export type Level", "export function log("],
           _ => unreachable!(),
         };
         has_all(&rd(&wit_dts), expected_dts_needles);
@@ -2642,6 +2667,13 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
         assert_eq!(resolved.len(), 1);
         assert!(resolved[0].uses_preset_build);
         assert_eq!(resolved[0].toolchain.as_str(), lang);
+        if tpl == "wasi-cloud" && lang != "rust" {
+          assert!(
+            resolved[0].command_steps.iter().any(|cmd| cmd.iter().any(|arg| arg == "wasi-cloud-plugin")),
+            "preset build for wasi-cloud/{lang} must target wasi-cloud-plugin, got: {:?}",
+            resolved[0].command_steps
+          );
+        }
       }
 
       // Test `cordis add --lang` (both dry-run and real run) in a fresh workspace.
@@ -2718,9 +2750,10 @@ fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
   let added_yml = rd(add_ws.join("cordis.yml"));
   assert!(added_yml.contains("id: order-consumer") && added_yml.contains("world: wasi-messaging-handler") && added_yml.contains("messaging_topics:"), "unexpected cordis.yml:\n{added_yml}");
 
-  // 5. `wasi-cloud` template documents `allowed_messaging_topics`.
+  // 5. `wasi-cloud` template documents `allowed_messaging_topics` and `allowed_blob_containers: [default]`.
   let cloud_yml = BuiltinTemplate::WasiCloud.files().iter().find(|f| f.path == "cordis.yml").expect("wasi-cloud cordis.yml");
   assert!(cloud_yml.contents.contains("allowed_messaging_topics"), "wasi-cloud template should document allowed_messaging_topics");
+  assert!(cloud_yml.contents.contains("allowed_blob_containers:\n    - default"), "wasi-cloud template should grant allowed_blob_containers: [default]");
 
   // 6. Config JSON schema includes `wasi-messaging-handler` world enum and `wit_dir` field.
   #[cfg(all(feature = "builder", feature = "json"))]

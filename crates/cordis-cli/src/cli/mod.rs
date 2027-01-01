@@ -278,6 +278,9 @@ const PROV_OUT: OptSpec = OptSpec::vl("provenance-out", None, "path", "Output pa
 const PROV_IN: OptSpec = OptSpec::vl("provenance", None, "path", "SLSA Provenance v1.0 DSSE sidecar path");
 const BUILDER_ID: OptSpec = OptSpec::vl("builder-id", None, "uri", "SLSA provenance builder ID URI");
 const BUILD_TYPE: OptSpec = OptSpec::vl("build-type", None, "uri", "SLSA provenance buildType URI");
+const REQ_PROV: OptSpec = OptSpec::fl("require-provenance", None, "Require verified SLSA Provenance v1.0 DSSE sidecars for WASM plugins");
+const PROV_BUILDER: OptSpec = OptSpec::ml("provenance-builder", None, "uri", "Allowed SLSA provenance builder ID URI (repeatable)");
+const PROV_BUILD_TYPE: OptSpec = OptSpec::ml("provenance-build-type", None, "uri", "Allowed SLSA provenance buildType URI (repeatable)");
 const LEDGER_ORIGIN: OptSpec = OptSpec::vl("origin", None, "origin", "C2SP checkpoint origin line");
 const WITNESS_KEY: OptSpec = OptSpec::ml("witness-key", None, "path", "ML-DSA-65 witness secret key file for C2SP cosigning (repeatable)");
 const WITNESS_NAME: OptSpec = OptSpec::ml("witness-name", None, "name", "C2SP witness signer name matching --witness-key (repeatable)");
@@ -321,12 +324,16 @@ const ADD_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
-const RUN_O: &[OptSpec] = &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
-const DEV_O: &[OptSpec] = &[DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, LH, H];
+const RUN_O: &[OptSpec] =
+  &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, LH, H];
+const DEV_O: &[OptSpec] = &[
+  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER,
+  PROV_BUILD_TYPE, LH, H,
+];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
-  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational"]),
+  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational", "witness"]),
   OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
   OptSpec::fl("encrypt", None, "Encrypt secret key at rest (Argon2id + ChaCha20-Poly1305)"),
   PW_STDIN,

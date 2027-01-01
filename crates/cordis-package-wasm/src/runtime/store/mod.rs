@@ -182,6 +182,12 @@ impl WasmStoreState {
       &wp.env
     };
     if !effective_env.is_empty() {
+      let allowed_env = spec.capabilities.allowed_env();
+      for k in effective_env.keys() {
+        if !allowed_env.contains(k.as_str()) {
+          return Err(WasmHostError::CapabilityDenied(crate::runtime::capability::format_capability_denial_with_source(Some(&spec.plugin_name), "env key", k, "allowed_env", spec.capability_source)));
+        }
+      }
       let env: Vec<(&str, &str)> = effective_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
       wb.envs(&env);
     }

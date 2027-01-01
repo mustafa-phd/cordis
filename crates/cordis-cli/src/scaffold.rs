@@ -261,31 +261,47 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
         "from proxy import exports\nfrom proxy.imports.types import Fields, OutgoingBody, OutgoingResponse, ResponseOutparam\nfrom proxy.types import Ok\n\nclass IncomingHandler(exports.IncomingHandler):\n    def handle(self, request, response_out):\n        del request\n        resp = OutgoingResponse(Fields())\n        resp.set_status_code(200)\n        body = resp.body()\n        stream = body.write()\n        stream.blocking_write_and_flush(b\"Hello from {{project_name}}\\n\")\n        OutgoingBody.finish(body, None)\n        ResponseOutparam.set(response_out, Ok(resp))\n",
       ),
     ],
-    (BuiltinTemplate::WasiCloud, PluginLang::C) => {
-      &[tf("src/plugin.c", "#include \"wasi_cloud.h\"\n#include <stddef.h>\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nvoid {{crate_name}}_init(void) {}\n")]
-    }
+    (BuiltinTemplate::WasiCloud, PluginLang::C) => &[tf(
+      "src/plugin.c",
+      "#include \"wasi_cloud_plugin.h\"\n#include <stddef.h>\n\nbool exports_cordis_plugin_guest_apply(wasi_cloud_plugin_list_u8_t *cfg, wasi_cloud_plugin_string_t *err) {\n  (void)cfg;\n  wasi_cloud_plugin_string_t svc = { .ptr = (uint8_t *)\"{{project_name}}\", .len = sizeof(\"{{project_name}}\") - 1 };\n  if (!cordis_plugin_host_provide(&svc, err)) {\n    return false;\n  }\n  wasi_cloud_plugin_string_t msg = { .ptr = (uint8_t *)\"initialized\", .len = 11 };\n  wasi_logging_logging_log(WASI_LOGGING_LOGGING_LEVEL_INFO, &svc, &msg);\n  return true;\n}\nbool exports_cordis_plugin_guest_on_event(wasi_cloud_plugin_string_t *topic, wasi_cloud_plugin_list_u8_t *payload, wasi_cloud_plugin_string_t *err) {\n  (void)topic; (void)payload; (void)err;\n  return true;\n}\nbool exports_cordis_plugin_guest_on_call(wasi_cloud_plugin_string_t *svc, wasi_cloud_plugin_string_t *m, wasi_cloud_plugin_list_u8_t *a, wasi_cloud_plugin_list_u8_t *ret, wasi_cloud_plugin_string_t *err) {\n  (void)svc; (void)m; (void)a; (void)err;\n  ret->ptr = NULL; ret->len = 0;\n  return true;\n}\nvoid exports_cordis_plugin_guest_dispose(void) {}\n",
+    )],
     (BuiltinTemplate::WasiCloud, PluginLang::Cpp) => &[tf(
       "src/plugin.cpp",
-      "extern \"C\" {\n#include \"wasi_cloud.h\"\n}\n\n/* Implement cordis:wasi-cloud handlers using generated wasi_cloud.h bindings. */\nextern \"C\" void {{crate_name}}_init(void) {}\n",
+      "extern \"C\" {\n#include \"wasi_cloud_plugin.h\"\n}\n\nextern \"C\" bool exports_cordis_plugin_guest_apply(wasi_cloud_plugin_list_u8_t *, wasi_cloud_plugin_string_t *err) {\n  wasi_cloud_plugin_string_t svc{reinterpret_cast<uint8_t *>(const_cast<char *>(\"{{project_name}}\")), sizeof(\"{{project_name}}\") - 1};\n  if (!cordis_plugin_host_provide(&svc, err)) {\n    return false;\n  }\n  wasi_cloud_plugin_string_t msg{reinterpret_cast<uint8_t *>(const_cast<char *>(\"initialized\")), 11};\n  wasi_logging_logging_log(WASI_LOGGING_LOGGING_LEVEL_INFO, &svc, &msg);\n  return true;\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_event(wasi_cloud_plugin_string_t *, wasi_cloud_plugin_list_u8_t *, wasi_cloud_plugin_string_t *) {\n  return true;\n}\nextern \"C\" bool exports_cordis_plugin_guest_on_call(wasi_cloud_plugin_string_t *, wasi_cloud_plugin_string_t *, wasi_cloud_plugin_list_u8_t *, wasi_cloud_plugin_list_u8_t *ret, wasi_cloud_plugin_string_t *) {\n  ret->ptr = nullptr; ret->len = 0;\n  return true;\n}\nextern \"C\" void exports_cordis_plugin_guest_dispose(void) {}\n",
     )],
-    (BuiltinTemplate::WasiCloud, PluginLang::Go) => {
-      &[tf("go.mod", SHARED_GO_MOD), tf("main.go", "package main\n\n// Import generated bindings from {{project_name}}/internal/gen/wasi/*.\nfunc main() {}\n")]
-    }
-    (BuiltinTemplate::WasiCloud, PluginLang::Js) => {
-      &[tf("package.json", SHARED_JS_PACKAGE_JSON), tf("src/plugin.js", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n")]
-    }
+    (BuiltinTemplate::WasiCloud, PluginLang::Go) => &[
+      tf("go.mod", SHARED_GO_MOD),
+      tf(
+        "main.go",
+        "package main\n\nimport (\n\t\"go.bytecodealliance.org/cm\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/guest\"\n\t\"{{project_name}}/internal/gen/cordis/plugin/host\"\n\t\"{{project_name}}/internal/gen/wasi/logging/logging\"\n)\n\nfunc init() {\n\tguest.Exports.Apply = func(_ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\tif r := host.Provide(\"{{project_name}}\"); r.IsErr() {\n\t\t\treturn cm.Err[cm.Result[string, struct{}, string]](*r.Err())\n\t\t}\n\t\tlogging.Log(logging.LevelInfo, \"{{project_name}}\", \"initialized\")\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnEvent = func(_ string, _ cm.List[uint8]) cm.Result[string, struct{}, string] {\n\t\treturn cm.OK[cm.Result[string, struct{}, string]](struct{}{})\n\t}\n\tguest.Exports.OnCall = func(_, _ string, _ cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {\n\t\treturn cm.OK[cm.Result[string, cm.List[uint8], string]](cm.NewList[uint8](nil, 0))\n\t}\n\tguest.Exports.Dispose = func() {}\n}\n\nfunc main() {}\n",
+      ),
+    ],
+    (BuiltinTemplate::WasiCloud, PluginLang::Js) => &[
+      tf("package.json", SHARED_JS_PACKAGE_JSON),
+      tf(
+        "src/plugin.js",
+        "import { provide } from 'cordis:plugin/host@1.0.0';\nimport { log } from 'wasi:logging/logging@0.1.0-draft';\n\nexport const guest = {\n  apply() {\n    provide('{{project_name}}');\n    log('info', '{{project_name}}', 'initialized');\n  },\n  onEvent(_topic, _payload) {},\n  onCall() { return new Uint8Array(); },\n  dispose() {},\n};\n",
+      ),
+    ],
     (BuiltinTemplate::WasiCloud, PluginLang::Ts) => &[
       tf("package.json", SHARED_TS_PACKAGE_JSON),
       tf("tsconfig.json", SHARED_TSCONFIG_JSON),
       tf(
         "src/wit.d.ts",
-        "declare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n",
+        "declare module 'cordis:plugin/host@1.0.0' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error';\n  export function log(level: Level, message: string): void;\n  export function subscribe(topic: string): void;\n  export function emit(topic: string, payload: Uint8Array): number;\n  export function provide(service: string): void;\n  export function call(service: string, method: string, payload: Uint8Array): Uint8Array;\n}\n\ndeclare module 'wasi:logging/logging@0.1.0-draft' {\n  export type Level = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'critical';\n  export function log(level: Level, context: string, message: string): void;\n}\n",
       ),
-      tf("src/plugin.ts", "import { log } from 'wasi:logging/logging@0.1.0-draft';\n\nlog('info', '{{project_name}}', 'initialized');\n"),
+      tf(
+        "src/plugin.ts",
+        "import { provide } from 'cordis:plugin/host@1.0.0';\nimport { log } from 'wasi:logging/logging@0.1.0-draft';\n\nexport const guest = {\n  apply(_config: Uint8Array): void {\n    provide('{{project_name}}');\n    log('info', '{{project_name}}', 'initialized');\n  },\n  onEvent(_topic: string, _payload: Uint8Array): void {},\n  onCall(_service: string, _method: string, _args: Uint8Array): Uint8Array { return new Uint8Array(); },\n  dispose(): void {},\n};\n",
+      ),
     ],
-    (BuiltinTemplate::WasiCloud, PluginLang::Python) => {
-      &[tf("pyproject.toml", SHARED_PYPROJECT_TOML), tf("app.py", "from wasi_cloud.imports import logging\n\nlogging.log(logging.Level.INFO, \"{{project_name}}\", \"initialized\")\n")]
-    }
+    (BuiltinTemplate::WasiCloud, PluginLang::Python) => &[
+      tf("pyproject.toml", SHARED_PYPROJECT_TOML),
+      tf(
+        "app.py",
+        "from wasi_cloud_plugin.exports import Guest as BaseGuest\nfrom wasi_cloud_plugin.imports import host, logging\n\nclass Guest(BaseGuest):\n    def apply(self, config: bytes) -> None:\n        del config\n        host.provide(\"{{project_name}}\")\n        logging.log(logging.Level.INFO, \"{{project_name}}\", \"initialized\")\n\n    def on_event(self, topic: str, payload: bytes) -> None:\n        del topic, payload\n\n    def on_call(self, service: str, method: str, args: bytes) -> bytes:\n        del service, method, args\n        return b\"\"\n\n    def dispose(self) -> None:\n        pass\n",
+      ),
+    ],
     (BuiltinTemplate::WasiMessagingHandler, PluginLang::C) => &[tf(
       "src/plugin.c",
       "#include \"wasi_messaging_handler.h\"\n\nbool exports_wasi_messaging_incoming_handler_handle(wasi_messaging_types_own_message_t msg, wasi_messaging_types_error_t *err) {\n  (void)err;\n  wasi_messaging_types_message_drop_own(msg);\n  return true;\n}\n",
