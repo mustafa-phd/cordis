@@ -393,7 +393,8 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
     await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
   } else {
     let mut body_opts = opts.clone();
-    (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content, body_opts.on_shell_ready, body_opts.on_all_ready) = (Vec::new(), Vec::new(), None, None, None);
+    (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content, body_opts.import_map, body_opts.on_shell_ready, body_opts.on_all_ready) =
+      (Vec::new(), Vec::new(), None, None, None, None);
     await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
   };
   Ok((rendered, TemplateChunkFlags::EMPTY))
