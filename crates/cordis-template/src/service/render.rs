@@ -110,7 +110,7 @@ impl RenderContext {
   fn eval_ctx(&self) -> Result<EvalCtx<'_>, TemplateError> {
     let over = self.base_components.as_ref().is_some_and(|b| !Arc::ptr_eq(b, &self.components));
     let (components, hosts, scoped_hosts, limits, max_component_depth, max_output_bytes) =
-      (&*self.components, &*self.hosts, self.scoped_hosts.as_deref(), self.limits, self.max_component_depth, self.options.max_output_bytes);
+      (&*self.components, (!self.hosts.is_empty()).then_some(&*self.hosts), self.scoped_hosts.as_deref(), self.limits, self.max_component_depth, self.options.max_output_bytes);
     let (async_slots, slot_resolver, scoped_components) = (Some(&self.async_slots), self.slot_resolver.as_ref().filter(|r| r.has_providers()), self.scoped_components.as_deref());
     let (nonce, require_nonce) = resolve_eval_nonce(&self.options)?;
     let (resolved_plan, components_overridden, cancel, abort) = ((!over).then_some(self.resolved_plan.as_deref()).flatten(), over, self.cancel.as_ref(), self.options.abort_signal.as_ref());
@@ -194,9 +194,18 @@ impl Stream for TemplateStream {
 pub(super) struct EvalSegments(SegBuf);
 #[inline]
 pub(super) fn eval_entry_to_chunk(
-  entry: &ResolvedEntry, (hosts, scoped_hosts): (&HostRegistry, Option<&HostRegistry>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
+  entry: &ResolvedEntry, (hosts, scoped_hosts): (Option<&HostRegistry>, Option<&HostRegistry>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
   opts: &RenderOptions, nonce: Option<&str>,
 ) -> Result<(String, TemplateChunkFlags), TemplateError> {
+  let resolved_plan = entry.resolved_plan().map(Arc::as_ref);
+  if cancel.is_none()
+    && opts.abort_signal.is_none()
+    && let Some(flat) = resolved_plan.and_then(ResolvedPlan::flat)
+    && let Some((buf, flags)) = flat.try_render(props, limits.max_fuel, limits.max_depth, limits.max_allocations)
+  {
+    check_max_output_with_opts(buf.len(), opts)?;
+    return Ok((buf, flags));
+  }
   let ctx = EvalCtx {
     components: &entry.graph.components,
     hosts,
@@ -207,7 +216,7 @@ pub(super) fn eval_entry_to_chunk(
     async_slots: None,
     slot_resolver: None,
     scoped_components: Some(&entry.graph.scoped),
-    resolved_plan: entry.resolved_plan().map(Arc::as_ref),
+    resolved_plan,
     components_overridden: false,
     cancel,
     abort: opts.abort_signal.as_ref(),

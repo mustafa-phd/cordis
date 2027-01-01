@@ -204,36 +204,27 @@ pub struct ResourceHintOptions {
   pub media: Option<Cow<'static, str>>,
   pub nonce: Option<Cow<'static, str>>,
 }
-impl ResourceHintOptions {
-  pub fn with_crossorigin(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.crossorigin = Some(v.into());
-    self
-  }
-  pub fn with_fetchpriority(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.fetchpriority = Some(v.into());
-    self
-  }
-  pub fn with_integrity(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.integrity = Some(v.into());
-    self
-  }
-  pub fn with_imagesrcset(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.imagesrcset = Some(v.into());
-    self
-  }
-  pub fn with_imagesizes(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.imagesizes = Some(v.into());
-    self
-  }
-  pub fn with_media(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.media = Some(v.into());
-    self
-  }
-  pub fn with_nonce(mut self, v: impl Into<Cow<'static, str>>) -> Self {
-    self.nonce = Some(v.into());
-    self
-  }
+macro_rules! hint_opt_builders {
+  ($( $m:ident : $f:ident ),* $(,)?) => {
+    impl ResourceHintOptions {
+      $(
+        pub fn $m(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+          self.$f = Some(v.into());
+          self
+        }
+      )*
+    }
+  };
 }
+hint_opt_builders!(
+  with_crossorigin: crossorigin,
+  with_fetchpriority: fetchpriority,
+  with_integrity: integrity,
+  with_imagesrcset: imagesrcset,
+  with_imagesizes: imagesizes,
+  with_media: media,
+  with_nonce: nonce,
+);
 #[inline]
 fn push_hint_opts(attrs: &mut Attrs, opts: ResourceHintOptions, allow_image: bool, allow_media: bool) {
   let pairs = [

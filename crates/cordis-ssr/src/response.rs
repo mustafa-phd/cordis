@@ -546,33 +546,20 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
       })
     };
   }
-  const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  let mut enc = [0u8; 22];
-  POOL.with(|cell| -> Result<(), SsrError> {
+  use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+  POOL.with(|cell| -> Result<String, SsrError> {
     let mut pool = cell.borrow_mut();
     if pool.pos + 16 > POOL_BYTES {
       refill_pool(&mut pool)?;
     }
     let pos = pool.pos;
     let src = &mut pool.buf[pos..pos + 16];
-    let (mut i, mut j) = (0, 0);
-    while i < 15 {
-      let n = (u32::from(src[i]) << 16) | (u32::from(src[i + 1]) << 8) | u32::from(src[i + 2]);
-      enc[j] = B64URL[((n >> 18) & 0x3F) as usize];
-      enc[j + 1] = B64URL[((n >> 12) & 0x3F) as usize];
-      enc[j + 2] = B64URL[((n >> 6) & 0x3F) as usize];
-      enc[j + 3] = B64URL[(n & 0x3F) as usize];
-      i += 3;
-      j += 4;
-    }
-    let tail = u32::from(src[15]);
-    enc[20] = B64URL[(tail >> 2) as usize];
-    enc[21] = B64URL[((tail & 0x03) << 4) as usize];
+    let mut out = String::with_capacity(22);
+    URL_SAFE_NO_PAD.encode_string(&*src, &mut out);
     src.fill(0);
     pool.pos = pos + 16;
-    Ok(())
-  })?;
-  Ok(String::from_utf8(enc.to_vec()).unwrap_or_default())
+    Ok(out)
+  })
 }
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
@@ -696,6 +683,7 @@ pub struct RenderOptions {
   pub render_timeout: Option<Duration>,
   pub max_output_bytes: Option<usize>,
   pub max_suspense_boundaries: Option<usize>,
+  pub progressive_chunk_size: Option<usize>,
   pub error_fallback: Option<ErrorFallback>,
   pub error_fallback_with_digest: Option<ErrorFallbackWithDigest>,
   pub on_error: Option<ErrorObserver>,
@@ -727,6 +715,7 @@ impl Default for RenderOptions {
       render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
       max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
       max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
+      progressive_chunk_size: None,
       error_fallback: None,
       error_fallback_with_digest: None,
       on_error: None,
@@ -813,6 +802,7 @@ impl RenderOptions {
     with_render_timeout: render_timeout: Option<Duration>,
     with_max_output_bytes: max_output_bytes: Option<usize>,
     with_max_suspense_boundaries: max_suspense_boundaries: Option<usize>,
+    with_progressive_chunk_size: progressive_chunk_size: Option<usize>,
     with_response_meta: response: ResponseMeta,
     with_emit_link_headers: emit_link_headers: bool,
   );

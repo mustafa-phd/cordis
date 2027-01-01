@@ -422,25 +422,25 @@ impl SegBuf {
 
 #[derive(Clone, Copy)]
 struct HostLookup<'a> {
-  global: &'a HostRegistry,
+  global: Option<&'a HostRegistry>,
   scoped: Option<&'a HostRegistry>,
 }
 
 impl<'a> HostLookup<'a> {
   #[inline(always)]
   fn contains_key(self, name: &str) -> bool {
-    self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.contains_key(name)
+    self.scoped.is_some_and(|s| s.contains_key(name)) || self.global.is_some_and(|g| g.contains_key(name))
   }
   #[inline(always)]
   fn get(self, name: &str) -> Option<&'a HostEntry> {
-    self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.get(name))
+    self.scoped.and_then(|s| s.get(name)).or_else(|| self.global.and_then(|g| g.get(name)))
   }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct EvalCtx<'a> {
   pub components: &'a ComponentLibrary,
-  pub hosts: &'a HostRegistry,
+  pub hosts: Option<&'a HostRegistry>,
   pub scoped_hosts: Option<&'a HostRegistry>,
   pub limits: VmLimits,
   pub max_component_depth: usize,
