@@ -34,6 +34,13 @@ const KEY_DOMAIN: &[u8] = b"cordis-ssr:server-island-key:v1";
 const AAD_PREFIX: &[u8] = b"cordis-ssr:server-island:v1\0";
 const MAX_ISLAND_NAME_LEN: usize = 128;
 
+#[inline]
+pub(crate) const fn encrypted_server_island_props_len(props_len: usize) -> usize {
+  let raw_len = props_len.saturating_add(OVERHEAD_LEN);
+  let (q, r) = (raw_len / 3, raw_len % 3);
+  q.saturating_mul(4).saturating_add(if r == 0 { 0 } else { r + 1 })
+}
+
 /// Returns `true` when `name` is a safe single URL path segment for a Server Island.
 pub fn is_valid_server_island_name(name: &str) -> bool {
   !name.is_empty() && name.len() <= MAX_ISLAND_NAME_LEN && name != "." && name != ".." && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

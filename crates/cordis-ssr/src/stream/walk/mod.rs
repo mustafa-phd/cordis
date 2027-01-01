@@ -14,7 +14,7 @@ use crate::{
   response::RenderOptions,
   sanitize::{TagFlag, TagFlags, sanitize_precedence},
   scan::{Html5Op, Html5Scanner, Html5State},
-  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_props, resolve_server_island_endpoint},
+  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_props, encrypted_server_island_props_len, resolve_server_island_endpoint},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::{SymmetricKey, ascii::push_u64};
@@ -480,6 +480,11 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             return;
           }
         };
+        let enc_props_len = (!island.props.is_empty()).then(|| encrypted_server_island_props_len(island.props.len()));
+        let min_bytes = server_island_open_min_bytes(island, &endpoint, enc_props_len);
+        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
+          return;
+        }
         let enc_props = if island.props.is_empty() {
           None
         } else {
@@ -495,10 +500,6 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             }
           }
         };
-        let min_bytes = server_island_open_min_bytes(island, &endpoint, enc_props.as_deref());
-        if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
-          return;
-        }
         self.tmpl.emit_ok(self.out, None, false, |o| {
           o.reserve(min_bytes);
           write_island_open_prefix(&island.name, island.directive.as_ref(), Some(&endpoint), o);

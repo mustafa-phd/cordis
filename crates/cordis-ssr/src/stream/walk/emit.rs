@@ -149,11 +149,11 @@ pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> u
     .saturating_add(directive_open_extra(island.directive.as_ref()))
     .saturating_add(mod_url.map_or(0, |u| 19usize.saturating_add(u.len())))
 }
-pub(super) fn server_island_open_min_bytes(island: &ServerIsland, endpoint: &str, enc_props: Option<&str>) -> usize {
+pub(super) fn server_island_open_min_bytes(island: &ServerIsland, endpoint: &str, enc_props_len: Option<usize>) -> usize {
   60usize
     .saturating_add(island.name.len())
     .saturating_add(19usize.saturating_add(endpoint.len()))
-    .saturating_add(enc_props.map_or(0, |p| 21usize.saturating_add(p.len())))
+    .saturating_add(enc_props_len.map_or(0, |len| 21usize.saturating_add(len)))
     .saturating_add(directive_open_extra(island.directive.as_ref()))
 }
 #[inline(always)]
