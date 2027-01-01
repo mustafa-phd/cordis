@@ -23,3 +23,5 @@
   # Allow publishing or requesting on WASI Messaging topics (exact or NATS wildcard patterns):
   allowed_messaging_topics:
     - events.>
+  allowed_sql_databases:
+    - default

@@ -289,12 +289,29 @@ fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&st
       !store.as_ref().is_some_and(|st| {
         let (base, target) = cordis_package_wasm::manifest::sidecar_io::confine_sidecar_target(&u.output_path, Some(cfg_dir), false).unwrap_or((None, u.output_path.as_path()));
         let base_ref = base.as_deref().unwrap_or(cfg_dir);
-        let Ok(verified) = cordis_package_wasm::verify_confined_wasm_artifact(target, Some(base_ref), st, None, MAX_WASM_FILE_BYTES, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES)
+        let Ok(Some(bundle)) =
+          cordis_package_wasm::read_confined_wasm_bundle_if_signed(target, Some(base_ref), MAX_WASM_FILE_BYTES, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES, false)
         else {
           return false;
         };
-        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, verified.manifest.as_ref(), u.explicit_id.as_deref());
-        expected_name.as_deref().is_none_or(|exp| verified.envelope.body.plugin_name.as_deref() == Some(exp))
+        let Ok(disk_sidecar) = cordis_package_wasm::manifest::sidecar_io::decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()) else {
+          return false;
+        };
+        let sidecar_manifest = disk_sidecar.as_ref().map(|(_, m)| m);
+        let Ok(Some(envelope)) = cordis_package_wasm::manifest::sidecar_io::decode_bundle_envelope(bundle.sig_bytes.as_deref(), sidecar_manifest) else {
+          return false;
+        };
+        let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&u.output_path, None, sidecar_manifest, u.explicit_id.as_deref());
+        crate::wasm_host::verify_wasm_bundle_envelope(
+          st,
+          &bundle.wasm_path,
+          &bundle.wasm_bytes,
+          &envelope,
+          sidecar_manifest,
+          expected_name.as_deref(),
+          crate::wasm_host::ManifestCheckMode::WithFallback,
+        )
+        .is_ok()
       })
     })
     .map(|u| u.id.as_str())

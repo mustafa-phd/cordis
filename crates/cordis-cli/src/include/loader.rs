@@ -3,10 +3,10 @@ use super::*;
 pub(super) type PrevalidatedWasmMap = HashMap<(Vec<String>, Option<String>, String), (std::path::PathBuf, cordis_package_wasm::WasmPluginManifest)>;
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, None, None, (None, HashMap::new())).await
+    Self::start_internal(ctx, fs, config, components, None, None, (None, HashMap::new(), None)).await
   }
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new())).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new(), None)).await
   }
   fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
@@ -15,9 +15,9 @@ impl Include {
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
-    (manifest_registry, verified_boot): (WasmManifestRegistry, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
+    (manifest_registry, verified_boot, otlp_exporter): (WasmManifestRegistry, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>, Option<cordis_package_wasm::OtlpExporterHandle>),
   ) -> Result<Self, IncludeError> {
-    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), (Some(manifest_registry), verified_boot)).await
+    Self::start_internal(ctx, fs, config, components, Some(wasm_loader), Some(preloaded), (Some(manifest_registry), verified_boot, otlp_exporter)).await
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
@@ -108,7 +108,11 @@ impl Include {
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
-    (manifest_registry, verified_boot): (Option<WasmManifestRegistry>, HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>),
+    (manifest_registry, verified_boot, otlp_exporter): (
+      Option<WasmManifestRegistry>,
+      HashMap<std::path::PathBuf, cordis_package_wasm::VerifiedWasmBundle>,
+      Option<cordis_package_wasm::OtlpExporterHandle>,
+    ),
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
@@ -119,7 +123,7 @@ impl Include {
         (l, _) => l,
       };
       let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
-      let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot);
+      let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot).with_otlp_exporter(otlp_exporter);
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
       let spawner: SpecSpawner = Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env));
       (wasm, spawner)
@@ -385,6 +389,22 @@ impl Include {
     }
     None
   }
+  fn reorder_in_tree_mut<'a>(items: &'a mut Vec<ConfigValue>, id: &str, position: usize) -> Option<&'a mut ConfigValue> {
+    if let Some(pos) = items.iter().position(|d| d.spec_id() == Some(id)) {
+      let entry = items.remove(pos);
+      let idx = position.min(items.len());
+      items.insert(idx, entry);
+      return items.get_mut(idx);
+    }
+    for item in items.iter_mut() {
+      if let Some(members) = group_members_mut(item)
+        && let Some(found) = Self::reorder_in_tree_mut(members, id, position)
+      {
+        return Some(found);
+      }
+    }
+    None
+  }
   fn contains_id(item: &ConfigValue, target: &str) -> bool {
     if item.spec_id() == Some(target) {
       return true;
@@ -406,42 +426,54 @@ impl Include {
     }
     Ok(())
   }
-  async fn apply_base_mutation(&self, next_base: Vec<ConfigValue>) -> Result<(), IncludeError> {
-    let mut seen = FxHashSet::default();
-    Self::validate_unique_tree_ids(&next_base, &mut seen)?;
-    let overlay_layers = {
+  async fn apply_base_mutation<T>(&self, mutate: impl FnOnce(&mut Vec<ConfigValue>) -> Result<T, IncludeError>) -> Result<T, IncludeError> {
+    let _guard = self.state.flush_lock.lock().await;
+    let (prev_base, overlay_layers) = {
       let i = lock(&self.state.inner);
       if i.disposed {
         return Err(IncludeError::InvalidConfig("include instance is disposed".to_owned()));
       }
-      i.overlay_layers.clone()
+      (i.base_items.clone(), i.overlay_layers.clone())
     };
+    let mut next_base = prev_base.clone();
+    let result = mutate(&mut next_base)?;
+    let mut seen = FxHashSet::default();
+    Self::validate_unique_tree_ids(&next_base, &mut seen)?;
     self.reconcile_items_async(&next_base, &overlay_layers, None).await?;
     lock(&self.state.inner).base_items = next_base;
-    self.commit().await
+    if let Err(err) = self.commit_locked().await {
+      lock(&self.state.inner).base_items = prev_base.clone();
+      let _ = self.reconcile_items_async(&prev_base, &overlay_layers, None).await;
+      return Err(err);
+    }
+    Ok(result)
   }
   pub async fn create(&self, mut decl: ConfigValue, parent: Option<&str>, position: Option<usize>) -> Result<String, IncludeError> {
-    let mut base = lock(&self.state.inner).base_items.clone();
-    let Some(obj) = decl.as_object_mut() else {
+    if decl.as_object_ref().is_none() {
       return Err(IncludeError::InvalidConfig("declaration must be an object".to_owned()));
-    };
-    let id = match obj.get("id").and_then(ConfigValue::as_str).filter(|s| !s.is_empty()) {
-      Some(existing) => existing.to_owned(),
-      None => {
-        let generated = Self::generate_id(&base);
-        obj.insert("id".to_owned(), ConfigValue::String(generated.clone()));
-        generated
-      }
-    };
-    Self::insert_into_tree(&mut base, parent, position, decl)?;
-    self.apply_base_mutation(base).await?;
-    Ok(id)
+    }
+    self
+      .apply_base_mutation(move |base| {
+        let Some(obj) = decl.as_object_mut() else {
+          return Err(IncludeError::InvalidConfig("declaration must be an object".to_owned()));
+        };
+        let id = match obj.get("id").and_then(ConfigValue::as_str).filter(|s| !s.is_empty()) {
+          Some(existing) => existing.to_owned(),
+          None => {
+            let generated = Self::generate_id(base);
+            obj.insert("id".to_owned(), ConfigValue::String(generated.clone()));
+            generated
+          }
+        };
+        Self::insert_into_tree(base, parent, position, decl)?;
+        Ok(id)
+      })
+      .await
   }
   pub async fn update(&self, id: &str, patch: ConfigValue, parent: Option<Option<&str>>, position: Option<usize>) -> Result<(), IncludeError> {
     let Some(patch_obj) = patch.as_object_ref() else {
       return Err(IncludeError::InvalidConfig("update patch must be an object".to_owned()));
     };
-    let mut base = lock(&self.state.inner).base_items.clone();
     let merge_patch = |target: &mut ConfigValue| -> Result<(), IncludeError> {
       let Some(obj) = target.as_object_mut() else {
         return Err(IncludeError::InvalidConfig(format!("declaration `{id}` is not an object")));
@@ -458,30 +490,39 @@ impl Include {
       }
       Ok(())
     };
-    if let Some(target_parent) = parent {
-      let mut entry = Self::remove_from_tree(&mut base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
-      if let Some(pid) = target_parent
-        && Self::contains_id(&entry, pid)
-      {
-        return Err(IncludeError::InvalidConfig(format!("cannot move declaration `{id}` into itself")));
-      }
-      merge_patch(&mut entry)?;
-      Self::insert_into_tree(&mut base, target_parent, position, entry)?;
-    } else {
-      let entry = Self::find_in_tree_mut(&mut base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
-      merge_patch(entry)?;
-    }
-    self.apply_base_mutation(base).await
+    self
+      .apply_base_mutation(|base| {
+        if let Some(target_parent) = parent {
+          let mut entry = Self::remove_from_tree(base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
+          if let Some(pid) = target_parent
+            && Self::contains_id(&entry, pid)
+          {
+            return Err(IncludeError::InvalidConfig(format!("cannot move declaration `{id}` into itself")));
+          }
+          merge_patch(&mut entry)?;
+          Self::insert_into_tree(base, target_parent, position, entry)?;
+        } else if let Some(pos) = position {
+          let entry = Self::reorder_in_tree_mut(base, id, pos).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
+          merge_patch(entry)?;
+        } else {
+          let entry = Self::find_in_tree_mut(base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
+          merge_patch(entry)?;
+        }
+        Ok(())
+      })
+      .await
   }
   pub async fn remove(&self, id: &str) -> Result<(), IncludeError> {
-    let mut base = lock(&self.state.inner).base_items.clone();
-    if Self::remove_from_tree(&mut base, id).is_none() {
-      return Err(IncludeError::NotFound(id.to_owned()));
-    }
-    self.apply_base_mutation(base).await
+    self
+      .apply_base_mutation(|base| {
+        if Self::remove_from_tree(base, id).is_none() {
+          return Err(IncludeError::NotFound(id.to_owned()));
+        }
+        Ok(())
+      })
+      .await
   }
-  pub async fn commit(&self) -> Result<(), IncludeError> {
-    let _guard = self.state.flush_lock.lock().await;
+  async fn commit_locked(&self) -> Result<(), IncludeError> {
     let (base_items, overlay_digests) = {
       let i = lock(&self.state.inner);
       if i.disposed {
@@ -496,6 +537,10 @@ impl Include {
     i.cached_digest = Some(digest);
     let _ = i.ledger.append_postcard("include.write", &(self.state.url.as_str(), digest));
     Ok(())
+  }
+  pub async fn commit(&self) -> Result<(), IncludeError> {
+    let _guard = self.state.flush_lock.lock().await;
+    self.commit_locked().await
   }
   pub fn wasm_plugins(&self) -> WasmPluginTable {
     lock(&self.state.inner).wasm.plugins.clone()

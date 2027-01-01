@@ -665,15 +665,15 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       let envelope = decode_bundle_envelope(sig_bytes.as_deref(), decoded_manifest.as_ref())
         .map_err(|e| format!("failed to decode ML-DSA-65 signature from OCI artifact: {e}"))?
         .ok_or_else(|| format!("OCI artifact `{}` is unsigned (missing ML-DSA-65 signature layer)", opts.reference))?;
-      let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&out_path, None, decoded_manifest.as_ref(), None);
-      verify_wasm_bundle_envelope(store, &out_path, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback)
+      let expected_name = reference.repository.rsplit('/').next().map(|leaf| leaf.strip_suffix(".wasm").unwrap_or(leaf)).filter(|s| !s.is_empty());
+      verify_wasm_bundle_envelope(store, &out_path, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name, ManifestCheckMode::WithFallback)
         .map_err(|e| format!("ML-DSA-65 signature verification failed for OCI artifact `{}`: {e}", opts.reference))?;
       if let Some(ref pb) = prov_bytes {
         let prov_json = std::str::from_utf8(pb).map_err(|e| format!("invalid SLSA provenance UTF-8 in OCI artifact `{}`: {e}", opts.reference))?;
         let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid SLSA provenance DSSE envelope in OCI artifact `{}`: {e}", opts.reference))?;
         let default_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
         let active_policy = provenance_policy.as_ref().unwrap_or(&default_policy);
-        let subject_name = expected_name.as_deref();
+        let subject_name = expected_name;
         verify_wasm_slsa_provenance(store, &wasm_bytes, &prov_env, subject_name, active_policy)
           .map_err(|e| format!("SLSA provenance verification failed for OCI artifact `{}`: {e}", opts.reference))?;
       } else if provenance_policy.is_some() {

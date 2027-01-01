@@ -1035,3 +1035,112 @@ async fn oci_chunked_upload_empty_blob_omits_content_range() {
 
   handle.abort();
 }
+
+#[tokio::test]
+async fn oci_pull_rejects_cross_repo_plugin_swap_under_tuf_delegation() {
+  use cordis_integrity::{KeyRoles, PathDelegation, TrustStore};
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (host, handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let dir = TestProject::new("oci-tuf-swap");
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk_path = dir.join("delegated.sk");
+  wr(&sk_path, kp.secret_key().try_to_bytes().unwrap());
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  let mut store = TrustStore::new();
+  store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  store
+    .add_delegation(PathDelegation {
+      name: "only-allowed".into(),
+      roles: KeyRoles::WASM_PLUGIN,
+      key_ids: vec![kp.public_key().key_id()],
+      path_patterns: vec!["allowed-plugin".into()],
+      path_hash_prefixes: vec![],
+      terminating: true,
+    })
+    .unwrap();
+  let store_path = dir.join("trust.store");
+  wr(&store_path, store.to_postcard().unwrap());
+
+  // Sign a plugin whose manifest claims `allowed-plugin`.
+  let wasm_path = dir.join("allowed-plugin.wasm");
+  wr(&wasm_path, VALID_COMPONENT_WASM_A);
+  let manifest = WasmPluginManifest::new("allowed-plugin");
+  let manifest_path = dir.join("allowed-plugin.wasm.postcard");
+  wr(&manifest_path, encode_postcard(&manifest).unwrap());
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&sk_path),
+    manifest_path: Some(ps(&manifest_path)),
+    plugin_name: Some("allowed-plugin".into()),
+    ..Default::default()
+  })
+  .unwrap();
+
+  // Push the `allowed-plugin`-named artifact into `org/plug:v1` (simulating a cross-repo swap).
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), manifest_path: Some(ps(&manifest_path)), reference: format!("{host}/org/plug:v1"), insecure_http: true, ..Default::default() })
+    .await
+    .unwrap();
+
+  // Pulling from `org/plug:v1` must FAIL when the trust store only delegates `allowed-plugin`,
+  // because delegation binds to repo identity `plug`, not the untrusted manifest name `allowed-plugin`.
+  let swap_err = run_oci_pull(&OciPullOptions {
+    reference: format!("{host}/org/plug:v1"),
+    out_path: Some(ps(dir.join("victim.wasm"))),
+    trust_keys: vec![ps(&store_path)],
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(swap_err.contains("delegation") || swap_err.contains("signature") || swap_err.contains("not authorized"), "unexpected swap error: {swap_err}");
+
+  // Sign and push a matching `plug` artifact to `org/plug:v2` and verify pulling with a `plug` delegation SUCCEEDS.
+  let plug_wasm_path = dir.join("plug.wasm");
+  wr(&plug_wasm_path, VALID_COMPONENT_WASM_A);
+  let plug_manifest = WasmPluginManifest::new("plug");
+  let plug_manifest_path = dir.join("plug.wasm.postcard");
+  wr(&plug_manifest_path, encode_postcard(&plug_manifest).unwrap());
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&plug_wasm_path),
+    secret_key_path: ps(&sk_path),
+    manifest_path: Some(ps(&plug_manifest_path)),
+    plugin_name: Some("plug".into()),
+    ..Default::default()
+  })
+  .unwrap();
+  run_oci_push(&OciPushOptions { wasm_path: ps(&plug_wasm_path), manifest_path: Some(ps(&plug_manifest_path)), reference: format!("{host}/org/plug:v2"), insecure_http: true, ..Default::default() })
+    .await
+    .unwrap();
+
+  let mut ok_store = TrustStore::new();
+  ok_store.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  ok_store
+    .add_delegation(PathDelegation {
+      name: "allow-plug".into(),
+      roles: KeyRoles::WASM_PLUGIN,
+      key_ids: vec![kp.public_key().key_id()],
+      path_patterns: vec!["plug".into()],
+      path_hash_prefixes: vec![],
+      terminating: true,
+    })
+    .unwrap();
+  let ok_store_path = dir.join("trust-ok.store");
+  wr(&ok_store_path, ok_store.to_postcard().unwrap());
+  let ok = run_oci_pull(&OciPullOptions {
+    reference: format!("{host}/org/plug:v2"),
+    out_path: Some(ps(dir.join("ok.wasm"))),
+    trust_keys: vec![ps(&ok_store_path)],
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .expect("pulling from delegated repository must succeed");
+  assert!(std::path::Path::new(&ok.wasm_path).is_file());
+
+  handle.abort();
+}

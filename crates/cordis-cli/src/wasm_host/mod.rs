@@ -101,6 +101,7 @@ pub struct WasmSpawnerState {
   pub active_revision: Arc<AtomicU64>,
   pub prevalidated: PrevalidatedWasmMap,
   pub verified_boot: VerifiedBootWasmMap,
+  pub otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>,
 }
 fn wasm_stem(spec: &str) -> Option<&str> {
   Path::new(cordis_package_wasm::manifest::sidecar_io::normalize_wasm_specifier(spec)).file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty())
@@ -167,10 +168,15 @@ impl WasmSpawnerState {
       active_revision: Arc::new(AtomicU64::new(0)),
       prevalidated: Default::default(),
       verified_boot: Default::default(),
+      otlp_exporter: None,
     }
   }
   pub(crate) fn with_boot_state(mut self, cli_inject: Vec<String>, verified: HashMap<PathBuf, VerifiedWasmBundle>) -> Self {
     (self.cli_inject, *lock(&self.verified_boot)) = (Arc::from(cli_inject), verified);
+    self
+  }
+  pub(crate) fn with_otlp_exporter(mut self, exporter: Option<cordis_package_wasm::OtlpExporterHandle>) -> Self {
+    self.otlp_exporter = exporter;
     self
   }
   pub async fn ensure_loader_async(&self) -> Result<WasmPluginLoader, CoreError> {
@@ -318,6 +324,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
     pre_verified: Mutex<Option<(Vec<u8>, cordis_package_wasm::WasmSignedEnvelope)>>,
     cli_inject: Arc<[String]>,
     ignore_decl_id: bool,
+    otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>,
   }
   let shared = Arc::new(SharedWasmSpawnState {
     path,
@@ -330,11 +337,12 @@ pub(crate) async fn spawn_wasm_inner_fiber(
     pre_verified,
     cli_inject: Arc::clone(&wasm.cli_inject),
     ignore_decl_id,
+    otlp_exporter: wasm.otlp_exporter.clone(),
   });
   let wrapper = CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
     let shared = Arc::clone(&shared);
     Box::pin(async move {
-      let SharedWasmSpawnState { path, manifest, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id } = &*shared;
+      let SharedWasmSpawnState { path, manifest, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id, otlp_exporter } = &*shared;
       let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
       let false = matches!(cur.get("disabled"), Some(ConfigValue::Bool(true))) else { return Ok(EffectOutput::None) };
       let cur_routes = parse_decl_wasi_http_routes(&cur)?;
@@ -368,7 +376,10 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         (WasmPluginAbiVersion::V1_0_0, Some(v)) => WasmPluginConfig::from_value(&config_value_to_wire(v)?).map_err(|e| cerr(format!("WASM_CONFIG_ENCODE_FAILED: {e}")))?,
         _ => WasmPluginConfig::empty(),
       };
-      let observer = WasmPluginObserver::new();
+      let mut observer = WasmPluginObserver::new();
+      if let Some(exporter) = otlp_exporter {
+        observer = observer.with_otlp_exporter(exporter);
+      }
       let raw_component = loader
         .into_component(compiled, ComponentOptions { manifest: Some((**manifest).clone()), observer: Some(observer.clone()), ..Default::default() })
         .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?;

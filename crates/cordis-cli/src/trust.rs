@@ -355,31 +355,48 @@ fn finalize_signed_trust_update(
   Ok(TrustUpdateOutput { action: action.into(), store_path, out_path, applied, version, expires_at: Some(expires_at), target_key_id, signer_key_id, counter_signer_key_id })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_trust_store_mutation(
-  action: &str, err_label: &str, store_path: PathBuf, store: &mut TrustStore, next_store: TrustStore, target_key_id: Option<Blake3Hash>, root_key_path: Option<&str>, key_env: Option<&str>,
-  password_stdin: bool, expires_at: Option<u64>, out_path: Option<&str>,
-) -> Result<TrustUpdateOutput, String> {
-  let has_signer = root_key_path.is_some() || key_env.is_some();
-  if !has_signer {
-    ensure(out_path.is_none(), || "writing a signed update with `--out` requires `--root-key <sk>` or `--key-env [VAR]`".to_owned())?;
+struct TrustSignerOptions<'a> {
+  root_key_path: Option<&'a str>,
+  key_env: Option<&'a str>,
+  password_stdin: bool,
+  expires_at: Option<u64>,
+  out_path: Option<&'a str>,
+}
+
+struct TrustMutation<'a> {
+  action: &'a str,
+  err_label: &'a str,
+  store_path: PathBuf,
+  target_key_id: Option<Blake3Hash>,
+  signer: TrustSignerOptions<'a>,
+  require_signer: bool,
+}
+
+fn load_root_signing_key(signer: &TrustSignerOptions<'_>) -> Result<cordis_integrity::MlDsa65SecretKey, String> {
+  let src = resolve_secret_key_source(signer.root_key_path, signer.key_env)?;
+  load_secret_key_with_password_stdin(&src, signer.password_stdin)
+}
+
+fn commit_trust_store_mutation(store: &mut TrustStore, next_store: TrustStore, m: TrustMutation<'_>) -> Result<TrustUpdateOutput, String> {
+  let has_signer = m.signer.root_key_path.is_some() || m.signer.key_env.is_some();
+  if !has_signer && !m.require_signer {
+    ensure(m.signer.out_path.is_none(), || "writing a signed update with `--out` requires `--root-key <sk>` or `--key-env [VAR]`".to_owned())?;
     ensure(store.version() == 0, || format!("trust store at version {} requires `--root-key <sk>` or `--key-env [VAR]` for signed updates", store.version()))?;
-    write_trust_store_atomic(&store_path, &next_store, true)?;
+    write_trust_store_atomic(&m.store_path, &next_store, true)?;
     return Ok(TrustUpdateOutput {
-      action: action.into(),
-      store_path,
+      action: m.action.into(),
+      store_path: m.store_path,
       out_path: None,
       applied: true,
       version: next_store.version(),
       expires_at: None,
-      target_key_id,
+      target_key_id: m.target_key_id,
       signer_key_id: None,
       counter_signer_key_id: None,
     });
   }
-  let src = resolve_secret_key_source(root_key_path, key_env)?;
-  let root_sk = load_secret_key_with_password_stdin(&src, password_stdin)?;
-  finalize_signed_trust_update((action, err_label), store_path, store, target_key_id, out_path, expires_at, |v, exp| TrustStoreUpdate::sign(&root_sk, v, exp, next_store))
+  let root_sk = load_root_signing_key(&m.signer)?;
+  finalize_signed_trust_update((m.action, m.err_label), m.store_path, store, m.target_key_id, m.signer.out_path, m.signer.expires_at, |v, exp| TrustStoreUpdate::sign(&root_sk, v, exp, next_store))
 }
 
 pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
@@ -390,17 +407,22 @@ pub fn run_trust_add(o: &TrustAddOptions) -> Result<TrustUpdateOutput, String> {
   let mut next_store = store.clone();
   let key_id = insert_key_with_optional_signer(&mut next_store, pk, o.not_before, o.key_expires_at, roles, o.signer_name.as_deref(), "insert key into trust store")?;
   commit_trust_store_mutation(
-    "add",
-    "trust store update",
-    store_path,
     &mut store,
     next_store,
-    Some(key_id),
-    o.root_key_path.as_deref(),
-    o.key_env.as_deref(),
-    o.password_stdin,
-    o.expires_at,
-    o.out_path.as_deref(),
+    TrustMutation {
+      action: "add",
+      err_label: "trust store update",
+      store_path,
+      target_key_id: Some(key_id),
+      signer: TrustSignerOptions {
+        root_key_path: o.root_key_path.as_deref(),
+        key_env: o.key_env.as_deref(),
+        password_stdin: o.password_stdin,
+        expires_at: o.expires_at,
+        out_path: o.out_path.as_deref(),
+      },
+      require_signer: false,
+    },
   )
 }
 
@@ -430,17 +452,22 @@ pub fn run_trust_delegate_add(o: &TrustDelegateAddOptions) -> Result<TrustUpdate
   let mut next_store = store.clone();
   next_store.add_delegation(delegation).map_err(|e| format!("add path delegation: {e}"))?;
   commit_trust_store_mutation(
-    "delegate-add",
-    "trust store delegation update",
-    store_path,
     &mut store,
     next_store,
-    None,
-    o.root_key_path.as_deref(),
-    o.key_env.as_deref(),
-    o.password_stdin,
-    o.expires_at,
-    o.out_path.as_deref(),
+    TrustMutation {
+      action: "delegate-add",
+      err_label: "trust store delegation update",
+      store_path,
+      target_key_id: None,
+      signer: TrustSignerOptions {
+        root_key_path: o.root_key_path.as_deref(),
+        key_env: o.key_env.as_deref(),
+        password_stdin: o.password_stdin,
+        expires_at: o.expires_at,
+        out_path: o.out_path.as_deref(),
+      },
+      require_signer: false,
+    },
   )
 }
 
@@ -450,17 +477,22 @@ pub fn run_trust_delegate_remove(o: &TrustDelegateRemoveOptions) -> Result<Trust
   let mut next_store = store.clone();
   ensure(next_store.remove_delegation(&o.name).is_some(), || format!("path delegation {:?} not found in trust store", o.name))?;
   commit_trust_store_mutation(
-    "delegate-remove",
-    "trust store delegation removal",
-    store_path,
     &mut store,
     next_store,
-    None,
-    o.root_key_path.as_deref(),
-    o.key_env.as_deref(),
-    o.password_stdin,
-    o.expires_at,
-    o.out_path.as_deref(),
+    TrustMutation {
+      action: "delegate-remove",
+      err_label: "trust store delegation removal",
+      store_path,
+      target_key_id: None,
+      signer: TrustSignerOptions {
+        root_key_path: o.root_key_path.as_deref(),
+        key_env: o.key_env.as_deref(),
+        password_stdin: o.password_stdin,
+        expires_at: o.expires_at,
+        out_path: o.out_path.as_deref(),
+      },
+      require_signer: false,
+    },
   )
 }
 
@@ -470,17 +502,22 @@ pub fn run_trust_delegate_clear(o: &TrustDelegateClearOptions) -> Result<TrustUp
   let mut next_store = store.clone();
   next_store.clear_delegations();
   commit_trust_store_mutation(
-    "delegate-clear",
-    "trust store delegation clear",
-    store_path,
     &mut store,
     next_store,
-    None,
-    o.root_key_path.as_deref(),
-    o.key_env.as_deref(),
-    o.password_stdin,
-    o.expires_at,
-    o.out_path.as_deref(),
+    TrustMutation {
+      action: "delegate-clear",
+      err_label: "trust store delegation clear",
+      store_path,
+      target_key_id: None,
+      signer: TrustSignerOptions {
+        root_key_path: o.root_key_path.as_deref(),
+        key_env: o.key_env.as_deref(),
+        password_stdin: o.password_stdin,
+        expires_at: o.expires_at,
+        out_path: o.out_path.as_deref(),
+      },
+      require_signer: false,
+    },
   )
 }
 
@@ -488,13 +525,26 @@ pub fn run_trust_revoke(o: &TrustRevokeOptions) -> Result<TrustUpdateOutput, Str
   let store_path = PathBuf::from(&o.store_path);
   let mut store = load_store_file(&store_path)?;
   let target_id = parse_blake3_hex(&o.key_id).map_err(|e| format!("invalid `--key-id`: {e}"))?;
-  let src = resolve_secret_key_source(o.root_key_path.as_deref(), o.key_env.as_deref())?;
-  let root_sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
   let mut next_store = store.clone();
   next_store.revoke(target_id);
-  finalize_signed_trust_update(("revoke", "trust store revocation"), store_path, &mut store, Some(target_id), o.out_path.as_deref(), o.expires_at, |v, exp| {
-    TrustStoreUpdate::sign(&root_sk, v, exp, next_store)
-  })
+  commit_trust_store_mutation(
+    &mut store,
+    next_store,
+    TrustMutation {
+      action: "revoke",
+      err_label: "trust store revocation",
+      store_path,
+      target_key_id: Some(target_id),
+      signer: TrustSignerOptions {
+        root_key_path: o.root_key_path.as_deref(),
+        key_env: o.key_env.as_deref(),
+        password_stdin: o.password_stdin,
+        expires_at: o.expires_at,
+        out_path: o.out_path.as_deref(),
+      },
+      require_signer: true,
+    },
+  )
 }
 
 pub fn run_trust_rotate(o: &TrustRotateOptions) -> Result<TrustUpdateOutput, String> {

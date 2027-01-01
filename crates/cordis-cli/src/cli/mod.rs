@@ -243,6 +243,14 @@ const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind ho
 const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
 const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
 const BLOB: OptSpec = OptSpec::vl("blob-store", None, "path", "WASI Cloud blob store directory path (or `memory`)");
+const SQL_DB: OptSpec = OptSpec::ml("sql-db", None, "name", "Allow WASI SQL database name (repeatable)");
+const OTLP_EP: OptSpec = OptSpec::vl("otlp-endpoint", None, "url", "Base OTLP/HTTP JSON collector endpoint (e.g. http://127.0.0.1:4318)");
+const OTLP_TRACES_EP: OptSpec = OptSpec::vl("otlp-traces-endpoint", None, "url", "Override OTLP/HTTP traces endpoint URL");
+const OTLP_METRICS_EP: OptSpec = OptSpec::vl("otlp-metrics-endpoint", None, "url", "Override OTLP/HTTP metrics endpoint URL");
+const OTLP_LOGS_EP: OptSpec = OptSpec::vl("otlp-logs-endpoint", None, "url", "Override OTLP/HTTP logs endpoint URL");
+const OTLP_HDR: OptSpec = OptSpec::ml("otlp-header", None, "KEY=VALUE", "Custom HTTP header for OTLP export requests (repeatable)");
+const OTLP_SVC: OptSpec = OptSpec::vl("otlp-service-name", None, "name", "OTLP resource service.name attribute");
+const OTLP_PRIV: OptSpec = OptSpec::fl("otlp-allow-private-ips", None, "Allow OTLP export to private RFC 1918 / internal IP addresses");
 const DIR: OptSpec = OptSpec::ml("dir", None, "spec", "Preopen host dir for WASI (HOST_DIR[::GUEST_DIR[:ro|:rw]])");
 const DM: OptSpec = OptSpec::fl("daemon", None, "Enable daemon supervision");
 const RW: OptSpec = OptSpec::fl("watch", Some('w'), "Watch for hot reload");
@@ -330,12 +338,12 @@ const ADD_O: &[OptSpec] = &[
   H,
 ];
 const RUN_O: &[OptSpec] = &[
-  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE,
-  PROV_MIN_FINISHED_ON, LH, H,
+  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP, OTLP_LOGS_EP,
+  OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
 ];
 const DEV_O: &[OptSpec] = &[
-  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER,
-  PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
+  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP,
+  OTLP_LOGS_EP, OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
 ];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),

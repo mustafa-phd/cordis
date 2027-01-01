@@ -419,6 +419,14 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "from-git"
           | "branch"
           | "subdir"
+          | "sql-db"
+          | "otlp-endpoint"
+          | "otlp-traces-endpoint"
+          | "otlp-metrics-endpoint"
+          | "otlp-logs-endpoint"
+          | "otlp-header"
+          | "otlp-service-name"
+          | "otlp-allow-private-ips"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2964,4 +2972,38 @@ fn external_git_template_validation_cli_parsing_and_scaffolding() {
   );
   assert_eq!(dry_code, 0);
   assert!(!out_cwd.join("dry-ext-app").exists());
+}
+
+#[test]
+fn polyglot_scaffolds_drop_wasi_http_request_handles_and_declare_wasi_cloud_sql_and_dts() {
+  use cordis_cli::PluginLang;
+  // 1. C, C++, and Go WASI HTTP scaffolds must explicitly drop the owned incoming request handle.
+  for (lang, file, needle) in [
+    (PluginLang::C, "src/plugin.c", "wasi_http_types_incoming_request_drop_own(req);"),
+    (PluginLang::Cpp, "src/plugin.cpp", "wasi_http_types_incoming_request_drop_own(req);"),
+    (PluginLang::Go, "main.go", "req.ResourceDrop()"),
+  ] {
+    let files = lang.template_files(BuiltinTemplate::WasiHttp);
+    let src = files.iter().find(|f| f.path == file).unwrap_or_else(|| panic!("missing {file} for {lang:?}"));
+    assert!(src.contents.contains(needle), "{lang:?} WASI HTTP scaffold must drop incoming request handle ({needle}):\n{}", src.contents);
+  }
+
+  // 2. WASI Cloud scaffolds (Rust and polyglot) must declare allowed_sql_databases.
+  for lang in [PluginLang::Rust, PluginLang::C, PluginLang::Ts, PluginLang::Python] {
+    let files = lang.template_files(BuiltinTemplate::WasiCloud);
+    let yml = files.iter().find(|f| f.path == "cordis.yml").expect("cordis.yml");
+    assert!(yml.contents.contains("allowed_sql_databases:\n    - default"), "{lang:?} wasi-cloud cordis.yml missing allowed_sql_databases:\n{}", yml.contents);
+  }
+
+  // 3. TypeScript WASI Cloud scaffold must declare SQL, KV, blob, config, and messaging host interfaces.
+  let ts_files = PluginLang::Ts.template_files(BuiltinTemplate::WasiCloud);
+  let dts = ts_files.iter().find(|f| f.path == "src/wit.d.ts").expect("src/wit.d.ts");
+  for module in [
+    "declare module 'cordis:sql/store@0.1.0'", "declare module 'wasi:keyvalue/store@0.2.0-draft2'", "declare module 'wasi:keyvalue/atomics@0.2.0-draft2'",
+    "declare module 'wasi:keyvalue/batch@0.2.0-draft2'", "declare module 'wasi:blobstore/types@0.2.0-draft'", "declare module 'wasi:blobstore/container@0.2.0-draft'",
+    "declare module 'wasi:blobstore/blobstore@0.2.0-draft'", "declare module 'wasi:config/store@0.2.0-rc.1'", "declare module 'wasi:messaging/types@0.2.0-draft'",
+    "declare module 'wasi:messaging/producer@0.2.0-draft'", "declare module 'wasi:messaging/request-reply@0.2.0-draft'",
+  ] {
+    assert!(dts.contents.contains(module), "WASI Cloud wit.d.ts missing {module}");
+  }
 }
