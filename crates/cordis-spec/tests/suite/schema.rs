@@ -5445,3 +5445,181 @@ fn all_of_conjunction_soundness_revalidates_transformed_variants() {
   assert_eq!(non_idem_ok.resolve(&cfg_val!("42")).unwrap(), cfg_val!(43));
   assert_compiled_parity(&non_idem_ok, &[cfg_val!("42")]);
 }
+
+#[test]
+fn dependent_schema_revalidation_uses_reval_node_for_transformed_fields() {
+  let parse_pos_int = SchemaType::string()
+    .try_transform(|v, _| match v {
+      ConfigValue::String(s) => s.trim().parse::<i64>().ok().map(ConfigValue::Int),
+      _ => None,
+    })
+    .refine(|v| v.as_i64().is_some_and(|n| n >= 0), "must be >= 0");
+
+  // 1. Type-changing field transform + `.strip()` + mutating `dependent_schema` (full reval branch via stripped key).
+  let strip_dep = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .optional_field("b", s_int())
+    .lenient()
+    .dependent_schema("a", SchemaType::object().optional_field("a", s_int()).field_with_default("b", s_int(), cfg_val!(1)).strip().build())
+    .build();
+  let in_strip = cfg_val!({ "a" => "42", "extra" => true });
+  assert!(strip_dep.validate(&in_strip).is_ok());
+  assert_eq!(strip_dep.resolve(&in_strip).unwrap(), cfg_val!({ "a" => 42, "b" => 1 }));
+  assert_compiled_parity(&strip_dep, &[in_strip]);
+
+  // 2. Non-idempotent field transform + key-reordering `dependent_schema` (full reval branch via key reorder).
+  let non_idem_field = s_ir(Some(0), Some(5)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 10)).refine(|v| v.as_i64().is_some_and(|n| n <= 20), "must be <= 20");
+  let reorder_dep = SchemaType::object()
+    .required_field("a", non_idem_field.clone())
+    .required_field("trig", SchemaType::boolean())
+    .dependent_schema(
+      "trig",
+      SchemaType::object().lenient().build().transform(|v| {
+        let obj = v.as_object_ref().unwrap();
+        let mut reordered = cordis_spec::value::ConfigObject::new();
+        for (k, val) in obj.as_slice().iter().rev() {
+          reordered.insert(k.clone(), val.clone());
+        }
+        ConfigValue::Object(reordered)
+      }),
+    )
+    .build();
+  let in_reorder = cfg_val!({ "a" => 3, "trig" => true });
+  assert!(reorder_dep.validate(&in_reorder).is_ok());
+  assert_eq!(reorder_dep.resolve(&in_reorder).unwrap(), cfg_val!({ "trig" => true, "a" => 13 }));
+  assert_compiled_parity(&reorder_dep, &[in_reorder]);
+
+  // 3. Incremental revalidation branch: overwriting a transformed field accepts valid post-transform values
+  // and rejects values violating post-transform refinements.
+  let overwrite_valid = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.insert("a".to_owned(), cfg_val!(99));
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  let in_a = cfg_val!({ "a" => "42" });
+  assert!(overwrite_valid.validate(&in_a).is_ok());
+  assert_eq!(overwrite_valid.resolve(&in_a).unwrap(), cfg_val!({ "a" => 99 }));
+  assert_compiled_parity(&overwrite_valid, std::slice::from_ref(&in_a));
+
+  let overwrite_invalid = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.insert("a".to_owned(), cfg_val!(-5));
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  let err = overwrite_invalid.resolve(&in_a).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::Custom);
+  assert_eq!(err.path, "$.a");
+  assert_compiled_parity(&overwrite_invalid, std::slice::from_ref(&in_a));
+
+  // 4. Full revalidation still enforces required fields, unknown fields, dep_reqs, and property count bounds.
+  let remove_req = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("b", s_int())
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.remove("b");
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  let in_ab = cfg_val!({ "a" => "42", "b" => 1 });
+  assert_eq!(remove_req.resolve(&in_ab).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_compiled_parity(&remove_req, &[in_ab]);
+
+  let add_unknown = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.insert("rogue".to_owned(), cfg_val!(1));
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  assert_eq!(add_unknown.resolve(&in_a).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&add_unknown, std::slice::from_ref(&in_a));
+
+  let bad_addl = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .catchall(s_int())
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.insert("extra".to_owned(), cfg_val!("not-an-int"));
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  let err = bad_addl.resolve(&in_a).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::TypeMismatch);
+  assert_eq!(err.path, "$.extra");
+  assert_compiled_parity(&bad_addl, std::slice::from_ref(&in_a));
+
+  let dep_req_violated = SchemaType::object()
+    .required_field("a", parse_pos_int)
+    .optional_field("b", s_int())
+    .optional_field("c", s_int())
+    .dependent_required("b", ["c"])
+    .max_properties(3)
+    .dependent_schema(
+      "a",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut obj = v.as_object_ref().unwrap().clone();
+        obj.insert("b".to_owned(), cfg_val!(1));
+        ConfigValue::Object(obj)
+      }),
+    )
+    .build();
+  assert_eq!(dep_req_violated.resolve(&in_a).unwrap_err().code, SchemaErrorCode::DependentRequired);
+  assert_compiled_parity(&dep_req_violated, &[in_a]);
+}
+
+#[test]
+fn all_of_one_of_revalidation_enforces_exclusivity() {
+  let variant_tf = s_ir(Some(0), Some(10)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 10)).refine(|v| v.as_i64().is_some_and(|n| n <= 22), "must be <= 22");
+  let variant_hi = s_ir(Some(20), Some(23));
+  let bump = s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 5));
+
+  // AllOf with transforming OneOf:
+  // - input 1  -> 11 -> 16: matches only variant 0 (<= 22)           => Ok(16)
+  // - input 6  -> 16 -> 21: matches variant 0 (<= 22) AND variant 1  => OneOfAmbiguous
+  // - input 10 -> 20 -> 25: matches neither variant                  => UnionNoMatch
+  let all_one_of = SchemaType::all_of([SchemaType::one_of_schemas([variant_tf.clone(), variant_hi.clone()]), bump.clone()]);
+
+  let in_one_match = cfg_val!(1);
+  assert!(all_one_of.validate(&in_one_match).is_ok());
+  assert_eq!(all_one_of.resolve(&in_one_match).unwrap(), cfg_val!(16));
+
+  let in_two_matches = cfg_val!(6);
+  assert_eq!(all_one_of.validate(&in_two_matches).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+  assert_eq!(all_one_of.resolve(&in_two_matches).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+
+  let in_zero_matches = cfg_val!(10);
+  assert_eq!(all_one_of.validate(&in_zero_matches).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_eq!(all_one_of.resolve(&in_zero_matches).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+
+  assert_compiled_parity(&all_one_of, &[in_one_match.clone(), in_two_matches.clone(), in_zero_matches.clone()]);
+
+  // Non-exclusive AnyOf with the same variants still allows matching 2 variants.
+  let all_any_of = SchemaType::all_of([SchemaType::union([variant_tf, variant_hi]), bump]);
+  assert!(all_any_of.validate(&in_two_matches).is_ok());
+  assert_eq!(all_any_of.resolve(&in_two_matches).unwrap(), cfg_val!(21));
+  assert_eq!(all_any_of.resolve(&in_zero_matches).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_compiled_parity(&all_any_of, &[in_one_match, in_two_matches, in_zero_matches]);
+}

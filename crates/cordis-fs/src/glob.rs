@@ -122,7 +122,7 @@ pub struct GlobMatcher {
   prune_disabled: bool,
   has_trail_patterns: bool,
   unbounded_depth: bool,
-  any_depth_parents_only: bool,
+  any_depth_descendant_only: bool,
   max_pat_depth: usize,
   cost: usize,
 }
@@ -172,13 +172,13 @@ impl GlobMatcher {
     if self.any_depth_dirs.is_empty() {
       return false;
     }
-    let segs = if self.any_depth_parents_only {
-      let Some((p, _)) = n.trim_end_matches('/').rsplit_once('/') else { return false };
-      p
+    let hay = if self.any_depth_descendant_only {
+      let Some(slash) = n.trim_end_matches('/').rfind('/') else { return false };
+      &n[..slash]
     } else {
       n
     };
-    segs.split('/').any(|s| !s.is_empty() && self.any_depth_dirs.contains(s))
+    hay.split('/').any(|s| !s.is_empty() && self.any_depth_dirs.contains(s))
   }
   #[inline(always)]
   fn matches_ext(&self, n: &str) -> bool {
@@ -260,14 +260,12 @@ impl GlobMatcher {
     if let Some(suf) = t.strip_prefix("**/*").filter(|r| is_simple_ext(r)) {
       return self.charge_unbounded(raw).map(|()| self.exts.insert(suf.to_owned()));
     }
-    if let Some(mut dir) = t.strip_prefix("**/").and_then(|r| r.strip_suffix("/**")) {
-      while let Some(next) = dir.strip_suffix("/**") {
-        dir = next;
-      }
-      if is_plain_segment(dir) {
-        self.any_depth_parents_only = descendant_only;
-        return self.charge_unbounded(raw).map(|()| self.any_depth_dirs.insert(dir.to_owned()));
-      }
+    if let Some(dir) = t.strip_prefix("**/").and_then(strip_trailing_globstars).filter(|d| is_plain_segment(d)) {
+      return self.charge_unbounded(raw).map(|()| {
+        debug_assert!(self.any_depth_dirs.is_empty() || self.any_depth_descendant_only == descendant_only);
+        self.any_depth_descendant_only = descendant_only;
+        self.any_depth_dirs.insert(dir.to_owned());
+      });
     }
     let lead = raw.len() - t.len();
     if lead > 0 {
@@ -283,14 +281,7 @@ impl GlobMatcher {
         lit.strip_suffix('/').filter(|d| !d.is_empty()).map(|d| self.dir_literals.get_or_insert_with(FastHashSet::default).insert(d.to_owned()));
         self.literals.get_or_insert_with(FastHashSet::default).insert(lit);
       }
-      ScannedGlob::Pattern { mut fg, max_slashes, trail } => {
-        if descendant_only {
-          while let Some(prefix) = fg.strip_suffix("/**/**")
-            && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-          {
-            fg.truncate(fg.len() - 3);
-          }
-        }
+      ScannedGlob::Pattern { fg, max_slashes, trail } => {
         let pre = (!descendant_only).then(|| fg_globstar_prefix(&fg)).flatten();
         if braces
           && !trail
@@ -329,13 +320,16 @@ pub(super) enum ScannedGlob {
   Pattern { fg: String, max_slashes: Option<usize>, trail: bool },
 }
 
+fn strip_trailing_globstars(s: &str) -> Option<&str> {
+  let mut p = s.strip_suffix("/**").filter(|p| p.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0)?;
+  while let Some(n) = p.strip_suffix("/**").filter(|n| n.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0) {
+    p = n;
+  }
+  Some(p)
+}
+
 pub(super) fn fg_globstar_prefix(fg: &str) -> Option<usize> {
-  fg.strip_suffix("/**").filter(|p| p.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0).map(|mut p| {
-    while let Some(n) = p.strip_suffix("/**") {
-      p = n;
-    }
-    p.len()
-  })
+  strip_trailing_globstars(fg).map(str::len)
 }
 
 #[derive(Default)]

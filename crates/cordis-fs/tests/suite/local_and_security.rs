@@ -5500,26 +5500,49 @@ async fn local_walk_ignore_hidden_and_hierarchical_gitignore_with_glob_and_confi
 }
 
 #[tokio::test]
-async fn local_walk_gitignore_trailing_globstar_descendant_only_and_dir_pruning() {
+async fn local_walk_gitignore_trailing_globstar_descendants_and_negation() {
   let root = TestDir::new("local-walk-gitignore-globstar");
-  root.write(".gitignore", concat!("build/**\n", "!build/keep.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "out/**\n", "!out/sub/\n", "!out/sub/keep.txt\n", "pruned/\n", "!pruned/keep.txt\n",));
-  root.write("build/keep.txt", "kept");
-  root.write("build/drop.txt", "dropped");
-  root.write("sub/dist/keep.txt", "kept");
-  root.write("sub/dist/drop.txt", "dropped");
-  root.write("out/sub/keep.txt", "kept");
-  root.write("out/sub/drop.txt", "dropped");
+  root.write(
+    ".gitignore",
+    concat!(
+      "build/**\n", "!build/keep.txt\n", "!build/keep/\n", "!build/keep/inner.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "!sub/dist/keep/\n", "!sub/dist/keep/inner.txt\n", "pruned/\n",
+      "!pruned/keep.txt\n", "multi/**/**\n", "!multi/keep.txt\n", "**/deep_multi/**/**\n", "!sub/deep_multi/keep.txt\n", "*.log\n", "!**/logs/**\n",
+    ),
+  );
+  root.write("build/keep.txt", "keep");
+  root.write("build/drop.txt", "drop");
+  root.write("build/keep/inner.txt", "keep");
+  root.write("build/keep/drop.txt", "drop");
+  root.write("build/other/drop.txt", "drop");
+  root.write("dist/drop.txt", "drop");
+  root.write("sub/dist/keep.txt", "keep");
+  root.write("sub/dist/drop.txt", "drop");
+  root.write("sub/dist/keep/inner.txt", "keep");
+  root.write("sub/dist/keep/drop.txt", "drop");
   root.write("pruned/keep.txt", "pruned");
+  root.write("multi/keep.txt", "keep");
+  root.write("multi/drop.txt", "drop");
+  root.write("sub/deep_multi/keep.txt", "keep");
+  root.write("sub/deep_multi/drop.txt", "drop");
+  root.write("top.log", "drop");
+  root.write("sub/logs/ok.log", "keep");
 
   let unconfined = local_fs();
   let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
 
   for client in [&unconfined, &confined] {
-    let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
-    for expected in ["build/keep.txt", "sub/dist/keep.txt", "out/sub/keep.txt"] {
+    let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+
+    for expected in [
+      "build", "build/keep.txt", "build/keep", "build/keep/inner.txt", "dist", "sub/dist", "sub/dist/keep.txt", "sub/dist/keep", "sub/dist/keep/inner.txt", "multi", "multi/keep.txt",
+      "sub/deep_multi", "sub/deep_multi/keep.txt", "sub/logs/ok.log",
+    ] {
       assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in local gitignore walk, got {rels:?}");
     }
-    for skipped in ["build/drop.txt", "sub/dist/drop.txt", "out/sub/drop.txt", "pruned", "pruned/keep.txt"] {
+    for skipped in [
+      "build/drop.txt", "build/keep/drop.txt", "build/other", "build/other/drop.txt", "dist/drop.txt", "sub/dist/drop.txt", "sub/dist/keep/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt",
+      "sub/deep_multi/drop.txt", "top.log",
+    ] {
       assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored in local walk, got {rels:?}");
     }
   }

@@ -424,6 +424,8 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
         ExecOp::WriteLocalField { slot, field, ctx, span } => {
           let map_opt = if item_slot == Some(slot) {
             elem_map
+          } else if idx_slot == Some(slot) {
+            None
           } else if let SlotVal::Ref(TemplateValue::Map(m)) = slot_buf.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
             Some(m)
           } else {
@@ -442,6 +444,8 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
         ExecOp::WriteLocalAddInt { slot, imm, ctx, span, .. } => {
           let fast_int = if idx_slot == Some(slot) {
             Some(idx_val)
+          } else if item_slot == Some(slot) {
+            if let TemplateValue::Int(n) = elem { Some(*n) } else { None }
           } else {
             match slot_buf.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
               SlotVal::Int(n) => Some(n),
@@ -462,6 +466,8 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
           if t.has_pre {
             let map_opt = if item_slot == Some(t.slot) {
               elem_map
+            } else if idx_slot == Some(t.slot) {
+              None
             } else if let SlotVal::Ref(TemplateValue::Map(m)) = slot_buf.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
               Some(m)
             } else {

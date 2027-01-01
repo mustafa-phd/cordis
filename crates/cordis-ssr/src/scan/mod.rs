@@ -10,7 +10,7 @@ pub use entities::{decode_entities, decode_entities_strict, decode_named_entity}
 pub use html5::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
 pub(crate) use html5::{Html5Op, Html5Scanner, Html5State, TemplateScanState};
 use memchr::{memchr, memchr2, memchr3};
-use ns::{FixedNsScope, Stack, TagMatch, TagPending, VecNsScope, foreign_raw_kind};
+use ns::{TagMatch, TagPending, VecNsScope, foreign_raw_kind};
 use std::prelude::v1::*;
 const B_WS: u8 = 1 << 0;
 const B_BOUNDARY: u8 = 1 << 1;
@@ -110,9 +110,9 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   scan_markup_decl_in(src, true)
 }
 
-/// Lightweight, allocation-free HTML5 foreign-namespace tracker for `<svg>` and `<math>` content.
-#[derive(Clone, Copy, Default)]
-pub struct ForeignNsTracker(FixedNsScope);
+/// Lightweight HTML5 foreign-namespace tracker for `<svg>` and `<math>` content.
+#[derive(Clone, Default)]
+pub struct ForeignNsTracker(VecNsScope);
 impl ForeignNsTracker {
   #[inline(always)]
   pub fn in_foreign(&self) -> bool {
