@@ -164,10 +164,16 @@ impl ForeignNsTracker {
   }
 }
 pub fn find_head_close(s: &str) -> Option<usize> {
-  find_doc_markers_inner(s, true, false, false, false).0
+  find_doc_markers_inner(s, true, false, false, false, false).head_close
 }
-pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
-  find_doc_markers_inner(s, want_head, want_html, want_body, true)
+pub(crate) struct DocMarkers {
+  pub(crate) head_close: Option<usize>,
+  pub(crate) html_span: Option<Span>,
+  pub(crate) body_span: Option<Span>,
+  pub(crate) import_map_pos: Option<usize>,
+}
+pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool, want_import_map: bool) -> DocMarkers {
+  find_doc_markers_inner(s, want_head, want_html, want_body, want_import_map, true)
 }
 fn step_script_esc_u8(st: &mut u8, bytes: &[u8]) {
   let (tail, reset) = tail_window(bytes, 3);
@@ -506,11 +512,46 @@ fn find_doctype_end(s: &str) -> usize {
   }
 }
 type Span = (usize, usize);
-fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, fallback_doctype: bool) -> (Option<usize>, Option<Span>, Option<Span>) {
-  let (mut head_close, mut html_span, mut body_span) = (None, None, None);
-  if want_head || want_html || want_body {
-    let _ = Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, _| {
+fn is_charset_meta_attrs(attrs: &str) -> bool {
+  for_each_html_attr(attrs, |name, val| name.eq_ignore_ascii_case("charset") || (name.eq_ignore_ascii_case("http-equiv") && val.is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case("content-type"))))
+}
+pub(crate) fn leading_charset_meta_end(s: &str) -> usize {
+  let b = s.as_bytes();
+  let (mut i, mut last_meta_end) = (0usize, 0usize);
+  loop {
+    i += b[i..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+    let rest = &s[i..];
+    if rest.starts_with("<!--") {
+      let Some(len) = scan_markup_decl(rest) else { break };
+      i += len;
+      continue;
+    }
+    if !is_tag_match(rest, "<", b"meta", false) {
+      break;
+    }
+    let Ok((attrs, after, _)) = scan_tag_open_with(&rest[5..], None) else { break };
+    if !is_charset_meta_attrs(attrs) {
+      break;
+    }
+    let end = s.len() - after.len();
+    last_meta_end = end;
+    i = end;
+  }
+  last_meta_end
+}
+fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, want_import_map: bool, fallback_doctype: bool) -> DocMarkers {
+  let (mut head_close, mut html_span, mut body_span, mut import_map_pos) = (None, None, None, None);
+  if want_head || want_html || want_body || want_import_map {
+    let _ = Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, sc| {
       let flags = TagFlags::from(tag);
+      if want_import_map && import_map_pos.is_none() {
+        if is_open && flags.has(TagFlag::Head) {
+          let after = attr_end + usize::from(sc) + 1;
+          import_map_pos = Some(after + leading_charset_meta_end(&s[after..]));
+        } else if (!is_open && flags.has(TagFlag::Head)) || (is_open && (flags.has(TagFlag::Body) || tag.eq_ignore_ascii_case("script"))) {
+          import_map_pos = Some(pos);
+        }
+      }
       if is_open && flags.has(TagFlag::Body) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
         return Some(());
@@ -519,26 +560,18 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
       } else if !is_open && want_head && flags.has(TagFlag::Head) {
         head_close.get_or_insert(pos);
       }
-      ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some())).then_some(())
+      ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) && (!want_import_map || import_map_pos.is_some())).then_some(())
     });
   }
-  (if fallback_doctype && want_head { Some(head_close.unwrap_or_else(|| find_doctype_end(s))) } else { head_close }, html_span, body_span)
+  DocMarkers {
+    head_close: if fallback_doctype && want_head { Some(head_close.unwrap_or_else(|| find_doctype_end(s))) } else { head_close },
+    html_span,
+    body_span,
+    import_map_pos: if want_import_map { Some(import_map_pos.unwrap_or_else(|| find_doctype_end(s))) } else { None },
+  }
 }
 pub(crate) fn find_import_map_insert_pos(s: &str) -> usize {
-  Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, _, attr_end, sc| {
-    if !is_open {
-      return None;
-    }
-    let flags = TagFlags::from(tag);
-    if flags.has(TagFlag::Head) {
-      Some(attr_end + usize::from(sc) + 1)
-    } else if flags.has(TagFlag::Body) {
-      Some(pos)
-    } else {
-      None
-    }
-  })
-  .unwrap_or_else(|| find_doctype_end(s))
+  find_doc_markers_inner(s, false, false, false, true, false).import_map_pos.unwrap_or(0)
 }
 pub(crate) fn validate_script_style_nonce_offsets(src: &str, offsets: &[usize]) -> bool {
   if offsets.is_empty() {

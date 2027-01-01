@@ -1,8 +1,8 @@
 use super::{
   DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, err_fallback_str,
-  find_closing_tail_start_with_head, import_map_extra,
+  find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  insert_import_map, require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  require_script_nonce, resolve_import_map, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
@@ -375,17 +375,15 @@ impl StreamEngine {
     let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let open = Self::make_script_open(nonce);
     let tail = find_closing_tail_start_with_head(&body, Some((&shell, &head_html)), |idx| budget.tail_root_data(idx)).map(|idx| body.split_off(idx));
-    let map_opts = core.opts.has_import_map().then_some(&core.opts);
+    let import_map = resolve_import_map(core.opts.has_import_map().then_some(&core.opts), nonce);
     let boot = core.opts.has_tail_bootstrap().then_some(&core.opts);
     let has_slots = pending.iter().any(|(_, k)| matches!(k, PendKind::Slot(..)));
     let has_deferred = pending.iter().any(|(_, k)| matches!(k, PendKind::Deferred(..)));
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 })
       + (if has_deferred && !has_island { open.len() + runtime_len(false, true) + 9 } else { 0 })
-      + import_map_extra(map_opts, nonce)
       + tail_scripts_extra(has_island, boot, nonce);
-    let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, extra, core.opts.max_output_bytes)?;
-    if core.opts.has_import_map() {
-      insert_import_map(&mut init, &core.opts, nonce);
+    let (mut init, _) = assemble_with_root_attrs(shell, head_html, body, &root_attrs, (import_map, budget.saw_raw, extra, core.opts.max_output_bytes))?;
+    if import_map.is_some() {
       core.import_map_emitted = true;
     }
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);

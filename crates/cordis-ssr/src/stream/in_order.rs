@@ -3,9 +3,9 @@ use super::{
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
-  import_map_extra, insert_import_map, maybe_append_tail_scripts, merge_attrs, require_script_nonce, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
+  import_map_tag_len, maybe_append_tail_scripts, merge_attrs, require_script_nonce, resolve_import_map, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
   walk::{BufferedWalk, HeadShell, HeadState, Seg, deferred_entry_bytes, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
-  write_root_attr_tpls, write_tpl_open,
+  write_import_map_tag, write_root_attr_tpls, write_tpl_open,
 };
 use crate::{
   error::SsrError,
@@ -455,7 +455,6 @@ impl InOrderMode {
     merge_attrs(&mut attrs, incoming);
     let need_import_map = core.opts.has_import_map() && !core.import_map_emitted;
     let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_tail_bootstrap() && !core.bootstrap_emitted);
-    let map_opts = need_import_map.then_some(&core.opts);
     let boot = need_bootstrap.then_some(&core.opts);
     let max_bytes = core.opts.max_output_bytes.map(|m| m.saturating_sub(core.emitted_bytes));
     let need_rescan = !is_final
@@ -467,18 +466,28 @@ impl InOrderMode {
           hs.apply(Html5Op::FeedRaw(&head_html));
           !Html5State::from(&hs).is_root_data
         }));
-    let (mut chunk, ok) = if shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty() {
-      let extra = import_map_extra(map_opts, core.opts.nonce.as_deref()) + tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref());
-      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, extra, max_bytes)?;
+    let has_content = shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty();
+    let import_map = if need_import_map && (has_content || is_final) {
+      let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
+      resolve_import_map(Some(&core.opts), nonce)
+    } else {
+      None
+    };
+    let tail_extra = tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref());
+    let (mut chunk, ok) = if has_content {
+      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, (import_map, true, tail_extra, max_bytes))?;
+      if import_map.is_some() {
+        core.import_map_emitted = true;
+      }
       (Some(c), ok)
+    } else if let Some((map, nonce)) = import_map {
+      let mut c = String::with_capacity(import_map_tag_len(map, nonce) + tail_extra);
+      write_import_map_tag(&mut c, map, nonce);
+      core.import_map_emitted = true;
+      (Some(c), [false, false])
     } else {
       (None, [false, false])
     };
-    if need_import_map && (chunk.is_some() || is_final) {
-      let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
-      insert_import_map(chunk.get_or_insert_with(String::new), &core.opts, nonce);
-      core.import_map_emitted = true;
-    }
     if need_island || need_bootstrap {
       let include_defer = need_island && !core.defer_emitted;
       (core.island_emitted, core.defer_emitted, core.bootstrap_emitted) = (core.island_emitted || need_island, core.defer_emitted || need_island, core.bootstrap_emitted || need_bootstrap);

@@ -5,12 +5,12 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  escape::{escape_attr, escape_script_json, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
+  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_script_json},
   head::{AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{allowlisted_preload_params, is_same_origin_path, is_valid_http_field_value},
   response::{BootstrapScript, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions},
   sanitize::{AttrKind, classify_attr},
-  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, find_import_map_insert_pos, for_each_html_attr},
+  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, find_import_map_insert_pos, for_each_html_attr, leading_charset_meta_end},
 };
 use cordis_integrity::ascii::push_u64;
 use std::{borrow::Cow, prelude::v1::*};
@@ -56,8 +56,60 @@ fn is_valid_sri_integrity(s: &str) -> bool {
   count > 0
 }
 fn is_valid_json_object(s: &str) -> bool {
-  serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
+  struct ValidJson;
+  impl<'de> serde::Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+      struct AnyVisitor;
+      impl<'de> serde::de::Visitor<'de> for AnyVisitor {
+        type Value = ValidJson;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          f.write_str("valid JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_unit<E>(self) -> Result<ValidJson, E> {
+          Ok(ValidJson)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValidJson, A::Error> {
+          while seq.next_element::<ValidJson>()?.is_some() {}
+          Ok(ValidJson)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ValidJson, A::Error> {
+          while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+          Ok(ValidJson)
+        }
+      }
+      deserializer.deserialize_any(AnyVisitor)
+    }
+  }
+  struct JsonObjectVisitor;
+  impl<'de> serde::de::Visitor<'de> for JsonObjectVisitor {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("a JSON object")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+      while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
+      Ok(())
+    }
+  }
+  let mut de = serde_json::Deserializer::from_str(s);
+  serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok()
 }
+pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
   out.push_str("<script");
   if let Some(n) = nonce {
@@ -65,20 +117,18 @@ pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str])
   }
   out.extend(tail.iter().copied());
 }
-pub(super) fn import_map_extra(opts: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
-  let nl = nonce.map_or(0, |n| n.len() + 9);
-  opts.and_then(|o| non_empty_trimmed(o.import_map.as_deref())).map_or(0, |m| m.len() + 34 + nl)
+#[inline]
+pub(super) fn resolve_import_map<'a>(opts: Option<&'a RenderOptions>, nonce: Option<&'a str>) -> ImportMapSpec<'a> {
+  opts.and_then(|o| non_empty_trimmed(o.import_map.as_deref())).map(|m| (m, nonce))
 }
-pub(super) fn insert_import_map(html: &mut String, opts: &RenderOptions, nonce: Option<&str>) {
-  let Some(map) = non_empty_trimmed(opts.import_map.as_deref()) else {
-    return;
-  };
-  let pos = find_import_map_insert_pos(html);
-  let mut tag = String::with_capacity(import_map_extra(Some(opts), nonce));
-  write_script(&mut tag, nonce, &[" type=\"importmap\">"]);
-  tag.push_str(escape_script_json(map).as_ref());
-  tag.push_str("</script>");
-  html.insert_str(pos, &tag);
+#[inline]
+pub(super) fn import_map_tag_len(map: &str, nonce: Option<&str>) -> usize {
+  map.len() + 34 + nonce.map_or(0, |n| n.len() + 9)
+}
+pub(super) fn write_import_map_tag(out: &mut String, map: &str, nonce: Option<&str>) {
+  write_script(out, nonce, &[" type=\"importmap\">"]);
+  write_escaped_script_json(map, out);
+  out.push_str("</script>");
 }
 pub(super) fn tail_scripts_extra(has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
   let nl = nonce.map_or(0, |n| n.len() + 9);
@@ -142,7 +192,7 @@ pub(super) fn find_closing_tail_start_with_head(s: &str, head_prefix: Option<(&H
       scan.apply(Html5Op::FeedRaw(&s[..idx]));
     }
     Some(((None, _), head_html)) if !head_html.is_empty() => {
-      let head_pos = find_doc_markers(&s[..idx], true, false, false).0.unwrap_or(0);
+      let head_pos = find_doc_markers(&s[..idx], true, false, false, false).head_close.unwrap_or(0);
       scan.apply(Html5Op::FeedRaw(&s[..head_pos]));
       scan.apply(Html5Op::FeedRaw(head_html));
       scan.apply(Html5Op::FeedRaw(&s[head_pos..idx]));
@@ -239,7 +289,7 @@ pub(super) trait SpliceTrack {
   fn on_body_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
   fn on_join_pre(&mut self, _head_base: usize, _body_base: usize) {}
   fn on_final_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_doc_splices(&mut self, _splices: &[(usize, usize, &str, bool)]) {}
+  fn on_doc_splices(&mut self, _splices: &[(usize, usize, usize, bool)]) {}
 }
 impl SpliceTrack for () {}
 fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<Option<(usize, usize, String)>, SsrError> {
@@ -249,7 +299,7 @@ fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: 
   Ok(Some((s, e, rep)))
 }
 fn splice_html_tracked(s: &mut String, a: &AttrCollector, base: &mut usize, max: Option<usize>, on_splice: impl FnOnce(usize, usize, usize)) -> Result<bool, SsrError> {
-  let span = (!a.entries.is_empty()).then(|| find_doc_markers(s, false, true, false).1).flatten();
+  let span = (!a.entries.is_empty()).then(|| find_doc_markers(s, false, true, false, false).html_span).flatten();
   Ok(
     splice_one(s, span, a, base, max)?
       .inspect(|(st, en, rep)| {
@@ -259,11 +309,29 @@ fn splice_html_tracked(s: &mut String, a: &AttrCollector, base: &mut usize, max:
       .is_some(),
   )
 }
-fn write_splices_sorted(src: &str, splices: &[(usize, usize, &str, bool)], out: &mut String) {
+#[derive(Clone, Copy)]
+enum SpliceVal<'a> {
+  Str(&'a str),
+  ImportMap(&'a str, Option<&'a str>),
+}
+impl SpliceVal<'_> {
+  #[inline]
+  fn len(self) -> usize {
+    match self {
+      Self::Str(s) => s.len(),
+      Self::ImportMap(m, n) => import_map_tag_len(m, n),
+    }
+  }
+}
+fn write_splices_sorted(src: &str, splices: &[(usize, usize, u8, SpliceVal<'_>, bool)], out: &mut String) {
   let mut pos = 0;
-  for &(s, e, rep, _) in splices {
+  for &(s, e, _, val, _) in splices {
     if s >= pos {
-      out.extend([&src[pos..s], rep]);
+      out.push_str(&src[pos..s]);
+      match val {
+        SpliceVal::Str(rep) => out.push_str(rep),
+        SpliceVal::ImportMap(map, nonce) => write_import_map_tag(out, map, nonce),
+      }
       pos = e;
     }
   }
@@ -283,31 +351,48 @@ fn finish_prefix_splice(mut dst: String, cut: usize, mut prefix: String, prefix_
   }
 }
 pub(super) fn apply_doc_splices(post: String, head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>) -> Result<(String, [bool; 2]), SsrError> {
-  apply_doc_splices_tracked(post, head_html, attrs, extra, max_output_bytes, &mut ())
+  apply_doc_splices_tracked(post, head_html, attrs, None, extra, max_output_bytes, &mut ())
 }
 fn apply_doc_splices_tracked<T: SpliceTrack>(
-  mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
+  mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], import_map: ImportMapSpec<'_>, extra: usize, max_output_bytes: Option<usize>, track: &mut T,
 ) -> Result<(String, [bool; 2]), SsrError> {
-  let (head_pos, html_span, body_span) = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty());
-  let mut base = post.len().saturating_add(head_html.len());
+  let markers = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty(), import_map.is_some());
+  let (head_pos, html_span, body_span, map_pos) = (markers.head_close, markers.html_span, markers.body_span, markers.import_map_pos);
+  let mut base = post.len().saturating_add(head_html.len()).saturating_add(import_map.map_or(0, |(m, n)| import_map_tag_len(m, n)));
   let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let (mut splices, mut n) = ([(0usize, 0usize, "", false); 3], 0);
-  for s in head_pos.map(|hp| (hp, hp, head_html.as_str(), true)).into_iter().chain([&html_rep, &body_rep].into_iter().flatten().map(|r| (r.0, r.1, r.2.as_str(), false))) {
-    (splices[n], n) = (s, n + 1);
+  let (mut splices, mut n) = ([(0usize, 0usize, 0u8, SpliceVal::Str(""), false); 5], 0);
+  if let Some(hp) = head_pos {
+    let hsplit = if map_pos == Some(hp) { leading_charset_meta_end(&head_html) } else { 0 };
+    if hsplit > 0 {
+      (splices[n], n) = ((hp, hp, 0, SpliceVal::Str(&head_html[..hsplit]), true), n + 1);
+    }
+    if hsplit < head_html.len() {
+      (splices[n], n) = ((hp, hp, 2, SpliceVal::Str(&head_html[hsplit..]), true), n + 1);
+    }
+  }
+  if let (Some(mp), Some((map, nonce))) = (map_pos, import_map) {
+    (splices[n], n) = ((mp, mp, 1, SpliceVal::ImportMap(map, nonce), false), n + 1);
+  }
+  for r in [&html_rep, &body_rep].into_iter().flatten() {
+    (splices[n], n) = ((r.0, r.1, 3, SpliceVal::Str(r.2.as_str()), false), n + 1);
   }
   let res = if n == 0 {
     post.reserve(extra);
     post
   } else {
     let sl = &mut splices[..n];
-    sl.sort_unstable_by_key(|&(s, e, _, _)| (s, e));
-    track.on_doc_splices(sl);
-    if n == 1 && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
+    sl.sort_unstable_by_key(|&(s, e, prio, _, _)| (s, e, prio));
+    let mut tracked = [(0usize, 0usize, 0usize, false); 5];
+    for (dst, &(s, e, _, v, is_head)) in tracked[..n].iter_mut().zip(sl.iter()) {
+      *dst = (s, e, v.len(), is_head);
+    }
+    track.on_doc_splices(&tracked[..n]);
+    if n == 1 && import_map.is_none() && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
       head_html.reserve_exact(post.len() + extra);
       head_html.push_str(&post);
       head_html
     } else {
-      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, rep, _)| (nl.saturating_sub(e - s).saturating_add(rep.len()), me.max(e)));
+      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, _, v, _)| (nl.saturating_sub(e - s).saturating_add(v.len()), me.max(e)));
       let prefix_add = new_len.saturating_sub(post.len() - max_end);
       finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
     }
@@ -329,26 +414,52 @@ pub(super) fn write_root_attr_tpls(id: u64, user_prefix: &str, attrs: &[AttrColl
   }
 }
 pub(super) fn assemble_with_root_attrs(
-  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>,
+  shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], opts: (ImportMapSpec<'_>, bool, usize, Option<usize>),
 ) -> Result<(String, [bool; 2]), SsrError> {
-  assemble_with_root_attrs_tracked(shell, head_html, body, attrs, extra, max_output_bytes, &mut ())
+  assemble_with_root_attrs_tracked(shell, head_html, body, attrs, opts, &mut ())
 }
 pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
-  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], extra: usize, max_output_bytes: Option<usize>, track: &mut T,
+  (pre, close_tag): HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], (import_map, saw_raw, extra, max_output_bytes): (ImportMapSpec<'_>, bool, usize, Option<usize>),
+  track: &mut T,
 ) -> Result<(String, [bool; 2]), SsrError> {
-  let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, extra, max_output_bytes, track) };
+  let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, import_map, extra, max_output_bytes, track) };
   let close_len = close_tag.map_or(0, |t| t.len() + 3);
-  let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(body.len());
+  let map_len = import_map.map_or(0, |(m, n)| import_map_tag_len(m, n));
+  let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(map_len).saturating_add(body.len());
   let mut hs = splice_html_tracked(&mut p, &attrs[0], &mut base, max_output_bytes, |s, old, new| track.on_pre_splice(s, old, new))?;
-  let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true).2).flatten(), &attrs[1], &mut base, max_output_bytes)?;
+  let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true, false).body_span).flatten(), &attrs[1], &mut base, max_output_bytes)?;
   if let Some((s, e, ref rep)) = body_splice {
     track.on_body_splice(s, e - s, rep.len());
   }
+  let head_import_map = match import_map {
+    Some((map, nonce)) if saw_raw => {
+      let pos = find_import_map_insert_pos(&p);
+      if pos < p.len() {
+        let mut np = String::with_capacity(p.len().saturating_add(map_len));
+        np.push_str(&p[..pos]);
+        write_import_map_tag(&mut np, map, nonce);
+        np.push_str(&p[pos..]);
+        p = np;
+        None
+      } else {
+        Some((map, nonce))
+      }
+    }
+    other => other,
+  };
+  let head_map_pos = if head_import_map.is_some() { leading_charset_meta_end(&head_html) } else { 0 };
+  let head_map_len = if head_import_map.is_some() { map_len } else { 0 };
   let head_base = p.len();
   track.on_join_pre(head_base, head_base + head_html.len() + close_len);
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
-  let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + body_rep_len, extra, |pre_body, out| {
-    out.push_str(&head_html);
+  let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + head_map_len + body_rep_len, extra, |pre_body, out| {
+    if let Some((map, nonce)) = head_import_map {
+      out.push_str(&head_html[..head_map_pos]);
+      write_import_map_tag(out, map, nonce);
+      out.push_str(&head_html[head_map_pos..]);
+    } else {
+      out.push_str(&head_html);
+    }
     if let Some(tag) = close_tag {
       out.extend(["</", tag, ">"]);
     }
@@ -430,12 +541,11 @@ pub(super) fn assemble_sync_final(
 ) -> Result<String, SsrError> {
   let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
   let map_opts = opts.filter(|o| o.has_import_map());
+  let map_nonce = if map_opts.is_some() { require_script_nonce(nonce, policy)? } else { nonce };
+  let import_map = resolve_import_map(map_opts, map_nonce);
   let boot = opts.filter(|o| o.has_tail_bootstrap());
-  let extra = import_map_extra(map_opts, nonce) + tail_scripts_extra(has_island, boot, nonce);
-  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, extra, max_bytes)?;
-  if let Some(o) = map_opts {
-    insert_import_map(&mut html, o, require_script_nonce(nonce, policy)?);
-  }
+  let extra = tail_scripts_extra(has_island, boot, nonce);
+  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, (import_map, saw_raw, extra, max_bytes))?;
   maybe_append_tail_scripts(&mut html, has_island, has_island, boot, nonce, policy, saw_raw)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)
