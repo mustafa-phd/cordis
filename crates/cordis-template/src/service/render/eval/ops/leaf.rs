@@ -406,9 +406,9 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
       && let Some(b0) = first_before
     {
       let row_bytes = buf.len().saturating_sub(b0);
-      let want = row_bytes.saturating_mul(slice.len() - 1).min(rem.saturating_add(row_bytes.saturating_mul(slice.len() - 1)));
+      let want = row_bytes.saturating_mul(slice.len() - 1).min(budget.limits.max_allocations);
       if buf.capacity().saturating_sub(buf.len()) < want {
-        buf.reserve(want.min(budget.limits.max_allocations));
+        buf.reserve(want);
       }
     }
     let idx_val = idx as i64;

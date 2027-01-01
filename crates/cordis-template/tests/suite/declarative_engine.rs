@@ -170,11 +170,11 @@ fn int_list(r: std::ops::Range<i64>) -> TemplateValue {
 fn sum_ints<'a>(iter: impl Iterator<Item = &'a TemplateValue>) -> Result<TemplateValue, String> {
   Ok(TemplateValue::Int(iter.filter_map(|v| if let TemplateValue::Int(n) = v { Some(*n) } else { None }).sum()))
 }
-fn assert_depth_err(res: Result<String, TemplateError>, expected: Option<usize>) {
-  assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. }) if expected.is_none_or(|e| limit == e)), "got {res:?}");
+fn assert_depth_err(res: &Result<String, TemplateError>, expected: Option<usize>) {
+  assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit }, .. }) if expected.is_none_or(|e| *limit == e)), "got {res:?}");
 }
-fn assert_alloc_err(res: Result<String, TemplateError>, expected: Option<usize>) {
-  assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if expected.is_none_or(|e| limit == e)), "got {res:?}");
+fn assert_alloc_err(res: &Result<String, TemplateError>, expected: Option<usize>) {
+  assert!(matches!(res, Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if expected.is_none_or(|e| *limit == e)), "got {res:?}");
 }
 async fn assert_all_modes_pairs(pairs: &[&str], p: &HashMap<String, TemplateValue>, ctx: &RenderContext) {
   for pair in pairs.as_chunks::<2>().0 {
@@ -316,7 +316,7 @@ async fn expressions_arithmetic_comparisons_frontmatter_and_numeric_formatting()
   assert_eq!(render_all_modes(&fm_tpl, &props([("x", TemplateValue::Int(10))]), &ctx).await, "10:11:22");
   let tight = ctx_with_limits(|l| l.max_allocations = 4);
   assert_eq!(render_to_string(&compile("{n}"), &props([("n", 1234.into())]), &tight).unwrap(), "1234");
-  assert_alloc_err(render_to_string(&compile("{n}"), &props([("n", 12345.into())]), &tight), None);
+  assert_alloc_err(&render_to_string(&compile("{n}"), &props([("n", 12345.into())]), &tight), None);
   for (n, expected) in [(i64::MIN, "-9223372036854775808"), (i64::MIN + 1, "-9223372036854775807"), (-1, "-1"), (0, "0"), (1, "1"), (i64::MAX, "9223372036854775807")] {
     let np = props([("n", n.into())]);
     assert_eq!(
@@ -325,7 +325,7 @@ async fn expressions_arithmetic_comparisons_frontmatter_and_numeric_formatting()
     );
   }
   assert_eq!(render_to_string(&compile("{n}"), &props([("n", i64::MIN.into())]), &ctx_with_limits(|l| l.max_allocations = 20)).unwrap(), "-9223372036854775808");
-  assert_alloc_err(render_to_string(&compile("{n}"), &props([("n", i64::MIN.into())]), &ctx_with_limits(|l| l.max_allocations = 19)), None);
+  assert_alloc_err(&render_to_string(&compile("{n}"), &props([("n", i64::MIN.into())]), &ctx_with_limits(|l| l.max_allocations = 19)), None);
 }
 
 #[test]
@@ -406,10 +406,10 @@ fn budgets_fuel_depth_loops_alloc_comparisons_and_linear_scanning() {
   low_depth.max_component_depth = 2;
   assert!(matches!(render("<Rec />", &HashMap::new(), &low_depth), Err(TemplateError::Render(_))));
   let (deep_a, deep_b) = (nested_map(40, 1.into()), nested_map(40, 1.into()));
-  assert_depth_err(render("{a == b}", &props([("a", deep_a.clone()), ("b", deep_b.clone())]), &ctx_with_limits(|l| l.max_depth = 8)), Some(8));
+  assert_depth_err(&render("{a == b}", &props([("a", deep_a.clone()), ("b", deep_b.clone())]), &ctx_with_limits(|l| l.max_depth = 8)), Some(8));
   drop_value_iteratively(deep_a);
   drop_value_iteratively(deep_b);
-  assert_alloc_err(render("<a href={u}>x</a>", &props([("u", format!("https://example.com/{}", "a".repeat(2048)).into())]), &ctx_with_limits(|l| l.max_allocations = 128)), None);
+  assert_alloc_err(&render("<a href={u}>x</a>", &props([("u", format!("https://example.com/{}", "a".repeat(2048)).into())]), &ctx_with_limits(|l| l.max_allocations = 128)), None);
   for bad in ["a".repeat(DEFAULT_MAX_SOURCE_BYTES + 1), format!("<div title=\"{}\"></div>", "{a".repeat(4000))] {
     assert!(matches!(TemplateCompiler::new().compile(&bad), Err(TemplateError::Parse { .. })));
   }
@@ -599,7 +599,7 @@ async fn vm_budget_checkpoint_cancellation_and_slot_reuse_shared_segments() {
   let (page, p, expected) = (compile("<Rep>{body}</Rep>"), props([("body", TemplateValue::String(payload.clone()))]), format!("<div>{}</div>", payload.repeat(20)));
   assert_eq!((render_to_string(&page, &p, &ctx).unwrap(), render_stream(&page, &p, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await), (expected.clone(), vec![expected]));
   ctx.limits.max_allocations = 16 * 1024;
-  assert_alloc_err(render_to_string(&page, &p, &ctx), None);
+  assert_alloc_err(&render_to_string(&page, &p, &ctx), None);
   let fb_ctx = ctx_with_components([("Fb", "<div><slot /><slot name=\"slow\"><slot />-<slot /></slot></div>")])
     .with_options(no_nonce_opts())
     .with_async_slot("slow", || async { Ok("<span>ready</span>".into()) });
@@ -693,8 +693,8 @@ fn compound_list_and_map_render_compactly_and_enforce_budgets() {
     render_to_string(&tpl, &props([("v", nested.clone())]), &RenderContext::new()).unwrap(),
     r#"<div data-v="{a: [1, true, null, x&lt;y&gt;], b: {k: 1.5}}">{a: [1, true, null, x&lt;y&gt;], b: {k: 1.5}}</div>"#
   );
-  assert_alloc_err(render_to_string(&tpl, &props([("v", nested)]), &ctx_with_limits(|l| l.max_allocations = 32)), Some(32));
-  assert_depth_err(render_to_string(&compile("{v}"), &props([("v", nested_list(10, 1.into()))]), &ctx_with_limits(|l| l.max_depth = 4)), Some(4));
+  assert_alloc_err(&render_to_string(&tpl, &props([("v", nested)]), &ctx_with_limits(|l| l.max_allocations = 32)), Some(32));
+  assert_depth_err(&render_to_string(&compile("{v}"), &props([("v", nested_list(10, 1.into()))]), &ctx_with_limits(|l| l.max_depth = 4)), Some(4));
   for (item_slot, index_slot) in [(u32::MAX - 1, None), (u32::MAX, None), (0, Some(u32::MAX - 1)), (0, Some(u32::MAX)), (2, None), (0, Some(2))] {
     assert_wire_codec_err(&wire_tpl(
       0,
@@ -715,12 +715,12 @@ fn compound_list_and_map_render_compactly_and_enforce_budgets() {
   let fm: String = (0..20).map(|i| format!("const v{i} = {i};\n")).collect();
   let (heap_tpl, items_p) = (compile(&format!("---\n{fm}---\n{{#each items as it}}{{v19}}:{{it}}{{/each}}")), props([("items", TemplateValue::List(vec![1.into()]))]));
   assert_eq!(render_to_string(&heap_tpl, &items_p, &RenderContext::new()).unwrap(), "19:1");
-  assert_alloc_err(render_to_string(&heap_tpl, &items_p, &ctx_with_limits(|l| l.max_allocations = 128)), Some(128));
+  assert_alloc_err(&render_to_string(&heap_tpl, &items_p, &ctx_with_limits(|l| l.max_allocations = 128)), Some(128));
   let mk_fm = |n: usize| {
     let body: String = (1..n).map(|i| format!("const v{i} = v{} + 1;\n", i - 1)).collect();
     format!("---\nconst v0 = 1;\n{body}---\n<p>{{v{}}}</p>", n - 1)
   };
-  assert_alloc_err(render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 2048)), Some(2048));
+  assert_alloc_err(&render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 2048)), Some(2048));
   assert_eq!(render_to_string(&compile(&mk_fm(80)), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 8192)).unwrap(), "<p>80</p>");
   let decoded_fm = CompiledTemplate::from_postcard(&compile(&mk_fm(500)).to_postcard().unwrap()).unwrap();
   assert_eq!(render_to_string(&decoded_fm, &HashMap::new(), &RenderContext::new()).unwrap(), "<p>500</p>");
@@ -764,7 +764,7 @@ fn guarded_attr_fast_path_and_multipart_parity_and_budgets() {
   );
   let (id_tpl, tight) = (compile(r#"<div id={v}></div>"#), ctx_with_limits(|l| l.max_allocations = 16));
   assert_eq!(render_to_string(&id_tpl, &props([("v", "location".into())]), &tight).unwrap(), "<div></div>");
-  assert_alloc_err(render_to_string(&id_tpl, &props([("v", "very-long-safe-dom-id-value".into())]), &tight), Some(16));
+  assert_alloc_err(&render_to_string(&id_tpl, &props([("v", "very-long-safe-dom-id-value".into())]), &tight), Some(16));
 }
 
 #[tokio::test]
@@ -801,8 +801,8 @@ async fn unicode_whitespace_guarded_fragment_id_parity_across_sync_async_and_str
   assert!(matches!(render_to_string(&compile("<p>{no_such_host(1)}</p>"), &HashMap::new(), &host_ctx), Err(TemplateError::Vm { kind: VmErrorKind::UnknownHostFunction { .. }, .. })));
   let (guarded_tpl, long_id, tight_alloc) = (compile(r#"<div id={v}>x</div>"#), props([("v", TemplateValue::String("a".repeat(256)))]), ctx_with_limits(|l| l.max_allocations = 32));
   assert!(matches!(render_to_string(&guarded_tpl, &long_id, &ctx_with_limits(|l| l.max_fuel = 3)), Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. })));
-  assert_alloc_err(render_to_string(&guarded_tpl, &long_id, &tight_alloc), None);
-  assert_alloc_err(render_to_string(&expr_tpl, &expr_props, &tight_alloc), None);
+  assert_alloc_err(&render_to_string(&guarded_tpl, &long_id, &tight_alloc), None);
+  assert_alloc_err(&render_to_string(&expr_tpl, &expr_props, &tight_alloc), None);
 }
 
 #[test]
@@ -897,7 +897,7 @@ fn bound_vm_stack_depth_and_expression_arity_regressions() {
   tight_ctx.limits.max_allocations = 39;
   [format!("{{[{}].length}}", csv_zeros(40)), format!("{{sum_slice({})}}", csv_zeros(40))]
     .into_iter()
-    .for_each(|s| assert_alloc_err(render_to_string(&compile(&s), &HashMap::new(), &tight_ctx), Some(39)));
+    .for_each(|s| assert_alloc_err(&render_to_string(&compile(&s), &HashMap::new(), &tight_ctx), Some(39)));
   assert_eq!(
     (
       render_to_string(&compile("{1 + 2 * 3}"), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 1)).unwrap(),
@@ -1196,22 +1196,22 @@ fn loop_components_multi_slot_nested_recursive_dup_props_and_service_parity() {
   crate::register_templates(&rec_svc, &["components/rec.cordis", &rec_comp_tpl, "pages/rec.cordis", &rec_page_tpl]);
   assert_eq!(rec_svc.render("pages/rec.cordis", &rec_props).unwrap().html, rec_direct);
   let big_lit = "x".repeat(256);
-  assert_alloc_err(render_to_string(&compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}")), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 100)), Some(100));
+  assert_alloc_err(&render_to_string(&compile(&format!("---\nconst s = \"{big_lit}\";\n---\n{{s}}")), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 100)), Some(100));
   let mut comp_ctx = ctx_with_components([("Echo", "{props.msg}")]);
   comp_ctx.limits.max_allocations = 100;
-  assert_alloc_err(render_to_string(&compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#)), &HashMap::new(), &comp_ctx), Some(100));
-  assert_alloc_err(render_to_string(&compile(&format!("{{[{}].length}}", csv_zeros(64))), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 32)), Some(32));
+  assert_alloc_err(&render_to_string(&compile(&format!(r#"<Echo msg={{true ? "{big_lit}" : ""}} />"#)), &HashMap::new(), &comp_ctx), Some(100));
+  assert_alloc_err(&render_to_string(&compile(&format!("{{[{}].length}}", csv_zeros(64))), &HashMap::new(), &ctx_with_limits(|l| l.max_allocations = 32)), Some(32));
   let mut host_ctx = ctx_with_limits(|l| l.max_allocations = 16);
   host_ctx.hosts = Arc::new(HostRegistry::from([
     ("cnt_slice".into(), HostEntry::Slice(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64))))),
     ("cnt_ref".into(), HostEntry::Ref(Arc::new(|args| Ok(TemplateValue::Int(args.len() as i64))))),
   ]));
   for fn_name in ["cnt_slice", "cnt_ref"] {
-    assert_alloc_err(render_to_string(&compile(&format!("{{{fn_name}({})}}", csv_zeros(20))), &HashMap::new(), &host_ctx), Some(16));
+    assert_alloc_err(&render_to_string(&compile(&format!("{{{fn_name}({})}}", csv_zeros(20))), &HashMap::new(), &host_ctx), Some(16));
   }
   let mut slot_ctx = ctx_with_components([("Box", r#"<slot name="a"/><slot name="b"/>"#)]);
   slot_ctx.limits.max_allocations = 16;
-  assert_alloc_err(render_to_string(&compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#), &HashMap::new(), &slot_ctx), Some(16));
+  assert_alloc_err(&render_to_string(&compile(r#"<Box><span slot="a">1</span><span slot="b">2</span></Box>"#), &HashMap::new(), &slot_ctx), Some(16));
 }
 
 #[test]
@@ -1323,11 +1323,11 @@ fn string_concat_compound_values_enforce_vm_budget_and_match_interpolation() {
     assert_eq!(render_to_string(&tpl_concat_l, &p, &ctx).unwrap(), expected);
   }
   let deep = nested_list(128, 1.into());
-  assert_depth_err(render_to_string(&tpl_concat_r, &props([("v", deep)]), &ctx_with_limits(|l| l.max_depth = 16)), Some(16));
+  assert_depth_err(&render_to_string(&tpl_concat_r, &props([("v", deep)]), &ctx_with_limits(|l| l.max_depth = 16)), Some(16));
   let wide = int_list(0..2000);
   let err_fuel = render_to_string(&tpl_concat_r, &props([("v", wide.clone())]), &ctx_with_limits(|l| l.max_fuel = 50)).unwrap_err();
   assert!(matches!(err_fuel, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 50 }, .. }), "unexpected: {err_fuel:?}");
-  assert_alloc_err(render_to_string(&tpl_concat_r, &props([("v", wide)]), &ctx_with_limits(|l| l.max_allocations = 64)), Some(64));
+  assert_alloc_err(&render_to_string(&tpl_concat_r, &props([("v", wide)]), &ctx_with_limits(|l| l.max_allocations = 64)), Some(64));
 }
 
 #[test]
@@ -1734,9 +1734,8 @@ async fn async_render_entrypoints_short_circuit_when_pre_aborted() {
   let (ctx2, called2, seen2) = make_aborted_ctx();
   let head = RenderHead::new();
   let page = PageInfo::new("/aborted", "Aborted");
-  let err2 = match render_via_ssr_document_stream_async(&host_tpl, &empty, &ctx2, "en", &page, &head).await {
-    Ok(_) => panic!("expected abort error from render_via_ssr_document_stream_async"),
-    Err(e) => e,
+  let Err(err2) = render_via_ssr_document_stream_async(&host_tpl, &empty, &ctx2, "en", &page, &head).await else {
+    panic!("expected abort error from render_via_ssr_document_stream_async");
   };
   assert!(matches!(err2, TemplateError::Render(ref m) if m.contains("abort")), "expected abort error, got {err2:?}");
   assert!(!called2.load(Ordering::Acquire), "host fn must not run when render_via_ssr_document_stream_async is pre-aborted");
@@ -1749,10 +1748,10 @@ fn string_concat_enforces_alloc_budget_before_preallocation_across_operand_kinds
   let tight = ctx_with_limits(|l| l.max_allocations = 64);
 
   // Borrowed string + borrowed string, scalar + borrowed string, borrowed string + scalar, and owned string + borrowed string.
-  assert_alloc_err(render_to_string(&compile("{a + b}"), &props([("a", big.clone()), ("b", big.clone())]), &tight), Some(64));
-  assert_alloc_err(render_to_string(&compile("{n + b}"), &props([("n", 42.into()), ("b", big.clone())]), &tight), Some(64));
-  assert_alloc_err(render_to_string(&compile("{a + n}"), &props([("a", big.clone()), ("n", 42.into())]), &tight), Some(64));
-  assert_alloc_err(render_to_string(&compile("{(a + \"!\") + b}"), &props([("a", "hi".into()), ("b", big)]), &tight), Some(64));
+  assert_alloc_err(&render_to_string(&compile("{a + b}"), &props([("a", big.clone()), ("b", big.clone())]), &tight), Some(64));
+  assert_alloc_err(&render_to_string(&compile("{n + b}"), &props([("n", 42.into()), ("b", big.clone())]), &tight), Some(64));
+  assert_alloc_err(&render_to_string(&compile("{a + n}"), &props([("a", big.clone()), ("n", 42.into())]), &tight), Some(64));
+  assert_alloc_err(&render_to_string(&compile("{(a + \"!\") + b}"), &props([("a", "hi".into()), ("b", big)]), &tight), Some(64));
 
   // Valid concatenations under tight budgets (including scalar + string where default 16-byte hint exceeds remaining budget).
   let exact = ctx_with_limits(|l| l.max_allocations = 12);
@@ -2508,7 +2507,7 @@ fn vm_sandbox_unified_depth_duplicate_slot_outlet_eq_alloc_loop_reserve_and_sani
 
   // 1b. Unified VmBudget.depth into call_postcard_host (host return decode respects live VmBudget.depth).
   let host_ret = cordis_integrity::codec::encode_postcard(&nested_list).unwrap();
-  let host_svc = cordis_template::TemplateService::with_config(cordis_template::TemplateConfig { limits: VmLimits { max_depth: 5, ..VmLimits::default() }, ..Default::default() });
+  let host_svc = TemplateService::with_config(cordis_template::TemplateConfig { limits: VmLimits { max_depth: 5, ..VmLimits::default() }, ..Default::default() });
   host_svc.try_register_postcard_host_fn("echo", 4096, move |_| Ok(host_ret.clone())).unwrap();
   host_svc.register_template("host.cordis", r#"{#if a}{#if b}{#if c}{echo(1)}{/if}{/if}{/if}"#).unwrap();
   assert!(

@@ -31,18 +31,18 @@ struct PlanNode {
   calls: Vec<Option<PlanCallEntry>>,
 }
 type PlanCallParts<'a> = ((&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32), (Option<&'a [u8]>, Option<&'a [u8]>));
-pub(crate) enum FlatStep {
+enum FlatStep {
   Static(Box<str>),
   PropText(Box<str>),
 }
 pub(crate) struct FlatPlan {
-  pub steps: Box<[FlatStep]>,
-  pub fuel: u64,
-  pub static_bytes: usize,
-  pub max_depth: usize,
-  pub max_comp_depth: usize,
-  pub chunk_flags: TemplateChunkFlags,
-  pub has_check_props_key: bool,
+  steps: Box<[FlatStep]>,
+  fuel: u64,
+  static_bytes: usize,
+  max_depth: usize,
+  max_comp_depth: usize,
+  chunk_flags: TemplateChunkFlags,
+  has_check_props_key: bool,
 }
 impl FlatPlan {
   #[inline]
