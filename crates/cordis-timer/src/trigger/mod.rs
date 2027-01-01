@@ -42,24 +42,6 @@ fn next_target_ms(ctx: &TriggerContext) -> Option<i64> {
   }
 }
 
-#[cfg(feature = "cron-tz")]
-#[inline]
-fn first_at_or_after(res: LocalResolution, target: i64) -> Option<i64> {
-  match res {
-    LocalResolution::Skipped => None,
-    LocalResolution::Single(ts) => (ts >= target).then_some(ts),
-    LocalResolution::Double(t1, t2) => {
-      if t1 >= target {
-        Some(t1)
-      } else if t2 >= target {
-        Some(t2)
-      } else {
-        None
-      }
-    }
-  }
-}
-
 /// Snapshot of scheduler timing and execution history passed to [`Trigger::next_fire_ms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerContext {
@@ -402,12 +384,12 @@ impl CalendarIntervalTrigger {
       self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)
     };
 
-    while k > 0 && resolve_k(k - 1).and_then(|res| first_at_or_after(res, target)).is_some() {
+    while k > 0 && resolve_k(k - 1).and_then(|res| res.first_at_or_after(target)).is_some() {
       k -= 1;
     }
     for _ in 0..=MAX_DST_SKIP_ITERATIONS {
       let res = resolve_k(k)?;
-      if let Some(ts) = first_at_or_after(res, target) {
+      if let Some(ts) = res.first_at_or_after(target) {
         return Some(ts);
       }
       k = k.checked_add(1)?;

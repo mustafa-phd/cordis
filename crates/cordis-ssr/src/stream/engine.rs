@@ -1,7 +1,7 @@
 #[cfg(feature = "json")]
 use super::resolve_import_map;
 use super::{
-  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted, err_fallback_str,
+  DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted,
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
   require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
@@ -114,7 +114,7 @@ pub(super) fn resolve_boundary_outcome(res: Result<Html, SsrError>, slot_fb: Opt
     Err(e) if opts.error_mode == ErrorMode::Strict => BoundaryOutcome::Strict(e),
     Err(e) => {
       let digest = opts.notify_error_with_digest(&e);
-      BoundaryOutcome::Node(slot_fb.unwrap_or_else(|| raw(err_fallback_str(opts, &e, digest.as_deref()))))
+      BoundaryOutcome::Node(slot_fb.unwrap_or_else(|| raw(opts.fallback_html_for_error(&e, digest.as_deref()))))
     }
   }
 }

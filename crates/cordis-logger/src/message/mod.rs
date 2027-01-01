@@ -389,7 +389,7 @@ impl Bindings {
     }
     let cap = self.overlay.len().saturating_add(self.parent.as_deref().map_or(0, |p| p.entries.len())).saturating_add(if self.span.is_some() { 16 } else { 0 }).min(MAX_LOG_BINDINGS);
     let mut merged = Vec::with_capacity(cap);
-    for (k, v) in self.iter() {
+    for (k, v) in self {
       check(v)?;
       merged.push((k, v));
     }

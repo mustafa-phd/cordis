@@ -127,27 +127,22 @@ pub(super) async fn resolve_blocking_slice(root: &mut Html, opts: &RenderOptions
 }
 
 type SlotScanners = Vec<(u64, Box<Html5Scanner>)>;
+struct AsyncCommonPayload {
+  hs: HeadState,
+  segs: Vec<Seg>,
+  pend: Pend,
+  blocked_slots: Vec<u64>,
+  slot_scanners: SlotScanners,
+  has_island: bool,
+}
 struct AsyncHeadPayload {
   out: String,
-  has_island: bool,
-  segs: Vec<Seg>,
-  pend: Pend,
-  blocked_slots: Vec<u64>,
-  slot_scanners: SlotScanners,
-  hs: HeadState,
   attrs: [AttrCollector; 2],
-}
-struct AsyncBodyPayload {
-  hs: HeadState,
-  segs: Vec<Seg>,
-  pend: Pend,
-  blocked_slots: Vec<u64>,
-  slot_scanners: SlotScanners,
-  has_island: bool,
+  common: AsyncCommonPayload,
 }
 enum AsyncRender {
   Head(Box<AsyncHeadPayload>),
-  Body(Box<AsyncBodyPayload>),
+  Body(Box<AsyncCommonPayload>),
 }
 pub(super) fn walk_sync(
   nodes: impl IntoIterator<Item = Html>, out: &mut String, has_island: &mut bool, (elem_nonce, require_nonce): (Option<&str>, bool), budget: &mut WalkBudget, bw: &mut BufferedWalk,
@@ -191,20 +186,15 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
         hbw.segs.extend((!head_html.is_empty()).then_some(Seg::Html(head_html)));
         return Ok(Err(AsyncRender::Head(Box::new(AsyncHeadPayload {
           out,
-          has_island,
-          segs: hbw.segs,
-          pend: hbw.pend,
-          blocked_slots: hbw.blocked_slots,
-          slot_scanners: hbw.slot_scanners,
-          hs: bw.hs,
           attrs: root_attrs,
+          common: AsyncCommonPayload { hs: bw.hs, segs: hbw.segs, pend: hbw.pend, blocked_slots: hbw.blocked_slots, slot_scanners: hbw.slot_scanners, has_island },
         }))));
       }
     }
     return assemble_sync_final(bw.hs.shell, head_html, out, &root_attrs, has_island, opts, budget.saw_raw).map(Ok);
   }
   bw.segs.extend((!out.is_empty()).then_some(Seg::Html(out)));
-  Ok(Err(AsyncRender::Body(Box::new(AsyncBodyPayload { hs: bw.hs, segs: bw.segs, pend: bw.pend, blocked_slots: bw.blocked_slots, slot_scanners: bw.slot_scanners, has_island }))))
+  Ok(Err(AsyncRender::Body(Box::new(AsyncCommonPayload { hs: bw.hs, segs: bw.segs, pend: bw.pend, blocked_slots: bw.blocked_slots, slot_scanners: bw.slot_scanners, has_island }))))
 }
 #[cold]
 async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderOptions>) -> Result<String, SsrError> {
@@ -214,7 +204,7 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
   let mut core = StreamCore::from_owned(owned, 0, to, id_prefix);
   let (mut io, shell, mut attrs, head) = match outcome {
     AsyncRender::Head(state) => {
-      let AsyncHeadPayload { out, has_island, segs: hsegs, pend: hpend, blocked_slots: hblocked, slot_scanners: hscanners, mut hs, attrs } = *state;
+      let AsyncHeadPayload { out, attrs, common: AsyncCommonPayload { mut hs, segs: hsegs, pend: hpend, blocked_slots: hblocked, slot_scanners: hscanners, has_island } } = *state;
       let _ = hs.hoisted.finish(Some(&mut core.head_keys));
       core.register_buffered_pending(hpend, true, &hblocked, hscanners);
       let mut io = InOrderMode::from_blocking(HeadState::default(), has_island, segs_bytes(&hsegs));
@@ -222,7 +212,7 @@ async fn render_to_string_async_tail(outcome: AsyncRender, opts: Option<&RenderO
       (io, hs.shell, attrs, Err(VecDeque::from(hsegs)))
     }
     AsyncRender::Body(state) => {
-      let AsyncBodyPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, has_island } = *state;
+      let AsyncCommonPayload { hs, segs, pend, blocked_slots: blocked, slot_scanners: scanners, has_island } = *state;
       core.synthesize_links_with(Some(hs.hoisted.as_ref()));
       core.synthesize_links_from_segs(&segs, &[]);
       core.register_buffered_pending(pend, false, &blocked, scanners);

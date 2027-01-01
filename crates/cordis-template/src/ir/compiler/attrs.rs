@@ -40,19 +40,10 @@ impl<'a> Scanner<'a, '_> {
         let sc = b == b'/';
         stop_kws.is_empty().then_some(()).ok_or_else(|| TemplateError::parse(if sc { "unexpected `/>` inside start-tag block" } else { "unexpected `>` inside start-tag block" }, self.sp(self.i)))?;
         if needs_csp_nonce {
-          match nonce_plan {
-            NoncePlan::Always => {}
-            NoncePlan::None => {
-              Self::flush_lit(ops, lit);
-              ops.push(IrOp::CspNonceAttr);
-            }
-            NoncePlan::Fallback => {
-              ops.insert(tag_op_start, IrOp::CspNonceMark(false));
-              Self::flush_lit(ops, lit);
-              ops.push(IrOp::CspNonceAttrIfMissing);
-            }
-            plan @ NoncePlan::Single { .. } => inject_missing_csp_nonce(ops, plan, tag_op_start),
+          if matches!(nonce_plan, NoncePlan::None | NoncePlan::Fallback) {
+            Self::flush_lit(ops, lit);
           }
+          inject_missing_csp_nonce(ops, nonce_plan, tag_op_start);
         }
         return Ok((((self.i += 1 + usize::from(sc), lit.push_str(&self.src[ws_start..self.i])), sc).1, NoncePlan::None));
       }

@@ -115,7 +115,7 @@ impl TraceState {
     let mut pairs: Vec<(&str, &str)> = Vec::with_capacity((self.entries.len() + 1).min(MAX_TRACESTATE_ENTRIES));
     pairs.push((key, value));
     let mut total_len = key.len() + 1 + value.len();
-    for (k, v) in self.iter() {
+    for (k, v) in self {
       if k == key {
         continue;
       }

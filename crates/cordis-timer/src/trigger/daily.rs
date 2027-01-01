@@ -1,6 +1,6 @@
-use super::{CustomTrigger, MS_PER_DAY, Trigger, TriggerContext, next_target_ms};
 #[cfg(feature = "cron-tz")]
-use super::{MAX_DST_SKIP_ITERATIONS, first_at_or_after};
+use super::MAX_DST_SKIP_ITERATIONS;
+use super::{CustomTrigger, MS_PER_DAY, Trigger, TriggerContext, next_target_ms};
 #[cfg(not(feature = "cron-tz"))]
 use crate::cron::check_utc_offset;
 use crate::cron::{CronError, cron_err, dow_from_days, next_dow_delta};
@@ -391,7 +391,7 @@ impl DailyTimeIntervalTrigger {
       let (day, slot) = self.next_local_slot_at_or_after(cursor_local)?;
       let local_ms = self.local_ms_for(day, slot);
       let res = self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)?;
-      if let Some(ts) = first_at_or_after(res, target) {
+      if let Some(ts) = res.first_at_or_after(target) {
         best = Some(ts);
         break;
       }
@@ -430,7 +430,7 @@ impl DailyTimeIntervalTrigger {
       {
         let lms = self.local_ms_for(d, s);
         if lms < fold_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| first_at_or_after(res, target))
+          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| res.first_at_or_after(target))
         {
           best = Some(best.map_or(ts, |b| b.min(ts)));
         }
@@ -444,7 +444,7 @@ impl DailyTimeIntervalTrigger {
       if let Some((d, s)) = self.next_local_slot_at_or_after(gap_start_local) {
         let lms = self.local_ms_for(d, s);
         if lms < gap_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| first_at_or_after(res, target))
+          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| res.first_at_or_after(target))
         {
           best = Some(best.map_or(ts, |b| b.min(ts)));
         }
