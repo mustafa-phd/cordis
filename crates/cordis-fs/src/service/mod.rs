@@ -364,6 +364,10 @@ impl Fs {
   pub fn cache_identity(&self) -> (u64, u64) {
     (self.inner.instance_id, self.inner.mount_generation.load(Ordering::Acquire))
   }
+  #[inline]
+  pub fn policy_id(&self) -> u64 {
+    self.policy.as_ref().map_or(0, |p| p.id())
+  }
   pub fn new() -> Self {
     Self::from_base(None)
   }

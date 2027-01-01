@@ -460,8 +460,10 @@ impl PolicyIndex {
     }
   }
 }
+static NEXT_FS_POLICY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct FsPolicy {
+  id: u64,
   intercept: FsIntercept,
   unrestricted: bool,
   index: PolicyIndex,
@@ -474,7 +476,12 @@ impl FsPolicy {
       rules.iter().for_each(|r| index.insert(&r.prefix, r.permissions, true));
       index.finalize_fast(rules);
     }
-    Ok(Self { intercept: FsIntercept { rules: norm, base_url: intercept.base_url }, unrestricted, index })
+    let id = NEXT_FS_POLICY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Self { id, intercept: FsIntercept { rules: norm, base_url: intercept.base_url }, unrestricted, index })
+  }
+  #[inline]
+  pub(crate) fn id(&self) -> u64 {
+    self.id
   }
   pub fn intercept(&self) -> &FsIntercept {
     &self.intercept
