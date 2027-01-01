@@ -1,5 +1,5 @@
 use super::{
-  disposable::{DeferredCleanup, Disposable, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
+  disposable::{DEFAULT_TIMEOUT, DeferredCleanup, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply, run_before, start_deadline},
   state::{DisposableSlot, DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, ParentDisposer, release_combined_lease_backrefs, valid_fiber_name},
 };
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{BindingChain, ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
-    AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, Key, RealmMap,
+    AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, FastSet, Key, RealmMap, catch_async_res, catch_sync,
     lock::{lock, read, write},
   },
 };
@@ -20,6 +20,7 @@ use std::{
     Arc,
     atomic::{AtomicBool, Ordering},
   },
+  time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -209,10 +210,13 @@ impl Fiber {
   }
   pub(super) fn notify_provisions_if(&self, notify: bool) {
     if notify {
-      let provs: Vec<_> = read(&self.inner.data).cold.as_deref().map_or_else(Vec::new, |c| c.provisions.values().cloned().collect());
+      let (provs, ovs) = read(&self.inner.data).cold.as_deref().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.provisions.values().cloned().collect(), c.overrides.clone()));
       let svcs = &self.inner.root.services;
       for b in provs {
         svcs.notify_if_active_binding(&b);
+      }
+      for b in ovs {
+        svcs.notify_if_active_override(&b);
       }
     }
   }
@@ -306,6 +310,12 @@ impl Fiber {
           false
         }
       });
+    }
+  }
+  #[inline]
+  pub(crate) fn remove_override_binding(&self, id: u64) {
+    if let Some(c) = write(&self.inner.data).cold.as_deref_mut() {
+      c.overrides.retain(|b| b.key_info().id != id);
     }
   }
   #[inline]
@@ -612,6 +622,8 @@ impl Fiber {
     let (pending_update, contender_keys, withheld_contender_keys, reserved_provisions, dependencies, combined_leases, committed_inject) = match d.cold.as_deref_mut() {
       Some(c) => {
         c.optional_ids.clear();
+        c.overrides.clear();
+        drop(std::mem::take(&mut c.drain_hooks));
         if !self.inner.is_root {
           c.failure = None;
         }
@@ -698,6 +710,29 @@ impl Fiber {
     }
   }
   #[inline]
+  pub(crate) fn attach_override(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>) -> Result<Disposable, CoreError> {
+    if let Some(store) = ctx.inner.scoped_instances.as_ref() {
+      let owned = ctx.inner.scope_owned_disposables;
+      let disposer = InternalDisposer::Override { svcs, binding: Arc::clone(&binding) };
+      let disp = if owned {
+        self.assert_running_generation(ctx.generation())?;
+        Disposable { entry: EffectEntry::mk(true, Vec::new(), Some(disposer), Some(EffectLabel::Borrowed("override")), None, None) }
+      } else {
+        self.ensure_derived_root_attached()?;
+        let mut d = write(&self.inner.data);
+        self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
+        d.cold_mut().overrides.push(binding);
+        self.push_internal_disposable(&mut d, disposer, Some(EffectLabel::Borrowed("override")))
+      };
+      return self.attach_to_scope_store(store, disp, owned);
+    }
+    self.ensure_derived_root_attached()?;
+    let mut d = write(&self.inner.data);
+    self.ensure_running_gen_locked(&d, ctx.generation(), true)?;
+    d.cold_mut().overrides.push(Arc::clone(&binding));
+    Ok(self.push_internal_disposable(&mut d, InternalDisposer::Override { svcs, binding }, Some(EffectLabel::Borrowed("override"))))
+  }
+  #[inline]
   pub(crate) fn attach_provider(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding>, label: EffectLabel) -> Result<Disposable, CoreError> {
     self.ensure_derived_root_attached()?;
     let key = binding.key_info();
@@ -728,6 +763,106 @@ impl Fiber {
       },
       Some("update"),
     )
+  }
+  pub(crate) fn attach_drain_hook(&self, ctx: &Context, hook: DisposerFn) -> Result<Disposable, CoreError> {
+    let inner = Arc::clone(&self.inner);
+    self.effect_in_context(
+      ctx,
+      move || {
+        let entry = Arc::new((AtomicBool::new(true), std::sync::Mutex::new(Some(hook))));
+        let key = write(&inner.data).cold_mut().drain_hooks.push_back(Arc::clone(&entry));
+        let inner_d = Arc::clone(&inner);
+        Ok(EffectOutput::sync(move || {
+          if entry.0.swap(false, Ordering::AcqRel) {
+            drop(lock(&entry.1).take());
+            _ = write(&inner_d.data).cold.as_deref_mut().and_then(|c| c.drain_hooks.remove(key));
+          }
+          Ok(())
+        }))
+      },
+      Some("drain"),
+    )
+  }
+  pub fn on_drain<F, Fut>(&self, f: F) -> Result<Disposable, CoreError>
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), CoreError>> + Send + 'static,
+  {
+    self.attach_drain_hook(&self.ctx(), DisposerFn::Async(Box::new(move || Box::pin(f()))))
+  }
+  pub fn on_drain_sync<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
+    self.attach_drain_hook(&self.ctx(), DisposerFn::Sync(Box::new(f)))
+  }
+  fn collect_subtree_post_order(&self) -> Vec<Fiber> {
+    let mut visited = FastSet::default();
+    let mut out = Vec::new();
+    let mut stack: Vec<(Fiber, bool)> = vec![(self.clone(), false)];
+    while let Some((fiber, expanded)) = stack.pop() {
+      if expanded {
+        out.push(fiber);
+        continue;
+      }
+      if !visited.insert(fiber.id()) {
+        continue;
+      }
+      stack.push((fiber.clone(), true));
+      let mut children = Vec::new();
+      {
+        let d = read(&fiber.inner.data);
+        for (_, slot) in d.disposables.iter() {
+          match slot {
+            DisposableSlot::Child(child) => children.push(child.clone()),
+            DisposableSlot::Entry(entry) => entry.collect_child_fibers(&mut children),
+          }
+        }
+      }
+      for child in children {
+        stack.push((child, false));
+      }
+    }
+    out
+  }
+  pub async fn shutdown(&self) -> Result<(), CoreError> {
+    self.shutdown_with_timeout(self.inner.options.dispose_timeout.or(Some(DEFAULT_TIMEOUT))).await
+  }
+  pub async fn shutdown_with_timeout(&self, drain_timeout: Option<Duration>) -> Result<(), CoreError> {
+    let subtree = self.collect_subtree_post_order();
+    for fiber in &subtree {
+      fiber.inner.draining.store(true, Ordering::Release);
+    }
+    let dl = start_deadline(drain_timeout);
+    let mut first_err: Option<CoreError> = None;
+    let mut timed_out = false;
+    for fiber in &subtree {
+      let mut hooks = write(&fiber.inner.data).cold.as_deref_mut().map_or_else(Default::default, |c| std::mem::take(&mut c.drain_hooks));
+      while let Some(entry) = hooks.pop_back() {
+        if !entry.0.swap(false, Ordering::AcqRel) {
+          continue;
+        }
+        let Some(hook) = lock(&entry.1).take() else { continue };
+        if timed_out {
+          continue;
+        }
+        let res = match hook {
+          DisposerFn::Sync(f) => catch_sync("drain", f),
+          DisposerFn::Async(f) => match run_before(dl, catch_async_res("drain", f)).await {
+            Ok(r) => r,
+            Err(d) => {
+              timed_out = true;
+              Err(fiber.timeout_err("drain", d))
+            }
+          },
+        };
+        if let Err(e) = res {
+          first_err = first_err.or(Some(e));
+        }
+      }
+    }
+    let dispose_res = self.dispose().await;
+    if self.inner.is_root {
+      self.inner.draining.store(false, Ordering::Release);
+    }
+    first_err.map_or(dispose_res, Err)
   }
   pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
     if self.ensure_derived_root_attached().is_err() {
@@ -808,10 +943,24 @@ impl Fiber {
       if let Some(h) = self.inner.root.runtime.handle() {
         self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
         let (fiber, guard_fiber) = (self.clone(), self.clone());
-        let guard = DropGuard(Some(move || (guard_fiber.complete_disposed(true), guard_fiber.inner.root.runtime.exit_work()).0));
+        let rem = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(deferred)));
+        let rem_guard = Arc::clone(&rem);
+        let guard = DropGuard(Some(move || {
+          let leftover: Vec<_> = lock(&rem_guard).drain(..).collect();
+          for item in leftover {
+            match item {
+              DeferredCleanup::Fiber(child) => child.dispose_sync_fallback(),
+              DeferredCleanup::ScopeStore(store) => guard_fiber.report_if_err(store.dispose_sync()),
+            }
+          }
+          guard_fiber.complete_disposed(true);
+          guard_fiber.inner.root.runtime.exit_work();
+        }));
         h.spawn(async move {
           let _guard = guard;
-          for item in deferred {
+          loop {
+            let next = lock(&rem).pop_front();
+            let Some(item) = next else { break };
             match item {
               DeferredCleanup::Fiber(child) => child.mark_disposed_and_cleanup().await,
               DeferredCleanup::ScopeStore(store) => fiber.report_if_err(store.dispose().await),
@@ -840,7 +989,7 @@ impl Fiber {
         return;
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
-      self.inner.has_explicit_name.store(valid_fiber_name(runtime.name.as_deref()).is_some(), Ordering::Release);
+      self.inner.explicit_name.store(valid_fiber_name(runtime.name.as_deref()).map(|n| Arc::new(Arc::<str>::from(n))));
       let (stale, stale_reserved) = d.cold.as_deref_mut().map_or_else(|| (Vec::new(), Vec::new()), |c| (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)));
       let old_inject = std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject));
       if !self.inner.is_root {

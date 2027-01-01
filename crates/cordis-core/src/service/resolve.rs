@@ -105,9 +105,9 @@ impl ServiceRegistryInner {
   }
   #[cold]
   #[inline(never)]
-  fn lookup_override_checked(&self, ctx: &Context, name: &str) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
+  fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
     let ov = self.lookup_override(ctx, name)?;
-    if let Err(e) = ctx.fiber().assert_running_generation(ctx.generation()) {
+    if let Err(e) = Self::prepare_slot_lookup(ctx, name, name_hash) {
       return Some(Err(e));
     }
     Some(Ok(ov))
@@ -118,7 +118,7 @@ impl ServiceRegistryInner {
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>, f: impl FnOnce(&AnyArc, &T) -> R,
   ) -> Result<R, CoreError> {
     if self.override_count.load(Ordering::Acquire) != 0
-      && let Some(ov) = self.lookup_override_checked(ctx, name)
+      && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
     {
       let ov = ov?;
       return Self::check_and_apply(ctx, name, &ov.value, ov.check, f);
@@ -155,7 +155,13 @@ impl ServiceRegistryInner {
   }
   #[inline]
   pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
-    self
+    let ov = (self.override_count.load(Ordering::Acquire) != 0).then(|| self.overrides.get()?.lookup(check_ctx, name, realm)).flatten();
+    if let Some(ref ov) = ov
+      && ov.check.is_some_and(|c| !c(ov.value.as_ref(), check_ctx))
+    {
+      return None;
+    }
+    let base = self
       .resolve_named_slot(
         check_ctx,
         NamedSlotLookup { shard_idx: self.shard_idx(hash_str_const(name), realm), name, realm, allow_unmaterialized_lazy: true },
@@ -167,7 +173,11 @@ impl ServiceRegistryInner {
       )
       .ok()
       .flatten()
-      .flatten()
+      .flatten();
+    if base.is_some() {
+      return base;
+    }
+    ov.filter(|ov| !strict || ov.binding.ctx.fiber().is_ready()).map(|ov| BindingChain::single(ov.binding))
   }
   #[inline(always)]
   fn with_typed_entry<const LOAD_VER: bool, Ctx, R>(&self, si: usize, tid: TypeId, realm: RealmId, ctx: Ctx, f: impl FnOnce(&TypedEntry, u64, Ctx) -> Result<R, Ctx>) -> Result<R, Ctx> {
@@ -305,7 +315,7 @@ impl ServiceRegistryInner {
   }
   pub(super) async fn resolve_typed_async<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
     if self.override_count.load(Ordering::Acquire) != 0 {
-      if let Some(ov) = self.lookup_override_checked(ctx, S::NAME) {
+      if let Some(ov) = self.lookup_override_checked(ctx, S::NAME, const { hash_str_const(S::NAME) }) {
         let ov = ov?;
         return Self::check_and_apply::<S, _>(ctx, S::NAME, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?;
       }
@@ -316,7 +326,7 @@ impl ServiceRegistryInner {
   }
   pub(super) async fn resolve_named_scoped_async<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
     if self.override_count.load(Ordering::Acquire) != 0
-      && let Some(ov) = self.lookup_override_checked(ctx, name)
+      && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
     {
       let ov = ov?;
       return Self::check_and_apply::<S, _>(ctx, name, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, name, v))?;

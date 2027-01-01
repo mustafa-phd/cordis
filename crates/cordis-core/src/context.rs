@@ -258,7 +258,7 @@ impl Context {
     }
   }
   #[inline(always)]
-  pub(crate) fn can_cache_derived_combined_lease(&self) -> bool {
+  pub(super) fn can_cache_derived_combined_lease(&self) -> bool {
     self.inner.meta.is_empty() && self.inner.intercepts.is_empty() && self.inner.scoped_instances.is_none()
   }
   #[inline(always)]
@@ -293,6 +293,22 @@ impl Context {
   }
   pub fn on_dispose<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
     self.fiber().effect_sync_dispose(self, f)
+  }
+  pub fn on_drain<F, Fut>(&self, f: F) -> Result<Disposable, CoreError>
+  where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), CoreError>> + Send + 'static,
+  {
+    self.fiber().attach_drain_hook(self, crate::fiber::DisposerFn::Async(Box::new(move || Box::pin(f()))))
+  }
+  pub fn on_drain_sync<F: FnOnce() -> Result<(), CoreError> + Send + 'static>(&self, f: F) -> Result<Disposable, CoreError> {
+    self.fiber().attach_drain_hook(self, crate::fiber::DisposerFn::Sync(Box::new(f)))
+  }
+  pub async fn shutdown(&self) -> Result<(), CoreError> {
+    self.fiber().shutdown().await
+  }
+  pub async fn shutdown_with_timeout(&self, drain_timeout: Option<std::time::Duration>) -> Result<(), CoreError> {
+    self.fiber().shutdown_with_timeout(drain_timeout).await
   }
   pub fn meta<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
     self.inner.meta.get(key).and_then(|v| Arc::clone(v).downcast::<T>().ok())

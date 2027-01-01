@@ -91,6 +91,7 @@ pub(super) struct KeyedDisposer {
 pub(super) enum InternalDisposer {
   User(DisposerFn),
   Provider { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
+  Override { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
   ChildFiber(Fiber),
   EventHook { bus: Arc<EventBus>, entry: Arc<HookEntry> },
   MultiService { svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64 },
@@ -255,6 +256,27 @@ impl EffectEntry {
       }
     }
   }
+  pub(super) fn collect_child_fibers(&self, out: &mut Vec<Fiber>) {
+    if self.disposed.load(Ordering::Acquire) {
+      return;
+    }
+    let (children, child_fiber) = {
+      let st = lock(&self.state);
+      (
+        st.children.clone(),
+        match &st.disposer {
+          Some(InternalDisposer::ChildFiber(child)) => Some(child.clone()),
+          _ => None,
+        },
+      )
+    };
+    if let Some(child) = child_fiber {
+      out.push(child);
+    }
+    for c in children {
+      c.collect_child_fibers(out);
+    }
+  }
   fn run_sync_disposer(disposer: Option<InternalDisposer>, mode: &mut SyncMode<'_>) -> SyncDisposerResult {
     match disposer {
       Some(InternalDisposer::User(DisposerFn::Sync(f))) => match catch_sync("sync disposer", f) {
@@ -280,6 +302,10 @@ impl EffectEntry {
       Some(InternalDisposer::Provider { svcs, binding }) if matches!(mode, SyncMode::Fallback) => {
         let key = binding.key_info();
         _ = svcs.unregister_binding(&binding, false, None).0.then(|| svcs.wake_contenders(key.name, key.realm));
+        SyncDisposerResult::Ok
+      }
+      Some(InternalDisposer::Override { svcs, binding }) => {
+        _ = svcs.unregister_override(&binding, !matches!(mode, SyncMode::Fallback) && binding.provider_fiber().is_ready());
         SyncDisposerResult::Ok
       }
       Some(InternalDisposer::ChildFiber(child)) => {
@@ -414,6 +440,7 @@ impl EffectEntry {
         (Some(d), _) if d.is_sync() => true,
         (None, _) => true,
         (Some(InternalDisposer::ScopeStore(store)), _) => store.is_sync_disposable(),
+        (Some(InternalDisposer::Override { binding, .. }), _) => !binding.has_dependents(),
         (Some(InternalDisposer::ChildFiber(child)), Some(depth)) => !depth.is_some_and(|d| d > 64) && cs.children.is_empty() && depth.is_none_or(|d| child.can_dispose_sync_tree(d + 1)),
         _ => false,
       };
@@ -483,6 +510,13 @@ impl EffectEntry {
             },
             Some(InternalDisposer::Provider { svcs, binding }) => {
               Self::dispose_provider(&svcs, &binding, None).await;
+              Ok(())
+            }
+            Some(InternalDisposer::Override { svcs, binding }) => {
+              let (removed, had_deps) = svcs.unregister_override(&binding, binding.provider_fiber().is_ready());
+              if removed && had_deps {
+                binding.wait_dependents_empty().await;
+              }
               Ok(())
             }
             Some(InternalDisposer::ChildFiber(fiber)) => {
@@ -645,14 +679,44 @@ impl RuntimeTracker {
     #[cfg(target_family = "wasm")]
     let _ = h;
   }
+  #[cold]
+  #[inline(never)]
+  fn is_handle_alive(h: &tokio::runtime::Handle) -> bool {
+    const PENDING: u8 = 0;
+    const POLLED: u8 = 1;
+    const CANCELLED: u8 = 2;
+    struct Probe(Arc<std::sync::atomic::AtomicU8>);
+    impl Future for Probe {
+      type Output = ();
+      fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.0.store(POLLED, Ordering::Release);
+        std::task::Poll::Ready(())
+      }
+    }
+    impl Drop for Probe {
+      fn drop(&mut self) {
+        _ = self.0.compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+      }
+    }
+    let state = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+    drop(h.spawn(Probe(Arc::clone(&state))));
+    state.load(Ordering::Acquire) != CANCELLED
+  }
   #[inline]
   pub(super) fn handle(&self) -> Option<tokio::runtime::Handle> {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
       self.store_handle(h.clone());
-      Some(h)
-    } else {
-      read(&self.handle).clone()
+      return Some(h);
     }
+    let cached = read(&self.handle).clone()?;
+    if Self::is_handle_alive(&cached) {
+      return Some(cached);
+    }
+    let mut g = write(&self.handle);
+    if g.as_ref().is_some_and(|cur| cur.id() == cached.id()) {
+      *g = None;
+    }
+    None
   }
   #[inline]
   pub(crate) async fn wait_idle(&self) {

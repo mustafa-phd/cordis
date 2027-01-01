@@ -230,7 +230,7 @@ impl Fiber {
             }
             self.set_state_locked(&mut d, FiberState::Active)
           };
-          (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { SyncDriverFinish::NotifySettle }, withheld, reserved)
+          (active && (d.has_provisions() || d.has_overrides()), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { SyncDriverFinish::NotifySettle }, withheld, reserved)
         };
         if !reserved.is_empty() {
           _ = self.inner.root.services.release_reservations(&reserved, true);
