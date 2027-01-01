@@ -62,31 +62,38 @@ impl CopyOptions {
     self
   }
 }
-impl fmt::Debug for CopyOptions {
+struct FnDebug;
+impl fmt::Debug for FnDebug {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("CopyOptions")
-      .field("recursive", &self.recursive)
-      .field("force", &self.force)
-      .field("error_on_exist", &self.error_on_exist)
-      .field("dereference", &self.dereference)
-      .field("preserve_timestamps", &self.preserve_timestamps)
-      .field("exclude", &self.exclude)
-      .field("filter", &self.filter.as_ref().map(|_| FnDebug))
-      .finish()
+    f.write_str("<fn>")
   }
 }
-impl PartialEq for CopyOptions {
-  fn eq(&self, other: &Self) -> bool {
-    self.recursive == other.recursive
-      && self.force == other.force
-      && self.error_on_exist == other.error_on_exist
-      && self.dereference == other.dereference
-      && self.preserve_timestamps == other.preserve_timestamps
-      && self.exclude == other.exclude
-      && opt_arc_ptr_eq(self.filter.as_ref(), other.filter.as_ref())
+fn opt_arc_ptr_eq<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+  match (a, b) {
+    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+    (None, None) => true,
+    _ => false,
   }
 }
-impl Eq for CopyOptions {}
+macro_rules! impl_opts_debug_eq {
+  ($ty:ident, fields: [$($field:ident),+ $(,)?], fns: [$($fn_field:ident),+ $(,)?]) => {
+    impl fmt::Debug for $ty {
+      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(stringify!($ty))
+          $(.field(stringify!($field), &self.$field))+
+          $(.field(stringify!($fn_field), &self.$fn_field.as_ref().map(|_| FnDebug)))+
+          .finish()
+      }
+    }
+    impl PartialEq for $ty {
+      fn eq(&self, other: &Self) -> bool {
+        $(self.$field == other.$field &&)+ $(opt_arc_ptr_eq(self.$fn_field.as_ref(), other.$fn_field.as_ref()))&&+
+      }
+    }
+    impl Eq for $ty {}
+  };
+}
+impl_opts_debug_eq!(CopyOptions, fields: [recursive, force, error_on_exist, dereference, preserve_timestamps, exclude], fns: [filter]);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WriteOptions {
@@ -192,13 +199,6 @@ pub struct WalkFilterEntry<'a> {
 pub type WalkFilter = Arc<dyn Fn(&WalkFilterEntry<'_>) -> bool + Send + Sync>;
 pub type WalkComparator = Arc<dyn Fn(&DirEntry, &DirEntry) -> Ordering + Send + Sync>;
 
-struct FnDebug;
-impl fmt::Debug for FnDebug {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str("<fn>")
-  }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WalkOptions {
@@ -257,50 +257,7 @@ impl WalkOptions {
     self
   }
 }
-impl fmt::Debug for WalkOptions {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("WalkOptions")
-      .field("min_depth", &self.min_depth)
-      .field("max_depth", &self.max_depth)
-      .field("follow_symlinks", &self.follow_symlinks)
-      .field("include_dirs", &self.include_dirs)
-      .field("contents_first", &self.contents_first)
-      .field("max_entries", &self.max_entries)
-      .field("max_open", &self.max_open)
-      .field("exclude", &self.exclude)
-      .field("sort", &self.sort)
-      .field("same_file_system", &self.same_file_system)
-      .field("stat", &self.stat)
-      .field("filter_entry", &self.filter_entry.as_ref().map(|_| FnDebug))
-      .field("sort_by", &self.sort_by.as_ref().map(|_| FnDebug))
-      .finish()
-  }
-}
-fn opt_arc_ptr_eq<T: ?Sized>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
-  match (a, b) {
-    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-    (None, None) => true,
-    _ => false,
-  }
-}
-impl PartialEq for WalkOptions {
-  fn eq(&self, other: &Self) -> bool {
-    self.min_depth == other.min_depth
-      && self.max_depth == other.max_depth
-      && self.follow_symlinks == other.follow_symlinks
-      && self.include_dirs == other.include_dirs
-      && self.contents_first == other.contents_first
-      && self.max_entries == other.max_entries
-      && self.max_open == other.max_open
-      && self.exclude == other.exclude
-      && self.sort == other.sort
-      && self.same_file_system == other.same_file_system
-      && self.stat == other.stat
-      && opt_arc_ptr_eq(self.filter_entry.as_ref(), other.filter_entry.as_ref())
-      && opt_arc_ptr_eq(self.sort_by.as_ref(), other.sort_by.as_ref())
-  }
-}
-impl Eq for WalkOptions {}
+impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat], fns: [filter_entry, sort_by]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,

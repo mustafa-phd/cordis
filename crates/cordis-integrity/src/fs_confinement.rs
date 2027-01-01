@@ -352,6 +352,65 @@ pub fn sync_dir(dir: &CapDir) -> io::Result<()> {
   }
 }
 
+/// Atomically renames `from` to `to` inside `dir` without overwriting an existing destination.
+///
+/// Uses `renameat2(..., RENAME_NOREPLACE)` on Linux/Android and falls back to
+/// `hard_link` + `remove_file` on other platforms or filesystems without `RENAME_NOREPLACE`.
+pub fn rename_noreplace(dir: &CapDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+  #[cfg(any(target_os = "linux", target_os = "android"))]
+  {
+    use rustix::fs::{RenameFlags, renameat_with};
+    use std::os::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let is_single_leaf = |b: &[u8]| !b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/');
+    let (from_bytes, to_bytes) = (from.as_bytes(), to.as_bytes());
+    if is_single_leaf(from_bytes) && is_single_leaf(to_bytes) {
+      match renameat_with(dir.as_fd(), from_bytes, dir.as_fd(), to_bytes, RenameFlags::NOREPLACE) {
+        Ok(()) => return Ok(()),
+        Err(Errno::EXIST) => return Err(io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
+        Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
+      }
+    }
+  }
+  dir.hard_link(from, dir, to)?;
+  if let Err(e) = dir.remove_file(from)
+    && e.kind() != io::ErrorKind::NotFound
+  {
+    let _ = dir.remove_file(to);
+    return Err(e);
+  }
+  Ok(())
+}
+
+/// Removes orphaned temporary regular files matching `prefix` directly inside `dir`
+/// without following symlinks or removing subdirectories.
+pub fn sweep_temp_files(dir: &CapDir, prefix: &str) -> io::Result<usize> {
+  if prefix.is_empty() {
+    return Err(invalid("temp file prefix cannot be empty".into()));
+  }
+  let mut removed = 0usize;
+  for entry in dir.entries()? {
+    let entry = match entry {
+      Ok(e) => e,
+      Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+      Err(e) => return Err(e),
+    };
+    let name = entry.file_name();
+    if !name.as_encoded_bytes().starts_with(prefix.as_bytes()) {
+      continue;
+    }
+    if dir.symlink_metadata(&name).is_ok_and(|m| m.is_file()) {
+      match dir.remove_file(&name) {
+        Ok(()) => removed += 1,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+      }
+    }
+  }
+  Ok(removed)
+}
+
 /// RAII guard for a staged temporary file inside a confined parent directory.
 ///
 /// Automatically removes the temporary file on [`Drop`] unless committed via
@@ -383,26 +442,7 @@ impl<D: Borrow<CapDir>> TempFileGuard<D> {
   pub fn commit(&self, leaf: &OsStr, exclusive: bool) -> io::Result<()> {
     let dir = self.parent.borrow();
     if exclusive {
-      #[cfg(any(target_os = "linux", target_os = "android"))]
-      {
-        use rustix::fs::{RenameFlags, renameat_with};
-        use std::os::fd::AsFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-        let leaf_bytes = leaf.as_bytes();
-        if !leaf_bytes.is_empty() && leaf_bytes != b"." && leaf_bytes != b".." && !leaf_bytes.contains(&b'/') {
-          match renameat_with(dir.as_fd(), self.temp_name.as_str(), dir.as_fd(), leaf_bytes, RenameFlags::NOREPLACE) {
-            Ok(()) => {
-              self.committed.store(true, Ordering::Release);
-              return Ok(());
-            }
-            Err(Errno::EXIST) => return Err(io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())),
-            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
-            Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
-          }
-        }
-      }
-      dir.hard_link(&self.temp_name, dir, leaf)?;
-      let _ = dir.remove_file(&self.temp_name);
+      rename_noreplace(dir, OsStr::new(&self.temp_name), leaf)?;
     } else {
       dir.rename(&self.temp_name, dir, leaf)?;
     }

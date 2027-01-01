@@ -9,7 +9,9 @@ use super::native::{ConsoleBackend, FILE_WRITE_BUF_CAP, Sink};
 use super::{ErrorSlot, Exporter, ExporterConfig, RotationPolicy};
 use crate::format::FormatOptions;
 use crate::message::Message;
-use cordis_fs::local::safe_open::{CapDir, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir};
+#[cfg(unix)]
+use cordis_fs::local::safe_open::CapMetadataExt as _;
+use cordis_fs::local::safe_open::{CapDir, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir, rename_noreplace, sync_dir};
 use cordis_integrity::ascii::DEC_DIGITS_LUT;
 
 fn invalid(msg: &str) -> io::Error {
@@ -105,8 +107,30 @@ impl FileState {
     BucketWindow { bucket: b, start_ms: b0, end_ms: b0.saturating_add(bms).saturating_sub(1), should_rotate: self.bucket.is_some_and(|c| b > c && self.size > 0) }
   }
   fn open_in_dir(&mut self, override_bucket: Option<u64>) -> io::Result<()> {
-    let file = open_regular_file_in_dir(&self.dir, OsStr::new(&self.file_name), true)?;
-    let meta = file.metadata()?;
+    let mut file = open_regular_file_in_dir(&self.dir, OsStr::new(&self.file_name), true)?;
+    let mut meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::MetadataExt as _;
+      if meta.nlink() > 1 {
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let shares_archive_inode = scan_archives(&self.dir, &self.file_name, 16_384)?
+          .0
+          .into_iter()
+          .any(|((_, _, arch_name), reg)| reg && self.dir.symlink_metadata(&arch_name).is_ok_and(|am| am.is_file() && am.dev() == dev && am.ino() == ino));
+        if shares_archive_inode {
+          drop(file);
+          if let Err(e) = self.dir.remove_file(&self.file_name)
+            && e.kind() != io::ErrorKind::NotFound
+          {
+            return Err(e);
+          }
+          sync_dir(&self.dir)?;
+          file = open_regular_file_in_dir(&self.dir, OsStr::new(&self.file_name), true)?;
+          meta = file.metadata()?;
+        }
+      }
+    }
     let bucket = (self.policy.0 > 0)
       .then(|| {
         override_bucket.or(self.bucket).or_else(|| (meta.len() > 0).then(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() / self.cadence_secs())).flatten())
@@ -160,18 +184,9 @@ impl FileState {
     let (stamp, mut scanned) = (std::str::from_utf8(&sb[..sl]).map_err(|_| invalid("invalid archive date"))?, false);
     for _ in 0..64 {
       let cand = format!("{}.{stamp}.{seq:06}", self.file_name);
-      match self.dir.hard_link(&self.file_name, &self.dir, &cand) {
+      match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
         Ok(()) => {
-          if self.dir.symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
-            let _ = self.dir.remove_file(&cand);
-            return Err(invalid("symlinked log file"));
-          }
-          if let Err(e) = self.dir.remove_file(&self.file_name)
-            && e.kind() != io::ErrorKind::NotFound
-          {
-            let _ = self.dir.remove_file(&cand);
-            return Err(e);
-          }
+          sync_dir(&self.dir)?;
           self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
           return Ok(Some((OsString::from(cand), sb, seq)));
         }
@@ -180,6 +195,7 @@ impl FileState {
         Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
           Err(me) if me.kind() == io::ErrorKind::NotFound => {
             self.dir.rename(&self.file_name, &self.dir, &cand)?;
+            sync_dir(&self.dir)?;
             self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
             return Ok(Some((OsString::from(cand), sb, seq)));
           }

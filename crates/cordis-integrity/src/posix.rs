@@ -158,6 +158,11 @@ impl PosixRoot {
   }
 
   #[cfg(feature = "c2sp")]
+  pub(in crate::transparency) fn sweep_temp_files(&self, prefix: &str) -> Result<usize, IntegrityError> {
+    fs_confinement::sweep_temp_files(&self.dir, prefix).map_err(|e| self.rel_err(Path::new(""), &e))
+  }
+
+  #[cfg(feature = "c2sp")]
   pub(in crate::transparency) fn write_atomic_synced(&self, rel: &Path, bytes: &[u8]) -> Result<(), IntegrityError> {
     let staged = self.stage_temp(rel, bytes)?;
     let parent = self.publish_temp(&staged, rel)?;

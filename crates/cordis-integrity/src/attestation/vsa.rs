@@ -2,7 +2,7 @@ use super::slsa::{index_descriptors_by_uri, validate_rfc3339_timestamp, verify_p
 use super::{
   BoundedUniqueMapSeed, InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
   MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_TIMESTAMP_BYTES, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
-  MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map,
+  MAX_SLSA_VSA_VERSION_BYTES, ResourceDescriptor, SLSA_VSA_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map, verify_allowlist,
 };
 use crate::error::{IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit};
 use crate::fxhash::FxHashSet;
@@ -173,62 +173,28 @@ impl SlsaVsaPolicy {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn allow_verifier(mut self, id: impl Into<String>) -> Self {
-    (self.allowed_verifiers.insert(id.into()), self).1
-  }
-  pub fn allow_any_verifier(mut self) -> Self {
-    self.allow_any_verifier = true;
-    self
-  }
-  pub fn require_verified_level(mut self, level: impl Into<String>) -> Self {
-    (self.required_verified_levels.insert(level.into()), self).1
-  }
-  pub fn allow_any_verified_level(mut self) -> Self {
-    self.allow_any_verified_level = true;
-    self
-  }
-  pub fn require_resource_uri(mut self, uri: impl Into<String>) -> Self {
-    self.required_resource_uri = Some(uri.into());
-    self
-  }
-  pub fn require_policy_uri(mut self, uri: impl Into<String>) -> Self {
-    self.required_policy_uri = Some(uri.into());
-    self
-  }
-  pub fn require_policy_digest(mut self, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    (self.required_policy_digests.insert(algorithm.into(), hex_digest.into()), self).1
-  }
-  pub fn require_verifier_version(mut self, component: impl Into<String>, version: impl Into<String>) -> Self {
-    (self.required_verifier_versions.insert(component.into(), version.into()), self).1
-  }
-  pub fn require_input_attestation_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    (self.required_input_attestations.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
-  }
-  pub fn require_min_time_verified(mut self, unix_secs: u64) -> Self {
-    self.min_time_verified_unix_secs = Some(unix_secs);
-    self
-  }
-  pub fn with_max_age_secs(mut self, max_age_secs: u64) -> Self {
-    self.max_age_secs = Some(max_age_secs);
-    self
-  }
-  pub fn require_slsa_version(mut self, version: impl Into<String>) -> Self {
-    self.required_slsa_version = Some(version.into());
-    self
+  policy_builders! {
+    allow_verifier: set(allowed_verifiers);
+    allow_any_verifier: flag(allow_any_verifier);
+    require_verified_level: set(required_verified_levels);
+    allow_any_verified_level: flag(allow_any_verified_level);
+    require_resource_uri: opt_str(required_resource_uri);
+    require_policy_uri: opt_str(required_policy_uri);
+    require_policy_digest: map(required_policy_digests, String);
+    require_verifier_version: map(required_verifier_versions, String);
+    require_input_attestation_digest: nested_map(required_input_attestations);
+    require_min_time_verified: opt(min_time_verified_unix_secs, u64);
+    with_max_age_secs: opt(max_age_secs, u64);
+    require_slsa_version: opt_str(required_slsa_version);
   }
 
   pub(super) fn verify_validated(&self, vsa: &SlsaVerificationSummaryV1, now_unix_secs: Option<u64>) -> Result<(), IntegrityError> {
     if !vsa.verification_result.is_passed() {
       return Err(IntegrityError::PolicyViolation("SLSA VSA verificationResult is FAILED".into()));
     }
-    if !self.allow_any_verifier {
-      if self.allowed_verifiers.is_empty() {
-        return Err(IntegrityError::PolicyViolation("SLSA VSA policy requires at least one allowed verifier or explicit allow_any_verifier".into()));
-      }
-      if !self.allowed_verifiers.contains(&vsa.verifier.id) {
-        return Err(IntegrityError::PolicyViolation(format!("SLSA VSA verifier.id {:?} is not allowed", vsa.verifier.id)));
-      }
-    }
+    verify_allowlist(
+      self.allow_any_verifier, &self.allowed_verifiers, &vsa.verifier.id, "SLSA VSA policy requires at least one allowed verifier or explicit allow_any_verifier", "SLSA VSA verifier.id",
+    )?;
     if !self.allow_any_verified_level {
       if self.required_verified_levels.is_empty() {
         return Err(IntegrityError::PolicyViolation("SLSA VSA policy requires at least one required verifiedLevel or explicit allow_any_verified_level".into()));

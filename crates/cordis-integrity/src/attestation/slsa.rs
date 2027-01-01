@@ -1,7 +1,7 @@
 use super::value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES, MapLimits, validate_attestation_map};
 use super::{
   InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES, MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS,
-  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map,
+  MAX_SLSA_INVOCATION_ID_BYTES, MAX_SLSA_TIMESTAMP_BYTES, ResourceDescriptor, SLSA_PROVENANCE_V1_PREDICATE_TYPE, StrMapLimits, is_valid_lowercase_hex, validate_str_map, verify_allowlist,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -31,7 +31,7 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   u32::try_from(crate::ascii::parse_ascii_u64(bytes)?).ok()
 }
 
-pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, bool, &[u8])> {
+fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, bool, &[u8])> {
   let b = ts.as_bytes();
   if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
     return None;
@@ -370,64 +370,29 @@ impl SlsaProvenancePolicy {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn allow_builder(mut self, id: impl Into<String>) -> Self {
-    (self.allowed_builders.insert(id.into()), self).1
-  }
-  pub fn allow_build_type(mut self, build_type: impl Into<String>) -> Self {
-    (self.allowed_build_types.insert(build_type.into()), self).1
-  }
-  pub fn allow_any_builder(mut self) -> Self {
-    self.allow_any_builder = true;
-    self
-  }
-  pub fn allow_any_build_type(mut self) -> Self {
-    self.allow_any_build_type = true;
-    self
-  }
-  pub fn require_source_uri(mut self, uri: impl Into<String>) -> Self {
-    (self.required_source_uris.insert(uri.into()), self).1
-  }
-  pub fn require_external_parameter(mut self, key: impl Into<String>, value: impl Into<AttestationValue>) -> Self {
-    (self.required_external_parameters.insert(key.into(), value.into()), self).1
-  }
-  pub fn require_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    (self.required_dependency_digests.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
-  }
-  pub fn require_builder_version(mut self, component: impl Into<String>, version: impl Into<String>) -> Self {
-    (self.required_builder_versions.insert(component.into(), version.into()), self).1
-  }
-  pub fn require_builder_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    (self.required_builder_dependencies.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
-  }
-  pub fn require_byproduct_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
-    (self.required_byproducts.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
-  }
-  pub fn require_min_finished_on(mut self, unix_secs: u64) -> Self {
-    self.min_finished_on_unix_secs = Some(unix_secs);
-    self
-  }
-  pub fn with_max_age_secs(mut self, max_age_secs: u64) -> Self {
-    self.max_age_secs = Some(max_age_secs);
-    self
+  policy_builders! {
+    allow_builder: set(allowed_builders);
+    allow_build_type: set(allowed_build_types);
+    allow_any_builder: flag(allow_any_builder);
+    allow_any_build_type: flag(allow_any_build_type);
+    require_source_uri: set(required_source_uris);
+    require_external_parameter: map(required_external_parameters, AttestationValue);
+    require_dependency_digest: nested_map(required_dependency_digests);
+    require_builder_version: map(required_builder_versions, String);
+    require_builder_dependency_digest: nested_map(required_builder_dependencies);
+    require_byproduct_digest: nested_map(required_byproducts);
+    require_min_finished_on: opt(min_finished_on_unix_secs, u64);
+    with_max_age_secs: opt(max_age_secs, u64);
   }
 
   pub(super) fn verify_validated(&self, provenance: &SlsaProvenanceV1, now_unix_secs: Option<u64>) -> Result<(), IntegrityError> {
-    if !self.allow_any_builder {
-      if self.allowed_builders.is_empty() {
-        return Err(IntegrityError::PolicyViolation("SLSA policy requires at least one allowed builder or explicit allow_any_builder".into()));
-      }
-      if !self.allowed_builders.contains(&provenance.run_details.builder.id) {
-        return Err(IntegrityError::PolicyViolation(format!("SLSA builder.id {:?} is not allowed", provenance.run_details.builder.id)));
-      }
-    }
-    if !self.allow_any_build_type {
-      if self.allowed_build_types.is_empty() {
-        return Err(IntegrityError::PolicyViolation("SLSA policy requires at least one allowed buildType or explicit allow_any_build_type".into()));
-      }
-      if !self.allowed_build_types.contains(&provenance.build_definition.build_type) {
-        return Err(IntegrityError::PolicyViolation(format!("SLSA buildType {:?} is not allowed", provenance.build_definition.build_type)));
-      }
-    }
+    verify_allowlist(
+      self.allow_any_builder, &self.allowed_builders, &provenance.run_details.builder.id, "SLSA policy requires at least one allowed builder or explicit allow_any_builder", "SLSA builder.id",
+    )?;
+    verify_allowlist(
+      self.allow_any_build_type, &self.allowed_build_types, &provenance.build_definition.build_type, "SLSA policy requires at least one allowed buildType or explicit allow_any_build_type",
+      "SLSA buildType",
+    )?;
     verify_required_versions(&provenance.run_details.builder.version, &self.required_builder_versions, "SLSA builder.version")?;
     if !self.required_source_uris.is_empty() || !self.required_dependency_digests.is_empty() {
       let deps_by_uri = index_descriptors_by_uri(&provenance.build_definition.resolved_dependencies);

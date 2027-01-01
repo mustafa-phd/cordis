@@ -259,3 +259,133 @@ fn concurrent_logging_during_reopen_loses_zero_records_under_block_mode() {
     }
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn startup_unlinks_active_file_sharing_inode_with_archive() {
+  use std::os::unix::fs::MetadataExt as _;
+
+  let dir = TempDir::new("file-startup-shared-inode");
+  let active = dir.join("app.log");
+  let archive = dir.join("app.log.2023-11-14.000001");
+  std::fs::write(&active, "[I] reopen archived-before-crash\n").unwrap();
+  std::fs::hard_link(&active, &archive).unwrap();
+  assert_eq!(std::fs::metadata(&active).unwrap().ino(), std::fs::metadata(&archive).unwrap().ino());
+
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128))).unwrap();
+  let active_meta = std::fs::metadata(&active).unwrap();
+  let archive_meta = std::fs::metadata(&archive).unwrap();
+  assert_ne!(active_meta.ino(), archive_meta.ino(), "startup must unlink shared-inode active file and open a distinct inode");
+  assert_eq!(active_meta.len(), 0);
+  assert_eq!(read_lines(&archive), vec!["[I] reopen archived-before-crash"]);
+
+  exp.export(&make_msg(1, 1_700_000_000_001, "after-shared-inode-recovery")).unwrap();
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(read_lines(&archive), vec!["[I] reopen archived-before-crash"]);
+  assert_eq!(read_lines(&active), vec!["[I] reopen after-shared-inode-recovery"]);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by file_exporter_sigkill_mid_rotation_recovers_cleanly"]
+fn file_exporter_sigkill_rotation_worker() {
+  use std::io::Write as _;
+
+  let Ok(path) = std::env::var("CORDIS_LOGGER_SIGKILL_PATH") else { return };
+  let start: u64 = std::env::var("CORDIS_LOGGER_SIGKILL_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+  let max_count: u64 = std::env::var("CORDIS_LOGGER_SIGKILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(2_000);
+
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(32))).unwrap();
+  let mut stdout = io::stdout().lock();
+  for i in start..max_count {
+    exp.export(&make_msg(i + 1, 1_700_000_000_000 + i, &format!("rot-{i:05}-payload-padding"))).unwrap();
+    exp.flush();
+    writeln!(stdout, "PROGRESS:{}", i + 1).unwrap();
+    stdout.flush().unwrap();
+  }
+  exp.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_sigkill_mid_rotation_recovers_cleanly() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::fs::MetadataExt as _;
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::Stdio;
+
+  let dir = TempDir::new("file-sigkill-rotation");
+  let active = dir.join("rot.log");
+  let exe = std::env::current_exe().unwrap();
+
+  let mut start = 0u64;
+  for round in 0..2u64 {
+    let kill_after = start + 12;
+    let mut child = Command::new(&exe)
+      .args(["--exact", "file_reopen::file_exporter_sigkill_rotation_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_LOGGER_SIGKILL_PATH", &active)
+      .env("CORDIS_LOGGER_SIGKILL_START", start.to_string())
+      .env("CORDIS_LOGGER_SIGKILL_MAX", (start + 4_000).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last_reported = start;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "round {round}: logger SIGKILL worker exited before PROGRESS:{kill_after} (last={last_reported})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(count) = rest.parse::<u64>()
+      {
+        last_reported = count;
+        if count >= kill_after {
+          break;
+        }
+      }
+    }
+
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "round {round}: expected worker killed by SIGKILL (9), got {status:?}");
+
+    // Reopen FileExporter after SIGKILL, write post-recovery records, and verify zero errors & distinct inodes.
+    let recovered = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(32))).unwrap();
+    let post_sn = last_reported + 10_000 + round * 10;
+    for j in 0..4u64 {
+      recovered.export(&make_msg(post_sn + j, 1_700_000_100_000 + round * 100 + j, &format!("recovered-r{round}-{j}"))).unwrap();
+    }
+    recovered.flush();
+    recovered.shutdown();
+    assert_eq!(recovered.last_error(), None);
+
+    let active_meta = std::fs::metadata(&active).unwrap();
+    let mut archive_count = 0usize;
+    let mut all_lines = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+      let entry = entry.unwrap();
+      let path = entry.path();
+      if path != active {
+        archive_count += 1;
+        let am = std::fs::metadata(&path).unwrap();
+        assert_ne!((am.dev(), am.ino()), (active_meta.dev(), active_meta.ino()), "round {round}: archive {:?} shares inode with active log", path);
+      }
+      for l in read_lines(&path) {
+        assert!(l.starts_with("[I] reopen "), "round {round}: corrupted log line in {:?}: {l:?}", path);
+        all_lines.push(l);
+      }
+    }
+    assert!(archive_count > 0, "round {round}: expected rotated archive files");
+    for j in 0..4u64 {
+      let expected = format!("[I] reopen recovered-r{round}-{j}");
+      assert!(all_lines.iter().any(|l| l == &expected), "round {round}: missing post-recovery line {expected}");
+    }
+    start = last_reported + 50;
+  }
+}

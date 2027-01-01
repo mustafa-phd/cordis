@@ -65,6 +65,48 @@ macro_rules! de_bounded_fns {
   };
 }
 
+macro_rules! policy_builders {
+  (@one $name:ident : set($field:ident)) => {
+    pub fn $name(mut self, value: impl Into<String>) -> Self {
+      self.$field.insert(value.into());
+      self
+    }
+  };
+  (@one $name:ident : flag($field:ident)) => {
+    pub fn $name(mut self) -> Self {
+      self.$field = true;
+      self
+    }
+  };
+  (@one $name:ident : opt_str($field:ident)) => {
+    pub fn $name(mut self, value: impl Into<String>) -> Self {
+      self.$field = Some(value.into());
+      self
+    }
+  };
+  (@one $name:ident : opt($field:ident, $ty:ty)) => {
+    pub fn $name(mut self, value: $ty) -> Self {
+      self.$field = Some(value);
+      self
+    }
+  };
+  (@one $name:ident : map($field:ident, $val_ty:ty)) => {
+    pub fn $name(mut self, key: impl Into<String>, value: impl Into<$val_ty>) -> Self {
+      self.$field.insert(key.into(), value.into());
+      self
+    }
+  };
+  (@one $name:ident : nested_map($field:ident)) => {
+    pub fn $name(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
+      self.$field.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into());
+      self
+    }
+  };
+  ($($name:ident : $kind:ident ($($args:tt)*);)*) => {
+    $(policy_builders!(@one $name : $kind ($($args)*));)*
+  };
+}
+
 mod dsse;
 mod in_toto;
 mod json;
@@ -103,6 +145,18 @@ pub(super) fn dup_key_err<E: de::Error>(key: &str, kind: &'static str) -> E {
 #[inline(never)]
 pub(super) fn limit_err<E: de::Error>(kind: &'static str, limit: usize, actual: usize) -> E {
   E::custom(IntegrityError::LimitExceeded { kind, limit, actual })
+}
+
+pub(super) fn verify_allowlist(allow_any: bool, allowed: &crate::fxhash::FxHashSet<String>, actual: &str, empty_err: &'static str, field_label: &str) -> Result<(), IntegrityError> {
+  if !allow_any {
+    if allowed.is_empty() {
+      return Err(IntegrityError::PolicyViolation(empty_err.into()));
+    }
+    if !allowed.contains(actual) {
+      return Err(IntegrityError::PolicyViolation(format!("{field_label} {actual:?} is not allowed")));
+    }
+  }
+  Ok(())
 }
 
 #[derive(Clone, Copy)]

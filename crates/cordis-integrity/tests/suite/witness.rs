@@ -1033,8 +1033,10 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
       assert!(name.starts_with(&child_tmp_prefix), "round {round}: stale temp file {name:?} not belonging to killed worker pid {child_pid}");
     }
 
-    // Reopen fresh PosixWitnessStore and verify zero corruption, zero rollback, and zero split-view for both origins.
+    // Reopen fresh PosixWitnessStore and verify startup sweep removed all crash temp files immediately.
     let store = PosixWitnessStore::new(tmp.path()).unwrap();
+    let post_open_temps = collect_witness_temp_files(tmp.path(), &allowed_files, &format!("round {round} post-open"));
+    assert!(post_open_temps.is_empty(), "round {round}: PosixWitnessStore::new must sweep orphaned temp files: {post_open_temps:?}");
     let cfg_a = WitnessLogConfig::with_public_key(ORIGIN_A, log_kp_a.public_key().clone()).unwrap();
     let cfg_b = WitnessLogConfig::with_public_key(ORIGIN_B, log_kp_b.public_key().clone()).unwrap();
     let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg_a, cfg_b], store).unwrap().with_deterministic_signing(true);
@@ -1078,14 +1080,9 @@ fn posix_witness_store_sigkill_mid_add_checkpoint_recovers_without_split_view() 
       next_known[idx] = next_size;
     }
 
-    // Recovery writes must leave zero new stale temp files; clean up any crash orphans from the killed child before next round.
+    // Recovery writes must leave zero stale temp files without any manual deletion.
     let post_recovery_temps = collect_witness_temp_files(tmp.path(), &allowed_files, &format!("round {round} post-recovery"));
-    let leaked_temps: Vec<_> = post_recovery_temps.difference(&pre_recovery_temps).collect();
-    assert!(leaked_temps.is_empty(), "round {round}: recovery leaked stale temp files: {leaked_temps:?}");
-    for orphan in post_recovery_temps {
-      fs::remove_file(tmp.path().join(&orphan)).unwrap_or_else(|e| panic!("round {round}: failed to remove crash orphan {orphan}: {e}"));
-    }
-    assert!(collect_witness_temp_files(tmp.path(), &allowed_files, &format!("round {round} post-cleanup")).is_empty());
+    assert!(post_recovery_temps.is_empty(), "round {round}: recovery left stale temp files: {post_recovery_temps:?}");
 
     min_known_a = next_known[0];
     min_known_b = next_known[1];

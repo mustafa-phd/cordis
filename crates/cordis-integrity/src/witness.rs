@@ -199,7 +199,9 @@ mod posix {
   }
   impl PosixWitnessStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, IntegrityError> {
-      Ok(Self { root: PosixRoot::open(root.into(), "witness")? })
+      let root = PosixRoot::open(root.into(), "witness")?;
+      let _ = root.sweep_temp_files(".tmp.")?;
+      Ok(Self { root })
     }
     pub fn root(&self) -> &Path {
       self.root.path()

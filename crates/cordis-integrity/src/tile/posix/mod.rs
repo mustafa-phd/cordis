@@ -204,10 +204,20 @@ impl PosixTileStore {
     let Some(raw) = self.root.read_leaf(pdir_cap, rel, leaf, (codec.max_tile_bytes)(expected), codec.limit_kind)? else { return Ok(None) };
     (codec.decode_tile)(&raw, expected, truncate_to).map(Some)
   }
+  fn read_full_hash_tile_bytes(&self, level: u8, index: u64) -> Result<Option<Vec<u8>>, IntegrityError> {
+    let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
+    let Some(bytes) = self.root.read_file(&full_rel, FULL_TILE_BYTES, HASH_CODEC.limit_kind)? else { return Ok(None) };
+    let actual = bytes.len();
+    (actual == FULL_TILE_BYTES).then_some(Some(bytes)).ok_or(IntegrityError::InvalidLength { kind: HASH_CODEC.limit_kind, expected: FULL_TILE_BYTES, actual })
+  }
   fn visit_tile_or_active<K: Eq + Hash, V: DeserializeOwned, R>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, full_rel_fn: impl Fn() -> Result<PathBuf, IntegrityError>, codec: &TileCodec<V>,
     mut visit: impl FnMut(&[V]) -> Result<R, IntegrityError>,
   ) -> Result<Option<R>, IntegrityError> {
+    if width == TILE_WIDTH {
+      let full_rel = full_rel_fn()?;
+      return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, codec)?.map(|items| visit(&items)).transpose();
+    }
     if let Some(res) = self.visit_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for), &mut visit)? {
       return Ok(Some(res));
     }
@@ -218,6 +228,10 @@ impl PosixTileStore {
   fn read_tile_or_active<K: Eq + Hash, V: Clone + DeserializeOwned>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, full_rel_fn: impl Fn() -> Result<PathBuf, IntegrityError>, codec: &TileCodec<V>,
   ) -> Result<Option<Vec<V>>, IntegrityError> {
+    if width == TILE_WIDTH {
+      let full_rel = full_rel_fn()?;
+      return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, codec);
+    }
     if let Some(items) = self.visit_active_tile(width, select, key, || full_rel_fn().map(partial_rel_dir_for), |s| Ok(s.to_vec()))? {
       return Ok(Some(items));
     }
@@ -293,19 +307,12 @@ impl TileReadSession for PosixReadSession<'_> {
 impl MerkleTileStore for PosixTileStore {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     validate_tile_coords(level, width)?;
-    if width == TILE_WIDTH {
-      let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
-      return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &HASH_CODEC);
-    }
     self.read_tile_or_active(width, |idx| &idx.hash_tiles, &(level, index), || self.tile_rel_path(level, index, TILE_WIDTH), &HASH_CODEC)
   }
   fn read_encoded_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
     validate_tile_coords(level, width)?;
     if width == TILE_WIDTH {
-      let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
-      let Some(bytes) = self.root.read_file(&full_rel, FULL_TILE_BYTES, HASH_CODEC.limit_kind)? else { return Ok(None) };
-      let actual = bytes.len();
-      return (actual == FULL_TILE_BYTES).then_some(Some(bytes)).ok_or(IntegrityError::InvalidLength { kind: HASH_CODEC.limit_kind, expected: FULL_TILE_BYTES, actual });
+      return self.read_full_hash_tile_bytes(level, index);
     }
     self.visit_tile_or_active(width, |idx| &idx.hash_tiles, &(level, index), || self.tile_rel_path(level, index, TILE_WIDTH), &HASH_CODEC, |s| Ok(encode_hash_tile(s)))
   }
@@ -315,38 +322,22 @@ impl MerkleTileStore for PosixTileStore {
       return Ok(None);
     }
     if width == TILE_WIDTH {
-      let full_rel = self.tile_rel_path(level, index, TILE_WIDTH)?;
-      let Some(bytes) = self.root.read_file(&full_rel, FULL_TILE_BYTES, HASH_CODEC.limit_kind)? else { return Ok(None) };
-      (bytes.len() == FULL_TILE_BYTES).then_some(()).ok_or(IntegrityError::InvalidLength { kind: HASH_CODEC.limit_kind, expected: FULL_TILE_BYTES, actual: bytes.len() })?;
-      let chunk = bytes.as_chunks::<TILE_HASH_LEN>().0[offset];
-      return Ok(Some(Blake3Hash::from_bytes(chunk)));
+      return Ok(self.read_full_hash_tile_bytes(level, index)?.map(|bytes| Blake3Hash::from_bytes(bytes.as_chunks::<TILE_HASH_LEN>().0[offset])));
     }
     self.visit_tile_or_active(width, |idx| &idx.hash_tiles, &(level, index), || self.tile_rel_path(level, index, TILE_WIDTH), &HASH_CODEC, |s| Ok(s[offset]))
   }
   fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
     validate_tile_width(width)?;
-    if width == TILE_WIDTH {
-      let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
-      return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &DATA_CODEC);
-    }
     self.read_tile_or_active(width, |idx| &idx.data_tiles, &index, || self.data_tile_rel_path(index, TILE_WIDTH), &DATA_CODEC)
   }
   fn read_encoded_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
     validate_tile_width(width)?;
-    if width == TILE_WIDTH {
-      let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
-      return self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &DATA_CODEC)?.map(|e| encode_data_tile(&e)).transpose();
-    }
     self.visit_tile_or_active(width, |idx| &idx.data_tiles, &index, || self.data_tile_rel_path(index, TILE_WIDTH), &DATA_CODEC, encode_data_tile)
   }
   fn read_data_tile_entry(&self, index: u64, width: usize, offset: usize) -> Result<Option<LedgerEntry>, IntegrityError> {
     validate_tile_width(width)?;
     if offset >= width {
       return Ok(None);
-    }
-    if width == TILE_WIDTH {
-      let full_rel = self.data_tile_rel_path(index, TILE_WIDTH)?;
-      return Ok(self.read_tile_file_with(&full_rel, TILE_WIDTH, TILE_WIDTH, &DATA_CODEC)?.and_then(|mut v| (offset < v.len()).then(|| v.swap_remove(offset))));
     }
     self.visit_tile_or_active(width, |idx| &idx.data_tiles, &index, || self.data_tile_rel_path(index, TILE_WIDTH), &DATA_CODEC, |s| Ok(s[offset].clone()))
   }

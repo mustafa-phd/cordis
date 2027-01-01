@@ -3568,9 +3568,11 @@ fn posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly() {
   // Round 1: SIGKILL mid-WAL-append on active partial tile 0, strictly capped below 255 entries so Round 2
   // always crosses the 256-entry full-tile promotion boundary.
   let reported_r1 = spawn_and_sigkill(tmp.path(), 0, 16, 240, true);
-  let r1_crash_temps = collect_tile_store_temps(tmp.path(), "round1-post-kill");
+  let _ = collect_tile_store_temps(tmp.path(), "round1-post-kill");
   let recovered_r1 = {
     let reopened = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
+    let r1_recovered_temps = collect_tile_store_temps(tmp.path(), "round1-post-recovery");
+    assert!(r1_recovered_temps.is_empty(), "round1 recovery must sweep all orphaned temp files: {r1_recovered_temps:?}");
     verify_recovered(&mut refs, &reopened, reported_r1, "round1-wal-append")
   };
   assert!(recovered_r1 < 255, "round1 must remain below the 255-entry boundary so round2 always promotes tile 0 (got {recovered_r1})");
@@ -3591,13 +3593,15 @@ fn posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly() {
   };
   assert!(start_r2 < 255, "round2 must start below entry 255 (got {start_r2})");
   let r1_post_temps = collect_tile_store_temps(tmp.path(), "round1-post-advance");
-  assert!(r1_post_temps.is_subset(&r1_crash_temps), "round1 recovery/advance leaked new temp files: {:?}", r1_post_temps.difference(&r1_crash_temps).collect::<Vec<_>>());
+  assert!(r1_post_temps.is_empty(), "round1 recovery/advance leaked temp files: {r1_post_temps:?}");
 
   // Round 2: SIGKILL right as the worker enters the 256th append (full-tile promotion & level-1 tile write).
   let reported_r2 = spawn_and_sigkill(tmp.path(), start_r2, 255, 255 + 4_096, false);
-  let r2_crash_temps = collect_tile_store_temps(tmp.path(), "round2-post-kill");
+  let _ = collect_tile_store_temps(tmp.path(), "round2-post-kill");
   let recovered_r2 = {
     let reopened = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
+    let r2_recovered_temps = collect_tile_store_temps(tmp.path(), "round2-post-recovery");
+    assert!(r2_recovered_temps.is_empty(), "round2 recovery must sweep all orphaned temp files: {r2_recovered_temps:?}");
     verify_recovered(&mut refs, &reopened, reported_r2, "round2-tile-promotion")
   };
 
@@ -3619,7 +3623,7 @@ fn posix_tile_store_sigkill_mid_wal_append_and_promotion_recovers_cleanly() {
   }
 
   let final_temps = collect_tile_store_temps(tmp.path(), "final-post-recovery");
-  assert!(final_temps.is_subset(&r2_crash_temps), "post-recovery appends/promotions leaked new temp files: {:?}", final_temps.difference(&r2_crash_temps).collect::<Vec<_>>());
+  assert!(final_temps.is_empty(), "post-recovery appends/promotions leaked temp files: {final_temps:?}");
 
   let final_store = PosixTileStore::with_prefix(tmp.path(), PREFIX).unwrap();
   assert!(final_store.tile_path(0, 0, TILE_WIDTH).unwrap().exists());
