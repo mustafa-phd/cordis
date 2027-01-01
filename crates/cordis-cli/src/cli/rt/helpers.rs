@@ -178,7 +178,7 @@ pub(super) fn parse_for_spec<S: AsRef<str>>(cmd_idx: usize, args: &[S]) -> Resul
   }
   Ok(p)
 }
-pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
+pub(crate) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), CliError> {
   let t = raw.trim();
   let (host, port_str) = if let Some(rest) = t.strip_prefix('[') {
     rest.split_once("]:").ok_or_else(|| syn(cmd, format!("invalid `--listen` address `{raw}`: expected `[host]:port`")))?
@@ -202,7 +202,7 @@ fn looks_like_env_var_name(s: &str) -> bool {
     && bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
     && bytes.iter().any(u8::is_ascii_uppercase)
 }
-pub(super) fn normalize_host_str(cmd: &str, raw: &str) -> Result<String, CliError> {
+pub(crate) fn normalize_host_str(cmd: &str, raw: &str) -> Result<String, CliError> {
   let trimmed = raw.trim();
   let unbracketed = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed).trim();
   ensure(!unbracketed.is_empty(), || syn(cmd, "`--host` cannot be empty"))?;

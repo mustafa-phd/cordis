@@ -191,10 +191,34 @@ impl NativeRuntime {
     )
     .map(|otlp_cfg| cordis_package_wasm::OtlpExporterHandle::start(otlp_cfg).map_err(|e| StartupError::boot(format!("failed to start OTLP exporter: {e}"))))
     .transpose()?;
-    let include = Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone()))
-      .await
-      .map_err(StartupError::boot)?;
-    include.settle().await.map_err(StartupError::boot)?;
+    let include = match Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone())).await {
+      Ok(include) => include,
+      Err(err) => {
+        let _ = ctx.fiber().dispose().await;
+        bridges.dispose();
+        #[cfg(feature = "http")]
+        if let Some(iso_ctx) = bridges.http_bridge_ctx {
+          let _ = iso_ctx.fiber().dispose().await;
+        }
+        if let Some(exporter) = otlp_exporter {
+          exporter.shutdown().await;
+        }
+        return Err(StartupError::boot(err));
+      }
+    };
+    if let Err(err) = include.settle().await {
+      let _ = include.dispose().await;
+      let _ = ctx.fiber().dispose().await;
+      bridges.dispose();
+      #[cfg(feature = "http")]
+      if let Some(iso_ctx) = bridges.http_bridge_ctx {
+        let _ = iso_ctx.fiber().dispose().await;
+      }
+      if let Some(exporter) = otlp_exporter {
+        exporter.shutdown().await;
+      }
+      return Err(StartupError::boot(err));
+    }
     include.clear_verified_boot_cache();
     let env_watch_task = env_watch_rx.map(|rx| {
       spawn_env_watcher_task(

@@ -456,7 +456,7 @@ pub(super) const MISSING_PROVENANCE_KEY_ERR: &str = "`--provenance` requires a s
 const MAX_WIT_WALK_DEPTH: usize = 16;
 const MAX_WIT_WALK_ENTRIES: usize = 1024;
 fn validate_wit_tree_recursive(confine_root: &Path, start_dir: &Path, display_prefix: &str, scope: &str, pol: &impl Fn(String) -> BuildError) -> BuildResult<()> {
-  let mut queue = std::collections::VecDeque::new();
+  let mut queue = VecDeque::new();
   let mut visited_dirs = HashSet::new();
   visited_dirs.insert(start_dir.to_path_buf());
   queue.push_back((start_dir.to_path_buf(), String::new(), 0usize));

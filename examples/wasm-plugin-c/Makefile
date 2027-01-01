@@ -1,7 +1,7 @@
 WASI_SDK_PATH ?= /opt/wasi-sdk
 CC            := $(WASI_SDK_PATH)/bin/clang
 WIT_BINDGEN   ?= wit-bindgen
-WIT_DIR       := ../wit
+WIT_DIR       := ./wit
 OUT_DIR       := build
 GEN_DIR       := gen
 TARGET_WASM   := $(OUT_DIR)/cordis_example_wasm_plugin_c.wasm

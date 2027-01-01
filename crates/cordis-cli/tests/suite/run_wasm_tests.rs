@@ -1,6 +1,6 @@
-use crate::common::common_wat::{
-  WAT_CLI_RUN_EXPORT, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF, build_wasi_cli_command_wasm, build_wasi_cli_echo_wasm, build_wasi_cli_exit_code_wasm, build_wasi_cli_stdio_wasm,
-};
+use crate::common::common_wat::{WAT_CLI_RUN_EXPORT, WAT_CLI_STDOUT, WAT_IO_ERROR, WAT_STREAMS_OUT_BWF, build_wasi_cli_echo_wasm, build_wasi_cli_stdio_wasm};
+#[cfg(feature = "builder")]
+use crate::common::common_wat::{build_wasi_cli_command_wasm, build_wasi_cli_exit_code_wasm};
 use crate::common::{TempDir, assert_err_contains, bmap, build_static_plugin_wasm, keygen, ps, sv, wr};
 use cordis_cli::{CliAction, CliError, RunWasmOptions, WorkerConfig, extract_global_options, parse_args, run_wasm_command_with_io, show_command_help};
 use cordis_package_wasm::{WasmWasiPreopenDir, WasmWasiPreopenMode};

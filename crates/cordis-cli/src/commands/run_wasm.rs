@@ -109,9 +109,9 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
       } else {
         None
       };
-      let trusted = verified.is_some() || (trust_store.is_none() && opts.allow_unsigned_wasm);
-      let prof = trusted.then_some(m.profile).flatten();
-      (Some(m), trusted, verified, prof)
+      let profile_trusted = verified.is_some() || (trust_store.is_none() && opts.allow_unsigned_wasm);
+      let prof = profile_trusted.then_some(m.profile).flatten();
+      (Some(m), verified.is_some(), verified, prof)
     }
     None => {
       let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or(WasmResourceProfile::Polyglot)).max_wasm_module_bytes;
@@ -180,30 +180,10 @@ fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
 fn resolve_standalone_listen_addr(opts: &RunWasmOptions) -> Result<(String, u16), String> {
   let (mut host, mut port) = ("127.0.0.1".to_owned(), 8080u16);
   if let Some(ref raw) = opts.listen {
-    let t = raw.trim();
-    let (h, p) = if let Some(rest) = t.strip_prefix('[') {
-      rest.split_once("]:").ok_or_else(|| format!("invalid `--listen` address `{raw}`: expected `[host]:port`"))?
-    } else {
-      let (h, p) = t.rsplit_once(':').ok_or_else(|| format!("invalid `--listen` address `{raw}`: expected `host:port`"))?;
-      if h.contains(':') {
-        return Err(format!("invalid `--listen` address `{raw}`: wrap IPv6 addresses in brackets like `[::1]:8080`"));
-      }
-      (h, p)
-    };
-    let h = h.trim();
-    if h.is_empty() {
-      return Err(format!("invalid `--listen` address `{raw}`: host cannot be empty"));
-    }
-    host = h.to_owned();
-    port = p.trim().parse::<u16>().map_err(|_| format!("invalid `--listen` port `{p}` in `{raw}`"))?;
+    (host, port) = crate::cli::parse_listen_addr("run", raw).map_err(|e| e.to_string())?;
   }
   if let Some(ref h) = opts.host {
-    let trimmed = h.trim();
-    let unbracketed = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(trimmed).trim();
-    if unbracketed.is_empty() {
-      return Err("`--host` cannot be empty".to_owned());
-    }
-    host = unbracketed.to_owned();
+    host = crate::cli::normalize_host_str("run", h).map_err(|e| e.to_string())?;
   }
   if let Some(p) = opts.port {
     port = p;
@@ -237,6 +217,7 @@ async fn materialize_run_target(opts: &RunWasmOptions) -> Result<(RunWasmOptions
     let pull_opts = crate::cli::OciPullOptions {
       reference: raw_ref.to_owned(),
       out_path: Some(out_path.to_string_lossy().into_owned()),
+      plugin_name: None,
       trust_keys: opts.trust_keys.clone(),
       allow_unsigned_wasm: opts.allow_unsigned_wasm,
       require_provenance: opts.require_provenance,
@@ -355,13 +336,14 @@ async fn run_wasm_command_resolved(
     .with_kv_store(kv_store.clone())
     .with_blob_store(blob_store)
     .with_variables_store(variables_store)
+    .with_messaging_broker(cordis_package_wasm::MessagingBroker::in_memory().0)
     .with_sql_store(crate::runtime::default_sql_store())
     .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
   let mut caps = if manifest_trusted_for_ceiling && let Some(ref m) = manifest { WasmCapabilitySet::from_manifest(m).map_err(|e| e.to_string())? } else { WasmCapabilitySet::deny_all() };
   if !effective_allowed_env.is_empty() {
     caps = caps.with_allowed_env(effective_allowed_env.clone());
   }
-  if !opts.variables.is_empty() {
+  if !opts.variables.is_empty() || !effective_allowed_env.is_empty() {
     caps = caps.with_allowed_variables(opts.variables.iter().map(|(k, _)| k.clone()).chain(effective_allowed_env.iter().cloned()));
   }
   if opts.kv_store.is_some() {
@@ -403,116 +385,121 @@ async fn run_wasm_command_resolved(
     loader = loader.with_provenance_policy(policy);
   }
 
-  let mut compile_opts = CompileOptions::new();
-  if let Some(ref m) = manifest {
-    compile_opts = compile_opts.with_manifest(m.clone());
-  }
-  let source = match verified_bundle {
-    Some(bundle) => {
-      compile_opts.envelope = Some(bundle.envelope);
-      if loader.provenance_policy().is_some() {
-        compile_opts.provenance = read_confined_provenance_async(wasm_path.clone(), None).await?;
-      }
-      let source_name = manifest
-        .as_ref()
-        .map(|m| m.name.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| crate::signing::resolve_wasm_plugin_name_with_manifest(&wasm_path, None, manifest.as_ref(), None))
-        .unwrap_or_else(|| opts.wasm_path.clone());
-      WasmSource::bytes(source_name, bundle.wasm_bytes)
+  let res = async {
+    let mut compile_opts = CompileOptions::new();
+    if let Some(ref m) = manifest {
+      compile_opts = compile_opts.with_manifest(m.clone());
     }
-    None => WasmSource::file(&wasm_path),
-  };
-  let compiled = loader.compile(source, compile_opts).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("failed to compile WASM component `{}`", opts.wasm_path))?;
-  #[cfg(not(feature = "server"))]
-  let _ = (http_hooks.on_ready, http_hooks.shutdown);
-  let res = match compiled.world() {
-    WasmComponentWorld::WasiCliCommand => {
-      let stdin = match stdin_source {
-        StdinSource::HostPiped => {
-          let max_stdin = effective_limits.max_payload_bytes;
-          crate::blocking(move || read_piped_stdin(max_stdin), |e| format!("stdin read task failed: {e}")).await?
+    let source = match verified_bundle {
+      Some(bundle) => {
+        compile_opts.envelope = Some(bundle.envelope);
+        if loader.provenance_policy().is_some() {
+          compile_opts.provenance = read_confined_provenance_async(wasm_path.clone(), None).await?;
         }
-        StdinSource::Explicit(b) => b,
-      };
-      let mut argv = Vec::with_capacity(1 + opts.guest_args.len());
-      argv.push(opts.wasm_path.clone());
-      argv.extend(opts.guest_args.iter().cloned());
-
-      let mut input = WasiCommandInput::new().with_args(argv);
-      if let Some(bytes) = stdin {
-        input = input.with_stdin(bytes);
+        let source_name = manifest
+          .as_ref()
+          .map(|m| m.name.trim())
+          .filter(|s| !s.is_empty())
+          .map(str::to_owned)
+          .or_else(|| crate::signing::resolve_wasm_plugin_name_with_manifest(&wasm_path, None, manifest.as_ref(), None))
+          .unwrap_or_else(|| opts.wasm_path.clone());
+        WasmSource::bytes(source_name, bundle.wasm_bytes)
       }
-      if !merged_env.is_empty() {
-        input = input.with_env(merged_env);
-      }
-
-      let ctx = Context::new();
-      let (fiber, handle) = mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI", otlp_exporter.as_ref()).await?;
-      let result = handle.run_wasi_command_with(input).await.map_err(|e| e.to_string());
-      let _ = fiber.dispose().await;
-      let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
-      let output = result?;
-      flush_res?;
-      Ok(output)
-    }
-    #[cfg(any(feature = "server", feature = "http"))]
-    WasmComponentWorld::WasiHttpProxy => {
-      #[cfg(not(feature = "server"))]
-      {
-        let _ = (kv_store, kv_store_path, effective_limits);
-        Err(format!("component `{}` exports `wasi:http/proxy`, which requires the `server` feature", opts.wasm_path))
-      }
-      #[cfg(feature = "server")]
-      {
-        let (bind_host, bind_port) = resolve_standalone_listen_addr(opts)?;
-        let ctx = Context::new();
-        let server_cfg = cordis_server::ServerConfig { host: bind_host.clone(), port: bind_port, workers: Some(1), ..cordis_server::ServerConfig::default() };
-        let server = cordis_server::Server::start(&ctx, server_cfg).await.map_err(|e| format!("failed to start standalone HTTP server: {e}"))?;
-        let bound_port = server.port();
-        let bound_ip = bind_host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        let bound_addr = std::net::SocketAddr::new(bound_ip, bound_port);
-        let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server);
-        let (fiber, handle) = match mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI HTTP", otlp_exporter.as_ref()).await {
-          Ok(pair) => pair,
-          Err(e) => {
-            let _ = ctx.fiber().dispose().await;
-            return Err(e);
+      None => WasmSource::file(&wasm_path),
+    };
+    let compiled = loader.compile(source, compile_opts).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("failed to compile WASM component `{}`", opts.wasm_path))?;
+    #[cfg(not(feature = "server"))]
+    let _ = (http_hooks.on_ready, http_hooks.shutdown);
+    match compiled.world() {
+      WasmComponentWorld::WasiCliCommand => {
+        let stdin = match stdin_source {
+          StdinSource::HostPiped => {
+            let max_stdin = effective_limits.max_payload_bytes;
+            crate::blocking(move || read_piped_stdin(max_stdin), |e| format!("stdin read task failed: {e}")).await?
           }
+          StdinSource::Explicit(b) => b,
         };
-        let max_body = effective_limits.max_payload_bytes;
-        if let Err(e) = bridge.mount_wasi_http_route(&ctx, "ALL", "/", handle.clone(), max_body).and_then(|_| bridge.mount_wasi_http_route(&ctx, "ALL", "/*", handle, max_body)) {
+        let mut argv = Vec::with_capacity(1 + opts.guest_args.len());
+        argv.push(opts.wasm_path.clone());
+        argv.extend(opts.guest_args.iter().cloned());
+
+        let mut input = WasiCommandInput::new().with_args(argv);
+        if let Some(bytes) = stdin {
+          input = input.with_stdin(bytes);
+        }
+        if !merged_env.is_empty() {
+          input = input.with_env(merged_env);
+        }
+
+        let ctx = Context::new();
+        let (fiber, handle) = mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI", otlp_exporter.as_ref()).await?;
+        let result = handle.run_wasi_command_with(input).await.map_err(|e| e.to_string());
+        let _ = fiber.dispose().await;
+        let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
+        let output = result?;
+        flush_res?;
+        Ok(output)
+      }
+      #[cfg(any(feature = "server", feature = "http"))]
+      WasmComponentWorld::WasiHttpProxy => {
+        #[cfg(not(feature = "server"))]
+        {
+          let _ = (kv_store, kv_store_path, effective_limits);
+          Err(format!("component `{}` exports `wasi:http/proxy`, which requires the `server` feature", opts.wasm_path))
+        }
+        #[cfg(feature = "server")]
+        {
+          let (bind_host, bind_port) = resolve_standalone_listen_addr(opts)?;
+          let ctx = Context::new();
+          let server_cfg = cordis_server::ServerConfig { host: bind_host.clone(), port: bind_port, workers: Some(1), ..cordis_server::ServerConfig::default() };
+          let server = cordis_server::Server::start(&ctx, server_cfg).await.map_err(|e| format!("failed to start standalone HTTP server: {e}"))?;
+          let bound_port = server.port();
+          let bound_ip = bind_host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+          let bound_addr = SocketAddr::new(bound_ip, bound_port);
+          let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server);
+          let (fiber, handle) = match mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI HTTP", otlp_exporter.as_ref()).await {
+            Ok(pair) => pair,
+            Err(e) => {
+              let _ = ctx.fiber().dispose().await;
+              return Err(e);
+            }
+          };
+          let max_body = effective_limits.max_payload_bytes;
+          if let Err(e) = bridge.mount_wasi_http_route(&ctx, "ALL", "/", handle.clone(), max_body).and_then(|_| bridge.mount_wasi_http_route(&ctx, "ALL", "/*", handle, max_body)) {
+            let _ = fiber.dispose().await;
+            let _ = ctx.fiber().dispose().await;
+            return Err(format!("failed to mount standalone WASI HTTP routes: {e}"));
+          }
+          eprintln!("Listening on http://{bound_addr} (Ctrl+C to stop)");
+          if let Some(on_ready) = http_hooks.on_ready {
+            on_ready(bound_addr);
+          }
+          let shutdown_res = if let Some(shutdown) = http_hooks.shutdown {
+            shutdown.await;
+            Ok(())
+          } else {
+            match crate::ipc::ShutdownSignals::new() {
+              Ok(mut signals) => {
+                let _ = signals.recv().await;
+                Ok(())
+              }
+              Err(e) => Err(format!("failed to register shutdown signals: {e}")),
+            }
+          };
           let _ = fiber.dispose().await;
           let _ = ctx.fiber().dispose().await;
-          return Err(format!("failed to mount standalone WASI HTTP routes: {e}"));
+          let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
+          shutdown_res?;
+          flush_res?;
+          Ok(WasiCommandOutput { exit_code: 0, stdout: Vec::new(), stderr: Vec::new() })
         }
-        eprintln!("Listening on http://{bound_addr} (Ctrl+C to stop)");
-        if let Some(on_ready) = http_hooks.on_ready {
-          on_ready(bound_addr);
-        }
-        let shutdown_res = if let Some(shutdown) = http_hooks.shutdown {
-          shutdown.await;
-          Ok(())
-        } else {
-          match crate::ipc::ShutdownSignals::new() {
-            Ok(mut signals) => {
-              let _ = signals.recv().await;
-              Ok(())
-            }
-            Err(e) => Err(format!("failed to register shutdown signals: {e}")),
-          }
-        };
-        let _ = fiber.dispose().await;
-        let _ = ctx.fiber().dispose().await;
-        let flush_res = flush_kv_snapshot(&kv_store, kv_store_path).await;
-        shutdown_res?;
-        flush_res?;
-        Ok(WasiCommandOutput { exit_code: 0, stdout: Vec::new(), stderr: Vec::new() })
+      }
+      other => {
+        Err(format!("component `{}` exports {other:?}, which cannot run standalone (expected `wasi:cli/run` or `wasi:http/proxy`; use a `cordis.yml` manifest for host plugins)", opts.wasm_path))
       }
     }
-    other => Err(format!("component `{}` exports {other:?}, which cannot run standalone (expected `wasi:cli/run` or `wasi:http/proxy`; use a `cordis.yml` manifest for host plugins)", opts.wasm_path)),
-  };
+  }
+  .await;
   if let Some(exporter) = otlp_exporter {
     exporter.shutdown().await;
   }

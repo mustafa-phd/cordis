@@ -1,4 +1,4 @@
-#[cfg(all(feature = "hmr", feature = "template"))]
+#[cfg(all(feature = "hmr", feature = "template", feature = "builder"))]
 use crate::common::wait_watcher_ready;
 #[cfg(feature = "hmr")]
 use crate::common::{
@@ -3669,7 +3669,7 @@ crate::common::mt_test!(merge_component_inject_preserves_optional_deps_and_metad
   hmr_ctx.fiber().dispose().await.unwrap();
 });
 
-#[cfg(all(feature = "hmr", feature = "server", feature = "template"))]
+#[cfg(all(feature = "hmr", feature = "server", feature = "template", feature = "builder"))]
 crate::common::mt_test!(dev_server_injects_hmr_client_script_and_streams_template_reload_events, async {
   use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 

@@ -1,6 +1,6 @@
 # Cordis Python WebAssembly Plugin Example
 
-A minimal **Python** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`../wit/cordis-plugin.wit`).
+A minimal **Python** WebAssembly Component Model plugin implementing the `cordis:plugin@1.0.0` WIT world (`./wit/plugin.wit`).
 
 It decodes binary `postcard` configuration during `guest.apply`, registers the `example` service via `host.provide`, handles `guest.on-call` RPC requests (zero JSON), invokes host services via `host.call`, and emits a `lifecycle:disposed` event via `host.emit` on shutdown.
 
@@ -15,8 +15,8 @@ Contracts: [WIT index](../wit/README.md) · [binary wire format](../../crates/co
 
 ```bash
 mkdir -p build
-componentize-py -d ../wit -w plugin bindings .
-componentize-py -d ../wit -w plugin componentize app \
+componentize-py -d ./wit -w plugin bindings .
+componentize-py -d ./wit -w plugin componentize app \
   -o build/cordis_example_wasm_plugin_python.wasm
 ```
 

@@ -87,7 +87,17 @@ fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
   CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
 }
 fn cmd_index(name: &str) -> Option<usize> {
-  CMD_SPECS.iter().position(|s| s.name == name || s.aliases.contains(&name))
+  static CMD_INDEX: LazyLock<FxHashMap<&'static str, usize>> = LazyLock::new(|| {
+    let mut map = FxHashMap::with_capacity_and_hasher(CMD_SPECS.len() * 2, Default::default());
+    for (idx, spec) in CMD_SPECS.iter().enumerate() {
+      map.insert(spec.name, idx);
+      for &alias in spec.aliases {
+        map.insert(alias, idx);
+      }
+    }
+    map
+  });
+  CMD_INDEX.get(name).copied()
 }
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
   cmd_index(name).map(|i| &CMD_SPECS[i])
@@ -404,10 +414,10 @@ const OCI_ANNOTATION: OptSpec = OptSpec::ml("annotation", Some('a'), "key=val", 
 const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI digest cache directory");
 const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
 const OCI_PULL_O: &[OptSpec] =
-  &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H];
+  &[OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H];
 const OCI_O: &[OptSpec] = &[
-  OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON,
-  OCI_CACHE_DIR, JS, H,
+  OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE,
+  PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H,
 ];
 pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
   match (cmd, sub) {

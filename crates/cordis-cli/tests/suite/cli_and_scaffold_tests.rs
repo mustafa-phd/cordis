@@ -1273,6 +1273,9 @@ fn runtime_without_json_rejects_json_output_and_flags() {
     trace_flags: 0,
     tracestate: None,
     span_name: None,
+    span_names: Default::default(),
+    thread_id: None,
+    thread_name: None,
     file: None,
     line: None,
   };
@@ -2824,6 +2827,7 @@ fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
   }
 
   // Verify `cordis check` reports no non-missing diagnostics on both Rust and Go scaffolded `wasi-messaging-handler` projects.
+  #[cfg(feature = "builder")]
   for scaffold_proj in [&proj, &go_proj] {
     let check_rep =
       run_check(&cordis_cli::CheckOptions { path: ps(scaffold_proj.join("cordis.yml")), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, None);
