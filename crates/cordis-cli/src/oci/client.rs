@@ -97,13 +97,63 @@ pub struct OciPullOutput {
   pub sidecars: Vec<PathBuf>,
 }
 
+#[derive(Clone)]
+struct CachedBearer {
+  token: String,
+  realm: String,
+  service: Option<String>,
+  scope: Option<String>,
+}
+
+impl CachedBearer {
+  fn satisfies(&self, realm: &str, service: Option<&str>, required_scope: Option<&str>) -> bool {
+    self.realm == realm && self.service.as_deref() == service && scope_satisfies(self.scope.as_deref(), required_scope)
+  }
+}
+
+fn scope_satisfies(granted: Option<&str>, required: Option<&str>) -> bool {
+  let Some(req) = required.map(str::trim).filter(|s| !s.is_empty()) else {
+    return true;
+  };
+  let Some(grant) = granted.map(str::trim).filter(|s| !s.is_empty()) else {
+    return false;
+  };
+  if grant == req {
+    return true;
+  }
+  req.split_ascii_whitespace().all(|r| grant.split_ascii_whitespace().any(|g| scope_entry_satisfies(g, r)))
+}
+
+fn scope_entry_satisfies(granted: &str, required: &str) -> bool {
+  if granted == required {
+    return true;
+  }
+  let (Some((g_kind, g_name, g_actions)), Some((r_kind, r_name, r_actions))) = (parse_scope_entry(granted), parse_scope_entry(required)) else {
+    return false;
+  };
+  if g_kind != r_kind || g_name != r_name {
+    return false;
+  }
+  let mut req_actions = r_actions.split(',').map(str::trim).filter(|a| !a.is_empty()).peekable();
+  req_actions.peek().is_some() && req_actions.all(|ra| g_actions.split(',').map(str::trim).any(|ga| ga == "*" || ga == ra))
+}
+
+fn parse_scope_entry(entry: &str) -> Option<(&str, &str, &str)> {
+  let (kind, rest) = entry.split_once(':')?;
+  let (name, actions) = rest.rsplit_once(':')?;
+  if kind.is_empty() || name.is_empty() || actions.is_empty() {
+    return None;
+  }
+  Some((kind, name, actions))
+}
+
 struct OciClient {
   ctx: Context,
   http: Http,
   base_url: Url,
   creds: Option<RegistryCredentials>,
   static_token: Option<String>,
-  cached_bearer: RwLock<Option<String>>,
+  cached_bearer: RwLock<Option<CachedBearer>>,
   refresh_lock: Mutex<()>,
   basic_authorized: AtomicBool,
 }
@@ -178,8 +228,8 @@ impl OciClient {
   }
 
   async fn current_auth_header(&self) -> (Option<String>, Option<String>) {
-    if let Some(tok) = self.cached_bearer.read().await.clone() {
-      return (Some(format!("Bearer {tok}")), Some(tok));
+    if let Some(cached) = self.cached_bearer.read().await.as_ref() {
+      return (Some(format!("Bearer {}", cached.token)), Some(cached.token.clone()));
     }
     if let Some(ref tok) = self.static_token {
       return (Some(format!("Bearer {tok}")), None);
@@ -220,9 +270,10 @@ impl OciClient {
       AuthChallenge::Bearer { realm, service, scope } => {
         let _guard = self.refresh_lock.lock().await;
         if let Some(current) = self.cached_bearer.read().await.as_ref()
-          && used_bearer.as_deref() != Some(current.as_str())
+          && used_bearer.as_deref() != Some(current.token.as_str())
+          && current.satisfies(&realm, service.as_deref(), scope.as_deref())
         {
-          Some(format!("Bearer {current}"))
+          Some(format!("Bearer {}", current.token))
         } else {
           let mut token_url = Url::parse(&realm).map_err(|e| format!("invalid Bearer realm `{realm}`: {e}"))?;
           self.validate_realm_url(&token_url)?;
@@ -243,7 +294,16 @@ impl OciClient {
           let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
           let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
           let token = tok_json.token.or(tok_json.access_token).ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?;
-          *self.cached_bearer.write().await = Some(token.clone());
+          let new_cached = CachedBearer { token: token.clone(), realm, service, scope };
+          let mut cache = self.cached_bearer.write().await;
+          let keep_existing = cache.as_ref().is_some_and(|existing| {
+            used_bearer.as_deref() != Some(existing.token.as_str())
+              && existing.satisfies(&new_cached.realm, new_cached.service.as_deref(), new_cached.scope.as_deref())
+              && !new_cached.satisfies(&existing.realm, existing.service.as_deref(), existing.scope.as_deref())
+          });
+          if !keep_existing {
+            *cache = Some(new_cached);
+          }
           Some(format!("Bearer {token}"))
         }
       }
@@ -278,7 +338,8 @@ impl OciClient {
       return Err(format!("OCI upload initiation failed with HTTP {}", start_resp.status));
     }
     let loc = start_resp.headers.get("location").ok_or_else(|| "OCI upload response missing `Location` header".to_owned())?;
-    let upload_url = self.base_url.join(loc).map_err(|e| format!("invalid OCI upload Location `{loc}`: {e}"))?;
+    let start_parsed = Url::parse(&start_url).map_err(|e| format!("invalid OCI upload start URL `{start_url}`: {e}"))?;
+    let upload_url = start_parsed.join(loc).map_err(|e| format!("invalid OCI upload Location `{loc}`: {e}"))?;
     self.validate_upload_url(&upload_url)?;
     let mut put_url = upload_url.clone();
     put_url.query_pairs_mut().append_pair("digest", digest);
