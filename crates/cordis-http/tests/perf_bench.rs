@@ -374,26 +374,17 @@ fn perf_bench_bytes_bridge() {
     });
     bench(&format!("req_body_from_str_handoff_{label}"), iters, || {
       let body = RequestBody::from(black_box(src_str.as_str()));
-      let nb = match body {
-        RequestBody::Bytes { data, .. } => data,
-        _ => unreachable!(),
-      };
+      let RequestBody::Bytes { data: nb, .. } = body else { unreachable!() };
       black_box(nb);
     });
     bench(&format!("req_body_text_replay_handoff_{label}"), iters, || {
       let body = black_box(&replay_text).clone();
-      let nb = match body {
-        RequestBody::Bytes { data, .. } => data,
-        _ => unreachable!(),
-      };
+      let RequestBody::Bytes { data: nb, .. } = body else { unreachable!() };
       black_box(nb);
     });
     bench(&format!("req_body_vec_replay_handoff_{label}"), iters, || {
       let body = black_box(&replay_vec).clone();
-      let nb = match body {
-        RequestBody::Bytes { data, .. } => data,
-        _ => unreachable!(),
-      };
+      let RequestBody::Bytes { data: nb, .. } = body else { unreachable!() };
       black_box(nb);
     });
   }

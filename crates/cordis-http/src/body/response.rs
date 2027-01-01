@@ -348,7 +348,7 @@ impl ResponseBody {
     let Some(second) = s.next().await.transpose()? else { return Ok(first) };
     let cap =
       self.declared_len.and_then(|d| usize::try_from(d).ok()).map_or(0, |d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).max(first.len().saturating_add(second.len()));
-    let mut b = bytes::BytesMut::with_capacity(cap);
+    let mut b = BytesMut::with_capacity(cap);
     b.extend_from_slice(&first);
     b.extend_from_slice(&second);
     while let Some(c) = s.next().await {

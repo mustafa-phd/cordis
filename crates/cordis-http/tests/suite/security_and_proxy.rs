@@ -106,8 +106,8 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   let https_auth2 = ResolvedProxy::from_url("https://alice:secret@proxy.example:8443").unwrap();
   let https_bob = ResolvedProxy::from_url("https://bob:secret@proxy.example:8443").unwrap();
   let http_def = ResolvedProxy::from_url("http://proxy.example").unwrap();
-  assert!((https_def.is_https(), https_def.host(), https_def.port()) == (true, "proxy.example", 443));
-  assert!((https_auth.is_https(), https_auth.host(), https_auth.port(), https_auth.authorization().is_some()) == (true, "proxy.example", 8443, true));
+  assert_eq!((https_def.is_https(), https_def.host(), https_def.port()), (true, "proxy.example", 443));
+  assert_eq!((https_auth.is_https(), https_auth.host(), https_auth.port(), https_auth.authorization().is_some()), (true, "proxy.example", 8443, true));
   assert!(!https_auth.sanitized_url().contains("secret") && !format!("{https_auth:?}").contains("secret"));
   assert!((http_def.is_https(), http_def.port()) == (false, 80) && http_def.auth_digest().is_none());
   let d1 = https_auth.auth_digest().unwrap();
@@ -907,7 +907,7 @@ async fn run_singleflight_burst(
 
 #[tokio::test(flavor = "current_thread")]
 async fn ssrf_dns_cache_singleflight_leader_cancel_and_rebinding() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   // Cold & expired singleflight coalescing
   for (ttl, calls_expected, ip, host, n) in
     [(Duration::from_secs(60), 1, Ipv4Addr::new(93, 184, 216, 34), "singleflight.cordis.test", 16), (Duration::ZERO, 2, Ipv4Addr::new(93, 184, 216, 35), "expired.cordis.test", 12)]
@@ -998,7 +998,7 @@ async fn ssrf_dns_cache_singleflight_leader_cancel_and_rebinding() {
 
 #[tokio::test]
 async fn ssrf_dns_cache_concurrency_timeout_and_seeded_hashing() {
-  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let _tls_guard = tls_cache_read_guard().await;
   // Concurrent distinct hosts not serialized
   let bar = Arc::new(std::sync::Barrier::new(2));
   let b = Arc::clone(&bar);
