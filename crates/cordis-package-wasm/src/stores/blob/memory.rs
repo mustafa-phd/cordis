@@ -142,16 +142,7 @@ impl BlobReadStream for MemoryBlobReadStream {
     (self.end_exclusive.saturating_sub(self.offset)) as u64
   }
   fn read_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    if self.offset >= self.end_exclusive {
-      return Ok(None);
-    }
-    if max_bytes == 0 {
-      return Ok(Some(Vec::new()));
-    }
-    let take = (self.end_exclusive - self.offset).min(max_bytes);
-    let out = self.data[self.offset..self.offset + take].to_vec();
-    self.offset += take;
-    Ok(Some(out))
+    Ok(self.read_chunk_bytes(max_bytes)?.map(|b| b.to_vec()))
   }
   fn read_chunk_bytes(&mut self, max_bytes: usize) -> Result<Option<Bytes>, String> {
     if self.offset >= self.end_exclusive {

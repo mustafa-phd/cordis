@@ -224,6 +224,15 @@ fn check_byte_limit(bytes: u64, in_flight: u64, old_len: u64, add: u64, max: u64
   if next > max { Err(exceeded_msg()) } else { Ok(()) }
 }
 
+fn check_container_and_total_bytes(quotas: &BlobQuotaConfig, container: &str, c: QuotaTotals, total: QuotaTotals, old_len: u64, add: u64) -> Result<(), String> {
+  check_byte_limit(c.bytes, c.in_flight_bytes, old_len, add, quotas.max_container_bytes, "blob container byte quota overflow", || {
+    format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
+  })?;
+  check_byte_limit(total.bytes, total.in_flight_bytes, old_len, add, quotas.max_total_bytes, "blob store total byte quota overflow", || {
+    format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes)
+  })
+}
+
 pub(super) fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, new_len: u64) -> Result<(), String> {
   check_object_size(quotas, object, new_len)?;
   let old_len = match existing_len {
@@ -238,12 +247,7 @@ pub(super) fn check_put_quotas(quotas: &BlobQuotaConfig, container: &str, object
       0
     }
   };
-  check_byte_limit(c.bytes, c.in_flight_bytes, old_len, new_len, quotas.max_container_bytes, "blob container byte quota overflow", || {
-    format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
-  })?;
-  check_byte_limit(total.bytes, total.in_flight_bytes, old_len, new_len, quotas.max_total_bytes, "blob store total byte quota overflow", || {
-    format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes)
-  })
+  check_container_and_total_bytes(quotas, container, c, total, old_len, new_len)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,13 +255,7 @@ pub(super) fn check_in_flight_quotas(
   quotas: &BlobQuotaConfig, container: &str, object: &str, c: QuotaTotals, total: QuotaTotals, existing_len: Option<u64>, next_len: u64, delta: u64,
 ) -> Result<(), String> {
   check_object_size(quotas, object, next_len)?;
-  let old_len = existing_len.unwrap_or(0);
-  check_byte_limit(c.bytes, c.in_flight_bytes, old_len, delta, quotas.max_container_bytes, "blob container byte quota overflow", || {
-    format!("blob container \"{container}\" byte quota ({} bytes) exceeded", quotas.max_container_bytes)
-  })?;
-  check_byte_limit(total.bytes, total.in_flight_bytes, old_len, delta, quotas.max_total_bytes, "blob store total byte quota overflow", || {
-    format!("blob store total byte quota ({} bytes) exceeded", quotas.max_total_bytes)
-  })
+  check_container_and_total_bytes(quotas, container, c, total, existing_len.unwrap_or(0), delta)
 }
 
 pub(super) fn check_move_dest_quotas(quotas: &BlobQuotaConfig, dest_container: &str, dest: QuotaTotals, dest_existing: Option<u64>, src_len: u64) -> Result<(), String> {
@@ -365,39 +363,12 @@ impl BlobStore {
     validate_object_pair(&dest.container, &dest.object)?;
     f(&*self.backend, src, dest)
   }
-  pub fn create_container(&self, name: &str) -> Result<(), String> {
-    self.validate_and_forward_container(name, BlobBackend::create_container)
-  }
-  pub fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
-    self.validate_and_forward_container(name, BlobBackend::get_container_info)
-  }
-  pub fn delete_container(&self, name: &str) -> Result<(), String> {
-    self.validate_and_forward_container(name, BlobBackend::delete_container)
-  }
-  pub fn container_exists(&self, name: &str) -> Result<bool, String> {
-    self.validate_and_forward_container(name, BlobBackend::container_exists)
-  }
-  pub fn list_objects(&self, container: &str) -> Result<Vec<String>, String> {
-    self.validate_and_forward_container(container, BlobBackend::list_objects)
-  }
-  pub fn has_object(&self, container: &str, object: &str) -> Result<bool, String> {
-    self.validate_and_forward_object(container, object, BlobBackend::has_object)
-  }
-  pub fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-    self.validate_and_forward_object(container, object, BlobBackend::object_info)
-  }
   pub fn open_read(&self, container: &str, object: &str, start: u64, end: u64) -> Result<Box<dyn BlobReadStream>, String> {
     validate_object_pair(container, object)?;
     if start > end {
       return Err(format!("invalid byte range: start ({start}) > end ({end})"));
     }
     self.backend.open_read(container, object, start, end)
-  }
-  pub fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
-    self.validate_and_forward_object(container, object, BlobBackend::begin_write)
-  }
-  pub fn delete_object(&self, container: &str, object: &str) -> Result<(), String> {
-    self.validate_and_forward_object(container, object, BlobBackend::delete_object)
   }
   pub fn delete_objects(&self, container: &str, objects: &[String]) -> Result<(), String> {
     validate_blob_name("container", container)?;
@@ -406,13 +377,20 @@ impl BlobStore {
     }
     self.backend.delete_objects(container, objects)
   }
-  pub fn clear(&self, container: &str) -> Result<(), String> {
-    self.validate_and_forward_container(container, BlobBackend::clear)
-  }
-  pub fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    self.validate_and_forward_transfer(src, dest, BlobBackend::copy_object)
-  }
-  pub fn move_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
-    self.validate_and_forward_transfer(src, dest, BlobBackend::move_object)
-  }
 }
+
+macro_rules! blob_store_forward {
+  (container $($c_fn:ident -> $c_ret:ty),+ $(,)?; object $($o_fn:ident -> $o_ret:ty),+ $(,)?; transfer $($t_fn:ident),+ $(,)?) => {
+    impl BlobStore {
+      $(pub fn $c_fn(&self, name: &str) -> Result<$c_ret, String> { self.validate_and_forward_container(name, BlobBackend::$c_fn) })+
+      $(pub fn $o_fn(&self, container: &str, object: &str) -> Result<$o_ret, String> { self.validate_and_forward_object(container, object, BlobBackend::$o_fn) })+
+      $(pub fn $t_fn(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> { self.validate_and_forward_transfer(src, dest, BlobBackend::$t_fn) })+
+    }
+  };
+}
+
+blob_store_forward!(
+  container create_container -> (), get_container_info -> BlobContainerMetadata, delete_container -> (), container_exists -> bool, list_objects -> Vec<String>, clear -> ();
+  object has_object -> bool, object_info -> BlobObjectMetadata, begin_write -> Box<dyn BlobWriteStream>, delete_object -> ();
+  transfer copy_object, move_object
+);

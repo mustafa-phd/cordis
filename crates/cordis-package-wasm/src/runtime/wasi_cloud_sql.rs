@@ -1,24 +1,36 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, sql_wit},
+  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, spawn_drop_cleanup},
 };
-use crate::stores::{SqlColumn, SqlError, SqlExecuteResult, SqlRowSet, SqlStore, SqlValue, validate_sql_database_name};
-use wasmtime::component::{Linker, Resource, ResourceType, WasmStr};
+use crate::stores::{DEFAULT_MAX_SQL_PARAMS, SqlError, SqlExecuteResult, SqlRowSet, SqlStore, SqlValue, validate_sql_database_name};
+use wasmtime::component::{ComponentType, Lift, Linker, Resource, ResourceType, WasmList, WasmStr};
 
 const HOST_HEAP_BUDGET_ERR: &str = "cordis:sql host heap budget exceeded";
 const NO_STORE_ERR: &str = "sql store is not attached";
 
-type WitSqlErr = sql_wit::store::Error;
-type WitSqlValue = sql_wit::store::SqlValue;
-type WitColumn = sql_wit::store::Column;
-type WitRowSet = sql_wit::store::RowSet;
-type WitExecuteResult = sql_wit::store::ExecuteResult;
+#[derive(ComponentType, Lift)]
+#[component(variant)]
+enum BorrowedWitSqlValue {
+  #[component(name = "null")]
+  Null,
+  #[component(name = "bool")]
+  Bool(bool),
+  #[component(name = "s64")]
+  S64(i64),
+  #[component(name = "f64")]
+  F64(f64),
+  #[component(name = "text")]
+  Text(WasmStr),
+  #[component(name = "blob")]
+  Blob(WasmList<u8>),
+}
 
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
 #[allow(unreachable_pub)]
 pub struct WasiSqlConnection {
   connection_id: String,
   store: SqlStore,
+  runtime: Option<tokio::runtime::Handle>,
   closed: bool,
   _reservation: HostHeapReservation,
 }
@@ -31,14 +43,13 @@ impl Drop for WasiSqlConnection {
     self.closed = true;
     let store = self.store.clone();
     let conn_id = std::mem::take(&mut self.connection_id);
-    let fut = async move {
-      let _ = store.close_connection(&conn_id).await;
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      handle.spawn(fut);
-    } else {
-      let _ = futures_util::FutureExt::now_or_never(fut);
-    }
+    let runtime = self.runtime.take();
+    spawn_drop_cleanup(
+      runtime,
+      (store, conn_id),
+      |(store, conn_id)| async move { store.close_connection(&conn_id).await },
+      |(store, conn_id)| async move { store.close_connection_without_timeout(&conn_id).await },
+    );
   }
 }
 
@@ -46,6 +57,7 @@ impl Drop for WasiSqlConnection {
 pub struct WasiSqlTransaction {
   tx_id: String,
   store: SqlStore,
+  runtime: Option<tokio::runtime::Handle>,
   finished: bool,
   _reservation: HostHeapReservation,
 }
@@ -58,110 +70,148 @@ impl Drop for WasiSqlTransaction {
     self.finished = true;
     let store = self.store.clone();
     let tx_id = std::mem::take(&mut self.tx_id);
-    let fut = async move {
-      let _ = store.rollback(&tx_id).await;
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      handle.spawn(fut);
-    } else {
-      let _ = futures_util::FutureExt::now_or_never(fut);
-    }
+    let runtime = self.runtime.take();
+    spawn_drop_cleanup(runtime, (store, tx_id), |(store, tx_id)| async move { store.rollback(&tx_id).await }, |(store, tx_id)| async move { store.rollback_without_timeout(&tx_id).await });
   }
 }
 
-fn map_sql_err(err: SqlError) -> WitSqlErr {
-  match err {
-    SqlError::AccessDenied(m) => WitSqlErr::AccessDenied(m),
-    SqlError::InvalidQuery(m) => WitSqlErr::InvalidQuery(m),
-    SqlError::Timeout => WitSqlErr::Timeout,
-    SqlError::Connection(m) => WitSqlErr::Connection(m),
-    SqlError::LimitExceeded(m) => WitSqlErr::LimitExceeded(m),
-    SqlError::Other(m) => WitSqlErr::Other(m),
+type PreparedSqlStatement = (String, Vec<SqlValue>, usize, HostHeapReservation);
+
+fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, sql: &WasmStr, raw_params: &WasmList<BorrowedWitSqlValue>) -> wasmtime::Result<Result<PreparedSqlStatement, SqlError>> {
+  let count = raw_params.len();
+  let max_params = store.data().sql_store.as_ref().map_or(DEFAULT_MAX_SQL_PARAMS, |s| s.quotas().max_params);
+  if count > max_params {
+    return Ok(Err(SqlError::LimitExceeded(format!("sql parameter count ({count}) exceeds maximum allowed ({max_params})"))));
   }
-}
-
-fn from_wit_value(v: WitSqlValue) -> SqlValue {
-  match v {
-    WitSqlValue::Null => SqlValue::Null,
-    WitSqlValue::Bool(b) => SqlValue::Bool(b),
-    WitSqlValue::S64(i) => SqlValue::S64(i),
-    WitSqlValue::F64(f) => SqlValue::F64(f),
-    WitSqlValue::Text(s) => SqlValue::Text(s),
-    WitSqlValue::Blob(b) => SqlValue::Blob(b),
-  }
-}
-
-fn to_wit_value(v: SqlValue) -> WitSqlValue {
-  match v {
-    SqlValue::Null => WitSqlValue::Null,
-    SqlValue::Bool(b) => WitSqlValue::Bool(b),
-    SqlValue::S64(i) => WitSqlValue::S64(i),
-    SqlValue::F64(f) => WitSqlValue::F64(f),
-    SqlValue::Text(s) => WitSqlValue::Text(s),
-    SqlValue::Blob(b) => WitSqlValue::Blob(b),
-  }
-}
-
-fn to_wit_row_set(rs: SqlRowSet) -> WitRowSet {
-  WitRowSet {
-    columns: rs.columns.into_iter().map(|SqlColumn { name, type_name }| WitColumn { name, type_name }).collect(),
-    rows: rs.rows.into_iter().map(|r| r.into_iter().map(to_wit_value).collect()).collect(),
-  }
-}
-
-fn to_wit_exec(res: SqlExecuteResult) -> WitExecuteResult {
-  WitExecuteResult { rows_affected: res.rows_affected, last_insert_id: res.last_insert_id }
-}
-
-type PreparedSqlStatement = (String, Vec<SqlValue>, HostHeapReservation);
-
-fn prepare_statement(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, sql: &WasmStr, raw_params: Vec<WitSqlValue>) -> wasmtime::Result<Result<PreparedSqlStatement, WitSqlErr>> {
   let sql_str = match lift_bounded_str(store, sql, "sql query")? {
     Ok(s) => s,
-    Err(err) => return Ok(Err(WitSqlErr::LimitExceeded(err))),
+    Err(err) => return Ok(Err(SqlError::LimitExceeded(err))),
   };
-  let params: Vec<SqlValue> = raw_params.into_iter().map(from_wit_value).collect();
-  let total_bytes = params.iter().fold(sql_str.len(), |acc, v| acc.saturating_add(v.encoded_byte_len()));
+  let mut borrowed = Vec::with_capacity(count);
+  let mut param_bytes = 0usize;
+  for i in 0..count {
+    let Some(item) = raw_params.get(&mut *store, i) else {
+      break;
+    };
+    let val = item?;
+    let item_bytes = match &val {
+      BorrowedWitSqlValue::Null => Some(1),
+      BorrowedWitSqlValue::Bool(_) => Some(2),
+      BorrowedWitSqlValue::S64(_) | BorrowedWitSqlValue::F64(_) => Some(9),
+      BorrowedWitSqlValue::Text(s) => 8usize.checked_add(s.to_str(&*store)?.len()),
+      BorrowedWitSqlValue::Blob(b) => 8usize.checked_add(b.len()),
+    };
+    let Some(next_param_bytes) = item_bytes.and_then(|n| param_bytes.checked_add(n)) else {
+      return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
+    };
+    param_bytes = next_param_bytes;
+    let Some(total_bytes) = sql_str.len().checked_add(param_bytes) else {
+      return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
+    };
+    if let Err(err) = check_payload_len(store.data(), "sql statement", total_bytes) {
+      return Ok(Err(SqlError::LimitExceeded(err)));
+    }
+    borrowed.push(val);
+  }
+  let Some(total_bytes) = sql_str.len().checked_add(param_bytes) else {
+    return Ok(Err(SqlError::LimitExceeded("sql statement byte length overflow".to_owned())));
+  };
   if let Err(err) = check_payload_len(store.data(), "sql statement", total_bytes) {
-    return Ok(Err(WitSqlErr::LimitExceeded(err)));
+    return Ok(Err(SqlError::LimitExceeded(err)));
   }
   let Some(reservation) = store.data().host_heap_budget.try_reserve(total_bytes) else {
-    return Ok(Err(WitSqlErr::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned())));
+    return Ok(Err(SqlError::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned())));
   };
-  Ok(Ok((sql_str, params, reservation)))
+  let mut params = Vec::with_capacity(borrowed.len());
+  for val in borrowed {
+    let owned = match val {
+      BorrowedWitSqlValue::Null => SqlValue::Null,
+      BorrowedWitSqlValue::Bool(b) => SqlValue::Bool(b),
+      BorrowedWitSqlValue::S64(i) => SqlValue::S64(i),
+      BorrowedWitSqlValue::F64(f) => SqlValue::F64(f),
+      BorrowedWitSqlValue::Text(s) => SqlValue::Text(s.to_str(&*store)?.into_owned()),
+      BorrowedWitSqlValue::Blob(b) => SqlValue::Blob(b.as_le_slice(&*store).to_vec()),
+    };
+    params.push(owned);
+  }
+  Ok(Ok((sql_str, params, param_bytes, reservation)))
 }
 
-fn check_and_convert_row_set(state: &WasmStoreState, rs: SqlRowSet) -> Result<WitRowSet, WitSqlErr> {
-  let bytes = rs.encoded_byte_len();
+fn check_row_set(state: &WasmStoreState, rs: SqlRowSet, bytes: usize) -> Result<SqlRowSet, SqlError> {
   if let Err(err) = check_payload_len(state, "sql result", bytes) {
-    return Err(WitSqlErr::LimitExceeded(err));
+    return Err(SqlError::LimitExceeded(err));
   }
   let Some(_res) = state.host_heap_budget.try_reserve(bytes) else {
-    return Err(WitSqlErr::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned()));
+    return Err(SqlError::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned()));
   };
-  Ok(to_wit_row_set(rs))
+  Ok(rs)
 }
 
-fn resolve_connection(state: &WasmStoreState, this: &Resource<WasiSqlConnection>) -> wasmtime::Result<Result<(String, SqlStore), WitSqlErr>> {
+fn resolve_connection(state: &WasmStoreState, this: &Resource<WasiSqlConnection>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>> {
   let entry = state.wasi_table.get(this)?;
   if entry.closed {
-    return Ok(Err(WitSqlErr::Connection("sql connection is closed".to_owned())));
+    return Ok(Err(SqlError::Connection("sql connection is closed".to_owned())));
   }
   let Some(sql_store) = state.sql_store.clone() else {
-    return Ok(Err(WitSqlErr::Connection(NO_STORE_ERR.to_owned())));
+    return Ok(Err(SqlError::Connection(NO_STORE_ERR.to_owned())));
   };
   Ok(Ok((entry.connection_id.clone(), sql_store)))
 }
 
-fn resolve_transaction(state: &WasmStoreState, this: &Resource<WasiSqlTransaction>) -> wasmtime::Result<Result<(String, SqlStore), WitSqlErr>> {
+fn resolve_transaction(state: &WasmStoreState, this: &Resource<WasiSqlTransaction>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>> {
   let entry = state.wasi_table.get(this)?;
   if entry.finished {
-    return Ok(Err(WitSqlErr::InvalidQuery("sql transaction is already finished".to_owned())));
+    return Ok(Err(SqlError::InvalidQuery("sql transaction is already finished".to_owned())));
   }
   let Some(sql_store) = state.sql_store.clone() else {
-    return Ok(Err(WitSqlErr::Connection(NO_STORE_ERR.to_owned())));
+    return Ok(Err(SqlError::Connection(NO_STORE_ERR.to_owned())));
   };
   Ok(Ok((entry.tx_id.clone(), sql_store)))
+}
+
+type SqlResourceResolver<R> = fn(&WasmStoreState, &Resource<R>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>>;
+
+fn run_sql_query<'a, R: 'static>(
+  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
+) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlRowSet, SqlError>,)>> + Send + 'a> {
+  charge_async!(store, metric, SqlError::Other);
+  let (sql_str, params, param_bytes, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
+  let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
+  Box::new(async move {
+    let res = if is_tx { sql_store.tx_query_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.query_prevalidated(&id, &sql_str, &params, param_bytes).await };
+    match res {
+      Ok((rs, bytes)) => Ok((check_row_set(store.data(), rs, bytes),)),
+      Err(err) => Ok((Err(err),)),
+    }
+  })
+}
+
+fn run_sql_execute<'a, R: 'static>(
+  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
+) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlExecuteResult, SqlError>,)>> + Send + 'a> {
+  charge_async!(store, metric, SqlError::Other);
+  let (sql_str, params, param_bytes, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
+  let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
+  Box::new(async move {
+    let res = if is_tx { sql_store.tx_execute_prevalidated(&id, &sql_str, &params, param_bytes).await } else { sql_store.execute_prevalidated(&id, &sql_str, &params, param_bytes).await };
+    Ok((res,))
+  })
+}
+
+fn finish_transaction<'a>(
+  mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<WasiSqlTransaction>, commit: bool,
+) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), SqlError>,)>> + Send + 'a> {
+  charge_async!(store, metric, SqlError::Other);
+  let (tx_id, sql_store) = try_res_async!(try_trap_async!(resolve_transaction(store.data(), &this)));
+  Box::new(async move {
+    let res = if commit { sql_store.commit(&tx_id).await } else { sql_store.rollback(&tx_id).await };
+    if res.is_ok()
+      && let Ok(entry) = store.data_mut().wasi_table.get_mut(&this)
+    {
+      entry.finished = true;
+    }
+    Ok((res,))
+  })
 }
 
 pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
@@ -170,119 +220,76 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   inst.resource("transaction", ResourceType::host::<WasiSqlTransaction>(), drop_cloud_resource::<WasiSqlTransaction>)?;
 
   inst.func_wrap_async("open", |mut store, (database,): (WasmStr,)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.open", WitSqlErr::Other);
-    let db_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &database, "sql database")).map_err(WitSqlErr::InvalidQuery));
-    try_res_async!(validate_sql_database_name(&db_name).map_err(WitSqlErr::InvalidQuery));
-    try_res_async!(store.data().caller_context.check_sql_database(&db_name).map_err(WitSqlErr::AccessDenied));
+    charge_async!(store, "cordis:sql/store@0.1.0.open", SqlError::Other);
+    let db_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &database, "sql database")).map_err(SqlError::InvalidQuery));
+    try_res_async!(validate_sql_database_name(&db_name).map_err(SqlError::InvalidQuery));
+    try_res_async!(store.data().caller_context.check_sql_database(&db_name).map_err(SqlError::AccessDenied));
     let Some(sql_store) = store.data().sql_store.clone() else {
-      ready_ret!(Ok((Err(WitSqlErr::Connection(NO_STORE_ERR.to_owned())),)));
+      ready_ret!(Ok((Err(SqlError::Connection(NO_STORE_ERR.to_owned())),)));
     };
     Box::new(async move {
       let conn_id = match sql_store.open(&db_name).await {
         Ok(id) => id,
-        Err(err) => return Ok((Err(map_sql_err(err)),)),
+        Err(err) => return Ok((Err(err),)),
       };
       let bytes = conn_id.len().saturating_add(64);
-      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlConnection { connection_id: conn_id.clone(), store: sql_store.clone(), closed: false, _reservation: res }) {
+      let runtime = tokio::runtime::Handle::try_current().ok();
+      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlConnection {
+        connection_id: conn_id.clone(),
+        store: sql_store.clone(),
+        runtime,
+        closed: false,
+        _reservation: res,
+      }) {
         Ok(handle) => Ok((Ok(handle),)),
         Err(err) => {
           let _ = sql_store.close_connection(&conn_id).await;
-          Ok((Err(WitSqlErr::LimitExceeded(err)),))
+          Ok((Err(SqlError::LimitExceeded(err)),))
         }
       }
     })
   })?;
 
-  inst.func_wrap_async("[method]connection.query", |mut store, (this, sql, params): (Resource<WasiSqlConnection>, WasmStr, Vec<WitSqlValue>)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.connection.query", WitSqlErr::Other);
-    let (sql_str, params, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&store, &sql, params)));
-    let (conn_id, sql_store) = try_res_async!(try_trap_async!(resolve_connection(store.data(), &this)));
-    Box::new(async move {
-      let rs = match sql_store.query(&conn_id, &sql_str, &params).await {
-        Ok(rs) => rs,
-        Err(err) => return Ok((Err(map_sql_err(err)),)),
-      };
-      Ok((check_and_convert_row_set(store.data(), rs),))
-    })
+  inst.func_wrap_async("[method]connection.query", |store, (this, sql, params): (Resource<WasiSqlConnection>, WasmStr, WasmList<BorrowedWitSqlValue>)| {
+    run_sql_query(store, "cordis:sql/store@0.1.0.connection.query", this, sql, params, resolve_connection, false)
   })?;
 
-  inst.func_wrap_async("[method]connection.execute", |mut store, (this, sql, params): (Resource<WasiSqlConnection>, WasmStr, Vec<WitSqlValue>)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.connection.execute", WitSqlErr::Other);
-    let (sql_str, params, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&store, &sql, params)));
-    let (conn_id, sql_store) = try_res_async!(try_trap_async!(resolve_connection(store.data(), &this)));
-    Box::new(async move { Ok((sql_store.execute(&conn_id, &sql_str, &params).await.map(to_wit_exec).map_err(map_sql_err),)) })
+  inst.func_wrap_async("[method]connection.execute", |store, (this, sql, params): (Resource<WasiSqlConnection>, WasmStr, WasmList<BorrowedWitSqlValue>)| {
+    run_sql_execute(store, "cordis:sql/store@0.1.0.connection.execute", this, sql, params, resolve_connection, false)
   })?;
 
   inst.func_wrap_async("[method]connection.begin", |mut store, (this,): (Resource<WasiSqlConnection>,)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.connection.begin", WitSqlErr::Other);
+    charge_async!(store, "cordis:sql/store@0.1.0.connection.begin", SqlError::Other);
     let (conn_id, sql_store) = try_res_async!(try_trap_async!(resolve_connection(store.data(), &this)));
     Box::new(async move {
       let tx_id = match sql_store.begin(&conn_id).await {
         Ok(id) => id,
-        Err(err) => return Ok((Err(map_sql_err(err)),)),
+        Err(err) => return Ok((Err(err),)),
       };
       let bytes = tx_id.len().saturating_add(64);
-      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlTransaction { tx_id: tx_id.clone(), store: sql_store.clone(), finished: false, _reservation: res }) {
+      let runtime = tokio::runtime::Handle::try_current().ok();
+      match push_cloud_resource(store.data_mut(), bytes, HOST_HEAP_BUDGET_ERR, |res| WasiSqlTransaction { tx_id: tx_id.clone(), store: sql_store.clone(), runtime, finished: false, _reservation: res })
+      {
         Ok(handle) => Ok((Ok(handle),)),
         Err(err) => {
           let _ = sql_store.rollback(&tx_id).await;
-          Ok((Err(WitSqlErr::LimitExceeded(err)),))
+          Ok((Err(SqlError::LimitExceeded(err)),))
         }
       }
     })
   })?;
 
-  inst.func_wrap_async("[method]transaction.query", |mut store, (this, sql, params): (Resource<WasiSqlTransaction>, WasmStr, Vec<WitSqlValue>)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.transaction.query", WitSqlErr::Other);
-    let (sql_str, params, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&store, &sql, params)));
-    let (tx_id, sql_store) = try_res_async!(try_trap_async!(resolve_transaction(store.data(), &this)));
-    Box::new(async move {
-      let rs = match sql_store.tx_query(&tx_id, &sql_str, &params).await {
-        Ok(rs) => rs,
-        Err(err) => return Ok((Err(map_sql_err(err)),)),
-      };
-      Ok((check_and_convert_row_set(store.data(), rs),))
-    })
+  inst.func_wrap_async("[method]transaction.query", |store, (this, sql, params): (Resource<WasiSqlTransaction>, WasmStr, WasmList<BorrowedWitSqlValue>)| {
+    run_sql_query(store, "cordis:sql/store@0.1.0.transaction.query", this, sql, params, resolve_transaction, true)
   })?;
 
-  inst.func_wrap_async("[method]transaction.execute", |mut store, (this, sql, params): (Resource<WasiSqlTransaction>, WasmStr, Vec<WitSqlValue>)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.transaction.execute", WitSqlErr::Other);
-    let (sql_str, params, _req_res) = try_res_async!(try_trap_async!(prepare_statement(&store, &sql, params)));
-    let (tx_id, sql_store) = try_res_async!(try_trap_async!(resolve_transaction(store.data(), &this)));
-    Box::new(async move { Ok((sql_store.tx_execute(&tx_id, &sql_str, &params).await.map(to_wit_exec).map_err(map_sql_err),)) })
+  inst.func_wrap_async("[method]transaction.execute", |store, (this, sql, params): (Resource<WasiSqlTransaction>, WasmStr, WasmList<BorrowedWitSqlValue>)| {
+    run_sql_execute(store, "cordis:sql/store@0.1.0.transaction.execute", this, sql, params, resolve_transaction, true)
   })?;
 
-  inst.func_wrap_async("[method]transaction.commit", |mut store, (this,): (Resource<WasiSqlTransaction>,)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.transaction.commit", WitSqlErr::Other);
-    let (tx_id, sql_store) = {
-      let Some(sql_store) = store.data().sql_store.clone() else {
-        ready_ret!(Ok((Err(WitSqlErr::Connection(NO_STORE_ERR.to_owned())),)));
-      };
-      let entry = try_trap_async!(store.data_mut().wasi_table.get_mut(&this));
-      if entry.finished {
-        ready_ret!(Ok((Err(WitSqlErr::InvalidQuery("sql transaction is already finished".to_owned())),)));
-      }
-      entry.finished = true;
-      (entry.tx_id.clone(), sql_store)
-    };
-    Box::new(async move { Ok((sql_store.commit(&tx_id).await.map_err(map_sql_err),)) })
-  })?;
+  inst.func_wrap_async("[method]transaction.commit", |store, (this,): (Resource<WasiSqlTransaction>,)| finish_transaction(store, "cordis:sql/store@0.1.0.transaction.commit", this, true))?;
 
-  inst.func_wrap_async("[method]transaction.rollback", |mut store, (this,): (Resource<WasiSqlTransaction>,)| {
-    charge_async!(store, "cordis:sql/store@0.1.0.transaction.rollback", WitSqlErr::Other);
-    let (tx_id, sql_store) = {
-      let Some(sql_store) = store.data().sql_store.clone() else {
-        ready_ret!(Ok((Err(WitSqlErr::Connection(NO_STORE_ERR.to_owned())),)));
-      };
-      let entry = try_trap_async!(store.data_mut().wasi_table.get_mut(&this));
-      if entry.finished {
-        ready_ret!(Ok((Err(WitSqlErr::InvalidQuery("sql transaction is already finished".to_owned())),)));
-      }
-      entry.finished = true;
-      (entry.tx_id.clone(), sql_store)
-    };
-    Box::new(async move { Ok((sql_store.rollback(&tx_id).await.map_err(map_sql_err),)) })
-  })?;
+  inst.func_wrap_async("[method]transaction.rollback", |store, (this,): (Resource<WasiSqlTransaction>,)| finish_transaction(store, "cordis:sql/store@0.1.0.transaction.rollback", this, false))?;
 
   Ok(())
 }

@@ -88,7 +88,7 @@ impl SchemePortRules {
       Some(p) => self.insert_port_bits(p, bits),
     }
   }
-  #[inline]
+  #[inline(always)]
   fn port_mask(&self, port: u16) -> u8 {
     let mut m = 0u8;
     if port == 80 && (self.default_port_mask & DEFAULT_PORT_HTTP) != 0 {
@@ -112,26 +112,7 @@ impl SchemePortRules {
   }
   #[inline]
   fn matches(&self, scheme_bit: u8, port: Option<u16>) -> bool {
-    if (self.any_port_mask & scheme_bit) != 0 {
-      return true;
-    }
-    let Some(p) = port else {
-      return false;
-    };
-    if (p == 443 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTPS) != 0) || (p == 80 && (self.default_port_mask & scheme_bit & DEFAULT_PORT_HTTP) != 0) {
-      return true;
-    }
-    if self.inline_mask != 0 && self.inline_port == p && (self.inline_mask & scheme_bit) != 0 {
-      return true;
-    }
-    if let Some(extra) = &self.extra_ports {
-      for &(rp, m) in extra.as_slice() {
-        if rp == p && (m & scheme_bit) != 0 {
-          return true;
-        }
-      }
-    }
-    false
+    (self.any_port_mask & scheme_bit) != 0 || port.is_some_and(|p| (self.port_mask(p) & scheme_bit) != 0)
   }
   fn merge_from(&mut self, other: &Self) -> usize {
     let mut added = 0;

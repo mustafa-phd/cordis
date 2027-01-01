@@ -65,6 +65,8 @@ mod handle;
 pub(crate) mod http_policy;
 mod inspect;
 mod loader;
+#[cfg(feature = "wasi-cloud")]
+mod otlp;
 mod rpc;
 mod store;
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud", feature = "bridges"))]
@@ -113,6 +115,8 @@ pub use inspect::{
   diff_manifest_capabilities, infer_capability_for_wit_interface, inspect_wasm_component,
 };
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
+#[cfg(feature = "wasi-cloud")]
+pub use otlp::{OtlpExporterConfig, OtlpExporterHandle};
 #[cfg(feature = "bridges")]
 pub(crate) use rpc::WasmRpcOutput;
 pub use rpc::{WasmRpcCallerContext, WasmRpcService};

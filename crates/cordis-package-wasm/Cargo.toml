@@ -13,7 +13,7 @@ std = []
 ssr = ["dep:cordis-ssr"]
 safe-open = ["dep:cordis-fs", "cordis-fs/local"]
 wasi-http = ["host"]
-wasi-cloud = ["host"]
+wasi-cloud = ["host", "dep:serde_json"]
 bridges = ["host"]
 bridge-server = ["bridges", "dep:cordis-server"]
 bridge-http = ["bridges"]
@@ -55,6 +55,7 @@ cordis-server = { path = "../cordis-server", optional = true }
 cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }
 url = { workspace = true, optional = true }
 wasmtime = { workspace = true, features = ["call-hook"], optional = true }

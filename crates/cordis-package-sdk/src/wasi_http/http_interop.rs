@@ -3,98 +3,53 @@
 use super::{HttpError, HttpHeaders, IntoResponse, Method, Request, Response, Scheme};
 use alloc::{format, string::String, vec::Vec};
 
-impl From<&::http::Method> for Method {
-  fn from(method: &::http::Method) -> Self {
-    match *method {
-      ::http::Method::GET => Self::Get,
-      ::http::Method::HEAD => Self::Head,
-      ::http::Method::POST => Self::Post,
-      ::http::Method::PUT => Self::Put,
-      ::http::Method::DELETE => Self::Delete,
-      ::http::Method::CONNECT => Self::Connect,
-      ::http::Method::OPTIONS => Self::Options,
-      ::http::Method::TRACE => Self::Trace,
-      ::http::Method::PATCH => Self::Patch,
-      _ => Self::Other(String::from(method.as_str())),
+macro_rules! map_http_enum {
+  ($local:ident, $ext:ty, [$($lv:ident <=> $ev:path),+ $(,)?], $parse_other:expr) => {
+    impl From<&$ext> for $local {
+      fn from(v: &$ext) -> Self {
+        $(if *v == $ev { return Self::$lv; })+
+        Self::Other(String::from(v.as_str()))
+      }
     }
-  }
-}
-
-impl From<::http::Method> for Method {
-  #[inline]
-  fn from(method: ::http::Method) -> Self {
-    Self::from(&method)
-  }
-}
-
-impl TryFrom<&Method> for ::http::Method {
-  type Error = HttpError;
-
-  fn try_from(method: &Method) -> Result<Self, Self::Error> {
-    Ok(match method {
-      Method::Get => Self::GET,
-      Method::Head => Self::HEAD,
-      Method::Post => Self::POST,
-      Method::Put => Self::PUT,
-      Method::Delete => Self::DELETE,
-      Method::Connect => Self::CONNECT,
-      Method::Options => Self::OPTIONS,
-      Method::Trace => Self::TRACE,
-      Method::Patch => Self::PATCH,
-      Method::Other(s) => Self::from_bytes(s.as_bytes()).map_err(|e| HttpError::Other(format!("invalid HTTP method: {e}")))?,
-    })
-  }
-}
-
-impl TryFrom<Method> for ::http::Method {
-  type Error = HttpError;
-
-  #[inline]
-  fn try_from(method: Method) -> Result<Self, Self::Error> {
-    Self::try_from(&method)
-  }
-}
-
-impl From<&::http::uri::Scheme> for Scheme {
-  fn from(scheme: &::http::uri::Scheme) -> Self {
-    if *scheme == ::http::uri::Scheme::HTTP {
-      Self::Http
-    } else if *scheme == ::http::uri::Scheme::HTTPS {
-      Self::Https
-    } else {
-      Self::Other(String::from(scheme.as_str()))
+    impl From<$ext> for $local {
+      #[inline]
+      fn from(v: $ext) -> Self { Self::from(&v) }
     }
-  }
+    impl TryFrom<&$local> for $ext {
+      type Error = HttpError;
+      fn try_from(v: &$local) -> Result<Self, Self::Error> {
+        Ok(match v {
+          $($local::$lv => $ev,)+
+          $local::Other(s) => ($parse_other)(s)?,
+        })
+      }
+    }
+    impl TryFrom<$local> for $ext {
+      type Error = HttpError;
+      #[inline]
+      fn try_from(v: $local) -> Result<Self, Self::Error> { Self::try_from(&v) }
+    }
+  };
 }
 
-impl From<::http::uri::Scheme> for Scheme {
-  #[inline]
-  fn from(scheme: ::http::uri::Scheme) -> Self {
-    Self::from(&scheme)
+map_http_enum!(
+  Method,
+  ::http::Method,
+  [Get <=> ::http::Method::GET, Head <=> ::http::Method::HEAD, Post <=> ::http::Method::POST, Put <=> ::http::Method::PUT, Delete <=> ::http::Method::DELETE, Connect <=> ::http::Method::CONNECT, Options <=> ::http::Method::OPTIONS, Trace <=> ::http::Method::TRACE, Patch <=> ::http::Method::PATCH],
+  |s: &String| ::http::Method::from_bytes(s.as_bytes()).map_err(|e| HttpError::Other(format!("invalid HTTP method: {e}")))
+);
+
+map_http_enum!(
+  Scheme,
+  ::http::uri::Scheme,
+  [Http <=> ::http::uri::Scheme::HTTP, Https <=> ::http::uri::Scheme::HTTPS],
+  |s: &String| {
+    if s.is_empty() {
+      return Err(HttpError::Other(String::from("invalid URI scheme: empty")));
+    }
+    ::http::uri::Scheme::try_from(s.as_str()).map_err(|e| HttpError::Other(format!("invalid URI scheme: {e}")))
   }
-}
-
-impl TryFrom<&Scheme> for ::http::uri::Scheme {
-  type Error = HttpError;
-
-  fn try_from(scheme: &Scheme) -> Result<Self, Self::Error> {
-    Ok(match scheme {
-      Scheme::Http => Self::HTTP,
-      Scheme::Https => Self::HTTPS,
-      Scheme::Other(s) if s.is_empty() => return Err(HttpError::Other(String::from("invalid URI scheme: empty"))),
-      Scheme::Other(s) => Self::try_from(s.as_str()).map_err(|e| HttpError::Other(format!("invalid URI scheme: {e}")))?,
-    })
-  }
-}
-
-impl TryFrom<Scheme> for ::http::uri::Scheme {
-  type Error = HttpError;
-
-  #[inline]
-  fn try_from(scheme: Scheme) -> Result<Self, Self::Error> {
-    Self::try_from(&scheme)
-  }
-}
+);
 
 /// Converts a standard [`::http::HeaderMap`] into [`HttpHeaders`], preserving multi-value headers
 /// and rejecting non-UTF-8 header values with [`HttpError::InvalidHeader`].

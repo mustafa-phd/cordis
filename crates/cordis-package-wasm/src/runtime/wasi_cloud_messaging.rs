@@ -1,6 +1,9 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{check_payload_len as check_cloud_payload_len, drop_cloud_resource, lift_bounded_bytes as lift_cloud_bytes, lift_bounded_str as lift_cloud_str, messaging_wit, push_cloud_resource},
+  wasi_cloud::{
+    add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, lift_bounded_bytes as lift_cloud_bytes, lift_bounded_str as lift_cloud_str, messaging_wit,
+    push_cloud_resource, spawn_drop_cleanup,
+  },
 };
 use crate::stores::{
   BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, MessagingBroker, MessagingError,
@@ -31,13 +34,7 @@ impl Drop for WasiMessagingClient {
     }
     self.disconnected = true;
     let fut = self.broker.disconnect(&self.connection_id);
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      handle.spawn(async move {
-        let _ = fut.await;
-      });
-    } else {
-      let _ = futures_util::FutureExt::now_or_never(fut);
-    }
+    spawn_drop_cleanup(None, fut, |fut| fut, |fut| fut);
   }
 }
 
@@ -297,16 +294,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         };
         let (k, v) = item?;
         let (ks, vs) = (k.to_str(&store)?, v.to_str(&store)?);
-        let next_meta_bytes =
-          meta_bytes.checked_add(ks.len()).and_then(|n| n.checked_add(vs.len())).ok_or_else(|| wasmtime::Error::msg(format!("messaging metadata exceeds maximum allowed ({max} bytes)")))?;
-        if next_meta_bytes > max {
-          return Err(wasmtime::Error::msg(format!("messaging metadata ({next_meta_bytes} bytes) exceeds maximum allowed ({max} bytes)")));
-        }
-        let next_total = base.checked_add(next_meta_bytes).ok_or_else(|| wasmtime::Error::msg(format!("messaging message exceeds maximum allowed ({max} bytes)")))?;
+        add_bounded_pair_payload(&mut meta_bytes, ks.len(), vs.len(), max, "messaging metadata").map_err(wasmtime::Error::msg)?;
+        let next_total = base.checked_add(meta_bytes).ok_or_else(|| wasmtime::Error::msg(format!("messaging message exceeds maximum allowed ({max} bytes)")))?;
         if next_total > max {
           return Err(wasmtime::Error::msg(format!("messaging message ({next_total} bytes) exceeds maximum allowed ({max} bytes)")));
         }
-        meta_bytes = next_meta_bytes;
         entries.push((ks.into_owned(), vs.into_owned()));
       }
       let entry = store.data_mut().wasi_table.get_mut(&this)?;

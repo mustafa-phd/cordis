@@ -2996,3 +2996,56 @@ async fn wasm_nested_composed_component_canonical_calls_fuel_and_trap_isolation(
   assert_eq!(u32::from_le_bytes(recovered.try_into().expect("4 bytes")), 22);
   fiber.dispose().await.expect("dispose nested component");
 }
+
+#[tokio::test]
+async fn wasi_pooled_clock_pollables_reclaimed_across_invocations_under_tight_resource_cap() {
+  // Each invocation creates 4 clock pollables via `subscribe-duration(0)` WITHOUT dropping them.
+  // With `max_wasi_resources = 8` and `instance_pool_size = 1`, pooled instance reuse previously
+  // leaked the underlying ResourceTable entries and failed on invocation 3.
+  let mem = mem_mod_wat(2, 4096, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p (sub resource)))
+      ))
+      (alias export $poll "pollable" (type $p-ty))
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono
+        (alias outer 1 $p-ty (type $mp-outer))
+        (export "pollable" (type $mp (eq $mp-outer)))
+        (export "subscribe-duration" (func (param "when" u64) (result (own $mp))))
+      ))
+      {mem}
+      (alias export $mono "subscribe-duration" (func $sub-dur))
+      (core func $c-sub-dur (canon lower (func $sub-dur)))
+      (core module $impl
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "c" "sub_dur" (func $sub_dur (param i64) (result i32)))
+        (func $ok (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.store (i32.const 516) (i32.const 0)) (i32.store (i32.const 520) (i32.const 0)) (i32.const 512))
+        (func (export "apply") (param i32 i32) (result i32) (call $ok))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (drop (call $sub_dur (i64.const 0)))
+          (drop (call $sub_dur (i64.const 0)))
+          (drop (call $sub_dur (i64.const 0)))
+          (drop (call $sub_dur (i64.const 0)))
+          (call $ok))
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "sub_dur" (func $c-sub-dur))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse pooled pollable WAT");
+  let limits = WasmResourceLimits { max_wasi_resources: 8, max_instances: 4, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits);
+  let ctx = Context::new();
+  let (fiber, handle) = common::mount_loaded(&ctx, &loader, "pooled-pollables", wasm).await.expect("mount pooled-pollables");
+  for i in 0..10 {
+    handle.call_service("svc", "leak_pollables", Vec::new()).await.unwrap_or_else(|e| panic!("invocation {i} failed due to leaked pollables: {e}"));
+  }
+  fiber.dispose().await.expect("dispose pooled-pollables");
+}

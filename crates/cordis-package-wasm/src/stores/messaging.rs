@@ -579,6 +579,20 @@ impl MemoryMessagingBackend {
   }
 }
 
+fn push_group_candidates<'a, T: Clone>(group_candidates: &mut FxHashMap<&'a str, GroupSlot<T>>, groups: &'a FxHashMap<String, GroupSlot<T>>) {
+  for (group, (cursor, members)) in groups {
+    let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
+    for (sid, item) in members {
+      entry.1.push((*sid, item.clone()));
+    }
+  }
+}
+
+#[inline]
+fn take_or_clone_last<T: Clone + Default>(slot: &mut Option<T>, is_last: bool) -> T {
+  if is_last { slot.take().unwrap_or_default() } else { slot.as_ref().cloned().unwrap_or_default() }
+}
+
 fn collect_sorted_groups<T>(group_candidates: FxHashMap<&str, GroupSlot<T>>) -> CachedGroupRoutes<T> {
   let mut groups = Vec::with_capacity(group_candidates.len());
   for (_, (cursor, mut members)) in group_candidates {
@@ -604,12 +618,7 @@ fn build_cached_pubsub_route(trie: &TopicTrie<TopicBucket<PubSubSubscriber>>, to
         PubSubSubscriber::Handler(h) => handlers.push(Arc::clone(h)),
       }
     }
-    for (group, (cursor, members)) in &bucket.groups {
-      let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
-      for (sid, item) in members {
-        entry.1.push((*sid, item.clone()));
-      }
-    }
+    push_group_candidates(&mut group_candidates, &bucket.groups);
   });
   CachedPubSubRoute { channels: channels.into_boxed_slice(), handlers: handlers.into_boxed_slice(), groups: collect_sorted_groups(group_candidates) }
 }
@@ -621,12 +630,7 @@ fn build_cached_request_route(trie: &TopicTrie<TopicBucket<AsyncRequestHandler>>
     for (_, h) in &bucket.ungrouped {
       ungrouped.push(Arc::clone(h));
     }
-    for (group, (cursor, members)) in &bucket.groups {
-      let entry = group_candidates.entry(group.as_str()).or_insert_with(|| (Arc::clone(cursor), Vec::new()));
-      for (sid, item) in members {
-        entry.1.push((*sid, Arc::clone(item)));
-      }
-    }
+    push_group_candidates(&mut group_candidates, &bucket.groups);
   });
   CachedRequestRoute { ungrouped: ungrouped.into_boxed_slice(), groups: collect_sorted_groups(group_candidates) }
 }
@@ -644,8 +648,7 @@ fn dispatch_pubsub_slices(
     let mut msg = Some(message);
     for tx in channels.iter().chain(extra_channels.iter().copied()) {
       sent += 1;
-      let m = if sent == total_channels { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
-      let _ = tx.try_send(m);
+      let _ = tx.try_send(take_or_clone_last(&mut msg, sent == total_channels));
     }
     return Box::pin(std::future::ready(Ok(())));
   }
@@ -661,8 +664,7 @@ fn dispatch_pubsub_slices(
   let mut msg = Some(message);
   for h in handlers.iter().chain(extra_handlers.iter().copied()) {
     idx += 1;
-    let m = if idx == total_handlers { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
-    futs.push(h(m));
+    futs.push(h(take_or_clone_last(&mut msg, idx == total_handlers)));
   }
   Box::pin(async move {
     try_join_all(futs).await?;
@@ -688,8 +690,7 @@ fn dispatch_request_slices(
   let mut msg = Some(message);
   for handler in ungrouped.iter().chain(extra.iter().copied()) {
     idx += 1;
-    let m = if idx == total { msg.take().unwrap_or_default() } else { msg.as_ref().cloned().unwrap_or_default() };
-    futs.push(handler(m));
+    futs.push(handler(take_or_clone_last(&mut msg, idx == total)));
   }
   Box::pin(async move {
     let gather = async move {

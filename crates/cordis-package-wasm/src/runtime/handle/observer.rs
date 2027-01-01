@@ -140,54 +140,57 @@ impl WasmPluginObserver {
     self.inner.has_drop_hook.store(true, Ordering::Release);
     self
   }
-  pub(in crate::runtime) fn has_span_hook(&self) -> bool {
-    self.inner.has_span_hook.load(Ordering::Acquire)
-  }
-  pub(in crate::runtime) fn record_span(&self, span: &crate::runtime::trace::WasmSpanRecord) {
-    if self.has_span_hook()
-      && let Some(h) = lock(&self.inner.on_span).clone()
-    {
-      h(span);
-    }
-  }
-  pub(in crate::runtime) fn has_metric_hook(&self) -> bool {
-    self.inner.has_metric_hook.load(Ordering::Acquire)
-  }
-  pub(in crate::runtime) fn record_metric(&self, metric: &crate::runtime::trace::WasmOtelMetricRecord) {
-    if self.has_metric_hook()
-      && let Some(h) = lock(&self.inner.on_metric).clone()
-    {
-      h(metric);
-    }
-  }
-  pub(in crate::runtime) fn has_log_hook(&self) -> bool {
-    self.inner.has_log_hook.load(Ordering::Acquire)
-  }
-  pub(in crate::runtime) fn record_log(&self, record: &crate::runtime::trace::WasmOtelLogRecord) {
-    if self.has_log_hook()
-      && let Some(h) = lock(&self.inner.on_log).clone()
-    {
-      h(record);
-    }
-  }
   pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
     self
   }
-  pub fn with_on_span<F: Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync + 'static>(self, h: F) -> Self {
-    *lock(&self.inner.on_span) = Some(Arc::new(h));
-    self.inner.has_span_hook.store(true, Ordering::Release);
-    self
-  }
-  pub fn with_on_metric<F: Fn(&crate::runtime::trace::WasmOtelMetricRecord) + Send + Sync + 'static>(self, h: F) -> Self {
-    *lock(&self.inner.on_metric) = Some(Arc::new(h));
-    self.inner.has_metric_hook.store(true, Ordering::Release);
-    self
-  }
-  pub fn with_on_log<F: Fn(&crate::runtime::trace::WasmOtelLogRecord) + Send + Sync + 'static>(self, h: F) -> Self {
-    *lock(&self.inner.on_log) = Some(Arc::new(h));
-    self.inner.has_log_hook.store(true, Ordering::Release);
+  #[cfg(feature = "wasi-cloud")]
+  pub fn with_otlp_exporter(self, exporter: &crate::runtime::OtlpExporterHandle) -> Self {
+    exporter.attach_to(&self);
     self
   }
 }
+
+macro_rules! observer_hooks {
+  ($($has:ident, $rec:ident, $with:ident, $chain:ident => ($flag:ident, $slot:ident, $arg:ty);)+) => {
+    impl WasmPluginObserver {
+      $(
+        pub(in crate::runtime) fn $has(&self) -> bool {
+          self.inner.$flag.load(Ordering::Acquire)
+        }
+        pub(in crate::runtime) fn $rec(&self, v: &$arg) {
+          if self.$has()
+            && let Some(h) = lock(&self.inner.$slot).clone()
+          {
+            h(v);
+          }
+        }
+        pub fn $with<F: Fn(&$arg) + Send + Sync + 'static>(self, h: F) -> Self {
+          *lock(&self.inner.$slot) = Some(Arc::new(h));
+          self.inner.$flag.store(true, Ordering::Release);
+          self
+        }
+        #[cfg(feature = "wasi-cloud")]
+        pub(in crate::runtime) fn $chain<F: Fn(&$arg) + Send + Sync + 'static>(&self, h: F) {
+          let mut slot = lock(&self.inner.$slot);
+          let next: Arc<dyn Fn(&$arg) + Send + Sync> = match slot.take() {
+            Some(prev) => Arc::new(move |v| {
+              prev(v);
+              h(v);
+            }),
+            None => Arc::new(h),
+          };
+          *slot = Some(next);
+          self.inner.$flag.store(true, Ordering::Release);
+        }
+      )+
+    }
+  };
+}
+
+observer_hooks!(
+  has_span_hook, record_span, with_on_span, chain_on_span => (has_span_hook, on_span, crate::runtime::trace::WasmSpanRecord);
+  has_metric_hook, record_metric, with_on_metric, chain_on_metric => (has_metric_hook, on_metric, crate::runtime::trace::WasmOtelMetricRecord);
+  has_log_hook, record_log, with_on_log, chain_on_log => (has_log_hook, on_log, crate::runtime::trace::WasmOtelLogRecord);
+);

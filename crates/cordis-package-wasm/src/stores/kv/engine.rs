@@ -35,6 +35,21 @@ impl StoreBucket {
   fn insert_entry(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
     self.insert_entry_with_version(key, value, expires_at, None, compact_heap)
   }
+  #[inline(always)]
+  fn finish_insert_ttl(&mut self, key: Arc<str>, version: u64, expires_at: Option<Instant>, old_had_ttl: bool, compact_heap: bool) -> bool {
+    if old_had_ttl {
+      self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+    }
+    if let Some(exp) = expires_at {
+      self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
+      self.expiry_heap.push(Reverse((exp, version, key)));
+    }
+    let touched_ttl = old_had_ttl || expires_at.is_some();
+    if compact_heap && touched_ttl {
+      self.maybe_compact_expiry_heap();
+    }
+    touched_ttl
+  }
   pub(super) fn insert_entry_with_version(&mut self, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>, explicit_version: Option<u64>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
     let version = if let Some(v) = explicit_version {
       self.next_version = self.next_version.max(v);
@@ -48,31 +63,29 @@ impl StoreBucket {
       let old_bytes = key.len().saturating_add(existing.value.len());
       let (old_had_ttl, displaced) = (existing.expires_at.is_some(), std::mem::replace(existing, KvEntry { value, expires_at, version }));
       self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-      if old_had_ttl {
-        self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
-      }
-      if let Some(exp) = expires_at {
-        self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
-        self.expiry_heap.push(Reverse((exp, version, Arc::from(key))));
-      }
-      let touched_ttl = old_had_ttl || expires_at.is_some();
-      if compact_heap && touched_ttl {
-        self.maybe_compact_expiry_heap();
-      }
+      let touched_ttl = if expires_at.is_some() {
+        self.finish_insert_ttl(Arc::from(key), version, expires_at, old_had_ttl, compact_heap)
+      } else {
+        if old_had_ttl {
+          self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+          if compact_heap {
+            self.maybe_compact_expiry_heap();
+          }
+        }
+        old_had_ttl
+      };
       return (version, Some(displaced), touched_ttl);
     }
     let shared_key: Arc<str> = Arc::from(key);
     self.sorted_keys = None;
-    if let Some(exp) = expires_at {
-      self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-      self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
-    }
-    self.entries.insert(shared_key, KvEntry { value, expires_at, version });
+    let touched_ttl = if expires_at.is_some() {
+      self.entries.insert(Arc::clone(&shared_key), KvEntry { value, expires_at, version });
+      self.finish_insert_ttl(shared_key, version, expires_at, false, compact_heap)
+    } else {
+      self.entries.insert(shared_key, KvEntry { value, expires_at, version });
+      false
+    };
     self.bytes = self.bytes.saturating_add(new_bytes);
-    let touched_ttl = expires_at.is_some();
-    if compact_heap && touched_ttl {
-      self.maybe_compact_expiry_heap();
-    }
     (version, None, touched_ttl)
   }
   pub(super) fn apply_batch_entries<K: AsRef<str>, V: Into<Arc<[u8]>>>(&mut self, ops: impl IntoIterator<Item = (K, Option<(V, Option<Instant>)>)>, displaced: &mut Vec<KvEntry>) -> usize {

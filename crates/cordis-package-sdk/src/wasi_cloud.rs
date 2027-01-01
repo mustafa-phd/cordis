@@ -1607,16 +1607,16 @@ pub mod messaging {
     pub fn request_bytes(&self, topic: &str, data: &[u8], options: Option<RequestOptions>) -> Result<Vec<Message>, MessagingError> {
       self.request(topic, Message::new(data), options)
     }
+    fn request_first_reply(&self, topic: &str, message: Message, options: Option<RequestOptions>) -> Result<Message, MessagingError> {
+      let replies = self.request(topic, message, options)?;
+      replies.into_iter().next().ok_or_else(|| MessagingError::Other(String::from("messaging request returned no reply")))
+    }
     pub fn request_postcard<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, topic: &str, req: &Req, options: Option<RequestOptions>) -> Result<Res, MessagingError> {
-      let replies = self.request(topic, Message::from_postcard(req)?, options)?;
-      let first = replies.into_iter().next().ok_or_else(|| MessagingError::Other(String::from("messaging request returned no reply")))?;
-      first.postcard()
+      self.request_first_reply(topic, Message::from_postcard(req)?, options)?.postcard()
     }
     #[cfg(feature = "json")]
     pub fn request_json<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, topic: &str, req: &Req, options: Option<RequestOptions>) -> Result<Res, MessagingError> {
-      let replies = self.request(topic, Message::from_json(req)?, options)?;
-      let first = replies.into_iter().next().ok_or_else(|| MessagingError::Other(String::from("messaging request returned no reply")))?;
-      first.json()
+      self.request_first_reply(topic, Message::from_json(req)?, options)?.json()
     }
   }
 
@@ -1696,7 +1696,7 @@ macro_rules! messaging_handler {
 /// Portable relational SQL (`cordis:sql/{types,store}@0.1.0`) guest wrapper.
 pub mod sql {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  use super::wit::cordis::sql::{store as wit_store, store as wit_ty};
+  use super::wit::cordis::sql::store as wit_store;
   use super::*;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1728,40 +1728,19 @@ pub mod sql {
     Blob(Vec<u8>),
   }
 
-  impl From<bool> for SqlValue {
-    fn from(v: bool) -> Self {
-      Self::Bool(v)
-    }
+  macro_rules! impl_sql_value_from {
+    ($($ty:ty => |$v:ident| $body:expr);+ $(;)?) => {
+      $(impl From<$ty> for SqlValue { fn from($v: $ty) -> Self { $body } })+
+    };
   }
-  impl From<i64> for SqlValue {
-    fn from(v: i64) -> Self {
-      Self::S64(v)
-    }
-  }
-  impl From<f64> for SqlValue {
-    fn from(v: f64) -> Self {
-      Self::F64(v)
-    }
-  }
-  impl From<String> for SqlValue {
-    fn from(v: String) -> Self {
-      Self::Text(v)
-    }
-  }
-  impl From<&str> for SqlValue {
-    fn from(v: &str) -> Self {
-      Self::Text(String::from(v))
-    }
-  }
-  impl From<Vec<u8>> for SqlValue {
-    fn from(v: Vec<u8>) -> Self {
-      Self::Blob(v)
-    }
-  }
-  impl From<&[u8]> for SqlValue {
-    fn from(v: &[u8]) -> Self {
-      Self::Blob(v.to_vec())
-    }
+  impl_sql_value_from! {
+    bool => |v| Self::Bool(v);
+    i64 => |v| Self::S64(v);
+    f64 => |v| Self::F64(v);
+    String => |v| Self::Text(v);
+    &str => |v| Self::Text(String::from(v));
+    Vec<u8> => |v| Self::Blob(v);
+    &[u8] => |v| Self::Blob(v.to_vec());
   }
 
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1788,34 +1767,34 @@ pub mod sql {
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  fn map_err(err: wit_ty::Error) -> SqlError {
+  fn map_err(err: wit_store::Error) -> SqlError {
     match err {
-      wit_ty::Error::AccessDenied(m) => SqlError::AccessDenied(m),
-      wit_ty::Error::InvalidQuery(m) => SqlError::InvalidQuery(m),
-      wit_ty::Error::Timeout => SqlError::Timeout,
-      wit_ty::Error::Connection(m) => SqlError::Connection(m),
-      wit_ty::Error::LimitExceeded(m) => SqlError::LimitExceeded(m),
-      wit_ty::Error::Other(m) => SqlError::Other(m),
+      wit_store::Error::AccessDenied(m) => SqlError::AccessDenied(m),
+      wit_store::Error::InvalidQuery(m) => SqlError::InvalidQuery(m),
+      wit_store::Error::Timeout => SqlError::Timeout,
+      wit_store::Error::Connection(m) => SqlError::Connection(m),
+      wit_store::Error::LimitExceeded(m) => SqlError::LimitExceeded(m),
+      wit_store::Error::Other(m) => SqlError::Other(m),
     }
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  fn to_wit_params<'a>(params: &'a [SqlValue]) -> Vec<wit_ty::SqlValueParam<'a>> {
+  fn to_wit_params<'a>(params: &'a [SqlValue]) -> Vec<wit_store::SqlValueParam<'a>> {
     params
       .iter()
       .map(|v| match v {
-        SqlValue::Null => wit_ty::SqlValueParam::Null,
-        SqlValue::Bool(b) => wit_ty::SqlValueParam::Bool(*b),
-        SqlValue::S64(i) => wit_ty::SqlValueParam::S64(*i),
-        SqlValue::F64(f) => wit_ty::SqlValueParam::F64(*f),
-        SqlValue::Text(s) => wit_ty::SqlValueParam::Text(s.as_str()),
-        SqlValue::Blob(b) => wit_ty::SqlValueParam::Blob(b.as_slice()),
+        SqlValue::Null => wit_store::SqlValueParam::Null,
+        SqlValue::Bool(b) => wit_store::SqlValueParam::Bool(*b),
+        SqlValue::S64(i) => wit_store::SqlValueParam::S64(*i),
+        SqlValue::F64(f) => wit_store::SqlValueParam::F64(*f),
+        SqlValue::Text(s) => wit_store::SqlValueParam::Text(s.as_str()),
+        SqlValue::Blob(b) => wit_store::SqlValueParam::Blob(b.as_slice()),
       })
       .collect()
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  fn from_wit_row_set(rs: wit_ty::RowSet) -> SqlRowSet {
+  fn from_wit_row_set(rs: wit_store::RowSet) -> SqlRowSet {
     SqlRowSet {
       columns: rs.columns.into_iter().map(|c| SqlColumn { name: c.name, type_name: c.type_name }).collect(),
       rows: rs
@@ -1825,12 +1804,12 @@ pub mod sql {
           row
             .into_iter()
             .map(|v| match v {
-              wit_ty::SqlValueResult::Null => SqlValue::Null,
-              wit_ty::SqlValueResult::Bool(b) => SqlValue::Bool(b),
-              wit_ty::SqlValueResult::S64(i) => SqlValue::S64(i),
-              wit_ty::SqlValueResult::F64(f) => SqlValue::F64(f),
-              wit_ty::SqlValueResult::Text(s) => SqlValue::Text(s),
-              wit_ty::SqlValueResult::Blob(b) => SqlValue::Blob(b),
+              wit_store::SqlValueResult::Null => SqlValue::Null,
+              wit_store::SqlValueResult::Bool(b) => SqlValue::Bool(b),
+              wit_store::SqlValueResult::S64(i) => SqlValue::S64(i),
+              wit_store::SqlValueResult::F64(f) => SqlValue::F64(f),
+              wit_store::SqlValueResult::Text(s) => SqlValue::Text(s),
+              wit_store::SqlValueResult::Blob(b) => SqlValue::Blob(b),
             })
             .collect()
         })
@@ -1839,7 +1818,7 @@ pub mod sql {
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  fn from_wit_exec(res: wit_ty::ExecuteResult) -> SqlExecuteResult {
+  fn from_wit_exec(res: wit_store::ExecuteResult) -> SqlExecuteResult {
     SqlExecuteResult { rows_affected: res.rows_affected, last_insert_id: res.last_insert_id }
   }
 

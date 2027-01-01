@@ -2,6 +2,7 @@
 mod error;
 #[cfg(feature = "http")]
 mod http_interop;
+mod router;
 mod transport;
 #[cfg(feature = "http")]
 pub use ::http;
@@ -17,6 +18,7 @@ use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
+pub use router::{Params, Router};
 use serde::{Serialize, de::DeserializeOwned};
 #[doc(hidden)]
 pub use transport::__wait_all_with;
@@ -201,6 +203,25 @@ impl<B> Request<B> {
   #[inline]
   pub fn query(&self) -> Option<&str> {
     self.path_with_query.split_once('?').map(|(_, q)| q)
+  }
+  /// Returns all percent-decoded `(key, value)` query parameters (`+` decoded as space).
+  pub fn query_params(&self) -> Vec<(String, String)> {
+    let Some(raw) = self.query() else {
+      return Vec::new();
+    };
+    let raw = raw.split('#').next().unwrap_or(raw);
+    raw
+      .split('&')
+      .filter(|pair| !pair.is_empty())
+      .map(|pair| match pair.split_once('=') {
+        Some((k, v)) => (router::percent_decode(k, true), router::percent_decode(v, true)),
+        None => (router::percent_decode(pair, true), String::new()),
+      })
+      .collect()
+  }
+  /// Returns the first percent-decoded query parameter value matching `key`.
+  pub fn query_param(&self, key: &str) -> Option<String> {
+    self.query_params().into_iter().find_map(|(k, v)| (k == key).then_some(v))
   }
   pub fn scheme_ref(&self) -> Option<&Scheme> {
     self.scheme.as_ref()

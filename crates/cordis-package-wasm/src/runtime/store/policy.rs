@@ -184,7 +184,10 @@ impl WasiTransientResourceTracker {
     self.sets[kind as usize].remove(&rep);
   }
   pub(super) fn reset_pollables(&mut self, table: &mut wasmtime_wasi::ResourceTable) {
-    self.drain_kind::<wasmtime_wasi::p2::bindings::io::poll::Pollable>(TransientKind::Pollable, table)
+    use wasmtime_wasi::p2::bindings::io::poll::{HostPollable, Pollable};
+    for rep in self.sets[TransientKind::Pollable as usize].drain() {
+      let _ = HostPollable::drop(table, wasmtime::component::Resource::<Pollable>::new_own(rep));
+    }
   }
   fn drain_kind<T: 'static>(&mut self, kind: TransientKind, table: &mut wasmtime_wasi::ResourceTable) {
     for rep in self.sets[kind as usize].drain() {

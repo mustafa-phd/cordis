@@ -272,22 +272,27 @@ meter_methods!(clocks::wall_clock::Host, clocks;
   (sync charge "wasi:clocks/wall-clock.resolution" fn resolution() -> wasmtime::Result<clocks::wall_clock::Datetime>)
 );
 impl clocks::monotonic_clock::Host for MeteredWasi<'_> {
-  fn now(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Instant> {
-    self.charge("wasi:clocks/monotonic-clock.now")?;
-    clocks::monotonic_clock::Host::now(&mut self.0.clocks())
-  }
-  fn resolution(&mut self) -> wasmtime::Result<clocks::monotonic_clock::Instant> {
-    self.charge("wasi:clocks/monotonic-clock.resolution")?;
-    clocks::monotonic_clock::Host::resolution(&mut self.0.clocks())
-  }
+  meter_methods!(@all [clocks::monotonic_clock::Host] clocks;
+    (sync charge "wasi:clocks/monotonic-clock.now" fn now() -> wasmtime::Result<clocks::monotonic_clock::Instant>)
+    (sync charge "wasi:clocks/monotonic-clock.resolution" fn resolution() -> wasmtime::Result<clocks::monotonic_clock::Instant>)
+  );
   fn subscribe_instant(&mut self, when: clocks::monotonic_clock::Instant) -> wasmtime::Result<Resource<io::poll::Pollable>> {
-    self.track_pollable("wasi:clocks/monotonic-clock.subscribe-instant", |s| {
-      if !s.allow_monotonic_clock { push_confined_clock_pollable(s, when == 0) } else { clocks::monotonic_clock::Host::subscribe_instant(&mut s.clocks(), when) }
-    })
+    self.subscribe_monotonic("wasi:clocks/monotonic-clock.subscribe-instant", when, true)
   }
   fn subscribe_duration(&mut self, when: clocks::monotonic_clock::Duration) -> wasmtime::Result<Resource<io::poll::Pollable>> {
-    self.track_pollable("wasi:clocks/monotonic-clock.subscribe-duration", |s| {
-      if !s.allow_monotonic_clock { push_confined_clock_pollable(s, when == 0) } else { clocks::monotonic_clock::Host::subscribe_duration(&mut s.clocks(), when) }
+    self.subscribe_monotonic("wasi:clocks/monotonic-clock.subscribe-duration", when, false)
+  }
+}
+impl MeteredWasi<'_> {
+  fn subscribe_monotonic(&mut self, metric: &'static str, when: u64, instant: bool) -> wasmtime::Result<Resource<io::poll::Pollable>> {
+    self.track_pollable(metric, |s| {
+      if !s.allow_monotonic_clock {
+        push_confined_clock_pollable(s, when == 0)
+      } else if instant {
+        clocks::monotonic_clock::Host::subscribe_instant(&mut s.clocks(), when)
+      } else {
+        clocks::monotonic_clock::Host::subscribe_duration(&mut s.clocks(), when)
+      }
     })
   }
 }

@@ -70,6 +70,8 @@ pub mod loader {
     WasiHttpOutboundHookResponse, WasiHttpOutgoingResponseData, WasiHttpStreamingIncomingRequest, WasiHttpStreamingOutgoingResponse, WasiHttpTrailersReceiver, ready_wasi_http_trailers_receiver,
   };
   #[cfg(feature = "wasi-cloud")]
+  pub use crate::runtime::{OtlpExporterConfig, OtlpExporterHandle};
+  #[cfg(feature = "wasi-cloud")]
   pub use crate::stores::{
     BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobStore, BlobWriteStream, BrokerMessage, BrokerRequestOptions,
     DEFAULT_MAX_BLOB_CONTAINER_BYTES, DEFAULT_MAX_BLOB_CONTAINERS, DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS, DEFAULT_MAX_BLOB_NAME_BYTES, DEFAULT_MAX_BLOB_OBJECT_BYTES,

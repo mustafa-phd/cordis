@@ -300,27 +300,9 @@ impl WasmRpcCallerContext {
   pub(super) fn deny(&self, k: &str, t: &str, f: &str) -> String {
     format_capability_denial_with_source(self.plugin_name(), k, t, f, self.capability_source)
   }
-  pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
-    self.check_set("event", ev, "allowed_events", |c| &c.allowed_events)
-  }
-  pub fn check_inject_capability(&self, service: &str) -> Result<(), String> {
-    self.check_set("injected service", service, "inject", |c| &c.allowed_inject)
-  }
   #[inline]
   pub fn is_env_key_allowed(&self, k: &str) -> bool {
     self.capabilities.as_deref().is_none_or(|c| c.allowed_env.contains(k))
-  }
-  pub fn check_env_key(&self, k: &str) -> Result<(), String> {
-    self.check_set("env key", k, "allowed_env", |c| &c.allowed_env)
-  }
-  pub fn check_kv_store(&self, s: &str) -> Result<(), String> {
-    self.check_set("kv store", s, "allowed_kv_stores", |c| &c.allowed_kv_stores)
-  }
-  pub fn check_blob_container(&self, container: &str) -> Result<(), String> {
-    self.check_set("blob container", container, "allowed_blob_containers", |c| &c.allowed_blob_containers)
-  }
-  pub fn check_sql_database(&self, database: &str) -> Result<(), String> {
-    self.check_set("sql database", database, "allowed_sql_databases", |c| &c.allowed_sql_databases)
   }
   #[inline]
   pub fn check_messaging_connect(&self, broker_name: &str) -> Result<(), String> {
@@ -342,9 +324,6 @@ impl WasmRpcCallerContext {
   #[inline]
   pub fn has_outbound_http_capability(&self) -> bool {
     self.capabilities.as_deref().is_none_or(|c| !c.allowed_outbound_hosts().is_empty())
-  }
-  pub fn check_variable(&self, k: &str) -> Result<(), String> {
-    self.check_set("variable", k, "allowed_variables", |c| &c.allowed_variables)
   }
   pub fn next_event_hops(&self, ev: &str) -> Result<u8, String> {
     self.active_event_hops().checked_add(1).filter(|&h| h <= self.max_event_hops()).ok_or_else(|| format!("event hop limit exceeded: max {} hops allowed for \"{ev}\"", self.max_event_hops()))
@@ -382,6 +361,24 @@ impl WasmRpcCallerContext {
     Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).allowed_messaging_topics = v;
     self
   }
+}
+macro_rules! caller_cap_checks {
+  ($($fn:ident => ($kind:literal, $hint:literal, $field:ident));+ $(;)?) => {
+    impl WasmRpcCallerContext {
+      $(pub fn $fn(&self, target: &str) -> Result<(), String> {
+        self.check_set($kind, target, $hint, |c| &c.$field)
+      })+
+    }
+  };
+}
+caller_cap_checks! {
+  check_event_capability => ("event", "allowed_events", allowed_events);
+  check_inject_capability => ("injected service", "inject", allowed_inject);
+  check_env_key => ("env key", "allowed_env", allowed_env);
+  check_kv_store => ("kv store", "allowed_kv_stores", allowed_kv_stores);
+  check_blob_container => ("blob container", "allowed_blob_containers", allowed_blob_containers);
+  check_sql_database => ("sql database", "allowed_sql_databases", allowed_sql_databases);
+  check_variable => ("variable", "allowed_variables", allowed_variables);
 }
 macro_rules! caller_cap_setters {
   ($($fn:ident => $field:ident);+ $(;)?) => {
