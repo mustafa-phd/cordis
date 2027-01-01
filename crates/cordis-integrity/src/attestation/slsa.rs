@@ -31,7 +31,7 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   u32::try_from(crate::ascii::parse_ascii_u64(bytes)?).ok()
 }
 
-pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
+pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, &[u8])> {
   let b = ts.as_bytes();
   if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
     return None;
@@ -59,6 +59,7 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
     return None;
   }
   let mut idx = 19;
+  let mut frac: &[u8] = &[];
   if b.get(idx) == Some(&b'.') {
     idx += 1;
     let frac_start = idx;
@@ -68,6 +69,11 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
     if idx == frac_start {
       return None;
     }
+    let mut frac_end = idx;
+    while frac_end > frac_start && b[frac_end - 1] == b'0' {
+      frac_end -= 1;
+    }
+    frac = &b[frac_start..frac_end];
   }
   let offset_secs: i64 = match &b[idx..] {
     [b'Z' | b'z'] => 0,
@@ -85,10 +91,10 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
   if second == 60 && utc_minute_secs.rem_euclid(86_400) != 86_340 {
     return None;
   }
-  Some(utc_minute_secs + i64::from(second.min(59)))
+  Some((utc_minute_secs + i64::from(second.min(59)), frac))
 }
 
-pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<i64, IntegrityError> {
+pub(super) fn validate_rfc3339_timestamp<'a>(ts: &'a str, field: &'static str) -> Result<(i64, &'a [u8]), IntegrityError> {
   check_bounded_str(ts.len(), MAX_SLSA_TIMESTAMP_BYTES, field, Some("SLSA metadata timestamp cannot be empty"))?;
   parse_rfc3339_unix_secs(ts).ok_or_else(|| ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")))
 }
@@ -102,7 +108,7 @@ pub(super) fn verify_timestamp_freshness(
   let Some(ts) = timestamp else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
   };
-  let Some(ts_secs) = parse_rfc3339_unix_secs(ts) else {
+  let Some((ts_secs, _)) = parse_rfc3339_unix_secs(ts) else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} invalid {field_name} timestamp: {ts:?}")));
   };
   let ts_i128 = i128::from(ts_secs);
@@ -263,12 +269,12 @@ impl InTotoPredicate for SlsaProvenanceV1 {
       if let Some(inv_id) = meta.invocation_id.as_deref() {
         check_bounded_str(inv_id.len(), MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))?;
       }
-      let started_secs = meta.started_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.startedOn")).transpose()?;
-      let finished_secs = meta.finished_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.finishedOn")).transpose()?;
-      if let (Some(started), Some(finished)) = (started_secs, finished_secs)
-        && finished < started
+      let started = meta.started_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.startedOn").map(|v| (ts, v))).transpose()?;
+      let finished = meta.finished_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.finishedOn").map(|v| (ts, v))).transpose()?;
+      if let (Some((started_raw, started_ts)), Some((finished_raw, finished_ts))) = (started, finished)
+        && finished_ts < started_ts
       {
-        return Err(ser_err(format!("SLSA metadata.finishedOn precedes startedOn: finished={finished}, started={started}")));
+        return Err(ser_err(format!("SLSA metadata.finishedOn precedes startedOn: finished={finished_raw:?}, started={started_raw:?}")));
       }
     }
     for (list, label) in [
