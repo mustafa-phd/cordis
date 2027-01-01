@@ -61,6 +61,7 @@ pub struct WasmStoreState {
   pub(super) allow_outbound_udp: bool,
   pub(super) allow_monotonic_clock: bool,
   pub(super) allow_random: bool,
+  pub(super) confined_clock_pollable_parents: [Option<u32>; 2],
   pub(super) wasi_transient_resources: WasiTransientResourceTracker,
   pub(super) dep_instances: Vec<wasmtime::component::Instance>,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -275,6 +276,7 @@ impl WasmStoreState {
       allow_outbound_udp,
       allow_monotonic_clock: wp.allow_monotonic_clock,
       allow_random: wp.allow_random,
+      confined_clock_pollable_parents: [None, None],
       wasi_transient_resources: WasiTransientResourceTracker::default(),
       dep_instances: Vec::new(),
       #[cfg(feature = "wasi-http")]
@@ -392,7 +394,8 @@ impl WasmStoreState {
   }
   #[inline]
   pub(super) fn live_wasi_handles(&self) -> usize {
-    self.wasi_table.len()
+    let cached_parents = self.confined_clock_pollable_parents.iter().filter(|p| p.is_some()).count();
+    self.wasi_table.len().saturating_sub(cached_parents)
   }
   pub fn ctx(&self) -> &Context {
     &self.ctx

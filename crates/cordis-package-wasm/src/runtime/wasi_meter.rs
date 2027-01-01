@@ -47,8 +47,16 @@ impl Pollable for ConfinedClockPollable {
 }
 
 fn push_confined_clock_pollable(state: &mut WasmStoreState, ready: bool) -> wasmtime::Result<Resource<io::poll::Pollable>> {
-  let inner = state.wasi_table.push(ConfinedClockPollable { ready })?;
-  wasi_subscribe(&mut state.wasi_table, inner)
+  let slot = usize::from(ready);
+  let parent_rep = match state.confined_clock_pollable_parents[slot] {
+    Some(rep) => rep,
+    None => {
+      let rep = state.wasi_table.push(ConfinedClockPollable { ready })?.rep();
+      state.confined_clock_pollable_parents[slot] = Some(rep);
+      rep
+    }
+  };
+  wasi_subscribe(&mut state.wasi_table, Resource::<ConfinedClockPollable>::new_borrow(parent_rep))
 }
 
 impl MeteredWasi<'_> {
