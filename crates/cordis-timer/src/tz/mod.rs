@@ -38,22 +38,6 @@ impl DstPolicy {
     Self { fold, ..self }
   }
 }
-macro_rules! impl_validated_serde {
-  ($($ty:ty),+ $(,)?) => {
-    $(
-      impl Serialize for $ty {
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-          Self::serialize(self, s)
-        }
-      }
-      impl<'de> Deserialize<'de> for $ty {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-          Self::deserialize(d)?.validate().map_err(serde::de::Error::custom)
-        }
-      }
-    )+
-  };
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub enum DstTransition {

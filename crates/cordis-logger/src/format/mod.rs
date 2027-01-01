@@ -137,8 +137,8 @@ macro_rules! reserved_json_keys {
 const RESERVED_JSON_KEY_ERRS: [(&str, &str); 11] =
   reserved_json_keys!("span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name",);
 
-const fn const_str_eq(a: &str, b: &str) -> bool {
-  let (a, b) = (a.as_bytes(), b.as_bytes());
+#[inline(always)]
+pub(super) const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
   if a.len() != b.len() {
     return false;
   }
@@ -150,6 +150,10 @@ const fn const_str_eq(a: &str, b: &str) -> bool {
     i += 1;
   }
   true
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+  const_bytes_eq(a.as_bytes(), b.as_bytes())
 }
 
 macro_rules! dup_key_table {
@@ -297,18 +301,24 @@ fn fast_str_eq(a: &str, b: &str) -> bool {
 
 #[cfg(feature = "json")]
 #[inline(always)]
-fn json_keys_eq(a: &JsonFormatOptions, b: &JsonFormatOptions) -> bool {
-  fast_str_eq(a.sn_key, b.sn_key)
-    && fast_str_eq(a.timestamp_key, b.timestamp_key)
-    && fast_str_eq(a.name_key, b.name_key)
-    && fast_str_eq(a.type_key, b.type_key)
-    && fast_str_eq(a.level_key, b.level_key)
-    && fast_str_eq(a.args_key, b.args_key)
-    && match (a.bindings_key, b.bindings_key) {
+fn json_keys_match(core: [&str; 6], bindings: Option<&str>, opts: &JsonFormatOptions) -> bool {
+  fast_str_eq(core[0], opts.sn_key)
+    && fast_str_eq(core[1], opts.timestamp_key)
+    && fast_str_eq(core[2], opts.name_key)
+    && fast_str_eq(core[3], opts.type_key)
+    && fast_str_eq(core[4], opts.level_key)
+    && fast_str_eq(core[5], opts.args_key)
+    && match (bindings, opts.bindings_key) {
       (None, None) => true,
       (Some(x), Some(y)) => fast_str_eq(x, y),
       _ => false,
     }
+}
+
+#[cfg(feature = "json")]
+#[inline(always)]
+fn json_keys_eq(a: &JsonFormatOptions, b: &JsonFormatOptions) -> bool {
+  json_keys_match(a.core_keys(), a.bindings_key, b)
 }
 
 #[cfg(feature = "json")]
@@ -324,17 +334,7 @@ struct CachedJsonSchema {
 impl CachedJsonSchema {
   #[inline(always)]
   fn matches(&self, opts: &JsonFormatOptions) -> bool {
-    fast_str_eq(self.core[0], opts.sn_key)
-      && fast_str_eq(self.core[1], opts.timestamp_key)
-      && fast_str_eq(self.core[2], opts.name_key)
-      && fast_str_eq(self.core[3], opts.type_key)
-      && fast_str_eq(self.core[4], opts.level_key)
-      && fast_str_eq(self.core[5], opts.args_key)
-      && match (self.bindings, opts.bindings_key) {
-        (None, None) => true,
-        (Some(a), Some(b)) => fast_str_eq(a, b),
-        _ => false,
-      }
+    json_keys_match(self.core, self.bindings, opts)
   }
 }
 

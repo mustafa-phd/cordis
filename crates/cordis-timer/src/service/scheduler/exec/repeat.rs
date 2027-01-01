@@ -3,7 +3,7 @@ use super::{
   should_stop_repeat, start_and_invoke,
 };
 use crate::service::handle::{
-  ActiveCancelHandle, FLAG_CANCELLED, FLAG_EVICTED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobState, NONE_TS, release_allow_all_counter, try_acquire_allow_all, wait_until,
+  ActiveCancelHandle, FLAG_CANCELLED, FLAG_EVICTED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobState, NONE_TS, release_allow_all_counter, signal_once, try_acquire_allow_all, wait_until,
 };
 use crate::service::scheduler::{
   DrainedStep, EvictedJob, JobBody, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, RepeatSpec, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, check_cancelled_or_disposed, is_context_live,
@@ -178,7 +178,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       rb.run_gen = rb.run_gen.wrapping_add(1);
       let run_gen = rb.run_gen;
       let mode = if let Some(prev) = rb.active_cancel.take() {
-        prev.signal_preempt();
+        signal_once(&prev.inner.preempted, &prev.inner.preempt_notify);
         let handle = ActiveCancelHandle::new(run_gen);
         rb.active_cancel = Some(handle.clone());
         RepeatDispatchMode::CancelOtherChained { prev, handle, resched_gen, was_cron_backoff }
@@ -323,7 +323,7 @@ impl Drop for RepeatRunGuard {
         }
       }
       RepeatGuardKind::CancelOther(h) => {
-        if !self.completed && !h.is_preempted() {
+        if !self.completed && !h.inner.preempted.load(Ordering::Acquire) {
           Arc::clone(self.sched.shard_for_id(self.state.id)).run_drained(Some(&self.sched), |shard, inner| {
             if let Some((slot, job)) = inner.get_mut_by_id(self.state.id)
               && let JobBody::Repeat(rb) = &mut job.body
@@ -337,7 +337,7 @@ impl Drop for RepeatRunGuard {
             DrainedStep::new(())
           });
         }
-        h.signal_finished();
+        signal_once(&h.inner.finished, &h.inner.finish_notify);
         self.sched.dec_running(self.sched.shard_for_id(self.state.id));
       }
       RepeatGuardKind::AllowAll => {
@@ -458,9 +458,9 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
         Some(ResolvedCancelOther { run_number, started_at, timeout_at, job_ctx, fut_or_out: Err(fut), start_gen })
       }
       CancelOtherInit::Chained { scheduled_ms, next_ms, prev } => {
-        wait_until(prev.finish_notify(), || prev.is_finished()).await;
+        wait_until(&prev.inner.finish_notify, || prev.inner.finished.load(Ordering::Acquire)).await;
         let shard = Arc::clone(guard.sched.shard_for_id(guard.state.id));
-        let task_opt = (!run.handle.is_preempted())
+        let task_opt = (!run.handle.inner.preempted.load(Ordering::Acquire))
           .then(|| {
             lock(&shard.inner).get_mut_by_id(guard.state.id).and_then(|(_, j)| match &mut j.body {
               JobBody::Repeat(rb) if rb.run_gen == run.handle.run_gen => rb.task_fn.take(),
@@ -531,9 +531,9 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
       let res = match fut_or_out {
         Ok(out) => Ok(out),
         Err(mut fut) => {
-          let mut pn = pin!(run.handle.preempt_notify().notified());
+          let mut pn = pin!(run.handle.inner.preempt_notify.notified());
           pn.as_mut().enable();
-          let poll_int = |cx: &mut std::task::Context<'_>| if run.handle.is_preempted() || pn.as_mut().poll(cx).is_ready() { Poll::Ready(()) } else { Poll::Pending };
+          let poll_int = |cx: &mut std::task::Context<'_>| if run.handle.inner.preempted.load(Ordering::Acquire) || pn.as_mut().poll(cx).is_ready() { Poll::Ready(()) } else { Poll::Pending };
           let r = run_guarded_poll_with_interrupt(&guard.sched, &guard.state, &task_ctx, (timeout_at, start_gen), job_ctx.as_ref(), |cx| fut.as_mut().poll(cx), poll_int).await;
           if r.is_err() {
             finish_cooperative_cancel(job_ctx.as_ref(), guard.state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;

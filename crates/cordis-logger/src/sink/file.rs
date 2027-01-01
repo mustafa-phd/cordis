@@ -37,24 +37,13 @@ fn parse_digits(b: &[u8]) -> Option<u32> {
   }
   Some(v)
 }
-const fn days_in_month(y: i64, m: u32) -> u32 {
-  match m {
-    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-    4 | 6 | 9 | 11 => 30,
-    2 => {
-      if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
-        29
-      } else {
-        28
-      }
-    }
-    _ => 0,
-  }
-}
 fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
   let (y, m, d) = (i64::from(parse_digits(&sb[0..4])?), parse_digits(&sb[5..7])?, parse_digits(&sb[8..10])?);
-  let max_d = days_in_month(y, m);
-  if max_d == 0 || d == 0 || d > max_d {
+  if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    return None;
+  }
+  let days = cordis_integrity::days_from_civil(y, m, d);
+  if cordis_integrity::civil_from_days(days) != (y, m as u8, d as u8) {
     return None;
   }
   let hour = if sb.len() >= 13 { parse_digits(&sb[11..13])? } else { 0 };
@@ -62,7 +51,7 @@ fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
   if hour >= 24 || min >= 60 {
     return None;
   }
-  let secs = cordis_integrity::days_from_civil(y, m, d).checked_mul(86_400)?.checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60)?;
+  let secs = days.checked_mul(86_400)?.checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60)?;
   u64::try_from(secs).ok()?.checked_mul(1_000)
 }
 fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Vec<(CachedArchive, bool)>, bool)> {
@@ -268,25 +257,24 @@ impl FileState {
     let (stamp, mut scanned) = (std::str::from_utf8(&sb[..sl]).map_err(|_| invalid("invalid archive date"))?, false);
     for _ in 0..64 {
       let cand = format!("{}.{stamp}.{seq:06}", self.file_name);
-      match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
-        Ok(()) => {
-          sync_dir(&self.dir)?;
-          self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-          return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+      let renamed = match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
           Err(me) if me.kind() == io::ErrorKind::NotFound => {
             self.dir.rename(&self.file_name, &self.dir, &cand)?;
-            sync_dir(&self.dir)?;
-            self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-            return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
+            true
           }
-          Ok(_) => {}
+          Ok(_) => false,
           Err(me) => return Err(me),
         },
         Err(e) => return Err(e),
+      };
+      if renamed {
+        sync_dir(&self.dir)?;
+        self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
+        return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
       }
       if !std::mem::replace(&mut scanned, true) {
         seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|(a, _)| a.stamp == sb).map(|(a, _)| a.seq).max().unwrap_or(seq).max(seq);

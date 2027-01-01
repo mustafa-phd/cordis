@@ -38,6 +38,61 @@ macro_rules! define_string_error {
     impl std::error::Error for $name {}
   };
 }
+macro_rules! impl_validated_serde {
+  (@validate $val:expr) => {
+    $val.validate()
+  };
+  (@validate $val:expr, $method:ident) => {
+    $val.$method()
+  };
+  ($($ty:ty $(: $method:ident)?),+ $(,)?) => {
+    $(
+      impl serde::Serialize for $ty {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+          Self::serialize(self, s)
+        }
+      }
+      impl<'de> serde::Deserialize<'de> for $ty {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+          impl_validated_serde!(@validate Self::deserialize(d)? $(, $method)?).map_err(serde::de::Error::custom)
+        }
+      }
+    )+
+  };
+}
+macro_rules! impl_into_custom_trigger {
+  ($($ty:ty),+ $(,)?) => {
+    $(
+      impl $ty {
+        /// Converts this trigger into a [`crate::trigger::CustomTrigger`].
+        pub fn into_custom(self) -> crate::trigger::CustomTrigger {
+          crate::trigger::CustomTrigger::new(self)
+        }
+      }
+      impl From<$ty> for crate::trigger::CustomTrigger {
+        fn from(trigger: $ty) -> Self {
+          trigger.into_custom()
+        }
+      }
+    )+
+  };
+}
+macro_rules! impl_apply_timezone_options {
+  () => {
+    #[cfg(feature = "cron-tz")]
+    fn apply_timezone_options(&self, timezone: Option<&crate::tz::CronTimeZone>, dst_policy: Option<crate::tz::DstPolicy>) -> Result<Option<crate::trigger::CustomTrigger>, crate::cron::CronError> {
+      ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
+      let mut updated = self.clone();
+      if let Some(tz) = timezone {
+        updated = updated.with_timezone(tz.clone())?;
+      }
+      if let Some(policy) = dst_policy {
+        updated = updated.with_dst_policy(policy);
+      }
+      Ok(Some(updated.into_custom()))
+    }
+  };
+}
 
 pub(crate) use cordis_integrity::{civil_from_days, days_from_civil};
 
