@@ -5498,3 +5498,29 @@ async fn local_walk_ignore_hidden_and_hierarchical_gitignore_with_glob_and_confi
     assert!(!glob_rels.iter().any(|p| p == "top.rs" || p == "target/gen.rs" || p == ".hidden_dir/inside.rs"), "glob_with leaked ignored/hidden rs files: {glob_rels:?}");
   }
 }
+
+#[tokio::test]
+async fn local_walk_gitignore_trailing_globstar_descendant_only_and_dir_pruning() {
+  let root = TestDir::new("local-walk-gitignore-globstar");
+  root.write(".gitignore", concat!("build/**\n", "!build/keep.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "out/**\n", "!out/sub/\n", "!out/sub/keep.txt\n", "pruned/\n", "!pruned/keep.txt\n",));
+  root.write("build/keep.txt", "kept");
+  root.write("build/drop.txt", "dropped");
+  root.write("sub/dist/keep.txt", "kept");
+  root.write("sub/dist/drop.txt", "dropped");
+  root.write("out/sub/keep.txt", "kept");
+  root.write("out/sub/drop.txt", "dropped");
+  root.write("pruned/keep.txt", "pruned");
+
+  let unconfined = local_fs();
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  for client in [&unconfined, &confined] {
+    let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+    for expected in ["build/keep.txt", "sub/dist/keep.txt", "out/sub/keep.txt"] {
+      assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in local gitignore walk, got {rels:?}");
+    }
+    for skipped in ["build/drop.txt", "sub/dist/drop.txt", "out/sub/drop.txt", "pruned", "pruned/keep.txt"] {
+      assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored in local walk, got {rels:?}");
+    }
+  }
+}

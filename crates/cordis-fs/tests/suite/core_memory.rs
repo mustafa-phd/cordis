@@ -3833,3 +3833,89 @@ async fn walk_ignore_hidden_and_hierarchical_gitignore_memory_and_serde() {
   assert!(!both.iter().any(|p| p == "build" || p == "debug.log" || p == "src/old.bak"), "gitignore rules not applied with ignore_hidden: {both:?}");
   assert!(both.contains(&"important.log".to_owned()) && both.contains(&"src/debug.log".to_owned()) && both.contains(&"docs/build".to_owned()));
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_gitignore_trailing_globstar_matches_descendants_only() {
+  let fs = mounted_mem();
+  mkdirs(
+    &fs,
+    &[
+      "memory:///gi/build/inner", "memory:///gi/dist", "memory:///gi/sub/dist", "memory:///gi/out/sub", "memory:///gi/out/other", "memory:///gi/pkg/cache/nested", "memory:///gi/pruned",
+      "memory:///gi/multi", "memory:///gi/a/deepmulti", "memory:///gi/esc", "memory:///gi/esc2", "memory:///gi/sub/keep", "memory:///gi/wild/x/gen", "memory:///gi2/build", "memory:///gi2/sub/build",
+    ],
+  )
+  .await;
+  writes(
+    &fs,
+    &[
+      (
+        "memory:///gi/.gitignore",
+        concat!(
+          "build/**\n", "!build/keep.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "out/**\n", "!out/sub/\n", "!out/sub/keep.txt\n", "**/cache/**\n", "!pkg/cache/nested/\n",
+          "!pkg/cache/nested/keep.txt\n", "pruned/\n", "!pruned/keep.txt\n", "multi/**/**\n", "!multi/keep.txt\n", "**/deepmulti/**/**\n", "!a/deepmulti/keep.txt\n", "esc/\\*\\*\n", "esc2/\\**\n",
+          "*.tmp\n", "!**/keep/**\n", "keepfile\n", "!**/keepfile/**\n", "wild/*/gen/**\n", "!wild/x/gen/keep.txt\n",
+        ),
+      ),
+      ("memory:///gi/build/keep.txt", "kept"),
+      ("memory:///gi/build/drop.txt", "dropped"),
+      ("memory:///gi/build/inner/drop2.txt", "dropped"),
+      ("memory:///gi/dist/drop.txt", "dropped"),
+      ("memory:///gi/sub/dist/keep.txt", "kept"),
+      ("memory:///gi/sub/dist/drop.txt", "dropped"),
+      ("memory:///gi/out/sub/keep.txt", "kept"),
+      ("memory:///gi/out/sub/drop.txt", "dropped"),
+      ("memory:///gi/out/other/drop.txt", "dropped"),
+      ("memory:///gi/pkg/cache/drop.txt", "dropped"),
+      ("memory:///gi/pkg/cache/nested/keep.txt", "kept"),
+      ("memory:///gi/pkg/cache/nested/drop.txt", "dropped"),
+      ("memory:///gi/pruned/keep.txt", "still-pruned"),
+      ("memory:///gi/multi/keep.txt", "kept"),
+      ("memory:///gi/multi/drop.txt", "dropped"),
+      ("memory:///gi/a/deepmulti/keep.txt", "kept"),
+      ("memory:///gi/a/deepmulti/drop.txt", "dropped"),
+      ("memory:///gi/esc/**", "escaped-literal"),
+      ("memory:///gi/esc/other.txt", "kept"),
+      ("memory:///gi/esc2/*star", "escaped-first-star"),
+      ("memory:///gi/esc2/plain.txt", "kept"),
+      ("memory:///gi/sub/drop.tmp", "dropped"),
+      ("memory:///gi/sub/keep.tmp", "dropped"),
+      ("memory:///gi/sub/keep/reinc.tmp", "kept"),
+      ("memory:///gi/sub/keepfile", "stays-ignored"),
+      ("memory:///gi/wild/x/gen/keep.txt", "kept"),
+      ("memory:///gi/wild/x/gen/drop.txt", "dropped"),
+      ("memory:///gi2/.gitignore", "**/build/**\n!sub/build/keep.txt\n"),
+      ("memory:///gi2/build/drop.txt", "dropped"),
+      ("memory:///gi2/sub/build/keep.txt", "kept"),
+      ("memory:///gi2/sub/build/drop.txt", "dropped"),
+    ],
+  )
+  .await;
+
+  let gi2_rels: Vec<_> = fs.walk_with("memory:///gi2/", WalkOptions::default().gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+  assert!(gi2_rels.iter().any(|p| p == "sub/build/keep.txt"), "expected sub/build/keep.txt, got {gi2_rels:?}");
+  assert!(!gi2_rels.iter().any(|p| p == "build/drop.txt" || p == "sub/build/drop.txt"), "expected build drops ignored, got {gi2_rels:?}");
+
+  let rels: Vec<_> = fs.walk_with("memory:///gi/", WalkOptions::default().gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+
+  for expected in [
+    "build/keep.txt", "sub/dist/keep.txt", "out/sub/keep.txt", "pkg/cache/nested/keep.txt", "multi/keep.txt", "a/deepmulti/keep.txt", "esc/other.txt", "esc2/plain.txt", "sub/keep/reinc.tmp",
+    "wild/x/gen/keep.txt",
+  ] {
+    assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in gitignore walk, got {rels:?}");
+  }
+  for skipped in [
+    "build/drop.txt", "build/inner", "build/inner/drop2.txt", "dist/drop.txt", "sub/dist/drop.txt", "out/sub/drop.txt", "out/other", "out/other/drop.txt", "pkg/cache/drop.txt",
+    "pkg/cache/nested/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt", "a/deepmulti/drop.txt", "esc/**", "esc2/*star", "sub/drop.tmp", "sub/keep.tmp", "sub/keepfile", "wild/x/gen/drop.txt",
+  ] {
+    assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored, got {rels:?}");
+  }
+
+  // Non-gitignore GlobMatcher semantics remain unchanged (trailing `/**` still matches directory prefix itself).
+  let direct = GlobMatcher::new(["build/**"]);
+  assert!(direct.is_match("build") && direct.is_match("build/a.txt"));
+  let any_depth = GlobMatcher::try_new(["**/build/**"]).unwrap();
+  assert!(any_depth.is_match("build") && any_depth.is_match("sub/build") && any_depth.is_match("sub/build/a.txt"));
+  let multi_any = GlobMatcher::new(["**/build/**/**"]);
+  assert!(multi_any.is_match("build") && multi_any.is_match("sub/build") && multi_any.is_match("sub/build/a.txt"));
+}
