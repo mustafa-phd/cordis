@@ -1,4 +1,4 @@
-use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, ps, sv, wr};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, gen_key, ps, sv, wr};
 use cordis_cli::{
   CliAction, DEFAULT_SIGNING_KEY_ENV, EncryptedSecretKeyFileEnvelope, KeyAction, KeyInspectOptions, KeyPasswdOptions, KeyPublicKeyOptions, KeygenOptions, KeygenRole, NEW_KEY_PASSWORD_ENV,
   SECRET_KEY_FILE_VERSION, SECRET_KEY_FILE_VERSION_V2, SecretKeyFileEnvelope, SecretKeySource, Shell, SignWasmOptions, TrustAction, TrustAddOptions, TrustApplyOptions, TrustInitOptions,
@@ -1130,4 +1130,142 @@ fn key_passwd_detects_canonical_in_place_targets_without_force() {
     ),
     "refusing to overwrite",
   );
+}
+
+#[test]
+fn trust_cli_delegations_inspect_add_remove_clear_and_signed_updates() {
+  let dir = TestProject::new("trust-delegations-cli");
+  let store_path = dir.path().join("team.trust.postcard");
+  let root_k = gen_key(&dir, "root", KeygenRole::Root, None, false).unwrap();
+  let plugin_k = gen_key(&dir, "plugin", KeygenRole::WasmPlugin, None, false).unwrap();
+
+  run_trust_init(&TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_k.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: false,
+    json: false,
+  })
+  .unwrap();
+  run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&plugin_k.public_key_path),
+    role: Some("wasm-plugin".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: None,
+    key_env: None,
+    password_stdin: false,
+    expires_at: None,
+    out_path: None,
+    json: false,
+  })
+  .unwrap();
+
+  // 1. Parse and run `cordis trust delegate-add` on v0 store directly.
+  let kid_hex = plugin_k.key_id.to_hex();
+  let act = parse_args(
+    &[
+      "trust".into(),
+      "delegate-add".into(),
+      ps(&store_path),
+      "--name".into(),
+      "team-alpha".into(),
+      "--role".into(),
+      "wasm-plugin".into(),
+      "--key-id".into(),
+      kid_hex.clone(),
+      "--path".into(),
+      "alpha-*".into(),
+      "--terminating".into(),
+    ],
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  let CliAction::Trust(trust_act) = act else { panic!("expected Trust action") };
+  let out = run_trust(&trust_act).unwrap();
+  assert!(out.to_string().contains("delegate-add"));
+
+  // 2. Inspect exposes delegations in both Display and JSON output.
+  let insp = run_trust_inspect(&TrustInspectOptions { store_path: ps(&store_path), json: true }).unwrap();
+  assert_eq!(insp.delegations.len(), 1);
+  assert_eq!(insp.delegations[0].name, "team-alpha");
+  assert_eq!(insp.delegations[0].roles, vec!["WASM_PLUGIN".to_owned()]);
+  assert_eq!(insp.delegations[0].key_ids, vec![plugin_k.key_id]);
+  assert_eq!(insp.delegations[0].path_patterns, vec!["alpha-*".to_owned()]);
+  assert!(insp.delegations[0].terminating);
+  let disp = insp.to_string();
+  assert!(disp.contains("Delegations: 1") && disp.contains("team-alpha") && disp.contains("alpha-*") && disp.contains("terminating=true"), "unexpected display:\n{disp}");
+  #[cfg(feature = "json")]
+  {
+    let jv: serde_json::Value = serde_json::to_value(&insp).unwrap();
+    assert_eq!(jv["delegations"][0]["name"], "team-alpha");
+    assert_eq!(jv["delegations"][0]["terminating"], true);
+    assert_eq!(jv["delegations"][0]["path_patterns"][0], "alpha-*");
+  }
+
+  // 3. Signed v1 update adding a hash-prefix delegation via --root-key + --out + apply.
+  let upd_path = dir.path().join("v1-del.update");
+  let add_v1 = parse_args(
+    &[
+      "trust".into(),
+      "delegate-add".into(),
+      ps(&store_path),
+      "--name".into(),
+      "bin-0".into(),
+      "--key-id".into(),
+      kid_hex.clone(),
+      "--hash-prefix".into(),
+      "0a".into(),
+      "--root-key".into(),
+      ps(&root_k.secret_key_path),
+      "--expires-at".into(),
+      "9999999999".into(),
+      "--out".into(),
+      ps(&upd_path),
+    ],
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  let CliAction::Trust(add_v1_act) = add_v1 else { panic!("expected Trust action") };
+  run_trust(&add_v1_act).unwrap();
+  run_trust_apply(&TrustApplyOptions { store_path: ps(&store_path), update_path: ps(&upd_path), now: Some(2_000), json: false }).unwrap();
+  let insp_v1 = run_trust_inspect(&TrustInspectOptions { store_path: ps(&store_path), json: false }).unwrap();
+  assert_eq!((insp_v1.version, insp_v1.delegations.len()), (1, 2));
+  assert_eq!(insp_v1.delegations[1].path_hash_prefixes, vec!["0a".to_owned()]);
+
+  // 4. Signed v2 delegate-remove removes one rule; unknown rule fails.
+  let rem_bad =
+    parse_args(&["trust".into(), "delegate-remove".into(), ps(&store_path), "--name".into(), "nonexistent".into(), "--root-key".into(), ps(&root_k.secret_key_path)], WorkerConfig::default()).unwrap();
+  let CliAction::Trust(rem_bad_act) = rem_bad else { panic!("expected Trust action") };
+  assert_err_contains(run_trust(&rem_bad_act), "not found");
+
+  let rem_ok =
+    parse_args(&["trust".into(), "delegate-remove".into(), ps(&store_path), "--name".into(), "team-alpha".into(), "--root-key".into(), ps(&root_k.secret_key_path)], WorkerConfig::default()).unwrap();
+  let CliAction::Trust(rem_ok_act) = rem_ok else { panic!("expected Trust action") };
+  run_trust(&rem_ok_act).unwrap();
+  let insp_v2 = run_trust_inspect(&TrustInspectOptions { store_path: ps(&store_path), json: false }).unwrap();
+  assert_eq!((insp_v2.version, insp_v2.delegations.len()), (2, 1));
+  assert_eq!(insp_v2.delegations[0].name, "bin-0");
+
+  // 5. Signed v3 delegate-clear empties all delegations.
+  let clr = parse_args(&["trust".into(), "delegate-clear".into(), ps(&store_path), "--root-key".into(), ps(&root_k.secret_key_path)], WorkerConfig::default()).unwrap();
+  let CliAction::Trust(clr_act) = clr else { panic!("expected Trust action") };
+  run_trust(&clr_act).unwrap();
+  let insp_v3 = run_trust_inspect(&TrustInspectOptions { store_path: ps(&store_path), json: false }).unwrap();
+  assert_eq!((insp_v3.version, insp_v3.delegations.len()), (3, 0));
+
+  // 6. Both --path and --hash-prefix rejected at parse time.
+  assert!(
+    parse_args(
+      &["trust".into(), "delegate-add".into(), ps(&store_path), "--name".into(), "bad".into(), "--key-id".into(), kid_hex, "--path".into(), "a*".into(), "--hash-prefix".into(), "ff".into()],
+      WorkerConfig::default(),
+    )
+    .is_err()
+  );
+  assert!(show_command_help("trust delegate-add").unwrap().contains("--path"));
 }

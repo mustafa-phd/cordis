@@ -912,3 +912,101 @@ async fn provenance_build_validates_signing_keys_upfront_before_running_commands
   assert!(!marker_b.exists(), "plugin b build command must NOT run when provenance key is missing");
   assert!(!out_a.exists() && !out_b.exists(), "no .wasm files may be written on provenance key preflight failure");
 }
+
+#[tokio::test]
+async fn cli_slsa_provenance_finished_on_and_freshness_policy_in_verify_and_run() {
+  use std::collections::BTreeMap;
+
+  use cordis_cli::{CliAction, OciAction, RunWasmOptions, WorkerConfig, parse_args, run_wasm_command_with_io};
+  use cordis_integrity::{DsseEnvelope, PathDelegation, SlsaProvenanceV1};
+  use cordis_package_wasm::sign_wasm_slsa_provenance_at;
+
+  // 1. CLI parser accepts --provenance-max-age and --provenance-min-finished-on on verify-wasm, run (config & wasm), dev, and oci pull.
+  let CliAction::VerifyWasm(vw) = parse_args(
+    &["verify-wasm".into(), "a.wasm".into(), "--trust-key".into(), "k.pk".into(), "--provenance-max-age".into(), "120".into(), "--provenance-min-finished-on".into(), "1700000000".into()],
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected VerifyWasm")
+  };
+  assert_eq!((vw.provenance_max_age_secs, vw.provenance_min_finished_on_unix_secs), (Some(120), Some(1_700_000_000)));
+
+  let CliAction::RunWasm(rw) =
+    parse_args(&["run".into(), "--provenance-max-age".into(), "300".into(), "--provenance-min-finished-on".into(), "1700000005".into(), "a.wasm".into()], WorkerConfig::default()).unwrap()
+  else {
+    panic!("expected RunWasm")
+  };
+  assert_eq!((rw.provenance_max_age_secs, rw.provenance_min_finished_on_unix_secs), (Some(300), Some(1_700_000_005)));
+
+  let CliAction::Run(rc) =
+    parse_args(&["run".into(), "cordis.yml".into(), "--provenance-max-age".into(), "600".into(), "--provenance-min-finished-on".into(), "1700000010".into()], WorkerConfig::default()).unwrap()
+  else {
+    panic!("expected Run")
+  };
+  assert_eq!((rc.config.provenance_max_age_secs, rc.config.provenance_min_finished_on_unix_secs), (Some(600), Some(1_700_000_010)));
+
+  let CliAction::Oci(OciAction::Pull(op)) = parse_args(
+    &["oci".into(), "pull".into(), "ghcr.io/org/plug:v1".into(), "--provenance-max-age".into(), "90".into(), "--provenance-min-finished-on".into(), "1700000020".into()],
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected Oci Pull")
+  };
+  assert_eq!((op.provenance_max_age_secs, op.provenance_min_finished_on_unix_secs), (Some(90), Some(1_700_000_020)));
+
+  // 2. sign-wasm --provenance emits RFC 3339 UTC finishedOn and passes verify-wasm freshness check.
+  let dir = TestProject::new("cli-slsa-freshness");
+  let wasm_path = dir.write_file("allowed-plug.wasm", VALID_COMPONENT_WASM);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let sk_path = dir.write_file("wasm.sk", kp.secret_key().try_to_bytes().unwrap());
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust.add_delegation(PathDelegation::new("allow-plug", KeyRoles::WASM_PLUGIN, vec![key_id], vec!["allowed-plug".into()], true).unwrap()).unwrap();
+  let ts = dir.write_file("wasm.trust.postcard", postcard::to_allocvec(&trust).unwrap());
+
+  let signed = run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk_path), plugin_name: Some("allowed-plug".into()), provenance: true, ..Default::default() }).unwrap();
+  let prov_path = signed.provenance_path.expect("provenance sidecar must be emitted");
+  let env = DsseEnvelope::from_json(&std::fs::read_to_string(&prov_path).unwrap()).unwrap();
+  let stmt = env.decode_statement::<SlsaProvenanceV1>().unwrap();
+  assert!(stmt.predicate.finished_on_unix_secs().is_some(), "sign-wasm must emit metadata.finishedOn");
+
+  run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&ts)], plugin_name: Some("allowed-plug".into()), provenance_max_age_secs: Some(3600), ..Default::default() })
+    .unwrap();
+
+  // 3. Stale provenance (finishedOn in the distant past) is rejected by both verify-wasm and standalone run.
+  let stale_dsse =
+    sign_wasm_slsa_provenance_at(kp.secret_key(), VALID_COMPONENT_WASM, "allowed-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(1_000_000)).unwrap();
+  std::fs::write(&prov_path, stale_dsse.to_json().unwrap()).unwrap();
+
+  let err_age =
+    run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&ts)], plugin_name: Some("allowed-plug".into()), provenance_max_age_secs: Some(60), ..Default::default() })
+      .unwrap_err();
+  assert!(err_age.contains("exceeds max_age_secs 60"), "expected max_age failure, got: {err_age}");
+
+  let err_min = run_verify_wasm(&VerifyWasmOptions {
+    wasm_path: ps(&wasm_path),
+    trust_keys: vec![ps(&ts)],
+    plugin_name: Some("allowed-plug".into()),
+    provenance_min_finished_on_unix_secs: Some(2_000_000),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(err_min.contains("precedes policy minimum"), "expected min_finished_on failure, got: {err_min}");
+
+  let run_err =
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(&ts)], require_provenance: true, provenance_max_age_secs: Some(60), ..Default::default() }, None, None)
+      .await
+      .unwrap_err();
+  assert!(run_err.contains("exceeds max_age_secs 60") || run_err.contains("provenance"), "expected run provenance freshness rejection, got: {run_err}");
+
+  // 4. TUF delegation rejects verify-wasm when expected plugin name is outside the delegation.
+  let denied_wasm = dir.write_file("denied-plug.wasm", VALID_COMPONENT_WASM);
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&denied_wasm), secret_key_path: ps(&sk_path), plugin_name: Some("denied-plug".into()), ..Default::default() }).unwrap();
+  let del_err = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&denied_wasm), trust_keys: vec![ps(&ts)], plugin_name: Some("denied-plug".into()), ..Default::default() }).unwrap_err();
+  assert!(del_err.contains("denied-plug") && del_err.contains("not delegated"), "expected TUF delegation error, got: {del_err}");
+}

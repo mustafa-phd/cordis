@@ -281,6 +281,8 @@ const BUILD_TYPE: OptSpec = OptSpec::vl("build-type", None, "uri", "SLSA provena
 const REQ_PROV: OptSpec = OptSpec::fl("require-provenance", None, "Require verified SLSA Provenance v1.0 DSSE sidecars for WASM plugins");
 const PROV_BUILDER: OptSpec = OptSpec::ml("provenance-builder", None, "uri", "Allowed SLSA provenance builder ID URI (repeatable)");
 const PROV_BUILD_TYPE: OptSpec = OptSpec::ml("provenance-build-type", None, "uri", "Allowed SLSA provenance buildType URI (repeatable)");
+const PROV_MAX_AGE: OptSpec = OptSpec::vl("provenance-max-age", None, "secs", "Maximum allowed age in seconds for SLSA provenance metadata.finishedOn");
+const PROV_MIN_FINISHED_ON: OptSpec = OptSpec::vl("provenance-min-finished-on", None, "ts", "Minimum allowed UNIX timestamp for SLSA provenance metadata.finishedOn");
 const LEDGER_ORIGIN: OptSpec = OptSpec::vl("origin", None, "origin", "C2SP checkpoint origin line");
 const WITNESS_KEY: OptSpec = OptSpec::ml("witness-key", None, "path", "ML-DSA-65 witness secret key file for C2SP cosigning (repeatable)");
 const WITNESS_NAME: OptSpec = OptSpec::ml("witness-name", None, "name", "C2SP witness signer name matching --witness-key (repeatable)");
@@ -324,11 +326,13 @@ const ADD_O: &[OptSpec] = &[
   OptSpec::fl("dry-run", None, "Preview without writing"),
   H,
 ];
-const RUN_O: &[OptSpec] =
-  &[DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, LH, H];
+const RUN_O: &[OptSpec] = &[
+  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE,
+  PROV_MIN_FINISHED_ON, LH, H,
+];
 const DEV_O: &[OptSpec] = &[
   DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, TK, TS, UW, REQ_PROV, PROV_BUILDER,
-  PROV_BUILD_TYPE, LH, H,
+  PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
 ];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
@@ -351,7 +355,11 @@ const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles
 const TR_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)");
 const TR_KEXP: OptSpec = OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)");
 const TR_SIGNER: OptSpec = OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name");
-const TR_KID: OptSpec = OptSpec::vl("key-id", None, "hex", "64-character hex BLAKE3 key ID to revoke");
+const TR_KID: OptSpec = OptSpec::ml("key-id", None, "hex", "64-character hex BLAKE3 key ID (repeatable for delegate-add)");
+const TR_NAME: OptSpec = OptSpec::vl("name", None, "name", "TUF path delegation rule name");
+const TR_PATH: OptSpec = OptSpec::ml("path", None, "pattern", "Delegated target path pattern (repeatable)");
+const TR_HASH_PREFIX: OptSpec = OptSpec::ml("hash-prefix", None, "hex", "Delegated target BLAKE3 hex hash prefix (repeatable)");
+const TR_TERMINATING: OptSpec = OptSpec::fl("terminating", None, "Stop delegation search when this rule matches");
 const TR_RK: OptSpec = OptSpec::vl("root-key", Some('k'), "path", "Root ML-DSA-65 secret key file (or `-` for stdin)");
 const TR_NRK: OptSpec = OptSpec::vl("new-root-key", None, "path", "Incoming root ML-DSA-65 secret key file for rotation (or `-` for stdin)");
 const TR_NRKE: OptSpec = OptSpec::vl("new-root-key-env", None, "var", "Load incoming root secret key from env var");
@@ -367,7 +375,13 @@ const TRUST_ADD_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_
 const TRUST_REVOKE_O: &[OptSpec] = &[TR_KID, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
 const TRUST_ROTATE_O: &[OptSpec] = &[TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_NB, TR_KEXP, TR_SIGNER, TR_EXP, TR_KEEP, TR_REV, OUT, JS, H];
 const TRUST_APPLY_O: &[OptSpec] = &[TR_UPD, TR_NOW, JS, H];
-const TRUST_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_KID, TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_EXP, TR_KEEP, TR_REV, TR_UPD, TR_NOW, OUT, TR_FORCE, JS, H];
+const TRUST_DELEGATE_ADD_O: &[OptSpec] = &[TR_NAME, TR_ROLE, TR_KID, TR_PATH, TR_HASH_PREFIX, TR_TERMINATING, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_DELEGATE_REMOVE_O: &[OptSpec] = &[TR_NAME, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_DELEGATE_CLEAR_O: &[OptSpec] = &[TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_O: &[OptSpec] = &[
+  TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_KID, TR_NAME, TR_PATH, TR_HASH_PREFIX, TR_TERMINATING, TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_EXP, TR_KEEP, TR_REV, TR_UPD, TR_NOW, OUT,
+  TR_FORCE, JS, H,
+];
 const MANIFEST_COMPILE_O: &[OptSpec] = &[OUT, H];
 const MANIFEST_READ_O: &[OptSpec] = &[JS, H];
 const OCI_USER: OptSpec = OptSpec::vl("username", Some('u'), "user", "Registry username");
@@ -377,9 +391,12 @@ const OCI_INSECURE_HTTP: OptSpec = OptSpec::fl("insecure-http", None, "Allow pla
 const OCI_ANNOTATION: OptSpec = OptSpec::ml("annotation", Some('a'), "key=val", "OCI manifest annotation (repeatable)");
 const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI digest cache directory");
 const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
-const OCI_PULL_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, OCI_CACHE_DIR, JS, H];
-const OCI_O: &[OptSpec] =
-  &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, OCI_CACHE_DIR, JS, H];
+const OCI_PULL_O: &[OptSpec] =
+  &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H];
+const OCI_O: &[OptSpec] = &[
+  OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON,
+  OCI_CACHE_DIR, JS, H,
+];
 pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
   match (cmd, sub) {
     ("key", "inspect") => Some(KEY_INSPECT_O),
@@ -391,6 +408,9 @@ pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSp
     ("trust", "revoke") => Some(TRUST_REVOKE_O),
     ("trust", "rotate") => Some(TRUST_ROTATE_O),
     ("trust", "apply") => Some(TRUST_APPLY_O),
+    ("trust", "delegate-add") => Some(TRUST_DELEGATE_ADD_O),
+    ("trust", "delegate-remove") => Some(TRUST_DELEGATE_REMOVE_O),
+    ("trust", "delegate-clear") => Some(TRUST_DELEGATE_CLEAR_O),
     ("manifest", "compile") => Some(MANIFEST_COMPILE_O),
     ("manifest", "inspect" | "validate") => Some(MANIFEST_READ_O),
     ("oci", "push") => Some(OCI_PUSH_O),
@@ -451,9 +471,16 @@ pub const CMD_SPECS: &[CmdSpec] = &[
     "Verify integrity ledger & checkpoint",
     &[VL_SIG, TK, TS, LEDGER_ORIGIN, MIN_WITNESSES, WITNESS_TK, MAX_WITNESS_SKEW, TILE_DIR, JS, H],
   ),
-  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, PROV_IN, BUILDER_ID, BUILD_TYPE, JS, H]),
+  cmd("verify-wasm", &[], &[], "cordis verify-wasm <wasm> [options]", "Verify WASM signature", &[SG, TK, TS, PNE, MNF, PROV_IN, BUILDER_ID, BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, JS, H]),
   cmd("inspect", &[], &[], "cordis inspect <wasm> [options]", "Inspect a compiled WASM component", &[JS, WIT_F, MNF, CHK_LNK, H]),
-  cmd("trust", &[], &["inspect", "init", "add", "revoke", "rotate", "apply"], "cordis trust <inspect|init|add|revoke|rotate|apply> <store> [options]", "Manage ML-DSA-65 trust stores", TRUST_O),
+  cmd(
+    "trust",
+    &[],
+    &["inspect", "init", "add", "revoke", "rotate", "apply", "delegate-add", "delegate-remove", "delegate-clear"],
+    "cordis trust <inspect|init|add|revoke|rotate|apply|delegate-add|delegate-remove|delegate-clear> <store> [options]",
+    "Manage ML-DSA-65 trust stores",
+    TRUST_O,
+  ),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),

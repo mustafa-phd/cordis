@@ -409,7 +409,7 @@ impl WasmHmr {
         }
         if !rc.messaging_topics.is_empty() {
           crate::wasm_host::validate_decl_wasi_messaging_topics(&rc.messaging_topics, &effective_manifest).map_err(|e| e.to_string())?;
-          new_comp = crate::wasm_host::wrap_component_with_wasi_messaging_topics(new_comp, observer.clone(), &rc.messaging_topics).map_err(|e| e.to_string())?;
+          new_comp = crate::wasm_host::wrap_component_with_wasi_messaging_topics(new_comp, observer.clone(), &rc.messaging_topics);
         }
       }
       Ok((comps.try_replace(&e.component, new_comp.clone()).map_err(|e| e.to_string())?, new_comp))

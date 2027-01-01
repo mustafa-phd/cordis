@@ -410,6 +410,12 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "require-provenance"
           | "provenance-builder"
           | "provenance-build-type"
+          | "provenance-max-age"
+          | "provenance-min-finished-on"
+          | "name"
+          | "path"
+          | "hash-prefix"
+          | "terminating"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2094,7 +2100,8 @@ fn nested_subcommand_scoped_options_help_and_completions() {
   assert_err_contains(parse(&["key", "inspect", "k.sk", "--out", "k.pk"]), "not valid for `cordis key inspect`");
   assert_err_contains(parse(&["key", "inspect", "k.sk", "--new-password-stdin"]), "only valid with `cordis key passwd`");
   assert_err_contains(parse(&["key", "public-key", "k.sk", "--new-password-stdin"]), "only valid with `cordis key passwd`");
-  assert_err_contains(parse(&["trust", "inspect", "bundle.ctb", "--key-id", "k1"]), "only valid with `cordis trust revoke`");
+  assert_err_contains(parse(&["trust", "inspect", "bundle.ctb", "--key-id", "k1"]), "not valid for `cordis trust inspect`");
+  assert_err_contains(parse(&["trust", "inspect", "bundle.ctb", "--terminating"]), "only valid with `cordis trust delegate-add`");
   assert_err_contains(parse(&["trust", "init", "bundle.ctb", "--new-root-key", "new.sk"]), "only valid with `cordis trust rotate`");
   assert_err_contains(parse(&["manifest", "validate", "cordis-plugin.toml", "--out", "out.bin"]), "only valid with `cordis manifest compile`");
 

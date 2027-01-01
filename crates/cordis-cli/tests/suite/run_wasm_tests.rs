@@ -192,6 +192,8 @@ fn parse_args_routes_wasm_targets_and_rejects_app_only_flags() {
       require_provenance: false,
       provenance_builders: vec![],
       provenance_build_types: vec![],
+      provenance_max_age_secs: None,
+      provenance_min_finished_on_unix_secs: None,
       listen: None,
       host: None,
       port: None,

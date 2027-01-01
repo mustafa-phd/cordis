@@ -214,6 +214,16 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
       "cordis trust rotate <store> (--root-key <old-sk> | --key-env [var]) --new-root-key <new-sk> [--expires-at <ts>] [--out <update>]".into(),
     )),
     ("trust", "apply") => Some(("Verify and atomically apply a signed trust store update", "cordis trust apply <store> <update> [--now <ts>] [--json]".into())),
+    ("trust", "delegate-add") => Some((
+      "Add or replace a TUF path delegation rule in a trust store (directly on v0 or via signed root update)",
+      "cordis trust delegate-add <store> --name <name> [--role <role>] [--key-id <hex>...] (--path <pattern>... | --hash-prefix <hex>...) [--terminating] [--root-key <sk>] [--out <update>]".into(),
+    )),
+    ("trust", "delegate-remove") => {
+      Some(("Remove a TUF path delegation rule by name (directly on v0 or via signed root update)", "cordis trust delegate-remove <store> --name <name> [--root-key <sk>] [--out <update>]".into()))
+    }
+    ("trust", "delegate-clear") => {
+      Some(("Clear all TUF path delegation rules from a trust store (directly on v0 or via signed root update)", "cordis trust delegate-clear <store> [--root-key <sk>] [--out <update>]".into()))
+    }
     ("manifest", "compile") => Some(("Compile a JSON, YAML, or compiled postcard WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
     ("manifest", "inspect") => Some(("Inspect a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest inspect <path> [--json]".into())),
     ("manifest", "validate") => Some(("Validate a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest validate <path> [--json]".into())),

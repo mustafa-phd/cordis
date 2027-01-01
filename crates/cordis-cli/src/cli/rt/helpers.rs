@@ -412,6 +412,11 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.require_provenance |= p.fl("require-provenance");
   push_non_empty_vals(cmd, "provenance-builder", p.vals_iter("provenance-builder"), &mut c.provenance_builders)?;
   push_non_empty_vals(cmd, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut c.provenance_build_types)?;
+  c.provenance_max_age_secs =
+    map_opt(p, cmd, "provenance-max-age", c.provenance_max_age_secs, |cmd, raw| raw.trim().parse::<u64>().map_err(|_| syn(cmd, format!("invalid timestamp `{raw}` for `--provenance-max-age`"))))?;
+  c.provenance_min_finished_on_unix_secs = map_opt(p, cmd, "provenance-min-finished-on", c.provenance_min_finished_on_unix_secs, |cmd, raw| {
+    raw.trim().parse::<u64>().map_err(|_| syn(cmd, format!("invalid timestamp `{raw}` for `--provenance-min-finished-on`")))
+  })?;
   c.config_overrides = p.merge_overrides(c.config_overrides, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

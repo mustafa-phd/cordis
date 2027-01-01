@@ -177,17 +177,26 @@ pub fn wasm_provenance_sidecar_path(wasm_path: &Path) -> PathBuf {
   sidecar_path_for(wasm_path, WASM_PROVENANCE_SIDECAR_EXT)
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_wasm_slsa_provenance_at(
+  sk: &MlDsa65SecretKey, wasm: &[u8], subject_name: impl Into<String>, builder_id: impl Into<String>, build_type: impl Into<String>, external_parameters: BTreeMap<String, AttestationValue>,
+  resolved_dependencies: Vec<ResourceDescriptor>, finished_on_unix_secs: Option<u64>,
+) -> Result<DsseEnvelope, WasmHostError> {
+  let subject = ResourceDescriptor::with_blake3(subject_name, blake3_hash(wasm));
+  let metadata = finished_on_unix_secs.map(|ts| SlsaBuildMetadata { invocation_id: None, started_on: None, finished_on: Some(cordis_integrity::format_rfc3339_utc(ts)) });
+  let provenance = SlsaProvenanceV1 {
+    build_definition: SlsaBuildDefinition { build_type: build_type.into(), external_parameters, internal_parameters: None, resolved_dependencies },
+    run_details: SlsaRunDetails { builder: SlsaBuilder { id: builder_id.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() }, metadata, byproducts: Vec::new() },
+  };
+  let statement = InTotoStatement::slsa_v1(vec![subject], provenance);
+  DsseEnvelope::sign_statement(sk, &statement).map_err(sig_err)
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sign_wasm_slsa_provenance(
   sk: &MlDsa65SecretKey, wasm: &[u8], subject_name: impl Into<String>, builder_id: impl Into<String>, build_type: impl Into<String>, external_parameters: BTreeMap<String, AttestationValue>,
   resolved_dependencies: Vec<ResourceDescriptor>,
 ) -> Result<DsseEnvelope, WasmHostError> {
-  let subject = ResourceDescriptor::with_blake3(subject_name, blake3_hash(wasm));
-  let provenance = SlsaProvenanceV1 {
-    build_definition: SlsaBuildDefinition { build_type: build_type.into(), external_parameters, internal_parameters: None, resolved_dependencies },
-    run_details: SlsaRunDetails { builder: SlsaBuilder { id: builder_id.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() }, metadata: None, byproducts: Vec::new() },
-  };
-  let statement = InTotoStatement::slsa_v1(vec![subject], provenance);
-  DsseEnvelope::sign_statement(sk, &statement).map_err(sig_err)
+  sign_wasm_slsa_provenance_at(sk, wasm, subject_name, builder_id, build_type, external_parameters, resolved_dependencies, Some(now_unix_secs()?))
 }
 fn map_common_integrity_err(err: IntegrityError) -> Result<WasmHostError, IntegrityError> {
   match err {
@@ -245,12 +254,7 @@ fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError
   })
 }
 fn resolve_wasm_plugin_key<'a>(store: &'a TrustStore, key_id: &Blake3Hash, target_path: Option<&str>, now_unix_secs: u64) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
-  if store.delegations_len() > 0
-    && let Some(target) = target_path.filter(|s| !s.is_empty())
-  {
-    return store.resolve_key_for_role_and_path_at(key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs);
-  }
-  store.resolve_key_for_role_at(key_id, KeyRoles::WASM_PLUGIN, now_unix_secs)
+  store.resolve_key_for_role_opt_path_at(key_id, KeyRoles::WASM_PLUGIN, target_path.filter(|s| !s.is_empty()), now_unix_secs)
 }
 fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>, now_unix_secs: u64) -> Result<(), WasmHostError> {
   if let Some(nb) = not_before
@@ -312,11 +316,6 @@ pub(crate) fn verify_wasm_provenance_cached_at(
     return Ok(cached);
   }
   let (signer_key_id, stmt) = verify_wasm_slsa_provenance_at(store, wasm, envelope, subject_name, policy, now_unix_secs)?;
-  if store.delegations_len() > 0
-    && let Some(target) = subject_name.filter(|s| !s.is_empty())
-  {
-    store.resolve_key_for_role_and_path_at(&signer_key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs).map_err(|err| map_provenance_err(err, subject_name))?;
-  }
   let cached = CachedProvenance { signer_key_id, finished_on_unix_secs: stmt.predicate.finished_on_unix_secs() };
   cordis_core::lock::lock(prov_cache).insert(key, cached);
   Ok(cached)
@@ -404,7 +403,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   if expected.digest != env.body.artifact_digest {
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
-  let target_path = expected.name.or(expected.manifest_name).or(env.body.plugin_name.as_deref());
+  let target_path = expected.name.or(expected.manifest_name);
   let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {

@@ -581,7 +581,8 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
   let cache_root = resolve_cache_dir(opts.cache_dir.as_deref(), &base_dir);
   let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())?;
   let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
-  let provenance_policy = build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types)?;
+  let provenance_policy =
+    build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
   if provenance_policy.is_some() && trust_store.is_none() {
     return Err("SLSA provenance verification requires `--trust-key` or `--trust-store`".to_owned());
   }
@@ -676,7 +677,7 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
         let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid SLSA provenance DSSE envelope in OCI artifact `{}`: {e}", opts.reference))?;
         let default_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
         let active_policy = provenance_policy.as_ref().unwrap_or(&default_policy);
-        let subject_name = expected_name.as_deref().or(envelope.body.plugin_name.as_deref());
+        let subject_name = expected_name.as_deref();
         verify_wasm_slsa_provenance(store, &wasm_bytes, &prov_env, subject_name, active_policy)
           .map_err(|e| format!("SLSA provenance verification failed for OCI artifact `{}`: {e}", opts.reference))?;
       } else if provenance_policy.is_some() {
