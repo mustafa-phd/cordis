@@ -47,18 +47,8 @@ pub(crate) fn current_span_owned() -> Option<(SpanContext, Option<Arc<SpanMeta>>
 }
 
 pub(crate) fn with_current_span<R>(f: impl FnOnce(Option<(SpanContext, Option<&SpanMeta>)>) -> R) -> R {
-  let Ok((state, ctx)) = CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())) else { return f(None) };
-  if state != 2 {
-    return f((state == 1).then_some((ctx, None)));
-  }
-  struct Restore(Option<Arc<SpanMeta>>);
-  impl Drop for Restore {
-    fn drop(&mut self) {
-      let _ = CURRENT_SPAN_META.try_with(|m| m.set(self.0.take()));
-    }
-  }
-  let g = Restore(CURRENT_SPAN_META.try_with(Cell::take).ok().flatten());
-  f(Some((ctx, g.0.as_deref())))
+  let cur = current_span_owned();
+  f(cur.as_ref().map(|(ctx, meta)| (*ctx, meta.as_deref())))
 }
 
 pub struct SpanGuard {

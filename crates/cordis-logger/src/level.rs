@@ -85,7 +85,7 @@ impl PrefixMap {
     }
   }
   #[inline]
-  fn lookup_prefix(&self, name: &str) -> Option<u8> {
+  fn lookup_prefix_with_len(&self, name: &str) -> Option<(usize, u8)> {
     let (nb, nlen) = (name.as_bytes(), name.len());
     if nlen < self.min_len || (nlen > 0 && !if nb[0] < 128 { (self.first_mask & (1u128 << nb[0])) != 0 } else { self.has_non_ascii }) {
       return None;
@@ -95,11 +95,15 @@ impl PrefixMap {
       if (end >= 64 || (self.len_mask & (1u64 << end)) != 0)
         && let Some(&level) = self.entries.get(&name[..end])
       {
-        return Some(level);
+        return Some((end, level));
       }
       end = rfind_colon_prefix(nb, end)?;
     }
     None
+  }
+  #[inline]
+  fn lookup_prefix(&self, name: &str) -> Option<u8> {
+    self.lookup_prefix_with_len(name).map(|(_, l)| l)
   }
 }
 
@@ -333,7 +337,7 @@ impl SpanDirectiveIndex {
   }
 
   #[inline]
-  fn lookup(&self, target: &str, meta: &SpanMeta) -> Option<u8> {
+  fn lookup(&self, target: &str, meta: &SpanMeta) -> Option<(usize, u8)> {
     type SpanMatchRank = (usize, bool, usize, usize, u32);
     let mut best: Option<(SpanMatchRank, u8)> = None;
     let mut eval_list = |list: &[SpanDirective], depth: usize| {
@@ -365,7 +369,7 @@ impl SpanDirectiveIndex {
     if !self.any_span.is_empty() {
       eval_list(&self.any_span, 0);
     }
-    best.map(|(_, lvl)| lvl)
+    best.map(|(rank, lvl)| (rank.0, lvl))
   }
 }
 
@@ -441,12 +445,16 @@ impl LogLevelFilter {
   }
   #[inline]
   pub(crate) fn effective_level_with_meta(&self, name: &str, meta: Option<&SpanMeta>) -> Option<u8> {
+    let target = self.targets.lookup_prefix_with_len(name);
     if let (Some(spans), Some(meta)) = (self.spans.as_deref(), meta)
-      && let Some(lvl) = spans.lookup(name, meta)
+      && let Some((span_len, span_lvl)) = spans.lookup(name, meta)
     {
-      return Some(lvl);
+      return Some(match target {
+        Some((target_len, target_lvl)) if target_len > span_len => target_lvl,
+        _ => span_lvl,
+      });
     }
-    self.effective_level(name)
+    target.map(|(_, lvl)| lvl).or(self.default_level)
   }
   pub fn set_default_level(&mut self, level: Option<u8>) {
     self.default_level = level;

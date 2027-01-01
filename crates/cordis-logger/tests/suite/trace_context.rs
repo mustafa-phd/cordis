@@ -480,3 +480,196 @@ fn span_with_tracestate_on_clone_preserves_original_lifecycle_metadata_and_singl
   assert_eq!(anon_msgs[4].tracestate.as_deref(), Some(&ts_clone));
   assert_eq!(anon_msgs[5].tracestate, None);
 }
+
+#[derive(Debug, Clone, PartialEq)]
+struct SpanSnap {
+  name: Option<String>,
+  field: Option<LogValue>,
+  tracestate: Option<String>,
+}
+
+fn capture_span(field_key: &str) -> SpanSnap {
+  let cur = Span::current();
+  SpanSnap { name: cur.as_ref().and_then(|s| s.name().map(str::to_owned)), field: cur.as_ref().and_then(|s| s.field(field_key)), tracestate: cur.as_ref().and_then(Span::to_tracestate) }
+}
+
+#[test]
+fn reentrant_clock_preserves_current_span_metadata_and_nested_logs() {
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  use cordis_logger::LogLevelFilter;
+
+  use crate::common::{PINNED_EPOCH_MS, strip_console};
+
+  let observed: Arc<Mutex<Vec<SpanSnap>>> = Arc::new(Mutex::new(Vec::new()));
+  let nested_logger: Arc<Mutex<Option<cordis_logger::Logger>>> = Arc::new(Mutex::new(None));
+  let reentered = Arc::new(AtomicBool::new(false));
+
+  let svc = LoggerService::with_clock(0, {
+    let observed = Arc::clone(&observed);
+    let nested_logger = Arc::clone(&nested_logger);
+    let reentered = Arc::clone(&reentered);
+    move || {
+      observed.lock().unwrap().push(capture_span("req_id"));
+      if !reentered.swap(true, Ordering::AcqRel)
+        && let Some(log) = nested_logger.lock().unwrap().clone()
+      {
+        log.debug(vec![LogValue::from("nested-from-clock")]);
+      }
+      PINNED_EPOCH_MS
+    }
+  });
+  strip_console(&svc);
+  let exp = RecordingExporter::with_fallback();
+  svc.register_exporter(exp.clone());
+  svc.set_level_filter(Some(LogLevelFilter::parse_strict("info,[req]=debug").unwrap()));
+
+  let log = svc.logger("app:clock");
+  *nested_logger.lock().unwrap() = Some(log.clone());
+
+  let ts = TraceState::parse("vendor=clock").unwrap();
+  let span = Span::named_with_fields("req", vec![("req_id", LogValue::from("clk-1"))]).with_tracestate(ts.clone());
+  span.in_scope(|| {
+    log.debug(vec![LogValue::from("outer-clock")]);
+  });
+
+  let obs = observed.lock().unwrap().clone();
+  assert_eq!(obs.len(), 2);
+  for entry in &obs {
+    assert_eq!(entry.name.as_deref(), Some("req"));
+    assert_eq!(entry.field, Some(LogValue::from("clk-1")));
+    assert_eq!(entry.tracestate.as_deref(), Some("vendor=clock"));
+  }
+
+  let msgs = exp.take_messages();
+  assert_eq!(msgs.len(), 2);
+  for m in &msgs {
+    assert_eq!(m.span_name.as_deref(), Some("req"));
+    assert_eq!(m.bindings.get("req_id"), Some(&LogValue::from("clk-1")));
+    assert_eq!(m.tracestate.as_deref(), Some(&ts));
+  }
+}
+
+#[test]
+fn reentrant_field_iterator_preserves_current_span_metadata_and_nested_logs() {
+  use std::sync::Mutex;
+
+  use cordis_logger::LogLevelFilter;
+
+  struct ReentrantFields {
+    done: bool,
+    logger: cordis_logger::Logger,
+    observed: Arc<Mutex<Option<SpanSnap>>>,
+  }
+
+  impl Iterator for ReentrantFields {
+    type Item = (&'static str, LogValue);
+    fn next(&mut self) -> Option<Self::Item> {
+      if self.done {
+        return None;
+      }
+      self.done = true;
+      *self.observed.lock().unwrap() = Some(capture_span("req_id"));
+      self.logger.debug(vec![LogValue::from("nested-from-fields")]);
+      Some(("extra", LogValue::from("ok")))
+    }
+  }
+
+  for with_span_filter in [false, true] {
+    let (svc, exp) = new_service();
+    if with_span_filter {
+      svc.set_level_filter(Some(LogLevelFilter::parse_strict("info,[req]=debug").unwrap()));
+    }
+    let log = svc.logger("app:fields");
+    let observed = Arc::new(Mutex::new(None));
+    let ts = TraceState::parse("vendor=fields").unwrap();
+    let span = Span::named_with_fields("req", vec![("req_id", LogValue::from("fld-1"))]).with_tracestate(ts.clone());
+
+    span.in_scope(|| {
+      log.debug_fields(vec![LogValue::from("outer-fields")], ReentrantFields { done: false, logger: log.clone(), observed: Arc::clone(&observed) });
+    });
+
+    let obs = observed.lock().unwrap().clone().expect("iterator should have run");
+    assert_eq!(obs.name.as_deref(), Some("req"));
+    assert_eq!(obs.field, Some(LogValue::from("fld-1")));
+    assert_eq!(obs.tracestate.as_deref(), Some("vendor=fields"));
+
+    let msgs = exp.take_messages();
+    assert_eq!(msgs.len(), 2);
+    for m in &msgs {
+      assert_eq!(m.span_name.as_deref(), Some("req"));
+      assert_eq!(m.bindings.get("req_id"), Some(&LogValue::from("fld-1")));
+      assert_eq!(m.tracestate.as_deref(), Some(&ts));
+    }
+    assert_eq!(msgs[1].bindings.get("extra"), Some(&LogValue::from("ok")));
+  }
+}
+
+#[test]
+fn reentrant_callback_nested_span_guard_restores_outer_span_metadata() {
+  use std::sync::Mutex;
+
+  struct NestedGuardFields {
+    done: bool,
+    logger: cordis_logger::Logger,
+    inner_seen: Arc<Mutex<Option<SpanSnap>>>,
+    after_inner_seen: Arc<Mutex<Option<SpanSnap>>>,
+  }
+
+  impl Iterator for NestedGuardFields {
+    type Item = (&'static str, LogValue);
+    fn next(&mut self) -> Option<Self::Item> {
+      if self.done {
+        return None;
+      }
+      self.done = true;
+      let inner = Span::current_or_root_named_with_fields("inner_op", vec![("step", LogValue::from("nested"))]);
+      {
+        let _guard = inner.enter();
+        *self.inner_seen.lock().unwrap() = Some(capture_span("step"));
+        self.logger.info(vec![LogValue::from("inside-nested-guard")]);
+      }
+      *self.after_inner_seen.lock().unwrap() = Some(capture_span("req_id"));
+      Some(("cb", LogValue::Bool(true)))
+    }
+  }
+
+  let (svc, exp) = new_service();
+  let log = svc.logger("app:nested");
+  let inner_seen = Arc::new(Mutex::new(None));
+  let after_inner_seen = Arc::new(Mutex::new(None));
+  let ts = TraceState::parse("vendor=outer").unwrap();
+  let outer = Span::named_with_fields("outer_req", vec![("req_id", LogValue::from("out-9"))]).with_tracestate(ts.clone());
+
+  outer.in_scope(|| {
+    log.info_fields(
+      vec![LogValue::from("outer-with-nested-guard")],
+      NestedGuardFields { done: false, logger: log.clone(), inner_seen: Arc::clone(&inner_seen), after_inner_seen: Arc::clone(&after_inner_seen) },
+    );
+    let after = Span::current().expect("outer span must remain intact after log call");
+    assert_eq!(after.name(), Some("outer_req"));
+    assert_eq!(after.field("req_id"), Some(LogValue::from("out-9")));
+    assert_eq!(after.to_tracestate().as_deref(), Some("vendor=outer"));
+  });
+  assert!(Span::current().is_none());
+
+  let inner_obs = inner_seen.lock().unwrap().clone().expect("inner guard observed");
+  assert_eq!(inner_obs.name.as_deref(), Some("inner_op"));
+  assert_eq!(inner_obs.field, Some(LogValue::from("nested")));
+
+  let restored_obs = after_inner_seen.lock().unwrap().clone().expect("restored span observed");
+  assert_eq!(restored_obs.name.as_deref(), Some("outer_req"));
+  assert_eq!(restored_obs.field, Some(LogValue::from("out-9")));
+  assert_eq!(restored_obs.tracestate.as_deref(), Some("vendor=outer"));
+
+  let msgs = exp.take_messages();
+  assert_eq!(msgs.len(), 2);
+  assert_eq!(msgs[0].span_name.as_deref(), Some("inner_op"));
+  assert_eq!(msgs[0].bindings.get("step"), Some(&LogValue::from("nested")));
+  assert_eq!(msgs[0].bindings.get("req_id"), Some(&LogValue::from("out-9")));
+  assert_eq!(msgs[1].span_name.as_deref(), Some("outer_req"));
+  assert_eq!(msgs[1].bindings.get("req_id"), Some(&LogValue::from("out-9")));
+  assert_eq!(msgs[1].bindings.get("cb"), Some(&LogValue::Bool(true)));
+  assert_eq!(msgs[1].tracestate.as_deref(), Some(&ts));
+}
