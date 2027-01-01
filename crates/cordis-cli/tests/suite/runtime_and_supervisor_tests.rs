@@ -85,7 +85,12 @@ async fn watch_suffix(dir: &Path, suffix: &'static str, debounce_ms: u64) -> (Ar
   let w = fs
     .watch_async_with(
       url,
-      WatchOptions { debounce_ms: Some(debounce_ms), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))), recursive: true },
+      WatchOptions {
+        debounce_ms: Some(debounce_ms),
+        filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(suffix)))),
+        recursive: true,
+        ..Default::default()
+      },
     )
     .await
     .unwrap();
@@ -594,7 +599,10 @@ async fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) ->
   let fname = path.file_name().unwrap().to_string_lossy().into_owned();
   let (tx, mut rx) = mpsc::channel::<()>(8);
   let w = watch_fs
-    .watch_async_with(dir_url, WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&fname)))), recursive: true })
+    .watch_async_with(
+      dir_url,
+      WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&fname)))), recursive: true, ..Default::default() },
+    )
     .await
     .unwrap();
   let unsub = w.on_change(move |_| {

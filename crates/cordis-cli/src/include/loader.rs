@@ -211,7 +211,10 @@ impl Include {
     let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
     let watcher = st
       .fs
-      .watch_async_with(PathInput::from(dir), WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25), recursive: false })
+      .watch_async_with(
+        PathInput::from(dir),
+        WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)))), debounce_ms: Some(25), recursive: false, ..Default::default() },
+      )
       .await?;
     let weak = Arc::downgrade(&self.state);
     let unsub = watcher.on_event(move |_| _ = weak.upgrade().map(|s| (s.dirty_read.store(true, Ordering::SeqCst), s.watch_notify.notify_one())));
