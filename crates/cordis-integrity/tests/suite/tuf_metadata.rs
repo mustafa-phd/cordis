@@ -1,8 +1,8 @@
 use crate::common::kp;
 use cordis_integrity::codec::encode_postcard;
 use cordis_integrity::{
-  Blake3Hash, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, SignedEnvelope, SignedSnapshotMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION,
-  TUF_TIMESTAMP_VERSION, TimestampMeta, TrustStore, TufMetadataState, blake3_hash,
+  Blake3Hash, IntegrityError, KeyRoles, MlDsa65Keypair, PathDelegation, SignedEnvelope, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION,
+  TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsMeta, TargetsSignature, TimestampMeta, TrustStore, TufMetadataState, blake3_hash, sha256_bytes,
 };
 
 fn build_tuf_store(ts_kp: &MlDsa65Keypair, snap_kp: &MlDsa65Keypair) -> TrustStore {
@@ -440,4 +440,277 @@ fn tuf_verify_target_role_fails_closed_when_pinned_bytes_omitted_and_avoids_leng
     }
     other => panic!("expected lossless length mismatch error, got {other:?}"),
   }
+}
+
+fn build_full_tuf_store(ts_kp: &MlDsa65Keypair, snap_kp: &MlDsa65Keypair, target_kps: &[&MlDsa65Keypair]) -> TrustStore {
+  let mut store = build_tuf_store(ts_kp, snap_kp);
+  for tkp in target_kps {
+    store.insert_with_window_and_roles(tkp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+  }
+  store
+}
+
+fn sign_tuf_bundle(
+  ts_kp: &MlDsa65Keypair, snap_kp: &MlDsa65Keypair, target_kps: &[&MlDsa65Keypair], (ts_ver, snap_ver, targets_ver): (u64, u64, u64), expires_at: u64, targets: Vec<TargetEntry>,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+  let targets_meta = TargetsMeta::new(targets_ver, expires_at, targets).unwrap();
+  let secret_keys: Vec<_> = target_kps.iter().map(|k| k.secret_key()).collect();
+  let signed_targets = TargetsMeta::sign_multi_deterministic(&secret_keys, targets_meta).unwrap();
+  let targets_bytes = signed_targets.to_postcard().unwrap();
+  let entry = SnapshotEntry::new(TUF_TARGETS_ROLE, targets_ver, Some(targets_bytes.len() as u64), Some(blake3_hash(&targets_bytes))).unwrap();
+  let (ts_bytes, snap_bytes) = sign_pair(ts_kp, snap_kp, ts_ver, expires_at, snap_ver, expires_at, vec![entry]);
+  (ts_bytes, snap_bytes, targets_bytes)
+}
+
+#[test]
+fn tuf_targets_end_to_end_verification_and_o1_artifact_lookup() {
+  let (ts_kp, snap_kp, t_kp) = (kp(220), kp(221), kp(222));
+  let store = build_full_tuf_store(&ts_kp, &snap_kp, &[&t_kp]);
+
+  let wasm_bytes = b"\0asm\x01\0\0\0cordis-plugin-v1";
+  let manifest_bytes = b"name = \"acme\"\nversion = \"1.0.0\"\n";
+  // Provide targets unsorted and with non-canonical leading './' to confirm canonical normalization.
+  let entry_manifest = TargetEntry::new("./plugins/acme/manifest.toml", manifest_bytes.len() as u64, blake3_hash(manifest_bytes)).unwrap();
+  let entry_wasm = TargetEntry::for_bytes("/plugins/acme/app.wasm", wasm_bytes).unwrap();
+  assert_eq!(entry_manifest.path, "plugins/acme/manifest.toml");
+  assert_eq!(entry_wasm.path, "plugins/acme/app.wasm");
+  assert_eq!(entry_wasm.sha256, Some(sha256_bytes(wasm_bytes)));
+
+  let (ts_bytes, snap_bytes, targets_bytes) = sign_tuf_bundle(&ts_kp, &snap_kp, &[&t_kp], (1, 1, 1), 5_000, vec![entry_manifest.clone(), entry_wasm.clone()]);
+
+  let mut state = TufMetadataState::new();
+  let (verified_snap, verified_targets) = state.verify_and_advance_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 1, 1_000).unwrap();
+  assert_eq!(verified_snap.snapshot_version(), 1);
+  assert_eq!(verified_targets.role(), TUF_TARGETS_ROLE);
+  assert_eq!(verified_targets.version(), 1);
+  assert_eq!(verified_targets.expires_at(), 5_000);
+  assert_eq!(verified_targets.signer_key_ids(), &[t_kp.public_key().key_id()]);
+  assert_eq!(verified_targets.targets_blake3(), blake3_hash(&targets_bytes));
+  assert_eq!(verified_targets.len(), 2);
+  assert!(!verified_targets.is_empty());
+
+  // O(1) lookup normalizes paths and rejects traversal.
+  assert_eq!(verified_targets.get("plugins/acme/app.wasm").unwrap(), Some(&entry_wasm));
+  assert_eq!(verified_targets.get("./plugins/acme/app.wasm").unwrap(), Some(&entry_wasm));
+  assert_eq!(verified_targets.get("plugins/acme/missing.wasm").unwrap(), None);
+  assert!(matches!(verified_targets.get("../etc/passwd"), Err(IntegrityError::PolicyViolation(_))));
+
+  // Artifact verification succeeds for exact bytes and fails closed on length, BLAKE3, SHA-256, or missing path.
+  assert_eq!(verified_targets.verify_target_bytes("plugins/acme/app.wasm", wasm_bytes).unwrap(), &entry_wasm);
+  assert_eq!(verified_targets.verify_target_bytes("plugins/acme/manifest.toml", manifest_bytes).unwrap(), &entry_manifest);
+  assert!(matches!(verified_targets.verify_target_bytes("plugins/acme/app.wasm", b"short"), Err(IntegrityError::InvalidLength { .. })));
+  let mut bad_wasm = wasm_bytes.to_vec();
+  bad_wasm[0] ^= 0xFF;
+  assert!(matches!(verified_targets.verify_target_bytes("plugins/acme/app.wasm", &bad_wasm), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(verified_targets.verify_target_bytes("plugins/acme/unknown.wasm", wasm_bytes), Err(IntegrityError::PolicyViolation(_))));
+
+  // Crafted entry whose BLAKE3 matches but SHA-256 does not fails with Sha256DigestMismatch.
+  let bad_sha256_entry = TargetEntry::new("plugins/acme/app.wasm", wasm_bytes.len() as u64, blake3_hash(wasm_bytes)).unwrap().with_sha256([0xAA; 32]);
+  assert!(matches!(bad_sha256_entry.verify_bytes(wasm_bytes), Err(IntegrityError::Sha256DigestMismatch { .. })));
+
+  // Monotonic v2 update advances state cleanly.
+  let wasm_v2 = b"\0asm\x01\0\0\0cordis-plugin-v2-updated";
+  let entry_v2 = TargetEntry::for_bytes("plugins/acme/app.wasm", wasm_v2).unwrap();
+  let (ts_v2, snap_v2, targets_v2) = sign_tuf_bundle(&ts_kp, &snap_kp, &[&t_kp], (2, 2, 2), 6_000, vec![entry_v2]);
+  let (_, verified_v2) = state.verify_and_advance_with_targets_at(&store, &ts_v2, &snap_v2, &targets_v2, 1, 1_500).unwrap();
+  assert_eq!(verified_v2.version(), 2);
+  assert_eq!(state.target_role_versions.get(TUF_TARGETS_ROLE), Some(&2));
+  assert!(verified_v2.verify_target_bytes("plugins/acme/app.wasm", wasm_v2).is_ok());
+}
+
+#[test]
+fn tuf_targets_threshold_multi_signature_and_fault_tolerance() {
+  let (ts_kp, snap_kp, t1, t2, t3) = (kp(223), kp(224), kp(225), kp(226), kp(227));
+  let mut store = build_full_tuf_store(&ts_kp, &snap_kp, &[&t1, &t2, &t3]);
+
+  let artifact = b"threshold-verified-artifact";
+  let entry = TargetEntry::for_bytes("releases/app.bin", artifact).unwrap();
+
+  // Build 3-signer envelope using sign_deterministic + add_signature_deterministic.
+  let meta = TargetsMeta::new(1, 5_000, vec![entry]).unwrap();
+  let mut signed = TargetsMeta::sign_deterministic(t1.secret_key(), meta).unwrap();
+  signed.add_signature_deterministic(t2.secret_key()).unwrap();
+  signed.add_signature_deterministic(t3.secret_key()).unwrap();
+  // Adding a duplicate key_id is rejected.
+  assert!(matches!(signed.add_signature_deterministic(t2.secret_key()), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(TargetsMeta::sign_multi_deterministic(&[t1.secret_key(), t1.secret_key()], signed.body.clone()), Err(IntegrityError::PolicyViolation(_))));
+
+  let targets_bytes = signed.to_postcard().unwrap();
+  let snap_entry = SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(targets_bytes.len() as u64), Some(blake3_hash(&targets_bytes))).unwrap();
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![snap_entry]);
+
+  let state = TufMetadataState::new();
+  // Threshold 2-of-3 and 3-of-3 succeed.
+  let (_, vt3) = state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 3, 1_000).unwrap();
+  assert_eq!(vt3.signer_key_ids().len(), 3);
+  assert!(vt3.verify_target_bytes("releases/app.bin", artifact).is_ok());
+
+  // Threshold 0 or > MAX_SIGNATURES rejected.
+  assert!(matches!(state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 0, 1_000), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, SignedTargetsMeta::MAX_SIGNATURES + 1, 1_000), Err(IntegrityError::PolicyViolation(_))));
+
+  // Revoking 1 of 3 keys still satisfies threshold 2-of-3, but fails threshold 3-of-3.
+  store.revoke(t3.public_key().key_id());
+  let (_, vt2) = state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 2, 1_000).unwrap();
+  assert_eq!(vt2.signer_key_ids().len(), 2);
+  assert_eq!(
+    state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 3, 1_000),
+    Err(IntegrityError::TargetsThresholdNotMet { target_role: TUF_TARGETS_ROLE.to_owned(), threshold: 3, valid_signatures: 2 })
+  );
+
+  // Revoking a second key causes threshold 2-of-3 to fail with valid_signatures == 1.
+  store.revoke(t2.public_key().key_id());
+  assert_eq!(
+    state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_bytes, 2, 1_000),
+    Err(IntegrityError::TargetsThresholdNotMet { target_role: TUF_TARGETS_ROLE.to_owned(), threshold: 2, valid_signatures: 1 })
+  );
+}
+
+#[test]
+fn tuf_targets_rejects_expiry_version_snapshot_hash_role_mismatch_and_invalid_keys() {
+  let (ts_kp, snap_kp, t_kp, wrong_kp, exp_kp, fut_kp) = (kp(228), kp(229), kp(230), kp(231), kp(232), kp(233));
+  let mut store = build_full_tuf_store(&ts_kp, &snap_kp, &[&t_kp]);
+  store.insert_with_window_and_roles(wrong_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let exp_id = store.insert_with_window_and_roles(exp_kp.public_key().clone(), Some(100), Some(999), KeyRoles::TARGETS).unwrap();
+  let fut_id = store.insert_with_window_and_roles(fut_kp.public_key().clone(), Some(1_001), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let artifact = b"artifact-payload";
+  let entry = TargetEntry::for_bytes("pkg/a.wasm", artifact).unwrap();
+  let (ts_bytes, snap_bytes, targets_bytes) = sign_tuf_bundle(&ts_kp, &snap_kp, &[&t_kp], (1, 1, 5), 2_000, vec![entry.clone()]);
+
+  let mut state = TufMetadataState::new();
+  let saved_state = state.clone();
+
+  // 1. Expired targets metadata (fresh Timestamp and Snapshot, expired Targets).
+  let exp_targets = TargetsMeta::sign_deterministic(t_kp.secret_key(), TargetsMeta::new(5, 999, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  let snap_for_exp = SnapshotEntry::new(TUF_TARGETS_ROLE, 5, Some(exp_targets.len() as u64), Some(blake3_hash(&exp_targets))).unwrap();
+  let (ts_f, snap_f) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![snap_for_exp]);
+  assert_eq!(
+    state.verify_and_advance_with_targets_at(&store, &ts_f, &snap_f, &exp_targets, 1, 1_000),
+    Err(IntegrityError::TargetsExpired { target_role: TUF_TARGETS_ROLE.to_owned(), version: 5, expires_at: 999, now: 1_000 })
+  );
+  // State must not have advanced when Targets failed!
+  assert_eq!(state, saved_state);
+
+  // 2. Snapshot length mismatch & digest mismatch.
+  let mut targets_extra = targets_bytes.clone();
+  targets_extra.push(0x00);
+  assert_eq!(
+    state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_extra, 1, 1_000),
+    Err(IntegrityError::TargetsLengthMismatch { target_role: TUF_TARGETS_ROLE.to_owned(), expected: targets_bytes.len() as u64, actual: targets_extra.len() as u64 })
+  );
+  let mut targets_flipped = targets_bytes.clone();
+  targets_flipped[0] ^= 0xFF;
+  assert!(matches!(state.verify_with_targets_at(&store, &ts_bytes, &snap_bytes, &targets_flipped, 1, 1_000), Err(IntegrityError::TargetsDigestMismatch { .. })));
+
+  // 3. Version mismatch (higher than snapshot) and rollback (lower than snapshot).
+  let targets_v6 = TargetsMeta::sign_deterministic(t_kp.secret_key(), TargetsMeta::new(6, 5_000, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  let targets_v4 = TargetsMeta::sign_deterministic(t_kp.secret_key(), TargetsMeta::new(4, 5_000, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  let (ts_unpinned, snap_unpinned) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new(TUF_TARGETS_ROLE, 5, None, None).unwrap()]);
+  assert_eq!(
+    state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &targets_v6, 1, 1_000),
+    Err(IntegrityError::TargetsVersionMismatch { target_role: TUF_TARGETS_ROLE.to_owned(), expected: 5, actual: 6 })
+  );
+  assert_eq!(
+    state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &targets_v4, 1, 1_000),
+    Err(IntegrityError::TargetRoleRollback { target_role: TUF_TARGETS_ROLE.to_owned(), current_version: 5, incoming_version: 4 })
+  );
+
+  // 4. Cross-role substitution rejected.
+  let other_role = TargetsMeta::sign_deterministic(t_kp.secret_key(), TargetsMeta::new_for_role("other-role", 5, 5_000, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  assert!(matches!(state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &other_role, 1, 1_000), Err(IntegrityError::PolicyViolation(_))));
+
+  // 5. Wrong role, expired key, and future key rejected.
+  let wrong_role_bytes = TargetsMeta::sign_deterministic(wrong_kp.secret_key(), TargetsMeta::new(5, 5_000, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  assert!(matches!(
+    state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &wrong_role_bytes, 1, 1_000),
+    Err(IntegrityError::UnauthorizedRole { required, .. }) if required == KeyRoles::TARGETS
+  ));
+  let exp_key_bytes = TargetsMeta::sign_deterministic(exp_kp.secret_key(), TargetsMeta::new(5, 5_000, vec![entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  assert_eq!(state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &exp_key_bytes, 1, 1_000), Err(IntegrityError::Expired { key_id: exp_id, expires_at: 999, now: 1_000 }));
+  let fut_key_bytes = TargetsMeta::sign_deterministic(fut_kp.secret_key(), TargetsMeta::new(5, 5_000, vec![entry]).unwrap()).unwrap().to_postcard().unwrap();
+  assert_eq!(state.verify_with_targets_at(&store, &ts_unpinned, &snap_unpinned, &fut_key_bytes, 1, 1_000), Err(IntegrityError::NotYetValid { key_id: fut_id, not_before: 1_001, now: 1_000 }));
+}
+
+#[test]
+fn tuf_targets_delegated_role_and_path_delegation_enforcement() {
+  let (ts_kp, snap_kp, acme_kp) = (kp(234), kp(235), kp(236));
+  let mut store = build_full_tuf_store(&ts_kp, &snap_kp, &[&acme_kp]);
+  let acme_id = acme_kp.public_key().key_id();
+  store.add_delegation(PathDelegation::new("acme-targets", KeyRoles::TARGETS, vec![acme_id], vec!["plugins/acme/*".into()], true).unwrap()).unwrap();
+
+  let good_entry = TargetEntry::for_bytes("plugins/acme/mod.wasm", b"acme-mod").unwrap();
+  let good_meta = TargetsMeta::new_for_role("plugins/acme", 1, 5_000, vec![good_entry]).unwrap();
+  let good_bytes = TargetsMeta::sign_deterministic(acme_kp.secret_key(), good_meta).unwrap().to_postcard().unwrap();
+
+  let bad_entry = TargetEntry::for_bytes("plugins/other/evil.wasm", b"evil-mod").unwrap();
+  let bad_meta = TargetsMeta::new_for_role("plugins/acme", 1, 5_000, vec![bad_entry]).unwrap();
+  let bad_bytes = TargetsMeta::sign_deterministic(acme_kp.secret_key(), bad_meta).unwrap().to_postcard().unwrap();
+
+  let (ts_good, snap_good) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("plugins/acme", 1, Some(good_bytes.len() as u64), Some(blake3_hash(&good_bytes))).unwrap()]);
+  let (ts_bad, snap_bad) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, vec![SnapshotEntry::new("plugins/acme", 1, Some(bad_bytes.len() as u64), Some(blake3_hash(&bad_bytes))).unwrap()]);
+
+  let state = TufMetadataState::new();
+  let vs_good = state.verify_at(&store, &ts_good, &snap_good, 1_000).unwrap();
+  let vt_good = vs_good.verify_targets_for_role_at(&store, "plugins/acme", &good_bytes, 1, 1_000).unwrap();
+  assert!(vt_good.verify_target_bytes("plugins/acme/mod.wasm", b"acme-mod").is_ok());
+
+  let vs_bad = state.verify_at(&store, &ts_bad, &snap_bad, 1_000).unwrap();
+  assert!(matches!(
+    vs_bad.verify_targets_for_role_at(&store, "plugins/acme", &bad_bytes, 1, 1_000),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id, role, target_path }) if key_id == acme_id && role == KeyRoles::TARGETS && target_path == "plugins/other/evil.wasm"
+  ));
+}
+
+#[test]
+fn tuf_targets_canonical_bounded_postcard_decoding_rejects_malformed_inputs() {
+  let (t1, t2) = (kp(237), kp(238));
+  let e_a = TargetEntry::for_bytes("alpha.bin", b"a").unwrap();
+  let e_b = TargetEntry::for_bytes("beta.bin", b"b").unwrap();
+
+  let valid = TargetsMeta::sign_multi_deterministic(&[t1.secret_key(), t2.secret_key()], TargetsMeta::new(1, 5_000, vec![e_b.clone(), e_a.clone()]).unwrap()).unwrap();
+  let valid_bytes = valid.to_postcard().unwrap();
+  let decoded = TargetsMeta::from_postcard(&valid_bytes).unwrap();
+  assert_eq!(decoded, valid);
+
+  // Trailing byte and max_bytes limit rejected.
+  let mut trailing = valid_bytes.clone();
+  trailing.push(0x42);
+  assert!(matches!(TargetsMeta::from_postcard(&trailing), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(TargetsMeta::from_postcard_with_max_bytes(&valid_bytes, 16), Err(IntegrityError::LimitExceeded { .. })));
+
+  // Version 0 and duplicate targets rejected by constructors and wire decoder.
+  assert!(matches!(TargetsMeta::new(0, 5_000, vec![e_a.clone()]), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(TargetsMeta::new(1, 5_000, vec![e_a.clone(), e_a.clone()]), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
+
+  // Raw wire with empty signatures rejected.
+  let empty_sigs = SignedTargetsMeta { version: TUF_TARGETS_VERSION, body: valid.body.clone(), signatures: Vec::new() };
+  assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&empty_sigs).unwrap()), Err(IntegrityError::Serialization(_))));
+
+  // Raw wire with duplicate or out-of-order signatures rejected.
+  let dup_sigs = SignedTargetsMeta { version: TUF_TARGETS_VERSION, body: valid.body.clone(), signatures: vec![valid.signatures[0].clone(), valid.signatures[0].clone()] };
+  assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&dup_sigs).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
+
+  let reversed_sigs = SignedTargetsMeta { version: TUF_TARGETS_VERSION, body: valid.body.clone(), signatures: vec![valid.signatures[1].clone(), valid.signatures[0].clone()] };
+  assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&reversed_sigs).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("out-of-order")));
+
+  // Raw wire with out-of-order targets or non-canonical target path rejected.
+  let unsorted_targets = SignedTargetsMeta {
+    version: TUF_TARGETS_VERSION,
+    body: TargetsMeta { role: TUF_TARGETS_ROLE.to_owned(), version: 1, expires_at: 5_000, targets: vec![e_b, e_a] },
+    signatures: vec![TargetsSignature { key_id: valid.signatures[0].key_id, signature: valid.signatures[0].signature.clone() }],
+  };
+  assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&unsorted_targets).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("out-of-order")));
+
+  let non_canon_path = SignedTargetsMeta {
+    version: TUF_TARGETS_VERSION,
+    body: TargetsMeta {
+      role: TUF_TARGETS_ROLE.to_owned(),
+      version: 1,
+      expires_at: 5_000,
+      targets: vec![TargetEntry { path: "./alpha.bin".to_owned(), length: 1, blake3: blake3_hash(b"a"), sha256: None }],
+    },
+    signatures: vec![valid.signatures[0].clone()],
+  };
+  assert!(matches!(TargetsMeta::from_postcard(&encode_postcard(&non_canon_path).unwrap()), Err(IntegrityError::Serialization(m)) if m.contains("non-canonical")));
 }

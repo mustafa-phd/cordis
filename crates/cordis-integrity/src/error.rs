@@ -108,6 +108,32 @@ pub enum IntegrityError {
     current_version: u64,
     incoming_version: u64,
   },
+  TargetsExpired {
+    target_role: String,
+    version: u64,
+    expires_at: u64,
+    now: u64,
+  },
+  TargetsVersionMismatch {
+    target_role: String,
+    expected: u64,
+    actual: u64,
+  },
+  TargetsLengthMismatch {
+    target_role: String,
+    expected: u64,
+    actual: u64,
+  },
+  TargetsDigestMismatch {
+    target_role: String,
+    expected: Blake3Hash,
+    actual: Blake3Hash,
+  },
+  TargetsThresholdNotMet {
+    target_role: String,
+    threshold: usize,
+    valid_signatures: usize,
+  },
   Serialization(String),
   SequenceMismatch {
     index: usize,
@@ -204,6 +230,21 @@ impl_display_error!(IntegrityError, |s, f| match s {
   }
   Self::TargetRoleRollback { target_role, current_version, incoming_version } => {
     write!(f, "TUF target role {target_role:?} version {incoming_version} rolls back below trusted version {current_version}")
+  }
+  Self::TargetsExpired { target_role, version, expires_at, now } => {
+    write!(f, "TUF targets metadata {target_role:?} version {version} is expired: expires_at {expires_at}, now {now}")
+  }
+  Self::TargetsVersionMismatch { target_role, expected, actual } => {
+    write!(f, "TUF targets metadata {target_role:?} version {actual} does not match snapshot pinned version {expected}")
+  }
+  Self::TargetsLengthMismatch { target_role, expected, actual } => {
+    write!(f, "TUF targets metadata {target_role:?} length mismatch: expected {expected} bytes, got {actual}")
+  }
+  Self::TargetsDigestMismatch { target_role, expected, actual } => {
+    write!(f, "TUF targets metadata {target_role:?} BLAKE3 digest mismatch: expected {expected}, got {actual}")
+  }
+  Self::TargetsThresholdNotMet { target_role, threshold, valid_signatures } => {
+    write!(f, "TUF targets metadata {target_role:?} signature threshold not met: required {threshold}, got {valid_signatures}")
   }
   Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
   Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),

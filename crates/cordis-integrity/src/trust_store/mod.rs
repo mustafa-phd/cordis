@@ -15,12 +15,15 @@ use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 pub use delegation::PathDelegation;
-pub use metadata::{SignedSnapshotMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TIMESTAMP_VERSION, TimestampMeta, TufMetadataState, VerifiedSnapshot};
+pub use metadata::{
+  SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry,
+  TargetsMeta, TargetsSignature, TimestampMeta, TufMetadataState, VerifiedSnapshot, VerifiedTargets,
+};
 pub use update::{RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
 
 pub(crate) const MAX_C2SP_SIGNER_NAME_BYTES: usize = 256;
-const FLAG_HAS_NOT_BEFORE: u8 = 1 << 6;
-const FLAG_HAS_EXPIRES_AT: u8 = 1 << 7;
+const FLAG_HAS_NOT_BEFORE: u8 = 1 << 0;
+const FLAG_HAS_EXPIRES_AT: u8 = 1 << 1;
 const REVOKED_BIT: u32 = 1 << 31;
 type ValidityWindow = (Option<u64>, Option<u64>);
 
@@ -40,8 +43,9 @@ impl KeyRoles {
   pub const WITNESS: Self = Self(1 << 3);
   pub const TIMESTAMP: Self = Self(1 << 4);
   pub const SNAPSHOT: Self = Self(1 << 5);
+  pub const TARGETS: Self = Self(1 << 6);
   pub const OPERATIONAL: Self = Self(Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0);
-  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0 | Self::WITNESS.0 | Self::TIMESTAMP.0 | Self::SNAPSHOT.0);
+  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0 | Self::WITNESS.0 | Self::TIMESTAMP.0 | Self::SNAPSHOT.0 | Self::TARGETS.0);
   pub const fn bits(self) -> u8 {
     self.0
   }
@@ -71,9 +75,15 @@ impl_roles_bitops!(BitOr, bitor, BitOrAssign, bitor_assign, |; BitAnd, bitand, B
 impl fmt::Display for KeyRoles {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut sep = "";
-    for (flag, name) in
-      [(Self::ROOT, "ROOT"), (Self::CHECKPOINT, "CHECKPOINT"), (Self::WASM_PLUGIN, "WASM_PLUGIN"), (Self::WITNESS, "WITNESS"), (Self::TIMESTAMP, "TIMESTAMP"), (Self::SNAPSHOT, "SNAPSHOT")]
-    {
+    for (flag, name) in [
+      (Self::ROOT, "ROOT"),
+      (Self::CHECKPOINT, "CHECKPOINT"),
+      (Self::WASM_PLUGIN, "WASM_PLUGIN"),
+      (Self::WITNESS, "WITNESS"),
+      (Self::TIMESTAMP, "TIMESTAMP"),
+      (Self::SNAPSHOT, "SNAPSHOT"),
+      (Self::TARGETS, "TARGETS"),
+    ] {
       self.contains(flag).then(|| (write!(f, "{sep}{name}"), sep = "|").0).transpose()?;
     }
     if sep.is_empty() { f.write_str("NONE") } else { Ok(()) }
@@ -85,28 +95,29 @@ struct KeyMeta {
   id: Blake3Hash,
   not_before: u64,
   expires_at: u64,
-  meta: u8,
+  roles: KeyRoles,
+  flags: u8,
 }
 impl KeyMeta {
   fn new(id: Blake3Hash, nb: Option<u64>, exp: Option<u64>, roles: KeyRoles) -> Self {
-    let mut m = Self { id, not_before: 0, expires_at: u64::MAX, meta: 0 };
+    let mut m = Self { id, not_before: 0, expires_at: u64::MAX, roles: KeyRoles::NONE, flags: 0 };
     m.set_window_and_roles((nb, exp), roles);
     m
   }
   #[inline(always)]
   const fn roles(&self) -> KeyRoles {
-    KeyRoles(self.meta & KeyRoles::ALL.bits())
+    self.roles
   }
   #[inline(always)]
   fn is_valid_at(&self, now: Option<u64>) -> bool {
     now.is_none_or(|ts| ts >= self.not_before && ts <= self.expires_at)
   }
   fn window(&self) -> ValidityWindow {
-    ((self.meta & FLAG_HAS_NOT_BEFORE != 0).then_some(self.not_before), (self.meta & FLAG_HAS_EXPIRES_AT != 0).then_some(self.expires_at))
+    ((self.flags & FLAG_HAS_NOT_BEFORE != 0).then_some(self.not_before), (self.flags & FLAG_HAS_EXPIRES_AT != 0).then_some(self.expires_at))
   }
   fn set_window_and_roles(&mut self, (nb, exp): ValidityWindow, roles: KeyRoles) {
-    (self.not_before, self.expires_at, self.meta) =
-      (nb.unwrap_or(0), exp.unwrap_or(u64::MAX), roles.bits() | if nb.is_some() { FLAG_HAS_NOT_BEFORE } else { 0 } | if exp.is_some() { FLAG_HAS_EXPIRES_AT } else { 0 });
+    (self.not_before, self.expires_at, self.roles, self.flags) =
+      (nb.unwrap_or(0), exp.unwrap_or(u64::MAX), roles, if nb.is_some() { FLAG_HAS_NOT_BEFORE } else { 0 } | if exp.is_some() { FLAG_HAS_EXPIRES_AT } else { 0 });
   }
 }
 
@@ -488,7 +499,7 @@ impl TrustStore {
     {
       let i = (t - 1) as usize;
       let m = &self.metas[i];
-      if m.is_valid_at(now) && required.is_none_or(|r| !r.is_empty() && (m.meta & r.bits()) == r.bits()) {
+      if m.is_valid_at(now) && required.is_none_or(|r| !r.is_empty() && m.roles.contains(r)) {
         return Ok(&self.keys[i]);
       }
     }
