@@ -17,6 +17,8 @@ use core::{fmt, str::Utf8Error};
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
+#[cfg(feature = "json")]
+pub use extract::DEFAULT_MAX_JSON_BODY_BYTES;
 pub use extract::{ExtractError, FromRequest, Postcard};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
@@ -200,11 +202,13 @@ impl<B> Request<B> {
   }
   #[inline]
   pub fn path(&self) -> &str {
-    self.path_with_query.split_once('?').map_or(self.path_with_query.as_str(), |(p, _)| p)
+    let without_frag = self.path_with_query.split_once('#').map_or(self.path_with_query.as_str(), |(p, _)| p);
+    without_frag.split_once('?').map_or(without_frag, |(p, _)| p)
   }
   #[inline]
   pub fn query(&self) -> Option<&str> {
-    self.path_with_query.split_once('?').map(|(_, q)| q)
+    let without_frag = self.path_with_query.split_once('#').map_or(self.path_with_query.as_str(), |(p, _)| p);
+    without_frag.split_once('?').map(|(_, q)| q)
   }
   /// Returns all percent-decoded `(key, value)` query parameters (`+` decoded as space).
   pub fn query_params(&self) -> Vec<(String, String)> {
@@ -258,6 +262,20 @@ impl Request {
   #[inline]
   pub fn extract<T: FromRequest>(&self, params: &Params) -> Result<T, T::Error> {
     T::from_request(self, params)
+  }
+  /// Extracts a typed value implementing [`FromRequest`], taking ownership of the request and [`Params`]
+  /// to avoid cloning request bodies or route parameters.
+  #[inline]
+  pub fn into_extract<T: FromRequest>(self, params: Params) -> Result<T, T::Error> {
+    T::from_request_owned(self, params)
+  }
+  /// Deserializes the JSON request body, rejecting payloads larger than `max_bytes` with [`HttpError::RequestBodyTooLarge`].
+  #[cfg(feature = "json")]
+  pub fn json_bounded<T: DeserializeOwned>(&self, max_bytes: usize) -> Result<T, HttpError> {
+    if self.body.len() > max_bytes {
+      return Err(HttpError::RequestBodyTooLarge { size: self.body.len(), limit: max_bytes });
+    }
+    serde_json::from_slice(&self.body).map_err(HttpError::from)
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard, json);

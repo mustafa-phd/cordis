@@ -53,19 +53,18 @@ struct RouteHandler {
 }
 
 struct RouteNode {
+  id: usize,
   static_children: HeapTable<Box<str>, RouteNode>,
   param_child: Option<Box<RouteNode>>,
   wildcard_child: Option<Box<RouteNode>>,
   handlers: Vec<RouteHandler>,
 }
 
-impl Default for RouteNode {
-  fn default() -> Self {
-    Self { static_children: HeapTable::with_seed(0), param_child: None, wildcard_child: None, handlers: Vec::new() }
-  }
-}
-
 impl RouteNode {
+  fn new(id: usize) -> Self {
+    Self { id, static_children: HeapTable::with_seed(0), param_child: None, wildcard_child: None, handlers: Vec::new() }
+  }
+
   #[inline]
   fn has_children(&self) -> bool {
     !self.static_children.is_empty() || self.param_child.is_some() || self.wildcard_child.is_some()
@@ -73,17 +72,19 @@ impl RouteNode {
 }
 
 /// Zero-dependency, `#![no_std]` + `alloc` HTTP router with O(1) static dispatch,
-/// per-route parameter names, method backtracking, trailing wildcard matching, and middleware.
+/// per-route parameter names, method backtracking, linear-time wildcard matching, and middleware.
 pub struct Router {
   static_routes: HeapTable<Box<str>, Vec<RouteHandler>>,
   root: RouteNode,
+  node_count: usize,
   has_dynamic: bool,
+  has_wildcard_children: bool,
   middlewares: Vec<BoxedMiddleware>,
 }
 
 impl Default for Router {
   fn default() -> Self {
-    Self { static_routes: HeapTable::with_seed(0), root: RouteNode::default(), has_dynamic: false, middlewares: Vec::new() }
+    Self { static_routes: HeapTable::with_seed(0), root: RouteNode::new(0), node_count: 1, has_dynamic: false, has_wildcard_children: false, middlewares: Vec::new() }
   }
 }
 
@@ -91,6 +92,44 @@ impl Default for Router {
 enum Capture<'a> {
   Segment(&'a str),
   Wildcard(&'a [&'a str]),
+}
+
+struct MatchCache {
+  stride: usize,
+  node_failed: Vec<u64>,
+  wild_min_failed: Vec<usize>,
+}
+
+impl MatchCache {
+  fn new(node_count: usize, seg_len: usize) -> Self {
+    let stride = seg_len + 1;
+    let words = node_count.saturating_mul(stride).div_ceil(64);
+    Self { stride, node_failed: alloc::vec![0u64; words], wild_min_failed: alloc::vec![seg_len; node_count] }
+  }
+
+  #[inline]
+  fn is_node_failed(&self, node_id: usize, offset: usize) -> bool {
+    let bit = node_id * self.stride + offset;
+    (self.node_failed[bit >> 6] & (1u64 << (bit & 63))) != 0
+  }
+
+  #[inline]
+  fn mark_node_failed(&mut self, node_id: usize, offset: usize) {
+    let bit = node_id * self.stride + offset;
+    self.node_failed[bit >> 6] |= 1u64 << (bit & 63);
+  }
+
+  #[inline]
+  fn wild_min_failed(&self, node_id: usize) -> usize {
+    self.wild_min_failed[node_id]
+  }
+
+  #[inline]
+  fn set_wild_min_failed(&mut self, node_id: usize, min_k: usize) {
+    if min_k < self.wild_min_failed[node_id] {
+      self.wild_min_failed[node_id] = min_k;
+    }
+  }
 }
 
 pub(super) fn percent_decode(input: &str, plus_as_space: bool) -> String {
@@ -147,17 +186,112 @@ fn canonical_static_path(segs: &[&str]) -> Box<str> {
   out.into_boxed_str()
 }
 
+#[inline]
+fn is_clean_path(path: &str) -> bool {
+  let bytes = path.as_bytes();
+  if bytes.is_empty() || bytes[0] != b'/' {
+    return false;
+  }
+  if bytes.len() == 1 {
+    return true;
+  }
+  if bytes[bytes.len() - 1] == b'/' {
+    return false;
+  }
+  let mut i = 0;
+  while i < bytes.len() {
+    match bytes[i] {
+      b'%' | 0 => return false,
+      b'/' => {
+        let next = i + 1;
+        if next < bytes.len() {
+          if bytes[next] == b'/' {
+            return false;
+          }
+          if bytes[next] == b'.' {
+            let after_dot = next + 1;
+            if after_dot == bytes.len() || bytes[after_dot] == b'/' {
+              return false;
+            }
+            if bytes[after_dot] == b'.' && (after_dot + 1 == bytes.len() || bytes[after_dot + 1] == b'/') {
+              return false;
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    i += 1;
+  }
+  true
+}
+
+fn decode_path_segment(raw: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
+  let bytes = raw.as_bytes();
+  if !bytes.contains(&b'%') {
+    if bytes.contains(&0) {
+      return Err(());
+    }
+    return Ok(alloc::borrow::Cow::Borrowed(raw));
+  }
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    match bytes[i] {
+      0 => return Err(()),
+      b'%' => {
+        if i + 2 >= bytes.len() {
+          return Err(());
+        }
+        let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+          return Err(());
+        };
+        let decoded = (hi << 4) | lo;
+        if matches!(decoded, 0 | b'/' | b'\\') {
+          return Err(());
+        }
+        out.push(decoded);
+        i += 3;
+      }
+      b => {
+        out.push(b);
+        i += 1;
+      }
+    }
+  }
+  String::from_utf8(out).map(alloc::borrow::Cow::Owned).map_err(|_| ())
+}
+
 #[cold]
-fn canonicalize_path_slow(path: &str) -> String {
-  let mut out = String::with_capacity(path.len().max(1));
-  for seg in path.split('/').filter(|s| !s.is_empty()) {
+fn normalize_path_slow(path: &str) -> Result<String, ()> {
+  let mut segs: Vec<alloc::borrow::Cow<'_, str>> = Vec::new();
+  for raw in path.split('/').filter(|s| !s.is_empty()) {
+    let decoded = decode_path_segment(raw)?;
+    match decoded.as_ref() {
+      "." => {}
+      ".." => {
+        if segs.pop().is_none() {
+          return Err(());
+        }
+      }
+      _ => segs.push(decoded),
+    }
+  }
+  if segs.is_empty() {
+    return Ok(String::from("/"));
+  }
+  let cap: usize = segs.iter().map(|s| s.len() + 1).sum();
+  let mut out = String::with_capacity(cap);
+  for seg in &segs {
     out.push('/');
     out.push_str(seg);
   }
-  if out.is_empty() {
-    out.push('/');
-  }
-  out
+  Ok(out)
+}
+
+#[inline]
+fn normalize_request_path(path: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
+  if is_clean_path(path) { Ok(alloc::borrow::Cow::Borrowed(path)) } else { normalize_path_slow(path).map(alloc::borrow::Cow::Owned) }
 }
 
 fn insert_handler(handlers: &mut Vec<RouteHandler>, method: Option<Method>, param_names: Box<[Box<str>]>, handler: BoxedHandler) {
@@ -170,16 +304,16 @@ fn insert_handler(handlers: &mut Vec<RouteHandler>, method: Option<Method>, para
 }
 
 #[inline]
-fn find_handler<'a>(handlers: &'a [RouteHandler], method: &Method) -> Option<(&'a RouteHandler, bool)> {
+fn find_handler<'a>(handlers: &'a [RouteHandler], method: &Method) -> Option<&'a RouteHandler> {
   if let Some(h) = handlers.iter().find(|h| h.method.as_ref() == Some(method)) {
-    return Some((h, false));
+    return Some(h);
   }
   if *method == Method::Head
     && let Some(h) = handlers.iter().find(|h| h.method == Some(Method::Get))
   {
-    return Some((h, true));
+    return Some(h);
   }
-  handlers.iter().find(|h| h.method.is_none()).map(|h| (h, false))
+  handlers.iter().find(|h| h.method.is_none())
 }
 
 fn record_allowed<'a>(handlers: &'a [RouteHandler], allowed: &mut Option<BTreeSet<&'a str>>) {
@@ -218,27 +352,34 @@ fn build_params(param_names: &[Box<str>], captures: &[Capture<'_>]) -> Params {
       continue;
     }
     let val = match *cap {
-      Capture::Segment(s) => percent_decode(s, false),
+      Capture::Segment(s) => String::from(s),
       Capture::Wildcard([]) => String::new(),
-      Capture::Wildcard([only]) => percent_decode(only, false),
-      Capture::Wildcard(parts) => percent_decode(&parts.join("/"), false),
+      Capture::Wildcard([only]) => String::from(*only),
+      Capture::Wildcard(parts) => parts.join("/"),
     };
     entries.push((String::from(&**name), val));
   }
   Params { entries }
 }
 
-fn match_dynamic<'a, 'p>(node: &'a RouteNode, segs: &'p [&'p str], method: &Method, captures: &mut Vec<Capture<'p>>, allowed: &mut Option<BTreeSet<&'a str>>) -> Option<(&'a RouteHandler, bool)> {
-  if let Some((&head, rest)) = segs.split_first() {
+fn match_dynamic<'a, 'p>(
+  node: &'a RouteNode, segs: &'p [&'p str], offset: usize, method: &Method, captures: &mut Vec<Capture<'p>>, allowed: &mut Option<BTreeSet<&'a str>>, cache: &mut Option<MatchCache>,
+) -> Option<&'a RouteHandler> {
+  if let Some(c) = cache.as_ref()
+    && c.is_node_failed(node.id, offset)
+  {
+    return None;
+  }
+  if let Some(&head) = segs.get(offset) {
     if let Some(child) = node.static_children.get_by_hash(fx_hash_str(head), |k| &**k == head)
-      && let Some(hit) = match_dynamic(child, rest, method, captures, allowed)
+      && let Some(hit) = match_dynamic(child, segs, offset + 1, method, captures, allowed, cache)
     {
       return Some(hit);
     }
     if let Some(child) = &node.param_child {
       let cp = captures.len();
       captures.push(Capture::Segment(head));
-      if let Some(hit) = match_dynamic(child, rest, method, captures, allowed) {
+      if let Some(hit) = match_dynamic(child, segs, offset + 1, method, captures, allowed, cache) {
         return Some(hit);
       }
       captures.truncate(cp);
@@ -246,16 +387,20 @@ fn match_dynamic<'a, 'p>(node: &'a RouteNode, segs: &'p [&'p str], method: &Meth
     if let Some(child) = &node.wildcard_child {
       let cp = captures.len();
       if child.has_children() {
-        for k in (0..segs.len()).rev() {
-          captures.push(Capture::Wildcard(&segs[..k]));
-          if let Some(hit) = match_dynamic(child, &segs[k..], method, captures, allowed) {
+        let limit = cache.as_ref().map_or(segs.len(), |c| c.wild_min_failed(child.id));
+        for k in (offset..limit).rev() {
+          captures.push(Capture::Wildcard(&segs[offset..k]));
+          if let Some(hit) = match_dynamic(child, segs, k, method, captures, allowed, cache) {
             return Some(hit);
           }
           captures.truncate(cp);
+          if let Some(c) = cache.as_mut() {
+            c.set_wild_min_failed(child.id, k);
+          }
         }
       }
       if !child.handlers.is_empty() {
-        captures.push(Capture::Wildcard(segs));
+        captures.push(Capture::Wildcard(&segs[offset..]));
         if let Some(hit) = find_handler(&child.handlers, method) {
           return Some(hit);
         }
@@ -263,7 +408,6 @@ fn match_dynamic<'a, 'p>(node: &'a RouteNode, segs: &'p [&'p str], method: &Meth
         captures.truncate(cp);
       }
     }
-    None
   } else {
     if !node.handlers.is_empty() {
       if let Some(hit) = find_handler(&node.handlers, method) {
@@ -274,23 +418,16 @@ fn match_dynamic<'a, 'p>(node: &'a RouteNode, segs: &'p [&'p str], method: &Meth
     if let Some(child) = &node.wildcard_child {
       let cp = captures.len();
       captures.push(Capture::Wildcard(&[]));
-      if let Some(hit) = match_dynamic(child, &[], method, captures, allowed) {
+      if let Some(hit) = match_dynamic(child, segs, offset, method, captures, allowed, cache) {
         return Some(hit);
       }
       captures.truncate(cp);
     }
-    None
   }
-}
-
-#[inline]
-fn invoke_handler(handler: &RouteHandler, is_head_fallback: bool, req: Request, params: Params) -> Response {
-  let mut resp = (handler.handler)(req, params);
-  if is_head_fallback {
-    resp.body.clear();
-    resp.trailers = None;
+  if let Some(c) = cache.as_mut() {
+    c.mark_node_failed(node.id, offset);
   }
-  resp
+  None
 }
 
 impl Router {
@@ -298,18 +435,9 @@ impl Router {
     Self::default()
   }
 
-  fn lookup_static(&self, path: &str) -> Option<&[RouteHandler]> {
-    if path.is_empty() || path == "/" {
-      return self.static_routes.get_by_hash(fx_hash_str("/"), |k| &**k == "/").map(Vec::as_slice);
-    }
-    if path.starts_with('/') {
-      let trimmed = path.strip_suffix('/').unwrap_or(path);
-      if !trimmed.ends_with('/') && !trimmed.as_bytes().windows(2).any(|w| w == b"//") {
-        return self.static_routes.get_by_hash(fx_hash_str(trimmed), |k| &**k == trimmed).map(Vec::as_slice);
-      }
-    }
-    let canonical = canonicalize_path_slow(path);
-    self.static_routes.get_by_hash(fx_hash_str(&canonical), |k| &**k == canonical.as_str()).map(Vec::as_slice)
+  #[inline]
+  fn lookup_static_canonical(&self, canonical_path: &str) -> Option<&[RouteHandler]> {
+    self.static_routes.get_by_hash(fx_hash_str(canonical_path), |k| &**k == canonical_path).map(Vec::as_slice)
   }
 
   fn register<F, R>(&mut self, method: Option<Method>, pattern: &str, handler: F) -> &mut Self
@@ -331,16 +459,39 @@ impl Router {
     self.has_dynamic = true;
     let mut node = &mut self.root;
     let mut param_names = Vec::new();
+    let mut seen_wildcard = false;
+    let next_id = &mut self.node_count;
     for seg in segs {
+      if seen_wildcard {
+        self.has_wildcard_children = true;
+      }
       if let Some(wild) = seg.strip_prefix('*') {
+        seen_wildcard = true;
         param_names.push(Box::from(wild));
-        node = node.wildcard_child.get_or_insert_with(|| Box::new(RouteNode::default()));
+        node = node.wildcard_child.get_or_insert_with(|| {
+          let id = *next_id;
+          *next_id += 1;
+          Box::new(RouteNode::new(id))
+        });
       } else if let Some(param) = seg.strip_prefix(':') {
         param_names.push(Box::from(param));
-        node = node.param_child.get_or_insert_with(|| Box::new(RouteNode::default()));
+        node = node.param_child.get_or_insert_with(|| {
+          let id = *next_id;
+          *next_id += 1;
+          Box::new(RouteNode::new(id))
+        });
       } else {
         let hash = fx_hash_str(seg);
-        node = node.static_children.get_or_insert_by_hash(hash, |k| &**k == seg, || Box::from(seg), RouteNode::default);
+        node = node.static_children.get_or_insert_by_hash(
+          hash,
+          |k| &**k == seg,
+          || Box::from(seg),
+          || {
+            let id = *next_id;
+            *next_id += 1;
+            RouteNode::new(id)
+          },
+        );
       }
     }
     insert_handler(node.handlers.as_mut(), method, param_names.into_boxed_slice(), boxed);
@@ -363,7 +514,7 @@ impl Router {
     F: Fn(T) -> R + 'static,
     R: IntoResponse,
   {
-    self.route(method, pattern, move |req, params| match T::from_request(&req, &params) {
+    self.route(method, pattern, move |req, params| match T::from_request_owned(req, params) {
       Ok(extracted) => handler(extracted).into_response(),
       Err(err) => err.into_error_response(),
     })
@@ -393,10 +544,13 @@ impl Router {
   }
 
   fn dispatch(&self, req: Request) -> Response {
+    let Ok(normalized) = normalize_request_path(req.path()) else {
+      return Response::bad_request("Bad Request");
+    };
     let mut allowed: Option<BTreeSet<&str>> = None;
-    if let Some(static_handlers) = self.lookup_static(req.path()) {
-      if let Some((handler, is_head_fallback)) = find_handler(static_handlers, &req.method) {
-        return invoke_handler(handler, is_head_fallback, req, Params::default());
+    if let Some(static_handlers) = self.lookup_static_canonical(&normalized) {
+      if let Some(handler) = find_handler(static_handlers, &req.method) {
+        return (handler.handler)(req, Params::default());
       }
       record_allowed(static_handlers, &mut allowed);
     }
@@ -405,7 +559,7 @@ impl Router {
       let mut stack_segs = [""; 16];
       let mut heap_segs: Option<Vec<&str>> = None;
       let mut seg_len = 0usize;
-      for seg in req.path().split('/').filter(|s| !s.is_empty()) {
+      for seg in normalized.split('/').filter(|s| !s.is_empty()) {
         if let Some(vec) = &mut heap_segs {
           vec.push(seg);
         } else if seg_len < stack_segs.len() {
@@ -420,9 +574,10 @@ impl Router {
       }
       let segs: &[&str] = heap_segs.as_deref().unwrap_or(&stack_segs[..seg_len]);
       let mut captures = Vec::new();
-      if let Some((handler, is_head_fallback)) = match_dynamic(&self.root, segs, &req.method, &mut captures, &mut allowed) {
+      let mut cache = self.has_wildcard_children.then(|| MatchCache::new(self.node_count, segs.len()));
+      if let Some(handler) = match_dynamic(&self.root, segs, 0, &req.method, &mut captures, &mut allowed, &mut cache) {
         let params = build_params(&handler.param_names, &captures);
-        return invoke_handler(handler, is_head_fallback, req, params);
+        return (handler.handler)(req, params);
       }
     }
 
@@ -436,7 +591,13 @@ impl Router {
   /// Dispatches an incoming [`Request`], running registered middlewares and returning
   /// automatic `404` or `405` (`Allow`) responses when no route matches.
   pub fn handle(&self, req: Request) -> Response {
-    if self.middlewares.is_empty() { self.dispatch(req) } else { self.run_middleware(0, req) }
+    let is_head = req.method == Method::Head;
+    let mut resp = if self.middlewares.is_empty() { self.dispatch(req) } else { self.run_middleware(0, req) };
+    if is_head {
+      resp.body.clear();
+      resp.trailers = None;
+    }
+    resp
   }
 }
 

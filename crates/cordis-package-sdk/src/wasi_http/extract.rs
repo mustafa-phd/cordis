@@ -3,9 +3,15 @@
 #[cfg(feature = "json")]
 use super::Json;
 use super::{IntoErrorResponse, IntoResponse, Params, Request, Response};
+#[cfg(feature = "json")]
+use alloc::format;
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 use serde::{Serialize, de::DeserializeOwned};
+
+/// Default maximum JSON request body size accepted by the [`Json`] [`FromRequest`] extractor (1 MiB).
+#[cfg(feature = "json")]
+pub const DEFAULT_MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 
 /// Error returned by [`FromRequest`] extractors when incoming request data is missing or invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +67,13 @@ pub trait FromRequest: Sized {
   type Error: IntoErrorResponse;
 
   fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error>;
+
+  /// Extracts a typed value taking ownership of `req` and `params` to avoid cloning
+  /// request bodies or route parameters.
+  #[inline]
+  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
+    Self::from_request(&req, &params)
+  }
 }
 
 impl FromRequest for () {
@@ -79,6 +92,11 @@ impl FromRequest for Params {
   fn from_request(_req: &Request, params: &Params) -> Result<Self, Self::Error> {
     Ok(params.clone())
   }
+
+  #[inline]
+  fn from_request_owned(_req: Request, params: Params) -> Result<Self, Self::Error> {
+    Ok(params)
+  }
 }
 
 impl FromRequest for Request {
@@ -87,6 +105,11 @@ impl FromRequest for Request {
   #[inline]
   fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
     Ok(req.clone())
+  }
+
+  #[inline]
+  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+    Ok(req)
   }
 }
 
@@ -97,6 +120,11 @@ impl FromRequest for Vec<u8> {
   fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
     Ok(req.body.clone())
   }
+
+  #[inline]
+  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+    Ok(req.body)
+  }
 }
 
 impl FromRequest for String {
@@ -104,6 +132,10 @@ impl FromRequest for String {
 
   fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
     req.text().map(String::from).map_err(|_| ExtractError::bad_request("invalid UTF-8 request body"))
+  }
+
+  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+    String::from_utf8(req.body).map_err(|_| ExtractError::bad_request("invalid UTF-8 request body"))
   }
 }
 
@@ -120,6 +152,9 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
   type Error = ExtractError;
 
   fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+    if req.body.len() > DEFAULT_MAX_JSON_BODY_BYTES {
+      return Err(ExtractError::new(413, format!("JSON request body exceeds limit of {DEFAULT_MAX_JSON_BODY_BYTES} bytes")));
+    }
     req.json().map(Self).map_err(|_| ExtractError::bad_request("invalid JSON request body"))
   }
 }
@@ -131,19 +166,43 @@ impl<T: FromRequest> FromRequest for Option<T> {
   fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
     Ok(T::from_request(req, params).ok())
   }
+
+  #[inline]
+  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
+    Ok(T::from_request_owned(req, params).ok())
+  }
 }
 
-macro_rules! impl_tuple_from_request {
-  ($($ty:ident),+ $(,)?) => {
-    impl<$($ty: FromRequest),+> FromRequest for ($($ty,)+) {
-      type Error = Response;
+impl<A: FromRequest, B: FromRequest> FromRequest for (A, B) {
+  type Error = Response;
 
-      fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
-        Ok(($($ty::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?,)+))
-      }
-    }
-  };
+  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
+    let a = A::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    let b = B::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    Ok((a, b))
+  }
+
+  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
+    let a = A::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
+    let b = B::from_request_owned(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    Ok((a, b))
+  }
 }
 
-impl_tuple_from_request!(A, B);
-impl_tuple_from_request!(A, B, C);
+impl<A: FromRequest, B: FromRequest, C: FromRequest> FromRequest for (A, B, C) {
+  type Error = Response;
+
+  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
+    let a = A::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    let b = B::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    let c = C::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    Ok((a, b, c))
+  }
+
+  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
+    let a = A::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
+    let b = B::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
+    let c = C::from_request_owned(req, params).map_err(IntoErrorResponse::into_error_response)?;
+    Ok((a, b, c))
+  }
+}
