@@ -3,7 +3,7 @@ mod state;
 pub use state::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing};
 
 use super::{
-  AttrCollector, HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
+  AttrCollector, DocSplice, HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
@@ -143,9 +143,9 @@ fn shift_region(offsets: &mut [usize], slots: &mut [PostponedSlot], s: usize, ol
 fn add_span_base(slots: &mut [PostponedSlot], base: usize) {
   slots.iter_mut().for_each(|sl| sl.prelude_span = (sl.prelude_span.0 + base, sl.prelude_span.1 + base));
 }
-fn map_body_pos_through_splices(pos: usize, splices: &[(usize, usize, usize, bool)], is_end: bool) -> usize {
+fn map_body_pos_through_splices(pos: usize, splices: &[DocSplice], is_end: bool) -> usize {
   let delta: isize =
-    splices.iter().take_while(|&&(s, _, _, _)| if is_end { pos > s } else { pos >= s }).filter(|&&(_, e, _, _)| pos >= e).map(|&(s, e, rep_len, _)| rep_len as isize - (e - s) as isize).sum();
+    splices.iter().take_while(|sp| if is_end { pos > sp.start } else { pos >= sp.start }).filter(|sp| pos >= sp.end).map(|sp| sp.rep_len as isize - (sp.end - sp.start) as isize).sum();
   (pos as isize + delta) as usize
 }
 
@@ -178,10 +178,10 @@ impl SpliceTrack for PrerenderTrack<'_> {
   fn on_final_splice(&mut self, s: usize, old_len: usize, new_len: usize) {
     shift_region(&mut self.out_offsets, self.slots, s, old_len, new_len);
   }
-  fn on_doc_splices(&mut self, splices: &[(usize, usize, usize, bool)]) {
+  fn on_doc_splices(&mut self, splices: &[DocSplice]) {
     self.out_offsets = Vec::with_capacity(self.body_offsets.len() + self.head_offsets.len());
     let (mut bi, mut delta, mut head_base) = (0usize, 0isize, 0usize);
-    for &(s, e, rep_len, is_head) in splices {
+    for &DocSplice { start: s, end: e, rep_len, is_head } in splices {
       while bi < self.body_offsets.len() && self.body_offsets[bi] < s {
         self.out_offsets.push((self.body_offsets[bi] as isize + delta) as usize);
         bi += 1;

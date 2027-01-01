@@ -37,6 +37,11 @@ impl AclMatcher {
     };
     Self { allow, deny: self.deny.clone(), has_deny: self.has_deny }
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  fn is_denied(&self, raw: &str) -> bool {
+    self.has_deny && self.deny.matches_host(raw)
+  }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
     HostPatternSet::allows_host(&self.allow, self.has_deny.then_some(&self.deny), raw)
@@ -62,8 +67,15 @@ type RouteAclCache = cordis_core::FastMap<(u64, usize), (std::sync::Weak<crate::
 pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
   const MAX_CACHED_ROUTES: usize = 4096;
   let global = cfg.compile();
+  let deny_global = global.clone();
+  let req_disp = on_request!(ctx, move |p, next| {
+    if matches!(p.req.headers().get_ntex_joined(&ntex::http::header::HOST), Some(std::borrow::Cow::Borrowed(h)) if !deny_global.is_denied(h)) {
+      return next();
+    }
+    Box::pin(std::future::ready(Ok(Err(crate::ServerError::not_found("Not Found")))))
+  })?;
   let route_cache: std::sync::RwLock<RouteAclCache> = std::sync::RwLock::new(RouteAclCache::default());
-  ctx.on::<crate::ServerRouteCheckEvent, _>(
+  let route_disp = match ctx.on::<crate::ServerRouteCheckEvent, _>(
     move |p| {
       let host = match p.req.headers().get_ntex_joined(&ntex::http::header::HOST) {
         Some(std::borrow::Cow::Borrowed(h)) => h,
@@ -95,5 +107,20 @@ pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_cor
       Ok((!allowed).then_some(true))
     },
     Default::default(),
-  )
+  ) {
+    Ok(d) => d,
+    Err(e) => {
+      let _ = req_disp.dispose_sync();
+      return Err(e);
+    }
+  };
+  let (req_cleanup, route_cleanup) = (req_disp.clone(), route_disp.clone());
+  match ctx.effect(move || Ok(cordis_core::EffectOutput::children(vec![req_disp, route_disp])), Some("server.acl")) {
+    Ok(d) => Ok(d),
+    Err(e) => {
+      let _ = req_cleanup.dispose_sync();
+      let _ = route_cleanup.dispose_sync();
+      Err(e)
+    }
+  }
 }

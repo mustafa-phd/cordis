@@ -176,10 +176,18 @@ pub struct ServiceChangePayload {
 }
 crate::event_key!(pub ServiceEvent => "service", ServiceChangePayload);
 
+#[derive(Clone, Copy)]
+pub(crate) struct BindingKeyInfo<'a> {
+  pub(crate) name: &'a Arc<str>,
+  pub(crate) realm: RealmId,
+  pub(crate) name_hash: u64,
+  pub(crate) id: u64,
+}
+
 impl ServiceBinding {
   #[inline(always)]
-  pub(crate) fn key_info(&self) -> (&Arc<str>, RealmId, u64, u64) {
-    (&self.name, self.realm, self.name_hash, self.id)
+  pub(crate) fn key_info(&self) -> BindingKeyInfo<'_> {
+    BindingKeyInfo { name: &self.name, realm: self.realm, name_hash: self.name_hash, id: self.id }
   }
   #[inline(always)]
   pub(crate) fn provider_fiber(&self) -> &Fiber {

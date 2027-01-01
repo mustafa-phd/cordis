@@ -284,12 +284,19 @@ fn render_spliced_root_attrs(raw_span: &str, hoisted: &AttrCollector, base_bytes
   }
   Ok(out)
 }
+#[derive(Clone, Copy)]
+pub(super) struct DocSplice {
+  pub(super) start: usize,
+  pub(super) end: usize,
+  pub(super) rep_len: usize,
+  pub(super) is_head: bool,
+}
 pub(super) trait SpliceTrack {
   fn on_pre_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
   fn on_body_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
   fn on_join_pre(&mut self, _head_base: usize, _body_base: usize) {}
   fn on_final_splice(&mut self, _s: usize, _old_len: usize, _new_len: usize) {}
-  fn on_doc_splices(&mut self, _splices: &[(usize, usize, usize, bool)]) {}
+  fn on_doc_splices(&mut self, _splices: &[DocSplice]) {}
 }
 impl SpliceTrack for () {}
 fn splice_one(src: &str, span: Option<(usize, usize)>, a: &AttrCollector, base: &mut usize, max: Option<usize>) -> Result<Option<(usize, usize, String)>, SsrError> {
@@ -323,16 +330,24 @@ impl SpliceVal<'_> {
     }
   }
 }
-fn write_splices_sorted(src: &str, splices: &[(usize, usize, u8, SpliceVal<'_>, bool)], out: &mut String) {
+#[derive(Clone, Copy)]
+struct PendingSplice<'a> {
+  start: usize,
+  end: usize,
+  prio: u8,
+  val: SpliceVal<'a>,
+  is_head: bool,
+}
+fn write_splices_sorted(src: &str, splices: &[PendingSplice<'_>], out: &mut String) {
   let mut pos = 0;
-  for &(s, e, _, val, _) in splices {
-    if s >= pos {
-      out.push_str(&src[pos..s]);
-      match val {
+  for sp in splices {
+    if sp.start >= pos {
+      out.push_str(&src[pos..sp.start]);
+      match sp.val {
         SpliceVal::Str(rep) => out.push_str(rep),
         SpliceVal::ImportMap(map, nonce) => write_import_map_tag(out, map, nonce),
       }
-      pos = e;
+      pos = sp.end;
     }
   }
   out.push_str(&src[pos..]);
@@ -360,31 +375,31 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
   let (head_pos, html_span, body_span, map_pos) = (markers.head_close, markers.html_span, markers.body_span, markers.import_map_pos);
   let mut base = post.len().saturating_add(head_html.len()).saturating_add(import_map.map_or(0, |(m, n)| import_map_tag_len(m, n)));
   let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
-  let (mut splices, mut n) = ([(0usize, 0usize, 0u8, SpliceVal::Str(""), false); 5], 0);
+  let (mut splices, mut n) = ([PendingSplice { start: 0, end: 0, prio: 0, val: SpliceVal::Str(""), is_head: false }; 5], 0);
   if let Some(hp) = head_pos {
     let hsplit = if map_pos == Some(hp) { leading_charset_meta_end(&head_html) } else { 0 };
     if hsplit > 0 {
-      (splices[n], n) = ((hp, hp, 0, SpliceVal::Str(&head_html[..hsplit]), true), n + 1);
+      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 0, val: SpliceVal::Str(&head_html[..hsplit]), is_head: true }, n + 1);
     }
     if hsplit < head_html.len() {
-      (splices[n], n) = ((hp, hp, 2, SpliceVal::Str(&head_html[hsplit..]), true), n + 1);
+      (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 2, val: SpliceVal::Str(&head_html[hsplit..]), is_head: true }, n + 1);
     }
   }
   if let (Some(mp), Some((map, nonce))) = (map_pos, import_map) {
-    (splices[n], n) = ((mp, mp, 1, SpliceVal::ImportMap(map, nonce), false), n + 1);
+    (splices[n], n) = (PendingSplice { start: mp, end: mp, prio: 1, val: SpliceVal::ImportMap(map, nonce), is_head: false }, n + 1);
   }
   for r in [&html_rep, &body_rep].into_iter().flatten() {
-    (splices[n], n) = ((r.0, r.1, 3, SpliceVal::Str(r.2.as_str()), false), n + 1);
+    (splices[n], n) = (PendingSplice { start: r.0, end: r.1, prio: 3, val: SpliceVal::Str(r.2.as_str()), is_head: false }, n + 1);
   }
   let res = if n == 0 {
     post.reserve(extra);
     post
   } else {
     let sl = &mut splices[..n];
-    sl.sort_unstable_by_key(|&(s, e, prio, _, _)| (s, e, prio));
-    let mut tracked = [(0usize, 0usize, 0usize, false); 5];
-    for (dst, &(s, e, _, v, is_head)) in tracked[..n].iter_mut().zip(sl.iter()) {
-      *dst = (s, e, v.len(), is_head);
+    sl.sort_unstable_by_key(|sp| (sp.start, sp.end, sp.prio));
+    let mut tracked = [DocSplice { start: 0, end: 0, rep_len: 0, is_head: false }; 5];
+    for (dst, sp) in tracked[..n].iter_mut().zip(sl.iter()) {
+      *dst = DocSplice { start: sp.start, end: sp.end, rep_len: sp.val.len(), is_head: sp.is_head };
     }
     track.on_doc_splices(&tracked[..n]);
     if n == 1 && import_map.is_none() && head_pos == Some(0) && post.capacity() < post.len() + head_html.len() + extra {
@@ -392,7 +407,7 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
       head_html.push_str(&post);
       head_html
     } else {
-      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), &(s, e, _, v, _)| (nl.saturating_sub(e - s).saturating_add(v.len()), me.max(e)));
+      let (new_len, max_end) = sl.iter().fold((post.len(), 0usize), |(nl, me), sp| (nl.saturating_sub(sp.end - sp.start).saturating_add(sp.val.len()), me.max(sp.end)));
       let prefix_add = new_len.saturating_sub(post.len() - max_end);
       finish_prefix_splice(post, max_end, String::new(), prefix_add, extra, |pre, out| write_splices_sorted(pre, sl, out))
     }

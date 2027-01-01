@@ -25,13 +25,13 @@ fn resolve_confined_dir(vd: &ConfinedDir, rel: &Path, fl: bool, t: bool, url: &U
   let (target_rel, trail_u, leaf_meta) = if !fl && !rel.as_os_str().is_empty() {
     (vd.resolve_parent_leaf(rel, url, true, true)?, false, None)
   } else if let Some(ref mut slot) = batch_parent {
-    let (rr, tu, lm, par_dir) = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, rel, fl && t, url, false)?;
-    if let Some(pd) = par_dir
-      && let Some(par) = rr.parent().filter(|p| !p.as_os_str().is_empty() && rel.parent() == Some(*p))
+    let resolved = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, rel, fl && t, url, false)?;
+    if let Some(pd) = resolved.parent_dir
+      && let Some(par) = resolved.rel.parent().filter(|p| !p.as_os_str().is_empty() && rel.parent() == Some(*p))
     {
       **slot = Some((par.to_path_buf(), pd));
     }
-    (rr, tu, lm)
+    (resolved.rel, resolved.is_dir, resolved.meta)
   } else {
     vd.resolve_rel(rel, fl && t, url, false)?
   };
@@ -415,7 +415,7 @@ impl WalkBackend for LocalWalkBackend {
       cur_dir.symlink_metadata(name).map(|m| Some(cap_to_stats(&m))).or_else(map)
     })())
   }
-  fn resolve_symlink(&mut self, _parent: &LocalWalkDir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<(Url, EntryType, LocalWalkDir, Option<Stats>)>>> {
+  fn resolve_symlink(&mut self, _parent: &LocalWalkDir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<LocalWalkDir>>>> {
     std::future::ready((|| {
       let path = self.path_stack.last().map_or_else(|| PathBuf::from(name), |p| p.join(name));
       match &self.root {
@@ -423,13 +423,13 @@ impl WalkBackend for LocalWalkBackend {
           let (rr, _, leaf_meta) = vd.resolve_rel(&path, false, sym_url, false)?;
           let m = leaf_meta.map_or_else(|| cap_meta(&vd.dir, &rr, true).map_err(|e| err_for(true, e, sym_url, Op::Other)), Ok)?;
           let st = cap_to_stats(&m);
-          Ok(Some((vd.join_canon_url(&rr, st.entry_type == EntryType::Directory, sym_url)?, st.entry_type, LocalWalkDir::Jump(rr), Some(st))))
+          Ok(Some(WalkSymTarget { canonical: vd.join_canon_url(&rr, st.entry_type == EntryType::Directory, sym_url)?, entry_type: st.entry_type, target_dir: LocalWalkDir::Jump(rr), stats: Some(st) }))
         }
         WalkRoot::Unconfined => {
           let canon = resolve_realpath_sync(&path, false, None, None, sym_url, false)?;
           let cp = to_path_cow(&canon)?.0.into_owned();
           let st = std_to_stats(&std::fs::metadata(&cp).map_err(|e| io_err(e, sym_url, Op::Other))?);
-          Ok(Some((canon, st.entry_type, LocalWalkDir::Jump(cp), Some(st))))
+          Ok(Some(WalkSymTarget { canonical: canon, entry_type: st.entry_type, target_dir: LocalWalkDir::Jump(cp), stats: Some(st) }))
         }
         WalkRoot::Uninit { .. } => Ok(None),
       }

@@ -142,15 +142,15 @@ fn eval_expr_prog_inner<'a, 'e>(
 where
   'a: 'e,
 {
-  let (instrs, static_fuel, max_depth, max_stack) = prog.expr_prog(prog_idx);
+  let ep = prog.expr_prog(prog_idx);
   if !precharged {
-    budget.check_depth(max_depth as usize, sp)?;
-    budget.charge_fuel(u64::from(static_fuel), sp)?;
+    budget.check_depth(ep.max_depth as usize, sp)?;
+    budget.charge_fuel(u64::from(ep.static_fuel), sp)?;
   }
-  match max_stack as usize {
-    0..=4 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 4], prog, instrs, env_slots, hosts, budget, sp),
-    5..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, instrs, env_slots, hosts, budget, sp),
-    n if n <= MAX_EXPR_STACK => (budget.charge_alloc(n, sp)?, eval_expr_prog_with_stack(&mut (0..n).map(|_| FastVal::Null).collect::<Vec<_>>(), prog, instrs, env_slots, hosts, budget, sp)).1,
+  match ep.max_stack as usize {
+    0..=4 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 4], prog, ep.instrs, env_slots, hosts, budget, sp),
+    5..=16 => eval_expr_prog_with_stack(&mut [const { FastVal::Null }; 16], prog, ep.instrs, env_slots, hosts, budget, sp),
+    n if n <= MAX_EXPR_STACK => (budget.charge_alloc(n, sp)?, eval_expr_prog_with_stack(&mut (0..n).map(|_| FastVal::Null).collect::<Vec<_>>(), prog, ep.instrs, env_slots, hosts, budget, sp)).1,
     _ => Err(vm_err(VmErrorKind::DepthExceeded { limit: MAX_EXPR_STACK }, sp)),
   }
 }

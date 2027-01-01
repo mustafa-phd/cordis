@@ -460,7 +460,7 @@ impl WalkBackend for MemWalkBackend<'_> {
   fn stat_child(&self, parent: &String, name: &str, _url: &Url) -> impl Future<Output = FsResult<Option<Stats>>> {
     std::future::ready(Ok(self.store.and_then(|s| s.entries.get(&join_key(parent, name))).map(Entry::stats)))
   }
-  fn resolve_symlink(&mut self, parent: &String, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<(Url, EntryType, String, Option<Stats>)>>> {
+  fn resolve_symlink(&mut self, parent: &String, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<String>>>> {
     std::future::ready((|| {
       let Some(root_key) = self.root_key.as_deref() else { return Ok(None) };
       let segs: Vec<String> = join_key(parent, name).split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
@@ -468,7 +468,7 @@ impl WalkBackend for MemWalkBackend<'_> {
       let target_entry = exists.then(|| self.store.and_then(|s| s.entries.get(&target_key))).flatten().ok_or_else(|| err(FsErrorCode::NotFound, sym_url))?;
       let et = target_entry.entry_type();
       let base_url = if let Some(u) = self.base_url.as_ref() { u } else { self.base_url.insert(parse_url(root_key)?) };
-      Ok(Some((key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), et, target_key, Some(target_entry.stats()))))
+      Ok(Some(WalkSymTarget { canonical: key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), entry_type: et, target_dir: target_key, stats: Some(target_entry.stats()) }))
     })())
   }
 }

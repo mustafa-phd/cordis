@@ -16,10 +16,15 @@ struct BuildMeta {
   validator: CleanHtmlValidator,
 }
 
+pub(super) struct BuiltExecProgram {
+  pub(super) prog: ExecProgram,
+  pub(super) inline_summary: InlineSummary,
+  pub(super) estimated_size: usize,
+  pub(super) chunk_flags: TemplateChunkFlags,
+}
+
 impl ExecProgram {
-  pub(super) fn build(
-    frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], root_ops: &[IrOp], fm_slots: u32, est_pool: usize,
-  ) -> Result<(Self, InlineSummary, usize, TemplateChunkFlags), TemplateError> {
+  pub(super) fn build(frontmatter: Option<&Frontmatter>, exprs: &[ExprNode], root_ops: &[IrOp], fm_slots: u32, est_pool: usize) -> Result<BuiltExecProgram, TemplateError> {
     let mut prog = Self { pool: String::with_capacity(est_pool), max_slots: fm_slots, ..Self::default() };
     let (mut prop_idx, mut meta) = (None::<HashMap<String, u32>>, BuildMeta::default());
     if let Some(fm) = frontmatter {
@@ -42,7 +47,7 @@ impl ExecProgram {
       has_comp: !prog.components.is_empty(),
       op_count: meta.op_count.saturating_add(prog.fm_bindings.len()).saturating_add(prog.expr_progs.len()),
     };
-    Ok((prog, summary, meta.est.max(64), meta.validator.finish()))
+    Ok(BuiltExecProgram { prog, inline_summary: summary, estimated_size: meta.est.max(64), chunk_flags: meta.validator.finish() })
   }
   fn intern_prop(&mut self, name: &str, prop_idx: &mut Option<HashMap<String, u32>>) -> Result<u32, TemplateError> {
     if let Some(&idx) = prop_idx.as_ref().and_then(|m| m.get(name)) {

@@ -240,8 +240,8 @@ impl ConfinedDir {
     dir_is_live(dir, entry.as_deref().unwrap_or(&canon), &canon, self.has_distinct_canon, dev_ino)
   }
   pub(in crate::local) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
-    let (p, t, m, _) = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
-    Ok((p, t, m))
+    let resolved = resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)?;
+    Ok((resolved.rel, resolved.is_dir, resolved.meta))
   }
   pub(in crate::local) fn resolve_parent_leaf(&self, rel: &Path, url: &Url, deep_missing: bool, decode: bool) -> FsResult<PathBuf> {
     let leaf = rel.file_name().ok_or_else(|| inv(url, "no filename"))?;

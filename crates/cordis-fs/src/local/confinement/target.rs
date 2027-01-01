@@ -238,9 +238,13 @@ pub(in crate::local) fn reopen_rel_dir(root_dir: &CapDir, rel: &Path, for_hop: b
   }
   Ok(cur)
 }
-pub(in crate::local) fn resolve_rel_in_dir(
-  root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool,
-) -> FsResult<(PathBuf, bool, Option<CapMetadata>, Option<CapDir>)> {
+pub(in crate::local) struct ResolvedRelPath {
+  pub(in crate::local) rel: PathBuf,
+  pub(in crate::local) is_dir: bool,
+  pub(in crate::local) meta: Option<CapMetadata>,
+  pub(in crate::local) parent_dir: Option<CapDir>,
+}
+pub(in crate::local) fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<ResolvedRelPath> {
   let me = |e| err_for(true, e, url, Op::Other);
   let (mut comps, mut queue) = (rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s) } else { None }).peekable(), None::<VecDeque<OsString>>);
   let (mut cur_rel, mut cur_dir, mut dir_flag, mut links) = (PathBuf::new(), None::<CapDir>, trailing, 0usize);
@@ -264,7 +268,7 @@ pub(in crate::local) fn resolve_rel_in_dir(
       for rem in q.into_iter().flatten().map(Cow::Owned).chain(rem_comps.map(Cow::Borrowed)) {
         if &*rem == OsStr::new("..") { ensure(cur_rel.pop(), || denied(url, "escapes confinement"))? } else { cur_rel.push(decode_os(&rem, url)?) }
       }
-      Ok((std::mem::take(cur_rel), dir_flag, None, None))
+      Ok(ResolvedRelPath { rel: std::mem::take(cur_rel), is_dir: dir_flag, meta: None, parent_dir: None })
     };
     let meta = if !is_last {
       match open_dir_step(base, seg_os, true) {
@@ -287,7 +291,7 @@ pub(in crate::local) fn resolve_rel_in_dir(
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
           cur_rel.push(seg_os);
-          return Ok((cur_rel, dir_flag, None, cur_dir));
+          return Ok(ResolvedRelPath { rel: cur_rel, is_dir: dir_flag, meta: None, parent_dir: cur_dir });
         }
         Err(e) => return Err(me(e)),
       }
@@ -309,11 +313,11 @@ pub(in crate::local) fn resolve_rel_in_dir(
       ensure(meta.is_dir() || (is_last && !dir_flag), || not_dir(url))?;
       cur_rel.push(seg_os);
       if is_last {
-        return Ok((cur_rel, false, Some(meta), cur_dir));
+        return Ok(ResolvedRelPath { rel: cur_rel, is_dir: false, meta: Some(meta), parent_dir: cur_dir });
       }
     }
   }
-  Ok((cur_rel, false, None, None))
+  Ok(ResolvedRelPath { rel: cur_rel, is_dir: false, meta: None, parent_dir: None })
 }
 
 pub(in crate::local) fn validate_symlink_target_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Path, par_rel: &Path, target: &str, url: &Url) -> FsResult<()> {

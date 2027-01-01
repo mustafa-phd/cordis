@@ -554,10 +554,16 @@ static STDIO_WORKER: LazyLock<Result<WorkerHandle, String>> = LazyLock::new(|| {
   STDIO_WORKER_STARTED.store(true, Ordering::Release);
   WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Sink::console(None, false))
 });
+struct LazyWorkerInit {
+  name: &'static str,
+  capacity: usize,
+  max_bytes: usize,
+  sink: Sink,
+}
 pub(super) struct LazyState {
   err_base: u8,
   dropped: AtomicU64,
-  init: Mutex<Option<(&'static str, usize, usize, Sink)>>,
+  init: Mutex<Option<LazyWorkerInit>>,
   worker: OnceLock<Result<WorkerHandle, String>>,
 }
 pub(super) enum ConsoleBackend {
@@ -566,7 +572,7 @@ pub(super) enum ConsoleBackend {
 }
 impl ConsoleBackend {
   pub(super) fn lazy(name: &'static str, err_base: u8, cap: usize, max_bytes: usize, sink: Sink) -> Self {
-    Self::Lazy(Box::new(LazyState { err_base, dropped: AtomicU64::new(0), init: Mutex::new(Some((name, cap, max_bytes, sink))), worker: OnceLock::new() }))
+    Self::Lazy(Box::new(LazyState { err_base, dropped: AtomicU64::new(0), init: Mutex::new(Some(LazyWorkerInit { name, capacity: cap, max_bytes, sink })), worker: OnceLock::new() }))
   }
   pub(super) fn stdio(cap: usize, max_bytes: usize, last_error: &Arc<ErrorSlot>) -> Self {
     if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
@@ -591,8 +597,8 @@ impl ConsoleBackend {
       Self::Lazy(w) => {
         let ctx = SendCtx { mode, dropped: &w.dropped, last_error, err_base: w.err_base, state: None, is_shared: false };
         let res = w.worker.get_or_init(|| {
-          let (name, cap, max_bytes, sink) = lock(&w.init).take().ok_or_else(|| STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())?;
-          WorkerHandle::spawn(name, cap, max_bytes, sink)
+          let init = lock(&w.init).take().ok_or_else(|| STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())?;
+          WorkerHandle::spawn(init.name, init.capacity, init.max_bytes, init.sink)
         });
         (res, ctx)
       }
@@ -640,8 +646,8 @@ impl ConsoleBackend {
   }
   pub(super) fn reopen(&self) -> io::Result<()> {
     let Self::Lazy(w) = self else { return Ok(()) };
-    if let Some((_, _, _, sink)) = lock(&w.init).as_mut() {
-      return sink.reopen();
+    if let Some(init) = lock(&w.init).as_mut() {
+      return init.sink.reopen();
     }
     w.worker.get_or_init(|| Err(STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())).as_ref().map_err(|msg| io::Error::new(io::ErrorKind::BrokenPipe, msg.clone()))?.reopen()
   }

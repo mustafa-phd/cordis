@@ -19,7 +19,12 @@ enum WalkTask<D> {
 }
 
 type WalkInit<P> = (P, Option<u64>, Option<Url>);
-type WalkSymTarget<P> = (Url, EntryType, P, Option<Stats>);
+pub(crate) struct WalkSymTarget<P> {
+  pub(crate) canonical: Url,
+  pub(crate) entry_type: EntryType,
+  pub(crate) target_dir: P,
+  pub(crate) stats: Option<Stats>,
+}
 
 pub(crate) trait WalkBackend {
   type Dir;
@@ -192,8 +197,8 @@ impl<P> WalkDriver<P> {
         self.finish_dir_opt(next_dir, can_yield.then_some(entry_url).flatten(), canon_child, take_rel(name, &self.s.rel_buf), depth, self.opts.stat.then_some(st).flatten())
       } else if is_sym {
         let sym_url = entry_url.unwrap_or_else(|| self.root_url.clone());
-        let (canon, et, target_dir, st_opt) = match backend.resolve_symlink(parent_dir, &name, &sym_url).await {
-          Ok(Some(v)) if self.permits_read(&v.0) => v,
+        let WalkSymTarget { canonical: canon, entry_type: et, target_dir, stats: st_opt } = match backend.resolve_symlink(parent_dir, &name, &sym_url).await {
+          Ok(Some(v)) if self.permits_read(&v.canonical) => v,
           Ok(_) => continue,
           Err(e) if e.code == FsErrorCode::InterceptDenied => continue,
           Err(e) if e.code == FsErrorCode::NotFound => {
@@ -278,7 +283,7 @@ impl WalkBackend for FsWalkBackend {
       Err(e) => return Err(e),
     };
     let et = st_opt.as_ref().map_or(EntryType::Symlink, |s| s.entry_type);
-    Ok(Some((canon, et, (), st_opt)))
+    Ok(Some(WalkSymTarget { canonical: canon, entry_type: et, target_dir: (), stats: st_opt }))
   }
 }
 

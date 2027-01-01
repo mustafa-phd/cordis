@@ -134,6 +134,15 @@ struct YearTransitions {
   first_tr: DstTransition,
   second_tr: DstTransition,
 }
+#[derive(Clone, Copy)]
+struct YearPair {
+  year: i64,
+  year_start_day: i64,
+  is_leap: bool,
+  dst_start_utc: i64,
+  dst_end_utc: i64,
+}
+
 impl DstRule {
   pub fn new(std_offset_secs: i32, dst_offset_secs: i32, start: DstTransition, end: DstTransition) -> Result<Self, CronError> {
     let (std_offset_secs, dst_offset_secs) = (check_utc_offset(std_offset_secs)?, check_utc_offset(dst_offset_secs)?);
@@ -168,15 +177,16 @@ impl DstRule {
     s0 >= lo && s0 <= hi && e0 >= lo && e0 <= hi && (e0 - s0).abs() > MIN_GAP
   }
   #[inline]
-  fn year_pair(self, utc_secs: i64) -> Option<(i64, i64, bool, (i64, i64))> {
+  fn year_pair(self, utc_secs: i64) -> Option<YearPair> {
     let days = div_euclid_pos(utc_secs, SECS_PER_DAY);
     let (year, mon, day) = civil_from_days(days);
-    let l0 = is_leap_year(year);
-    let ys0 = days - i64::from(CUM_DAYS[usize::from(l0)][usize::from(mon - 1)]) - i64::from(day - 1);
-    Some((year, ys0, l0, self.pair_in_year(ys0, l0)?))
+    let is_leap = is_leap_year(year);
+    let year_start_day = days - i64::from(CUM_DAYS[usize::from(is_leap)][usize::from(mon - 1)]) - i64::from(day - 1);
+    let (dst_start_utc, dst_end_utc) = self.pair_in_year(year_start_day, is_leap)?;
+    Some(YearPair { year, year_start_day, is_leap, dst_start_utc, dst_end_utc })
   }
   pub fn offset_at_utc(&self, utc_secs: i64) -> i32 {
-    let Some((year, ys0, l0, (s0, e0))) = self.year_pair(utc_secs) else {
+    let Some(YearPair { year, year_start_day: ys0, is_leap: l0, dst_start_utc: s0, dst_end_utc: e0 }) = self.year_pair(utc_secs) else {
       return self.std_offset_secs;
     };
     if Self::is_well_separated(ys0, l0, s0, e0) {
@@ -236,7 +246,7 @@ impl DstRule {
   }
   #[inline]
   pub(crate) fn segment_at_utc(self, utc_secs: i64) -> Option<OffsetSegment> {
-    let (year, ys0, l0, (s0, e0)) = self.year_pair(utc_secs)?;
+    let YearPair { year, year_start_day: ys0, is_leap: l0, dst_start_utc: s0, dst_end_utc: e0 } = self.year_pair(utc_secs)?;
     if Self::is_well_separated(ys0, l0, s0, e0) {
       let (so, doff) = (self.std_offset_secs, self.dst_offset_secs);
       let tr = if s0 < e0 {

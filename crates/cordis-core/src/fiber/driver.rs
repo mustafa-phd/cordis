@@ -23,6 +23,13 @@ use std::{
   },
 };
 
+struct ApplyRun {
+  ctx: Context,
+  config: AnyArc,
+  runtime: Option<Arc<ComponentRuntime>>,
+  epoch: u64,
+}
+
 impl Fiber {
   #[inline]
   pub(crate) fn mount_child_on(&self, parent_ctx: &Context, fiber_ctx: Context, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>, on_attached: impl FnOnce(&Context)) -> Result<(), CoreError> {
@@ -40,8 +47,8 @@ impl Fiber {
   }
   fn wake_provision_contenders(&self, provisions: &RealmMap<Arc<ServiceBinding>>, released_res: &[(Arc<str>, RealmId)]) {
     provisions.values().for_each(|b| {
-      let (name, realm, _, _) = b.key_info();
-      self.inner.root.services.wake_contenders(name, realm);
+      let key = b.key_info();
+      self.inner.root.services.wake_contenders(key.name, key.realm);
     });
     released_res.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
   }
@@ -118,7 +125,7 @@ impl Fiber {
     }
   }
   #[inline]
-  fn begin_apply_run(&self, d: &mut FiberData) -> (Context, AnyArc, Option<Arc<ComponentRuntime>>, u64) {
+  fn begin_apply_run(&self, d: &mut FiberData) -> ApplyRun {
     (d.generation, d.live) = (d.generation + 1, true);
     if let Some(c) = d.cold.as_deref_mut() {
       (c.signal, c.failure) = (None, None);
@@ -132,7 +139,7 @@ impl Fiber {
       },
       None => d.ctx.insert(self.make_ctx(d.generation)).clone(),
     };
-    (self.set_state_locked(d, FiberState::Loading), (run_ctx, d.config.clone().unwrap_or_else(unit_arc), d.runtime.clone(), d.epoch)).1
+    (self.set_state_locked(d, FiberState::Loading), ApplyRun { ctx: run_ctx, config: d.config.clone().unwrap_or_else(unit_arc), runtime: d.runtime.clone(), epoch: d.epoch }).1
   }
   async fn handle_apply_outcome(&self, run_gen: u64, run_epoch: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>) {
     match self.commit_apply_result(run_gen, run_epoch, rt, res, false, None).0 {
@@ -247,8 +254,8 @@ impl Fiber {
           let prov = d.runtime.as_deref().map_or_else(Vec::new, |rt| rt.provide.clone());
           d.driver_active = true;
           if prov.is_empty() {
-            let (run_ctx, config, rt, epoch) = self.begin_apply_run(&mut d);
-            (prov, rt.map(|rt| (run_ctx, config, rt, epoch)))
+            let run = self.begin_apply_run(&mut d);
+            (prov, run.runtime.map(|rt| (run.ctx, run.config, rt, run.epoch)))
           } else {
             self.sync_bits(&d);
             (prov, None)
@@ -267,8 +274,8 @@ impl Fiber {
               let mut d = write(&self.inner.data);
               if !d.disposed && d.inject.is_none() && d.runtime.is_some() {
                 d.cold_mut().reserved_provisions = reserved;
-                let (run_ctx, config, rt, epoch) = self.begin_apply_run(&mut d);
-                Ok(rt.map(|rt| (run_ctx, config, rt, epoch)))
+                let run = self.begin_apply_run(&mut d);
+                Ok(run.runtime.map(|rt| (run.ctx, run.config, rt, run.epoch)))
               } else {
                 Err((reserved, self.finish_sync_driver_locked(&mut d)))
               }
@@ -432,8 +439,8 @@ impl Fiber {
           provisions
             .values()
             .map(|b| {
-              let (n, r, _, _) = b.key_info();
-              (Arc::clone(n), r)
+              let key = b.key_info();
+              (Arc::clone(key.name), key.realm)
             })
             .chain(released_res.iter().cloned())
             .for_each(|k| _ = (!withheld.contains(&k)).then(|| withheld.push(k)));
@@ -556,7 +563,7 @@ impl Fiber {
       self.inner.root.services.remove_contender(self.id(), &stale_contenders);
     }
     match committed {
-      Ok((c, cfg, rt, epoch)) => self.execute_committed_apply(c, cfg, rt, epoch).await,
+      Ok(run) => self.execute_committed_apply(run.ctx, run.config, run.runtime, run.epoch).await,
       Err(reserved) => {
         if !reserved.is_empty() {
           _ = self.inner.root.services.release_reservations(&reserved, true);
@@ -590,7 +597,7 @@ impl Fiber {
     };
     let inject = match resolved_inj {
       Err(None) => return,
-      Err(Some((c, cfg, rt, epoch))) => return self.execute_committed_apply(c, cfg, rt, epoch).await,
+      Err(Some(run)) => return self.execute_committed_apply(run.ctx, run.config, run.runtime, run.epoch).await,
       Ok(inj) => inj,
     };
     let base = self.ctx();

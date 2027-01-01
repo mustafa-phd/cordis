@@ -298,7 +298,14 @@ impl LedgerTileStore {
           }
           return res;
         }
-        let (mut prepared, mut prepared_len, mut prepared_data) = ([const { None::<(u8, usize, Blake3Hash, Blake3Hash, ActiveHashTile)> }; 8], 0usize, None::<(ActiveDataTile, usize, Blake3Hash)>);
+        struct PreparedHashTile {
+          level: u8,
+          prior_width: usize,
+          appended_hash: Blake3Hash,
+          prior_digest: Blake3Hash,
+          tile: ActiveHashTile,
+        }
+        let (mut prepared, mut prepared_len, mut prepared_data) = ([const { None::<PreparedHashTile> }; 8], 0usize, None::<(ActiveDataTile, usize, Blake3Hash)>);
         let res = (|| -> Result<(), IntegrityError> {
           let (data_idx, data_off) = (seq >> 8, (seq & 0xFF) as usize);
           let cached_data = active_data.take_if(|d| d.index == data_idx && d.entries.len() == data_off);
@@ -315,14 +322,14 @@ impl LedgerTileStore {
             let prior_digest = tile.push(appended_hash);
             let done = tile.hashes.len() == TILE_WIDTH;
             done.then(|| cur = tile.root());
-            prepared[prepared_len] = Some((level, off, appended_hash, prior_digest, tile));
+            prepared[prepared_len] = Some(PreparedHashTile { level, prior_width: off, appended_hash, prior_digest, tile });
             prepared_len += 1;
             let true = done else { break };
           }
           let mut appends = [TileAppend::new(0, 0, 0, Blake3Hash::ZERO, &[]); 8];
           for (dst, slot) in appends[..prepared_len].iter_mut().zip(prepared[..prepared_len].iter().rev()) {
-            if let Some((l, prior_width, hash, prior_digest, t)) = slot.as_ref() {
-              *dst = TileAppend::new(*l, t.index, *prior_width, *hash, &t.hashes).with_prefix_digest(*prior_digest);
+            if let Some(PreparedHashTile { level, prior_width, appended_hash, prior_digest, tile }) = slot.as_ref() {
+              *dst = TileAppend::new(*level, tile.index, *prior_width, *appended_hash, &tile.hashes).with_prefix_digest(*prior_digest);
             }
           }
           let data_append = prepared_data.as_ref().map(|(d, prev_end, prior_digest)| {
@@ -335,7 +342,7 @@ impl LedgerTileStore {
         } else {
           *active_data = None;
         }
-        for (lvl_u8, _, _, _, t) in prepared.into_iter().take(prepared_len).flatten() {
+        for PreparedHashTile { level: lvl_u8, tile: t, .. } in prepared.into_iter().take(prepared_len).flatten() {
           let lvl = usize::from(lvl_u8);
           if res.is_ok() {
             (active.len() <= lvl).then(|| active.resize_with(lvl + 1, || None));

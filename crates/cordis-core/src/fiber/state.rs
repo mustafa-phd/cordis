@@ -249,8 +249,8 @@ impl FiberData {
       c.provisions
         .values()
         .map(|p| {
-          let (n, r, _, _) = p.key_info();
-          (n.as_ref().to_owned(), r)
+          let key = p.key_info();
+          (key.name.as_ref().to_owned(), key.realm)
         })
         .collect()
     })
@@ -615,7 +615,7 @@ impl Fiber {
       let mut provs: Vec<String> = d.runtime.as_deref().map_or_else(Vec::new, |r| r.provide.clone());
       let mut deps = Vec::new();
       if let Some(c) = d.cold.as_deref() {
-        provs.extend(c.provisions.values().map(|b| b.key_info().0.as_ref().to_owned()));
+        provs.extend(c.provisions.values().map(|b| b.key_info().name.as_ref().to_owned()));
         for ch in c.dependencies.values() {
           let (edge_name, edge_realm, provider_id) = ch.inspect_edge();
           deps.push((edge_name.to_owned(), edge_realm, provider_id));
