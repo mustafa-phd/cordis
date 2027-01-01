@@ -2983,3 +2983,101 @@ http_test!(http_and_connect_proxy_enforce_ssrf_blocklist_on_pinned_addrs, {
     ctx_t.fiber().dispose().await.unwrap();
   }
 });
+
+http_test!(dynamic_proxy_routing_multi_proxy_no_proxy_headers_and_redirect_hop_reevaluation, {
+  use cordis_http::ResolvedProxy;
+
+  // Unit-level ProxyConfig::custom, custom_try, no_proxy bypass, and default header merging.
+  let pa = ResolvedProxy::from_url("http://proxy-a.test:8080").unwrap();
+  let pb = ResolvedProxy::from_url("http://proxy-b.test:8081").unwrap().with_headers([("Proxy-Authorization", "Basic override")]).unwrap();
+  let (pa_c, pb_c) = (pa.clone(), pb.clone());
+  let cfg = ProxyConfig::custom(move |url| match url.host_str() {
+    Some("a.example") => Some(pa_c.clone()),
+    Some("b.example") => Some(pb_c.clone()),
+    _ => None,
+  })
+  .with_no_proxy("bypass.example")
+  .header("X-Proxy-Default", "global")
+  .custom_http_auth("Basic default");
+
+  let r_a = cfg.resolve_for(&Url::parse("http://a.example/x").unwrap()).unwrap().unwrap();
+  assert_eq!((r_a.host(), r_a.port()), ("proxy-a.test", 8080));
+  assert!(r_a.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("x-proxy-default") && v.as_str() == "global"));
+  assert!(r_a.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("proxy-authorization") && v.as_str() == "Basic default"));
+
+  // Per-proxy header wins over config default header of the same name.
+  let r_b = cfg.resolve_for(&Url::parse("https://b.example/y").unwrap()).unwrap().unwrap();
+  assert_eq!((r_b.host(), r_b.port()), ("proxy-b.test", 8081));
+  assert!(r_b.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("x-proxy-default") && v.as_str() == "global"));
+  assert!(r_b.headers().iter().any(|(k, v)| k.eq_ignore_ascii_case("proxy-authorization") && v.as_str() == "Basic override"));
+
+  // Unmatched URL returns direct (None); no_proxy bypasses custom resolver.
+  assert!(cfg.resolve_for(&Url::parse("http://direct.example/z").unwrap()).unwrap().is_none());
+  assert!(cfg.resolve_for(&Url::parse("http://bypass.example/z").unwrap()).unwrap().is_none());
+
+  // custom_try propagates explicit dynamic errors and string URL parse errors.
+  let err_cfg = ProxyConfig::custom_try(|url| if url.host_str() == Some("deny.example") { Err(HttpError::policy_denied("egress denied")) } else { Ok(Some("ftp://invalid-proxy.test:21")) });
+  assert_err_code(&err_cfg.resolve_for(&Url::parse("http://deny.example/").unwrap()).unwrap_err(), HttpErrorCode::PolicyDenied);
+  assert_err_code(&err_cfg.resolve_for(&Url::parse("http://other.example/").unwrap()).unwrap_err(), HttpErrorCode::ConfigError);
+
+  // End-to-end multi-proxy + redirect-hop egress re-evaluation over real TCP servers:
+  // Hop 0 (http://hop0.test/start) -> Proxy A -> 302 to http://hop1.test/mid
+  // Hop 1 (http://hop1.test/mid)   -> Proxy B -> 302 to http://127.0.0.1:<direct_port>/final
+  // Hop 2 (http://127.0.0.1:<direct_port>/final) -> Direct (None) -> 200 OK
+  let direct_hits = Arc::new(AtomicUsize::new(0));
+  let dh = Arc::clone(&direct_hits);
+  let direct_origin = spawn_raw_reply_server(move |req_line, _, _| {
+    dh.fetch_add(1, Ordering::SeqCst);
+    http_ok_response(format!("direct:{req_line}").as_bytes(), false)
+  })
+  .await;
+  let final_url = format!("http://127.0.0.1:{}/final", direct_origin.port());
+
+  let proxy_a_hits = Arc::new(AtomicUsize::new(0));
+  let pah = Arc::clone(&proxy_a_hits);
+  let proxy_a = spawn_raw_reply_server(move |req_line, headers, _| {
+    pah.fetch_add(1, Ordering::SeqCst);
+    assert!(req_line.contains("http://hop0.test/start"), "proxy A saw unexpected req: {req_line}");
+    assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("proxy-x-route") && v == "custom-hdr"));
+    b"HTTP/1.1 302 Found\r\nLocation: http://hop1.test/mid\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+  })
+  .await;
+
+  let proxy_b_hits = Arc::new(AtomicUsize::new(0));
+  let pbh = Arc::clone(&proxy_b_hits);
+  let final_loc = final_url.clone();
+  let proxy_b = spawn_raw_reply_server(move |req_line, _, _| {
+    pbh.fetch_add(1, Ordering::SeqCst);
+    assert!(req_line.contains("http://hop1.test/mid"), "proxy B saw unexpected req: {req_line}");
+    format!("HTTP/1.1 302 Found\r\nLocation: {final_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+  })
+  .await;
+
+  let pa_url = format!("http://127.0.0.1:{}", proxy_a.port());
+  let pb_url = format!("http://127.0.0.1:{}", proxy_b.port());
+  let dyn_proxy = ProxyConfig::custom(move |url| match url.host_str() {
+    Some("hop0.test") => Some(pa_url.clone()),
+    Some("hop1.test") => Some(pb_url.clone()),
+    _ => None,
+  })
+  .header("Proxy-X-Route", "custom-hdr");
+
+  let (ctx, http) = single_worker_http(HttpConfig::new().proxy(dyn_proxy).redirect(RedirectMode::Follow));
+  let resp = timed(http.get("http://hop0.test/start").send(), "dynamic multi-proxy redirect chain").await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert!(resp.text().await.unwrap().contains("direct:GET /final"));
+  assert_eq!((proxy_a_hits.load(Ordering::SeqCst), proxy_b_hits.load(Ordering::SeqCst), direct_hits.load(Ordering::SeqCst)), (1, 1, 1));
+
+  // Verify dynamic error on a redirect hop aborts the redirect cleanly.
+  let pa_url2 = format!("http://127.0.0.1:{}", proxy_a.port());
+  let deny_hop1 = ProxyConfig::custom_try(move |url| match url.host_str() {
+    Some("hop0.test") => Ok(Some(pa_url2.clone())),
+    Some("hop1.test") => Err(HttpError::policy_denied("blocked hop1 egress")),
+    _ => Ok(None),
+  })
+  .header("Proxy-X-Route", "custom-hdr");
+  let err = timed(http.get("http://hop0.test/start").proxy(deny_hop1).send(), "dynamic proxy deny on redirect hop").await.unwrap_err();
+  assert_err_code(&err, HttpErrorCode::PolicyDenied);
+
+  ctx.fiber().dispose().await.unwrap();
+});

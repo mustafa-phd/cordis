@@ -306,6 +306,90 @@ impl ResolvedProxy {
   pub fn auth_digest(&self) -> Option<[u8; 32]> {
     self.inner.as_deref().and_then(|i| i.auth_digest)
   }
+  fn with_default_headers(&self, defaults: &[(String, Zeroizing<String>)]) -> Self {
+    bail_if!(defaults.is_empty(), self.clone());
+    let Some(i) = self.inner.as_deref() else { return self.clone() };
+    let mut merged = Vec::with_capacity(defaults.len() + i.headers.len());
+    for (k, v) in defaults {
+      if !i.headers.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+        merged.push((k.clone(), v.clone()));
+      }
+    }
+    merged.extend(i.headers.iter().cloned());
+    Self { inner: Some(Arc::new(ResolvedProxyInner::new(i.scheme, i.host.clone(), i.port, i.authorization.clone(), merged, i.sanitized_url.clone(), i.socks_auth.clone()))) }
+  }
+}
+pub trait IntoProxy {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError>;
+}
+impl IntoProxy for ResolvedProxy {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    Ok(self)
+  }
+}
+impl IntoProxy for &ResolvedProxy {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    Ok(self.clone())
+  }
+}
+impl IntoProxy for &str {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    ResolvedProxy::from_url(self)
+  }
+}
+impl IntoProxy for String {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    ResolvedProxy::from_url(&self)
+  }
+}
+impl IntoProxy for &String {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    ResolvedProxy::from_url(self)
+  }
+}
+impl IntoProxy for Url {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    ResolvedProxy::from_url(self.as_str())
+  }
+}
+impl IntoProxy for &Url {
+  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
+    ResolvedProxy::from_url(self.as_str())
+  }
+}
+type ProxySelectorFn = dyn Fn(&Url) -> Result<Option<ResolvedProxy>, HttpError> + Send + Sync;
+#[derive(Clone)]
+pub struct ProxyResolver(Arc<ProxySelectorFn>);
+impl ProxyResolver {
+  pub fn new<F, T>(f: F) -> Self
+  where
+    F: Fn(&Url) -> Option<T> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    Self(Arc::new(move |url| f(url).map(IntoProxy::into_resolved_proxy).transpose()))
+  }
+  pub fn try_new<F, T>(f: F) -> Self
+  where
+    F: Fn(&Url) -> Result<Option<T>, HttpError> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    Self(Arc::new(move |url| f(url)?.map(IntoProxy::into_resolved_proxy).transpose()))
+  }
+  #[inline]
+  pub fn resolve(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    (self.0)(url)
+  }
+}
+impl PartialEq for ProxyResolver {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+impl Eq for ProxyResolver {}
+impl fmt::Debug for ProxyResolver {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("ProxyResolver(..)")
+  }
 }
 #[inline]
 const fn v4_cidr_bounds(addr: Ipv4Addr, prefix: u8) -> (u32, u32) {
@@ -667,6 +751,8 @@ pub(crate) struct CompiledProxy {
   http: Option<ResolvedProxy>,
   https: Option<ResolvedProxy>,
   no_proxy: Option<Arc<HostPatternSet>>,
+  custom: Option<ProxyResolver>,
+  custom_headers: Vec<(String, Zeroizing<String>)>,
 }
 impl CompiledProxy {
   pub(crate) fn compile(p: &ProxyConfig) -> Result<Arc<Self>, ConfigValidationError> {
@@ -677,15 +763,19 @@ impl CompiledProxy {
     };
     let (http_p, https_p, all_p) = (parse_p("proxy.http_proxy", &p.http_proxy)?, parse_p("proxy.https_proxy", &p.https_proxy)?, parse_p("proxy.all_proxy", &p.all_proxy)?);
     let no_proxy = p.no_proxy.as_deref().map(|np| with_no_proxy_cached(np, Arc::clone).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })).transpose()?.flatten();
-    Ok(Arc::new(Self { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy }))
+    let custom_headers = if p.custom.is_some() { headers } else { Vec::new() };
+    Ok(Arc::new(Self { http: http_p.or_else(|| all_p.clone()), https: https_p.or(all_p), no_proxy, custom: p.custom.clone(), custom_headers }))
   }
-  pub(crate) fn resolve_for(&self, url: &Url) -> Option<ResolvedProxy> {
-    bail_if!(self.no_proxy.as_deref().is_some_and(|m| m.matches_url(url)), None);
-    match url.scheme() {
+  pub(crate) fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    bail_if!(self.no_proxy.as_deref().is_some_and(|m| m.matches_url(url)), Ok(None));
+    if let Some(resolver) = &self.custom {
+      return Ok(resolver.resolve(url)?.map(|p| p.with_default_headers(&self.custom_headers)));
+    }
+    Ok(match url.scheme() {
       "http" => self.http.clone(),
       "https" => self.https.clone(),
       _ => None,
-    }
+    })
   }
 }
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,6 +787,8 @@ pub struct ProxyConfig {
   pub no_proxy: Option<String>,
   #[serde(default)]
   pub headers: Vec<(String, String)>,
+  #[serde(skip)]
+  pub custom: Option<ProxyResolver>,
 }
 impl Zeroize for ProxyConfig {
   fn zeroize(&mut self) {
@@ -709,6 +801,7 @@ impl Zeroize for ProxyConfig {
       k.zeroize();
       v.zeroize();
     }
+    self.custom = None;
   }
 }
 impl ZeroizeOnDrop for ProxyConfig {}
@@ -725,6 +818,7 @@ impl fmt::Debug for ProxyConfig {
       .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
       .field("no_proxy", &self.no_proxy)
       .field("headers", &RedactedHeaders(&self.headers))
+      .field("custom", &self.custom)
       .finish()
   }
 }
@@ -737,6 +831,36 @@ macro_rules! proxy_builders {
 impl ProxyConfig {
   default_new!();
   proxy_builders!(ctor: [http => http_proxy, https => https_proxy, all => all_proxy]; with: [with_https_proxy => https_proxy, with_no_proxy => no_proxy]);
+  pub fn custom<F, T>(f: F) -> Self
+  where
+    F: Fn(&Url) -> Option<T> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    Self::default().with_custom(f)
+  }
+  pub fn with_custom<F, T>(mut self, f: F) -> Self
+  where
+    F: Fn(&Url) -> Option<T> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    self.custom = Some(ProxyResolver::new(f));
+    self
+  }
+  pub fn custom_try<F, T>(f: F) -> Self
+  where
+    F: Fn(&Url) -> Result<Option<T>, HttpError> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    Self::default().with_custom_try(f)
+  }
+  pub fn with_custom_try<F, T>(mut self, f: F) -> Self
+  where
+    F: Fn(&Url) -> Result<Option<T>, HttpError> + Send + Sync + 'static,
+    T: IntoProxy,
+  {
+    self.custom = Some(ProxyResolver::try_new(f));
+    self
+  }
   pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
     self.headers.push((name.into(), value.into()));
     self
@@ -771,6 +895,7 @@ impl ProxyConfig {
       all_proxy: pick("ALL_PROXY", "all_proxy"),
       no_proxy: pick("NO_PROXY", "no_proxy"),
       headers: Vec::new(),
+      custom: None,
     }
   }
   pub fn from_env() -> Self {
@@ -782,6 +907,10 @@ impl ProxyConfig {
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
     validate_proxy_headers(&self.headers).map_err(HttpError::config_error)?;
     bail_if!(self.no_proxy.as_deref().map(|np| with_no_proxy_cached(np, |m| m.matches_url(url)).map_err(HttpError::config_error)).transpose()?.flatten() == Some(true), Ok(None));
+    if let Some(resolver) = &self.custom {
+      let defaults = clone_proxy_headers(&self.headers);
+      return Ok(resolver.resolve(url)?.map(|p| p.with_default_headers(&defaults)));
+    }
     thread_local! { static TLS_PROXY: TlsSlotCache<ResolvedProxy, 4> = TlsSlotCache::new(); }
     match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),

@@ -176,8 +176,11 @@ impl<'a> HopCtx<'a> {
     init
   }
   #[inline]
-  fn apply_hop_routing(&self, cur_url: &Url, init: &mut FetchInit, custom_proxy: Option<&crate::proxy::ResolvedProxy>) {
-    init.proxy = custom_proxy.cloned().or_else(|| self.base.proxy.as_deref().and_then(|pr| pr.resolve_for(cur_url)));
+  fn apply_hop_routing(&self, cur_url: &Url, init: &mut FetchInit, custom_proxy: Option<&crate::proxy::ResolvedProxy>) -> Result<(), HttpError> {
+    init.proxy = match custom_proxy {
+      Some(p) => Some(p.clone()),
+      None => self.base.proxy.as_deref().map(|pr| pr.resolve_for(cur_url)).transpose()?.flatten(),
+    };
     if init.pinned_addrs.is_none()
       && let Some((ov, h)) = self.base.resolve_overrides.as_deref().zip(cur_url.host_str())
       && let Some(addrs) = if h.bytes().any(|b| b.is_ascii_uppercase()) { ov.get(h.to_ascii_lowercase().as_str()) } else { ov.get(h) }
@@ -185,12 +188,18 @@ impl<'a> HopCtx<'a> {
       let dp = cur_url.port_or_known_default().unwrap_or(80);
       init.pinned_addrs = Some(addrs.iter().map(|&sa| if sa.port() == 0 { SocketAddr::new(sa.ip(), dp) } else { sa }).collect());
     }
+    Ok(())
+  }
+  #[inline]
+  fn file_root(&self) -> Option<&str> {
+    self.ov.and_then(|c| c.file_root.as_deref()).or(self.base.config.file_root.as_deref())
   }
   #[inline]
   fn check_scheme(&self, cur_url: &Url, block_private_ips: bool) -> Result<(), HttpError> {
     let s = cur_url.scheme();
+    let allowed = matches!(s, "http" | "https") || (s == "data" && self.eff(|c| c.allow_data_urls).unwrap_or(false)) || (s == "file" && self.file_root().is_some());
     ensure!(
-      matches!(s, "http" | "https"),
+      allowed,
       if block_private_ips { HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{s}'")) } else { HttpError::config_error(format!("unsupported URL scheme '{s}'")) }
     );
     (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::policy_denied(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
@@ -287,6 +296,7 @@ impl Http {
           && c.tls.is_none()
           && c.retry.is_none()
           && c.unix_socket.is_none()
+          && c.file_root.is_none()
           && c.local_address.is_none()
           && c.tcp_keepalive.is_none()
           && c.resolve_overrides.is_empty()
@@ -343,7 +353,7 @@ impl Http {
     budget_cfg.map(|cfg| self.shared.retry_budgets.record(target.host_str().unwrap_or(""), target.port_or_known_default(), cfg, false));
     let cache_mode = req_cfg.cache_mode.unwrap_or_default();
     let cache_store = base_compiled.cache_store.as_ref();
-    let has_cache = cache::is_active(cache_store, cache_mode, &method);
+    let has_cache = matches!(target.scheme(), "http" | "https") && cache::is_active(cache_store, cache_mode, &method);
     #[cfg(not(target_arch = "wasm32"))]
     let fast_single = max_retries == 0 && !has_fetch_hooks && deadline.is_none() && !has_cache;
     #[cfg(target_arch = "wasm32")]
@@ -354,7 +364,10 @@ impl Http {
     }
     let cache_tx = if has_cache && let Some(store) = cache_store {
       match cache::begin_request(store, &base_compiled.cache_config, cache_mode, method.clone(), &target, &mut base_headers, &mut header_replay).await? {
-        CacheLookup::Hit(resp) => return Ok(resp),
+        CacheLookup::Hit(resp) => {
+          let (max_body, max_body_is_default) = hop_ctx.max_body_spec();
+          return hop_ctx.finalize(resp, method, Some(Cow::Borrowed(&target)), max_body, max_body_is_default);
+        }
         CacheLookup::Miss(tx) => Some(tx),
       }
     } else {
@@ -428,7 +441,16 @@ impl Http {
     };
     #[cfg(target_arch = "wasm32")]
     let resp = run_attempts.await?;
-    if let Some(tx) = cache_tx { tx.finish(resp).await } else { Ok(resp) }
+    if let Some(tx) = cache_tx {
+      let (resp, revalidated) = tx.finish(resp).await?;
+      if revalidated {
+        let (max_body, max_body_is_default) = hop_ctx.max_body_spec();
+        return hop_ctx.finalize(resp, method, Some(Cow::Borrowed(&target)), max_body, max_body_is_default);
+      }
+      Ok(resp)
+    } else {
+      Ok(resp)
+    }
   }
   async fn run_fetch_hops(
     &self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut header_replay: Option<HeaderReplay>, redirect_target: Option<&Mutex<Option<RedirectedCacheTarget>>>,
@@ -441,6 +463,20 @@ impl Http {
       check_abort(hop_sig.as_ref())?;
       let can_follow = redirect_mode == RedirectMode::Follow && hops < max_redirects;
       hop_ctx.check_scheme(cur_url.as_ref(), init.block_private_ips)?;
+      match cur_url.scheme() {
+        "data" => {
+          let mut resp = crate::local::fetch_data_url(cur_url.as_ref(), init.method, max_body)?;
+          resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
+          return Ok(resp);
+        }
+        "file" => {
+          let root = hop_ctx.file_root().ok_or_else(|| HttpError::config_error("unsupported URL scheme 'file'"))?;
+          let mut resp = crate::local::fetch_file_url(cur_url.as_ref(), init.method, root, max_body).await?;
+          resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
+          return Ok(resp);
+        }
+        _ => {}
+      }
       let body_backup = can_follow.then(|| init.body.try_clone_replayable()).flatten();
       let req_body = std::mem::take(&mut init.body);
       let lazy_hop = can_follow && header_replay.is_some();
@@ -452,7 +488,7 @@ impl Http {
         ((t.body, init.method) = (req_body, m), t).1
       };
       hop_init.signal = hop_sig.clone();
-      hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, custom_proxy.as_ref());
+      hop_ctx.apply_hop_routing(cur_url.as_ref(), &mut hop_init, custom_proxy.as_ref())?;
       let hop_headers_for_cache = (hops > 0 && redirect_target.is_some()).then(|| hop_init.headers.clone());
       let move_url = self.shared.sets_response_url && matches!(&cur_url, Cow::Owned(u) if !url_requires_sanitization(u));
       let (req_url, saved_url) = if move_url { (cur_url.into_owned(), None) } else { (cur_url.as_ref().clone(), Some(cur_url)) };
@@ -574,7 +610,7 @@ impl RequestBuilder<'_> {
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
       block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
       http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64, http2_keep_alive_interval_duration: Duration,
-      unix_socket: impl Into<String>,
+      unix_socket: impl Into<String>, file_root: impl Into<String>, allow_data_urls: bool,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, dns_resolver: Arc<dyn DnsResolver>,
       cache: CacheConfig, cache_store: Arc<dyn HttpCacheStore>, cache_mode: CacheMode,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
