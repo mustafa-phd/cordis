@@ -3,7 +3,7 @@ use super::{
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
-  maybe_append_tail_scripts, merge_attrs, require_script_nonce, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
+  import_map_extra, insert_import_map, maybe_append_tail_scripts, merge_attrs, require_script_nonce, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
   walk::{BufferedWalk, HeadShell, HeadState, Seg, deferred_entry_bytes, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
   write_root_attr_tpls, write_tpl_open,
 };
@@ -453,7 +453,9 @@ impl InOrderMode {
   ) -> Result<Option<String>, SsrError> {
     let (out, mut attrs) = (std::mem::take(&mut self.out), std::mem::take(&mut self.unspliced_attrs));
     merge_attrs(&mut attrs, incoming);
-    let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_bootstrap() && !core.bootstrap_emitted);
+    let need_import_map = core.opts.has_import_map() && !core.import_map_emitted;
+    let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_tail_bootstrap() && !core.bootstrap_emitted);
+    let map_opts = need_import_map.then_some(&core.opts);
     let boot = need_bootstrap.then_some(&core.opts);
     let max_bytes = core.opts.max_output_bytes.map(|m| m.saturating_sub(core.emitted_bytes));
     let need_rescan = !is_final
@@ -466,11 +468,17 @@ impl InOrderMode {
           !Html5State::from(&hs).is_root_data
         }));
     let (mut chunk, ok) = if shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty() {
-      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref()), max_bytes)?;
+      let extra = import_map_extra(map_opts, core.opts.nonce.as_deref()) + tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref());
+      let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, extra, max_bytes)?;
       (Some(c), ok)
     } else {
       (None, [false, false])
     };
+    if need_import_map && (chunk.is_some() || is_final) {
+      let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
+      insert_import_map(chunk.get_or_insert_with(String::new), &core.opts, nonce);
+      core.import_map_emitted = true;
+    }
     if need_island || need_bootstrap {
       let include_defer = need_island && !core.defer_emitted;
       (core.island_emitted, core.defer_emitted, core.bootstrap_emitted) = (core.island_emitted || need_island, core.defer_emitted || need_island, core.bootstrap_emitted || need_bootstrap);
@@ -588,7 +596,7 @@ impl InOrderMode {
         },
         DrainStop::Done => {}
       }
-      let pending_tail = (self.has_island && !core.island_emitted) || (core.opts.has_bootstrap() && !core.bootstrap_emitted);
+      let pending_tail = (self.has_island && !core.island_emitted) || (core.opts.has_tail_bootstrap() && !core.bootstrap_emitted) || (core.opts.has_import_map() && !core.import_map_emitted);
       if self.flushed && !pending_tail {
         return Ok(if self.out.is_empty() { Poll::Ready(None) } else { Poll::Ready(Some(self.flush_out_chunk(core)?)) });
       }

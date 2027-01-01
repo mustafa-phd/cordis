@@ -760,11 +760,16 @@ impl RenderOptions {
     Self::default()
   }
   #[inline]
+  pub(crate) fn has_import_map(&self) -> bool {
+    self.import_map.as_deref().is_some_and(|s| !s.trim().is_empty())
+  }
+  #[inline]
+  pub(crate) fn has_tail_bootstrap(&self) -> bool {
+    self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty()) || !self.bootstrap_scripts.is_empty() || !self.bootstrap_modules.is_empty()
+  }
+  #[inline]
   pub fn has_bootstrap(&self) -> bool {
-    self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty())
-      || self.import_map.as_deref().is_some_and(|s| !s.trim().is_empty())
-      || !self.bootstrap_scripts.is_empty()
-      || !self.bootstrap_modules.is_empty()
+    self.has_import_map() || self.has_tail_bootstrap()
   }
   #[inline]
   pub fn validate_nonce(&self) -> Result<Option<&str>, SsrError> {

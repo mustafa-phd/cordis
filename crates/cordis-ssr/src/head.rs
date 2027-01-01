@@ -68,11 +68,7 @@ const JS_MIME_TYPES: &[&str] = &[
 ];
 fn is_js_script_type(ty: Option<&str>) -> bool {
   let Some(raw) = ty else { return true };
-  if raw.is_empty() {
-    return true;
-  }
-  let essence = raw.split_once(';').map_or(raw, |(head, _)| head).trim_ascii();
-  lookup_sorted(essence, JS_MIME_TYPES).is_some()
+  raw.is_empty() || lookup_sorted(raw.trim_ascii(), JS_MIME_TYPES).is_some()
 }
 struct ScriptAttrs<'a> {
   src: LinkAttr<'a>,
@@ -92,7 +88,7 @@ fn extract_script_attrs<'a>(attrs: &'a [(Cow<'static, str>, Cow<'static, str>)])
     }
   }
   let is_module = ty.is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case("module"));
-  let preloadable = !nomodule && (is_module || is_js_script_type(ty.map(AsRef::as_ref)));
+  let preloadable = is_module || (!nomodule && is_js_script_type(ty.map(AsRef::as_ref)));
   ScriptAttrs { src, is_module, preloadable, crossorigin }
 }
 fn style_content_hash(children: &[Html]) -> Option<String> {
