@@ -1319,3 +1319,252 @@ async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descen
     wait_until("stale independent descendants cleanup", || async { count_inotify_watches() <= initial_wd }).await;
   }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_overlapping_recursive_upgrade_during_multi_root_burst_drains_and_commits_cleanly() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-overlap-upgrade-multi-burst");
+  dir.create_dir("root/n0");
+  dir.create_dir("root/n1");
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/burst/s{i:02}/deep"));
+  }
+
+  let (pause_tx, pause_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut n0 = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "root/n0/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel == "burst"
+          && let Some(tx) = pause_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+  let mut n1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/n1/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  std::fs::rename(dir.join("staging/burst"), dir.join("root/n0/burst")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
+
+  // Upgrade existing non-recursive watch on `root/` to recursive while `pending_watch` is populated.
+  let w_up = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let (mut rx_up, _u_up) = watch_rx(&w_up);
+
+  let _ = resume_tx.send(());
+  wait_ready(&w_up).await;
+
+  for idx in [0usize, 16, 31] {
+    let rel = format!("root/n0/burst/s{idx:02}/deep/p_{idx}.txt");
+    let suffix = format!("/{rel}");
+    dir.write_file(&rel, "ok");
+    assert!(
+      crate::common::next_matching_event(&mut rx_up, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with(&suffix)).await.is_some(),
+      "upgraded watcher missed queued burst event for {rel}"
+    );
+    n0.expect(WatchEventKind::Create, &suffix).await;
+  }
+
+  dir.write_file("root/n1/sib.txt", "ok");
+  assert!(
+    crate::common::next_matching_event(&mut rx_up, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/n1/sib.txt")).await.is_some(),
+    "upgraded watcher missed sibling event"
+  );
+  n1.expect(WatchEventKind::Create, "/root/n1/sib.txt").await;
+
+  dir.write_file("root/top.txt", "ok");
+  non_rec.expect(WatchEventKind::Create, "/root/top.txt").await;
+
+  drop(_u_up);
+  w_up.dispose();
+  n1.dispose();
+  n0.dispose();
+  non_rec.dispose();
+  wait_until("overlap upgrade cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_stale_recovery_drains_only_stale_subtree_and_preserves_unrelated_pending_queue() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-stale-pending-isolation");
+  dir.create_dir("outer/stale");
+  dir.create_dir("unrelated");
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/stale_burst/s{i:02}/deep"));
+    dir.create_dir(format!("staging/other_burst/u{i:02}/deep"));
+  }
+
+  let (pause_tx, pause_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let mut stale1 = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "outer/stale/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel == "stale_burst"
+          && let Some(tx) = pause_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+  let mut unrelated = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "unrelated/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+
+  std::fs::rename(dir.join("staging/stale_burst"), dir.join("outer/stale/stale_burst")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for stale burst pauser").unwrap();
+
+  // While paused, inject a burst into `unrelated/` and replace `outer/` so `outer/stale/` becomes stale.
+  std::fs::rename(dir.join("staging/other_burst"), dir.join("unrelated/other_burst")).unwrap();
+  std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
+  dir.create_dir("outer/stale/fresh_sub");
+
+  let w_stale2 = fs.watch_async_with(dir_url(&dir, "outer/stale/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let (mut rx_stale2, _u_stale2) = watch_rx(&w_stale2);
+
+  let _ = resume_tx.send(());
+  wait_ready(&w_stale2).await;
+
+  // Restored stale watch must deliver events under its fresh subtree.
+  dir.write_file("outer/stale/fresh_sub/live.txt", "ok");
+  assert!(
+    crate::common::next_matching_event(&mut rx_stale2, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/outer/stale/fresh_sub/live.txt"))
+      .await
+      .is_some(),
+    "restored stale watch missed fresh_sub event"
+  );
+  stale1.expect(WatchEventKind::Create, "/outer/stale/fresh_sub/live.txt").await;
+
+  // Wait for unrelated's queued burst (1 + 32*2 = 65 dirs) to finish watching, then verify deepest leaf.
+  wait_until("unrelated burst watched", || async {
+    dir.write_file("unrelated/other_burst/u31/deep/probe.txt", "ok");
+    let _ = std::fs::remove_file(dir.join("unrelated/other_burst/u31/deep/probe.txt"));
+    count_inotify_watches() >= initial_wd + 67
+  })
+  .await;
+  dir.write_file("unrelated/other_burst/u31/deep/final.txt", "ok");
+  unrelated.expect(WatchEventKind::Create, "/unrelated/other_burst/u31/deep/final.txt").await;
+
+  drop(_u_stale2);
+  w_stale2.dispose();
+  stale1.dispose();
+  unrelated.dispose();
+  wait_until("stale pending isolation cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_watch_tree_enospc_rollback_restores_drained_pending_subtrees() {
+  let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
+
+  let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local)).unwrap();
+  let dir = TempDir::new_canonical("fs-tree-enospc-restore-pending");
+  dir.create_dir("root/nested");
+  for i in 0..32usize {
+    dir.create_dir(format!("staging/burst/s{i:02}/deep"));
+  }
+
+  let (pause_tx, pause_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let pause_tx = std::sync::Mutex::new(Some(pause_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let mut nested = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "root/nested/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel == "burst"
+          && let Some(tx) = pause_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      recursive: true,
+    },
+  )
+  .await;
+
+  std::fs::rename(dir.join("staging/burst"), dir.join("root/nested/burst")).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
+
+  let active_before_cap = count_inotify_watches().saturating_sub(initial_wd);
+  // Allow just enough watches for `root/` + a few drained pending dirs before hitting ENOSPC mid-batch.
+  let quota_guard = MaxOsWatchesGuard::set(active_before_cap + 4);
+
+  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+  let (err_tx, err_rx) = oneshot::channel();
+  let err_tx = std::sync::Mutex::new(Some(err_tx));
+  let _err_unsub = w_fail.on_error(move |err| {
+    if let Some(tx) = err_tx.lock().unwrap().take() {
+      let _ = tx.send(err);
+    }
+  });
+  let fail_disposer = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&w_fail));
+    crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+
+  let _ = resume_tx.send(());
+  let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for watch_tree ENOSPC").unwrap();
+  assert_eq!(err.code, FsErrorCode::Busy, "expected MaxFilesWatch -> Busy on watch_tree ENOSPC, got {err:?}");
+
+  // Lift the cap and dispose the failed ancestor watcher; nested's rolled-back pending queue must finish watching the burst.
+  drop(quota_guard);
+  fail_disposer();
+  w_fail.dispose();
+
+  // Total watches for root/nested (1) + burst (1) + 32 * (sXX + deep) (64) = 66.
+  wait_until("nested burst finished after rollback", || async { count_inotify_watches() >= initial_wd + 66 }).await;
+  for idx in [0usize, 16, 31] {
+    let rel = format!("root/nested/burst/s{idx:02}/deep/after_rollback_{idx}.txt");
+    let suffix = format!("/{rel}");
+    dir.write_file(&rel, "ok");
+    nested.expect(WatchEventKind::Create, &suffix).await;
+  }
+
+  nested.dispose();
+  wait_until("tree enospc pending restore cleanup", || async { count_inotify_watches() <= initial_wd }).await;
+}

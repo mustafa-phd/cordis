@@ -1,7 +1,10 @@
 //! Shared path-component prefix trie for O(depth + matched) ancestor and descendant queries.
 
 use cordis_core::FastMap as FastHashMap;
-use std::{ffi::OsString, path::Path};
+use std::{
+  ffi::{OsStr, OsString},
+  path::Path,
+};
 
 struct TrieNode<V> {
   children: FastHashMap<OsString, usize>,
@@ -35,6 +38,11 @@ impl<V> PathTrie<V> {
     self.nodes[0].children.clear();
     self.nodes[0].value = None;
     self.free.clear();
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn is_empty(&self) -> bool {
+    self.nodes[0].value.is_none() && self.nodes[0].children.is_empty()
   }
 
   fn alloc(&mut self) -> usize {
@@ -72,10 +80,10 @@ impl<V> PathTrie<V> {
     cur
   }
 
-  fn prune(&mut self, mut trail: Vec<(usize, OsString, usize)>) {
+  fn prune(&mut self, mut trail: Vec<(usize, &OsStr, usize)>) {
     while let Some((parent, key, child)) = trail.pop() {
       if self.nodes[child].value.is_none() && self.nodes[child].children.is_empty() {
-        self.nodes[parent].children.remove(&key);
+        self.nodes[parent].children.remove(key);
         self.free.push(child);
       } else {
         break;
@@ -112,7 +120,7 @@ impl<V> PathTrie<V> {
     for comp in path.components() {
       let key = comp.as_os_str();
       let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key.to_os_string(), next));
+      trail.push((cur, key, next));
       cur = next;
     }
     if self.nodes[cur].value.as_mut().is_some_and(f) {
@@ -177,5 +185,68 @@ impl<V> PathTrie<V> {
   pub(in crate::local) fn visit_maximal_descendants(&self, root: &Path, f: impl FnMut(&V) -> bool) {
     let Some(cur) = self.walk(root) else { return };
     self.visit_descendants_while(cur, f);
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn insert_if_absent(&mut self, path: &Path, value: V) -> bool {
+    let idx = self.walk_or_insert(path);
+    if self.nodes[idx].value.is_some() {
+      false
+    } else {
+      self.nodes[idx].value = Some(value);
+      true
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn take(&mut self, path: &Path) -> Option<V> {
+    let mut cur = 0usize;
+    let mut trail = Vec::new();
+    for comp in path.components() {
+      let key = comp.as_os_str();
+      let &next = self.nodes[cur].children.get(key)?;
+      trail.push((cur, key, next));
+      cur = next;
+    }
+    let val = self.nodes[cur].value.take()?;
+    self.prune(trail);
+    Some(val)
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn has_overlap(&self, path: &Path) -> bool {
+    let mut cur = 0usize;
+    for comp in path.components() {
+      if self.nodes[cur].value.is_some() {
+        return true;
+      }
+      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return false };
+      cur = next;
+    }
+    self.nodes[cur].value.is_some() || !self.nodes[cur].children.is_empty()
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn drain_subtree(&mut self, prefix: &Path, mut on_value: impl FnMut(V)) {
+    let mut cur = 0usize;
+    let mut trail = Vec::new();
+    for comp in prefix.components() {
+      let key = comp.as_os_str();
+      let Some(&next) = self.nodes[cur].children.get(key) else { return };
+      trail.push((cur, key, next));
+      cur = next;
+    }
+    if let Some(v) = self.nodes[cur].value.take() {
+      on_value(v);
+    }
+    let mut stack: Vec<usize> = self.nodes[cur].children.drain().map(|(_, idx)| idx).collect();
+    while let Some(idx) = stack.pop() {
+      if let Some(v) = self.nodes[idx].value.take() {
+        on_value(v);
+      }
+      stack.extend(self.nodes[idx].children.drain().map(|(_, child)| child));
+      self.free.push(idx);
+    }
+    self.prune(trail);
   }
 }
