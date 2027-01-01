@@ -151,7 +151,7 @@ fn has_trailing_slash(path: &str) -> bool {
 #[inline]
 fn is_safe_origin_redirect_path(path: &str) -> bool {
   let b = path.as_bytes();
-  b.first() == Some(&b'/') && b.get(1) != Some(&b'/')
+  b.first() == Some(&b'/') && !matches!(b.get(1), Some(b'/' | b'\\')) && !b.iter().any(u8::is_ascii_control)
 }
 
 #[cfg(feature = "acl")]
