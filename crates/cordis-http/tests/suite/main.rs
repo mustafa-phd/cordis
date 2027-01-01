@@ -11,6 +11,7 @@ mod common_temp_dir;
 #[macro_use]
 mod common;
 
+mod cache;
 mod core;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod h2_conformance;

@@ -4163,3 +4163,17 @@ http_test!(worker_local_l1_custom_dns_sharing_aba_reuse_and_eviction, {
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+http_test!(happy_eyeballs_race_works_without_tls_feature, {
+  let addrs = [SocketAddr::from(([127, 0, 0, 1], 19001)), SocketAddr::from(([127, 0, 0, 1], 19002))];
+  let (winner, tag) = cordis_http::happy_eyeballs_race(
+    &addrs,
+    Duration::from_millis(5),
+    |addr| async move { if addr.port() == 19001 { Err::<&'static str, &'static str>("first-failed") } else { Ok("second-won") } },
+    || "empty",
+  )
+  .await
+  .unwrap();
+  assert_eq!(winner, addrs[1]);
+  assert_eq!(tag, "second-won");
+});

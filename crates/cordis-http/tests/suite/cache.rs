@@ -1,0 +1,424 @@
+use std::sync::{
+  Arc, Mutex,
+  atomic::{AtomicUsize, Ordering},
+};
+
+use bytes::Bytes;
+use cordis_core::Context;
+use cordis_http::{
+  CacheConfig, CacheFuture, CacheMode, CachedResponse, FetchFuture, FetchInit, Http, HttpCacheStore, HttpConfig, HttpError, HttpErrorCode, HttpHeaders, HttpResponse, HttpTransport, MemoryCacheStore,
+  RequestConfig, from_postcard_bytes, parse_cache_control, to_postcard_bytes, validate_http_config,
+};
+use futures_util::stream;
+use url::Url;
+
+type HandlerFn = Arc<dyn Fn(Url, FetchInit, usize) -> Result<HttpResponse, HttpError> + Send + Sync>;
+
+struct MockTransport {
+  calls: Arc<AtomicUsize>,
+  seen_headers: Arc<Mutex<Vec<HttpHeaders>>>,
+  handler: HandlerFn,
+}
+
+impl MockTransport {
+  fn new(handler: impl Fn(Url, FetchInit, usize) -> Result<HttpResponse, HttpError> + Send + Sync + 'static) -> (Self, Arc<AtomicUsize>, Arc<Mutex<Vec<HttpHeaders>>>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    (Self { calls: Arc::clone(&calls), seen_headers: Arc::clone(&seen), handler: Arc::new(handler) }, calls, seen)
+  }
+}
+
+impl HttpTransport for MockTransport {
+  fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
+    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+    self.seen_headers.lock().unwrap().push(init.headers.clone());
+    let res = (self.handler)(url, init, n);
+    Box::pin(std::future::ready(res))
+  }
+}
+
+fn mock_http(cfg: HttpConfig, handler: impl Fn(Url, FetchInit, usize) -> Result<HttpResponse, HttpError> + Send + Sync + 'static) -> (Context, Http, Arc<AtomicUsize>, Arc<Mutex<Vec<HttpHeaders>>>) {
+  let (transport, calls, seen) = MockTransport::new(handler);
+  let ctx = Context::new();
+  let http = Http::register_with_transport(&ctx, cfg, Arc::new(transport)).unwrap();
+  (ctx, http, calls, seen)
+}
+
+#[test]
+fn cache_config_merge_validation_and_schema() {
+  let base = CacheConfig::new().max_entries(64).max_bytes(8192).max_entry_bytes(1024).default_ttl_secs(10);
+  let ov = CacheConfig::new().enabled(false).max_entries(128).shared(true);
+  let merged = base.merge(&ov);
+  assert!(!merged.enabled);
+  assert_eq!(merged.max_entries, Some(128));
+  assert_eq!(merged.max_bytes, Some(8192));
+  assert_eq!(merged.max_entry_bytes, Some(1024));
+  assert_eq!(merged.default_ttl_secs, Some(10));
+  assert_eq!(merged.shared, Some(true));
+
+  let hc = HttpConfig::new().cache(base.clone()).merge(&HttpConfig::new().cache(ov));
+  assert_eq!(hc.cache.as_ref(), Some(&merged));
+
+  // Validation rejects max_entry_bytes > max_bytes and max_variants_per_key == 0.
+  let bad_size = HttpConfig::new().cache(CacheConfig::new().max_bytes(512).max_entry_bytes(1024));
+  assert_eq!(validate_http_config(&bad_size).unwrap_err().path, "cache.max_entry_bytes");
+  let bad_vary = HttpConfig::new().cache(CacheConfig::new().max_variants_per_key(0));
+  assert_eq!(validate_http_config(&bad_vary).unwrap_err().path, "cache.max_variants_per_key");
+
+  // Cache-Control directive parser covers quoted values, case-insensitivity, and multiple headers.
+  let mut h = HttpHeaders::new();
+  h.append_str("Cache-Control", r#"PUBLIC, max-age=120, s-maxage="60", min-fresh=5"#);
+  h.append_str("cache-control", "must-revalidate, max-stale=30");
+  let cc = parse_cache_control(&h);
+  assert!(cc.public && cc.must_revalidate && !cc.no_store && !cc.no_cache);
+  assert_eq!(cc.max_age, Some(120));
+  assert_eq!(cc.s_maxage, Some(60));
+  assert_eq!(cc.min_fresh, Some(5));
+  assert_eq!(cc.max_stale, Some(Some(30)));
+
+  // Schema validates populated cache config.
+  #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+  {
+    let jv = serde_json::to_value(HttpConfig::new().cache(base)).unwrap();
+    let cv = crate::common::json_to_cv(&jv);
+    assert!(cordis_http::config_schema().validate(&cv).is_ok());
+  }
+
+  // RequestConfig::try_clone preserves cache_mode.
+  let rc = RequestConfig::new().cache_mode(CacheMode::OnlyIfCached);
+  assert_eq!(rc.try_clone().unwrap().cache_mode, Some(CacheMode::OnlyIfCached));
+}
+
+#[test]
+fn cached_response_postcard_roundtrip() {
+  let entry = CachedResponse {
+    status: 200,
+    status_text: "OK".into(),
+    headers: HttpHeaders::new().with("etag", "\"v1\"").with("cache-control", "max-age=60"),
+    body: Bytes::from_static(b"hello-postcard-cache"),
+    url: "http://example.test/item".into(),
+    vary: vec![("accept".into(), "application/json".into())],
+    request_time: 1_700_000_000,
+    response_time: 1_700_000_001,
+    initial_age: 1,
+    freshness_lifetime: 60,
+  };
+  let encoded = to_postcard_bytes(&entry).unwrap();
+  let decoded: CachedResponse = from_postcard_bytes(&encoded).unwrap();
+  assert_eq!(decoded, entry);
+}
+
+#[tokio::test]
+async fn fresh_get_and_head_hits_skip_transport() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, init, n| {
+    let body = if init.method == "HEAD" { Bytes::new() } else { Bytes::from(format!("payload-{n}")) };
+    Ok(HttpResponse::new(200, "OK", body).with_header("cache-control", "max-age=300").with_header("x-origin-call", n.to_string()))
+  });
+
+  // First GET hits transport; second GET returns cached response without touching transport.
+  let r1 = http.get("http://cache.test/resource").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "payload-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  let r2 = http.get("http://cache.test/resource").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers.get("x-origin-call"), Some("0"));
+  assert_eq!(r2.text().await.unwrap(), "payload-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "fresh GET must not invoke transport");
+
+  // HEAD has its own cache key; first HEAD hits transport, second HEAD is served from cache with empty body.
+  let h1 = http.head("http://cache.test/resource").send().await.unwrap();
+  assert_eq!(h1.status, 200);
+  assert!(h1.bytes().await.unwrap().is_empty());
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let h2 = http.head("http://cache.test/resource").send().await.unwrap();
+  assert_eq!(h2.status, 200);
+  assert_eq!(h2.headers.get("x-origin-call"), Some("1"));
+  assert!(h2.bytes().await.unwrap().is_empty());
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "fresh HEAD must not invoke transport");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_etag_and_last_modified_revalidate_304_to_200() {
+  let (ctx, http, calls, seen) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, init, n| match n {
+    0 => Ok(
+      HttpResponse::new(200, "OK", "cached-body-v1")
+        .with_header("cache-control", "max-age=0")
+        .with_header("etag", "\"etag-1\"")
+        .with_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+        .with_header("x-version", "v1"),
+    ),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"etag-1\""));
+      assert_eq!(init.headers.get("if-modified-since"), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300").with_header("x-version", "v2").with_header("x-revalidated", "true"))
+    }
+    _ => panic!("unexpected third transport call"),
+  });
+
+  // First call stores stale (max-age=0) entry with ETag + Last-Modified.
+  let r1 = http.get("http://reval.test/doc").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "cached-body-v1");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Second call sends If-None-Match + If-Modified-Since, receives 304, upgrades to 200 with merged headers and cached body.
+  let r2 = http.get("http://reval.test/doc").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers.get("x-version"), Some("v2"));
+  assert_eq!(r2.headers.get("x-revalidated"), Some("true"));
+  assert_eq!(r2.headers.get("etag"), Some("\"etag-1\""));
+  assert_eq!(r2.text().await.unwrap(), "cached-body-v1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Third call is now fresh (304 updated max-age=300) and does NOT hit transport.
+  let r3 = http.get("http://reval.test/doc").send().await.unwrap();
+  assert_eq!(r3.status, 200);
+  assert_eq!(r3.headers.get("x-revalidated"), Some("true"));
+  assert_eq!(r3.text().await.unwrap(), "cached-body-v1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  assert_eq!(seen.lock().unwrap().len(), 2);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn vary_isolates_variants_and_rejects_wildcard() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, init, n| {
+    if url.path() == "/wildcard" {
+      return Ok(HttpResponse::new(200, "OK", format!("wild-{n}")).with_header("cache-control", "max-age=300").with_header("vary", "*"));
+    }
+    let accept = init.headers.get("accept").unwrap_or("none").to_owned();
+    Ok(HttpResponse::new(200, "OK", format!("{accept}:{n}")).with_header("cache-control", "max-age=300").with_header("vary", "Accept"))
+  });
+
+  let j1 = http.get("http://vary.test/data").header("accept", "application/json").send().await.unwrap().text().await.unwrap();
+  let t1 = http.get("http://vary.test/data").header("accept", "text/plain").send().await.unwrap().text().await.unwrap();
+  assert_eq!((j1.as_str(), t1.as_str()), ("application/json:0", "text/plain:1"));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Both variants hit cache independently.
+  let j2 = http.get("http://vary.test/data").header("accept", "application/json").send().await.unwrap().text().await.unwrap();
+  let t2 = http.get("http://vary.test/data").header("accept", "text/plain").send().await.unwrap().text().await.unwrap();
+  assert_eq!((j2.as_str(), t2.as_str()), ("application/json:0", "text/plain:1"));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Vary: * is never stored.
+  let w1 = http.get("http://vary.test/wildcard").send().await.unwrap().text().await.unwrap();
+  let w2 = http.get("http://vary.test/wildcard").send().await.unwrap().text().await.unwrap();
+  assert_eq!((w1.as_str(), w2.as_str()), ("wild-2", "wild-3"));
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn rfc9111_storability_directives_auth_set_cookie_and_expires() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, _init, n| match url.path() {
+    "/no-store" => Ok(HttpResponse::new(200, "OK", format!("ns-{n}")).with_header("cache-control", "no-store, max-age=300")),
+    "/set-cookie" => Ok(HttpResponse::new(200, "OK", format!("sc-{n}")).with_header("cache-control", "max-age=300").with_header("set-cookie", "sid=abc")),
+    "/auth-default" => Ok(HttpResponse::new(200, "OK", format!("ad-{n}")).with_header("cache-control", "max-age=300")),
+    "/auth-private" => Ok(HttpResponse::new(200, "OK", format!("ap-{n}")).with_header("cache-control", "private, max-age=300")),
+    "/expires-future" => Ok(HttpResponse::new(200, "OK", format!("ef-{n}")).with_header("expires", "Wed, 21 Oct 2099 07:28:00 GMT")),
+    "/expires-past" => Ok(HttpResponse::new(200, "OK", format!("ep-{n}")).with_header("expires", "Thu, 01 Jan 1970 00:00:00 GMT")),
+    "/age-expired" => Ok(HttpResponse::new(200, "OK", format!("ae-{n}")).with_header("cache-control", "max-age=60").with_header("age", "120")),
+    "/sse" => Ok(HttpResponse::new(200, "OK", format!("data: {n}\n\n")).with_header("content-type", "text/event-stream").with_header("cache-control", "max-age=300")),
+    _ => Ok(HttpResponse::new(200, "OK", format!("ok-{n}")).with_header("cache-control", "max-age=300")),
+  });
+
+  // no-store never caches
+  assert_eq!(http.get("http://policy.test/no-store").send().await.unwrap().text().await.unwrap(), "ns-0");
+  assert_eq!(http.get("http://policy.test/no-store").send().await.unwrap().text().await.unwrap(), "ns-1");
+
+  // Set-Cookie never caches
+  assert_eq!(http.get("http://policy.test/set-cookie").send().await.unwrap().text().await.unwrap(), "sc-2");
+  assert_eq!(http.get("http://policy.test/set-cookie").send().await.unwrap().text().await.unwrap(), "sc-3");
+
+  // Authorization without explicit Cache-Control permission does not cache
+  assert_eq!(http.get("http://policy.test/auth-default").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ad-4");
+  assert_eq!(http.get("http://policy.test/auth-default").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ad-5");
+
+  // Authorization with explicit private, max-age caches in private cache
+  assert_eq!(http.get("http://policy.test/auth-private").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ap-6");
+  assert_eq!(http.get("http://policy.test/auth-private").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ap-6");
+
+  // Expires in future caches; Expires in past is stale
+  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-7");
+  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-7");
+  assert_eq!(http.get("http://policy.test/expires-past").send().await.unwrap().text().await.unwrap(), "ep-8");
+  assert_eq!(http.get("http://policy.test/expires-past").send().await.unwrap().text().await.unwrap(), "ep-9");
+
+  // Age >= max-age is immediately stale
+  assert_eq!(http.get("http://policy.test/age-expired").send().await.unwrap().text().await.unwrap(), "ae-10");
+  assert_eq!(http.get("http://policy.test/age-expired").send().await.unwrap().text().await.unwrap(), "ae-11");
+
+  // text/event-stream is never cached
+  assert_eq!(http.get("http://policy.test/sse").send().await.unwrap().text().await.unwrap(), "data: 12\n\n");
+  assert_eq!(http.get("http://policy.test/sse").send().await.unwrap().text().await.unwrap(), "data: 13\n\n");
+
+  // Request Cache-Control: no-cache bypasses fresh entry
+  assert_eq!(http.get("http://policy.test/fresh").send().await.unwrap().text().await.unwrap(), "ok-14");
+  assert_eq!(http.get("http://policy.test/fresh").header("cache-control", "no-cache").send().await.unwrap().text().await.unwrap(), "ok-15");
+  assert_eq!(calls.load(Ordering::SeqCst), 16);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsafe_methods_invalidate_cached_url_and_cache_modes_work() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, init, n| {
+    if init.method == "POST" && init.headers.get("x-fail") == Some("1") {
+      return Ok(HttpResponse::new(500, "Internal Server Error", "err"));
+    }
+    Ok(HttpResponse::new(200, "OK", format!("{}:{n}", init.method)).with_header("cache-control", "max-age=300"))
+  });
+
+  // OnlyIfCached on miss returns 504 status error without invoking transport.
+  let miss_err = http.get("http://inv.test/item").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(miss_err.code(), Some(HttpErrorCode::StatusError));
+  assert_eq!(miss_err.status(), Some(504));
+  assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+  // Populate GET cache.
+  assert_eq!(http.get("http://inv.test/item").send().await.unwrap().text().await.unwrap(), "GET:0");
+  assert_eq!(http.get("http://inv.test/item").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap().text().await.unwrap(), "GET:0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // NoStore bypasses cache and does not overwrite stored entry.
+  assert_eq!(http.get("http://inv.test/item").cache_mode(CacheMode::NoStore).send().await.unwrap().text().await.unwrap(), "GET:1");
+  assert_eq!(http.get("http://inv.test/item").send().await.unwrap().text().await.unwrap(), "GET:0");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Reload fetches fresh and updates stored entry.
+  assert_eq!(http.get("http://inv.test/item").cache_mode(CacheMode::Reload).send().await.unwrap().text().await.unwrap(), "GET:2");
+  assert_eq!(http.get("http://inv.test/item").send().await.unwrap().text().await.unwrap(), "GET:2");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Error response on POST (500) does NOT invalidate cache.
+  let _ = http.post("http://inv.test/item").header("x-fail", "1").send().await.unwrap();
+  assert_eq!(http.get("http://inv.test/item").send().await.unwrap().text().await.unwrap(), "GET:2");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+  // Non-error POST/PUT/DELETE/PATCH each invalidate the cached GET entry.
+  for method in ["POST", "PUT", "DELETE", "PATCH"] {
+    let _ = http.request_builder(method, "http://inv.test/item").send().await.unwrap();
+    let expected = format!("GET:{}", calls.load(Ordering::SeqCst));
+    assert_eq!(http.get("http://inv.test/item").send().await.unwrap().text().await.unwrap(), expected);
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_response_exceeding_max_entry_bytes_is_skipped_without_data_loss() {
+  let store = MemoryCacheStore::with_limits(16, 4096, 16);
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new().max_entry_bytes(16)).cache_store(Arc::new(store.clone())), |_url, _init, n| {
+    let s = stream::iter([Ok(Bytes::from_static(b"0123456789")), Ok(Bytes::from(format!("abcdefghij-{n}")))]);
+    Ok(HttpResponse::streaming(200, "OK", s).with_header("cache-control", "max-age=300"))
+  });
+
+  let b1 = http.get("http://stream.test/big").send().await.unwrap().text().await.unwrap();
+  let b2 = http.get("http://stream.test/big").send().await.unwrap().text().await.unwrap();
+  assert_eq!(b1, "0123456789abcdefghij-0");
+  assert_eq!(b2, "0123456789abcdefghij-1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "oversized streaming response must not be cached");
+  assert!(store.is_empty());
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_cache_store_o1_lru_eviction_by_entries_bytes_and_variants() {
+  let make_entry = |body: &'static [u8], vary: Vec<(String, String)>| CachedResponse {
+    status: 200,
+    status_text: "OK".into(),
+    headers: HttpHeaders::new(),
+    body: Bytes::from_static(body),
+    url: "http://lru.test/".into(),
+    vary,
+    request_time: 100,
+    response_time: 100,
+    initial_age: 0,
+    freshness_lifetime: 300,
+  };
+
+  // 1. Entry count cap LRU eviction.
+  let store = MemoryCacheStore::with_limits(2, 1024 * 1024, 1024 * 1024);
+  let empty = HttpHeaders::new();
+  store.put("GET", "http://lru.test/a", make_entry(b"a", vec![])).await;
+  store.put("GET", "http://lru.test/b", make_entry(b"b", vec![])).await;
+  // Promote /a so /b becomes LRU.
+  assert_eq!(store.get("GET", "http://lru.test/a", &empty).await.unwrap().body, Bytes::from_static(b"a"));
+  store.put("GET", "http://lru.test/c", make_entry(b"c", vec![])).await;
+  assert_eq!(store.len(), 2);
+  assert!(store.get("GET", "http://lru.test/b", &empty).await.is_none(), "LRU entry /b must be evicted");
+  assert!(store.get("GET", "http://lru.test/a", &empty).await.is_some());
+  assert!(store.get("GET", "http://lru.test/c", &empty).await.is_some());
+
+  // 2. Byte cap eviction keeps total_bytes <= max_bytes.
+  let e1 = make_entry(&[b'x'; 200], vec![]);
+  let e_sz = e1.estimated_bytes();
+  let byte_store = MemoryCacheStore::with_limits(100, e_sz * 2 + 10, e_sz + 10);
+  for i in 0..10 {
+    byte_store.put("GET", &format!("http://bytes.test/{i}"), e1.clone()).await;
+    assert!(byte_store.total_bytes() <= byte_store.max_bytes());
+    assert!(byte_store.len() <= 2);
+  }
+
+  // 3. Variant cap per (method, url) key.
+  let var_store = MemoryCacheStore::with_limits(100, 1024 * 1024, 1024 * 1024).with_max_variants_per_key(2);
+  for v in ["v1", "v2", "v3"] {
+    var_store.put("GET", "http://var.test/x", make_entry(b"ok", vec![("accept".into(), v.into())])).await;
+  }
+  assert_eq!(var_store.len(), 2);
+  assert!(var_store.get("GET", "http://var.test/x", &HttpHeaders::new().with("accept", "v1")).await.is_none());
+  assert!(var_store.get("GET", "http://var.test/x", &HttpHeaders::new().with("accept", "v2")).await.is_some());
+  assert!(var_store.get("GET", "http://var.test/x", &HttpHeaders::new().with("accept", "v3")).await.is_some());
+
+  // 4. delete_url removes both GET and HEAD entries for a URL.
+  store.put("HEAD", "http://lru.test/a", make_entry(b"", vec![])).await;
+  store.delete_url("http://lru.test/a").await;
+  assert!(store.get("GET", "http://lru.test/a", &empty).await.is_none());
+  assert!(store.get("HEAD", "http://lru.test/a", &empty).await.is_none());
+}
+
+#[tokio::test]
+async fn custom_cache_store_trait_integration() {
+  struct CountingStore {
+    inner: MemoryCacheStore,
+    gets: AtomicUsize,
+    puts: AtomicUsize,
+    deletes: AtomicUsize,
+  }
+  impl HttpCacheStore for CountingStore {
+    fn get(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> CacheFuture<Option<CachedResponse>> {
+      self.gets.fetch_add(1, Ordering::SeqCst);
+      self.inner.get(method, url, req_headers)
+    }
+    fn put(&self, method: &str, url: &str, entry: CachedResponse) -> CacheFuture<()> {
+      self.puts.fetch_add(1, Ordering::SeqCst);
+      self.inner.put(method, url, entry)
+    }
+    fn delete_url(&self, url: &str) -> CacheFuture<()> {
+      self.deletes.fetch_add(1, Ordering::SeqCst);
+      self.inner.delete_url(url)
+    }
+    fn clear(&self) -> CacheFuture<()> {
+      self.inner.clear()
+    }
+  }
+
+  let custom = Arc::new(CountingStore { inner: MemoryCacheStore::new(), gets: AtomicUsize::new(0), puts: AtomicUsize::new(0), deletes: AtomicUsize::new(0) });
+  let (ctx, http, calls, _) =
+    mock_http(HttpConfig::new().cache_store(custom.clone()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("custom-{n}")).with_header("cache-control", "max-age=60")));
+
+  assert_eq!(http.get("http://custom.test/a").send().await.unwrap().text().await.unwrap(), "custom-0");
+  assert_eq!(http.get("http://custom.test/a").send().await.unwrap().text().await.unwrap(), "custom-0");
+  let _ = http.delete("http://custom.test/a").send().await.unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+  assert_eq!((custom.gets.load(Ordering::SeqCst), custom.puts.load(Ordering::SeqCst), custom.deletes.load(Ordering::SeqCst)), (2, 1, 1));
+
+  ctx.fiber().dispose().await.unwrap();
+}

@@ -18,9 +18,7 @@ use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::
 use std::io::{BufRead, IoSlice, Write};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
-#[cfg(feature = "tls")]
-use std::task::Poll;
-use std::{cell::RefCell, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, time::Duration};
+use std::{cell::RefCell, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, task::Poll, time::Duration};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
