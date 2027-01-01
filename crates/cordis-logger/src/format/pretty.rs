@@ -4,6 +4,7 @@ use cordis_integrity::encode_hex_lower_stack;
 
 use super::{EncErr, EncodeScratch, FormatOptions, TimestampFormat, check_cap, enc_err_msg, hex4, is_control_cp, match_utf8_control, utf8_width};
 use crate::message::{LogValue, Message};
+use crate::service::level_allows;
 
 const CHAR_CLASS: [u8; 256] = {
   let (mut t, mut i) = ([0u8; 256], 0);
@@ -276,6 +277,13 @@ fn write_text_body(out: &mut Vec<u8>, msg: &Message, opts: FormatOptions, max_by
           out.push(b']');
         }
       }
+    }
+    if level_allows(opts.stacktrace_level.as_u8(), msg.level)
+      && let Some(st) = msg.stacktrace()
+    {
+      check_cap(out.len(), 12, max_bytes)?;
+      out.extend_from_slice(b" stacktrace=");
+      push_str(out, st, max_bytes)?;
     }
     out.push(b'\n');
     check_cap(out.len(), 0, max_bytes)

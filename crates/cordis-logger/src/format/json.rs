@@ -12,6 +12,7 @@ use super::{
 };
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
+use crate::service::level_allows;
 use crate::trace::TraceState;
 
 const LEVEL_LOWER: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
@@ -150,6 +151,7 @@ const fn meta_key_bit(key: &str) -> u16 {
     14 if const_bytes_eq(b, b"parent_span_id") => 1 << 4,
     14 if const_bytes_eq(b, b"code.file.path") => 1 << 7,
     16 if const_bytes_eq(b, b"code.line.number") => 1 << 8,
+    20 if const_bytes_eq(b, b"exception.stacktrace") => 1 << 11,
     _ => 0,
   }
 }
@@ -178,6 +180,7 @@ struct JsonEnvelope<'a> {
   code_line_number: Option<u32>,
   thread_id: Option<u64>,
   thread_name: Option<&'a str>,
+  exception_stacktrace: Option<&'a str>,
 }
 
 impl JsonEnvelope<'_> {
@@ -267,6 +270,7 @@ impl Serialize for JsonEnvelope<'_> {
     ser_opt(&mut map, "code.line.number", self.code_line_number)?;
     ser_opt(&mut map, "thread.id", self.thread_id)?;
     ser_opt(&mut map, "thread.name", self.thread_name)?;
+    ser_opt(&mut map, "exception.stacktrace", self.exception_stacktrace)?;
     map.end()
   }
 }
@@ -305,6 +309,7 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   let code_line_number = opts.line_number.then_some(msg.line).flatten();
   let thread_id = opts.thread_ids.then(|| msg.thread_id()).flatten();
   let thread_name = opts.thread_names.then(|| msg.thread_name()).flatten();
+  let exception_stacktrace = level_allows(opts.stacktrace_level.as_u8(), msg.level).then(|| msg.stacktrace()).flatten();
   let (active_core, active_meta) = if opts.json.bindings_key.is_none() {
     let o = &opts.json;
     let ac = u8::from(!o.sn_key.is_empty())
@@ -323,7 +328,8 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
       | (u16::from(code_file_path.is_some()) << 7)
       | (u16::from(code_line_number.is_some()) << 8)
       | (u16::from(thread_id.is_some()) << 9)
-      | (u16::from(thread_name.is_some()) << 10);
+      | (u16::from(thread_name.is_some()) << 10)
+      | (u16::from(exception_stacktrace.is_some()) << 11);
     (ac, am)
   } else {
     (0, 0)
@@ -352,6 +358,7 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     code_line_number,
     thread_id,
     thread_name,
+    exception_stacktrace,
   };
   scratch.buf.reserve(256.min(max_bytes));
   let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };

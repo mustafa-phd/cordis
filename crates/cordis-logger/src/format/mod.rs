@@ -7,6 +7,7 @@ use cordis_integrity::ascii::DEC_DIGITS_LUT;
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, encode_postcard_framed_into_bounded};
 use serde::{Deserialize, Serialize};
 
+use crate::level::LoggerLevel;
 use crate::message::{LogValue, Message};
 use crate::sink::ExporterConfig;
 
@@ -134,8 +135,9 @@ macro_rules! reserved_json_keys {
   };
 }
 
-const RESERVED_JSON_KEY_ERRS: [(&str, &str); 11] =
-  reserved_json_keys!("span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name",);
+const RESERVED_JSON_KEY_ERRS: [(&str, &str); 12] = reserved_json_keys!(
+  "span_name", "spans", "trace_id", "span_id", "parent_span_id", "trace_flags", "tracestate", "code.file.path", "code.line.number", "thread.id", "thread.name", "exception.stacktrace",
+);
 
 #[inline(always)]
 pub(super) const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -367,6 +369,7 @@ pub struct FormatOptions {
   pub line_number: bool,
   pub thread_ids: bool,
   pub thread_names: bool,
+  pub stacktrace_level: LoggerLevel,
   pub json: JsonFormatOptions,
 }
 impl Default for FormatOptions {
@@ -381,6 +384,7 @@ impl Default for FormatOptions {
       line_number: false,
       thread_ids: false,
       thread_names: false,
+      stacktrace_level: LoggerLevel::Off,
       json: JsonFormatOptions::CORDIS,
     }
   }
@@ -397,10 +401,18 @@ impl FormatOptions {
       line_number: cfg.line_number,
       thread_ids: cfg.thread_ids,
       thread_names: cfg.thread_names,
+      stacktrace_level: cfg.stacktrace_level,
       json: cfg.json,
     }
   }
-  const_setters!(with_file(file: bool), with_line_number(line_number: bool), with_thread_ids(thread_ids: bool), with_thread_names(thread_names: bool), with_json_options(json: JsonFormatOptions),);
+  const_setters!(
+    with_file(file: bool),
+    with_line_number(line_number: bool),
+    with_thread_ids(thread_ids: bool),
+    with_thread_names(thread_names: bool),
+    with_stacktrace_level(stacktrace_level: LoggerLevel),
+    with_json_options(json: JsonFormatOptions),
+  );
 }
 
 pub struct EncodeScratch {

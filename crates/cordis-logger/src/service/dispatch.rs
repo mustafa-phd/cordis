@@ -50,7 +50,7 @@ thread_local! {
 }
 
 #[inline(always)]
-pub(super) const fn level_allows(limit: u8, level: u8) -> bool {
+pub(crate) const fn level_allows(limit: u8, level: u8) -> bool {
   level < limit.wrapping_add(1)
 }
 
@@ -70,6 +70,29 @@ const CAPTURE_THREAD_NAME: u8 = 1 << 1;
 
 pub(super) fn compute_capture_thread(exporters: &[Entry]) -> u8 {
   exporters.iter().fold(0u8, |mask, e| mask | if e.config.thread_ids { CAPTURE_THREAD_ID } else { 0 } | if e.config.thread_names { CAPTURE_THREAD_NAME } else { 0 })
+}
+
+pub(super) fn compute_stacktrace_level(exporters: &[Entry]) -> u8 {
+  exporters.iter().fold(LoggerLevel::Off.as_u8(), |acc, e| max_non_off(acc, e.config.stacktrace_level.as_u8()))
+}
+
+#[cold]
+#[inline(never)]
+fn capture_stacktrace() -> Option<Arc<str>> {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let bt = std::backtrace::Backtrace::force_capture();
+    if bt.status() != std::backtrace::BacktraceStatus::Captured {
+      return None;
+    }
+    let formatted = bt.to_string();
+    let clamped = crate::clamp_str(&formatted, crate::message::MAX_LOG_STACKTRACE_BYTES);
+    (!clamped.is_empty()).then(|| Arc::from(clamped))
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    None
+  }
 }
 
 #[cold]
@@ -128,7 +151,7 @@ pub(super) fn shared_or_arc_str(shared: &Arc<str>, s: &str) -> Arc<str> {
 #[cfg_attr(target_arch = "wasm32", allow(clippy::needless_pass_by_value))]
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>,
-  span: Option<(SpanContext, Option<&SpanMeta>)>, capture_thread: u8, pooled: Option<Arc<Message>>, fill: F,
+  span: Option<(SpanContext, Option<&SpanMeta>)>, (capture_thread, should_capture_stacktrace): (u8, bool), pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
   let (file, line) = match location {
@@ -161,6 +184,11 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
       m.thread_id = None;
       m.thread_name = None;
     }
+    if should_capture_stacktrace {
+      m.stacktrace = capture_stacktrace();
+    } else if m.stacktrace.is_some() {
+      m.stacktrace = None;
+    }
     match span_meta {
       Some(sm) => sm.with_fields(|sf| fill(&mut m.bindings, sf)),
       None => fill(&mut m.bindings, None),
@@ -174,6 +202,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     None => fill(&mut bindings, None),
   }
   let (thread_id, thread_name) = if capture_thread != 0 { capture_thread_info(capture_thread) } else { (None, None) };
+  let stacktrace = if should_capture_stacktrace { capture_stacktrace() } else { None };
   Arc::new(Message {
     sn,
     ts,
@@ -193,13 +222,15 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     line,
     thread_id,
     thread_name,
+    stacktrace,
   })
 }
 
 pub(super) fn recycle_message(#[allow(unused_mut)] mut msg: Arc<Message>) {
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(m) = Arc::get_mut(&mut msg) {
-    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_names, m.file, m.line, m.thread_id, m.thread_name) = (Vec::new(), None, None, None, 0, None, None, None, None, None);
+    (m.args, m.trace_id, m.span_id, m.parent_span_id, m.trace_flags, m.span_names, m.file, m.line, m.thread_id, m.thread_name, m.stacktrace) =
+      (Vec::new(), None, None, None, 0, None, None, None, None, None, None);
     m.bindings.clear_keep_capacity();
     let _ = LOCAL.try_with(|l| l.msg.replace(Some(msg)));
   }
@@ -279,6 +310,7 @@ pub(super) struct DispatchSnapshot {
   pub(super) env_filter: Option<LogLevelFilter>,
   pub(super) buffer_enabled: bool,
   pub(super) capture_thread: u8,
+  pub(super) stacktrace_level: u8,
   pub(super) has_spans: bool,
   pub(super) sampler: Option<Arc<Sampler>>,
   pub(super) base_bindings: Option<Arc<FlatBindings>>,
