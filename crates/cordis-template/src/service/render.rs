@@ -2,10 +2,11 @@ mod eval;
 
 pub use self::eval::VmBudget;
 use self::eval::{EvalCtx, PendingSource, Seg, SegBuf, check_max_output_with_opts, check_not_cancelled, check_ready, eval_root, eval_to_chunk, notify_ssr_err, resolve_eval_nonce};
+use super::AsyncSlotProducer;
 use crate::{
   cache::{ResolvedEntry, ResolvedPlan, ScopedComponents},
   error::{TemplateError, VmErrorKind},
-  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
+  ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
   __internal::{CleanHtmlValidator, typed_chunk},
@@ -247,7 +248,7 @@ pub(super) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool
   !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none() && opts.identifier_prefix.is_none()
 }
 #[inline(always)]
-pub(super) fn can_bypass_ssr_for_chunk(opts: &RenderOptions, emit_bootstrap: bool, flags: TemplateChunkFlags) -> bool {
+fn can_bypass_ssr_for_chunk(opts: &RenderOptions, emit_bootstrap: bool, flags: TemplateChunkFlags) -> bool {
   can_bypass_ssr(opts, emit_bootstrap) && (flags.is_clean() || (opts.nonce_policy == NoncePolicy::Disabled && opts.nonce.is_none()))
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {

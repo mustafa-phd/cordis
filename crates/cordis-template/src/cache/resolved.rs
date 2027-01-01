@@ -29,21 +29,7 @@ struct PlanNode {
   path: Option<Arc<Path>>,
   calls: Vec<Option<PlanCallEntry>>,
 }
-pub(crate) struct ResolvedPlanCall<'a> {
-  template: &'a CompiledTemplate,
-  program: &'a ExecProgram,
-  path: Option<&'a Path>,
-  child_idx: u32,
-  prop_map: Option<&'a [u8]>,
-  slot_map: Option<&'a [u8]>,
-}
 type PlanCallParts<'a> = ((&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32), (Option<&'a [u8]>, Option<&'a [u8]>));
-impl<'a> ResolvedPlanCall<'a> {
-  #[inline(always)]
-  pub(crate) fn into_parts(self) -> PlanCallParts<'a> {
-    ((self.template, self.program, self.path, self.child_idx), (self.prop_map, self.slot_map))
-  }
-}
 #[derive(Default)]
 pub(crate) struct ResolvedPlan {
   nodes: Vec<PlanNode>,
@@ -54,19 +40,18 @@ impl ResolvedPlan {
     self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.template), tpl)).map(|n| (n.program.as_ref(), n.path.as_deref()))
   }
   #[inline]
-  pub(crate) fn call(&self, node_idx: u32, call_idx: u32) -> Option<ResolvedPlanCall<'_>> {
+  pub(crate) fn call(&self, node_idx: u32, call_idx: u32) -> Option<PlanCallParts<'_>> {
     let (child_idx, pm, sm) = self.nodes[node_idx as usize].calls.get(call_idx as usize)?.as_ref()?;
     let c = &self.nodes[*child_idx as usize];
-    Some(ResolvedPlanCall { template: c.template.as_ref(), program: c.program.as_ref(), path: c.path.as_deref(), child_idx: *child_idx, prop_map: pm.as_deref(), slot_map: sm.as_deref() })
+    Some(((c.template.as_ref(), c.program.as_ref(), c.path.as_deref(), *child_idx), (pm.as_deref(), sm.as_deref())))
   }
   fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<&Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
-    let (root_exec, root_summary, _) = tpl.exec_meta();
-    let mut nodes = vec![PlanNode { template: Arc::clone(tpl), program: root_summary.has_comp.then(|| Arc::clone(root_exec))?, path: root_path.cloned(), calls: Vec::new() }];
+    let mut nodes = vec![PlanNode { template: Arc::clone(tpl), program: tpl.has_comp().then(|| Arc::clone(tpl.exec_prog()))?, path: root_path.cloned(), calls: Vec::new() }];
     let mut node_index: FastMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = FastMap::default();
     node_index.insert((Arc::as_ptr(tpl), root_path.cloned()), 0);
     for cur in 0.. {
       let Some((cur_tpl, cur_prog, cur_path)) = nodes.get(cur).map(|n| (Arc::clone(&n.template), Arc::clone(&n.program), n.path.clone())) else { break };
-      if !cur_tpl.exec_meta().1.has_comp || cur_prog.view().components.is_empty() {
+      if !cur_tpl.has_comp() || cur_prog.view().components.is_empty() {
         continue;
       }
       let (prog, allow_flat) = (cur_prog.as_ref(), !(cur_path.is_some() && root_path.map(Arc::as_ref) != cur_path.as_deref()));
@@ -77,7 +62,7 @@ impl ResolvedPlan {
         .iter()
         .map(|comp| {
           let (cp, ct) = graph.scoped.resolve_in_scope(&graph.components, scope_map, allow_flat, prog.pool_str(comp.name))?;
-          let (cp, ct, cprog) = (cp.cloned(), Arc::clone(ct), Arc::clone(ct.exec_meta().0));
+          let (cp, ct, cprog) = (cp.cloned(), Arc::clone(ct), Arc::clone(ct.exec_prog()));
           let cview = cprog.view();
           let (mut pm, mut sm) = (vec![u8::MAX; cview.prop_names.len()], vec![u8::MAX; cview.slots.len()]);
           let (plen, slen) = prog.fill_call_maps(comp, &cprog, &mut pm, &mut sm);
@@ -227,18 +212,16 @@ impl ResolvedEntry {
     if let Some(plan) = self.plan.get() {
       plan.as_ref()
     } else {
-      let summary = self.tpl.exec_meta().1;
-      (summary.has_comp && (summary.has_loop || self.warm.swap(true, AtomicOrdering::Relaxed)))
+      (self.tpl.has_comp() && (self.tpl.has_loop() || self.warm.swap(true, AtomicOrdering::Relaxed)))
         .then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref())
         .flatten()
     }
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
   #[inline]
-  pub(crate) fn exec_hints(&self) -> (Option<&Arc<ResolvedPlan>>, bool) {
-    let plan = self.resolved_plan();
-    let inline = *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph));
-    (plan, inline)
+  fn is_inline_safe(&self) -> bool {
+    let _ = self.resolved_plan();
+    *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph))
   }
 }
 pub(super) fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: &mut Vec<T>, seen: &mut Option<FastSet<T>>) {
@@ -254,15 +237,15 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
   fn visit<'a>(
     g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut FastSet<*const CompiledTemplate>, st: &mut (usize, usize),
   ) -> bool {
-    let (prog, summary, _) = t.exec_meta();
+    let prog = t.exec_prog();
     let ptr = std::ptr::from_ref(t);
-    *st = (st.0.saturating_add(summary.op_count), st.1.saturating_add(t.estimated_size));
-    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || summary.has_host || st.1 > 16 * 1024 || st.0 > 256 {
+    *st = (st.0.saturating_add(t.inline_op_count()), st.1.saturating_add(t.estimated_size));
+    if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || t.has_host() || st.1 > 16 * 1024 || st.0 > 256 {
       return false;
     }
     seen.insert(ptr);
     act.push(ptr);
-    let ok = !summary.has_comp
+    let ok = !t.has_comp()
       || prog.view().components.iter().all(|comp| {
         let name = prog.pool_str(comp.name);
         g.scoped
@@ -272,13 +255,7 @@ fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
     (act.pop(), ok).1
   }
   let (mut act, mut seen, mut st) = (Vec::new(), FastSet::default(), (0, 0));
-  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| {
-    if !seen.insert(std::ptr::from_ref(c)) {
-      return true;
-    }
-    let s = c.exec_meta().1;
-    !s.has_host
-  };
+  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || !c.has_host();
   visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut st)
     && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
     && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))
@@ -392,15 +369,15 @@ impl<V: Eq + std::hash::Hash + Clone> DirIndex<V> {
   }
 }
 #[derive(Default)]
-pub(super) struct ResolvedShard {
+struct ResolvedShard {
   unscoped: FastMap<Arc<Path>, Arc<ResolvedEntry>>,
-  pub(super) scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
+  scoped: FifoMap<Arc<Path>, Arc<Path>, Arc<ResolvedEntry>>,
 }
 #[repr(align(64))]
 #[derive(Default)]
 pub(super) struct ShardSlot {
   last: ArcSwapOption<ResolvedEntry>,
-  pub(super) data: RwLock<ResolvedShard>,
+  data: RwLock<ResolvedShard>,
   pub(super) resolve_lock: Mutex<()>,
   pub(super) version: AtomicU64,
 }
@@ -410,7 +387,7 @@ pub(crate) struct ResolvedCache {
   pub(super) all_resolve_lock: Mutex<()>,
   pub(super) all_write_lock: Mutex<()>,
   pub(super) all_version: AtomicU64,
-  pub(super) max_scoped: AtomicUsize,
+  max_scoped: AtomicUsize,
 }
 impl Default for ResolvedCache {
   fn default() -> Self {
@@ -419,6 +396,13 @@ impl Default for ResolvedCache {
   }
 }
 impl ResolvedCache {
+  pub(super) fn set_max_scoped(&self, cap: usize) {
+    self.max_scoped.store(cap, AtomicOrdering::Release);
+    self.shards.iter().for_each(|slot| lock::write(&slot.data).scoped.evict_to(cap, |_, _| {}));
+  }
+  pub(super) fn max_scoped_shard_len(&self) -> usize {
+    self.shards.iter().map(|s| lock::read(&s.data).scoped.len).max().unwrap_or(0)
+  }
   #[inline(always)]
   pub(super) fn with_shard_last_hit<R>(&self, norm_path: &Path, shard_idx: usize, f: impl FnOnce(&Arc<ResolvedEntry>) -> R) -> Option<R> {
     self.shards[shard_idx].last.load().as_ref().filter(|e| e.root_path.as_os_str() == norm_path.as_os_str()).map(f)
@@ -432,8 +416,13 @@ impl ResolvedCache {
     }
   }
   #[inline]
-  pub(crate) fn get_in_shard(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+  pub(super) fn get_in_shard(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
     namespace.is_none().then(|| self.with_shard_last_hit(norm_path, shard_idx, Arc::clone)).flatten().or_else(|| self.get_shard_at(norm_path, shard_idx, namespace))
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  #[inline]
+  pub(crate) fn get_inline_safe(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>) -> Option<Arc<ResolvedEntry>> {
+    self.get_in_shard(norm_path, shard_idx, namespace).filter(|e| e.is_inline_safe())
   }
   pub(super) fn insert_if_version(&self, shard_idx: usize, norm_path: Arc<Path>, namespace: Option<&Path>, entry: Arc<ResolvedEntry>, expected_ver: u64) {
     let slot = &self.shards[shard_idx];

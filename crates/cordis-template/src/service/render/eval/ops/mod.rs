@@ -153,7 +153,7 @@ impl<'b, 'a> Eval<'b, 'a> {
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
-    let chunk_flags = tpl.exec_meta().2;
+    let chunk_flags = tpl.chunk_flags();
     out.buf_flags = out.buf_flags.intersect(chunk_flags);
     let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
     let pv = prog.view();

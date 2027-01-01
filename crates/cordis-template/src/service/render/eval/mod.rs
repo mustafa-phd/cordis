@@ -2,11 +2,11 @@ mod expr;
 mod html;
 mod ops;
 
-use super::TemplateSlotResolverService;
+use super::{super::AsyncSlotProducer, TemplateSlotResolverService};
 use crate::{
   cache::{ResolvedPlan, ScopedComponents},
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
+  ir::{CompiledTemplate, ComponentLibrary, ExecProgram, FastPropArg, HostEntry, HostRegistry, PropSchema, VmLimits},
 };
 use cordis_ssr::{__internal::CleanHtmlValidator, AbortSignal, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue};
 use std::{
@@ -469,8 +469,7 @@ pub(super) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
     check_not_cancelled(ctx.cancel)?;
   }
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
-  let (exec, _, chunk_flags) = tpl.exec_meta();
-  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: chunk_flags, segs: Vec::new() }, VmBudget::new(ctx.limits));
+  let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: tpl.chunk_flags(), segs: Vec::new() }, VmBudget::new(ctx.limits));
   if let Some(c) = ctx.cancel {
     budget.set_cancel_flag(Some(Arc::clone(c)));
   }
@@ -479,7 +478,7 @@ pub(super) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
   }
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {
     Some((prog, path)) => (Some(0u32), prog, path),
-    None => (None, exec.as_ref(), ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
+    None => (None, tpl.exec_prog().as_ref(), ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
   };
   let mut ev = Eval::new(&mut budget, ctx, root_path, allow_async);
   (ev.eval_tpl(TplCall { target: ChildTarget(tpl, root_prog, root_path, root_plan), props: Props::Root(props), slots: None }, &mut seg_buf)?, Ok(seg_buf)).1
