@@ -21,6 +21,7 @@ pub struct AclMatcher {
   deny: HostPatternSet,
   has_deny: bool,
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn compile_allowed_hosts(allowed: &AllowedHosts) -> HostPatternSet {
   match allowed {
     AllowedHosts::Any => HostPatternSet::from_acl_patterns(&["*".into()]),
@@ -80,9 +81,8 @@ pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_cor
   })?;
   let route_disp = match ctx.on::<crate::ServerRouteCheckEvent, _>(
     move |p| {
-      let host = match p.req.headers().get_ntex_joined(&ntex::http::header::HOST) {
-        Some(std::borrow::Cow::Borrowed(h)) => h,
-        _ => return Ok(Some(true)),
+      let Some(std::borrow::Cow::Borrowed(host)) = p.req.headers().get_ntex_joined(&ntex::http::header::HOST) else {
+        return Ok(Some(true));
       };
       let allowed = match p.route.compiled_allowed_hosts() {
         None => global.allows_host(host),

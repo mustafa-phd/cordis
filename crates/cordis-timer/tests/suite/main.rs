@@ -9,6 +9,7 @@ mod common_async;
 mod common_temp_dir;
 
 mod common;
+mod cron_oracle;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod absolute_oneshot;

@@ -106,6 +106,117 @@ impl EscapeSpec for JsStringSpec {
     swar_js_mask(w)
   }
 }
+trait SwarEmitSpec: EscapeSpec {
+  fn emit_dirty(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut String);
+}
+impl<S: HtmlEscapeSpec> SwarEmitSpec for S {
+  #[inline(always)]
+  fn emit_dirty(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut String) {
+    push_clean_seg(s, b, *last, pos, o);
+    S::push_escaped(b[pos], o);
+    *last = pos + 1;
+  }
+}
+impl SwarEmitSpec for JsStringSpec {
+  #[inline(always)]
+  fn emit_dirty(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut String) {
+    push_js_esc(s, b, pos, last, o);
+  }
+}
+#[inline(always)]
+const fn swar_script_json_mask(w: u64) -> u64 {
+  swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2)
+}
+struct ScriptJsonSpec;
+impl EscapeSpec for ScriptJsonSpec {
+  #[inline(always)]
+  fn is_dirty(c: u8) -> bool {
+    HtmlTextSpec::is_dirty(c) | (c == 0xE2)
+  }
+  #[inline(always)]
+  fn swar_mask(w: u64) -> u64 {
+    swar_script_json_mask(w)
+  }
+}
+impl SwarEmitSpec for ScriptJsonSpec {
+  #[inline(always)]
+  fn emit_dirty(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut String) {
+    push_script_json_esc(s, b, pos, last, o);
+  }
+}
+#[cold]
+#[inline(never)]
+fn emit_dirty_swar_tail<S: SwarEmitSpec>(s: &str, mut last: usize, base: usize, o: &mut String) {
+  let b = s.as_bytes();
+  for (j, &c) in b[base..].iter().enumerate() {
+    if S::is_dirty(c) {
+      S::emit_dirty(s, b, base + j, &mut last, o);
+    }
+  }
+  if last < b.len() {
+    o.push_str(&s[last..]);
+  }
+}
+#[inline(always)]
+fn emit_dirty_swar_8<S: SwarEmitSpec>(s: &str, mut last: usize, mut base: usize, o: &mut String) {
+  let b = s.as_bytes();
+  let (chunks, rem) = b[base..].as_chunks::<8>();
+  for chunk in chunks {
+    let mut m = S::swar_mask(u64::from_le_bytes(*chunk));
+    while m != 0 {
+      let pos = base + first_mask_offset(m);
+      m &= m - 1;
+      S::emit_dirty(s, b, pos, &mut last, o);
+    }
+    base += 8;
+  }
+  if !rem.is_empty() && rem.iter().any(|&c| S::is_dirty(c)) {
+    emit_dirty_swar_tail::<S>(s, last, base, o);
+  } else if last < b.len() {
+    o.push_str(&s[last..]);
+  }
+}
+#[inline(always)]
+fn for_each_dirty_swar_8<S: EscapeSpec>(b: &[u8], start: usize, mut on_dirty: impl FnMut(usize)) {
+  let (chunks, rem) = b[start..].as_chunks::<8>();
+  let mut base = start;
+  for chunk in chunks {
+    let mut m = S::swar_mask(u64::from_le_bytes(*chunk));
+    while m != 0 {
+      let pos = base + first_mask_offset(m);
+      m &= m - 1;
+      on_dirty(pos);
+    }
+    base += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if S::is_dirty(c) {
+      on_dirty(base + j);
+    }
+  }
+}
+#[inline(always)]
+fn find_dirty_swar_8_matching<S: EscapeSpec>(b: &[u8], mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+  let (chunks, rem) = b.as_chunks::<8>();
+  let mut off = 0usize;
+  for chunk in chunks {
+    let mut m = S::swar_mask(u64::from_le_bytes(*chunk));
+    while m != 0 {
+      let pos = off + first_mask_offset(m);
+      if pred(pos) {
+        return Some(pos);
+      }
+      m &= m - 1;
+    }
+    off += 8;
+  }
+  for (j, &c) in rem.iter().enumerate() {
+    if S::is_dirty(c) && pred(off + j) {
+      return Some(off + j);
+    }
+  }
+  None
+}
 #[inline(always)]
 fn simd_dirty_16<S: EscapeSpec>(chunk: &[u8; 16]) -> bool {
   let mut m = [0u8; 16];
@@ -174,21 +285,6 @@ fn push_clean_seg(s: &str, b: &[u8], last: usize, pos: usize, o: &mut String) {
     o.push_str(&s[last..pos]);
   }
 }
-#[cold]
-#[inline(never)]
-fn write_escaped_html_tail<S: HtmlEscapeSpec>(s: &str, mut last: usize, base: usize, o: &mut String) {
-  let b = s.as_bytes();
-  for (j, &c) in b[base..].iter().enumerate() {
-    if S::is_dirty(c) {
-      push_clean_seg(s, b, last, base + j, o);
-      S::push_escaped(c, o);
-      last = base + j + 1;
-    }
-  }
-  if last < b.len() {
-    o.push_str(&s[last..]);
-  }
-}
 #[inline(never)]
 fn write_escaped_html_from<S: HtmlEscapeSpec>(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
@@ -200,24 +296,7 @@ fn write_escaped_html_from<S: HtmlEscapeSpec>(s: &str, p: usize, o: &mut String)
     o.push_str(&s[..p]);
   }
   S::push_escaped(b[p], o);
-  let (mut last, mut base) = (p + 1, p + 1);
-  let (chunks, rem) = b[last..].as_chunks::<8>();
-  for chunk in chunks {
-    let mut m = S::swar_mask(u64::from_le_bytes(*chunk));
-    while m != 0 {
-      let pos = base + first_mask_offset(m);
-      m &= m - 1;
-      push_clean_seg(s, b, last, pos, o);
-      S::push_escaped(b[pos], o);
-      last = pos + 1;
-    }
-    base += 8;
-  }
-  if !rem.is_empty() && rem.iter().any(|&c| S::is_dirty(c)) {
-    write_escaped_html_tail::<S>(s, last, base, o);
-  } else if last < b.len() {
-    o.push_str(&s[last..]);
-  }
+  emit_dirty_swar_8::<S>(s, p + 1, p + 1, o);
 }
 fn html_char_ref_len(b: &[u8]) -> Option<usize> {
   let rest = b.strip_prefix(b"&")?;
@@ -308,25 +387,8 @@ fn write_js_escaped_from(s: &str, first: usize, out: &mut String) {
   out.push('"');
   let mut last = 0usize;
   push_js_esc(s, b, first, &mut last, out);
-  let mut base = (first + 1).max(last);
-  let (chunks8, rem8) = b[base..].as_chunks::<8>();
-  for chunk in chunks8 {
-    let mut m = swar_js_mask(u64::from_le_bytes(*chunk));
-    while m != 0 {
-      let pos = base + first_mask_offset(m);
-      m &= m - 1;
-      push_js_esc(s, b, pos, &mut last, out);
-    }
-    base += 8;
-  }
-  for (j, &c) in rem8.iter().enumerate() {
-    if JsStringSpec::is_dirty(c) {
-      push_js_esc(s, b, base + j, &mut last, out);
-    }
-  }
-  if last < b.len() {
-    out.push_str(&s[last..]);
-  }
+  let start = (first + 1).max(last);
+  emit_dirty_swar_8::<JsStringSpec>(s, last, start, out);
   out.push('"');
 }
 /// Writes `s` as a double-quoted, script-safe JS string literal using the unified SIMD/SWAR scanner.
@@ -409,49 +471,17 @@ fn push_script_json_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut
 #[inline(never)]
 fn write_escaped_script_json_from(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
+  let need = b.len().saturating_add(b.len().max(32));
+  if o.capacity() - o.len() < need {
+    o.reserve(need);
+  }
   let mut last = 0usize;
   push_script_json_esc(s, b, p, &mut last, o);
-  let (chunks, rem) = b[last..].as_chunks::<8>();
-  let mut base = last;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let mut m = swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2);
-    while m != 0 {
-      let pos = base + first_mask_offset(m);
-      m &= m - 1;
-      push_script_json_esc(s, b, pos, &mut last, o);
-    }
-    base += 8;
-  }
-  for (j, &c) in rem.iter().enumerate() {
-    if matches!(c, b'&' | b'<' | b'>' | 0xE2) {
-      push_script_json_esc(s, b, base + j, &mut last, o);
-    }
-  }
-  o.push_str(&s[last..]);
+  emit_dirty_swar_8::<ScriptJsonSpec>(s, last, last, o);
 }
 #[inline(always)]
 fn find_script_json_swar(b: &[u8]) -> Option<usize> {
-  let (chunks, rem) = b.as_chunks::<8>();
-  let mut off = 0usize;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let mut m = swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2);
-    while m != 0 {
-      let pos = off + first_mask_offset(m);
-      if b[pos] != 0xE2 || is_ls_or_ps(b, pos) {
-        return Some(pos);
-      }
-      m &= m - 1;
-    }
-    off += 8;
-  }
-  for (j, &c) in rem.iter().enumerate() {
-    if matches!(c, b'&' | b'<' | b'>') || (c == 0xE2 && is_ls_or_ps(b, off + j)) {
-      return Some(off + j);
-    }
-  }
-  None
+  find_dirty_swar_8_matching::<ScriptJsonSpec>(b, |pos| b[pos] != 0xE2 || is_ls_or_ps(b, pos))
 }
 #[inline(always)]
 fn find_script_json_escape(b: &[u8]) -> Option<usize> {
@@ -474,23 +504,7 @@ fn escaped_script_json_len_from(b: &[u8], p: usize) -> usize {
   };
   add(p);
   let pos = p + if b[p] == 0xE2 { 3 } else { 1 };
-  let (chunks, rem) = b[pos..].as_chunks::<8>();
-  let mut base = pos;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let mut m = swar_text_mask(w) | has_zero_byte(w ^ 0xE2E2_E2E2_E2E2_E2E2);
-    while m != 0 {
-      let i = base + first_mask_offset(m);
-      m &= m - 1;
-      add(i);
-    }
-    base += 8;
-  }
-  for (j, &c) in rem.iter().enumerate() {
-    if matches!(c, b'&' | b'<' | b'>' | 0xE2) {
-      add(base + j);
-    }
-  }
+  for_each_dirty_swar_8::<ScriptJsonSpec>(b, pos, add);
   b.len().saturating_add(extra)
 }
 #[inline]
@@ -504,10 +518,7 @@ pub fn escaped_script_json_len(s: &str) -> usize {
 pub(crate) fn write_escaped_script_json(s: &str, o: &mut String) {
   match find_script_json_escape(s.as_bytes()) {
     None => o.push_str(s),
-    Some(p) => {
-      o.reserve(s.len().saturating_add(16));
-      write_escaped_script_json_from(s, p, o);
-    }
+    Some(p) => write_escaped_script_json_from(s, p, o),
   }
 }
 pub fn escape_script_json(s: &str) -> Cow<'_, str> {

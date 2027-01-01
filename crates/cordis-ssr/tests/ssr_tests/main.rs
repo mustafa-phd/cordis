@@ -8,6 +8,8 @@ mod escape_and_sanitize;
 mod html5_mxss_corpus;
 #[cfg(feature = "runtime")]
 mod render_and_streaming;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod render_equivalence;
 
 #[cfg(feature = "runtime")]
 use {

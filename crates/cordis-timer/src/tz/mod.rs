@@ -132,8 +132,8 @@ impl LocalResolution {
 pub(crate) struct OffsetSegment {
   pub(crate) start_utc: i64,
   pub(crate) end_utc: i64,
-  pub(crate) prev_start_utc: i64,
-  pub(crate) next_end_utc: i64,
+  prev_start_utc: i64,
+  next_end_utc: i64,
   pub(crate) offset_secs: i32,
   pub(crate) prev_offset_secs: i32,
   pub(crate) next_offset_secs: i32,
