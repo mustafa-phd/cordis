@@ -359,7 +359,8 @@ fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
     .require_external_parameter("target", "wasm32-wasip2")
     .require_external_parameter("profile", "release");
 
-  let (kid, verified_stmt) = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+  let now_secs = 1_767_225_700u64;
+  let (kid, verified_stmt) = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
   assert_eq!(kid, signer.public_key().key_id());
   assert_eq!(verified_stmt, stmt);
 
@@ -371,25 +372,25 @@ fn slsa_provenance_v1_policy_enforcement_and_typed_decoding() {
 
   // Disallowed builder.id rejected with PolicyViolation.
   let bad_builder_policy = SlsaProvenancePolicy::new().allow_builder("https://other.dev/builder");
-  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_builder_policy), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &bad_builder_policy), Err(IntegrityError::PolicyViolation(_))));
 
   // Disallowed buildType rejected with PolicyViolation.
   let bad_type_policy = SlsaProvenancePolicy::new().allow_build_type("https://other.dev/build/v2");
-  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_type_policy), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &bad_type_policy), Err(IntegrityError::PolicyViolation(_))));
 
   // Missing required source URI rejected with PolicyViolation.
   let bad_uri_policy = SlsaProvenancePolicy::new().require_source_uri("git+https://github.com/other/repo@main");
-  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_uri_policy), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &bad_uri_policy), Err(IntegrityError::PolicyViolation(_))));
 
   // Mismatched externalParameters rejected with PolicyViolation.
   let bad_ext_policy = SlsaProvenancePolicy::new().require_external_parameter("profile", "debug");
-  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, None, artifact, &bad_ext_policy), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &bad_ext_policy), Err(IntegrityError::PolicyViolation(_))));
 
   #[cfg(feature = "ledger")]
   {
     use cordis_integrity::{DSSE_ATTESTATION_LEDGER_KIND, IntegrityLedger, anchor_verified_slsa_provenance};
     let mut ledger = IntegrityLedger::new();
-    let (anchored_kid, anchored_stmt, entry) = anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+    let (anchored_kid, anchored_stmt, entry) = anchor_verified_slsa_provenance(&mut ledger, &env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
     assert_eq!(anchored_kid, signer.public_key().key_id());
     assert_eq!(anchored_stmt, stmt);
     assert_eq!(entry.kind, DSSE_ATTESTATION_LEDGER_KIND);
@@ -453,7 +454,7 @@ fn slsa_provenance_policy_pins_dependency_digests_and_builder_version() {
     .require_dependency_digest(source_uri, "gitCommit", git_commit)
     .require_dependency_digest(source_uri, "blake3", &cargo_lock_blake3)
     .require_builder_version("cordis-builder", "1.0.0");
-  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_767_225_700, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
 
   // Dependency digest mismatch rejected.
   let wrong_digest_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_dependency_digest(source_uri, "gitCommit", "f".repeat(40));
@@ -766,7 +767,7 @@ fn slsa_provenance_policy_enforces_required_builder_dependencies() {
     .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_builder_dependency_digest(tool_uri, "sha256", tool_sha256)
     .require_builder_dependency_digest(tool_uri, "blake3", &tool_blake3);
-  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, 1_767_225_700, Some("cordis-plugin.wasm"), artifact, &policy).unwrap();
 
   // Missing builderDependencies URI rejected with PolicyViolation.
   let missing_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_builder_dependency_digest("pkg:oci/missing-tool@1.0", "sha256", tool_sha256);
@@ -1905,7 +1906,10 @@ fn verify_attestations_with_log_inclusion_accepts_expired_key_and_rejects_revoke
 
   let artifact = b"cordis-offline-log-inclusion-artifact";
   let raw_env = DsseEnvelope::sign_deterministic(short_lived_signer.secret_key(), "application/vnd.cordis.test", b"hello-log").unwrap();
-  let prov_stmt = sample_slsa_statement(artifact);
+  let mut prov_stmt = sample_slsa_statement(artifact);
+  let meta = prov_stmt.predicate.run_details.metadata.as_mut().unwrap();
+  meta.started_on = Some("2023-11-14T22:19:00Z".to_owned());
+  meta.finished_on = Some("2023-11-14T22:20:00Z".to_owned());
   let prov_env = DsseEnvelope::sign_statement_deterministic(short_lived_signer.secret_key(), &prov_stmt).unwrap();
   let prov_policy = SlsaProvenancePolicy::new()
     .allow_builder("https://cordis.dev/builders/ci/v1")
@@ -2443,6 +2447,9 @@ fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
   // Build SLSA provenance and VSA statements for an authorized subject ("acme/plugin.wasm").
   let mut prov_stmt = sample_slsa_statement(artifact);
   prov_stmt.subject = vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))];
+  let prov_meta = prov_stmt.predicate.run_details.metadata.as_mut().unwrap();
+  prov_meta.started_on = Some("2023-11-14T22:19:00Z".to_owned());
+  prov_meta.finished_on = Some("2023-11-14T22:20:00Z".to_owned());
   let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
   let prov_policy = SlsaProvenancePolicy::new()
     .allow_builder("https://cordis.dev/builders/ci/v1")
@@ -2577,9 +2584,9 @@ fn in_toto_and_slsa_verify_sha256_subject_digests() {
     assert!(matches!(bad_rd.verify_digest(artifact), Err(IntegrityError::InvalidHex(_))));
   }
 
-  // Unsupported-only digest (sha512) rejected by verify_digest.
-  let sha512_only = ResourceDescriptor { name: Some("plugin.wasm".to_owned()), digest: BTreeMap::from([("sha512".to_owned(), "a".repeat(128))]), ..ResourceDescriptor::default() };
-  assert!(matches!(sha512_only.verify_digest(artifact), Err(IntegrityError::Serialization(_))));
+  // Unsupported-only digest (gitCommit) rejected by verify_digest.
+  let git_only = ResourceDescriptor { name: Some("plugin.wasm".to_owned()), digest: BTreeMap::from([("gitCommit".to_owned(), "a".repeat(40))]), ..ResourceDescriptor::default() };
+  assert!(matches!(git_only.verify_digest(artifact), Err(IntegrityError::Serialization(_))));
 
   // Wrong blake3 + valid sha256 must NOT downgrade to sha256.
   let mut mixed_bad_b3 = ResourceDescriptor::with_blake3("plugin.wasm", blake3_hash(b"wrong-artifact"));
@@ -2614,6 +2621,9 @@ fn in_toto_and_slsa_verify_sha256_subject_digests() {
 
   let mut prov_stmt = sample_slsa_statement(artifact);
   prov_stmt.subject = vec![ResourceDescriptor::with_sha256("cordis-plugin.wasm", actual_sha256)];
+  let prov_meta = prov_stmt.predicate.run_details.metadata.as_mut().unwrap();
+  prov_meta.started_on = Some("2023-11-14T22:12:20Z".to_owned());
+  prov_meta.finished_on = Some("2023-11-14T22:13:20Z".to_owned());
   let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
   let prov_policy = SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1").allow_build_type("https://cordis.dev/build/wasm-plugin/v1");
   let (verified_kid, verified_stmt) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
@@ -2654,5 +2664,279 @@ fn in_toto_and_slsa_verify_sha256_subject_digests() {
     assert_eq!(e1.seq, 0);
     let (_, _, e2) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, 1_700_000_000, Some("cordis-plugin.wasm"), artifact, &vsa_policy).unwrap();
     assert_eq!(e2.seq, 1);
+  }
+}
+
+#[test]
+fn default_slsa_and_vsa_policies_enforce_future_skew_without_explicit_bounds() {
+  use cordis_integrity::{
+    DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier,
+    verify_slsa_provenance_v1_at, verify_slsa_vsa_v1_at, verify_unix_timestamp_freshness,
+  };
+
+  let signer = kp(211);
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let artifact = b"future-skew-default-policy-artifact";
+  // sample_slsa_statement sets finished_on = "2026-01-01T00:01:00Z" = 1_767_225_660.
+  let ts: u64 = 1_767_225_660;
+  let prov_stmt = sample_slsa_statement(artifact);
+  let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
+
+  // Default provenance policy with NO min_finished_on_unix_secs and NO max_age_secs.
+  let prov_policy = SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1").allow_build_type("https://cordis.dev/build/wasm-plugin/v1");
+  assert!(prov_policy.min_finished_on_unix_secs.is_none());
+  assert!(prov_policy.max_age_secs.is_none());
+
+  // At timestamp or within 5s future skew passes; >5s future skew fails closed.
+  prov_policy.verify_at(&prov_stmt.predicate, ts).unwrap();
+  prov_policy.verify_at(&prov_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS).unwrap();
+  assert!(matches!(prov_policy.verify_at(&prov_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
+  verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, None, artifact, &prov_policy).unwrap();
+  assert!(matches!(
+    verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &prov_policy),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
+
+  // Direct freshness helpers also enforce future skew when min/max bounds are unset.
+  prov_policy.verify_finished_on_freshness(Some(ts), Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS)).unwrap();
+  assert!(matches!(prov_policy.verify_finished_on_freshness(Some(ts), Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1)), Err(IntegrityError::PolicyViolation(_))));
+  verify_unix_timestamp_freshness(Some(ts), None, None, Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS), "SLSA", "metadata.finishedOn").unwrap();
+  assert!(matches!(verify_unix_timestamp_freshness(Some(ts), None, None, Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), "SLSA", "metadata.finishedOn"), Err(IntegrityError::PolicyViolation(_))));
+
+  // Omitted finishedOn remains allowed when neither min nor max_age is configured.
+  let mut no_finished = prov_stmt.predicate.clone();
+  no_finished.run_details.metadata.as_mut().unwrap().finished_on = None;
+  prov_policy.verify_at(&no_finished, ts - 10_000).unwrap();
+  prov_policy.verify_finished_on_freshness(None, Some(ts - 10_000)).unwrap();
+
+  // Default VSA policy with NO min_time_verified_unix_secs and NO max_age_secs.
+  let vsa_stmt = InTotoStatement::new(
+    vec![ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact))],
+    SLSA_VSA_V1_PREDICATE_TYPE,
+    SlsaVerificationSummaryV1 {
+      verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+      time_verified: Some("2026-01-01T00:01:00Z".to_owned()),
+      resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
+      policy: None,
+      input_attestations: Vec::new(),
+      verification_result: SlsaVerificationResult::Passed,
+      verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+      dependency_levels: BTreeMap::new(),
+      slsa_version: Some("1.0".to_owned()),
+    },
+  );
+  let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
+  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
+  assert!(vsa_policy.min_time_verified_unix_secs.is_none());
+  assert!(vsa_policy.max_age_secs.is_none());
+
+  vsa_policy.verify_at(&vsa_stmt.predicate, ts).unwrap();
+  vsa_policy.verify_at(&vsa_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS).unwrap();
+  assert!(matches!(vsa_policy.verify_at(&vsa_stmt.predicate, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
+  verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, None, artifact, &vsa_policy).unwrap();
+  assert!(matches!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &vsa_policy), Err(IntegrityError::PolicyViolation(_))));
+
+  // Omitted timeVerified remains allowed when neither min nor max_age is configured.
+  let mut no_time_vsa = vsa_stmt.predicate.clone();
+  no_time_vsa.time_verified = None;
+  vsa_policy.verify_at(&no_time_vsa, ts - 10_000).unwrap();
+
+  #[cfg(feature = "ledger")]
+  {
+    use cordis_integrity::{
+      AttestationLogInclusion, IntegrityLedger, VerifyPolicy, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa, verify_slsa_provenance_v1_with_log_inclusion,
+      verify_slsa_vsa_v1_with_log_inclusion,
+    };
+
+    let log_signer = kp(212);
+    let witness = kp(213);
+    let mut witness_store = TrustStore::new();
+    witness_store.insert_with_roles(witness.public_key().clone(), KeyRoles::WITNESS).unwrap();
+
+    let mut ledger = IntegrityLedger::new();
+    let (_, _, prov_entry) = anchor_verified_slsa_provenance(&mut ledger, &prov_env, &store, KeyRoles::WASM_PLUGIN, ts, None, artifact, &prov_policy).unwrap();
+    let prov_entry = prov_entry.clone();
+    let (_, _, vsa_entry) = anchor_verified_slsa_vsa(&mut ledger, &vsa_env, &store, KeyRoles::WASM_PLUGIN, ts, None, artifact, &vsa_policy).unwrap();
+    let vsa_entry = vsa_entry.clone();
+
+    let prov_proof = ledger.merkle_inclusion_proof(prov_entry.seq).unwrap();
+    let vsa_proof = ledger.merkle_inclusion_proof(vsa_entry.seq).unwrap();
+    let mut early_cp = ledger.sign_checkpoint_deterministic(log_signer.secret_key()).unwrap();
+    early_cp.cosign(witness.secret_key(), "w1", ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1).unwrap();
+    let cp_policy = VerifyPolicy::with_public_key(log_signer.public_key()).with_witness_store(&witness_store).with_min_witnesses(1).at(ts + 1_000);
+
+    let prov_inc = AttestationLogInclusion { entry: &prov_entry, inclusion_proof: &prov_proof, checkpoint: &early_cp, checkpoint_policy: &cp_policy };
+    let vsa_inc = AttestationLogInclusion { entry: &vsa_entry, inclusion_proof: &vsa_proof, checkpoint: &early_cp, checkpoint_policy: &cp_policy };
+    assert!(matches!(verify_slsa_provenance_v1_with_log_inclusion(&prov_env, &store, KeyRoles::WASM_PLUGIN, None, artifact, &prov_policy, &prov_inc), Err(IntegrityError::PolicyViolation(_))));
+    assert!(matches!(verify_slsa_vsa_v1_with_log_inclusion(&vsa_env, &store, KeyRoles::WASM_PLUGIN, None, artifact, &vsa_policy, &vsa_inc), Err(IntegrityError::PolicyViolation(_))));
+  }
+}
+
+#[test]
+fn sha384_and_sha512_bytes_match_fips_180_4_vectors() {
+  use cordis_integrity::{encode_hex_lower, sha384_bytes, sha512_bytes};
+
+  let sha384_vectors: &[(&[u8], &str)] = &[
+    (b"", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"),
+    (b"abc", "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+    (
+      b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+      "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039",
+    ),
+  ];
+  for &(input, expected_hex) in sha384_vectors {
+    assert_eq!(encode_hex_lower(&sha384_bytes(input)), expected_hex);
+  }
+  assert_eq!(encode_hex_lower(&sha384_bytes(&[b'a'; 111])), "3c37955051cb5c3026f94d551d5b5e2ac38d572ae4e07172085fed81f8466b8f90dc23a8ffcdea0b8d8e58e8fdacc80a");
+  assert_eq!(encode_hex_lower(&sha384_bytes(&[b'a'; 112])), "187d4e07cb306103c69967bf544d0dfbe9042577599c73c330abc0cb64c61236d5ed565ee19119d8c31779a38f791fcd");
+  assert_eq!(encode_hex_lower(&sha384_bytes(&[b'a'; 128])), "edb12730a366098b3b2beac75a3bef1b0969b15c48e2163c23d96994f8d1bef760c7e27f3c464d3829f56c0d53808b0b");
+
+  let sha512_vectors: &[(&[u8], &str)] = &[
+    (b"", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"),
+    (b"abc", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+    (
+      b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+      "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909",
+    ),
+  ];
+  for &(input, expected_hex) in sha512_vectors {
+    assert_eq!(encode_hex_lower(&sha512_bytes(input)), expected_hex);
+  }
+  assert_eq!(encode_hex_lower(&sha512_bytes(&[b'a'; 111])), "fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2");
+  assert_eq!(encode_hex_lower(&sha512_bytes(&[b'a'; 112])), "c01d080efd492776a1c43bd23dd99d0a2e626d481e16782e75d54c2503b5dc32bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca");
+  assert_eq!(encode_hex_lower(&sha512_bytes(&[b'a'; 128])), "b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a243667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321");
+}
+
+#[test]
+fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
+  use cordis_integrity::{
+    SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, encode_hex_lower, sha256_bytes, sha384_bytes, sha512_bytes,
+    verify_slsa_provenance_v1_at, verify_slsa_vsa_v1_at,
+  };
+
+  let artifact = b"\x00asm\x01\x00\x00\x00standard-in-toto-sha384-sha512-artifact";
+  let art_b = b"second-sha384-sha512-artifact";
+  let actual_sha256_hex = encode_hex_lower(&sha256_bytes(artifact));
+  let actual_sha384 = sha384_bytes(artifact);
+  let actual_sha384_hex = encode_hex_lower(&actual_sha384);
+  let actual_sha512 = sha512_bytes(artifact);
+  let actual_sha512_hex = encode_hex_lower(&actual_sha512);
+
+  // ResourceDescriptor::with_sha384, verify_sha384, and verify_digest.
+  let rd384 = ResourceDescriptor::with_sha384("plugin.wasm", actual_sha384);
+  rd384.verify_sha384(artifact).unwrap();
+  rd384.verify_digest(artifact).unwrap();
+  assert!(matches!(rd384.verify_sha512(artifact), Err(IntegrityError::Serialization(_))));
+  match rd384.verify_sha384(b"tampered") {
+    Err(IntegrityError::Sha384DigestMismatch { label, expected, actual }) => {
+      assert_eq!(label, "plugin.wasm");
+      assert_eq!(expected, actual_sha384_hex);
+      assert_eq!(actual, encode_hex_lower(&sha384_bytes(b"tampered")));
+    }
+    other => panic!("expected Sha384DigestMismatch, got {other:?}"),
+  }
+  assert!(matches!(rd384.verify_digest(b"tampered"), Err(IntegrityError::Sha384DigestMismatch { .. })));
+
+  // ResourceDescriptor::with_sha512, verify_sha512, and verify_digest.
+  let rd512 = ResourceDescriptor::with_sha512("plugin.wasm", actual_sha512);
+  rd512.verify_sha512(artifact).unwrap();
+  rd512.verify_digest(artifact).unwrap();
+  assert!(matches!(rd512.verify_sha384(artifact), Err(IntegrityError::Serialization(_))));
+  match rd512.verify_sha512(b"tampered") {
+    Err(IntegrityError::Sha512DigestMismatch { label, expected, actual }) => {
+      assert_eq!(label, "plugin.wasm");
+      assert_eq!(expected, actual_sha512_hex);
+      assert_eq!(actual, encode_hex_lower(&sha512_bytes(b"tampered")));
+    }
+    other => panic!("expected Sha512DigestMismatch, got {other:?}"),
+  }
+  assert!(matches!(rd512.verify_digest(b"tampered"), Err(IntegrityError::Sha512DigestMismatch { .. })));
+
+  // All 4 digests present together pass when all valid, and tampering ANY ONE fails without short-circuiting.
+  let mut all_four = ResourceDescriptor::with_blake3("plugin.wasm", blake3_hash(artifact));
+  all_four.digest.insert("sha256".to_owned(), actual_sha256_hex.clone());
+  all_four.digest.insert("sha384".to_owned(), actual_sha384_hex.clone());
+  all_four.digest.insert("sha512".to_owned(), actual_sha512_hex.clone());
+  all_four.verify_digest(artifact).unwrap();
+
+  let mut bad_384 = all_four.clone();
+  bad_384.digest.insert("sha384".to_owned(), "0".repeat(96));
+  assert!(matches!(bad_384.verify_digest(artifact), Err(IntegrityError::Sha384DigestMismatch { .. })));
+
+  let mut bad_512 = all_four.clone();
+  bad_512.digest.insert("sha512".to_owned(), "0".repeat(128));
+  assert!(matches!(bad_512.verify_digest(artifact), Err(IntegrityError::Sha512DigestMismatch { .. })));
+
+  let mut bad_256 = all_four.clone();
+  bad_256.digest.insert("sha256".to_owned(), "0".repeat(64));
+  assert!(matches!(bad_256.verify_digest(artifact), Err(IntegrityError::Sha256DigestMismatch { .. })));
+
+  let mut bad_b3 = all_four.clone();
+  bad_b3.digest.insert("blake3".to_owned(), "0".repeat(64));
+  assert!(matches!(bad_b3.verify_digest(artifact), Err(IntegrityError::DigestMismatch { .. })));
+
+  // Multi-subject InTotoStatement verify_subject_sha384 & verify_subject_sha512.
+  let multi = InTotoStatement::new(
+    vec![ResourceDescriptor::with_sha384("a.wasm", actual_sha384), ResourceDescriptor::with_sha512("b.wasm", sha512_bytes(art_b))],
+    "https://example.com/pred/v1",
+    serde_json::json!({}),
+  );
+  multi.verify_subject_sha384(Some("a.wasm"), artifact).unwrap();
+  multi.verify_subject_sha512(Some("b.wasm"), art_b).unwrap();
+  multi.verify_subject_digest(Some("a.wasm"), artifact).unwrap();
+  multi.verify_subject_digest(Some("b.wasm"), art_b).unwrap();
+  assert!(matches!(multi.verify_subject_sha384(Some("a.wasm"), art_b), Err(IntegrityError::Sha384DigestMismatch { .. })));
+  assert!(matches!(multi.verify_subject_sha512(Some("b.wasm"), artifact), Err(IntegrityError::Sha512DigestMismatch { .. })));
+
+  // End-to-end DSSE-signed SLSA Provenance v1.0 and SLSA VSA v1.0 with sha384-only and sha512-only subjects.
+  let signer = kp(214);
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  let now_secs = 1_767_225_700u64;
+
+  let prov_policy = SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1").allow_build_type("https://cordis.dev/build/wasm-plugin/v1");
+  for (subject, expected_mismatch) in
+    [(ResourceDescriptor::with_sha384("cordis-plugin.wasm", actual_sha384), "sha384"), (ResourceDescriptor::with_sha512("cordis-plugin.wasm", actual_sha512), "sha512")]
+  {
+    let mut prov_stmt = sample_slsa_statement(artifact);
+    prov_stmt.subject = vec![subject.clone()];
+    let prov_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &prov_stmt).unwrap();
+    let (kid, verified) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), artifact, &prov_policy).unwrap();
+    assert_eq!(kid, signer.public_key().key_id());
+    assert_eq!(verified, prov_stmt);
+
+    let tampered = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now_secs, Some("cordis-plugin.wasm"), b"tampered", &prov_policy);
+    match expected_mismatch {
+      "sha384" => assert!(matches!(tampered, Err(IntegrityError::Sha384DigestMismatch { .. }))),
+      "sha512" => assert!(matches!(tampered, Err(IntegrityError::Sha512DigestMismatch { .. }))),
+      _ => unreachable!(),
+    }
+
+    let vsa_stmt = InTotoStatement::new(
+      vec![subject],
+      SLSA_VSA_V1_PREDICATE_TYPE,
+      SlsaVerificationSummaryV1 {
+        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+        time_verified: Some("2026-01-01T00:01:00Z".to_owned()),
+        resource_uri: Some("https://cordis.dev/releases/cordis-plugin.wasm".to_owned()),
+        policy: None,
+        input_attestations: Vec::new(),
+        verification_result: SlsaVerificationResult::Passed,
+        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+        dependency_levels: BTreeMap::new(),
+        slsa_version: Some("1.0".to_owned()),
+      },
+    );
+    let vsa_env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &vsa_stmt).unwrap();
+    let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
+    verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &vsa_policy).unwrap();
+    let vsa_tampered = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, b"tampered", &vsa_policy);
+    match expected_mismatch {
+      "sha384" => assert!(matches!(vsa_tampered, Err(IntegrityError::Sha384DigestMismatch { .. }))),
+      "sha512" => assert!(matches!(vsa_tampered, Err(IntegrityError::Sha512DigestMismatch { .. }))),
+      _ => unreachable!(),
+    }
   }
 }

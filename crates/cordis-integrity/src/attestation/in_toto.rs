@@ -7,7 +7,7 @@ use super::{
 use crate::codec::{decode_hex_array, encode_hex_lower};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashSet;
-use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32, sha256_bytes};
+use crate::hash::{Blake3Hash, SHA256_HASH_LEN, SHA384_HASH_LEN, SHA512_HASH_LEN, blake3_hash, constant_time_eq_bytes, sha256_bytes, sha384_bytes, sha512_bytes};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -84,8 +84,16 @@ impl ResourceDescriptor {
     Self::with_digest(name, "blake3", digest.to_hex())
   }
 
-  pub fn with_sha256(name: impl Into<String>, digest: [u8; 32]) -> Self {
+  pub fn with_sha256(name: impl Into<String>, digest: [u8; SHA256_HASH_LEN]) -> Self {
     Self::with_digest(name, "sha256", encode_hex_lower(&digest))
+  }
+
+  pub fn with_sha384(name: impl Into<String>, digest: [u8; SHA384_HASH_LEN]) -> Self {
+    Self::with_digest(name, "sha384", encode_hex_lower(&digest))
+  }
+
+  pub fn with_sha512(name: impl Into<String>, digest: [u8; SHA512_HASH_LEN]) -> Self {
+    Self::with_digest(name, "sha512", encode_hex_lower(&digest))
   }
 
   fn validate_present_digests(&self) -> Result<(), IntegrityError> {
@@ -172,15 +180,22 @@ impl ResourceDescriptor {
     check_digest(self.name.as_deref().unwrap_or("in-toto subject"), expected, actual)
   }
 
+  fn verify_sha_digest<const N: usize>(&self, alg: &'static str, actual: [u8; N], mismatch: fn(String, String, String) -> IntegrityError) -> Result<(), IntegrityError> {
+    let hex = self.digest.get(alg).ok_or_else(|| ser_err(format!("in-toto subject missing {alg} digest")))?;
+    let expected = decode_hex_array::<N>(hex).map_err(|e| IntegrityError::InvalidHex(format!("invalid {alg} subject digest hex: {e}")))?;
+    if constant_time_eq_bytes(&expected, &actual) { Ok(()) } else { Err(mismatch(self.name.as_deref().unwrap_or("in-toto subject").into(), hex.clone(), encode_hex_lower(&actual))) }
+  }
+
   fn verify_sha256_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
-    let hex = self.digest.get("sha256").ok_or_else(|| ser_err("in-toto subject missing sha256 digest"))?;
-    let expected = decode_hex_array::<32>(hex).map_err(|e| IntegrityError::InvalidHex(format!("invalid sha256 subject digest hex: {e}")))?;
-    let actual = sha256_bytes(artifact_bytes);
-    if constant_time_eq_32(&expected, &actual) {
-      Ok(())
-    } else {
-      Err(IntegrityError::Sha256DigestMismatch { label: self.name.as_deref().unwrap_or("in-toto subject").into(), expected: hex.clone(), actual: encode_hex_lower(&actual) })
-    }
+    self.verify_sha_digest("sha256", sha256_bytes(artifact_bytes), |label, expected, actual| IntegrityError::Sha256DigestMismatch { label, expected, actual })
+  }
+
+  fn verify_sha384_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.verify_sha_digest("sha384", sha384_bytes(artifact_bytes), |label, expected, actual| IntegrityError::Sha384DigestMismatch { label, expected, actual })
+  }
+
+  fn verify_sha512_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.verify_sha_digest("sha512", sha512_bytes(artifact_bytes), |label, expected, actual| IntegrityError::Sha512DigestMismatch { label, expected, actual })
   }
 
   fn verify_digest_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
@@ -193,8 +208,16 @@ impl ResourceDescriptor {
       self.verify_sha256_validated(artifact_bytes)?;
       verified_any = true;
     }
+    if self.digest.contains_key("sha384") {
+      self.verify_sha384_validated(artifact_bytes)?;
+      verified_any = true;
+    }
+    if self.digest.contains_key("sha512") {
+      self.verify_sha512_validated(artifact_bytes)?;
+      verified_any = true;
+    }
     if !verified_any {
-      return Err(ser_err("in-toto subject missing supported digest (blake3 or sha256)"));
+      return Err(ser_err("in-toto subject missing supported digest (blake3, sha256, sha384, or sha512)"));
     }
     Ok(())
   }
@@ -211,8 +234,20 @@ impl ResourceDescriptor {
     self.verify_sha256_validated(artifact_bytes)
   }
 
+  /// Validates all digests on this descriptor and verifies its `sha384` digest against `artifact_bytes`.
+  pub fn verify_sha384(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate_digests()?;
+    self.verify_sha384_validated(artifact_bytes)
+  }
+
+  /// Validates all digests on this descriptor and verifies its `sha512` digest against `artifact_bytes`.
+  pub fn verify_sha512(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate_digests()?;
+    self.verify_sha512_validated(artifact_bytes)
+  }
+
   /// Validates all digests on this descriptor and verifies all present supported digests
-  /// (`blake3` and/or `sha256`) against `artifact_bytes`.
+  /// (`blake3`, `sha256`, `sha384`, and/or `sha512`) against `artifact_bytes`.
   pub fn verify_digest(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate_digests()?;
     self.verify_digest_validated(artifact_bytes)
@@ -300,8 +335,20 @@ impl<P> InTotoStatement<P> {
     self.find_subject(subject_name)?.verify_sha256_validated(artifact_bytes)
   }
 
-  /// Validates the statement and verifies that all present supported digests (`blake3` and/or
-  /// `sha256`) on the matching subject match `artifact_bytes`.
+  /// Validates the statement and verifies that the matching subject's `sha384` digest equals `sha384_bytes(artifact_bytes)`.
+  pub fn verify_subject_sha384(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate()?;
+    self.find_subject(subject_name)?.verify_sha384_validated(artifact_bytes)
+  }
+
+  /// Validates the statement and verifies that the matching subject's `sha512` digest equals `sha512_bytes(artifact_bytes)`.
+  pub fn verify_subject_sha512(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate()?;
+    self.find_subject(subject_name)?.verify_sha512_validated(artifact_bytes)
+  }
+
+  /// Validates the statement and verifies that all present supported digests (`blake3`, `sha256`,
+  /// `sha384`, and/or `sha512`) on the matching subject match `artifact_bytes`.
   pub fn verify_subject_digest(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate()?;
     self.verify_subject_digest_validated(subject_name, artifact_bytes)

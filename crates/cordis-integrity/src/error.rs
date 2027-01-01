@@ -99,6 +99,16 @@ pub enum IntegrityError {
     expected: String,
     actual: String,
   },
+  Sha384DigestMismatch {
+    label: String,
+    expected: String,
+    actual: String,
+  },
+  Sha512DigestMismatch {
+    label: String,
+    expected: String,
+    actual: String,
+  },
   LimitExceeded {
     kind: &'static str,
     limit: usize,
@@ -146,6 +156,8 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
   Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
   Self::Sha256DigestMismatch { label, expected, actual } => write!(f, "SHA-256 digest mismatch for {label}: expected {expected}, got {actual}"),
+  Self::Sha384DigestMismatch { label, expected, actual } => write!(f, "SHA-384 digest mismatch for {label}: expected {expected}, got {actual}"),
+  Self::Sha512DigestMismatch { label, expected, actual } => write!(f, "SHA-512 digest mismatch for {label}: expected {expected}, got {actual}"),
   Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
   Self::PolicyViolation(m) => write!(f, "integrity policy violation: {m}"),
   Self::Io { path, message } => write!(f, "I/O error for {path}: {message}"),
