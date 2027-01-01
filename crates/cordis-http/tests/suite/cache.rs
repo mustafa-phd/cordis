@@ -578,3 +578,129 @@ async fn cache_sharded_memory_store_concurrent_and_tiny_caps() {
   }
   assert!(store.len() <= 32);
 }
+
+#[tokio::test]
+async fn revalidate_304_no_store_evicts_cached_entry() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |url, init, n| match (url.path(), n) {
+    ("/stale", 0) => Ok(HttpResponse::new(200, "OK", "revoked-stale-body").with_header("cache-control", "max-age=0").with_header("etag", "\"s1\"")),
+    ("/stale", 1) => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"s1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "no-store"))
+    }
+    ("/stale", _) => {
+      assert!(init.headers.get("if-none-match").is_none(), "evicted entry must not send stale ETag");
+      Ok(HttpResponse::new(200, "OK", "fresh-after-evict-stale").with_header("cache-control", "no-store"))
+    }
+    ("/fresh", 3) => Ok(HttpResponse::new(200, "OK", "revoked-fresh-body").with_header("cache-control", "max-age=300").with_header("etag", "\"f1\"")),
+    ("/fresh", 4) => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"f1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "no-store"))
+    }
+    ("/fresh", _) => Ok(HttpResponse::new(200, "OK", "fresh-after-evict-fresh").with_header("cache-control", "no-store")),
+    _ => panic!("unexpected call {n} for {}", url.path()),
+  });
+
+  // Case 1: Stale entry (max-age=0) revalidates with 304 Cache-Control: no-store.
+  assert_eq!(http.get("http://evict304.test/stale").send().await.unwrap().text().await.unwrap(), "revoked-stale-body");
+  assert_eq!(store.len(), 1);
+
+  let reval = http.get("http://evict304.test/stale").send().await.unwrap();
+  assert_eq!(reval.status, 200);
+  assert_eq!(reval.headers.get("cache-control"), Some("no-store"));
+  assert_eq!(reval.text().await.unwrap(), "revoked-stale-body");
+  assert!(store.is_empty(), "304 with Cache-Control: no-store must evict cached entry");
+
+  // Subsequent only-if-cached (even with max-stale) must return 504 without hitting transport.
+  let err = http.get("http://evict304.test/stale").header("cache-control", "max-stale").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(err.status(), Some(504));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Subsequent max-stale request must not serve the revoked body; it must fetch from origin.
+  let after = http.get("http://evict304.test/stale").header("cache-control", "max-stale").send().await.unwrap();
+  assert_eq!(after.text().await.unwrap(), "fresh-after-evict-stale");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Case 2: Fresh entry (max-age=300) revalidated via no-cache receives 304 Cache-Control: no-store.
+  assert_eq!(http.get("http://evict304.test/fresh").send().await.unwrap().text().await.unwrap(), "revoked-fresh-body");
+  assert_eq!(store.len(), 1);
+
+  let reval_fresh = http.get("http://evict304.test/fresh").header("cache-control", "no-cache").send().await.unwrap();
+  assert_eq!(reval_fresh.status, 200);
+  assert_eq!(reval_fresh.text().await.unwrap(), "revoked-fresh-body");
+  assert!(store.is_empty(), "304 no-store on fresh entry must evict cached entry");
+
+  let err_fresh = http.get("http://evict304.test/fresh").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(err_fresh.status(), Some(504));
+  assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+  let after_fresh = http.get("http://evict304.test/fresh").header("cache-control", "max-stale").send().await.unwrap();
+  assert_eq!(after_fresh.text().await.unwrap(), "fresh-after-evict-fresh");
+  assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn revalidate_304_private_on_shared_cache_evicts_entry() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new().shared(true)).cache_store(Arc::new(store.clone())), |_url, init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "public-v1").with_header("cache-control", "public, max-age=0").with_header("etag", "\"pub1\"")),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"pub1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "private, max-age=300"))
+    }
+    _ => Ok(HttpResponse::new(200, "OK", "origin-after-private").with_header("cache-control", "private")),
+  });
+
+  assert_eq!(http.get("http://shared304.test/doc").send().await.unwrap().text().await.unwrap(), "public-v1");
+  assert_eq!(store.len(), 1);
+
+  let reval = http.get("http://shared304.test/doc").send().await.unwrap();
+  assert_eq!(reval.status, 200);
+  assert_eq!(reval.headers.get("cache-control"), Some("private, max-age=300"));
+  assert_eq!(reval.text().await.unwrap(), "public-v1");
+  assert!(store.is_empty(), "304 with Cache-Control: private on shared cache must evict entry");
+
+  let err = http.get("http://shared304.test/doc").header("cache-control", "max-stale").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(err.status(), Some(504));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let after = http.get("http://shared304.test/doc").header("cache-control", "max-stale").send().await.unwrap();
+  assert_eq!(after.text().await.unwrap(), "origin-after-private");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn revalidate_304_vary_wildcard_evicts_entry() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |_url, init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "vary-v1").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\"")),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"v1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300").with_header("vary", "*"))
+    }
+    _ => Ok(HttpResponse::new(200, "OK", "origin-after-vary-star").with_header("vary", "*")),
+  });
+
+  assert_eq!(http.get("http://vary304.test/doc").send().await.unwrap().text().await.unwrap(), "vary-v1");
+  assert_eq!(store.len(), 1);
+
+  let reval = http.get("http://vary304.test/doc").send().await.unwrap();
+  assert_eq!(reval.status, 200);
+  assert_eq!(reval.headers.get("vary"), Some("*"));
+  assert_eq!(reval.text().await.unwrap(), "vary-v1");
+  assert!(store.is_empty(), "304 with Vary: * must evict cached entry");
+
+  let err = http.get("http://vary304.test/doc").header("cache-control", "max-stale").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(err.status(), Some(504));
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let after = http.get("http://vary304.test/doc").header("cache-control", "max-stale").send().await.unwrap();
+  assert_eq!(after.text().await.unwrap(), "origin-after-vary-star");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
