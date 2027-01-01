@@ -2,8 +2,8 @@ use super::{FromRequest, IntoErrorResponse, IntoResponse, Method, Request, Respo
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use cordis_integrity::{HeapTable, fxhash::fx_hash_str};
 
-type BoxedHandler = Box<dyn Fn(Request, Params) -> Response>;
-type BoxedMiddleware = Box<dyn Fn(Request, Next<'_>) -> Response>;
+type BoxedHandler<S> = Box<dyn Fn(Request, Params, &S) -> Response>;
+type BoxedMiddleware<S> = Box<dyn Fn(Request, Next<'_, S>) -> Response>;
 
 /// Named path parameters captured by [`Router`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,35 +33,41 @@ impl Params {
 }
 
 /// Continuation passed to [`Router`] middleware to invoke the next middleware or matched handler.
-pub struct Next<'a> {
-  router: &'a Router,
+pub struct Next<'a, S = ()> {
+  router: &'a Router<S>,
   index: usize,
   prev_path: &'a str,
 }
 
-impl Next<'_> {
+impl<S> Next<'_, S> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
     self.router.run_middleware(self.index, req, self.prev_path)
   }
+
+  /// Returns a shared reference to the [`Router`]'s state.
+  #[inline]
+  pub fn state(&self) -> &S {
+    &self.router.state
+  }
 }
 
-struct RouteHandler {
+struct RouteHandler<S> {
   method: Option<Method>,
   param_names: Box<[Box<str>]>,
-  handler: BoxedHandler,
+  handler: BoxedHandler<S>,
 }
 
-struct RouteNode {
+struct RouteNode<S> {
   id: usize,
-  static_children: HeapTable<Box<str>, RouteNode>,
-  param_child: Option<Box<RouteNode>>,
-  wildcard_child: Option<Box<RouteNode>>,
-  handlers: Vec<RouteHandler>,
+  static_children: HeapTable<Box<str>, RouteNode<S>>,
+  param_child: Option<Box<RouteNode<S>>>,
+  wildcard_child: Option<Box<RouteNode<S>>>,
+  handlers: Vec<RouteHandler<S>>,
 }
 
-impl RouteNode {
+impl<S> RouteNode<S> {
   fn new(id: usize) -> Self {
     Self { id, static_children: HeapTable::with_seed(0), param_child: None, wildcard_child: None, handlers: Vec::new() }
   }
@@ -73,19 +79,21 @@ impl RouteNode {
 }
 
 /// Zero-dependency, `#![no_std]` + `alloc` HTTP router with O(1) static dispatch,
-/// per-route parameter names, method backtracking, linear-time wildcard matching, and middleware.
-pub struct Router {
-  static_routes: HeapTable<Box<str>, Vec<RouteHandler>>,
-  root: RouteNode,
+/// per-route parameter names, method backtracking, linear-time wildcard matching,
+/// typed shared state, and middleware.
+pub struct Router<S = ()> {
+  state: S,
+  static_routes: HeapTable<Box<str>, Vec<RouteHandler<S>>>,
+  root: RouteNode<S>,
   node_count: usize,
   has_dynamic: bool,
   has_wildcard_children: bool,
-  middlewares: Vec<BoxedMiddleware>,
+  middlewares: Vec<BoxedMiddleware<S>>,
 }
 
-impl Default for Router {
+impl<S: Default> Default for Router<S> {
   fn default() -> Self {
-    Self { static_routes: HeapTable::with_seed(0), root: RouteNode::new(0), node_count: 1, has_dynamic: false, has_wildcard_children: false, middlewares: Vec::new() }
+    Self::with_state(S::default())
   }
 }
 
@@ -332,7 +340,7 @@ fn normalize_request_in_place(req: &mut Request) -> Result<(), ()> {
   Ok(())
 }
 
-fn insert_handler(handlers: &mut Vec<RouteHandler>, method: Option<Method>, param_names: Box<[Box<str>]>, handler: BoxedHandler) {
+fn insert_handler<S>(handlers: &mut Vec<RouteHandler<S>>, method: Option<Method>, param_names: Box<[Box<str>]>, handler: BoxedHandler<S>) {
   if let Some(existing) = handlers.iter_mut().find(|h| h.method == method) {
     existing.param_names = param_names;
     existing.handler = handler;
@@ -342,7 +350,7 @@ fn insert_handler(handlers: &mut Vec<RouteHandler>, method: Option<Method>, para
 }
 
 #[inline]
-fn find_handler<'a>(handlers: &'a [RouteHandler], method: &Method) -> Option<&'a RouteHandler> {
+fn find_handler<'a, S>(handlers: &'a [RouteHandler<S>], method: &Method) -> Option<&'a RouteHandler<S>> {
   if let Some(h) = handlers.iter().find(|h| h.method.as_ref() == Some(method)) {
     return Some(h);
   }
@@ -354,7 +362,7 @@ fn find_handler<'a>(handlers: &'a [RouteHandler], method: &Method) -> Option<&'a
   handlers.iter().find(|h| h.method.is_none())
 }
 
-fn record_allowed<'a>(handlers: &'a [RouteHandler], allowed: &mut Option<BTreeSet<&'a str>>) {
+fn record_allowed<'a, S>(handlers: &'a [RouteHandler<S>], allowed: &mut Option<BTreeSet<&'a str>>) {
   if handlers.is_empty() {
     return;
   }
@@ -403,9 +411,9 @@ fn build_params(param_names: &[Box<str>], captures: &[Capture<'_>]) -> Params {
   Params { entries }
 }
 
-fn match_dynamic<'a, 'p>(
-  node: &'a RouteNode, segs: &'p [&'p str], offset: usize, method: &Method, captures: &mut Vec<Capture<'p>>, allowed: &mut Option<BTreeSet<&'a str>>, cache: &mut Option<MatchCache>,
-) -> Option<&'a RouteHandler> {
+fn match_dynamic<'a, 'p, S>(
+  node: &'a RouteNode<S>, segs: &'p [&'p str], offset: usize, method: &Method, captures: &mut Vec<Capture<'p>>, allowed: &mut Option<BTreeSet<&'a str>>, cache: &mut Option<MatchCache>,
+) -> Option<&'a RouteHandler<S>> {
   if let Some(c) = cache.as_ref()
     && c.is_node_failed(node.id, offset)
   {
@@ -470,23 +478,31 @@ fn match_dynamic<'a, 'p>(
   None
 }
 
-impl Router {
+impl Router<()> {
   pub fn new() -> Self {
-    Self::default()
+    Self::with_state(())
+  }
+}
+
+impl<S> Router<S> {
+  /// Creates a new [`Router`] carrying shared application `state`.
+  pub fn with_state(state: S) -> Self {
+    Self { state, static_routes: HeapTable::with_seed(0), root: RouteNode::new(0), node_count: 1, has_dynamic: false, has_wildcard_children: false, middlewares: Vec::new() }
+  }
+
+  /// Returns a shared reference to the router's state.
+  #[inline]
+  pub fn state(&self) -> &S {
+    &self.state
   }
 
   #[inline]
-  fn lookup_static_canonical(&self, canonical_path: &str) -> Option<&[RouteHandler]> {
+  fn lookup_static_canonical(&self, canonical_path: &str) -> Option<&[RouteHandler<S>]> {
     self.static_routes.get_by_hash(fx_hash_str(canonical_path), |k| &**k == canonical_path).map(Vec::as_slice)
   }
 
-  fn register<F, R>(&mut self, method: Option<Method>, pattern: &str, handler: F) -> &mut Self
-  where
-    F: Fn(Request, Params) -> R + 'static,
-    R: IntoResponse,
-  {
+  fn register_boxed(&mut self, method: Option<Method>, pattern: &str, boxed: BoxedHandler<S>) -> &mut Self {
     let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let boxed: BoxedHandler = Box::new(move |req, params| handler(req, params).into_response());
     let is_dynamic = segs.iter().any(|s| s.starts_with(':') || s.starts_with('*'));
     if !is_dynamic {
       let key = canonical_static_path(&segs);
@@ -540,6 +556,14 @@ impl Router {
     self
   }
 
+  fn register<F, R>(&mut self, method: Option<Method>, pattern: &str, handler: F) -> &mut Self
+  where
+    F: Fn(Request, Params) -> R + 'static,
+    R: IntoResponse,
+  {
+    self.register_boxed(method, pattern, Box::new(move |req, params, _state| handler(req, params).into_response()))
+  }
+
   /// Registers a handler for a specific HTTP [`Method`] and path pattern.
   pub fn route<F, R>(&mut self, method: Method, pattern: &str, handler: F) -> &mut Self
   where
@@ -549,17 +573,21 @@ impl Router {
     self.register(Some(method), pattern, handler)
   }
 
-  /// Registers a typed handler that extracts `T: FromRequest` before invoking `handler`.
+  /// Registers a typed handler that extracts `T: FromRequest<S>` before invoking `handler`.
   pub fn route_typed<T, F, R>(&mut self, method: Method, pattern: &str, handler: F) -> &mut Self
   where
-    T: FromRequest,
+    T: FromRequest<S>,
     F: Fn(T) -> R + 'static,
     R: IntoResponse,
   {
-    self.route(method, pattern, move |req, params| match T::from_request_owned(req, params) {
-      Ok(extracted) => handler(extracted).into_response(),
-      Err(err) => err.into_error_response(),
-    })
+    self.register_boxed(
+      Some(method),
+      pattern,
+      Box::new(move |req, params, state| match T::from_request_owned(req, params, state) {
+        Ok(extracted) => handler(extracted).into_response(),
+        Err(err) => err.into_error_response(),
+      }),
+    )
   }
 
   /// Registers a fallback handler matching any HTTP method for `pattern`.
@@ -574,7 +602,7 @@ impl Router {
   /// Appends a middleware to the router's execution chain (first registered is outermost).
   pub fn middleware<F, R>(&mut self, mw: F) -> &mut Self
   where
-    F: Fn(Request, Next<'_>) -> R + 'static,
+    F: Fn(Request, Next<'_, S>) -> R + 'static,
     R: IntoResponse,
   {
     self.middlewares.push(Box::new(move |req, next| mw(req, next).into_response()));
@@ -597,7 +625,7 @@ impl Router {
     let mut allowed: Option<BTreeSet<&str>> = None;
     if let Some(static_handlers) = self.lookup_static_canonical(normalized) {
       if let Some(handler) = find_handler(static_handlers, &req.method) {
-        return (handler.handler)(req, Params::default());
+        return (handler.handler)(req, Params::default(), &self.state);
       }
       record_allowed(static_handlers, &mut allowed);
     }
@@ -624,7 +652,7 @@ impl Router {
       let mut cache = self.has_wildcard_children.then(|| MatchCache::new(self.node_count, segs.len()));
       if let Some(handler) = match_dynamic(&self.root, segs, 0, &req.method, &mut captures, &mut allowed, &mut cache) {
         let params = build_params(&handler.param_names, &captures);
-        return (handler.handler)(req, params);
+        return (handler.handler)(req, params, &self.state);
       }
     }
 
@@ -657,7 +685,7 @@ impl Router {
 
 macro_rules! impl_router_methods {
   ($($fn:ident => $variant:ident),+ $(,)?) => {
-    impl Router {
+    impl<S> Router<S> {
       $(
         pub fn $fn<F, R>(&mut self, pattern: &str, handler: F) -> &mut Self
         where
