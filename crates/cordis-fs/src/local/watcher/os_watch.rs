@@ -111,6 +111,13 @@ fn resolve_confined_in_cap(root_cap: &CapDir, canon_root: &Path, path: &Path) ->
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_confined_dir_path(canon_root: &Path, path: &Path) -> Option<PathBuf> {
+  let root_cap = open_dir_nofollow(canon_root).ok()?;
+  let (canon, meta) = resolve_confined_in_cap(&root_cap, canon_root, path)?;
+  (meta.is_dir() && (canon == path || !path.starts_with(&canon))).then_some(canon)
+}
+
+#[cfg(target_os = "linux")]
 fn open_confined_dir(canon_root: &Path, path: &Path) -> Option<(PathBuf, CapDir)> {
   let root_cap = open_dir_nofollow(canon_root).ok()?;
   let rel = path.strip_prefix(canon_root).ok()?;
@@ -1320,9 +1327,45 @@ impl OsWatchTable {
     res
   }
 
+  #[cfg(target_os = "linux")]
+  fn reconcile_confined_watches_linux(&mut self, root: &Path) {
+    if self.mode != NativeMode::FollowConfined {
+      return;
+    }
+    let stale: Vec<(PathBuf, i32)> = self
+      .os_dirs
+      .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
+      .take_while(|(p, _)| p.starts_with(root))
+      .filter(|(p, _)| !self.refs.confine_root_for(p).is_some_and(|conf| resolve_confined_dir_path(&conf, p).is_some()))
+      .map(|(p, &wd)| (p.clone(), wd))
+      .collect();
+    if !stale.is_empty() {
+      self.detach_wds_linux(stale, true);
+    }
+    if self.pending_watch.overlaps(root) {
+      let mut drained = Vec::new();
+      self.pending_watch.drain_subtree(root, &mut drained);
+      for p in drained {
+        if self.refs.is_covered_recursive(&p) && self.refs.confine_root_for(&p).is_some_and(|conf| resolve_confined_dir_path(&conf, &p).is_some()) {
+          self.pending_watch.push(p);
+        }
+      }
+    }
+    if self.refs.is_covered_recursive(root) {
+      let next_conf = self.refs.confine_root_for(root);
+      match self.watch_tree_linux(root, next_conf.as_deref()) {
+        Ok(()) => {}
+        Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => self.nospc_paths.push(root.to_path_buf()),
+        Err(_) => {}
+      }
+    }
+  }
+
   pub(super) fn add(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> notify::Result<()> {
     let covered = self.refs.has_recursive_ancestor(root);
     let effective_rec = recursive || covered;
+    #[cfg(target_os = "linux")]
+    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
     #[cfg(target_os = "linux")]
     let effective_conf = (self.mode == NativeMode::FollowConfined).then_some(confine_root).flatten();
     if let Some((needs_upgrade, _want_rec)) = self.refs.get(root).map(|rc| (recursive && rc.recursive == 0, effective_rec || rc.recursive > 0)) {
@@ -1343,6 +1386,10 @@ impl OsWatchTable {
         self.restore_linux_watch_if_stale(root, _want_rec, effective_conf)?;
       }
       self.refs.record_add(root, recursive, confine_root);
+      #[cfg(target_os = "linux")]
+      if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+        self.reconcile_confined_watches_linux(root);
+      }
       return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -1361,61 +1408,72 @@ impl OsWatchTable {
       self.nw.watch(root, if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive })?;
     }
     self.refs.record_add(root, recursive, confine_root);
+    #[cfg(target_os = "linux")]
+    if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+      self.reconcile_confined_watches_linux(root);
+    }
     Ok(())
   }
 
   pub(super) fn remove(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> notify::Result<()> {
+    #[cfg(target_os = "linux")]
+    let prev_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
     let (action, covered) = self.refs.decrement(root, recursive, confine_root);
-    match action {
+    let res = match action {
       RemoveAction::None => Ok(()),
       RemoveAction::Unwatch => {
-        if covered {
-          return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-          if let Some(wd) = self.os_dirs.remove(root) {
-            self.detach_wd_linux(root, wd);
+        if !covered {
+          #[cfg(target_os = "linux")]
+          {
+            if let Some(wd) = self.os_dirs.remove(root) {
+              self.detach_wd_linux(root, wd);
+            }
+            if recursive {
+              self.queue_prune_linux(root);
+            }
           }
-          if recursive {
-            self.queue_prune_linux(root);
-          }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-          let _ = self.nw.unwatch(root);
-          if recursive {
-            reassert_descendants(&self.refs, &mut self.nw, root);
+          #[cfg(not(target_os = "linux"))]
+          {
+            let _ = self.nw.unwatch(root);
+            if recursive {
+              reassert_descendants(&self.refs, &mut self.nw, root);
+            }
           }
         }
         Ok(())
       }
       RemoveAction::Downgrade => {
         if covered {
-          return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-          let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
-          let res = self.watch_single_linux(root, confine_root.as_deref());
-          if res.is_err() {
-            self.refs.remove_entry(root);
+          Ok(())
+        } else {
+          #[cfg(target_os = "linux")]
+          {
+            let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
+            let res = self.watch_single_linux(root, confine_root.as_deref());
+            if res.is_err() {
+              self.refs.remove_entry(root);
+            }
+            self.queue_prune_linux(root);
+            res
           }
-          self.queue_prune_linux(root);
-          res
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-          let _ = self.nw.unwatch(root);
-          let res = self.nw.watch(root, RecursiveMode::NonRecursive);
-          if res.is_err() {
-            self.refs.remove_entry(root);
+          #[cfg(not(target_os = "linux"))]
+          {
+            let _ = self.nw.unwatch(root);
+            let res = self.nw.watch(root, RecursiveMode::NonRecursive);
+            if res.is_err() {
+              self.refs.remove_entry(root);
+            }
+            reassert_descendants(&self.refs, &mut self.nw, root);
+            res
           }
-          reassert_descendants(&self.refs, &mut self.nw, root);
-          res
         }
       }
+    };
+    #[cfg(target_os = "linux")]
+    if self.mode == NativeMode::FollowConfined && self.refs.confine_root_for(root) != prev_conf {
+      self.reconcile_confined_watches_linux(root);
     }
+    res
   }
 }
 

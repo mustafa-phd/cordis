@@ -9,6 +9,7 @@ pub enum FsErrorCode {
   AlreadyExists,
   NotADirectory,
   IsADirectory,
+  NotALink,
   DirectoryNotEmpty,
   PermissionDenied,
   InterceptDenied,
@@ -87,7 +88,7 @@ impl From<FsError> for std::io::Error {
       FsErrorCode::Busy => ErrorKind::ResourceBusy,
       FsErrorCode::CrossesDevices => ErrorKind::CrossesDevices,
       FsErrorCode::NotSupported | FsErrorCode::NoProvider => ErrorKind::Unsupported,
-      FsErrorCode::InvalidPath => ErrorKind::InvalidInput,
+      FsErrorCode::InvalidPath | FsErrorCode::NotALink => ErrorKind::InvalidInput,
       FsErrorCode::VersionMismatch | FsErrorCode::Unknown => ErrorKind::Other,
     };
     Self::new(kind, err)

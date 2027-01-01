@@ -152,7 +152,7 @@ impl FsProvider for MemoryFs {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
       match &st.require_entry(&loc.root, &key, exists, &loc.url)?.kind {
         EntryKind::Symlink(t) => Ok(t.clone()),
-        _ => Err(FsError::invalid_path(Some(loc.url.clone()), "not a symlink")),
+        _ => Err(fserr(FsErrorCode::NotALink, &loc.url, "not a symlink")),
       }
     })
   }

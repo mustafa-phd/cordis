@@ -1,4 +1,4 @@
-use super::{Fs, decode_utf8_strip_bom, decoded_leaf};
+use super::{Fs, SliceRange, append_slice, decode_utf8_strip_bom, decoded_leaf};
 use crate::{
   BoxFuture, ByteStream, FileHandle, FileTimes, FsErrorCode, FsResult, OpenOptions, Stats, VersionedText, WriteOptions, WriteResult, collect_stream,
   error::{ensure, fserr, inv_path},
@@ -421,11 +421,11 @@ crate::path::impl_from!(WriteSource =>
 pub struct FileRef {
   fs: Fs,
   url: Url,
-  range: Option<(Option<i64>, Option<i64>)>,
+  slices: Option<Vec<SliceRange>>,
 }
 impl FileRef {
   pub(super) fn new(fs: Fs, url: Url) -> Self {
-    Self { fs, url, range: None }
+    Self { fs, url, slices: None }
   }
   pub fn url(&self) -> &Url {
     &self.url
@@ -434,13 +434,14 @@ impl FileRef {
     decoded_leaf(&self.url, true)
   }
   pub fn slice(&self, start: Option<i64>, end: Option<i64>) -> Self {
-    Self { fs: self.fs.clone(), url: self.url.clone(), range: Some((start, end)) }
+    let next = append_slice(self.slices.as_deref().unwrap_or(&[]), start, end);
+    Self { fs: self.fs.clone(), url: self.url.clone(), slices: Some(next) }
   }
   pub fn stream(&self) -> FsResult<ByteStream> {
     self.stream_with(None)
   }
   pub fn stream_with(&self, if_match: Option<String>) -> FsResult<ByteStream> {
-    self.fs.read_stream(&self.url, self.range, if_match)
+    self.fs.read_stream(&self.url, self.slices.clone().unwrap_or_default(), if_match)
   }
   pub async fn bytes(&self) -> FsResult<Vec<u8>> {
     collect_stream(self.stream()?).await
@@ -449,11 +450,11 @@ impl FileRef {
     Ok(decode_utf8_strip_bom(self.bytes().await?))
   }
   pub async fn text_with_version(&self) -> FsResult<VersionedText> {
-    let r = self.fs.open_read(&self.url, self.range, None)?.await?;
+    let r = self.fs.open_read(&self.url, self.slices.clone().unwrap_or_default(), None)?.await?;
     Ok(VersionedText { text: decode_utf8_strip_bom(collect_stream(r.stream).await?), version: r.version })
   }
   fn reject_slice(&self, action: &str) -> FsResult<()> {
-    ensure(self.range.is_none(), || inv_path(&self.url, format!("cannot {action} a slice")))
+    ensure(self.slices.is_none(), || inv_path(&self.url, format!("cannot {action} a slice")))
   }
   pub async fn write(&self, data: impl Into<WriteSource>) -> FsResult<WriteResult> {
     self.write_with(data, WriteOptions::default()).await
@@ -469,6 +470,6 @@ impl FileRef {
 }
 impl fmt::Debug for FileRef {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("FileRef").field("url", &self.url.as_str()).field("range", &self.range).finish()
+    f.debug_struct("FileRef").field("url", &self.url.as_str()).field("slices", &self.slices).finish()
   }
 }

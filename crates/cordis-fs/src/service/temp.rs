@@ -323,7 +323,7 @@ impl TempFile {
   }
   async fn copy_and_sync_to_staged(&self, staged: &TempFile, src_mode: u32, dest_supports_open: bool, staged_dev_ino: &mut Option<(u64, u64)>) -> FsResult<()> {
     if !dest_supports_open {
-      let rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
+      let rd = self.0.fs.open_read(&self.0.url, Vec::new(), None)?.await?;
       #[cfg(unix)]
       let mode = Some(src_mode);
       #[cfg(not(unix))]
@@ -341,7 +341,7 @@ impl TempFile {
       *staged_dev_ino = Some((dev, ino));
     }
     let res = async {
-      let mut rd = self.0.fs.open_read(&self.0.url, None, None)?.await?;
+      let mut rd = self.0.fs.open_read(&self.0.url, Vec::new(), None)?.await?;
       let mut offset = 0u64;
       while let Some(chunk) = rd.stream.next().await.transpose()? {
         let mut pos = 0usize;

@@ -2098,3 +2098,96 @@ async fn linux_restore_watch_if_stale_rolls_back_failed_aliased_inode() {
   slot_w.dispose();
   live_w.dispose();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_follow_confined_watch_widens_on_narrow_dispose() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let base_fs = Fs::new();
+  let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-follow-confined-widen");
+  dir.create_dir("wide/shared");
+  dir.create_dir("wide/narrow");
+  dir.create_dir("barrier");
+  std::os::unix::fs::symlink(dir.join("wide/shared"), dir.join("wide/narrow/link_shared")).unwrap();
+
+  let wide_url = dir_url(&dir, "wide/");
+  let narrow_url = dir_url(&dir, "wide/narrow/");
+  let wide_fs = base_fs.with_intercept(FsIntercept::allow(wide_url.as_str(), FsPermissionSet::ALL)).unwrap();
+  let narrow_fs = base_fs.with_intercept(FsIntercept::allow(narrow_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let (drop_tx, drop_rx) = oneshot::channel();
+  let drop_guard = Arc::new(DropNotify(Some(drop_tx)));
+  let narrow_opts = WatchOptions {
+    debounce_ms: Some(0),
+    recursive: true,
+    follow_symlinks: true,
+    mode: WatchMode::Native,
+    filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+      let _keep = &drop_guard;
+      true
+    }))),
+    ..Default::default()
+  };
+  let wide_opts = WatchOptions { debounce_ms: Some(0), recursive: true, follow_symlinks: true, mode: WatchMode::Native, ..Default::default() };
+  let narrow_w = WatchHarness::start_exclusive(&narrow_fs, &narrow_url, narrow_opts).await;
+  let mut wide_w = WatchHarness::start_exclusive(&wide_fs, &wide_url, wide_opts).await;
+
+  // Disposing narrow_w widens wide/narrow's active confine root to wide/, so wide/narrow/link_shared
+  // must immediately receive an inotify watch and deliver events to wide_w.
+  narrow_w.dispose();
+  tokio::time::timeout(Duration::from_secs(5), drop_rx).await.expect("timed out waiting for narrow watcher drop").unwrap();
+  // Register and wait for a barrier watcher on the same HubWorker so remove_os_watch has completed.
+  let barrier = WatchHarness::start_exclusive(&base_fs, &dir_url(&dir, "barrier/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  barrier.dispose();
+
+  dir.write_file("wide/narrow/link_shared/restored.txt", "ok");
+  wide_w.expect(WatchEventKind::Create, "/wide/narrow/link_shared/restored.txt").await;
+
+  wide_w.dispose();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_follow_confined_watch_narrows_on_narrow_add() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let base_fs = Fs::new();
+  let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-follow-confined-narrow");
+  dir.create_dir("wide/shared");
+  dir.create_dir("wide/sub/narrow");
+  std::os::unix::fs::symlink(dir.join("wide/shared"), dir.join("wide/sub/narrow/link_shared")).unwrap();
+
+  let wide_conf_url = dir_url(&dir, "wide/");
+  let wide_watch_url = dir_url(&dir, "wide/sub/");
+  let narrow_url = dir_url(&dir, "wide/sub/narrow/");
+  let wide_fs = base_fs.with_intercept(FsIntercept::allow(wide_conf_url.as_str(), FsPermissionSet::ALL)).unwrap();
+  let narrow_fs = base_fs.with_intercept(FsIntercept::allow(narrow_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // Pre-warm RootCache for narrow_fs so its confinement-root cache watches are already counted in wds_before.
+  narrow_fs.stat(&narrow_url).await.unwrap();
+
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, follow_symlinks: true, mode: WatchMode::Native, ..Default::default() };
+  let mut wide_w = WatchHarness::start_exclusive(&wide_fs, &wide_watch_url, opts.clone()).await;
+
+  // Before narrowing, wide/sub/narrow/link_shared is watched because wide/shared is within wide/.
+  dir.write_file("wide/sub/narrow/link_shared/before.txt", "1");
+  wide_w.expect(WatchEventKind::Create, "/wide/sub/narrow/link_shared/before.txt").await;
+  let wds_before = count_inotify_watches();
+
+  // Adding narrow_w narrows wide/sub/narrow's confine root to wide/sub/narrow/, pruning link_shared's watch.
+  let mut narrow_w = WatchHarness::start_exclusive(&narrow_fs, &narrow_url, opts).await;
+  wait_until("link_shared watch pruned after narrow_w added", || async { count_inotify_watches() < wds_before }).await;
+
+  dir.write_file("wide/sub/narrow/link_shared/during.txt", "2");
+  dir.write_file("wide/sub/narrow/inside.txt", "ok");
+  narrow_w.expect(WatchEventKind::Create, "/wide/sub/narrow/inside.txt").await;
+  while let Ok(ev) = narrow_w.rx.try_recv() {
+    assert!(!ev.url.as_str().contains("link_shared"), "narrow_w leaked out-of-confine symlink event: {ev:?}");
+  }
+
+  narrow_w.dispose();
+  wide_w.dispose();
+}

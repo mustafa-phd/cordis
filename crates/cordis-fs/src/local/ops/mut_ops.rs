@@ -319,7 +319,7 @@ pub(in crate::local) fn symlink_sync(target: &str, link: &Path, root: Option<&Pa
 
 pub(in crate::local) fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<String> {
   let st = open_symlink_target(path, root, cache, url, Op::Read)?;
-  let s = decode_os(st.parent_dir().read_link_contents(&st.leaf).map_err(|e| err_for(st.confined.is_some(), e, url, Op::Read))?.as_os_str(), url)?;
+  let s = decode_os(st.parent_dir().read_link_contents(&st.leaf).map_err(|e| err_for(st.confined.is_some(), e, url, Op::ReadLink))?.as_os_str(), url)?;
   if let (Some(rp), Some((par_rel, croot))) = (root, &st.confined) {
     validate_symlink_target_in_dir(&st.root, rp, croot, par_rel, &s, url)?;
   }
