@@ -327,6 +327,24 @@ fn parse_server_plugin_config(v: &ConfigValue) -> Result<(cordis_server::ServerC
   let tracing = decode_opt_section(tr_raw, "tracing", decode_cv::<cordis_server::tracing::TracingConfig>)?;
   Ok((config, ServerMiddlewareConfig { acl, cors, rate_limit, static_files, tracing }))
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IncludePluginConfig {
+  path: String,
+  #[serde(default)]
+  mode: Option<String>,
+  #[serde(default)]
+  watch: bool,
+  #[serde(default)]
+  initial: Option<Vec<ConfigValue>>,
+  #[serde(default)]
+  patches: Vec<PatchOptions>,
+}
+fn parse_include_plugin_config(v: &ConfigValue) -> Result<IncludePluginConfig, String> {
+  let cfg: IncludePluginConfig = crate::config::extract_config(v)?;
+  ensure(!cfg.path.trim().is_empty(), || "`path` must be a non-empty config file path".to_owned())?;
+  Ok(cfg)
+}
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
     return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
@@ -334,6 +352,7 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
   match name {
     "@cordisjs/env" => decode_cv::<EnvConfig>(cfg).map(|_| ()),
     "@cordisjs/fs" | "@cordisjs/logger" => Ok(()),
+    "@cordisjs/include" => parse_include_plugin_config(cfg).map(|_| ()),
     #[cfg(feature = "server")]
     "@cordisjs/server" => parse_server_plugin_config(cfg).map(|_| ()),
     #[cfg(feature = "http")]
@@ -347,7 +366,8 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     #[cfg(feature = "hmr")]
     "@cordisjs/hmr" => Ok(()),
     other => {
-      const KNOWN: &[&str] = &["@cordisjs/env", "@cordisjs/fs", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/http", "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr"];
+      const KNOWN: &[&str] =
+        &["@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/http", "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr"];
       let hint = crate::cli::find_closest_match(other, KNOWN).map_or_else(String::new, |m| format!("; did you mean `{m}`?"));
       Err(format!("unknown built-in service `{other}`{hint}"))
     }
@@ -477,6 +497,45 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
         Ok(sync_disposer(move || reg_c.unregister(id)))
       })
+    }
+  });
+  let inc_fs = fs.clone();
+  let inc_map = map.clone();
+  let inc_base_dir = base_dir.clone();
+  let inc_wasm_loader = wasm_loader.clone();
+  reg_async(map, "@cordisjs/include", move |ctx, decl| {
+    let (inc_fs, inc_map, inc_base_dir, inc_wasm_loader) = (inc_fs.clone(), inc_map.clone(), inc_base_dir.clone(), inc_wasm_loader.clone());
+    async move {
+      let parsed = parse_include_plugin_config(&decl).map_err(|e| ce("@cordisjs/include config", e))?;
+      let resolved_path = if !parsed.path.contains("://")
+        && !Path::new(&parsed.path).is_absolute()
+        && let Some(ref base) = inc_base_dir
+      {
+        resolve_relative_path(base, &parsed.path).to_string_lossy().into_owned()
+      } else {
+        parsed.path.clone()
+      };
+      let cfg = IncludeConfig { path: resolved_path, mode: parsed.mode, initial: parsed.initial, patches: parsed.patches, watch: parsed.watch, ..Default::default() };
+      let inc = match inc_wasm_loader {
+        Some(loader) => Include::start_with_wasm_loader(ctx.clone(), inc_fs, cfg, inc_map, loader).await,
+        None => Include::start(ctx.clone(), inc_fs, cfg, inc_map).await,
+      }
+      .map_err(|e| ce("@cordisjs/include", e))?;
+      let inc_upd = inc.clone();
+      let _sub = ctx.fiber().on_update(move |next_cfg, _| {
+        let inc_upd = inc_upd.clone();
+        Box::pin(async move {
+          let next = next_cfg.downcast::<ConfigValue>().map_err(|_| ce("@cordisjs/include update", "config type mismatch"))?;
+          let parsed_next = parse_include_plugin_config(&next).map_err(|e| ce("@cordisjs/include update", e))?;
+          inc_upd.refresh_with_patches(parsed_next.patches).await.map_err(|e| ce("@cordisjs/include update", e))
+        })
+      })?;
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          let _ = inc.dispose().await;
+          Ok(())
+        })
+      }))
     }
   });
   reg_sync(map, "@cordisjs/fs", move |ctx, _| ctx.provide(Arc::new(fs.clone())).map(|_| EffectOutput::None));
@@ -690,8 +749,8 @@ pub use boot::{
   WatchBatch, WatchDebouncer, build_logger_async, matches_env_watch_path, next_debounced_batch, run_debounced_channel_loop, run_in_process_with_boot_options, run_in_process_with_env,
   run_supervised_worker,
 };
-pub(crate) use services::resolve_host_wasi_preopened_dirs;
 use services::{
   EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_kv_store_path, spawn_env_watcher_task,
   sync_disposer, warn_clamped_wasi_preopened_dirs,
 };
+pub(crate) use services::{default_sql_store, resolve_host_wasi_preopened_dirs};

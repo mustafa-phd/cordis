@@ -500,6 +500,10 @@ pub struct OciPullOptions {
   pub reference: String,
   pub out_path: Option<String>,
   pub trust_keys: Vec<String>,
+  pub allow_unsigned_wasm: bool,
+  pub require_provenance: bool,
+  pub provenance_builders: Vec<String>,
+  pub provenance_build_types: Vec<String>,
   pub username: Option<String>,
   pub password_stdin: bool,
   pub token_env: Option<String>,
@@ -1081,10 +1085,18 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         }
         "pull" => {
           ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
+          let mut provenance_builders = base.provenance_builders;
+          let mut provenance_build_types = base.provenance_build_types;
+          push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
+          push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
           OciAction::Pull(OciPullOptions {
             reference,
             out_path: p.sopt("out"),
             trust_keys: p.trust_keys(base.trust_keys),
+            allow_unsigned_wasm: base.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"),
+            require_provenance: base.require_provenance | p.fl("require-provenance"),
+            provenance_builders,
+            provenance_build_types,
             username,
             password_stdin,
             token_env,

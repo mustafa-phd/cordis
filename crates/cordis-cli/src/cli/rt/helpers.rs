@@ -239,19 +239,32 @@ fn parse_variable_file(cmd: &str, path_raw: &str, out: &mut Vec<(String, String)
   match ext.to_ascii_lowercase().as_str() {
     "json" => {
       #[cfg(feature = "json")]
-      return serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
-        |(k, v)| {
-          emit_kv(
-            "JSON",
-            k,
-            match v {
-              serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
-              serde_json::Value::String(s) => Some(s),
-              o => Some(o.to_string()),
-            },
-          )
-        },
-      );
+      {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum JsonVarScalar {
+          String(String),
+          Bool(bool),
+          Int(i64),
+          Uint(u64),
+          Float(f64),
+        }
+        serde_json::from_str::<std::collections::BTreeMap<String, JsonVarScalar>>(&text).map_err(|e| syn(cmd, format!("invalid JSON in `--variable` file `{trimmed}`: {e}")))?.into_iter().try_for_each(
+          |(k, v)| {
+            emit_kv(
+              "JSON",
+              k,
+              Some(match v {
+                JsonVarScalar::String(s) => s,
+                JsonVarScalar::Bool(b) => b.to_string(),
+                JsonVarScalar::Int(i) => i.to_string(),
+                JsonVarScalar::Uint(u) => u.to_string(),
+                JsonVarScalar::Float(f) => f.to_string(),
+              }),
+            )
+          },
+        )
+      }
       #[cfg(not(feature = "json"))]
       Err(syn(cmd, format!("`--variable` JSON file `{trimmed}` requires the `json` feature")))
     }

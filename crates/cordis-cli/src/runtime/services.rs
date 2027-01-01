@@ -304,3 +304,163 @@ pub(super) fn warn_clamped_wasi_preopened_dirs(
     Ok(())
   });
 }
+
+type SqlRow = Vec<cordis_package_wasm::SqlValue>;
+type SqlTablesMap = HashMap<(String, String), Vec<SqlRow>>;
+type SqlStagedTx = (String, Vec<(String, SqlRow)>);
+type ParsedSqlExec = (Option<String>, Option<SqlRow>, bool);
+
+struct InMemorySqlBackend {
+  tables: std::sync::Mutex<SqlTablesMap>,
+  connections: std::sync::Mutex<HashMap<String, String>>,
+  transactions: std::sync::Mutex<HashMap<String, SqlStagedTx>>,
+  next_id: std::sync::atomic::AtomicU64,
+}
+
+impl InMemorySqlBackend {
+  fn new() -> Arc<Self> {
+    Arc::new(Self {
+      tables: std::sync::Mutex::new(HashMap::new()),
+      connections: std::sync::Mutex::new(HashMap::new()),
+      transactions: std::sync::Mutex::new(HashMap::new()),
+      next_id: std::sync::atomic::AtomicU64::new(1),
+    })
+  }
+  fn lock_err() -> cordis_package_wasm::SqlError {
+    cordis_package_wasm::SqlError::Connection("in-memory sql store lock poisoned".to_owned())
+  }
+  fn run_query(&self, db: &str, sql: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<cordis_package_wasm::SqlRowSet, cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::{SqlColumn, SqlError, SqlRowSet, SqlValue};
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "SELECT 1" {
+      return Ok(SqlRowSet { columns: vec![SqlColumn { name: "1".into(), type_name: "s64".into() }], rows: vec![vec![SqlValue::S64(1)]] });
+    }
+    if upper == "SELECT $1" || upper == "SELECT ?" {
+      let val = params.first().cloned().unwrap_or(SqlValue::Null);
+      return Ok(SqlRowSet { columns: vec![SqlColumn { name: "value".into(), type_name: "any".into() }], rows: vec![vec![val]] });
+    }
+    if let Some(rest) = upper.strip_prefix("SELECT * FROM ") {
+      let table = rest.split_whitespace().next().unwrap_or("").trim_matches(['"', '`', '\'']).to_ascii_lowercase();
+      let tables = self.tables.lock().map_err(|_| Self::lock_err())?;
+      let rows = tables.get(&(db.to_owned(), table)).cloned().unwrap_or_default();
+      let cols = rows.first().map(|r| (0..r.len()).map(|i| SqlColumn { name: format!("col_{i}"), type_name: "any".into() }).collect()).unwrap_or_default();
+      return Ok(SqlRowSet { columns: cols, rows });
+    }
+    Err(SqlError::InvalidQuery(format!("unsupported in-memory sql query: {trimmed}")))
+  }
+  fn parse_execute(sql: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<ParsedSqlExec, cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::SqlError;
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CREATE TABLE ") {
+      let rest = upper.trim_start_matches("CREATE TABLE ").trim_start_matches("IF NOT EXISTS ").trim();
+      let table = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").trim_matches(['"', '`', '\'']).to_ascii_lowercase();
+      return Ok((Some(table), None, false));
+    }
+    if let Some(rest) = upper.strip_prefix("INSERT INTO ") {
+      let table = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").trim_matches(['"', '`', '\'']).to_ascii_lowercase();
+      return Ok((Some(table), Some(params.to_vec()), false));
+    }
+    if let Some(rest) = upper.strip_prefix("DELETE FROM ") {
+      let table = rest.split_whitespace().next().unwrap_or("").trim_matches(['"', '`', '\'']).to_ascii_lowercase();
+      return Ok((Some(table), None, true));
+    }
+    Err(SqlError::InvalidQuery(format!("unsupported in-memory sql execute: {trimmed}")))
+  }
+}
+
+impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
+  fn open<'a>(&'a self, database: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
+    let db = database.to_owned();
+    Box::pin(async move {
+      let id = format!("sql-conn-{}", self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+      self.connections.lock().map_err(|_| Self::lock_err())?.insert(id.clone(), db);
+      Ok(id)
+    })
+  }
+  fn close_connection<'a>(&'a self, connection_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
+    let id = connection_id.to_owned();
+    Box::pin(async move {
+      self.connections.lock().map_err(|_| Self::lock_err())?.remove(&id);
+      Ok(())
+    })
+  }
+  fn query<'a>(&'a self, connection_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlRowSet> {
+    let (id, sql, params) = (connection_id.to_owned(), sql.to_owned(), params.to_vec());
+    Box::pin(async move {
+      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      self.run_query(&db, &sql, &params)
+    })
+  }
+  fn execute<'a>(&'a self, connection_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlExecuteResult> {
+    let (id, sql, params) = (connection_id.to_owned(), sql.to_owned(), params.to_vec());
+    Box::pin(async move {
+      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let (table, row, clear) = Self::parse_execute(&sql, &params)?;
+      let mut tables = self.tables.lock().map_err(|_| Self::lock_err())?;
+      let key = (db, table.unwrap_or_default());
+      if clear {
+        let removed = tables.remove(&key).map_or(0, |r| r.len() as u64);
+        return Ok(cordis_package_wasm::SqlExecuteResult { rows_affected: removed, last_insert_id: None });
+      }
+      let entry = tables.entry(key).or_default();
+      if let Some(vals) = row {
+        entry.push(vals);
+        return Ok(cordis_package_wasm::SqlExecuteResult { rows_affected: 1, last_insert_id: Some(entry.len() as i64) });
+      }
+      Ok(cordis_package_wasm::SqlExecuteResult::default())
+    })
+  }
+  fn begin<'a>(&'a self, connection_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
+    let id = connection_id.to_owned();
+    Box::pin(async move {
+      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let tx_id = format!("sql-tx-{}", self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+      self.transactions.lock().map_err(|_| Self::lock_err())?.insert(tx_id.clone(), (db, Vec::new()));
+      Ok(tx_id)
+    })
+  }
+  fn tx_query<'a>(&'a self, tx_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlRowSet> {
+    let (id, sql, params) = (tx_id.to_owned(), sql.to_owned(), params.to_vec());
+    Box::pin(async move {
+      let db = self.transactions.lock().map_err(|_| Self::lock_err())?.get(&id).map(|(d, _)| d.clone()).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      self.run_query(&db, &sql, &params)
+    })
+  }
+  fn tx_execute<'a>(&'a self, tx_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlExecuteResult> {
+    let (id, sql, params) = (tx_id.to_owned(), sql.to_owned(), params.to_vec());
+    Box::pin(async move {
+      let (table, row, _) = Self::parse_execute(&sql, &params)?;
+      let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
+      let (_, staged) = txs.get_mut(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      if let Some(vals) = row {
+        staged.push((table.unwrap_or_default(), vals));
+        return Ok(cordis_package_wasm::SqlExecuteResult { rows_affected: 1, last_insert_id: Some(staged.len() as i64) });
+      }
+      Ok(cordis_package_wasm::SqlExecuteResult::default())
+    })
+  }
+  fn commit<'a>(&'a self, tx_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
+    let id = tx_id.to_owned();
+    Box::pin(async move {
+      let (db, staged) = self.transactions.lock().map_err(|_| Self::lock_err())?.remove(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      let mut tables = self.tables.lock().map_err(|_| Self::lock_err())?;
+      for (table, row) in staged {
+        tables.entry((db.clone(), table)).or_default().push(row);
+      }
+      Ok(())
+    })
+  }
+  fn rollback<'a>(&'a self, tx_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
+    let id = tx_id.to_owned();
+    Box::pin(async move {
+      self.transactions.lock().map_err(|_| Self::lock_err())?.remove(&id);
+      Ok(())
+    })
+  }
+}
+
+pub(crate) fn default_sql_store() -> cordis_package_wasm::SqlStore {
+  cordis_package_wasm::SqlStore::new(InMemorySqlBackend::new())
+}
