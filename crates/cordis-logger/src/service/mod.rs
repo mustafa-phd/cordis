@@ -267,16 +267,23 @@ impl LoggerService {
     SPAN_LEVELS.get(usize::from(self.inner.span_event_level.load(Ordering::Acquire))).map_or(LoggerLevel::Off, |&(l, _)| l)
   }
 
-  pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
+  pub fn try_register_exporter(&self, exp: Arc<dyn Exporter>) -> Result<u64, &'static str> {
     let cfg = exp.config();
-    self
-      .update_snapshot(|reg, next| {
-        reg.0 += 1;
-        let rule = classify_levels(&cfg, next.env_filter.as_ref());
-        next.exporters.push(Entry { id: reg.0, exporter: exp, config: cfg, rule, status: Arc::default() });
-        Some(reg.0)
-      })
-      .unwrap_or(0)
+    cfg.validate()?;
+    Ok(
+      self
+        .update_snapshot(|reg, next| {
+          reg.0 += 1;
+          let rule = classify_levels(&cfg, next.env_filter.as_ref());
+          next.exporters.push(Entry { id: reg.0, exporter: exp, config: cfg, rule, status: Arc::default() });
+          Some(reg.0)
+        })
+        .unwrap_or(0),
+    )
+  }
+
+  pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
+    self.try_register_exporter(exp).unwrap_or_else(|err| panic!("invalid exporter config: {err}"))
   }
 
   pub fn remove_exporter(&self, id: u64) -> bool {
@@ -298,29 +305,30 @@ impl LoggerService {
     self.modify_exporter_config(id, |cfg| *cfg = config)
   }
 
+  /// Modifies an exporter's configuration in place and validates it before publishing.
+  ///
+  /// The callback `f` runs outside the internal registry mutex so re-entrant registry calls
+  /// do not deadlock and concurrent registry updates are not blocked. Simultaneous
+  /// `modify_exporter_config` calls on the same exporter ID use last-writer-wins semantics
+  /// because `f` is `FnOnce` and executes once.
   pub fn modify_exporter_config(&self, id: u64, f: impl FnOnce(&mut ExporterConfig)) -> Result<bool, &'static str> {
-    let mut err = None;
-    let updated = self
-      .update_snapshot(|_, next| {
-        let entry = next.exporters.iter_mut().find(|e| e.id == id)?;
-        let (queue_capacity, queue_max_bytes) = (entry.config.queue_capacity, entry.config.queue_max_bytes);
-        let mut candidate = entry.config.clone();
-        f(&mut candidate);
-        if let Err(e) = candidate.validate() {
-          err = Some(e);
-          return None;
-        }
-        candidate.queue_capacity = queue_capacity;
-        candidate.queue_max_bytes = queue_max_bytes;
-        entry.rule = classify_levels(&candidate, next.env_filter.as_ref());
-        entry.config = candidate;
-        Some(())
-      })
-      .is_some();
-    match err {
-      Some(e) => Err(e),
-      None => Ok(updated),
-    }
+    let Some(mut candidate) = self.exporter_config(id) else {
+      return Ok(false);
+    };
+    f(&mut candidate);
+    candidate.validate()?;
+    Ok(
+      self
+        .update_snapshot(|_, next| {
+          let entry = next.exporters.iter_mut().find(|e| e.id == id)?;
+          candidate.queue_capacity = entry.config.queue_capacity;
+          candidate.queue_max_bytes = entry.config.queue_max_bytes;
+          entry.rule = classify_levels(&candidate, next.env_filter.as_ref());
+          entry.config = candidate;
+          Some(())
+        })
+        .is_some(),
+    )
   }
 
   pub fn exporter(&self, ctx: &Context, exp: Arc<dyn Exporter>) -> Result<Disposable, CoreError> {
