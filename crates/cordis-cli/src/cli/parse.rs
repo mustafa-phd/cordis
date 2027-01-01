@@ -83,7 +83,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
           (seen_cmd, active_cmd_idx, active_opt_idx) = (true, Some(ci), Some(opt_index_for_idx(ci)));
         } else if !seen_cmd_pos {
           seen_cmd_pos = true;
-          if active_cmd_idx.is_some_and(|ci| CMD_SPECS[ci].name == "run") && is_wasm_target_path(&tok) {
+          if active_cmd_idx.is_some_and(|ci| CMD_SPECS[ci].name == "run") && is_standalone_run_target(&tok) {
             out.push(tok);
             if let Some(raw) = parser.try_raw_args() {
               out.extend(raw.map(os_to_string));

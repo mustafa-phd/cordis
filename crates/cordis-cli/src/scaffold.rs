@@ -969,6 +969,21 @@ fn write_template_entries<'a>(root: &Path, proj: &str, entries: impl Iterator<It
 }
 const MAX_GIT_TEMPLATE_FILES: usize = 512;
 const MAX_GIT_TEMPLATE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_GIT_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_GIT_CLONE_OUTPUT_BYTES: usize = 256 * 1024;
+fn validate_authority_no_leading_dash(u: &str, authority: &str) -> Result<(), String> {
+  ensure(!authority.is_empty() && !authority.starts_with('-'), || format!("invalid Git template URL `{u}`: invalid authority `{authority}`"))?;
+  let (user_part, host_port) = match authority.rsplit_once('@') {
+    Some((user, hp)) => (Some(user), hp),
+    None => (None, authority),
+  };
+  if let Some(user) = user_part {
+    let uname = user.split_once(':').map_or(user, |(n, _)| n);
+    ensure(!uname.is_empty() && !uname.starts_with('-'), || format!("invalid Git template URL `{u}`: username cannot be empty or start with `-`"))?;
+  }
+  ensure(!host_port.is_empty() && !host_port.starts_with('-'), || format!("invalid Git template URL `{u}`: host cannot be empty or start with `-`"))?;
+  Ok(())
+}
 pub fn validate_git_template_url(raw: &str) -> Result<&str, String> {
   let u = raw.trim();
   ensure(!u.is_empty(), || "external Git template URL cannot be empty".to_owned())?;
@@ -976,8 +991,9 @@ pub fn validate_git_template_url(raw: &str) -> Result<&str, String> {
   ensure(!u.bytes().any(|b| b <= 0x20 || b == 0x7f), || format!("invalid Git template URL `{u}`: contains whitespace or control characters"))?;
   ensure(!u.contains("::"), || format!("invalid Git template URL `{u}`: remote helper syntax (`::`) is not allowed"))?;
   if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("ssh://")) {
-    let (host, path) = rest.split_once('/').ok_or_else(|| format!("invalid Git template URL `{u}`: missing repository path"))?;
-    ensure(!host.is_empty() && !path.is_empty(), || format!("invalid Git template URL `{u}`: missing host or path"))?;
+    let (authority, path) = rest.split_once('/').ok_or_else(|| format!("invalid Git template URL `{u}`: missing repository path"))?;
+    validate_authority_no_leading_dash(u, authority)?;
+    ensure(!path.is_empty(), || format!("invalid Git template URL `{u}`: missing host or path"))?;
     return Ok(u);
   }
   if let Some(rest) = u.strip_prefix("file://") {
@@ -986,7 +1002,9 @@ pub fn validate_git_template_url(raw: &str) -> Result<&str, String> {
   }
   if let Some(rest) = u.strip_prefix("http://") {
     let (authority, path) = rest.split_once('/').ok_or_else(|| format!("invalid Git template URL `{u}`: missing repository path"))?;
-    let host = authority.strip_prefix('[').and_then(|s| s.split_once(']').map(|(h, _)| h)).unwrap_or_else(|| authority.split(':').next().unwrap_or(""));
+    validate_authority_no_leading_dash(u, authority)?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = host_port.strip_prefix('[').and_then(|s| s.split_once(']').map(|(h, _)| h)).unwrap_or_else(|| host_port.split(':').next().unwrap_or(""));
     ensure(!path.is_empty() && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"), || {
       format!("refusing non-loopback plain HTTP Git template URL `{u}` (use `https://` or `ssh://`)")
     })?;
@@ -995,7 +1013,9 @@ pub fn validate_git_template_url(raw: &str) -> Result<&str, String> {
   if let Some((user_host, path)) = u.split_once(':')
     && let Some((user, host)) = user_host.split_once('@')
     && !user.is_empty()
+    && !user.starts_with('-')
     && !host.is_empty()
+    && !host.starts_with('-')
     && !host.contains('/')
     && !path.is_empty()
     && !path.starts_with('-')
@@ -1024,28 +1044,51 @@ pub fn validate_git_ref(raw: &str) -> Result<&str, String> {
   )?;
   Ok(r)
 }
-struct TempCloneDir(PathBuf);
-impl Drop for TempCloneDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
 fn fetch_git_template_files(raw_url: &str, branch: Option<&str>, subdir: Option<&str>) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
-  use std::sync::atomic::{AtomicU64, Ordering};
-  static NEXT_CLONE_ID: AtomicU64 = AtomicU64::new(0);
+  fetch_git_template_files_with_bounds(raw_url, branch, subdir, DEFAULT_GIT_CLONE_TIMEOUT, MAX_GIT_CLONE_OUTPUT_BYTES)
+}
+#[doc(hidden)]
+pub fn fetch_git_template_files_with_bounds(
+  raw_url: &str, branch: Option<&str>, subdir: Option<&str>, timeout: std::time::Duration, max_output_bytes: usize,
+) -> Result<Vec<(String, Vec<u8>, bool)>, String> {
   let url = validate_git_template_url(raw_url)?;
   let branch_ref = branch.map(validate_git_ref).transpose()?;
   let subdir_rel = subdir.map(|s| validate_template_rel_path(s).map_err(|e| e.to_string())).transpose()?;
-  let tmp_dir = std::env::temp_dir().join(format!("cordis-git-tpl-{}-{}", std::process::id(), NEXT_CLONE_ID.fetch_add(1, Ordering::Relaxed)));
-  let _guard = TempCloneDir(tmp_dir.clone());
+  let guard = crate::PrivateTempDir::create("cordis-git-tpl")?;
+  let tmp_dir = guard.0.join("repo");
   let mut cmd = std::process::Command::new("git");
-  cmd.env("GIT_TERMINAL_PROMPT", "0").args(["-c", "protocol.ext.allow=never", "-c", "core.symlinks=false", "clone", "--depth", "1", "--no-recurse-submodules"]);
+  #[cfg(unix)]
+  const NULL_PATH: &str = "/dev/null";
+  #[cfg(not(unix))]
+  const NULL_PATH: &str = "NUL";
+  cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_NOSYSTEM", "1").args([
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    &format!("core.hooksPath={NULL_PATH}"),
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+    "clone",
+    "--depth",
+    "1",
+    "--no-recurse-submodules",
+  ]);
   if let Some(br) = branch_ref {
     cmd.args(["--single-branch", "--branch", br]);
   }
   cmd.arg("--").arg(url).arg(&tmp_dir);
-  let out = cmd.output().map_err(|e| format!("failed to execute `git clone` for `{url}`: {e}"))?;
-  ensure(out.status.success(), || format!("`git clone` failed for `{url}`: {}", String::from_utf8_lossy(&out.stderr).trim()))?;
+  let (status, _stdout, stderr) = crate::run_command_bounded_sync_raw(&mut cmd, "git clone", timeout, max_output_bytes).map_err(|e| format!("failed to execute `git clone` for `{url}`: {e}"))?;
+  ensure(status.success(), || format!("`git clone` failed for `{url}`: {}", String::from_utf8_lossy(&stderr).trim()))?;
   let src_root = match subdir_rel {
     Some(ref rel) => tmp_dir.join(rel),
     None => tmp_dir.clone(),

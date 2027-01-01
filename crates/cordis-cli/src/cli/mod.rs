@@ -339,7 +339,8 @@ const ADD_O: &[OptSpec] = &[
 ];
 const RUN_O: &[OptSpec] = &[
   DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP, OTLP_LOGS_EP,
-  OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
+  OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP,
+  OCI_CACHE_DIR, H,
 ];
 const DEV_O: &[OptSpec] = &[
   DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP,
@@ -442,7 +443,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("init", &[], &[], "cordis init [dir] [options]", "Initialize a Cordis project", SCAF_O),
   cmd("new", &["create"], &[], "cordis new [name] [options]", "Create a new Cordis project", SCAF_O),
   cmd("add", &[], &[], "cordis add [name] [options]", "Add a WASM plugin to an existing Cordis project", ADD_O),
-  cmd("run", &["start"], &[], "cordis run [config | wasm] [options] [-- args...]", "Start a Cordis application or run a standalone WASI component", RUN_O),
+  cmd("run", &["start"], &[], "cordis run [config | wasm] [options] [-- args...]", "Start a Cordis application or run a standalone WASI component (local .wasm or oci://<ref>)", RUN_O),
   cmd("dev", &[], &[], "cordis dev [config] [options]", "Build, watch, and run in dev mode", DEV_O),
   cmd(
     "build",
@@ -522,6 +523,14 @@ pub(crate) fn validate_open_path(raw: &str) -> Result<&str, String> {
   ensure(!trimmed.contains('\\'), || inv("backslashes are not allowed"))?;
   ensure(!(trimmed.contains("://") || trimmed.starts_with("//") || trimmed.split(['/', '?', '#']).next().is_some_and(|seg| seg.contains(':'))), || inv("expected a relative path"))?;
   Ok(trimmed)
+}
+
+pub(crate) fn is_oci_target_ref(raw: &str) -> bool {
+  raw.trim().strip_prefix("oci://").is_some_and(|rest| !rest.trim().is_empty())
+}
+
+pub(crate) fn is_standalone_run_target(raw: &str) -> bool {
+  is_wasm_target_path(raw) || is_oci_target_ref(raw)
 }
 
 pub(crate) fn is_wasm_target_path(path: &str) -> bool {

@@ -334,6 +334,22 @@ struct SqlTxState {
   ops: Vec<SqlStagedOp>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InMemorySqlLimits {
+  pub max_connections: usize,
+  pub max_transactions: usize,
+  pub max_tables: usize,
+  pub max_rows_per_table: usize,
+  pub max_total_rows: usize,
+  pub max_tx_ops: usize,
+}
+
+impl Default for InMemorySqlLimits {
+  fn default() -> Self {
+    Self { max_connections: 64, max_transactions: 64, max_tables: 256, max_rows_per_table: 10_000, max_total_rows: 100_000, max_tx_ops: 10_000 }
+  }
+}
+
 struct SqlTablesState {
   tables: SqlTablesMap,
   schemas: SqlSchemasMap,
@@ -344,16 +360,57 @@ struct InMemorySqlBackend {
   connections: std::sync::Mutex<HashMap<String, String>>,
   transactions: std::sync::Mutex<HashMap<String, SqlTxState>>,
   next_id: std::sync::atomic::AtomicU64,
+  limits: InMemorySqlLimits,
 }
 
 impl InMemorySqlBackend {
   fn new() -> Arc<Self> {
+    Self::with_limits(InMemorySqlLimits::default())
+  }
+  fn with_limits(limits: InMemorySqlLimits) -> Arc<Self> {
     Arc::new(Self {
       state: std::sync::Mutex::new(SqlTablesState { tables: HashMap::new(), schemas: HashMap::new() }),
       connections: std::sync::Mutex::new(HashMap::new()),
       transactions: std::sync::Mutex::new(HashMap::new()),
       next_id: std::sync::atomic::AtomicU64::new(1),
+      limits,
     })
+  }
+  fn limit_err(msg: impl Into<String>) -> cordis_package_wasm::SqlError {
+    cordis_package_wasm::SqlError::LimitExceeded(msg.into())
+  }
+  fn op_table(op: &SqlStagedOp) -> &str {
+    match op {
+      SqlStagedOp::CreateTable { table, .. } | SqlStagedOp::Insert { table, .. } | SqlStagedOp::Delete { table, .. } => table.as_str(),
+    }
+  }
+  fn apply_op_to_state(&self, tables: &mut SqlTablesMap, schemas: &mut SqlSchemasMap, db: &str, op: &SqlStagedOp) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
+    let key = (db.to_owned(), Self::op_table(op).to_owned());
+    let exists = tables.contains_key(&key);
+    let current_total_rows: usize = tables.values().map(Vec::len).sum();
+    if !exists && matches!(op, SqlStagedOp::CreateTable { .. } | SqlStagedOp::Insert { .. }) && tables.len() >= self.limits.max_tables {
+      return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
+    }
+    let mut rows = tables.get(&key).cloned().unwrap_or_default();
+    let mut schema = schemas.get(&key).cloned();
+    if matches!(op, SqlStagedOp::Insert { .. }) {
+      if rows.len() >= self.limits.max_rows_per_table {
+        return Err(Self::limit_err(format!("in-memory sql table `{}` row limit exceeded (max {})", key.1, self.limits.max_rows_per_table)));
+      }
+      if current_total_rows >= self.limits.max_total_rows {
+        return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
+      }
+    }
+    let res = Self::apply_op(&mut rows, &mut schema, op)?;
+    if !rows.is_empty() || matches!(op, SqlStagedOp::CreateTable { .. }) {
+      tables.insert(key.clone(), rows);
+    } else {
+      tables.remove(&key);
+    }
+    if let Some(cols) = schema {
+      schemas.insert(key, cols);
+    }
+    Ok(res)
   }
   fn lock_err() -> cordis_package_wasm::SqlError {
     cordis_package_wasm::SqlError::Connection("in-memory sql store lock poisoned".to_owned())
@@ -636,8 +693,12 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
   fn open<'a>(&'a self, database: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
     let db = database.to_owned();
     Box::pin(async move {
+      let mut conns = self.connections.lock().map_err(|_| Self::lock_err())?;
+      if conns.len() >= self.limits.max_connections {
+        return Err(Self::limit_err(format!("in-memory sql connection limit exceeded (max {})", self.limits.max_connections)));
+      }
       let id = format!("sql-conn-{}", self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-      self.connections.lock().map_err(|_| Self::lock_err())?.insert(id.clone(), db);
+      conns.insert(id.clone(), db);
       Ok(id)
     })
   }
@@ -660,29 +721,21 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
     Box::pin(async move {
       let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
       let op = Self::parse_execute(&sql, &params)?;
-      let table = match &op {
-        SqlStagedOp::CreateTable { table, .. } | SqlStagedOp::Insert { table, .. } | SqlStagedOp::Delete { table, .. } => table.clone(),
-      };
       let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
-      let key = (db, table);
-      let mut rows = st.tables.remove(&key).unwrap_or_default();
-      let mut schema = st.schemas.get(&key).cloned();
-      let res = Self::apply_op(&mut rows, &mut schema, &op)?;
-      if !rows.is_empty() || matches!(op, SqlStagedOp::CreateTable { .. }) {
-        st.tables.insert(key.clone(), rows);
-      }
-      if let Some(cols) = schema {
-        st.schemas.insert(key, cols);
-      }
-      Ok(res)
+      let SqlTablesState { ref mut tables, ref mut schemas } = *st;
+      self.apply_op_to_state(tables, schemas, &db, &op)
     })
   }
   fn begin<'a>(&'a self, connection_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
     let id = connection_id.to_owned();
     Box::pin(async move {
       let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
+      if txs.len() >= self.limits.max_transactions {
+        return Err(Self::limit_err(format!("in-memory sql transaction limit exceeded (max {})", self.limits.max_transactions)));
+      }
       let tx_id = format!("sql-tx-{}", self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-      self.transactions.lock().map_err(|_| Self::lock_err())?.insert(tx_id.clone(), SqlTxState { db, ops: Vec::new() });
+      txs.insert(tx_id.clone(), SqlTxState { db, ops: Vec::new() });
       Ok(tx_id)
     })
   }
@@ -701,18 +754,27 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
     let (id, sql, params) = (tx_id.to_owned(), sql.to_owned(), params.to_vec());
     Box::pin(async move {
       let op = Self::parse_execute(&sql, &params)?;
-      let table = match &op {
-        SqlStagedOp::CreateTable { table, .. } | SqlStagedOp::Insert { table, .. } | SqlStagedOp::Delete { table, .. } => table.clone(),
-      };
       let (db, prev_ops) = {
         let txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
         let tx = txs.get(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+        if tx.ops.len() >= self.limits.max_tx_ops {
+          return Err(Self::limit_err(format!("in-memory sql transaction operation limit exceeded (max {})", self.limits.max_tx_ops)));
+        }
         (tx.db.clone(), tx.ops.clone())
       };
-      let (mut rows, mut schema) = self.effective_table(&db, &table, Some(&prev_ops))?;
-      let res = Self::apply_op(&mut rows, &mut schema, &op)?;
+      let (mut tables, mut schemas) = {
+        let st = self.state.lock().map_err(|_| Self::lock_err())?;
+        (st.tables.clone(), st.schemas.clone())
+      };
+      for prev in &prev_ops {
+        let _ = self.apply_op_to_state(&mut tables, &mut schemas, &db, prev)?;
+      }
+      let res = self.apply_op_to_state(&mut tables, &mut schemas, &db, &op)?;
       let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
       let tx = txs.get_mut(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      if tx.ops.len() >= self.limits.max_tx_ops {
+        return Err(Self::limit_err(format!("in-memory sql transaction operation limit exceeded (max {})", self.limits.max_tx_ops)));
+      }
       tx.ops.push(op);
       Ok(res)
     })
@@ -722,21 +784,13 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
     Box::pin(async move {
       let tx = self.transactions.lock().map_err(|_| Self::lock_err())?.remove(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
       let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
+      let mut next_tables = st.tables.clone();
+      let mut next_schemas = st.schemas.clone();
       for op in &tx.ops {
-        let table = match op {
-          SqlStagedOp::CreateTable { table, .. } | SqlStagedOp::Insert { table, .. } | SqlStagedOp::Delete { table, .. } => table.clone(),
-        };
-        let key = (tx.db.clone(), table);
-        let mut rows = st.tables.remove(&key).unwrap_or_default();
-        let mut schema = st.schemas.get(&key).cloned();
-        let _ = Self::apply_op(&mut rows, &mut schema, op)?;
-        if !rows.is_empty() || matches!(op, SqlStagedOp::CreateTable { .. }) {
-          st.tables.insert(key.clone(), rows);
-        }
-        if let Some(cols) = schema {
-          st.schemas.insert(key, cols);
-        }
+        let _ = self.apply_op_to_state(&mut next_tables, &mut next_schemas, &tx.db, op)?;
       }
+      st.tables = next_tables;
+      st.schemas = next_schemas;
       Ok(())
     })
   }
@@ -751,4 +805,8 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
 
 pub(crate) fn default_sql_store() -> cordis_package_wasm::SqlStore {
   cordis_package_wasm::SqlStore::new(InMemorySqlBackend::new())
+}
+
+pub fn sql_store_with_limits(limits: InMemorySqlLimits) -> cordis_package_wasm::SqlStore {
+  cordis_package_wasm::SqlStore::new(InMemorySqlBackend::with_limits(limits))
 }

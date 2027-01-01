@@ -8,10 +8,16 @@ impl Include {
   pub async fn start_with_wasm_loader(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader) -> Result<Self, IncludeError> {
     Self::start_internal(ctx, fs, config, components, Some(wasm_loader), None, (None, HashMap::new(), None)).await
   }
-  fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, Vec<Vec<ConfigValue>>), IncludeError> {
+  fn parse_config_sources(url: &str, content: &str, ov_texts: Vec<(usize, String, String)>) -> Result<(Vec<ConfigValue>, OverlayLayers), IncludeError> {
     let base = crate::yaml::parse_top_level_array(url, content).map_err(LoadReconcileError::Yaml)?;
-    let layers = ov_texts.into_iter().map(|(_, p, t)| parse_overlay_yaml(&p, &t).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))).collect::<Result<Vec<_>, _>>()?;
+    let mut layers: OverlayLayers = [None, None, None];
+    for (slot, p, t) in ov_texts {
+      layers[slot] = Some(parse_overlay_yaml(&p, &t).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))?);
+    }
     Ok((base, layers))
+  }
+  fn active_overlay_layers(layers: &OverlayLayers) -> Vec<Vec<ConfigValue>> {
+    layers.iter().flatten().cloned().collect()
   }
   pub(crate) async fn start_with_wasm_loader_and_preloaded(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, preloaded: PreloadedInclude,
@@ -21,12 +27,13 @@ impl Include {
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
-    let (content, ov_texts, overlay_digests, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
+    let (content, base_digest, ov_texts, overlay_digests, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
     let (base_items, overlay_layers) = Self::parse_config_sources(url.as_str(), &content, ov_texts)?;
     let env = config.env.as_deref().map_or_else(|| std::borrow::Cow::Owned(std::env::vars().collect()), std::borrow::Cow::Borrowed);
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR } else { config.env_separator.as_str() };
-    let effective_tree = resolve_effective_tree(&base_items, &overlay_layers, &config.patches, env.as_ref(), config.env_prefix.as_deref(), env_separator, &config.cli_overrides)?;
-    Ok(PreloadedInclude { digest, base_items, overlay_layers, overlay_digests, effective_tree })
+    let active_layers = Self::active_overlay_layers(&overlay_layers);
+    let effective_tree = resolve_effective_tree(&base_items, &active_layers, &config.patches, env.as_ref(), config.env_prefix.as_deref(), env_separator, &config.cli_overrides)?;
+    Ok(PreloadedInclude { digest, base_digest, base_items, overlay_layers, overlay_digests, effective_tree })
   }
   pub(crate) fn clear_verified_boot_cache(&self) {
     lock(&lock(&self.state.inner).wasm.verified_boot).clear();
@@ -89,8 +96,9 @@ impl Include {
     }
     String::from_utf8(buf).map_err(|e| IncludeError::InvalidConfig(format!("config file `{url}` is not valid UTF-8: {e}")))
   }
-  async fn read_config_sources(fs: &Fs, url: &Url, overlay_urls: &[Option<Url>; 3]) -> Result<(String, Vec<(usize, String, String)>, [Option<Blake3Hash>; 3], Blake3Hash), IncludeError> {
+  async fn read_config_sources(fs: &Fs, url: &Url, overlay_urls: &[Option<Url>; 3]) -> Result<(String, Blake3Hash, Vec<(usize, String, String)>, [Option<Blake3Hash>; 3], Blake3Hash), IncludeError> {
     let content = Self::read_bounded_config_text(fs, url).await?;
+    let base_digest = blake3_hash(content.as_bytes());
     let (mut ov_texts, mut ov_digests) = (Vec::new(), [None; 3]);
     for (i, u) in overlay_urls.iter().enumerate() {
       let Some(ov_url) = u else { continue };
@@ -103,8 +111,8 @@ impl Include {
         Err(e) => return Err(e),
       }
     }
-    let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
-    Ok((content, ov_texts, ov_digests, digest))
+    let digest = composite_digest(base_digest, &ov_digests);
+    Ok((content, base_digest, ov_texts, ov_digests, digest))
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
@@ -136,7 +144,8 @@ impl Include {
       components,
       wasm,
       base_items: vec![],
-      overlay_layers: vec![],
+      base_digest: None,
+      overlay_layers: [None, None, None],
       overlay_digests: [None; 3],
       effective_tree: vec![],
       programmatic_patches: config.patches,
@@ -171,6 +180,7 @@ impl Include {
       let (revision, components, wasm) = {
         let mut i = lock(&include.state.inner);
         i.base_items = pre.base_items;
+        i.base_digest = Some(pre.base_digest);
         i.overlay_layers = pre.overlay_layers;
         i.overlay_digests = pre.overlay_digests;
         (i.revision, i.components.clone(), i.wasm.clone())
@@ -229,13 +239,17 @@ impl Include {
     _ = (drop(inner), _ = st.reload_tx.send(rev));
     Ok(true)
   }
-  async fn reconcile_items_async(&self, base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>], digest: Option<Blake3Hash>) -> Result<(), IncludeError> {
+  async fn reconcile_items_async(
+    &self, base_items: &[ConfigValue], overlay_layers: &OverlayLayers, programmatic_patches: Option<&[PatchOptions]>, digest: Option<Blake3Hash>,
+  ) -> Result<(), IncludeError> {
     const MAX_RECONCILE_RETRIES: usize = 16;
+    let active_layers = Self::active_overlay_layers(overlay_layers);
     for _ in 0..MAX_RECONCILE_RETRIES {
       let (revision, staged, components, wasm_ctx) = {
         let i = lock(&self.state.inner);
         let false = i.disposed else { return Ok(()) };
-        let next = resolve_effective_tree(base_items, overlay_layers, &i.programmatic_patches, i.env.as_ref(), i.env_prefix.as_deref(), &i.env_separator, &i.cli_overrides)?;
+        let patches = programmatic_patches.unwrap_or(&i.programmatic_patches);
+        let next = resolve_effective_tree(base_items, &active_layers, patches, i.env.as_ref(), i.env_prefix.as_deref(), &i.env_separator, &i.cli_overrides)?;
         (i.revision, validate_and_diff(&i.effective_tree, next, &i.components)?, i.components.clone(), i.wasm.clone())
       };
       let false = self.finish_reconcile(revision, staged, components, wasm_ctx, digest).await? else { return Ok(()) };
@@ -244,7 +258,7 @@ impl Include {
   }
   async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
     let st = &self.state;
-    let (content, ov_texts, overlay_digests, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
+    let (content, base_digest, ov_texts, overlay_digests, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
     let false = ({
       let i = lock(&st.inner);
       i.disposed || (!i.env_dirty && !i.patches_dirty && i.cached_digest == Some(digest))
@@ -255,10 +269,11 @@ impl Include {
     {
       let mut i = lock(&st.inner);
       i.base_items = base_items.clone();
+      i.base_digest = Some(base_digest);
       i.overlay_layers = overlay_layers.clone();
       i.overlay_digests = overlay_digests;
     }
-    self.reconcile_items_async(&base_items, &overlay_layers, Some(digest)).await
+    self.reconcile_items_async(&base_items, &overlay_layers, None, Some(digest)).await
   }
   async fn setup_watch(&self) -> Result<(), IncludeError> {
     let st = &self.state;
@@ -426,24 +441,93 @@ impl Include {
     }
     Ok(())
   }
-  async fn apply_base_mutation<T>(&self, mutate: impl FnOnce(&mut Vec<ConfigValue>) -> Result<T, IncludeError>) -> Result<T, IncludeError> {
+  async fn check_disk_digest(fs: &Fs, url: &Url, expected: Option<Blake3Hash>) -> Result<(), IncludeError> {
+    let Some(exp) = expected else { return Ok(()) };
+    match Self::read_bounded_config_text(fs, url).await {
+      Ok(text) if blake3_hash(text.as_bytes()) == exp => Ok(()),
+      Ok(_) => Err(IncludeError::Conflict(format!("external modification detected on `{url}`; call refresh() before committing"))),
+      Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => Err(IncludeError::Conflict(format!("config file `{url}` was removed externally; call refresh() before committing"))),
+      Err(e) => Err(e),
+    }
+  }
+  fn clear_overlay_overrides(layer: &mut Vec<ConfigValue>, id: &str, patched_keys: &[String]) -> bool {
+    let mut changed = false;
+    layer.retain_mut(|entry| {
+      if entry.spec_id() != Some(id) {
+        return true;
+      }
+      if let Some(obj) = entry.as_object_mut() {
+        for k in patched_keys {
+          if k != "id" && obj.remove(k).is_some() {
+            changed = true;
+          }
+        }
+        obj.iter().any(|(k, _)| k != "id" && k != "name")
+      } else {
+        true
+      }
+    });
+    changed
+  }
+  fn clear_patch_overrides(patches: &mut Vec<PatchOptions>, id: &str, patched_keys: &[String]) {
+    patches.retain_mut(|p| {
+      if p.id.as_deref() == Some(id) && p.insert.is_none() {
+        for k in patched_keys {
+          p.overrides.remove(k);
+        }
+        !p.overrides.is_empty()
+      } else {
+        true
+      }
+    });
+  }
+  fn remove_from_patches(patches: &mut Vec<PatchOptions>, id: &str) -> bool {
+    let mut removed = false;
+    patches.retain_mut(|p| {
+      if let Some(ref mut ins) = p.insert {
+        if Self::remove_from_tree(ins, id).is_some() {
+          removed = true;
+        }
+        return !ins.is_empty();
+      }
+      if p.id.as_deref() == Some(id) {
+        removed = true;
+        return false;
+      }
+      true
+    });
+    removed
+  }
+  async fn apply_mutation<T>(&self, mutate: impl FnOnce(&mut Vec<ConfigValue>, &mut OverlayLayers, &mut Vec<PatchOptions>) -> Result<(T, bool, [bool; 3]), IncludeError>) -> Result<T, IncludeError> {
     let _guard = self.state.flush_lock.lock().await;
-    let (prev_base, overlay_layers) = {
+    let (prev_base, prev_overlays, prev_patches) = {
       let i = lock(&self.state.inner);
       if i.disposed {
         return Err(IncludeError::InvalidConfig("include instance is disposed".to_owned()));
       }
-      (i.base_items.clone(), i.overlay_layers.clone())
+      (i.base_items.clone(), i.overlay_layers.clone(), i.programmatic_patches.clone())
     };
-    let mut next_base = prev_base.clone();
-    let result = mutate(&mut next_base)?;
+    let (mut next_base, mut next_overlays, mut next_patches) = (prev_base.clone(), prev_overlays.clone(), prev_patches.clone());
+    let (result, base_dirty, overlay_dirty) = mutate(&mut next_base, &mut next_overlays, &mut next_patches)?;
     let mut seen = FxHashSet::default();
     Self::validate_unique_tree_ids(&next_base, &mut seen)?;
-    self.reconcile_items_async(&next_base, &overlay_layers, None).await?;
-    lock(&self.state.inner).base_items = next_base;
-    if let Err(err) = self.commit_locked().await {
-      lock(&self.state.inner).base_items = prev_base.clone();
-      let _ = self.reconcile_items_async(&prev_base, &overlay_layers, None).await;
+    self.reconcile_items_async(&next_base, &next_overlays, Some(&next_patches), None).await?;
+    {
+      let mut i = lock(&self.state.inner);
+      i.base_items = next_base;
+      i.overlay_layers = next_overlays;
+      i.programmatic_patches = next_patches;
+    }
+    if (base_dirty || overlay_dirty.iter().any(|&d| d))
+      && let Err(err) = self.commit_locked(base_dirty, overlay_dirty).await
+    {
+      {
+        let mut i = lock(&self.state.inner);
+        i.base_items = prev_base.clone();
+        i.overlay_layers = prev_overlays.clone();
+        i.programmatic_patches = prev_patches.clone();
+      }
+      let _ = self.reconcile_items_async(&prev_base, &prev_overlays, Some(&prev_patches), None).await;
       return Err(err);
     }
     Ok(result)
@@ -453,7 +537,7 @@ impl Include {
       return Err(IncludeError::InvalidConfig("declaration must be an object".to_owned()));
     }
     self
-      .apply_base_mutation(move |base| {
+      .apply_mutation(move |base, _, _| {
         let Some(obj) = decl.as_object_mut() else {
           return Err(IncludeError::InvalidConfig("declaration must be an object".to_owned()));
         };
@@ -466,7 +550,7 @@ impl Include {
           }
         };
         Self::insert_into_tree(base, parent, position, decl)?;
-        Ok(id)
+        Ok((id, true, [false; 3]))
       })
       .await
   }
@@ -474,6 +558,7 @@ impl Include {
     let Some(patch_obj) = patch.as_object_ref() else {
       return Err(IncludeError::InvalidConfig("update patch must be an object".to_owned()));
     };
+    let patched_keys: Vec<String> = patch_obj.iter().filter(|(k, _)| k.as_str() != "id").map(|(k, _)| k.clone()).collect();
     let merge_patch = |target: &mut ConfigValue| -> Result<(), IncludeError> {
       let Some(obj) = target.as_object_mut() else {
         return Err(IncludeError::InvalidConfig(format!("declaration `{id}` is not an object")));
@@ -490,57 +575,134 @@ impl Include {
       }
       Ok(())
     };
-    self
-      .apply_base_mutation(|base| {
-        if let Some(target_parent) = parent {
-          let mut entry = Self::remove_from_tree(base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
-          if let Some(pid) = target_parent
-            && Self::contains_id(&entry, pid)
-          {
-            return Err(IncludeError::InvalidConfig(format!("cannot move declaration `{id}` into itself")));
-          }
-          merge_patch(&mut entry)?;
-          Self::insert_into_tree(base, target_parent, position, entry)?;
-        } else if let Some(pos) = position {
-          let entry = Self::reorder_in_tree_mut(base, id, pos).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
-          merge_patch(entry)?;
-        } else {
-          let entry = Self::find_in_tree_mut(base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
-          merge_patch(entry)?;
+    let apply_in_tree = |items: &mut Vec<ConfigValue>| -> Result<bool, IncludeError> {
+      if let Some(target_parent) = parent {
+        let Some(mut entry) = Self::remove_from_tree(items, id) else { return Ok(false) };
+        if let Some(pid) = target_parent
+          && Self::contains_id(&entry, pid)
+        {
+          return Err(IncludeError::InvalidConfig(format!("cannot move declaration `{id}` into itself")));
         }
-        Ok(())
+        merge_patch(&mut entry)?;
+        Self::insert_into_tree(items, target_parent, position, entry)?;
+        Ok(true)
+      } else if let Some(pos) = position {
+        let Some(entry) = Self::reorder_in_tree_mut(items, id, pos) else { return Ok(false) };
+        merge_patch(entry)?;
+        Ok(true)
+      } else {
+        let Some(entry) = Self::find_in_tree_mut(items, id) else { return Ok(false) };
+        merge_patch(entry)?;
+        Ok(true)
+      }
+    };
+    self
+      .apply_mutation(|base, overlays, patches| {
+        let mut overlay_dirty = [false; 3];
+        if apply_in_tree(base)? {
+          for (slot, layer_opt) in overlays.iter_mut().enumerate() {
+            if let Some(layer) = layer_opt
+              && Self::clear_overlay_overrides(layer, id, &patched_keys)
+            {
+              overlay_dirty[slot] = true;
+            }
+          }
+          Self::clear_patch_overrides(patches, id, &patched_keys);
+          return Ok(((), true, overlay_dirty));
+        }
+        for slot in (0..3).rev() {
+          if let Some(ref mut layer) = overlays[slot]
+            && apply_in_tree(layer)?
+          {
+            overlay_dirty[slot] = true;
+            for higher in (slot + 1)..3 {
+              if let Some(ref mut hi) = overlays[higher]
+                && Self::clear_overlay_overrides(hi, id, &patched_keys)
+              {
+                overlay_dirty[higher] = true;
+              }
+            }
+            Self::clear_patch_overrides(patches, id, &patched_keys);
+            return Ok(((), false, overlay_dirty));
+          }
+        }
+        for p in patches.iter_mut() {
+          if let Some(ref mut ins) = p.insert
+            && apply_in_tree(ins)?
+          {
+            Self::clear_patch_overrides(patches, id, &patched_keys);
+            return Ok(((), false, [false; 3]));
+          }
+        }
+        Err(IncludeError::NotFound(id.to_owned()))
       })
       .await
   }
   pub async fn remove(&self, id: &str) -> Result<(), IncludeError> {
     self
-      .apply_base_mutation(|base| {
-        if Self::remove_from_tree(base, id).is_none() {
+      .apply_mutation(|base, overlays, patches| {
+        let base_removed = Self::remove_from_tree(base, id).is_some();
+        let mut overlay_dirty = [false; 3];
+        for (slot, layer_opt) in overlays.iter_mut().enumerate() {
+          if let Some(layer) = layer_opt
+            && Self::remove_from_tree(layer, id).is_some()
+          {
+            overlay_dirty[slot] = true;
+          }
+        }
+        let patch_removed = Self::remove_from_patches(patches, id);
+        if !base_removed && !overlay_dirty.iter().any(|&d| d) && !patch_removed {
           return Err(IncludeError::NotFound(id.to_owned()));
         }
-        Ok(())
+        Ok(((), base_removed, overlay_dirty))
       })
       .await
   }
-  async fn commit_locked(&self) -> Result<(), IncludeError> {
-    let (base_items, overlay_digests) = {
+  async fn commit_locked(&self, write_base: bool, dirty_overlays: [bool; 3]) -> Result<(), IncludeError> {
+    let (base_items, base_digest, overlay_layers, mut overlay_digests) = {
       let i = lock(&self.state.inner);
       if i.disposed {
         return Ok(());
       }
-      (i.base_items.clone(), i.overlay_digests)
+      (i.base_items.clone(), i.base_digest, i.overlay_layers.clone(), i.overlay_digests)
     };
-    let text = Self::serialize_declarations(&self.state.url, &base_items)?;
-    Self::write_config_atomic(&self.state.fs, &self.state.url, &text).await?;
-    let digest = composite_digest(blake3_hash(text.as_bytes()), &overlay_digests);
+    if write_base {
+      Self::check_disk_digest(&self.state.fs, &self.state.url, base_digest).await?;
+    }
+    for (slot, dirty) in dirty_overlays.iter().enumerate() {
+      if *dirty && let Some(ref ov_url) = self.state.overlay_urls[slot] {
+        Self::check_disk_digest(&self.state.fs, ov_url, overlay_digests[slot]).await?;
+      }
+    }
+    let mut new_base_digest = base_digest;
+    if write_base {
+      let text = Self::serialize_declarations(&self.state.url, &base_items)?;
+      Self::write_config_atomic(&self.state.fs, &self.state.url, &text).await?;
+      new_base_digest = Some(blake3_hash(text.as_bytes()));
+    }
+    for (slot, dirty) in dirty_overlays.iter().enumerate() {
+      if *dirty
+        && let Some(ref ov_url) = self.state.overlay_urls[slot]
+        && let Some(ref items) = overlay_layers[slot]
+      {
+        let text = Self::serialize_declarations(ov_url, items)?;
+        Self::write_config_atomic(&self.state.fs, ov_url, &text).await?;
+        overlay_digests[slot] = Some(blake3_hash(text.as_bytes()));
+      }
+    }
     let mut i = lock(&self.state.inner);
-    i.cached_digest = Some(digest);
-    let _ = i.ledger.append_postcard("include.write", &(self.state.url.as_str(), digest));
+    i.base_digest = new_base_digest;
+    i.overlay_digests = overlay_digests;
+    if let Some(bd) = new_base_digest {
+      let digest = composite_digest(bd, &overlay_digests);
+      i.cached_digest = Some(digest);
+      let _ = i.ledger.append_postcard("include.write", &(self.state.url.as_str(), digest));
+    }
     Ok(())
   }
   pub async fn commit(&self) -> Result<(), IncludeError> {
     let _guard = self.state.flush_lock.lock().await;
-    self.commit_locked().await
+    self.commit_locked(true, [false; 3]).await
   }
   pub fn wasm_plugins(&self) -> WasmPluginTable {
     lock(&self.state.inner).wasm.plugins.clone()

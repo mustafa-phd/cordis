@@ -114,7 +114,7 @@ pub(super) fn parse_for_spec<S: AsRef<str>>(cmd_idx: usize, args: &[S]) -> Resul
     let (oi, opt, short_ch) = match arg {
       lexopt::Arg::Value(v) => {
         let tok = os_to_string(v);
-        let is_first_run_wasm = spec.name == "run" && p.pos.is_empty() && is_wasm_target_path(&tok);
+        let is_first_run_wasm = spec.name == "run" && p.pos.is_empty() && is_standalone_run_target(&tok);
         p.pos.push(tok);
         if is_first_run_wasm {
           if let Some(mut raw) = parser.try_raw_args() {
@@ -193,7 +193,7 @@ pub(super) fn parse_listen_addr(cmd: &str, raw: &str) -> Result<(String, u16), C
   Ok((host.to_owned(), port))
 }
 fn looks_like_config_path(s: &str) -> bool {
-  s.contains(['/', '\\']) || is_wasm_target_path(s) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+  s.contains(['/', '\\']) || is_standalone_run_target(s) || s.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
 }
 fn looks_like_env_var_name(s: &str) -> bool {
   let bytes = s.as_bytes();

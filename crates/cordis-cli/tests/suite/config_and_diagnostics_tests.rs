@@ -3122,3 +3122,170 @@ fn wasi_messaging_validation_in_check_doctor_include_and_root_schema() {
     }
   }
 }
+
+#[tokio::test]
+async fn spawn_decl_fiber_retries_after_transient_update_and_restart_failures() {
+  let update_attempts = Arc::new(AtomicUsize::new(0));
+  let start_attempts = Arc::new(AtomicUsize::new(0));
+  let applied_vals = Arc::new(Mutex::new(Vec::<i64>::new()));
+
+  let (ua, av) = (Arc::clone(&update_attempts), Arc::clone(&applied_vals));
+  let flaky_update = Component::with_config::<ConfigValue, _>(move |ctx, init| {
+    let v = init.get("v").and_then(ConfigValue::as_i64).unwrap_or(0);
+    av.lock().unwrap().push(v);
+    let (ua, av) = (Arc::clone(&ua), Arc::clone(&av));
+    let _sub = ctx.fiber().on_update(move |next_cfg, _| {
+      let (ua, av) = (Arc::clone(&ua), Arc::clone(&av));
+      Box::pin(async move {
+        let next = next_cfg.downcast::<ConfigValue>().map_err(|_| CoreError::custom("mismatch"))?;
+        let attempt = ua.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+          return Err(CoreError::custom("transient update error"));
+        }
+        av.lock().unwrap().push(next.get("v").and_then(ConfigValue::as_i64).unwrap_or(-1));
+        Ok(())
+      })
+    })?;
+    Ok(EffectOutput::None)
+  });
+
+  let sa = Arc::clone(&start_attempts);
+  let flaky_restart = Component::with_config::<ConfigValue, _>(move |_ctx, _init| {
+    let attempt = sa.fetch_add(1, Ordering::SeqCst);
+    if attempt == 1 {
+      return Err(CoreError::custom("transient restart error"));
+    }
+    Ok(EffectOutput::None)
+  });
+
+  let comps = ComponentMap::new();
+  comps.register("flaky-update", flaky_update);
+  comps.register("flaky-restart", flaky_restart);
+  let spawner = build_spec_spawner(comps);
+
+  let ctx = Context::new();
+  let d1 = parse_yaml("id: u1\nname: flaky-update\nconfig:\n  v: 1\n").value;
+  let d2 = parse_yaml("id: u1\nname: flaky-update\nconfig:\n  v: 2\n").value;
+  let f = spawner(&ctx, d1).unwrap();
+  f.await_active().await.unwrap();
+  // First update fails with transient error; st.config must NOT be committed to d2.
+  assert!(f.update(Arc::new(d2.clone())).await.is_err());
+  assert_eq!(*applied_vals.lock().unwrap(), vec![1]);
+  // Retrying with the exact same d2 must not short-circuit and must apply v=2.
+  f.update(Arc::new(d2)).await.expect("retry after transient in-place update error must succeed");
+  assert_eq!(update_attempts.load(Ordering::SeqCst), 1);
+  assert_eq!(*applied_vals.lock().unwrap(), vec![1, 2]);
+  let _ = f.dispose().await;
+
+  // Now test restart path (changing `isolate` forces Restart).
+  let r1 = parse_yaml("id: r1\nname: flaky-restart\nconfig:\n  v: 1\n").value;
+  let r2 = parse_yaml("id: r1\nname: flaky-restart\nisolate:\n  foo: realm-a\nconfig:\n  v: 2\n").value;
+  let fr = spawner(&ctx, r1).unwrap();
+  fr.await_active().await.unwrap();
+  assert!(fr.update(Arc::new(r2.clone())).await.is_err());
+  fr.update(Arc::new(r2)).await.expect("retry after transient restart error must succeed");
+  assert_eq!(start_attempts.load(Ordering::SeqCst), 3);
+  let _ = fr.dispose().await;
+}
+
+#[tokio::test]
+async fn include_plugin_in_place_update_preserves_path_and_mode_fields() {
+  use cordis_cli::{BuiltinComponentDeps, register_builtin_components_with_wasm_loader};
+  use cordis_fs::MemoryFs;
+  let fs = Fs::new();
+  let _g = fs.mount("memory:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.write_file("memory:///a.yml", b"- id: c1\n  name: rec\n  config:\n    tag: from-a\n".to_vec()).await.unwrap();
+  fs.write_file("memory:///b.yml", b"- id: c1\n  name: rec\n  config:\n    tag: from-b\n".to_vec()).await.unwrap();
+  fs.write_file("memory:///b.prod.yml", b"- id: c1\n  name: rec\n  config:\n    tag: from-b-prod\n".to_vec()).await.unwrap();
+
+  let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let seen_c = Arc::clone(&seen);
+  let rec = Component::with_config::<ConfigValue, _>(move |_ctx, cfg| {
+    if let Some(tag) = cfg.get("tag").and_then(ConfigValue::as_str) {
+      seen_c.lock().unwrap().push(tag.to_owned());
+    }
+    Ok(EffectOutput::None)
+  });
+
+  let comps = ComponentMap::new();
+  comps.register("rec", rec);
+  register_builtin_components_with_wasm_loader(
+    &comps,
+    BuiltinComponentDeps {
+      fs: fs.clone(),
+      logger: build_logger(&WorkerConfig::default()).unwrap().logger("test"),
+      base_dir: None,
+      env_map: None,
+      route_registry: cordis_cli::wasm_bridges::ServerRouteRegistry::new(),
+      allow_loopback_http: false,
+      wasm_loader: None,
+      env_reload: None,
+      #[cfg(feature = "template")]
+      template_registry: None,
+    },
+  );
+
+  let spawner = build_spec_spawner(comps);
+  let ctx = Context::new();
+  let inc_a = parse_yaml("id: inc\nname: '@cordisjs/include'\nconfig:\n  path: memory:///a.yml\n").value;
+  let inc_b = parse_yaml("id: inc\nname: '@cordisjs/include'\nconfig:\n  path: memory:///b.yml\n  mode: prod\n").value;
+  let fiber = spawner(&ctx, inc_a).unwrap();
+  fiber.await_active().await.unwrap();
+  ctx.flush().await;
+  assert_eq!(*seen.lock().unwrap(), vec!["from-a"]);
+
+  fiber.update(Arc::new(inc_b)).await.expect("in-place update of @cordisjs/include with new path and mode must succeed");
+  ctx.flush().await;
+  assert!(seen.lock().unwrap().contains(&"from-b-prod".to_owned()), "expected from-b-prod after path+mode update, got {:?}", *seen.lock().unwrap());
+  let _ = fiber.dispose().await;
+}
+
+#[tokio::test]
+async fn include_commit_detects_disk_conflict_and_routes_overlay_and_patch_mutations() {
+  use cordis_fs::MemoryFs;
+  let fs = Fs::new();
+  let _g = fs.mount("memory:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.write_file("memory:///cordis.yml", b"- id: base1\n  name: noop\n  config:\n    v: 1\n".to_vec()).await.unwrap();
+  fs.write_file("memory:///cordis.local.yml", b"- id: base1\n  config:\n    v: 99\n- id: ov1\n  name: noop\n  config:\n    v: 10\n".to_vec()).await.unwrap();
+
+  let comps = ComponentMap::new();
+  comps.register("noop", Component::with_config::<ConfigValue, _>(|_, _| Ok(EffectOutput::None)));
+  let patch_decl = parse_yaml("id: p1\nname: noop\nconfig:\n  v: 5\n").value;
+  let cfg = IncludeConfig { path: "memory:///cordis.yml".into(), patches: vec![PatchOptions { insert: Some(vec![patch_decl]), ..Default::default() }], ..Default::default() };
+  let inc = Include::start(Context::new(), fs.clone(), cfg, comps).await.unwrap();
+
+  // 1. Updating base1 clears the conflicting overlay override so effective_tree reflects v=2.
+  let patch_v2 = parse_yaml("config:\n  v: 2\n").value;
+  inc.update("base1", patch_v2, None, None).await.unwrap();
+  let b1 = inc.effective_tree().into_iter().find(|d| d.spec_id() == Some("base1")).unwrap();
+  assert_eq!(b1.get("config").and_then(|c| c.get("v")).and_then(ConfigValue::as_i64), Some(2));
+
+  // 2. Updating and removing overlay-only declaration ov1 routes to cordis.local.yml.
+  let patch_v20 = parse_yaml("config:\n  v: 20\n").value;
+  inc.update("ov1", patch_v20, None, None).await.unwrap();
+  let ov = inc.effective_tree().into_iter().find(|d| d.spec_id() == Some("ov1")).unwrap();
+  assert_eq!(ov.get("config").and_then(|c| c.get("v")).and_then(ConfigValue::as_i64), Some(20));
+  inc.remove("ov1").await.unwrap();
+  assert!(inc.effective_tree().iter().all(|d| d.spec_id() != Some("ov1")));
+
+  // 3. Updating and removing programmatic-patch declaration p1 works cleanly.
+  let patch_v6 = parse_yaml("config:\n  v: 6\n").value;
+  inc.update("p1", patch_v6, None, None).await.unwrap();
+  let p1 = inc.effective_tree().into_iter().find(|d| d.spec_id() == Some("p1")).unwrap();
+  assert_eq!(p1.get("config").and_then(|c| c.get("v")).and_then(ConfigValue::as_i64), Some(6));
+  inc.remove("p1").await.unwrap();
+  assert!(inc.effective_tree().iter().all(|d| d.spec_id() != Some("p1")));
+
+  // 4. External disk edit triggers IncludeError::Conflict on commit/mutation without clobbering disk!
+  let external = b"- id: base1\n  name: noop\n  config:\n    v: 777\n";
+  fs.write_file("memory:///cordis.yml", external.to_vec()).await.unwrap();
+  let err = inc.commit().await.expect_err("commit after external disk edit must return Conflict");
+  assert!(matches!(err, IncludeError::Conflict(_)), "expected Conflict, got {err:?}");
+  let on_disk = fs.read_bytes("memory:///cordis.yml").await.unwrap();
+  assert_eq!(on_disk.as_slice(), external, "external disk edit must not be clobbered");
+
+  // After refresh(), commit() succeeds cleanly.
+  inc.refresh().await.unwrap();
+  inc.commit().await.unwrap();
+  inc.dispose().await.unwrap();
+}
