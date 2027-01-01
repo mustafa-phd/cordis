@@ -1,8 +1,17 @@
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
 use crate::{
-  body::RequestBody, error::ConfigValidationError, error::HttpError, headers::HeaderPatch, headers::HttpHeaders, proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth,
-  url::sanitize_parsed_url, url::sanitize_url,
+  body::RequestBody,
+  cache::{CacheConfig, CacheMode, HttpCacheStore, SharedCacheStore, validate_cache_config},
+  error::ConfigValidationError,
+  error::HttpError,
+  headers::HeaderPatch,
+  headers::HttpHeaders,
+  proxy::CompiledProxy,
+  proxy::ProxyConfig,
+  proxy::encode_basic_auth,
+  url::sanitize_parsed_url,
+  url::sanitize_url,
 };
 use crate::{retry::RetryConfig, retry::validate_retry_config, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
 use cordis_core::AbortSignal;
@@ -162,6 +171,10 @@ pub struct HttpConfig {
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
   #[serde(default)]
   pub capture_trailers: Option<bool>,
+  #[serde(default)]
+  pub cache: Option<CacheConfig>,
+  #[serde(skip)]
+  pub cache_store: Option<SharedCacheStore>,
   #[serde(skip)]
   pub dns_resolver: Option<SharedDnsResolver>,
 }
@@ -177,6 +190,8 @@ impl fmt::Debug for HttpConfig {
       .field("local_address", &self.local_address)
       .field("tcp_nodelay", &self.tcp_nodelay)
       .field("tcp_keepalive", &self.tcp_keepalive)
+      .field("cache", &self.cache)
+      .field("cache_store", &self.cache_store)
       .field("dns_resolver", &self.dns_resolver)
       .finish()
   }
@@ -202,7 +217,7 @@ impl HttpConfig {
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
-    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool,
+    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, cache: CacheConfig,
   );
   header_patch_builders!(headers);
   effective_getters!(
@@ -230,6 +245,9 @@ impl HttpConfig {
   pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
     (self.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
   }
+  pub fn cache_store(mut self, store: Arc<dyn HttpCacheStore>) -> Self {
+    (self.cache_store = Some(SharedCacheStore::new(store)), self).1
+  }
   pub fn effective_pool_idle_timeout(&self) -> Duration {
     Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS))
   }
@@ -246,6 +264,8 @@ impl HttpConfig {
       && self.proxy.is_none()
       && self.unix_socket.is_none()
       && self.resolve_overrides.is_empty()
+      && self.cache.is_none()
+      && self.cache_store.is_none()
       && self.dns_resolver.is_none()
       && for_copy_cfg_fields!(all_none)
   }
@@ -256,18 +276,26 @@ impl HttpConfig {
     let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
     it.for_each(|c| if n < rest.len() { (rest[n], n) = (c, n + 1) } else { spill.push(c) });
     let all = || std::iter::once(first).chain(rest[..n].iter().copied()).chain(spill.iter().copied());
-    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut last_dns, mut hdr_ops, mut hdr_srcs, mut retry) =
-      (Self::default(), None, None, None, None, None, 0usize, 0usize, None::<RetryConfig>);
+    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut last_dns, mut last_cache_store, mut hdr_ops, mut hdr_srcs, mut retry, mut cache) =
+      (Self::default(), None, None, None, None, None, None, 0usize, 0usize, None::<RetryConfig>, None::<CacheConfig>);
     for ov in all() {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
-      (last_base, last_tls, last_proxy, last_uds, last_dns) =
-        (ov.base_url.as_ref().or(last_base), ov.tls.as_ref().or(last_tls), ov.proxy.as_ref().or(last_proxy), ov.unix_socket.as_ref().or(last_uds), ov.dns_resolver.as_ref().or(last_dns));
+      (last_base, last_tls, last_proxy, last_uds, last_dns, last_cache_store) = (
+        ov.base_url.as_ref().or(last_base),
+        ov.tls.as_ref().or(last_tls),
+        ov.proxy.as_ref().or(last_proxy),
+        ov.unix_socket.as_ref().or(last_uds),
+        ov.dns_resolver.as_ref().or(last_dns),
+        ov.cache_store.as_ref().or(last_cache_store),
+      );
       (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
       ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
+      ov.cache.as_ref().into_iter().for_each(|o| cache = Some(cache.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
-    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.dns_resolver, acc.retry) = (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), last_dns.cloned(), retry);
+    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.dns_resolver, acc.cache_store, acc.retry, acc.cache) =
+      (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), last_dns.cloned(), last_cache_store.cloned(), retry, cache);
     acc.headers = match hdr_srcs {
       0 => HeaderPatch::new(),
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
@@ -289,6 +317,7 @@ pub struct RequestConfig {
   pub signal: Option<AbortSignal>,
   pub pinned_addrs: Option<Vec<SocketAddr>>,
   pub on_redirect: Option<RedirectHook>,
+  pub cache_mode: Option<CacheMode>,
 }
 macro_rules! req_cfg_setters {
   (cfg: [$($cf:ident: $ct:ty),*]; own: [$($of:ident: $ot:ty),*]; body_res: [$($(#[$m:meta])* $bf:ident),*]) => {
@@ -305,9 +334,9 @@ impl RequestConfig {
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool,
-      redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool
+      redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool, cache: CacheConfig
     ];
-    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook];
+    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, cache_mode: CacheMode];
     body_res: [#[cfg(feature = "json")] json, form]
   );
   header_patch_builders!(config.headers);
@@ -320,6 +349,9 @@ impl RequestConfig {
   }
   pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
     (self.config.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
+  }
+  pub fn cache_store(mut self, store: Arc<dyn HttpCacheStore>) -> Self {
+    (self.config.cache_store = Some(SharedCacheStore::new(store)), self).1
   }
   pub fn method(mut self, v: impl Into<String>) -> Self {
     (self.method = Some(v.into()), self).1
@@ -341,9 +373,9 @@ impl RequestConfig {
     self
   }
   pub fn try_clone(&self) -> Option<Self> {
-    let (body, method, config, params, signal, pinned_addrs, on_redirect) =
-      (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone());
-    Some(Self { method, body, config, params, signal, pinned_addrs, on_redirect })
+    let (body, method, config, params, signal, pinned_addrs, on_redirect, cache_mode) =
+      (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone(), self.cache_mode);
+    Some(Self { method, body, config, params, signal, pinned_addrs, on_redirect, cache_mode })
   }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
     let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
@@ -372,6 +404,7 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
     config.base_url.as_deref().map(|b| Url::parse(b).ok().filter(|u| matches!(u.scheme(), "http" | "https")).ok_or_else(|| ve("base_url".into(), "must be a valid http/https URL"))).transpose()?;
   config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
   config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
+  config.cache.as_ref().map_or(Ok(()), validate_cache_config)?;
   if let Some(ka) = &config.tcp_keepalive {
     validate_tcp_keepalive(ka).map_err(|(path, msg)| ve(path.into(), msg))?;
   }

@@ -1,4 +1,7 @@
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
+use crate::cache::{
+  CacheConfig, CacheMode, CachedResponse, FreshnessDecision, HttpCacheStore, MemoryCacheStore, SharedCacheStore, build_cached_http_response, capture_body_up_to, policy as cache_policy,
+};
 use crate::retry::{ResolvedRetryPolicy, RetryBudgetMap, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config_full,
@@ -55,6 +58,8 @@ struct CompiledConfig {
   tls: Option<Arc<HttpTlsConfig>>,
   proxy: Option<Arc<CompiledProxy>>,
   resolve_overrides: Option<Arc<HashMap<String, Vec<SocketAddr>>>>,
+  cache_store: Option<SharedCacheStore>,
+  cache_config: CacheConfig,
 }
 impl CompiledConfig {
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
@@ -66,7 +71,23 @@ impl CompiledConfig {
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
     let resolve_overrides = (!config.resolve_overrides.is_empty()).then(|| Arc::new(config.resolve_overrides.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect()));
-    Ok(Arc::new(Self { config, parsed_base_url, headers_raw, headers_auto_dec, headers_auto_dec_ct: std::array::from_fn(|_| OnceLock::new()), auto_dec, retry_policy, tls, proxy, resolve_overrides }))
+    let cache_config = config.cache.clone().unwrap_or_default();
+    let cache_enabled = config.cache.as_ref().map_or(config.cache_store.is_some(), |cc| cc.enabled);
+    let cache_store = if cache_enabled { config.cache_store.clone().or_else(|| Some(SharedCacheStore::new(Arc::new(MemoryCacheStore::from_config(&cache_config))))) } else { None };
+    Ok(Arc::new(Self {
+      config,
+      parsed_base_url,
+      headers_raw,
+      headers_auto_dec,
+      headers_auto_dec_ct: std::array::from_fn(|_| OnceLock::new()),
+      auto_dec,
+      retry_policy,
+      tls,
+      proxy,
+      resolve_overrides,
+      cache_store,
+      cache_config,
+    }))
   }
   fn headers_with_default_ct(&self, ct: &str) -> Option<HttpHeaders> {
     let idx = STATIC_CONTENT_TYPES.iter().position(|&s| s == ct)?;
@@ -264,7 +285,9 @@ impl Http {
           && c.unix_socket.is_none()
           && c.local_address.is_none()
           && c.tcp_keepalive.is_none()
-          && c.resolve_overrides.is_empty() =>
+          && c.resolve_overrides.is_empty()
+          && c.cache.is_none()
+          && c.cache_store.is_none() =>
       {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
@@ -313,14 +336,55 @@ impl Http {
     let deadline = hop_ctx.eff(|c| c.timeout).filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
     let budget_cfg = base_compiled.retry_policy.as_ref().and_then(|p| p.budget);
     budget_cfg.map(|cfg| self.shared.retry_budgets.record(target.host_str().unwrap_or(""), target.port_or_known_default(), cfg, false));
+    let cache_mode = req_cfg.cache_mode.unwrap_or_default();
+    let cache_active = base_compiled.cache_store.as_ref().filter(|_| cache_mode != CacheMode::NoStore);
     #[cfg(not(target_arch = "wasm32"))]
-    let fast_single = max_retries == 0 && !has_fetch_hooks && deadline.is_none();
+    let fast_single = max_retries == 0 && !has_fetch_hooks && deadline.is_none() && cache_active.is_none();
     #[cfg(target_arch = "wasm32")]
-    let fast_single = max_retries == 0 && !has_fetch_hooks;
+    let fast_single = max_retries == 0 && !has_fetch_hooks && cache_active.is_none();
     if fast_single {
       let init = hop_ctx.build_init(method, base_headers, body, active_sig.cloned(), pinned_addrs);
       return self.run_fetch_hops(Cow::Owned(target), init, hop_ctx, header_replay).await;
     }
+    let cache_key_url = cache_active.map(|_| target.as_str().to_owned());
+    let req_cc = cache_active.map(|_| cache_policy::parse_cache_control(&base_headers));
+    let req_headers_for_cache = cache_active.filter(|_| cache_policy::is_cacheable_method(&method)).map(|_| base_headers.clone());
+    let mut stale_entry: Option<CachedResponse> = None;
+    if let (Some(store), Some(key_url), Some(rcc)) = (cache_active, cache_key_url.as_deref(), req_cc.as_ref())
+      && cache_policy::is_cacheable_method(&method)
+    {
+      let only_if_cached = cache_mode == CacheMode::OnlyIfCached || rcc.only_if_cached;
+      if cache_mode != CacheMode::Reload
+        && !rcc.no_store
+        && let Some(entry) = store.get(&method, key_url, &base_headers).await
+      {
+        let resp_cc = cache_policy::parse_cache_control(&entry.headers);
+        let now = cache_policy::now_epoch_secs();
+        let (decision, age) = cache_policy::evaluate_freshness(rcc, &resp_cc, entry.initial_age, entry.response_time, entry.freshness_lifetime, now);
+        if decision == FreshnessDecision::Fresh {
+          return Ok(build_cached_http_response(&entry, method, age));
+        }
+        if only_if_cached {
+          return Err(HttpError::status_error(method.as_ref(), key_url, 504, "Gateway Timeout", None));
+        }
+        if !base_headers.contains("if-none-match")
+          && let Some(etag) = entry.headers.get("etag")
+        {
+          base_headers.set_str("if-none-match", etag);
+          header_replay = None;
+        }
+        if !base_headers.contains("if-modified-since")
+          && let Some(lm) = entry.headers.get("last-modified")
+        {
+          base_headers.set_str("if-modified-since", lm);
+          header_replay = None;
+        }
+        stale_entry = Some(entry);
+      } else if only_if_cached {
+        return Err(HttpError::status_error(method.as_ref(), key_url, 504, "Gateway Timeout", None));
+      }
+    }
+    let request_time = cache_active.map_or(0, |_| cache_policy::now_epoch_secs());
     #[cfg(not(target_arch = "wasm32"))]
     let deadline_meta = deadline.map(|(dl, ms)| (dl, ms, method.as_ref().to_owned(), sanitize_parsed_url(&target)));
     let run_attempts = async {
@@ -373,12 +437,78 @@ impl Http {
       }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((dl, ms, err_method, err_url)) = deadline_meta {
+    let mut resp = if let Some((dl, ms, err_method, err_url)) = deadline_meta {
       let resp = tokio::time::timeout_at(dl, run_attempts).await.map_err(|_| HttpError::timeout(&err_method, &err_url, ms))??;
       resp.body.wrap_deadline(dl, ms, err_method, err_url);
-      return Ok(resp);
+      resp
+    } else {
+      run_attempts.await?
+    };
+    #[cfg(target_arch = "wasm32")]
+    let mut resp = run_attempts.await?;
+    if let (Some(store), Some(key_url)) = (cache_active, cache_key_url.as_deref()) {
+      if cache_policy::is_unsafe_method(&method) {
+        if resp.status < 400 {
+          store.delete_url(key_url).await;
+        }
+      } else if cache_policy::is_cacheable_method(&method) {
+        let response_time = cache_policy::now_epoch_secs();
+        let cc_cfg = &base_compiled.cache_config;
+        let shared = cc_cfg.effective_shared();
+        let rcc = req_cc.as_ref().cloned().unwrap_or_default();
+        let req_hdrs = req_headers_for_cache.as_ref();
+        if resp.status == 304
+          && let Some(mut stale) = stale_entry
+        {
+          let merged_headers = cache_policy::merge_304_headers(&stale.headers, &resp.headers);
+          let merged_cc = cache_policy::parse_cache_control(&merged_headers);
+          let initial_age = cache_policy::compute_initial_age(&merged_headers, request_time, response_time);
+          let freshness_lifetime = cache_policy::compute_freshness_lifetime(&merged_headers, &merged_cc, response_time, shared, cc_cfg.effective_default_ttl_secs());
+          stale.headers = merged_headers;
+          stale.request_time = request_time;
+          stale.response_time = response_time;
+          stale.initial_age = initial_age;
+          stale.freshness_lifetime = freshness_lifetime;
+          if let Some(vary_names) = cache_policy::parse_vary(&stale.headers)
+            && let Some(rh) = req_hdrs
+          {
+            stale.vary = cache_policy::extract_vary_values(rh, &vary_names);
+          }
+          resp.cancel();
+          if let Some(rh) = req_hdrs
+            && cache_policy::can_store_response(rh, &rcc, stale.status, &stale.headers, &merged_cc, shared)
+          {
+            store.put(&method, key_url, stale.clone()).await;
+          }
+          return Ok(build_cached_http_response(&stale, method, initial_age));
+        } else if let Some(rh) = req_hdrs {
+          let resp_cc = cache_policy::parse_cache_control(&resp.headers);
+          if cache_policy::can_store_response(rh, &rcc, resp.status, &resp.headers, &resp_cc, shared)
+            && let Some(vary_names) = cache_policy::parse_vary(&resp.headers)
+          {
+            let captured = if method.eq_ignore_ascii_case("HEAD") { Some(bytes::Bytes::new()) } else { capture_body_up_to(&mut resp, cc_cfg.effective_max_entry_bytes()).await? };
+            if let Some(body_bytes) = captured {
+              let initial_age = cache_policy::compute_initial_age(&resp.headers, request_time, response_time);
+              let freshness_lifetime = cache_policy::compute_freshness_lifetime(&resp.headers, &resp_cc, response_time, shared, cc_cfg.effective_default_ttl_secs());
+              let entry = CachedResponse {
+                status: resp.status,
+                status_text: resp.status_text.as_ref().to_owned(),
+                headers: resp.headers.clone(),
+                body: body_bytes,
+                url: if resp.url.is_empty() { sanitize_parsed_url(&target) } else { resp.url.clone() },
+                vary: cache_policy::extract_vary_values(rh, &vary_names),
+                request_time,
+                response_time,
+                initial_age,
+                freshness_lifetime,
+              };
+              store.put(&method, key_url, entry).await;
+            }
+          }
+        }
+      }
     }
-    run_attempts.await
+    Ok(resp)
   }
   async fn run_fetch_hops(&self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut header_replay: Option<HeaderReplay>) -> Result<HttpResponse, HttpError> {
     let (hop_sig, mut custom_proxy, mut hops, mut previous) = (init.signal.take(), init.proxy.take(), 0usize, Vec::new());
@@ -506,6 +636,7 @@ impl RequestBuilder<'_> {
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
       block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, dns_resolver: Arc<dyn DnsResolver>,
+      cache: CacheConfig, cache_store: Arc<dyn HttpCacheStore>, cache_mode: CacheMode,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form
     ];
     two: [header, append_header, param];

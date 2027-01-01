@@ -154,6 +154,7 @@ pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
 }
 mod addr;
 mod body;
+mod cache;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod codec;
@@ -174,6 +175,10 @@ pub use body::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
 pub use bytes::Bytes;
+pub use cache::{
+  CacheConfig, CacheControl, CacheFuture, CacheKey, CacheMode, CachedResponse, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS,
+  FreshnessDecision, HttpCacheStore, MemoryCacheStore, SharedCacheStore, parse_cache_control,
+};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
@@ -208,6 +213,10 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let proxy_headers = SchemaType::array(SchemaType::tuple([s(), s()]).closed().build()).build();
     let proxy =
       ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).field("headers", proxy_headers.optional(), false).build();
+    let cache = ["max_entries", "max_bytes", "max_entry_bytes", "max_variants_per_key", "default_ttl_secs"]
+      .into_iter()
+      .fold(SchemaType::object().field("enabled", SchemaType::boolean().optional(), false).field("shared", SchemaType::boolean().optional(), false), |b, k| b.field(k, u0().optional(), false))
+      .build();
     let b = [
       ("base_url", s().optional(), Some("Default base URL for outbound requests")),
       ("headers", headers, Some("Default request headers")),
@@ -216,6 +225,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("retry", any().optional(), Some("Retry policy configuration")),
       ("tls", any().optional(), Some("Outbound TLS configuration")),
       ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
+      ("cache", cache.optional(), Some("RFC 9111 HTTP response cache configuration")),
       ("block_private_ips", SchemaType::boolean().optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::boolean().optional(), Some("Permit requests to loopback addresses")),
       ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),

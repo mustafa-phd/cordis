@@ -2906,3 +2906,108 @@ http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation,
   }
   ctx_s.fiber().dispose().await.unwrap();
 });
+
+http_test!(http_and_connect_proxy_enforce_ssrf_blocklist_on_pinned_addrs, {
+  let proxy_hits = Arc::new(AtomicUsize::new(0));
+  let hits_s = Arc::clone(&proxy_hits);
+  let origin = spawn_http_sync(|_req| ok_text(b"proxied-loopback-ok".to_vec())).await;
+  let http_proxy = spawn_raw_server(move |mut sock| {
+    let hits = Arc::clone(&hits_s);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _hdrs, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+      hits.fetch_add(1, Ordering::SeqCst);
+      if req_line.starts_with("CONNECT ") {
+        let mut parts = req_line.split_whitespace();
+        let _ = parts.next();
+        let authority = parts.next().unwrap_or("");
+        if let Ok(mut up) = tokio::net::TcpStream::connect(authority).await {
+          let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+          let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+        }
+      } else {
+        let _ = write_http_ok(&mut sock, b"proxied-loopback-ok", false).await;
+      }
+    }
+  })
+  .await;
+
+  let proxy_cfg = ProxyConfig::all(format!("http://127.0.0.1:{}", http_proxy.port()));
+  let (ctx, http) = single_worker_http(HttpConfig::new().proxy(proxy_cfg.clone()).block_private_ips(true).allow_loopback(false));
+
+  // 1. HTTP forward proxy: pinned private IP is blocked before contacting proxy.
+  let err_priv = timed(http.get("http://public.example/secret").pinned_addrs(vec![SocketAddr::from(([10, 0, 0, 1], 80))]).send(), "http proxy pinned private ip").await.unwrap_err();
+  assert_ssrf_blocked(&err_priv);
+
+  // 2. HTTP forward proxy: pinned loopback IP is blocked when allow_loopback=false.
+  let err_lb = timed(http.get("http://public.example/loopback").pinned_addrs(vec![origin.addr()]).send(), "http proxy pinned loopback denied").await.unwrap_err();
+  assert_ssrf_blocked(&err_lb);
+
+  // 3. HTTP forward proxy: mixed pinned list [public, private] is rejected if ANY address is blocked.
+  let err_mixed =
+    timed(http.get("http://public.example/mixed").pinned_addrs(vec![SocketAddr::from(([93, 184, 216, 34], 80)), SocketAddr::from(([192, 168, 1, 10], 80))]).send(), "http proxy mixed pinned addrs")
+      .await
+      .unwrap_err();
+  assert_ssrf_blocked(&err_mixed);
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 0, "blocked pinned HTTP proxy requests must never reach the proxy");
+
+  // 4. HTTP forward proxy: pinned loopback IP succeeds when allow_loopback=true.
+  let ok_body =
+    timed(http.get("http://public.example/loopback-ok").allow_loopback(true).pinned_addrs(vec![origin.addr()]).send(), "http proxy pinned loopback allowed").await.unwrap().text().await.unwrap();
+  assert_eq!(ok_body, "proxied-loopback-ok");
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+  ctx.fiber().dispose().await.unwrap();
+
+  // 5. HTTPS CONNECT proxy: pinned private, loopback (denied/allowed), and mixed pinned lists.
+  #[cfg(feature = "tls")]
+  {
+    let tls_origin = spawn_tls_keep_alive_server("connect-loopback-ok").await;
+    let connect_hits = Arc::new(AtomicUsize::new(0));
+    let ch_s = Arc::clone(&connect_hits);
+    let connect_proxy = spawn_raw_server(move |mut sock| {
+      let hits = Arc::clone(&ch_s);
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, _hdrs, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+        hits.fetch_add(1, Ordering::SeqCst);
+        let mut parts = req_line.split_whitespace();
+        if parts.next() != Some("CONNECT") {
+          return;
+        }
+        let authority = parts.next().unwrap_or("");
+        let Ok(mut up) = tokio::net::TcpStream::connect(authority).await else { return };
+        let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+        let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+      }
+    })
+    .await;
+
+    let (ctx_t, http_t) =
+      single_worker_http(HttpConfig::new().tls(test_tls_config()).proxy(ProxyConfig::https(format!("http://127.0.0.1:{}", connect_proxy.port()))).block_private_ips(true).allow_loopback(false));
+
+    let c_priv = timed(http_t.get("https://localhost/secret").pinned_addrs(vec![SocketAddr::from(([10, 0, 0, 2], 443))]).send(), "connect proxy pinned private").await.unwrap_err();
+    assert_ssrf_blocked(&c_priv);
+
+    let c_lb = timed(http_t.get("https://localhost/loopback").pinned_addrs(vec![tls_origin.addr()]).send(), "connect proxy pinned loopback denied").await.unwrap_err();
+    assert_ssrf_blocked(&c_lb);
+
+    let c_mixed =
+      timed(http_t.get("https://localhost/mixed").pinned_addrs(vec![SocketAddr::from(([93, 184, 216, 34], 443)), SocketAddr::from(([172, 16, 0, 5], 443))]).send(), "connect proxy mixed pinned addrs")
+        .await
+        .unwrap_err();
+    assert_ssrf_blocked(&c_mixed);
+    assert_eq!(connect_hits.load(Ordering::SeqCst), 0, "blocked pinned CONNECT requests must never reach the proxy");
+
+    let c_ok = timed(http_t.get(format!("https://localhost:{}/ok", tls_origin.port())).allow_loopback(true).pinned_addrs(vec![tls_origin.addr()]).send(), "connect proxy pinned loopback allowed")
+      .await
+      .unwrap()
+      .text()
+      .await
+      .unwrap();
+    assert_eq!(c_ok, "connect-loopback-ok");
+    assert_eq!(connect_hits.load(Ordering::SeqCst), 1);
+
+    ctx_t.fiber().dispose().await.unwrap();
+  }
+});

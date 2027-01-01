@@ -44,12 +44,21 @@ async fn recv_or_eof<D: Decoder<Error = io::Error>>(io: &Io<Sealed>, codec: &D, 
 fn fmt_host(host: &str) -> String {
   if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() }
 }
-fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> {
-  match (req.addrs().next(), bp) {
-    (Some(a), _) => Ok((a.ip().to_string(), a.port())),
-    (None, true) => Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}"))),
-    (None, false) => Ok((req.host().to_owned(), req.port())),
+fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, allow_loopback: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> {
+  let mut addrs = req.addrs();
+  if let Some(first) = addrs.next() {
+    if bp {
+      for addr in std::iter::once(first).chain(addrs) {
+        ensure!(
+          !is_blocked_ip(addr.ip(), allow_loopback),
+          typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address"))
+        );
+      }
+    }
+    return Ok((first.ip().to_string(), first.port()));
   }
+  ensure!(!bp, typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}")));
+  Ok((req.host().to_owned(), req.port()))
 }
 fn framing_err_to_io(err: FramingError) -> io::Error {
   match err {
@@ -149,12 +158,13 @@ pub(super) struct ProxyBase {
   host: String,
   proxy_addrs: Option<Arc<[SocketAddr]>>,
   bp: bool,
+  allow_loopback: bool,
   #[cfg(feature = "tls")]
   proxy_tls: Option<TlsArg>,
   tcp_opts: TcpSocketOptions,
 }
 impl ProxyBase {
-  pub(super) fn new(host: String, proxy_addrs: Option<Arc<[SocketAddr]>>, bp: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
+  pub(super) fn new(host: String, proxy_addrs: Option<Arc<[SocketAddr]>>, bp: bool, allow_loopback: bool, proxy_https: bool, tls: &TlsArg, tcp_opts: TcpSocketOptions) -> Self {
     #[cfg(not(feature = "tls"))]
     let _ = (host, proxy_https, tls);
     #[cfg(feature = "tls")]
@@ -167,9 +177,9 @@ impl ProxyBase {
       }
     });
     #[cfg(feature = "tls")]
-    return Self { host, proxy_addrs, bp, proxy_tls, tcp_opts };
+    return Self { host, proxy_addrs, bp, allow_loopback, proxy_tls, tcp_opts };
     #[cfg(not(feature = "tls"))]
-    Self { proxy_addrs, bp, tcp_opts }
+    Self { proxy_addrs, bp, allow_loopback, tcp_opts }
   }
   async fn connect_tcp(&self, cfg: SharedCfg) -> Result<Io<Base>, NtexError<ConnectError>> {
     let mut addrs = match &self.proxy_addrs {
@@ -202,7 +212,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
   type Res = Io<Layer<ProxyOriginPrefix, Sealed>>;
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-    let (h, p) = proxy_target(&req, self.0.bp, "missing pinned address for proxied request")?;
+    let (h, p) = proxy_target(&req, self.0.bp, self.0.allow_loopback, "missing pinned address for proxied request")?;
     let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
     Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((H1Phase::Head, CursorBuf::new())) }))
   }
@@ -217,7 +227,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     use std::fmt::Write as _;
-    let (h, p) = proxy_target(&req, self.base.bp, "missing pinned address for proxied CONNECT")?;
+    let (h, p) = proxy_target(&req, self.base.bp, self.base.allow_loopback, "missing pinned address for proxied CONNECT")?;
     let authority = format!("{}:{p}", fmt_host(&h));
     let io = self.base.wrap_io(self.base.connect_tcp(ctx.st().clone()).await?).await?;
     let has_custom_auth = self.proxy.has_custom_proxy_auth();
@@ -316,7 +326,6 @@ enum SocksTarget {
 pub(super) struct SocksProxyConnector {
   pub(super) base: ProxyBase,
   pub(super) proxy: ResolvedProxy,
-  pub(super) allow_loopback: bool,
 }
 
 impl SocksProxyConnector {
@@ -327,7 +336,7 @@ impl SocksProxyConnector {
     if addrs_iter.peek().is_some() {
       let mut chosen = None;
       for addr in addrs_iter {
-        if self.base.bp && is_blocked_ip(addr.ip(), self.allow_loopback) {
+        if self.base.bp && is_blocked_ip(addr.ip(), self.base.allow_loopback) {
           return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
         }
         if chosen.is_none() && (!is_socks4 || addr.is_ipv4()) {
@@ -340,7 +349,7 @@ impl SocksProxyConnector {
     let (raw_host, port) = (req.host(), req.port());
     let trimmed = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_host);
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-      if self.base.bp && is_blocked_ip(ip, self.allow_loopback) {
+      if self.base.bp && is_blocked_ip(ip, self.base.allow_loopback) {
         return Err(typed_conn_err(io::ErrorKind::PermissionDenied, HttpErrorCode::PolicyDenied, format!("{SSRF_BLOCKED_PREFIX} target resolves to a blocked IP address")));
       }
       ensure!(!(is_socks4 && ip.is_ipv6()), typed_conn_err(io::ErrorKind::InvalidInput, HttpErrorCode::ConfigError, "SOCKS4 does not support IPv6 targets; use socks5"));
