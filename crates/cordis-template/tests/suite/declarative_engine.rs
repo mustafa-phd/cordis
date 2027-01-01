@@ -2561,3 +2561,61 @@ fn vm_sandbox_unified_depth_duplicate_slot_outlet_eq_alloc_loop_reserve_and_sani
     "long URLs (>64B) must charge extra fuel and exhaust 40 fuel"
   );
 }
+
+#[test]
+fn compound_value_formatting_enforces_vm_allocation_limits() {
+  // 1. Wide Map and List under 32 KiB inline allocation limit must fail with AllocationLimitExceeded
+  //    across string concatenation, text interpolation, quoted/unquoted/guarded/sanitized attributes.
+  let wide_map = TemplateValue::Map((0..10_000).map(|i| (format!("k{i:05}"), TemplateValue::Int(i))).collect());
+  let wide_list = TemplateValue::List((0..10_000).map(TemplateValue::Int).collect());
+  let templates = [
+    ("concat", r#"{"" + v}"#),
+    ("text", r#"{v}"#),
+    ("attr_quoted", r#"<div title="{v}"></div>"#),
+    ("attr_unquoted", r#"<div title={v}></div>"#),
+    ("attr_guarded", r#"<div id={v}></div>"#),
+    ("attr_sanitized", r#"<a href={v}>x</a>"#),
+  ];
+  let inline_limit_ctx = ctx_with_limits(|l| {
+    l.max_allocations = 32 * 1024;
+    l.max_fuel = 1_000_000;
+  });
+  for (kind, val) in [("wide_map", &wide_map), ("wide_list", &wide_list)] {
+    let p = props([("v", val.clone())]);
+    for (label, src) in templates {
+      let err = render_to_string(&compile(src), &p, &inline_limit_ctx).unwrap_err();
+      assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 32768 }, .. }), "{kind}/{label}: expected AllocationLimitExceeded(32768), got {err:?}");
+    }
+  }
+
+  // 2. Exact byte-level accounting for brackets, braces, separators, and HTML-escaped strings/keys.
+  let nested = TemplateValue::Map(map([("a<b", TemplateValue::List(vec![TemplateValue::String("x&y".into()), TemplateValue::Bool(true), TemplateValue::Null])), ("c", TemplateValue::List(vec![]))]));
+  let p = props([("v", nested)]);
+  let text_out = render_to_string(&compile("{v}"), &p, &RenderContext::new()).unwrap();
+  assert_eq!(text_out, "{a&lt;b: [x&amp;y, true, null], c: []}");
+  assert_eq!(
+    render_to_string(&compile("{v}"), &p, &ctx_with_limits(|l| l.max_allocations = text_out.len())).unwrap(),
+    text_out,
+    "exact output byte budget must succeed for direct streaming text render"
+  );
+  assert!(
+    matches!(render_to_string(&compile("{v}"), &p, &ctx_with_limits(|l| l.max_allocations = text_out.len() - 1)), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })),
+    "1 byte under exact output length must fail with AllocationLimitExceeded"
+  );
+
+  // Guarded attribute (`id={v}`) streams directly without intermediate String allocation.
+  let guarded_out = render_to_string(&compile("<div id={v}></div>"), &p, &RenderContext::new()).unwrap();
+  assert_eq!(guarded_out, r#"<div id="{a&lt;b: [x&amp;y, true, null], c: []}"></div>"#);
+  assert_eq!(
+    render_to_string(&compile("<div id={v}></div>"), &p, &ctx_with_limits(|l| l.max_allocations = guarded_out.len())).unwrap(),
+    guarded_out,
+    "exact output byte budget must succeed for direct streaming guarded attr"
+  );
+  assert!(
+    matches!(
+      render_to_string(&compile("<div id={v}></div>"), &p, &ctx_with_limits(|l| l.max_allocations = guarded_out.len() - 1)),
+      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })
+    ),
+    "1 byte under guarded attr output length must fail with AllocationLimitExceeded"
+  );
+}

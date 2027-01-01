@@ -5898,3 +5898,41 @@ async fn ssr_bypass_gates_identifier_prefix_and_notifies_nonce_generator_errors(
   assert!(svc.render_stream("clean.cordis", &HashMap::new()).is_err());
   assert_eq!(calls.load(Ordering::SeqCst), 1, "TemplateService::render_stream must notify on_error once");
 }
+
+#[tokio::test]
+async fn async_slot_fallback_preserves_dirty_parent_chunk_flags_in_ooo_streaming() {
+  use cordis_ssr::{ErrorMode, NoncePolicy, RenderOptions, StreamingMode};
+  use cordis_template::render_stream;
+  use futures_util::StreamExt;
+
+  // Clean child components (no <script>/<style>/<template> of their own):
+  // 1) single-use slot outlet inside an async slot fallback
+  // 2) multi-use (buffered) slot outlet used both outside and inside an async slot fallback
+  let single_child_src = r#"<div class="child"><slot name="async_slot"><slot /></slot></div>"#;
+  let multi_child_src = r#"<div class="child"><section><slot /></section><slot name="async_slot"><slot /></slot></div>"#;
+
+  // Dirty parent passes `</template><script>xss()</script>` into the clean child's default slot.
+  let parent_single = compile(r#"<Child><span>ok</template><script>xss()</script></span></Child>"#);
+  let parent_multi = compile(r#"<MultiChild><span>ok</template><script>xss()</script></span></MultiChild>"#);
+
+  for (label, parent_tpl, child_name, child_src) in [("single_use", &parent_single, "Child", single_child_src), ("buffered_multi_use", &parent_multi, "MultiChild", multi_child_src)] {
+    let nonce = "n-slot-dirty-123";
+    let opts = RenderOptions::new().with_streaming_mode(StreamingMode::OutOfOrder).with_error_mode(ErrorMode::Fallback).with_nonce_policy(NoncePolicy::PerRequest).with_nonce(nonce);
+    let ctx = crate::ctx_with_components([(child_name, child_src)]).with_options(opts).with_async_slot("async_slot", || async { Err(TemplateError::Render("slot failed".into())) });
+
+    let mut stream = render_stream(parent_tpl, &HashMap::new(), &ctx).expect("stream init");
+    let mut out = String::new();
+    while let Some(chunk) = stream.next().await {
+      out.push_str(&chunk.expect("stream chunk ok"));
+    }
+
+    // The OOO swap template for the failed async slot must NOT allow raw `</template>` breakout.
+    let open = r#"<template id="cordis-c-0" data-cordis-c="0">"#;
+    let (_, after_open) = out.split_once(open).unwrap_or_else(|| panic!("{label}: missing OOO template wrapper in:\n{out}"));
+    let (tpl_body, after_close) = after_open.split_once("</template>").unwrap_or_else(|| panic!("{label}: missing OOO template close in:\n{out}"));
+    assert!(!tpl_body.contains("</template>"), "{label}: dirty parent slot broke out of OOO <template>:\n{tpl_body}");
+    assert!(!after_close.starts_with("<script>xss()</script>"), "{label}: raw <script>xss()</script> escaped OOO <template> boundary:\n{out}");
+    // The swap runtime script injected by SSR must still carry the CSP nonce.
+    assert!(out.contains(&format!(r#"<script nonce="{nonce}">"#)), "{label}: CSP nonce tracking lost in OOO stream:\n{out}");
+  }
+}

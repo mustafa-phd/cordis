@@ -363,6 +363,7 @@ impl<'b, 'a> Eval<'b, 'a> {
           if let Some(slot_scope) = slots
             && let Some((slot_idx, slot_info)) = slot_scope.find_lazy(idx, || pv.slots[idx as usize].0.map_or("default", |n| prog.pool_str(n)))
           {
+            out.buf_flags = out.buf_flags.intersect(slot_scope.parent.chunk_flags);
             if slot_scope.states.is_empty() {
               let (seg_idx, before) = (out.segs.len(), out.buf.len());
               if slot_info.2.straight_line

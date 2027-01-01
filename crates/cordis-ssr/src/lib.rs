@@ -40,7 +40,7 @@ pub use html::{
   ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload, defer_postcard,
   document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_module_with_options, preinit_script,
   preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw, style, suspense, title, try_blocking,
-  try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, typed_chunk, verified_chunk,
+  try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, verified_chunk,
 };
 #[cfg(all(feature = "runtime", feature = "json"))]
 pub use html::{defer_json, try_defer_json};
@@ -67,6 +67,7 @@ pub use value::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
 #[doc(hidden)]
 pub mod __internal {
   pub use crate::escape::{escaped_script_json_len, find_attr_escape, find_byte, find_byte2, find_byte3, find_text_escape, first_mask_offset, has_zero_byte, swar_attr_mask, swar_text_mask};
+  pub use crate::html::typed_chunk;
   pub use crate::scan::{
     AttrScanError, CleanHtmlScanState, CleanHtmlValidator, CloseTagScan, ForeignNsTracker, HtmlAttr, HtmlAttrVal, TagOpenError, decode_entities, decode_entities_strict, decode_named_entity,
     find_closing_brace, find_head_close, find_raw_tag_close, html_tag_name_len, scan_clean_html_chunk, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status,

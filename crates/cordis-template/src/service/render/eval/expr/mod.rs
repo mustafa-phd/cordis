@@ -7,7 +7,7 @@ use self::{
 };
 pub(super) use self::{
   host::encode_slot_props,
-  val::{FastVal, FmtVal, fast_field, format_compound_value, vm_err},
+  val::{FastVal, FmtVal, fast_field, push_budgeted_str, vm_err, write_compound_value},
 };
 use super::{EvalEnv, HostLookup, InlineSlots, NULL_VALUE, Props, SlotVal, VmBudget};
 use crate::{

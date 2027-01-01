@@ -39,15 +39,13 @@ pub enum DeferredPayload {
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TemplateChunkFlags(u8);
-impl From<bool> for TemplateChunkFlags {
-  #[inline(always)]
-  fn from(clean: bool) -> Self {
-    if clean { Self::CLEAN } else { Self::EMPTY }
-  }
-}
 impl TemplateChunkFlags {
   pub const EMPTY: Self = Self(0);
   const CLEAN: Self = Self(1);
+  #[inline(always)]
+  pub(crate) const fn from_clean(clean: bool) -> Self {
+    if clean { Self::CLEAN } else { Self::EMPTY }
+  }
   #[inline(always)]
   pub const fn intersect(self, other: Self) -> Self {
     Self(self.0 & other.0)
