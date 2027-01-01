@@ -402,8 +402,7 @@ impl Drop for RepeatRunGuard {
       RepeatGuardKind::AllowAll => {
         let counter = self.state.allow_all_active();
         let (prev, shard) = (release_allow_all_counter(counter), Arc::clone(self.sched.shard_for_id(self.state.id)));
-        let stopped_or_draining = self.state.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 || shard.sync.draining.load(Ordering::SeqCst);
-        let needs_post = prev >= self.state.max_concurrent_runs() || (prev == 1 && (stopped_or_draining || self.state.overlap_policy() == OverlapPolicy::BufferOne));
+        let needs_post = prev == 1 || prev >= self.state.max_concurrent_runs();
         if needs_post && !self.state.has_flag(FLAG_EVICTED) {
           shard.run_drained(Some(&self.sched), |shard, inner| {
             let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
@@ -618,7 +617,8 @@ pub(in crate::service::scheduler) fn post_allow_all_release_locked(
 ) -> (Option<u64>, bool, Option<EvictedJob>) {
   let Some((slot, job)) = inner.get_mut_by_id(state.id) else { return (None, false, None) };
   let draining = shard.sync.draining.load(Ordering::Acquire);
-  if counter.load(Ordering::SeqCst) == 0 {
+  let active = counter.load(Ordering::SeqCst);
+  if active == 0 {
     if job.state.has_flag(FLAG_STOPPED) || draining || check_cancelled_or_disposed(&job.state, &job.ctx) {
       draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
       return (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, if !draining && state.is_cancelled() { FLAG_CANCELLED | FLAG_FINISHED } else { FLAG_FINISHED }));
@@ -630,7 +630,7 @@ pub(in crate::service::scheduler) fn post_allow_all_release_locked(
       return schedule_buffered_tick_locked(shard, inner, slot, now, now_ms);
     }
   }
-  if prev_active >= job.state.max_concurrent_runs() && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
+  if (active == 0 || prev_active >= job.state.max_concurrent_runs()) && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
     inner.manual_triggers.push_back(state.id);
     let dg = inner.ensure_driver_gen(shard);
     return (dg, dg.is_none() && inner.take_notify_token(), None);
