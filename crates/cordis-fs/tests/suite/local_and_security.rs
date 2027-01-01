@@ -5527,19 +5527,23 @@ async fn local_walk_gitignore_trailing_globstar_descendants_and_negation() {
   root.write("top.log", "drop");
   root.write("sub/logs/ok.log", "keep");
 
-  let client = local_fs();
-  let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+  let unconfined = local_fs();
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
 
-  for expected in [
-    "build", "build/keep.txt", "build/keep", "build/keep/inner.txt", "dist", "sub/dist", "sub/dist/keep.txt", "sub/dist/keep", "sub/dist/keep/inner.txt", "multi", "multi/keep.txt", "sub/deep_multi",
-    "sub/deep_multi/keep.txt", "sub/logs/ok.log",
-  ] {
-    assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in local gitignore walk, got {rels:?}");
-  }
-  for skipped in [
-    "build/drop.txt", "build/keep/drop.txt", "build/other", "build/other/drop.txt", "dist/drop.txt", "sub/dist/drop.txt", "sub/dist/keep/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt",
-    "sub/deep_multi/drop.txt", "top.log",
-  ] {
-    assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored in local walk, got {rels:?}");
+  for client in [&unconfined, &confined] {
+    let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+
+    for expected in [
+      "build", "build/keep.txt", "build/keep", "build/keep/inner.txt", "dist", "sub/dist", "sub/dist/keep.txt", "sub/dist/keep", "sub/dist/keep/inner.txt", "multi", "multi/keep.txt",
+      "sub/deep_multi", "sub/deep_multi/keep.txt", "sub/logs/ok.log",
+    ] {
+      assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in local gitignore walk, got {rels:?}");
+    }
+    for skipped in [
+      "build/drop.txt", "build/keep/drop.txt", "build/other", "build/other/drop.txt", "dist/drop.txt", "sub/dist/drop.txt", "sub/dist/keep/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt",
+      "sub/deep_multi/drop.txt", "top.log",
+    ] {
+      assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored in local walk, got {rels:?}");
+    }
   }
 }

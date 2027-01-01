@@ -3842,7 +3842,7 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
     &fs,
     &[
       "memory:///gi/build/keep", "memory:///gi/build/other", "memory:///gi/dist", "memory:///gi/sub/dist/keep", "memory:///gi/pruned", "memory:///gi/multi", "memory:///gi/sub/deep_multi",
-      "memory:///gi/esc", "memory:///gi/esc_slash", "memory:///gi/logs", "memory:///gi/sub/logs/nested", "memory:///gi/out/allow/inner",
+      "memory:///gi/esc", "memory:///gi/esc2", "memory:///gi/esc_slash", "memory:///gi/logs", "memory:///gi/sub/logs/nested", "memory:///gi/out/allow/inner", "memory:///gi/wild/x/gen",
     ],
   )
   .await;
@@ -3853,8 +3853,8 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
         "memory:///gi/.gitignore",
         concat!(
           "build/**\n", "!build/keep.txt\n", "!build/keep/\n", "!build/keep/inner.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "!sub/dist/keep/\n", "!sub/dist/keep/inner.txt\n", "pruned/\n",
-          "!pruned/keep.txt\n", "multi/**/**\n", "!multi/keep.txt\n", "**/deep_multi/**/**\n", "!sub/deep_multi/keep.txt\n", "esc/\\*\\*\n", "esc_slash\\/**\n", "!esc_slash/keep.txt\n", "*.log\n",
-          "!**/logs/**\n", "out/**\n", "!out/allow/\n", "!**/allow/**\n",
+          "!pruned/keep.txt\n", "multi/**/**\n", "!multi/keep.txt\n", "**/deep_multi/**/**\n", "!sub/deep_multi/keep.txt\n", "esc/\\*\\*\n", "esc2/\\**\n", "esc_slash\\/**\n",
+          "!esc_slash/keep.txt\n", "*.log\n", "!**/logs/**\n", "keepfile\n", "!**/keepfile/**\n", "wild/*/gen/**\n", "!wild/x/gen/keep.txt\n", "out/**\n", "!out/allow/\n", "!**/allow/**\n",
         ),
       ),
       ("memory:///gi/build/keep.txt", "keep"),
@@ -3874,12 +3874,17 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
       ("memory:///gi/sub/deep_multi/drop.txt", "drop"),
       ("memory:///gi/esc/**", "literal-stars"),
       ("memory:///gi/esc/keep.txt", "keep"),
+      ("memory:///gi/esc2/*star", "escaped-first-star"),
+      ("memory:///gi/esc2/plain.txt", "keep"),
       ("memory:///gi/esc_slash/keep.txt", "keep"),
       ("memory:///gi/esc_slash/drop.txt", "drop"),
       ("memory:///gi/top.log", "drop"),
       ("memory:///gi/logs/a.log", "keep"),
       ("memory:///gi/sub/logs/b.log", "keep"),
       ("memory:///gi/sub/logs/nested/c.log", "keep"),
+      ("memory:///gi/sub/keepfile", "stays-ignored"),
+      ("memory:///gi/wild/x/gen/keep.txt", "keep"),
+      ("memory:///gi/wild/x/gen/drop.txt", "drop"),
       ("memory:///gi/out/drop.txt", "drop"),
       ("memory:///gi/out/allow/a.txt", "keep"),
       ("memory:///gi/out/allow/inner/b.txt", "keep"),
@@ -3891,15 +3896,15 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
 
   for expected in [
     "build", "build/keep.txt", "build/keep", "build/keep/inner.txt", "dist", "sub/dist", "sub/dist/keep.txt", "sub/dist/keep", "sub/dist/keep/inner.txt", "multi", "multi/keep.txt", "sub/deep_multi",
-    "sub/deep_multi/keep.txt", "esc", "esc/keep.txt", "esc_slash", "esc_slash/keep.txt", "logs/a.log", "sub/logs/b.log", "sub/logs/nested/c.log", "out", "out/allow", "out/allow/a.txt",
-    "out/allow/inner", "out/allow/inner/b.txt",
+    "sub/deep_multi/keep.txt", "esc", "esc/keep.txt", "esc2/plain.txt", "esc_slash", "esc_slash/keep.txt", "logs/a.log", "sub/logs/b.log", "sub/logs/nested/c.log", "wild/x/gen/keep.txt", "out",
+    "out/allow", "out/allow/a.txt", "out/allow/inner", "out/allow/inner/b.txt",
   ] {
     assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in gitignore walk, got {rels:?}");
   }
 
   for skipped in [
     "build/drop.txt", "build/keep/drop.txt", "build/other", "build/other/drop.txt", "dist/drop.txt", "sub/dist/drop.txt", "sub/dist/keep/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt",
-    "sub/deep_multi/drop.txt", "esc/**", "esc_slash/drop.txt", "top.log", "out/drop.txt",
+    "sub/deep_multi/drop.txt", "esc/**", "esc2/*star", "esc_slash/drop.txt", "top.log", "sub/keepfile", "wild/x/gen/drop.txt", "out/drop.txt",
   ] {
     assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored, got {rels:?}");
   }
@@ -3908,4 +3913,6 @@ async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
   let direct = GlobMatcher::try_new(["build/**", "**/dist/**"]).unwrap();
   assert!(direct.is_match("build") && direct.is_match("build/a.txt"));
   assert!(direct.is_match("dist") && direct.is_match("sub/dist") && direct.is_match("sub/dist/a.txt"));
+  let multi_any = GlobMatcher::new(["**/build/**/**"]);
+  assert!(multi_any.is_match("build") && multi_any.is_match("sub/build") && multi_any.is_match("sub/build/a.txt"));
 }
