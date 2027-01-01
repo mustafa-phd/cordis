@@ -75,17 +75,41 @@ impl ConfinedRoot {
       Self::File { identity, .. } => resolve_realpath_sync(p, false, Some(&identity.root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
     }
   }
-  pub(in crate::local) fn read_dir(&self, dir: &Path, url: &Url) -> FsResult<impl Iterator<Item = PathBuf> + use<>> {
-    let rd = match self {
-      Self::Dir(vd) => {
-        let rel = vd.rel_for(dir, url)?;
-        let entries = if rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &rel, false).and_then(|d| d.entries()) };
-        Some(entries.map_err(|e| err_for(true, e, url, Op::Other))?)
-      }
-      Self::File { .. } => None,
+  pub(in crate::local) fn canon_root(&self) -> &Path {
+    match self {
+      Self::Dir(vd) => &vd.canon_root,
+      Self::File { identity, .. } => &identity.canon_path,
+    }
+  }
+  pub(in crate::local) fn read_dir(&self, dir: &Path, follow_symlinks: bool, url: &Url) -> FsResult<Vec<PathBuf>> {
+    let Self::Dir(vd) = self else { return Ok(Vec::new()) };
+    let rel = vd.rel_for(dir, url)?;
+    let entries = if rel.as_os_str().is_empty() {
+      vd.dir.entries()
+    } else {
+      let resolved_rel = if follow_symlinks { vd.resolve_rel(&rel, false, url, false)?.0 } else { rel };
+      if resolved_rel.as_os_str().is_empty() { vd.dir.entries() } else { reopen_rel_dir(&vd.dir, &resolved_rel, false).and_then(|d| d.entries()) }
     };
-    let base = dir.to_path_buf();
-    Ok(rd.into_iter().flatten().flatten().filter_map(move |entry| entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| base.join(entry.file_name()))))
+    let rd = entries.map_err(|e| err_for(true, e, url, Op::Other))?;
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else { continue };
+      if ft.is_dir() && !ft.is_symlink() {
+        out.push(dir.join(entry.file_name()));
+      } else if follow_symlinks && ft.is_symlink() {
+        let child = dir.join(entry.file_name());
+        if let Ok(child_rel) = vd.rel_for(&child, url)
+          && let Ok((target_rel, _, meta)) = vd.resolve_rel(&child_rel, false, url, false)
+          && meta.map_or_else(|| cap_meta(&vd.dir, &target_rel, true).is_ok_and(|m| m.is_dir()), |m| m.is_dir())
+        {
+          let canon_target = vd.canon_root.join(&target_rel);
+          if !child.starts_with(&canon_target) {
+            out.push(child);
+          }
+        }
+      }
+    }
+    Ok(out)
   }
 }
 

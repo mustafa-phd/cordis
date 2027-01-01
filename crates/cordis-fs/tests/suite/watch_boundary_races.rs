@@ -1915,40 +1915,51 @@ async fn linux_inotify_duplicate_registration_keeps_wd_ref_counts_and_max_os_wat
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn linux_inotify_stale_ignored_does_not_drop_reused_wd() {
-  use cordis_fs::local::watcher::LinuxWdRegistryHarness;
-  use std::path::Path;
+#[tokio::test]
+async fn linux_inotify_stale_ignored_does_not_drop_reused_wd() {
+  let _test_guard = watch_hub_lock().write().await;
+  let baseline_wd = count_inotify_watches();
 
-  let mut h = LinuxWdRegistryHarness::new();
-  let p_old = Path::new("/tmp/watch-old");
-  let p_new = Path::new("/tmp/watch-new");
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-wd-reuse-ignored");
+  dir.create_dir("a");
+  dir.create_dir("b");
 
-  // 1. Explicit remove_watch followed by immediate wd reuse before async IN_IGNORED arrives:
-  //    the stale IN_IGNORED must be consumed without dropping the newly-reused wd.
-  let e1 = h.insert(7, p_old);
-  h.remove_and_note_kernel_rm(7, p_old, true);
-  let e2 = h.insert(7, p_new);
-  assert_ne!(e1, e2, "reused wd must receive a fresh epoch");
-  assert_eq!(h.on_reader_ignored(7), None, "expected IN_IGNORED from explicit remove_watch must be swallowed");
-  assert!(h.contains(7, p_new), "newly-reused wd must remain registered after stale IN_IGNORED");
+  let url_a = url::Url::from_directory_path(dir.join("a")).unwrap();
+  let url_b = url::Url::from_directory_path(dir.join("b")).unwrap();
+  let opts = WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, mode: WatchMode::Native, ..Default::default() };
 
-  // 2. Subsequent spontaneous kernel IN_IGNORED on the reused wd must report its current epoch
-  //    and remove the entry when processed by the hub.
-  assert_eq!(h.on_reader_ignored(7), Some(e2));
-  assert!(h.on_hub_ignored(7, e2));
-  assert!(!h.contains(7, p_new));
+  // 1. Rapid dispose + immediate re-watch under a 1-watch cap: async IN_IGNORED from the prior
+  //    inotify_rm_watch must never drop the newly-registered watch.
+  let _prev_cap = set_max_os_watches(Some(1));
+  for i in 0..8usize {
+    let target_url = if i % 2 == 0 { &url_a } else { &url_b };
+    let target_dir = if i % 2 == 0 { "a" } else { "b" };
+    let mut wh = WatchHarness::start_exclusive(&fs, target_url, opts.clone()).await;
+    let name = format!("f{i}.txt");
+    dir.write_file(format!("{target_dir}/{name}"), "ok");
+    wh.expect(WatchEventKind::Create, &format!("/{target_dir}/{name}")).await;
+    wh.dispose();
+  }
 
-  // 3. Stale HubMsg::LinuxIgnored from an earlier epoch must not drop a wd reused before hub dispatch.
-  let e3 = h.insert(9, p_old);
-  let reported = h.on_reader_ignored(9).expect("spontaneous IN_IGNORED must report epoch");
-  assert_eq!(reported, e3);
-  h.remove_and_note_kernel_rm(9, p_old, false);
-  let e4 = h.insert(9, p_new);
-  assert!(!h.on_hub_ignored(9, reported), "stale epoch LinuxIgnored must not remove reused wd");
-  assert!(h.contains(9, p_new), "reused wd must survive stale hub LinuxIgnored");
-  assert!(h.on_hub_ignored(9, e4), "current epoch LinuxIgnored must clean up wd");
-  assert!(!h.contains(9, p_new));
+  // 2. Spontaneous kernel IN_IGNORED from rmdir must clean up quota so a fresh watch succeeds
+  //    under the same 1-watch cap and receives events.
+  dir.create_dir("ephemeral");
+  let url_eph = url::Url::from_directory_path(dir.join("ephemeral")).unwrap();
+  let wh_eph = WatchHarness::start_exclusive(&fs, &url_eph, opts.clone()).await;
+  std::fs::remove_dir(dir.join("ephemeral")).unwrap();
+  wait_until("spontaneous IN_IGNORED releases watch", || async { count_inotify_watches() <= baseline_wd }).await;
+  wh_eph.dispose();
+
+  dir.create_dir("ephemeral");
+  let mut wh_recreated = WatchHarness::start_exclusive(&fs, &url_eph, opts).await;
+  dir.write_file("ephemeral/recreated.txt", "ok");
+  wh_recreated.expect(WatchEventKind::Create, "/ephemeral/recreated.txt").await;
+  wh_recreated.dispose();
+
+  let _ = set_max_os_watches(None);
+  wait_until("wd reuse test cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
 }
 
 #[cfg(target_os = "linux")]
