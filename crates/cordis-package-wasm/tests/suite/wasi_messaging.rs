@@ -1697,3 +1697,108 @@ async fn wasi_messaging_publish_nonblocking_fanout_with_full_channel_and_concurr
 
   fiber.dispose().await.expect("dispose fanout client");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasi_messaging_snapshot_wildcard_cache_invalidation_and_concurrent_fanout() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let conn = broker.connect("default").await.expect("connect");
+
+  // Single-recipient channel publish and single-handler request verify exact topic + payload move path.
+  let (single_ch_sub, mut single_rx) = mem.subscribe_channel("single.ch", 4);
+  broker.publish(&conn, "single.ch".to_owned(), BrokerMessage::new(b"only-channel".to_vec())).await.expect("single channel pub");
+  let got = single_rx.recv().await.expect("single channel recv");
+  assert_eq!(got.topic.as_deref(), Some("single.ch"));
+  assert_eq!(got.data, b"only-channel");
+  single_ch_sub.unsubscribe();
+
+  let single_req_sub = mem.register_request_handler("single.req", |msg| {
+    Box::pin(async move {
+      let mut out = msg.topic.unwrap_or_default().into_bytes();
+      out.push(b':');
+      out.extend_from_slice(&msg.data);
+      Ok(vec![BrokerMessage::new(out)])
+    })
+  });
+  let replies = broker.request(&conn, "single.req".to_owned(), BrokerMessage::new(b"ping".to_vec()), None).await.expect("single req");
+  assert_eq!(replies.len(), 1);
+  assert_eq!(replies[0].data, b"single.req:ping");
+  single_req_sub.unsubscribe();
+
+  // Wildcard pub/sub + request handlers on overlapping patterns with queue groups.
+  let pub_w1 = Arc::new(AtomicUsize::new(0));
+  let pub_w2 = Arc::new(AtomicUsize::new(0));
+  let (pw1, pw2) = (Arc::clone(&pub_w1), Arc::clone(&pub_w2));
+  let sub_p1 = mem
+    .subscribe_handler_in_group("events.*.created", "workers", move |_| {
+      pw1.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(())))
+    })
+    .expect("p1");
+  let sub_p2 = mem
+    .subscribe_handler_in_group("events.us.created", "workers", move |_| {
+      pw2.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(())))
+    })
+    .expect("p2");
+
+  let req_r1 = Arc::new(AtomicUsize::new(0));
+  let (rr1, rr2) = (Arc::clone(&req_r1), Arc::new(AtomicUsize::new(0)));
+  let rr2_c = Arc::clone(&rr2);
+  let sub_r1 = mem
+    .register_request_handler_in_group("events.*.created", "rpc-pool", move |_| {
+      rr1.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r1".to_vec())])))
+    })
+    .expect("r1");
+  let sub_r2 = mem
+    .register_request_handler_in_group("events.us.created", "rpc-pool", move |_| {
+      rr2_c.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r2".to_vec())])))
+    })
+    .expect("r2");
+
+  // Warm wildcard caches and run concurrent publish + request tasks.
+  let mut tasks = Vec::new();
+  for _ in 0..4 {
+    let b = broker.clone();
+    let c = conn.clone();
+    tasks.push(tokio::spawn(async move {
+      for _ in 0..25 {
+        b.publish(&c, "events.us.created".to_owned(), BrokerMessage::new(b"ev".to_vec())).await.expect("concurrent pub");
+        let rep = b.request(&c, "events.us.created".to_owned(), BrokerMessage::new(b"q".to_vec()), None).await.expect("concurrent req");
+        assert_eq!(rep.len(), 1);
+      }
+    }));
+  }
+  for t in tasks {
+    t.await.expect("join concurrent task");
+  }
+  assert_eq!(pub_w1.load(Ordering::Acquire) + pub_w2.load(Ordering::Acquire), 100);
+  assert_eq!((pub_w1.load(Ordering::Acquire), pub_w2.load(Ordering::Acquire)), (50, 50));
+  assert_eq!((req_r1.load(Ordering::Acquire), rr2.load(Ordering::Acquire)), (50, 50));
+
+  // Unsubscribing a pub/sub-only subscription must invalidate pub/sub wildcard cache without disturbing request handlers.
+  sub_p2.unsubscribe();
+  assert_eq!(mem.subscriber_count("events.us.created"), 0);
+  assert_eq!(mem.request_handler_count("events.us.created"), 1);
+  for _ in 0..4 {
+    broker.publish(&conn, "events.us.created".to_owned(), BrokerMessage::new(b"after-p2".to_vec())).await.expect("pub after p2 drop");
+  }
+  assert_eq!(pub_w1.load(Ordering::Acquire), 54);
+  assert_eq!(pub_w2.load(Ordering::Acquire), 50);
+
+  // Unsubscribing a request-only subscription must invalidate request wildcard cache without disturbing pub/sub.
+  sub_r2.unsubscribe();
+  assert_eq!(mem.request_handler_count("events.us.created"), 0);
+  assert_eq!(mem.subscriber_count("events.*.created"), 1);
+  for _ in 0..4 {
+    let rep = broker.request(&conn, "events.us.created".to_owned(), BrokerMessage::new(b"after-r2".to_vec()), None).await.expect("req after r2 drop");
+    assert_eq!(rep[0].data, b"r1");
+  }
+  assert_eq!(req_r1.load(Ordering::Acquire), 54);
+  assert_eq!(rr2.load(Ordering::Acquire), 50);
+
+  drop(sub_p1);
+  drop(sub_r1);
+  broker.disconnect(&conn).await.expect("disconnect");
+}
