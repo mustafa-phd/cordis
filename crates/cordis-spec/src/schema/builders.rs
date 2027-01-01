@@ -1,4 +1,4 @@
-use super::{Field, ObjectAdditional, SchemaKind, SchemaMeta, SchemaType, StringFormat, TupleRest};
+use super::{Field, ObjectAdditional, SchemaKind, SchemaMeta, SchemaType, StringCase, StringFormat, TupleRest};
 use crate::value::ConfigValue;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
@@ -158,10 +158,10 @@ impl SchemaType {
     Self::new(SchemaKind::Boolean)
   }
   pub const fn string() -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None })
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
   }
   pub const fn string_format(format: StringFormat) -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format), starts_with: None, ends_with: None, contains: None })
+    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: Some(format), starts_with: None, ends_with: None, contains: None, trim: false, case: None })
   }
   const fn int_bounds(min: Option<i64>, max: Option<i64>, exclusive_min: Option<i64>, exclusive_max: Option<i64>) -> Self {
     Self::new(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of: None })
@@ -208,7 +208,17 @@ impl SchemaType {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
   }
   pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self::new(SchemaKind::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()), format: None, starts_with: None, ends_with: None, contains: None })
+    Self::new(SchemaKind::String {
+      min_len: None,
+      max_len: None,
+      one_of: Some(values.into_iter().map(Into::into).collect()),
+      format: None,
+      starts_with: None,
+      ends_with: None,
+      contains: None,
+      trim: false,
+      case: None,
+    })
   }
   pub fn literal(value: impl Into<ConfigValue>) -> Self {
     Self::new(SchemaKind::Const(value.into()))
@@ -292,6 +302,24 @@ impl SchemaType {
   }
   pub fn non_empty(self) -> Self {
     self.min_len(1)
+  }
+  pub fn trim(mut self) -> Self {
+    if let SchemaKind::String { trim, .. } = self.kind_mut() {
+      *trim = true;
+    }
+    self
+  }
+  pub fn to_lowercase(mut self) -> Self {
+    if let SchemaKind::String { case, .. } = self.kind_mut() {
+      *case = Some(StringCase::Lower);
+    }
+    self
+  }
+  pub fn to_uppercase(mut self) -> Self {
+    if let SchemaKind::String { case, .. } = self.kind_mut() {
+      *case = Some(StringCase::Upper);
+    }
+    self
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.kind_mut() {

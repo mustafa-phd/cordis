@@ -32,6 +32,12 @@ string_formats!(
   JsonPointer => "json-pointer",
   UriReference => "uri-reference",
 );
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StringCase {
+  Lower,
+  Upper,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TupleRest {
   Closed,
@@ -80,6 +86,10 @@ pub enum SchemaKind {
     ends_with: Option<String>,
     #[serde(default)]
     contains: Option<String>,
+    #[serde(default)]
+    trim: bool,
+    #[serde(default)]
+    case: Option<StringCase>,
   },
   Array {
     #[serde(with = "guarded")]
