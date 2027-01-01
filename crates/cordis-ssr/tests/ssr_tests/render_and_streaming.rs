@@ -9008,14 +9008,17 @@ async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() 
   assert_eq!(collect_stream_str(make_page(true), Some(in_order_opts(ErrorMode::Fallback))).await, collect_stream_str(make_page(false), Some(in_order_opts(ErrorMode::Fallback))).await,);
 
   // Dirty TypedChunk containing </template> inside OOO suspense must be safely escaped.
-  let dirty_susp = doc([h("title").text("Dirty")], [suspense("loading", async { typed_chunk("<div>ok</template><script>xss()</script></div>", TemplateChunkFlags::EMPTY) })]);
+  let dirty_susp = doc([h("title").text("Dirty")], [suspense("loading", async { cordis_ssr::__internal::typed_chunk("<div>ok</template><script>xss()</script></div>", TemplateChunkFlags::EMPTY) })]);
   let out = collect_stream_str(dirty_susp, Some(no_nonce_opts())).await;
   let (_, after_open) = out.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("slot open");
   let (tpl_body, _) = after_open.split_once("</template>").expect("slot close");
   assert!(!tpl_body.contains("</template>"), "dirty chunk broke out of template: {tpl_body}");
 
   // Clean TypedChunk inside raw <svg> preserves foreign context so subsequent <script> is not nonced.
-  let svg_page = doc([h("title").text("Svg")], [raw("<svg>"), typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), verified_chunk("<g></g>"), raw("<script>inSvg()</script></svg>")]);
+  let svg_page = doc(
+    [h("title").text("Svg")],
+    [raw("<svg>"), cordis_ssr::__internal::typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), verified_chunk("<g></g>"), raw("<script>inSvg()</script></svg>")],
+  );
   let svg_out = render_to_string_with_options(svg_page, &RenderOptions::new().with_nonce("n123")).await.unwrap();
   assert!(svg_out.contains("<script>inSvg()</script>"), "svg foreign context lost: {svg_out}");
 }
@@ -9147,7 +9150,10 @@ async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_stat
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn verified_chunk_and_clean_html_validator_seal_contract() {
-  use cordis_ssr::{__internal::CleanHtmlValidator, typed_chunk, verified_chunk};
+  use cordis_ssr::{
+    __internal::{CleanHtmlValidator, typed_chunk},
+    verified_chunk,
+  };
   let mut good = CleanHtmlValidator::default();
   good.feed_chunk("<div><a href=\"/ok\">ok</a></div>");
   assert!(good.finish().is_clean(), "valid HTML chunk must certify CLEAN");

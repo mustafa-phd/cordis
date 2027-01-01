@@ -74,7 +74,7 @@ impl CleanHtmlValidator {
   }
   #[inline(always)]
   pub fn finish(self) -> TemplateChunkFlags {
-    TemplateChunkFlags::from(self.clean && self.state.is_root_data())
+    TemplateChunkFlags::from_clean(self.clean && self.state.is_root_data())
   }
 }
 

@@ -28,7 +28,7 @@ pub(super) fn tv_field<'a>(v: &'a TemplateValue, field: &str, prog: &ExecProgram
   }
 }
 
-fn push_budgeted_str(out: &mut String, s: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+pub(in super::super) fn push_budgeted_str(out: &mut String, s: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
   budget.charge_alloc(s.len(), sp).map(|()| out.push_str(s))
 }
 
@@ -38,38 +38,95 @@ fn push_budgeted_fmt(out: &mut String, budget: &mut VmBudget, sp: SourceSpan, f:
   budget.charge_alloc(out.len() - before, sp).inspect_err(|_| out.truncate(before))
 }
 
-pub(in super::super) fn format_compound_value(root: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan) -> Result<String, TemplateError> {
-  let (mut out, mut stack) = (String::new(), vec![Ok((root, 0usize))]);
-  let enter = |len: usize, d: usize, b: &mut VmBudget| -> Result<(), TemplateError> {
-    b.check_depth(d + 1, sp)?;
-    if (len as u64) > b.fuel_remaining { b.charge_fuel(len as u64, sp) } else { b.charge_alloc(if len > b.alloc_remaining { len } else { 1 }, sp) }
-  };
-  while let Some(item) = stack.pop() {
-    budget.charge_fuel(1, sp)?;
-    match item {
-      Err(s) => push_budgeted_str(&mut out, s, budget, sp)?,
-      Ok((v, d)) => match v {
-        TemplateValue::Float(f) if f.is_finite() => push_budgeted_fmt(&mut out, budget, sp, |o| _ = write!(o, "{f}"))?,
-        TemplateValue::Null | TemplateValue::Float(_) => push_budgeted_str(&mut out, "null", budget, sp)?,
-        TemplateValue::Bool(b) => push_budgeted_str(&mut out, if *b { "true" } else { "false" }, budget, sp)?,
-        TemplateValue::Int(n) => push_budgeted_fmt(&mut out, budget, sp, |o| push_i64_str(o, *n))?,
-        TemplateValue::String(s) => push_budgeted_str(&mut out, s, budget, sp)?,
-        TemplateValue::List(xs) => {
-          enter(xs.len(), d, budget)?;
-          out.push('[');
-          stack.push(Err("]"));
-          xs.iter().enumerate().rev().for_each(|(i, x)| _ = (stack.push(Ok((x, d + 1))), stack.extend((i > 0).then_some(Err(", ")))));
-        }
-        TemplateValue::Map(m) => {
-          enter(m.len(), d, budget)?;
-          out.push('{');
-          stack.push(Err("}"));
-          m.iter().enumerate().rev().for_each(|(i, (k, val))| _ = (stack.extend([Ok((val, d + 1)), Err(": "), Err(k)]), stack.extend((i > 0).then_some(Err(", ")))));
-        }
-      },
-    }
+pub(in super::super) fn write_compound_value(
+  root: &TemplateValue, out: &mut String, budget: &mut VmBudget, sp: SourceSpan, mut emit_str: impl FnMut(&mut String, &str, &mut VmBudget, SourceSpan) -> Result<(), TemplateError>,
+) -> Result<(), TemplateError> {
+  enum Frame<'a> {
+    List(std::slice::Iter<'a, TemplateValue>, bool),
+    Map(std::collections::btree_map::Iter<'a, String, TemplateValue>, bool),
   }
-  Ok(out)
+  let before = out.len();
+  let mut stack = Vec::new();
+  let mut cur = Some(root);
+  let res = (|| {
+    loop {
+      if let Some(v) = cur.take() {
+        budget.charge_fuel(1, sp)?;
+        match v {
+          TemplateValue::Float(f) if f.is_finite() => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{f}"))?,
+          TemplateValue::Null | TemplateValue::Float(_) => push_budgeted_str(out, "null", budget, sp)?,
+          TemplateValue::Bool(b) => push_budgeted_str(out, if *b { "true" } else { "false" }, budget, sp)?,
+          TemplateValue::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, *n))?,
+          TemplateValue::String(s) => emit_str(out, s, budget, sp)?,
+          TemplateValue::List(xs) => {
+            budget.check_depth(stack.len() + 1, sp)?;
+            if (xs.len() as u64) > budget.fuel_remaining {
+              return budget.charge_fuel(xs.len() as u64, sp);
+            }
+            let min_bytes = if xs.is_empty() { 2 } else { xs.len().saturating_mul(2) };
+            if min_bytes > budget.alloc_remaining {
+              return budget.charge_alloc(min_bytes, sp);
+            }
+            if xs.is_empty() {
+              push_budgeted_str(out, "[]", budget, sp)?;
+            } else {
+              push_budgeted_str(out, "[", budget, sp)?;
+              stack.push(Frame::List(xs.iter(), true));
+            }
+          }
+          TemplateValue::Map(m) => {
+            budget.check_depth(stack.len() + 1, sp)?;
+            if (m.len() as u64) > budget.fuel_remaining {
+              return budget.charge_fuel(m.len() as u64, sp);
+            }
+            let min_bytes = if m.is_empty() { 2 } else { m.len().saturating_mul(4) };
+            if min_bytes > budget.alloc_remaining {
+              return budget.charge_alloc(min_bytes, sp);
+            }
+            if m.is_empty() {
+              push_budgeted_str(out, "{}", budget, sp)?;
+            } else {
+              push_budgeted_str(out, "{", budget, sp)?;
+              stack.push(Frame::Map(m.iter(), true));
+            }
+          }
+        }
+        continue;
+      }
+      match stack.last_mut() {
+        Some(Frame::List(it, first)) => {
+          if let Some(next) = it.next() {
+            if *first {
+              *first = false;
+            } else {
+              push_budgeted_str(out, ", ", budget, sp)?;
+            }
+            cur = Some(next);
+          } else {
+            stack.pop();
+            push_budgeted_str(out, "]", budget, sp)?;
+          }
+        }
+        Some(Frame::Map(it, first)) => {
+          if let Some((k, next)) = it.next() {
+            if *first {
+              *first = false;
+            } else {
+              push_budgeted_str(out, ", ", budget, sp)?;
+            }
+            emit_str(out, k, budget, sp)?;
+            push_budgeted_str(out, ": ", budget, sp)?;
+            cur = Some(next);
+          } else {
+            stack.pop();
+            push_budgeted_str(out, "}", budget, sp)?;
+          }
+        }
+        None => return Ok(()),
+      }
+    }
+  })();
+  res.inspect_err(|_| out.truncate(before))
 }
 
 pub(in super::super) enum FastVal<'a, 'e> {
@@ -183,7 +240,7 @@ impl<'a, 'e> FastVal<'a, 'e> {
       FmtVal::Scalar(s) | FmtVal::Str(s) => push_budgeted_str(out, s, budget, sp),
       FmtVal::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, n)),
       FmtVal::Float(f) => push_budgeted_fmt(out, budget, sp, |o| _ = write!(o, "{}", TemplateValue::Float(f))),
-      FmtVal::Compound(v) => format_compound_value(v, budget, sp).map(|s| out.push_str(&s)),
+      FmtVal::Compound(v) => write_compound_value(v, out, budget, sp, push_budgeted_str),
     }
   }
   #[inline(always)]

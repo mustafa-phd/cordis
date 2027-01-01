@@ -1,9 +1,9 @@
 use super::{
   STR_CMP_CHUNK, SlotVal, VmBudget,
-  expr::{FastVal, FmtVal, fast_field, format_compound_value},
+  expr::{FastVal, FmtVal, fast_field, push_budgeted_str, write_compound_value},
 };
 use crate::{
-  error::TemplateError,
+  error::{SourceSpan, TemplateError},
   ir::{EscapeContext, ExecProgram, SanitizedAttrKind},
 };
 use cordis_ssr::{TemplateValue, is_blocked_fragment_id, write_escaped_attr, write_escaped_text};
@@ -184,17 +184,54 @@ pub(super) fn write_guarded_str(pq: &str, quote: char, s: &str, precharged: usiz
   )
 }
 
+fn push_escaped_budgeted<const ATTR: bool>(buf: &mut String, s: &str, budget: &mut VmBudget, sp: SourceSpan) -> Result<(), TemplateError> {
+  if s.is_empty() {
+    return Ok(());
+  }
+  let esc = if ATTR { write_escaped_attr } else { write_escaped_text };
+  if s.len().saturating_mul(6) <= budget.alloc_remaining {
+    let before = buf.len();
+    esc(s, buf);
+    budget.alloc_remaining -= buf.len() - before;
+    Ok(())
+  } else {
+    if s.len() > budget.alloc_remaining {
+      return budget.charge_alloc(s.len(), sp);
+    }
+    let before = buf.len();
+    esc(s, buf);
+    budget.charge_alloc(buf.len() - before, sp).inspect_err(|_| buf.truncate(before))
+  }
+}
+
 #[cold]
 #[inline(never)]
 fn write_val_slow<const FAST: bool>(w: Option<EscapeContext>, v: &TemplateValue, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  let (s, pre) = if matches!(v, TemplateValue::Float(_)) {
-    (format!("{v}"), 0)
-  } else {
-    let s = format_compound_value(v, out.budget, out.prog.span(out.span))?;
-    let l = s.len();
-    (s, l)
-  };
-  write_str_ctx::<FAST>(&s, out, w, pre)
+  let sp = out.prog.span(out.span);
+  if matches!(v, TemplateValue::Float(_)) {
+    let s = format!("{v}");
+    return write_str_ctx::<FAST>(&s, out, w, 0);
+  }
+  match w {
+    None => write_compound_value(v, out.buf, out.budget, sp, push_budgeted_str),
+    Some(EscapeContext::Text) => write_compound_value(v, out.buf, out.budget, sp, push_escaped_budgeted::<false>),
+    Some(EscapeContext::AttrQuoted) => write_compound_value(v, out.buf, out.budget, sp, push_escaped_budgeted::<true>),
+    Some(EscapeContext::AttrUnquoted) => {
+      let before = out.buf.len();
+      (|| {
+        push_budgeted_str(out.buf, "\"", out.budget, sp)?;
+        write_compound_value(v, out.buf, out.budget, sp, push_escaped_budgeted::<true>)?;
+        push_budgeted_str(out.buf, "\"", out.budget, sp)
+      })()
+      .inspect_err(|_| out.buf.truncate(before))
+    }
+    Some(c) => {
+      let Ok(k) = SanitizedAttrKind::try_from(c) else { return Ok(()) };
+      let mut tmp = String::new();
+      write_compound_value(v, &mut tmp, out.budget, sp, push_budgeted_str)?;
+      write_sanitized_charged::<FAST>(&tmp, k, 0, out)
+    }
+  }
 }
 
 #[inline]
@@ -227,8 +264,15 @@ pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &
     }
     FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, out),
     FmtVal::Compound(tv) => {
-      let s = format_compound_value(tv, out.budget, sp)?;
-      return write_guarded_str(pq, quote, &s, s.len(), out);
+      let mut qb = [0u8; 4];
+      let q = if quote == '"' { "\"" } else { quote.encode_utf8(&mut qb) };
+      let before = out.buf.len();
+      return (|| {
+        push_budgeted_str(out.buf, pq, out.budget, sp)?;
+        write_compound_value(tv, out.buf, out.budget, sp, push_escaped_budgeted::<true>)?;
+        push_budgeted_str(out.buf, q, out.budget, sp)
+      })()
+      .inspect_err(|_| out.buf.truncate(before));
     }
   };
   out.budget.charge_fuel(1, sp)?;

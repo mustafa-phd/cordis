@@ -8,8 +8,9 @@ use crate::{
   ir::{AsyncSlotProducer, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
-  __internal::CleanHtmlValidator, AbortSignal, ErrorMode, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
-  render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, typed_chunk,
+  __internal::{CleanHtmlValidator, typed_chunk},
+  AbortSignal, ErrorMode, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw, render_stream_with_options,
+  render_to_string_with_options, try_suspense_with_fallback,
 };
 use futures_util::{
   StreamExt,
