@@ -330,3 +330,114 @@ async fn on_informational_config_merge_clone_and_custom_transport() {
   assert_eq!(got[0].status, 103);
   assert_eq!(got[0].headers.get("link"), Some("</mock.css>; rel=preload"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn no_ka_requests_do_not_silently_retry_on_disconnect() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let port = listener.local_addr().unwrap().port();
+  let put_hits = Arc::new(AtomicUsize::new(0));
+  let del_hits = Arc::new(AtomicUsize::new(0));
+  let get_hits = Arc::new(AtomicUsize::new(0));
+  let (put_srv, del_srv, get_srv) = (Arc::clone(&put_hits), Arc::clone(&del_hits), Arc::clone(&get_hits));
+
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else { break };
+      let (put_c, del_c, get_c) = (Arc::clone(&put_srv), Arc::clone(&del_srv), Arc::clone(&get_srv));
+      tokio::spawn(async move {
+        let Some((head, _, _)) = read_h1_request_full(&mut sock).await else { return };
+        match request_path(&head) {
+          "/put-info" => {
+            put_c.fetch_add(1, Ordering::SeqCst);
+            let _ = sock.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").await;
+            let _ = sock.flush().await;
+          }
+          "/del-no-idle" => {
+            del_c.fetch_add(1, Ordering::SeqCst);
+          }
+          "/get-zero-idle-timeout" => {
+            get_c.fetch_add(1, Ordering::SeqCst);
+          }
+          _ => {}
+        }
+        // Close socket without a final response to simulate disconnect.
+        drop(sock);
+      });
+    }
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+
+  // 1. PUT with on_informational and retry=None: at most 1 attempt & 1 callback.
+  let info_calls = Arc::new(AtomicUsize::new(0));
+  let info_cb = Arc::clone(&info_calls);
+  let err_put = http
+    .put(format!("http://127.0.0.1:{port}/put-info"))
+    .body("payload")
+    .on_informational(Arc::new(move |_| {
+      info_cb.fetch_add(1, Ordering::SeqCst);
+    }))
+    .send()
+    .await
+    .unwrap_err();
+  assert!(!err_put.message().is_empty());
+  assert_eq!(put_hits.load(Ordering::SeqCst), 1, "PUT with on_informational must not silently retry");
+  assert_eq!(info_calls.load(Ordering::SeqCst), 1, "on_informational must fire at most once");
+
+  // 2. DELETE with pool_max_idle_per_host(0) and retry=None: at most 1 attempt.
+  let err_del = http.delete(format!("http://127.0.0.1:{port}/del-no-idle")).pool_max_idle_per_host(0).send().await.unwrap_err();
+  assert!(!err_del.message().is_empty());
+  assert_eq!(del_hits.load(Ordering::SeqCst), 1, "DELETE with pool_max_idle_per_host(0) must not silently retry");
+
+  // 3. GET with pool_idle_timeout(0) and retry=None: at most 1 attempt.
+  let err_get = http.get(format!("http://127.0.0.1:{port}/get-zero-idle-timeout")).pool_idle_timeout(0).send().await.unwrap_err();
+  assert!(!err_get.message().is_empty());
+  assert_eq!(get_hits.load(Ordering::SeqCst), 1, "GET with pool_idle_timeout(0) must not silently retry");
+
+  server.abort();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn pooled_keep_alive_get_still_retries_once_on_stale_idle_connection() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let port = listener.local_addr().unwrap().port();
+  let conns = Arc::new(AtomicUsize::new(0));
+  let reqs = Arc::new(AtomicUsize::new(0));
+  let (conns_srv, reqs_srv) = (Arc::clone(&conns), Arc::clone(&reqs));
+
+  let server = tokio::spawn(async move {
+    // First connection: serve 1 warm keep-alive response, then close on the 2nd request to simulate a stale idle socket.
+    let (mut sock1, _) = listener.accept().await.expect("accept 1");
+    conns_srv.fetch_add(1, Ordering::SeqCst);
+    let _ = read_h1_request_full(&mut sock1).await.expect("req 1");
+    reqs_srv.fetch_add(1, Ordering::SeqCst);
+    sock1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwarm").await.expect("write 1");
+    sock1.flush().await.expect("flush 1");
+    let _ = read_h1_request_full(&mut sock1).await;
+    reqs_srv.fetch_add(1, Ordering::SeqCst);
+    drop(sock1);
+
+    // Second connection: opened by the single silent stale-connection retry.
+    let (mut sock2, _) = listener.accept().await.expect("accept 2");
+    conns_srv.fetch_add(1, Ordering::SeqCst);
+    let _ = read_h1_request_full(&mut sock2).await.expect("req 3");
+    reqs_srv.fetch_add(1, Ordering::SeqCst);
+    sock2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered").await.expect("write 2");
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let url = format!("http://127.0.0.1:{port}/pooled");
+  let r1 = http.get(&url).send().await.expect("warm ok");
+  assert_eq!(r1.text().await.expect("warm body"), "warm");
+
+  let r2 = http.get(&url).send().await.expect("stale retry ok");
+  assert_eq!(r2.text().await.expect("recovered body"), "recovered");
+
+  server.await.expect("server");
+  assert_eq!(conns.load(Ordering::SeqCst), 2, "expected stale retry to open a second connection");
+  assert_eq!(reqs.load(Ordering::SeqCst), 3, "expected 1 warm + 1 stale drop + 1 retry");
+}
