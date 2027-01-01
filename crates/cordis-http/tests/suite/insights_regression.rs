@@ -2972,3 +2972,44 @@ async fn part_file_read_error_is_non_retryable_io_error() {
     assert!(!policy.should_retry(&Err(io_err)));
   }
 }
+
+#[cfg(unix)]
+#[test]
+fn file_url_fifo_rejected_without_blocking_tokio_pool() {
+  use crate::common::{TempDir, assert_err_code_msg, http_client};
+  use cordis_http::{HttpConfig, HttpErrorCode};
+  use std::time::Duration;
+
+  let root = TempDir::new("http-file-fifo");
+  let ok_file = root.write_file("ok.txt", "regular-ok");
+  let fifo_path = root.path().join("trap.fifo");
+  let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on Unix");
+  assert!(status.success(), "mkfifo failed with {status}");
+  let fifo_link = root.path().join("trap_link.fifo");
+  std::os::unix::fs::symlink(&fifo_path, &fifo_link).unwrap();
+
+  let fifo_url = Url::from_file_path(&fifo_path).unwrap();
+  let link_url = Url::from_file_path(&fifo_link).unwrap();
+  let ok_url = Url::from_file_path(&ok_file).unwrap();
+
+  // Single blocking thread ensures any wedged open() on the FIFO immediately stalls the follow-up regular file read.
+  let rt = tokio::runtime::Builder::new_current_thread().max_blocking_threads(1).enable_all().build().unwrap();
+  rt.block_on(async {
+    let (ctx, http) = http_client(HttpConfig::new().file_root(root.path().to_str().unwrap()));
+
+    let get_fifo = tokio::time::timeout(Duration::from_secs(5), http.get(fifo_url.as_str()).send()).await.expect("GET on FIFO must not hang");
+    assert_err_code_msg(&get_fifo.unwrap_err(), HttpErrorCode::PolicyDenied, "regular file");
+
+    let head_fifo = tokio::time::timeout(Duration::from_secs(5), http.head(fifo_url.as_str()).send()).await.expect("HEAD on FIFO must not hang");
+    assert_err_code_msg(&head_fifo.unwrap_err(), HttpErrorCode::PolicyDenied, "regular file");
+
+    let get_link = tokio::time::timeout(Duration::from_secs(5), http.get(link_url.as_str()).send()).await.expect("GET on symlink-to-FIFO must not hang");
+    assert_err_code_msg(&get_link.unwrap_err(), HttpErrorCode::PolicyDenied, "regular file");
+
+    let ok_resp = tokio::time::timeout(Duration::from_secs(5), http.get(ok_url.as_str()).send()).await.expect("regular file read must not be wedged by prior FIFO attempts").unwrap();
+    assert_eq!(ok_resp.status, 200);
+    assert_eq!(ok_resp.text().await.unwrap(), "regular-ok");
+
+    ctx.fiber().dispose().await.unwrap();
+  });
+}
