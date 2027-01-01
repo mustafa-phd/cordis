@@ -5934,3 +5934,82 @@ async fn async_slot_fallback_preserves_dirty_parent_chunk_flags_in_ooo_streaming
     assert!(out.contains(&format!(r#"<script nonce="{nonce}">"#)), "{label}: CSP nonce tracking lost in OOO stream:\n{out}");
   }
 }
+
+#[test]
+fn flat_plan_enforces_max_output_bytes_across_static_raw_escaped_and_zero_limits() {
+  let mk_svc = |max_output_bytes: Option<usize>| {
+    let err_calls = Arc::new(AtomicUsize::new(0));
+    let err_calls_cl = Arc::clone(&err_calls);
+    let mut opts = no_nonce_opts().with_on_error(move |_| {
+      err_calls_cl.fetch_add(1, Ordering::SeqCst);
+    });
+    opts.max_output_bytes = max_output_bytes;
+    let svc = TemplateService::with_config(TemplateConfig { render_options: opts, ..TemplateConfig::default() });
+    (svc, err_calls)
+  };
+  let assert_limit = |res: Result<cordis_template::TemplateResponse, TemplateError>, expected_max: usize| {
+    let needle = format!("max_output_bytes ({expected_max})");
+    assert!(matches!(res, Err(TemplateError::Render(ref m)) if m.contains(&needle)), "expected `{needle}`, got {res:?}");
+  };
+
+  // 1. Cached FlatPlan with static wrapper + child prop: normal rendering, exact boundary,
+  // trailing static overflow, raw oversized prop, and entity-expanded prop.
+  // Output shape: "<div><span>{msg}</span></div>" (24 static bytes: 11 prefix + 13 suffix).
+  let max = 30;
+  let (svc, err_calls) = mk_svc(Some(max));
+  register_templates(&svc, &["child.cordis", "<span>{msg}</span>", "page.cordis", "---\nimport Child from './child.cordis';\n---\n<div><Child msg={msg} /></div>"]);
+  // Warm twice so ResolvedEntry::resolved_plan builds FlatPlan and subsequent calls hit FlatPlan::try_render.
+  for _ in 0..2 {
+    assert_eq!(svc.render("page.cordis", &props([("msg", "hello".into())])).unwrap().html, "<div><span>hello</span></div>");
+  }
+  assert_eq!(svc.render("page.cordis", &props([("msg", "123456".into())])).unwrap().html, "<div><span>123456</span></div>");
+  assert_eq!(err_calls.load(Ordering::SeqCst), 0);
+
+  // Prefix + prop fits (11 + 7 = 18 <= 30), but trailing static pushes total length to 31 > 30.
+  assert_limit(svc.render("page.cordis", &props([("msg", "1234567".into())])), max);
+  assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+  // Raw oversized prop (multi-megabyte) rejected immediately before escaping/allocation.
+  let huge = "a".repeat(2 * 1024 * 1024);
+  assert_limit(svc.render("page.cordis", &props([("msg", huge.into())])), max);
+  assert_eq!(err_calls.load(Ordering::SeqCst), 2);
+
+  // Entity-expanded prop: raw length 4 ("&&&&") fits (11 + 4 = 15 <= 30), escaped length 20 ("&amp;&amp;&amp;&amp;") makes buf.len() = 31 > 30 immediately after write_escaped_text.
+  assert_limit(svc.render("page.cordis", &props([("msg", "&&&&".into())])), max);
+  assert_eq!(err_calls.load(Ordering::SeqCst), 3);
+
+  // Normal render still succeeds after limit errors.
+  assert_eq!(svc.render("page.cordis", &props([("msg", "ok".into())])).unwrap().html, "<div><span>ok</span></div>");
+
+  // 2. Static overflow: self.static_bytes (24) > max (10).
+  let (svc_static, static_errs) = mk_svc(Some(10));
+  register_templates(&svc_static, &["child.cordis", "<span>{msg}</span>", "page.cordis", "---\nimport Child from './child.cordis';\n---\n<div><Child msg={msg} /></div>"]);
+  // First call warms ResolvedEntry, second call hits FlatPlan::try_render static_bytes > max fast rejection.
+  for expected_calls in 1..=2 {
+    assert_limit(svc_static.render("page.cordis", &props([("msg", "".into())])), 10);
+    assert_eq!(static_errs.load(Ordering::SeqCst), expected_calls);
+  }
+
+  // 3. max_output_bytes: Some(0) edge cases (empty static vs non-empty static, empty prop vs non-empty prop).
+  let (svc_zero, zero_errs) = mk_svc(Some(0));
+  register_templates(
+    &svc_zero,
+    &[
+      "empty_child.cordis", "{msg}", "empty_page.cordis", "---\nimport EmptyChild from './empty_child.cordis';\n---\n<EmptyChild msg={msg} />", "nonempty_child.cordis", "<b>x</b>",
+      "nonempty_page.cordis", "---\nimport NonEmptyChild from './nonempty_child.cordis';\n---\n<NonEmptyChild />",
+    ],
+  );
+  // Warm empty_page twice so FlatPlan::try_render handles Some(0) with static_bytes == 0.
+  for _ in 0..2 {
+    assert_eq!(svc_zero.render("empty_page.cordis", &props([("msg", "".into())])).unwrap().html, "");
+  }
+  assert_eq!(zero_errs.load(Ordering::SeqCst), 0);
+  // Non-empty prop with Some(0) fails immediately.
+  assert_limit(svc_zero.render("empty_page.cordis", &props([("msg", "x".into())])), 0);
+  assert_eq!(zero_errs.load(Ordering::SeqCst), 1);
+  // Non-empty static template with Some(0) fails on both warmup and FlatPlan::try_render.
+  for expected_calls in 2..=3 {
+    assert_limit(svc_zero.render("nonempty_page.cordis", &HashMap::new()), 0);
+    assert_eq!(zero_errs.load(Ordering::SeqCst), expected_calls);
+  }
+}

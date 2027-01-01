@@ -47,35 +47,58 @@ pub(crate) struct FlatPlan {
 impl FlatPlan {
   #[inline]
   pub(crate) fn try_render(
-    &self, props: &std::collections::HashMap<String, TemplateValue>, max_fuel: u64, max_depth: usize, max_component_depth: usize, max_allocations: usize,
-  ) -> Option<(String, TemplateChunkFlags)> {
+    &self, props: &std::collections::HashMap<String, TemplateValue>, max_fuel: u64, max_depth: usize, max_component_depth: usize, max_allocations: usize, max_output_bytes: Option<usize>,
+  ) -> Result<Option<(String, TemplateChunkFlags)>, usize> {
     if max_fuel < self.fuel
       || max_depth < self.max_depth
       || max_component_depth < self.max_comp_depth
       || max_allocations < self.static_bytes
       || (self.has_check_props_key && props.contains_key("props"))
     {
-      return None;
+      return Ok(None);
+    }
+    if let Some(max) = max_output_bytes
+      && self.static_bytes > max
+    {
+      return Err(max);
     }
     let mut alloc_rem = max_allocations - self.static_bytes;
-    let mut buf = String::with_capacity(self.static_bytes + 32);
+    let cap = self.static_bytes.saturating_add(32);
+    let mut buf = String::with_capacity(max_output_bytes.map_or(cap, |max| cap.min(max)));
     for step in &self.steps {
       match step {
-        FlatStep::Static(s) => buf.push_str(s),
+        FlatStep::Static(s) => {
+          buf.push_str(s);
+          if let Some(max) = max_output_bytes
+            && buf.len() > max
+          {
+            return Err(max);
+          }
+        }
         FlatStep::PropText(name) => {
-          let Some(TemplateValue::String(s)) = props.get(&**name) else { return None };
+          let Some(TemplateValue::String(s)) = props.get(&**name) else { return Ok(None) };
+          if let Some(max) = max_output_bytes
+            && buf.len().saturating_add(s.len()) > max
+          {
+            return Err(max);
+          }
           if s.len().saturating_mul(6) > alloc_rem {
-            return None;
+            return Ok(None);
           }
           if !s.is_empty() {
             let before = buf.len();
             write_escaped_text(s, &mut buf);
+            if let Some(max) = max_output_bytes
+              && buf.len() > max
+            {
+              return Err(max);
+            }
             alloc_rem -= buf.len() - before;
           }
         }
       }
     }
-    Some((buf, self.chunk_flags))
+    Ok(Some((buf, self.chunk_flags)))
   }
   fn build(nodes: &[PlanNode]) -> Option<Self> {
     #[derive(Clone, Copy)]

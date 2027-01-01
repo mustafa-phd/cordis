@@ -200,10 +200,17 @@ pub(super) fn eval_entry_to_chunk(
   if cancel.is_none()
     && opts.abort_signal.is_none()
     && let Some(flat) = resolved_plan.and_then(ResolvedPlan::flat)
-    && let Some((buf, flags)) = flat.try_render(props, limits.max_fuel, limits.max_depth, DEFAULT_MAX_COMPONENT_DEPTH, limits.max_allocations)
   {
-    check_max_output_with_opts(buf.len(), opts)?;
-    return Ok((buf, flags));
+    match flat.try_render(props, limits.max_fuel, limits.max_depth, DEFAULT_MAX_COMPONENT_DEPTH, limits.max_allocations, opts.max_output_bytes) {
+      Ok(Some((buf, flags))) => {
+        check_max_output_with_opts(buf.len(), opts)?;
+        return Ok((buf, flags));
+      }
+      Ok(None) => {}
+      Err(max) => {
+        check_max_output_with_opts(max.saturating_add(1), opts)?;
+      }
+    }
   }
   let ctx = EvalCtx {
     components: &entry.graph.components,
