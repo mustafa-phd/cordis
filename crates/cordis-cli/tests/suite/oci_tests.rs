@@ -1,8 +1,8 @@
 use crate::common::*;
 use cordis_cli::{
-  AuthChallenge, CliAction, KeygenRole, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE, OCI_WASM_LAYER_MEDIA_TYPE, OciAction, OciPullOptions, OciPushOptions,
-  OciReference, Shell, SignWasmOptions, WorkerConfig, encode_postcard, generate_completions, load_docker_auth_map, parse_args, parse_www_authenticate, run_oci_pull, run_oci_push, run_sign_wasm,
-  sha256_digest,
+  AuthChallenge, CliAction, KeygenRole, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE, OCI_WASM_LAYER_MEDIA_TYPE, OciAction, OciLoginOptions,
+  OciLogoutOptions, OciPullOptions, OciPushOptions, OciReference, Shell, SignWasmOptions, WorkerConfig, encode_postcard, generate_completions, load_docker_auth_map, normalize_registry_server,
+  parse_args, parse_www_authenticate, run_oci_pull, run_oci_push, run_sign_wasm, sha256_digest, show_command_help, validate_credential_helper_name,
 };
 use cordis_integrity::{FxHashMap, MlDsa65Keypair, PostcardCodec};
 use cordis_package_wasm::WasmPluginManifest;
@@ -1653,4 +1653,356 @@ async fn oci_push_normalizes_yaml_and_json_manifests_and_enforces_redirect_limit
   .unwrap_err();
   assert!(loop_err.contains("redirect") && loop_err.contains("10"), "expected >10 redirect limit error, got: {loop_err}");
   redir_handle.abort();
+}
+
+#[test]
+fn oci_docker_hub_normalization_cli_login_logout_and_helper_validation() {
+  // Docker Hub host & single-segment library/ normalization.
+  let dh1 = OciReference::parse("docker.io/alpine").unwrap();
+  assert_eq!((dh1.registry.as_str(), dh1.repository.as_str(), dh1.tag.as_deref()), ("registry-1.docker.io", "library/alpine", Some("latest")));
+  assert_eq!(dh1.default_wasm_filename(), "alpine.wasm");
+
+  let dh2 = OciReference::parse("index.docker.io/alpine:3.19").unwrap();
+  assert_eq!((dh2.registry.as_str(), dh2.repository.as_str(), dh2.tag.as_deref()), ("registry-1.docker.io", "library/alpine", Some("3.19")));
+
+  let dh3 = OciReference::parse("DOCKER.IO/org/plugin").unwrap();
+  assert_eq!((dh3.registry.as_str(), dh3.repository.as_str(), dh3.tag.as_deref()), ("registry-1.docker.io", "org/plugin", Some("latest")));
+
+  let dh4 = OciReference::parse("registry-1.docker.io/alpine").unwrap();
+  assert_eq!((dh4.registry.as_str(), dh4.repository.as_str(), dh4.tag.as_deref()), ("registry-1.docker.io", "library/alpine", Some("latest")));
+
+  // Explicit port on docker.io is preserved untouched and non-Docker-Hub hosts are unchanged.
+  let dh_port = OciReference::parse("docker.io:443/alpine").unwrap();
+  assert_eq!((dh_port.registry.as_str(), dh_port.repository.as_str(), dh_port.tag.as_deref()), ("docker.io:443", "alpine", Some("latest")));
+  let ghcr = OciReference::parse("ghcr.io/alpine").unwrap();
+  assert_eq!((ghcr.registry.as_str(), ghcr.repository.as_str(), ghcr.tag.as_deref()), ("ghcr.io", "alpine", Some("latest")));
+
+  // Malformed Docker Hub hosts fail validation before rewriting.
+  assert!(OciReference::parse("docker.io../alpine").is_err());
+  assert!(OciReference::parse("docker.io/").is_err());
+
+  // Auth map key lookup consistency with normalized OciReference.registry.
+  let dir = TestProject::new("oci-dh-auth-consistency");
+  let cfg_path = dir.write_file("config.json", r#"{"auths":{"https://index.docker.io/v1/":{"auth":"YWxpY2U6c2VjcmV0"}}}"#);
+  let auth_map = load_docker_auth_map(Some(&cfg_path));
+  assert_eq!(auth_map.get(&dh1.registry).map(|c| (c.username.as_str(), c.password.as_str())), Some(("alice", "secret")));
+
+  // Server normalization for login/logout.
+  assert_eq!(normalize_registry_server(None).unwrap(), "registry-1.docker.io");
+  assert_eq!(normalize_registry_server(Some("docker.io")).unwrap(), "registry-1.docker.io");
+  assert_eq!(normalize_registry_server(Some("https://index.docker.io/v1/")).unwrap(), "registry-1.docker.io");
+  assert_eq!(normalize_registry_server(Some("https://GHCR.IO/")).unwrap(), "ghcr.io");
+  assert_eq!(normalize_registry_server(Some("127.0.0.1:5000")).unwrap(), "127.0.0.1:5000");
+  assert!(normalize_registry_server(Some("")).is_err());
+  assert!(normalize_registry_server(Some("ghcr.io/org/repo")).is_err());
+
+  // Strict ASCII credential helper name allowlist.
+  for good in ["osxkeychain", "secretservice", "ecr-login", "my_helper_01"] {
+    assert_eq!(validate_credential_helper_name(good).unwrap(), good);
+  }
+  for bad in ["", "../evil", "a/b", r"a\b", "bad helper", "helper;id", "foo.bar"] {
+    assert!(validate_credential_helper_name(bad).is_err(), "expected invalid helper name `{bad}` to fail");
+  }
+
+  // CLI parsing, help text, and shell completions for `cordis oci login` and `cordis oci logout`.
+  let login_act = parse_args(&sv(&["oci", "login", "ghcr.io", "--username", "alice", "--password-stdin", "--ca-cert", "ca.pem", "--insecure-http", "--json"]), WorkerConfig::default()).unwrap();
+  assert_eq!(
+    login_act,
+    CliAction::Oci(OciAction::Login(OciLoginOptions {
+      server: Some("ghcr.io".into()),
+      username: Some("alice".into()),
+      password_stdin: true,
+      token_env: None,
+      ca_cert: Some("ca.pem".into()),
+      insecure_http: true,
+      json: true,
+    }))
+  );
+  let login_default = parse_args(&sv(&["oci", "login", "--token-env", "OCI_TOK"]), WorkerConfig::default()).unwrap();
+  assert_eq!(login_default, CliAction::Oci(OciAction::Login(OciLoginOptions { token_env: Some("OCI_TOK".into()), ..Default::default() })));
+  let logout_act = parse_args(&sv(&["oci", "logout", "ghcr.io", "--json"]), WorkerConfig::default()).unwrap();
+  assert_eq!(logout_act, CliAction::Oci(OciAction::Logout(OciLogoutOptions { server: Some("ghcr.io".into()), json: true })));
+  let logout_default = parse_args(&sv(&["oci", "logout"]), WorkerConfig::default()).unwrap();
+  assert_eq!(logout_default, CliAction::Oci(OciAction::Logout(OciLogoutOptions::default())));
+  // Unsupported option on logout is rejected by subcommand_options.
+  assert!(parse_args(&sv(&["oci", "logout", "ghcr.io", "--username", "alice"]), WorkerConfig::default()).is_err());
+
+  let login_help = show_command_help("oci login").expect("oci login help");
+  assert!(login_help.contains("--username") && login_help.contains("--password-stdin") && login_help.contains("--token-env") && login_help.contains("--insecure-http"));
+  let logout_help = show_command_help("oci logout").expect("oci logout help");
+  assert!(logout_help.contains("--json") && !logout_help.contains("--password-stdin"));
+  for sh in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+    let comp = generate_completions(sh);
+    assert!(comp.contains("login") && comp.contains("logout"), "completions for {sh:?} missing login/logout");
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_login_logout_and_credential_helpers_e2e() {
+  use std::os::unix::fs::PermissionsExt as _;
+  use std::process::Stdio;
+  use tokio::io::AsyncWriteExt as _;
+
+  // Spawn an authenticated mock OCI registry that verifies Basic auth on GET /v2/ and Bearer token exchange on push/pull.
+  let expected_basic = "Basic YWxpY2U6c3VwZXItc2VjcmV0LXB3"; // alice:super-secret-pw
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let reg_host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+  let reg_host_srv = reg_host.clone();
+  let st_srv = Arc::clone(&state);
+  let srv_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut stream, _)) = listener.accept().await else { break };
+      let st = Arc::clone(&st_srv);
+      let host = reg_host_srv.clone();
+      tokio::spawn(async move {
+        let Some((method, target, headers, body)) = read_http_request(&mut stream).await else { return };
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let auth = headers.get("authorization").map(String::as_str).unwrap_or("");
+        if path == "/token" {
+          if auth != expected_basic {
+            write_http_response(&mut stream, "401 Unauthorized", &[], b"bad credentials").await;
+            return;
+          }
+          st.lock().unwrap().token_hits += 1;
+          write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json".into())], br#"{"token":"verified-tok"}"#).await;
+          return;
+        }
+        if auth != "Bearer verified-tok" {
+          let chal = format!("Bearer realm=\"http://{host}/token\",service=\"auth-reg\",scope=\"repository:org/plug:pull,push\"");
+          write_http_response(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"unauthorized").await;
+          return;
+        }
+        if path == "/v2/" && method == "GET" {
+          write_http_response(&mut stream, "200 OK", &[("Docker-Distribution-Api-Version", "registry/2.0".into())], b"{}").await;
+          return;
+        }
+        let (status, resp_headers, resp_body): (&str, Vec<(&str, String)>, Vec<u8>) = {
+          let mut guard = st.lock().unwrap();
+          if path == "/v2/org/plug/blobs/uploads/" && method == "POST" {
+            guard.next_upload_id += 1;
+            let uid = format!("u{}", guard.next_upload_id);
+            guard.uploads.insert(uid.clone(), Vec::new());
+            ("202 Accepted", vec![("Location", format!("/v2/org/plug/blobs/uploads/{uid}"))], Vec::new())
+          } else if let Some(rest) = path.strip_prefix("/v2/org/plug/blobs/uploads/") {
+            let uid = rest.to_owned();
+            if method == "PUT" {
+              let mut data = guard.uploads.remove(&uid).unwrap_or_default();
+              data.extend_from_slice(&body);
+              let digest = query.split('&').find_map(|p| p.strip_prefix("digest=")).map(|s| s.replace("%3A", ":").replace("%3a", ":")).unwrap_or_else(|| sha256_digest(&data));
+              guard.blobs.insert(digest.clone(), data);
+              ("201 Created", vec![("Docker-Content-Digest", digest)], Vec::new())
+            } else {
+              ("405 Method Not Allowed", Vec::new(), Vec::new())
+            }
+          } else if let Some(dig) = path.strip_prefix("/v2/org/plug/blobs/") {
+            if method == "HEAD" {
+              if let Some(b) = guard.blobs.get(dig) {
+                ("200 OK", vec![("Content-Length", b.len().to_string()), ("Docker-Content-Digest", dig.to_owned())], Vec::new())
+              } else {
+                ("404 Not Found", Vec::new(), Vec::new())
+              }
+            } else if method == "GET" {
+              if let Some(b) = guard.blobs.get(dig).cloned() { ("200 OK", vec![("Docker-Content-Digest", dig.to_owned())], b) } else { ("404 Not Found", Vec::new(), Vec::new()) }
+            } else {
+              ("405 Method Not Allowed", Vec::new(), Vec::new())
+            }
+          } else if let Some(mref) = path.strip_prefix("/v2/org/plug/manifests/") {
+            if method == "PUT" {
+              let dig = sha256_digest(&body);
+              guard.manifests.insert(mref.to_owned(), body.clone());
+              guard.manifests.insert(dig.clone(), body);
+              ("201 Created", vec![("Docker-Content-Digest", dig)], Vec::new())
+            } else if method == "GET" {
+              if let Some(m) = guard.manifests.get(mref).cloned() {
+                let dig = sha256_digest(&m);
+                ("200 OK", vec![("Content-Type", "application/vnd.oci.image.manifest.v1+json".into()), ("Docker-Content-Digest", dig)], m)
+              } else {
+                ("404 Not Found", Vec::new(), Vec::new())
+              }
+            } else {
+              ("405 Method Not Allowed", Vec::new(), Vec::new())
+            }
+          } else {
+            ("404 Not Found", Vec::new(), Vec::new())
+          }
+        };
+        write_http_response(&mut stream, status, &resp_headers, &resp_body).await;
+      });
+    }
+  });
+
+  let dir = TestProject::new("oci-login-logout-e2e");
+  let docker_cfg_dir = dir.join("docker-config");
+  std::fs::create_dir_all(&docker_cfg_dir).unwrap();
+  let config_path = docker_cfg_dir.join("config.json");
+  // Seed config.json with an unrelated top-level field and another registry auth to verify preservation.
+  std::fs::write(&config_path, r#"{"HttpHeaders":{"X-Custom":"keep-me"},"auths":{"other.registry.test":{"auth":"b3RoZXI6cGFzcw=="}}}"#).unwrap();
+
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let run_cli = |args: &[&str], stdin_data: Option<&str>, path_override: Option<&str>| {
+    let docker_cfg = docker_cfg_dir.clone();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let stdin_owned = stdin_data.map(str::to_owned);
+    let path_owned = path_override.map(str::to_owned);
+    async move {
+      let mut cmd = tokio::process::Command::new(bin);
+      cmd.args(&owned_args).env("DOCKER_CONFIG", &docker_cfg).stdout(Stdio::piped()).stderr(Stdio::piped());
+      if let Some(p) = path_owned {
+        cmd.env("PATH", p);
+      }
+      if stdin_owned.is_some() {
+        cmd.stdin(Stdio::piped());
+      } else {
+        cmd.stdin(Stdio::null());
+      }
+      let mut child = cmd.spawn().unwrap();
+      if let Some(input) = stdin_owned {
+        let mut s = child.stdin.take().unwrap();
+        s.write_all(input.as_bytes()).await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+      }
+      child.wait_with_output().await.unwrap()
+    }
+  };
+
+  // 1. Login with invalid credentials fails and does NOT modify config.json.
+  let bad_out = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http", "--json"], Some("wrong-password\n"), None).await;
+  assert!(!bad_out.status.success(), "login with wrong password must fail");
+  let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+  assert!(!bad_stderr.contains("wrong-password"), "secret must never be printed on error");
+  assert!(!load_docker_auth_map(Some(&config_path)).contains_key(&reg_host), "failed login must not persist credentials");
+
+  // 2. Login with valid credentials verifies /v2/, persists mode-0600 config.json preserving unknown fields, warns on stderr, and never prints secret.
+  let ok_out = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http", "--json"], Some("super-secret-pw\n"), None).await;
+  assert!(ok_out.status.success(), "valid login failed: {}", String::from_utf8_lossy(&ok_out.stderr));
+  let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+  let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
+  assert!(!ok_stdout.contains("super-secret-pw") && !ok_stderr.contains("super-secret-pw"), "password must never appear in stdout/stderr");
+  assert!(ok_stderr.contains("warning:"), "plaintext config storage must warn on stderr: {ok_stderr}");
+  let ok_json: serde_json::Value = serde_json::from_str(&ok_stdout).unwrap();
+  assert_eq!(ok_json["server"], reg_host);
+  assert_eq!(ok_json["username"], "alice");
+  assert_eq!(ok_json["storage"], "config");
+  let mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+  assert_eq!(mode, 0o600, "config.json must be written with mode 0600");
+  let cfg_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+  assert_eq!(cfg_json["HttpHeaders"]["X-Custom"], "keep-me", "unknown top-level JSON fields must be preserved");
+  assert!(cfg_json["auths"]["other.registry.test"]["auth"].is_string(), "unrelated auths entries must be preserved");
+
+  // 3. Push & pull without CLI credential flags authenticate using stored config.json auths.
+  let ref_v1 = format!("{reg_host}/org/plug:v1");
+  let push_out = run_cli(&["oci", "push", &ref_v1, &ps(&wasm_path), "--insecure-http", "--json"], None, None).await;
+  assert!(push_out.status.success(), "push using stored auths failed: {}", String::from_utf8_lossy(&push_out.stderr));
+  let pulled_path = dir.join("pulled-auths.wasm");
+  let pull_out = run_cli(&["oci", "pull", &ref_v1, "--out", &ps(&pulled_path), "--cache-dir", &ps(dir.join("cache-1")), "--insecure-http", "--allow-unsigned-wasm", "--json"], None, None).await;
+  assert!(pull_out.status.success(), "pull using stored auths failed: {}", String::from_utf8_lossy(&pull_out.stderr));
+
+  // 4. Logout removes host from auths while preserving unrelated JSON keys and other registries.
+  let logout_out = run_cli(&["oci", "logout", &reg_host, "--json"], None, None).await;
+  assert!(logout_out.status.success(), "logout failed: {}", String::from_utf8_lossy(&logout_out.stderr));
+  let logout_json: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&logout_out.stdout)).unwrap();
+  assert_eq!(logout_json["removed_from_config"], true);
+  let cfg_after_logout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+  assert_eq!(cfg_after_logout["HttpHeaders"]["X-Custom"], "keep-me");
+  assert!(cfg_after_logout["auths"][&reg_host].is_null());
+  assert!(cfg_after_logout["auths"]["other.registry.test"]["auth"].is_string());
+
+  // 5. Credential helper precedence (credHelpers > credsStore > auths) and store/get/erase protocol.
+  let helper_bin_dir = dir.join("helper-bin");
+  std::fs::create_dir_all(&helper_bin_dir).unwrap();
+  let helper_state_file = dir.join("helper-store.txt");
+  let helper_log_file = dir.join("helper-log.txt");
+
+  // `docker-credential-mockstore` (global credsStore) returns WRONG credentials so we prove `credHelpers` wins over `credsStore`.
+  let store_script = helper_bin_dir.join("docker-credential-mockstore");
+  std::fs::write(&store_script, "#!/bin/sh\necho '{\"Username\":\"wrong\",\"Secret\":\"wrong\"}'\n").unwrap();
+  std::fs::set_permissions(&store_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  // `docker-credential-mockhelper` (per-host credHelpers) implements real store/get/erase backed by `helper_state_file`.
+  let helper_script = helper_bin_dir.join("docker-credential-mockhelper");
+  let script_body = format!(
+    r#"#!/bin/sh
+set -eu
+ACTION="$1"
+STATE="{state}"
+LOG="{log}"
+echo "$ACTION" >> "$LOG"
+case "$ACTION" in
+  store)
+    cat > "$STATE"
+    ;;
+  get)
+    cat >/dev/null
+    if [ -f "$STATE" ]; then
+      cat "$STATE"
+    else
+      echo "credentials not found in native keychain" >&2
+      exit 1
+    fi
+    ;;
+  erase)
+    cat >/dev/null
+    rm -f "$STATE"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#,
+    state = helper_state_file.display(),
+    log = helper_log_file.display(),
+  );
+  std::fs::write(&helper_script, script_body).unwrap();
+  std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  // Configure credHelpers (for reg_host -> mockhelper), credsStore (mockstore), and a wrong plaintext auths entry.
+  let helper_cfg = serde_json::json!({
+    "HttpHeaders": { "X-Custom": "still-here" },
+    "credsStore": "mockstore",
+    "credHelpers": { &reg_host: "mockhelper" },
+    "auths": { &reg_host: { "auth": "d3Jvbmc6d3Jvbmc=" } }
+  });
+  std::fs::write(&config_path, serde_json::to_string_pretty(&helper_cfg).unwrap()).unwrap();
+  let custom_path = format!("{}:{}", helper_bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+  // Login stores via `mockhelper store` (no plaintext warning, no password written to config.json).
+  let h_login = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http", "--json"], Some("super-secret-pw\n"), Some(&custom_path)).await;
+  assert!(h_login.status.success(), "helper login failed: {}", String::from_utf8_lossy(&h_login.stderr));
+  let h_login_json: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&h_login.stdout)).unwrap();
+  assert_eq!(h_login_json["storage"], "helper");
+  assert_eq!(h_login_json["helper"], "mockhelper");
+  assert!(!String::from_utf8_lossy(&h_login.stderr).contains("unencrypted"), "helper login must not emit plaintext warning");
+  assert!(helper_state_file.is_file(), "mockhelper store must have persisted credentials");
+
+  // Pull without CLI flags uses `credHelpers` (`mockhelper get`) over `credsStore` (`mockstore`) and wrong `auths`.
+  let pulled_helper = dir.join("pulled-helper.wasm");
+  let h_pull =
+    run_cli(&["oci", "pull", &ref_v1, "--out", &ps(&pulled_helper), "--cache-dir", &ps(dir.join("cache-2")), "--insecure-http", "--allow-unsigned-wasm", "--json"], None, Some(&custom_path)).await;
+  assert!(h_pull.status.success(), "pull via credHelpers failed: {}", String::from_utf8_lossy(&h_pull.stderr));
+
+  // Logout invokes `mockhelper erase` AND cleans stale `auths` entry while preserving `HttpHeaders`.
+  let h_logout = run_cli(&["oci", "logout", &reg_host, "--json"], None, Some(&custom_path)).await;
+  assert!(h_logout.status.success(), "helper logout failed: {}", String::from_utf8_lossy(&h_logout.stderr));
+  let h_logout_json: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&h_logout.stdout)).unwrap();
+  assert_eq!(h_logout_json["helper"], "mockhelper");
+  assert_eq!(h_logout_json["removed_from_config"], true);
+  assert!(!helper_state_file.exists(), "mockhelper erase must have removed stored credentials");
+  let log_contents = std::fs::read_to_string(&helper_log_file).unwrap();
+  assert!(log_contents.contains("store") && log_contents.contains("get") && log_contents.contains("erase"), "expected store/get/erase in helper log: {log_contents}");
+  let cfg_after_h_logout: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+  assert_eq!(cfg_after_h_logout["HttpHeaders"]["X-Custom"], "still-here");
+  assert!(cfg_after_h_logout["auths"][&reg_host].is_null());
+
+  // 6. Malicious helper name containing `..` / `/` is rejected before spawn.
+  let evil_cfg = serde_json::json!({ "credHelpers": { &reg_host: "../evil" } });
+  std::fs::write(&config_path, serde_json::to_string_pretty(&evil_cfg).unwrap()).unwrap();
+  let evil_out = run_cli(&["oci", "logout", &reg_host], None, Some(&custom_path)).await;
+  assert!(!evil_out.status.success(), "malicious helper name must be rejected");
+  assert!(String::from_utf8_lossy(&evil_out.stderr).contains("invalid Docker credential helper name"));
+
+  srv_handle.abort();
 }

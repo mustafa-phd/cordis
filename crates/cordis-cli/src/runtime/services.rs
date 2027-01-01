@@ -356,7 +356,7 @@ struct SqlPredicate {
 
 #[derive(Clone)]
 enum SqlStagedOp {
-  CreateTable { table: String, columns: Vec<String> },
+  CreateTable { table: String, columns: Vec<String>, if_not_exists: bool },
   Insert { table: String, columns: Option<Vec<String>>, values: SqlRow },
   Delete { table: String, predicates: Vec<SqlPredicate> },
 }
@@ -715,11 +715,20 @@ impl InMemorySqlBackend {
     Ok(predicates)
   }
   fn parse_table_and_where(rest: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<(String, Vec<SqlPredicate>), cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::SqlError;
     let (table_part, where_part) = match Self::find_keyword_ascii(rest, "WHERE") {
       Some(idx) => (&rest[..idx], Some(rest[idx + 5..].trim())),
       None => (rest, None),
     };
-    let table = Self::strip_ident(table_part.split_whitespace().next().unwrap_or(""));
+    let mut tokens = table_part.split_whitespace();
+    let raw_table = tokens.next().unwrap_or("");
+    if let Some(extra) = tokens.next() {
+      return Err(SqlError::InvalidQuery(format!("unsupported trailing clause `{extra}` after table name")));
+    }
+    let table = Self::strip_ident(raw_table);
+    if table.is_empty() {
+      return Err(SqlError::InvalidQuery("SQL query requires a table name".into()));
+    }
     let predicates = match where_part {
       Some(clause) => Self::parse_where_clause(clause, params)?,
       None => Vec::new(),
@@ -839,7 +848,14 @@ impl InMemorySqlBackend {
   fn apply_op(table: &mut SqlTable, op: &SqlStagedOp) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
     use cordis_package_wasm::{SqlError, SqlExecuteResult, SqlValue};
     match op {
-      SqlStagedOp::CreateTable { columns, .. } => {
+      SqlStagedOp::CreateTable { table: table_name, columns, if_not_exists } => {
+        let already_exists = !table.columns.is_empty() || !table.rows.is_empty();
+        if already_exists {
+          if *if_not_exists {
+            return Ok(SqlExecuteResult::default());
+          }
+          return Err(SqlError::InvalidQuery(format!("table `{table_name}` already exists")));
+        }
         if !columns.is_empty() {
           table.set_columns(columns.clone());
         }
@@ -931,12 +947,18 @@ impl InMemorySqlBackend {
     let upper = trimmed.to_ascii_uppercase();
     if upper.starts_with("CREATE TABLE ") {
       let mut rest = trimmed["CREATE TABLE ".len()..].trim();
-      if rest.len() >= 14 && rest[..14].eq_ignore_ascii_case("IF NOT EXISTS ") {
+      let if_not_exists = if rest.len() >= 14 && rest[..14].eq_ignore_ascii_case("IF NOT EXISTS ") {
         rest = rest[14..].trim();
-      }
+        true
+      } else {
+        false
+      };
       let table = Self::strip_ident(rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or(""));
+      if table.is_empty() {
+        return Err(SqlError::InvalidQuery("CREATE TABLE requires a table name".into()));
+      }
       let columns = Self::parse_create_table_columns(rest);
-      return Ok(SqlStagedOp::CreateTable { table, columns });
+      return Ok(SqlStagedOp::CreateTable { table, columns, if_not_exists });
     }
     if upper.starts_with("INSERT INTO ") {
       let rest = trimmed["INSERT INTO ".len()..].trim();

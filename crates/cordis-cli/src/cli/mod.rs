@@ -416,6 +416,8 @@ const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI 
 const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
 const OCI_PULL_O: &[OptSpec] =
   &[OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H];
+const OCI_LOGIN_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, JS, H];
+const OCI_LOGOUT_O: &[OptSpec] = &[JS, H];
 const OCI_O: &[OptSpec] = &[
   OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE,
   PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H,
@@ -438,6 +440,8 @@ pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSp
     ("manifest", "inspect" | "validate") => Some(MANIFEST_READ_O),
     ("oci", "push") => Some(OCI_PUSH_O),
     ("oci", "pull") => Some(OCI_PULL_O),
+    ("oci", "login") => Some(OCI_LOGIN_O),
+    ("oci", "logout") => Some(OCI_LOGOUT_O),
     _ => None,
   }
 }
@@ -507,7 +511,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),
   cmd("schema", &[], &[], "cordis schema [options]", "Export config JSON Schema", SCHEMA_O),
   cmd("manifest", &[], &["compile", "inspect", "validate"], "cordis manifest <compile|inspect|validate> <path>", "Manage manifests", &[OUT, JS, H]),
-  cmd("oci", &[], &["push", "pull"], "cordis oci <push|pull> <ref> [path] [options]", "Push or pull signed WASM plugins via OCI v1.1 registries", OCI_O),
+  cmd("oci", &[], &["push", "pull", "login", "logout"], "cordis oci <push|pull|login|logout> [args] [options]", "Authenticate with and push/pull signed WASM plugins via OCI v1.1 registries", OCI_O),
   cmd("completions", &["completion"], &["bash", "zsh", "fish", "powershell"], "cordis completions <shell>", "Generate shell completions", &[H]),
 ];
 pub fn is_valid_external_subcommand_name(name: &str) -> bool {

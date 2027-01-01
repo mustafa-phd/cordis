@@ -3461,3 +3461,42 @@ async fn include_partial_commit_rollback_restores_base_second_overlay_and_syncs_
   assert!(inc_rb.effective_tree().iter().all(|d| d.spec_id() != Some("p2")));
   inc_rb.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn include_failed_reload_preserves_base_overlay_state_and_digests() {
+  let base_v1 = "- id: keep\n  name: item\n  config:\n    val: v1\n- id: drop-me\n  name: item\n";
+  let overlay_v1 = "- id: keep\n  name: item\n  config:\n    extra: from-overlay-v1\n";
+  let bad_base = "- id: keep\n  name: item\n- id: broken\n  name: missing-component\n";
+  let bad_overlay = "- id: keep\n  name: item\n  config:\n    extra: polluted-overlay\n";
+
+  let ws = TestProject::new("include-failed-reload-state").with_config(base_v1);
+  ws.write_file("cordis.local.yml", overlay_v1);
+  let comps = ComponentMap::new();
+  comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
+  let (ctx, (fs, _m)) = (Context::new(), ws.local_fs());
+  let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+
+  // Write invalid config + overlay and trigger reload; reconciliation must fail without committing new base/overlay state or digests.
+  ws.write_file("cordis.yml", bad_base);
+  ws.write_file("cordis.local.yml", bad_overlay);
+  let err = inc.refresh().await.expect_err("reload with missing component must fail");
+  assert!(err.to_string().contains("missing-component"), "unexpected error: {err}");
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep", "drop-me"]);
+
+  // While bad files remain on disk, a programmatic edit must detect Conflict because base_digest still reflects base_v1.
+  let conflict_err = inc.remove("drop-me").await.expect_err("programmatic edit while unapplied bad file is on disk must detect Conflict");
+  assert!(matches!(conflict_err, IncludeError::Conflict(_)), "expected Conflict, got {conflict_err:?}");
+
+  // Restoring the last valid files on disk lets subsequent programmatic edits commit cleanly against the preserved base_items and overlay_layers.
+  ws.write_file("cordis.yml", base_v1);
+  ws.write_file("cordis.local.yml", overlay_v1);
+  inc.remove("drop-me").await.expect("programmatic edit must succeed against last valid config after failed reload");
+  assert_eq!(inc.effective_tree().iter().filter_map(ConfigValue::spec_id).collect::<Vec<_>>(), vec!["keep"]);
+  let persisted_base = std::fs::read_to_string(ws.join("cordis.yml")).unwrap();
+  assert!(persisted_base.contains("keep") && !persisted_base.contains("missing-component") && !persisted_base.contains("drop-me"), "unexpected persisted base: {persisted_base}");
+  let persisted_overlay = std::fs::read_to_string(ws.join("cordis.local.yml")).unwrap();
+  assert!(persisted_overlay.contains("from-overlay-v1") && !persisted_overlay.contains("polluted-overlay"), "unexpected persisted overlay: {persisted_overlay}");
+  inc.dispose().await.unwrap();
+}

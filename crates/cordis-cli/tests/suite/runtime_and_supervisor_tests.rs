@@ -2415,12 +2415,11 @@ async fn in_memory_sql_backend_error_safety_atomic_commit_and_insert_parsing() {
   assert!(err_del.to_string().contains("nonexistent"), "expected unknown column error: {err_del}");
   assert_eq!(sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap().rows.len(), 2, "failed DELETE must leave live table rows intact");
 
-  // 4. Atomic commit: if a second staged op fails at commit time (e.g. concurrent DROP TABLE), first op must NOT partially apply.
-  sql_store.execute(&conn, "CREATE TABLE other (k INTEGER)", &[]).await.unwrap();
+  // 4. Atomic commit: if a second staged op fails at commit time (e.g. concurrent CREATE TABLE with incompatible schema), first op must NOT partially apply.
   let tx = sql_store.begin(&conn).await.unwrap();
   sql_store.tx_execute(&tx, "INSERT INTO items (id, title) VALUES (99, 'atomic-test')", &[]).await.unwrap();
   sql_store.tx_execute(&tx, "INSERT INTO other (k) VALUES (1)", &[]).await.unwrap();
-  // Change `other`'s schema outside the transaction so the second staged op fails during commit.
+  // Create `other` with an incompatible schema outside the transaction so the second staged op fails during commit.
   sql_store.execute(&conn, "CREATE TABLE other (different_col INTEGER)", &[]).await.unwrap();
   let commit_err = sql_store.commit(&tx).await.unwrap_err();
   assert!(commit_err.to_string().contains("unknown column `k`"), "expected unknown column error on commit: {commit_err}");
