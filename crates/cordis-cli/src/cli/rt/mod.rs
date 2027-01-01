@@ -144,6 +144,13 @@ pub struct RunWasmOptions {
   pub require_provenance: bool,
   pub provenance_builders: Vec<String>,
   pub provenance_build_types: Vec<String>,
+  pub listen: Option<String>,
+  pub host: Option<String>,
+  pub port: Option<u16>,
+  pub variables: Vec<(String, String)>,
+  pub kv_store: Option<String>,
+  pub blob_store: Option<String>,
+  pub allow_loopback_http: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevOptions {
@@ -649,8 +656,10 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     })),
     "run" => {
       if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
-        const RUN_WASM_ALLOWED: &[&str] =
-          &["wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type", "help"];
+        const RUN_WASM_ALLOWED: &[&str] = &[
+          "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type", "listen",
+          "host", "port", "variable", "kv-store", "blob-store", "allow-loopback-http", "help",
+        ];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
           if (seen & (1u64 << oi)) != 0 && !RUN_WASM_ALLOWED.contains(&opt.long) {
@@ -677,6 +686,32 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
         let mut provenance_build_types = base.provenance_build_types;
         push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
+        let listen = match p.opt("listen") {
+          Some(raw) => {
+            let _ = parse_listen_addr(c, raw)?;
+            Some(raw.trim().to_owned())
+          }
+          None => None,
+        };
+        let host = if p.fl("host") {
+          Some(match p.opt("host") {
+            Some(raw) => {
+              let trimmed = raw.trim();
+              ensure(!trimmed.is_empty(), || syn(c, "`--host` cannot be empty"))?;
+              trimmed.to_owned()
+            }
+            None => "0.0.0.0".to_owned(),
+          })
+        } else {
+          None
+        };
+        let port = p.opt("port").map(|raw| raw.trim().parse::<u16>().map_err(|_| syn(c, format!("invalid `--port` `{raw}`: expected 0..=65535")))).transpose()?;
+        let mut variables = base.variables;
+        parse_variable_specs(c, p.vals_iter("variable"), &mut variables)?;
+        let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(c, msg))).transpose();
+        let kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(base.kv_store);
+        let blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(base.blob_store);
+        let allow_loopback_http = base.allow_loopback_http || p.fl("allow-loopback-http");
         return Ok(CliAction::RunWasm(RunWasmOptions {
           wasm_path,
           guest_args: p.guest_args,
@@ -690,6 +725,13 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           require_provenance,
           provenance_builders,
           provenance_build_types,
+          listen,
+          host,
+          port,
+          variables,
+          kv_store,
+          blob_store,
+          allow_loopback_http,
         }));
       }
       ensure(p.vals_iter("env").next().is_none(), || syn(c, "option `--env` is only supported when running a standalone `.wasm` component"))?;
@@ -1008,6 +1050,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         })
         .transpose()?;
       let (username, password_stdin, ca_cert, insecure_http, json) = (p.sopt("username"), p.fl("password-stdin"), p.sopt("ca-cert"), p.fl("insecure-http"), p.fl("json"));
+      ensure(!(password_stdin && token_env.is_some()), || syn(c, "cannot use `--password-stdin` and `--token-env` together"))?;
+      ensure(!password_stdin || username.as_deref().is_some_and(|u| !u.trim().is_empty()), || syn(c, "`--password-stdin` requires a non-empty `--username <user>`"))?;
       Ok(CliAction::Oci(match sub.as_str() {
         "push" => {
           let wasm_path = p.req(c, 2, "missing required <wasm_path>")?;
@@ -1065,6 +1109,8 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 }
 
 mod helpers;
-use helpers::{apply_worker, format_invalid_choice, parse_for_spec, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals};
+use helpers::{
+  apply_worker, format_invalid_choice, parse_for_spec, parse_listen_addr, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals,
+};
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_wasi_guest_path, validate_wasi_dir_paths};

@@ -36,29 +36,35 @@ fn resolve_worker_wasm_capabilities_with_signed(
   signed_keys: &HashSet<String>,
 ) -> Result<cordis_package_wasm::WasmCapabilityCeilingPolicy, String> {
   let cli_inject: Vec<String> = wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+  let cli_inject_caps = (!cli_inject.is_empty()).then(|| cordis_package_wasm::WasmCapabilitySet::deny_all().with_allowed_inject(cli_inject));
   let env_allow: HashSet<&str> = env_allow_list.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
   let verified_keys: HashSet<&str> = verified_sidecars.iter().flat_map(|(dk, sc)| [Some(sc.name.trim()), dk.as_deref().map(str::trim)]).flatten().filter(|k| !k.is_empty()).collect();
-  let mut per_plugin: HashMap<String, [HashSet<String>; 9]> = HashMap::new();
-  let mut merge_for_key = |k: &str, m: &WasmPluginManifest, add_cli: bool| {
-    let false = k.is_empty() else { return };
-    let acc = per_plugin.entry(k.to_owned()).or_default();
-    acc
-      .iter_mut()
-      .zip([
-        &m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_blob_containers, &m.allowed_variables, &m.allowed_provides,
-        &m.allowed_messaging_topics,
-      ])
-      .for_each(|(d, s)| d.extend(s.iter().cloned()));
-    (add_cli && m.signature.is_none() && !signed_keys.contains(k)).then(|| acc[0].extend(cli_inject.iter().cloned()));
+  let mut per_plugin: HashMap<String, cordis_package_wasm::WasmCapabilitySet> = HashMap::new();
+  let mut merge_for_key = |k: &str, m: &WasmPluginManifest, add_cli: bool| -> Result<(), String> {
+    let false = k.is_empty() else { return Ok(()) };
+    let mut filtered = m.clone();
+    filtered.allowed_env.retain(|e| env_allow.contains(e.as_str()));
+    let mut caps = cordis_package_wasm::WasmCapabilitySet::from_manifest(&filtered).map_err(|e| e.to_string())?;
+    if add_cli
+      && m.signature.is_none()
+      && !signed_keys.contains(k)
+      && let Some(ref cli_caps) = cli_inject_caps
+    {
+      caps = caps.merge(cli_caps);
+    }
+    per_plugin.entry(k.to_owned()).and_modify(|existing| *existing = existing.merge(&caps)).or_insert(caps);
+    Ok(())
   };
-  _ = walk_wasm_decls(effective_tree, |decl, _| -> Result<(), ()> {
+  walk_wasm_decls(effective_tree, |decl, _| -> Result<(), String> {
     let stem = is_wasm_path(decl_name(decl)).then(|| wasm_stem(decl_name(decl))).flatten();
     if let Ok(m) = parse_decl_wasm_manifest(decl)
       && !verified_keys.contains(m.name.trim())
     {
       let key = m.name.trim();
-      merge_for_key(key, &m, true);
-      stem.filter(|&s| s != key && !verified_keys.contains(s)).into_iter().for_each(|s| merge_for_key(s, &m, true));
+      merge_for_key(key, &m, true)?;
+      if let Some(s) = stem.filter(|&s| s != key && !verified_keys.contains(s)) {
+        merge_for_key(s, &m, true)?;
+      }
     }
     if let Some(spec_id) = decl.spec_id().map(str::trim).filter(|s| !s.is_empty())
       && let Some(m) = wasm_manifests.get(spec_id)
@@ -66,36 +72,27 @@ fn resolve_worker_wasm_capabilities_with_signed(
       && !verified_keys.contains(spec_id)
       && let Some(s) = stem.filter(|&s| !verified_keys.contains(s))
     {
-      merge_for_key(s, m, true);
+      merge_for_key(s, m, true)?;
     }
     Ok(())
-  });
-  wasm_manifests.iter().for_each(|(ik, m)| {
+  })?;
+  for (ik, m) in wasm_manifests {
     let (mn, ik) = (m.name.trim(), ik.trim());
-    (!verified_keys.contains(mn) && !verified_keys.contains(ik)).then(|| _ = (merge_for_key(mn, m, true), (ik != mn).then(|| merge_for_key(ik, m, true))));
-  });
-  verified_sidecars.iter().for_each(|(dk, sc)| {
+    if !verified_keys.contains(mn) && !verified_keys.contains(ik) {
+      merge_for_key(mn, m, true)?;
+      if ik != mn {
+        merge_for_key(ik, m, true)?;
+      }
+    }
+  }
+  for (dk, sc) in verified_sidecars {
     let sn = sc.name.trim();
-    _ = (merge_for_key(sn, sc, false), dk.as_deref().map(str::trim).filter(|k| !k.is_empty() && *k != sn).into_iter().for_each(|dk| merge_for_key(dk, sc, false)));
-  });
-  let ceilings = per_plugin
-    .into_iter()
-    .map(|(plugin, [inject, events, hosts, mut env, kv, blobs, vars, provides, messaging_topics])| {
-      env.retain(|k| env_allow.contains(k.as_str()));
-      let caps = cordis_package_wasm::WasmCapabilitySet::deny_all()
-        .with_allowed_inject(inject)
-        .with_allowed_events(events)
-        .with_allowed_env(env)
-        .with_allowed_kv_stores(kv)
-        .with_allowed_blob_containers(blobs)
-        .with_allowed_variables(vars)
-        .with_allowed_provides(provides);
-      let caps = if hosts.is_empty() { caps } else { caps.with_allowed_outbound_hosts(hosts).map_err(|e| e.to_string())? };
-      let caps = if messaging_topics.is_empty() { caps } else { caps.with_allowed_messaging_topics(messaging_topics).map_err(|e| e.to_string())? };
-      Ok((plugin, caps))
-    })
-    .collect::<Result<HashMap<_, _>, String>>()?;
-  Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(ceilings))
+    merge_for_key(sn, sc, false)?;
+    if let Some(dk) = dk.as_deref().map(str::trim).filter(|k| !k.is_empty() && *k != sn) {
+      merge_for_key(dk, sc, false)?;
+    }
+  }
+  Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(per_plugin))
 }
 #[cfg(feature = "hmr")]
 pub(crate) fn resolve_wasm_manifest_from_preread(

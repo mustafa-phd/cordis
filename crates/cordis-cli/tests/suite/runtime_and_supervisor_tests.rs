@@ -1432,6 +1432,42 @@ fn resolve_worker_wasm_capabilities_registers_signed_sidecar_under_both_decl_key
     assert!(caps.allowed_events().contains("safe:event") && !caps.allowed_inject().contains("cli-injected-svc"));
   }
 }
+#[test]
+fn sql_capability_schema_inline_and_signed_sidecar_ceiling() {
+  use cordis_cli::{builtin_config_schema, decl_wasm_manifest_schema};
+
+  // 1. Both root config schema and declarative WASM manifest schema export `allowed_sql_databases`.
+  let (root_schema, _, _) = builtin_config_schema(None).unwrap();
+  let root_json = serde_json::to_string(&root_schema).unwrap();
+  assert!(root_json.contains("allowed_sql_databases"), "root schema missing allowed_sql_databases");
+  let decl_json = serde_json::to_string(&decl_wasm_manifest_schema()).unwrap();
+  assert!(decl_json.contains("allowed_sql_databases"), "decl_wasm_manifest_schema missing allowed_sql_databases");
+
+  // 2. Inline `allowed_sql_databases` and camelCase `allowedSqlDatabases` resolve into capability ceilings.
+  let decls_doc = cordis_cli::parse_yaml("- id: sql-snake\n  name: ./a.wasm\n  allowed_sql_databases: [analytics, main]\n- id: sql-camel\n  name: ./b.wasm\n  allowedSqlDatabases: [billing]\n");
+  let inline_policy = resolve_worker_wasm_capabilities(&[], &[], decls_doc.value.as_array().unwrap(), &HashMap::new(), &[]).unwrap();
+  let inline_ceilings = inline_policy.per_plugin_ceilings().unwrap();
+  assert!(inline_ceilings.get("sql-snake").unwrap().allowed_sql_databases().contains("analytics"));
+  assert!(inline_ceilings.get("sql-snake").unwrap().allowed_sql_databases().contains("main"));
+  assert!(inline_ceilings.get("sql-camel").unwrap().allowed_sql_databases().contains("billing"));
+
+  // 3. Signed sidecar `allowed_sql_databases` propagates into capability ceilings under both decl key and sidecar name.
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut sidecar = WasmPluginManifest::new("signed-sql-plugin");
+  sidecar.allowed_sql_databases.insert("primary_db".into());
+  sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), b"\0asm\x01\0\0\0", Some(sidecar.name.clone()), Some(&sidecar)).unwrap());
+  let signed_policy = resolve_worker_wasm_capabilities(&[], &[], &[], &HashMap::new(), &[(Some("sql-alias".into()), sidecar.clone())]).unwrap();
+  let signed_ceilings = signed_policy.per_plugin_ceilings().unwrap();
+  for key in ["sql-alias", "signed-sql-plugin"] {
+    assert!(signed_ceilings.get(key).unwrap().allowed_sql_databases().contains("primary_db"), "missing SQL ceiling for {key}");
+  }
+
+  // 4. Inline `allowed_sql_databases` cannot escalate beyond a signed sidecar's ceiling.
+  let tamper_doc = cordis_cli::parse_yaml("- id: sql-alias\n  name: ./signed.wasm\n  allowed_sql_databases: [evil_db]\n");
+  let tamper_policy = resolve_worker_wasm_capabilities(&[], &[], tamper_doc.value.as_array().unwrap(), &HashMap::new(), &[(Some("sql-alias".into()), sidecar)]).unwrap();
+  let tamper_caps = tamper_policy.per_plugin_ceilings().unwrap().get("sql-alias").unwrap();
+  assert!(tamper_caps.allowed_sql_databases().contains("primary_db") && !tamper_caps.allowed_sql_databases().contains("evil_db"), "inline allowed_sql_databases must not escalate signed sidecar");
+}
 #[cfg(all(unix, feature = "builder"))]
 #[tokio::test]
 async fn run_command_bounded_kills_hung_child_on_timeout_and_caps_output() {

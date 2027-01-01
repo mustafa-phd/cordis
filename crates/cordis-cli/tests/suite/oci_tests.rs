@@ -15,6 +15,7 @@ struct MockRegistryState {
   uploads: FxHashMap<String, Vec<u8>>,
   manifests: FxHashMap<String, Vec<u8>>,
   blob_gets: usize,
+  token_hits: usize,
   redirect_blob_to: Option<String>,
   next_upload_id: usize,
 }
@@ -58,7 +59,8 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String
 }
 
 async fn write_http_response(stream: &mut tokio::net::TcpStream, status: &str, headers: &[(&str, String)], body: &[u8]) {
-  let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+  let has_cl = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+  let mut resp = if has_cl { format!("HTTP/1.1 {status}\r\nConnection: close\r\n") } else { format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len()) };
   for (k, v) in headers {
     resp.push_str(&format!("{k}: {v}\r\n"));
   }
@@ -83,6 +85,7 @@ async fn spawn_mock_oci_registry(state: Arc<Mutex<MockRegistryState>>) -> (Strin
         let Some((method, target, headers, body)) = read_http_request(&mut stream).await else { return };
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         if path == "/token" {
+          st.lock().unwrap().token_hits += 1;
           let tok = br#"{"token":"mock-bearer-tok"}"#;
           write_http_response(&mut stream, "200 OK", &[("Content-Type", "application/json".into())], tok).await;
           return;
@@ -340,5 +343,368 @@ async fn oci_push_and_pull_with_sidecars_cache_trust_and_cross_origin_redirect()
   assert!(!observed.is_empty() && observed.iter().all(Option::is_none), "cross-origin redirect must strip Authorization header: {observed:?}");
 
   cdn_handle.abort();
+  reg_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_oci_sha256_and_transfer() {
+  use std::time::Instant;
+  let data_64m = vec![0x5au8; 64 * 1024 * 1024];
+  let mut sha_times = Vec::with_capacity(5);
+  let mut last_hash = [0u8; 32];
+  for _ in 0..5 {
+    let t0 = Instant::now();
+    last_hash = cordis_cli::sha256_bytes(&data_64m);
+    sha_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+  }
+  sha_times.sort_by(f64::total_cmp);
+  eprintln!("BENCH sha256_64mib: min={:.2}ms median={:.2}ms ({:.1} MiB/s) digest={:02x?}", sha_times[0], sha_times[2], 64.0 / (sha_times[2] / 1000.0), &last_hash[..4]);
+
+  let dir = TestProject::new("oci-bench");
+  let mut wasm_payload = VALID_COMPONENT_WASM_A.to_vec();
+  wasm_payload.resize(4 * 1024 * 1024, 0u8);
+  let wasm_path = dir.write_file("plug.wasm", &wasm_payload);
+  dir.write_file("plug.wasm.sig", vec![0x11u8; 64 * 1024]);
+  dir.write_file("plug.wasm.postcard", vec![0x22u8; 64 * 1024]);
+  dir.write_file("plug.wasm.intoto.json", vec![0x33u8; 64 * 1024]);
+
+  let mut push_times = Vec::with_capacity(5);
+  let mut pull_cold_times = Vec::with_capacity(5);
+  let mut pull_warm_times = Vec::with_capacity(5);
+  for i in 0..5 {
+    let state = Arc::new(Mutex::new(MockRegistryState::default()));
+    let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+    let reference = format!("{reg_host}/org/plug:v{i}");
+    let t0 = Instant::now();
+    run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+    push_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+    let cache_dir = dir.join(format!("cache-{i}"));
+    let out_cold = dir.join(format!("cold-{i}/plug.wasm"));
+    let t1 = Instant::now();
+    run_oci_pull(&OciPullOptions { reference: reference.clone(), out_path: Some(ps(&out_cold)), cache_dir: Some(ps(&cache_dir)), insecure_http: true, ..Default::default() }).await.unwrap();
+    pull_cold_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+    let out_warm = dir.join(format!("warm-{i}/plug.wasm"));
+    let t2 = Instant::now();
+    run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&out_warm)), cache_dir: Some(ps(&cache_dir)), insecure_http: true, ..Default::default() }).await.unwrap();
+    pull_warm_times.push(t2.elapsed().as_secs_f64() * 1000.0);
+    reg_handle.abort();
+  }
+  push_times.sort_by(f64::total_cmp);
+  pull_cold_times.sort_by(f64::total_cmp);
+  pull_warm_times.sort_by(f64::total_cmp);
+  eprintln!("BENCH oci_push_4layers: min={:.2}ms median={:.2}ms", push_times[0], push_times[2]);
+  eprintln!("BENCH oci_pull_cold_4layers: min={:.2}ms median={:.2}ms", pull_cold_times[0], pull_cold_times[2]);
+  eprintln!("BENCH oci_pull_warm_4layers: min={:.2}ms median={:.2}ms", pull_warm_times[0], pull_warm_times[2]);
+}
+
+#[tokio::test]
+async fn oci_security_ssrf_cross_origin_auth_and_deferred_basic() {
+  let dir = TestProject::new("oci-security");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+
+  // 1. Cross-origin WWW-Authenticate Bearer realm must NOT receive Basic credentials.
+  let realm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let realm_port = realm_listener.local_addr().unwrap().port();
+  let realm_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+  let realm_auth_c = Arc::clone(&realm_auth_seen);
+  let realm_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = realm_listener.accept().await else { break };
+      let seen = Arc::clone(&realm_auth_c);
+      tokio::spawn(async move {
+        let Some((_m, _t, hdrs, _b)) = read_http_request(&mut s).await else { return };
+        seen.lock().unwrap().push(hdrs.get("authorization").cloned());
+        write_http_response(&mut s, "200 OK", &[("Content-Type", "application/json".into())], br#"{"token":"cross-tok"}"#).await;
+      });
+    }
+  });
+
+  // 2. Cross-origin upload Location (both monolithic PUT and chunked PATCH + relative Location + PUT) must strip Authorization.
+  let upload_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let upload_port = upload_listener.local_addr().unwrap().port();
+  let upload_auth_seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+  let upload_auth_c = Arc::clone(&upload_auth_seen);
+  let upload_chunked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let upload_chunked_c = Arc::clone(&upload_chunked);
+  let upload_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = upload_listener.accept().await else { break };
+      let seen = Arc::clone(&upload_auth_c);
+      let chunked = Arc::clone(&upload_chunked_c);
+      tokio::spawn(async move {
+        let Some((method, target, hdrs, _b)) = read_http_request(&mut s).await else { return };
+        seen.lock().unwrap().push((method.clone(), hdrs.get("authorization").cloned()));
+        if chunked.load(std::sync::atomic::Ordering::Relaxed) && method == "PUT" && target.starts_with("/upload/u1?") {
+          write_http_response(&mut s, "405 Method Not Allowed", &[], b"").await;
+        } else if method == "PATCH" {
+          write_http_response(&mut s, "202 Accepted", &[("Location", "/upload/u1-final".into())], b"").await;
+        } else {
+          write_http_response(&mut s, "201 Created", &[], b"").await;
+        }
+      });
+    }
+  });
+
+  // Main registry delegating Bearer realm to realm_port and blob upload Location to upload_port.
+  let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let reg_port = reg_listener.local_addr().unwrap().port();
+  let reg_host = format!("127.0.0.1:{reg_port}");
+  let reg_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = reg_listener.accept().await else { break };
+      tokio::spawn(async move {
+        let Some((method, target, hdrs, body)) = read_http_request(&mut s).await else { return };
+        let path = target.split('?').next().unwrap_or(&target);
+        if hdrs.get("authorization").map(String::as_str) != Some("Bearer cross-tok") {
+          let chal = format!("Bearer realm=\"http://127.0.0.1:{realm_port}/token\",service=\"test\"");
+          write_http_response(&mut s, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
+          return;
+        }
+        if method == "HEAD" && path.starts_with("/v2/org/plug/blobs/") {
+          write_http_response(&mut s, "404 Not Found", &[], b"").await;
+        } else if method == "POST" && path == "/v2/org/plug/blobs/uploads/" {
+          write_http_response(&mut s, "202 Accepted", &[("Location", format!("http://127.0.0.1:{upload_port}/upload/u1"))], b"").await;
+        } else if method == "PUT" && path.starts_with("/v2/org/plug/manifests/") {
+          let dig = sha256_digest(&body);
+          write_http_response(&mut s, "201 Created", &[("Docker-Content-Digest", dig)], b"").await;
+        } else {
+          write_http_response(&mut s, "404 Not Found", &[], b"").await;
+        }
+      });
+    }
+  });
+
+  // Push once (monolithic PUT to cross-origin upload server) and once with chunked PATCH+PUT fallback.
+  let reference = format!("{reg_host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+  upload_chunked.store(true, std::sync::atomic::Ordering::Relaxed);
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:v2"), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  {
+    let seen_realm = realm_auth_seen.lock().unwrap();
+    assert!(!seen_realm.is_empty() && seen_realm.iter().all(Option::is_none), "cross-origin Bearer realm must not receive Authorization: {seen_realm:?}");
+    let seen_upload = upload_auth_seen.lock().unwrap();
+    assert!(seen_upload.iter().any(|(m, _)| m == "PATCH"), "expected chunked PATCH upload: {seen_upload:?}");
+    assert!(seen_upload.iter().all(|(_, a)| a.is_none()), "cross-origin upload Location must strip Authorization: {seen_upload:?}");
+  }
+
+  realm_handle.abort();
+  upload_handle.abort();
+  reg_handle.abort();
+
+  // 3. Deferred Basic auth: first request omits Authorization; 401 Basic triggers Basic on retry and subsequent requests.
+  #[cfg(feature = "builder")]
+  {
+    let basic_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let basic_host = format!("127.0.0.1:{}", basic_listener.local_addr().unwrap().port());
+    let basic_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let basic_seen_c = Arc::clone(&basic_seen);
+    let basic_handle = tokio::spawn(async move {
+      loop {
+        let Ok((mut s, _)) = basic_listener.accept().await else { break };
+        let seen = Arc::clone(&basic_seen_c);
+        tokio::spawn(async move {
+          let Some((method, target, hdrs, body)) = read_http_request(&mut s).await else { return };
+          let auth = hdrs.get("authorization").cloned();
+          seen.lock().unwrap().push(auth.clone());
+          let expected = format!("Basic {}", base64_encode_basic("alice", "s3cr3t"));
+          if auth.as_deref() != Some(expected.as_str()) {
+            write_http_response(&mut s, "401 Unauthorized", &[("WWW-Authenticate", "Basic realm=\"cordis-test\"".into())], b"").await;
+            return;
+          }
+          let path = target.split('?').next().unwrap_or(&target);
+          if method == "HEAD" && path.starts_with("/v2/org/plug/blobs/") {
+            write_http_response(&mut s, "200 OK", &[], b"").await;
+          } else if method == "PUT" && path.starts_with("/v2/org/plug/manifests/") {
+            write_http_response(&mut s, "201 Created", &[("Docker-Content-Digest", sha256_digest(&body))], b"").await;
+          } else {
+            write_http_response(&mut s, "404 Not Found", &[], b"").await;
+          }
+        });
+      }
+    });
+    let wasm_str = ps(&wasm_path);
+    let ref_str = format!("{basic_host}/org/plug:v1");
+    let output = tokio::task::spawn_blocking(move || {
+      use std::io::Write;
+      use std::process::{Command, Stdio};
+      let mut child = Command::new(env!("CARGO_BIN_EXE_cordis"))
+        .args(["oci", "push", "--insecure-http", "--username", "alice", "--password-stdin", &ref_str, &wasm_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+      child.stdin.take().unwrap().write_all(b"s3cr3t\n").unwrap();
+      child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "basic push failed: {}", String::from_utf8_lossy(&output.stderr));
+    let seen = basic_seen.lock().unwrap();
+    assert!(seen.len() >= 3, "expected initial unauthenticated request + Basic retry + manifest PUT: {seen:?}");
+    assert!(seen[0].is_none(), "first request must NOT send Basic credentials before 401 Basic challenge: {seen:?}");
+    assert!(seen.last().unwrap().as_deref().is_some_and(|a| a.starts_with("Basic ")), "subsequent requests must send Basic auth: {seen:?}");
+    basic_handle.abort();
+  }
+
+  // 4. SSRF protection: private / link-local IP targets in 307 redirect, Bearer realm, and upload Location are blocked.
+  let ssrf_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+  let ssrf_mode_c = Arc::clone(&ssrf_mode);
+  let ssrf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let ssrf_host = format!("127.0.0.1:{}", ssrf_listener.local_addr().unwrap().port());
+  let ssrf_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut s, _)) = ssrf_listener.accept().await else { break };
+      let mode = ssrf_mode_c.load(std::sync::atomic::Ordering::Relaxed);
+      tokio::spawn(async move {
+        let Some((method, target, _hdrs, _body)) = read_http_request(&mut s).await else { return };
+        match mode {
+          0 => {
+            let chal = "Bearer realm=\"http://169.254.169.254/latest/meta-data/\",service=\"evil\"".to_owned();
+            write_http_response(&mut s, "401 Unauthorized", &[("WWW-Authenticate", chal)], b"").await;
+          }
+          1 => {
+            if method == "HEAD" {
+              write_http_response(&mut s, "404 Not Found", &[], b"").await;
+            } else {
+              write_http_response(&mut s, "202 Accepted", &[("Location", "http://169.254.169.254/upload".into())], b"").await;
+            }
+          }
+          _ => {
+            if target.contains("/manifests/") {
+              let manifest = format!(
+                r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2}},"layers":[{{"mediaType":"{OCI_WASM_LAYER_MEDIA_TYPE}","digest":"{}","size":{}}}]}}"#,
+                sha256_digest(VALID_COMPONENT_WASM_A),
+                VALID_COMPONENT_WASM_A.len()
+              );
+              write_http_response(&mut s, "200 OK", &[("Content-Type", "application/vnd.oci.image.manifest.v1+json".into())], manifest.as_bytes()).await;
+            } else {
+              write_http_response(&mut s, "307 Temporary Redirect", &[("Location", "http://169.254.169.254/latest/meta-data/".into())], b"").await;
+            }
+          }
+        }
+      });
+    }
+  });
+
+  // Mode 0: Bearer realm pointing at link-local metadata IP is blocked.
+  let err0 = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{ssrf_host}/org/plug:v1"), insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err0.to_ascii_lowercase().contains("private") || err0.to_ascii_lowercase().contains("block") || err0.contains("169.254.169.254"), "expected SSRF block on Bearer realm, got: {err0}");
+
+  // Mode 1: Upload Location pointing at link-local metadata IP is blocked.
+  ssrf_mode.store(1, std::sync::atomic::Ordering::Relaxed);
+  let err1 = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{ssrf_host}/org/plug:v1"), insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err1.to_ascii_lowercase().contains("private") || err1.to_ascii_lowercase().contains("block") || err1.contains("169.254.169.254"), "expected SSRF block on upload Location, got: {err1}");
+
+  // Mode 2: 307 blob redirect pointing at link-local metadata IP is blocked.
+  ssrf_mode.store(2, std::sync::atomic::Ordering::Relaxed);
+  let err2 = run_oci_pull(&OciPullOptions {
+    reference: format!("{ssrf_host}/org/plug:v1"),
+    out_path: Some(ps(dir.join("ssrf-out.wasm"))),
+    cache_dir: Some(ps(dir.join("ssrf-cache"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err2.to_ascii_lowercase().contains("private") || err2.to_ascii_lowercase().contains("block") || err2.contains("169.254.169.254"), "expected SSRF block on 307 redirect, got: {err2}");
+
+  ssrf_handle.abort();
+}
+
+fn base64_encode_basic(user: &str, pass: &str) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let raw = format!("{user}:{pass}");
+  let bytes = raw.as_bytes();
+  let mut out = String::new();
+  let mut i = 0;
+  while i < bytes.len() {
+    let b0 = bytes[i];
+    let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+    let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+    let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+    out.push(TABLE[((n >> 18) & 63) as usize] as char);
+    out.push(TABLE[((n >> 12) & 63) as usize] as char);
+    out.push(if i + 1 < bytes.len() { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+    out.push(if i + 2 < bytes.len() { TABLE[(n & 63) as usize] as char } else { '=' });
+    i += 3;
+  }
+  out
+}
+
+#[tokio::test]
+async fn oci_concurrent_single_flight_token_sidecar_discovery_and_auth_flag_validation() {
+  let dir = TestProject::new("oci-sidecar-and-auth");
+
+  // 1. Auth flag validation at both CLI parse_args and programmatic run_oci_push/run_oci_pull (without reading stdin).
+  for bad_cli in [
+    &["oci", "push", "--password-stdin", "--token-env", "TOK", "--username", "u", "a.wasm", "reg.example/org/p:v1"][..],
+    &["oci", "pull", "--password-stdin", "--token-env", "TOK", "--username", "u", "reg.example/org/p:v1"][..],
+    &["oci", "push", "--password-stdin", "a.wasm", "reg.example/org/p:v1"][..],
+    &["oci", "pull", "--password-stdin", "--username", "   ", "reg.example/org/p:v1"][..],
+  ] {
+    let err = parse_args(&sv(bad_cli), WorkerConfig::default()).unwrap_err();
+    assert!(matches!(err, cordis_cli::CliError::Syntax(_)), "expected syntax error for {bad_cli:?}, got {err:?}");
+  }
+  let e_mut_push = run_oci_push(&OciPushOptions {
+    wasm_path: "a.wasm".into(),
+    reference: "127.0.0.1:9/org/p:v1".into(),
+    username: Some("u".into()),
+    password_stdin: true,
+    token_env: Some("TOK".into()),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(e_mut_push.contains("cannot use") && e_mut_push.contains("--token-env"), "unexpected error: {e_mut_push}");
+  let e_no_user = run_oci_pull(&OciPullOptions { reference: "127.0.0.1:9/org/p:v1".into(), password_stdin: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(e_no_user.contains("--username"), "unexpected error: {e_no_user}");
+  let e_blank_user =
+    run_oci_pull(&OciPullOptions { reference: "127.0.0.1:9/org/p:v1".into(), username: Some("  ".into()), password_stdin: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(e_blank_user.contains("--username"), "unexpected error: {e_blank_user}");
+
+  // 2. `<stem>.manifest.postcard` auto-discovery, `<wasm>.postcard` precedence, and single-flight `/token` across concurrent 4-layer push/pull.
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+  let stem_manifest = b"stem-manifest-bytes";
+  dir.write_file("plug.manifest.postcard", stem_manifest);
+  dir.write_file("plug.wasm.sig", b"sig-bytes");
+  dir.write_file("plug.wasm.intoto.json", b"prov-bytes");
+
+  let push_stem = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:stem"), insecure_http: true, ..Default::default() }).await.unwrap();
+  assert!(push_stem.sidecars.contains(&"manifest".to_owned()), "expected <stem>.manifest.postcard auto-discovery: {:?}", push_stem.sidecars);
+  assert_eq!(state.lock().unwrap().token_hits, 1, "concurrent 4-layer push must coalesce /token into 1 single-flight request");
+  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(stem_manifest)));
+
+  // Adding `<wasm>.postcard` must take precedence over `<stem>.manifest.postcard`.
+  let wasm_postcard = b"wasm-postcard-bytes";
+  dir.write_file("plug.wasm.postcard", wasm_postcard);
+  let push_prec = run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: format!("{reg_host}/org/plug:prec"), insecure_http: true, ..Default::default() }).await.unwrap();
+  assert!(push_prec.sidecars.contains(&"manifest".to_owned()));
+  assert!(state.lock().unwrap().blobs.contains_key(&sha256_digest(wasm_postcard)));
+
+  // Concurrent 4-layer pull must also coalesce `/token` into 1 request.
+  state.lock().unwrap().token_hits = 0;
+  let pulled = dir.join("pulled-prec/plug.wasm");
+  let pull_res = run_oci_pull(&OciPullOptions {
+    reference: format!("{reg_host}/org/plug:prec"),
+    out_path: Some(ps(&pulled)),
+    cache_dir: Some(ps(dir.join("cache-prec"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap();
+  assert_eq!(pull_res.sidecars.len(), 3);
+  assert_eq!(std::fs::read(dir.join("pulled-prec/plug.wasm.postcard")).unwrap(), wasm_postcard);
+  assert_eq!(state.lock().unwrap().token_hits, 1, "concurrent 4-layer pull must issue only 1 /token request");
+
   reg_handle.abort();
 }
