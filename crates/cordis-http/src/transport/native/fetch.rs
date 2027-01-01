@@ -153,7 +153,8 @@ pub(super) async fn execute_fetch(
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
-    let force_close = has_req_trailers || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
+    let has_on_info = init.on_informational.is_some();
+    let force_close = has_req_trailers || has_on_info || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
     let no_ka = wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
@@ -333,9 +334,10 @@ pub(super) async fn execute_fetch(
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(&auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
-      let (client, tls_store) = match &pending_req_trailers {
-        Some(slot) => build_dedicated_client(&env, &init, &pool_key, &tls, Rc::clone(slot)),
-        None => get_or_build_client(&env, &init, &pool_key, &tls),
+      let (client, tls_store) = if pending_req_trailers.is_some() || has_on_info {
+        build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), init.on_informational.clone())
+      } else {
+        get_or_build_client(&env, &init, &pool_key, &tls)
       };
       winning_tls_store = tls_store;
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };

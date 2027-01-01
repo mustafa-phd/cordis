@@ -1,3 +1,4 @@
+use crate::headers::{HttpHeaders, is_valid_http_field_value, is_valid_http_token};
 use ntex::util::{BytePages, BytesMut as NtexBytesMut};
 use ntex_httparse::{self as httparse, HeadersStatus, Status};
 use std::mem::MaybeUninit;
@@ -103,9 +104,12 @@ pub(super) struct ParsedResponseHead<'a> {
   pub(super) reason: &'a [u8],
   pub(super) framing: H1Framing,
   pub(super) has_detected_header: bool,
+  pub(super) headers: Option<HttpHeaders>,
 }
 
-fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, detect_header: Option<&[u8]>) -> Result<Status<(usize, H1Framing, bool)>, HeadParseError> {
+fn scan_headers_framing(
+  buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, detect_header: Option<&[u8]>, mut collect_headers: Option<&mut HttpHeaders>,
+) -> Result<Status<(usize, H1Framing, bool)>, HeadParseError> {
   let mut batch = [MaybeUninit::<httparse::Header>::uninit(); HEADER_BATCH_SIZE];
   let (mut pos, mut count) = (start, 0usize);
   let (mut content_length, mut chunked, mut has_detected) = (None::<u64>, false, false);
@@ -117,6 +121,13 @@ fn scan_headers_framing(buf: &[u8], start: usize, max_headers: usize, forbid_bod
     for h in parsed.headers {
       let name = &slice[h.name.start..h.name.end];
       let value = &slice[h.value.start..h.value.end];
+      if let Some(out) = collect_headers.as_deref_mut()
+        && let (Ok(k), Ok(v)) = (std::str::from_utf8(name), std::str::from_utf8(trim_ows(value)))
+        && is_valid_http_token(k)
+        && is_valid_http_field_value(v)
+      {
+        out.append_str(k, v);
+      }
       if name.eq_ignore_ascii_case(b"content-length") {
         ensure!(!forbid_body, HeadParseError::Framing(FramingError::ForbiddenContentLength));
         let n = parse_content_length(value).ok_or(HeadParseError::Framing(FramingError::InvalidContentLength))?;
@@ -152,7 +163,7 @@ pub(super) fn parse_h1_request_head(buf: &[u8], max_headers: usize) -> Result<St
     return Ok(Status::Partial);
   };
   let is_head = buf[req.method.start..req.method.end].eq_ignore_ascii_case(b"HEAD");
-  match scan_headers_framing(buf, start, max_headers, false, true, None)? {
+  match scan_headers_framing(buf, start, max_headers, false, true, None, None)? {
     Status::Complete((head_len, framing, _)) => {
       ensure!(head_len >= 4 && &buf[head_len - 4..head_len] == b"\r\n\r\n" && !has_bare_lf(&buf[..head_len - 4]), HeadParseError::Syntax);
       Ok(Status::Complete(ParsedRequestHead { head_len, is_head, framing }))
@@ -163,17 +174,18 @@ pub(super) fn parse_h1_request_head(buf: &[u8], max_headers: usize) -> Result<St
 
 #[inline]
 pub(super) fn parse_h1_response_head<'a>(
-  buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool, detect_header: Option<&[u8]>,
+  buf: &'a [u8], max_headers: usize, forbid_body_on_2xx: bool, check_te: bool, detect_header: Option<&[u8]>, collect_1xx_headers: bool,
 ) -> Result<Status<ParsedResponseHead<'a>>, HeadParseError> {
   let mut resp = httparse::Response::default();
   let Status::Complete(start) = resp.parse(buf).map_err(|_| HeadParseError::Syntax)? else {
     return Ok(Status::Partial);
   };
   let forbid_body = forbid_body_on_2xx && (200..=299).contains(&resp.code);
-  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te, detect_header)? {
+  let mut headers = (collect_1xx_headers && (100..=199).contains(&resp.code) && resp.code != 101).then(HttpHeaders::new);
+  match scan_headers_framing(buf, start, max_headers, forbid_body, check_te, detect_header, headers.as_mut())? {
     Status::Complete((head_len, framing, has_detected_header)) => {
       ensure!(head_len >= 4 && &buf[head_len - 4..head_len] == b"\r\n\r\n" && !has_bare_lf(&buf[..head_len - 4]), HeadParseError::Syntax);
-      Ok(Status::Complete(ParsedResponseHead { head_len, is_http11: resp.version == 1, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end], framing, has_detected_header }))
+      Ok(Status::Complete(ParsedResponseHead { head_len, is_http11: resp.version == 1, code: resp.code, reason: &buf[resp.reason.start..resp.reason.end], framing, has_detected_header, headers }))
     }
     Status::Partial => Ok(Status::Partial),
   }

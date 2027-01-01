@@ -196,7 +196,8 @@ pub use retry::{
 pub use security::*;
 pub use settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HTTP2_MAX_FRAME_SIZE, HTTP2_MAX_WINDOW_SIZE, HTTP2_MIN_CONNECTION_WINDOW_SIZE,
-  HTTP2_MIN_FRAME_SIZE, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config,
+  HTTP2_MIN_FRAME_SIZE, HttpConfig, HttpVersionPolicy, InformationalHook, InformationalResponse, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig,
+  validate_http_config,
 };
 pub use sse::{DEFAULT_SSE_MAX_EVENT_BYTES, DEFAULT_SSE_MAX_LINE_BYTES, SseConfig, SseEvent, SseStream};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};

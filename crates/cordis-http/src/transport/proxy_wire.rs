@@ -140,7 +140,7 @@ impl Decoder for ConnectCodec {
       return if src.len() > MAX_HEAD_BYTES { Err(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::HeaderSectionTooLarge, "proxy CONNECT response header too large")) } else { Ok(None) };
     };
     let head_bytes = &scan[..end + 4];
-    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false, None) {
+    let parsed = match parse_h1_response_head(head_bytes, MAX_HEAD_BYTES, true, false, None, false) {
       Ok(ntex_httparse::Status::Complete(resp)) => resp,
       Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("malformed proxy CONNECT response")),

@@ -4,7 +4,7 @@ use crate::{
   headers::HttpHeaders,
   proxy::ResolvedProxy,
   security::{HttpTlsConfig, SharedDnsResolver},
-  settings::{HttpVersionPolicy, RedirectMode, TcpKeepaliveConfig},
+  settings::{HttpVersionPolicy, InformationalHook, RedirectMode, TcpKeepaliveConfig},
 };
 use cordis_core::AbortSignal;
 use std::{borrow::Cow, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc};
@@ -52,6 +52,7 @@ pub struct FetchInit {
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
   pub capture_trailers: Option<bool>,
   pub dns_resolver: Option<SharedDnsResolver>,
+  pub on_informational: Option<InformationalHook>,
 }
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send>>;
 pub trait HttpTransport: Send + Sync + 'static {
