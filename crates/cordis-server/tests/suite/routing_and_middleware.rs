@@ -2267,6 +2267,18 @@ async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
     (deny_v4, vec![(live_mapped[0], 404), (live_mapped[1], 404), (live_mapped[2], 404), (live_mapped[3], 404), ("[::1]:8080", 200), ("10.0.0.1:8080", 200)]),
     (allow_v4, vec![(live_mapped[0], 200), (live_mapped[1], 200), (live_mapped[2], 200), (live_mapped[3], 200), ("[::ffff:10.0.0.1]:8080", 404), ("[::1]:8080", 404)]),
     (deny_mapped, vec![("127.0.0.1:8080", 404), ("10.0.0.1:8080", 200)]),
+    (
+      AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec![] },
+      vec![("localhost", 200), ("localhost:3000", 200), ("127.0.0.1", 200), ("127.0.0.1:8080", 200), ("[::1]", 200), ("[::1]:8080", 200), ("example.com", 404), ("10.0.0.1", 404)],
+    ),
+    (
+      AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec!["127.0.0.1".into()] },
+      vec![("localhost:3000", 200), ("[::1]:8080", 200), ("127.0.0.1:8080", 404), ("example.com", 404)],
+    ),
+    (
+      AclConfig { allowed_hosts: Some(AllowedHosts::List(vec![".example.com".into()])), deny_hosts: vec!["blocked.example.com".into()] },
+      vec![("example.com", 200), ("example.com.", 200), ("sub.example.com", 200), ("a.b.example.com:8443", 200), ("evil-example.com", 404), ("blocked.example.com", 404)],
+    ),
   ] {
     let (c, s) = start_default().await;
     acl::register(&c, acl_cfg).unwrap();
@@ -2276,6 +2288,52 @@ async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
     }
     dispose(&c).await;
   }
+
+  // Unit checks for AllowedHosts::Loopback (including bare ::1 & deny precedence) and leading-dot patterns
+  let lb = AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec![] };
+  for h in ["localhost", "localhost:3000", "127.0.0.1", "127.0.0.1:8080", "::1", "[::1]", "[::1]:8080"] {
+    assert!(lb.allows_host(h), "loopback allow {h:?}");
+  }
+  for h in ["example.com", "10.0.0.1", "127.0.0.2"] {
+    assert!(!lb.allows_host(h), "loopback deny {h:?}");
+  }
+  let lb_deny = AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec!["::1".into(), "localhost".into()] };
+  assert!(lb_deny.allows_host("127.0.0.1:8080") && !lb_deny.allows_host("localhost") && !lb_deny.allows_host("::1") && !lb_deny.allows_host("[::1]:8080"));
+  let dot = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec![".example.com".into(), "..bad.com".into(), ".".into()])), deny_hosts: vec![] };
+  for (h, ok) in
+    [("example.com", true), ("example.com.", true), ("sub.example.com", true), ("a.b.example.com:8443", true), ("evil-example.com", false), ("bad.com", false), ("sub.bad.com", false), (".", false)]
+  {
+    assert_eq!(dot.allows_host(h), ok, "dot host={h:?}");
+  }
+
+  // Per-route overrides with AllowedHosts::Loopback and leading-dot patterns
+  let (ctx_o, srv_o) = start_default().await;
+  acl::register(&ctx_o, AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec!["blocked.example.com".into()] }).unwrap();
+  srv_o
+    .on_with_options(&ctx_o, "GET", "/dot", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec![".example.com".into()])), |_req, res| async move {
+      res.text("dot-ok");
+      Ok(())
+    })
+    .unwrap();
+  srv_o
+    .on_with_options(&ctx_o, "GET", "/local", RouteOptions::new().with_allowed_hosts(AllowedHosts::Loopback), |_req, res| async move {
+      res.text("local-ok");
+      Ok(())
+    })
+    .unwrap();
+  for (path, host, status) in [
+    ("/dot", "example.com", 200),
+    ("/dot", "api.example.com:8443", 200),
+    ("/dot", "evil-example.com", 404),
+    ("/dot", "blocked.example.com", 404),
+    ("/dot", "localhost", 404),
+    ("/local", "localhost:3000", 200),
+    ("/local", "[::1]:8080", 200),
+    ("/local", "example.com", 404),
+  ] {
+    assert_eq!(send_get_hdr(&srv_o, path, "host", host).await.status, status, "path={path} host={host:?}");
+  }
+  dispose(&ctx_o).await;
 
   // Trailing-dot/malformed bypasses & duplicate/comma-joined Host rejection
   let (ctx_d, srv_d) = start_default().await;
@@ -2482,15 +2540,38 @@ async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
 
   let acl_none = AclConfig { allowed_hosts: None, deny_hosts: vec![] };
   let acl_any = AclConfig { allowed_hosts: Some(AllowedHosts::Any), deny_hosts: vec!["bad.example".into()] };
+  let acl_loopback = AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec!["127.0.0.1".into()] };
   let acl_list = AclConfig {
     allowed_hosts: Some(AllowedHosts::List(vec!["api.example.com".into(), "*.svc.example.com.".into(), "[2001:0db8::1]:8443".into(), "127.0.0.1:3000".into()])),
     deny_hosts: vec!["admin.svc.example.com".into(), "*.blocked.svc.example.com".into()],
   };
-  for c in [&acl_none, &acl_any, &acl_list] {
+  for c in [&acl_none, &acl_any, &acl_loopback, &acl_list] {
     assert_rt(c);
   }
   #[cfg(feature = "json")]
-  assert_ne!(serde_json::to_string(&acl_none.allowed_hosts).unwrap(), serde_json::to_string(&acl_any.allowed_hosts).unwrap());
+  {
+    assert_ne!(serde_json::to_string(&acl_none.allowed_hosts).unwrap(), serde_json::to_string(&acl_any.allowed_hosts).unwrap());
+    for (json, exp) in [
+      (r#"{"allowed_hosts": true}"#, Some(AllowedHosts::Any)),
+      (r#"{"allowed_hosts": false}"#, Some(AllowedHosts::Loopback)),
+      (r#"{"allowedHosts": false}"#, Some(AllowedHosts::Loopback)),
+      (r#"{"allowedHosts": true}"#, Some(AllowedHosts::Any)),
+      (r#"{"allowed_hosts": [".example.com", "localhost"]}"#, Some(AllowedHosts::List(vec![".example.com".into(), "localhost".into()]))),
+      (r#"{"allowed_hosts": "any"}"#, Some(AllowedHosts::Any)),
+      (r#"{"allowed_hosts": "Any"}"#, Some(AllowedHosts::Any)),
+      (r#"{"allowed_hosts": "loopback"}"#, Some(AllowedHosts::Loopback)),
+      (r#"{"allowed_hosts": "Loopback"}"#, Some(AllowedHosts::Loopback)),
+      (r#"{"allowed_hosts": {"list": [".example.com"]}}"#, Some(AllowedHosts::List(vec![".example.com".into()]))),
+      (r#"{"allowed_hosts": {"List": ["a.example"]}}"#, Some(AllowedHosts::List(vec!["a.example".into()]))),
+      (r#"{"allowed_hosts": null}"#, None),
+      (r#"{}"#, None),
+    ] {
+      assert_eq!(serde_json::from_str::<AclConfig>(json).unwrap().allowed_hosts, exp, "json={json}");
+    }
+    for bad in [r#"{"allowed_hosts": "unknown"}"#, r#"{"allowed_hosts": {}}"#, r#"{"allowed_hosts": {"other": []}}"#, r#"{"allowed_hosts": {"list": ["a"], "extra": 1}}"#, r#"{"allowed_hosts": 42}"#] {
+      assert!(serde_json::from_str::<AclConfig>(bad).is_err(), "expected err for {bad}");
+    }
+  }
   let acl_m = acl_list.compile();
   for h in ["API.EXAMPLE.COM:443", "api.example.com.", "v1.svc.example.com", "[2001:db8::1]:443", "2001:db8::1", "127.0.0.1:8080"] {
     assert!(acl_m.allows_host(h));

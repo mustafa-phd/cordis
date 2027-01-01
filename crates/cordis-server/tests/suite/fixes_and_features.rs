@@ -217,12 +217,23 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
       ]),
     )]);
     assert!(schema.validate(&valid_acl).is_ok());
-    assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("allowed_hosts", ConfigValue::String("any".into()))]))])).is_ok());
+    for v in [
+      ConfigValue::Bool(true),
+      ConfigValue::Bool(false),
+      ConfigValue::Array(vec![ConfigValue::String(".example.com".into())]),
+      ConfigValue::String("any".into()),
+      ConfigValue::String("Any".into()),
+      ConfigValue::String("loopback".into()),
+      ConfigValue::String("Loopback".into()),
+      cfg_obj(vec![("List", ConfigValue::Array(vec![ConfigValue::String("example.com".into())]))]),
+    ] {
+      assert!(schema.validate(&cfg_obj(vec![("acl", cfg_obj(vec![("allowed_hosts", v)]))])).is_ok());
+    }
     assert!(schema.validate(&cfg_obj(vec![("acl", ConfigValue::Null)])).is_ok());
     assert_schema_err(&cfg_obj(vec![("acl", cfg_obj(vec![("unknown_acl", ConfigValue::Bool(true))]))]), "acl", "unknown field \"unknown_acl\"");
     #[cfg(feature = "json")]
     {
-      for allowed in [None, Some(AllowedHosts::Any), Some(AllowedHosts::List(vec!["*.example.com".into()]))] {
+      for allowed in [None, Some(AllowedHosts::Any), Some(AllowedHosts::Loopback), Some(AllowedHosts::List(vec!["*.example.com".into(), ".example.org".into()]))] {
         let cfg = AclConfig { allowed_hosts: allowed, deny_hosts: vec!["blocked.local".into()] };
         let cv = cfg_obj(vec![("acl", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
         assert!(schema.validate(&cv).is_ok());

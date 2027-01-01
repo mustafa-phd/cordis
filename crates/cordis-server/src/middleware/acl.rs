@@ -1,17 +1,73 @@
 use cordis_http::HostPatternSet;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllowedHosts {
-  #[serde(alias = "Any")]
   Any,
-  #[serde(alias = "List")]
   List(Vec<String>),
+  Loopback,
+}
+impl<'de> Deserialize<'de> for AllowedHosts {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    if !d.is_human_readable() {
+      #[derive(Deserialize)]
+      #[serde(rename_all = "snake_case")]
+      enum AllowedHostsWire {
+        Any,
+        List(Vec<String>),
+        Loopback,
+      }
+      return Ok(match AllowedHostsWire::deserialize(d)? {
+        AllowedHostsWire::Any => Self::Any,
+        AllowedHostsWire::List(l) => Self::List(l),
+        AllowedHostsWire::Loopback => Self::Loopback,
+      });
+    }
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = AllowedHosts;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a boolean, \"any\", \"loopback\", a string array, or a tagged {\"list\": [...]} object")
+      }
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(if v { AllowedHosts::Any } else { AllowedHosts::Loopback })
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+          "any" | "Any" => Ok(AllowedHosts::Any),
+          "loopback" | "Loopback" => Ok(AllowedHosts::Loopback),
+          _ => Err(E::unknown_variant(v, &["any", "Any", "loopback", "Loopback"])),
+        }
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut list = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element::<String>()? {
+          list.push(item);
+        }
+        Ok(AllowedHosts::List(list))
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Some(key) = map.next_key::<String>()? else {
+          return Err(serde::de::Error::invalid_length(0, &"a tagged {\"list\": [...]} object"));
+        };
+        if key != "list" && key != "List" {
+          return Err(serde::de::Error::unknown_field(&key, &["list", "List"]));
+        }
+        let list = map.next_value::<Vec<String>>()?;
+        if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+          return Err(serde::de::Error::custom("expected a single-key tagged AllowedHosts object"));
+        }
+        Ok(AllowedHosts::List(list))
+      }
+    }
+    d.deserialize_any(Visitor)
+  }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AclConfig {
+  #[serde(alias = "allowedHosts")]
   pub allowed_hosts: Option<AllowedHosts>,
   pub deny_hosts: Vec<String>,
 }
@@ -21,19 +77,16 @@ pub struct AclMatcher {
   deny: HostPatternSet,
   has_deny: bool,
 }
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn compile_allowed_hosts(allowed: &AllowedHosts) -> HostPatternSet {
   match allowed {
     AllowedHosts::Any => HostPatternSet::from_acl_patterns(&["*".into()]),
+    AllowedHosts::Loopback => HostPatternSet::from_acl_patterns(&["localhost".into(), "127.0.0.1".into(), "::1".into()]),
     AllowedHosts::List(l) => HostPatternSet::from_acl_patterns(l),
   }
 }
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
-    let allow = match &cfg.allowed_hosts {
-      None | Some(AllowedHosts::Any) => HostPatternSet::from_acl_patterns(&["*".into()]),
-      Some(AllowedHosts::List(l)) => HostPatternSet::from_acl_patterns(l),
-    };
+    let allow = cfg.allowed_hosts.as_ref().map_or_else(|| HostPatternSet::from_acl_patterns(&["*".into()]), compile_allowed_hosts);
     Self { allow, deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts), has_deny: !cfg.deny_hosts.is_empty() }
   }
   #[inline]
@@ -68,7 +121,13 @@ impl AclConfig {
 pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   let sa = super::schema_str_array;
-  let allowed_hosts = SchemaType::union([SchemaType::one_of(["any", "Any"]), SchemaType::object().required_field("list", sa()).build(), SchemaType::object().required_field("List", sa()).build()]);
+  let allowed_hosts = SchemaType::union([
+    SchemaType::boolean(),
+    sa(),
+    SchemaType::one_of(["any", "Any", "loopback", "Loopback"]),
+    SchemaType::object().required_field("list", sa()).build(),
+    SchemaType::object().required_field("List", sa()).build(),
+  ]);
   SchemaType::object().field("allowed_hosts", allowed_hosts.optional(), false).field("deny_hosts", sa(), false).build()
 }
 #[cfg(not(target_arch = "wasm32"))]
