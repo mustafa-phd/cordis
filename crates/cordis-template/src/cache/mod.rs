@@ -7,8 +7,6 @@ mod watcher;
 use self::path::normalize_path_cow;
 #[cfg(not(target_arch = "wasm32"))]
 use self::resolved::DirIndex;
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub(crate) use self::resolved::path_shard_idx;
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::watcher::{InvalidationListener, TemplateWatchEviction, TemplateWatchInvalidation, TemplateWatchOptions, TemplateWatcher, is_template_path};
 use self::{
@@ -18,7 +16,7 @@ use self::{
 };
 pub(crate) use self::{
   path::{normalize_path, resolve_scoped_path},
-  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents},
+  resolved::{ResolvedCache, ResolvedEntry, ResolvedGraph, ResolvedPlan, ScopeMap, ScopedComponents, path_shard_idx},
 };
 use crate::{
   error::TemplateError,
@@ -510,7 +508,7 @@ impl TemplateCache {
     cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>, mut f: impl FnMut(&ResolvedEntry) -> Result<R, TemplateError>,
   ) -> Result<R, TemplateError> {
     if namespace.is_none()
-      && let Some(res) = resolved.with_shard_last_hit(path, resolved::path_shard_idx(path), |e| f(e))
+      && let Some(res) = resolved.with_shard_last_hit(path, path_shard_idx(path), |e| f(e))
     {
       return res;
     }
@@ -518,7 +516,7 @@ impl TemplateCache {
   }
   pub(crate) fn resolve_for_render_cached(cache: &RwLock<Self>, resolved: &ResolvedCache, path: &Path, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {
     let norm = normalize_path_cow(path);
-    let shard_idx = resolved::path_shard_idx(&norm);
+    let shard_idx = path_shard_idx(&norm);
     Self::resolve_for_render_cached_at(cache, resolved, &norm, shard_idx, namespace)
   }
   fn resolve_for_render_cached_at(cache: &RwLock<Self>, resolved: &ResolvedCache, norm: &Path, shard_idx: usize, namespace: Option<&Path>) -> Result<Arc<ResolvedEntry>, TemplateError> {

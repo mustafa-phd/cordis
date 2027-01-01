@@ -816,7 +816,7 @@ mod native {
     assert!(harness.take_events().is_empty());
     assert_paths(&wcache, &["/root/page.cordis"], &[]);
     harness.emit("mem:///root/sub", WatchEventKind::CreateDir);
-    assert!(harness.take_events().iter().filter(|e| !e.invalidated.is_empty()).count() == 1);
+    assert_eq!(harness.take_events().iter().filter(|e| !e.invalidated.is_empty()).count(), 1);
     assert_paths(&wcache, &["/root/page.cordis"], &[]);
     {
       let mut c = wcache.write().unwrap();
@@ -826,7 +826,7 @@ mod native {
       });
     }
     harness.emit("mem:///root/missing2.cordis", WatchEventKind::Create);
-    assert!(harness.take_events().iter().filter(|e| !e.invalidated.is_empty()).count() == 1);
+    assert_eq!(harness.take_events().iter().filter(|e| !e.invalidated.is_empty()).count(), 1);
     assert_paths(&wcache, &["/root/page2.cordis"], &[]);
     #[cfg(unix)]
     {
@@ -2065,9 +2065,7 @@ async fn ssr_head_and_slot_resolver_enforce_timeouts_error_modes_output_limit_an
       if counter.wakes.load(Ordering::SeqCst) == wakes_at_enter {
         counter.notify.notified().await;
       }
-      if poll_once(&mut fut, &waker).is_some() {
-        panic!("expected slow head case to stay pending after render settled");
-      }
+      assert!(poll_once(&mut fut, &waker).is_none(), "expected slow head case to stay pending after render settled");
     }
     let _resume = ResumeTimeOnDrop;
     tokio::time::pause();
