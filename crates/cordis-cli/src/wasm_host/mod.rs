@@ -26,6 +26,11 @@ pub struct DeclarativeWasiHttpRoute {
   pub path: String,
   pub max_body_bytes: usize,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarativeWasiMessagingTopic {
+  pub topic: String,
+  pub queue_group: Option<String>,
+}
 #[derive(Clone)]
 pub struct WasmDeclReloadContext {
   pub decl: ConfigValue,
@@ -33,7 +38,7 @@ pub struct WasmDeclReloadContext {
   pub decl_inject: Inject,
   pub base_dir: Option<PathBuf>,
   pub http_routes: Vec<DeclarativeWasiHttpRoute>,
-  pub messaging_topics: Vec<String>,
+  pub messaging_topics: Vec<DeclarativeWasiMessagingTopic>,
   pub cli_inject: Arc<[String]>,
   pub ignore_decl_id: bool,
 }
@@ -226,10 +231,11 @@ pub(crate) fn wrap_component_with_wasi_http_routes(inner: CoreComponent, observe
     )
   }
 }
-pub(crate) fn wrap_component_with_wasi_messaging_topics(inner: CoreComponent, observer: WasmPluginObserver, topics: &[String]) -> Result<CoreComponent, CoreError> {
+pub(crate) fn wrap_component_with_wasi_messaging_topics(inner: CoreComponent, observer: WasmPluginObserver, topics: &[DeclarativeWasiMessagingTopic]) -> Result<CoreComponent, CoreError> {
   let false = topics.is_empty() else { return Ok(inner) };
   use cordis_core::{EffectOutput, FiberOptions};
-  let (inject, topics_arc) = (merge_component_inject(inner.inject_deps(), Inject::from_names([crate::runtime::WASM_MESSAGING_BROKER_SERVICE])), Arc::<[String]>::from(topics.to_vec()));
+  let (inject, topics_arc) =
+    (merge_component_inject(inner.inject_deps(), Inject::from_names([crate::runtime::WASM_MESSAGING_BROKER_SERVICE])), Arc::<[DeclarativeWasiMessagingTopic]>::from(topics.to_vec()));
   Ok(
     CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
       let (inner, observer, topics_arc) = (inner.clone(), observer.clone(), Arc::clone(&topics_arc));
@@ -244,7 +250,13 @@ pub(crate) fn wrap_component_with_wasi_messaging_topics(inner: CoreComponent, ob
           let backend = ctx
             .get_named::<cordis_package_wasm::MemoryMessagingBackend>(crate::runtime::WASM_MESSAGING_BROKER_SERVICE)
             .ok_or_else(|| cerr("WASI_MESSAGING_BROKER_MISSING: messaging broker service is not active"))?;
-          Ok(topics_arc.iter().map(|topic| backend.subscribe_plugin(topic.clone(), handle.clone())).collect())
+          topics_arc
+            .iter()
+            .map(|entry| match &entry.queue_group {
+              Some(group) => backend.subscribe_plugin_in_group(entry.topic.clone(), group.clone(), handle.clone()).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}"))),
+              None => Ok(backend.subscribe_plugin(entry.topic.clone(), handle.clone())),
+            })
+            .collect()
         })();
         let subs = match mount_res {
           Ok(subs) => subs,

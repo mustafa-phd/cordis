@@ -4274,34 +4274,47 @@ async fn wasi_messaging_manifest_parsing_topic_validation_and_signed_sidecar_imm
   let decl_snake = cfg_val!({
     "id": "msg-snake",
     "name": "./msg.wasm",
-    "allowed_messaging_topics": ["orders.*", "rpc.echo"],
-    "messaging_topics": ["orders.created", "rpc.echo"]
+    "allowed_messaging_topics": ["orders.*", "events.>", "rpc.echo"],
+    "messaging_queue_group": "workers",
+    "messaging_topics": [
+      "orders.created",
+      "events.*",
+      { "topic": "rpc.echo", "queue_group": "rpc-pool" },
+      "orders.created"
+    ]
   });
   let m_snake = parse_decl_wasm_manifest(&decl_snake).unwrap();
   assert!(m_snake.allowed_messaging_topics.contains("orders.*") && m_snake.allowed_messaging_topics.contains("rpc.echo"));
   let topics_snake = cordis_cli::parse_decl_wasi_messaging_topics(&decl_snake).unwrap();
-  assert_eq!(topics_snake, vec!["orders.created", "rpc.echo"]);
+  let t = |topic: &str, queue_group: Option<&str>| cordis_cli::DeclarativeWasiMessagingTopic { topic: topic.to_owned(), queue_group: queue_group.map(str::to_owned) };
+  assert_eq!(topics_snake, vec![t("orders.created", Some("workers")), t("events.*", Some("workers")), t("rpc.echo", Some("rpc-pool"))]);
   cordis_cli::validate_decl_wasi_messaging_topics(&topics_snake, &m_snake).unwrap();
 
   let decl_camel = cfg_val!({
     "id": "msg-camel",
     "name": "./msg.wasm",
-    "allowedMessagingTopics": ["events.*"],
-    "messagingTopics": ["events.signup"]
+    "allowedMessagingTopics": ["events.>"],
+    "messagingQueueGroup": "camel-workers",
+    "messagingTopics": [{ "topic": "events.us.>", "queueGroup": "us-pool" }, "events.signup"]
   });
   let m_camel = parse_decl_wasm_manifest(&decl_camel).unwrap();
-  assert!(m_camel.allowed_messaging_topics.contains("events.*"));
+  assert!(m_camel.allowed_messaging_topics.contains("events.>"));
   let topics_camel = cordis_cli::parse_decl_wasi_messaging_topics(&decl_camel).unwrap();
-  assert_eq!(topics_camel, vec!["events.signup"]);
+  assert_eq!(topics_camel, vec![t("events.us.>", Some("us-pool")), t("events.signup", Some("camel-workers"))]);
   cordis_cli::validate_decl_wasi_messaging_topics(&topics_camel, &m_camel).unwrap();
 
-  // 2. Wildcard / invalid topic syntax rejected in `messaging_topics`.
-  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["orders.*"] })), "invalid");
-  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["   "] })), "invalid");
+  // 2. Malformed topic patterns and invalid queue group names rejected with `WASI_MESSAGING_TOPIC_INVALID`.
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["orders.>.extra"] })), "WASI_MESSAGING_TOPIC_INVALID");
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["orders.a*"] })), "WASI_MESSAGING_TOPIC_INVALID");
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["   "] })), "WASI_MESSAGING_TOPIC_INVALID");
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_queue_group": "bad group", "messaging_topics": ["orders.*"] })), "WASI_MESSAGING_TOPIC_INVALID");
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": [{ "topic": "orders.*", "queue_group": "" }] })), "WASI_MESSAGING_TOPIC_INVALID");
 
-  // 3. Subscribed topic not permitted by `allowed_messaging_topics` is denied (fail-closed).
-  let denied = cordis_cli::validate_decl_wasi_messaging_topics(&["secret.topic".to_owned()], &m_snake);
-  assert_err_contains(denied, "allowed_messaging_topics");
+  // 3. Subscribed topic or broader wildcard not subsumed by `allowed_messaging_topics` is denied (fail-closed).
+  let denied = cordis_cli::validate_decl_wasi_messaging_topics(&[t("secret.topic", None)], &m_snake);
+  assert_err_contains(denied, "WASI_MESSAGING_TOPIC_DENIED");
+  let denied_broader = cordis_cli::validate_decl_wasi_messaging_topics(&[t("orders.>", None)], &m_snake);
+  assert_err_contains(denied_broader, "WASI_MESSAGING_TOPIC_DENIED");
 
   // 4. Signed sidecar tamper rejection when inline YAML overrides `allowed_messaging_topics`.
   let tmp = TestProject::new("signed-msg-sidecar-tamper");
@@ -4392,4 +4405,70 @@ async fn declarative_wasi_messaging_topics_fail_closed_when_not_in_allowed_messa
   let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
   let err = crate::common::try_boot_runtime_with_env(&cfg, Some(&BTreeMap::new())).await.err().expect("boot must fail when messaging_topics is not allowlisted");
   assert!(err.to_string().contains("allowed_messaging_topics"), "expected allowed_messaging_topics error, got: {err}");
+
+  // Broader wildcard pattern (`jobs.>`) under narrower allowlist (`jobs.*`) also fails closed at boot.
+  let cfg_broader = dir.write_file("cordis-broader.yml", "- id: bad-wild\n  name: ./handler.wasm\n  allowed_messaging_topics:\n    - jobs.*\n  messaging_topics:\n    - jobs.>\n");
+  let cfg2 = WorkerConfig { path: cfg_broader.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let err2 = crate::common::try_boot_runtime_with_env(&cfg2, Some(&BTreeMap::new())).await.err().expect("boot must fail when wildcard is broader than allowlist");
+  assert!(err2.to_string().contains("WASI_MESSAGING_TOPIC_DENIED"), "expected WASI_MESSAGING_TOPIC_DENIED, got: {err2}");
+}
+
+#[cfg(feature = "hmr")]
+#[tokio::test]
+async fn native_runtime_wires_wasi_messaging_wildcards_queue_groups_round_robin_and_hmr() {
+  let dir = TestProject::new("cli-wasi-messaging-wild-qgroup");
+  let producer_wasm = build_cli_wasi_messaging_client_wasm();
+  let worker_a_v1 = build_cli_wasi_messaging_handler_wasm("w1__:");
+  let worker_a_v2 = build_cli_wasi_messaging_handler_wasm("w1v2:");
+  let worker_b_wasm = build_cli_wasi_messaging_handler_wasm("w2__:");
+  dir.write_file("producer.wasm", &producer_wasm);
+  let worker_a_path = dir.write_file("worker_a.wasm", &worker_a_v1);
+  dir.write_file("worker_b.wasm", &worker_b_wasm);
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    "- id: worker-a\n  name: ./worker_a.wasm\n  allowed_messaging_topics:\n    - jobs.>\n  messaging_queue_group: workers\n  messaging_topics:\n    - jobs.*\n- id: worker-b\n  name: ./worker_b.wasm\n  allowed_messaging_topics:\n    - jobs.>\n  messaging_topics:\n    - topic: jobs.*\n      queue_group: workers\n- id: producer\n  name: ./producer.wasm\n  allowed_messaging_topics:\n    - jobs.>\n",
+  );
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
+
+  let backend = rt.ctx().get_named::<cordis_package_wasm::MemoryMessagingBackend>(cordis_cli::WASM_MESSAGING_BROKER_SERVICE).expect("messaging broker registered");
+  assert_eq!(backend.subscriber_count("jobs.*"), 2);
+  assert_eq!(backend.request_handler_count("jobs.*"), 2);
+
+  let active = rt.include().wasm_plugins().all();
+  let prod_handle = active.iter().find(|p| p.manifest.name == "producer").expect("producer active").observer.latest_handle().expect("producer handle");
+
+  // 1. Four requests across wildcard-matching concrete topics distribute round-robin across worker-a and worker-b.
+  let mut replies = Vec::new();
+  for (topic, body) in [("jobs.alpha", b"1"), ("jobs.beta", b"2"), ("jobs.gamma", b"3"), ("jobs.delta", b"4")] {
+    let rep = prod_handle.call_service_bytes("svc", "request", &enc_msg_request_payload(topic, 2_000, body)).await.unwrap();
+    replies.push(String::from_utf8(rep).unwrap());
+  }
+  assert_eq!(replies.iter().filter(|r| r.starts_with("w1__:")).count(), 2, "worker-a must receive 2/4 round-robin requests: {replies:?}");
+  assert_eq!(replies.iter().filter(|r| r.starts_with("w2__:")).count(), 2, "worker-b must receive 2/4 round-robin requests: {replies:?}");
+  assert_ne!(&replies[0][..5], &replies[1][..5], "adjacent requests must alternate workers: {replies:?}");
+  assert_ne!(&replies[1][..5], &replies[2][..5], "adjacent requests must alternate workers: {replies:?}");
+  assert_ne!(&replies[2][..5], &replies[3][..5], "adjacent requests must alternate workers: {replies:?}");
+
+  // 2. HMR reload of worker-a preserves both wildcard pattern and queue group binding.
+  let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+  for p in rt.include().wasm_plugins().all() {
+    hmr.register_with_reload_context(p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context).unwrap();
+  }
+  std::fs::write(&worker_a_path, &worker_a_v2).unwrap();
+  assert!(matches!(hmr.reload_path(&worker_a_path).await, ReloadEvent::Reloaded { replaced_fibers: 1, .. }));
+  assert_eq!(backend.subscriber_count("jobs.*"), 2, "HMR reload must keep exactly 2 subscribers");
+  assert_eq!(backend.request_handler_count("jobs.*"), 2, "HMR reload must keep exactly 2 request handlers");
+
+  let mut after_hmr = Vec::new();
+  for (topic, body) in [("jobs.one", b"a"), ("jobs.two", b"b")] {
+    let rep = prod_handle.call_service_bytes("svc", "request", &enc_msg_request_payload(topic, 2_000, body)).await.unwrap();
+    after_hmr.push(String::from_utf8(rep).unwrap());
+  }
+  assert_eq!(after_hmr.iter().filter(|r| r.starts_with("w1v2:")).count(), 1, "reloaded worker-a v2 must participate in queue group: {after_hmr:?}");
+  assert_eq!(after_hmr.iter().filter(|r| r.starts_with("w2__:")).count(), 1, "worker-b must remain in queue group: {after_hmr:?}");
+
+  rt.shutdown().await;
+  assert_eq!(backend.subscriber_count("jobs.*"), 0);
+  assert_eq!(backend.request_handler_count("jobs.*"), 0);
 }
