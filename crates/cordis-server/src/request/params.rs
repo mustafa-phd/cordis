@@ -172,6 +172,11 @@ impl<'de> IntoDeserializer<'de, de::value::Error> for ParamValueDeserializer<'de
   }
 }
 macro_rules! impl_param_de {
+  (common) => {
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> { self.deserialize_unit(v) }
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> { v.visit_newtype_struct(self) }
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> { v.visit_unit() }
+  };
   (parse: $($fn_name:ident => $ty:ty, $visit:ident);* $(;)?) => {
     $(fn $fn_name<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
       v.$visit(self.0.parse::<$ty>().map_err(|e| param_err(format!("invalid route parameter '{}': {e}", self.0)))?)
@@ -202,15 +207,7 @@ impl<'de> de::Deserializer<'de> for ParamValueDeserializer<'de> {
   fn deserialize_unit<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
     if self.0.is_empty() { v.visit_unit() } else { Err(param_err(format!("expected empty unit parameter, got '{}'", self.0))) }
   }
-  fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    self.deserialize_unit(v)
-  }
-  fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_newtype_struct(self)
-  }
-  fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_unit()
-  }
+  impl_param_de!(common);
   fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
     v.visit_enum(self.0.into_deserializer())
   }
@@ -271,15 +268,7 @@ impl<'de> de::Deserializer<'de> for ParamsDeserializer<'de> {
   fn deserialize_tuple_struct<V: Visitor<'de>>(self, _: &'static str, len: usize, v: V) -> Result<V::Value, Self::Error> {
     self.deserialize_tuple(len, v)
   }
-  fn deserialize_unit_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    self.deserialize_unit(v)
-  }
-  fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_newtype_struct(self)
-  }
-  fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_unit()
-  }
+  impl_param_de!(common);
   fn deserialize_enum<V: Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
     ParamValueDeserializer(self.single_value()?).deserialize_enum(name, variants, v)
   }

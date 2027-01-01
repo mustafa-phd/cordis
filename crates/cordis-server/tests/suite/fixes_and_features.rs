@@ -2158,4 +2158,143 @@ async fn etag_middleware_weak_strong_304_412_no_store_streaming_and_schema() {
   let _etag3 = etag::register(&ctx3, EtagConfig::new().with_enabled(false)).unwrap();
   srv3.handle(&ctx3, "GET", "/off", || async { "no-etag" }).unwrap();
   assert_eq!(srv3.inject(Request::get("/off")).await.headers.get("etag"), None);
+
+  // 4. RFC 9110 restrictions: do not hash 205 Reset Content, 206 Partial Content slices, or empty HEAD bodies.
+  let (ctx4, srv4) = in_mem(no_comp_cfg());
+  let _etag4 = etag::register(&ctx4, EtagConfig::new()).unwrap();
+  srv4
+    .get(
+      &ctx4,
+      "/reset",
+      cordis_server::async_handler(|_, res| async move {
+        res.status(205).text("");
+        Ok(())
+      }),
+      RouteOptions::default(),
+    )
+    .unwrap();
+  srv4
+    .get(
+      &ctx4,
+      "/partial",
+      cordis_server::async_handler(|_, res| async move {
+        res.status(206).set_header("content-range", "bytes 0-3/10").text("abcd");
+        Ok(())
+      }),
+      RouteOptions::default(),
+    )
+    .unwrap();
+  srv4
+    .on(&ctx4, "HEAD", "/empty-head", |_, res| async move {
+      res.status(200).bytes(bytes::Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+  srv4.handle(&ctx4, "GET", "/shared-head", || async { "shared-body" }).unwrap();
+
+  assert_eq!(srv4.inject(Request::get("/reset")).await.headers.get("etag"), None, "205 Reset Content must not receive auto-generated ETag");
+  assert_eq!(srv4.inject(Request::get("/partial")).await.headers.get("etag"), None, "206 Partial Content slice must not receive auto-generated ETag");
+  assert_eq!(srv4.inject(Request::head("/empty-head")).await.headers.get("etag"), None, "empty HEAD response must not receive auto-generated ETag");
+  // Shared GET/HEAD handler with a real body still produces the same ETag on HEAD as on GET.
+  let get_etag = srv4.inject(Request::get("/shared-head")).await.headers.get("etag").expect("GET ETag").to_owned();
+  let head_resp = srv4.inject(Request::head("/shared-head")).await;
+  assert_eq!(head_resp.headers.get("etag"), Some(get_etag.as_str()));
+}
+
+#[tokio::test]
+async fn server_max_concurrent_requests_sheds_load_with_503() {
+  use std::sync::Arc;
+  use tokio::sync::Notify;
+
+  // 1. In-memory inject path with max_concurrent_requests = 1.
+  let entered = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let (entered_h, release_h) = (Arc::clone(&entered), Arc::clone(&release));
+
+  let (ctx, srv) = in_mem(no_comp_cfg().with_max_concurrent_requests(1));
+  srv
+    .get(
+      &ctx,
+      "/hold",
+      cordis_server::async_handler(move |_, res| {
+        let (entered, release) = (Arc::clone(&entered_h), Arc::clone(&release_h));
+        async move {
+          entered.notify_one();
+          release.notified().await;
+          res.text("held-ok");
+          Ok(())
+        }
+      }),
+      RouteOptions::default(),
+    )
+    .unwrap();
+  srv.handle(&ctx, "GET", "/fast", || async { "fast-ok" }).unwrap();
+
+  let srv_bg = srv.clone();
+  let first = tokio::spawn(async move { srv_bg.inject(Request::get("/hold")).await });
+  entered.notified().await;
+
+  // Second concurrent request is immediately shed with 503 Service Unavailable.
+  let shed = srv.inject(Request::get("/fast")).await;
+  assert_eq!(shed.status, 503);
+  assert!(!shed.force_close, "503 load shedding must not force-close keep-alive/H2 connections");
+  assert_eq!(shed.into_text().await.unwrap(), "Service Unavailable");
+
+  // Releasing the first request restores capacity with no counter leak.
+  release.notify_one();
+  let first_resp = first.await.unwrap();
+  assert_eq!(first_resp.status, 200);
+  assert_eq!(first_resp.into_text().await.unwrap(), "held-ok");
+
+  let after = srv.inject(Request::get("/fast")).await;
+  assert_eq!(after.status, 200);
+  assert_eq!(after.into_text().await.unwrap(), "fast-ok");
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Live TCP path with max_concurrent_requests = 1.
+  let entered2 = Arc::new(Notify::new());
+  let release2 = Arc::new(Notify::new());
+  let (entered2_h, release2_h) = (Arc::clone(&entered2), Arc::clone(&release2));
+
+  let (ctx2, srv2) = start_with(|c| {
+    c.compression.enabled = false;
+    c.max_concurrent_requests = 1;
+  })
+  .await;
+  srv2
+    .get(
+      &ctx2,
+      "/hold",
+      cordis_server::async_handler(move |_, res| {
+        let (entered, release) = (Arc::clone(&entered2_h), Arc::clone(&release2_h));
+        async move {
+          entered.notify_one();
+          release.notified().await;
+          res.text("tcp-held-ok");
+          Ok(())
+        }
+      }),
+      RouteOptions::default(),
+    )
+    .unwrap();
+  srv2.handle(&ctx2, "GET", "/fast", || async { "tcp-fast-ok" }).unwrap();
+
+  let srv2_bg = srv2.clone();
+  let first_tcp = tokio::spawn(async move { send_get(&srv2_bg, "/hold").await });
+  entered2.notified().await;
+
+  let shed_tcp = send_get(&srv2, "/fast").await;
+  assert_eq!(shed_tcp.status(), 503);
+  assert_eq!(shed_tcp.text(), "Service Unavailable");
+
+  release2.notify_one();
+  let first_tcp_resp = first_tcp.await.unwrap();
+  assert_eq!(first_tcp_resp.status(), 200);
+  assert_eq!(first_tcp_resp.text(), "tcp-held-ok");
+
+  let after_tcp = send_get(&srv2, "/fast").await;
+  assert_eq!(after_tcp.status(), 200);
+  assert_eq!(after_tcp.text(), "tcp-fast-ok");
+
+  ctx2.fiber().dispose().await.unwrap();
 }

@@ -48,6 +48,14 @@ pub(super) fn early_response(status: u16, body: &'static [u8], close_hdr: bool) 
   r
 }
 
+#[cold]
+pub(super) fn overload_503_response() -> HttpResponseData {
+  let mut r = HttpResponseData::new(503, Bytes::new());
+  r.headers.set_ntex_header(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+  r.body = FinalizedBody::from_static(b"Service Unavailable");
+  r
+}
+
 fn format_req_id(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
   buf[..4].copy_from_slice(b"req-");
   for i in (4..20).rev() {
@@ -186,12 +194,13 @@ fn respond_allow(state: &ServerState, res: &Response, is_options: bool, allow_hd
 }
 
 pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
-  execute_http_pipeline_with_snap(state, &state.load_dispatch(), req, hbytes).await
+  let Some(guard) = state.try_acquire_active() else {
+    return overload_503_response();
+  };
+  execute_http_pipeline_guarded(state, &state.load_dispatch(), req, hbytes, guard).await
 }
 
-pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize) -> HttpResponseData {
-  state.active.fetch_add(1, Ordering::AcqRel);
-  let _guard = ActiveGuard(state);
+pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize, _guard: ActiveGuard<'_>) -> HttpResponseData {
   if let Some(early) = check_early_reject(state, hbytes, true) {
     return early;
   }

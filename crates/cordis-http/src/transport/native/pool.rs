@@ -35,11 +35,26 @@ impl TcpSocketOptions {
   }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(super) struct H2TransportOptions {
+  pub(super) initial_stream_window_size: Option<u32>,
+  pub(super) initial_connection_window_size: Option<u32>,
+  pub(super) max_frame_size: Option<u32>,
+  pub(super) keep_alive_interval_secs: Option<u16>,
+}
+impl H2TransportOptions {
+  #[inline]
+  pub(super) fn is_default(self) -> bool {
+    self.initial_stream_window_size.is_none() && self.initial_connection_window_size.is_none() && self.max_frame_size.is_none() && self.keep_alive_interval_secs.is_none()
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct PoolKeyBase {
   pub(super) tls_digest: Option<[u8; 32]>,
   pub(super) capture_tls_info: bool,
   pub(super) http_version: HttpVersionPolicy,
+  pub(super) h2_opts: H2TransportOptions,
   pub(super) no_keep_alive: bool,
   pub(super) capture_trailers: bool,
   pub(super) idle_secs: u16,
@@ -367,6 +382,7 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRe
   let PoolKeyBase {
     capture_tls_info,
     http_version,
+    h2_opts,
     no_keep_alive: no_ka,
     capture_trailers,
     idle_secs,
@@ -386,7 +402,24 @@ fn build_client_for_key(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRe
     if !no_ka {
       c = lt.into_iter().fold(c.set_h1_connection_limit(max_idle_per_host).set_h2_connection_limit(max_idle_per_host), |c, l| c.set_h1_lifetime(Seconds(l)).set_h2_lifetime(Seconds(l)));
     }
-    SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
+    let mut sc = SharedCfg::new(if no_ka { a } else { b }).add(c).add(IoConfig::new().set_connect_timeout(Millis::ZERO));
+    if !h2_opts.is_default() {
+      let mut h2 = ntex::http::h2::Http2ServiceConfig::default();
+      if let Some(w) = h2_opts.initial_stream_window_size {
+        h2 = h2.set_initial_window_size(w as i32);
+      }
+      if let Some(w) = h2_opts.initial_connection_window_size {
+        h2 = h2.set_initial_connection_window_size(w as i32);
+      }
+      if let Some(f) = h2_opts.max_frame_size {
+        h2 = h2.set_max_frame_size(f);
+      }
+      if let Some(secs) = h2_opts.keep_alive_interval_secs {
+        h2 = h2.set_ping_timeout(Seconds(secs));
+      }
+      sc = sc.add(h2);
+    }
+    sc.build()
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, lb, ph, tls, tcp_opts);
   let trailers = (env.trailer_registry.clone(), req_trailers, capture_trailers);

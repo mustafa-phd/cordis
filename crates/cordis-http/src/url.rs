@@ -184,12 +184,14 @@ fn strip_parsed_userinfo(mut url: Url) -> String {
   (!url.username().is_empty() || url.password().is_some()).then(|| (url.set_username(""), url.set_password(None)));
   url.into()
 }
-pub(crate) fn sanitize_parsed_url_owned(url: Url) -> String {
-  let stripped = strip_parsed_userinfo(url);
+fn redact_or_owned(stripped: Cow<'_, str>) -> String {
   match redact_sensitive_query(&stripped) {
-    Cow::Borrowed(_) => stripped,
+    Cow::Borrowed(_) => stripped.into_owned(),
     Cow::Owned(redacted) => redacted,
   }
+}
+pub(crate) fn sanitize_parsed_url_owned(url: Url) -> String {
+  redact_or_owned(Cow::Owned(strip_parsed_userinfo(url)))
 }
 pub fn sanitize_parsed_url(url: &Url) -> String {
   let stripped = if url.username().is_empty() && url.password().is_none() {
@@ -206,10 +208,7 @@ pub fn sanitize_parsed_url(url: &Url) -> String {
       Cow::Owned(strip_parsed_userinfo(url.clone()))
     }
   };
-  match redact_sensitive_query(&stripped) {
-    Cow::Borrowed(_) => stripped.into_owned(),
-    Cow::Owned(redacted) => redacted,
-  }
+  redact_or_owned(stripped)
 }
 const SIMPLE_PATH_BYTE: [bool; 256] = byte_table!(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'~'));
 pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(String, String)]) -> Result<Url, HttpError> {
@@ -247,10 +246,7 @@ pub fn sanitize_url(raw: &str) -> String {
       strip_parsed_userinfo,
     )),
   };
-  match redact_sensitive_query(&stripped) {
-    Cow::Borrowed(_) => stripped.into_owned(),
-    Cow::Owned(redacted) => redacted,
-  }
+  redact_or_owned(stripped)
 }
 pub(crate) struct TlsSlotCache<V, const N: usize> {
   slots: RefCell<[(zeroize::Zeroizing<String>, Option<V>); N]>,

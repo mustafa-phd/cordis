@@ -187,16 +187,16 @@ pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
 pub(super) trait WireDst {
   fn emit_slice(&mut self, s: &[u8]);
 }
-impl WireDst for BytePages {
-  fn emit_slice(&mut self, s: &[u8]) {
-    (!s.is_empty()).then(|| self.extend_from_slice(s));
-  }
+macro_rules! impl_wire_dst {
+  ($($ty:ty),*) => {
+    $(impl WireDst for $ty {
+      fn emit_slice(&mut self, s: &[u8]) {
+        (!s.is_empty()).then(|| self.extend_from_slice(s));
+      }
+    })*
+  };
 }
-impl WireDst for NtexBytesMut {
-  fn emit_slice(&mut self, s: &[u8]) {
-    (!s.is_empty()).then(|| self.extend_from_slice(s));
-  }
-}
+impl_wire_dst!(BytePages, NtexBytesMut);
 
 pub(super) trait WireBufs {
   type Dst: WireDst;
@@ -209,87 +209,75 @@ pub(super) trait WireBufs {
   fn flush_all(&mut self, cursor: &mut CursorBuf);
 }
 
-pub(super) struct WriteBufs<'a>(pub(super) &'a mut BytePages, pub(super) &'a mut BytePages);
-impl WireBufs for WriteBufs<'_> {
-  type Dst = BytePages;
-  fn src_is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
-  fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst) {
-    (self.0.iter().next().filter(|s| !s.is_empty()), self.1)
-  }
-  fn dst_mut(&mut self) -> &mut Self::Dst {
-    self.1
-  }
-  fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
-    let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
-    bail_if!(take == 0, false);
-    cursor.compact_before_refill();
-    self.0.split_to(take).iter().for_each(|s| cursor.buf.extend_from_slice(s));
-    true
-  }
-  fn discard_src(&mut self, n: usize) {
-    if n > 0 {
-      let _ = self.0.split_to(n);
+macro_rules! impl_wire_bufs {
+  ($name:ident, $buf:ty,
+    front: |$fs:ident| $front:expr,
+    refill: |$rs:ident, $rc:ident, $rt:ident| $refill:expr,
+    discard: |$ds:ident, $dn:ident| $discard:expr,
+    move_all: |$ms:ident| $move_all:expr,
+    move_part: |$ps:ident, $pt:ident| $move_part:expr $(,)?
+  ) => {
+    pub(super) struct $name<'a>(pub(super) &'a mut $buf, pub(super) &'a mut $buf);
+    impl WireBufs for $name<'_> {
+      type Dst = $buf;
+      fn src_is_empty(&self) -> bool {
+        self.0.is_empty()
+      }
+      fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst) {
+        let $fs = &*self.0;
+        ($front, self.1)
+      }
+      fn dst_mut(&mut self) -> &mut Self::Dst {
+        self.1
+      }
+      fn refill_cursor(&mut self, $rc: &mut CursorBuf, max_len: usize) -> bool {
+        let $rt = self.0.len().min(max_len.saturating_sub($rc.len()));
+        bail_if!($rt == 0, false);
+        $rc.compact_before_refill();
+        let $rs = &mut *self.0;
+        $refill;
+        true
+      }
+      fn discard_src(&mut self, $dn: usize) {
+        let $ds = &mut *self.0;
+        $discard
+      }
+      fn forward_src(&mut self, max_bytes: usize) -> usize {
+        let $pt = max_bytes.min(self.0.len());
+        if $pt == self.0.len() {
+          let $ms = self;
+          $move_all
+        } else if $pt > 0 {
+          let $ps = self;
+          $move_part
+        }
+        $pt
+      }
+      fn flush_all(&mut self, cursor: &mut CursorBuf) {
+        self.1.emit_slice(cursor.as_slice());
+        cursor.clear();
+        let $ms = self;
+        $move_all;
+      }
     }
-  }
-  fn forward_src(&mut self, max_bytes: usize) -> usize {
-    let t = max_bytes.min(self.0.len());
-    if t == self.0.len() {
-      self.0.move_to(self.1)
-    } else if t > 0 {
-      self.0.split_into(t, self.1)
-    }
-    t
-  }
-  fn flush_all(&mut self, cursor: &mut CursorBuf) {
-    self.1.emit_slice(cursor.as_slice());
-    cursor.clear();
-    (!self.0.is_empty()).then(|| self.0.move_to(self.1));
-  }
+  };
 }
 
-pub(super) struct ReadBufs<'a>(pub(super) &'a mut NtexBytesMut, pub(super) &'a mut NtexBytesMut);
-impl WireBufs for ReadBufs<'_> {
-  type Dst = NtexBytesMut;
-  fn src_is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
-  fn split_front(&mut self) -> (Option<&[u8]>, &mut Self::Dst) {
-    ((!self.0.is_empty()).then_some(&self.0[..]), self.1)
-  }
-  fn dst_mut(&mut self) -> &mut Self::Dst {
-    self.1
-  }
-  fn refill_cursor(&mut self, cursor: &mut CursorBuf, max_len: usize) -> bool {
-    let take = self.0.len().min(max_len.saturating_sub(cursor.len()));
-    bail_if!(take == 0, false);
-    cursor.compact_before_refill();
-    cursor.buf.extend_from_slice(&self.0.split_to(take));
-    true
-  }
-  fn discard_src(&mut self, n: usize) {
-    if n >= self.0.len() {
-      self.0.clear();
-    } else if n > 0 {
-      let _ = self.0.split_to(n);
-    }
-  }
-  fn forward_src(&mut self, max_bytes: usize) -> usize {
-    let t = max_bytes.min(self.0.len());
-    if t == self.0.len() {
-      move_read_bytes(std::mem::take(self.0), self.1)
-    } else if t > 0 {
-      self.1.extend_from_slice(&self.0.split_to(t))
-    }
-    t
-  }
-  fn flush_all(&mut self, cursor: &mut CursorBuf) {
-    self.1.emit_slice(cursor.as_slice());
-    cursor.clear();
-    move_read_bytes(std::mem::take(self.0), self.1);
-  }
-}
+impl_wire_bufs!(WriteBufs, BytePages,
+  front: |s| s.iter().next().filter(|b| !b.is_empty()),
+  refill: |s, c, t| s.split_to(t).iter().for_each(|b| c.buf.extend_from_slice(b)),
+  discard: |s, n| if n > 0 { let _ = s.split_to(n); },
+  move_all: |b| { (!b.0.is_empty()).then(|| b.0.move_to(b.1)); },
+  move_part: |b, t| b.0.split_into(t, b.1),
+);
+
+impl_wire_bufs!(ReadBufs, NtexBytesMut,
+  front: |s| (!s.is_empty()).then_some(&s[..]),
+  refill: |s, c, t| c.buf.extend_from_slice(&s.split_to(t)),
+  discard: |s, n| if n >= s.len() { s.clear(); } else if n > 0 { let _ = s.split_to(n); },
+  move_all: |b| move_read_bytes(std::mem::take(b.0), b.1),
+  move_part: |b, t| b.1.extend_from_slice(&b.0.split_to(t)),
+);
 
 #[derive(Debug)]
 pub(super) enum H1Phase<T = ()> {

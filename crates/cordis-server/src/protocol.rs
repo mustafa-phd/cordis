@@ -186,6 +186,8 @@ pub struct ServerConfig {
   pub client_request_timeout_ms: u64,
   pub request_timeout_ms: u64,
   pub max_connections: usize,
+  #[serde(default)]
+  pub max_concurrent_requests: usize,
   pub max_header_bytes: usize,
   pub security_headers: SecurityHeadersConfig,
   pub error_format: ErrorFormat,
@@ -218,6 +220,7 @@ impl Default for ServerConfig {
       client_request_timeout_ms: 10_000,
       request_timeout_ms: 30_000,
       max_connections: 1024,
+      max_concurrent_requests: 0,
       max_header_bytes: 16_384,
       security_headers: Default::default(),
       error_format: Default::default(),
@@ -235,21 +238,20 @@ impl ServerConfig {
     Self { port, ..Self::default() }
   }
   pub fn with_tls(mut self, tls: ServerTlsConfig) -> Self {
-    self.tls = Some(tls);
-    self
+    (self.tls = Some(tls), self).1
   }
   #[cfg(feature = "forwarded")]
   pub fn with_trust_proxy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
-    self.trust_proxy = trust_proxy;
-    self
+    (self.trust_proxy = trust_proxy, self).1
   }
   pub fn with_unix_socket(mut self, path: impl Into<String>) -> Self {
-    self.unix_socket = Some(path.into());
-    self
+    (self.unix_socket = Some(path.into()), self).1
   }
   pub fn with_unix_socket_mode(mut self, mode: u32) -> Self {
-    self.unix_socket_mode = Some(mode);
-    self
+    (self.unix_socket_mode = Some(mode), self).1
+  }
+  pub fn with_max_concurrent_requests(mut self, max: usize) -> Self {
+    (self.max_concurrent_requests = max, self).1
   }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

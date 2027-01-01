@@ -133,7 +133,14 @@ pub fn parse_cache_control(headers: &HttpHeaders) -> CacheControl {
               cc.min_fresh = Some(secs);
             }
           }
-          b"max-stale" => cc.max_stale = Some(arg.and_then(parse_delta_seconds)),
+          b"max-stale" => match arg {
+            None => cc.max_stale = Some(None),
+            Some(v) => {
+              if let Some(secs) = parse_delta_seconds(v) {
+                cc.max_stale = Some(Some(secs));
+              }
+            }
+          },
           _ => {}
         }
       }

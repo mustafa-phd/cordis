@@ -500,17 +500,20 @@ async fn cache_hardening_range_206_304_poisoning_fragment_and_redirect_keys() {
 
   ctx.fiber().dispose().await.unwrap();
 
-  // 2. Mismatched ETag on 304 revalidation must NOT merge into the stale entry.
+  // 2. Mismatched ETag on 304 revalidation must NOT merge into the stale entry and must return ProtocolError.
   let (ctx2, http2, _, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| {
     if n == 0 {
       Ok(HttpResponse::new(200, "OK", "v1-body").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\""))
-    } else {
+    } else if n == 1 {
       Ok(HttpResponse::new(304, "Not Modified", "").with_header("etag", "\"v2\"").with_header("cache-control", "max-age=60"))
+    } else {
+      Ok(HttpResponse::new(200, "OK", "v2-fresh").with_header("cache-control", "max-age=60").with_header("etag", "\"v2\""))
     }
   });
   assert_eq!(http2.get("http://etag.test/item").send().await.unwrap().text().await.unwrap(), "v1-body");
-  let reval = http2.get("http://etag.test/item").send().await.unwrap();
-  assert_eq!(reval.status, 304, "mismatched 304 ETag must not merge into stale 200 entry");
+  let reval_err = http2.get("http://etag.test/item").send().await.unwrap_err();
+  assert_eq!(reval_err.code(), Some(HttpErrorCode::ProtocolError), "mismatched 304 ETag must return ProtocolError instead of raw empty 304");
+  assert_eq!(http2.get("http://etag.test/item").send().await.unwrap().text().await.unwrap(), "v2-fresh", "stale entry must be evicted after unexpected 304");
   ctx2.fiber().dispose().await.unwrap();
 
   // 3. Followed redirect caches under final target URL, NOT under initial redirect URL.
@@ -906,6 +909,105 @@ async fn streaming_response_yields_first_chunk_before_eof_commits_at_eof_and_pre
   assert_eq!(ev.data, "hello");
   assert!(sse.next_event().await.is_none());
   assert_eq!(store.len(), 2, "completed SSE-consumed stream should commit at EOF");
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_redirect_strips_injected_validators_and_rejects_unexpected_304() {
+  // 1. Same-origin and cross-origin redirect hops strip cache-injected If-None-Match / If-Modified-Since.
+  let seen_target_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
+  let seen_ref = Arc::clone(&seen_target_headers);
+  let (ctx, http, _, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), move |url, init, n| {
+    let key = format!("{}{}", url.host_str().unwrap_or(""), url.path());
+    match (key.as_str(), n) {
+      ("origin.test/doc", 0) => {
+        Ok(HttpResponse::new(200, "OK", "v1").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\"").with_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"))
+      }
+      ("origin.test/doc", 1) => {
+        assert_eq!(init.headers.get("if-none-match"), Some("\"v1\""));
+        assert!(init.headers.get("if-modified-since").is_some());
+        Ok(HttpResponse::empty(302, "Found").with_header("location", "http://origin.test/same-origin-target"))
+      }
+      ("origin.test/same-origin-target", _) => {
+        seen_ref.lock().unwrap().push((key, init.headers.get("if-none-match").map(str::to_owned), init.headers.get("if-modified-since").map(str::to_owned)));
+        Ok(HttpResponse::new(200, "OK", "same-origin-body").with_header("cache-control", "no-store"))
+      }
+      ("origin.test/cross", 3) => {
+        Ok(HttpResponse::new(200, "OK", "c1").with_header("cache-control", "max-age=0").with_header("etag", "\"c1\"").with_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"))
+      }
+      ("origin.test/cross", 4) => Ok(HttpResponse::empty(302, "Found").with_header("location", "http://other.test/cross-target")),
+      ("other.test/cross-target", _) => {
+        seen_ref.lock().unwrap().push((key, init.headers.get("if-none-match").map(str::to_owned), init.headers.get("if-modified-since").map(str::to_owned)));
+        Ok(HttpResponse::new(200, "OK", "cross-origin-body").with_header("cache-control", "no-store"))
+      }
+      ("origin.test/user-cond", _) => Ok(HttpResponse::empty(302, "Found").with_header("location", "http://origin.test/user-target")),
+      ("origin.test/user-target", _) => {
+        seen_ref.lock().unwrap().push((key, init.headers.get("if-none-match").map(str::to_owned), init.headers.get("if-modified-since").map(str::to_owned)));
+        Ok(HttpResponse::new(200, "OK", "user-cond-body").with_header("cache-control", "no-store"))
+      }
+      _ => Ok(HttpResponse::new(200, "OK", "unexpected")),
+    }
+  });
+
+  // Prime stale entry then trigger same-origin redirect on revalidation.
+  assert_eq!(http.get("http://origin.test/doc").send().await.unwrap().text().await.unwrap(), "v1");
+  assert_eq!(http.get("http://origin.test/doc").send().await.unwrap().text().await.unwrap(), "same-origin-body");
+
+  // Prime stale entry then trigger cross-origin redirect on revalidation.
+  assert_eq!(http.get("http://origin.test/cross").send().await.unwrap().text().await.unwrap(), "c1");
+  assert_eq!(http.get("http://origin.test/cross").send().await.unwrap().text().await.unwrap(), "cross-origin-body");
+
+  // Caller-supplied conditional header is preserved on same-origin redirect.
+  assert_eq!(http.get("http://origin.test/user-cond").header("if-none-match", "\"caller-etag\"").send().await.unwrap().text().await.unwrap(), "user-cond-body");
+
+  let observed = seen_target_headers.lock().unwrap().clone();
+  assert_eq!(observed[0], ("origin.test/same-origin-target".into(), None, None), "cache-injected validators must be stripped on same-origin redirect");
+  assert_eq!(observed[1], ("other.test/cross-target".into(), None, None), "cache-injected validators must be stripped on cross-origin redirect");
+  assert_eq!(observed[2], ("origin.test/user-target".into(), Some("\"caller-etag\"".into()), None), "caller-supplied If-None-Match must be preserved on same-origin redirect");
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Unexpected 304 returned by a redirect target during stale revalidation yields ProtocolError and evicts stale entry.
+  let store2 = MemoryCacheStore::new();
+  let (ctx2, http2, _, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store2.clone())), |url, _init, n| match (url.path(), n) {
+    ("/start", 0) => Ok(HttpResponse::new(200, "OK", "initial").with_header("cache-control", "max-age=0").with_header("etag", "\"s1\"")),
+    ("/start", 1) => Ok(HttpResponse::empty(302, "Found").with_header("location", "http://r304.test/bogus-304")),
+    ("/bogus-304", _) => Ok(HttpResponse::empty(304, "Not Modified")),
+    _ => Ok(HttpResponse::new(200, "OK", "ok")),
+  });
+  assert_eq!(http2.get("http://r304.test/start").send().await.unwrap().text().await.unwrap(), "initial");
+  let err = http2.get("http://r304.test/start").send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ProtocolError), "unexpected 304 after redirect must return ProtocolError");
+  assert!(store2.is_empty(), "stale entry must be evicted after unexpected redirected 304");
+  ctx2.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_malformed_max_stale_is_ignored() {
+  // Policy-level check per RFC 9111 §5.2.1.2.
+  assert_eq!(parse_cache_control(&HttpHeaders::new().with("cache-control", "max-stale=abc")).max_stale, None);
+  assert_eq!(parse_cache_control(&HttpHeaders::new().with("cache-control", "max-stale=-5")).max_stale, None);
+  assert_eq!(parse_cache_control(&HttpHeaders::new().with("cache-control", "max-stale=")).max_stale, None);
+  assert_eq!(parse_cache_control(&HttpHeaders::new().with("cache-control", "max-stale")).max_stale, Some(None));
+  assert_eq!(parse_cache_control(&HttpHeaders::new().with("cache-control", "max-stale=60")).max_stale, Some(Some(60)));
+
+  // End-to-end check: malformed max-stale must NOT serve a stale entry.
+  let (ctx, http, calls, _) =
+    mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("body-{n}")).with_header("cache-control", "max-age=0").with_header("age", "10")));
+  assert_eq!(http.get("http://stale.test/item").send().await.unwrap().text().await.unwrap(), "body-0");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Malformed max-stale=abc must be ignored -> stale entry cannot be served -> hits origin.
+  assert_eq!(http.get("http://stale.test/item").header("cache-control", "max-stale=abc").send().await.unwrap().text().await.unwrap(), "body-1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "malformed max-stale=abc must not grant unbounded staleness");
+
+  // Bare max-stale (no value) still grants unbounded staleness -> serves cached body-1 without hitting origin.
+  assert_eq!(http.get("http://stale.test/item").header("cache-control", "max-stale").send().await.unwrap().text().await.unwrap(), "body-1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "bare max-stale must serve stale entry");
+
+  // Valid numeric max-stale=60 serves stale entry (age 10 <= 60).
+  assert_eq!(http.get("http://stale.test/item").header("cache-control", "max-stale=60").send().await.unwrap().text().await.unwrap(), "body-1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "valid max-stale=60 must serve stale entry");
 
   ctx.fiber().dispose().await.unwrap();
 }

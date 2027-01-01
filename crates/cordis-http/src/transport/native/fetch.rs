@@ -2,7 +2,7 @@
 use super::connect::tls_info_key;
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
-use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
+use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, H2TransportOptions, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
 use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, native_to_bytes};
 use crate::proxy::{ProxyScheme, ResolvedProxy, is_plain_http_proxy_header};
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
@@ -79,6 +79,8 @@ pub(super) async fn execute_fetch(
     if let Some(ka) = &tcp_opts.tcp_keepalive {
       validate_tcp_keepalive(ka).map_err(|(_, msg)| HttpError::config_error(msg))?;
     }
+    crate::settings::validate_http2_options(init.http2_initial_stream_window_size, init.http2_initial_connection_window_size, init.http2_max_frame_size)
+      .map_err(|(_, msg)| HttpError::config_error(msg))?;
     if let Some(uds) = &init.unix_socket {
       crate::settings::validate_unix_socket_path(uds, init.proxy.is_some(), tcp_opts.local_address.is_some()).map_err(HttpError::config_error)?;
       ensure!(
@@ -157,10 +159,17 @@ pub(super) async fn execute_fetch(
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let key_tls = if init.proxy.as_ref().is_some_and(|p| !is_https && !p.is_https()) { None } else { tls_digest };
     let capture_trailers = init.capture_trailers.unwrap_or(true);
+    let h2_opts = H2TransportOptions {
+      initial_stream_window_size: init.http2_initial_stream_window_size,
+      initial_connection_window_size: init.http2_initial_connection_window_size,
+      max_frame_size: init.http2_max_frame_size,
+      keep_alive_interval_secs: init.http2_keep_alive_interval.map(|ms| if ms == 0 { 0 } else { ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16 }),
+    };
     let base = PoolKeyBase {
       tls_digest: key_tls,
       capture_tls_info,
       http_version: init.http_version,
+      h2_opts,
       no_keep_alive: no_ka,
       capture_trailers,
       idle_secs,

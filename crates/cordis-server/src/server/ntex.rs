@@ -1,4 +1,4 @@
-use super::dispatch::{check_early_reject, early_response, execute_http_pipeline_with_snap, single_content_length};
+use super::dispatch::{check_early_reject, early_response, execute_http_pipeline_guarded, overload_503_response, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
 use crate::runtime::request::{IncomingBody, Request, payload_too_large};
 use crate::runtime::response::{FinalizedBody, HttpResponseData, ResponseTrailers};
@@ -348,6 +348,9 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     Ok(_) => None,
     Err(_) => return bad_req(),
   };
+  let Some(active_guard) = state.try_acquire_active() else {
+    return encode_ntex_response(overload_503_response(), version, None::<NoH2Trailers>);
+  };
   let h2_trailers = nreq.head().stream().cloned().map(|s| move |hdrs: ntex::http::HeaderMap| s.send_trailers(&hdrs).map_err(|e| std::io::Error::other(e.to_string())));
   let inc = poll_ntex_body_eager(nreq.take_payload());
   let (peer_ip, uri) = (nreq.peer_addr().map(|a| a.ip()), nreq.uri().path_and_query().as_str().to_owned());
@@ -356,7 +359,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     raw_headers.insert(header::HOST, hv);
   }
   let req = Request::from_ntex(nreq.method().as_str(), uri, Headers::from_ntex_owned(raw_headers), inc, state.config.body_limit, peer_ip);
-  let resp = execute_http_pipeline_with_snap(&state, &snap, req, hbytes).await;
+  let resp = execute_http_pipeline_guarded(&state, &snap, req, hbytes, active_guard).await;
   encode_ntex_response(resp, version, h2_trailers)
 }
 fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {

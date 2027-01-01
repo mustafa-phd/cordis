@@ -54,28 +54,20 @@ impl TracingConfig {
     Self::default()
   }
   pub fn with_enabled(mut self, enabled: bool) -> Self {
-    self.enabled = enabled;
-    self
+    (self.enabled = enabled, self).1
   }
-  pub fn with_skip_paths<I, S>(mut self, paths: I) -> Self
-  where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-  {
-    self.skip_paths = paths.into_iter().map(Into::into).collect();
-    self
+  pub fn with_skip_paths<I: IntoIterator<Item = S>, S: Into<String>>(mut self, paths: I) -> Self {
+    (self.skip_paths = paths.into_iter().map(Into::into).collect(), self).1
   }
   pub fn with_min_level(mut self, min_level: TraceLevel) -> Self {
-    self.min_level = min_level;
-    self
+    (self.min_level = min_level, self).1
   }
 }
 pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
-  let sa = || SchemaType::array(SchemaType::string()).build();
   SchemaType::object()
     .field("enabled", SchemaType::boolean(), false)
-    .field("skip_paths", sa(), false)
+    .field("skip_paths", super::schema_str_array(), false)
     .field("min_level", SchemaType::one_of(["info", "Info", "warn", "Warn", "error", "Error"]), false)
     .build()
 }
