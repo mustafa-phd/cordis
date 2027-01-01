@@ -67,6 +67,7 @@ pub(super) fn collect_watch_paths(entry_root: &Path, canon_root: &Path, has_dist
 #[derive(Default)]
 struct WatchRegistry {
   next_id: u64,
+  epoch: u64,
   by_path: FastHashMap<PathBuf, FastHashMap<u64, Weak<AtomicU64>>>,
   os_refs: FastHashMap<PathBuf, usize>,
   live_watches: FastHashSet<PathBuf>,
@@ -92,6 +93,7 @@ impl WatchRegistry {
     mark_weak_map(&mut self.all, mark_watch_dirty);
   }
   fn detach_all(&mut self) {
+    self.epoch = self.epoch.wrapping_add(1);
     self.clear_live_watches();
     mark_weak_map(&mut self.all, mark_watch_detached);
   }
@@ -109,6 +111,9 @@ impl WatchRegistry {
     }
   }
   fn detach_paths(&mut self, paths: &[PathBuf]) {
+    if !paths.is_empty() {
+      self.epoch = self.epoch.wrapping_add(1);
+    }
     for p in paths {
       self.remove_live_watch(p);
       let empty = if let Some(entries) = self.by_path.get_mut(p) {
@@ -166,7 +171,7 @@ const LINUX_ROOT_WATCH_FLAGS: WatchFlags =
 const LINUX_DETACH_FLAGS: ReadFlags = ReadFlags::DELETE.union(ReadFlags::DELETE_SELF).union(ReadFlags::MOVE_SELF).union(ReadFlags::MOVED_FROM).union(ReadFlags::MOVED_TO).union(ReadFlags::UNMOUNT);
 
 #[cfg(target_os = "linux")]
-fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, Vec<PathBuf>>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool) {
+fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<FastHashMap<i32, Vec<PathBuf>>>, registry: &Mutex<WatchRegistry>, shutdown: &AtomicBool, dead: &AtomicBool) {
   let detach_all = || {
     let mut reg = lock(registry);
     if !shutdown.load(Ordering::Acquire) {
@@ -178,6 +183,7 @@ fn run_linux_root_reader(fd: &OwnedFd, wake_fd: &OwnedFd, wd_to_path: &RwLock<Fa
       InotifyStep::Event(ev) => ev,
       InotifyStep::Again => return ControlFlow::Continue(()),
       InotifyStep::Err(_) => {
+        dead.store(true, Ordering::Release);
         detach_all();
         return ControlFlow::Break(());
       }
@@ -225,18 +231,24 @@ struct LinuxRootWatcher {
   thread: InotifyThread,
   wd_to_path: Arc<RwLock<FastHashMap<i32, Vec<PathBuf>>>>,
   path_to_wd: FastHashMap<PathBuf, i32>,
+  dead: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxRootWatcher {
   fn start(registry: Arc<Mutex<WatchRegistry>>) -> Option<Self> {
     let wd_to_path = Arc::new(RwLock::new(FastHashMap::default()));
-    let r_map = Arc::clone(&wd_to_path);
+    let dead = Arc::new(AtomicBool::new(false));
+    let (r_map, r_dead) = (Arc::clone(&wd_to_path), Arc::clone(&dead));
     let thread = InotifyThread::start("cordis-fs-root", Arc::new(AtomicBool::new(false)), move |fd, wake_fd, shutdown| {
-      run_linux_root_reader(&fd, &wake_fd, &r_map, &registry, &shutdown);
+      run_linux_root_reader(&fd, &wake_fd, &r_map, &registry, &shutdown, &r_dead);
     })
     .ok()?;
-    Some(Self { thread, wd_to_path, path_to_wd: FastHashMap::default() })
+    Some(Self { thread, wd_to_path, path_to_wd: FastHashMap::default(), dead })
+  }
+
+  fn is_dead(&self) -> bool {
+    self.dead.load(Ordering::Acquire)
   }
 
   fn watch_path(&mut self, path: &Path) -> Result<(), Errno> {
@@ -325,6 +337,14 @@ impl RootWatchHub {
       return None;
     }
     let mut watcher_slot = lock(&self.watcher);
+    #[cfg(target_os = "linux")]
+    if watcher_slot.as_ref().is_some_and(LinuxRootWatcher::is_dead) {
+      if let Some(nw) = watcher_slot.as_ref() {
+        nw.signal_shutdown();
+      }
+      drop(watcher_slot.take());
+      lock(&self.registry).detach_all();
+    }
     if watcher_slot.is_none() {
       let reg = Arc::clone(&self.registry);
       #[cfg(target_os = "linux")]
@@ -333,7 +353,10 @@ impl RootWatchHub {
       let nw = RecommendedWatcher::new(move |res| Self::handle_event(&reg, res), Config::default().with_follow_symlinks(false)).ok()?;
       *watcher_slot = Some(nw);
     }
-    let to_watch = lock(&self.registry).missing_paths(&paths);
+    let (to_watch, start_epoch) = {
+      let reg = lock(&self.registry);
+      (reg.missing_paths(&paths), reg.epoch)
+    };
     let mut added = Vec::with_capacity(to_watch.len());
     let mut failed = false;
     if let Some(nw) = watcher_slot.as_mut() {
@@ -352,38 +375,54 @@ impl RootWatchHub {
           break;
         }
       }
-      if failed {
-        for p in &added {
-          #[cfg(target_os = "linux")]
-          nw.unwatch_path(p);
-          #[cfg(not(target_os = "linux"))]
-          let _ = nw.unwatch(p);
-        }
-      }
     }
-    if failed {
-      let dropped = if lock(&self.registry).os_refs.is_empty() {
-        #[cfg(target_os = "linux")]
-        if let Some(nw) = watcher_slot.as_ref() {
-          nw.signal_shutdown();
-        }
-        watcher_slot.take()
-      } else {
-        None
-      };
-      drop(watcher_slot);
-      drop(dropped);
-      return None;
-    }
-    let id = {
+    let commit = {
       let mut reg = lock(&self.registry);
-      for p in added {
-        reg.insert_live_watch(p);
+      #[cfg(target_os = "linux")]
+      let reader_dead = watcher_slot.as_ref().is_some_and(LinuxRootWatcher::is_dead);
+      #[cfg(not(target_os = "linux"))]
+      let reader_dead = false;
+      if !failed && !reader_dead && reg.epoch == start_epoch && paths.iter().all(|p| reg.live_watches.contains(p) || added.contains(p)) {
+        for p in added {
+          reg.insert_live_watch(p);
+        }
+        Ok(reg.add_refs(&paths, state))
+      } else {
+        if reader_dead {
+          reg.detach_all();
+        }
+        let unwatch = added.into_iter().filter(|p| !reg.os_refs.contains_key(p)).collect::<Vec<_>>();
+        Err((unwatch, reader_dead || reg.os_refs.is_empty()))
       }
-      reg.add_refs(&paths, state)
     };
-    drop(watcher_slot);
-    Some(RootWatchGuard { id, paths })
+    match commit {
+      Ok(id) => {
+        drop(watcher_slot);
+        Some(RootWatchGuard { id, paths })
+      }
+      Err((to_unwatch, drop_watcher)) => {
+        if !drop_watcher && let Some(nw) = watcher_slot.as_mut() {
+          for p in &to_unwatch {
+            #[cfg(target_os = "linux")]
+            nw.unwatch_path(p);
+            #[cfg(not(target_os = "linux"))]
+            let _ = nw.unwatch(p);
+          }
+        }
+        let dropped = if drop_watcher {
+          #[cfg(target_os = "linux")]
+          if let Some(nw) = watcher_slot.as_ref() {
+            nw.signal_shutdown();
+          }
+          watcher_slot.take()
+        } else {
+          None
+        };
+        drop(watcher_slot);
+        drop(dropped);
+        None
+      }
+    }
   }
   fn unregister(&self, id: u64, paths: &[PathBuf]) {
     let mut watcher_slot = lock(&self.watcher);

@@ -567,3 +567,161 @@ async fn linux_root_watcher_tracks_multiple_aliased_paths_per_wd() {
   wait_until("alias A invalidates on shared wd event", || async { fs_a.read_text(&data2_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
   wait_until("alias B invalidates on shared wd event", || async { fs_b.read_text(&data2_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_ancestor_rename_and_symlink_swap_during_registration_never_arms_stale_watch() {
+  let _hub_guard = watch_hub_lock().read().await;
+  use std::os::unix::fs::symlink;
+  use tokio::sync::Barrier;
+
+  let base = TempDir::new_canonical("fs-reg-toctou-swap");
+  let outside = TempDir::new_canonical("fs-reg-toctou-outside");
+  let parent = base.join("parent");
+  const WORKERS: usize = 6;
+  const ROUNDS: usize = 16;
+
+  for round in 0..ROUNDS {
+    for w in 0..WORKERS {
+      let rel = format!("mid_{round}/root_{w}");
+      std::fs::create_dir_all(parent.join(&rel)).unwrap();
+      std::fs::write(parent.join(&rel).join("data.txt"), "inside-ok").unwrap();
+      std::fs::create_dir_all(outside.join(&rel)).unwrap();
+      std::fs::write(outside.join(&rel).join("data.txt"), "outside-secret").unwrap();
+    }
+
+    // Pre-register a sibling so `parent` is already in `live_watches` before the race.
+    let anchor_dir = parent.join(format!("mid_{round}/anchor"));
+    std::fs::create_dir_all(&anchor_dir).unwrap();
+    std::fs::write(anchor_dir.join("a.txt"), "anchor").unwrap();
+    let anchor_fs = Fs::new();
+    let _anchor_mount = anchor_fs.mount("file:///", Arc::new(LocalFs::confined(&anchor_dir))).unwrap();
+    assert_eq!(anchor_fs.read_text(&file_url(&anchor_dir.join("a.txt"))).await.unwrap(), "anchor");
+
+    let barrier = Arc::new(Barrier::new(WORKERS + 1));
+    let mut handles = Vec::with_capacity(WORKERS);
+    for w in 0..WORKERS {
+      let root = parent.join(format!("mid_{round}/root_{w}"));
+      let data_url = file_url(&root.join("data.txt"));
+      let fs = Arc::new(Fs::new());
+      let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+      let b = Arc::clone(&barrier);
+      handles.push(tokio::spawn(async move {
+        b.wait().await;
+        match fs.read_text(&data_url).await {
+          Ok(text) => assert_eq!(text, "inside-ok", "leaked outside content during registration race"),
+          Err(e) => assert!(matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound), "unexpected error: {e:?}"),
+        }
+        (fs, mount, data_url)
+      }));
+    }
+
+    let moved = base.join(format!("parent_moved_{round}"));
+    let p_clone = parent.clone();
+    let o_clone = outside.path().to_path_buf();
+    let m_clone = moved.clone();
+    barrier.wait().await;
+    tokio::task::spawn_blocking(move || {
+      std::fs::rename(&p_clone, &m_clone).unwrap();
+      symlink(&o_clone, &p_clone).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let mut confined = Vec::with_capacity(WORKERS);
+    for h in handles {
+      confined.push(h.await.unwrap());
+    }
+
+    // Every confined handle registered during the race must reject reads/stats after the swap (no stale WATCH_ACTIVE).
+    for (fs, _mount, data_url) in &confined {
+      wait_until("race-registered handle rejects swapped ancestor", || async { fs.read_text(data_url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+      assert_eq!(fs.stat(data_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    }
+
+    drop(confined);
+    drop(_anchor_mount);
+    drop(anchor_fs);
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::remove_dir_all(&moved).unwrap();
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_root_registration_and_parent_recreation_recovers_and_detects_subsequent_swap() {
+  let _hub_guard = watch_hub_lock().read().await;
+  use std::os::unix::fs::symlink;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let base = TempDir::new_canonical("fs-reg-toctou-recover");
+  let outside = TempDir::new_canonical("fs-reg-toctou-recover-out");
+  let parent = base.join("parent");
+  const ROOTS: usize = 4;
+
+  let mut mounts = Vec::with_capacity(ROOTS);
+  for i in 0..ROOTS {
+    let root = parent.join(format!("root_{i}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("data.txt"), "v0").unwrap();
+    std::fs::create_dir_all(outside.join(format!("root_{i}"))).unwrap();
+    std::fs::write(outside.join(format!("root_{i}/data.txt")), "outside-secret").unwrap();
+
+    let fs = Arc::new(Fs::new());
+    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root))).unwrap();
+    let url = file_url(&root.join("data.txt"));
+    assert_eq!(fs.read_text(&url).await.unwrap(), "v0");
+    mounts.push((fs, mount, root, url));
+  }
+
+  let done = Arc::new(AtomicBool::new(false));
+  let mut readers = Vec::with_capacity(ROOTS);
+  for (fs, _, _, url) in &mounts {
+    let fs_c = Arc::clone(fs);
+    let url_c = url.clone();
+    let done_c = Arc::clone(&done);
+    readers.push(tokio::spawn(async move {
+      while !done_c.load(Ordering::Acquire) {
+        match fs_c.read_text(&url_c).await {
+          Ok(text) => assert!(text.starts_with('v'), "unexpected payload: {text}"),
+          Err(e) => assert!(matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound), "unexpected error: {e:?}"),
+        }
+        tokio::task::yield_now().await;
+      }
+    }));
+  }
+
+  for round in 1..20u32 {
+    let staged = base.join(format!("parent_next_{round}"));
+    for i in 0..ROOTS {
+      let root = staged.join(format!("root_{i}"));
+      std::fs::create_dir_all(&root).unwrap();
+      std::fs::write(root.join("data.txt"), format!("v{round}")).unwrap();
+    }
+    let moved = base.join(format!("parent_old_{round}"));
+    std::fs::rename(&parent, &moved).unwrap();
+    std::fs::rename(&staged, &parent).unwrap();
+    std::fs::remove_dir_all(&moved).unwrap();
+    tokio::task::yield_now().await;
+  }
+
+  done.store(true, Ordering::Release);
+  for r in readers {
+    r.await.unwrap();
+  }
+
+  // All confined roots must recover cleanly onto the recreated parent.
+  for (fs, _, root, url) in &mounts {
+    std::fs::write(root.join("data.txt"), "v-recovered").unwrap();
+    wait_until("recreated parent recovers confined root", || async { fs.read_text(url).await.ok().as_deref() == Some("v-recovered") }).await;
+  }
+
+  // Subsequent symlink swap on the recreated parent must invalidate every root.
+  let final_moved = base.join("parent_final_moved");
+  std::fs::rename(&parent, &final_moved).unwrap();
+  symlink(outside.path(), &parent).unwrap();
+  for (fs, _, _, url) in &mounts {
+    wait_until("post-recovery symlink swap -> InterceptDenied", || async { fs.read_text(url).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+    assert_eq!(fs.stat(url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+}
