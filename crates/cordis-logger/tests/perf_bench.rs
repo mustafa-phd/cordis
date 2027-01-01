@@ -55,6 +55,7 @@ fn ascii_msg() -> Arc<Message> {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   })
 }
 
@@ -78,6 +79,7 @@ fn escaped_msg() -> Arc<Message> {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   })
 }
 
@@ -909,6 +911,7 @@ fn bench_json_schema_and_flattened_bindings() {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   };
   let meta_msg = Message {
     trace_id: Some([1; 16]),

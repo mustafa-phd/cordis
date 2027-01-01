@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 
 pub use logger::Logger;
 
-use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, level_allows, recycle_message};
+pub(crate) use dispatch::level_allows;
+use dispatch::{
+  CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, compute_stacktrace_level, recycle_message,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
 
@@ -132,6 +135,7 @@ impl LoggerService {
       env_filter,
       buffer_enabled: capacity > 0,
       capture_thread: 0,
+      stacktrace_level: LoggerLevel::Off.as_u8(),
       has_spans,
       sampler: None,
       base_bindings: None,
@@ -206,6 +210,7 @@ impl LoggerService {
     let mut next = (**self.inner.snapshot.0.load()).clone();
     let out = f(&mut reg, &mut next)?;
     next.capture_thread = compute_capture_thread(&next.exporters);
+    next.stacktrace_level = compute_stacktrace_level(&next.exporters);
     next.epoch = (next.epoch.wrapping_add(1) & CACHE_EPOCH_MASK).max(1);
     let (max_p1, gate) = compute_gate(&next);
     next.has_spans = (gate & GATE_HAS_SPANS) != 0;
@@ -575,7 +580,9 @@ impl LoggerService {
     let push_buffer = buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level));
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let capture_thread = if is_report { 0 } else { snap.capture_thread };
-    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, capture_thread, pooled, fill_bindings);
+    let capture_stacktrace = !is_report && level_allows(snap.stacktrace_level, level);
+    let make =
+      |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, (capture_thread, capture_stacktrace), pooled, fill_bindings);
     let msg = if is_report {
       make(None)
     } else if resolved_span.is_some() || snap.has_spans {

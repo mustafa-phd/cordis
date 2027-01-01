@@ -20,5 +20,6 @@ mod sampling;
 mod service_runtime;
 mod source_locations;
 mod span_filter;
+mod stacktrace;
 mod trace_context;
 mod writer_exporter;

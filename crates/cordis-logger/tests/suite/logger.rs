@@ -1449,6 +1449,7 @@ fn public_format_api_custom_exporter_and_float_guards() {
       line_number: false,
       thread_ids: false,
       thread_names: false,
+      stacktrace_level: LoggerLevel::Off,
       json: cordis_logger::JsonFormatOptions::CORDIS,
     }
   );
@@ -1465,6 +1466,7 @@ fn public_format_api_custom_exporter_and_float_guards() {
       line_number: false,
       thread_ids: false,
       thread_names: false,
+      stacktrace_level: LoggerLevel::Off,
       json: cordis_logger::JsonFormatOptions::CORDIS,
     }
   );
@@ -5166,6 +5168,7 @@ fn codecs_postcard_partial_span_parity_and_json_rfc8259_bidi_escaping() {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   };
   let raw = partial.to_postcard().unwrap();
   assert_eq!(raw, postcard::to_allocvec(&partial).unwrap());

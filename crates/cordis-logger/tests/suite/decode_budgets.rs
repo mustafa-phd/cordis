@@ -149,6 +149,7 @@ fn message_streaming_budgets_and_amplification_rejection() {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   };
   let pc = valid.to_postcard().unwrap();
   assert_eq!(Message::from_postcard(&pc).unwrap(), valid);
@@ -289,6 +290,7 @@ fn postcard_framed_record_roundtrip_and_exact_max_bytes_boundary() {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   };
   let opts = FormatOptions { format: OutputFormat::Postcard, ..FormatOptions::default() };
   let raw_payload = msg.to_postcard().unwrap();

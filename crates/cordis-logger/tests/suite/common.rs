@@ -123,6 +123,7 @@ pub(crate) fn msg_full(sn: u64, ts: u64, name: &str, kind: LoggerType, args: Vec
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   }
 }
 
@@ -318,6 +319,7 @@ pub(crate) struct RawMessageWireMap {
   pub(crate) line: Option<u32>,
   pub(crate) thread_id: Option<u64>,
   pub(crate) thread_name: Option<String>,
+  pub(crate) stacktrace: Option<String>,
 }
 
 pub(crate) fn base_wire_map() -> RawMessageWireMap {
@@ -340,6 +342,7 @@ pub(crate) fn base_wire_map() -> RawMessageWireMap {
     line: None,
     thread_id: None,
     thread_name: None,
+    stacktrace: None,
   }
 }
 

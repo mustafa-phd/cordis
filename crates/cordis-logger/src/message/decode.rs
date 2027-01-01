@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 
 use super::{
-  Bindings, LOG_VALUE_BASE_BYTES, LogValue, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_FILE_BYTES, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STRING_BYTES,
-  MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MESSAGE_FIELDS, Message,
+  Bindings, LOG_VALUE_BASE_BYTES, LogValue, MAX_LOG_ARGS, MAX_LOG_ARRAY_LEN, MAX_LOG_BINDINGS, MAX_LOG_FILE_BYTES, MAX_LOG_KEY_BYTES, MAX_LOG_OBJECT_ENTRIES, MAX_LOG_STACKTRACE_BYTES,
+  MAX_LOG_STRING_BYTES, MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MESSAGE_FIELDS, Message,
 };
 use crate::level::LoggerType;
 use crate::trace::{MAX_SPAN_CHAIN_DEPTH, MAX_SPAN_NAME_BYTES, TraceState};
@@ -231,6 +231,7 @@ impl<'de> Deserialize<'de> for Bindings {
 type BoundedArgs = BoundedVec<LogValueInner, MAX_LOG_ARGS>;
 type BoundedSpanNames = BoundedVec<BoundedName, MAX_SPAN_CHAIN_DEPTH>;
 type BoundedFile = BoundedStr<String, MAX_LOG_FILE_BYTES>;
+type BoundedStacktrace = BoundedStr<Arc<str>, MAX_LOG_STACKTRACE_BYTES>;
 
 #[derive(Deserialize)]
 #[serde(rename = "MessageWire")]
@@ -266,6 +267,8 @@ struct MessageWireDe {
   thread_id: Option<u64>,
   #[serde(default)]
   thread_name: Option<BoundedName>,
+  #[serde(default)]
+  stacktrace: Option<BoundedStacktrace>,
 }
 
 impl From<MessageWireDe> for Message {
@@ -289,6 +292,7 @@ impl From<MessageWireDe> for Message {
       line: w.line,
       thread_id: w.thread_id,
       thread_name: w.thread_name.map(|s| s.0),
+      stacktrace: w.stacktrace.map(|s| s.0),
     }
   }
 }

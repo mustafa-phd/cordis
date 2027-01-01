@@ -141,6 +141,7 @@ pub const MAX_TLS_POOL_BINDING_BYTES: usize = 4096;
 pub const MAX_LOG_STRING_BYTES: usize = 16 * 1024;
 pub const MAX_LOG_KEY_BYTES: usize = 128;
 pub const MAX_LOG_FILE_BYTES: usize = 1024;
+pub const MAX_LOG_STACKTRACE_BYTES: usize = 16 * 1024;
 pub const MAX_LOG_VALUE_DEPTH: usize = 16;
 pub const MAX_LOG_ARRAY_LEN: usize = 64;
 pub const MAX_LOG_OBJECT_ENTRIES: usize = 64;
@@ -152,6 +153,7 @@ const LOG_VALUE_BASE_BYTES: usize = size_of::<LogValue>();
 const LOG_ENTRY_BASE_BYTES: usize = size_of::<(String, LogValue)>();
 const MESSAGE_FIELDS: &[&str] = &[
   "sn", "ts", "name", "type", "level", "args", "bindings", "trace_id", "span_id", "parent_span_id", "trace_flags", "span_name", "span_names", "tracestate", "file", "line", "thread_id", "thread_name",
+  "stacktrace",
 ];
 
 #[inline]
@@ -570,6 +572,7 @@ pub struct Message {
   pub line: Option<u32>,
   pub thread_id: Option<u64>,
   pub thread_name: Option<Arc<str>>,
+  pub stacktrace: Option<Arc<str>>,
 }
 #[derive(Serialize)]
 struct MessageWire<'a, B> {
@@ -592,6 +595,7 @@ struct MessageWire<'a, B> {
   line: Option<u32>,
   thread_id: Option<u64>,
   thread_name: Option<&'a str>,
+  stacktrace: Option<&'a str>,
 }
 impl Serialize for Message {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -620,6 +624,7 @@ impl Message {
       line: self.line,
       thread_id: self.thread_id,
       thread_name: self.thread_name.as_deref(),
+      stacktrace: self.stacktrace.as_deref(),
     }
   }
   pub(crate) fn prepare_postcard_wire<E>(&self, mut check: impl FnMut(&LogValue) -> Result<(), E>) -> Result<impl Serialize + '_, E> {
@@ -647,6 +652,14 @@ impl Message {
     self
   }
   #[inline]
+  pub fn stacktrace(&self) -> Option<&str> {
+    self.stacktrace.as_deref()
+  }
+  pub fn with_stacktrace(mut self, stacktrace: Option<impl Into<Arc<str>>>) -> Self {
+    self.stacktrace = stacktrace.map(Into::into);
+    self
+  }
+  #[inline]
   pub(crate) fn valid_span_context(&self) -> Option<SpanContext> {
     let ctx = SpanContext::new(self.trace_id?, self.span_id?, self.trace_flags).with_parent_span_id(self.parent_span_id);
     ctx.is_valid().then_some(ctx)
@@ -664,6 +677,7 @@ impl Message {
       .saturating_add(self.tracestate.as_deref().map_or(0, TraceState::approx_bytes))
       .saturating_add(file_bytes)
       .saturating_add(self.thread_name.as_deref().map_or(0, str::len))
+      .saturating_add(self.stacktrace.as_deref().map_or(0, str::len))
       .saturating_add(span_names_bytes)
       .saturating_add(args_bytes)
       .saturating_add(self.bindings.approx_bytes())
