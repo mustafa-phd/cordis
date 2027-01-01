@@ -32,6 +32,8 @@ pub struct StaticConfig {
   pub spa_fallback: Option<String>,
   pub exclude: Vec<String>,
   pub headers: BTreeMap<String, String>,
+  pub disposition: Option<crate::DispositionType>,
+  pub error_pages: BTreeMap<u16, String>,
 }
 impl Default for StaticConfig {
   fn default() -> Self {
@@ -52,6 +54,8 @@ impl Default for StaticConfig {
       spa_fallback: None,
       exclude: vec![],
       headers: BTreeMap::new(),
+      disposition: None,
+      error_pages: BTreeMap::new(),
     }
   }
 }
@@ -83,6 +87,8 @@ pub(super) fn config_schema() -> cordis_spec::SchemaType {
     .field("spa_fallback", s().optional(), false)
     .field("exclude", sa(), false)
     .field("headers", SchemaType::map(s()), false)
+    .field("disposition", SchemaType::one_of(["inline", "Inline", "attachment", "Attachment"]).optional(), false)
+    .field("error_pages", SchemaType::map(s()), false)
     .build();
   SchemaType::union([item.clone(), SchemaType::array(item).build()])
 }

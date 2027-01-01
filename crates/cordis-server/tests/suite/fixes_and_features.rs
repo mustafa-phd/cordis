@@ -324,10 +324,17 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
       ("max_age", ConfigValue::Int(3600)),
       ("spa_fallback", ConfigValue::String("index.html".into())),
       ("headers", cfg_obj(vec![("x-static", ConfigValue::String("1".into()))])),
+      ("disposition", ConfigValue::String("attachment".into())),
+      ("error_pages", cfg_obj(vec![("404", ConfigValue::String("404.html".into())), ("403", ConfigValue::String("403.html".into()))])),
     ]);
     assert!(schema.validate(&cfg_obj(vec![("static_files", item.clone())])).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Array(vec![item]))])).is_ok());
     assert!(schema.validate(&cfg_obj(vec![("static_files", ConfigValue::Null)])).is_ok());
+    assert_schema_err(
+      &cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into())), ("disposition", ConfigValue::String("bogus".into()))]))]),
+      "static_files",
+      "value must be one of",
+    );
     assert_schema_err(&cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String(String::new()))]))]), "static_files", "root");
     assert_schema_err(
       &cfg_obj(vec![("static_files", cfg_obj(vec![("root", ConfigValue::String("./public".into())), ("unknown_sf", ConfigValue::Bool(true))]))]),
@@ -336,11 +343,15 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
     );
     #[cfg(feature = "json")]
     {
+      use cordis_server::DispositionType;
       use cordis_server::static_files::{DotfilesPolicy, StaticConfig};
       crate::common_cfg_val::define_json_helpers!();
       let mut headers = BTreeMap::new();
       headers.insert("x-served-by".into(), "cordis".into());
-      for df in [DotfilesPolicy::Ignore, DotfilesPolicy::Deny, DotfilesPolicy::Allow] {
+      let mut error_pages = BTreeMap::new();
+      error_pages.insert(404u16, "errors/404.html".into());
+      error_pages.insert(403u16, "errors/403.html".into());
+      for (df, disp) in [(DotfilesPolicy::Ignore, None), (DotfilesPolicy::Deny, Some(DispositionType::Inline)), (DotfilesPolicy::Allow, Some(DispositionType::Attachment))] {
         let mut cfg = StaticConfig::new("./assets");
         cfg.dotfiles = df;
         cfg.max_age = 86_400;
@@ -349,10 +360,14 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
         cfg.spa_fallback = Some("index.html".into());
         cfg.exclude = vec!["*.map".into()];
         cfg.headers = headers.clone();
+        cfg.disposition = disp;
+        cfg.error_pages = error_pages.clone();
         let single_cv = cfg_obj(vec![("static_files", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
         let list_cv = cfg_obj(vec![("static_files", json_to_cv(&serde_json::to_value(vec![&cfg]).unwrap()))]);
-        assert!(schema.validate(&single_cv).is_ok(), "static_files single {df:?}");
-        assert!(schema.validate(&list_cv).is_ok(), "static_files list {df:?}");
+        assert!(schema.validate(&single_cv).is_ok(), "static_files single {df:?} {disp:?}");
+        assert!(schema.validate(&list_cv).is_ok(), "static_files list {df:?} {disp:?}");
+        let roundtrip: StaticConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip, cfg);
       }
     }
   }
