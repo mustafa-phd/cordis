@@ -15,7 +15,7 @@ use crate::{
 };
 use cordis_core::{AbortSignal, AsyncCascadeMode, Context, CoreError, EffectOutput, EventKey};
 use serde::Serialize;
-use std::{borrow::Cow, collections::HashMap, fmt, net::IpAddr, net::SocketAddr, sync::Arc, sync::Mutex, sync::OnceLock, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, net::IpAddr, net::SocketAddr, sync::Arc, sync::Mutex, sync::OnceLock, sync::RwLock, time::Duration};
 use url::Url;
 const DEFAULT_MAX_REDIRECTS: usize = 20;
 const STATIC_CONTENT_TYPES: [&str; 4] = ["application/json", "text/plain; charset=utf-8", "application/x-www-form-urlencoded", "application/x-postcard"];
@@ -114,11 +114,15 @@ struct HttpShared {
   retry_budgets: RetryBudgetMap,
   sets_response_url: bool,
 }
+type CompiledResult = Result<Arc<CompiledConfig>, ConfigValidationError>;
+type DynamicCompiledCache = OnceLock<RwLock<((u64, u64), CompiledResult)>>;
 #[derive(Clone)]
 pub struct Http {
   ctx: Context,
   config: HttpConfig,
-  compiled: Result<Arc<CompiledConfig>, ConfigValidationError>,
+  compiled_epoch: (u64, u64),
+  compiled: CompiledResult,
+  dynamic_compiled: Arc<DynamicCompiledCache>,
   shared: Arc<HttpShared>,
 }
 impl fmt::Debug for Http {
@@ -290,9 +294,37 @@ impl Http {
     Ok(svc)
   }
   fn compile_with(ctx: Context, config: HttpConfig, shared: Arc<HttpShared>) -> Self {
-    let mut out = Self { ctx, config, compiled: Err(ConfigValidationError { path: String::new(), message: String::new() }), shared };
+    let compiled_epoch = ctx.intercept_epoch::<Self>();
+    let mut out = Self { ctx, config, compiled_epoch, compiled: Err(ConfigValidationError { path: String::new(), message: String::new() }), dynamic_compiled: Arc::new(OnceLock::new()), shared };
     out.compiled = CompiledConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx), None);
     out
+  }
+  #[inline]
+  fn current_compiled(&self) -> Result<Cow<'_, Arc<CompiledConfig>>, ConfigValidationError> {
+    let epoch = self.ctx.intercept_epoch::<Self>();
+    if epoch == self.compiled_epoch {
+      return self.compiled.as_ref().map(Cow::Borrowed).map_err(Clone::clone);
+    }
+    self.current_compiled_slow(epoch).map(Cow::Owned)
+  }
+  #[cold]
+  fn current_compiled_slow(&self, epoch: (u64, u64)) -> CompiledResult {
+    if let Some(lock) = self.dynamic_compiled.get() {
+      let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+      if guard.0 == epoch {
+        return guard.1.clone();
+      }
+    }
+    let lock = self.dynamic_compiled.get_or_init(|| RwLock::new((self.compiled_epoch, self.compiled.clone())));
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    let cur_epoch = self.ctx.intercept_epoch::<Self>();
+    if guard.0 == cur_epoch {
+      return guard.1.clone();
+    }
+    let fallback_store = guard.1.as_ref().ok().or(self.compiled.as_ref().ok()).and_then(|c| c.cache_store.as_ref());
+    let next = CompiledConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx), fallback_store);
+    *guard = (cur_epoch, next.clone());
+    next
   }
   pub async fn request(&self, url: &str, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
     let method = req_cfg.method.take().map_or(Cow::Borrowed("GET"), normalize_method);
@@ -302,7 +334,8 @@ impl Http {
     let mut body = std::mem::take(&mut req_cfg.body);
     let c = &mut req_cfg.config;
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
-    let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
+    let current = self.current_compiled();
+    let fast_res = match (!has_fetch_hooks).then_some(current.as_ref().ok()).flatten() {
       Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true, HeaderReplay::from(base.headers_auto_dec.clone()))),
       Some(base)
         if c.base_url.is_none()
@@ -331,10 +364,10 @@ impl Http {
       Some((ov, h, ad, sb, replay)) => (None, ov, h, ad, sb, Some(replay)),
       None => {
         let o = if req_cfg.config.is_empty() {
-          self.compiled.as_ref().map(Arc::clone).map_err(|e| cfg_err(e.clone()))?
+          current.as_deref().map(Arc::clone).map_err(|e| cfg_err(e.clone()))?
         } else {
-          let base_store = self.compiled.as_ref().ok().and_then(|b| b.cache_store.as_ref());
-          let base = self.compiled.as_ref().map_or_else(|_| cordis_core::Service::resolve_intercept(self, &self.ctx), |b| b.config.clone());
+          let base_store = current.as_ref().ok().and_then(|b| b.cache_store.as_ref());
+          let base = current.as_ref().map_or_else(|_| cordis_core::Service::resolve_intercept(self, &self.ctx), |b| b.config.clone());
           CompiledConfig::compile(base.merge(&req_cfg.config), base_store).map_err(cfg_err)?
         };
         let (h, ad) = (o.headers_auto_dec.clone(), o.auto_dec);
@@ -342,7 +375,10 @@ impl Http {
         (Some(o), None, h, ad, true, replay)
       }
     };
-    let base_compiled = owned_compiled.as_deref().map_or_else(|| self.compiled.as_deref().map_err(|e| cfg_err(e.clone())), Ok)?;
+    let base_compiled: &CompiledConfig = match owned_compiled.as_deref() {
+      Some(b) => b,
+      None => current.as_deref().map(Arc::as_ref).map_err(|e| cfg_err(e.clone()))?,
+    };
     let target = resolve_url_with_base(url, base_compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref())?;
     let default_ct = body.default_content_type().filter(|_| !base_headers.contains("content-type"));
@@ -420,7 +456,7 @@ impl Http {
           *g = None;
         }
         let res = if has_fetch_hooks {
-          let compiled_arc = owned_compiled.as_ref().or(self.compiled.as_ref().ok()).cloned().ok_or_else(|| HttpError::config_error("compiled config missing"))?;
+          let compiled_arc = owned_compiled.as_ref().or(current.as_deref().ok()).cloned().ok_or_else(|| HttpError::config_error("compiled config missing"))?;
           let init = hop_ctx.build_init(method.clone(), h, attempt_body, active_sig.cloned(), p);
           let payload = Arc::new(HttpFetchPayload { url: target.clone(), init: Mutex::new(init), config: compiled_arc.config.clone() });
           let (p_in, http, on_redirect, on_informational, rt_slot, defer_dec, civ) =
