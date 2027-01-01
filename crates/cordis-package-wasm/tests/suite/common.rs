@@ -13,9 +13,7 @@ pub(crate) struct RevTag {
 pub(crate) fn build_plugin(rev: u32) -> Vec<u8> {
   build_static_plugin_wasm(&encode_postcard(&RevTag { rev }).unwrap(), &[])
 }
-#[allow(clippy::needless_pass_by_value)]
-#[path = "../../../../tests/common_wat.rs"]
-mod common_wat;
+use crate::common_wat;
 pub(crate) use common_wat::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, PluginSpec, build_static_plugin_wasm, compile_plugin, escape_wat_bytes, mem_mod_wat};
 pub(crate) fn build_service_calling_plugin_wasm(service_name: &str, method_name: &str, static_call_response: Option<&[u8]>) -> Vec<u8> {
   build_service_calling_plugin_wasm_with_payload(service_name, method_name, &[], static_call_response)

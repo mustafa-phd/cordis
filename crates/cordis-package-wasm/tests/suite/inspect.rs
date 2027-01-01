@@ -67,6 +67,15 @@ fn inspect_rejects_core_modules_and_non_wasm_and_diffs_manifests() {
   let core_wasm = b"\0asm\x01\x00\x00\x00";
   assert!(matches!(inspect_wasm_component(None, core_wasm, false), Err(WasmHostError::UnsupportedCoreModule { .. })));
   assert!(matches!(inspect_wasm_component(None, b"not-wasm", false), Err(WasmHostError::InvalidArtifact { .. })));
+  assert!(matches!(inspect_wasm_component(None, b"\0asm\x0d\x00\x01", false), Err(WasmHostError::InvalidArtifact { .. })));
+
+  // Corrupt / truncated Component Model payloads pass header validation but must fail compilation cleanly.
+  assert!(matches!(inspect_wasm_component(None, b"\0asm\x0d\x00\x01\x00\xff\xff\xff\xff", false), Err(WasmHostError::Wasmtime(_))));
+  assert!(matches!(inspect_wasm_component(None, b"\0asm\x0d\x00\x01\x00\x00\x20truncated", false), Err(WasmHostError::Wasmtime(_))));
+  let mut oversized_corrupt = Vec::with_capacity(1_024 * 1_024 + 16);
+  oversized_corrupt.extend_from_slice(b"\0asm\x0d\x00\x01\x00\x01\xff\xff\xff\xff\x07");
+  oversized_corrupt.resize(1_024 * 1_024 + 16, 0xAA);
+  assert!(matches!(inspect_wasm_component(None, &oversized_corrupt, false), Err(WasmHostError::Wasmtime(_))));
 
   assert_eq!(infer_capability_for_wit_interface("wasi:http/outgoing-handler@0.2.3"), Some("allowed_outbound_hosts"));
   assert_eq!(infer_capability_for_wit_interface("wasi:sockets/tcp@0.2.0"), Some("allowed_outbound_hosts"));

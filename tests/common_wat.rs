@@ -888,12 +888,149 @@ mod imp {
     );
     wat::parse_str(&wat).unwrap_or_else(|e| panic!("parse {label} WAT: {e}\n{wat}"))
   }
+
+  /// Imports `wasi:io/error@0.2.0` and aliases `$error`.
+  pub(crate) const WAT_IO_ERROR: &str = r#"
+  (import "wasi:io/error@0.2.0" (instance $io_err
+    (export "error" (type (sub resource)))
+  ))
+  (alias export $io_err "error" (type $error))
+"#;
+
+  /// Imports `wasi:io/poll@0.2.0` and aliases `$pollable`.
+  pub(crate) const WAT_IO_POLL: &str = r#"
+  (import "wasi:io/poll@0.2.0" (instance $poll
+    (export "pollable" (type (sub resource)))
+  ))
+  (alias export $poll "pollable" (type $pollable))
+"#;
+
+  /// Imports `wasi:io/streams@0.2.0` with `output-stream` + `blocking-write-and-flush`
+  /// (requires `$error` in outer scope) and aliases `$out_stream`.
+  pub(crate) const WAT_STREAMS_OUT_BWF: &str = r#"
+  (import "wasi:io/streams@0.2.0" (instance $streams
+    (alias outer 1 $error (type $se))
+    (type $serr_def (variant (case "last-operation-failed" (own $se)) (case "closed")))
+    (export "stream-error" (type $serr (eq $serr_def)))
+    (export "output-stream" (type $os_self (sub resource)))
+    (export "[method]output-stream.blocking-write-and-flush" (func
+      (param "self" (borrow $os_self))
+      (param "contents" (list u8))
+      (result (result (error $serr)))))
+  ))
+  (alias export $streams "output-stream" (type $out_stream))
+"#;
+
+  /// Imports `wasi:cli/stdin@0.2.0` (requires `$in_stream` in outer scope).
+  pub(crate) const WAT_CLI_STDIN: &str = r#"
+  (import "wasi:cli/stdin@0.2.0" (instance $stdin
+    (alias outer 1 $in_stream (type $is))
+    (export "get-stdin" (func (result (own $is))))
+  ))
+"#;
+
+  /// Imports `wasi:cli/stdout@0.2.0` (requires `$out_stream` in outer scope).
+  pub(crate) const WAT_CLI_STDOUT: &str = r#"
+  (import "wasi:cli/stdout@0.2.0" (instance $stdout
+    (alias outer 1 $out_stream (type $os))
+    (export "get-stdout" (func (result (own $os))))
+  ))
+"#;
+
+  /// Imports `wasi:cli/stderr@0.2.0` (requires `$out_stream` in outer scope).
+  pub(crate) const WAT_CLI_STDERR: &str = r#"
+  (import "wasi:cli/stderr@0.2.0" (instance $stderr
+    (alias outer 1 $out_stream (type $es))
+    (export "get-stderr" (func (result (own $es))))
+  ))
+"#;
+
+  /// Imports `wasi:cli/stdout@0.2.0` referencing `$output-stream` (for WASI HTTP proxy WAT harnesses).
+  pub(crate) const WAT_HTTP_CLI_STDOUT: &str = r#"(import "wasi:cli/stdout@0.2.0" (instance $cli-stdout (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer))) (export "get-stdout" (func (result (own $os)))) ))"#;
+
+  /// Imports `wasi:cli/stderr@0.2.0` referencing `$output-stream` (for WASI HTTP proxy WAT harnesses).
+  pub(crate) const WAT_HTTP_CLI_STDERR: &str = r#"(import "wasi:cli/stderr@0.2.0" (instance $cli-stderr (alias outer 1 $output-stream (type $os-outer)) (export "output-stream" (type $os (eq $os-outer))) (export "get-stderr" (func (result (own $os)))) ))"#;
+
+  /// Exports `wasi:cli/run@0.2.0` lifting core function `$i "run"`.
+  pub(crate) const WAT_CLI_RUN_EXPORT: &str = r#"
+  (func $run (result (result)) (canon lift (core func $i "run")))
+  (instance $cli_run (export "run" (func $run)))
+  (export "wasi:cli/run@0.2.0" (instance $cli_run))
+"#;
+
+  /// Imports `wasi:http/types@0.2.0` as `$http-types` with `fields`, `request-options`,
+  /// `incoming-request`, `response-outparam`, and header/field methods for lightweight HTTP tests.
+  pub(crate) const WAT_HTTP_TYPES_FIELDS_IMPORT: &str = r#"
+  (import "wasi:http/types@0.2.0" (instance $http-types
+    (type $hdr-err-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable")))
+    (export "header-error" (type $hdr-err (eq $hdr-err-def)))
+    (export "fields" (type $fields (sub resource)))
+    (export "request-options" (type $req-opts (sub resource)))
+    (export "incoming-request" (type $inc-req (sub resource)))
+    (export "response-outparam" (type $resp-out (sub resource)))
+    (export "[constructor]fields" (func (result (own $fields))))
+    (export "[constructor]request-options" (func (result (own $req-opts))))
+    (export "[static]fields.from-list" (func (param "entries" (list (tuple string (list u8)))) (result (result (own $fields) (error $hdr-err)))))
+    (export "[method]fields.set" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list (list u8))) (result (result (error $hdr-err)))))
+    (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $hdr-err)))))
+    (export "[method]fields.entries" (func (param "self" (borrow $fields)) (result (list (tuple string (list u8))))))
+    (export "[method]incoming-request.headers" (func (param "self" (borrow $inc-req)) (result (own $fields))))
+  ))
+"#;
+
+  /// Exports `wasi:http/incoming-handler@0.2.0` lifting `$impl_inst "handle"` (requires `$http-types`).
+  pub(crate) const WAT_HTTP_INCOMING_HANDLER_EXPORT: &str = WASI_HTTP_INCOMING_EXPORT_WAT;
+
+  /// Builds a `wasi:otel/tracing@0.2.0-rc.2` WAT instance import, either defining `datetime`,
+  /// `key-value`, and `instrumentation-scope` inline (`shared_types = None`) or aliasing outer
+  /// `(dt, kv, scope)` types (`shared_types = Some(...)`).
+  pub(crate) fn wat_otel_tracing_import(instance_name: &str, shared_types: Option<(&str, &str, &str)>, with_outer_and_start: bool) -> String {
+    let type_preamble = match shared_types {
+      Some((dt, kv, scope)) => format!("    (alias outer 1 {dt} (type $tdt))\n    (alias outer 1 {kv} (type $tkv))\n    (alias outer 1 {scope} (type $tscope))"),
+      None => concat!(
+        "    (type $dt-def (record (field \"seconds\" u64) (field \"nanoseconds\" u32)))\n", "    (export \"datetime\" (type $tdt (eq $dt-def)))\n",
+        "    (type $kv-def (record (field \"key\" string) (field \"value\" string)))\n", "    (export \"key-value\" (type $tkv (eq $kv-def)))\n",
+        "    (type $scope-def (record (field \"name\" string) (field \"version\" (option string)) (field \"schema-url\" (option string)) (field \"attributes\" (list $tkv))))\n",
+        "    (export \"instrumentation-scope\" (type $tscope (eq $scope-def)))",
+      )
+      .to_owned(),
+    };
+    let extra_funcs = if with_outer_and_start { "\n    (export \"outer-span-context\" (func (result $ctx)))\n    (export \"on-start\" (func (param \"context\" $ctx)))" } else { "" };
+    format!(
+      r#"
+  (import "wasi:otel/tracing@0.2.0-rc.2" (instance {instance_name}
+{type_preamble}
+    (type $flags-def (flags "sampled"))
+    (export "trace-flags" (type $flags (eq $flags-def)))
+    (type $ctx-def (record (field "trace-id" string) (field "span-id" string) (field "trace-flags" $flags) (field "is-remote" bool) (field "trace-state" (list (tuple string string)))))
+    (export "span-context" (type $ctx (eq $ctx-def)))
+    (type $kind-def (enum "client" "server" "producer" "consumer" "internal"))
+    (export "span-kind" (type $kind (eq $kind-def)))
+    (type $ev-def (record (field "name" string) (field "time" $tdt) (field "attributes" (list $tkv))))
+    (export "event" (type $ev (eq $ev-def)))
+    (type $link-def (record (field "span-context" $ctx) (field "attributes" (list $tkv))))
+    (export "link" (type $link (eq $link-def)))
+    (type $status-def (variant (case "unset") (case "ok") (case "error" string)))
+    (export "status" (type $status (eq $status-def)))
+    (type $sd-def (record
+      (field "name" string) (field "span-context" $ctx) (field "parent-span-id" string) (field "span-kind" $kind)
+      (field "start-time" $tdt) (field "end-time" $tdt) (field "attributes" (list $tkv)) (field "events" (list $ev))
+      (field "links" (list $link)) (field "status" $status) (field "instrumentation-scope" $tscope)
+      (field "dropped-attributes" u32) (field "dropped-events" u32) (field "dropped-links" u32)
+    ))
+    (export "span-data" (type $sd (eq $sd-def))){extra_funcs}
+    (export "on-end" (func (param "span-data" $sd)))
+  ))
+"#
+    )
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use imp::{
-  GUEST_LIFTS_AND_EXPORT_WAT, HostImports, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, WASI_HTTP_TYPES_IMPORT_DECL, WASI_LOGGING_IMPORT_DECL, WasiHttpWatSpec, WasiKvWatSpec,
-  build_apply_calls_wasm, build_guest_component_wasm, build_static_plugin_wasm, build_wasi_http_responder_wasm, compile_plugin, compile_wasi_http_component, compile_wasi_kv_component,
-  escape_wat_bytes, mem_mod_wat,
+  GUEST_LIFTS_AND_EXPORT_WAT, HostImports, OK_EMPTY_BYTES_WAT, OK_UNIT_WAT, PluginSpec, REALLOC_WAT, WASI_HTTP_TYPES_IMPORT_DECL, WASI_LOGGING_IMPORT_DECL, WAT_CLI_RUN_EXPORT, WAT_CLI_STDERR,
+  WAT_CLI_STDIN, WAT_CLI_STDOUT, WAT_HTTP_CLI_STDERR, WAT_HTTP_CLI_STDOUT, WAT_HTTP_INCOMING_HANDLER_EXPORT, WAT_HTTP_TYPES_FIELDS_IMPORT, WAT_IO_ERROR, WAT_IO_POLL, WAT_STREAMS_OUT_BWF,
+  WasiHttpWatSpec, WasiKvWatSpec, build_apply_calls_wasm, build_guest_component_wasm, build_static_plugin_wasm, build_wasi_http_responder_wasm, compile_plugin, compile_wasi_http_component,
+  compile_wasi_kv_component, escape_wat_bytes, mem_mod_wat, wat_otel_tracing_import,
 };

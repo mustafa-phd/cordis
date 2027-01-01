@@ -156,13 +156,9 @@ pub(super) fn push_incoming_message(state: &mut WasmStoreState, message: BrokerM
   Ok((res, rx))
 }
 
-fn is_wasi_messaging_incoming_handler_iface(name: &str) -> bool {
-  name == "wasi:messaging/incoming-handler" || name == "wasi:messaging/incoming-handler@0.2.0-draft"
-}
-
 pub(super) fn find_incoming_handler_export(engine: &wasmtime::Engine, component: &wasmtime::component::Component) -> Option<(String, ComponentExportIndex)> {
   component.component_type().exports(engine).find_map(|(name, _)| {
-    if !is_wasi_messaging_incoming_handler_iface(name) {
+    if !super::inspect::is_wasi_messaging_incoming_handler(name) {
       return None;
     }
     let iface_idx = component.get_export_index(None, name)?;

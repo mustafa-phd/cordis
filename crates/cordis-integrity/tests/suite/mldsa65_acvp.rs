@@ -1,10 +1,12 @@
 use cordis_integrity::codec::decode_hex_bytes;
-use cordis_integrity::{IntegrityError, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65PublicKey, MlDsa65Signature};
+use cordis_integrity::{IntegrityError, ML_DSA_65_MAX_CONTEXT_LEN, ML_DSA_65_SEED_LEN, ML_DSA_65_SIGNATURE_LEN, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature};
 use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Verifier};
+use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use serde::Deserialize;
 
 const FIXTURE_JSON: &str = include_str!("../fixtures/mldsa65_acvp_sigver.json");
+const KEYGEN_FIXTURE_JSON: &str = include_str!("../fixtures/mldsa65_acvp_keygen.json");
+const SIGGEN_FIXTURE_JSON: &str = include_str!("../fixtures/mldsa65_acvp_siggen.json");
 const C_TILDE_LEN: usize = 48;
 const Z_POLY_BYTES: usize = 640;
 const K: usize = 6;
@@ -247,4 +249,109 @@ fn mldsa65_context_length_boundaries() {
     );
     assert!(!max_ref_pk.verify(&max_msg, max_sig.as_bytes(), &oversized_ctx), "fips204 verify must reject context len {oversized_len}");
   }
+}
+
+#[derive(Deserialize)]
+struct KeyGenFixture {
+  algorithm: String,
+  mode: String,
+  revision: String,
+  parameter_set: String,
+  vectors: Vec<KeyGenVector>,
+}
+
+#[derive(Deserialize)]
+struct KeyGenVector {
+  id: String,
+  source: String,
+  tg_id: u32,
+  tc_id: u32,
+  seed: String,
+  pk: String,
+  sk: String,
+}
+
+#[derive(Deserialize)]
+struct SigGenFixture {
+  algorithm: String,
+  mode: String,
+  revision: String,
+  parameter_set: String,
+  signature_interface: String,
+  pre_hash: String,
+  deterministic: bool,
+  vectors: Vec<SigGenVector>,
+}
+
+#[derive(Deserialize)]
+struct SigGenVector {
+  id: String,
+  source: String,
+  tg_id: u32,
+  tc_id: u32,
+  sk: String,
+  message: String,
+  context: String,
+  signature: String,
+}
+
+#[test]
+fn mldsa65_acvp_keygen_vectors_and_fips204_crosscheck() {
+  let fixture: KeyGenFixture = serde_json::from_str(KEYGEN_FIXTURE_JSON).expect("valid ML-DSA-65 keyGen ACVP JSON");
+  assert_eq!((fixture.algorithm.as_str(), fixture.mode.as_str(), fixture.revision.as_str(), fixture.parameter_set.as_str()), ("ML-DSA", "keyGen", "FIPS204", "ML-DSA-65"));
+  assert!(!fixture.vectors.is_empty());
+
+  for v in &fixture.vectors {
+    let seed: [u8; ML_DSA_65_SEED_LEN] = decode_hex_bytes(&v.seed).expect("seed hex").try_into().expect("32-byte seed");
+    let expected_pk = decode_hex_bytes(&v.pk).expect("pk hex");
+    let expected_sk = decode_hex_bytes(&v.sk).expect("sk hex");
+
+    let kp = MlDsa65Keypair::from_seed(&seed);
+    let actual_sk = kp.secret_key().try_to_bytes().expect("sk bytes");
+    assert_eq!(kp.public_key().as_bytes().as_slice(), expected_pk.as_slice(), "vector {} (source={}, tg={}, tc={}): pk mismatch", v.id, v.source, v.tg_id, v.tc_id);
+    assert_eq!(actual_sk.as_slice(), expected_sk.as_slice(), "vector {} (source={}, tg={}, tc={}): sk mismatch", v.id, v.source, v.tg_id, v.tc_id);
+
+    let (ref_pk, ref_sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    assert_eq!(ref_pk.into_bytes().as_slice(), expected_pk.as_slice(), "vector {}: fips204 pk mismatch", v.id);
+    assert_eq!(ref_sk.into_bytes().as_slice(), expected_sk.as_slice(), "vector {}: fips204 sk mismatch", v.id);
+  }
+}
+
+#[test]
+fn mldsa65_acvp_siggen_deterministic_vectors_and_fips204_crosscheck() {
+  let fixture: SigGenFixture = serde_json::from_str(SIGGEN_FIXTURE_JSON).expect("valid ML-DSA-65 sigGen ACVP JSON");
+  assert_eq!(
+    (
+      fixture.algorithm.as_str(),
+      fixture.mode.as_str(),
+      fixture.revision.as_str(),
+      fixture.parameter_set.as_str(),
+      fixture.signature_interface.as_str(),
+      fixture.pre_hash.as_str(),
+      fixture.deterministic
+    ),
+    ("ML-DSA", "sigGen", "FIPS204", "ML-DSA-65", "external", "pure", true)
+  );
+  assert!(!fixture.vectors.is_empty());
+
+  let (mut saw_empty_ctx, mut saw_max_ctx) = (false, false);
+  for v in &fixture.vectors {
+    let sk_bytes = decode_hex_bytes(&v.sk).expect("sk hex");
+    let msg = decode_hex_bytes(&v.message).expect("message hex");
+    let ctx = decode_hex_bytes(&v.context).expect("context hex");
+    let expected_sig = decode_hex_bytes(&v.signature).expect("signature hex");
+    saw_empty_ctx |= ctx.is_empty();
+    saw_max_ctx |= ctx.len() == ML_DSA_65_MAX_CONTEXT_LEN;
+
+    let sk = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("valid ML-DSA-65 sk");
+    let sig = sk.sign_deterministic(&msg, &ctx).expect("deterministic sign");
+    assert_eq!(sig.as_bytes().as_slice(), expected_sig.as_slice(), "vector {} (source={}, tg={}, tc={}): sig mismatch", v.id, v.source, v.tg_id, v.tc_id);
+    assert_eq!(sk.public_key().verify_strict(&msg, &sig, &ctx), Ok(()), "vector {}: generated sig must verify", v.id);
+
+    let ref_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes.try_into().expect("sk len")).expect("valid fips204 sk");
+    let ref_sig = ref_sk.try_sign_with_seed(&[0u8; ML_DSA_65_SEED_LEN], &msg, &ctx).expect("fips204 deterministic sign");
+    assert_eq!(ref_sig.as_slice(), expected_sig.as_slice(), "vector {}: fips204 sig mismatch", v.id);
+  }
+  assert!(saw_empty_ctx, "sigGen fixture must include an empty-context vector");
+  assert!(saw_max_ctx, "sigGen fixture must include a 255-byte-context vector");
 }

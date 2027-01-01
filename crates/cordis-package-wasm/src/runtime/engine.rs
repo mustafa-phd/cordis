@@ -383,7 +383,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
     return Ok(PluginPre::WasiMessagingHandler(wasi_cloud_messaging::WasiMessagingHandlerPre::new(instance_pre, handle_idx)));
   }
-  if component.component_type().exports(linker.engine()).any(|(name, _)| name == "wasi:cli/run" || name.starts_with("wasi:cli/run@0.2.")) {
+  if component.component_type().exports(linker.engine()).any(|(name, _)| super::inspect::is_wasi_cli_run(name)) {
     let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: wasi:cli/command component failed to link against host imports: {err}")))?;
     return Ok(PluginPre::WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre::new(instance_pre)?));
   }

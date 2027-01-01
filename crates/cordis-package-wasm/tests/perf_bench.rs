@@ -4,6 +4,9 @@
 #[path = "../../../tests/common_cfg_val.rs"]
 pub(crate) mod common_cfg_val;
 
+#[path = "../../../tests/common_wat.rs"]
+pub(crate) mod common_wat;
+
 #[allow(dead_code, unused_macros, unused_imports)]
 #[path = "suite/common.rs"]
 mod common;

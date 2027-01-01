@@ -93,13 +93,9 @@ macro_rules! wasi_http_field_ops {
   };
 }
 
-fn is_wasi_http_incoming_handler_iface(name: &str) -> bool {
-  name == "wasi:http/incoming-handler" || name.strip_prefix("wasi:http/incoming-handler@0.2.").is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit()))
-}
-
 pub(in super::super) fn find_incoming_handler_export(engine: &wasmtime::Engine, component: &wasmtime::component::Component) -> Option<(String, wasmtime::component::ComponentExportIndex)> {
   component.component_type().exports(engine).find_map(|(name, _)| {
-    if !is_wasi_http_incoming_handler_iface(name) {
+    if !super::super::inspect::is_wasi_http_incoming_handler(name) {
       return None;
     }
     let iface_idx = component.get_export_index(None, name)?;

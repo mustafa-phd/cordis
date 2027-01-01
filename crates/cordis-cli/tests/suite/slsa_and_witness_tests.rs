@@ -105,7 +105,7 @@ fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(err.contains("provenance") || err.contains("builder"), "{err}");
+  assert!(err.contains("builder.id") && err.contains("is not allowed"), "{err}");
 
   // Policy violation: wrong build type.
   let err = run_verify_wasm(&VerifyWasmOptions {
@@ -116,7 +116,7 @@ fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(err.contains("provenance") || err.contains("buildType"), "{err}");
+  assert!(err.contains("buildType") && err.contains("is not allowed"), "{err}");
 
   // Tampered provenance sidecar must fail verification (mutate first char of base64 DSSE signature).
   let mut dsse = cordis_package_wasm::DsseEnvelope::from_json(&std::fs::read_to_string(prov_path).unwrap()).unwrap();
@@ -126,7 +126,7 @@ fn cli_sign_and_verify_wasm_slsa_provenance_roundtrip_and_policy_rejection() {
   let bad_prov = dir.write_file("tampered.intoto.json", dsse.to_json().unwrap());
   let err = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&wasm_path), trust_keys: vec![ps(ts)], plugin_name: Some("plug".into()), provenance_path: Some(ps(&bad_prov)), ..Default::default() })
     .unwrap_err();
-  assert!(err.contains("provenance") || err.contains("signature") || err.contains("DSSE"), "{err}");
+  assert!(err.contains("signature or subject"), "{err}");
 }
 
 #[cfg(all(unix, feature = "builder"))]
@@ -250,8 +250,7 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ..Default::default()
   })
   .unwrap_err();
-  let err_low = err.to_ascii_lowercase();
-  assert!(err_low.contains("witness") || err_low.contains("quorum") || err_low.contains("verification failed"), "{err}");
+  assert!(err.contains("ML-DSA-65 signature"), "expected quorum rejection, got: {err}");
 
   // Revoked witness key in TrustStore must fail 2-of-2 quorum.
   let mut rev_ts = TrustStore::new();
@@ -270,8 +269,108 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ..Default::default()
   })
   .unwrap_err();
-  let err_low = err.to_ascii_lowercase();
-  assert!(err_low.contains("witness") || err_low.contains("quorum") || err_low.contains("revoked") || err_low.contains("verification failed"), "{err}");
+  assert!(err.contains("is revoked"), "expected revoked witness error, got: {err}");
+
+  // Mismatched origin must be rejected with exact OriginMismatch error.
+  let origin_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some("example.com/cordis/wrong-origin".into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path), ps(&w2_kg.public_key_path)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(origin_err.contains("origin mismatch"), "expected origin mismatch error, got: {origin_err}");
+
+  // Malformed checkpoint file must be rejected with invalid checkpoint error.
+  let bad_cp_path = dir.write_file("malformed.checkpoint.sig", b"\xff\xfe\xfdnot-a-checkpoint");
+  let malformed_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    sig_path: Some(ps(&bad_cp_path)),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(malformed_err.contains("invalid checkpoint"), "expected invalid checkpoint error, got: {malformed_err}");
+
+  // Tampered witness cosignature must fail 2-of-2 quorum.
+  let orig_cp = cordis_integrity::LedgerCheckpoint::from_postcard(&std::fs::read(&signed.signature_path).unwrap()).unwrap();
+  let tampered_cp = orig_cp.clone();
+  let mut bad_cosig = tampered_cp.cosignatures()[0].clone();
+  let mut bad_sig_bytes = *bad_cosig.signature.as_bytes();
+  bad_sig_bytes[0] ^= 0xFF;
+  bad_cosig.signature = cordis_integrity::MlDsa65Signature::from_bytes(bad_sig_bytes);
+  let mut rebuilt_tampered = ledger
+    .sign_checkpoint_for_origin(
+      &cordis_integrity::MlDsa65SecretKey::try_from_slice(&{
+        let raw = std::fs::read(&cp_kg.secret_key_path).unwrap();
+        let (_, rest) = raw.split_at(raw.len() - cordis_integrity::ML_DSA_65_SECRET_KEY_LEN);
+        rest.to_vec()
+      })
+      .unwrap(),
+      origin,
+    )
+    .unwrap();
+  rebuilt_tampered.add_cosignature(bad_cosig).unwrap();
+  rebuilt_tampered.add_cosignature(orig_cp.cosignatures()[1].clone()).unwrap();
+  let tampered_cp_path = dir.write_file("tampered-cosig.sig", rebuilt_tampered.to_postcard().unwrap());
+  let tamper_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    sig_path: Some(ps(&tampered_cp_path)),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path), ps(&w2_kg.public_key_path)],
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(tamper_err.contains("ML-DSA-65 signature"), "expected tampered cosignature rejection, got: {tamper_err}");
+
+  // Exceeded max_witness_skew must reject cosignature whose timestamp is far in the past.
+  let w1_sk = {
+    let raw = std::fs::read(&w1_kg.secret_key_path).unwrap();
+    cordis_integrity::MlDsa65SecretKey::try_from_slice(&raw[raw.len() - cordis_integrity::ML_DSA_65_SECRET_KEY_LEN..]).unwrap()
+  };
+  let mut stale_cp = ledger
+    .sign_checkpoint_for_origin(
+      &{
+        let raw = std::fs::read(&cp_kg.secret_key_path).unwrap();
+        cordis_integrity::MlDsa65SecretKey::try_from_slice(&raw[raw.len() - cordis_integrity::ML_DSA_65_SECRET_KEY_LEN..]).unwrap()
+      },
+      origin,
+    )
+    .unwrap();
+  let stale_cosig = cordis_integrity::WitnessCosignature::sign(&w1_sk, "witness-alpha", 1_000_000, &stale_cp).unwrap();
+  stale_cp.add_cosignature(stale_cosig).unwrap();
+  stale_cp.add_cosignature(orig_cp.cosignatures()[1].clone()).unwrap();
+  let stale_cp_path = dir.write_file("stale-skew.sig", stale_cp.to_postcard().unwrap());
+  // Without max_witness_skew, the stale-timestamp cosignature is cryptographically valid.
+  run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    sig_path: Some(ps(&stale_cp_path)),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path), ps(&w2_kg.public_key_path)],
+    max_witness_skew: None,
+    ..Default::default()
+  })
+  .unwrap();
+  // With max_witness_skew=60, the stale cosignature is excluded and 2-of-2 quorum fails.
+  let skew_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    sig_path: Some(ps(&stale_cp_path)),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 2,
+    witness_trust_keys: vec![ps(&w1_kg.public_key_path), ps(&w2_kg.public_key_path)],
+    max_witness_skew: Some(60),
+    ..Default::default()
+  })
+  .unwrap_err();
+  assert!(skew_err.contains("ML-DSA-65 signature verification failed"), "expected exceeded skew rejection, got: {skew_err}");
 
   // Split-view conflict detection via persistent PosixWitnessStore:
   // A conflicting ledger of the same size with different content must be rejected by the witness!
@@ -290,7 +389,7 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(fork_err.contains("conflict") || fork_err.contains("split-view") || fork_err.contains("inconsistent"), "expected split-view conflict error, got: {fork_err}");
+  assert!(fork_err.contains("rejected checkpoint (inconsistent)"), "expected split-view conflict error, got: {fork_err}");
 
   // Tampered hash tile detection (partial 5-entry tile lives in the tile WAL).
   let tile_store_ro = cordis_integrity::PosixTileStore::new(&tile_dir).unwrap();
@@ -308,7 +407,7 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(tile_err.contains("tile") || tile_err.contains("root") || tile_err.contains("inclusion"), "expected hash tile error, got: {tile_err}");
+  assert!(tile_err.contains("verify tile store root failed"), "expected hash tile error, got: {tile_err}");
   if let Some(parent) = hash_tile_path.parent() {
     std::fs::create_dir_all(parent).unwrap();
   }
@@ -331,7 +430,7 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(data_err.contains("data tile") || data_err.contains("mismatch") || data_err.contains("corrupt"), "expected data tile error, got: {data_err}");
+  assert!(data_err.contains("data tile"), "expected data tile error, got: {data_err}");
 
   // Sanity check: unrelated keypair cannot verify checkpoint.
   let other_kp = MlDsa65Keypair::generate().unwrap();
@@ -375,7 +474,7 @@ fn cli_verify_wasm_binds_slsa_subject_name_and_accepts_multi_subject() {
     ..Default::default()
   })
   .unwrap_err();
-  assert!(err.contains("provenance") || err.contains("subject"), "expected subject mismatch error, got: {err}");
+  assert!(err.contains("in-toto subject \"plug\" not found"), "expected subject mismatch error, got: {err}");
 
   // 2. Multi-subject in-toto statement containing verified plugin name must succeed.
   let provenance = SlsaProvenanceV1 {
@@ -488,8 +587,7 @@ fn cli_verify_ledger_witness_directory_roles_and_min_witnesses_zero() {
     ..Default::default()
   })
   .unwrap_err();
-  let rev_low = rev_err.to_ascii_lowercase();
-  assert!(rev_low.contains("revoked") || rev_low.contains("verification failed") || rev_low.contains("checkpoint"), "unexpected error: {rev_err}");
+  assert!(rev_err.contains("is revoked"), "expected revoked error, got: {rev_err}");
 
   // 5. Untrusted primary key preserves "checkpoint signed by untrusted key ..." error format.
   let other_kp = MlDsa65Keypair::generate().unwrap();

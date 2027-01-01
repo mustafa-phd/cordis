@@ -1,12 +1,19 @@
 use std::collections::BTreeMap;
 
-use cordis_integrity::{KeyRoles, MlDsa65Keypair, TrustStore};
+use cordis_integrity::{KeyRoles, MAX_DSSE_ENVELOPE_BYTES, MlDsa65Keypair, TrustStore};
 use cordis_package_wasm::{
-  CompileOptions, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, SlsaProvenancePolicy, WasmPluginLoader, WasmResourceLimits, WasmSource, WasmTrustPolicy, encode_wasm_envelope, sign_wasm_artifact,
-  sign_wasm_slsa_provenance, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  CompileOptions, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, SlsaProvenancePolicy, WasmHostError, WasmPluginLoader, WasmResourceLimits, WasmSource, WasmTrustPolicy, encode_wasm_envelope,
+  sign_wasm_artifact, sign_wasm_slsa_provenance, verify_wasm_slsa_provenance, verify_wasm_slsa_provenance_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 
 use super::common::{TempDir, build_static_plugin_wasm};
+
+fn unwrap_err_inner(mut err: &WasmHostError) -> &WasmHostError {
+  while let WasmHostError::Plugin { source, .. } = err {
+    err = source.as_ref();
+  }
+  err
+}
 
 #[test]
 fn slsa_provenance_sign_verify_roundtrip_and_tamper_rejection() {
@@ -26,30 +33,53 @@ fn slsa_provenance_sign_verify_roundtrip_and_tamper_rejection() {
   // Policy violation: mismatched builder ID.
   let bad_builder = SlsaProvenancePolicy::new().allow_builder("https://other.example.com/builder");
   let err = verify_wasm_slsa_provenance(&trust, &wasm, &dsse, Some("demo-plugin"), &bad_builder).unwrap_err();
-  assert!(err.to_string().contains("builder") || err.to_string().contains("policy") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("builder.id") && reason.contains("is not allowed")), "unexpected error: {err}");
 
   // Policy violation: mismatched build type.
-  let bad_type = SlsaProvenancePolicy::new().allow_build_type("https://other.example.com/build@v9");
+  let bad_type = SlsaProvenancePolicy::new().allow_builder("https://ci.example.com/builder/v1").allow_build_type("https://other.example.com/build@v9");
   let err = verify_wasm_slsa_provenance(&trust, &wasm, &dsse, Some("demo-plugin"), &bad_type).unwrap_err();
-  assert!(err.to_string().contains("buildType") || err.to_string().contains("policy") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("buildType") && reason.contains("is not allowed")), "unexpected error: {err}");
 
   // Tampered WASM bytes must fail subject digest verification.
   let mut tampered = wasm.clone();
   tampered.push(0x00);
   let err = verify_wasm_slsa_provenance(&trust, &tampered, &dsse, Some("demo-plugin"), &policy).unwrap_err();
-  assert!(err.to_string().contains("digest") || err.to_string().contains("subject") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("digest mismatch")), "unexpected error: {err}");
+
+  // Mismatched plugin_name must fail in-toto subject lookup.
+  let err = verify_wasm_slsa_provenance(&trust, &wasm, &dsse, Some("other-plugin"), &policy).unwrap_err();
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("in-toto subject \"other-plugin\" not found")), "unexpected error: {err}");
+
+  // Forged DSSE PAE payloadType swap must fail envelope PAE signature verification.
+  let mut forged_type = dsse.clone();
+  forged_type.payload_type = "application/vnd.in-toto+json;forged=1".to_owned();
+  let err = verify_wasm_slsa_provenance(&trust, &wasm, &forged_type, Some("demo-plugin"), &policy).unwrap_err();
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason == "SLSA provenance signature or subject verification failed"), "unexpected error: {err}");
 
   // Key lacking WASM_PLUGIN role must be rejected.
   let mut wrong_role = TrustStore::new();
   wrong_role.insert_with_roles(kp.public_key().clone(), KeyRoles::CHECKPOINT).unwrap();
   let err = verify_wasm_slsa_provenance(&wrong_role, &wasm, &dsse, Some("demo-plugin"), &policy).unwrap_err();
-  assert!(err.to_string().contains("role") || err.to_string().contains("WASM_PLUGIN"), "unexpected error: {err}");
+  assert!(
+    matches!(err, WasmHostError::UnauthorizedKeyRole { key_id: k, required, actual } if k == key_id && required == KeyRoles::WASM_PLUGIN && actual == KeyRoles::CHECKPOINT),
+    "unexpected error: {err}"
+  );
 
   // Revoked key must be rejected.
   let mut revoked = trust.clone();
   revoked.revoke(key_id);
   let err = verify_wasm_slsa_provenance(&revoked, &wasm, &dsse, Some("demo-plugin"), &policy).unwrap_err();
-  assert!(err.to_string().to_ascii_lowercase().contains("revoked"), "unexpected error: {err}");
+  assert!(matches!(err, WasmHostError::RevokedKey { key_id: k } if k == key_id), "unexpected error: {err}");
+
+  // Key validity window boundaries via verify_wasm_slsa_provenance_at.
+  let mut windowed = TrustStore::new();
+  windowed.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::WASM_PLUGIN).unwrap();
+  verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 1_000).unwrap();
+  verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 2_000).unwrap();
+  let early = verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 999).unwrap_err();
+  assert!(matches!(early, WasmHostError::SignatureNotYetValid { key_id: k, not_before: 1_000, now: 999 } if k == key_id), "unexpected error: {early}");
+  let expired = verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 2_001).unwrap_err();
+  assert!(matches!(expired, WasmHostError::SignatureExpired { key_id: k, expires_at: 2_000, now: 2_001 } if k == key_id), "unexpected error: {expired}");
 }
 
 #[tokio::test]
@@ -72,12 +102,20 @@ async fn slsa_provenance_loader_enforcement_caching_revocation_and_ledger_events
 
   // 1. Missing .wasm.intoto.json sidecar must fail and record a wasm.rejected ledger event.
   let missing_err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("expected missing provenance error");
-  assert!(missing_err.to_string().contains("provenance") || missing_err.to_string().contains("intoto"), "unexpected error: {missing_err}");
+  assert!(matches!(unwrap_err_inner(&missing_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.starts_with("missing SLSA provenance sidecar ")), "unexpected error: {missing_err}");
   assert!(loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+
+  // 1b. Oversized .wasm.intoto.json sidecar exceeding MAX_DSSE_ENVELOPE_BYTES must fail with FileTooLarge.
+  let prov_path = wasm_provenance_sidecar_path(&wasm_path);
+  std::fs::write(&prov_path, vec![b' '; MAX_DSSE_ENVELOPE_BYTES + 1]).unwrap();
+  let oversized_err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("expected oversized provenance error");
+  assert!(
+    matches!(unwrap_err_inner(&oversized_err), WasmHostError::FileTooLarge { actual_bytes, max_bytes, .. } if *actual_bytes > MAX_DSSE_ENVELOPE_BYTES as u64 && *max_bytes == MAX_DSSE_ENVELOPE_BYTES),
+    "unexpected error: {oversized_err}"
+  );
 
   // 2. Write valid .wasm.intoto.json sidecar -> compile succeeds (twice, exercising cache hit).
   let dsse = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
-  let prov_path = wasm_provenance_sidecar_path(&wasm_path);
   std::fs::write(&prov_path, dsse.to_json().unwrap()).unwrap();
 
   let c1 = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.unwrap().expect("compiled");
@@ -97,7 +135,7 @@ async fn slsa_provenance_loader_enforcement_caching_revocation_and_ledger_events
     .await
     .err()
     .expect("expected provenance policy error");
-  assert!(pol_err.to_string().contains("provenance") || pol_err.to_string().contains("builder") || pol_err.to_string().contains("SLSA"), "unexpected error: {pol_err}");
+  assert!(matches!(unwrap_err_inner(&pol_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("builder.id") && reason.contains("is not allowed")), "unexpected error: {pol_err}");
   assert!(loader.ledger_snapshot().total_count() > count_before);
 
   // 5. Symlinked .wasm.intoto.json sidecar must be rejected on Unix.
@@ -108,8 +146,9 @@ async fn slsa_provenance_loader_enforcement_caching_revocation_and_ledger_events
     std::fs::remove_file(&prov_path).unwrap();
     std::os::unix::fs::symlink(&target, &prov_path).unwrap();
     let sym_err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("expected symlink error");
+    assert!(matches!(unwrap_err_inner(&sym_err), WasmHostError::Io { .. }), "expected confined IO symlink error, got: {sym_err}");
     let sym_msg = sym_err.to_string().to_ascii_lowercase();
-    assert!(sym_msg.contains("symlink") || sym_msg.contains("symbolic link"), "expected symlink rejection, got: {sym_err}");
+    assert!(sym_msg.contains("symbolic link"), "expected symlink rejection, got: {sym_err}");
   }
 
   // 6. Revoking signer key in updated loader trust store rejects previously-verified provenance.
@@ -117,7 +156,7 @@ async fn slsa_provenance_loader_enforcement_caching_revocation_and_ledger_events
   revoked_trust.revoke(key_id);
   let revoked_loader = loader.with_trust_store(revoked_trust);
   let rev_err = revoked_loader.compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env).with_provenance(dsse)).await.err().expect("expected revocation error");
-  assert!(rev_err.to_string().to_ascii_lowercase().contains("revoked"), "expected revocation error, got: {rev_err}");
+  assert!(matches!(unwrap_err_inner(&rev_err), WasmHostError::RevokedKey { key_id: k } if *k == key_id), "expected revocation error, got: {rev_err}");
 }
 
 #[tokio::test]
@@ -149,7 +188,7 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   let prov_revoked_loader = loader.clone().with_trust_store(prov_revoked_trust);
   let before_rev = prov_revoked_loader.ledger_snapshot().total_count();
   let rev_err = prov_revoked_loader.into_component(compiled.clone(), ComponentOptions::default()).err().expect("revoked provenance signer must be rejected");
-  assert!(rev_err.to_string().to_ascii_lowercase().contains("revoked"), "expected revoked error, got: {rev_err}");
+  assert!(matches!(unwrap_err_inner(&rev_err), WasmHostError::RevokedKey { key_id: k } if *k == prov_key_id), "expected revoked error, got: {rev_err}");
   assert!(prov_revoked_loader.ledger_snapshot().total_count() > before_rev);
   assert!(prov_revoked_loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
 
@@ -160,7 +199,7 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   let prov_expired_loader = loader.clone().with_trust_store(prov_expired_trust);
   let before_exp = prov_expired_loader.ledger_snapshot().total_count();
   let exp_err = prov_expired_loader.into_component(compiled.clone(), ComponentOptions::default()).err().expect("expired provenance signer must be rejected");
-  assert!(exp_err.to_string().to_ascii_lowercase().contains("expired"), "expected expired error, got: {exp_err}");
+  assert!(matches!(unwrap_err_inner(&exp_err), WasmHostError::SignatureExpired { key_id: k, expires_at: 1, .. } if *k == prov_key_id), "expected expired error, got: {exp_err}");
   assert!(prov_expired_loader.ledger_snapshot().total_count() > before_exp);
 
   // 4. Switching to a stricter loader SlsaProvenancePolicy must reject cached into_component and log wasm.rejected.
@@ -168,7 +207,10 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   let stricter_loader = loader.clone().with_provenance_policy(stricter_policy);
   let before_pol = stricter_loader.ledger_snapshot().total_count();
   let pol_err = stricter_loader.into_component(compiled.clone(), ComponentOptions::default()).err().expect("policy change must reject cached plugin");
-  assert!(pol_err.to_string().contains("policy"), "expected policy mismatch error, got: {pol_err}");
+  assert!(
+    matches!(unwrap_err_inner(&pol_err), WasmHostError::IntegrityMismatch { reason, .. } if reason == "SLSA provenance policy changed since plugin was compiled"),
+    "expected policy mismatch error, got: {pol_err}"
+  );
   assert!(stricter_loader.ledger_snapshot().total_count() > before_pol);
 
   // 5. A plugin compiled on a loader WITHOUT provenance policy must fail if passed to a loader WITH provenance policy.
@@ -176,7 +218,10 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   let no_prov_compiled = no_prov_loader.compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env)).await.unwrap().expect("compiled without provenance");
   let before_missing = loader.ledger_snapshot().total_count();
   let missing_err = loader.into_component(no_prov_compiled, ComponentOptions::default()).err().expect("plugin without provenance must be rejected");
-  assert!(missing_err.to_string().contains("provenance"), "expected missing provenance error, got: {missing_err}");
+  assert!(
+    matches!(unwrap_err_inner(&missing_err), WasmHostError::IntegrityMismatch { reason, .. } if reason == "SLSA provenance policy is configured but cached plugin has no verified provenance attestation"),
+    "expected missing provenance error, got: {missing_err}"
+  );
   assert!(loader.ledger_snapshot().total_count() > before_missing);
 
   // 6. Revoking artifact signer while provenance signer stays valid still fails.
@@ -184,7 +229,7 @@ async fn slsa_provenance_cached_plugin_revalidates_on_into_component() {
   revoked_art_trust.revoke(artifact_key_id);
   let revoked_art_loader = loader.with_trust_store(revoked_art_trust);
   let art_err = revoked_art_loader.into_component(compiled, ComponentOptions::default()).err().expect("revoked artifact signer must fail");
-  assert!(art_err.to_string().to_ascii_lowercase().contains("revoked"), "expected artifact revocation error, got: {art_err}");
+  assert!(matches!(unwrap_err_inner(&art_err), WasmHostError::RevokedKey { key_id: k } if *k == artifact_key_id), "expected artifact revocation error, got: {art_err}");
 }
 
 #[tokio::test]
@@ -208,7 +253,7 @@ async fn slsa_provenance_loader_binds_subject_name_and_accepts_multi_subject() {
     .await
     .err()
     .expect("mismatched single-subject provenance name must be rejected");
-  assert!(err.to_string().contains("subject") || err.to_string().contains("provenance") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("in-toto subject \"plug\" not found")), "unexpected error: {err}");
   assert!(loader.ledger_snapshot().total_count() > before);
 
   // 2. Multi-subject in-toto statement containing the verified plugin name succeeds.
@@ -233,5 +278,5 @@ async fn slsa_provenance_loader_binds_subject_name_and_accepts_multi_subject() {
     .await
     .err()
     .expect("multi-subject provenance must reject unattested plugin name");
-  assert!(err.to_string().contains("subject") || err.to_string().contains("provenance") || err.to_string().contains("SLSA"), "unexpected error: {err}");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("in-toto subject \"unlisted-plugin\" not found")), "unexpected error: {err}");
 }
