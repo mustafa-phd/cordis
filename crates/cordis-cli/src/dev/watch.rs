@@ -424,7 +424,7 @@ async fn spawn_config_watcher(fs: &Fs, config_path: &str, fs_debounce_ms: u64, t
         && !rel.contains(['/', '\\'])
         && (rel == file_name || (!stem.is_empty() && rel.strip_prefix(&stem).is_some_and(|r| r.starts_with('.') && (r.ends_with(".yml") || r.ends_with(".yaml") || r.ends_with(".json")))))
     }));
-    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false };
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false, ..Default::default() };
     push_dir_watcher(&mut ws, fs, &canon_dir, opts, (tx, overflow), DevWatchEvent::ConfigReload).await;
   }
   ws
@@ -470,7 +470,7 @@ async fn spawn_plugin_watchers(
   for (sp, (src_canon, wit_canon)) in specs.iter().zip(canonicals) {
     if let Some(ref canon) = src_canon {
       let filter = crate::builder::try_source_watch_filter(sp.toolchain, &sp.watch, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
-      let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true };
+      let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true, ..Default::default() };
       push_dir_watcher(&mut ws, fs, canon, opts, (tx, overflow), DevWatchEvent::Plugin(sp.id.clone())).await;
     }
     if let Some((is_dir, wc)) = wit_canon {
@@ -493,12 +493,12 @@ async fn spawn_plugin_watchers(
   }
   for (wit_dir, ids) in ext_wit_dirs {
     let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| !is_dir && Path::new(rel).extension().is_some_and(|e| e.eq_ignore_ascii_case("wit"))));
-    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true };
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: true, ..Default::default() };
     push_dir_watcher_events(&mut ws, fs, &wit_dir, opts, (tx, overflow), ids.into_iter().map(DevWatchEvent::Plugin).collect()).await;
   }
   for ((parent, fname), ids) in ext_wit_files {
     let filter = WatchFilter::Predicate(Arc::new(move |rel: &str, is_dir: bool| !is_dir && !rel.contains(['/', '\\']) && rel == fname));
-    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false };
+    let opts = WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter), recursive: false, ..Default::default() };
     push_dir_watcher_events(&mut ws, fs, &parent, opts, (tx, overflow), ids.into_iter().map(DevWatchEvent::Plugin).collect()).await;
   }
   Ok(ws)

@@ -178,7 +178,7 @@ impl WasmHmr {
           || t.rsplit('/').next().and_then(Self::sidecar_manifest_wasm_name).is_some())
     }));
     let d_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
-    WatchOptions { filter: Some(filter), debounce_ms: Some((d_ms / 4).clamp(10, 40).min(d_ms.max(1))), recursive: true }
+    WatchOptions { filter: Some(filter), debounce_ms: Some((d_ms / 4).clamp(10, 40).min(d_ms.max(1))), recursive: true, ..Default::default() }
   }
   fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Result<Arc<Watcher>, HmrError> {
     let (tx, overflow) = self.ensure_debounce_sender()?;

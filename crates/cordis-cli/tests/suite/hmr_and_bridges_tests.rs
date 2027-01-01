@@ -1524,7 +1524,12 @@ crate::common::mt_test!(dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly, async 
   let out_watcher = watch_fs
     .watch_async_with(
       out_url,
-      cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))), recursive: true },
+      cordis_fs::WatchOptions {
+        debounce_ms: Some(10),
+        filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))),
+        recursive: true,
+        ..Default::default()
+      },
     )
     .await
     .unwrap();

@@ -1340,7 +1340,12 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   let log_watcher = watch_fs
     .watch_with(
       log_url,
-      cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))), recursive: true },
+      cordis_fs::WatchOptions {
+        debounce_ms: Some(10),
+        filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))),
+        recursive: true,
+        ..Default::default()
+      },
     )
     .unwrap();
   let (log_ready_tx, log_ready_rx) = std::sync::mpsc::channel::<()>();
