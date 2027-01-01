@@ -309,11 +309,13 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
       assert!(resp.body.len() < expected.len());
     }
   }
+  let get_br = send_ae(&server, "/large", "br").await;
   let head = send(&server, TestRequest::head("/large").header("Accept-Encoding", "br")).await;
   assert_eq!(
-    (head.status, head.headers().contains("content-encoding"), head.header("content-length").as_deref(), head.body.is_empty()),
-    (200, false, Some(large_payload.len().to_string().as_str()), true)
+    (head.status, head.header("content-encoding").as_deref(), head.header("etag").as_deref(), head.header("content-length").as_deref(), head.body.is_empty()),
+    (200, Some("br"), Some("W/\"large-v1\""), Some(get_br.body.len().to_string().as_str()), true)
   );
+  assert!(head.header("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
 
   let fb_in = Bytes::from(large_payload.clone());
   let fb_out = std::thread::spawn(move || {
@@ -3549,5 +3551,151 @@ async fn exact_length_stream_polls_inner_stream_to_eof() {
     let body = inject_raw(&srv, "GET", path, &[]).await.body.into_bytes().await.unwrap();
     assert_eq!(body.as_ref(), b"hello", "{path}");
   }
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn head_compression_etag_parity_uncompressed_and_streaming_behavior() {
+  use cordis_server::etag::{self, EtagConfig};
+
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() };
+  })
+  .await;
+  let _etag = etag::register(&ctx, EtagConfig::new().with_weak(false)).unwrap();
+
+  let payload = "head-compression-etag-parity-payload-".repeat(64);
+  let small_payload = "short-body";
+  let payload_c = payload.clone();
+  get_sync(&server, &ctx, "/doc", move |_, res| {
+    res.text(payload_c.clone());
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/small", move |_, res| {
+    res.text(small_payload);
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/empty", |_, res| {
+    res.status(200).set_header("content-type", "text/plain; charset=utf-8").bytes(Bytes::new());
+    Ok(())
+  });
+
+  // Compressed HEAD 200 matches GET 200 weak ETag, Content-Encoding, Vary, and compressed Content-Length.
+  let get_gz = send_ae(&server, "/doc", "gzip").await;
+  let head_gz = send(&server, TestRequest::head("/doc").header("Accept-Encoding", "gzip")).await;
+  assert_eq!(get_gz.status, 200);
+  assert_eq!(head_gz.status, 200);
+  assert!(head_gz.body.is_empty());
+  assert_eq!(get_gz.header("content-encoding").as_deref(), Some("gzip"));
+  assert_eq!(head_gz.header("content-encoding"), get_gz.header("content-encoding"));
+  assert_eq!(head_gz.header("vary"), get_gz.header("vary"));
+  assert!(head_gz.header("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
+  let etag_gz = get_gz.header("etag").expect("GET gzip ETag");
+  assert!(etag_gz.starts_with("W/\""), "expected weak ETag for compressed GET, got {etag_gz}");
+  assert_eq!(head_gz.header("etag").as_deref(), Some(etag_gz.as_str()));
+  let compressed_len = get_gz.body.len();
+  assert!(compressed_len < payload.len());
+  assert_eq!(get_gz.header("content-length").as_deref(), Some(compressed_len.to_string().as_str()));
+  assert_eq!(head_gz.header("content-length").as_deref(), Some(compressed_len.to_string().as_str()));
+  assert_eq!(decompress_all(CompressionEncoding::Gzip, get_gz.body()), payload.as_bytes());
+
+  // 304 Not Modified on HEAD remains untouched by compression.
+  let head_304 = send(&server, TestRequest::head("/doc").header("Accept-Encoding", "gzip").header("If-None-Match", &etag_gz)).await;
+  assert_eq!(head_304.status, 304);
+  assert!(head_304.body.is_empty());
+  assert_eq!(head_304.header("content-encoding"), None);
+  assert_eq!(head_304.header("content-length"), None);
+  assert!(head_304.header("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
+
+  // Uncompressed HEAD (no Accept-Encoding or Accept-Encoding: identity) keeps strong ETag and uncompressed length.
+  let get_plain = send_get(&server, "/doc").await;
+  let strong_etag = get_plain.header("etag").expect("GET uncompressed ETag");
+  assert!(strong_etag.starts_with('"'), "expected strong ETag for uncompressed GET, got {strong_etag}");
+  for req in [TestRequest::head("/doc"), TestRequest::head("/doc").header("Accept-Encoding", "identity")] {
+    let head_plain = send(&server, req).await;
+    assert_eq!(head_plain.status, 200);
+    assert!(head_plain.body.is_empty());
+    assert_eq!(head_plain.header("etag").as_deref(), Some(strong_etag.as_str()));
+    assert_eq!(head_plain.header("content-encoding"), None);
+    assert_eq!(head_plain.header("vary"), None);
+    assert_eq!(head_plain.header("content-length").as_deref(), Some(payload.len().to_string().as_str()));
+  }
+
+  // Below compression threshold keeps strong ETag and uncompressed length even with Accept-Encoding: gzip.
+  let head_small = send(&server, TestRequest::head("/small").header("Accept-Encoding", "gzip")).await;
+  assert_eq!(head_small.status, 200);
+  assert!(head_small.body.is_empty());
+  assert!(head_small.header("etag").is_some_and(|e| e.starts_with('"')));
+  assert_eq!(head_small.header("content-encoding"), None);
+  assert_eq!(head_small.header("vary"), None);
+  assert_eq!(head_small.header("content-length").as_deref(), Some(small_payload.len().to_string().as_str()));
+
+  // Empty HEAD remains untouched by compression.
+  let head_empty = send(&server, TestRequest::head("/empty").header("Accept-Encoding", "gzip")).await;
+  assert_eq!(head_empty.status, 200);
+  assert!(head_empty.body.is_empty());
+  assert_eq!(head_empty.header("content-encoding"), None);
+  assert_eq!(head_empty.header("vary"), None);
+
+  // Streaming HEAD: compressed clears Content-Length to None and drops stream without draining; uncompressed preserves Content-Length.
+  let polled_portable = Arc::new(AtomicBool::new(false));
+  let polled_native = Arc::new(AtomicBool::new(false));
+  let dropped_portable = Arc::new(AtomicBool::new(false));
+  let dropped_native = Arc::new(AtomicBool::new(false));
+
+  struct TrackStream<T> {
+    polled: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    _marker: std::marker::PhantomData<T>,
+  }
+  impl<T> Drop for TrackStream<T> {
+    fn drop(&mut self) {
+      self.dropped.store(true, Ordering::SeqCst);
+    }
+  }
+  impl<T> Stream for TrackStream<T> {
+    type Item = Result<T, ServerError>;
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
+      self.polled.store(true, Ordering::SeqCst);
+      Poll::Ready(None)
+    }
+  }
+
+  let (pp, dp) = (Arc::clone(&polled_portable), Arc::clone(&dropped_portable));
+  get_sync(&server, &ctx, "/stream-portable", move |_, res| {
+    res.set_header("content-type", "text/plain; charset=utf-8").set_header("content-length", "2048").stream(Box::pin(TrackStream::<Bytes> {
+      polled: Arc::clone(&pp),
+      dropped: Arc::clone(&dp),
+      _marker: std::marker::PhantomData,
+    }));
+    Ok(())
+  });
+  let (pn, dn) = (Arc::clone(&polled_native), Arc::clone(&dropped_native));
+  get_sync(&server, &ctx, "/stream-native", move |_, res| {
+    let s: BoxNativeByteStream = Box::pin(TrackStream::<NativeBytes> { polled: Arc::clone(&pn), dropped: Arc::clone(&dn), _marker: std::marker::PhantomData });
+    res.set_header("content-type", "text/plain; charset=utf-8").set_header("content-length", "2048").native_stream(s);
+    Ok(())
+  });
+
+  for (path, polled, dropped) in [("/stream-portable", &polled_portable, &dropped_portable), ("/stream-native", &polled_native, &dropped_native)] {
+    let inj = inject_raw(&server, "HEAD", path, &[("accept-encoding", "gzip")]).await;
+    assert_eq!(inj.status, 200, "{path}");
+    assert_eq!(inj.headers.get_joined("content-encoding").as_deref(), Some("gzip"), "{path}");
+    assert!(inj.headers.get_joined("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")), "{path}");
+    assert_eq!(inj.headers.get_joined("content-length"), None, "{path}");
+    assert!(matches!(inj.body, FinalizedBody::Head { content_length: None }), "{path}: expected FinalizedBody::Head {{ content_length: None }}");
+    assert!(dropped.load(Ordering::SeqCst), "{path}: stream should be dropped");
+    assert!(!polled.load(Ordering::SeqCst), "{path}: stream must not be drained on HEAD");
+
+    dropped.store(false, Ordering::SeqCst);
+    let inj_plain = inject_raw(&server, "HEAD", path, &[]).await;
+    assert_eq!(inj_plain.status, 200, "{path} plain");
+    assert_eq!(inj_plain.headers.get_joined("content-encoding"), None, "{path} plain");
+    assert!(matches!(inj_plain.body, FinalizedBody::Head { content_length: Some(2048) }), "{path} plain");
+    assert!(dropped.load(Ordering::SeqCst), "{path} plain: stream should be dropped");
+    assert!(!polled.load(Ordering::SeqCst), "{path} plain: stream must not be drained on HEAD");
+  }
+
   dispose(&ctx).await;
 }
