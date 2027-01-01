@@ -2,6 +2,7 @@ mod auth;
 mod client;
 
 pub use auth::{default_docker_config_path, load_docker_auth_map, normalize_registry_server, validate_credential_helper_name};
+pub(crate) use client::run_oci_pull_with_extra_keys;
 pub use client::{OciLoginOutput, OciLogoutOutput, OciPullOutput, OciPushOutput, run_oci, run_oci_login, run_oci_logout, run_oci_pull, run_oci_push};
 
 use cordis_integrity::{FxHashMap, encode_hex_lower};

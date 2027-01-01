@@ -346,7 +346,14 @@ pub fn load_env_from_files_with_case_sensitivity(
   }
   process_env.keys().filter(|k| keep(k)).for_each(|k| _ = sources.insert(k.clone(), EnvValueSource::ProcessEnv));
   let mut expanded = expand_env_with_case_sensitivity(&merged, process_env, case_insensitive);
-  let file_keys = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k) && (!case_insensitive || !proc_norm.contains(env_key_norm(k, true).as_ref()))).collect();
+  let file_keys = merged
+    .into_iter()
+    .map(|(k, _)| k)
+    .filter(|k| {
+      let overridden = if case_insensitive { proc_norm.contains(env_key_norm(k, true).as_ref()) } else { process_env.contains_key(k.as_str()) };
+      keep(k) && !overridden
+    })
+    .collect();
   prefixes.is_some().then(|| expanded.retain(|k, _| keep(k) || (sources.remove(k), false).1));
   Ok(LoadedEnv { env: EnvMap::new(expanded), file_keys, diagnostics, sources })
 }

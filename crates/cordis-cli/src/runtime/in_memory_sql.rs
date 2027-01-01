@@ -84,9 +84,11 @@ impl SqlOverlay {
 }
 
 struct SqlTxState {
+  conn_id: String,
   db: String,
   base_version: u64,
   overlay: SqlOverlay,
+  ops: Vec<SqlStagedOp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,35 +264,118 @@ impl InMemorySqlBackend {
   fn strip_ident(raw: &str) -> String {
     raw.trim().trim_matches(['"', '`', '\'']).to_ascii_lowercase()
   }
-  fn find_keyword_ascii(s: &str, kw: &str) -> Option<usize> {
+  fn parse_ident(raw: &str) -> Result<String, cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::SqlError;
+    let t = raw.trim();
+    if t.is_empty() {
+      return Err(SqlError::InvalidQuery("empty SQL identifier".into()));
+    }
+    let bytes = t.as_bytes();
+    if matches!(bytes[0], b'"' | b'`') {
+      let quote = bytes[0];
+      let mut out = String::with_capacity(t.len().saturating_sub(2));
+      let mut i = 1usize;
+      while i < bytes.len() {
+        if bytes[i] == quote {
+          if i + 1 < bytes.len() && bytes[i + 1] == quote {
+            out.push(quote as char);
+            i += 2;
+            continue;
+          }
+          if i + 1 != bytes.len() {
+            return Err(SqlError::InvalidQuery(format!("unexpected trailing tokens in SQL identifier `{t}`")));
+          }
+          let lower = out.to_ascii_lowercase();
+          if lower.is_empty() {
+            return Err(SqlError::InvalidQuery("empty quoted SQL identifier".into()));
+          }
+          return Ok(lower);
+        }
+        let ch = t[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+      }
+      return Err(SqlError::InvalidQuery(format!("unterminated quoted SQL identifier `{t}`")));
+    }
+    if bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+      return Ok(t.to_ascii_lowercase());
+    }
+    Err(SqlError::InvalidQuery(format!("invalid SQL identifier `{t}`")))
+  }
+  fn scan_quote_step(bytes: &[u8], i: usize, active_quote: &mut Option<u8>) -> Option<usize> {
+    let b = bytes[i];
+    if let Some(q) = *active_quote {
+      if b == q {
+        if i + 1 < bytes.len() && bytes[i + 1] == q {
+          return Some(i + 2);
+        }
+        *active_quote = None;
+      }
+      return Some(i + 1);
+    }
+    if matches!(b, b'\'' | b'"' | b'`') {
+      *active_quote = Some(b);
+      return Some(i + 1);
+    }
+    None
+  }
+  fn find_keyword_ascii(s: &str, kw: &str) -> Result<Option<usize>, cordis_package_wasm::SqlError> {
     let bytes = s.as_bytes();
     let kbytes = kw.as_bytes();
-    if kbytes.is_empty() || bytes.len() < kbytes.len() {
-      return None;
+    if kbytes.is_empty() {
+      return Ok(None);
     }
-    let mut in_single = false;
+    let mut active_quote: Option<u8> = None;
+    let mut found: Option<usize> = None;
     let mut i = 0;
-    while i + kbytes.len() <= bytes.len() {
-      if bytes[i] == b'\'' {
-        if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-          i += 2;
-          continue;
-        }
-        in_single = !in_single;
-        i += 1;
+    while i < bytes.len() {
+      if let Some(next_i) = Self::scan_quote_step(bytes, i, &mut active_quote) {
+        i = next_i;
         continue;
       }
-      if !in_single && bytes[i..i + kbytes.len()].eq_ignore_ascii_case(kbytes) {
+      if found.is_none() && i + kbytes.len() <= bytes.len() && bytes[i..i + kbytes.len()].eq_ignore_ascii_case(kbytes) {
         let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
         let after = i + kbytes.len();
         let after_ok = after == bytes.len() || bytes[after].is_ascii_whitespace();
         if before_ok && after_ok {
-          return Some(i);
+          found = Some(i);
         }
       }
       i += 1;
     }
-    None
+    if active_quote.is_some() {
+      return Err(cordis_package_wasm::SqlError::InvalidQuery("unterminated quote in SQL clause".into()));
+    }
+    Ok(found)
+  }
+  fn find_unquoted_eq(s: &str) -> Result<Option<usize>, cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::SqlError;
+    let bytes = s.as_bytes();
+    let mut active_quote: Option<u8> = None;
+    let mut eq_pos: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+      if let Some(next_i) = Self::scan_quote_step(bytes, i, &mut active_quote) {
+        i = next_i;
+        continue;
+      }
+      if bytes[i] == b'=' {
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        let next = bytes.get(i + 1).copied();
+        if matches!(prev, Some(b'!' | b'<' | b'>' | b'=')) || next == Some(b'=') {
+          return Err(SqlError::InvalidQuery(format!("unsupported comparison operator in WHERE predicate `{s}`")));
+        }
+        if eq_pos.is_some() {
+          return Err(SqlError::InvalidQuery(format!("unsupported multiple `=` in WHERE predicate `{s}`")));
+        }
+        eq_pos = Some(i);
+      }
+      i += 1;
+    }
+    if active_quote.is_some() {
+      return Err(SqlError::InvalidQuery("unterminated quote in WHERE predicate".into()));
+    }
+    Ok(eq_pos)
   }
   fn split_csv_quote_aware(input: &str) -> Result<Vec<&str>, cordis_package_wasm::SqlError> {
     let mut parts = Vec::new();
@@ -376,8 +461,27 @@ impl InMemorySqlBackend {
     if t.eq_ignore_ascii_case("false") {
       return Ok(SqlValue::Bool(false));
     }
-    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-      return Ok(SqlValue::Text(t[1..t.len() - 1].replace("''", "'")));
+    if t.starts_with('\'') {
+      let bytes = t.as_bytes();
+      let mut out = String::with_capacity(t.len().saturating_sub(2));
+      let mut i = 1usize;
+      while i < bytes.len() {
+        if bytes[i] == b'\'' {
+          if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            out.push('\'');
+            i += 2;
+            continue;
+          }
+          if i + 1 != bytes.len() {
+            return Err(SqlError::InvalidQuery(format!("unexpected trailing tokens after SQL string literal `{t}`")));
+          }
+          return Ok(SqlValue::Text(out));
+        }
+        let ch = t[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+      }
+      return Err(SqlError::InvalidQuery(format!("unterminated SQL string literal `{t}`")));
     }
     if let Ok(v) = t.parse::<i64>() {
       return Ok(SqlValue::S64(v));
@@ -391,38 +495,43 @@ impl InMemorySqlBackend {
     use cordis_package_wasm::SqlError;
     let mut predicates = Vec::new();
     let mut rest = clause.trim();
+    if rest.is_empty() {
+      return Err(SqlError::InvalidQuery("empty WHERE clause".into()));
+    }
     let mut next_qmark = 0usize;
     while !rest.is_empty() {
-      let (part, next_rest) = match Self::find_keyword_ascii(rest, "AND") {
-        Some(idx) => (&rest[..idx], rest[idx + 3..].trim()),
+      let (part, next_rest) = match Self::find_keyword_ascii(rest, "AND")? {
+        Some(idx) => {
+          let after = rest[idx + 3..].trim();
+          if after.is_empty() {
+            return Err(SqlError::InvalidQuery("trailing AND in WHERE clause".into()));
+          }
+          (&rest[..idx], after)
+        }
         None => (rest, ""),
       };
       let part = part.trim();
       if part.is_empty() {
         return Err(SqlError::InvalidQuery("empty predicate in WHERE clause".into()));
       }
-      let upper = part.to_ascii_uppercase();
-      if let Some(lhs) = upper.strip_suffix(" IS NOT NULL") {
-        let col = Self::strip_ident(&part[..lhs.len()]);
-        if col.is_empty() {
-          return Err(SqlError::InvalidQuery(format!("invalid WHERE predicate `{part}`")));
-        }
-        predicates.push(SqlPredicate { col, op: SqlPredicateOp::IsNotNull });
-      } else if let Some(lhs) = upper.strip_suffix(" IS NULL") {
-        let col = Self::strip_ident(&part[..lhs.len()]);
-        if col.is_empty() {
-          return Err(SqlError::InvalidQuery(format!("invalid WHERE predicate `{part}`")));
-        }
-        predicates.push(SqlPredicate { col, op: SqlPredicateOp::IsNull });
-      } else if let Some((lhs, rhs)) = part.split_once('=') {
-        let col = Self::strip_ident(lhs);
-        if col.is_empty() {
-          return Err(SqlError::InvalidQuery(format!("invalid WHERE predicate `{part}`")));
-        }
-        let val = Self::parse_literal_or_param(rhs, params, &mut next_qmark)?;
+      if Self::find_keyword_ascii(part, "OR")?.is_some() {
+        return Err(SqlError::InvalidQuery(format!("unsupported OR in WHERE predicate `{part}`")));
+      }
+      if let Some(eq_idx) = Self::find_unquoted_eq(part)? {
+        let col = Self::parse_ident(&part[..eq_idx])?;
+        let val = Self::parse_literal_or_param(&part[eq_idx + 1..], params, &mut next_qmark)?;
         predicates.push(SqlPredicate { col, op: SqlPredicateOp::Eq(val) });
       } else {
-        return Err(SqlError::InvalidQuery(format!("unsupported WHERE predicate `{part}`")));
+        let upper = part.to_ascii_uppercase();
+        if let Some(lhs) = upper.strip_suffix(" IS NOT NULL") {
+          let col = Self::parse_ident(&part[..lhs.len()])?;
+          predicates.push(SqlPredicate { col, op: SqlPredicateOp::IsNotNull });
+        } else if let Some(lhs) = upper.strip_suffix(" IS NULL") {
+          let col = Self::parse_ident(&part[..lhs.len()])?;
+          predicates.push(SqlPredicate { col, op: SqlPredicateOp::IsNull });
+        } else {
+          return Err(SqlError::InvalidQuery(format!("unsupported WHERE predicate `{part}`")));
+        }
       }
       rest = next_rest;
     }
@@ -430,7 +539,7 @@ impl InMemorySqlBackend {
   }
   fn parse_table_and_where(rest: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<(String, Vec<SqlPredicate>), cordis_package_wasm::SqlError> {
     use cordis_package_wasm::SqlError;
-    let (table_part, where_part) = match Self::find_keyword_ascii(rest, "WHERE") {
+    let (table_part, where_part) = match Self::find_keyword_ascii(rest, "WHERE")? {
       Some(idx) => (&rest[..idx], Some(rest[idx + 5..].trim())),
       None => (rest, None),
     };
@@ -692,6 +801,7 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
     let id = connection_id.to_owned();
     Box::pin(async move {
       self.connections.lock().map_err(|_| Self::lock_err())?.remove(&id);
+      self.transactions.lock().map_err(|_| Self::lock_err())?.retain(|_, tx| tx.conn_id != id);
       Ok(())
     })
   }
@@ -724,7 +834,7 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
       }
       let base_version = self.state.lock().map_err(|_| Self::lock_err())?.version;
       let tx_id = format!("sql-tx-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-      txs.insert(tx_id.clone(), SqlTxState { db, base_version, overlay: SqlOverlay::default() });
+      txs.insert(tx_id.clone(), SqlTxState { conn_id: id, db, base_version, overlay: SqlOverlay::default(), ops: Vec::new() });
       Ok(tx_id)
     })
   }
@@ -750,6 +860,7 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
       let mut overlay_store = SqlOverlayStore { base: &st, overlay: &mut tx.overlay };
       let res = self.apply_op_to_store(&mut overlay_store, &tx.db, &op)?;
       tx.overlay.op_count += 1;
+      tx.ops.push(op);
       Ok(res)
     })
   }
@@ -759,43 +870,50 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
       let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
       let tx = txs.get(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
       let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
-      let (new_table_count, new_total_rows) = if st.version == tx.base_version {
-        (st.tables.len().saturating_add_signed(tx.overlay.table_delta), st.total_rows.saturating_add_signed(tx.overlay.row_delta))
-      } else {
-        let (mut table_count, mut total_rows) = (st.tables.len() as isize, st.total_rows as isize);
-        for (key, entry) in &tx.overlay.touched {
-          if let Some(old) = st.tables.get(key) {
-            if let Some(new) = entry
-              && !old.columns.is_empty()
-              && new.columns != old.columns
-            {
-              if let Some(col) = new.columns.iter().find(|c| !old.col_index.contains_key(*c)) {
-                return Err(cordis_package_wasm::SqlError::InvalidQuery(format!("unknown column `{col}` in INSERT INTO")));
-              }
-              return Err(cordis_package_wasm::SqlError::InvalidQuery(format!("table `{}` schema changed concurrently", key.1)));
+      if st.version == tx.base_version {
+        let new_table_count = st.tables.len().saturating_add_signed(tx.overlay.table_delta);
+        let new_total_rows = st.total_rows.saturating_add_signed(tx.overlay.row_delta);
+        if new_table_count > self.limits.max_tables {
+          return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
+        }
+        if new_total_rows > self.limits.max_total_rows {
+          return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
+        }
+        let Some(tx) = txs.remove(&id) else { return Ok(()) };
+        for (key, entry) in tx.overlay.touched {
+          match entry {
+            Some(table) => {
+              st.tables.insert(key, table);
             }
-            table_count -= 1;
-            total_rows -= old.rows.len() as isize;
-          }
-          if let Some(new) = entry {
-            if new.rows.len() > self.limits.max_rows_per_table {
-              return Err(Self::limit_err(format!("in-memory sql table `{}` row limit exceeded (max {})", key.1, self.limits.max_rows_per_table)));
+            None => {
+              st.tables.remove(&key);
             }
-            table_count += 1;
-            total_rows += new.rows.len() as isize;
           }
         }
-        (table_count.max(0) as usize, total_rows.max(0) as usize)
-      };
+        st.total_rows = new_total_rows;
+        st.version = st.version.wrapping_add(1);
+        return Ok(());
+      }
+      // Concurrent commit(s) occurred since `begin`: replay staged operations onto a fresh overlay
+      // over the latest committed state so rows from other transactions are never overwritten or lost,
+      // and any error leaves committed state untouched (atomic).
+      let mut replay = SqlOverlay::default();
+      {
+        let mut replay_store = SqlOverlayStore { base: &st, overlay: &mut replay };
+        for op in &tx.ops {
+          self.apply_op_to_store(&mut replay_store, &tx.db, op)?;
+        }
+      }
+      let new_table_count = st.tables.len().saturating_add_signed(replay.table_delta);
+      let new_total_rows = st.total_rows.saturating_add_signed(replay.row_delta);
       if new_table_count > self.limits.max_tables {
         return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
       }
       if new_total_rows > self.limits.max_total_rows {
         return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
       }
-      // Validation succeeded; remove tx and apply staged changes atomically.
-      let Some(tx) = txs.remove(&id) else { return Ok(()) };
-      for (key, entry) in tx.overlay.touched {
+      txs.remove(&id);
+      for (key, entry) in replay.touched {
         match entry {
           Some(table) => {
             st.tables.insert(key, table);

@@ -4521,3 +4521,93 @@ async fn manifest_bound_signed_wasm_dependencies_verify_and_reject_tampering() {
   let missing_err = run_with_policy(WasmTrustPolicy::Strict).await.expect_err("missing dep sidecar must fail");
   assert!(missing_err.to_string().to_ascii_lowercase().contains("manifest"), "unexpected missing sidecar error: {missing_err}");
 }
+
+#[tokio::test]
+async fn in_memory_sql_concurrent_tx_isolation_atomicity_and_slot_release() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 2, max_tables: 4, max_rows_per_table: 10, max_total_rows: 10, max_tx_ops: 10 });
+  let c1 = store.open("app").await.unwrap();
+  let c2 = store.open("app").await.unwrap();
+  store.execute(&c1, "CREATE TABLE items (id INTEGER, name TEXT)", &[]).await.unwrap();
+
+  // 1. Concurrent transactions writing to the SAME table must NOT overwrite or drop each other's rows.
+  let tx1 = store.begin(&c1).await.unwrap();
+  let tx2 = store.begin(&c2).await.unwrap();
+  store.tx_execute(&tx1, "INSERT INTO items VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("from-tx1".into())]).await.unwrap();
+  store.tx_execute(&tx2, "INSERT INTO items VALUES (?, ?)", &[SqlValue::S64(2), SqlValue::Text("from-tx2".into())]).await.unwrap();
+  store.commit(&tx1).await.unwrap();
+  store.commit(&tx2).await.unwrap();
+
+  let rows = store.query(&c1, "SELECT * FROM items", &[]).await.unwrap().rows;
+  assert_eq!(rows.len(), 2, "both concurrent transactions' rows must survive commit: {rows:?}");
+  assert_eq!(rows[0][0], SqlValue::S64(1));
+  assert_eq!(rows[1][0], SqlValue::S64(2));
+
+  // 2. Concurrent conflicting CREATE TABLE fails atomically without mutating other tables.
+  let tx_a = store.begin(&c1).await.unwrap();
+  let tx_b = store.begin(&c2).await.unwrap();
+  store.tx_execute(&tx_a, "CREATE TABLE dup_tbl (id INTEGER)", &[]).await.unwrap();
+  store.tx_execute(&tx_b, "INSERT INTO items VALUES (?, ?)", &[SqlValue::S64(3), SqlValue::Text("should-not-commit".into())]).await.unwrap();
+  store.tx_execute(&tx_b, "CREATE TABLE dup_tbl (id INTEGER)", &[]).await.unwrap();
+  store.commit(&tx_a).await.unwrap();
+  let dup_err = store.commit(&tx_b).await.expect_err("concurrent duplicate CREATE TABLE must fail");
+  assert!(matches!(dup_err, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {dup_err:?}");
+  assert_eq!(store.query(&c1, "SELECT * FROM items", &[]).await.unwrap().rows.len(), 2, "failed concurrent commit must not partially apply earlier INSERT");
+  store.rollback(&tx_b).await.unwrap();
+
+  // 3. Closing a connection deterministically releases its open transaction slots (no permanent exhaustion).
+  let leaked_tx1 = store.begin(&c1).await.unwrap();
+  let _leaked_tx2 = store.begin(&c2).await.unwrap();
+  assert!(matches!(store.begin(&c1).await, Err(SqlError::LimitExceeded(_))));
+  store.close_connection(&c1).await.unwrap();
+  store.close_connection(&c2).await.unwrap();
+  // Operations on transactions from closed connections fail cleanly.
+  assert!(matches!(store.tx_query(&leaked_tx1, "SELECT * FROM items", &[]).await, Err(SqlError::Connection(_))));
+  // Transaction slots are now free for new connections.
+  let c3 = store.open("app").await.unwrap();
+  let fresh_tx = store.begin(&c3).await.expect("tx slot must be released when owning connection closes");
+  store.rollback(&fresh_tx).await.unwrap();
+  store.close_connection(&c3).await.unwrap();
+}
+
+#[tokio::test]
+async fn in_memory_sql_where_clause_quoted_values_and_fail_fast() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+
+  let store = sql_store_with_limits(InMemorySqlLimits::default());
+  let conn = store.open("where-test").await.unwrap();
+  store.execute(&conn, "CREATE TABLE docs (id INTEGER, title TEXT)", &[]).await.unwrap();
+  store.execute(&conn, "INSERT INTO docs VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("a = b AND c".into())]).await.unwrap();
+  store.execute(&conn, "INSERT INTO docs VALUES (?, ?)", &[SqlValue::S64(2), SqlValue::Text("foo IS NULL".into())]).await.unwrap();
+  store.execute(&conn, "INSERT INTO docs VALUES (?, ?)", &[SqlValue::S64(3), SqlValue::Text("it's ok".into())]).await.unwrap();
+
+  // Quoted values containing `=`, `AND`, `IS NULL`, and escaped `''` must match accurately.
+  let r1 = store.query(&conn, "SELECT * FROM docs WHERE title = 'a = b AND c'", &[]).await.unwrap();
+  assert_eq!(r1.rows.len(), 1);
+  assert_eq!(r1.rows[0][0], SqlValue::S64(1));
+
+  let r2 = store.query(&conn, "SELECT * FROM docs WHERE title = 'foo IS NULL'", &[]).await.unwrap();
+  assert_eq!(r2.rows.len(), 1);
+  assert_eq!(r2.rows[0][0], SqlValue::S64(2));
+
+  let r3 = store.query(&conn, "SELECT * FROM docs WHERE \"title\" = 'it''s ok'", &[]).await.unwrap();
+  assert_eq!(r3.rows.len(), 1);
+  assert_eq!(r3.rows[0][0], SqlValue::S64(3));
+
+  // Unsupported/malformed WHERE clauses must fail fast with InvalidQuery instead of silently returning empty rows.
+  for bad_sql in [
+    "SELECT * FROM docs WHERE title = 'a' OR title = 'b'", "SELECT * FROM docs WHERE title = 'a' LIMIT 1", "SELECT * FROM docs WHERE title != 'a'", "SELECT * FROM docs WHERE id >= 1",
+    "SELECT * FROM docs WHERE id <= 2", "SELECT * FROM docs WHERE", "SELECT * FROM docs WHERE title = 'unterminated", "DELETE FROM docs WHERE title = 'a' OR title = 'b'",
+  ] {
+    let res = if bad_sql.starts_with("SELECT") { store.query(&conn, bad_sql, &[]).await.map(|_| ()) } else { store.execute(&conn, bad_sql, &[]).await.map(|_| ()) };
+    assert!(matches!(res, Err(SqlError::InvalidQuery(_))), "expected InvalidQuery for `{bad_sql}`, got {res:?}");
+  }
+
+  // Quoted DELETE matches exact row and leaves others intact.
+  let del = store.execute(&conn, "DELETE FROM docs WHERE title = 'foo IS NULL'", &[]).await.unwrap();
+  assert_eq!(del.rows_affected, 1);
+  assert_eq!(store.query(&conn, "SELECT * FROM docs", &[]).await.unwrap().rows.len(), 2);
+}

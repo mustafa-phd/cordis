@@ -99,7 +99,14 @@ fn run_doctor_pass(
         DeclCheckEvent::Disabled(_) => {}
         DeclCheckEvent::Wasm(id, name, decl) => {
           validate_wasm_decl_entry(name, decl, |_, msg| checks.push(dcheck(&format!("manifest:{name}"), Fail, msg)));
-          is_wasm_path(name).then(|| wasm_paths.push((id.map(String::from), String::from(name))));
+          if crate::signing::is_oci_plugin_ref(name) {
+            match validate_wasm_plugin_path(name) {
+              Ok(()) => checks.push(dcheck(&format!("plugin:{name}"), Pass, format!("valid OCI plugin reference `{name}`"))),
+              Err(e) => checks.push(dcheck(&format!("plugin:{name}"), Fail, e.to_string())),
+            }
+          } else {
+            is_wasm_path(name).then(|| wasm_paths.push((id.map(String::from), String::from(name))));
+          }
         }
         DeclCheckEvent::Service(name, err, disabled_cap) => {
           let check_name = format!("service:{name}");

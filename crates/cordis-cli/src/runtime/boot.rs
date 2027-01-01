@@ -91,7 +91,8 @@ impl NativeRuntime {
       (Some(Arc::new(env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())), config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned));
     let (mode, watch, ov, wi) = (config.mode.clone(), config.watch, config.config_overrides.clone(), config.wasm_inject.clone());
     let icfg = IncludeConfig { path: cfg_str.clone(), mode, patches, watch, env: icfg_env, env_prefix: icfg_pfx, cli_overrides: ov, wasm_inject: wi, ..Default::default() };
-    let preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
+    let mut preloaded = Include::preload_config(&fs, &icfg).await.map_err(StartupError::boot)?;
+    materialize_declarative_oci_plugins(&mut preloaded.effective_tree, config, opts.extra_trust_keys, &base_dir, &cfg_dir).await.map_err(StartupError::boot)?;
     let (trust_store, crate::wasm_host::BootWasmPolicy { effective_profile, capabilities, sidecar_manifests, verified_boot }) = {
       let (cfg_b, extra_keys_b, base_dir_b, cfg_dir_b, wasm_manifests_b, tree_b) =
         (config.clone(), opts.extra_trust_keys.to_vec(), base_dir.clone(), cfg_dir.clone(), wasm_manifests.clone(), preloaded.effective_tree.clone());
@@ -507,5 +508,117 @@ pub async fn run_debounced_channel_loop<T: Eq + Hash, F: FnMut(WatchBatch<T>) ->
 ) {
   while let Some(batch) = next_debounced_batch(&mut rx, &overflow, &mut deb).await {
     let true = on_batch(batch).await else { break };
+  }
+}
+
+#[cfg(all(feature = "http", feature = "json"))]
+fn is_loopback_oci_registry(registry: &str) -> bool {
+  let host = if let Some(rest) = registry.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { registry.split(':').next().unwrap_or("") };
+  host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn collect_oci_plugin_refs(items: &[ConfigValue], out: &mut Vec<String>) {
+  for item in items {
+    if item.get("disabled") == Some(&ConfigValue::Bool(true)) {
+      continue;
+    }
+    if let Some(name) = item.get("name").and_then(ConfigValue::as_str) {
+      if name == "@cordisjs/group" {
+        if let Some(ConfigValue::Array(children)) = item.get("config") {
+          collect_oci_plugin_refs(children, out);
+        }
+      } else if crate::signing::is_oci_plugin_ref(name) {
+        out.push(name.trim().to_owned());
+      }
+    }
+    if let Some(ConfigValue::Array(plugins)) = item.get("plugins") {
+      collect_oci_plugin_refs(plugins, out);
+    }
+  }
+}
+
+fn rewrite_oci_plugin_refs(items: &mut [ConfigValue], resolved: &HashMap<String, String>) {
+  for item in items {
+    if item.get("disabled") == Some(&ConfigValue::Bool(true)) {
+      continue;
+    }
+    let is_group = item.get("name").and_then(ConfigValue::as_str) == Some("@cordisjs/group");
+    if let Some(obj) = item.as_object_mut() {
+      if is_group {
+        if let Some(ConfigValue::Array(children)) = obj.get_mut("config") {
+          rewrite_oci_plugin_refs(children, resolved);
+        }
+      } else if let Some(ConfigValue::String(name)) = obj.get_mut("name")
+        && let Some(local_rel) = resolved.get(name.trim())
+      {
+        *name = local_rel.clone();
+      }
+      if let Some(ConfigValue::Array(plugins)) = obj.get_mut("plugins") {
+        rewrite_oci_plugin_refs(plugins, resolved);
+      }
+    }
+  }
+}
+
+async fn materialize_declarative_oci_plugins(
+  effective_tree: &mut [ConfigValue], config: &WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], base_dir: &Path, cfg_dir: &Path,
+) -> Result<(), String> {
+  let mut refs = Vec::new();
+  collect_oci_plugin_refs(effective_tree, &mut refs);
+  if refs.is_empty() {
+    return Ok(());
+  }
+  #[cfg(not(all(feature = "http", feature = "json")))]
+  {
+    let _ = (config, extra_trust_keys, base_dir, cfg_dir);
+    return Err("declarative `oci://` plugins require the `http` and `json` features".to_owned());
+  }
+  #[cfg(all(feature = "http", feature = "json"))]
+  {
+    let resolve_key = |raw: &str| -> String {
+      let p = resolve_relative_path(base_dir, raw);
+      if p.exists() {
+        return p.to_string_lossy().into_owned();
+      }
+      let p2 = resolve_relative_path(cfg_dir, raw);
+      if p2.exists() { p2.to_string_lossy().into_owned() } else { p.to_string_lossy().into_owned() }
+    };
+    let trust_keys: Vec<String> = config.trust_keys.iter().map(|k| resolve_key(k)).collect();
+    let cache_dir = config.oci_cache_dir.as_deref().map(|p| resolve_relative_path(base_dir, p).to_string_lossy().into_owned());
+    let ca_cert = config.oci_ca_cert.as_deref().map(|p| resolve_relative_path(base_dir, p).to_string_lossy().into_owned());
+    let mut resolved = HashMap::with_capacity(refs.len());
+    for full_ref in refs {
+      if resolved.contains_key(&full_ref) {
+        continue;
+      }
+      let raw_ref = full_ref.strip_prefix("oci://").unwrap_or(&full_ref).trim();
+      let parsed = crate::oci::OciReference::parse(raw_ref)?;
+      let ref_hash = cordis_integrity::blake3_hash(raw_ref.as_bytes()).to_hex();
+      let rel_wasm = format!(".cordis/oci-plugins/{}/{}", &ref_hash[..16], parsed.default_wasm_filename());
+      let abs_wasm = cfg_dir.join(&rel_wasm);
+      let insecure_http = config.oci_insecure_http || (config.allow_loopback_http && is_loopback_oci_registry(&parsed.registry));
+      crate::oci::run_oci_pull_with_extra_keys(
+        &crate::OciPullOptions {
+          reference: raw_ref.to_owned(),
+          out_path: Some(abs_wasm.to_string_lossy().into_owned()),
+          trust_keys: trust_keys.clone(),
+          allow_unsigned_wasm: config.allow_unsigned_wasm,
+          require_provenance: config.require_provenance,
+          provenance_builders: config.provenance_builders.clone(),
+          provenance_build_types: config.provenance_build_types.clone(),
+          provenance_max_age_secs: config.provenance_max_age_secs,
+          provenance_min_finished_on_unix_secs: config.provenance_min_finished_on_unix_secs,
+          cache_dir: cache_dir.clone(),
+          ca_cert: ca_cert.clone(),
+          insecure_http,
+          ..Default::default()
+        },
+        extra_trust_keys,
+      )
+      .await?;
+      resolved.insert(full_ref, rel_wasm);
+    }
+    rewrite_oci_plugin_refs(effective_tree, &resolved);
+    Ok(())
   }
 }

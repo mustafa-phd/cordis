@@ -3723,3 +3723,66 @@ async fn include_resolve_indexes_nested_groups_in_o1_across_lifecycle() {
   assert!(inc.resolve("d2-leaf").is_none());
   assert!(inc.resolve("d2-new").is_none());
 }
+
+#[tokio::test]
+async fn spec_controller_supports_pending_consumer_before_provider() {
+  use cordis_fs::MemoryFs;
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  #[derive(Debug)]
+  struct SharedSvc(&'static str);
+
+  let consumer_ran = Arc::new(AtomicBool::new(false));
+  let consumer_ran_c = Arc::clone(&consumer_ran);
+
+  let comps = ComponentMap::new();
+  comps.register(
+    "consumer",
+    Component::new(move |ctx| {
+      let svc = ctx.get_named::<SharedSvc>("shared-svc").expect("shared-svc must be available when consumer activates");
+      assert_eq!(svc.0, "provided-later");
+      consumer_ran_c.store(true, Ordering::SeqCst);
+      Ok(EffectOutput::None)
+    })
+    .with_inject(cordis_core::Inject::from_names(["shared-svc"])),
+  );
+  comps.register(
+    "provider",
+    Component::new(|ctx| {
+      ctx.provide_named("shared-svc", Arc::new(SharedSvc("provided-later")))?;
+      Ok(EffectOutput::None)
+    })
+    .with_provide(["shared-svc"]),
+  );
+
+  let fs = Fs::new();
+  let _g = fs.mount("memory:///", Arc::new(MemoryFs::new())).unwrap();
+  // Consumer intentionally appears BEFORE provider in cordis.yml.
+  fs.write_file("memory:///cordis.yml", b"- id: c1\n  name: consumer\n- id: p1\n  name: provider\n".to_vec()).await.unwrap();
+
+  let ctx = Context::new();
+  let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "memory:///cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.expect("consumer before provider must settle without failing spec controller");
+  ctx.flush().await;
+  assert!(consumer_ran.load(Ordering::SeqCst), "consumer must activate once later provider registers its service");
+  inc.dispose().await.unwrap();
+}
+
+#[test]
+fn yaml_core_schema_signed_radix_strings_remain_strings() {
+  let doc = parse_yaml("hex_neg: 0x-10\nhex_pos: 0x+10\noct_neg: 0o-10\noct_pos: 0o+10\nlead_neg_hex: -0x10\nlead_pos_oct: +0o10\nvalid_hex: 0x10\nvalid_oct: 0o10\n");
+  assert!(doc.errors.is_empty(), "unexpected YAML errors: {:?}", doc.errors);
+  let v = &doc.value;
+  for (key, expected) in [
+    ("hex_neg", ConfigValue::String("0x-10".into())),
+    ("hex_pos", ConfigValue::String("0x+10".into())),
+    ("oct_neg", ConfigValue::String("0o-10".into())),
+    ("oct_pos", ConfigValue::String("0o+10".into())),
+    ("lead_neg_hex", ConfigValue::String("-0x10".into())),
+    ("lead_pos_oct", ConfigValue::String("+0o10".into())),
+    ("valid_hex", ConfigValue::Int(16)),
+    ("valid_oct", ConfigValue::Int(8)),
+  ] {
+    assert_eq!(v.get(key), Some(&expected), "mismatch for key `{key}`");
+  }
+}
