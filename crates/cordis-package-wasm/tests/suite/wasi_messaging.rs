@@ -2,9 +2,9 @@
 use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, default_loader, mem_mod_wat, mount_compiled, mount_loaded, permissive_loader};
 use cordis_core::{Context, Fiber, Inject};
 use cordis_package_wasm::{
-  BrokerMessage, BrokerRequestOptions, CompileOptions, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_TOPIC_BYTES, MessagingBackend, MessagingBroker, MessagingError, WasmCapabilitySet,
-  WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmSource, WasmTrapKind, decl_wasm_manifest_schema,
-  manifest_canonical_digest, validate_messaging_topic,
+  BrokerMessage, BrokerRequestOptions, CompileOptions, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_TOPIC_BYTES, MessagingBackend, MessagingBroker, MessagingError,
+  MessagingTopicMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest,
+  WasmResourceLimits, WasmRpcCallerContext, WasmSource, WasmTrapKind, decl_wasm_manifest_schema, manifest_canonical_digest, validate_messaging_topic, validate_messaging_topic_pattern,
 };
 use futures_util::future::BoxFuture;
 use std::sync::{
@@ -398,7 +398,7 @@ async fn wasi_messaging_producer_publishes_to_memory_broker_subscribers() {
   let (sub, mut rx) = mem.subscribe_channel("orders.created", 8);
   assert_eq!(mem.subscriber_count("orders.created"), 1);
 
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["orders.created"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["orders.created"]).expect("allow topics");
   assert!(loader.messaging_broker().is_some());
   let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "msg-producer", build_wasi_messaging_client_component()).await.expect("load producer");
 
@@ -428,7 +428,7 @@ async fn wasi_messaging_request_reply_round_trip_and_timeout() {
   let _slow_sub = mem.register_request_handler("slow.topic", |_msg| Box::pin(std::future::pending()));
   assert_eq!(mem.request_handler_count("math.double"), 1);
 
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["math.double", "slow.topic"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["math.double", "slow.topic"]).expect("allow topics");
   let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "msg-rr", build_wasi_messaging_client_component()).await.expect("load rr");
 
   let reply = handle.call_service_bytes("svc", "request", &enc_request_payload("math.double", 1_000, b"abc")).await.expect("request succeeds");
@@ -443,7 +443,7 @@ async fn wasi_messaging_incoming_handler_world_and_plugin_to_plugin_request_repl
   let (broker, mem) = MessagingBroker::in_memory();
   let handler_wasm = build_wasi_messaging_handler_component(false);
 
-  let handler_loader = default_loader().with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["rpc.echo"]);
+  let handler_loader = default_loader().with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["rpc.echo"]).expect("allow topics");
   let compiled = handler_loader.compile(WasmSource::bytes("echo-handler", handler_wasm.clone()), CompileOptions::default()).await.expect("compile handler").expect("compiled");
   assert_eq!(compiled.world(), WasmComponentWorld::WasiMessagingHandler);
 
@@ -458,7 +458,7 @@ async fn wasi_messaging_incoming_handler_world_and_plugin_to_plugin_request_repl
 
   // Plugin-to-plugin request-reply via MemoryMessagingBackend::subscribe_plugin.
   let _plugin_sub = mem.subscribe_plugin("rpc.echo", handler_handle);
-  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["rpc.echo"]);
+  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["rpc.echo"]).expect("allow topics");
   let (_cctx, _cfiber, client_handle) = load_messaging_handle(&client_loader, "msg-client", build_wasi_messaging_client_component()).await.expect("load client");
 
   let reply = client_handle.call_service_bytes("svc", "request", &enc_request_payload("rpc.echo", 2_000, b"world")).await.expect("plugin-to-plugin request-reply");
@@ -472,7 +472,7 @@ async fn wasi_messaging_capability_denial_blocks_disallowed_topics_and_unattache
   let _rr_sub = mem.register_request_handler("secret.topic", |_| Box::pin(async { Ok(vec![BrokerMessage::new(b"leaked".to_vec())]) }));
 
   // Deny-by-default: only "public.topic" is allowed, "secret.topic" is denied.
-  let loader = default_loader().with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["public.topic"]);
+  let loader = default_loader().with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["public.topic"]).expect("allow topics");
   let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "restricted-client", build_wasi_messaging_client_component()).await.expect("load client");
 
   let pub_err = handle.call_service_bytes("svc", "publish", &enc_topic_payload("secret.topic", b"nope")).await.expect_err("disallowed publish must fail");
@@ -489,7 +489,7 @@ async fn wasi_messaging_capability_denial_blocks_disallowed_topics_and_unattache
   assert!(matches!(&inbound_err, WasmHostError::Plugin { source, .. } if matches!(&**source, WasmHostError::CapabilityDenied(_))), "expected CapabilityDenied, got: {inbound_err}");
 
   // Unattached broker returns a clean connection error.
-  let no_broker_loader = default_loader().with_allowed_messaging_topics(["public.topic"]);
+  let no_broker_loader = default_loader().with_allowed_messaging_topics(["public.topic"]).expect("allow topics");
   let (_nctx, _nfiber, no_broker_handle) = load_messaging_handle(&no_broker_loader, "no-broker", build_wasi_messaging_client_component()).await.expect("load no-broker");
   let conn_err = no_broker_handle.call_service_bytes("svc", "publish", &enc_topic_payload("public.topic", b"x")).await.expect_err("missing broker must fail");
   assert!(conn_err.to_string().contains("not attached"), "expected not-attached error, got: {conn_err}");
@@ -499,7 +499,7 @@ async fn wasi_messaging_capability_denial_blocks_disallowed_topics_and_unattache
 async fn wasi_messaging_incoming_handler_enforces_fuel_and_payload_limits() {
   let (broker, _mem) = MessagingBroker::in_memory();
   let limits = WasmResourceLimits { initial_fuel: Some(50_000), max_payload_bytes: 128, ..WasmResourceLimits::default() };
-  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["jobs"]);
+  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["jobs"]).expect("allow topics");
 
   // Fuel exhaustion on tight-loop incoming-handler.
   let (_sctx, _sfiber, spin_handle) = load_messaging_handle(&loader, "spin-handler", build_wasi_messaging_handler_component(true)).await.expect("load spin handler");
@@ -538,7 +538,7 @@ impl MessagingBackend for CountingCustomBackend {
 async fn wasi_messaging_custom_backend_pluggability() {
   let published = Arc::new(AtomicUsize::new(0));
   let broker = MessagingBroker::new(CountingCustomBackend { published: Arc::clone(&published) });
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["ext.events", "ext.rpc"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["ext.events", "ext.rpc"]).expect("allow topics");
   let (_ctx, _fiber, handle) = load_messaging_handle(&loader, "custom-broker-client", build_wasi_messaging_client_component()).await.expect("load client");
 
   assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("ext.events", b"hi")).await.expect("publish"), b"ok");
@@ -566,7 +566,7 @@ async fn wasi_messaging_manifest_schema_digest_and_capability_clamping() {
   assert!(invalid.validate().is_err());
 
   let caps = WasmCapabilitySet::from_manifest(&with_topics).expect("caps");
-  let ceiling = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["b.topic", "c.topic"]);
+  let ceiling = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["b.topic", "c.topic"]).expect("allow topics");
   let clamped = caps.clamp_to(&ceiling);
   assert!(!clamped.allowed_messaging_topics().contains("a.topic"));
   assert!(clamped.allowed_messaging_topics().contains("b.topic"));
@@ -927,7 +927,7 @@ async fn wasi_messaging_outbound_payload_metadata_heap_and_topic_bounds() {
   // 1. Outbound max_payload_bytes enforcement in message constructor and resize_message_reservation.
   let (broker, _mem) = MessagingBroker::in_memory();
   let limits = WasmResourceLimits { max_payload_bytes: 128, ..WasmResourceLimits::default() };
-  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["b.topic"]);
+  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["b.topic"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "out-payload-bound", wasm.clone()).await.expect("load payload bound");
 
   let over_payload = handle.call_service_bytes("svc", "publish", &enc_publish_opts("b.topic", 0, 129, b"")).await.expect_err("payload > max_payload_bytes must fail");
@@ -946,7 +946,7 @@ async fn wasi_messaging_outbound_payload_metadata_heap_and_topic_bounds() {
   assert!(validate_messaging_topic(&over_topic).is_err());
 
   let (_sub, mut rx) = mem.subscribe_channel(exact_topic.clone(), 4);
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics([exact_topic.as_str(), "meta.topic"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics([exact_topic.as_str(), "meta.topic"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "out-meta-topic-bound", wasm.clone()).await.expect("load meta/topic bound");
 
   // Exactly 128 metadata entries and 256-byte topic succeed.
@@ -970,7 +970,7 @@ async fn wasi_messaging_outbound_payload_metadata_heap_and_topic_bounds() {
   // 3. Host heap budget enforcement in push_message (initial alloc) and resize_message_reservation (growth).
   let (broker, _mem) = MessagingBroker::in_memory();
   let heap_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 128, ..WasmResourceLimits::default() };
-  let heap_loader = permissive_loader(heap_limits).with_messaging_broker(broker).with_allowed_messaging_topics(["heap.topic"]);
+  let heap_loader = permissive_loader(heap_limits).with_messaging_broker(broker).with_allowed_messaging_topics(["heap.topic"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&heap_loader, "out-heap-bound", wasm).await.expect("load heap bound");
 
   // 130B payload <= max_payload_bytes (1024) but > max_wasi_http_host_bytes (128) -> push_message fails.
@@ -1007,7 +1007,7 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
     Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"r3".to_vec())])))
   });
 
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["rr.zero", "rr.multi", "rr.nobody"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["rr.zero", "rr.multi", "rr.nobody"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "rr-opts-client", wasm.clone()).await.expect("load rr opts");
 
   // 1. expected_replies == 0 returns empty bytes without invoking handlers.
@@ -1042,7 +1042,7 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
   let _rb_ok = rb_mem.register_request_handler("rr.small", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'Z'; 60])]))));
 
   let rb_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 96, ..WasmResourceLimits::default() };
-  let rb_loader = permissive_loader(rb_limits).with_messaging_broker(rb_broker).with_allowed_messaging_topics(["rr.rollback", "rr.meta_rollback", "rr.small"]);
+  let rb_loader = permissive_loader(rb_limits).with_messaging_broker(rb_broker).with_allowed_messaging_topics(["rr.rollback", "rr.meta_rollback", "rr.small"]).expect("allow topics");
   let (_ctx, rb_fiber, rb_handle) = load_messaging_handle(&rb_loader, "rr-rollback-client", wasm).await.expect("load rollback client");
 
   // Reply 1 (60B) fits in 96B host heap budget; reply 2 (60B) overflows and must roll back reply 1's handle & reservation.
@@ -1066,7 +1066,7 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
 async fn wasi_messaging_channel_backpressure_capacity_one_with_notify() {
   let (broker, mem) = MessagingBroker::in_memory();
   let (sub, mut rx) = mem.subscribe_channel("bp.topic", 1);
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["bp.topic"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["bp.topic"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "bp-client", build_wasi_messaging_client_component()).await.expect("load bp client");
 
   // Fill capacity-1 channel buffer.
@@ -1121,7 +1121,7 @@ async fn wasi_messaging_channel_backpressure_capacity_one_with_notify() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wasi_messaging_concurrent_publishers_race_subscription_drop() {
   let (broker, mem) = MessagingBroker::in_memory();
-  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["race.topic"]);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["race.topic"]).expect("allow topics");
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "race-pub-client", build_wasi_messaging_client_component()).await.expect("load race client");
 
   for round in 0..4usize {
@@ -1179,7 +1179,7 @@ async fn wasi_messaging_concurrent_publishers_race_subscription_drop() {
 async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   let (broker, mem) = MessagingBroker::in_memory();
   let trap_limits = WasmResourceLimits { initial_fuel: Some(50_000), ..WasmResourceLimits::default() };
-  let handler_loader = permissive_loader(trap_limits).with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["trap.topic"]);
+  let handler_loader = permissive_loader(trap_limits).with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["trap.topic"]).expect("allow topics");
 
   let (_sctx, sfiber, spin_handle) = load_messaging_handle(&handler_loader, "spin-sub", build_wasi_messaging_handler_component(true)).await.expect("load spin handler");
   let (_hctx, hfiber, healthy_handle) = load_messaging_handle(&handler_loader, "healthy-sub", build_wasi_messaging_handler_component(false)).await.expect("load healthy handler");
@@ -1201,7 +1201,7 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
     Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"downstream".to_vec())])))
   });
 
-  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["trap.topic"]);
+  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["trap.topic"]).expect("allow topics");
   let (_cctx, cfiber, client_handle) = load_messaging_handle(&client_loader, "trap-client", build_wasi_messaging_client_component()).await.expect("load trap client");
 
   // Fuel-exhausting handler traps and short-circuits both publish and request before downstream handlers run.
@@ -1225,4 +1225,327 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   cfiber.dispose().await.expect("dispose client");
   hfiber.dispose().await.expect("dispose healthy handler");
   sfiber.dispose().await.expect("dispose spin handler");
+}
+
+#[tokio::test]
+async fn wasi_messaging_topic_and_pattern_validation() {
+  for ok in ["orders", "orders.created", "orders.us.v1.created", "a-b_c:1"] {
+    assert!(validate_messaging_topic(ok).is_ok(), "concrete topic should be valid: {ok}");
+    assert!(validate_messaging_topic_pattern(ok).is_ok(), "pattern should be valid: {ok}");
+  }
+  for ok_pat in ["*", ">", "orders.*", "orders.*.created", "*.created", "telemetry.>", "a.*.b.>"] {
+    assert!(validate_messaging_topic_pattern(ok_pat).is_ok(), "wildcard pattern should be valid: {ok_pat}");
+    assert!(validate_messaging_topic(ok_pat).is_err(), "wildcard must be rejected on concrete topic: {ok_pat}");
+  }
+  for bad in ["", "   ", ".orders", "orders.", "a..b", "orders created", "orders\tcreated", "bad\0topic", "orders.>.created", ">.orders", "orders.*a", "orders.a*", "orders.a>", "orders.>a", "**"] {
+    assert!(validate_messaging_topic(bad).is_err(), "malformed concrete topic must fail: {bad:?}");
+    assert!(validate_messaging_topic_pattern(bad).is_err(), "malformed pattern must fail: {bad:?}");
+    assert!(WasmPluginManifest::new("bad").with_allowed_messaging_topics([bad]).validate().is_err(), "manifest must reject {bad:?}");
+    assert!(matches!(WasmCapabilitySet::deny_all().with_allowed_messaging_topics([bad]), Err(WasmHostError::InvalidManifest(_))), "capability set must reject {bad:?}");
+    assert!(matches!(default_loader().with_allowed_messaging_topics([bad]), Err(WasmHostError::InvalidManifest(_))), "loader must reject {bad:?}");
+  }
+
+  let (_broker, mem) = MessagingBroker::in_memory();
+  assert!(matches!(mem.subscribe_channel_in_group("orders.>.created", "workers", 4), Err(MessagingError::InvalidData(_))));
+  assert!(matches!(mem.subscribe_channel_in_group("orders.*", "bad group", 4), Err(MessagingError::InvalidData(_))));
+  assert!(matches!(mem.subscribe_channel_in_group("orders.*", "", 4), Err(MessagingError::InvalidData(_))));
+  assert!(matches!(mem.subscribe_handler_in_group("a..b", "workers", |_| Box::pin(std::future::ready(Ok(())))), Err(MessagingError::InvalidData(_))));
+  assert!(matches!(mem.register_request_handler_in_group("orders.*a", "workers", |_| Box::pin(std::future::ready(Ok(Vec::new())))), Err(MessagingError::InvalidData(_))));
+}
+
+#[tokio::test]
+async fn wasi_messaging_wildcard_pubsub_and_request_reply_routing() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let (_sub_star, mut rx_star) = mem.subscribe_channel("orders.*.created", 8);
+  let (_sub_gt, mut rx_gt) = mem.subscribe_channel("telemetry.>", 8);
+  let (_sub_all, mut rx_all) = mem.subscribe_channel(">", 8);
+  let (_sub_one, mut rx_one) = mem.subscribe_channel("*", 8);
+  let (_sub_exact, mut rx_exact) = mem.subscribe_channel("orders.us.created", 8);
+
+  let _rr_wild = mem.register_request_handler("rpc.*.echo", |msg| {
+    Box::pin(async move {
+      let mut out = format!("wild:{}:", msg.topic.as_deref().unwrap_or("")).into_bytes();
+      out.extend_from_slice(&msg.data);
+      Ok(vec![BrokerMessage::new(out)])
+    })
+  });
+  let _rr_gt = mem.register_request_handler("rpc.>", |msg| Box::pin(async move { Ok(vec![BrokerMessage::new(format!("gt:{}", msg.topic.as_deref().unwrap_or("")).into_bytes())]) }));
+
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["orders.*.created", "telemetry.>", "telemetry", "ping", "rpc.>"]).expect("allow wildcard topics");
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "wild-client", build_wasi_messaging_client_component()).await.expect("load wild client");
+
+  // Single-token `*` + exact + `>` all receive `orders.us.created`.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("orders.us.created", b"o1")).await.expect("pub orders.us.created"), b"ok");
+  assert_eq!(rx_star.recv().await.expect("star").data, b"o1");
+  assert_eq!(rx_exact.recv().await.expect("exact").data, b"o1");
+  assert_eq!(rx_all.recv().await.expect("all").data, b"o1");
+  assert!(rx_gt.try_recv().is_err());
+  assert!(rx_one.try_recv().is_err());
+
+  // `telemetry.>` matches 1+ trailing tokens (`telemetry.cpu`, `telemetry.cpu.temp`) but NOT bare `telemetry`.
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("telemetry", b"bare")).await.expect("pub telemetry"), b"ok");
+  assert!(rx_gt.try_recv().is_err(), "telemetry.> must not match bare telemetry");
+  assert_eq!(rx_one.recv().await.expect("single-token * matches telemetry").data, b"bare");
+  assert_eq!(rx_all.recv().await.expect("gt matches telemetry").data, b"bare");
+
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("telemetry.cpu.temp", b"72c")).await.expect("pub telemetry.cpu.temp"), b"ok");
+  assert_eq!(rx_gt.recv().await.expect("telemetry.> matches multi-token").data, b"72c");
+  assert_eq!(rx_all.recv().await.expect("gt matches multi-token").data, b"72c");
+
+  // Wildcard request-reply collects from both `rpc.*.echo` and `rpc.>` when expected_replies = 2.
+  let rr = handle.call_service_bytes("svc", "request", &enc_request_opts("rpc.v1.echo", 2, 1_000, b"hi")).await.expect("wildcard request");
+  let rr_str = String::from_utf8(rr).expect("utf8");
+  assert!(rr_str.contains("wild:rpc.v1.echo:hi") && rr_str.contains("gt:rpc.v1.echo"), "unexpected wildcard replies: {rr_str}");
+
+  // Concrete publish with wildcard characters must fail with InvalidData.
+  let bad_pub = handle.call_service_bytes("svc", "publish", &enc_topic_payload("orders.*.created", b"no")).await.expect_err("wildcard publish must fail");
+  assert!(bad_pub.to_string().contains("wildcards"), "expected wildcard rejection, got: {bad_pub}");
+
+  fiber.dispose().await.expect("dispose wild client");
+}
+
+#[tokio::test]
+async fn wasi_messaging_queue_groups_round_robin_pubsub_request_and_plugins() {
+  let (broker, mem) = MessagingBroker::in_memory();
+
+  // 3 competing channel workers in "billing-workers" on `orders.*.paid` + 1 ungrouped audit subscriber on `orders.>`.
+  let (w1_sub, mut w1_rx) = mem.subscribe_channel_in_group("orders.*.paid", "billing-workers", 8).expect("w1");
+  let (w2_sub, mut w2_rx) = mem.subscribe_channel_in_group("orders.*.paid", "billing-workers", 8).expect("w2");
+  let (w3_sub, mut w3_rx) = mem.subscribe_channel_in_group("orders.*.paid", "billing-workers", 8).expect("w3");
+  assert_eq!(w1_sub.queue_group(), Some("billing-workers"));
+  assert_eq!(mem.subscriber_count("orders.*.paid"), 3);
+
+  let (_audit_sub, mut audit_rx) = mem.subscribe_channel("orders.>", 16);
+
+  // Overlapping pattern in the SAME queue group: `orders.us.paid` also in "billing-workers".
+  let (overlap_sub, mut overlap_rx) = mem.subscribe_channel_in_group("orders.us.paid", "billing-workers", 8).expect("overlap");
+
+  // Competing async handler group "notify-workers" on `orders.*.paid`.
+  let h1_hits = Arc::new(AtomicUsize::new(0));
+  let h2_hits = Arc::new(AtomicUsize::new(0));
+  let (h1c, h2c) = (Arc::clone(&h1_hits), Arc::clone(&h2_hits));
+  let _h1 = mem
+    .subscribe_handler_in_group("orders.*.paid", "notify-workers", move |_| {
+      h1c.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(())))
+    })
+    .expect("h1");
+  let _h2 = mem
+    .subscribe_handler_in_group("orders.*.paid", "notify-workers", move |_| {
+      h2c.fetch_add(1, Ordering::AcqRel);
+      Box::pin(std::future::ready(Ok(())))
+    })
+    .expect("h2");
+
+  // Publish 6 messages to `orders.eu.paid` (matches only `orders.*.paid`, 3 workers -> 2 each).
+  let conn = broker.connect("default").await.expect("connect");
+  for i in 0..6u8 {
+    broker.publish(&conn, "orders.eu.paid".to_owned(), BrokerMessage::new(vec![i])).await.expect("publish eu");
+  }
+  let mut counts = [0usize; 3];
+  while w1_rx.try_recv().is_ok() {
+    counts[0] += 1;
+  }
+  while w2_rx.try_recv().is_ok() {
+    counts[1] += 1;
+  }
+  while w3_rx.try_recv().is_ok() {
+    counts[2] += 1;
+  }
+  assert_eq!(counts, [2, 2, 2], "billing-workers must round-robin evenly");
+  assert!(overlap_rx.try_recv().is_err(), "orders.us.paid must not receive eu messages");
+  assert_eq!((h1_hits.load(Ordering::Acquire), h2_hits.load(Ordering::Acquire)), (3, 3), "notify-workers must round-robin evenly");
+
+  // Publish 4 messages to `orders.us.paid` (matches BOTH `orders.*.paid` and `orders.us.paid`, 4 members in "billing-workers" -> 1 each, NEVER duplicate!).
+  for i in 10..14u8 {
+    broker.publish(&conn, "orders.us.paid".to_owned(), BrokerMessage::new(vec![i])).await.expect("publish us");
+  }
+  let mut us_counts = [0usize; 4];
+  while w1_rx.try_recv().is_ok() {
+    us_counts[0] += 1;
+  }
+  while w2_rx.try_recv().is_ok() {
+    us_counts[1] += 1;
+  }
+  while w3_rx.try_recv().is_ok() {
+    us_counts[2] += 1;
+  }
+  while overlap_rx.try_recv().is_ok() {
+    us_counts[3] += 1;
+  }
+  assert_eq!(us_counts, [1, 1, 1, 1], "overlapping patterns in same queue group must deliver once per message across all 4 members");
+
+  // Ungrouped audit subscriber received all 10 messages.
+  let mut audit_count = 0usize;
+  while audit_rx.try_recv().is_ok() {
+    audit_count += 1;
+  }
+  assert_eq!(audit_count, 10);
+
+  // Competing request-reply handlers in queue groups + multiple groups with expected_replies=2.
+  let _r1 = mem.register_request_handler_in_group("calc.*", "pool-a", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"a1".to_vec())])))).expect("r1");
+  let _r2 = mem.register_request_handler_in_group("calc.*", "pool-a", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"a2".to_vec())])))).expect("r2");
+  let _r3 = mem.register_request_handler_in_group("calc.*", "pool-b", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"b1".to_vec())])))).expect("r3");
+  let mut seen_a = Vec::new();
+  for _ in 0..4 {
+    let replies = broker.request(&conn, "calc.add".to_owned(), BrokerMessage::new(b"1+1".to_vec()), Some(BrokerRequestOptions::new().with_expected_replies(2))).await.expect("rr");
+    assert_eq!(replies.len(), 2, "expected 1 reply from pool-a and 1 from pool-b");
+    let payloads: Vec<String> = replies.into_iter().map(|m| String::from_utf8(m.data).expect("utf8")).collect();
+    assert!(payloads.iter().any(|p| p == "b1"), "pool-b must reply every time: {payloads:?}");
+    let a_reply = payloads.into_iter().find(|p| p.starts_with('a')).expect("pool-a reply");
+    seen_a.push(a_reply);
+  }
+  assert_eq!(seen_a, vec!["a1", "a2", "a1", "a2"], "pool-a must round-robin across requests");
+  broker.disconnect(&conn).await.expect("disconnect");
+
+  // 3 real WASI incoming-handler plugin instances in a queue group via `subscribe_plugin_in_group`.
+  let handler_wasm = build_wasi_messaging_handler_component(false);
+  let handler_loader = default_loader().with_messaging_broker(broker.clone()).with_allowed_messaging_topics(["jobs.*.run"]).expect("allow jobs");
+  let worker_ctx = Context::new();
+  let mut plugin_fibers = Vec::new();
+  let mut plugin_observers = Vec::new();
+  let mut plugin_subs = Vec::new();
+  for idx in 0..3 {
+    let compiled = handler_loader.compile(WasmSource::bytes(format!("worker-{idx}"), handler_wasm.clone()), CompileOptions::default()).await.expect("compile worker").expect("compiled worker");
+    let (fiber, h, obs) = mount_compiled(&worker_ctx, &handler_loader, compiled, Inject::default(), None, WasmPluginConfig::empty(), None).await;
+    let sub = mem.subscribe_plugin_in_group("jobs.*.run", "wasm-workers", h).expect("sub plugin group");
+    plugin_fibers.push(fiber);
+    plugin_observers.push(obs);
+    plugin_subs.push(sub);
+  }
+  assert_eq!(mem.request_handler_count("jobs.*.run"), 3);
+
+  let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["jobs.*.run"]).expect("allow jobs client");
+  let (_cctx, cfiber, client) = load_messaging_handle(&client_loader, "jobs-client", build_wasi_messaging_client_component()).await.expect("load jobs client");
+  for i in 0..6 {
+    let payload = format!("task-{i}");
+    let reply = client.call_service_bytes("svc", "request", &enc_request_payload("jobs.eu.run", 2_000, payload.as_bytes())).await.expect("plugin group request");
+    assert_eq!(reply, format!("echo:{payload}").into_bytes());
+  }
+  let calls: Vec<u64> = plugin_observers.iter().map(|o| o.snapshot().invocation_count).collect();
+  assert_eq!(calls, vec![2, 2, 2], "WASI plugin queue-group workers must share requests evenly");
+
+  drop(plugin_subs);
+  assert_eq!(mem.subscriber_count("jobs.*.run"), 0);
+  assert_eq!(mem.request_handler_count("jobs.*.run"), 0);
+  drop(w1_sub);
+  drop(w2_sub);
+  drop(w3_sub);
+  drop(overlap_sub);
+  cfiber.dispose().await.expect("dispose jobs client");
+  for fiber in plugin_fibers {
+    fiber.dispose().await.expect("dispose worker");
+  }
+}
+
+#[tokio::test]
+async fn wasi_messaging_subscription_drop_prunes_trie_and_preserves_queue_rotation() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let (s1, mut rx1) = mem.subscribe_channel_in_group("events.*.v1", "pool", 8).expect("s1");
+  let (s2, mut rx2) = mem.subscribe_channel_in_group("events.*.v1", "pool", 8).expect("s2");
+  let (s3, mut rx3) = mem.subscribe_channel_in_group("events.*.v1", "pool", 8).expect("s3");
+  let (gt_sub, mut rx_gt) = mem.subscribe_channel("events.>", 8);
+  assert_eq!(mem.subscriber_count("events.*.v1"), 3);
+  assert_eq!(mem.subscriber_count("events.>"), 1);
+
+  let conn = broker.connect("default").await.expect("connect");
+  broker.publish(&conn, "events.a.v1".to_owned(), BrokerMessage::new(b"m1".to_vec())).await.expect("m1");
+  assert_eq!(rx1.recv().await.expect("rx1 m1").data, b"m1");
+  assert_eq!(rx_gt.recv().await.expect("gt m1").data, b"m1");
+
+  // Drop middle worker s2 and explicitly unsubscribe gt_sub; remaining s1 & s3 continue cleanly.
+  drop(s2);
+  gt_sub.unsubscribe();
+  assert_eq!(mem.subscriber_count("events.*.v1"), 2);
+  assert_eq!(mem.subscriber_count("events.>"), 0);
+
+  broker.publish(&conn, "events.a.v1".to_owned(), BrokerMessage::new(b"m2".to_vec())).await.expect("m2");
+  broker.publish(&conn, "events.a.v1".to_owned(), BrokerMessage::new(b"m3".to_vec())).await.expect("m3");
+  assert_eq!(rx3.recv().await.expect("rx3 gets m2").data, b"m2");
+  assert_eq!(rx1.recv().await.expect("rx1 gets m3").data, b"m3");
+  assert!(rx2.try_recv().is_err());
+
+  // Drop all remaining subscribers; trie & group cursors must prune cleanly.
+  s1.unsubscribe();
+  drop(s3);
+  assert_eq!(mem.subscriber_count("events.*.v1"), 0);
+
+  // Publishing now is a no-op, and re-subscribing starts fresh cleanly.
+  broker.publish(&conn, "events.a.v1".to_owned(), BrokerMessage::new(b"nobody".to_vec())).await.expect("nobody");
+  let (fresh_sub, mut fresh_rx) = mem.subscribe_channel_in_group("events.*.v1", "pool", 4).expect("fresh");
+  broker.publish(&conn, "events.a.v1".to_owned(), BrokerMessage::new(b"back".to_vec())).await.expect("back");
+  assert_eq!(fresh_rx.recv().await.expect("fresh").data, b"back");
+  drop(fresh_sub);
+  assert_eq!(mem.subscriber_count("events.*.v1"), 0);
+  broker.disconnect(&conn).await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn wasi_messaging_capability_matcher_merge_clamp_and_enforcement() {
+  // 1. Direct MessagingTopicMatcher + WasmCapabilitySet::clamp_to and merge soundness.
+  let manifest_caps = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["orders.*.created", "admin.>", "metrics.cpu", "shared.*"]).expect("manifest caps");
+  let ceiling_caps = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["orders.>", "metrics.>", "*.us"]).expect("ceiling caps");
+  let clamped = manifest_caps.clamp_to(&ceiling_caps);
+  let m = clamped.allowed_messaging_topics();
+  assert!(m.is_allowed("orders.us.created"));
+  assert!(m.is_allowed("orders.eu.created"));
+  assert!(!m.is_allowed("orders.us.paid"), "must not over-grant beyond manifest orders.*.created");
+  assert!(!m.is_allowed("admin.users"), "admin.> must be dropped by ceiling");
+  assert!(m.is_allowed("metrics.cpu"), "exact metrics.cpu is permitted by ceiling metrics.>");
+  assert!(m.is_allowed("shared.us"), "intersection of shared.* and *.us is shared.us");
+  assert!(!m.is_allowed("shared.eu"), "shared.eu is not in shared.* ∩ *.us");
+  assert!(!m.is_allowed("orders.*.created"), "wildcard string is not a valid concrete topic");
+
+  // Wildcard-vs-wildcard edge cases: `orders.*` ∩ `orders.us.>` == ∅, `orders.*.*` ∩ `orders.us.>` == `orders.us.*`.
+  let a = MessagingTopicMatcher::compile(["orders.*", "orders.*.*"]).expect("compile a");
+  let b = MessagingTopicMatcher::compile(["orders.us.>"]).expect("compile b");
+  let inter = a.clamp_to(&b);
+  assert!(!inter.is_allowed("orders.us"), "2-token orders.us must not match orders.us.>");
+  assert!(inter.is_allowed("orders.us.created"), "3-token orders.us.created matches orders.us.*");
+  assert!(!inter.is_allowed("orders.us.v1.created"), "4-token must not match orders.*.*");
+
+  // Merge combines exact and wildcard rules cleanly.
+  let merged = WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["a.exact"]).expect("a").merge(&WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["b.>"]).expect("b"));
+  assert!(merged.allowed_messaging_topics().is_allowed("a.exact"));
+  assert!(merged.allowed_messaging_topics().is_allowed("b.one.two"));
+  assert!(!merged.allowed_messaging_topics().is_allowed("b"));
+
+  // WasmRpcCallerContext::check_messaging_topic enforces wildcard matcher directly.
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(std::collections::HashSet::new()), &WasmResourceLimits::default())
+    .with_allowed_messaging_topics(Arc::new(MessagingTopicMatcher::compile(["orders.*.created"]).expect("compile")));
+  assert!(caller.check_messaging_topic("orders.us.created").is_ok());
+  assert!(caller.check_messaging_topic("orders.us.paid").is_err());
+
+  // 2. End-to-end policy ceiling clamping on both outbound client and inbound handler components.
+  let (broker, mem) = MessagingBroker::in_memory();
+  let (_sub, mut rx) = mem.subscribe_channel("orders.>", 8);
+  let ceiling_policy = WasmCapabilityCeilingPolicy::allowlist(WasmCapabilitySet::deny_all().with_allowed_messaging_topics(["orders.>"]).expect("ceiling"));
+
+  let client_manifest = WasmPluginManifest::new("clamped-wild-client").with_allowed_messaging_topics(["orders.*.created", "admin.>"]);
+  assert!(client_manifest.validate().is_ok());
+  let loader = default_loader().with_messaging_broker(broker.clone()).with_capability_ceiling(ceiling_policy.clone());
+  let compiled_client = loader.compile(WasmSource::bytes("clamped-wild-client", build_wasi_messaging_client_component()), CompileOptions::default()).await.expect("compile").expect("compiled");
+  let ctx = Context::new();
+  let (cfiber, client_handle, _obs) = mount_compiled(&ctx, &loader, compiled_client, Inject::default(), Some(client_manifest), WasmPluginConfig::empty(), None).await;
+
+  assert_eq!(client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("orders.us.created", b"ok")).await.expect("allowed by clamped wildcard"), b"ok");
+  assert_eq!(rx.recv().await.expect("recv").data, b"ok");
+  let denied_paid = client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("orders.us.paid", b"no")).await.expect_err("orders.us.paid denied");
+  assert!(denied_paid.to_string().contains("capability denied"), "unexpected err: {denied_paid}");
+  let denied_admin = client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("admin.audit", b"no")).await.expect_err("admin.audit clamped out");
+  assert!(denied_admin.to_string().contains("capability denied"), "unexpected err: {denied_admin}");
+
+  // Inbound handler with the same ceiling policy enforces clamped wildcard matcher.
+  let handler_manifest = WasmPluginManifest::new("clamped-wild-handler").with_allowed_messaging_topics(["orders.*.created", "admin.>"]);
+  let compiled_handler =
+    loader.compile(WasmSource::bytes("clamped-wild-handler", build_wasi_messaging_handler_component(false)), CompileOptions::default()).await.expect("compile handler").expect("compiled handler");
+  let (hfiber, handler_handle, _hobs) = mount_compiled(&ctx, &loader, compiled_handler, Inject::default(), Some(handler_manifest), WasmPluginConfig::empty(), None).await;
+
+  let ok_inbound = handler_handle.handle_wasi_messaging_message(BrokerMessage::new(b"hi".to_vec()).with_topic("orders.eu.created")).await.expect("inbound allowed by wildcard");
+  assert_eq!(ok_inbound[0].data, b"echo:hi");
+  let denied_inbound = handler_handle.handle_wasi_messaging_message(BrokerMessage::new(b"hi".to_vec()).with_topic("admin.secret")).await.expect_err("inbound admin.secret must be denied");
+  assert!(matches!(&denied_inbound, WasmHostError::Plugin { source, .. } if matches!(&**source, WasmHostError::CapabilityDenied(_))), "expected CapabilityDenied, got: {denied_inbound}");
+
+  cfiber.dispose().await.expect("dispose client");
+  hfiber.dispose().await.expect("dispose handler");
 }

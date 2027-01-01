@@ -226,6 +226,9 @@ impl WasmPluginManifest {
         return Err(inv(msg));
       }
     }
+    for topic in &self.allowed_messaging_topics {
+      crate::topic_trie::validate_messaging_topic_pattern(topic).map_err(|e| inv(format!("manifest allowed_messaging_topics: {e}")))?;
+    }
     for svc in &self.allowed_provides {
       if is_reserved_service_name(svc) {
         return Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}")));

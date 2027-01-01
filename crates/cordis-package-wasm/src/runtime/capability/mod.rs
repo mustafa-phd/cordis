@@ -1,6 +1,8 @@
+mod messaging;
 mod outbound;
 
 pub(super) use crate::dot_suffixes;
+pub use messaging::MessagingTopicMatcher;
 pub use outbound::OutboundHostMatcher;
 
 use crate::{error::WasmHostError, manifest::WasmPluginManifest};
@@ -62,7 +64,7 @@ pub struct WasmCapabilitySet {
   pub(super) allowed_variables: CapStringSet,
   pub(super) allowed_provides: CapStringSet,
   pub(super) allowed_blob_containers: CapStringSet,
-  pub(super) allowed_messaging_topics: CapStringSet,
+  pub(super) allowed_messaging_topics: Arc<MessagingTopicMatcher>,
 }
 
 impl CapStringSet {
@@ -126,14 +128,15 @@ impl WasmCapabilitySet {
   pub fn allowed_outbound_hosts(&self) -> &OutboundHostMatcher {
     &self.allowed_outbound_hosts
   }
+  pub fn allowed_messaging_topics(&self) -> &MessagingTopicMatcher {
+    &self.allowed_messaging_topics
+  }
   pub fn is_empty(&self) -> bool {
     self.allowed_outbound_hosts.is_empty()
-      && [
-        &self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers,
-        &self.allowed_messaging_topics,
-      ]
-      .iter()
-      .all(|s| s.is_empty())
+      && self.allowed_messaging_topics.is_empty()
+      && [&self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers]
+        .iter()
+        .all(|s| s.is_empty())
   }
   pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
     self.clamp_to_policy_for_plugin(policy, "", trust_verified)
@@ -141,7 +144,7 @@ impl WasmCapabilitySet {
   pub fn clamp_to_policy_for_plugin(&self, policy: &WasmCapabilityCeilingPolicy, plugin_name: &str, trust_verified: bool) -> Self {
     if matches!(policy, WasmCapabilityCeilingPolicy::TrustGatedPassthrough { .. }) && trust_verified { self.clone() } else { self.clamp_to(policy.ceiling_for_plugin(plugin_name)) }
   }
-  fn combine(&self, other: &Self, hosts: Arc<OutboundHostMatcher>, f: fn(&CapStringSet, &CapStringSet) -> CapStringSet) -> Self {
+  fn combine(&self, other: &Self, hosts: Arc<OutboundHostMatcher>, topics: Arc<MessagingTopicMatcher>, f: fn(&CapStringSet, &CapStringSet) -> CapStringSet) -> Self {
     Self {
       allowed_inject: f(&self.allowed_inject, &other.allowed_inject),
       allowed_events: f(&self.allowed_events, &other.allowed_events),
@@ -151,7 +154,7 @@ impl WasmCapabilitySet {
       allowed_variables: f(&self.allowed_variables, &other.allowed_variables),
       allowed_provides: f(&self.allowed_provides, &other.allowed_provides),
       allowed_blob_containers: f(&self.allowed_blob_containers, &other.allowed_blob_containers),
-      allowed_messaging_topics: f(&self.allowed_messaging_topics, &other.allowed_messaging_topics),
+      allowed_messaging_topics: topics,
     }
   }
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
@@ -164,11 +167,16 @@ impl WasmCapabilitySet {
       allowed_variables: CapStringSet::from_hash_set(m.allowed_variables.clone()),
       allowed_provides: CapStringSet::from_hash_set(m.allowed_provides.clone()),
       allowed_blob_containers: CapStringSet::from_hash_set(m.allowed_blob_containers.clone()),
-      allowed_messaging_topics: CapStringSet::from_hash_set(m.allowed_messaging_topics.clone()),
+      allowed_messaging_topics: Arc::new(MessagingTopicMatcher::compile(m.allowed_messaging_topics.iter().map(String::as_str))?),
     })
   }
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
-    self.combine(ceiling, Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)), CapStringSet::intersect)
+    self.combine(
+      ceiling,
+      Arc::new(self.allowed_outbound_hosts.clamp_to(&ceiling.allowed_outbound_hosts)),
+      Arc::new(self.allowed_messaging_topics.clamp_to(&ceiling.allowed_messaging_topics)),
+      CapStringSet::intersect,
+    )
   }
   pub fn merge(&self, other: &Self) -> Self {
     let hosts = if self.allowed_outbound_hosts.is_empty() {
@@ -180,7 +188,16 @@ impl WasmCapabilitySet {
       m.merge((*other.allowed_outbound_hosts).clone());
       Arc::new(m)
     };
-    self.combine(other, hosts, CapStringSet::union)
+    let topics = if self.allowed_messaging_topics.is_empty() {
+      Arc::clone(&other.allowed_messaging_topics)
+    } else if other.allowed_messaging_topics.is_empty() || Arc::ptr_eq(&self.allowed_messaging_topics, &other.allowed_messaging_topics) {
+      Arc::clone(&self.allowed_messaging_topics)
+    } else {
+      let mut m = (*self.allowed_messaging_topics).clone();
+      m.merge(&other.allowed_messaging_topics);
+      Arc::new(m)
+    };
+    self.combine(other, hosts, topics, CapStringSet::union)
   }
   cap_set_accessors! {
     with_allowed_inject, allowed_inject => allowed_inject;
@@ -190,7 +207,6 @@ impl WasmCapabilitySet {
     with_allowed_variables, allowed_variables => allowed_variables;
     with_allowed_provides, allowed_provides => allowed_provides;
     with_allowed_blob_containers, allowed_blob_containers => allowed_blob_containers;
-    with_allowed_messaging_topics, allowed_messaging_topics => allowed_messaging_topics;
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();
@@ -199,6 +215,16 @@ impl WasmCapabilitySet {
       self.allowed_outbound_hosts = Arc::new(compiled);
     } else {
       Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled);
+    }
+    Ok(self)
+  }
+  pub fn with_allowed_messaging_topics<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, topics: I) -> Result<Self, WasmHostError> {
+    let pats: Vec<S> = topics.into_iter().collect();
+    let compiled = MessagingTopicMatcher::compile(pats.iter().map(AsRef::as_ref))?;
+    if self.allowed_messaging_topics.is_empty() {
+      self.allowed_messaging_topics = Arc::new(compiled);
+    } else {
+      Arc::make_mut(&mut self.allowed_messaging_topics).merge(&compiled);
     }
     Ok(self)
   }

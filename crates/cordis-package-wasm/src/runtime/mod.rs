@@ -97,7 +97,7 @@ pub enum WasmComponentWorld {
   WasiMessagingHandler,
   WasiCliCommand,
 }
-pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
+pub use capability::{CapabilitySource, MessagingTopicMatcher, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
 #[cfg(feature = "bridges")]
 pub(crate) use engine::validate_fs_root_str;
 pub use engine::{validate_fs_root, validate_wasm_component_header};
