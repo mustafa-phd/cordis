@@ -79,6 +79,10 @@ mod native {
     DEFAULT_MAX_GUEST_SPANS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_METRICS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_LOGS_PER_INVOCATION: u32 = 64;
     DEFAULT_MAX_SPAN_ATTRIBUTES: usize = 32; DEFAULT_MAX_SPAN_EVENTS: usize = 16; DEFAULT_MAX_METRIC_DATA_POINTS: usize = 16; DEFAULT_MAX_SPAN_STRING_BYTES: usize = 1_024;
   }
+  #[cfg(feature = "wasi-cloud")]
+  const DEFAULT_MESSAGING_TIMEOUT_CAP_MS: u32 = crate::stores::DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS;
+  #[cfg(not(feature = "wasi-cloud"))]
+  const DEFAULT_MESSAGING_TIMEOUT_CAP_MS: u32 = 30_000;
   struct ProfileTier {
     max_memory_bytes: usize,
     max_wasm_stack_bytes: usize,
@@ -168,6 +172,7 @@ mod native {
     pub max_active_timers: usize,
     pub min_timer_interval_ms: u64,
     pub max_outbound_http_timeout_ms: u64,
+    pub max_messaging_request_timeout_ms: u32,
     pub max_open_http_streams: usize,
     pub max_inbound_stream_bytes: usize,
     pub max_wasi_http_host_bytes: usize,
@@ -266,6 +271,7 @@ mod native {
         max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
         min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
         max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
+        max_messaging_request_timeout_ms: DEFAULT_MESSAGING_TIMEOUT_CAP_MS,
         max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
         max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
         max_wasi_http_host_bytes: t.max_wasi_http_host_bytes,
@@ -369,7 +375,7 @@ mod native {
         min
         max_memory_bytes, max_wasm_stack_bytes, max_wasm_module_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args,
         max_wasi_socket_addrs, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_slot_providers_per_plugin,
-        max_template_helpers_per_plugin, max_active_timers, max_outbound_http_timeout_ms,
+        max_template_helpers_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_messaging_request_timeout_ms,
         max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes, max_wasi_http_resources, max_wasi_resources, event_queue_capacity, max_table_elements, max_instances, max_tables,
         max_memories, max_guest_spans_per_invocation, max_guest_metrics_per_invocation, max_guest_logs_per_invocation, max_span_attributes, max_span_events, max_metric_data_points,
         max_span_string_bytes

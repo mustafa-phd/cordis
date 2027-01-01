@@ -26,8 +26,8 @@ pub use kv::{DEFAULT_MAX_BATCH_ITEMS, DEFAULT_MAX_BYTES_PER_STORE, DEFAULT_MAX_K
 pub use kv::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef, KvStore};
 #[cfg(feature = "wasi-cloud")]
 pub use messaging::{
-  BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, MemoryMessagingBackend, MessagingBackend,
-  MessagingBroker, MessagingError, MessagingSubscription,
+  BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS,
+  MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError, MessagingSubscription,
 };
 pub use variables::VariablesStore;
 pub use wal::PostcardWalBackend;

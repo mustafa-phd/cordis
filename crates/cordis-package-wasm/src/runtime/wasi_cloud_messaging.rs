@@ -2,7 +2,10 @@ use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
   wasi_cloud::{check_payload_len as check_cloud_payload_len, drop_cloud_resource, lift_bounded_bytes as lift_cloud_bytes, lift_bounded_str as lift_cloud_str, messaging_wit, push_cloud_resource},
 };
-use crate::stores::{BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, MessagingBroker, MessagingError, validate_messaging_topic};
+use crate::stores::{
+  BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, MessagingBroker, MessagingError,
+  validate_messaging_topic,
+};
 use tokio::sync::mpsc;
 use wasmtime::component::{ComponentExportIndex, InstancePre, Linker, Resource, ResourceType, TypedFunc, WasmList, WasmStr};
 
@@ -201,6 +204,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("[static]client.connect", |mut store, (name,): (WasmStr,)| {
       charge_async!(store, "wasi:messaging/types@0.2.0-draft.client.connect", WitMsgErr::Other);
       let broker_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &name, "messaging broker name")));
+      try_res_async!(store.data().caller_context.check_messaging_connect(&broker_name).map_err(WitMsgErr::PermissionDenied));
       let Some(broker) = store.data().messaging_broker.clone() else {
         ready_ret!(Ok((Err(WitMsgErr::Connection(NO_BROKER_ERR.to_owned())),)));
       };
@@ -359,7 +363,13 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("request", |mut store, (client, topic, message, options): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>, Option<WitReqOpts>)| {
       let (conn_id, broker, topic_str, msg, reservation) =
         try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/request-reply@0.2.0-draft.request",)));
-      let opts = options.map(|o| BrokerRequestOptions { expected_replies: o.expected_replies, timeout_ms: o.timeout_ms });
+      let caller = &store.data().caller_context;
+      let mut max_timeout_ms = caller.max_messaging_request_timeout_ms();
+      if let Some(max_call) = caller.limits.max_call_duration {
+        max_timeout_ms = max_timeout_ms.min(u32::try_from(max_call.as_millis()).unwrap_or(u32::MAX));
+      }
+      let clamped_timeout_ms = options.as_ref().and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS).min(max_timeout_ms);
+      let opts = Some(BrokerRequestOptions { expected_replies: options.and_then(|o| o.expected_replies), timeout_ms: Some(clamped_timeout_ms) });
       Box::new(async move {
         let replies = {
           let _reservation = reservation;

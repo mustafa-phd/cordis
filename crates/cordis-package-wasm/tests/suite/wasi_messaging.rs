@@ -2,14 +2,18 @@
 use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, default_loader, mem_mod_wat, mount_compiled, mount_loaded, permissive_loader};
 use cordis_core::{Context, Fiber, Inject};
 use cordis_package_wasm::{
-  BrokerMessage, BrokerRequestOptions, CompileOptions, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_TOPIC_BYTES, MessagingBackend, MessagingBroker, MessagingError,
-  MessagingTopicMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest,
-  WasmResourceLimits, WasmRpcCallerContext, WasmSource, WasmTrapKind, decl_wasm_manifest_schema, manifest_canonical_digest, validate_messaging_topic, validate_messaging_topic_pattern,
+  BrokerMessage, BrokerRequestOptions, CompileOptions, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, DEFAULT_MAX_MESSAGING_TOPIC_BYTES, MessagingBackend,
+  MessagingBroker, MessagingError, MessagingTopicMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmComponentWorld, WasmHostError, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader,
+  WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, WasmSource, WasmTrapKind, decl_wasm_manifest_schema, manifest_canonical_digest, validate_messaging_topic,
+  validate_messaging_topic_pattern,
 };
 use futures_util::future::BoxFuture;
-use std::sync::{
-  Arc, Barrier,
-  atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+  sync::{
+    Arc, Barrier, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  },
+  time::Duration,
 };
 
 async fn load_messaging_handle(loader: &WasmPluginLoader, name: &str, wasm: Vec<u8>) -> Result<(Context, Fiber, WasmPluginHandle), WasmHostError> {
@@ -707,7 +711,7 @@ async fn wasi_messaging_client_drop_and_trap_disconnect_broker() {
     disconnects: Arc::clone(&disconnects),
     disconnect_notify: Arc::clone(&disconnect_notify),
   });
-  let loader = default_loader().with_messaging_broker(broker);
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["drop.topic"]).expect("allow topics");
   let wasm = build_wasi_messaging_drop_trap_component();
   let (_ctx, fiber, handle) = load_messaging_handle(&loader, "drop-trap-msg", wasm.clone()).await.expect("load drop-trap");
 
@@ -748,7 +752,7 @@ async fn wasi_messaging_client_drop_and_trap_disconnect_broker() {
 
   // 4. Verify MemoryMessagingBackend also removes dropped connections without leaking MemoryState::connections.
   let (mem_broker, mem) = MessagingBroker::in_memory();
-  let mem_loader = default_loader().with_messaging_broker(mem_broker);
+  let mem_loader = default_loader().with_messaging_broker(mem_broker).with_allowed_messaging_topics(["drop.topic"]).expect("allow topics");
   let (_mctx, mfiber, mhandle) = load_messaging_handle(&mem_loader, "mem-drop-msg", wasm).await.expect("load mem drop");
   assert_eq!(mhandle.call_service_bytes("svc", "drop_only", b"").await.expect("mem drop_only"), b"ok");
   // Connection "mem-1" was created and dropped; disconnecting it again must report already disconnected.
@@ -1073,47 +1077,25 @@ async fn wasi_messaging_channel_backpressure_capacity_one_with_notify() {
   assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m1")).await.expect("publish m1"), b"ok");
   assert_eq!(rx.len(), 1);
 
-  // Second publish must block under backpressure until m1 is drained.
-  let started = Arc::new(tokio::sync::Notify::new());
-  let done = Arc::new(tokio::sync::Notify::new());
-  let finished = Arc::new(AtomicBool::new(false));
-  let (h2, s2, d2, f2) = (handle.clone(), Arc::clone(&started), Arc::clone(&done), Arc::clone(&finished));
-  let pub2 = tokio::spawn(async move {
-    s2.notify_one();
-    let res = h2.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m2")).await;
-    f2.store(true, Ordering::Release);
-    d2.notify_one();
-    res
-  });
+  // Second publish does not block when the capacity-1 channel is full (non-blocking try_send drops overflow).
+  assert_eq!(
+    tokio::time::timeout(Duration::from_secs(5), handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m2"))).await.expect("publish m2 must not block").expect("publish m2"),
+    b"ok"
+  );
+  assert_eq!(rx.len(), 1);
 
-  started.notified().await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
-  assert!(!finished.load(Ordering::Acquire), "second publish must block while capacity-1 channel is full");
-
+  // Draining m1 frees the slot so a subsequent publish delivers m3 cleanly.
   let m1 = rx.recv().await.expect("receive m1");
   assert_eq!(m1.data, b"m1");
-  done.notified().await;
-  assert_eq!(pub2.await.expect("join pub2").expect("pub2 succeeds"), b"ok");
-  let m2 = rx.recv().await.expect("receive m2");
-  assert_eq!(m2.data, b"m2");
-
-  // Dropping subscription + receiver while a publisher is blocked on a full channel unblocks cleanly.
+  assert!(rx.try_recv().is_err(), "overflow m2 must not have blocked or queued");
   assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m3")).await.expect("publish m3"), b"ok");
-  let started3 = Arc::new(tokio::sync::Notify::new());
-  let (h4, s4) = (handle.clone(), Arc::clone(&started3));
-  let pub4 = tokio::spawn(async move {
-    s4.notify_one();
-    h4.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m4")).await
-  });
-  started3.notified().await;
-  for _ in 0..8 {
-    tokio::task::yield_now().await;
-  }
+  let m3 = rx.recv().await.expect("receive m3");
+  assert_eq!(m3.data, b"m3");
+
+  // Dropping subscription + receiver unregisters cleanly and subsequent publishes remain non-blocking.
   drop(sub);
   drop(rx);
-  assert_eq!(pub4.await.expect("join pub4").expect("pub4 unblocks on drop"), b"ok");
+  assert_eq!(handle.call_service_bytes("svc", "publish", &enc_topic_payload("bp.topic", b"m4")).await.expect("publish m4 after drop"), b"ok");
   assert_eq!(mem.subscriber_count("bp.topic"), 0);
   fiber.dispose().await.expect("dispose bp client");
 }
@@ -1204,10 +1186,10 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   let client_loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["trap.topic"]).expect("allow topics");
   let (_cctx, cfiber, client_handle) = load_messaging_handle(&client_loader, "trap-client", build_wasi_messaging_client_component()).await.expect("load trap client");
 
-  // Fuel-exhausting handler traps and short-circuits both publish and request before downstream handlers run.
+  // Fuel-exhausting handler traps on publish (propagating error while concurrent fan-out runs) and short-circuits sequential request.
   let pub_err = client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("trap.topic", b"boom")).await.expect_err("trapping handler must fail publish");
   assert!(pub_err.to_string().contains("fuel"), "expected fuel trap error on publish, got: {pub_err}");
-  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 0);
+  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 1);
 
   let req_err = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"boom")).await.expect_err("trapping handler must fail request");
   assert!(req_err.to_string().contains("fuel"), "expected fuel trap error on request, got: {req_err}");
@@ -1216,7 +1198,7 @@ async fn wasi_messaging_handler_trap_isolation_and_recovery() {
   // Removing the trapping handler leaves the host and healthy handler completely intact.
   drop(spin_sub);
   assert_eq!(client_handle.call_service_bytes("svc", "publish", &enc_topic_payload("trap.topic", b"recover")).await.expect("publish recovers"), b"ok");
-  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 1);
+  assert_eq!(downstream_pub_hits.load(Ordering::Acquire), 2);
 
   let reply = client_handle.call_service_bytes("svc", "request", &enc_request_opts("trap.topic", 2, 2_000, b"recover")).await.expect("request recovers");
   assert_eq!(reply, b"echo:recover|downstream");
@@ -1548,4 +1530,170 @@ async fn wasi_messaging_capability_matcher_merge_clamp_and_enforcement() {
 
   cfiber.dispose().await.expect("dispose client");
   hfiber.dispose().await.expect("dispose handler");
+}
+
+#[tokio::test]
+async fn wasi_messaging_connect_denied_without_allowed_topics() {
+  // Direct O(1) capability check on WasmRpcCallerContext.
+  assert!(WasmRpcCallerContext::host().check_messaging_connect("default").is_ok());
+  let denied_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(std::collections::HashSet::new()), &WasmResourceLimits::default());
+  let deny_err = denied_caller.check_messaging_connect("default").expect_err("empty allowed_messaging_topics must deny connect");
+  assert!(deny_err.contains("capability denied"), "unexpected deny error: {deny_err}");
+  let allowed_caller = denied_caller.with_allowed_messaging_topics(Arc::new(MessagingTopicMatcher::compile(["orders.>"]).expect("compile")));
+  assert!(allowed_caller.check_messaging_connect("default").is_ok());
+
+  // Compiled WASI component with deny-all default policy fails at client.connect with PermissionDenied and zero broker.connect calls.
+  let connects = Arc::new(AtomicUsize::new(0));
+  let disconnects = Arc::new(AtomicUsize::new(0));
+  let broker = MessagingBroker::new(TrackingDisconnectBackend {
+    next_id: Arc::new(AtomicUsize::new(0)),
+    connects: Arc::clone(&connects),
+    disconnects: Arc::clone(&disconnects),
+    disconnect_notify: Arc::new(tokio::sync::Notify::new()),
+  });
+  let loader = default_loader().with_messaging_broker(broker);
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "deny-connect-client", build_wasi_messaging_client_component()).await.expect("load client");
+
+  let pub_err = handle.call_service_bytes("svc", "publish", &enc_topic_payload("orders.created", b"hi")).await.expect_err("publish must fail at client.connect");
+  assert!(pub_err.to_string().contains("capability denied"), "expected capability denied, got: {pub_err}");
+  let req_err = handle.call_service_bytes("svc", "request", &enc_request_payload("orders.created", 500, b"hi")).await.expect_err("request must fail at client.connect");
+  assert!(req_err.to_string().contains("capability denied"), "expected capability denied, got: {req_err}");
+  assert_eq!(connects.load(Ordering::Acquire), 0, "broker.connect must never be invoked when allowed_messaging_topics is empty");
+  assert_eq!(disconnects.load(Ordering::Acquire), 0);
+
+  fiber.dispose().await.expect("dispose");
+}
+
+struct RecordingTimeoutBackend {
+  recorded_timeouts: Arc<Mutex<Vec<Option<u32>>>>,
+}
+
+impl MessagingBackend for RecordingTimeoutBackend {
+  fn connect(&self, broker_name: &str) -> BoxFuture<'static, Result<String, MessagingError>> {
+    Box::pin(std::future::ready(Ok(format!("rec:{broker_name}"))))
+  }
+  fn disconnect(&self, _connection_id: &str) -> BoxFuture<'static, Result<(), MessagingError>> {
+    Box::pin(std::future::ready(Ok(())))
+  }
+  fn publish(&self, _connection_id: &str, _topic: String, _message: BrokerMessage) -> BoxFuture<'static, Result<(), MessagingError>> {
+    Box::pin(std::future::ready(Ok(())))
+  }
+  fn request(&self, _connection_id: &str, _topic: String, _message: BrokerMessage, options: Option<BrokerRequestOptions>) -> BoxFuture<'static, Result<Vec<BrokerMessage>, MessagingError>> {
+    self.recorded_timeouts.lock().expect("lock").push(options.and_then(|o| o.timeout_ms));
+    Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"ok".to_vec())])))
+  }
+}
+
+#[tokio::test]
+async fn wasi_messaging_request_timeout_clamped_without_max_call_duration() {
+  assert_eq!(DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS, 30_000);
+  assert_eq!(WasmResourceLimits::default().max_messaging_request_timeout_ms, DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS);
+  let tight_ceiling = WasmResourceLimits { max_messaging_request_timeout_ms: 250, ..WasmResourceLimits::default() };
+  let wide = WasmResourceLimits { max_messaging_request_timeout_ms: 10_000, ..WasmResourceLimits::default() };
+  assert_eq!(wide.clamp_to(&tight_ceiling).max_messaging_request_timeout_ms, 250);
+
+  let wasm = build_wasi_messaging_client_component();
+
+  // 1. Real compiled WASI component passes timeout_ms = u32::MAX with max_call_duration = None; host clamps to 40 ms and returns Timeout promptly.
+  let (broker, mem) = MessagingBroker::in_memory();
+  let _pending_sub = mem.register_request_handler("slow.clamped", |_| Box::pin(std::future::pending()));
+  let limits = WasmResourceLimits { max_messaging_request_timeout_ms: 40, max_call_duration: None, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_messaging_broker(broker).with_allowed_messaging_topics(["slow.clamped"]).expect("allow topics");
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "timeout-clamp-client", wasm.clone()).await.expect("load timeout client");
+
+  let err = tokio::time::timeout(Duration::from_secs(5), handle.call_service_bytes("svc", "request", &enc_request_payload("slow.clamped", u32::MAX, b"ping")))
+    .await
+    .expect("clamped request must time out promptly")
+    .expect_err("pending handler must time out");
+  assert!(err.to_string().contains("timeout"), "expected timeout error, got: {err}");
+  fiber.dispose().await.expect("dispose timeout client");
+
+  // 2. Verify exact clamped timeout_ms forwarded to broker.request with max_call_duration: None vs tighter max_call_duration: Some(25ms).
+  let recorded = Arc::new(Mutex::new(Vec::new()));
+  let rec_broker = MessagingBroker::new(RecordingTimeoutBackend { recorded_timeouts: Arc::clone(&recorded) });
+
+  let no_call_dur_limits = WasmResourceLimits { max_messaging_request_timeout_ms: 40, max_call_duration: None, ..WasmResourceLimits::default() };
+  let no_call_dur_loader = permissive_loader(no_call_dur_limits).with_messaging_broker(rec_broker.clone()).with_allowed_messaging_topics(["rec.topic"]).expect("allow topics");
+  let (_ctx1, fiber1, h1) = load_messaging_handle(&no_call_dur_loader, "rec-none", wasm.clone()).await.expect("load rec-none");
+  assert_eq!(h1.call_service_bytes("svc", "request", &enc_request_payload("rec.topic", u32::MAX, b"a")).await.expect("req u32::MAX"), b"ok");
+  assert_eq!(h1.call_service_bytes("svc", "request", &enc_request_payload("rec.topic", 10, b"b")).await.expect("req 10ms"), b"ok");
+  fiber1.dispose().await.expect("dispose rec-none");
+
+  let tight_call_dur_limits = WasmResourceLimits { max_messaging_request_timeout_ms: 40, max_call_duration: Some(Duration::from_millis(25)), ..WasmResourceLimits::default() };
+  let tight_call_dur_loader = permissive_loader(tight_call_dur_limits).with_messaging_broker(rec_broker).with_allowed_messaging_topics(["rec.topic"]).expect("allow topics");
+  let (_ctx2, fiber2, h2) = load_messaging_handle(&tight_call_dur_loader, "rec-some", wasm).await.expect("load rec-some");
+  assert_eq!(h2.call_service_bytes("svc", "request", &enc_request_payload("rec.topic", u32::MAX, b"c")).await.expect("req tight call_dur"), b"ok");
+  fiber2.dispose().await.expect("dispose rec-some");
+
+  assert_eq!(*recorded.lock().expect("lock"), vec![Some(40), Some(10), Some(25)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wasi_messaging_memory_backend_request_enforces_hard_timeout_cap() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let _pending = mem.register_request_handler("cap.topic", |_| Box::pin(std::future::pending()));
+  let conn = broker.connect("default").await.expect("connect");
+
+  let start = tokio::time::Instant::now();
+  let err = broker.request(&conn, "cap.topic".to_owned(), BrokerMessage::new(b"x".to_vec()), Some(BrokerRequestOptions::new().with_timeout_ms(u32::MAX))).await.expect_err("must time out at hard cap");
+  assert_eq!(err, MessagingError::Timeout);
+  assert_eq!(start.elapsed(), Duration::from_millis(u64::from(DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS)));
+  broker.disconnect(&conn).await.expect("disconnect");
+}
+
+#[tokio::test]
+async fn wasi_messaging_publish_nonblocking_fanout_with_full_channel_and_concurrent_handlers() {
+  let (broker, mem) = MessagingBroker::in_memory();
+  let (_full_sub, mut rx_full) = mem.subscribe_channel("fanout.topic", 1);
+  let (_healthy_sub, mut rx_healthy) = mem.subscribe_channel("fanout.topic", 8);
+
+  // Two async handlers synchronizing on a 2-party barrier prove concurrent execution via try_join_all.
+  let barrier = Arc::new(tokio::sync::Barrier::new(2));
+  let h1_hits = Arc::new(AtomicUsize::new(0));
+  let h2_hits = Arc::new(AtomicUsize::new(0));
+  let (b1, c1) = (Arc::clone(&barrier), Arc::clone(&h1_hits));
+  let _h1 = mem.subscribe_handler("fanout.topic", move |_| {
+    let (b, c) = (Arc::clone(&b1), Arc::clone(&c1));
+    Box::pin(async move {
+      b.wait().await;
+      c.fetch_add(1, Ordering::AcqRel);
+      Ok(())
+    })
+  });
+  let (b2, c2) = (Arc::clone(&barrier), Arc::clone(&h2_hits));
+  let _h2 = mem.subscribe_handler("fanout.topic", move |_| {
+    let (b, c) = (Arc::clone(&b2), Arc::clone(&c2));
+    Box::pin(async move {
+      b.wait().await;
+      c.fetch_add(1, Ordering::AcqRel);
+      Ok(())
+    })
+  });
+
+  let loader = default_loader().with_messaging_broker(broker).with_allowed_messaging_topics(["fanout.topic"]).expect("allow topics");
+  let (_ctx, fiber, handle) = load_messaging_handle(&loader, "fanout-client", build_wasi_messaging_client_component()).await.expect("load fanout client");
+
+  // First publish fills rx_full (capacity 1) and delivers to rx_healthy + both concurrent handlers.
+  assert_eq!(
+    tokio::time::timeout(Duration::from_secs(5), handle.call_service_bytes("svc", "publish", &enc_topic_payload("fanout.topic", b"m1"))).await.expect("m1 must not deadlock").expect("publish m1"),
+    b"ok"
+  );
+  assert_eq!(rx_full.len(), 1);
+
+  // Leave rx_full completely full; second publish must still deliver immediately to rx_healthy and both concurrent handlers.
+  assert_eq!(
+    tokio::time::timeout(Duration::from_secs(5), handle.call_service_bytes("svc", "publish", &enc_topic_payload("fanout.topic", b"m2")))
+      .await
+      .expect("m2 must not block on full channel")
+      .expect("publish m2"),
+    b"ok"
+  );
+
+  assert_eq!(rx_healthy.recv().await.expect("healthy m1").data, b"m1");
+  assert_eq!(rx_healthy.recv().await.expect("healthy m2").data, b"m2");
+  assert_eq!(rx_full.recv().await.expect("full keeps m1").data, b"m1");
+  assert!(rx_full.try_recv().is_err(), "full channel dropped m2 without blocking peers");
+  assert_eq!((h1_hits.load(Ordering::Acquire), h2_hits.load(Ordering::Acquire)), (2, 2));
+
+  fiber.dispose().await.expect("dispose fanout client");
 }

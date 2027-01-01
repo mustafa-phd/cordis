@@ -4,7 +4,7 @@ use crate::{
 };
 use cordis_core::lock::lock;
 use cordis_integrity::fxhash::{FxHashMap, FxHashSet};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, try_join_all};
 use std::{
   fmt,
   sync::{
@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 pub const DEFAULT_MAX_MESSAGING_METADATA_ENTRIES: usize = 128;
 pub const DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES: u32 = 64;
 pub const DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS: u32 = 5_000;
+pub const DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS: u32 = 30_000;
 
 /// Errors returned by [`MessagingBackend`] and `wasi:messaging@0.2.0-draft` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,13 +581,14 @@ impl MessagingBackend for MemoryMessagingBackend {
     if channels.is_empty() && handlers.is_empty() {
       return Box::pin(std::future::ready(Ok(())));
     }
+    for tx in channels {
+      let _ = tx.try_send(message.clone());
+    }
+    if handlers.is_empty() {
+      return Box::pin(std::future::ready(Ok(())));
+    }
     Box::pin(async move {
-      for tx in channels {
-        let _ = tx.send(message.clone()).await;
-      }
-      for handler in handlers {
-        handler(message.clone()).await?;
-      }
+      try_join_all(handlers.into_iter().map(|handler| handler(message.clone()))).await?;
       Ok(())
     })
   }
@@ -610,7 +612,7 @@ impl MessagingBackend for MemoryMessagingBackend {
     if handlers.is_empty() {
       return Box::pin(std::future::ready(Err(MessagingError::Other(format!("no responders for topic \"{topic}\"")))));
     }
-    let timeout_ms = options.and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS);
+    let timeout_ms = options.and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS).min(DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS);
     let timeout = Duration::from_millis(u64::from(timeout_ms));
     Box::pin(async move {
       let fut = async move {
