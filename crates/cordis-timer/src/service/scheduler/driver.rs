@@ -74,7 +74,7 @@ fn drain_manual_triggers(
   while let Some(job_id) = inner.manual_triggers.pop_front() {
     match inner.get_by_id(job_id).map(|(s, j)| match &j.body {
       JobBody::After(..) => (s, true, true),
-      JobBody::Repeat(rb) => (s, false, rb.can_dispatch(j.state.overlap_policy())),
+      JobBody::Repeat(rb) => (s, false, rb.can_dispatch(rb.next_dispatch_policy(j.state.overlap_policy(), j.pending_triggers))),
     }) {
       Some((slot, true, _)) if inner.get_slot_mut(slot).is_some_and(|j| std::mem::take(&mut j.pending_triggers) != 0) => {
         let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
@@ -83,7 +83,7 @@ fn drain_manual_triggers(
       Some((_, false, false)) => requeue_triggers.push(job_id),
       Some((slot, false, true)) => {
         let (d, nr, ev, mf) = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, true, None);
-        if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.pending_triggers > 0) {
+        if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.has_pending_work()) {
           requeue_triggers.push(job_id);
         }
         push_item(d.map(DispatchItem::Repeat), nr, ev, mf);
@@ -180,7 +180,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
   }
   let (run_number, prev_ms) = state.record_run(fire_time_ms);
   let job_ctx = matches!(task, AfterTask::WithContext(_))
-    .then(|| JobContext::new(&state, run_number, RepeatFireTimes { scheduled_ms, fire_ms: fire_time_ms, prev_ms, next_ms: None }, is_manual_trigger, timeout_deadline));
+    .then(|| JobContext::new(&state, run_number, RepeatFireTimes { scheduled_ms, fire_ms: fire_time_ms, prev_ms, next_ms: None }, is_manual_trigger, false, timeout_deadline));
   let (mut fut_opt, start, start_gen) = (None, *started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
   let invoked = start_and_invoke(&ctx, &state, run_number, fire_time_ms, is_manual_trigger, || match task {
     AfterTask::Unit(fut) => (None, None, Ok(fut)),
@@ -234,6 +234,7 @@ struct PendingCancelOther {
   label: &'static str,
   run_number: u64,
   is_manual_trigger: bool,
+  is_backfill: bool,
   run_gen: u64,
   resched_gen: u64,
   was_cron_backoff: bool,
@@ -261,7 +262,7 @@ impl Drop for PendingCancelCleanupGuard {
 }
 
 fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: PendingCancelOther) {
-  let PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, mut fut, task_fn } = pending;
+  let PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, is_backfill, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, mut fut, task_fn } = pending;
   let handle = ActiveCancelHandle::new(run_gen);
   let (stored, evicted, dt) = {
     let mut inner = lock(&shard.inner);
@@ -289,6 +290,7 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
         handle,
         resched_gen,
         is_manual_trigger,
+        is_backfill,
         was_cron_backoff,
         init: CancelOtherInit::Started { run_number, started_at: start, timeout_at, job_ctx, fut, start_gen },
       },
@@ -319,7 +321,7 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
 
 #[inline]
 async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: RepeatDispatch, started_at: &mut Option<Instant>) {
-  let RepeatDispatch { state, ctx, label, mut fire_times, is_manual_trigger, mode } = rd;
+  let RepeatDispatch { state, ctx, label, mut fire_times, is_manual_trigger, is_backfill, mode } = rd;
   let (mut task_fn, kind, deferred_spec) = match mode {
     RepeatDispatchMode::CancelOtherChained { prev, handle, resched_gen, was_cron_backoff } => {
       spawn_cancel_other_task(
@@ -331,6 +333,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
           handle,
           resched_gen,
           is_manual_trigger,
+          is_backfill,
           was_cron_backoff,
           init: CancelOtherInit::Chained { scheduled_ms: fire_times.scheduled_ms, next_ms: fire_times.next_ms, prev },
         },
@@ -358,11 +361,11 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       stop_repeat_at_max_runs(&state, shard, !matches!(kind, InlineRepeatKind::Serial { .. }));
       fire_times.next_ms = None;
     } else if let InlineRepeatKind::Serial { cron_target, .. } = &kind {
-      fire_times.next_ms =
-        deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) }));
+      fire_times.next_ms = deferred_spec
+        .and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger || is_backfill { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) }));
     }
     let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
-    let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger), fire_times, start);
+    let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger, is_backfill), fire_times, start);
     let ready_outcome = match inv {
       Ok(out) => out,
       Err(mut fut) => match std::future::poll_fn(|cx| Poll::Ready(poll_once_caught(cx, &mut |cx| fut.as_mut().poll(cx)))).await {
@@ -375,7 +378,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
             InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => handle_pending_cancel_other(
               sched,
               shard,
-              PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
+              PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, is_backfill, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
             ),
             InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
               drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));

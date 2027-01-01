@@ -6,11 +6,11 @@ use std::sync::{
 
 use arc_swap::Guard;
 
-use super::dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, GATE_HAS_TARGETS, GATE_SINGLE_FALLBACK, GATE_SINGLE_STATIC, level_allows};
+use super::dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, GATE_HAS_SPANS, GATE_HAS_TARGETS, GATE_SINGLE_FALLBACK, GATE_SINGLE_STATIC, level_allows};
 use super::{LoggerService, SPAN_LEVELS};
 use crate::level::LoggerType;
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, clamp_entries_into_sorted};
-use crate::trace::{Span, SpanContext, SpanFieldsArc, SpanMeta};
+use crate::trace::{Span, SpanContext, SpanFieldsArc, SpanMeta, with_current_span};
 
 pub struct Logger {
   pub name: String,
@@ -105,7 +105,7 @@ impl Logger {
     if !self.service.maybe_enabled(level, self.level) {
       return;
     }
-    if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
+    if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate_and_span(self.service.inner.gate.0.1.load(Ordering::Relaxed), level, Some(meta)) {
       let args = vec![LogValue::String(event.to_owned())];
       self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
         if let Some((busy_ns, idle_ns)) = timing {
@@ -132,6 +132,10 @@ impl Logger {
   }
 
   fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<(u64, Option<Guard<Arc<DispatchSnapshot>>>)> {
+    self.check_enabled_with_gate_and_span(gate, level, None)
+  }
+
+  fn check_enabled_with_gate_and_span(&self, gate: u64, level: u8, explicit_meta: Option<Option<&SpanMeta>>) -> Option<(u64, Option<Guard<Arc<DispatchSnapshot>>>)> {
     let epoch = gate >> 16;
     if (gate & GATE_HAS_TARGETS) == 0 {
       if (gate & GATE_SINGLE_STATIC) != 0 {
@@ -142,6 +146,14 @@ impl Logger {
       }
       return Some((0, None));
     }
+    if (gate & GATE_HAS_SPANS) != 0 {
+      let snap = self.service.inner.snapshot.0.load();
+      let max_p1 = match explicit_meta {
+        Some(meta) => snap.effective_max_p1(&self.name, self.level, meta),
+        None => with_current_span(|sp| snap.effective_max_p1(&self.name, self.level, sp.and_then(|(_, m)| m))),
+      };
+      return (level < max_p1).then_some((snap.epoch, Some(snap)));
+    }
     let cacheable = self.name.as_str() == self.shared_name.as_ref();
     if epoch != 0 && cacheable {
       let key = pack_level_cache(epoch, self.level, 0);
@@ -151,7 +163,7 @@ impl Logger {
       }
     }
     let snap = self.service.inner.snapshot.0.load();
-    let max_p1 = snap.effective_max_p1(&self.name, self.level);
+    let max_p1 = snap.effective_max_p1(&self.name, self.level, None);
     if snap.epoch != 0 && cacheable {
       self.level_cache.store(pack_level_cache(snap.epoch, self.level, max_p1), Ordering::Relaxed);
     }

@@ -26,6 +26,7 @@ pub(super) const CACHE_EPOCH_MASK: u64 = (1u64 << 47) - 1;
 pub(super) const GATE_HAS_TARGETS: u64 = 1 << 8;
 pub(super) const GATE_SINGLE_STATIC: u64 = 1 << 9;
 pub(super) const GATE_SINGLE_FALLBACK: u64 = 1 << 10;
+pub(super) const GATE_HAS_SPANS: u64 = 1 << 11;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Copy, Clone)]
@@ -255,8 +256,8 @@ pub(super) enum LevelRule {
 
 pub(super) fn classify_levels(cfg: &ExporterConfig, env_filter: Option<&LogLevelFilter>) -> LevelRule {
   match cfg.levels.as_ref().filter(|f| !f.is_empty()) {
-    None => env_filter.filter(|f| !f.has_targets()).and_then(LogLevelFilter::default_level).map_or(LevelRule::Fallback, LevelRule::Static),
-    Some(f) if !f.has_targets() => f.default_level().map_or(LevelRule::Fallback, LevelRule::Static),
+    None => env_filter.filter(|f| !f.has_targets() && !f.has_span_directives()).and_then(LogLevelFilter::default_level).map_or(LevelRule::Fallback, LevelRule::Static),
+    Some(f) if !f.has_targets() && !f.has_span_directives() => f.default_level().map_or(LevelRule::Fallback, LevelRule::Static),
     Some(f) => LevelRule::Compiled(f.clone()),
   }
 }
@@ -277,24 +278,25 @@ pub(super) struct DispatchSnapshot {
   pub(super) env_filter: Option<LogLevelFilter>,
   pub(super) buffer_enabled: bool,
   pub(super) capture_thread: u8,
+  pub(super) has_spans: bool,
   pub(super) sampler: Option<Arc<Sampler>>,
   pub(super) base_bindings: Option<Arc<FlatBindings>>,
 }
 impl DispatchSnapshot {
-  pub(super) fn buffer_limit(&self, name: &str, ov: Option<u8>, fb: &mut Option<Option<u8>>) -> u8 {
-    fb.get_or_insert_with(|| self.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(ov)).unwrap_or(LoggerLevel::Info.as_u8())
+  pub(super) fn buffer_limit(&self, name: &str, ov: Option<u8>, span_meta: Option<&SpanMeta>, fb: &mut Option<Option<u8>>) -> u8 {
+    fb.get_or_insert_with(|| self.env_filter.as_ref().and_then(|f| f.effective_level_with_meta(name, span_meta)).or(ov)).unwrap_or(LoggerLevel::Info.as_u8())
   }
-  pub(super) fn entry_limit(&self, entry: &Entry, name: &str, ov: Option<u8>, fb: &mut Option<Option<u8>>) -> u8 {
+  pub(super) fn entry_limit(&self, entry: &Entry, name: &str, ov: Option<u8>, span_meta: Option<&SpanMeta>, fb: &mut Option<Option<u8>>) -> u8 {
     match &entry.rule {
       LevelRule::Static(l) => *l,
-      LevelRule::Fallback => self.buffer_limit(name, ov, fb),
-      LevelRule::Compiled(filter) => filter.effective_level(name).unwrap_or_else(|| self.buffer_limit(name, ov, fb)),
+      LevelRule::Fallback => self.buffer_limit(name, ov, span_meta, fb),
+      LevelRule::Compiled(filter) => filter.effective_level_with_meta(name, span_meta).unwrap_or_else(|| self.buffer_limit(name, ov, span_meta, fb)),
     }
   }
-  pub(super) fn effective_max_p1(&self, name: &str, ov: Option<u8>) -> u8 {
+  pub(super) fn effective_max_p1(&self, name: &str, ov: Option<u8>, span_meta: Option<&SpanMeta>) -> u8 {
     let mut fb = None;
-    let init = if self.buffer_enabled { self.buffer_limit(name, ov, &mut fb) } else { u8::MAX };
-    self.exporters.iter().fold(init, |m, e| max_non_off(m, self.entry_limit(e, name, ov, &mut fb))).wrapping_add(1)
+    let init = if self.buffer_enabled { self.buffer_limit(name, ov, span_meta, &mut fb) } else { u8::MAX };
+    self.exporters.iter().fold(init, |m, e| max_non_off(m, self.entry_limit(e, name, ov, span_meta, &mut fb))).wrapping_add(1)
   }
 }
 
@@ -303,19 +305,25 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
     return (0, (snap.epoch & CACHE_EPOCH_MASK) << 16);
   }
   let info = LoggerLevel::Info.as_u8();
-  let mut has_targets = snap.env_filter.as_ref().is_some_and(LogLevelFilter::has_targets);
-  let env_max = snap.env_filter.as_ref().map_or(info, |f| f.targets().fold(f.default_level().unwrap_or(info), |m, (_, l)| max_non_off(m, l)));
+  let mut has_spans = snap.env_filter.as_ref().is_some_and(LogLevelFilter::has_span_directives);
+  let mut has_targets = has_spans || snap.env_filter.as_ref().is_some_and(LogLevelFilter::has_targets);
+  let env_max = snap.env_filter.as_ref().map_or(info, |f| {
+    let base = max_non_off(f.default_level().unwrap_or(info), f.max_span_level());
+    f.targets().fold(base, |m, (_, l)| max_non_off(m, l))
+  });
   let max_lvl = snap.exporters.iter().fold(if snap.buffer_enabled { env_max } else { u8::MAX }, |acc, entry| match &entry.rule {
     LevelRule::Static(l) => max_non_off(acc, *l),
     LevelRule::Fallback => max_non_off(acc, env_max),
     LevelRule::Compiled(filter) => {
       has_targets = true;
-      let hi = filter.targets().fold(filter.default_level().map_or(acc, |d| max_non_off(acc, d)), |a, (_, l)| max_non_off(a, l));
+      has_spans |= filter.has_span_directives();
+      let base = max_non_off(filter.default_level().map_or(acc, |d| max_non_off(acc, d)), filter.max_span_level());
+      let hi = filter.targets().fold(base, |a, (_, l)| max_non_off(a, l));
       if filter.default_level().is_some() { hi } else { max_non_off(hi, env_max) }
     }
   });
   let max_p1 = max_lvl.wrapping_add(1);
-  let single_flags = if snap.buffer_enabled {
+  let single_flags = if snap.buffer_enabled || has_spans {
     0
   } else {
     match snap.exporters.as_slice() {
@@ -324,7 +332,7 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
       _ => 0,
     }
   };
-  (max_p1, ((snap.epoch & CACHE_EPOCH_MASK) << 16) | if has_targets { GATE_HAS_TARGETS } else { 0 } | single_flags | u64::from(max_p1))
+  (max_p1, ((snap.epoch & CACHE_EPOCH_MASK) << 16) | if has_targets { GATE_HAS_TARGETS } else { 0 } | if has_spans { GATE_HAS_SPANS } else { 0 } | single_flags | u64::from(max_p1))
 }
 
 pub(super) struct RingBuffer {

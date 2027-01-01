@@ -19,5 +19,6 @@ mod queue_races;
 mod sampling;
 mod service_runtime;
 mod source_locations;
+mod span_filter;
 mod trace_context;
 mod writer_exporter;

@@ -1036,3 +1036,66 @@ fn sampling_hook_reentrant_logging_does_not_recurse() {
   assert_eq!(msgs[0].name.as_ref(), "svc:reentrant");
   assert_eq!(msgs[1].name.as_ref(), "metrics:sampler");
 }
+
+#[test]
+fn overflow_past_20bit_counter_never_fails_open_for_large_initial_or_thereafter() {
+  const COUNT_MAX: u32 = (1 << 20) - 1;
+
+  // 1. initial > COUNT_MAX with thereafter == 0: must saturate in u64 overflow counter, never fail open.
+  {
+    let svc = LoggerService::with_buffer_capacity(0);
+    strip_console(&svc);
+    let counter = CountingExporter::with_level(LoggerLevel::Info);
+    svc.register_exporter(counter.clone());
+
+    let initial = COUNT_MAX + 5;
+    svc.set_sampling_policy(Some(SamplingPolicy::new(600_000, initial, 0)));
+    let log = svc.logger("svc:overflow-initial");
+    let total = (initial as usize) + 25;
+    for _ in 0..total {
+      log.info(vec![LogValue::Uint(1)]);
+    }
+    assert_eq!(counter.count(), initial as usize);
+    assert_eq!(svc.sampled_dropped_count(), 25);
+  }
+
+  // 2. initial > COUNT_MAX with thereafter > 0: must continue exact periodic sampling past 20-bit boundary.
+  {
+    let svc = LoggerService::with_buffer_capacity(0);
+    strip_console(&svc);
+    let counter = CountingExporter::with_level(LoggerLevel::Info);
+    svc.register_exporter(counter.clone());
+
+    let initial = COUNT_MAX + 3;
+    let thereafter = 7u32;
+    svc.set_sampling_policy(Some(SamplingPolicy::new(600_000, initial, thereafter)));
+    let log = svc.logger("svc:overflow-initial-periodic");
+    let extra = 21usize; // exactly 3 periodic emissions
+    let total = (initial as usize) + extra;
+    for _ in 0..total {
+      log.info(vec![LogValue::Uint(2)]);
+    }
+    let expected = (initial as usize) + extra / (thereafter as usize);
+    assert_eq!(counter.count(), expected);
+    assert_eq!(svc.sampled_dropped_count(), (total - expected) as u64);
+  }
+
+  // 3. initial == 1 with thereafter > COUNT_MAX: must emit record 1 and record (1 + thereafter) only.
+  {
+    let svc = LoggerService::with_buffer_capacity(0);
+    strip_console(&svc);
+    let counter = CountingExporter::with_level(LoggerLevel::Info);
+    svc.register_exporter(counter.clone());
+
+    let initial = 1u32;
+    let thereafter = COUNT_MAX + 8;
+    svc.set_sampling_policy(Some(SamplingPolicy::new(600_000, initial, thereafter)));
+    let log = svc.logger("svc:overflow-thereafter");
+    let total = (initial as usize) + (thereafter as usize) + 10;
+    for _ in 0..total {
+      log.info(vec![LogValue::Uint(3)]);
+    }
+    assert_eq!(counter.count(), 2);
+    assert_eq!(svc.sampled_dropped_count(), (total - 2) as u64);
+  }
+}

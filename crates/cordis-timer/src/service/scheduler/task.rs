@@ -2,8 +2,9 @@ use super::exec::{compute_bounded_jitter, compute_delay_plan};
 use super::{NextSchedule, RepeatPlan, split_sleep_chunk};
 use crate::service::handle::{ActiveCancelHandle, JobContext, JobExtra, JobState, NONE_TS, load_ts};
 use crate::service::types::{FailurePolicy, JobOptions, OverlapPolicy, ScheduleError, TimerRemovalReason};
-use crate::{CronSchedule, CustomTrigger, MAX_CALENDAR_SKIP_ITERATIONS, TriggerContext};
+use crate::{CronSchedule, CustomTrigger, ExclusionCalendar, MAX_CALENDAR_SKIP_ITERATIONS, TriggerContext};
 use cordis_core::{BoxFuture, CoreError};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -90,6 +91,16 @@ fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: Trig
     let cand = trigger.safe_next_fire_ms(&ctx)?;
     ret_if!(min_exclusive_ms.is_some_and(|m| cand <= m), None);
     end_at_ms.is_none_or(|e| cand <= e).then_some(cand)
+  }
+}
+
+fn eval_custom_in_window(trigger: &CustomTrigger, cal: Option<&ExclusionCalendar>, ctx: TriggerContext, min_exclusive_ms: Option<i64>, end_at_ms: i64) -> Option<i64> {
+  if let Some(cal) = cal {
+    cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, Some(end_at_ms))
+  } else {
+    let cand = trigger.safe_next_fire_ms(&ctx)?;
+    ret_if!(min_exclusive_ms.is_some_and(|m| cand <= m) || cand > end_at_ms, None);
+    Some(cand)
   }
 }
 
@@ -182,6 +193,95 @@ impl RepeatSpec {
     }
     .filter(|&ts| end_at_ms.is_none_or(|end| ts <= end))
   }
+  pub(super) fn enumerate_window(&self, state: &JobState, start_at_ms: i64, end_at_ms: i64, max_runs: usize) -> Option<(Vec<i64>, bool)> {
+    let (cal, job_start, job_end) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.start_at_ms, o.end_at_ms)).unwrap_or((None, None, None));
+    let eff_start = job_start.map_or(start_at_ms, |s| start_at_ms.max(s));
+    let eff_end = job_end.map_or(end_at_ms, |e| end_at_ms.min(e));
+    if matches!(self, Self::FixedDelay(_)) {
+      return None;
+    }
+    let mut out = Vec::with_capacity(max_runs.min(256));
+    ret_if!(eff_start > eff_end, Some((out, false)));
+    let mut truncated = false;
+    match self {
+      Self::Every(p) => {
+        let Some(period_ms) = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0) else { return Some((out, false)) };
+        let Some(mut cur) = (if let Some(cal) = cal.as_deref() { cal.next_allowed_every_ms(eff_start, period_ms, Some(eff_end)) } else { Some(eff_start) }) else {
+          return Some((out, false));
+        };
+        while cur <= eff_end {
+          if out.len() == max_runs {
+            truncated = true;
+            break;
+          }
+          out.push(cur);
+          let Some(next) = cur.checked_add(period_ms).filter(|&ts| ts <= eff_end) else { break };
+          let Some(allowed) = (if let Some(cal) = cal.as_deref() { cal.next_allowed_every_ms(next, period_ms, Some(eff_end)) } else { Some(next) }) else {
+            break;
+          };
+          if allowed <= cur {
+            break;
+          }
+          cur = allowed;
+        }
+      }
+      Self::Cron(cron, _) => {
+        let mut cursor = eff_start.saturating_sub(1);
+        loop {
+          let cand = if let Some(cal) = cal.as_deref() { cal.next_allowed_cron_ms(cron, cursor, Some(eff_end)) } else { cron.next_utc_millis_after(cursor).filter(|&ts| ts <= eff_end) };
+          let Some(ts) = cand else { break };
+          if ts < eff_start || ts <= cursor {
+            break;
+          }
+          if out.len() == max_runs {
+            truncated = true;
+            break;
+          }
+          out.push(ts);
+          cursor = ts;
+        }
+      }
+      Self::Custom(trigger, _) => {
+        let mut ctx = TriggerContext { now_ms: eff_start, last_scheduled_ms: None, last_actual_ms: None, last_completion_ms: None, runs: state.runs(), consecutive_failures: 0 };
+        let Some(mut cand) = eval_custom_in_window(trigger, cal.as_deref(), ctx, None, eff_end) else { return Some((out, false)) };
+        for _ in 0..MAX_CALENDAR_SKIP_ITERATIONS {
+          if cand >= eff_start {
+            break;
+          }
+          ctx.last_scheduled_ms = Some(cand);
+          let Some(next) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end) else { return Some((out, false)) };
+          cand = next;
+        }
+        if cand < eff_start {
+          ctx.last_scheduled_ms = Some(eff_start.saturating_sub(1).max(cand));
+          ctx.now_ms = ctx.now_ms.max(eff_start);
+          let Some(jumped) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end).filter(|&ts| ts >= eff_start) else {
+            return Some((out, false));
+          };
+          cand = jumped;
+        }
+        while cand <= eff_end {
+          if out.len() == max_runs {
+            truncated = true;
+            break;
+          }
+          out.push(cand);
+          ctx.now_ms = cand;
+          ctx.last_scheduled_ms = Some(cand);
+          ctx.last_actual_ms = Some(cand);
+          ctx.last_completion_ms = Some(cand);
+          ctx.runs = ctx.runs.saturating_add(1);
+          let Some(next) = eval_custom_in_window(trigger, cal.as_deref(), ctx, Some(cand), eff_end) else { break };
+          if next <= cand {
+            break;
+          }
+          cand = next;
+        }
+      }
+      Self::FixedDelay(_) => return None,
+    }
+    Some((out, truncated))
+  }
   pub(super) fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
     matches!(self, Self::Cron(..) | Self::Custom(..)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some())
   }
@@ -254,6 +354,12 @@ impl RepeatSpec {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BackfillEntry {
+  pub(super) scheduled_ms: i64,
+  pub(super) overlap: OverlapPolicy,
+}
+
 pub(in crate::service) struct RepeatBody {
   pub(in crate::service) spec: RepeatSpec,
   pub(super) task_fn: Option<RepeatTaskFn>,
@@ -263,17 +369,21 @@ pub(in crate::service) struct RepeatBody {
   pub(super) run_gen: u64,
   pub(super) active_cancel: Option<ActiveCancelHandle>,
   pub(super) buffered_tick: bool,
+  pub(super) backfill_queue: VecDeque<BackfillEntry>,
 }
 
 impl RepeatBody {
   pub(super) fn new(spec: RepeatSpec, task: RepeatTaskFn) -> Self {
-    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None, buffered_tick: false }
+    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None, buffered_tick: false, backfill_queue: VecDeque::new() }
   }
   pub(super) fn cron_target(&self) -> Option<i64> {
     match &self.spec {
       RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts != NONE_TS => Some(*ts),
       _ => None,
     }
+  }
+  pub(super) fn next_dispatch_policy(&self, default_policy: OverlapPolicy, pending_triggers: u32) -> OverlapPolicy {
+    if pending_triggers == 0 { self.backfill_queue.front().map_or(default_policy, |e| e.overlap) } else { default_policy }
   }
   pub(super) fn can_dispatch(&self, policy: OverlapPolicy) -> bool {
     self.task_fn.is_some() || (policy == OverlapPolicy::CancelOther && self.active_cancel.is_some())

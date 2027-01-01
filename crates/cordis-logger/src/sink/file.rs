@@ -223,9 +223,13 @@ impl FileState {
     Ok(())
   }
   pub(super) fn reopen(&mut self) -> io::Result<()> {
-    self.flush_buf()?;
-    (self.file, self.size, self.bucket, self.last_write_ts) = (None, 0, None, None);
+    let flush_err = self.flush_buf().err();
+    self.write_buf.clear();
+    (self.file, self.size, self.bucket, self.last_write_ts, self.last_archive, self.archives, self.archives_total_bytes) = (None, 0, None, None, None, None, 0);
     self.open_in_dir(None)?;
+    if let Some(err) = flush_err {
+      return Err(err);
+    }
     self.last_error.clear();
     Ok(())
   }
@@ -277,52 +281,68 @@ impl FileState {
         return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
       }
       if !std::mem::replace(&mut scanned, true) {
+        self.archives = None;
+        self.archives_total_bytes = 0;
         seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|(a, _)| a.stamp == sb).map(|(a, _)| a.seq).max().unwrap_or(seq).max(seq);
       }
       seq = seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?;
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 archive collision retries"))
   }
-  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<CachedArchive>) -> io::Result<()> {
-    let (archives, truncated) = match self.archives.as_mut() {
-      Some(a) => (a, false),
-      None => {
-        let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
-        let mut found: Vec<_> = entries
-          .into_iter()
-          .filter_map(|(mut a, reg)| {
-            if !reg {
-              return None;
-            }
-            if let Some(ref fresh) = just_archived
-              && a.name == fresh.name
-            {
-              a.ts_ms = fresh.ts_ms;
-            }
-            Some(a)
-          })
-          .collect();
-        found.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-        self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
-        (self.archives.insert(VecDeque::from(found)), trunc)
-      }
-    };
+  fn load_archives(&mut self, just_archived: Option<(&OsStr, u64)>) -> io::Result<bool> {
+    let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
+    let mut found: Vec<_> = entries
+      .into_iter()
+      .filter_map(|(mut a, reg)| {
+        if !reg {
+          return None;
+        }
+        if let Some((fresh_name, fresh_ts)) = just_archived
+          && a.name.as_os_str() == fresh_name
+        {
+          a.ts_ms = fresh_ts;
+        }
+        Some(a)
+      })
+      .collect();
+    found.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
+    self.archives = Some(VecDeque::from(found));
+    Ok(trunc)
+  }
+  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<(OsString, u64)>) -> io::Result<()> {
+    let fresh_ref = just_archived.as_ref().map(|(n, ts)| (n.as_os_str(), *ts));
+    let mut rescanned = self.archives.is_none();
+    let mut truncated = if self.archives.is_none() { self.load_archives(fresh_ref)? } else { false };
     let mut err = None;
-    while let Some(front) = archives.front() {
-      let over_files = self.max_files.is_some_and(|lim| archives.len() > lim);
+    while let Some(front_name) = self.archives.as_ref().and_then(|a| {
+      let front = a.front()?;
+      let over_files = self.max_files.is_some_and(|lim| a.len() > lim);
       let over_bytes = self.max_total_bytes.is_some_and(|lim| self.archives_total_bytes > lim);
       let over_age = self.max_age_ms.is_some_and(|lim| now_ms.saturating_sub(front.ts_ms) > lim);
-      if !over_files && !over_bytes && !over_age {
-        break;
-      }
-      if let Err(e) = self.dir.symlink_metadata(&front.name).and_then(|m| if m.is_file() { self.dir.remove_file(&front.name) } else { Ok(()) })
-        && e.kind() != io::ErrorKind::NotFound
-      {
-        err = Some(e);
-        break;
-      }
-      if let Some(removed) = archives.pop_front() {
-        self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+      (over_files || over_bytes || over_age).then(|| front.name.clone())
+    }) {
+      match self.dir.symlink_metadata(&front_name).and_then(|m| if m.is_file() { self.dir.remove_file(&front_name) } else { Ok(()) }) {
+        Ok(()) => {
+          if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
+            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+          }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+          if !std::mem::replace(&mut rescanned, true) {
+            self.archives = None;
+            self.archives_total_bytes = 0;
+            truncated |= self.load_archives(fresh_ref)?;
+          } else if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
+            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+          }
+        }
+        Err(e) => {
+          self.archives = None;
+          self.archives_total_bytes = 0;
+          err = Some(e);
+          break;
+        }
       }
     }
     if truncated {
@@ -348,13 +368,12 @@ impl FileState {
       let archive_bucket = if bms == 0 { b } else { self.bucket.unwrap_or(b) };
       let archive_ts_ms = self.last_write_ts.unwrap_or_else(|| if crossed { archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000) } else { ts });
       if let Some(arch) = self.archive_active_file(archive_bucket, archive_ts_ms)? {
+        just_archived = Some((arch.name.clone(), arch.ts_ms));
         if let Some(archives) = self.archives.as_mut() {
           self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
           let pos =
             if archives.back().is_none_or(|l| l.sort_key() <= arch.sort_key()) { archives.len() } else { archives.iter().position(|c| c.sort_key() > arch.sort_key()).unwrap_or(archives.len()) };
           archives.insert(pos, arch);
-        } else {
-          just_archived = Some(arch);
         }
       }
       self.last_write_ts = None;
