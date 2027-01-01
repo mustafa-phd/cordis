@@ -2530,3 +2530,142 @@ async fn concurrent_set_inject_replace_runtime_and_dispose_serializes_watchers()
   }
   root.flush().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_runtime_pokes_never_deadlock_concurrent_update_settle_or_dispose() {
+  struct OffRtDep;
+  impl cordis_core::Service for OffRtDep {
+    const NAME: &'static str = "off-rt-dep";
+    type Metadata = ();
+  }
+
+  let rt = tokio::runtime::Handle::current();
+
+  // Case 1: Root created on a Tokio runtime; off-Tokio threads race restart() and set_inject()
+  // against concurrent update(), settle(), and dispose() calls.
+  for round in 0..24usize {
+    let root = Context::new();
+    let _dep = root.provide(Arc::new(OffRtDep)).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let r = Arc::clone(&runs);
+    let fiber = root
+      .use_component(Component::new(move |_| {
+        r.fetch_add(1, Ordering::AcqRel);
+        Ok(EffectOutput::None)
+      }))
+      .unwrap();
+    fiber.await_active().await.unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let (f1, b1) = (fiber.clone(), Arc::clone(&barrier));
+    let t_restart = std::thread::spawn(move || {
+      b1.wait();
+      for _ in 0..4 {
+        let _ = f1.restart();
+      }
+    });
+    let (f2, b2) = (fiber.clone(), Arc::clone(&barrier));
+    let t_inject = std::thread::spawn(move || {
+      b2.wait();
+      let _ = f2.set_inject(Inject::of::<OffRtDep>());
+      let _ = f2.set_inject(Inject::default());
+    });
+    let (f3, b3, rt3) = (fiber.clone(), Arc::clone(&barrier), rt.clone());
+    let t_update = std::thread::spawn(move || {
+      b3.wait();
+      rt3.block_on(f3.update(Arc::new(round)))
+    });
+    let (f4, b4, rt4) = (fiber.clone(), Arc::clone(&barrier), rt.clone());
+    let t_settle_or_dispose = std::thread::spawn(move || {
+      b4.wait();
+      if round % 3 == 0 {
+        let _ = rt4.block_on(f4.dispose());
+      } else {
+        let _ = rt4.block_on(f4.settle());
+      }
+    });
+
+    t_restart.join().unwrap();
+    t_inject.join().unwrap();
+    let _ = t_update.join().unwrap();
+    t_settle_or_dispose.join().unwrap();
+    if round % 3 != 0 {
+      fiber.await_active().await.unwrap();
+      fiber.dispose().await.unwrap();
+    }
+    root.flush().await;
+  }
+
+  // Case 2: Root created completely off-Tokio (no runtime handle observed yet);
+  // off-Tokio pokes race with update()/settle() on a Tokio runtime.
+  for round in 0..16usize {
+    let (root, fiber) = std::thread::spawn(|| {
+      let root = Context::new();
+      let fiber = root.use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+      (root, fiber)
+    })
+    .join()
+    .unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let (f1, b1) = (fiber.clone(), Arc::clone(&barrier));
+    let t_poke = std::thread::spawn(move || {
+      b1.wait();
+      for _ in 0..4 {
+        let _ = f1.restart();
+      }
+    });
+    let (f2, b2, rt2) = (fiber.clone(), Arc::clone(&barrier), rt.clone());
+    let t_update = std::thread::spawn(move || {
+      b2.wait();
+      rt2.block_on(f2.update(Arc::new(round)))
+    });
+    barrier.wait();
+    let _ = fiber.settle().await;
+    t_poke.join().unwrap();
+    t_update.join().unwrap().unwrap();
+    fiber.await_active().await.unwrap();
+    fiber.dispose().await.unwrap();
+    root.flush().await;
+  }
+}
+
+#[test]
+fn off_runtime_sync_driver_preserves_pending_work_and_recovers_after_runtime_shutdown() {
+  // 1. Mount a sync component completely off-Tokio whose apply calls restart() on itself
+  // so finish_sync_driver_locked sees has_pending_work(d) == true with no Tokio runtime.
+  let runs = Arc::new(AtomicUsize::new(0));
+  let r = Arc::clone(&runs);
+  let root = Context::new();
+  let fiber = root
+    .use_component(Component::new(move |ctx| {
+      if r.fetch_add(1, Ordering::AcqRel) == 0 {
+        ctx.fiber().restart()?;
+      }
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  assert_eq!(runs.load(Ordering::Acquire), 1);
+
+  // Pending work must NOT have been silently dropped; settle() on a Tokio runtime must drive it.
+  let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+  rt1.block_on(async {
+    fiber.await_active().await.unwrap();
+  });
+  assert_eq!(runs.load(Ordering::Acquire), 2);
+
+  // 2. Shut down rt1, then poke the fiber off-Tokio (which attempts to spawn on the shut-down cached handle).
+  drop(rt1);
+  fiber.restart().unwrap();
+
+  // 3. A subsequent settle() / update() on a new Tokio runtime must recover and drive the fiber.
+  let rt2 = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt2.block_on(async {
+    fiber.await_active().await.unwrap();
+    assert_eq!(runs.load(Ordering::Acquire), 3);
+    fiber.update(Arc::new(42usize)).await.unwrap();
+    assert_eq!(runs.load(Ordering::Acquire), 4);
+    fiber.dispose().await.unwrap();
+    root.flush().await;
+  });
+}

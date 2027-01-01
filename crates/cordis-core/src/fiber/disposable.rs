@@ -6,14 +6,14 @@ use crate::{
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AnyArc, CoreError, DropGuard, EffectLabel, Key, catch_async_res, catch_sync,
-    lock::{lock, write},
+    lock::{lock, read, write},
   },
 };
 use futures_util::future::BoxFuture;
 use std::{
   future::Future,
   sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock, RwLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
@@ -614,14 +614,49 @@ impl Disposable {
   }
 }
 
-#[derive(Default)]
 pub(crate) struct RuntimeTracker {
   pub(super) active: AtomicUsize,
   idle: Notify,
+  handle: RwLock<Option<tokio::runtime::Handle>>,
+}
+impl Default for RuntimeTracker {
+  fn default() -> Self {
+    let rt = Self { active: AtomicUsize::new(0), idle: Notify::new(), handle: RwLock::new(None) };
+    rt.capture_current();
+    rt
+  }
 }
 impl RuntimeTracker {
   #[inline]
+  pub(super) fn capture_current(&self) {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+      self.store_handle(h);
+    }
+  }
+  #[inline]
+  fn store_handle(&self, h: tokio::runtime::Handle) {
+    #[cfg(not(target_family = "wasm"))]
+    if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+      let same = read(&self.handle).as_ref().is_some_and(|cur| cur.id() == h.id());
+      if !same {
+        *write(&self.handle) = Some(h);
+      }
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = h;
+  }
+  #[inline]
+  pub(super) fn handle(&self) -> Option<tokio::runtime::Handle> {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+      self.store_handle(h.clone());
+      Some(h)
+    } else {
+      read(&self.handle).clone()
+    }
+  }
+  #[inline]
   pub(crate) async fn wait_idle(&self) {
+    self.capture_current();
     if self.active.load(Ordering::Acquire) == 0 {
       return;
     }
@@ -631,13 +666,19 @@ impl RuntimeTracker {
     (self.active.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.idle.notify_waiters());
   }
   pub(super) fn try_spawn_work<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce() -> F) -> bool {
-    tokio::runtime::Handle::try_current().map(|h| (self.active.fetch_add(1, Ordering::AcqRel), h.spawn(make()))).is_ok()
+    let Some(h) = self.handle() else { return false };
+    self.active.fetch_add(1, Ordering::AcqRel);
+    h.spawn(make());
+    true
   }
   pub(super) fn spawn(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
     let t = Arc::clone(self);
-    _ = self.try_spawn_work(|| async move {
-      let _g = DropGuard(Some(move || t.exit_work()));
-      fut.await;
+    _ = self.try_spawn_work(|| {
+      let guard = DropGuard(Some(move || t.exit_work()));
+      async move {
+        let _g = guard;
+        fut.await;
+      }
     });
   }
 }

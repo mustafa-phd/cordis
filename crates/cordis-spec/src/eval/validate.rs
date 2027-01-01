@@ -739,12 +739,24 @@ impl CompiledSchema {
             (node, d) = (branch, d + 1);
             continue;
           }
-          let out = if M::CARRY_VALUE { self.eval_node::<SILENT, M>(branch, v, d + 1, steps)?.into_opt() } else { self.eval_node::<SILENT, TransformOut>(branch, v, d + 1, steps)?.into_opt() };
+          let eval_branch = |b: u32, target: &ConfigValue, steps: &mut usize| -> Result<Option<ConfigValue>, EvalErr> {
+            if M::CARRY_VALUE { self.eval_node::<SILENT, M>(b, target, d + 1, steps).map(M::into_opt) } else { self.eval_node::<SILENT, TransformOut>(b, target, d + 1, steps).map(EvalMode::into_opt) }
+          };
+          let mut out = eval_branch(branch, v, steps)?;
           if let Some(ref resolved) = out {
             consume_step(steps)?;
             let new_branch = pick(resolved, steps)?;
             if new_branch != branch && new_branch != NO_IDX {
-              self.eval_val::<SILENT>(new_branch, resolved, d + 1, steps)?;
+              if (self.node_flags[new_branch as usize] & needed) == 0 {
+                self.eval_val::<SILENT>(new_branch, resolved, d + 1, steps)?;
+              } else if let Some(resolved2) = eval_branch(new_branch, resolved, steps)? {
+                consume_step(steps)?;
+                let final_branch = pick(&resolved2, steps)?;
+                if final_branch != new_branch && final_branch != NO_IDX {
+                  self.eval_val::<SILENT>(final_branch, &resolved2, d + 1, steps)?;
+                }
+                out = Some(resolved2);
+              }
             }
           }
           Ok(M::from_opt(out))

@@ -201,11 +201,11 @@ impl Fiber {
     self.sync_bits(&d);
     was
   }
-  pub(super) fn spawn_drive(&self) {
-    let f = self.clone();
-    if tokio::runtime::Handle::try_current().map(|h| h.spawn(async move { f.drive().await })).is_err() && self.clear_driver_active() {
-      self.inner.root.runtime.exit_work();
-    }
+  pub(super) fn spawn_drive_on(&self, handle: tokio::runtime::Handle) {
+    let (f, mut guard) = (self.clone(), self.driver_guard());
+    handle.spawn(async move {
+      f.drive_with_guard(&mut guard).await;
+    });
   }
   pub(super) fn notify_provisions_if(&self, notify: bool) {
     if notify {
@@ -344,21 +344,22 @@ impl Fiber {
     ctx.unwrap_or_else(|| self.ctx()).realm_id(name) == realm
   }
   pub(super) fn poke_and_notify(&self, f: impl FnOnce(&mut FiberData) -> bool) {
+    let handle = self.inner.root.runtime.handle();
     let start = {
       let mut d = write(&self.inner.data);
       if !f(&mut d) {
         return;
       }
       d.requested += 1;
-      let start = !std::mem::replace(&mut d.driver_active, true);
+      let start = handle.is_some() && !std::mem::replace(&mut d.driver_active, true);
       self.sync_bits(&d);
       if start {
         self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
       }
       start
     };
-    if start {
-      self.spawn_drive();
+    if start && let Some(h) = handle {
+      self.spawn_drive_on(h);
     }
   }
   #[inline]
@@ -667,7 +668,10 @@ impl Fiber {
         true
       }
     };
-    ok.then(|| Box::pin(self.drive()) as BoxFuture<'_, ()>)
+    ok.then(|| {
+      let mut guard = self.driver_guard();
+      Box::pin(async move { self.drive_with_guard(&mut guard).await }) as BoxFuture<'_, ()>
+    })
   }
   pub(super) async fn wait_settle(&self, pred: impl FnMut() -> bool) {
     let w = &self.inner.settle_waiters;
@@ -740,10 +744,31 @@ impl Fiber {
     _ = superseded.map(|(_, reply)| reply.send(Err(CoreError::custom("update superseded before it was accepted"))));
     let fiber = self.clone();
     Box::pin(async move {
-      if let Some(fut) = fiber.take_inline_driver() {
-        fut.await;
+      fiber.inner.root.runtime.capture_current();
+      let mut rx = rx;
+      loop {
+        if let Some(fut) = fiber.take_inline_driver() {
+          fut.await;
+        }
+        match rx.try_recv() {
+          Ok(res) => return res,
+          Err(oneshot::error::TryRecvError::Closed) => return Err(CoreError::Disposed),
+          Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+        let w = &fiber.inner.settle_waiters;
+        w.fetch_add(1, Ordering::AcqRel);
+        let _g = DropGuard(Some(|| _ = w.fetch_sub(1, Ordering::AcqRel)));
+        let notify = fiber.inner.settle_notify.get_or_init(|| Box::new(tokio::sync::Notify::new()));
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        if !read(&fiber.inner.data).driver_active {
+          continue;
+        }
+        match futures_util::future::select(&mut rx, notified).await {
+          futures_util::future::Either::Left((res, _)) => return res.unwrap_or(Err(CoreError::Disposed)),
+          futures_util::future::Either::Right(((), _)) => {}
+        }
       }
-      rx.await.unwrap_or(Err(CoreError::Disposed))
     })
   }
   pub(super) fn try_dispose_sync_into(&self, detach_parent: bool, prechecked: bool) -> bool {
@@ -780,17 +805,16 @@ impl Fiber {
     let mut deferred = Vec::new();
     self.drain_disposables_sync(&mut disposables, &mut SyncMode::Defer(&mut deferred));
     if !deferred.is_empty() {
-      if let Ok(h) = tokio::runtime::Handle::try_current() {
+      if let Some(h) = self.inner.root.runtime.handle() {
         self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
-        h.spawn({
-          let (fiber, guard_fiber) = (self.clone(), self.clone());
-          async move {
-            let _guard = DropGuard(Some(move || (guard_fiber.complete_disposed(true), guard_fiber.inner.root.runtime.exit_work()).0));
-            for item in deferred {
-              match item {
-                DeferredCleanup::Fiber(child) => child.mark_disposed_and_cleanup().await,
-                DeferredCleanup::ScopeStore(store) => fiber.report_if_err(store.dispose().await),
-              }
+        let (fiber, guard_fiber) = (self.clone(), self.clone());
+        let guard = DropGuard(Some(move || (guard_fiber.complete_disposed(true), guard_fiber.inner.root.runtime.exit_work()).0));
+        h.spawn(async move {
+          let _guard = guard;
+          for item in deferred {
+            match item {
+              DeferredCleanup::Fiber(child) => child.mark_disposed_and_cleanup().await,
+              DeferredCleanup::ScopeStore(store) => fiber.report_if_err(store.dispose().await),
             }
           }
         });
@@ -868,6 +892,7 @@ impl Fiber {
     if !new_inject.is_empty() && !provs.is_empty() {
       self.inner.root.components.detect_cycle_for(self.id(), &self.name(), &base, &new_inject, &provs)?;
     }
+    let handle = self.inner.root.runtime.handle();
     let (bump_adm, start) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
@@ -879,7 +904,7 @@ impl Fiber {
       let start = if d.failure().is_none() {
         d.needs_reeval = true;
         d.requested += 1;
-        let start = !std::mem::replace(&mut d.driver_active, true);
+        let start = handle.is_some() && !std::mem::replace(&mut d.driver_active, true);
         self.sync_bits(&d);
         if start {
           self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
@@ -893,28 +918,30 @@ impl Fiber {
     if bump_adm {
       self.inner.root.bump_adm_structural();
     }
-    if start {
-      self.spawn_drive();
+    if start && let Some(h) = handle {
+      self.spawn_drive_on(h);
     }
     Ok(())
   }
   pub async fn settle(&self) -> FiberSnapshot {
-    if let Some(fut) = self.take_inline_driver() {
-      fut.await;
-    }
-    let target = {
-      let d = read(&self.inner.data);
-      if !d.is_busy() && (!d.disposed || d.state == FiberState::Disposed) {
-        return self.snapshot();
+    self.inner.root.runtime.capture_current();
+    let target = read(&self.inner.data).requested;
+    loop {
+      if let Some(fut) = self.take_inline_driver() {
+        fut.await;
       }
-      d.requested
-    };
-    self
-      .wait_settle(|| {
+      {
         let d = read(&self.inner.data);
-        (d.observed >= target && !d.driver_active) || d.state == FiberState::Disposed
-      })
-      .await;
-    self.snapshot()
+        if (!d.is_busy() && (!d.disposed || d.state == FiberState::Disposed)) || (d.observed >= target && !d.driver_active) || d.state == FiberState::Disposed {
+          return self.snapshot();
+        }
+      }
+      self
+        .wait_settle(|| {
+          let d = read(&self.inner.data);
+          !d.driver_active || d.state == FiberState::Disposed
+        })
+        .await;
+    }
   }
 }
