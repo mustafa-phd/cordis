@@ -411,6 +411,125 @@ async fn trailing_slash_policy_ignore_strict_and_redirect() {
 }
 
 #[tokio::test]
+async fn trailing_slash_redirect_blocks_absolute_and_scheme_relative_open_redirects() {
+  let (ctx, srv) = start_with(|c| {
+    c.trailing_slash = TrailingSlashPolicy::Redirect;
+  })
+  .await;
+  text_route(&srv, &ctx, "GET", "/*path", "catch-all");
+
+  for (target, expected_status) in [("https://evil.com/phish/?token=1", 404), ("http://evil.com/phish/", 404), ("//evil.com/phish/?token=1", 400), ("///", 400)] {
+    let resp = srv.inject(Request::get(target)).await;
+    assert_eq!(resp.status, expected_status, "unexpected status for {target}");
+    assert!(resp.headers.get("location").is_none(), "must not emit Location for {target}");
+  }
+
+  // Safe origin-form path still redirects cleanly
+  let safe = srv.inject(Request::get("/safe/path/?token=1")).await;
+  assert_eq!(safe.status, 308);
+  assert_eq!(safe.headers.get("location"), Some("/safe/path?token=1"));
+
+  // End-to-end TCP check with RFC 9112 absolute-form request-target: ntex normalizes to origin-form path, never an external Location
+  let raw_req = "GET https://evil.com/phish/?token=1 HTTP/1.1\r\nHost: evil.com\r\nConnection: close\r\n\r\n";
+  let raw_resp = String::from_utf8_lossy(&send_raw(&srv, raw_req.as_bytes()).await).into_owned();
+  assert!(raw_resp.starts_with("HTTP/1.1 308"), "expected origin-form 308 on live TCP, got: {raw_resp}");
+  assert!(raw_resp.to_ascii_lowercase().contains("\r\nlocation: /phish?token=1\r\n"), "expected safe origin-form Location, got: {raw_resp}");
+  assert!(!raw_resp.contains("evil.com"), "must never reflect external host in Location: {raw_resp}");
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn trailing_slash_redirect_enforces_host_acl_route_checks_and_methods() {
+  use cordis_server::events::ServerRouteCheckEvent;
+
+  let (ctx, srv) = start_with(|c| {
+    c.trailing_slash = TrailingSlashPolicy::Redirect;
+  })
+  .await;
+
+  // 1. Disallowed HTTP method must NOT receive 308
+  text_route(&srv, &ctx, "GET", "/only-get", "ok");
+  let post_denied = srv.inject(Request::post("/only-get/")).await;
+  assert_eq!(post_denied.status, 404);
+  assert!(post_denied.headers.get("location").is_none());
+  let get_ok = srv.inject(Request::get("/only-get/")).await;
+  assert_eq!(get_ok.status, 308);
+  assert_eq!(get_ok.headers.get("location"), Some("/only-get"));
+
+  // 2. Host-restricted route must NOT redirect unauthorized hosts or disallowed methods
+  #[cfg(feature = "acl")]
+  {
+    use cordis_server::acl::AllowedHosts;
+    srv
+      .on_with_options(&ctx, "GET", "/secret", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["internal.corp".into()])), |_req, res| async move {
+        res.text("secret");
+        Ok(())
+      })
+      .unwrap();
+
+    let bad_host = srv.inject(Request::get("/secret/").with_header("host", "attacker.example")).await;
+    assert_eq!(bad_host.status, 404);
+    assert!(bad_host.headers.get("location").is_none());
+
+    let no_host = srv.inject(Request::get("/secret/")).await;
+    assert_eq!(no_host.status, 404);
+    assert!(no_host.headers.get("location").is_none());
+
+    let bad_method = srv.inject(Request::post("/secret/").with_header("host", "internal.corp")).await;
+    assert_eq!(bad_method.status, 404);
+    assert!(bad_method.headers.get("location").is_none());
+
+    let good_host = srv.inject(Request::get("/secret/").with_header("host", "internal.corp")).await;
+    assert_eq!(good_host.status, 308);
+    assert_eq!(good_host.headers.get("location"), Some("/secret"));
+  }
+
+  // 3. ServerRouteCheckEvent bails prevent 308 on both Single and Matched lookups
+  srv
+    .on_with_options(&ctx, "GET", "/guarded", RouteOptions::new().name("guarded"), |_req, res| async move {
+      res.text("guarded");
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .on_with_options(&ctx, "GET", "/multi", RouteOptions::new().name("multi1"), |_req, res| async move {
+      res.text("multi1");
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .on_with_options(&ctx, "GET", "/multi", RouteOptions::new().name("multi2"), |_req, res| async move {
+      res.text("multi2");
+      Ok(())
+    })
+    .unwrap();
+  let _route_check = ctx.on_default::<ServerRouteCheckEvent, _>(|ev| match ev.route.name() {
+    Some("guarded") => Ok((ev.req.header_first("x-allow") != Some("1")).then_some(true)),
+    Some("multi1") => Ok(Some(true)),
+    Some("multi2") => Ok((ev.req.header_first("x-allow-second") != Some("1")).then_some(true)),
+    _ => Ok(None),
+  });
+
+  let bailed_single = srv.inject(Request::get("/guarded/")).await;
+  assert_eq!(bailed_single.status, 404);
+  assert!(bailed_single.headers.get("location").is_none());
+
+  let allowed_single = srv.inject(Request::get("/guarded/").with_header("x-allow", "1")).await;
+  assert_eq!(allowed_single.status, 308);
+  assert_eq!(allowed_single.headers.get("location"), Some("/guarded"));
+
+  let bailed_multi = srv.inject(Request::get("/multi/")).await;
+  assert_eq!(bailed_multi.status, 404);
+  assert!(bailed_multi.headers.get("location").is_none());
+
+  let allowed_multi = srv.inject(Request::get("/multi/").with_header("x-allow-second", "1")).await;
+  assert_eq!(allowed_multi.status, 308);
+  assert_eq!(allowed_multi.headers.get("location"), Some("/multi"));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
 async fn server_intercept_route_overrides_public_url_and_options_204() {
   let (ctx, srv) = start_default().await;
 

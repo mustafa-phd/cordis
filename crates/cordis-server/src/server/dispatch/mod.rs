@@ -148,6 +148,12 @@ fn has_trailing_slash(path: &str) -> bool {
   b.len() > 1 && b[b.len() - 1] == b'/'
 }
 
+#[inline]
+fn is_safe_origin_redirect_path(path: &str) -> bool {
+  let b = path.as_bytes();
+  b.first() == Some(&b'/') && b.get(1) != Some(&b'/')
+}
+
 #[cfg(feature = "acl")]
 fn route_override_allows_host(state: &ServerState, snap: &DispatchSnapshot, req: &Request, pred: impl Fn(&cordis_http::HostPatternSet) -> bool) -> bool {
   let check_entry = |entry: &RouteEntry| entry.desc.compiled_allowed_hosts().is_some_and(&pred);
@@ -178,6 +184,13 @@ fn route_host_denied(req: &Request, route: &RouteDescriptor) -> bool {
 
 fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool {
   state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true))
+}
+
+#[inline]
+fn route_denied(state: &ServerState, req: &Request, entry: &RouteEntry, params: Option<&MatchedParams>, has_event_check: bool) -> bool {
+  route_host_denied(req, &entry.desc)
+    || (has_event_check
+      && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.cloned(), None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc))
 }
 
 #[inline(always)]
@@ -568,10 +581,16 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
   let has_route_check = has_event_check || has_route_host_acl(state);
   let trailing_slash = state.config.trailing_slash;
   if trailing_slash != TrailingSlashPolicy::Ignore && has_trailing_slash(req.path()) {
-    if trailing_slash == TrailingSlashPolicy::Redirect {
+    if trailing_slash == TrailingSlashPolicy::Redirect && is_safe_origin_redirect_path(req.path()) {
       let trimmed = req.path().trim_end_matches('/');
       let canonical = if trimmed.is_empty() { "/" } else { trimmed };
-      if !matches!(snap.routes.lookup(req.method(), canonical, has_route_check), RouteLookup::NotFound) {
+      let can_redirect = is_safe_origin_redirect_path(canonical)
+        && match snap.routes.lookup(req.method(), canonical, has_route_check) {
+          RouteLookup::Single(entry, params) => !route_denied(state, req, entry, params.as_ref(), has_event_check),
+          RouteLookup::Matched(matched) => matched.iter().any(|(_, entry, params)| !route_denied(state, req, entry, params.as_ref(), has_event_check)),
+          RouteLookup::MethodNotAllowed(_) | RouteLookup::OtherMethods(_) | RouteLookup::NotFound => false,
+        };
+      if can_redirect {
         let loc: Cow<'_, str> = match req.raw_query().filter(|q| !q.is_empty()) {
           Some(q) => Cow::Owned(format!("{canonical}?{q}")),
           None => Cow::Borrowed(canonical),
@@ -590,10 +609,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
   }
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, mut params) => {
-      if route_host_denied(req, &entry.desc)
-        || (has_event_check
-          && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc))
-      {
+      if route_denied(state, req, entry, params.as_ref(), has_event_check) {
         all_bailed = true;
         None
       } else {
@@ -689,10 +705,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
 pub(super) fn step_route_chain(ctx: Arc<RouteChainCtx>, mut idx: usize) -> RouteOut {
   let has_event_check = ctx.state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   while let Some((_, entry, params)) = ctx.routes.get(idx) {
-    if route_host_denied(&ctx.req, &entry.desc)
-      || (has_event_check
-        && route_bailed(&ctx.state, if params.is_some() || entry.scoped_state.is_some() { ctx.req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { ctx.req.clone() }, &entry.desc))
-    {
+    if route_denied(&ctx.state, &ctx.req, entry, params.as_ref(), has_event_check) {
       idx += 1;
       continue;
     }
