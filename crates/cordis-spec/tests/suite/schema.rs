@@ -5052,3 +5052,62 @@ fn custom_transform_try_transform_and_pipe_combinators() {
   assert_eq!(decoded.resolve(&cfg_val!("  hi  ")).unwrap(), cfg_val!("HI"));
   assert!(decoded.validate(&cfg_val!("  a  ")).is_err());
 }
+
+#[test]
+fn all_of_kind_mask_preserves_pre_transform_kinds_in_union_and_one_of() {
+  // 1. AllOf([coerce_integer(), integer_range(0, 100)]) inside Union:
+  //    string "42" must not be filtered out by the downstream integer kind mask.
+  let union_coerced = SchemaType::union([SchemaType::all_of([SchemaType::coerce_integer(), SchemaType::integer_range(Some(0), Some(100))]), SchemaType::boolean()]);
+  assert!(union_coerced.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(union_coerced.resolve(&cfg_val!("42")).unwrap(), cfg_val!(42));
+  assert_eq!(union_coerced.resolve_cow(&cfg_val!("42")).unwrap().into_owned(), cfg_val!(42));
+  assert_eq!(union_coerced.resolve_owned(cfg_val!("42")).unwrap(), cfg_val!(42));
+  assert!(union_coerced.validate(&cfg_val!(42)).is_ok());
+  assert_eq!(union_coerced.resolve(&cfg_val!(42)).unwrap(), cfg_val!(42));
+  assert!(union_coerced.validate(&cfg_val!(true)).is_ok());
+  assert_eq!(union_coerced.resolve(&cfg_val!("999")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_eq!(union_coerced.validate(&cfg_val!("abc")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+
+  // 2. Same coercion pipeline inside OneOf alongside a disjoint string variant.
+  let one_of_coerced = SchemaType::one_of_schemas([SchemaType::all_of([SchemaType::coerce_integer(), SchemaType::integer_range(Some(0), Some(100))]), SchemaType::string().starts_with("str:")]);
+  assert!(one_of_coerced.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(one_of_coerced.resolve(&cfg_val!("42")).unwrap(), cfg_val!(42));
+  assert_eq!(one_of_coerced.resolve(&cfg_val!("str:hello")).unwrap(), cfg_val!("str:hello"));
+  assert_eq!(one_of_coerced.resolve(&cfg_val!(42)).unwrap(), cfg_val!(42));
+  assert_eq!(one_of_coerced.validate(&cfg_val!("150")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+
+  // 3. Boolean coercion pipeline inside Union.
+  let union_bool = SchemaType::union([SchemaType::all_of([SchemaType::coerce_boolean(), SchemaType::literal(true)]), SchemaType::integer()]);
+  assert!(union_bool.validate(&cfg_val!("true")).is_ok());
+  assert_eq!(union_bool.resolve(&cfg_val!("true")).unwrap(), cfg_val!(true));
+  assert_eq!(union_bool.validate(&cfg_val!("false")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_eq!(union_bool.resolve(&cfg_val!(7)).unwrap(), cfg_val!(7));
+
+  // 4. AllOf with a runtime Transform changing kind (String -> Int) inside Union and OneOf.
+  let parse_int = SchemaType::string().try_transform(|v, _| match v {
+    ConfigValue::String(s) => s.trim().parse::<i64>().ok().map(ConfigValue::Int),
+    _ => None,
+  });
+  let union_transform = SchemaType::union([SchemaType::all_of([parse_int.clone(), SchemaType::integer_range(Some(10), Some(50))]), SchemaType::boolean()]);
+  assert!(union_transform.validate(&cfg_val!("25")).is_ok());
+  assert_eq!(union_transform.resolve(&cfg_val!("25")).unwrap(), cfg_val!(25));
+  assert_eq!(union_transform.validate(&cfg_val!("5")).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+
+  let one_of_transform = SchemaType::one_of_schemas([SchemaType::all_of([parse_int, SchemaType::integer_range(Some(10), Some(50))]), SchemaType::string().starts_with("tag:")]);
+  assert!(one_of_transform.validate(&cfg_val!("25")).is_ok());
+  assert_eq!(one_of_transform.resolve(&cfg_val!("25")).unwrap(), cfg_val!(25));
+  assert_eq!(one_of_transform.resolve(&cfg_val!("tag:ok")).unwrap(), cfg_val!("tag:ok"));
+
+  // 5. AllOf with Coerce behind a $defs/$ref inside Union.
+  let ref_coerced = SchemaType::defs(
+    [("coerced_int", SchemaType::coerce_integer())],
+    SchemaType::union([SchemaType::all_of([SchemaType::ref_def("coerced_int"), SchemaType::integer_range(Some(1), Some(100))]), SchemaType::boolean()]),
+  );
+  assert!(ref_coerced.validate(&cfg_val!("42")).is_ok());
+  assert_eq!(ref_coerced.resolve(&cfg_val!("42")).unwrap(), cfg_val!(42));
+
+  // 6. Downstream fatal error after Coerce in AllOf still propagates through Union.
+  let fatal_after_coerce = SchemaType::union([SchemaType::all_of([SchemaType::coerce_integer(), SchemaType::ref_def("missing")]), SchemaType::boolean()]);
+  assert_eq!(fatal_after_coerce.validate(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
+  assert_eq!(fatal_after_coerce.resolve(&cfg_val!("42")).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
+}

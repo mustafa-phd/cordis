@@ -131,10 +131,6 @@ impl SlotTable {
     let Ok(res) = probe_slice::<(), std::convert::Infallible>(&self.0, hash, &mut (), |_| Ok(()), |i, ()| Ok(eq(i)));
     res
   }
-  #[inline(always)]
-  fn lookup_slot(&self, hash: u64, eq: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
-    self.probe_infallible(hash, eq).ok()
-  }
   fn replace_index(&mut self, hash: u64, old_idx: usize, new_idx: usize) {
     let Some(mask) = self.0.len().checked_sub(1) else { return };
     let slots = &mut *self.0;
@@ -223,7 +219,7 @@ impl ConfigObject {
     if d.1.0.is_empty() {
       d.0.iter().position(|(k, _)| k.as_bytes() == key.as_bytes()).map(|i| (0, i))
     } else {
-      d.1.lookup_slot(hash.unwrap_or_else(|| hash_str_with_seed(key, hash_seed())), |i| d.0[i].0.as_bytes() == key.as_bytes())
+      d.1.probe_infallible(hash.unwrap_or_else(|| hash_str_with_seed(key, hash_seed())), |i| d.0[i].0.as_bytes() == key.as_bytes()).ok()
     }
   }
   #[inline(always)]

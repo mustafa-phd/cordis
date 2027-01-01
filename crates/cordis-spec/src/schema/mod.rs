@@ -199,6 +199,11 @@ pub enum SchemaKind {
     to: Box<SchemaType>,
   },
 }
+impl SchemaKind {
+  pub(crate) const fn is_coercible(&self) -> bool {
+    matches!(self, Self::Boolean | Self::Integer { .. } | Self::Number { .. } | Self::String { .. })
+  }
+}
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct SchemaMeta {
   #[serde(default)]
@@ -270,8 +275,8 @@ impl RefinementContext {
     self.issue
   }
 }
-pub(crate) type RefineFn = Arc<dyn Fn(&ConfigValue, &mut RefinementContext) + Send + Sync>;
-pub(crate) type TransformFn = Arc<dyn Fn(ConfigValue, &mut RefinementContext) -> Option<ConfigValue> + Send + Sync>;
+type RefineFn = Arc<dyn Fn(&ConfigValue, &mut RefinementContext) + Send + Sync>;
+type TransformFn = Arc<dyn Fn(ConfigValue, &mut RefinementContext) -> Option<ConfigValue> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) enum SchemaHook {
   Refine(RefineFn),
@@ -301,7 +306,7 @@ impl SchemaType {
     Self { kind, meta: None, coerce: true, hooks: Vec::new(), compiled: OnceLock::new() }
   }
   fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool) -> Self {
-    let coerce = coerce && matches!(kind, SchemaKind::Boolean | SchemaKind::Integer { .. } | SchemaKind::Number { .. } | SchemaKind::String { .. });
+    let coerce = coerce && kind.is_coercible();
     Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, hooks: Vec::new(), compiled: OnceLock::new() }
   }
   pub fn kind(&self) -> &SchemaKind {
