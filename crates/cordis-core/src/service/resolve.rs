@@ -156,9 +156,12 @@ impl ServiceRegistryInner {
   #[inline]
   pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
     if self.override_count.load(Ordering::Acquire) != 0
-      && let Some(ov) = self.lookup_override_in_realm(check_ctx, name, realm)
+      && let Some(ov) = self.lookup_ancestor_override_in_realm(check_ctx, name, realm)
     {
-      return (ov.check.is_none_or(|c| c(ov.value.as_ref(), check_ctx)) && (!strict || ov.binding.ctx.fiber().is_ready())).then(|| BindingChain::single(ov.binding));
+      if ov.check.is_some_and(|c| !c(ov.value.as_ref(), check_ctx)) {
+        return None;
+      }
+      return (!strict || ov.binding.ctx.fiber().is_ready()).then(|| BindingChain::single(ov.binding));
     }
     self
       .resolve_named_slot(

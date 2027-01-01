@@ -1,6 +1,8 @@
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use cordis_logger::{ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerService, Span};
+use cordis_logger::{Exporter, ExporterConfig, LogLevelFilter, LogValue, Logger, LoggerLevel, LoggerService, Message, Span, TraceState};
 
 use crate::common::{RecordingExporter, strip_console};
 
@@ -170,4 +172,366 @@ fn span_filter_off_override_and_per_exporter_filters() {
   assert_eq!(exp_global.snapshot().len(), 0);
   assert_eq!(exp_audit.snapshot().len(), 1);
   assert_eq!(exp_audit.snapshot()[0].args[0], LogValue::from("audit-debug"));
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ObservedSpanSnapshot {
+  msg_text: String,
+  name: Option<String>,
+  span_names: Vec<String>,
+  field_count: usize,
+  req_id: Option<LogValue>,
+  tracestate: Option<String>,
+}
+
+struct SpanInspectingExporter {
+  config: ExporterConfig,
+  observed: Mutex<Vec<ObservedSpanSnapshot>>,
+  messages: Mutex<Vec<Message>>,
+  reentrant: Option<(Logger, AtomicBool)>,
+}
+
+impl SpanInspectingExporter {
+  fn new(config: ExporterConfig, reentrant_logger: Option<Logger>) -> Self {
+    Self { config, observed: Mutex::new(Vec::new()), messages: Mutex::new(Vec::new()), reentrant: reentrant_logger.map(|l| (l, AtomicBool::new(false))) }
+  }
+
+  fn observed(&self) -> Vec<ObservedSpanSnapshot> {
+    self.observed.lock().unwrap().clone()
+  }
+
+  fn messages(&self) -> Vec<Message> {
+    self.messages.lock().unwrap().clone()
+  }
+}
+
+impl Exporter for SpanInspectingExporter {
+  fn config(&self) -> ExporterConfig {
+    self.config.clone()
+  }
+
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    let cur = Span::current();
+    let snap = ObservedSpanSnapshot {
+      msg_text: msg.args.first().map(|v| format!("{v}")).unwrap_or_default(),
+      name: cur.as_ref().and_then(|s| s.name().map(str::to_owned)),
+      span_names: cur.as_ref().map(|s| s.span_names().iter().map(|n| n.as_ref().to_owned()).collect()).unwrap_or_default(),
+      field_count: cur.as_ref().map(|s| s.fields().len()).unwrap_or(0),
+      req_id: cur.as_ref().and_then(|s| s.field("req_id")),
+      tracestate: cur.as_ref().and_then(Span::to_tracestate),
+    };
+    self.observed.lock().unwrap().push(snap);
+    self.messages.lock().unwrap().push(msg.clone());
+    if let Some((logger, entered)) = &self.reentrant
+      && !entered.swap(true, Ordering::AcqRel)
+    {
+      logger.debug(vec!["reentrant-debug".into()]);
+    }
+    Ok(())
+  }
+}
+
+#[test]
+fn exporter_preserves_current_span_metadata_under_span_filter_and_reentrant_logging() {
+  let svc = LoggerService::with_buffer_capacity(16);
+  strip_console(&svc);
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+
+  let log = svc.logger("app");
+  let inspector = Arc::new(SpanInspectingExporter::new(ExporterConfig::new(), Some(log.clone())));
+  svc.register_exporter(inspector.clone());
+
+  let ts = TraceState::parse("vendor=abc,tier=edge").unwrap();
+  let parent = Span::named_with_fields("outer", vec![("env", LogValue::from("prod"))]).with_tracestate(ts);
+  let child = parent.child_named_with_fields("req", vec![("req_id", LogValue::from("r-42"))]);
+
+  {
+    let _g1 = parent.enter();
+    let _g2 = child.enter();
+    log.debug(vec!["outer-debug".into()]);
+  }
+
+  let observed = inspector.observed();
+  assert_eq!(observed.len(), 2, "expected both outer and re-entrant debug logs to pass [req]=debug");
+  for (idx, expected_text) in ["outer-debug", "reentrant-debug"].into_iter().enumerate() {
+    assert_eq!(observed[idx].msg_text, expected_text);
+    assert_eq!(observed[idx].name.as_deref(), Some("req"));
+    assert_eq!(observed[idx].span_names, vec!["outer".to_owned(), "req".to_owned()]);
+    assert_eq!(observed[idx].field_count, 2);
+    assert_eq!(observed[idx].req_id, Some(LogValue::from("r-42")));
+    assert_eq!(observed[idx].tracestate.as_deref(), Some("vendor=abc,tier=edge"));
+  }
+
+  let msgs = inspector.messages();
+  assert_eq!(msgs.len(), 2);
+  for msg in &msgs {
+    assert_eq!(msg.span_name.as_deref(), Some("req"));
+    let names: Vec<&str> = msg.span_names.as_deref().unwrap_or(&[]).iter().map(Arc::as_ref).collect();
+    assert_eq!(names, vec!["outer", "req"]);
+    assert_eq!(msg.bindings.get("req_id"), Some(&LogValue::from("r-42")));
+    assert_eq!(msg.bindings.get("env"), Some(&LogValue::from("prod")));
+    assert_eq!(msg.tracestate.as_deref().map(TraceState::as_str), Some("vendor=abc,tier=edge"));
+  }
+  assert_eq!(svc.history().len(), 2);
+}
+
+#[test]
+fn multi_exporter_span_filter_accuracy_and_current_span_intact() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+
+  // Exporter 0: warn only (skipped for debug -> first_idx > 0).
+  let skip_exp = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Warn.as_u8())));
+  // Exporter 1: inherits global (matches [req]=debug -> first_idx == 1).
+  let first_exp = Arc::new(SpanInspectingExporter::new(ExporterConfig::new(), None));
+  // Exporters 2..68: test both bitmask (<64) and overflow (>64) subsequent exporter slots.
+  let mut tail_exporters = Vec::new();
+  svc.register_exporter(skip_exp.clone());
+  svc.register_exporter(first_exp.clone());
+  for i in 0..67 {
+    let mut cfg = ExporterConfig::new();
+    if i % 2 == 0 {
+      cfg.set_level_filter(&LogLevelFilter::parse("warn,[req{keep=true}]=debug").unwrap());
+    } else {
+      cfg.set_level_filter(&LogLevelFilter::parse("warn,[other]=debug").unwrap());
+    }
+    let exp = Arc::new(SpanInspectingExporter::new(cfg, None));
+    svc.register_exporter(exp.clone());
+    tail_exporters.push((i % 2 == 0, exp));
+  }
+
+  let log = svc.logger("app");
+  let span = Span::named_with_fields("req", vec![("keep", LogValue::Bool(true)), ("req_id", LogValue::from("m-1"))]).with_tracestate(TraceState::parse("k=v").unwrap());
+  {
+    let _g = span.enter();
+    log.debug(vec!["multi-debug".into()]);
+  }
+
+  assert_eq!(skip_exp.snapshot().len(), 0);
+  assert_eq!(first_exp.observed().len(), 1);
+  assert_eq!(first_exp.observed()[0].name.as_deref(), Some("req"));
+  assert_eq!(first_exp.observed()[0].tracestate.as_deref(), Some("k=v"));
+  for (should_match, exp) in &tail_exporters {
+    let obs = exp.observed();
+    if *should_match {
+      assert_eq!(obs.len(), 1);
+      assert_eq!(obs[0].name.as_deref(), Some("req"));
+      assert_eq!(obs[0].field_count, 2);
+      assert_eq!(obs[0].req_id, Some(LogValue::from("m-1")));
+      assert_eq!(obs[0].tracestate.as_deref(), Some("k=v"));
+    } else {
+      assert_eq!(obs.len(), 0);
+    }
+  }
+}
+
+#[test]
+fn panicking_exporter_does_not_corrupt_current_span_under_span_filter() {
+  struct PanicExporter;
+  impl Exporter for PanicExporter {
+    fn config(&self) -> ExporterConfig {
+      ExporterConfig::new()
+    }
+    fn export(&self, _: &Message) -> Result<(), String> {
+      let cur = Span::current().expect("active span must be visible before panic");
+      assert_eq!(cur.name(), Some("req"));
+      assert_eq!(cur.field("req_id"), Some(LogValue::from("p-1")));
+      panic!("simulated exporter failure");
+    }
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+  svc.register_exporter(Arc::new(PanicExporter));
+
+  let log = svc.logger("app");
+  let span = Span::named_with_fields("req", vec![("req_id", LogValue::from("p-1"))]).with_tracestate(TraceState::parse("panic=ok").unwrap());
+  {
+    let _g = span.enter();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+      log.debug(vec!["will-panic".into()]);
+    }));
+    assert!(res.is_err());
+
+    let after = Span::current().expect("active span must remain intact after exporter panic");
+    assert_eq!(after.name(), Some("req"));
+    assert_eq!(after.span_names().iter().map(Arc::as_ref).collect::<Vec<_>>(), vec!["req"]);
+    assert_eq!(after.field("req_id"), Some(LogValue::from("p-1")));
+    assert_eq!(after.to_tracestate().as_deref(), Some("panic=ok"));
+  }
+  assert!(Span::current().is_none());
+}
+
+#[derive(Debug, PartialEq)]
+struct ObservedSpan {
+  msg: LogValue,
+  name: Option<String>,
+  span_names: Vec<String>,
+  fields: Vec<(String, LogValue)>,
+  tracestate: Option<String>,
+}
+
+fn observe_current_span(msg: &Message) -> ObservedSpan {
+  let cur = Span::current();
+  ObservedSpan {
+    msg: msg.args.first().cloned().unwrap_or(LogValue::Null),
+    name: cur.as_ref().and_then(|s| s.name().map(str::to_owned)),
+    span_names: cur.as_ref().map(|s| s.span_names().iter().map(|n| n.to_string()).collect()).unwrap_or_default(),
+    fields: cur.as_ref().map(|s| s.fields().iter().map(|(k, v)| (k.to_owned(), v.clone())).collect()).unwrap_or_default(),
+    tracestate: cur.as_ref().and_then(Span::to_tracestate),
+  }
+}
+
+struct InspectingExporter {
+  config: ExporterConfig,
+  observed: Mutex<Vec<ObservedSpan>>,
+  reenter: Option<(LoggerService, AtomicBool)>,
+  panic_on_export: bool,
+}
+
+impl InspectingExporter {
+  fn new(config: ExporterConfig) -> Arc<Self> {
+    Arc::new(Self { config, observed: Mutex::new(Vec::new()), reenter: None, panic_on_export: false })
+  }
+
+  fn with_reenter(config: ExporterConfig, svc: LoggerService) -> Arc<Self> {
+    Arc::new(Self { config, observed: Mutex::new(Vec::new()), reenter: Some((svc, AtomicBool::new(false))), panic_on_export: false })
+  }
+
+  fn panicking(config: ExporterConfig) -> Arc<Self> {
+    Arc::new(Self { config, observed: Mutex::new(Vec::new()), reenter: None, panic_on_export: true })
+  }
+
+  fn take_observed(&self) -> Vec<ObservedSpan> {
+    std::mem::take(&mut *self.observed.lock().unwrap())
+  }
+}
+
+impl Exporter for InspectingExporter {
+  fn config(&self) -> ExporterConfig {
+    self.config.clone()
+  }
+
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    if self.panic_on_export {
+      panic!("exporter boom");
+    }
+    self.observed.lock().unwrap().push(observe_current_span(msg));
+    if let Some((svc, entered)) = &self.reenter
+      && !entered.swap(true, Ordering::AcqRel)
+    {
+      svc.logger("reentrant").debug(vec!["inner".into()]);
+    }
+    Ok(())
+  }
+}
+
+#[test]
+fn span_filter_preserves_current_span_metadata_in_exporter() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let exp = InspectingExporter::new(ExporterConfig::new());
+  svc.register_exporter(exp.clone());
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+
+  let log = svc.logger("app");
+  let ts = TraceState::parse("vendor=abc,tier=edge").unwrap();
+  let outer = Span::named_with_fields("outer", vec![("env", LogValue::from("prod"))]).with_tracestate(ts);
+  let req = outer.child_named_with_fields("req", vec![("id", LogValue::Uint(7))]);
+  {
+    let _g1 = outer.enter();
+    let _g2 = req.enter();
+    req.record("tenant", "acme");
+    log.debug(vec!["hello".into()]);
+  }
+
+  let observed = exp.take_observed();
+  assert_eq!(observed.len(), 1);
+  assert_eq!(observed[0].msg, LogValue::from("hello"));
+  assert_eq!(observed[0].name.as_deref(), Some("req"));
+  assert_eq!(observed[0].span_names, vec!["outer".to_owned(), "req".to_owned()]);
+  assert_eq!(observed[0].tracestate.as_deref(), Some("vendor=abc,tier=edge"));
+  assert!(observed[0].fields.contains(&("env".to_owned(), LogValue::from("prod"))));
+  assert!(observed[0].fields.contains(&("id".to_owned(), LogValue::Uint(7))));
+  assert!(observed[0].fields.contains(&("tenant".to_owned(), LogValue::from("acme"))));
+}
+
+#[test]
+fn span_filter_preserves_current_span_during_reentrant_logging_and_multi_exporter() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+
+  let exp_primary = InspectingExporter::with_reenter(ExporterConfig::new(), svc.clone());
+  let mut admin_cfg = ExporterConfig::new();
+  admin_cfg.set_level_filter(&LogLevelFilter::parse_strict("warn,[req{role=admin}]=debug").unwrap());
+  let exp_admin = InspectingExporter::new(admin_cfg);
+  svc.register_exporter(exp_primary.clone());
+  svc.register_exporter(exp_admin.clone());
+
+  let log = svc.logger("app");
+  let ts = TraceState::parse("k=v").unwrap();
+
+  // role=admin matches both exporters; primary also triggers a re-entrant debug log.
+  let admin_span = Span::named_with_fields("req", vec![("role", LogValue::from("admin"))]).with_tracestate(ts.clone());
+  {
+    let _g = admin_span.enter();
+    log.debug(vec!["outer-admin".into()]);
+  }
+
+  let primary_obs = exp_primary.take_observed();
+  assert_eq!(primary_obs.len(), 2);
+  assert_eq!(primary_obs[0].msg, LogValue::from("outer-admin"));
+  assert_eq!(primary_obs[1].msg, LogValue::from("inner"));
+  for obs in &primary_obs {
+    assert_eq!(obs.name.as_deref(), Some("req"));
+    assert_eq!(obs.span_names, vec!["req".to_owned()]);
+    assert_eq!(obs.tracestate.as_deref(), Some("k=v"));
+    assert!(obs.fields.contains(&("role".to_owned(), LogValue::from("admin"))));
+  }
+
+  let admin_obs = exp_admin.take_observed();
+  assert_eq!(admin_obs.len(), 2);
+  assert_eq!(admin_obs[0].msg, LogValue::from("inner"));
+  assert_eq!(admin_obs[1].msg, LogValue::from("outer-admin"));
+  for obs in &admin_obs {
+    assert_eq!(obs.name.as_deref(), Some("req"));
+    assert_eq!(obs.tracestate.as_deref(), Some("k=v"));
+    assert!(obs.fields.contains(&("role".to_owned(), LogValue::from("admin"))));
+  }
+
+  // role=guest matches primary ([req]=debug) but NOT exp_admin ([req{role=admin}]=debug).
+  let guest_span = Span::named_with_fields("req", vec![("role", LogValue::from("guest"))]).with_tracestate(ts);
+  {
+    let _g = guest_span.enter();
+    log.debug(vec!["outer-guest".into()]);
+  }
+  let primary_guest = exp_primary.take_observed();
+  assert_eq!(primary_guest.len(), 1);
+  assert_eq!(primary_guest[0].name.as_deref(), Some("req"));
+  assert!(exp_admin.take_observed().is_empty());
+}
+
+#[test]
+fn span_filter_exporter_panic_preserves_current_span_metadata() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  svc.set_level_filter(Some(LogLevelFilter::parse("info,[req]=debug").unwrap()));
+  svc.register_exporter(InspectingExporter::panicking(ExporterConfig::new()));
+
+  let log = svc.logger("app");
+  let ts = TraceState::parse("p=1").unwrap();
+  let span = Span::named_with_fields("req", vec![("k", LogValue::from("v"))]).with_tracestate(ts);
+  let _g = span.enter();
+
+  let panicked = catch_unwind(AssertUnwindSafe(|| log.debug(vec!["boom".into()])));
+  assert!(panicked.is_err());
+
+  let cur = Span::current().expect("current span must remain active after exporter panic");
+  assert_eq!(cur.name(), Some("req"));
+  assert_eq!(cur.span_names().iter().map(|s| s.as_ref()).collect::<Vec<_>>(), vec!["req"]);
+  assert_eq!(cur.field("k"), Some(LogValue::from("v")));
+  assert_eq!(cur.to_tracestate().as_deref(), Some("p=1"));
 }

@@ -1875,13 +1875,118 @@ async fn replace_runtime_releases_pending_service_reservations() {
 }
 
 #[tokio::test]
-async fn override_shadowing_base_restarts_subtree_dependents_and_reverts_on_dispose() {
-  struct OvSubtreeSvc(&'static str);
-  cordis_core::impl_service!(OvSubtreeSvc => "reg.ov.subtree");
+async fn service_override_restarts_active_subtree_consumers_and_reverts_on_dispose() {
+  struct OvSvc(&'static str);
+  cordis_core::impl_service!(OvSvc => "reg.ov.precedence");
 
-  struct CheckedOvBaseSvc(usize);
-  impl Service for CheckedOvBaseSvc {
-    const NAME: &'static str = "reg.ov.checked_base";
+  let root = Context::new();
+  let _base = root.provide(Arc::new(OvSvc("base"))).unwrap();
+
+  let mid_ctx_slot = Arc::new(Mutex::new(None));
+  let mcs = Arc::clone(&mid_ctx_slot);
+  let mid_fiber = root
+    .use_component(Component::new(move |ctx| {
+      *mcs.lock().unwrap() = Some(ctx);
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  mid_fiber.await_active().await.unwrap();
+  let mid = mid_ctx_slot.lock().unwrap().take().unwrap();
+
+  let sibling_seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let ss = Arc::clone(&sibling_seen);
+  let sibling_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        ss.lock().unwrap().push(ctx.service::<OvSvc>()?.0);
+        Ok(EffectOutput::None)
+      })
+      .with_inject([OvSvc::NAME]),
+    )
+    .unwrap();
+  sibling_fiber.await_active().await.unwrap();
+  assert_eq!(*sibling_seen.lock().unwrap(), vec!["base"]);
+
+  let sub_seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let sub_applied = Arc::new(tokio::sync::Notify::new());
+  let unload_entered = Arc::new(tokio::sync::Notify::new());
+  let allow_unload = Arc::new(tokio::sync::Notify::new());
+  let gate_unload = Arc::new(AtomicBool::new(false));
+
+  let (sn, sa, ue, au, gu) = (Arc::clone(&sub_seen), Arc::clone(&sub_applied), Arc::clone(&unload_entered), Arc::clone(&allow_unload), Arc::clone(&gate_unload));
+  let sub_fiber = mid
+    .use_component(
+      Component::new(move |ctx| {
+        sn.lock().unwrap().push(ctx.service::<OvSvc>()?.0);
+        sa.notify_one();
+        let (ue2, au2, gu2) = (Arc::clone(&ue), Arc::clone(&au), Arc::clone(&gu));
+        Ok(EffectOutput::async_fn(move || async move {
+          if gu2.load(Ordering::SeqCst) {
+            ue2.notify_one();
+            au2.notified().await;
+          }
+          Ok(())
+        }))
+      })
+      .with_inject([OvSvc::NAME]),
+    )
+    .unwrap();
+  sub_fiber.await_active().await.unwrap();
+  sub_applied.notified().await;
+  assert_eq!(*sub_seen.lock().unwrap(), vec!["base"]);
+
+  // Installing an override on `mid` must restart active subtree consumers to bind to the override,
+  // while leaving sibling consumers outside the subtree untouched.
+  let ov = mid.override_service(Arc::new(OvSvc("override"))).unwrap();
+  sub_applied.notified().await;
+  sub_fiber.await_active().await.unwrap();
+  assert_eq!(*sub_seen.lock().unwrap(), vec!["base", "override"]);
+  assert_eq!(*sibling_seen.lock().unwrap(), vec!["base"]);
+
+  // A new consumer mounted while the override is active also binds to the override.
+  let late_seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let late_applied = Arc::new(tokio::sync::Notify::new());
+  let (ls, la) = (Arc::clone(&late_seen), Arc::clone(&late_applied));
+  let late_fiber = mid
+    .use_component(
+      Component::new(move |ctx| {
+        ls.lock().unwrap().push(ctx.service::<OvSvc>()?.0);
+        la.notify_one();
+        Ok(EffectOutput::None)
+      })
+      .with_inject([OvSvc::NAME]),
+    )
+    .unwrap();
+  late_fiber.await_active().await.unwrap();
+  late_applied.notified().await;
+  assert_eq!(*late_seen.lock().unwrap(), vec!["override"]);
+
+  // Sync disposal must be rejected because active dependents are bound to the override.
+  assert!(matches!(ov.dispose_sync(), Err(CoreError::AsyncDisposalRequired)));
+
+  // Async disposal waits for dependent teardown and reverts both subtree consumers back to base.
+  gate_unload.store(true, Ordering::SeqCst);
+  let dispose_task = tokio::spawn(async move { ov.dispose().await });
+  unload_entered.notified().await;
+  assert!(!dispose_task.is_finished(), "override disposal must wait for dependent async teardown");
+  allow_unload.notify_one();
+  dispose_task.await.unwrap().unwrap();
+
+  sub_applied.notified().await;
+  sub_fiber.await_active().await.unwrap();
+  late_applied.notified().await;
+  late_fiber.await_active().await.unwrap();
+
+  assert_eq!(*sub_seen.lock().unwrap(), vec!["base", "override", "base"]);
+  assert_eq!(*late_seen.lock().unwrap(), vec!["override", "base"]);
+  assert_eq!(*sibling_seen.lock().unwrap(), vec!["base"]);
+}
+
+#[tokio::test]
+async fn service_override_check_false_shadows_base_and_reverts_on_dispose() {
+  struct CheckedOvSvc(u32);
+  impl Service for CheckedOvSvc {
+    const NAME: &'static str = "reg.ov.checked";
     const HAS_CHECK: bool = true;
     type Metadata = ();
     fn check(&self, _ctx: &Context) -> bool {
@@ -1890,143 +1995,108 @@ async fn override_shadowing_base_restarts_subtree_dependents_and_reverts_on_disp
   }
 
   let root = Context::new();
-  let _base = root.provide(Arc::new(OvSubtreeSvc("base"))).unwrap();
+  let _base = root.provide(Arc::new(CheckedOvSvc(1))).unwrap();
+
+  let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+  let applied = Arc::new(tokio::sync::Notify::new());
+  let (sn, ap) = (Arc::clone(&seen), Arc::clone(&applied));
+  let child = root
+    .use_component(
+      Component::new(move |ctx| {
+        sn.lock().unwrap().push(ctx.service::<CheckedOvSvc>()?.0);
+        ap.notify_one();
+        Ok(EffectOutput::None)
+      })
+      .with_inject([CheckedOvSvc::NAME]),
+    )
+    .unwrap();
+  child.await_active().await.unwrap();
+  applied.notified().await;
+  assert_eq!(*seen.lock().unwrap(), vec![1]);
+
+  // Override whose `check` returns false shadows the base provider and moves consumer to Pending.
+  let bad_ov = root.override_service(Arc::new(CheckedOvSvc(0))).unwrap();
+  assert_eq!(child.settle().await.state(), FiberState::Pending);
+
+  // Disposing the failing override restarts the consumer back to the base provider.
+  bad_ov.dispose().await.unwrap();
+  applied.notified().await;
+  child.await_active().await.unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec![1, 1]);
+}
+
+#[tokio::test]
+async fn nested_subtree_service_overrides_nearest_active_ancestor_wins() {
+  struct NestedOvSvc(&'static str);
+  cordis_core::impl_service!(NestedOvSvc => "reg.ov.nested");
+
+  let root = Context::new();
+  let _base = root.provide(Arc::new(NestedOvSvc("base"))).unwrap();
 
   async fn mount_scope(parent: &Context) -> Context {
     let slot = Arc::new(Mutex::new(None));
     let s = Arc::clone(&slot);
     let f = parent
-      .use_component(Component::new(move |ctx: Context| {
+      .use_component(Component::new(move |ctx| {
         *s.lock().unwrap() = Some(ctx);
         Ok(EffectOutput::None)
       }))
       .unwrap();
     f.await_active().await.unwrap();
-    slot.lock().unwrap().take().expect("child context captured")
+    slot.lock().unwrap().take().unwrap()
   }
-  let scope_a = mount_scope(&root).await;
-  let grand_a = mount_scope(&scope_a).await;
-  let scope_b = mount_scope(&root).await;
 
-  let seen_a = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let applied_a = Arc::new(tokio::sync::Notify::new());
-  let unloading_a = Arc::new(tokio::sync::Notify::new());
-  let allow_unload_a = Arc::new(tokio::sync::Notify::new());
-  let gate_unload_a = Arc::new(AtomicBool::new(false));
+  let mid = mount_scope(&root).await;
+  let inner = mount_scope(&mid).await;
 
-  let (sa, apa, ua, aua, ga) = (Arc::clone(&seen_a), Arc::clone(&applied_a), Arc::clone(&unloading_a), Arc::clone(&allow_unload_a), Arc::clone(&gate_unload_a));
-  let consumer_a = scope_a
+  let leaf_seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let leaf_applied = Arc::new(tokio::sync::Notify::new());
+  let (ls, la) = (Arc::clone(&leaf_seen), Arc::clone(&leaf_applied));
+  let leaf = inner
     .use_component(
-      Component::new(move |ctx: Context| {
-        sa.lock().unwrap().push(ctx.service::<OvSubtreeSvc>()?.0);
-        apa.notify_one();
-        let (u, au, g) = (Arc::clone(&ua), Arc::clone(&aua), Arc::clone(&ga));
-        Ok(EffectOutput::async_fn(move || async move {
-          if g.load(Ordering::Acquire) {
-            u.notify_one();
-            au.notified().await;
-          }
-          Ok(())
-        }))
-      })
-      .with_inject([OvSubtreeSvc::NAME]),
-    )
-    .unwrap();
-
-  let seen_b = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let sb = Arc::clone(&seen_b);
-  let consumer_b = scope_b
-    .use_component(
-      Component::new(move |ctx: Context| {
-        sb.lock().unwrap().push(ctx.service::<OvSubtreeSvc>()?.0);
+      Component::new(move |ctx| {
+        ls.lock().unwrap().push(ctx.service::<NestedOvSvc>()?.0);
+        la.notify_one();
         Ok(EffectOutput::None)
       })
-      .with_inject([OvSubtreeSvc::NAME]),
+      .with_inject([NestedOvSvc::NAME]),
     )
     .unwrap();
+  leaf.await_active().await.unwrap();
+  leaf_applied.notified().await;
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base"]);
 
-  consumer_a.await_active().await.unwrap();
-  consumer_b.await_active().await.unwrap();
-  applied_a.notified().await;
-  assert_eq!(*seen_a.lock().unwrap(), vec!["base"]);
-  assert_eq!(*seen_b.lock().unwrap(), vec!["base"]);
+  // Outer subtree override on `mid` takes precedence over `root` base.
+  let ov_mid = mid.override_service(Arc::new(NestedOvSvc("mid"))).unwrap();
+  leaf_applied.notified().await;
+  leaf.await_active().await.unwrap();
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid"]);
 
-  // Installing an override on scope_a restarts consumer_a to "ov1" without affecting sibling scope_b.
-  let ov1 = scope_a.override_service(Arc::new(OvSubtreeSvc("ov1"))).unwrap();
-  applied_a.notified().await;
-  consumer_a.await_active().await.unwrap();
-  assert_eq!(*seen_a.lock().unwrap(), vec!["base", "ov1"]);
-  assert_eq!(*seen_b.lock().unwrap(), vec!["base"]);
+  // Inner subtree override on `inner` takes precedence over `mid`.
+  let ov_inner = inner.override_service(Arc::new(NestedOvSvc("inner"))).unwrap();
+  leaf_applied.notified().await;
+  leaf.await_active().await.unwrap();
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner"]);
 
-  // Nested override on grand_a shadows ov1 for consumer_ga; disposing ov2 reverts consumer_ga to ov1.
-  let seen_ga = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let applied_ga = Arc::new(tokio::sync::Notify::new());
-  let (sga, apga) = (Arc::clone(&seen_ga), Arc::clone(&applied_ga));
-  let consumer_ga = grand_a
-    .use_component(
-      Component::new(move |ctx: Context| {
-        sga.lock().unwrap().push(ctx.service::<OvSubtreeSvc>()?.0);
-        apga.notify_one();
-        Ok(EffectOutput::None)
-      })
-      .with_inject([OvSubtreeSvc::NAME]),
-    )
-    .unwrap();
-  consumer_ga.await_active().await.unwrap();
-  applied_ga.notified().await;
-  assert_eq!(*seen_ga.lock().unwrap(), vec!["ov1"]);
+  // Disposing `inner` reverts `leaf` back to `mid`.
+  ov_inner.dispose().await.unwrap();
+  leaf_applied.notified().await;
+  leaf.await_active().await.unwrap();
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner", "mid"]);
 
-  let ov2 = grand_a.override_service(Arc::new(OvSubtreeSvc("ov2"))).unwrap();
-  applied_ga.notified().await;
-  consumer_ga.await_active().await.unwrap();
-  assert_eq!(*seen_ga.lock().unwrap(), vec!["ov1", "ov2"]);
-  assert_eq!(*seen_a.lock().unwrap(), vec!["base", "ov1"]);
+  // Re-installing an inner override, then disposing `mid` first leaves `leaf` on `inner2`,
+  // and disposing `inner2` reverts `leaf` directly back to `base`.
+  let ov_inner2 = inner.override_service(Arc::new(NestedOvSvc("inner2"))).unwrap();
+  leaf_applied.notified().await;
+  leaf.await_active().await.unwrap();
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner", "mid", "inner2"]);
 
-  ov2.dispose().await.unwrap();
-  applied_ga.notified().await;
-  consumer_ga.await_active().await.unwrap();
-  assert_eq!(*seen_ga.lock().unwrap(), vec!["ov1", "ov2", "ov1"]);
+  ov_mid.dispose().await.unwrap();
+  leaf.settle().await;
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner", "mid", "inner2"]);
 
-  // Disposing ov1 waits for consumer_a's async teardown and restarts both subtree consumers back to base.
-  gate_unload_a.store(true, Ordering::Release);
-  let dispose_ov1 = tokio::spawn(async move { ov1.dispose().await });
-  unloading_a.notified().await;
-  assert!(!dispose_ov1.is_finished(), "override disposal must wait for active dependent async teardown");
-  gate_unload_a.store(false, Ordering::Release);
-  allow_unload_a.notify_one();
-  dispose_ov1.await.unwrap().unwrap();
-
-  applied_a.notified().await;
-  applied_ga.notified().await;
-  consumer_a.await_active().await.unwrap();
-  consumer_ga.await_active().await.unwrap();
-  assert_eq!(*seen_a.lock().unwrap(), vec!["base", "ov1", "base"]);
-  assert_eq!(*seen_ga.lock().unwrap(), vec!["ov1", "ov2", "ov1", "base"]);
-  assert_eq!(*seen_b.lock().unwrap(), vec!["base"]);
-
-  // Override with check() == false shadows base, unloads active consumer to Pending, and restores on dispose.
-  let _base_chk = root.provide(Arc::new(CheckedOvBaseSvc(1))).unwrap();
-  let seen_chk = Arc::new(Mutex::new(Vec::<usize>::new()));
-  let applied_chk = Arc::new(tokio::sync::Notify::new());
-  let (sc, apc) = (Arc::clone(&seen_chk), Arc::clone(&applied_chk));
-  let chk_consumer = root
-    .use_component(
-      Component::new(move |ctx: Context| {
-        sc.lock().unwrap().push(ctx.service::<CheckedOvBaseSvc>()?.0);
-        apc.notify_one();
-        Ok(EffectOutput::None)
-      })
-      .with_inject([CheckedOvBaseSvc::NAME]),
-    )
-    .unwrap();
-  chk_consumer.await_active().await.unwrap();
-  applied_chk.notified().await;
-  assert_eq!(*seen_chk.lock().unwrap(), vec![1]);
-
-  let bad_ov = root.override_service(Arc::new(CheckedOvBaseSvc(0))).unwrap();
-  assert_eq!(chk_consumer.settle().await.state(), FiberState::Pending);
-  bad_ov.dispose().await.unwrap();
-  applied_chk.notified().await;
-  chk_consumer.await_active().await.unwrap();
-  assert_eq!(*seen_chk.lock().unwrap(), vec![1, 1]);
+  ov_inner2.dispose().await.unwrap();
+  leaf_applied.notified().await;
+  leaf.await_active().await.unwrap();
+  assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner", "mid", "inner2", "base"]);
 }

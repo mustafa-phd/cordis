@@ -39,6 +39,13 @@ thread_local! {
   static CURRENT_SPAN_META: Cell<Option<Arc<SpanMeta>>> = const { Cell::new(None) };
 }
 
+pub(crate) fn current_span_owned() -> Option<(SpanContext, Option<Arc<SpanMeta>>)> {
+  CURRENT_SPAN
+    .try_with(|s| (s.state.get(), s.ctx.get()))
+    .ok()
+    .and_then(|(st, context)| (st != 0).then(|| (context, (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten())))
+}
+
 pub(crate) fn with_current_span<R>(f: impl FnOnce(Option<(SpanContext, Option<&SpanMeta>)>) -> R) -> R {
   let Ok((state, ctx)) = CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())) else { return f(None) };
   if state != 2 {
@@ -160,9 +167,7 @@ impl Span {
     Self::current_or_root_named_with_fields(name, std::iter::empty::<(&str, LogValue)>())
   }
   pub fn current() -> Option<Self> {
-    CURRENT_SPAN.try_with(|s| (s.state.get(), s.ctx.get())).ok().and_then(|(st, context)| {
-      (st != 0).then(|| Self { context, meta: (st == 2).then(|| CURRENT_SPAN_META.try_with(|m| m.take().inspect(|c| m.set(Some(Arc::clone(c))))).ok().flatten()).flatten(), lifecycle: None })
-    })
+    current_span_owned().map(|(context, meta)| Self { context, meta, lifecycle: None })
   }
   pub fn named_with_fields<K: Into<String>>(name: impl Into<Arc<str>>, fields: impl IntoIterator<Item = (K, LogValue)>) -> Self {
     Self::with_meta(SpanContext::generate(), None, name, build_span_fields(None, fields), None)

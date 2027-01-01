@@ -478,57 +478,31 @@ impl LoggerService {
     explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, cached_snap: Option<Guard<Arc<DispatchSnapshot>>>, fill_bindings: F,
   ) {
     let snap = cached_snap.unwrap_or_else(|| self.inner.snapshot.0.load());
-    if !is_report && explicit_span.is_none() && snap.has_spans {
-      with_current_span(|cur| self.dispatch_with_resolved_span(snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, cur, fill_bindings));
+    let prepared = if !is_report && explicit_span.is_none() && snap.has_spans {
+      with_current_span(|cur| self.prepare_dispatch(&snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, cur, fill_bindings))
     } else {
-      self.dispatch_with_resolved_span(snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, explicit_span, fill_bindings);
-    }
-  }
-
-  fn dispatch_with_resolved_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, snap: Guard<Arc<DispatchSnapshot>>, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>),
-    (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>, resolved_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
-  ) {
-    let span_meta = if is_report { None } else { resolved_span.and_then(|(_, m)| m) };
-    let (exporters, buf_on, mut fb) = (snap.exporters.as_slice(), snap.buffer_enabled, None);
-    let known = known_epoch != 0 && snap.epoch == known_epoch;
-    let (first_idx, buf_allows) = if !buf_on && known && exporters.len() == 1 {
-      (0, false)
-    } else if buf_on && known && exporters.is_empty() {
-      (0, true)
-    } else if let Some(i) = exporters.iter().position(|e| level_allows(snap.entry_limit(e, name, ov, span_meta, &mut fb), level)) {
-      (i, false)
-    } else if buf_on && level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level) {
-      (exporters.len(), true)
-    } else {
+      self.prepare_dispatch(&snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, explicit_span, fill_bindings)
+    };
+    let Some(PreparedDispatch { msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer }) = prepared else {
       return;
     };
-    let ts = if !is_report
-      && let Some(sampler) = snap.sampler.as_ref()
-      && level >= sampler.min_level()
-    {
-      let now = self.now_ms();
-      if !sampler.allow_at(level, name, args.first(), now) {
-        self.inner.sampled_dropped[Self::local_shard_idx()].0.fetch_add(1, Ordering::Relaxed);
-        return;
-      }
-      now
-    } else {
-      self.now_ms()
-    };
-    let (sn, pooled, shard_idx) = self.acquire_local(is_report);
-    let capture_thread = if is_report { 0 } else { snap.capture_thread };
-    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, capture_thread, pooled, fill_bindings);
-    let msg = if is_report {
-      make(None)
-    } else if resolved_span.is_some() || snap.has_spans {
-      make(resolved_span)
-    } else {
-      with_current_span(make)
-    };
     let mut failures = Vec::new();
-    for (idx, entry) in exporters[first_idx..].iter().enumerate() {
-      if idx == 0 || level_allows(snap.entry_limit(entry, name, ov, span_meta, &mut fb), level) {
+    let mut extra_pos = 0;
+    for (idx, entry) in snap.exporters[first_idx..].iter().enumerate() {
+      let matched = if idx == 0 {
+        true
+      } else {
+        let offset = idx - 1;
+        if offset < 64 {
+          (match_mask & (1u64 << offset)) != 0
+        } else if extra_matches.get(extra_pos).copied() == Some(offset) {
+          extra_pos += 1;
+          true
+        } else {
+          false
+        }
+      };
+      if matched {
         match entry.exporter.export_with_config(&msg, &entry.config) {
           Ok(()) if !is_report => entry.status.record_ok(shard_idx, sn),
           Err(err) if !is_report && entry.status.should_report_err(sn) => {
@@ -540,7 +514,7 @@ impl LoggerService {
         }
       }
     }
-    if buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level)) {
+    if push_buffer {
       self.push_ring_buffer(msg);
     } else {
       recycle_message(msg);
@@ -554,6 +528,73 @@ impl LoggerService {
       failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0, None), (&name, &name, None), vec![LogValue::String(err)], None, None, clear));
     }
   }
+
+  fn prepare_dispatch<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
+    &self, snap: &DispatchSnapshot, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>),
+    args: Vec<LogValue>, resolved_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
+  ) -> Option<PreparedDispatch> {
+    let span_meta = if is_report { None } else { resolved_span.and_then(|(_, m)| m) };
+    let (exporters, buf_on, mut fb) = (snap.exporters.as_slice(), snap.buffer_enabled, None);
+    let known = known_epoch != 0 && snap.epoch == known_epoch;
+    let (first_idx, buf_allows) = if !buf_on && known && exporters.len() == 1 {
+      (0, false)
+    } else if buf_on && known && exporters.is_empty() {
+      (0, true)
+    } else if let Some(i) = exporters.iter().position(|e| level_allows(snap.entry_limit(e, name, ov, span_meta, &mut fb), level)) {
+      (i, false)
+    } else if buf_on && level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level) {
+      (exporters.len(), true)
+    } else {
+      return None;
+    };
+    let ts = if !is_report
+      && let Some(sampler) = snap.sampler.as_ref()
+      && level >= sampler.min_level()
+    {
+      let now = self.now_ms();
+      if !sampler.allow_at(level, name, args.first(), now) {
+        self.inner.sampled_dropped[Self::local_shard_idx()].0.fetch_add(1, Ordering::Relaxed);
+        return None;
+      }
+      now
+    } else {
+      self.now_ms()
+    };
+    let (mut match_mask, mut extra_matches) = (0u64, Vec::new());
+    if first_idx < exporters.len() {
+      for (offset, entry) in exporters[first_idx + 1..].iter().enumerate() {
+        if level_allows(snap.entry_limit(entry, name, ov, span_meta, &mut fb), level) {
+          if offset < 64 {
+            match_mask |= 1u64 << offset;
+          } else {
+            extra_matches.push(offset);
+          }
+        }
+      }
+    }
+    let push_buffer = buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level));
+    let (sn, pooled, shard_idx) = self.acquire_local(is_report);
+    let capture_thread = if is_report { 0 } else { snap.capture_thread };
+    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, capture_thread, pooled, fill_bindings);
+    let msg = if is_report {
+      make(None)
+    } else if resolved_span.is_some() || snap.has_spans {
+      make(resolved_span)
+    } else {
+      with_current_span(make)
+    };
+    Some(PreparedDispatch { msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer })
+  }
+}
+
+struct PreparedDispatch {
+  msg: Arc<Message>,
+  sn: u64,
+  shard_idx: usize,
+  first_idx: usize,
+  match_mask: u64,
+  extra_matches: Vec<usize>,
+  push_buffer: bool,
 }
 
 impl Service for LoggerService {

@@ -232,7 +232,7 @@ impl CompiledSchema {
       };
       let (base, fin) = (base_obj.as_slice(), final_obj.as_slice());
       if need_full_reval || clean < ds.len() || fin.len() < base.len() || base.iter().zip(fin).any(|((bk, _), (fk, _))| bk != fk) {
-        self.reval_object_fields::<SILENT>(obj, resolved, final_obj, d, steps, clean < ds.len())?;
+        self.reval_object::<SILENT>(obj, resolved, final_obj, d, steps, false)?;
       } else {
         let check_entry = |k: &str, v: &ConfigValue, steps: &mut usize| -> Result<(), EvalErr> {
           let node_id = if let Some(fi) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
@@ -624,7 +624,7 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  fn reval_object_fields<const SILENT: bool>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize, check_deps: bool) -> Result<(), EvalErr> {
+  fn reval_object<const SILENT: bool>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize, check_dep_schemas: bool) -> Result<(), EvalErr> {
     let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
     let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
     check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
@@ -657,7 +657,7 @@ impl CompiledSchema {
     if obj.dep_reqs.0 != obj.dep_reqs.1 {
       self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
     }
-    if check_deps && obj.dep_schemas.0 != obj.dep_schemas.1 {
+    if check_dep_schemas && obj.dep_schemas.0 != obj.dep_schemas.1 {
       let ds = &self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize];
       consume_steps(steps, ds.len())?;
       for dep in ds {
@@ -704,7 +704,7 @@ impl CompiledSchema {
           let ConfigValue::Object(entries) = val else {
             return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", val.kind())));
           };
-          self.reval_object_fields::<SILENT>(&self.objects[oid as usize], val, entries, d, steps, true)
+          self.reval_object::<SILENT>(&self.objects[oid as usize], val, entries, d, steps, true)
         }
         CompiledNode::Tuple(tid) => {
           let ConfigValue::Array(arr) = val else {
@@ -771,7 +771,8 @@ impl CompiledSchema {
         }
         CompiledNode::Union(uid) => {
           consume_step(steps)?;
-          let (union, mut matched) = (&self.unions[uid as usize], false);
+          let union = &self.unions[uid as usize];
+          let mut matched = false;
           for &(var, _) in self.variant_slice(union.variants) {
             consume_step(steps)?;
             match self.reval_node::<true>(var, val, d + 1, steps) {

@@ -8,7 +8,7 @@ use crate::service::scheduler::{
 use crate::service::types::{DEFAULT_PRIORITY, JobOptions, MisfireNotice, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -307,6 +307,7 @@ impl ShardInner {
       kind: AtomicU8::new(kind as u8),
       flags: AtomicU8::new(FLAG_COUNTED),
       removal_reason: AtomicU8::new(0),
+      has_pending_work: AtomicBool::new(false),
       next_run_ms: AtomicI64::new(NONE_TS),
       previous_run_ms: AtomicI64::new(NONE_TS),
       last_scheduled_ms: AtomicI64::new(NONE_TS),
