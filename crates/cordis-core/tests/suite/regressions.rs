@@ -1685,13 +1685,14 @@ async fn isolated_provide_releases_base_realm_reservation_on_commit() {
   tokio::task::yield_now().await;
   assert_eq!(f_base.state(), FiberState::Pending, "contender must wait while base-realm slot is reserved");
 
-  // Finish f_iso: it provided only in the isolated realm, so commit must release the base-realm reservation and wake f_base.
+  // Finish f_iso: it provided only in the isolated realm, so commit must fail, clean up its isolated provision, release the base-realm reservation, and wake f_base.
   proceed.notify_one();
-  f_iso.await_active().await.unwrap();
+  assert!(f_iso.await_active().await.is_err());
+  assert_eq!(f_iso.state(), FiberState::Failed);
   f_base.await_active().await.unwrap();
 
   assert_eq!(root.service::<IsoReservedSvc>().unwrap().0, 20);
-  assert_eq!(root.isolate::<IsoReservedSvc>(Some(iso_realm)).service::<IsoReservedSvc>().unwrap().0, 10);
+  assert!(root.isolate::<IsoReservedSvc>(Some(iso_realm)).get_service::<IsoReservedSvc>().is_none());
 
   // Disposing f_base allows a subsequent fiber to register in the base realm as well.
   f_base.dispose().await.unwrap();
@@ -1724,7 +1725,9 @@ async fn sync_isolated_provide_releases_base_realm_reservation_on_commit() {
       .with_provide([RegSvc::NAME]),
     )
     .unwrap();
-  iso_fiber.await_active().await.unwrap();
+  assert!(iso_fiber.await_active().await.is_err());
+  assert_eq!(iso_fiber.state(), FiberState::Failed);
+  assert!(root.isolate::<RegSvc>(Some(iso_realm)).get_service::<RegSvc>().is_none());
 
   let base_fiber = root
     .use_component(
@@ -1739,7 +1742,82 @@ async fn sync_isolated_provide_releases_base_realm_reservation_on_commit() {
   base_fiber.await_active().await.unwrap();
 
   assert_eq!(root.service::<RegSvc>().unwrap().val, 22);
-  assert_eq!(root.isolate::<RegSvc>(Some(iso_realm)).service::<RegSvc>().unwrap().val, 11);
+}
+
+#[tokio::test]
+async fn declared_provide_must_match_declared_realm() {
+  struct DbSvc(&'static str);
+  cordis_core::impl_service!(DbSvc => "db");
+
+  let root = Context::new();
+  let child_realm = RealmId::new();
+
+  // Providing "db" only in an isolated child realm does not fulfill a shared-realm declaration.
+  let mismatched_shared = root
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.isolate::<DbSvc>(Some(child_realm)).provide(Arc::new(DbSvc("child-only")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("MismatchedSharedDb")
+      .with_provide(["db"]),
+    )
+    .unwrap();
+  let err = mismatched_shared.await_active().await.unwrap_err();
+  assert!(err.to_string().contains("db"), "unexpected error: {err}");
+  assert_eq!(mismatched_shared.state(), FiberState::Failed);
+  assert!(root.get_service::<DbSvc>().is_none());
+  assert!(root.isolate::<DbSvc>(Some(child_realm)).get_service::<DbSvc>().is_none());
+
+  // Providing "db" in the declared shared realm activates normally.
+  let shared_provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(DbSvc("shared")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("SharedDb")
+      .with_provide(["db"]),
+    )
+    .unwrap();
+  shared_provider.await_active().await.unwrap();
+  assert_eq!(shared_provider.state(), FiberState::Active);
+  assert_eq!(root.service::<DbSvc>().unwrap().0, "shared");
+
+  // Mounting on an already-isolated context resolves the declared realm to that isolated realm.
+  let iso_realm = RealmId::new();
+  let iso_ctx = root.isolate::<DbSvc>(Some(iso_realm));
+  let nested_realm = RealmId::new();
+
+  let mismatched_iso = iso_ctx
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.isolate::<DbSvc>(Some(nested_realm)).provide(Arc::new(DbSvc("nested-only")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("MismatchedIsoDb")
+      .with_provide(["db"]),
+    )
+    .unwrap();
+  let err = mismatched_iso.await_active().await.unwrap_err();
+  assert!(err.to_string().contains("db"), "unexpected error: {err}");
+  assert_eq!(mismatched_iso.state(), FiberState::Failed);
+  assert!(iso_ctx.get_service::<DbSvc>().is_none());
+
+  let iso_provider = iso_ctx
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(DbSvc("isolated")))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("IsolatedDb")
+      .with_provide(["db"]),
+    )
+    .unwrap();
+  iso_provider.await_active().await.unwrap();
+  assert_eq!(iso_provider.state(), FiberState::Active);
+  assert_eq!(iso_ctx.service::<DbSvc>().unwrap().0, "isolated");
+  assert_eq!(root.service::<DbSvc>().unwrap().0, "shared");
 }
 
 #[tokio::test]

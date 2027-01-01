@@ -183,7 +183,15 @@ impl Fiber {
             return (Some(Ok(entry)), None);
           }
           if !rt.provide.is_empty() && !d.disposed && !Self::is_superseded_locked(&d, run_epoch) {
-            let missing: Vec<_> = rt.provide.iter().filter(|p| !d.cold.as_deref().is_some_and(|c| c.provisions.values().any(|b| b.key_info().0.as_ref() == p.as_str()))).cloned().collect();
+            let missing: Vec<_> = rt
+              .provide
+              .iter()
+              .filter(|p| {
+                let realm = d.ctx.as_ref().map_or(RealmId::SHARED, |ctx| ctx.realm_id(p));
+                !d.cold.as_deref().is_some_and(|c| c.provisions.get(p.as_str(), realm).is_some())
+              })
+              .cloned()
+              .collect();
             if !missing.is_empty() {
               drop(d);
               return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
