@@ -33,7 +33,10 @@ use cordis_core::{
   lock::{lock, read, write},
   {Component, CoreError, EffectOutput, Inject},
 };
-use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash};
+use cordis_integrity::{
+  Blake3Hash, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash,
+  fxhash::{FxHashMap, FxHashSet},
+};
 use std::{
   collections::{HashMap, VecDeque},
   path::{Path, PathBuf},
@@ -85,40 +88,69 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
     },
   )
 }
+struct CachedComponentEntry {
+  plugin: CachedCompiledPlugin,
+  member_digests: Box<[Blake3Hash]>,
+}
 struct ComponentCache {
-  lru: LruCache<Blake3Hash, CachedCompiledPlugin>,
-  by_component: HashMap<Blake3Hash, Vec<Blake3Hash>>,
+  cap: usize,
+  lru: LruCache<Blake3Hash, CachedComponentEntry>,
+  by_component: FxHashMap<Blake3Hash, FxHashSet<Blake3Hash>>,
 }
 impl ComponentCache {
   fn with_capacity(cap: usize) -> Self {
-    Self { lru: LruCache::with_capacity(cap), by_component: HashMap::new() }
+    Self { cap, lru: LruCache::with_capacity(cap), by_component: FxHashMap::default() }
   }
   fn len(&self) -> usize {
     self.lru.len()
   }
-  fn get(&mut self, key: &Blake3Hash) -> Option<&CachedCompiledPlugin> {
-    self.lru.get(key)
+  fn reverse_index_counts(&self) -> (usize, usize) {
+    (self.by_component.len(), self.by_component.values().map(FxHashSet::len).sum())
   }
-  fn insert(&mut self, key: Blake3Hash, val: CachedCompiledPlugin, member_digests: &[Blake3Hash]) {
-    self.lru.insert(key, val);
-    for &digest in member_digests {
-      if digest != key {
-        let entry = self.by_component.entry(digest).or_default();
-        if !entry.contains(&key) {
-          entry.push(key);
+  fn get(&mut self, key: &Blake3Hash) -> Option<&CachedCompiledPlugin> {
+    self.lru.get(key).map(|entry| &entry.plugin)
+  }
+  fn remove_reverse_links(&mut self, key: &Blake3Hash, member_digests: &[Blake3Hash]) {
+    for digest in member_digests {
+      if let Some(bucket) = self.by_component.get_mut(digest) {
+        bucket.remove(key);
+        if bucket.is_empty() {
+          self.by_component.remove(digest);
         }
       }
     }
   }
-  fn evict_by_digest(&mut self, digest: &Blake3Hash) -> bool {
-    let mut removed = self.lru.remove(digest).is_some();
-    if let Some(keys) = self.by_component.remove(digest) {
-      for key in keys {
-        removed |= self.lru.remove(&key).is_some();
+  fn insert(&mut self, key: Blake3Hash, val: CachedCompiledPlugin, member_digests: &[Blake3Hash]) {
+    if self.cap == 0 {
+      return;
+    }
+    if let Some(prev) = self.lru.remove(&key) {
+      self.remove_reverse_links(&key, &prev.member_digests);
+    }
+    let mut links = Vec::with_capacity(member_digests.len());
+    for &digest in member_digests {
+      if digest != key && self.by_component.entry(digest).or_default().insert(key) {
+        links.push(digest);
       }
     }
-    if self.lru.is_empty() {
-      self.by_component.clear();
+    let entry = CachedComponentEntry { plugin: val, member_digests: links.into_boxed_slice() };
+    if let Some((evicted_key, evicted_entry)) = self.lru.insert_with_evicted(key, entry) {
+      self.remove_reverse_links(&evicted_key, &evicted_entry.member_digests);
+    }
+  }
+  fn evict_by_digest(&mut self, digest: &Blake3Hash) -> bool {
+    let mut removed = false;
+    if let Some(entry) = self.lru.remove(digest) {
+      self.remove_reverse_links(digest, &entry.member_digests);
+      removed = true;
+    }
+    if let Some(keys) = self.by_component.remove(digest) {
+      for key in keys {
+        if let Some(entry) = self.lru.remove(&key) {
+          self.remove_reverse_links(&key, &entry.member_digests);
+          removed = true;
+        }
+      }
     }
     removed
   }
@@ -497,6 +529,7 @@ impl WasmPluginLoader {
     compilation_cache_hits(&self) -> usize => self.compilation_cache.as_ref().map_or(0, Cache::cache_hits);
     compilation_cache_misses(&self) -> usize => self.compilation_cache.as_ref().map_or(0, Cache::cache_misses);
     cached_component_count(&self) -> usize => self.lock_cache().len();
+    #[doc(hidden)] cached_component_reverse_index_counts(&self) -> (usize, usize) => self.lock_cache().reverse_index_counts();
     engine(&self) -> &Engine => &self.engine;
     limits(&self) -> &WasmResourceLimits => &self.limits;
   }
@@ -615,6 +648,16 @@ impl WasmPluginLoader {
   }
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();
+  }
+  #[doc(hidden)]
+  pub fn reinsert_cached_component_for_test(&self, root_bytes: &[u8], member_digests: &[Blake3Hash]) -> bool {
+    let key = composition_cache_key(blake3_hash(root_bytes), &self.dependencies);
+    let mut cache = self.lock_cache();
+    let Some(existing) = cache.get(&key).cloned() else {
+      return false;
+    };
+    cache.insert(key, existing, member_digests);
+    true
   }
   fn lock_cache(&self) -> std::sync::MutexGuard<'_, ComponentCache> {
     lock(&self.component_cache)
