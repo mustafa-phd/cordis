@@ -1,13 +1,7 @@
 use super::first_match;
-use std::{
-  collections::HashMap,
-  hash::Hash,
-  prelude::v1::*,
-  sync::{Mutex, OnceLock},
-};
+use std::prelude::v1::*;
 
 const NS_INLINE_CAP: usize = 64;
-const FOREIGN_RAW_CAP: usize = 16;
 
 const NS_TAGS: [&[u8]; 13] = [b"svg", b"math", b"mglyph", b"malignmark", b"annotation-xml", b"mi", b"mo", b"mn", b"ms", b"mtext", b"foreignobject", b"desc", b"title"];
 const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
@@ -255,179 +249,6 @@ impl<T: Copy + Default, const N: usize> Stack<T> for SmallStack<T, N> {
   }
 }
 
-pub(super) struct SpillArena<T: Copy + Eq + Hash> {
-  nodes: Vec<(u32, T)>,
-  intern: HashMap<(u32, T), u32>,
-}
-impl<T: Copy + Eq + Hash> SpillArena<T> {
-  fn new() -> Self {
-    Self { nodes: Vec::new(), intern: HashMap::new() }
-  }
-  fn intern_push(&mut self, prev: u32, val: T) -> u32 {
-    if let Some(&id) = self.intern.get(&(prev, val)) {
-      return id;
-    }
-    let id = (self.nodes.len() + 1) as u32;
-    self.nodes.push((prev, val));
-    self.intern.insert((prev, val), id);
-    id
-  }
-  #[inline]
-  fn get_node(&self, id: u32) -> Option<(u32, T)> {
-    id.checked_sub(1).and_then(|i| self.nodes.get(i as usize).copied())
-  }
-}
-
-pub(super) trait Spillable: Copy + Default + Eq + Hash + 'static {
-  fn spill_arena() -> &'static Mutex<SpillArena<Self>>;
-}
-impl Spillable for u8 {
-  fn spill_arena() -> &'static Mutex<SpillArena<Self>> {
-    static ARENA: OnceLock<Mutex<SpillArena<u8>>> = OnceLock::new();
-    ARENA.get_or_init(|| Mutex::new(SpillArena::new()))
-  }
-}
-impl Spillable for usize {
-  fn spill_arena() -> &'static Mutex<SpillArena<Self>> {
-    static ARENA: OnceLock<Mutex<SpillArena<usize>>> = OnceLock::new();
-    ARENA.get_or_init(|| Mutex::new(SpillArena::new()))
-  }
-}
-impl Spillable for (u8, usize) {
-  fn spill_arena() -> &'static Mutex<SpillArena<Self>> {
-    static ARENA: OnceLock<Mutex<SpillArena<(u8, usize)>>> = OnceLock::new();
-    ARENA.get_or_init(|| Mutex::new(SpillArena::new()))
-  }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct CopyStack<T: Copy, const N: usize> {
-  items: [T; N],
-  len: u8,
-  spill_head: u32,
-  spill_len: usize,
-}
-impl<T: Copy + Default, const N: usize> Default for CopyStack<T, N> {
-  fn default() -> Self {
-    Self { items: [T::default(); N], len: 0, spill_head: 0, spill_len: 0 }
-  }
-}
-impl<T: Spillable, const N: usize> Stack<T> for CopyStack<T, N> {
-  #[inline]
-  fn push(&mut self, v: T) {
-    if (self.len as usize) < N {
-      self.items[self.len as usize] = v;
-      self.len += 1;
-    } else {
-      let mut arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      self.spill_head = arena.intern_push(self.spill_head, v);
-      self.spill_len += 1;
-    }
-  }
-  #[inline]
-  fn pop(&mut self) -> Option<T> {
-    if self.spill_len > 0 {
-      let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      let (prev, val) = arena.get_node(self.spill_head)?;
-      self.spill_head = prev;
-      self.spill_len -= 1;
-      Some(val)
-    } else if self.len > 0 {
-      self.len -= 1;
-      Some(self.items[self.len as usize])
-    } else {
-      None
-    }
-  }
-  #[inline]
-  fn last(&self) -> Option<T> {
-    if self.spill_len > 0 {
-      let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      arena.get_node(self.spill_head).map(|(_, v)| v)
-    } else {
-      self.len.checked_sub(1).map(|i| self.items[i as usize])
-    }
-  }
-  #[inline(always)]
-  fn len(&self) -> usize {
-    self.len as usize + self.spill_len
-  }
-  #[inline]
-  fn truncate_len(&mut self, n: usize) {
-    if n <= N {
-      self.len = self.len.min(n as u8);
-      self.spill_head = 0;
-      self.spill_len = 0;
-    } else {
-      let target = n - N;
-      if target < self.spill_len {
-        let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-        while self.spill_len > target {
-          let Some((prev, _)) = arena.get_node(self.spill_head) else {
-            self.spill_head = 0;
-            self.spill_len = 0;
-            break;
-          };
-          self.spill_head = prev;
-          self.spill_len -= 1;
-        }
-      }
-    }
-  }
-  #[inline(always)]
-  fn clear(&mut self) {
-    (self.len, self.spill_head, self.spill_len) = (0, 0, 0);
-  }
-  fn rposition(&self, mut pred: impl FnMut(T) -> bool) -> Option<(usize, T)> {
-    if self.spill_len > 0 {
-      let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      let (mut head, mut idx) = (self.spill_head, N + self.spill_len);
-      while head != 0 && idx > N {
-        let Some((prev, val)) = arena.get_node(head) else { break };
-        idx -= 1;
-        if pred(val) {
-          return Some((idx, val));
-        }
-        head = prev;
-      }
-    }
-    self.items[..self.len as usize].iter().enumerate().rev().find(|&(_, &v)| pred(v)).map(|(i, &v)| (i, v))
-  }
-  fn prune(&mut self, mut pred: impl FnMut(T) -> bool) {
-    if self.spill_len > 0 {
-      let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      while self.spill_len > 0 {
-        let Some((prev, val)) = arena.get_node(self.spill_head) else {
-          self.spill_head = 0;
-          self.spill_len = 0;
-          break;
-        };
-        if !pred(val) {
-          return;
-        }
-        self.spill_head = prev;
-        self.spill_len -= 1;
-      }
-    }
-    while self.len > 0 && pred(self.items[self.len as usize - 1]) {
-      self.len -= 1;
-    }
-  }
-  fn count_where(&self, mut pred: impl FnMut(T) -> bool) -> usize {
-    let mut count = self.items[..self.len as usize].iter().filter(|&&v| pred(v)).count();
-    if self.spill_len > 0 {
-      let arena = T::spill_arena().lock().unwrap_or_else(|e| e.into_inner());
-      let mut head = self.spill_head;
-      while head != 0 {
-        let Some((prev, val)) = arena.get_node(head) else { break };
-        count += usize::from(pred(val));
-        head = prev;
-      }
-    }
-    count
-  }
-}
-
 impl<T: Copy> Stack<T> for Vec<T> {
   #[inline]
   fn push(&mut self, v: T) {
@@ -466,17 +287,16 @@ impl<T: Copy> Stack<T> for Vec<T> {
   }
 }
 
-pub(super) type FixedNsScope = NsScope<CopyStack<u8, NS_INLINE_CAP>, CopyStack<usize, FOREIGN_RAW_CAP>, CopyStack<(u8, usize), FOREIGN_RAW_CAP>>;
-pub(super) type VecNsScope = NsScope<SmallStack<u8, NS_INLINE_CAP>, Vec<usize>, Vec<(u8, usize)>>;
+pub(super) type VecNsScope = NsScope<SmallStack<u8, NS_INLINE_CAP>, Vec<usize>, Vec<(usize, usize)>, Vec<(u8, usize)>>;
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct NsScope<N, S, R> {
+pub(super) struct NsScope<N, S, FT, R> {
   pub(super) ns: NsStack<N>,
   pub(super) tmpl_ns: S,
-  pub(super) foreign_tmpl: S,
+  pub(super) foreign_tmpl: FT,
   pub(super) foreign_raw: R,
 }
-impl<N: Stack<u8>, S: Stack<usize>, R: Stack<(u8, usize)>> NsScope<N, S, R> {
+impl<N: Stack<u8>, S: Stack<usize>, FT: Stack<(usize, usize)>, R: Stack<(u8, usize)>> NsScope<N, S, FT, R> {
   #[inline(always)]
   pub(super) fn in_foreign(&self) -> bool {
     self.ns.in_foreign()
@@ -503,13 +323,13 @@ impl<N: Stack<u8>, S: Stack<usize>, R: Stack<(u8, usize)>> NsScope<N, S, R> {
   #[inline]
   pub(super) fn prune_foreign(&mut self) {
     let cur = self.ns.len();
-    self.foreign_tmpl.prune(|top| top > cur);
+    self.foreign_tmpl.prune(|(top, _)| top > cur);
     self.foreign_raw.prune(|(_, depth)| depth > cur);
   }
   fn push_foreign_tag<const TRACK_FOREIGN_RAW: bool>(&mut self, tag: &[u8]) {
     let cur = self.ns.len();
     if tag.eq_ignore_ascii_case(b"template") {
-      self.foreign_tmpl.push(cur);
+      self.foreign_tmpl.push((cur, self.foreign_raw.len()));
     } else if TRACK_FOREIGN_RAW {
       let kind = foreign_raw_kind(tag);
       if kind != 0 {
@@ -545,8 +365,11 @@ impl<N: Stack<u8>, S: Stack<usize>, R: Stack<(u8, usize)>> NsScope<N, S, R> {
     if tag.eq_ignore_ascii_case(b"template") {
       if self.ns.in_foreign() {
         let base = self.ns.foreign_base();
-        if self.foreign_tmpl.last().is_some_and(|d| d > base) {
+        if let Some((saved_ns_depth, saved_raw_len)) = self.foreign_tmpl.last().filter(|&(d, _)| d > base) {
           let _ = self.foreign_tmpl.pop();
+          self.ns.truncate(self.ns.len().min(saved_ns_depth));
+          self.foreign_raw.truncate_len(self.foreign_raw.len().min(saved_raw_len));
+          self.prune_foreign();
           return true;
         }
       }
@@ -566,7 +389,7 @@ impl<N: Stack<u8>, S: Stack<usize>, R: Stack<(u8, usize)>> NsScope<N, S, R> {
   }
   pub(super) fn open_template_count(&self) -> usize {
     let base = self.ns.foreign_base();
-    let active_foreign_tmpl = if self.ns.in_foreign() { self.foreign_tmpl.count_where(|d| d > base) } else { 0 };
+    let active_foreign_tmpl = if self.ns.in_foreign() { self.foreign_tmpl.count_where(|(d, _)| d > base) } else { 0 };
     self.tmpl_ns.len() + active_foreign_tmpl
   }
 }

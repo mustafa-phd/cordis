@@ -471,7 +471,7 @@ impl Html5Scanner {
       TagPending::OpenTemplate => {
         if self.scope.in_foreign() {
           if !self_closing {
-            self.scope.foreign_tmpl.push(self.scope.ns.len());
+            self.scope.foreign_tmpl.push((self.scope.ns.len(), self.scope.foreign_raw.len()));
           }
         } else if !ESCAPE_TMPL || self.noscript_depth == 0 {
           self.scope.tmpl_ns.push(self.scope.ns.len());

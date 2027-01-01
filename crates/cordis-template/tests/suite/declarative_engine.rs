@@ -2692,3 +2692,38 @@ fn flat_plan_matches_vm_on_component_depth_and_unused_props() {
   let err = svc2.render("pages/unused_prop.cordis", &bad_props).unwrap_err();
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for unused props.foo with scalar props, got {err:?}");
 }
+
+#[test]
+fn straight_line_loop_item_and_index_slot_arithmetic_cb2f6fc7() {
+  let ctx = RenderContext::new();
+
+  // 1. Integer list: `{#each nums as x}{x + 1},{/each}` must compute per-item sum, never repeat iteration 0
+  let p_ints = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20), TemplateValue::Int(30)]))]);
+  assert_eq!(render_ok("{#each nums as x}{x + 1},{/each}", &p_ints, &ctx), "11,21,31,");
+
+  // 2. Mixed-type list: non-integers fall through to loop_straight_line_fallback (string concat)
+  let p_mixed = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::from("hi"), TemplateValue::Int(30)]))]);
+  assert_eq!(render_ok("{#each nums as x}{x + 1},{/each}", &p_mixed, &ctx), "11,hi1,31,");
+
+  // 3. Negative offsets (`{x - 1}`) on positive, zero, and negative integers
+  let p_neg = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(0), TemplateValue::Int(-5)]))]);
+  assert_eq!(render_ok("{#each nums as x}{x - 1},{/each}", &p_neg, &ctx), "9,-1,-6,");
+
+  // 4. Overflow (`i64::MAX + 1`) falls through to fallback and reports arithmetic overflow
+  let p_ovf = props([("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(i64::MAX)]))]);
+  let ovf_err = render("{#each nums as x}{x + 1},{/each}", &p_ovf, &ctx).unwrap_err();
+  assert!(matches!(ovf_err, TemplateError::Vm { .. }), "expected VM overflow error for i64::MAX + 1, got {ovf_err:?}");
+
+  // 5. Outer-slot arithmetic inside inner straight-line loop + index arithmetic alongside item arithmetic
+  let p_nested = props([("outers", TemplateValue::List(vec![TemplateValue::Int(100), TemplateValue::Int(200)])), ("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20)]))]);
+  assert_eq!(render_ok("{#each outers as o}{#each nums as x, i}{o + 1}:{i + 1}:{x + 2}|{/each}{/each}", &p_nested, &ctx), "101:1:12|101:2:22|201:1:12|201:2:22|");
+
+  // 6. Shadowed idx_slot in WriteLocalField and WriteLocalFieldTernary must not read stale map from slot_buf
+  let p_shadow =
+    props([("maps", TemplateValue::List(vec![TemplateValue::Map(map([("a", TemplateValue::from("stale"))]))])), ("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)]))]);
+  // First loop puts a map in slot 1 (via nested loop item_slot = 1); second loop binds idx_slot = 1.
+  let field_err = render("{#each nums as _}{#each maps as m}{m.a}{/each}{/each}{#each nums as x, i}{i.a}{/each}", &p_shadow, &ctx).unwrap_err();
+  assert!(matches!(field_err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for idx_slot field access, got {field_err:?}");
+  let tern_err = render("{#each nums as _}{#each maps as m}{m.a}{/each}{/each}{#each nums as x, i}{i.a ? 'yes' : 'no'}{/each}", &p_shadow, &ctx).unwrap_err();
+  assert!(matches!(tern_err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for idx_slot ternary field access, got {tern_err:?}");
+}
