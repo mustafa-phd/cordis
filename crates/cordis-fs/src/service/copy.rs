@@ -69,6 +69,25 @@ impl Fs {
       None => Ok(None),
     }
   }
+  async fn copy_symlink(&self, src: &Url, dst: &Url, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
+    let target = self.read_link(src).await?;
+    match self.symlink(target.clone(), dst).await {
+      Ok(()) => Ok(0),
+      Err(e) if e.code == FsErrorCode::AlreadyExists => {
+        if dm.provider.supported_ops().stat && self.lstat_copy_dest(dm, dst).await?.entry_type == EntryType::Directory {
+          return Err(fserr(FsErrorCode::IsADirectory, dst, "is a directory"));
+        }
+        if opts.force {
+          self.remove_with(dst, RemoveOptions { recursive: false, force: false }).await?;
+          self.symlink(target, dst).await?;
+        } else if opts.error_on_exist {
+          return Err(e);
+        }
+        Ok(0)
+      }
+      Err(e) => Err(e),
+    }
+  }
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
@@ -156,11 +175,16 @@ impl Fs {
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
-    if opts.filter.is_some() {
-      let et = if sm.provider.supported_ops().stat { (if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type } else { EntryType::File };
-      if !allows_copy_entry(opts.filter.as_ref(), &from, &to, "", et, 0) {
-        return Ok(0);
-      }
+    let src_type = if sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some()) {
+      Some((if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type)
+    } else {
+      None
+    };
+    if !allows_copy_entry(opts.filter.as_ref(), &from, &to, "", src_type.unwrap_or(EntryType::File), 0) {
+      return Ok(0);
+    }
+    if !opts.dereference && src_type == Some(EntryType::Symlink) && sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink {
+      return self.copy_symlink(&from, &to, &dm, &opts).await;
     }
     self.copy_single(&from, &to, &sm, &dm, &opts).await
   }
@@ -223,7 +247,7 @@ impl Fs {
           let need_mkdir = if opts.recursive && dm.provider.supported_ops().stat {
             match self.lstat_copy_dest(&dm, &dst).await {
               Ok(st) if st.entry_type == EntryType::Directory => false,
-              Ok(_) => return Err(fserr(FsErrorCode::AlreadyExists, &dst, "already exists")),
+              Ok(_) => return Err(fserr(FsErrorCode::NotADirectory, &dst, "not a directory")),
               Err(e) if e.code == FsErrorCode::NotFound => true,
               Err(e) => return Err(e),
             }
@@ -234,7 +258,7 @@ impl Fs {
             match self.mkdir(&dst).await {
               Ok(()) => *created_root |= depth == 0,
               Err(me) if opts.recursive && dm.provider.supported_ops().stat && me.code == FsErrorCode::AlreadyExists => {
-                ensure(self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory, || me)?
+                ensure(self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory, || fserr(FsErrorCode::NotADirectory, &dst, "not a directory"))?
               }
               Err(me) => return Err(me),
             }
@@ -272,22 +296,7 @@ impl Fs {
           stack.extend(children.into_iter().rev());
         }
         EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => {
-          let target = self.read_link(&src).await?;
-          match self.symlink(target.clone(), &dst).await {
-            Ok(()) => {}
-            Err(e) if e.code == FsErrorCode::AlreadyExists => {
-              if dm.provider.supported_ops().stat && self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory {
-                return Err(fserr(FsErrorCode::IsADirectory, &dst, "is a directory"));
-              }
-              if opts.force {
-                self.remove_with(&dst, RemoveOptions { recursive: false, force: false }).await?;
-                self.symlink(target, &dst).await?;
-              } else if opts.error_on_exist {
-                return Err(e);
-              }
-            }
-            Err(e) => return Err(e),
-          }
+          self.copy_symlink(&src, &dst, &dm, &opts).await?;
         }
         _ => {
           let opts_ref = &opts;

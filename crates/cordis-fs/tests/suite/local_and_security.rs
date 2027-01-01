@@ -395,7 +395,7 @@ async fn local_fs_copy_policies_recursive_merge_and_fileref_lifecycle() {
   assert_eq!(fs.read_text(dir.url("tree_dst/pre.txt")).await.unwrap(), "pre-existing");
 
   dir.write("plain_file", "stay");
-  assert_err!(fs.copy_with(&ts_u, dir.url("plain_file"), CopyOptions { recursive: true, ..Default::default() }).await, AlreadyExists);
+  assert_err!(fs.copy_with(&ts_u, dir.url("plain_file"), CopyOptions { recursive: true, ..Default::default() }).await, NotADirectory);
   assert_eq!(fs.read_text(dir.url("plain_file")).await.unwrap(), "stay");
   assert_err!(fs.copy_with(&src_u, &td_u, CopyOptions { force: false, ..Default::default() }).await, IsADirectory);
 
@@ -437,8 +437,8 @@ async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
   assert_eq!(std::fs::read_to_string(&secret).unwrap(), "untouched");
 
   let err_dir = fs.copy_with(root.url("src"), root.url("dst_escape_dir"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err();
-  assert!(matches!(err_dir.code, FsErrorCode::InterceptDenied | FsErrorCode::AlreadyExists) && !outside.join("a.txt").exists());
-  assert_err!(fs.copy_with(root.url("src"), root.url("internal_dir_link/"), CopyOptions { recursive: true, ..Default::default() }).await, AlreadyExists);
+  assert!(matches!(err_dir.code, FsErrorCode::InterceptDenied | FsErrorCode::NotADirectory) && !outside.join("a.txt").exists());
+  assert_err!(fs.copy_with(root.url("src"), root.url("internal_dir_link/"), CopyOptions { recursive: true, ..Default::default() }).await, NotADirectory);
   assert!(!root.join("real_dir/a.txt").exists());
 
   assert_eq!(fs.copy_with(root.url("src/a.txt"), root.url("internal_file_link"), CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
@@ -5313,4 +5313,78 @@ async fn sigkill_mid_write_preserves_atomicity_and_allows_orphan_temp_cleanup() 
     }
     assert!(collect_temps(&sub, &["target.bin", "renamed.bin"], &format!("{mode} post-cleanup")).is_empty(), "temp files remained after cleanup in {mode}");
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_non_recursive_copy_preserves_symlinks_cross_mount_and_confinement() {
+  let root = TestDir::new("nonrec-sym-root");
+  let outside = TestDir::new("nonrec-sym-out");
+  let secret = outside.write("secret.txt", "outside-secret");
+  root.write("target.txt", "local-target");
+  root.write("sub/child.txt", "child");
+  root.write("existing.txt", "keep-me");
+  root.mkdir("existing_dir");
+  root.symlink("target.txt", "file_link");
+  root.symlink("sub", "dir_link");
+  root.symlink("nowhere.txt", "dangling_link");
+  root.symlink(&secret, "escape_link");
+
+  let fs = local_fs();
+  #[cfg(feature = "memory")]
+  let _mem = fs.mount("memory:", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+
+  for (src, dst, target) in
+    [(root.url("file_link"), root.url("file_link_cp"), "target.txt"), (root.url("dir_link"), root.url("dir_link_cp"), "sub"), (root.url("dangling_link"), root.url("dangling_link_cp"), "nowhere.txt")]
+  {
+    assert_eq!(fs.copy(&src, &dst).await.unwrap(), 0);
+    assert_eq!(fs.lstat(&dst).await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(fs.read_link(&dst).await.unwrap(), target);
+  }
+
+  // Self-copy with force: true preserves the symlink target.
+  assert_eq!(fs.copy(root.url("file_link"), root.url("file_link")).await.unwrap(), 0);
+  assert_eq!(fs.read_link(root.url("file_link")).await.unwrap(), "target.txt");
+
+  // force: false, error_on_exist, force: true, and directory destination.
+  assert_eq!(fs.copy_with(root.url("file_link"), root.url("existing.txt"), CopyOptions { force: false, ..Default::default() }).await.unwrap(), 0);
+  assert_eq!(fs.lstat(root.url("existing.txt")).await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text(root.url("existing.txt")).await.unwrap(), "keep-me");
+  assert_err!(fs.copy_with(root.url("file_link"), root.url("existing.txt"), CopyOptions { force: false, error_on_exist: true, ..Default::default() }).await, AlreadyExists);
+  assert_eq!(fs.copy(root.url("file_link"), root.url("existing.txt")).await.unwrap(), 0);
+  assert_eq!(fs.lstat(root.url("existing.txt")).await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.read_link(root.url("existing.txt")).await.unwrap(), "target.txt");
+  assert_err!(fs.copy(root.url("file_link"), root.url("existing_dir")).await, IsADirectory);
+
+  // filter accepts/rejects symlinks with EntryType::Symlink.
+  assert_eq!(fs.copy_with(root.url("dangling_link"), root.url("filtered_out"), CopyOptions::default().filter(|e| e.entry_type != EntryType::Symlink)).await.unwrap(), 0);
+  assert_err!(fs.lstat(root.url("filtered_out")).await, NotFound);
+  assert_eq!(fs.copy_with(root.url("dangling_link"), root.url("filtered_in"), CopyOptions::default().filter(|e| e.entry_type == EntryType::Symlink)).await.unwrap(), 0);
+  assert_eq!(fs.read_link(root.url("filtered_in")).await.unwrap(), "nowhere.txt");
+
+  // dereference: true copies target bytes for file links and fails on dangling links.
+  assert_eq!(fs.copy_with(root.url("file_link"), root.url("deref_file.txt"), CopyOptions { dereference: true, ..Default::default() }).await.unwrap(), 12);
+  assert_eq!(fs.lstat(root.url("deref_file.txt")).await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.read_text(root.url("deref_file.txt")).await.unwrap(), "local-target");
+  assert_err!(fs.copy_with(root.url("dangling_link"), root.url("deref_dangling"), CopyOptions { dereference: true, ..Default::default() }).await, NotFound);
+
+  #[cfg(feature = "memory")]
+  {
+    assert_eq!(fs.copy(root.url("file_link"), "memory:///from_local_file").await.unwrap(), 0);
+    assert_eq!(fs.read_link("memory:///from_local_file").await.unwrap(), "target.txt");
+    assert_eq!(fs.copy(root.url("dangling_link"), "memory:///from_local_dangling").await.unwrap(), 0);
+    assert_eq!(fs.read_link("memory:///from_local_dangling").await.unwrap(), "nowhere.txt");
+    assert_eq!(fs.copy("memory:///from_local_dangling", root.url("from_mem_dangling")).await.unwrap(), 0);
+    assert_eq!(fs.lstat(root.url("from_mem_dangling")).await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(fs.read_link(root.url("from_mem_dangling")).await.unwrap(), "nowhere.txt");
+  }
+
+  // Confinement rejects escaping symlink copies without leaking outside paths while allowing internal symlinks.
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+  let out_str = outside.path().to_string_lossy().to_string();
+  let err = confined.copy(root.url("escape_link"), root.url("escape_cp")).await.unwrap_err();
+  assert!(err.code == FsErrorCode::InterceptDenied && !err.message.contains(&out_str));
+  assert!(!root.join("escape_cp").exists());
+  assert_eq!(confined.copy(root.url("file_link"), root.url("confined_cp")).await.unwrap(), 0);
+  assert_eq!(confined.read_link(root.url("confined_cp")).await.unwrap(), "target.txt");
 }
