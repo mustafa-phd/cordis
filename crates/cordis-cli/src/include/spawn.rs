@@ -194,8 +194,14 @@ async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
     }
   }
   let f = spawn_inner(iso, decl, env).await?;
-  f.await_active().await?;
-  Ok(Some(f))
+  match f.settle().await {
+    FiberSnapshot::Active => Ok(Some(f)),
+    FiberSnapshot::Pending { contended, .. } if contended.is_empty() => Ok(Some(f)),
+    FiberSnapshot::Pending { missing, contended } => Err(CoreError::Pending { missing, contended }),
+    FiberSnapshot::Failed { reason } => Err(CoreError::custom(reason)),
+    FiberSnapshot::Disposed => Err(CoreError::Disposed),
+    _ => Err(CoreError::NotRunning),
+  }
 }
 pub(super) fn validate_and_diff(prev: &[ConfigValue], next: Vec<ConfigValue>, components: &ComponentMap) -> Result<(Vec<ConfigValue>, Vec<GroupAction>), IncludeError> {
   let actions = diff_group(prev, &next);
@@ -224,11 +230,14 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     }
     return Ok(());
   }
-  let false = is_wasm_path(name) else {
+  if is_wasm_path(name) || crate::signing::is_oci_plugin_ref(name) {
+    if crate::signing::is_oci_plugin_ref(name) {
+      crate::signing::validate_oci_plugin_ref(name).map_err(|e| HostError::new("INVALID_CONFIG", e))?;
+    }
     crate::wasm_host::parse_decl_wasi_http_routes(decl).map_err(|e| HostError::new("WASI_HTTP_ROUTE_INVALID", e.to_string()))?;
     crate::wasm_host::parse_decl_wasi_messaging_topics(decl).map_err(|e| HostError::new("WASI_MESSAGING_TOPIC_INVALID", e.to_string()))?;
     return Ok(());
-  };
+  }
   if let Some(cap) = builtin_service_feature(name)
     && !cap.enabled
   {

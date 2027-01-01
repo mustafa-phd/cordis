@@ -1561,3 +1561,40 @@ async fn run_wasm_explicit_manifest_ignores_adjacent_corrupt_oversized_or_symlin
   .await;
   assert!(big_untrusted.is_err(), "tampered .wasm.sig must not retain Standard profile trust");
 }
+
+#[tokio::test]
+async fn run_wasm_explicit_manifest_ignores_unrelated_malformed_adjacent_sidecars() {
+  let dir = TempDir::new("cordis-run-wasm-explicit-ignores-corrupt-sidecar");
+  let echo_path = dir.path().join("echo.wasm");
+  let explicit_manifest = dir.path().join("explicit/echo.manifest.postcard");
+  std::fs::create_dir_all(explicit_manifest.parent().unwrap()).unwrap();
+  wr(&echo_path, build_wasi_cli_echo_wasm());
+  wr(&explicit_manifest, postcard::to_allocvec(&cordis_package_wasm::WasmPluginManifest::new("echo-explicit")).unwrap());
+
+  // Place unrelated malformed adjacent sidecar manifests next to the wasm binary.
+  wr(dir.path().join("echo.wasm.postcard"), b"\xff\xfe\xfdcorrupt-wasm-postcard");
+  wr(dir.path().join("echo.manifest.postcard"), b"\xff\xfe\xfdcorrupt-stem-postcard");
+
+  // 1. Unsigned standalone run with explicit --wasm-manifest succeeds despite corrupt adjacent sidecars.
+  let unsigned_ok =
+    run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&explicit_manifest)), allow_unsigned_wasm: true, ..Default::default() }, Some(b"hi".to_vec()), None)
+      .await
+      .expect("unsigned standalone run with explicit manifest must ignore corrupt adjacent sidecars");
+  assert_eq!(unsigned_ok.exit_code, 0);
+  assert!(String::from_utf8(unsigned_ok.stdout).unwrap().starts_with("stdin=hi\n"));
+
+  // 2. Signed standalone run with explicit --wasm-manifest + --trust-key succeeds despite corrupt adjacent sidecars.
+  let sk = dir.path().join("test.sk");
+  let pk = dir.path().join("test.pk");
+  keygen(&sk, &pk, true).unwrap();
+  cordis_cli::run_sign_wasm(&cordis_cli::SignWasmOptions { wasm_path: ps(&echo_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&explicit_manifest)), ..Default::default() }).unwrap();
+  let signed_ok = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&echo_path), wasm_manifest: Some(ps(&explicit_manifest)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: false, ..Default::default() },
+    Some(b"signed".to_vec()),
+    None,
+  )
+  .await
+  .expect("signed standalone run with explicit manifest must ignore corrupt adjacent sidecars");
+  assert_eq!(signed_ok.exit_code, 0);
+  assert!(String::from_utf8(signed_ok.stdout).unwrap().starts_with("stdin=signed\n"));
+}

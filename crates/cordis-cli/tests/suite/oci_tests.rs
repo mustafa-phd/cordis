@@ -2006,3 +2006,185 @@ esac
 
   srv_handle.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_login_rejects_anonymous_fallback_scrubs_plaintext_and_preserves_keys() {
+  use std::os::unix::fs::PermissionsExt as _;
+  use std::process::Stdio;
+  use tokio::io::AsyncWriteExt as _;
+
+  // Mock registry that returns 200 OK for anonymous GET /v2/ (no Authorization header),
+  // validates Basic auth when Authorization IS provided (401 on wrong creds, 200 on right creds).
+  let expected_basic = "Basic YWxpY2U6Z29vZC1wYXNz"; // alice:good-pass
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let reg_host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+  let srv_handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut stream, _)) = listener.accept().await else { break };
+      tokio::spawn(async move {
+        let Some((_method, _target, headers, _body)) = read_http_request(&mut stream).await else { return };
+        match headers.get("authorization").map(String::as_str) {
+          None => write_http_response(&mut stream, "200 OK", &[], b"{}").await,
+          Some(auth) if auth == expected_basic => write_http_response(&mut stream, "200 OK", &[], b"{}").await,
+          Some(_) => write_http_response(&mut stream, "401 Unauthorized", &[("WWW-Authenticate", "Basic realm=\"test\"".into())], b"invalid").await,
+        }
+      });
+    }
+  });
+
+  let dir = TestProject::new("oci-login-hardening");
+  let docker_cfg_dir = dir.join("docker-config");
+  std::fs::create_dir_all(&docker_cfg_dir).unwrap();
+  let config_path = docker_cfg_dir.join("config.json");
+  let raw_key = format!("http://{reg_host}/");
+  std::fs::write(&config_path, serde_json::to_string_pretty(&serde_json::json!({ "auths": { &raw_key: { "auth": "b2xkOnB3" } } })).unwrap()).unwrap();
+
+  let bin = env!("CARGO_BIN_EXE_cordis");
+  let run_cli = |args: &[&str], stdin_data: Option<&str>, path_override: Option<&str>| {
+    let docker_cfg = docker_cfg_dir.clone();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let stdin_owned = stdin_data.map(str::to_owned);
+    let path_owned = path_override.map(str::to_owned);
+    async move {
+      let mut cmd = tokio::process::Command::new(bin);
+      cmd.args(&owned_args).env("DOCKER_CONFIG", &docker_cfg).stdout(Stdio::piped()).stderr(Stdio::piped());
+      if let Some(p) = path_owned {
+        cmd.env("PATH", p);
+      }
+      if stdin_owned.is_some() {
+        cmd.stdin(Stdio::piped());
+      } else {
+        cmd.stdin(Stdio::null());
+      }
+      let mut child = cmd.spawn().unwrap();
+      if let Some(input) = stdin_owned {
+        let mut s = child.stdin.take().unwrap();
+        s.write_all(input.as_bytes()).await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+      }
+      child.wait_with_output().await.unwrap()
+    }
+  };
+
+  // 1. Invalid credentials must be rejected even when the registry allows anonymous GET /v2/.
+  let bad = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http"], Some("wrong-pass\n"), None).await;
+  assert!(!bad.status.success(), "login with wrong password must NOT succeed via anonymous fallback");
+
+  // 2. Valid credentials preserve the existing configured key (`http://<reg_host>/`) in config.json.
+  let ok = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http"], Some("good-pass\n"), None).await;
+  assert!(ok.status.success(), "valid login failed: {}", String::from_utf8_lossy(&ok.stderr));
+  let cfg_after_auths: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+  assert!(cfg_after_auths["auths"][&raw_key]["auth"].is_string(), "existing configured registry key must be preserved: {cfg_after_auths}");
+  assert!(cfg_after_auths["auths"][&reg_host].is_null(), "must not duplicate normalized key alongside preserved key: {cfg_after_auths}");
+
+  // 3. Storing via credential helper preserves configured credHelpers key AND scrubs plaintext auths.
+  let helper_bin = dir.join("helper-bin");
+  std::fs::create_dir_all(&helper_bin).unwrap();
+  let helper_state = dir.join("helper-payload.json");
+  let helper_script = helper_bin.join("docker-credential-keycheck");
+  std::fs::write(&helper_script, format!("#!/bin/sh\nset -eu\nif [ \"$1\" = \"store\" ]; then cat > \"{}\"; fi\n", helper_state.display())).unwrap();
+  std::fs::set_permissions(&helper_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+  std::fs::write(
+    &config_path,
+    serde_json::to_string_pretty(&serde_json::json!({
+      "credHelpers": { &raw_key: "keycheck" },
+      "auths": { &raw_key: { "auth": "cGxhaW46c2VjcmV0" } }
+    }))
+    .unwrap(),
+  )
+  .unwrap();
+  let custom_path = format!("{}:{}", helper_bin.display(), std::env::var("PATH").unwrap_or_default());
+  let h_ok = run_cli(&["oci", "login", &reg_host, "-u", "alice", "--password-stdin", "--insecure-http"], Some("good-pass\n"), Some(&custom_path)).await;
+  assert!(h_ok.status.success(), "helper login failed: {}", String::from_utf8_lossy(&h_ok.stderr));
+  let stored_payload: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&helper_state).unwrap()).unwrap();
+  assert_eq!(stored_payload["ServerURL"], raw_key, "credential helper must receive preserved configured key");
+  let cfg_after_helper: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+  assert!(cfg_after_helper["auths"][&raw_key]["auth"].is_null(), "plaintext auth must be scrubbed when storing via helper: {cfg_after_helper}");
+  assert_eq!(cfg_after_helper["auths"][&raw_key], serde_json::json!({}), "empty object placeholder preserved for Docker CLI interop");
+
+  srv_handle.abort();
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declarative_oci_plugins_in_cordis_yml_check_doctor_and_boot() {
+  use cordis_cli::{CheckOptions, DoctorOptions, NativeRuntime, run_check, run_doctor};
+  use std::collections::BTreeMap;
+
+  let dir = TestProject::new("declarative-oci-plugin");
+  let kg = gen_key(&dir, "oci-decl", KeygenRole::WasmPlugin, None, true).unwrap();
+  let pk_path = kg.trust_store_path.clone().unwrap();
+
+  let wasm_bytes = build_static_plugin_wasm(b"ok", b"hello-from-oci-plugin");
+  let wasm_src = dir.write_file("src/plug.wasm", &wasm_bytes);
+  let manifest = WasmPluginManifest::new("plug");
+  let manifest_path = dir.write_file("src/plug.wasm.postcard", encode_postcard(&manifest).unwrap());
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_src),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    manifest_path: Some(ps(&manifest_path)),
+    ..Default::default()
+  })
+  .unwrap();
+
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let reference = format!("{reg_host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_src), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  let cfg_path = dir.write_file("cordis.yml", format!("- id: plug\n  name: oci://{reference}\n"));
+
+  // 1. `cordis check` accepts valid declarative `oci://` plugin reference and rejects malformed ones.
+  let check_ok = run_check(&CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: Default::default(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
+  assert!(check_ok.diagnostics.is_empty(), "expected clean check for valid oci:// plugin, got: {:?}", check_ok.diagnostics);
+
+  let bad_cfg = dir.write_file("bad.yml", "- id: bad\n  name: oci://ghcr.io/ORG/INVALID\n");
+  let check_bad = run_check(&CheckOptions { path: ps(&bad_cfg), extra_plugins: vec![], env: Default::default(), config_overrides: vec![], json: false, graph: None }, Some(&BTreeMap::new()));
+  assert!(check_bad.diagnostics.iter().any(|d| d.kind == "plugin_policy"), "expected plugin_policy error for invalid oci:// ref: {:?}", check_bad.diagnostics);
+
+  // 2. `cordis doctor` validates declarative `oci://` plugin without treating it as a missing local file.
+  let doc_rep = run_doctor(
+    &DoctorOptions {
+      path: ps(&cfg_path),
+      target: None,
+      extra_plugins: vec![],
+      trust_keys: vec![],
+      allow_unsigned_wasm: false,
+      env: Default::default(),
+      config_overrides: vec![],
+      json: false,
+      fix: false,
+      dry_run: false,
+    },
+    Some(&BTreeMap::new()),
+    Some(dir.path()),
+  );
+  assert!(doc_rep.checks.iter().any(|c| c.name.contains("oci://") && c.status == cordis_cli::CheckStatus::Pass), "expected doctor pass for oci:// plugin: {:?}", doc_rep.checks);
+
+  // 3. `NativeRuntime::boot` pulls, verifies ML-DSA-65 signature, caches, and activates the declarative OCI plugin.
+  let cache_dir = dir.join("oci-cache");
+  let mut wcfg =
+    WorkerConfig { path: ps(&cfg_path), base_url: Some(ps(dir.path())), trust_keys: vec![ps(&pk_path)], allow_loopback_http: true, oci_cache_dir: Some(ps(&cache_dir)), ..Default::default() };
+  let logger = cordis_cli::build_logger(&wcfg).unwrap().logger("test");
+  let rt = NativeRuntime::boot(&wcfg, &logger, cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("NativeRuntime::boot must materialize and activate signed declarative oci:// plugin");
+  assert_eq!(rt.include().children().len(), 1);
+  let gets_after_first = state.lock().unwrap().blob_gets;
+  assert!(gets_after_first >= 3, "first boot should fetch wasm + sig + manifest layers");
+  rt.shutdown().await;
+
+  // Second boot reuses the OCI blob cache with zero additional blob GETs.
+  wcfg.watch = false;
+  let rt2 = NativeRuntime::boot(&wcfg, &logger, cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+    .await
+    .expect("second boot with cached declarative oci:// plugin must succeed");
+  assert_eq!(state.lock().unwrap().blob_gets, gets_after_first, "second boot must hit OCI blob cache");
+  rt2.shutdown().await;
+
+  reg_handle.abort();
+}

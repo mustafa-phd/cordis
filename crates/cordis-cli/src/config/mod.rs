@@ -48,6 +48,12 @@ pub struct WorkerConfig {
   #[serde(default)]
   pub provenance_min_finished_on_unix_secs: Option<u64>,
   pub allow_loopback_http: bool,
+  #[serde(default)]
+  pub oci_cache_dir: Option<String>,
+  #[serde(default)]
+  pub oci_ca_cert: Option<String>,
+  #[serde(default)]
+  pub oci_insecure_http: bool,
   pub trust_keys: Vec<String>,
   pub log_format: Option<cordis_logger::OutputFormat>,
   pub log_file: Option<String>,
@@ -201,6 +207,9 @@ impl Default for WorkerConfig {
       provenance_max_age_secs: None,
       provenance_min_finished_on_unix_secs: None,
       allow_loopback_http: false,
+      oci_cache_dir: None,
+      oci_ca_cert: None,
+      oci_insecure_http: false,
       trust_keys: vec![],
       log_format: None,
       log_file: None,

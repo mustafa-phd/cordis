@@ -221,7 +221,7 @@ pub(super) fn parse_scalar_non_string(s: &str, yaml_extras: bool) -> Option<Conf
     }
   }
   let true = matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') else { return None };
-  if yaml_extras && first == b'0' && bytes.len() > 2 && matches!(bytes[1], b'x' | b'o') {
+  if yaml_extras && first == b'0' && bytes.len() > 2 && matches!(bytes[1], b'x' | b'o') && !matches!(bytes[2], b'+' | b'-') {
     return i64::from_str_radix(&s[2..], if bytes[1] == b'x' { 16 } else { 8 }).ok().map(ConfigValue::Int);
   }
   let (mut dots, mut has_exp, mut int_acc, fast_uint) = (0u8, false, 0i64, first.is_ascii_digit() && bytes.len() <= 18);

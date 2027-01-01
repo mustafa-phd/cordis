@@ -1555,3 +1555,19 @@ fn case_insensitive_env_mode_matches_windows_process_env_precedence() {
   assert_eq!(prefixed.env.get("app_item"), Some("from_proc_app"));
   assert!(prefixed.env.get("BAR").is_none());
 }
+
+#[test]
+fn env_loader_file_keys_excludes_process_overrides_in_both_case_modes() {
+  let reader = MemReader::from_files(&[(".env", "FILE_ONLY=1\nOVERRIDDEN=from_file\nMIXED_KEY=from_file\n")]);
+  let penv = bmap(&[("OVERRIDDEN", "from_proc"), ("mixed_key", "from_proc_lower")]);
+
+  // Case-sensitive mode: exact process_env match `OVERRIDDEN` is excluded from file_keys;
+  // differently-cased `MIXED_KEY` is NOT overridden in case-sensitive mode so it stays in file_keys.
+  let cs = cordis_cli::load_env_with_config_case_sensitivity(&reader, &penv, &EnvConfig::default(), false).unwrap();
+  assert_eq!(cs.file_keys, vec!["FILE_ONLY".to_owned(), "MIXED_KEY".to_owned()]);
+  assert!(!cs.file_keys.contains(&"OVERRIDDEN".to_owned()));
+
+  // Case-insensitive mode: both `OVERRIDDEN` and `MIXED_KEY` (matched by `mixed_key`) are excluded.
+  let ci = cordis_cli::load_env_with_config_case_sensitivity(&reader, &penv, &EnvConfig::default(), true).unwrap();
+  assert_eq!(ci.file_keys, vec!["FILE_ONLY".to_owned()]);
+}

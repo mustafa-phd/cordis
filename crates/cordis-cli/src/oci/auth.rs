@@ -287,17 +287,40 @@ pub(super) async fn store_credentials(server: &str, username: &str, secret: &str
     config_path.map(Path::to_path_buf).or_else(default_docker_config_path).ok_or_else(|| "cannot determine Docker config path (neither `DOCKER_CONFIG` nor `HOME` is set)".to_owned())?;
   let mut root = read_docker_config_object(&config_path)?;
   let cfg = parse_docker_config_map(&root);
-  if let HelperSelection::Helper(helper, _) = cfg.select_helper(server) {
-    helper_store(helper, server, username, secret).await?;
+  let existing_auth_key = root.get("auths").and_then(Value::as_object).and_then(|auths| auths.keys().find(|k| normalize_registry_key(k) == server).cloned());
+  let default_key = || if server == DEFAULT_OCI_REGISTRY { DOCKER_HUB_LEGACY_KEY.to_owned() } else { server.to_owned() };
+  if let HelperSelection::Helper(helper, raw_key) = cfg.select_helper(server) {
+    let store_key = raw_key.map(str::to_owned).or_else(|| existing_auth_key.clone()).unwrap_or_else(default_key);
+    helper_store(helper, &store_key, username, secret).await?;
+    // Scrub any stale plaintext credentials in `auths` for this registry while preserving an empty
+    // `{}` entry under the configured key for Docker CLI interoperability.
+    let mut config_dirty = false;
+    if let Some(auths) = root.get_mut("auths").and_then(Value::as_object_mut) {
+      let matching_keys: Vec<String> = auths.keys().filter(|k| normalize_registry_key(k) == server).cloned().collect();
+      if !matching_keys.is_empty() {
+        let had_plaintext_or_dups = matching_keys.len() > 1 || matching_keys.iter().any(|k| auths.get(k).and_then(Value::as_object).is_none_or(|obj| !obj.is_empty()));
+        if had_plaintext_or_dups {
+          let keep_key = existing_auth_key.unwrap_or(store_key);
+          auths.retain(|k, _| normalize_registry_key(k) != server);
+          auths.insert(keep_key, Value::Object(Map::new()));
+          config_dirty = true;
+        }
+      }
+    }
+    if config_dirty {
+      let path_for_write = config_path.clone();
+      crate::blocking(move || write_docker_config_atomic(&path_for_write, &root), |e| format!("Docker config write task failed: {e}")).await?;
+    }
     return Ok(StoredCredentialTarget::Helper(helper.to_owned()));
   }
+  let target_key = existing_auth_key.unwrap_or_else(default_key);
   let auths_val = root.entry("auths".to_owned()).or_insert_with(|| Value::Object(Map::new()));
   let auths = auths_val.as_object_mut().ok_or_else(|| format!("invalid Docker config `{}`: `auths` must be a JSON object", config_path.display()))?;
   auths.retain(|k, _| normalize_registry_key(k) != server);
   let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{secret}"));
   let mut entry = Map::new();
   entry.insert("auth".to_owned(), Value::String(encoded));
-  auths.insert(server.to_owned(), Value::Object(entry));
+  auths.insert(target_key, Value::Object(entry));
   let path_for_write = config_path.clone();
   crate::blocking(move || write_docker_config_atomic(&path_for_write, &root), |e| format!("Docker config write task failed: {e}")).await?;
   Ok(StoredCredentialTarget::ConfigFile(config_path))

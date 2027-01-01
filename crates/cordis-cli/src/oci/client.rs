@@ -385,6 +385,56 @@ impl OciClient {
     self.send_once(method, url, headers, body, max_bytes, Some(&retry_auth)).await
   }
 
+  async fn verify_login(&self, server: &str) -> Result<(), String> {
+    let url = self.endpoint("v2/")?;
+    // Proactively send explicit credentials on `/v2/` so registries that allow anonymous `/v2/`
+    // or require Basic auth still validate the supplied credentials instead of succeeding anonymously.
+    let initial_auth = if let Some(ref tok) = self.static_token { Some(format!("Bearer {tok}")) } else { self.basic_auth_header() };
+    let resp = self.send_once("GET", &url, &[], None, 64 * 1024, initial_auth.as_deref()).await?;
+    if resp.is_success() {
+      return Ok(());
+    }
+    if resp.status != 401 {
+      return Err(format!("OCI login to `{server}` failed with HTTP {}", resp.status));
+    }
+    let Some(www) = resp.headers.get("www-authenticate") else {
+      return Err(format!("OCI login to `{server}` failed with HTTP 401"));
+    };
+    let Some(AuthChallenge::Bearer { realm, service, scope }) = parse_www_authenticate(www) else {
+      return Err(format!("OCI login to `{server}` failed with HTTP 401"));
+    };
+    let mut token_url = Url::parse(&realm).map_err(|e| format!("invalid Bearer realm `{realm}`: {e}"))?;
+    self.validate_realm_url(&token_url)?;
+    {
+      let mut qp = token_url.query_pairs_mut();
+      if let Some(svc) = service.as_deref() {
+        qp.append_pair("service", svc);
+      }
+      if let Some(sc) = scope.as_deref() {
+        qp.append_pair("scope", sc);
+      }
+    }
+    // Never fall back to anonymous token exchange during login: credentials must be transmitted
+    // to a trusted auth realm and accepted.
+    if !self.is_trusted_auth_realm(&token_url) {
+      return Err(format!("OCI login to `{server}` refused untrusted Bearer auth realm `{realm}`"));
+    }
+    let token_auth = if let Some(basic) = self.basic_auth_header() { Some(basic) } else { self.static_token.as_ref().map(|tok| format!("Bearer {tok}")) };
+    let tok_resp = self.send_once("GET", token_url.as_str(), &[("accept", "application/json")], None, MAX_OCI_MANIFEST_BYTES, token_auth.as_deref()).await?;
+    if !tok_resp.is_success() {
+      return Err(format!("OCI login token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
+    }
+    let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
+    let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
+    let token = tok_json.token.or(tok_json.access_token).ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?;
+    let retry_auth = format!("Bearer {token}");
+    let retry_resp = self.send_once("GET", &url, &[], None, 64 * 1024, Some(&retry_auth)).await?;
+    if !retry_resp.is_success() {
+      return Err(format!("OCI login to `{server}` failed with HTTP {}", retry_resp.status));
+    }
+    Ok(())
+  }
+
   async fn send_upload(&self, method: &str, url: &Url, headers: &[(&str, &str)], body: Option<RequestBody>, max_bytes: usize) -> Result<HttpResponse, String> {
     if self.is_same_origin(url) { self.send_authed(method, url.as_str(), headers, body, max_bytes).await } else { self.send_once(method, url.as_str(), headers, body, max_bytes, None).await }
   }
@@ -717,12 +767,16 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
 }
 
 pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String> {
+  run_oci_pull_with_extra_keys(opts, &[]).await
+}
+
+pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey]) -> Result<OciPullOutput, String> {
   let reference = OciReference::parse(&opts.reference)?;
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let out_path = opts.out_path.as_deref().map(|p| resolve_relative_path(&base_dir, p)).unwrap_or_else(|| base_dir.join(reference.default_wasm_filename()));
   let cache_root = resolve_cache_dir(opts.cache_dir.as_deref(), &base_dir);
   let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref()).await?;
-  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
+  let trust_store = build_runtime_trust_store(&opts.trust_keys, extra_trust_keys, Some(&base_dir), None)?;
   let provenance_policy =
     build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
   if provenance_policy.is_some() && trust_store.is_none() {
@@ -891,15 +945,7 @@ pub async fn run_oci_login(opts: &OciLoginOptions) -> Result<OciLoginOutput, Str
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
   let client = OciClient::new(&server, opts.insecure_http, ca_path.as_deref(), creds.clone(), static_token.clone())?;
-  let verify_res = async {
-    let url = client.endpoint("v2/")?;
-    let resp = client.send_authed("GET", &url, &[], None, 64 * 1024).await?;
-    if !resp.is_success() {
-      return Err(format!("OCI login to `{server}` failed with HTTP {}", resp.status));
-    }
-    Ok(())
-  }
-  .await;
+  let verify_res = client.verify_login(&server).await;
   client.dispose().await;
   verify_res?;
 

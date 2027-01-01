@@ -719,9 +719,32 @@ impl std::fmt::Display for PluginToolchain {
     f.write_str(self.as_str())
   }
 }
+pub(crate) fn is_oci_plugin_ref(path: &str) -> bool {
+  path.trim().starts_with("oci://")
+}
+pub(crate) fn validate_oci_plugin_ref(path: &str) -> Result<(), String> {
+  let raw = path.trim().strip_prefix("oci://").ok_or_else(|| format!("expected `oci://` plugin reference, got `{path}`"))?.trim();
+  if raw.is_empty() {
+    return Err("empty OCI plugin reference after `oci://`".into());
+  }
+  #[cfg(all(feature = "http", feature = "json"))]
+  {
+    crate::oci::OciReference::parse(raw).map(|_| ())
+  }
+  #[cfg(not(all(feature = "http", feature = "json")))]
+  {
+    if raw.len() > 1024 || raw.bytes().any(|b| b <= b' ' || b == 0x7f) || raw.contains("..") {
+      return Err(format!("invalid OCI reference `{raw}`"));
+    }
+    Ok(())
+  }
+}
 pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   let (t, perr) = (path.trim(), |r: String| PluginPolicyError { path: path.into(), reason: r });
   ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
+  if is_oci_plugin_ref(t) {
+    return validate_oci_plugin_ref(t).map_err(perr);
+  }
   let clean = t.split(['?', '#']).next().unwrap_or(t);
   ensure(!cordis_fs::has_traversal_or_abs(Path::new(clean)), || perr("plugin path must be relative without `..` traversal or absolute prefix".into()))?;
   if let Some(ext) = find_forbidden_native_extension(t) {

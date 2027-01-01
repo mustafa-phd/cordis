@@ -506,6 +506,9 @@ pub(crate) fn build_cli_wasm_inserts(
       (!base.is_empty()).then(|| fields.push(("inject".into(), ConfigValue::Array(base.into_iter().map(ConfigValue::String).collect()))));
     };
     let probe_spec = |cc: Option<&Path>| -> Result<DiskSidecarAndSig, String> {
+      if crate::signing::is_oci_plugin_ref(&specifier) {
+        return Ok((None, None));
+      }
       let (_, rel) = validate_confined_wasm_specifier_with_canon(cfg_dir, cc, &specifier)?;
       probe_confined_sidecars(&rel, Some(cfg_dir), cc)
     };
