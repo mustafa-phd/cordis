@@ -10,7 +10,7 @@ use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_o
 use cordis_package_wasm::{
   BlobStore, CapabilitySource, CompileOptions, CompiledWasmPlugin, ComponentOptions, TrustStore, VerifiedWasmBundle, WasiCommandInput, WasiCommandOutput, WasmCapabilityCeilingPolicy,
   WasmCapabilitySet, WasmComponentWorld, WasmPluginConfig, WasmPluginHandle, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmSource,
-  WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source, manifest_canonical_digest, read_confined_wasm_bundle_if_signed,
+  WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source, manifest_canonical_digest, read_confined_wasm_bundle_if_signed, read_confined_wasm_sig_bundle_if_signed,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
@@ -75,7 +75,7 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
       let m = load_wasm_manifest_file(&manifest_path)?;
       let verified = if let Some(ref store) = trust_store {
         let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.or(m.profile).unwrap_or_default()).max_wasm_module_bytes;
-        match read_confined_wasm_bundle_if_signed(&wasm_path, None, pre_verify_max, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES, false) {
+        match read_confined_wasm_sig_bundle_if_signed(&wasm_path, None, pre_verify_max, crate::MAX_SIGNATURE_FILE_BYTES, m.signature.is_some()) {
           Ok(Some(bundle)) => verify_standalone_bundle_bytes(
             store,
             StandaloneVerifyInput {
@@ -89,23 +89,6 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
               allow_unsigned: opts.allow_unsigned_wasm,
             },
           )?,
-          Ok(None) if m.signature.is_some() => match cordis_fs::read_bounded_bytes(&wasm_path, pre_verify_max) {
-            Ok(wasm_bytes) => verify_standalone_bundle_bytes(
-              store,
-              StandaloneVerifyInput {
-                wasm_path: &wasm_path,
-                wasm_bytes,
-                sig_path: None,
-                sig_bytes: None,
-                manifest_path: Some(manifest_path),
-                manifest: Some(m.clone()),
-                mode: ManifestCheckMode::Explicit,
-                allow_unsigned: opts.allow_unsigned_wasm,
-              },
-            )?,
-            Err(e) if !opts.allow_unsigned_wasm => return Err(format!("failed to read `{}`: {e}", wasm_path.display())),
-            Err(_) => None,
-          },
           Ok(None) => None,
           Err(e) if !opts.allow_unsigned_wasm => return Err(e.to_string()),
           Err(_) => None,

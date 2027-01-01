@@ -1422,3 +1422,142 @@ async fn run_wasm_and_manifest_composed_dependencies_confinement_and_digest() {
   assert_eq!(res, 42u32.to_le_bytes().to_vec());
   inc.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn run_wasm_explicit_manifest_ignores_adjacent_corrupt_oversized_or_symlinked_sidecars() {
+  use cordis_cli::{SignWasmOptions, run_sign_wasm};
+  use cordis_package_wasm::{WasmPluginManifest, WasmResourceProfile};
+
+  let echo_wasm = build_wasi_cli_echo_wasm();
+  let dir = TempDir::new("run-wasm-explicit-ignore-sidecars");
+  let (sk, pk) = (dir.path().join("k.sk"), dir.path().join("k.pk"));
+  keygen(&sk, &pk, true).unwrap();
+
+  let wasm_path = dir.path().join("app.wasm");
+  wr(&wasm_path, &echo_wasm);
+
+  let explicit_dir = dir.path().join("manifests");
+  std::fs::create_dir_all(&explicit_dir).unwrap();
+  let explicit_manifest = explicit_dir.join("explicit.manifest.postcard");
+  let mut man = WasmPluginManifest::new("app");
+  man.profile = Some(WasmResourceProfile::Standard);
+  man.allowed_env = ["ALLOWED_KEY".to_owned()].into_iter().collect();
+  wr(&explicit_manifest, postcard::to_allocvec(&man).unwrap());
+
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&wasm_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&explicit_manifest)), ..Default::default() }).unwrap();
+
+  let adj_wasm_postcard = dir.path().join("app.wasm.postcard");
+  let adj_manifest_postcard = dir.path().join("app.manifest.postcard");
+  let clear_sidecars = || {
+    let _ = std::fs::remove_file(&adj_wasm_postcard);
+    let _ = std::fs::remove_file(&adj_manifest_postcard);
+  };
+
+  let outside = dir.path().join("outside.txt");
+  wr(&outside, b"not-a-manifest");
+
+  for case in ["corrupt", "oversized", "symlink"] {
+    clear_sidecars();
+    match case {
+      "corrupt" => wr(&adj_wasm_postcard, b"\xff\xfe\xfdcorrupt-postcard"),
+      "oversized" => wr(&adj_manifest_postcard, vec![0u8; cordis_cli::MAX_MANIFEST_FILE_BYTES + 1024]),
+      "symlink" => {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &adj_wasm_postcard).unwrap();
+        #[cfg(not(unix))]
+        continue;
+      }
+      _ => unreachable!(),
+    }
+
+    // 1. Strict mode with --wasm-manifest must succeed despite corrupt/oversized/symlinked adjacent sidecar.
+    let strict_out = run_wasm_command_with_io(
+      &RunWasmOptions {
+        wasm_path: ps(&wasm_path),
+        wasm_manifest: Some(ps(&explicit_manifest)),
+        trust_keys: vec![ps(&pk)],
+        env: vec![("ALLOWED_KEY".into(), format!("ok-{case}"))],
+        allow_unsigned_wasm: false,
+        ..Default::default()
+      },
+      None,
+      None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("strict mode must ignore {case} adjacent sidecar: {e}"));
+    assert_eq!(strict_out.exit_code, 0);
+
+    // 2. Permissive mode (--allow-unsigned-wasm) with --trust-key must still verify .wasm.sig and keep manifest_trusted_for_ceiling.
+    let perm_out = run_wasm_command_with_io(
+      &RunWasmOptions {
+        wasm_path: ps(&wasm_path),
+        wasm_manifest: Some(ps(&explicit_manifest)),
+        trust_keys: vec![ps(&pk)],
+        env: vec![("ALLOWED_KEY".into(), format!("perm-{case}"))],
+        allow_unsigned_wasm: true,
+        ..Default::default()
+      },
+      None,
+      None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("allow-unsigned mode must ignore {case} adjacent sidecar: {e}"));
+    assert_eq!(perm_out.exit_code, 0);
+  }
+
+  // 3. Verify profile ceiling trust is preserved under --allow-unsigned-wasm even with a corrupt adjacent sidecar:
+  // a signed Standard-profile manifest allows a 32 MiB memory allocation (> 16 MiB Minimal, <= 64 MiB Standard),
+  // while a tampered .wasm.sig does not promote the profile.
+  let big_wasm = wat::parse_str(format!(
+    r#"(component
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
+      (core module $mem_mod
+        (memory (export "memory") 512)
+        (data (i32.const 1024) "ok\n"))
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias export $stdout "get-stdout" (func $get_out))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
+      (core func $c_out (canon lower (func $get_out)))
+      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
+      (core module $m
+        (import "w" "get-stdout" (func $get_out (result i32)))
+        (import "w" "write" (func $write (param i32 i32 i32 i32)))
+        (func (export "run") (result i32)
+          (call $write (call $get_out) (i32.const 1024) (i32.const 3) (i32.const 2048))
+          (i32.const 0)))
+      (core instance $i (instantiate $m (with "w" (instance (export "get-stdout" (func $c_out)) (export "write" (func $c_write))))))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+  ))
+  .unwrap();
+  let big_path = dir.path().join("big.wasm");
+  wr(&big_path, &big_wasm);
+  let big_man_path = explicit_dir.join("big.manifest.postcard");
+  let mut big_man = WasmPluginManifest::new("big");
+  big_man.profile = Some(WasmResourceProfile::Standard);
+  wr(&big_man_path, postcard::to_allocvec(&big_man).unwrap());
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&big_path), secret_key_path: ps(&sk), manifest_path: Some(ps(&big_man_path)), ..Default::default() }).unwrap();
+  wr(dir.path().join("big.wasm.postcard"), b"\xff\xfe\xfdcorrupt");
+
+  let big_ok = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&big_path), wasm_manifest: Some(ps(&big_man_path)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect("signed explicit manifest with corrupt adjacent sidecar must retain Standard profile trust under --allow-unsigned-wasm");
+  assert_eq!(big_ok.stdout, b"ok\n");
+
+  // Tampering .wasm.sig must lose profile promotion trust under --allow-unsigned-wasm.
+  wr(dir.path().join("big.wasm.sig"), b"\x00corrupt-sig");
+  let big_untrusted = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&big_path), wasm_manifest: Some(ps(&big_man_path)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await;
+  assert!(big_untrusted.is_err(), "tampered .wasm.sig must not retain Standard profile trust");
+}

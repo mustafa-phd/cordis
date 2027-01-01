@@ -9,6 +9,7 @@ impl WasmHmr {
         loader,
         config,
         plugins: Mutex::new(HashMap::new()),
+        dep_to_roots: Mutex::new(HashMap::new()),
         reload_lock: AsyncMutex::new(()),
         events_tx,
         next_seq: AtomicU64::new(0),
@@ -55,12 +56,15 @@ impl WasmHmr {
     let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
     let key = existing_key.unwrap_or_else(|| crate::canonical_key_path(p));
     let (digest, sig_digest, manifest_digest, prov_digest) = (
-      Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO),
+      if manifest.dependencies.is_empty() { Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO) } else { Blake3Hash::ZERO },
       Self::hash_bounded_file(&wasm_signature_sidecar_path(&key), MAX_SIGNATURE_FILE_BYTES),
       cordis_package_wasm::find_wasm_sidecar_manifest(&key).and_then(|p| Self::hash_bounded_file(&p, MAX_MANIFEST_FILE_BYTES)),
       l.provenance_policy().and_then(|_| Self::hash_bounded_file(&wasm_provenance_sidecar_path(&key), MAX_DSSE_ENVELOPE_BYTES)),
     );
     let canon_sidecar_base = reload_context.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&key)).and_then(|b| std::fs::canonicalize(b).ok()).map(Arc::<Path>::from);
+    let manifest_dir =
+      reload_context.as_ref().and_then(|rc| rc.manifest_dir.clone()).or_else(|| non_empty_parent(&key).map(Path::to_path_buf)).or_else(|| reload_context.as_ref().and_then(|rc| rc.base_dir.clone()));
+    let dep_paths = Self::resolve_dep_paths(&manifest.dependencies, manifest_dir.as_deref());
     let entry = Entry {
       #[cfg(feature = "builder")]
       source_component_id: component.id(),
@@ -73,16 +77,68 @@ impl WasmHmr {
       manifest_digest,
       prov_digest,
       canon_sidecar_base,
+      manifest_dir,
+      dep_paths: dep_paths.clone(),
       reload_context,
     };
-    lock(&self.inner.plugins).insert(key.clone(), entry);
+    {
+      let mut plugins = lock(&self.inner.plugins);
+      let prev = plugins.insert(key.clone(), entry);
+      let mut dep_idx = lock(&self.inner.dep_to_roots);
+      Self::sync_dep_index(&mut dep_idx, &key, prev.as_ref().map_or(&[], |e| &e.dep_paths), &dep_paths);
+    }
     Ok(key)
   }
   pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
     let p = path.as_ref();
-    lock(&self.inner.plugins).remove(p).is_some() || {
+    let mut plugins = lock(&self.inner.plugins);
+    let removed = plugins.remove_entry(p).or_else(|| {
       let c = crate::canonical_key_path(p);
-      c != p && lock(&self.inner.plugins).remove(&c).is_some()
+      (c != p).then(|| plugins.remove_entry(&c)).flatten()
+    });
+    if let Some((rk, entry)) = removed {
+      let mut dep_idx = lock(&self.inner.dep_to_roots);
+      Self::sync_dep_index(&mut dep_idx, &rk, &entry.dep_paths, &[]);
+      true
+    } else {
+      false
+    }
+  }
+  fn resolve_dep_paths(deps: &[cordis_package_wasm::WasmManifestDependency], manifest_dir: Option<&Path>) -> Vec<PathBuf> {
+    let Some(mdir) = manifest_dir else { return Vec::new() };
+    if deps.is_empty() {
+      return Vec::new();
+    }
+    let base = crate::canonical_key_path(mdir);
+    let mut out = Vec::with_capacity(deps.len());
+    for d in deps {
+      let clean = cordis_package_wasm::manifest::sidecar_io::normalize_wasm_specifier(&d.path);
+      let rel = Path::new(clean);
+      if clean.is_empty() || clean.contains('\0') || cordis_fs::has_traversal_or_abs(rel) || !is_wasm_path(clean) {
+        continue;
+      }
+      let p = crate::canonical_key_path(&base.join(rel));
+      if !out.contains(&p) {
+        out.push(p);
+      }
+    }
+    out
+  }
+  fn sync_dep_index(index: &mut HashMap<PathBuf, HashSet<PathBuf>>, root: &Path, old_deps: &[PathBuf], new_deps: &[PathBuf]) {
+    for old in old_deps {
+      if !new_deps.contains(old)
+        && let Some(roots) = index.get_mut(old)
+      {
+        roots.remove(root);
+        if roots.is_empty() {
+          index.remove(old);
+        }
+      }
+    }
+    for dep in new_deps {
+      if !old_deps.contains(dep) {
+        index.entry(dep.clone()).or_default().insert(root.to_path_buf());
+      }
     }
   }
   pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
@@ -291,7 +347,8 @@ impl WasmHmr {
     let fallback_name = Some(e.manifest.name.trim()).filter(|n| !n.is_empty()).unwrap_or("wasm-plugin").to_owned();
     let mk_err = |name: &str, phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.to_owned(), path: pstr.clone(), message, fiber_ids } };
     let compile_err = |name: &str, msg| mk_err(name, ReloadErrorPhase::Compile, msg, vec![]);
-    let (prep_key, prep_loader, prep_fallback, prep_rc, prep_manifest) = (key.clone(), loader.clone(), fallback_name.clone(), e.reload_context.clone(), Arc::clone(&e.manifest));
+    let (prep_key, prep_loader, prep_fallback, prep_rc, prep_manifest, prep_manifest_dir) =
+      (key.clone(), loader.clone(), fallback_name.clone(), e.reload_context.clone(), Arc::clone(&e.manifest), e.manifest_dir.clone());
     let (prev_generation, prev_sig_digest, prev_manifest_digest, prev_canon_base) = (e.generation, e.sig_digest, e.manifest_digest, e.canon_sidecar_base.clone());
     let prep_res = tokio::task::spawn_blocking(move || {
       let sidecar_base = prep_rc.as_ref().and_then(|rc| rc.base_dir.as_deref()).or_else(|| non_empty_parent(&prep_key));
@@ -307,11 +364,17 @@ impl WasmHmr {
       let resolve_effective = |sig_path: Option<&Path>, sig_bytes: Option<&[u8]>, manifest_path: Option<&Path>, manifest_bytes: Option<&[u8]>| -> Result<_, String> {
         let (cur_sig, cur_man) = (sig_bytes.map(blake3_hash), manifest_bytes.map(blake3_hash));
         let (sig_same, man_same) = (cur_sig == prev_sig_digest, cur_man == prev_manifest_digest);
-        let effective = if prev_generation > 1 && sig_same && man_same {
-          Arc::clone(&prep_manifest)
+        let (effective, dep_dir) = if prev_generation > 1 && sig_same && man_same {
+          (Arc::clone(&prep_manifest), prep_manifest_dir.clone())
         } else {
           let decoded = cordis_package_wasm::manifest::sidecar_io::decode_optional_sidecar(manifest_path, manifest_bytes)?;
-          match (&prep_rc, decoded) {
+          let disk_won = decoded.as_ref().is_some_and(|(_, sc)| prep_rc.as_ref().is_none_or(|rc| rc.preloaded_manifest.is_none() || sc.signature.is_some() || sig_path.is_some()));
+          let sidecar_dir = disk_won.then(|| manifest_path.and_then(non_empty_parent).map(Path::to_path_buf)).flatten();
+          let dep_dir = sidecar_dir
+            .or_else(|| prep_rc.as_ref().and_then(|rc| rc.manifest_dir.clone()))
+            .or_else(|| non_empty_parent(&prep_key).map(Path::to_path_buf))
+            .or_else(|| prep_rc.as_ref().and_then(|rc| rc.base_dir.clone()));
+          let eff = match (&prep_rc, decoded) {
             (Some(rc), dec) => resolve_wasm_manifest_from_preread((&prep_fallback, &rc.decl), &prep_loader, rc.preloaded_manifest.as_ref(), dec, sig_path, &rc.cli_inject, rc.ignore_decl_id)
               .map(Arc::new)
               .map_err(|er| format!("{}: {}", er.0, er.1))?,
@@ -320,16 +383,17 @@ impl WasmHmr {
               Arc::new(loaded)
             }
             (None, None) => Arc::clone(&prep_manifest),
-          }
+          };
+          (eff, dep_dir)
         };
         let detached_env = (prep_loader.trust_policy() == cordis_package_wasm::WasmTrustPolicy::Strict && effective.signature.is_none())
           .then(|| sig_bytes.map(|b| cordis_package_wasm::decode_wasm_envelope(b).map_err(|e| e.to_string())))
           .flatten()
           .transpose()?;
         let max_bytes = prep_loader.resolve_manifest_limits(&effective).map_or(crate::MAX_WASM_FILE_BYTES, |l| l.max_wasm_module_bytes);
-        Ok((cur_sig, cur_man, effective, detached_env, max_bytes))
+        Ok((cur_sig, cur_man, effective, detached_env, max_bytes, dep_dir))
       };
-      let (cur_sig, cur_man, effective, detached_env, max_bytes) =
+      let (cur_sig, cur_man, effective, detached_env, max_bytes, dep_dir) =
         match resolve_effective(sidecars.sig_path.as_deref(), sidecars.sig_bytes.as_deref(), sidecars.manifest_path.as_deref(), sidecars.manifest_bytes.as_deref()) {
           Ok(v) => v,
           Err(err) => return (sidecars.sig_bytes.as_deref().map(blake3_hash), sidecars.manifest_bytes.as_deref().map(blake3_hash), None, Err(err)),
@@ -358,12 +422,14 @@ impl WasmHmr {
         (None, None)
       };
       if bundle.sig_bytes == sidecars.sig_bytes && bundle.manifest_bytes == sidecars.manifest_bytes {
-        (cur_sig, cur_man, cur_prov, Ok((effective, bundle.wasm_bytes, detached_env, prov_env)))
+        let new_dep_paths = Self::resolve_dep_paths(&effective.dependencies, dep_dir.as_deref());
+        (cur_sig, cur_man, cur_prov, Ok((effective, bundle.wasm_bytes, detached_env, prov_env, max_bytes, dep_dir, new_dep_paths)))
       } else {
         match resolve_effective(bundle.sig_path.as_deref(), bundle.sig_bytes.as_deref(), bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref()) {
-          Ok((cur_sig, cur_man, effective, detached_env, max_bytes)) => {
+          Ok((cur_sig, cur_man, effective, detached_env, max_bytes, dep_dir)) => {
+            let new_dep_paths = Self::resolve_dep_paths(&effective.dependencies, dep_dir.as_deref());
             let res = ensure(bundle.wasm_bytes.len() <= max_bytes, || WasmHostError::FileTooLarge { path: prep_key.clone(), actual_bytes: bundle.wasm_bytes.len() as u64, max_bytes }.to_string())
-              .map(|()| (effective, bundle.wasm_bytes, detached_env, prov_env));
+              .map(|()| (effective, bundle.wasm_bytes, detached_env, prov_env, max_bytes, dep_dir, new_dep_paths));
             (cur_sig, cur_man, cur_prov, res)
           }
           Err(err) => (bundle.sig_bytes.as_deref().map(blake3_hash), bundle.manifest_bytes.as_deref().map(blake3_hash), cur_prov, Err(err)),
@@ -385,7 +451,7 @@ impl WasmHmr {
         (!prov_unchanged).then(|| slot.prov_digest = Some(Blake3Hash::ZERO));
       }
     };
-    let (effective_manifest, preread_wasm, detached_envelope, provenance) = match prep_inner {
+    let (effective_manifest, preread_wasm, detached_envelope, provenance, max_dep_bytes, dep_dir, new_dep_paths) = match prep_inner {
       Ok(v) => v,
       Err(msg) => return (invalidate_digests(), compile_err(&fallback_name, msg)).1,
     };
@@ -395,12 +461,10 @@ impl WasmHmr {
       loader.clone()
     } else {
       let deps_spec = effective_manifest.dependencies.clone();
-      let mdir = non_empty_parent(&key).map(Path::to_path_buf).or_else(|| e.reload_context.as_ref().and_then(|rc| rc.base_dir.clone())).unwrap_or_else(|| PathBuf::from("."));
+      let mdir = dep_dir.clone().unwrap_or_else(|| PathBuf::from("."));
       let load_prov = loader.provenance_policy().is_some();
       let loaded_deps =
-        match crate::blocking(move || crate::wasm_host::load_manifest_wasm_dependencies(&deps_spec, &mdir, crate::MAX_WASM_FILE_BYTES, load_prov), |err| format!("dependency load task failed: {err}"))
-          .await
-        {
+        match crate::blocking(move || crate::wasm_host::load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov), |err| format!("dependency load task failed: {err}")).await {
           Ok(deps) => deps,
           Err(msg) => return (invalidate_digests(), compile_err(&name, msg)).1,
         };
@@ -441,10 +505,16 @@ impl WasmHmr {
       let _ = join_all(rest.iter().map(cordis_core::Fiber::settle)).await;
       return mk_err(&name, ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
     }
-    _ = lock(&self.inner.plugins).get_mut(&key).map(|slot| {
-      (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest, slot.prov_digest) =
-        (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest, cur_prov_digest);
-    });
+    {
+      let mut plugins = lock(&self.inner.plugins);
+      if let Some(slot) = plugins.get_mut(&key) {
+        let old_deps = std::mem::replace(&mut slot.dep_paths, new_dep_paths);
+        (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest, slot.prov_digest, slot.manifest_dir) =
+          (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest, cur_prov_digest, dep_dir);
+        let mut dep_idx = lock(&self.inner.dep_to_roots);
+        Self::sync_dep_index(&mut dep_idx, &key, &old_deps, &slot.dep_paths);
+      }
+    }
     ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
   }
   async fn debounce_loop(hmr: Weak<Inner>, rx: mpsc::Receiver<Change>, overflow: Arc<AtomicBool>, cfg: HmrConfig) {
@@ -465,15 +535,46 @@ impl WasmHmr {
           let _ = h.rescan_all_template_caches().await;
           h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
         } else {
+          let mut wasm_events: Vec<PathBuf> = Vec::new();
           let mut css_events: Vec<(PathBuf, Option<Arc<Path>>)> = Vec::new();
           #[cfg(feature = "template")]
           let mut template_events: Vec<(PathBuf, cordis_fs::WatchEventKind)> = Vec::new();
           for ch in batch.items {
             match ch {
-              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) | Change::WasmProvenance(p) => _ = h.publish_event(h.reload_one(&p, true).await),
+              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) | Change::WasmProvenance(p) => wasm_events.push(p),
               Change::Css(p, root) => css_events.push((p, root)),
               #[cfg(feature = "template")]
               Change::Template(p, kind) => template_events.push((p, kind)),
+            }
+          }
+          if !wasm_events.is_empty() {
+            let resolved = tokio::task::spawn_blocking(move || wasm_events.into_iter().map(|p| (crate::canonical_key_path(&p), p)).collect::<Vec<_>>()).await.unwrap_or_default();
+            let targets = {
+              let plugins = lock(&h.inner.plugins);
+              let deps = lock(&h.inner.dep_to_roots);
+              let (mut seen, mut out) = (HashSet::with_capacity(resolved.len()), Vec::with_capacity(resolved.len()));
+              for (canon, raw) in resolved {
+                if let Some(roots) = deps.get(&canon).or_else(|| deps.get(&raw)) {
+                  if let Some((root_key, _)) = plugins.get_key_value(&raw).or_else(|| plugins.get_key_value(&canon))
+                    && seen.insert(root_key.clone())
+                  {
+                    out.push(root_key.clone());
+                  }
+                  let mut dep_roots: Vec<PathBuf> = roots.iter().cloned().collect();
+                  dep_roots.sort();
+                  for rk in dep_roots {
+                    if seen.insert(rk.clone()) {
+                      out.push(rk);
+                    }
+                  }
+                } else if seen.insert(canon) {
+                  out.push(raw);
+                }
+              }
+              out
+            };
+            for target in targets {
+              _ = h.publish_event(h.reload_one(&target, true).await);
             }
           }
           if !css_events.is_empty() {

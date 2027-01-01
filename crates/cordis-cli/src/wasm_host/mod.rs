@@ -40,6 +40,7 @@ pub struct WasmDeclReloadContext {
   pub preloaded_manifest: Option<WasmPluginManifest>,
   pub decl_inject: Inject,
   pub base_dir: Option<PathBuf>,
+  pub manifest_dir: Option<PathBuf>,
   pub http_routes: Vec<DeclarativeWasiHttpRoute>,
   pub messaging_topics: Vec<DeclarativeWasiMessagingTopic>,
   pub cli_inject: Arc<[String]>,
@@ -368,8 +369,9 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         let deps_spec = manifest.dependencies.clone();
         let mdir = manifest_dir.clone().unwrap_or_else(|| PathBuf::from("."));
         let load_prov = loader.provenance_policy().is_some();
+        let max_dep_bytes = loader.resolve_manifest_limits(manifest).map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?.max_wasm_module_bytes;
         let loaded_deps = crate::blocking(
-          move || load_manifest_wasm_dependencies(&deps_spec, &mdir, crate::MAX_WASM_FILE_BYTES, load_prov).map_err(|e| cerr(format!("WASM_DEPENDENCY_LOAD_FAILED: {e}"))),
+          move || load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov).map_err(|e| cerr(format!("WASM_DEPENDENCY_LOAD_FAILED: {e}"))),
           |e| cerr(format!("WASM_DEPENDENCY_JOIN_ERROR: {e}")),
         )
         .await?;
@@ -429,6 +431,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         preloaded_manifest: preloaded_manifest.clone(),
         decl_inject: decl_inject.clone(),
         base_dir: base_dir.clone(),
+        manifest_dir: manifest_dir.clone(),
         http_routes: cur_routes,
         messaging_topics: cur_messaging_topics,
         cli_inject: Arc::clone(cli_inject),

@@ -3897,3 +3897,186 @@ crate::common::mt_test!(hmr_loads_verifies_and_watches_slsa_provenance_sidecars,
 
   hmr.dispose();
 });
+
+#[cfg(feature = "hmr")]
+crate::common::mt_test!(hmr_composed_wasm_external_manifest_dir_dep_routing_skip_cleanup_and_limits, async {
+  use cordis_cli::WasmDeclReloadContext;
+  use cordis_package_wasm::{WasmManifestDependency, WasmTrustPolicy};
+
+  let leaf_bytes = |val: u32| -> Vec<u8> {
+    wat::parse_str(format!(
+      r#"(component
+        (core module $m (func (export "base-val") (result i32) (i32.const {val})))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "base-val")))
+        (instance $e (export "base-val" (func $f)))
+        (export "acme:test/base@0.1.0" (instance $e))
+      )"#
+    ))
+    .unwrap()
+  };
+  let root_composed_wasm = wat::parse_str(
+    r#"(component
+      (import "acme:test/base@0.1.0" (instance $base (export "base-val" (func (result u32)))))
+      (alias export $base "base-val" (func $base_val_f))
+      (core func $c_base_val (canon lower (func $base_val_f)))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          (local.set $p (global.get $bump))
+          (global.set $bump (i32.add (local.get $p) (local.get 3)))
+          (local.get $p)))
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "realloc" (core func $realloc))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "b" "base-val" (func $base_val (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.const 512))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.const 512))
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (i32.store (i32.const 2048) (call $base_val))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)))
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance (export "memory" (memory $mem)) (export "realloc" (func $realloc))))
+        (with "b" (instance (export "base-val" (func $c_base_val))))))
+      (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+      (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+      (func $dispose (canon lift (core func $impl_inst "dispose")))
+      (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+      (instance $lifecycle (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "dispose" (func $dispose)) (export "on-call" (func $on_call)))
+      (export "cordis:plugin/guest@1.0.0" (instance $lifecycle))
+    )"#,
+  )
+  .unwrap();
+
+  let dir = TestProject::new("hmr-composed-deps");
+  let bin_dir = dir.path().join("bin");
+  let manifests_dir = dir.path().join("manifests");
+  let deps_dir = manifests_dir.join("deps");
+  mkd(&bin_dir);
+  mkd(&deps_dir);
+
+  let root_path = bin_dir.join("root.wasm");
+  let leaf_path = deps_dir.join("leaf.wasm");
+  let leaf_v1 = leaf_bytes(10);
+  wr(&root_path, &root_composed_wasm);
+  wr(&leaf_path, &leaf_v1);
+
+  let loader = test_loader().with_module_root(dir.path().to_path_buf());
+  let ctx = Context::new();
+  let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
+
+  let man = WasmPluginManifest::new("composed-hmr").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm"));
+  let init_dep = cordis_package_wasm::WasmComponentDependency::new("leaf", leaf_v1.clone());
+  let init_loader = loader.clone().with_dependencies(vec![init_dep]);
+  let obs = WasmPluginObserver::new();
+  let comp = load_comp(&init_loader, &root_path, &man, Some(obs.clone())).await;
+  let rc = WasmDeclReloadContext {
+    decl: ConfigValue::object(vec![("id".into(), ConfigValue::String("composed-hmr".into())), ("name".into(), ConfigValue::String("./bin/root.wasm".into()))]),
+    preloaded_manifest: Some(man.clone()),
+    decl_inject: Default::default(),
+    base_dir: Some(dir.path().to_path_buf()),
+    manifest_dir: Some(manifests_dir.clone()),
+    http_routes: Vec::new(),
+    messaging_topics: Vec::new(),
+    cli_inject: Arc::from([]),
+    ignore_decl_id: false,
+  };
+  hmr.register_with_reload_context(&root_path, comp.clone(), man.clone(), Some(obs), Some(rc.clone())).unwrap();
+  mount_comp(&ctx, comp).await;
+
+  // 1. Reload with external manifest_dir resolves relative deps from manifests_dir, not bin_dir.
+  let ev1 = hmr.reload_path(&root_path).await;
+  assert!(matches!(ev1, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "composed-hmr"), "expected Reloaded, got {ev1:?}");
+  assert_eq!(hmr.latest_observer(&root_path).unwrap().latest_handle().unwrap().call_service("test", "val", Vec::new()).await.unwrap(), 10u32.to_le_bytes().to_vec());
+
+  // 2. Watch dir: editing leaf.wasm with identical bytes skips in O(1) via composed digest.
+  let mut rx = hmr.subscribe();
+  let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
+  write_wasm_atomic(&leaf_path, &leaf_v1);
+  let ev_skip = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
+  assert!(matches!(ev_skip, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "expected Skipped on unchanged dep, got {ev_skip:?}");
+  assert_eq!(hmr.component_generation(&root_path), Some(2));
+
+  // 3. Editing only leaf.wasm (without touching root.wasm) automatically reloads root.wasm.
+  write_wasm_atomic(&leaf_path, &leaf_bytes(99));
+  let ev_auto = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
+  assert!(matches!(ev_auto, ReloadEvent::Reloaded { ref plugin_name, replaced_fibers: 1, .. } if plugin_name == "composed-hmr"), "expected auto Reloaded on dep edit, got {ev_auto:?}");
+  assert_eq!(hmr.component_generation(&root_path), Some(3));
+  assert_eq!(hmr.latest_observer(&root_path).unwrap().latest_handle().unwrap().call_service("test", "val", Vec::new()).await.unwrap(), 99u32.to_le_bytes().to_vec());
+
+  // 4. Reverse-index cleanup on dependency removal: switch root to standalone component with no deps.
+  let standalone_wasm = v_bytes("standalone", 1, b"ok");
+  let standalone_man = WasmPluginManifest::new("composed-hmr");
+  let no_dep_rc = WasmDeclReloadContext { preloaded_manifest: Some(standalone_man.clone()), ..rc.clone() };
+  let cur_comp = hmr.get_component(&root_path).unwrap();
+  hmr.register_with_reload_context(&root_path, cur_comp, man.clone(), hmr.latest_observer(&root_path), Some(no_dep_rc)).unwrap();
+  write_wasm_atomic(&root_path, &standalone_wasm);
+  let ev_rm = hmr.reload_path(&root_path).await;
+  assert!(matches!(ev_rm, ReloadEvent::Reloaded { .. }), "expected Reloaded after removing dep, got {ev_rm:?}");
+  let gen_after_rm = hmr.component_generation(&root_path).unwrap();
+  // Re-subscribe after manual reload_path so we only observe events triggered by the upcoming leaf edit.
+  let mut rx = hmr.subscribe();
+  write_wasm_atomic(&leaf_path, &leaf_bytes(77));
+  let ev_stale = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { path, .. } if path.ends_with("leaf.wasm")) || matches!(e, ReloadEvent::Reloaded { .. })).await;
+  assert!(matches!(ev_stale, ReloadEvent::Skipped { ref reason, .. } if reason == "not registered"), "removed dep must not route to root, got {ev_stale:?}");
+  assert_eq!(hmr.component_generation(&root_path), Some(gen_after_rm));
+
+  // 5. Reverse-index cleanup on unregister.
+  let root2_path = bin_dir.join("root2.wasm");
+  wr(&root2_path, &root_composed_wasm);
+  let comp2 = load_comp(&init_loader, &root2_path, &man, None).await;
+  hmr.register_with_reload_context(&root2_path, comp2, man.clone(), None, Some(rc)).unwrap();
+  assert!(hmr.unregister(&root2_path));
+  let mut rx = hmr.subscribe();
+  write_wasm_atomic(&leaf_path, &leaf_bytes(88));
+  let ev_unreg = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { path, .. } if path.ends_with("leaf.wasm")) || matches!(e, ReloadEvent::Reloaded { .. })).await;
+  assert!(matches!(ev_unreg, ReloadEvent::Skipped { ref reason, .. } if reason == "not registered"), "unregistered root must clean reverse index, got {ev_unreg:?}");
+  hmr.dispose();
+
+  // 6. max_wasm_module_bytes enforcement in both worker startup (Include) and HMR reload.
+  let lim_dir = TestProject::new("composed-dep-max-bytes");
+  mkd(lim_dir.path().join("deps"));
+  let lim_root = lim_dir.path().join("root.wasm");
+  let lim_leaf = lim_dir.path().join("deps/leaf.wasm");
+  wr(&lim_root, &root_composed_wasm);
+  // Pad leaf.wasm with a trailing custom section so it exceeds a tight 2 KiB cap.
+  let mut big_leaf = leaf_bytes(5);
+  big_leaf.push(0x00);
+  big_leaf.extend_from_slice(&[0x80, 0x20]); // LEB128 4096 bytes
+  big_leaf.push(0x01);
+  big_leaf.push(b'x');
+  big_leaf.resize(big_leaf.len() + 4094, 0);
+  wr(&lim_leaf, &big_leaf);
+  let lim_man = WasmPluginManifest::new("lim-root").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm"));
+  wr(lim_dir.path().join("root.wasm.postcard"), encode_postcard(&lim_man).unwrap());
+  wr(lim_dir.path().join("cordis.yml"), "- id: lim-root\n  name: ./root.wasm\n");
+
+  let tight_limits = WasmResourceLimits { max_wasm_module_bytes: 2048, ..Default::default() };
+  let tight_loader = WasmPluginLoader::new(tight_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(lim_dir.path().to_path_buf());
+
+  let fs = Fs::with_base_url(Url::from_directory_path(lim_dir.path()).unwrap()).unwrap();
+  let _g = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), tight_loader.clone()).await.unwrap();
+  let boot_err = inc.settle().await.expect_err("oversized dependency must fail worker startup");
+  assert!(boot_err.to_string().contains("WASM_DEPENDENCY_LOAD_FAILED") || boot_err.to_string().to_ascii_lowercase().contains("exceeds"), "unexpected boot error: {boot_err}");
+  let _ = inc.dispose().await;
+
+  let hmr_lim = WasmHmr::with_defaults(Context::new(), tight_loader.clone());
+  let stub_comp = load_comp(&test_loader(), &root_path, &standalone_man, None).await;
+  hmr_lim.register(&lim_root, stub_comp, lim_man, None).unwrap();
+  let reload_err = hmr_lim.reload_path(&lim_root).await;
+  assert!(
+    matches!(reload_err, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, ref message, .. }, .. } if message.to_ascii_lowercase().contains("exceeds") || message.to_ascii_lowercase().contains("too large")),
+    "oversized dependency must fail HMR reload at read limit, got {reload_err:?}"
+  );
+  hmr_lim.dispose();
+});
