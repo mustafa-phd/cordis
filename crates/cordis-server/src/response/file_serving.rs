@@ -960,6 +960,7 @@ pub(crate) struct StaticFileService {
   index_segs: Vec<Box<[Box<str>]>>,
   extensions: Vec<Box<str>>,
   spa_fallback: Option<(Box<[Box<str>]>, bool)>,
+  error_pages: cordis_core::FastMap<u16, Box<[Box<str>]>>,
   cache_control_hv: Option<HeaderValue>,
   custom_headers: Vec<(HeaderName, HeaderValue)>,
   excludes: GlobMatcher,
@@ -976,13 +977,78 @@ impl StaticFileService {
     let index_segs = cfg.index.iter().map(|i| i.split('/').filter(|s| !s.is_empty()).map(Box::from).collect()).collect();
     let extensions = cfg.extensions.iter().map(|x| Box::from(x.trim_start_matches('.'))).collect();
     let spa_fallback = cfg.spa_fallback.as_deref().map(|fb| (fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").map(Box::from).collect(), fb.ends_with('/')));
-    Ok(Self { root_cache, prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, index_segs, extensions, spa_fallback, cache_control_hv, custom_headers, cfg })
+    let mut error_pages = cordis_core::FastMap::default();
+    for (&status, path) in &cfg.error_pages {
+      if let Ok(dec) = validate_rel_path(path) {
+        let seg_buf = SegBuf::from_rel_path(&dec);
+        if !seg_buf.as_slice().is_empty() {
+          error_pages.insert(status, seg_buf.as_slice().iter().map(|&s| Box::from(s)).collect());
+        }
+      }
+    }
+    Ok(Self { root_cache, prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, index_segs, extensions, spa_fallback, error_pages, cache_control_hv, custom_headers, cfg })
+  }
+
+  fn disposition_header(&self, logical: &Url) -> Option<HeaderValue> {
+    match self.cfg.disposition? {
+      crate::DispositionType::Inline => Some(HeaderValue::from_static("inline")),
+      crate::DispositionType::Attachment => {
+        let name = logical.path_segments().and_then(|mut s| s.rfind(|seg| !seg.is_empty())).and_then(decode_rel);
+        let disp = name.and_then(|n| crate::ContentDisposition::attachment_filename(n).ok()).unwrap_or_else(crate::ContentDisposition::attachment);
+        HeaderValue::from_str(&disp.to_header_value()).ok()
+      }
+    }
+  }
+
+  async fn serve_error_page(&self, status: u16, req: &Request, res: &Response, confined: Option<&ConfinedRoot>) -> Result<Option<HttpResponseData>, ServerError> {
+    let Some(segs) = self.error_pages.get(&status) else {
+      return Ok(Some(HttpResponseData::new(status, Bytes::new())));
+    };
+    let owned;
+    let confined = match confined {
+      Some(c) => c,
+      None => match self.root_cache.resolve().await {
+        Ok(c) => {
+          owned = c;
+          &owned
+        }
+        Err(_) => return Ok(Some(HttpResponseData::new(status, Bytes::new()))),
+      },
+    };
+    let Ok(target) = push_segments(confined.root(), segs) else {
+      return Ok(Some(HttpResponseData::new(status, Bytes::new())));
+    };
+    let is_head = req.method() == "HEAD";
+    let inline_limit = if is_head { 0 } else { INLINE_STATIC_LIMIT as usize };
+    let root_str = confined.root().as_str();
+    let opened = retry_fs_transient(|| async {
+      let mut results = confined.fs().resolve_and_open_batch(std::slice::from_ref(&target), StatOptions::default(), inline_limit).await?;
+      let mut r = results.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "error page not found")))?;
+      ensure!(r.stats.entry_type == EntryType::File && r.url.as_str().starts_with(root_str), FsError::new(FsErrorCode::NotFound, None, "invalid error page"));
+      let body = finalize_opened_body(confined.fs(), r.url, r.body, &mut r.stats, None, is_head).await?;
+      Ok((body, r.stats.size))
+    })
+    .await;
+    let Ok((opened, size)) = opened else {
+      return Ok(Some(HttpResponseData::new(status, Bytes::new())));
+    };
+    let mut cl_buf = [0u8; 20];
+    let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(size, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+    let ct_hv = HeaderValue::from_static(mime_type_for_path(target.path()));
+    res.finish_with(
+      |d| {
+        d.set_status(status);
+        d.headers.set_ntex_header(header::CONTENT_TYPE, ct_hv);
+        d.headers.set_ntex_header(header::CONTENT_LENGTH, cl_hv);
+      },
+      opened_to_body(opened, size),
+    );
+    Ok(None)
   }
 
   pub(crate) async fn serve(&self, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
     bail_if!(!matches!(req.method(), "GET" | "HEAD"), next.run().await);
     let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
-    let reject = |s, next: RouteNext| async move { if self.cfg.fallthrough { next.run().await } else { empty(s) } };
     let raw_path = req.path();
     let sub_path = if self.prefix.is_empty() {
       raw_path
@@ -992,24 +1058,35 @@ impl StaticFileService {
       let Some(rest) = raw_path.strip_prefix(&self.prefix).filter(|r| r.starts_with('/')) else { return next.run().await };
       rest
     };
-    let Ok(dec) = validate_rel_path(sub_path) else { return reject(400, next).await };
+    let Ok(dec) = validate_rel_path(sub_path) else {
+      return if self.cfg.fallthrough { next.run().await } else { self.serve_error_page(400, &req, &res, None).await };
+    };
     let seg_buf = SegBuf::from_rel_path(&dec);
     let segs = seg_buf.as_slice();
     if let Err(e) = check_segments_access(segs, &self.excludes, self.has_excludes, self.cfg.dotfiles) {
-      return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
+      return if e.code == FsErrorCode::PermissionDenied {
+        self.serve_error_page(403, &req, &res, None).await
+      } else if self.cfg.fallthrough {
+        next.run().await
+      } else {
+        self.serve_error_page(404, &req, &res, None).await
+      };
     }
     let Ok(confined) = self.root_cache.resolve().await else { return empty(500) };
     let file_req = FileRequest::new(Some(&req), self.cfg.precompressed, self.cfg.etag, self.cfg.last_modified, self.cfg.accept_ranges, None);
     let rctx = StaticResolveCtx { st: self, confined: &confined, pre_encs: file_req.pre_encs(), inline_limit: file_req.inline_limit() };
-    let outcome = match retry_fs_transient(|| async {
+    let (outcome, disposition) = match retry_fs_transient(|| async {
       match rctx.resolve(segs, raw_path.ends_with('/'), self.cfg.redirect && !raw_path.ends_with('/')).await? {
         StaticResolveOutcome::RedirectDir => Ok(None),
-        StaticResolveOutcome::File(f) => file_req.prepare(confined.fs(), f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
+        StaticResolveOutcome::File(f) => {
+          let disp_hv = self.disposition_header(&f.logical);
+          file_req.prepare(confined.fs(), f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(|o| Some((o, disp_hv)))
+        }
       }
     })
     .await
     {
-      Ok(Some(outcome)) => outcome,
+      Ok(Some(pair)) => pair,
       Ok(None) => {
         let base = raw_path.trim_start_matches('/');
         let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
@@ -1024,10 +1101,10 @@ impl StaticFileService {
       }
       Err(e) => {
         bail_if!(e.code == FsErrorCode::NotFound && self.cfg.fallthrough, next.run().await);
-        return Ok(Some(HttpResponseData::new(fs_error_status(e.code), Bytes::new())));
+        return self.serve_error_page(fs_error_status(e.code), &req, &res, Some(&confined)).await;
       }
     };
-    outcome.apply(&res, self.cfg.accept_ranges, self.cfg.precompressed, self.cache_control_hv.as_ref(), None, &self.custom_headers);
+    outcome.apply(&res, self.cfg.accept_ranges, self.cfg.precompressed, self.cache_control_hv.as_ref(), disposition, &self.custom_headers);
     Ok(None)
   }
 }

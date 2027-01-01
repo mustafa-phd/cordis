@@ -5688,3 +5688,201 @@ fn rate_limit_hash_collision_chain_eviction_expiry_shard_isolation_and_concurren
     assert!(!conc_store.check_at(hot_ip, t0).allowed, "throttled hot key must survive concurrent active-key flood");
   }
 }
+
+#[cfg(feature = "acl")]
+#[tokio::test]
+async fn acl_per_route_allowed_hosts_override_group_merge_and_global_fallback() {
+  // Verify RouteOptions builder, merge_overrides propagation, and serde defaults
+  let base = RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["group.internal".into()]));
+  let mut merged_keep = base.clone();
+  merged_keep.merge_overrides(&RouteOptions::new());
+  assert_eq!(merged_keep.allowed_hosts, Some(AllowedHosts::List(vec!["group.internal".into()])));
+  let mut merged_override = base.clone();
+  merged_override.merge_overrides(&RouteOptions::new().with_allowed_hosts(AllowedHosts::Any));
+  assert_eq!(merged_override.allowed_hosts, Some(AllowedHosts::Any));
+  #[cfg(feature = "json")]
+  {
+    let legacy: RouteOptions = serde_json::from_str(r#"{"body_limit":null,"metadata":{}}"#).unwrap();
+    assert_eq!(legacy.allowed_hosts, None);
+    let rt: RouteOptions = serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+    assert_eq!(rt.allowed_hosts, base.allowed_hosts);
+  }
+
+  // Global policy restricts to app.example and denies banned.example
+  let (ctx, srv) = start_default().await;
+  acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec!["banned.example".into()] }).unwrap();
+
+  // Route 1: no override -> inherits global policy (app.example only)
+  text_route(&srv, &ctx, "GET", "/default", "default-ok");
+
+  // Route 2: overrides to AllowedHosts::Any -> allows public hosts, still respects global deny_hosts
+  srv
+    .on_with_options(&ctx, "GET", "/public", RouteOptions::new().with_allowed_hosts(AllowedHosts::Any), |_req, res| async move {
+      res.text("public-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // Route 3: overrides to admin.internal only -> rejects even global app.example
+  srv
+    .on_with_options(&ctx, "GET", "/admin", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["admin.internal".into()])), |_req, res| async move {
+      res.text("admin-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // RouteGroup: group-level allowed_hosts inherited by child routes and overridable per route
+  let grp = srv.group(&ctx, "/internal").with_options(RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["*.corp.internal".into()])));
+  grp
+    .on("GET", "/metrics", |_req, res| async move {
+      res.text("metrics-ok");
+      Ok(())
+    })
+    .unwrap();
+  grp
+    .on_with_options("GET", "/health", RouteOptions::new().with_allowed_hosts(AllowedHosts::Any), |_req, res| async move {
+      res.text("health-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // Fallback with same numeric id=1 as first route, testing collision-free route cache
+  srv
+    .prefix_fallback(
+      &ctx,
+      "/fb",
+      async_middleware(|_req, res, _next| async move {
+        res.status(200).text("fb-ok");
+        Ok(None)
+      }),
+      RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["fb.internal".into()])),
+    )
+    .unwrap();
+
+  // Repeated calls exercise both cache miss and O(1) cache hit paths
+  for _ in 0..2 {
+    assert_eq!(send_get_hdr(&srv, "/default", "host", "app.example").await.status, 200);
+    assert_eq!(send_get_hdr(&srv, "/default", "host", "other.example").await.status, 404);
+
+    let pub_ok = send_get_hdr(&srv, "/public", "host", "other.example").await;
+    assert_eq!((pub_ok.status, pub_ok.text().as_str()), (200, "public-ok"));
+    assert_eq!(send_get_hdr(&srv, "/public", "host", "banned.example").await.status, 404);
+
+    let adm_ok = send_get_hdr(&srv, "/admin", "host", "admin.internal").await;
+    assert_eq!((adm_ok.status, adm_ok.text().as_str()), (200, "admin-ok"));
+    assert_eq!(send_get_hdr(&srv, "/admin", "host", "app.example").await.status, 404);
+    assert_eq!(send_get_hdr(&srv, "/admin", "host", "other.example").await.status, 404);
+
+    let met_ok = send_get_hdr(&srv, "/internal/metrics", "host", "ops.corp.internal").await;
+    assert_eq!((met_ok.status, met_ok.text().as_str()), (200, "metrics-ok"));
+    assert_eq!(send_get_hdr(&srv, "/internal/metrics", "host", "app.example").await.status, 404);
+
+    let hlt_ok = send_get_hdr(&srv, "/internal/health", "host", "anywhere.example").await;
+    assert_eq!((hlt_ok.status, hlt_ok.text().as_str()), (200, "health-ok"));
+
+    let fb_ok = send_get_hdr(&srv, "/fb/anything", "host", "fb.internal").await;
+    assert_eq!((fb_ok.status, fb_ok.text().as_str()), (200, "fb-ok"));
+    assert_eq!(send_get_hdr(&srv, "/fb/anything", "host", "app.example").await.status, 404);
+  }
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_files_disposition_and_confined_error_pages() {
+  use crate::common::{StaticApp, TempDir, mount_static_no_comp};
+  use cordis_fs::LocalFs;
+  use cordis_server::DispositionType;
+  use cordis_server::static_files::DotfilesPolicy;
+
+  // 1. Attachment disposition (ASCII + non-ASCII RFC 5987) + custom 404 & 403 error pages
+  let fx = StaticApp::no_comp(
+    "disp-err",
+    &[
+      ("report.txt", &b"hello report"[..]),
+      ("r\u{00e9}sum\u{00e9}.txt", &b"utf8 doc"[..]),
+      (".secret", &b"top secret"[..]),
+      ("errors/404.html", &b"<h1>Custom 404</h1>"[..]),
+      ("errors/403.html", &b"<h1>Custom 403</h1>"[..]),
+    ],
+    |c| {
+      c.fallthrough = false;
+      c.dotfiles = DotfilesPolicy::Deny;
+      c.disposition = Some(DispositionType::Attachment);
+      c.error_pages.insert(404, "errors/404.html".into());
+      c.error_pages.insert(403, "errors/403.html".into());
+    },
+  )
+  .await;
+
+  let r_ascii = send(&fx.server, TestRequest::get("/report.txt")).await;
+  assert_eq!(r_ascii.status, 200);
+  assert_eq!(r_ascii.text(), "hello report");
+  assert_eq!(r_ascii.header("content-disposition").as_deref(), Some("attachment; filename=\"report.txt\""));
+
+  let r_utf8 = send(&fx.server, TestRequest::get("/r%C3%A9sum%C3%A9.txt")).await;
+  assert_eq!(r_utf8.status, 200);
+  assert_eq!(r_utf8.text(), "utf8 doc");
+  let cd = r_utf8.header("content-disposition").expect("missing content-disposition");
+  assert!(cd.starts_with("attachment; filename=\""), "cd={cd}");
+  assert!(cd.contains("filename*=UTF-8''r%C3%A9sum%C3%A9.txt"), "cd={cd}");
+
+  // Missing path -> serves custom 404 page with 404 status, text/html, and no attachment disposition
+  let r_404 = send(&fx.server, TestRequest::get("/does-not-exist")).await;
+  assert_eq!(r_404.status, 404);
+  assert_eq!(r_404.text(), "<h1>Custom 404</h1>");
+  assert_eq!(r_404.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+  assert!(r_404.header("content-disposition").is_none());
+
+  // HEAD on missing path -> preserves 404 status and Content-Length without body
+  let r_404_head = send(&fx.server, TestRequest::head("/does-not-exist")).await;
+  assert_eq!(r_404_head.status, 404);
+  assert!(r_404_head.body.is_empty());
+  assert_eq!(r_404_head.header("content-length").as_deref(), Some("19"));
+
+  // Denied dotfile -> serves custom 403 page with 403 status
+  let r_403 = send(&fx.server, TestRequest::get("/.secret")).await;
+  assert_eq!(r_403.status, 403);
+  assert_eq!(r_403.text(), "<h1>Custom 403</h1>");
+  assert_eq!(r_403.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+  assert!(r_403.header("content-disposition").is_none());
+
+  fx.dispose().await;
+
+  // 2. Inline disposition + fallthrough delegates 404 to next route
+  let fx_inline = StaticApp::no_comp("disp-inline", &[("doc.txt", &b"inline body"[..]), ("404.html", &b"unused 404"[..])], |c| {
+    c.fallthrough = true;
+    c.disposition = Some(DispositionType::Inline);
+    c.error_pages.insert(404, "404.html".into());
+  })
+  .await;
+  text_route(&fx_inline.server, &fx_inline.ctx, "GET", "/fallback-target", "next-route-ok");
+  let r_in = send(&fx_inline.server, TestRequest::get("/doc.txt")).await;
+  assert_eq!(r_in.status, 200);
+  assert_eq!(r_in.header("content-disposition").as_deref(), Some("inline"));
+  let r_ft = send(&fx_inline.server, TestRequest::get("/fallback-target")).await;
+  assert_eq!((r_ft.status, r_ft.text().as_str()), (200, "next-route-ok"));
+  fx_inline.dispose().await;
+
+  // 3. Traversal error_pages path rejected & missing error page falls back cleanly without recursion
+  let parent = TempDir::new("err-escape");
+  let root_dir = parent.path().join("public");
+  std::fs::create_dir_all(&root_dir).unwrap();
+  std::fs::write(parent.path().join("outside.html"), b"SECRET_OUTSIDE").unwrap();
+  std::fs::write(root_dir.join("ok.txt"), b"ok").unwrap();
+  let (ctx_esc, srv_esc, _mg) = mount_static_no_comp(&root_dir, Arc::new(LocalFs::new()), |c| {
+    c.fallthrough = false;
+    c.dotfiles = DotfilesPolicy::Deny;
+    c.error_pages.insert(404, "../outside.html".into());
+    c.error_pages.insert(403, "missing-403.html".into());
+  })
+  .await;
+  let r_trav = send(&srv_esc, TestRequest::get("/nope")).await;
+  assert_eq!(r_trav.status, 404);
+  assert!(r_trav.body.is_empty(), "must not leak outside.html");
+  let r_miss_ep = send(&srv_esc, TestRequest::get("/.hidden")).await;
+  assert_eq!(r_miss_ep.status, 403);
+  assert!(r_miss_ep.body.is_empty(), "missing error page must fall back to empty 403");
+  dispose(&ctx_esc).await;
+}

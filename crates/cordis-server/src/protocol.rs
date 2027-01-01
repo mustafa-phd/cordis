@@ -280,6 +280,9 @@ pub struct RouteOptions {
   pub request_decompression: Option<bool>,
   #[serde(default)]
   pub name: Option<String>,
+  #[cfg(feature = "acl")]
+  #[serde(default)]
+  pub allowed_hosts: Option<crate::middleware::acl::AllowedHosts>,
 }
 macro_rules! route_opt_setters { ($($fn:ident($arg:ident: $ty:ty) => $field:ident);* $(;)?) => { $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = Some($arg); self })* }; }
 impl RouteOptions {
@@ -287,6 +290,11 @@ impl RouteOptions {
 
   pub fn new() -> Self {
     Self::default()
+  }
+  #[cfg(feature = "acl")]
+  pub fn with_allowed_hosts(mut self, allowed_hosts: crate::middleware::acl::AllowedHosts) -> Self {
+    self.allowed_hosts = Some(allowed_hosts);
+    self
   }
   pub fn name(mut self, name: impl Into<String>) -> Self {
     self.name = Some(name.into()).filter(|n| !n.is_empty()).or(self.name);
@@ -298,6 +306,10 @@ impl RouteOptions {
   }
   pub fn merge_overrides(&mut self, o: &Self) {
     (self.body_limit, self.timeout_ms, self.request_decompression) = (o.body_limit.or(self.body_limit), o.timeout_ms.or(self.timeout_ms), o.request_decompression.or(self.request_decompression));
+    #[cfg(feature = "acl")]
+    if let Some(ref allowed_hosts) = o.allowed_hosts {
+      self.allowed_hosts = Some(allowed_hosts.clone());
+    }
     self.metadata.extend(o.metadata.iter().map(|(k, v)| (k.clone(), v.clone())));
   }
 }
