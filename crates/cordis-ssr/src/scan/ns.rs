@@ -303,7 +303,7 @@ impl<N: Stack<u8>, S: Stack<usize>, F: Stack<(usize, usize)>, R: Stack<(u8, usiz
   }
   #[inline(always)]
   pub(super) fn suppresses_foreign_raw(&self) -> bool {
-    self.ns.in_foreign() && self.foreign_raw.has()
+    self.ns.in_foreign() && self.foreign_raw.last().is_some_and(|(_, d)| d > self.ns.foreign_base())
   }
   #[inline(always)]
   pub(super) fn is_root(&self) -> bool {
@@ -311,7 +311,7 @@ impl<N: Stack<u8>, S: Stack<usize>, F: Stack<(usize, usize)>, R: Stack<(u8, usiz
   }
   #[inline(always)]
   pub(super) fn in_template(&self) -> bool {
-    self.tmpl_ns.has() || self.foreign_tmpl.has()
+    self.tmpl_ns.has() || (self.ns.in_foreign() && self.foreign_tmpl.last().is_some_and(|(d, _)| d > self.ns.foreign_base()))
   }
   #[inline(always)]
   pub(super) fn reset(&mut self) {
