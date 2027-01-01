@@ -512,3 +512,130 @@ fn concurrent_reloads_and_logging_lose_zero_records() {
   assert_eq!(buf.line_count(), WRITERS * PER_WRITER);
   exp.shutdown();
 }
+
+#[test]
+fn modify_exporter_config_allows_reentrant_registry_calls() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  let console_id = svc.console_exporter_id().expect("default console exporter");
+
+  let exp_a = RecordingExporter::with_level(LoggerLevel::Info);
+  let exp_b = RecordingExporter::with_level(LoggerLevel::Info);
+  let id_a = svc.register_exporter(exp_a.clone());
+  let id_b = svc.register_exporter(exp_b.clone());
+
+  let mut observed_console = None;
+  let mut added_id = 0u64;
+  let res = svc.modify_exporter_config(id_a, |cfg| {
+    observed_console = svc.console_exporter_id();
+    assert_eq!(svc.exporter_config(id_b).unwrap().levels, LogLevelFilter::parse("info"));
+
+    let temp_id = svc.register_exporter(RecordingExporter::with_level(LoggerLevel::Warn));
+    assert!(svc.remove_exporter(temp_id));
+
+    added_id = svc.register_exporter(RecordingExporter::with_level(LoggerLevel::Error));
+    assert_eq!(svc.update_exporter_config(id_b, ExporterConfig::new().with_default_level(LoggerLevel::Warn.as_u8())), Ok(true));
+    assert_eq!(
+      svc.modify_exporter_config(added_id, |added_cfg| {
+        added_cfg.levels = LogLevelFilter::parse("debug");
+      }),
+      Ok(true)
+    );
+
+    cfg.levels = LogLevelFilter::parse("trace");
+  });
+
+  assert_eq!(res, Ok(true));
+  assert_eq!(observed_console, Some(console_id));
+  assert_eq!(svc.exporter_config(id_a).unwrap().levels, LogLevelFilter::parse("trace"));
+  assert_eq!(svc.exporter_config(id_b).unwrap().levels, LogLevelFilter::parse("warn"));
+  assert_eq!(svc.exporter_config(added_id).unwrap().levels, LogLevelFilter::parse("debug"));
+}
+
+#[test]
+fn modify_exporter_config_returns_ok_false_when_target_removed_during_callback() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let exp_a = RecordingExporter::with_level(LoggerLevel::Info);
+  let exp_b = RecordingExporter::with_level(LoggerLevel::Info);
+  let id_a = svc.register_exporter(exp_a.clone());
+  let id_b = svc.register_exporter(exp_b.clone());
+
+  let res = svc.modify_exporter_config(id_a, |cfg| {
+    assert!(svc.remove_exporter(id_a));
+    cfg.levels = LogLevelFilter::parse("trace");
+  });
+
+  assert_eq!(res, Ok(false));
+  assert_eq!(svc.exporter_config(id_a), None);
+  assert_eq!(svc.exporter_config(id_b).unwrap().levels, LogLevelFilter::parse("info"));
+  assert!(!svc.is_enabled(LoggerLevel::Trace.as_u8(), "app", None));
+
+  svc.logger("app").info(vec!["still-alive".into()]);
+  assert_eq!(exp_a.len(), 0);
+  assert_eq!(exp_b.len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn modify_exporter_config_does_not_block_concurrent_registry_updates() {
+  use std::sync::mpsc;
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  let console_id = svc.console_exporter_id().expect("default console exporter");
+
+  let exp_a = RecordingExporter::with_level(LoggerLevel::Info);
+  let id_a = svc.register_exporter(exp_a.clone());
+
+  let (entered_tx, entered_rx) = mpsc::channel();
+  let (release_tx, release_rx) = mpsc::channel();
+
+  let svc_bg = svc.clone();
+  let handle = std::thread::spawn(move || {
+    svc_bg.modify_exporter_config(id_a, |cfg| {
+      entered_tx.send(()).unwrap();
+      release_rx.recv().unwrap();
+      cfg.levels = LogLevelFilter::parse("debug");
+    })
+  });
+
+  // Wait until the background thread is inside `f`, then perform registry mutations
+  // that acquire `self.inner.reg`. These would deadlock if `f` held the mutex.
+  entered_rx.recv().unwrap();
+  assert_eq!(svc.console_exporter_id(), Some(console_id));
+  let exp_b = RecordingExporter::with_level(LoggerLevel::Warn);
+  let id_b = svc.register_exporter(exp_b);
+  assert_eq!(svc.update_exporter_config(id_b, ExporterConfig::new().with_default_level(LoggerLevel::Error.as_u8())), Ok(true));
+  assert!(svc.remove_exporter(id_b));
+
+  release_tx.send(()).unwrap();
+  assert_eq!(handle.join().unwrap(), Ok(true));
+  assert_eq!(svc.exporter_config(id_a).unwrap().levels, LogLevelFilter::parse("debug"));
+}
+
+#[test]
+fn register_exporter_rejects_invalid_custom_exporter_config() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let dup_json = JsonFormatOptions::CORDIS.with_level_key("type");
+  let expected_err = dup_json.validate().unwrap_err();
+  let invalid_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json).with_json_options(dup_json);
+  let bad_exp = Arc::new(RecordingExporter::new(invalid_cfg));
+
+  assert_eq!(svc.try_register_exporter(bad_exp.clone()), Err(expected_err));
+  assert!(!svc.is_enabled(LoggerLevel::Error.as_u8(), "app", None));
+
+  let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| svc.register_exporter(bad_exp.clone())));
+  assert!(panicked.is_err(), "register_exporter must reject invalid custom exporter config");
+  assert!(!svc.is_enabled(LoggerLevel::Error.as_u8(), "app", None));
+
+  // Verify the registry mutex was not poisoned and snapshot remained intact.
+  let valid_exp = RecordingExporter::with_level(LoggerLevel::Info);
+  let valid_id = svc.try_register_exporter(valid_exp.clone()).expect("valid exporter registers cleanly");
+  assert_eq!(svc.exporter_config(valid_id).unwrap().levels, LogLevelFilter::parse("info"));
+
+  svc.logger("app").info(vec!["accepted".into()]);
+  assert_eq!(bad_exp.len(), 0);
+  assert_eq!(valid_exp.len(), 1);
+}
