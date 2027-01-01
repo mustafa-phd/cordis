@@ -16,8 +16,8 @@ mod service;
 pub mod watcher;
 
 pub use entry::{
-  CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, OpenOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatFs, StatOptions, Stats, VersionedText,
-  WalkComparator, WalkEntry, WalkFilter, WalkFilterEntry, WalkOptions, WriteOptions, WriteResult, now_millis,
+  CopyFilter, CopyFilterEntry, CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, OpenOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatFs,
+  StatOptions, Stats, VersionedText, WalkComparator, WalkEntry, WalkFilter, WalkFilterEntry, WalkOptions, WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter};

@@ -27,7 +27,16 @@ pub struct RemoveOptions {
   pub recursive: bool,
   pub force: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFilterEntry<'a> {
+  pub src: &'a Url,
+  pub dest: &'a Url,
+  pub relative_path: &'a str,
+  pub entry_type: EntryType,
+  pub depth: usize,
+}
+pub type CopyFilter = Arc<dyn Fn(&CopyFilterEntry<'_>) -> bool + Send + Sync>;
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CopyOptions {
   pub recursive: bool,
@@ -36,12 +45,48 @@ pub struct CopyOptions {
   pub dereference: bool,
   pub preserve_timestamps: bool,
   pub exclude: Vec<String>,
+  #[serde(skip)]
+  pub filter: Option<CopyFilter>,
 }
 impl Default for CopyOptions {
   fn default() -> Self {
-    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new() }
+    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None }
   }
 }
+impl CopyOptions {
+  pub fn filter<F>(mut self, f: F) -> Self
+  where
+    F: Fn(&CopyFilterEntry<'_>) -> bool + Send + Sync + 'static,
+  {
+    self.filter = Some(Arc::new(f));
+    self
+  }
+}
+impl fmt::Debug for CopyOptions {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("CopyOptions")
+      .field("recursive", &self.recursive)
+      .field("force", &self.force)
+      .field("error_on_exist", &self.error_on_exist)
+      .field("dereference", &self.dereference)
+      .field("preserve_timestamps", &self.preserve_timestamps)
+      .field("exclude", &self.exclude)
+      .field("filter", &self.filter.as_ref().map(|_| FnDebug))
+      .finish()
+  }
+}
+impl PartialEq for CopyOptions {
+  fn eq(&self, other: &Self) -> bool {
+    self.recursive == other.recursive
+      && self.force == other.force
+      && self.error_on_exist == other.error_on_exist
+      && self.dereference == other.dereference
+      && self.preserve_timestamps == other.preserve_timestamps
+      && self.exclude == other.exclude
+      && opt_arc_ptr_eq(self.filter.as_ref(), other.filter.as_ref())
+  }
+}
+impl Eq for CopyOptions {}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WriteOptions {

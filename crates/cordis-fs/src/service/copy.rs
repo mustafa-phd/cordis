@@ -1,6 +1,6 @@
 use super::{Fs, Mount, WriteSource, conf_root, join_child_url, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with, strip_trailing_slash};
 use crate::{
-  ByteStream, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
+  ByteStream, CopyFilter, CopyFilterEntry, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
   path::ensure_trailing_slash,
 };
@@ -16,6 +16,11 @@ use url::Url;
 
 const MAX_COPY_DEPTH: usize = 64;
 const COPY_CONCURRENCY: usize = 8;
+
+#[inline]
+fn allows_copy_entry(filter: Option<&CopyFilter>, src: &Url, dest: &Url, relative_path: &str, entry_type: EntryType, depth: usize) -> bool {
+  filter.is_none_or(|f| f(&CopyFilterEntry { src, dest, relative_path, entry_type, depth }))
+}
 
 enum CopyTask {
   Visit { src: Url, dst: Url, dst_canon: Option<Url>, rel: String, depth: usize, known_type: Option<EntryType>, mounts: Option<(Mount, Mount)> },
@@ -67,7 +72,7 @@ impl Fs {
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
-      match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), ..opts.clone() }, &ctx).await {
+      match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), filter: None, ..opts.clone() }, &ctx).await {
         Ok(n) => return Ok(n),
         Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
         Err(e) => return Err(redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy")),
@@ -151,6 +156,12 @@ impl Fs {
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
+    if opts.filter.is_some() {
+      let et = if sm.provider.supported_ops().stat { (if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type } else { EntryType::File };
+      if !allows_copy_entry(opts.filter.as_ref(), &from, &to, "", et, 0) {
+        return Ok(0);
+      }
+    }
     self.copy_single(&from, &to, &sm, &dm, &opts).await
   }
   pub(super) async fn copy_tree_tracked(&self, from: Url, to: Url, opts: CopyOptions) -> (FsResult<u64>, bool) {
@@ -192,11 +203,14 @@ impl Fs {
         };
       let st = if need_stat { Some(if opts.dereference { self.stat(&src).await? } else { self.lstat(&src).await? }) } else { None };
       let et = st.as_ref().map(|s| s.entry_type).or(known_type).unwrap_or(EntryType::File);
+      if et == EntryType::Directory && !rel.is_empty() && exclude.as_ref().is_some_and(|ex| ex.is_match_dir(&rel)) {
+        continue;
+      }
+      if !allows_copy_entry(opts.filter.as_ref(), &src, &dst, &rel, et, depth) {
+        continue;
+      }
       match et {
         EntryType::Directory => {
-          if !rel.is_empty() && exclude.as_ref().is_some_and(|ex| ex.is_match_dir(&rel)) {
-            continue;
-          }
           let canon = if opts.dereference && sm.provider.supported_ops().realpath {
             let mut c = self.realpath(&src).await?;
             ensure_trailing_slash(&mut c);
