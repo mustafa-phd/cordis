@@ -683,7 +683,8 @@ pub use boot::{
   WatchBatch, WatchDebouncer, build_logger_async, matches_env_watch_path, next_debounced_batch, run_debounced_channel_loop, run_in_process_with_boot_options, run_in_process_with_env,
   run_supervised_worker,
 };
+pub(crate) use services::resolve_host_wasi_preopened_dirs;
 use services::{
-  EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_host_wasi_preopened_dirs,
-  resolve_kv_store_path, spawn_env_watcher_task, sync_disposer, warn_clamped_wasi_preopened_dirs,
+  EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_kv_store_path, spawn_env_watcher_task,
+  sync_disposer, warn_clamped_wasi_preopened_dirs,
 };

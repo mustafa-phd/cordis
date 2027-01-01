@@ -261,7 +261,7 @@ pub(super) fn spawn_env_watcher_task(rx: mpsc::Receiver<()>, w: EnvWatchCtx) -> 
     .await;
   })
 }
-pub(super) fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path) -> Result<Vec<cordis_package_wasm::WasmWasiPreopenDir>, String> {
+pub(crate) fn resolve_host_wasi_preopened_dirs(dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path) -> Result<Vec<cordis_package_wasm::WasmWasiPreopenDir>, String> {
   let mut seen_guests = HashSet::with_capacity(dirs.len());
   let mut out = Vec::with_capacity(dirs.len());
   for dir in dirs {

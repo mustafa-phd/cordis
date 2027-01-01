@@ -1,0 +1,124 @@
+use crate::cli::RunWasmOptions;
+use crate::runtime::{build_runtime_trust_store, resolve_host_wasi_preopened_dirs};
+use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
+use cordis_core::{Context, FiberOptions};
+use cordis_fs::resolve_relative_path;
+use cordis_package_wasm::{
+  CompileOptions, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmSource, WasmTrustPolicy,
+  WasmWasiPolicy,
+};
+use std::collections::BTreeMap;
+use std::io::{IsTerminal as _, Read as _};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+  let stdin = std::io::stdin();
+  if stdin.is_terminal() {
+    return Ok(None);
+  }
+  let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+  let mut buf = Vec::new();
+  stdin.lock().take(limit).read_to_end(&mut buf).map_err(|e| format!("failed to read stdin: {e}"))?;
+  if buf.len() > max_bytes {
+    return Err(format!("piped stdin exceeds maximum allowed size ({max_bytes} bytes)"));
+  }
+  Ok(Some(buf))
+}
+
+/// Runs a standalone `wasi:cli/run@0.2.x` component using piped host stdin (when non-TTY) and host env.
+pub async fn run_wasm_command(opts: &RunWasmOptions) -> Result<WasiCommandOutput, String> {
+  let max_stdin = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or_default()).max_payload_bytes;
+  let stdin = crate::blocking(move || read_piped_stdin(max_stdin), |e| format!("stdin read task failed: {e}")).await?;
+  run_wasm_command_with_io(opts, stdin, None).await
+}
+
+/// Runs a standalone `wasi:cli/run@0.2.x` component with explicit stdin bytes and optional host env map.
+pub async fn run_wasm_command_with_io(opts: &RunWasmOptions, stdin: Option<Vec<u8>>, host_env: Option<&BTreeMap<String, String>>) -> Result<WasiCommandOutput, String> {
+  let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+  let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
+  let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
+  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
+  let manifest = match opts.wasm_manifest.as_deref() {
+    Some(mp) => Some(load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?),
+    None => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+  };
+
+  let mut limits = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or_default());
+  limits.wasi_allow_stdin = true;
+  limits.wasi_allow_stdout = true;
+  limits.wasi_allow_stderr = true;
+  limits.wasi_allow_args = true;
+  limits.wasi_allow_env = true;
+
+  let mut wasi_policy = WasmWasiPolicy::bounded_logger().with_stdin(true);
+  wasi_policy.preopened_dirs = resolved_preopened_dirs;
+
+  let mut loader = WasmPluginLoader::new(limits)
+    .map_err(|e| format!("failed to initialize WASM loader: {e}"))?
+    .with_wasi_policy(wasi_policy)
+    .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict })
+    .with_allowed_env(opts.env_allow.clone());
+  if let Some(store) = trust_store {
+    loader = loader.with_trust_store(store);
+  }
+
+  let mut compile_opts = CompileOptions::new();
+  if let Some(ref m) = manifest {
+    compile_opts = compile_opts.with_manifest(m.clone());
+  }
+  let compiled = loader.compile(WasmSource::file(&wasm_path), compile_opts).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("failed to compile WASM component `{}`", opts.wasm_path))?;
+  if compiled.world() != WasmComponentWorld::WasiCliCommand {
+    return Err(format!("component `{}` exports {:?}, expected `wasi:cli/run@0.2.x` (`WasiCliCommand`)", opts.wasm_path, compiled.world()));
+  }
+
+  let mut argv = Vec::with_capacity(1 + opts.guest_args.len());
+  argv.push(opts.wasm_path.clone());
+  argv.extend(opts.guest_args.iter().cloned());
+
+  let mut merged_env = BTreeMap::new();
+  for key in &opts.env_allow {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+      continue;
+    }
+    let val = match host_env {
+      Some(map) => map.get(trimmed).cloned(),
+      None => std::env::var(trimmed).ok(),
+    };
+    if let Some(val) = val {
+      merged_env.insert(trimmed.to_owned(), val);
+    }
+  }
+  for (k, v) in &opts.env {
+    merged_env.insert(k.clone(), v.clone());
+  }
+
+  let mut input = WasiCommandInput::new().with_args(argv);
+  if let Some(bytes) = stdin {
+    input = input.with_stdin(bytes);
+  }
+  if !merged_env.is_empty() {
+    input = input.with_env(merged_env);
+  }
+
+  let observer = WasmPluginObserver::new();
+  let mut comp_opts = ComponentOptions::new().with_observer(observer.clone());
+  if let Some(m) = manifest {
+    comp_opts = comp_opts.with_manifest(m);
+  }
+  let component = loader.into_component(compiled, comp_opts).map_err(|e| e.to_string())?;
+  let ctx = Context::new();
+  let fiber = ctx.use_component_with(component, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).map_err(|e| e.to_string())?;
+  if let Err(err) = fiber.await_active().await {
+    let _ = fiber.dispose().await;
+    return Err(err.to_string());
+  }
+  let Some(handle) = observer.latest_handle() else {
+    let _ = fiber.dispose().await;
+    return Err(format!("failed to acquire WASI handle for `{}`", opts.wasm_path));
+  };
+  let result = handle.run_wasi_command_with(input).await.map_err(|e| e.to_string());
+  let _ = fiber.dispose().await;
+  result
+}

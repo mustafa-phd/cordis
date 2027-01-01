@@ -17,6 +17,8 @@ mod env_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod hmr_and_bridges_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod run_wasm_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime_and_supervisor_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod signing_roles_and_manifests_tests;

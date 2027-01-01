@@ -3,6 +3,7 @@ const MAX_CMD_OPTS: usize = 48;
 struct Parsed {
   idx: &'static CmdOptIndex,
   pos: Vec<String>,
+  guest_args: Vec<String>,
   flags: u64,
   set_vals: u64,
   last: [Option<String>; MAX_CMD_OPTS],
@@ -10,7 +11,7 @@ struct Parsed {
 }
 impl Parsed {
   fn new(idx: &'static CmdOptIndex) -> Self {
-    Self { idx, pos: Vec::new(), flags: 0, set_vals: 0, last: [const { None }; MAX_CMD_OPTS], multi: Vec::new() }
+    Self { idx, pos: Vec::new(), guest_args: Vec::new(), flags: 0, set_vals: 0, last: [const { None }; MAX_CMD_OPTS], multi: Vec::new() }
   }
   #[inline]
   fn set_flag_idx(&mut self, oi: usize, v: bool) {
@@ -121,6 +122,18 @@ pub struct RunOptions {
   pub config: WorkerConfig,
   pub in_process: bool,
   pub env: EnvLoadOptions,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunWasmOptions {
+  pub wasm_path: String,
+  pub guest_args: Vec<String>,
+  pub wasm_profile: Option<WasmResourceProfile>,
+  pub wasm_manifest: Option<String>,
+  pub env_allow: Vec<String>,
+  pub env: Vec<(String, String)>,
+  pub preopened_dirs: Vec<WasmWasiPreopenDir>,
+  pub trust_keys: Vec<String>,
+  pub allow_unsigned_wasm: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevOptions {
@@ -459,6 +472,7 @@ pub enum CliAction {
   New(CreateArgs),
   Add(AddArgs),
   Run(RunOptions),
+  RunWasm(RunWasmOptions),
   Dev(Box<DevOptions>),
   Build(BuildOptions),
   Info(InfoOptions),
@@ -582,6 +596,32 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       dry_run: p.fl("dry-run"),
     })),
     "run" => {
+      if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
+        const RUN_WASM_ALLOWED: &[&str] = &["wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "help"];
+        let seen = p.flags | p.set_vals;
+        for (oi, opt) in spec.options.iter().enumerate() {
+          if (seen & (1u64 << oi)) != 0 && !RUN_WASM_ALLOWED.contains(&opt.long) {
+            return Err(syn(c, format!("option `--{}` is not supported when running a standalone `.wasm` component", opt.long)));
+          }
+        }
+        let wasm_manifest = {
+          let mut manifests = p.vals_iter("wasm-manifest");
+          let first = manifests.next().map(str::to_owned);
+          ensure(manifests.next().is_none(), || syn(c, "`--wasm-manifest` can only be specified once when running a standalone `.wasm` component"))?;
+          first
+        };
+        let wasm_profile = p.opt("wasm-profile").map(|pr| parse_wasi_profile(c, pr)).transpose()?.or(base.wasm_profile);
+        let mut env_allow = base.env_allow;
+        env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
+        let mut env = Vec::new();
+        parse_wasi_env_specs(c, p.vals_iter("env"), &mut env)?;
+        let mut preopened_dirs = base.wasm_preopened_dirs;
+        parse_wasi_dir_specs(c, p.vals_iter("dir"), &mut preopened_dirs)?;
+        let trust_keys = p.trust_keys(base.trust_keys);
+        let allow_unsigned_wasm = base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm");
+        return Ok(CliAction::RunWasm(RunWasmOptions { wasm_path, guest_args: p.guest_args, wasm_profile, wasm_manifest, env_allow, env, preopened_dirs, trust_keys, allow_unsigned_wasm }));
+      }
+      ensure(p.vals_iter("env").next().is_none(), || syn(c, "option `--env` is only supported when running a standalone `.wasm` component"))?;
       let env = p.env(c)?;
       let mut config = apply_worker(c, &p, base)?;
       config.env = env.clone();
@@ -897,6 +937,6 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 }
 
 mod helpers;
-use helpers::{apply_worker, format_invalid_choice, parse_for_spec, posint};
+use helpers::{apply_worker, format_invalid_choice, parse_for_spec, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint};
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_wasi_guest_path, validate_wasi_dir_paths};
