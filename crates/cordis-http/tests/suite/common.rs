@@ -324,6 +324,47 @@ pub(crate) async fn spawn_connect_proxy(expected_auth: Option<String>) -> (TestS
   (server, seen)
 }
 
+pub(crate) async fn spawn_minimal_socks5_relay() -> TestServer {
+  spawn_raw_server(|mut client| async move {
+    let mut hdr = [0u8; 2];
+    if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+      return;
+    }
+    let mut methods = vec![0u8; usize::from(hdr[1])];
+    if client.read_exact(&mut methods).await.is_err() || client.write_all(&[0x05, 0x00]).await.is_err() {
+      return;
+    }
+    let mut req = [0u8; 4];
+    if client.read_exact(&mut req).await.is_err() || req[0] != 0x05 || req[1] != 0x01 {
+      return;
+    }
+    let target: SocketAddr = match req[3] {
+      0x01 => {
+        let mut b = [0u8; 6];
+        if client.read_exact(&mut b).await.is_err() {
+          return;
+        }
+        SocketAddr::from((std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]), u16::from_be_bytes([b[4], b[5]])))
+      }
+      0x04 => {
+        let mut b = [0u8; 18];
+        if client.read_exact(&mut b).await.is_err() {
+          return;
+        }
+        let ip: [u8; 16] = b[..16].try_into().unwrap();
+        SocketAddr::from((std::net::Ipv6Addr::from(ip), u16::from_be_bytes([b[16], b[17]])))
+      }
+      _ => return,
+    };
+    let Ok(mut upstream) = TcpStream::connect(target).await else { return };
+    if client.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await.is_err() {
+      return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+  })
+  .await
+}
+
 macro_rules! http_test {
   ($(#[$meta:meta])* $name:ident, $body:block) => {
     $(#[$meta])* #[tokio::test] async fn $name() { let _tls_guard = crate::common::tls_cache_read_guard().await; $body }

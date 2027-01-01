@@ -652,17 +652,73 @@ async fn cli_provenance_flags_native_runtime_boot_and_witness_keygen() {
     .expect("disallowed builder must fail boot");
   assert!(wrong_builder_err.to_string().contains("builder") || wrong_builder_err.to_string().contains("provenance"), "unexpected error: {wrong_builder_err}");
 
+  // 2b2. Disallowed buildType against a valid builder fails closed at boot.
+  let wrong_bt_err = NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec!["https://cordis.dev/build/other/v2".into()]), &log_svc.logger("cordis"), boot_opts())
+    .await
+    .err()
+    .expect("disallowed buildType must fail boot");
+  assert!(wrong_bt_err.to_string().contains("build") || wrong_bt_err.to_string().contains("provenance"), "unexpected error: {wrong_bt_err}");
+
+  // 2b3. Implicit activation when require_provenance is false: setting only provenance_builders or only provenance_build_types enforces provenance.
+  let implicit_builder_cfg = WorkerConfig {
+    path: ps(&cfg_path),
+    trust_keys: vec![ps(wasm_kg.trust_store_path.as_ref().unwrap())],
+    require_provenance: false,
+    provenance_builders: vec![builder_id.into()],
+    ..Default::default()
+  };
+  let rt = NativeRuntime::boot(&implicit_builder_cfg, &log_svc.logger("cordis"), boot_opts()).await.expect("implicit builder allowlist must accept matching provenance");
+  rt.shutdown().await;
+  let implicit_builder_bad = WorkerConfig { provenance_builders: vec!["https://other-ci.example.com/v2".into()], ..implicit_builder_cfg.clone() };
+  let err = NativeRuntime::boot(&implicit_builder_bad, &log_svc.logger("cordis"), boot_opts()).await.err().expect("implicit builder allowlist must reject mismatched builder");
+  assert!(err.to_string().contains("builder") || err.to_string().contains("provenance"), "unexpected error: {err}");
+
+  let implicit_bt_cfg = WorkerConfig {
+    path: ps(&cfg_path),
+    trust_keys: vec![ps(wasm_kg.trust_store_path.as_ref().unwrap())],
+    require_provenance: false,
+    provenance_build_types: vec![build_type.into()],
+    ..Default::default()
+  };
+  let rt = NativeRuntime::boot(&implicit_bt_cfg, &log_svc.logger("cordis"), boot_opts()).await.expect("implicit buildType allowlist must accept matching provenance");
+  rt.shutdown().await;
+  let implicit_bt_bad = WorkerConfig { provenance_build_types: vec!["https://cordis.dev/build/other/v2".into()], ..implicit_bt_cfg.clone() };
+  let err = NativeRuntime::boot(&implicit_bt_bad, &log_svc.logger("cordis"), boot_opts()).await.err().expect("implicit buildType allowlist must reject mismatched buildType");
+  assert!(err.to_string().contains("build") || err.to_string().contains("provenance"), "unexpected error: {err}");
+
+  // 2b4. require_provenance: true with empty allowlists accepts a valid sidecar and fails closed when missing.
+  let rt = NativeRuntime::boot(&boot_cfg(Vec::new(), Vec::new()), &log_svc.logger("cordis"), boot_opts()).await.expect("require_provenance with empty allowlists must accept valid sidecar");
+  rt.shutdown().await;
+
   // 2c. Tampered sidecar fails closed at boot.
   std::fs::write(&prov_path, b"{\"payloadType\":\"tampered\",\"payload\":\"\",\"signatures\":[]}").unwrap();
   let tampered_err =
     NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts()).await.err().expect("tampered provenance sidecar must fail boot");
   assert!(tampered_err.to_string().contains("provenance") || tampered_err.to_string().contains("DSSE") || tampered_err.to_string().contains("signature"), "unexpected error: {tampered_err}");
 
-  // 2d. Missing sidecar fails closed at boot.
+  // 2d. Missing sidecar fails closed at boot (both with allowlists and with empty allowlists).
   std::fs::remove_file(&prov_path).unwrap();
   let missing_err =
     NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts()).await.err().expect("missing provenance sidecar must fail boot");
   assert!(missing_err.to_string().contains("provenance"), "unexpected error: {missing_err}");
+  let missing_empty_err =
+    NativeRuntime::boot(&boot_cfg(Vec::new(), Vec::new()), &log_svc.logger("cordis"), boot_opts()).await.err().expect("missing provenance sidecar with empty allowlists must fail boot");
+  assert!(missing_empty_err.to_string().contains("provenance"), "unexpected error: {missing_empty_err}");
+
+  // 2e. Symlink-escaping provenance sidecar fails closed on Unix.
+  #[cfg(unix)]
+  {
+    let outside = TestProject::new("cli-boot-provenance-outside");
+    let outside_prov = outside.write_file("escaped.intoto.json", &valid_prov_bytes);
+    std::os::unix::fs::symlink(&outside_prov, &prov_path).unwrap();
+    let symlink_err = NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts())
+      .await
+      .err()
+      .expect("symlink-escaping provenance sidecar must fail closed");
+    let err_str = symlink_err.to_string();
+    assert!(err_str.contains("symlink") || err_str.contains("provenance") || err_str.contains("capability"), "unexpected symlink error: {err_str}");
+    std::fs::remove_file(&prov_path).unwrap();
+  }
   std::fs::write(&prov_path, &valid_prov_bytes).unwrap();
 
   // 3. `cordis keygen --role witness` creates a valid KeyRoles::WITNESS trust store accepted by `cordis verify-ledger`.

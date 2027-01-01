@@ -397,3 +397,105 @@ async fn sse_compressed_event_stream_exempts_default_limit_and_enforces_ratio() 
   srv.await.unwrap();
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn sse_differential_random_chunk_splits_match_single_buffer() {
+  struct SplitMix64(u64);
+  impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+    fn next_range(&mut self, upper: usize) -> usize {
+      (self.next_u64() as usize) % upper
+    }
+  }
+
+  let seed = std::env::var("CORDIS_DIFF_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0x55E0_D1FF_2026_0401);
+  let mut rng = SplitMix64(seed);
+  let eols = ["\n", "\r\n", "\r"];
+  let words = ["alpha", "héllo", "🌍", "世界", "a:b:c", " leading", "\ttab", ""];
+
+  for case in 0..600usize {
+    let mut raw = String::new();
+    if rng.next_range(2) == 0 {
+      raw.push('\u{FEFF}');
+    }
+    let blocks = 1 + rng.next_range(6);
+    for b in 0..blocks {
+      let eol = eols[rng.next_range(eols.len())];
+      if rng.next_range(3) == 0 {
+        raw.push_str(": comment ");
+        raw.push_str(words[rng.next_range(words.len())]);
+        raw.push_str(eol);
+      }
+      match rng.next_range(4) {
+        0 => raw.push_str(&format!("event: ev-{b}{eol}")),
+        1 => raw.push_str(&format!("event:{eol}")),
+        _ => {}
+      }
+      match rng.next_range(4) {
+        0 => raw.push_str(&format!("id: id-{case}-{b}{eol}")),
+        1 => raw.push_str(&format!("id: bad\0id{eol}")),
+        2 => raw.push_str(&format!("id:{eol}")),
+        _ => {}
+      }
+      match rng.next_range(4) {
+        0 => raw.push_str(&format!("retry: {}{eol}", rng.next_range(10_000))),
+        1 => raw.push_str(&format!("retry: -1{eol}")),
+        2 => raw.push_str(&format!("retry: 12ms{eol}")),
+        _ => {}
+      }
+      let data_lines = rng.next_range(4);
+      for _ in 0..data_lines {
+        let eol_d = eols[rng.next_range(eols.len())];
+        match rng.next_range(3) {
+          0 => raw.push_str(&format!("data: {}{eol_d}", words[rng.next_range(words.len())])),
+          1 => raw.push_str(&format!("data:{}{eol_d}", words[rng.next_range(words.len())])),
+          _ => raw.push_str(&format!("data{eol_d}")),
+        }
+      }
+      if rng.next_range(3) == 0 {
+        raw.push_str(&format!("x-ignored: val{eol}"));
+      }
+      raw.push_str(eols[rng.next_range(eols.len())]);
+    }
+    if rng.next_range(2) == 0 {
+      raw.push_str("data: trailing-without-blank-line\n");
+    }
+
+    let mut ref_sse = HttpResponse::new(200, "OK", raw.clone()).sse();
+    let mut ref_events = Vec::new();
+    while let Some(ev) = ref_sse.next_event().await {
+      ref_events.push(ev.unwrap_or_else(|e| panic!("seed={seed} case={case} ref error: {e}")));
+    }
+    let ref_last_id = ref_sse.last_event_id().map(str::to_owned);
+    let ref_retry = ref_sse.retry_ms();
+
+    let bytes = raw.as_bytes();
+    let mut chunks: Vec<Result<Bytes, HttpError>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+      if rng.next_range(5) == 0 {
+        chunks.push(Ok(Bytes::new()));
+      }
+      let max_step = (bytes.len() - pos).min(11);
+      let step = 1 + rng.next_range(max_step);
+      chunks.push(Ok(Bytes::copy_from_slice(&bytes[pos..pos + step])));
+      pos += step;
+    }
+
+    let mut split_sse = sse_response_from_chunks(chunks).sse();
+    let mut split_events = Vec::new();
+    while let Some(ev) = split_sse.next_event().await {
+      split_events.push(ev.unwrap_or_else(|e| panic!("seed={seed} case={case} split error: {e}")));
+    }
+    assert_eq!(split_events, ref_events, "SSE event mismatch for seed={seed} case={case}");
+    assert_eq!(split_sse.last_event_id().map(str::to_owned), ref_last_id, "SSE last_event_id mismatch for seed={seed} case={case}");
+    assert_eq!(split_sse.retry_ms(), ref_retry, "SSE retry_ms mismatch for seed={seed} case={case}");
+  }
+}

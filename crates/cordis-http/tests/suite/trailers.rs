@@ -1629,3 +1629,136 @@ async fn http1_framing_single_read_and_split_read_parity() {
     srv.abort();
   }
 }
+
+#[tokio::test]
+async fn http1_chunked_and_trailer_framing_differential_random_splits_match_single_buffer() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+
+  struct SplitMix64(u64);
+  impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+      self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+      let mut z = self.0;
+      z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+      z ^ (z >> 31)
+    }
+    fn next_range(&mut self, upper: usize) -> usize {
+      (self.next_u64() as usize) % upper
+    }
+  }
+
+  let seed = std::env::var("CORDIS_DIFF_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0x7A11_E4D1_FF00_0500);
+  let mut rng = SplitMix64(seed);
+  const CASES: usize = 512;
+
+  struct CaseSpec {
+    wire: Vec<u8>,
+    split_sizes: Vec<usize>,
+    expected_body: Vec<u8>,
+    expected_trailers: Vec<(String, String)>,
+  }
+
+  let mut cases = Vec::with_capacity(CASES);
+  let trailer_names = ["x-checksum", "x-seq", "x-multi", "x-trace"];
+  for idx in 0..CASES {
+    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let mut expected_body = Vec::new();
+    let chunk_count = 1 + rng.next_range(5);
+    for c in 0..chunk_count {
+      let len = 1 + rng.next_range(64);
+      let mut chunk = vec![0u8; len];
+      for b in &mut chunk {
+        *b = b'a' + (rng.next_range(26) as u8);
+      }
+      expected_body.extend_from_slice(&chunk);
+      let ext = if rng.next_range(3) == 0 { format!(";ext={c}") } else { String::new() };
+      let size_line = if rng.next_range(2) == 0 { format!("{len:x}{ext}\r\n") } else { format!("{len:X}{ext}\r\n") };
+      wire.extend_from_slice(size_line.as_bytes());
+      wire.extend_from_slice(&chunk);
+      wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n");
+    let tr_count = rng.next_range(4);
+    let mut expected_trailers = Vec::with_capacity(tr_count);
+    for t in 0..tr_count {
+      let name = trailer_names[rng.next_range(trailer_names.len())];
+      let val = format!("v-{idx}-{t}");
+      let ows = if rng.next_range(2) == 0 { " " } else { "  " };
+      wire.extend_from_slice(format!("{name}:{ows}{val} \r\n").as_bytes());
+      expected_trailers.push((name.to_owned(), val));
+    }
+    wire.extend_from_slice(b"\r\n");
+    expected_trailers.sort();
+
+    let mut split_sizes = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+      let rem = wire.len() - pos;
+      let step = if rng.next_range(3) == 0 { 1 + rng.next_range(rem.min(5)) } else { 1 + rng.next_range(rem.min(23)) };
+      split_sizes.push(step);
+      pos += step;
+    }
+    cases.push(CaseSpec { wire, split_sizes, expected_body, expected_trailers });
+  }
+
+  let server_cases: Vec<(Vec<u8>, Vec<usize>)> = cases.iter().map(|c| (c.wire.clone(), c.split_sizes.clone())).collect();
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind diff trailer server");
+  let port = listener.local_addr().unwrap().port();
+  let server_task = tokio::spawn(async move {
+    let mut idx = 0usize;
+    while idx < server_cases.len() {
+      let (mut sock, _) = listener.accept().await.expect("accept diff client");
+      let _ = sock.set_nodelay(true);
+      let mut leftover = Vec::new();
+      while idx < server_cases.len() {
+        let Some((req_line, _, _)) = crate::common::read_http_request(&mut sock, &mut leftover).await else { break };
+        let path = request_path(&req_line);
+        let (wire, splits) = &server_cases[idx];
+        if path.starts_with("/single/") {
+          sock.write_all(wire).await.expect("write single-buffer response");
+        } else {
+          let mut off = 0usize;
+          for &step in splits {
+            sock.write_all(&wire[off..off + step]).await.expect("write split fragment");
+            off += step;
+          }
+          idx += 1;
+        }
+      }
+    }
+  });
+
+  let transport = Arc::new(single_worker_transport());
+  let (_ctx, http) = http_with_transport(HttpConfig::default(), Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>);
+  let collect_trailers = |hdrs: Option<HttpHeaders>| -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(h) = hdrs {
+      for (k, v) in h.iter() {
+        out.push((k.to_ascii_lowercase(), v.to_owned()));
+      }
+    }
+    out.sort();
+    out
+  };
+
+  for (idx, spec) in cases.iter().enumerate() {
+    let r_single = http.get(format!("http://127.0.0.1:{port}/single/{idx}")).send().await.unwrap_or_else(|e| panic!("seed={seed} case={idx} single send failed: {e}"));
+    let tr_single_fut = r_single.take_trailers_receiver().expect("single trailers receiver");
+    let body_single = r_single.bytes().await.unwrap_or_else(|e| panic!("seed={seed} case={idx} single body failed: {e}"));
+    let tr_single = collect_trailers(tr_single_fut.await.unwrap_or_else(|e| panic!("seed={seed} case={idx} single trailers failed: {e}")));
+
+    let r_split = http.get(format!("http://127.0.0.1:{port}/split/{idx}")).send().await.unwrap_or_else(|e| panic!("seed={seed} case={idx} split send failed: {e}"));
+    let tr_split_fut = r_split.take_trailers_receiver().expect("split trailers receiver");
+    let body_split = r_split.bytes().await.unwrap_or_else(|e| panic!("seed={seed} case={idx} split body failed: {e}"));
+    let tr_split = collect_trailers(tr_split_fut.await.unwrap_or_else(|e| panic!("seed={seed} case={idx} split trailers failed: {e}")));
+
+    assert_eq!(body_single.as_ref(), spec.expected_body.as_slice(), "single body mismatch seed={seed} case={idx}");
+    assert_eq!(body_split.as_ref(), body_single.as_ref(), "split vs single body mismatch seed={seed} case={idx}");
+    assert_eq!(tr_single, spec.expected_trailers, "single trailers mismatch seed={seed} case={idx}");
+    assert_eq!(tr_split, tr_single, "split vs single trailers mismatch seed={seed} case={idx}");
+  }
+
+  assert_eq!(transport.pending_trailers_len(), 0, "differential chunked+trailer test must not leak trailer slots");
+  server_task.await.expect("diff trailer server task");
+}

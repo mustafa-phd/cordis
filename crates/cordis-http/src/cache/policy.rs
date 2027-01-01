@@ -35,12 +35,12 @@ pub(crate) fn is_unsafe_method(method: &str) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_heuristically_cacheable_status(status: u16) -> bool {
+fn is_heuristically_cacheable_status(status: u16) -> bool {
   matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 404 | 405 | 410 | 414 | 501)
 }
 
 #[inline]
-pub(crate) fn is_event_stream_headers(headers: &HttpHeaders) -> bool {
+fn is_event_stream_headers(headers: &HttpHeaders) -> bool {
   headers.get("content-type").and_then(|v| v.split(';').next()).is_some_and(|m| m.trim_ascii().eq_ignore_ascii_case("text/event-stream"))
 }
 
@@ -168,14 +168,14 @@ pub(crate) fn extract_vary_values(req_headers: &HttpHeaders, vary_names: &[Strin
   vary_names.iter().map(|name| (name.clone(), req_headers.get_joined(name).map_or_else(String::new, |v| v.trim_ascii().to_owned()))).collect()
 }
 
-pub(crate) fn vary_matches(req_headers: &HttpHeaders, stored_vary: &[(String, String)]) -> bool {
+pub(super) fn vary_matches(req_headers: &HttpHeaders, stored_vary: &[(String, String)]) -> bool {
   stored_vary.iter().all(|(name, expected)| match req_headers.get_joined(name) {
     Some(actual) => actual.trim_ascii() == expected.as_str(),
     None => expected.is_empty(),
   })
 }
 
-pub(crate) fn parse_http_date_secs(raw: &str) -> Option<u64> {
+fn parse_http_date_secs(raw: &str) -> Option<u64> {
   let st = httpdate::parse_http_date(raw.trim_ascii()).ok()?;
   st.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
@@ -257,16 +257,6 @@ pub(crate) fn evaluate_freshness(req_cc: &CacheControl, resp_cc: &CacheControl, 
 
 fn is_skip_on_304_merge(name: &str) -> bool {
   matches!(name, "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length" | "content-encoding")
-    || name.eq_ignore_ascii_case("connection")
-    || name.eq_ignore_ascii_case("keep-alive")
-    || name.eq_ignore_ascii_case("proxy-authenticate")
-    || name.eq_ignore_ascii_case("proxy-authorization")
-    || name.eq_ignore_ascii_case("te")
-    || name.eq_ignore_ascii_case("trailer")
-    || name.eq_ignore_ascii_case("transfer-encoding")
-    || name.eq_ignore_ascii_case("upgrade")
-    || name.eq_ignore_ascii_case("content-length")
-    || name.eq_ignore_ascii_case("content-encoding")
 }
 
 /// Merges HTTP 304 Not Modified response headers onto a stored entry's headers per RFC 9111 §3.2.

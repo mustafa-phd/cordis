@@ -966,12 +966,9 @@ async fn supervisor_worker_helper() {
   write_frame(&mut stream, &IpcMessage::Start(StartPayload { daemon: bootstrap.config.daemon.clone() }), DEFAULT_MAX_FRAME_SIZE).await.unwrap();
   match mode.as_str() {
     "heartbeat_keepalive" => {
-      let mut tick = tokio::time::interval(Duration::from_millis(80));
-      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      tick.tick().await;
       for i in 1..=5u64 {
-        tick.tick().await;
-        write_frame(&mut stream, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: i * 80 }), DEFAULT_MAX_FRAME_SIZE).await.unwrap();
+        tokio::task::yield_now().await;
+        write_frame(&mut stream, &IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: i * 10 }), DEFAULT_MAX_FRAME_SIZE).await.unwrap();
       }
       write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: None, reason: Some("keepalive complete".into()) }), DEFAULT_MAX_FRAME_SIZE).await.unwrap();
     }

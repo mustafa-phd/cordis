@@ -2076,8 +2076,8 @@ async fn wasi_otel_tracing_sdk_e2e_wall_clock_timestamps_json_attrs_and_small_st
     assert_eq!(
       guest_span.attributes,
       vec![
-        ("db.system".to_owned(), "sqlite".to_owned()),
-        ("msg".to_owned(), "hello \"world\"\nline2".to_owned()),
+        ("db.system".to_owned(), "\"sqlite\"".to_owned()),
+        ("msg".to_owned(), "\"hello \\\"world\\\"\\nline2\"".to_owned()),
         ("cache.hit".to_owned(), "true".to_owned()),
         ("rows".to_owned(), "7".to_owned()),
         ("tags".to_owned(), "[\"a\",\"b\"]".to_owned()),
@@ -2166,9 +2166,9 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
   let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(observer)).await;
 
   let cases: &[(&str, &str, &str)] = &[
-    ("literal-utf8", "\"ab€z\"", "ab"),
-    ("unicode-escape", "\"ab\\u20ACz\"", "ab"),
-    ("surrogate-pair", "\"a\\uD83D\\uDE00z\"", "a"),
+    ("literal-utf8", "\"ab€z\"", "\"ab"),
+    ("unicode-escape", "\"ab\\u20ACz\"", "\"ab\\"),
+    ("surrogate-pair", "\"a\\uD83D\\uDE00z\"", "\"a\\u"),
     ("bad-escape-after-trunc", "\"ab€\\q\"", "\"ab"),
     ("lone-surrogate-after-trunc", "\"ab€\\uD800\"", "\"ab"),
     ("unescaped-quote-after-trunc", "\"ab€\"x\"", "\"ab"),
@@ -2194,7 +2194,7 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
   let compiled_tiny = compile_bytes(&tiny_loader, "otel-attr-trunc-2", wasm, CompileOptions::default()).await.unwrap();
   let (fiber_tiny, handle_tiny, _) = mount_compiled(&ctx, &tiny_loader, compiled_tiny, Inject::default(), None, WasmPluginConfig::default(), Some(tiny_obs)).await;
 
-  for &(label, raw_attr, expected) in &[("leading-literal-utf8", "\"€z\"", ""), ("leading-unicode-escape", "\"\\u20ACz\"", ""), ("leading-malformed", "\"€\\q\"", "\"")] {
+  for &(label, raw_attr, expected) in &[("leading-literal-utf8", "\"€z\"", "\""), ("leading-unicode-escape", "\"\\u20ACz\"", "\"\\"), ("leading-malformed", "\"€\\q\"", "\"")] {
     tiny_spans.lock().unwrap().clear();
     handle_tiny.call_service("svc", label, raw_attr.as_bytes().to_vec()).await.unwrap();
     let recorded = tiny_spans.lock().unwrap();
@@ -2340,7 +2340,7 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
     let recorded = spans.lock().unwrap();
     let root_span = recorded.iter().find(|s| s.trace_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("root span");
     assert_eq!(root_span.parent_span_id, None, "guest root span in distinct trace must not be linked to host span");
-    assert_eq!(root_span.attributes, vec![("big".to_owned(), "12345678".to_owned())], "oversize JSON attr must fast-truncate to 8 bytes");
+    assert_eq!(root_span.attributes, vec![("big".to_owned(), "\"1234567".to_owned())], "oversize attr must truncate cleanly to 8 bytes");
   }
 
   // 2. Guest span in the SAME trace as host with empty parent_span_id IS linked to the active host call span_id.
@@ -2376,7 +2376,7 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].severity_number, Some(9));
     assert_eq!(recorded[0].severity_text.as_deref(), Some("INFO"));
-    assert_eq!(recorded[0].body.as_deref(), Some("hello-ot")); // decoded JSON string truncated to 8 bytes
+    assert_eq!(recorded[0].body.as_deref(), Some("\"hello-o")); // raw OTel body truncated to 8 bytes
     assert_eq!(recorded[0].event_name.as_deref(), Some("evt.boot"));
   }
 

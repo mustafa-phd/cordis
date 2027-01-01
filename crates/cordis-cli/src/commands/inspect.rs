@@ -45,23 +45,18 @@ pub fn format_inspect_text(out: &InspectOutput) -> String {
   let _ = writeln!(s, "World     : {}", out.inspection.world);
   let _ = writeln!(s, "Digest    : {}", out.inspection.digest.to_hex());
 
-  if out.inspection.imports.is_empty() {
-    let _ = writeln!(s, "Imports   : (none)");
-  } else {
-    let _ = writeln!(s, "Imports ({}):", out.inspection.imports.len());
-    for imp in &out.inspection.imports {
-      let _ = writeln!(s, "  - {} ({})", imp.name, imp.kind);
+  let write_items = |s: &mut String, label: &str, items: &[cordis_package_wasm::WasmComponentInterface]| {
+    if items.is_empty() {
+      let _ = writeln!(s, "{label:<10}: (none)");
+    } else {
+      let _ = writeln!(s, "{label} ({}):", items.len());
+      for item in items {
+        let _ = writeln!(s, "  - {} ({})", item.name, item.kind);
+      }
     }
-  }
-
-  if out.inspection.exports.is_empty() {
-    let _ = writeln!(s, "Exports   : (none)");
-  } else {
-    let _ = writeln!(s, "Exports ({}):", out.inspection.exports.len());
-    for exp in &out.inspection.exports {
-      let _ = writeln!(s, "  - {} ({})", exp.name, exp.kind);
-    }
-  }
+  };
+  write_items(&mut s, "Imports", &out.inspection.imports);
+  write_items(&mut s, "Exports", &out.inspection.exports);
 
   if out.inspection.inferred_capabilities.is_empty() {
     let _ = writeln!(s, "Capabilities: (none)");

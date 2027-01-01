@@ -1753,8 +1753,12 @@ fn wal_sigkill_child_worker() {
   let mut stdout = std::io::stdout().lock();
 
   match mode.as_str() {
-    "append" => {
-      let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
+    "append" | "append_sync" => {
+      let mut wal = PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX);
+      if mode == "append_sync" {
+        wal = wal.with_sync_on_write(true);
+      }
+      let wal = Arc::new(wal);
       let kv = KvStore::new().with_backend(wal).expect("child attach WAL");
       for i in 0..10_000usize {
         let payload_len = 64 + ((i * 137) % 4096);
@@ -1785,6 +1789,31 @@ fn wal_sigkill_child_worker() {
         let _ = writeln!(stdout, "ACK {i}");
         let _ = stdout.flush();
       }
+    }
+    "group_commit" => {
+      drop(stdout);
+      let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX).with_sync_on_write(true));
+      let kv = Arc::new(KvStore::new().with_backend(wal).expect("child attach WAL"));
+      let out_mu = Arc::new(std::sync::Mutex::new(std::io::stdout()));
+      let barrier = Arc::new(std::sync::Barrier::new(4));
+      std::thread::scope(|s| {
+        for tid in 0..4usize {
+          let kv = Arc::clone(&kv);
+          let out_mu = Arc::clone(&out_mu);
+          let barrier = Arc::clone(&barrier);
+          s.spawn(move || {
+            barrier.wait();
+            for seq in 0..5_000usize {
+              let key = format!("gc_{tid}_{seq:05}");
+              let val = format!("val-{tid}-{seq:05}").into_bytes();
+              kv.set("app".to_owned(), key, val, None).expect("child group_commit set");
+              let mut guard = out_mu.lock().unwrap();
+              let _ = writeln!(guard, "GC {tid} {seq}");
+              let _ = guard.flush();
+            }
+          });
+        }
+      });
     }
     "compact" => {
       let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX));
@@ -2008,10 +2037,10 @@ fn wal_sigkill_mid_compaction_preserves_atomic_committed_state() {
     assert_ne!(committed_round, usize::MAX, "attempt {attempt}: child must complete at least one compaction round before SIGKILL");
     assert!(committed_round >= target_round);
 
-    // Inspect orphan temp files left by SIGKILL without deleting them before recovery.
-    let pre_recovery_temps = collect_wal_temp_files(&attempt_dir, "compact.wal", &format!("compact attempt {attempt} post-kill"));
-
+    // Startup recovery must sweep all crash-orphaned compaction temp files automatically without manual deletion.
     let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen compacted WAL after SIGKILL"));
+    let immediately_after_open_temps = collect_wal_temp_files(&attempt_dir, "compact.wal", &format!("compact attempt {attempt} immediately after open"));
+    assert!(immediately_after_open_temps.is_empty(), "attempt {attempt}: PostcardWalBackend::open must sweep all crash-orphaned temp files, remaining: {immediately_after_open_temps:?}");
     let kv = KvStore::new().with_backend(wal).expect("replay compacted WAL after SIGKILL must succeed");
     for slot in 0..WAL_SIGKILL_COMPACT_SLOTS {
       let key = format!("slot_{slot:02}");
@@ -2029,14 +2058,129 @@ fn wal_sigkill_mid_compaction_preserves_atomic_committed_state() {
     drop(kv);
 
     let post_recovery_temps = collect_wal_temp_files(&attempt_dir, "compact.wal", &format!("compact attempt {attempt} post-recovery"));
-    let new_temps: Vec<_> = post_recovery_temps.difference(&pre_recovery_temps).collect();
-    assert!(new_temps.is_empty(), "attempt {attempt}: post-recovery compaction leaked new temp files: {new_temps:?}");
+    assert!(post_recovery_temps.is_empty(), "attempt {attempt}: post-recovery compaction leaked temp files: {post_recovery_temps:?}");
 
     let kv2 = KvStore::new().with_backend(Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen 2"))).expect("replay 2");
     assert_eq!(kv2.get("app", "after_compact_kill").as_deref(), Some(&b"ok"[..]));
   }
 
   assert!(observed_in_flight_compaction_tmp > 0, "expected to observe at least one active compaction temp file before SIGKILL");
+}
+
+#[cfg(unix)]
+#[test]
+fn wal_sigkill_sync_on_write_and_concurrent_group_commit_recover_cleanly() {
+  use std::io::{BufRead, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let tmp = TempDir::new("kv-wal-sigkill-sync-gc");
+
+  // 1. with_sync_on_write(true) subprocess SIGKILL recovery.
+  {
+    let sync_dir = tmp.path().join("sync_on_write");
+    std::fs::create_dir_all(&sync_dir).expect("create sync_on_write dir");
+    let wal_path = sync_dir.join("sync.wal");
+    let mut child = Command::new(&exe)
+      .arg("--exact")
+      .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--ignored")
+      .arg("--nocapture")
+      .env(WAL_SIGKILL_MODE_ENV, "append_sync")
+      .env(WAL_SIGKILL_PATH_ENV, &wal_path)
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .expect("spawn append_sync child");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut line = String::new();
+    let mut last_acked: Option<usize> = None;
+    loop {
+      line.clear();
+      if reader.read_line(&mut line).expect("read stdout") == 0 {
+        break;
+      }
+      if let Some(rest) = line.trim().strip_prefix("ACK ")
+        && let Ok(idx) = rest.parse::<usize>()
+      {
+        last_acked = Some(idx);
+        if idx >= 12 {
+          child.kill().expect("SIGKILL append_sync child");
+          break;
+        }
+      }
+    }
+    let status = child.wait().expect("wait append_sync child");
+    assert_eq!(status.signal(), Some(9), "append_sync child must terminate via SIGKILL (9), got {status:?}");
+    let acked = last_acked.expect("append_sync child must acknowledge writes before SIGKILL");
+    assert!(acked >= 12, "expected >= 12 acks, got {acked}");
+
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen sync.wal after SIGKILL"));
+    assert!(collect_wal_temp_files(&sync_dir, "sync.wal", "sync_on_write after open").is_empty());
+    let kv = KvStore::new().with_backend(wal).expect("replay sync.wal after SIGKILL");
+    for i in 0..=acked {
+      let key = format!("k{i:05}");
+      assert!(kv.get("app", &key).is_some(), "acknowledged sync_on_write key {key} missing after SIGKILL");
+      assert!(kv.get("app", &format!("del_{i:05}")).is_none(), "acknowledged deleted key del_{i:05} resurrected");
+    }
+  }
+
+  // 2. Concurrent group-commit subprocess SIGKILL recovery.
+  {
+    let gc_dir = tmp.path().join("group_commit");
+    std::fs::create_dir_all(&gc_dir).expect("create group_commit dir");
+    let wal_path = gc_dir.join("gc.wal");
+    let mut child = Command::new(&exe)
+      .arg("--exact")
+      .arg("kv_wal::wal_sigkill_child_worker")
+      .arg("--ignored")
+      .arg("--nocapture")
+      .env(WAL_SIGKILL_MODE_ENV, "group_commit")
+      .env(WAL_SIGKILL_PATH_ENV, &wal_path)
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .expect("spawn group_commit child");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut line = String::new();
+    let mut acked_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut per_thread = [0usize; 4];
+    loop {
+      line.clear();
+      if reader.read_line(&mut line).expect("read stdout") == 0 {
+        break;
+      }
+      if let Some(rest) = line.trim().strip_prefix("GC ") {
+        let mut parts = rest.split_whitespace();
+        if let (Some(t), Some(s)) = (parts.next().and_then(|v| v.parse::<usize>().ok()), parts.next().and_then(|v| v.parse::<usize>().ok()))
+          && t < 4
+        {
+          acked_pairs.push((t, s));
+          per_thread[t] += 1;
+          if per_thread.iter().all(|&c| c >= 8) {
+            child.kill().expect("SIGKILL group_commit child");
+            break;
+          }
+        }
+      }
+    }
+    let status = child.wait().expect("wait group_commit child");
+    assert_eq!(status.signal(), Some(9), "group_commit child must terminate via SIGKILL (9), got {status:?}");
+    assert!(per_thread.iter().all(|&c| c >= 8), "all 4 group-commit threads must acknowledge writes before SIGKILL: {per_thread:?}");
+
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen gc.wal after SIGKILL"));
+    assert!(collect_wal_temp_files(&gc_dir, "gc.wal", "group_commit after open").is_empty());
+    let kv = KvStore::new().with_backend(wal).expect("replay gc.wal after SIGKILL");
+    for (tid, seq) in &acked_pairs {
+      let key = format!("gc_{tid}_{seq:05}");
+      let expected = format!("val-{tid}-{seq:05}").into_bytes();
+      let got = kv.get("app", &key).unwrap_or_else(|| panic!("acknowledged group-commit key {key} missing after SIGKILL"));
+      assert_eq!(got, expected, "value corruption for group-commit key {key}");
+    }
+  }
 }
 
 struct SplitMix64(u64);

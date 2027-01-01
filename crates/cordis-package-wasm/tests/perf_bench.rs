@@ -521,7 +521,8 @@ fn build_sdk_bench_component(crate_name: &str, lib_rs: &str) -> Vec<u8> {
 
   assert!(common::has_wasm32_wasip2_target(), "wasm32-wasip2 target is required");
   let sdk_path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir").join("cordis-package-sdk");
-  let target_dir = std::env::temp_dir().join("cordis-wasm-sdk-perf-bench-target");
+  let target_tmp = common::TempDir::new("cordis-wasm-sdk-perf-bench-target");
+  let target_dir = target_tmp.path().to_path_buf();
 
   let dir = common::TempDir::new(crate_name);
   let src_dir = dir.path().join("src");

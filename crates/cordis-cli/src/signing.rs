@@ -825,6 +825,12 @@ fn sign_and_write_ledger_checkpoint(
     tile_dir,
   })
 }
+fn cosign_with_witness_store<S: cordis_integrity::WitnessStateStore>(
+  wsk: MlDsa65SecretKey, w_name: String, log_cfg: WitnessLogConfig, store: S, ledger: &IntegrityLedger, base_cp: &LedgerCheckpoint, origin: &str,
+) -> Result<cordis_integrity::WitnessCosignature, String> {
+  let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;
+  cosign_checkpoint_with_witness(&witness, ledger, base_cp, origin)
+}
 pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String> {
   ensure(o.witness_names.is_empty() || o.witness_names.len() == o.witness_keys.len(), || "`--witness-name` count must match `--witness-key` count".to_owned())?;
   ensure(o.witness_store.is_none() || !o.witness_keys.is_empty(), || "`--witness-store` requires at least one `--witness-key <path>`".to_owned())?;
@@ -840,11 +846,9 @@ pub fn run_sign_ledger(o: &SignLedgerOptions) -> Result<SignLedgerOutput, String
       let cosig = if let Some(ref store_dir) = o.witness_store {
         let dir = if o.witness_keys.len() == 1 { PathBuf::from(store_dir) } else { Path::new(store_dir).join(wsk.key_id().to_hex()) };
         let store = PosixWitnessStore::new(&dir).map_err(|e| format!("open witness store {}: {e}", dir.display()))?;
-        let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], store).map_err(|e| format!("init witness: {e}"))?;
-        cosign_checkpoint_with_witness(&witness, ledger, &base_cp, origin)?
+        cosign_with_witness_store(wsk, w_name, log_cfg, store, ledger, &base_cp, origin)?
       } else {
-        let witness = TlogWitness::from_logs(wsk, w_name, [log_cfg], MemoryWitnessStore::new()).map_err(|e| format!("init witness: {e}"))?;
-        cosign_checkpoint_with_witness(&witness, ledger, &base_cp, origin)?
+        cosign_with_witness_store(wsk, w_name, log_cfg, MemoryWitnessStore::new(), ledger, &base_cp, origin)?
       };
       cp.add_cosignature(cosig).map_err(|e| format!("attach witness cosignature: {e}"))?;
     }
@@ -870,62 +874,50 @@ fn run_verify_ledger_inner(ledger_path: &Path, explicit_sig_path: Option<&Path>,
   let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
   let origin = o.origin.as_deref().unwrap_or(DEFAULT_LEDGER_ORIGIN);
   let verify_cp = explicit_sig_path.is_some() || !o.trust_keys.is_empty() || o.min_witnesses > 0 || !o.witness_trust_keys.is_empty();
-  if !verify_cp {
-    let tiles_verified = if let Some(ref td) = o.tile_dir {
-      verify_ledger_tiles(&mut ledger, Path::new(td), None)?;
-      true
-    } else {
-      false
-    };
-    return Ok(VerifyLedgerOutput {
-      ledger_path: ledger_path.to_path_buf(),
-      signature_path: None,
-      origin: origin.to_owned(),
-      entry_count,
-      head_hash,
-      signer_key_id: None,
-      verified_witnesses: 0,
-      tiles_verified,
-    });
-  }
-  ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
-  let sp = explicit_sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
-  let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
-  let (store, now) = (load_trust_store_from_paths(&o.trust_keys, None)?, crate::trust::now_unix_secs("VerifyPolicy::at")?);
-  let witness_store = (!o.witness_trust_keys.is_empty()).then(|| load_witness_trust_store_from_paths(&o.witness_trust_keys)).transpose()?;
-  let mut policy = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(now);
-  if o.min_witnesses > 0 {
-    policy = policy.with_min_witnesses(o.min_witnesses);
-  }
-  if let Some(ref ws) = witness_store {
-    policy = policy.with_witness_store(ws);
-  }
-  if let Some(skew) = o.max_witness_skew {
-    policy = policy.with_max_witness_skew_secs(skew);
-  }
-  let map_cp_err = |e| match e {
-    cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
-    other => format!("verify checkpoint failed: {other}"),
-  };
-  let verified_witnesses = if o.min_witnesses > 0 || witness_store.is_some() {
-    ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy).map_err(map_cp_err)?.len()
+  let (signature_path, out_origin, cp_opt, verified_witnesses) = if !verify_cp {
+    (None, origin.to_owned(), None, 0)
   } else {
-    ledger.verify_checkpoint(&cp, &policy).map_err(map_cp_err)?;
-    0
+    ensure(!o.trust_keys.is_empty(), || "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned())?;
+    let sp = explicit_sig_path.map_or_else(|| LedgerCheckpoint::sidecar_path_for(ledger_path), Path::to_path_buf);
+    let cp = LedgerCheckpoint::from_postcard(&read_bounded_bytes(&sp, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("read checkpoint: {e}"))?).map_err(|e| format!("invalid checkpoint: {e}"))?;
+    let (store, now) = (load_trust_store_from_paths(&o.trust_keys, None)?, crate::trust::now_unix_secs("VerifyPolicy::at")?);
+    let witness_store = (!o.witness_trust_keys.is_empty()).then(|| load_witness_trust_store_from_paths(&o.witness_trust_keys)).transpose()?;
+    let mut policy = VerifyPolicy::with_trust_store(&store).with_origin(origin).at(now);
+    if o.min_witnesses > 0 {
+      policy = policy.with_min_witnesses(o.min_witnesses);
+    }
+    if let Some(ref ws) = witness_store {
+      policy = policy.with_witness_store(ws);
+    }
+    if let Some(skew) = o.max_witness_skew {
+      policy = policy.with_max_witness_skew_secs(skew);
+    }
+    let map_cp_err = |e| match e {
+      cordis_integrity::IntegrityError::UntrustedKey(id) => format!("checkpoint signed by untrusted key {id}"),
+      other => format!("verify checkpoint failed: {other}"),
+    };
+    let verified_witnesses = if o.min_witnesses > 0 || witness_store.is_some() {
+      ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy).map_err(map_cp_err)?.len()
+    } else {
+      ledger.verify_checkpoint(&cp, &policy).map_err(map_cp_err)?;
+      0
+    };
+    let out_origin = cp.origin.clone();
+    (Some(sp), out_origin, Some(cp), verified_witnesses)
   };
   let tiles_verified = if let Some(ref td) = o.tile_dir {
-    verify_ledger_tiles(&mut ledger, Path::new(td), Some(&cp))?;
+    verify_ledger_tiles(&mut ledger, Path::new(td), cp_opt.as_ref())?;
     true
   } else {
     false
   };
   Ok(VerifyLedgerOutput {
     ledger_path: ledger_path.to_path_buf(),
-    signature_path: Some(sp),
-    origin: cp.origin,
+    signature_path,
+    origin: out_origin,
     entry_count,
     head_hash,
-    signer_key_id: Some(cp.key_id),
+    signer_key_id: cp_opt.map(|cp| cp.key_id),
     verified_witnesses,
     tiles_verified,
   })

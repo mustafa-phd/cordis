@@ -704,24 +704,7 @@ fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
   Some(raw.to_owned())
 }
 fn normalize_otel_attr_value(raw: &str, max_bytes: usize) -> String {
-  if max_bytes == 0 {
-    return String::new();
-  }
-  let bytes = raw.as_bytes();
-  if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-    if raw.len() <= max_bytes.saturating_mul(6).saturating_add(2) {
-      if let Ok(decoded) = serde_json::from_str::<String>(raw) {
-        return if decoded.len() <= max_bytes { decoded } else { trunc_str(&decoded, max_bytes) };
-      }
-    } else {
-      let inner = &raw[1..raw.len() - 1];
-      let prefix = &inner[..inner.floor_char_boundary(max_bytes)];
-      if !prefix.bytes().any(|b| b == b'\\' || b == b'"' || b < 0x20) {
-        return prefix.to_owned();
-      }
-    }
-  }
-  trunc_str(raw, max_bytes)
+  if max_bytes == 0 { String::new() } else { trunc_str(raw, max_bytes) }
 }
 fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<U>,

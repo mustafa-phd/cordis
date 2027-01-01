@@ -42,43 +42,47 @@ async fn spawn_holding_server(max_conns: usize) -> (String, watch::Sender<bool>,
   })
   .await
 }
+async fn read_http_request_body(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+  let (raw, header_end) = read_http_headers(sock).await;
+  let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+  let mut body = raw[header_end..].to_vec();
+  let mut buf = [0u8; 4096];
+  if head.contains("transfer-encoding: chunked") {
+    while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+      let n = sock.read(&mut buf).await.expect("read chunked body");
+      if n == 0 {
+        break;
+      }
+      body.extend_from_slice(&buf[..n]);
+    }
+    let mut out = Vec::new();
+    let mut cur = body.as_slice();
+    while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
+      let sz = usize::from_str_radix(std::str::from_utf8(&cur[..pos]).expect("hex").trim(), 16).expect("hex size");
+      cur = &cur[pos + 2..];
+      if sz == 0 {
+        break;
+      }
+      out.extend_from_slice(&cur[..sz]);
+      cur = &cur[sz + 2..];
+    }
+    out
+  } else {
+    let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+    while body.len() < cl {
+      let n = sock.read(&mut buf).await.expect("read body");
+      if n == 0 {
+        break;
+      }
+      body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(cl);
+    body
+  }
+}
 async fn spawn_body_counter_server(prefix: &'static str) -> (String, tokio::task::JoinHandle<()>) {
   spawn_tcp_server(1, move |_, mut sock| async move {
-    let (raw, header_end) = read_http_headers(&mut sock).await;
-    let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
-    let mut body = raw[header_end..].to_vec();
-    let mut buf = [0u8; 4096];
-    let decoded_len = if head.contains("transfer-encoding: chunked") {
-      while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
-        let n = sock.read(&mut buf).await.expect("read chunked body");
-        if n == 0 {
-          break;
-        }
-        body.extend_from_slice(&buf[..n]);
-      }
-      let mut total = 0usize;
-      let mut cur = body.as_slice();
-      while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
-        let sz = usize::from_str_radix(std::str::from_utf8(&cur[..pos]).expect("hex").trim(), 16).expect("hex size");
-        cur = &cur[pos + 2..];
-        if sz == 0 {
-          break;
-        }
-        total += sz;
-        cur = &cur[sz + 2..];
-      }
-      total
-    } else {
-      let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-      while body.len() < cl {
-        let n = sock.read(&mut buf).await.expect("read body");
-        if n == 0 {
-          break;
-        }
-        body.extend_from_slice(&buf[..n]);
-      }
-      body.len()
-    };
+    let decoded_len = read_http_request_body(&mut sock).await.len();
     let reply = format!("{prefix}:{decoded_len}");
     let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
     sock.write_all(resp.as_bytes()).await.expect("write resp");
@@ -1937,42 +1941,7 @@ async fn wasi_http_outbound_connect_and_first_byte_timeout_budgeting() {
 async fn wasi_http_pre_handle_request_body_buffering_overflow_and_streaming() {
   async fn spawn_body_echo_server(max_conns: usize) -> (String, tokio::task::JoinHandle<()>) {
     spawn_tcp_server(max_conns, move |_, mut sock| async move {
-      let (raw, header_end) = read_http_headers(&mut sock).await;
-      let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
-      let mut body = raw[header_end..].to_vec();
-      let mut buf = [0u8; 4096];
-      let decoded = if head.contains("transfer-encoding: chunked") {
-        while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
-          let n = sock.read(&mut buf).await.expect("read chunked body");
-          if n == 0 {
-            break;
-          }
-          body.extend_from_slice(&buf[..n]);
-        }
-        let mut out = Vec::new();
-        let mut cur = body.as_slice();
-        while let Some(pos) = cur.windows(2).position(|w| w == b"\r\n") {
-          let sz = usize::from_str_radix(std::str::from_utf8(&cur[..pos]).expect("hex").trim(), 16).expect("hex size");
-          cur = &cur[pos + 2..];
-          if sz == 0 {
-            break;
-          }
-          out.extend_from_slice(&cur[..sz]);
-          cur = &cur[sz + 2..];
-        }
-        out
-      } else {
-        let cl = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-        while body.len() < cl {
-          let n = sock.read(&mut buf).await.expect("read body");
-          if n == 0 {
-            break;
-          }
-          body.extend_from_slice(&buf[..n]);
-        }
-        body.truncate(cl);
-        body
-      };
+      let decoded = read_http_request_body(&mut sock).await;
       let resp_head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", decoded.len());
       sock.write_all(resp_head.as_bytes()).await.expect("write resp head");
       sock.write_all(&decoded).await.expect("write resp body");

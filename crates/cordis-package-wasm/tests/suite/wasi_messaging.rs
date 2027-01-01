@@ -1684,3 +1684,141 @@ fn decl_wasm_manifest_schema_validates_messaging_topics_and_queue_group() {
     assert!(schema.validate(&invalid).is_err(), "expected invalid manifest schema for {invalid:?}");
   }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wasi_messaging_barrier_concurrent_queue_group_membership_churn() {
+  use cordis_package_wasm::{BrokerRequestOptions, MemoryMessagingBackend};
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use tokio::sync::Barrier;
+
+  let mem = Arc::new(MemoryMessagingBackend::new());
+  let conn_id = mem.connect("default").await.expect("connect");
+
+  // Pinned baseline handlers ensure every publish/request has an active delivery target
+  // while the churning queue groups rapidly subscribe and unsubscribe concurrently.
+  let baseline_pub_hits = Arc::new(AtomicUsize::new(0));
+  let bph = Arc::clone(&baseline_pub_hits);
+  let baseline_pub_sub = mem
+    .subscribe_handler_in_group("churn.*", "baseline-pub", move |_| {
+      bph.fetch_add(1, Ordering::Relaxed);
+      Box::pin(std::future::ready(Ok(())))
+    })
+    .expect("baseline pub sub");
+  let baseline_rpc_sub =
+    mem.register_request_handler_in_group("churn.rpc.*", "baseline-rpc", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"baseline".to_vec())])))).expect("baseline rpc sub");
+
+  let churn_pub_hits = Arc::new(AtomicUsize::new(0));
+  let churn_rpc_hits = Arc::new(AtomicUsize::new(0));
+  let churn_done = Arc::new(AtomicBool::new(false));
+  let post_churn_leaked_hits = Arc::new(AtomicUsize::new(0));
+
+  const CHURN_TASKS: usize = 4;
+  const PUB_TASKS: usize = 4;
+  const REQ_TASKS: usize = 4;
+  const PUBS_PER_TASK: usize = 60;
+  const REQS_PER_TASK: usize = 40;
+  const CHURN_ITERS: usize = 40;
+
+  let barrier = Arc::new(Barrier::new(CHURN_TASKS + PUB_TASKS + REQ_TASKS));
+  let mut handles = Vec::new();
+
+  for _ in 0..CHURN_TASKS {
+    let b = Arc::clone(&mem);
+    let bar = Arc::clone(&barrier);
+    let pub_hits = Arc::clone(&churn_pub_hits);
+    let rpc_hits = Arc::clone(&churn_rpc_hits);
+    let done = Arc::clone(&churn_done);
+    let leaked = Arc::clone(&post_churn_leaked_hits);
+    handles.push(tokio::spawn(async move {
+      bar.wait().await;
+      for i in 0..CHURN_ITERS {
+        let ph = Arc::clone(&pub_hits);
+        let d1 = Arc::clone(&done);
+        let l1 = Arc::clone(&leaked);
+        let pub_guard = b
+          .subscribe_handler_in_group(if i % 2 == 0 { "churn.*" } else { "churn.a" }, "workers", move |_| {
+            if d1.load(Ordering::Acquire) {
+              l1.fetch_add(1, Ordering::Relaxed);
+            } else {
+              ph.fetch_add(1, Ordering::Relaxed);
+            }
+            Box::pin(std::future::ready(Ok(())))
+          })
+          .expect("subscribe churn worker");
+
+        let rh = Arc::clone(&rpc_hits);
+        let d2 = Arc::clone(&done);
+        let l2 = Arc::clone(&leaked);
+        let rpc_guard = b
+          .register_request_handler_in_group(if i % 2 == 0 { "churn.rpc.*" } else { "churn.rpc.echo" }, "rpc-workers", move |_| {
+            if d2.load(Ordering::Acquire) {
+              l2.fetch_add(1, Ordering::Relaxed);
+            } else {
+              rh.fetch_add(1, Ordering::Relaxed);
+            }
+            Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(b"churn".to_vec())])))
+          })
+          .expect("register churn rpc worker");
+
+        tokio::task::yield_now().await;
+        pub_guard.unsubscribe();
+        rpc_guard.unsubscribe();
+      }
+    }));
+  }
+
+  for worker in 0..PUB_TASKS {
+    let b = Arc::clone(&mem);
+    let cid = conn_id.clone();
+    let bar = Arc::clone(&barrier);
+    handles.push(tokio::spawn(async move {
+      bar.wait().await;
+      for i in 0..PUBS_PER_TASK {
+        let topic = match (worker + i) % 3 {
+          0 => "churn.a",
+          1 => "churn.b",
+          _ => "churn.c",
+        };
+        b.publish(&cid, topic.to_owned(), BrokerMessage::new(b"payload".to_vec())).await.expect("publish during churn");
+      }
+    }));
+  }
+
+  for worker in 0..REQ_TASKS {
+    let b = Arc::clone(&mem);
+    let cid = conn_id.clone();
+    let bar = Arc::clone(&barrier);
+    handles.push(tokio::spawn(async move {
+      bar.wait().await;
+      for i in 0..REQS_PER_TASK {
+        let topic = if (worker + i) % 2 == 0 { "churn.rpc.echo" } else { "churn.rpc.ping" };
+        let replies = b
+          .request(&cid, topic.to_owned(), BrokerMessage::new(b"req".to_vec()), Some(BrokerRequestOptions { timeout_ms: Some(5_000), expected_replies: Some(1) }))
+          .await
+          .expect("request during churn must receive reply from baseline or churn group");
+        assert!(!replies.is_empty());
+        assert!(replies.iter().all(|m| m.data == b"baseline" || m.data == b"churn"), "unexpected reply payload during churn: {:?}", replies);
+      }
+    }));
+  }
+
+  for h in handles {
+    h.await.expect("concurrent churn task must not panic");
+  }
+
+  assert_eq!(baseline_pub_hits.load(Ordering::Acquire), PUB_TASKS * PUBS_PER_TASK);
+
+  // After all churn tasks unsubscribed, verify zero leaked churn handlers fire.
+  churn_done.store(true, Ordering::Release);
+  mem.publish(&conn_id, "churn.a".to_owned(), BrokerMessage::new(b"after".to_vec())).await.expect("post-churn publish");
+  let post_replies = mem
+    .request(&conn_id, "churn.rpc.echo".to_owned(), BrokerMessage::new(b"after".to_vec()), Some(BrokerRequestOptions { timeout_ms: Some(5_000), expected_replies: Some(1) }))
+    .await
+    .expect("post-churn request");
+  assert_eq!(post_replies.len(), 1);
+  assert_eq!(post_replies[0].data, b"baseline");
+  assert_eq!(post_churn_leaked_hits.load(Ordering::Acquire), 0, "unsubscribed churn handlers must not leak");
+
+  baseline_pub_sub.unsubscribe();
+  baseline_rpc_sub.unsubscribe();
+}

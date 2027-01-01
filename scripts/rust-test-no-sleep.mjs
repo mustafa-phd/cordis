@@ -14,12 +14,14 @@ const collectRsFiles = (dir, out) => {
 }
 
 const collectDefaultTestFiles = () => {
-  const cratesDir = 'crates'
-  if (!fs.existsSync(cratesDir)) return []
   const files = []
-  for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    collectRsFiles(path.join(cratesDir, entry.name, 'tests'), files)
+  collectRsFiles('tests', files)
+  const cratesDir = 'crates'
+  if (fs.existsSync(cratesDir)) {
+    for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      collectRsFiles(path.join(cratesDir, entry.name, 'tests'), files)
+    }
   }
   return [...new Set(files)].sort()
 }
@@ -142,15 +144,22 @@ for (const file of files) {
   const raw = fs.readFileSync(file, 'utf8')
   const rawLines = raw.split(/\r?\n/)
   const codeLines = stripRust(raw).split(/\r?\n/)
+  const isCommonAsync = file === 'tests/common_async.rs' || file.endsWith('/tests/common_async.rs')
   let braceDepth = 0
   let pendingPaused = false
   let pendingDepth = -1
   let pausedDepth = -1
+  let pendingPollUntil = false
+  let pollUntilDepth = -1
   let attr = ''
   let attrDepth = 0
   for (let idx = 0; idx < codeLines.length; idx++) {
     const line = codeLines[idx]
     let pausedOnLine = pausedDepth !== -1
+    if (isCommonAsync && /\bfn\s+poll_until\b/.test(line)) {
+      pendingPollUntil = true
+    }
+    let inPollUntilOnLine = pollUntilDepth !== -1
     for (let j = 0; j < line.length; j++) {
       const ch = line[j]
       if (attrDepth > 0) {
@@ -181,24 +190,43 @@ for (const file of files) {
           pausedOnLine = true
           pendingPaused = false
         }
+        if (pendingPollUntil) {
+          pollUntilDepth = braceDepth
+          inPollUntilOnLine = true
+          pendingPollUntil = false
+        }
         braceDepth++
       } else if (ch === '}') {
         braceDepth = Math.max(0, braceDepth - 1)
         if (pausedDepth !== -1 && braceDepth <= pausedDepth) pausedDepth = -1
+        if (pollUntilDepth !== -1 && braceDepth <= pollUntilDepth) pollUntilDepth = -1
       }
     }
     if (/(?<![\w.])sleep\s*\(/.test(line) && !/\bfn\s+sleep\s*\(/.test(line)) {
-      const isThreadSleep = /\bthread::sleep\s*\(/.test(line)
-      if (isThreadSleep || !pausedOnLine) {
+      const isNonTokioSleep =
+        /\bthread::sleep\s*\(/.test(line) ||
+        (/(?:\w+::)+sleep\s*\(/.test(line) && !/(?:^|[^\w:])(?:tokio::)?time::sleep\s*\(/.test(line))
+      if (isNonTokioSleep || !pausedOnLine) {
         bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
       }
+    }
+    if (/(?<![\w.])park_timeout\s*\(/.test(line) && !/\bfn\s+park_timeout\s*\(/.test(line)) {
+      bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
+    }
+    const hasInterval =
+      (/(?:tokio::)?time::interval\s*\(/.test(line) ||
+        (/(?<![\w.])interval_at\s*\(/.test(line) && !/\bfn\s+interval_at\s*\(/.test(line))) &&
+      !inPollUntilOnLine
+    const hasSleepUntil = /(?<![\w.])sleep_until\s*\(/.test(line) && !/\bfn\s+sleep_until\s*\(/.test(line)
+    if ((hasInterval || hasSleepUntil) && !pausedOnLine) {
+      bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
     }
   }
 }
 
 if (bad.length) {
   console.error(
-    'Wall-clock sleep() found in Rust tests (use #[tokio::test(start_paused = true)] or synchronization primitives instead):',
+    'Wall-clock sleep/interval/park_timeout found in Rust tests (use #[tokio::test(start_paused = true)] or synchronization primitives instead):',
   )
   for (const hit of bad) console.error(`  ${hit}`)
   process.exit(1)

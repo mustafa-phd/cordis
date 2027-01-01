@@ -2694,7 +2694,7 @@ const BLOB_SIGKILL_ROOT_ENV: &str = "CORDIS_BLOB_SIGKILL_ROOT";
 
 #[cfg(unix)]
 #[test]
-#[ignore]
+#[ignore = "subprocess helper invoked by FsBlobBackend SIGKILL crash tests via CORDIS_BLOB_SIGKILL_MODE"]
 fn wasi_blobstore_fs_sigkill_child_worker() {
   use cordis_package_wasm::BlobObjectId;
   use std::io::Write as _;

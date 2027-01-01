@@ -188,7 +188,7 @@ pub fn validate_blob_name(kind: &str, name: &str) -> Result<(), String> {
 
 /// Resolves an inclusive `[start, end]` byte range against an object of `size` bytes.
 /// Returns `(start, len)` for the slice.
-pub(crate) fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result<(u64, u64), String> {
+fn resolve_inclusive_range(size: u64, start: u64, end: u64) -> Result<(u64, u64), String> {
   if start > end {
     return Err(format!("invalid byte range: start ({start}) > end ({end})"));
   }
