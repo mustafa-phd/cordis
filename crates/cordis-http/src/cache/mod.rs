@@ -69,7 +69,7 @@ impl CacheConfig {
     shared: bool,
   );
 
-  pub(crate) fn effective_val<T: Copy>(opt: Option<T>, default: T) -> T {
+  fn effective_val<T: Copy>(opt: Option<T>, default: T) -> T {
     opt.unwrap_or(default)
   }
 }
