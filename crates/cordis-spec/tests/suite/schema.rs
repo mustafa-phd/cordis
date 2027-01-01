@@ -5623,3 +5623,155 @@ fn all_of_one_of_revalidation_enforces_exclusivity() {
   assert_eq!(all_any_of.resolve(&in_zero_matches).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
   assert_compiled_parity(&all_any_of, &[in_one_match, in_two_matches, in_zero_matches]);
 }
+
+#[test]
+fn defs_object_defaults_preserve_raw_at_deeper_ref_sites_and_depth_limit() {
+  // Type-changing default transform: String("42") -> Int(42).
+  let parse_default = s_str().transform(|v| ConfigValue::Int(v.as_str().unwrap().parse::<i64>().unwrap()));
+  // Non-idempotent default transform: Int(n) -> Int(n + 10).
+  let bump_default = s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 10));
+
+  let def_obj = SchemaType::object().field_with_default("parsed", parse_default, cfg_val!("42")).field_with_default("bumped", bump_default, cfg_val!(1)).build();
+  let deep_root = SchemaType::object()
+    .required_field("shallow", SchemaType::ref_def("item"))
+    .required_field("nested", SchemaType::object().required_field("inner", SchemaType::object().required_field("leaf", SchemaType::ref_def("item")).build()).build())
+    .build();
+  let schema = SchemaType::defs([("item", def_obj)], deep_root);
+
+  let input = cfg_val!({ "shallow" => {}, "nested" => { "inner" => { "leaf" => {} } } });
+  let expected = cfg_val!({
+    "shallow" => { "parsed" => 42, "bumped" => 11 },
+    "nested" => { "inner" => { "leaf" => { "parsed" => 42, "bumped" => 11 } } }
+  });
+  assert_eq!(schema.resolve(&input).unwrap(), expected);
+  assert_compiled_parity(&schema, &[input]);
+
+  // Referenced default that genuinely exceeds MAX_SCHEMA_DEPTH must return MaxDepthExceeded.
+  let leaf_def = SchemaType::object().field_with_default("v", s_int(), cfg_val!(7)).build();
+  let (wrapped, mut val) = wrap_obj(SchemaType::ref_def("leaf"), cfg_val!({}), MAX_SCHEMA_DEPTH - 2);
+  let deep_limit = SchemaType::defs([("leaf", leaf_def)], wrapped);
+  assert_eq!(deep_limit.resolve(&val).unwrap_err().code, SchemaErrorCode::MaxDepthExceeded);
+  assert_compiled_parity(&deep_limit, std::slice::from_ref(&val));
+
+  // Just inside the depth limit succeeds cleanly.
+  let (ok_wrapped, ok_val) = wrap_obj(SchemaType::ref_def("leaf"), cfg_val!({}), MAX_SCHEMA_DEPTH - 5);
+  let ok_schema = SchemaType::defs([("leaf", SchemaType::object().field_with_default("v", s_int(), cfg_val!(7)).build())], ok_wrapped);
+  assert!(ok_schema.resolve(&ok_val).is_ok());
+  val = ok_val;
+  assert_compiled_parity(&ok_schema, &[val]);
+}
+
+#[test]
+fn all_of_revalidation_carries_transforms_and_validates_fallback_inner() {
+  // Coerce in earlier AllOf variant must carry coerced value after later transform mutates it.
+  let all_coerce = SchemaType::all_of([s_int().coerce(), s_int().transform(|v| ConfigValue::String((v.as_i64().unwrap() + 1).to_string()))]);
+  let in_41 = cfg_val!(41);
+  assert!(all_coerce.validate(&in_41).is_ok());
+  assert_eq!(all_coerce.resolve(&in_41).unwrap(), cfg_val!(42));
+  assert_compiled_parity(&all_coerce, &[in_41]);
+
+  // StringRule (trim) in earlier AllOf variant must carry trimmed value after later transform pads it.
+  let all_trim = SchemaType::all_of([s_str().trim().min_len(1), s_str().transform(|v| ConfigValue::String(format!("  {}  ", v.as_str().unwrap())))]);
+  let in_hi = cfg_val!("hi");
+  assert!(all_trim.validate(&in_hi).is_ok());
+  assert_eq!(all_trim.resolve(&in_hi).unwrap(), cfg_val!("hi"));
+  assert_compiled_parity(&all_trim, &[in_hi]);
+
+  // Fallback in earlier AllOf variant must replace out-of-range value produced by later transform.
+  let all_fb = SchemaType::all_of([s_ir(Some(0), Some(10)).fallback(cfg_val!(5)), s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 20))]);
+  let in_1 = cfg_val!(1);
+  assert!(all_fb.validate(&in_1).is_ok());
+  assert_eq!(all_fb.resolve(&in_1).unwrap(), cfg_val!(5));
+  assert_compiled_parity(&all_fb, std::slice::from_ref(&in_1));
+
+  // Fallback wrapping a custom Transform + post-transform Refine must still reject via reval_node.
+  let fb_with_refine = s_ir(Some(0), Some(10)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 1)).refine(|v| v.as_i64().is_some_and(|n| n <= 15), "must be <= 15").fallback(cfg_val!(5));
+  let all_fb_refine = SchemaType::all_of([fb_with_refine, s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 20))]);
+  assert_err_contains(all_fb_refine.validate(&in_1), "must be <= 15");
+  assert_err_contains(all_fb_refine.resolve(&in_1), "must be <= 15");
+  assert_compiled_parity(&all_fb_refine, &[in_1]);
+
+  // Mutually mutating non-custom transforms terminate cleanly with StepBudgetExceeded.
+  let osc = SchemaType::all_of([s_int().coerce(), s_str().coerce()]);
+  let in_5 = cfg_val!("5");
+  assert_eq!(osc.resolve(&in_5).unwrap_err().code, SchemaErrorCode::StepBudgetExceeded);
+  assert_eq!(osc.validate(&in_5).unwrap_err().code, SchemaErrorCode::StepBudgetExceeded);
+  assert_compiled_parity(&osc, &[in_5]);
+}
+
+#[test]
+fn conditional_ping_pong_runs_custom_transforms_once_and_carries_non_custom_transforms() {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  // 1. Non-idempotent ping-pong transforms execute exactly once each in both resolve and validate.
+  let then_calls = Arc::new(AtomicUsize::new(0));
+  let else_calls = Arc::new(AtomicUsize::new(0));
+  let tc = Arc::clone(&then_calls);
+  let ec = Arc::clone(&else_calls);
+  let ping_pong_non_idem = SchemaType::conditional(
+    s_ir(None, Some(10)),
+    Some(s_int().transform(move |v| {
+      tc.fetch_add(1, Ordering::SeqCst);
+      ConfigValue::Int(v.as_i64().unwrap() + 20)
+    })),
+    Some(s_int().transform(move |v| {
+      ec.fetch_add(1, Ordering::SeqCst);
+      ConfigValue::Int(v.as_i64().unwrap() - 20)
+    })),
+  );
+  let in_5 = cfg_val!(5);
+  assert_eq!(ping_pong_non_idem.resolve(&in_5).unwrap(), cfg_val!(5));
+  assert_eq!(then_calls.swap(0, Ordering::SeqCst), 1);
+  assert_eq!(else_calls.swap(0, Ordering::SeqCst), 1);
+  assert!(ping_pong_non_idem.validate(&in_5).is_ok());
+  assert_eq!(then_calls.swap(0, Ordering::SeqCst), 1);
+  assert_eq!(else_calls.swap(0, Ordering::SeqCst), 1);
+
+  // 2. Type-changing ping-pong transforms execute once without false TypeMismatch.
+  let type_then_calls = Arc::new(AtomicUsize::new(0));
+  let ttc = Arc::clone(&type_then_calls);
+  let ping_pong_type = SchemaType::conditional(
+    s_str(),
+    Some(s_str().transform(move |v| {
+      ttc.fetch_add(1, Ordering::SeqCst);
+      ConfigValue::Int(v.as_str().unwrap().parse::<i64>().unwrap())
+    })),
+    Some(s_int().transform(|v| ConfigValue::String(format!("n={}", v.as_i64().unwrap())))),
+  );
+  let in_str = cfg_val!("42");
+  assert_eq!(ping_pong_type.resolve(&in_str).unwrap(), cfg_val!("n=42"));
+  assert_eq!(type_then_calls.swap(0, Ordering::SeqCst), 1);
+  assert!(ping_pong_type.validate(&in_str).is_ok());
+  assert_eq!(type_then_calls.swap(0, Ordering::SeqCst), 1);
+
+  // 3. Post-transform Refine on final_branch still rejects invalid ping-ponged values.
+  let reject_calls = Arc::new(AtomicUsize::new(0));
+  let rc = Arc::clone(&reject_calls);
+  let ping_pong_reject = SchemaType::conditional(
+    s_ir(None, Some(10)),
+    Some(
+      s_int()
+        .transform(move |v| {
+          rc.fetch_add(1, Ordering::SeqCst);
+          ConfigValue::Int(v.as_i64().unwrap() + 20)
+        })
+        .refine(|v| v.as_i64().is_some_and(|n| n >= 10), "must be >= 10"),
+    ),
+    Some(s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() - 20))),
+  );
+  assert_err_contains(ping_pong_reject.resolve(&in_5), "must be >= 10");
+  assert_eq!(reject_calls.swap(0, Ordering::SeqCst), 1);
+  assert_err_contains(ping_pong_reject.validate(&in_5), "must be >= 10");
+  assert_eq!(reject_calls.swap(0, Ordering::SeqCst), 1);
+  assert_compiled_parity(&ping_pong_reject, &[in_5]);
+
+  // 4. Structural constraint on final_branch still rejects invalid values after ping-pong.
+  let ping_pong_structural = SchemaType::conditional(s_str().starts_with("a"), Some(s_str().min_len(4).to_uppercase()), Some(s_str().transform(|_| cfg_val!("a"))));
+  let in_abcd = cfg_val!("abcd");
+  assert_eq!(ping_pong_structural.resolve(&in_abcd).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(ping_pong_structural.validate(&in_abcd).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_compiled_parity(&ping_pong_structural, &[in_abcd]);
+}

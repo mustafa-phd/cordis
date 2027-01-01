@@ -79,17 +79,18 @@ impl CompiledSchema {
     _ = has_refs.then(|| c.propagate_node_flags());
     c.compute_union_kind_masks(has_refs);
     if !c.defaults.is_empty() {
-      let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
+      let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.cache_until, 0)).collect();
       let mut default_budget = MAX_EVAL_STEPS;
       for di in (0..c.defaults.len()).rev() {
-        let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
-        if c.node_flags[node as usize] == 0 && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
-          c.defaults[di].2 = MAX_SCHEMA_DEPTH as u8;
+        let (node, sd) = (c.defaults[di].node, usize::from(static_depths[di]));
+        if c.node_flags[node as usize] == 0 && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].raw) {
+          c.defaults[di].cached = Some(c.defaults[di].raw.clone());
+          c.defaults[di].cache_until = MAX_SCHEMA_DEPTH as u8;
         } else if default_budget > 0
-          && let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].1, sd, &mut default_budget)
+          && let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].raw, sd, &mut default_budget)
         {
-          _ = out.map(|v| c.defaults[di].1 = v);
-          c.defaults[di].2 = (sd + 1).min(MAX_SCHEMA_DEPTH) as u8;
+          c.defaults[di].cached = Some(out.unwrap_or_else(|| c.defaults[di].raw.clone()));
+          c.defaults[di].cache_until = (sd + 1).min(MAX_SCHEMA_DEPTH) as u8;
         }
       }
     }
@@ -466,7 +467,7 @@ impl CompiledSchema {
           let def_idx = f.default.as_ref().map_or(NO_IDX, |d| {
             any_flags |= FLAG_RESOLVE;
             self.bitmasks[ms + words + (i >> 6)] |= bit;
-            push_idx(&mut self.defaults, (cn, d.clone(), (depth + 1) as u8))
+            push_idx(&mut self.defaults, CompiledDefault { node: cn, raw: d.clone(), cached: None, cache_until: (depth + 1) as u8 })
           });
           any_flags |= cfl;
           self.fields[fs + i] = (sp, cn, def_idx);
