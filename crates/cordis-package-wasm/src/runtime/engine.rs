@@ -639,6 +639,7 @@ pub(super) struct ComponentSpec {
   pub(super) ledger: Arc<Mutex<IntegrityLedger>>,
   pub(super) digest: Blake3Hash,
   pub(super) signer: Option<Blake3Hash>,
+  pub(super) dependency_ledger_entries: Vec<(String, Blake3Hash, Option<Blake3Hash>)>,
 }
 pub(super) struct InstanceFactory {
   pub(super) spec: Arc<ComponentSpec>,

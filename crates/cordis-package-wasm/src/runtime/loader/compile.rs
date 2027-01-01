@@ -94,6 +94,56 @@ impl WasmPluginLoader {
       other => other,
     })
   }
+  fn prepare_dependencies(&self, trust_store: &TrustStore, trust_store_gen: u64) -> Result<Vec<VerifiedDependencyMeta>, WasmHostError> {
+    if self.dependencies.is_empty() {
+      return Ok(Vec::new());
+    }
+    let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
+    let mut out = Vec::with_capacity(self.dependencies.len());
+    for dep in self.dependencies.iter() {
+      let dep_name = if dep.name.trim().is_empty() { "wasm-dependency" } else { dep.name.trim() };
+      self.check_wasm_bytes_len(dep_name, &dep.bytes)?;
+      validate_wasm_component_header(None, &dep.bytes).map_err(|e| e.with_context(WasmErrorContext::new(dep_name, WasmLifecycleStage::Compile)))?;
+      let dep_digest = dep.digest();
+      if let Some(ref hex) = dep.expected_blake3 {
+        let expected = parse_blake3_hex(hex)?;
+        if dep_digest != expected {
+          self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
+          return Err(WasmHostError::DigestMismatch { expected, actual: dep_digest });
+        }
+      }
+      let (signer_key_id, verified_validity_window) = if let Some(ref env) = dep.envelope {
+        let verified = self.verify_envelope_sync(trust_store, dep_name, dep_digest, env, None, None)?;
+        (verified.signer_key_id, (env.body.not_before, env.body.expires_at))
+      } else if require_signature {
+        return Err(self.reject_unsigned(dep_name.to_owned(), dep_digest));
+      } else {
+        (None, (None, None))
+      };
+      let (provenance_signer_key_id, provenance_finished_on_unix_secs, verified_provenance_policy) = if let Some(policy) = self.provenance_policy.as_deref() {
+        let Some(ref prov_env) = dep.provenance else {
+          self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
+          return Err(WasmHostError::IntegrityMismatch { plugin_name: dep_name.to_owned(), reason: "SLSA provenance policy is configured but dependency has no provenance attestation".into() });
+        };
+        let now = self.now_unix_secs()?;
+        let prov = verify_wasm_provenance_cached_at(trust_store, trust_store_gen, &dep.bytes, dep_digest, prov_env, Some(dep_name), policy, now, &self.verified_provenances)
+          .inspect_err(|_| self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None))?;
+        (Some(prov.signer_key_id), prov.finished_on_unix_secs, self.provenance_policy.clone())
+      } else {
+        (None, None, None)
+      };
+      out.push(VerifiedDependencyMeta {
+        name: dep_name.to_owned(),
+        digest: dep_digest,
+        signer_key_id,
+        verified_validity_window,
+        provenance_signer_key_id,
+        provenance_finished_on_unix_secs,
+        verified_provenance_policy,
+      });
+    }
+    Ok(out)
+  }
   fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
     let CompileOptions { envelope, mut manifest, provenance, skip_if_digest } = options;
     let (bytes, digest, path, source_name) = match source {
@@ -110,7 +160,7 @@ impl WasmPluginLoader {
       }
     };
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
-    if !require_signature && envelope.is_none() && manifest.is_none() && self.provenance_policy.is_none() && provenance.is_none() {
+    if !require_signature && envelope.is_none() && manifest.is_none() && self.provenance_policy.is_none() && provenance.is_none() && self.dependencies.is_empty() {
       if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
         return Ok(None);
       }
@@ -129,10 +179,12 @@ impl WasmPluginLoader {
           verified_manifest_envelope: None,
           trust_store_gen,
           verified_validity_window: (None, None),
+          dependencies: Vec::new(),
         },
       }));
     }
     let ((trust_store, trust_store_gen), manifest_digest) = (self.load_trust_store(), manifest.as_ref().map(manifest_canonical_digest));
+    let dependencies = self.prepare_dependencies(&trust_store, trust_store_gen)?;
     let (v_signer, verified_manifest_envelope, manifest_window) = match manifest.as_mut() {
       Some(m) => {
         let label = if !m.name.trim().is_empty() { m.name.trim() } else { source_name.as_str() };
@@ -209,6 +261,7 @@ impl WasmPluginLoader {
         verified_manifest_envelope,
         trust_store_gen,
         verified_validity_window,
+        dependencies,
       },
     }))
   }
@@ -269,10 +322,15 @@ impl WasmPluginLoader {
           let c = if self.limits.max_cached_components == 0 {
             CachedCompiledPlugin { plugin_pre: Arc::new(pre) }
           } else {
+            let mut member_digests = Vec::with_capacity(1 + meta.dependencies.len());
+            member_digests.push(meta.digest);
+            for dep in &meta.dependencies {
+              member_digests.push(dep.digest);
+            }
             let mut cache = self.lock_cache();
             cache.get(&digest).cloned().unwrap_or_else(|| {
               let e = CachedCompiledPlugin { plugin_pre: Arc::new(pre) };
-              cache.insert(digest, e.clone());
+              cache.insert(digest, e.clone(), &member_digests);
               e
             })
           };
@@ -294,6 +352,7 @@ impl WasmPluginLoader {
     const INLINE_PREPARE_MAX_BYTES: usize = 256 * 1024;
     let is_small_bytes = matches!(&source, WasmSource::Bytes { bytes, .. } if bytes.len() <= INLINE_PREPARE_MAX_BYTES);
     let run_inline = is_small_bytes
+      && self.dependencies.is_empty()
       && self.provenance_policy.is_none()
       && options.provenance.is_none()
       && ((self.trust_policy != WasmTrustPolicy::Strict && options.envelope.is_none() && options.manifest.as_ref().is_none_or(|m| m.signature.is_none()))

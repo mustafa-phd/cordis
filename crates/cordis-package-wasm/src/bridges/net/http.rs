@@ -1,5 +1,5 @@
 use crate::bridges::encode_rpc_bounded;
-pub use crate::runtime::http_policy::WasmHttpPolicy;
+pub use crate::runtime::http_policy::{ClientIdentity, HttpTlsConfig, WasmHttpPolicy, WasmOutboundTlsConfig, WasmOutboundTlsPolicy};
 use crate::wire::services::http::{
   HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
   HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
@@ -136,23 +136,28 @@ struct BufferedHttpInput<'a> {
   timeout_ms: Option<u64>,
   max_body_bytes: Option<usize>,
 }
-fn prepare_buffered_request(input: BufferedHttpInput<'_>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>) -> Result<(RequestConfig, u64, usize), String> {
+fn prepare_buffered_request(
+  input: BufferedHttpInput<'_>, policy: &WasmHttpPolicy, tls_policy: &WasmOutboundTlsPolicy, caller: &Arc<WasmRpcCallerContext>,
+) -> Result<(RequestConfig, u64, usize), String> {
   let max_bytes = caller.max_payload_bytes();
   if input.body.len() > max_bytes {
     return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", input.body.len()));
   }
   let timeout_ms = resolve_timeout_ms(policy, caller, input.timeout_ms);
-  let mut cfg = build_validated_request_config(input.url, input.method, input.headers, timeout_ms, input.max_body_bytes, policy, caller)?;
+  let mut cfg = build_validated_request_config(input.url, input.method, input.headers, timeout_ms, input.max_body_bytes, policy, tls_policy, caller)?;
   if !input.body.is_empty() {
     cfg.body = RequestBody::from(input.body);
   }
   Ok((cfg, timeout_ms, max_bytes))
 }
 pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService {
-  http_client_rpc_service_with_limits(http, policy, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES)
+  http_client_rpc_service_with_limits_and_tls(http, policy, WasmOutboundTlsPolicy::default(), DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES)
+}
+pub fn http_client_rpc_service_with_tls(http: Arc<Http>, policy: WasmHttpPolicy, tls_policy: WasmOutboundTlsPolicy) -> WasmRpcService {
+  http_client_rpc_service_with_limits_and_tls(http, policy, tls_policy, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_BYTES)
 }
 pub fn http_client_rpc_service_with_upload_limit(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize) -> WasmRpcService {
-  http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
+  http_client_rpc_service_with_limits_and_tls(http, policy, WasmOutboundTlsPolicy::default(), max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
 }
 fn fail_stream<T>(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &Arc<RwLock<HttpStreamRegistry>>, id: u64, msg: String) -> Result<T, String> {
   close_stream_state(state, registry, id);
@@ -174,10 +179,16 @@ fn fail_read_stream(state: tokio::sync::MutexGuard<'_, StreamState>, registry: &
   encode_read_closed(msg, max_bytes)
 }
 pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize) -> WasmRpcService {
+  http_client_rpc_service_with_limits_and_tls(http, policy, WasmOutboundTlsPolicy::default(), max_upload_bytes_cap, max_download_bytes_cap)
+}
+pub fn http_client_rpc_service_with_limits_and_tls(
+  http: Arc<Http>, policy: WasmHttpPolicy, tls_policy: WasmOutboundTlsPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize,
+) -> WasmRpcService {
   let registry: Arc<RwLock<HttpStreamRegistry>> = Arc::new(RwLock::new(HttpStreamRegistry::default()));
   let next_id = Arc::new(AtomicU64::new(1));
   WasmRpcService::new_with_context(SERVICE_HTTP, move |caller, method, payload| {
-    let (http, policy, caller, registry, next_id, method) = (Arc::clone(&http), policy.clone(), Arc::new(caller.clone()), Arc::clone(&registry), Arc::clone(&next_id), method.to_owned());
+    let (http, policy, tls_policy, caller, registry, next_id, method) =
+      (Arc::clone(&http), policy.clone(), tls_policy.clone(), Arc::new(caller.clone()), Arc::clone(&registry), Arc::clone(&next_id), method.to_owned());
     Box::pin(async move {
       let caller_max_bytes = caller.max_payload_bytes();
       rpc_dispatch! {
@@ -186,6 +197,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let (cfg, timeout_ms, max_bytes) = prepare_buffered_request(
             BufferedHttpInput { url: &req.url, method: req.method, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, max_body_bytes: Some(caller_max_bytes) },
             &policy,
+            &tls_policy,
             &caller,
           )?;
           let _quota = acquire_http_quota(&registry, caller.owner_id(), caller.max_open_http_streams())?;
@@ -205,6 +217,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
           let (cfg, timeout_ms, _) = prepare_buffered_request(
             BufferedHttpInput { url: &req.url, method: req.method, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, max_body_bytes: None },
             &policy,
+            &tls_policy,
             &caller,
           )?;
           let (reservation, deadline) = (acquire_http_quota(&registry, caller.owner_id(), caller.max_open_http_streams())?, Instant::now() + Duration::from_millis(timeout_ms));
@@ -260,7 +273,7 @@ pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPoli
         }),
         "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
           let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
-          let mut cfg = build_validated_request_config(&req.url, req.method, req.headers, timeout_ms, None, &policy, &caller)?;
+          let mut cfg = build_validated_request_config(&req.url, req.method, req.headers, timeout_ms, None, &policy, &tls_policy, &caller)?;
           let (reservation, deadline) = (acquire_http_quota(&registry, caller.owner_id(), caller.max_open_http_streams())?, Instant::now() + Duration::from_millis(timeout_ms));
           let max_upload_bytes = caller_max_bytes.saturating_mul(MAX_UPLOAD_PAYLOAD_MULTIPLIER).min(max_upload_bytes_cap);
           let queue = SharedChunkQueue::<Bytes, HttpError>::new(UPLOAD_CHANNEL_CAPACITY, Some(max_upload_bytes));

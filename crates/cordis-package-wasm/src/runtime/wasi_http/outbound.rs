@@ -315,7 +315,8 @@ async fn execute_outbound_request(mut t: OutboundDispatchTask) -> Result<Incomin
     },
   };
   let http_client = t.wasi_http.resolve_isolated_client()?;
-  let mut cfg = build_outbound_request_config(t.req.method, &t.policy, &t.caller_context, t.timeouts.kernel, Some(max_resp_bytes));
+  let parsed_target = Url::parse(&t.req.url).map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
+  let mut cfg = build_outbound_request_config(t.req.method, &parsed_target, &t.policy, &t.wasi_http.tls_policy, &t.caller_context, t.timeouts.kernel, Some(max_resp_bytes));
   if let Some(direct) = t.direct_headers.take() {
     cfg.config.headers = direct;
   } else {

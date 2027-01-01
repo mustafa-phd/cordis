@@ -1,10 +1,12 @@
-use super::rpc::WasmRpcCallerContext;
+use super::{capability::OutboundHostMatcher, rpc::WasmRpcCallerContext};
+use crate::error::WasmHostError;
 #[cfg(feature = "bridge-http")]
 use crate::wire::services::http::{validate_http_headers_bounded, validate_outbound_http_method};
+pub use cordis_http::{ClientIdentity, HttpTlsConfig};
 use cordis_http::{HttpError, HttpResponse, RedirectAction, RedirectMode, RequestConfig, is_blocked_hostname_for_policy, is_blocked_ip_for_policy};
 #[cfg(feature = "wasi-http")]
 use std::time::Duration;
-use std::{net::IpAddr, sync::Arc};
+use std::{collections::HashSet, net::IpAddr, sync::Arc};
 use url::Url;
 #[derive(Debug, Clone)]
 pub struct WasmHttpPolicy {
@@ -25,6 +27,98 @@ impl WasmHttpPolicy {
     with_block_private_ips(block: bool) => block_private_ips = block;
     with_default_timeout_ms(ms: u64) => default_timeout_ms = ms;
     with_max_timeout_ms(ms: u64) => max_timeout_ms = ms;
+  }
+}
+/// Spin-style outbound client TLS rule matching target hosts (and optional plugin names)
+/// with custom CA root certificates and/or mTLS client identity.
+#[derive(Debug, Clone)]
+pub struct WasmOutboundTlsConfig {
+  pub hosts: OutboundHostMatcher,
+  pub plugins: HashSet<String>,
+  pub tls: HttpTlsConfig,
+}
+impl WasmOutboundTlsConfig {
+  pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(hosts: I) -> Result<Self, WasmHostError> {
+    let pats: Vec<S> = hosts.into_iter().collect();
+    let matcher = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;
+    Ok(Self { hosts: matcher, plugins: HashSet::new(), tls: HttpTlsConfig::default() })
+  }
+  pub fn with_plugins<I: IntoIterator<Item = S>, S: Into<String>>(mut self, plugins: I) -> Self {
+    self.plugins.extend(plugins.into_iter().map(Into::into));
+    self
+  }
+  pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
+    self.tls = tls;
+    self
+  }
+  pub fn with_ca_cert_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+    self.tls = self.tls.with_custom_ca_pem(pem);
+    self
+  }
+  pub fn with_ca_cert_der(mut self, der: impl Into<Vec<u8>>) -> Self {
+    self.tls = self.tls.with_custom_ca_der(der);
+    self
+  }
+  pub fn with_use_webpki_roots(mut self, use_webpki: bool) -> Self {
+    self.tls = self.tls.with_webpki_roots(use_webpki);
+    self
+  }
+  pub fn with_use_native_roots(mut self, use_native: bool) -> Self {
+    self.tls = self.tls.with_native_roots(use_native);
+    self
+  }
+  pub fn with_client_identity(mut self, identity: ClientIdentity) -> Self {
+    self.tls = self.tls.with_client_identity(identity);
+    self
+  }
+  pub fn with_client_identity_pem(mut self, cert_chain_pem: impl Into<Vec<u8>>, private_key_pem: impl Into<Vec<u8>>) -> Self {
+    self.tls = self.tls.with_client_identity_pem(cert_chain_pem, private_key_pem);
+    self
+  }
+  pub fn with_client_identity_pem_bundle(mut self, bundle_pem: impl Into<Vec<u8>>) -> Self {
+    self.tls = self.tls.with_client_identity_pem_bundle(bundle_pem);
+    self
+  }
+  pub fn with_client_identity_der(mut self, cert_chain_der: Vec<Vec<u8>>, private_key_der: impl Into<Vec<u8>>) -> Self {
+    self.tls = self.tls.with_client_identity_der(cert_chain_der, private_key_der);
+    self
+  }
+  #[inline]
+  pub fn matches(&self, plugin_name: Option<&str>, url: &Url) -> bool {
+    (self.plugins.is_empty() || plugin_name.is_some_and(|p| self.plugins.contains(p))) && self.hosts.is_allowed(url)
+  }
+}
+/// Outbound client TLS policy combining optional host/plugin-scoped rules and a fallback default TLS config.
+#[derive(Debug, Clone, Default)]
+pub struct WasmOutboundTlsPolicy {
+  pub default_tls: Option<HttpTlsConfig>,
+  pub rules: Vec<WasmOutboundTlsConfig>,
+}
+impl WasmOutboundTlsPolicy {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn with_default_tls(mut self, tls: HttpTlsConfig) -> Self {
+    self.default_tls = Some(tls);
+    self
+  }
+  pub fn with_rule(mut self, rule: WasmOutboundTlsConfig) -> Self {
+    self.rules.push(rule);
+    self
+  }
+  pub fn with_rules(mut self, rules: impl IntoIterator<Item = WasmOutboundTlsConfig>) -> Self {
+    self.rules.extend(rules);
+    self
+  }
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.default_tls.is_none() && self.rules.is_empty()
+  }
+  pub fn resolve_tls(&self, plugin_name: Option<&str>, url: &Url) -> Option<&HttpTlsConfig> {
+    if url.scheme() != "https" {
+      return None;
+    }
+    self.rules.iter().find(|r| r.matches(plugin_name, url)).map(|r| &r.tls).or(self.default_tls.as_ref())
   }
 }
 #[derive(Debug, Clone)]
@@ -110,7 +204,7 @@ pub(crate) fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCaller
   requested.unwrap_or(policy.default_timeout_ms.clamp(1, host_cap)).clamp(1, host_cap)
 }
 pub(super) fn build_outbound_request_config(
-  method: String, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>, timeouts: OutboundHttpTimeouts, max_body_bytes: Option<usize>,
+  method: String, target_url: &Url, policy: &WasmHttpPolicy, tls_policy: &WasmOutboundTlsPolicy, caller: &Arc<WasmRpcCallerContext>, timeouts: OutboundHttpTimeouts, max_body_bytes: Option<usize>,
 ) -> RequestConfig {
   let mut cfg = RequestConfig::new()
     .method(method)
@@ -119,6 +213,11 @@ pub(super) fn build_outbound_request_config(
     .block_private_ips(policy.block_private_ips)
     .allow_loopback(policy.allow_loopback)
     .timeout(timeouts.overall_ms);
+  let resolved_tls = tls_policy.resolve_tls(caller.plugin_name(), target_url).cloned();
+  let initial_tls_digest = resolved_tls.as_ref().map(HttpTlsConfig::digest);
+  if let Some(tls) = resolved_tls {
+    cfg = cfg.tls(tls);
+  }
   if let Some(max) = max_body_bytes {
     cfg = cfg.max_body_bytes(max.max(1));
   }
@@ -131,19 +230,24 @@ pub(super) fn build_outbound_request_config(
   if let Some(ms) = timeouts.between_bytes_ms {
     cfg = cfg.body_timeout(ms);
   }
-  let (redirect_caller, redirect_policy) = (Arc::clone(caller), policy.clone());
+  let (redirect_caller, redirect_policy, redirect_tls) = (Arc::clone(caller), policy.clone(), tls_policy.clone());
   cfg.on_redirect = Some(Arc::new(move |hop| {
-    let (rc, rp) = (Arc::clone(&redirect_caller), redirect_policy.clone());
+    let (rc, rp, rt) = (Arc::clone(&redirect_caller), redirect_policy.clone(), redirect_tls.clone());
     Box::pin(async move {
       check_target_url_policy(&hop.to, &rc, &rp, "redirect").map_err(|err| HttpError::policy_denied(err.into_message()))?;
+      if !rt.is_empty() && rt.resolve_tls(rc.plugin_name(), &hop.to).map(HttpTlsConfig::digest) != initial_tls_digest {
+        return Err(HttpError::policy_denied("redirect crosses outbound TLS configuration boundary"));
+      }
       Ok(RedirectAction::default())
     })
   }));
   cfg
 }
 #[cfg(feature = "bridge-http")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_validated_request_config(
-  url: &str, method: String, mut headers: crate::wire::services::http::HttpHeaders, timeout_ms: u64, max_body_bytes: Option<usize>, policy: &WasmHttpPolicy, caller: &Arc<WasmRpcCallerContext>,
+  url: &str, method: String, mut headers: crate::wire::services::http::HttpHeaders, timeout_ms: u64, max_body_bytes: Option<usize>, policy: &WasmHttpPolicy, tls_policy: &WasmOutboundTlsPolicy,
+  caller: &Arc<WasmRpcCallerContext>,
 ) -> Result<RequestConfig, String> {
   validate_outbound_http_method(&method)?;
   validate_http_headers_bounded(headers.iter().map(|(k, v)| (k, v.as_bytes())))?;
@@ -152,7 +256,7 @@ pub(crate) fn build_validated_request_config(
   if let Some(trace_ctx) = super::trace::current_trace_context() {
     trace_ctx.child().inject_into_http_headers(&mut headers);
   }
-  let mut cfg = build_outbound_request_config(method, policy, caller, OutboundHttpTimeouts::from_overall(timeout_ms), max_body_bytes);
+  let mut cfg = build_outbound_request_config(method, &parsed, policy, tls_policy, caller, OutboundHttpTimeouts::from_overall(timeout_ms), max_body_bytes);
   for (k, v) in headers {
     cfg.config.headers.push_append(k, v);
   }

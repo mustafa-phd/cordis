@@ -1,13 +1,14 @@
 use super::{
   engine::{instantiate_plugin_pre, validate_wasm_component_header},
   handle::PluginPre,
-  store::WasmStoreState,
+  store::{WasmStoreState, charge_host_call},
 };
+use crate::signature::{DsseEnvelope, WasmSignedEnvelope};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use std::{collections::HashMap, sync::Arc};
 use wasmtime::{
   Engine,
-  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, types::ComponentItem},
+  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, Val, types::ComponentItem},
 };
 
 /// A local or configured WASM component whose exported WIT interfaces can be imported
@@ -16,11 +17,20 @@ use wasmtime::{
 pub struct WasmComponentDependency {
   pub name: String,
   pub bytes: Arc<[u8]>,
+  pub envelope: Option<WasmSignedEnvelope>,
+  pub provenance: Option<DsseEnvelope>,
+  pub expected_blake3: Option<String>,
 }
 
 impl WasmComponentDependency {
   pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-    Self { name: name.into(), bytes: Arc::from(bytes.into()) }
+    Self { name: name.into(), bytes: Arc::from(bytes.into()), envelope: None, provenance: None, expected_blake3: None }
+  }
+
+  opt_builders! {
+    with_envelope(envelope: WasmSignedEnvelope) => envelope = Some(envelope);
+    with_provenance(provenance: DsseEnvelope) => provenance = Some(provenance);
+    with_expected_blake3(expected: impl Into<String>) => expected_blake3 = Some(expected.into());
   }
 
   pub fn digest(&self) -> Blake3Hash {
@@ -123,20 +133,73 @@ fn resolve_topo_order(
 
 type ForwardFut<'a> = Box<dyn std::future::Future<Output = wasmtime::Result<()>> + Send + 'a>;
 
+const MAX_VAL_ESTIMATE_DEPTH: usize = 32;
+
+fn estimate_val_bytes(val: &Val, depth: usize) -> usize {
+  if depth >= MAX_VAL_ESTIMATE_DEPTH {
+    return 64;
+  }
+  match val {
+    Val::Bool(_) | Val::S8(_) | Val::U8(_) | Val::S16(_) | Val::U16(_) | Val::S32(_) | Val::U32(_) | Val::Float32(_) | Val::Char(_) => 8,
+    Val::S64(_) | Val::U64(_) | Val::Float64(_) | Val::Resource(_) => 16,
+    Val::String(s) => s.len(),
+    Val::Enum(s) => s.len(),
+    Val::Flags(fs) => fs.iter().map(String::len).fold(fs.len().saturating_mul(8), usize::saturating_add),
+    Val::List(items) | Val::Tuple(items) => items.iter().map(|v| estimate_val_bytes(v, depth + 1)).fold(items.len().saturating_mul(8), usize::saturating_add),
+    Val::Record(fields) => fields.iter().map(|(k, v)| k.len().saturating_add(estimate_val_bytes(v, depth + 1))).fold(0usize, usize::saturating_add),
+    Val::Variant(name, payload) => name.len().saturating_add(payload.as_deref().map_or(0, |v| estimate_val_bytes(v, depth + 1))),
+    Val::Option(inner) => inner.as_deref().map_or(0, |v| estimate_val_bytes(v, depth + 1)),
+    Val::Result(inner) => match inner {
+      Ok(Some(v)) | Err(Some(v)) => estimate_val_bytes(v, depth + 1),
+      Ok(None) | Err(None) => 0,
+    },
+    _ => 16,
+  }
+}
+
+fn estimate_vals_bytes(vals: &[Val]) -> usize {
+  vals.iter().map(|v| estimate_val_bytes(v, 0)).fold(0usize, usize::saturating_add)
+}
+
 fn forward_dep_func(
   slot: usize, export_idx: ComponentExportIndex,
-) -> impl for<'a> Fn(wasmtime::StoreContextMut<'a, WasmStoreState>, wasmtime::component::types::ComponentFunc, &'a [wasmtime::component::Val], &'a mut [wasmtime::component::Val]) -> ForwardFut<'a>
-+ Send
-+ Sync
-+ 'static {
+) -> impl for<'a> Fn(wasmtime::StoreContextMut<'a, WasmStoreState>, wasmtime::component::types::ComponentFunc, &'a [Val], &'a mut [Val]) -> ForwardFut<'a> + Send + Sync + 'static {
   move |mut store, _ty, params, results| {
+    if let Err(err) = match charge_host_call(&mut store, "component.dep.call") {
+      Ok(Ok(())) => Ok(()),
+      Ok(Err(msg)) => Err(wasmtime::Error::msg(msg)),
+      Err(trap) => Err(trap),
+    } {
+      return Box::new(std::future::ready(Err(err)));
+    }
+    let params_bytes = estimate_vals_bytes(params);
+    if let Err(msg) = store.data().check_payload_size(params_bytes) {
+      return Box::new(std::future::ready(Err(wasmtime::Error::msg(format!("composed dependency call params {msg}")))));
+    }
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+    let params_reservation = match store.data().host_heap_budget.try_reserve(params_bytes) {
+      Some(res) => res,
+      None => return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded")))),
+    };
     let dep_inst = match store.data().dep_instances.get(slot).copied() {
       Some(inst) => inst,
       None => return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized")))),
     };
     Box::new(async move {
       let func = dep_inst.get_func(&mut store, export_idx).ok_or_else(|| wasmtime::Error::msg("composed dependency export function not found"))?;
-      func.call_async(&mut store, params, results).await?;
+      let call_res = func.call_async(&mut store, params, results).await;
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      drop(params_reservation);
+      call_res?;
+      let results_bytes = estimate_vals_bytes(results);
+      if let Err(msg) = store.data().check_payload_size(results_bytes) {
+        return Err(wasmtime::Error::msg(format!("composed dependency call results {msg}")));
+      }
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      if results_bytes > 0 {
+        let res = store.data().host_heap_budget.try_reserve(results_bytes).ok_or_else(|| wasmtime::Error::msg("composed dependency call host heap budget exceeded"))?;
+        store.data_mut().retain_lowering_reservation(res);
+      }
       Ok(())
     })
   }

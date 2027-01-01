@@ -33,8 +33,8 @@ pub use observer::{WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnap
 use support::{ACTIVE_PLUGIN_STACK, CallRaceState, CheckedOutInstance, ReentrantSlot, race_disposed_inner, record_active_reentrant_call, try_push_active_plugin_fiber};
 pub(crate) use support::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
 pub(super) use support::{
-  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, active_plugin_fiber_depth, clear_active_reentrant_call,
-  run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
+  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, VerifiedDependencyMeta, active_plugin_fiber_depth,
+  clear_active_reentrant_call, run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
 };
 pub use support::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput};
 struct CheckinMeta {

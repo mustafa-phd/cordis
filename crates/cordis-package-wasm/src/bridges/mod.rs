@@ -29,7 +29,8 @@ pub mod timer;
 pub use core_services::{VariablesStore, env_rpc_service_with_keys, logger_rpc_service_with_sink, variables_rpc_service};
 #[cfg(feature = "bridge-http")]
 pub use net::http::{
-  DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, WasmHttpPolicy, http_client_rpc_service_with_limits, http_client_rpc_service_with_policy, http_client_rpc_service_with_upload_limit,
+  ClientIdentity, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_UPLOAD_BYTES, HttpTlsConfig, WasmHttpPolicy, WasmOutboundTlsConfig, WasmOutboundTlsPolicy, http_client_rpc_service_with_limits,
+  http_client_rpc_service_with_limits_and_tls, http_client_rpc_service_with_policy, http_client_rpc_service_with_tls, http_client_rpc_service_with_upload_limit,
 };
 #[cfg(all(feature = "bridge-server", feature = "wasi-http"))]
 pub use net::server::handle_wasi_http_server_request;
