@@ -6,5 +6,5 @@ pub mod schema;
 pub mod value;
 
 pub use eval::{CompiledSchema, SchemaError, SchemaErrorCode};
-pub use schema::{ArrayBuilder, Field, ObjectAdditional, ObjectBuilder, SchemaKind, SchemaMeta, SchemaType, StringFormat, TupleBuilder, TupleRest};
+pub use schema::{ArrayBuilder, Field, ObjectAdditional, ObjectBuilder, SchemaKind, SchemaMeta, SchemaType, StringCase, StringFormat, TupleBuilder, TupleRest};
 pub use value::{ConfigObject, ConfigValue, PathSegment, cmp_i64_f64, deep_equal};

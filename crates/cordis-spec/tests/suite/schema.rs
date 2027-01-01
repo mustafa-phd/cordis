@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cordis_spec::StringCase;
 use cordis_spec::schema::{Field, ObjectAdditional, SchemaError, SchemaErrorCode, SchemaKind, SchemaType, StringFormat};
 use cordis_spec::value::{ConfigValue, PathSegment};
 
@@ -4394,4 +4396,131 @@ fn dependent_schema_strip_and_default_rebuilds_seen_bitmask() {
     .build();
   assert_err_path_contains(longer_dep_req.resolve(&in_ab), "$", "missing required field \"must_exist\" (required by \"c\")");
   assert_compiled_parity(&longer_dep_req, &[in_ab]);
+}
+
+#[test]
+fn string_trim_and_case_normalization_constraints_composition_and_serde() {
+  // 1. Basic trim, to_lowercase, to_uppercase, combined, and case override
+  let s_trim = SchemaType::string().trim();
+  let s_lower = SchemaType::string().to_lowercase();
+  let s_upper = SchemaType::string().to_uppercase();
+  let s_both_lower = SchemaType::string().trim().to_lowercase();
+  let s_both_upper = SchemaType::string().trim().to_uppercase();
+  let s_override = SchemaType::string().to_lowercase().to_uppercase();
+
+  assert_eq!(s_trim.resolve(&cfg_val!("  hello \t\n ")).unwrap(), cfg_val!("hello"));
+  assert_eq!(s_lower.resolve(&cfg_val!("HeLLo")).unwrap(), cfg_val!("hello"));
+  assert_eq!(s_upper.resolve(&cfg_val!("HeLLo")).unwrap(), cfg_val!("HELLO"));
+  assert_eq!(s_both_lower.resolve(&cfg_val!("  HeLLo  ")).unwrap(), cfg_val!("hello"));
+  assert_eq!(s_both_upper.resolve(&cfg_val!("  HeLLo  ")).unwrap(), cfg_val!("HELLO"));
+  assert_eq!(s_override.resolve(&cfg_val!("AbC")).unwrap(), cfg_val!("ABC"));
+
+  // Non-string schemas ignore trim/case mutators cleanly
+  let s_int_noop = SchemaType::integer().trim().to_lowercase().to_uppercase();
+  assert_eq!(s_int_noop.resolve(&cfg_val!(42)).unwrap(), cfg_val!(42));
+
+  // Verify SchemaKind::String fields directly and StringCase re-export
+  assert!(matches!(s_both_lower.kind(), SchemaKind::String { trim: true, case: Some(StringCase::Lower), .. }));
+  assert!(matches!(s_override.kind(), SchemaKind::String { trim: false, case: Some(StringCase::Upper), .. }));
+
+  // 2. Unicode case folding and length checks after normalization
+  let s_uni_upper = SchemaType::string().trim().to_uppercase().min_len(2).max_len(2);
+  let sharp_s = cfg_val!("  ß  ");
+  assert!(s_uni_upper.validate(&sharp_s).is_ok());
+  assert_eq!(s_uni_upper.resolve(&sharp_s).unwrap(), cfg_val!("SS"));
+  let s_uni_lower = SchemaType::string().trim().to_lowercase();
+  assert_eq!(s_uni_lower.resolve(&cfg_val!("  ÄÖÜ  ")).unwrap(), cfg_val!("äöü"));
+  assert_eq!(s_uni_lower.resolve(&cfg_val!("  ΟΔΟΣ  ")).unwrap(), cfg_val!("οδος"));
+  assert_eq!(s_uni_lower.resolve(&cfg_val!("  İ  ")).unwrap(), cfg_val!("i\u{307}"));
+
+  // 3. Constraint ordering: trim -> case -> min_len/max_len/format/affixes/one_of
+  let s_non_empty = SchemaType::string().trim().non_empty();
+  for ws in [cfg_val!(""), cfg_val!("   "), cfg_val!("\t\n ")] {
+    assert_eq!(s_non_empty.validate(&ws).unwrap_err().code, SchemaErrorCode::MinLength);
+    assert_eq!(s_non_empty.resolve(&ws).unwrap_err().code, SchemaErrorCode::MinLength);
+  }
+  assert_eq!(s_non_empty.resolve(&cfg_val!("  x  ")).unwrap(), cfg_val!("x"));
+
+  let s_email = SchemaType::string_format(StringFormat::Email).trim().to_lowercase().min_len(5).max_len(17).starts_with("alice").ends_with("@example.com").contains("@");
+  let dirty_email = cfg_val!("  Alice@Example.COM  ");
+  let bad_email = cfg_val!("  Bob@Other.ORG  ");
+  assert!(s_email.validate(&dirty_email).is_ok());
+  assert_eq!(s_email.resolve(&dirty_email).unwrap(), cfg_val!("alice@example.com"));
+  assert_eq!(s_email.validate(&bad_email).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_eq!(s_email.resolve(&bad_email).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&s_email, &[dirty_email.clone(), cfg_val!("alice@example.com"), bad_email, cfg_val!("   "), cfg_val!(123)]);
+
+  let s_enum = SchemaType::one_of(["red", "green", "blue"]).trim().to_lowercase();
+  assert!(s_enum.validate(&cfg_val!("  GREEN  ")).is_ok());
+  assert_eq!(s_enum.resolve(&cfg_val!("  GREEN  ")).unwrap(), cfg_val!("green"));
+  assert_eq!(s_enum.validate(&cfg_val!("  YELLOW  ")).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+  assert_eq!(s_enum.resolve(&cfg_val!("  YELLOW  ")).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+  assert_compiled_parity(&s_enum, &[cfg_val!("  RED "), cfg_val!("blue"), cfg_val!("yellow")]);
+
+  // 4. Zero-allocation resolve_cow on clean inputs (ASCII + Unicode) and Cow::Owned on dirty inputs
+  let clean_ascii = cfg_val!("hello");
+  let clean_uni = cfg_val!("äöü");
+  let dirty_ascii = cfg_val!("  Hello  ");
+  assert!(matches!(s_both_lower.resolve_cow(&clean_ascii).unwrap(), Cow::Borrowed(v) if std::ptr::eq(v, &clean_ascii)));
+  assert!(matches!(s_both_lower.resolve_cow(&clean_uni).unwrap(), Cow::Borrowed(v) if std::ptr::eq(v, &clean_uni)));
+  assert!(matches!(s_both_lower.resolve_cow(&dirty_ascii).unwrap(), Cow::Owned(v) if v == cfg_val!("hello")));
+  assert_eq!(s_both_lower.resolve_owned(dirty_ascii).unwrap(), cfg_val!("hello"));
+  assert_eq!(s_both_lower.resolve_owned(clean_ascii).unwrap(), cfg_val!("hello"));
+
+  // 5. Nested objects (including compile-time default normalization), maps, and arrays (with unique_items)
+  let s_obj = SchemaType::object()
+    .required_field("name", SchemaType::string().trim().min_len(2))
+    .field_with_default("env", SchemaType::one_of(["DEV", "PROD"]).trim().to_uppercase(), cfg_val!("  prod  "))
+    .optional_field("tags", SchemaType::array(SchemaType::string().trim().to_lowercase()).unique_items(true).build())
+    .build();
+  let obj_in = cfg_val!({ "name" => "  Cordis  ", "tags" => [" Rust ", "WASM"] });
+  assert!(s_obj.validate(&obj_in).is_ok());
+  assert_eq!(s_obj.resolve(&obj_in).unwrap(), cfg_val!({ "name" => "Cordis", "tags" => ["rust", "wasm"], "env" => "PROD" }));
+  let dup_tags = cfg_val!({ "name" => "Cordis", "tags" => [" foo ", "FOO"] });
+  assert_eq!(s_obj.resolve(&dup_tags).unwrap_err().code, SchemaErrorCode::UniqueItems);
+  assert_compiled_parity(&s_obj, &[obj_in, dup_tags, cfg_val!({ "name" => "   " })]);
+
+  // 6. Union where discriminator field normalizes (tag_of must not bypass normalization)
+  let s_union = SchemaType::union([
+    SchemaType::object().required_field("type", SchemaType::one_of(["alpha"]).trim().to_lowercase()).required_field("v", s_int()).build(),
+    SchemaType::object().required_field("type", SchemaType::one_of(["beta"]).trim().to_lowercase()).required_field("v", SchemaType::string().trim()).build(),
+  ]);
+  let u_a = cfg_val!({ "type" => " ALPHA ", "v" => 7 });
+  let u_b = cfg_val!({ "type" => " Beta ", "v" => "  ok  " });
+  let u_bad = cfg_val!({ "type" => " gamma ", "v" => 1 });
+  assert!(s_union.validate(&u_a).is_ok());
+  assert_eq!(s_union.resolve(&u_a).unwrap(), cfg_val!({ "type" => "alpha", "v" => 7 }));
+  assert!(s_union.validate(&u_b).is_ok());
+  assert_eq!(s_union.resolve(&u_b).unwrap(), cfg_val!({ "type" => "beta", "v" => "ok" }));
+  assert!(s_union.validate(&u_bad).is_err());
+  assert!(s_union.resolve(&u_bad).is_err());
+  assert_compiled_parity(&s_union, &[u_a, u_b, u_bad]);
+
+  // 7. AllOf combining normalization transforms
+  let s_all_of = SchemaType::all_of([SchemaType::string().trim(), SchemaType::string().to_lowercase(), SchemaType::string().starts_with("hi")]);
+  assert_eq!(s_all_of.resolve(&cfg_val!("  HI THERE  ")).unwrap(), cfg_val!("hi there"));
+  assert_eq!(s_all_of.resolve(&cfg_val!("  BYE  ")).unwrap_err().code, SchemaErrorCode::StartsWith);
+  assert_compiled_parity(&s_all_of, &[cfg_val!("  HI THERE  "), cfg_val!("hi"), cfg_val!("  BYE  ")]);
+
+  // 8. dependent_schemas string mutation triggers parent field re-validation
+  let s_dep = SchemaType::object()
+    .optional_field("strict_mode", SchemaType::boolean())
+    .required_field("code", SchemaType::string().min_len(3))
+    .dependent_schema("strict_mode", SchemaType::object().lenient().required_field("code", SchemaType::string().trim().to_uppercase()).build())
+    .build();
+  let dep_ok = cfg_val!({ "strict_mode" => true, "code" => "  abc  " });
+  let dep_too_short = cfg_val!({ "strict_mode" => true, "code" => "  a  " });
+  assert_eq!(s_dep.resolve(&dep_ok).unwrap(), cfg_val!({ "strict_mode" => true, "code" => "ABC" }));
+  assert_eq!(s_dep.resolve(&dep_too_short).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_compiled_parity(&s_dep, &[dep_ok, dep_too_short]);
+
+  // 9. Cache invalidation when mutating via builders & postcard round-trips
+  let mut cached = SchemaType::string();
+  assert_eq!(cached.resolve(&cfg_val!("  AbC  ")).unwrap(), cfg_val!("  AbC  "));
+  cached = cached.trim().to_lowercase();
+  assert_eq!(cached.resolve(&cfg_val!("  AbC  ")).unwrap(), cfg_val!("abc"));
+
+  for schema in [&s_trim, &s_lower, &s_upper, &s_both_lower, &s_both_upper, &s_email, &s_enum, &s_obj, &s_union, &s_dep] {
+    assert_postcard_rt(schema);
+  }
 }

@@ -1,7 +1,7 @@
 mod compile;
 mod validate;
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaKind, SchemaType, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaKind, SchemaType, StringCase, StringFormat};
 use crate::value::{
   ConfigObject, ConfigValue, EMPTY_SLOT, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed,
   set_slot_in, slot_table_cap, try_lookup_or_empty_slice,
@@ -568,6 +568,8 @@ struct CompiledStrRule {
   starts_with: Option<Span>,
   ends_with: Option<Span>,
   contains: Option<Span>,
+  trim: bool,
+  case: Option<StringCase>,
 }
 #[derive(Debug, Clone, Copy)]
 struct CompiledNumber {

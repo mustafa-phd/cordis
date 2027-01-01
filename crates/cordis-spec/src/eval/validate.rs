@@ -13,6 +13,26 @@ fn all_ints_in_range(arr: &[ConfigValue], min: i64, max: i64) -> bool {
     scan(chunks, rem, |v| matches!(*v, ConfigValue::Int(n) if (n as u64).wrapping_sub(lo) <= span))
   }
 }
+#[inline]
+fn needs_case(s: &str, case: StringCase) -> bool {
+  if s.is_ascii() {
+    match case {
+      StringCase::Lower => s.bytes().any(|b| b.is_ascii_uppercase()),
+      StringCase::Upper => s.bytes().any(|b| b.is_ascii_lowercase()),
+    }
+  } else {
+    match case {
+      StringCase::Lower => s.chars().any(|c| {
+        let mut it = c.to_lowercase();
+        it.next() != Some(c) || it.next().is_some()
+      }),
+      StringCase::Upper => s.chars().any(|c| {
+        let mut it = c.to_uppercase();
+        it.next() != Some(c) || it.next().is_some()
+      }),
+    }
+  }
+}
 impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
   pub(super) fn eval_val<const SILENT: bool>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
@@ -40,14 +60,26 @@ impl CompiledSchema {
         eq_span(self.strings.as_bytes(), sp, s.as_bytes()).then_some(()).ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::EnumMismatch, || format!("value must be one of [{:?}]", self.str_at(sp))))
       }
       CompiledNode::StringEnum(ei) => self.check_str_set::<SILENT>(&self.str_enums[ei as usize], s),
-      CompiledNode::StringRule(ri) => {
-        let rule = &self.str_rules[ri as usize];
-        check_str::<SILENT>(s, rule.min_len, rule.max_len, rule.format)
-          .and_then(|()| check_str_affixes::<SILENT>(s, rule.starts_with.map(|sp| self.str_at(sp)), rule.ends_with.map(|sp| self.str_at(sp)), rule.contains.map(|sp| self.str_at(sp))))
-          .and_then(|()| rule.one_of.as_ref().map_or(Ok(()), |set| self.check_str_set::<SILENT>(set, s)))
-      }
       _ => Ok(()),
     }
+  }
+  fn eval_str_rule<const SILENT: bool, M: EvalMode>(&self, ri: u32, s: &str) -> Result<M, EvalErr> {
+    let rule = &self.str_rules[ri as usize];
+    let trimmed = if rule.trim { s.trim() } else { s };
+    let normalized = match rule.case {
+      Some(c) if needs_case(trimmed, c) => Cow::Owned(match c {
+        StringCase::Lower => trimmed.to_lowercase(),
+        StringCase::Upper => trimmed.to_uppercase(),
+      }),
+      _ => Cow::Borrowed(trimmed),
+    };
+    let target = normalized.as_ref();
+    check_str::<SILENT>(target, rule.min_len, rule.max_len, rule.format)?;
+    check_str_affixes::<SILENT>(target, rule.starts_with.map(|sp| self.str_at(sp)), rule.ends_with.map(|sp| self.str_at(sp)), rule.contains.map(|sp| self.str_at(sp)))?;
+    if let Some(set) = &rule.one_of {
+      self.check_str_set::<SILENT>(set, target)?;
+    }
+    Ok(if M::RESOLVE && target != s { M::from_opt(Some(ConfigValue::String(normalized.into_owned()))) } else { M::default() })
   }
   #[inline(always)]
   fn has_dep_key(&self, field_idx: u32, span: Span, seen: &[u64], entries: &ConfigObject) -> bool {
@@ -153,6 +185,7 @@ impl CompiledSchema {
           let changed = match (bv, fv) {
             (ConfigValue::Object(a), ConfigValue::Object(b)) => !a.ptr_eq(b),
             (ConfigValue::Array(_), _) => true,
+            (ConfigValue::String(a), ConfigValue::String(b)) => a != b,
             _ => std::mem::discriminant(bv) != std::mem::discriminant(fv),
           };
           if changed {
@@ -321,7 +354,9 @@ impl CompiledSchema {
   #[inline(never)]
   fn check_str_rule_fast(&self, ri: u32, s: &str) -> bool {
     let rule = &self.str_rules[ri as usize];
-    rule.min_len <= 1
+    !rule.trim
+      && rule.case.is_none()
+      && rule.min_len <= 1
       && s.len() >= rule.min_len
       && s.len() <= rule.max_len
       && rule.starts_with.is_none_or(|sp| s.starts_with(self.str_at(sp)))
@@ -536,9 +571,8 @@ impl CompiledSchema {
           let num = self.numbers[nx as usize];
           check_f64::<SILENT>(val, (num.min, num.max, num.flags), (num.mult != NO_IDX).then(|| self.mults[num.mult as usize])).map(|()| M::default())
         }
-        (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_)), V::String(s)) => {
-          self.check_str_node::<SILENT>(n, s).map(|()| M::default())
-        }
+        (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_)), V::String(s)) => self.check_str_node::<SILENT>(n, s).map(|()| M::default()),
+        (CompiledNode::StringRule(ri), V::String(s)) => self.eval_str_rule::<SILENT, M>(ri, s),
         (CompiledNode::Const(ci), v) => deep_equal_budgeted(&self.vals[ci as usize], v, d, steps)
           .map_err(budget_err)?
           .then(M::default)
