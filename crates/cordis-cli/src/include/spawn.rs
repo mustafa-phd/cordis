@@ -251,7 +251,13 @@ async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
     let items = group_items(decl).to_vec();
     let mut child_env = env.clone();
     child_env.group_path.push(decl.spec_id().unwrap_or_default().to_owned());
-    (Group::component(Arc::new(move |p, d| spawn_decl_fiber(p, d, &child_env))), Arc::new(items))
+    let child_index = child_env.fiber_index.clone();
+    let spawner: SpecSpawner = Arc::new(move |p, d| spawn_decl_fiber(p, d, &child_env));
+    let comp = match child_index {
+      Some(idx) => Group::component_with_index(spawner, idx),
+      None => Group::component(spawner),
+    };
+    (comp, Arc::new(items))
   } else if let Some(comp) = env.components.get(name) {
     (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
   } else if is_wasm_path(name) {

@@ -35,7 +35,8 @@ use cordis_fs::{WatchFilter, WatchOptions};
 use cordis_integrity::IntegrityLedger;
 use cordis_integrity::MlDsa65Keypair;
 #[cfg(feature = "builder")]
-use cordis_logger::{LogValue, OutputFormat};
+use cordis_logger::LogValue;
+use cordis_logger::OutputFormat;
 #[cfg(all(feature = "builder", feature = "hmr"))]
 use cordis_package_wasm::{CompileOptions, ComponentOptions, WasmSource, WasmTrustPolicy};
 #[cfg(feature = "hmr")]
@@ -2428,4 +2429,25 @@ async fn in_memory_sql_backend_error_safety_atomic_commit_and_insert_parsing() {
 
   sql_store.close_connection(&conn).await.unwrap();
   rt.shutdown().await;
+}
+
+#[test]
+fn build_logger_json_format_is_feature_aware_and_fallible() {
+  let dir = TestProject::new("logger-json-feature");
+  let log_path = dir.join("should-not-exist.log");
+
+  let cfg_console = WorkerConfig { log_format: Some(OutputFormat::Json), ..Default::default() };
+  let cfg_with_file = WorkerConfig { log_format: Some(OutputFormat::Json), log_file: Some(ps(&log_path)), ..Default::default() };
+
+  #[cfg(not(feature = "json"))]
+  {
+    assert!(build_logger(&cfg_console).is_err(), "build_logger with Json format must return Err without `json` feature");
+    assert!(build_logger(&cfg_with_file).is_err(), "build_logger with Json format + log_file must return Err without `json` feature");
+    assert!(!log_path.exists(), "console exporter validation failure must not create log file on disk");
+  }
+  #[cfg(feature = "json")]
+  {
+    assert!(build_logger(&cfg_console).is_ok(), "build_logger with Json format must succeed with `json` feature");
+    assert!(build_logger(&cfg_with_file).is_ok(), "build_logger with Json format + log_file must succeed with `json` feature");
+  }
 }

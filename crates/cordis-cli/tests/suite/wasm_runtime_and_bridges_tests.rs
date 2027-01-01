@@ -4292,3 +4292,110 @@ async fn in_memory_sql_backend_rejects_trailing_clauses_and_preserves_if_not_exi
   let orphan_dup = store.execute(&conn, "CREATE TABLE orphan (a TEXT)", &[]).await.expect_err("CREATE TABLE on existing row-populated table must fail");
   assert!(matches!(orphan_dup, SqlError::InvalidQuery(_)), "expected InvalidQuery, got {orphan_dup:?}");
 }
+
+#[tokio::test]
+async fn in_memory_sql_backend_scales_linearly_for_10k_tx_ops() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::SqlValue;
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 4, max_tables: 8, max_rows_per_table: 10_000, max_total_rows: 10_000, max_tx_ops: 10_001 });
+  let conn = store.open("scale").await.unwrap();
+  let tx = store.begin(&conn).await.unwrap();
+  store.tx_execute(&tx, "CREATE TABLE events (id INTEGER, label TEXT)", &[]).await.unwrap();
+  for i in 0..10_000_i64 {
+    store.tx_execute(&tx, "INSERT INTO events VALUES (?, ?)", &[SqlValue::S64(i), SqlValue::Text("ok".into())]).await.unwrap();
+  }
+  let mid = store.tx_query(&tx, "SELECT * FROM events WHERE id = ?", &[SqlValue::S64(9_999)]).await.unwrap();
+  assert_eq!(mid.rows.len(), 1);
+  assert_eq!(mid.rows[0][0], SqlValue::S64(9_999));
+  store.commit(&tx).await.unwrap();
+
+  let committed = store.query(&conn, "SELECT * FROM events", &[]).await.unwrap();
+  assert_eq!(committed.rows.len(), 10_000);
+}
+
+#[tokio::test]
+async fn in_memory_sql_backend_concurrent_tx_execute_enforces_limits() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+  // 1. Concurrent tx_execute strictly enforces max_tx_ops.
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 4, max_tables: 4, max_rows_per_table: 100, max_total_rows: 100, max_tx_ops: 16 });
+  let conn = store.open("conc").await.unwrap();
+  store.execute(&conn, "CREATE TABLE items (id INTEGER)", &[]).await.unwrap();
+  let tx = store.begin(&conn).await.unwrap();
+  let mut handles = Vec::new();
+  for i in 0..64_i64 {
+    let (s, tid) = (store.clone(), tx.clone());
+    handles.push(tokio::spawn(async move { s.tx_execute(&tid, "INSERT INTO items VALUES (?)", &[SqlValue::S64(i)]).await }));
+  }
+  let (mut ok_count, mut limit_count) = (0usize, 0usize);
+  for h in handles {
+    match h.await.unwrap() {
+      Ok(_) => ok_count += 1,
+      Err(SqlError::LimitExceeded(_)) => limit_count += 1,
+      Err(other) => panic!("unexpected error: {other:?}"),
+    }
+  }
+  assert_eq!(ok_count, 16);
+  assert_eq!(limit_count, 48);
+  store.commit(&tx).await.unwrap();
+  assert_eq!(store.query(&conn, "SELECT * FROM items", &[]).await.unwrap().rows.len(), 16);
+
+  // 2. Concurrent tx_execute strictly enforces max_rows_per_table and max_total_rows.
+  let store2 = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 4, max_tables: 4, max_rows_per_table: 10, max_total_rows: 12, max_tx_ops: 100 });
+  let conn2 = store2.open("conc2").await.unwrap();
+  store2.execute(&conn2, "CREATE TABLE a (id INTEGER)", &[]).await.unwrap();
+  store2.execute(&conn2, "CREATE TABLE b (id INTEGER)", &[]).await.unwrap();
+  let tx2 = store2.begin(&conn2).await.unwrap();
+  let mut handles2 = Vec::new();
+  for i in 0..30_i64 {
+    let (s, tid) = (store2.clone(), tx2.clone());
+    handles2.push(tokio::spawn(async move { s.tx_execute(&tid, "INSERT INTO a VALUES (?)", &[SqlValue::S64(i)]).await }));
+  }
+  let mut ok_a = 0usize;
+  for h in handles2 {
+    if h.await.unwrap().is_ok() {
+      ok_a += 1;
+    }
+  }
+  assert_eq!(ok_a, 10, "max_rows_per_table must cap concurrent inserts at 10");
+  let mut handles3 = Vec::new();
+  for i in 0..10_i64 {
+    let (s, tid) = (store2.clone(), tx2.clone());
+    handles3.push(tokio::spawn(async move { s.tx_execute(&tid, "INSERT INTO b VALUES (?)", &[SqlValue::S64(i)]).await }));
+  }
+  let mut ok_b = 0usize;
+  for h in handles3 {
+    if h.await.unwrap().is_ok() {
+      ok_b += 1;
+    }
+  }
+  assert_eq!(ok_b, 2, "max_total_rows=12 with 10 in `a` must cap concurrent inserts in `b` at 2");
+  store2.commit(&tx2).await.unwrap();
+}
+
+#[tokio::test]
+async fn in_memory_sql_backend_failed_commit_retains_tx_and_if_not_exists_preserves_columns() {
+  use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
+  use cordis_package_wasm::{SqlError, SqlValue};
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 4, max_tables: 4, max_rows_per_table: 10, max_total_rows: 2, max_tx_ops: 10 });
+  let conn = store.open("atomic").await.unwrap();
+  store.execute(&conn, "CREATE TABLE t1 (id INTEGER, name TEXT)", &[]).await.unwrap();
+  store.execute(&conn, "CREATE TABLE t2 (id INTEGER)", &[]).await.unwrap();
+
+  let tx = store.begin(&conn).await.unwrap();
+  // CREATE TABLE IF NOT EXISTS inside a transaction must preserve existing schema and col_index.
+  store.tx_execute(&tx, "CREATE TABLE IF NOT EXISTS t1 (other TEXT)", &[]).await.unwrap();
+  store.tx_execute(&tx, "INSERT INTO t1 (id, name) VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("staged".into())]).await.unwrap();
+  // Concurrent committed writes fill up max_total_rows=2 before tx commits.
+  store.execute(&conn, "INSERT INTO t2 VALUES (?)", &[SqlValue::S64(10)]).await.unwrap();
+  store.execute(&conn, "INSERT INTO t2 VALUES (?)", &[SqlValue::S64(20)]).await.unwrap();
+
+  let err = store.commit(&tx).await.expect_err("commit exceeding max_total_rows must fail");
+  assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
+  // Transaction must still be open for inspection and rollback.
+  let staged = store.tx_query(&tx, "SELECT * FROM t1 WHERE name = 'staged'", &[]).await.expect("tx must remain active after failed commit");
+  assert_eq!(staged.rows.len(), 1);
+  assert_eq!(staged.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id", "name"]);
+  store.rollback(&tx).await.expect("rollback after failed commit must succeed");
+  assert!(store.query(&conn, "SELECT * FROM t1", &[]).await.unwrap().rows.is_empty(), "failed commit must not mutate t1");
+}

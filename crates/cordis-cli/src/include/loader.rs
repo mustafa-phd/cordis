@@ -124,6 +124,7 @@ impl Include {
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
+    let fiber_index: FiberIndex = Arc::new(Mutex::new(FxHashMap::default()));
     let (wasm, spawner) = {
       let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
       let loader = match (wasm_loader, base_dir.as_ref()) {
@@ -132,7 +133,7 @@ impl Include {
       };
       let registry = Arc::new(manifest_registry.unwrap_or_else(|| WasmManifestRegistry::from_map(config.wasm_manifests)));
       let wasm = WasmSpawnerState::with_registry(loader, base_dir, registry).with_boot_state(config.wasm_inject, verified_boot).with_otlp_exporter(otlp_exporter);
-      let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new() };
+      let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone(), group_path: Vec::new(), fiber_index: Some(Arc::clone(&fiber_index)) };
       let spawner: SpecSpawner = Arc::new(move |parent_ctx: &Context, decl: ConfigValue| spawn_decl_fiber(parent_ctx, decl, &env));
       (wasm, spawner)
     };
@@ -140,7 +141,7 @@ impl Include {
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
     let (reload_tx, _) = tokio::sync::watch::channel(0u64);
     let inner = IncludeInner {
-      group: Group::new(ctx, spawner),
+      group: Group::with_fiber_index(ctx, spawner, Arc::clone(&fiber_index)),
       components,
       wasm,
       base_items: vec![],
@@ -170,6 +171,7 @@ impl Include {
         watch_notify: Arc::new(tokio::sync::Notify::new()),
         reload_tx,
         flush_lock: tokio::sync::Mutex::new(()),
+        fiber_index,
         inner: Mutex::new(inner),
       }),
     };
@@ -332,7 +334,7 @@ impl Include {
     lock(&self.state.inner).group.children()
   }
   pub fn resolve(&self, id: &str) -> Option<Fiber> {
-    lock(&self.state.inner).group.child(id)
+    lock(&self.state.fiber_index).get(id).cloned()
   }
   fn collect_ids(items: &[ConfigValue], out: &mut FxHashSet<String>) {
     for item in items {

@@ -70,7 +70,8 @@ fn add_inject_meta<T: Send + Sync + 'static>(inj: Inject, optional: bool, name: 
   if optional { inj.optional_named_meta(name, meta) } else { inj.with_named_meta(name, meta) }
 }
 pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
-  let env = SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())), group_path: Vec::new() };
+  let env =
+    SpecRuntimeEnv { components, global_realms: Arc::new(Mutex::new(HashMap::new())), wasm: WasmSpawnerState::new(None, None, Arc::new(HashMap::new())), group_path: Vec::new(), fiber_index: None };
   Arc::new(move |parent_ctx, decl| spawn_decl_fiber(parent_ctx, decl, &env))
 }
 impl DiagnosticWarning {
@@ -184,6 +185,7 @@ impl_from!(
   AggregateError => IncludeError::Aggregate,
   IntegrityError => IncludeError::Integrity,
 );
+type FiberIndex = Arc<Mutex<FxHashMap<String, Fiber>>>;
 const GROUP_META_KEY: &str = "cordis.group";
 pub type SpecSpawner = Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
 #[derive(Clone)]
@@ -191,6 +193,7 @@ pub struct Group {
   ctx: Context,
   spawner: SpecSpawner,
   state: Arc<Mutex<GroupState>>,
+  fiber_index: Option<FiberIndex>,
 }
 #[derive(Clone, Default)]
 pub struct ComponentMap {
@@ -202,6 +205,7 @@ struct SpecRuntimeEnv {
   global_realms: GlobalRealmMap,
   wasm: WasmSpawnerState,
   group_path: Vec<String>,
+  fiber_index: Option<FiberIndex>,
 }
 pub(super) type OverlayLayers = [Option<Vec<ConfigValue>>; 3];
 pub(crate) struct PreloadedInclude {
@@ -258,6 +262,7 @@ struct IncludeState {
   watch_notify: Arc<tokio::sync::Notify>,
   reload_tx: tokio::sync::watch::Sender<u64>,
   flush_lock: tokio::sync::Mutex<()>,
+  fiber_index: FiberIndex,
   inner: Mutex<IncludeInner>,
 }
 impl GroupState {
@@ -276,7 +281,30 @@ impl GroupState {
 }
 impl Group {
   pub fn new(ctx: Context, spawner: SpecSpawner) -> Self {
-    Self { ctx, spawner, state: Arc::new(Mutex::new(GroupState::default())) }
+    Self { ctx, spawner, state: Arc::new(Mutex::new(GroupState::default())), fiber_index: None }
+  }
+  fn with_fiber_index(ctx: Context, spawner: SpecSpawner, fiber_index: FiberIndex) -> Self {
+    Self { ctx, spawner, state: Arc::new(Mutex::new(GroupState::default())), fiber_index: Some(fiber_index) }
+  }
+  fn index_insert(&self, id: &str, fiber: &Fiber) {
+    if let Some(ref idx) = self.fiber_index {
+      lock(idx).insert(id.to_owned(), fiber.clone());
+      let (idx_c, id_owned, fid) = (Arc::clone(idx), id.to_owned(), fiber.id());
+      fiber.signal().on_abort(move || {
+        let mut map = lock(&idx_c);
+        if map.get(&id_owned).is_some_and(|cur| cur.id() == fid) {
+          map.remove(&id_owned);
+        }
+      });
+    }
+  }
+  fn index_remove_if_match(&self, id: &str, fiber: &Fiber) {
+    if let Some(ref idx) = self.fiber_index {
+      let mut map = lock(idx);
+      if map.get(id).is_some_and(|cur| cur.id() == fiber.id()) {
+        map.remove(id);
+      }
+    }
   }
   pub fn child(&self, id: &str) -> Option<Fiber> {
     lock(&self.state).children.get(id).cloned()
@@ -292,8 +320,17 @@ impl Group {
     fibers.into_iter().for_each(|f| self.ctx.spawn(Box::pin(async move { _ = f.dispose().await })));
   }
   pub fn component(spawner: SpecSpawner) -> CoreComponent {
+    Self::component_inner(spawner, None)
+  }
+  fn component_with_index(spawner: SpecSpawner, fiber_index: FiberIndex) -> CoreComponent {
+    Self::component_inner(spawner, Some(fiber_index))
+  }
+  fn component_inner(spawner: SpecSpawner, fiber_index: Option<FiberIndex>) -> CoreComponent {
     CoreComponent::with_config::<Vec<ConfigValue>, _>(move |ctx, init| {
-      let group = Group::new(ctx.clone(), Arc::clone(&spawner));
+      let group = match &fiber_index {
+        Some(idx) => Group::with_fiber_index(ctx.clone(), Arc::clone(&spawner), Arc::clone(idx)),
+        None => Group::new(ctx.clone(), Arc::clone(&spawner)),
+      };
       group.reconcile((*init).clone())?;
       let ug = group.clone();
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
@@ -318,12 +355,21 @@ impl Group {
     Ok(actions)
   }
   pub async fn dispose(&self) {
-    let fibers: Vec<Fiber> = {
+    let drained: Vec<(String, Fiber)> = {
       let mut st = lock(&self.state);
       let false = st.disposed else { return };
       _ = (st.disposed = true, st.config.clear(), st.config_index.clear());
-      st.children.drain().map(|(_, f)| f).collect()
+      st.children.drain().collect()
     };
+    if let Some(ref idx) = self.fiber_index {
+      let mut map = lock(idx);
+      for (id, f) in &drained {
+        if map.get(id).is_some_and(|cur| cur.id() == f.id()) {
+          map.remove(id);
+        }
+      }
+    }
+    let fibers: Vec<Fiber> = drained.into_iter().map(|(_, f)| f).collect();
     fibers.iter().for_each(Fiber::begin_dispose);
     _ = join_all(fibers.into_iter().map(|f| async move { _ = f.dispose().await })).await;
   }
@@ -335,7 +381,11 @@ impl Group {
       let mut removed_slots = HashSet::new();
       for action in actions {
         if let GroupAction::Remove { id } = action {
-          st.children.remove(id).map(|f| (f.begin_dispose(), removed_fibers.push(f)));
+          if let Some(f) = st.children.remove(id) {
+            self.index_remove_if_match(id, &f);
+            f.begin_dispose();
+            removed_fibers.push(f);
+          }
           removed_slots.extend(st.config_index.remove(id));
         }
       }
@@ -370,7 +420,12 @@ impl Group {
           }
           GroupAction::Create { id, config } => {
             let Some(f) = spawned_iter.next() else { return Err(CoreError::custom("missing pre-spawned fiber for GroupAction::Create")) };
-            st.children.remove(id).map(|old| (old.begin_dispose(), to_dispose.push(old)));
+            if let Some(old) = st.children.remove(id) {
+              self.index_remove_if_match(id, &old);
+              old.begin_dispose();
+              to_dispose.push(old);
+            }
+            self.index_insert(id, &f);
             st.children.insert(id.clone(), f);
             track_config.then(|| st.upsert_cfg(id, config));
           }
