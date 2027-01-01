@@ -24,6 +24,8 @@ mod symmetric_key;
 mod tile_reader;
 #[cfg(feature = "ledger")]
 mod tile_store;
+#[cfg(feature = "pqc")]
+mod tuf_metadata;
 #[cfg(all(unix, feature = "std"))]
 mod unix_socket;
 mod wire_and_depth;

@@ -43,8 +43,8 @@ impl PathDelegation {
     if self.roles.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
     }
-    if self.roles.contains(KeyRoles::ROOT) {
-      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} cannot delegate KeyRoles::ROOT", self.name)));
+    if !(self.roles & (KeyRoles::ROOT | KeyRoles::TIMESTAMP | KeyRoles::SNAPSHOT)).is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} cannot delegate KeyRoles::ROOT, KeyRoles::TIMESTAMP, or KeyRoles::SNAPSHOT", self.name)));
     }
     check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
     let has_patterns = !self.path_patterns.is_empty();

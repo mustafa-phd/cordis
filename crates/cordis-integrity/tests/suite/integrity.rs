@@ -1045,26 +1045,50 @@ fn trust_store_from_postcard_accepts_raw_keys_with_varint_gt_1024_and_enforces_p
 #[cfg(feature = "pqc")]
 #[test]
 fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
-  assert_eq!((KeyRoles::NONE.bits(), KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits(), KeyRoles::WASM_PLUGIN.bits(), KeyRoles::WITNESS.bits()), (0, 1, 2, 4, 8));
-  assert_eq!((KeyRoles::OPERATIONAL, KeyRoles::ALL), (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN | KeyRoles::WITNESS));
+  assert_eq!(
+    (KeyRoles::NONE.bits(), KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits(), KeyRoles::WASM_PLUGIN.bits(), KeyRoles::WITNESS.bits(), KeyRoles::TIMESTAMP.bits(), KeyRoles::SNAPSHOT.bits()),
+    (0, 1, 2, 4, 8, 16, 32)
+  );
+  assert_eq!(
+    (KeyRoles::OPERATIONAL, KeyRoles::ALL),
+    (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN | KeyRoles::WITNESS | KeyRoles::TIMESTAMP | KeyRoles::SNAPSHOT)
+  );
   assert!(
     KeyRoles::NONE.is_empty()
       && !KeyRoles::ROOT.is_empty()
       && KeyRoles::ALL.contains(KeyRoles::ROOT)
       && KeyRoles::ALL.contains(KeyRoles::OPERATIONAL)
       && KeyRoles::ALL.contains(KeyRoles::WITNESS)
+      && KeyRoles::ALL.contains(KeyRoles::TIMESTAMP)
+      && KeyRoles::ALL.contains(KeyRoles::SNAPSHOT)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::ROOT)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::WITNESS)
+      && !KeyRoles::OPERATIONAL.contains(KeyRoles::TIMESTAMP)
+      && !KeyRoles::OPERATIONAL.contains(KeyRoles::SNAPSHOT)
   );
   assert_eq!(KeyRoles::ROOT.union(KeyRoles::CHECKPOINT), KeyRoles::ROOT | KeyRoles::CHECKPOINT);
   assert_eq!(KeyRoles::ALL.intersection(KeyRoles::OPERATIONAL), KeyRoles::OPERATIONAL);
   assert_eq!(
-    (KeyRoles::from_bits(KeyRoles::ALL.bits()), KeyRoles::from_bits(0), KeyRoles::from_bits(1 << 3), KeyRoles::from_bits(1 << 4), KeyRoles::from_bits(0xFF)),
-    (Some(KeyRoles::ALL), Some(KeyRoles::NONE), Some(KeyRoles::WITNESS), None, None)
+    (
+      KeyRoles::from_bits(KeyRoles::ALL.bits()),
+      KeyRoles::from_bits(0),
+      KeyRoles::from_bits(1 << 3),
+      KeyRoles::from_bits(1 << 4),
+      KeyRoles::from_bits(1 << 5),
+      KeyRoles::from_bits(1 << 6),
+      KeyRoles::from_bits(0xFF)
+    ),
+    (Some(KeyRoles::ALL), Some(KeyRoles::NONE), Some(KeyRoles::WITNESS), Some(KeyRoles::TIMESTAMP), Some(KeyRoles::SNAPSHOT), None, None)
   );
-  for (r, s) in
-    [(KeyRoles::NONE, "NONE"), (KeyRoles::ROOT, "ROOT"), (KeyRoles::WITNESS, "WITNESS"), (KeyRoles::OPERATIONAL, "CHECKPOINT|WASM_PLUGIN"), (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN|WITNESS")]
-  {
+  for (r, s) in [
+    (KeyRoles::NONE, "NONE"),
+    (KeyRoles::ROOT, "ROOT"),
+    (KeyRoles::WITNESS, "WITNESS"),
+    (KeyRoles::TIMESTAMP, "TIMESTAMP"),
+    (KeyRoles::SNAPSHOT, "SNAPSHOT"),
+    (KeyRoles::OPERATIONAL, "CHECKPOINT|WASM_PLUGIN"),
+    (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN|WITNESS|TIMESTAMP|SNAPSHOT"),
+  ] {
     assert_eq!(format!("{r}"), s);
   }
   let mut mask = KeyRoles::CHECKPOINT;
