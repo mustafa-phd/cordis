@@ -632,6 +632,13 @@ struct CompiledTuple {
   unique_items: bool,
   contains: u32,
 }
+#[derive(Debug, Clone)]
+struct CompiledDefault {
+  node: u32,
+  raw: ConfigValue,
+  cached: Option<ConfigValue>,
+  cache_until: u8,
+}
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,
@@ -643,7 +650,7 @@ pub struct CompiledSchema {
   obj_lookups: Vec<(u64, SlotTable)>,
   bitmasks: Vec<u64>,
   fields: Vec<CompiledField>,
-  defaults: Vec<(u32, ConfigValue, u8)>,
+  defaults: Vec<CompiledDefault>,
   unions: Vec<CompiledUnion>,
   union_tags: Vec<CompiledUnionTag>,
   tag_field_indices: Vec<u32>,

@@ -362,9 +362,13 @@ impl CompiledSchema {
         while rem != 0 {
           let (name_sp, node_id, def_idx) = fields[(wi << 6) + rem.trailing_zeros() as usize];
           let (cd, fname) = ((rem &= rem - 1, &self.defaults[def_idx as usize]).1, self.str_at(name_sp));
-          let resolved =
-            if child_depth < usize::from(cd.2) { None } else { self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.1, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))? }
-              .unwrap_or_else(|| cd.1.clone());
+          let resolved = if child_depth < usize::from(cd.cache_until)
+            && let Some(cached) = &cd.cached
+          {
+            cached.clone()
+          } else {
+            self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.raw, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))?.unwrap_or_else(|| cd.raw.clone())
+          };
           out_vec.push((fname.to_owned(), resolved));
         }
       }
@@ -785,7 +789,11 @@ impl CompiledSchema {
           }
           if matched { Ok(()) } else { self.union_none::<SILENT, ()>(union.variants, val, d, steps) }
         }
-        CompiledNode::Fallback(_) => Ok(()),
+        CompiledNode::Fallback(fi) => {
+          consume_step(steps)?;
+          ((node, d) = (self.fallbacks[fi as usize].0, d + 1));
+          continue;
+        }
         _ => self.eval_val::<SILENT>(node, val, d, steps),
       };
     }
@@ -841,22 +849,31 @@ impl CompiledSchema {
             cur = Some(next);
             last_reval_changed = Some(i);
           }
-        } else if (transformed[i >> 6] & bit) != 0 {
+        } else if (transformed[i >> 6] & bit) != 0 || (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
           self.reval_node::<SILENT>(var, target, d + 1, steps)?;
+        } else if (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0 {
+          if let Some(next) = self.eval_node::<SILENT, M>(var, target, d + 1, steps)?.into_opt() {
+            cur = Some(next);
+            last_reval_changed = Some(i);
+          }
         } else {
           self.eval_val::<SILENT>(var, target, d + 1, steps)?;
         }
       }
-      if let Some(last_rc) = last_reval_changed
-        && let Some(ref resolved) = cur
-      {
+      while let Some(last_rc) = last_reval_changed.take() {
         for (i, &(var, _)) in variants.iter().enumerate() {
           if i == last_rc {
             continue;
           }
           consume_step(steps)?;
-          if (transformed[i >> 6] & (1u64 << (i & 63))) != 0 {
+          let resolved = cur.as_ref().unwrap_or(v);
+          if (transformed[i >> 6] & (1u64 << (i & 63))) != 0 || (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
             self.reval_node::<SILENT>(var, resolved, d + 1, steps)?;
+          } else if (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0 {
+            if let Some(next) = self.eval_node::<SILENT, M>(var, resolved, d + 1, steps)?.into_opt() {
+              cur = Some(next);
+              last_reval_changed = Some(i);
+            }
           } else {
             self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
           }
@@ -999,7 +1016,7 @@ impl CompiledSchema {
                 consume_step(steps)?;
                 let final_branch = pick(&resolved2, steps)?;
                 if final_branch != new_branch && final_branch != NO_IDX {
-                  self.eval_val::<SILENT>(final_branch, &resolved2, d + 1, steps)?;
+                  self.reval_node::<SILENT>(final_branch, &resolved2, d + 1, steps)?;
                 }
                 out = Some(resolved2);
               }
