@@ -183,22 +183,21 @@ fn body_extractors_are_rejected_as_non_final_handler_arguments() {
     assert!(
       CheckParts::<Extension<ReqUser>>::IS_PARTS
         && CheckParts::<Headers>::IS_PARTS
+        && CheckParts::<Request>::IS_PARTS
         && CheckParts::<Option<Query<SearchQuery>>>::IS_PARTS
         && CheckParts::<Result<Query<SearchQuery>, ServerError>>::IS_PARTS
     );
-    assert!(
-      !CheckParts::<Request>::IS_PARTS
-        && !CheckParts::<Bytes>::IS_PARTS
-        && !CheckParts::<String>::IS_PARTS
-        && !CheckParts::<Form<ItemPayload>>::IS_PARTS
-        && !CheckParts::<Postcard<ItemPayload>>::IS_PARTS
-    );
+    assert!(!CheckParts::<Bytes>::IS_PARTS && !CheckParts::<String>::IS_PARTS && !CheckParts::<Form<ItemPayload>>::IS_PARTS && !CheckParts::<Postcard<ItemPayload>>::IS_PARTS);
     #[cfg(feature = "json")]
     assert!(!CheckParts::<Json<ItemPayload>>::IS_PARTS);
 
     assert!(CheckHandler::<fn() -> Ready<()>, ()>::IS_HANDLER && CheckHandler::<fn(Request) -> Ready<()>, (Request,)>::IS_HANDLER);
-    assert!(CheckHandler::<fn(Headers, Bytes) -> Ready<()>, (Headers, Bytes)>::IS_HANDLER && CheckHandler::<fn(Path<UserPath>, String) -> Ready<()>, (Path<UserPath>, String)>::IS_HANDLER);
-    assert!(!CheckHandler::<fn(Bytes, String) -> Ready<()>, (Bytes, String)>::IS_HANDLER && !CheckHandler::<fn(Request, Bytes) -> Ready<()>, (Request, Bytes)>::IS_HANDLER);
+    assert!(
+      CheckHandler::<fn(Headers, Bytes) -> Ready<()>, (Headers, Bytes)>::IS_HANDLER
+        && CheckHandler::<fn(Request, Bytes) -> Ready<()>, (Request, Bytes)>::IS_HANDLER
+        && CheckHandler::<fn(Path<UserPath>, String) -> Ready<()>, (Path<UserPath>, String)>::IS_HANDLER
+    );
+    assert!(!CheckHandler::<fn(Bytes, String) -> Ready<()>, (Bytes, String)>::IS_HANDLER);
     assert!(
       !CheckHandler::<fn(Bytes, Headers) -> Ready<()>, (Bytes, Headers)>::IS_HANDLER
         && !CheckHandler::<fn(Form<ItemPayload>, Postcard<ItemPayload>) -> Ready<()>, (Form<ItemPayload>, Postcard<ItemPayload>)>::IS_HANDLER

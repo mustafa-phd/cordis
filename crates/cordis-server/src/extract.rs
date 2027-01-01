@@ -3,6 +3,8 @@ use crate::http::cookie::{CookieJar, CookieKeyRing, SignedCookieJar};
 use crate::response::Json;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::response::{HttpResponseData, IntoResponse, Response};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::server::RouteNext;
 use crate::{Headers, Request, Res, ServerError, protocol::RouteDescriptor, response::Postcard};
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -131,6 +133,7 @@ impl_extract! {
   impl[] Scheme => |req| Ok(Self(req.scheme()));
   impl[] ClientIp => |req| req.client_ip().map(Self).ok_or_else(|| ServerError::bad_request("missing client IP").with_code("MISSING_CLIENT_IP"));
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
+  impl[] Request => |req| Ok(req.clone());
   impl[] CookieJar => |req| Ok(CookieJar::from_cookies(req.cookies().clone()));
   impl[] SignedCookieJar => |req| {
     req
@@ -155,12 +158,6 @@ impl<T: FromRequestParts + Send> FromRequest for T {
   #[inline]
   async fn from_request(req: Request) -> Res<Self> {
     T::from_request_parts(&req).await
-  }
-}
-impl FromRequest for Request {
-  #[inline]
-  fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send {
-    std::future::ready(Ok(req))
   }
 }
 impl_extract! {
@@ -207,3 +204,28 @@ macro_rules! impl_handlers {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl_handlers!(([], T1), ([T1], T2), ([T1, T2], T3), ([T1, T2, T3], T4), ([T1, T2, T3, T4], T5), ([T1, T2, T3, T4, T5], T6), ([T1, T2, T3, T4, T5, T6], T7), ([T1, T2, T3, T4, T5, T6, T7], T8),);
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MiddlewareHandler<T>: Send + Sync + 'static {
+  fn call(self: Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
+}
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! impl_middleware_handlers {
+  ($([$($p:ident),*]),* $(,)?) => {
+    $(
+      #[allow(non_snake_case)]
+      impl<F, Fut, R, $($p,)*> MiddlewareHandler<($($p,)*)> for F
+      where F: Fn($($p,)* RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse, $($p: FromRequestParts + Send,)* {
+        fn call(self: Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+          Box::pin(async move {
+            $(let $p = $p::from_request_parts(&req).await?;)*
+            drop(req);
+            (self)($($p,)* next).await.into_response(&res)?;
+            Ok(None)
+          })
+        }
+      }
+    )*
+  };
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl_middleware_handlers!([], [T1], [T1, T2], [T1, T2, T3], [T1, T2, T3, T4], [T1, T2, T3, T4, T5], [T1, T2, T3, T4, T5, T6], [T1, T2, T3, T4, T5, T6, T7], [T1, T2, T3, T4, T5, T6, T7, T8]);
