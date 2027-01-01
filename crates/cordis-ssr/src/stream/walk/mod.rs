@@ -66,9 +66,9 @@ pub(super) struct WalkBudget {
   pub(super) max_suspense: Option<usize>,
   pub(super) html5: Html5Scanner,
   pub(in crate::stream) saw_raw: bool,
-  pub(in crate::stream) head_non_root_data: bool,
-  pub(in crate::stream) body_root_data: Option<bool>,
-  pub(in crate::stream) last_raw_end: usize,
+  head_non_root_data: bool,
+  body_root_data: Option<bool>,
+  last_raw_end: usize,
   pub(super) err: Option<SsrError>,
 }
 impl WalkBudget {

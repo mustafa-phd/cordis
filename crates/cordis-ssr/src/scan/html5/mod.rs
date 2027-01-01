@@ -104,16 +104,16 @@ pub(crate) enum Html5Op<'a> {
 
 #[derive(Default, Clone)]
 pub(crate) struct Html5Scanner {
-  pub(super) scope: VecNsScope,
-  pub(super) raw_tag: Option<&'static str>,
-  pub(super) script_esc: u8,
+  scope: VecNsScope,
+  raw_tag: Option<&'static str>,
+  script_esc: u8,
   mode: ScanMode,
   attr_track: TagAttrTrack,
-  pub(super) noscript_depth: usize,
-  pub(super) raw_elem_depth: usize,
+  noscript_depth: usize,
+  raw_elem_depth: usize,
   escaped_plaintext: bool,
   buf: [u8; SCAN_BUF_CAP],
-  pub(super) buf_len: u8,
+  buf_len: u8,
 }
 impl Html5Scanner {
   #[inline(always)]

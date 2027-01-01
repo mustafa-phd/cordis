@@ -43,7 +43,7 @@ mod serde_bytes_body {
 }
 
 #[inline]
-pub(crate) fn normalize_cache_url(raw: &str) -> Cow<'_, str> {
+pub(super) fn normalize_cache_url(raw: &str) -> Cow<'_, str> {
   let base = memchr::memchr(b'#', raw.as_bytes()).map_or(raw, |h| &raw[..h]);
   if memchr::memchr(b'@', base.as_bytes()).is_none() {
     return Cow::Borrowed(base);
@@ -137,9 +137,9 @@ pub trait HttpCacheStore: Send + Sync + 'static {
   }
 }
 
-pub(crate) struct CacheLookupHit {
-  pub(crate) entry: Arc<CachedResponse>,
-  pub(crate) resp_cc: CacheControl,
+pub(super) struct CacheLookupHit {
+  pub(super) entry: Arc<CachedResponse>,
+  pub(super) resp_cc: CacheControl,
 }
 
 #[derive(Clone)]
@@ -163,7 +163,7 @@ impl SharedCacheStore {
   pub fn into_arc(self) -> Arc<dyn HttpCacheStore> {
     self.store
   }
-  pub(crate) async fn get_entry(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+  pub(super) async fn get_entry(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
     if let Some(mem) = &self.memory {
       return mem.get_sync(method, url, req_headers);
     }
@@ -171,14 +171,14 @@ impl SharedCacheStore {
     let resp_cc = parse_cache_control(&entry.headers);
     Some(CacheLookupHit { entry: Arc::new(entry), resp_cc })
   }
-  pub(crate) async fn put_entry(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
+  pub(super) async fn put_entry(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     if let Some(mem) = &self.memory {
       mem.put_sync(method, url, entry, resp_cc);
       return;
     }
     self.store.put(method, url, entry).await;
   }
-  pub(crate) async fn delete_url_fast(&self, url: &str) {
+  pub(super) async fn delete_url_fast(&self, url: &str) {
     if let Some(mem) = &self.memory {
       mem.delete_url_sync(url);
       return;
@@ -538,13 +538,13 @@ impl MemoryCacheStore {
     self.inner.max_entry_bytes
   }
 
-  pub(crate) fn get_sync(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+  fn get_sync(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
     let method = normalize_method_borrowed(method);
     let url = normalize_cache_url(url);
     self.shard_for(&url).lock().ok().and_then(|mut g| g.get(&method, &url, req_headers))
   }
 
-  pub(crate) fn put_sync(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
+  fn put_sync(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     let method = normalize_method_borrowed(method);
     let url = normalize_cache_url(url);
     if let Ok(mut g) = self.shard_for(&url).lock() {
@@ -552,14 +552,14 @@ impl MemoryCacheStore {
     }
   }
 
-  pub(crate) fn delete_url_sync(&self, url: &str) {
+  fn delete_url_sync(&self, url: &str) {
     let url = normalize_cache_url(url);
     if let Ok(mut g) = self.shard_for(&url).lock() {
       g.delete_url(&url);
     }
   }
 
-  pub(crate) fn clear_sync(&self) {
+  fn clear_sync(&self) {
     for shard in &self.inner.shards {
       if let Ok(mut g) = shard.lock() {
         g.clear();
