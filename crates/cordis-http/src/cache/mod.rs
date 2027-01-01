@@ -201,7 +201,7 @@ pub(crate) async fn begin_request(
   let key_url = store::normalize_cache_url(target.as_str()).into_owned();
   let cache_active = mode != CacheMode::NoStore;
   let needs_invalidation = policy::is_unsafe_method(&method);
-  let req_cc = if cache_active { policy::parse_cache_control(base_headers) } else { CacheControl::default() };
+  let req_cc = if cache_active { parse_cache_control(base_headers) } else { CacheControl::default() };
   let mut stale_entry = None;
   if cache_active && policy::is_cacheable_method(&method) {
     let only_if_cached = mode == CacheMode::OnlyIfCached || req_cc.only_if_cached;
@@ -320,7 +320,7 @@ impl CacheTx {
       if redirected.is_none() && policy::is_cacheable_method(&self.method) && etag_matches_for_304(&stale_arc.headers, &resp.headers) {
         let mut stale = (**stale_arc).clone();
         let merged_headers = policy::merge_304_headers(&stale.headers, &resp.headers);
-        let merged_cc = policy::parse_cache_control(&merged_headers);
+        let merged_cc = parse_cache_control(&merged_headers);
         let initial_age = policy::compute_initial_age(&merged_headers, self.request_time, response_time);
         let freshness_lifetime = policy::compute_freshness_lifetime(&merged_headers, &merged_cc, response_time, self.shared, self.default_ttl_secs);
         stale.headers = merged_headers;
@@ -346,7 +346,7 @@ impl CacheTx {
     }
     if let Some(rt) = redirected {
       if policy::is_cacheable_method(&rt.method) {
-        let mut hop_rcc = policy::parse_cache_control(&rt.headers);
+        let mut hop_rcc = parse_cache_control(&rt.headers);
         hop_rcc.no_store |= self.req_cc.no_store;
         self.store_response(&rt.method, &rt.url, &rt.sanitized_url, &rt.headers, &hop_rcc, &resp, response_time).await;
       }
@@ -361,7 +361,7 @@ impl CacheTx {
 
   #[allow(clippy::too_many_arguments)]
   async fn store_response(&self, method: &str, key_url: &str, fallback_url: &str, req_headers: &HttpHeaders, req_cc: &CacheControl, resp: &HttpResponse, response_time: u64) {
-    let resp_cc = policy::parse_cache_control(&resp.headers);
+    let resp_cc = parse_cache_control(&resp.headers);
     let Some(vary_names) = policy::can_store_response(req_headers, req_cc, resp.status, &resp.headers, &resp_cc, self.shared) else {
       return;
     };

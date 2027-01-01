@@ -543,7 +543,7 @@ async fn cache_sharded_memory_store_concurrent_and_tiny_caps() {
     status: 200,
     status_text: "OK".into(),
     headers: HttpHeaders::new().with("cache-control", "max-age=60"),
-    body: cordis_http::Bytes::from(b),
+    body: Bytes::from(b),
     vary: Vec::new(),
     request_time: now,
     response_time: now,
@@ -916,7 +916,7 @@ async fn streaming_response_yields_first_chunk_before_eof_commits_at_eof_and_pre
 #[tokio::test]
 async fn cache_redirect_strips_injected_validators_and_rejects_unexpected_304() {
   // 1. Same-origin and cross-origin redirect hops strip cache-injected If-None-Match / If-Modified-Since.
-  let seen_target_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
+  let seen_target_headers = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
   let seen_ref = Arc::clone(&seen_target_headers);
   let (ctx, http, _, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), move |url, init, n| {
     let key = format!("{}{}", url.host_str().unwrap_or(""), url.path());

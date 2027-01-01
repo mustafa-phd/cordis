@@ -1590,9 +1590,8 @@ async fn http1_framing_single_read_and_split_read_parity() {
     match r.text().await {
       Ok(body) => {
         assert_eq!(body, "ok", "unexpected body on oversized-multi-line (split={split_mode})");
-        let tr_fut = match tr_fut {
-          Some(fut) => fut,
-          None => panic!("expected trailers receiver when oversized-multi-line body succeeded (split={split_mode})"),
+        let Some(tr_fut) = tr_fut else {
+          panic!("expected trailers receiver when oversized-multi-line body succeeded (split={split_mode})");
         };
         match tr_fut.await {
           Ok(Some(hdrs)) => {

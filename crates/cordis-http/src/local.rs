@@ -13,10 +13,29 @@ use url::Url;
 
 const DATA_URL_BASE64: GeneralPurpose = GeneralPurpose::new(&BASE64_ALPHABET, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
 
-fn method_not_allowed(method: Cow<'static, str>, url: &Url) -> HttpResponse {
+fn guard_get_or_head(method: Cow<'static, str>, url: &Url) -> Result<(bool, Cow<'static, str>), Box<HttpResponse>> {
+  let is_head = method.eq_ignore_ascii_case("HEAD");
+  if is_head || method.eq_ignore_ascii_case("GET") {
+    Ok((is_head, method))
+  } else {
+    let mut headers = HttpHeaders::new();
+    headers.set_str("allow", "GET, HEAD");
+    Err(Box::new(HttpResponse::empty(405, "Method Not Allowed").with_headers(headers).with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() })))
+  }
+}
+
+fn build_ok_response(url: &Url, method: Cow<'static, str>, content_type: &str, content_len: u64, body_bytes: Option<Bytes>) -> HttpResponse {
   let mut headers = HttpHeaders::new();
-  headers.set_str("allow", "GET, HEAD");
-  HttpResponse::empty(405, "Method Not Allowed").with_headers(headers).with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() })
+  headers.set_str("content-type", content_type);
+  let mut len_buf = [0u8; 20];
+  headers.set_str("content-length", std::str::from_utf8(cordis_integrity::ascii::fmt_u64(content_len, &mut len_buf)).unwrap_or("0"));
+  let mut resp = HttpResponse::empty(200, "OK").with_headers(headers).with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() });
+  resp.body = match body_bytes {
+    Some(bytes) => ResponseBody::from_bytes(bytes),
+    None => ResponseBody::empty(),
+  };
+  resp.body.set_declared_content_length(Some(content_len));
+  resp
 }
 
 fn body_too_large(actual: u64, max: usize) -> HttpError {
@@ -24,10 +43,10 @@ fn body_too_large(actual: u64, max: usize) -> HttpError {
 }
 
 pub(crate) fn fetch_data_url(url: &Url, method: Cow<'static, str>, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
-  let is_head = method.eq_ignore_ascii_case("HEAD");
-  if !is_head && !method.eq_ignore_ascii_case("GET") {
-    return Ok(method_not_allowed(method, url));
-  }
+  let (is_head, method) = match guard_get_or_head(method, url) {
+    Ok(allowed) => allowed,
+    Err(resp) => return Ok(*resp),
+  };
   let raw = url.as_str();
   let rest = raw.get(5..).ok_or_else(|| HttpError::invalid_url("invalid data: URL"))?;
   let rest = memchr::memchr(b'#', rest.as_bytes()).map_or(rest, |i| &rest[..i]);
@@ -82,16 +101,8 @@ pub(crate) fn fetch_data_url(url: &Url, method: Cow<'static, str>, max_body: Opt
     out
   };
 
-  let len = decoded.len();
-  let mut headers = HttpHeaders::new();
-  headers.set_str("content-type", &content_type);
-  let mut len_buf = [0u8; 20];
-  headers.set_str("content-length", std::str::from_utf8(cordis_integrity::ascii::fmt_u64(len as u64, &mut len_buf)).unwrap_or("0"));
-  let body = if is_head { ResponseBody::empty() } else { ResponseBody::from_bytes(Bytes::from(decoded)) };
-  let mut resp = HttpResponse::empty(200, "OK").with_headers(headers).with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() });
-  resp.body = body;
-  resp.body.set_declared_content_length(Some(len as u64));
-  Ok(resp)
+  let len = decoded.len() as u64;
+  Ok(build_ok_response(url, method, &content_type, len, (!is_head).then(|| Bytes::from(decoded))))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -155,14 +166,23 @@ const O_NONBLOCK: i32 = {
 };
 
 #[cfg(not(target_arch = "wasm32"))]
+fn map_file_io_error(err: &std::io::Error, url: &Url, method: Cow<'static, str>) -> Result<HttpResponse, HttpError> {
+  match err.kind() {
+    std::io::ErrorKind::NotFound => Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() })),
+    std::io::ErrorKind::PermissionDenied => Err(HttpError::policy_denied(format!("permission denied for file: URL: {err}"))),
+    _ => Err(HttpError::io_error(format!("file: URL I/O error: {err}"))),
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &str, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
   use std::path::Path;
   use tokio::io::AsyncReadExt;
 
-  let is_head = method.eq_ignore_ascii_case("HEAD");
-  if !is_head && !method.eq_ignore_ascii_case("GET") {
-    return Ok(method_not_allowed(method, url));
-  }
+  let (is_head, method) = match guard_get_or_head(method, url) {
+    Ok(allowed) => allowed,
+    Err(resp) => return Ok(*resp),
+  };
   ensure!(matches!(url.host_str(), None | Some("") | Some("localhost")), HttpError::policy_denied(format!("file: URL with non-local host '{}' is blocked", url.host_str().unwrap_or(""))));
   ensure!(memchr::memchr(0, url.path().as_bytes()).is_none() && !url.path().contains("%00"), HttpError::policy_denied("file: URL must not contain NUL bytes"));
 
@@ -181,17 +201,15 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
 
   let canon_path = match tokio::fs::canonicalize(&raw_path).await {
     Ok(p) => p,
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() }));
-    }
-    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(HttpError::policy_denied(format!("permission denied for file: URL: {e}"))),
-    Err(e) => return Err(HttpError::io_error(format!("file: URL I/O error: {e}"))),
+    Err(e) => return map_file_io_error(&e, url, method),
   };
   ensure!(canon_path.starts_with(&canon_root), HttpError::policy_denied("file: URL path escapes configured file_root"));
 
-  if let Ok(pre_meta) = tokio::fs::symlink_metadata(&canon_path).await {
-    ensure!(pre_meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
-  }
+  let pre_meta = match tokio::fs::symlink_metadata(&canon_path).await {
+    Ok(m) => m,
+    Err(e) => return map_file_io_error(&e, url, method),
+  };
+  ensure!(pre_meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
 
   let mut open_opts = tokio::fs::OpenOptions::new();
   open_opts.read(true);
@@ -199,11 +217,7 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
   open_opts.custom_flags(O_NONBLOCK);
   let file = match open_opts.open(&canon_path).await {
     Ok(f) => f,
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-      return Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() }));
-    }
-    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(HttpError::policy_denied(format!("permission denied for file: URL: {e}"))),
-    Err(e) => return Err(HttpError::io_error(format!("file: URL I/O error: {e}"))),
+    Err(e) => return map_file_io_error(&e, url, method),
   };
   let meta = file.metadata().await.map_err(|e| HttpError::io_error(format!("file: URL metadata error: {e}")))?;
   ensure!(meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
@@ -214,7 +228,7 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
   }
 
   let body_bytes = if is_head {
-    Bytes::new()
+    None
   } else {
     let mut buf = Vec::with_capacity((declared_len as usize).min(max_body.unwrap_or(usize::MAX)).min(4 * 1024 * 1024));
     if let Some(max) = max_body {
@@ -224,17 +238,10 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
       let mut file = file;
       file.read_to_end(&mut buf).await.map_err(|e| HttpError::io_error(format!("file: URL read error: {e}")))?;
     }
-    Bytes::from(buf)
+    Some(Bytes::from(buf))
   };
 
-  let final_len = if is_head { declared_len } else { body_bytes.len() as u64 };
-  let mut headers = HttpHeaders::new();
-  headers.set_str("content-type", crate::url::mime_type_for_path(canon_path.to_str().unwrap_or(url.path())));
-  let mut len_buf = [0u8; 20];
-  headers.set_str("content-length", std::str::from_utf8(cordis_integrity::ascii::fmt_u64(final_len, &mut len_buf)).unwrap_or("0"));
-  let body = if is_head { ResponseBody::empty() } else { ResponseBody::from_bytes(body_bytes) };
-  let mut resp = HttpResponse::empty(200, "OK").with_headers(headers).with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() });
-  resp.body = body;
-  resp.body.set_declared_content_length(Some(final_len));
-  Ok(resp)
+  let final_len = body_bytes.as_ref().map_or(declared_len, |b| b.len() as u64);
+  let content_type = crate::url::mime_type_for_path(canon_path.to_str().unwrap_or(url.path()));
+  Ok(build_ok_response(url, method, content_type, final_len, body_bytes))
 }

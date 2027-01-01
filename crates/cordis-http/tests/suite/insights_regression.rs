@@ -921,9 +921,9 @@ async fn multipart_file_helpers_disk_upload_mime_length_empty_and_errors() {
   #[cfg(unix)]
   {
     let part_dir_err = Part::file(tmp.path()).await.unwrap_err();
-    assert_eq!(part_dir_err.kind(), std::io::ErrorKind::IsADirectory);
+    assert_eq!(part_dir_err.kind(), ErrorKind::IsADirectory);
     let form_dir_err = Form::with_boundary("dir-b").unwrap().file("dir", tmp.path()).await.unwrap_err();
-    assert_eq!(form_dir_err.kind(), std::io::ErrorKind::IsADirectory);
+    assert_eq!(form_dir_err.kind(), ErrorKind::IsADirectory);
   }
 }
 
