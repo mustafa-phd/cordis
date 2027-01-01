@@ -405,9 +405,7 @@ fn sync_and_mut_sync_two_listener_and_50_listener_fast_paths() {
             {
               v.dispose_sync().unwrap();
             }
-            if i == 25 {
-              panic!("panic-25");
-            }
+            assert!(i != 25, "panic-25");
             Ok(())
           },
           EventOptions::priority(i as i32),
@@ -1104,7 +1102,7 @@ fn single_listener_emit_sync_never_fires_after_concurrent_dispose() {
     // Warm fast snapshot path on this thread.
     root.emit::<SingleDisposeRaceEv>(&false).unwrap();
 
-    let bar = Arc::new(std::sync::Barrier::new(3));
+    let bar = Arc::new(Barrier::new(3));
     let mut readers = Vec::with_capacity(2);
     for _ in 0..2 {
       let r = root.clone();
@@ -1173,9 +1171,7 @@ fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() 
         p_root
           .on::<MonoZstPanicEv, _>(
             |v| {
-              if *v == 1 {
-                panic!("zst-boom");
-              }
+              assert!(*v != 1, "zst-boom");
               Ok(())
             },
             EventOptions::priority(i),
@@ -1208,9 +1204,7 @@ fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() 
               {
                 d.dispose_sync().unwrap();
               }
-              if *mode == 2 && (i == 5 || i == 40) {
-                panic!("stateful-boom-{i}");
-              }
+              assert!(!(*mode == 2 && (i == 5 || i == 40)), "stateful-boom-{i}");
               Ok(())
             },
             EventOptions::priority(i as i32),
@@ -1241,8 +1235,8 @@ fn mono_50_listener_sync_dispatch_zst_and_stateful_ordering_dispose_and_panic() 
 
 #[test]
 fn wave2_scoped_repr_is_24_bytes_inline() {
-  assert_eq!(std::mem::size_of::<cordis_core::Scoped<()>>(), 3 * std::mem::size_of::<usize>());
-  assert_eq!(std::mem::size_of::<cordis_core::Scoped<u64>>(), 3 * std::mem::size_of::<usize>());
+  assert_eq!(size_of::<cordis_core::Scoped<()>>(), 3 * size_of::<usize>());
+  assert_eq!(size_of::<cordis_core::Scoped<u64>>(), 3 * size_of::<usize>());
 }
 
 #[tokio::test]
@@ -1390,7 +1384,7 @@ async fn wave2_mixed_lifo_disposable_slots_scoped_children_and_concurrent_replac
     f.await_active().await.unwrap();
     fibers.push(f);
   }
-  let bar = Arc::new(std::sync::Barrier::new(2));
+  let bar = Arc::new(Barrier::new(2));
   let b1 = Arc::clone(&bar);
   let rh_clone = root_h.clone();
   let comp_clone = comp.clone();

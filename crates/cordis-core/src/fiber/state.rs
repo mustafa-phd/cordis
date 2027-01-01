@@ -228,7 +228,7 @@ impl FiberData {
     self.cold.as_deref().is_some_and(|c| c.pending_update.is_some())
   }
   #[inline]
-  pub(super) fn effective_inject(&self) -> Option<&Inject> {
+  fn effective_inject(&self) -> Option<&Inject> {
     if self.live { self.cold.as_deref().and_then(|c| c.committed_inject.as_deref()) } else { self.inject.as_deref() }
   }
   #[inline]

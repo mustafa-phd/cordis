@@ -4727,19 +4727,19 @@ async fn emit_async_delivers_to_async_wildcards_alongside_exact_listener() {
   let d_pat = root.on_pattern_async_default("order/*", wild_cb(&pat_hits)).unwrap();
 
   root.emit_async::<FastAsyncWildEv>(Arc::new(10)).await.unwrap();
-  assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (11, 10, 10));
+  assert_eq!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)), (11, 10, 10));
 
   d_any.dispose().await.unwrap();
   root.emit_async::<FastAsyncWildEv>(Arc::new(5)).await.unwrap();
-  assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (16, 10, 15));
+  assert_eq!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)), (16, 10, 15));
 
   d_pat.dispose().await.unwrap();
   root.emit_async::<FastAsyncWildEv>(Arc::new(7)).await.unwrap();
-  assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)) == (23, 10, 15));
+  assert_eq!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst), pat_hits.load(Ordering::SeqCst)), (23, 10, 15));
 
   let _d_any2 = root.on_any_async_default(wild_cb(&any_hits)).unwrap();
   root.emit_async::<FastAsyncWildEv>(Arc::new(3)).await.unwrap();
-  assert!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst)) == (26, 13));
+  assert_eq!((exact_hits.load(Ordering::SeqCst), any_hits.load(Ordering::SeqCst)), (26, 13));
 }
 
 #[test]
@@ -6139,9 +6139,7 @@ async fn fast_paths_par_pending_cascade_bail_and_single_disposal_wildcard_churn(
   let b4 = root
     .on::<FastBailSyncEv, _>(
       |v| {
-        if *v == 99 {
-          panic!("bail-boom");
-        }
+        assert!(*v != 99, "bail-boom");
         Ok((*v == 4).then_some(40))
       },
       EventOptions::priority(4),
@@ -6896,9 +6894,7 @@ async fn wave28_cascade_fast_path_single_multi_depth65_disposal_panic_scope_and_
           let _ = next().await?;
           return next().await; // duplicate next()
         }
-        if *p == 88 {
-          panic!("single async panic");
-        }
+        assert!(*p != 88, "single async panic");
         Ok(next().await? + *p)
       })
     })
@@ -9615,9 +9611,7 @@ fn fast_packed_bail_sync_short_circuit_error_panic_scope_and_disposal() {
         if *v == -1 {
           return Err(CoreError::custom("bail-err"));
         }
-        if *v == -2 {
-          panic!("bail-panic");
-        }
+        assert!(*v != -2, "bail-panic");
         Ok(None)
       },
       opt_p(1),
@@ -9679,9 +9673,7 @@ async fn fast_packed_bail_async_short_circuit_pending_error_panic_scope_and_disp
           if *v == -1 {
             return Err(CoreError::custom("async-bail-err"));
           }
-          if *v == -2 {
-            panic!("async-bail-panic");
-          }
+          assert!(*v != -2, "async-bail-panic");
           Ok(None)
         }
       },
@@ -10303,7 +10295,7 @@ async fn eventbus_waiter_panic_cascade_dedup_and_sync_skipped_trace_filter() {
   cordis_core::event_key!(MixedSyncEv => "mixed/skip-filter", SyncMode, u32, ());
   cordis_core::event_key!(MixedAsyncEv => "mixed/skip-filter", AsyncMode, u32, ());
   cordis_core::event_key!(MixedMutAsyncEv => "mixed/skip-filter-mut", MutAsyncMode, u32, ());
-  let root_h = cordis_core::RootHandle::new();
+  let root_h = RootHandle::new();
   let scope_a = root_h.with_child_scope();
   let scope_b = root_h.with_child_scope();
   let _exact_async = scope_b.on_async::<MixedAsyncEv, _, _>(|_| async { Ok(()) }, opt_pl(1, "exact-async")).unwrap();
@@ -10323,7 +10315,7 @@ async fn eventbus_waiter_panic_cascade_dedup_and_sync_skipped_trace_filter() {
 #[tokio::test]
 async fn trace_dropped_log_overlapping_windows_clear_and_overflow_fail_closed() {
   cordis_core::event_key!(RingEv => "trace/ring-drop", SyncMode, u32, ());
-  let root = cordis_core::RootHandle::new();
+  let root = RootHandle::new();
   let scope_a = root.with_child_scope();
   let scope_b = root.with_child_scope();
   root.set_event_trace_limit(2);
@@ -10547,8 +10539,8 @@ async fn lifecycle_meta_events_new_and_remove_listener_timing_and_metadata() {
   cordis_core::event_key!(MetaAsyncPing => "meta.async_ping", AsyncMode, u32);
 
   // Verify top-level re-exports alongside prelude imports.
-  assert_eq!(cordis_core::NewListenerEvent::NAME, "newListener");
-  assert_eq!(cordis_core::RemoveListenerEvent::NAME, "removeListener");
+  assert_eq!(NewListenerEvent::NAME, "newListener");
+  assert_eq!(RemoveListenerEvent::NAME, "removeListener");
 
   let root = Context::new();
   let new_log: Arc<Mutex<Vec<(ListenerInfo, usize)>>> = log_new();
@@ -11335,7 +11327,7 @@ async fn event_hooks_inherit_nearest_named_ancestor_and_fallback_to_root() {
 #[test]
 fn tracer_overflow_by_parent_matches_ancestors_and_bounds_across_epochs() {
   cordis_core::event_key!(OvEv => "trace/overflow/bound", SyncMode, u32, ());
-  let root_handle = cordis_core::RootHandle::new();
+  let root_handle = RootHandle::new();
   let root = root_handle.context();
   root_handle.set_event_tracing(true);
   root_handle.set_event_trace_limit(0);

@@ -4611,7 +4611,7 @@ async fn service_visibility_private_subtree_isolation_watchers_and_snapshot() ->
 
   let owner_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
   let child_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
-  let child_fiber_slot: Arc<Mutex<Option<cordis_core::Fiber>>> = Arc::new(Mutex::new(None));
+  let child_fiber_slot: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
   let (oc, cc, cf) = (Arc::clone(&owner_ctx_slot), Arc::clone(&child_ctx_slot), Arc::clone(&child_fiber_slot));
   let owner = root.use_component(
     Component::new(move |ctx| {

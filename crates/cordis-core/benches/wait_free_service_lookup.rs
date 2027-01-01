@@ -854,7 +854,7 @@ fn run_multi_and_decorator_benchmarks() {
     let threads = 8usize;
     let iters = 250_000u64;
     let t = Instant::now();
-    std::thread::scope(|s| {
+    thread::scope(|s| {
       for _ in 0..threads {
         let r = root.clone();
         s.spawn(move || {

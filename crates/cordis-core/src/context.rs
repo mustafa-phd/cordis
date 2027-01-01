@@ -297,7 +297,7 @@ impl Context {
   pub fn on_drain<F, Fut>(&self, f: F) -> Result<Disposable, CoreError>
   where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<(), CoreError>> + Send + 'static,
+    Fut: Future<Output = Result<(), CoreError>> + Send + 'static,
   {
     self.fiber().attach_drain_hook(self, crate::fiber::DisposerFn::Async(Box::new(move || Box::pin(f()))))
   }

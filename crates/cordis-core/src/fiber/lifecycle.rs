@@ -202,7 +202,7 @@ impl Fiber {
     self.sync_bits(&d);
     was
   }
-  pub(super) fn spawn_drive_on(&self, handle: tokio::runtime::Handle) {
+  pub(super) fn spawn_drive_on(&self, handle: &tokio::runtime::Handle) {
     let (f, mut guard) = (self.clone(), self.driver_guard());
     handle.spawn(async move {
       f.drive_with_guard(&mut guard).await;
@@ -369,7 +369,7 @@ impl Fiber {
       start
     };
     if start && let Some(h) = handle {
-      self.spawn_drive_on(h);
+      self.spawn_drive_on(&h);
     }
   }
   #[inline]
@@ -1068,7 +1068,7 @@ impl Fiber {
       self.inner.root.bump_adm_structural();
     }
     if start && let Some(h) = handle {
-      self.spawn_drive_on(h);
+      self.spawn_drive_on(&h);
     }
     Ok(())
   }

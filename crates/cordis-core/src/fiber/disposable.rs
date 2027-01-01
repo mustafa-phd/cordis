@@ -664,16 +664,16 @@ impl RuntimeTracker {
   #[inline]
   pub(super) fn capture_current(&self) {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
-      self.store_handle(h);
+      self.store_handle(&h);
     }
   }
   #[inline]
-  fn store_handle(&self, h: tokio::runtime::Handle) {
+  fn store_handle(&self, h: &tokio::runtime::Handle) {
     #[cfg(not(target_family = "wasm"))]
     if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
       let same = read(&self.handle).as_ref().is_some_and(|cur| cur.id() == h.id());
       if !same {
-        *write(&self.handle) = Some(h);
+        *write(&self.handle) = Some(h.clone());
       }
     }
     #[cfg(target_family = "wasm")]
@@ -705,7 +705,7 @@ impl RuntimeTracker {
   #[inline]
   pub(super) fn handle(&self) -> Option<tokio::runtime::Handle> {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
-      self.store_handle(h.clone());
+      self.store_handle(&h);
       return Some(h);
     }
     let cached = read(&self.handle).clone()?;

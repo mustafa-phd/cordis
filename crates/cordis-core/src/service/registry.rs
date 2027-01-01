@@ -321,7 +321,7 @@ impl SvcTlsCache {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn clear_registry(&self, reg_id: u64) {
+  fn clear_registry(&self, reg_id: u64) {
     for si in 0..SVC_TLS_SETS {
       for wi in 0..SVC_TLS_WAYS {
         if self.cold[si][wi].reg_id.get() == reg_id
@@ -599,7 +599,7 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) keyed: OnceLock<Box<super::keyed::KeyedRegistry>>,
   pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
   pub(super) override_count: CachePadded<AtomicUsize>,
-  pub(super) overrides: OnceLock<Box<OverrideRegistry>>,
+  overrides: OnceLock<Box<OverrideRegistry>>,
 }
 #[derive(Clone)]
 pub(super) struct OverrideEntry {
@@ -610,7 +610,7 @@ pub(super) struct OverrideEntry {
   pub(super) binding: Arc<ServiceBinding>,
 }
 #[derive(Default)]
-pub(super) struct OverrideRegistry {
+struct OverrideRegistry {
   write_lock: Mutex<()>,
   entries: ArcSwap<RealmMap<Arc<[OverrideEntry]>>>,
 }
@@ -646,7 +646,7 @@ impl OverrideRegistry {
     removed
   }
   #[inline]
-  pub(super) fn lookup(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
+  fn lookup(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
     let guard = self.entries.load();
     let list = guard.get(name, realm)?;
     let caller_path = ctx.fiber().ancestor_ids();
@@ -671,14 +671,16 @@ impl ServiceRegistryInner {
     self.decorators.get_or_init(|| Box::new(super::decorator::DecoratorRegistry::default()))
   }
   #[inline]
-  pub(super) fn override_registry(&self) -> &OverrideRegistry {
+  fn override_registry(&self) -> &OverrideRegistry {
     self.overrides.get_or_init(|| Box::new(OverrideRegistry::default()))
   }
   #[inline]
+  pub(super) fn lookup_override_in_realm(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
+    self.overrides.get()?.lookup(ctx, name, realm)
+  }
+  #[inline]
   pub(super) fn lookup_override(&self, ctx: &Context, name: &str) -> Option<OverrideEntry> {
-    let reg = self.overrides.get()?;
-    let realm = ctx.realm_id(name);
-    reg.lookup(ctx, name, realm)
+    self.lookup_override_in_realm(ctx, name, ctx.realm_id(name))
   }
   #[inline]
   pub(super) fn has_override_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
@@ -869,7 +871,7 @@ impl Context {
     let name_hash = hash_str_const(&name);
     let reg = Arc::clone(&self.inner.root.services);
     let binding = ServiceBinding::new_override(id, name_hash, Arc::clone(&name), self.clone(), realm, (SlotData::Eager(Arc::clone(&value)), None, check));
-    reg.override_registry().insert(Arc::clone(&name), realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
+    reg.override_registry().insert(name, realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
     reg.override_count.fetch_add(1, Ordering::AcqRel);
     fiber
       .attach_override(self, Arc::clone(&reg), Arc::clone(&binding))
@@ -877,7 +879,7 @@ impl Context {
       .inspect_err(|_| _ = reg.unregister_override(&binding, false))
   }
   pub fn override_service<S: Service>(&self, value: Arc<S>) -> Result<Disposable, CoreError> {
-    self.override_inner(Arc::from(S::NAME), value as AnyArc, S::HAS_CHECK.then_some(super::typed_check::<S> as ValueCheckFn))
+    self.override_inner(Arc::from(S::NAME), value as AnyArc, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
   }
   pub fn override_service_named<S: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<S>) -> Result<Disposable, CoreError> {
     self.override_inner(Arc::from(name.into()), value as AnyArc, None)

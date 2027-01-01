@@ -44,9 +44,9 @@ impl Service for SvcGamma {
 #[test]
 fn cache_padded_target_alignment() {
   #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64"))]
-  assert_eq!(std::mem::align_of::<CachePadded<u8>>(), 128);
+  assert_eq!(align_of::<CachePadded<u8>>(), 128);
   #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64")))]
-  assert_eq!(std::mem::align_of::<CachePadded<u8>>(), 64);
+  assert_eq!(align_of::<CachePadded<u8>>(), 64);
 }
 
 #[test]
@@ -296,9 +296,7 @@ async fn cascade_async_multilayer_duplicate_next_and_panics() {
               let _ = next().await?;
               return next().await;
             }
-            if *v == 888 && i == 2 {
-              panic!("cascade-layer-panic");
-            }
+            assert!(!(*v == 888 && i == 2), "cascade-layer-panic");
             let r = next().await?;
             Ok(r + *v + i)
           })
@@ -454,9 +452,7 @@ fn mono_sync_batch_zst_and_capturing_panic_recovery_and_mid_emit_disposal() {
         let d: cordis_core::Disposable = d;
         d.dispose_sync()?;
       }
-      if *v == 2 {
-        panic!("cap-panic");
-      }
+      assert!(*v != 2, "cap-panic");
       Ok(())
     })
     .unwrap();
