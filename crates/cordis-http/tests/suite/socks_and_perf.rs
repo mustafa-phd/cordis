@@ -42,6 +42,31 @@ fn socks_proxy_url_parsing_redaction_and_env() {
   assert!(!format!("{cfg:?}").contains("tor-pass"));
 }
 
+#[test]
+fn socks5_auth_digest_prevents_nul_concatenation_and_domain_collisions() {
+  let left = ResolvedProxy::from_url("socks5://a%00b:c@proxy.example:1080").unwrap();
+  let right = ResolvedProxy::from_url("socks5://a:b%00c@proxy.example:1080").unwrap();
+  let left_same = ResolvedProxy::from_url("socks5://a%00b:c@proxy.example:1080").unwrap();
+  assert_eq!(left.auth_digest(), left_same.auth_digest());
+  assert_ne!(left.auth_digest(), right.auth_digest());
+
+  // Empty-field NUL boundary pairs must produce distinct digests.
+  let empty_user_nul_pass = ResolvedProxy::from_url("socks5://:%00@proxy.example:1080").unwrap();
+  let nul_user_empty_pass = ResolvedProxy::from_url("socks5://%00:@proxy.example:1080").unwrap();
+  let empty_both = ResolvedProxy::from_url("socks5://:@proxy.example:1080").unwrap();
+  let nul_user_no_pass = ResolvedProxy::from_url("socks5://%00@proxy.example:1080").unwrap();
+  assert_ne!(empty_user_nul_pass.auth_digest(), nul_user_empty_pass.auth_digest());
+  assert_ne!(empty_both.auth_digest(), empty_user_nul_pass.auth_digest());
+  assert_ne!(empty_both.auth_digest(), nul_user_empty_pass.auth_digest());
+  assert_eq!(nul_user_empty_pass.auth_digest(), nul_user_no_pass.auth_digest());
+
+  // Unauthenticated SOCKS5 proxy still returns None, and SOCKS5 digests stay disjoint from HTTP digests.
+  let unauth = ResolvedProxy::from_url("socks5://proxy.example:1080").unwrap();
+  assert!(unauth.auth_digest().is_none());
+  let http_auth = ResolvedProxy::from_url("http://a%00b:c@proxy.example:1080").unwrap();
+  assert_ne!(left.auth_digest(), http_auth.auth_digest());
+}
+
 #[tokio::test]
 async fn sse_cow_default_event_shared_arc_id_and_comment_limits() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
