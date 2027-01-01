@@ -129,24 +129,144 @@ pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Pa
   Ok(())
 }
 
+#[cfg(unix)]
+fn access_dir_fd_write_unix(dir: &CapDir, confined: bool, url: &Url) -> FsResult<()> {
+  use rustix::fs::{Access, AtFlags, accessat};
+  use std::os::fd::AsFd as _;
+  accessat(dir.as_fd(), Path::new("."), Access::WRITE_OK, AtFlags::EACCESS).map_err(|e| err_for(confined, io::Error::from(e), url, Op::Mut))
+}
+
+#[cfg(unix)]
+fn access_leaf_write_unix(parent_dir: &CapDir, leaf: &OsStr, is_dir: bool, url: &Url) -> FsResult<()> {
+  use rustix::fs::{Access, AtFlags, Mode, OFlags, accessat, openat};
+  use std::os::fd::AsFd as _;
+  let leaf_path = Path::new(leaf);
+  match accessat(parent_dir.as_fd(), leaf_path, Access::WRITE_OK, AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW) {
+    Ok(()) => {
+      ensure(!parent_dir.symlink_metadata(leaf_path).is_ok_and(|m| m.file_type().is_symlink()), || denied(url, "symlink component rejected"))?;
+      Ok(())
+    }
+    Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+      if is_dir {
+        let dir = open_dir_step(parent_dir, leaf, false).map_err(|e| err_for(true, e, url, Op::Mut))?;
+        return access_dir_fd_write_unix(&dir, true, url);
+      }
+      match openat(parent_dir.as_fd(), leaf_path, OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(_file) => Ok(()),
+        Err(Errno::ISDIR) => {
+          let dir = open_dir_step(parent_dir, leaf, false).map_err(|e| err_for(true, e, url, Op::Mut))?;
+          access_dir_fd_write_unix(&dir, true, url)
+        }
+        Err(Errno::LOOP) => Err(denied(url, "symlink component rejected")),
+        Err(Errno::NXIO | Errno::TXTBSY) => {
+          let meta = parent_dir.symlink_metadata(leaf_path).map_err(|e| err_for(true, e, url, Op::Mut))?;
+          ensure(!meta.file_type().is_symlink(), || denied(url, "symlink component rejected"))?;
+          if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+        }
+        Err(e) => Err(err_for(true, io::Error::from(e), url, Op::Mut)),
+      }
+    }
+    Err(Errno::LOOP) => Err(denied(url, "symlink component rejected")),
+    Err(e) => Err(err_for(true, io::Error::from(e), url, Op::Mut)),
+  }
+}
+
 pub(in crate::local) fn access_sync(path: &Path, trail: bool, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, mode: crate::AccessMode) -> FsResult<()> {
-  let mut target = Target::open(path, root, cache, url, Op::Mut, true, true)?;
-  let st = target.run_io(false, true, url, Op::Mut, false, |tg| tg.stat_raw(true))?;
-  ensure_dir_stats(&st, trail, url)?;
+  let Some(rp) = root else {
+    let mut target = Target::open(path, None, cache, url, Op::Mut, false, true)?;
+    let st = target.run_io(true, trail, url, Op::Mut, false, |tg| tg.stat_raw(true))?;
+    ensure_dir_stats(&st, trail, url)?;
+    return match mode {
+      crate::AccessMode::Write => {
+        #[cfg(unix)]
+        {
+          use rustix::fs::{Access, AtFlags, accessat};
+          use std::os::fd::AsFd as _;
+          target.run_io(true, trail, url, Op::Mut, false, |tg| {
+            let rel = if tg.is_root { Path::new(".") } else { &tg.rel };
+            accessat(tg.handle.as_fd(), rel, Access::WRITE_OK, AtFlags::EACCESS).map_err(io::Error::from)
+          })
+        }
+        #[cfg(not(unix))]
+        {
+          let meta = target.run_io(true, trail, url, Op::Mut, false, |tg| tg.meta(true))?;
+          if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+        }
+      }
+    };
+  };
+  let rel_is_empty = clean_rel(rp, path, url)?.as_os_str().is_empty();
+  let target = Target::open(path, Some(rp), cache, url, Op::Mut, false, true)?;
+  if target.is_root {
+    let meta = target.handle.dir_metadata().map_err(|e| err_for(true, e, url, Op::Mut))?;
+    ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
+    return match mode {
+      crate::AccessMode::Write => {
+        #[cfg(unix)]
+        {
+          access_dir_fd_write_unix(&target.handle, true, url)
+        }
+        #[cfg(not(unix))]
+        {
+          if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+        }
+      }
+    };
+  }
+  if rel_is_empty {
+    let leaf = target.rel.as_os_str();
+    let meta = target.handle.symlink_metadata(&target.rel).map_err(|e| err_for(true, e, url, Op::Mut))?;
+    ensure(!meta.file_type().is_symlink(), || denied(url, "confinement root is symlink"))?;
+    ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
+    return match mode {
+      crate::AccessMode::Write => {
+        #[cfg(unix)]
+        {
+          access_leaf_write_unix(&target.handle, leaf, meta.is_dir(), url)
+        }
+        #[cfg(not(unix))]
+        {
+          if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+        }
+      }
+    };
+  }
+  let canon_root = match &target.handle {
+    CapHandle::Cached(vd) => std::borrow::Cow::Borrowed(vd.canon_root.as_path()),
+    CapHandle::Owned(_) => std::borrow::Cow::Owned(std::fs::canonicalize(rp).map_err(|e| err_for(true, e, url, Op::Mut))?),
+  };
+  let resolved = resolve_rel_in_dir(&target.handle, rp, &canon_root, &target.rel, trail, url, false)?;
+  if resolved.rel.as_os_str().is_empty() {
+    let meta = target.handle.dir_metadata().map_err(|e| err_for(true, e, url, Op::Mut))?;
+    ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
+    return match mode {
+      crate::AccessMode::Write => {
+        #[cfg(unix)]
+        {
+          access_dir_fd_write_unix(&target.handle, true, url)
+        }
+        #[cfg(not(unix))]
+        {
+          if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
+        }
+      }
+    };
+  }
+  let Some(meta) = resolved.meta else {
+    return Err(fserr(FsErrorCode::NotFound, url, "not found"));
+  };
+  ensure_dir_stats(&cap_to_stats(&meta), trail, url)?;
+  let parent_dir = resolved.parent_dir.as_ref().unwrap_or(&target.handle);
+  let leaf = resolved.rel.file_name().ok_or_else(|| inv(url, "no filename"))?;
   match mode {
     crate::AccessMode::Write => {
       #[cfg(unix)]
       {
-        use rustix::fs::{Access, AtFlags, accessat};
-        use std::os::fd::AsFd as _;
-        target.run_io(false, true, url, Op::Mut, false, |tg| {
-          let rel = if tg.is_root { Path::new(".") } else { &tg.rel };
-          accessat(tg.handle.as_fd(), rel, Access::WRITE_OK, AtFlags::EACCESS).map_err(io::Error::from)
-        })
+        access_leaf_write_unix(parent_dir, leaf, meta.is_dir(), url)
       }
       #[cfg(not(unix))]
       {
-        let meta = target.run_io(false, true, url, Op::Mut, false, |tg| tg.meta(true))?;
+        let _ = (parent_dir, leaf);
         if meta.permissions().readonly() { Err(fserr(FsErrorCode::PermissionDenied, url, "read-only")) } else { Ok(()) }
       }
     }

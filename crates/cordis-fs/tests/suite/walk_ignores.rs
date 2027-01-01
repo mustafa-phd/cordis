@@ -338,3 +338,222 @@ async fn walk_git_global_child_helper() {
     other => panic!("unexpected mode: {other}"),
   }
 }
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+async fn walk_git_global_security_confinement_symlink_and_fifo() {
+  use crate::common::{TestDir, create_fifo};
+
+  let exe = std::env::current_exe().unwrap();
+  let dir = TestDir::new("walk-git-global-sec");
+  dir.write("repo/keep.txt", "kept");
+  dir.write("repo/drop.glob", "target");
+  dir.write("repo/in_repo_global_ignore", "*.glob\n");
+
+  // Host gitconfig outside confinement pointing core.excludesFile inside the confined repo.
+  dir.write("outside/redirect.gitconfig", format!("[core]\n\texcludesFile = {}\n", dir.join("repo/in_repo_global_ignore").display()));
+  // Real gitconfig + symlink to gitconfig.
+  dir.write("outside/real.gitconfig", format!("[core]\n\texcludesFile = {}\n", dir.join("outside/real_ignore").display()));
+  dir.write("outside/real_ignore", "*.glob\n");
+  dir.symlink(dir.join("outside/real.gitconfig"), "outside/symlink.gitconfig");
+  // Real gitconfig whose excludesFile is a symlink or FIFO.
+  dir.symlink(dir.join("outside/real_ignore"), "outside/symlink_ignore");
+  dir.write("outside/cfg_sym_ignore.gitconfig", format!("[core]\n\texcludesFile = {}\n", dir.join("outside/symlink_ignore").display()));
+  let cfg_fifo = dir.join("outside/config.fifo");
+  let ignore_fifo = dir.join("outside/ignore.fifo");
+  create_fifo(&cfg_fifo);
+  create_fifo(&ignore_fifo);
+  dir.write("outside/cfg_fifo_ignore.gitconfig", format!("[core]\n\texcludesFile = {}\n", ignore_fifo.display()));
+
+  let run_child = |mode: &str, git_cfg: &std::path::Path| {
+    let out = std::process::Command::new(&exe)
+      .args(["--exact", "walk_ignores::walk_git_global_security_child_helper", "--ignored", "--nocapture"])
+      .env("CORDIS_GIT_GLOBAL_SEC_MODE", mode)
+      .env("CORDIS_GIT_GLOBAL_SEC_REPO", dir.join("repo"))
+      .env("GIT_CONFIG_GLOBAL", git_cfg)
+      .env_remove("XDG_CONFIG_HOME")
+      .env("HOME", dir.join("outside/empty_home"))
+      .output()
+      .unwrap();
+    assert!(out.status.success(), "child mode={mode} failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  };
+
+  // 1. Confined walks & non-host FsWalkBackend must not open host FIFO or host redirect gitconfig.
+  run_child("confined", &cfg_fifo);
+  run_child("confined", &dir.join("outside/redirect.gitconfig"));
+
+  // 2. Unconfined walks must not follow symlinked gitconfig/gitignore and must not block on FIFOs.
+  run_child("unconfined_safe", &dir.join("outside/symlink.gitconfig"));
+  run_child("unconfined_safe", &cfg_fifo);
+  run_child("unconfined_safe", &dir.join("outside/cfg_sym_ignore.gitconfig"));
+  run_child("unconfined_safe", &dir.join("outside/cfg_fifo_ignore.gitconfig"));
+}
+
+#[cfg(all(feature = "local", unix))]
+#[tokio::test]
+#[ignore = "invoked by walk_git_global_security_confinement_symlink_and_fifo"]
+async fn walk_git_global_security_child_helper() {
+  use crate::common::{confined_local_fs, local_fs};
+  use cordis_fs::LocalFs;
+  use url::Url;
+
+  let mode = std::env::var("CORDIS_GIT_GLOBAL_SEC_MODE").unwrap();
+  let repo = std::path::PathBuf::from(std::env::var("CORDIS_GIT_GLOBAL_SEC_REPO").unwrap());
+  let repo_url = Url::from_directory_path(&repo).unwrap();
+  let opts = WalkOptions::default().ignore_hidden(true).gitignore(true).git_global(true);
+
+  match mode.as_str() {
+    "confined" => {
+      let policy_fs = confined_local_fs(&repo_url, FsPermissionSet::READ);
+      let direct_conf = Fs::new();
+      direct_conf.mount("file:", Arc::new(LocalFs::confined(&repo))).unwrap().detach();
+
+      // Confined LocalFs with a submount forces FsWalkBackend instead of LocalWalkBackend.
+      let submount_conf = Fs::new();
+      submount_conf.mount("file:", Arc::new(LocalFs::confined(&repo))).unwrap().detach();
+      let sub_url = repo_url.join("virtual_sub/").unwrap();
+      submount_conf.mount(sub_url.as_str(), Arc::new(MemoryFs::new())).unwrap().detach();
+
+      // Non-host MemoryFs mounted at file: also uses FsWalkBackend.
+      let mem_file_fs = Fs::new();
+      mem_file_fs.mount("file:", Arc::new(MemoryFs::new())).unwrap().detach();
+      mem_file_fs.mkdir_all(repo_url.as_str()).await.unwrap();
+      mem_file_fs.write_file(repo_url.join("drop.glob").unwrap().as_str(), "mem").await.unwrap();
+
+      for (label, client) in [("policy", &policy_fs), ("direct_conf", &direct_conf), ("submount_conf", &submount_conf), ("mem_file", &mem_file_fs)] {
+        let rels: Vec<_> = client.walk_with(&repo_url, opts.clone()).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+        assert!(rels.iter().any(|p| p == "drop.glob"), "{label} walk must not read host git config outside confinement: {rels:?}");
+      }
+    }
+    "unconfined_safe" => {
+      let unconf = local_fs();
+      let rels: Vec<_> = unconf.walk_with(&repo_url, opts).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+      assert!(rels.iter().any(|p| p == "drop.glob"), "unconfined walk must reject symlink/FIFO gitconfig and gitignore: {rels:?}");
+    }
+    other => panic!("unexpected mode: {other}"),
+  }
+}
+
+#[tokio::test]
+async fn fs_walk_backend_rejects_oversized_ignore_files_without_full_read() {
+  use cordis_fs::{BoxFuture, Capabilities, DirEntry, EntryType, FsError, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, Stats, SupportedOps};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use url::Url;
+
+  const MAX_IGNORE: usize = 256 * 1024;
+  const CHUNK_SIZE: usize = 64 * 1024;
+  const OVERSIZED_LEN: usize = 1024 * 1024;
+
+  struct BoundedIgnoreTestProvider {
+    ignore_size: usize,
+    reported_size: u64,
+    read_calls: Arc<AtomicUsize>,
+    bytes_emitted: Arc<AtomicUsize>,
+  }
+
+  impl FsProvider for BoundedIgnoreTestProvider {
+    fn capabilities(&self) -> Capabilities {
+      Capabilities::default()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { read: true, stat: true, readdir: true, ..SupportedOps::default() }
+    }
+    fn stat(&self, url: Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      let reported_size = self.reported_size;
+      let make_stats = |entry_type, size| Stats { entry_type, size, mtime_ms: 0, atime_ms: None, birthtime_ms: None, mode: None, version: None, dev: None, ino: None };
+      Box::pin(async move {
+        let p = url.path();
+        if p == "/tree" || p == "/tree/" {
+          Ok(make_stats(EntryType::Directory, 0))
+        } else if p == "/tree/.gitignore" {
+          Ok(make_stats(EntryType::File, reported_size))
+        } else if p == "/tree/keep.drop" {
+          Ok(make_stats(EntryType::File, 4))
+        } else {
+          Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))
+        }
+      })
+    }
+    fn readdir_all(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<DirEntry>>> {
+      Box::pin(async move {
+        if url.path() == "/tree/" {
+          Ok(vec![DirEntry { name: ".gitignore".into(), entry_type: EntryType::File }, DirEntry { name: "keep.drop".into(), entry_type: EntryType::File }])
+        } else {
+          Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))
+        }
+      })
+    }
+    fn read(&self, url: Url, _opts: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+      let total = self.ignore_size;
+      let read_calls = Arc::clone(&self.read_calls);
+      let bytes_emitted = Arc::clone(&self.bytes_emitted);
+      Box::pin(async move {
+        if url.path() != "/tree/.gitignore" {
+          return Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"));
+        }
+        read_calls.fetch_add(1, Ordering::SeqCst);
+        let stream = futures_util::stream::unfold(0usize, move |sent| {
+          let bytes_emitted = Arc::clone(&bytes_emitted);
+          async move {
+            if sent >= total {
+              return None;
+            }
+            let len = (total - sent).min(CHUNK_SIZE);
+            let mut chunk = vec![b'#'; len];
+            if sent == 0 {
+              let rule = b"*.drop\n";
+              let n = rule.len().min(len);
+              chunk[..n].copy_from_slice(&rule[..n]);
+            }
+            bytes_emitted.fetch_add(len, Ordering::SeqCst);
+            Some((Ok(chunk), sent + len))
+          }
+        });
+        Ok(ReadResult { stream: Box::pin(stream), version: None })
+      })
+    }
+  }
+
+  let opts = WalkOptions::default().ignore_hidden(true).gitignore(true);
+
+  // 1. Oversized ignore file where lstat reports true size -> rejected before opening/reading.
+  let read_calls_a = Arc::new(AtomicUsize::new(0));
+  let bytes_a = Arc::new(AtomicUsize::new(0));
+  let fs_a = Fs::new();
+  fs_a
+    .mount(
+      "custom:",
+      Arc::new(BoundedIgnoreTestProvider { ignore_size: OVERSIZED_LEN, reported_size: OVERSIZED_LEN as u64, read_calls: Arc::clone(&read_calls_a), bytes_emitted: Arc::clone(&bytes_a) }),
+    )
+    .unwrap()
+    .detach();
+  let rels_a = collect_walk_rels(&fs_a, "custom:///tree/", opts.clone()).await;
+  assert_eq!(rels_a, vec!["keep.drop".to_owned()], "oversized .gitignore must be skipped");
+  assert_eq!(read_calls_a.load(Ordering::SeqCst), 0, "oversized .gitignore must not be opened when lstat exceeds limit");
+  assert_eq!(bytes_a.load(Ordering::SeqCst), 0, "oversized .gitignore must not emit any bytes");
+
+  // 2. Oversized ignore file where lstat lies (reports 0) -> bounded stream stops without reading full 1 MiB.
+  let read_calls_b = Arc::new(AtomicUsize::new(0));
+  let bytes_b = Arc::new(AtomicUsize::new(0));
+  let fs_b = Fs::new();
+  fs_b
+    .mount("custom:", Arc::new(BoundedIgnoreTestProvider { ignore_size: OVERSIZED_LEN, reported_size: 0, read_calls: Arc::clone(&read_calls_b), bytes_emitted: Arc::clone(&bytes_b) }))
+    .unwrap()
+    .detach();
+  let rels_b = collect_walk_rels(&fs_b, "custom:///tree/", opts.clone()).await;
+  assert_eq!(rels_b, vec!["keep.drop".to_owned()], "oversized streaming .gitignore must be skipped");
+  assert_eq!(read_calls_b.load(Ordering::SeqCst), 1);
+  assert!(bytes_b.load(Ordering::SeqCst) <= MAX_IGNORE + CHUNK_SIZE, "bounded read must abort before reading full oversized file, got {} bytes", bytes_b.load(Ordering::SeqCst));
+
+  // 3. Ignore file at exact 256 KiB limit is still accepted and applied.
+  let read_calls_c = Arc::new(AtomicUsize::new(0));
+  let bytes_c = Arc::new(AtomicUsize::new(0));
+  let fs_c = Fs::new();
+  fs_c
+    .mount("custom:", Arc::new(BoundedIgnoreTestProvider { ignore_size: MAX_IGNORE, reported_size: MAX_IGNORE as u64, read_calls: Arc::clone(&read_calls_c), bytes_emitted: Arc::clone(&bytes_c) }))
+    .unwrap()
+    .detach();
+  let rels_c = collect_walk_rels(&fs_c, "custom:///tree/", opts).await;
+  assert!(rels_c.is_empty(), "exact-limit .gitignore must still apply: {rels_c:?}");
+  assert_eq!(bytes_c.load(Ordering::SeqCst), MAX_IGNORE);
+}

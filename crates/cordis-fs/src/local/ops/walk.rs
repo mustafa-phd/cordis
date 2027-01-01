@@ -643,30 +643,12 @@ impl WalkBackend for LocalWalkBackend {
       }
       let mut out = Vec::new();
       if opts.git_global
-        && let Some(global_path) = crate::service::resolve_global_gitignore_path()
+        && matches!(self.root, WalkRoot::Unconfined)
+        && let Some(global_path) = crate::service::resolve_global_gitignore_path(policy)
+        && policy.is_none_or(|pol| path_to_url(&global_path, false, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ)))
+        && let Some(content) = crate::local::confine::read_bounded_string(&global_path, crate::service::MAX_GITIGNORE_BYTES).ok()
       {
-        let content = match &self.root {
-          WalkRoot::Confined { vd } => {
-            if let Ok(rel) = clean_rel(&vd.canon_root, &global_path, root_url)
-              && policy.is_none_or(|pol| vd.join_canon_url(&rel, false, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ)))
-            {
-              crate::local::confine::read_bounded_string_in_dir(&vd.dir, &rel, &rel, crate::service::MAX_GITIGNORE_BYTES).ok()
-            } else {
-              None
-            }
-          }
-          WalkRoot::Unconfined => {
-            if policy.is_none_or(|pol| path_to_url(&global_path, false, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ))) {
-              crate::local::confine::read_bounded_string(&global_path, crate::service::MAX_GITIGNORE_BYTES).ok()
-            } else {
-              None
-            }
-          }
-          WalkRoot::Uninit { .. } => None,
-        };
-        if let Some(content) = content {
-          out.push(AncestorIgnoreLayer { prefix: String::new(), content });
-        }
+        out.push(AncestorIgnoreLayer { prefix: String::new(), content });
       }
       if let Some(layer) = git_exclude {
         out.push(layer);
