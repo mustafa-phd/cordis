@@ -51,58 +51,7 @@ fn is_valid_sri_integrity(s: &str) -> bool {
 }
 #[cfg(feature = "json")]
 fn is_valid_json_object(s: &str) -> bool {
-  struct ValidJson;
-  struct ValidJsonVisitor;
-  impl<'de> serde::Deserialize<'de> for ValidJson {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      d.deserialize_any(ValidJsonVisitor)
-    }
-  }
-  impl<'de> serde::de::Visitor<'de> for ValidJsonVisitor {
-    type Value = ValidJson;
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      f.write_str("a valid JSON value")
-    }
-    fn visit_bool<E>(self, _: bool) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_i64<E>(self, _: i64) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_u64<E>(self, _: u64) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_f64<E>(self, _: f64) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_unit<E>(self) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_str<E>(self, _: &str) -> Result<ValidJson, E> {
-      Ok(ValidJson)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ValidJson, A::Error> {
-      while seq.next_element::<ValidJson>()?.is_some() {}
-      Ok(ValidJson)
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ValidJson, A::Error> {
-      while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
-      Ok(ValidJson)
-    }
-  }
-  struct JsonObjectVisitor;
-  impl<'de> serde::de::Visitor<'de> for JsonObjectVisitor {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-      f.write_str("a JSON object")
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-      while map.next_entry::<ValidJson, ValidJson>()?.is_some() {}
-      Ok(())
-    }
-  }
-  let mut de = serde_json::Deserializer::from_str(s);
-  serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok()
+  serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).is_ok()
 }
 pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
