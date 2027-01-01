@@ -174,6 +174,11 @@ impl std::fmt::Debug for ConfinedDir {
     f.debug_struct("ConfinedDir").field("root", &self.root).field("canon_root", &self.canon_root).finish()
   }
 }
+impl Drop for ConfinedDir {
+  fn drop(&mut self) {
+    mark_watch_detached(&self.watch_state);
+  }
+}
 impl ConfinedDir {
   #[inline]
   fn touch(&self) {
@@ -233,6 +238,10 @@ impl ConfinedDir {
   }
   pub(in crate::local) fn is_live_now(&self) -> bool {
     dir_is_live(&self.dir, &self.entry_root, &self.canon_root, self.has_distinct_canon, self.dev_ino)
+  }
+  pub(in crate::local) fn watched_handle(&self) -> Option<crate::WatchedRoot> {
+    const MASK: u64 = WATCH_ACTIVE | WATCH_DIRTY | WATCH_DETACHED | WATCH_EVICTED;
+    ((self.watch_state.load(Ordering::Acquire) & MASK) == WATCH_ACTIVE).then(|| crate::WatchedRoot::new(Arc::clone(&self.watch_state), MASK, WATCH_ACTIVE))
   }
   pub(in crate::local) fn is_subdir_still_valid(&self, dir: &CapDir, rel_parent: &Path, dev_ino: (u64, u64)) -> bool {
     let canon = self.canon_root.join(rel_parent);

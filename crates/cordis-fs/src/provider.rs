@@ -13,7 +13,10 @@ use std::{
   future::Future,
   path::{Path, PathBuf},
   pin::Pin,
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
 };
 use url::Url;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +91,27 @@ pub struct ResolveAndOpenResult {
   pub url: Url,
   pub stats: Stats,
   pub body: OpenedBody,
+}
+
+/// O(1) validity handle backed by a provider's OS-watched root cache.
+#[derive(Clone, Debug)]
+pub struct WatchedRoot {
+  state: Arc<AtomicU64>,
+  valid_mask: u64,
+  valid_expected: u64,
+}
+
+impl WatchedRoot {
+  #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+  pub(crate) fn new(state: Arc<AtomicU64>, valid_mask: u64, valid_expected: u64) -> Self {
+    Self { state, valid_mask, valid_expected }
+  }
+
+  /// Returns `true` while the watched root and its ancestors remain clean and actively watched.
+  #[inline]
+  pub fn is_valid(&self) -> bool {
+    (self.state.load(Ordering::Acquire) & self.valid_mask) == self.valid_expected
+  }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -371,6 +395,9 @@ pub trait FsProvider: Send + Sync {
   }
   fn resolve_policy_url(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, Option<FsResult<Url>>> {
     Box::pin(std::future::ready(self.resolve_watch_url(&url)))
+  }
+  fn watch_root(&self, _url: &Url, _ctx: &OpContext) -> BoxFuture<'_, Option<WatchedRoot>> {
+    Box::pin(std::future::ready(None))
   }
 }
 

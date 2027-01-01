@@ -817,3 +817,47 @@ async fn unrelated_sibling_deletions_preserve_concurrent_watch_registration_whil
   drop(_anchor_mount);
   drop(anchor_fs);
 }
+
+#[tokio::test]
+async fn watched_root_handle_tracks_invalidation_and_fallbacks() {
+  let _hub_guard = watch_hub_lock().write().await;
+  let base = TempDir::new_canonical("fs-watched-root-handle");
+  let parent = base.join("parent");
+  let root = parent.join("root");
+  let moved = base.join("parent_moved");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::write(root.join("a.txt"), "v1").unwrap();
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  let root_url = dir_url(&root);
+  let handle = fs.watch_root(&root_url).await.expect("LocalFs real directory must produce WatchedRoot");
+  assert!(handle.is_valid(), "fresh WatchedRoot must be valid");
+
+  // Mutating an ancestor via Fs::rename triggers RootCache::invalidate_path synchronously.
+  fs.rename(dir_url(&parent), dir_url(&moved)).await.unwrap();
+  assert!(!handle.is_valid(), "RootCache::invalidate_path must invalidate WatchedRoot immediately");
+
+  // Recreate and verify external OS rename/symlink swap invalidates via OS watcher.
+  std::fs::create_dir_all(&root).unwrap();
+  let handle2 = fs.watch_root(&root_url).await.expect("recreated root must produce WatchedRoot");
+  assert!(handle2.is_valid());
+  let moved2 = base.join("parent_moved2");
+  std::fs::rename(&parent, &moved2).unwrap();
+  #[cfg(unix)]
+  {
+    let outside = TempDir::new_canonical("fs-watched-root-outside");
+    std::fs::create_dir_all(outside.join("root")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+    wait_until("external ancestor symlink swap invalidates WatchedRoot", || async { !handle2.is_valid() }).await;
+    assert!(fs.watch_root(&root_url).await.is_none(), "symlinked ancestor must fall back to None");
+  }
+  #[cfg(not(unix))]
+  wait_until("external ancestor rename invalidates WatchedRoot", || async { !handle2.is_valid() }).await;
+
+  // Non-local provider (MemoryFs) gracefully returns None.
+  let mem_fs = Fs::new();
+  let _mem_mount = mem_fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  assert!(mem_fs.watch_root("mem:///site/").await.is_none());
+}

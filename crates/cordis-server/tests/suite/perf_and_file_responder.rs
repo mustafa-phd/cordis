@@ -1707,3 +1707,195 @@ async fn single_file_root_cache_isolates_policies_and_reuses_confined_root() {
   let rel_file = NamedFile::open_with_options(&fs_base, "lib.rs", SendFileOptions::new().with_root("src")).await.unwrap();
   assert!(rel_file.content_length().unwrap_or(0) > 0);
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+struct WatchedCountingLocalFs {
+  inner: LocalFs,
+  realpath_calls: Arc<AtomicUsize>,
+  stat_batch_calls: Arc<AtomicUsize>,
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+impl WatchedCountingLocalFs {
+  fn new(realpath_calls: Arc<AtomicUsize>, stat_batch_calls: Arc<AtomicUsize>) -> Self {
+    Self { inner: LocalFs::new(), realpath_calls, stat_batch_calls }
+  }
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+impl cordis_fs::FsProvider for WatchedCountingLocalFs {
+  fn capabilities(&self) -> cordis_fs::Capabilities {
+    self.inner.capabilities()
+  }
+  fn supported_ops(&self) -> cordis_fs::SupportedOps {
+    self.inner.supported_ops()
+  }
+  fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+    self.realpath_calls.fetch_add(1, Ordering::Relaxed);
+    self.inner.realpath(url, ctx)
+  }
+  fn rename(&self, src: url::Url, dst: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
+    self.inner.rename(src, dst, ctx)
+  }
+  fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+    self.inner.stat(url, follow, ctx)
+  }
+  fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+    self.inner.read(url, opts, ctx)
+  }
+  fn resolve_and_stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>> {
+    self.inner.resolve_and_stat(url, follow, ctx)
+  }
+  fn resolve_and_stat_batch(&self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
+    self.stat_batch_calls.fetch_add(1, Ordering::Relaxed);
+    self.inner.resolve_and_stat_batch(urls, opts, ctx)
+  }
+  fn resolve_and_open_batch(
+    &self, urls: &[url::Url], opts: cordis_fs::StatOptions, inline_limit: usize, ctx: &cordis_fs::OpContext,
+  ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndOpenResult>>> {
+    self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx)
+  }
+  fn watch_root(&self, url: &url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, Option<cordis_fs::WatchedRoot>> {
+    self.inner.watch_root(url, ctx)
+  }
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn watched_root_reuse_skips_ancestor_stat_batches_and_invalidates_on_symlink_swap() {
+  use cordis_server::static_files::{self, StaticConfig};
+
+  let tmp = TempDir::new("watched-root-zero-lstat");
+  let canon_base = std::fs::canonicalize(tmp.path()).unwrap();
+  let parent = canon_base.join("parent");
+  let parent_moved = canon_base.join("parent_moved");
+  let alt_parent = canon_base.join("alt_parent");
+  let outside = canon_base.join("outside");
+  let site = parent.join("site");
+  let alt_site = alt_parent.join("site");
+  std::fs::create_dir_all(&site).unwrap();
+  std::fs::create_dir_all(&alt_site).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(site.join("a.txt"), b"v1-watched").unwrap();
+  std::fs::write(alt_site.join("a.txt"), b"v2-swapped").unwrap();
+  std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+  std::os::unix::fs::symlink(outside.join("secret.txt"), site.join("escape.txt")).unwrap();
+  let root_str = site.to_string_lossy().into_owned();
+
+  // 1. Static files middleware (ConfinedRootCache) + NamedFile (SINGLE_FILE_ROOT_CACHE) on watched LocalFs
+  let static_rp = Arc::new(AtomicUsize::new(0));
+  let static_sb = Arc::new(AtomicUsize::new(0));
+  let (ctx_st, srv_st) = in_mem(no_comp_cfg());
+  let fs_st = Fs::new();
+  let _m1 = fs_st.mount("file:///", Arc::new(WatchedCountingLocalFs::new(Arc::clone(&static_rp), Arc::clone(&static_sb)))).unwrap();
+  ctx_st.provide(Arc::new(fs_st.clone())).unwrap();
+  static_files::register(&ctx_st, StaticConfig { root: root_str.clone(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  let r0 = inject_get_raw(&srv_st, "/a.txt").await;
+  assert_eq!((r0.status, read_body_bytes(r0.body).await), (200, b"v1-watched".to_vec()));
+  assert_eq!((static_rp.load(Ordering::Relaxed), static_sb.load(Ordering::Relaxed)), (1, 0), "watched LocalFs root must not run resolve_and_stat_batch");
+
+  for _ in 0..10 {
+    let r = inject_get_raw(&srv_st, "/a.txt").await;
+    assert_eq!((r.status, read_body_bytes(r.body).await), (200, b"v1-watched".to_vec()));
+  }
+  assert_eq!(static_rp.load(Ordering::Relaxed), 1, "steady-state watched static hits must not re-run realpath");
+  assert_eq!(static_sb.load(Ordering::Relaxed), 0, "steady-state watched static hits must execute zero ancestor lstat batches");
+
+  // NamedFile sharing the same watched LocalFs also executes zero ancestor lstat batches
+  let nf0 = NamedFile::open_with_options(&fs_st, "a.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+  assert_eq!(nf0.content_length(), Some(b"v1-watched".len() as u64));
+  let rp_after_nf0 = static_rp.load(Ordering::Relaxed);
+  for _ in 0..10 {
+    let nf = NamedFile::open_with_options(&fs_st, "a.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+    assert_eq!(nf.content_length(), Some(b"v1-watched".len() as u64));
+  }
+  assert_eq!(static_rp.load(Ordering::Relaxed), rp_after_nf0, "steady-state watched NamedFile hits must reuse cached root");
+  assert_eq!(static_sb.load(Ordering::Relaxed), 0, "steady-state watched NamedFile hits must execute zero ancestor lstat batches");
+
+  // Symlink escape inside watched root still fails closed with 403
+  assert_eq!(inject_get_raw(&srv_st, "/escape.txt").await.status, 403);
+
+  // Mutating ancestor via Fs::rename triggers RootCache::invalidate_path synchronously; symlink swap forces immediate re-resolution
+  fs_st.rename(url::Url::from_directory_path(&parent).unwrap(), url::Url::from_directory_path(&parent_moved).unwrap()).await.unwrap();
+  std::os::unix::fs::symlink(&alt_parent, &parent).unwrap();
+
+  let r_swapped = inject_get_raw(&srv_st, "/a.txt").await;
+  assert_eq!((r_swapped.status, read_body_bytes(r_swapped.body).await), (200, b"v2-swapped".to_vec()));
+  assert_eq!(static_rp.load(Ordering::Relaxed), rp_after_nf0 + 1, "ancestor rename + symlink swap must force immediate root re-resolution");
+
+  let nf_swapped = NamedFile::open_with_options(&fs_st, "a.txt", SendFileOptions::new().with_root(root_str)).await.unwrap();
+  assert_eq!(nf_swapped.content_length(), Some(b"v2-swapped".len() as u64));
+  assert_eq!(static_rp.load(Ordering::Relaxed), rp_after_nf0 + 2, "NamedFile must also re-resolve immediately after RootCache::invalidate_path");
+}
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn shared_root_cache_lru_eviction_and_recency_promotion() {
+  let tmp = TempDir::new("shared-root-lru-eviction");
+  let canon_base = std::fs::canonicalize(tmp.path()).unwrap();
+  let mut roots = Vec::with_capacity(67);
+  for i in 0..67usize {
+    let dir = canon_base.join(format!("r_{i:02}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.txt"), format!("body-{i}")).unwrap();
+    roots.push(dir.to_string_lossy().into_owned());
+  }
+
+  let rp = Arc::new(AtomicUsize::new(0));
+  let sb = Arc::new(AtomicUsize::new(0));
+  let fs = Fs::new();
+  let _m = fs.mount("file:///", Arc::new(WatchedCountingLocalFs::new(Arc::clone(&rp), Arc::clone(&sb)))).unwrap();
+
+  // Warm r_00 (hot) and r_01 (cold).
+  let _ = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(roots[0].clone())).await.unwrap();
+  let _ = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(roots[1].clone())).await.unwrap();
+  assert_eq!(rp.load(Ordering::Relaxed), 2);
+
+  // Insert 65 additional roots while touching r_00 on every iteration:
+  // - Under LRU, r_00 stays at the MRU tail and never misses (0 extra realpaths).
+  // - r_01 is untouched across >64 insertions (exceeding SINGLE_FILE_ROOT_CACHE_MAX=64), so it MUST be evicted.
+  for r in &roots[2..67] {
+    let _ = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(r.clone())).await.unwrap();
+    let before_hot = rp.load(Ordering::Relaxed);
+    let _ = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(roots[0].clone())).await.unwrap();
+    assert_eq!(rp.load(Ordering::Relaxed), before_hot, "frequently touched r_00 must stay cached via LRU promotion");
+  }
+  assert_eq!(rp.load(Ordering::Relaxed), 67);
+
+  // r_01 was evicted -> must re-resolve via realpath (miss).
+  let _ = NamedFile::open_with_options(&fs, "f.txt", SendFileOptions::new().with_root(roots[1].clone())).await.unwrap();
+  assert_eq!(rp.load(Ordering::Relaxed), 68, "untouched LRU entry r_01 must be evicted once >64 other roots are inserted");
+}
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_custom_error_pages_emit_custom_headers_without_overriding_content_headers() {
+  let body_404 = b"<h1>Custom 404</h1>";
+  let body_403 = b"<h1>Custom 403</h1>";
+  let app = StaticApp::no_comp("static-error-page-headers", &[("errors/404.html", body_404), ("errors/403.html", body_403), (".hidden.txt", b"secret")], |c| {
+    c.fallthrough = false;
+    c.dotfiles = cordis_server::static_files::DotfilesPolicy::Deny;
+    c.error_pages.insert(404, "errors/404.html".into());
+    c.error_pages.insert(403, "errors/403.html".into());
+    c.headers.insert("content-security-policy".into(), "default-src 'self'".into());
+    c.headers.insert("x-content-type-options".into(), "nosniff".into());
+    c.headers.insert("x-custom-error".into(), "applied".into());
+    c.headers.insert("content-type".into(), "text/plain".into());
+    c.headers.insert("content-length".into(), "999999".into());
+  })
+  .await;
+
+  for (path, expected_status, expected_body) in [("/missing.html", 404u16, body_404.as_slice()), ("/.hidden.txt", 403u16, body_403.as_slice())] {
+    let resp = send_get(&app.server, path).await;
+    assert_eq!(resp.status, expected_status, "unexpected status for {path}");
+    assert_eq!(resp.body.as_slice(), expected_body, "unexpected body for {path}");
+    assert_eq!(resp.header("content-security-policy").as_deref(), Some("default-src 'self'"));
+    assert_eq!(resp.header("x-content-type-options").as_deref(), Some("nosniff"));
+    assert_eq!(resp.header("x-custom-error").as_deref(), Some("applied"));
+    assert_eq!(resp.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+    assert_eq!(resp.header("content-length").as_deref(), Some(expected_body.len().to_string().as_str()));
+  }
+
+  app.dispose().await;
+}

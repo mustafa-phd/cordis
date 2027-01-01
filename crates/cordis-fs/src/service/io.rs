@@ -266,6 +266,13 @@ impl Fs {
     let r = m.provider.realpath(c, &ctx).await.map_err(|e| self.redact_err(e, &u, FsPermissionSet::READ, "realpath"))?.url;
     self.check_policy(&r, FsPermissionSet::READ, "realpath").map(|()| r)
   }
+  pub async fn watch_root(&self, p: impl Into<PathInput>) -> Option<crate::WatchedRoot> {
+    let u = self.resolve(p).ok()?;
+    self.check_policy(&u, FsPermissionSet::READ, "watch_root").ok()?;
+    let m = self.route(&u).ok()?;
+    let fast_root = if self.policy.is_some() && m.provider.capabilities().local_confinement { conf_root(self.policy.as_deref(), &u, &u, FsPermissionSet::READ, "watch_root").ok()? } else { None };
+    m.provider.watch_root(&u, &op_ctx(fast_root)).await
+  }
   pub fn with_intercept(&self, intercept: FsIntercept) -> FsResult<Fs> {
     let base_url = intercept.base_url().map(|u| norm_base(u.clone())).transpose()?.or_else(|| self.base_url.clone());
     let merged = match self.policy.as_ref() {
