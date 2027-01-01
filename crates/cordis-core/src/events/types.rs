@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
   context::Context,
-  fiber::{Disposable, FiberState},
+  fiber::{Disposable, Fiber, FiberState},
   reflect::RealmId,
   service::Service,
   utils::{AbortSignal, AggregateError, CoreError, FastMap, IdPath, lock::lock},
@@ -848,3 +848,24 @@ impl Drop for EventSubscriptions<'_> {
   }
 }
 impl_debug! { EventSubscriptions<'_>: |s, f| f.debug_struct("EventSubscriptions").field("count", &s.handles.len()).finish(); }
+
+#[derive(Debug, Clone)]
+pub struct InternalFiberPayload {
+  pub fiber: Fiber,
+  pub disposed: bool,
+}
+crate::event_key!(pub InternalFiberEvent => "internal/fiber", InternalFiberPayload);
+
+#[derive(Debug, Clone)]
+pub struct InternalReplacePayload {
+  pub fiber: Fiber,
+}
+crate::event_key!(pub InternalReplaceEvent => "internal/replace", InternalReplacePayload);
+
+#[derive(Debug, Clone)]
+pub struct InternalStatusPayload {
+  pub fiber: Fiber,
+  pub old_state: FiberState,
+  pub new_state: FiberState,
+}
+crate::event_key!(pub InternalStatusEvent => "internal/status", InternalStatusPayload);

@@ -150,9 +150,11 @@ enum SlotSource {
   Lazy(Box<LazyFactoryFn>),
   Transient(Box<LazyFactoryFn>),
   Scoped(Box<LazyFactoryFn>),
+  TaggedScoped(Arc<str>, Box<LazyFactoryFn>),
   AsyncLazy(Box<AsyncFactoryFn>),
   AsyncTransient(Box<AsyncFactoryFn>),
   AsyncScoped(Box<AsyncFactoryFn>),
+  AsyncTaggedScoped(Arc<str>, Box<AsyncFactoryFn>),
 }
 fn noop_value_check(_: &(dyn Any + Send + Sync), _: &Context) -> bool {
   true
@@ -249,15 +251,19 @@ pub(super) fn provider_visible_to(provider_is_root: bool, visibility: ServiceVis
   }
 }
 #[inline(always)]
-pub(super) fn binding_visible_to(e: &SlotEntry, ctx: &Context) -> bool {
-  if !e.binding.is_closing() {
-    if provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
+pub(super) fn entry_visible_to(provider_is_root: bool, visibility: ServiceVisibility, provider: &Fiber, binding: &ServiceBinding, ctx: &Context) -> bool {
+  if !binding.is_closing() {
+    if provider_visible_to(provider_is_root, visibility, provider, ctx) {
       return true;
     }
-  } else if !e.provider_is_root && e.provider.is_ancestor_of(ctx.fiber()) {
+  } else if !provider_is_root && provider.is_ancestor_of(ctx.fiber()) {
     return true;
   }
-  e.visibility == ServiceVisibility::Public && !ctx.inner.is_root_fiber && e.binding.has_dependent_ancestor(ctx.fiber())
+  !ctx.inner.is_root_fiber && binding.has_dependent_ancestor(ctx.fiber()) && (visibility == ServiceVisibility::Public || provider.is_ancestor_of(ctx.fiber()))
+}
+#[inline(always)]
+pub(super) fn binding_visible_to(e: &SlotEntry, ctx: &Context) -> bool {
+  entry_visible_to(e.provider_is_root, e.visibility, &e.provider, &e.binding, ctx)
 }
 pub(super) fn prune_realm_map<V>(map: &mut RealmMap<FastMap<u64, V>>, name: &str, realm: RealmId, rm_id: Option<u64>, keep: Option<fn(&V) -> bool>) {
   if map.get_mut(name, realm).is_some_and(|b| {
@@ -688,7 +694,7 @@ impl OverrideRegistry {
     removed
   }
   #[inline]
-  fn lookup(&self, ctx: &Context, si: usize, name: &str, realm: RealmId, mode: OverrideMode) -> Option<OverrideEntry> {
+  fn lookup(&self, ctx: &Context, (si, name, realm): (usize, &str, RealmId), mode: OverrideMode, (slot_check, extra_check): (Option<ValueCheckFn>, Option<ValueCheckFn>)) -> Option<OverrideEntry> {
     let guard = self.shards[si & (SVC_SHARDS - 1)].entries.load();
     let list = guard.get(name, realm)?;
     let caller_path = ctx.fiber().ancestor_ids();
@@ -699,10 +705,11 @@ impl OverrideRegistry {
     list
       .iter()
       .find(|e| {
-        (!strict_ancestor || e.scope_path.len() < caller_path.len())
+        (!strict_ancestor || (e.scope_path.len() < caller_path.len() && !e.binding.is_closing()))
           && e.scope_path.is_ancestor_of(caller_path)
           && (!require_ready || e.binding.ctx.fiber().is_ready())
-          && e.check.is_none_or(|c| c(e.value.as_ref(), ctx))
+          && e.check.or_else(|| extra_check.is_none().then_some(slot_check).flatten()).is_none_or(|c| c(e.value.as_ref(), ctx))
+          && extra_check.is_none_or(|c| c(e.value.as_ref(), ctx))
       })
       .cloned()
   }
@@ -737,8 +744,24 @@ impl ServiceRegistryInner {
     self.by_type[si & (SVC_SHARDS - 1)].override_count.load(Ordering::Acquire) != 0
   }
   #[inline]
-  pub(super) fn lookup_override_in_realm(&self, ctx: &Context, name: &str, si: usize, realm: RealmId, mode: OverrideMode) -> Option<OverrideEntry> {
-    self.overrides.get()?.lookup(ctx, si, name, realm, mode)
+  fn slot_check_in_realm(&self, name: &str, si: usize, realm: RealmId) -> Option<ValueCheckFn> {
+    let guard = self.by_name[si & (SVC_SHARDS - 1)].load();
+    let cell = guard.get(name, realm)?;
+    let e_guard = cell.load();
+    e_guard.as_deref().filter(|e| !matches!(e.data, SlotData::Reserved)).and_then(|e| e.check)
+  }
+  #[inline]
+  pub(super) fn lookup_override_in_realm(&self, ctx: &Context, name: &str, si: usize, realm: RealmId, mode: OverrideMode, extra_check: Option<ValueCheckFn>) -> Option<OverrideEntry> {
+    let reg = self.overrides.get()?;
+    let slot_check = self.slot_check_in_realm(name, si, realm);
+    reg.lookup(ctx, (si, name, realm), mode, (slot_check, extra_check))
+  }
+  #[inline]
+  pub(super) fn has_ready_override_in_realm(&self, name: &str, si: usize, realm: RealmId) -> bool {
+    self
+      .overrides
+      .get()
+      .is_some_and(|reg| reg.shards[si & (SVC_SHARDS - 1)].entries.load().get(name, realm).is_some_and(|list| list.iter().any(|e| !e.binding.is_closing() && e.binding.ctx.fiber().is_ready())))
   }
   #[inline]
   pub(super) fn has_override_id(&self, name: &str, name_hash: u64, realm: RealmId, id: u64) -> bool {
@@ -863,6 +886,26 @@ macro_rules! impl_provide_factory {
       }
     )+
   };
+  (tagged: $typed:ident, $named:ident, $variant:ident; async_tagged: $atyped:ident, $anamed:ident, $avariant:ident) => {
+    pub fn $typed<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, tag: impl Into<String>, factory: F) -> Result<Disposable, CoreError> {
+      self.provide_typed::<S>(SlotSource::$variant(Arc::from(tag.into()), box_sync_factory(factory)), ServiceVisibility::Public)
+    }
+    pub fn $named<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
+      &self, name: impl Into<String>, tag: impl Into<String>, factory: F,
+    ) -> Result<Disposable, CoreError> {
+      self.provide_slot(Arc::from(name.into()), None, SlotSource::$variant(Arc::from(tag.into()), box_sync_factory(factory)), None, true, ServiceVisibility::Public)
+    }
+    pub fn $atyped<S: Service, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<S>, CoreError>> + Send + 'static>(
+      &self, tag: impl Into<String>, factory: F,
+    ) -> Result<Disposable, CoreError> {
+      self.provide_typed::<S>(SlotSource::$avariant(Arc::from(tag.into()), box_async_factory(factory)), ServiceVisibility::Public)
+    }
+    pub fn $anamed<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
+      &self, name: impl Into<String>, tag: impl Into<String>, factory: F,
+    ) -> Result<Disposable, CoreError> {
+      self.provide_slot(Arc::from(name.into()), None, SlotSource::$avariant(Arc::from(tag.into()), box_async_factory(factory)), None, true, ServiceVisibility::Public)
+    }
+  };
 }
 
 impl Context {
@@ -871,7 +914,7 @@ impl Context {
     let r = self.realm_id(name);
     let si = reg.shard_idx(hash_str_const(name), r);
     if reg.has_shard_overrides(si)
-      && let Some(ov) = reg.lookup_override_in_realm(self, name, si, r, OverrideMode::Normal)
+      && let Some(ov) = reg.lookup_override_in_realm(self, name, si, r, OverrideMode::Normal, None)
     {
       return Some(ov.binding.ctx.fiber().clone());
     }
@@ -908,7 +951,7 @@ impl Context {
     self.inner.root.services.checked_resolve_typed::<S, R>(self, |_, v| f(v))
   }
   pub fn with_service_named<T: Any + Send + Sync + 'static, R>(&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> {
-    self.inner.root.services.checked_resolve_hashed::<T, R>(self, name, hash_str_const(name), None, None, |_, v| f(v))
+    self.inner.root.services.checked_resolve_hashed::<T, R>(self, (name, hash_str_const(name)), (None, None, None), |_, v| f(v))
   }
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
     self.provide_with_visibility(service, ServiceVisibility::Public)
@@ -958,6 +1001,10 @@ impl Context {
     (provide_lazy_async, provide_named_lazy_async, AsyncLazy),
     (provide_transient_async, provide_named_transient_async, AsyncTransient),
     (provide_scoped_async, provide_named_scoped_async, AsyncScoped),
+  );
+  impl_provide_factory!(
+    tagged: provide_tagged_scoped, provide_named_tagged_scoped, TaggedScoped;
+    async_tagged: provide_tagged_scoped_async, provide_named_tagged_scoped_async, AsyncTaggedScoped
   );
   pub fn provide_private_factory<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(&self, lifetime: MultiLifetime, factory: F) -> Result<Disposable, CoreError> {
     let f = box_sync_factory(factory);
@@ -1076,9 +1123,11 @@ impl Context {
       SlotSource::Lazy(f) => SlotData::Lazy(Arc::new(LazySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::Transient(f) => SlotData::Transient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::Scoped(f) => SlotData::Scoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::TaggedScoped(tag, f) => SlotData::Scoped(Arc::new(FactorySlot::new_tagged(f, binding_id, Arc::clone(&name), self.clone(), tag))),
       SlotSource::AsyncLazy(f) => SlotData::AsyncLazy(Arc::new(LazySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::AsyncTransient(f) => SlotData::AsyncTransient(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
       SlotSource::AsyncScoped(f) => SlotData::AsyncScoped(Arc::new(FactorySlot::new(f, binding_id, Arc::clone(&name), self.clone()))),
+      SlotSource::AsyncTaggedScoped(tag, f) => SlotData::AsyncScoped(Arc::new(FactorySlot::new_tagged(f, binding_id, Arc::clone(&name), self.clone(), tag))),
     };
     if !fiber.is_root() {
       fiber.validate_provide(&name, realm)?;

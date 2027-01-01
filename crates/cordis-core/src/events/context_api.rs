@@ -69,6 +69,10 @@ impl RootHandle {
   );
 }
 impl Context {
+  #[inline(always)]
+  pub(crate) fn emit_internal_with<E: EventKey<Mode = SyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) {
+    self.inner.root.events.emit_exact_only_with::<E>(&self.inner.scope, self.fiber().ancestor_ids(), make_payload);
+  }
   impl_ctx_inspect!(of_common);
   impl_ctx_fwd!(must_use:
     has_hooks(name: &str) -> bool => |s| s.inner.root.events.has_any_for_hashed(hash_str_const(name), name, Some(&s.inner.scope), false, s.caller_fiber());

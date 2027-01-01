@@ -474,7 +474,10 @@ impl Context {
       return Ok(Vec::new());
     };
     let new_inject = Arc::new(new_comp.inject);
-    updated.iter().for_each(|f| f.replace_runtime(&new_rt, Arc::clone(&new_inject)));
+    updated.iter().for_each(|f| {
+      f.replace_runtime(&new_rt, Arc::clone(&new_inject));
+      self.emit_internal_with::<crate::events::InternalReplaceEvent>(|| crate::events::InternalReplacePayload { fiber: f.clone() });
+    });
     Ok(updated)
   }
   pub fn use_component_with(&self, component: Component, config: AnyArc, options: FiberOptions) -> Result<Fiber, CoreError> {
@@ -512,6 +515,7 @@ impl Context {
         has_inject.then(|| self.inner.root.services.update_watchers(&fiber, fctx, &Inject::empty(), &inject));
       })
       .inspect_err(|_| comps.remove_fiber_and_prune(runtime.id, fiber.id()))?;
+    self.emit_internal_with::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: fiber.clone(), disposed: false });
     Ok(fiber)
   }
 }

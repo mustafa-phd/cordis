@@ -225,6 +225,9 @@ impl SchemaType {
   pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::new(SchemaKind::Union { variants: variants.into() })
   }
+  pub fn discriminated_union(discriminator: impl Into<String>, variants: impl Into<Vec<SchemaType>>) -> Self {
+    Self::new(SchemaKind::DiscriminatedUnion { discriminator: discriminator.into(), variants: variants.into() })
+  }
   pub fn one_of_schemas(variants: impl Into<Vec<SchemaType>>) -> Self {
     Self::new(SchemaKind::OneOf { variants: variants.into() })
   }
@@ -378,6 +381,7 @@ impl SchemaType {
       SchemaKind::Array { .. } | SchemaKind::Tuple { .. } => "array",
       SchemaKind::Object { .. } => "object",
       SchemaKind::Union { .. } => "union",
+      SchemaKind::DiscriminatedUnion { .. } => "discriminatedUnion",
       SchemaKind::OneOf { .. } => "oneOf",
       SchemaKind::AllOf { .. } => "allOf",
       SchemaKind::Optional { .. } => "optional",

@@ -531,10 +531,93 @@ impl CompiledSchema {
     }
     Err(EvalErr::Mismatch(Some(Box::new((Vec::new(), ErrBody::Union(v.kind(), reasons, vs.len()))))))
   }
+  fn resolve_discriminated_variant<const SILENT: bool>(&self, union: &CompiledUnion, v: &ConfigValue) -> Result<(usize, usize, u32), EvalErr> {
+    let ConfigValue::Object(entries) = v else {
+      return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", v.kind())));
+    };
+    let (tag, slice) = (&self.union_tags[union.tag_idx as usize], entries.as_slice());
+    let disc_name = self.str_at(tag.field);
+    let Some(pos) = entries.pos(disc_name, Some(tag.hash)) else {
+      return Err(err_key::<SILENT>(err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required discriminator field \"{disc_name}\"")), disc_name));
+    };
+    let Some(tv) = slice[pos].1.as_str() else {
+      return Err(err_key::<SILENT>(
+        err_plain::<SILENT>(SchemaErrorCode::InvalidDiscriminator, || {
+          format!("expected string discriminator for \"{disc_name}\", got {} (expected one of: {})", slice[pos].1.kind(), self.format_tag_list(&tag.tags))
+        }),
+        disc_name,
+      ));
+    };
+    let Some(vi) = self.find_in_str_set(&tag.tags, tv) else {
+      return Err(err_key::<SILENT>(
+        err_plain::<SILENT>(SchemaErrorCode::InvalidDiscriminator, || format!("unknown discriminator value \"{tv}\" for \"{disc_name}\" (expected one of: {})", self.format_tag_list(&tag.tags))),
+        disc_name,
+      ));
+    };
+    Ok((pos, vi, self.variant_slice(union.variants)[vi].0))
+  }
+  #[inline]
+  fn try_fast_tagged_obj(&self, tag: &CompiledUnionTag, entries: &ConfigObject, (pos, vi, var): (usize, usize, u32), cd: usize, steps: &mut usize) -> Result<Option<bool>, EvalErr> {
+    if cd + 1 >= MAX_SCHEMA_DEPTH {
+      return Ok(None);
+    }
+    let CompiledNode::Object(oid, false) = self.nodes[var as usize] else { return Ok(None) };
+    let (slice, bytes) = (entries.as_slice(), self.strings.as_bytes());
+    let obj = &self.objects[oid as usize];
+    let f = self.field_slice(obj.fields);
+    let tag_fi = self.tag_field_indices[tag.field_indices as usize + vi] as usize;
+    if slice.len() != f.len() || obj.addl != NO_IDX || !Self::obj_fast_ok(obj, cd) || tag_fi >= f.len() {
+      return Ok(None);
+    }
+    consume_steps(steps, f.len())?;
+    let lookup = (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]);
+    let mut fi_hint = usize::from(tag_fi == 0);
+    for (si, (ek, ev)) in slice.iter().enumerate() {
+      if si == pos {
+        continue;
+      }
+      let fi = if fi_hint < f.len() && eq_span(bytes, f[fi_hint].0, ek.as_bytes()) {
+        let cur = fi_hint;
+        fi_hint += 1 + usize::from(fi_hint + 1 == tag_fi);
+        cur
+      } else if let Some(found) = find_span(lookup, bytes, f, |cf| cf.0, ek) {
+        found
+      } else {
+        return Ok(Some(false));
+      };
+      if !self.validate_leaf(f[fi].1, ev) {
+        match self.eval_node::<true, ()>(f[fi].1, ev, cd + 1, steps) {
+          Ok(()) => {}
+          Err(e) if e.is_fatal() => return Err(e),
+          Err(_) => return Ok(Some(false)),
+        }
+      }
+    }
+    Ok(Some(true))
+  }
   fn eval_union<const SILENT: bool, M: EvalMode>(&self, uid: u32, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     consume_step(steps)?;
     let (union, cd) = (&self.unions[uid as usize], d + 1);
     let at_limit = cd >= MAX_SCHEMA_DEPTH;
+    if union.discriminated {
+      if at_limit {
+        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+      }
+      let (pos, vi, var) = self.resolve_discriminated_variant::<SILENT>(union, v)?;
+      if !M::CARRY_VALUE
+        && let ConfigValue::Object(entries) = v
+        && let Some(ok) = self.try_fast_tagged_obj(&self.union_tags[union.tag_idx as usize], entries, (pos, vi, var), cd, steps)?
+      {
+        return if ok {
+          Ok(M::default())
+        } else if SILENT {
+          Err(EvalErr::Mismatch(None))
+        } else {
+          self.eval_val::<false>(var, v, cd, steps).map(|()| M::default())
+        };
+      }
+      return if !M::CARRY_VALUE { self.eval_val::<SILENT>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<SILENT, M>(var, v, cd, steps) };
+    }
     let try_m = |var: u32, steps: &mut usize| -> Result<M, EvalErr> {
       if !M::CARRY_VALUE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<true, M>(var, v, cd, steps) }
     };
@@ -547,46 +630,16 @@ impl CompiledSchema {
     };
     if !at_limit && union.tag_idx != NO_IDX {
       let ConfigValue::Object(entries) = v else { return self.union_none::<SILENT, M>(union.variants, v, d, steps) };
-      let (tag, slice, bytes) = (&self.union_tags[union.tag_idx as usize], entries.as_slice(), self.strings.as_bytes());
+      let (tag, slice) = (&self.union_tags[union.tag_idx as usize], entries.as_slice());
       if let Some(pos) = entries.pos(self.str_at(tag.field), Some(tag.hash))
         && let Some(tv) = slice[pos].1.as_str()
         && let Some(vi) = self.find_in_str_set(&tag.tags, tv)
       {
         let var = self.variant_slice(union.variants)[vi].0;
         if !M::CARRY_VALUE
-          && cd + 1 < MAX_SCHEMA_DEPTH
-          && let CompiledNode::Object(oid, false) = self.nodes[var as usize]
+          && let Some(ok) = self.try_fast_tagged_obj(tag, entries, (pos, vi, var), cd, steps)?
         {
-          let obj = &self.objects[oid as usize];
-          let f = self.field_slice(obj.fields);
-          let tag_fi = self.tag_field_indices[tag.field_indices as usize + vi] as usize;
-          if slice.len() == f.len() && obj.addl == NO_IDX && Self::obj_fast_ok(obj, cd) && tag_fi < f.len() {
-            consume_steps(steps, f.len())?;
-            let lookup = (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]);
-            let mut fi_hint = usize::from(tag_fi == 0);
-            for (si, (ek, ev)) in slice.iter().enumerate() {
-              if si == pos {
-                continue;
-              }
-              let fi = if fi_hint < f.len() && eq_span(bytes, f[fi_hint].0, ek.as_bytes()) {
-                let cur = fi_hint;
-                fi_hint += 1 + usize::from(fi_hint + 1 == tag_fi);
-                cur
-              } else if let Some(found) = find_span(lookup, bytes, f, |cf| cf.0, ek) {
-                found
-              } else {
-                return self.union_none::<SILENT, M>(union.variants, v, d, steps);
-              };
-              if !self.validate_leaf(f[fi].1, ev) {
-                match self.eval_node::<true, ()>(f[fi].1, ev, cd + 1, steps) {
-                  Ok(()) => {}
-                  Err(e) if e.is_fatal() => return Err(e),
-                  Err(_) => return self.union_none::<SILENT, M>(union.variants, v, d, steps),
-                }
-              }
-            }
-            return Ok(M::default());
-          }
+          return if ok { Ok(M::default()) } else { self.union_none::<SILENT, M>(union.variants, v, d, steps) };
         }
         return try_single(var, steps);
       }
@@ -776,6 +829,13 @@ impl CompiledSchema {
         CompiledNode::Union(uid) => {
           consume_step(steps)?;
           let union = &self.unions[uid as usize];
+          if union.discriminated {
+            if d + 1 >= MAX_SCHEMA_DEPTH {
+              return Err(EvalErr::Fatal(FatalKind::MaxDepth));
+            }
+            let (_, _, var) = self.resolve_discriminated_variant::<SILENT>(union, val)?;
+            return self.reval_node::<SILENT>(var, val, d + 1, steps);
+          }
           let mut matched = false;
           for &(var, _) in self.variant_slice(union.variants) {
             consume_step(steps)?;
@@ -1120,6 +1180,7 @@ impl CompiledSchema {
           (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
         },
         (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
+        (CompiledNode::InvalidSchema(sp), _) => Err(err_plain::<SILENT>(SchemaErrorCode::InvalidSchema, || self.str_at(sp).to_owned())),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
         (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
       };

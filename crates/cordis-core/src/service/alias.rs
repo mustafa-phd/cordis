@@ -1,5 +1,5 @@
 use super::{
-  ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
+  InternalServiceEvent, InternalServicePayload, ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
   registry::{
     BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, OldTypedSlot, OverrideMode, RemovedTypedSlot, SVC_SHARDS, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, TypedEntry,
     empty_hop_checks, prune_realm_map, weak_alive,
@@ -195,7 +195,7 @@ impl ServiceRegistryInner {
     for _hop in 1..=MAX_ALIAS_HOPS {
       let si = self.shard_idx(cur.1, cur.2);
       if self.has_shard_overrides(si)
-        && let Some(ov) = self.lookup_override_in_realm(ctx, &cur.0, si, cur.2, override_mode)
+        && let Some(ov) = self.lookup_override_in_realm(ctx, &cur.0, si, cur.2, override_mode, None)
       {
         if visited.as_slice().contains(&ov.binding.id) {
           return Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.0.as_ref().to_owned()]));
@@ -245,6 +245,18 @@ impl ServiceRegistryInner {
     }
     Ok(Some(val))
   }
+  fn is_service_ready(&self, name: &str, realm: RealmId) -> bool {
+    let si = self.shard_idx(hash_str_const(name), realm);
+    if self.by_name[si]
+      .load()
+      .get(name, realm)
+      .and_then(|c| c.load_full())
+      .is_some_and(|e| !matches!(e.data, SlotData::Reserved) && !e.binding.is_closing() && (e.provider_is_root || e.provider.is_ready()))
+    {
+      return true;
+    }
+    self.has_shard_overrides(si) && self.has_ready_override_in_realm(name, si, realm)
+  }
   fn notify_single_service_change(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility, mut extra_first: Option<Fiber>, extra_rest: Vec<Fiber>) {
     if self.watcher_count.load(Ordering::Acquire) != 0 {
       let (mut live, mut has_dead) = (Vec::new(), false);
@@ -268,6 +280,7 @@ impl ServiceRegistryInner {
       live.into_iter().for_each(|f| f.wake_for_service(false));
     }
     _ = ctx.emit_with::<ServiceEvent>(|| ServiceChangePayload { name: name.to_owned(), realm });
+    ctx.emit_internal_with::<InternalServiceEvent>(|| InternalServicePayload { name: name.to_owned(), realm, ready: self.is_service_ready(name, realm) });
     extra_first.into_iter().chain(extra_rest).for_each(|f| f.wake_for_service(false));
   }
   #[inline]

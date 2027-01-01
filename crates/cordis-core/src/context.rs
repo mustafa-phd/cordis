@@ -204,12 +204,12 @@ impl Context {
     }
   }
   #[inline]
-  pub(super) fn scoped_exec_ctx(&self, caller: &Context) -> Context {
+  pub(super) fn scoped_exec_ctx_for(&self, caller: &Context, target_store: Arc<ScopeStore>) -> Context {
     self.map_inner(|i| {
       i.drop_root_admin();
       i.scope = caller.inner.scope.clone();
-      i.scoped_instances = caller.inner.scoped_instances.clone();
-      i.scope_owned_disposables = caller.inner.scoped_instances.is_some();
+      i.scoped_instances = Some(target_store);
+      i.scope_owned_disposables = true;
       i.meta = caller.inner.meta.clone();
     })
   }
@@ -237,17 +237,31 @@ impl Context {
   pub fn generation(&self) -> u64 {
     self.inner.generation
   }
-  pub fn with_child_scope(&self) -> Context {
+  fn child_scope_with_tag(&self, tag: Option<Arc<str>>) -> Context {
     self.map_inner(|i| {
       i.drop_root_admin();
       i.scope = i.scope.child();
-      i.scoped_instances = Some(Arc::new(ScopeStore::from(i.fiber.downgrade())));
+      let parent = i.scoped_instances.clone();
+      i.scoped_instances = Some(ScopeStore::new_child(i.fiber.downgrade(), parent, tag));
       i.scope_owned_disposables = false;
     })
+  }
+  pub fn with_child_scope(&self) -> Context {
+    self.child_scope_with_tag(None)
+  }
+  pub fn with_tagged_scope(&self, tag: impl Into<String>) -> Context {
+    self.child_scope_with_tag(Some(Arc::from(tag.into())))
+  }
+  pub fn scope_tag(&self) -> Option<&str> {
+    self.scoped_instances().and_then(ScopeStore::tag)
   }
   #[inline]
   pub(super) fn scoped_instances(&self) -> Option<&ScopeStore> {
     self.inner.scoped_instances.as_deref()
+  }
+  #[inline]
+  pub(super) fn scoped_store_arc(&self) -> Option<&Arc<ScopeStore>> {
+    self.inner.scoped_instances.as_ref()
   }
   #[inline(always)]
   pub(crate) fn has_scoped_seeds(&self) -> bool {

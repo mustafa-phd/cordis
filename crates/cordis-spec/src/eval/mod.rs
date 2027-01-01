@@ -63,6 +63,7 @@ error_codes!(
   UnknownField => "unknown_field",
   DependentRequired => "dependent_required",
   UnionNoMatch => "union_no_match",
+  InvalidDiscriminator => "invalid_discriminator",
   OneOfAmbiguous => "one_of_ambiguous",
   NotMatched => "not_matched",
   InvalidSchema => "invalid_schema",
@@ -577,6 +578,7 @@ enum CompiledNode {
   Conditional(u32),
   Ref(u32),
   UnresolvedRef(Span),
+  InvalidSchema(Span),
   Not(u32),
   Refine(u32),
   Fallback(u32),
@@ -620,6 +622,7 @@ struct CompiledNumber {
 struct CompiledUnion {
   variants: Span,
   exclusive: bool,
+  discriminated: bool,
   all_mask: u8,
   unique_by_kind: [u32; 6],
   tag_idx: u32,
@@ -698,6 +701,19 @@ impl CompiledSchema {
   #[inline(always)]
   fn span_slice(&self, (s, e): Span) -> &[Span] {
     &self.str_spans[s as usize..e as usize]
+  }
+  #[cold]
+  fn format_tag_list(&self, set: &CompiledStrSet) -> String {
+    let mut out = String::new();
+    for (i, &sp) in self.span_slice(set.0).iter().enumerate() {
+      if i > 0 {
+        out.push_str(", ");
+      }
+      out.push('"');
+      out.push_str(self.str_at(sp));
+      out.push('"');
+    }
+    out
   }
   #[inline]
   pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> {
