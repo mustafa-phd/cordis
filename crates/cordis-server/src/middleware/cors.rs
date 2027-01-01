@@ -80,9 +80,48 @@ mod native {
     b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b',' | b'\\' | b'@' | b'?' | b'#')
   }
   #[inline]
+  fn validate_origin_port(port: &[u8]) -> Option<()> {
+    if port.is_empty() || port.len() > 5 {
+      return None;
+    }
+    let mut pval = 0u32;
+    for &b in port {
+      let d = b.wrapping_sub(b'0');
+      if d >= 10 {
+        return None;
+      }
+      pval = pval * 10 + u32::from(d);
+    }
+    (pval <= u32::from(u16::MAX)).then_some(())
+  }
+  #[inline]
   fn check_origin_authority(auth: &[u8]) -> Option<bool> {
     if auth.is_empty() {
       return None;
+    }
+    if auth[0] == b'[' {
+      let mut close = None;
+      for (idx, &b) in auth.iter().enumerate().skip(1) {
+        if is_forbidden_origin_byte(b) {
+          return None;
+        }
+        if b == b']' {
+          close = Some(idx);
+          break;
+        }
+      }
+      let close = close?;
+      if close == 1 {
+        return None;
+      }
+      let rest = &auth[close + 1..];
+      if !rest.is_empty() {
+        if rest[0] != b':' {
+          return None;
+        }
+        validate_origin_port(&rest[1..])?;
+      }
+      return Some(false);
     }
     let (mut i, mut label_start, mut last_label_has_alpha, mut simple, mut host_end) = (0usize, 0usize, false, true, auth.len());
     while i < auth.len() {
@@ -117,24 +156,7 @@ mod native {
       }
     }
     if host_end < auth.len() {
-      let port = &auth[host_end + 1..];
-      let (mut pval, mut port_ok) = (0u32, !port.is_empty() && port.len() <= 5);
-      for &b in port {
-        if is_forbidden_origin_byte(b) {
-          return None;
-        }
-        if port_ok {
-          let d = b.wrapping_sub(b'0');
-          if d < 10 {
-            pval = pval * 10 + u32::from(d);
-          } else {
-            port_ok = false;
-          }
-        }
-      }
-      if simple && (!port_ok || pval > u32::from(u16::MAX)) {
-        simple = false;
-      }
+      validate_origin_port(&auth[host_end + 1..])?;
     }
     Some(simple)
   }

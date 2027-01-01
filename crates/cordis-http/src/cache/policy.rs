@@ -27,16 +27,13 @@ pub(crate) fn is_cacheable_method(method: &str) -> bool {
 
 #[inline]
 pub(crate) fn is_unsafe_method(method: &str) -> bool {
-  !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
-    && !method.eq_ignore_ascii_case("GET")
-    && !method.eq_ignore_ascii_case("HEAD")
-    && !method.eq_ignore_ascii_case("OPTIONS")
-    && !method.eq_ignore_ascii_case("TRACE")
+  const SAFE: &[&str] = &["GET", "HEAD", "OPTIONS", "TRACE"];
+  !SAFE.iter().any(|s| method.eq_ignore_ascii_case(s))
 }
 
 #[inline]
 fn is_heuristically_cacheable_status(status: u16) -> bool {
-  matches!(status, 200 | 203 | 204 | 206 | 300 | 301 | 404 | 405 | 410 | 414 | 501)
+  matches!(status, 200 | 203 | 204 | 300 | 301 | 404 | 405 | 410 | 414 | 501)
 }
 
 #[inline]
@@ -50,6 +47,20 @@ fn parse_delta_seconds(raw: &str) -> Option<u64> {
     return None;
   }
   Some(s.parse::<u64>().unwrap_or(u64::MAX))
+}
+
+#[inline]
+fn skip_ows(bytes: &[u8], i: &mut usize) {
+  while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+    *i += 1;
+  }
+}
+
+#[inline]
+fn skip_to_comma(bytes: &[u8], i: &mut usize) {
+  while *i < bytes.len() && bytes[*i] != b',' {
+    *i += 1;
+  }
 }
 
 /// Zero-regex ASCII scanner for RFC 9111 `Cache-Control` directives.
@@ -71,70 +82,60 @@ pub fn parse_cache_control(headers: &HttpHeaders) -> CacheControl {
         i += 1;
       }
       let name = &val[name_start..i];
-      while i < len && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-      }
+      skip_ows(bytes, &mut i);
       let mut arg: Option<&str> = None;
       if i < len && bytes[i] == b'=' {
         i += 1;
-        while i < len && matches!(bytes[i], b' ' | b'\t') {
-          i += 1;
-        }
+        skip_ows(bytes, &mut i);
         if i < len && bytes[i] == b'"' {
           i += 1;
           let v_start = i;
           while i < len && bytes[i] != b'"' {
-            if bytes[i] == b'\\' && i + 1 < len {
-              i += 2;
-            } else {
-              i += 1;
-            }
+            i += if bytes[i] == b'\\' && i + 1 < len { 2 } else { 1 };
           }
           arg = Some(&val[v_start..i]);
           if i < len && bytes[i] == b'"' {
             i += 1;
           }
-          while i < len && bytes[i] != b',' {
-            i += 1;
-          }
+          skip_to_comma(bytes, &mut i);
         } else {
           let v_start = i;
-          while i < len && bytes[i] != b',' {
-            i += 1;
-          }
+          skip_to_comma(bytes, &mut i);
           arg = Some(val[v_start..i].trim_ascii());
         }
       } else {
-        while i < len && bytes[i] != b',' {
-          i += 1;
-        }
+        skip_to_comma(bytes, &mut i);
       }
-      if name.eq_ignore_ascii_case("no-store") {
-        cc.no_store = true;
-      } else if name.eq_ignore_ascii_case("no-cache") {
-        cc.no_cache = true;
-      } else if name.eq_ignore_ascii_case("must-revalidate") {
-        cc.must_revalidate = true;
-      } else if name.eq_ignore_ascii_case("public") {
-        cc.public = true;
-      } else if name.eq_ignore_ascii_case("private") {
-        cc.private = true;
-      } else if name.eq_ignore_ascii_case("only-if-cached") {
-        cc.only_if_cached = true;
-      } else if name.eq_ignore_ascii_case("max-age") {
-        if let Some(secs) = arg.and_then(parse_delta_seconds) {
-          cc.max_age = Some(secs);
+      if name.len() <= 16 {
+        let mut lower = [0u8; 16];
+        for (dst, &b) in lower.iter_mut().zip(name.as_bytes()) {
+          *dst = b.to_ascii_lowercase();
         }
-      } else if name.eq_ignore_ascii_case("s-maxage") {
-        if let Some(secs) = arg.and_then(parse_delta_seconds) {
-          cc.s_maxage = Some(secs);
+        match &lower[..name.len()] {
+          b"no-store" => cc.no_store = true,
+          b"no-cache" => cc.no_cache = true,
+          b"must-revalidate" => cc.must_revalidate = true,
+          b"public" => cc.public = true,
+          b"private" => cc.private = true,
+          b"only-if-cached" => cc.only_if_cached = true,
+          b"max-age" => {
+            if let Some(secs) = arg.and_then(parse_delta_seconds) {
+              cc.max_age = Some(secs);
+            }
+          }
+          b"s-maxage" => {
+            if let Some(secs) = arg.and_then(parse_delta_seconds) {
+              cc.s_maxage = Some(secs);
+            }
+          }
+          b"min-fresh" => {
+            if let Some(secs) = arg.and_then(parse_delta_seconds) {
+              cc.min_fresh = Some(secs);
+            }
+          }
+          b"max-stale" => cc.max_stale = Some(arg.and_then(parse_delta_seconds)),
+          _ => {}
         }
-      } else if name.eq_ignore_ascii_case("min-fresh") {
-        if let Some(secs) = arg.and_then(parse_delta_seconds) {
-          cc.min_fresh = Some(secs);
-        }
-      } else if name.eq_ignore_ascii_case("max-stale") {
-        cc.max_stale = Some(arg.and_then(parse_delta_seconds));
       }
     }
   }
@@ -205,20 +206,22 @@ pub(crate) fn compute_initial_age(resp_headers: &HttpHeaders, request_time: u64,
   apparent_age.max(corrected_age)
 }
 
-pub(crate) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheControl, status: u16, resp_headers: &HttpHeaders, resp_cc: &CacheControl, shared: bool) -> bool {
-  bail_if!(req_cc.no_store || resp_cc.no_store, false);
-  bail_if!(shared && resp_cc.private, false);
-  bail_if!(resp_headers.contains("set-cookie"), false);
-  bail_if!(is_event_stream_headers(resp_headers), false);
-  bail_if!(parse_vary(resp_headers).is_none(), false);
+pub(crate) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheControl, status: u16, resp_headers: &HttpHeaders, resp_cc: &CacheControl, shared: bool) -> Option<Vec<String>> {
+  bail_if!(status == 206 || status == 304, None);
+  bail_if!(req_headers.contains("range") || resp_headers.contains("content-range"), None);
+  bail_if!(req_cc.no_store || resp_cc.no_store, None);
+  bail_if!(shared && resp_cc.private, None);
+  bail_if!(resp_headers.contains("set-cookie"), None);
+  bail_if!(is_event_stream_headers(resp_headers), None);
   if req_headers.contains("authorization") {
     let permitted =
       if shared { resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() } else { resp_cc.private || resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() };
-    bail_if!(!permitted, false);
+    bail_if!(!permitted, None);
   }
   let explicit_freshness = resp_cc.max_age.is_some() || resp_cc.s_maxage.is_some() || resp_headers.contains("expires") || resp_cc.public || resp_cc.private;
   let has_validator = resp_headers.contains("etag") || resp_headers.contains("last-modified");
-  is_heuristically_cacheable_status(status) || explicit_freshness || (resp_cc.no_cache && has_validator)
+  bail_if!(!(is_heuristically_cacheable_status(status) || explicit_freshness || (resp_cc.no_cache && has_validator)), None);
+  parse_vary(resp_headers)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,7 +259,8 @@ pub(crate) fn evaluate_freshness(req_cc: &CacheControl, resp_cc: &CacheControl, 
 }
 
 fn is_skip_on_304_merge(name: &str) -> bool {
-  matches!(name, "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length" | "content-encoding")
+  const SKIP: &[&str] = &["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding"];
+  SKIP.contains(&name)
 }
 
 /// Merges HTTP 304 Not Modified response headers onto a stored entry's headers per RFC 9111 §3.2.

@@ -206,6 +206,29 @@ impl TlsInfo {
     Self { peer_certificate_chain, version, cipher_suite, key_exchange_group, alpn_protocol }
   }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TlsPinScope {
+  /// Require a pin match against the peer's leaf (end-entity) certificate only.
+  #[default]
+  Leaf,
+  /// Accept an SPKI pin match against any certificate presented in the verified peer chain.
+  Chain,
+}
+/// Parses an RFC 7469 SHA-256 pin string (`sha256//<base64>`) into its raw 32-byte digest.
+pub fn parse_sha256_pin(pin: &str) -> Result<[u8; 32], crate::error::HttpError> {
+  use base64::Engine;
+  let (prefix, encoded) = pin.split_once("//").ok_or_else(|| crate::error::HttpError::config_error("invalid TLS pin: expected 'sha256//<base64>'"))?;
+  if !prefix.eq_ignore_ascii_case("sha256") || encoded.is_empty() {
+    return Err(crate::error::HttpError::config_error("invalid TLS pin: expected 'sha256//<base64>'"));
+  }
+  let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| crate::error::HttpError::config_error(format!("invalid TLS pin base64: {e}")))?;
+  decoded.try_into().map_err(|v: Vec<u8>| crate::error::HttpError::config_error(format!("invalid TLS pin length: expected 32 bytes, got {}", v.len())))
+}
+/// Formats a raw 32-byte SHA-256 digest as an RFC 7469 pin string (`sha256//<base64>`).
+pub fn format_sha256_pin(digest: &[u8; 32]) -> String {
+  use base64::Engine;
+  format!("sha256//{}", base64::engine::general_purpose::STANDARD.encode(digest))
+}
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HttpTlsConfig {
   require_pq_kex: bool,
@@ -222,25 +245,32 @@ pub struct HttpTlsConfig {
   max_tls_version: Option<TlsVersion>,
   #[serde(default)]
   tls_info: bool,
+  #[serde(default)]
+  spki_sha256_pins: Vec<[u8; 32]>,
+  #[serde(default)]
+  leaf_cert_sha256_pins: Vec<[u8; 32]>,
+  #[serde(default)]
+  pin_scope: TlsPinScope,
   #[serde(skip)]
   cached_digest: DigestCache,
 }
 impl Default for HttpTlsConfig {
   fn default() -> Self {
-    let (custom_ca_certs_pem, custom_ca_certs_der, session_cache_capacity) = (Vec::new(), Vec::new(), DEFAULT_TLS_SESSION_CACHE_CAPACITY);
-    let (client_identity, min_tls_version, max_tls_version, cached_digest) = (None, None, None, DigestCache::default());
     Self {
       require_pq_kex: false,
-      custom_ca_certs_pem,
-      custom_ca_certs_der,
+      custom_ca_certs_pem: Vec::new(),
+      custom_ca_certs_der: Vec::new(),
       use_webpki_roots: true,
       use_native_roots: false,
-      session_cache_capacity,
-      client_identity,
-      min_tls_version,
-      max_tls_version,
+      session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
+      client_identity: None,
+      min_tls_version: None,
+      max_tls_version: None,
       tls_info: false,
-      cached_digest,
+      spki_sha256_pins: Vec::new(),
+      leaf_cert_sha256_pins: Vec::new(),
+      pin_scope: TlsPinScope::Leaf,
+      cached_digest: DigestCache::default(),
     }
   }
 }
@@ -255,7 +285,7 @@ macro_rules! tls_accessors {
 impl HttpTlsConfig {
   default_new!();
   tls_accessors!(
-    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity, tls_info: bool => with_tls_info];
+    copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity, tls_info: bool => with_tls_info, pin_scope: TlsPinScope => with_pin_scope];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
     id: [
@@ -264,6 +294,41 @@ impl HttpTlsConfig {
       with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => from_der
     ]
   );
+  pub fn spki_sha256_pins(&self) -> &[[u8; 32]] {
+    &self.spki_sha256_pins
+  }
+  pub fn leaf_cert_sha256_pins(&self) -> &[[u8; 32]] {
+    &self.leaf_cert_sha256_pins
+  }
+  pub fn has_pins(&self) -> bool {
+    !self.spki_sha256_pins.is_empty() || !self.leaf_cert_sha256_pins.is_empty()
+  }
+  pub fn with_spki_pin_bytes(mut self, digest: [u8; 32]) -> Self {
+    self.spki_sha256_pins.push(digest);
+    self.cached_digest = DigestCache::default();
+    self
+  }
+  pub fn with_spki_pins(mut self, digests: impl IntoIterator<Item = [u8; 32]>) -> Self {
+    self.spki_sha256_pins.extend(digests);
+    self.cached_digest = DigestCache::default();
+    self
+  }
+  pub fn with_spki_pin(self, pin: &str) -> Result<Self, crate::error::HttpError> {
+    Ok(self.with_spki_pin_bytes(parse_sha256_pin(pin)?))
+  }
+  pub fn with_leaf_cert_pin_bytes(mut self, digest: [u8; 32]) -> Self {
+    self.leaf_cert_sha256_pins.push(digest);
+    self.cached_digest = DigestCache::default();
+    self
+  }
+  pub fn with_leaf_cert_pins(mut self, digests: impl IntoIterator<Item = [u8; 32]>) -> Self {
+    self.leaf_cert_sha256_pins.extend(digests);
+    self.cached_digest = DigestCache::default();
+    self
+  }
+  pub fn with_leaf_cert_pin(self, pin: &str) -> Result<Self, crate::error::HttpError> {
+    Ok(self.with_leaf_cert_pin_bytes(parse_sha256_pin(pin)?))
+  }
   pub fn client_identity(&self) -> Option<&ClientIdentity> {
     self.client_identity.as_ref()
   }
@@ -315,6 +380,18 @@ impl HttpTlsConfig {
           h.update_len_prefixed(private_key_der.as_slice());
         }
       }
+      h.update(&[match self.pin_scope {
+        TlsPinScope::Leaf => 0u8,
+        TlsPinScope::Chain => 1u8,
+      }]);
+      h.update(&(self.spki_sha256_pins.len() as u64).to_le_bytes());
+      for pin in &self.spki_sha256_pins {
+        h.update(pin);
+      }
+      h.update(&(self.leaf_cert_sha256_pins.len() as u64).to_le_bytes());
+      for pin in &self.leaf_cert_sha256_pins {
+        h.update(pin);
+      }
       *h.finalize().as_bytes()
     })
   }
@@ -323,11 +400,16 @@ impl HttpTlsConfig {
 pub use native::*;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod native {
-  use super::{ClientIdentity, HttpTlsConfig, TlsVersion};
+  use super::{ClientIdentity, HttpTlsConfig, TlsPinScope, TlsVersion};
   use crate::{error::HttpError, settings::HttpVersionPolicy};
   use rustls::{
-    ClientConfig, NamedGroup, RootCertStore, client::ClientConfig as RustlsClientConfig, client::ClientSessionMemoryCache, crypto::CryptoProvider, pki_types::CertificateDer, pki_types::PrivateKeyDer,
-    pki_types::pem::PemObject,
+    ClientConfig, DigitallySignedStruct, NamedGroup, RootCertStore, SignatureScheme,
+    client::{
+      ClientConfig as RustlsClientConfig, ClientSessionMemoryCache, WebPkiServerVerifier,
+      danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
   };
   use std::sync::{
     Arc, LazyLock, Mutex, OnceLock,
@@ -339,6 +421,158 @@ mod native {
   static CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
   type TlsCacheKey = ([u8; 32], HttpVersionPolicy);
   static CACHE: LazyLock<Mutex<cordis_core::LruCache<TlsCacheKey, Arc<RustlsClientConfig>>>> = LazyLock::new(|| Mutex::new(cordis_core::LruCache::with_capacity(DEFAULT_VALIDATED_TLS_CACHE_CAPACITY)));
+
+  struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+  }
+
+  fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = input.first()?;
+    if (tag & 0x1f) == 0x1f {
+      return None;
+    }
+    let &len_byte = input.get(1)?;
+    let (header_len, value_len) = if (len_byte & 0x80) == 0 {
+      (2usize, usize::from(len_byte))
+    } else {
+      let num_octets = usize::from(len_byte & 0x7f);
+      if num_octets == 0 || num_octets > 4 {
+        return None;
+      }
+      let len_slice = input.get(2..2 + num_octets)?;
+      if len_slice[0] == 0 {
+        return None;
+      }
+      let mut len = 0usize;
+      for &b in len_slice {
+        len = (len << 8) | usize::from(b);
+      }
+      if len < 128 {
+        return None;
+      }
+      (2 + num_octets, len)
+    };
+    let end = header_len.checked_add(value_len)?;
+    if end > input.len() {
+      return None;
+    }
+    Some(DerTlv { tag, full: &input[..end], value: &input[header_len..end], rest: &input[end..] })
+  }
+
+  /// Extracts the full DER-encoded `SubjectPublicKeyInfo` TLV from a DER-encoded X.509 certificate.
+  pub fn extract_cert_spki_der(cert_der: &[u8]) -> Result<&[u8], HttpError> {
+    let parse = || -> Option<&[u8]> {
+      let cert = read_der_tlv(cert_der)?;
+      if cert.tag != 0x30 || !cert.rest.is_empty() {
+        return None;
+      }
+      let tbs_tlv = read_der_tlv(cert.value)?;
+      if tbs_tlv.tag != 0x30 {
+        return None;
+      }
+      let mut tbs = tbs_tlv.value;
+      // Optional EXPLICIT [0] version tag (0xa0)
+      if tbs.first() == Some(&0xa0) {
+        tbs = read_der_tlv(tbs)?.rest;
+      }
+      // serialNumber (INTEGER 0x02), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE), subject (SEQUENCE)
+      for expected_tag in [0x02u8, 0x30, 0x30, 0x30, 0x30] {
+        let field = read_der_tlv(tbs)?;
+        if field.tag != expected_tag {
+          return None;
+        }
+        tbs = field.rest;
+      }
+      let spki = read_der_tlv(tbs)?;
+      (spki.tag == 0x30).then_some(spki.full)
+    };
+    parse().ok_or_else(|| HttpError::config_error("invalid X.509 DER certificate: failed to extract SubjectPublicKeyInfo"))
+  }
+
+  fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let hash = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13().expect("TLS13_AES_128_GCM_SHA256 is a TLS 1.3 suite").common.hash_provider.hash(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hash.as_ref());
+    out
+  }
+
+  /// Computes the SHA-256 digest of a DER-encoded X.509 certificate.
+  pub fn cert_sha256(cert_der: &[u8]) -> [u8; 32] {
+    sha256_bytes(cert_der)
+  }
+
+  /// Computes the RFC 7469 SHA-256 digest of the certificate's `SubjectPublicKeyInfo`.
+  pub fn cert_spki_sha256(cert_der: &[u8]) -> Result<[u8; 32], HttpError> {
+    Ok(sha256_bytes(extract_cert_spki_der(cert_der)?))
+  }
+
+  #[derive(Debug)]
+  struct PinMismatchError;
+  impl std::fmt::Display for PinMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str("TLS certificate pin verification failed")
+    }
+  }
+  impl std::error::Error for PinMismatchError {}
+
+  #[derive(Debug)]
+  struct PinnedServerCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    spki_pins: Vec<[u8; 32]>,
+    leaf_pins: Vec<[u8; 32]>,
+    scope: TlsPinScope,
+  }
+
+  impl PinnedServerCertVerifier {
+    fn matches_any_pin(digest: &[u8; 32], pins: &[[u8; 32]]) -> bool {
+      pins.iter().fold(false, |acc, pin| acc | cordis_integrity::constant_time_eq_32(digest, pin))
+    }
+
+    fn verify_pins(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> bool {
+      let mut matched = false;
+      if !self.leaf_pins.is_empty() {
+        let leaf_digest = sha256_bytes(end_entity.as_ref());
+        matched |= Self::matches_any_pin(&leaf_digest, &self.leaf_pins);
+      }
+      if !self.spki_pins.is_empty() {
+        if let Ok(spki_digest) = cert_spki_sha256(end_entity.as_ref()) {
+          matched |= Self::matches_any_pin(&spki_digest, &self.spki_pins);
+        }
+        if self.scope == TlsPinScope::Chain {
+          for cert in intermediates {
+            if let Ok(spki_digest) = cert_spki_sha256(cert.as_ref()) {
+              matched |= Self::matches_any_pin(&spki_digest, &self.spki_pins);
+            }
+          }
+        }
+      }
+      matched
+    }
+  }
+
+  impl ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+      &self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+      let verified = self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
+      if self.verify_pins(end_entity, intermediates) { Ok(verified) } else { Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError))))) }
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+      self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+      self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+      self.inner.supported_verify_schemes()
+    }
+  }
   struct CachedNativeRoots {
     store: Arc<RootCertStore>,
     first_error: Option<String>,
@@ -452,7 +686,15 @@ mod native {
         Arc::new(r)
       }
     };
-    let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?.with_root_certificates(roots);
+    let provider = pq_crypto_provider(tls.require_pq_kex);
+    let base = ClientConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?;
+    let b = if tls.has_pins() {
+      let inner = WebPkiServerVerifier::builder_with_provider(roots, provider).build().map_err(|e| ce("TLS verifier error", &e))?;
+      let verifier = Arc::new(PinnedServerCertVerifier { inner, spki_pins: tls.spki_sha256_pins.clone(), leaf_pins: tls.leaf_cert_sha256_pins.clone(), scope: tls.pin_scope });
+      base.dangerous().with_custom_certificate_verifier(verifier)
+    } else {
+      base.with_root_certificates(roots)
+    };
     let mut cfg = match &tls.client_identity {
       Some(id) => {
         id.validate_non_empty().map_err(HttpError::config_error)?;

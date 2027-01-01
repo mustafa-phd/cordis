@@ -194,6 +194,21 @@ fn matches_etag_list(header: &str, target: &str, strong: bool) -> bool {
   }
   !in_quotes && check_tok(&header[start..])
 }
+fn check_not_modified(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>, is_get_or_head: bool) -> Option<PreconditionOutcome> {
+  if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
+    let t = trim_http_ows(&inm);
+    if t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, false)) {
+      return Some(if is_get_or_head { PreconditionOutcome::NotModified } else { PreconditionOutcome::PreconditionFailed });
+    }
+  } else if is_get_or_head
+    && let Some(ims) = get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since")
+    && let Some(res_time) = mtime_to_system_time(mtime_ms)
+    && httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
+  {
+    return Some(PreconditionOutcome::NotModified);
+  }
+  None
+}
 pub fn evaluate_preconditions(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>, is_get_or_head: bool) -> PreconditionOutcome {
   if let Some(im) = get_hdr!(h, IF_MATCH, "if-match") {
     let t = trim_http_ows(&im);
@@ -207,27 +222,10 @@ pub fn evaluate_preconditions(h: &Headers, etag: Option<&str>, mtime_ms: Option<
   {
     return PreconditionOutcome::PreconditionFailed;
   }
-  if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
-    let t = trim_http_ows(&inm);
-    if t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, false)) {
-      return if is_get_or_head { PreconditionOutcome::NotModified } else { PreconditionOutcome::PreconditionFailed };
-    }
-  } else if is_get_or_head
-    && let Some(ims) = get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since")
-    && let Some(res_time) = mtime_to_system_time(mtime_ms)
-    && httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
-  {
-    return PreconditionOutcome::NotModified;
-  }
-  PreconditionOutcome::Proceed
+  check_not_modified(h, etag, mtime_ms, is_get_or_head).unwrap_or(PreconditionOutcome::Proceed)
 }
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
-  if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
-    let t = trim_http_ows(&inm);
-    return t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, false));
-  }
-  let (Some(ims), Some(res_time)) = (get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
-  httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
+  matches!(check_not_modified(h, etag, mtime_ms, true), Some(PreconditionOutcome::NotModified))
 }
 pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
   let Some(ir) = get_hdr!(h, IF_RANGE, "if-range") else { return true };

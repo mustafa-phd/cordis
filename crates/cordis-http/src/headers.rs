@@ -42,13 +42,19 @@ type HeaderMapInner = ntex::http::HeaderMap;
 #[cfg(target_arch = "wasm32")]
 type HeaderMapInner = HashMap<String, Vec<String>>;
 static EMPTY_HEADERS: LazyLock<Arc<HeaderMapInner>> = LazyLock::new(|| Arc::new(HeaderMapInner::default()));
+pub(crate) fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
+  let b = s.as_bytes();
+  if b.is_empty() || b.len() > 32 {
+    return None;
+  }
+  buf.iter_mut().zip(b).for_each(|(d, &c)| *d = c.to_ascii_lowercase());
+  Some(&buf[..b.len()])
+}
 fn is_sensitive_header_name(name: &str) -> bool {
-  let b = name.as_bytes();
-  bail_if!(b.is_empty() || b.len() > 32, false);
   let mut buf = [0u8; 32];
-  buf.iter_mut().zip(b).for_each(|(d, &s)| *d = s.to_ascii_lowercase());
+  let Some(low) = ascii_lower_stack(name, &mut buf) else { return false };
   matches!(
-    &buf[..b.len()],
+    low,
     b"authorization"
       | b"proxy-authorization"
       | b"cookie"
@@ -569,11 +575,12 @@ impl HttpHeaders {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum HeaderStripKind {
-  CrossOrigin,
-  Body,
+  CrossOrigin = 1 << 0,
+  Body = 1 << 1,
   #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-  ContentLength,
+  ContentLength = 1 << 2,
 }
 
 #[derive(Clone)]
@@ -583,14 +590,12 @@ pub(crate) struct HeaderReplay {
   auto_ae: Option<bool>,
   default_ct: Option<String>,
   content_len: Option<u64>,
-  removed_cross_origin: bool,
-  removed_body_headers: bool,
-  removed_content_length: bool,
+  removed_mask: u8,
 }
 
 impl From<HttpHeaders> for HeaderReplay {
   fn from(base: HttpHeaders) -> Self {
-    Self { base, overlay: HeaderPatch::default(), auto_ae: None, default_ct: None, content_len: None, removed_cross_origin: false, removed_body_headers: false, removed_content_length: false }
+    Self { base, overlay: HeaderPatch::default(), auto_ae: None, default_ct: None, content_len: None, removed_mask: 0 }
   }
 }
 
@@ -625,24 +630,12 @@ impl HeaderReplay {
 
   pub(crate) fn strip(replay: Option<&mut Self>, headers: &mut HttpHeaders, kind: HeaderStripKind) {
     match kind {
-      HeaderStripKind::CrossOrigin => {
-        headers.strip_cross_origin_headers();
-        if let Some(r) = replay {
-          r.removed_cross_origin = true;
-        }
-      }
-      HeaderStripKind::Body => {
-        headers.strip_body_headers();
-        if let Some(r) = replay {
-          r.removed_body_headers = true;
-        }
-      }
-      HeaderStripKind::ContentLength => {
-        headers.remove_discard("content-length");
-        if let Some(r) = replay {
-          r.removed_content_length = true;
-        }
-      }
+      HeaderStripKind::CrossOrigin => headers.strip_cross_origin_headers(),
+      HeaderStripKind::Body => headers.strip_body_headers(),
+      HeaderStripKind::ContentLength => headers.remove_discard("content-length"),
+    }
+    if let Some(r) = replay {
+      r.removed_mask |= kind as u8;
     }
   }
 
@@ -655,12 +648,12 @@ impl HeaderReplay {
       h.apply_auto_accept_encoding(eff);
     }
     h.apply_default_body_headers(self.default_ct.as_deref(), self.content_len);
-    if self.removed_cross_origin {
+    if (self.removed_mask & (HeaderStripKind::CrossOrigin as u8)) != 0 {
       h.strip_cross_origin_headers();
     }
-    if self.removed_body_headers {
+    if (self.removed_mask & (HeaderStripKind::Body as u8)) != 0 {
       h.strip_body_headers();
-    } else if self.removed_content_length {
+    } else if (self.removed_mask & (HeaderStripKind::ContentLength as u8)) != 0 {
       h.remove_discard("content-length");
     }
     h

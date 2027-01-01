@@ -1,4 +1,4 @@
-//! Server middlewares: built-in `tracing` and feature-gated `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
+//! Server middlewares: built-in `etag`, `tracing` and feature-gated `acl`, `cors`, `forwarded`, `rate_limit`, `static_files`.
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "acl", feature = "cors", feature = "rate-limit")))]
 macro_rules! on_request {
@@ -10,6 +10,7 @@ macro_rules! on_request {
 pub mod acl;
 #[cfg(feature = "cors")]
 pub mod cors;
+pub mod etag;
 #[cfg(feature = "forwarded")]
 pub mod forwarded;
 #[cfg(feature = "rate-limit")]
@@ -32,6 +33,7 @@ pub(crate) fn add_config_schema_fields(mut b: cordis_spec::ObjectBuilder) -> cor
   {
     b = b.field("cors", cors::config_schema().optional(), false).with_description("Cross-Origin Resource Sharing middleware configuration");
   }
+  b = b.field("etag", etag::config_schema().optional(), false).with_description("Automatic ETag generation and conditional request middleware configuration");
   #[cfg(feature = "rate-limit")]
   {
     b = b.field("rate_limit", rate_limit::config_schema().optional(), false).with_description("In-memory sliding-window rate limiter middleware configuration");

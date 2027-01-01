@@ -368,7 +368,7 @@ impl Response {
     Ok(self)
   }
 
-  fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self {
+  pub(crate) fn with_data(&self, f: impl FnOnce(&mut HttpResponseData, &mut bool)) -> &Self {
     let mut g = lock(&self.slot.inner);
     let mut finalized = self.slot.finalized.load(Ordering::Acquire);
     f(&mut g.data, &mut finalized);

@@ -166,6 +166,7 @@ pub use http::{accept, sse};
 pub use middleware::acl;
 #[cfg(feature = "cors")]
 pub use middleware::cors;
+pub use middleware::etag;
 #[cfg(feature = "forwarded")]
 pub use middleware::forwarded;
 #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]

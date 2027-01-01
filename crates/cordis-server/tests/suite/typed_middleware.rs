@@ -272,3 +272,58 @@ async fn typed_handler_and_middleware_async_extractor_fallback_and_sync_short_ci
   assert_eq!(unauth.status, 401);
   assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn sync_extractors_run_at_most_once_before_async_extractor_in_handler_and_middleware() {
+  use cordis_core::Context;
+  use cordis_server::{FromRequestParts, Server};
+  struct SyncCounter(Arc<AtomicUsize>);
+  struct CountingSyncPart(String);
+  impl FromRequestParts for CountingSyncPart {
+    fn try_from_request_parts_sync(req: &Request) -> Option<Result<Self, ServerError>> {
+      if let Some(c) = req.state::<SyncCounter>() {
+        c.0.fetch_add(1, Ordering::SeqCst);
+      }
+      Some(Ok(Self(req.headers().get("x-sync").unwrap_or("none").to_owned())))
+    }
+    async fn from_request_parts(req: &Request) -> Result<Self, ServerError> {
+      Self::try_from_request_parts_sync(req).unwrap()
+    }
+  }
+  struct AsyncOnlyPart(String);
+  impl FromRequestParts for AsyncOnlyPart {
+    async fn from_request_parts(req: &Request) -> Result<Self, ServerError> {
+      tokio::task::yield_now().await;
+      Ok(Self(req.headers().get("x-async").unwrap_or("none").to_owned()))
+    }
+  }
+
+  let mw_count = Arc::new(AtomicUsize::new(0));
+  let handler_count = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+
+  // 1. Typed middleware with leading sync extractor followed by async extractor.
+  srv.with_state(SyncCounter(Arc::clone(&mw_count)));
+  let mw_grp = srv.group(&ctx, "/mw-once").wrap_typed(|sync_p: CountingSyncPart, async_p: AsyncOnlyPart, next: RouteNext| async move {
+    let val = format!("{}:{}", sync_p.0, async_p.0);
+    Ok::<_, ServerError>(([("x-mw-seen", val)], next.run().await?))
+  });
+  mw_grp.handle("GET", "/check", || async { "ok" }).unwrap();
+
+  let r1 = srv.inject(Request::get("/mw-once/check").with_header("x-sync", "s1").with_header("x-async", "a1")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers.get("x-mw-seen"), Some("s1:a1"));
+  assert_eq!(mw_count.load(Ordering::SeqCst), 1, "leading sync extractor in typed middleware must run exactly once");
+
+  // 2. Typed handler with leading sync extractor followed by async body extractor (String).
+  let ctx2 = Context::new();
+  let srv2 = Server::new_in_memory(&ctx2, ServerConfig::default()).unwrap();
+  srv2.with_state(SyncCounter(Arc::clone(&handler_count)));
+  srv2.handle(&ctx2, "POST", "/h-once", |sync_p: CountingSyncPart, body: String| async move { format!("{}:{}", sync_p.0, body) }).unwrap();
+
+  let r2 = srv2.inject(Request::post("/h-once").with_header("x-sync", "s2").with_body(b"payload".to_vec())).await;
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.into_text().await.unwrap(), "s2:payload");
+  assert_eq!(handler_count.load(Ordering::SeqCst), 1, "leading sync extractor in typed handler must run exactly once");
+}

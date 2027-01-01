@@ -1,10 +1,10 @@
-use super::policy::vary_matches;
+use super::policy::{CacheControl, parse_cache_control, vary_matches};
 use super::{CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS};
 use crate::headers::HttpHeaders;
 use bytes::Bytes;
 use cordis_core::FastMap;
 use serde::{Deserialize, Serialize};
-use std::{fmt, future::Future, ops::Deref, pin::Pin, sync::Arc, sync::Mutex};
+use std::{borrow::Cow, fmt, future::Future, ops::Deref, pin::Pin, sync::Arc, sync::Mutex};
 
 pub type CacheFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -82,39 +82,79 @@ pub trait HttpCacheStore: Send + Sync + 'static {
   fn put(&self, method: &str, url: &str, entry: CachedResponse) -> CacheFuture<()>;
   fn delete_url(&self, url: &str) -> CacheFuture<()>;
   fn clear(&self) -> CacheFuture<()>;
+
+  #[doc(hidden)]
+  fn as_memory_store(&self) -> Option<&MemoryCacheStore> {
+    None
+  }
+}
+
+pub(crate) struct CacheLookupHit {
+  pub(crate) entry: Arc<CachedResponse>,
+  pub(crate) resp_cc: CacheControl,
 }
 
 #[derive(Clone)]
-pub struct SharedCacheStore(Arc<dyn HttpCacheStore>);
+pub struct SharedCacheStore {
+  store: Arc<dyn HttpCacheStore>,
+  memory: Option<MemoryCacheStore>,
+}
 
 impl SharedCacheStore {
   pub fn new(store: Arc<dyn HttpCacheStore>) -> Self {
-    Self(store)
+    let memory = store.as_memory_store().cloned();
+    Self { store, memory }
+  }
+  pub(crate) fn from_memory(store: MemoryCacheStore) -> Self {
+    let arc: Arc<dyn HttpCacheStore> = Arc::new(store.clone());
+    Self { store: arc, memory: Some(store) }
   }
   pub fn as_arc(&self) -> &Arc<dyn HttpCacheStore> {
-    &self.0
+    &self.store
   }
   pub fn into_arc(self) -> Arc<dyn HttpCacheStore> {
-    self.0
+    self.store
+  }
+  pub(crate) async fn get_entry(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+    if let Some(mem) = &self.memory {
+      return mem.get_sync(method, url, req_headers);
+    }
+    let entry = self.store.get(method, url, req_headers).await?;
+    let resp_cc = parse_cache_control(&entry.headers);
+    Some(CacheLookupHit { entry: Arc::new(entry), resp_cc })
+  }
+  pub(crate) async fn put_entry(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
+    if let Some(mem) = &self.memory {
+      mem.put_sync(method, url, entry, resp_cc);
+      return;
+    }
+    self.store.put(method, url, entry).await;
+  }
+  pub(crate) async fn delete_url_fast(&self, url: &str) {
+    if let Some(mem) = &self.memory {
+      mem.delete_url_sync(url);
+      return;
+    }
+    self.store.delete_url(url).await;
   }
 }
 
 impl Deref for SharedCacheStore {
   type Target = dyn HttpCacheStore;
   fn deref(&self) -> &Self::Target {
-    &*self.0
+    &*self.store
   }
 }
 
 impl From<Arc<dyn HttpCacheStore>> for SharedCacheStore {
   fn from(store: Arc<dyn HttpCacheStore>) -> Self {
-    Self(store)
+    Self::new(store)
   }
 }
 
 impl PartialEq for SharedCacheStore {
   fn eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.0, &other.0)
+    Arc::ptr_eq(&self.store, &other.store)
   }
 }
 
@@ -127,10 +167,24 @@ impl fmt::Debug for SharedCacheStore {
 }
 
 const NIL: u32 = u32::MAX;
+const DEFAULT_SHARDS: usize = 16;
+
+#[inline]
+fn method_cow(method: &str) -> Cow<'static, str> {
+  if method == "GET" {
+    Cow::Borrowed("GET")
+  } else if method == "HEAD" {
+    Cow::Borrowed("HEAD")
+  } else {
+    Cow::Owned(method.to_owned())
+  }
+}
 
 struct SlabEntry {
-  key: CacheKey,
-  entry: CachedResponse,
+  url: Arc<str>,
+  method: Cow<'static, str>,
+  entry: Arc<CachedResponse>,
+  resp_cc: CacheControl,
   size_bytes: usize,
 }
 
@@ -140,7 +194,7 @@ struct SlabNode {
   slot: Option<SlabEntry>,
 }
 
-struct MemoryCacheInner {
+struct MemoryCacheShard {
   max_entries: usize,
   max_bytes: usize,
   max_entry_bytes: usize,
@@ -151,11 +205,10 @@ struct MemoryCacheInner {
   free_head: u32,
   lru_head: u32,
   lru_tail: u32,
-  key_index: FastMap<CacheKey, Vec<u32>>,
-  url_index: FastMap<String, Vec<String>>,
+  url_index: FastMap<Arc<str>, Vec<u32>>,
 }
 
-impl MemoryCacheInner {
+impl MemoryCacheShard {
   fn new(max_entries: usize, max_bytes: usize, max_entry_bytes: usize, max_variants_per_key: usize) -> Self {
     Self {
       max_entries: max_entries.min(NIL as usize),
@@ -168,7 +221,6 @@ impl MemoryCacheInner {
       free_head: NIL,
       lru_head: NIL,
       lru_tail: NIL,
-      key_index: FastMap::default(),
       url_index: FastMap::default(),
     }
   }
@@ -207,8 +259,8 @@ impl MemoryCacheInner {
     Some(removed)
   }
 
-  fn detach_from_indices(&mut self, key: &CacheKey, idx: u32) {
-    let remove_key = if let Some(slots) = self.key_index.get_mut(key) {
+  fn detach_from_index(&mut self, url: &str, idx: u32) {
+    let remove_url = if let Some(slots) = self.url_index.get_mut(url) {
       if let Some(pos) = slots.iter().position(|&s| s == idx) {
         slots.swap_remove(pos);
       }
@@ -216,16 +268,8 @@ impl MemoryCacheInner {
     } else {
       false
     };
-    if remove_key {
-      self.key_index.remove(key);
-      if let Some(methods) = self.url_index.get_mut(&key.url) {
-        if let Some(pos) = methods.iter().position(|m| m == &key.method) {
-          methods.swap_remove(pos);
-        }
-        if methods.is_empty() {
-          self.url_index.remove(&key.url);
-        }
-      }
+    if remove_url {
+      self.url_index.remove(url);
     }
   }
 
@@ -233,19 +277,19 @@ impl MemoryCacheInner {
     let idx = self.lru_head;
     bail_if!(idx == NIL, false);
     if let Some(removed) = self.remove_node(idx) {
-      self.detach_from_indices(&removed.key, idx);
+      self.detach_from_index(&removed.url, idx);
       true
     } else {
       false
     }
   }
 
-  fn get(&mut self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CachedResponse> {
-    let key = CacheKey::new(method, url);
-    let slots = self.key_index.get(&key)?;
+  fn get(&mut self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+    let slots = self.url_index.get(url)?;
     let mut matched = None;
     for &idx in slots {
       if let Some(se) = &self.nodes[idx as usize].slot
+        && se.method.as_ref() == method
         && vary_matches(req_headers, &se.entry.vary)
       {
         matched = Some(idx);
@@ -254,20 +298,21 @@ impl MemoryCacheInner {
     }
     let idx = matched?;
     self.move_to_back(idx);
-    self.nodes[idx as usize].slot.as_ref().map(|se| se.entry.clone())
+    self.nodes[idx as usize].slot.as_ref().map(|se| CacheLookupHit { entry: Arc::clone(&se.entry), resp_cc: se.resp_cc.clone() })
   }
 
-  fn put(&mut self, method: &str, url: &str, entry: CachedResponse) {
+  fn put(&mut self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     let size_bytes = entry.estimated_bytes();
     bail_if!(self.max_entries == 0 || self.max_bytes == 0 || size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes);
-    let key = CacheKey::new(method, url);
     // Replace existing matching variant in-place if present
-    let existing_idx = self.key_index.get(&key).and_then(|slots| slots.iter().copied().find(|&idx| self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.entry.vary == entry.vary)));
+    let existing_idx =
+      self.url_index.get(url).and_then(|slots| slots.iter().copied().find(|&idx| self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary)));
     if let Some(idx) = existing_idx {
       let old_bytes = self.nodes[idx as usize].slot.as_ref().map_or(0, |se| se.size_bytes);
       self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
       if let Some(se) = &mut self.nodes[idx as usize].slot {
-        se.entry = entry;
+        se.entry = Arc::new(entry);
+        se.resp_cc = resp_cc;
         se.size_bytes = size_bytes;
       }
       self.total_bytes = self.total_bytes.saturating_add(size_bytes);
@@ -279,20 +324,33 @@ impl MemoryCacheInner {
       }
       return;
     }
-    // Enforce per-key variant cap by evicting the oldest variant slot for this key
-    let evict_idx = self.key_index.get(&key).filter(|slots| slots.len() >= self.max_variants_per_key).and_then(|slots| slots.first().copied());
+    // Enforce per-key variant cap by evicting the oldest variant slot for this (url, method)
+    let evict_idx = self.url_index.get(url).and_then(|slots| {
+      let mut first = None;
+      let mut count = 0usize;
+      for &idx in slots {
+        if self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method) {
+          if first.is_none() {
+            first = Some(idx);
+          }
+          count += 1;
+        }
+      }
+      (count >= self.max_variants_per_key).then_some(first).flatten()
+    });
     if let Some(evict_idx) = evict_idx
       && let Some(removed) = self.remove_node(evict_idx)
     {
-      self.detach_from_indices(&removed.key, evict_idx);
+      self.detach_from_index(&removed.url, evict_idx);
     }
-    // Evict global LRU entries until both entry count and byte limits have room
+    // Evict shard LRU entries until both entry count and byte limits have room
     while (self.len >= self.max_entries || self.total_bytes.saturating_add(size_bytes) > self.max_bytes) && self.lru_head != NIL {
       if !self.evict_lru_one() {
         break;
       }
     }
-    let slab_entry = SlabEntry { key: key.clone(), entry, size_bytes };
+    let url_arc = self.url_index.get_key_value(url).map(|(k, _)| Arc::clone(k)).unwrap_or_else(|| Arc::<str>::from(url));
+    let slab_entry = SlabEntry { url: Arc::clone(&url_arc), method: method_cow(method), entry: Arc::new(entry), resp_cc, size_bytes };
     let idx = if self.free_head != NIL {
       let i = self.free_head;
       self.free_head = self.nodes[i as usize].next;
@@ -306,37 +364,35 @@ impl MemoryCacheInner {
     self.len += 1;
     self.total_bytes = self.total_bytes.saturating_add(size_bytes);
     self.link_back(idx);
-    self.key_index.entry(key.clone()).or_default().push(idx);
-    let methods = self.url_index.entry(key.url).or_default();
-    if !methods.iter().any(|m| m == &key.method) {
-      methods.push(key.method);
-    }
+    self.url_index.entry(url_arc).or_default().push(idx);
   }
 
   fn delete_url(&mut self, url: &str) {
-    let Some(methods) = self.url_index.remove(url) else { return };
-    for method in methods {
-      let key = CacheKey::new(method, url);
-      if let Some(slots) = self.key_index.remove(&key) {
-        for idx in slots {
-          let _ = self.remove_node(idx);
-        }
-      }
+    let Some(slots) = self.url_index.remove(url) else { return };
+    for idx in slots {
+      let _ = self.remove_node(idx);
     }
   }
 
   fn clear(&mut self) {
-    self.key_index.clear();
     self.url_index.clear();
     self.nodes.clear();
     (self.free_head, self.lru_head, self.lru_tail, self.len, self.total_bytes) = (NIL, NIL, NIL, 0, 0);
   }
 }
 
-/// O(1) bounded slab-indexed LRU in-memory HTTP cache store.
+struct MemoryCacheStoreInner {
+  shards: Box<[Mutex<MemoryCacheShard>]>,
+  shard_mask: usize,
+  max_entries: usize,
+  max_bytes: usize,
+  max_entry_bytes: usize,
+}
+
+/// O(1) bounded, URL-sharded slab-indexed LRU in-memory HTTP cache store.
 #[derive(Clone)]
 pub struct MemoryCacheStore {
-  inner: Arc<Mutex<MemoryCacheInner>>,
+  inner: Arc<MemoryCacheStoreInner>,
 }
 
 impl Default for MemoryCacheStore {
@@ -347,10 +403,24 @@ impl Default for MemoryCacheStore {
 
 impl fmt::Debug for MemoryCacheStore {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (len, total_bytes, max_entries, max_bytes) = self.inner.lock().map_or((0, 0, 0, 0), |g| (g.len, g.total_bytes, g.max_entries, g.max_bytes));
-    f.debug_struct("MemoryCacheStore").field("len", &len).field("total_bytes", &total_bytes).field("max_entries", &max_entries).field("max_bytes", &max_bytes).finish()
+    f.debug_struct("MemoryCacheStore")
+      .field("shards", &self.inner.shards.len())
+      .field("len", &self.len())
+      .field("total_bytes", &self.total_bytes())
+      .field("max_entries", &self.inner.max_entries)
+      .field("max_bytes", &self.inner.max_bytes)
+      .finish()
   }
 }
+
+macro_rules! sum_shard_metric {
+  ($($fn:ident => $field:ident),* $(,)?) => {
+    impl MemoryCacheStore {
+      $(pub fn $fn(&self) -> usize { self.inner.shards.iter().map(|s| s.lock().map_or(0, |g| g.$field)).sum() })*
+    }
+  };
+}
+sum_shard_metric!(len => len, total_bytes => total_bytes);
 
 impl MemoryCacheStore {
   pub fn new() -> Self {
@@ -358,69 +428,116 @@ impl MemoryCacheStore {
   }
 
   pub fn with_limits(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
-    Self { inner: Arc::new(Mutex::new(MemoryCacheInner::new(max_entries, max_bytes, max_entry_bytes, DEFAULT_CACHE_MAX_VARIANTS))) }
+    Self::build(max_entries, max_bytes, max_entry_bytes, DEFAULT_CACHE_MAX_VARIANTS)
   }
 
   pub fn from_config(cfg: &CacheConfig) -> Self {
-    Self { inner: Arc::new(Mutex::new(MemoryCacheInner::new(cfg.effective_max_entries(), cfg.effective_max_bytes(), cfg.effective_max_entry_bytes(), cfg.effective_max_variants_per_key()))) }
+    Self::build(cfg.effective_max_entries(), cfg.effective_max_bytes(), cfg.effective_max_entry_bytes(), cfg.effective_max_variants_per_key())
+  }
+
+  fn build(max_entries: usize, max_bytes: usize, max_entry_bytes: usize, max_variants_per_key: usize) -> Self {
+    let mut num_shards = DEFAULT_SHARDS;
+    let min_entry = max_entry_bytes.min(max_bytes);
+    while num_shards > 1 && (max_entries < num_shards || max_bytes / num_shards < min_entry) {
+      num_shards /= 2;
+    }
+    let base_entries = max_entries / num_shards;
+    let rem_entries = max_entries % num_shards;
+    let base_bytes = max_bytes / num_shards;
+    let rem_bytes = max_bytes % num_shards;
+    let shards: Vec<Mutex<MemoryCacheShard>> = (0..num_shards)
+      .map(|i| {
+        let se = base_entries + usize::from(i < rem_entries);
+        let sb = base_bytes + usize::from(i < rem_bytes);
+        Mutex::new(MemoryCacheShard::new(se, sb, max_entry_bytes, max_variants_per_key))
+      })
+      .collect();
+    Self { inner: Arc::new(MemoryCacheStoreInner { shards: shards.into_boxed_slice(), shard_mask: num_shards - 1, max_entries, max_bytes, max_entry_bytes }) }
+  }
+
+  #[inline]
+  fn shard_for(&self, url: &str) -> &Mutex<MemoryCacheShard> {
+    if self.inner.shard_mask == 0 {
+      return &self.inner.shards[0];
+    }
+    let idx = (cordis_integrity::fx_hash_str(url) as usize) & self.inner.shard_mask;
+    &self.inner.shards[idx]
   }
 
   pub fn with_max_variants_per_key(self, max_variants: usize) -> Self {
-    if let Ok(mut g) = self.inner.lock() {
-      g.max_variants_per_key = max_variants.max(1);
+    let mv = max_variants.max(1);
+    for shard in &self.inner.shards {
+      if let Ok(mut g) = shard.lock() {
+        g.max_variants_per_key = mv;
+      }
     }
     self
-  }
-
-  pub fn len(&self) -> usize {
-    self.inner.lock().map_or(0, |g| g.len)
   }
 
   pub fn is_empty(&self) -> bool {
     self.len() == 0
   }
 
-  pub fn total_bytes(&self) -> usize {
-    self.inner.lock().map_or(0, |g| g.total_bytes)
-  }
-
   pub fn max_entries(&self) -> usize {
-    self.inner.lock().map_or(0, |g| g.max_entries)
+    self.inner.max_entries
   }
 
   pub fn max_bytes(&self) -> usize {
-    self.inner.lock().map_or(0, |g| g.max_bytes)
+    self.inner.max_bytes
   }
 
   pub fn max_entry_bytes(&self) -> usize {
-    self.inner.lock().map_or(0, |g| g.max_entry_bytes)
+    self.inner.max_entry_bytes
+  }
+
+  pub(crate) fn get_sync(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+    self.shard_for(url).lock().ok().and_then(|mut g| g.get(method, url, req_headers))
+  }
+
+  pub(crate) fn put_sync(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
+    if let Ok(mut g) = self.shard_for(url).lock() {
+      g.put(method, url, entry, resp_cc);
+    }
+  }
+
+  pub(crate) fn delete_url_sync(&self, url: &str) {
+    if let Ok(mut g) = self.shard_for(url).lock() {
+      g.delete_url(url);
+    }
+  }
+
+  pub(crate) fn clear_sync(&self) {
+    for shard in &self.inner.shards {
+      if let Ok(mut g) = shard.lock() {
+        g.clear();
+      }
+    }
   }
 }
 
 impl HttpCacheStore for MemoryCacheStore {
   fn get(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> CacheFuture<Option<CachedResponse>> {
-    let res = self.inner.lock().ok().and_then(|mut g| g.get(method, url, req_headers));
+    let res = self.get_sync(method, url, req_headers).map(|h| (*h.entry).clone());
     Box::pin(std::future::ready(res))
   }
 
   fn put(&self, method: &str, url: &str, entry: CachedResponse) -> CacheFuture<()> {
-    if let Ok(mut g) = self.inner.lock() {
-      g.put(method, url, entry);
-    }
+    let resp_cc = parse_cache_control(&entry.headers);
+    self.put_sync(method, url, entry, resp_cc);
     Box::pin(std::future::ready(()))
   }
 
   fn delete_url(&self, url: &str) -> CacheFuture<()> {
-    if let Ok(mut g) = self.inner.lock() {
-      g.delete_url(url);
-    }
+    self.delete_url_sync(url);
     Box::pin(std::future::ready(()))
   }
 
   fn clear(&self) -> CacheFuture<()> {
-    if let Ok(mut g) = self.inner.lock() {
-      g.clear();
-    }
+    self.clear_sync();
     Box::pin(std::future::ready(()))
+  }
+
+  fn as_memory_store(&self) -> Option<&MemoryCacheStore> {
+    Some(self)
   }
 }

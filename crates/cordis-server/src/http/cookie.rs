@@ -223,18 +223,35 @@ impl CookieJar {
   }
 }
 
+macro_rules! impl_keyed_jar_common {
+  ($ty:ident) => {
+    impl $ty {
+      #[inline]
+      pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
+        Self { jar, ring }
+      }
+
+      pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
+        self.jar = self.jar.remove(name, options);
+        self
+      }
+
+      #[inline]
+      pub(crate) fn into_jar(self) -> CookieJar {
+        self.jar
+      }
+    }
+  };
+}
+
 #[derive(Debug, Clone)]
 pub struct SignedCookieJar {
   jar: CookieJar,
   ring: Arc<CookieKeyRing>,
 }
+impl_keyed_jar_common!(SignedCookieJar);
 
 impl SignedCookieJar {
-  #[inline]
-  pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
-    Self { jar, ring }
-  }
-
   #[inline]
   pub fn get_verified(&self, name: &str) -> Option<VerifiedCookie<'_>> {
     verify_cookie_value(name, self.jar.get(name)?, &self.ring)
@@ -250,16 +267,6 @@ impl SignedCookieJar {
     let signed = sign_cookie_value(&name, &value, &self.ring);
     self.jar = self.jar.add(name, signed, options);
     self
-  }
-
-  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
-    self.jar = self.jar.remove(name, options);
-    self
-  }
-
-  #[inline]
-  pub(crate) fn into_jar(self) -> CookieJar {
-    self.jar
   }
 }
 
@@ -338,13 +345,9 @@ pub struct PrivateCookieJar {
   jar: CookieJar,
   ring: Arc<CookieKeyRing>,
 }
+impl_keyed_jar_common!(PrivateCookieJar);
 
 impl PrivateCookieJar {
-  #[inline]
-  pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
-    Self { jar, ring }
-  }
-
   #[inline]
   pub fn get_decrypted(&self, name: &str) -> Option<DecryptedCookie> {
     decrypt_cookie_value(name, self.jar.get(name)?, &self.ring)
@@ -360,15 +363,5 @@ impl PrivateCookieJar {
     let encrypted = encrypt_cookie_value(&name, &value, &self.ring)?;
     self.jar = self.jar.add(name, encrypted, options);
     Ok(self)
-  }
-
-  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
-    self.jar = self.jar.remove(name, options);
-    self
-  }
-
-  #[inline]
-  pub(crate) fn into_jar(self) -> CookieJar {
-    self.jar
   }
 }

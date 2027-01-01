@@ -2050,3 +2050,112 @@ async fn http_json_facade_roundtrips_and_edge_cases() {
   assert!(HttpResponseData::json(200, &bad_map).is_err());
   assert!(cordis_server::sse::SseEvent::new().json_data(&bad_map).is_err());
 }
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn cors_rejects_malformed_ports_including_ipv6() {
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let _cors = cors::register(&ctx, CorsConfig { origin: OriginPolicy::Reflect, ..CorsConfig::default() }).unwrap();
+  srv.handle(&ctx, "GET", "/ping", || async { "pong" }).unwrap();
+
+  for valid in ["https://example.com", "https://example.com:8443", "http://127.0.0.1:3000", "http://[::1]", "http://[::1]:8080"] {
+    let resp = srv.inject(Request::get("/ping").with_header("origin", valid)).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.headers.get("access-control-allow-origin"), Some(valid), "expected valid origin {valid:?} to be reflected");
+  }
+
+  for invalid in [
+    "https://example.com:", "https://example.com:abc", "https://example.com:99999", "https://example.com:000080", "http://127.0.0.1:", "http://[::1]:", "http://[::1]:abc", "http://[::1]:99999",
+    "http://[::1]:000080", "http://[::1]extra", "http://[]",
+  ] {
+    let resp = srv.inject(Request::get("/ping").with_header("origin", invalid)).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.headers.get("access-control-allow-origin"), None, "malformed origin {invalid:?} must be rejected");
+  }
+}
+
+#[tokio::test]
+async fn etag_middleware_weak_strong_304_412_no_store_streaming_and_schema() {
+  use cordis_server::etag::{self, EtagConfig};
+
+  // Schema validation for etag config.
+  let schema = config_schema();
+  let valid_etag =
+    cfg_obj(vec![("etag", cfg_obj(vec![("enabled", ConfigValue::Bool(true)), ("weak", ConfigValue::Bool(false)), ("min_size", ConfigValue::Int(16)), ("max_size", ConfigValue::Int(1024))]))]);
+  assert!(schema.validate(&valid_etag).is_ok());
+  assert!(schema.validate(&cfg_obj(vec![("etag", ConfigValue::Null)])).is_ok());
+  assert!(schema.validate(&cfg_obj(vec![("etag", cfg_obj(vec![("unknown_field", ConfigValue::Bool(true))]))])).is_err());
+
+  // 1. Default (weak) ETag middleware.
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  let _etag = etag::register(&ctx, EtagConfig::default()).unwrap();
+  srv.handle(&ctx, "GET", "/hello", || async { "hello-etag" }).unwrap();
+  srv.handle(&ctx, "GET", "/preset", || async { ([("etag", "\"manual-etag\"")], "manual-body") }).unwrap();
+  srv.handle(&ctx, "GET", "/nostore", || async { ([("cache-control", "private, no-store")], "secret-body") }).unwrap();
+  srv.handle(&ctx, "GET", "/nocontent", || async { cordis_server::StatusCode::NO_CONTENT }).unwrap();
+  srv.handle(&ctx, "POST", "/submit", || async { "posted" }).unwrap();
+  srv
+    .get(
+      &ctx,
+      "/stream",
+      cordis_server::async_handler(|_, res| async move {
+        let s = futures_util::stream::iter(vec![Ok(bytes::Bytes::from_static(b"chunked"))]);
+        res.stream(Box::pin(s));
+        Ok(())
+      }),
+      RouteOptions::default(),
+    )
+    .unwrap();
+
+  let r = srv.inject(Request::get("/hello")).await;
+  assert_eq!(r.status, 200);
+  let weak_tag = r.headers.get("etag").expect("expected generated weak ETag").to_owned();
+  assert!(weak_tag.starts_with("W/\"") && weak_tag.ends_with('"'), "unexpected weak ETag format: {weak_tag}");
+  assert_eq!(weak_tag, etag::compute_etag(b"hello-etag", true));
+  assert_eq!(r.into_text().await.unwrap(), "hello-etag");
+
+  // If-None-Match matching returns 304 Not Modified with empty body and ETag preserved.
+  let r304 = srv.inject(Request::get("/hello").with_header("if-none-match", &weak_tag)).await;
+  assert_eq!(r304.status, 304);
+  assert_eq!(r304.headers.get("etag"), Some(weak_tag.as_str()));
+  assert!(r304.bytes().await.unwrap().is_empty());
+
+  // Existing ETag is preserved.
+  let r_preset = srv.inject(Request::get("/preset")).await;
+  assert_eq!(r_preset.headers.get("etag"), Some("\"manual-etag\""));
+
+  // Cache-Control: no-store skips ETag.
+  let r_ns = srv.inject(Request::get("/nostore")).await;
+  assert_eq!(r_ns.headers.get("etag"), None);
+
+  // 204, POST, 404, and streaming responses skip ETag.
+  assert_eq!(srv.inject(Request::get("/nocontent")).await.headers.get("etag"), None);
+  assert_eq!(srv.inject(Request::post("/submit")).await.headers.get("etag"), None);
+  assert_eq!(srv.inject(Request::get("/missing")).await.headers.get("etag"), None);
+  assert_eq!(srv.inject(Request::get("/stream")).await.headers.get("etag"), None);
+
+  // 2. Strong ETag with min_size / max_size bounds and If-Match 412.
+  let (ctx2, srv2) = in_mem(no_comp_cfg());
+  let _etag2 = etag::register(&ctx2, EtagConfig::new().with_weak(false).with_min_size(5).with_max_size(Some(20))).unwrap();
+  srv2.handle(&ctx2, "GET", "/small", || async { "tiny" }).unwrap();
+  srv2.handle(&ctx2, "GET", "/mid", || async { "medium-body" }).unwrap();
+  srv2.handle(&ctx2, "GET", "/big", || async { "this body is definitely over twenty bytes" }).unwrap();
+
+  assert_eq!(srv2.inject(Request::get("/small")).await.headers.get("etag"), None);
+  assert_eq!(srv2.inject(Request::get("/big")).await.headers.get("etag"), None);
+
+  let r_mid = srv2.inject(Request::get("/mid")).await;
+  let strong_tag = r_mid.headers.get("etag").expect("expected strong ETag").to_owned();
+  assert!(strong_tag.starts_with('"') && !strong_tag.starts_with("W/"));
+  assert_eq!(strong_tag, etag::compute_etag(b"medium-body", false));
+
+  let r412 = srv2.inject(Request::get("/mid").with_header("if-match", "\"wrong\"")).await;
+  assert_eq!(r412.status, 412);
+  assert!(r412.bytes().await.unwrap().is_empty());
+
+  // 3. Disabled ETag middleware is a no-op.
+  let (ctx3, srv3) = in_mem(no_comp_cfg());
+  let _etag3 = etag::register(&ctx3, EtagConfig::new().with_enabled(false)).unwrap();
+  srv3.handle(&ctx3, "GET", "/off", || async { "no-etag" }).unwrap();
+  assert_eq!(srv3.inject(Request::get("/off")).await.headers.get("etag"), None);
+}

@@ -219,42 +219,22 @@ impl Drop for ResolvedProxy {
     self.zeroize();
   }
 }
+macro_rules! proxy_getters {
+  ($($name:ident -> $ret:ty: |$s:ident| $body:expr);* $(;)?) => {
+    $(#[inline] pub fn $name(&self) -> $ret { let $s = self; $body })*
+  };
+}
 impl ResolvedProxy {
-  #[inline]
-  pub fn scheme(&self) -> ProxyScheme {
-    self.inner.as_deref().map_or(ProxyScheme::Http, |i| i.scheme)
-  }
-  #[inline]
-  pub fn host(&self) -> &str {
-    self.inner.as_deref().map_or("", |i| i.host.as_str())
-  }
-  #[inline]
-  pub fn port(&self) -> u16 {
-    self.inner.as_deref().map_or(0, |i| i.port)
-  }
-  #[inline]
-  pub fn authorization(&self) -> Option<&str> {
-    self.inner.as_deref().and_then(|i| i.authorization.as_deref().map(String::as_str))
-  }
-  #[inline]
-  pub fn headers(&self) -> &[(String, Zeroizing<String>)] {
-    self.inner.as_deref().map_or(&[], |i| i.headers.as_slice())
-  }
-  #[inline]
-  pub fn sanitized_url(&self) -> &str {
-    self.inner.as_deref().map_or("", |i| i.sanitized_url.as_str())
-  }
-  #[inline]
-  pub fn has_custom_proxy_auth(&self) -> bool {
-    self.inner.as_deref().is_some_and(|i| i.has_custom_proxy_auth)
-  }
-  #[inline]
-  pub fn is_https(&self) -> bool {
-    self.scheme().is_https()
-  }
-  #[inline]
-  pub fn is_socks(&self) -> bool {
-    self.scheme().is_socks()
+  proxy_getters! {
+    scheme -> ProxyScheme: |s| s.inner.as_deref().map_or(ProxyScheme::Http, |i| i.scheme);
+    host -> &str: |s| s.inner.as_deref().map_or("", |i| i.host.as_str());
+    port -> u16: |s| s.inner.as_deref().map_or(0, |i| i.port);
+    authorization -> Option<&str>: |s| s.inner.as_deref().and_then(|i| i.authorization.as_deref().map(String::as_str));
+    headers -> &[(String, Zeroizing<String>)]: |s| s.inner.as_deref().map_or(&[], |i| i.headers.as_slice());
+    sanitized_url -> &str: |s| s.inner.as_deref().map_or("", |i| i.sanitized_url.as_str());
+    has_custom_proxy_auth -> bool: |s| s.inner.as_deref().is_some_and(|i| i.has_custom_proxy_auth);
+    is_https -> bool: |s| s.scheme().is_https();
+    is_socks -> bool: |s| s.scheme().is_socks();
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]

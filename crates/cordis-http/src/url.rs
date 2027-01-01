@@ -104,12 +104,10 @@ pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)
   }
 }
 fn is_sensitive_query_key(key: &str) -> bool {
-  let b = key.as_bytes();
-  bail_if!(b.is_empty() || b.len() > 32, false);
   let mut buf = [0u8; 32];
-  buf.iter_mut().zip(b).for_each(|(d, &s)| *d = s.to_ascii_lowercase());
+  let Some(low) = crate::headers::ascii_lower_stack(key, &mut buf) else { return false };
   matches!(
-    &buf[..b.len()],
+    low,
     b"key"
       | b"api_key"
       | b"apikey"

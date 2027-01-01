@@ -1199,3 +1199,96 @@ fn perf_bench_multipart_file() {
   }
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_cache() {
+  use cordis_http::{CacheConfig, CacheMode, MemoryCacheStore};
+  use std::sync::Barrier;
+  use std::thread;
+  use std::time::Instant;
+
+  println!("=== cordis-http Cache Pipeline Benchmarks ===");
+
+  struct CacheableTransport;
+  impl HttpTransport for CacheableTransport {
+    fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
+      Box::pin(async move {
+        Ok(
+          HttpResponse::new(200, "OK", "cached-response-payload-0123456789abcdef")
+            .with_header("cache-control", "public, max-age=3600")
+            .with_header("etag", "\"v1-bench\"")
+            .with_header("vary", "Accept-Encoding")
+            .with_url(url.as_str()),
+        )
+      })
+    }
+  }
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let ctx = Context::new();
+  let store = Arc::new(MemoryCacheStore::new());
+  let cfg = HttpConfig::new().base_url("https://cache.example.com").header("accept-encoding", "gzip").header("x-tenant", "bench").cache(CacheConfig::new().max_entries(4096)).cache_store(store);
+  let http = Http::register_with_transport(&ctx, cfg, Arc::new(CacheableTransport)).unwrap();
+
+  // Warm 64 distinct URLs
+  let urls: Vec<String> = (0..64).map(|i| format!("/v1/items/{i:02}")).collect();
+  rt.block_on(async {
+    for u in &urls {
+      let r = http.get(u).send().await.unwrap();
+      assert_eq!(r.status, 200);
+    }
+  });
+
+  // 1. Single-threaded fresh cache hit
+  let mut idx = 0usize;
+  bench("cache_hit_1t", 50_000, || {
+    let u = &urls[idx & 63];
+    idx = idx.wrapping_add(1);
+    let resp = rt.block_on(http.get(black_box(u)).send()).unwrap();
+    black_box(resp.status);
+  });
+
+  // 2. 8-thread concurrent fresh cache hits across 64 distinct URLs
+  let threads = 8usize;
+  let per_thread = 25_000usize;
+  let barrier = Arc::new(Barrier::new(threads));
+  let t0 = Instant::now();
+  thread::scope(|s| {
+    for tid in 0..threads {
+      let b = Arc::clone(&barrier);
+      let client = http.clone();
+      let urls = urls.clone();
+      s.spawn(move || {
+        let local_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        b.wait();
+        local_rt.block_on(async {
+          for i in 0..per_thread {
+            let u = &urls[(tid * 8 + i) & 63];
+            let resp = client.get(black_box(u)).send().await.unwrap();
+            black_box(resp.status);
+          }
+        });
+      });
+    }
+  });
+  let mt_el = t0.elapsed();
+  let mt_total = (threads * per_thread) as f64;
+  println!("  cache_hit_8t_64_urls                     {:>7.1} ns/op ({:>6.2} Mops/s aggregate)", mt_el.as_nanos() as f64 / mt_total, (mt_total / mt_el.as_secs_f64()) / 1e6);
+
+  // 3. Single-threaded cache miss (OnlyIfCached -> 504)
+  bench("cache_miss_only_if_cached", 50_000, || {
+    let resp = rt.block_on(http.get(black_box("/v1/missing")).cache_mode(CacheMode::OnlyIfCached).send());
+    black_box(resp).ok();
+  });
+
+  // 4. Single-threaded cache insert (Reload -> store.put)
+  let mut ins_idx = 0usize;
+  bench("cache_insert_reload", 20_000, || {
+    let u = &urls[ins_idx & 63];
+    ins_idx = ins_idx.wrapping_add(1);
+    let resp = rt.block_on(http.get(black_box(u)).cache_mode(CacheMode::Reload).send()).unwrap();
+    black_box(resp.status);
+  });
+}
