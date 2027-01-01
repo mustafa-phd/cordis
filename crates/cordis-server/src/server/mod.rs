@@ -224,7 +224,7 @@ impl Service for Server {
 }
 
 impl Server {
-  fn build_state(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] bound_unix_socket_id: Option<(u64, u64)>) -> Self {
+  fn build_state(ctx: &Context, config: ServerConfig, bound_port: u16, bound_unix_socket: Option<String>, #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>) -> Self {
     let request_id_header = config.request_id_header.as_deref().filter(|k| cordis_http::is_valid_http_token(k)).and_then(|k| HeaderName::from_bytes(k.as_bytes()).ok());
     let security_headers = if config.security_headers.enabled {
       let sh = &config.security_headers;
@@ -257,7 +257,7 @@ impl Server {
       bound_port,
       bound_unix_socket,
       #[cfg(unix)]
-      bound_unix_socket_id,
+      unix_socket_cleanup: Mutex::new(unix_socket_cleanup),
       flags: ServerFlags::default(),
       ids: ServerIds::default(),
       drain: Notify::new(),
@@ -289,9 +289,7 @@ impl Server {
 
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     #[cfg(unix)]
-    let mut sock_cleanup = UnixSocketCleanup(None);
-    #[cfg(unix)]
-    let mut bound_unix_socket_id = None;
+    let mut unix_socket_cleanup = None;
     let (port, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
       ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
       ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
@@ -306,15 +304,13 @@ impl Server {
         let (tx, rx) = oneshot::channel();
         drop(tokio::task::spawn_blocking(move || {
           let res = bind_unix_listener(&path, mode);
-          if let Err(Ok((_, cleanup))) = tx.send(res)
-            && let Some(sock) = cleanup.into_bound()
-          {
-            remove_unix_socket_if_owned(&sock);
+          if let Err(Ok((listener, cleanup))) = tx.send(res) {
+            drop(listener);
+            drop(cleanup);
           }
         }));
         let (listener, cleanup) = rx.await.map_err(|_| ServerError::internal("bind unix socket task failed"))??;
-        bound_unix_socket_id = cleanup.id();
-        sock_cleanup = cleanup;
+        unix_socket_cleanup = Some(cleanup);
         (0, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
       }
       #[cfg(not(unix))]
@@ -339,32 +335,52 @@ impl Server {
     let thread_name = if bound_unix_socket.is_some() { "cordis-server-unix".to_owned() } else { format!("cordis-server-{port}") };
     let server = Self::build_state(
       ctx, cfg, port, bound_unix_socket, #[cfg(unix)]
-      bound_unix_socket_id,
+      unix_socket_cleanup,
     );
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
-    let th = std::thread::Builder::new()
-      .name(thread_name)
-      .spawn(move || {
-        ntex::run_ntex(
-          st, listener, #[cfg(feature = "tls")]
-          tls, workers, rtx,
-        )
-      })
-      .map_err(|e| ServerError::internal(format!("spawn server thread: {e}")))?;
+    let th = match std::thread::Builder::new().name(thread_name).spawn(move || {
+      ntex::run_ntex(
+        st, listener, #[cfg(feature = "tls")]
+        tls, workers, rtx,
+      )
+    }) {
+      Ok(th) => th,
+      Err(e) => {
+        #[cfg(unix)]
+        let cleanup = lock(&server.state.unix_socket_cleanup).take();
+        #[cfg(unix)]
+        if let Some(cleanup) = cleanup {
+          let _ = tokio::task::spawn_blocking(move || drop(cleanup)).await;
+        }
+        return Err(ServerError::internal(format!("spawn server thread: {e}")));
+      }
+    };
     let (srv, sys) = match rrx.await {
       Ok(Ok(pair)) => pair,
       Ok(Err(e)) => {
-        let _ = tokio::task::spawn_blocking(move || th.join()).await;
+        #[cfg(unix)]
+        let cleanup = lock(&server.state.unix_socket_cleanup).take();
+        let _ = tokio::task::spawn_blocking(move || {
+          let _ = th.join();
+          #[cfg(unix)]
+          drop(cleanup);
+        })
+        .await;
         return Err(ServerError::internal(e));
       }
       Err(_) => {
-        let _ = tokio::task::spawn_blocking(move || th.join()).await;
+        #[cfg(unix)]
+        let cleanup = lock(&server.state.unix_socket_cleanup).take();
+        let _ = tokio::task::spawn_blocking(move || {
+          let _ = th.join();
+          #[cfg(unix)]
+          drop(cleanup);
+        })
+        .await;
         return Err(ServerError::internal("server thread stopped"));
       }
     };
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
-    #[cfg(unix)]
-    sock_cleanup.disarm();
     if let Err(e) = server.register_in_ctx(ctx) {
       server.close().await;
       return Err(e);
@@ -585,9 +601,10 @@ impl Server {
       }
     }
     #[cfg(unix)]
-    if let (Some(path), Some((dev, ino))) = (self.state.bound_unix_socket.clone(), self.state.bound_unix_socket_id) {
-      let sock = BoundUnixSocket { path, dev, ino };
-      let _ = tokio::task::spawn_blocking(move || remove_unix_socket_if_owned(&sock)).await;
+    let cleanup = lock(&self.state.unix_socket_cleanup).take();
+    #[cfg(unix)]
+    if let Some(cleanup) = cleanup {
+      let _ = tokio::task::spawn_blocking(move || drop(cleanup)).await;
     }
     drop({
       let mut m = lock(&self.state.dispatch_write);

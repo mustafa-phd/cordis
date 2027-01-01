@@ -390,3 +390,72 @@ async fn unix_socket_start_and_close_do_not_stall_async_worker() {
   bg.await.unwrap();
   dispose(&ctx).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_dirfd_cleanup_survives_parent_rename_and_preserves_decoy() {
+  use std::os::unix::fs::MetadataExt;
+  use std::os::unix::net::{UnixListener, UnixStream};
+
+  let root = TempDir::new("uds-dirfd-rename");
+
+  // 1. Server::close unlinks the original socket in the renamed parent directory via the pinned
+  //    dirfd and never touches a decoy socket placed at the original path.
+  let orig_dir = root.join("orig-close");
+  let moved_dir = root.join("moved-close");
+  std::fs::create_dir(&orig_dir).expect("create orig dir");
+  let orig_sock = orig_dir.join("srv.sock");
+  let moved_sock = moved_dir.join("srv.sock");
+  let orig_sock_str = orig_sock.to_str().unwrap().to_owned();
+
+  let ctx = Context::new();
+  let server = Server::start(&ctx, ServerConfig::default().with_unix_socket(&orig_sock_str).with_unix_socket_mode(0o600)).await.expect("start unix server");
+  assert!(orig_sock.exists());
+
+  std::fs::rename(&orig_dir, &moved_dir).expect("rename parent dir before close");
+  assert!(moved_sock.exists(), "original socket must exist at moved path");
+
+  std::fs::create_dir(&orig_dir).expect("recreate original dir for decoy");
+  let decoy_listener = UnixListener::bind(&orig_sock).expect("bind decoy socket at old path");
+  let decoy_meta = std::fs::symlink_metadata(&orig_sock).expect("stat decoy socket");
+  let decoy_id = (decoy_meta.dev(), decoy_meta.ino());
+
+  server.close().await;
+  assert!(!moved_sock.exists(), "Server::close must unlink original socket via pinned dirfd after parent rename");
+  let after_decoy = std::fs::symlink_metadata(&orig_sock).expect("decoy socket at old path must not be unlinked");
+  assert_eq!((after_decoy.dev(), after_decoy.ino()), decoy_id);
+  assert!(UnixStream::connect(&orig_sock).is_ok(), "decoy listener at old path must remain connectable");
+
+  drop(decoy_listener);
+  dispose(&ctx).await;
+
+  // 2. Startup-failure drop of the pinned UnixSocketCleanup guard returned by bind_unix_listener
+  //    also unlinks the original socket in the renamed directory and leaves a decoy untouched.
+  let orig_dir2 = root.join("orig-drop");
+  let moved_dir2 = root.join("moved-drop");
+  std::fs::create_dir(&orig_dir2).expect("create orig2 dir");
+  let orig_sock2 = orig_dir2.join("startup.sock");
+  let moved_sock2 = moved_dir2.join("startup.sock");
+  let orig_sock2_str = orig_sock2.to_str().unwrap().to_owned();
+
+  let (listener, cleanup) = cordis_server::server::unix_socket::bind_unix_listener(&orig_sock2_str, Some(0o600)).expect("bind unix listener");
+  assert!(orig_sock2.exists());
+
+  std::fs::rename(&orig_dir2, &moved_dir2).expect("rename parent dir before startup-failure drop");
+  assert!(moved_sock2.exists());
+
+  std::fs::create_dir(&orig_dir2).expect("recreate orig2 dir for decoy");
+  let decoy_listener2 = UnixListener::bind(&orig_sock2).expect("bind decoy2 socket at old path");
+  let decoy_meta2 = std::fs::symlink_metadata(&orig_sock2).expect("stat decoy2 socket");
+  let decoy_id2 = (decoy_meta2.dev(), decoy_meta2.ino());
+
+  drop(listener);
+  tokio::task::spawn_blocking(move || drop(cleanup)).await.expect("offload startup-failure cleanup drop");
+
+  assert!(!moved_sock2.exists(), "startup-failure cleanup drop must unlink original socket via pinned dirfd after parent rename");
+  let after_decoy2 = std::fs::symlink_metadata(&orig_sock2).expect("decoy2 socket at old path must not be unlinked");
+  assert_eq!((after_decoy2.dev(), after_decoy2.ino()), decoy_id2);
+  assert!(UnixStream::connect(&orig_sock2).is_ok(), "decoy2 listener at old path must remain connectable");
+
+  drop(decoy_listener2);
+}

@@ -132,7 +132,7 @@ pub(super) struct ServerState {
   pub(super) bound_port: u16,
   pub(super) bound_unix_socket: Option<String>,
   #[cfg(unix)]
-  pub(super) bound_unix_socket_id: Option<(u64, u64)>,
+  pub(super) unix_socket_cleanup: Mutex<Option<super::UnixSocketCleanup>>,
   pub(super) flags: ServerFlags,
   pub(super) ids: ServerIds,
   pub(super) drain: Notify,
@@ -257,6 +257,19 @@ impl ServerState {
       Some(ActiveGuard(self))
     } else {
       self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).ok().map(|_| ActiveGuard(self))
+    }
+  }
+}
+
+#[cfg(unix)]
+impl Drop for ServerState {
+  fn drop(&mut self) {
+    if let Some(cleanup) = self.unix_socket_cleanup.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+      if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || drop(cleanup)));
+      } else {
+        drop(cleanup);
+      }
     }
   }
 }
