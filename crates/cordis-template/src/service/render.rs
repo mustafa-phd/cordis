@@ -207,7 +207,7 @@ pub(super) fn eval_entry_to_chunk(
     resolved_plan: entry.exec_hints().0.map(Arc::as_ref),
     components_overridden: false,
     cancel,
-    abort: None,
+    abort: opts.abort_signal.as_ref(),
     nonce,
     require_nonce: false,
   };
@@ -244,7 +244,12 @@ pub(super) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, o
 }
 #[inline(always)]
 pub(super) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
-  !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()
+  opts.nonce_policy == NoncePolicy::Disabled
+    && opts.nonce.is_none()
+    && !(emit_bootstrap && opts.has_bootstrap())
+    && opts.abort_signal.is_none()
+    && opts.on_shell_ready.is_none()
+    && opts.on_all_ready.is_none()
 }
 pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
   let (html, flags) = eval_to_chunk(tpl, props, &ctx.eval_ctx()?, &ctx.options)?;
@@ -341,7 +346,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   }
   let mut pending_indices = Vec::new();
   let mut total_static = seg_buf.buf.len();
-  let mut can_fast = bypass;
+  let mut can_fast = !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none();
   if can_fast {
     for (i, seg) in seg_buf.segs.iter().enumerate() {
       match seg {
@@ -385,7 +390,19 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
         write_flat_pending(&mut seg_buf.segs, pi, html, &mut total, opts)?;
       }
     }
-    return Ok((assemble_flat_segs(seg_buf, total), TemplateChunkFlags::EMPTY));
+    let assembled = assemble_flat_segs(seg_buf, total);
+    if bypass {
+      return Ok((assembled, TemplateChunkFlags::EMPTY));
+    }
+    let html = if assembled.is_empty() { Html::Empty } else { typed_chunk(assembled, TemplateChunkFlags::EMPTY) };
+    let rendered = if emit_bootstrap || !opts.has_bootstrap() {
+      await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), None).await?
+    } else {
+      let mut body_opts = opts.clone();
+      (body_opts.bootstrap_scripts, body_opts.bootstrap_modules, body_opts.bootstrap_script_content, body_opts.import_map) = (Vec::new(), Vec::new(), None, None);
+      await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), None).await?
+    };
+    return Ok((rendered, TemplateChunkFlags::EMPTY));
   }
   let slot_cancelled = Arc::new(AtomicBool::new(false));
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
