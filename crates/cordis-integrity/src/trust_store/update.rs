@@ -116,7 +116,7 @@ impl TrustStore {
     inc.resolve_slot(id, now, Some(KeyRoles::ROOT))
   }
   fn has_effective_root(&self, inc: &TrustStore, now: Option<u64>) -> bool {
-    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now.is_none_or(|ts| ts >= m.not_before && ts <= m.expires_at) && !self.is_revoked(&m.id))
+    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && m.is_valid_at(now) && !self.is_revoked(&m.id))
   }
   fn verify_signed_update_step(&self, update: &SignedTrustStoreUpdate, now: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
@@ -183,7 +183,7 @@ impl TrustStore {
     let mut next_delegations = Vec::with_capacity(inc.delegations.len());
     for d in &inc.delegations {
       let mut cloned = d.clone();
-      cloned.key_ids.retain(|id| next_revoked.binary_search(id).is_err());
+      cloned.prune_revoked_keys(&next_revoked);
       next_delegations.push(cloned);
     }
     self.revoked = next_revoked;
@@ -213,7 +213,7 @@ impl TrustStore {
       staged.apply_verified_update(update)?;
     }
     (now <= final_update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: final_update.body.version, expires_at: final_update.body.expires_at, now })?;
-    if !staged.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && now >= m.not_before && now <= m.expires_at) {
+    if !staged.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && m.is_valid_at(Some(now))) {
       return Err(IntegrityError::TrustStoreRootLockout { version: final_update.body.version });
     }
     Ok((staged, last_signer))

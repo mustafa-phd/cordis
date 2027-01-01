@@ -7,7 +7,7 @@ use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed
 use crate::fxhash::FxHashSet;
 use crate::hash::Blake3Hash;
 use crate::pqc::{C2spKeyType, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
-use delegation::{normalize_hash_prefix, normalize_path_pattern, normalize_target_path, validate_delegation_name};
+use delegation::{normalize_hash_prefix, normalize_path_pattern, normalize_target_path, target_path_hash_hex, validate_delegation_name};
 use serde_wire::{TrustStoreSeed, TrustStoreUpdateSeed};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -91,6 +91,10 @@ impl KeyMeta {
   const fn roles(&self) -> KeyRoles {
     KeyRoles(self.meta & KeyRoles::ALL.bits())
   }
+  #[inline(always)]
+  fn is_valid_at(&self, now: Option<u64>) -> bool {
+    now.is_none_or(|ts| ts >= self.not_before && ts <= self.expires_at)
+  }
   fn window(&self) -> ValidityWindow {
     ((self.meta & FLAG_HAS_NOT_BEFORE != 0).then_some(self.not_before), (self.meta & FLAG_HAS_EXPIRES_AT != 0).then_some(self.expires_at))
   }
@@ -119,6 +123,18 @@ fn validate_roles(id: &Blake3Hash, roles: KeyRoles) -> Result<(), IntegrityError
 fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles, IntegrityError> {
   let next = a & b;
   (!next.is_empty()).then_some(next).ok_or_else(|| IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {a} & {b} yields NONE")))
+}
+pub(super) fn parse_non_empty_roles(bits: u8, kind: &str) -> Result<KeyRoles, IntegrityError> {
+  KeyRoles::from_bits(bits).filter(|r| !r.is_empty()).ok_or_else(|| ser_err(format!("{} {kind} roles bitmask 0x{bits:02x}", if bits == 0 { "empty" } else { "invalid" })))
+}
+#[inline(always)]
+fn index_insert_slot(index: &mut [u32], id: &Blake3Hash, tag: u32) {
+  let mask = index.len() - 1;
+  let mut slot = hash_id(id) & mask;
+  while index[slot] != 0 {
+    slot = (slot + 1) & mask;
+  }
+  index[slot] = tag;
 }
 
 /// Cache-friendly O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key
@@ -245,29 +261,15 @@ impl TrustStore {
   fn rebuild_index_with_cap(&mut self, cap: usize) {
     self.index.clear();
     self.index.resize(cap, 0);
-    let mask = cap - 1;
     for (i, m) in self.metas.iter().enumerate() {
-      let mut slot = hash_id(&m.id) & mask;
-      while self.index[slot] != 0 {
-        slot = (slot + 1) & mask;
-      }
-      self.index[slot] = (i as u32) + 1;
+      index_insert_slot(&mut self.index, &m.id, (i as u32) + 1);
     }
     for (i, id) in self.revoked.iter().enumerate() {
-      let mut slot = hash_id(id) & mask;
-      while self.index[slot] != 0 {
-        slot = (slot + 1) & mask;
-      }
-      self.index[slot] = REVOKED_BIT | (i as u32);
+      index_insert_slot(&mut self.index, id, REVOKED_BIT | (i as u32));
     }
   }
   fn index_insert_unchecked(&mut self, id: &Blake3Hash, tag: u32) {
-    let mask = self.index.len() - 1;
-    let mut slot = hash_id(id) & mask;
-    while self.index[slot] != 0 {
-      slot = (slot + 1) & mask;
-    }
-    self.index[slot] = tag;
+    index_insert_slot(&mut self.index, id, tag);
   }
   fn shift_active_tags(&mut self, from_idx: usize, inc: bool) {
     let thresh = (from_idx as u32) + 1;
@@ -380,6 +382,13 @@ impl TrustStore {
     self.signer_names.insert(*id, signer_name);
     Ok(())
   }
+  fn scrub_key_metadata(&mut self, id: &Blake3Hash) {
+    self.signer_names.remove(id);
+    for delegation in &mut self.delegations {
+      delegation.key_ids.retain(|k| k != id);
+    }
+    self.recompute_delegated_roles_mask();
+  }
   pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
     let (slot, tag) = self.probe_slot(id)?;
     if (tag & REVOKED_BIT) != 0 {
@@ -392,19 +401,11 @@ impl TrustStore {
     if idx < self.metas.len() {
       self.shift_active_tags(idx, false);
     }
-    self.signer_names.remove(id);
-    for delegation in &mut self.delegations {
-      delegation.key_ids.retain(|k| k != id);
-    }
-    self.recompute_delegated_roles_mask();
+    self.scrub_key_metadata(id);
     Some(key)
   }
   pub fn revoke(&mut self, id: Blake3Hash) -> bool {
-    self.signer_names.remove(&id);
-    for delegation in &mut self.delegations {
-      delegation.key_ids.retain(|k| *k != id);
-    }
-    self.recompute_delegated_roles_mask();
+    self.scrub_key_metadata(&id);
     if let Some((slot, tag)) = self.probe_slot(&id) {
       if (tag & REVOKED_BIT) != 0 {
         return false;
@@ -481,7 +482,7 @@ impl TrustStore {
     {
       let i = (t - 1) as usize;
       let m = &self.metas[i];
-      if now.is_none_or(|ts| ts >= m.not_before && ts <= m.expires_at) && required.is_none_or(|r| !r.is_empty() && (m.meta & r.bits()) == r.bits()) {
+      if m.is_valid_at(now) && required.is_none_or(|r| !r.is_empty() && (m.meta & r.bits()) == r.bits()) {
         return Ok(&self.keys[i]);
       }
     }
@@ -538,10 +539,7 @@ impl TrustStore {
         continue;
       }
       let matched = if rule.uses_hash_prefixes() {
-        let hex_buf = target_hash_hex.get_or_insert_with(|| {
-          let digest = crate::hash::blake3_hash(normalized.as_bytes());
-          crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes())
-        });
+        let hex_buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(&normalized));
         let hex_str = core::str::from_utf8(hex_buf).unwrap_or("");
         rule.matches_normalized_path_with_hash(&normalized, Some(hex_str))
       } else {
@@ -728,11 +726,11 @@ impl TrustStore {
     }
     let mut next_delegations = self.delegations.clone();
     for d in &mut next_delegations {
-      d.key_ids.retain(|id| next_revoked.binary_search(id).is_err());
+      d.prune_revoked_keys(&next_revoked);
     }
     for mut d in other.delegations {
       d.normalize_and_validate()?;
-      d.key_ids.retain(|id| next_revoked.binary_search(id).is_err());
+      d.prune_revoked_keys(&next_revoked);
       if let Some(existing) = next_delegations.iter().find(|ex| ex.name == d.name) {
         if *existing != d {
           return Err(IntegrityError::PolicyViolation(format!("conflicting path delegation {:?}", d.name)));
@@ -772,7 +770,7 @@ impl TrustStore {
     }
     let mut store = Self { metas: Vec::with_capacity(klen), keys: Vec::with_capacity(klen), revoked, version, ..Self::default() };
     for ((key, (nb, exp)), rb) in wire_keys.into_iter().zip(windows).zip(roles) {
-      let kr = KeyRoles::from_bits(rb).filter(|r| !r.is_empty()).ok_or_else(|| ser_err(format!("{} trust store key roles bitmask 0x{rb:02x}", if rb == 0 { "empty" } else { "invalid" })))?;
+      let kr = parse_non_empty_roles(rb, "trust store key")?;
       let id = key.key_id();
       validate_window(&id, nb, exp)?;
       if store.revoked.binary_search(&id).is_ok() {

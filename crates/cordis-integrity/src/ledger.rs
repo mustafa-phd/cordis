@@ -378,20 +378,27 @@ impl IntegrityLedger {
     self.evicted_count.checked_add(evict_count).ok_or(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() })?;
     self.tiles.append_leaves(&prepared)?;
     for (entry, leaf_hash) in prepared {
-      if self.entries.len() >= self.limits.max_entries
-        && let Some(evicted) = self.entries.pop_front()
-      {
-        (self.evicted_frontier.len() == self.evicted_count).then(|| self.evicted_frontier.push(&evicted.entry_hash));
-        self.evicted_count += 1;
-        self.anchor_prev_hash = evicted.entry_hash;
-      }
-      self.entries.push_back(entry);
-      self.frontier.push_leaf_hash(leaf_hash);
+      self.commit_entry(entry, leaf_hash);
     }
     if evict_count > 0 {
       self.tiles.prune_before(self.evicted_count);
     }
     Ok(count)
+  }
+  fn commit_entry(&mut self, entry: LedgerEntry, leaf_hash: Blake3Hash) -> bool {
+    let evicted = if self.entries.len() >= self.limits.max_entries
+      && let Some(evicted) = self.entries.pop_front()
+    {
+      (self.evicted_frontier.len() == self.evicted_count).then(|| self.evicted_frontier.push(&evicted.entry_hash));
+      self.evicted_count += 1;
+      self.anchor_prev_hash = evicted.entry_hash;
+      true
+    } else {
+      false
+    };
+    self.entries.push_back(entry);
+    self.frontier.push_leaf_hash(leaf_hash);
+    evicted
   }
   fn try_push_entry(&mut self, kind: String, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
     let seq_err = || IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() };
@@ -402,16 +409,10 @@ impl IntegrityLedger {
     (!evicting || self.evicted_count.checked_add(1).is_some()).then_some(()).ok_or_else(seq_err)?;
     let entry = LedgerEntry { seq, prev_hash, payload_hash, kind, entry_hash };
     self.tiles.append_leaf(&entry, leaf_hash)?;
-    if evicting && let Some(evicted) = self.entries.pop_front() {
-      (self.evicted_frontier.len() == self.evicted_count).then(|| self.evicted_frontier.push(&evicted.entry_hash));
-      self.evicted_count += 1;
-      self.anchor_prev_hash = evicted.entry_hash;
+    if self.commit_entry(entry, leaf_hash) {
       self.tiles.prune_before(self.evicted_count);
     }
-    let idx = self.entries.len();
-    self.entries.push_back(entry);
-    self.frontier.push_leaf_hash(leaf_hash);
-    Ok(&self.entries[idx])
+    Ok(&self.entries[self.entries.len() - 1])
   }
   pub fn verify(&self) -> Result<(), IntegrityError> {
     check_anchor(self.evicted_count, self.anchor_prev_hash, self.entries.len())?;

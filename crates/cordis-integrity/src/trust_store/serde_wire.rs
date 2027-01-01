@@ -20,29 +20,23 @@ impl_seq_seed!(
   }
 );
 #[derive(Clone, Copy)]
-struct PathPatternSeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> de::DeserializeSeed<'de> for PathPatternSeed<'_> {
-  type Value = String;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-    let pattern = bounded_str_seed(PathDelegation::MAX_PATH_BYTES, "path delegation pattern bytes", Some("path delegation pattern cannot be empty"), self.0).deserialize(d)?;
-    let normalized = slot_check(self.0, normalize_path_pattern(&pattern))?;
-    if normalized.as_ref() != pattern.as_str() {
-      return slot_check(self.0, Err(ser_err(format!("non-canonical path delegation pattern {pattern:?}"))));
-    }
-    Ok(pattern)
-  }
+struct CanonicalStrSeed<'a> {
+  err: Option<&'a ErrorSlot>,
+  max: usize,
+  kind: &'static str,
+  empty_err: &'static str,
+  label: &'static str,
+  normalize: fn(&str) -> Result<std::borrow::Cow<'_, str>, IntegrityError>,
 }
-#[derive(Clone, Copy)]
-struct PathHashPrefixSeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> de::DeserializeSeed<'de> for PathHashPrefixSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for CanonicalStrSeed<'_> {
   type Value = String;
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-    let prefix = bounded_str_seed(PathDelegation::MAX_HASH_PREFIX_BYTES, "path delegation hash prefix bytes", Some("path delegation hash prefix cannot be empty"), self.0).deserialize(d)?;
-    let normalized = slot_check(self.0, normalize_hash_prefix(&prefix))?;
-    if normalized.as_ref() != prefix.as_str() {
-      return slot_check(self.0, Err(ser_err(format!("non-canonical path delegation hash prefix {prefix:?}"))));
+    let raw = bounded_str_seed(self.max, self.kind, Some(self.empty_err), self.err).deserialize(d)?;
+    let normalized = slot_check(self.err, (self.normalize)(&raw))?;
+    if normalized.as_ref() != raw.as_str() {
+      return slot_check(self.err, Err(ser_err(format!("non-canonical {} {raw:?}", self.label))));
     }
-    Ok(prefix)
+    Ok(raw)
   }
 }
 #[derive(Clone, Copy)]
@@ -57,20 +51,31 @@ impl_seq_seed!(
       .ok_or_else(|| de::Error::invalid_length(0, &s))?;
     slot_check(s.0, validate_delegation_name(&name))?;
     let role_bits: u8 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
-    let roles = slot_check(
-      s.0,
-      KeyRoles::from_bits(role_bits)
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| ser_err(format!("{} path delegation roles bitmask 0x{role_bits:02x}", if role_bits == 0 { "empty" } else { "invalid" }))),
-    )?;
+    let roles = slot_check(s.0, parse_non_empty_roles(role_bits, "path delegation"))?;
     let key_ids = seq
       .next_element_seed(bounded_seq_seed(PathDelegation::MAX_KEYS, "path delegation keys", s.0, core::marker::PhantomData::<Blake3Hash>))?
       .ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let pattern_seed = CanonicalStrSeed {
+      err: s.0,
+      max: PathDelegation::MAX_PATH_BYTES,
+      kind: "path delegation pattern bytes",
+      empty_err: "path delegation pattern cannot be empty",
+      label: "path delegation pattern",
+      normalize: normalize_path_pattern,
+    };
     let path_patterns = seq
-      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_PATTERNS, "path delegation patterns", s.0, PathPatternSeed(s.0)))?
+      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_PATTERNS, "path delegation patterns", s.0, pattern_seed))?
       .ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let prefix_seed = CanonicalStrSeed {
+      err: s.0,
+      max: PathDelegation::MAX_HASH_PREFIX_BYTES,
+      kind: "path delegation hash prefix bytes",
+      empty_err: "path delegation hash prefix cannot be empty",
+      label: "path delegation hash prefix",
+      normalize: normalize_hash_prefix,
+    };
     let path_hash_prefixes = seq
-      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_HASH_PREFIXES, "path delegation hash prefixes", s.0, PathHashPrefixSeed(s.0)))?
+      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_HASH_PREFIXES, "path delegation hash prefixes", s.0, prefix_seed))?
       .ok_or_else(|| de::Error::invalid_length(4, &s))?;
     let terminating: bool = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(5, &s))?;
     let delegation = PathDelegation { name, roles, key_ids, path_patterns, path_hash_prefixes, terminating };

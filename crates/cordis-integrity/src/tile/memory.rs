@@ -11,12 +11,8 @@ impl MemoryTile {
     Self { hashes: Vec::with_capacity(cap), internal: Vec::new(), prefix_digest: Blake3Hash::ZERO }
   }
   fn populate_internal_tree(&mut self) -> Blake3Hash {
-    let mut tree = vec![Blake3Hash::ZERO; TILE_WIDTH];
-    tree[TILE_WIDTH / 2..].iter_mut().zip(self.hashes.as_chunks::<2>().0).for_each(|(dst, pair)| *dst = merkle_node_hash(&pair[0], &pair[1]));
-    (1..TILE_WIDTH / 2).rev().for_each(|i| tree[i] = merkle_node_hash(&tree[2 * i], &tree[2 * i + 1]));
-    let root = tree[1];
-    self.internal = tree;
-    root
+    self.internal = build_internal_tree(&self.hashes);
+    self.internal[1]
   }
 }
 #[derive(Debug, Clone, Default)]
@@ -143,8 +139,8 @@ impl MemoryLevels {
       None
     };
     if !fast_path {
-      let writes: Vec<_> = batch.iter().map(|t| TileWrite { level: t.level, index: t.index, hashes: t.hashes }).collect();
-      return self.write_tiles_with_data(&writes, data_tile.map(|d| (d.index, d.entries)));
+      let writes: Vec<_> = batch.iter().map(TileAppend::as_write).collect();
+      return self.write_tiles_with_data(&writes, data_tile.as_ref().map(DataTileAppend::as_write));
     }
     if let Some((index, entry, body_bytes)) = next_data_body {
       let ex = self.data_tiles.entry(index).or_insert_with(|| MemoryDataTile { entries: Vec::with_capacity(TILE_WIDTH), body_bytes: 0, prefix_digest: Blake3Hash::ZERO });
