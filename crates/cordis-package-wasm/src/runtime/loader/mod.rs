@@ -333,12 +333,12 @@ impl WasmPluginLoader {
   }
   #[cfg(feature = "wasi-http")]
   pub fn with_allow_loopback_http(mut self, allow: bool) -> Self {
-    self.wasi_http.allow_loopback = allow;
+    self.wasi_http.policy.allow_loopback = allow;
     self
   }
   #[cfg(feature = "wasi-http")]
   pub fn with_block_private_ips(mut self, block: bool) -> Self {
-    self.wasi_http.block_private_ips = block;
+    self.wasi_http.policy.block_private_ips = block;
     self
   }
   #[cfg(feature = "wasi-http")]
@@ -381,7 +381,7 @@ impl WasmPluginLoader {
     with_capability_ceiling(p: WasmCapabilityCeilingPolicy) => capability_ceiling = p;
   }
   loader_accessors! {
-    #[cfg(feature = "wasi-http")] allow_loopback_http(&self) -> bool => self.wasi_http.allow_loopback;
+    #[cfg(feature = "wasi-http")] allow_loopback_http(&self) -> bool => self.wasi_http.policy.allow_loopback;
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
     provenance_policy(&self) -> Option<&SlsaProvenancePolicy> => self.provenance_policy.as_deref();

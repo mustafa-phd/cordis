@@ -199,13 +199,13 @@ pub fn inspect_wasm_component(path: Option<&Path>, bytes: &[u8], check_link: boo
   validate_wasm_component_header(path, bytes)?;
   let digest = blake3_hash(bytes);
   let (engine, linker) = build_inspection_engine_and_linker(check_link)?;
-  let component = WasmComponent::new(&engine, bytes)?;
+  let component = WasmComponent::new(engine, bytes)?;
   let ty = component.component_type();
 
-  let mut imports: Vec<WasmComponentInterface> = ty.imports(&engine).map(|(name, item)| reflect_component_item(&engine, name, item.ty)).collect();
+  let mut imports: Vec<WasmComponentInterface> = ty.imports(engine).map(|(name, item)| reflect_component_item(engine, name, item.ty)).collect();
   imports.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
-  let mut exports: Vec<WasmComponentInterface> = ty.exports(&engine).map(|(name, item)| reflect_component_item(&engine, name, item.ty)).collect();
+  let mut exports: Vec<WasmComponentInterface> = ty.exports(engine).map(|(name, item)| reflect_component_item(engine, name, item.ty)).collect();
   exports.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
   let world = detect_component_world_from_exports(exports.iter().map(|e| e.name.as_str()));

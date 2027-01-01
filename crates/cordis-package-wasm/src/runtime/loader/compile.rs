@@ -65,23 +65,9 @@ impl WasmPluginLoader {
   }
   pub(super) fn read_resolved_file_bounded(target: &ResolvedModuleTarget<'_>, max_bytes: usize, kind: ConfinedArtifactKind) -> Result<Vec<u8>, WasmHostError> {
     let label = kind.label();
-    match target {
-      ResolvedModuleTarget::Unconfined(path) => read_regular_file_bounded_io(path, max_bytes).map_err(|err| match err {
-        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => match kind {
-          ConfinedArtifactKind::Signature => WasmHostError::MissingSignature { path },
-          ConfinedArtifactKind::Provenance => WasmHostError::IntegrityMismatch { plugin_name: path.display().to_string(), reason: format!("missing SLSA provenance sidecar {}", path.display()) },
-          ConfinedArtifactKind::Module => WasmHostError::Io { path, source },
-        },
-        other => other,
-      }),
+    let res = match target {
+      ResolvedModuleTarget::Unconfined(path) => read_regular_file_bounded_io(path, max_bytes),
       ResolvedModuleTarget::Confined { anchor, rel, display } => read_regular_file_relative_bounded_io(&anchor.dir, rel, display, max_bytes).map_err(|err| match err {
-        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => match kind {
-          ConfinedArtifactKind::Signature => WasmHostError::MissingSignature { path },
-          ConfinedArtifactKind::Provenance => WasmHostError::IntegrityMismatch { plugin_name: path.display().to_string(), reason: format!("missing SLSA provenance sidecar {}", path.display()) },
-          ConfinedArtifactKind::Module => {
-            WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
-          }
-        },
         WasmHostError::Io { path, source } if is_symlink_io_error(&source, &anchor.dir, rel) => {
           if kind == ConfinedArtifactKind::Module
             && let Ok(link_target) = anchor.dir.read_link_contents(rel)
@@ -93,7 +79,20 @@ impl WasmPluginLoader {
         }
         other => other,
       }),
-    }
+    };
+    res.map_err(|err| match err {
+      WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => match kind {
+        ConfinedArtifactKind::Signature => WasmHostError::MissingSignature { path },
+        ConfinedArtifactKind::Provenance => WasmHostError::IntegrityMismatch { plugin_name: path.display().to_string(), reason: format!("missing SLSA provenance sidecar {}", path.display()) },
+        ConfinedArtifactKind::Module => match target {
+          ResolvedModuleTarget::Confined { anchor, .. } => {
+            WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
+          }
+          ResolvedModuleTarget::Unconfined(_) => WasmHostError::Io { path, source },
+        },
+      },
+      other => other,
+    })
   }
   fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
     let CompileOptions { envelope, mut manifest, provenance, skip_if_digest } = options;

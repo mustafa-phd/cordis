@@ -210,11 +210,7 @@ pub(super) struct WasiHttpHostState {
   http_client_init: Arc<Mutex<()>>,
   outbound_semaphore: Arc<std::sync::OnceLock<Arc<Semaphore>>>,
   max_open_streams: usize,
-  pub(super) allow_loopback: bool,
-  pub(super) block_private_ips: bool,
-  pub(super) max_redirects: usize,
-  pub(super) default_timeout_ms: u64,
-  pub(super) max_timeout_ms: u64,
+  pub(super) policy: WasmHttpPolicy,
   local_services: Arc<std::sync::RwLock<FxHashMap<String, WasmPluginHandle>>>,
   outbound_hook: Arc<std::sync::RwLock<Option<WasiHttpOutboundHook>>>,
   has_outbound_hook: Arc<AtomicBool>,
@@ -225,24 +221,10 @@ type IsolatedHttpClientFast = Arc<std::sync::OnceLock<(cordis_core::Context, Arc
 
 impl WasiHttpHostState {
   pub(super) fn new() -> Self {
-    let policy = WasmHttpPolicy::default();
-    Self {
-      max_open_streams: crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS,
-      allow_loopback: policy.allow_loopback,
-      block_private_ips: policy.block_private_ips,
-      max_redirects: policy.max_redirects,
-      default_timeout_ms: policy.default_timeout_ms,
-      max_timeout_ms: policy.max_timeout_ms,
-      max_chain_depth: DEFAULT_MAX_HTTP_CHAIN_DEPTH,
-      ..Self::default()
-    }
+    Self { max_open_streams: crate::limits::DEFAULT_MAX_OPEN_HTTP_STREAMS, policy: WasmHttpPolicy::default(), max_chain_depth: DEFAULT_MAX_HTTP_CHAIN_DEPTH, ..Self::default() }
   }
   pub(super) fn apply_policy(&mut self, policy: &WasmHttpPolicy) {
-    self.allow_loopback = policy.allow_loopback;
-    self.block_private_ips = policy.block_private_ips;
-    self.max_redirects = policy.max_redirects;
-    self.default_timeout_ms = policy.default_timeout_ms;
-    self.max_timeout_ms = policy.max_timeout_ms;
+    self.policy = policy.clone();
   }
   pub(super) fn register_local_service(&self, service_name: &str, handle: WasmPluginHandle) -> Result<(), crate::error::WasmHostError> {
     write(&self.local_services).insert(normalize_local_service_name(service_name)?, handle);
@@ -265,13 +247,7 @@ impl WasiHttpHostState {
     Self { outbound_semaphore: Arc::default(), max_open_streams: max_open_streams.max(1), ..self.clone() }
   }
   fn policy(&self) -> WasmHttpPolicy {
-    WasmHttpPolicy {
-      allow_loopback: self.allow_loopback,
-      block_private_ips: self.block_private_ips,
-      max_redirects: self.max_redirects,
-      default_timeout_ms: self.default_timeout_ms,
-      max_timeout_ms: self.max_timeout_ms,
-    }
+    self.policy.clone()
   }
   fn outbound_semaphore(&self) -> &Arc<Semaphore> {
     let max = self.max_open_streams.max(1);

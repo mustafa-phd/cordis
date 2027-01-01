@@ -110,3 +110,22 @@ fn inspect_rejects_core_modules_and_non_wasm_and_diffs_manifests() {
   assert_eq!(diff.missing_capabilities, vec!["allowed_env"]);
   assert_eq!(diff.unused_capabilities, vec!["allowed_outbound_hosts"]);
 }
+
+#[test]
+fn inspect_repeated_calls_reuse_cached_engine_with_identical_results() {
+  let plugin_wasm = common::build_service_calling_plugin_wasm("kv", "get", Some(b"ok"));
+  let first_no_link = inspect_wasm_component(None, &plugin_wasm, false).expect("first no-link");
+  let first_linked = inspect_wasm_component(None, &plugin_wasm, true).expect("first linked");
+  for _ in 0..8 {
+    let r1 = inspect_wasm_component(None, &plugin_wasm, false).expect("repeat no-link");
+    assert_eq!(r1.digest, first_no_link.digest);
+    assert_eq!(r1.world, first_no_link.world);
+    assert_eq!(r1.imports, first_no_link.imports);
+    assert_eq!(r1.exports, first_no_link.exports);
+    assert!(r1.link_check.is_none());
+
+    let r2 = inspect_wasm_component(None, &plugin_wasm, true).expect("repeat linked");
+    assert_eq!(r2.world, first_linked.world);
+    assert_eq!(r2.link_check.as_ref().map(|l| l.ok), Some(true));
+  }
+}

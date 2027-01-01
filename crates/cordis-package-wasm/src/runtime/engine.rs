@@ -35,7 +35,7 @@ use std::{
   num::NonZeroUsize,
   path::Path,
   sync::atomic::{AtomicBool, AtomicU64, Ordering},
-  sync::{Arc, Condvar, LazyLock, Mutex},
+  sync::{Arc, Condvar, LazyLock, Mutex, OnceLock},
   time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -111,16 +111,10 @@ pub(super) fn resolve_manifest_plugin_name(m: &WasmPluginManifest, path: Option<
   if m.name.trim().is_empty() { path.map_or_else(|| "wasm-plugin".to_owned(), default_plugin_name_from_path) } else { m.name.clone() }
 }
 pub(super) fn has_wasm_sig_suffix(path: &Path) -> bool {
-  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-    let b = n.as_bytes();
-    b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")
-  })
+  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::wasm_policy::ends_with_ascii_ci(n, ".wasm.sig"))
 }
 pub(super) fn has_wasm_provenance_suffix(path: &Path) -> bool {
-  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-    let b = n.as_bytes();
-    b.len() >= 17 && b[b.len() - 17..].eq_ignore_ascii_case(b".wasm.intoto.json")
-  })
+  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::wasm_policy::ends_with_ascii_ci(n, ".wasm.intoto.json"))
 }
 pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
   let mut h = Blake3Hasher::new();
@@ -142,10 +136,7 @@ fn truncate_symbol(s: &str) -> String {
   if s.len() <= MAX_BACKTRACE_SYMBOL_BYTES {
     return s.to_owned();
   }
-  let mut end = MAX_BACKTRACE_SYMBOL_BYTES;
-  while end > 0 && !s.is_char_boundary(end) {
-    end -= 1;
-  }
+  let end = s.floor_char_boundary(MAX_BACKTRACE_SYMBOL_BYTES);
   let mut out = String::with_capacity(end + 3);
   out.push_str(&s[..end]);
   out.push_str("...");
@@ -391,15 +382,32 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     "ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, `wasi:messaging/incoming-handler@0.2.0-draft`, or `wasi:cli/run@0.2.x`",
   ))
 }
-pub(super) fn build_inspection_engine_and_linker(with_linker: bool) -> Result<(Engine, Option<Linker<WasmStoreState>>), WasmHostError> {
-  let mut cfg = Config::new();
-  cfg.wasm_component_model(true);
-  let engine = Engine::new(&cfg)?;
+static INSPECTION_ENGINE: OnceLock<Engine> = OnceLock::new();
+static INSPECTION_LINKER: OnceLock<Linker<WasmStoreState>> = OnceLock::new();
+
+pub(super) fn build_inspection_engine_and_linker(with_linker: bool) -> Result<(&'static Engine, Option<&'static Linker<WasmStoreState>>), WasmHostError> {
+  let engine = match INSPECTION_ENGINE.get() {
+    Some(e) => e,
+    None => {
+      let mut cfg = Config::new();
+      cfg.wasm_component_model(true);
+      if let Ok(cache) = Cache::new(CacheConfig::new()) {
+        cfg.cache(Some(cache));
+      }
+      let built = Engine::new(&cfg)?;
+      INSPECTION_ENGINE.get_or_init(|| built)
+    }
+  };
   let linker = if with_linker {
-    let mut linker = Linker::<WasmStoreState>::new(&engine);
-    add_selective_wasi_to_linker_async(&mut linker)?;
-    add_host_to_linker(&mut linker)?;
-    Some(linker)
+    Some(match INSPECTION_LINKER.get() {
+      Some(l) => l,
+      None => {
+        let mut built = Linker::<WasmStoreState>::new(engine);
+        add_selective_wasi_to_linker_async(&mut built)?;
+        add_host_to_linker(&mut built)?;
+        INSPECTION_LINKER.get_or_init(|| built)
+      }
+    })
   } else {
     None
   };

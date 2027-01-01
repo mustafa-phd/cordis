@@ -39,7 +39,6 @@ wasmtime::component::bindgen!({
   },
   imports: { default: async | trappable },
 });
-pub(super) use self::cordis::sql as sql_wit;
 pub(super) use self::wasi::blobstore as blobstore_wit;
 pub(super) use self::wasi::messaging as messaging_wit;
 // Required to be `pub` by `wasmtime::component::bindgen!` `with:` re-exports.
@@ -56,14 +55,9 @@ pub struct WasiKvCas {
   current_value: Option<Arc<[u8]>>,
   _reservation: HostHeapReservation,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct WasiCloudResourceTracker {
   live_handles: Arc<AtomicUsize>,
-}
-impl Default for WasiCloudResourceTracker {
-  fn default() -> Self {
-    Self { live_handles: Arc::new(AtomicUsize::new(0)) }
-  }
 }
 pub(super) struct WasiCloudResourceGuard {
   live_handles: Arc<AtomicUsize>,
@@ -168,7 +162,21 @@ fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) ->
   *total = next;
   Ok(())
 }
-fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> {
+pub(super) fn spawn_drop_cleanup<C, F1, F2, O1, O2>(runtime: Option<tokio::runtime::Handle>, ctx: C, make_async: impl FnOnce(C) -> F1, make_sync: impl FnOnce(C) -> F2)
+where
+  F1: std::future::Future<Output = O1> + Send + 'static,
+  F2: std::future::Future<Output = O2>,
+{
+  if let Some(handle) = tokio::runtime::Handle::try_current().ok().or(runtime) {
+    let fut = make_async(ctx);
+    handle.spawn(async move {
+      let _ = fut.await;
+    });
+  } else {
+    let _ = futures_util::FutureExt::now_or_never(make_sync(ctx));
+  }
+}
+pub(super) fn add_bounded_pair_payload(total: &mut usize, a: usize, b: usize, max: usize, kind: &str) -> Result<(), String> {
   add_bounded_payload(total, a.checked_add(b).ok_or_else(|| format!("{kind} exceeds maximum allowed ({max} bytes)"))?, max, kind)
 }
 fn push_cas_entry(state: &mut WasmStoreState, store_name: String, key: String, entry: Option<(Arc<[u8]>, u64)>) -> Result<Resource<WasiKvCas>, KvErr> {

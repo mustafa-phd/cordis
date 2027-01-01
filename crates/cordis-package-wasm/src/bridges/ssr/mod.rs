@@ -357,6 +357,28 @@ impl Default for SsrBridge {
   }
 }
 
+macro_rules! ssr_bridge_limits {
+  ($($setter:ident => $max_field:ident, $getter:ident => $count_field:ident);+ $(;)?) => {
+    impl SsrBridge {
+      $(
+        pub fn $setter(self, max: usize) -> Self {
+          lock(&self.state.inner).$max_field = max;
+          self
+        }
+        pub fn $getter(&self) -> usize {
+          self.state.$count_field.load(Ordering::Acquire)
+        }
+      )+
+    }
+  };
+}
+
+ssr_bridge_limits! {
+  with_max_global_head_hooks => max_global_head_hooks, head_hook_count => head_hook_count;
+  with_max_global_slot_providers => max_global_slot_providers, slot_provider_count => slot_provider_count;
+  with_max_global_template_helpers => max_global_template_helpers, template_helper_count => template_helper_count;
+}
+
 impl SsrBridge {
   pub fn new() -> Self {
     Self {
@@ -381,18 +403,6 @@ impl SsrBridge {
     let g = lock(&self.state.inner);
     if self.state.head_dirty.load(Ordering::Acquire) { g.publish_head_snapshot(&self.state) } else { Arc::clone(&read(&self.state.head_snapshot)) }
   }
-  pub fn with_max_global_head_hooks(self, max: usize) -> Self {
-    lock(&self.state.inner).max_global_head_hooks = max;
-    self
-  }
-  pub fn with_max_global_slot_providers(self, max: usize) -> Self {
-    lock(&self.state.inner).max_global_slot_providers = max;
-    self
-  }
-  pub fn with_max_global_template_helpers(self, max: usize) -> Self {
-    lock(&self.state.inner).max_global_template_helpers = max;
-    self
-  }
   pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
     self.state.max_rendered_slot_bytes.store(max, Ordering::Release);
     self
@@ -400,15 +410,6 @@ impl SsrBridge {
   pub fn with_head_hook_concurrency(self, concurrency: usize) -> Self {
     self.state.head_hook_concurrency.store(concurrency.max(1), Ordering::Release);
     self
-  }
-  pub fn head_hook_count(&self) -> usize {
-    self.state.head_hook_count.load(Ordering::Acquire)
-  }
-  pub fn slot_provider_count(&self) -> usize {
-    self.state.slot_provider_count.load(Ordering::Acquire)
-  }
-  pub fn template_helper_count(&self) -> usize {
-    self.state.template_helper_count.load(Ordering::Acquire)
   }
   pub fn has_slot_provider(&self, slot_name: &str) -> bool {
     read(&self.state.slots_snapshot).get(slot_name).is_some_and(|providers| !providers.is_empty())

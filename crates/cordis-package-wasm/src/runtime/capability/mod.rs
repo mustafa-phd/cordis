@@ -123,6 +123,26 @@ macro_rules! cap_set_accessors {
   };
 }
 
+fn merge_arc_matcher<T: Clone>(a: &Arc<T>, b: &Arc<T>, is_empty: impl Fn(&T) -> bool, merge: impl FnOnce(&mut T, &T)) -> Arc<T> {
+  if is_empty(a) {
+    Arc::clone(b)
+  } else if is_empty(b) || Arc::ptr_eq(a, b) {
+    Arc::clone(a)
+  } else {
+    let mut m = (**a).clone();
+    merge(&mut m, b);
+    Arc::new(m)
+  }
+}
+
+fn extend_arc_matcher<T: Clone>(dst: &mut Arc<T>, compiled: T, is_empty: impl Fn(&T) -> bool, merge: impl FnOnce(&mut T, T)) {
+  if is_empty(dst) {
+    *dst = Arc::new(compiled);
+  } else {
+    merge(Arc::make_mut(dst), compiled);
+  }
+}
+
 impl WasmCapabilitySet {
   pub fn deny_all() -> Self {
     Self::default()
@@ -186,24 +206,8 @@ impl WasmCapabilitySet {
     )
   }
   pub fn merge(&self, other: &Self) -> Self {
-    let hosts = if self.allowed_outbound_hosts.is_empty() {
-      Arc::clone(&other.allowed_outbound_hosts)
-    } else if other.allowed_outbound_hosts.is_empty() || Arc::ptr_eq(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts) {
-      Arc::clone(&self.allowed_outbound_hosts)
-    } else {
-      let mut m = (*self.allowed_outbound_hosts).clone();
-      m.merge((*other.allowed_outbound_hosts).clone());
-      Arc::new(m)
-    };
-    let topics = if self.allowed_messaging_topics.is_empty() {
-      Arc::clone(&other.allowed_messaging_topics)
-    } else if other.allowed_messaging_topics.is_empty() || Arc::ptr_eq(&self.allowed_messaging_topics, &other.allowed_messaging_topics) {
-      Arc::clone(&self.allowed_messaging_topics)
-    } else {
-      let mut m = (*self.allowed_messaging_topics).clone();
-      m.merge(&other.allowed_messaging_topics);
-      Arc::new(m)
-    };
+    let hosts = merge_arc_matcher(&self.allowed_outbound_hosts, &other.allowed_outbound_hosts, OutboundHostMatcher::is_empty, |a, b| a.merge(b.clone()));
+    let topics = merge_arc_matcher(&self.allowed_messaging_topics, &other.allowed_messaging_topics, MessagingTopicMatcher::is_empty, MessagingTopicMatcher::merge);
     self.combine(other, hosts, topics, CapStringSet::union)
   }
   cap_set_accessors! {
@@ -219,21 +223,13 @@ impl WasmCapabilitySet {
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();
     let compiled = OutboundHostMatcher::compile(pats.iter().map(AsRef::as_ref))?;
-    if self.allowed_outbound_hosts.is_empty() {
-      self.allowed_outbound_hosts = Arc::new(compiled);
-    } else {
-      Arc::make_mut(&mut self.allowed_outbound_hosts).merge(compiled);
-    }
+    extend_arc_matcher(&mut self.allowed_outbound_hosts, compiled, OutboundHostMatcher::is_empty, OutboundHostMatcher::merge);
     Ok(self)
   }
   pub fn with_allowed_messaging_topics<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, topics: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = topics.into_iter().collect();
     let compiled = MessagingTopicMatcher::compile(pats.iter().map(AsRef::as_ref))?;
-    if self.allowed_messaging_topics.is_empty() {
-      self.allowed_messaging_topics = Arc::new(compiled);
-    } else {
-      Arc::make_mut(&mut self.allowed_messaging_topics).merge(&compiled);
-    }
+    extend_arc_matcher(&mut self.allowed_messaging_topics, compiled, MessagingTopicMatcher::is_empty, |dst, c| dst.merge(&c));
     Ok(self)
   }
 }

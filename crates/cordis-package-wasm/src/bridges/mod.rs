@@ -9,15 +9,6 @@ macro_rules! rpc_dispatch {
     let $req: $req_ty = $crate::bridges::decode_rpc_bounded(&$payload, $max_bytes)?;
     $body
   }};
-  (@arm $payload:expr, $max_bytes:expr, () -> $body:expr) => {{
-    let (): () = $crate::bridges::decode_rpc_bounded(&$payload, $max_bytes)?;
-    let __res = $body?;
-    $crate::bridges::encode_rpc_bounded(&__res, $max_bytes)
-  }};
-  (@arm $payload:expr, $max_bytes:expr, () => $body:expr) => {{
-    let (): () = $crate::bridges::decode_rpc_bounded(&$payload, $max_bytes)?;
-    $body
-  }};
   ($svc:literal, $method:expr, $payload:expr, $max_bytes:expr; $( $($pat:literal)|+ ($($spec:tt)*) $arrow:tt $body:expr ),+ $(,)?) => {
     match $method {
       $( $($pat)|+ => rpc_dispatch!(@arm $payload, $max_bytes, ($($spec)*) $arrow $body), )+

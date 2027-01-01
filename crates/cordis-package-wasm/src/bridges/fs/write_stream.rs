@@ -116,16 +116,20 @@ fn take_write_stream(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, cal
   handle
 }
 
-fn fail_write_stream<T>(
-  mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<RwLock<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
-) -> Result<T, String> {
-  drop(state.tx.take());
-  drop(state);
+fn remove_or_cancel(registry: &Arc<RwLock<FsWriteStreamRegistry>>, id: u64, handle: &FsWriteStreamHandle) {
   let removed = write(registry).streams.remove(id);
   match removed {
     Some(entry) => entry.into_value_and_detach().cancel(),
     None => handle.cancel(),
   }
+}
+
+fn fail_write_stream<T>(
+  mut state: tokio::sync::MutexGuard<'_, FsWriteStreamState>, registry: &Arc<RwLock<FsWriteStreamRegistry>>, handle: &FsWriteStreamHandle, id: u64, msg: String,
+) -> Result<T, String> {
+  drop(state.tx.take());
+  drop(state);
+  remove_or_cancel(registry, id, handle);
   Err(msg)
 }
 
@@ -191,12 +195,7 @@ pub(super) async fn handle_write_stream_open(
     |g, id| g.streams.remove(id),
     |h| h.cancel(),
   ) {
-    let removed = write(write_streams).streams.remove(stream_id);
-    if let Some(entry) = removed {
-      entry.into_value_and_detach().cancel();
-    } else {
-      handle.cancel();
-    }
+    remove_or_cancel(write_streams, stream_id, &handle);
     return Err(err);
   }
   Ok(encoded)

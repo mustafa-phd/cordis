@@ -1138,4 +1138,111 @@ async fn bench_wasi_blobstore_paths() {
       }
     });
   });
+
+  // 6. FsBlobBackend batch delete_objects (64 objects) and container clear (128 objects)
+  let batch_dir = common::TempDir::new("bench-blob-batch-del");
+  let fs_batch = FsBlobBackend::open(batch_dir.path()).expect("open fs batch");
+  fs_batch.create_container("del").expect("create del");
+  let del_names: Vec<String> = (0..64).map(|i| format!("o-{i:03}.bin")).collect();
+  let mut del_samples = Vec::with_capacity(5);
+  for _ in 0..5 {
+    for name in &del_names {
+      let mut w = fs_batch.begin_write("del", name).expect("w");
+      w.write_chunk(b"x").expect("c");
+      w.finish().expect("f");
+    }
+    let start = std::time::Instant::now();
+    fs_batch.delete_objects("del", &del_names).expect("batch delete");
+    del_samples.push(start.elapsed().as_nanos() as f64);
+  }
+  del_samples.sort_by(|a, b| a.total_cmp(b));
+  println!("BENCH|blob_fs_delete_objects_64|{:.1}", del_samples[del_samples.len() / 2]);
+
+  fs_batch.create_container("clr").expect("create clr");
+  let clr_names: Vec<String> = (0..128).map(|i| format!("c-{i:03}.bin")).collect();
+  let mut clr_samples = Vec::with_capacity(5);
+  for _ in 0..5 {
+    for name in &clr_names {
+      let mut w = fs_batch.begin_write("clr", name).expect("w");
+      w.write_chunk(b"x").expect("c");
+      w.finish().expect("f");
+    }
+    let start = std::time::Instant::now();
+    fs_batch.clear("clr").expect("clear 128");
+    clr_samples.push(start.elapsed().as_nanos() as f64);
+  }
+  clr_samples.sort_by(|a, b| a.total_cmp(b));
+  println!("BENCH|blob_fs_clear_128|{:.1}", clr_samples[clr_samples.len() / 2]);
+}
+
+#[test]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+fn run_inspect_and_sql_benchmarks() {
+  use cordis_package_wasm::{SqlBackend, SqlColumn, SqlExecuteResult, SqlFuture, SqlQuotaConfig, SqlRowSet, SqlStore, SqlValue, inspect_wasm_component};
+  use std::sync::Arc;
+
+  // 1. Cached component inspection (no link check & with link check)
+  let echo_wasm = build_echo_plugin_wasm();
+  let _ = inspect_wasm_component(None, &echo_wasm, true).expect("warm inspect");
+  bench_sync("inspect_component_cached_no_link", 50, || {
+    let r = inspect_wasm_component(None, &echo_wasm, false).expect("inspect no-link");
+    black_box(r);
+  });
+  bench_sync("inspect_component_cached_with_link", 50, || {
+    let r = inspect_wasm_component(None, &echo_wasm, true).expect("inspect with-link");
+    black_box(r);
+  });
+
+  // 2. SQL 1000-row x 10-column query + parameterized execute via SqlStore
+  struct BenchSqlBackend {
+    big_rows: SqlRowSet,
+  }
+  impl SqlBackend for BenchSqlBackend {
+    fn open<'a>(&'a self, _db: &'a str) -> SqlFuture<'a, String> {
+      Box::pin(async { Ok("c1".to_owned()) })
+    }
+    fn close_connection<'a>(&'a self, _id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+    fn query<'a>(&'a self, _id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      let rs = self.big_rows.clone();
+      Box::pin(async move { Ok(rs) })
+    }
+    fn execute<'a>(&'a self, _id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async { Ok(SqlExecuteResult { rows_affected: 1, last_insert_id: Some(1) }) })
+    }
+    fn begin<'a>(&'a self, _id: &'a str) -> SqlFuture<'a, String> {
+      Box::pin(async { Ok("t1".to_owned()) })
+    }
+    fn tx_query<'a>(&'a self, _id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      let rs = self.big_rows.clone();
+      Box::pin(async move { Ok(rs) })
+    }
+    fn tx_execute<'a>(&'a self, _id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async { Ok(SqlExecuteResult { rows_affected: 1, last_insert_id: Some(1) }) })
+    }
+    fn commit<'a>(&'a self, _id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+    fn rollback<'a>(&'a self, _id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+  }
+
+  let columns: Vec<SqlColumn> = (0..10).map(|i| SqlColumn { name: format!("c{i}"), type_name: "text".to_owned() }).collect();
+  let rows: Vec<Vec<SqlValue>> = (0..1000).map(|r| (0..10).map(|c| if c % 2 == 0 { SqlValue::S64((r * 10 + c) as i64) } else { SqlValue::Text(format!("val-{r}-{c}")) }).collect()).collect();
+  let backend = Arc::new(BenchSqlBackend { big_rows: SqlRowSet { columns, rows } });
+  let store = SqlStore::with_quotas(backend, SqlQuotaConfig::default().with_max_result_rows(2000).with_max_result_bytes(2 * 1024 * 1024));
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  let conn = rt.block_on(store.open("bench")).expect("open");
+  let params = vec![SqlValue::Text("alice".into()), SqlValue::S64(42), SqlValue::Bool(true), SqlValue::F64(12.5)];
+
+  bench_sync("sql_store_query_1000x10_rows", 200, || {
+    let rs = rt.block_on(store.query(&conn, "SELECT * FROM t WHERE a = ?1", &params)).expect("query");
+    black_box(rs);
+  });
+  bench_sync("sql_store_execute_4_params", 2_000, || {
+    let ex = rt.block_on(store.execute(&conn, "INSERT INTO t VALUES (?1, ?2, ?3, ?4)", &params)).expect("exec");
+    black_box(ex);
+  });
 }

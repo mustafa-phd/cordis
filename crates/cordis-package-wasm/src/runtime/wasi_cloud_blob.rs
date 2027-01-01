@@ -62,13 +62,16 @@ struct OutgoingBlobState {
 
 impl Drop for OutgoingBlobState {
   fn drop(&mut self) {
-    if let OutgoingSink::StreamingIdle { writer, store, .. } = std::mem::replace(&mut self.sink, OutgoingSink::Done) {
-      store.spawn_blocking_drop(writer);
-    }
+    self.drop_idle_writer();
   }
 }
 
 impl OutgoingBlobState {
+  fn drop_idle_writer(&mut self) {
+    if let OutgoingSink::StreamingIdle { writer, store, .. } = std::mem::replace(&mut self.sink, OutgoingSink::Done) {
+      store.spawn_blocking_drop(writer);
+    }
+  }
   fn new(budget: &HostHeapBudget, max_payload_bytes: usize) -> Self {
     Self {
       sink: OutgoingSink::PreBuffered { chunks: Vec::new(), reservation: budget.empty_reservation(), cap: ByteCapTracker::new(Some(max_payload_bytes)) },
@@ -87,9 +90,7 @@ impl OutgoingBlobState {
     if self.error.is_none() {
       self.error = Some(msg);
     }
-    if let OutgoingSink::StreamingIdle { writer, store, .. } = std::mem::replace(&mut self.sink, OutgoingSink::Done) {
-      store.spawn_blocking_drop(writer);
-    }
+    self.drop_idle_writer();
   }
   fn abort_err(&mut self, msg: impl Into<String>) -> StreamError {
     let msg = msg.into();
@@ -311,9 +312,7 @@ impl Drop for BlobOutputStream {
     g.stream_open = false;
     if g.outgoing_dropped {
       g.finished = true;
-      if let OutgoingSink::StreamingIdle { writer, store, .. } = std::mem::replace(&mut g.sink, OutgoingSink::Done) {
-        store.spawn_blocking_drop(writer);
-      }
+      g.drop_idle_writer();
     }
   }
 }
@@ -413,8 +412,14 @@ impl OutputStream for BlobOutputStream {
           Ok(permit) => {
             tokio::task::spawn_blocking(move || {
               let (_permit, _chunk_res) = (permit, chunk_res);
-              let r = writer.write_chunk(&bytes);
-              complete_blocking_write(&state_arc, &store_bg, &write_done, Ok((writer, r)));
+              let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let r = writer.write_chunk(&bytes);
+                (writer, r)
+              })) {
+                Ok(pair) => Ok(pair),
+                Err(_) => Err("blobstore write task panicked".to_owned()),
+              };
+              complete_blocking_write(&state_arc, &store_bg, &write_done, outcome);
             });
           }
           Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -487,15 +492,10 @@ struct LazyBlobObjectId {
 }
 
 fn lift_object_id(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, id: &LazyBlobObjectId) -> wasmtime::Result<Result<BlobObjectId, String>> {
-  let container = match lift_bounded_str(store, &id.container, "blob container name")? {
-    Ok(c) => c,
-    Err(e) => return Ok(Err(e)),
-  };
-  let object = match lift_bounded_str(store, &id.object, "blob object name")? {
-    Ok(o) => o,
-    Err(e) => return Ok(Err(e)),
-  };
-  Ok(Ok(BlobObjectId { container, object }))
+  Ok(match (lift_bounded_str(store, &id.container, "blob container name")?, lift_bounded_str(store, &id.object, "blob object name")?) {
+    (Ok(container), Ok(object)) => Ok(BlobObjectId { container, object }),
+    (Err(e), _) | (_, Err(e)) => Err(e),
+  })
 }
 
 fn resolve_store_and_container(state: &WasmStoreState, container: &str) -> Result<BlobStore, String> {
@@ -835,7 +835,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         if out.is_empty() {
           let _ = cap.try_advance(name.len());
         }
-        out.push(name.clone());
+        out.push(std::mem::take(&mut stream.names[stream.cursor]));
         stream.cursor += 1;
       }
       let end = stream.cursor >= stream.names.len();

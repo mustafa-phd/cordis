@@ -4,9 +4,9 @@ pub use cordis_integrity::{
   AttestationValue, DsseEnvelope, DsseSignature, InTotoStatement, KeyRoles, MAX_DSSE_ENVELOPE_BYTES, ResourceDescriptor, SignedEnvelope, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder,
   SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, TrustStore,
 };
-use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, MlDsa65PublicKey, blake3_hash, sidecar_path_for};
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, MlDsa65SecretKey, PostcardCodec};
+use cordis_integrity::{ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65SecretKey, PostcardCodec};
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -244,7 +244,7 @@ fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError
     other => sig_err(other),
   })
 }
-fn resolve_wasm_plugin_key<'a>(store: &'a TrustStore, key_id: &Blake3Hash, target_path: Option<&str>, now_unix_secs: u64) -> Result<&'a cordis_integrity::MlDsa65PublicKey, IntegrityError> {
+fn resolve_wasm_plugin_key<'a>(store: &'a TrustStore, key_id: &Blake3Hash, target_path: Option<&str>, now_unix_secs: u64) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
   if store.delegations_len() > 0
     && let Some(target) = target_path.filter(|s| !s.is_empty())
   {
@@ -405,29 +405,23 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
   let target_path = expected.name.or(expected.manifest_name).or(env.body.plugin_name.as_deref());
-  let verify_direct = || {
-    if store.delegations_len() > 0
-      && let Some(target) = target_path.filter(|s| !s.is_empty())
-    {
-      store.resolve_key_for_role_and_path_at(&env.key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
-    }
-    env
-      .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
-      .map_err(|err| map_trust_store_err(err, env.key_id))
-  };
+  let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {
     let key = verified_sig_cache_key(env);
-    let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
     if cordis_core::lock::lock(cache).get(&key).is_none() {
       pk.verify_strict(key.1.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|err| map_trust_store_err(err, env.key_id))?;
       cordis_core::lock::lock(cache).insert(key, ());
     }
   } else {
-    verify_direct()?;
+    let payload = wasm_envelope_signing_payload(env.version, &env.key_id, &env.body);
+    pk.verify_strict(payload.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|err| map_trust_store_err(err, env.key_id))?;
   }
   #[cfg(target_arch = "wasm32")]
-  verify_direct()?;
+  {
+    let payload = wasm_envelope_signing_payload(env.version, &env.key_id, &env.body);
+    pk.verify_strict(payload.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|err| map_trust_store_err(err, env.key_id))?;
+  }
   check_validity_window_at(env.key_id, env.body.not_before, env.body.expires_at, now_unix_secs)?;
   if let Some(exp) = expected.name.filter(|&e| env.body.plugin_name.as_deref() != Some(e)) {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });

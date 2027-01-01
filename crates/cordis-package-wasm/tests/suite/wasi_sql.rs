@@ -489,3 +489,342 @@ async fn wasi_sql_component_executes_queries_transactions_auto_rollback_and_caps
   tokio::task::yield_now().await;
   assert!(backend.close_count.load(Ordering::Acquire) >= 6);
 }
+
+/// Builds a component that tests lazy parameter lifting bounds:
+/// - `on-call("many", _)`: passes 16 Null params (exceeding `max_params = 4`).
+/// - `on-call("alias_text", _)`: passes 8 Text params all aliasing the same 1024-byte slice in guest memory (8192 logical bytes).
+/// - `on-call("tx_retry_commit", _)`: begins tx, commits twice (1st fails, 2nd succeeds).
+/// - `on-call("tx_fail_commit_drop", _)`: begins tx, attempts commit (fails), then drops tx handle (must auto-rollback).
+fn build_wasi_sql_hardening_component() -> Vec<u8> {
+  let mem = mem_mod_wat(
+    4,
+    32768,
+    r#"
+      (data (i32.const 4096) "app")
+      (data (i32.const 4112) "SELECT 1")
+      (data (i32.const 4128) "ok")
+      (data (i32.const 4144) "timeout")
+      (data (i32.const 4160) "many")
+      (data (i32.const 4176) "alias_text")
+      (data (i32.const 4192) "tx_retry_commit")
+      (data (i32.const 4224) "tx_fail_commit_drop")
+    "#,
+  );
+  let wat = format!(
+    r#"(component
+      (import "cordis:sql/store@0.1.0" (instance $sql
+        (type $err-def (variant
+          (case "access-denied" string)
+          (case "invalid-query" string)
+          (case "timeout")
+          (case "connection" string)
+          (case "limit-exceeded" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (type $val-def (variant
+          (case "null")
+          (case "bool" bool)
+          (case "s64" s64)
+          (case "f64" f64)
+          (case "text" string)
+          (case "blob" (list u8))
+        ))
+        (export "sql-value" (type $val (eq $val-def)))
+        (type $col-def (record (field "name" string) (field "type-name" string)))
+        (export "column" (type $col (eq $col-def)))
+        (type $rs-def (record (field "columns" (list $col)) (field "rows" (list (list $val)))))
+        (export "row-set" (type $rs (eq $rs-def)))
+        (export "transaction" (type $tx (sub resource)))
+        (export "connection" (type $conn (sub resource)))
+        (export "open" (func (param "database" string) (result (result (own $conn) (error $err)))))
+        (export "[method]connection.query" (func (param "self" (borrow $conn)) (param "sql" string) (param "params" (list $val)) (result (result $rs (error $err)))))
+        (export "[method]connection.begin" (func (param "self" (borrow $conn)) (result (result (own $tx) (error $err)))))
+        (export "[method]transaction.commit" (func (param "self" (borrow $tx)) (result (result (error $err)))))
+      ))
+      (alias export $sql "connection" (type $conn-t))
+      (alias export $sql "transaction" (type $tx-t))
+      {mem}
+      (core func $open-f (canon lower (func $sql "open") (memory $memory) (realloc $realloc)))
+      (core func $conn-query-f (canon lower (func $sql "[method]connection.query") (memory $memory) (realloc $realloc)))
+      (core func $conn-begin-f (canon lower (func $sql "[method]connection.begin") (memory $memory) (realloc $realloc)))
+      (core func $tx-commit-f (canon lower (func $sql "[method]transaction.commit") (memory $memory) (realloc $realloc)))
+      (core func $conn-drop-f (canon resource.drop $conn-t))
+      (core func $tx-drop-f (canon resource.drop $tx-t))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "s" "open" (func $open (param i32 i32 i32)))
+        (import "s" "conn_query" (func $conn_query (param i32 i32 i32 i32 i32 i32)))
+        (import "s" "conn_begin" (func $conn_begin (param i32 i32)))
+        (import "s" "tx_commit" (func $tx_commit (param i32 i32)))
+        (import "s" "conn_drop" (func $conn_drop (param i32)))
+        (import "s" "tx_drop" (func $tx_drop (param i32)))
+
+        (func $eq (param $a i32) (param $alen i32) (param $b i32) (param $blen i32) (result i32)
+          (local $i i32)
+          (if (i32.ne (local.get $alen) (local.get $blen)) (then (return (i32.const 0))))
+          (block $done
+            (loop $lp
+              (br_if $done (i32.ge_u (local.get $i) (local.get $alen)))
+              (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $i))) (i32.load8_u (i32.add (local.get $b) (local.get $i))))
+                (then (return (i32.const 0))))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br $lp)))
+          (i32.const 1))
+
+        (func $ret_ok (result i32)
+          (i32.store8 (i32.const 8192) (i32.const 0))
+          (i32.store (i32.const 8196) (i32.const 4128))
+          (i32.store (i32.const 8200) (i32.const 2))
+          (i32.const 8192))
+
+        (func $ret_sql_err (param $err_ptr i32) (result i32)
+          (i32.store8 (i32.const 8192) (i32.const 1))
+          (if (i32.eq (i32.load8_u (local.get $err_ptr)) (i32.const 2))
+            (then
+              (i32.store (i32.const 8196) (i32.const 4144))
+              (i32.store (i32.const 8200) (i32.const 7)))
+            (else
+              (i32.store (i32.const 8196) (i32.load (i32.add (local.get $err_ptr) (i32.const 4))))
+              (i32.store (i32.const 8200) (i32.load (i32.add (local.get $err_ptr) (i32.const 8))))))
+          (i32.const 8192))
+
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $conn i32) (local $tx i32) (local $i i32) (local $off i32)
+          (call $open (i32.const 4096) (i32.const 3) (i32.const 12288))
+          (if (i32.ne (i32.load8_u (i32.const 12288)) (i32.const 0))
+            (then (return (call $ret_sql_err (i32.const 12292)))))
+          (local.set $conn (i32.load (i32.const 12292)))
+
+          ;; method == "many": 16 Null params
+          (if (call $eq (local.get $mp) (local.get $ml) (i32.const 4160) (i32.const 4))
+            (then
+              (memory.fill (i32.const 16384) (i32.const 0) (i32.const 256))
+              (call $conn_query (local.get $conn) (i32.const 4112) (i32.const 8) (i32.const 16384) (i32.const 16) (i32.const 12384))
+              (call $conn_drop (local.get $conn))
+              (if (i32.ne (i32.load8_u (i32.const 12384)) (i32.const 0))
+                (then (return (call $ret_sql_err (i32.const 12388)))))
+              (return (call $ret_ok))))
+
+          ;; method == "alias_text": 8 Text params all pointing at 20480 (1024 'A' bytes)
+          (if (call $eq (local.get $mp) (local.get $ml) (i32.const 4176) (i32.const 10))
+            (then
+              (memory.fill (i32.const 20480) (i32.const 65) (i32.const 1024))
+              (local.set $i (i32.const 0))
+              (block $done
+                (loop $lp
+                  (br_if $done (i32.ge_u (local.get $i) (i32.const 8)))
+                  (local.set $off (i32.add (i32.const 16384) (i32.mul (local.get $i) (i32.const 16))))
+                  (i32.store8 (local.get $off) (i32.const 4))
+                  (i32.store (i32.add (local.get $off) (i32.const 8)) (i32.const 20480))
+                  (i32.store (i32.add (local.get $off) (i32.const 12)) (i32.const 1024))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp)))
+              (call $conn_query (local.get $conn) (i32.const 4112) (i32.const 8) (i32.const 16384) (i32.const 8) (i32.const 12384))
+              (call $conn_drop (local.get $conn))
+              (if (i32.ne (i32.load8_u (i32.const 12384)) (i32.const 0))
+                (then (return (call $ret_sql_err (i32.const 12388)))))
+              (return (call $ret_ok))))
+
+          ;; method == "tx_retry_commit": 1st commit fails, 2nd commit succeeds
+          (if (call $eq (local.get $mp) (local.get $ml) (i32.const 4192) (i32.const 15))
+            (then
+              (call $conn_begin (local.get $conn) (i32.const 12320))
+              (local.set $tx (i32.load (i32.const 12324)))
+              (call $tx_commit (local.get $tx) (i32.const 12416))
+              (if (i32.eq (i32.load8_u (i32.const 12416)) (i32.const 0))
+                (then (unreachable)))
+              (call $tx_commit (local.get $tx) (i32.const 12416))
+              (call $tx_drop (local.get $tx))
+              (call $conn_drop (local.get $conn))
+              (if (i32.ne (i32.load8_u (i32.const 12416)) (i32.const 0))
+                (then (return (call $ret_sql_err (i32.const 12420)))))
+              (return (call $ret_ok))))
+
+          ;; method == "tx_fail_commit_drop": 1st commit fails, then drop tx -> must auto-rollback
+          (if (call $eq (local.get $mp) (local.get $ml) (i32.const 4224) (i32.const 19))
+            (then
+              (call $conn_begin (local.get $conn) (i32.const 12320))
+              (local.set $tx (i32.load (i32.const 12324)))
+              (call $tx_commit (local.get $tx) (i32.const 12416))
+              (call $tx_drop (local.get $tx))
+              (call $conn_drop (local.get $conn))
+              (if (i32.ne (i32.load8_u (i32.const 12416)) (i32.const 0))
+                (then (return (call $ret_sql_err (i32.const 12420)))))
+              (return (call $ret_ok))))
+
+          (call $conn_drop (local.get $conn))
+          (call $ret_ok))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "s" (instance
+          (export "open" (func $open-f))
+          (export "conn_query" (func $conn-query-f))
+          (export "conn_begin" (func $conn-begin-f))
+          (export "tx_commit" (func $tx-commit-f))
+          (export "conn_drop" (func $conn-drop-f))
+          (export "tx_drop" (func $tx-drop-f))
+        ))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  wat::parse_str(&wat).expect("valid hardening cordis:sql WAT component")
+}
+
+#[tokio::test]
+async fn wasi_sql_lazy_param_bounds_and_aliased_amplification_rejected_before_copy() {
+  let backend = InMemorySqlBackend::new();
+  let sql_store = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_params(4));
+  let limits = WasmResourceLimits { max_payload_bytes: 2048, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_sql_store(sql_store).with_allowed_sql_databases(["app"]);
+
+  let wasm = build_wasi_sql_hardening_component();
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "sql-bounds", wasm).await.expect("mount sql-bounds");
+
+  // 1. Excess param count rejected before lifting elements.
+  let err = handle.call_service("sql", "many", Vec::new()).await.expect_err("16 params must exceed max_params=4");
+  assert!(err.to_string().contains("exceeds maximum allowed"), "unexpected err: {err}");
+
+  // 2. Aliased oversized text params (8 * 1024 = 8192B > max_payload_bytes=2048B) rejected before copying.
+  let sql_store_wide = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_params(16));
+  let loader_wide = permissive_loader(WasmResourceLimits { max_payload_bytes: 2048, ..WasmResourceLimits::default() }).with_sql_store(sql_store_wide).with_allowed_sql_databases(["app"]);
+  let (fiber2, handle2) = mount_loaded(&ctx, &loader_wide, "sql-alias", build_wasi_sql_hardening_component()).await.expect("mount sql-alias");
+  let err2 = handle2.call_service("sql", "alias_text", Vec::new()).await.expect_err("aliased 8KiB params must exceed 2KiB payload cap");
+  assert!(err2.to_string().contains("exceeds maximum allowed"), "unexpected err: {err2}");
+
+  // 3. Tight host heap budget rejects before lifting.
+  let sql_store_heap = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_params(16));
+  let loader_heap = permissive_loader(WasmResourceLimits { max_payload_bytes: 65_536, max_wasi_http_host_bytes: 2048, ..WasmResourceLimits::default() })
+    .with_sql_store(sql_store_heap)
+    .with_allowed_sql_databases(["app"]);
+  let (fiber3, handle3) = mount_loaded(&ctx, &loader_heap, "sql-heap", build_wasi_sql_hardening_component()).await.expect("mount sql-heap");
+  let err3 = handle3.call_service("sql", "alias_text", Vec::new()).await.expect_err("aliased 8KiB params must exceed 2KiB host heap budget");
+  assert!(err3.to_string().contains("heap") || err3.to_string().contains("exceeds") || err3.to_string().contains("limit"), "unexpected err: {err3}");
+
+  let _ = fiber.dispose().await;
+  let _ = fiber2.dispose().await;
+  let _ = fiber3.dispose().await;
+}
+
+#[tokio::test]
+async fn wasi_sql_transaction_failed_commit_remains_retryable_and_auto_rolls_back_on_drop() {
+  struct FlakyCommitBackend {
+    fail_commits_remaining: AtomicUsize,
+    commit_ok: AtomicUsize,
+    rollback_count: AtomicUsize,
+    next_id: AtomicUsize,
+  }
+  impl SqlBackend for FlakyCommitBackend {
+    fn open<'a>(&'a self, _database: &'a str) -> SqlFuture<'a, String> {
+      let id = format!("c-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+      Box::pin(async move { Ok(id) })
+    }
+    fn close_connection<'a>(&'a self, _connection_id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+    fn query<'a>(&'a self, _connection_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      Box::pin(async { Ok(SqlRowSet::default()) })
+    }
+    fn execute<'a>(&'a self, _connection_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async { Ok(SqlExecuteResult::default()) })
+    }
+    fn begin<'a>(&'a self, _connection_id: &'a str) -> SqlFuture<'a, String> {
+      let id = format!("tx-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+      Box::pin(async move { Ok(id) })
+    }
+    fn tx_query<'a>(&'a self, _tx_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      Box::pin(async { Ok(SqlRowSet::default()) })
+    }
+    fn tx_execute<'a>(&'a self, _tx_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async { Ok(SqlExecuteResult::default()) })
+    }
+    fn commit<'a>(&'a self, _tx_id: &'a str) -> SqlFuture<'a, ()> {
+      let rem = self.fail_commits_remaining.load(Ordering::Acquire);
+      if rem > 0 {
+        self.fail_commits_remaining.fetch_sub(1, Ordering::AcqRel);
+        Box::pin(async { Err(SqlError::Connection("transient commit failure".into())) })
+      } else {
+        self.commit_ok.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async { Ok(()) })
+      }
+    }
+    fn rollback<'a>(&'a self, _tx_id: &'a str) -> SqlFuture<'a, ()> {
+      self.rollback_count.fetch_add(1, Ordering::AcqRel);
+      Box::pin(async { Ok(()) })
+    }
+  }
+
+  let backend = Arc::new(FlakyCommitBackend { fail_commits_remaining: AtomicUsize::new(1), commit_ok: AtomicUsize::new(0), rollback_count: AtomicUsize::new(0), next_id: AtomicUsize::new(1) });
+  let store = SqlStore::new(Arc::clone(&backend) as Arc<dyn SqlBackend>);
+  let loader = permissive_loader(WasmResourceLimits::default()).with_sql_store(store).with_allowed_sql_databases(["app"]);
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "sql-flaky", build_wasi_sql_hardening_component()).await.expect("mount sql-flaky");
+
+  // 1. First commit fails transiently; second commit succeeds because entry.finished was NOT prematurely set.
+  let ok = handle.call_service("sql", "tx_retry_commit", Vec::new()).await.expect("retry commit must succeed");
+  assert_eq!(ok, b"ok");
+  assert_eq!(backend.commit_ok.load(Ordering::Acquire), 1);
+  assert_eq!(backend.rollback_count.load(Ordering::Acquire), 0);
+
+  // 2. When commit fails and guest drops tx without retrying, Drop must auto-rollback.
+  backend.fail_commits_remaining.store(1, Ordering::Release);
+  let err = handle.call_service("sql", "tx_fail_commit_drop", Vec::new()).await.expect_err("failed commit returns error");
+  assert!(err.to_string().contains("transient commit failure"), "unexpected err: {err}");
+  tokio::task::yield_now().await;
+  assert_eq!(backend.rollback_count.load(Ordering::Acquire), 1);
+
+  let _ = fiber.dispose().await;
+}
+
+#[test]
+fn wasi_sql_non_tokio_drop_and_single_deadline_under_semaphore_contention() {
+  let backend = InMemorySqlBackend::new();
+  let store = SqlStore::with_quotas(Arc::clone(&backend) as Arc<dyn SqlBackend>, SqlQuotaConfig::default().with_max_concurrent_queries(1).with_query_timeout_ms(25));
+
+  // 1. Single-deadline timeout under semaphore contention: holding the single permit causes a second
+  //    query to time out within a single deadline window (not 2x).
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+  rt.block_on(async {
+    let conn1 = store.open("app").await.expect("open 1");
+    let conn2 = store.open("app").await.expect("open 2");
+    let store1 = store.clone();
+    let store2 = store.clone();
+    let c1 = conn1.clone();
+    let c2 = conn2.clone();
+    let h1 = tokio::spawn(async move { store1.query(&c1, "SELECT_HANG", &[]).await });
+    tokio::task::yield_now().await;
+    let t0 = std::time::Instant::now();
+    let res2 = store2.query(&c2, "SELECT_BY_NAME", &[SqlValue::Text("alice".into())]).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(res2, Err(SqlError::Timeout));
+    assert!(elapsed < std::time::Duration::from_millis(200), "single deadline should not double-wait: {elapsed:?}");
+    let _ = h1.await;
+  });
+
+  // 2. Dropping a loaded component / store outside any Tokio runtime (and after runtime shutdown) must not panic.
+  let loader = permissive_loader(WasmResourceLimits::default()).with_sql_store(store.clone()).with_allowed_sql_databases(["app"]);
+  let wasm = build_wasi_sql_component();
+  let (ctx, fiber, handle) = rt.block_on(async {
+    let ctx = Context::new();
+    let (fiber, handle) = mount_loaded(&ctx, &loader, "sql-drop-rt", wasm).await.expect("mount");
+    let _ = handle.call_service("sql", "exec_query", Vec::new()).await.expect("exec_query");
+    (ctx, fiber, handle)
+  });
+  drop(rt);
+  std::thread::spawn(move || {
+    drop(handle);
+    drop(fiber);
+    drop(ctx);
+  })
+  .join()
+  .expect("dropping SQL handles on non-Tokio thread after runtime shutdown must not panic");
+}

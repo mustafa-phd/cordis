@@ -200,6 +200,23 @@ impl<V> TopicTrie<V> {
   }
 
   #[cfg(feature = "wasi-cloud")]
+  fn remove_in_child(child: &mut TrieNode<V>, rest: Option<&str>, f: impl FnOnce(&mut V) -> bool) -> (bool, bool) {
+    match rest {
+      Some(next) => Self::remove_wildcard(child, next, f),
+      None => {
+        let mut removed = false;
+        if let Some(val) = child.value.as_mut()
+          && f(val)
+        {
+          child.value = None;
+          removed = true;
+        }
+        (removed, child.is_empty())
+      }
+    }
+  }
+
+  #[cfg(feature = "wasi-cloud")]
   fn remove_wildcard(node: &mut TrieNode<V>, remaining: &str, f: impl FnOnce(&mut V) -> bool) -> (bool, bool) {
     let (seg, rest) = split_first_segment(remaining);
     let mut removed = false;
@@ -212,43 +229,15 @@ impl<V> TopicTrie<V> {
       }
     } else if seg == "*" {
       if let Some(star) = node.star.as_deref_mut() {
-        let child_empty = match rest {
-          Some(next) => {
-            let (r, empty) = Self::remove_wildcard(star, next, f);
-            removed = r;
-            empty
-          }
-          None => {
-            if let Some(val) = star.value.as_mut()
-              && f(val)
-            {
-              star.value = None;
-              removed = true;
-            }
-            star.is_empty()
-          }
-        };
+        let (r, child_empty) = Self::remove_in_child(star, rest, f);
+        removed = r;
         if child_empty {
           node.star = None;
         }
       }
     } else if let Some(child) = node.children.get_mut(seg) {
-      let child_empty = match rest {
-        Some(next) => {
-          let (r, empty) = Self::remove_wildcard(child, next, f);
-          removed = r;
-          empty
-        }
-        None => {
-          if let Some(val) = child.value.as_mut()
-            && f(val)
-          {
-            child.value = None;
-            removed = true;
-          }
-          child.is_empty()
-        }
-      };
+      let (r, child_empty) = Self::remove_in_child(child, rest, f);
+      removed = r;
       if child_empty {
         node.children.remove(seg);
       }
@@ -365,32 +354,11 @@ impl<V> TopicTrie<V> {
       f(buf.as_str());
     }
     if node.gt.is_some() {
-      let prev = buf.len();
-      if prev > 0 {
-        buf.push('.');
-      }
-      buf.push('>');
+      let prev = Self::push_seg(buf, ">");
       f(buf.as_str());
       buf.truncate(prev);
     }
-    if let Some(star) = node.star.as_deref() {
-      let prev = buf.len();
-      if prev > 0 {
-        buf.push('.');
-      }
-      buf.push('*');
-      Self::collect_wildcard_patterns(star, buf, f);
-      buf.truncate(prev);
-    }
-    for (seg, child) in &node.children {
-      let prev = buf.len();
-      if prev > 0 {
-        buf.push('.');
-      }
-      buf.push_str(seg);
-      Self::collect_wildcard_patterns(child, buf, f);
-      buf.truncate(prev);
-    }
+    Self::collect_non_terminal_wildcards(node, buf, f);
   }
   pub(crate) fn intersect_wildcards(&self, other: &Self, mut f: impl FnMut(&str)) {
     if self.wildcard_count == 0 || other.wildcard_count == 0 {
@@ -458,21 +426,12 @@ impl<V> TopicTrie<V> {
         buf.truncate(prev);
       }
     }
-    if a.children.len() <= b.children.len() {
-      for (seg, ca) in &a.children {
-        if let Some(cb) = b.children.get(seg) {
-          let prev = Self::push_seg(buf, seg);
-          Self::intersect_nodes(ca, cb, buf, f);
-          buf.truncate(prev);
-        }
-      }
-    } else {
-      for (seg, cb) in &b.children {
-        if let Some(ca) = a.children.get(seg) {
-          let prev = Self::push_seg(buf, seg);
-          Self::intersect_nodes(ca, cb, buf, f);
-          buf.truncate(prev);
-        }
+    let (smaller, larger) = if a.children.len() <= b.children.len() { (&a.children, &b.children) } else { (&b.children, &a.children) };
+    for (seg, cs) in smaller {
+      if let Some(cl) = larger.get(seg) {
+        let prev = Self::push_seg(buf, seg);
+        Self::intersect_nodes(cs, cl, buf, f);
+        buf.truncate(prev);
       }
     }
   }

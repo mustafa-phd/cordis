@@ -3618,3 +3618,108 @@ fn blob_backends_read_chunk_bytes_zero_copy_and_exact_streaming() {
   }
   assert_eq!(fs_out, payload);
 }
+
+#[test]
+fn fs_blob_batch_delete_objects_partial_errors_and_cached_handle_cleanup() {
+  let tmp = TempDir::new("fs-blob-batch-del");
+  let fs = FsBlobBackend::open(tmp.path()).expect("open fs backend");
+  fs.create_container("b").expect("create b");
+  for i in 0..8 {
+    let mut w = fs.begin_write("b", &format!("obj-{i}.bin")).expect("begin write");
+    w.write_chunk(&vec![i as u8; 1024]).expect("write");
+    w.finish().expect("finish");
+  }
+  assert_eq!(fs.total_objects(), 8);
+  assert_eq!(fs.total_bytes(), 8 * 1024);
+
+  // Batch delete existing + missing + valid objects in one call.
+  fs.delete_objects("b", &["obj-0.bin".into(), "missing.bin".into(), "obj-1.bin".into(), "obj-2.bin".into()]).expect("batch delete");
+  assert_eq!(fs.total_objects(), 5);
+  assert_eq!(fs.total_bytes(), 5 * 1024);
+  assert!(!fs.has_object("b", "obj-0.bin").unwrap());
+  assert!(fs.has_object("b", "obj-3.bin").unwrap());
+
+  // Invalid object name in batch fails cleanly without corrupting quotas.
+  let err = fs.delete_objects("b", &["obj-3.bin".into(), "../escape".into()]).expect_err("invalid name must fail");
+  assert!(!err.is_empty());
+  assert_eq!(fs.total_objects(), 4);
+  assert_eq!(fs.total_bytes(), 4 * 1024);
+
+  // Delete container drops cached CapDir handle and allows clean recreation.
+  fs.delete_container("b").expect("delete b");
+  assert_eq!(fs.total_objects(), 0);
+  assert_eq!(fs.total_bytes(), 0);
+  fs.create_container("b").expect("recreate b");
+  let mut w = fs.begin_write("b", "fresh.bin").expect("write fresh");
+  w.write_chunk(b"fresh").expect("chunk");
+  w.finish().expect("finish fresh");
+  assert_eq!(fs.total_objects(), 1);
+  assert_eq!(fs.total_bytes(), 5);
+}
+
+#[tokio::test]
+async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_finish() {
+  struct PanickingWriter;
+  impl cordis_package_wasm::BlobWriteStream for PanickingWriter {
+    fn write_chunk(&mut self, _chunk: &[u8]) -> Result<(), String> {
+      panic!("simulated backend writer panic");
+    }
+    fn finish(self: Box<Self>) -> Result<(), String> {
+      Ok(())
+    }
+  }
+  struct PanickingBackend;
+  impl cordis_package_wasm::BlobBackend for PanickingBackend {
+    fn create_container(&self, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn container_exists(&self, _name: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn delete_container(&self, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn get_container_info(&self, name: &str) -> Result<cordis_package_wasm::BlobContainerMetadata, String> {
+      Ok(cordis_package_wasm::BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
+    }
+    fn has_object(&self, _container: &str, _name: &str) -> Result<bool, String> {
+      Ok(false)
+    }
+    fn object_info(&self, container: &str, name: &str) -> Result<cordis_package_wasm::BlobObjectMetadata, String> {
+      Ok(cordis_package_wasm::BlobObjectMetadata { name: name.to_owned(), container: container.to_owned(), created_at: 0, size: 0 })
+    }
+    fn list_objects(&self, _container: &str) -> Result<Vec<String>, String> {
+      Ok(Vec::new())
+    }
+    fn delete_object(&self, _container: &str, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn clear(&self, _container: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn copy_object(&self, _src: &cordis_package_wasm::BlobObjectId, _dest: &cordis_package_wasm::BlobObjectId) -> Result<(), String> {
+      Ok(())
+    }
+    fn move_object(&self, _src: &cordis_package_wasm::BlobObjectId, _dest: &cordis_package_wasm::BlobObjectId) -> Result<(), String> {
+      Ok(())
+    }
+    fn begin_write(&self, _container: &str, _name: &str) -> Result<Box<dyn cordis_package_wasm::BlobWriteStream>, String> {
+      Ok(Box::new(PanickingWriter))
+    }
+    fn open_read(&self, _container: &str, _name: &str, _start: u64, _end: u64) -> Result<Box<dyn cordis_package_wasm::BlobReadStream>, String> {
+      Err("unsupported".into())
+    }
+  }
+
+  let store = BlobStore::with_backend(PanickingBackend);
+  let loader = permissive_loader(WasmResourceLimits::default()).with_blob_store(store).with_allowed_blob_containers(["c"]);
+  let wasm = build_wasi_blobstore_component();
+  let ctx = Context::new();
+  let (fiber, handle) = mount_loaded(&ctx, &loader, "panic-blob", wasm).await.expect("mount panic-blob");
+  let res = tokio::time::timeout(std::time::Duration::from_secs(5), handle.call_service("s", "put", enc_put("c", "k", b"boom")))
+    .await
+    .expect("must not deadlock on writer panic")
+    .expect("guest call returns encoded result");
+  assert_ne!(res, vec![0], "panicking writer must surface an error, not Ok");
+  let _ = fiber.dispose().await;
+}

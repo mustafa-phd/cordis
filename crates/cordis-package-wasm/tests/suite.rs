@@ -52,6 +52,9 @@ mod wasi_http_proxy;
 #[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_messaging.rs"]
 mod wasi_messaging;
+#[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
+#[path = "suite/wasi_otlp.rs"]
+mod wasi_otlp;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_sockets.rs"]
 mod wasi_sockets;
