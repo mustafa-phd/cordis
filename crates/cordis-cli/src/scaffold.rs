@@ -52,8 +52,10 @@ pub enum BuiltinTemplate {
   WasmPlugin,
   WasiHttp,
   WasiCloud,
+  WasiMessagingHandler,
 }
-pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
+pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] =
+  &[BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud, BuiltinTemplate::WasiMessagingHandler];
 macro_rules! common_tpl_files {
   ($dir:literal, $toolchain:literal, $($extra:expr),* $(,)?) => {
     &[
@@ -97,6 +99,11 @@ const META: &[(&str, &str, &[TemplateFile])] = &[
     "wasi-cloud",
     "Cordis Rust WASI Cloud plugin (cordis:wasi-cloud, wasm32-wasip2, keyvalue/config/logging)",
     common_tpl_files!("wasi-cloud", "shared/wasm-rust-toolchain.toml", tf("tests/cloud_tests.rs", include_str!("../templates/wasi-cloud/tests/cloud_tests.rs")),),
+  ),
+  (
+    "wasi-messaging-handler",
+    "Cordis Rust WASI Messaging handler plugin (wasi:messaging/incoming-handler, wasm32-wasip2)",
+    common_tpl_files!("wasi-messaging-handler", "shared/wasm-rust-toolchain.toml", tf("tests/messaging_tests.rs", include_str!("../templates/wasi-messaging-handler/tests/messaging_tests.rs")),),
   ),
 ];
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,7 +149,10 @@ fn polyglot_cordis_yml(lang: PluginLang, tpl: BuiltinTemplate) -> String {
       "# Cordis {label} WASI HTTP proxy plugin ({{{{project_name}}}}, wasi:http/proxy)\n- id: server\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 5140\n\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-http\n  profile: {prof}\n  routes:\n    - method: GET\n      path: /\n    - method: GET\n      path: /health\n"
     ),
     BuiltinTemplate::WasiCloud => format!(
-      "# Cordis {label} WASI Cloud plugin ({{{{project_name}}}}, cordis:wasi-cloud)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-cloud\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n"
+      "# Cordis {label} WASI Cloud plugin ({{{{project_name}}}}, cordis:wasi-cloud)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-cloud\n  profile: {prof}\n  allowed_provides: [{{{{project_name}}}}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n  allowed_messaging_topics:\n    - events.>\n"
+    ),
+    BuiltinTemplate::WasiMessagingHandler => format!(
+      "# Cordis {label} WASI Messaging handler plugin ({{{{project_name}}}}, wasi:messaging/incoming-handler)\n- id: {{{{project_name}}}}\n  name: ./build/{{{{crate_name}}}}.wasm\n  source: .\n  toolchain: {tc}\n  world: wasi-messaging-handler\n  profile: {prof}\n  allowed_messaging_topics:\n    - jobs.echo\n  messaging_topics:\n    - jobs.echo\n"
     ),
     BuiltinTemplate::RustApp => String::new(),
   }
@@ -154,6 +164,7 @@ fn polyglot_readme(lang: PluginLang, tpl: BuiltinTemplate) -> String {
     BuiltinTemplate::WasmPlugin => ("WASM", "cordis:plugin@1.0.0"),
     BuiltinTemplate::WasiHttp => ("WASI HTTP", "wasi:http/proxy"),
     BuiltinTemplate::WasiCloud => ("WASI Cloud", "cordis:wasi-cloud"),
+    BuiltinTemplate::WasiMessagingHandler => ("WASI Messaging Handler", "wasi:messaging/incoming-handler"),
     BuiltinTemplate::RustApp => ("", ""),
   };
   let npm = if has_npm { "npm install\n" } else { "" };
@@ -275,6 +286,26 @@ fn push_polyglot_src_files(lang: PluginLang, tpl: BuiltinTemplate, out: &mut Vec
     (BuiltinTemplate::WasiCloud, PluginLang::Python) => {
       &[tf("pyproject.toml", SHARED_PYPROJECT_TOML), tf("app.py", "from wasi_cloud.imports import logging\n\nlogging.log(logging.Level.INFO, \"{{project_name}}\", \"initialized\")\n")]
     }
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::C) => &[tf(
+      "src/plugin.c",
+      "#include \"wasi_messaging_handler.h\"\n\nbool exports_wasi_messaging_incoming_handler_handle(wasi_messaging_types_own_message_t msg, wasi_messaging_types_error_t *err) {\n  (void)err;\n  wasi_messaging_types_message_drop_own(msg);\n  return true;\n}\n",
+    )],
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::Cpp) => &[tf(
+      "src/plugin.cpp",
+      "extern \"C\" {\n#include \"wasi_messaging_handler.h\"\n}\n\nextern \"C\" bool exports_wasi_messaging_incoming_handler_handle(wasi_messaging_types_own_message_t msg, wasi_messaging_types_error_t *) {\n  wasi_messaging_types_message_drop_own(msg);\n  return true;\n}\n",
+    )],
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::Go) => &[
+      tf("go.mod", SHARED_GO_MOD),
+      tf("main.go", "package main\n\n// Implement wasi:messaging/incoming-handler using generated bindings from {{project_name}}/internal/gen/wasi/messaging/*.\nfunc main() {}\n"),
+    ],
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::Js) => &[tf("package.json", SHARED_JS_PACKAGE_JSON), tf("src/plugin.js", "export const incomingHandler = {\n  handle(_message) {},\n};\n")],
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::Ts) => {
+      &[tf("package.json", SHARED_TS_PACKAGE_JSON), tf("tsconfig.json", SHARED_TSCONFIG_JSON), tf("src/plugin.ts", "export const incomingHandler = {\n  handle(_message: unknown): void {},\n};\n")]
+    }
+    (BuiltinTemplate::WasiMessagingHandler, PluginLang::Python) => &[
+      tf("pyproject.toml", SHARED_PYPROJECT_TOML),
+      tf("app.py", "from wasi_messaging_handler import exports\n\nclass IncomingHandler(exports.IncomingHandler):\n    def handle(self, message):\n        del message\n"),
+    ],
     _ => &[],
   };
   out.extend_from_slice(files);
@@ -300,7 +331,7 @@ fn build_polyglot_files(lang: PluginLang, tpl: BuiltinTemplate) -> Vec<TemplateF
   out.push(tf("README.md", Box::leak(polyglot_readme(lang, tpl).into_boxed_str())));
   match tpl {
     BuiltinTemplate::WasiHttp => extend_wit_files(&mut out, CANONICAL_WASI_HTTP_WIT_FILES),
-    BuiltinTemplate::WasiCloud => extend_wit_files(&mut out, CANONICAL_WASI_CLOUD_WIT_FILES),
+    BuiltinTemplate::WasiCloud | BuiltinTemplate::WasiMessagingHandler => extend_wit_files(&mut out, CANONICAL_WASI_CLOUD_WIT_FILES),
     _ => {}
   }
   out
@@ -340,7 +371,7 @@ impl PluginLang {
     if self == Self::Rust || tpl == BuiltinTemplate::RustApp {
       return tpl.files();
     }
-    static CACHE: [[std::sync::OnceLock<Vec<TemplateFile>>; 6]; 3] = [const { [const { std::sync::OnceLock::new() }; 6] }; 3];
+    static CACHE: [[std::sync::OnceLock<Vec<TemplateFile>>; 6]; 4] = [const { [const { std::sync::OnceLock::new() }; 6] }; 4];
     CACHE[tpl as usize - 1][self as usize - 1].get_or_init(|| build_polyglot_files(self, tpl))
   }
 }
@@ -357,6 +388,7 @@ impl BuiltinTemplate {
       "wasm-plugin" => Some(Self::WasmPlugin),
       "wasi-http" | "wasi-http-plugin" => Some(Self::WasiHttp),
       "wasi-cloud" | "wasi-cloud-plugin" => Some(Self::WasiCloud),
+      "wasi-messaging-handler" | "wasi-messaging-handler-plugin" => Some(Self::WasiMessagingHandler),
       _ => None,
     }
   }
@@ -370,9 +402,11 @@ impl BuiltinTemplate {
     use std::sync::LazyLock;
     static WASI_HTTP_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(META[BuiltinTemplate::WasiHttp as usize].2, CANONICAL_WASI_HTTP_WIT_FILES));
     static WASI_CLOUD_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(META[BuiltinTemplate::WasiCloud as usize].2, CANONICAL_WASI_CLOUD_WIT_FILES));
+    static WASI_MESSAGING_HANDLER_ALL: LazyLock<Vec<TemplateFile>> = LazyLock::new(|| merge_wit_files(META[BuiltinTemplate::WasiMessagingHandler as usize].2, CANONICAL_WASI_CLOUD_WIT_FILES));
     match self {
       Self::WasiHttp => &WASI_HTTP_ALL,
       Self::WasiCloud => &WASI_CLOUD_ALL,
+      Self::WasiMessagingHandler => &WASI_MESSAGING_HANDLER_ALL,
       _ => META[self as usize].2,
     }
   }
@@ -429,7 +463,7 @@ pub fn run_add_with_args_reader<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cw
   let c = o.output.color.should_color_stderr();
   add_run_inner(o, a, cwd, r).err().map_or(0, |e| (eprintln!("{} {e}", if c { "\x1b[1;31merror\x1b[0m" } else { "error" }), 1).1)
 }
-const ADD_PLUGIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud];
+const ADD_PLUGIN_TEMPLATES: &[BuiltinTemplate] = &[BuiltinTemplate::WasmPlugin, BuiltinTemplate::WasiHttp, BuiltinTemplate::WasiCloud, BuiltinTemplate::WasiMessagingHandler];
 const ADD_OMITTED_FILES: &[&str] = &["cordis.yml", "rust-toolchain.toml", ".gitignore"];
 fn strip_yaml_line_comment(line: &str) -> &str {
   let bytes = line.as_bytes();
@@ -534,7 +568,12 @@ fn render_add_yaml_snippet(tpl: BuiltinTemplate, lang: PluginLang, cargo: &str, 
     }
     BuiltinTemplate::WasiCloud => {
       out.push_str(&format!(
-        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-cloud\n  profile: {profile}\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n"
+        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-cloud\n  profile: {profile}\n  allowed_provides: [{cargo}]\n  allowed_kv_stores:\n    - default\n  allowed_blob_containers:\n    - default\n  allowed_variables:\n    - greeting\n  allowed_messaging_topics:\n    - events.>\n"
+      ));
+    }
+    BuiltinTemplate::WasiMessagingHandler => {
+      out.push_str(&format!(
+        "- id: {cargo}\n  name: {name_yaml}\n  source: {source_yaml}\n  toolchain: {toolchain}\n  world: wasi-messaging-handler\n  profile: {profile}\n  allowed_messaging_topics:\n    - jobs.echo\n  messaging_topics:\n    - jobs.echo\n"
       ));
     }
     BuiltinTemplate::RustApp => {}
@@ -639,7 +678,7 @@ fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTempla
   let raw = a.template.as_deref().unwrap_or("").trim();
   if !raw.is_empty() {
     let tpl = BuiltinTemplate::from_name(raw).ok_or_else(|| format_unknown_template_error(raw))?;
-    ensure(tpl != BuiltinTemplate::RustApp, || "template \"rust-app\" is for standalone projects; use one of: wasm-plugin, wasi-http, wasi-cloud".to_owned())?;
+    ensure(tpl != BuiltinTemplate::RustApp, || "template \"rust-app\" is for standalone projects; use one of: wasm-plugin, wasi-http, wasi-cloud, wasi-messaging-handler".to_owned())?;
     return Ok(tpl);
   }
   if a.yes {
@@ -649,8 +688,8 @@ fn pick_add_tpl<R: BufRead>(a: &AddArgs, r: &mut R) -> ScaffoldRes<BuiltinTempla
     "Select a plugin template:",
     ADD_PLUGIN_TEMPLATES,
     BuiltinTemplate::WasmPlugin,
-    "Template [1-3 or name] (wasm-plugin): ",
-    "pass --template <wasm-plugin|wasi-http|wasi-cloud> or --yes",
+    "Template [1-4 or name] (wasm-plugin): ",
+    "pass --template <wasm-plugin|wasi-http|wasi-cloud|wasi-messaging-handler> or --yes",
     r,
   )
 }
@@ -908,7 +947,9 @@ fn scaffold_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &CreateArgs, cwd: &Pat
     Some(raw) => PluginLang::from_name(raw).ok_or_else(|| format_unknown_lang_error(raw))?,
     None => PluginLang::Rust,
   };
-  ensure(lang == PluginLang::Rust || tpl != RustApp, || format!("--lang \"{}\" is not supported with `--template rust-app`; use wasm-plugin, wasi-http, or wasi-cloud", lang.name()))?;
+  ensure(lang == PluginLang::Rust || tpl != RustApp, || {
+    format!("--lang \"{}\" is not supported with `--template rust-app`; use wasm-plugin, wasi-http, wasi-cloud, or wasi-messaging-handler", lang.name())
+  })?;
   let tpl_files = lang.template_files(tpl);
   let st = probe_target_state(&root)?;
   let ign = match st {

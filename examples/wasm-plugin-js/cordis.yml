@@ -4,8 +4,9 @@
 - id: cordis-example-wasm-plugin-js
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
+  toolchain: js
+  wit_dir: ../wit
   profile: polyglot
-  build: ['npm', 'run', 'build']
   watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

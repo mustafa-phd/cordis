@@ -224,7 +224,7 @@ const TS: OptSpec = OptSpec::ml("trust-store", None, "path", "Trusted ML-DSA-65 
 const UW: OptSpec = OptSpec::fl("allow-unsigned-wasm", None, "Disable strict WASM signature check (dev/local only)");
 const LH: OptSpec = OptSpec::fl("allow-loopback-http", None, "Allow loopback HTTP");
 const TG: OptSpec = OptSpec::vl("target", None, "target", "WASM build target");
-const WD: OptSpec = OptSpec::vl("world", None, "world", "WIT world").vals(&["plugin", "wasi-http", "wasi-cloud"]);
+const WD: OptSpec = OptSpec::vl("world", None, "world", "WIT world").vals(&["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]);
 const RL: OptSpec = OptSpec::fl("release", None, "Release build");
 const JB: OptSpec = OptSpec::vl("jobs", Some('j'), "n", "Max parallel builds");
 const PL: OptSpec = OptSpec::ml("plugin", Some('p'), "id", "Build only the specified plugin ID");
@@ -298,7 +298,9 @@ pub(crate) const ROOT_O: &[OptSpec] = &[
   H,
 ];
 const SCAF_O: &[OptSpec] = &[
-  OptSpec::vl("template", Some('t'), "tpl", "Project template").vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::vl("template", Some('t'), "tpl", "Project template")
+    .vals(&["rust-app", "wasm-plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"])
+    .aliases(&["wasi-http-plugin", "wasi-cloud-plugin", "wasi-messaging-handler-plugin"]),
   OptSpec::vl("lang", None, "lang", "Plugin language (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
   OptSpec::fl("yes", Some('y'), "Accept defaults"),
   OptSpec::fl("force", Some('f'), "Overwrite non-empty dir"),
@@ -308,7 +310,9 @@ const SCAF_O: &[OptSpec] = &[
   H,
 ];
 const ADD_O: &[OptSpec] = &[
-  OptSpec::vl("template", Some('t'), "tpl", "Plugin template").vals(&["wasm-plugin", "wasi-http", "wasi-cloud"]).aliases(&["wasi-http-plugin", "wasi-cloud-plugin"]),
+  OptSpec::vl("template", Some('t'), "tpl", "Plugin template")
+    .vals(&["wasm-plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"])
+    .aliases(&["wasi-http-plugin", "wasi-cloud-plugin", "wasi-messaging-handler-plugin"]),
   OptSpec::vl("lang", None, "lang", "Plugin language (default: rust)").vals(&["rust", "c", "cpp", "go", "js", "python", "ts"]),
   OptSpec::vl("output", Some('o'), "dir", "Output plugin directory (default: plugins/<name>)"),
   OptSpec::vl("file", Some('f'), "path", "Target cordis.yml manifest path"),

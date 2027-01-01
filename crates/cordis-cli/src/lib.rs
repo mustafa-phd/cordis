@@ -61,7 +61,7 @@ pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("deps/otel-rc2/tracing.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/tracing.wit")),
   ("deps/otel-rc2/types.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/types.wit")),
 ];
-pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud";
+pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud, wasi-messaging-handler";
 pub const SUPPORTED_PLUGIN_LANGS: &str = "rust, c, cpp, go, js, python, ts";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
@@ -97,7 +97,7 @@ pub const COMPLETE_FLAG: &str = "__complete";
 pub const DEFAULT_WATCH_MAX_PENDING: usize = 256;
 pub const DEFAULT_WASM_BUILD_TARGET: &str = "wasm32-wasip2";
 pub const DEFAULT_WIT_WORLD: &str = "plugin";
-pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud"];
+pub const SUPPORTED_WIT_WORLDS: &[&str] = &["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"];
 pub const SECRET_KEY_FILE_VERSION: u16 = 1;
 pub const SECRET_KEY_FILE_VERSION_V2: u16 = 2;
 pub const DEFAULT_SIGNING_KEY_ENV: &str = "CORDIS_SIGNING_KEY";

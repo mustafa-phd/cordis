@@ -33,7 +33,9 @@ pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'s
   match world.trim() {
     "plugin" => resolve_wit_contract(version),
     "wasi-http" => matches!(norm, "0.2.0" | "0.2").then_some(("0.2.0", CANONICAL_WASI_HTTP_PROXY_WIT)).ok_or_else(|| format!("unsupported wasi-http WIT version {norm:?} (supported: 0.2.0)")),
-    "wasi-cloud" => matches!(norm, "0.1.0" | "0.1").then_some(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)).ok_or_else(|| format!("unsupported wasi-cloud WIT version {norm:?} (supported: 0.1.0)")),
+    "wasi-cloud" | "wasi-messaging-handler" => {
+      matches!(norm, "0.1.0" | "0.1").then_some(("0.1.0", CANONICAL_WASI_CLOUD_WORLD_WIT)).ok_or_else(|| format!("unsupported {} WIT version {norm:?} (supported: 0.1.0)", world.trim()))
+    }
     o => Err(format!("unsupported WIT world {o:?} (expected: {})", SUPPORTED_WIT_WORLDS.join(", "))),
   }
 }
@@ -50,7 +52,7 @@ pub fn run_wit_for_world_output(version: &str, world: &str, out_path: Option<&st
   let is_file_target = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")) || path.is_file();
   let multi = match w {
     "wasi-http" => Some(("wasi:http", CANONICAL_WASI_HTTP_WIT_FILES)),
-    "wasi-cloud" => Some(("cordis:wasi-cloud", CANONICAL_WASI_CLOUD_WIT_FILES)),
+    "wasi-cloud" | "wasi-messaging-handler" => Some(("cordis:wasi-cloud", CANONICAL_WASI_CLOUD_WIT_FILES)),
     _ => None,
   };
   if let Some((pkg, files)) = multi {

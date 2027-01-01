@@ -3983,3 +3983,413 @@ async fn native_runtime_wasi_blobstore_memory_and_fs_persistence_and_denial() {
   assert!(!denied_err2.contains("blob store is not attached"), "blob store must be attached on restart, got: {denied_err2}");
   rt2.shutdown().await;
 }
+
+fn enc_msg_publish_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(8 + topic.len() + payload.len());
+  out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+  out.extend_from_slice(&1u16.to_le_bytes());
+  out.extend_from_slice(&0u32.to_le_bytes());
+  out.extend_from_slice(topic.as_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
+fn enc_msg_request_payload(topic: &str, timeout_ms: u32, payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(10 + topic.len() + payload.len());
+  out.extend_from_slice(&(topic.len() as u16).to_le_bytes());
+  out.extend_from_slice(&1u32.to_le_bytes());
+  out.extend_from_slice(&timeout_ms.to_le_bytes());
+  out.extend_from_slice(topic.as_bytes());
+  out.extend_from_slice(payload);
+  out
+}
+
+fn build_cli_wasi_messaging_client_wasm() -> Vec<u8> {
+  let mem = crate::common::common_wat::mem_mod_wat(4, 32768, "");
+  let guest_lifts = crate::common::common_wat::GUEST_LIFTS_AND_EXPORT_WAT;
+  let wat = format!(
+    r#"(component
+      (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
+        (type $meta-def (list (tuple string string)))
+        (export "metadata" (type $meta (eq $meta-def)))
+        (type $err-def (variant
+          (case "timeout")
+          (case "connection" string)
+          (case "permission-denied" string)
+          (case "invalid-data" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (export "client" (type $client (sub resource)))
+        (export "message" (type $msg (sub resource)))
+        (export "[static]client.connect" (func (param "name" string) (result (result (own $client) (error $err)))))
+        (export "[method]client.disconnect" (func (param "self" (borrow $client)) (result (result (error $err)))))
+        (export "[constructor]message" (func (param "data" (list u8)) (result (own $msg))))
+        (export "[method]message.set-content-type" (func (param "self" (borrow $msg)) (param "content-type" string)))
+        (export "[method]message.add-metadata" (func (param "self" (borrow $msg)) (param "key" string) (param "value" string)))
+        (export "[method]message.data" (func (param "self" (borrow $msg)) (result (list u8))))
+      ))
+      (alias export $m-types "error" (type $err-ty))
+      (alias export $m-types "client" (type $client-ty))
+      (alias export $m-types "message" (type $msg-ty))
+      (import "wasi:messaging/producer@0.2.0-draft" (instance $m-prod
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $client-ty (type $c-o))
+        (export "client" (type $c (eq $c-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (export "send" (func (param "c" (borrow $c)) (param "topic" string) (param "message" (own $m)) (result (result (error $e)))))
+      ))
+      (import "wasi:messaging/request-reply@0.2.0-draft" (instance $m-rr
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $client-ty (type $c-o))
+        (export "client" (type $c (eq $c-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (type $ro-def (record (field "expected-replies" (option u32)) (field "timeout-ms" (option u32))))
+        (export "request-options" (type $ro (eq $ro-def)))
+        (export "request" (func (param "c" (borrow $c)) (param "topic" string) (param "message" (own $m)) (param "options" (option $ro)) (result (result (list (own $m)) (error $e)))))
+      ))
+      (alias export $m-types "[static]client.connect" (func $f-connect))
+      (alias export $m-types "[method]client.disconnect" (func $f-disconnect))
+      (alias export $m-types "[constructor]message" (func $f-msg-new))
+      (alias export $m-types "[method]message.set-content-type" (func $f-msg-set-ct))
+      (alias export $m-types "[method]message.add-metadata" (func $f-msg-add-meta))
+      (alias export $m-types "[method]message.data" (func $f-msg-data))
+      (alias export $m-prod "send" (func $f-send))
+      (alias export $m-rr "request" (func $f-request))
+      {mem}
+      (core func $c-connect (canon lower (func $f-connect) (memory $memory) (realloc $realloc)))
+      (core func $c-disconnect (canon lower (func $f-disconnect) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-new (canon lower (func $f-msg-new) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-set-ct (canon lower (func $f-msg-set-ct) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-add-meta (canon lower (func $f-msg-add-meta) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-data (canon lower (func $f-msg-data) (memory $memory) (realloc $realloc)))
+      (core func $c-send (canon lower (func $f-send) (memory $memory) (realloc $realloc)))
+      (core func $c-request (canon lower (func $f-request) (memory $memory) (realloc $realloc)))
+      (core func $c-drop-client (canon resource.drop $client-ty))
+      (core func $c-drop-msg (canon resource.drop $msg-ty))
+      (core module $guest
+        (import "env" "memory" (memory 4))
+        (import "env" "connect" (func $connect (param i32 i32 i32)))
+        (import "env" "disconnect" (func $disconnect (param i32 i32)))
+        (import "env" "msg_new" (func $msg_new (param i32 i32) (result i32)))
+        (import "env" "msg_set_ct" (func $msg_set_ct (param i32 i32 i32)))
+        (import "env" "msg_add_meta" (func $msg_add_meta (param i32 i32 i32 i32 i32)))
+        (import "env" "msg_data" (func $msg_data (param i32 i32)))
+        (import "env" "send" (func $send (param i32 i32 i32 i32 i32)))
+        (import "env" "request" (func $request (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "drop_client" (func $drop_client (param i32)))
+        (import "env" "drop_msg" (func $drop_msg (param i32)))
+        (data (i32.const 64) "default")
+        (data (i32.const 96) "text/plain")
+        (data (i32.const 128) "origin")
+        (data (i32.const 144) "cli-producer")
+        (data (i32.const 176) "ok")
+        (data (i32.const 192) "timeout")
+        (func $ok_unit (result i32) (i32.store (i32.const 4096) (i32.const 0)) (i32.const 4096))
+        (func $ret_variant_err (param $err_ptr i32) (result i32)
+          (local $tag i32)
+          (local.set $tag (i32.load8_u (local.get $err_ptr)))
+          (i32.store (i32.const 4096) (i32.const 1))
+          (if (i32.eq (local.get $tag) (i32.const 0))
+            (then
+              (i32.store (i32.const 4100) (i32.const 192))
+              (i32.store (i32.const 4104) (i32.const 7))
+              (return (i32.const 4096))))
+          (i32.store (i32.const 4100) (i32.load (i32.add (local.get $err_ptr) (i32.const 4))))
+          (i32.store (i32.const 4104) (i32.load (i32.add (local.get $err_ptr) (i32.const 8))))
+          (i32.const 4096))
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $client i32)
+          (local $msg i32)
+          (local $tlen i32)
+          (local $tptr i32)
+          (local $dptr i32)
+          (local $dlen i32)
+          (local $expected_replies i32)
+          (local $timeout_ms i32)
+          (local $replies_ptr i32)
+          (local $replies_len i32)
+          (local $reply_h i32)
+          (call $connect (i32.const 64) (i32.const 7) (i32.const 1024))
+          (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 0))
+            (then (return (call $ret_variant_err (i32.const 1028)))))
+          (local.set $client (i32.load (i32.const 1028)))
+          (local.set $tlen (i32.load16_u align=1 (local.get $pp)))
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 112))
+            (then
+              (local.set $tptr (i32.add (local.get $pp) (i32.const 8)))
+              (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+              (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 8) (local.get $tlen))))
+              (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
+              (call $msg_set_ct (local.get $msg) (i32.const 96) (i32.const 10))
+              (call $msg_add_meta (local.get $msg) (i32.const 128) (i32.const 6) (i32.const 144) (i32.const 12))
+              (call $send (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1152))
+              (if (i32.ne (i32.load8_u (i32.const 1152)) (i32.const 0))
+                (then
+                  (call $drop_client (local.get $client))
+                  (return (call $ret_variant_err (i32.const 1156)))))
+              (call $disconnect (local.get $client) (i32.const 1280))
+              (call $drop_client (local.get $client))
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 176))
+              (i32.store (i32.const 4104) (i32.const 2))
+              (return (i32.const 4096))))
+          (local.set $expected_replies (i32.load align=1 (i32.add (local.get $pp) (i32.const 2))))
+          (local.set $timeout_ms (i32.load align=1 (i32.add (local.get $pp) (i32.const 6))))
+          (local.set $tptr (i32.add (local.get $pp) (i32.const 10)))
+          (local.set $dptr (i32.add (local.get $tptr) (local.get $tlen)))
+          (local.set $dlen (i32.sub (local.get $pl) (i32.add (i32.const 10) (local.get $tlen))))
+          (local.set $msg (call $msg_new (local.get $dptr) (local.get $dlen)))
+          (call $request (local.get $client) (local.get $tptr) (local.get $tlen) (local.get $msg) (i32.const 1) (i32.const 1) (local.get $expected_replies) (i32.const 1) (local.get $timeout_ms) (i32.const 1408))
+          (if (i32.ne (i32.load8_u (i32.const 1408)) (i32.const 0))
+            (then
+              (call $drop_client (local.get $client))
+              (return (call $ret_variant_err (i32.const 1412)))))
+          (local.set $replies_ptr (i32.load (i32.const 1412)))
+          (local.set $replies_len (i32.load (i32.const 1416)))
+          (call $drop_client (local.get $client))
+          (if (i32.eq (local.get $replies_len) (i32.const 0))
+            (then
+              (i32.store (i32.const 4096) (i32.const 0))
+              (i32.store (i32.const 4100) (i32.const 0))
+              (i32.store (i32.const 4104) (i32.const 0))
+              (return (i32.const 4096))))
+          (local.set $reply_h (i32.load (local.get $replies_ptr)))
+          (call $msg_data (local.get $reply_h) (i32.const 1536))
+          (call $drop_msg (local.get $reply_h))
+          (i32.store (i32.const 4096) (i32.const 0))
+          (i32.store (i32.const 4100) (i32.load (i32.const 1536)))
+          (i32.store (i32.const 4104) (i32.load (i32.const 1540)))
+          (i32.const 4096))
+      )
+      (core instance $impl_inst (instantiate $guest (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "connect" (func $c-connect))
+        (export "disconnect" (func $c-disconnect))
+        (export "msg_new" (func $c-msg-new))
+        (export "msg_set_ct" (func $c-msg-set-ct))
+        (export "msg_add_meta" (func $c-msg-add-meta))
+        (export "msg_data" (func $c-msg-data))
+        (export "send" (func $c-send))
+        (export "request" (func $c-request))
+        (export "drop_client" (func $c-drop-client))
+        (export "drop_msg" (func $c-drop-msg))
+      ))))
+      {guest_lifts}
+    )"#
+  );
+  wat::parse_str(&wat).expect("parse cli wasi messaging client WAT")
+}
+
+/// Builds a `wasi:messaging/incoming-handler@0.2.0-draft` component that replies with `<prefix><incoming_data>`.
+fn build_cli_wasi_messaging_handler_wasm(prefix: &str) -> Vec<u8> {
+  assert_eq!(prefix.len(), 5, "prefix must be 5 ASCII bytes");
+  let mem = crate::common::common_wat::mem_mod_wat(4, 16384, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:messaging/types@0.2.0-draft" (instance $m-types
+        (type $err-def (variant
+          (case "timeout")
+          (case "connection" string)
+          (case "permission-denied" string)
+          (case "invalid-data" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (export "message" (type $msg (sub resource)))
+        (export "[constructor]message" (func (param "data" (list u8)) (result (own $msg))))
+        (export "[method]message.set-content-type" (func (param "self" (borrow $msg)) (param "content-type" string)))
+        (export "[method]message.data" (func (param "self" (borrow $msg)) (result (list u8))))
+      ))
+      (alias export $m-types "error" (type $err-ty))
+      (alias export $m-types "message" (type $msg-ty))
+      (import "wasi:messaging/request-reply@0.2.0-draft" (instance $m-rr
+        (alias outer 1 $err-ty (type $e-o))
+        (export "error" (type $e (eq $e-o)))
+        (alias outer 1 $msg-ty (type $m-o))
+        (export "message" (type $m (eq $m-o)))
+        (export "reply" (func (param "reply-to" (own $m)) (param "message" (own $m)) (result (result (error $e)))))
+      ))
+      (alias export $m-types "[constructor]message" (func $f-msg-new))
+      (alias export $m-types "[method]message.set-content-type" (func $f-msg-set-ct))
+      (alias export $m-types "[method]message.data" (func $f-msg-data))
+      (alias export $m-rr "reply" (func $f-reply))
+      {mem}
+      (core func $c-msg-new (canon lower (func $f-msg-new) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-set-ct (canon lower (func $f-msg-set-ct) (memory $memory) (realloc $realloc)))
+      (core func $c-msg-data (canon lower (func $f-msg-data) (memory $memory) (realloc $realloc)))
+      (core func $c-reply (canon lower (func $f-reply) (memory $memory) (realloc $realloc)))
+      (core module $handler
+        (import "env" "memory" (memory 4))
+        (import "env" "msg_new" (func $msg_new (param i32 i32) (result i32)))
+        (import "env" "msg_set_ct" (func $msg_set_ct (param i32 i32 i32)))
+        (import "env" "msg_data" (func $msg_data (param i32 i32)))
+        (import "env" "reply" (func $reply (param i32 i32 i32)))
+        (data (i32.const 64) "{prefix}")
+        (data (i32.const 80) "text/plain")
+        (func (export "handle") (param $msg i32) (result i32)
+          (local $in_ptr i32)
+          (local $in_len i32)
+          (local $reply_msg i32)
+          (call $msg_data (local.get $msg) (i32.const 1024))
+          (local.set $in_ptr (i32.load (i32.const 1024)))
+          (local.set $in_len (i32.load (i32.const 1028)))
+          (memory.copy (i32.const 2048) (i32.const 64) (i32.const 5))
+          (memory.copy (i32.const 2053) (local.get $in_ptr) (local.get $in_len))
+          (local.set $reply_msg (call $msg_new (i32.const 2048) (i32.add (i32.const 5) (local.get $in_len))))
+          (call $msg_set_ct (local.get $reply_msg) (i32.const 80) (i32.const 10))
+          (call $reply (local.get $msg) (local.get $reply_msg) (i32.const 1280))
+          (i32.const 1280)
+        )
+      )
+      (core instance $h_inst (instantiate $handler (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "msg_new" (func $c-msg-new))
+        (export "msg_set_ct" (func $c-msg-set-ct))
+        (export "msg_data" (func $c-msg-data))
+        (export "reply" (func $c-reply))
+      ))))
+      (func $lifted-handle (param "message" (own $msg-ty)) (result (result (error $err-ty)))
+        (canon lift (core func $h_inst "handle") (memory $memory) (realloc $realloc))
+      )
+      (instance $ih-export
+        (export "handle" (func $lifted-handle))
+      )
+      (export "wasi:messaging/incoming-handler@0.2.0-draft" (instance $ih-export))
+    )"#
+  );
+  wat::parse_str(&wat).expect("parse cli wasi messaging handler WAT")
+}
+
+#[tokio::test]
+async fn wasi_messaging_manifest_parsing_topic_validation_and_signed_sidecar_immutability() {
+  // 1. Snake-case and camelCase `allowed_messaging_topics` + `messaging_topics` parsing.
+  let decl_snake = cfg_val!({
+    "id": "msg-snake",
+    "name": "./msg.wasm",
+    "allowed_messaging_topics": ["orders.*", "rpc.echo"],
+    "messaging_topics": ["orders.created", "rpc.echo"]
+  });
+  let m_snake = parse_decl_wasm_manifest(&decl_snake).unwrap();
+  assert!(m_snake.allowed_messaging_topics.contains("orders.*") && m_snake.allowed_messaging_topics.contains("rpc.echo"));
+  let topics_snake = cordis_cli::parse_decl_wasi_messaging_topics(&decl_snake).unwrap();
+  assert_eq!(topics_snake, vec!["orders.created", "rpc.echo"]);
+  cordis_cli::validate_decl_wasi_messaging_topics(&topics_snake, &m_snake).unwrap();
+
+  let decl_camel = cfg_val!({
+    "id": "msg-camel",
+    "name": "./msg.wasm",
+    "allowedMessagingTopics": ["events.*"],
+    "messagingTopics": ["events.signup"]
+  });
+  let m_camel = parse_decl_wasm_manifest(&decl_camel).unwrap();
+  assert!(m_camel.allowed_messaging_topics.contains("events.*"));
+  let topics_camel = cordis_cli::parse_decl_wasi_messaging_topics(&decl_camel).unwrap();
+  assert_eq!(topics_camel, vec!["events.signup"]);
+  cordis_cli::validate_decl_wasi_messaging_topics(&topics_camel, &m_camel).unwrap();
+
+  // 2. Wildcard / invalid topic syntax rejected in `messaging_topics`.
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["orders.*"] })), "invalid");
+  assert_err_contains(cordis_cli::parse_decl_wasi_messaging_topics(&cfg_val!({ "messaging_topics": ["   "] })), "invalid");
+
+  // 3. Subscribed topic not permitted by `allowed_messaging_topics` is denied (fail-closed).
+  let denied = cordis_cli::validate_decl_wasi_messaging_topics(&["secret.topic".to_owned()], &m_snake);
+  assert_err_contains(denied, "allowed_messaging_topics");
+
+  // 4. Signed sidecar tamper rejection when inline YAML overrides `allowed_messaging_topics`.
+  let tmp = TestProject::new("signed-msg-sidecar-tamper");
+  let wasm_bytes = build_static_plugin_wasm(&[], b"ok");
+  tmp.write_file("signed.wasm", &wasm_bytes);
+  let mut signed_sidecar = WasmPluginManifest::new("signed-msg");
+  signed_sidecar.allowed_messaging_topics.insert("safe.topic".into());
+  let kp = MlDsa65Keypair::generate().unwrap();
+  sign_manifest_in_place(&kp, &mut signed_sidecar, &wasm_bytes);
+  tmp.write_file("signed.wasm.postcard", postcard::to_allocvec(&signed_sidecar).unwrap());
+  tmp.write_file("cordis.yml", "- id: signed-msg\n  name: ./signed.wasm\n  allowed_messaging_topics:\n    - evil.topic\n");
+  let (fs, _guard) = tmp.local_fs();
+  let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().unwrap();
+  assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "unexpected error: {err:?}");
+}
+
+#[cfg(feature = "hmr")]
+#[tokio::test]
+async fn native_runtime_wires_wasi_messaging_broker_pubsub_request_reply_denial_disposal_and_hmr() {
+  let dir = TestProject::new("cli-wasi-messaging-e2e");
+  let producer_wasm = build_cli_wasi_messaging_client_wasm();
+  let handler_v1_wasm = build_cli_wasi_messaging_handler_wasm("echo:");
+  let handler_v2_wasm = build_cli_wasi_messaging_handler_wasm("v2__:");
+  dir.write_file("producer.wasm", &producer_wasm);
+  let handler_path = dir.write_file("handler.wasm", &handler_v1_wasm);
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    "- id: msg-handler\n  name: ./handler.wasm\n  allowed_messaging_topics:\n    - rpc.echo\n  messaging_topics:\n    - rpc.echo\n- id: msg-producer\n  name: ./producer.wasm\n  allowed_messaging_topics:\n    - orders.created\n    - rpc.echo\n",
+  );
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let rt = boot_runtime(&cfg).await;
+
+  // 1. Messaging broker is attached to WasmPluginLoader and exposed on root Context.
+  assert!(rt.wasm_loader().messaging_broker().is_some(), "loader must have messaging broker attached");
+  let backend = rt.ctx().get_named::<cordis_package_wasm::MemoryMessagingBackend>(cordis_cli::WASM_MESSAGING_BROKER_SERVICE).expect("std:wasm-messaging-broker service registered");
+  assert_eq!(backend.subscriber_count("rpc.echo"), 1);
+  assert_eq!(backend.request_handler_count("rpc.echo"), 1);
+
+  let (host_sub, mut host_rx) = backend.subscribe_channel("orders.created", 8);
+  assert_eq!(backend.subscriber_count("orders.created"), 1);
+
+  // Locate the mounted producer plugin's live WasmPluginHandle via its observer.
+  let active = rt.include().wasm_plugins().all();
+  assert_eq!(active.len(), 2);
+  let producer_entry = active.iter().find(|p| p.manifest.name == "msg-producer").expect("producer active");
+  let prod_handle = producer_entry.observer.latest_handle().expect("producer handle mounted");
+
+  // 2. Pub/sub delivery from producer plugin to host subscriber on allowed topic.
+  let pub_res = prod_handle.call_service_bytes("svc", "publish", &enc_msg_publish_payload("orders.created", b"order-99")).await.unwrap();
+  assert_eq!(pub_res, b"ok");
+  let received = host_rx.recv().await.expect("host receives published message");
+  assert_eq!(received.topic.as_deref(), Some("orders.created"));
+  assert_eq!(received.data, b"order-99");
+  assert_eq!(received.content_type.as_deref(), Some("text/plain"));
+  drop(host_sub);
+
+  // 3. Request-reply from producer plugin to declaratively mounted `wasi-messaging-handler` plugin (v1).
+  let reply_v1 = prod_handle.call_service_bytes("svc", "request", &enc_msg_request_payload("rpc.echo", 2_000, b"world")).await.unwrap();
+  assert_eq!(reply_v1, b"echo:world");
+
+  // 4. Unauthorized topic is denied by per-plugin capability set (deny-by-default).
+  let denied_err = prod_handle.call_service_bytes("svc", "publish", &enc_msg_publish_payload("secret.topic", b"nope")).await.unwrap_err();
+  assert!(denied_err.to_string().contains("capability denied"), "expected capability denial for unlisted topic, got: {denied_err}");
+
+  // 5. HMR reload of `handler.wasm` replaces v1 handler with v2 cleanly without duplicate subscriptions.
+  let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+  for p in rt.include().wasm_plugins().all() {
+    hmr.register_with_reload_context(p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context).unwrap();
+  }
+  std::fs::write(&handler_path, &handler_v2_wasm).unwrap();
+  assert!(matches!(hmr.reload_path(&handler_path).await, ReloadEvent::Reloaded { replaced_fibers: 1, .. }));
+  assert_eq!(backend.subscriber_count("rpc.echo"), 1, "HMR reload must not leak duplicate subscribers");
+  assert_eq!(backend.request_handler_count("rpc.echo"), 1, "HMR reload must not leak duplicate request handlers");
+  let reply_v2 = prod_handle.call_service_bytes("svc", "request", &enc_msg_request_payload("rpc.echo", 2_000, b"world")).await.unwrap();
+  assert_eq!(reply_v2, b"v2__:world");
+
+  // 6. Runtime shutdown disposes fibers and drops RAII `MessagingSubscription` guards cleanly.
+  rt.shutdown().await;
+  assert_eq!(backend.subscriber_count("rpc.echo"), 0, "shutdown must drop all messaging subscriptions");
+  assert_eq!(backend.request_handler_count("rpc.echo"), 0, "shutdown must drop all request handlers");
+}
+
+#[tokio::test]
+async fn declarative_wasi_messaging_topics_fail_closed_when_not_in_allowed_messaging_topics() {
+  let dir = TestProject::new("cli-wasi-messaging-denied-sub");
+  dir.write_file("handler.wasm", build_cli_wasi_messaging_handler_wasm("echo:"));
+  let cfg_path = dir.write_file("cordis.yml", "- id: bad-handler\n  name: ./handler.wasm\n  messaging_topics:\n    - rpc.echo\n");
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), base_url: Some(dir.path().to_string_lossy().into()), env: no_env_opts(), allow_unsigned_wasm: true, ..Default::default() };
+  let err = crate::common::try_boot_runtime_with_env(&cfg, Some(&BTreeMap::new())).await.err().expect("boot must fail when messaging_topics is not allowlisted");
+  assert!(err.to_string().contains("allowed_messaging_topics"), "expected allowed_messaging_topics error, got: {err}");
+}

@@ -1,7 +1,8 @@
 use super::{
   WasmManifestRegistry, decl_name,
   manifest::{
-    config_value_to_wire, load_wasm_manifest_file, parse_decl_wasi_http_routes, parse_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar, validate_decl_wasm_config, walk_wasm_decls,
+    config_value_to_wire, load_wasm_manifest_file, parse_decl_wasi_http_routes, parse_decl_wasi_messaging_topics, parse_decl_wasm_manifest, resolve_decl_wasm_manifest_with_sidecar,
+    validate_decl_wasi_messaging_topics, validate_decl_wasm_config, walk_wasm_decls,
   },
   wasm_stem,
 };
@@ -37,13 +38,16 @@ fn resolve_worker_wasm_capabilities_with_signed(
   let cli_inject: Vec<String> = wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
   let env_allow: HashSet<&str> = env_allow_list.iter().map(String::as_str).map(str::trim).filter(|s| !s.is_empty()).collect();
   let verified_keys: HashSet<&str> = verified_sidecars.iter().flat_map(|(dk, sc)| [Some(sc.name.trim()), dk.as_deref().map(str::trim)]).flatten().filter(|k| !k.is_empty()).collect();
-  let mut per_plugin: HashMap<String, [HashSet<String>; 8]> = HashMap::new();
+  let mut per_plugin: HashMap<String, [HashSet<String>; 9]> = HashMap::new();
   let mut merge_for_key = |k: &str, m: &WasmPluginManifest, add_cli: bool| {
     let false = k.is_empty() else { return };
     let acc = per_plugin.entry(k.to_owned()).or_default();
     acc
       .iter_mut()
-      .zip([&m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_blob_containers, &m.allowed_variables, &m.allowed_provides])
+      .zip([
+        &m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_blob_containers, &m.allowed_variables, &m.allowed_provides,
+        &m.allowed_messaging_topics,
+      ])
       .for_each(|(d, s)| d.extend(s.iter().cloned()));
     (add_cli && m.signature.is_none() && !signed_keys.contains(k)).then(|| acc[0].extend(cli_inject.iter().cloned()));
   };
@@ -76,7 +80,7 @@ fn resolve_worker_wasm_capabilities_with_signed(
   });
   let ceilings = per_plugin
     .into_iter()
-    .map(|(plugin, [inject, events, hosts, mut env, kv, blobs, vars, provides])| {
+    .map(|(plugin, [inject, events, hosts, mut env, kv, blobs, vars, provides, messaging_topics])| {
       env.retain(|k| env_allow.contains(k.as_str()));
       let caps = cordis_package_wasm::WasmCapabilitySet::deny_all()
         .with_allowed_inject(inject)
@@ -86,7 +90,9 @@ fn resolve_worker_wasm_capabilities_with_signed(
         .with_allowed_blob_containers(blobs)
         .with_allowed_variables(vars)
         .with_allowed_provides(provides);
-      Ok((plugin, if hosts.is_empty() { caps } else { caps.with_allowed_outbound_hosts(hosts).map_err(|e| e.to_string())? }))
+      let caps = if hosts.is_empty() { caps } else { caps.with_allowed_outbound_hosts(hosts).map_err(|e| e.to_string())? };
+      let caps = if messaging_topics.is_empty() { caps } else { caps.with_allowed_messaging_topics(messaging_topics).map_err(|e| e.to_string())? };
+      Ok((plugin, caps))
     })
     .collect::<Result<HashMap<_, _>, String>>()?;
   Ok(cordis_package_wasm::WasmCapabilityCeilingPolicy::per_plugin(ceilings))
@@ -137,11 +143,13 @@ pub(crate) fn prepare_wasm_decl_with_verified(
   verified_manifests: &HashMap<PathBuf, Option<WasmPluginManifest>>, cli_inject: &[String],
 ) -> Result<(PathBuf, WasmPluginManifest), (&'static str, String)> {
   parse_decl_wasi_http_routes(decl).map_err(|e| herr("WASI_HTTP_ROUTE_INVALID", e))?;
+  let messaging_topics = parse_decl_wasi_messaging_topics(decl).map_err(|e| herr("WASI_MESSAGING_TOPIC_INVALID", e))?;
   decl.get("config").map_or(Ok(()), |cfg| config_value_to_wire(cfg).map(|_| ()).map_err(|e| herr("WASM_CONFIG_ENCODE_FAILED", e)))?;
   let path = resolve_confined_wasm_path(name, base.0, base.1).map_err(|e| herr("WASM_PATH_OUTSIDE_BASE_DIR", e))?;
   let (preloaded, verified) = (manifest_registry.resolve(decl.spec_id(), name), verified_manifests.get(&path).map(Option::as_ref));
   let ignore_decl_id = decl.spec_id().is_some_and(|id| manifest_registry.is_synthetic_cli_id(id));
   let manifest = resolve_wasm_manifest_with_sidecar_override((&path, name, decl), base, loader, preloaded, verified, cli_inject, ignore_decl_id)?;
+  validate_decl_wasi_messaging_topics(&messaging_topics, &manifest).map_err(|e| herr("WASI_MESSAGING_TOPIC_DENIED", e))?;
   Ok((path, manifest))
 }
 fn resolve_worker_wasm_profile(

@@ -905,7 +905,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       let world = p.opt("world").map(|w| validate_wit_world(w).map_err(|e| syn(c, e))).transpose()?.unwrap_or(DEFAULT_WIT_WORLD);
       let default_ver = match world {
         "wasi-http" => DEFAULT_WASI_HTTP_WIT_VERSION,
-        "wasi-cloud" => DEFAULT_WASI_CLOUD_WIT_VERSION,
+        "wasi-cloud" | "wasi-messaging-handler" => DEFAULT_WASI_CLOUD_WIT_VERSION,
         _ => DEFAULT_WIT_VERSION,
       };
       let version = resolve_wit_contract_for_world(p.opt("version").unwrap_or(default_ver), world).map_err(|e| syn(c, e))?.0.into();

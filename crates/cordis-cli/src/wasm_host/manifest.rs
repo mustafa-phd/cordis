@@ -309,7 +309,8 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
         ("artifact", F::Str, false, Some("Intermediate built .wasm artifact path")),
         ("id", F::Str, false, None),
         ("toolchain", F::Enum(&["auto", "rust", "c", "cpp", "go", "js", "ts", "python"]), false, None),
-        ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud"]), false, None),
+        ("world", F::Enum(&["plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]), false, None),
+        ("wit_dir", F::Str, false, Some("WIT directory path relative to `source`")),
         ("watch", F::StrOrArr, false, Some("Glob patterns relative to `source` to watch for rebuilds")),
         ("watch_ignore", F::StrOrArr, false, None),
         ("ignore_dirs", F::StrOrArr, false, None),
@@ -405,6 +406,7 @@ pub(super) fn resolve_decl_wasm_manifest_with_sidecar(
       ("allowed_blob_containers", &["allowed_blob_containers", "allowedBlobContainers"], &mut m.allowed_blob_containers),
       ("allowed_variables", &["allowed_variables", "allowedVariables"], &mut m.allowed_variables),
       ("allowed_provides", &["allowed_provides", "allowedProvides"], &mut m.allowed_provides),
+      ("allowed_messaging_topics", &["allowed_messaging_topics", "allowedMessagingTopics"], &mut m.allowed_messaging_topics),
     ] {
       obj_get_any(o, keys).map_or(Ok(()), |v| apply_set(k, parse_str_or_vec_set(v).map_err(|e| merr(spec, e))?, dst))?;
     }
@@ -493,6 +495,36 @@ pub fn parse_decl_wasi_http_routes(decl: &ConfigValue) -> Result<Vec<Declarative
       Ok(DeclarativeWasiHttpRoute { method: method.to_owned(), path: path_raw, max_body_bytes })
     })
     .collect()
+}
+pub fn parse_decl_wasi_messaging_topics(decl: &ConfigValue) -> Result<Vec<String>, CoreError> {
+  let Some(raw) = [Some(decl), decl.get("manifest")].into_iter().flatten().find_map(|v| ["messaging_topics", "messagingTopics"].into_iter().find_map(|k| v.get(k))) else {
+    return Ok(Vec::new());
+  };
+  let raw_topics: Vec<&str> = match raw {
+    ConfigValue::Null => return Ok(Vec::new()),
+    ConfigValue::String(s) => vec![s.as_str()],
+    ConfigValue::Array(xs) => xs.iter().map(|it| it.as_str().ok_or_else(|| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string, got {}", it.kind())))).collect::<Result<_, _>>()?,
+    other => return Err(cerr(format!("WASI_MESSAGING_TOPIC_INVALID: expected string or array of strings, got {}", other.kind()))),
+  };
+  let mut seen = HashSet::with_capacity(raw_topics.len());
+  let mut out = Vec::with_capacity(raw_topics.len());
+  for raw_topic in raw_topics {
+    cordis_package_wasm::validate_messaging_topic(raw_topic).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
+    if seen.insert(raw_topic) {
+      out.push(raw_topic.to_owned());
+    }
+  }
+  Ok(out)
+}
+pub fn validate_decl_wasi_messaging_topics(topics: &[String], manifest: &WasmPluginManifest) -> Result<(), CoreError> {
+  if topics.is_empty() {
+    return Ok(());
+  }
+  let matcher = cordis_package_wasm::MessagingTopicMatcher::compile(manifest.allowed_messaging_topics.iter().map(String::as_str)).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}")))?;
+  for topic in topics {
+    ensure(matcher.is_allowed(topic), || cerr(format!("WASI_MESSAGING_TOPIC_DENIED: messaging topic `{topic}` is not allowed by allowed_messaging_topics for `{}`", manifest.name)))?;
+  }
+  Ok(())
 }
 pub(crate) fn walk_wasm_decls<'a, E>(tree: &'a [ConfigValue], mut visit: impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject) -> Result<(), E>) -> Result<(), E> {
   tree.iter().try_for_each(|item| walk_config_objects(item, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |decl, es, disabled| if !disabled { visit(decl, es) } else { Ok(()) }))

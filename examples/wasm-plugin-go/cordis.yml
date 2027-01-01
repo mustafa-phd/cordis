@@ -4,11 +4,9 @@
 - id: cordis-example-wasm-plugin-go
   name: ./build/cordis_example_wasm_plugin_go.wasm
   source: .
+  toolchain: go
+  wit_dir: ../wit
   profile: standard
-  build:
-    - sh
-    - -c
-    - wit-bindgen-go generate --world plugin --out internal/gen ../wit && mkdir -p build && tinygo build -target=wasip2 --wit-package ../wit --wit-world plugin -o build/cordis_example_wasm_plugin_go.wasm .
   watch_extensions: ['go', 'mod', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

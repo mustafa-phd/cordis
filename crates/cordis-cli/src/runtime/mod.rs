@@ -40,6 +40,8 @@ pub struct RegisteredWasmBridges {
   pub route_registry: wasm_bridges::ServerRouteRegistry,
   pub kv_store: wasm_bridges::KvStore,
   pub variables_store: wasm_bridges::VariablesStore,
+  pub messaging_broker: cordis_package_wasm::MessagingBroker,
+  pub messaging_backend: Arc<cordis_package_wasm::MemoryMessagingBackend>,
   #[cfg(feature = "http")]
   http_bridge_ctx: Option<Context>,
 }
@@ -107,6 +109,7 @@ pub enum TemplateServiceEvent {
   Removed(Arc<cordis_template::TemplateService>),
 }
 pub const WASM_HTTP_BRIDGE_SERVICE: &str = "std:wasm-http-bridge";
+pub const WASM_MESSAGING_BROKER_SERVICE: &str = "std:wasm-messaging-broker";
 pub const SSR_BRIDGE_SERVICE: &str = "std:ssr-bridge";
 pub type LiveEnvMap = Arc<RwLock<Arc<BTreeMap<String, String>>>>;
 pub fn parse_env_config_value(v: &ConfigValue) -> Result<EnvConfig, String> {

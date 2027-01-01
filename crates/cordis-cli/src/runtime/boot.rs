@@ -124,7 +124,8 @@ impl NativeRuntime {
     });
     #[cfg(any(feature = "http", feature = "server"))]
     let allow_loopback_http = config.allow_loopback_http;
-    let (allow_unsigned_wasm, kv_store, variables_store, preopen_for_loader) = (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), resolved_preopened_dirs);
+    let (allow_unsigned_wasm, kv_store, variables_store, messaging_broker, preopen_for_loader) =
+      (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), bridges.messaging_broker.clone(), resolved_preopened_dirs);
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let loader = boot_blocking("WASM loader init", move || {
       let blob_store = match blob_store_path {
@@ -137,6 +138,7 @@ impl NativeRuntime {
         .with_kv_store(kv_store)
         .with_variables_store(variables_store)
         .with_blob_store(blob_store)
+        .with_messaging_broker(messaging_broker)
         .with_capability_ceiling(capabilities)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
       if !preopen_for_loader.is_empty() {

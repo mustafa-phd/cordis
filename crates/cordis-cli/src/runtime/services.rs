@@ -142,6 +142,8 @@ pub(super) fn register_wasm_rpc_bridges(
   let var_allow = allow.clone();
   let live_env: LiveEnvMap = Arc::new(RwLock::new(initial_env.unwrap_or_else(|| Arc::new(std::env::vars().collect()))));
   let (kv, ev, route_registry) = (wasm_bridges::KvStore::new(), Arc::clone(&live_env), wasm_bridges::ServerRouteRegistry::new());
+  let (messaging_broker, messaging_backend) = cordis_package_wasm::MessagingBroker::in_memory();
+  ctx.provide_named(WASM_MESSAGING_BROKER_SERVICE, Arc::clone(&messaging_backend))?;
   let variables = wasm_bridges::VariablesStore::new().with_provider(move |_, k| var_allow.contains(k).then(|| read(&ev).get(k).cloned()).flatten());
   variables_entries.iter().for_each(|(k, v)| variables.set(k.clone(), v.clone()));
   let lt = logger.clone();
@@ -177,6 +179,8 @@ pub(super) fn register_wasm_rpc_bridges(
     route_registry,
     kv_store: kv,
     variables_store: variables,
+    messaging_broker,
+    messaging_backend,
     #[cfg(feature = "http")]
     http_bridge_ctx,
   })
