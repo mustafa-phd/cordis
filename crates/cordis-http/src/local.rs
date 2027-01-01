@@ -117,6 +117,43 @@ fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
   out
 }
 
+#[cfg(unix)]
+const O_NONBLOCK: i32 = {
+  #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+  {
+    0x0004
+  }
+  #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+  {
+    0x80
+  }
+  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
+  {
+    0x80
+  }
+  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
+  {
+    0x4000
+  }
+  #[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "solaris",
+    target_os = "illumos",
+    all(
+      any(target_os = "linux", target_os = "android"),
+      any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64")
+    ),
+  )))]
+  {
+    0x800
+  }
+};
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &str, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
   use std::path::Path;
@@ -152,7 +189,15 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
   };
   ensure!(canon_path.starts_with(&canon_root), HttpError::policy_denied("file: URL path escapes configured file_root"));
 
-  let file = match tokio::fs::File::open(&canon_path).await {
+  if let Ok(pre_meta) = tokio::fs::symlink_metadata(&canon_path).await {
+    ensure!(pre_meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
+  }
+
+  let mut open_opts = tokio::fs::OpenOptions::new();
+  open_opts.read(true);
+  #[cfg(unix)]
+  open_opts.custom_flags(O_NONBLOCK);
+  let file = match open_opts.open(&canon_path).await {
     Ok(f) => f,
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       return Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() }));
