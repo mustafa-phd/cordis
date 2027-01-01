@@ -7,12 +7,18 @@ use serde::{Serialize, de::DeserializeOwned};
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub mod wit {
-  wit_bindgen::generate!({ path: "../cordis-package-wasm/wit/wasi-cloud", world: "wasi-cloud-sdk", generate_all });
+  wit_bindgen::generate!({
+    path: "../cordis-package-wasm/wit/wasi-cloud",
+    world: "wasi-cloud-sdk",
+    generate_all,
+    ownership: Borrowing { duplicate_if_necessary: true },
+  });
   #[doc(hidden)]
   pub mod messaging_handler {
     wit_bindgen::generate!({
       path: "../cordis-package-wasm/wit/wasi-cloud",
       world: "wasi-messaging-handler",
+      ownership: Borrowing { duplicate_if_necessary: true },
       pub_export_macro: true,
       export_macro_name: "export_wasi_messaging_handler",
       with: {
@@ -125,12 +131,23 @@ pub mod kv {
     list_keys(&self, cursor: Option<&str>) -> Result<KeyResponse, KvError> { self.bucket.list_keys(cursor).map(|r| KeyResponse { keys: r.keys, cursor: r.cursor }).map_err(map_err) }
     increment(&self, key: &str, delta: i64) -> Result<i64, KvError> { wit_atomics::increment(&self.bucket, key, delta).map_err(map_err) }
     get_many(&self, keys: &[impl AsRef<str>]) -> Result<Vec<KeyValueEntry>, KvError> {
-      wit_batch::get_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err)
+      {
+        let refs: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+        wit_batch::get_many(&self.bucket, &refs).map_err(map_err)
+      }
     }
     set_many(&self, entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<(), KvError> {
-      wit_batch::set_many(&self.bucket, &entries.iter().map(|(k, v)| (String::from(k.as_ref()), v.as_ref().to_vec())).collect::<Vec<_>>()).map_err(map_err)
+      {
+        let pairs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_ref(), v.as_ref())).collect();
+        wit_batch::set_many(&self.bucket, &pairs).map_err(map_err)
+      }
     }
-    delete_many(&self, keys: &[impl AsRef<str>]) -> Result<(), KvError> { wit_batch::delete_many(&self.bucket, &keys.iter().map(|k| String::from(k.as_ref())).collect::<Vec<_>>()).map_err(map_err) }
+    delete_many(&self, keys: &[impl AsRef<str>]) -> Result<(), KvError> {
+      {
+        let refs: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+        wit_batch::delete_many(&self.bucket, &refs).map_err(map_err)
+      }
+    }
   }
   macro_rules! kv_typed_ops {
     (
@@ -526,16 +543,19 @@ pub mod tracing {
       super::{otel_wit, wit::wasi::otel::tracing as wit_tr},
       *,
     };
-    pub(super) fn to_wit_ctx(ctx: &SpanContext) -> wit_tr::SpanContext {
-      wit_tr::SpanContext {
-        trace_id: ctx.trace_id.clone(),
-        span_id: ctx.span_id.clone(),
+    pub(super) fn to_trace_state(ctx: &SpanContext) -> Vec<(&str, &str)> {
+      ctx.trace_state.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+    pub(super) fn to_wit_ctx<'a>(ctx: &'a SpanContext, trace_state: &'a [(&'a str, &'a str)]) -> wit_tr::SpanContextParam<'a> {
+      wit_tr::SpanContextParam {
+        trace_id: &ctx.trace_id,
+        span_id: &ctx.span_id,
         trace_flags: if ctx.sampled { wit_tr::TraceFlags::SAMPLED } else { wit_tr::TraceFlags::empty() },
         is_remote: ctx.is_remote,
-        trace_state: ctx.trace_state.clone(),
+        trace_state,
       }
     }
-    pub(super) fn from_wit_ctx(ctx: wit_tr::SpanContext) -> SpanContext {
+    pub(super) fn from_wit_ctx(ctx: wit_tr::SpanContextResult) -> SpanContext {
       SpanContext {
         trace_id: ctx.trace_id,
         span_id: ctx.span_id,
@@ -544,11 +564,19 @@ pub mod tracing {
         trace_state: ctx.trace_state,
       }
     }
-    pub(super) fn to_wit_span_data(d: &SpanData) -> wit_tr::SpanData {
-      wit_tr::SpanData {
-        name: d.name.clone(),
-        span_context: to_wit_ctx(&d.span_context),
-        parent_span_id: d.parent_span_id.clone(),
+    pub(super) fn with_wit_span_data(d: &SpanData, f: impl FnOnce(wit_tr::SpanData<'_>)) {
+      let ts = to_trace_state(&d.span_context);
+      let attrs = otel_wit::to_kvs(&d.attributes);
+      let scope_attrs = otel_wit::to_kvs(&d.instrumentation_scope.attributes);
+      let event_attrs: Vec<_> = d.events.iter().map(|e| otel_wit::to_kvs(&e.attributes)).collect();
+      let events: Vec<_> = d.events.iter().zip(&event_attrs).map(|(e, a)| wit_tr::Event { name: &e.name, time: otel_wit::to_dt(e.time), attributes: a }).collect();
+      let link_ts: Vec<_> = d.links.iter().map(|l| to_trace_state(&l.span_context)).collect();
+      let link_attrs: Vec<_> = d.links.iter().map(|l| otel_wit::to_kvs(&l.attributes)).collect();
+      let links: Vec<_> = d.links.iter().zip(link_ts.iter().zip(&link_attrs)).map(|(l, (ts, a))| wit_tr::Link { span_context: to_wit_ctx(&l.span_context, ts), attributes: a }).collect();
+      let span = wit_tr::SpanData {
+        name: &d.name,
+        span_context: to_wit_ctx(&d.span_context, &ts),
+        parent_span_id: &d.parent_span_id,
         span_kind: match d.span_kind {
           SpanKind::Client => wit_tr::SpanKind::Client,
           SpanKind::Server => wit_tr::SpanKind::Server,
@@ -558,25 +586,31 @@ pub mod tracing {
         },
         start_time: otel_wit::to_dt(d.start_time),
         end_time: otel_wit::to_dt(d.end_time),
-        attributes: d.attributes.iter().map(otel_wit::to_kv).collect(),
-        events: d.events.iter().map(|e| wit_tr::Event { name: e.name.clone(), time: otel_wit::to_dt(e.time), attributes: e.attributes.iter().map(otel_wit::to_kv).collect() }).collect(),
-        links: d.links.iter().map(|l| wit_tr::Link { span_context: to_wit_ctx(&l.span_context), attributes: l.attributes.iter().map(otel_wit::to_kv).collect() }).collect(),
+        attributes: &attrs,
+        events: &events,
+        links: &links,
         status: match &d.status {
           SpanStatus::Unset => wit_tr::Status::Unset,
           SpanStatus::Ok => wit_tr::Status::Ok,
-          SpanStatus::Error(msg) => wit_tr::Status::Error(msg.clone()),
+          SpanStatus::Error(msg) => wit_tr::Status::Error(msg.as_str()),
         },
-        instrumentation_scope: otel_wit::to_scope(&d.instrumentation_scope),
+        instrumentation_scope: otel_wit::to_scope(&d.instrumentation_scope, &scope_attrs),
         dropped_attributes: d.dropped_attributes,
         dropped_events: d.dropped_events,
         dropped_links: d.dropped_links,
-      }
+      };
+      f(span);
     }
   }
   impl_wasi_fns! {
     outer_span_context() -> SpanContext { wit_conv::from_wit_ctx(wit::wasi::otel::tracing::outer_span_context()); native: SpanContext::default() }
-    on_start(context: &SpanContext) { wit::wasi::otel::tracing::on_start(&wit_conv::to_wit_ctx(context)); native: () }
-    on_end(span_data: &SpanData) { wit::wasi::otel::tracing::on_end(&wit_conv::to_wit_span_data(span_data)); native: () }
+    on_start(context: &SpanContext) {
+      {
+        let ts = wit_conv::to_trace_state(context);
+        wit::wasi::otel::tracing::on_start(wit_conv::to_wit_ctx(context, &ts));
+      }; native: ()
+    }
+    on_end(span_data: &SpanData) { wit_conv::with_wit_span_data(span_data, wit::wasi::otel::tracing::on_end); native: () }
   }
   /// Creates a child [`SpanData`] correlated with the active host [`outer_span_context`].
   pub fn child_span(name: impl Into<String>, span_id: impl Into<String>) -> SpanData {
@@ -729,7 +763,10 @@ pub mod metrics {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
   mod wit_conv {
     use super::{
-      super::{otel_wit, wit::wasi::otel::metrics as wit_m},
+      super::{
+        otel_wit,
+        wit::wasi::otel::{metrics as wit_m, types as wit_ty},
+      },
       *,
     };
     fn to_temp(t: Temporality) -> wit_m::Temporality {
@@ -739,9 +776,9 @@ pub mod metrics {
         Temporality::LowMemory => wit_m::Temporality::LowMemory,
       }
     }
-    fn to_dp(dp: &MetricDataPoint) -> wit_m::DataPoint {
+    fn to_dp<'a>(dp: &MetricDataPoint, attributes: &'a [wit_ty::KeyValue<'a>]) -> wit_m::DataPoint<'a> {
       wit_m::DataPoint {
-        attributes: dp.attributes.iter().map(otel_wit::to_kv).collect(),
+        attributes,
         value: match dp.value {
           MetricValue::F64(v) => wit_m::DataValue::F64(v),
           MetricValue::S64(v) => wit_m::DataValue::S64(v),
@@ -749,59 +786,100 @@ pub mod metrics {
         },
       }
     }
-    pub(super) fn to_wit_rm(rm: &ResourceMetrics) -> wit_m::ResourceMetrics {
-      wit_m::ResourceMetrics {
-        resource: otel_wit::to_resource(&rm.resource),
-        scope_metrics: rm
-          .scope_metrics
-          .iter()
-          .map(|sm| wit_m::ScopeMetrics {
-            scope: otel_wit::to_scope(&sm.scope),
-            metrics: sm
-              .metrics
-              .iter()
-              .map(|m| wit_m::Metric {
-                name: m.name.clone(),
-                description: m.description.clone(),
-                unit: m.unit.clone(),
-                data: match &m.data {
-                  MetricData::Gauge { data_points, start_time, time } => {
-                    wit_m::MetricData::Gauge(wit_m::Gauge { data_points: data_points.iter().map(to_dp).collect(), start_time: start_time.map(otel_wit::to_dt), time: otel_wit::to_dt(*time) })
-                  }
-                  MetricData::Sum { data_points, start_time, time, temporality, is_monotonic } => wit_m::MetricData::Sum(wit_m::Sum {
-                    data_points: data_points.iter().map(to_dp).collect(),
-                    start_time: otel_wit::to_dt(*start_time),
-                    time: otel_wit::to_dt(*time),
-                    temporality: to_temp(*temporality),
-                    is_monotonic: *is_monotonic,
-                  }),
-                  MetricData::Histogram { data_points, start_time, time, temporality } => wit_m::MetricData::Histogram(wit_m::Histogram {
-                    data_points: data_points
-                      .iter()
-                      .map(|hp| wit_m::HistogramDataPoint {
-                        attributes: hp.attributes.iter().map(otel_wit::to_kv).collect(),
-                        count: hp.count,
-                        bounds: hp.bounds.clone(),
-                        bucket_counts: hp.bucket_counts.clone(),
-                        min: hp.min,
-                        max: hp.max,
-                        sum: hp.sum,
-                      })
-                      .collect(),
-                    start_time: otel_wit::to_dt(*start_time),
-                    time: otel_wit::to_dt(*time),
-                    temporality: to_temp(*temporality),
-                  }),
-                },
-              })
-              .collect(),
-          })
-          .collect(),
+    fn take<'a, T>(slice: &'a [T], cursor: &mut usize, len: usize) -> &'a [T] {
+      let end = *cursor + len;
+      let out = &slice[*cursor..end];
+      *cursor = end;
+      out
+    }
+    pub(super) fn with_wit_rm<R>(rm: &ResourceMetrics, f: impl FnOnce(wit_m::ResourceMetrics<'_>) -> R) -> R {
+      let mut all_kvs = Vec::new();
+      all_kvs.extend(rm.resource.attributes.iter().map(otel_wit::to_kv));
+      for sm in &rm.scope_metrics {
+        all_kvs.extend(sm.scope.attributes.iter().map(otel_wit::to_kv));
       }
+      for sm in &rm.scope_metrics {
+        for m in &sm.metrics {
+          match &m.data {
+            MetricData::Gauge { data_points, .. } | MetricData::Sum { data_points, .. } => {
+              for dp in data_points {
+                all_kvs.extend(dp.attributes.iter().map(otel_wit::to_kv));
+              }
+            }
+            MetricData::Histogram { data_points, .. } => {
+              for hp in data_points {
+                all_kvs.extend(hp.attributes.iter().map(otel_wit::to_kv));
+              }
+            }
+          }
+        }
+      }
+      let mut kv_i = 0;
+      let res_attrs = take(&all_kvs, &mut kv_i, rm.resource.attributes.len());
+      let scope_attrs: Vec<_> = rm.scope_metrics.iter().map(|sm| take(&all_kvs, &mut kv_i, sm.scope.attributes.len())).collect();
+      let (mut all_dps, mut all_hdps) = (Vec::new(), Vec::new());
+      for sm in &rm.scope_metrics {
+        for m in &sm.metrics {
+          match &m.data {
+            MetricData::Gauge { data_points, .. } | MetricData::Sum { data_points, .. } => {
+              for dp in data_points {
+                all_dps.push(to_dp(dp, take(&all_kvs, &mut kv_i, dp.attributes.len())));
+              }
+            }
+            MetricData::Histogram { data_points, .. } => {
+              for hp in data_points {
+                all_hdps.push(wit_m::HistogramDataPoint {
+                  attributes: take(&all_kvs, &mut kv_i, hp.attributes.len()),
+                  count: hp.count,
+                  bounds: &hp.bounds,
+                  bucket_counts: &hp.bucket_counts,
+                  min: hp.min,
+                  max: hp.max,
+                  sum: hp.sum,
+                });
+              }
+            }
+          }
+        }
+      }
+      let (mut dp_i, mut hdp_i) = (0, 0);
+      let mut all_metrics = Vec::new();
+      for sm in &rm.scope_metrics {
+        for m in &sm.metrics {
+          let data = match &m.data {
+            MetricData::Gauge { data_points, start_time, time } => {
+              wit_m::MetricData::Gauge(wit_m::Gauge { data_points: take(&all_dps, &mut dp_i, data_points.len()), start_time: start_time.map(otel_wit::to_dt), time: otel_wit::to_dt(*time) })
+            }
+            MetricData::Sum { data_points, start_time, time, temporality, is_monotonic } => wit_m::MetricData::Sum(wit_m::Sum {
+              data_points: take(&all_dps, &mut dp_i, data_points.len()),
+              start_time: otel_wit::to_dt(*start_time),
+              time: otel_wit::to_dt(*time),
+              temporality: to_temp(*temporality),
+              is_monotonic: *is_monotonic,
+            }),
+            MetricData::Histogram { data_points, start_time, time, temporality } => wit_m::MetricData::Histogram(wit_m::Histogram {
+              data_points: take(&all_hdps, &mut hdp_i, data_points.len()),
+              start_time: otel_wit::to_dt(*start_time),
+              time: otel_wit::to_dt(*time),
+              temporality: to_temp(*temporality),
+            }),
+          };
+          all_metrics.push(wit_m::Metric { name: &m.name, description: &m.description, unit: &m.unit, data });
+        }
+      }
+      let mut m_i = 0;
+      let scope_metrics: Vec<_> = rm
+        .scope_metrics
+        .iter()
+        .zip(scope_attrs)
+        .map(|(sm, attrs)| wit_m::ScopeMetrics { scope: otel_wit::to_scope(&sm.scope, attrs), metrics: take(&all_metrics, &mut m_i, sm.metrics.len()) })
+        .collect();
+      let wit_rm = wit_m::ResourceMetrics { resource: otel_wit::to_resource(&rm.resource, res_attrs), scope_metrics: &scope_metrics };
+      f(wit_rm)
     }
   }
   impl_wasi_fns! {
-    export(rm: &ResourceMetrics) -> Result<(), String> { super::wit::wasi::otel::metrics::export(&wit_conv::to_wit_rm(rm)); native: Ok(()) }
+    export(rm: &ResourceMetrics) -> Result<(), String> { wit_conv::with_wit_rm(rm, super::wit::wasi::otel::metrics::export); native: Ok(()) }
   }
 }
 
@@ -847,18 +925,21 @@ pub mod logs {
     on_emit(record: &OtelLogRecord) {
       {
         use super::{otel_wit, wit::wasi::otel::logs as wit_l};
+        let attrs = record.attributes.as_deref().map(otel_wit::to_kvs);
+        let res_attrs = record.resource.as_ref().map(|r| otel_wit::to_kvs(&r.attributes));
+        let scope_attrs = record.instrumentation_scope.as_ref().map(|s| otel_wit::to_kvs(&s.attributes));
         let wit_rec = wit_l::LogRecord {
           timestamp: record.timestamp.map(otel_wit::to_dt),
           observed_timestamp: record.observed_timestamp.map(otel_wit::to_dt),
-          severity_text: record.severity_text.clone(),
+          severity_text: record.severity_text.as_deref(),
           severity_number: record.severity_number,
-          body: record.body.clone(),
-          attributes: record.attributes.as_ref().map(|a| a.iter().map(otel_wit::to_kv).collect()),
-          event_name: record.event_name.clone(),
-          resource: record.resource.as_ref().map(otel_wit::to_resource),
-          instrumentation_scope: record.instrumentation_scope.as_ref().map(otel_wit::to_scope),
+          body: record.body.as_deref(),
+          attributes: attrs.as_deref(),
+          event_name: record.event_name.as_deref(),
+          resource: record.resource.as_ref().zip(res_attrs.as_deref()).map(|(r, a)| otel_wit::to_resource(r, a)),
+          instrumentation_scope: record.instrumentation_scope.as_ref().zip(scope_attrs.as_deref()).map(|(s, a)| otel_wit::to_scope(s, a)),
         };
-        wit_l::on_emit(&wit_rec);
+        wit_l::on_emit(wit_rec);
       }; native: ()
     }
   }
@@ -871,17 +952,21 @@ mod otel_wit {
     tracing::{Datetime, InstrumentationScope, KeyValue},
     wit::wasi::{clocks::wall_clock as wit_clock, otel::types as wit_ty},
   };
+  use alloc::vec::Vec;
   pub(super) fn to_dt(dt: Datetime) -> wit_clock::Datetime {
     wit_clock::Datetime { seconds: dt.seconds, nanoseconds: dt.nanoseconds }
   }
-  pub(super) fn to_kv(kv: &KeyValue) -> wit_ty::KeyValue {
-    wit_ty::KeyValue { key: kv.key.clone(), value: kv.value.clone() }
+  pub(super) fn to_kv(kv: &KeyValue) -> wit_ty::KeyValue<'_> {
+    wit_ty::KeyValue { key: &kv.key, value: &kv.value }
   }
-  pub(super) fn to_resource(r: &OtelResource) -> wit_ty::Resource {
-    wit_ty::Resource { attributes: r.attributes.iter().map(to_kv).collect(), schema_url: r.schema_url.clone() }
+  pub(super) fn to_kvs(kvs: &[KeyValue]) -> Vec<wit_ty::KeyValue<'_>> {
+    kvs.iter().map(to_kv).collect()
   }
-  pub(super) fn to_scope(s: &InstrumentationScope) -> wit_ty::InstrumentationScope {
-    wit_ty::InstrumentationScope { name: s.name.clone(), version: s.version.clone(), schema_url: s.schema_url.clone(), attributes: s.attributes.iter().map(to_kv).collect() }
+  pub(super) fn to_resource<'a>(r: &'a OtelResource, attributes: &'a [wit_ty::KeyValue<'a>]) -> wit_ty::Resource<'a> {
+    wit_ty::Resource { attributes, schema_url: r.schema_url.as_deref() }
+  }
+  pub(super) fn to_scope<'a>(s: &'a InstrumentationScope, attributes: &'a [wit_ty::KeyValue<'a>]) -> wit_ty::InstrumentationScope<'a> {
+    wit_ty::InstrumentationScope { name: &s.name, version: s.version.as_deref(), schema_url: s.schema_url.as_deref(), attributes }
   }
 }
 
@@ -1009,8 +1094,8 @@ pub mod blobstore {
     delete_object(&self, name: &str) -> Result<(), BlobError> { self.handle.delete_object(name).map_err(BlobError::Store) }
     delete_objects(&self, names: &[impl AsRef<str>]) -> Result<(), BlobError> {
       {
-        let owned: Vec<String> = names.iter().map(|n| String::from(n.as_ref())).collect();
-        self.handle.delete_objects(&owned).map_err(BlobError::Store)
+        let refs: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        self.handle.delete_objects(&refs).map_err(BlobError::Store)
       }
     }
     has_object(&self, name: &str) -> Result<bool, BlobError> { self.handle.has_object(name).map_err(BlobError::Store) }
@@ -1306,8 +1391,8 @@ pub mod blobstore {
   }
 
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
-  fn to_wit_id(id: &ObjectId) -> wit_ty::ObjectId {
-    wit_ty::ObjectId { container: id.container.clone(), object: id.object.clone() }
+  fn to_wit_id(id: &ObjectId) -> wit_ty::ObjectId<'_> {
+    wit_ty::ObjectId { container: &id.container, object: &id.object }
   }
 
   impl_wasi_fns! {
@@ -1315,8 +1400,8 @@ pub mod blobstore {
     get_container(name: &str) -> Result<Container, BlobError> { Container::get(name) }
     delete_container(name: &str) -> Result<(), BlobError> { wit_bs::delete_container(name).map_err(BlobError::Store) }
     container_exists(name: &str) -> Result<bool, BlobError> { wit_bs::container_exists(name).map_err(BlobError::Store) }
-    copy_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::copy_object(&to_wit_id(src), &to_wit_id(dest)).map_err(BlobError::Store) }
-    move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::move_object(&to_wit_id(src), &to_wit_id(dest)).map_err(BlobError::Store) }
+    copy_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::copy_object(to_wit_id(src), to_wit_id(dest)).map_err(BlobError::Store) }
+    move_object(src: &ObjectId, dest: &ObjectId) -> Result<(), BlobError> { wit_bs::move_object(to_wit_id(src), to_wit_id(dest)).map_err(BlobError::Store) }
   }
 }
 /// WASI messaging (`wasi:messaging/{types,producer,request-reply,incoming-handler}@0.2.0-draft`) wrapper.
@@ -1439,7 +1524,12 @@ pub mod messaging {
     content_type(&self) -> Option<String> { self.handle.content_type(); native: self.content_type.clone() }
     set_content_type(&mut self, content_type: &str) { self.handle.set_content_type(content_type); native: self.content_type = Some(String::from(content_type)) }
     metadata(&self) -> Option<Vec<(String, String)>> { self.handle.metadata(); native: (!self.metadata.is_empty()).then(|| self.metadata.clone()) }
-    set_metadata(&mut self, meta: &[(String, String)]) { self.handle.set_metadata(meta); native: self.metadata = meta.to_vec() }
+    set_metadata(&mut self, meta: &[(String, String)]) {
+      {
+        let pairs: Vec<(&str, &str)> = meta.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.handle.set_metadata(&pairs)
+      }; native: self.metadata = meta.to_vec()
+    }
     add_metadata(&mut self, key: &str, value: &str) { self.handle.add_metadata(key, value); native: self.metadata.push((String::from(key), String::from(value))) }
     remove_metadata(&mut self, key: &str) { self.handle.remove_metadata(key); native: self.metadata.retain(|(k, _)| k != key) }
     data(&self) -> Vec<u8> { self.handle.data(); native: self.data.clone() }

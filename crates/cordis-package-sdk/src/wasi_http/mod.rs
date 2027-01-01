@@ -33,7 +33,16 @@ pub const BYTES_CONTENT_TYPE: &str = "application/octet-stream";
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub mod wit {
-  wit_bindgen::generate!({ path: "../cordis-package-wasm/wit/wasi-http", world: "proxy", generate_all, pub_export_macro: true, export_macro_name: "export_wasi_http_proxy" });
+  // `duplicate_if_necessary: false` works around a wit-bindgen 0.61.1 codegen bug where
+  // `ResponseOutparam::set` emits `ErrorCodeResult` in its signature but matches `ErrorCodeParam`.
+  wit_bindgen::generate!({
+    path: "../cordis-package-wasm/wit/wasi-http",
+    world: "proxy",
+    generate_all,
+    ownership: Borrowing { duplicate_if_necessary: false },
+    pub_export_macro: true,
+    export_macro_name: "export_wasi_http_proxy",
+  });
 }
 macro_rules! http_str_enum {
   ($name:ident; $($var:ident => $label:literal),+ $(,)?) => {
