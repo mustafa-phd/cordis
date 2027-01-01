@@ -1,10 +1,38 @@
-use super::policy::{CacheControl, parse_cache_control, vary_matches};
+use super::policy::{CacheControl, credential_fingerprint, credential_fingerprints_match, parse_cache_control, vary_matches};
 use super::{CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS};
 use crate::headers::HttpHeaders;
 use bytes::Bytes;
 use cordis_core::FastMap;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, fmt, future::Future, ops::Deref, pin::Pin, sync::Arc, sync::Mutex};
+use std::{
+  borrow::Cow,
+  fmt,
+  future::Future,
+  ops::Deref,
+  pin::Pin,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
+};
+
+fn generate_credential_key() -> [u8; 32] {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let mut key = [0u8; 32];
+    if getrandom::fill(&mut key).is_ok() {
+      return key;
+    }
+  }
+  static COUNTER: AtomicU64 = AtomicU64::new(1);
+  let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+  let mut h = cordis_integrity::Blake3Hasher::new();
+  h.update(b"cordis-http-cache-cred-key-v1");
+  h.update(&seq.to_le_bytes());
+  h.update(&cordis_core::now_epoch_ms().to_le_bytes());
+  h.update(&(std::ptr::from_ref(&seq) as usize as u64).to_le_bytes());
+  *h.finalize().as_bytes()
+}
 
 pub type CacheFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -111,6 +139,8 @@ pub struct CachedResponse {
   pub body: Bytes,
   pub url: String,
   pub vary: Vec<(String, String)>,
+  #[serde(default)]
+  pub credential_fingerprint: Option<[u8; 32]>,
   pub request_time: u64,
   pub response_time: u64,
   pub initial_age: u64,
@@ -146,16 +176,19 @@ pub(super) struct CacheLookupHit {
 pub struct SharedCacheStore {
   store: Arc<dyn HttpCacheStore>,
   memory: Option<MemoryCacheStore>,
+  credential_key: [u8; 32],
 }
 
 impl SharedCacheStore {
   pub fn new(store: Arc<dyn HttpCacheStore>) -> Self {
     let memory = store.as_memory_store().cloned();
-    Self { store, memory }
+    let credential_key = memory.as_ref().map_or_else(generate_credential_key, |m| m.inner.credential_key);
+    Self { store, memory, credential_key }
   }
   pub(crate) fn from_memory(store: MemoryCacheStore) -> Self {
+    let credential_key = store.inner.credential_key;
     let arc: Arc<dyn HttpCacheStore> = Arc::new(store.clone());
-    Self { store: arc, memory: Some(store) }
+    Self { store: arc, memory: Some(store), credential_key }
   }
   pub fn as_arc(&self) -> &Arc<dyn HttpCacheStore> {
     &self.store
@@ -163,11 +196,16 @@ impl SharedCacheStore {
   pub fn into_arc(self) -> Arc<dyn HttpCacheStore> {
     self.store
   }
+  pub(super) fn credential_fingerprint(&self, req_headers: &HttpHeaders) -> Option<[u8; 32]> {
+    credential_fingerprint(&self.credential_key, req_headers)
+  }
   pub(super) async fn get_entry(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
     if let Some(mem) = &self.memory {
       return mem.get_sync(method, url, req_headers);
     }
     let entry = self.store.get(method, url, req_headers).await?;
+    let expected_fp = self.credential_fingerprint(req_headers);
+    bail_if!(!credential_fingerprints_match(entry.credential_fingerprint, expected_fp), None);
     let resp_cc = parse_cache_control(&entry.headers);
     Some(CacheLookupHit { entry: Arc::new(entry), resp_cc })
   }
@@ -340,12 +378,13 @@ impl MemoryCacheShard {
     }
   }
 
-  fn get(&mut self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
+  fn get(&mut self, method: &str, url: &str, req_headers: &HttpHeaders, cred_fp: Option<[u8; 32]>) -> Option<CacheLookupHit> {
     let slots = self.url_index.get(url)?;
     let mut matched = None;
     for &idx in slots.iter().rev() {
       if let Some(se) = &self.nodes[idx as usize].slot
         && se.method.as_ref() == method
+        && credential_fingerprints_match(se.entry.credential_fingerprint, cred_fp)
         && vary_matches(req_headers, &se.entry.vary)
       {
         matched = Some(idx);
@@ -380,8 +419,14 @@ impl MemoryCacheShard {
     }
     bail_if!(is_vary_star);
     // Replace existing matching variant in-place if present
-    let existing_idx =
-      self.url_index.get(url).and_then(|slots| slots.iter().copied().find(|&idx| self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary)));
+    let existing_idx = self.url_index.get(url).and_then(|slots| {
+      slots.iter().copied().find(|&idx| {
+        self.nodes[idx as usize]
+          .slot
+          .as_ref()
+          .is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary && credential_fingerprints_match(se.entry.credential_fingerprint, entry.credential_fingerprint))
+      })
+    });
     if let Some(idx) = existing_idx {
       let old_bytes = self.nodes[idx as usize].slot.as_ref().map_or(0, |se| se.size_bytes);
       self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
@@ -465,6 +510,7 @@ impl MemoryCacheShard {
 struct MemoryCacheStoreInner {
   shards: Box<[Mutex<MemoryCacheShard>]>,
   shard_mask: usize,
+  credential_key: [u8; 32],
   max_entries: usize,
   max_bytes: usize,
   max_entry_bytes: usize,
@@ -533,7 +579,9 @@ impl MemoryCacheStore {
         Mutex::new(MemoryCacheShard::new(se, sb, max_entry_bytes, max_variants_per_key))
       })
       .collect();
-    Self { inner: Arc::new(MemoryCacheStoreInner { shards: shards.into_boxed_slice(), shard_mask: num_shards - 1, max_entries, max_bytes, max_entry_bytes }) }
+    Self {
+      inner: Arc::new(MemoryCacheStoreInner { shards: shards.into_boxed_slice(), shard_mask: num_shards - 1, credential_key: generate_credential_key(), max_entries, max_bytes, max_entry_bytes }),
+    }
   }
 
   #[inline]
@@ -574,7 +622,8 @@ impl MemoryCacheStore {
   fn get_sync(&self, method: &str, url: &str, req_headers: &HttpHeaders) -> Option<CacheLookupHit> {
     let method = normalize_method_borrowed(method);
     let url = normalize_cache_url(url);
-    self.shard_for(&url).lock().ok().and_then(|mut g| g.get(&method, &url, req_headers))
+    let cred_fp = credential_fingerprint(&self.inner.credential_key, req_headers);
+    self.shard_for(&url).lock().ok().and_then(|mut g| g.get(&method, &url, req_headers, cred_fp))
   }
 
   fn put_sync(&self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
