@@ -1,0 +1,32 @@
+package wasmcloud:secrets@0.1.0-draft;
+
+interface store {
+    /// A secret value, which can be either a string or a binary byte array.
+    variant secret-value {
+        %string(string),
+        binary(list<u8>),
+    }
+
+    /// Errors that can occur when fetching a secret.
+    variant secrets-error {
+        upstream(string),
+        io(string),
+        not-found,
+    }
+
+    /// An opaque handle to a secret value.
+    resource secret;
+
+    /// Retrieve a secret by key, returning an opaque handle to the secret.
+    get: func(key: string) -> result<secret, secrets-error>;
+
+    /// Retrieve a field of an opaque secret by key and optional field name.
+    get-opaque: func(key: string, field: option<string>) -> result<secret, secrets-error>;
+}
+
+interface reveal {
+    use store.{secret, secret-value};
+
+    /// Reveal the underlying value of an opaque secret handle.
+    reveal: func(s: borrow<secret>) -> secret-value;
+}

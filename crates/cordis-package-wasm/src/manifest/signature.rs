@@ -114,7 +114,7 @@ impl Serialize for SortedSet<'_> {
 #[derive(Serialize)]
 struct CanonicalManifest<'a> {
   name: &'a str,
-  sets: [SortedSet<'a>; 10],
+  sets: [SortedSet<'a>; 11],
   dependencies: &'a [WasmManifestDependency],
   fs_root: Option<&'a str>,
   profile: Option<&'a str>,
@@ -140,6 +140,7 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
         SortedSet(&m.allowed_blob_containers),
         SortedSet(&m.allowed_messaging_topics),
         SortedSet(&m.allowed_sql_databases),
+        SortedSet(&m.allowed_secrets),
       ],
       dependencies: &m.dependencies,
       fs_root: m.fs_root.as_deref(),

@@ -38,7 +38,8 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
       | "allowed_provides"
       | "allowed_blob_containers"
       | "allowed_messaging_topics"
-      | "allowed_sql_databases" => {
+      | "allowed_sql_databases"
+      | "allowed_secrets" => {
         format!("grant via `WasmPluginLoader::with_{field}`")
       }
       "fs_root" => "configure via `WasmPluginLoader::with_fs_root`".into(),
@@ -67,6 +68,7 @@ pub struct WasmCapabilitySet {
   pub(super) allowed_blob_containers: CapStringSet,
   pub(super) allowed_messaging_topics: Arc<MessagingTopicMatcher>,
   pub(super) allowed_sql_databases: CapStringSet,
+  pub(super) allowed_secrets: CapStringSet,
 }
 
 impl CapStringSet {
@@ -158,7 +160,7 @@ impl WasmCapabilitySet {
       && self.allowed_messaging_topics.is_empty()
       && [
         &self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers,
-        &self.allowed_sql_databases,
+        &self.allowed_sql_databases, &self.allowed_secrets,
       ]
       .iter()
       .all(|s| s.is_empty())
@@ -181,6 +183,7 @@ impl WasmCapabilitySet {
       allowed_blob_containers: f(&self.allowed_blob_containers, &other.allowed_blob_containers),
       allowed_messaging_topics: topics,
       allowed_sql_databases: f(&self.allowed_sql_databases, &other.allowed_sql_databases),
+      allowed_secrets: f(&self.allowed_secrets, &other.allowed_secrets),
     }
   }
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
@@ -195,6 +198,7 @@ impl WasmCapabilitySet {
       allowed_blob_containers: CapStringSet::from_hash_set(m.allowed_blob_containers.clone()),
       allowed_messaging_topics: Arc::new(MessagingTopicMatcher::compile(m.allowed_messaging_topics.iter().map(String::as_str))?),
       allowed_sql_databases: CapStringSet::from_hash_set(m.allowed_sql_databases.clone()),
+      allowed_secrets: CapStringSet::from_hash_set(m.allowed_secrets.clone()),
     })
   }
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
@@ -219,6 +223,7 @@ impl WasmCapabilitySet {
     with_allowed_provides, allowed_provides => allowed_provides;
     with_allowed_blob_containers, allowed_blob_containers => allowed_blob_containers;
     with_allowed_sql_databases, allowed_sql_databases => allowed_sql_databases;
+    with_allowed_secrets, allowed_secrets => allowed_secrets;
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();

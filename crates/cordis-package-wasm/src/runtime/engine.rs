@@ -629,6 +629,8 @@ pub(super) struct ComponentSpec {
   pub(super) messaging_broker: Option<crate::stores::MessagingBroker>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) sql_store: Option<crate::stores::SqlStore>,
+  #[cfg(feature = "wasi-cloud")]
+  pub(super) secrets_store: Option<crate::stores::SecretsStore>,
   pub(super) fs_root: Option<Arc<str>>,
   pub(super) log_sink: Option<WasmLogSink>,
   pub(super) capabilities: Arc<WasmCapabilitySet>,

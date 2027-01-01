@@ -23,6 +23,7 @@ pub struct WasmPluginHandleSlot {
 type WasmPluginSpanHook = Arc<dyn Fn(&crate::runtime::trace::WasmSpanRecord) + Send + Sync>;
 type WasmPluginMetricHook = Arc<dyn Fn(&crate::runtime::trace::WasmOtelMetricRecord) + Send + Sync>;
 type WasmPluginLogHook = Arc<dyn Fn(&crate::runtime::trace::WasmOtelLogRecord) + Send + Sync>;
+type WasmSecretRevealHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 #[derive(Default)]
 struct ObserverInner {
   // Type-erased `WasmPluginHandle` to break auto-trait (`Send`/`Sync`) recursion
@@ -40,11 +41,13 @@ struct ObserverInner {
   has_span_hook: AtomicBool,
   has_metric_hook: AtomicBool,
   has_log_hook: AtomicBool,
+  has_secret_reveal_hook: AtomicBool,
   on_event_dropped: Mutex<Option<WasmEventDropHook>>,
   on_error: Mutex<Option<WasmPluginErrorHook>>,
   on_span: Mutex<Option<WasmPluginSpanHook>>,
   on_metric: Mutex<Option<WasmPluginMetricHook>>,
   on_log: Mutex<Option<WasmPluginLogHook>>,
+  on_secret_reveal: Mutex<Option<WasmSecretRevealHook>>,
 }
 #[derive(Clone, Default)]
 pub struct WasmPluginObserver {
@@ -144,6 +147,19 @@ impl WasmPluginObserver {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
     self.inner.has_error_hook.store(true, Ordering::Release);
     self
+  }
+  pub fn with_on_secret_reveal<F: Fn(&str, &str) + Send + Sync + 'static>(self, h: F) -> Self {
+    *lock(&self.inner.on_secret_reveal) = Some(Arc::new(h));
+    self.inner.has_secret_reveal_hook.store(true, Ordering::Release);
+    self
+  }
+  #[cfg(feature = "wasi-cloud")]
+  pub(in crate::runtime) fn record_secret_reveal(&self, plugin_name: &str, key: &str) {
+    if self.inner.has_secret_reveal_hook.load(Ordering::Acquire)
+      && let Some(h) = lock(&self.inner.on_secret_reveal).clone()
+    {
+      h(plugin_name, key);
+    }
   }
   #[cfg(feature = "wasi-cloud")]
   pub fn with_otlp_exporter(self, exporter: &crate::runtime::OtlpExporterHandle) -> Self {
