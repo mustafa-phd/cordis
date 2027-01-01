@@ -487,14 +487,22 @@ impl TemplateService {
     let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
     AsyncHooks { head, slot_resolver, slots_active, head_active }
   }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  fn resolve_mounted_hooks(&self, cached_head: Option<&Scoped<RenderHead>>, cached_resolver: Option<&TemplateSlotResolverService>) -> AsyncHooks {
+    let head = cached_head.cloned().or_else(|| self.render_head.load().as_deref().cloned());
+    let slot_resolver = cached_resolver.cloned().or_else(|| self.slot_resolver.load().as_deref().cloned());
+    let slots_active = self.has_async_slots() || slot_resolver.as_ref().is_some_and(TemplateSlotResolverService::has_providers);
+    let head_active = head.as_deref().is_some_and(RenderHead::has_active_hooks);
+    AsyncHooks { head, slot_resolver, slots_active, head_active }
+  }
   #[cfg(not(target_arch = "wasm32"))]
   async fn spawn_resolve_and_eval_with_scope<T: Send + 'static, G>(
-    svc: Scoped<Self>, (path, ns): (PathBuf, Option<PathBuf>), render_opts: RenderOptions, slot_resolver: Option<TemplateSlotResolverService>, cancel: Option<Arc<AtomicBool>>,
+    svc: Scoped<Self>, resolved: Arc<(PathBuf, Option<PathBuf>)>, render_opts: RenderOptions, slot_resolver: Option<TemplateSlotResolverService>, cancel: Option<Arc<AtomicBool>>,
     enter_blocking: impl FnOnce() -> G + Send + 'static, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
   ) -> Result<(T, RenderContext), TemplateError> {
     tokio::task::spawn_blocking(move || {
       let _scope = enter_blocking();
-      let (tpl, mut rc) = svc.resolve_with_context(&path, ns.as_deref(), render_opts)?;
+      let (tpl, mut rc) = svc.resolve_with_context(&resolved.0, resolved.1.as_deref(), render_opts)?;
       rc.set_slot_resolver(slot_resolver);
       rc.set_cancel_flag(cancel);
       Ok((render(&tpl, &rc)?, rc))
@@ -537,12 +545,14 @@ impl TemplateService {
         TemplateError::Render("template render timed out".into())
       }
     }
+    let (render_opts, head_opts) = if head_active { (opts.clone(), Some(opts)) } else { (opts, None) };
     let render_fut = {
-      let (svc, opts_cl, cancel_cl) = (scope.clone(), opts.clone(), cancel.clone());
+      let (svc, cancel_cl) = (scope.clone(), cancel.clone());
       let cancel_ref = cancel.as_ref();
       async move {
-        let eval_fut =
-          Self::spawn_resolve_and_eval_with_scope(svc, resolved, opts_cl, active_resolver, cancel_cl, enter_blocking, move |tpl, rc| Ok((tpl.hash, eval_ctx_segments(tpl, &props, rc, slots_active)?)));
+        let eval_fut = Self::spawn_resolve_and_eval_with_scope(svc, resolved, render_opts, active_resolver, cancel_cl, enter_blocking, move |tpl, rc| {
+          Ok((tpl.hash, eval_ctx_segments(tpl, &props, rc, slots_active)?))
+        });
         let ((digest, seg_buf), mut rc) = match deadline {
           Some(d) => tokio::time::timeout_at(d, eval_fut).await.map_err(|_| timeout_err(cancel_ref, abort))??,
           None => eval_fut.await?,
@@ -552,8 +562,13 @@ impl TemplateService {
         Ok::<_, TemplateError>((digest, body_html, body_flags, rc.options))
       }
     };
-    let head_fut = run_ssr(enforce_ssr_deadline, deadline, opts.error_mode, cancel.as_ref(), abort, collect_head_nodes(head_path, head.as_ref(), page_title, &opts, cancel.as_ref()));
-    let ((digest, body_html, body_flags, mut final_opts), nodes) = futures_util::future::try_join(render_fut, head_fut).await?;
+    let ((digest, body_html, body_flags, mut final_opts), nodes) = match head_opts {
+      Some(ref h_opts) => {
+        let head_fut = run_ssr(enforce_ssr_deadline, deadline, h_opts.error_mode, cancel.as_ref(), abort, collect_head_nodes(head_path, head.as_ref(), page_title, h_opts, cancel.as_ref()));
+        futures_util::future::try_join(render_fut, head_fut).await?
+      }
+      None => (render_fut.await?, Vec::new()),
+    };
     final_opts.render_timeout = rem();
     let html = run_ssr(enforce_ssr_deadline, deadline, final_opts.error_mode, cancel.as_ref(), abort, finish_html_with_head(body_html, body_flags, nodes, &final_opts, cancel.as_ref())).await?;
     Ok((digest, html, final_opts))
@@ -562,7 +577,7 @@ impl TemplateService {
   pub async fn render_scoped_with_permit_and_cancel_with_scope<G>(
     scope: &Scoped<Self>, ctx: Option<&CordisContext>, input: TemplateRequest, permit: tokio::sync::OwnedSemaphorePermit, cancel: Arc<AtomicBool>, enter_blocking: impl FnOnce() -> G + Send + 'static,
   ) -> Result<TemplateResponse, TemplateError> {
-    let resolved = resolve_scoped_entry(scope, &input.path)?;
+    let resolved = Arc::new(resolve_scoped_entry(scope, &input.path)?);
     let hooks = scope.resolve_async_hooks(ctx);
     if !hooks.slots_active && !hooks.head_active {
       let (svc, cancel_cl) = (scope.clone(), Arc::clone(&cancel));
@@ -597,18 +612,35 @@ impl TemplateService {
     Ok(stream)
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-  fn try_render_inline(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<(String, Option<String>)>, TemplateError> {
-    let Some(entry) = can_bypass_ssr(&self.cfg.render_options, true).then(|| self.resolved.get_in_shard(norm_path, shard_idx, namespace).filter(|e| e.exec_hints().1)).flatten() else {
+  fn try_render_inline(&self, norm_path: &Path, shard_idx: usize, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<Option<InlineRender>, TemplateError> {
+    let Some(entry) = self.resolved.get_in_shard(norm_path, shard_idx, namespace).filter(|e| e.exec_hints().1) else {
       return Ok(None);
     };
     let inline_limits = VmLimits { max_fuel: self.cfg.limits.max_fuel.min(1024), max_allocations: self.cfg.limits.max_allocations.min(32 * 1024), ..self.cfg.limits };
-    let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
-    match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &self.cfg.render_options, nonce.as_deref()) {
-      Ok((html, _)) => Ok(Some((html, nonce))),
-      Err(TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. }) if limit < self.cfg.limits.max_fuel => Ok(None),
-      Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. }) if limit < self.cfg.limits.max_allocations => Ok(None),
-      Err(e) => Err(e),
+    let is_inline_limit = |e: &TemplateError| match e {
+      TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit }, .. } => *limit < self.cfg.limits.max_fuel,
+      TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit }, .. } => *limit < self.cfg.limits.max_allocations,
+      _ => false,
+    };
+    if can_bypass_ssr(&self.cfg.render_options, true) {
+      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
+      return match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &self.cfg.render_options, nonce.as_deref()) {
+        Ok((html, _)) => Ok(Some((html, nonce, Vec::new()))),
+        Err(e) if is_inline_limit(&e) => Ok(None),
+        Err(e) => Err(e),
+      };
     }
+    check_render_ready(None, Some(&self.cfg.render_options))?;
+    let opts = self.request_opts()?;
+    let nonce = opts.validate_nonce().map_err(|e| notify_render_err(&opts, &e))?;
+    let (html, flags) = match self.eval_entry_with_limits((&entry, namespace), props, inline_limits, None, &opts, nonce) {
+      Ok(res) => res,
+      Err(e) if is_inline_limit(&e) => return Ok(None),
+      Err(e) => return Err(e),
+    };
+    let html = render_raw_via_ssr_sync(html, flags, &opts)?;
+    let link_headers = opts.response.header_values("link");
+    Ok(Some((html, opts.nonce, link_headers)))
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn resolve_with_context(&self, path: &Path, namespace: Option<&Path>, opts: RenderOptions) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
@@ -638,6 +670,8 @@ impl Service for TemplateService {
     values.iter().fold(TemplateInterceptMeta::default(), |acc, layer| acc.intersect(layer))
   }
 }
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+type InlineRender = (String, Option<String>, Vec<String>);
 #[cfg(not(target_arch = "wasm32"))]
 struct AsyncHooks {
   head: Option<Scoped<RenderHead>>,
@@ -647,7 +681,7 @@ struct AsyncHooks {
 }
 #[cfg(not(target_arch = "wasm32"))]
 struct BufferedTarget<'a> {
-  resolved: (PathBuf, Option<PathBuf>),
+  resolved: Arc<(PathBuf, Option<PathBuf>)>,
   head_path: &'a str,
   props: HashMap<String, TemplateValue>,
   opts: RenderOptions,

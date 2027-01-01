@@ -5352,3 +5352,186 @@ async fn mounted_inline_small_loop_and_sync_fallback_parity() {
   assert_eq!(server2.inject(get("/aborted")).await.status, 500);
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn csp_nonce_enforcement_blocks_ssr_bypass_in_buffered_async_slots_and_mounted_routes() {
+  use crate::{extract_csp_nonce, inject_bytes, start_server_with_templates};
+  use cordis_ssr::{ErrorMode, NoncePolicy, RenderOptions};
+  use cordis_template::{RenderContext, TemplateConfig, mount_template_route, render_stream, render_to_string_async};
+  use futures_util::StreamExt;
+
+  let tpl = compile(r#"<div><script>tpl()</script><style>.t{color:blue}</style><slot name="dyn"><script>fb()</script></slot></div>"#);
+  let empty = HashMap::new();
+
+  // 1. NoncePolicy::PerRequest with configured nonce injects exact nonce into template scripts/styles without duplicates;
+  //    raw async slot HTML is passed through cordis-ssr verbatim (never noncing untrusted raw HTML).
+  let nonce = "slot-nonce-abc123";
+  let ctx_with_nonce = RenderContext::new()
+    .with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_nonce(nonce))
+    .with_async_slot("dyn", || async { Ok("<p>slot-ok</p><script>raw()</script>".to_owned()) });
+  let html = render_to_string_async(&tpl, &empty, &ctx_with_nonce).await.unwrap();
+  assert!(html.contains(&format!(r#"<script nonce="{nonce}">tpl()</script>"#)), "template script missing nonce: {html}");
+  assert!(html.contains(&format!(r#"<style nonce="{nonce}">.t{{color:blue}}</style>"#)), "template style missing nonce: {html}");
+  assert!(html.contains("<p>slot-ok</p><script>raw()</script>"), "raw slot HTML should match cordis-ssr raw semantics: {html}");
+  assert!(!html.contains(&format!(r#"nonce="{nonce}" nonce="{nonce}""#)), "duplicate nonce injected: {html}");
+
+  // 2. Fallback HTML also receives exact nonce under ErrorMode::Fallback without duplicates.
+  let ctx_fb = RenderContext::new()
+    .with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest).with_nonce(nonce).with_error_mode(ErrorMode::Fallback))
+    .with_async_slot("dyn", || async { Err(TemplateError::Render("boom".into())) });
+  let fb_html = render_to_string_async(&tpl, &empty, &ctx_fb).await.unwrap();
+  assert!(fb_html.contains(&format!(r#"<script nonce="{nonce}">fb()</script>"#)), "fallback script missing nonce: {fb_html}");
+  assert!(!fb_html.contains(&format!(r#"nonce="{nonce}" nonce="{nonce}""#)), "duplicate nonce in fallback: {fb_html}");
+
+  // 3. NoncePolicy::PerRequest with no nonce fails closed in both buffered async and streaming SSR.
+  let ctx_missing = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::PerRequest)).with_async_slot("dyn", || async { Ok("<p>ok</p>".to_owned()) });
+  let buf_err = render_to_string_async(&tpl, &empty, &ctx_missing).await.unwrap_err();
+  let stream_res = render_stream(&tpl, &empty, &ctx_missing);
+  let stream_err = match stream_res {
+    Err(e) => Some(e),
+    Ok(mut s) => {
+      let mut err = None;
+      while let Some(item) = s.next().await {
+        if let Err(e) = item {
+          err = Some(e);
+          break;
+        }
+      }
+      err
+    }
+  };
+  assert!(buf_err.to_string().contains("nonce"), "buffered async must fail closed without nonce: {buf_err}");
+  assert!(stream_err.expect("streaming must fail closed without nonce").to_string().contains("nonce"));
+
+  // 4. Invalid explicit nonce is rejected even on a scriptless template because can_bypass_ssr is false.
+  let plain_tpl = compile(r#"<div><slot name="dyn"></slot></div>"#);
+  let ctx_bad_nonce =
+    RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_nonce("bad nonce!")).with_async_slot("dyn", || async { Ok("<p>ok</p>".to_owned()) });
+  let bad_err = render_to_string_async(&plain_tpl, &empty, &ctx_bad_nonce).await.unwrap_err();
+  assert!(bad_err.to_string().contains("nonce"), "invalid nonce must fail closed: {bad_err}");
+
+  // 5. NoncePolicy::Disabled with nonce: None preserves fast path without injecting nonces.
+  let ctx_disabled = RenderContext::new().with_options(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled)).with_async_slot("dyn", || async { Ok("<p>plain</p>".to_owned()) });
+  let plain = render_to_string_async(&tpl, &empty, &ctx_disabled).await.unwrap();
+  assert_eq!(plain, r#"<div><script>tpl()</script><style>.t{color:blue}</style><p>plain</p></div>"#);
+
+  // 6. Mounted route with async slot under default PerRequest CSP header nonces template <script> and <style>.
+  let (ctx, server, svc) = start_server_with_templates(Some(TemplateConfig::default())).await;
+  svc.register_async_slot("widget", || async { Ok("<section>w</section>".to_owned()) });
+  svc.register_template("csp_slot.cordis", r#"<!doctype html><html><head><style>.w{display:block}</style></head><body><script>w()</script><slot name="widget">fb</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx, "/csp-slot", "csp_slot.cordis", |_| HashMap::new()).unwrap();
+  let (st, hdrs, body) = inject_bytes(&server, "/csp-slot").await;
+  assert_eq!(st, 200);
+  let header_nonce = extract_csp_nonce(hdrs.get_first("content-security-policy").expect("CSP nonce header must be emitted"));
+  assert!(body.contains(&format!(r#"<script nonce="{header_nonce}">w()</script>"#)), "mounted script missing CSP nonce: {body}");
+  assert!(body.contains(&format!(r#"<style nonce="{header_nonce}">.w{{display:block}}</style>"#)), "mounted style missing CSP nonce: {body}");
+  assert!(body.contains("<section>w</section>"), "async slot content missing: {body}");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn mounted_route_inline_ssr_bootstrap_links_abort_and_cached_hook_lifecycle() {
+  use crate::{extract_csp_nonce, inject_bytes, start_server_with_templates};
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+  use cordis_ssr::{AbortController, RenderHead, RenderOptions, h};
+  use cordis_template::{SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateConfig, TemplateSlotResolver, TemplateSlotResolverService, mount_template_route, mount_template_stream_route};
+  use futures_util::StreamExt;
+
+  // 1. Inline SSR on warm cache with bootstrap scripts and Link preload headers.
+  let boot_cfg =
+    TemplateConfig { render_options: RenderOptions::default().with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]).with_emit_link_headers(true), ..Default::default() };
+  let (ctx, server, svc) = start_server_with_templates(Some(boot_cfg)).await;
+  svc.register_template("boot.cordis", "<!doctype html><html><head></head><body><p>{msg}</p></body></html>").unwrap();
+  let _ = svc.render("boot.cordis", &HashMap::from([("msg".into(), TemplateValue::String("warm".into()))])).unwrap();
+  mount_template_route(&ctx, "/boot", "boot.cordis", |_| HashMap::from([("msg".into(), TemplateValue::String("ok".into()))])).unwrap();
+  let (st, hdrs, body) = inject_bytes(&server, "/boot").await;
+  assert_eq!(st, 200);
+  let nonce = extract_csp_nonce(hdrs.get_first("content-security-policy").expect("CSP nonce header"));
+  assert!(body.contains(r#"src="/app.js""#) && body.contains(&format!(r#"nonce="{nonce}""#)), "bootstrap script missing: {body}");
+  assert!(body.contains(r#"src="/mod.mjs""#), "bootstrap module missing: {body}");
+  let links = hdrs.get_all("link");
+  assert!(links.iter().any(|l| l.contains("/app.js")), "expected Link preload header for /app.js: {links:?}");
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Pre-aborted and mid-stream AbortSignal cancellation on streaming route without spawned bridge tasks.
+  let ac_pre = AbortController::new();
+  ac_pre.abort();
+  let (ctx_pre, server_pre, svc_pre) = start_server_with_templates(Some(TemplateConfig { render_options: RenderOptions::default().with_abort_signal(ac_pre.signal()), ..Default::default() })).await;
+  svc_pre.register_template("s.cordis", "<p>hi</p>").unwrap();
+  mount_template_stream_route(&ctx_pre, "/pre-abort", "s.cordis", |_| HashMap::new()).unwrap();
+  let pre_resp = server_pre.inject(Request::new("GET", "/pre-abort", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(pre_resp.status, 500, "pre-aborted streaming route must return 500");
+  ctx_pre.fiber().dispose().await.unwrap();
+
+  let ac_mid = AbortController::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let entered_slot = Arc::clone(&entered);
+  let (ctx_mid, server_mid, svc_mid) = start_server_with_templates(Some(TemplateConfig { render_options: RenderOptions::default().with_abort_signal(ac_mid.signal()), ..Default::default() })).await;
+  svc_mid.register_async_slot("slow", move || {
+    let n = Arc::clone(&entered_slot);
+    async move {
+      n.notify_one();
+      std::future::pending::<Result<String, TemplateError>>().await
+    }
+  });
+  svc_mid.register_template("mid.cordis", r#"<!doctype html><html><head></head><body><slot name="slow">fb</slot></body></html>"#).unwrap();
+  mount_template_stream_route(&ctx_mid, "/mid-stream", "mid.cordis", |_| HashMap::new()).unwrap();
+  let resp = server_mid.inject(Request::new("GET", "/mid-stream", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(resp.status, 200);
+  let FinalizedBody::NativeStream { mut stream, .. } = resp.body else { panic!("expected native stream") };
+  let drain = async {
+    let mut saw_err = false;
+    while let Some(item) = stream.next().await {
+      if item.is_err() {
+        saw_err = true;
+        break;
+      }
+    }
+    saw_err
+  };
+  let trigger = async {
+    entered.notified().await;
+    ac_mid.abort();
+  };
+  let (saw_err, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(drain, trigger) }).await.expect("mid-stream AbortSignal must cancel stream promptly");
+  assert!(saw_err, "mid-stream abort must yield a stream error");
+  ctx_mid.fiber().dispose().await.unwrap();
+
+  // 3. Cached mounted hooks refresh on late registration, disposal, and preserve context-over-bound precedence.
+  struct TagResolver(&'static str);
+  impl TemplateSlotResolver for TagResolver {
+    fn has_providers(&self) -> bool {
+      true
+    }
+    fn resolve_slot(&self, slot_name: &str, _props: &[u8]) -> SlotFuture {
+      let tag = self.0;
+      let hit = slot_name == "box";
+      Box::pin(async move { Ok(hit.then(|| format!("<span>{tag}</span>"))) })
+    }
+  }
+  let (ctx_h, server_h, svc_h) = start_server_with_templates(None).await;
+  svc_h.register_template("hooks.cordis", r#"<!doctype html><html><head><title>H</title></head><body><slot name="box">fb</slot></body></html>"#).unwrap();
+  mount_template_route(&ctx_h, "/hooks", "hooks.cordis", |_| HashMap::new()).unwrap();
+
+  // Bound resolver takes effect when no context resolver is registered.
+  svc_h.set_slot_resolver(Some(TemplateSlotResolverService::new(Arc::new(TagResolver("BOUND")))));
+  let (_, _, b_bound) = inject_bytes(&server_h, "/hooks").await;
+  assert!(b_bound.contains("<span>BOUND</span>"), "bound resolver expected: {b_bound}");
+
+  // Late context registration overrides bound resolver and activates RenderHead.
+  let mut head = RenderHead::new();
+  head.register_fn(|_| vec![h("meta").attr("name", "cached").attr("content", "1")]);
+  let hp = ctx_h.provide_named("std:ssr", Arc::new(head)).unwrap();
+  let rp = ctx_h.provide_named(SERVICE_TEMPLATE_SLOT_RESOLVER, Arc::new(TemplateSlotResolverService::new(Arc::new(TagResolver("CTX"))))).unwrap();
+  let (_, _, b_ctx) = inject_bytes(&server_h, "/hooks").await;
+  assert!(b_ctx.contains(r#"<meta name="cached" content="1"></head>"#) && b_ctx.contains("<span>CTX</span>"), "context hooks expected: {b_ctx}");
+
+  // Disposing context services refreshes the ArcSwap cache back to bound resolver / no head.
+  hp.dispose().await.unwrap();
+  rp.dispose().await.unwrap();
+  let (_, _, b_after) = inject_bytes(&server_h, "/hooks").await;
+  assert!(!b_after.contains(r#"name="cached""#) && b_after.contains("<span>BOUND</span>"), "disposed context hooks must refresh cache: {b_after}");
+  ctx_h.fiber().dispose().await.unwrap();
+}
