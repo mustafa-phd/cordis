@@ -40,10 +40,10 @@ impl ServiceRegistryInner {
     let slot = &self.by_type[si];
     let cur = slot.map.load();
     let cell = cur.get(&(tid, realm))?;
-    if !cell.load().as_deref().is_some_and(|e| e.binding_id == bid) {
+    if !cell.load().as_deref().is_some_and(|e| e.binding.id == bid) {
       return None;
     }
-    let old_single = slot.single.load().as_deref().is_some_and(|e| e.tid == tid && e.realm == realm && e.binding_id == bid).then(|| slot.single.swap(None)).flatten();
+    let old_single = slot.single.load().as_deref().is_some_and(|e| e.tid == tid && e.realm == realm && e.binding.id == bid).then(|| slot.single.swap(None)).flatten();
     let old = cell.swap(None);
     slot.ver.fetch_add(1, Ordering::Release);
     Some((old, old_single))
@@ -271,7 +271,32 @@ impl ServiceRegistryInner {
     extra_first.into_iter().chain(extra_rest).for_each(|f| f.wake_for_service(false));
   }
   #[inline]
-  pub(crate) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::Key, u64)>) -> (bool, bool) {
+  pub(crate) fn begin_unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
+    let (first_dep, rest_deps) = {
+      let mut d = lock(&binding.dependents);
+      if d.0 || !self.has_binding_id(&binding.name, binding.realm, binding.id) {
+        return (false, false);
+      }
+      d.0 = true;
+      binding.closing.store(true, Ordering::Release);
+      match &d.1 {
+        SingleOrMap::Empty => (None, Vec::new()),
+        SingleOrMap::Single(_, v) => (Some(v.clone()), Vec::new()),
+        SingleOrMap::Map(m) => (None, m.values().cloned().collect()),
+      }
+    };
+    let si = self.shard_idx(binding.name_hash, binding.realm);
+    self.by_type[si].ver.fetch_add(1, Ordering::Release);
+    let had_deps = first_dep.is_some() || !rest_deps.is_empty();
+    if notify {
+      self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, binding.visibility, first_dep, rest_deps);
+    } else {
+      first_dep.into_iter().chain(rest_deps).for_each(|f| f.wake_for_service(false));
+    }
+    (true, had_deps)
+  }
+  #[inline]
+  pub(crate) fn finish_unregister_binding(&self, binding: &Arc<ServiceBinding>, detach: Option<(crate::utils::Key, u64)>) -> bool {
     let removed = self.remove_from_table(binding);
     if removed
       && self.alias_count.load(Ordering::Acquire) != 0
@@ -280,25 +305,13 @@ impl ServiceRegistryInner {
       self.remove_reverse_alias(target, *target_realm, binding.id);
     }
     binding.ctx.fiber().remove_provision(binding, detach);
-    if !removed {
-      return (false, false);
-    }
-    let (first_dep, rest_deps) = {
-      let mut d = lock(&binding.dependents);
-      d.0 = true;
-      match &d.1 {
-        SingleOrMap::Empty => (None, Vec::new()),
-        SingleOrMap::Single(_, v) => (Some(v.clone()), Vec::new()),
-        SingleOrMap::Map(m) => (None, m.values().cloned().collect()),
-      }
-    };
-    let had_deps = first_dep.is_some() || !rest_deps.is_empty();
-    if notify {
-      self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, binding.visibility, first_dep, rest_deps);
-    } else {
-      first_dep.into_iter().chain(rest_deps).for_each(|f| f.wake_for_service(false));
-    }
-    (true, had_deps)
+    removed
+  }
+  #[inline]
+  pub(crate) fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool, detach: Option<(crate::utils::Key, u64)>) -> (bool, bool) {
+    let (_, had_deps) = self.begin_unregister_binding(binding, notify);
+    let removed = self.finish_unregister_binding(binding, detach);
+    (removed, removed && had_deps)
   }
   #[inline(always)]
   pub(super) fn shard_idx(&self, name_hash: u64, realm: RealmId) -> usize {

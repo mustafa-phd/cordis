@@ -464,22 +464,24 @@ impl EffectEntry {
       Self::run_sync_steps(self.id, state, detach, mode, Some(self), &mut done)
     })
   }
-  fn unregister_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) -> (bool, bool) {
-    svcs.unregister_binding(binding, binding.provider_fiber().is_ready(), inline_detach)
+  fn begin_dispose_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>) -> (bool, bool) {
+    svcs.begin_unregister_binding(binding, binding.provider_fiber().is_ready())
   }
-  async fn wait_provider_and_wake(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, had_deps: bool) {
-    let _wake = DropGuard(Some(|| {
-      let key = binding.key_info();
-      svcs.wake_contenders(key.name, key.realm);
+  async fn finish_provider_dispose(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>, had_deps: bool) {
+    let _finish = DropGuard(Some(|| {
+      if svcs.finish_unregister_binding(binding, inline_detach) {
+        let key = binding.key_info();
+        svcs.wake_contenders(key.name, key.realm);
+      }
     }));
     if had_deps {
       binding.wait_dependents_empty().await;
     }
   }
   async fn dispose_provider(svcs: &ServiceRegistryInner, binding: &Arc<ServiceBinding>, inline_detach: Option<(Key, u64)>) {
-    let (removed, had_deps) = Self::unregister_provider(svcs, binding, inline_detach);
-    if removed {
-      Self::wait_provider_and_wake(svcs, binding, had_deps).await;
+    let (begun, had_deps) = Self::begin_dispose_provider(svcs, binding);
+    if begun {
+      Self::finish_provider_dispose(svcs, binding, inline_detach, had_deps).await;
     }
   }
   pub(super) async fn run_async_parts(id: u64, state: EffectState, detach: bool, user_timeout_owner: Option<Option<Fiber>>) -> Result<(), CoreError> {
@@ -614,13 +616,13 @@ impl Disposable {
     {
       let done = self.entry.done_guard();
       let inline_detach = p.owner.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&binding.provider_fiber().inner))).then(|| p.key.map(|k| (k, self.entry.id))).flatten();
-      let (removed, had_deps) = EffectEntry::unregister_provider(&svcs, &binding, inline_detach);
-      if !removed || !had_deps {
-        if removed {
+      let (begun, had_deps) = EffectEntry::begin_dispose_provider(&svcs, &binding);
+      if !begun || !had_deps {
+        if begun && svcs.finish_unregister_binding(&binding, inline_detach) {
           let key = binding.key_info();
           svcs.wake_contenders(key.name, key.realm);
         }
-        if inline_detach.is_none() {
+        if !begun || inline_detach.is_none() {
           EffectEntry::detach_step(self.entry.id, p.owner.take(), p.key.take());
         }
         return Ok(());
@@ -629,7 +631,7 @@ impl Disposable {
       let fallback_detach = inline_detach.is_none().then(|| (self.entry.id, p.owner.take(), p.key.take()));
       return spawn_tracked_dispose(owner_fiber.as_ref(), async move {
         let _done = done;
-        EffectEntry::wait_provider_and_wake(&svcs, &binding, true).await;
+        EffectEntry::finish_provider_dispose(&svcs, &binding, inline_detach, true).await;
         if let Some((id, owner, key)) = fallback_detach {
           EffectEntry::detach_step(id, owner, key);
         }
