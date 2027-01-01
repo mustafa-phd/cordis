@@ -73,6 +73,41 @@ pub enum IntegrityError {
     expires_at: u64,
     now: u64,
   },
+  TimestampExpired {
+    version: u64,
+    expires_at: u64,
+    now: u64,
+  },
+  TimestampRollback {
+    current_version: u64,
+    incoming_version: u64,
+  },
+  SnapshotExpired {
+    version: u64,
+    expires_at: u64,
+    now: u64,
+  },
+  SnapshotRollback {
+    current_version: u64,
+    incoming_version: u64,
+  },
+  SnapshotVersionMismatch {
+    expected: u64,
+    actual: u64,
+  },
+  SnapshotLengthMismatch {
+    expected: u64,
+    actual: u64,
+  },
+  SnapshotDigestMismatch {
+    expected: Blake3Hash,
+    actual: Blake3Hash,
+  },
+  TargetRoleRollback {
+    target_role: String,
+    current_version: u64,
+    incoming_version: u64,
+  },
   Serialization(String),
   SequenceMismatch {
     index: usize,
@@ -150,6 +185,26 @@ impl_display_error!(IntegrityError, |s, f| match s {
   }
   Self::TrustStoreRootLockout { version } => write!(f, "trust store update version {version} leaves zero active, currently valid ROOT keys"),
   Self::TrustStoreExpired { version, expires_at, now } => write!(f, "trust store update version {version} is expired: expires_at {expires_at}, now {now}"),
+  Self::TimestampExpired { version, expires_at, now } => write!(f, "TUF timestamp metadata version {version} is expired: expires_at {expires_at}, now {now}"),
+  Self::TimestampRollback { current_version, incoming_version } => {
+    write!(f, "TUF timestamp metadata version {incoming_version} rolls back below trusted version {current_version}")
+  }
+  Self::SnapshotExpired { version, expires_at, now } => write!(f, "TUF snapshot metadata version {version} is expired: expires_at {expires_at}, now {now}"),
+  Self::SnapshotRollback { current_version, incoming_version } => {
+    write!(f, "TUF snapshot metadata version {incoming_version} rolls back below trusted version {current_version}")
+  }
+  Self::SnapshotVersionMismatch { expected, actual } => {
+    write!(f, "TUF snapshot metadata version {actual} does not match timestamp pinned version {expected}")
+  }
+  Self::SnapshotLengthMismatch { expected, actual } => {
+    write!(f, "TUF snapshot metadata length mismatch: expected {expected} bytes, got {actual}")
+  }
+  Self::SnapshotDigestMismatch { expected, actual } => {
+    write!(f, "TUF snapshot metadata BLAKE3 digest mismatch: expected {expected}, got {actual}")
+  }
+  Self::TargetRoleRollback { target_role, current_version, incoming_version } => {
+    write!(f, "TUF target role {target_role:?} version {incoming_version} rolls back below trusted version {current_version}")
+  }
   Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
   Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
   Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),

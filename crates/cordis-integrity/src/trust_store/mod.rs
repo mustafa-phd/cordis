@@ -1,4 +1,5 @@
 mod delegation;
+mod metadata;
 mod serde_wire;
 mod update;
 
@@ -14,6 +15,7 @@ use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 
 pub use delegation::PathDelegation;
+pub use metadata::{SignedSnapshotMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TIMESTAMP_VERSION, TimestampMeta, TufMetadataState, VerifiedSnapshot};
 pub use update::{RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
 
 pub(crate) const MAX_C2SP_SIGNER_NAME_BYTES: usize = 256;
@@ -36,8 +38,10 @@ impl KeyRoles {
   pub const CHECKPOINT: Self = Self(1 << 1);
   pub const WASM_PLUGIN: Self = Self(1 << 2);
   pub const WITNESS: Self = Self(1 << 3);
+  pub const TIMESTAMP: Self = Self(1 << 4);
+  pub const SNAPSHOT: Self = Self(1 << 5);
   pub const OPERATIONAL: Self = Self(Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0);
-  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0 | Self::WITNESS.0);
+  pub const ALL: Self = Self(Self::ROOT.0 | Self::CHECKPOINT.0 | Self::WASM_PLUGIN.0 | Self::WITNESS.0 | Self::TIMESTAMP.0 | Self::SNAPSHOT.0);
   pub const fn bits(self) -> u8 {
     self.0
   }
@@ -67,7 +71,9 @@ impl_roles_bitops!(BitOr, bitor, BitOrAssign, bitor_assign, |; BitAnd, bitand, B
 impl fmt::Display for KeyRoles {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut sep = "";
-    for (flag, name) in [(Self::ROOT, "ROOT"), (Self::CHECKPOINT, "CHECKPOINT"), (Self::WASM_PLUGIN, "WASM_PLUGIN"), (Self::WITNESS, "WITNESS")] {
+    for (flag, name) in
+      [(Self::ROOT, "ROOT"), (Self::CHECKPOINT, "CHECKPOINT"), (Self::WASM_PLUGIN, "WASM_PLUGIN"), (Self::WITNESS, "WITNESS"), (Self::TIMESTAMP, "TIMESTAMP"), (Self::SNAPSHOT, "SNAPSHOT")]
+    {
       self.contains(flag).then(|| (write!(f, "{sep}{name}"), sep = "|").0).transpose()?;
     }
     if sep.is_empty() { f.write_str("NONE") } else { Ok(()) }

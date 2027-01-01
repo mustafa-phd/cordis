@@ -9,7 +9,10 @@ use crate::codec::{
 };
 use crate::error::{ErrorSlot, IntegrityError, check_limit, check_version, map_decode_err, slot_check, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
-pub use crate::trust_store::{KeyRoles, PathDelegation, RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
+pub use crate::trust_store::{
+  KeyRoles, PathDelegation, RootCounterSignature, SignedSnapshotMeta, SignedTimestampMeta, SignedTrustStoreUpdate, SnapshotEntry, SnapshotMeta, TRUST_STORE_UPDATE_VERSION, TUF_SNAPSHOT_VERSION,
+  TUF_TIMESTAMP_VERSION, TimestampMeta, TrustStore, TrustStoreUpdate, TufMetadataState, VerifiedSnapshot,
+};
 use crate::trust_store::{MAX_C2SP_SIGNER_NAME_BYTES, validate_c2sp_signer_name};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use fips203::ml_kem_768;
