@@ -160,6 +160,7 @@ mod client;
 pub mod codec;
 mod error;
 mod headers;
+mod local;
 pub mod multipart;
 mod proxy;
 mod retry;
@@ -187,7 +188,7 @@ pub use headers::{
   validate_http_headers,
 };
 pub use multipart::{Form, Part};
-pub use proxy::{HostPatternSet, IpRange, ProxyConfig, ProxyScheme, ResolvedProxy};
+pub use proxy::{HostPatternSet, IntoProxy, IpRange, ProxyConfig, ProxyResolver, ProxyScheme, ResolvedProxy};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
@@ -231,6 +232,8 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),
       ("http_version", SchemaType::one_of(["auto", "http1_only", "http2_only", "http2_prior_knowledge"]).optional(), Some("HTTP protocol version selection policy")),
       ("unix_socket", s().optional(), Some("Unix domain socket path for outbound requests")),
+      ("file_root", s().optional(), Some("Confined root directory enabling local file: URL reads")),
+      ("allow_data_urls", SchemaType::boolean().optional(), Some("Enable built-in RFC 2397 data: URL handling")),
       ("resolve_overrides", SchemaType::map(SchemaType::array(s()).build()).optional(), Some("Static hostname-to-SocketAddr DNS overrides")),
       ("local_address", s().optional(), Some("Local IP address to bind outbound TCP sockets to")),
       ("tcp_nodelay", SchemaType::boolean().optional(), Some("Enable or disable TCP_NODELAY on outbound TCP sockets")),

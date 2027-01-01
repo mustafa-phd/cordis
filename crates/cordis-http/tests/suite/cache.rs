@@ -1067,3 +1067,113 @@ async fn cache_max_stale_never_overrides_request_max_age_or_min_fresh() {
 
   ctx2.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cache_hits_and_304_revalidations_enforce_caller_max_body_bytes() {
+  let payload = "0123456789abcdefghijklmnopqrstuvwxyz"; // 36 bytes
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), move |_url, _init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", payload).with_header("cache-control", "max-age=300")),
+    1 => Ok(HttpResponse::new(200, "OK", payload).with_header("cache-control", "max-age=0").with_header("etag", "\"v1\"")),
+    2 => Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300")),
+    _ => panic!("unexpected call {n}"),
+  });
+
+  // Populate fresh cache entry with large limit.
+  assert_eq!(http.get("http://limit.test/fresh").max_body_bytes(1024).send().await.unwrap().text().await.unwrap(), payload);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Cache hit with smaller max_body_bytes MUST reject with ResponseBodyTooLarge.
+  let hit_err = http.get("http://limit.test/fresh").max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(hit_err.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Cache hit with sufficient max_body_bytes succeeds.
+  assert_eq!(http.get("http://limit.test/fresh").max_body_bytes(64).send().await.unwrap().text().await.unwrap(), payload);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // Populate stale entry, then revalidate via 304 with smaller max_body_bytes -> MUST reject.
+  assert_eq!(http.get("http://limit.test/stale").max_body_bytes(1024).send().await.unwrap().text().await.unwrap(), payload);
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let reval_err = http.get("http://limit.test/stale").max_body_bytes(10).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(reval_err.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Subsequent hit with larger max_body_bytes still succeeds from the refreshed cache entry.
+  assert_eq!(http.get("http://limit.test/stale").max_body_bytes(64).send().await.unwrap().text().await.unwrap(), payload);
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn cache_hits_and_304_revalidations_enforce_auto_decompress_and_decompressed_max_body() {
+  use cordis_http::{CompressionEncoding, codec};
+
+  let plain = b"hello-cordis-shared-cache-compression-payload-0123456789";
+  let gz = Bytes::from(codec::compress_bytes(CompressionEncoding::Gzip, plain).unwrap());
+  let gz_fresh = gz.clone();
+  let gz_stale = gz.clone();
+
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), move |url, init, n| match (url.path(), n) {
+    ("/fresh", 0) => Ok(HttpResponse::new(200, "OK", gz_fresh.clone()).with_header("content-encoding", "gzip").with_header("cache-control", "max-age=300")),
+    ("/stale", 1) => Ok(HttpResponse::new(200, "OK", gz_stale.clone()).with_header("content-encoding", "gzip").with_header("cache-control", "max-age=0").with_header("etag", "\"gz-1\"")),
+    ("/stale", 2) => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"gz-1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300"))
+    }
+    ("/head", 3) => Ok(HttpResponse::empty(200, "OK").with_header("content-encoding", "gzip").with_header("content-length", gz_fresh.len().to_string()).with_header("cache-control", "max-age=300")),
+    (p, k) => panic!("unexpected call {k} for {p}"),
+  });
+
+  // 1. Caller with auto_decompress=false stores compressed bytes + Content-Encoding: gzip.
+  let raw_miss = http.get("http://comp.test/fresh").auto_decompress(false).send().await.unwrap();
+  assert_eq!(raw_miss.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(raw_miss.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 2. Caller with auto_decompress=true hits cache -> MUST receive decompressed payload and stripped Content-Encoding.
+  let dec_hit = http.get("http://comp.test/fresh").auto_decompress(true).send().await.unwrap();
+  assert!(dec_hit.headers.get("content-encoding").is_none());
+  assert_eq!(dec_hit.bytes().await.unwrap().as_ref(), plain);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 3. Caller with auto_decompress=false still receives untouched compressed bytes from cache.
+  let raw_hit = http.get("http://comp.test/fresh").auto_decompress(false).send().await.unwrap();
+  assert_eq!(raw_hit.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(raw_hit.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 4. Caller with auto_decompress=true + tight max_body_bytes rejects decompressed overflow on cache hit.
+  let over_hit = http.get("http://comp.test/fresh").auto_decompress(true).max_body_bytes(16).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(over_hit.code(), Some(HttpErrorCode::ResponseBodyTooLarge));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 5. Stale compressed entry stored by auto_decompress=false, then revalidated (304) by auto_decompress=true.
+  let stale_raw = http.get("http://comp.test/stale").auto_decompress(false).send().await.unwrap();
+  assert_eq!(stale_raw.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let reval_dec = http.get("http://comp.test/stale").auto_decompress(true).send().await.unwrap();
+  assert!(reval_dec.headers.get("content-encoding").is_none());
+  assert_eq!(reval_dec.bytes().await.unwrap().as_ref(), plain);
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Subsequent auto_decompress=false hit after 304 still gets the compressed stored entry.
+  let after_reval_raw = http.get("http://comp.test/stale").auto_decompress(false).send().await.unwrap();
+  assert_eq!(after_reval_raw.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(after_reval_raw.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // 6. HEAD cache hit with Content-Encoding: gzip must not fail decompression and preserves header.
+  let head1 = http.head("http://comp.test/head").send().await.unwrap();
+  assert_eq!(head1.headers.get("content-encoding"), Some("gzip"));
+  assert!(head1.bytes().await.unwrap().is_empty());
+  let head2 = http.head("http://comp.test/head").send().await.unwrap();
+  assert_eq!(head2.headers.get("content-encoding"), Some("gzip"));
+  assert!(head2.bytes().await.unwrap().is_empty());
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+  ctx.fiber().dispose().await.unwrap();
+}

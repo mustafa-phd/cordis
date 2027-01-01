@@ -1884,6 +1884,8 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       tcp_nodelay: None,
       tcp_keepalive: None,
       capture_trailers: None,
+      allow_data_urls: None,
+      file_root: None,
       cache: None,
       cache_store: None,
       dns_resolver: None,
@@ -3029,3 +3031,121 @@ fn dns_resolver_config_partial_eq_merge_serde_postcard_and_wasm_stub() {
   assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
   assert!(err.message().contains("dns_resolver"), "unexpected wasm error: {}", err.message());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+http_test!(data_url_builtin_handling_parity_limits_and_policy, {
+  let (_ctx, http) = http_client(HttpConfig::new().allow_data_urls(true));
+
+  // Default media type + percent decoding + fragment stripping.
+  let r1 = http.get("data:,Hello%2C%20World%21#ignored").send().await.unwrap();
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers.get("content-type"), Some("text/plain;charset=US-ASCII"));
+  assert_eq!(r1.headers.get("content-length"), Some("13"));
+  assert_eq!(r1.text().await.unwrap(), "Hello, World!");
+
+  // Explicit media type + base64 (including whitespace and missing padding).
+  let r2 = http.get("data:text/plain;charset=utf-8;base64,SGVs%20bG8").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers.get("content-type"), Some("text/plain;charset=utf-8"));
+  assert_eq!(r2.text().await.unwrap(), "Hello");
+
+  // Leading semicolon media type prepends text/plain.
+  let r3 = http.get("data:;charset=utf-8,hi").send().await.unwrap();
+  assert_eq!(r3.headers.get("content-type"), Some("text/plain;charset=utf-8"));
+  assert_eq!(r3.text().await.unwrap(), "hi");
+
+  // HEAD returns headers + empty body; non-GET/HEAD returns 405 Method Not Allowed.
+  let r_head = http.head("data:application/json;base64,eyJvayI6dHJ1ZX0=").send().await.unwrap();
+  assert_eq!(r_head.status, 200);
+  assert_eq!(r_head.headers.get("content-type"), Some("application/json"));
+  assert_eq!(r_head.headers.get("content-length"), Some("11"));
+  assert!(r_head.bytes().await.unwrap().is_empty());
+
+  let r_post = http.post("data:text/plain,hello").send().await.unwrap();
+  assert_eq!(r_post.status, 405);
+
+  // max_body_bytes enforced for both plain and base64 data: URLs.
+  assert_err_code(&http.get("data:text/plain,0123456789").max_body_bytes(5).send().await.unwrap_err(), HttpErrorCode::ResponseBodyTooLarge);
+  assert_err_code(&http.get("data:text/plain;base64,MDEyMzQ1Njc4OQ==").max_body_bytes(5).send().await.unwrap_err(), HttpErrorCode::ResponseBodyTooLarge);
+
+  // Invalid data: URLs rejected cleanly.
+  assert_err_code(&http.get("data:text/plain-no-comma").send().await.unwrap_err(), HttpErrorCode::ConfigError);
+  assert_err_code(&http.get("data:text/plain;base64,!!!not-base64!!!").send().await.unwrap_err(), HttpErrorCode::DecodeError);
+
+  // https_only still rejects data: URLs even when allow_data_urls=true.
+  assert_err_code(&http.get("data:text/plain,hello").https_only(true).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+
+  // Schema validates allow_data_urls and file_root.
+  #[cfg(feature = "json")]
+  {
+    let jv = serde_json::to_value(HttpConfig::new().allow_data_urls(true).file_root("/tmp")).unwrap();
+    assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
+  }
+});
+
+#[cfg(not(target_arch = "wasm32"))]
+http_test!(file_url_confined_reading_security_checks_and_max_body_bytes, {
+  let root = TempDir::new("http-file-root");
+  let outside = TempDir::new("http-file-outside");
+  let txt = root.write_file("hello.txt", "hello from confined file");
+  let json_f = root.write_file("sub/data.json", r#"{"ok":true}"#);
+  let secret = outside.write_file("secret.txt", "do-not-leak");
+
+  // Validation rejects empty or NUL file_root.
+  assert_eq!(validate_http_config(&HttpConfig::new().file_root("")).unwrap_err().path, "file_root");
+  assert_eq!(validate_http_config(&HttpConfig::new().file_root("/tmp/\0bad")).unwrap_err().path, "file_root");
+
+  let (ctx, http) = http_client(HttpConfig::new().file_root(root.path().to_str().unwrap()));
+
+  // Confined regular files succeed with proper MIME type and Content-Length.
+  let txt_url = Url::from_file_path(&txt).unwrap();
+  let r_txt = http.get(txt_url.as_str()).send().await.unwrap();
+  assert_eq!(r_txt.status, 200);
+  assert_eq!(r_txt.headers.get("content-type"), Some("text/plain; charset=utf-8"));
+  assert_eq!(r_txt.headers.get("content-length"), Some("24"));
+  assert_eq!(r_txt.text().await.unwrap(), "hello from confined file");
+
+  let json_url = Url::from_file_path(&json_f).unwrap();
+  let r_json = http.get(json_url.as_str()).send().await.unwrap();
+  assert_eq!(r_json.headers.get("content-type"), Some("application/json; charset=utf-8"));
+  assert_eq!(r_json.text().await.unwrap(), r#"{"ok":true}"#);
+
+  // HEAD returns metadata with empty body; POST returns 405.
+  let r_head = http.head(txt_url.as_str()).send().await.unwrap();
+  assert_eq!(r_head.status, 200);
+  assert_eq!(r_head.headers.get("content-length"), Some("24"));
+  assert!(r_head.bytes().await.unwrap().is_empty());
+  assert_eq!(http.post(txt_url.as_str()).send().await.unwrap().status, 405);
+
+  // Missing file inside file_root returns 404.
+  let missing_url = Url::from_file_path(root.path().join("does-not-exist.txt")).unwrap();
+  assert_eq!(http.get(missing_url.as_str()).send().await.unwrap().status, 404);
+
+  // max_body_bytes enforced on file: URLs.
+  assert_err_code(&http.get(txt_url.as_str()).max_body_bytes(8).send().await.unwrap_err(), HttpErrorCode::ResponseBodyTooLarge);
+
+  // Security: path outside file_root, traversal (..), directory target, non-local host, and https_only are all PolicyDenied.
+  let secret_url = Url::from_file_path(&secret).unwrap();
+  assert_err_code(&http.get(secret_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+  let trav_url = format!("{}/../{}", Url::from_directory_path(root.path()).unwrap().as_str().trim_end_matches('/'), "outside.txt");
+  assert_err_code(&http.get(&trav_url).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+  let dir_url = Url::from_directory_path(root.path()).unwrap();
+  assert_err_code(&http.get(dir_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+  assert_err_code(&http.get("file://evil.example/etc/passwd").send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+  assert_err_code(&http.get(txt_url.as_str()).https_only(true).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+
+  // Security: symlink inside file_root pointing outside file_root MUST be rejected with PolicyDenied.
+  #[cfg(unix)]
+  {
+    let link_path = root.path().join("escape_link.txt");
+    std::os::unix::fs::symlink(&secret, &link_path).unwrap();
+    let link_url = Url::from_file_path(&link_path).unwrap();
+    assert_err_code(&http.get(link_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+  }
+
+  // Security: HTTP redirect to file:// MUST remain blocked even when file_root is configured.
+  let redir_srv = spawn_redirect_server(302, txt_url.as_str().into()).await;
+  assert_err_code(&http.get(redir_srv.url_for("/r")).redirect(RedirectMode::Follow).send().await.unwrap_err(), HttpErrorCode::RedirectError);
+
+  ctx.fiber().dispose().await.unwrap();
+});

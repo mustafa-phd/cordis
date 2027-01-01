@@ -300,7 +300,7 @@ impl CacheTx {
     self.stale_entry.is_some()
   }
 
-  pub(crate) async fn finish(self, resp: HttpResponse) -> Result<HttpResponse, HttpError> {
+  pub(crate) async fn finish(self, resp: HttpResponse) -> Result<(HttpResponse, bool), HttpError> {
     let redirected = self.redirect_target.lock().ok().and_then(|mut g| g.take());
     if self.needs_invalidation && resp.status < 400 {
       self.store.delete_url_fast(&self.key_url).await;
@@ -311,7 +311,7 @@ impl CacheTx {
       }
     }
     if !self.cache_active {
-      return Ok(resp);
+      return Ok((resp, false));
     }
     let response_time = policy::now_epoch_secs();
     if resp.status == 304
@@ -337,7 +337,7 @@ impl CacheTx {
         } else {
           self.store.delete_url_fast(&self.key_url).await;
         }
-        return Ok(build_cached_http_response(Arc::new(stale), self.method, initial_age));
+        return Ok((build_cached_http_response(Arc::new(stale), self.method, initial_age), true));
       }
       let err_url = if resp.url.is_empty() { self.sanitized_url.clone() } else { resp.url.clone() };
       resp.cancel();
@@ -356,7 +356,7 @@ impl CacheTx {
     {
       self.store_response(&self.method, &self.key_url, &self.sanitized_url, rh, &self.req_cc, &resp, response_time).await;
     }
-    Ok(resp)
+    Ok((resp, false))
   }
 
   #[allow(clippy::too_many_arguments)]
