@@ -76,7 +76,13 @@ fn drain_manual_triggers(
       JobBody::After(..) => (s, true, true),
       JobBody::Repeat(rb) => (s, false, rb.can_dispatch(rb.next_dispatch_policy(j.state.overlap_policy(), j.pending_triggers))),
     }) {
-      Some((slot, true, _)) if inner.get_slot_mut(slot).is_some_and(|j| std::mem::take(&mut j.pending_triggers) != 0) => {
+      Some((slot, true, _))
+        if inner.get_slot_mut(slot).is_some_and(|j| {
+          let had = std::mem::take(&mut j.pending_triggers) != 0;
+          had.then(|| j.sync_pending_work());
+          had
+        }) =>
+      {
         let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
         push_item(d.map(DispatchItem::After), usize::from(nr), ev, mf);
       }
@@ -412,11 +418,11 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
   let (ev, dt, dec, misfired) = match kind {
     InlineRepeatKind::AllowAll { was_cron_backoff } => {
       let counter = state.allow_all_active();
-      let prev_active = release_allow_all_counter(counter);
+      let _ = release_allow_all_counter(counter);
       let mut inner = lock(&shard.inner);
       let dt = return_repeat_task_locked(&mut inner, state.id, task_fn);
       let (_, _, mf) = apply_allow_all_disposition_locked(shard, &mut inner, &state, (end, end_ms), was_cron_backoff, disposition);
-      let ev = post_allow_all_release_locked(shard, &mut inner, &state, counter, prev_active).2;
+      let ev = post_allow_all_release_locked(shard, &mut inner, &state, counter).2;
       (ev, dt, true, mf)
     }
     InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
