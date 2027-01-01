@@ -35,6 +35,8 @@ mod routing_and_middleware;
 #[cfg(not(target_arch = "wasm32"))]
 mod scoped_error_hooks;
 #[cfg(not(target_arch = "wasm32"))]
+mod security_and_routing_fixes;
+#[cfg(not(target_arch = "wasm32"))]
 mod typed_middleware;
 #[cfg(not(target_arch = "wasm32"))]
 mod unix_socket;

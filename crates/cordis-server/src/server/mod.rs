@@ -27,7 +27,7 @@ use cordis_core::{CachePadded, Context, EffectOutput, Service};
 use futures_util::future::BoxFuture;
 use group::{derive_from_outer, join_prefix, run_on_send_hooks, run_pre_handlers, typed_wasm_middleware, wrap_with_hooks};
 use router::{UrlParam, prefix_from_path};
-use state::{ActiveGuard, DispatchMutable, DispatchSnapshot, GlobalHooks, NEXT_SERVER_STATE_ID, RouteEntry, ServerFlags, ServerIds, ServerState};
+use state::{ActiveGuard, DispatchMutable, DispatchSnapshot, GlobalHooks, NEXT_SERVER_STATE_ID, OwnedActiveGuard, RouteEntry, ServerFlags, ServerIds, ServerState};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::{any::TypeId, future::Future, time::Duration};
@@ -215,11 +215,28 @@ impl Service for Server {
   type Metadata = ServerIntercept;
 
   fn merge_intercept(&self, v: &[Self::Metadata]) -> Self::Metadata {
-    let acc = v.iter().filter_map(|item| item.path.as_deref()).fold(String::new(), |acc, p| {
-      let norm = RoutePath::new(p);
-      if norm.as_str() == "/" { acc } else { join_prefix(&acc, norm.as_str()) }
-    });
-    ServerIntercept { path: (!acc.is_empty()).then_some(acc) }
+    let mut acc = String::new();
+    let mut routes = std::collections::BTreeMap::<String, RouteOptions>::new();
+    for item in v {
+      if let Some(p) = item.path.as_deref() {
+        let norm = RoutePath::new(p);
+        if norm.as_str() != "/" {
+          acc = join_prefix(&acc, norm.as_str());
+        }
+      }
+      for (k, opts) in &item.routes {
+        routes
+          .entry(k.clone())
+          .and_modify(|existing| {
+            existing.merge_overrides(opts);
+            if opts.name.is_some() {
+              existing.name = opts.name.clone();
+            }
+          })
+          .or_insert_with(|| opts.clone());
+      }
+    }
+    ServerIntercept { path: (!acc.is_empty()).then_some(acc), routes }
   }
 }
 
@@ -241,7 +258,7 @@ impl Server {
     let request_decompression = (config.request_decompression != RequestDecompressionConfig::default()).then(|| Arc::new(config.request_decompression.clone()));
     #[cfg(feature = "forwarded")]
     let trust_proxy = {
-      let m = config.trust_proxy.compile();
+      let m = config.trust_proxy.compile_with_policy(config.forwarded_headers);
       m.needs_xff().then(|| Arc::new(m))
     };
     let state = Arc::new(ServerState {
@@ -516,19 +533,46 @@ impl Server {
   }
 
   pub fn public_url(&self) -> String {
-    if let Some(ref u) = self.state.config.public_url {
-      return u.trim_end_matches('/').to_owned();
-    }
-    if let Some(ref sock) = self.state.bound_unix_socket {
-      return format!("unix://{sock}");
-    }
-    let sch = if self.state.config.tls.is_some() { "https" } else { "http" };
-    let host = if matches!(self.state.config.host.as_str(), "0.0.0.0" | "::") { "127.0.0.1" } else { &self.state.config.host };
-    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) { format!("{sch}://[{host}]:{}", self.state.bound_port) } else { format!("{sch}://{host}:{}", self.state.bound_port) }
+    self.public_url_for(&self.state.ctx)
   }
 
-  fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
-    let (prefix, pattern) = (self.resolve_intercept(ctx).path.map_or_default(prefix_from_path), p.into().0);
+  pub fn public_url_for(&self, ctx: &Context) -> String {
+    let prefix = self.resolve_intercept(ctx).path.map_or_default(prefix_from_path);
+    if let Some(ref u) = self.state.config.public_url {
+      return format!("{}{prefix}", u.trim_end_matches('/'));
+    }
+    if let Some(ref sock) = self.state.bound_unix_socket {
+      return format!("unix://{sock}{prefix}");
+    }
+    let port = self.state.bound_port;
+    let host = if matches!(self.state.config.host.as_str(), "0.0.0.0" | "::") { "127.0.0.1" } else { &self.state.config.host };
+    let is_v6 = host.contains(':') && !(host.starts_with('[') && host.ends_with(']'));
+    let (sch, omit_port) = match (self.state.config.tls.is_some(), port) {
+      (true, 443) => ("https", true),
+      (false, 80) => ("http", true),
+      (true, _) => ("https", false),
+      (false, _) => ("http", false),
+    };
+    match (is_v6, omit_port) {
+      (true, true) => format!("{sch}://[{host}]{prefix}"),
+      (true, false) => format!("{sch}://[{host}]:{port}{prefix}"),
+      (false, true) => format!("{sch}://{host}{prefix}"),
+      (false, false) => format!("{sch}://{host}:{port}{prefix}"),
+    }
+  }
+
+  fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, mut options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
+    let intercept = self.resolve_intercept(ctx);
+    let (prefix, pattern) = (intercept.path.map_or_default(prefix_from_path), p.into().0);
+    if !intercept.routes.is_empty() {
+      let key = format!("{} {pattern}", method.to_ascii_uppercase());
+      if let Some(over) = intercept.routes.get(&key) {
+        options.merge_overrides(over);
+        if over.name.is_some() {
+          options.name = over.name.clone();
+        }
+      }
+    }
     let full = join_prefix(&prefix, &pattern);
     #[cfg(feature = "acl")]
     if options.allowed_hosts.is_some() {
@@ -542,8 +586,9 @@ impl Server {
   }
 
   pub(super) fn register_route_with_state(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, scoped_state: Option<Arc<AppStateMap>>) -> RouteRes {
-    let (has_timeout, id, method) = (options.timeout_ms.is_some(), self.state.ids.route.fetch_add(1, Ordering::Relaxed) + 1, m.to_ascii_lowercase());
+    let (id, method) = (self.state.ids.route.fetch_add(1, Ordering::Relaxed) + 1, m.to_ascii_lowercase());
     let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
+    let has_timeout = desc.options.timeout_ms.is_some();
     let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
     self.write_dirty(has_timeout, |dm| {
       let entry = RouteEntry::new(Arc::clone(&desc), h, scoped_state);
@@ -560,8 +605,9 @@ impl Server {
   pub(super) fn prefix_fallback_with_state(
     &self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, scoped_state: Option<Arc<AppStateMap>>,
   ) -> Res<Arc<FallbackHandle>> {
-    let (has_timeout, id) = (options.timeout_ms.is_some(), self.state.ids.fallback.fetch_add(1, Ordering::Relaxed) + 1);
+    let id = self.state.ids.fallback.fetch_add(1, Ordering::Relaxed) + 1;
     let (full_prefix, desc) = self.make_descriptor(ctx, id, "all".into(), prefix, options);
+    let has_timeout = desc.options.timeout_ms.is_some();
     let handle = FallbackHandle::register(ctx, "server.fallback", id, &self.state)?;
     self.write_dirty(has_timeout, |dm| {
       dm.fallbacks.insert(id, &full_prefix, Arc::new((desc, h, scoped_state)));

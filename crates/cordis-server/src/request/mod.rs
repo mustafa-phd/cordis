@@ -317,8 +317,13 @@ impl Request {
   }
 
   #[cfg(feature = "forwarded")]
-  pub fn with_trust_proxy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
-    let m = trust_proxy.compile();
+  pub fn with_trust_proxy(self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
+    self.with_trust_proxy_policy(trust_proxy, crate::middleware::forwarded::ForwardedHeaderPolicy::default())
+  }
+
+  #[cfg(feature = "forwarded")]
+  pub fn with_trust_proxy_policy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig, policy: crate::middleware::forwarded::ForwardedHeaderPolicy) -> Self {
+    let m = trust_proxy.compile_with_policy(policy);
     let inner = Arc::make_mut(&mut self.inner);
     inner.trust_proxy = OnceLock::new();
     if m.needs_xff() {

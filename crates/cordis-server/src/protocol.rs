@@ -167,6 +167,17 @@ impl ServerTlsConfig {
     TlsVersion::validate_bounds(self.min_tls_version, self.max_tls_version, self.require_pq_kex).map_err(ServerError::internal)
   }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrailingSlashPolicy {
+  #[default]
+  #[serde(alias = "Ignore")]
+  Ignore,
+  #[serde(alias = "Strict")]
+  Strict,
+  #[serde(alias = "Redirect")]
+  Redirect,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -192,6 +203,8 @@ pub struct ServerConfig {
   pub security_headers: SecurityHeadersConfig,
   pub error_format: ErrorFormat,
   pub expose_internal_errors: bool,
+  #[serde(default)]
+  pub trailing_slash: TrailingSlashPolicy,
   pub tls: Option<ServerTlsConfig>,
   #[serde(default)]
   pub unix_socket: Option<String>,
@@ -200,6 +213,9 @@ pub struct ServerConfig {
   #[cfg(feature = "forwarded")]
   #[serde(default)]
   pub trust_proxy: crate::middleware::forwarded::TrustProxyConfig,
+  #[cfg(feature = "forwarded")]
+  #[serde(default)]
+  pub forwarded_headers: crate::middleware::forwarded::ForwardedHeaderPolicy,
 }
 impl Default for ServerConfig {
   fn default() -> Self {
@@ -225,11 +241,14 @@ impl Default for ServerConfig {
       security_headers: Default::default(),
       error_format: Default::default(),
       expose_internal_errors: false,
+      trailing_slash: TrailingSlashPolicy::default(),
       tls: None,
       unix_socket: None,
       unix_socket_mode: None,
       #[cfg(feature = "forwarded")]
       trust_proxy: Default::default(),
+      #[cfg(feature = "forwarded")]
+      forwarded_headers: Default::default(),
     }
   }
 }
@@ -243,6 +262,13 @@ impl ServerConfig {
   #[cfg(feature = "forwarded")]
   pub fn with_trust_proxy(mut self, trust_proxy: crate::middleware::forwarded::TrustProxyConfig) -> Self {
     (self.trust_proxy = trust_proxy, self).1
+  }
+  #[cfg(feature = "forwarded")]
+  pub fn with_forwarded_headers(mut self, policy: crate::middleware::forwarded::ForwardedHeaderPolicy) -> Self {
+    (self.forwarded_headers = policy, self).1
+  }
+  pub fn with_trailing_slash(mut self, policy: TrailingSlashPolicy) -> Self {
+    (self.trailing_slash = policy, self).1
   }
   pub fn with_unix_socket(mut self, path: impl Into<String>) -> Self {
     (self.unix_socket = Some(path.into()), self).1
@@ -318,6 +344,18 @@ impl RouteOptions {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerIntercept {
   pub path: Option<String>,
+  #[serde(default)]
+  pub routes: BTreeMap<String, RouteOptions>,
+}
+impl ServerIntercept {
+  pub fn with_path(mut self, path: impl Into<String>) -> Self {
+    self.path = Some(path.into());
+    self
+  }
+  pub fn with_route(mut self, key: impl Into<String>, options: RouteOptions) -> Self {
+    self.routes.insert(key.into(), options);
+    self
+  }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutePatternDescriptor {

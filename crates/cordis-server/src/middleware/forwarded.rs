@@ -31,6 +31,22 @@ pub(super) fn trust_proxy_schema() -> cordis_spec::SchemaType {
     SchemaType::object().required_field("Ranges", sa()).build(),
   ])
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardedHeaderPolicy {
+  #[default]
+  #[serde(alias = "ForwardedFirst")]
+  ForwardedFirst,
+  #[serde(alias = "XForwardedFirst")]
+  XForwardedFirst,
+  #[serde(alias = "ForwardedOnly")]
+  ForwardedOnly,
+  #[serde(alias = "XForwardedOnly")]
+  XForwardedOnly,
+}
+pub(super) fn forwarded_header_policy_schema() -> cordis_spec::SchemaType {
+  cordis_spec::SchemaType::one_of(["forwarded_first", "ForwardedFirst", "x_forwarded_first", "XForwardedFirst", "forwarded_only", "ForwardedOnly", "x_forwarded_only", "XForwardedOnly"])
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompiledTrustProxy {
   None,
@@ -38,9 +54,16 @@ enum CompiledTrustProxy {
   Ranges(Box<HostPatternSet>),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustProxyMatcher(CompiledTrustProxy);
+pub struct TrustProxyMatcher {
+  inner: CompiledTrustProxy,
+  policy: ForwardedHeaderPolicy,
+}
 impl TrustProxyMatcher {
   pub fn new(cfg: &TrustProxyConfig) -> Self {
+    Self::with_policy(cfg, ForwardedHeaderPolicy::default())
+  }
+
+  pub fn with_policy(cfg: &TrustProxyConfig, policy: ForwardedHeaderPolicy) -> Self {
     let inner = match cfg {
       TrustProxyConfig::None | TrustProxyConfig::All(false) => CompiledTrustProxy::None,
       TrustProxyConfig::All(true) => CompiledTrustProxy::Hops(usize::MAX),
@@ -61,17 +84,22 @@ impl TrustProxyMatcher {
         CompiledTrustProxy::Ranges(Box::new(HostPatternSet::from_ip_ranges(ranges)))
       }
     };
-    Self(inner)
+    Self { inner, policy }
+  }
+
+  #[inline]
+  pub fn header_policy(&self) -> ForwardedHeaderPolicy {
+    self.policy
   }
 
   #[inline]
   pub(crate) fn needs_xff(&self) -> bool {
-    !matches!(self.0, CompiledTrustProxy::None)
+    !matches!(self.inner, CompiledTrustProxy::None)
   }
 
   #[inline]
   pub fn is_trusted_peer(&self, peer_ip: IpAddr) -> bool {
-    match &self.0 {
+    match &self.inner {
       CompiledTrustProxy::None => false,
       CompiledTrustProxy::Hops(n) => *n > 0,
       CompiledTrustProxy::Ranges(cidrs) => cidrs.matches_cidr_ip(peer_ip),
@@ -81,7 +109,7 @@ impl TrustProxyMatcher {
   #[inline]
   fn walk_right_to_left<S: AsRef<str>>(&self, peer_ip: IpAddr, tokens: impl Iterator<Item = Option<S>>, mut on_ip: impl FnMut(IpAddr)) -> usize {
     let mut hops = 0usize;
-    match &self.0 {
+    match &self.inner {
       CompiledTrustProxy::Hops(n) if *n > 0 => {
         for tok in tokens.take(*n) {
           let Some(ip) = tok.as_ref().and_then(|s| parse_ip(s.as_ref())) else { break };
@@ -121,26 +149,66 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  fn walk_headers(&self, peer_ip: IpAddr, headers: &crate::Headers, forwarded_only: bool, on_ip: impl FnMut(IpAddr)) -> usize {
+  fn walk_forwarded(&self, peer_ip: IpAddr, headers: &crate::Headers, on_ip: impl FnMut(IpAddr)) -> usize {
     let fwd = collect_header_lines(headers, "forwarded");
-    if !fwd.as_slice().is_empty() {
-      let elems = collect_forwarded_elements(fwd.as_slice());
-      return self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
+    if fwd.as_slice().is_empty() {
+      return 0;
     }
-    if !forwarded_only {
-      let xff = collect_header_lines(headers, "x-forwarded-for");
-      if !xff.as_slice().is_empty() {
-        return self.walk_right_to_left(peer_ip, xff.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(Some), on_ip);
+    let elems = collect_forwarded_elements(fwd.as_slice());
+    self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip)
+  }
+
+  #[inline]
+  fn walk_xff(&self, peer_ip: IpAddr, headers: &crate::Headers, on_ip: impl FnMut(IpAddr)) -> usize {
+    let xff = collect_header_lines(headers, "x-forwarded-for");
+    if xff.as_slice().is_empty() {
+      return 0;
+    }
+    self.walk_right_to_left(peer_ip, xff.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(Some), on_ip)
+  }
+
+  #[inline]
+  fn use_forwarded_for_headers(&self, headers: &crate::Headers, x_header: Option<&str>) -> Option<bool> {
+    let has_fwd = headers.get_all_iter("forwarded").next().is_some();
+    let has_x = headers.get_all_iter("x-forwarded-for").next().is_some() || x_header.is_some_and(|h| headers.get_all_iter(h).next().is_some());
+    match self.policy {
+      ForwardedHeaderPolicy::ForwardedOnly => has_fwd.then_some(true),
+      ForwardedHeaderPolicy::XForwardedOnly => has_x.then_some(false),
+      ForwardedHeaderPolicy::ForwardedFirst => {
+        if has_fwd {
+          Some(true)
+        } else if has_x {
+          Some(false)
+        } else {
+          None
+        }
+      }
+      ForwardedHeaderPolicy::XForwardedFirst => {
+        if has_x {
+          Some(false)
+        } else if has_fwd {
+          Some(true)
+        } else {
+          None
+        }
       }
     }
-    0
+  }
+
+  #[inline]
+  fn walk_headers(&self, peer_ip: IpAddr, headers: &crate::Headers, on_ip: impl FnMut(IpAddr)) -> usize {
+    match self.use_forwarded_for_headers(headers, None) {
+      Some(true) => self.walk_forwarded(peer_ip, headers, on_ip),
+      Some(false) => self.walk_xff(peer_ip, headers, on_ip),
+      None => 0,
+    }
   }
 
   #[inline]
   pub(crate) fn resolve_client_ip_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> IpAddr {
     let mut client = if peer_ip.is_ipv6() { normalize_ip(peer_ip) } else { peer_ip };
     if self.is_trusted_peer(peer_ip) {
-      self.walk_headers(peer_ip, headers, false, |ip| client = ip);
+      self.walk_headers(peer_ip, headers, |ip| client = ip);
     }
     client
   }
@@ -150,17 +218,17 @@ impl TrustProxyMatcher {
       return Vec::new();
     }
     let mut out = Vec::new();
-    self.walk_headers(peer_ip, headers, false, |ip| out.push(ip));
+    self.walk_headers(peer_ip, headers, |ip| out.push(ip));
     out.reverse();
     out
   }
 
   #[inline]
-  fn trusted_hops_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+  fn trusted_hops_from_xff(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
     if !self.is_trusted_peer(peer_ip) {
       return 0;
     }
-    self.walk_headers(peer_ip, headers, false, |_| {}).max(1)
+    self.walk_xff(peer_ip, headers, |_| {}).max(1)
   }
 
   #[inline]
@@ -168,33 +236,41 @@ impl TrustProxyMatcher {
     if !self.is_trusted_peer(peer_ip) {
       return 0;
     }
-    self.walk_headers(peer_ip, headers, true, |_| {}).max(1)
+    self.walk_forwarded(peer_ip, headers, |_| {})
   }
 
   pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
-    if headers.get_all_iter("forwarded").next().is_some() {
-      let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-      return extract_forwarded_param_headers(headers, "proto", fwd_hops);
+    match self.use_forwarded_for_headers(headers, Some("x-forwarded-proto"))? {
+      true => {
+        let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
+        extract_forwarded_param_headers(headers, "proto", fwd_hops)
+      }
+      false => {
+        let xff_hops = self.trusted_hops_from_xff(peer_ip, headers);
+        extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed)
+      }
     }
-    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
-    extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed)
   }
 
   pub(crate) fn resolve_forwarded_host<'a>(
     &self, peer_ip: IpAddr, headers: &'a crate::Headers, cached_forwarded: impl FnOnce() -> Option<&'a str>, cache_owned: impl FnOnce(String) -> Option<&'a str>,
   ) -> Option<&'a str> {
-    if headers.get_all_iter("forwarded").next().is_some() {
-      if let Some(cached) = cached_forwarded() {
-        return Some(cached);
+    match self.use_forwarded_for_headers(headers, Some("x-forwarded-host"))? {
+      true => {
+        if let Some(cached) = cached_forwarded() {
+          return Some(cached);
+        }
+        let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
+        match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
+          Cow::Borrowed(h) => Some(h),
+          Cow::Owned(h) => cache_owned(h),
+        }
       }
-      let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-      return match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
-        Cow::Borrowed(h) => Some(h),
-        Cow::Owned(h) => cache_owned(h),
-      };
+      false => {
+        let xff_hops = self.trusted_hops_from_xff(peer_ip, headers);
+        extract_header_hop(headers, "x-forwarded-host", xff_hops)
+      }
     }
-    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
-    extract_header_hop(headers, "x-forwarded-host", xff_hops)
   }
 }
 
@@ -209,13 +285,17 @@ fn collect_header_lines<'a>(headers: &'a crate::Headers, name: &str) -> crate::I
 
 #[inline]
 fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops: usize) -> Option<&'a str> {
+  if trusted_hops == 0 {
+    return None;
+  }
   let lines = collect_header_lines(headers, name);
   let mut selected = None;
   for seg in lines.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).take(trusted_hops) {
     let v = seg.trim();
-    if !v.is_empty() {
-      selected = Some(v);
+    if v.is_empty() {
+      break;
     }
+    selected = Some(v);
   }
   selected
 }
@@ -256,20 +336,27 @@ fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow
   if elem.is_empty() {
     return None;
   }
-  let mut found: Option<Cow<'a, str>> = None;
+  let (mut found, mut seen, mut dup) = (None::<Cow<'a, str>>, false, false);
   let balanced = crate::http::split_quoted(elem, b';', |part| {
-    if found.is_none()
-      && let Some((k, v)) = part.trim().split_once('=')
+    if let Some((k, v)) = part.trim().split_once('=')
       && k.trim().eq_ignore_ascii_case(key)
     {
-      found = parse_forwarded_value(v);
+      if seen {
+        dup = true;
+      } else {
+        seen = true;
+        found = parse_forwarded_value(v);
+      }
     }
   });
-  balanced.then_some(found).flatten()
+  (balanced && !dup).then_some(found).flatten()
 }
 
 #[inline]
 fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<Cow<'a, str>> {
+  if trusted_hops == 0 {
+    return None;
+  }
   let lines = collect_header_lines(headers, "forwarded");
   let elems = collect_forwarded_elements(lines.as_slice());
   let mut selected = None;
@@ -284,6 +371,9 @@ fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, t
 impl TrustProxyConfig {
   pub fn compile(&self) -> TrustProxyMatcher {
     TrustProxyMatcher::new(self)
+  }
+  pub fn compile_with_policy(&self, policy: ForwardedHeaderPolicy) -> TrustProxyMatcher {
+    TrustProxyMatcher::with_policy(self, policy)
   }
   pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
     self.compile().resolve_client_ip(peer_ip, xff)

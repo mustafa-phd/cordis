@@ -37,6 +37,7 @@ pub(crate) fn add_config_schema_fields(mut b: cordis_spec::ObjectBuilder) -> cor
   #[cfg(feature = "forwarded")]
   {
     b = b.field("trust_proxy", forwarded::trust_proxy_schema(), false).with_description("Trusted reverse proxy configuration");
+    b = b.field("forwarded_headers", forwarded::forwarded_header_policy_schema(), false).with_description("Forwarded vs X-Forwarded-* header precedence policy");
   }
   #[cfg(feature = "acl")]
   {

@@ -1,4 +1,4 @@
-use super::forwarded::TrustProxyConfig;
+use super::forwarded::{ForwardedHeaderPolicy, TrustProxyConfig};
 use cordis_core::{CachePadded, lock::lock};
 use cordis_http::IdentityBuildHasher;
 use serde::{Deserialize, Serialize};
@@ -252,10 +252,19 @@ pub struct RateLimitConfig {
   pub add_headers: bool,
   pub error_message: String,
   pub trust_proxy: TrustProxyConfig,
+  pub forwarded_headers: ForwardedHeaderPolicy,
 }
 impl Default for RateLimitConfig {
   fn default() -> Self {
-    Self { max: 100, window_ms: 60_000, max_keys: 10_000, add_headers: true, error_message: "Too Many Requests".into(), trust_proxy: TrustProxyConfig::None }
+    Self {
+      max: 100,
+      window_ms: 60_000,
+      max_keys: 10_000,
+      add_headers: true,
+      error_message: "Too Many Requests".into(),
+      trust_proxy: TrustProxyConfig::None,
+      forwarded_headers: ForwardedHeaderPolicy::default(),
+    }
   }
 }
 pub(super) fn config_schema() -> cordis_spec::SchemaType {
@@ -268,6 +277,7 @@ pub(super) fn config_schema() -> cordis_spec::SchemaType {
     .field("add_headers", b(), false)
     .field("error_message", s(), false)
     .field("trust_proxy", super::forwarded::trust_proxy_schema(), false)
+    .field("forwarded_headers", super::forwarded::forwarded_header_policy_schema(), false)
     .build()
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,7 +328,7 @@ impl<K: Eq + Hash + Clone> RateLimitStore<K> {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{KeyExtractor, RateLimitConfig, RateLimitStore};
-  use crate::middleware::forwarded::{TrustProxyConfig, TrustProxyMatcher};
+  use crate::middleware::forwarded::{ForwardedHeaderPolicy, TrustProxyConfig, TrustProxyMatcher};
   use ntex::http::header::{HeaderName, HeaderValue};
   use std::{net::IpAddr, sync::Arc};
   #[derive(Clone)]
@@ -328,6 +338,9 @@ mod native {
   impl ClientIpKeyExtractor {
     pub fn new(trust_proxy: &TrustProxyConfig) -> Self {
       Self { trust_proxy: trust_proxy.compile() }
+    }
+    pub fn with_policy(trust_proxy: &TrustProxyConfig, policy: ForwardedHeaderPolicy) -> Self {
+      Self { trust_proxy: trust_proxy.compile_with_policy(policy) }
     }
   }
   impl KeyExtractor for ClientIpKeyExtractor {
@@ -341,7 +354,7 @@ mod native {
     HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0"))
   }
   pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    let extractor = ClientIpKeyExtractor::new(&cfg.trust_proxy);
+    let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
     register_with(ctx, cfg, extractor, |_| false)
   }
   struct RateLimitState<E: KeyExtractor, S> {
