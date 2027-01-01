@@ -200,7 +200,18 @@ impl ExporterConfig {
     with_backpressure(backpressure: BackpressureMode),
   );
   pub const fn validate(&self) -> Result<(), &'static str> {
-    if matches!(self.format, OutputFormat::Json) { self.json.validate() } else { Ok(()) }
+    if matches!(self.format, OutputFormat::Json) {
+      #[cfg(feature = "json")]
+      {
+        self.json.validate()
+      }
+      #[cfg(not(feature = "json"))]
+      {
+        Err("json output format requires the `json` feature")
+      }
+    } else {
+      Ok(())
+    }
   }
   #[inline]
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {

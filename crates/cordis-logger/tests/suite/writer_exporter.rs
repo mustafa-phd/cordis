@@ -191,7 +191,10 @@ fn writer_and_console_try_with_config_validate_json_options() {
   let reserved = JsonFormatOptions::CORDIS.with_bindings_key(Some("code.file.path"));
 
   for invalid in [dup, reserved] {
+    #[cfg(feature = "json")]
     let expected = invalid.validate().unwrap_err();
+    #[cfg(not(feature = "json"))]
+    let expected = "json output format requires the `json` feature";
     let bad_json_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(invalid);
 
     assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), bad_json_cfg.clone()).err(), Some(expected));
@@ -211,9 +214,18 @@ fn writer_and_console_try_with_config_validate_json_options() {
 
   for preset in [JsonFormatOptions::CORDIS, JsonFormatOptions::GCP] {
     let ok_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_json_options(preset);
-    let valid_writer = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("valid JSON WriterExporter should succeed");
-    valid_writer.shutdown();
-    let valid_console = ConsoleExporter::try_with_config(ok_cfg).expect("valid JSON ConsoleExporter should succeed");
-    valid_console.shutdown();
+    #[cfg(feature = "json")]
+    {
+      let valid_writer = WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).expect("valid JSON WriterExporter should succeed");
+      valid_writer.shutdown();
+      let valid_console = ConsoleExporter::try_with_config(ok_cfg).expect("valid JSON ConsoleExporter should succeed");
+      valid_console.shutdown();
+    }
+    #[cfg(not(feature = "json"))]
+    {
+      const EXPECTED: &str = "json output format requires the `json` feature";
+      assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), ok_cfg.clone()).err(), Some(EXPECTED));
+      assert_eq!(ConsoleExporter::try_with_config(ok_cfg).err(), Some(EXPECTED));
+    }
   }
 }

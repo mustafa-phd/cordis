@@ -2,7 +2,7 @@ mod dispatch;
 mod logger;
 
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{
@@ -10,7 +10,7 @@ use std::sync::{
   atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use cordis_core::lock::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, Disposable, EffectOutput, Scoped, Service};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, Entry, OK_SHARDS, RingBuffer,
 use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
-use crate::message::{Bindings, LogValue, Message};
+use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, Message, clamp_entries_into_sorted};
 use crate::sampler::{Sampler, SamplingPolicy};
 use crate::sink::{CachePadded, ConsoleExporter, Exporter, ExporterConfig};
 use crate::trace::{MAX_SPAN_NAME_BYTES, SpanContext, SpanEvents, SpanFieldsArc, SpanMeta, with_current_span};
@@ -132,6 +132,7 @@ impl LoggerService {
       buffer_enabled: capacity > 0,
       capture_thread: 0,
       sampler: None,
+      base_bindings: None,
     });
     let (max_p1, gate) = compute_gate(&snap);
     Self {
@@ -335,7 +336,7 @@ impl LoggerService {
     let svc = self.clone();
     ctx.effect(
       move || {
-        let id = svc.register_exporter(exp);
+        let id = svc.try_register_exporter(exp).map_err(|err| CoreError::custom(format!("invalid exporter config: {err}")))?;
         Ok(EffectOutput::sync(move || {
           svc.remove_exporter(id);
           Ok(())
@@ -433,6 +434,25 @@ impl LoggerService {
   pub fn sampled_dropped_count(&self) -> u64 {
     self.inner.sampled_dropped.iter().fold(0u64, |acc, s| acc.wrapping_add(s.0.load(Ordering::Relaxed)))
   }
+  pub fn set_base_bindings<K: Into<String>>(&self, bindings: impl IntoIterator<Item = (K, LogValue)>) {
+    let mut entries = Vec::new();
+    let mut budget = MAX_LOG_TOTAL_BYTES;
+    clamp_entries_into_sorted(&mut entries, bindings, MAX_LOG_BINDINGS, &mut budget, None);
+    let next_bindings = (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)));
+    self.update_snapshot(|_, next| {
+      next.base_bindings = next_bindings;
+      Some(())
+    });
+  }
+  pub fn clear_base_bindings(&self) {
+    self.update_snapshot(|_, next| {
+      next.base_bindings = None;
+      Some(())
+    });
+  }
+  pub fn base_bindings(&self) -> BTreeMap<String, LogValue> {
+    self.inner.snapshot.0.load().base_bindings.as_deref().map_or_else(BTreeMap::new, |fb| fb.as_map().clone())
+  }
 
   fn make_logger(&self, mut name: String, level: Option<u8>) -> Logger {
     let clamped = crate::clamp_str(&name, MAX_SPAN_NAME_BYTES).len();
@@ -441,21 +461,25 @@ impl LoggerService {
       name.shrink_to_fit();
     }
     let shared_name = Arc::from(name.as_str());
-    Logger { name, level, flat_bindings: None, shared_name, service: self.clone() }
+    let flat_bindings = self.inner.snapshot.0.load().base_bindings.clone();
+    Logger { name, level, flat_bindings, shared_name, service: self.clone(), level_cache: AtomicU64::new(0) }
   }
 
-  pub(super) fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
+  fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     &self, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
-    explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
+    explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, cached_snap: Option<Guard<Arc<DispatchSnapshot>>>, fill_bindings: F,
   ) {
-    let snap = self.inner.snapshot.0.load();
+    let snap = cached_snap.unwrap_or_else(|| self.inner.snapshot.0.load());
     let (exporters, buf_on, mut fb) = (snap.exporters.as_slice(), snap.buffer_enabled, None);
-    let first_idx = if !buf_on && known_epoch != 0 && snap.epoch == known_epoch && exporters.len() == 1 {
-      0
+    let known = known_epoch != 0 && snap.epoch == known_epoch;
+    let (first_idx, buf_allows) = if !buf_on && known && exporters.len() == 1 {
+      (0, false)
+    } else if buf_on && known && exporters.is_empty() {
+      (0, true)
     } else if let Some(i) = exporters.iter().position(|e| level_allows(snap.entry_limit(e, name, ov, &mut fb), level)) {
-      i
+      (i, false)
     } else if buf_on && level_allows(snap.buffer_limit(name, ov, &mut fb), level) {
-      exporters.len()
+      (exporters.len(), true)
     } else {
       return;
     };
@@ -496,7 +520,7 @@ impl LoggerService {
         }
       }
     }
-    if buf_on && level_allows(snap.buffer_limit(name, ov, &mut fb), level) {
+    if buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, &mut fb), level)) {
       self.push_ring_buffer(msg);
     } else {
       recycle_message(msg);
@@ -507,7 +531,7 @@ impl LoggerService {
         b.set_or_clear_flat_parents(None, None);
       }
       let name: Arc<str> = Arc::from("logger");
-      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0, None), (&name, &name, None), vec![LogValue::String(err)], None, clear));
+      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0, None), (&name, &name, None), vec![LogValue::String(err)], None, None, clear));
     }
   }
 }

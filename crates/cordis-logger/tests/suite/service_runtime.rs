@@ -560,3 +560,120 @@ async fn attach_populates_structured_error_binding_while_preserving_args() {
   assert_eq!(err_obj.get("causes"), None);
   assert_eq!(err_obj.get("causes_truncated"), None);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn exporter_rejects_invalid_config_with_custom_error_without_panicking() {
+  use cordis_logger::{JsonFormatOptions, OutputFormat};
+
+  let ctx = Context::new();
+  let _svc_fiber = ctx.use_component(logger_component_with_buffer_capacity(0)).unwrap();
+  ctx.flush().await;
+
+  let svc = ctx.service::<LoggerService>().unwrap();
+  strip_console(&svc);
+
+  let valid = RecordingExporter::with_level(LoggerLevel::Info);
+  let _valid_disp = svc.exporter(&ctx, valid.clone()).unwrap();
+
+  let bad_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json).with_json_options(JsonFormatOptions::CORDIS.with_level_key("type"));
+  let bad = Arc::new(RecordingExporter::new(bad_cfg));
+
+  let err = svc.exporter(&ctx, bad.clone()).expect_err("invalid exporter config must return Err");
+  match err {
+    CoreError::Custom(msg) => assert!(msg.contains("invalid exporter config:"), "unexpected custom error: {msg}"),
+    other => panic!("expected CoreError::Custom without panicking, got {other:?}"),
+  }
+
+  // Registry remains intact and invalid exporter was not registered.
+  assert!(!svc.is_enabled(LoggerLevel::Trace.as_u8(), "app", None));
+  svc.logger("app").info(vec!["still-ok".into()]);
+  assert_eq!(valid.len(), 1);
+  assert_eq!(bad.len(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn service_base_bindings_inherited_by_root_callable_attach_and_overridden() {
+  use cordis_logger::{MAX_LOG_BINDINGS, MAX_LOG_KEY_BYTES};
+
+  let ctx = Context::new();
+  let _svc_fiber = ctx.use_component(logger_component_with_buffer_capacity(0)).unwrap();
+  ctx.flush().await;
+
+  let svc = ctx.service::<LoggerService>().unwrap();
+  strip_console(&svc);
+  let cap = RecordingExporter::with_level(LoggerLevel::Trace);
+  let _attach = svc.attach(&ctx).unwrap();
+  let _exp = svc.exporter(&ctx, cap.clone()).unwrap();
+
+  assert!(svc.base_bindings().is_empty());
+  let pre_logger = svc.logger("pre:base");
+  assert!(pre_logger.bindings().is_empty());
+
+  // Configure service-level base bindings.
+  svc.set_base_bindings([("service.name", LogValue::from("billing")), ("service.version", LogValue::from("1.2.3")), ("env", LogValue::from("prod"))]);
+  let snap = svc.base_bindings();
+  assert_eq!(snap.get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert_eq!(snap.get("service.version").and_then(LogValue::as_str), Some("1.2.3"));
+  assert_eq!(snap.get("env").and_then(LogValue::as_str), Some("prod"));
+
+  // Pre-existing logger is not mutated retroactively.
+  assert!(pre_logger.bindings().is_empty());
+
+  // Root logger inherits Arc-shared base bindings.
+  let root_a = svc.logger("app:root");
+  let root_b = svc.logger("app:root2");
+  assert_eq!(root_a.bindings().get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert!(root_a.flat_bindings_strong_count() >= 3, "snapshot + root_a + root_b should share one Arc");
+  root_a.info(vec!["from-root".into()]);
+
+  // CallableService::invoke inherits base bindings.
+  let invoked = svc.call(Some("app:callable".into()));
+  assert_eq!(invoked.bindings().get("env").and_then(LogValue::as_str), Some("prod"));
+  invoked.info(vec!["from-callable".into()]);
+
+  // Child logger inherits base bindings and overrides duplicate keys without mutating service snapshot.
+  let child = root_b.child([("env", LogValue::from("staging")), ("component", LogValue::from("checkout"))]);
+  assert_eq!(child.bindings().get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert_eq!(child.bindings().get("env").and_then(LogValue::as_str), Some("staging"));
+  assert_eq!(child.bindings().get("component").and_then(LogValue::as_str), Some("checkout"));
+  assert_eq!(svc.base_bindings().get("env").and_then(LogValue::as_str), Some("prod"));
+
+  // Per-call fields override both child and service base bindings.
+  child.info_fields(vec!["from-child".into()], [("env", LogValue::from("canary")), ("req_id", LogValue::from("r-1"))]);
+
+  // Automatic uncaught fiber error via LoggerService::attach includes base bindings + structured error.
+  let failing = Component::new(|c: Context| -> Result<EffectOutput, CoreError> {
+    c.on_dispose(|| Err(CoreError::custom("base-bindings-boom")))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("baseErrWorker");
+  let fiber = ctx.use_component(failing).unwrap();
+  ctx.flush().await;
+  let _ = fiber.dispose().await;
+
+  let msgs = cap.snapshot();
+  assert_eq!(msgs.len(), 4);
+  assert_eq!(msgs[0].bindings.get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert_eq!(msgs[1].bindings.get("service.version").and_then(LogValue::as_str), Some("1.2.3"));
+  assert_eq!(msgs[2].bindings.get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert_eq!(msgs[2].bindings.get("component").and_then(LogValue::as_str), Some("checkout"));
+  assert_eq!(msgs[2].bindings.get("env").and_then(LogValue::as_str), Some("canary"));
+  assert_eq!(msgs[2].bindings.get("req_id").and_then(LogValue::as_str), Some("r-1"));
+  assert_eq!(msgs[3].name.as_ref(), "base-err-worker");
+  assert_eq!(msgs[3].bindings.get("service.name").and_then(LogValue::as_str), Some("billing"));
+  assert!(msgs[3].bindings.get("error").and_then(LogValue::as_object).is_some());
+
+  // Clearing base bindings affects newly created loggers only.
+  svc.clear_base_bindings();
+  assert!(svc.base_bindings().is_empty());
+  assert!(svc.logger("after:clear").bindings().is_empty());
+  assert_eq!(root_a.bindings().get("service.name").and_then(LogValue::as_str), Some("billing"));
+
+  // Invalid-only keys clear to empty, and excessive entries clamp to MAX_LOG_BINDINGS.
+  svc.set_base_bindings([("k".repeat(MAX_LOG_KEY_BYTES + 1), LogValue::from("dropped"))]);
+  assert!(svc.base_bindings().is_empty());
+  svc.set_base_bindings((0..(MAX_LOG_BINDINGS + 16)).map(|i| (format!("k{i:03}"), LogValue::Uint(i as u64))));
+  assert_eq!(svc.base_bindings().len(), MAX_LOG_BINDINGS);
+}
