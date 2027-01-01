@@ -1327,6 +1327,76 @@ fn cron_schedule_trigger_parity_and_or_and_composites() {
   assert_eq!(nested_seq, vec![120_000, 180_000, 240_000]);
 }
 
+#[test]
+fn and_trigger_three_and_four_triggers_tie_orderings_no_false_matches() {
+  use cordis_timer::AndTrigger;
+
+  let schedule = |times: &'static [i64]| CustomTrigger::from_fn(move |ctx| times.iter().copied().find(|&t| t >= ctx.now_ms && ctx.last_scheduled_ms.is_none_or(|last| t > last)));
+
+  let collect_all = |and: &AndTrigger, start_ms: i64| {
+    let mut out = Vec::new();
+    let mut ctx = TriggerContext::initial(start_ms);
+    while let Some(next) = and.next_fire_ms(&ctx) {
+      out.push(next);
+      ctx.now_ms = next;
+      ctx.last_scheduled_ms = Some(next);
+      ctx.runs += 1;
+    }
+    out
+  };
+
+  // Regression: 3 triggers [50, 100, 100] where T0 does NOT match 100.
+  // Must advance to the actual common timestamp (200) and never falsely return 100.
+  let three_advance = AndTrigger::new([schedule(&[50, 200, 300]), schedule(&[100, 200, 300]), schedule(&[100, 200, 400])]);
+  assert_eq!(collect_all(&three_advance, 0), vec![200]);
+
+  // 3 triggers [50, 100, 100] where T0 never matches 100 or any later timestamp -> None.
+  let three_no_match = AndTrigger::new([schedule(&[50, 150]), schedule(&[100, 200]), schedule(&[100, 200])]);
+  assert_eq!(three_no_match.next_fire_ms(&TriggerContext::initial(0)), None);
+
+  // 3 triggers: first two tie [100, 100, 50] where T2 does not match 100, converges at 200.
+  let three_first_two_tie = AndTrigger::new([schedule(&[100, 200]), schedule(&[100, 200]), schedule(&[50, 200])]);
+  assert_eq!(collect_all(&three_first_two_tie, 0), vec![200]);
+
+  // 3 triggers: first & last tie [100, 50, 100] where T1 does not match 100, converges at 200.
+  let three_first_last_tie = AndTrigger::new([schedule(&[100, 200]), schedule(&[50, 200]), schedule(&[100, 200])]);
+  assert_eq!(collect_all(&three_first_last_tie, 0), vec![200]);
+
+  // 3 triggers: all tie initially [100, 100, 100], then last two tie [150, 200, 200] -> next is 300.
+  let three_all_tie_then_diverge = AndTrigger::new([schedule(&[100, 150, 300]), schedule(&[100, 200, 300]), schedule(&[100, 200, 300])]);
+  assert_eq!(collect_all(&three_all_tie_then_diverge, 0), vec![100, 300]);
+
+  // 3 triggers: disjoint schedules -> None.
+  let three_disjoint = AndTrigger::new([schedule(&[50, 150, 250]), schedule(&[100, 200, 300]), schedule(&[100, 200, 300])]);
+  assert_eq!(three_disjoint.next_fire_ms(&TriggerContext::initial(0)), None);
+
+  // 4 triggers: first two tie [100, 100, 50, 60] -> converges at 250.
+  let four_first_two_tie = AndTrigger::new([schedule(&[100, 250]), schedule(&[100, 250]), schedule(&[50, 100, 250]), schedule(&[60, 250])]);
+  assert_eq!(collect_all(&four_first_two_tie, 0), vec![250]);
+
+  // 4 triggers: last two tie [50, 60, 100, 100] -> converges at 250.
+  let four_last_two_tie = AndTrigger::new([schedule(&[50, 250]), schedule(&[60, 100, 250]), schedule(&[100, 250]), schedule(&[100, 250])]);
+  assert_eq!(collect_all(&four_last_two_tie, 0), vec![250]);
+
+  // 4 triggers: first & last tie [100, 50, 60, 100] -> converges at 250.
+  let four_first_last_tie = AndTrigger::new([schedule(&[100, 250]), schedule(&[50, 100, 250]), schedule(&[60, 250]), schedule(&[100, 250])]);
+  assert_eq!(collect_all(&four_first_last_tie, 0), vec![250]);
+
+  // 4 triggers: alternating ties [50, 100, 60, 100] where T2 matches 100 but T0 does not -> converges at 300.
+  let four_alternating_tie = AndTrigger::new([schedule(&[50, 300]), schedule(&[100, 300]), schedule(&[60, 100, 300]), schedule(&[100, 300])]);
+  assert_eq!(collect_all(&four_alternating_tie, 0), vec![300]);
+
+  // 4 triggers: three tie [50, 100, 100, 100] where T0 does not match 100 -> None when disjoint, 300 when shared.
+  let four_three_tie_none = AndTrigger::new([schedule(&[50, 150]), schedule(&[100, 200]), schedule(&[100, 200]), schedule(&[100, 200])]);
+  assert_eq!(four_three_tie_none.next_fire_ms(&TriggerContext::initial(0)), None);
+  let four_three_tie_match = AndTrigger::new([schedule(&[50, 300]), schedule(&[100, 300]), schedule(&[100, 300]), schedule(&[100, 300])]);
+  assert_eq!(collect_all(&four_three_tie_match, 0), vec![300]);
+
+  // 4 triggers: all tie [100, 100, 100, 100] -> immediate match without lockstep.
+  let four_all_tie = AndTrigger::new([schedule(&[100, 200]), schedule(&[100, 200]), schedule(&[100, 200]), schedule(&[100, 200])]);
+  assert_eq!(collect_all(&four_all_tie, 0), vec![100, 200]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test(start_paused = true)]
 async fn composite_trigger_single_job_enforces_shared_overlap_max_runs_and_exclusion() {

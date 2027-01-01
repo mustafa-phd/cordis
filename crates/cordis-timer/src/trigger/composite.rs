@@ -132,6 +132,7 @@ impl Trigger for AndTrigger {
     }
 
     let mut steps = 0usize;
+    matched = 1;
     let mut idx = (matched_idx + 1) % len;
     while steps < self.max_steps {
       let child_ctx = TriggerContext { now_ms: target, last_scheduled_ms: target.checked_sub(1), ..*ctx };
