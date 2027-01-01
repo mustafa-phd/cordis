@@ -399,6 +399,8 @@ impl FiberErrorReport {
   );
 }
 crate::event_key!(pub ErrorEvent => "error", FiberErrorReport);
+crate::event_key!(pub NewListenerEvent => "newListener", ListenerInfo);
+crate::event_key!(pub RemoveListenerEvent => "removeListener", ListenerInfo);
 
 pub struct WildcardEvent<'a> {
   pub name: &'a str,
@@ -753,6 +755,12 @@ impl<'a> EventSubscriptions<'a> {
   }
   pub fn on_error<F: Fn(&FiberErrorReport) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
     self.on_default::<ErrorEvent, F>(l)
+  }
+  pub fn on_new_listener<F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
+    self.on_default::<NewListenerEvent, F>(l)
+  }
+  pub fn on_remove_listener<F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
+    self.on_default::<RemoveListenerEvent, F>(l)
   }
   impl_event_registrations!(sub);
 }

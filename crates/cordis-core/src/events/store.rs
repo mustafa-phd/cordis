@@ -138,7 +138,7 @@ impl HookEntry {
   pub(super) fn claim_capped(self: &Arc<Self>, bus: &EventBus, once_list: &mut Vec<Arc<HookEntry>>) -> Result<(), SkipReason> {
     if self.capped {
       let Ok(prev) = self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) else { return Err(SkipReason::AlreadyFiredOrDisposed) };
-      (prev == 1).then(|| (bus.delta_live(self.handler.wild_bits(), false), once_list.push(Arc::clone(self))));
+      (prev == 1).then(|| (bus.delta_live(self, false), once_list.push(Arc::clone(self))));
     }
     Ok(())
   }
