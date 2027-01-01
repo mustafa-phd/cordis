@@ -774,3 +774,188 @@ async fn run_wasm_auto_serves_wasi_http_proxy_with_stores_and_trust() {
   let out = tokio::time::timeout(std::time::Duration::from_secs(10), server_task).await.expect("timed out waiting for shutdown").unwrap().unwrap();
   assert_eq!(out.exit_code, 0);
 }
+
+fn kv_open_probe_wasi_component_wasm() -> Vec<u8> {
+  let wat = format!(
+    r#"
+    (component
+      (import "wasi:keyvalue/store@0.2.0-draft" (instance $kv
+        (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+        (export "error" (type $err (eq $err-def)))
+        (export "bucket" (type $bucket (sub resource)))
+        (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+      ))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (global $bump (mut i32) (i32.const 4096))
+        (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+          (local $ptr i32)
+          (local.set $ptr (i32.and (i32.add (global.get $bump) (i32.sub (local.get $align) (i32.const 1))) (i32.xor (i32.sub (local.get $align) (i32.const 1)) (i32.const -1))))
+          (global.set $bump (i32.add (local.get $ptr) (local.get $new_sz)))
+          (local.get $ptr)
+        )
+        (data (i32.const 1024) "default")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias core export $mem_inst "realloc" (core func $realloc))
+      (alias export $kv "open" (func $kv_open))
+      (core func $c_open (canon lower (func $kv_open) (memory $mem) (realloc $realloc)))
+      (core module $m
+        (import "w" "memory" (memory 1))
+        (import "w" "open" (func $open (param i32 i32 i32)))
+        (func (export "run") (result i32)
+          (call $open (i32.const 1024) (i32.const 7) (i32.const 2048))
+          ;; result<own<bucket>, error>: tag 0 = ok, tag 1 = err
+          (i32.load8_u (i32.const 2048))
+        )
+      )
+      (core instance $i (instantiate $m (with "w" (instance
+        (export "memory" (memory $mem))
+        (export "open" (func $c_open))
+      ))))
+      {WAT_CLI_RUN_EXPORT}
+    )
+    "#
+  );
+  wat::parse_str(&wat).expect("parse kv_open_probe WAT")
+}
+
+#[tokio::test]
+async fn run_wasm_sidecar_ceiling_isolation_cli_flags_and_kv_flush_errors() {
+  let dir = TempDir::new("cordis-run-wasm-sec-and-kv");
+  let kv_probe = dir.path().join("kv-probe.wasm");
+  wr(&kv_probe, kv_open_probe_wasi_component_wasm());
+
+  // Unverified disk sidecar requesting allowed_kv_stores: ["default"].
+  let mut sidecar = cordis_package_wasm::WasmPluginManifest::new("kv-probe");
+  sidecar.allowed_kv_stores.insert("default".into());
+  let sidecar_path = dir.path().join("kv-probe.wasm.postcard");
+  wr(&sidecar_path, postcard::to_allocvec(&sidecar).unwrap());
+
+  // 1. Without --kv-store, the unverified disk sidecar MUST NOT widen the host capability ceiling.
+  let denied_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&kv_probe), allow_unsigned_wasm: true, ..Default::default() }, None, None).await.expect("run kv-probe without --kv-store");
+  assert_ne!(denied_out.exit_code, 0, "unverified sidecar must not grant default KV store without --kv-store");
+
+  // 2. With --kv-store memory, operator CLI flag IS honored even when a manifest is present.
+  let allowed_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&kv_probe), allow_unsigned_wasm: true, kv_store: Some("memory".into()), ..Default::default() }, None, None)
+    .await
+    .expect("run kv-probe with --kv-store memory");
+  assert_eq!(allowed_out.exit_code, 0, "--kv-store must be honored even when a manifest is present");
+
+  // 3. Explicit --wasm-manifest with --trust-key and missing/bad signature must NOT promote profile.
+  let big_mem_path = dir.path().join("big-mem.wasm");
+  wr(&big_mem_path, large_memory_wasi_component_wasm(300));
+  let mut std_manifest = cordis_package_wasm::WasmPluginManifest::new("big-mem");
+  std_manifest.profile = Some(cordis_package_wasm::WasmResourceProfile::Standard);
+  let explicit_manifest = dir.path().join("big-mem.manifest.postcard");
+  wr(&explicit_manifest, postcard::to_allocvec(&std_manifest).unwrap());
+  let (sk, pk) = (dir.path().join("explicit-check.sk"), dir.path().join("explicit-check.pk"));
+  keygen(&sk, &pk, true).unwrap();
+  let unsigned_with_trust_err = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&big_mem_path), wasm_manifest: Some(ps(&explicit_manifest)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: true, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect_err("unverified explicit --wasm-manifest with --trust-key must not promote profile to Standard");
+  assert!(unsigned_with_trust_err.contains("memory") || unsigned_with_trust_err.contains("limit"), "unexpected error: {unsigned_with_trust_err}");
+
+  // 4. KV snapshot persistence error must be propagated instead of silently exiting 0.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt as _;
+    let echo_path = dir.path().join("echo.wasm");
+    wr(&echo_path, build_wasi_cli_echo_wasm());
+    let ro_dir = dir.path().join("ro-kv-dir");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let kv_snap = ro_dir.join("kv.snapshot");
+    let empty_snap = cordis_package_wasm::bridges::KvStore::new().export_snapshot().unwrap();
+    wr(&kv_snap, &empty_snap);
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let flush_res = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&echo_path), allow_unsigned_wasm: true, kv_store: Some(ps(&kv_snap)), ..Default::default() }, None, None).await;
+    let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+    let flush_err = flush_res.expect_err("KV snapshot flush failure must propagate error instead of exiting 0");
+    assert!(flush_err.contains("kv store") || flush_err.contains("Permission denied") || flush_err.contains("permission"), "unexpected flush error: {flush_err}");
+  }
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn run_wasm_http_proxy_receives_user_env_vars() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  // Build a minimal wasi:http/proxy component that calls wasi:cli/environment.get-environment
+  // and returns HTTP 200 with the first env var's value if present, or HTTP 500 if empty.
+  let wasm = crate::common::common_wat::compile_wasi_http_component(
+    "env-http-proxy",
+    crate::common::common_wat::WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 4096,
+      data: r#"(data (i32.const 1024) "env-empty")"#,
+      extra_imports: r#"(import "wasi:cli/environment@0.2.0" (instance $env (export "get-environment" (func (result (list (tuple string string)))))))"#,
+      extra_aliases: r#"(alias export $env "get-environment" (func $get_env))"#,
+      extra_lowers: r#"(core func $c-get-env (canon lower (func $get_env) (memory $memory) (realloc $realloc)))"#,
+      extra_core_imports: r#"(import "env" "get-env" (func $get-env (param i32)))"#,
+      extra_env_exports: r#"(export "get-env" (func $c-get-env))"#,
+      imports: &["fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
+      body: r#"
+        (local $resp i32) (local $body i32) (local $stream i32) (local $env_ptr i32) (local $env_len i32)
+        (call $get-env (i32.const 2048))
+        (local.set $env_ptr (i32.load (i32.const 2048)))
+        (local.set $env_len (i32.load (i32.const 2052)))
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (select (i32.const 200) (i32.const 500) (i32.gt_u (local.get $env_len) (i32.const 0)))))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048))
+        (local.set $stream (i32.load (i32.const 2052)))
+        (if (i32.gt_u (local.get $env_len) (i32.const 0))
+          (then
+            ;; First tuple (key_ptr, key_len, val_ptr, val_len) at $env_ptr
+            (call $stream-write (local.get $stream) (i32.load (i32.add (local.get $env_ptr) (i32.const 8))) (i32.load (i32.add (local.get $env_ptr) (i32.const 12))) (i32.const 2048))
+          )
+          (else
+            (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 9) (i32.const 2048))
+          )
+        )
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      "#,
+      ..Default::default()
+    },
+  );
+  let dir = TempDir::new("cordis-run-wasm-http-env");
+  let proxy_path = dir.path().join("env-proxy.wasm");
+  wr(&proxy_path, wasm);
+
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::net::SocketAddr>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let opts = RunWasmOptions { wasm_path: ps(&proxy_path), port: Some(0), allow_unsigned_wasm: true, env: vec![("PROXY_GREETING".into(), "hello-from-wasi-env".into())], ..Default::default() };
+  let server_task = tokio::spawn(async move {
+    cordis_cli::run_wasm_command_with_shutdown(
+      &opts,
+      move |addr| {
+        let _ = ready_tx.send(addr);
+      },
+      async move {
+        let _ = shutdown_rx.await;
+      },
+    )
+    .await
+  });
+
+  let bound_addr = tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx).await.expect("timed out waiting for HTTP env proxy").unwrap();
+  let mut stream = tokio::net::TcpStream::connect(bound_addr).await.unwrap();
+  stream.write_all(format!("GET / HTTP/1.1\r\nHost: {bound_addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut resp = Vec::new();
+  stream.read_to_end(&mut resp).await.unwrap();
+  let resp_text = String::from_utf8_lossy(&resp);
+  assert!(resp_text.starts_with("HTTP/1.1 200"), "expected 200 OK with env var, got:\n{resp_text}");
+  assert!(resp_text.contains("hello-from-wasi-env"), "expected env value in body, got:\n{resp_text}");
+
+  let _ = shutdown_tx.send(());
+  let out = tokio::time::timeout(std::time::Duration::from_secs(10), server_task).await.expect("timed out waiting for shutdown").unwrap().unwrap();
+  assert_eq!(out.exit_code, 0);
+}

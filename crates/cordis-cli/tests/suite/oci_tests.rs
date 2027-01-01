@@ -949,3 +949,89 @@ async fn oci_pull_verifies_schema_digest_size_provenance_and_cli_flags() {
 
   reg_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_chunked_upload_empty_blob_omits_content_range() {
+  let dir = TestProject::new("oci-empty-blob-chunked");
+  let wasm_path = dir.write_file("plug.wasm", VALID_COMPONENT_WASM_A);
+  // 0-byte sidecar triggers the body_len == 0 chunked PATCH fallback path.
+  let empty_manifest = dir.write_file("plug.wasm.manifest.bin", b"");
+
+  let patch_records = Arc::new(Mutex::new(Vec::<(usize, Option<String>, Option<String>)>::new()));
+  let uploads = Arc::new(Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new()));
+  let next_id = Arc::new(Mutex::new(0u64));
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let host = format!("127.0.0.1:{port}");
+
+  let rec_c = Arc::clone(&patch_records);
+  let up_c = Arc::clone(&uploads);
+  let id_c = Arc::clone(&next_id);
+  let handle = tokio::spawn(async move {
+    loop {
+      let Ok((mut stream, _)) = listener.accept().await else { break };
+      let rec = Arc::clone(&rec_c);
+      let ups = Arc::clone(&up_c);
+      let ids = Arc::clone(&id_c);
+      tokio::spawn(async move {
+        let Some((method, target, headers, body)) = read_http_request(&mut stream).await else { return };
+        let (path, _query) = target.split_once('?').unwrap_or((&target, ""));
+        let (status, resp_headers): (&str, Vec<(&str, String)>) = if path.starts_with("/v2/org/plug/blobs/sha256:") && method == "HEAD" {
+          ("404 Not Found", Vec::new())
+        } else if path == "/v2/org/plug/blobs/uploads/" && method == "POST" {
+          let uid = {
+            let mut n = ids.lock().unwrap();
+            *n += 1;
+            format!("u{}", *n)
+          };
+          ups.lock().unwrap().insert(uid.clone(), Vec::new());
+          ("202 Accepted", vec![("Location", format!("/v2/org/plug/blobs/uploads/{uid}"))])
+        } else if let Some(uid) = path.strip_prefix("/v2/org/plug/blobs/uploads/") {
+          if method == "PUT" {
+            let mut g = ups.lock().unwrap();
+            let key = format!("patched:{uid}");
+            if !g.contains_key(&key) {
+              ("405 Method Not Allowed", Vec::new())
+            } else {
+              let data = g.remove(uid).unwrap_or_default();
+              g.remove(&key);
+              let dig = sha256_digest(&data);
+              ("201 Created", vec![("Docker-Content-Digest", dig)])
+            }
+          } else if method == "PATCH" {
+            rec.lock().unwrap().push((body.len(), headers.get("content-range").cloned(), headers.get("content-length").cloned()));
+            let mut g = ups.lock().unwrap();
+            g.entry(uid.to_owned()).or_default().extend_from_slice(&body);
+            g.insert(format!("patched:{uid}"), Vec::new());
+            ("202 Accepted", vec![("Location", format!("/v2/org/plug/blobs/uploads/{uid}"))])
+          } else {
+            ("405 Method Not Allowed", Vec::new())
+          }
+        } else if path.starts_with("/v2/org/plug/manifests/") && method == "PUT" {
+          let dig = sha256_digest(&body);
+          ("201 Created", vec![("Docker-Content-Digest", dig)])
+        } else {
+          ("404 Not Found", Vec::new())
+        };
+        write_http_response(&mut stream, status, &resp_headers, b"").await;
+      });
+    }
+  });
+
+  let out =
+    run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), manifest_path: Some(ps(&empty_manifest)), reference: format!("{host}/org/plug:empty-test"), insecure_http: true, ..Default::default() })
+      .await
+      .expect("OCI push with 0-byte blob must succeed via chunked PATCH+PUT fallback");
+  assert_eq!(out.sidecars, vec!["manifest"]);
+
+  let recs = patch_records.lock().unwrap();
+  let zero_rec = recs.iter().find(|(len, _, _)| *len == 0).expect("expected a 0-byte PATCH request");
+  assert_eq!(zero_rec.1, None, "0-byte PATCH must NOT send Content-Range (especially not 0-0), got: {zero_rec:?}");
+  assert_eq!(zero_rec.2.as_deref(), Some("0"), "0-byte PATCH must send Content-Length: 0");
+
+  let expected_wasm_range = format!("0-{}", VALID_COMPONENT_WASM_A.len() - 1);
+  let wasm_rec = recs.iter().find(|(len, _, _)| *len == VALID_COMPONENT_WASM_A.len()).expect("expected a WASM PATCH request");
+  assert_eq!(wasm_rec.1.as_deref(), Some(expected_wasm_range.as_str()));
+
+  handle.abort();
+}

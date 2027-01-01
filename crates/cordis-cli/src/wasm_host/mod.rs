@@ -13,7 +13,9 @@ pub use manifest::{
 };
 pub(crate) use manifest::{walk_config_objects, walk_wasm_decls};
 pub use policy::resolve_worker_wasm_capabilities;
-pub(crate) use policy::{BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified, verify_wasm_bundle_envelope};
+pub(crate) use policy::{
+  BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified, read_confined_provenance_async, verify_wasm_bundle_envelope,
+};
 #[cfg(feature = "hmr")]
 pub(crate) use policy::{resolve_wasm_manifest_from_preread, validate_manifest_policy};
 use std::collections::{HashMap, HashSet};
@@ -350,26 +352,8 @@ pub(crate) async fn spawn_wasm_inner_fiber(
               ))
             })?;
           }
-          let provenance = if loader.provenance_policy().is_some() {
-            let (path_b, base_dir_b) = (path.clone(), base_dir.clone());
-            crate::blocking(
-              move || -> Result<Option<cordis_package_wasm::DsseEnvelope>, CoreError> {
-                match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_provenance(&path_b, base_dir_b.as_deref(), cordis_package_wasm::MAX_DSSE_ENVELOPE_BYTES) {
-                  Ok(Some((p, prov_bytes))) => {
-                    let json = std::str::from_utf8(&prov_bytes).map_err(|e| cerr(format!("WASM_COMPILE_FAILED: invalid provenance UTF-8 {}: {e}", p.display())))?;
-                    let prov_env = cordis_package_wasm::DsseEnvelope::from_json(json).map_err(|e| cerr(format!("WASM_COMPILE_FAILED: invalid provenance envelope {}: {e}", p.display())))?;
-                    Ok(Some(prov_env))
-                  }
-                  Ok(None) => Ok(None),
-                  Err(e) => Err(cerr(format!("WASM_COMPILE_FAILED: {e}"))),
-                }
-              },
-              |e| cerr(format!("WASM_PROVENANCE_JOIN_ERROR: {e}")),
-            )
-            .await?
-          } else {
-            None
-          };
+          let provenance =
+            if loader.provenance_policy().is_some() { read_confined_provenance_async(path.clone(), base_dir.clone()).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))? } else { None };
           (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env), provenance)
         }
         None => (WasmSource::File(path.clone()), None, None),

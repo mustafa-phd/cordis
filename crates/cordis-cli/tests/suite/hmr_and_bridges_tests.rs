@@ -172,6 +172,73 @@ fn path_helpers_and_protocol_roundtrip() {
   assert_eq!(decode_postcard::<HmrReloadResponse>(&encode_postcard(&resp).unwrap()).unwrap(), resp);
 }
 #[cfg(feature = "hmr")]
+#[test]
+fn hmr_client_propagates_csp_nonce_to_shadow_dom_styles() {
+  let js = include_str!("../../assets/hmr_client.js");
+  assert!(js.contains("document.currentScript") && js.contains("n.nonce = sn") && js.contains("setAttribute('nonce', sn)"));
+  let node_script = r#"
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+function runCase(currentScript) {
+  const defs = new Map();
+  class MockNode {
+    constructor(tag) { this.tagName = tag; this.children = []; this.attrs = {}; this.textContent = ''; this.className = ''; this.nonce = ''; }
+    appendChild(c) { this.children.push(c); return c; }
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); }
+    get firstChild() { return this.children[0] || null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener() {}
+    remove() {}
+  }
+  class MockHTMLElement extends MockNode {
+    constructor() { super('custom'); }
+    attachShadow() { this._shadow = new MockNode('#shadow'); return this._shadow; }
+  }
+  const win = { addEventListener() {}, removeEventListener() {}, location: { href: 'http://localhost:3000/', origin: 'http://localhost:3000', reload() {} } };
+  const doc = {
+    currentScript,
+    createElement(tag) { return new MockNode(tag); },
+    querySelector() { return null; },
+    body: new MockNode('body'),
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    HTMLElement: MockHTMLElement,
+    URL,
+    customElements: { get(n) { return defs.get(n); }, define(n, c) { defs.set(n, c); } },
+  });
+  vm.runInContext(code, ctx);
+  const Overlay = defs.get('cordis-error-overlay');
+  const Status = defs.get('cordis-hmr-status');
+  const o = new Overlay();
+  o.setError({ phase: 'compile', plugin_name: 'demo', message: 'boom' });
+  const s = new Status();
+  s.setStatus('HMR reconnecting...');
+  const oStyle = o._shadow.children.find((c) => c.tagName === 'style');
+  const sStyle = s._shadow.children.find((c) => c.tagName === 'style');
+  return { oNonce: oStyle.nonce, oAttr: oStyle.getAttribute('nonce'), sNonce: sStyle.nonce, sAttr: sStyle.getAttribute('nonce') };
+}
+const c1 = runCase({ src: 'http://localhost:3000/hmr/client.js', nonce: 'csp-nonce-idl-1' });
+if (c1.oNonce !== 'csp-nonce-idl-1' || c1.oAttr !== 'csp-nonce-idl-1' || c1.sNonce !== 'csp-nonce-idl-1' || c1.sAttr !== 'csp-nonce-idl-1') {
+  throw new Error('IDL nonce mismatch: ' + JSON.stringify(c1));
+}
+const c2 = runCase({ src: 'http://localhost:3000/hmr/client.js', getAttribute(k) { return k === 'nonce' ? 'csp-nonce-attr-2' : null; } });
+if (c2.oNonce !== 'csp-nonce-attr-2' || c2.oAttr !== 'csp-nonce-attr-2' || c2.sNonce !== 'csp-nonce-attr-2' || c2.sAttr !== 'csp-nonce-attr-2') {
+  throw new Error('Attr nonce mismatch: ' + JSON.stringify(c2));
+}
+const c3 = runCase({ src: 'http://localhost:3000/hmr/client.js' });
+if (c3.oNonce !== '' || c3.oAttr !== null || c3.sNonce !== '' || c3.sAttr !== null) {
+  throw new Error('Empty nonce mismatch: ' + JSON.stringify(c3));
+}
+"#;
+  let js_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
+  let out = std::process::Command::new("node").args(["-e", node_script]).arg(&js_path).output().expect("execute node to verify hmr_client.js CSP nonce");
+  assert!(out.status.success(), "node CSP nonce check failed:\n{}", String::from_utf8_lossy(&out.stderr));
+}
+#[cfg(feature = "hmr")]
 crate::common::mt_test!(wasm_reload_compile_failure_and_settle_rollback, async {
   let dir = TestProject::new("lifecycle");
   let wasm_path = dir.path().join("counter.wasm");

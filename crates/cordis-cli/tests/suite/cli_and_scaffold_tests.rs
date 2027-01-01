@@ -416,6 +416,9 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "path"
           | "hash-prefix"
           | "terminating"
+          | "from-git"
+          | "branch"
+          | "subdir"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2863,4 +2866,102 @@ fn polyglot_examples_resolve_wit_and_wasi_http_scaffolds_follow_lifecycle() {
     let finish_pos = src.find(finish_token).unwrap_or_else(|| panic!("{lang}: missing `{finish_token}` in {rel_file}:\n{src}"));
     assert!(body_pos < drop_pos && drop_pos < finish_pos, "{lang}: WASI HTTP 0.2 lifecycle order invalid (body={body_pos}, drop={drop_pos}, finish={finish_pos}):\n{src}");
   }
+}
+
+#[test]
+fn external_git_template_validation_cli_parsing_and_scaffolding() {
+  use cordis_cli::{validate_git_ref, validate_git_template_url};
+  use std::process::Command;
+
+  // 1. URL validation accepts safe schemes and rejects dangerous inputs.
+  for good in [
+    "https://github.com/org/cordis-template.git", "ssh://git@github.com/org/cordis-template.git", "file:///tmp/cordis-template", "http://127.0.0.1:8080/org/tpl.git",
+    "http://localhost:3000/org/tpl.git", "git@github.com:org/cordis-template.git",
+  ] {
+    assert!(validate_git_template_url(good).is_ok(), "expected valid URL: {good}");
+  }
+  for bad in ["", "-u/tmp/evil", "ext::sh -c id", "fd::1", "http://evil.example/repo.git", "https://github.com/org/repo with space", "file://relative/path", "ftp://example.com/repo.git"] {
+    assert!(validate_git_template_url(bad).is_err(), "expected invalid URL: {bad}");
+  }
+
+  // 2. Ref validation accepts valid branches/tags and rejects dangerous refs.
+  for good in ["main", "v1.2.3", "release/2026-01"] {
+    assert!(validate_git_ref(good).is_ok(), "expected valid ref: {good}");
+  }
+  for bad in ["", "-main", "../evil", "a..b", "a//b", "branch.lock", "bad~1", "bad@{0}", "bad ref"] {
+    assert!(validate_git_ref(bad).is_err(), "expected invalid ref: {bad}");
+  }
+
+  // 3. CLI parsing & conflict validation.
+  let parsed = parse_args(&sv(&["new", "my-ext-app", "--from-git", "https://github.com/org/tpl.git", "--branch", "v1.0", "--subdir", "templates/app", "-y"]), WorkerConfig::default()).unwrap();
+  assert!(matches!(
+    parsed,
+    CliAction::New(ref a)
+      if a.project.as_deref() == Some("my-ext-app")
+        && a.from_git.as_deref() == Some("https://github.com/org/tpl.git")
+        && a.branch.as_deref() == Some("v1.0")
+        && a.subdir.as_deref() == Some("templates/app")
+        && a.yes
+  ));
+  assert!(parse_args(&sv(&["new", "a", "--from-git", "https://github.com/org/tpl.git", "--template", "rust-app"]), WorkerConfig::default()).is_err());
+  assert!(parse_args(&sv(&["new", "a", "--from-git", "https://github.com/org/tpl.git", "--lang", "rust"]), WorkerConfig::default()).is_err());
+  assert!(parse_args(&sv(&["new", "a", "--branch", "main"]), WorkerConfig::default()).is_err());
+  assert!(parse_args(&sv(&["new", "a", "--subdir", "sub"]), WorkerConfig::default()).is_err());
+
+  // 4. End-to-end local Git repository template scaffolding with branch, subdir, placeholder rendering, and binary file preservation.
+  if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    return;
+  }
+  let dir = TestProject::new("ext-git-tpl");
+  let repo = dir.join("tpl-repo");
+  md(&repo);
+  let git = |args: &[&str]| {
+    let out = Command::new("git").args(args).current_dir(&repo).output().expect("run git");
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+  };
+  git(&["init", "-b", "main"]);
+  git(&["config", "user.email", "test@cordis.local"]);
+  git(&["config", "user.name", "Cordis Test"]);
+  wr(repo.join("README.md"), "# root\n");
+  git(&["add", "."]);
+  git(&["commit", "-m", "init"]);
+
+  git(&["checkout", "-b", "template-v2"]);
+  md(repo.join("templates/starter/src"));
+  wr(repo.join("templates/starter/cordis.yml"), "# {{project_name}}\n- id: {{crate_name}}\n");
+  wr(repo.join("templates/starter/src/main.txt"), "hello {{project_name}} ({{crate_name}})\n");
+  let bin_bytes: &[u8] = &[0x00, 0xff, 0xfe, 0x42];
+  wr(repo.join("templates/starter/asset.bin"), bin_bytes);
+  git(&["add", "."]);
+  git(&["commit", "-m", "add starter template"]);
+
+  let repo_url = format!("file://{}", repo.display());
+  let out_cwd = dir.join("workspace");
+  md(&out_cwd);
+  let code = scaf(
+    &out_cwd,
+    CreateArgs { project: Some("my-cool-app".into()), from_git: Some(repo_url.clone()), branch: Some("template-v2".into()), subdir: Some("templates/starter".into()), yes: true, ..Default::default() },
+  );
+  assert_eq!(code, 0, "scaffolding from external Git template must succeed");
+  let proj_dir = out_cwd.join("my-cool-app");
+  assert!(!proj_dir.join(".git").exists(), ".git directory must not be copied into scaffolded project");
+  assert_eq!(rd(proj_dir.join("cordis.yml")), "# my-cool-app\n- id: my_cool_app\n");
+  assert_eq!(rd(proj_dir.join("src/main.txt")), "hello my-cool-app (my_cool_app)\n");
+  assert_eq!(std::fs::read(proj_dir.join("asset.bin")).unwrap(), bin_bytes);
+
+  // Dry-run must not create target directory.
+  let dry_code = scaf(
+    &out_cwd,
+    CreateArgs {
+      project: Some("dry-ext-app".into()),
+      from_git: Some(repo_url),
+      branch: Some("template-v2".into()),
+      subdir: Some("templates/starter".into()),
+      dry_run: true,
+      yes: true,
+      ..Default::default()
+    },
+  );
+  assert_eq!(dry_code, 0);
+  assert!(!out_cwd.join("dry-ext-app").exists());
 }

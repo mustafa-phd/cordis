@@ -290,9 +290,13 @@ impl OciClient {
       return Err(format!("OCI blob upload PUT failed with HTTP {}", put_resp.status));
     }
     // Chunked PATCH + PUT fallback.
-    let end = body_len.saturating_sub(1);
-    let range = format!("0-{end}");
-    let patch_resp = self.send_upload("PATCH", &upload_url, &[("content-type", "application/octet-stream"), ("content-range", &range)], Some(body), 64 * 1024).await?;
+    let patch_resp = if body_len == 0 {
+      self.send_upload("PATCH", &upload_url, &[("content-type", "application/octet-stream"), ("content-length", "0")], Some(RequestBody::Empty), 64 * 1024).await?
+    } else {
+      let end = body_len - 1;
+      let range = format!("0-{end}");
+      self.send_upload("PATCH", &upload_url, &[("content-type", "application/octet-stream"), ("content-range", &range)], Some(body), 64 * 1024).await?
+    };
     if !matches!(patch_resp.status, 200..=204) {
       return Err(format!("OCI chunked upload PATCH failed with HTTP {}", patch_resp.status));
     }
@@ -504,23 +508,18 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
 
       let mut layers = vec![PreparedLayer { media_type: OCI_WASM_LAYER_MEDIA_TYPE, digest: wasm_digest.clone(), body: RequestBody::from(wasm_bytes), len: wasm_len }];
       let mut sidecars = Vec::new();
-      if let Some(p) = sig_path {
-        let b = read_bounded_bytes(&p, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("failed to read signature `{}`: {e}", p.display()))?;
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_SIG_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("signature".to_owned());
-      }
-      if let Some(p) = manifest_path {
-        let b = read_bounded_bytes(&p, MAX_MANIFEST_FILE_BYTES).map_err(|e| format!("failed to read manifest `{}`: {e}", p.display()))?;
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_MANIFEST_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("manifest".to_owned());
-      }
-      if let Some(p) = prov_path {
-        let b = read_bounded_bytes(&p, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("failed to read provenance `{}`: {e}", p.display()))?;
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_PROVENANCE_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("provenance".to_owned());
+      let sidecar_specs: [(&str, Option<PathBuf>, &'static str, usize); 3] = [
+        ("signature", sig_path, OCI_SIG_LAYER_MEDIA_TYPE, MAX_SIGNATURE_FILE_BYTES),
+        ("manifest", manifest_path, OCI_MANIFEST_LAYER_MEDIA_TYPE, MAX_MANIFEST_FILE_BYTES),
+        ("provenance", prov_path, OCI_PROVENANCE_LAYER_MEDIA_TYPE, MAX_DSSE_ENVELOPE_BYTES),
+      ];
+      for (label, path, media_type, max_bytes) in sidecar_specs {
+        if let Some(p) = path {
+          let b = read_bounded_bytes(&p, max_bytes).map_err(|e| format!("failed to read {label} `{}`: {e}", p.display()))?;
+          let len = b.len();
+          layers.push(PreparedLayer { media_type, digest: sha256_digest(&b), body: RequestBody::from(b), len });
+          sidecars.push(label.to_owned());
+        }
       }
       Ok(PreparedPush { wasm_digest, wasm_len, layers, sidecars })
     },
@@ -626,17 +625,14 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       Provenance,
     }
     let mut fetch_plan: Vec<(LayerKind, &str, u64, usize)> = vec![(LayerKind::Wasm, wasm_layer.digest.as_str(), wasm_layer.size, MAX_WASM_FILE_BYTES)];
-    let (mut has_sig, mut has_manifest, mut has_prov) = (false, false, false);
-    for layer in &layers {
-      if layer.media_type == OCI_SIG_LAYER_MEDIA_TYPE && !has_sig {
-        has_sig = true;
-        fetch_plan.push((LayerKind::Sig, layer.digest.as_str(), layer.size, MAX_SIGNATURE_FILE_BYTES));
-      } else if layer.media_type == OCI_MANIFEST_LAYER_MEDIA_TYPE && !has_manifest {
-        has_manifest = true;
-        fetch_plan.push((LayerKind::Manifest, layer.digest.as_str(), layer.size, MAX_MANIFEST_FILE_BYTES));
-      } else if layer.media_type == OCI_PROVENANCE_LAYER_MEDIA_TYPE && !has_prov {
-        has_prov = true;
-        fetch_plan.push((LayerKind::Provenance, layer.digest.as_str(), layer.size, MAX_DSSE_ENVELOPE_BYTES));
+    const SIDECAR_LAYERS: [(LayerKind, &str, usize); 3] = [
+      (LayerKind::Sig, OCI_SIG_LAYER_MEDIA_TYPE, MAX_SIGNATURE_FILE_BYTES),
+      (LayerKind::Manifest, OCI_MANIFEST_LAYER_MEDIA_TYPE, MAX_MANIFEST_FILE_BYTES),
+      (LayerKind::Provenance, OCI_PROVENANCE_LAYER_MEDIA_TYPE, MAX_DSSE_ENVELOPE_BYTES),
+    ];
+    for (kind, media_type, max_bytes) in SIDECAR_LAYERS {
+      if let Some(layer) = layers.iter().find(|l| l.media_type == media_type) {
+        fetch_plan.push((kind, layer.digest.as_str(), layer.size, max_bytes));
       }
     }
 
@@ -696,21 +692,19 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
           create_dir_all_nofollow(parent, None).map_err(|e| format!("failed to create output directory `{}`: {e}", parent.display()))?;
         }
         write_file_atomic(&out_for_write, &wasm_bytes, "pulled wasm component")?;
+        type SidecarWrite = (Option<Bytes>, fn(&Path) -> PathBuf, &'static str);
+        let sidecar_writes: [SidecarWrite; 3] = [
+          (sig_bytes, wasm_signature_sidecar_path, "pulled wasm signature"),
+          (sidecar_manifest_bytes, oci_manifest_sidecar_path, "pulled wasm manifest"),
+          (prov_bytes, wasm_provenance_sidecar_path, "pulled wasm provenance"),
+        ];
         let mut sidecars = Vec::new();
-        if let Some(bytes) = sig_bytes {
-          let sp = wasm_signature_sidecar_path(&out_for_write);
-          write_file_atomic(&sp, &bytes, "pulled wasm signature")?;
-          sidecars.push(sp);
-        }
-        if let Some(bytes) = sidecar_manifest_bytes {
-          let mp = oci_manifest_sidecar_path(&out_for_write);
-          write_file_atomic(&mp, &bytes, "pulled wasm manifest")?;
-          sidecars.push(mp);
-        }
-        if let Some(bytes) = prov_bytes {
-          let pp = wasm_provenance_sidecar_path(&out_for_write);
-          write_file_atomic(&pp, &bytes, "pulled wasm provenance")?;
-          sidecars.push(pp);
+        for (bytes, path_fn, label) in sidecar_writes {
+          if let Some(bytes) = bytes {
+            let p = path_fn(&out_for_write);
+            write_file_atomic(&p, &bytes, label)?;
+            sidecars.push(p);
+          }
         }
         Ok(sidecars)
       },

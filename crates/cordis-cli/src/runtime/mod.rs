@@ -742,13 +742,13 @@ pub struct LiveEnvReader(LiveEnvMap);
 
 mod boot;
 mod services;
-pub(crate) use boot::build_slsa_provenance_policy;
 #[cfg(feature = "builder")]
 pub(crate) use boot::flush_logger_async;
 pub use boot::{
   WatchBatch, WatchDebouncer, build_logger_async, matches_env_watch_path, next_debounced_batch, run_debounced_channel_loop, run_in_process_with_boot_options, run_in_process_with_env,
   run_supervised_worker,
 };
+pub(crate) use boot::{build_slsa_provenance_policy, load_kv_store_snapshot};
 use services::{
   EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_kv_store_path, spawn_env_watcher_task,
   sync_disposer, warn_clamped_wasi_preopened_dirs,
