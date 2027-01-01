@@ -237,6 +237,7 @@ impl DirStack {
 struct LocalWalkBackend {
   root: WalkRoot,
   follow_symlinks: bool,
+  gitignore: bool,
   leaf_matcher: Option<GlobMatcher>,
   min_depth: usize,
   rel_buf: String,
@@ -295,7 +296,10 @@ impl LocalWalkBackend {
           }
           _ => EntryType::Other,
         };
-        if entry_type == EntryType::File && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, name_str, depth, rel_prefix) {
+        if entry_type == EntryType::File
+          && !(self.gitignore && name_str == ".gitignore")
+          && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, name_str, depth, rel_prefix)
+        {
           continue;
         }
         entries.push(DirEntry { name: name_str.to_owned(), entry_type });
@@ -307,7 +311,7 @@ impl LocalWalkBackend {
       let ft = ent.file_type().map_err(map_e)?;
       let name = decode_os(&ent.file_name(), dir_url)?;
       let entry_type = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-      if entry_type == EntryType::File && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, &name, depth, rel_prefix) {
+      if entry_type == EntryType::File && !(self.gitignore && name == ".gitignore") && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, &name, depth, rel_prefix) {
         continue;
       }
       entries.push(DirEntry { name, entry_type });
@@ -435,6 +439,11 @@ impl WalkBackend for LocalWalkBackend {
       }
     })())
   }
+  fn read_gitignore(&self, _dir: &LocalWalkDir, _dir_url: &Url) -> impl Future<Output = Option<String>> {
+    std::future::ready(
+      self.dir_stack.top().and_then(|dir| crate::local::confine::read_bounded_string_in_dir(dir, Path::new(".gitignore"), Path::new(".gitignore"), crate::service::MAX_GITIGNORE_BYTES).ok()),
+    )
+  }
 }
 
 impl LocalWalkState {
@@ -442,11 +451,12 @@ impl LocalWalkState {
     root_url: Url, root_path: Option<PathBuf>, roots: Arc<RootCache>, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>,
   ) -> Self {
     let leaf_matcher = (!opts.follow_symlinks && opts.filter_entry.is_none()).then(|| matcher.clone()).flatten();
-    let (min_depth, max_open) = (opts.min_depth, opts.max_open.max(1));
+    let (min_depth, max_open, gitignore) = (opts.min_depth, opts.max_open.max(1), opts.gitignore);
     let driver = WalkDriver::new(root_url, opts, exclude, matcher, policy);
     let backend = LocalWalkBackend {
       root: WalkRoot::Uninit { root_path, roots },
       follow_symlinks: false,
+      gitignore,
       leaf_matcher,
       min_depth,
       rel_buf: String::new(),

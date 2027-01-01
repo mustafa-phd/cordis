@@ -7,11 +7,115 @@ use futures_util::stream::{self, BoxStream};
 use std::{future::Future, sync::Arc};
 use url::Url;
 
+pub(crate) const MAX_GITIGNORE_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct GitignoreGroup {
+  neg: bool,
+  base_any: Option<GlobMatcher>,
+  base_dir: Option<GlobMatcher>,
+  path_any: Option<GlobMatcher>,
+  path_dir: Option<GlobMatcher>,
+}
+impl GitignoreGroup {
+  #[inline]
+  fn matches(&self, name: &str, sub_rel: &str, is_dir: bool) -> bool {
+    self.base_any.as_ref().is_some_and(|m| m.is_match(name))
+      || (is_dir && self.base_dir.as_ref().is_some_and(|m| m.is_match(name)))
+      || self.path_any.as_ref().is_some_and(|m| m.is_match(sub_rel))
+      || (is_dir && self.path_dir.as_ref().is_some_and(|m| m.is_match(sub_rel)))
+  }
+}
+
+struct GitignoreLayer {
+  groups: Vec<GitignoreGroup>,
+}
+impl GitignoreLayer {
+  fn parse(content: &str) -> Option<Self> {
+    let mut groups: Vec<GitignoreGroup> = Vec::new();
+    for raw_line in content.lines() {
+      let mut line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+      while let Some(prefix) = line.strip_suffix(' ') {
+        if prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+          break;
+        }
+        line = prefix;
+      }
+      if line.is_empty() || line.starts_with('#') {
+        continue;
+      }
+      let (neg, mut pat) = line.strip_prefix('!').map_or((false, line), |rest| (true, rest));
+      let dir_only = pat.ends_with('/') && pat.strip_suffix('/').is_some_and(|p| p.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0);
+      if dir_only {
+        pat = &pat[..pat.len() - 1];
+      }
+      if pat.is_empty() {
+        continue;
+      }
+      let anchored = pat.contains('/');
+      let pat = pat.strip_prefix('/').unwrap_or(pat);
+      if pat.is_empty() {
+        continue;
+      }
+      let ext_pat;
+      let compiled = if !anchored
+        && let Some(suf) = pat.strip_prefix('*')
+        && suf.len() >= 2
+        && suf.as_bytes()[0] == b'.'
+        && !suf.as_bytes()[1..].contains(&b'.')
+        && !suf.as_bytes().iter().any(|&b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
+      {
+        ext_pat = format!("**/{pat}");
+        ext_pat.as_str()
+      } else {
+        pat
+      };
+      if groups.last().is_none_or(|g| g.neg != neg) {
+        groups.push(GitignoreGroup { neg, ..Default::default() });
+      }
+      let g = groups.last_mut().expect("group pushed");
+      let slot = match (anchored, dir_only) {
+        (false, false) => &mut g.base_any,
+        (false, true) => &mut g.base_dir,
+        (true, false) => &mut g.path_any,
+        (true, true) => &mut g.path_dir,
+      };
+      let _ = slot.get_or_insert_with(GlobMatcher::default).push_gitignore_pattern(compiled);
+    }
+    (!groups.is_empty()).then_some(Self { groups })
+  }
+  #[inline]
+  fn matches(&self, name: &str, sub_rel: &str, is_dir: bool) -> Option<bool> {
+    self.groups.iter().rev().find(|g| g.matches(name, sub_rel, is_dir)).map(|g| !g.neg)
+  }
+}
+
+struct IgnoreChain {
+  parent: Option<Arc<IgnoreChain>>,
+  prefix_len: usize,
+  layer: GitignoreLayer,
+}
+impl IgnoreChain {
+  #[inline]
+  fn is_ignored(&self, name: &str, rel: &str, is_dir: bool) -> bool {
+    let mut cur = Some(self);
+    while let Some(node) = cur {
+      let sub_rel = if node.prefix_len == 0 { rel } else { rel.get(node.prefix_len + 1..).unwrap_or(rel) };
+      if let Some(ignored) = node.layer.matches(name, sub_rel, is_dir) {
+        return ignored;
+      }
+      cur = node.parent.as_deref();
+    }
+    false
+  }
+}
+
 struct WalkFrame<D> {
   dir: D,
   canon: Option<Url>,
   rel: String,
   depth: usize,
+  ignore: Option<Arc<IgnoreChain>>,
 }
 enum WalkTask<D> {
   Enter(WalkFrame<D>),
@@ -36,6 +140,9 @@ pub(crate) trait WalkBackend {
   }
   fn stat_child(&self, parent: &Self::Dir, name: &str, url: &Url) -> impl Future<Output = FsResult<Option<Stats>>>;
   fn resolve_symlink(&mut self, parent: &Self::Dir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Dir>>>>;
+  fn read_gitignore(&self, _dir: &Self::Dir, _dir_url: &Url) -> impl Future<Output = Option<String>> {
+    std::future::ready(None)
+  }
 }
 
 type FrameDirEntry<P> = (WalkFrame<(P, Url)>, Option<WalkEntry>);
@@ -102,7 +209,8 @@ impl<P> WalkDriver<P> {
     };
     let entry = url.map(|url| WalkEntry { url, relative_path: rel.clone(), entry_type: EntryType::Directory, depth, stat });
     let (push_entry, ret) = if self.opts.contents_first && entry.is_some() { (entry, None) } else { (None, entry) };
-    self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1 }, push_entry));
+    let ignore = self.cur.as_ref().and_then(|f| f.ignore.clone());
+    self.frame_dirs.push((WalkFrame { dir, canon, rel, depth: depth + 1, ignore }, push_entry));
     ret
   }
   async fn next_entry<B: WalkBackend<Dir = P>>(&mut self, backend: &mut B) -> FsResult<Option<WalkEntry>> {
@@ -121,7 +229,7 @@ impl<P> WalkDriver<P> {
         Ok(Some((start_dir, root_dev, canon))) => {
           self.s.root_dev = root_dev;
           let canon = canon.and_then(|u| self.visit_canon(u));
-          self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1 }));
+          self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1, ignore: None }));
         }
         Ok(None) => {
           self.s.done = true;
@@ -151,8 +259,15 @@ impl<P> WalkDriver<P> {
             self.s.yielded += 1;
             return Ok(Some(entry));
           }
-          Some(WalkTask::Enter(frame)) => {
+          Some(WalkTask::Enter(mut frame)) => {
             if let Some(mut entries) = backend.read_dir_with_rel(&frame.dir.0, &frame.dir.1, frame.depth, &frame.rel).await? {
+              if self.opts.gitignore
+                && entries.iter().any(|e| e.name == ".gitignore" && e.entry_type != EntryType::Directory)
+                && let Some(content) = backend.read_gitignore(&frame.dir.0, &frame.dir.1).await
+                && let Some(layer) = GitignoreLayer::parse(&content)
+              {
+                frame.ignore = Some(Arc::new(IgnoreChain { parent: frame.ignore.take(), prefix_len: frame.rel.len(), layer }));
+              }
               if let Some(cmp) = self.opts.sort_by.as_ref() {
                 entries.sort_unstable_by(|a, b| cmp(b, a));
               } else if self.opts.sort {
@@ -170,7 +285,8 @@ impl<P> WalkDriver<P> {
         super::join_rel_into(&mut self.s.rel_buf, &f.rel, &name);
       }
       let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
-      if self.is_excluded(rel_str, is_dir) || (!is_sym && !self.allows_entry(&name, rel_str, raw_type, depth)) {
+      let is_ignored = (self.opts.ignore_hidden && name.starts_with('.')) || f.ignore.as_deref().is_some_and(|ig| ig.is_ignored(&name, rel_str, is_dir));
+      if is_ignored || self.is_excluded(rel_str, is_dir) || (!is_sym && !self.allows_entry(&name, rel_str, raw_type, depth)) {
         continue;
       }
       let descend = (is_dir || is_sym) && self.opts.max_depth.is_none_or(|m| depth < m) && (!is_dir || self.matcher.as_ref().is_none_or(|m| m.may_match_descendant(rel_str)));
@@ -216,7 +332,9 @@ impl<P> WalkDriver<P> {
         let stat = if self.opts.stat { if let Some(s) = st_opt { Some(s) } else { backend.stat_child(parent_dir, &name, &sym_url).await? } } else { None };
         let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
         if et == EntryType::Directory {
-          let allowed = !self.is_excluded(rel_s, true) && self.allows_entry(&name, rel_s, EntryType::Directory, depth);
+          let allowed = !self.cur.as_ref().and_then(|f| f.ignore.as_deref()).is_some_and(|chain| chain.is_ignored(&name, rel_s, true))
+            && !self.is_excluded(rel_s, true)
+            && self.allows_entry(&name, rel_s, EntryType::Directory, depth);
           let Some(c) = allowed.then(|| self.visit_canon(canon)).flatten() else { continue };
           let rel = take_rel(name, &self.s.rel_buf);
           self.finish_dir_opt((descend && !self.crosses_fs(dev)).then_some((target_dir, sym_url.clone())), can_yield_dir.then_some(sym_url), Some(c), rel, depth, stat)
@@ -284,6 +402,11 @@ impl WalkBackend for FsWalkBackend {
     };
     let et = st_opt.as_ref().map_or(EntryType::Symlink, |s| s.entry_type);
     Ok(Some(WalkSymTarget { canonical: canon, entry_type: et, target_dir: (), stats: st_opt }))
+  }
+  async fn read_gitignore(&self, _: &(), dir_url: &Url) -> Option<String> {
+    let url = join_child_url(dir_url, ".gitignore").ok()?;
+    let bytes = self.0.read_bytes(&url).await.ok()?;
+    (bytes.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(bytes).ok()).flatten()
   }
 }
 

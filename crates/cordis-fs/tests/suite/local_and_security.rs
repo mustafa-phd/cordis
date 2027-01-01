@@ -5454,3 +5454,47 @@ async fn local_copy_symlink_self_copy_atomic_overwrite_and_tree_destinations() {
   root.write("tree_collide_file", "not-a-dir");
   assert_err!(confined.copy_with(root.url("tree_src"), root.url("tree_collide_file"), CopyOptions { recursive: true, ..Default::default() }).await, NotADirectory);
 }
+
+#[tokio::test]
+async fn local_walk_ignore_hidden_and_hierarchical_gitignore_with_glob_and_confinement() {
+  let root = TestDir::new("local-walk-gitignore");
+  let outside = TestDir::new("local-walk-gitignore-out");
+  outside.write("evil.gitignore", "*.rs\n");
+
+  root.write(".gitignore", "*.log\n!keep.log\ntarget/\n/top.rs\n");
+  root.write(".secret", "hidden");
+  root.write(".hidden_dir/inside.rs", "hidden");
+  root.write("drop.log", "drop");
+  root.write("keep.log", "keep");
+  root.write("top.rs", "ignored-at-root");
+  root.write("main.rs", "fn main() {}");
+  root.write("target/gen.rs", "pruned");
+  root.write("sub/.gitignore", "!top.rs\n*.tmp\n");
+  root.write("sub/top.rs", "kept-in-sub");
+  root.write("sub/x.tmp", "ignored-in-sub");
+  root.write("sub/mod.rs", "mod sub;");
+  #[cfg(unix)]
+  {
+    root.mkdir("sym_gi");
+    root.write("sym_gi/real.rs", "should-not-be-ignored-by-symlinked-gitignore");
+    root.symlink(outside.join("evil.gitignore"), "sym_gi/.gitignore");
+  }
+
+  let unconfined = local_fs();
+  let confined = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  for client in [&unconfined, &confined] {
+    // 1. Walk with both ignore_hidden and gitignore enabled.
+    let rels: Vec<_> = client.walk_with(root.url(""), WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+    assert!(!rels.iter().any(|p| p.split('/').any(|seg| seg.starts_with('.'))), "hidden entries leaked: {rels:?}");
+    assert!(rels.contains(&"main.rs".to_owned()) && rels.contains(&"keep.log".to_owned()) && rels.contains(&"sub/top.rs".to_owned()) && rels.contains(&"sub/mod.rs".to_owned()));
+    assert!(!rels.iter().any(|p| p == "drop.log" || p == "top.rs" || p == "target" || p == "target/gen.rs" || p == "sub/x.tmp"), "gitignored entries leaked: {rels:?}");
+    #[cfg(unix)]
+    assert!(rels.contains(&"sym_gi/real.rs".to_owned()), "symlinked .gitignore must not be followed");
+
+    // 2. glob_with + gitignore still loads .gitignore despite leaf_matcher filtering for *.rs.
+    let glob_rels: Vec<_> = client.glob_with(root.url(""), ["**/*.rs"], WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+    assert!(glob_rels.contains(&"main.rs".to_owned()) && glob_rels.contains(&"sub/top.rs".to_owned()) && glob_rels.contains(&"sub/mod.rs".to_owned()));
+    assert!(!glob_rels.iter().any(|p| p == "top.rs" || p == "target/gen.rs" || p == ".hidden_dir/inside.rs"), "glob_with leaked ignored/hidden rs files: {glob_rels:?}");
+  }
+}

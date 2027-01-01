@@ -345,8 +345,32 @@ async fn mixed_native_and_poll_isolation_and_poll_only_skips_os_watcher() {
   dir.write("one.txt", "1");
   dir.write("two.txt", "2");
 
+  // Collect both one.txt and two.txt in any order (PollWatcher readdir order is FS-dependent),
+  // then write a subsequent fence.txt to catch any delayed cross-delivered duplicate.
   let (mut native_one, mut poll_one) = (0usize, 0usize);
-  let nat_two = next_matching_event(
+  let (mut native_two, mut poll_two) = (false, false);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(native_one >= 1 && native_two) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, native.rx.recv()).await.expect("native timed out").expect("native closed");
+    if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/one.txt") {
+      native_one += 1;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/two.txt") {
+      native_two = true;
+    }
+  }
+  while !(poll_one >= 1 && poll_two) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, poll.rx.recv()).await.expect("poll timed out").expect("poll closed");
+    if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/one.txt") {
+      poll_one += 1;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/two.txt") {
+      poll_two = true;
+    }
+  }
+
+  dir.write("fence.txt", "f");
+  let nat_fence = next_matching_event(
     &mut native.rx,
     Duration::from_secs(5),
     |e| {
@@ -354,10 +378,10 @@ async fn mixed_native_and_poll_isolation_and_poll_only_skips_os_watcher() {
         native_one += 1;
       }
     },
-    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/two.txt"),
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/fence.txt"),
   )
   .await;
-  let poll_two = next_matching_event(
+  let poll_fence = next_matching_event(
     &mut poll.rx,
     Duration::from_secs(5),
     |e| {
@@ -365,10 +389,10 @@ async fn mixed_native_and_poll_isolation_and_poll_only_skips_os_watcher() {
         poll_one += 1;
       }
     },
-    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/two.txt"),
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/fence.txt"),
   )
   .await;
-  assert!(nat_two.is_some() && poll_two.is_some(), "expected both native and poll watchers to observe two.txt");
+  assert!(nat_fence.is_some() && poll_fence.is_some(), "expected both native and poll watchers to observe fence.txt");
   assert_eq!(native_one, 1, "native watcher must not receive duplicate poll events");
   assert_eq!(poll_one, 1, "poll watcher must not receive duplicate native events");
 
@@ -950,4 +974,46 @@ async fn confined_watch_follow_symlinks_poll_blocks_external_escape_and_hashing(
     #[cfg(target_os = "linux")]
     wait_until("confined poll thread shutdown", || async { count_poll_threads() == 0 }).await;
   }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfined_watch_follow_symlinks_cycle_does_not_starve_real_dir_classification() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = local_fs();
+  let dir = TestDir::new("unconfined-cycle-seed");
+  dir.mkdir("root");
+  dir.mkdir("ext_a");
+  dir.mkdir("ext_b");
+  // Branching mutual external symlink cycle: without visited-inode detection,
+  // 2^depth expansion exhausts MAX_KNOWN_DIRS (16,384) and starves real subdirs.
+  dir.symlink(dir.join("ext_a"), "root/00_cycle_entry");
+  dir.symlink(dir.join("ext_b"), "ext_a/b1");
+  dir.symlink(dir.join("ext_b"), "ext_a/b2");
+  dir.symlink(dir.join("ext_a"), "ext_b/a1");
+  dir.symlink(dir.join("ext_a"), "ext_b/a2");
+
+  // Real subdirectories whose delete/rename classification depends on known_dirs seeding.
+  dir.mkdir("root/zz_real_rm/nested");
+  dir.mkdir("root/zz_real_mv/nested");
+
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("root/"), opts).await;
+
+  // Delete a real subdirectory and verify RemoveDir (not Remove).
+  std::fs::remove_dir(dir.join("root/zz_real_rm/nested")).unwrap();
+  wh.expect(WatchEventKind::RemoveDir, "/root/zz_real_rm/nested/").await;
+
+  // Rename a real subdirectory and verify RenameDir (not Rename).
+  std::fs::rename(dir.join("root/zz_real_mv/nested"), dir.join("root/zz_real_mv/renamed")).unwrap();
+  let mv_ev = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |_| {},
+    |e| matches!(e.kind, WatchEventKind::RenameDir | WatchEventKind::CreateDir) && e.url.as_str().ends_with("/root/zz_real_mv/renamed/"),
+  )
+  .await;
+  assert!(mv_ev.is_some(), "expected directory rename event for real subdir after cycle seeding");
+
+  wh.dispose();
 }

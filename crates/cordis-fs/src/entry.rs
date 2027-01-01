@@ -213,6 +213,8 @@ pub struct WalkOptions {
   pub sort: bool,
   pub same_file_system: bool,
   pub stat: bool,
+  pub ignore_hidden: bool,
+  pub gitignore: bool,
   #[serde(skip)]
   pub filter_entry: Option<WalkFilter>,
   #[serde(skip)]
@@ -232,12 +234,15 @@ impl Default for WalkOptions {
       sort: true,
       same_file_system: false,
       stat: false,
+      ignore_hidden: false,
+      gitignore: false,
       filter_entry: None,
       sort_by: None,
     }
   }
 }
 impl WalkOptions {
+  bool_setters!(ignore_hidden, gitignore);
   pub fn max_open(mut self, max_open: usize) -> Self {
     self.max_open = max_open.max(1);
     self
@@ -257,7 +262,7 @@ impl WalkOptions {
     self
   }
 }
-impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat], fns: [filter_entry, sort_by]);
+impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore], fns: [filter_entry, sort_by]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,

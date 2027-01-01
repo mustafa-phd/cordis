@@ -3768,3 +3768,69 @@ async fn copy_symlink_self_copy_atomic_overwrite_and_rename_failure_cleanup() {
   let names: Vec<_> = fs.readdir("failren:///d/").await.unwrap().into_iter().map(|e| e.name().to_owned()).collect();
   assert!(!names.iter().any(|n| n.contains(".tmp-")), "orphan temp symlink left after rename failure: {names:?}");
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_ignore_hidden_and_hierarchical_gitignore_memory_and_serde() {
+  // 1. Defaults, builders, and serde backwards-compat.
+  let def = WalkOptions::default();
+  assert!(!def.ignore_hidden && !def.gitignore);
+  assert_eq!(serde_json::from_str::<WalkOptions>("{}").unwrap(), def);
+  let built = WalkOptions::default().ignore_hidden(true).gitignore(true);
+  assert!(built.ignore_hidden && built.gitignore);
+  assert_eq!(serde_json::from_str::<WalkOptions>(&serde_json::to_string(&built).unwrap()).unwrap(), built);
+
+  let fs = mounted_mem();
+  mkdirs(&fs, &["memory:///proj/.git", "memory:///proj/build", "memory:///proj/src/sub", "memory:///proj/src/gen", "memory:///proj/docs"]).await;
+  writes(
+    &fs,
+    &[
+      ("memory:///proj/.gitignore", "# root ignore\n*.log\n!important.log\nbuild/\n/root_only.txt\nsrc/gen/*.tmp\n**/deep_skip.txt\n"),
+      ("memory:///proj/.env", "secret"),
+      ("memory:///proj/.git/HEAD", "ref"),
+      ("memory:///proj/root_only.txt", "ignored-at-root"),
+      ("memory:///proj/debug.log", "ignored"),
+      ("memory:///proj/important.log", "kept"),
+      ("memory:///proj/keep.rs", "fn main() {}"),
+      ("memory:///proj/build/out.o", "ignored-dir"),
+      ("memory:///proj/src/.gitignore", "# child override\n!debug.log\n*.bak\n"),
+      ("memory:///proj/src/.hidden_in_src", "hidden"),
+      ("memory:///proj/src/root_only.txt", "kept-in-src"),
+      ("memory:///proj/src/debug.log", "re-included-by-child"),
+      ("memory:///proj/src/old.bak", "ignored-by-child"),
+      ("memory:///proj/src/lib.rs", "pub fn f() {}"),
+      ("memory:///proj/src/sub/deep_skip.txt", "ignored-globstar"),
+      ("memory:///proj/src/sub/ok.rs", "ok"),
+      ("memory:///proj/src/gen/a.tmp", "ignored-anchored"),
+      ("memory:///proj/src/gen/keep.rs", "kept"),
+      ("memory:///proj/docs/build", "file-named-build-not-dir"),
+    ],
+  )
+  .await;
+
+  let collect_rels = |opts: WalkOptions| {
+    let fs = fs.clone();
+    async move { fs.walk_with("memory:///proj/", opts).map(Result::unwrap).map(|e| e.relative_path).collect::<Vec<_>>().await }
+  };
+
+  // 2. ignore_hidden only: skips .git/, .env, .gitignore, src/.gitignore, src/.hidden_in_src; keeps build/ and *.log.
+  let no_hidden = collect_rels(WalkOptions::default().ignore_hidden(true)).await;
+  assert!(!no_hidden.iter().any(|p| p.split('/').any(|seg| seg.starts_with('.'))), "hidden entries leaked: {no_hidden:?}");
+  assert!(no_hidden.contains(&"build/out.o".to_owned()));
+  assert!(no_hidden.contains(&"debug.log".to_owned()));
+
+  // 3. gitignore only: honors comments, negation, dir-only, anchored, globstar, and child overrides; still yields dotfiles.
+  let gi = collect_rels(WalkOptions::default().gitignore(true)).await;
+  for expected in [".env", ".git", ".git/HEAD", ".gitignore", "important.log", "keep.rs", "docs/build", "src/root_only.txt", "src/debug.log", "src/lib.rs", "src/sub/ok.rs", "src/gen/keep.rs"] {
+    assert!(gi.iter().any(|p| p == expected), "expected {expected:?} in gitignore walk, got {gi:?}");
+  }
+  for skipped in ["debug.log", "root_only.txt", "build", "build/out.o", "src/old.bak", "src/sub/deep_skip.txt", "src/gen/a.tmp"] {
+    assert!(!gi.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored, got {gi:?}");
+  }
+
+  // 4. Both ignore_hidden + gitignore: .gitignore files are still loaded even though hidden files are omitted from output.
+  let both = collect_rels(WalkOptions::default().ignore_hidden(true).gitignore(true)).await;
+  assert!(!both.iter().any(|p| p.split('/').any(|seg| seg.starts_with('.'))), "hidden entries leaked: {both:?}");
+  assert!(!both.iter().any(|p| p == "build" || p == "debug.log" || p == "src/old.bak"), "gitignore rules not applied with ignore_hidden: {both:?}");
+  assert!(both.contains(&"important.log".to_owned()) && both.contains(&"src/debug.log".to_owned()) && both.contains(&"docs/build".to_owned()));
+}
