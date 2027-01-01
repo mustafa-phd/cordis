@@ -1,8 +1,8 @@
 use super::{
   ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
   registry::{
-    BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, OldTypedSlot, RemovedTypedSlot, SVC_SHARDS, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, TypedEntry, empty_hop_checks,
-    prune_realm_map, weak_alive,
+    BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, OldTypedSlot, OverrideMode, RemovedTypedSlot, SVC_SHARDS, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, TypedEntry,
+    empty_hop_checks, prune_realm_map, weak_alive,
   },
 };
 use crate::{
@@ -177,8 +177,10 @@ impl ServiceRegistryInner {
       Ok(Err(())) | Err((_, true)) => Err(CoreError::CircularDependency { component, cycle: path.into_iter().map(|(n, _)| n.as_ref().to_owned()).collect() }),
     }
   }
+  #[allow(clippy::too_many_arguments)]
   fn resolve_alias_chain(
-    &self, first_binding: &Arc<ServiceBinding>, first_check: Option<ValueCheckFn>, target: &Arc<str>, target_hash: u64, target_realm: RealmId, is_visible: impl Fn(&SlotEntry) -> bool,
+    &self, ctx: &Context, override_mode: OverrideMode, first_binding: &Arc<ServiceBinding>, first_check: Option<ValueCheckFn>, target: &Arc<str>, target_hash: u64, target_realm: RealmId,
+    is_visible: impl Fn(&SlotEntry) -> bool,
   ) -> Result<(BindingChain, SlotData, HopChecks), Option<Vec<String>>> {
     let mut visited = CopyInlineVec::<u64, { MAX_ALIAS_HOPS + 1 }>::new(0);
     visited.push(first_binding.id);
@@ -189,37 +191,47 @@ impl ServiceRegistryInner {
     if let Some(c) = first_check {
       checks.push(c);
     }
-    match self.walk_alias_hops((Arc::clone(target), target_hash, target_realm), |_hop, cn, e| {
+    let mut cur = (Arc::clone(target), target_hash, target_realm);
+    for _hop in 1..=MAX_ALIAS_HOPS {
+      let si = self.shard_idx(cur.1, cur.2);
+      if self.has_shard_overrides(si)
+        && let Some(ov) = self.lookup_override_in_realm(ctx, &cur.0, si, cur.2, override_mode)
+      {
+        if visited.as_slice().contains(&ov.binding.id) {
+          return Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.0.as_ref().to_owned()]));
+        }
+        return Ok((BindingChain { terminal: ov.binding, intermediates: inters, inter_len }, SlotData::Eager(ov.value), checks));
+      }
+      let guard = self.by_name[si].load();
+      let Some(cell) = guard.get(&cur.0, cur.2) else { return Err(None) };
+      let e_guard = cell.load();
+      let Some(e) = e_guard.as_deref().filter(|e| !matches!(e.data, SlotData::Reserved)) else { return Err(None) };
       if !is_visible(e) {
-        return Break(Err(None));
+        return Err(None);
       } else if visited.as_slice().contains(&e.binding.id) {
-        return Break(Err(Some(vec![first_binding.name.as_ref().to_owned(), cn.to_owned()])));
+        return Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.0.as_ref().to_owned()]));
       }
       visited.push(e.binding.id);
       if let Some(c) = e.check {
         checks.push(c);
       }
-      if matches!(e.data, SlotData::Alias { .. }) {
+      if let SlotData::Alias { target: next_target, target_hash: next_hash, target_realm: next_realm } = &e.data {
         let idx = inter_len as usize;
         if idx < MAX_ALIAS_HOPS {
           inters[idx] = Some(Arc::clone(&e.binding));
           inter_len += 1;
         }
-        Continue(())
+        cur = (Arc::clone(next_target), *next_hash, *next_realm);
       } else {
-        let out_inters = std::mem::replace(&mut inters, [const { None }; MAX_ALIAS_HOPS]);
-        Break(Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: out_inters, inter_len }, e.data.clone(), checks)))
+        return Ok((BindingChain { terminal: Arc::clone(&e.binding), intermediates: inters, inter_len }, e.data.clone(), checks));
       }
-    }) {
-      Ok(res) => res,
-      Err((_, false)) => Err(None),
-      Err((cur, true)) => Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.as_ref().to_owned()])),
     }
+    Err(Some(vec![first_binding.name.as_ref().to_owned(), cur.0.as_ref().to_owned()]))
   }
   pub(super) fn resolve_alias_or_err(
-    &self, ctx: &Context, binding: &Arc<ServiceBinding>, check: Option<ValueCheckFn>, target: (&Arc<str>, u64, RealmId), is_vis: impl Fn(&SlotEntry) -> bool,
+    &self, ctx: &Context, override_mode: OverrideMode, binding: &Arc<ServiceBinding>, check: Option<ValueCheckFn>, target: (&Arc<str>, u64, RealmId), is_vis: impl Fn(&SlotEntry) -> bool,
   ) -> Result<Option<(BindingChain, SlotData, HopChecks)>, CoreError> {
-    match self.resolve_alias_chain(binding, check, target.0, target.1, target.2, is_vis) {
+    match self.resolve_alias_chain(ctx, override_mode, binding, check, target.0, target.1, target.2, is_vis) {
       Ok(res) => Ok(Some(res)),
       Err(None) => Ok(None),
       Err(Some(cycle)) => Err(CoreError::CircularDependency { component: Some(ctx.fiber().name()), cycle }),

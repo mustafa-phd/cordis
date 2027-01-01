@@ -5008,3 +5008,241 @@ async fn scoped_service_seeding_resolution_isolation_errors_and_disposal() -> Re
   sib_b.dispose_scope().await?;
   Ok(())
 }
+
+#[tokio::test]
+async fn alias_hops_honor_subtree_overrides_decorators_checks_async_admission_and_isolation() -> Result<(), CoreError> {
+  struct TargetSvc(String);
+  cordis_core::impl_service!(TargetSvc => "alias.ov.target");
+
+  struct CheckedTarget(String);
+  impl Service for CheckedTarget {
+    const NAME: &'static str = "alias.ov.checked_top";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      !self.0.contains("blocked")
+    }
+  }
+
+  struct OverrideOnlyAlias(String);
+  cordis_core::impl_service!(OverrideOnlyAlias => "alias.ov.only_alias");
+
+  async fn mount_scope(parent: &Context, name: &str) -> Result<(Fiber, Context), CoreError> {
+    let slot = Arc::new(Mutex::new(None::<Context>));
+    let s = Arc::clone(&slot);
+    let f = parent.use_component(
+      Component::new(move |ctx| {
+        *s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name(name),
+    )?;
+    f.await_active().await?;
+    let ctx = slot.lock().unwrap().take().expect("scope context");
+    Ok((f, ctx))
+  }
+
+  let root = Context::new();
+  let _d_base = root.provide(Arc::new(TargetSvc("base".into())))?;
+  let _d_mid = root.provide_named_alias("alias.ov.mid", TargetSvc::NAME)?;
+  let _d_top = root.provide_named_alias("alias.ov.top", "alias.ov.mid")?;
+  // Typed alias with Service::check targeting a multi-hop chain.
+  let _d_chk_base = root.provide_named("alias.ov.checked_target", Arc::new(CheckedTarget("ok-base".into())))?;
+  let _d_chk_mid = root.provide_named_alias("alias.ov.checked_mid", "alias.ov.checked_target")?;
+  let _d_chk_top = root.provide_alias::<CheckedTarget>("alias.ov.checked_mid")?;
+  // Alias targeting a service name that has no global base provider (override-only target).
+  let _d_only = root.provide_alias::<OverrideOnlyAlias>("alias.ov.only_target")?;
+  // Decorator on the top alias must still run when an intermediate or terminal hop resolves to an override.
+  let _d_dec = root.decorate_named::<TargetSvc, _>("alias.ov.top", |v, _| Ok(Arc::new(TargetSvc(format!("dec({})", v.0)))))?;
+
+  let (f_sub, sub) = mount_scope(&root, "Sub").await?;
+  let (f_sib, sib) = mount_scope(&root, "Sib").await?;
+  let (f_child, child) = mount_scope(&sub, "Child").await?;
+
+  // Baseline: all scopes resolve through alias chain to base + decorator.
+  assert_eq!(root.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(child.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(sib.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(child.service::<CheckedTarget>()?.0, "ok-base");
+  assert!(root.get_named::<TargetSvc>(OverrideOnlyAlias::NAME).is_none());
+
+  // 1. Terminal hop override in `sub` is visible to `sub` and `child`, isolated from `root` and `sib`.
+  let d_term_ov = sub.override_service(Arc::new(TargetSvc("sub-term".into())))?;
+  assert_eq!(sub.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(sub-term)");
+  assert_eq!(child.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(sub-term)");
+  assert_eq!(child.service_named_async::<TargetSvc>("alias.ov.top").await?.0, "dec(sub-term)");
+  assert_eq!(root.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(sib.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(sib.service_named_async::<TargetSvc>("alias.ov.top").await?.0, "dec(base)");
+
+  // 2. Intermediate hop override (`alias.ov.mid`) in `child` shadows terminal hop for `child`, preserving `alias.ov.top` decorator.
+  let d_mid_ov = child.override_service_named("alias.ov.mid", Arc::new(TargetSvc("child-mid".into())))?;
+  assert_eq!(child.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(child-mid)");
+  assert_eq!(child.service_named_async::<TargetSvc>("alias.ov.top").await?.0, "dec(child-mid)");
+  assert_eq!(sub.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(sub-term)");
+  d_mid_ov.dispose().await?;
+  assert_eq!(child.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(sub-term)");
+
+  // 3. CheckedTarget `Service::check` on the top alias still gates values coming from overridden alias hops.
+  let d_ok_ov = child.override_service_named("alias.ov.checked_mid", Arc::new(CheckedTarget("ok-ov".into())))?;
+  assert_eq!(child.service::<CheckedTarget>()?.0, "ok-ov");
+  assert_eq!(child.service_async::<CheckedTarget>().await?.0, "ok-ov");
+  d_ok_ov.dispose().await?;
+
+  let d_blocked = child.override_service_named("alias.ov.checked_mid", Arc::new(CheckedTarget("blocked-val".into())))?;
+  assert!(matches!(child.service::<CheckedTarget>(), Err(CoreError::NotProvided(_))));
+  assert!(matches!(child.service_async::<CheckedTarget>().await, Err(CoreError::NotProvided(_))));
+  d_blocked.dispose().await?;
+  assert_eq!(child.service::<CheckedTarget>()?.0, "ok-base");
+
+  // 4. Disposing terminal override restores base resolution through aliases.
+  d_term_ov.dispose().await?;
+  assert_eq!(child.service_named::<TargetSvc>("alias.ov.top")?.0, "dec(base)");
+  assert_eq!(child.service_named_async::<TargetSvc>("alias.ov.top").await?.0, "dec(base)");
+
+  // 5. Override-only target via alias: dependency admission (`lookup_slot`), sync/async resolution, and disposal teardown.
+  let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+  let sn = Arc::clone(&seen);
+  let consumer = sub.use_component(
+    Component::new(move |ctx| {
+      sn.lock().unwrap().push(ctx.service::<OverrideOnlyAlias>()?.0.clone());
+      Ok(EffectOutput::None)
+    })
+    .require::<OverrideOnlyAlias>(),
+  )?;
+  assert_eq!(consumer.settle().await.state(), FiberState::Pending);
+
+  let d_only_ov = sub.override_service_named("alias.ov.only_target", Arc::new(OverrideOnlyAlias("only-v1".into())))?;
+  consumer.await_active().await?;
+  assert_eq!(*seen.lock().unwrap(), vec!["only-v1".to_owned()]);
+  assert_eq!(sub.service::<OverrideOnlyAlias>()?.0, "only-v1");
+  assert_eq!(sub.service_async::<OverrideOnlyAlias>().await?.0, "only-v1");
+  assert!(sib.get_service::<OverrideOnlyAlias>().is_none());
+  assert!(root.get_service::<OverrideOnlyAlias>().is_none());
+
+  d_only_ov.dispose().await?;
+  assert_eq!(consumer.settle().await.state(), FiberState::Pending);
+  assert!(sub.get_service::<OverrideOnlyAlias>().is_none());
+
+  consumer.dispose().await?;
+  f_child.dispose().await?;
+  f_sib.dispose().await?;
+  f_sub.dispose().await?;
+  Ok(())
+}
+
+#[tokio::test]
+async fn sharded_override_fast_path_isolation_check_fallback_and_service_provider() -> Result<(), CoreError> {
+  struct FastCoreSvc(&'static str);
+  cordis_core::impl_service!(FastCoreSvc => "shard.ov.fast_core");
+
+  struct OtherDiagSvc(&'static str);
+  cordis_core::impl_service!(OtherDiagSvc => "shard.ov.other_diag");
+
+  struct GuardedSvc {
+    tag: &'static str,
+    allow: bool,
+  }
+  impl Service for GuardedSvc {
+    const NAME: &'static str = "shard.ov.guarded";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      self.allow
+    }
+  }
+
+  async fn mount_scope(parent: &Context, name: &str) -> Result<(Fiber, Context), CoreError> {
+    let slot = Arc::new(Mutex::new(None::<Context>));
+    let s = Arc::clone(&slot);
+    let f = parent.use_component(
+      Component::new(move |ctx| {
+        *s.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name(name),
+    )?;
+    f.await_active().await?;
+    let ctx = slot.lock().unwrap().take().expect("scope context");
+    Ok((f, ctx))
+  }
+
+  let root = Context::new();
+  let _d_core = root.provide(Arc::new(FastCoreSvc("core-v1")))?;
+  let _d_diag = root.provide(Arc::new(OtherDiagSvc("diag-base")))?;
+  let _d_guard = root.provide(Arc::new(GuardedSvc { tag: "base", allow: true }))?;
+
+  let (f_outer, outer) = mount_scope(&root, "Outer").await?;
+  let (f_inner, inner) = mount_scope(&outer, "Inner").await?;
+  let (f_sib, sib) = mount_scope(&root, "Sibling").await?;
+
+  // Prime TLS fast path for FastCoreSvc and OtherDiagSvc on root & inner.
+  assert_eq!(root.service::<FastCoreSvc>()?.0, "core-v1");
+  assert_eq!(root.with_service::<FastCoreSvc, _>(|s| s.0)?, "core-v1");
+  assert_eq!(root.service_async::<FastCoreSvc>().await?.0, "core-v1");
+  assert_eq!(inner.service::<OtherDiagSvc>()?.0, "diag-base");
+
+  // Mounting an override on OtherDiagSvc invalidates its shard's TLS cache on `inner`
+  // while leaving `FastCoreSvc` on its unaffected shard and `sib` unaffected.
+  let d_diag_ov = outer.override_service(Arc::new(OtherDiagSvc("diag-outer")))?;
+  assert_eq!(inner.service::<OtherDiagSvc>()?.0, "diag-outer");
+  assert_eq!(inner.with_service::<OtherDiagSvc, _>(|s| s.0)?, "diag-outer");
+  assert_eq!(inner.service_async::<OtherDiagSvc>().await?.0, "diag-outer");
+  assert_eq!(sib.service::<OtherDiagSvc>()?.0, "diag-base");
+  assert_eq!(root.service::<FastCoreSvc>()?.0, "core-v1");
+  assert_eq!(root.with_service::<FastCoreSvc, _>(|s| s.0)?, "core-v1");
+  assert_eq!(root.service_async::<FastCoreSvc>().await?.0, "core-v1");
+
+  // Context::service_provider sees active override fiber in overridden subtree and base fiber outside.
+  assert_eq!(outer.service_provider(OtherDiagSvc::NAME).map(|f| f.id()), Some(f_outer.id()));
+  assert_eq!(inner.service_provider(OtherDiagSvc::NAME).map(|f| f.id()), Some(f_outer.id()));
+  assert_eq!(sib.service_provider(OtherDiagSvc::NAME).map(|f| f.id()), Some(root.fiber().id()));
+  assert_eq!(root.service_provider(OtherDiagSvc::NAME).map(|f| f.id()), Some(root.fiber().id()));
+
+  d_diag_ov.dispose().await?;
+  assert_eq!(inner.service::<OtherDiagSvc>()?.0, "diag-base");
+  assert_eq!(inner.service_provider(OtherDiagSvc::NAME).map(|f| f.id()), Some(root.fiber().id()));
+
+  // Nested Service::check fallback:
+  // inner (allow=false) -> falls back to outer (allow=true) across sync, async, service_provider, and lookup_slot.
+  let d_outer_g = outer.override_service(Arc::new(GuardedSvc { tag: "outer", allow: true }))?;
+  let d_inner_g = inner.override_service(Arc::new(GuardedSvc { tag: "inner-reject", allow: false }))?;
+
+  assert_eq!(inner.service::<GuardedSvc>()?.tag, "outer");
+  assert_eq!(inner.with_service::<GuardedSvc, _>(|g| g.tag)?, "outer");
+  assert_eq!(inner.service_named::<GuardedSvc>(GuardedSvc::NAME)?.tag, "outer");
+  assert_eq!(inner.service_async::<GuardedSvc>().await?.tag, "outer");
+  assert_eq!(inner.service_named_async::<GuardedSvc>(GuardedSvc::NAME).await?.tag, "outer");
+  assert_eq!(inner.service_provider(GuardedSvc::NAME).map(|f| f.id()), Some(f_outer.id()));
+
+  let dep_seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let ds = Arc::clone(&dep_seen);
+  let dep_child = inner.use_component(
+    Component::new(move |ctx| {
+      ds.lock().unwrap().push(ctx.service::<GuardedSvc>()?.tag);
+      Ok(EffectOutput::None)
+    })
+    .require::<GuardedSvc>(),
+  )?;
+  dep_child.await_active().await?;
+  assert_eq!(*dep_seen.lock().unwrap(), vec!["outer"]);
+
+  // When outer's passing override is replaced by a rejecting one, resolution falls all the way back to base.
+  d_outer_g.dispose().await?;
+  let d_outer_reject = outer.override_service(Arc::new(GuardedSvc { tag: "outer-reject", allow: false }))?;
+  assert_eq!(inner.service::<GuardedSvc>()?.tag, "base");
+  assert_eq!(inner.with_service::<GuardedSvc, _>(|g| g.tag)?, "base");
+  assert_eq!(inner.service_async::<GuardedSvc>().await?.tag, "base");
+  assert_eq!(inner.service_named_async::<GuardedSvc>(GuardedSvc::NAME).await?.tag, "base");
+  assert_eq!(inner.service_provider(GuardedSvc::NAME).map(|f| f.id()), Some(root.fiber().id()));
+  dep_child.await_active().await?;
+  assert_eq!(dep_seen.lock().unwrap().last().copied(), Some("base"));
+
+  dep_child.dispose().await?;
+  d_inner_g.dispose().await?;
+  d_outer_reject.dispose().await?;
+  f_inner.dispose().await?;
+  f_outer.dispose().await?;
+  f_sib.dispose().await?;
+  Ok(())
+}

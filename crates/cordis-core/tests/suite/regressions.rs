@@ -2014,15 +2014,22 @@ async fn service_override_check_false_shadows_base_and_reverts_on_dispose() {
   applied.notified().await;
   assert_eq!(*seen.lock().unwrap(), vec![1]);
 
-  // Override whose `check` returns false shadows the base provider and moves consumer to Pending.
+  // Override whose `check` returns false falls back to the passing base provider, keeping consumer Active.
   let bad_ov = root.override_service(Arc::new(CheckedOvSvc(0))).unwrap();
-  assert_eq!(child.settle().await.state(), FiberState::Pending);
+  assert_eq!(child.settle().await.state(), FiberState::Active);
+  assert_eq!(root.service::<CheckedOvSvc>().unwrap().0, 1);
 
-  // Disposing the failing override restarts the consumer back to the base provider.
-  bad_ov.dispose().await.unwrap();
+  // A passing override takes precedence over the base provider and reverts on disposal.
+  let good_ov = root.override_service(Arc::new(CheckedOvSvc(2))).unwrap();
   applied.notified().await;
   child.await_active().await.unwrap();
-  assert_eq!(*seen.lock().unwrap(), vec![1, 1]);
+  assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+
+  good_ov.dispose().await.unwrap();
+  applied.notified().await;
+  child.await_active().await.unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec![1, 2, 1]);
+  bad_ov.dispose().await.unwrap();
 }
 
 #[tokio::test]

@@ -205,7 +205,7 @@ impl ServiceBinding {
   }
   pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     let mut d = lock(&self.dependents);
-    let active = if self.is_override { svcs.has_override_id(&self.name, self.realm, self.id) } else { svcs.has_binding_id(&self.name, self.realm, self.id) };
+    let active = if self.is_override { svcs.has_override_id(&self.name, self.name_hash, self.realm, self.id) } else { svcs.has_binding_id(&self.name, self.realm, self.id) };
     !d.0 && self.ctx.fiber().is_ready() && active && {
       d.1.get(&fiber.id()).is_none().then(|| d.1.insert(fiber.id(), fiber.clone()));
       true
@@ -569,17 +569,25 @@ pub(super) struct SlotLookup<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum OverrideMode {
+  Normal,
+  StrictAncestor { require_ready: bool },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct NamedSlotLookup<'a> {
   pub(super) shard_idx: usize,
   pub(super) name: &'a str,
   pub(super) realm: RealmId,
   pub(super) allow_unmaterialized_lazy: bool,
+  pub(super) override_mode: OverrideMode,
 }
 
 pub(super) struct TypedBucket {
   pub(super) single: ArcSwapOption<TypedEntry>,
   pub(super) map: ArcSwap<TypedShard>,
   pub(super) ver: AtomicU64,
+  pub(super) override_count: AtomicUsize,
 }
 pub(crate) struct ServiceRegistryInner {
   pub(super) id: u64,
@@ -598,7 +606,6 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
   pub(super) keyed: OnceLock<Box<super::keyed::KeyedRegistry>>,
   pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
-  pub(super) override_count: CachePadded<AtomicUsize>,
   overrides: OnceLock<Box<OverrideRegistry>>,
 }
 #[derive(Clone)]
@@ -609,27 +616,40 @@ pub(super) struct OverrideEntry {
   pub(super) check: Option<ValueCheckFn>,
   pub(super) binding: Arc<ServiceBinding>,
 }
-#[derive(Default)]
-struct OverrideRegistry {
+type OverrideShardMap = RealmMap<Arc<[OverrideEntry]>>;
+static EMPTY_OVERRIDE_SHARD: LazyLock<Arc<OverrideShardMap>> = LazyLock::new(|| Arc::new(OverrideShardMap::default()));
+struct OverrideShard {
   write_lock: Mutex<()>,
-  entries: ArcSwap<RealmMap<Arc<[OverrideEntry]>>>,
+  entries: ArcSwap<OverrideShardMap>,
+}
+struct OverrideRegistry {
+  shards: [CachePadded<OverrideShard>; SVC_SHARDS],
+}
+impl Default for OverrideRegistry {
+  fn default() -> Self {
+    Self { shards: std::array::from_fn(|_| CachePadded(OverrideShard { write_lock: Mutex::new(()), entries: ArcSwap::new(Arc::clone(&EMPTY_OVERRIDE_SHARD)) })) }
+  }
 }
 impl OverrideRegistry {
-  fn insert(&self, name: Arc<str>, realm: RealmId, entry: OverrideEntry) {
+  fn insert(&self, si: usize, name: Arc<str>, realm: RealmId, entry: OverrideEntry) {
+    let shard = &self.shards[si & (SVC_SHARDS - 1)];
     let old = {
-      let _w = lock(&self.write_lock);
-      let mut next_map = (**self.entries.load()).clone();
+      let _w = lock(&shard.write_lock);
+      let mut next_map = (**shard.entries.load()).clone();
       let mut next = next_map.get(&name, realm).map(|v| v.to_vec()).unwrap_or_default();
-      next.push(entry);
+      let key = (entry.scope_path.len(), entry.id);
+      let pos = next.partition_point(|e| (e.scope_path.len(), e.id) > key);
+      next.insert(pos, entry);
       next_map.insert(name, realm, Arc::from(next));
-      self.entries.swap(Arc::new(next_map))
+      shard.entries.swap(Arc::new(next_map))
     };
     drop(old);
   }
-  fn remove(&self, name: &str, realm: RealmId, id: u64) -> bool {
+  fn remove(&self, si: usize, name: &str, realm: RealmId, id: u64) -> bool {
+    let shard = &self.shards[si & (SVC_SHARDS - 1)];
     let (removed, old) = {
-      let _w = lock(&self.write_lock);
-      let cur = self.entries.load();
+      let _w = lock(&shard.write_lock);
+      let cur = shard.entries.load();
       let Some(list) = cur.get(name, realm) else { return false };
       let Some(pos) = list.iter().position(|e| e.id == id) else { return false };
       let mut next_map = (**cur).clone();
@@ -640,21 +660,33 @@ impl OverrideRegistry {
       } else {
         next_map.insert(Arc::from(name), realm, Arc::from(next));
       }
-      (true, self.entries.swap(Arc::new(next_map)))
+      (true, shard.entries.swap(Arc::new(next_map)))
     };
     drop(old);
     removed
   }
   #[inline]
-  fn lookup(&self, ctx: &Context, name: &str, realm: RealmId, strict_ancestor: bool) -> Option<OverrideEntry> {
-    let guard = self.entries.load();
+  fn lookup(&self, ctx: &Context, si: usize, name: &str, realm: RealmId, mode: OverrideMode) -> Option<OverrideEntry> {
+    let guard = self.shards[si & (SVC_SHARDS - 1)].entries.load();
     let list = guard.get(name, realm)?;
     let caller_path = ctx.fiber().ancestor_ids();
-    list.iter().filter(|e| (!strict_ancestor || e.scope_path.len() < caller_path.len()) && e.scope_path.is_ancestor_of(caller_path)).max_by_key(|e| (e.scope_path.len(), e.id)).cloned()
+    let (strict_ancestor, require_ready) = match mode {
+      OverrideMode::Normal => (false, false),
+      OverrideMode::StrictAncestor { require_ready } => (true, require_ready),
+    };
+    list
+      .iter()
+      .find(|e| {
+        (!strict_ancestor || e.scope_path.len() < caller_path.len())
+          && e.scope_path.is_ancestor_of(caller_path)
+          && (!require_ready || e.binding.ctx.fiber().is_ready())
+          && e.check.is_none_or(|c| c(e.value.as_ref(), ctx))
+      })
+      .cloned()
   }
   #[inline]
-  fn has_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
-    self.entries.load().get(name, realm).is_some_and(|list| list.iter().any(|e| e.id == id))
+  fn has_id(&self, si: usize, name: &str, realm: RealmId, id: u64) -> bool {
+    self.shards[si & (SVC_SHARDS - 1)].entries.load().get(name, realm).is_some_and(|list| list.iter().any(|e| e.id == id))
   }
 }
 impl ServiceRegistryInner {
@@ -674,23 +706,31 @@ impl ServiceRegistryInner {
   fn override_registry(&self) -> &OverrideRegistry {
     self.overrides.get_or_init(|| Box::new(OverrideRegistry::default()))
   }
-  #[inline]
-  pub(super) fn lookup_ancestor_override_in_realm(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
-    self.overrides.get()?.lookup(ctx, name, realm, true)
+  #[inline(always)]
+  pub(super) fn has_any_overrides(&self) -> bool {
+    self.overrides.get().is_some()
+  }
+  #[inline(always)]
+  pub(super) fn has_shard_overrides(&self, si: usize) -> bool {
+    self.by_type[si & (SVC_SHARDS - 1)].override_count.load(Ordering::Acquire) != 0
   }
   #[inline]
-  pub(super) fn lookup_override(&self, ctx: &Context, name: &str) -> Option<OverrideEntry> {
-    self.overrides.get()?.lookup(ctx, name, ctx.realm_id(name), false)
+  pub(super) fn lookup_override_in_realm(&self, ctx: &Context, name: &str, si: usize, realm: RealmId, mode: OverrideMode) -> Option<OverrideEntry> {
+    self.overrides.get()?.lookup(ctx, si, name, realm, mode)
   }
   #[inline]
-  pub(super) fn has_override_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
-    self.overrides.get().is_some_and(|reg| reg.has_id(name, realm, id))
+  pub(super) fn has_override_id(&self, name: &str, name_hash: u64, realm: RealmId, id: u64) -> bool {
+    let si = self.shard_idx(name_hash, realm);
+    self.has_shard_overrides(si) && self.overrides.get().is_some_and(|reg| reg.has_id(si, name, realm, id))
   }
-  fn remove_override(&self, name: &str, realm: RealmId, id: u64) -> bool {
+  fn remove_override(&self, name: &str, name_hash: u64, realm: RealmId, id: u64) -> bool {
+    let si = self.shard_idx(name_hash, realm);
     if let Some(reg) = self.overrides.get()
-      && reg.remove(name, realm, id)
+      && reg.remove(si, name, realm, id)
     {
-      self.override_count.fetch_sub(1, Ordering::AcqRel);
+      let bucket = &self.by_type[si];
+      bucket.override_count.fetch_sub(1, Ordering::AcqRel);
+      bucket.ver.fetch_add(1, Ordering::Release);
       true
     } else {
       false
@@ -698,13 +738,13 @@ impl ServiceRegistryInner {
   }
   #[inline]
   pub(crate) fn notify_if_active_override(&self, binding: &ServiceBinding) {
-    if self.has_override_id(&binding.name, binding.realm, binding.id) {
+    if self.has_override_id(&binding.name, binding.name_hash, binding.realm, binding.id) {
       self.notify_service_change(&binding.ctx, &binding.name, binding.realm, ServiceVisibility::Private);
     }
   }
   #[inline]
   pub(crate) fn unregister_override(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
-    let removed = self.remove_override(&binding.name, binding.realm, binding.id);
+    let removed = self.remove_override(&binding.name, binding.name_hash, binding.realm, binding.id);
     binding.ctx.fiber().remove_override_binding(binding.id);
     if !removed {
       return (false, false);
@@ -738,7 +778,9 @@ impl Default for ServiceRegistryInner {
   fn default() -> Self {
     let (id, seed, shard_locks) = (NEXT_REG_ID.fetch_add(1, Ordering::Relaxed), FastBuildHasher::default().hash_one(HASH_GOLDEN_RATIO), std::array::from_fn(|_| CachePadded(Mutex::new(()))));
     let by_name = std::array::from_fn(|_| CachePadded(ArcSwap::new(Arc::clone(&EMPTY_NAMED_SHARD))));
-    let by_type = std::array::from_fn(|_| CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0) }));
+    let by_type = std::array::from_fn(|_| {
+      CachePadded(TypedBucket { single: ArcSwapOption::empty(), map: ArcSwap::new(Arc::clone(&EMPTY_TYPED_SHARD)), ver: AtomicU64::new(0), override_count: AtomicUsize::new(0) })
+    });
     let (watcher_count, watchers, contender_count, contenders) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), AtomicUsize::new(0), Mutex::default());
     let (alias_count, reverse_aliases, lazy_coord, async_coord) = (CachePadded(AtomicUsize::new(0)), RwLock::default(), InitCoordinator::default(), AsyncInitCoordinator::default());
     Self {
@@ -758,7 +800,6 @@ impl Default for ServiceRegistryInner {
       multi: OnceLock::new(),
       keyed: OnceLock::new(),
       decorators: OnceLock::new(),
-      override_count: CachePadded(AtomicUsize::new(0)),
       overrides: OnceLock::new(),
     }
   }
@@ -804,8 +845,15 @@ macro_rules! impl_provide_factory {
 
 impl Context {
   pub fn service_provider(&self, name: &str) -> Option<Fiber> {
+    let reg = &self.inner.root.services;
     let r = self.realm_id(name);
-    self.inner.root.services.by_name[self.inner.root.services.shard_idx(hash_str_const(name), r)]
+    let si = reg.shard_idx(hash_str_const(name), r);
+    if reg.has_shard_overrides(si)
+      && let Some(ov) = reg.lookup_override_in_realm(self, name, si, r, OverrideMode::Normal)
+    {
+      return Some(ov.binding.ctx.fiber().clone());
+    }
+    reg.by_name[si]
       .load()
       .get(name, r)
       .and_then(|c| c.load_full())
@@ -870,9 +918,12 @@ impl Context {
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let name_hash = hash_str_const(&name);
     let reg = Arc::clone(&self.inner.root.services);
+    let si = reg.shard_idx(name_hash, realm);
     let binding = ServiceBinding::new_override(id, name_hash, Arc::clone(&name), self.clone(), realm, (SlotData::Eager(Arc::clone(&value)), None, check));
-    reg.override_registry().insert(name, realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
-    reg.override_count.fetch_add(1, Ordering::AcqRel);
+    reg.override_registry().insert(si, name, realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
+    let bucket = &reg.by_type[si];
+    bucket.override_count.fetch_add(1, Ordering::AcqRel);
+    bucket.ver.fetch_add(1, Ordering::Release);
     fiber
       .attach_override(self, Arc::clone(&reg), Arc::clone(&binding))
       .map(|disp| (fiber.is_ready().then(|| reg.notify_service_change(self, &binding.name, realm, ServiceVisibility::Private)), disp).1)
