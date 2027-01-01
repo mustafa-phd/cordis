@@ -25,11 +25,11 @@ fn make_nested_object(depth: usize) -> LogValue {
   v
 }
 
-fn assert_postcard_custom<T: std::fmt::Debug>(res: Result<T, postcard::Error>) {
+fn assert_postcard_custom<T: std::fmt::Debug>(res: &Result<T, postcard::Error>) {
   assert!(matches!(res, Err(postcard::Error::SerdeDeCustom)), "expected postcard SerdeDeCustom, got {res:?}");
 }
 
-fn assert_msg_postcard_custom(res: Result<Message, PostcardDecodeError>) {
+fn assert_msg_postcard_custom(res: &Result<Message, PostcardDecodeError>) {
   assert!(matches!(res, Err(PostcardDecodeError::Postcard(postcard::Error::SerdeDeCustom))), "expected PostcardDecodeError::Postcard(SerdeDeCustom), got {res:?}");
 }
 
@@ -47,36 +47,36 @@ fn log_value_postcard_and_json_limits() {
   let bad_obj = make_nested_object(MAX_LOG_VALUE_DEPTH + 1);
 
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_arr).unwrap()).unwrap(), ok_arr);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_arr).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_arr).unwrap()));
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_obj).unwrap()).unwrap(), ok_obj);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_obj).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_obj).unwrap()));
 
   // String length boundary.
   let ok_str = LogValue::String("a".repeat(MAX_LOG_STRING_BYTES));
   let bad_str = LogValue::String("a".repeat(MAX_LOG_STRING_BYTES + 1));
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_str).unwrap()).unwrap(), ok_str);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_str).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_str).unwrap()));
 
   // Array length boundary.
   let ok_vec = LogValue::Array((0..MAX_LOG_ARRAY_LEN).map(|i| LogValue::Uint(i as u64)).collect());
   let bad_vec = LogValue::Array((0..=MAX_LOG_ARRAY_LEN).map(|i| LogValue::Uint(i as u64)).collect());
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_vec).unwrap()).unwrap(), ok_vec);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_vec).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_vec).unwrap()));
 
   // Object entry count and key length boundaries.
   let ok_map = LogValue::Object((0..MAX_LOG_OBJECT_ENTRIES).map(|i| (format!("k{i:02}"), LogValue::Uint(i as u64))).collect());
   let bad_map = LogValue::Object((0..=MAX_LOG_OBJECT_ENTRIES).map(|i| (format!("k{i:02}"), LogValue::Uint(i as u64))).collect());
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_map).unwrap()).unwrap(), ok_map);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_map).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_map).unwrap()));
 
   let ok_key = LogValue::Object(BTreeMap::from([("k".repeat(MAX_LOG_KEY_BYTES), LogValue::Null)]));
   let bad_key = LogValue::Object(BTreeMap::from([("k".repeat(MAX_LOG_KEY_BYTES + 1), LogValue::Null)]));
   assert_eq!(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&ok_key).unwrap()).unwrap(), ok_key);
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_key).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&bad_key).unwrap()));
 
   // Cumulative total byte budget: 5 x 14 KiB strings exceed 64 KiB MAX_LOG_TOTAL_BYTES.
   let over_budget = LogValue::Array((0..5).map(|_| LogValue::String("x".repeat(14 * 1024))).collect());
-  assert_postcard_custom(postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&over_budget).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<LogValue>(&postcard::to_allocvec(&over_budget).unwrap()));
 
   #[cfg(feature = "json")]
   {
@@ -103,13 +103,13 @@ fn bindings_streaming_sort_dedup_and_limits() {
   let bad_map: BTreeMap<String, LogValue> = (0..=MAX_LOG_BINDINGS).map(|i| (format!("b{i:02}"), LogValue::Uint(i as u64))).collect();
   let decoded_ok: Bindings = postcard::from_bytes(&postcard::to_allocvec(&ok_map).unwrap()).unwrap();
   assert_eq!(decoded_ok.len(), MAX_LOG_BINDINGS);
-  assert_postcard_custom(postcard::from_bytes::<Bindings>(&postcard::to_allocvec(&bad_map).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<Bindings>(&postcard::to_allocvec(&bad_map).unwrap()));
 
   // Key length boundary.
   let ok_key: BTreeMap<String, LogValue> = BTreeMap::from([("k".repeat(MAX_LOG_KEY_BYTES), LogValue::Bool(true))]);
   let bad_key: BTreeMap<String, LogValue> = BTreeMap::from([("k".repeat(MAX_LOG_KEY_BYTES + 1), LogValue::Bool(true))]);
   assert_eq!(postcard::from_bytes::<Bindings>(&postcard::to_allocvec(&ok_key).unwrap()).unwrap().len(), 1);
-  assert_postcard_custom(postcard::from_bytes::<Bindings>(&postcard::to_allocvec(&bad_key).unwrap()));
+  assert_postcard_custom(&postcard::from_bytes::<Bindings>(&postcard::to_allocvec(&bad_key).unwrap()));
 
   // Unsorted and duplicate keys in wire map stream directly into sorted, last-write-wins FlatBindings.
   // Serialize a map with unsorted + duplicate keys in JSON.
@@ -161,30 +161,30 @@ fn message_streaming_budgets_and_amplification_rejection() {
   // name > MAX_SPAN_NAME_BYTES rejected.
   let mut w = base_wire_map();
   w.name = "n".repeat(MAX_SPAN_NAME_BYTES + 1);
-  assert_msg_postcard_custom(Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
+  assert_msg_postcard_custom(&Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
 
   // span_name > MAX_SPAN_NAME_BYTES rejected.
   let mut w = base_wire_map();
   w.span_name = Some("s".repeat(MAX_SPAN_NAME_BYTES + 1));
-  assert_msg_postcard_custom(Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
+  assert_msg_postcard_custom(&Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
 
   // span_names > MAX_SPAN_CHAIN_DEPTH rejected.
   let mut w = base_wire_map();
   w.span_names = Some((0..=MAX_SPAN_CHAIN_DEPTH).map(|i| format!("s{i}")).collect());
-  assert_msg_postcard_custom(Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
+  assert_msg_postcard_custom(&Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
 
   // args > MAX_LOG_ARGS rejected (and exact MAX_LOG_ARGS accepted).
   let mut w = base_wire_map();
   w.args = (0..MAX_LOG_ARGS).map(|_| LogValue::Null).collect();
   assert!(Message::from_postcard(&postcard::to_allocvec(&w).unwrap()).is_ok());
   w.args.push(LogValue::Null);
-  assert_msg_postcard_custom(Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
+  assert_msg_postcard_custom(&Message::from_postcard(&postcard::to_allocvec(&w).unwrap()));
 
   // Memory-amplification payload: 50,000 1-byte LogValue::Null args (~50 KiB wire, would amplify 32x to 1.6 MiB).
   let mut amp = base_wire_map();
   amp.args = vec![LogValue::Null; 50_000];
   let amp_bytes = postcard::to_allocvec(&amp).unwrap();
-  assert_msg_postcard_custom(Message::from_postcard(&amp_bytes));
+  assert_msg_postcard_custom(&Message::from_postcard(&amp_bytes));
 
   // Shared DecodeBudget across args + bindings: each < 64 KiB individually, combined > MAX_LOG_TOTAL_BYTES.
   let mut shared = base_wire_map();

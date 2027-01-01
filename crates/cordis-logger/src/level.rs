@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use cordis_integrity::fxhash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
@@ -157,10 +158,9 @@ fn log_value_matches(val: &LogValue, expected: &str) -> bool {
   }
 }
 
-fn split_top_level(input: &str, delim: u8) -> Result<Vec<&str>, String> {
-  let (bytes, mut out, mut start) = (input.as_bytes(), Vec::new(), 0usize);
+fn scan_top_level<B>(input: &str, mut on_top_byte: impl FnMut(usize, u8) -> ControlFlow<B>) -> Result<Option<B>, String> {
   let (mut brackets, mut braces, mut in_quote, mut escaped) = (0usize, 0usize, false, false);
-  for (i, &b) in bytes.iter().enumerate() {
+  for (i, &b) in input.as_bytes().iter().enumerate() {
     if in_quote {
       if escaped {
         escaped = false;
@@ -177,9 +177,10 @@ fn split_top_level(input: &str, delim: u8) -> Result<Vec<&str>, String> {
       b']' => brackets = brackets.checked_sub(1).ok_or_else(|| format!("unmatched ']' in {input:?}"))?,
       b'{' => braces += 1,
       b'}' => braces = braces.checked_sub(1).ok_or_else(|| format!("unmatched '}}' in {input:?}"))?,
-      c if c == delim && brackets == 0 && braces == 0 => {
-        out.push(&input[start..i]);
-        start = i + 1;
+      c if brackets == 0 && braces == 0 => {
+        if let ControlFlow::Break(found) = on_top_byte(i, c) {
+          return Ok(Some(found));
+        }
       }
       _ => {}
     }
@@ -187,34 +188,24 @@ fn split_top_level(input: &str, delim: u8) -> Result<Vec<&str>, String> {
   if in_quote || brackets != 0 || braces != 0 {
     return Err(format!("unclosed delimiter in {input:?}"));
   }
+  Ok(None)
+}
+
+fn split_top_level(input: &str, delim: u8) -> Result<Vec<&str>, String> {
+  let (mut out, mut start) = (Vec::new(), 0usize);
+  scan_top_level(input, |i, b| {
+    if b == delim {
+      out.push(&input[start..i]);
+      start = i + 1;
+    }
+    ControlFlow::<()>::Continue(())
+  })?;
   out.push(&input[start..]);
   Ok(out)
 }
 
 fn find_top_level_eq(part: &str) -> Result<Option<usize>, String> {
-  let (mut brackets, mut braces, mut in_quote, mut escaped) = (0usize, 0usize, false, false);
-  for (i, &b) in part.as_bytes().iter().enumerate() {
-    if in_quote {
-      if escaped {
-        escaped = false;
-      } else if b == b'\\' {
-        escaped = true;
-      } else if b == b'"' {
-        in_quote = false;
-      }
-      continue;
-    }
-    match b {
-      b'"' => in_quote = true,
-      b'[' => brackets += 1,
-      b']' => brackets = brackets.checked_sub(1).ok_or_else(|| format!("unmatched ']' in {part:?}"))?,
-      b'{' => braces += 1,
-      b'}' => braces = braces.checked_sub(1).ok_or_else(|| format!("unmatched '}}' in {part:?}"))?,
-      b'=' if brackets == 0 && braces == 0 => return Ok(Some(i)),
-      _ => {}
-    }
-  }
-  Ok(None)
+  scan_top_level(part, |i, b| if b == b'=' { ControlFlow::Break(i) } else { ControlFlow::Continue(()) })
 }
 
 fn unquote_field_value(raw: &str) -> Result<Box<str>, String> {
