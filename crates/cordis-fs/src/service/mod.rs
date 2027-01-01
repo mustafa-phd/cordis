@@ -8,7 +8,7 @@ mod watch;
 pub use file_ref::{FileRef, OpenedFile, WriteSource};
 pub use temp::{PersistError, TempDir, TempFile, TempFileBuilder};
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
-pub(crate) use walk::{MAX_GITIGNORE_BYTES, WalkBackend, WalkDriver, WalkSymTarget};
+pub(crate) use walk::{AncestorIgnoreLayer, MAX_GITIGNORE_BYTES, WalkBackend, WalkDriver, WalkSymTarget, parse_gitdir_file};
 
 use crate::{
   BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,

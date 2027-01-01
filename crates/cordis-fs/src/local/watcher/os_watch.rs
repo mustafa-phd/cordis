@@ -449,9 +449,33 @@ fn reassert_descendants<W: NotifyWatcher>(refs: &WatchRefSet, watcher: &mut W, r
   }
 }
 
+#[derive(Default)]
+struct ConfineRootSet(BTreeMap<(usize, PathBuf), usize>);
+
+impl ConfineRootSet {
+  fn add(&mut self, root: &Path) {
+    let key = (root.components().count(), root.to_path_buf());
+    *self.0.entry(key).or_insert(0) += 1;
+  }
+
+  fn remove(&mut self, root: &Path) {
+    let key = (root.components().count(), root.to_path_buf());
+    if let Some(cnt) = self.0.get_mut(&key) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        self.0.remove(&key);
+      }
+    }
+  }
+
+  fn active(&self) -> Option<PathBuf> {
+    self.0.last_key_value().map(|((_, p), _)| p.clone())
+  }
+}
+
 struct WatchRefSet {
   watches: FastHashMap<PathBuf, OsWatchRef>,
-  trie: crate::local::path_trie::PathTrie<(PathBuf, bool, Option<PathBuf>)>,
+  trie: crate::local::path_trie::PathTrie<(PathBuf, bool, ConfineRootSet)>,
 }
 
 impl WatchRefSet {
@@ -486,7 +510,7 @@ impl WatchRefSet {
   }
 
   fn confine_root_for(&self, path: &Path) -> Option<PathBuf> {
-    self.trie.find_deepest_ancestor(path, |(_, _, conf)| conf.clone())
+    self.trie.find_deepest_ancestor(path, |(_, _, confs)| confs.active())
   }
 
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
@@ -494,12 +518,6 @@ impl WatchRefSet {
       out.push((p.clone(), *rec));
       *rec
     });
-  }
-
-  fn set_recursive(&mut self, path: &Path, recursive: bool) {
-    if let Some((_, rec, _)) = self.trie.get_mut(path) {
-      *rec = recursive;
-    }
   }
 
   fn record_add(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) {
@@ -510,18 +528,23 @@ impl WatchRefSet {
       } else {
         rc.non_recursive += 1;
       }
-      if promote {
-        self.set_recursive(root, true);
-      }
-      if let Some(new_conf) = confine_root
-        && let Some((_, _, slot)) = self.trie.get_mut(root)
-        && slot.as_deref().is_none_or(|cur| new_conf.components().count() > cur.components().count())
+      if (promote || confine_root.is_some())
+        && let Some((_, rec, confs)) = self.trie.get_mut(root)
       {
-        *slot = Some(new_conf.to_path_buf());
+        if promote {
+          *rec = true;
+        }
+        if let Some(new_conf) = confine_root {
+          confs.add(new_conf);
+        }
       }
     } else {
       self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
-      self.trie.insert(root, (root.to_path_buf(), recursive, confine_root.map(Path::to_path_buf)));
+      let mut confs = ConfineRootSet::default();
+      if let Some(new_conf) = confine_root {
+        confs.add(new_conf);
+      }
+      self.trie.insert(root, (root.to_path_buf(), recursive, confs));
     }
   }
 
@@ -531,13 +554,26 @@ impl WatchRefSet {
     }
   }
 
-  fn decrement(&mut self, root: &Path, recursive: bool) -> (RemoveAction, bool) {
+  fn decrement(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> (RemoveAction, bool) {
     let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
     let covered = self.has_recursive_ancestor(root);
     match action {
-      RemoveAction::None => {}
+      RemoveAction::None => {
+        if let Some(conf) = confine_root
+          && let Some((_, _, confs)) = self.trie.get_mut(root)
+        {
+          confs.remove(conf);
+        }
+      }
       RemoveAction::Unwatch => self.remove_entry(root),
-      RemoveAction::Downgrade => self.set_recursive(root, false),
+      RemoveAction::Downgrade => {
+        if let Some((_, rec, confs)) = self.trie.get_mut(root) {
+          *rec = false;
+          if let Some(conf) = confine_root {
+            confs.remove(conf);
+          }
+        }
+      }
     }
     (action, covered)
   }
@@ -1309,8 +1345,8 @@ impl OsWatchTable {
     Ok(())
   }
 
-  pub(super) fn remove(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
-    let (action, covered) = self.refs.decrement(root, recursive);
+  pub(super) fn remove(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> notify::Result<()> {
+    let (action, covered) = self.refs.decrement(root, recursive, confine_root);
     match action {
       RemoveAction::None => Ok(()),
       RemoveAction::Unwatch => {
@@ -1458,7 +1494,7 @@ impl PollWatchSlot {
 
   fn remove(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
     self.intervals.remove(effective_poll_interval_ms(poll_interval_ms));
-    let (action, covered) = self.refs.decrement(root, recursive);
+    let (action, covered) = self.refs.decrement(root, recursive, None);
     if self.refs.is_empty() {
       self.pw = None;
       self.active_interval_ms = None;
@@ -1728,8 +1764,8 @@ impl ConfinedPollSlot {
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
     let new_min_ms = self.intervals.min_with(eff_ms);
     let covered = self.refs.has_recursive_ancestor(root);
+    let prev_conf = self.refs.confine_root_for(root);
     let needs_watch = !covered && self.refs.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
-    let snapshot = needs_watch.then(|| scan_confined_tree(root, recursive, confine_root, self.hasher_state.as_ref()));
     let has_subsumed = needs_watch && recursive;
     let mut subsumed = Vec::new();
     if has_subsumed {
@@ -1738,11 +1774,18 @@ impl ConfinedPollSlot {
     let shared = Arc::clone(self.ensure_worker(sink, new_min_ms)?);
     self.refs.record_add(root, recursive, Some(confine_root));
     self.intervals.add(eff_ms);
+    let next_conf = self.refs.confine_root_for(root);
+    let effective_rec = self.refs.is_recursive(root);
+    let snapshot = (!covered && (needs_watch || next_conf != prev_conf)).then(|| {
+      let conf = next_conf.unwrap_or_else(|| confine_root.to_path_buf());
+      let entries = scan_confined_tree(root, effective_rec, &conf, self.hasher_state.as_ref());
+      ConfinedPollWatch { recursive: effective_rec, confine_root: conf, entries }
+    });
     {
       let mut st = lock(&shared.0);
       st.interval_ms = new_min_ms;
-      if let Some(entries) = snapshot {
-        st.watches.insert(root.to_path_buf(), ConfinedPollWatch { recursive, confine_root: confine_root.to_path_buf(), entries });
+      if let Some(watch) = snapshot {
+        st.watches.insert(root.to_path_buf(), watch);
         for (desc, _) in subsumed {
           st.watches.remove(&desc);
         }
@@ -1752,29 +1795,37 @@ impl ConfinedPollSlot {
     Ok(())
   }
 
-  fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
+  fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, confine_root: Option<&Path>) {
     self.intervals.remove(effective_poll_interval_ms(poll_interval_ms));
-    let (action, covered) = self.refs.decrement(root, recursive);
+    let prev_conf = self.refs.confine_root_for(root);
+    let (action, covered) = self.refs.decrement(root, recursive, confine_root);
     if self.refs.is_empty() {
       self.stop_worker();
       return;
     }
     let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
+    let next_conf = self.refs.confine_root_for(root);
     let mut reseed = Vec::new();
-    if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
-      if action == RemoveAction::Downgrade
-        && let Some(conf) = self.refs.confine_root_for(root)
-      {
-        reseed.push((root.to_path_buf(), false, conf));
-      }
-      if recursive || action == RemoveAction::Downgrade {
-        let mut descendants = Vec::new();
-        self.refs.maximal_descendants(root, &mut descendants);
-        for (desc, desc_rec) in descendants {
-          if let Some(conf) = self.refs.confine_root_for(&desc) {
-            reseed.push((desc, desc_rec, conf));
+    if !covered {
+      if matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+        if action == RemoveAction::Downgrade
+          && let Some(conf) = next_conf
+        {
+          reseed.push((root.to_path_buf(), false, conf));
+        }
+        if recursive || action == RemoveAction::Downgrade {
+          let mut descendants = Vec::new();
+          self.refs.maximal_descendants(root, &mut descendants);
+          for (desc, desc_rec) in descendants {
+            if let Some(conf) = self.refs.confine_root_for(&desc) {
+              reseed.push((desc, desc_rec, conf));
+            }
           }
         }
+      } else if next_conf != prev_conf
+        && let Some(conf) = next_conf
+      {
+        reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
       }
     }
     let seeded: Vec<_> = reseed
@@ -1827,9 +1878,9 @@ impl PollWatchTable {
     }
   }
 
-  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool, confined: bool) {
-    if follow_symlinks && confined {
-      self.confined_slots[usize::from(compare_contents)].remove(root, recursive, poll_interval_ms);
+  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool, confine_root: Option<&Path>) {
+    if follow_symlinks && let Some(conf) = confine_root {
+      self.confined_slots[usize::from(compare_contents)].remove(root, recursive, poll_interval_ms, Some(conf));
     } else {
       self.slots[poll_slot_idx(compare_contents, follow_symlinks)].remove(&self.sink, root, recursive, poll_interval_ms);
     }

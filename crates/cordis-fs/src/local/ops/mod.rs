@@ -9,11 +9,11 @@ use super::{
   safe_open::{SafeOpenOptions, open_dir_nofollow, walk_dirs_nofollow},
 };
 use crate::{
-  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody, ResolveAndOpenResult, StatFs,
-  Stats, WalkEntry, WalkOptions, WriteOptions,
+  BoxFuture, ByteStream, CopyOptions, DirEntry, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, GlobMatcher, MAX_READ_AT_LEN, OpenedBody,
+  ResolveAndOpenResult, StatFs, Stats, WalkEntry, WalkOptions, WriteOptions,
   error::{ensure, fserr},
   provider::{WaiterFuture, WaiterQueue, fwd_file_handle, ready_fut},
-  service::{WalkBackend, WalkDriver, WalkSymTarget},
+  service::{AncestorIgnoreLayer, WalkBackend, WalkDriver, WalkSymTarget, parse_gitdir_file},
 };
 use cordis_core::{
   FastMap as FastHashMap,
