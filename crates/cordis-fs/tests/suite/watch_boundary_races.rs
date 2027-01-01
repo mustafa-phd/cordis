@@ -4,7 +4,7 @@ use crate::common::{WatchHarness, temp_url as dir_url, watch_hub_lock};
 use crate::common_temp_dir::TempDir;
 use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs, WatchEventKind, WatchOptions};
 #[cfg(target_os = "linux")]
-use cordis_fs::{FsErrorCode, FsProvider, WatchFilter, Watcher, local::watcher::set_max_os_watches};
+use cordis_fs::{FsErrorCode, FsProvider, WatchFilter, WatchMode, Watcher, local::watcher::set_max_os_watches};
 use std::{
   sync::{Arc, Barrier},
   time::Duration,
@@ -35,8 +35,8 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
   let d1150_url = dir_url(&dir, "tree/d1150/");
   let d1199_url = dir_url(&dir, "tree/d1199/");
 
-  let unrelated = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let unrelated = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   let baseline_wd = count_inotify_watches();
 
   // 1. Downgrade path: dispose recursive watch and immediately re-watch tail directories
@@ -53,6 +53,8 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -62,11 +64,11 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
   tokio::time::timeout(Duration::from_secs(5), drop_rx).await.expect("timed out waiting for recursive subscriber drop").unwrap();
 
   // Queue all three re-watches immediately after remove_subscriber triggers queue_prune_linux.
-  let w_mid = fs.watch_async_with(&d0900_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
+  let w_mid = fs.watch_async_with(&d0900_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await.unwrap();
   let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
-  let w_rec = fs.watch_async_with(&d1100_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_rec = fs.watch_async_with(&d1100_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_rec, _u_rec) = watch_rx(&w_rec);
-  let w_tail = fs.watch_async_with(&d1199_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
+  let w_tail = fs.watch_async_with(&d1199_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await.unwrap();
   let (mut rx_tail, _u_tail) = watch_rx(&w_tail);
 
   wait_ready(&w_mid).await;
@@ -116,6 +118,8 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -124,7 +128,7 @@ async fn linux_inotify_rewatch_during_pending_unwatch_pruning_keeps_emitting_eve
   rec2.dispose();
   tokio::time::timeout(Duration::from_secs(5), drop2_rx).await.expect("timed out waiting for second recursive subscriber drop").unwrap();
 
-  let w_unwatch_re = fs.watch_async_with(&d1150_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
+  let w_unwatch_re = fs.watch_async_with(&d1150_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await.unwrap();
   let (mut rx_unwatch_re, _u_unwatch_re) = watch_rx(&w_unwatch_re);
   wait_ready(&w_unwatch_re).await;
 
@@ -153,7 +157,7 @@ async fn interleaved_multi_cookie_renames_preserve_watch_maps_and_event_delivery
   dir.create_dir("root/beta_0/nested");
 
   let root_url = dir_url(&dir, "root/");
-  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   #[cfg(target_os = "linux")]
   let baseline_wd = count_inotify_watches();
@@ -278,7 +282,7 @@ async fn canon_dir_cache_eviction_past_4096_dirs_stays_bounded_and_delivers_even
   let pol_fs = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::ALL)).unwrap();
 
   let root_url = dir_url(&dir, "");
-  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
 
   #[cfg(target_os = "linux")]
   let baseline_wd = count_inotify_watches();
@@ -352,7 +356,7 @@ async fn linux_inotify_wd_reuse_during_deferred_step_unwatch_keeps_active_watche
     dir.create_dir(format!("tree/d{i:04}"));
   }
 
-  let unrelated = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "unrelated/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let unrelated = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "unrelated/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   let baseline_wd = count_inotify_watches();
 
   let (drop_tx, drop_rx) = oneshot::channel();
@@ -367,6 +371,8 @@ async fn linux_inotify_wd_reuse_during_deferred_step_unwatch_keeps_active_watche
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -385,7 +391,7 @@ async fn linux_inotify_wd_reuse_during_deferred_step_unwatch_keeps_active_watche
     let new_rel = format!("fresh/moved_{idx:04}");
     let new_path = dir.join(&new_rel);
     std::fs::rename(&old_path, &new_path).unwrap();
-    let w = fs.watch_async_with(dir_url(&dir, &format!("{new_rel}/")), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
+    let w = fs.watch_async_with(dir_url(&dir, &format!("{new_rel}/")), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await.unwrap();
     let (rx, unsub) = watch_rx(&w);
     moved_watchers.push((idx, new_rel, w, rx, unsub));
   }
@@ -426,7 +432,7 @@ async fn linux_interleaved_directory_renames_pair_all_cookies_without_duplicate_
     dir.create_dir(format!("root/d{i}/nested"));
   }
 
-  let mut wh = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
   let baseline_wd = count_inotify_watches();
 
   let barrier = Arc::new(Barrier::new(4));
@@ -553,6 +559,8 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -567,11 +575,11 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
   // Register (a) a brand-new nested recursive watch on s00/child/, and
   // (b) a non-recursive watch immediately upgraded to recursive on s01/child/.
   // Both execute in drain_control() before the next deferred step_watch slice runs.
-  let w_child = fs.watch_async_with(dir_url(&dir, "root/moved_in/s00/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_child = fs.watch_async_with(dir_url(&dir, "root/moved_in/s00/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_child, _u_child) = watch_rx(&w_child);
 
-  let w_upgrade_nonrec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await.unwrap();
-  let w_upgrade_rec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_upgrade_nonrec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await.unwrap();
+  let w_upgrade_rec = fs.watch_async_with(dir_url(&dir, "root/moved_in/s01/child/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_upgrade, _u_upgrade) = watch_rx(&w_upgrade_rec);
 
   let _ = r1_tx.send(());
@@ -642,7 +650,7 @@ async fn linux_nested_recursive_watch_during_pending_watch_traversal_delivers_ev
   std::fs::rename(dir.join("staging/moved_in_2"), dir.join("root/moved_in_2")).unwrap();
   tokio::time::timeout(Duration::from_secs(5), p2_rx).await.expect("timed out waiting for phase 2 pauser").unwrap();
 
-  let w_mid = fs.watch_async_with(dir_url(&dir, "root/moved_in_2/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_mid = fs.watch_async_with(dir_url(&dir, "root/moved_in_2/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_mid, _u_mid) = watch_rx(&w_mid);
 
   let _ = r2_tx.send(());
@@ -706,7 +714,7 @@ async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
   }
   dir.create_dir("fail_tree");
 
-  let mut live = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "live_parent/live/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut live = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "live_parent/live/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   let baseline_wd = count_inotify_watches();
 
   // Move unwatched live_parent/ under fail_tree/ so fail_tree/moved_parent/live aliases
@@ -717,7 +725,7 @@ async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
   // moved_parent/live reuses live's existing wd (0 new wds), and the 2nd child nY hits ENOSPC.
   let quota_guard = MaxOsWatchesGuard::set(4);
 
-  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, mode: WatchMode::Native, ..Default::default() }));
   let (err_tx, err_rx) = oneshot::channel();
   let err_tx = std::sync::Mutex::new(Some(err_tx));
   let _err_unsub = w_fail.on_error(move |err| {
@@ -747,7 +755,7 @@ async fn linux_enospc_rollback_preserves_reused_watch_descriptors() {
   live.expect(WatchEventKind::Create, "/live_parent/live/still_alive.txt").await;
 
   // Rolled-back fail_tree must be cleanly watchable again (not stuck in os_dirs).
-  let mut retry = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut retry = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "fail_tree/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
   dir.write_file("fail_tree/after_rollback.txt", "ok");
   retry.expect(WatchEventKind::Create, "/fail_tree/after_rollback.txt").await;
 
@@ -793,6 +801,8 @@ async fn linux_ancestor_recursive_watch_during_nested_burst_queueing_preserves_p
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -803,7 +813,7 @@ async fn linux_ancestor_recursive_watch_during_nested_burst_queueing_preserves_p
   tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
 
   // Register an ancestor recursive watch on root/ while root/nested/ has queued pending_watch entries.
-  let w_ancestor = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_ancestor = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_ancestor, _u_ancestor) = watch_rx(&w_ancestor);
 
   let _ = resume_tx.send(());
@@ -838,7 +848,7 @@ async fn linux_deleted_and_recreated_nested_recursive_root_descends_on_ancestor_
   let dir = TempDir::new_canonical("fs-recreated-nested-rec-root");
   dir.create_dir("root/nested/old_sub");
 
-  let mut nested = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/nested/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut nested = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/nested/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
   dir.write_file("root/nested/old_sub/init.txt", "init");
   nested.expect(WatchEventKind::Create, "/root/nested/old_sub/init.txt").await;
 
@@ -850,7 +860,7 @@ async fn linux_deleted_and_recreated_nested_recursive_root_descends_on_ancestor_
   // Recreate the nested root with subdirectories before adding an ancestor recursive watch.
   dir.create_dir("root/nested/recreated/deep");
 
-  let mut ancestor = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut ancestor = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   dir.write_file("root/nested/recreated/deep/probe.txt", "ok");
   ancestor.expect(WatchEventKind::Create, "/root/nested/recreated/deep/probe.txt").await;
@@ -876,8 +886,8 @@ async fn linux_step_watch_enospc_notifies_affected_watcher_and_preserves_unrelat
     dir.create_dir(format!("staging/burst_a/d{i}"));
   }
 
-  let mut wa = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_a/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
-  let mut wb = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_b/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wa = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_a/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, mode: WatchMode::Native, ..Default::default() }).await;
+  let mut wb = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root_b/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   let (err_tx, err_rx) = oneshot::channel();
   let err_tx = std::sync::Mutex::new(Some(err_tx));
@@ -919,7 +929,7 @@ async fn linux_recreated_dir_restores_watch_on_add_while_old_handle_open() {
   let dir = TempDir::new_canonical("fs-recreated-dir-restore-on-add");
   dir.create_dir("target");
 
-  let mut w1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut w1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   dir.write_file("target/before.txt", "1");
   w1.expect(WatchEventKind::Create, "/target/before.txt").await;
 
@@ -929,7 +939,7 @@ async fn linux_recreated_dir_restores_watch_on_add_while_old_handle_open() {
   dir.create_dir("target");
 
   // Adding a second watcher on the same root must restore the OS inotify watch.
-  let mut w2 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut w2 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "target/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   dir.write_file("target/after.txt", "2");
   w2.expect(WatchEventKind::Create, "/target/after.txt").await;
   w1.expect(WatchEventKind::Create, "/target/after.txt").await;
@@ -955,7 +965,7 @@ async fn linux_stale_dir_replacement_at_max_os_watches_succeeds_1_for_1() {
     dir.create_dir("other");
     let target_url = dir_url(&dir, "parent/target/");
 
-    let mut w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+    let mut w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive, ..Default::default() }).await;
     assert_eq!(count_inotify_watches(), initial_wd + 1, "recursive={recursive}: expected 1 active watch");
 
     // Rename unwatched parent/ so parent/target/ becomes a new inode without emitting events on target/.
@@ -964,10 +974,10 @@ async fn linux_stale_dir_replacement_at_max_os_watches_succeeds_1_for_1() {
 
     // Hold exact cap = 1: 1-for-1 replacement of stale parent/target/ must succeed, while adding a new path must still fail.
     let quota_guard = MaxOsWatchesGuard::set(1);
-    let mut w2 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+    let mut w2 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive, ..Default::default() }).await;
     assert_eq!(count_inotify_watches(), initial_wd + 1, "recursive={recursive}: 1-for-1 refresh must keep watch count at cap");
 
-    let w_extra = Arc::new(Watcher::new(dir_url(&dir, "other/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }));
+    let w_extra = Arc::new(Watcher::new(dir_url(&dir, "other/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, mode: WatchMode::Native, ..Default::default() }));
     let (err_tx, err_rx) = oneshot::channel();
     let err_tx = std::sync::Mutex::new(Some(err_tx));
     let _err_unsub = w_extra.on_error(move |err| {
@@ -1033,13 +1043,15 @@ async fn linux_stale_dir_refresh_failure_rolls_back_probe_wd() {
           true
         }))),
         recursive: false,
+
+        ..Default::default()
       },
     )
     .await;
     let pauser_wd = count_inotify_watches();
 
     let target_url = dir_url(&dir, "parent/target/");
-    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
     assert_eq!(count_inotify_watches(), pauser_wd + 1);
 
     dir.write_file("pauser/pause.txt", "1");
@@ -1049,7 +1061,7 @@ async fn linux_stale_dir_refresh_failure_rolls_back_probe_wd() {
     std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
     dir.create_dir("parent/target");
 
-    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }));
     let (err_tx, err_rx) = oneshot::channel();
     let err_tx = std::sync::Mutex::new(Some(err_tx));
     let _err_unsub = w2.on_error(move |err| {
@@ -1086,14 +1098,14 @@ async fn linux_stale_dir_refresh_failure_rolls_back_probe_wd() {
     dir.create_dir("parent/target");
     let target_url = dir_url(&dir, "parent/target/");
 
-    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
     assert_eq!(count_inotify_watches(), initial_wd + 1);
 
     std::fs::rename(dir.join("parent"), dir.join("parent_old")).unwrap();
     dir.create_dir("parent/target/sub");
 
     let quota_guard = MaxOsWatchesGuard::set(1);
-    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+    let w2 = Arc::new(Watcher::new(target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, mode: WatchMode::Native, ..Default::default() }));
     let (err_tx, err_rx) = oneshot::channel();
     let err_tx = std::sync::Mutex::new(Some(err_tx));
     let _err_unsub = w2.on_error(move |err| {
@@ -1134,7 +1146,7 @@ async fn linux_stale_dir_replacement_before_upgrade_restores_watch_and_descends(
     dir.create_dir("parent/target");
     let target_url = dir_url(&dir, "parent/target/");
 
-    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
     dir.write_file("parent/target/before.txt", "1");
     non_rec.expect(WatchEventKind::Create, "/parent/target/before.txt").await;
 
@@ -1143,7 +1155,7 @@ async fn linux_stale_dir_replacement_before_upgrade_restores_watch_and_descends(
     dir.create_dir("parent/target/nested");
 
     // Upgrading the existing non-recursive watch to recursive must probe and replace the stale wd and descend.
-    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
     assert_eq!(count_inotify_watches(), initial_wd + 2, "expected refreshed root + nested watch descriptors");
 
     dir.write_file("parent/target/root_after.txt", "2");
@@ -1165,13 +1177,13 @@ async fn linux_stale_dir_replacement_before_upgrade_restores_watch_and_descends(
     let ancestor_url = dir_url(&dir, "outer/ancestor/");
     let target_url = dir_url(&dir, "outer/ancestor/target/");
 
-    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
-    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
+    let mut non_rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
 
     std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
     dir.create_dir("outer/ancestor/target/nested");
 
-    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut rec = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
     dir.write_file("outer/ancestor/target/root_after.txt", "2");
     rec.expect(WatchEventKind::Create, "/outer/ancestor/target/root_after.txt").await;
@@ -1204,7 +1216,7 @@ async fn linux_stale_dir_replacement_before_new_subdir_watch_under_recursive_anc
     let ancestor_url = dir_url(&dir, "outer/ancestor/");
     let sub_url = dir_url(&dir, "outer/ancestor/sub/");
 
-    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
     dir.write_file("outer/ancestor/sub/before.txt", "1");
     ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
 
@@ -1213,7 +1225,7 @@ async fn linux_stale_dir_replacement_before_new_subdir_watch_under_recursive_anc
     dir.create_dir("outer/ancestor/sub/nested");
 
     // Adding a brand-new watch on outer/ancestor/sub/ must probe and replace the stale wd.
-    let mut sub = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).await;
+    let mut sub = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive, ..Default::default() }).await;
 
     dir.write_file("outer/ancestor/sub/after.txt", "2");
     sub.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
@@ -1249,8 +1261,8 @@ async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descen
     let ancestor_url = dir_url(&dir, "outer/ancestor/");
     let sub_url = dir_url(&dir, "outer/ancestor/sub/");
 
-    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
-    let mut sub1 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut ancestor = WatchHarness::start_exclusive(&fs, &ancestor_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
+    let mut sub1 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
     dir.write_file("outer/ancestor/sub/before.txt", "1");
     sub1.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
     ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/before.txt").await;
@@ -1258,7 +1270,7 @@ async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descen
     std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
     dir.create_dir("outer/ancestor/sub/nested");
 
-    let mut sub2 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut sub2 = WatchHarness::start_exclusive(&fs, &sub_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
     dir.write_file("outer/ancestor/sub/after.txt", "2");
     sub2.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
     ancestor.expect(WatchEventKind::Create, "/outer/ancestor/sub/after.txt").await;
@@ -1285,10 +1297,10 @@ async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descen
     let keep_nonrec_url = dir_url(&dir, "outer/root/keep_nonrec/");
     let deleted_url = dir_url(&dir, "outer/root/deleted/");
 
-    let mut root1 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
-    let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
-    let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
-    let deleted = WatchHarness::start_exclusive(&fs, &deleted_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut root1 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
+    let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
+    let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
+    let deleted = WatchHarness::start_exclusive(&fs, &deleted_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
 
     dir.write_file("outer/root/before.txt", "1");
     root1.expect(WatchEventKind::Create, "/outer/root/before.txt").await;
@@ -1299,7 +1311,7 @@ async fn linux_stale_restore_preserves_recursive_ancestor_and_independent_descen
     dir.create_dir("outer/root/keep_nonrec");
 
     // Adding a non-recursive watch on `outer/root/` triggers stale restore with `!effective_rec`.
-    let mut root2 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+    let mut root2 = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
 
     dir.write_file("outer/root/after.txt", "2");
     root2.expect(WatchEventKind::Create, "/outer/root/after.txt").await;
@@ -1340,7 +1352,7 @@ async fn linux_overlapping_recursive_upgrade_during_multi_root_burst_drains_and_
   let pause_tx = std::sync::Mutex::new(Some(pause_tx));
   let resume_rx = std::sync::Mutex::new(Some(resume_rx));
 
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, ..Default::default() }).await;
   let mut n0 = WatchHarness::start_exclusive(
     &fs,
     &dir_url(&dir, "root/n0/"),
@@ -1358,16 +1370,18 @@ async fn linux_overlapping_recursive_upgrade_during_multi_root_burst_drains_and_
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
-  let mut n1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/n1/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut n1 = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/n1/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   std::fs::rename(dir.join("staging/burst"), dir.join("root/n0/burst")).unwrap();
   tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for burst pauser").unwrap();
 
   // Upgrade existing non-recursive watch on `root/` to recursive while `pending_watch` is populated.
-  let w_up = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_up = fs.watch_async_with(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_up, _u_up) = watch_rx(&w_up);
 
   let _ = resume_tx.send(());
@@ -1440,10 +1454,12 @@ async fn linux_stale_recovery_drains_only_stale_subtree_and_preserves_unrelated_
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
-  let mut unrelated = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "unrelated/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut unrelated = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "unrelated/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   std::fs::rename(dir.join("staging/stale_burst"), dir.join("outer/stale/stale_burst")).unwrap();
   tokio::time::timeout(Duration::from_secs(5), pause_rx).await.expect("timed out waiting for stale burst pauser").unwrap();
@@ -1453,7 +1469,7 @@ async fn linux_stale_recovery_drains_only_stale_subtree_and_preserves_unrelated_
   std::fs::rename(dir.join("outer"), dir.join("outer_old")).unwrap();
   dir.create_dir("outer/stale/fresh_sub");
 
-  let w_stale2 = fs.watch_async_with(dir_url(&dir, "outer/stale/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await.unwrap();
+  let w_stale2 = fs.watch_async_with(dir_url(&dir, "outer/stale/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   let (mut rx_stale2, _u_stale2) = watch_rx(&w_stale2);
 
   let _ = resume_tx.send(());
@@ -1523,6 +1539,8 @@ async fn linux_watch_tree_enospc_rollback_restores_drained_pending_subtrees() {
         true
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -1534,7 +1552,7 @@ async fn linux_watch_tree_enospc_rollback_restores_drained_pending_subtrees() {
   // Allow just enough watches for `root/` + a few drained pending dirs before hitting ENOSPC mid-batch.
   let quota_guard = MaxOsWatchesGuard::set(active_before_cap + 4);
 
-  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }));
+  let w_fail = Arc::new(Watcher::new(dir_url(&dir, "root/"), WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, mode: WatchMode::Native, ..Default::default() }));
   let (err_tx, err_rx) = oneshot::channel();
   let err_tx = std::sync::Mutex::new(Some(err_tx));
   let _err_unsub = w_fail.on_error(move |err| {
@@ -1603,7 +1621,7 @@ async fn linux_watch_tree_and_step_watch_concurrent_mutations_drop_zero_events()
   });
 
   let tree_url = dir_url(&dir, "tree/");
-  let mut wh = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
   stop_tree.store(true, Ordering::Release);
   mutator.join().unwrap();
 

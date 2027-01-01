@@ -3,12 +3,12 @@ use super::{
   io_util::{Op, classify_io, denied, io_err},
   ops::stat_sync,
 };
-use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
+use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, WatchMode, Watcher, error::fserr, is_temporary_file};
 use cordis_core::{FastMap as FastHashMap, FastSet as FastHashSet, lock::lock};
 #[cfg(not(target_os = "linux"))]
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
+use notify::RecommendedWatcher;
 use notify::{
-  Event, EventKind,
+  Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher as NotifyWatcher,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
 };
 use std::{
@@ -345,6 +345,9 @@ struct Subscriber {
   root: PathBuf,
   is_file: bool,
   recursive: bool,
+  mode: WatchMode,
+  poll_interval_ms: Option<u64>,
+  using_poll: bool,
   target_file: Option<OsString>,
   filter: Option<CompiledWatchFilter>,
   conf: Option<ConfinedRoot>,
@@ -606,8 +609,9 @@ pub(in crate::local) fn watch_path_with_root(
   let (base_dir, target_file) =
     if is_file { (resolved.parent().ok_or_else(|| FsError::invalid_path(Some(u.clone()), "no parent"))?, resolved.file_name().map(OsStr::to_os_string)) } else { (resolved.as_path(), None) };
   let root = if conf.is_some() { base_dir.to_path_buf() } else { std::fs::canonicalize(base_dir).map_err(map_io)? };
-  let (filter, debounce) = (watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(watcher.options().debounce_ms.unwrap_or(50)));
-  let recursive = watcher.options().recursive;
+  let opts = watcher.options();
+  let (filter, debounce) = (opts.filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(opts.debounce_ms.unwrap_or(50)));
+  let (recursive, mode, poll_interval_ms) = (opts.recursive, opts.mode, opts.poll_interval_ms);
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let sub = Subscriber {
     id: 0,
@@ -617,6 +621,9 @@ pub(in crate::local) fn watch_path_with_root(
     root,
     is_file,
     recursive,
+    mode,
+    poll_interval_ms,
+    using_poll: false,
     target_file,
     filter,
     conf,

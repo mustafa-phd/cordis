@@ -1,4 +1,4 @@
-use super::os_watch::OsWatchTable;
+use super::os_watch::{OsWatchTable, PollWatchTable};
 use super::*;
 
 type PathBucket = crate::watcher::WatchBucket<Subscriber>;
@@ -11,6 +11,7 @@ struct SubLoc {
 
 struct HubWorker {
   os_watches: OsWatchTable,
+  poll_watches: PollWatchTable,
   by_root: FastHashMap<PathBuf, PathBucket>,
   by_id: FastHashMap<u64, SubLoc>,
   due_heap: BinaryHeap<Reverse<(Instant, u64)>>,
@@ -23,9 +24,10 @@ struct HubWorker {
 }
 
 impl HubWorker {
-  fn new(os_watches: OsWatchTable, shutdown: Arc<AtomicBool>, pending_registers: Arc<Mutex<Vec<Subscriber>>>, pending_removals: Arc<Mutex<Vec<u64>>>) -> Self {
+  fn new(os_watches: OsWatchTable, poll_watches: PollWatchTable, shutdown: Arc<AtomicBool>, pending_registers: Arc<Mutex<Vec<Subscriber>>>, pending_removals: Arc<Mutex<Vec<u64>>>) -> Self {
     Self {
       os_watches,
+      poll_watches,
       by_root: FastHashMap::default(),
       by_id: FastHashMap::default(),
       due_heap: BinaryHeap::new(),
@@ -90,11 +92,19 @@ impl HubWorker {
     } else {
       None
     };
-    if let Some(sub) = removed {
+    let (using_poll, poll_interval_ms) = if let Some(sub) = removed {
+      let info = (sub.using_poll, sub.poll_interval_ms);
       LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
       drop(sub);
+      info
+    } else {
+      (false, None)
+    };
+    if using_poll {
+      self.poll_watches.remove(&loc.root, loc.recursive, poll_interval_ms);
+    } else {
+      self.remove_os_watch(&loc.root, loc.recursive);
     }
-    self.remove_os_watch(&loc.root, loc.recursive);
   }
 
   fn step_seeding(&mut self) {
@@ -123,7 +133,22 @@ impl HubWorker {
         continue;
       };
       let os_rec = sub.os_recursive();
-      if let Err(e) = self.os_watches.add(&sub.root, os_rec) {
+      let reg_res = match sub.mode {
+        WatchMode::Poll => {
+          sub.using_poll = true;
+          self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms)
+        }
+        WatchMode::Native => self.os_watches.add(&sub.root, os_rec),
+        WatchMode::Auto => match self.os_watches.add(&sub.root, os_rec) {
+          Ok(()) => Ok(()),
+          Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
+            sub.using_poll = true;
+            self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms)
+          }
+          Err(e) => Err(e),
+        },
+      };
+      if let Err(e) = reg_res {
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         drop(sub);
         w.emit_error(notify_err(e, w.url()));
@@ -134,10 +159,14 @@ impl HubWorker {
         sub.seed_slice(&w, &self.shutdown, SEED_SLICE_DIRS);
       }
       if self.shutdown.load(Ordering::Acquire) || w.is_closed() || sub.hub_released.load(Ordering::Acquire) {
-        let root = sub.root.clone();
+        let (root, using_poll, poll_interval_ms) = (sub.root.clone(), sub.using_poll, sub.poll_interval_ms);
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         drop(sub);
-        self.remove_os_watch(&root, os_rec);
+        if using_poll {
+          self.poll_watches.remove(&root, os_rec, poll_interval_ms);
+        } else {
+          self.remove_os_watch(&root, os_rec);
+        }
         continue;
       }
       let (id, root, more_seed) = (sub.id, sub.root.clone(), sub.has_pending_seed());
@@ -261,13 +290,59 @@ impl HubWorker {
     if paths.is_empty() {
       return;
     }
-    let (mut seen, mut dead) = (FastHashSet::default(), Vec::new());
+    let (mut seen, mut dead, mut matched) = (FastHashSet::default(), Vec::new(), Vec::new());
     for p in &paths {
-      let msg = format!("inotify watch limit reached while watching {}", p.display());
-      self.visit_matching_path(p, 0, &mut seen, &mut dead, |w| {
-        w.emit_error(fserr(FsErrorCode::Busy, w.url(), msg.clone()));
+      let mut cur: Option<&Path> = Some(p.as_path());
+      let mut depth = 0usize;
+      while let Some(anc) = cur {
+        if let Some(bucket) = self.by_root.get(anc) {
+          let slices: [&[Subscriber]; 2] = if depth <= 1 { [&bucket.direct, &bucket.recursive] } else { [&[], &bucket.recursive] };
+          for slice in slices {
+            for sub in slice {
+              if sub.using_poll || !seen.insert(sub.id) {
+                continue;
+              }
+              if sub.alive().is_some() {
+                matched.push((sub.id, p.clone()));
+              } else {
+                dead.push(sub.id);
+              }
+            }
+          }
+        }
+        cur = anc.parent();
+        depth += 1;
+      }
+    }
+    for (id, p) in matched {
+      let Some(loc) = self.by_id.get(&id) else { continue };
+      let (root, os_rec, idx) = (loc.root.clone(), loc.recursive, loc.idx);
+      let (w, mode, poll_interval_ms) = {
+        let Some(sub) = self.by_root.get(&root).and_then(|b| (if os_rec { &b.recursive } else { &b.direct }).get(idx)) else { continue };
+        let Some(w) = sub.alive() else {
+          dead.push(id);
+          continue;
+        };
+        if sub.using_poll {
+          continue;
+        }
+        (w, sub.mode, sub.poll_interval_ms)
+      };
+      if mode == WatchMode::Auto {
+        match self.poll_watches.add(&root, os_rec, poll_interval_ms) {
+          Ok(()) => {
+            if let Some(sub) = self.by_root.get_mut(&root).and_then(|b| b.vec_mut(os_rec).get_mut(idx)) {
+              sub.using_poll = true;
+            }
+            self.remove_os_watch(&root, os_rec);
+          }
+          Err(e) => w.emit_error(notify_err(e, w.url())),
+        }
+      } else {
+        let msg = format!("inotify watch limit reached while watching {}", p.display());
+        w.emit_error(fserr(FsErrorCode::Busy, w.url(), msg));
         w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None });
-      });
+      }
     }
     self.prune_dead(dead);
   }
@@ -467,8 +542,10 @@ impl LocalWatchHub {
         let pending_registers = Arc::new(Mutex::new(Vec::new()));
         let pending_removals = Arc::new(Mutex::new(Vec::new()));
         let (ctx, cov_flag, cov_state, csh) = (tx.clone(), Arc::clone(&overflow_flag), Arc::clone(&overflow_state), Arc::clone(&shutdown));
+        let (ptx, pov_flag, pov_state, psh) = (tx.clone(), Arc::clone(&overflow_flag), Arc::clone(&overflow_state), Arc::clone(&shutdown));
         let os_watches = OsWatchTable::start(ctx, cov_flag, cov_state, csh).map_err(map_n)?;
-        let worker = HubWorker::new(os_watches, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
+        let poll_watches = PollWatchTable::new(ptx, pov_flag, pov_state, psh);
+        let worker = HubWorker::new(os_watches, poll_watches, Arc::clone(&shutdown), Arc::clone(&pending_registers), Arc::clone(&pending_removals));
         std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(&rx, &overflow_flag, &overflow_state)).map_err(map_io)?;
         let epoch = hub.next_epoch;
         hub.next_epoch = epoch.wrapping_add(1);

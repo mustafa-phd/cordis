@@ -2146,7 +2146,7 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
   let w_root_rec = fs.watch("memory:///").unwrap();
   let w_dir_nr = fs.watch_with("memory:///dir/", nonrec.clone()).unwrap();
   let w_dir_rec = fs.watch("memory:///dir/").unwrap();
-  let w_dir_filt = fs.watch_with("memory:///dir/", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: None, recursive: false }).unwrap();
+  let w_dir_filt = fs.watch_with("memory:///dir/", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: None, recursive: false, ..Default::default() }).unwrap();
   let w_exact_nr = fs.watch_with("memory:///dir/exact.txt", nonrec.clone()).unwrap();
 
   let (mut rx_root_nr, _u1) = watch_rx(&w_root_nr);
@@ -2256,8 +2256,8 @@ async fn memory_fs_non_recursive_watch_and_prefix_hub() {
 #[tokio::test]
 async fn memory_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   let fs = mounted_mem();
-  let nonrec = WatchOptions { debounce_ms: None, filter: None, recursive: false };
-  let nonrec_filt = WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false };
+  let nonrec = WatchOptions { debounce_ms: None, filter: None, recursive: false, ..Default::default() };
+  let nonrec_filt = WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false, ..Default::default() };
 
   // 1. Non-recursive root self-events (including with a WatchFilter configured).
   fs.mkdir_all("memory:///self_watch/target").await.unwrap();

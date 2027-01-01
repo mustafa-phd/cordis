@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use url::Url;
 
-const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true };
+const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, mode: cordis_fs::WatchMode::Auto, poll_interval_ms: None };
 
 #[cfg(unix)]
 fn run_unprivileged_self_test(exact_test: &str) {
@@ -338,7 +338,9 @@ async fn local_watcher_events_filtering_and_policy_confinement() {
   dir.mkdir("allowed");
   dir.mkdir("denied");
   let confined = local_fs().with_intercept(FsIntercept::allow(dir.url("allowed/").as_str(), FsPermissionSet::ALL)).unwrap();
-  let mut wh = WatchHarness::start(&confined, &dir.url("allowed/"), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), recursive: true }).await;
+  let mut wh =
+    WatchHarness::start(&confined, &dir.url("allowed/"), WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), recursive: true, ..Default::default() })
+      .await;
 
   let assert_allowed = |e: &WatchEvent| {
     let s = e.url.as_str();
@@ -869,7 +871,8 @@ async fn cross_mount_local_rename_partial_file_cleanup_and_empty_dir() {
 #[tokio::test]
 async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering() {
   let dir = TestDir::new("watch-fifo-debounce");
-  let mut wh = WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None, recursive: true }).await;
+  let mut wh =
+    WatchHarness::start(&confined_local_fs(&dir.url(""), FsPermissionSet::ALL), &dir.url(""), WatchOptions { debounce_ms: Some(25), filter: None, recursive: true, ..Default::default() }).await;
   dir.write("first.txt", "1");
   for i in 0..300 {
     dir.write("hot.txt", format!("v{i}"));
@@ -899,7 +902,7 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
   let mut fwh = WatchHarness::start(
     &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
     &fdir.url(""),
-    WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])), recursive: true },
+    WatchOptions { debounce_ms: Some(15), filter: Some(WatchFilter::Patterns(vec!["src/**".into()])), recursive: true, ..Default::default() },
   )
   .await;
   for i in 0..100 {
@@ -938,6 +941,8 @@ async fn local_watcher_fifo_debounce_compaction_and_excluded_subtree_filtering()
         is_dir || rel.ends_with(".txt")
       }))),
       recursive: true,
+
+      ..Default::default()
     },
   )
   .await;
@@ -1176,7 +1181,7 @@ async fn local_watcher_bounded_seeding_prompt_startup_and_depth_limit() {
   let mut fwh = WatchHarness::start(
     &confined_local_fs(&fdir.url(""), FsPermissionSet::ALL),
     &fdir.url(""),
-    WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])), recursive: true },
+    WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["included/**".into()])), recursive: true, ..Default::default() },
   )
   .await;
   std::fs::remove_dir(fdir.join("excluded/a/b/c")).unwrap();
@@ -2789,7 +2794,7 @@ async fn local_fs_non_recursive_watch_and_parity() {
   dir.write("single.txt", "v1");
 
   let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
-  let mut wh_nr = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut wh_nr = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   let mut wh_rec = WatchHarness::start(&fs, &dir.url(""), W10).await;
 
   // 1. Nested grandchild write must be ignored by non-recursive watcher, delivered to recursive watcher.
@@ -2829,7 +2834,7 @@ async fn local_fs_non_recursive_watch_and_parity() {
   wh_rec.dispose();
 
   // 4. Exact file watch parity with recursive: false.
-  let mut wh_file = WatchHarness::start(&fs, &dir.url("single.txt"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut wh_file = WatchHarness::start(&fs, &dir.url("single.txt"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   dir.write("single.txt", "v2");
   let ev = next_matching_event(&mut wh_file.rx, Duration::from_secs(3), |_| {}, |e| e.url.as_str().ends_with("/single.txt")).await;
   assert!(ev.is_some(), "expected event for single-file watch with recursive: false");
@@ -2840,8 +2845,8 @@ async fn local_fs_non_recursive_watch_and_parity() {
 async fn local_fs_watcher_parity_self_events_same_name_and_recursive_mkdir() {
   let dir = TestDir::new("watch-parity");
   let fs = local_fs();
-  let nonrec = WatchOptions { debounce_ms: Some(10), filter: None, recursive: false };
-  let nonrec_filt = WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false };
+  let nonrec = WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() };
+  let nonrec_filt = WatchOptions { debounce_ms: Some(10), filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), recursive: false, ..Default::default() };
 
   // 1. Non-recursive root self-events (including with a WatchFilter configured).
   dir.mkdir("self_target");
@@ -3138,6 +3143,8 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
           true
         }))),
         recursive: true,
+
+        ..Default::default()
       },
     )
     .await;
@@ -3167,6 +3174,8 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
           true
         }))),
         recursive: true,
+
+        ..Default::default()
       },
     )
     .await;
@@ -3179,7 +3188,7 @@ async fn local_watcher_idle_disposal_debounce_flush_and_overflow() {
   // 3. Events flush accurately at a debounce deadline > 50ms.
   {
     let dir = TestDir::new("watch-debounce-flush");
-    let mut wh = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(120), filter: None, recursive: true }).await;
+    let mut wh = WatchHarness::start(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(120), filter: None, recursive: true, ..Default::default() }).await;
     let wrote_at = std::time::Instant::now();
     dir.write("debounced.txt", "v1");
     dir.write("debounced.txt", "v2");
