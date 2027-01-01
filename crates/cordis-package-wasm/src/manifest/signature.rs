@@ -403,8 +403,22 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   if expected.digest != env.body.artifact_digest {
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
-  let target_path = expected.name.map(str::trim).filter(|s| !s.is_empty()).or_else(|| expected.manifest_name.map(str::trim).filter(|s| !s.is_empty()));
+  let expected_name = expected.name.map(str::trim).filter(|s| !s.is_empty());
+  let manifest_name = expected.manifest_name.map(str::trim).filter(|s| !s.is_empty());
+  let signed_plugin_name = env.body.plugin_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+  let target_path = expected_name.or(manifest_name);
   let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+  if let Some(signed_name) = signed_plugin_name
+    && Some(signed_name) != target_path
+  {
+    resolve_wasm_plugin_key(store, &env.key_id, Some(signed_name), now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+  }
+  if expected.manifest_digest.is_some()
+    && let Some(m_name) = manifest_name
+    && Some(m_name) != target_path
+  {
+    resolve_wasm_plugin_key(store, &env.key_id, Some(m_name), now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+  }
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {
     let key = verified_sig_cache_key(env);
@@ -424,6 +438,13 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   check_validity_window_at(env.key_id, env.body.not_before, env.body.expires_at, now_unix_secs)?;
   if let Some(exp) = expected.name.filter(|&e| env.body.plugin_name.as_deref() != Some(e)) {
     return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
+  }
+  if expected.name.is_none()
+    && let Some(m_name) = manifest_name
+    && let Some(signed_name) = signed_plugin_name
+    && signed_name != m_name
+  {
+    return Err(WasmHostError::PluginNameMismatch { expected: m_name.to_owned(), actual: env.body.plugin_name.clone() });
   }
   match (env.body.manifest_digest, expected.manifest_digest) {
     (Some(expected_md), Some(actual_md)) if expected_md == actual_md => {}
@@ -481,10 +502,11 @@ pub fn verify_confined_wasm_artifact(
   let fallback_name = expected_name.map(str::trim).filter(|s| !s.is_empty()).or(manifest_name).or(stem_name).unwrap_or("<unknown>");
   reject_unbound_policy_overrides(manifest.as_ref(), &envelope, fallback_name)?;
   let check_md = manifest_digest.filter(|_| envelope.body.manifest_digest.is_some());
+  let trusted_manifest_name = manifest_name.filter(|_| check_md.is_some()).or(stem_name);
   let verified = verify_wasm_envelope_with_precomputed_digest_at(
     trust_store,
     &envelope,
-    ExpectedWasmArtifact { digest, name: expected_name, manifest_name: manifest_name.or(stem_name), manifest_digest: check_md },
+    ExpectedWasmArtifact { digest, name: expected_name, manifest_name: trusted_manifest_name, manifest_digest: check_md },
     now_unix_secs()?,
     None,
   )?;
