@@ -1,5 +1,7 @@
 mod body;
-pub(crate) mod file;
+mod file;
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+pub(crate) mod file_serving;
 mod into;
 
 #[cfg(not(target_arch = "wasm32"))]
