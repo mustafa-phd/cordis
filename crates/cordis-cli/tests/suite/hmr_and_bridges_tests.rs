@@ -239,6 +239,164 @@ if (c3.oNonce !== '' || c3.oAttr !== null || c3.sNonce !== '' || c3.sAttr !== nu
   assert!(out.status.success(), "node CSP nonce check failed:\n{}", String::from_utf8_lossy(&out.stderr));
 }
 #[cfg(feature = "hmr")]
+#[test]
+fn hmr_client_preserves_csp_nonce_on_swapped_stylesheets() {
+  let js = include_str!("../../assets/hmr_client.js");
+  assert!(js.contains("nx.nonce = ln") && js.contains("nx.setAttribute('nonce', ln)"));
+  let node_script = r#"
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+function runSwapCase({ currentScript, linkNonce, linkAttrNonce, triggerSecondSwap }) {
+  const listeners = new Map();
+  const inserted = [];
+  class MockLink {
+    constructor(href, nonce, attrNonce) {
+      this.tagName = 'LINK';
+      this.dataset = {};
+      this.attrs = { rel: 'stylesheet', href };
+      if (attrNonce !== undefined && attrNonce !== null) this.attrs.nonce = attrNonce;
+      this.nonce = nonce || '';
+      this.href = href;
+      this.parentNode = null;
+      this.onload = null;
+      this.onerror = null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.children.indexOf(this);
+      return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    cloneNode() {
+      // Simulate real browser behavior: attributes are cloned, internal [[CryptographicNonce]] IDL property is NOT copied.
+      const c = new MockLink(this.attrs.href, '', this.getAttribute('nonce'));
+      c.attrs = { ...this.attrs };
+      c.dataset = { ...this.dataset };
+      c.nonce = '';
+      return c;
+    }
+  }
+  const head = {
+    children: [],
+    insertBefore(node, ref) {
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+      node.parentNode = this;
+      // Record nonce state AT insertion time (when the browser performs CSP enforcement).
+      inserted.push({
+        href: node.href,
+        nonceAtInsert: node.nonce,
+        attrAtInsert: node.getAttribute('nonce'),
+        node,
+      });
+      // Simulate browser nonce-hiding after insertion: clear content attribute while retaining IDL property.
+      if (Object.prototype.hasOwnProperty.call(node.attrs, 'nonce')) node.attrs.nonce = '';
+      return node;
+    },
+    removeChild(node) {
+      const idx = this.children.indexOf(node);
+      if (idx >= 0) this.children.splice(idx, 1);
+      node.parentNode = null;
+    },
+  };
+  const initialLink = new MockLink('/styles/app.css', linkNonce, linkAttrNonce);
+  initialLink.parentNode = head;
+  head.children.push(initialLink);
+  class MockEventSource {
+    constructor() {}
+    addEventListener(type, fn) { listeners.set(type, fn); }
+    close() {}
+  }
+  const win = { addEventListener() {}, removeEventListener() {}, location: { href: 'http://localhost:3000/', origin: 'http://localhost:3000', reload() {} } };
+  const doc = {
+    currentScript,
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === 'link[rel="stylesheet"]') return head.children.slice();
+      return [];
+    },
+    body: { appendChild() {} },
+  };
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    EventSource: MockEventSource,
+    URL,
+  });
+  vm.runInContext(code, ctx);
+  const onCssUpdate = listeners.get('css-update');
+  if (typeof onCssUpdate !== 'function') throw new Error('missing css-update listener');
+  onCssUpdate({ data: JSON.stringify({ event: { href: '/styles/app.css', timestamp_ms: 1001 } }) });
+  if (triggerSecondSwap) {
+    inserted[0].node.onload();
+    onCssUpdate({ data: JSON.stringify({ event: { href: '/styles/app.css', timestamp_ms: 1002 } }) });
+  }
+  return inserted.map(({ href, nonceAtInsert, attrAtInsert }) => ({ href, nonceAtInsert, attrAtInsert }));
+}
+// 1. Original <link> IDL nonce is preferred over currentScript nonce (even when content attribute was stripped to ''),
+//    and survives repeated hot swaps after onload.
+const r1 = runSwapCase({
+  currentScript: { src: 'http://localhost:3000/hmr/client.js', nonce: 'script-nonce-1' },
+  linkNonce: 'link-nonce-1',
+  linkAttrNonce: '',
+  triggerSecondSwap: true,
+});
+if (
+  r1.length !== 2 ||
+  r1[0].nonceAtInsert !== 'link-nonce-1' || r1[0].attrAtInsert !== 'link-nonce-1' ||
+  r1[1].nonceAtInsert !== 'link-nonce-1' || r1[1].attrAtInsert !== 'link-nonce-1'
+) {
+  throw new Error('Case 1 failed: ' + JSON.stringify(r1));
+}
+// 2. Fallback to currentScript IDL nonce when original <link> has no nonce.
+const r2 = runSwapCase({
+  currentScript: { src: 'http://localhost:3000/hmr/client.js', nonce: 'script-nonce-2' },
+  linkNonce: '',
+  linkAttrNonce: null,
+  triggerSecondSwap: false,
+});
+if (r2.length !== 1 || r2[0].nonceAtInsert !== 'script-nonce-2' || r2[0].attrAtInsert !== 'script-nonce-2') {
+  throw new Error('Case 2 failed: ' + JSON.stringify(r2));
+}
+// 3. Original <link> content attribute nonce is preferred over currentScript nonce when IDL property is empty.
+const r3 = runSwapCase({
+  currentScript: { src: 'http://localhost:3000/hmr/client.js', nonce: 'script-nonce-3' },
+  linkNonce: '',
+  linkAttrNonce: 'link-attr-3',
+  triggerSecondSwap: false,
+});
+if (r3.length !== 1 || r3[0].nonceAtInsert !== 'link-attr-3' || r3[0].attrAtInsert !== 'link-attr-3') {
+  throw new Error('Case 3 failed: ' + JSON.stringify(r3));
+}
+// 4. Fallback to currentScript attribute nonce when original <link> has no nonce and script IDL nonce is absent.
+const r4 = runSwapCase({
+  currentScript: { src: 'http://localhost:3000/hmr/client.js', getAttribute(k) { return k === 'nonce' ? 'script-attr-4' : null; } },
+  linkNonce: '',
+  linkAttrNonce: null,
+  triggerSecondSwap: false,
+});
+if (r4.length !== 1 || r4[0].nonceAtInsert !== 'script-attr-4' || r4[0].attrAtInsert !== 'script-attr-4') {
+  throw new Error('Case 4 failed: ' + JSON.stringify(r4));
+}
+// 5. Neither <link> nor currentScript has a nonce -> no nonce applied.
+const r5 = runSwapCase({
+  currentScript: { src: 'http://localhost:3000/hmr/client.js' },
+  linkNonce: '',
+  linkAttrNonce: null,
+  triggerSecondSwap: false,
+});
+if (r5.length !== 1 || r5[0].nonceAtInsert !== '' || r5[0].attrAtInsert !== null) {
+  throw new Error('Case 5 failed: ' + JSON.stringify(r5));
+}
+"#;
+  let js_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
+  let out = std::process::Command::new("node").args(["-e", node_script]).arg(&js_path).output().expect("execute node to verify swapCss CSP nonce");
+  assert!(out.status.success(), "node swapCss CSP nonce check failed:\n{}", String::from_utf8_lossy(&out.stderr));
+}
+#[cfg(feature = "hmr")]
 crate::common::mt_test!(wasm_reload_compile_failure_and_settle_rollback, async {
   let dir = TestProject::new("lifecycle");
   let wasm_path = dir.path().join("counter.wasm");

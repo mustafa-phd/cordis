@@ -232,6 +232,14 @@
       const raw = typeof l.getAttribute === 'function' ? l.getAttribute('href') : l.href
       if (!raw || ncss(raw) !== t || !l.parentNode) continue
       const nx = l.cloneNode(false)
+      const ln =
+        (typeof l.nonce === 'string' && l.nonce) ||
+        (typeof l.getAttribute === 'function' && l.getAttribute('nonce')) ||
+        sn
+      if (ln) {
+        nx.nonce = ln
+        if (typeof nx.setAttribute === 'function') nx.setAttribute('nonce', ln)
+      }
       if (nx.dataset) nx.dataset.cordisHmrPending = '1'
       nx.href = bust(raw, ts)
       ;(function (o, n) {
