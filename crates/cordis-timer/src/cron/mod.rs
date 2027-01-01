@@ -62,7 +62,6 @@ pub(crate) fn check_utc_offset(off: i32) -> Result<i32, CronError> {
   (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")))
 }
 
-#[cfg(feature = "cron-tz")]
 pub(crate) fn cron_err(msg: String) -> CronError {
   CronError(msg)
 }
