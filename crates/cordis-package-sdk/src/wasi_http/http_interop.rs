@@ -103,7 +103,7 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
       if let Some(scheme) = &req.scheme {
         uri_parts.scheme = Some(::http::uri::Scheme::try_from(scheme)?);
       } else if !req.path_with_query.is_empty() {
-        uri_parts.scheme = Some(::http::uri::Scheme::HTTP);
+        return Err(HttpError::Other(String::from("missing URI scheme for request with authority and path")));
       }
       uri_parts.authority = Some(authority.parse().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")))?);
     }

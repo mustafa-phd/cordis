@@ -1873,19 +1873,19 @@ fn wasi_http_interop_utf8_headers_and_authority_form_uris() {
   assert_eq!(schemeless_std.uri(), "service.internal:8080");
   assert_eq!(Request::try_from(schemeless_std).expect("round-trip scheme-less authority"), schemeless_req);
 
-  // 4. Partial URI with authority and non-empty path/query but no explicit scheme defaults to `http`.
+  // 4. Partial URI with authority and non-empty path/query but no explicit scheme must be rejected (no silent HTTP downgrade).
   let partial_req = Request::get("/v1/items?page=2&sort=asc").authority("api.example.com:8080");
-  let partial_std = std_http::Request::try_from(partial_req).expect("authority+path without scheme -> http::Request");
-  assert_eq!(partial_std.uri(), "http://api.example.com:8080/v1/items?page=2&sort=asc");
-  assert_eq!(partial_std.uri().scheme(), Some(&std_http::uri::Scheme::HTTP));
-  assert_eq!(partial_std.uri().authority().map(|a| a.as_str()), Some("api.example.com:8080"));
-  assert_eq!(partial_std.uri().path_and_query().map(|pq| pq.as_str()), Some("/v1/items?page=2&sort=asc"));
-  let partial_back = Request::try_from(partial_std).expect("round-trip partial URI");
-  assert_eq!((partial_back.scheme_ref(), partial_back.authority_str(), partial_back.path_with_query()), (Some(&Scheme::Http), Some("api.example.com:8080"), "/v1/items?page=2&sort=asc"));
+  assert!(matches!(std_http::Request::try_from(partial_req), Err(HttpError::Other(ref msg)) if msg.contains("scheme")));
 
   let partial_root = Request::post("/").authority("service.internal");
-  let partial_root_std = std_http::Request::try_from(partial_root).expect("authority+/ without scheme -> http::Request");
-  assert_eq!(partial_root_std.uri(), "http://service.internal/");
+  assert!(matches!(std_http::Request::try_from(partial_root), Err(HttpError::Other(ref msg)) if msg.contains("scheme")));
+
+  // Explicit HTTP/HTTPS schemes with authority + path still convert and round-trip cleanly.
+  let explicit_http = Request::get("/v1/items?page=2&sort=asc").scheme(Scheme::Http).authority("api.example.com:8080");
+  let explicit_http_std = std_http::Request::try_from(explicit_http).expect("explicit http authority+path -> http::Request");
+  assert_eq!(explicit_http_std.uri(), "http://api.example.com:8080/v1/items?page=2&sort=asc");
+  let explicit_back = Request::try_from(explicit_http_std).expect("round-trip explicit HTTP URI");
+  assert_eq!((explicit_back.scheme_ref(), explicit_back.authority_str(), explicit_back.path_with_query()), (Some(&Scheme::Http), Some("api.example.com:8080"), "/v1/items?page=2&sort=asc"));
 
   // Invalid authority still fails cleanly even on partial URIs.
   assert!(matches!(std_http::Request::try_from(Request::get("/v1").authority("bad host")), Err(HttpError::Other(_))));
@@ -1921,10 +1921,9 @@ fn wasi_http_interop_scheme_without_authority_status_bounds_and_authority_query_
     assert_eq!(Response::try_from(std_resp).expect("round-trip valid status").status_code(), ok_status);
   }
 
-  // 3. Authority URIs with query strings (`?query` without leading `/`) convert and round-trip cleanly.
+  // 3. Authority URIs with query strings (`?query` without leading `/`) reject missing scheme and convert cleanly with explicit scheme.
   let auth_query_no_scheme = Request::get("?foo=bar&n=1").authority("api.example.com:8080");
-  let auth_query_std = std_http::Request::try_from(auth_query_no_scheme).expect("authority + ?query without scheme");
-  assert_eq!(auth_query_std.uri(), "http://api.example.com:8080/?foo=bar&n=1");
+  assert!(matches!(std_http::Request::try_from(auth_query_no_scheme), Err(HttpError::Other(ref msg)) if msg.contains("scheme")));
 
   let auth_query_https = Request::get("?foo=bar").scheme(Scheme::Https).authority("api.example.com");
   let auth_query_https_std = std_http::Request::try_from(auth_query_https).expect("authority + ?query with https scheme");
