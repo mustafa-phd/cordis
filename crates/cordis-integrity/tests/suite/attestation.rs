@@ -3065,3 +3065,162 @@ fn slsa_provenance_rejects_future_started_on_without_finished_on() {
   let env_err = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, too_early_now, None, artifact, &policy).unwrap_err();
   assert!(matches!(env_err, IntegrityError::PolicyViolation(ref msg) if msg.contains("metadata.startedOn")));
 }
+
+#[test]
+fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
+  use cordis_integrity::{
+    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
+    verify_slsa_vsa_v1_at,
+  };
+
+  let key_a = kp(190);
+  let key_b = kp(191);
+  let untrusted = kp(192);
+  let mut store = TrustStore::new();
+  let kid_a = store.insert_with_window_and_roles(key_a.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let kid_b = store.insert_with_window_and_roles(key_b.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.add_delegation(PathDelegation::new("team-a", KeyRoles::WASM_PLUGIN, vec![kid_a], vec!["plugins/team-a/*".into()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("team-b", KeyRoles::WASM_PLUGIN, vec![kid_b], vec!["plugins/team-b/*".into()], false).unwrap()).unwrap();
+
+  let now = 1_700_000_500u64;
+  let artifact = b"multisig-delegated-plugin-artifact";
+  let prov_policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
+  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
+
+  let make_prov_stmt = |subject: ResourceDescriptor| {
+    let mut stmt = sample_slsa_statement(artifact);
+    stmt.subject = vec![subject];
+    let meta = stmt.predicate.run_details.metadata.as_mut().unwrap();
+    meta.started_on = Some("2023-11-14T22:19:00Z".to_owned());
+    meta.finished_on = Some("2023-11-14T22:20:00Z".to_owned());
+    stmt
+  };
+  let make_vsa_stmt = |subject: ResourceDescriptor| {
+    InTotoStatement::new(
+      vec![subject],
+      SLSA_VSA_V1_PREDICATE_TYPE,
+      SlsaVerificationSummaryV1 {
+        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+        time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
+        resource_uri: Some("https://cordis.dev/releases/plugins/team-b/pkg.wasm".to_owned()),
+        policy: None,
+        input_attestations: Vec::new(),
+        verification_result: SlsaVerificationResult::Passed,
+        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+        dependency_levels: BTreeMap::new(),
+        slsa_version: Some("1.0".to_owned()),
+      },
+    )
+  };
+  let cosign_stmt = |stmt_a: DsseEnvelope, stmt_b: DsseEnvelope| {
+    let mut env = stmt_a;
+    env.signatures.extend(stmt_b.signatures);
+    env
+  };
+
+  // 1. Co-signed Provenance & VSA with [sig(Key A), sig(Key B)] for plugins/team-b/pkg.wasm:
+  //    subject_name = None matches subject_name = Some(...) and returns kid_b, independent of order.
+  let team_b_subject = ResourceDescriptor::with_blake3("plugins/team-b/pkg.wasm", blake3_hash(artifact));
+  let prov_stmt = make_prov_stmt(team_b_subject.clone());
+  let prov_a = DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &prov_stmt).unwrap();
+  let prov_b = DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &prov_stmt).unwrap();
+  let prov_ab = cosign_stmt(prov_a.clone(), prov_b.clone());
+  let prov_ba = cosign_stmt(prov_b.clone(), prov_a.clone());
+
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_ab, &store, KeyRoles::WASM_PLUGIN, now, Some("plugins/team-b/pkg.wasm"), artifact, &prov_policy).unwrap().0, kid_b);
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_ba, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
+
+  let vsa_stmt = make_vsa_stmt(team_b_subject);
+  let vsa_a = DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &vsa_stmt).unwrap();
+  let vsa_b = DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &vsa_stmt).unwrap();
+  let vsa_ab = cosign_stmt(vsa_a.clone(), vsa_b.clone());
+  let vsa_ba = cosign_stmt(vsa_b.clone(), vsa_a.clone());
+
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, Some("plugins/team-b/pkg.wasm"), artifact, &vsa_policy).unwrap().0, kid_b);
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ba, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
+
+  // 2. Prepended differently-scoped signature DoS attempt (untrusted + Key A prepended ahead of Key B).
+  let prov_untrusted = DsseEnvelope::sign_statement_deterministic(untrusted.secret_key(), &prov_stmt).unwrap();
+  let mut prov_dos = prov_untrusted;
+  prov_dos.signatures.extend(prov_a.signatures.clone());
+  prov_dos.signatures.extend(prov_b.signatures.clone());
+  assert_eq!(verify_slsa_provenance_v1_at(&prov_dos, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_b);
+
+  let vsa_untrusted = DsseEnvelope::sign_statement_deterministic(untrusted.secret_key(), &vsa_stmt).unwrap();
+  let mut vsa_dos = vsa_untrusted;
+  vsa_dos.signatures.extend(vsa_a.signatures);
+  vsa_dos.signatures.extend(vsa_b.signatures);
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_dos, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_b);
+
+  // 3. Neither signer delegated to decoded subject path -> UnauthorizedTargetPath (matching Some(...)).
+  let team_c_subject = ResourceDescriptor::with_blake3("plugins/team-c/pkg.wasm", blake3_hash(artifact));
+  let unauth_prov_stmt = make_prov_stmt(team_c_subject.clone());
+  let unauth_prov =
+    cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unauth_prov_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unauth_prov_stmt).unwrap());
+  let expected_unauth = IntegrityError::UnauthorizedTargetPath { key_id: kid_a, role: KeyRoles::WASM_PLUGIN, target_path: "plugins/team-c/pkg.wasm".into() };
+  assert_eq!(verify_slsa_provenance_v1_at(&unauth_prov, &store, KeyRoles::WASM_PLUGIN, now, Some("plugins/team-c/pkg.wasm"), artifact, &prov_policy).unwrap_err(), expected_unauth);
+  assert_eq!(verify_slsa_provenance_v1_at(&unauth_prov, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap_err(), expected_unauth);
+
+  let unauth_vsa_stmt = make_vsa_stmt(team_c_subject);
+  let unauth_vsa =
+    cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unauth_vsa_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unauth_vsa_stmt).unwrap());
+  assert_eq!(verify_slsa_vsa_v1_at(&unauth_vsa, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap_err(), expected_unauth);
+
+  // Corrupted second signature from authorized Key B still fails with UnauthorizedTargetPath from Key A.
+  let mut bad_second_sig = prov_ab.clone();
+  bad_second_sig.signatures[1].sig = "AAAA".to_owned();
+  assert_eq!(
+    verify_slsa_provenance_v1_at(&bad_second_sig, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid_a, role: KeyRoles::WASM_PLUGIN, target_path: "plugins/team-b/pkg.wasm".into() })
+  );
+
+  // 4. Unnamed subject (subject.name == None): rejected under active delegations, accepted on unrestricted store.
+  let mut unnamed_subject = ResourceDescriptor::with_blake3("plugins/team-b/pkg.wasm", blake3_hash(artifact));
+  unnamed_subject.name = None;
+  let unnamed_prov_stmt = make_prov_stmt(unnamed_subject.clone());
+  let unnamed_prov = cosign_stmt(
+    DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unnamed_prov_stmt).unwrap(),
+    DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unnamed_prov_stmt).unwrap(),
+  );
+  let expected_unnamed = IntegrityError::UnauthorizedTargetPath { key_id: kid_a, role: KeyRoles::WASM_PLUGIN, target_path: String::new() };
+  assert_eq!(verify_slsa_provenance_v1_at(&unnamed_prov, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap_err(), expected_unnamed);
+
+  let unnamed_vsa_stmt = make_vsa_stmt(unnamed_subject);
+  let unnamed_vsa =
+    cosign_stmt(DsseEnvelope::sign_statement_deterministic(key_a.secret_key(), &unnamed_vsa_stmt).unwrap(), DsseEnvelope::sign_statement_deterministic(key_b.secret_key(), &unnamed_vsa_stmt).unwrap());
+  assert_eq!(verify_slsa_vsa_v1_at(&unnamed_vsa, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap_err(), expected_unnamed);
+
+  let mut unrestricted_store = TrustStore::new();
+  unrestricted_store.insert_with_window_and_roles(key_a.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
+  assert_eq!(verify_slsa_provenance_v1_at(&unnamed_prov, &unrestricted_store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap().0, kid_a);
+  assert_eq!(verify_slsa_vsa_v1_at(&unnamed_vsa, &unrestricted_store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid_a);
+
+  // 5. Forged/unauthenticated malformed-JSON payload is rejected before JSON decoding.
+  let forged_env = DsseEnvelope::sign_deterministic(untrusted.secret_key(), IN_TOTO_PAYLOAD_TYPE, b"not-valid-json{{{").unwrap();
+  let untrusted_kid = untrusted.public_key().key_id();
+  assert_eq!(verify_slsa_provenance_v1_at(&forged_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::UntrustedKey(untrusted_kid)));
+  assert_eq!(verify_slsa_vsa_v1_at(&forged_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(IntegrityError::UntrustedKey(untrusted_kid)));
+
+  let mut tampered_env = DsseEnvelope::sign_deterministic(key_a.secret_key(), IN_TOTO_PAYLOAD_TYPE, b"{\"valid\":true}").unwrap();
+  tampered_env.payload = "bm90LXZhbGlkLWpzb257e3s=".to_owned();
+  assert_eq!(verify_slsa_provenance_v1_at(&tampered_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::VerificationFailed));
+  assert_eq!(verify_slsa_vsa_v1_at(&tampered_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(IntegrityError::VerificationFailed));
+
+  // 6. Ledger-anchored callers inherit the fix automatically.
+  #[cfg(feature = "ledger")]
+  {
+    use cordis_integrity::{IntegrityLedger, anchor_verified_slsa_provenance, anchor_verified_slsa_vsa};
+    let mut ledger = IntegrityLedger::new();
+    let (p_kid, _, e0) = anchor_verified_slsa_provenance(&mut ledger, &prov_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap();
+    assert_eq!(p_kid, kid_b);
+    assert_eq!(e0.seq, 0);
+    let (v_kid, _, e1) = anchor_verified_slsa_vsa(&mut ledger, &vsa_ab, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap();
+    assert_eq!(v_kid, kid_b);
+    assert_eq!(e1.seq, 1);
+  }
+}

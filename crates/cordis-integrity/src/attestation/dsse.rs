@@ -174,30 +174,43 @@ impl DsseEnvelope {
     MlDsa65Signature::try_from_slice(&raw)
   }
 
-  fn verify_signatures<'a>(&self, mut resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
-    self.validate_bounds()?;
-    if self.signatures.is_empty() {
-      return Err(IntegrityError::VerificationFailed);
-    }
-    let payload = self.decode_payload()?;
-    let pae = dsse_pae(&self.payload_type, &payload);
+  fn scan_signatures<'a>(
+    sigs: &[DsseSignature], pae: &[u8], mut resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool,
+  ) -> Result<(usize, Blake3Hash), IntegrityError> {
     let mut first_err: Option<IntegrityError> = None;
-    for s in &self.signatures {
+    for (idx, s) in sigs.iter().enumerate() {
       let mut step = || -> Result<Blake3Hash, IntegrityError> {
         let kid = Blake3Hash::from_hex(&s.keyid)?;
         let pk = resolve(&kid)?;
         let sig = Self::decode_signature(&s.sig)?;
-        pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT)?;
+        pk.verify_strict(pae, &sig, DSSE_ML_DSA_65_CONTEXT)?;
         Ok(kid)
       };
       match step() {
-        Ok(kid) => return Ok((kid, payload)),
+        Ok(kid) => return Ok((idx, kid)),
         Err(e) => {
           let _ = first_err.get_or_insert(e);
         }
       }
     }
     Err(if collapse_err { IntegrityError::VerificationFailed } else { first_err.unwrap_or(IntegrityError::VerificationFailed) })
+  }
+
+  fn verify_signatures_indexed<'a>(
+    &self, resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool,
+  ) -> Result<(usize, Blake3Hash, Vec<u8>, Vec<u8>), IntegrityError> {
+    self.validate_bounds()?;
+    if self.signatures.is_empty() {
+      return Err(IntegrityError::VerificationFailed);
+    }
+    let payload = self.decode_payload()?;
+    let pae = dsse_pae(&self.payload_type, &payload);
+    let (idx, kid) = Self::scan_signatures(&self.signatures, &pae, resolve, collapse_err)?;
+    Ok((idx, kid, payload, pae))
+  }
+
+  fn verify_signatures<'a>(&self, resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_signatures_indexed(resolve, collapse_err).map(|(_, kid, payload, _)| (kid, payload))
   }
 
   pub fn verify_with_key(&self, pk: &MlDsa65PublicKey) -> Result<Vec<u8>, IntegrityError> {
@@ -213,8 +226,17 @@ impl DsseEnvelope {
     self.verify_with_trust_store_for_role_and_path_at(store, required_role, None, now_unix_secs)
   }
 
-  pub(super) fn verify_with_trust_store_for_role_without_path_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
-    self.verify_signatures(|kid| store.resolve_key_for_role_unchecked_path_at(kid, required_role, now_unix_secs), false)
+  pub(super) fn verify_with_trust_store_for_role_without_path_at(
+    &self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64,
+  ) -> Result<(usize, Blake3Hash, Vec<u8>, Vec<u8>), IntegrityError> {
+    self.verify_signatures_indexed(|kid| store.resolve_key_for_role_unchecked_path_at(kid, required_role, now_unix_secs), false)
+  }
+
+  pub(super) fn verify_remaining_signatures_for_role_and_path_at(
+    &self, start_idx: usize, pae: &[u8], store: &TrustStore, required_role: KeyRoles, target_path: Option<&str>, now_unix_secs: u64,
+  ) -> Result<Blake3Hash, IntegrityError> {
+    let remaining = self.signatures.get(start_idx..).unwrap_or(&[]);
+    Self::scan_signatures(remaining, pae, |kid| store.resolve_key_for_role_opt_path_at(kid, required_role, target_path, now_unix_secs), false).map(|(_, kid)| kid)
   }
 
   pub fn verify_with_trust_store_for_role_and_path_at(
