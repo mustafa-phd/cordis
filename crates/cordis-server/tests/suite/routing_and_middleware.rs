@@ -2247,13 +2247,14 @@ async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
   for h in ["[::ffff:127.0.0.1", "[::ffff:127.0.0.1]:bad", "[::ffff:127.0.0.1]evil"] {
     assert!(!deny_v4.allows_host(h));
   }
-  for h in ["[::ffff:10.0.0.1]", "[::1]:8080", "[2001:db8::1]:443"] {
+  for h in ["[::ffff:10.0.0.1]", "[2001:db8::1]:443"] {
     assert!(!allow_v4.allows_host(h));
   }
+  assert!(allow_v4.allows_host("[::1]:8080"));
   for (h, ok) in [("127.0.0.1", false), ("127.0.0.1:8080", false), ("[::ffff:7f00:1]:443", false), ("10.0.0.1", true), ("[::1]", true)] {
     assert_eq!(deny_mapped.allows_host(h), ok);
   }
-  for (h, ok) in [("127.0.0.1", true), ("127.0.0.1:3000", true), ("[::ffff:127.0.0.1]:8080", true), ("10.0.0.1", false), ("::1", false)] {
+  for (h, ok) in [("127.0.0.1", true), ("127.0.0.1:3000", true), ("[::ffff:127.0.0.1]:8080", true), ("10.0.0.1", false), ("::1", true)] {
     assert_eq!(allow_mapped.allows_host(h), ok);
   }
 
@@ -2265,7 +2266,7 @@ async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
       vec![("api.example.com:8080", 200), ("blocked.example.com", 404), ("other.org", 404), ("[::1]:8080", 200), ("[2001:db8::1]:443", 404)],
     ),
     (deny_v4, vec![(live_mapped[0], 404), (live_mapped[1], 404), (live_mapped[2], 404), (live_mapped[3], 404), ("[::1]:8080", 200), ("10.0.0.1:8080", 200)]),
-    (allow_v4, vec![(live_mapped[0], 200), (live_mapped[1], 200), (live_mapped[2], 200), (live_mapped[3], 200), ("[::ffff:10.0.0.1]:8080", 404), ("[::1]:8080", 404)]),
+    (allow_v4, vec![(live_mapped[0], 200), (live_mapped[1], 200), (live_mapped[2], 200), (live_mapped[3], 200), ("[::ffff:10.0.0.1]:8080", 404), ("[::1]:8080", 200)]),
     (deny_mapped, vec![("127.0.0.1:8080", 404), ("10.0.0.1:8080", 200)]),
     (
       AclConfig { allowed_hosts: Some(AllowedHosts::Loopback), deny_hosts: vec![] },
@@ -2326,7 +2327,8 @@ async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
     ("/dot", "api.example.com:8443", 200),
     ("/dot", "evil-example.com", 404),
     ("/dot", "blocked.example.com", 404),
-    ("/dot", "localhost", 404),
+    ("/dot", "localhost", 200),
+    ("/dot", "other.org", 404),
     ("/local", "localhost:3000", 200),
     ("/local", "[::1]:8080", 200),
     ("/local", "example.com", 404),

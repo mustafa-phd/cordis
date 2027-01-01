@@ -351,6 +351,8 @@ impl Http {
           && c.cache_store.is_none() =>
       {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
+        crate::settings::validate_http2_options(c.http2_initial_stream_window_size, c.http2_initial_connection_window_size, c.http2_max_frame_size)
+          .map_err(|(path, msg)| HttpError::config_error(format!("{path}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
         let (h, ad, shared_base, replay) =

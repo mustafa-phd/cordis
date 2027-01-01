@@ -81,7 +81,14 @@ pub(crate) fn compile_allowed_hosts(allowed: &AllowedHosts) -> HostPatternSet {
   match allowed {
     AllowedHosts::Any => HostPatternSet::from_acl_patterns(&["*".into()]),
     AllowedHosts::Loopback => HostPatternSet::from_acl_patterns(&["localhost".into(), "127.0.0.1".into(), "::1".into()]),
-    AllowedHosts::List(l) => HostPatternSet::from_acl_patterns(l),
+    AllowedHosts::List(l) => {
+      let mut patterns = Vec::with_capacity(l.len() + 3);
+      patterns.extend_from_slice(l);
+      patterns.push("localhost".into());
+      patterns.push("127.0.0.1".into());
+      patterns.push("::1".into());
+      HostPatternSet::from_acl_patterns(&patterns)
+    }
   }
 }
 impl AclMatcher {

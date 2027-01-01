@@ -189,7 +189,9 @@ pub use runtime::response::{
   ResponseRef, ResponseTrailers, Text,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler, typed_middleware};
+pub use server::{
+  FallbackHandle, HttpMiddleware, HttpRoute, OnSendHook, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler, typed_middleware,
+};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 #[cfg(not(target_arch = "wasm32"))]
 pub use {

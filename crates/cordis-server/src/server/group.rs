@@ -181,6 +181,41 @@ impl RouteGroup {
     self.server.prefix_on_error(&self.ctx, self.prefix.as_str(), move |err, req, res| h(err, req.with_scoped_state(state.clone()), res))
   }
 
+  #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
+  pub fn with_cors(self, cfg: crate::middleware::cors::CorsConfig) -> Res<Self> {
+    Ok(self.middleware(crate::middleware::cors::middleware(cfg)?))
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
+  pub fn with_cors_origin<F: Fn(&str, &Request) -> bool + Send + Sync + 'static>(self, cfg: crate::middleware::cors::CorsConfig, predicate: F) -> Res<Self> {
+    Ok(self.middleware(crate::middleware::cors::middleware_with_origin(cfg, predicate)?))
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
+  pub fn with_rate_limit(self, cfg: crate::middleware::rate_limit::RateLimitConfig) -> Self {
+    self.middleware(crate::middleware::rate_limit::middleware(cfg))
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
+  pub fn with_rate_limit_with<E: crate::middleware::rate_limit::KeyExtractor, S: Fn(&Request) -> bool + Send + Sync + 'static>(
+    self, cfg: crate::middleware::rate_limit::RateLimitConfig, extractor: E, skip: S,
+  ) -> Self {
+    self.middleware(crate::middleware::rate_limit::middleware_with(cfg, extractor, skip))
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn with_etag(mut self, cfg: crate::middleware::etag::EtagConfig) -> Self {
+    if cfg.enabled {
+      let hook = crate::middleware::etag::on_send_with_compression(
+        cfg,
+        #[cfg(feature = "compression")]
+        self.server.compression_config().clone(),
+      );
+      self.hooks.on_send.push(hook);
+    }
+    self
+  }
+
   fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes {
     self.register_http_with_hooks(m, p, cb, o, RouteHooks::new())
   }

@@ -474,7 +474,9 @@ impl HttpResponse {
   }
 
   pub async fn text(&self) -> Result<String, HttpError> {
-    Ok(String::from_utf8(self.bytes().await?.into()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    let bytes = self.bytes().await?;
+    let ct = self.headers.get("content-type");
+    Ok(super::charset::decode_response_text(bytes, ct))
   }
 
   #[cfg(feature = "json")]

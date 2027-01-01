@@ -32,6 +32,37 @@ pub(super) fn get_server(ctx: &cordis_core::Context) -> crate::Res<cordis_core::
   ctx.get_named::<crate::Server>("std:server").ok_or_else(|| crate::ServerError::internal("std:server not registered"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn normalize_scope_prefix(prefix: &str) -> Option<String> {
+  let norm = crate::RoutePath::new(prefix);
+  (norm.as_str() != "/").then(|| norm.as_str().trim_end_matches('/').to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+  path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn resolve_server_prefix(ctx: &cordis_core::Context) -> Option<String> {
+  let srv = ctx.get_named::<crate::Server>("std:server")?;
+  let path = srv.resolve_intercept().path?;
+  normalize_scope_prefix(&path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn combine_server_prefix(ctx: &cordis_core::Context, prefix: &str) -> Option<String> {
+  let base = resolve_server_prefix(ctx);
+  let sub = normalize_scope_prefix(prefix);
+  match (base, sub) {
+    (Some(b), Some(s)) => Some(format!("{b}{s}")),
+    (Some(b), None) => Some(b),
+    (None, Some(s)) => Some(s),
+    (None, None) => None,
+  }
+}
+
 pub(crate) fn add_config_schema_fields(mut b: cordis_spec::ObjectBuilder) -> cordis_spec::ObjectBuilder {
   #[cfg(feature = "forwarded")]
   {

@@ -29,6 +29,8 @@ mod oracles_and_concurrency;
 #[cfg(not(target_arch = "wasm32"))]
 mod params_cookies_tracing;
 #[cfg(not(target_arch = "wasm32"))]
+mod parity_regression;
+#[cfg(not(target_arch = "wasm32"))]
 mod payload_slab;
 #[cfg(not(target_arch = "wasm32"))]
 mod perf_and_file_responder;
