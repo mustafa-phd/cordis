@@ -265,8 +265,8 @@ impl TemplateCache {
     (!(targets.is_empty() && waiting.is_empty())).then(|| self.evict_targets(targets, waiting))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(super) fn apply_watch_evict(cache: &std::sync::RwLock<Self>, op: WatchEvict<'_>) -> Option<Vec<TemplateId>> {
-    match op {
+  pub(super) fn apply_watch_evict(cache: &std::sync::RwLock<Self>, op: &WatchEvict<'_>) -> Option<Vec<TemplateId>> {
+    match *op {
       WatchEvict::Paths(keys) => Some(if cordis_core::lock::read(cache).has_paths(keys) { cordis_core::lock::write(cache).evict_paths(keys) } else { Vec::new() }),
       WatchEvict::Dir { prefixes, include_relative, check_first, non_empty } => {
         if check_first {

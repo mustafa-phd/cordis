@@ -48,7 +48,7 @@ pub struct WasiMessagingMessage {
   reservation: HostHeapReservation,
 }
 
-pub(super) fn map_messaging_err(err: MessagingError) -> WitMsgErr {
+fn map_messaging_err(err: MessagingError) -> WitMsgErr {
   match err {
     MessagingError::Timeout => WitMsgErr::Timeout,
     MessagingError::Connection(m) => WitMsgErr::Connection(m),

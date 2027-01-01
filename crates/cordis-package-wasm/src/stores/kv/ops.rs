@@ -29,15 +29,7 @@ impl KvStore {
       Arc::clone(bucket)
     };
     let (rk, rb, res) = {
-      let wguard = if self.inner.has_backends.load(Ordering::Acquire) {
-        match bucket.write_mu.try_lock() {
-          Ok(guard) => Some(guard),
-          Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
-          Err(std::sync::TryLockError::WouldBlock) => None,
-        }
-      } else {
-        None
-      };
+      let wguard = if self.inner.has_backends.load(Ordering::Acquire) { try_lock(&bucket.write_mu) } else { None };
       let can_purge = !self.inner.has_backends.load(Ordering::Acquire) || wguard.is_some();
       let mut g = write(&bucket.data);
       let (rk, rb) = if can_purge && !g.expiry_heap.is_empty() {

@@ -105,6 +105,23 @@ impl From<Blake3Hash> for [u8; BLAKE3_HASH_LEN] {
     h.0
   }
 }
+pub fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
+  s.serialize_str(&hash.to_hex())
+}
+pub fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
+  match hash {
+    Some(h) => s.serialize_str(&h.to_hex()),
+    None => s.serialize_none(),
+  }
+}
+pub fn ser_blake3_hex_slice<S: serde::Serializer>(hashes: &[Blake3Hash], s: S) -> Result<S::Ok, S::Error> {
+  use serde::ser::SerializeSeq;
+  let mut seq = s.serialize_seq(Some(hashes.len()))?;
+  for h in hashes {
+    seq.serialize_element(&h.to_hex())?;
+  }
+  seq.end()
+}
 #[derive(Clone, Default)]
 pub struct Blake3Hasher {
   inner: blake3::Hasher,

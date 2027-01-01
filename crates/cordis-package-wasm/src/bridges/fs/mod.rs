@@ -12,7 +12,9 @@ use crate::{
   {WasmHostError, WasmRpcService, format_capability_denial_with_source},
 };
 use cordis_core::lock::{read, write};
-use cordis_fs::{ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, RemoveOptions, Stats, WriteOptions, WriteSource, assert_location, resolve_path};
+use cordis_fs::{
+  ByteStream, EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, RemoveOptions, Stats, WriteOptions, WriteSource, assert_location, resolve_path, strip_trailing_slash,
+};
 use cordis_integrity::fxhash::FxHashMap;
 use futures_util::StreamExt;
 use std::sync::{Arc, RwLock, atomic::AtomicU64};
@@ -126,19 +128,6 @@ fn ensure_dir_url(mut url: Url) -> Result<Url, WasmHostError> {
     url.path_segments_mut().map_err(|()| WasmHostError::CapabilityDenied("cannot-be-a-base url".to_owned()))?.push("");
   }
   Ok(url)
-}
-fn strip_trailing_slash(url: &Url) -> Url {
-  let mut out = url.clone();
-  let path = out.path();
-  if path.ends_with('/') && path != "/" {
-    let trailing = path.len() - path.trim_end_matches('/').len();
-    if let Ok(mut segs) = out.path_segments_mut() {
-      for _ in 0..trailing {
-        segs.pop_if_empty();
-      }
-    }
-  }
-  out
 }
 fn split_url_parent_leaf(url: &Url) -> Option<(Url, String)> {
   let trimmed = url.path().trim_end_matches('/');

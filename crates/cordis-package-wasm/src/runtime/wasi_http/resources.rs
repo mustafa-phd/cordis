@@ -71,42 +71,32 @@ pub(super) enum ReadyTrailers {
   External(Result<Option<HttpHeaders>, HttpError>),
 }
 pub(super) enum FutureTrailersState {
-  PendingReceiver(WasiHttpTrailersReceiver),
+  Receiver(OneShotFuture<TrailersOutcome>),
   PendingExternal(TrailersFuture),
-  Ready(ReadyTrailers),
+  ReadyExternal(Result<Option<HttpHeaders>, HttpError>),
   Taken,
 }
 impl FutureTrailersState {
   async fn poll_ready(&mut self) {
     // Cancel-safe: borrow `rx` / `fut` in place so dropping during `wasi:io/poll` never loses the result.
     match self {
-      Self::PendingReceiver(rx) => *self = Self::Ready(ReadyTrailers::Receiver(rx.await.unwrap_or(Ok(None)))),
-      Self::PendingExternal(fut) => *self = Self::Ready(ReadyTrailers::External(fut.await)),
-      Self::Ready(_) | Self::Taken => {}
+      Self::Receiver(fut) => fut.poll_ready(|| Ok(None)).await,
+      Self::PendingExternal(fut) => *self = Self::ReadyExternal(fut.await),
+      Self::ReadyExternal(_) | Self::Taken => {}
     }
   }
   pub(super) fn try_take(&mut self) -> Option<Result<ReadyTrailers, ()>> {
     match self {
       Self::Taken => Some(Err(())),
-      Self::PendingReceiver(rx) => match rx.try_recv() {
-        Ok(res) => {
-          *self = Self::Taken;
-          Some(Ok(ReadyTrailers::Receiver(res)))
-        }
-        Err(oneshot::error::TryRecvError::Empty) => None,
-        Err(oneshot::error::TryRecvError::Closed) => {
-          *self = Self::Taken;
-          Some(Ok(ReadyTrailers::Receiver(Ok(None))))
-        }
-      },
+      Self::Receiver(fut) => fut.try_take(|| Ok(None)).map(|res| res.map(ReadyTrailers::Receiver)),
       Self::PendingExternal(fut) => {
         let res = fut.as_mut().now_or_never()?;
         *self = Self::Taken;
         Some(Ok(ReadyTrailers::External(res)))
       }
-      Self::Ready(_) => {
-        if let Self::Ready(res) = std::mem::replace(self, Self::Taken) {
-          Some(Ok(res))
+      Self::ReadyExternal(_) => {
+        if let Self::ReadyExternal(res) = std::mem::replace(self, Self::Taken) {
+          Some(Ok(ReadyTrailers::External(res)))
         } else {
           Some(Err(()))
         }
@@ -431,8 +421,8 @@ impl WasmStoreState {
   }
   pub(super) fn http_incoming_body_finish(&mut self, this: Resource<WasiHttpIncomingBody>) -> wasmtime::Result<Resource<WasiHttpFutureTrailers>> {
     let state = match self.delete_http(this)?.trailers {
-      None => FutureTrailersState::Ready(ReadyTrailers::Receiver(Ok(None))),
-      Some(IncomingTrailers::Receiver(rx)) => FutureTrailersState::PendingReceiver(rx),
+      None => FutureTrailersState::Receiver(OneShotFuture::Ready(Ok(None))),
+      Some(IncomingTrailers::Receiver(rx)) => FutureTrailersState::Receiver(OneShotFuture::Pending(rx)),
       Some(IncomingTrailers::External(fut)) => FutureTrailersState::PendingExternal(fut),
     };
     let budget = self.wasi_http_tasks.budget().clone();

@@ -3916,3 +3916,30 @@ fn trust_store_bound_signer_name_enforced_across_checkpoint_verification_paths()
   let cp_wrong_role = ledger.sign_checkpoint_for_origin_deterministic(k_witness_only.secret_key(), origin_a).unwrap();
   assert!(matches!(cp_wrong_role.verify(&pol_a), Err(IntegrityError::UnauthorizedRole { .. })));
 }
+
+#[cfg(feature = "hash")]
+#[test]
+fn blake3_hex_serde_helpers_serialize_expected_json() {
+  use cordis_integrity::{ser_blake3_hex, ser_blake3_hex_slice, ser_opt_blake3_hex};
+
+  #[derive(serde::Serialize)]
+  struct Sample {
+    #[serde(serialize_with = "ser_blake3_hex")]
+    single: Blake3Hash,
+    #[serde(serialize_with = "ser_opt_blake3_hex")]
+    some: Option<Blake3Hash>,
+    #[serde(serialize_with = "ser_opt_blake3_hex")]
+    none: Option<Blake3Hash>,
+    #[serde(serialize_with = "ser_blake3_hex_slice")]
+    list: Vec<Blake3Hash>,
+  }
+
+  let h1 = blake3_hash(b"alpha");
+  let h2 = blake3_hash(b"beta");
+  let sample = Sample { single: h1, some: Some(h2), none: None, list: vec![h1, h2] };
+  let val = serde_json::to_value(&sample).unwrap();
+  assert_eq!(val["single"], serde_json::Value::String(h1.to_hex()));
+  assert_eq!(val["some"], serde_json::Value::String(h2.to_hex()));
+  assert_eq!(val["none"], serde_json::Value::Null);
+  assert_eq!(val["list"], serde_json::json!([h1.to_hex(), h2.to_hex()]));
+}

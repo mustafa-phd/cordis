@@ -704,7 +704,7 @@ async fn collect_head_nodes(
   check_render_ready(cancel, None)?;
   let Some((h_svc, title)) = head.zip(page_title) else { return Ok(Vec::new()) };
   let page = cordis_ssr::PageInfo::new(path.to_owned(), title).with_response_meta(opts.response.clone());
-  self::render::await_cancellable(h_svc.collect_async_with_options(&page, opts), cancel, None).await
+  render::await_cancellable(h_svc.collect_async_with_options(&page, opts), cancel, None).await
 }
 fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
   let Some(ref ns) = scope.resolve_intercept().namespace else { return Ok((normalize_path(Path::new(raw_path)), None)) };

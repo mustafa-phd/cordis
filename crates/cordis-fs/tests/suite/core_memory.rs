@@ -58,6 +58,16 @@ fn path_and_url_resolution() {
   for bad in ["memory:///a?q=1", "memory:///a#frag", "memory:///a%2fb", "memory:///a%ZZb"] {
     assert_err!(assert_location(&Url::parse(bad).unwrap()), InvalidPath, "expected InvalidPath for {bad}");
   }
+  for (raw, exp) in [
+    ("memory:///workspace/dir/", "memory:///workspace/dir"),
+    ("memory:///workspace/dir///", "memory:///workspace/dir"),
+    ("memory:///workspace/file", "memory:///workspace/file"),
+    ("memory:///", "memory:///"),
+    ("file:///C:/", "file:///C:/"),
+    ("file:///C:/dir/", "file:///C:/dir"),
+  ] {
+    assert_eq!(cordis_fs::strip_trailing_slash(&Url::parse(raw).unwrap()).as_str(), exp, "strip_trailing_slash({raw})");
+  }
 }
 
 #[test]

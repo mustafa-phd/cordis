@@ -10,13 +10,13 @@ pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, R
 use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobExtra, JobState, TimerHandle, VirtualClock, wait_until};
 use super::types::{DrainOutcome, OverlapPolicy, ScheduleError, TimerRemovalReason, emit_removed};
 use crate::{CronSchedule, CustomTrigger};
-use cordis_core::lock::lock;
+use cordis_core::lock::{lock, try_lock};
 use cordis_core::{AbortSubscription, CachePadded, Context, FastMap, FiberState};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tokio::{
   runtime::{Handle as RuntimeHandle, Id as RuntimeId},
@@ -255,14 +255,6 @@ fn spawn_reclaimer_thread(reclaimer: &'static Reclaimer) -> bool {
   std::thread::Builder::new().name("cordis-timer-reclaim".into()).spawn(move || reclaimer_loop(reclaimer)).is_ok()
 }
 
-fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-  match m.try_lock() {
-    Ok(g) => Some(g),
-    Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-    Err(TryLockError::WouldBlock) => None,
-  }
-}
-
 fn enqueue_reclaim(sched: &Arc<Scheduler>, expected_gen: u64) {
   let reclaimer = &*RECLAIMER;
   let drained = {
@@ -366,6 +358,7 @@ pub(super) struct RepeatPlan {
   pub(super) wc_anchored: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum NextSchedule {
   None,
   Delay(Duration, Option<Instant>),
@@ -810,7 +803,7 @@ impl Scheduler {
   /// Idle prune without holding global `SCHEDULERS` across per-runtime locks.
   /// Per-scheduler lock order: `Scheduler::by_name[0..SHARD_COUNT]` -> `Scheduler::fiber_meta[0..SHARD_COUNT]` -> `Shard::inner[0..SHARD_COUNT]`.
   fn prune_if_idle_impl(self: &Arc<Self>, expected_gen: Option<u64>, try_only: bool) -> bool {
-    fn acquire<T>(m: &Mutex<T>, try_only: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    fn acquire<T>(m: &Mutex<T>, try_only: bool) -> Option<MutexGuard<'_, T>> {
       if try_only { try_lock(m) } else { Some(lock(m)) }
     }
     let stale = || self.is_busy() || expected_gen.is_some_and(|g| self.sync.activity_gen.load(Ordering::Acquire) != g);

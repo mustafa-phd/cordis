@@ -31,10 +31,18 @@ pub(crate) use {
 };
 
 pub mod lock {
-  use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+  use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
   #[inline]
   pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+  #[inline]
+  pub fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match m.try_lock() {
+      Ok(g) => Some(g),
+      Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+      Err(TryLockError::WouldBlock) => None,
+    }
   }
   #[inline]
   pub fn into_inner<T>(m: Mutex<T>) -> T {
@@ -47,6 +55,14 @@ pub mod lock {
   #[inline]
   pub fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(PoisonError::into_inner)
+  }
+  #[inline]
+  pub fn try_write<T>(l: &RwLock<T>) -> Option<RwLockWriteGuard<'_, T>> {
+    match l.try_write() {
+      Ok(g) => Some(g),
+      Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+      Err(TryLockError::WouldBlock) => None,
+    }
   }
 }
 

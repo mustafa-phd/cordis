@@ -233,7 +233,7 @@ impl Fiber {
     }
     out
   }
-  pub(super) fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
+  fn finish_mount(&self, fiber_ctx: Context, parent_disposer: ParentDisposer, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>) {
     let (run_ctx, config, rt, mut mount_attach, run_epoch) = if let Some((config, rt)) = fast_loading {
       (fiber_ctx.clone(), config, rt, Some((fiber_ctx, parent_disposer)), 0)
     } else {
@@ -655,7 +655,7 @@ impl Fiber {
       }
     } else {
       let keep_iter = res.iter().map(|(_, _, c)| c).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref()).map(|(_, _, c)| c));
-      let notify = crate::service::BindingChain::reconcile_dependents(keep_iter, self.id(), |retain_deps| {
+      let notify = BindingChain::reconcile_dependents(keep_iter, self.id(), |retain_deps| {
         let mut d = write(&self.inner.data);
         if let Some(c) = d.cold.as_deref_mut() {
           retain_deps(&mut c.dependencies);

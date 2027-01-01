@@ -737,7 +737,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       let mut cap = ByteCapTracker::new(Some(max));
       let mut heap_reservation = store.data().host_heap_budget.empty_reservation();
       let count = objs.len();
-      if count > 0 && !heap_reservation.try_grow(count.saturating_mul(std::mem::size_of::<String>())) {
+      if count > 0 && !heap_reservation.try_grow(count.saturating_mul(size_of::<String>())) {
         ready_ret!(Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),)));
       }
       let mut names = Vec::with_capacity(count);

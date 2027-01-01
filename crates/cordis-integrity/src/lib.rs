@@ -106,7 +106,10 @@ pub use fxhash::{FX_K, FxBuildHasher, FxHasher, fx_hash_ascii_lowercase, fx_hash
 #[cfg(feature = "std")]
 pub use fxhash::{FxHashMap, FxHashSet};
 #[cfg(feature = "hash")]
-pub use hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, blake3_xof_rekey_fill, constant_time_eq_32, constant_time_eq_bytes};
+pub use hash::{
+  BLAKE3_HASH_LEN, Blake3Hash, Blake3HashFlavor, Blake3Hasher, blake3_hash, blake3_xof_rekey_fill, constant_time_eq_32, constant_time_eq_bytes, ser_blake3_hex, ser_blake3_hex_slice,
+  ser_opt_blake3_hex,
+};
 pub use http::{
   HTTP_FIELD_VAL_LUT, decode_percent_strict, decode_percent_strict_cow, decode_percent_strict_into, is_valid_http_field_value, is_valid_http_field_value_bytes, is_valid_http_host,
   is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers,

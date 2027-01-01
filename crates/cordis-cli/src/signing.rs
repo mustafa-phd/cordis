@@ -11,7 +11,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use cordis_fs::{SafeOpenOptions, open_file_leaf_nofollow};
 use cordis_integrity::{
   Blake3Hash, DEFAULT_LEDGER_ORIGIN, IntegrityLedger, KeyRoles, LedgerCheckpoint, LedgerLimits, ML_DSA_65_SECRET_KEY_LEN, MerkleTileStore, MlDsa65Keypair, MlDsa65SecretKey, PosixTileStore,
-  PostcardCodec as _, TrustStore, VerifyPolicy, Zeroizing, tile_inclusion_proof,
+  PostcardCodec as _, TrustStore, VerifyPolicy, Zeroizing, ser_blake3_hex, ser_opt_blake3_hex, tile_inclusion_proof,
   witness::{AddCheckpointRequest, AddCheckpointResponse, MemoryWitnessStore, PosixWitnessStore, TlogWitness, WitnessLogConfig, WitnessStateStore},
 };
 use cordis_package_wasm::{
@@ -34,15 +34,6 @@ const ARGON2_MAX_MEM_KIB: u32 = 262_144;
 const ARGON2_MAX_TIME_COST: u32 = 16;
 const ARGON2_MAX_PARALLELISM: u32 = 16;
 const MAX_PASSPHRASE_BYTES: usize = 4096;
-pub(crate) fn ser_blake3_hex<S: serde::Serializer>(hash: &Blake3Hash, s: S) -> Result<S::Ok, S::Error> {
-  s.serialize_str(&hash.to_hex())
-}
-pub(crate) fn ser_opt_blake3_hex<S: serde::Serializer>(hash: &Option<Blake3Hash>, s: S) -> Result<S::Ok, S::Error> {
-  match hash {
-    Some(h) => s.serialize_str(&h.to_hex()),
-    None => s.serialize_none(),
-  }
-}
 #[derive(Debug, Clone, Serialize)]
 pub struct KeygenOutput {
   pub secret_key_path: PathBuf,

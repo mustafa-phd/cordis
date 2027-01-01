@@ -95,7 +95,7 @@ fn write_sanitized_other(s: &str, kind: SanitizedAttrKind, precharged: usize, ou
     precharged,
     out,
     |buf| {
-      let _ = kind.visit(s, &mut |seg| (cordis_ssr::write_escaped_attr(seg, buf), Ok::<(), std::convert::Infallible>(())).1);
+      let _ = kind.visit(s, &mut |seg| (write_escaped_attr(seg, buf), Ok::<(), std::convert::Infallible>(())).1);
     },
     |out| write_sanitized_slow(s, kind, precharged, out),
   )

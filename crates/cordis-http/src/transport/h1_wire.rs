@@ -300,7 +300,7 @@ pub(super) enum H1Phase<T = ()> {
   ChunkTrailers(T),
 }
 impl<T> H1Phase<T> {
-  pub(super) fn chunked_mut(&mut self) -> Option<&mut T> {
+  fn chunked_mut(&mut self) -> Option<&mut T> {
     match self {
       H1Phase::Body { chunked, .. } => chunked.as_mut(),
       H1Phase::ChunkSize(tr) | H1Phase::ChunkCrLf(tr) | H1Phase::ChunkTrailers(tr) => Some(tr),
