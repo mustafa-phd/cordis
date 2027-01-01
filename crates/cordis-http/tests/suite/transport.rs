@@ -2557,12 +2557,12 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
   let raw = ntex::util::Bytes::from_static(b"native-payload");
   let b_from = RequestBody::from(raw.clone());
   assert!(
-    matches!(b_from, RequestBody::NativeBytes { .. })
+    matches!(b_from, RequestBody::Bytes { .. })
       && b_from.is_replayable()
       && b_from.as_bytes() == Some(b"native-payload")
       && b_from.content_length() == Some(14)
       && b_from.default_content_type().is_none()
-      && format!("{b_from:?}").contains("RequestBody::NativeBytes(14B")
+      && format!("{b_from:?}").contains("RequestBody::Bytes(14B")
   );
   assert_eq!(RequestBody::native_bytes_with_content_type(raw.clone(), "application/octet-stream").default_content_type(), Some("application/octet-stream"));
   #[cfg(feature = "json")]
@@ -2572,12 +2572,12 @@ http_test!(duration_auth_native_body_final_timeout_retry_budget_classifier_and_p
   assert_eq!(RequestBody::form_pairs([("a", "1"), ("b", "2")]).as_bytes(), Some(b"a=1&b=2".as_slice()));
   let ns = RequestBody::native_stream_with_length(stream::iter([Ok(ntex::util::Bytes::from_static(b"hi"))]), Some("text/plain".into()), Some(2));
   assert!(
-    matches!(ns, RequestBody::NativeStream { .. })
+    matches!(ns, RequestBody::Stream { .. })
       && !ns.is_replayable()
       && ns.as_bytes().is_none()
       && ns.content_length() == Some(2)
       && ns.default_content_type() == Some("text/plain")
-      && format!("{ns:?}").contains("RequestBody::NativeStream")
+      && format!("{ns:?}").contains("RequestBody::Stream")
   );
 
   // 3. Echo auth + native body retries & streaming uploads

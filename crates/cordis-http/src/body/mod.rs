@@ -77,9 +77,39 @@ impl CompressionEncoding {
   }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type WireBytes = ntex::util::Bytes;
+#[cfg(target_arch = "wasm32")]
+pub type WireBytes = Bytes;
+
+#[inline]
+pub(crate) fn bytes_to_wire(data: Bytes) -> WireBytes {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    bytes_to_native(data)
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    data
+  }
+}
+
+#[inline]
+pub(crate) fn wire_to_bytes(b: WireBytes) -> Bytes {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    native_to_bytes(b)
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    b
+  }
+}
+
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
+pub(crate) type BoxWireByteStream = Pin<Box<dyn Stream<Item = Result<WireBytes, HttpError>> + Send>>;
 pub type TrailersFuture = Pin<Box<dyn Future<Output = Result<Option<HttpHeaders>, HttpError>> + Send>>;
 
 pub fn ready_trailers(trailers: Option<HttpHeaders>) -> TrailersFuture {

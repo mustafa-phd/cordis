@@ -374,7 +374,7 @@ impl NtexHttpTransport {
     } else {
       let mut h = self.worker_hasher.build_hasher();
       init.unix_socket.as_deref().into_iter().for_each(|p| p.hash(&mut h));
-      init.proxy.as_ref().into_iter().for_each(|p| ((p.scheme, p.port).hash(&mut h), crate::hash_ascii_lower(&p.host, &mut h)).1);
+      init.proxy.as_ref().into_iter().for_each(|p| ((p.scheme(), p.port()).hash(&mut h), crate::hash_ascii_lower(p.host(), &mut h)).1);
       init.dns_resolver.as_ref().into_iter().for_each(|r| r.ptr_id().hash(&mut h));
       crate::hash_ascii_lower(url.scheme(), &mut h);
       url.host_str().into_iter().for_each(|host| crate::hash_ascii_lower(host, &mut h));

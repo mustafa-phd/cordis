@@ -74,7 +74,9 @@ impl CompiledConfig {
       self.headers_auto_dec_ct[idx]
         .get_or_init(|| {
           let mut h = self.headers_auto_dec.clone();
-          h.set_if_absent("content-type", STATIC_CONTENT_TYPES[idx]);
+          if !h.contains("content-type") {
+            h.set_str("content-type", STATIC_CONTENT_TYPES[idx]);
+          }
           h
         })
         .clone(),
@@ -253,7 +255,7 @@ impl Http {
     let c = &mut req_cfg.config;
     let has_fetch_hooks = self.ctx.has_hooks_of::<HttpFetchEvent>();
     let fast_res = match (!has_fetch_hooks).then_some(self.compiled.as_ref().ok()).flatten() {
-      Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true, base.headers_auto_dec.clone(), HeaderPatch::default(), None)),
+      Some(base) if c.is_empty() => Some((None, base.headers_auto_dec.clone(), base.auto_dec, true, HeaderReplay::from(base.headers_auto_dec.clone()))),
       Some(base)
         if c.base_url.is_none()
           && c.proxy.is_none()
@@ -267,33 +269,15 @@ impl Http {
         let touches = c.headers.validate_for_overlay().map_err(|(name, msg)| HttpError::config_error(format!("headers.{name}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
-        let (h, ad, shared_base, r_base, r_auto_ae) = if eff_auto_dec == base.config.effective_auto_decompress() && (ov_headers.is_empty() || !touches) {
-          let mut hdrs = base.headers_auto_dec.clone();
-          let empty_ov = ov_headers.is_empty();
-          if !empty_ov {
-            ov_headers.apply_to_unique(&mut hdrs);
-          }
-          (hdrs, base.auto_dec, empty_ov, base.headers_auto_dec.clone(), None)
-        } else {
-          let mut hdrs = base.headers_raw.clone();
-          ov_headers.apply_to_unique(&mut hdrs);
-          let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
-          (hdrs, ad, false, base.headers_raw.clone(), Some(eff_auto_dec))
-        };
-        Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base, r_base, ov_headers, r_auto_ae))
+        let (h, ad, shared_base, replay) =
+          HeaderReplay::apply_overlay(&base.headers_raw, &base.headers_auto_dec, base.config.effective_auto_decompress(), base.auto_dec, eff_auto_dec, ov_headers, touches);
+        Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base, replay))
       }
       _ => None,
     };
     let cfg_err = |e: ConfigValidationError| HttpError::config_error(e.to_string());
     let (owned_compiled, ov_cfg, mut base_headers, auto_dec, shared_base_headers, mut header_replay) = match fast_res {
-      Some((ov, h, ad, sb, r_base, r_ov, r_ae)) => (
-        None,
-        ov,
-        h,
-        ad,
-        sb,
-        Some(HeaderReplay { base: r_base, overlay: r_ov, auto_ae: r_ae, default_ct: None, content_len: None, removed_cross_origin: false, removed_body_headers: false, removed_content_length: false }),
-      ),
+      Some((ov, h, ad, sb, replay)) => (None, ov, h, ad, sb, Some(replay)),
       None => {
         let o = if req_cfg.config.is_empty() {
           self.compiled.as_ref().map(Arc::clone).map_err(|e| cfg_err(e.clone()))?
@@ -302,16 +286,7 @@ impl Http {
           CompiledConfig::compile(base.merge(&req_cfg.config)).map_err(cfg_err)?
         };
         let (h, ad) = (o.headers_auto_dec.clone(), o.auto_dec);
-        let replay = (!has_fetch_hooks).then(|| HeaderReplay {
-          base: o.headers_auto_dec.clone(),
-          overlay: HeaderPatch::default(),
-          auto_ae: None,
-          default_ct: None,
-          content_len: None,
-          removed_cross_origin: false,
-          removed_body_headers: false,
-          removed_content_length: false,
-        });
+        let replay = (!has_fetch_hooks).then(|| HeaderReplay::from(o.headers_auto_dec.clone()));
         (Some(o), None, h, ad, true, replay)
       }
     };
@@ -320,10 +295,6 @@ impl Http {
     check_abort(req_cfg.signal.as_ref())?;
     let default_ct = body.default_content_type().filter(|_| !base_headers.contains("content-type"));
     let content_len = body.as_bytes().is_none().then(|| body.content_length()).flatten().filter(|_| !base_headers.contains("transfer-encoding"));
-    if let Some(r) = &mut header_replay {
-      r.default_ct = default_ct.map(str::to_owned);
-      r.content_len = content_len;
-    }
     let remaining_ct = match default_ct {
       Some(ct) if shared_base_headers => match base_compiled.headers_with_default_ct(ct) {
         Some(cached) => {
@@ -334,7 +305,7 @@ impl Http {
       },
       other => other,
     };
-    base_headers.apply_default_body_headers(remaining_ct, content_len);
+    HeaderReplay::apply_body_defaults(header_replay.as_mut(), &mut base_headers, default_ct, remaining_ct, content_len);
     let hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let (active_sig, mut pinned_addrs) = (req_cfg.signal.as_ref(), req_cfg.pinned_addrs.take());
@@ -487,10 +458,7 @@ async fn resolve_redirect_hop(
   ensure!(!(origin_changed && init.unix_socket.is_some()), (resp.cancel(), rerr("cross-origin redirect from unix_socket is blocked".into())).1);
   if origin_changed {
     init.pinned_addrs = None;
-    init.headers.strip_cross_origin_headers();
-    if let Some(r) = header_replay.as_deref_mut() {
-      r.removed_cross_origin = true;
-    }
+    HeaderReplay::strip(header_replay.as_deref_mut(), &mut init.headers, true, false, false);
   }
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
@@ -507,10 +475,7 @@ async fn resolve_redirect_hop(
   if strip_body {
     downgrade.then(|| init.method = "GET".into());
     init.body = RequestBody::Empty;
-    init.headers.strip_body_headers();
-    if let Some(r) = header_replay {
-      r.removed_body_headers = true;
-    }
+    HeaderReplay::strip(header_replay, &mut init.headers, false, true, false);
   } else {
     init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
   }

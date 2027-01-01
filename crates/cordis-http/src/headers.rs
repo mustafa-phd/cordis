@@ -161,7 +161,7 @@ impl HttpHeaders {
     }
     apply
   }
-  pub(crate) fn set_if_absent(&mut self, k: &str, v: &str) {
+  fn set_if_absent(&mut self, k: &str, v: &str) {
     (!self.contains(k)).then(|| self.set_str(k, v));
   }
   pub fn extend_from(&mut self, other: &Self) {
@@ -484,7 +484,7 @@ impl HeaderPatch {
     (compiled.write_count > 1).then(|| map.reserve(compiled.write_count));
     compiled.ops.iter().for_each(|op| Self::apply_compiled_op(map, op.clone()));
   }
-  pub(crate) fn apply_to_unique(&self, target: &mut HttpHeaders) {
+  fn apply_to_unique(&self, target: &mut HttpHeaders) {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(inner) = &self.inner {
       if let Some(compiled) = inner.compiled.get() {
@@ -560,13 +560,13 @@ const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authoriza
 const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
 
 impl HttpHeaders {
-  pub(crate) fn strip_cross_origin_headers(&mut self) {
+  fn strip_cross_origin_headers(&mut self) {
     CROSS_ORIGIN_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
   }
-  pub(crate) fn strip_body_headers(&mut self) {
+  fn strip_body_headers(&mut self) {
     BODY_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
   }
-  pub(crate) fn apply_default_body_headers(&mut self, default_ct: Option<&str>, content_len: Option<u64>) {
+  fn apply_default_body_headers(&mut self, default_ct: Option<&str>, content_len: Option<u64>) {
     if let Some(ct) = default_ct {
       self.set_if_absent("content-type", ct);
     }
@@ -580,17 +580,70 @@ impl HttpHeaders {
 
 #[derive(Clone)]
 pub(crate) struct HeaderReplay {
-  pub(crate) base: HttpHeaders,
-  pub(crate) overlay: HeaderPatch,
-  pub(crate) auto_ae: Option<bool>,
-  pub(crate) default_ct: Option<String>,
-  pub(crate) content_len: Option<u64>,
-  pub(crate) removed_cross_origin: bool,
-  pub(crate) removed_body_headers: bool,
-  pub(crate) removed_content_length: bool,
+  base: HttpHeaders,
+  overlay: HeaderPatch,
+  auto_ae: Option<bool>,
+  default_ct: Option<String>,
+  content_len: Option<u64>,
+  removed_cross_origin: bool,
+  removed_body_headers: bool,
+  removed_content_length: bool,
+}
+
+impl From<HttpHeaders> for HeaderReplay {
+  fn from(base: HttpHeaders) -> Self {
+    Self { base, overlay: HeaderPatch::default(), auto_ae: None, default_ct: None, content_len: None, removed_cross_origin: false, removed_body_headers: false, removed_content_length: false }
+  }
 }
 
 impl HeaderReplay {
+  pub(crate) fn apply_overlay(
+    base_raw: &HttpHeaders, base_auto_dec: &HttpHeaders, base_eff_ae: bool, base_auto_dec_applied: bool, eff_auto_dec: bool, overlay: HeaderPatch, touches_ae_or_range: bool,
+  ) -> (HttpHeaders, bool, bool, Self) {
+    if eff_auto_dec == base_eff_ae && (overlay.is_empty() || !touches_ae_or_range) {
+      let mut hdrs = base_auto_dec.clone();
+      let empty_ov = overlay.is_empty();
+      if !empty_ov {
+        overlay.apply_to_unique(&mut hdrs);
+      }
+      let replay = Self { overlay, ..Self::from(base_auto_dec.clone()) };
+      (hdrs, base_auto_dec_applied, empty_ov, replay)
+    } else {
+      let mut hdrs = base_raw.clone();
+      overlay.apply_to_unique(&mut hdrs);
+      let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
+      let replay = Self { overlay, auto_ae: Some(eff_auto_dec), ..Self::from(base_raw.clone()) };
+      (hdrs, ad, false, replay)
+    }
+  }
+
+  pub(crate) fn apply_body_defaults(replay: Option<&mut Self>, headers: &mut HttpHeaders, default_ct: Option<&str>, apply_ct: Option<&str>, content_len: Option<u64>) {
+    if let Some(r) = replay {
+      r.default_ct = default_ct.map(str::to_owned);
+      r.content_len = content_len;
+    }
+    headers.apply_default_body_headers(apply_ct, content_len);
+  }
+
+  pub(crate) fn strip(replay: Option<&mut Self>, headers: &mut HttpHeaders, cross_origin: bool, body: bool, content_length: bool) {
+    if cross_origin {
+      headers.strip_cross_origin_headers();
+      if let Some(r) = replay {
+        r.removed_cross_origin = true;
+      }
+    } else if body {
+      headers.strip_body_headers();
+      if let Some(r) = replay {
+        r.removed_body_headers = true;
+      }
+    } else if content_length {
+      headers.remove_discard("content-length");
+      if let Some(r) = replay {
+        r.removed_content_length = true;
+      }
+    }
+  }
+
   pub(crate) fn rebuild(&self) -> HttpHeaders {
     let mut h = self.base.clone();
     if !self.overlay.is_empty() {

@@ -66,13 +66,13 @@ fn proxy_url_fast_path_matches_url_parse_strictly() {
         let exp_port = u.port_or_known_default().unwrap_or(if exp_https { 443 } else { 80 });
         let exp_sanitized = cordis_http::sanitize_parsed_url(&u);
         assert_eq!(rp.is_https(), exp_https, "scheme mismatch for {raw:?}");
-        assert_eq!(rp.host, exp_host, "host mismatch for {raw:?}");
-        assert_eq!(rp.port, exp_port, "port mismatch for {raw:?}");
-        assert_eq!(rp.sanitized_url, exp_sanitized, "sanitized_url mismatch for {raw:?}");
+        assert_eq!(rp.host(), exp_host, "host mismatch for {raw:?}");
+        assert_eq!(rp.port(), exp_port, "port mismatch for {raw:?}");
+        assert_eq!(rp.sanitized_url(), exp_sanitized, "sanitized_url mismatch for {raw:?}");
         if raw.contains('\\') && raw.contains('@') {
-          assert_eq!(rp.host, "evil.com", "backslash must delimit host before @ for {raw:?}");
+          assert_eq!(rp.host(), "evil.com", "backslash must delimit host before @ for {raw:?}");
           if !raw.contains("user:pass@") {
-            assert!(rp.authorization.is_none(), "backslash path must not become auth for {raw:?}");
+            assert!(rp.authorization().is_none(), "backslash path must not become auth for {raw:?}");
           }
         }
       }
@@ -604,10 +604,10 @@ fn tls_config_digest_varies_across_every_field_and_shares_secret_arc() {
   let long_user = "u".repeat(160);
   let long_pass = "p".repeat(160);
   let mut proxy = ResolvedProxy::from_url(&format!("http://{long_user}:{long_pass}@proxy.example:8080")).unwrap();
-  assert!(proxy.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  assert!(proxy.authorization().is_some_and(|a| a.starts_with("Basic ")));
   assert!(!format!("{proxy:?}").contains(&long_pass));
   proxy.zeroize();
-  assert!(proxy.authorization.is_none());
+  assert!(proxy.authorization().is_none());
 }
 
 #[test]
@@ -950,14 +950,14 @@ fn bytes_to_native_handles_unique_sliced_and_shared_bytes() {
   let nb = ntex::util::Bytes::from(vec![3u8; 2048]);
   let nb_ptr = nb.as_ptr();
   match RequestBody::native_bytes(nb) {
-    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
-    other => panic!("expected RequestBody::NativeBytes, got {other:?}"),
+    RequestBody::Bytes { data, .. } => assert_eq!(data.as_ptr(), nb_ptr),
+    other => panic!("expected RequestBody::Bytes, got {other:?}"),
   }
   let replay_vec = RequestBody::from(vec![4u8; 2048]);
   let replay_ptr = replay_vec.as_bytes().unwrap().as_ptr();
   match replay_vec.clone() {
-    RequestBody::NativeBytes { data, .. } => assert_eq!(data.as_ptr(), replay_ptr),
-    other => panic!("expected RequestBody::NativeBytes for Vec<u8>, got {other:?}"),
+    RequestBody::Bytes { data, .. } => assert_eq!(data.as_ptr(), replay_ptr),
+    other => panic!("expected RequestBody::Bytes for Vec<u8>, got {other:?}"),
   }
 
   let shared_a = Bytes::from(vec![9u8; 1024]);
@@ -1029,7 +1029,7 @@ async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
   let stream_body = RequestBody::multipart(stream_form);
   assert_eq!(stream_body.default_content_type(), Some("multipart/form-data; boundary=\"part 1/2:a=b(c),d?e\""));
   let expected_len = stream_body.content_length().expect("streaming form with known lengths has content_length");
-  let mut st = stream_body.take_native_stream().expect("native multipart stream");
+  let mut st = stream_body.take_stream().expect("native multipart stream");
   let mut chunks = Vec::new();
   while let Some(item) = st.next().await {
     chunks.push(item.unwrap());
@@ -1045,7 +1045,7 @@ async fn multipart_streaming_fault_empty_yield_chunk_and_quoted_boundaries() {
   let failing =
     stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"ok-prefix")), Err(HttpError::network("POST", "http://example.test", "stream boom", None)), Ok(Bytes::from_static(b"never-emitted"))]);
   let err_body = RequestBody::multipart(Form::with_boundary("err-b").unwrap().part("f", Part::stream(failing)));
-  let mut err_st = err_body.take_native_stream().unwrap();
+  let mut err_st = err_body.take_stream().unwrap();
   let first = err_st.next().await.unwrap().unwrap();
   assert!(first.starts_with(b"--err-b\r\n"));
   let second = err_st.next().await.unwrap().unwrap();
@@ -1077,11 +1077,11 @@ async fn tls_der_parse_error_proxy_zeroize_bounds_and_connect_auth_handshake() {
   let target_http = Url::parse("http://example.com/resource").unwrap();
   let p1 = ProxyConfig::http("http://alice:secret1@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
   let p2 = ProxyConfig::http("http://bob:secret2@proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
-  assert_ne!(p1.authorization, p2.authorization);
-  assert!(p1.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
-  assert!(p2.authorization.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  assert_ne!(p1.authorization(), p2.authorization());
+  assert!(p1.authorization().is_some_and(|a| a.starts_with("Basic ")));
+  assert!(p2.authorization().is_some_and(|a| a.starts_with("Basic ")));
   let p_plain = ProxyConfig::http("http://proxy.local:8080").resolve_for(&target_http).unwrap().unwrap();
-  assert!(p_plain.authorization.is_none());
+  assert!(p_plain.authorization().is_none());
 
   // TLS DER parse-error handling
   #[cfg(feature = "tls")]
@@ -1154,7 +1154,6 @@ async fn request_body_take_stream_adapts_native_stream_and_multipart() {
   }
   assert_eq!(collected, b"alpha-beta");
   assert!(native_body.take_stream().is_none(), "second take_stream must return None");
-  assert!(native_body.take_native_stream().is_none(), "take_native_stream after take_stream must return None");
 
   // 2. Streaming Form::into_body() (which constructs NativeStream on native) is consumable via take_stream().
   let part_stream = stream::iter(vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"hello ")), Ok(Bytes::from_static(b"multipart"))]);
@@ -1837,7 +1836,7 @@ async fn retry_budget_shard_overflow_eviction_and_port_isolation() {
 fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
   use cordis_http::{HeaderPatch, HeaderPatchOp, HttpConfig, HttpHeaders, RedirectHop, ResolvedProxy, sanitize_url};
   use url::Url;
-  use zeroize::{Zeroize, Zeroizing};
+  use zeroize::Zeroize;
 
   // 1. HttpConfig::fmt sanitizes base_url (userinfo + sensitive query params)
   let cfg = HttpConfig::new().base_url("https://alice:top-secret-pw@api.example.com:8443/v1?api_key=sk_live_999&token=tok_abc&page=2#sec");
@@ -1907,15 +1906,14 @@ fn debug_redacts_credentials_in_config_redirect_hop_headers_and_patches() {
 
   // 6. ResolvedProxy wraps authorization in Zeroizing<String> and redacts HTTP & SOCKS credentials in Debug
   let mut http_proxy = ResolvedProxy::from_url("http://proxyuser:proxypass@proxy.example:8080").unwrap();
-  let auth_ref: &Option<Zeroizing<String>> = &http_proxy.authorization;
-  assert!(auth_ref.as_deref().is_some_and(|a| a.starts_with("Basic ")));
+  assert!(http_proxy.authorization().is_some_and(|a| a.starts_with("Basic ")));
   let http_proxy_dbg = format!("{http_proxy:?}");
   assert!(!http_proxy_dbg.contains("proxyuser") && !http_proxy_dbg.contains("proxypass") && !http_proxy_dbg.contains("Basic ") && http_proxy_dbg.contains("[REDACTED]"));
   http_proxy.zeroize();
-  assert!(http_proxy.authorization.is_none() && http_proxy.auth_digest().is_none());
+  assert!(http_proxy.authorization().is_none() && http_proxy.auth_digest().is_none());
 
   let mut socks_proxy = ResolvedProxy::from_url("socks5h://socksuser:sockspass@proxy.example:1080").unwrap();
-  assert!(socks_proxy.authorization.is_none() && socks_proxy.auth_digest().is_some());
+  assert!(socks_proxy.authorization().is_none() && socks_proxy.auth_digest().is_some());
   let socks_proxy_dbg = format!("{socks_proxy:?}");
   assert!(!socks_proxy_dbg.contains("socksuser") && !socks_proxy_dbg.contains("sockspass") && socks_proxy_dbg.contains("[REDACTED]"));
   socks_proxy.zeroize();
@@ -2613,19 +2611,6 @@ async fn multipart_stream_enforces_declared_part_lengths() {
     let mut first_err = None;
     let mut ended_after_err = true;
     match body {
-      RequestBody::NativeStream { stream, .. } => {
-        let mut s = stream.lock().unwrap().take().unwrap();
-        while let Some(item) = s.next().await {
-          match item {
-            Ok(chunk) => emitted.extend_from_slice(&chunk),
-            Err(err) => {
-              first_err = Some(err);
-              ended_after_err = s.next().await.is_none();
-              break;
-            }
-          }
-        }
-      }
       RequestBody::Stream { stream, .. } => {
         let mut s = stream.lock().unwrap().take().unwrap();
         while let Some(item) = s.next().await {

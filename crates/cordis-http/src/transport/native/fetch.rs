@@ -3,8 +3,8 @@ use super::connect::tls_info_key;
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
-use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, bytes_to_native, native_to_bytes};
-use crate::proxy::ProxyScheme;
+use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, native_to_bytes};
+use crate::proxy::{ProxyScheme, ResolvedProxy, is_plain_http_proxy_header};
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
@@ -88,7 +88,7 @@ pub(super) async fn execute_fetch(
     }
     let ssrf_err = |m: &str| HttpError::policy_denied(format!("{SSRF_BLOCKED_PREFIX} {m}"));
     let (dns_resolver_id, active_dns) = env.active_dns(init.dns_resolver.as_ref());
-    let needs_local_target_dns = init.block_private_ips || init.proxy.as_ref().is_none_or(|p| p.is_socks() && !p.scheme.is_remote_dns());
+    let needs_local_target_dns = init.block_private_ips || init.proxy.as_ref().is_none_or(|p| p.is_socks() && !p.scheme().is_remote_dns());
     let resolved_pinned = if init.unix_socket.is_some() {
       None
     } else if let Some(addrs) = init.pinned_addrs.take() {
@@ -120,9 +120,9 @@ pub(super) async fn execute_fetch(
     let resolved_proxy_addrs = match &init.proxy {
       Some(p) => {
         let mut addrs = if init.block_private_ips {
-          active_dns.resolve_host_port_with_loopback(&p.host, p.port, init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?
+          active_dns.resolve_host_port_with_loopback(p.host(), p.port(), init.allow_loopback).await.map_err(|e| classify_ssrf_error(&e, &init.method, &sanitize_parsed_url(&url), true))?
         } else {
-          active_dns.resolve_host_port(&p.host, p.port).await.map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), true))?
+          active_dns.resolve_host_port(p.host(), p.port()).await.map_err(|e| classify_dns_error(e, &init.method, &sanitize_parsed_url(&url), true))?
         };
         ensure!(!addrs.is_empty(), HttpError::with_code(HttpErrorCode::DnsError, init.method.as_ref(), &sanitize_parsed_url(&url), "proxy no addresses", None));
         filter_addrs_for_local_address(&mut addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
@@ -146,10 +146,7 @@ pub(super) async fn execute_fetch(
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
     let has_req_trailers = init.body.has_trailers();
     if has_req_trailers {
-      init.headers.remove_ntex(&CONTENT_LENGTH);
-      if let Some(r) = &mut header_replay {
-        r.removed_content_length = true;
-      }
+      HeaderReplay::strip(header_replay.as_mut(), &mut init.headers, false, false, true);
     }
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
@@ -176,16 +173,13 @@ pub(super) async fn execute_fetch(
       tcp_opts,
     };
     let key_target =
-      init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme, host: AsciiStr(p.host.as_str()), port: p.port, addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
+      init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme(), host: AsciiStr(p.host()), port: p.port(), addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
     let shared_pool_key = ClientPoolKeyRef::new(base, key_target, None, init.unix_socket.as_deref());
     let plain_http_proxy = init.proxy.as_ref().filter(|p| !is_https && !p.is_socks());
-    let proxy_headers: &[(String, zeroize::Zeroizing<String>)] = plain_http_proxy.map_or(&[], |p| p.headers.as_slice());
-    for (k, v) in proxy_headers {
-      crate::proxy::validate_proxy_header(k, v).map_err(HttpError::config_error)?;
-    }
-    let req_has_proxy_auth = init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION);
-    let custom_has_proxy_auth = proxy_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"));
-    let proxy_auth = plain_http_proxy.filter(|_| !req_has_proxy_auth && !custom_has_proxy_auth).and_then(|p| p.authorization.as_deref().map(String::as_str));
+    let proxy_headers: &[(String, zeroize::Zeroizing<String>)] = plain_http_proxy.map_or(&[], ResolvedProxy::headers);
+    let req_has_proxy_auth = init.headers.contains_ntex(&PROXY_AUTHORIZATION);
+    let custom_has_proxy_auth = plain_http_proxy.is_some_and(ResolvedProxy::has_custom_proxy_auth);
+    let proxy_auth = plain_http_proxy.filter(|_| !req_has_proxy_auth && !custom_has_proxy_auth).and_then(ResolvedProxy::authorization);
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
@@ -210,11 +204,10 @@ pub(super) async fn execute_fetch(
       };
       let prepared = match body {
         RequestBody::Empty => Ok(PreparedBody::Empty),
-        RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(bytes_to_native(data))),
-        RequestBody::NativeBytes { data, .. } => Ok(PreparedBody::Bytes(data)),
-        RequestBody::Stream { .. } | RequestBody::NativeStream { .. } => {
+        RequestBody::Bytes { data, .. } => Ok(PreparedBody::Bytes(data)),
+        RequestBody::Stream { .. } => {
           let tr = body.take_trailers();
-          body.take_as_native_stream().map(|s| PreparedBody::Stream(s, tr)).ok_or_else(consumed_err)
+          body.take_wire_stream().map(|s| PreparedBody::Stream(s, tr)).ok_or_else(consumed_err)
         }
       };
       let req_tr_slot = pending_req_trailers.clone();
@@ -228,7 +221,7 @@ pub(super) async fn execute_fetch(
       }
       proxy_auth.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()).into_iter().for_each(|hv| req.headers_mut().append(PROXY_AUTHORIZATION, hv));
       for (k, v) in proxy_headers {
-        if req_has_proxy_auth && k.eq_ignore_ascii_case("proxy-authorization") {
+        if !is_plain_http_proxy_header(k) || (req_has_proxy_auth && k.eq_ignore_ascii_case("proxy-authorization")) {
           continue;
         }
         if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
@@ -270,7 +263,7 @@ pub(super) async fn execute_fetch(
       }
     };
     let mut resolved_pinned = resolved_pinned.map(interleave_addrs);
-    if init.proxy.as_ref().is_some_and(|p| matches!(p.scheme, ProxyScheme::Socks4 | ProxyScheme::Socks4a))
+    if init.proxy.as_ref().is_some_and(|p| matches!(p.scheme(), ProxyScheme::Socks4 | ProxyScheme::Socks4a))
       && let Some(addrs) = resolved_pinned.as_mut()
     {
       addrs.retain(SocketAddr::is_ipv4);
@@ -323,11 +316,6 @@ pub(super) async fn execute_fetch(
         _preconnect_guard = Some(PreconnectGuard(Rc::clone(&env.preconnected), pre_key, ticket));
         resolved_pinned = Some(vec![win_addr]);
       }
-    }
-    if matches!(init.body, RequestBody::Bytes { .. })
-      && let RequestBody::Bytes { data, content_type } = std::mem::take(&mut init.body)
-    {
-      init.body = RequestBody::NativeBytes { data: bytes_to_native(data), content_type };
     }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
     let (mut last_res, mut winning_addr, mut winning_tls_store) = (None, None, None);
@@ -402,7 +390,7 @@ pub(super) async fn execute_fetch(
     } else {
       winning_addr
         .or_else(|| resolved_proxy_addrs.as_deref().and_then(|a| a.first().copied()))
-        .or_else(|| init.proxy.as_ref().and_then(|p| p.host.parse().ok().map(|ip| SocketAddr::new(ip, p.port))))
+        .or_else(|| init.proxy.as_ref().and_then(|p| p.host().parse().ok().map(|ip| SocketAddr::new(ip, p.port()))))
         .or_else(|| match url.host() {
           Some(url::Host::Ipv4(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
           Some(url::Host::Ipv6(ip)) => Some(SocketAddr::new(ip.into(), target_port)),
@@ -411,7 +399,7 @@ pub(super) async fn execute_fetch(
     };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
     let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
-    let is_upgrade = status == 101 || resp_headers.as_ntex().get_all(&CONNECTION).any(|v| v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))));
+    let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| parse_content_length(v.as_bytes()));
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
