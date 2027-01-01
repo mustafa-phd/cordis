@@ -433,6 +433,7 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "ca-cert"
           | "cache-dir"
           | "insecure-http"
+          | "dep"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);

@@ -225,6 +225,7 @@ const LL: OptSpec = OptSpec::vl("log-level", None, "level", "Log level").vals(&[
 const LF: OptSpec = OptSpec::vl("log-format", None, "fmt", "Log format (pretty, json)").vals(&["pretty", "json"]).aliases(&["text"]);
 const WP: OptSpec = OptSpec::vl("wasm-profile", None, "prof", "WASM profile").vals(&["minimal", "standard", "polyglot"]).aliases(&["strict", "balanced", "permissive"]);
 const WS: OptSpec = OptSpec::ml("wasm", None, "path", "Load .wasm plugin");
+const DEP: OptSpec = OptSpec::ml("dep", None, "path", "Register local .wasm dependency component for composition (repeatable)");
 const WM: OptSpec = OptSpec::ml("wasm-manifest", None, "path", "Explicit .wasm manifest");
 const WI: OptSpec = OptSpec::ml("wasm-inject", None, "svc", "Inject host service");
 const EA: OptSpec = OptSpec::ml("env-allow", None, "key", "Allow env var for WASM");
@@ -348,7 +349,7 @@ const ADD_O: &[OptSpec] = &[
   H,
 ];
 const RUN_O: &[OptSpec] = &[
-  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP, OTLP_LOGS_EP,
+  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, DEP, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP, OTLP_LOGS_EP,
   OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP,
   OCI_CACHE_DIR, H,
 ];

@@ -466,6 +466,12 @@ pub(super) fn resolve_decl_wasm_manifest_with_sidecar(
   let cfg_schema = obj.and_then(|o| obj_get_any(o, &["config_schema", "configSchema"])).map(|v| parse_config_schema(v).map_err(|e| merr(spec, e))).transpose()?;
   apply_opt("config_schema", cfg_schema, &mut m.config_schema, signed, false, &deny)?;
   apply_opt("signature", deser(obj, "signature", false, false, spec)?, &mut m.signature, signed, false, &deny)?;
+  if let Some(deps) = deser::<Vec<cordis_package_wasm::WasmManifestDependency>>(obj, "dependencies", true, true, spec)? {
+    ensure(!(signed && deps != m.dependencies), || deny("dependencies"))?;
+    if !signed {
+      m.dependencies = deps;
+    }
+  }
   if let Some(v) = obj.and_then(|o| obj_get_any(o, &["max_provided_services", "maxProvidedServices"])) {
     let n = v.as_i64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| merr(spec, "max_provided_services must be a non-negative integer"))?;
     ensure(!(signed && m.limits.as_ref().and_then(|l| l.max_provided_services) != Some(n)), || deny("max_provided_services"))?;

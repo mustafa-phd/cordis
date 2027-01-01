@@ -1073,3 +1073,352 @@ async fn run_wasm_preserves_verified_sidecar_signature_with_signed_manifest() {
   assert_eq!(out.exit_code, 0);
   assert_eq!(out.stdout, b"sig-ok\n");
 }
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn run_wasm_http_proxy_on_ready_reports_real_local_addr_for_hostname_and_ipv6() {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let wasm = crate::common::common_wat::compile_wasi_http_component(
+    "addr-http-proxy",
+    crate::common::common_wat::WasiHttpWatSpec {
+      pages: 2,
+      bump_start: 4096,
+      data: r#"(data (i32.const 1024) "addr-ok")"#,
+      imports: &["fields-new", "resp-new", "resp-set-status", "resp-body", "body-write", "body-finish", "outparam-set", "stream-write", "stream-drop"],
+      body: r#"
+        (local $resp i32) (local $body i32) (local $stream i32)
+        (local.set $resp (call $resp-new (call $fields-new)))
+        (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+        (call $resp-body (local.get $resp) (i32.const 2048))
+        (local.set $body (i32.load (i32.const 2052)))
+        (call $body-write (local.get $body) (i32.const 2048))
+        (local.set $stream (i32.load (i32.const 2052)))
+        (call $stream-write (local.get $stream) (i32.const 1024) (i32.const 7) (i32.const 2048))
+        (call $stream-drop (local.get $stream))
+        (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+        (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+      "#,
+      ..Default::default()
+    },
+  );
+  let dir = TempDir::new("cordis-run-wasm-local-addr");
+  let proxy_path = dir.path().join("addr-proxy.wasm");
+  wr(&proxy_path, wasm);
+
+  // 1. Hostname bind (`localhost:0`) reports real bound SocketAddr via server.local_addr().
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<std::net::SocketAddr>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+  let opts_host = RunWasmOptions { wasm_path: ps(&proxy_path), listen: Some("localhost:0".into()), allow_unsigned_wasm: true, ..Default::default() };
+  let server_task = tokio::spawn(async move {
+    cordis_cli::run_wasm_command_with_shutdown(
+      &opts_host,
+      move |addr| {
+        let _ = ready_tx.send(addr);
+      },
+      async move {
+        let _ = shutdown_rx.await;
+      },
+    )
+    .await
+  });
+  let host_addr = tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx).await.expect("timed out waiting for localhost proxy").unwrap();
+  assert!(host_addr.ip().is_loopback(), "expected loopback IP for localhost, got {host_addr}");
+  assert_ne!(host_addr.port(), 0, "expected non-zero ephemeral port");
+  let mut stream = tokio::net::TcpStream::connect(host_addr).await.unwrap();
+  stream.write_all(format!("GET / HTTP/1.1\r\nHost: {host_addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let mut resp = Vec::new();
+  stream.read_to_end(&mut resp).await.unwrap();
+  assert!(String::from_utf8_lossy(&resp).contains("addr-ok"), "unexpected localhost response: {}", String::from_utf8_lossy(&resp));
+  let _ = shutdown_tx.send(());
+  let out = tokio::time::timeout(std::time::Duration::from_secs(10), server_task).await.expect("timed out waiting for localhost shutdown").unwrap().unwrap();
+  assert_eq!(out.exit_code, 0);
+
+  // 2. IPv6 loopback bind (`[::1]:0`) reports real IPv6 SocketAddr when IPv6 loopback is available.
+  if std::net::TcpListener::bind("[::1]:0").is_ok() {
+    let (ready_tx6, ready_rx6) = tokio::sync::oneshot::channel::<std::net::SocketAddr>();
+    let (shutdown_tx6, shutdown_rx6) = tokio::sync::oneshot::channel::<()>();
+    let opts_v6 = RunWasmOptions { wasm_path: ps(&proxy_path), listen: Some("[::1]:0".into()), allow_unsigned_wasm: true, ..Default::default() };
+    let server_task6 = tokio::spawn(async move {
+      cordis_cli::run_wasm_command_with_shutdown(
+        &opts_v6,
+        move |addr| {
+          let _ = ready_tx6.send(addr);
+        },
+        async move {
+          let _ = shutdown_rx6.await;
+        },
+      )
+      .await
+    });
+    let v6_addr = tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx6).await.expect("timed out waiting for IPv6 proxy").unwrap();
+    assert!(v6_addr.is_ipv6(), "expected IPv6 SocketAddr from server.local_addr(), got {v6_addr}");
+    assert_eq!(v6_addr.ip(), std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    assert_ne!(v6_addr.port(), 0);
+    let mut stream6 = tokio::net::TcpStream::connect(v6_addr).await.unwrap();
+    stream6.write_all(format!("GET / HTTP/1.1\r\nHost: {v6_addr}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut resp6 = Vec::new();
+    stream6.read_to_end(&mut resp6).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp6).contains("addr-ok"), "unexpected IPv6 response: {}", String::from_utf8_lossy(&resp6));
+    let _ = shutdown_tx6.send(());
+    let out6 = tokio::time::timeout(std::time::Duration::from_secs(10), server_task6).await.expect("timed out waiting for IPv6 shutdown").unwrap().unwrap();
+    assert_eq!(out6.exit_code, 0);
+  }
+}
+
+#[tokio::test]
+async fn run_wasm_and_manifest_composed_dependencies_confinement_and_digest() {
+  use cordis_cli::{ComponentMap, Include, IncludeConfig, SignWasmOptions, run_sign_wasm};
+  use cordis_core::Context;
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_package_wasm::{WasmManifestDependency, WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy};
+  use std::sync::Arc;
+
+  // 1. CLI `--dep` parsing for both standalone `.wasm` and `cordis.yml` run modes.
+  let act_wasm = parse_args(&sv(&["run", "--dep", "./deps/a.wasm", "--dep", "./deps/b.wasm", "./root.wasm"]), WorkerConfig::default()).unwrap();
+  match act_wasm {
+    CliAction::RunWasm(o) => assert_eq!(o.deps, sv(&["./deps/a.wasm", "./deps/b.wasm"])),
+    other => panic!("expected RunWasm, got {other:?}"),
+  }
+  let act_app = parse_args(&sv(&["run", "--dep", "./deps/a.wasm", "cordis.yml"]), WorkerConfig::default()).unwrap();
+  match act_app {
+    CliAction::Run(r) => assert_eq!(r.config.wasm_deps, sv(&["./deps/a.wasm"])),
+    other => panic!("expected Run, got {other:?}"),
+  }
+  let bad_dep = parse_args(&sv(&["run", "--dep", "./deps/not-wasm.txt", "./root.wasm"]), WorkerConfig::default()).unwrap_err();
+  assert!(matches!(bad_dep, CliError::Syntax(_)), "expected syntax error for non-.wasm --dep, got {bad_dep:?}");
+
+  // Build leaf dependency component exporting `acme:test/base@0.1.0` -> `base-val() -> u32 = 42`.
+  let leaf_wat = r#"(component
+    (core module $m
+      (func (export "base-val") (result i32) (i32.const 42))
+    )
+    (core instance $i (instantiate $m))
+    (func $base_val (result u32) (canon lift (core func $i "base-val")))
+    (instance $exp (export "base-val" (func $base_val)))
+    (export "acme:test/base@0.1.0" (instance $exp))
+  )"#;
+  let leaf_wasm = wat::parse_str(leaf_wat).expect("parse leaf dep WAT");
+  let leaf_hex = cordis_integrity::blake3_hash(&leaf_wasm).to_hex();
+
+  // Build standalone `wasi:cli/run` root component that imports `acme:test/base@0.1.0` and writes "ok\n" iff base-val() == 42.
+  let cli_root_wat = format!(
+    r#"(component
+      {WAT_IO_ERROR}
+      {WAT_STREAMS_OUT_BWF}
+      {WAT_CLI_STDOUT}
+      (import "acme:test/base@0.1.0" (instance $base
+        (export "base-val" (func (result u32)))
+      ))
+      (alias export $base "base-val" (func $base_val_f))
+      (core func $c_base_val (canon lower (func $base_val_f)))
+      (core module $mem_mod
+        (memory (export "memory") 1)
+        (data (i32.const 1024) "ok\n")
+        (data (i32.const 1040) "bad\n")
+      )
+      (core instance $mem_inst (instantiate $mem_mod))
+      (alias core export $mem_inst "memory" (core memory $mem))
+      (alias export $stdout "get-stdout" (func $get_out))
+      (alias export $streams "[method]output-stream.blocking-write-and-flush" (func $write_fn))
+      (core func $c_out (canon lower (func $get_out)))
+      (core func $c_write (canon lower (func $write_fn) (memory $mem)))
+      (core module $m
+        (import "w" "memory" (memory 1))
+        (import "w" "get-stdout" (func $get_stdout (result i32)))
+        (import "w" "write" (func $write (param i32 i32 i32 i32)))
+        (import "w" "base-val" (func $base_val (result i32)))
+        (func (export "run") (result i32)
+          (local $out i32)
+          (local.set $out (call $get_stdout))
+          (if (i32.eq (call $base_val) (i32.const 42))
+            (then
+              (call $write (local.get $out) (i32.const 1024) (i32.const 3) (i32.const 2048))
+              (return (i32.const 0))
+            )
+            (else
+              (call $write (local.get $out) (i32.const 1040) (i32.const 4) (i32.const 2048))
+              (return (i32.const 1))
+            )
+          )
+          (i32.const 0)
+        )
+      )
+      (core instance $i (instantiate $m (with "w" (instance
+        (export "memory" (memory $mem))
+        (export "get-stdout" (func $c_out))
+        (export "write" (func $c_write))
+        (export "base-val" (func $c_base_val))
+      ))))
+      {WAT_CLI_RUN_EXPORT}
+    )"#
+  );
+  let cli_root_wasm = wat::parse_str(&cli_root_wat).expect("parse composed CLI root WAT");
+
+  let dir = TempDir::new("cordis-cli-deps-e2e");
+  let app_dir = dir.path().join("app");
+  let deps_dir = app_dir.join("deps");
+  std::fs::create_dir_all(&deps_dir).unwrap();
+  let root_path = app_dir.join("root.wasm");
+  let leaf_path = deps_dir.join("leaf.wasm");
+  let outside_leaf_path = dir.path().join("outside.wasm");
+  wr(&root_path, &cli_root_wasm);
+  wr(&leaf_path, &leaf_wasm);
+  wr(&outside_leaf_path, &leaf_wasm);
+
+  // 2. Composed dependency loading via CLI `--dep`.
+  let dep_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&root_path), deps: vec![ps(&leaf_path)], allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect("composed --dep run must succeed");
+  assert_eq!(dep_out.exit_code, 0);
+  assert_eq!(dep_out.stdout, b"ok\n");
+
+  // 3. Composed dependency loading via `manifest.dependencies` with valid `expected_blake3`.
+  let good_manifest = WasmPluginManifest::new("composed-root").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3(leaf_hex.clone()));
+  let good_manifest_path = app_dir.join("good.manifest.postcard");
+  wr(&good_manifest_path, postcard::to_allocvec(&good_manifest).unwrap());
+  let manifest_out = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&good_manifest_path)), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect("manifest.dependencies with valid expected_blake3 must succeed");
+  assert_eq!(manifest_out.exit_code, 0);
+  assert_eq!(manifest_out.stdout, b"ok\n");
+
+  // 4. `expected_blake3` mismatch must be rejected.
+  let bad_hash_manifest = WasmPluginManifest::new("composed-root").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3("0".repeat(64)));
+  let bad_hash_path = app_dir.join("bad-hash.manifest.postcard");
+  wr(&bad_hash_path, postcard::to_allocvec(&bad_hash_manifest).unwrap());
+  let bad_hash_err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&bad_hash_path)), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+    .await
+    .expect_err("wrong expected_blake3 on dependency must be rejected");
+  assert!(bad_hash_err.to_ascii_lowercase().contains("digest") || bad_hash_err.contains("blake3"), "unexpected digest error: {bad_hash_err}");
+
+  // 5. Path-escape rejection: `..` traversal, absolute path, and symlink escaping manifest_dir.
+  for (label, bad_path) in [("traversal", "../outside.wasm".to_owned()), ("absolute", ps(&outside_leaf_path))] {
+    let esc_manifest = WasmPluginManifest::new("composed-root").with_dependency(WasmManifestDependency::new("leaf", bad_path));
+    let esc_path = app_dir.join(format!("esc-{label}.manifest.postcard"));
+    wr(&esc_path, postcard::to_allocvec(&esc_manifest).unwrap());
+    let err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&esc_path)), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+      .await
+      .expect_err(&format!("manifest dependency {label} escape must be rejected"));
+    assert!(err.contains("escapes") || err.contains("relative"), "unexpected {label} escape error: {err}");
+  }
+  #[cfg(unix)]
+  {
+    let link_path = deps_dir.join("escape-link.wasm");
+    std::os::unix::fs::symlink(&outside_leaf_path, &link_path).unwrap();
+    let sym_manifest = WasmPluginManifest::new("composed-root").with_dependency(WasmManifestDependency::new("leaf", "deps/escape-link.wasm"));
+    let sym_path = app_dir.join("esc-symlink.manifest.postcard");
+    wr(&sym_path, postcard::to_allocvec(&sym_manifest).unwrap());
+    let err = run_wasm_command_with_io(&RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&sym_path)), allow_unsigned_wasm: true, ..Default::default() }, None, None)
+      .await
+      .expect_err("symlink dependency escaping manifest dir must be rejected");
+    assert!(err.to_ascii_lowercase().contains("symlink") || err.contains("escapes"), "unexpected symlink escape error: {err}");
+  }
+
+  // 6. Strict signature verification on dependencies: unsigned dep fails, signed dep succeeds.
+  let (sk, pk) = (dir.path().join("dep.sk"), dir.path().join("dep.pk"));
+  keygen(&sk, &pk, true).unwrap();
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&root_path),
+    secret_key_path: ps(&sk),
+    manifest_path: Some(ps(&good_manifest_path)),
+    plugin_name: Some("composed-root".into()),
+    ..Default::default()
+  })
+  .unwrap();
+  let unsigned_dep_err = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&good_manifest_path)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: false, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect_err("strict mode must reject unsigned dependency");
+  assert!(unsigned_dep_err.to_ascii_lowercase().contains("signature") || unsigned_dep_err.to_ascii_lowercase().contains("unsigned"), "unexpected strict error: {unsigned_dep_err}");
+
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&leaf_path), secret_key_path: ps(&sk), plugin_name: Some("leaf".into()), ..Default::default() }).unwrap();
+  let signed_dep_out = run_wasm_command_with_io(
+    &RunWasmOptions { wasm_path: ps(&root_path), wasm_manifest: Some(ps(&good_manifest_path)), trust_keys: vec![ps(&pk)], allow_unsigned_wasm: false, ..Default::default() },
+    None,
+    None,
+  )
+  .await
+  .expect("strict mode with signed root and signed dependency must succeed");
+  assert_eq!(signed_dep_out.exit_code, 0);
+  assert_eq!(signed_dep_out.stdout, b"ok\n");
+
+  // 7. `wasm_host` / `Include` loading a Cordis plugin whose sidecar manifest declares `dependencies`.
+  let host_dir = dir.path().join("host-app");
+  std::fs::create_dir_all(host_dir.join("deps")).unwrap();
+  let host_leaf_path = host_dir.join("deps").join("leaf.wasm");
+  wr(&host_leaf_path, &leaf_wasm);
+  let host_plugin_wat = r#"(component
+    (import "acme:test/base@0.1.0" (instance $base
+      (export "base-val" (func (result u32)))
+    ))
+    (alias export $base "base-val" (func $base_val_f))
+    (core func $c_base_val (canon lower (func $base_val_f)))
+    (core module $mem_mod
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 4096))
+      (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+        (local $p i32)
+        (local.set $p (global.get $bump))
+        (global.set $bump (i32.add (local.get $p) (local.get 3)))
+        (local.get $p))
+    )
+    (core instance $mem_inst (instantiate $mem_mod))
+    (alias core export $mem_inst "memory" (core memory $mem))
+    (alias core export $mem_inst "realloc" (core func $realloc))
+    (core module $guest
+      (import "m" "memory" (memory 1))
+      (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+      (import "b" "base-val" (func $base_val (result i32)))
+      (func (export "apply") (param i32 i32) (result i32)
+        (i32.store8 (i32.const 512) (i32.const 0))
+        (i32.const 512))
+      (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+        (i32.store8 (i32.const 512) (i32.const 0))
+        (i32.const 512))
+      (func (export "dispose"))
+      (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+        (i32.store (i32.const 2048) (call $base_val))
+        (i32.store8 (i32.const 512) (i32.const 0))
+        (i32.store (i32.const 516) (i32.const 2048))
+        (i32.store (i32.const 520) (i32.const 4))
+        (i32.const 512))
+    )
+    (core instance $impl_inst (instantiate $guest
+      (with "m" (instance (export "memory" (memory $mem)) (export "realloc" (func $realloc))))
+      (with "b" (instance (export "base-val" (func $c_base_val))))
+    ))
+    (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+    (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+    (func $dispose (canon lift (core func $impl_inst "dispose")))
+    (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+    (instance $lifecycle
+      (export "apply" (func $apply))
+      (export "on-event" (func $on_event))
+      (export "dispose" (func $dispose))
+      (export "on-call" (func $on_call))
+    )
+    (export "cordis:plugin/guest@1.0.0" (instance $lifecycle))
+  )"#;
+  let host_plugin_wasm = wat::parse_str(host_plugin_wat).expect("parse composed host plugin WAT");
+  let host_plugin_path = host_dir.join("composed-plugin.wasm");
+  wr(&host_plugin_path, &host_plugin_wasm);
+  let host_sidecar = WasmPluginManifest::new("composed-plugin").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3(leaf_hex));
+  wr(host_dir.join("composed-plugin.wasm.postcard"), postcard::to_allocvec(&host_sidecar).unwrap());
+  wr(host_dir.join("cordis.yml"), "- id: composed-plugin\n  name: ./composed-plugin.wasm\n");
+
+  let base_url = url::Url::from_directory_path(&host_dir).unwrap();
+  let fs = Fs::with_base_url(base_url).unwrap();
+  let _g = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(host_dir.clone());
+  let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader).await.unwrap();
+  inc.settle().await.unwrap();
+  let active = inc.wasm_plugins().get(&host_plugin_path).expect("composed plugin must be active in WasmPluginTable");
+  let handle = active.observer.latest_handle().expect("composed plugin handle");
+  let res = handle.call_service("test", "val", Vec::new()).await.expect("composed host plugin call must succeed");
+  assert_eq!(res, 42u32.to_le_bytes().to_vec());
+  inc.dispose().await.unwrap();
+}

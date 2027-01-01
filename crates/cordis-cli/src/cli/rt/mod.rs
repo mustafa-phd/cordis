@@ -136,6 +136,7 @@ pub struct RunWasmOptions {
   pub guest_args: Vec<String>,
   pub wasm_profile: Option<WasmResourceProfile>,
   pub wasm_manifest: Option<String>,
+  pub deps: Vec<String>,
   pub env_allow: Vec<String>,
   pub env: Vec<(String, String)>,
   pub preopened_dirs: Vec<WasmWasiPreopenDir>,
@@ -731,7 +732,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
       if let Some(wasm_path) = p.pos.first().filter(|s| is_standalone_run_target(s)).cloned() {
         let is_oci = is_oci_target_ref(&wasm_path);
         const RUN_WASM_ALLOWED: &[&str] = &[
-          "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
+          "wasm-profile", "wasm-manifest", "dep", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
           "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "sql-db", "otlp-endpoint", "otlp-traces-endpoint",
           "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "username", "password-stdin", "token-env", "ca-cert",
           "insecure-http", "cache-dir", "help",
@@ -754,6 +755,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           first
         };
         let wasm_profile = p.opt("wasm-profile").map(|pr| parse_wasi_profile(c, pr)).transpose()?.or(base.wasm_profile);
+        let mut deps = base.wasm_deps;
+        parse_wasm_dep_specs(c, p.vals_iter("dep"), &mut deps)?;
         let mut env_allow = base.env_allow;
         env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
         let mut env = Vec::new();
@@ -812,6 +815,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           guest_args: p.guest_args,
           wasm_profile,
           wasm_manifest,
+          deps,
           env_allow,
           env,
           preopened_dirs,
@@ -1285,8 +1289,8 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 
 mod helpers;
 use helpers::{
-  apply_worker, format_invalid_choice, parse_for_spec, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint,
-  push_non_empty_vals,
+  apply_worker, format_invalid_choice, parse_for_spec, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile,
+  parse_wasm_dep_specs, posint, push_non_empty_vals,
 };
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_host_str, normalize_wasi_guest_path, parse_listen_addr, validate_wasi_dir_paths};

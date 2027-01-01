@@ -27,6 +27,8 @@ pub struct WorkerConfig {
   pub log_level: Option<String>,
   pub wasm_profile: Option<WasmResourceProfile>,
   pub wasm_plugins: Vec<String>,
+  #[serde(default)]
+  pub wasm_deps: Vec<String>,
   pub wasm_manifests: Vec<String>,
   pub wasm_inject: Vec<String>,
   pub wasm_fs_root: Option<String>,
@@ -185,6 +187,7 @@ impl Default for WorkerConfig {
       log_level: None,
       wasm_profile: None,
       wasm_plugins: vec![],
+      wasm_deps: vec![],
       wasm_manifests: vec![],
       wasm_inject: vec![],
       wasm_fs_root: None,

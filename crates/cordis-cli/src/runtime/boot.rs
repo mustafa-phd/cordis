@@ -124,12 +124,16 @@ impl NativeRuntime {
       build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types, config.provenance_max_age_secs, config.provenance_min_finished_on_unix_secs)
         .map_err(StartupError::boot)?;
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
+    let cli_wasm_deps = config.wasm_deps.clone();
+    let base_dir_for_deps = base_dir.clone();
     let loader = boot_blocking("WASM loader init", move || {
       let blob_store = match blob_store_path {
         Some(ref path) => cordis_package_wasm::BlobStore::with_fs(path).map_err(|e| StartupError::boot(format!("failed to open blob store `{}`: {e}", path.display())))?,
         None => cordis_package_wasm::BlobStore::new(),
       };
-      let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
+      let limits = WasmResourceLimits::from_profile(effective_profile);
+      let loaded_cli_deps = crate::wasm_host::load_cli_wasm_dependencies(&cli_wasm_deps, &base_dir_for_deps, limits.max_wasm_module_bytes, provenance_policy.is_some()).map_err(StartupError::boot)?;
+      let mut loader = WasmPluginLoader::new(limits)
         .map_err(StartupError::boot)?
         .with_log_sink(log_sink)
         .with_kv_store(kv_store)
@@ -139,6 +143,9 @@ impl NativeRuntime {
         .with_sql_store(default_sql_store())
         .with_capability_ceiling(capabilities)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
+      for dep in loaded_cli_deps {
+        loader = loader.with_dependency(dep);
+      }
       if !preopen_for_loader.is_empty() {
         let mut wp = cordis_package_wasm::WasmWasiPolicy::bounded_logger();
         _ = (wp.preopened_dirs = preopen_for_loader, loader = loader.with_wasi_policy(wp));

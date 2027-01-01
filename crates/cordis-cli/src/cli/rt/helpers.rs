@@ -382,6 +382,16 @@ pub(super) fn push_non_empty_vals<'a>(cmd: &str, flag: &str, vals: impl IntoIter
   }
   Ok(())
 }
+pub(super) fn parse_wasm_dep_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<String>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    let trimmed = raw.trim();
+    ensure(!trimmed.is_empty(), || syn(cmd, "`--dep` requires a non-empty .wasm path"))?;
+    ensure(!trimmed.contains('\0'), || syn(cmd, format!("invalid `--dep` `{raw}`: NUL bytes are not allowed")))?;
+    ensure(is_wasm_target_path(trimmed), || syn(cmd, format!("invalid `--dep` `{raw}`: only .wasm dependency components are supported")))?;
+    out.push(trimmed.to_owned());
+  }
+  Ok(())
+}
 pub(super) fn parse_sql_db_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<String>) -> Result<(), CliError> {
   for raw in raw_specs {
     let trimmed = raw.trim();
@@ -422,6 +432,7 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.ledger_out = trim_opt("ledger-out", "`--ledger-out` requires a non-empty file path")?.or(c.ledger_out);
   c.wasm_profile = map_opt(p, cmd, "wasm-profile", c.wasm_profile, parse_wasi_profile)?;
   c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
+  parse_wasm_dep_specs(cmd, p.vals_iter("dep"), &mut c.wasm_deps)?;
   c.wasm_manifests.extend(p.vals_iter("wasm-manifest").map(str::to_owned));
   c.wasm_inject.extend(p.vals_iter("wasm-inject").map(str::to_owned));
   c.env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
