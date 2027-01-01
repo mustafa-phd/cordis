@@ -100,33 +100,24 @@ impl WatchRegistry {
     self.clear_live_watches();
     mark_weak_map(&mut self.all, mark_watch_detached);
   }
+  fn mark_path_bucket(&mut self, p: &Path, mark: fn(&AtomicU64)) -> bool {
+    let Some(entries) = self.by_path.get_mut(p) else { return false };
+    mark_weak_map(entries, mark);
+    if entries.is_empty() {
+      self.by_path.remove(p);
+    }
+    true
+  }
   fn mark_paths(&mut self, paths: &[PathBuf]) {
     for p in paths {
-      let empty = if let Some(entries) = self.by_path.get_mut(p) {
-        mark_weak_map(entries, mark_watch_dirty);
-        entries.is_empty()
-      } else {
-        false
-      };
-      if empty {
-        self.by_path.remove(p);
-      }
+      self.mark_path_bucket(p, mark_watch_dirty);
     }
   }
   fn detach_paths(&mut self, paths: &[PathBuf]) {
     let mut changed = false;
     for p in paths {
       changed |= self.remove_live_watch(p);
-      let empty = if let Some(entries) = self.by_path.get_mut(p) {
-        changed = true;
-        mark_weak_map(entries, mark_watch_detached);
-        entries.is_empty()
-      } else {
-        false
-      };
-      if empty {
-        self.by_path.remove(p);
-      }
+      changed |= self.mark_path_bucket(p, mark_watch_detached);
     }
     if changed {
       self.epoch = self.epoch.wrapping_add(1);
@@ -456,6 +447,16 @@ struct CacheSlot {
   next: usize,
 }
 
+fn for_each_dir_path(dir: &ConfinedDir, mut f: impl FnMut(&Path)) {
+  f(&dir.root);
+  if dir.entry_root != dir.root {
+    f(&dir.entry_root);
+  }
+  if dir.canon_root != dir.root && dir.canon_root != dir.entry_root {
+    f(&dir.canon_root);
+  }
+}
+
 struct RootCacheInner {
   map: FastHashMap<Arc<Path>, usize>,
   slots: Vec<Option<CacheSlot>>,
@@ -470,37 +471,23 @@ impl RootCacheInner {
   }
 
   fn index_dir_paths(&mut self, idx: usize, dir: &ConfinedDir) {
-    let mut insert_one = |p: &Path| {
+    for_each_dir_path(dir, |p| {
       let bucket = self.path_index.get_or_insert_with(p, Vec::new);
       if !bucket.contains(&idx) {
         bucket.push(idx);
       }
-    };
-    insert_one(&dir.root);
-    if dir.entry_root != dir.root {
-      insert_one(&dir.entry_root);
-    }
-    if dir.canon_root != dir.root && dir.canon_root != dir.entry_root {
-      insert_one(&dir.canon_root);
-    }
+    });
   }
 
   fn unindex_dir_paths(&mut self, idx: usize, dir: &ConfinedDir) {
-    let mut remove_one = |p: &Path| {
+    for_each_dir_path(dir, |p| {
       self.path_index.mutate_or_remove(p, |bucket| {
         if let Some(pos) = bucket.iter().position(|&v| v == idx) {
           bucket.swap_remove(pos);
         }
         bucket.is_empty()
       });
-    };
-    remove_one(&dir.root);
-    if dir.entry_root != dir.root {
-      remove_one(&dir.entry_root);
-    }
-    if dir.canon_root != dir.root && dir.canon_root != dir.entry_root {
-      remove_one(&dir.canon_root);
-    }
+    });
   }
 
   fn push_slot(&mut self, key: Arc<Path>, dir: Arc<ConfinedDir>) -> usize {

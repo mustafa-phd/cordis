@@ -408,9 +408,44 @@ fn run_linux_inotify_reader(
   });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveAction {
+  None,
+  Unwatch,
+  Downgrade,
+}
+
 struct OsWatchRef {
   non_recursive: usize,
   recursive: usize,
+}
+
+impl OsWatchRef {
+  fn decrement(&mut self, recursive: bool) -> RemoveAction {
+    if recursive {
+      let was_rec = self.recursive > 0;
+      self.recursive = self.recursive.saturating_sub(1);
+      if self.recursive == 0 && self.non_recursive == 0 {
+        RemoveAction::Unwatch
+      } else if was_rec && self.recursive == 0 && self.non_recursive > 0 {
+        RemoveAction::Downgrade
+      } else {
+        RemoveAction::None
+      }
+    } else {
+      self.non_recursive = self.non_recursive.saturating_sub(1);
+      if self.recursive == 0 && self.non_recursive == 0 { RemoveAction::Unwatch } else { RemoveAction::None }
+    }
+  }
+}
+
+fn reassert_descendants<W: NotifyWatcher>(trie: &OsWatchTrie, watcher: &mut W, root: &Path) {
+  let mut descendants = Vec::new();
+  trie.maximal_descendants(root, &mut descendants);
+  for (p, rec) in descendants {
+    let mode = if rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+    let _ = watcher.watch(&p, mode);
+  }
 }
 
 struct OsWatchTrie(crate::local::path_trie::PathTrie<(PathBuf, bool)>);
@@ -1191,44 +1226,12 @@ impl OsWatchTable {
     Ok(())
   }
 
-  #[cfg(not(target_os = "linux"))]
-  fn reassert_descendants(&mut self, root: &Path) {
-    let mut descendants = Vec::new();
-    self.trie.maximal_descendants(root, &mut descendants);
-    for (p, rec) in descendants {
-      let mode = if rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-      let _ = self.nw.watch(&p, mode);
-    }
-  }
-
   pub(super) fn remove(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
-    enum Action {
-      None,
-      Unwatch,
-      Downgrade,
-    }
-    let action = if let Some(rc) = self.watches.get_mut(root) {
-      if recursive {
-        let was_rec = rc.recursive > 0;
-        rc.recursive = rc.recursive.saturating_sub(1);
-        if rc.recursive == 0 && rc.non_recursive == 0 {
-          Action::Unwatch
-        } else if was_rec && rc.recursive == 0 && rc.non_recursive > 0 {
-          Action::Downgrade
-        } else {
-          Action::None
-        }
-      } else {
-        rc.non_recursive = rc.non_recursive.saturating_sub(1);
-        if rc.recursive == 0 && rc.non_recursive == 0 { Action::Unwatch } else { Action::None }
-      }
-    } else {
-      Action::None
-    };
+    let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
     let covered = self.trie.has_recursive_ancestor(root);
     match action {
-      Action::None => Ok(()),
-      Action::Unwatch => {
+      RemoveAction::None => Ok(()),
+      RemoveAction::Unwatch => {
         self.remove_entry(root);
         if covered {
           return Ok(());
@@ -1252,12 +1255,12 @@ impl OsWatchTable {
         {
           let _ = self.nw.unwatch(root);
           if recursive {
-            self.reassert_descendants(root);
+            reassert_descendants(&self.trie, &mut self.nw, root);
           }
         }
         Ok(())
       }
-      Action::Downgrade => {
+      RemoveAction::Downgrade => {
         self.trie.set_recursive(root, false);
         if covered {
           return Ok(());
@@ -1278,7 +1281,7 @@ impl OsWatchTable {
           if res.is_err() {
             self.remove_entry(root);
           }
-          self.reassert_descendants(root);
+          reassert_descendants(&self.trie, &mut self.nw, root);
           res
         }
       }
@@ -1290,6 +1293,13 @@ const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
 
 fn effective_poll_interval_ms(interval_ms: Option<u64>) -> u64 {
   interval_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+}
+
+fn check_poll_root(root: &Path) -> notify::Result<()> {
+  std::fs::metadata(root).map(|_| ()).map_err(|e| {
+    let err = if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound) } else { notify::Error::io(e) };
+    err.add_path(root.to_path_buf())
+  })
 }
 
 struct PollSink {
@@ -1333,15 +1343,6 @@ impl PollWatchSlot {
     }
   }
 
-  fn reassert_descendants(trie: &OsWatchTrie, pw: &mut PollWatcher, root: &Path) {
-    let mut descendants = Vec::new();
-    trie.maximal_descendants(root, &mut descendants);
-    for (p, rec) in descendants {
-      let mode = if rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-      let _ = pw.watch(&p, mode);
-    }
-  }
-
   fn record_add(&mut self, root: &Path, recursive: bool, eff_ms: u64) {
     if let Some(rc) = self.watches.get_mut(root) {
       if recursive && rc.recursive == 0 {
@@ -1360,6 +1361,7 @@ impl PollWatchSlot {
   }
 
   fn add(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) -> notify::Result<()> {
+    check_poll_root(root)?;
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
     let new_min_ms = self.intervals.keys().next().copied().map_or(eff_ms, |cur| cur.min(eff_ms));
     let covered = self.trie.has_recursive_ancestor(root);
@@ -1403,38 +1405,16 @@ impl PollWatchSlot {
         self.intervals.remove(&eff_ms);
       }
     }
-    enum Action {
-      None,
-      Unwatch,
-      Downgrade,
-    }
-    let action = if let Some(rc) = self.watches.get_mut(root) {
-      if recursive {
-        let was_rec = rc.recursive > 0;
-        rc.recursive = rc.recursive.saturating_sub(1);
-        if rc.recursive == 0 && rc.non_recursive == 0 {
-          Action::Unwatch
-        } else if was_rec && rc.recursive == 0 && rc.non_recursive > 0 {
-          Action::Downgrade
-        } else {
-          Action::None
-        }
-      } else {
-        rc.non_recursive = rc.non_recursive.saturating_sub(1);
-        if rc.recursive == 0 && rc.non_recursive == 0 { Action::Unwatch } else { Action::None }
-      }
-    } else {
-      Action::None
-    };
+    let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
     let covered = self.trie.has_recursive_ancestor(root);
     match action {
-      Action::None => {}
-      Action::Unwatch => {
+      RemoveAction::None => {}
+      RemoveAction::Unwatch => {
         if self.watches.remove(root).is_some() {
           self.trie.remove(root);
         }
       }
-      Action::Downgrade => {
+      RemoveAction::Downgrade => {
         self.trie.set_recursive(root, false);
       }
     }
@@ -1457,17 +1437,17 @@ impl PollWatchSlot {
     }
     if let Some(pw) = self.pw.as_mut() {
       match action {
-        Action::None => {}
-        Action::Unwatch => {
+        RemoveAction::None => {}
+        RemoveAction::Unwatch => {
           let _ = pw.unwatch(root);
           if recursive {
-            Self::reassert_descendants(&self.trie, pw, root);
+            reassert_descendants(&self.trie, pw, root);
           }
         }
-        Action::Downgrade => {
+        RemoveAction::Downgrade => {
           let _ = pw.unwatch(root);
           let _ = pw.watch(root, RecursiveMode::NonRecursive);
-          Self::reassert_descendants(&self.trie, pw, root);
+          reassert_descendants(&self.trie, pw, root);
         }
       }
     }
