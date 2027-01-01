@@ -1,10 +1,11 @@
 use super::{DEFAULT_MAX_SCOPED_PER_SHARD, RESOLVED_SHARDS};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 use crate::ir::DEFAULT_MAX_COMPONENT_DEPTH;
-use crate::ir::{CompiledTemplate, ComponentLibrary, ExecProgram};
+use crate::ir::{CompiledTemplate, ComponentLibrary, EscapeContext, ExecOp, ExecProgram, FastPropArg, SimpleRef};
 use arc_swap::ArcSwapOption;
 use cordis_core::{FastMap, FastSet, lock};
 use cordis_integrity::Blake3Hash;
+use cordis_ssr::{TemplateChunkFlags, TemplateValue, write_escaped_text};
 use std::{
   collections::VecDeque,
   path::Path,
@@ -30,11 +31,176 @@ struct PlanNode {
   calls: Vec<Option<PlanCallEntry>>,
 }
 type PlanCallParts<'a> = ((&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32), (Option<&'a [u8]>, Option<&'a [u8]>));
+pub(crate) enum FlatStep {
+  Static(Box<str>),
+  PropText(Box<str>),
+}
+pub(crate) struct FlatPlan {
+  pub steps: Box<[FlatStep]>,
+  pub fuel: u64,
+  pub static_bytes: usize,
+  pub max_depth: usize,
+  pub chunk_flags: TemplateChunkFlags,
+  pub has_check_props_key: bool,
+}
+impl FlatPlan {
+  #[inline]
+  pub(crate) fn try_render(&self, props: &std::collections::HashMap<String, TemplateValue>, max_fuel: u64, max_depth: usize, max_allocations: usize) -> Option<(String, TemplateChunkFlags)> {
+    if max_fuel < self.fuel || max_depth < self.max_depth || max_allocations < self.static_bytes || (self.has_check_props_key && props.contains_key("props")) {
+      return None;
+    }
+    let mut alloc_rem = max_allocations - self.static_bytes;
+    let mut buf = String::with_capacity(self.static_bytes + 32);
+    for step in &self.steps {
+      match step {
+        FlatStep::Static(s) => buf.push_str(s),
+        FlatStep::PropText(name) => {
+          let Some(TemplateValue::String(s)) = props.get(&**name) else { return None };
+          if s.len().saturating_mul(6) > alloc_rem {
+            return None;
+          }
+          if !s.is_empty() {
+            let before = buf.len();
+            write_escaped_text(s, &mut buf);
+            alloc_rem -= buf.len() - before;
+          }
+        }
+      }
+    }
+    Some((buf, self.chunk_flags))
+  }
+  fn build(nodes: &[PlanNode]) -> Option<Self> {
+    #[derive(Clone, Copy)]
+    enum ChildArg<'a> {
+      Root,
+      Empty,
+      SingleProp(&'a str, &'a str, bool),
+      SingleStatic(&'a str, &'a str),
+    }
+    struct Builder {
+      steps: Vec<FlatStep>,
+      pending: String,
+      fuel: u64,
+      static_bytes: usize,
+      max_depth: usize,
+      chunk_flags: TemplateChunkFlags,
+      has_check_props_key: bool,
+    }
+    impl Builder {
+      fn flush(&mut self) {
+        if !self.pending.is_empty() {
+          self.steps.push(FlatStep::Static(std::mem::take(&mut self.pending).into_boxed_str()));
+        }
+      }
+      fn visit(&mut self, nodes: &[PlanNode], node_idx: usize, arg: ChildArg<'_>, depth: usize) -> Option<()> {
+        if depth > 8 {
+          return None;
+        }
+        let node = &nodes[node_idx];
+        let pv = node.program.view();
+        if !node.template.prop_schema.is_empty() || pv.max_slots != 0 || !pv.fm_bindings.is_empty() || node.template.has_host() {
+          return None;
+        }
+        self.chunk_flags = self.chunk_flags.intersect(node.template.chunk_flags());
+        self.fuel = self.fuel.saturating_add(1);
+        self.visit_ops(nodes, node_idx, &pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], arg, depth)
+      }
+      fn visit_ops(&mut self, nodes: &[PlanNode], node_idx: usize, ops: &[ExecOp], arg: ChildArg<'_>, depth: usize) -> Option<()> {
+        let node = &nodes[node_idx];
+        let pv = node.program.view();
+        for &op in ops {
+          match op {
+            ExecOp::BatchRun(bidx) => {
+              let (range, _) = pv.batches[bidx as usize];
+              self.visit_ops(nodes, node_idx, &pv.ops[range.0 as usize..range.1 as usize], arg, depth)?;
+            }
+            ExecOp::StaticHtml(sp) => {
+              self.fuel = self.fuel.saturating_add(1);
+              if sp.1 > 0 {
+                self.static_bytes = self.static_bytes.saturating_add(sp.1 as usize);
+                self.pending.push_str(node.program.pool_str(sp));
+              }
+            }
+            ExecOp::WriteRef { target: SimpleRef::PropField(pid, check_props_key), ctx: Some(EscapeContext::Text), .. } => {
+              let name = node.program.pool_str(pv.prop_names[pid as usize]);
+              let ref_fuel = if check_props_key { 3 } else { 2 };
+              let ref_depth = if check_props_key { 2 } else { 1 };
+              self.fuel = self.fuel.saturating_add(ref_fuel);
+              self.max_depth = self.max_depth.max(depth + ref_depth);
+              match arg {
+                ChildArg::Root => {
+                  self.has_check_props_key |= check_props_key;
+                  self.flush();
+                  self.steps.push(FlatStep::PropText(name.into()));
+                }
+                ChildArg::Empty => {}
+                ChildArg::SingleProp(k, parent_name, parent_check) => {
+                  if check_props_key && k == "props" {
+                    return None;
+                  }
+                  if k == name {
+                    self.has_check_props_key |= parent_check;
+                    self.flush();
+                    self.steps.push(FlatStep::PropText(parent_name.into()));
+                  }
+                }
+                ChildArg::SingleStatic(k, val) => {
+                  if check_props_key && k == "props" {
+                    return None;
+                  }
+                  if k == name && !val.is_empty() {
+                    let before = self.pending.len();
+                    write_escaped_text(val, &mut self.pending);
+                    self.static_bytes = self.static_bytes.saturating_add(self.pending.len() - before);
+                  }
+                }
+              }
+            }
+            ExecOp::ComponentCall(cidx) => {
+              let comp = &pv.components[cidx as usize];
+              if !comp.slots.is_empty() || comp.props.len() > 1 {
+                return None;
+              }
+              let (child_idx, _, _) = node.calls.get(cidx as usize)?.as_ref()?;
+              self.fuel = self.fuel.saturating_add(1);
+              let child_arg = match comp.props.as_slice() {
+                [] => ChildArg::Empty,
+                [(kspan, FastPropArg::Static(TemplateValue::String(s)))] => ChildArg::SingleStatic(node.program.pool_str(*kspan), s),
+                [(kspan, FastPropArg::Ref { target: SimpleRef::PropField(pid, pchk), .. })] => {
+                  if !matches!(arg, ChildArg::Root) {
+                    return None;
+                  }
+                  self.fuel = self.fuel.saturating_add(if *pchk { 2 } else { 1 });
+                  self.max_depth = self.max_depth.max(depth + if *pchk { 2 } else { 1 });
+                  ChildArg::SingleProp(node.program.pool_str(*kspan), node.program.pool_str(pv.prop_names[*pid as usize]), *pchk)
+                }
+                _ => return None,
+              };
+              self.visit(nodes, *child_idx as usize, child_arg, depth + 1)?;
+            }
+            _ => return None,
+          }
+        }
+        Some(())
+      }
+    }
+    let root = nodes.first()?;
+    let mut b = Builder { steps: Vec::new(), pending: String::new(), fuel: 0, static_bytes: 0, max_depth: 0, chunk_flags: root.template.chunk_flags(), has_check_props_key: false };
+    b.visit(nodes, 0, ChildArg::Root, 0)?;
+    b.flush();
+    Some(Self { steps: b.steps.into_boxed_slice(), fuel: b.fuel, static_bytes: b.static_bytes, max_depth: b.max_depth, chunk_flags: b.chunk_flags, has_check_props_key: b.has_check_props_key })
+  }
+}
 #[derive(Default)]
 pub(crate) struct ResolvedPlan {
   nodes: Vec<PlanNode>,
+  flat: Option<FlatPlan>,
 }
 impl ResolvedPlan {
+  #[inline(always)]
+  pub(crate) fn flat(&self) -> Option<&FlatPlan> {
+    self.flat.as_ref()
+  }
   #[inline]
   pub(crate) fn root_prog(&self, tpl: &CompiledTemplate) -> Option<(&ExecProgram, Option<&Path>)> {
     self.nodes.first().filter(|n| std::ptr::eq(Arc::as_ptr(&n.template), tpl)).map(|n| (n.program.as_ref(), n.path.as_deref()))
@@ -75,7 +241,8 @@ impl ResolvedPlan {
         })
         .collect();
     }
-    Some(Arc::new(Self { nodes }))
+    let flat = FlatPlan::build(&nodes);
+    Some(Arc::new(Self { nodes, flat }))
   }
 }
 #[derive(Clone, Default)]

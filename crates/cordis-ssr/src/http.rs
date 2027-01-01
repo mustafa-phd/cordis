@@ -45,6 +45,96 @@ fn is_valid_link_href(href: &str) -> bool {
   is_same_origin_path(href) && is_valid_http_field_value(href) && !href.bytes().any(|b| matches!(b, b'<' | b'>' | b',' | b';' | b'"'))
 }
 #[inline]
+fn is_valid_srcset_descriptor(desc: &str) -> bool {
+  let b = desc.as_bytes();
+  if b.len() < 2 {
+    return false;
+  }
+  match b[b.len() - 1] {
+    b'w' => {
+      let num = &b[..b.len() - 1];
+      num[0] != b'0' && num.iter().all(u8::is_ascii_digit)
+    }
+    b'x' => {
+      let num = &b[..b.len() - 1];
+      let (mut dots, mut digits, mut nonzero) = (0u8, 0usize, false);
+      for &c in num {
+        if c == b'.' {
+          dots += 1;
+          if dots > 1 {
+            return false;
+          }
+        } else if c.is_ascii_digit() {
+          digits += 1;
+          nonzero |= c != b'0';
+        } else {
+          return false;
+        }
+      }
+      digits > 0 && nonzero && num[0] != b'.' && num[num.len() - 1] != b'.'
+    }
+    _ => false,
+  }
+}
+fn is_valid_link_imagesrcset(v: &str) -> bool {
+  if !is_valid_quoted_link_param(v) {
+    return false;
+  }
+  let (b, mut i, mut count) = (v.as_bytes(), 0usize, 0usize);
+  loop {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    if i >= b.len() {
+      return false;
+    }
+    let url_start = i;
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+      i += 1;
+    }
+    let mut url_end = i;
+    let mut saw_comma = false;
+    if url_end > url_start && b[url_end - 1] == b',' {
+      url_end -= 1;
+      saw_comma = true;
+    }
+    let url = &v[url_start..url_end];
+    if !is_valid_link_href(url) {
+      return false;
+    }
+    count += 1;
+    if !saw_comma {
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      if i >= b.len() {
+        return count > 0;
+      }
+      if b[i] == b',' {
+        i += 1;
+        continue;
+      }
+      let desc_start = i;
+      while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b',' {
+        i += 1;
+      }
+      if !is_valid_srcset_descriptor(&v[desc_start..i]) {
+        return false;
+      }
+      while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+      }
+      if i >= b.len() {
+        return true;
+      }
+      if b[i] != b',' {
+        return false;
+      }
+      i += 1;
+    }
+  }
+}
+#[inline]
 fn is_valid_origin_port(p: &str) -> bool {
   let b = p.as_bytes();
   (1..=5).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit) && p.parse::<u16>().is_ok_and(|n| n > 0)
@@ -121,7 +211,13 @@ pub fn format_link_header_with_options(href: &str, rel: &str, as_type: Option<&s
     let v = raw.trim();
     is_valid_quoted_link_param(v).then_some(Some(v))
   }
-  let out_srcset = parse_quoted(opts.imagesrcset, is_image_preload)?;
+  let out_srcset = match (is_image_preload, opts.imagesrcset) {
+    (true, Some(raw)) => {
+      let v = raw.trim();
+      is_valid_link_imagesrcset(v).then_some(Some(v))?
+    }
+    _ => None,
+  };
   let out_sizes = parse_quoted(opts.imagesizes, is_image_preload)?;
   let out_media = parse_quoted(opts.media, !is_origin)?;
   let extra_cap = out_fp.map_or(0, |v| v.len() + 16) + out_srcset.map_or(0, |v| v.len() + 16) + out_sizes.map_or(0, |v| v.len() + 15) + out_media.map_or(0, |v| v.len() + 10);
@@ -198,7 +294,7 @@ pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
       && stage < 3
       && let Some(v) = part.strip_prefix("imagesrcset=\"").and_then(|s| s.strip_suffix('"'))
       && v == v.trim()
-      && is_valid_quoted_link_param(v)
+      && is_valid_link_imagesrcset(v)
     {
       stage = 3;
     } else if is_image_preload

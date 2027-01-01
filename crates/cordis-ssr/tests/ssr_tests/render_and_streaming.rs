@@ -12107,3 +12107,174 @@ async fn resource_hint_options_html_and_link_header_validation() {
   ));
   assert_contains_all(&legacy, &[r#"href="/a.woff2""#, r#"href="/m.js""#, r#"href="/s.css""#, r#"src="/sc.js""#, r#"src="/sm.js""#]);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn link_header_imagesrcset_enforces_same_origin_and_safe_schemes_across_format_head_and_ppr() {
+  use cordis_ssr::{LinkHeaderOptions, PostponedState, ResourceHintOptions, format_link_header_with_options, preload_with_options};
+
+  let is_valid_link = |hdr: &str| {
+    let mut wire = wire_state_for_html("<p>ok</p>", vec![]);
+    wire.link_headers = vec![hdr.to_owned()];
+    PostponedState::from_bytes(&postcard::to_allocvec(&wire).unwrap()).is_ok()
+  };
+
+  // Valid same-origin imagesrcset candidates (with and without width/density descriptors, root-relative)
+  let valid_srcsets = ["/hero-400.webp 400w, /hero-800.webp 800w", "/hero-1x.webp 1x, /hero-2x.webp 2.5x", "/images/hero.webp, /hero-2x.webp 2x", "/hero.webp?v=1&q=80 1200w"];
+  for srcset in valid_srcsets {
+    let formatted =
+      format_link_header_with_options("/hero.webp", "preload", Some("image"), None, LinkHeaderOptions { fetchpriority: None, imagesrcset: Some(srcset), imagesizes: Some("100vw"), media: None })
+        .unwrap_or_else(|| panic!("expected valid imagesrcset to format: {srcset}"));
+    assert!(formatted.contains(&format!("imagesrcset=\"{srcset}\"")), "missing imagesrcset in: {formatted}");
+    assert!(is_valid_link(&formatted), "expected PPR validation to accept valid imagesrcset: {formatted}");
+  }
+
+  // Malicious / cross-origin / unsafe-scheme / malformed candidates must be rejected everywhere
+  let rejected_srcsets = [
+    "https://evil.example/track.png 1x", "http://evil.example/track.png 400w", "//evil.example/track.png 2x", "/\\evil.example/track.png 1x", "/ok.webp 400w, https://evil.example/leak.png 800w",
+    "javascript:alert(1) 1x", "data:image/svg+xml,<svg/> 1x", "vbscript:msgbox(1) 1x", "file:///etc/passwd 1x", "https://evil.example/a,b.png 1x", "/ok.webp 0w", "/ok.webp -2x", "/ok.webp 400w 2x",
+    "/ok.webp invalid-desc", ", /ok.webp 1x", "/ok.webp 1x,", "   ",
+  ];
+  for bad in rejected_srcsets {
+    // 1. format_link_header_with_options fails closed (returns None) on invalid imagesrcset
+    let formatted =
+      format_link_header_with_options("/hero.webp", "preload", Some("image"), None, LinkHeaderOptions { fetchpriority: Some("high"), imagesrcset: Some(bad), imagesizes: None, media: None });
+    assert!(formatted.is_none(), "format_link_header_with_options must reject invalid imagesrcset={bad:?}, got: {formatted:?}");
+
+    // 2. PostponedState::from_bytes rejects forged Link headers carrying invalid imagesrcset
+    let forged = format!("</hero.webp>; rel=preload; as=image; imagesrcset=\"{bad}\"");
+    assert!(!is_valid_link(&forged), "PostponedState::from_bytes must reject forged imagesrcset={bad:?}");
+  }
+
+  // 3. End-to-end head synthesis omits Link header when imagesrcset contains cross-origin candidate
+  let page = doc(
+    [preload_with_options("/hero.webp", "image", ResourceHintOptions::default().with_imagesrcset("/ok.webp 400w, https://evil.example/p.png 800w").with_fetchpriority("high"))],
+    [h("p").text("body")],
+  );
+  let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_emit_link_headers(true);
+  let _ = render_to_string_with_options(page, &opts).await.expect("render");
+  let links = opts.response.header_values("link");
+  assert!(links.is_empty(), "cross-origin imagesrcset must not be synthesized into Link header: {links:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn streaming_progressive_chunk_size_coalesces_small_chunks_across_ooo_and_in_order() {
+  use futures_util::{Stream, task::noop_waker_ref};
+  use std::{
+    pin::Pin,
+    task::{Context, Poll},
+  };
+
+  // 1. Out-of-order mode: shell flushes immediately even if smaller than progressive_chunk_size;
+  //    small resolved chunks coalesce until threshold or EOF.
+  let (tx1, rx1) = tokio::sync::oneshot::channel::<String>();
+  let (tx2, rx2) = tokio::sync::oneshot::channel::<String>();
+  let (tx3, rx3) = tokio::sync::oneshot::channel::<String>();
+
+  let tree_ooo = Html::Fragment(vec![
+    h("p").text("shell"),
+    suspense("fb1", async move { h("b").text(rx1.await.unwrap()) }),
+    suspense("fb2", async move { h("b").text(rx2.await.unwrap()) }),
+    suspense("fb3", async move { h("b").text(rx3.await.unwrap()) }),
+  ]);
+
+  let opts_ooo = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::OutOfOrder).with_progressive_chunk_size(Some(512));
+  let mut stream_ooo = Box::pin(render_stream_with_options(tree_ooo, opts_ooo));
+  let waker = noop_waker_ref();
+  let mut cx = Context::from_waker(waker);
+
+  // Shell emits immediately on first poll without waiting for 512 bytes.
+  let shell = match Pin::new(&mut stream_ooo).poll_next(&mut cx) {
+    Poll::Ready(Some(Ok(chunk))) => chunk,
+    other => panic!("expected immediate OOO shell chunk, got {other:?}"),
+  };
+  assert!(shell.contains("<p>shell</p>"));
+
+  // Resolving 1st tiny boundary (< 512 bytes) while others are still pending holds it in pending_chunk.
+  tx1.send("one".into()).unwrap();
+  assert!(matches!(Pin::new(&mut stream_ooo).poll_next(&mut cx), Poll::Pending), "small resolved OOO chunk below threshold should be held for coalescing");
+
+  // Resolving 2nd boundary with a payload pushing total >= 512 bytes flushes both coalesced together.
+  let big_payload = "X".repeat(600);
+  tx2.send(big_payload.clone()).unwrap();
+  let coalesced = match Pin::new(&mut stream_ooo).poll_next(&mut cx) {
+    Poll::Ready(Some(Ok(chunk))) => chunk,
+    other => panic!("expected coalesced OOO chunk once threshold reached, got {other:?}"),
+  };
+  assert!(coalesced.contains("<b>one</b>"), "coalesced chunk must include earlier held chunk: {coalesced}");
+  assert!(coalesced.contains(&big_payload), "coalesced chunk must include second chunk");
+
+  // Resolving final small boundary flushes on EOF even though < 512 bytes.
+  tx3.send("three".into()).unwrap();
+  let mut tail = String::new();
+  while let Some(item) = stream_ooo.next().await {
+    tail.push_str(&item.expect("tail ok"));
+  }
+  assert!(tail.contains("<b>three</b>"), "final small chunk must flush at EOF: {tail}");
+
+  // 2. Out-of-order mode with Strict error: pending coalesced bytes flush before returning the error.
+  let (tx_ok, rx_ok) = tokio::sync::oneshot::channel::<String>();
+  let (tx_err, rx_err) = tokio::sync::oneshot::channel::<Result<String, SsrError>>();
+  let tree_err = Html::Fragment(vec![
+    h("p").text("s"),
+    suspense("f1", async move { h("i").text(rx_ok.await.unwrap()) }),
+    Html::Suspense(Box::new(h("span").text("f2")), None, Box::pin(async move { rx_err.await.unwrap().map(|t| h("i").text(t)) })),
+  ]);
+  let opts_err =
+    RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::OutOfOrder).with_error_mode(ErrorMode::Strict).with_progressive_chunk_size(Some(2048));
+  let mut stream_err = Box::pin(render_stream_with_options(tree_err, opts_err));
+  let _shell = Pin::new(&mut stream_err).poll_next(&mut cx);
+  tx_ok.send("before-err".into()).unwrap();
+  assert!(matches!(Pin::new(&mut stream_err).poll_next(&mut cx), Poll::Pending));
+  tx_err.send(Err(SsrError::Deferred("boom".into()))).unwrap();
+  let flushed = match Pin::new(&mut stream_err).poll_next(&mut cx) {
+    Poll::Ready(Some(Ok(chunk))) => chunk,
+    other => panic!("expected pending coalesced chunk to flush before strict error, got {other:?}"),
+  };
+  assert!(flushed.contains("<i>before-err</i>"));
+  assert!(matches!(Pin::new(&mut stream_err).poll_next(&mut cx), Poll::Ready(Some(Err(SsrError::Deferred(_))))));
+
+  // 3. In-order mode: initial shell flushes immediately for TTFB; subsequent resolved chunks below
+  //    progressive_chunk_size coalesce until threshold or EOF.
+  let (tx_io1, rx_io1) = tokio::sync::oneshot::channel::<String>();
+  let (tx_io2, rx_io2) = tokio::sync::oneshot::channel::<String>();
+  let (tx_io3, rx_io3) = tokio::sync::oneshot::channel::<String>();
+  let tree_io = Html::Fragment(vec![
+    h("p").text("hi"),
+    suspense("fb1", async move { h("em").text(rx_io1.await.unwrap()) }),
+    suspense("fb2", async move { h("div").text(rx_io2.await.unwrap()) }),
+    suspense("fb3", async move { h("span").text(rx_io3.await.unwrap()) }),
+  ]);
+  let opts_io = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_progressive_chunk_size(Some(128));
+  let mut stream_io = Box::pin(render_stream_with_options(tree_io, opts_io));
+
+  // Initial shell "<p>hi</p>" flushes immediately for fast TTFB.
+  let io_shell = match Pin::new(&mut stream_io).poll_next(&mut cx) {
+    Poll::Ready(Some(Ok(chunk))) => chunk,
+    other => panic!("expected immediate in-order shell chunk, got {other:?}"),
+  };
+  assert_eq!(io_shell, "<p>hi</p>");
+
+  // Resolving rx_io1 with small "small" (< 128 bytes) while blocked on rx_io2 holds it in self.out.
+  tx_io1.send("small".into()).unwrap();
+  assert!(matches!(Pin::new(&mut stream_io).poll_next(&mut cx), Poll::Pending), "in-order chunk below progressive_chunk_size should wait for more bytes");
+
+  // Resolving rx_io2 with 150 bytes crosses threshold (>= 128) and flushes rx_io1 + rx_io2 together while blocked on rx_io3.
+  let io_big = "Y".repeat(150);
+  tx_io2.send(io_big.clone()).unwrap();
+  let io_chunk = match Pin::new(&mut stream_io).poll_next(&mut cx) {
+    Poll::Ready(Some(Ok(chunk))) => chunk,
+    other => panic!("expected coalesced in-order chunk once >= 128 bytes, got {other:?}"),
+  };
+  assert!(io_chunk.starts_with("<em>small</em><div>"), "in-order coalesced chunk must include held chunk: {io_chunk}");
+  assert!(io_chunk.contains(&io_big));
+
+  // Final tiny chunk flushes at EOF.
+  tx_io3.send("end".into()).unwrap();
+  let mut io_tail = String::new();
+  while let Some(item) = stream_io.next().await {
+    io_tail.push_str(&item.expect("io tail ok"));
+  }
+  assert_eq!(io_tail, "<span>end</span>");
+}

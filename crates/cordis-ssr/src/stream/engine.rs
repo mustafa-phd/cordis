@@ -132,6 +132,7 @@ struct TemplateWriteCtx<'a> {
 pub(super) struct OooMode {
   pub(super) queued: Option<Result<String, SsrError>>,
   pub(super) tail: Option<String>,
+  pub(super) pending_chunk: String,
   pub(super) open: String,
   pub(super) act: Vec<Option<()>>,
   pub(super) tmpl_state: Option<Box<TemplateScanState>>,
@@ -235,10 +236,25 @@ impl OooMode {
     }
     let mut cur = match core.inf.poll_next_item(cx) {
       Poll::Pending => return Ok(Poll::Pending),
-      Poll::Ready(None) => return Ok(Poll::Ready(self.tail.take().map(|t| core.account_bytes(t.len()).map(|()| t)).transpose()?)),
+      Poll::Ready(None) => {
+        let mut chunk = std::mem::take(&mut self.pending_chunk);
+        if let Some(t) = self.tail.take() {
+          chunk.push_str(&t);
+        }
+        return if chunk.is_empty() {
+          Ok(Poll::Ready(None))
+        } else {
+          core.account_bytes(chunk.len())?;
+          Ok(Poll::Ready(Some(chunk)))
+        };
+      }
       Poll::Ready(Some(cur)) => cur,
     };
-    let (mut chunk, mut pend, mut budget) = (String::with_capacity(256), (Vec::new(), core.nid), core.budget(0));
+    let mut chunk = std::mem::take(&mut self.pending_chunk);
+    if chunk.capacity() < 256 {
+      chunk.reserve(256 - chunk.len());
+    }
+    let (mut pend, mut budget, mut done) = ((Vec::new(), core.nid), core.budget(0), false);
     loop {
       let (id, res) = cur;
       let idx = slot_index(id, core.base_id)?;
@@ -301,10 +317,15 @@ impl OooMode {
         Poll::Ready(Some(item)) => cur = item,
         Poll::Ready(None) => {
           chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
+          done = true;
           break;
         }
         Poll::Pending => break,
       }
+    }
+    if !done && chunk.len() < core.opts.progressive_chunk_size.unwrap_or(0) {
+      self.pending_chunk = chunk;
+      return Ok(Poll::Pending);
     }
     core.account_bytes(chunk.len())?;
     Ok(Poll::Ready(Some(chunk)))

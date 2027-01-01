@@ -617,7 +617,13 @@ impl InOrderMode {
         }
         DrainStop::StrictErr(_, e) => return Err(e),
         DrainStop::Blocked => match self.poll_blocked(core, cx)? {
-          Poll::Pending => return Ok(if self.flushed && !self.out.is_empty() { Poll::Ready(Some(self.flush_out_chunk(core)?)) } else { Poll::Pending }),
+          Poll::Pending => {
+            return Ok(if self.flushed && !self.out.is_empty() && self.out.len() >= core.opts.progressive_chunk_size.unwrap_or(0) {
+              Poll::Ready(Some(self.flush_out_chunk(core)?))
+            } else {
+              Poll::Pending
+            });
+          }
           Poll::Ready(true) => continue,
           Poll::Ready(false) => {}
         },

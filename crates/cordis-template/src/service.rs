@@ -243,6 +243,7 @@ pub struct TemplateService {
   render_permits: PermitPool,
   can_bypass_ssr_cfg: bool,
   nonce_disabled_cfg: bool,
+  use_default_nonce_gen: bool,
   cfg: TemplateConfig,
   hosts: ArcSwap<HostRegistry>,
   scoped_hosts: ArcSwap<HashMap<String, Arc<HostRegistry>>>,
@@ -272,7 +273,23 @@ impl TemplateService {
     let render_permits = PermitPool::new(cfg.max_concurrent_renders);
     let can_bypass_ssr_cfg = can_bypass_ssr(&cfg.render_options, true);
     let nonce_disabled_cfg = cfg.render_options.nonce_policy == cordis_ssr::NoncePolicy::Disabled && cfg.render_options.nonce.is_none();
-    Self { cache, resolved, hosts, scoped_hosts, async_slots, has_async_slots, render_head, slot_resolver, compiler, cfg, render_permits, can_bypass_ssr_cfg, nonce_disabled_cfg }
+    let use_default_nonce_gen = cfg.render_options.nonce_generator.is_none() && cfg.render_options.nonce_policy == cordis_ssr::NoncePolicy::PerRequest;
+    Self {
+      cache,
+      resolved,
+      hosts,
+      scoped_hosts,
+      async_slots,
+      has_async_slots,
+      render_head,
+      slot_resolver,
+      compiler,
+      cfg,
+      render_permits,
+      can_bypass_ssr_cfg,
+      nonce_disabled_cfg,
+      use_default_nonce_gen,
+    }
   }
   pub fn bind_context(&self, ctx: &CordisContext) {
     ctx.get_named::<RenderHead>("std:ssr").inspect(|h| self.render_head.store(Some(Arc::new(h.clone()))));
@@ -429,7 +446,7 @@ impl TemplateService {
   ) -> Result<(String, TemplateChunkFlags), TemplateError> {
     let hosts_guard = entry.has_host_call.then(|| self.hosts.load());
     let scoped_hosts_arc = entry.has_host_call.then(|| self.load_scoped_hosts(namespace)).flatten();
-    let hosts = hosts_guard.as_deref().map_or(&*EMPTY_HOSTS, |g| g);
+    let hosts = hosts_guard.as_deref().map(|g| &**g);
     eval_entry_to_chunk(entry, (hosts, scoped_hosts_arc.as_deref()), props, limits, cancel, opts, nonce)
   }
   #[inline]
@@ -437,7 +454,13 @@ impl TemplateService {
     &self, target: (&ResolvedEntry, Option<&Path>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
   ) -> Result<(String, Option<String>, Vec<String>), TemplateError> {
     let (html, flags, opts) = if self.can_bypass_ssr_cfg {
-      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| notify_render_err(&self.cfg.render_options, &e))?;
+      let nonce = if self.use_default_nonce_gen {
+        cordis_ssr::try_generate_csp_nonce().map(Some).map_err(|e| notify_render_err(&self.cfg.render_options, &e))?
+      } else if self.nonce_disabled_cfg {
+        None
+      } else {
+        self.cfg.render_options.try_resolve_nonce().map_err(|e| notify_render_err(&self.cfg.render_options, &e))?
+      };
       let (html, flags) = self.eval_entry_with_limits(target, props, limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
       if flags.is_clean() || self.nonce_disabled_cfg {
         return Ok((html, nonce, Vec::new()));

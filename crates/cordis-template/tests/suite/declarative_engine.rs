@@ -2619,3 +2619,49 @@ fn compound_value_formatting_enforces_vm_allocation_limits() {
     "1 byte under guarded attr output length must fail with AllocationLimitExceeded"
   );
 }
+
+#[test]
+fn prop_field_text_fast_paths_respect_nested_props_key_and_budget_parity() {
+  // Nested `"props"` map inside top-level props, alongside a different top-level `"title"`.
+  let nested_props = props([("props", TemplateValue::Map(map([("title", TemplateValue::String("nested".into()))]))), ("title", TemplateValue::String("top".into()))]);
+  let flat_props = props([("title", TemplateValue::String("top".into()))]);
+
+  // 1. Straight-line text fast path (`exec_straight_line` / `WriteRef(PropField)`)
+  let straight_line = compile("<p>{props.title}|{title}</p>");
+  assert_eq!(render_to_string(&straight_line, &nested_props, &RenderContext::new()).unwrap(), "<p>nested|top</p>");
+  assert_eq!(render_to_string(&straight_line, &flat_props, &RenderContext::new()).unwrap(), "<p>top|top</p>");
+
+  // 2. General (non-straight-line) path via `{#if true}` must match straight-line output identically
+  let non_straight = compile("{#if true}<p>{props.title}|{title}</p>{/if}");
+  assert_eq!(render_to_string(&non_straight, &nested_props, &RenderContext::new()).unwrap(), "<p>nested|top</p>");
+  assert_eq!(render_to_string(&non_straight, &flat_props, &RenderContext::new()).unwrap(), "<p>top|top</p>");
+
+  // 3. Loop fast path (`exec_straight_line_loop`) with nested `"props"` key
+  let looped = compile("{#each items as row}<li>{props.title}:{row}</li>{/each}");
+  let loop_nested = props([
+    ("props", TemplateValue::Map(map([("title", TemplateValue::String("nested".into()))]))),
+    ("title", TemplateValue::String("top".into())),
+    ("items", TemplateValue::List(vec![TemplateValue::String("a".into()), TemplateValue::String("b".into())])),
+  ]);
+  assert_eq!(render_to_string(&looped, &loop_nested, &RenderContext::new()).unwrap(), "<li>nested:a</li><li>nested:b</li>");
+
+  // 4. Child component receiving a `"props"` prop (`Props::Single("props", Map(...))`)
+  let ctx = ctx_with_components([("Card", "<span>{props.title}</span>")]);
+  let parent = compile(r#"<Card props={inner} />"#);
+  let parent_props = props([("inner", TemplateValue::Map(map([("title", TemplateValue::String("from-child-props".into()))])))]);
+  assert_eq!(render_to_string(&parent, &parent_props, &ctx).unwrap(), "<span>from-child-props</span>");
+
+  // 5. TemplateService cached `FlatPlan` path must also respect nested `"props"` key
+  let svc = TemplateService::new();
+  svc.register_template("pages/nested.cordis", "<p>{props.title}|{title}</p>").unwrap();
+  // Warm up FlatPlan with flat props first, then render with nested `"props"` key
+  assert_eq!(svc.render("pages/nested.cordis", &flat_props).unwrap().html, "<p>top|top</p>");
+  assert_eq!(svc.render("pages/nested.cordis", &nested_props).unwrap().html, "<p>nested|top</p>");
+
+  // 6. Fuel budget parity: `{props.title}` charges expression fuel consistently across straight-line and non-straight-line paths
+  let tight_fuel = ctx_with_limits(|l| l.max_fuel = 1);
+  let err_straight = render_to_string(&compile("{props.title}"), &nested_props, &tight_fuel).unwrap_err();
+  let err_non_straight = render_to_string(&compile("{#if true}{props.title}{/if}"), &nested_props, &tight_fuel).unwrap_err();
+  assert!(matches!(err_straight, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted on straight-line path, got {err_straight:?}");
+  assert!(matches!(err_non_straight, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted on non-straight-line path, got {err_non_straight:?}");
+}
