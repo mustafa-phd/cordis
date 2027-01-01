@@ -10,6 +10,7 @@ pub struct PathDelegation {
   pub roles: KeyRoles,
   pub key_ids: Vec<Blake3Hash>,
   pub path_patterns: Vec<String>,
+  pub path_hash_prefixes: Vec<String>,
   pub terminating: bool,
 }
 
@@ -17,12 +18,22 @@ impl PathDelegation {
   pub const MAX_NAME_BYTES: usize = 128;
   pub const MAX_PATH_BYTES: usize = 256;
   pub const MAX_PATTERNS: usize = 64;
+  pub const MAX_HASH_PREFIX_BYTES: usize = 64;
+  pub const MAX_HASH_PREFIXES: usize = 256;
   pub const MAX_KEYS: usize = 64;
 
   /// Creates and validates a canonical [`PathDelegation`] with sorted, deduplicated `key_ids` and
   /// normalized `path_patterns`.
   pub fn new(name: impl Into<String>, roles: KeyRoles, key_ids: Vec<Blake3Hash>, path_patterns: Vec<String>, terminating: bool) -> Result<Self, IntegrityError> {
-    let mut delegation = Self { name: name.into(), roles, key_ids, path_patterns, terminating };
+    let mut delegation = Self { name: name.into(), roles, key_ids, path_patterns, path_hash_prefixes: Vec::new(), terminating };
+    delegation.normalize_and_validate()?;
+    Ok(delegation)
+  }
+
+  /// Creates and validates a canonical [`PathDelegation`] with sorted, deduplicated `key_ids` and
+  /// canonical lowercase sorted `path_hash_prefixes` (TUF §4.3.2 hash-bin delegation).
+  pub fn new_hash_prefixes(name: impl Into<String>, roles: KeyRoles, key_ids: Vec<Blake3Hash>, path_hash_prefixes: Vec<String>, terminating: bool) -> Result<Self, IntegrityError> {
+    let mut delegation = Self { name: name.into(), roles, key_ids, path_patterns: Vec::new(), path_hash_prefixes, terminating };
     delegation.normalize_and_validate()?;
     Ok(delegation)
   }
@@ -33,10 +44,18 @@ impl PathDelegation {
       return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
     }
     check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
-    if self.path_patterns.is_empty() {
-      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must contain at least one path pattern", self.name)));
+    let has_patterns = !self.path_patterns.is_empty();
+    let has_prefixes = !self.path_hash_prefixes.is_empty();
+    if has_patterns == has_prefixes {
+      let msg = if has_patterns {
+        format!("path delegation {:?} cannot specify both path_patterns and path_hash_prefixes", self.name)
+      } else {
+        format!("path delegation {:?} must contain at least one path pattern or path hash prefix", self.name)
+      };
+      return Err(IntegrityError::PolicyViolation(msg));
     }
-    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")
+    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")?;
+    check_limit(self.path_hash_prefixes.len(), Self::MAX_HASH_PREFIXES, "path delegation hash prefixes")
   }
 
   /// Validates and canonicalizes this delegation in place.
@@ -49,6 +68,16 @@ impl PathDelegation {
       if let Cow::Owned(owned) = normalized {
         *pattern = owned;
       }
+    }
+    if !self.path_hash_prefixes.is_empty() {
+      for prefix in &mut self.path_hash_prefixes {
+        let normalized = normalize_hash_prefix(prefix)?;
+        if let Cow::Owned(owned) = normalized {
+          *prefix = owned;
+        }
+      }
+      self.path_hash_prefixes.sort_unstable();
+      self.path_hash_prefixes.dedup();
     }
     Ok(())
   }
@@ -65,6 +94,15 @@ impl PathDelegation {
         return Err(IntegrityError::Serialization(format!("non-canonical path delegation pattern {pattern:?}")));
       }
     }
+    for prefix in &self.path_hash_prefixes {
+      let normalized = normalize_hash_prefix(prefix)?;
+      if normalized.as_ref() != prefix.as_str() {
+        return Err(IntegrityError::Serialization(format!("non-canonical path delegation hash prefix {prefix:?}")));
+      }
+    }
+    if !self.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]) {
+      return Err(IntegrityError::Serialization(format!("path delegation {:?} path_hash_prefixes must be strictly sorted and unique", self.name)));
+    }
     Ok(())
   }
 
@@ -74,16 +112,76 @@ impl PathDelegation {
     self.key_ids.binary_search(key_id).is_ok()
   }
 
-  /// Returns whether `target_path` (validated and normalized) matches any pattern in this delegation.
+  #[inline]
+  pub(super) fn uses_hash_prefixes(&self) -> bool {
+    !self.path_hash_prefixes.is_empty()
+  }
+
+  /// Returns whether `target_path` (validated and normalized) matches any pattern or hash prefix in this delegation.
   pub fn matches_path(&self, target_path: &str) -> Result<bool, IntegrityError> {
     let normalized = normalize_target_path(target_path)?;
-    Ok(self.matches_normalized_path(&normalized))
+    if self.uses_hash_prefixes() {
+      let digest = crate::hash::blake3_hash(normalized.as_bytes());
+      let hex_buf = crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes());
+      let hex_str = core::str::from_utf8(&hex_buf).unwrap_or("");
+      Ok(self.matches_normalized_path_with_hash(&normalized, Some(hex_str)))
+    } else {
+      Ok(self.matches_normalized_path(&normalized))
+    }
   }
 
   #[inline]
   pub(super) fn matches_normalized_path(&self, normalized_path: &str) -> bool {
     self.path_patterns.iter().any(|pattern| pattern_matches(pattern, normalized_path))
   }
+
+  #[inline]
+  pub(super) fn matches_normalized_path_with_hash(&self, normalized_path: &str, target_hash_hex: Option<&str>) -> bool {
+    if self.uses_hash_prefixes() { target_hash_hex.is_some_and(|hex| hash_prefix_matches(&self.path_hash_prefixes, hex)) } else { self.matches_normalized_path(normalized_path) }
+  }
+}
+
+pub(super) fn normalize_hash_prefix(raw: &str) -> Result<Cow<'_, str>, IntegrityError> {
+  if raw.is_empty() {
+    return Err(IntegrityError::PolicyViolation("path delegation hash prefix cannot be empty".into()));
+  }
+  check_limit(raw.len(), PathDelegation::MAX_HASH_PREFIX_BYTES, "path delegation hash prefix bytes")?;
+  let mut has_upper = false;
+  for &b in raw.as_bytes() {
+    if !b.is_ascii_hexdigit() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation hash prefix must contain only ASCII hex characters: {raw:?}")));
+    }
+    if b.is_ascii_uppercase() {
+      has_upper = true;
+    }
+  }
+  if has_upper { Ok(Cow::Owned(raw.to_ascii_lowercase())) } else { Ok(Cow::Borrowed(raw)) }
+}
+
+/// O(log P) prefix match against strictly sorted canonical lowercase hex prefixes.
+fn hash_prefix_matches(prefixes: &[String], digest_hex: &str) -> bool {
+  let idx = prefixes.partition_point(|p| p.as_str() <= digest_hex);
+  if idx == 0 {
+    return false;
+  }
+  let cand = prefixes[idx - 1].as_str();
+  if digest_hex.starts_with(cand) {
+    return true;
+  }
+  // If a shorter prefix exists earlier in the sorted slice, it must also be a prefix of `cand`,
+  // hence its length is bounded by `lcp(cand, digest_hex)`.
+  let lcp = cand.bytes().zip(digest_hex.bytes()).take_while(|(a, b)| a == b).count();
+  let mut hi = idx - 1;
+  for len in (1..=lcp).rev() {
+    if hi == 0 {
+      break;
+    }
+    match prefixes[..hi].binary_search_by(|p| p.as_str().cmp(&digest_hex[..len])) {
+      Ok(_) => return true,
+      Err(pos) => hi = pos,
+    }
+  }
+  false
 }
 
 pub(super) fn validate_delegation_name(name: &str) -> Result<(), IntegrityError> {

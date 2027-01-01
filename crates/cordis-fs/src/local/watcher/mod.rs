@@ -159,8 +159,14 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
   (meta, is_dir)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventSource {
+  Native,
+  Poll,
+}
+
 enum HubMsg {
-  Ev(notify::Result<Event>),
+  Ev(EventSource, notify::Result<Event>),
   Overflow,
   Wake,
 }
@@ -347,6 +353,7 @@ struct Subscriber {
   recursive: bool,
   mode: WatchMode,
   poll_interval_ms: Option<u64>,
+  compare_contents: bool,
   using_poll: bool,
   target_file: Option<OsString>,
   filter: Option<CompiledWatchFilter>,
@@ -611,7 +618,7 @@ pub(in crate::local) fn watch_path_with_root(
   let root = if conf.is_some() { base_dir.to_path_buf() } else { std::fs::canonicalize(base_dir).map_err(map_io)? };
   let opts = watcher.options();
   let (filter, debounce) = (opts.filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(opts.debounce_ms.unwrap_or(50)));
-  let (recursive, mode, poll_interval_ms) = (opts.recursive, opts.mode, opts.poll_interval_ms);
+  let (recursive, mode, poll_interval_ms, compare_contents) = (opts.recursive, opts.mode, opts.poll_interval_ms, opts.compare_contents);
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let sub = Subscriber {
     id: 0,
@@ -623,6 +630,7 @@ pub(in crate::local) fn watch_path_with_root(
     recursive,
     mode,
     poll_interval_ms,
+    compare_contents,
     using_poll: false,
     target_file,
     filter,

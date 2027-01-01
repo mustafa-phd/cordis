@@ -53,9 +53,9 @@ fn errno_to_notify(e: Errno, path: Option<&Path>) -> notify::Error {
   }
 }
 
-fn send_hub_ev(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool, res: notify::Result<Event>) {
+fn send_hub_ev(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool, source: EventSource, res: notify::Result<Event>) {
   if !shutdown.load(Ordering::Acquire)
-    && let Err(TrySendError::Full(HubMsg::Ev(dropped))) = tx.try_send(HubMsg::Ev(res))
+    && let Err(TrySendError::Full(HubMsg::Ev(_, dropped))) = tx.try_send(HubMsg::Ev(source, res))
   {
     lock(overflow_state).record(dropped);
     overflow_flag.store(true, Ordering::Release);
@@ -139,20 +139,20 @@ fn run_linux_inotify_reader(
           if !*emitted {
             *emitted = true;
             for from_path in from_paths.iter() {
-              send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(from_path.clone())));
+              send_hub_ev(tx, overflow_flag, overflow_state, shutdown, EventSource::Native, Ok(Event::new(EventKind::Modify(MK::Name(RM::From))).add_path(from_path.clone())));
             }
           }
         }
         return ControlFlow::Continue(());
       }
       InotifyStep::Err(e) => {
-        send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Err(errno_to_notify(e, None)));
+        send_hub_ev(tx, overflow_flag, overflow_state, shutdown, EventSource::Native, Err(errno_to_notify(e, None)));
         return ControlFlow::Break(());
       }
     };
     let flags = ev.events();
     if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-      send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+      send_hub_ev(tx, overflow_flag, overflow_state, shutdown, EventSource::Native, Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
       return ControlFlow::Continue(());
     }
     if flags.contains(ReadFlags::IGNORED) {
@@ -168,7 +168,7 @@ fn run_linux_inotify_reader(
       bases.iter().map(|base| assemble_event_path(base.as_ref(), ev.file_name())).collect()
     };
     let is_dir = flags.contains(ReadFlags::ISDIR);
-    let emit = |event: Event| send_hub_ev(tx, overflow_flag, overflow_state, shutdown, Ok(event));
+    let emit = |event: Event| send_hub_ev(tx, overflow_flag, overflow_state, shutdown, EventSource::Native, Ok(event));
     let mut take_paths = |more: bool| if more { paths.clone() } else { std::mem::take(&mut paths) };
     if rem.contains(ReadFlags::MOVED_FROM) {
       rem.remove(ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
@@ -292,36 +292,116 @@ impl OsWatchTrie {
 }
 
 #[cfg(target_os = "linux")]
-struct PendingWatchQueue {
-  trie: crate::local::path_trie::PathTrie<PathBuf>,
-  fifo: VecDeque<PathBuf>,
+struct PendingSlot {
+  path: PathBuf,
+  prev: Option<usize>,
+  next: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingList {
+  slots: Vec<Option<PendingSlot>>,
+  free: Vec<usize>,
+  head: Option<usize>,
+  tail: Option<usize>,
   len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingList {
+  fn new() -> Self {
+    Self { slots: Vec::new(), free: Vec::new(), head: None, tail: None, len: 0 }
+  }
+
+  fn clear(&mut self) {
+    self.slots.clear();
+    self.free.clear();
+    self.head = None;
+    self.tail = None;
+    self.len = 0;
+  }
+
+  fn peek_next_idx(&self) -> usize {
+    self.free.last().copied().unwrap_or(self.slots.len())
+  }
+
+  fn push_back(&mut self, path: PathBuf) -> usize {
+    let idx = self.free.pop().unwrap_or_else(|| {
+      let i = self.slots.len();
+      self.slots.push(None);
+      i
+    });
+    let prev = self.tail;
+    self.slots[idx] = Some(PendingSlot { path, prev, next: None });
+    if let Some(p) = prev {
+      if let Some(slot) = self.slots[p].as_mut() {
+        slot.next = Some(idx);
+      }
+    } else {
+      self.head = Some(idx);
+    }
+    self.tail = Some(idx);
+    self.len += 1;
+    idx
+  }
+
+  fn unlink(&mut self, idx: usize) -> Option<PathBuf> {
+    let slot = self.slots.get_mut(idx)?.take()?;
+    if let Some(p) = slot.prev {
+      if let Some(ps) = self.slots[p].as_mut() {
+        ps.next = slot.next;
+      }
+    } else {
+      self.head = slot.next;
+    }
+    if let Some(n) = slot.next {
+      if let Some(ns) = self.slots[n].as_mut() {
+        ns.prev = slot.prev;
+      }
+    } else {
+      self.tail = slot.prev;
+    }
+    self.len -= 1;
+    if self.len == 0 {
+      self.slots.clear();
+      self.free.clear();
+    } else {
+      self.free.push(idx);
+    }
+    Some(slot.path)
+  }
+}
+
+#[cfg(target_os = "linux")]
+struct PendingWatchQueue {
+  trie: crate::local::path_trie::PathTrie<usize>,
+  list: PendingList,
 }
 
 #[cfg(target_os = "linux")]
 impl PendingWatchQueue {
   fn new() -> Self {
-    Self { trie: crate::local::path_trie::PathTrie::new(), fifo: VecDeque::new(), len: 0 }
+    Self { trie: crate::local::path_trie::PathTrie::new(), list: PendingList::new() }
   }
 
   fn is_empty(&self) -> bool {
-    self.len == 0
+    self.list.len == 0
   }
 
   fn len(&self) -> usize {
-    self.len
+    self.list.len
   }
 
   fn clear(&mut self) {
     self.trie.clear();
-    self.fifo.clear();
-    self.len = 0;
+    self.list.clear();
   }
 
   fn push(&mut self, path: PathBuf) -> bool {
-    if self.trie.insert_if_absent(&path, path.clone()) {
-      self.fifo.push_back(path);
-      self.len += 1;
+    let next_idx = self.list.peek_next_idx();
+    if self.trie.insert_if_absent(&path, next_idx) {
+      let actual = self.list.push_back(path);
+      debug_assert_eq!(actual, next_idx);
       true
     } else {
       false
@@ -329,16 +409,10 @@ impl PendingWatchQueue {
   }
 
   fn pop_front(&mut self) -> Option<PathBuf> {
-    while let Some(path) = self.fifo.pop_front() {
-      if let Some(live) = self.trie.take(&path) {
-        self.len -= 1;
-        if self.trie.is_empty() {
-          self.fifo.clear();
-        }
-        return Some(live);
-      }
-    }
-    None
+    let idx = self.list.head?;
+    let path = self.list.unlink(idx)?;
+    self.trie.remove(&path);
+    Some(path)
   }
 
   fn overlaps(&self, path: &Path) -> bool {
@@ -349,15 +423,12 @@ impl PendingWatchQueue {
     if self.is_empty() {
       return;
     }
-    let mut removed = 0usize;
-    self.trie.drain_subtree(prefix, |p| {
-      on_removed(p);
-      removed += 1;
+    let list = &mut self.list;
+    self.trie.drain_subtree(prefix, |idx| {
+      if let Some(p) = list.unlink(idx) {
+        on_removed(p);
+      }
     });
-    self.len -= removed;
-    if self.trie.is_empty() {
-      self.fifo.clear();
-    }
   }
 
   fn drain_subtree(&mut self, prefix: &Path, out: &mut Vec<PathBuf>) {
@@ -366,6 +437,16 @@ impl PendingWatchQueue {
 
   fn remove_subtree(&mut self, prefix: &Path) {
     self.drain_subtree_with(prefix, |_| {});
+  }
+
+  fn remove_subtree_except(&mut self, prefix: &Path, skip_subtree: impl FnMut(&Path) -> bool) {
+    if self.is_empty() {
+      return;
+    }
+    let list = &mut self.list;
+    self.trie.drain_subtree_except(prefix, skip_subtree, |idx| {
+      let _ = list.unlink(idx);
+    });
   }
 }
 
@@ -436,7 +517,7 @@ impl OsWatchTable {
     }
     #[cfg(not(target_os = "linux"))]
     {
-      let nw = RecommendedWatcher::new(move |res| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, res), Config::default().with_follow_symlinks(false))?;
+      let nw = RecommendedWatcher::new(move |res| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, EventSource::Native, res), Config::default().with_follow_symlinks(false))?;
       Ok(Self { nw, watches: FastHashMap::default(), trie: OsWatchTrie::new() })
     }
   }
@@ -475,13 +556,23 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn register_watch_linux_locked(&mut self, map: &mut WdMap, path: &Path) -> Result<i32, Errno> {
+  fn register_watch_linux_unlocked(&mut self, path: &Path) -> Result<i32, Errno> {
     let wd = self.add_watch_linux(path, None)?;
     let prev = self.os_dirs.insert(path.to_path_buf(), wd);
     debug_assert!(prev.is_none());
-    wd_map_insert(map, wd, Arc::from(path));
-    self.wd_ref_counts.insert(wd, map[&wd].len());
+    *self.wd_ref_counts.entry(wd).or_insert(0) += 1;
     Ok(wd)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn commit_wd_entries(&self, entries: Vec<(i32, Arc<Path>)>) {
+    if entries.is_empty() {
+      return;
+    }
+    let mut map = write(&self.wd_to_path);
+    for (wd, path) in entries {
+      wd_map_insert(&mut map, wd, path);
+    }
   }
 
   pub(super) fn reset_watch_budget(&mut self, budget: usize) {
@@ -507,30 +598,29 @@ impl OsWatchTable {
   pub(super) fn step_watch(&mut self, budget: usize) -> usize {
     #[cfg(target_os = "linux")]
     {
-      let mut to_scan = Vec::with_capacity(budget.min(self.pending_watch.len()));
-      {
-        let wd_to_path = Arc::clone(&self.wd_to_path);
-        let mut map = write(&wd_to_path);
-        while to_scan.len() < budget {
-          let Some(dir) = self.pending_watch.pop_front() else { break };
-          if !self.is_covered_recursive(&dir) {
-            continue;
-          }
-          if !self.os_dirs.contains_key(&dir) {
-            match self.register_watch_linux_locked(&mut map, &dir) {
-              Ok(_) => {}
-              Err(Errno::NOSPC) => {
-                let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
-                self.pending_watch.remove_subtree(&drop_prefix);
-                self.nospc_paths.push(dir);
-                break;
-              }
-              Err(_) => continue,
-            }
-          }
-          to_scan.push(dir);
+      let cap = budget.min(self.pending_watch.len());
+      let mut to_scan = Vec::with_capacity(cap);
+      let mut new_entries = Vec::with_capacity(cap);
+      while to_scan.len() < budget {
+        let Some(dir) = self.pending_watch.pop_front() else { break };
+        if !self.is_covered_recursive(&dir) {
+          continue;
         }
+        if !self.os_dirs.contains_key(&dir) {
+          match self.register_watch_linux_unlocked(&dir) {
+            Ok(wd) => new_entries.push((wd, Arc::from(dir.as_path()))),
+            Err(Errno::NOSPC) => {
+              let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
+              self.pending_watch.remove_subtree(&drop_prefix);
+              self.nospc_paths.push(dir);
+              break;
+            }
+            Err(_) => continue,
+          }
+        }
+        to_scan.push(dir);
       }
+      self.commit_wd_entries(new_entries);
       let stepped = to_scan.len();
       for dir in to_scan {
         let _ = for_each_subdir_nofollow::<std::convert::Infallible>(&dir, |child| {
@@ -575,12 +665,21 @@ impl OsWatchTable {
   pub(super) fn step_unwatch(&mut self, budget: usize) {
     #[cfg(target_os = "linux")]
     {
-      let mut map = write(&self.wd_to_path);
-      for _ in 0..budget {
-        let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
-        if self.os_dirs.get(&p) != Some(&wd) && wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-          let _ = inotify::remove_watch(&*self.thread.fd, wd);
+      if self.pending_unwatch.is_empty() || budget == 0 {
+        return;
+      }
+      let mut to_remove_wds = Vec::with_capacity(budget.min(self.pending_unwatch.len()));
+      {
+        let mut map = write(&self.wd_to_path);
+        for _ in 0..budget {
+          let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
+          if self.os_dirs.get(&p) != Some(&wd) && wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
+            to_remove_wds.push(wd);
+          }
         }
+      }
+      for wd in to_remove_wds {
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
       }
     }
     #[cfg(not(target_os = "linux"))]
@@ -597,9 +696,9 @@ impl OsWatchTable {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    let wd_to_path = Arc::clone(&self.wd_to_path);
-    let mut map = write(&wd_to_path);
-    self.register_watch_linux_locked(&mut map, path).map_err(|e| errno_to_notify(e, Some(path)))?;
+    let wd = self.register_watch_linux_unlocked(path).map_err(|e| errno_to_notify(e, Some(path)))?;
+    let mut map = write(&self.wd_to_path);
+    wd_map_insert(&mut map, wd, Arc::from(path));
     Ok(())
   }
 
@@ -608,12 +707,18 @@ impl OsWatchTable {
     if registered.is_empty() {
       return;
     }
-    let mut map = write(&self.wd_to_path);
-    for (p, wd) in registered.into_iter().rev() {
-      self.os_dirs.remove(&p);
-      if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-        let _ = inotify::remove_watch(&*self.thread.fd, wd);
+    let mut to_remove_wds = Vec::with_capacity(registered.len());
+    {
+      let mut map = write(&self.wd_to_path);
+      for (p, wd) in registered.into_iter().rev() {
+        self.os_dirs.remove(&p);
+        if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
+          to_remove_wds.push(wd);
+        }
       }
+    }
+    for wd in to_remove_wds {
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
   }
 
@@ -624,9 +729,11 @@ impl OsWatchTable {
     })?;
     let mut registered: Vec<(PathBuf, i32)> = Vec::new();
     if !self.os_dirs.contains_key(root) {
-      let wd_to_path = Arc::clone(&self.wd_to_path);
-      let mut map = write(&wd_to_path);
-      let wd = self.register_watch_linux_locked(&mut map, root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.register_watch_linux_unlocked(root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      {
+        let mut map = write(&self.wd_to_path);
+        wd_map_insert(&mut map, wd, Arc::from(root));
+      }
       registered.push((root.to_path_buf(), wd));
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -658,14 +765,16 @@ impl OsWatchTable {
       }
       let mut chunk_err = None;
       for chunk in pending_batch.chunks(WATCH_SLICE_DIRS) {
-        let wd_to_path = Arc::clone(&self.wd_to_path);
-        let mut map = write(&wd_to_path);
+        let mut new_entries = Vec::with_capacity(chunk.len());
         for p in chunk {
           if self.os_dirs.contains_key(p) {
             continue;
           }
-          match self.register_watch_linux_locked(&mut map, p) {
-            Ok(wd) => registered.push((p.clone(), wd)),
+          match self.register_watch_linux_unlocked(p) {
+            Ok(wd) => {
+              new_entries.push((wd, Arc::from(p.as_path())));
+              registered.push((p.clone(), wd));
+            }
             Err(Errno::NOSPC) => {
               chunk_err = Some(errno_to_notify(Errno::NOSPC, Some(p)));
               break;
@@ -673,6 +782,7 @@ impl OsWatchTable {
             Err(_) => {}
           }
         }
+        self.commit_wd_entries(new_entries);
         if chunk_err.is_some() {
           break;
         }
@@ -691,6 +801,8 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn queue_prune_linux(&mut self, root: &Path) {
+    let watches = &self.watches;
+    self.pending_watch.remove_subtree_except(root, |p| watches.get(p).is_some_and(|rc| rc.recursive > 0));
     let mut to_remove: Vec<(PathBuf, i32)> = Vec::new();
     let mut skip_prefix: Option<PathBuf> = None;
     for (p, &wd) in self.os_dirs.range::<Path, _>((Bound::Excluded(root), Bound::Unbounded)).take_while(|(p, _)| p.starts_with(root)) {
@@ -713,6 +825,7 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn forget_linux_subtree(&mut self, prefix: &Path) {
+    self.pending_watch.remove_subtree(prefix);
     if self.os_dirs.is_empty() {
       return;
     }
@@ -720,12 +833,18 @@ impl OsWatchTable {
     if keys.is_empty() {
       return;
     }
-    let mut map = write(&self.wd_to_path);
-    for (p, wd) in keys {
-      self.os_dirs.remove(&p);
-      if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-        let _ = inotify::remove_watch(&*self.thread.fd, wd);
+    let mut to_remove_wds = Vec::with_capacity(keys.len());
+    {
+      let mut map = write(&self.wd_to_path);
+      for (p, wd) in keys {
+        self.os_dirs.remove(&p);
+        if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
+          to_remove_wds.push(wd);
+        }
       }
+    }
+    for wd in to_remove_wds {
+      let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
   }
 
@@ -913,8 +1032,11 @@ impl OsWatchTable {
         #[cfg(target_os = "linux")]
         {
           if let Some(wd) = self.os_dirs.remove(root) {
-            let mut map = write(&self.wd_to_path);
-            if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, root) {
+            let emptied = {
+              let mut map = write(&self.wd_to_path);
+              wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, root)
+            };
+            if emptied {
               let _ = inotify::remove_watch(&*self.thread.fd, wd);
             }
           }
@@ -966,11 +1088,15 @@ fn effective_poll_interval_ms(interval_ms: Option<u64>) -> u64 {
   interval_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_POLL_INTERVAL_MS)
 }
 
-pub(super) struct PollWatchTable {
+struct PollSink {
   tx: mpsc::SyncSender<HubMsg>,
   overflow_flag: Arc<AtomicBool>,
   overflow_state: Arc<Mutex<OverflowState>>,
   shutdown: Arc<AtomicBool>,
+}
+
+struct PollWatchSlot {
+  compare_contents: bool,
   pw: Option<PollWatcher>,
   active_interval_ms: Option<u64>,
   watches: FastHashMap<PathBuf, OsWatchRef>,
@@ -978,19 +1104,22 @@ pub(super) struct PollWatchTable {
   intervals: BTreeMap<u64, usize>,
 }
 
-impl PollWatchTable {
-  pub(super) fn new(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>) -> Self {
-    Self { tx, overflow_flag, overflow_state, shutdown, pw: None, active_interval_ms: None, watches: FastHashMap::default(), trie: OsWatchTrie::new(), intervals: BTreeMap::new() }
+impl PollWatchSlot {
+  fn new(compare_contents: bool) -> Self {
+    Self { compare_contents, pw: None, active_interval_ms: None, watches: FastHashMap::default(), trie: OsWatchTrie::new(), intervals: BTreeMap::new() }
   }
 
-  fn spawn_watcher(&self, interval_ms: u64) -> notify::Result<PollWatcher> {
-    let (tx, ov_flag, ov_state, sh) = (self.tx.clone(), Arc::clone(&self.overflow_flag), Arc::clone(&self.overflow_state), Arc::clone(&self.shutdown));
-    let cfg = Config::default().with_follow_symlinks(false).with_poll_interval(Duration::from_millis(interval_ms));
-    PollWatcher::new(move |res| send_hub_ev(&tx, &ov_flag, &ov_state, &sh, res), cfg)
+  fn spawn_watcher(&self, sink: &PollSink, interval_ms: u64) -> notify::Result<PollWatcher> {
+    let (tx, ov_flag, ov_state, sh) = (sink.tx.clone(), Arc::clone(&sink.overflow_flag), Arc::clone(&sink.overflow_state), Arc::clone(&sink.shutdown));
+    let cfg = Config::default().with_follow_symlinks(false).with_poll_interval(Duration::from_millis(interval_ms)).with_compare_contents(self.compare_contents);
+    PollWatcher::new(move |res| send_hub_ev(&tx, &ov_flag, &ov_state, &sh, EventSource::Poll, res), cfg)
   }
 
-  fn watch_all_maximal(&self, pw: &mut PollWatcher) {
+  fn watch_all_maximal(&self, pw: &mut PollWatcher, skip: Option<&Path>) {
     for (p, rc) in &self.watches {
+      if skip.is_some_and(|s| s == p.as_path()) {
+        continue;
+      }
       if !self.trie.has_recursive_ancestor(p) {
         let mode = if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         let _ = pw.watch(p, mode);
@@ -1024,18 +1153,23 @@ impl PollWatchTable {
     *self.intervals.entry(eff_ms).or_insert(0) += 1;
   }
 
-  pub(super) fn add(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) -> notify::Result<()> {
+  fn add(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) -> notify::Result<()> {
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
     let new_min_ms = self.intervals.keys().next().copied().map_or(eff_ms, |cur| cur.min(eff_ms));
+    let covered = self.trie.has_recursive_ancestor(root);
     if self.pw.is_none() || self.active_interval_ms != Some(new_min_ms) {
-      let mut new_pw = self.spawn_watcher(new_min_ms)?;
+      let mut new_pw = self.spawn_watcher(sink, new_min_ms)?;
+      if !covered {
+        let effective_rec = recursive || self.watches.get(root).is_some_and(|rc| rc.recursive > 0);
+        let mode = if effective_rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        new_pw.watch(root, mode)?;
+      }
       self.record_add(root, recursive, eff_ms);
-      self.watch_all_maximal(&mut new_pw);
+      self.watch_all_maximal(&mut new_pw, (!covered).then_some(root));
       self.pw = Some(new_pw);
       self.active_interval_ms = Some(new_min_ms);
       return Ok(());
     }
-    let covered = self.trie.has_recursive_ancestor(root);
     let needs_watch = self.watches.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
     if !covered
       && needs_watch
@@ -1043,12 +1177,19 @@ impl PollWatchTable {
     {
       let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
       pw.watch(root, mode)?;
+      if recursive {
+        let mut subsumed = Vec::new();
+        self.trie.maximal_descendants(root, &mut subsumed);
+        for (desc, _) in subsumed {
+          let _ = pw.unwatch(&desc);
+        }
+      }
     }
     self.record_add(root, recursive, eff_ms);
     Ok(())
   }
 
-  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
+  fn remove(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
     if let Some(cnt) = self.intervals.get_mut(&eff_ms) {
       *cnt = cnt.saturating_sub(1);
@@ -1098,9 +1239,9 @@ impl PollWatchTable {
     }
     let new_min_ms = self.intervals.keys().next().copied().unwrap_or(DEFAULT_POLL_INTERVAL_MS);
     if self.active_interval_ms != Some(new_min_ms)
-      && let Ok(mut new_pw) = self.spawn_watcher(new_min_ms)
+      && let Ok(mut new_pw) = self.spawn_watcher(sink, new_min_ms)
     {
-      self.watch_all_maximal(&mut new_pw);
+      self.watch_all_maximal(&mut new_pw, None);
       self.pw = Some(new_pw);
       self.active_interval_ms = Some(new_min_ms);
       return;
@@ -1124,5 +1265,27 @@ impl PollWatchTable {
         }
       }
     }
+  }
+}
+
+pub(super) struct PollWatchTable {
+  sink: PollSink,
+  mtime: PollWatchSlot,
+  content: PollWatchSlot,
+}
+
+impl PollWatchTable {
+  pub(super) fn new(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>) -> Self {
+    Self { sink: PollSink { tx, overflow_flag, overflow_state, shutdown }, mtime: PollWatchSlot::new(false), content: PollWatchSlot::new(true) }
+  }
+
+  pub(super) fn add(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool) -> notify::Result<()> {
+    let slot = if compare_contents { &mut self.content } else { &mut self.mtime };
+    slot.add(&self.sink, root, recursive, poll_interval_ms)
+  }
+
+  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool) {
+    let slot = if compare_contents { &mut self.content } else { &mut self.mtime };
+    slot.remove(&self.sink, root, recursive, poll_interval_ms);
   }
 }

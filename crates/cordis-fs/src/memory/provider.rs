@@ -69,45 +69,35 @@ impl FsProvider for MemoryFs {
   }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
     self.write_op(src, |sl, st, hw| {
+      enum CopyPayload {
+        Symlink(String),
+        File(Arc<Vec<u8>>, Meta, u64),
+      }
       let dl = locate(dest)?;
       check_file_target(sl.trail, sl.segs.is_empty(), false, &sl.url)?;
       check_file_target(dl.trail, dl.segs.is_empty(), false, &dl.url)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, if opts.dereference { FOLLOW } else { NO_FOLLOW })?;
       let src_entry = st.require_entry(&sl.root, &s_key, s_ok, &sl.url)?;
-      if !opts.dereference
+      let payload = if !opts.dereference
         && let EntryKind::Symlink(target) = &src_entry.kind
       {
-        let target = target.clone();
-        let now = now_millis();
-        st.root_mut(&dl.root, now);
-        let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, NO_FOLLOW_MISS)?;
-        ensure(!d_key.is_empty(), || err(FsErrorCode::IsADirectory, &dl.url))?;
-        let prev = d_ok.then(|| st.entry(&dl.root, &d_key)).flatten();
-        ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &dl.url))?;
-        if !opts.force && prev.is_some() {
-          return if opts.error_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, None)) };
-        }
-        if opts.force && sl.root == dl.root && s_key == d_key {
-          return Ok((0, None));
-        }
-        let created = prev.is_none();
-        if created {
-          self.inner.quota.entries.reserve(1, &dl.url)?;
-        }
-        let store = st.root_mut(&dl.root, now);
-        store.touch_parent(&d_key, now);
-        store.insert(d_key.clone(), Entry { kind: EntryKind::Symlink(target), meta: Meta::new(now, 0o777) });
-        return Ok((0, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })));
-      }
-      let src_node = src_entry.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, &sl.url))?;
-      let (data, mut meta, len) = {
-        let g = read(src_node);
-        (Arc::clone(&g.data), g.meta, g.data.len() as u64)
+        CopyPayload::Symlink(target.clone())
+      } else {
+        let src_node = src_entry.file_node().ok_or_else(|| err(FsErrorCode::IsADirectory, &sl.url))?;
+        let (data, meta, len) = {
+          let g = read(src_node);
+          (Arc::clone(&g.data), g.meta, g.data.len() as u64)
+        };
+        ensure(len <= self.inner.max_file_bytes, || size_limit_err(len, self.inner.max_file_bytes, &dl.url))?;
+        CopyPayload::File(data, meta, len)
       };
-      ensure(len <= self.inner.max_file_bytes, || size_limit_err(len, self.inner.max_file_bytes, &dl.url))?;
+      let (dest_mode, copied_len) = match &payload {
+        CopyPayload::Symlink(_) => (NO_FOLLOW_MISS, 0),
+        CopyPayload::File(_, _, len) => (if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS }, *len),
+      };
       let now = now_millis();
       st.root_mut(&dl.root, now);
-      let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS })?;
+      let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, dest_mode)?;
       ensure(!d_key.is_empty(), || err(FsErrorCode::IsADirectory, &dl.url))?;
       let prev = d_ok.then(|| st.entry(&dl.root, &d_key)).flatten();
       ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &dl.url))?;
@@ -115,18 +105,29 @@ impl FsProvider for MemoryFs {
         return if opts.error_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, None)) };
       }
       if opts.force && sl.root == dl.root && s_key == d_key {
-        return Ok((len, None));
+        return Ok((copied_len, None));
       }
       let created = prev.is_none();
-      self.inner.quota.reserve_file(prev, len, &dl.url)?;
-      let (ver, store) = (self.inner.next_ver(), st.root_mut(&dl.root, now));
+      let entry = match payload {
+        CopyPayload::Symlink(target) => {
+          if created {
+            self.inner.quota.entries.reserve(1, &dl.url)?;
+          }
+          Entry { kind: EntryKind::Symlink(target), meta: Meta::new(now, 0o777) }
+        }
+        CopyPayload::File(data, mut meta, len) => {
+          self.inner.quota.reserve_file(prev, len, &dl.url)?;
+          meta.birthtime = now;
+          if !opts.preserve_timestamps {
+            (meta.mtime, meta.atime) = (now, now);
+          }
+          Entry::file_arc(data, Arc::clone(&self.inner.quota), meta, self.inner.next_ver())
+        }
+      };
+      let store = st.root_mut(&dl.root, now);
       store.touch_parent(&d_key, now);
-      meta.birthtime = now;
-      if !opts.preserve_timestamps {
-        (meta.mtime, meta.atime) = (now, now);
-      }
-      store.insert(d_key.clone(), Entry::file_arc(data, Arc::clone(&self.inner.quota), meta, ver));
-      Ok((len, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
+      store.insert(d_key.clone(), entry);
+      Ok((copied_len, pending_one(hw, &dl.root, &d_key, false, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     })
   }
   fn symlink(&self, target: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {

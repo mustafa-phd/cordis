@@ -23,10 +23,11 @@ pub struct WatchOptions {
   pub recursive: bool,
   pub mode: WatchMode,
   pub poll_interval_ms: Option<u64>,
+  pub compare_contents: bool,
 }
 impl Default for WatchOptions {
   fn default() -> Self {
-    Self { filter: None, debounce_ms: None, recursive: true, mode: WatchMode::Auto, poll_interval_ms: None }
+    Self { filter: None, debounce_ms: None, recursive: true, mode: WatchMode::Auto, poll_interval_ms: None, compare_contents: false }
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -4112,18 +4112,22 @@ fn trust_store_path_delegations_postcard_digest_signed_update_and_bounds() {
   let wins = vec![(None::<u64>, None::<u64>)];
   let roles = vec![KeyRoles::ROOT.bits()];
   let empty_names = Vec::<(Blake3Hash, String)>::new();
-  let dup_dels =
-    vec![("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["a/*".to_owned()], false), ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_b], vec!["b/*".to_owned()], false)];
+  let empty_prefixes = Vec::<String>::new();
+  let dup_dels = vec![
+    ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["a/*".to_owned()], empty_prefixes.clone(), false),
+    ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_b], vec!["b/*".to_owned()], empty_prefixes.clone(), false),
+  ];
   let dup_wire = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, &dup_dels)).unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_wire), Err(IntegrityError::Serialization(_))));
 
   let (hi, lo) = if id_a > id_b { (id_a, id_b) } else { (id_b, id_a) };
   let unsorted_keys_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![hi, lo], vec!["a/*".to_owned()], false)])).unwrap();
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![hi, lo], vec!["a/*".to_owned()], empty_prefixes.clone(), false)]))
+      .unwrap();
   assert!(matches!(TrustStore::from_postcard(&unsorted_keys_wire), Err(IntegrityError::Serialization(_))));
 
   let traversal_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("t".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["../x".to_owned()], false)])).unwrap();
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("t".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["../x".to_owned()], empty_prefixes, false)])).unwrap();
   assert!(matches!(TrustStore::from_postcard(&traversal_wire), Err(IntegrityError::PolicyViolation(_))));
 
   let prefix = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names)).unwrap();
@@ -4133,6 +4137,146 @@ fn trust_store_path_delegations_postcard_digest_signed_update_and_bounds() {
     TrustStore::from_postcard(&too_many_dels),
     Err(IntegrityError::LimitExceeded { kind: "trust store delegations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS + 1 })
   );
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_multi_role_path_delegations_enforce_per_role_bit_and_terminating() {
+  use cordis_integrity::PathDelegation;
+
+  let (op_a, op_b) = (kp(240), kp(241));
+  let mut store = TrustStore::new();
+  let id_a = store.insert_with_window_and_roles(op_a.public_key().clone(), Some(100), Some(9_000), KeyRoles::OPERATIONAL).unwrap();
+  let id_b = store.insert_with_window_and_roles(op_b.public_key().clone(), Some(100), Some(9_000), KeyRoles::OPERATIONAL).unwrap();
+
+  // 1. A single-role WASM_PLUGIN delegation must still block a multi-bit KeyRoles::OPERATIONAL lookup
+  // when the key is not authorized for WASM_PLUGIN on that path.
+  store.add_delegation(PathDelegation::new("wasm-acme", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*".into()], false).unwrap()).unwrap();
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::OPERATIONAL, "acme/mod.wasm", 500).unwrap(), op_a.public_key());
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::OPERATIONAL, "acme/mod.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_b, role: KeyRoles::OPERATIONAL, target_path: "acme/mod.wasm".into() })
+  );
+
+  // 2. Separate per-role delegations must BOTH authorize the key for KeyRoles::OPERATIONAL.
+  store.add_delegation(PathDelegation::new("cp-acme", KeyRoles::CHECKPOINT, vec![id_b], vec!["acme/*".into()], false).unwrap()).unwrap();
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::OPERATIONAL, "acme/mod.wasm", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::OPERATIONAL, "acme/mod.wasm", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+
+  // Authorizing id_a for CHECKPOINT as well satisfies both role bits via separate rules.
+  store.add_delegation(PathDelegation::new("cp-acme-a", KeyRoles::CHECKPOINT, vec![id_a], vec!["acme/*".into()], false).unwrap()).unwrap();
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::OPERATIONAL, "acme/mod.wasm", 500).unwrap(), op_a.public_key());
+
+  // 3. A single-role terminating rule overrides a later multi-role rule for that role bit.
+  store.clear_delegations();
+  store.add_delegation(PathDelegation::new("wasm-term", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["core/*".into()], true).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("op-fallback", KeyRoles::OPERATIONAL, vec![id_b], vec!["core/*".into()], false).unwrap()).unwrap();
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::OPERATIONAL, "core/kernel.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_b, role: KeyRoles::OPERATIONAL, target_path: "core/kernel.wasm".into() })
+  );
+  // Single-role CHECKPOINT lookup is unaffected by the WASM_PLUGIN terminating rule and hits op-fallback.
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::CHECKPOINT, "core/kernel.wasm", 500).unwrap(), op_b.public_key());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_path_hash_prefixes_delegations_and_wire_codec() {
+  use cordis_integrity::PathDelegation;
+
+  let (root_kp, bin_kp, other_kp) = (kp(242), kp(243), kp(244));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let id_bin = store.insert_with_window_and_roles(bin_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_other = store.insert_with_window_and_roles(other_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let target_path = "packages/cordis-core/v1.wasm";
+  let target_hex = blake3_hash(target_path.as_bytes()).to_hex();
+  let p1 = target_hex[..1].to_string();
+  let p2 = target_hex[..2].to_string();
+  let non_matching_prefix = if target_hex.starts_with('0') { "ff".to_string() } else { "00".to_string() };
+
+  // Uppercase hex is normalized to lowercase, sorted, and deduplicated by new_hash_prefixes.
+  let del = PathDelegation::new_hash_prefixes("bin-a", KeyRoles::WASM_PLUGIN, vec![id_bin], vec![p2.to_ascii_uppercase(), non_matching_prefix.clone(), p2.clone()], true).unwrap();
+  assert!(del.path_patterns.is_empty());
+  assert_eq!(del.path_hash_prefixes.len(), 2);
+  assert!(del.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]));
+  assert!(del.matches_path(target_path).unwrap());
+  assert!(del.matches_path(&format!("/{target_path}")).unwrap());
+
+  // Overlapping variable-length prefixes (e.g. "a" + "a0".."af" where shorter prefix must still match).
+  let sibling_longer = format!("{p1}{}", if target_hex.as_bytes()[1] == b'0' { "1" } else { "0" });
+  let overlap_del = PathDelegation::new_hash_prefixes("bin-overlap", KeyRoles::WASM_PLUGIN, vec![id_bin], vec![p1.clone(), sibling_longer], false).unwrap();
+  assert!(overlap_del.matches_path(target_path).unwrap());
+
+  // Validation errors: empty, non-hex, >64 chars, too many prefixes, and mutual exclusion.
+  assert!(matches!(PathDelegation::new_hash_prefixes("e", KeyRoles::WASM_PLUGIN, vec![id_bin], vec![], false), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(PathDelegation::new_hash_prefixes("e", KeyRoles::WASM_PLUGIN, vec![id_bin], vec!["".into()], false), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(PathDelegation::new_hash_prefixes("e", KeyRoles::WASM_PLUGIN, vec![id_bin], vec!["0g".into()], false), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(
+    PathDelegation::new_hash_prefixes("e", KeyRoles::WASM_PLUGIN, vec![id_bin], vec!["a".repeat(PathDelegation::MAX_HASH_PREFIX_BYTES + 1)], false),
+    Err(IntegrityError::LimitExceeded { .. })
+  ));
+  let too_many: Vec<String> = (0..=PathDelegation::MAX_HASH_PREFIXES).map(|i| format!("{i:04x}")).collect();
+  assert!(matches!(PathDelegation::new_hash_prefixes("e", KeyRoles::WASM_PLUGIN, vec![id_bin], too_many, false), Err(IntegrityError::LimitExceeded { .. })));
+
+  // Mutual exclusion: both path_patterns and path_hash_prefixes populated must be rejected.
+  let mut both = del.clone();
+  both.path_patterns.push("packages/*".into());
+  assert!(matches!(store.add_delegation(both), Err(IntegrityError::PolicyViolation(_))));
+
+  // Terminating hash-bin rule blocks fallback wildcard for unauthorized keys, allows authorized key.
+  let d0 = store.digest(b"hash-bin-digest");
+  store.add_delegation(del.clone()).unwrap();
+  let d1 = store.digest(b"hash-bin-digest");
+  assert_ne!(d0, d1, "adding hash-prefix delegation must change TrustStore::digest");
+  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_other], vec!["*".into()], false).unwrap()).unwrap();
+
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_bin, KeyRoles::WASM_PLUGIN, target_path, 500).unwrap(), bin_kp.public_key());
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_other, KeyRoles::WASM_PLUGIN, target_path, 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_other, role: KeyRoles::WASM_PLUGIN, target_path: target_path.into() })
+  );
+
+  // Find a path whose hash does not start with either prefix in `del`; it should fall through to `fallback`.
+  let other_path = (0..1000u32).map(|i| format!("other/pkg-{i}.wasm")).find(|p| !del.matches_path(p).unwrap()).expect("must find non-matching target path");
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_other, KeyRoles::WASM_PLUGIN, &other_path, 500).unwrap(), other_kp.public_key());
+
+  // Canonical postcard round-trip preserves path_hash_prefixes identically.
+  let wire = store.to_postcard().unwrap();
+  let rt = TrustStore::from_postcard(&wire).unwrap();
+  assert_eq!(rt, store);
+  assert_eq!(rt.delegations()[0].path_hash_prefixes, del.path_hash_prefixes);
+
+  // Non-canonical wire forms (uppercase hex, unsorted prefixes, both fields set) must fail closed.
+  let keys = vec![root_kp.public_key().clone()];
+  let empty_rev = Vec::<Blake3Hash>::new();
+  let wins = vec![(None::<u64>, None::<u64>)];
+  let roles = vec![KeyRoles::ROOT.bits()];
+  let empty_names = Vec::<(Blake3Hash, String)>::new();
+  let empty_pats = Vec::<String>::new();
+
+  let upper_wire =
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], empty_pats.clone(), vec!["AB".to_owned()], false)]))
+      .unwrap();
+  assert!(matches!(TrustStore::from_postcard(&upper_wire), Err(IntegrityError::Serialization(_))));
+
+  let unsorted_wire = encode_postcard(&(
+    &keys,
+    &empty_rev,
+    &wins,
+    0u64,
+    &roles,
+    &empty_names,
+    vec![("s".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], empty_pats, vec!["ff".to_owned(), "00".to_owned()], false)],
+  ))
+  .unwrap();
+  assert!(matches!(TrustStore::from_postcard(&unsorted_wire), Err(IntegrityError::Serialization(_))));
+
+  let both_wire =
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("b".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], vec!["a/*".to_owned()], vec!["00".to_owned()], false)]))
+      .unwrap();
+  assert!(matches!(TrustStore::from_postcard(&both_wire), Err(IntegrityError::PolicyViolation(_))));
 }
 
 #[cfg(feature = "ledger")]

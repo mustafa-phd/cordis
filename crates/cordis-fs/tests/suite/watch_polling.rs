@@ -32,6 +32,12 @@ fn count_poll_threads() -> usize {
   rd.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).filter(|name| name.trim() == "notify-rs poll").count()
 }
 
+#[cfg(target_os = "linux")]
+fn count_inotify_threads() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return 0 };
+  rd.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok()).filter(|name| name.trim().starts_with("cordis-fs-inot")).count()
+}
+
 fn poll_opts(recursive: bool, poll_interval_ms: Option<u64>) -> WatchOptions {
   WatchOptions { debounce_ms: Some(0), recursive, mode: WatchMode::Poll, poll_interval_ms, ..Default::default() }
 }
@@ -173,6 +179,9 @@ async fn auto_mode_falls_back_to_polling_on_step_watch_enospc() {
   wait_until("step_watch ENOSPC fallback activates poll thread and frees inotify watches", || async { count_poll_threads() == 1 && crate::common::count_inotify_watches() <= initial_wd }).await;
   assert_eq!(err_count.load(Ordering::Acquire), 0, "Auto step_watch fallback must not emit Busy error");
 
+  let any_ev = next_matching_event(&mut wh.rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Any && e.url == dir.url("root/")).await;
+  assert!(any_ev.is_some(), "Auto step_watch fallback must emit WatchEventKind::Any rescan signal");
+
   dir.write("root/burst/d5/after_fallback.txt", "ok");
   wh.expect(WatchEventKind::Create, "/root/burst/d5/after_fallback.txt").await;
 
@@ -218,7 +227,7 @@ async fn poll_mode_enforces_filter_temp_files_confinement_policy_and_debounce() 
 
   // Confined + policy-restricted Fs allowing WATCH only inside dir.
   let conf_fs = confined_local_fs(&root_url, FsPermissionSet::WATCH | FsPermissionSet::READ | FsPermissionSet::WRITE);
-  let opts = WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: Some(30), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25) };
+  let opts = WatchOptions { filter: Some(WatchFilter::Patterns(vec!["*.rs".into()])), debounce_ms: Some(30), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), ..Default::default() };
   let mut wh = WatchHarness::start(&conf_fs, &root_url, opts).await;
 
   // Ignored by WatchFilter, temporary filename, and symlink escaping confinement.
@@ -307,4 +316,292 @@ async fn poll_interval_reconciliation_and_clean_disposal_without_leaks() {
   d3();
   w3.dispose();
   wait_until("final poll thread released", || async { count_poll_threads() == 0 }).await;
+}
+
+#[tokio::test]
+async fn mixed_native_and_poll_isolation_and_poll_only_skips_os_watcher() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = local_fs();
+  let dir = TestDir::new("mixed-native-poll");
+
+  // 1. Poll-only hub does not start OsWatchTable or allocate inotify watches.
+  #[cfg(target_os = "linux")]
+  let initial_wd = crate::common::count_inotify_watches();
+  let poll_only = WatchHarness::start_exclusive(&fs, &dir.url(""), poll_opts(false, Some(25))).await;
+  #[cfg(target_os = "linux")]
+  {
+    assert_eq!(count_poll_threads(), 1, "poll-only watcher must start poll thread");
+    assert_eq!(count_inotify_threads(), 0, "poll-only hub must not start inotify reader thread");
+    assert_eq!(crate::common::count_inotify_watches(), initial_wd, "poll-only hub must not allocate inotify watches");
+  }
+  poll_only.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("poll-only thread released", || async { count_poll_threads() == 0 }).await;
+
+  // 2. Mixed Native + Poll on the same directory do not cross-deliver duplicate events.
+  let mut native = WatchHarness::start_exclusive(&fs, &dir.url(""), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  let mut poll = WatchHarness::start_exclusive(&fs, &dir.url(""), poll_opts(false, Some(25))).await;
+
+  dir.write("one.txt", "1");
+  dir.write("two.txt", "2");
+
+  let (mut native_one, mut poll_one) = (0usize, 0usize);
+  let nat_two = next_matching_event(
+    &mut native.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/one.txt") {
+        native_one += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/two.txt"),
+  )
+  .await;
+  let poll_two = next_matching_event(
+    &mut poll.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/one.txt") {
+        poll_one += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/two.txt"),
+  )
+  .await;
+  assert!(nat_two.is_some() && poll_two.is_some(), "expected both native and poll watchers to observe two.txt");
+  assert_eq!(native_one, 1, "native watcher must not receive duplicate poll events");
+  assert_eq!(poll_one, 1, "poll watcher must not receive duplicate native events");
+
+  native.dispose();
+  poll.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("poll thread released after mixed test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[tokio::test]
+async fn poll_watch_propagates_errors_and_unwatches_subsumed_descendants() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = local_fs();
+  let dir = TestDir::new("poll-err-and-subsume");
+  dir.mkdir("pause_dir");
+  dir.mkdir("victim_initial");
+  dir.mkdir("keep");
+  dir.mkdir("victim_rebuild");
+  dir.mkdir("tree/child");
+
+  // Helper to pause the hub worker via a native predicate filter.
+  let start_pauser = |name: &str| {
+    let pause_url = dir.url("pause_dir/");
+    let fs_ref = &fs;
+    let trigger_name = name.to_owned();
+    async move {
+      let (paused_tx, paused_rx) = oneshot::channel();
+      let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+      let paused_tx = Mutex::new(Some(paused_tx));
+      let resume_rx = Mutex::new(Some(resume_rx));
+      let tname = trigger_name.clone();
+      let wh = WatchHarness::start_exclusive(
+        fs_ref,
+        &pause_url,
+        WatchOptions {
+          debounce_ms: Some(0),
+          recursive: false,
+          mode: WatchMode::Native,
+          filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+            if rel.ends_with(&tname)
+              && let Some(tx) = paused_tx.lock().unwrap().take()
+            {
+              let _ = tx.send(());
+              if let Some(rx) = resume_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+              }
+            }
+            true
+          }))),
+          ..Default::default()
+        },
+      )
+      .await;
+      (wh, paused_rx, resume_tx)
+    }
+  };
+
+  // 1. Initial poll watch error propagation: victim_initial is deleted while hub worker is paused.
+  let (pauser1, paused_rx1, resume_tx1) = start_pauser("p1.txt").await;
+  dir.write("pause_dir/p1.txt", "1");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx1).await.expect("pauser1 did not trigger").unwrap();
+
+  let local = Arc::new(LocalFs::new());
+  let w_init_fail = Arc::new(Watcher::new(dir.url("victim_initial/"), poll_opts(false, Some(25))));
+  let (err_tx1, err_rx1) = oneshot::channel();
+  let err_tx1 = Mutex::new(Some(err_tx1));
+  let _eu1 = w_init_fail.on_error(move |e| {
+    if let Some(tx) = err_tx1.lock().unwrap().take() {
+      let _ = tx.send(e);
+    }
+  });
+  let d_init = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&w_init_fail));
+    watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+  std::fs::remove_dir_all(dir.join("victim_initial")).unwrap();
+  let _ = resume_tx1.send(());
+
+  let err1 = tokio::time::timeout(Duration::from_secs(5), err_rx1).await.expect("timed out waiting for initial poll watch error").unwrap();
+  assert!(matches!(err1.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "expected poll error code, got {:?}", err1.code);
+  d_init();
+  w_init_fail.dispose();
+  pauser1.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("zero poll threads after failed initial poll watch", || async { count_poll_threads() == 0 }).await;
+
+  // 2. Interval-reducing poll watch error propagation keeps existing poll watcher alive.
+  let mut keep = WatchHarness::start_exclusive(&fs, &dir.url("keep/"), poll_opts(false, Some(150))).await;
+  let (pauser2, paused_rx2, resume_tx2) = start_pauser("p2.txt").await;
+  dir.write("pause_dir/p2.txt", "2");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx2).await.expect("pauser2 did not trigger").unwrap();
+
+  let w_rebuild_fail = Arc::new(Watcher::new(dir.url("victim_rebuild/"), poll_opts(false, Some(25))));
+  let (err_tx2, err_rx2) = oneshot::channel();
+  let err_tx2 = Mutex::new(Some(err_tx2));
+  let _eu2 = w_rebuild_fail.on_error(move |e| {
+    if let Some(tx) = err_tx2.lock().unwrap().take() {
+      let _ = tx.send(e);
+    }
+  });
+  let d_reb = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&w_rebuild_fail));
+    watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+  std::fs::remove_dir_all(dir.join("victim_rebuild")).unwrap();
+  let _ = resume_tx2.send(());
+
+  let err2 = tokio::time::timeout(Duration::from_secs(5), err_rx2).await.expect("timed out waiting for rebuild poll watch error").unwrap();
+  assert!(matches!(err2.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "expected rebuild poll error code, got {:?}", err2.code);
+  d_reb();
+  w_rebuild_fail.dispose();
+  pauser2.dispose();
+
+  assert!(!keep.watcher.is_closed(), "keep watcher was unexpectedly closed");
+  #[cfg(target_os = "linux")]
+  wait_until("keep poll thread remains 1 after failed rebuild", || async { count_poll_threads() == 1 }).await;
+  dir.write("keep/still_alive.txt", "ok");
+  keep.expect(WatchEventKind::Create, "/keep/still_alive.txt").await;
+  keep.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("poll thread released after keep disposed", || async { count_poll_threads() == 0 }).await;
+
+  // 3. Adding a recursive poll ancestor unwatches subsumed descendants (no duplicate events).
+  let mut child = WatchHarness::start_exclusive(&fs, &dir.url("tree/child/"), poll_opts(true, Some(25))).await;
+  let mut parent = WatchHarness::start_exclusive(&fs, &dir.url("tree/"), poll_opts(true, Some(25))).await;
+
+  dir.write("tree/child/a.txt", "a");
+  dir.write("tree/child/b.txt", "b");
+
+  let (mut child_a, mut parent_a) = (0usize, 0usize);
+  let child_b = next_matching_event(
+    &mut child.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/child/a.txt") {
+        child_a += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/child/b.txt"),
+  )
+  .await;
+  let parent_b = next_matching_event(
+    &mut parent.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/child/a.txt") {
+        parent_a += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/tree/child/b.txt"),
+  )
+  .await;
+  assert!(child_b.is_some() && parent_b.is_some(), "expected both child and parent poll watchers to observe b.txt");
+  assert_eq!(child_a, 1, "child poll watcher must not receive duplicate events after ancestor subsumption");
+  assert_eq!(parent_a, 1, "parent poll watcher must not receive duplicate events after ancestor subsumption");
+
+  child.dispose();
+  parent.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("poll thread released after subsumption test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[tokio::test]
+async fn poll_compare_contents_detects_same_mtime_writes_in_isolated_slot() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = local_fs();
+  let dir = TestDir::new("poll-compare-contents");
+  dir.mkdir("watched");
+  dir.mkdir("staging");
+  dir.write("watched/target.txt", "aaaa");
+
+  // Pin an explicit mtime on target.txt before starting watchers.
+  let target_url = dir.url("watched/target.txt");
+  let orig_mtime = fs.stat(&target_url).await.unwrap().mtime_ms - 5_000;
+  fs.set_times(&target_url, FileTimes { accessed_ms: None, modified_ms: Some(orig_mtime) }).await.unwrap();
+
+  let mtime_opts = WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: false, ..Default::default() };
+  let content_opts = WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: true, ..Default::default() };
+  assert!(!WatchOptions::default().compare_contents, "compare_contents must default to false");
+
+  let mut mtime_w = WatchHarness::start_exclusive(&fs, &dir.url("watched/"), mtime_opts).await;
+  let mut content_w = WatchHarness::start_exclusive(&fs, &dir.url("watched/"), content_opts).await;
+  #[cfg(target_os = "linux")]
+  wait_until("separate mtime and compare_contents poll threads started", || async { count_poll_threads() == 2 }).await;
+
+  // Atomically replace watched/target.txt with equal-length different bytes and identical mtime.
+  dir.write("staging/replacement.txt", "bbbb");
+  let staged_url = dir.url("staging/replacement.txt");
+  fs.set_times(&staged_url, FileTimes { accessed_ms: None, modified_ms: Some(orig_mtime) }).await.unwrap();
+  std::fs::rename(dir.join("staging/replacement.txt"), dir.join("watched/target.txt")).unwrap();
+
+  // Sentinel file ensures both poll slots have completed a scan after the replacement.
+  dir.write("watched/sentinel.txt", "done");
+
+  let mut content_saw_modify = false;
+  let content_sentinel = next_matching_event(
+    &mut content_w.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/watched/target.txt") {
+        content_saw_modify = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/sentinel.txt"),
+  )
+  .await;
+  assert!(content_sentinel.is_some(), "compare_contents poll watcher did not observe sentinel.txt");
+  if !content_saw_modify {
+    let mod_ev = next_matching_event(&mut content_w.rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/watched/target.txt")).await;
+    content_saw_modify = mod_ev.is_some();
+  }
+  assert!(content_saw_modify, "compare_contents: true must detect equal-length same-mtime content change");
+
+  let mut mtime_saw_modify = false;
+  let mtime_sentinel = next_matching_event(
+    &mut mtime_w.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/watched/target.txt") {
+        mtime_saw_modify = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/sentinel.txt"),
+  )
+  .await;
+  assert!(mtime_sentinel.is_some(), "mtime-only poll watcher did not observe sentinel.txt");
+  assert!(!mtime_saw_modify, "compare_contents: false must not hash equal-length same-mtime writes");
+
+  content_w.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("compare_contents poll thread released independently", || async { count_poll_threads() == 1 }).await;
+
+  mtime_w.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("all poll threads released", || async { count_poll_threads() == 0 }).await;
 }
