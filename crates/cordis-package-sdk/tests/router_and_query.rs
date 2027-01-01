@@ -509,3 +509,192 @@ fn typed_extractors_avoid_body_cloning_and_enforce_json_limit() {
     assert!(matches!(small_req.json_bounded::<Item>(2), Err(HttpError::RequestBodyTooLarge { limit: 2, .. })));
   }
 }
+
+#[test]
+fn router_normalizes_paths_before_middlewares_preventing_prefix_bypass() {
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  let mw_hits = Arc::new(AtomicUsize::new(0));
+  let mw_hits_clone = Arc::clone(&mw_hits);
+
+  let mut router = Router::new();
+  router
+    .middleware(move |req, next| {
+      mw_hits_clone.fetch_add(1, Ordering::Relaxed);
+      if req.path().starts_with("/admin") && req.header_value("x-auth") != Some("ok") {
+        return Response::forbidden(format!("denied:{}", req.path()));
+      }
+      next.run(req)
+    })
+    .get("/admin/secret", |req, _params| Response::text(format!("secret:{}:{:?}", req.path(), req.query())))
+    .get("/users/:id", |req, params| Response::text(format!("{}:{}", req.path(), params.get("id").unwrap_or(""))));
+
+  // Traversal, percent-encoding, dot, duplicate slash, and trailing slash variants must all be normalized BEFORE middleware runs.
+  for bypass in ["/public/../admin/secret", "/%61dmin/secret", "/admin/%73ecret", "/./admin//secret/", "/public/%2e%2e/admin/secret?k=v#frag", "admin/secret"] {
+    let blocked = router.handle(Request::get(bypass));
+    assert_eq!(blocked.status, 403, "bypass {bypass:?} must be blocked by auth middleware");
+    assert_eq!(blocked.body_text().unwrap(), "denied:/admin/secret", "bypass {bypass:?}");
+  }
+
+  // Authorized request preserves normalized path and query string.
+  let ok = router.handle(Request::get("/public/../admin/secret?mode=full#top").header("x-auth", "ok"));
+  assert_eq!((ok.status, ok.body_text().unwrap()), (200, "secret:/admin/secret:Some(\"mode=full\")"));
+
+  // Single-decoding is preserved when middlewares are registered (no double-decoding of %25).
+  let pct = router.handle(Request::get("/users/100%25"));
+  assert_eq!((pct.status, pct.body_text().unwrap()), (200, "/users/100%:100%"));
+  let dbl = router.handle(Request::get("/users/%252e%252e"));
+  assert_eq!((dbl.status, dbl.body_text().unwrap()), (200, "/users/%2e%2e:%2e%2e"));
+
+  // Malformed or root-escaping paths fail with 400 BEFORE middlewares execute.
+  let before = mw_hits.load(Ordering::Relaxed);
+  for bad in ["/../etc/passwd", "/users/a%2fb", "/users/a%00b", "/users/bad%2"] {
+    let resp = router.handle(Request::get(bad));
+    assert_eq!(resp.status, 400, "bad path {bad:?}");
+  }
+  assert_eq!(mw_hits.load(Ordering::Relaxed), before, "middleware must not run on invalid paths");
+
+  // If a middleware rewrites the path, subsequent middlewares and dispatch see the re-normalized path.
+  let mut rewrite_router = Router::new();
+  rewrite_router
+    .middleware(|mut req, next| {
+      if req.path() == "/alias" {
+        req.path_with_query = String::from("/public/../admin/panel?from=alias");
+      }
+      next.run(req)
+    })
+    .middleware(|req, next| if req.path().starts_with("/admin") { Response::forbidden(req.path()) } else { next.run(req) })
+    .get("/admin/panel", |_req, _params| Response::text("panel"));
+  let rewritten = rewrite_router.handle(Request::get("/alias"));
+  assert_eq!((rewritten.status, rewritten.body_text().unwrap()), (403, "/admin/panel"));
+}
+
+#[test]
+fn postcard_extractor_enforces_1mib_body_limit() {
+  use cordis_package_sdk::Deserialize;
+  use cordis_package_sdk::wasi_http::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Postcard};
+
+  #[derive(Debug, Deserialize)]
+  struct Blob {
+    #[allow(dead_code)]
+    data: Vec<u8>,
+  }
+
+  let mut router = Router::new();
+  router.route_typed(Method::Post, "/pc", |Postcard(_): Postcard<Blob>| Response::text("ok"));
+
+  let oversized = vec![0u8; DEFAULT_MAX_POSTCARD_BODY_BYTES + 1];
+  let resp_413 = router.handle(Request::post("/pc").body(oversized));
+  assert_eq!(resp_413.status, 413);
+  assert!(resp_413.body_text().unwrap().contains("exceeds limit"));
+}
+
+#[test]
+fn router_wildcard_empty_trailing_matches_when_child_nodes_exist() {
+  let mut router = Router::new();
+  router
+    .get("/files/*path/download", |_req, params| Response::text(format!("dl:{}", params.get("path").unwrap_or(""))))
+    .get("/files/*path", |_req, params| Response::text(format!("raw:{}", params.get("path").unwrap_or(""))))
+    .get("/nested/*a/*b", |_req, params| Response::text(format!("{}|{}", params.get("a").unwrap_or(""), params.get("b").unwrap_or(""))))
+    .get("/nested/*a/meta", |_req, params| Response::text(format!("meta:{}", params.get("a").unwrap_or(""))))
+    .get("/nested/*a/*b/tail", |_req, params| Response::text(format!("tail:{}|{}", params.get("a").unwrap_or(""), params.get("b").unwrap_or(""))));
+
+  // Empty trailing wildcard on `/files/*path` when static child `download` exists.
+  assert_eq!(router.handle(Request::get("/files")).body_text().unwrap(), "raw:");
+  assert_eq!(router.handle(Request::get("/files/")).body_text().unwrap(), "raw:");
+  assert_eq!(router.handle(Request::get("/files/download")).body_text().unwrap(), "dl:");
+  assert_eq!(router.handle(Request::get("/files/a/b/download")).body_text().unwrap(), "dl:a/b");
+  assert_eq!(router.handle(Request::get("/files/a/b")).body_text().unwrap(), "raw:a/b");
+
+  // Nested wildcards with sibling static child and trailing child nodes.
+  assert_eq!(router.handle(Request::get("/nested")).body_text().unwrap(), "|");
+  assert_eq!(router.handle(Request::get("/nested/")).body_text().unwrap(), "|");
+  assert_eq!(router.handle(Request::get("/nested/x/meta")).body_text().unwrap(), "meta:x");
+  assert_eq!(router.handle(Request::get("/nested/x/y/tail")).body_text().unwrap(), "tail:x/y|");
+  let nested_hit = router.handle(Request::get("/nested/x/y"));
+  assert_eq!(nested_hit.status, 200);
+}
+
+#[test]
+fn typed_query_and_path_extractors_with_serde_and_400_errors() {
+  use cordis_package_sdk::Deserialize;
+  use cordis_package_sdk::wasi_http::{Path, Query};
+  use std::collections::BTreeMap;
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  #[serde(rename_all = "lowercase")]
+  enum SortDir {
+    Asc,
+    Desc,
+  }
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct SearchQuery {
+    q: String,
+    page: u32,
+    #[serde(default)]
+    active: bool,
+    sort: Option<SortDir>,
+  }
+
+  #[derive(Debug, PartialEq, Eq, Deserialize)]
+  struct PostPath {
+    user_id: u64,
+    slug: String,
+  }
+
+  let mut router = Router::new();
+  router
+    .route_typed(Method::Get, "/search", |Query(q): Query<SearchQuery>| format!("{}:{}:{}:{:?}", q.q, q.page, q.active, q.sort))
+    .route_typed(Method::Get, "/users/:id", |(Path(id), Query(map)): (Path<u64>, Query<BTreeMap<String, String>>)| format!("{id}:{}", map.get("tab").map(String::as_str).unwrap_or("none")))
+    .route_typed(Method::Get, "/posts/:user_id/:slug", |Path(p): Path<PostPath>| format!("{}:{}", p.user_id, p.slug))
+    .route_typed(Method::Get, "/tuple/:a/:b", |Path((a, b)): Path<(i32, bool)>| format!("{a}:{b}"))
+    .route_typed(Method::Get, "/unit", |Query(()): Query<()>| "empty-ok");
+
+  // Query struct with percent-decoding, '+' as space, bool, enum, and Option.
+  let ok_q = router.handle(Request::get("/search?q=hello+world&page=3&active=true&sort=desc"));
+  assert_eq!((ok_q.status, ok_q.body_text().unwrap()), (200, "hello world:3:true:Some(Desc)"));
+
+  // Optional & default fields omitted.
+  let opt_q = router.handle(Request::get("/search?q=rust%20sdk&page=1"));
+  assert_eq!((opt_q.status, opt_q.body_text().unwrap()), (200, "rust sdk:1:false:None"));
+
+  // Missing required query field -> 400 with clear message.
+  let miss_q = router.handle(Request::get("/search?q=rust"));
+  assert_eq!(miss_q.status, 400);
+  assert!(miss_q.body_text().unwrap().contains("missing field `page`"));
+
+  // Invalid numeric query value -> 400 with clear message.
+  let bad_q = router.handle(Request::get("/search?q=rust&page=abc"));
+  assert_eq!(bad_q.status, 400);
+  assert!(bad_q.body_text().unwrap().contains("invalid query parameters"));
+
+  // Invalid enum query value -> 400.
+  let bad_enum = router.handle(Request::get("/search?q=rust&page=1&sort=sideways"));
+  assert_eq!(bad_enum.status, 400);
+
+  // Tuple composition of Path<u64> + Query<BTreeMap<..>>.
+  let user_ok = router.handle(Request::get("/users/42?tab=profile"));
+  assert_eq!((user_ok.status, user_ok.body_text().unwrap()), (200, "42:profile"));
+  let user_bad = router.handle(Request::get("/users/not-a-number?tab=profile"));
+  assert_eq!(user_bad.status, 400);
+  assert!(user_bad.body_text().unwrap().contains("invalid path parameters"));
+
+  // Struct Path<PostPath> and tuple Path<(i32, bool)>.
+  let post_ok = router.handle(Request::get("/posts/7/hello%20world"));
+  assert_eq!((post_ok.status, post_ok.body_text().unwrap()), (200, "7:hello world"));
+  let post_bad = router.handle(Request::get("/posts/nope/slug"));
+  assert_eq!(post_bad.status, 400);
+
+  let tuple_ok = router.handle(Request::get("/tuple/-5/true"));
+  assert_eq!((tuple_ok.status, tuple_ok.body_text().unwrap()), (200, "-5:true"));
+  let tuple_bad = router.handle(Request::get("/tuple/-5/maybe"));
+  assert_eq!(tuple_bad.status, 400);
+
+  // Query<()> succeeds on empty query and fails with 400 on non-empty query.
+  assert_eq!(router.handle(Request::get("/unit")).status, 200);
+  assert_eq!(router.handle(Request::get("/unit?x=1")).status, 400);
+}

@@ -36,13 +36,14 @@ impl Params {
 pub struct Next<'a> {
   router: &'a Router,
   index: usize,
+  prev_path: &'a str,
 }
 
 impl Next<'_> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
-    self.router.run_middleware(self.index, req)
+    self.router.run_middleware(self.index, req, self.prev_path)
   }
 }
 
@@ -290,8 +291,18 @@ fn normalize_path_slow(path: &str) -> Result<String, ()> {
 }
 
 #[inline]
-fn normalize_request_path(path: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
-  if is_clean_path(path) { Ok(alloc::borrow::Cow::Borrowed(path)) } else { normalize_path_slow(path).map(alloc::borrow::Cow::Owned) }
+fn normalize_request_in_place(req: &mut Request) -> Result<(), ()> {
+  let raw_path = req.path();
+  if is_clean_path(raw_path) {
+    return Ok(());
+  }
+  let raw_len = raw_path.len();
+  let mut normalized = normalize_path_slow(raw_path)?;
+  if raw_len < req.path_with_query.len() {
+    normalized.push_str(&req.path_with_query[raw_len..]);
+  }
+  req.path_with_query = normalized;
+  Ok(())
 }
 
 fn insert_handler(handlers: &mut Vec<RouteHandler>, method: Option<Method>, param_names: Box<[Box<str>]>, handler: BoxedHandler) {
@@ -399,12 +410,11 @@ fn match_dynamic<'a, 'p>(
           }
         }
       }
-      if !child.handlers.is_empty() {
+      if !child.handlers.is_empty() || child.wildcard_child.is_some() {
         captures.push(Capture::Wildcard(&segs[offset..]));
-        if let Some(hit) = find_handler(&child.handlers, method) {
+        if let Some(hit) = match_dynamic(child, segs, segs.len(), method, captures, allowed, cache) {
           return Some(hit);
         }
-        record_allowed(&child.handlers, allowed);
         captures.truncate(cp);
       }
     }
@@ -539,16 +549,21 @@ impl Router {
     self
   }
 
-  fn run_middleware(&self, index: usize, req: Request) -> Response {
-    if let Some(mw) = self.middlewares.get(index) { mw(req, Next { router: self, index: index + 1 }) } else { self.dispatch(req) }
+  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str) -> Response {
+    if req.path() != prev_path {
+      if normalize_request_in_place(&mut req).is_err() {
+        return Response::bad_request("Bad Request");
+      }
+      let next_path = String::from(req.path());
+      return self.run_middleware(index, req, &next_path);
+    }
+    if let Some(mw) = self.middlewares.get(index) { mw(req, Next { router: self, index: index + 1, prev_path }) } else { self.dispatch_normalized(req) }
   }
 
-  fn dispatch(&self, req: Request) -> Response {
-    let Ok(normalized) = normalize_request_path(req.path()) else {
-      return Response::bad_request("Bad Request");
-    };
+  fn dispatch_normalized(&self, req: Request) -> Response {
+    let normalized = req.path();
     let mut allowed: Option<BTreeSet<&str>> = None;
-    if let Some(static_handlers) = self.lookup_static_canonical(&normalized) {
+    if let Some(static_handlers) = self.lookup_static_canonical(normalized) {
       if let Some(handler) = find_handler(static_handlers, &req.method) {
         return (handler.handler)(req, Params::default());
       }
@@ -588,11 +603,18 @@ impl Router {
     Response::not_found("Not Found")
   }
 
-  /// Dispatches an incoming [`Request`], running registered middlewares and returning
-  /// automatic `404` or `405` (`Allow`) responses when no route matches.
-  pub fn handle(&self, req: Request) -> Response {
+  /// Dispatches an incoming [`Request`], normalizing the request path before running
+  /// registered middlewares and returning automatic `404` or `405` (`Allow`) responses.
+  pub fn handle(&self, mut req: Request) -> Response {
     let is_head = req.method == Method::Head;
-    let mut resp = if self.middlewares.is_empty() { self.dispatch(req) } else { self.run_middleware(0, req) };
+    let mut resp = if normalize_request_in_place(&mut req).is_err() {
+      Response::bad_request("Bad Request")
+    } else if self.middlewares.is_empty() {
+      self.dispatch_normalized(req)
+    } else {
+      let normalized_path = String::from(req.path());
+      self.run_middleware(0, req, &normalized_path)
+    };
     if is_head {
       resp.body.clear();
       resp.trailers = None;

@@ -19,7 +19,7 @@ use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
 #[cfg(feature = "json")]
 pub use extract::DEFAULT_MAX_JSON_BODY_BYTES;
-pub use extract::{ExtractError, FromRequest, Postcard};
+pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, ExtractError, FromRequest, Path, Postcard, Query};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
 pub use router::{Next, Params, Router};
