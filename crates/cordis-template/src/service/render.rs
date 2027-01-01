@@ -9,9 +9,8 @@ use crate::{
   ir::{CompiledTemplate, ComponentLibrary, DEFAULT_MAX_COMPONENT_DEPTH, HostRegistry, VmLimits},
 };
 use cordis_ssr::{
-  __internal::{CleanHtmlValidator, typed_chunk},
-  AbortSignal, ErrorMode, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw, render_stream_with_options,
-  render_to_string_with_options, try_suspense_with_fallback,
+  __internal::CleanHtmlValidator, AbortSignal, ErrorMode, Html, HtmlStream, NoncePolicy, PageInfo, RenderHead, RenderOptions, SsrError, TemplateChunkFlags, TemplateValue, fragment, h, raw,
+  render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, verified_chunk,
 };
 use futures_util::{
   StreamExt,
@@ -201,7 +200,7 @@ pub(super) fn eval_entry_to_chunk(
   if cancel.is_none()
     && opts.abort_signal.is_none()
     && let Some(flat) = resolved_plan.and_then(ResolvedPlan::flat)
-    && let Some((buf, flags)) = flat.try_render(props, limits.max_fuel, limits.max_depth, limits.max_allocations)
+    && let Some((buf, flags)) = flat.try_render(props, limits.max_fuel, limits.max_depth, DEFAULT_MAX_COMPONENT_DEPTH, limits.max_allocations)
   {
     check_max_output_with_opts(buf.len(), opts)?;
     return Ok((buf, flags));
@@ -246,8 +245,18 @@ pub(super) fn map_ssr_err(e: SsrError) -> TemplateError {
     o => TemplateError::Render(o.to_string()),
   }
 }
+#[inline]
+fn chunk_to_html(html: String, flags: TemplateChunkFlags) -> Html {
+  if html.is_empty() {
+    Html::Empty
+  } else if flags.is_clean() {
+    verified_chunk(html)
+  } else {
+    raw(html)
+  }
+}
 pub(super) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, opts: &RenderOptions) -> Result<String, TemplateError> {
-  let node = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
+  let node = chunk_to_html(html, flags);
   futures_util::FutureExt::now_or_never(render_to_string_with_options(node, opts))
     .ok_or_else(|| TemplateError::Render("synchronous SSR render unexpectedly yielded pending".into()))?
     .map_err(map_ssr_err)
@@ -404,7 +413,7 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
       check_ready(ctx.cancel.as_ref(), opts)?;
       return Ok((assembled, TemplateChunkFlags::EMPTY, false));
     }
-    let html = if assembled.is_empty() { Html::Empty } else { typed_chunk(assembled, TemplateChunkFlags::EMPTY) };
+    let html = if assembled.is_empty() { Html::Empty } else { raw(assembled) };
     let rendered = await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), None).await?;
     return Ok((rendered, TemplateChunkFlags::EMPTY, true));
   }
@@ -435,7 +444,7 @@ pub(super) async fn finish_html_with_head(
       return Ok(html);
     }
   }
-  let body = if html.is_empty() { Html::Empty } else { typed_chunk(html, flags) };
+  let body = chunk_to_html(html, flags);
   let node = if nodes.is_empty() { body } else { fragment([Html::Head(nodes), body]) };
   await_cancellable(render_to_string_with_options(node, opts), cancel, None).await
 }
@@ -452,7 +461,7 @@ fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Opti
   let (non_empty_fb, mut loading_s) = (fb.filter(|f| !f.is_empty()), String::new());
   let loading_flags =
     if include_loading { non_empty_fb.as_ref().map_or_else(|| CleanHtmlValidator::default().finish(), |f| f.push_loading_text(&mut loading_s)) } else { CleanHtmlValidator::default().finish() };
-  let loading = if loading_s.is_empty() { Html::Empty } else { typed_chunk(loading_s, loading_flags) };
+  let loading = chunk_to_html(loading_s, loading_flags);
   let fb_html = || non_empty_fb.as_ref().map(|f| seg_buf_to_ssr_html((**f).clone(), cancel, include_loading, slot_cancelled));
   let (err_fb, none_fb, cancel_cl, slot_cancelled_cl) = (fb_html(), matches!(src, PendingSource::Resolver(..)).then(fb_html).flatten(), cancel.cloned(), slot_cancelled.cloned());
   try_suspense_with_fallback(
@@ -476,7 +485,7 @@ fn pending_to_ssr_html(fb: Option<Arc<SegBuf>>, src: PendingSource, cancel: Opti
 }
 fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, include_loading: bool, slot_cancelled: Option<&Arc<AtomicBool>>) -> Html {
   if seg_buf.segs.is_empty() {
-    return if seg_buf.buf.is_empty() { Html::Empty } else { typed_chunk(seg_buf.buf, seg_buf.buf_flags) };
+    return chunk_to_html(seg_buf.buf, seg_buf.buf_flags);
   }
   let (mut nodes, mut pending_raw) = (Vec::with_capacity(seg_buf.segs.len() + 1), None::<(String, TemplateChunkFlags)>);
   seg_buf.segs.into_iter().chain((!seg_buf.buf.is_empty()).then_some(Seg::Ready(seg_buf.buf, seg_buf.buf_flags))).for_each(|seg| match seg {
@@ -489,14 +498,14 @@ fn seg_buf_to_ssr_html(seg_buf: SegBuf, cancel: Option<&Arc<AtomicBool>>, includ
     },
     Seg::Pending(fb, src) => {
       if let Some((s, flags)) = pending_raw.take() {
-        nodes.push(typed_chunk(s, flags));
+        nodes.push(chunk_to_html(s, flags));
       }
       nodes.push(pending_to_ssr_html(fb, src, cancel, include_loading, slot_cancelled));
     }
     Seg::Ready(_, _) => {}
   });
   if let Some((s, flags)) = pending_raw {
-    nodes.push(typed_chunk(s, flags));
+    nodes.push(chunk_to_html(s, flags));
   }
   if nodes.len() <= 1 { nodes.pop().unwrap_or(Html::Empty) } else { fragment(nodes) }
 }

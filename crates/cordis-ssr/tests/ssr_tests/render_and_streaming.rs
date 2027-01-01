@@ -9008,17 +9008,14 @@ async fn render_options_validate_nonce_and_typed_chunk_fast_path_and_fallback() 
   assert_eq!(collect_stream_str(make_page(true), Some(in_order_opts(ErrorMode::Fallback))).await, collect_stream_str(make_page(false), Some(in_order_opts(ErrorMode::Fallback))).await,);
 
   // Dirty TypedChunk containing </template> inside OOO suspense must be safely escaped.
-  let dirty_susp = doc([h("title").text("Dirty")], [suspense("loading", async { cordis_ssr::__internal::typed_chunk("<div>ok</template><script>xss()</script></div>", TemplateChunkFlags::EMPTY) })]);
+  let dirty_susp = doc([h("title").text("Dirty")], [suspense("loading", async { verified_chunk("<div>ok</template><script>xss()</script></div>") })]);
   let out = collect_stream_str(dirty_susp, Some(no_nonce_opts())).await;
   let (_, after_open) = out.split_once(r#"<template id="cordis-c-0" data-cordis-c="0">"#).expect("slot open");
   let (tpl_body, _) = after_open.split_once("</template>").expect("slot close");
   assert!(!tpl_body.contains("</template>"), "dirty chunk broke out of template: {tpl_body}");
 
   // Clean TypedChunk inside raw <svg> preserves foreign context so subsequent <script> is not nonced.
-  let svg_page = doc(
-    [h("title").text("Svg")],
-    [raw("<svg>"), cordis_ssr::__internal::typed_chunk("<g><title>t</title></g>", TemplateChunkFlags::EMPTY), verified_chunk("<g></g>"), raw("<script>inSvg()</script></svg>")],
-  );
+  let svg_page = doc([h("title").text("Svg")], [raw("<svg>"), verified_chunk("<g><title>t</title></g>"), verified_chunk("<g></g>"), raw("<script>inSvg()</script></svg>")]);
   let svg_out = render_to_string_with_options(svg_page, &RenderOptions::new().with_nonce("n123")).await.unwrap();
   assert!(svg_out.contains("<script>inSvg()</script>"), "svg foreign context lost: {svg_out}");
 }
@@ -9150,24 +9147,29 @@ async fn in_order_pre_flush_fast_slot_preserves_rawtext_and_comment_scanner_stat
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn verified_chunk_and_clean_html_validator_seal_contract() {
-  use cordis_ssr::{
-    __internal::{CleanHtmlValidator, typed_chunk},
-    verified_chunk,
-  };
+  use cordis_ssr::{__internal::CleanHtmlValidator, verified_chunk};
   let mut good = CleanHtmlValidator::default();
   good.feed_chunk("<div><a href=\"/ok\">ok</a></div>");
   assert!(good.finish().is_clean(), "valid HTML chunk must certify CLEAN");
 
   let mut evil = CleanHtmlValidator::default();
   evil.feed_chunk("</template><script>xss()</script>");
-  let evil_flags = evil.finish();
-  assert!(!evil_flags.is_clean(), "</template> breakout must not certify CLEAN");
+  assert!(!evil.finish().is_clean(), "</template> breakout must not certify CLEAN");
 
+  // Unclean chunks passed through verified_chunk must fail closed for both HTML5 context tracking (CSP nonce suppression inside comments) and template escaping.
+  let nonce = "SealNonce1234567";
   let page = fragment([
-    suspense("loading", async move { typed_chunk("</template><script>xss()</script>", evil_flags) }),
-    suspense("loading2", async move { verified_chunk("</template><script>xss2()</script>") }),
+    verified_chunk("<!--"),
+    h("script").text("inComment()"),
+    verified_chunk("-->"),
+    verified_chunk("<div>clean</div>"),
+    h("script").text("afterClean()"),
+    suspense("loading", async move { verified_chunk("</template><script>xss()</script>") }),
+    suspense("loading2", async move { verified_chunk("<!-- comment --><script>xss2()</script>") }),
   ]);
-  let out = collect_stream_str(page, Some(RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled))).await;
+  let out = collect_stream_str(page, Some(RenderOptions::new().with_nonce(nonce))).await;
+  assert!(out.contains("<!--<script>inComment()</script>-->"), "dirty <!-- verified_chunk must suppress nonce inside comment: {out}");
+  assert!(out.contains(&format!(r#"<script nonce="{nonce}">afterClean()</script>"#)), "script after clean verified_chunk missing nonce: {out}");
   for id in [0, 1] {
     let open = format!(r#"<template id="cordis-c-{id}" data-cordis-c="{id}">"#);
     let (_, after) = out.split_once(&open).expect("template open");
@@ -12277,4 +12279,109 @@ async fn streaming_progressive_chunk_size_coalesces_small_chunks_across_ooo_and_
     io_tail.push_str(&item.expect("io tail ok"));
   }
   assert_eq!(io_tail, "<span>end</span>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn island_runtime_unmount_cleanup_hooks_and_remount() {
+  let html = render_sync(doc([h("title").text("Island Unmount")], [make_island("CleanupTest", Some(ClientDirective::Load))]));
+  run_node_vm(
+    r#"
+const rt = process.env.CORDIS_RUNTIME_JS;
+function createEnv() {
+  const docEvents = [], byTag = new Map();
+  class EventTarget {
+    constructor() { this._l = new Map(); }
+    addEventListener(t, fn) { (this._l.get(t) || this._l.set(t, []).get(t)).push(fn); }
+    removeEventListener(t, fn) { const a = this._l.get(t); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }
+    dispatchEvent(ev) { for (const fn of [...(this._l.get(ev.type) || [])]) fn(ev); return true; }
+  }
+  class HTMLElement extends EventTarget {
+    constructor(attrs = {}) { super(); this._attrs = { ...attrs }; this.isConnected = false; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+    dispatchEvent(ev) { if (ev.type.startsWith('cordis:')) docEvents.push(ev); return super.dispatchEvent(ev); }
+  }
+  const doc = { readyState: 'complete', currentScript: { remove() {} }, addEventListener() {} };
+  const customElements = { get(n) { return byTag.get(n); }, define(n, c) { byTag.set(n, c); } };
+  const sandbox = {
+    console, atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    Uint8Array, Set, Promise, Object, CustomEvent, HTMLElement,
+    document: doc, customElements, setTimeout: (fn) => fn(), clearTimeout() {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(rt, sandbox);
+  const Ctor = byTag.get('cordis-island');
+  return {
+    sandbox, docEvents,
+    mount(attrs) { const el = new Ctor(attrs); el.isConnected = true; el.connectedCallback(); return el; },
+    remount(el) { el.isConnected = true; el.connectedCallback(); },
+    unmount(el) { el.isConnected = false; el.disconnectedCallback(); },
+  };
+}
+(async () => {
+  const env = createEnv();
+  const log = [];
+
+  // 1. Sync return cleanup + multiple meta.onUnmount hooks + error isolation + cordis:unmount event
+  env.sandbox.$cordisRegisterIsland('SyncClean', (_el, _props, meta) => {
+    log.push('sync:mount');
+    meta.onUnmount(() => { log.push('sync:hook1'); throw new Error('hook1 boom'); });
+    meta.onUnmount(() => { log.push('sync:hook2'); });
+    return () => { log.push('sync:ret'); };
+  });
+  const sEl = env.mount({ 'data-cordis-island': 'SyncClean', 'data-cordis-props': '' });
+  env.unmount(sEl);
+  // Second disconnect must be a no-op (no double cleanup or double cordis:unmount)
+  env.unmount(sEl);
+  assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret']);
+  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncClean').length, 1);
+
+  // 2. Re-connecting an already-hydrated island remains idempotent and does not re-run cleanup or hydrate
+  env.remount(sEl);
+  env.unmount(sEl);
+  assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret']);
+  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncClean').length, 1);
+
+  // 3. Async handler: normal unmount + disconnect-while-pending immediate cleanup
+  let resA, resB;
+  const asyncLog = [];
+  env.sandbox.$cordisRegisterIsland('AsyncNorm', (_el, _props, meta) => {
+    meta.onUnmount(() => asyncLog.push('norm:pre'));
+    return new Promise((r) => { resA = r; });
+  });
+  env.sandbox.$cordisRegisterIsland('AsyncRace', (_el, _props, meta) => {
+    meta.onUnmount(() => asyncLog.push('race:pre'));
+    return new Promise((r) => { resB = r; });
+  });
+  const aEl = env.mount({ 'data-cordis-island': 'AsyncNorm', 'data-cordis-props': '' });
+  const bEl = env.mount({ 'data-cordis-island': 'AsyncRace', 'data-cordis-props': '' });
+  resA(() => asyncLog.push('norm:ret'));
+  env.unmount(bEl);
+  resB(() => asyncLog.push('race:ret'));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asyncLog, ['race:pre', 'race:ret'], 'disconnected pending async island must clean up pre-hook and late-returned cleanup');
+  assert.equal(env.docEvents.some((e) => e.detail && e.detail.name === 'AsyncRace'), false, 'disconnected pending async island must not emit hydrate or unmount events');
+  env.unmount(aEl);
+  assert.deepEqual(asyncLog, ['race:pre', 'race:ret', 'norm:pre', 'norm:ret']);
+  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'AsyncNorm').length, 1);
+
+  // 4. Hydration error runs partially registered onUnmount hooks and does not emit cordis:unmount
+  const errLog = [];
+  env.sandbox.$cordisRegisterIsland('ErrClean', (_el, _props, meta) => {
+    meta.onUnmount(() => errLog.push('err:cleaned'));
+    throw new Error('hydrate fail');
+  });
+  const eEl = env.mount({ 'data-cordis-island': 'ErrClean', 'data-cordis-props': '' });
+  assert.deepEqual(errLog, ['err:cleaned'], 'hydration error must run partially registered cleanup hooks');
+  env.unmount(eEl);
+  assert.equal(env.docEvents.some((e) => e.type === 'cordis:unmount' && e.detail.name === 'ErrClean'), false, 'errored island must not emit cordis:unmount');
+
+  // 5. Never-hydrated interaction island does not emit cordis:unmount on disconnect
+  const iEl = env.mount({ 'data-cordis-island': 'NeverHydrated', 'data-cordis-client': 'interaction', 'data-cordis-props': '' });
+  env.unmount(iEl);
+  assert.equal(env.docEvents.some((e) => e.type === 'cordis:unmount' && e.detail.name === 'NeverHydrated'), false);
+})().catch((e) => { console.error(e); process.exit(1); });
+"#,
+    &[("CORDIS_RUNTIME_JS", extract_script(&html))],
+  );
 }
