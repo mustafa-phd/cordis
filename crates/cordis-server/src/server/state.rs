@@ -249,6 +249,16 @@ impl ServerState {
     drop(old_pub);
     out
   }
+  #[inline]
+  pub(super) fn try_acquire_active(&self) -> Option<ActiveGuard<'_>> {
+    let max = self.config.max_concurrent_requests;
+    if max == 0 {
+      self.active.fetch_add(1, Ordering::AcqRel);
+      Some(ActiveGuard(self))
+    } else {
+      self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).ok().map(|_| ActiveGuard(self))
+    }
+  }
 }
 
 pub(super) struct ActiveGuard<'a>(pub(super) &'a ServerState);

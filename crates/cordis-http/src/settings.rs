@@ -22,6 +22,10 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 pub const DEFAULT_POOL_IDLE_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+pub const HTTP2_MIN_FRAME_SIZE: u32 = 16_384;
+pub const HTTP2_MAX_FRAME_SIZE: u32 = 16_777_215;
+pub const HTTP2_MAX_WINDOW_SIZE: u32 = i32::MAX as u32;
+pub const HTTP2_MIN_CONNECTION_WINDOW_SIZE: u32 = 65_535;
 pub(crate) fn duration_to_ms(d: Duration) -> u64 {
   d.as_millis().min(u64::MAX as u128) as u64
 }
@@ -128,7 +132,8 @@ macro_rules! header_patch_builders {
     }
     duration_setters!(
       timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout,
-      body_timeout_duration => body_timeout, read_timeout_duration => read_timeout, pool_idle_timeout_duration => pool_idle_timeout
+      body_timeout_duration => body_timeout, read_timeout_duration => read_timeout, pool_idle_timeout_duration => pool_idle_timeout,
+      http2_keep_alive_interval_duration => http2_keep_alive_interval
     );
   };
 }
@@ -159,6 +164,14 @@ pub struct HttpConfig {
   pub https_only: Option<bool>,
   #[serde(default)]
   pub http_version: Option<HttpVersionPolicy>,
+  #[serde(default)]
+  pub http2_initial_stream_window_size: Option<u32>,
+  #[serde(default)]
+  pub http2_initial_connection_window_size: Option<u32>,
+  #[serde(default)]
+  pub http2_max_frame_size: Option<u32>,
+  #[serde(default)]
+  pub http2_keep_alive_interval: Option<u64>,
   #[serde(default)]
   pub unix_socket: Option<String>,
   #[serde(default)]
@@ -200,7 +213,8 @@ macro_rules! for_copy_cfg_fields {
   ($m:ident) => {
     $m!(
       timeout, connect_timeout, headers_timeout, body_timeout, read_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
-      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, local_address, tcp_nodelay, tcp_keepalive, capture_trailers
+      pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, http2_initial_stream_window_size, http2_initial_connection_window_size, http2_max_frame_size,
+      http2_keep_alive_interval, local_address, tcp_nodelay, tcp_keepalive, capture_trailers
     )
   };
 }
@@ -217,6 +231,7 @@ impl HttpConfig {
     max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize,
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
+    http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64,
     local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, cache: CacheConfig,
   );
   header_patch_builders!(headers);
@@ -333,6 +348,7 @@ impl RequestConfig {
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, read_timeout: u64, max_redirects: usize, max_body_bytes: usize,
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
+      http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool,
       redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool, cache: CacheConfig
     ];
@@ -382,6 +398,15 @@ impl RequestConfig {
     (self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))), Ok(self)).1
   }
 }
+pub(crate) fn validate_http2_options(stream_win: Option<u32>, conn_win: Option<u32>, max_frame: Option<u32>) -> Result<(), (&'static str, &'static str)> {
+  ensure!(stream_win.is_none_or(|w| w <= HTTP2_MAX_WINDOW_SIZE), ("http2_initial_stream_window_size", "http2_initial_stream_window_size must be <= 2147483647"));
+  ensure!(
+    conn_win.is_none_or(|w| (HTTP2_MIN_CONNECTION_WINDOW_SIZE..=HTTP2_MAX_WINDOW_SIZE).contains(&w)),
+    ("http2_initial_connection_window_size", "http2_initial_connection_window_size must be in 65535..=2147483647")
+  );
+  ensure!(max_frame.is_none_or(|f| (HTTP2_MIN_FRAME_SIZE..=HTTP2_MAX_FRAME_SIZE).contains(&f)), ("http2_max_frame_size", "http2_max_frame_size must be in 16384..=16777215"));
+  Ok(())
+}
 pub(crate) fn validate_tcp_keepalive(ka: &TcpKeepaliveConfig) -> Result<(), (&'static str, &'static str)> {
   ensure!(!ka.idle.is_zero(), ("tcp_keepalive.idle", "tcp_keepalive idle duration must be greater than zero"));
   ensure!(ka.interval.is_none_or(|d| !d.is_zero()), ("tcp_keepalive.interval", "tcp_keepalive interval duration must be greater than zero"));
@@ -405,6 +430,7 @@ pub(crate) fn validate_http_config_full(config: &HttpConfig) -> Result<(Option<U
   config.headers.validate_for_overlay().map_err(|(name, msg)| ve(format!("headers.{name}"), msg))?;
   config.retry.as_ref().map_or(Ok(()), validate_retry_config)?;
   config.cache.as_ref().map_or(Ok(()), validate_cache_config)?;
+  validate_http2_options(config.http2_initial_stream_window_size, config.http2_initial_connection_window_size, config.http2_max_frame_size).map_err(|(path, msg)| ve(path.into(), msg))?;
   if let Some(ka) = &config.tcp_keepalive {
     validate_tcp_keepalive(ka).map_err(|(path, msg)| ve(path.into(), msg))?;
   }

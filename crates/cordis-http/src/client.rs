@@ -138,6 +138,7 @@ struct HopCtx<'a> {
   ov: Option<&'a HttpConfig>,
   on_redirect: Option<&'a RedirectHook>,
   auto_dec: bool,
+  cache_injected_validators: bool,
 }
 impl<'a> HopCtx<'a> {
   #[inline(always)]
@@ -167,6 +168,8 @@ impl<'a> HopCtx<'a> {
       (self.eff(|c| c.connect_timeout).or(to), self.eff(|c| c.headers_timeout).or(to), self.eff(|c| c.body_timeout).or(to), self.eff(|c| c.read_timeout), self.max_body());
     (init.block_private_ips, init.allow_loopback, init.http_version) =
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
+    (init.http2_initial_stream_window_size, init.http2_initial_connection_window_size, init.http2_max_frame_size, init.http2_keep_alive_interval) =
+      (self.eff(|c| c.http2_initial_stream_window_size), self.eff(|c| c.http2_initial_connection_window_size), self.eff(|c| c.http2_max_frame_size), self.eff(|c| c.http2_keep_alive_interval));
     (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers) =
       (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive), self.eff(|c| c.capture_trailers));
     init.dns_resolver = self.ov.and_then(|c| c.dns_resolver.clone()).or_else(|| self.base.config.dns_resolver.clone());
@@ -334,7 +337,7 @@ impl Http {
       other => other,
     };
     HeaderReplay::apply_body_defaults(header_replay.as_mut(), &mut base_headers, default_ct, remaining_ct, content_len);
-    let hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec };
+    let mut hop_ctx = HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), auto_dec, cache_injected_validators: false };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let (active_sig, mut pinned_addrs) = (req_cfg.signal.as_ref(), req_cfg.pinned_addrs.take());
     #[cfg(not(target_arch = "wasm32"))]
@@ -360,6 +363,7 @@ impl Http {
     } else {
       None
     };
+    hop_ctx.cache_injected_validators = cache_tx.as_ref().is_some_and(cache::CacheTx::injected_validators);
     let redirect_target = cache_tx.as_ref().map(cache::CacheTx::redirect_slot);
     #[cfg(not(target_arch = "wasm32"))]
     let deadline_meta = deadline.map(|(dl, ms)| (dl, ms, method.as_ref().to_owned(), sanitize_parsed_url(&target)));
@@ -386,10 +390,10 @@ impl Http {
           let compiled_arc = owned_compiled.as_ref().or(self.compiled.as_ref().ok()).cloned().ok_or_else(|| HttpError::config_error("compiled config missing"))?;
           let init = hop_ctx.build_init(method.clone(), h, attempt_body, active_sig.cloned(), p);
           let payload = Arc::new(HttpFetchPayload { url: target.clone(), init: Mutex::new(init), config: compiled_arc.config.clone() });
-          let (p_in, http, on_redirect, rt_slot) = (Arc::clone(&payload), self.clone(), hop_ctx.on_redirect.cloned(), redirect_target.clone());
+          let (p_in, http, on_redirect, rt_slot, civ) = (Arc::clone(&payload), self.clone(), hop_ctx.on_redirect.cloned(), redirect_target.clone(), hop_ctx.cache_injected_validators);
           let run = move || {
             Box::pin(async move {
-              let hc = HopCtx { base: &compiled_arc, ov: None, on_redirect: on_redirect.as_ref(), auto_dec };
+              let hc = HopCtx { base: &compiled_arc, ov: None, on_redirect: on_redirect.as_ref(), auto_dec, cache_injected_validators: civ };
               Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc, None, rt_slot.as_deref()).await)
             }) as _
           };
@@ -427,7 +431,7 @@ impl Http {
     };
     #[cfg(target_arch = "wasm32")]
     let resp = run_attempts.await?;
-    Ok(if let Some(tx) = cache_tx { tx.finish(resp).await } else { resp })
+    if let Some(tx) = cache_tx { tx.finish(resp).await } else { Ok(resp) }
   }
   async fn run_fetch_hops(
     &self, mut cur_url: Cow<'_, Url>, mut init: FetchInit, hop_ctx: HopCtx<'_>, mut header_replay: Option<HeaderReplay>, redirect_target: Option<&Mutex<Option<RedirectedCacheTarget>>>,
@@ -524,6 +528,9 @@ async fn resolve_redirect_hop(
     init.pinned_addrs = None;
     HeaderReplay::strip(header_replay.as_deref_mut(), &mut init.headers, HeaderStripKind::CrossOrigin);
   }
+  if hop_ctx.cache_injected_validators {
+    HeaderReplay::strip(header_replay.as_deref_mut(), &mut init.headers, HeaderStripKind::CacheValidators);
+  }
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
     match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone(), previous: previous.clone(), headers: resp.headers.clone() }).await {
@@ -568,7 +575,9 @@ impl RequestBuilder<'_> {
       pool_idle_timeout: u64, pool_idle_timeout_duration: Duration, pool_max_idle_per_host: usize,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig,
-      block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy, unix_socket: impl Into<String>,
+      block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
+      http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64, http2_keep_alive_interval_duration: Duration,
+      unix_socket: impl Into<String>,
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, dns_resolver: Arc<dyn DnsResolver>,
       cache: CacheConfig, cache_store: Arc<dyn HttpCacheStore>, cache_mode: CacheMode,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, multipart: crate::multipart::Form

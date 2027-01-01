@@ -554,6 +554,7 @@ impl HeaderPatch {
 
 const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
 const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
+const CACHE_VALIDATOR_STRIP_HEADERS: [&str; 2] = ["if-none-match", "if-modified-since"];
 
 impl HttpHeaders {
   fn strip_cross_origin_headers(&mut self) {
@@ -561,6 +562,9 @@ impl HttpHeaders {
   }
   fn strip_body_headers(&mut self) {
     BODY_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
+  }
+  fn strip_cache_validators(&mut self) {
+    CACHE_VALIDATOR_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
   }
   fn apply_default_body_headers(&mut self, default_ct: Option<&str>, content_len: Option<u64>) {
     if let Some(ct) = default_ct {
@@ -581,6 +585,7 @@ pub(crate) enum HeaderStripKind {
   Body = 1 << 1,
   #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
   ContentLength = 1 << 2,
+  CacheValidators = 1 << 3,
 }
 
 #[derive(Clone)]
@@ -633,6 +638,7 @@ impl HeaderReplay {
       HeaderStripKind::CrossOrigin => headers.strip_cross_origin_headers(),
       HeaderStripKind::Body => headers.strip_body_headers(),
       HeaderStripKind::ContentLength => headers.remove_discard("content-length"),
+      HeaderStripKind::CacheValidators => headers.strip_cache_validators(),
     }
     if let Some(r) = replay {
       r.removed_mask |= kind as u8;
@@ -655,6 +661,9 @@ impl HeaderReplay {
       h.strip_body_headers();
     } else if (self.removed_mask & (HeaderStripKind::ContentLength as u8)) != 0 {
       h.remove_discard("content-length");
+    }
+    if (self.removed_mask & (HeaderStripKind::CacheValidators as u8)) != 0 {
+      h.strip_cache_validators();
     }
     h
   }

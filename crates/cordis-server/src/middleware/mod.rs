@@ -19,6 +19,14 @@ pub mod rate_limit;
 pub mod static_files;
 pub mod tracing;
 
+pub(super) fn schema_str_array() -> cordis_spec::SchemaType {
+  cordis_spec::SchemaType::array(cordis_spec::SchemaType::string()).build()
+}
+
+pub(super) fn schema_u0() -> cordis_spec::SchemaType {
+  cordis_spec::SchemaType::integer_range(Some(0), None)
+}
+
 #[allow(unused_mut)]
 pub(crate) fn add_config_schema_fields(mut b: cordis_spec::ObjectBuilder) -> cordis_spec::ObjectBuilder {
   #[cfg(feature = "forwarded")]

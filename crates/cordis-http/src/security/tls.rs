@@ -167,24 +167,19 @@ impl TlsInfo {
     self.alpn_protocol.as_deref()
   }
   pub fn with_peer_certificate_chain(mut self, chain: Vec<Vec<u8>>) -> Self {
-    self.peer_certificate_chain = chain;
-    self
+    (self.peer_certificate_chain = chain, self).1
   }
   pub fn with_version(mut self, version: impl Into<Option<TlsVersion>>) -> Self {
-    self.version = version.into();
-    self
+    (self.version = version.into(), self).1
   }
   pub fn with_cipher_suite(mut self, cipher_suite: impl Into<String>) -> Self {
-    self.cipher_suite = Some(cipher_suite.into());
-    self
+    (self.cipher_suite = Some(cipher_suite.into()), self).1
   }
   pub fn with_key_exchange_group(mut self, group: impl Into<String>) -> Self {
-    self.key_exchange_group = Some(group.into());
-    self
+    (self.key_exchange_group = Some(group.into()), self).1
   }
   pub fn with_alpn_protocol(mut self, alpn: impl Into<Vec<u8>>) -> Self {
-    self.alpn_protocol = Some(alpn.into());
-    self
+    (self.alpn_protocol = Some(alpn.into()), self).1
   }
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   pub(crate) fn from_rustls_client(conn: &rustls::ClientConnection) -> Self {
@@ -275,10 +270,16 @@ impl Default for HttpTlsConfig {
   }
 }
 macro_rules! tls_accessors {
-  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; opt: [$($of:ident: $ot:ty => $ow:ident),*]; slice: [$($sf:ident => $sw:ident),*]; id: [$($iw:ident($($ia:ident: $it:ty),*) => $ic:ident),*]) => {
+  (copy: [$($cf:ident: $ct:ty => $cw:ident),*]; opt: [$($of:ident: $ot:ty => $ow:ident),*]; slice: [$($sf:ident => $sw:ident),*]; pins: [$($pf:ident => $pbytes:ident, $pmany:ident, $pstr:ident),*]; id: [$($iw:ident($($ia:ident: $it:ty),*) => $ic:ident),*]) => {
     $(pub fn $cf(&self) -> $ct { self.$cf } pub fn $cw(mut self, v: $ct) -> Self { self.$cf = v; self.cached_digest = DigestCache::default(); self })*
     $(pub fn $of(&self) -> Option<$ot> { self.$of } pub fn $ow(mut self, v: impl Into<Option<$ot>>) -> Self { self.$of = v.into(); self.cached_digest = DigestCache::default(); self })*
     $(pub fn $sf(&self) -> &[Vec<u8>] { &self.$sf } pub fn $sw(mut self, v: impl Into<Vec<u8>>) -> Self { self.$sf.push(v.into()); self.cached_digest = DigestCache::default(); self })*
+    $(
+      pub fn $pf(&self) -> &[[u8; 32]] { &self.$pf }
+      pub fn $pbytes(mut self, digest: [u8; 32]) -> Self { self.$pf.push(digest); self.cached_digest = DigestCache::default(); self }
+      pub fn $pmany(mut self, digests: impl IntoIterator<Item = [u8; 32]>) -> Self { self.$pf.extend(digests); self.cached_digest = DigestCache::default(); self }
+      pub fn $pstr(self, pin: &str) -> Result<Self, crate::error::HttpError> { Ok(self.$pbytes(parse_sha256_pin(pin)?)) }
+    )*
     $(pub fn $iw(self, $($ia: $it),*) -> Self { self.with_client_identity(ClientIdentity::$ic($($ia),*)) })*
   };
 }
@@ -288,46 +289,18 @@ impl HttpTlsConfig {
     copy: [require_pq_kex: bool => with_require_pq_kex, use_webpki_roots: bool => with_webpki_roots, use_native_roots: bool => with_native_roots, session_cache_capacity: usize => with_session_cache_capacity, tls_info: bool => with_tls_info, pin_scope: TlsPinScope => with_pin_scope];
     opt: [min_tls_version: TlsVersion => with_min_tls_version, max_tls_version: TlsVersion => with_max_tls_version];
     slice: [custom_ca_certs_pem => with_custom_ca_pem, custom_ca_certs_der => with_custom_ca_der];
+    pins: [
+      spki_sha256_pins => with_spki_pin_bytes, with_spki_pins, with_spki_pin,
+      leaf_cert_sha256_pins => with_leaf_cert_pin_bytes, with_leaf_cert_pins, with_leaf_cert_pin
+    ];
     id: [
       with_client_identity_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) => from_pem,
       with_client_identity_pem_bundle(p: impl Into<Vec<u8>>) => from_pem_bundle,
       with_client_identity_der(c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) => from_der
     ]
   );
-  pub fn spki_sha256_pins(&self) -> &[[u8; 32]] {
-    &self.spki_sha256_pins
-  }
-  pub fn leaf_cert_sha256_pins(&self) -> &[[u8; 32]] {
-    &self.leaf_cert_sha256_pins
-  }
   pub fn has_pins(&self) -> bool {
     !self.spki_sha256_pins.is_empty() || !self.leaf_cert_sha256_pins.is_empty()
-  }
-  pub fn with_spki_pin_bytes(mut self, digest: [u8; 32]) -> Self {
-    self.spki_sha256_pins.push(digest);
-    self.cached_digest = DigestCache::default();
-    self
-  }
-  pub fn with_spki_pins(mut self, digests: impl IntoIterator<Item = [u8; 32]>) -> Self {
-    self.spki_sha256_pins.extend(digests);
-    self.cached_digest = DigestCache::default();
-    self
-  }
-  pub fn with_spki_pin(self, pin: &str) -> Result<Self, crate::error::HttpError> {
-    Ok(self.with_spki_pin_bytes(parse_sha256_pin(pin)?))
-  }
-  pub fn with_leaf_cert_pin_bytes(mut self, digest: [u8; 32]) -> Self {
-    self.leaf_cert_sha256_pins.push(digest);
-    self.cached_digest = DigestCache::default();
-    self
-  }
-  pub fn with_leaf_cert_pins(mut self, digests: impl IntoIterator<Item = [u8; 32]>) -> Self {
-    self.leaf_cert_sha256_pins.extend(digests);
-    self.cached_digest = DigestCache::default();
-    self
-  }
-  pub fn with_leaf_cert_pin(self, pin: &str) -> Result<Self, crate::error::HttpError> {
-    Ok(self.with_leaf_cert_pin_bytes(parse_sha256_pin(pin)?))
   }
   pub fn client_identity(&self) -> Option<&ClientIdentity> {
     self.client_identity.as_ref()

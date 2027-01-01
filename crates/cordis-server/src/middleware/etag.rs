@@ -20,28 +20,27 @@ impl EtagConfig {
     Self::default()
   }
   pub fn with_enabled(mut self, enabled: bool) -> Self {
-    self.enabled = enabled;
-    self
+    (self.enabled = enabled, self).1
   }
   pub fn with_weak(mut self, weak: bool) -> Self {
-    self.weak = weak;
-    self
+    (self.weak = weak, self).1
   }
   pub fn with_min_size(mut self, min_size: usize) -> Self {
-    self.min_size = min_size;
-    self
+    (self.min_size = min_size, self).1
   }
   pub fn with_max_size(mut self, max_size: Option<usize>) -> Self {
-    self.max_size = max_size;
-    self
+    (self.max_size = max_size, self).1
   }
 }
 
 pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
-  let b = SchemaType::boolean;
-  let u0 = || SchemaType::integer_range(Some(0), None);
-  SchemaType::object().field("enabled", b(), false).field("weak", b(), false).field("min_size", u0(), false).field("max_size", u0().optional(), false).build()
+  SchemaType::object()
+    .field("enabled", SchemaType::boolean(), false)
+    .field("weak", SchemaType::boolean(), false)
+    .field("min_size", super::schema_u0(), false)
+    .field("max_size", super::schema_u0().optional(), false)
+    .build()
 }
 
 fn format_etag_stack(body: &[u8], weak: bool, buf: &mut [u8; 37]) -> usize {
@@ -89,13 +88,14 @@ mod native {
 
   fn apply_etag(req: &Request, res: &Response, cfg: &EtagConfig) {
     res.with_data(|d, fin| {
-      if !*fin || !(200..300).contains(&d.status) || d.status == 204 {
+      if !*fin || !(200..300).contains(&d.status) || matches!(d.status, 204..=206) {
         return;
       }
       if d.headers.get_ntex_first(&ETAG).is_some() || has_no_store(&d.headers) {
         return;
       }
       let body = match &d.body {
+        FinalizedBody::Empty if req.method() == "HEAD" => return,
         FinalizedBody::Empty => &[][..],
         FinalizedBody::Bytes(b) => b.as_ref(),
         FinalizedBody::Head { .. } | FinalizedBody::Stream { .. } | FinalizedBody::NativeStream { .. } => return,

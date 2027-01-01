@@ -218,17 +218,20 @@ impl_extract! {
   impl[T: DeserializeOwned + Send] Json<T> => |req| req.json().await.map(Self);
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn box_into_response<Fut: Future<Output = R> + Send + 'static, R: IntoResponse>(fut: Fut, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+  Box::pin(async move {
+    fut.await.into_response(&res)?;
+    Ok(None)
+  })
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub trait Handler<T>: Send + Sync + 'static {
   fn call(self: &Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<F: Fn() -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse> Handler<()> for F {
   fn call(self: &Arc<Self>, _req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
-    let fut = (self)();
-    Box::pin(async move {
-      fut.await.into_response(&res)?;
-      Ok(None)
-    })
+    box_into_response((self)(), res)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -240,15 +243,16 @@ macro_rules! extract_parts_sync {
         match $p::try_from_request_parts_sync(&$req) {
           Some(Ok(v)) => Some(v),
           Some(Err(e)) => return Box::pin(std::future::ready(Err(e))),
-          None => {
-            $all_sync = false;
-            None
-          }
+          None => { $all_sync = false; None }
         }
-      } else {
-        None
-      };
+      } else { None };
     )*
+  };
+}
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! resolve_parts_async {
+  ($req:ident, $($p:ident),*) => {
+    $(let $p = match $p { Some(v) => v, None => $p::from_request_parts(&$req).await? };)*
   };
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -266,11 +270,7 @@ macro_rules! impl_handlers {
                 #[allow(irrefutable_let_patterns)]
                 if let ($(Some($p),)*) = ($($p,)*) {
                   drop(req);
-                  let fut = (self)($($p,)* $last);
-                  return Box::pin(async move {
-                    fut.await.into_response(&res)?;
-                    Ok(None)
-                  });
+                  return box_into_response((self)($($p,)* $last), res);
                 }
                 unreachable!()
               }
@@ -280,12 +280,7 @@ macro_rules! impl_handlers {
           }
           let this = Arc::clone(self);
           Box::pin(async move {
-            $(
-              let $p = match $p {
-                Some(v) => v,
-                None => $p::from_request_parts(&req).await?,
-              };
-            )*
+            resolve_parts_async!(req, $($p),*);
             let $last = $last::from_request(req).await?;
             (this)($($p,)* $last).await.into_response(&res)?;
             Ok(None)
@@ -304,11 +299,7 @@ pub trait MiddlewareHandler<T>: Send + Sync + 'static {
 #[cfg(not(target_arch = "wasm32"))]
 impl<F: Fn(RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse> MiddlewareHandler<()> for F {
   fn call(self: &Arc<Self>, _req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
-    let fut = (self)(next);
-    Box::pin(async move {
-      fut.await.into_response(&res)?;
-      Ok(None)
-    })
+    box_into_response((self)(next), res)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -323,22 +314,13 @@ macro_rules! impl_middleware_handlers {
           if all_sync {
             if let ($(Some($p),)+) = ($($p,)+) {
               drop(req);
-              let fut = (self)($($p,)+ next);
-              return Box::pin(async move {
-                fut.await.into_response(&res)?;
-                Ok(None)
-              });
+              return box_into_response((self)($($p,)+ next), res);
             }
             unreachable!()
           }
           let this = Arc::clone(self);
           Box::pin(async move {
-            $(
-              let $p = match $p {
-                Some(v) => v,
-                None => $p::from_request_parts(&req).await?,
-              };
-            )+
+            resolve_parts_async!(req, $($p),+);
             drop(req);
             (this)($($p,)+ next).await.into_response(&res)?;
             Ok(None)

@@ -658,3 +658,90 @@ async fn rfc9113_h2_client_rejects_malformed_settings_window_overflow_ping_strea
     assert_eq!(wire, Some((FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR)), "PUSH_PROMISE when ENABLE_PUSH=0 must emit GOAWAY(PROTOCOL_ERROR), got: {wire:?}");
   }
 }
+
+#[tokio::test]
+async fn http2_transport_tuning_validation_and_wire_settings() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 1. Config validation rejects out-of-range HTTP/2 flow-control & frame sizes.
+  assert_eq!(cordis_http::validate_http_config(&HttpConfig::new().http2_initial_stream_window_size(cordis_http::HTTP2_MAX_WINDOW_SIZE + 1)).unwrap_err().path, "http2_initial_stream_window_size");
+  assert_eq!(cordis_http::validate_http_config(&HttpConfig::new().http2_initial_connection_window_size(65_534)).unwrap_err().path, "http2_initial_connection_window_size");
+  assert_eq!(
+    cordis_http::validate_http_config(&HttpConfig::new().http2_initial_connection_window_size(cordis_http::HTTP2_MAX_WINDOW_SIZE + 1)).unwrap_err().path,
+    "http2_initial_connection_window_size"
+  );
+  assert_eq!(cordis_http::validate_http_config(&HttpConfig::new().http2_max_frame_size(16_383)).unwrap_err().path, "http2_max_frame_size");
+  assert_eq!(cordis_http::validate_http_config(&HttpConfig::new().http2_max_frame_size(16_777_216)).unwrap_err().path, "http2_max_frame_size");
+
+  // Valid boundary values pass validation.
+  cordis_http::validate_http_config(
+    &HttpConfig::new().http2_initial_stream_window_size(131_072).http2_initial_connection_window_size(262_144).http2_max_frame_size(32_768).http2_keep_alive_interval(5_000),
+  )
+  .unwrap();
+
+  // 2. Wire verification: client transmits configured SETTINGS_INITIAL_WINDOW_SIZE,
+  // SETTINGS_MAX_FRAME_SIZE, and connection WINDOW_UPDATE over HTTP/2.
+  let (obs_tx, obs_rx) = oneshot::channel::<(Vec<(u16, u32)>, Option<u32>)>();
+  let obs_tx = Arc::new(std::sync::Mutex::new(Some(obs_tx)));
+  let srv = spawn_tls_raw_server(build_h2_tls_server_config(), move |mut stream| {
+    let mut preface = [0u8; 24];
+    if stream.read_exact(&mut preface).is_err() || &preface != H2_PREFACE {
+      return;
+    }
+    if write_h2_frame_sync(&mut stream, FRAME_SETTINGS, 0x00, 0, &[]).is_err() {
+      return;
+    }
+    let mut settings_pairs = Vec::new();
+    let mut conn_window_update = None;
+    let req_sid = loop {
+      let Ok((ftype, flags, sid, payload)) = read_h2_frame_sync(&mut stream) else { return };
+      match ftype {
+        FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+          for chunk in payload.as_chunks::<6>().0 {
+            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+            settings_pairs.push((id, val));
+          }
+          let _ = write_h2_frame_sync(&mut stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+        }
+        FRAME_WINDOW_UPDATE if sid == 0 && payload.len() == 4 => {
+          conn_window_update = Some(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) & 0x7FFF_FFFF);
+        }
+        FRAME_HEADERS if (flags & FLAG_END_HEADERS) != 0 => break sid,
+        _ => {}
+      }
+    };
+    if let Some(tx) = obs_tx.lock().unwrap().take() {
+      let _ = tx.send((settings_pairs, conn_window_update));
+    }
+    let hdrs = h2_encode_literal_headers(&[(":status", "200"), ("content-type", "text/plain")]);
+    let _ = write_h2_frame_sync(&mut stream, FRAME_HEADERS, FLAG_END_HEADERS, req_sid, &hdrs);
+    let _ = write_h2_frame_sync(&mut stream, FRAME_DATA, FLAG_END_STREAM, req_sid, b"h2-tuned-ok");
+  })
+  .await;
+
+  let (_ctx, client) = single_worker_http(
+    HttpConfig::new()
+      .tls(test_tls_config())
+      .http2_only()
+      .http2_initial_stream_window_size(131_072)
+      .http2_initial_connection_window_size(262_144)
+      .http2_max_frame_size(32_768)
+      .http2_keep_alive_interval_duration(std::time::Duration::from_secs(5))
+      .timeout(5_000),
+  );
+  let resp = timed(client.get(format!("https://127.0.0.1:{}/tuned", srv.port())).send(), "h2 tuned request").await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.version(), Some(HttpVersion::Http2));
+  assert_eq!(resp.text().await.unwrap(), "h2-tuned-ok");
+
+  let (settings, conn_wu) = timed(obs_rx, "h2 wire settings").await.unwrap();
+  // RFC 9113 §6.5.2: SETTINGS_INITIAL_WINDOW_SIZE = 0x4, SETTINGS_MAX_FRAME_SIZE = 0x5.
+  assert!(settings.contains(&(0x4, 131_072)), "expected SETTINGS_INITIAL_WINDOW_SIZE=131072, got: {settings:?}");
+  assert!(settings.contains(&(0x5, 32_768)), "expected SETTINGS_MAX_FRAME_SIZE=32768, got: {settings:?}");
+  assert_eq!(conn_wu, Some(262_144 - 65_535), "expected connection WINDOW_UPDATE increment for 262144 window, got: {conn_wu:?}");
+
+  // 3. Per-request override with invalid max_frame_size fails with ConfigError.
+  let err = client.get(format!("https://127.0.0.1:{}/bad", srv.port())).http2_max_frame_size(1024).send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+}

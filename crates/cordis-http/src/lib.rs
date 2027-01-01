@@ -194,8 +194,8 @@ pub use retry::{
 };
 pub use security::*;
 pub use settings::{
-  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop,
-  RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config,
+  DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, HTTP2_MAX_FRAME_SIZE, HTTP2_MAX_WINDOW_SIZE, HTTP2_MIN_CONNECTION_WINDOW_SIZE,
+  HTTP2_MIN_FRAME_SIZE, HttpConfig, HttpVersionPolicy, RedirectAction, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config,
 };
 pub use sse::{DEFAULT_SSE_MAX_EVENT_BYTES, DEFAULT_SSE_MAX_LINE_BYTES, SseConfig, SseEvent, SseStream};
 pub use transport::{FetchFuture, FetchInit, HttpTransport, WasmStubTransport, default_transport};
@@ -240,10 +240,13 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     .into_iter()
     .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description));
     let b = ["auto_decompress", "keep_alive", "capture_trailers"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
-    ["headers_timeout", "body_timeout", "read_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host"]
-      .into_iter()
-      .fold(b, |b, k| b.field(k, u0().optional(), false))
-      .build()
+    [
+      "headers_timeout", "body_timeout", "read_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host",
+      "http2_initial_stream_window_size", "http2_initial_connection_window_size", "http2_max_frame_size", "http2_keep_alive_interval",
+    ]
+    .into_iter()
+    .fold(b, |b, k| b.field(k, u0().optional(), false))
+    .build()
   });
   &SCHEMA
 }

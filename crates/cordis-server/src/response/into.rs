@@ -60,109 +60,40 @@ fn part_into_response<P: IntoResponseParts>(part: P, res: &Response) -> Res<()> 
   Ok(())
 }
 
-impl IntoResponseParts for () {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    Ok(res)
-  }
+macro_rules! impl_into_resp_parts {
+  ($($(#[$m:meta])* impl[$($g:tt)*] $t:ty, err = $e:ty => |$s:ident, $r:ident| $b:expr;)*) => {
+    $(
+      $(#[$m])*
+      impl<$($g)*> IntoResponseParts for $t {
+        type Error = $e;
+        #[inline]
+        fn into_response_parts<'a>($s, mut $r: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+          let _ = &mut $r;
+          $b
+        }
+      }
+    )*
+  };
 }
 
-impl<P: IntoResponseParts> IntoResponseParts for Option<P> {
-  type Error = P::Error;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    match self {
-      Some(p) => p.into_response_parts(res),
-      None => Ok(res),
-    }
-  }
-}
-
-impl IntoResponseParts for Headers {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    res.headers.override_from(&self);
-    Ok(res)
-  }
-}
-
-impl<K: AsRef<str>, V: AsRef<str>, const N: usize> IntoResponseParts for [(K, V); N] {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+impl_into_resp_parts! {
+  impl[] (), err = Infallible => |self, res| Ok(res);
+  impl[P: IntoResponseParts] Option<P>, err = P::Error => |self, res| match self { Some(p) => p.into_response_parts(res), None => Ok(res) };
+  impl[] Headers, err = Infallible => |self, res| { res.headers.override_from(&self); Ok(res) };
+  impl[K: AsRef<str>, V: AsRef<str>, const N: usize] [(K, V); N], err = Infallible => |self, res| {
     for (k, v) in self {
       let (k, v) = (k.as_ref(), v.as_ref());
-      if k.eq_ignore_ascii_case("set-cookie") {
-        res.headers.append_sanitized(k, v);
-      } else {
-        res.headers.set_sanitized(k, v);
-      }
+      if k.eq_ignore_ascii_case("set-cookie") { res.headers.append_sanitized(k, v); } else { res.headers.set_sanitized(k, v); }
     }
     Ok(res)
-  }
-}
-
-impl IntoResponseParts for AppendHeaders<Headers> {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    res.headers.extend_from(&self.0);
-    Ok(res)
-  }
-}
-
-impl<K: AsRef<str>, V: AsRef<str>, const N: usize> IntoResponseParts for AppendHeaders<[(K, V); N]> {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    append_pairs(res.headers, self.0);
-    Ok(res)
-  }
-}
-
-impl<K: AsRef<str>, V: AsRef<str>> IntoResponseParts for AppendHeaders<Vec<(K, V)>> {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    append_pairs(res.headers, self.0);
-    Ok(res)
-  }
-}
-
-impl<K: AsRef<str>, V: AsRef<str>> IntoResponseParts for AppendHeaders<&[(K, V)]> {
-  type Error = Infallible;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    append_pairs(res.headers, self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref())));
-    Ok(res)
-  }
-}
-
-impl IntoResponseParts for CookieJar {
-  type Error = ServerError;
-  #[inline]
-  fn into_response_parts<'a>(self, mut res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    self.apply_to_headers(res.headers_mut())?;
-    Ok(res)
-  }
-}
-
-impl IntoResponseParts for SignedCookieJar {
-  type Error = ServerError;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    self.into_jar().into_response_parts(res)
-  }
-}
-
-impl IntoResponseParts for PrivateCookieJar {
-  type Error = ServerError;
-  #[inline]
-  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
-    self.into_jar().into_response_parts(res)
-  }
+  };
+  impl[] AppendHeaders<Headers>, err = Infallible => |self, res| { res.headers.extend_from(&self.0); Ok(res) };
+  impl[K: AsRef<str>, V: AsRef<str>, const N: usize] AppendHeaders<[(K, V); N]>, err = Infallible => |self, res| { append_pairs(res.headers, self.0); Ok(res) };
+  impl[K: AsRef<str>, V: AsRef<str>] AppendHeaders<Vec<(K, V)>>, err = Infallible => |self, res| { append_pairs(res.headers, self.0); Ok(res) };
+  impl[K: AsRef<str>, V: AsRef<str>] AppendHeaders<&[(K, V)]>, err = Infallible => |self, res| { append_pairs(res.headers, self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))); Ok(res) };
+  impl[] CookieJar, err = ServerError => |self, res| { self.apply_to_headers(res.headers_mut())?; Ok(res) };
+  impl[] SignedCookieJar, err = ServerError => |self, res| self.into_jar().into_response_parts(res);
+  impl[] PrivateCookieJar, err = ServerError => |self, res| self.into_jar().into_response_parts(res);
 }
 
 macro_rules! def_resp_wrappers {

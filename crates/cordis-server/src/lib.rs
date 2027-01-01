@@ -231,7 +231,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       b = desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description);
     }
     b = middleware::add_config_schema_fields(b);
-    ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"].into_iter().fold(b, |b, k| b.field(k, u0(), false)).build()
+    ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_concurrent_requests", "max_header_bytes"].into_iter().fold(b, |b, k| b.field(k, u0(), false)).build()
   });
   &SCHEMA
 }

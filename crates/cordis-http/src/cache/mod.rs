@@ -314,7 +314,11 @@ impl CacheTx {
     Arc::clone(&self.redirect_target)
   }
 
-  pub(crate) async fn finish(self, resp: HttpResponse) -> HttpResponse {
+  pub(crate) fn injected_validators(&self) -> bool {
+    self.stale_entry.is_some()
+  }
+
+  pub(crate) async fn finish(self, resp: HttpResponse) -> Result<HttpResponse, HttpError> {
     let redirected = self.redirect_target.lock().ok().and_then(|mut g| g.take());
     if self.needs_invalidation && resp.status < 400 {
       self.store.delete_url_fast(&self.key_url).await;
@@ -325,20 +329,13 @@ impl CacheTx {
       }
     }
     if !self.cache_active {
-      return resp;
+      return Ok(resp);
     }
     let response_time = policy::now_epoch_secs();
-    if let Some(rt) = redirected {
-      if policy::is_cacheable_method(&rt.method) {
-        let mut hop_rcc = policy::parse_cache_control(&rt.headers);
-        hop_rcc.no_store |= self.req_cc.no_store;
-        self.store_response(&rt.method, &rt.url, &rt.sanitized_url, &rt.headers, &hop_rcc, &resp, response_time).await;
-      }
-    } else if policy::is_cacheable_method(&self.method) {
-      if resp.status == 304
-        && let Some(ref stale_arc) = self.stale_entry
-        && etag_matches_for_304(&stale_arc.headers, &resp.headers)
-      {
+    if resp.status == 304
+      && let Some(ref stale_arc) = self.stale_entry
+    {
+      if redirected.is_none() && policy::is_cacheable_method(&self.method) && etag_matches_for_304(&stale_arc.headers, &resp.headers) {
         let mut stale = (**stale_arc).clone();
         let merged_headers = policy::merge_304_headers(&stale.headers, &resp.headers);
         let merged_cc = policy::parse_cache_control(&merged_headers);
@@ -358,14 +355,26 @@ impl CacheTx {
         } else {
           self.store.delete_url_fast(&self.key_url).await;
         }
-        return build_cached_http_response(Arc::new(stale), self.method, initial_age);
-      } else if resp.status != 304
-        && let Some(rh) = self.req_headers.as_ref()
-      {
-        self.store_response(&self.method, &self.key_url, &self.sanitized_url, rh, &self.req_cc, &resp, response_time).await;
+        return Ok(build_cached_http_response(Arc::new(stale), self.method, initial_age));
       }
+      let err_url = if resp.url.is_empty() { self.sanitized_url.clone() } else { resp.url.clone() };
+      resp.cancel();
+      self.store.delete_url_fast(&self.key_url).await;
+      return Err(HttpError::with_code(crate::error::HttpErrorCode::ProtocolError, self.method.as_ref(), &err_url, "unexpected 304 Not Modified response during cache revalidation", None));
     }
-    resp
+    if let Some(rt) = redirected {
+      if policy::is_cacheable_method(&rt.method) {
+        let mut hop_rcc = policy::parse_cache_control(&rt.headers);
+        hop_rcc.no_store |= self.req_cc.no_store;
+        self.store_response(&rt.method, &rt.url, &rt.sanitized_url, &rt.headers, &hop_rcc, &resp, response_time).await;
+      }
+    } else if policy::is_cacheable_method(&self.method)
+      && resp.status != 304
+      && let Some(rh) = self.req_headers.as_ref()
+    {
+      self.store_response(&self.method, &self.key_url, &self.sanitized_url, rh, &self.req_cc, &resp, response_time).await;
+    }
+    Ok(resp)
   }
 
   #[allow(clippy::too_many_arguments)]
