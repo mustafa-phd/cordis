@@ -605,3 +605,191 @@ async fn poll_compare_contents_detects_same_mtime_writes_in_isolated_slot() {
   #[cfg(target_os = "linux")]
   wait_until("all poll threads released", || async { count_poll_threads() == 0 }).await;
 }
+
+#[tokio::test]
+async fn poll_compare_contents_modes_do_not_cross_deliver_or_duplicate_events() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = local_fs();
+  let dir = TestDir::new("poll-no-cross-deliver");
+  dir.mkdir("watched");
+  dir.mkdir("staging");
+  dir.write("watched/same_mtime.txt", "1111");
+
+  let target_url = dir.url("watched/same_mtime.txt");
+  let orig_mtime = fs.stat(&target_url).await.unwrap().mtime_ms - 5_000;
+  fs.set_times(&target_url, FileTimes { accessed_ms: None, modified_ms: Some(orig_mtime) }).await.unwrap();
+
+  let mtime_opts = WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: false, ..Default::default() };
+  let content_opts = WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: true, ..Default::default() };
+
+  let mut mtime_w = WatchHarness::start_exclusive(&fs, &dir.url("watched/"), mtime_opts).await;
+  let mut content_w = WatchHarness::start_exclusive(&fs, &dir.url("watched/"), content_opts).await;
+
+  // 1. Normal file creation must be delivered exactly once to each mode (zero cross-delivery duplication).
+  dir.write("watched/only_once.txt", "a");
+  dir.write("watched/fence1.txt", "f1");
+
+  let (mut mtime_once, mut content_once) = (0usize, 0usize);
+  let mut mtime_fence1 = false;
+  let mut content_fence1 = false;
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(mtime_once >= 1 && mtime_fence1) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, mtime_w.rx.recv()).await.expect("mtime_w timed out").expect("mtime_w closed");
+    if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/only_once.txt") {
+      mtime_once += 1;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/fence1.txt") {
+      mtime_fence1 = true;
+    }
+  }
+  while !(content_once >= 1 && content_fence1) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, content_w.rx.recv()).await.expect("content_w timed out").expect("content_w closed");
+    if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/only_once.txt") {
+      content_once += 1;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/fence1.txt") {
+      content_fence1 = true;
+    }
+  }
+
+  // 2. Same-mtime equal-length content swap must only notify compare_contents: true.
+  dir.write("staging/rep.txt", "2222");
+  let staged_url = dir.url("staging/rep.txt");
+  fs.set_times(&staged_url, FileTimes { accessed_ms: None, modified_ms: Some(orig_mtime) }).await.unwrap();
+  std::fs::rename(dir.join("staging/rep.txt"), dir.join("watched/same_mtime.txt")).unwrap();
+  dir.write("watched/fence2.txt", "f2");
+
+  let mut content_saw_mod = false;
+  let mut content_fence2 = false;
+  while !(content_saw_mod && content_fence2) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, content_w.rx.recv()).await.expect("content_w timed out on modify").expect("content_w closed");
+    if ev.kind == WatchEventKind::Modify && ev.url.as_str().ends_with("/watched/same_mtime.txt") {
+      content_saw_mod = true;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/fence2.txt") {
+      content_fence2 = true;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/watched/only_once.txt") {
+      content_once += 1;
+    }
+  }
+
+  let mut mtime_saw_mod = false;
+  let mtime_fence2 = next_matching_event(
+    &mut mtime_w.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/watched/same_mtime.txt") {
+        mtime_saw_mod = true;
+      } else if e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/only_once.txt") {
+        mtime_once += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/fence2.txt"),
+  )
+  .await;
+  assert!(mtime_fence2.is_some(), "mtime_w did not observe fence2.txt");
+  assert_eq!(mtime_once, 1, "mtime_w must receive only_once.txt exactly once without cross-delivery");
+  assert_eq!(content_once, 1, "content_w must receive only_once.txt exactly once without cross-delivery");
+  assert!(!mtime_saw_mod, "mtime_w must not receive compare_contents Modify event via cross-delivery");
+
+  content_w.dispose();
+  mtime_w.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("all poll threads released after cross-delivery test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_follow_symlinks_native_and_poll_with_cycle_protection_and_isolation() {
+  let _test_guard = watch_hub_lock().write().await;
+  assert!(!WatchOptions::default().follow_symlinks, "follow_symlinks must default to false");
+
+  let fs = local_fs();
+  let dir = TestDir::new("watch-follow-symlinks");
+  dir.mkdir("root");
+  dir.mkdir("target/sub");
+  dir.mkdir("target_dyn");
+  dir.symlink(dir.join("target"), "root/link");
+  // Symlink cycles: direct self-loop and mutual loop via target/.
+  dir.symlink(dir.join("root"), "root/loop_self");
+  dir.symlink(dir.join("root"), "target/loop_back");
+
+  // 1. Native mode: concurrent follow_symlinks: false and follow_symlinks: true with cycles.
+  let no_follow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: false, ..Default::default() };
+  let follow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: true, ..Default::default() };
+
+  let mut nat_no_follow = WatchHarness::start_exclusive(&fs, &dir.url("root/"), no_follow_opts).await;
+  let mut nat_follow = WatchHarness::start_exclusive(&fs, &dir.url("root/"), follow_opts).await;
+
+  dir.write("target/sub/via_link.txt", "linked");
+  dir.write("root/direct.txt", "direct");
+
+  nat_follow.expect(WatchEventKind::Create, "/root/link/sub/via_link.txt").await;
+  nat_follow.expect(WatchEventKind::Create, "/root/direct.txt").await;
+
+  let mut no_follow_saw_linked = false;
+  let got_direct = next_matching_event(
+    &mut nat_no_follow.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.url.as_str().contains("/link/") {
+        no_follow_saw_linked = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/direct.txt"),
+  )
+  .await;
+  assert!(got_direct.is_some(), "native follow_symlinks: false must still observe direct files");
+  assert!(!no_follow_saw_linked, "native follow_symlinks: false must not receive symlinked target events");
+
+  // Dynamic symlink creation while watching with follow_symlinks: true.
+  dir.symlink(dir.join("target_dyn"), "root/dyn_link");
+  nat_follow.expect(WatchEventKind::CreateDir, "/root/dyn_link/").await;
+  dir.write("target_dyn/after_link.txt", "ok");
+  nat_follow.expect(WatchEventKind::Create, "/root/dyn_link/after_link.txt").await;
+
+  nat_follow.dispose();
+  nat_no_follow.dispose();
+
+  // 2. Poll mode: concurrent follow_symlinks: false and follow_symlinks: true with cycles.
+  let poll_no_follow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: false, ..Default::default() };
+  let poll_follow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+
+  let mut poll_no_follow = WatchHarness::start_exclusive(&fs, &dir.url("root/"), poll_no_follow_opts).await;
+  let mut poll_follow = WatchHarness::start_exclusive(&fs, &dir.url("root/"), poll_follow_opts).await;
+
+  dir.write("target/sub/poll_linked.txt", "poll-linked");
+  dir.write("root/poll_direct.txt", "poll-direct");
+
+  let (mut saw_poll_link, mut saw_poll_direct) = (false, false);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(saw_poll_link && saw_poll_direct) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, poll_follow.rx.recv()).await.expect("poll_follow timed out").expect("poll_follow closed");
+    if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/root/link/sub/poll_linked.txt") {
+      saw_poll_link = true;
+    } else if ev.kind == WatchEventKind::Create && ev.url.as_str().ends_with("/root/poll_direct.txt") {
+      saw_poll_direct = true;
+    }
+  }
+
+  let mut poll_no_follow_saw_linked = false;
+  let got_poll_direct = next_matching_event(
+    &mut poll_no_follow.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.url.as_str().contains("/link/") {
+        poll_no_follow_saw_linked = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/root/poll_direct.txt"),
+  )
+  .await;
+  assert!(got_poll_direct.is_some(), "poll follow_symlinks: false must still observe direct files");
+  assert!(!poll_no_follow_saw_linked, "poll follow_symlinks: false must not receive symlinked target events");
+
+  poll_follow.dispose();
+  poll_no_follow.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("all poll threads released after follow_symlinks test", || async { count_poll_threads() == 0 }).await;
+}

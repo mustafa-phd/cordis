@@ -1913,3 +1913,177 @@ async fn linux_inotify_duplicate_registration_keeps_wd_ref_counts_and_max_os_wat
   let _ = set_max_os_watches(None);
   wait_until("dup refcount cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_inotify_stale_ignored_does_not_drop_reused_wd() {
+  use cordis_fs::local::watcher::LinuxWdRegistryHarness;
+  use std::path::Path;
+
+  let mut h = LinuxWdRegistryHarness::new();
+  let p_old = Path::new("/tmp/watch-old");
+  let p_new = Path::new("/tmp/watch-new");
+
+  // 1. Explicit remove_watch followed by immediate wd reuse before async IN_IGNORED arrives:
+  //    the stale IN_IGNORED must be consumed without dropping the newly-reused wd.
+  let e1 = h.insert(7, p_old);
+  h.remove_and_note_kernel_rm(7, p_old, true);
+  let e2 = h.insert(7, p_new);
+  assert_ne!(e1, e2, "reused wd must receive a fresh epoch");
+  assert_eq!(h.on_reader_ignored(7), None, "expected IN_IGNORED from explicit remove_watch must be swallowed");
+  assert!(h.contains(7, p_new), "newly-reused wd must remain registered after stale IN_IGNORED");
+
+  // 2. Subsequent spontaneous kernel IN_IGNORED on the reused wd must report its current epoch
+  //    and remove the entry when processed by the hub.
+  assert_eq!(h.on_reader_ignored(7), Some(e2));
+  assert!(h.on_hub_ignored(7, e2));
+  assert!(!h.contains(7, p_new));
+
+  // 3. Stale HubMsg::LinuxIgnored from an earlier epoch must not drop a wd reused before hub dispatch.
+  let e3 = h.insert(9, p_old);
+  let reported = h.on_reader_ignored(9).expect("spontaneous IN_IGNORED must report epoch");
+  assert_eq!(reported, e3);
+  h.remove_and_note_kernel_rm(9, p_old, false);
+  let e4 = h.insert(9, p_new);
+  assert!(!h.on_hub_ignored(9, reported), "stale epoch LinuxIgnored must not remove reused wd");
+  assert!(h.contains(9, p_new), "reused wd must survive stale hub LinuxIgnored");
+  assert!(h.on_hub_ignored(9, e4), "current epoch LinuxIgnored must clean up wd");
+  assert!(!h.contains(9, p_new));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_inotify_ignored_under_overflow_releases_max_os_watches_quota() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-ignored-overflow-quota");
+  dir.create_dir("pause_dir");
+  dir.create_dir("victim");
+  dir.create_dir("fresh");
+
+  let (paused_tx, paused_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let paused_tx = std::sync::Mutex::new(Some(paused_tx));
+  let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+
+  let mut pauser = WatchHarness::start_exclusive(
+    &fs,
+    &dir_url(&dir, "pause_dir/"),
+    WatchOptions {
+      debounce_ms: Some(0),
+      recursive: false,
+      mode: WatchMode::Native,
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel.ends_with("trigger.txt")
+          && let Some(tx) = paused_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      ..Default::default()
+    },
+  )
+  .await;
+  let victim = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "victim/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+
+  // Pause HubWorker, flood the 4096-slot HubMsg channel so DELETE_SELF overflows, then rmdir victim/.
+  dir.write_file("pause_dir/trigger.txt", "go");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+  let (fa, fb) = (dir.join("pause_dir/a.txt"), dir.join("pause_dir/b.txt"));
+  for i in 0..5_000u32 {
+    std::fs::write(if i % 2 == 0 { &fa } else { &fb }, i.to_le_bytes()).unwrap();
+  }
+  std::fs::remove_dir(dir.join("victim")).unwrap();
+
+  // Cap MAX_OS_WATCHES at 2: pause_dir (1) + fresh (1). If victim's IN_IGNORED leaked quota,
+  // registering fresh/ below would fail with FsErrorCode::Busy.
+  let _quota = MaxOsWatchesGuard::set(2);
+  let _ = resume_tx.send(());
+
+  let pause_url = dir_url(&dir, "pause_dir/");
+  let saw_any = crate::common::next_matching_event(&mut pauser.rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Any && e.url == pause_url).await;
+  assert!(saw_any.is_some(), "expected overflow WatchEventKind::Any after resuming pauser");
+
+  // Registering a new Native watcher on fresh/ must succeed without hitting MAX_OS_WATCHES.
+  let mut fresh = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "fresh/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  dir.write_file("fresh/ok.txt", "1");
+  fresh.expect(WatchEventKind::Create, "/fresh/ok.txt").await;
+
+  fresh.dispose();
+  victim.dispose();
+  pauser.dispose();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_restore_watch_if_stale_rolls_back_failed_aliased_inode() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::clone(&local)).unwrap();
+  let dir = TempDir::new_canonical("fs-restore-stale-alias-rollback");
+  dir.create_dir("base/live");
+  for i in 0..4usize {
+    dir.create_dir(format!("base/live/c{i}"));
+  }
+  dir.create_dir("other/slot/live");
+  dir.create_dir("parked");
+
+  let mut live_w = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "base/live/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  let mut slot_w = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "other/slot/live/"), WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+  let baseline_wd = count_inotify_watches();
+
+  // Swap unwatched parent dirs so other/slot/live now aliases base/live's inode (same wd)
+  // without emitting MOVE_SELF on base/live.
+  std::fs::rename(dir.join("other/slot"), dir.join("parked/slot")).unwrap();
+  std::fs::rename(dir.join("base"), dir.join("other/slot")).unwrap();
+
+  // Cap MAX_OS_WATCHES at 2: base/live (1) + 1 child subdir (1) -> 2nd child hits ENOSPC,
+  // forcing restore_linux_watch_if_stale on other/slot/live to fail and roll back the aliased wd.
+  let quota = MaxOsWatchesGuard::set(2);
+  let w_upgrade = Arc::new(Watcher::new(dir_url(&dir, "other/slot/live/"), WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, ..Default::default() }));
+  let (err_tx, err_rx) = oneshot::channel();
+  let err_tx = std::sync::Mutex::new(Some(err_tx));
+  let _err_unsub = w_upgrade.on_error(move |err| {
+    if let Some(tx) = err_tx.lock().unwrap().take() {
+      let _ = tx.send(err);
+    }
+  });
+  let disposer = {
+    let (l, w) = (Arc::clone(&local), Arc::clone(&w_upgrade));
+    crate::common::watch_off_runtime(move || l.watch(w)).unwrap()
+  };
+
+  let err = tokio::time::timeout(Duration::from_secs(5), err_rx).await.expect("timed out waiting for aliased restore ENOSPC").unwrap();
+  assert_eq!(err.code, FsErrorCode::Busy);
+
+  drop(quota);
+  disposer();
+  w_upgrade.dispose();
+
+  // Restore original directory layout.
+  std::fs::rename(dir.join("other/slot"), dir.join("base")).unwrap();
+  std::fs::rename(dir.join("parked/slot"), dir.join("other/slot")).unwrap();
+
+  // base/live must still deliver real events, and slot_w must NOT receive phantom events from base/live's wd.
+  dir.write_file("base/live/real.txt", "ok");
+  live_w.expect(WatchEventKind::Create, "/base/live/real.txt").await;
+  dir.write_file("base/live/real2.txt", "ok2");
+  live_w.expect(WatchEventKind::Create, "/base/live/real2.txt").await;
+
+  while let Ok(ev) = slot_w.rx.try_recv() {
+    assert!(!ev.url.as_str().ends_with("/real.txt") && !ev.url.as_str().ends_with("/real2.txt"), "failed aliased restore leaked phantom event to slot_w: {ev:?}");
+  }
+
+  assert!(count_inotify_watches() <= baseline_wd, "failed aliased restore leaked inotify watches");
+
+  slot_w.dispose();
+  live_w.dispose();
+}
