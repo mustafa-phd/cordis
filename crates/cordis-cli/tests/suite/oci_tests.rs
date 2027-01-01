@@ -1,10 +1,11 @@
 use crate::common::*;
 use cordis_cli::{
-  AuthChallenge, CliAction, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE, OCI_WASM_LAYER_MEDIA_TYPE, OciAction, OciPullOptions, OciPushOptions,
-  OciReference, Shell, WorkerConfig, encode_postcard, generate_completions, load_docker_auth_map, parse_args, parse_www_authenticate, run_oci_pull, run_oci_push, sha256_digest,
+  AuthChallenge, CliAction, KeygenRole, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE, OCI_WASM_LAYER_MEDIA_TYPE, OciAction, OciPullOptions, OciPushOptions,
+  OciReference, Shell, SignWasmOptions, WorkerConfig, encode_postcard, generate_completions, load_docker_auth_map, parse_args, parse_www_authenticate, run_oci_pull, run_oci_push, run_sign_wasm,
+  sha256_digest,
 };
 use cordis_integrity::{FxHashMap, MlDsa65Keypair, PostcardCodec};
-use cordis_package_wasm::{WasmPluginManifest, sign_wasm_artifact};
+use cordis_package_wasm::WasmPluginManifest;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -18,6 +19,9 @@ struct MockRegistryState {
   token_hits: usize,
   redirect_blob_to: Option<String>,
   next_upload_id: usize,
+  override_manifest_digest: Option<String>,
+  override_manifest_content_type: Option<String>,
+  override_blob_digest: Option<String>,
 }
 
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, String, FxHashMap<String, String>, Vec<u8>)> {
@@ -131,7 +135,8 @@ async fn spawn_mock_oci_registry(state: Arc<Mutex<MockRegistryState>>) -> (Strin
                 ("307 Temporary Redirect", vec![("Location", format!("{redir_base}/{dig}"))], Vec::new())
               } else if let Some(b) = guard.blobs.get(dig).cloned() {
                 guard.blob_gets += 1;
-                ("200 OK", vec![("Docker-Content-Digest", dig.to_owned())], b)
+                let hdr_dig = guard.override_blob_digest.clone().unwrap_or_else(|| dig.to_owned());
+                ("200 OK", vec![("Docker-Content-Digest", hdr_dig)], b)
               } else {
                 ("404 Not Found", Vec::new(), Vec::new())
               }
@@ -146,8 +151,9 @@ async fn spawn_mock_oci_registry(state: Arc<Mutex<MockRegistryState>>) -> (Strin
               ("201 Created", vec![("Docker-Content-Digest", dig)], Vec::new())
             } else if method == "GET" {
               if let Some(m) = guard.manifests.get(mref).cloned() {
-                let dig = sha256_digest(&m);
-                ("200 OK", vec![("Content-Type", "application/vnd.oci.image.manifest.v1+json".into()), ("Docker-Content-Digest", dig)], m)
+                let dig = guard.override_manifest_digest.clone().unwrap_or_else(|| sha256_digest(&m));
+                let ct = guard.override_manifest_content_type.clone().unwrap_or_else(|| "application/vnd.oci.image.manifest.v1+json".into());
+                ("200 OK", vec![("Content-Type", ct), ("Docker-Content-Digest", dig)], m)
               } else {
                 ("404 Not Found", Vec::new(), Vec::new())
               }
@@ -218,21 +224,27 @@ fn oci_reference_auth_sha256_docker_config_and_cli_parsing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oci_push_and_pull_with_sidecars_cache_trust_and_cross_origin_redirect() {
   let dir = TestProject::new("oci-e2e");
-  let kp = MlDsa65Keypair::generate().unwrap();
+  let kg = gen_key(&dir, "trusted", KeygenRole::WasmPlugin, None, true).unwrap();
   let wrong_kp = MlDsa65Keypair::generate().unwrap();
-  let pk_path = dir.write_file("trusted.pk", kp.public_key().to_postcard().unwrap());
+  let pk_path = kg.trust_store_path.clone().unwrap();
   let wrong_pk_path = dir.write_file("wrong.pk", wrong_kp.public_key().to_postcard().unwrap());
 
-  // Prepare a signed WASM component with manifest + signature + provenance sidecars.
+  // Prepare a signed WASM component with manifest + signature + real signed SLSA provenance sidecars.
   let wasm_path = dir.write_file("src/plug.wasm", VALID_COMPONENT_WASM_A);
   let manifest = WasmPluginManifest::new("plug");
-  let sig = sign_wasm_artifact(kp.secret_key(), VALID_COMPONENT_WASM_A, Some("plug".into()), Some(&manifest)).unwrap();
   let manifest_bytes = encode_postcard(&manifest).unwrap();
-  let sig_bytes = encode_postcard(&sig).unwrap();
-  let prov_bytes = br#"{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[]}"#;
-  dir.write_file("src/plug.wasm.postcard", &manifest_bytes);
-  dir.write_file("src/plug.wasm.sig", &sig_bytes);
-  dir.write_file("src/plug.wasm.intoto.json", prov_bytes);
+  let manifest_path = dir.write_file("src/plug.wasm.postcard", &manifest_bytes);
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    manifest_path: Some(ps(&manifest_path)),
+    provenance: true,
+    ..Default::default()
+  })
+  .unwrap();
+  let sig_bytes = std::fs::read(&signed.signature_path).unwrap();
+  let prov_bytes = std::fs::read(signed.provenance_path.as_ref().unwrap()).unwrap();
 
   let state = Arc::new(Mutex::new(MockRegistryState::default()));
   let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
@@ -337,7 +349,10 @@ async fn oci_push_and_pull_with_sidecars_cache_trust_and_cross_origin_redirect()
   });
   state.lock().unwrap().redirect_blob_to = Some(format!("http://127.0.0.1:{}", cdn_addr.port()));
   let pulled_cdn = dir.join("out_cdn/plug.wasm");
-  let pull_cdn = run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&pulled_cdn)), cache_dir: Some(ps(dir.join("empty-cache"))), insecure_http: true, ..Default::default() }).await.unwrap();
+  let pull_cdn =
+    run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&pulled_cdn)), cache_dir: Some(ps(dir.join("empty-cache"))), insecure_http: true, allow_unsigned_wasm: true, ..Default::default() })
+      .await
+      .unwrap();
   assert_eq!(pull_cdn.wasm_bytes, VALID_COMPONENT_WASM_A.len());
   let observed = seen_auth.lock().unwrap();
   assert!(!observed.is_empty() && observed.iter().all(Option::is_none), "cross-origin redirect must strip Authorization header: {observed:?}");
@@ -383,12 +398,21 @@ async fn bench_oci_sha256_and_transfer() {
     let cache_dir = dir.join(format!("cache-{i}"));
     let out_cold = dir.join(format!("cold-{i}/plug.wasm"));
     let t1 = Instant::now();
-    run_oci_pull(&OciPullOptions { reference: reference.clone(), out_path: Some(ps(&out_cold)), cache_dir: Some(ps(&cache_dir)), insecure_http: true, ..Default::default() }).await.unwrap();
+    run_oci_pull(&OciPullOptions {
+      reference: reference.clone(),
+      out_path: Some(ps(&out_cold)),
+      cache_dir: Some(ps(&cache_dir)),
+      insecure_http: true,
+      allow_unsigned_wasm: true,
+      ..Default::default()
+    })
+    .await
+    .unwrap();
     pull_cold_times.push(t1.elapsed().as_secs_f64() * 1000.0);
 
     let out_warm = dir.join(format!("warm-{i}/plug.wasm"));
     let t2 = Instant::now();
-    run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&out_warm)), cache_dir: Some(ps(&cache_dir)), insecure_http: true, ..Default::default() }).await.unwrap();
+    run_oci_pull(&OciPullOptions { reference, out_path: Some(ps(&out_warm)), cache_dir: Some(ps(&cache_dir)), insecure_http: true, allow_unsigned_wasm: true, ..Default::default() }).await.unwrap();
     pull_warm_times.push(t2.elapsed().as_secs_f64() * 1000.0);
     reg_handle.abort();
   }
@@ -607,6 +631,7 @@ async fn oci_security_ssrf_cross_origin_auth_and_deferred_basic() {
     out_path: Some(ps(dir.join("ssrf-out.wasm"))),
     cache_dir: Some(ps(dir.join("ssrf-cache"))),
     insecure_http: true,
+    allow_unsigned_wasm: true,
     ..Default::default()
   })
   .await
@@ -698,6 +723,7 @@ async fn oci_concurrent_single_flight_token_sidecar_discovery_and_auth_flag_vali
     out_path: Some(ps(&pulled)),
     cache_dir: Some(ps(dir.join("cache-prec"))),
     insecure_http: true,
+    allow_unsigned_wasm: true,
     ..Default::default()
   })
   .await
@@ -705,6 +731,171 @@ async fn oci_concurrent_single_flight_token_sidecar_discovery_and_auth_flag_vali
   assert_eq!(pull_res.sidecars.len(), 3);
   assert_eq!(std::fs::read(dir.join("pulled-prec/plug.wasm.postcard")).unwrap(), wasm_postcard);
   assert_eq!(state.lock().unwrap().token_hits, 1, "concurrent 4-layer pull must issue only 1 /token request");
+
+  reg_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oci_pull_verifies_schema_digest_size_provenance_and_cli_flags() {
+  // 1. CLI parsing for new verification & provenance flags on `cordis oci pull`.
+  let pull_act = parse_args(
+    &sv(&[
+      "oci", "pull", "ghcr.io/org/plug:v1", "--trust-key", "pub.pk", "--require-provenance", "--provenance-builder", "https://ci.example/b1", "--provenance-build-type", "https://ci.example/t1",
+      "--allow-unsigned-wasm",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap();
+  assert!(matches!(
+    pull_act,
+    CliAction::Oci(OciAction::Pull(ref o))
+      if o.require_provenance
+        && o.allow_unsigned_wasm
+        && o.provenance_builders == vec!["https://ci.example/b1"]
+        && o.provenance_build_types == vec!["https://ci.example/t1"]
+  ));
+
+  let dir = TestProject::new("oci-pull-verify");
+  let kg = gen_key(&dir, "trusted", KeygenRole::WasmPlugin, None, true).unwrap();
+  let pk_path = kg.trust_store_path.clone().unwrap();
+  let wasm_path = dir.write_file("src/plug.wasm", VALID_COMPONENT_WASM_A);
+  let manifest = WasmPluginManifest::new("plug");
+  let manifest_path = dir.write_file("src/plug.wasm.postcard", encode_postcard(&manifest).unwrap());
+  let builder_id = "https://ci.example.com/builders/oci@v1";
+  let build_type = "https://cordis.dev/build/oci@v1";
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    manifest_path: Some(ps(&manifest_path)),
+    provenance: true,
+    builder_id: Some(builder_id.into()),
+    build_type: Some(build_type.into()),
+    ..Default::default()
+  })
+  .unwrap();
+
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (reg_host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let reference = format!("{reg_host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&wasm_path), reference: reference.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  // 2. Fail-closed unsigned pull when neither `--trust-key` nor `--allow-unsigned-wasm` is set.
+  let out_unsigned = dir.join("unsigned/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions { reference: reference.clone(), out_path: Some(ps(&out_unsigned)), insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err.contains("--trust-key") && err.contains("--allow-unsigned-wasm"), "unexpected unsigned error: {err}");
+  assert!(!out_unsigned.exists());
+
+  // 3. Matching provenance policy succeeds.
+  let out_ok = dir.join("ok/plug.wasm");
+  let ok = run_oci_pull(&OciPullOptions {
+    reference: reference.clone(),
+    out_path: Some(ps(&out_ok)),
+    trust_keys: vec![ps(&pk_path)],
+    require_provenance: true,
+    provenance_builders: vec![builder_id.into()],
+    provenance_build_types: vec![build_type.into()],
+    cache_dir: Some(ps(dir.join("cache-ok"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap();
+  assert!(ok.verified && out_ok.is_file() && dir.join("ok/plug.wasm.intoto.json").is_file());
+
+  // 4. Wrong provenance builder fails closed BEFORE writing files to disk.
+  let out_wrong_builder = dir.join("wrong-builder/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions {
+    reference: reference.clone(),
+    out_path: Some(ps(&out_wrong_builder)),
+    trust_keys: vec![ps(&pk_path)],
+    require_provenance: true,
+    provenance_builders: vec!["https://ci.example.com/builders/other@v1".into()],
+    cache_dir: Some(ps(dir.join("cache-wb"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err.contains("provenance"), "unexpected provenance policy error: {err}");
+  assert!(!out_wrong_builder.exists() && !dir.join("wrong-builder/plug.wasm.intoto.json").exists());
+
+  // 5. Unverified/forged provenance sidecar fails closed BEFORE writing to disk.
+  let forged_dir = dir.join("forged-src");
+  std::fs::create_dir_all(&forged_dir).unwrap();
+  let forged_wasm = dir.write_file("forged-src/plug.wasm", VALID_COMPONENT_WASM_A);
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&forged_wasm), secret_key_path: ps(&kg.secret_key_path), plugin_name: Some("plug".into()), ..Default::default() }).unwrap();
+  dir.write_file("forged-src/plug.wasm.intoto.json", br#"{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[]}"#);
+  let forged_ref = format!("{reg_host}/org/plug:forged");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&forged_wasm), reference: forged_ref.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+  let out_forged = dir.join("out-forged/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions {
+    reference: forged_ref,
+    out_path: Some(ps(&out_forged)),
+    trust_keys: vec![ps(&pk_path)],
+    cache_dir: Some(ps(dir.join("cache-forged"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err.contains("provenance"), "unexpected forged provenance error: {err}");
+  assert!(!out_forged.exists() && !dir.join("out-forged/plug.wasm.intoto.json").exists());
+
+  // 6. Manifest `Docker-Content-Digest` mismatch rejected.
+  state.lock().unwrap().override_manifest_digest = Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into());
+  let out_bad_mdig = dir.join("bad-mdig/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions { reference: reference.clone(), out_path: Some(ps(&out_bad_mdig)), allow_unsigned_wasm: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err.contains("Docker-Content-Digest") && err.contains("mismatch"), "unexpected manifest digest error: {err}");
+  state.lock().unwrap().override_manifest_digest = None;
+
+  // 7. Blob `Docker-Content-Digest` mismatch rejected.
+  state.lock().unwrap().override_blob_digest = Some("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into());
+  let out_bad_bdig = dir.join("bad-bdig/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions {
+    reference: reference.clone(),
+    out_path: Some(ps(&out_bad_bdig)),
+    allow_unsigned_wasm: true,
+    cache_dir: Some(ps(dir.join("cache-bad-bdig"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err.contains("Docker-Content-Digest") && err.contains("mismatch"), "unexpected blob digest error: {err}");
+  state.lock().unwrap().override_blob_digest = None;
+
+  // 8. Descriptor `layer.size` mismatch rejected.
+  let bad_size_manifest = format!(
+    r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","size":2}},"layers":[{{"mediaType":"{OCI_WASM_LAYER_MEDIA_TYPE}","digest":"{}","size":{}}}]}}"#,
+    sha256_digest(VALID_COMPONENT_WASM_A),
+    VALID_COMPONENT_WASM_A.len() + 7
+  );
+  state.lock().unwrap().manifests.insert("bad-size".into(), bad_size_manifest.into_bytes());
+  let out_bad_size = dir.join("bad-size/plug.wasm");
+  let err = run_oci_pull(&OciPullOptions {
+    reference: format!("{reg_host}/org/plug:bad-size"),
+    out_path: Some(ps(&out_bad_size)),
+    allow_unsigned_wasm: true,
+    cache_dir: Some(ps(dir.join("cache-bad-size"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err.contains("size mismatch"), "unexpected size mismatch error: {err}");
+  assert!(!out_bad_size.exists());
+
+  // 9. OCI Image Index and invalid schemaVersion rejected cleanly.
+  let index_manifest = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":2}]}"#;
+  state.lock().unwrap().manifests.insert("idx".into(), index_manifest.as_bytes().to_vec());
+  let err = run_oci_pull(&OciPullOptions { reference: format!("{reg_host}/org/plug:idx"), allow_unsigned_wasm: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err.to_ascii_lowercase().contains("image index"), "unexpected image index error: {err}");
+
+  let v1_manifest = r#"{"schemaVersion":1,"layers":[]}"#;
+  state.lock().unwrap().manifests.insert("v1-schema".into(), v1_manifest.as_bytes().to_vec());
+  let err = run_oci_pull(&OciPullOptions { reference: format!("{reg_host}/org/plug:v1-schema"), allow_unsigned_wasm: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
+  assert!(err.contains("schemaVersion"), "unexpected schemaVersion error: {err}");
 
   reg_handle.abort();
 }

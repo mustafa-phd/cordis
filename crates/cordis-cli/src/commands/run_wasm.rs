@@ -259,6 +259,7 @@ async fn run_wasm_command_resolved(
     .with_kv_store(kv_store.clone())
     .with_blob_store(blob_store)
     .with_variables_store(variables_store)
+    .with_sql_store(crate::runtime::default_sql_store())
     .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
   if let Some(ref m) = manifest {
     let caps = WasmCapabilitySet::from_manifest(m).map_err(|e| e.to_string())?.with_allowed_env(effective_allowed_env.clone());

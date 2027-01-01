@@ -140,6 +140,7 @@ impl NativeRuntime {
         .with_variables_store(variables_store)
         .with_blob_store(blob_store)
         .with_messaging_broker(messaging_broker)
+        .with_sql_store(default_sql_store())
         .with_capability_ceiling(capabilities)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
       if !preopen_for_loader.is_empty() {

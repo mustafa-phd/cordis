@@ -203,6 +203,9 @@ struct SpecRuntimeEnv {
 }
 pub(crate) struct PreloadedInclude {
   digest: Blake3Hash,
+  base_items: Vec<ConfigValue>,
+  overlay_layers: Vec<Vec<ConfigValue>>,
+  overlay_digests: [Option<Blake3Hash>; 3],
   pub(crate) effective_tree: Vec<ConfigValue>,
 }
 #[derive(Clone)]
@@ -225,6 +228,9 @@ struct IncludeInner {
   group: Group,
   components: ComponentMap,
   wasm: WasmSpawnerState,
+  base_items: Vec<ConfigValue>,
+  overlay_layers: Vec<Vec<ConfigValue>>,
+  overlay_digests: [Option<Blake3Hash>; 3],
   effective_tree: Vec<ConfigValue>,
   programmatic_patches: Vec<PatchOptions>,
   patches_dirty: bool,

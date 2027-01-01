@@ -581,7 +581,7 @@ async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
   let (fs, _m) = ws.local_fs();
   let inc = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.json".into(), initial: Some(initial), ..Default::default() }, comps).await.unwrap();
   inc.settle().await.unwrap();
-  assert!(!ws.join("cordis.json").exists() && *seen.lock().unwrap() == vec![1]);
+  assert!(ws.join("cordis.json").exists() && *seen.lock().unwrap() == vec![1]);
   ws.write_file("cordis.json", "[{\"id\":\"n1\",\"name\":\"counter\",\"config\":{\"count\":2}}]\n");
   inc.refresh().await.unwrap();
   inc.settle().await.unwrap();

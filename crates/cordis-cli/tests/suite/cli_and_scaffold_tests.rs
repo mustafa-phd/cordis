@@ -2807,3 +2807,53 @@ fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
     assert!(non_missing.is_empty(), "cordis check failed for {}: {non_missing:?}", scaffold_proj.display());
   }
 }
+
+#[cfg(feature = "builder")]
+#[test]
+fn polyglot_examples_resolve_wit_and_wasi_http_scaffolds_follow_lifecycle() {
+  // 1. All 6 non-Rust polyglot examples resolve WIT cleanly under strict confinement and pass `cordis check`.
+  let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+  for ex in ["wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-js", "wasm-plugin-ts", "wasm-plugin-python"] {
+    let ex_dir = repo_root.join("examples").join(ex);
+    let cfg_path = ex_dir.join("cordis.yml");
+    let raw = rd(&cfg_path);
+    let doc = parse_yaml(&raw);
+    assert!(doc.errors.is_empty(), "{ex}: YAML parse errors: {:?}", doc.errors);
+    let builds = extract_plugin_builds(&doc.value).unwrap_or_else(|e| panic!("{ex}: extract_plugin_builds failed: {e}"));
+    assert_eq!(builds.len(), 1, "{ex}: expected 1 plugin build");
+    let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap_or_else(|e| panic!("{ex}: resolve_plugin_builds failed: {e}"));
+    assert_eq!(resolved.len(), 1);
+    cordis_cli::validate_polyglot_plugin_source(&resolved[0], &resolved[0].command_steps).unwrap_or_else(|e| panic!("{ex}: validate_polyglot_plugin_source failed: {e}"));
+    let check_rep = run_check(&cordis_cli::CheckOptions { path: ps(&cfg_path), extra_plugins: vec![], env: no_env_opts(), config_overrides: vec![], json: false, graph: None }, None);
+    let non_missing: Vec<_> = check_rep.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
+    assert!(non_missing.is_empty(), "{ex}: cordis check reported diagnostics: {non_missing:?}");
+  }
+
+  // 2. All 6 non-Rust `wasi-http` scaffolds write response body bytes and drop/close output-stream BEFORE OutgoingBody.finish.
+  let dir = TestProject::new("wasi-http-lifecycle");
+  let cases: &[(&str, &str, &str, &str, &str)] = &[
+    ("c", "src/plugin.c", "outgoing_response_body", "output_stream_drop_own", "outgoing_body_finish"),
+    ("cpp", "src/plugin.cpp", "outgoing_response_body", "output_stream_drop_own", "outgoing_body_finish"),
+    ("go", "main.go", "resp.Body()", "stream.ResourceDrop()", "OutgoingBodyFinish"),
+    ("js", "src/plugin.js", "ResponseOutparam.set", "stream[Symbol.dispose]()", "OutgoingBody.finish"),
+    ("ts", "src/plugin.ts", "ResponseOutparam.set", "stream[Symbol.dispose]()", "OutgoingBody.finish"),
+    ("python", "app.py", "ResponseOutparam.set", "with body.write() as stream:", "OutgoingBody.finish"),
+  ];
+  for &(lang, rel_file, body_token, drop_token, finish_token) in cases {
+    let proj_name = format!("http-{lang}");
+    assert_eq!(
+      run_scaffold_with_args(
+        ScaffoldOptions::default(),
+        CreateArgs { project: Some(proj_name.clone()), template: Some("wasi-http".into()), lang: Some(lang.into()), yes: true, ..Default::default() },
+        dir.path(),
+      ),
+      0,
+      "scaffolding wasi-http for `{lang}` failed"
+    );
+    let src = rd(dir.join(&proj_name).join(rel_file));
+    let body_pos = src.find(body_token).unwrap_or_else(|| panic!("{lang}: missing `{body_token}` in {rel_file}:\n{src}"));
+    let drop_pos = src.find(drop_token).unwrap_or_else(|| panic!("{lang}: missing `{drop_token}` in {rel_file}:\n{src}"));
+    let finish_pos = src.find(finish_token).unwrap_or_else(|| panic!("{lang}: missing `{finish_token}` in {rel_file}:\n{src}"));
+    assert!(body_pos < drop_pos && drop_pos < finish_pos, "{lang}: WASI HTTP 0.2 lifecycle order invalid (body={body_pos}, drop={drop_pos}, finish={finish_pos}):\n{src}");
+  }
+}

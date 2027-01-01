@@ -4,7 +4,7 @@ use super::{
 };
 use crate::cli::{OciAction, OciPullOptions, OciPushOptions};
 use crate::commands::CommandOutput;
-use crate::runtime::build_runtime_trust_store;
+use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy};
 use crate::signing::write_file_atomic;
 use crate::wasm_host::{ManifestCheckMode, verify_wasm_bundle_envelope};
 use crate::{MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES};
@@ -13,7 +13,9 @@ use cordis_core::Context;
 use cordis_fs::{create_dir_all_nofollow, non_empty_parent, read_bounded_bytes, resolve_relative_path};
 use cordis_http::{Bytes, Http, HttpConfig, HttpResponse, HttpTlsConfig, RedirectMode, RequestBody};
 use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar, find_wasm_sidecar_manifest};
-use cordis_package_wasm::{MAX_DSSE_ENVELOPE_BYTES, validate_wasm_component_header, wasm_provenance_sidecar_path, wasm_signature_sidecar_path};
+use cordis_package_wasm::{
+  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, validate_wasm_component_header, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+};
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,6 +52,26 @@ struct OciManifest {
   layers: Vec<OciDescriptor>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   annotations: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PulledOciManifest {
+  #[serde(rename = "schemaVersion")]
+  schema_version: u32,
+  #[serde(rename = "mediaType", default)]
+  media_type: Option<String>,
+  #[serde(default)]
+  config: Option<OciDescriptor>,
+  #[serde(default)]
+  layers: Option<Vec<OciDescriptor>>,
+  #[serde(default)]
+  manifests: Option<Vec<OciDescriptor>>,
+}
+
+#[derive(Deserialize)]
+struct BearerTokenResponse {
+  token: Option<String>,
+  access_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -219,13 +241,8 @@ impl OciClient {
             return Err(format!("OCI token exchange at `{realm}` failed with HTTP {}", tok_resp.status));
           }
           let tok_bytes = tok_resp.bytes().await.map_err(|e| format!("failed to read token response: {e}"))?;
-          let tok_json: serde_json::Value = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
-          let token = tok_json
-            .get("token")
-            .or_else(|| tok_json.get("access_token"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?
-            .to_owned();
+          let tok_json: BearerTokenResponse = serde_json::from_slice(&tok_bytes).map_err(|e| format!("invalid token JSON: {e}"))?;
+          let token = tok_json.token.or(tok_json.access_token).ok_or_else(|| "OCI token response missing `token` / `access_token`".to_owned())?;
           *self.cached_bearer.write().await = Some(token.clone());
           Some(format!("Bearer {token}"))
         }
@@ -313,14 +330,18 @@ impl OciClient {
     Ok((bytes, hdr_digest))
   }
 
-  async fn fetch_blob_cached(&self, repo: &str, digest: &str, max_bytes: usize, cache_root: Option<&Path>) -> Result<(Bytes, bool), String> {
+  async fn fetch_blob_cached(&self, repo: &str, digest: &str, expected_size: u64, max_bytes: usize, cache_root: Option<&Path>) -> Result<(Bytes, bool), String> {
     let hex = validate_sha256_digest(digest)?;
+    if expected_size > max_bytes as u64 {
+      return Err(format!("OCI blob `{digest}` descriptor size {expected_size} exceeds limit {max_bytes}"));
+    }
     let cache_path = cache_root.map(|root| root.join("oci").join("blobs").join("sha256").join(hex));
     if let Some(cp) = cache_path.clone() {
       let expected = digest.to_owned();
       let cached = crate::blocking(
         move || -> Result<Option<Bytes>, String> {
           if let Ok(buf) = read_bounded_bytes(&cp, max_bytes)
+            && buf.len() as u64 == expected_size
             && sha256_digest(&buf) == expected
           {
             return Ok(Some(Bytes::from(buf)));
@@ -339,7 +360,15 @@ impl OciClient {
     if !resp.is_success() {
       return Err(format!("OCI blob GET `{digest}` failed with HTTP {}", resp.status));
     }
+    if let Some(hd) = resp.headers.get("docker-content-digest")
+      && hd.trim() != digest
+    {
+      return Err(format!("OCI blob `Docker-Content-Digest` header mismatch: header `{hd}`, expected `{digest}`"));
+    }
     let bytes = resp.bytes().await.map_err(|e| format!("failed to read OCI blob `{digest}`: {e}"))?;
+    if bytes.len() as u64 != expected_size {
+      return Err(format!("OCI blob `{digest}` size mismatch: descriptor declared {expected_size} bytes, got {} bytes", bytes.len()));
+    }
     let verify_bytes = bytes.clone();
     let expected = digest.to_owned();
     crate::blocking(
@@ -550,22 +579,43 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let out_path = opts.out_path.as_deref().map(|p| resolve_relative_path(&base_dir, p)).unwrap_or_else(|| base_dir.join(reference.default_wasm_filename()));
   let cache_root = resolve_cache_dir(opts.cache_dir.as_deref(), &base_dir);
-  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
   let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())?;
+  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
+  let provenance_policy = build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types)?;
+  if provenance_policy.is_some() && trust_store.is_none() {
+    return Err("SLSA provenance verification requires `--trust-key` or `--trust-store`".to_owned());
+  }
+  if trust_store.is_none() && !opts.allow_unsigned_wasm {
+    return Err(format!("refusing to pull unverified OCI artifact `{}` without `--trust-key` / `--trust-store` (pass `--allow-unsigned-wasm` to allow unsigned pulls in local/dev)", opts.reference));
+  }
   let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
   let client = OciClient::new(&reference.registry, opts.insecure_http, ca_path.as_deref(), creds, static_token)?;
 
   let res = async {
-    let (manifest_bytes, _hdr_digest) = client.get_manifest(&reference.repository, reference.manifest_ref()).await?;
+    let (manifest_bytes, hdr_digest) = client.get_manifest(&reference.repository, reference.manifest_ref()).await?;
     let manifest_digest = sha256_digest(&manifest_bytes);
+    if let Some(ref hd) = hdr_digest
+      && hd.trim() != manifest_digest
+    {
+      return Err(format!("OCI manifest `Docker-Content-Digest` header mismatch: header `{hd}`, computed `{manifest_digest}`"));
+    }
     if let Some(ref pinned) = reference.digest
       && pinned != &manifest_digest
     {
       return Err(format!("OCI manifest digest mismatch: expected `{pinned}`, got `{manifest_digest}`"));
     }
-    let manifest: OciManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| format!("invalid OCI manifest JSON: {e}"))?;
-    let wasm_layer =
-      manifest.layers.iter().find(|l| l.media_type == OCI_WASM_LAYER_MEDIA_TYPE).ok_or_else(|| format!("OCI manifest `{manifest_digest}` contains no `{OCI_WASM_LAYER_MEDIA_TYPE}` layer"))?;
+    let pulled: PulledOciManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| format!("invalid OCI manifest JSON: {e}"))?;
+    let is_index = matches!(pulled.media_type.as_deref(), Some("application/vnd.oci.image.index.v1+json" | "application/vnd.docker.distribution.manifest.list.v2+json"))
+      || (pulled.manifests.is_some() && pulled.layers.is_none());
+    if is_index {
+      return Err(format!("OCI Image Index / manifest list is not supported for `{}` (expected single-artifact OCI image manifest)", opts.reference));
+    }
+    if pulled.schema_version != 2 {
+      return Err(format!("unsupported OCI manifest schemaVersion {} (expected 2)", pulled.schema_version));
+    }
+    let _config = pulled.config.ok_or_else(|| "invalid OCI manifest JSON: missing `config` descriptor".to_owned())?;
+    let layers = pulled.layers.ok_or_else(|| "invalid OCI manifest JSON: missing `layers` array".to_owned())?;
+    let wasm_layer = layers.iter().find(|l| l.media_type == OCI_WASM_LAYER_MEDIA_TYPE).ok_or_else(|| format!("OCI manifest `{manifest_digest}` contains no `{OCI_WASM_LAYER_MEDIA_TYPE}` layer"))?;
 
     #[derive(Clone, Copy)]
     enum LayerKind {
@@ -574,26 +624,26 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       Manifest,
       Provenance,
     }
-    let mut fetch_plan: Vec<(LayerKind, &str, usize)> = vec![(LayerKind::Wasm, wasm_layer.digest.as_str(), MAX_WASM_FILE_BYTES)];
+    let mut fetch_plan: Vec<(LayerKind, &str, u64, usize)> = vec![(LayerKind::Wasm, wasm_layer.digest.as_str(), wasm_layer.size, MAX_WASM_FILE_BYTES)];
     let (mut has_sig, mut has_manifest, mut has_prov) = (false, false, false);
-    for layer in &manifest.layers {
+    for layer in &layers {
       if layer.media_type == OCI_SIG_LAYER_MEDIA_TYPE && !has_sig {
         has_sig = true;
-        fetch_plan.push((LayerKind::Sig, layer.digest.as_str(), MAX_SIGNATURE_FILE_BYTES));
+        fetch_plan.push((LayerKind::Sig, layer.digest.as_str(), layer.size, MAX_SIGNATURE_FILE_BYTES));
       } else if layer.media_type == OCI_MANIFEST_LAYER_MEDIA_TYPE && !has_manifest {
         has_manifest = true;
-        fetch_plan.push((LayerKind::Manifest, layer.digest.as_str(), MAX_MANIFEST_FILE_BYTES));
+        fetch_plan.push((LayerKind::Manifest, layer.digest.as_str(), layer.size, MAX_MANIFEST_FILE_BYTES));
       } else if layer.media_type == OCI_PROVENANCE_LAYER_MEDIA_TYPE && !has_prov {
         has_prov = true;
-        fetch_plan.push((LayerKind::Provenance, layer.digest.as_str(), MAX_DSSE_ENVELOPE_BYTES));
+        fetch_plan.push((LayerKind::Provenance, layer.digest.as_str(), layer.size, MAX_DSSE_ENVELOPE_BYTES));
       }
     }
 
-    let fetched = try_join_all(fetch_plan.into_iter().map(|(kind, digest, max_bytes)| {
+    let fetched = try_join_all(fetch_plan.into_iter().map(|(kind, digest, size, max_bytes)| {
       let client = &client;
       let repo = reference.repository.as_str();
       let cache = cache_root.as_deref();
-      async move { client.fetch_blob_cached(repo, digest, max_bytes, cache).await.map(|(b, h)| (kind, b, h)) }
+      async move { client.fetch_blob_cached(repo, digest, size, max_bytes, cache).await.map(|(b, h)| (kind, b, h)) }
     }))
     .await?;
 
@@ -621,6 +671,17 @@ pub async fn run_oci_pull(opts: &OciPullOptions) -> Result<OciPullOutput, String
       let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&out_path, None, decoded_manifest.as_ref(), None);
       verify_wasm_bundle_envelope(store, &out_path, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback)
         .map_err(|e| format!("ML-DSA-65 signature verification failed for OCI artifact `{}`: {e}", opts.reference))?;
+      if let Some(ref pb) = prov_bytes {
+        let prov_json = std::str::from_utf8(pb).map_err(|e| format!("invalid SLSA provenance UTF-8 in OCI artifact `{}`: {e}", opts.reference))?;
+        let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid SLSA provenance DSSE envelope in OCI artifact `{}`: {e}", opts.reference))?;
+        let default_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
+        let active_policy = provenance_policy.as_ref().unwrap_or(&default_policy);
+        let subject_name = expected_name.as_deref().or(envelope.body.plugin_name.as_deref());
+        verify_wasm_slsa_provenance(store, &wasm_bytes, &prov_env, subject_name, active_policy)
+          .map_err(|e| format!("SLSA provenance verification failed for OCI artifact `{}`: {e}", opts.reference))?;
+      } else if provenance_policy.is_some() {
+        return Err(format!("OCI artifact `{}` is missing required SLSA provenance layer (`{OCI_PROVENANCE_LAYER_MEDIA_TYPE}`)", opts.reference));
+      }
       true
     } else {
       false

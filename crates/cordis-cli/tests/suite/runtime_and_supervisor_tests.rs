@@ -2092,3 +2092,144 @@ fn validate_builtin_server_rejects_nul_byte_static_root() {
   let err = cordis_cli::validate_builtin_service_config("@cordisjs/server", &cfg).unwrap_err();
   assert!(err.contains("NUL"), "expected NUL-byte rejection error, got: {err}");
 }
+
+#[tokio::test]
+async fn include_hot_update_preserves_inner_fiber_and_restarts_on_structural_change() {
+  let dir = TestProject::new("include-inplace-update");
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    "- id: stateful\n  name: demo:stateful\n  config:\n    rev: 1\n- id: grp\n  name: \"@cordisjs/group\"\n  config:\n    - id: child1\n      name: demo:stateful\n      config:\n        rev: 10\n",
+  );
+  let fs = Fs::new();
+  let _m = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let ctx = Context::new();
+  let starts = Arc::new(AtomicUsize::new(0));
+  let updates = Arc::new(AtomicUsize::new(0));
+  let last_revs = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+  let fiber_ids = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+  let (st_c, up_c, rev_c, fid_c) = (Arc::clone(&starts), Arc::clone(&updates), Arc::clone(&last_revs), Arc::clone(&fiber_ids));
+  let components = ComponentMap::new();
+  components.register(
+    "demo:stateful",
+    Component::with_config::<ConfigValue, _>(move |c: Context, cfg: Arc<ConfigValue>| {
+      st_c.fetch_add(1, Ordering::SeqCst);
+      fid_c.lock().unwrap().push(c.fiber().id());
+      if let Some(r) = cfg.as_object().and_then(|o| o.iter().find(|(k, _)| k == "rev").map(|(_, v)| v)).and_then(ConfigValue::as_i64) {
+        rev_c.lock().unwrap().push(r);
+      }
+      let up_inner = Arc::clone(&up_c);
+      let rev_inner = Arc::clone(&rev_c);
+      let _sub = c.fiber().on_update(move |next_any, _| {
+        let (up_inner, rev_inner) = (Arc::clone(&up_inner), Arc::clone(&rev_inner));
+        Box::pin(async move {
+          up_inner.fetch_add(1, Ordering::SeqCst);
+          if let Some(r) = next_any.downcast_ref::<ConfigValue>().and_then(ConfigValue::as_object).and_then(|o| o.iter().find(|(k, _)| k == "rev").map(|(_, v)| v)).and_then(ConfigValue::as_i64) {
+            rev_inner.lock().unwrap().push(r);
+          }
+          Ok(())
+        })
+      });
+      Ok(EffectOutput::None)
+    }),
+  );
+  let inc = Include::start(ctx, fs, IncludeConfig { path: url::Url::from_file_path(&cfg_path).unwrap().to_string(), ..IncludeConfig::default() }, components).await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(starts.load(Ordering::SeqCst), 2, "initial start should mount top-level plugin and nested group child");
+  assert_eq!(updates.load(Ordering::SeqCst), 0);
+  let initial_fids = fiber_ids.lock().unwrap().clone();
+  assert_eq!(initial_fids.len(), 2);
+
+  // 1. Non-structural config update for both top-level plugin and nested group child must run `on_update` in place.
+  wr(
+    &cfg_path,
+    "- id: stateful\n  name: demo:stateful\n  config:\n    rev: 2\n- id: grp\n  name: \"@cordisjs/group\"\n  config:\n    - id: child1\n      name: demo:stateful\n      config:\n        rev: 20\n",
+  );
+  inc.refresh().await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(starts.load(Ordering::SeqCst), 2, "non-structural config update must NOT restart inner fibers");
+  assert_eq!(updates.load(Ordering::SeqCst), 2, "both plugin and nested group child must receive in-place on_update");
+  assert_eq!(*fiber_ids.lock().unwrap(), initial_fids, "inner fiber IDs must remain identical across in-place update");
+  let revs = last_revs.lock().unwrap().clone();
+  assert!(revs.contains(&2) && revs.contains(&20), "updated config values should be delivered to on_update: {revs:?}");
+
+  // 2. Structural change (`isolate`) must restart the inner fiber.
+  wr(
+    &cfg_path,
+    "- id: stateful\n  name: demo:stateful\n  isolate:\n    foo: true\n  config:\n    rev: 3\n- id: grp\n  name: \"@cordisjs/group\"\n  config:\n    - id: child1\n      name: demo:stateful\n      config:\n        rev: 20\n",
+  );
+  inc.refresh().await.unwrap();
+  inc.settle().await.unwrap();
+  assert_eq!(starts.load(Ordering::SeqCst), 3, "structural change (isolate) must restart the plugin inner fiber");
+  assert_ne!(fiber_ids.lock().unwrap()[2], initial_fids[0], "restarted inner fiber must have a new fiber ID");
+
+  inc.dispose().await.unwrap();
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn include_initial_persistence_crud_commit_and_builtin_nested_include() {
+  let dir = TestProject::new("include-writeback-nested");
+  let missing_cfg = dir.join("nested/initial.yml");
+  let fs = Fs::new();
+  let _m = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let ctx = Context::new();
+  let initial_decl = cordis_cli::parse_yaml("- id: alpha\n  name: demo:noop\n  config:\n    level: 1\n").value;
+  let initial_items = initial_decl.as_array().unwrap().to_vec();
+  let components = ComponentMap::new();
+  components.register("demo:noop", Component::new(|_| Ok(EffectOutput::None)));
+  let inc =
+    Include::start(ctx, fs, IncludeConfig { path: url::Url::from_file_path(&missing_cfg).unwrap().to_string(), initial: Some(initial_items), ..IncludeConfig::default() }, components).await.unwrap();
+
+  // 1. Initial config must be persisted to disk when file was missing.
+  assert!(missing_cfg.is_file(), "initial config should be created on disk");
+  let on_disk = rd(&missing_cfg);
+  assert!(on_disk.contains("alpha") && on_disk.contains("demo:noop"), "persisted initial YAML missing alpha: {on_disk}");
+
+  // 2. Runtime CRUD (`create`, `resolve`, `update`, `remove`) + `commit` write-back.
+  let created_id = inc.create(cordis_cli::parse_yaml("id: beta\nname: demo:noop\nconfig:\n  k: v\n").value, None, None).await.unwrap();
+  assert_eq!(created_id, "beta");
+  assert!(inc.resolve("beta").is_some());
+  let beta_disk = rd(&missing_cfg);
+  assert!(beta_disk.contains("beta"), "create must commit to disk: {beta_disk}");
+
+  inc.update("beta", cordis_cli::parse_yaml("config:\n  k: v2\n").value, None, None).await.unwrap();
+  let updated_disk = rd(&missing_cfg);
+  assert!(updated_disk.contains("v2"), "update must commit to disk: {updated_disk}");
+
+  inc.remove("beta").await.unwrap();
+  assert!(inc.resolve("beta").is_none());
+  let removed_disk = rd(&missing_cfg);
+  assert!(!removed_disk.contains("beta") && removed_disk.contains("alpha"), "remove must commit to disk: {removed_disk}");
+  inc.dispose().await.unwrap();
+
+  // 3. Declarative nested `@cordisjs/include` inside `NativeRuntime::boot`.
+  let child_cfg = dir.write_file("child.yml", "- id: nested-env\n  name: \"@cordisjs/env\"\n  config:\n    values:\n      NESTED_KEY: from-child\n");
+  let root_cfg = dir.write_file("root.yml", format!("- id: inc-child\n  name: \"@cordisjs/include\"\n  config:\n    path: \"{}\"\n", child_cfg.file_name().unwrap().to_str().unwrap()));
+  let rt = boot_rt(&base_worker_config(root_cfg), &BTreeMap::new()).await;
+  assert!(rt.include().children().iter().any(|(id, _)| id == "inc-child"), "root include should mount @cordisjs/include child");
+  rt.shutdown().await;
+}
+
+#[cfg(feature = "builder")]
+#[tokio::test]
+async fn runtime_boot_wires_sql_store_onto_wasm_loader() {
+  let dir = TestProject::new("runtime-sql-store");
+  let cfg_path = dir.write_file("cordis.yml", "[]\n");
+  let rt = boot_rt(&base_worker_config(cfg_path), &BTreeMap::new()).await;
+  let sql_store = rt.wasm_loader().sql_store().expect("NativeRuntime::boot must wire SqlStore onto WasmPluginLoader").clone();
+  let conn = sql_store.open("app").await.unwrap();
+  let rows = sql_store.query(&conn, "SELECT 1", &[]).await.unwrap();
+  assert_eq!(rows.rows, vec![vec![cordis_package_wasm::SqlValue::S64(1)]]);
+  sql_store.execute(&conn, "CREATE TABLE items (name TEXT)", &[]).await.unwrap();
+  let ins = sql_store.execute(&conn, "INSERT INTO items VALUES ($1)", &[cordis_package_wasm::SqlValue::Text("hello".into())]).await.unwrap();
+  assert_eq!(ins.rows_affected, 1);
+  let selected = sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap();
+  assert_eq!(selected.rows, vec![vec![cordis_package_wasm::SqlValue::Text("hello".into())]]);
+  let tx = sql_store.begin(&conn).await.unwrap();
+  sql_store.tx_execute(&tx, "INSERT INTO items VALUES ($1)", &[cordis_package_wasm::SqlValue::Text("tx-row".into())]).await.unwrap();
+  sql_store.commit(&tx).await.unwrap();
+  let after_commit = sql_store.query(&conn, "SELECT * FROM items", &[]).await.unwrap();
+  assert_eq!(after_commit.rows.len(), 2);
+  sql_store.close_connection(&conn).await.unwrap();
+  rt.shutdown().await;
+}

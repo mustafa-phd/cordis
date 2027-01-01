@@ -21,12 +21,12 @@ impl Include {
   }
   pub(crate) async fn preload_config(fs: &Fs, config: &IncludeConfig) -> Result<PreloadedInclude, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(fs, config.path.as_str(), config.mode.as_deref())?;
-    let (content, ov_texts, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
+    let (content, ov_texts, overlay_digests, digest) = Self::read_config_sources(fs, &url, &overlay_urls).await?;
     let (base_items, overlay_layers) = Self::parse_config_sources(url.as_str(), &content, ov_texts)?;
     let env = config.env.as_deref().map_or_else(|| std::borrow::Cow::Owned(std::env::vars().collect()), std::borrow::Cow::Borrowed);
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR } else { config.env_separator.as_str() };
     let effective_tree = resolve_effective_tree(&base_items, &overlay_layers, &config.patches, env.as_ref(), config.env_prefix.as_deref(), env_separator, &config.cli_overrides)?;
-    Ok(PreloadedInclude { digest, effective_tree })
+    Ok(PreloadedInclude { digest, base_items, overlay_layers, overlay_digests, effective_tree })
   }
   pub(crate) fn clear_verified_boot_cache(&self) {
     lock(&lock(&self.state.inner).wasm.verified_boot).clear();
@@ -43,6 +43,40 @@ impl Include {
     });
     Ok((url, overlay_urls))
   }
+  fn serialize_declarations(url: &Url, items: &[ConfigValue]) -> Result<String, IncludeError> {
+    if url.path().ends_with(".json") {
+      #[cfg(feature = "json")]
+      {
+        let mut out = crate::yaml::dump_json_array(items);
+        if !out.ends_with('\n') {
+          out.push('\n');
+        }
+        return Ok(out);
+      }
+      #[cfg(not(feature = "json"))]
+      return Err(IncludeError::InvalidConfig("writing JSON config files requires the `json` feature".to_owned()));
+    }
+    let mut out = crate::yaml::dump_yaml(&ConfigValue::Array(items.to_vec()));
+    if !out.ends_with('\n') {
+      out.push('\n');
+    }
+    Ok(out)
+  }
+  async fn write_config_atomic(fs: &Fs, url: &Url, text: &str) -> Result<(), IncludeError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let file_name = url.path().rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("cordis.yml");
+    let dir_url = url.join("./").unwrap_or_else(|_| url.clone());
+    fs.mkdir_all(PathInput::from(dir_url.clone())).await?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.cordis-tmp-{}-{seq}", std::process::id());
+    let tmp_url = dir_url.join(&tmp_name).map_err(|e| IncludeError::InvalidConfig(format!("invalid temp path `{tmp_name}`: {e}")))?;
+    fs.write_file(PathInput::from(tmp_url.clone()), text.as_bytes().to_vec()).await?;
+    if let Err(err) = fs.rename(PathInput::from(tmp_url.clone()), PathInput::from(url.clone())).await {
+      let _ = fs.remove(PathInput::from(tmp_url)).await;
+      return Err(err.into());
+    }
+    Ok(())
+  }
   async fn read_bounded_config_text(fs: &Fs, url: &Url) -> Result<String, IncludeError> {
     use futures_util::StreamExt;
     let mut stream = fs.file(PathInput::from(url.clone()))?.stream()?;
@@ -55,7 +89,7 @@ impl Include {
     }
     String::from_utf8(buf).map_err(|e| IncludeError::InvalidConfig(format!("config file `{url}` is not valid UTF-8: {e}")))
   }
-  async fn read_config_sources(fs: &Fs, url: &Url, overlay_urls: &[Option<Url>; 3]) -> Result<(String, Vec<(usize, String, String)>, Blake3Hash), IncludeError> {
+  async fn read_config_sources(fs: &Fs, url: &Url, overlay_urls: &[Option<Url>; 3]) -> Result<(String, Vec<(usize, String, String)>, [Option<Blake3Hash>; 3], Blake3Hash), IncludeError> {
     let content = Self::read_bounded_config_text(fs, url).await?;
     let (mut ov_texts, mut ov_digests) = (Vec::new(), [None; 3]);
     for (i, u) in overlay_urls.iter().enumerate() {
@@ -70,7 +104,7 @@ impl Include {
       }
     }
     let digest = composite_digest(blake3_hash(content.as_bytes()), &ov_digests);
-    Ok((content, ov_texts, digest))
+    Ok((content, ov_texts, ov_digests, digest))
   }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
@@ -97,6 +131,9 @@ impl Include {
       group: Group::new(ctx, spawner),
       components,
       wasm,
+      base_items: vec![],
+      overlay_layers: vec![],
+      overlay_digests: [None; 3],
       effective_tree: vec![],
       programmatic_patches: config.patches,
       patches_dirty: false,
@@ -128,14 +165,22 @@ impl Include {
     }
     let init_res = if let Some(pre) = preloaded {
       let (revision, components, wasm) = {
-        let i = lock(&include.state.inner);
+        let mut i = lock(&include.state.inner);
+        i.base_items = pre.base_items;
+        i.overlay_layers = pre.overlay_layers;
+        i.overlay_digests = pre.overlay_digests;
         (i.revision, i.components.clone(), i.wasm.clone())
       };
       include.finish_reconcile(revision, validate_and_diff(&[], pre.effective_tree, &components)?, components, wasm, Some(pre.digest)).await.map(|_| ())
     } else {
       match include.read_and_reconcile().await {
         Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match config.initial {
-          Some(decls) => include.reconcile_items_async(&decls, &[], None).await,
+          Some(decls) => {
+            ensure_valid(&decls)?;
+            let text = Self::serialize_declarations(&include.state.url, &decls)?;
+            Self::write_config_atomic(&include.state.fs, &include.state.url, &text).await?;
+            include.read_and_reconcile().await
+          }
           None => Err(IncludeError::NotFound(include.state.url.as_str().to_owned())),
         },
         res => res,
@@ -195,7 +240,7 @@ impl Include {
   }
   async fn read_and_reconcile(&self) -> Result<(), IncludeError> {
     let st = &self.state;
-    let (content, ov_texts, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
+    let (content, ov_texts, overlay_digests, digest) = Self::read_config_sources(&st.fs, &st.url, &st.overlay_urls).await?;
     let false = ({
       let i = lock(&st.inner);
       i.disposed || (!i.env_dirty && !i.patches_dirty && i.cached_digest == Some(digest))
@@ -203,6 +248,12 @@ impl Include {
       return Ok(());
     };
     let (base_items, overlay_layers) = Self::parse_config_sources(st.url.as_str(), &content, ov_texts)?;
+    {
+      let mut i = lock(&st.inner);
+      i.base_items = base_items.clone();
+      i.overlay_layers = overlay_layers.clone();
+      i.overlay_digests = overlay_digests;
+    }
     self.reconcile_items_async(&base_items, &overlay_layers, Some(digest)).await
   }
   async fn setup_watch(&self) -> Result<(), IncludeError> {
@@ -259,6 +310,192 @@ impl Include {
   }
   pub fn children(&self) -> Vec<(String, Fiber)> {
     lock(&self.state.inner).group.children()
+  }
+  pub fn resolve(&self, id: &str) -> Option<Fiber> {
+    lock(&self.state.inner).group.child(id)
+  }
+  fn collect_ids(items: &[ConfigValue], out: &mut FxHashSet<String>) {
+    for item in items {
+      if let Some(id) = item.spec_id() {
+        out.insert(id.to_owned());
+      }
+      if let Some(members) = group_members(item) {
+        Self::collect_ids(members, out);
+      }
+    }
+  }
+  fn generate_id(items: &[ConfigValue]) -> String {
+    static ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut existing = FxHashSet::default();
+    Self::collect_ids(items, &mut existing);
+    loop {
+      let n = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+      let h = blake3_hash(&n.to_le_bytes());
+      let cand = cordis_integrity::encode_hex_lower(&h.as_bytes()[..4]);
+      if !existing.contains(&cand) {
+        return cand;
+      }
+    }
+  }
+  fn insert_into_tree(items: &mut Vec<ConfigValue>, parent: Option<&str>, position: Option<usize>, decl: ConfigValue) -> Result<(), IncludeError> {
+    let target = match parent {
+      None => items,
+      Some(pid) => Self::find_group_members_mut(items, pid).ok_or_else(|| IncludeError::NotFound(format!("group `{pid}`")))?,
+    };
+    let idx = position.unwrap_or(target.len()).min(target.len());
+    target.insert(idx, decl);
+    Ok(())
+  }
+  fn find_group_members_mut<'a>(items: &'a mut [ConfigValue], group_id: &str) -> Option<&'a mut Vec<ConfigValue>> {
+    for item in items {
+      if item.spec_id() == Some(group_id) {
+        return group_members_mut(item);
+      }
+      if let Some(members) = group_members_mut(item)
+        && let Some(found) = Self::find_group_members_mut(members, group_id)
+      {
+        return Some(found);
+      }
+    }
+    None
+  }
+  fn remove_from_tree(items: &mut Vec<ConfigValue>, id: &str) -> Option<ConfigValue> {
+    if let Some(pos) = items.iter().position(|d| d.spec_id() == Some(id)) {
+      return Some(items.remove(pos));
+    }
+    for item in items.iter_mut() {
+      if let Some(members) = group_members_mut(item)
+        && let Some(removed) = Self::remove_from_tree(members, id)
+      {
+        return Some(removed);
+      }
+    }
+    None
+  }
+  fn find_in_tree_mut<'a>(items: &'a mut [ConfigValue], id: &str) -> Option<&'a mut ConfigValue> {
+    for item in items {
+      if item.spec_id() == Some(id) {
+        return Some(item);
+      }
+      if let Some(members) = group_members_mut(item)
+        && let Some(found) = Self::find_in_tree_mut(members, id)
+      {
+        return Some(found);
+      }
+    }
+    None
+  }
+  fn contains_id(item: &ConfigValue, target: &str) -> bool {
+    if item.spec_id() == Some(target) {
+      return true;
+    }
+    group_members(item).is_some_and(|ms| ms.iter().any(|m| Self::contains_id(m, target)))
+  }
+  fn validate_unique_tree_ids(items: &[ConfigValue], seen: &mut FxHashSet<String>) -> Result<(), IncludeError> {
+    ensure_valid(items)?;
+    for item in items {
+      let Some(id) = item.spec_id() else {
+        return Err(IncludeError::InvalidConfig("declaration missing `id`".to_owned()));
+      };
+      if !seen.insert(id.to_owned()) {
+        return Err(IncludeError::InvalidConfig(format!("duplicate declaration id `{id}`")));
+      }
+      if let Some(members) = group_members(item) {
+        Self::validate_unique_tree_ids(members, seen)?;
+      }
+    }
+    Ok(())
+  }
+  async fn apply_base_mutation(&self, next_base: Vec<ConfigValue>) -> Result<(), IncludeError> {
+    let mut seen = FxHashSet::default();
+    Self::validate_unique_tree_ids(&next_base, &mut seen)?;
+    let overlay_layers = {
+      let i = lock(&self.state.inner);
+      if i.disposed {
+        return Err(IncludeError::InvalidConfig("include instance is disposed".to_owned()));
+      }
+      i.overlay_layers.clone()
+    };
+    self.reconcile_items_async(&next_base, &overlay_layers, None).await?;
+    lock(&self.state.inner).base_items = next_base;
+    self.commit().await
+  }
+  pub async fn create(&self, mut decl: ConfigValue, parent: Option<&str>, position: Option<usize>) -> Result<String, IncludeError> {
+    let mut base = lock(&self.state.inner).base_items.clone();
+    let Some(obj) = decl.as_object_mut() else {
+      return Err(IncludeError::InvalidConfig("declaration must be an object".to_owned()));
+    };
+    let id = match obj.get("id").and_then(ConfigValue::as_str).filter(|s| !s.is_empty()) {
+      Some(existing) => existing.to_owned(),
+      None => {
+        let generated = Self::generate_id(&base);
+        obj.insert("id".to_owned(), ConfigValue::String(generated.clone()));
+        generated
+      }
+    };
+    Self::insert_into_tree(&mut base, parent, position, decl)?;
+    self.apply_base_mutation(base).await?;
+    Ok(id)
+  }
+  pub async fn update(&self, id: &str, patch: ConfigValue, parent: Option<Option<&str>>, position: Option<usize>) -> Result<(), IncludeError> {
+    let Some(patch_obj) = patch.as_object_ref() else {
+      return Err(IncludeError::InvalidConfig("update patch must be an object".to_owned()));
+    };
+    let mut base = lock(&self.state.inner).base_items.clone();
+    let merge_patch = |target: &mut ConfigValue| -> Result<(), IncludeError> {
+      let Some(obj) = target.as_object_mut() else {
+        return Err(IncludeError::InvalidConfig(format!("declaration `{id}` is not an object")));
+      };
+      for (k, v) in patch_obj {
+        if k == "id" {
+          continue;
+        }
+        if matches!(v, ConfigValue::Null) {
+          obj.remove(k);
+        } else {
+          obj.insert(k.clone(), v.clone());
+        }
+      }
+      Ok(())
+    };
+    if let Some(target_parent) = parent {
+      let mut entry = Self::remove_from_tree(&mut base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
+      if let Some(pid) = target_parent
+        && Self::contains_id(&entry, pid)
+      {
+        return Err(IncludeError::InvalidConfig(format!("cannot move declaration `{id}` into itself")));
+      }
+      merge_patch(&mut entry)?;
+      Self::insert_into_tree(&mut base, target_parent, position, entry)?;
+    } else {
+      let entry = Self::find_in_tree_mut(&mut base, id).ok_or_else(|| IncludeError::NotFound(id.to_owned()))?;
+      merge_patch(entry)?;
+    }
+    self.apply_base_mutation(base).await
+  }
+  pub async fn remove(&self, id: &str) -> Result<(), IncludeError> {
+    let mut base = lock(&self.state.inner).base_items.clone();
+    if Self::remove_from_tree(&mut base, id).is_none() {
+      return Err(IncludeError::NotFound(id.to_owned()));
+    }
+    self.apply_base_mutation(base).await
+  }
+  pub async fn commit(&self) -> Result<(), IncludeError> {
+    let _guard = self.state.flush_lock.lock().await;
+    let (base_items, overlay_digests) = {
+      let i = lock(&self.state.inner);
+      if i.disposed {
+        return Ok(());
+      }
+      (i.base_items.clone(), i.overlay_digests)
+    };
+    let text = Self::serialize_declarations(&self.state.url, &base_items)?;
+    Self::write_config_atomic(&self.state.fs, &self.state.url, &text).await?;
+    let digest = composite_digest(blake3_hash(text.as_bytes()), &overlay_digests);
+    let mut i = lock(&self.state.inner);
+    i.cached_digest = Some(digest);
+    let _ = i.ledger.append_postcard("include.write", &(self.state.url.as_str(), digest));
+    Ok(())
   }
   pub fn wasm_plugins(&self) -> WasmPluginTable {
     lock(&self.state.inner).wasm.plugins.clone()

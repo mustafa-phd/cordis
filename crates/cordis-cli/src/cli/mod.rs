@@ -377,8 +377,9 @@ const OCI_INSECURE_HTTP: OptSpec = OptSpec::fl("insecure-http", None, "Allow pla
 const OCI_ANNOTATION: OptSpec = OptSpec::ml("annotation", Some('a'), "key=val", "OCI manifest annotation (repeatable)");
 const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI digest cache directory");
 const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
-const OCI_PULL_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, OCI_CACHE_DIR, JS, H];
-const OCI_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, OCI_CACHE_DIR, JS, H];
+const OCI_PULL_O: &[OptSpec] = &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, OCI_CACHE_DIR, JS, H];
+const OCI_O: &[OptSpec] =
+  &[OUT, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, OCI_CACHE_DIR, JS, H];
 pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
   match (cmd, sub) {
     ("key", "inspect") => Some(KEY_INSPECT_O),

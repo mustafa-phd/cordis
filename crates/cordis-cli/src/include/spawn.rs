@@ -262,6 +262,10 @@ async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   let merged = merge_component_inject(comp.inject_deps(), decl_inject);
   inner_ctx.use_component_with(comp.with_inject(merged), cfg, FiberOptions::default())
 }
+fn decl_structural_eq(a: &ConfigValue, b: &ConfigValue) -> bool {
+  const STRUCTURAL_KEYS: &[&str] = &["name", "disabled", "isolate", "intercept", "inject", "provide"];
+  STRUCTURAL_KEYS.iter().all(|&k| a.get(k) == b.get(k))
+}
 pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
   validate_decl_target(&decl, &env.components, false).map_err(|e| crate::wasm_host::cerr(format!("{}: {}", e.code, e.message)))?;
   let env = env.clone();
@@ -278,31 +282,80 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
         realms: HashMap<String, RealmId>,
         inner: Option<Fiber>,
         aborted: bool,
+        in_place_updating: bool,
       }
-      let state = Arc::new(Mutex::new(SpecControllerState { config: init, realms, inner, aborted: false }));
+      let state = Arc::new(Mutex::new(SpecControllerState { config: init, realms, inner, aborted: false, in_place_updating: false }));
       let (ctrl_signal, abort_st) = (ctx.fiber().signal(), Arc::clone(&state));
-      ctrl_signal.on_abort(move || lock(&abort_st).aborted = true);
+      ctrl_signal.on_abort(move || {
+        let inner = {
+          let mut st = lock(&abort_st);
+          st.aborted = true;
+          st.in_place_updating.then(|| st.inner.clone()).flatten()
+        };
+        if let Some(inner) = inner {
+          inner.begin_dispose();
+        }
+      });
       let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
         let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
         Box::pin(async move {
           let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| crate::wasm_host::cerr("spec update config type mismatch"))?);
-          let (old, iso) = {
+          enum UpdateAction {
+            Noop,
+            InPlace(Fiber, Arc<dyn Any + Send + Sync>),
+            Restart(Option<Fiber>, Context),
+          }
+          let action = {
             let mut st = lock(&u_st);
             let false = (st.aborted || u_sig.is_aborted() || st.config == next) else { return Ok(()) };
-            let iso = apply_decl_isolates(&u_ctx, &next, &mut st.realms, &u_env.global_realms)?;
-            st.config = next.clone();
-            (st.inner.take(), iso)
+            let name = crate::wasm_host::decl_name(&next);
+            let can_in_place =
+              decl_structural_eq(&st.config, &next) && !is_decl_disabled(&next) && (name == GROUP_NAME || u_env.components.contains(name)) && st.inner.as_ref().is_some_and(|f| !f.is_disposed());
+            if can_in_place {
+              let same_config = st.config.get("config") == next.get("config");
+              st.config = next.clone();
+              if same_config {
+                UpdateAction::Noop
+              } else if let Some(inner) = st.inner.clone() {
+                st.in_place_updating = true;
+                let payload: Arc<dyn Any + Send + Sync> = if name == GROUP_NAME { Arc::new(group_items(&next).to_vec()) } else { Arc::new(next.get("config").cloned().unwrap_or(ConfigValue::Null)) };
+                UpdateAction::InPlace(inner, payload)
+              } else {
+                UpdateAction::Noop
+              }
+            } else {
+              let iso = apply_decl_isolates(&u_ctx, &next, &mut st.realms, &u_env.global_realms)?;
+              st.config = next.clone();
+              UpdateAction::Restart(st.inner.take(), iso)
+            }
           };
-          dispose_opt(old).await;
-          let false = (lock(&u_st).aborted || u_sig.is_aborted()) else { return Ok(()) };
-          let started = start_inner(&iso, &next, &u_env).await?;
-          let dispose = {
-            let mut st = lock(&u_st);
-            if st.aborted || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.inner, started) }
-          };
-          dispose_opt(dispose).await;
-          Ok(())
+          match action {
+            UpdateAction::Noop => Ok(()),
+            UpdateAction::InPlace(inner, payload) => {
+              let res = inner.update(payload).await;
+              let aborted = {
+                let mut st = lock(&u_st);
+                st.in_place_updating = false;
+                st.aborted || u_sig.is_aborted()
+              };
+              match res {
+                Err(CoreError::Disposed) if aborted => Ok(()),
+                other => other,
+              }
+            }
+            UpdateAction::Restart(old, iso) => {
+              dispose_opt(old).await;
+              let false = (lock(&u_st).aborted || u_sig.is_aborted()) else { return Ok(()) };
+              let started = start_inner(&iso, &next, &u_env).await?;
+              let dispose = {
+                let mut st = lock(&u_st);
+                if st.aborted || u_sig.is_aborted() { started } else { std::mem::replace(&mut st.inner, started) }
+              };
+              dispose_opt(dispose).await;
+              Ok(())
+            }
+          }
         })
       })?;
       Ok(EffectOutput::async_disposer(move || {

@@ -226,19 +226,25 @@ pub fn load_docker_auth_map(path: Option<&Path>) -> FxHashMap<String, RegistryCr
   let Ok(raw) = cordis_fs::read_bounded_string(&config_path, MAX_DOCKER_CONFIG_BYTES) else {
     return map;
   };
-  let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+  #[derive(serde::Deserialize)]
+  struct DockerAuthEntry {
+    auth: Option<String>,
+  }
+  #[derive(serde::Deserialize)]
+  struct DockerConfigFile {
+    #[serde(default)]
+    auths: FxHashMap<String, DockerAuthEntry>,
+  }
+  let Ok(cfg) = serde_json::from_str::<DockerConfigFile>(&raw) else {
     return map;
   };
-  let Some(auths) = val.get("auths").and_then(serde_json::Value::as_object) else {
-    return map;
-  };
-  for (host, entry) in auths {
-    if let Some(auth_b64) = entry.get("auth").and_then(serde_json::Value::as_str)
+  for (host, entry) in cfg.auths {
+    if let Some(auth_b64) = entry.auth.as_deref()
       && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(auth_b64.trim())
       && let Ok(pair) = String::from_utf8(decoded)
       && let Some((u, p)) = pair.split_once(':')
     {
-      map.insert(normalize_registry_key(host), RegistryCredentials { username: u.to_owned(), password: p.to_owned() });
+      map.insert(normalize_registry_key(&host), RegistryCredentials { username: u.to_owned(), password: p.to_owned() });
     }
   }
   map
