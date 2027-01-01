@@ -139,9 +139,167 @@ impl PayloadSlab {
     old
   }
 }
+type H2EarlyHintsSender = Box<dyn Fn(&Headers) -> Res<()>>;
+enum EarlyHintsTransport {
+  H1(ntex::io::IoRef),
+  H2(H2EarlyHintsSender),
+}
+impl EarlyHintsTransport {
+  fn flush(&self, headers: &Headers) -> Res<()> {
+    match self {
+      Self::H1(io) => flush_h1_early_hints(io, headers),
+      Self::H2(send) => send(headers),
+    }
+  }
+}
+fn flush_h1_early_hints(io: &ntex::io::IoRef, headers: &Headers) -> Res<()> {
+  if io.is_closed() {
+    return Err(ServerError::internal("early hints flush failed: connection closed"));
+  }
+  const PREFIX: &[u8] = b"HTTP/1.1 103 Early Hints\r\n";
+  let need = headers.iter().fold(PREFIX.len() + 2, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
+  let res = if need <= 1024 {
+    let mut buf = [0u8; 1024];
+    let mut pos = PREFIX.len();
+    buf[..pos].copy_from_slice(PREFIX);
+    for (k, v) in headers.iter() {
+      for part in [k.as_bytes(), b": ", v.as_bytes(), b"\r\n"] {
+        buf[pos..pos + part.len()].copy_from_slice(part);
+        pos += part.len();
+      }
+    }
+    buf[pos..pos + 2].copy_from_slice(b"\r\n");
+    pos += 2;
+    io.encode_slice(&buf[..pos])
+  } else {
+    let mut buf = Vec::with_capacity(need);
+    buf.extend_from_slice(PREFIX);
+    for (k, v) in headers.iter() {
+      buf.extend_from_slice(k.as_bytes());
+      buf.extend_from_slice(b": ");
+      buf.extend_from_slice(v.as_bytes());
+      buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"\r\n");
+    io.encode_slice(&buf)
+  };
+  res.map_err(|e| ServerError::internal(format!("early hints flush failed: {e}")))
+}
+struct EarlyHintsSlot {
+  generation: u64,
+  transport: EarlyHintsTransport,
+}
+struct EarlyHintsCmd {
+  slot: usize,
+  generation: u64,
+  headers: Headers,
+}
+struct EarlyHintsBridge {
+  cmd_tx: mpsc::UnboundedSender<EarlyHintsCmd>,
+}
+struct EarlyHintsSlab {
+  entries: Vec<Option<EarlyHintsSlot>>,
+  free: Vec<usize>,
+  next_gen: u64,
+  bridge: Option<Arc<EarlyHintsBridge>>,
+}
+impl EarlyHintsSlab {
+  fn new() -> Self {
+    Self { entries: Vec::new(), free: Vec::new(), next_gen: 1, bridge: None }
+  }
+  #[inline]
+  fn ensure_bridge(&mut self) -> Arc<EarlyHintsBridge> {
+    if let Some(bridge) = self.bridge.as_ref().filter(|b| !b.cmd_tx.is_closed()) {
+      return Arc::clone(bridge);
+    }
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EarlyHintsCmd>();
+    ntex::rt::spawn(async move {
+      while let Some(cmd) = cmd_rx.recv().await {
+        let _ = flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers);
+      }
+    });
+    let bridge = Arc::new(EarlyHintsBridge { cmd_tx });
+    self.bridge = Some(Arc::clone(&bridge));
+    bridge
+  }
+  fn insert(&mut self, transport: EarlyHintsTransport) -> (usize, u64, Arc<EarlyHintsBridge>) {
+    let bridge = self.ensure_bridge();
+    let generation = self.next_gen;
+    self.next_gen = self.next_gen.wrapping_add(1).max(1);
+    let slot = if let Some(idx) = self.free.pop() {
+      self.entries[idx] = Some(EarlyHintsSlot { generation, transport });
+      idx
+    } else {
+      let idx = self.entries.len();
+      self.entries.push(Some(EarlyHintsSlot { generation, transport }));
+      idx
+    };
+    (slot, generation, bridge)
+  }
+  #[inline]
+  fn remove(&mut self, slot: usize, generation: u64) {
+    if let Some(entry) = self.entries.get_mut(slot)
+      && entry.as_ref().is_some_and(|s| s.generation == generation)
+    {
+      *entry = None;
+      self.free.push(slot);
+    }
+  }
+}
 thread_local! {
   static THIS_THREAD_ID: ThreadId = std::thread::current().id();
   static PAYLOAD_SLAB: RefCell<PayloadSlab> = RefCell::new(PayloadSlab::new());
+  static EARLY_HINTS_SLAB: RefCell<EarlyHintsSlab> = RefCell::new(EarlyHintsSlab::new());
+}
+fn flush_early_hints_local(slot: usize, generation: u64, headers: &Headers) -> Res<()> {
+  EARLY_HINTS_SLAB.with(|cell| {
+    let slab = cell.borrow();
+    match slab.entries.get(slot).and_then(Option::as_ref) {
+      Some(entry) if entry.generation == generation => entry.transport.flush(headers),
+      _ => Ok(()),
+    }
+  })
+}
+pub(in crate::runtime) struct EarlyHintsSink {
+  owner: ThreadId,
+  slot: usize,
+  generation: u64,
+  bridge: Arc<EarlyHintsBridge>,
+}
+impl EarlyHintsSink {
+  pub(in crate::runtime) fn flush(&self, headers: &Headers) -> Res<()> {
+    if current_thread_id() == self.owner {
+      flush_early_hints_local(self.slot, self.generation, headers)
+    } else {
+      self.bridge.cmd_tx.send(EarlyHintsCmd { slot: self.slot, generation: self.generation, headers: headers.clone() }).map_err(|_| ServerError::internal("early hints worker unavailable"))
+    }
+  }
+}
+struct EarlyHintsGuard {
+  slot: usize,
+  generation: u64,
+}
+impl Drop for EarlyHintsGuard {
+  fn drop(&mut self) {
+    EARLY_HINTS_SLAB.with(|cell| cell.borrow_mut().remove(self.slot, self.generation));
+  }
+}
+fn register_early_hints(nreq: &ntex::http::Request, version: Version) -> (Option<EarlyHintsSink>, Option<EarlyHintsGuard>) {
+  let transport = match version {
+    Version::HTTP_2 => nreq.head().stream().cloned().map(|s| {
+      EarlyHintsTransport::H2(Box::new(move |headers: &Headers| {
+        let mut map = ntex::http::HeaderMap::new();
+        headers.write_to_ntex(&mut map);
+        s.send_informational(StatusCode::EARLY_HINTS, map).map_err(|e| ServerError::internal(format!("h2 early hints: {e}")))
+      }))
+    }),
+    Version::HTTP_11 => nreq.io().cloned().map(EarlyHintsTransport::H1),
+    _ => None,
+  };
+  let Some(transport) = transport else { return (None, None) };
+  let owner = current_thread_id();
+  let (slot, generation, bridge) = EARLY_HINTS_SLAB.with(|cell| cell.borrow_mut().insert(transport));
+  (Some(EarlyHintsSink { owner, slot, generation, bridge }), Some(EarlyHintsGuard { slot, generation }))
 }
 #[inline(always)]
 fn current_thread_id() -> ThreadId {
@@ -351,6 +509,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
   let Some(active_guard) = state.try_acquire_active() else {
     return encode_ntex_response(overload_503_response(), version, None::<NoH2Trailers>);
   };
+  let (early_hints_sink, early_hints_guard) = register_early_hints(&nreq, version);
   let h2_trailers = nreq.head().stream().cloned().map(|s| move |hdrs: ntex::http::HeaderMap| s.send_trailers(&hdrs).map_err(|e| std::io::Error::other(e.to_string())));
   let inc = poll_ntex_body_eager(nreq.take_payload());
   let (peer_ip, uri) = (nreq.peer_addr().map(|a| a.ip()), nreq.uri().path_and_query().as_str().to_owned());
@@ -359,7 +518,8 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     raw_headers.insert(header::HOST, hv);
   }
   let req = Request::from_ntex(nreq.method().as_str(), uri, Headers::from_ntex_owned(raw_headers), inc, state.config.body_limit, peer_ip);
-  let resp = execute_http_pipeline_guarded(&state, &snap, req, hbytes, active_guard).await;
+  let resp = execute_http_pipeline_guarded(&state, &snap, req, hbytes, active_guard, early_hints_sink).await;
+  drop(early_hints_guard);
   encode_ntex_response(resp, version, h2_trailers)
 }
 fn encode_final_chunk_with_trailers(trailers: &ResponseTrailers) -> NativeBytes {

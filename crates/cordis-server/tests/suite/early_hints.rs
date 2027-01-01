@@ -1,0 +1,356 @@
+use crate::common::{connect_loopback, dispose, start_h2_server, start_with, timed};
+use cordis_core::Context;
+use cordis_server::{Request, Server, ServerConfig};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
+
+async fn read_until_double_crlf(stream: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) -> String {
+  loop {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+      let head = String::from_utf8(buf[..pos + 4].to_vec()).expect("utf8 http head");
+      buf.drain(..pos + 4);
+      return head;
+    }
+    let mut tmp = [0u8; 1024];
+    let n = timed(stream.read(&mut tmp), "read http head").await.expect("tcp read");
+    assert!(n > 0, "unexpected EOF before header terminator; buffered={:?}", String::from_utf8_lossy(buf));
+    buf.extend_from_slice(&tmp[..n]);
+  }
+}
+
+async fn read_exact_from_buf(stream: &mut tokio::net::TcpStream, buf: &mut Vec<u8>, len: usize) -> Vec<u8> {
+  while buf.len() < len {
+    let mut tmp = [0u8; 1024];
+    let n = timed(stream.read(&mut tmp), "read http body").await.expect("tcp read");
+    assert!(n > 0, "unexpected EOF reading body");
+    buf.extend_from_slice(&tmp[..n]);
+  }
+  buf.drain(..len).collect()
+}
+
+fn parse_content_length(head: &str) -> usize {
+  head
+    .lines()
+    .find_map(|l| {
+      let (k, v) = l.split_once(':')?;
+      k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+    })
+    .expect("content-length header")
+}
+
+#[tokio::test]
+async fn inject_records_early_hints_and_rejects_invalid_forbidden_capped_and_finalized() {
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  srv
+    .get_async(&ctx, "/hints", |_, res| async move {
+      res.write_early_hints_links(["</app.css>; rel=preload; as=style", "</app.js>; rel=modulepreload"])?;
+      res.write_early_hints([("link", "</font.woff2>; rel=preload; as=font; crossorigin"), ("x-hint", "v1")])?;
+      // Empty hint block is a no-op.
+      res.write_early_hints(std::iter::empty::<(&str, &str)>())?;
+
+      // Forbidden headers fail safely without recording.
+      for bad in
+        ["content-length", "Content-Length", "transfer-encoding", "set-cookie", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "upgrade"]
+      {
+        assert!(res.write_early_hints([(bad, "1")]).is_err(), "expected forbidden header {bad} to fail");
+      }
+
+      // Invalid header names and CRLF values fail safely.
+      assert!(res.write_early_hints([("", "x")]).is_err());
+      assert!(res.write_early_hints([(":status", "200")]).is_err());
+      assert!(res.write_early_hints([("bad name", "x")]).is_err());
+      assert!(res.write_early_hints([("link", "</ok>; rel=preload\r\nX-Injected: 1")]).is_err());
+
+      res.text("ok");
+      // Post-finalization writes fail safely.
+      assert!(res.write_early_hints_links(["</late.css>; rel=preload; as=style"]).is_err());
+      Ok(())
+    })
+    .unwrap();
+
+  srv
+    .get_async(&ctx, "/caps", |_, res| async move {
+      for i in 0..8 {
+        res.write_early_hints_links([format!("</a{i}.css>; rel=preload; as=style")])?;
+      }
+      assert!(res.write_early_hints_links(["</overflow.css>; rel=preload; as=style"]).is_err());
+      res.text("capped");
+      Ok(())
+    })
+    .unwrap();
+
+  srv
+    .get_async(&ctx, "/byte-cap", |_, res| async move {
+      let huge = format!("</{}>; rel=preload; as=style", "a".repeat(17 * 1024));
+      assert!(res.write_early_hints_links([huge]).is_err());
+      res.text("byte-capped");
+      Ok(())
+    })
+    .unwrap();
+
+  let r = srv.inject(Request::get("/hints")).await;
+  assert_eq!((r.status, r.body_bytes()), (200, Some(&b"ok"[..])));
+  assert_eq!(r.early_hints().len(), 2);
+  let first_links: Vec<&str> = r.early_hints()[0].get_all_iter("link").collect();
+  assert_eq!(first_links, vec!["</app.css>; rel=preload; as=style", "</app.js>; rel=modulepreload"]);
+  assert_eq!(r.early_hints()[1].get("link"), Some("</font.woff2>; rel=preload; as=font; crossorigin"));
+  assert_eq!(r.early_hints()[1].get("x-hint"), Some("v1"));
+
+  let capped = srv.inject(Request::get("/caps")).await;
+  assert_eq!((capped.status, capped.early_hints().len()), (200, 8));
+
+  let byte_capped = srv.inject(Request::get("/byte-cap")).await;
+  assert_eq!((byte_capped.status, byte_capped.early_hints().len()), (200, 0));
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn http11_raw_socket_flushes_103_before_200_and_preserves_keep_alive() {
+  let (ctx, server) = start_with(|_| {}).await;
+  let release = Arc::new(Notify::new());
+  let rel = Arc::clone(&release);
+  server
+    .get_async(&ctx, "/slow-hints", move |_, res| {
+      let release = Arc::clone(&rel);
+      async move {
+        let notified = release.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        res.write_early_hints_links(["</style.css>; rel=preload; as=style", "</app.js>; rel=modulepreload"])?;
+        timed(notified, "h1 early hints release").await;
+        res.text("final-h1-body");
+        Ok(())
+      }
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/second", |_, res| async move {
+      res.text("second-keep-alive-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let port = server.port();
+  let mut tcp = connect_loopback(port).await;
+  let mut buf = Vec::new();
+
+  tcp.write_all(format!("GET /slow-hints HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n").as_bytes()).await.unwrap();
+
+  // Client must receive the complete 103 Early Hints block BEFORE releasing the delayed 200 response.
+  let hint_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(hint_head.starts_with("HTTP/1.1 103 Early Hints\r\n"), "unexpected 103 head: {hint_head:?}");
+  let hint_lower = hint_head.to_ascii_lowercase();
+  assert!(hint_lower.contains("link: </style.css>; rel=preload; as=style\r\n"), "missing style link: {hint_head:?}");
+  assert!(hint_lower.contains("link: </app.js>; rel=modulepreload\r\n"), "missing module link: {hint_head:?}");
+
+  release.notify_one();
+
+  let final_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(final_head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected final head: {final_head:?}");
+  let cl = parse_content_length(&final_head);
+  let body = read_exact_from_buf(&mut tcp, &mut buf, cl).await;
+  assert_eq!(body, b"final-h1-body");
+
+  // Reuse the same keep-alive connection for a second request.
+  tcp.write_all(format!("GET /second HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let second_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(second_head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected second head: {second_head:?}");
+  let cl2 = parse_content_length(&second_head);
+  let body2 = read_exact_from_buf(&mut tcp, &mut buf, cl2).await;
+  assert_eq!(body2, b"second-keep-alive-ok");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn http10_suppresses_wire_103_early_hints() {
+  let (ctx, server) = start_with(|_| {}).await;
+  server
+    .get_async(&ctx, "/h10", |_, res| async move {
+      res.write_early_hints_links(["</style.css>; rel=preload; as=style"])?;
+      res.text("http10-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let port = server.port();
+  let mut tcp = connect_loopback(port).await;
+  tcp.write_all(format!("GET /h10 HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).await.unwrap();
+  let mut raw = Vec::new();
+  timed(tcp.read_to_end(&mut raw), "read http1.0 response").await.unwrap();
+  let text = String::from_utf8(raw).expect("utf8 http1.0 response");
+  assert!(!text.contains("103 Early Hints"), "HTTP/1.0 must not emit 103 Early Hints on wire: {text:?}");
+  assert!(text.starts_with("HTTP/1.0 200 OK\r\n") || text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected status line: {text:?}");
+  assert!(text.ends_with("\r\n\r\nhttp10-ok"), "unexpected body: {text:?}");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn http2_flushes_103_headers_frame_before_delayed_200_response() {
+  let (ctx, server, cert_pem) = start_h2_server(|_| {}).await;
+  let release = Arc::new(Notify::new());
+  let rel = Arc::clone(&release);
+  server
+    .get_async(&ctx, "/h2-hints", move |_, res| {
+      let release = Arc::clone(&rel);
+      async move {
+        let notified = release.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        res.write_early_hints_links(["</h2.css>; rel=preload; as=style"])?;
+        timed(notified, "h2 early hints release").await;
+        res.text("final-h2-body");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let port = server.port();
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  let rel_client = Arc::clone(&release);
+  std::thread::spawn(move || {
+    ntex::rt::System::new("h2-early-hints-test", ntex::rt::DefaultRuntime).block_on(async move {
+      let rcfg = cordis_http::build_rustls_client_config(&cordis_http::HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()]).unwrap();
+      let connector = ntex::service::Pipeline::new(ntex::SharedCfg::new("h2-eh").build(), ntex::tls::rustls::TlsConnector::from(rcfg));
+      let io = connector.call(ntex::connect::Connect::new(format!("localhost:{port}"))).await.expect("tls connect");
+
+      let mut hpack = Vec::new();
+      let push_hdr = |buf: &mut Vec<u8>, name: &[u8], val: &[u8]| {
+        buf.push(0x00);
+        buf.push(name.len() as u8);
+        buf.extend_from_slice(name);
+        buf.push(val.len() as u8);
+        buf.extend_from_slice(val);
+      };
+      let auth = format!("localhost:{port}");
+      push_hdr(&mut hpack, b":method", b"GET");
+      push_hdr(&mut hpack, b":scheme", b"https");
+      push_hdr(&mut hpack, b":path", b"/h2-hints");
+      push_hdr(&mut hpack, b":authority", auth.as_bytes());
+
+      let mut wire = Vec::with_capacity(24 + 9 + 9 + hpack.len());
+      wire.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+      wire.extend_from_slice(&[0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]);
+      let len = hpack.len() as u32;
+      wire.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, 0x01, 0x05, 0, 0, 0, 1]);
+      wire.extend_from_slice(&hpack);
+      io.send(ntex::util::Bytes::from(wire), &ntex::codec::BytesCodec).await.expect("send h2 request");
+
+      let mut buf = Vec::new();
+      let mut got_103 = false;
+      let mut got_200 = false;
+      let mut h2_body = Vec::new();
+      let mut stream_ended = false;
+      while !stream_ended {
+        let Some(chunk) = io.recv(&ntex::codec::BytesCodec).await.expect("recv h2 frame") else { break };
+        buf.extend_from_slice(&chunk);
+        let mut pos = 0usize;
+        while pos + 9 <= buf.len() {
+          let flen = ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+          if pos + 9 + flen > buf.len() {
+            break;
+          }
+          let ftype = buf[pos + 3];
+          let flags = buf[pos + 4];
+          let sid = u32::from_be_bytes([buf[pos + 5] & 0x7f, buf[pos + 6], buf[pos + 7], buf[pos + 8]]);
+          let payload = &buf[pos + 9..pos + 9 + flen];
+          if ftype == 0x04 && (flags & 0x01) == 0 && sid == 0 {
+            // ACK server SETTINGS.
+            let _ = io.send(ntex::util::Bytes::from_static(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0]), &ntex::codec::BytesCodec).await;
+          } else if ftype == 0x01 && sid == 1 {
+            if !got_103 {
+              assert_eq!(flags & 0x01, 0, "103 HEADERS frame must not set END_STREAM");
+              assert_ne!(flags & 0x04, 0, "103 HEADERS frame must set END_HEADERS");
+              assert!(!payload.is_empty(), "103 HEADERS payload must not be empty");
+              assert_ne!(payload[0], 0x88, "first HEADERS frame must be 103, not 200");
+              got_103 = true;
+              // Release the delayed final 200 response ONLY after receiving the 103 frame.
+              rel_client.notify_one();
+            } else {
+              assert_eq!(payload[0], 0x88, "second HEADERS frame must be :status 200");
+              got_200 = true;
+              if (flags & 0x01) != 0 {
+                stream_ended = true;
+              }
+            }
+          } else if ftype == 0x00 && sid == 1 {
+            h2_body.extend_from_slice(payload);
+            if (flags & 0x01) != 0 {
+              stream_ended = true;
+            }
+          }
+          pos += 9 + flen;
+        }
+        buf.drain(..pos);
+      }
+      let _ = tx.send((got_103, got_200, h2_body));
+    });
+  });
+
+  let (got_103, got_200, h2_body) = timed(rx, "h2 early hints result").await.expect("h2 task result");
+  assert!(got_103, "expected 103 HEADERS frame before final 200");
+  assert!(got_200, "expected final 200 HEADERS frame");
+  assert_eq!(h2_body, b"final-h2-body");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_early_hints_flushes_preloads_before_blocking_render_without_duplicating_links() {
+  use cordis_ssr::{BootstrapScript, NoncePolicy, RenderOptions, blocking, document, h};
+
+  let (ctx, server) = start_with(|_| {}).await;
+  let gate = Arc::new(Notify::new());
+  let g = Arc::clone(&gate);
+  server
+    .get_async(&ctx, "/ssr-early", move |_, res| {
+      let gate = Arc::clone(&g);
+      async move {
+        let page = document(
+          "en",
+          h("head").child(h("title").text("EarlySSR")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/page.css")),
+          h("body").child(blocking(async move {
+            timed(gate.notified(), "ssr blocking gate").await;
+            h("main").text("ssr-rendered-body")
+          })),
+        );
+        let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_bootstrap_modules([BootstrapScript::new("/static/app.js")]);
+        let extra = vec!["</static/page.css>; rel=preload; as=style".to_owned()];
+        res.set_html_stream_prepared_with_early_hints(page, opts, &extra).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let port = server.port();
+  let mut tcp = connect_loopback(port).await;
+  let mut buf = Vec::new();
+  tcp.write_all(format!("GET /ssr-early HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+
+  // Client receives 103 Early Hints with both bootstrap modulepreload and extra stylesheet preload BEFORE gate is released.
+  let hint_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(hint_head.starts_with("HTTP/1.1 103 Early Hints\r\n"), "unexpected 103 head: {hint_head:?}");
+  assert!(hint_head.contains("</static/app.js>; rel=modulepreload"), "missing bootstrap modulepreload in 103: {hint_head:?}");
+  assert!(hint_head.contains("</static/page.css>; rel=preload; as=style"), "missing stylesheet preload in 103: {hint_head:?}");
+
+  gate.notify_one();
+
+  let final_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(final_head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected final head: {final_head:?}");
+  // Already-flushed Link headers must not be duplicated on the final 200 response.
+  assert!(!final_head.contains("</static/app.js>; rel=modulepreload"), "duplicate bootstrap Link in final 200: {final_head:?}");
+  assert!(!final_head.contains("</static/page.css>; rel=preload; as=style"), "duplicate stylesheet Link in final 200: {final_head:?}");
+
+  let mut rest = buf;
+  timed(tcp.read_to_end(&mut rest), "read ssr body").await.unwrap();
+  let body = String::from_utf8(rest).expect("utf8 ssr body");
+  assert!(body.contains("ssr-rendered-body"), "missing rendered SSR content: {body:?}");
+
+  dispose(&ctx).await;
+}
