@@ -241,6 +241,12 @@ hint_opt_builders!(
   with_media: media,
   with_nonce: nonce,
 );
+impl ResourceHintOptions {
+  #[inline]
+  fn from_crossorigin(crossorigin: Option<&'static str>) -> Self {
+    Self { crossorigin: crossorigin.map(Cow::Borrowed), ..Self::default() }
+  }
+}
 #[inline]
 fn push_hint_opts(attrs: &mut Attrs, opts: ResourceHintOptions, allow_image: bool, allow_media: bool) {
   let pairs = [
@@ -259,12 +265,12 @@ fn push_hint_opts(attrs: &mut Attrs, opts: ResourceHintOptions, allow_image: boo
   }
 }
 #[inline]
-fn head_link(rel: &'static str, href: Cow<'static, str>, extra: &[Option<(&'static str, Cow<'static, str>)>], opts: Option<(ResourceHintOptions, bool)>) -> Html {
-  let mut attrs = Vec::with_capacity(2 + extra.iter().filter(|e| e.is_some()).count() + usize::from(opts.is_some()) * 4);
+fn head_link(rel: &'static str, href: Cow<'static, str>, extra: Option<(&'static str, Cow<'static, str>)>, opts: Option<(ResourceHintOptions, bool)>) -> Html {
+  let mut attrs = Vec::with_capacity(2 + usize::from(extra.is_some()) + usize::from(opts.is_some()) * 4);
   attrs.push((Cow::Borrowed("rel"), Cow::Borrowed(rel)));
   attrs.push((Cow::Borrowed("href"), href));
-  for (k, v) in extra.iter().flatten() {
-    attrs.push((Cow::Borrowed(*k), v.clone()));
+  if let Some((k, v)) = extra {
+    attrs.push((Cow::Borrowed(k), v));
   }
   if let Some((o, allow_image)) = opts {
     push_hint_opts(&mut attrs, o, allow_image, true);
@@ -274,44 +280,44 @@ fn head_link(rel: &'static str, href: Cow<'static, str>, extra: &[Option<(&'stat
 /// Emits a hoisted `<link rel="dns-prefetch" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn prefetch_dns(href: impl Into<Cow<'static, str>>) -> Html {
-  head_link("dns-prefetch", href.into(), &[], None)
+  head_link("dns-prefetch", href.into(), None, None)
 }
 /// Emits a hoisted `<link rel="preconnect" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preconnect(href: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_link("preconnect", href.into(), &[crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))], None)
+  head_link("preconnect", href.into(), None, crossorigin.map(|co| (ResourceHintOptions::from_crossorigin(Some(co)), false)))
 }
 /// Emits a hoisted `<link rel="preload" href="..." as="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preload(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_link("preload", href.into(), &[Some(("as", as_type.into())), crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))], None)
+  head_link("preload", href.into(), Some(("as", as_type.into())), crossorigin.map(|co| (ResourceHintOptions::from_crossorigin(Some(co)), false)))
 }
 /// Emits a hoisted `<link rel="preload" href="..." as="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
 #[inline]
 pub fn preload_with_options(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
   let as_val = as_type.into();
   let allow_image = as_val.trim().eq_ignore_ascii_case("image");
-  head_link("preload", href.into(), &[Some(("as", as_val))], Some((opts, allow_image)))
+  head_link("preload", href.into(), Some(("as", as_val)), Some((opts, allow_image)))
 }
 /// Emits a hoisted `<link rel="modulepreload" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preload_module(href: impl Into<Cow<'static, str>>) -> Html {
-  head_link("modulepreload", href.into(), &[], None)
+  head_link("modulepreload", href.into(), None, None)
 }
 /// Emits a hoisted `<link rel="modulepreload" href="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
 #[inline]
 pub fn preload_module_with_options(href: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
-  head_link("modulepreload", href.into(), &[], Some((opts, false)))
+  head_link("modulepreload", href.into(), None, Some((opts, false)))
 }
 /// Emits a hoisted `<link rel="stylesheet" href="...">` with optional precedence wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_style(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>) -> Html {
-  head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))], None)
+  head_link("stylesheet", href.into(), precedence.map(|p| ("precedence", Cow::Borrowed(p))), None)
 }
 /// Emits a hoisted `<link rel="stylesheet" href="...">` with optional precedence and [`ResourceHintOptions`] wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_style_with_options(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>, opts: ResourceHintOptions) -> Html {
-  head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))], Some((opts, false)))
+  head_link("stylesheet", href.into(), precedence.map(|p| ("precedence", Cow::Borrowed(p))), Some((opts, false)))
 }
 #[inline]
 fn head_script(src: Cow<'static, str>, is_module: bool, opts: ResourceHintOptions) -> Html {
@@ -324,7 +330,7 @@ fn head_script(src: Cow<'static, str>, is_module: bool, opts: ResourceHintOption
 /// Emits a hoisted `<script async src="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_script(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_script(src.into(), false, ResourceHintOptions { crossorigin: crossorigin.map(Cow::Borrowed), ..ResourceHintOptions::default() })
+  head_script(src.into(), false, ResourceHintOptions::from_crossorigin(crossorigin))
 }
 /// Emits a hoisted `<script async src="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
 #[inline]
@@ -334,7 +340,7 @@ pub fn preinit_script_with_options(src: impl Into<Cow<'static, str>>, opts: Reso
 /// Emits a hoisted `<script type="module" src="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_module(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_script(src.into(), true, ResourceHintOptions { crossorigin: crossorigin.map(Cow::Borrowed), ..ResourceHintOptions::default() })
+  head_script(src.into(), true, ResourceHintOptions::from_crossorigin(crossorigin))
 }
 /// Emits a hoisted `<script type="module" src="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
 #[inline]

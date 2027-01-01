@@ -203,23 +203,14 @@ pub fn format_link_header_with_options(href: &str, rel: &str, as_type: Option<&s
   let eff_as = fixed_as.or(parsed_as);
   let is_image_preload = out_rel == "preload" && eff_as == Some("image");
   let out_fp = if !is_origin { opts.fetchpriority.map(|fp| lookup_sorted(fp.trim(), FETCH_PRIORITIES).ok_or(())).transpose().ok()? } else { None };
-  fn parse_quoted(opt: Option<&str>, allowed: bool) -> Option<Option<&str>> {
-    if !allowed {
-      return Some(None);
-    }
-    let Some(raw) = opt else { return Some(None) };
+  fn parse_quoted(opt: Option<&str>, allowed: bool, valid: fn(&str) -> bool) -> Option<Option<&str>> {
+    let Some(raw) = opt.filter(|_| allowed) else { return Some(None) };
     let v = raw.trim();
-    is_valid_quoted_link_param(v).then_some(Some(v))
+    valid(v).then_some(Some(v))
   }
-  let out_srcset = match (is_image_preload, opts.imagesrcset) {
-    (true, Some(raw)) => {
-      let v = raw.trim();
-      is_valid_link_imagesrcset(v).then_some(Some(v))?
-    }
-    _ => None,
-  };
-  let out_sizes = parse_quoted(opts.imagesizes, is_image_preload)?;
-  let out_media = parse_quoted(opts.media, !is_origin)?;
+  let out_srcset = parse_quoted(opts.imagesrcset, is_image_preload, is_valid_link_imagesrcset)?;
+  let out_sizes = parse_quoted(opts.imagesizes, is_image_preload, is_valid_quoted_link_param)?;
+  let out_media = parse_quoted(opts.media, !is_origin, is_valid_quoted_link_param)?;
   let extra_cap = out_fp.map_or(0, |v| v.len() + 16) + out_srcset.map_or(0, |v| v.len() + 16) + out_sizes.map_or(0, |v| v.len() + 15) + out_media.map_or(0, |v| v.len() + 10);
   let mut out = String::with_capacity(href.len() + 32 + extra_cap);
   out.extend(["<", href, ">; rel=", out_rel]);
