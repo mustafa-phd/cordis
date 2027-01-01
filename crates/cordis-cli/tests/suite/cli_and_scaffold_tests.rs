@@ -97,7 +97,7 @@ fn help_and_completions_cover_commands_aliases_globals_paths_and_enums() {
   assert!(show_command_help("check").unwrap().contains("cordis check"));
   has_all(&show_command_help("run").unwrap(), &["Global options:", "-C, --cwd <dir>", "-q, --quiet", "--color <when>"]);
   let bh = show_command_help("build").unwrap();
-  has_all(&bh, &["--plugin", "--json", "[possible values: plugin, wasi-http, wasi-cloud]"]);
+  has_all(&bh, &["--plugin", "--json", "[possible values: plugin, wasi-http, wasi-cloud, wasi-messaging-handler]"]);
   assert!(!bh.contains("plugin-v2"));
   assert!(show_command_help("config").unwrap().contains("[possible values: yaml, json, postcard]"));
   assert!(show_command_help("manifest").unwrap().contains("Subcommands:\n  compile\n  inspect\n  validate\n"));
@@ -701,7 +701,7 @@ fn interactive_eof_template_picker_and_non_empty_dot() {
   );
   let r_rust = run_cli(&["rust-demo"], Some("1\n"));
   assert!(r_rust.code == 0 && r_rust.cwd.join("rust-demo/src/main.rs").exists());
-  has_all(&r_rust.stdout, &["[1-4 or name]", "rust-app", "wasm-plugin", "wasi-http", "wasi-cloud"]);
+  has_all(&r_rust.stdout, &["[1-5 or name]", "rust-app", "wasm-plugin", "wasi-http", "wasi-cloud", "wasi-messaging-handler"]);
   let r_wasm = run_cli(&["demo"], Some("2\n"));
   assert!(r_wasm.code == 0 && r_wasm.cwd.join("demo/src/lib.rs").exists() && r_wasm.cwd.join("demo/cordis.yml").exists());
   has_all(&r_wasm.stdout, &["Select a template:", "  cordis dev", "  cordis build", "  cordis run"]);
@@ -817,7 +817,7 @@ fn scaffolds_builtin_templates_api_and_rejects_legacy_templates() {
 }
 #[test]
 fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
-  assert_eq!(BUILTIN_TEMPLATES.len(), 4);
+  assert_eq!(BUILTIN_TEMPLATES.len(), 5);
   for (n, exp) in [
     ("rust-app", BuiltinTemplate::RustApp),
     ("wasm-plugin", BuiltinTemplate::WasmPlugin),
@@ -825,6 +825,8 @@ fn template_lookup_sanitization_path_safety_postcard_and_typo_suggestions() {
     ("wasi-http-plugin", BuiltinTemplate::WasiHttp),
     ("wasi-cloud", BuiltinTemplate::WasiCloud),
     ("wasi-cloud-plugin", BuiltinTemplate::WasiCloud),
+    ("wasi-messaging-handler", BuiltinTemplate::WasiMessagingHandler),
+    ("wasi-messaging-handler-plugin", BuiltinTemplate::WasiMessagingHandler),
   ] {
     assert_eq!(BuiltinTemplate::from_name(n), Some(exp));
   }
@@ -2266,16 +2268,18 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     assert!(doc.errors.is_empty(), "YAML errors for example `{lang}`: {:?}", doc.errors);
     let builds = extract_plugin_builds(&doc.value).unwrap();
     assert_eq!(builds.len(), 1);
-    assert!(!builds[0].build.is_empty(), "example `{lang}` must declare explicit build command");
+    assert!(builds[0].build.is_empty(), "example `{lang}` must use built-in toolchain preset instead of manual build command");
+    assert_eq!(builds[0].wit_dir.as_deref(), Some("../wit"), "example `{lang}` must declare wit_dir: ../wit");
     if matches!(lang, "js" | "ts") {
-      assert_eq!(builds[0].build, vec!["npm", "run", "build"], "example `{lang}` must invoke local npm run build");
       assert!(rd(ex_dir.join("package.json")).contains("npx --no-install"), "example `{lang}` package.json must use npx --no-install");
     }
     #[cfg(feature = "builder")]
     {
       let resolved = cordis_cli::resolve_plugin_builds(&ex_dir, &builds, &cordis_cli::BuildRunOptions::default()).unwrap();
       assert_eq!(resolved.len(), 1);
-      assert!(!resolved[0].uses_preset_build, "example `{lang}` must not use preset cargo build");
+      assert!(resolved[0].uses_preset_build, "example `{lang}` must use built-in toolchain preset");
+      assert!(!resolved[0].uses_default_cargo, "example `{lang}` must not use cargo build");
+      assert_eq!(resolved[0].wit_dir_arg, "../wit");
     }
   }
 }
@@ -2672,5 +2676,57 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
       let add_non_missing: Vec<_> = add_check.diagnostics.iter().filter(|d| d.kind != "missing_file").collect();
       assert!(add_non_missing.is_empty(), "cordis check failed after cordis add for {tpl}/{lang}: {add_non_missing:?}");
     }
+  }
+}
+
+#[test]
+fn wasi_messaging_handler_cli_wit_export_scaffold_and_schema_support() {
+  // 1. `cordis wit --world wasi-messaging-handler` and `cordis build --world wasi-messaging-handler` parse cleanly.
+  assert!(matches!(parse(&["wit", "--world", "wasi-messaging-handler"]), Ok(CliAction::Wit { world, .. }) if world == "wasi-messaging-handler"));
+  assert!(matches!(parse(&["build", "--world", "wasi-messaging-handler"]), Ok(CliAction::Build(b)) if b.build.world.as_deref() == Some("wasi-messaging-handler")));
+
+  // 2. `cordis wit export --world wasi-messaging-handler` exports the canonical WASI cloud WIT tree containing `world wasi-messaging-handler`.
+  let dir = TestProject::new("wasi-msg-handler-cli");
+  let export_dir = dir.join("exported-wit");
+  run_wit_for_world(cordis_cli::DEFAULT_WASI_CLOUD_WIT_VERSION, "wasi-messaging-handler", Some(&ps(&export_dir))).unwrap();
+  let world_wit = rd(export_dir.join("world.wit"));
+  assert!(world_wit.contains("world wasi-messaging-handler"), "exported world.wit missing wasi-messaging-handler:\n{world_wit}");
+  assert!(export_dir.join("deps/messaging-draft/incoming-handler.wit").is_file(), "missing incoming-handler.wit in exported WIT tree");
+
+  // 3. `cordis new --template wasi-messaging-handler` scaffolds valid Rust project with messaging_topics + allowed_messaging_topics.
+  assert_eq!(scaf_yes(dir.path(), "my-msg-handler", "wasi-messaging-handler"), 0);
+  let proj = dir.join("my-msg-handler");
+  assert!(proj.join("Cargo.toml").is_file());
+  assert!(proj.join("src/lib.rs").is_file());
+  assert!(proj.join("tests/messaging_tests.rs").is_file());
+  let yml = rd(proj.join("cordis.yml"));
+  assert!(yml.contains("world: wasi-messaging-handler"), "missing world in cordis.yml:\n{yml}");
+  assert!(yml.contains("allowed_messaging_topics:"), "missing allowed_messaging_topics in cordis.yml:\n{yml}");
+  assert!(yml.contains("messaging_topics:"), "missing messaging_topics in cordis.yml:\n{yml}");
+
+  // 4. `cordis add --template wasi-messaging-handler` appends plugin entry with messaging_topics + allowed_messaging_topics.
+  let add_ws = dir.create_dir("add-msg-ws");
+  wr(add_ws.join("cordis.yml"), "[]\n");
+  assert_eq!(
+    cordis_cli::run_add_with_args(
+      ScaffoldOptions::default(),
+      cordis_cli::AddArgs { name: Some("order-consumer".into()), template: Some("wasi-messaging-handler".into()), yes: true, ..Default::default() },
+      &add_ws,
+    ),
+    0
+  );
+  let added_yml = rd(add_ws.join("cordis.yml"));
+  assert!(added_yml.contains("id: order-consumer") && added_yml.contains("world: wasi-messaging-handler") && added_yml.contains("messaging_topics:"), "unexpected cordis.yml:\n{added_yml}");
+
+  // 5. `wasi-cloud` template documents `allowed_messaging_topics`.
+  let cloud_yml = BuiltinTemplate::WasiCloud.files().iter().find(|f| f.path == "cordis.yml").expect("wasi-cloud cordis.yml");
+  assert!(cloud_yml.contents.contains("allowed_messaging_topics"), "wasi-cloud template should document allowed_messaging_topics");
+
+  // 6. Config JSON schema includes `wasi-messaging-handler` world enum and `wit_dir` field.
+  #[cfg(all(feature = "builder", feature = "json"))]
+  {
+    let schema = export_config_json_schema(None).unwrap();
+    assert!(schema.contains("wasi-messaging-handler"), "JSON schema missing wasi-messaging-handler");
+    assert!(schema.contains("wit_dir"), "JSON schema missing wit_dir");
   }
 }

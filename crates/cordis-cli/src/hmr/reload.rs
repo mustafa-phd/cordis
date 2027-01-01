@@ -416,18 +416,21 @@ impl WasmHmr {
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
     };
-    let (digest, obs) = (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty())).then(WasmPluginObserver::new));
+    let (digest, obs) =
+      (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
     let replace_res = (|| -> Result<_, String> {
       let nc = loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }).map_err(|e| e.to_string())?;
       let inj = merge_component_inject(nc.inject_deps(), e.reload_context.as_ref().map_or_else(|| e.component.inject_deps().clone(), |rc| rc.decl_inject.clone()));
-      let base_comp = nc.with_inject(inj);
-      let new_comp = if let (Some(rc), Some(observer)) = (&e.reload_context, &obs)
-        && !rc.http_routes.is_empty()
-      {
-        crate::wasm_host::wrap_component_with_wasi_http_routes(base_comp, observer.clone(), &rc.http_routes).map_err(|e| e.to_string())?
-      } else {
-        base_comp
-      };
+      let mut new_comp = nc.with_inject(inj);
+      if let (Some(rc), Some(observer)) = (&e.reload_context, &obs) {
+        if !rc.http_routes.is_empty() {
+          new_comp = crate::wasm_host::wrap_component_with_wasi_http_routes(new_comp, observer.clone(), &rc.http_routes).map_err(|e| e.to_string())?;
+        }
+        if !rc.messaging_topics.is_empty() {
+          crate::wasm_host::validate_decl_wasi_messaging_topics(&rc.messaging_topics, &effective_manifest).map_err(|e| e.to_string())?;
+          new_comp = crate::wasm_host::wrap_component_with_wasi_messaging_topics(new_comp, observer.clone(), &rc.messaging_topics).map_err(|e| e.to_string())?;
+        }
+      }
       Ok((comps.try_replace(&e.component, new_comp.clone()).map_err(|e| e.to_string())?, new_comp))
     })();
     let (fibers, new_comp) = match replace_res {

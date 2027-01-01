@@ -4,8 +4,9 @@
 - id: cordis-example-wasm-plugin-ts
   name: ./build/cordis_example_wasm_plugin_ts.wasm
   source: .
+  toolchain: ts
+  wit_dir: ../wit
   profile: polyglot
-  build: ['npm', 'run', 'build']
   watch_extensions: ['ts', 'mts', 'cts', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

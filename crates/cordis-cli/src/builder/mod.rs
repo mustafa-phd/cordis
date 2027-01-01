@@ -49,10 +49,11 @@ fn wit_world_for_codegen(world: &str) -> &str {
   match world {
     "wasi-http" => "proxy",
     "wasi-cloud" => "wasi-cloud",
+    "wasi-messaging-handler" => "wasi-messaging-handler",
     _ => "plugin",
   }
 }
-fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool, world: &str, output: &str) -> Vec<Vec<String>> {
+fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool, world: &str, output: &str, wit_dir: &str) -> Vec<Vec<String>> {
   let wit_world = wit_world_for_codegen(world);
   let wit_stem = wit_world.replace('-', "_");
   let opt_flag = if release { "-O2" } else { "-O0" };
@@ -63,7 +64,7 @@ fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool,
       vec![step]
     }
     PluginToolchain::C => vec![
-      vec!["wit-bindgen".into(), "c".into(), "wit".into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
+      vec!["wit-bindgen".into(), "c".into(), wit_dir.into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
       vec![
         "clang".into(),
         format!("--target={target}"),
@@ -78,7 +79,7 @@ fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool,
       ],
     ],
     PluginToolchain::Cpp => vec![
-      vec!["wit-bindgen".into(), "c".into(), "wit".into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
+      vec!["wit-bindgen".into(), "c".into(), wit_dir.into(), "--world".into(), wit_world.into(), "--out-dir".into(), "gen".into()],
       vec!["clang".into(), format!("--target={target}"), opt_flag.into(), "-c".into(), "-Igen".into(), format!("gen/{wit_stem}.c"), "-o".into(), "gen/plugin_wit.o".into()],
       vec![
         "clang++".into(),
@@ -98,13 +99,13 @@ fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool,
     PluginToolchain::Go => {
       let tinygo_target = target.strip_prefix("wasm32-").unwrap_or(target);
       vec![
-        vec!["wit-bindgen-go".into(), "generate".into(), "--world".into(), wit_world.into(), "--out".into(), "internal/gen".into(), "wit".into()],
+        vec!["wit-bindgen-go".into(), "generate".into(), "--world".into(), wit_world.into(), "--out".into(), "internal/gen".into(), wit_dir.into()],
         vec![
           "tinygo".into(),
           "build".into(),
           format!("-target={tinygo_target}"),
           "--wit-package".into(),
-          "wit".into(),
+          wit_dir.into(),
           "--wit-world".into(),
           wit_world.into(),
           if release { "-opt=2".into() } else { "-opt=1".into() },
@@ -114,18 +115,18 @@ fn preset_build_steps_for_spec(tc: PluginToolchain, target: &str, release: bool,
         ],
       ]
     }
-    PluginToolchain::Js => vec![vec!["jco".into(), "componentize".into(), "src/plugin.js".into(), "--wit".into(), "wit".into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]],
+    PluginToolchain::Js => vec![vec!["jco".into(), "componentize".into(), "src/plugin.js".into(), "--wit".into(), wit_dir.into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]],
     PluginToolchain::Ts => {
-      vec![vec!["tsc".into()], vec!["jco".into(), "componentize".into(), "dist/plugin.js".into(), "--wit".into(), "wit".into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]]
+      vec![vec!["tsc".into()], vec!["jco".into(), "componentize".into(), "dist/plugin.js".into(), "--wit".into(), wit_dir.into(), "--world-name".into(), wit_world.into(), "-o".into(), output.into()]]
     }
     PluginToolchain::Python => vec![
-      vec!["componentize-py".into(), "-d".into(), "wit".into(), "-w".into(), wit_world.into(), "bindings".into(), ".".into()],
-      vec!["componentize-py".into(), "-d".into(), "wit".into(), "-w".into(), wit_world.into(), "componentize".into(), "app".into(), "-o".into(), output.into()],
+      vec!["componentize-py".into(), "-d".into(), wit_dir.into(), "-w".into(), wit_world.into(), "bindings".into(), ".".into()],
+      vec!["componentize-py".into(), "-d".into(), wit_dir.into(), "-w".into(), wit_world.into(), "componentize".into(), "app".into(), "-o".into(), output.into()],
     ],
   }
 }
 pub fn preset_build_steps(tc: PluginToolchain, target: &str, release: bool) -> Vec<Vec<String>> {
-  preset_build_steps_for_spec(tc, target, release, DEFAULT_WIT_WORLD, "build/plugin.wasm")
+  preset_build_steps_for_spec(tc, target, release, DEFAULT_WIT_WORLD, "build/plugin.wasm", "wit")
 }
 pub fn preset_required_binaries(tc: PluginToolchain) -> Vec<String> {
   let mut bins = Vec::new();
@@ -358,6 +359,9 @@ pub struct ResolvedPluginBuild {
   pub source_dir: PathBuf,
   pub toolchain: PluginToolchain,
   pub world: String,
+  pub wit_dir: PathBuf,
+  pub wit_dir_arg: String,
+  pub has_explicit_wit_dir: bool,
   pub sign_key_path: Option<PathBuf>,
   pub watch: Vec<String>,
   pub watch_ignore: Vec<String>,
@@ -530,14 +534,36 @@ pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<
   }
   let root = std::fs::canonicalize(&spec.source_dir).map_err(|e| pol(format!("cannot canonicalize plugin source dir: {e}")))?;
   ensure(root.is_dir(), || pol("plugin source path is not a directory".into()))?;
-  ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"].into_iter().try_for_each(|rel| {
-    let cand = spec.source_dir.join(rel);
-    std::fs::symlink_metadata(&cand)
-      .is_ok()
-      .then(|| canonicalize_under_canon_root(&root, &cand, true).map_err(|e| map_confine(e, &format!("WIT path `{rel}`"), "plugin source directory", &pol)))
-      .transpose()
-      .map(|_| ())
-  })?;
+  if spec.has_explicit_wit_dir {
+    let lbl = format!("WIT path `{}`", spec.wit_dir_arg);
+    let meta = std::fs::symlink_metadata(&spec.wit_dir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
+    if meta.file_type().is_symlink() {
+      let parent_canon = std::fs::canonicalize(parent_dir_or_dot(&spec.wit_dir)).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
+      canonicalize_under_canon_root(&parent_canon, &spec.wit_dir, true).map_err(|e| map_confine(e, &lbl, "configured WIT directory root", &pol))?;
+    }
+    let wit_canon = std::fs::canonicalize(&spec.wit_dir).map_err(|e| pol(format!("{lbl} unreadable: {e}")))?;
+    let valid_target = wit_canon.is_dir() || (wit_canon.is_file() && wit_canon.extension().is_some_and(|e| e.eq_ignore_ascii_case("wit")));
+    ensure(valid_target, || pol(format!("{lbl} must be an existing directory or .wit file")))?;
+    if wit_canon.is_dir() {
+      let entries = std::fs::read_dir(&wit_canon).map_err(|e| pol(format!("WIT directory `{}` unreadable: {e}", spec.wit_dir_arg)))?;
+      for entry in entries.take(256) {
+        let entry = entry.map_err(|e| pol(format!("WIT directory `{}` entry unreadable: {e}", spec.wit_dir_arg)))?;
+        let cand = entry.path();
+        let name = entry.file_name();
+        canonicalize_under_canon_root(&wit_canon, &cand, true)
+          .map_err(|e| map_confine(e, &format!("WIT path `{}/{}`", spec.wit_dir_arg, name.to_string_lossy()), "configured WIT directory root", &pol))?;
+      }
+    }
+  } else {
+    ["wit", "wit/world.wit", "cordis-plugin.wit", "wit/cordis-plugin.wit"].into_iter().try_for_each(|rel| {
+      let cand = spec.source_dir.join(rel);
+      std::fs::symlink_metadata(&cand)
+        .is_ok()
+        .then(|| canonicalize_under_canon_root(&root, &cand, true).map_err(|e| map_confine(e, &format!("WIT path `{rel}`"), "plugin source directory", &pol)))
+        .transpose()
+        .map(|_| ())
+    })?;
+  }
   for prog in steps.iter().filter_map(|s| s.first()).filter(|p| matches!(p.as_str(), "jco" | "tsc")) {
     for suffix in NODE_BIN_SUFFIXES {
       let name = append_bin_suffix(prog, suffix);
@@ -590,11 +616,15 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
       let output_path = confine_build_wasm_path(&canon_base, &c.output, "output", &id)?;
       let artifact_path = c.artifact.as_deref().map(|a| confine_build_wasm_path(&canon_base, a, "artifact", &id)).transpose()?;
       let world = validate_wit_world(c.world.as_deref().or(opts.world.as_deref()).unwrap_or(DEFAULT_WIT_WORLD)).map_err(bmsg)?.to_owned();
+      let (wit_dir, wit_dir_arg, has_explicit_wit_dir) = match c.wit_dir.as_deref().map(str::trim) {
+        Some(raw) => (resolve_relative_path(&source_dir, raw), raw.replace('\\', "/"), true),
+        None => (source_dir.join("wit"), "wit".to_owned(), false),
+      };
       let (tc, steps, def_cargo, preset) = if c.build.is_empty() {
         let tc = resolve_plugin_toolchain(c.toolchain, &source_dir)?;
         let canon_src = canonicalize_best_effort(&source_dir).unwrap_or_else(|| source_dir.clone());
         let output_arg = output_path.strip_prefix(&canon_src).map_or_else(|_| output_path.to_string_lossy().into_owned(), |p| p.to_string_lossy().replace('\\', "/"));
-        let mut st = preset_build_steps_for_spec(tc, target, opts.release, &world, &output_arg);
+        let mut st = preset_build_steps_for_spec(tc, target, opts.release, &world, &output_arg, &wit_dir_arg);
         if matches!(tc, PluginToolchain::Auto | PluginToolchain::Rust) && !has_cargo_lock_for_dir(&source_dir) {
           for step in &mut st {
             step.retain(|a| a != "--frozen" && a != "--offline");
@@ -617,6 +647,9 @@ pub fn resolve_plugin_builds(base: &Path, cfgs: &[PluginBuildConfig], opts: &Bui
         source_dir,
         toolchain: tc,
         world,
+        wit_dir,
+        wit_dir_arg,
+        has_explicit_wit_dir,
         sign_key_path,
         watch,
         watch_ignore,

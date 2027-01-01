@@ -212,6 +212,8 @@ pub struct PluginBuildConfig {
   #[serde(default)]
   pub world: Option<String>,
   #[serde(default)]
+  pub wit_dir: Option<String>,
+  #[serde(default)]
   pub sign_key: Option<String>,
   #[serde(default, deserialize_with = "de_str_or_vec")]
   pub watch: Vec<String>,
@@ -944,6 +946,10 @@ impl PluginBuildConfig {
     validate_wasm_plugin_path(&self.output)?;
     self.artifact.as_deref().map_or(Ok(()), validate_wasm_plugin_path)?;
     self.world.as_deref().map_or(Ok(()), |w| validate_wit_world(w).map(|_| ()).map_err(|r| perr(&r)))?;
+    if let Some(wit_dir) = self.wit_dir.as_deref() {
+      ensure(!wit_dir.trim().is_empty(), || perr("plugin build `wit_dir` path cannot be empty"))?;
+      ensure(!wit_dir.contains('\0'), || perr("plugin build `wit_dir` path cannot contain NUL bytes"))?;
+    }
     ensure(!self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty()), || perr("plugin build `sign_key` path cannot be empty"))?;
     ensure(!self.watch.iter().any(|p| p.trim().is_empty()), || perr("plugin build `watch` pattern cannot be empty"))?;
     ensure(!self.build.first().is_some_and(|p| p.trim().is_empty()), || perr("plugin build command program (argv[0]) cannot be empty"))?;

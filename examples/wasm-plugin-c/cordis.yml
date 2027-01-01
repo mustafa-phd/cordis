@@ -4,8 +4,9 @@
 - id: cordis-example-wasm-plugin-c
   name: ./build/cordis_example_wasm_plugin_c.wasm
   source: .
+  toolchain: c
+  wit_dir: ../wit
   profile: standard
-  build: ['make']
   watch_extensions: ['c', 'h', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]

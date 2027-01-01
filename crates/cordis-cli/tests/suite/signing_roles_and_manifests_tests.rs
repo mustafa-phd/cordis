@@ -170,6 +170,7 @@ async fn build_sign_key_binds_sidecar_manifest_and_unselected_rejects_renamed_ar
     source: ps(dir.path().join("src_a")),
     toolchain: None,
     world: None,
+    wit_dir: None,
     sign_key: None,
     watch: vec![],
     watch_ignore: vec![],
