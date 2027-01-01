@@ -28,6 +28,10 @@ pub(super) const NONE_TS: i64 = i64::MIN;
 pub(super) fn load_ts(atom: &AtomicI64) -> Option<i64> {
   Some(atom.load(Ordering::Acquire)).filter(|&ts| ts != NONE_TS)
 }
+#[inline]
+pub(super) fn signal_once(flag: &AtomicBool, notify: &Notify) {
+  (!flag.swap(true, Ordering::AcqRel)).then(|| notify.notify_waiters());
+}
 pub(super) async fn wait_until(notify: &Notify, mut cond: impl FnMut() -> bool) {
   while !cond() {
     let mut notified = pin!(notify.notified());
@@ -83,7 +87,7 @@ impl JobContext {
     }))
   }
   pub(super) fn cancel(&self) {
-    (!self.0.cancelled.swap(true, Ordering::AcqRel)).then(|| self.0.cancel_notify.notify_waiters());
+    signal_once(&self.0.cancelled, &self.0.cancel_notify);
   }
   field_getters!(
     pub job_id -> u64: |s| s.0.job_id,
@@ -168,46 +172,22 @@ pub(super) struct JobExtra {
   pub(super) group: Option<Arc<str>>,
 }
 
-struct ActiveCancelInner {
-  preempted: AtomicBool,
-  finished: AtomicBool,
-  preempt_notify: Notify,
-  finish_notify: Notify,
+pub(super) struct ActiveCancelInner {
+  pub(super) preempted: AtomicBool,
+  pub(super) finished: AtomicBool,
+  pub(super) preempt_notify: Notify,
+  pub(super) finish_notify: Notify,
 }
 
 #[derive(Clone)]
 pub(super) struct ActiveCancelHandle {
   pub(super) run_gen: u64,
-  inner: Arc<ActiveCancelInner>,
+  pub(super) inner: Arc<ActiveCancelInner>,
 }
 
 impl ActiveCancelHandle {
   pub(super) fn new(run_gen: u64) -> Self {
     Self { run_gen, inner: Arc::new(ActiveCancelInner { preempted: AtomicBool::new(false), finished: AtomicBool::new(false), preempt_notify: Notify::new(), finish_notify: Notify::new() }) }
-  }
-  #[inline]
-  pub(super) fn signal_preempt(&self) {
-    (!self.inner.preempted.swap(true, Ordering::AcqRel)).then(|| self.inner.preempt_notify.notify_waiters());
-  }
-  #[inline]
-  pub(super) fn signal_finished(&self) {
-    (!self.inner.finished.swap(true, Ordering::AcqRel)).then(|| self.inner.finish_notify.notify_waiters());
-  }
-  #[inline]
-  pub(super) fn is_preempted(&self) -> bool {
-    self.inner.preempted.load(Ordering::Acquire)
-  }
-  #[inline]
-  pub(super) fn is_finished(&self) -> bool {
-    self.inner.finished.load(Ordering::Acquire)
-  }
-  #[inline]
-  pub(super) fn preempt_notify(&self) -> &Notify {
-    &self.inner.preempt_notify
-  }
-  #[inline]
-  pub(super) fn finish_notify(&self) -> &Notify {
-    &self.inner.finish_notify
   }
 }
 

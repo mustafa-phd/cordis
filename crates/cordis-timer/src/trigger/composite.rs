@@ -38,17 +38,6 @@ impl OrTrigger {
   pub fn triggers(&self) -> &[CustomTrigger] {
     &self.triggers
   }
-
-  /// Converts this trigger into a [`CustomTrigger`].
-  pub fn into_custom(self) -> CustomTrigger {
-    CustomTrigger::new(self)
-  }
-}
-
-impl From<OrTrigger> for CustomTrigger {
-  fn from(trigger: OrTrigger) -> Self {
-    trigger.into_custom()
-  }
 }
 
 impl Trigger for OrTrigger {
@@ -93,18 +82,9 @@ impl AndTrigger {
   pub const fn max_steps(&self) -> usize {
     self.max_steps
   }
-
-  /// Converts this trigger into a [`CustomTrigger`].
-  pub fn into_custom(self) -> CustomTrigger {
-    CustomTrigger::new(self)
-  }
 }
 
-impl From<AndTrigger> for CustomTrigger {
-  fn from(trigger: AndTrigger) -> Self {
-    trigger.into_custom()
-  }
-}
+impl_into_custom_trigger!(OrTrigger, AndTrigger);
 
 impl Trigger for AndTrigger {
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {

@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde::ser::{Error as _, SerializeMap as _};
 
 use super::{
-  EMPTY_CORE_SLOT, EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, check_val_depth, enc_err_msg, hash_envelope_key, hex4,
+  EMPTY_CORE_SLOT, EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, check_val_depth, const_bytes_eq, enc_err_msg, hash_envelope_key, hex4,
   match_utf8_control, utf8_width,
 };
 use crate::level::LoggerType;
@@ -133,21 +133,6 @@ impl Serialize for JsonBindings<'_> {
 enum JsonTs<'a> {
   Epoch(u64),
   Ascii(&'a str),
-}
-
-#[inline(always)]
-const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
-  if a.len() != b.len() {
-    return false;
-  }
-  let mut i = 0;
-  while i < a.len() {
-    if a[i] != b[i] {
-      return false;
-    }
-    i += 1;
-  }
-  true
 }
 
 #[inline(always)]

@@ -1,37 +1,27 @@
 #[cfg(feature = "cron-tz")]
 use super::MAX_DST_SKIP_ITERATIONS;
-use super::{CustomTrigger, MS_PER_DAY, Trigger, TriggerContext, next_target_ms};
+use super::{MS_PER_DAY, Trigger, TriggerContext, next_target_ms};
 #[cfg(not(feature = "cron-tz"))]
 use crate::cron::check_utc_offset;
 use crate::cron::{CronError, cron_err, dow_from_days, next_dow_delta};
 #[cfg(feature = "cron-tz")]
 use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Validated wall-clock time of day (`00:00:00` through `23:59:59`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct TimeOfDay {
   hour: u8,
   minute: u8,
   second: u8,
 }
 
-#[derive(Deserialize)]
-struct WireTimeOfDay {
-  hour: u8,
-  minute: u8,
-  second: u8,
-}
-
-impl<'de> Deserialize<'de> for TimeOfDay {
-  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let w = WireTimeOfDay::deserialize(d)?;
-    Self::new(w.hour, w.minute, w.second).map_err(serde::de::Error::custom)
-  }
-}
-
 impl TimeOfDay {
+  fn validate(self) -> Result<Self, CronError> {
+    Self::new(self.hour, self.minute, self.second)
+  }
   /// Earliest valid time of day (`00:00:00`).
   pub const MIN: Self = Self { hour: 0, minute: 0, second: 0 };
   /// Latest valid time of day (`23:59:59`).
@@ -106,7 +96,8 @@ impl DailyIntervalUnit {
 /// Each active weekday fires at `start_time_of_day + k * step * unit` for every integer `k >= 0`
 /// whose wall-clock time does not exceed `end_time_of_day`. Midnight-wrapping windows (`start > end`)
 /// are rejected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 #[cfg_attr(not(feature = "cron-tz"), derive(Copy))]
 pub struct DailyTimeIntervalTrigger {
   start_time_of_day: TimeOfDay,
@@ -123,42 +114,24 @@ pub struct DailyTimeIntervalTrigger {
   dst_policy: DstPolicy,
 }
 
-#[derive(Deserialize)]
-struct WireDailyTimeIntervalTrigger {
-  start_time_of_day: TimeOfDay,
-  end_time_of_day: TimeOfDay,
-  step: u32,
-  unit: DailyIntervalUnit,
-  days_of_week: u8,
-  repeat_count: Option<u64>,
-  #[cfg(not(feature = "cron-tz"))]
-  utc_offset_secs: i32,
-  #[cfg(feature = "cron-tz")]
-  timezone: CronTimeZone,
-  #[cfg(feature = "cron-tz")]
-  dst_policy: DstPolicy,
-}
+impl_validated_serde!(TimeOfDay, DailyTimeIntervalTrigger);
 
-impl<'de> Deserialize<'de> for DailyTimeIntervalTrigger {
-  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let w = WireDailyTimeIntervalTrigger::deserialize(d)?;
-    let mut trigger = Self::new(w.start_time_of_day, w.end_time_of_day, w.step, w.unit).and_then(|t| t.with_days_of_week(w.days_of_week)).map_err(serde::de::Error::custom)?;
-    if let Some(limit) = w.repeat_count {
+impl DailyTimeIntervalTrigger {
+  fn validate(self) -> Result<Self, CronError> {
+    let mut trigger = Self::new(self.start_time_of_day, self.end_time_of_day, self.step, self.unit)?.with_days_of_week(self.days_of_week)?;
+    if let Some(limit) = self.repeat_count {
       trigger = trigger.with_repeat_count(limit);
     }
     #[cfg(not(feature = "cron-tz"))]
     {
-      trigger = trigger.with_utc_offset_secs(w.utc_offset_secs).map_err(serde::de::Error::custom)?;
+      trigger = trigger.with_utc_offset_secs(self.utc_offset_secs)?;
     }
     #[cfg(feature = "cron-tz")]
     {
-      trigger = trigger.with_timezone(w.timezone).map_err(serde::de::Error::custom)?.with_dst_policy(w.dst_policy);
+      trigger = trigger.with_timezone(self.timezone)?.with_dst_policy(self.dst_policy);
     }
     Ok(trigger)
   }
-}
-
-impl DailyTimeIntervalTrigger {
   /// Weekday mask enabling all seven days (Sunday through Saturday).
   pub const ALL_DAYS: u8 = 0x7F;
   /// Weekday mask enabling Monday through Friday (bits `1..=5`).
@@ -315,11 +288,6 @@ impl DailyTimeIntervalTrigger {
     self.dst_policy
   }
 
-  /// Converts this trigger into a [`CustomTrigger`].
-  pub fn into_custom(self) -> CustomTrigger {
-    CustomTrigger::new(self)
-  }
-
   #[inline]
   const fn step_ms(&self) -> i128 {
     self.step as i128 * self.unit.as_ms() as i128
@@ -420,46 +388,39 @@ impl DailyTimeIntervalTrigger {
       };
     }
 
+    let mut check_window = |start_local: i128, end_local: i128, best: &mut Option<i64>| {
+      if start_local < end_local
+        && let Some((d, s)) = self.next_local_slot_at_or_after(start_local)
+      {
+        let lms = self.local_ms_for(d, s);
+        if lms < end_local
+          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| res.first_at_or_after(target))
+        {
+          *best = Some(best.map_or(ts, |b| b.min(ts)));
+        }
+      }
+    };
+
     // 2. Fall-back fold approaching: check earliest slot in the fold whose second pass is >= target.
     if init_seg.next_offset_secs < init_seg.offset_secs && self.dst_policy.fold != DstFoldPolicy::First && best.is_none_or(|b| i128::from(b) > i128::from(init_seg.end_utc) * 1_000) {
       let fold_start_local = i128::from(init_seg.end_utc) * 1_000 + i128::from(init_seg.next_offset_secs) * 1_000;
       let fold_end_local = i128::from(init_seg.end_utc) * 1_000 + i128::from(init_seg.offset_secs) * 1_000;
       let search_start = (i128::from(target) + i128::from(init_seg.next_offset_secs) * 1_000).max(fold_start_local);
-      if search_start < fold_end_local
-        && let Some((d, s)) = self.next_local_slot_at_or_after(search_start)
-      {
-        let lms = self.local_ms_for(d, s);
-        if lms < fold_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| res.first_at_or_after(target))
-        {
-          best = Some(best.map_or(ts, |b| b.min(ts)));
-        }
-      }
+      check_window(search_start, fold_end_local, &mut best);
     }
 
     // 3. Exact spring-forward transition instant with ShiftForward: check if any slot fell in the gap.
     if init_seg.offset_secs > init_seg.prev_offset_secs && self.dst_policy.gap == DstGapPolicy::ShiftForward && i128::from(target) == i128::from(init_seg.start_utc) * 1_000 {
       let gap_start_local = i128::from(init_seg.start_utc) * 1_000 + i128::from(init_seg.prev_offset_secs) * 1_000;
       let gap_end_local = i128::from(init_seg.start_utc) * 1_000 + i128::from(init_seg.offset_secs) * 1_000;
-      if let Some((d, s)) = self.next_local_slot_at_or_after(gap_start_local) {
-        let lms = self.local_ms_for(d, s);
-        if lms < gap_end_local
-          && let Some(ts) = self.timezone.resolve_local_ms_cached(lms, self.dst_policy, &mut seg_cache).and_then(|res| res.first_at_or_after(target))
-        {
-          best = Some(best.map_or(ts, |b| b.min(ts)));
-        }
-      }
+      check_window(gap_start_local, gap_end_local, &mut best);
     }
 
     best
   }
 }
 
-impl From<DailyTimeIntervalTrigger> for CustomTrigger {
-  fn from(trigger: DailyTimeIntervalTrigger) -> Self {
-    trigger.into_custom()
-  }
-}
+impl_into_custom_trigger!(DailyTimeIntervalTrigger);
 
 impl Trigger for DailyTimeIntervalTrigger {
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {

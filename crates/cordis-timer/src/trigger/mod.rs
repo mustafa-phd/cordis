@@ -1,22 +1,5 @@
 //! Unified pluggable [`Trigger`] trait, [`CustomTrigger`], [`CalendarIntervalTrigger`], and [`DailyTimeIntervalTrigger`] (WASM-compatible).
 
-macro_rules! impl_apply_timezone_options {
-  () => {
-    #[cfg(feature = "cron-tz")]
-    fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
-      ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
-      let mut updated = self.clone();
-      if let Some(tz) = timezone {
-        updated = updated.with_timezone(tz.clone())?;
-      }
-      if let Some(policy) = dst_policy {
-        updated = updated.with_dst_policy(policy);
-      }
-      Ok(Some(updated.into_custom()))
-    }
-  };
-}
-
 mod composite;
 mod daily;
 
@@ -313,11 +296,6 @@ impl CalendarIntervalTrigger {
     self.preserve_hour_of_day_across_dst
   }
 
-  /// Converts this trigger into a [`CustomTrigger`].
-  pub fn into_custom(self) -> CustomTrigger {
-    CustomTrigger::new(self)
-  }
-
   #[cfg(feature = "cron-tz")]
   fn compute_zoned_anchor(&self) -> Option<ZonedAnchorCache> {
     ret_if!(matches!(self.timezone, CronTimeZone::Utc), None);
@@ -406,11 +384,7 @@ impl CalendarIntervalTrigger {
   }
 }
 
-impl From<CalendarIntervalTrigger> for CustomTrigger {
-  fn from(trigger: CalendarIntervalTrigger) -> Self {
-    trigger.into_custom()
-  }
-}
+impl_into_custom_trigger!(CalendarIntervalTrigger);
 
 impl Trigger for CalendarIntervalTrigger {
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {

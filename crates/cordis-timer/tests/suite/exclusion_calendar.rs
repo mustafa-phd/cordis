@@ -739,7 +739,7 @@ fn calendar_wire_deserialization_bounds_and_bulk_normalization() {
     }
   }
   let mut pulled = 0usize;
-  let err = ExclusionCalendar::deserialize(StreamHolidaysDe(&mut pulled)).unwrap_err();
+  let err = <ExclusionCalendar as Deserialize>::deserialize(StreamHolidaysDe(&mut pulled)).unwrap_err();
   assert!(err.0.contains("maximum"), "unexpected streaming cap error: {}", err.0);
   assert_eq!(pulled, MAX_CALENDAR_HOLIDAYS + 1, "must stop immediately at MAX + 1");
 

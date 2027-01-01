@@ -5,7 +5,7 @@ use crate::cron::{CronSchedule, SECS_PER_DAY, check_utc_offset, days_in_month_le
 use crate::days_from_civil;
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 pub(super) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 pub(super) const SECS_PER_DAY_U32: u32 = SECS_PER_DAY as u32;
@@ -28,69 +28,28 @@ define_string_error!(
 
 /// Immutable exclusion calendar supporting O(1) weekday bitmasks, O(log N) holiday lists,
 /// daily second-of-day blackout windows, millisecond maintenance ranges, and exclusion cron rules.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ExclusionCalendar {
+  #[serde(default)]
   pub(super) excluded_weekdays: u8,
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_HOLIDAYS, _>")]
   pub(super) holidays: Vec<i64>,
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_DAILY_WINDOWS, _>")]
   pub(super) daily_windows: Vec<(u32, u32)>,
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_RANGES, _>")]
   pub(super) ranges_ms: Vec<(i64, i64)>,
+  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_CRON_RULES, _>")]
   pub(super) cron_rules: Vec<CronSchedule>,
   #[cfg(not(feature = "cron-tz"))]
+  #[serde(default)]
   pub(super) utc_offset_secs: i32,
   #[cfg(feature = "cron-tz")]
+  #[serde(default)]
   pub(super) timezone: CronTimeZone,
 }
 
-#[derive(Deserialize)]
-struct WireCalendar {
-  #[serde(default)]
-  excluded_weekdays: u8,
-  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_HOLIDAYS, _>")]
-  holidays: Vec<i64>,
-  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_DAILY_WINDOWS, _>")]
-  daily_windows: Vec<(u32, u32)>,
-  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_RANGES, _>")]
-  ranges_ms: Vec<(i64, i64)>,
-  #[serde(default, deserialize_with = "de_bounded_vec::<_, MAX_CALENDAR_CRON_RULES, _>")]
-  cron_rules: Vec<CronSchedule>,
-  #[cfg(not(feature = "cron-tz"))]
-  #[serde(default)]
-  utc_offset_secs: i32,
-  #[cfg(feature = "cron-tz")]
-  #[serde(default)]
-  timezone: CronTimeZone,
-}
-
-impl<'de> Deserialize<'de> for ExclusionCalendar {
-  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let mut w = WireCalendar::deserialize(d)?;
-    let mut cal = Self::new().with_excluded_weekdays_mask(w.excluded_weekdays).map_err(serde::de::Error::custom)?;
-    #[cfg(not(feature = "cron-tz"))]
-    {
-      cal = cal.with_utc_offset_secs(w.utc_offset_secs).map_err(serde::de::Error::custom)?;
-    }
-    #[cfg(feature = "cron-tz")]
-    {
-      cal = cal.with_timezone(w.timezone).map_err(serde::de::Error::custom)?;
-    }
-    w.holidays.sort_unstable();
-    w.holidays.dedup();
-    cal.holidays = w.holidays;
-    let mut daily_windows = Vec::with_capacity(w.daily_windows.len());
-    for (s, e) in w.daily_windows {
-      push_daily_window(&mut daily_windows, s, e).map_err(serde::de::Error::custom)?;
-    }
-    normalize_ranges(&mut daily_windows);
-    cal.daily_windows = daily_windows;
-    for &(s, e) in &w.ranges_ms {
-      ensure!(s < e, serde::de::Error::custom(format!("maintenance range [{s}, {e}) must have start_ms < end_ms")));
-    }
-    normalize_ranges(&mut w.ranges_ms);
-    (cal.ranges_ms, cal.cron_rules) = (w.ranges_ms, w.cron_rules);
-    cal.validate().map_err(serde::de::Error::custom)?;
-    Ok(cal)
-  }
-}
+impl_validated_serde!(ExclusionCalendar: normalize_deserialized);
 
 fn push_daily_window(dst: &mut Vec<(u32, u32)>, start_sec: u32, end_sec: u32) -> Result<(), CalendarError> {
   ensure!(start_sec < SECS_PER_DAY_U32 && end_sec <= SECS_PER_DAY_U32, CalendarError(format!("daily blackout window [{start_sec}, {end_sec}) out of range (0..={SECS_PER_DAY_U32})")));
@@ -124,6 +83,35 @@ fn normalize_ranges<T: Ord + Copy>(items: &mut Vec<(T, T)>) {
 }
 
 impl ExclusionCalendar {
+  fn normalize_deserialized(mut self) -> Result<Self, CalendarError> {
+    let mask = self.excluded_weekdays;
+    self = self.with_excluded_weekdays_mask(mask)?;
+    #[cfg(not(feature = "cron-tz"))]
+    {
+      let off = self.utc_offset_secs;
+      self = self.with_utc_offset_secs(off)?;
+    }
+    #[cfg(feature = "cron-tz")]
+    {
+      let tz = std::mem::take(&mut self.timezone);
+      self = self.with_timezone(tz)?;
+    }
+    self.holidays.sort_unstable();
+    self.holidays.dedup();
+    let mut daily_windows = Vec::with_capacity(self.daily_windows.len());
+    for (s, e) in std::mem::take(&mut self.daily_windows) {
+      push_daily_window(&mut daily_windows, s, e)?;
+    }
+    normalize_ranges(&mut daily_windows);
+    self.daily_windows = daily_windows;
+    for &(s, e) in &self.ranges_ms {
+      ensure!(s < e, CalendarError(format!("maintenance range [{s}, {e}) must have start_ms < end_ms")));
+    }
+    normalize_ranges(&mut self.ranges_ms);
+    self.validate()?;
+    Ok(self)
+  }
+
   /// Creates an empty exclusion calendar that blocks no timestamps.
   pub fn new() -> Self {
     Self::default()
