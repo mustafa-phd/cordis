@@ -755,3 +755,58 @@ fn file_exporter_gzip_archive_rotation_decompresses_and_prunes() {
   assert_eq!(after.len(), 1, "max_files=1 across restart must prune older .gz archives: {after:?}");
   assert!(after[0].ends_with(".gz"));
 }
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_gzip_rotation_ignores_preplanted_tmp_symlink() {
+  use std::os::unix::fs::symlink;
+
+  let dir = TempDir::new("file-gzip-symlink-tmp");
+  let outside_dir = TempDir::new("file-gzip-symlink-outside");
+  let active = dir.join("app.log");
+
+  // Pre-plant symlinks at the predictable `.gz.tmp` paths for rotations 1 and 2:
+  // - Rotation 1 points to an in-directory canary file (which CapDir::create would follow and truncate).
+  // - Rotation 2 points to an external canary file outside the log directory.
+  let in_dir_canary = dir.join("canary-inside.txt");
+  let outside_canary = outside_dir.join("canary-outside.txt");
+  let in_dir_sentinel = b"DO-NOT-OVERWRITE-IN-DIR-CANARY\n";
+  let outside_sentinel = b"DO-NOT-OVERWRITE-OUTSIDE-CANARY\n";
+  std::fs::write(&in_dir_canary, in_dir_sentinel).unwrap();
+  std::fs::write(&outside_canary, outside_sentinel).unwrap();
+
+  // Pinned timestamp 1_700_000_000_000 ms is 2023-11-14 UTC.
+  let base_ts = 1_700_000_000_000u64;
+  let tmp_sym_1 = dir.join("app.log.2023-11-14.000001.gz.tmp");
+  let tmp_sym_2 = dir.join("app.log.2023-11-14.000002.gz.tmp");
+  symlink("canary-inside.txt", &tmp_sym_1).unwrap();
+  symlink(&outside_canary, &tmp_sym_2).unwrap();
+
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true)).unwrap();
+  let pad = "repeated-log-payload-for-symlink-regression-".repeat(3);
+  for i in 0..3u64 {
+    exp.export(&make_msg(i + 1, base_ts + i * 1_000, &format!("sym-line-{i}-{pad}"))).unwrap();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.last_error(), None, "gzip rotation must succeed cleanly despite pre-planted .tmp symlinks");
+  assert_eq!(std::fs::read(&in_dir_canary).unwrap(), in_dir_sentinel, "in-directory symlink target must not be overwritten");
+  assert_eq!(std::fs::read(&outside_canary).unwrap(), outside_sentinel, "external symlink target must not be overwritten");
+  assert!(std::fs::symlink_metadata(&tmp_sym_1).unwrap().file_type().is_symlink(), "pre-planted symlink 1 must remain untouched");
+  assert!(std::fs::symlink_metadata(&tmp_sym_2).unwrap().file_type().is_symlink(), "pre-planted symlink 2 must remain untouched");
+
+  for (idx, name) in ["app.log.2023-11-14.000001.gz", "app.log.2023-11-14.000002.gz"].into_iter().enumerate() {
+    let gz_path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&gz_path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink(), "{name} must be a regular file");
+    let out = Command::new("gzip").args(["-dc"]).arg(&gz_path).output().expect("gzip -dc must run");
+    assert!(out.status.success(), "gzip -dc failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains(&format!("[I] reopen sym-line-{idx}-{pad}")), "unexpected decompressed content in {name}: {text:?}");
+  }
+
+  let leftover_tmps: Vec<String> =
+    std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")).collect();
+  assert!(leftover_tmps.is_empty(), "no staging temp files should remain after rotation: {leftover_tmps:?}");
+}

@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use super::native::{ConsoleBackend, FILE_WRITE_BUF_CAP, Sink};
@@ -12,8 +15,72 @@ use crate::format::FormatOptions;
 use crate::message::Message;
 #[cfg(unix)]
 use cordis_fs::local::safe_open::CapMetadataExt as _;
-use cordis_fs::local::safe_open::{CapDir, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir, rename_noreplace, sync_dir};
+use cordis_fs::local::safe_open::{
+  CapDir, SafeOpenOptions, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_leaf_nofollow_in_dir, open_regular_file_in_dir, rename_noreplace, sync_dir,
+};
 use cordis_integrity::ascii::DEC_DIGITS_LUT;
+
+const GZIP_TEMP_ATTEMPTS: usize = 64;
+static GZIP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static GZIP_TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
+  let mut hasher = RandomState::new().build_hasher();
+  hasher.write_u32(std::process::id());
+  hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+  hasher.finish()
+});
+
+fn next_gzip_temp_name() -> String {
+  let seq = GZIP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+  let mut z = GZIP_TEMP_SEED.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  let nonce = z ^ (z >> 31);
+  format!(".cordis-gz-{}-{nonce:016x}.tmp", std::process::id())
+}
+
+struct TempCleanup<'a> {
+  dir: &'a CapDir,
+  name: String,
+  committed: bool,
+}
+
+impl Drop for TempCleanup<'_> {
+  fn drop(&mut self) {
+    if !self.committed {
+      let _ = self.dir.remove_file(&self.name);
+    }
+  }
+}
+
+fn create_gzip_temp_file(dir: &CapDir) -> io::Result<(File, TempCleanup<'_>)> {
+  let opts = SafeOpenOptions::write_create_new();
+  for _ in 0..GZIP_TEMP_ATTEMPTS {
+    let name = next_gzip_temp_name();
+    match open_leaf_nofollow_in_dir(dir, OsStr::new(&name), opts) {
+      Ok(file) => return Ok((file, TempCleanup { dir, name, committed: false })),
+      Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+      Err(e) => return Err(e),
+    }
+  }
+  Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 gzip temp file collision retries"))
+}
+
+fn stage_gzip_archive(dir: &CapDir, src_name: &str, gz_name: &str) -> io::Result<u64> {
+  let mut src = open_regular_file_in_dir(dir, OsStr::new(src_name), false)?;
+  let (mut dst, mut cleanup) = create_gzip_temp_file(dir)?;
+  let compressed = super::gzip::compress_to_gzip(&mut src, &mut dst)?;
+  dst.flush()?;
+  drop(dst);
+  drop(src);
+  match rename_noreplace(dir, OsStr::new(&cleanup.name), OsStr::new(gz_name)) {
+    Ok(()) => {}
+    Err(e) if e.kind() == io::ErrorKind::Unsupported => dir.rename(&cleanup.name, dir, gz_name)?,
+    Err(e) => return Err(e),
+  }
+  cleanup.committed = true;
+  let _ = dir.remove_file(src_name);
+  Ok(compressed)
+}
 
 fn invalid(msg: &str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidInput, msg)
@@ -292,29 +359,8 @@ impl FileState {
       };
       if renamed {
         let (final_name, final_bytes) = if let Some(gz_name) = gz_cand {
-          let tmp_name = format!("{gz_name}.tmp");
-          let res = (|| -> io::Result<u64> {
-            let mut src = self.dir.open(&cand)?;
-            let mut dst = self.dir.create(&tmp_name)?;
-            let compressed = super::gzip::compress_to_gzip(&mut src, &mut dst)?;
-            dst.flush()?;
-            drop(dst);
-            drop(src);
-            match rename_noreplace(&self.dir, OsStr::new(&tmp_name), OsStr::new(&gz_name)) {
-              Ok(()) => {}
-              Err(e) if e.kind() == io::ErrorKind::Unsupported => self.dir.rename(&tmp_name, &self.dir, &gz_name)?,
-              Err(e) => return Err(e),
-            }
-            let _ = self.dir.remove_file(&cand);
-            Ok(compressed)
-          })();
-          match res {
-            Ok(bytes) => (OsString::from(gz_name), bytes),
-            Err(err) => {
-              let _ = self.dir.remove_file(&tmp_name);
-              return Err(err);
-            }
-          }
+          let bytes = stage_gzip_archive(&self.dir, &cand, &gz_name)?;
+          (OsString::from(gz_name), bytes)
         } else {
           (OsString::from(cand), archived_bytes)
         };
