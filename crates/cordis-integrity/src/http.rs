@@ -76,10 +76,6 @@ pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'stati
   })
 }
 
-#[inline]
-fn find_percent(b: &[u8]) -> Option<usize> {
-  crate::ascii::find_byte_swar(b, b'%')
-}
 #[cold]
 #[inline(never)]
 fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
@@ -90,7 +86,7 @@ fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8
     push(&b[pos..pct])?;
     push(&[(hi << 4) | lo])?;
     pos = pct + 3;
-    match find_percent(&b[pos..]) {
+    match crate::ascii::find_byte_swar(&b[pos..], b'%') {
       Some(rel) => pct = pos + rel,
       None => return push(&b[pos..]),
     }
@@ -99,7 +95,7 @@ fn decode_percent_strict_raw(b: &[u8], mut pct: usize, mut push: impl FnMut(&[u8
 #[inline]
 pub fn decode_percent_strict_into(input: &str, dst: &mut [u8]) -> Result<usize, &'static str> {
   let b = input.as_bytes();
-  let Some(pct) = find_percent(b) else {
+  let Some(pct) = crate::ascii::find_byte_swar(b, b'%') else {
     dst.get_mut(..b.len()).ok_or("destination buffer too small")?.copy_from_slice(b);
     return Ok(b.len());
   };
@@ -114,7 +110,7 @@ pub fn decode_percent_strict_into(input: &str, dst: &mut [u8]) -> Result<usize, 
 #[inline]
 pub fn decode_percent_strict_cow(input: &str) -> Result<Cow<'_, str>, &'static str> {
   let b = input.as_bytes();
-  let Some(pct) = find_percent(b) else { return Ok(Cow::Borrowed(input)) };
+  let Some(pct) = crate::ascii::find_byte_swar(b, b'%') else { return Ok(Cow::Borrowed(input)) };
   let mut out = Vec::with_capacity(b.len().saturating_sub(2));
   decode_percent_strict_raw(b, pct, |s| (out.extend_from_slice(s), Ok(())).1)?;
   String::from_utf8(out).map(Cow::Owned).map_err(|_| "invalid UTF-8")

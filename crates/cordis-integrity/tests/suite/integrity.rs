@@ -28,10 +28,11 @@ use cordis_integrity::{
 };
 #[cfg(feature = "ledger")]
 use cordis_integrity::{
-  DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleConsistencyProof, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_inclusion,
+  DEFAULT_LEDGER_MAX_ENTRIES, IntegrityLedger, LedgerEntry, LedgerLimits, MerkleConsistencyProof, MerkleFrontier, merkle_empty_root, merkle_leaf_hash, merkle_node_hash, verify_consistency,
+  verify_inclusion,
 };
 #[cfg(all(feature = "ledger", feature = "pqc"))]
-use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, VerifyPolicy, verify_consistency};
+use cordis_integrity::{DEFAULT_LEDGER_ORIGIN, LedgerCheckpoint, MAX_LEDGER_ORIGIN_BYTES, VerifyPolicy};
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 const ABOVE_U32_MAX_VARINT: [u8; 5] = [0x80, 0x80, 0x80, 0x80, 0x10];
@@ -3983,7 +3984,7 @@ fn trust_store_path_delegations_exact_prefix_glob_terminating_and_traversal() {
     );
   }
 
-  // Add ordered delegations: terminating core/*, exact + prefix + glob rules, and fallback wildcard *.
+  // Add ordered delegations: terminating core/*, exact + prefix + glob rules, and fallback wildcard **.
   store.add_delegation(PathDelegation::new("core", KeyRoles::WASM_PLUGIN, vec![id_int], vec!["core/*".into()], true).unwrap()).unwrap();
   store
     .add_delegation(
@@ -3991,7 +3992,7 @@ fn trust_store_path_delegations_exact_prefix_glob_terminating_and_traversal() {
     )
     .unwrap();
   store.add_delegation(PathDelegation::new("partner", KeyRoles::WASM_PLUGIN, vec![id_b], vec!["partner/*".into()], false).unwrap()).unwrap();
-  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["*".into()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["**".into()], false).unwrap()).unwrap();
   assert_eq!(store.delegations_len(), 4);
 
   // Terminating rule: internal key passes core/router.wasm, pub_a is blocked despite trailing '*' fallback!
@@ -4040,6 +4041,71 @@ fn trust_store_path_delegations_exact_prefix_glob_terminating_and_traversal() {
   assert_eq!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 500), Err(IntegrityError::RevokedKey(id_a)));
   assert!(!store.delegations().iter().any(|d| d.authorizes_key(&id_a)), "revoke must prune revoked key ID from all delegations");
   assert_eq!(store.add_delegation(PathDelegation::new("rev-attempt", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["x/*".into()], false).unwrap()), Err(IntegrityError::RevokedKey(id_a)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_path_delegation_single_star_does_not_cross_slash_and_double_star_matches_nested() {
+  use cordis_integrity::PathDelegation;
+
+  let kp_a = kp(245);
+  let id_a = kp_a.public_key().key_id();
+
+  // Single '*' is segment-scoped and must NOT cross '/' separators.
+  let single_seg = PathDelegation::new("single-seg", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*".into()], false).unwrap();
+  assert!(single_seg.matches_path("acme/auth.wasm").unwrap());
+  assert!(!single_seg.matches_path("acme/sub/auth.wasm").unwrap());
+  assert!(!single_seg.matches_path("acme/a/b/auth.wasm").unwrap());
+
+  let single_ext = PathDelegation::new("single-ext", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*.wasm".into()], false).unwrap();
+  assert!(single_ext.matches_path("acme/auth.wasm").unwrap());
+  assert!(!single_ext.matches_path("acme/sub/auth.wasm").unwrap());
+
+  let single_mid = PathDelegation::new("single-mid", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*/mod.wasm".into()], false).unwrap();
+  assert!(single_mid.matches_path("acme/v1/mod.wasm").unwrap());
+  assert!(!single_mid.matches_path("acme/v1/v2/mod.wasm").unwrap());
+  assert!(!single_mid.matches_path("acme/mod.wasm").unwrap());
+
+  let root_star = PathDelegation::new("root-star", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["*".into()], false).unwrap();
+  assert!(root_star.matches_path("top.wasm").unwrap());
+  assert!(!root_star.matches_path("dir/top.wasm").unwrap());
+
+  // '?' matches a single non-'/' UTF-8 char and never crosses '/'.
+  let q_seg = PathDelegation::new("q-seg", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/a?b.wasm".into()], false).unwrap();
+  assert!(q_seg.matches_path("acme/axb.wasm").unwrap());
+  assert!(q_seg.matches_path("acme/aαb.wasm").unwrap());
+  assert!(!q_seg.matches_path("acme/a/b.wasm").unwrap());
+
+  // '**' crosses '/' separators and '**/' matches zero or more intermediate segments.
+  let any_all = PathDelegation::new("any-all", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["**".into()], false).unwrap();
+  assert!(any_all.matches_path("top.wasm").unwrap());
+  assert!(any_all.matches_path("a/b/c.wasm").unwrap());
+
+  let nested_under = PathDelegation::new("nested-under", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/**".into()], false).unwrap();
+  assert!(nested_under.matches_path("acme/auth.wasm").unwrap());
+  assert!(nested_under.matches_path("acme/sub/auth.wasm").unwrap());
+  assert!(nested_under.matches_path("acme/a/b/c.wasm").unwrap());
+  assert!(!nested_under.matches_path("acme").unwrap());
+  assert!(!nested_under.matches_path("acme-other/auth.wasm").unwrap());
+
+  let nested_mid = PathDelegation::new("nested-mid", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/**/mod.wasm".into()], false).unwrap();
+  assert!(nested_mid.matches_path("acme/mod.wasm").unwrap());
+  assert!(nested_mid.matches_path("acme/v1/mod.wasm").unwrap());
+  assert!(nested_mid.matches_path("acme/v1/v2/mod.wasm").unwrap());
+  assert!(!nested_mid.matches_path("acme/v1mod.wasm").unwrap());
+  assert!(!nested_mid.matches_path("other/v1/mod.wasm").unwrap());
+
+  let leading_dstar = PathDelegation::new("leading-dstar", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["**/mod.wasm".into()], false).unwrap();
+  assert!(leading_dstar.matches_path("mod.wasm").unwrap());
+  assert!(leading_dstar.matches_path("a/mod.wasm").unwrap());
+  assert!(leading_dstar.matches_path("a/b/mod.wasm").unwrap());
+  assert!(!leading_dstar.matches_path("xmod.wasm").unwrap());
+
+  // Wildcard directory prefix ('acme/v*/') matches nested descendants under matching directory segment.
+  let dir_glob = PathDelegation::new("dir-glob", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/v*/".into()], false).unwrap();
+  assert!(dir_glob.matches_path("acme/v1/mod.wasm").unwrap());
+  assert!(dir_glob.matches_path("acme/v2/sub/mod.wasm").unwrap());
+  assert!(!dir_glob.matches_path("acme/x1/mod.wasm").unwrap());
 }
 
 #[cfg(feature = "pqc")]
@@ -4230,7 +4296,7 @@ fn trust_store_path_hash_prefixes_delegations_and_wire_codec() {
   store.add_delegation(del.clone()).unwrap();
   let d1 = store.digest(b"hash-bin-digest");
   assert_ne!(d0, d1, "adding hash-prefix delegation must change TrustStore::digest");
-  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_other], vec!["*".into()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_other], vec!["**".into()], false).unwrap()).unwrap();
 
   assert_eq!(store.resolve_key_for_role_and_path_at(&id_bin, KeyRoles::WASM_PLUGIN, target_path, 500).unwrap(), bin_kp.public_key());
   assert_eq!(
