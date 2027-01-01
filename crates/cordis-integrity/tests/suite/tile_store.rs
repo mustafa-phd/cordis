@@ -4053,3 +4053,212 @@ fn seeded_differential_boundary_and_error_parity_across_reopens() {
     verify_error_case_parity(mem_store.as_ref(), posix_store.as_ref(), target, &mut rng, SEED, step);
   }
 }
+
+#[test]
+fn zero_clone_tile_read_methods_parity_and_dyn_compatibility() {
+  struct DefaultOnlyProxy {
+    inner: Arc<dyn MerkleTileStore>,
+  }
+  impl MerkleTileStore for DefaultOnlyProxy {
+    fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
+      self.inner.read_tile(level, index, width)
+    }
+    fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
+      self.inner.write_tile(level, index, hashes)
+    }
+    fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
+      self.inner.read_data_tile(index, width)
+    }
+    fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
+      self.inner.write_data_tile(index, entries)
+    }
+  }
+
+  let tmp = TempDir::new("zero-clone-parity");
+  let hashes = tile_hashes();
+  let entries = sample_ledger_entries(TILE_WIDTH);
+  let mem = Arc::new(MemoryTileStore::new());
+  let posix = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+
+  for store in [Arc::clone(&mem) as Arc<dyn MerkleTileStore>, Arc::clone(&posix) as Arc<dyn MerkleTileStore>] {
+    // Full tile at index 0, active partial tile (width 19) at index 1.
+    store.write_tiles_with_data(&[TileWrite { level: 0, index: 0, hashes: &hashes }], Some((0, &entries))).unwrap();
+    store.write_tiles_with_data(&[TileWrite { level: 0, index: 1, hashes: &hashes[..19] }], Some((1, &entries[..19]))).unwrap();
+  }
+
+  let proxy = Arc::new(DefaultOnlyProxy { inner: Arc::clone(&posix) as Arc<dyn MerkleTileStore> });
+  let stores: [&dyn MerkleTileStore; 5] = [mem.as_ref(), posix.as_ref(), &mem, &posix, proxy.as_ref()];
+  let expected_full_hash_bytes: Vec<u8> = hashes.iter().flat_map(|h| *h.as_bytes()).collect();
+  let expected_partial_hash_bytes: Vec<u8> = hashes[..19].iter().flat_map(|h| *h.as_bytes()).collect();
+  let expected_full_data_bytes = encode_data_tile(&entries).unwrap();
+  let expected_partial_data_bytes = encode_data_tile(&entries[..19]).unwrap();
+
+  for store in stores {
+    assert_eq!(store.read_encoded_tile(0, 0, TILE_WIDTH).unwrap().as_deref(), Some(expected_full_hash_bytes.as_slice()));
+    assert_eq!(store.read_encoded_tile(0, 1, 19).unwrap().as_deref(), Some(expected_partial_hash_bytes.as_slice()));
+    assert_eq!(store.read_encoded_tile(0, 1, 7).unwrap().as_deref(), Some(&expected_partial_hash_bytes[..7 * 32]));
+    assert_eq!(store.read_encoded_tile(0, 99, 4).unwrap(), None);
+    assert!(matches!(store.read_encoded_tile(0, 0, 0), Err(IntegrityError::InvalidLength { .. })));
+    assert!(matches!(store.read_encoded_tile(MAX_TILE_LEVEL + 1, 0, 1), Err(IntegrityError::LimitExceeded { .. })));
+
+    assert_eq!(store.read_encoded_data_tile(0, TILE_WIDTH).unwrap().as_deref(), Some(expected_full_data_bytes.as_slice()));
+    assert_eq!(store.read_encoded_data_tile(1, 19).unwrap().as_deref(), Some(expected_partial_data_bytes.as_slice()));
+    assert_eq!(store.read_encoded_data_tile(99, 4).unwrap(), None);
+    assert!(matches!(store.read_encoded_data_tile(0, 0), Err(IntegrityError::InvalidLength { .. })));
+
+    assert_eq!(store.read_tile_hash(0, 0, TILE_WIDTH, 0).unwrap(), Some(hashes[0]));
+    assert_eq!(store.read_tile_hash(0, 0, TILE_WIDTH, 255).unwrap(), Some(hashes[255]));
+    assert_eq!(store.read_tile_hash(0, 1, 19, 13).unwrap(), Some(hashes[13]));
+    assert_eq!(store.read_tile_hash(0, 1, 19, 19).unwrap(), None);
+    assert_eq!(store.read_tile_hash(0, 99, 4, 0).unwrap(), None);
+
+    assert_eq!(store.read_data_tile_entry(0, TILE_WIDTH, 0).unwrap(), Some(entries[0].clone()));
+    assert_eq!(store.read_data_tile_entry(0, TILE_WIDTH, 255).unwrap(), Some(entries[255].clone()));
+    assert_eq!(store.read_data_tile_entry(1, 19, 13).unwrap(), Some(entries[13].clone()));
+    assert_eq!(store.read_data_tile_entry(1, 19, 19).unwrap(), None);
+    assert_eq!(store.read_data_tile_entry(99, 4, 0).unwrap(), None);
+  }
+
+  let reader_mem = cordis_integrity::TlogTileReader::new(Arc::clone(&mem), || Ok(None));
+  let reader_posix = cordis_integrity::TlogTileReader::new(Arc::clone(&posix), || Ok(None));
+  for req in [
+    cordis_integrity::TileRequest::HashTile { level: 0, index: 0, width: TILE_WIDTH },
+    cordis_integrity::TileRequest::HashTile { level: 0, index: 1, width: 19 },
+    cordis_integrity::TileRequest::DataTile { index: 0, width: TILE_WIDTH },
+    cordis_integrity::TileRequest::DataTile { index: 1, width: 19 },
+    cordis_integrity::TileRequest::HashTile { level: 0, index: 99, width: 4 },
+    cordis_integrity::TileRequest::DataTile { index: 99, width: 4 },
+  ] {
+    assert_eq!(reader_posix.serve(req).unwrap(), reader_mem.serve(req).unwrap());
+  }
+}
+
+#[test]
+fn posix_zero_clone_and_batched_proof_invalidation_on_wal_and_lock_changes() {
+  let tmp = TempDir::new("posix-batched-proof-invalidation");
+  let store_a = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store_a) as Arc<dyn MerkleTileStore>);
+
+  // 785 entries => 3 full level-0 tiles + 1 active partial level-0 tile (width 17)
+  // and 1 active partial level-1 tile (width 3).
+  let total = 785u64;
+  let items: Vec<_> = (0..total).map(|i| (format!("ev-{i}"), blake3_hash(&i.to_le_bytes()))).collect();
+  ledger.append_batch(items.iter().map(|(k, h)| (k.as_str(), *h))).unwrap();
+  let expected_root = ledger.merkle_root();
+  let wire = ledger.to_postcard().unwrap();
+
+  // Reloaded ledger has empty in-ledger active caches, forcing get_verified through PosixTileStore::read_data_tile_entry + read_tile_hash.
+  let reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&store_a) as Arc<dyn MerkleTileStore>).unwrap();
+  for seq in [0u64, 255, 256, 768, 784] {
+    assert_eq!(reloaded.get_verified(seq).unwrap().unwrap().seq, seq);
+  }
+
+  // Warm batched proofs across multiple active partial levels.
+  assert_eq!(tile_merkle_root(store_a.as_ref(), total).unwrap(), expected_root);
+  let inc = tile_inclusion_proof(store_a.as_ref(), total, 784).unwrap();
+  let last_entry = reloaded.get_verified(784).unwrap().unwrap();
+  verify_inclusion(&inc, &last_entry.entry_hash, &expected_root).unwrap();
+  let cons = tile_consistency_proof(store_a.as_ref(), 300, total).unwrap();
+  let root_300 = tile_merkle_root(store_a.as_ref(), 300).unwrap();
+  verify_consistency(&cons, &root_300, &expected_root).unwrap();
+
+  // 1. Out-of-band WAL truncation on level-1 active partial tile must invalidate batched proof reads immediately.
+  let lvl1_wal = store_a.tile_wal_path(1, 0).unwrap();
+  let orig_lvl1_wal = fs::read(&lvl1_wal).unwrap();
+  fs::write(&lvl1_wal, &orig_lvl1_wal[..orig_lvl1_wal.len() - 1]).unwrap();
+  assert!(tile_merkle_root(store_a.as_ref(), total).is_err());
+  assert!(tile_inclusion_proof(store_a.as_ref(), total, 784).is_err());
+  assert!(tile_consistency_proof(store_a.as_ref(), 300, total).is_err());
+  assert_eq!(store_a.read_encoded_tile(1, 0, 3).unwrap(), None);
+  assert_eq!(store_a.read_tile_hash(1, 0, 3, 2).unwrap(), None);
+  fs::write(&lvl1_wal, &orig_lvl1_wal).unwrap();
+  assert_eq!(tile_merkle_root(store_a.as_ref(), total).unwrap(), expected_root);
+
+  // 2. Out-of-band WAL removal on active data tile must invalidate read_encoded_data_tile and read_data_tile_entry.
+  let data_wal = store_a.data_tile_wal_path(3).unwrap();
+  let orig_data_wal = fs::read(&data_wal).unwrap();
+  assert!(store_a.read_encoded_data_tile(3, 17).unwrap().is_some());
+  assert!(store_a.read_data_tile_entry(3, 17, 16).unwrap().is_some());
+  fs::remove_file(&data_wal).unwrap();
+  assert_eq!(store_a.read_encoded_data_tile(3, 17).unwrap(), None);
+  assert_eq!(store_a.read_data_tile_entry(3, 17, 16).unwrap(), None);
+  fs::write(&data_wal, &orig_data_wal).unwrap();
+  assert!(store_a.read_data_tile_entry(3, 17, 16).unwrap().is_some());
+
+  // 3. External writer via store_b advances the ledger; store_a detects .write.lock generation bump and serves fresh proofs.
+  let store_b = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let mut ledger_b = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&store_b) as Arc<dyn MerkleTileStore>).unwrap();
+  let new_entry = ledger_b.append("external-785", blake3_hash(b"external-785")).unwrap().clone();
+  let new_root = ledger_b.merkle_root();
+  assert_eq!(tile_merkle_root(store_a.as_ref(), total + 1).unwrap(), new_root);
+  let inc_new = tile_inclusion_proof(store_a.as_ref(), total + 1, total).unwrap();
+  verify_inclusion(&inc_new, &new_entry.entry_hash, &new_root).unwrap();
+  assert_eq!(store_a.read_data_tile_entry(3, 18, 17).unwrap(), Some(new_entry));
+}
+
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-integrity --all-features --test suite tile_store::posix_tile_store_zero_clone_and_batched_proof_benchmark -- --ignored --nocapture"]
+fn posix_tile_store_zero_clone_and_batched_proof_benchmark() {
+  let tmp = TempDir::new("posix-zero-clone-bench");
+  let store = Arc::new(PosixTileStore::new(tmp.path()).unwrap());
+  let limits = LedgerLimits { max_entries: 16, ..LedgerLimits::default() };
+  let mut ledger = IntegrityLedger::with_tile_store(limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+
+  // 7 * 256 + 255 = 2047 entries => active partial tile at level 0 (width 255) and level 1 (width 7).
+  let total: u64 = 7 * 256 + 255;
+  let items: Vec<_> = (0..total).map(|i| (format!("bench-ev-{i}"), blake3_hash(&i.to_le_bytes()))).collect();
+  ledger.append_batch(items.iter().map(|(k, h)| (k.as_str(), *h))).unwrap();
+  let wire = ledger.to_postcard().unwrap();
+  let reloaded = IntegrityLedger::from_postcard_verified_with_tile_store(&wire, limits, Arc::clone(&store) as Arc<dyn MerkleTileStore>).unwrap();
+  let reader = cordis_integrity::TlogTileReader::new(Arc::clone(&store), || Ok(None));
+
+  // Warm lock_reader (query total - 17, which is evicted from max_entries=16 ring buffer and sits in active partial tile 7).
+  let evicted_in_partial = total - 17;
+  assert_eq!(reader.serve(cordis_integrity::TileRequest::HashTile { level: 0, index: 7, width: 255 }).unwrap().status_code(), 200);
+  assert_eq!(reader.serve(cordis_integrity::TileRequest::DataTile { index: 7, width: 255 }).unwrap().status_code(), 200);
+  assert!(reloaded.get_verified(evicted_in_partial).unwrap().is_some());
+  assert_eq!(tile_merkle_root(store.as_ref(), total).unwrap(), ledger.merkle_root());
+
+  let iters = 10_000usize;
+  let t0 = Instant::now();
+  for _ in 0..iters {
+    black_box(reader.serve(cordis_integrity::TileRequest::HashTile { level: 0, index: 7, width: 255 }).unwrap());
+  }
+  let serve_hash_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+  let data_iters = 2_000usize;
+  let t1 = Instant::now();
+  for _ in 0..data_iters {
+    black_box(reader.serve(cordis_integrity::TileRequest::DataTile { index: 7, width: 255 }).unwrap());
+  }
+  let serve_data_ns = t1.elapsed().as_nanos() as f64 / data_iters as f64;
+
+  let t2 = Instant::now();
+  for _ in 0..iters {
+    black_box(reloaded.get_verified(evicted_in_partial).unwrap().unwrap());
+  }
+  let verified_entry_ns = t2.elapsed().as_nanos() as f64 / iters as f64;
+
+  let t3 = Instant::now();
+  for _ in 0..iters {
+    black_box(tile_merkle_root(store.as_ref(), total).unwrap());
+  }
+  let merkle_root_ns = t3.elapsed().as_nanos() as f64 / iters as f64;
+
+  let t4 = Instant::now();
+  for _ in 0..iters {
+    black_box(tile_inclusion_proof(store.as_ref(), total, total - 1).unwrap());
+  }
+  let inc_proof_ns = t4.elapsed().as_nanos() as f64 / iters as f64;
+
+  let t5 = Instant::now();
+  for _ in 0..iters {
+    black_box(tile_consistency_proof(store.as_ref(), 512, total).unwrap());
+  }
+  let cons_proof_ns = t5.elapsed().as_nanos() as f64 / iters as f64;
+
+  println!(
+    "POSIX ZERO-CLONE & BATCHED PROOFS: serve_hash={serve_hash_ns:.1} ns/op, serve_data={serve_data_ns:.1} ns/op, verified_entry={verified_entry_ns:.1} ns/op, merkle_root={merkle_root_ns:.1} ns/op, inc_proof={inc_proof_ns:.1} ns/op, cons_proof={cons_proof_ns:.1} ns/op"
+  );
+}

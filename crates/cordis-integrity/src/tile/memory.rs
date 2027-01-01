@@ -186,10 +186,25 @@ impl MemoryTileStore {
     self.inner.read().unwrap_or_else(PoisonError::into_inner).complete_subtree_hash(level, tile_idx, off, rem_h, width)
   }
 }
+struct MemoryReadSession<'a>(&'a MemoryTileStore);
+impl TileReadSession for MemoryReadSession<'_> {
+  fn read_complete_subtree_hash(&mut self, level: u8, index: u64, width: usize, offset: usize, rem_h: u32) -> Result<Option<Blake3Hash>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    Ok(self.0.complete_subtree_hash(level, index, offset, rem_h, width))
+  }
+}
 impl MerkleTileStore for MemoryTileStore {
   fn read_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<Blake3Hash>>, IntegrityError> {
     validate_tile_coords(level, width)?;
     Ok(self.inner.read().unwrap_or_else(PoisonError::into_inner).read_slice(level, index, width).map(<[Blake3Hash]>::to_vec))
+  }
+  fn read_encoded_tile(&self, level: u8, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    Ok(self.inner.read().unwrap_or_else(PoisonError::into_inner).read_slice(level, index, width).map(encode_hash_tile))
+  }
+  fn read_tile_hash(&self, level: u8, index: u64, width: usize, offset: usize) -> Result<Option<Blake3Hash>, IntegrityError> {
+    validate_tile_coords(level, width)?;
+    Ok((offset < width).then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner).read_slice(level, index, width).and_then(|s| s.get(offset).copied())).flatten())
   }
   fn write_tile(&self, level: u8, index: u64, hashes: &[Blake3Hash]) -> Result<(), IntegrityError> {
     self.write_tiles(&[TileWrite { level, index, hashes }])
@@ -200,6 +215,18 @@ impl MerkleTileStore for MemoryTileStore {
   fn read_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<LedgerEntry>>, IntegrityError> {
     validate_tile_width(width)?;
     Ok(self.inner.read().unwrap_or_else(PoisonError::into_inner).read_data_slice(index, width).map(<[LedgerEntry]>::to_vec))
+  }
+  fn read_encoded_data_tile(&self, index: u64, width: usize) -> Result<Option<Vec<u8>>, IntegrityError> {
+    validate_tile_width(width)?;
+    self.inner.read().unwrap_or_else(PoisonError::into_inner).read_data_slice(index, width).map(encode_data_tile).transpose()
+  }
+  fn read_data_tile_entry(&self, index: u64, width: usize, offset: usize) -> Result<Option<LedgerEntry>, IntegrityError> {
+    validate_tile_width(width)?;
+    Ok((offset < width).then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner).read_data_slice(index, width).and_then(|s| s.get(offset).cloned())).flatten())
+  }
+  fn with_tile_read_session(&self, f: &mut dyn FnMut(&mut dyn TileReadSession) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
+    let mut session = MemoryReadSession(self);
+    f(&mut session)
   }
   fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {
     self.write_tiles_with_data(&[], Some((index, entries)))

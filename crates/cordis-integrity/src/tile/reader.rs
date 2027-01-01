@@ -203,21 +203,19 @@ impl<S: MerkleTileStore, C: CheckpointProvider> TlogTileReader<S, C> {
         if let Err(err) = validate_tile_coords(level, width) {
           return Ok(TileReadResponse::BadRequest { message: err.to_string() });
         }
-        let Some(hashes) = self.store.read_tile(level, index, width)? else {
+        let Some(body) = self.store.read_encoded_tile(level, index, width)? else {
           return Ok(TileReadResponse::NotFound { message: format!("hash tile not found: level={level} index={index} width={width}") });
         };
-        (hashes.len() == width).then_some(()).ok_or(IntegrityError::InvalidLength { kind: "merkle tile width", expected: width, actual: hashes.len() })?;
-        Ok(TileReadResponse::HashTile { level, index, width, body: encode_hash_tile(&hashes) })
+        Ok(TileReadResponse::HashTile { level, index, width, body })
       }
       TileRequest::DataTile { index, width } => {
         if let Err(err) = validate_tile_width(width) {
           return Ok(TileReadResponse::BadRequest { message: err.to_string() });
         }
-        let Some(entries) = self.store.read_data_tile(index, width)? else {
+        let Some(body) = self.store.read_encoded_data_tile(index, width)? else {
           return Ok(TileReadResponse::NotFound { message: format!("data tile not found: index={index} width={width}") });
         };
-        (entries.len() == width).then_some(()).ok_or(IntegrityError::InvalidLength { kind: "data tile entries", expected: width, actual: entries.len() })?;
-        Ok(TileReadResponse::DataTile { index, width, body: encode_data_tile(&entries)? })
+        Ok(TileReadResponse::DataTile { index, width, body })
       }
     }
   }

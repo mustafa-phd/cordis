@@ -8,12 +8,15 @@ fn tile_complete_hash(hashes: &[Blake3Hash], internal: &[Blake3Hash], off: usize
 }
 
 pub(crate) struct CachedTile {
-  index: u64,
-  hashes: Vec<Blake3Hash>,
+  pub(super) index: u64,
+  pub(super) hashes: Vec<Blake3Hash>,
   internal: Vec<Blake3Hash>,
 }
 impl CachedTile {
-  fn complete_subtree_hash(&mut self, off: usize, rem_h: u32, count: usize) -> Option<Blake3Hash> {
+  pub(super) fn new(index: u64, hashes: Vec<Blake3Hash>) -> Self {
+    Self { index, hashes, internal: Vec::new() }
+  }
+  pub(super) fn complete_subtree_hash(&mut self, off: usize, rem_h: u32, count: usize) -> Option<Blake3Hash> {
     if off + count > self.hashes.len() {
       return None;
     }
@@ -442,14 +445,14 @@ impl LedgerTileStore {
       LedgerTileStoreInner::External { store, active, active_data } => {
         let entry = if let Some(e) = active_data.as_ref().filter(|d| d.index == tile_idx && d.entries.len() > off).map(|d| d.entries[off].clone()) {
           e
-        } else if let Some(e) = store.read_data_tile(tile_idx, width)?.and_then(|mut v| (off < v.len()).then(|| v.swap_remove(off))) {
+        } else if let Some(e) = store.read_data_tile_entry(tile_idx, width, off)? {
           e
         } else {
           return Ok(None);
         };
         let leaf = if let Some(h) = active.first().and_then(Option::as_ref).filter(|t| t.index == tile_idx && t.hashes.len() > off).map(|t| t.hashes[off]) {
           h
-        } else if let Some(h) = store.read_tile(0, tile_idx, width)?.and_then(|v| v.get(off).copied()) {
+        } else if let Some(h) = store.read_tile_hash(0, tile_idx, width, off)? {
           h
         } else {
           return Ok(None);
@@ -513,24 +516,40 @@ pub(crate) fn build_consistency_subproof_with<F: FnMut(u64, u64) -> Result<Optio
   let Some(h) = subtree(sib_lo, sib_hi)? else { return Ok(None) };
   (out.push(h), Ok(Some(()))).1
 }
+fn session_complete_subtree_hash(session: &mut dyn TileReadSession, tree_size: u64, lo: u64, height: u32) -> Result<Option<Blake3Hash>, IntegrityError> {
+  let Some(TileCoords { level, tile_idx, offset, width, .. }) = tile_coords(tree_size, lo, height) else { return Ok(None) };
+  session.read_complete_subtree_hash(level, tile_idx, width, offset, height % 8)
+}
 pub fn tile_merkle_root<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64) -> Result<Blake3Hash, IntegrityError> {
   let true = tree_size > 0 else { return Ok(merkle_empty_root()) };
-  let mut cache: ProofTileCache = Default::default();
-  tile_subtree_hash_with(0, tree_size, |lo, h| tile_complete_subtree_hash(store, tree_size, lo, h, &mut cache))?.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: tree_size, actual: 0 })
+  let mut root = None;
+  store.with_tile_read_session(&mut |session| {
+    root = tile_subtree_hash_with(0, tree_size, |lo, h| session_complete_subtree_hash(session, tree_size, lo, h))?;
+    Ok(())
+  })?;
+  root.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: tree_size, actual: 0 })
 }
 pub fn tile_inclusion_proof<S: MerkleTileStore + ?Sized>(store: &S, tree_size: u64, leaf_index: u64) -> Result<MerkleInclusionProof, IntegrityError> {
   (tree_size > 0 && leaf_index < tree_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: tree_size, actual: leaf_index })?;
-  let (mut cache, mut hashes, miss): (ProofTileCache, Vec<Blake3Hash>, _) = (Default::default(), Vec::new(), || IntegrityError::SequenceMismatch { index: 0, expected: leaf_index, actual: 0 });
-  tile_complete_subtree_hash(store, tree_size, leaf_index, 0, &mut cache)?.ok_or_else(miss)?;
-  let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| tile_complete_subtree_hash(store, tree_size, p, h, &mut cache));
-  build_inclusion_path_with(leaf_index, 0, tree_size, &mut hashes, &mut subtree)?.ok_or_else(miss)?;
-  Ok(MerkleInclusionProof { leaf_index, tree_size, hashes })
+  let (mut hashes, mut ok, miss) = (Vec::new(), false, || IntegrityError::SequenceMismatch { index: 0, expected: leaf_index, actual: 0 });
+  store.with_tile_read_session(&mut |session| {
+    if session_complete_subtree_hash(session, tree_size, leaf_index, 0)?.is_none() {
+      return Ok(());
+    }
+    let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| session_complete_subtree_hash(session, tree_size, p, h));
+    ok = build_inclusion_path_with(leaf_index, 0, tree_size, &mut hashes, &mut subtree)?.is_some();
+    Ok(())
+  })?;
+  ok.then_some(MerkleInclusionProof { leaf_index, tree_size, hashes }).ok_or_else(miss)
 }
 pub fn tile_consistency_proof<S: MerkleTileStore + ?Sized>(store: &S, old_size: u64, new_size: u64) -> Result<MerkleConsistencyProof, IntegrityError> {
   (old_size <= new_size).then_some(()).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: new_size })?;
   let true = (old_size > 0 && old_size < new_size) else { return Ok(MerkleConsistencyProof { old_size, new_size, hashes: Vec::new() }) };
-  let (mut cache, mut hashes): (ProofTileCache, Vec<Blake3Hash>) = (Default::default(), Vec::new());
-  let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| tile_complete_subtree_hash(store, new_size, p, h, &mut cache));
-  build_consistency_subproof_with(old_size, 0, new_size, true, &mut hashes, &mut subtree)?.ok_or(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: 0 })?;
-  Ok(MerkleConsistencyProof { old_size, new_size, hashes })
+  let (mut hashes, mut ok) = (Vec::new(), false);
+  store.with_tile_read_session(&mut |session| {
+    let mut subtree = |lo: u64, hi: u64| tile_subtree_hash_with(lo, hi, |p, h| session_complete_subtree_hash(session, new_size, p, h));
+    ok = build_consistency_subproof_with(old_size, 0, new_size, true, &mut hashes, &mut subtree)?.is_some();
+    Ok(())
+  })?;
+  ok.then_some(MerkleConsistencyProof { old_size, new_size, hashes }).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: old_size, actual: 0 })
 }
