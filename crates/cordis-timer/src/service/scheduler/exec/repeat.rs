@@ -37,7 +37,7 @@ pub(in crate::service::scheduler) fn eval_repeat_disposition(
   }
 }
 pub(in crate::service::scheduler) enum RepeatDispatchMode {
-  Serial { task_fn: RepeatTaskFn, due_deadline: Option<Instant>, cron_target: Option<i64>, resched_gen: u64, was_cron_backoff: bool, deferred_spec: Option<RepeatSpec> },
+  Serial { task_fn: RepeatTaskFn, replan: Option<(Option<Instant>, Option<i64>)>, resched_gen: u64, was_cron_backoff: bool, deferred_spec: Option<RepeatSpec> },
   AllowAll { task_fn: RepeatTaskFn, was_cron_backoff: bool },
   CancelOtherFresh { task_fn: RepeatTaskFn, run_gen: u64, resched_gen: u64, was_cron_backoff: bool },
   CancelOtherChained { prev: ActiveCancelHandle, handle: ActiveCancelHandle, resched_gen: u64, was_cron_backoff: bool },
@@ -78,7 +78,8 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
 ) -> (Option<RepeatDispatch>, usize, Option<EvictedJob>, Option<MisfireNotice>) {
   let Some(job) = inner.get_slot_mut(slot) else { return (None, 0, None, None) };
   ret_if!(check_cancelled_or_disposed(&job.state, &job.ctx), (None, 0, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), None));
-  let is_backfill = is_manual_trigger && job.pending_triggers == 0 && matches!(&job.body, JobBody::Repeat(rb) if !rb.backfill_queue.is_empty());
+  let is_buffered_tick = is_manual_trigger && job.pending_triggers == 0 && matches!(&job.body, JobBody::Repeat(rb) if !rb.buffered_ticks.is_empty());
+  let is_backfill = is_manual_trigger && job.pending_triggers == 0 && !is_buffered_tick && matches!(&job.body, JobBody::Repeat(rb) if !rb.backfill_queue.is_empty());
   let policy = if is_backfill {
     let JobBody::Repeat(rb) = &job.body else { return (None, 0, None, None) };
     rb.backfill_queue.front().map_or_else(|| job.state.overlap_policy(), |e| e.overlap)
@@ -87,19 +88,18 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
   };
   let stop_early = |inner: &mut ShardInner, mark_stopped: bool| {
     let inflight = inner.get_slot_mut(slot).is_some_and(|j| match &j.body {
-      JobBody::Repeat(rb) => j.state.allow_all_active().load(Ordering::SeqCst) > 0 || rb.active_cancel.is_some(),
+      JobBody::Repeat(rb) => j.state.allow_all_active().load(Ordering::SeqCst) > 0 || rb.active_cancel.is_some() || j.state.has_flag(FLAG_RUNNING),
       _ => false,
     });
     if !inflight {
       return (None, 0, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None);
     }
     if let Some(j) = inner.get_slot_mut(slot) {
-      mark_stopped.then(|| j.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst));
+      let should_mark = mark_stopped && (shard.sync.draining.load(Ordering::Acquire) || j.state.has_reached_max_runs() || !j.has_pending_work());
+      should_mark.then(|| j.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst));
       j.state.set_next_run_ms(None);
     }
-    if !mark_stopped {
-      inner.heap_remove_slot(slot);
-    }
+    inner.heap_remove_slot(slot);
     (None, 0, None, None)
   };
   ret_if!(should_stop_repeat(&job.state, shard, None, true), stop_early(inner, false));
@@ -127,7 +127,8 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       } else {
         NextSchedule::None
       };
-      let (_, _, ev) = inner.schedule_repeat_or_evict(shard, slot, now, now_ms, next, true);
+      let evict_if_none = !job.state.is_running();
+      let (_, _, ev) = inner.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none);
       return (None, 0, ev, None);
     }
     job.remaining_delay = Duration::ZERO;
@@ -143,7 +144,22 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     let (_, _, ev, misfired) = inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (dd, ct), true);
     return (None, 0, ev, misfired);
   }
-  ret_if!(is_manual_trigger && !is_backfill && job.pending_triggers == 0, (None, 0, None, None));
+  if policy == OverlapPolicy::BufferAll && job.state.is_running() {
+    ret_if!(is_manual_trigger, (None, 0, None, None));
+    let (max_buffered, max_runs, runs) = (job.state.max_buffered_runs(), job.state.with_opts(|o| o.max_runs).flatten(), job.state.runs());
+    let JobBody::Repeat(rb) = &mut job.body else { return (None, 0, None, None) };
+    let ct = rb.cron_target();
+    let dd = rb.logical_deadline.take().or(heap_deadline);
+    let scheduled_ms = ct.or(rb.scheduled_ms).unwrap_or(now_ms);
+    job.state.last_scheduled_ms.store(scheduled_ms, Ordering::Release);
+    if rb.buffered_ticks.len() < max_buffered && max_runs.is_none_or(|max| runs.saturating_add(rb.buffered_ticks.len() as u64) < max) {
+      rb.buffered_ticks.push_back(scheduled_ms);
+      job.sync_pending_work();
+    }
+    let (_, _, ev, misfired) = inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (dd, ct), false);
+    return (None, 0, ev, misfired);
+  }
+  ret_if!(is_manual_trigger && !is_backfill && !is_buffered_tick && job.pending_triggers == 0, (None, 0, None, None));
   let JobBody::Repeat(rb) = &job.body else { return (None, 0, None, None) };
   if policy == OverlapPolicy::CancelOther && job.state.has_flag(FLAG_RUNNING) && rb.active_cancel.is_none() {
     return (None, 0, None, None);
@@ -162,9 +178,12 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     }
   }
   let Some(job) = inner.get_slot_mut(slot) else { return (None, 0, None, None) };
-  let backfill_scheduled_ms = if is_backfill {
+  let worklist_scheduled_ms = if is_backfill {
     let JobBody::Repeat(rb) = &mut job.body else { return (None, 0, None, None) };
     rb.backfill_queue.pop_front().map(|e| e.scheduled_ms)
+  } else if is_buffered_tick {
+    let JobBody::Repeat(rb) = &mut job.body else { return (None, 0, None, None) };
+    rb.buffered_ticks.pop_front()
   } else {
     is_manual_trigger.then(|| job.pending_triggers -= 1);
     None
@@ -172,9 +191,9 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
   if is_manual_trigger {
     job.sync_pending_work();
   }
-  let eff_manual = is_manual_trigger && !is_backfill;
+  let eff_manual = is_manual_trigger && !is_backfill && !is_buffered_tick;
   let JobBody::Repeat(rb) = &mut job.body else { return (None, 0, None, None) };
-  let (due_deadline, cron_target_ms, scheduled_ms) = if let Some(ts) = backfill_scheduled_ms {
+  let (due_deadline, cron_target_ms, scheduled_ms) = if let Some(ts) = worklist_scheduled_ms {
     (None, None, ts)
   } else if is_manual_trigger {
     (None, None, now_ms)
@@ -183,7 +202,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     (rb.logical_deadline.take().or(heap_deadline), ct, ct.or(rb.scheduled_ms).unwrap_or(now_ms))
   };
   let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
-  if !is_backfill {
+  if !is_backfill && !is_buffered_tick {
     job.state.last_scheduled_ms.store(scheduled_ms, Ordering::Release);
   }
   let (state, ctx) = (Arc::clone(&job.state), job.ctx.clone());
@@ -194,7 +213,25 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       job.state.set_next_run_ms(None);
       let nr = usize::from(job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0);
       is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-      (RepeatDispatchMode::Serial { task_fn, due_deadline, cron_target: cron_target_ms, resched_gen, was_cron_backoff, deferred_spec }, nr, None, None)
+      (RepeatDispatchMode::Serial { task_fn, replan: Some((due_deadline, cron_target_ms)), resched_gen, was_cron_backoff, deferred_spec }, nr, None, None)
+    }
+    OverlapPolicy::BufferAll => {
+      let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None, None) };
+      let is_fixed_delay = matches!(rb.spec, RepeatSpec::FixedDelay(_));
+      let nr = usize::from(job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0);
+      if is_fixed_delay {
+        let deferred_spec = (task_fn.0 && !job.state.is_paused() && !job.state.has_flag(FLAG_STOPPED)).then(|| rb.spec.clone());
+        job.state.set_next_run_ms(None);
+        is_manual_trigger.then(|| inner.heap_remove_slot(slot));
+        (RepeatDispatchMode::Serial { task_fn, replan: Some((due_deadline, cron_target_ms)), resched_gen, was_cron_backoff, deferred_spec }, nr, None, None)
+      } else {
+        let mut misfired = None;
+        if !is_manual_trigger && !job.state.is_paused() && !job.state.has_flag(FLAG_STOPPED) {
+          let (_, _, _, m) = inner.replan_repeat_slot(shard, slot, (now, now_ms), false, (due_deadline, cron_target_ms), false);
+          misfired = m;
+        }
+        (RepeatDispatchMode::Serial { task_fn, replan: None, resched_gen, was_cron_backoff, deferred_spec: None }, nr, state.next_run_ms(), misfired)
+      }
     }
     OverlapPolicy::AllowAll => {
       let Some(task_fn) = rb.task_fn.take() else { return (None, 0, None, None) };
@@ -239,7 +276,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
   )
 }
 
-type FinishRepeatMode = Result<(Option<Instant>, Option<i64>), u64>;
+type FinishRepeatMode = Result<Option<(Option<Instant>, Option<i64>)>, u64>;
 pub(in crate::service::scheduler) struct FinishRepeatCtx {
   pub(in crate::service::scheduler) now: Instant,
   pub(in crate::service::scheduler) now_ms: i64,
@@ -275,7 +312,11 @@ pub(in crate::service::scheduler) fn stop_repeat_at_max_runs(state: &JobState, s
   state.set_next_run_ms(None);
   if remove_from_heap {
     let mut inner = lock(&shard.inner);
-    if let Some((slot, _)) = inner.get_mut_by_id(state.id) {
+    if let Some((slot, j)) = inner.get_mut_by_id(state.id) {
+      if let JobBody::Repeat(rb) = &mut j.body {
+        rb.buffered_ticks.clear();
+      }
+      j.sync_pending_work();
       inner.heap_remove_slot(slot);
     }
   }
@@ -301,6 +342,8 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     (JobBody::After(..), Ok(_)) => false,
   };
   let draining = shard.sync.draining.load(Ordering::Acquire);
+  let (has_pending_work, is_paused, on_heap, has_buffered_tick) =
+    (job.has_pending_work(), job.state.is_paused(), job.heap_index != NONE_SLOT, matches!(&job.body, JobBody::Repeat(rb) if rb.buffered_tick));
   let evict_mask = match ctx.disposition {
     _ if draining || check_cancelled_or_disposed(&job.state, &job.ctx) => {
       draining.then(|| job.state.set_removal_reason(TimerRemovalReason::Drained));
@@ -308,22 +351,28 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
     }
     RepeatDisposition::Cancelled => Some(FLAG_CANCELLED | FLAG_FINISHED),
     RepeatDisposition::Stop => Some(FLAG_FINISHED),
-    _ if job.state.has_flag(FLAG_STOPPED) || should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false) => Some(FLAG_FINISHED),
+    _ if job.state.has_flag(FLAG_STOPPED)
+      || (if has_pending_work && matches!(ctx.mode, Ok(None)) {
+        job.state.has_reached_max_runs().then(|| job.state.set_removal_reason(TimerRemovalReason::MaxRuns)).is_some()
+      } else {
+        should_stop_repeat(&job.state, shard, Some(ctx.now_ms), false)
+      }) =>
+    {
+      Some(FLAG_FINISHED)
+    }
     _ => None,
   };
   if let Some(mask) = evict_mask {
     return FinishRepeatOutcome { driver_gen: None, should_notify: inner.idle_notify(), evicted: inner.terminal_evict_slot(slot, shard, mask), misfired: None, dropped_task };
   }
   let disp = ctx.disposition;
-  let (has_pending_work, is_paused, on_heap, has_buffered_tick) =
-    (job.has_pending_work(), job.state.is_paused(), job.heap_index != NONE_SLOT, matches!(&job.body, JobBody::Repeat(rb) if rb.buffered_tick));
   let times = (ctx.now, ctx.now_ms);
   let (mut driver_gen, mut should_notify, evicted, misfired) = match (disp, ctx.mode) {
     (RepeatDisposition::Backoff(delay, _), _) => {
       let (dg, notify, ev) = inner.apply_repeat_backoff_slot(shard, slot, times, delay, true);
       (dg, notify, ev, None)
     }
-    (_, Ok(_)) if is_paused => {
+    (_, Ok(Some(_))) if is_paused => {
       if let Some(j) = inner.get_slot_mut(slot) {
         if let JobBody::Repeat(rb) = &j.body
           && let RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) = &rb.spec
@@ -336,14 +385,14 @@ pub(in crate::service::scheduler) fn finish_repeat_locked(
       inner.heap_remove_slot(slot);
       (None, false, None, None)
     }
-    (_, Ok((dd, ct))) => inner.replan_repeat_slot(shard, slot, times, was_rescheduled, (dd, if ctx.was_cron_backoff { None } else { ct }), true),
-    (_, Err(_)) if has_buffered_tick && !is_paused => {
+    (_, Ok(Some((dd, ct)))) => inner.replan_repeat_slot(shard, slot, times, was_rescheduled, (dd, if ctx.was_cron_backoff { None } else { ct }), true),
+    (_, Ok(None) | Err(_)) if has_buffered_tick && !is_paused => {
       let (dg, notify, ev) = schedule_buffered_tick_locked(shard, inner, slot, ctx.now, ctx.now_ms);
       (dg, notify, ev, None)
     }
-    (_, Err(_)) if ctx.was_cron_backoff && !was_rescheduled && !is_paused => inner.replan_repeat_slot(shard, slot, times, false, (None, None), true),
-    (_, Err(_)) if !on_heap && !is_paused && !has_pending_work => (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None),
-    (_, Err(_)) => (None, false, None, None),
+    (_, Ok(None) | Err(_)) if ctx.was_cron_backoff && !was_rescheduled && !is_paused => inner.replan_repeat_slot(shard, slot, times, false, (None, None), !has_pending_work),
+    (_, Ok(None) | Err(_)) if !on_heap && !is_paused && !has_pending_work => (None, inner.idle_notify(), inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None),
+    (_, Ok(None) | Err(_)) => (None, false, None, None),
   };
   if evicted.is_none() && has_pending_work {
     inner.manual_triggers.push_back(state.id);
@@ -428,7 +477,7 @@ fn spawn_repeat_bg(sched: &Arc<Scheduler>, ctx: &Context, fut: impl Future<Outpu
   ctx.fiber().task(fut).ok().map(|tracked| sched.runtime.spawn(tracked));
 }
 
-type PendingRepeatKind = Option<(Option<Instant>, Option<i64>, u64)>;
+type PendingRepeatKind = Option<(Option<(Option<Instant>, Option<i64>)>, u64)>;
 pub(in crate::service::scheduler) struct PendingRepeatRun {
   pub(in crate::service::scheduler) state: Arc<JobState>,
   pub(in crate::service::scheduler) ctx: Context,
@@ -453,8 +502,8 @@ pub(in crate::service::scheduler) fn spawn_pending_repeat(sched: &Arc<Scheduler>
     let now = Instant::now();
     let now_ms = guard.sched.clock.now_ms_at(now);
     let disposition = eval_repeat_disposition(&task_ctx, &guard.state, run.label, run.run_number, (run.started_at, now), || now_ms, outcome);
-    if let Some((dd, ct, rg)) = run.kind {
-      finish_repeat_drained(&guard.sched, &guard.state, &FinishRepeatCtx { now, now_ms, resched_gen: rg, was_cron_backoff: run.was_cron_backoff, disposition, mode: Ok((dd, ct)) });
+    if let Some((replan, rg)) = run.kind {
+      finish_repeat_drained(&guard.sched, &guard.state, &FinishRepeatCtx { now, now_ms, resched_gen: rg, was_cron_backoff: run.was_cron_backoff, disposition, mode: Ok(replan) });
       guard.completed = true;
     } else {
       let eff_disp = if guard.state.has_reached_max_runs() {
@@ -632,7 +681,8 @@ pub(in crate::service::scheduler) fn post_allow_all_release_locked(shard: &Shard
       return schedule_buffered_tick_locked(shard, inner, slot, now, now_ms);
     }
   }
-  if active < job.state.max_concurrent_runs() && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
+  let can_dispatch_pending = active == 0 || (job.state.overlap_policy() == OverlapPolicy::AllowAll && active < job.state.max_concurrent_runs());
+  if can_dispatch_pending && job.has_pending_work() && !job.state.has_flag(FLAG_STOPPED) && !draining && !job.state.is_cancelled() {
     inner.manual_triggers.push_back(state.id);
     let dg = inner.ensure_driver_gen(shard);
     return (dg, dg.is_none() && inner.take_notify_token(), None);

@@ -728,6 +728,12 @@ impl Scheduler {
           } else {
             j.state.set_next_run_ms(None);
             j.state.set_removal_reason(TimerRemovalReason::Drained);
+            if let Some(jm) = inner.get_slot_mut(slot) {
+              if let JobBody::Repeat(rb) = &mut jm.body {
+                rb.buffered_ticks.clear();
+              }
+              jm.sync_pending_work();
+            }
             let _ = inner.heap_remove_slot(slot);
           }
         }

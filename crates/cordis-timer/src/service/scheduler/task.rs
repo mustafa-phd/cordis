@@ -369,12 +369,24 @@ pub(in crate::service) struct RepeatBody {
   pub(super) run_gen: u64,
   pub(super) active_cancel: Option<ActiveCancelHandle>,
   pub(super) buffered_tick: bool,
+  pub(super) buffered_ticks: VecDeque<i64>,
   pub(super) backfill_queue: VecDeque<BackfillEntry>,
 }
 
 impl RepeatBody {
   pub(super) fn new(spec: RepeatSpec, task: RepeatTaskFn) -> Self {
-    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None, buffered_tick: false, backfill_queue: VecDeque::new() }
+    Self {
+      spec,
+      task_fn: Some(task),
+      logical_deadline: None,
+      scheduled_ms: None,
+      resched_gen: 0,
+      run_gen: 0,
+      active_cancel: None,
+      buffered_tick: false,
+      buffered_ticks: VecDeque::new(),
+      backfill_queue: VecDeque::new(),
+    }
   }
   pub(super) fn cron_target(&self) -> Option<i64> {
     match &self.spec {
@@ -383,7 +395,7 @@ impl RepeatBody {
     }
   }
   pub(super) fn next_dispatch_policy(&self, default_policy: OverlapPolicy, pending_triggers: u32) -> OverlapPolicy {
-    if pending_triggers == 0 { self.backfill_queue.front().map_or(default_policy, |e| e.overlap) } else { default_policy }
+    if pending_triggers == 0 && self.buffered_ticks.is_empty() { self.backfill_queue.front().map_or(default_policy, |e| e.overlap) } else { default_policy }
   }
   pub(super) fn can_dispatch(&self, policy: OverlapPolicy) -> bool {
     self.task_fn.is_some() || (policy == OverlapPolicy::CancelOther && self.active_cancel.is_some())
@@ -407,7 +419,7 @@ pub(super) fn validate_job_options(options: &mut JobOptions) -> Result<(), Sched
   ensure!(options.start_at_ms.zip(options.end_at_ms).is_none_or(|(s, e)| s <= e), ScheduleError::InvalidWindow);
   ensure!(!options.run_timeout.is_some_and(|d| d.is_zero()), ScheduleError::InvalidTimeout);
   ensure!(options.max_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);
-  ensure!(options.max_concurrent_runs != Some(0) && options.max_pending_triggers != Some(0), ScheduleError::InvalidConcurrencyLimit);
+  ensure!(options.max_concurrent_runs != Some(0) && options.max_pending_triggers != Some(0) && options.max_buffered_runs != Some(0), ScheduleError::InvalidConcurrencyLimit);
   ensure!(
     !matches!(options.failure_policy, Some(FailurePolicy::Backoff { initial_delay, max_delay, multiplier }) if initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0),
     ScheduleError::InvalidFailurePolicy

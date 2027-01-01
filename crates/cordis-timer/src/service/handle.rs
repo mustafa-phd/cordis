@@ -1,7 +1,7 @@
 use super::scheduler::{FiberKey, JobBody, Scheduler, Shard};
 use super::types::{
-  BackfillOutcome, BackfillRequest, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy,
-  OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
+  BackfillOutcome, BackfillRequest, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions,
+  JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
 };
 use crate::ExclusionCalendar;
 #[cfg(feature = "cron-tz")]
@@ -292,6 +292,7 @@ impl JobState {
     pub(super) cancel_grace_period -> Option<Duration>: |s| s.with_opts(|o| o.cancel_grace_period).flatten(),
     pub(super) max_concurrent_runs -> usize: |s| s.with_opts(|o| o.max_concurrent_runs).flatten().unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS),
     pub(super) max_pending_triggers -> u32: |s| s.with_opts(|o| o.max_pending_triggers).flatten().unwrap_or(DEFAULT_MAX_PENDING_TRIGGERS),
+    pub(super) max_buffered_runs -> usize: |s| s.with_opts(|o| o.max_buffered_runs).flatten().unwrap_or(DEFAULT_MAX_BUFFERED_RUNS),
     pub(super) misfire_threshold -> Duration: |s| s.with_opts(|o| o.misfire_threshold).flatten().unwrap_or(DEFAULT_MISFIRE_THRESHOLD),
     pub(super) priority -> i32: |s| s.with_opts(|o| o.priority).flatten().unwrap_or(DEFAULT_PRIORITY),
   );
@@ -305,7 +306,7 @@ impl JobState {
   }
   #[inline]
   pub(super) fn defers_schedule_while_running(&self, flags: u8) -> bool {
-    flags & FLAG_RUNNING != 0 && (matches!(self.kind(), TimerKind::After | TimerKind::At) || matches!(self.overlap_policy(), OverlapPolicy::Skip | OverlapPolicy::BufferOne))
+    flags & FLAG_RUNNING != 0 && (matches!(self.kind(), TimerKind::After | TimerKind::At | TimerKind::FixedDelay) || matches!(self.overlap_policy(), OverlapPolicy::Skip | OverlapPolicy::BufferOne))
   }
   #[inline]
   pub(super) fn set_removal_reason(&self, reason: TimerRemovalReason) {
@@ -385,6 +386,7 @@ impl TimerHandle {
     cancel_grace_period => cancel_grace_period: Duration,
     max_concurrent_runs => max_concurrent_runs: usize,
     max_pending_triggers => max_pending_triggers: u32,
+    max_buffered_runs => max_buffered_runs: usize,
     #[cfg(feature = "cron-tz")]
     dst_policy => dst_policy: DstPolicy,
   );
