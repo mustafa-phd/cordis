@@ -45,6 +45,7 @@ fn exec_leaf_cold<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, budget: &
       if let Some(nonce) = env.nonce {
         let need = 9 + nonce.len();
         budget.charge_alloc(need, SourceSpan::default())?;
+        budget.charge_output(need, SourceSpan::default())?;
         buf.reserve(need);
         buf.push_str(" nonce=\"");
         buf.push_str(nonce);
@@ -91,7 +92,10 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
     ExecOp::StaticHtml(span) => {
       (!FAST).then(|| budget.charge_fuel(1, SourceSpan::default())).transpose()?;
       if span.1 > 0 {
-        (!FAST).then(|| budget.charge_alloc(span.1 as usize, SourceSpan::default())).transpose()?;
+        if !FAST {
+          budget.charge_alloc(span.1 as usize, SourceSpan::default())?;
+          budget.charge_output(span.1 as usize, SourceSpan::default())?;
+        }
         buf.push_str(prog.pool_str(span));
       }
     }
@@ -132,12 +136,14 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
       };
       if let Some(TemplateValue::String(s)) = val
         && (FAST || budget.try_commit_batch(2, 0, 1))
-        && s.len().saturating_mul(6) <= budget.alloc_remaining
+        && s.len().saturating_mul(6) <= budget.alloc_remaining.min(budget.output_remaining)
       {
         if !s.is_empty() {
           let before = buf.len();
           write_escaped_text(s, buf);
-          budget.alloc_remaining -= buf.len() - before;
+          let written = buf.len() - before;
+          budget.alloc_remaining -= written;
+          budget.sub_output_unchecked(written);
         }
         return Ok(());
       }
@@ -214,15 +220,24 @@ fn slice_pool(pool: &str, (off, len): (u32, u32)) -> &str {
 }
 
 #[inline(always)]
-fn push_i64_alloc(n: i64, ctx: Option<EscapeContext>, buf: &mut String, alloc_rem: &mut usize) -> bool {
+fn sync_rem_to_budget(budget: &mut VmBudget, rem: (usize, usize)) {
+  budget.alloc_remaining = rem.0;
+  if budget.max_output_bytes.is_some() {
+    budget.output_remaining = rem.1;
+  }
+}
+
+#[inline(always)]
+fn push_i64_alloc(n: i64, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut (usize, usize)) -> bool {
   let mut ibuf = [0u8; 21];
   if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut ibuf)) {
     let quote = ctx == Some(EscapeContext::AttrUnquoted);
     let need = s.len() + usize::from(quote) * 2;
-    if need > *alloc_rem {
+    if need > rem.0.min(rem.1) {
       return false;
     }
-    *alloc_rem -= need;
+    rem.0 -= need;
+    rem.1 -= need;
     if quote {
       buf.push('"');
     }
@@ -236,11 +251,11 @@ fn push_i64_alloc(n: i64, ctx: Option<EscapeContext>, buf: &mut String, alloc_re
 
 #[cold]
 #[inline(never)]
-fn straight_line_fallback(op: ExecOp, st: &mut StraightLine<'_, '_>, alloc_rem: &mut usize) -> Result<(), TemplateError> {
-  st.budget.alloc_remaining = *alloc_rem;
+fn straight_line_fallback(op: ExecOp, st: &mut StraightLine<'_, '_>, rem: &mut (usize, usize)) -> Result<(), TemplateError> {
+  sync_rem_to_budget(st.budget, *rem);
   let lctx = LeafCtx { prog: st.prog, env: st.env, hosts: st.hosts, raw_attr: false };
   let res = exec_leaf_op::<true>(op, lctx, st.budget, st.buf, st.tag_has_nonce);
-  *alloc_rem = st.budget.alloc_remaining;
+  *rem = (st.budget.alloc_remaining, st.budget.output_remaining);
   res
 }
 
@@ -255,47 +270,54 @@ fn eval_prop_field_text<'a>(props: super::super::Props<'a>, prop_schema: Option<
 }
 
 #[inline(always)]
-fn write_map_field_fast(m: &std::collections::BTreeMap<String, TemplateValue>, field: &str, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut usize) -> Option<bool> {
+fn write_map_field_fast(m: &std::collections::BTreeMap<String, TemplateValue>, field: &str, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut (usize, usize)) -> bool {
+  let lim = rem.0.min(rem.1);
   match m.get(field) {
     Some(TemplateValue::String(s)) => match ctx {
-      Some(EscapeContext::Text) if s.len().saturating_mul(6) <= *rem => {
+      Some(EscapeContext::Text) if s.len().saturating_mul(6) <= lim => {
         if !s.is_empty() {
           let before = buf.len();
           write_escaped_text(s, buf);
-          *rem -= buf.len() - before;
+          let written = buf.len() - before;
+          rem.0 -= written;
+          rem.1 -= written;
         }
-        Some(true)
+        true
       }
-      Some(EscapeContext::AttrQuoted) if s.len().saturating_mul(6) <= *rem => {
+      Some(EscapeContext::AttrQuoted) if s.len().saturating_mul(6) <= lim => {
         if !s.is_empty() {
           let before = buf.len();
           write_escaped_attr(s, buf);
-          *rem -= buf.len() - before;
+          let written = buf.len() - before;
+          rem.0 -= written;
+          rem.1 -= written;
         }
-        Some(true)
+        true
       }
       Some(EscapeContext::UrlAttr)
-        if s.len() <= 64 && s.len().saturating_mul(6) <= *rem && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) =>
+        if s.len() <= 64 && s.len().saturating_mul(6) <= lim && (s.starts_with("https://") || s.starts_with("http://")) && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) =>
       {
         let before = buf.len();
         write_escaped_attr(s, buf);
-        *rem -= buf.len() - before;
-        Some(true)
+        let written = buf.len() - before;
+        rem.0 -= written;
+        rem.1 -= written;
+        true
       }
-      _ => None,
+      _ => false,
     },
-    Some(TemplateValue::Int(n)) => Some(push_i64_alloc(*n, ctx, buf, rem)),
-    None if ctx != Some(EscapeContext::AttrUnquoted) => Some(true),
-    _ => None,
+    Some(TemplateValue::Int(n)) => push_i64_alloc(*n, ctx, buf, rem),
+    None if ctx != Some(EscapeContext::AttrUnquoted) => true,
+    _ => false,
   }
 }
 
 #[inline]
 pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) -> Result<(), TemplateError> {
   let pv = st.prog.view();
-  let (prog, pool, env) = (st.prog, st.pool, st.env);
+  let (pool, env) = (st.pool, st.env);
   let (slot_slice, ternaries, prop_names) = (env.slots, pv.ternaries, pv.prop_names);
-  let mut rem = st.budget.alloc_remaining;
+  let mut rem = (st.budget.alloc_remaining, st.budget.output_remaining);
   for &op in ops {
     match op {
       ExecOp::StaticHtml(span) => {
@@ -303,30 +325,24 @@ pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) 
           st.buf.push_str(slice_pool(pool, span));
         }
       }
-      ExecOp::WriteLocalField { slot, field, ctx, span } => {
+      ExecOp::WriteLocalField { slot, field, ctx, .. } => {
         if let SlotVal::Ref(TemplateValue::Map(m)) = slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty)
-          && let Some(ok) = write_map_field_fast(m, slice_pool(pool, field), ctx, st.buf, &mut rem)
+          && write_map_field_fast(m, slice_pool(pool, field), ctx, st.buf, &mut rem)
         {
-          if ok {
-            continue;
-          }
-          st.budget.alloc_remaining = rem;
-          return st.budget.alloc_exceeded(prog.span(span));
+          continue;
         }
         straight_line_fallback(op, st, &mut rem)?;
       }
-      ExecOp::WriteLocalAddInt { slot, imm, ctx, span, .. } => {
+      ExecOp::WriteLocalAddInt { slot, imm, ctx, .. } => {
         let fast_int = match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
           SlotVal::Int(n) => Some(n),
           SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
           _ => None,
         };
-        if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
-          if push_i64_alloc(sum, ctx, st.buf, &mut rem) {
-            continue;
-          }
-          st.budget.alloc_remaining = rem;
-          return st.budget.alloc_exceeded(prog.span(span));
+        if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm)))
+          && push_i64_alloc(sum, ctx, st.buf, &mut rem)
+        {
+          continue;
         }
         straight_line_fallback(op, st, &mut rem)?;
       }
@@ -337,26 +353,27 @@ pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) 
         {
           let truthy = m.get(slice_pool(pool, t.field)).is_some_and(TemplateValue::is_truthy);
           let chosen = slice_pool(pool, if truthy { t.then_str } else { t.else_str });
-          if !chosen.is_empty() {
-            if chosen.len() > rem {
-              st.budget.alloc_remaining = rem;
-              return st.budget.alloc_exceeded(prog.span(t.span));
+          if chosen.len() <= rem.0.min(rem.1) {
+            if !chosen.is_empty() {
+              rem.0 -= chosen.len();
+              rem.1 -= chosen.len();
+              st.buf.push_str(chosen);
             }
-            rem -= chosen.len();
-            st.buf.push_str(chosen);
+            continue;
           }
-          continue;
         }
         straight_line_fallback(op, st, &mut rem)?;
       }
       ExecOp::WriteRef { target: SimpleRef::PropField(idx, check_props_key), ctx: Some(EscapeContext::Text), .. } => {
         if let Some(s) = eval_prop_field_text(env.props, env.prop_schema, slice_pool(pool, prop_names[idx as usize]), check_props_key)
-          && s.len().saturating_mul(6) <= rem
+          && s.len().saturating_mul(6) <= rem.0.min(rem.1)
         {
           if !s.is_empty() {
             let before = st.buf.len();
             write_escaped_text(s, st.buf);
-            rem -= st.buf.len() - before;
+            let written = st.buf.len() - before;
+            rem.0 -= written;
+            rem.1 -= written;
           }
           continue;
         }
@@ -365,7 +382,7 @@ pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) 
       other => straight_line_fallback(other, st, &mut rem)?,
     }
   }
-  st.budget.alloc_remaining = rem;
+  sync_rem_to_budget(st.budget, rem);
   Ok(())
 }
 
@@ -374,7 +391,7 @@ pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) 
 #[allow(clippy::too_many_arguments)]
 fn loop_straight_line_fallback<'a, 's>(
   op: ExecOp, prog: &'a ExecProgram, base_env: &EvalEnv<'a, 's>, slot_buf: &mut [SlotVal<'s>], item_bind: Option<(usize, &'s TemplateValue)>, idx_bind: Option<(usize, i64)>, hosts: HostLookup<'a>,
-  budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool, alloc_rem: &mut usize,
+  budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool, rem: &mut (usize, usize),
 ) -> Result<(), TemplateError> {
   if let Some((s, v)) = idx_bind {
     slot_buf[s] = SlotVal::Int(v);
@@ -383,10 +400,10 @@ fn loop_straight_line_fallback<'a, 's>(
     slot_buf[s] = SlotVal::Ref(v);
   }
   let iter_env = EvalEnv { props: base_env.props, prop_schema: base_env.prop_schema, slots: slot_buf, nonce: base_env.nonce, require_nonce: base_env.require_nonce };
-  budget.alloc_remaining = *alloc_rem;
+  sync_rem_to_budget(budget, *rem);
   let lctx = LeafCtx { prog, env: &iter_env, hosts, raw_attr: false };
   let res = exec_leaf_op::<true>(op, lctx, budget, buf, tag_has_nonce);
-  *alloc_rem = budget.alloc_remaining;
+  *rem = (budget.alloc_remaining, budget.output_remaining);
   res
 }
 
@@ -398,7 +415,7 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
 ) -> Result<(), TemplateError> {
   let pv = prog.view();
   let (pool, ternaries, prop_names) = (prog.pool(), pv.ternaries, pv.prop_names);
-  let mut rem = budget.alloc_remaining;
+  let mut rem = (budget.alloc_remaining, budget.output_remaining);
   let mut idx = start_idx;
   let first_before = if slice.len() >= 16 { Some(buf.len()) } else { None };
   for (iter_n, elem) in slice.iter().enumerate() {
@@ -406,7 +423,7 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
       && let Some(b0) = first_before
     {
       let row_bytes = buf.len().saturating_sub(b0);
-      let want = row_bytes.saturating_mul(slice.len() - 1).min(budget.limits.max_allocations);
+      let want = row_bytes.saturating_mul(slice.len() - 1).min(budget.limits.max_allocations).min(rem.1);
       if buf.capacity().saturating_sub(buf.len()) < want {
         buf.reserve(want);
       }
@@ -421,7 +438,7 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
           }
           continue;
         }
-        ExecOp::WriteLocalField { slot, field, ctx, span } => {
+        ExecOp::WriteLocalField { slot, field, ctx, .. } => {
           let map_opt = if item_slot == Some(slot) {
             elem_map
           } else if idx_slot == Some(slot) {
@@ -432,16 +449,12 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
             None
           };
           if let Some(m) = map_opt
-            && let Some(ok) = write_map_field_fast(m, slice_pool(pool, field), ctx, buf, &mut rem)
+            && write_map_field_fast(m, slice_pool(pool, field), ctx, buf, &mut rem)
           {
-            if ok {
-              continue;
-            }
-            budget.alloc_remaining = rem;
-            return budget.alloc_exceeded(prog.span(span));
+            continue;
           }
         }
-        ExecOp::WriteLocalAddInt { slot, imm, ctx, span, .. } => {
+        ExecOp::WriteLocalAddInt { slot, imm, ctx, .. } => {
           let fast_int = if idx_slot == Some(slot) {
             Some(idx_val)
           } else if item_slot == Some(slot) {
@@ -453,12 +466,10 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
               _ => None,
             }
           };
-          if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
-            if push_i64_alloc(sum, ctx, buf, &mut rem) {
-              continue;
-            }
-            budget.alloc_remaining = rem;
-            return budget.alloc_exceeded(prog.span(span));
+          if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm)))
+            && push_i64_alloc(sum, ctx, buf, &mut rem)
+          {
+            continue;
           }
         }
         ExecOp::WriteLocalFieldTernary(tidx) => {
@@ -476,26 +487,27 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
             if let Some(m) = map_opt {
               let truthy = m.get(slice_pool(pool, t.field)).is_some_and(TemplateValue::is_truthy);
               let chosen = slice_pool(pool, if truthy { t.then_str } else { t.else_str });
-              if !chosen.is_empty() {
-                if chosen.len() > rem {
-                  budget.alloc_remaining = rem;
-                  return budget.alloc_exceeded(prog.span(t.span));
+              if chosen.len() <= rem.0.min(rem.1) {
+                if !chosen.is_empty() {
+                  rem.0 -= chosen.len();
+                  rem.1 -= chosen.len();
+                  buf.push_str(chosen);
                 }
-                rem -= chosen.len();
-                buf.push_str(chosen);
+                continue;
               }
-              continue;
             }
           }
         }
         ExecOp::WriteRef { target: SimpleRef::PropField(pidx, check_props_key), ctx: Some(EscapeContext::Text), .. } => {
           if let Some(s) = eval_prop_field_text(base_env.props, base_env.prop_schema, slice_pool(pool, prop_names[pidx as usize]), check_props_key)
-            && s.len().saturating_mul(6) <= rem
+            && s.len().saturating_mul(6) <= rem.0.min(rem.1)
           {
             if !s.is_empty() {
               let before = buf.len();
               write_escaped_text(s, buf);
-              rem -= buf.len() - before;
+              let written = buf.len() - before;
+              rem.0 -= written;
+              rem.1 -= written;
             }
             continue;
           }
@@ -505,12 +517,12 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
       if let Err(err) =
         loop_straight_line_fallback(op, prog, base_env, slot_buf, item_slot.map(|s| (s as usize, elem)), idx_slot.map(|s| (s as usize, idx_val)), hosts, budget, buf, tag_has_nonce, &mut rem)
       {
-        budget.alloc_remaining = rem;
+        sync_rem_to_budget(budget, rem);
         return Err(err);
       }
     }
     idx += 1;
   }
-  budget.alloc_remaining = rem;
+  sync_rem_to_budget(budget, rem);
   Ok(())
 }

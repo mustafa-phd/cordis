@@ -6013,3 +6013,122 @@ fn flat_plan_enforces_max_output_bytes_across_static_raw_escaped_and_zero_limits
     assert_eq!(zero_errs.load(Ordering::SeqCst), expected_calls);
   }
 }
+
+#[tokio::test]
+async fn incremental_max_output_bytes_enforced_in_loops_components_stream_and_flat_plan() {
+  use futures_util::StreamExt as _;
+
+  // 1. {#each} loop with host counter aborts early instead of running all 300 iterations.
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_cl = Arc::clone(&calls);
+  let err_calls = Arc::new(AtomicUsize::new(0));
+  let err_calls_cl = Arc::clone(&err_calls);
+  let mut opts = no_nonce_opts().with_on_error(move |_| {
+    err_calls_cl.fetch_add(1, Ordering::SeqCst);
+  });
+  opts.max_output_bytes = Some(64);
+  let mut ctx = RenderContext::new().with_options(opts);
+  ctx.hosts = Arc::new(cordis_template::HostRegistry::from([(
+    "emit".into(),
+    cordis_template::HostEntry::Slice(Arc::new(move |_| {
+      calls_cl.fetch_add(1, Ordering::SeqCst);
+      Ok(TemplateValue::String("x".repeat(100)))
+    })),
+  )]));
+  let items: Vec<TemplateValue> = (0..300).map(TemplateValue::Int).collect();
+  let loop_props = props([("items", TemplateValue::List(items))]);
+  let host_loop_tpl = compile("<ul>{#each items as item}<li>{emit(item)}</li>{/each}</ul>");
+  let err = cordis_template::render_to_string(&host_loop_tpl, &loop_props, &ctx).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes (64)")), "got {err:?}");
+  assert!(calls.load(Ordering::SeqCst) <= 2, "expected early abort, ran {} iterations", calls.load(Ordering::SeqCst));
+  assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+
+  // 2. Straight-line batched {#each} loop enforces exact boundary and rejects overflow.
+  let map_items: Vec<TemplateValue> = (0..6).map(|_| TemplateValue::Map([("name".to_owned(), TemplateValue::String("a".into()))].into_iter().collect())).collect();
+  let batch_tpl = compile("{#each items as item}<li>{item.name}</li>{/each}");
+  let batch_props = props([("items", TemplateValue::List(map_items))]);
+  let exact_ctx = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(60)));
+  assert_eq!(cordis_template::render_to_string(&batch_tpl, &batch_props, &exact_ctx).unwrap().len(), 60);
+  let under_ctx = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(59)));
+  let under_err = cordis_template::render_to_string(&batch_tpl, &batch_props, &under_ctx).unwrap_err();
+  assert!(matches!(under_err, TemplateError::Render(ref m) if m.contains("max_output_bytes (59)")), "got {under_err:?}");
+
+  // 3. Nested components in a loop abort early, multi-use slots charge on reuse, and eval_buffered attrs do not double-charge.
+  let comp_calls = Arc::new(AtomicUsize::new(0));
+  let comp_calls_cl = Arc::clone(&comp_calls);
+  let mut comps = cordis_template::ComponentLibrary::new();
+  comps.insert("Row".into(), Arc::new(compile("<p>{row()}</p>")));
+  comps.insert("Twice".into(), Arc::new(compile("<slot /><slot />")));
+  let mut comp_ctx = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(64)));
+  comp_ctx.hosts = Arc::new(cordis_template::HostRegistry::from([(
+    "row".into(),
+    cordis_template::HostEntry::Slice(Arc::new(move |_| {
+      comp_calls_cl.fetch_add(1, Ordering::SeqCst);
+      Ok(TemplateValue::String("y".repeat(80)))
+    })),
+  )]));
+  comp_ctx.components = Arc::new(comps);
+  let nested_tpl = compile("{#each items as _}<Row />{/each}");
+  let nested_err = cordis_template::render_to_string(&nested_tpl, &loop_props, &comp_ctx).unwrap_err();
+  assert!(matches!(nested_err, TemplateError::Render(ref m) if m.contains("max_output_bytes (64)")), "got {nested_err:?}");
+  assert!(comp_calls.load(Ordering::SeqCst) <= 2, "nested component loop ran {} times", comp_calls.load(Ordering::SeqCst));
+
+  let twice_tpl = compile("<Twice><b>1234567890123</b></Twice>");
+  let twice_exact = comp_ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(40)));
+  assert_eq!(cordis_template::render_to_string(&twice_tpl, &HashMap::new(), &twice_exact).unwrap().len(), 40);
+  let twice_under = comp_ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(39)));
+  assert!(matches!(cordis_template::render_to_string(&twice_tpl, &HashMap::new(), &twice_under), Err(TemplateError::Render(ref m)) if m.contains("max_output_bytes (39)")));
+
+  let attr_tpl = compile(r#"<a href="https://example.com/{path}">x</a>"#);
+  let attr_props = props([("path", "docs/guide".into())]);
+  let attr_out = cordis_template::render_to_string(&attr_tpl, &attr_props, &RenderContext::new().with_options(no_nonce_opts())).unwrap();
+  let attr_exact = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(attr_out.len())));
+  assert_eq!(cordis_template::render_to_string(&attr_tpl, &attr_props, &attr_exact).unwrap(), attr_out);
+  let attr_under = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(attr_out.len() - 1)));
+  assert!(matches!(cordis_template::render_to_string(&attr_tpl, &attr_props, &attr_under), Err(TemplateError::Render(ref m)) if m.contains("max_output_bytes")));
+
+  // 4. render_stream aborts early without running excess iterations and fires shell/error hooks.
+  calls.store(0, Ordering::SeqCst);
+  let shell_errs = Arc::new(AtomicUsize::new(0));
+  let stream_errs = Arc::new(AtomicUsize::new(0));
+  let (shell_cl, stream_cl) = (Arc::clone(&shell_errs), Arc::clone(&stream_errs));
+  let stream_opts = no_nonce_opts()
+    .with_max_output_bytes(Some(64))
+    .with_on_shell_error(move |_| {
+      shell_cl.fetch_add(1, Ordering::SeqCst);
+    })
+    .with_on_error(move |_| {
+      stream_cl.fetch_add(1, Ordering::SeqCst);
+    });
+  let stream_ctx = ctx.with_options(stream_opts);
+  let mut stream = render_stream(&host_loop_tpl, &loop_props, &stream_ctx).unwrap();
+  assert!(calls.load(Ordering::SeqCst) <= 2, "render_stream ran {} iterations", calls.load(Ordering::SeqCst));
+  assert_eq!(shell_errs.load(Ordering::SeqCst), 1);
+  let item = stream.next().await.expect("expected stream limit error");
+  assert!(matches!(item, Err(TemplateError::Render(ref m)) if m.contains("max output bytes")), "got {item:?}");
+  assert_eq!(stream_errs.load(Ordering::SeqCst), 1);
+
+  // 5. FlatPlan::try_render bounds entity-heavy strings incrementally without over-expanding.
+  let flat_errs = Arc::new(AtomicUsize::new(0));
+  let flat_errs_cl = Arc::clone(&flat_errs);
+  let flat_opts = no_nonce_opts().with_max_output_bytes(Some(44)).with_on_error(move |_| {
+    flat_errs_cl.fetch_add(1, Ordering::SeqCst);
+  });
+  let svc = TemplateService::with_config(TemplateConfig { render_options: flat_opts, ..TemplateConfig::default() });
+  register_templates(&svc, &["child.cordis", "<span>{msg}</span>", "page.cordis", "---\nimport Child from './child.cordis';\n---\n<div><Child msg={msg} /></div>"]);
+  for _ in 0..2 {
+    assert_eq!(svc.render("page.cordis", &props([("msg", "&&&&".into())])).unwrap().html, "<div><span>&amp;&amp;&amp;&amp;</span></div>");
+  }
+  assert_eq!(flat_errs.load(Ordering::SeqCst), 0);
+  let over_ent = svc.render("page.cordis", &props([("msg", "<>&<>".into())])).unwrap_err();
+  assert!(matches!(over_ent, TemplateError::Render(ref m) if m.contains("max_output_bytes (44)")), "got {over_ent:?}");
+  assert_eq!(flat_errs.load(Ordering::SeqCst), 1);
+
+  let svc_med = TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts().with_max_output_bytes(Some(200)), ..TemplateConfig::default() });
+  register_templates(&svc_med, &["child.cordis", "<span>{msg}</span>", "page.cordis", "---\nimport Child from './child.cordis';\n---\n<div><Child msg={msg} /></div>"]);
+  for _ in 0..2 {
+    assert_eq!(svc_med.render("page.cordis", &props([("msg", "ok".into())])).unwrap().html, "<div><span>ok</span></div>");
+  }
+  let raw_fits_escaped_overflows = svc_med.render("page.cordis", &props([("msg", "&".repeat(150).into())])).unwrap_err();
+  assert!(matches!(raw_fits_escaped_overflows, TemplateError::Render(ref m) if m.contains("max_output_bytes (200)")), "got {raw_fits_escaped_overflows:?}");
+}
