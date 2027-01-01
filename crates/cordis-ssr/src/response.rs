@@ -641,6 +641,36 @@ type ErrorObserver = DebugFn<dyn Fn(&SsrError) + Send + Sync>;
 type ErrorDigestObserver = DebugFn<dyn Fn(&SsrError) -> Option<String> + Send + Sync>;
 type LifecycleObserver = DebugFn<dyn Fn() + Send + Sync>;
 type NonceGenerator = DebugFn<dyn Fn() -> Result<String, SsrError> + Send + Sync>;
+/// Descriptor for an external bootstrap script or ES module emitted at the end of an SSR document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootstrapScript {
+  pub src: String,
+  pub integrity: Option<String>,
+  pub crossorigin: Option<String>,
+}
+impl BootstrapScript {
+  pub fn new(src: impl Into<String>) -> Self {
+    Self { src: src.into(), integrity: None, crossorigin: None }
+  }
+  pub fn with_integrity(mut self, integrity: impl Into<String>) -> Self {
+    self.integrity = Some(integrity.into());
+    self
+  }
+  pub fn with_crossorigin(mut self, crossorigin: impl Into<String>) -> Self {
+    self.crossorigin = Some(crossorigin.into());
+    self
+  }
+}
+impl From<String> for BootstrapScript {
+  fn from(src: String) -> Self {
+    Self::new(src)
+  }
+}
+impl From<&str> for BootstrapScript {
+  fn from(src: &str) -> Self {
+    Self::new(src)
+  }
+}
 #[derive(Clone, Debug)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
@@ -665,8 +695,9 @@ pub struct RenderOptions {
   pub response: ResponseMeta,
   pub emit_link_headers: bool,
   pub bootstrap_script_content: Option<String>,
-  pub bootstrap_scripts: Vec<String>,
-  pub bootstrap_modules: Vec<String>,
+  pub bootstrap_scripts: Vec<BootstrapScript>,
+  pub bootstrap_modules: Vec<BootstrapScript>,
+  pub import_map: Option<String>,
   pub identifier_prefix: Option<String>,
 }
 impl Default for RenderOptions {
@@ -696,6 +727,7 @@ impl Default for RenderOptions {
       bootstrap_script_content: None,
       bootstrap_scripts: Vec::new(),
       bootstrap_modules: Vec::new(),
+      import_map: None,
       identifier_prefix: None,
     }
   }
@@ -707,8 +739,8 @@ macro_rules! opt_builders {
   (some $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
     $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(v.into()); self } )*
   };
-  (iter_str $( $m:ident : $f:ident ),* $(,)?) => {
-    $( pub fn $m(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self { self.$f = v.into_iter().map(Into::into).collect(); self } )*
+  (iter_into $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
+    $( pub fn $m(mut self, v: impl IntoIterator<Item = impl Into<$t>>) -> Self { self.$f = v.into_iter().map(Into::into).collect(); self } )*
   };
   (cb $( $m:ident : $f:ident : $t:ty ),* $(,)?) => {
     $( pub fn $m(mut self, v: $t) -> Self { self.$f = Some(DebugFn(Arc::new(v))); self } )*
@@ -729,7 +761,10 @@ impl RenderOptions {
   }
   #[inline]
   pub fn has_bootstrap(&self) -> bool {
-    self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty()) || !self.bootstrap_scripts.is_empty() || !self.bootstrap_modules.is_empty()
+    self.bootstrap_script_content.as_deref().is_some_and(|s| !s.is_empty())
+      || self.import_map.as_deref().is_some_and(|s| !s.trim().is_empty())
+      || !self.bootstrap_scripts.is_empty()
+      || !self.bootstrap_modules.is_empty()
   }
   #[inline]
   pub fn validate_nonce(&self) -> Result<Option<&str>, SsrError> {
@@ -752,11 +787,12 @@ impl RenderOptions {
     with_nonce: nonce: impl Into<String>,
     with_abort_signal: abort_signal: AbortSignal,
     with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
+    with_import_map: import_map: impl Into<String>,
     with_identifier_prefix: identifier_prefix: impl Into<String>,
   );
-  opt_builders!(iter_str
-    with_bootstrap_scripts: bootstrap_scripts,
-    with_bootstrap_modules: bootstrap_modules,
+  opt_builders!(iter_into
+    with_bootstrap_scripts: bootstrap_scripts: BootstrapScript,
+    with_bootstrap_modules: bootstrap_modules: BootstrapScript,
   );
   opt_builders!(cb
     with_nonce_generator: nonce_generator: impl Fn() -> Result<String, SsrError> + Send + Sync + 'static,

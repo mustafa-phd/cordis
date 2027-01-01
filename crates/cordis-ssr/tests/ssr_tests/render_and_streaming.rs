@@ -11256,3 +11256,148 @@ async fn render_to_string_response_meta_skips_nomodule_and_non_js_script_preload
     vec!["</assets/classic.js>; rel=preload; as=script".to_owned(), "</assets/params.js>; rel=preload; as=script".to_owned(), "</assets/app.js>; rel=modulepreload".to_owned(),]
   );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_script_sri_crossorigin_import_map_modes_and_link_headers() {
+  let sha256 = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+  let sha384 = "sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC";
+  let sha512 = "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+  let multi_sri = format!("{sha256} {sha384}");
+  let import_map = r#"{"imports":{"app":"/assets/app.mjs","lib":"/assets/lib.mjs"},"scopes":{"/admin/":{"lib":"/assets/admin-lib.mjs"}}}"#;
+
+  // 1. Descriptor constructors, From impls, and has_bootstrap with empty/whitespace/non-empty import_map.
+  assert_eq!(BootstrapScript::from("/a.js"), BootstrapScript::new("/a.js"));
+  assert_eq!(BootstrapScript::from("/a.js".to_owned()), BootstrapScript::new("/a.js"));
+  assert!(!RenderOptions::new().with_import_map("").has_bootstrap());
+  assert!(!RenderOptions::new().with_import_map("  \n\t  ").has_bootstrap());
+  assert!(RenderOptions::new().with_import_map("{}").has_bootstrap());
+
+  let make_opts = |mode: StreamingMode, meta: ResponseMeta| {
+    RenderOptions::new()
+      .with_nonce("sriNonce12345678")
+      .with_streaming_mode(mode)
+      .with_response_meta(meta)
+      .with_import_map(import_map)
+      .with_bootstrap_script_content("window.__BOOT__=1;")
+      .with_bootstrap_scripts([
+        BootstrapScript::new("/assets/runtime.js").with_integrity(multi_sri.clone()).with_crossorigin("anonymous"),
+        BootstrapScript::new("/assets/bare.js").with_crossorigin(""),
+      ])
+      .with_bootstrap_modules([BootstrapScript::new("/assets/entry.mjs").with_integrity(sha512).with_crossorigin("use-credentials")])
+  };
+
+  let expected_import_map = format!(r#"<script nonce="sriNonce12345678" type="importmap">{import_map}</script>"#);
+  let expected_inline = r#"<script nonce="sriNonce12345678">window.__BOOT__=1;</script>"#;
+  let expected_s1 = format!(r#"<script nonce="sriNonce12345678" src="/assets/runtime.js" integrity="{multi_sri}" crossorigin="anonymous" async></script>"#);
+  let expected_s2 = r#"<script nonce="sriNonce12345678" src="/assets/bare.js" crossorigin async></script>"#;
+  let expected_m1 = format!(r#"<script nonce="sriNonce12345678" type="module" src="/assets/entry.mjs" integrity="{sha512}" crossorigin="use-credentials" async></script>"#);
+  let expected_links = vec![
+    "</assets/runtime.js>; rel=preload; as=script; crossorigin=anonymous".to_owned(),
+    "</assets/bare.js>; rel=preload; as=script; crossorigin".to_owned(),
+    "</assets/entry.mjs>; rel=modulepreload; crossorigin=use-credentials".to_owned(),
+  ];
+
+  let assert_order_and_links = |label: &str, html: &str, links: &[String]| {
+    let p_map = html.find(&expected_import_map).unwrap_or_else(|| panic!("{label}: missing importmap in {html}"));
+    let p_inline = html.find(expected_inline).unwrap_or_else(|| panic!("{label}: missing inline in {html}"));
+    let p_s1 = html.find(&expected_s1).unwrap_or_else(|| panic!("{label}: missing s1 in {html}"));
+    let p_s2 = html.find(expected_s2).unwrap_or_else(|| panic!("{label}: missing s2 in {html}"));
+    let p_m1 = html.find(&expected_m1).unwrap_or_else(|| panic!("{label}: missing m1 in {html}"));
+    let p_body_close = html.find("</body>").unwrap_or_else(|| panic!("{label}: missing </body> in {html}"));
+    assert!(p_map < p_inline && p_inline < p_s1 && p_s1 < p_s2 && p_s2 < p_m1 && p_m1 < p_body_close, "{label}: wrong order in {html}");
+    assert_eq!(links, expected_links.as_slice(), "{label}: link headers mismatch");
+  };
+
+  // 2. Buffered render_to_string_with_options.
+  let meta = ResponseMeta::new();
+  let buffered = render_to_string_with_options(body_doc([h("main").text("buffered")]), &make_opts(StreamingMode::OutOfOrder, meta.clone())).await.expect("buffered");
+  assert_order_and_links("buffered", &buffered, &meta.header_values("link"));
+
+  // 3. Streaming OutOfOrder and InOrder.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let meta = ResponseMeta::new();
+    let tree = body_doc([suspense("loading", async { h("p").text("streamed") })]);
+    let html = drain_to_string(render_stream_with_options(tree, make_opts(mode, meta.clone()))).await;
+    assert_order_and_links(&format!("stream({mode:?})"), &html, &meta.header_values("link"));
+  }
+
+  // 4. PPR prerender + resume in both OutOfOrder and InOrder modes.
+  let state = prerender_with_options(body_doc([postpone("slot", "fb")]), &no_nonce_opts()).await.expect("prerender");
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let meta = ResponseMeta::new();
+    let slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+    let html = drain_to_string(resume(&state, slots, make_opts(mode, meta.clone()))).await;
+    assert_order_and_links(&format!("ppr({mode:?})"), &html, &meta.header_values("link"));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn bootstrap_script_sri_crossorigin_import_map_validation_escaping_and_limits() {
+  let valid_sri = "sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC";
+
+  // 1. Invalid SRI values are rejected across buffered and streaming paths.
+  for bad_sri in [
+    "", "   ", "md5-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=", "sha256-", "sha256-=", "sha256-a", "sha256-a===", "sha256-ab=c", "sha256-abc==",
+    "sha256-not!base64", "sha256-AAAA\" onload=\"alert(1)", "sha256-AAAA\nsha384-BBBB", "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= md5-invalid",
+  ] {
+    for o in [
+      no_nonce_opts().with_bootstrap_scripts([BootstrapScript::new("/app.js").with_integrity(bad_sri)]),
+      no_nonce_opts().with_bootstrap_modules([BootstrapScript::new("/mod.mjs").with_integrity(bad_sri)]),
+    ] {
+      assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad SRI {bad_sri:?}");
+      let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
+      assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad SRI {bad_sri:?}");
+    }
+  }
+
+  // 2. Invalid crossorigin values are rejected.
+  for bad_co in ["invalid", "same-origin", "anonymous\" onload=\"1", "use-credentials\r\nX-Inject: 1"] {
+    let o = no_nonce_opts().with_bootstrap_scripts([BootstrapScript::new("/app.js").with_crossorigin(bad_co)]);
+    assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad crossorigin {bad_co:?}");
+    let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
+    assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad crossorigin {bad_co:?}");
+  }
+
+  // 3. Invalid import_map JSON (non-object or malformed) is rejected.
+  for bad_map in
+    ["[]", "\"imports\"", "123", "true", "null", "{", "{\"imports\":{},}", "{imports:{}}", "{} {}", "{\"a\":\"unterminated}", "{\"a\":\"bad\x01ctrl\"}", "{\"a\":\"\\u123g\"}", "{\"a\":01}"]
+  {
+    let o = no_nonce_opts().with_import_map(bad_map);
+    assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad import_map {bad_map:?}");
+    let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
+    assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad import_map {bad_map:?}");
+  }
+
+  // 4. Empty / whitespace-only import_map behaves as absent (no nonce required under PerRequest, no tag emitted).
+  for blank in ["", "   \n\t  "] {
+    let o = RenderOptions::new().with_import_map(blank);
+    let out = render_to_string_with_options(body_doc([h("p").text("ok")]), &o).await.expect("blank import_map allowed without nonce");
+    assert!(!out.contains("importmap"), "blank import_map must not emit tag: {out}");
+  }
+
+  // 5. Non-empty import_map enforces NoncePolicy::PerRequest.
+  let no_nonce_map = RenderOptions::new().with_import_map(r#"{"imports":{"a":"/a.mjs"}}"#);
+  assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &no_nonce_map).await.is_err());
+  let mut s = render_stream_with_options(body_doc([h("p").text("x")]), no_nonce_map);
+  assert!(matches!(s.next().await, Some(Err(_))));
+
+  // 6. import_map breakout sequences (</script>, <!--, >, &, U+2028, U+2029) are escaped via escape_script_json.
+  let breakout = "{\"imports\":{\"a\":\"/x?</script><!--&>\u{2028}\u{2029}\"}}";
+  let out = render_to_string_with_options(body_doc([h("p").text("safe")]), &no_nonce_opts().with_import_map(breakout)).await.expect("escaped import_map");
+  assert!(out.contains(r#"<script type="importmap">{"imports":{"a":"/x?\u003c/script\u003e\u003c!--\u0026\u003e\u2028\u2029"}}</script>"#), "unexpected import_map output: {out}");
+  assert_eq!(out.matches("</script>").count(), 1, "breakout must not inject extra </script>: {out}");
+  assert!(!out.contains("<!--"), "breakout must not leave raw <!--: {out}");
+
+  // 7. max_output_bytes enforces import_map and SRI attribute bytes across buffered, OOO, and InOrder modes.
+  let base_len = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts()).await.expect("base").len();
+  let tight_map = no_nonce_opts().with_max_output_bytes(Some(base_len + 20)).with_import_map(r#"{"imports":{"app":"/assets/very-long-app-bundle-path.mjs"}}"#);
+  assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_map).await, Err(SsrError::Limit(_))));
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), tight_map.clone().with_streaming_mode(mode));
+    assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes for import_map");
+  }
+  let tight_sri = no_nonce_opts().with_max_output_bytes(Some(base_len + 40)).with_bootstrap_scripts([BootstrapScript::new("/a.js").with_integrity(valid_sri).with_crossorigin("anonymous")]);
+  assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_sri).await, Err(SsrError::Limit(_))));
+}

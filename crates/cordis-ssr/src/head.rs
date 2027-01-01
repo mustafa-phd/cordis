@@ -2,7 +2,7 @@ use crate::{
   error::SsrError,
   html::{Html, document, fragment, h, raw},
   http::{ascii_lower_stack, format_link_header, lookup_sorted},
-  response::{AbortSignal, ErrorMode, RenderOptions, ResponseMeta, TimeoutFuture},
+  response::{AbortSignal, BootstrapScript, ErrorMode, RenderOptions, ResponseMeta, TimeoutFuture},
   sanitize::sanitize_precedence,
 };
 use cordis_integrity::{Blake3Hasher, InlineMap, blake3_hash, encode_hex_lower};
@@ -259,7 +259,7 @@ impl TryFrom<&[HeadKey]> for HeadKeySet {
 #[derive(Default)]
 pub(crate) struct LinkHeaderSet(InlineSet<String>);
 impl LinkHeaderSet {
-  pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[String], modules: &[String], extra_raw: &[String], mut on_header: impl FnMut(String)) {
+  pub(crate) fn collect(&mut self, nodes: Option<&[Html]>, scripts: &[BootstrapScript], modules: &[BootstrapScript], extra_raw: &[String], mut on_header: impl FnMut(String)) {
     let mut push = |hdr: String| {
       if set_insert(&mut self.0, hdr.clone()) {
         on_header(hdr);
@@ -295,7 +295,7 @@ impl LinkHeaderSet {
       }
     }
     for (list, rel, as_val) in [(scripts, "preload", Some("script")), (modules, "modulepreload", None)] {
-      list.iter().filter_map(|src| format_link_header(src, rel, as_val, None)).for_each(&mut push);
+      list.iter().filter_map(|entry| format_link_header(&entry.src, rel, as_val, entry.crossorigin.as_deref())).for_each(&mut push);
     }
   }
 }

@@ -119,8 +119,11 @@ impl TryFrom<TemplateConfigRaw> for TemplateConfig {
       (o.boundary_timeout, o.render_timeout) = (opt_ms(ro.boundary_timeout_ms, o.boundary_timeout), opt_ms(ro.render_timeout_ms, o.render_timeout));
       o.max_output_bytes = nz(ro.max_output_bytes, "render_options.max_output_bytes")?.or(o.max_output_bytes);
       o.max_suspense_boundaries = nz(ro.max_suspense_boundaries, "render_options.max_suspense_boundaries")?.or(o.max_suspense_boundaries);
-      (o.emit_link_headers, o.bootstrap_scripts, o.bootstrap_modules) =
-        (ro.emit_link_headers.unwrap_or(o.emit_link_headers), ro.bootstrap_scripts.unwrap_or_default(), ro.bootstrap_modules.unwrap_or_default());
+      (o.emit_link_headers, o.bootstrap_scripts, o.bootstrap_modules) = (
+        ro.emit_link_headers.unwrap_or(o.emit_link_headers),
+        ro.bootstrap_scripts.unwrap_or_default().into_iter().map(Into::into).collect(),
+        ro.bootstrap_modules.unwrap_or_default().into_iter().map(Into::into).collect(),
+      );
     }
     Ok(cfg)
   }

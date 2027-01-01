@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_ssr::{PageInfo, RenderHead, RenderOptions};
+use cordis_ssr::{BootstrapScript, PageInfo, RenderHead, RenderOptions};
 use cordis_template::{
   CacheStatus, DEFAULT_MAX_ARTIFACTS, RenderContext, TemplateCache, TemplateConfig, TemplateError, TemplateRequest, TemplateService, TemplateValue, render_stream, render_to_string_async,
   render_via_ssr_document_stream_async,
@@ -505,8 +505,8 @@ fn config_schema_validates_render_options_and_limits_in_sync_with_template_confi
     (r.nonce_policy, r.error_mode, r.streaming_mode, r.boundary_timeout, r.render_timeout, r.max_output_bytes, r.max_suspense_boundaries, r.emit_link_headers),
     (NoncePolicy::Disabled, ErrorMode::Strict, StreamingMode::InOrder, Some(Duration::from_millis(250)), Some(Duration::from_millis(1_500)), Some(1_048_576), Some(16), true)
   );
-  assert_eq!(r.bootstrap_scripts, vec!["/assets/runtime.js".to_owned(), "/assets/app.js".to_owned()]);
-  assert_eq!(r.bootstrap_modules, vec!["/assets/entry.mjs".to_owned()]);
+  assert_eq!(r.bootstrap_scripts, vec![BootstrapScript::new("/assets/runtime.js"), BootstrapScript::new("/assets/app.js")]);
+  assert_eq!(r.bootstrap_modules, vec![BootstrapScript::new("/assets/entry.mjs")]);
   let z = parse(
     json!({ "render_permit_timeout_ms": 0, "render_options": { "boundary_timeout_ms": 0, "render_timeout_ms": 0, "emit_link_headers": false, "bootstrap_scripts": [], "bootstrap_modules": [] } }),
   );

@@ -544,8 +544,8 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
       let (template_registry, tpl_base_dir, tpl_logger) = (template_registry.clone(), base_dir.clone(), tpl_logger.clone());
       async move {
         let (mut cfg, parsed_dir, parsed_routes) = parse_template_plugin_config(&decl).map_err(|e| ce("@cordisjs/template config", e))?;
-        if inject_hmr_client && !cfg.render_options.bootstrap_scripts.iter().any(|s| s == crate::HMR_CLIENT_ROUTE) {
-          cfg.render_options.bootstrap_scripts.push(crate::HMR_CLIENT_ROUTE.to_owned());
+        if inject_hmr_client && !cfg.render_options.bootstrap_scripts.iter().any(|s| s.src == crate::HMR_CLIENT_ROUTE) {
+          cfg.render_options.bootstrap_scripts.push(crate::HMR_CLIENT_ROUTE.into());
         }
         let (max_src, max_art, svc) = (cfg.max_source_bytes, cfg.max_artifacts, Arc::new(cordis_template::TemplateService::with_config(cfg)));
         let (preload_dir, preloaded_paths, preload_errors) = if tpl_base_dir.is_some() || parsed_dir.is_some() {
