@@ -1158,3 +1158,44 @@ fn perf_bench_fastmap_and_retry_budget() {
     black_box(resp).ok();
   });
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "release performance benchmark harness"]
+fn perf_bench_multipart_file() {
+  use cordis_http::{Form, Part, RequestBody};
+  use futures_util::StreamExt;
+
+  println!("=== cordis-http Multipart Part::file Streaming Benchmarks ===");
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  let dir = std::env::temp_dir().join(format!("cordis-http-multipart-bench-{}", std::process::id()));
+  let _ = std::fs::create_dir_all(&dir);
+
+  let cases: &[(&str, usize, u32)] = &[("4kib", 4 * 1024, 2_000), ("64kib", 64 * 1024, 1_000), ("1mib", 1024 * 1024, 200)];
+  for &(label, size, iters) in cases {
+    let path = dir.join(format!("payload-{label}.bin"));
+    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+
+    bench(&format!("multipart_part_file_stream_{label}"), iters, || {
+      let total = rt.block_on(async {
+        let part = Part::file(&path).await.unwrap();
+        let body = Form::with_boundary("bench-boundary").unwrap().part("file", part).into_body();
+        let expected = body.content_length().unwrap();
+        let mut stream = match body {
+          RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
+          _ => unreachable!(),
+        };
+        let mut n = 0u64;
+        while let Some(chunk) = stream.next().await {
+          n += chunk.unwrap().len() as u64;
+        }
+        assert_eq!(n, expected);
+        n
+      });
+      black_box(total);
+    });
+    let _ = std::fs::remove_file(&path);
+  }
+  let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,7 +7,9 @@ use crate::settings::{
   DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_DECOMPRESSION_RATIO, HttpConfig, HttpVersionPolicy, RedirectHook, RedirectHop, RedirectMode, RequestConfig, TcpKeepaliveConfig, validate_http_config_full,
 };
 use crate::url::{resolve_url_with_base, sanitize_parsed_url, sanitize_parsed_url_owned, sanitize_url, url_requires_sanitization};
-use crate::{error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HeaderReplay, headers::HttpHeaders, headers::is_valid_http_field_value};
+use crate::{
+  error::ConfigValidationError, error::HttpError, error::HttpErrorCode, headers::HeaderPatch, headers::HeaderReplay, headers::HeaderStripKind, headers::HttpHeaders, headers::is_valid_http_field_value,
+};
 use crate::{
   proxy::CompiledProxy, proxy::ProxyConfig, proxy::encode_basic_auth, security::DnsResolver, security::HttpTlsConfig, security::SSRF_BLOCKED_PREFIX, transport::FetchInit, transport::HttpTransport,
   transport::default_transport,
@@ -588,7 +590,7 @@ async fn resolve_redirect_hop(
   ensure!(!(origin_changed && init.unix_socket.is_some()), (resp.cancel(), rerr("cross-origin redirect from unix_socket is blocked".into())).1);
   if origin_changed {
     init.pinned_addrs = None;
-    HeaderReplay::strip(header_replay.as_deref_mut(), &mut init.headers, true, false, false);
+    HeaderReplay::strip(header_replay.as_deref_mut(), &mut init.headers, HeaderStripKind::CrossOrigin);
   }
   if let Some(hook) = hop_ctx.on_redirect {
     previous.push(cur_url.clone());
@@ -605,7 +607,7 @@ async fn resolve_redirect_hop(
   if strip_body {
     downgrade.then(|| init.method = "GET".into());
     init.body = RequestBody::Empty;
-    HeaderReplay::strip(header_replay, &mut init.headers, false, true, false);
+    HeaderReplay::strip(header_replay, &mut init.headers, HeaderStripKind::Body);
   } else {
     init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
   }

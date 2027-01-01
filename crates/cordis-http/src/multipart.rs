@@ -10,6 +10,8 @@ use crate::headers::{is_valid_http_field_value, is_valid_http_token};
 use crate::url::mime_type_for_path;
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
+use bytes::BytesMut;
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::StreamExt;
 use futures_util::stream::Stream;
 use std::collections::hash_map::RandomState;
@@ -187,21 +189,25 @@ impl Part {
     if metadata.is_dir() {
       return Err(std::io::Error::new(std::io::ErrorKind::IsADirectory, format!("multipart file path '{}' is a directory", path.display())));
     }
-    let stream = futures_util::stream::unfold((Some(file), vec![0u8; FILE_STREAM_CHUNK_SIZE]), |(file_opt, mut buf)| async move {
+    let remaining = metadata.is_file().then_some(metadata.len());
+    let stream = futures_util::stream::unfold((Some(file), remaining), |(file_opt, remaining)| async move {
       let mut file = file_opt?;
-      match file.read(&mut buf).await {
+      let cap = remaining.map_or(FILE_STREAM_CHUNK_SIZE, |rem| rem.min(FILE_STREAM_CHUNK_SIZE as u64).max(1) as usize);
+      let mut buf = BytesMut::with_capacity(cap);
+      match file.read_buf(&mut buf).await {
         Ok(0) => None,
         Ok(n) => {
-          let chunk = ntex::util::Bytes::copy_from_slice(&buf[..n]);
-          Some((Ok(chunk), (Some(file), buf)))
+          let next_rem = remaining.map(|rem| rem.saturating_sub(n as u64));
+          let chunk = ntex::util::Bytes::from(Vec::from(buf));
+          Some((Ok(chunk), (Some(file), next_rem)))
         }
         Err(err) => {
           let http_err = HttpError::new(format!("failed to read multipart file: {err}"), Some(HttpErrorCode::NetworkError), None, None, None, None, None).with_cause(err);
-          Some((Err(http_err), (None, buf)))
+          Some((Err(http_err), (None, remaining)))
         }
       }
     });
-    let mut part = if metadata.is_file() { Self::native_stream_with_length(stream, metadata.len()) } else { Self::native_stream(stream) };
+    let mut part = if let Some(len) = remaining { Self::native_stream_with_length(stream, len) } else { Self::native_stream(stream) };
     if let Some(name) = path.file_name() {
       part = part.file_name(name.to_string_lossy().into_owned());
     }

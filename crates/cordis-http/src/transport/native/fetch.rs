@@ -11,7 +11,7 @@ use crate::transport::FetchInit;
 use crate::transport::h1_wire::{parse_content_length, trim_ows};
 use crate::transport::proxy_wire::TlsArg;
 use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, parse_trailer_id};
-use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
+use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HeaderStripKind, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
 use ntex::client::{Client, error::ClientError};
@@ -146,7 +146,7 @@ pub(super) async fn execute_fetch(
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
     let has_req_trailers = init.body.has_trailers();
     if has_req_trailers {
-      HeaderReplay::strip(header_replay.as_mut(), &mut init.headers, false, false, true);
+      HeaderReplay::strip(header_replay.as_mut(), &mut init.headers, HeaderStripKind::ContentLength);
     }
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));

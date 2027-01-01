@@ -568,6 +568,14 @@ impl HttpHeaders {
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderStripKind {
+  CrossOrigin,
+  Body,
+  #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+  ContentLength,
+}
+
 #[derive(Clone)]
 pub(crate) struct HeaderReplay {
   base: HttpHeaders,
@@ -615,21 +623,25 @@ impl HeaderReplay {
     headers.apply_default_body_headers(apply_ct, content_len);
   }
 
-  pub(crate) fn strip(replay: Option<&mut Self>, headers: &mut HttpHeaders, cross_origin: bool, body: bool, content_length: bool) {
-    if cross_origin {
-      headers.strip_cross_origin_headers();
-      if let Some(r) = replay {
-        r.removed_cross_origin = true;
+  pub(crate) fn strip(replay: Option<&mut Self>, headers: &mut HttpHeaders, kind: HeaderStripKind) {
+    match kind {
+      HeaderStripKind::CrossOrigin => {
+        headers.strip_cross_origin_headers();
+        if let Some(r) = replay {
+          r.removed_cross_origin = true;
+        }
       }
-    } else if body {
-      headers.strip_body_headers();
-      if let Some(r) = replay {
-        r.removed_body_headers = true;
+      HeaderStripKind::Body => {
+        headers.strip_body_headers();
+        if let Some(r) = replay {
+          r.removed_body_headers = true;
+        }
       }
-    } else if content_length {
-      headers.remove_discard("content-length");
-      if let Some(r) = replay {
-        r.removed_content_length = true;
+      HeaderStripKind::ContentLength => {
+        headers.remove_discard("content-length");
+        if let Some(r) = replay {
+          r.removed_content_length = true;
+        }
       }
     }
   }
