@@ -211,7 +211,7 @@ async fn scoped_error_hooks_compose_server_intercept_and_clean_up_on_disposal() 
   let (ctx, server) = in_mem(ServerConfig::default());
 
   // ServerIntercept composition
-  let tenant_ctx = ctx.intercept::<Server>(ServerIntercept { path: Some("/tenant".into()) });
+  let tenant_ctx = ctx.intercept::<Server>(ServerIntercept { path: Some("/tenant".into()), ..Default::default() });
   let tenant_api = server.group(&tenant_ctx, "/api");
   tenant_api.get_async("/err", |_, _| async move { Err(ServerError::bad_request("tenant-fail")) }).unwrap();
   let tok_handle = Arc::new(());

@@ -4,7 +4,7 @@ mod timeout;
 use self::error::{finish_error_response, handle_error, panic_message};
 use self::timeout::{RequestDeadline, deadline_expired, with_deadline, with_dl, with_route_timeout, with_route_timeout_mut};
 use super::router::RouteLookup;
-use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteNextState, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
+use super::{ActiveGuard, DispatchSnapshot, OwnedActiveGuard, Res, RouteEntry, RouteNext, RouteNextState, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
 use crate::runtime::request::{MatchedParams, Request, RouteStep};
@@ -124,16 +124,42 @@ impl EntryHostCheck {
   }
 }
 
+struct GuardedStream<S> {
+  stream: S,
+  guard: Option<OwnedActiveGuard>,
+}
+
+impl<B, S: futures_util::Stream<Item = Res<B>> + Unpin> futures_util::Stream for GuardedStream<S> {
+  type Item = Res<B>;
+
+  fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    let res = std::pin::Pin::new(&mut this.stream).poll_next(cx);
+    if matches!(res, std::task::Poll::Ready(None | Some(Err(_)))) {
+      this.guard = None;
+    }
+    res
+  }
+}
+
+#[inline]
+fn has_trailing_slash(path: &str) -> bool {
+  let b = path.as_bytes();
+  b.len() > 1 && b[b.len() - 1] == b'/'
+}
+
 #[cfg(feature = "acl")]
 fn route_override_allows_host(state: &ServerState, snap: &DispatchSnapshot, req: &Request, pred: impl Fn(&cordis_http::HostPatternSet) -> bool) -> bool {
   let check_entry = |entry: &RouteEntry| entry.desc.compiled_allowed_hosts().is_some_and(&pred);
+  let skip_routes = state.config.trailing_slash == TrailingSlashPolicy::Strict && has_trailing_slash(req.path());
   let other_allows = || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e));
-  let allowed = match snap.routes.lookup(req.method(), req.path(), true) {
-    RouteLookup::Single(entry, _) => check_entry(entry) || other_allows(),
-    RouteLookup::Matched(list) => list.iter().any(|(_, e, _)| check_entry(e)) || other_allows(),
-    RouteLookup::OtherMethods(list) => list.iter().any(|(_, e, _)| check_entry(e)),
-    RouteLookup::MethodNotAllowed(_) | RouteLookup::NotFound => false,
-  };
+  let allowed = !skip_routes
+    && match snap.routes.lookup(req.method(), req.path(), true) {
+      RouteLookup::Single(entry, _) => check_entry(entry) || other_allows(),
+      RouteLookup::Matched(list) => list.iter().any(|(_, e, _)| check_entry(e)) || other_allows(),
+      RouteLookup::OtherMethods(list) => list.iter().any(|(_, e, _)| check_entry(e)),
+      RouteLookup::MethodNotAllowed(_) | RouteLookup::NotFound => false,
+    };
   allowed
     || (state.flags.has_fallbacks.load(Ordering::Acquire)
       && snap.fallbacks.index.match_longest_first(req.path()).filter_map(|id| snap.fallbacks.items.get(&id)).any(|fb| fb.0.compiled_allowed_hosts().is_some_and(&pred)))
@@ -171,7 +197,7 @@ fn respond_allow(state: &ServerState, res: &Response, is_options: bool, allow_hd
   if is_options {
     res.finish_with(
       |d| {
-        d.set_status(200);
+        d.set_status(204);
         set_allow(&mut d.headers);
       },
       FinalizedBody::Empty,
@@ -196,7 +222,7 @@ pub(super) async fn execute_http_pipeline(state: &Arc<ServerState>, req: Request
   execute_http_pipeline_guarded(state, &state.load_dispatch(), req, hbytes, guard).await
 }
 
-pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize, _guard: ActiveGuard<'_>) -> HttpResponseData {
+pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: Request, hbytes: usize, guard: ActiveGuard<'_>) -> HttpResponseData {
   if let Some(early) = check_early_reject(state, hbytes, true) {
     return early;
   }
@@ -300,6 +326,11 @@ pub(super) async fn execute_http_pipeline_guarded(state: &Arc<ServerState>, snap
       }
     }
   }
+  data.body = match std::mem::replace(&mut data.body, FinalizedBody::Empty) {
+    FinalizedBody::Stream { stream, content_length } => FinalizedBody::Stream { stream: Box::pin(GuardedStream { stream, guard: Some(guard.into_owned(state)) }), content_length },
+    FinalizedBody::NativeStream { stream, content_length } => FinalizedBody::NativeStream { stream: Box::pin(GuardedStream { stream, guard: Some(guard.into_owned(state)) }), content_length },
+    other => other,
+  };
   data
 }
 
@@ -526,7 +557,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
   bail_if!(is_options && req.path() == "*", {
     res.finish_with(
       |d| {
-        d.set_status(200);
+        d.set_status(204);
         d.headers.set_str("allow", &snap.routes.server_allow_header());
       },
       FinalizedBody::Empty,
@@ -535,6 +566,28 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
   });
   let (has_event_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
   let has_route_check = has_event_check || has_route_host_acl(state);
+  let trailing_slash = state.config.trailing_slash;
+  if trailing_slash != TrailingSlashPolicy::Ignore && has_trailing_slash(req.path()) {
+    if trailing_slash == TrailingSlashPolicy::Redirect {
+      let trimmed = req.path().trim_end_matches('/');
+      let canonical = if trimmed.is_empty() { "/" } else { trimmed };
+      if !matches!(snap.routes.lookup(req.method(), canonical, has_route_check), RouteLookup::NotFound) {
+        let loc: Cow<'_, str> = match req.raw_query().filter(|q| !q.is_empty()) {
+          Some(q) => Cow::Owned(format!("{canonical}?{q}")),
+          None => Cow::Borrowed(canonical),
+        };
+        res.finish_with(
+          |d| {
+            d.set_status(308);
+            d.headers.set_str("location", loc.as_ref());
+          },
+          FinalizedBody::Empty,
+        );
+        return Ok(None);
+      }
+    }
+    return finish_unmatched_cold(state, snap, req, res, dl, is_options, false).await;
+  }
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, mut params) => {
       if route_host_denied(req, &entry.desc)

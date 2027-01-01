@@ -300,7 +300,7 @@ fn server_middleware_config_schemas_match_serde_and_feature_gates() {
       use cordis_server::forwarded::TrustProxyConfig;
       use cordis_server::rate_limit::RateLimitConfig;
       for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()])] {
-        let cfg = RateLimitConfig { max: 50, window_ms: 10_000, max_keys: 256, add_headers: false, error_message: "Limited".into(), trust_proxy: tp };
+        let cfg = RateLimitConfig { max: 50, window_ms: 10_000, max_keys: 256, add_headers: false, error_message: "Limited".into(), trust_proxy: tp, ..RateLimitConfig::default() };
         let cv = cfg_obj(vec![("rate_limit", json_to_cv(&serde_json::to_value(&cfg).unwrap()))]);
         assert!(schema.validate(&cv).is_ok());
       }
@@ -620,18 +620,18 @@ async fn automatic_options_exact_dynamic_custom_star_explicit_acl_and_cors() {
     text_route(&srv, &ctx, m, p, b);
   }
   for (path, status, body, allow) in [
-    ("/exact", 200, "", Some("GET, HEAD, OPTIONS, POST")),
-    ("/items/42", 200, "", Some("OPTIONS, PUT")),
-    ("/cache/k1", 200, "", Some("OPTIONS, PURGE")),
+    ("/exact", 204, "", Some("GET, HEAD, OPTIONS, POST")),
+    ("/items/42", 204, "", Some("OPTIONS, PUT")),
+    ("/cache/k1", 204, "", Some("OPTIONS, PURGE")),
     ("/explicit", 200, "custom-options", None),
     ("/does-not-exist", 404, "", None),
-    ("*", 200, "", Some("GET, HEAD, OPTIONS, POST, PUT")),
+    ("*", 204, "", Some("GET, HEAD, OPTIONS, POST, PUT")),
   ] {
     let r = send(&srv, TestRequest::options(path)).await;
     assert_eq!(r.status, status, "OPTIONS {path}");
     if !body.is_empty() {
       assert_eq!(r.text(), body);
-    } else if status == 200 {
+    } else if status == 204 {
       assert!(r.body.is_empty());
     }
     if allow.is_some() || status == 404 {
@@ -639,7 +639,7 @@ async fn automatic_options_exact_dynamic_custom_star_explicit_acl_and_cors() {
     }
   }
   let star_inj = srv.inject(Request::options("*")).await;
-  assert_eq!((star_inj.status, star_inj.headers.get_joined("allow").as_deref()), (200, Some("GET, HEAD, OPTIONS, POST, PUT")));
+  assert_eq!((star_inj.status, star_inj.headers.get_joined("allow").as_deref()), (204, Some("GET, HEAD, OPTIONS, POST, PUT")));
   dispose(&ctx).await;
 
   #[cfg(feature = "acl")]
@@ -650,7 +650,7 @@ async fn automatic_options_exact_dynamic_custom_star_explicit_acl_and_cors() {
     let blocked = send(&acl_srv, TestRequest::options("/secret").header("host", "evil.example")).await;
     assert_eq!((blocked.status, blocked.header("allow")), (404, None));
     let allowed = send(&acl_srv, TestRequest::options("/secret").header("host", "allowed.example")).await;
-    assert_eq!((allowed.status, allowed.body.is_empty(), allowed.header("allow").as_deref()), (200, true, Some("GET, HEAD, OPTIONS")));
+    assert_eq!((allowed.status, allowed.body.is_empty(), allowed.header("allow").as_deref()), (204, true, Some("GET, HEAD, OPTIONS")));
     dispose(&acl_ctx).await;
   }
   #[cfg(feature = "cors")]
@@ -661,7 +661,7 @@ async fn automatic_options_exact_dynamic_custom_star_explicit_acl_and_cors() {
     let pre = send(&cors_srv, TestRequest::options("/submit").header("origin", "https://app.example").header("access-control-request-method", "POST")).await;
     assert_eq!((pre.status, pre.header("access-control-allow-origin").as_deref()), (204, Some("https://app.example")));
     let plain_opt = send(&cors_srv, TestRequest::options("/submit")).await;
-    assert_eq!((plain_opt.status, plain_opt.header("allow").as_deref()), (200, Some("OPTIONS, POST")));
+    assert_eq!((plain_opt.status, plain_opt.header("allow").as_deref()), (204, Some("OPTIONS, POST")));
     dispose(&cors_ctx).await;
   }
 }
@@ -889,7 +889,7 @@ async fn route_check_bail_returns_405_and_auto_options() {
   let r_multi = srv.inject(Request::get("/items")).await;
   assert_eq!((r_multi.status, r_multi.headers.get("allow")), (405, Some("OPTIONS, POST")));
   let r_opt = srv.inject(Request::options("/opt")).await;
-  assert_eq!((r_opt.status, r_opt.headers.get("allow")), (200, Some("OPTIONS, POST")));
+  assert_eq!((r_opt.status, r_opt.headers.get("allow")), (204, Some("OPTIONS, POST")));
   assert!(r_opt.bytes().await.unwrap().is_empty());
   assert_eq!(srv.inject(Request::get("/pass")).await.status, 404);
   drop(bail_get_and_opt);

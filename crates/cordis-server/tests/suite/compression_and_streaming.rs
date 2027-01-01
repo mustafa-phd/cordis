@@ -1938,7 +1938,7 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   let _m2 = fs2.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   ctx2.provide(Arc::new(fs2)).unwrap();
   let srv2 = start_server(&ctx2, ServerConfig::default()).await;
-  let scoped = ctx2.intercept::<Server>(ServerIntercept { path: Some("/assets".into()) });
+  let scoped = ctx2.intercept::<Server>(ServerIntercept { path: Some("/assets".into()), ..Default::default() });
   static_files::register(&scoped, StaticConfig { root: root.to_string_lossy().into_owned(), redirect: false, fallthrough: false, ..StaticConfig::default() }).unwrap();
   assert_eq!(send_get(&srv2, "/assets/docs").await.text(), "<h1>docs</h1>");
   dispose(&ctx2).await;

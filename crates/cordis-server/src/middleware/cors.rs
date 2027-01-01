@@ -272,8 +272,22 @@ mod native {
       let headers = p.req.headers();
       let origin = (!headers.is_empty()).then(|| headers.get_ntex_joined(&ORIGIN)).flatten();
       let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o, &p.req));
-      let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && matched.is_some() && headers.get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
-      let req_hdrs = (is_preflight && cfg.allowed_headers_val.is_none()).then(|| headers.get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
+      let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && origin.is_some() && headers.get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
+      if is_preflight && matched.is_none() {
+        let _ = p.res.finish_with(
+          |d| {
+            d.status = 403;
+            d.status_text = None;
+            if cfg.varies {
+              d.headers.append_ntex_header(VARY, HV_VARY_ORIGIN);
+            }
+          },
+          crate::FinalizedBody::Empty,
+        );
+        return Box::pin(std::future::ready(Ok(Ok(()))));
+      }
+      let reflect_req_headers = is_preflight && cfg.allowed_headers_val.is_none() && !cfg.credentials;
+      let req_hdrs = reflect_req_headers.then(|| headers.get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
       if req_hdrs.as_deref().is_some_and(|h| h.bytes().any(|b| !(0x20..=0x7e).contains(&b))) {
         cfg.varies.then(|| p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN)));
         return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
@@ -302,7 +316,7 @@ mod native {
             if let Some(ref v) = cfg.max_age_val {
               h.set_ntex_header(ACCESS_CONTROL_MAX_AGE, v.clone());
             }
-            if cfg.allowed_headers_val.is_none() {
+            if reflect_req_headers {
               h.append_ntex_header(VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
               if let Some(hv) = req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
                 h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);

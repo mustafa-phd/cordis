@@ -254,9 +254,16 @@ impl ServerState {
     let max = self.config.max_concurrent_requests;
     if max == 0 {
       self.active.fetch_add(1, Ordering::AcqRel);
-      Some(ActiveGuard(self))
+      Some(ActiveGuard(Some(self)))
     } else {
-      self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).ok().map(|_| ActiveGuard(self))
+      self.active.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1)).ok().map(|_| ActiveGuard(Some(self)))
+    }
+  }
+
+  #[inline]
+  pub(super) fn release_active(&self) {
+    if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+      self.drain.notify_waiters();
     }
   }
 }
@@ -274,13 +281,30 @@ impl Drop for ServerState {
   }
 }
 
-pub(super) struct ActiveGuard<'a>(pub(super) &'a ServerState);
+pub(super) struct ActiveGuard<'a>(Option<&'a ServerState>);
+
+impl ActiveGuard<'_> {
+  #[inline]
+  pub(super) fn into_owned(mut self, state: &Arc<ServerState>) -> OwnedActiveGuard {
+    debug_assert!(self.0.is_some_and(|s| std::ptr::eq(s, Arc::as_ptr(state))));
+    self.0 = None;
+    OwnedActiveGuard(Arc::clone(state))
+  }
+}
 
 impl Drop for ActiveGuard<'_> {
   fn drop(&mut self) {
-    if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-      self.0.drain.notify_waiters();
+    if let Some(state) = self.0.take() {
+      state.release_active();
     }
+  }
+}
+
+pub(super) struct OwnedActiveGuard(Arc<ServerState>);
+
+impl Drop for OwnedActiveGuard {
+  fn drop(&mut self) {
+    self.0.release_active();
   }
 }
 

@@ -227,6 +227,7 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("request_id_header", s().optional(), None),
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),
+      ("trailing_slash", SchemaType::one_of(["ignore", "Ignore", "strict", "Strict", "redirect", "Redirect"]), Some("Router trailing-slash handling policy")),
     ] {
       b = desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description);
     }

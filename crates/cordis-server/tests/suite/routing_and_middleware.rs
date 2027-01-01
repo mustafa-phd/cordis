@@ -151,7 +151,7 @@ async fn routing_params_wildcards_chaining_disposal_intercept_and_tcp_roundtrip(
   text_route(&server, &ctx, "GET", "/ping", "pong");
   get_sync(&server, &ctx, "/err", |_, _| Err(HttpError::new(409, Some("conflict")).into()));
 
-  let v1_ctx = ctx.intercept::<Server>(ServerIntercept { path: Some("/api".into()) }).intercept::<Server>(ServerIntercept { path: Some("/v1/".into()) });
+  let v1_ctx = ctx.intercept::<Server>(ServerIntercept { path: Some("/api".into()), ..Default::default() }).intercept::<Server>(ServerIntercept { path: Some("/v1/".into()), ..Default::default() });
   get_sync(&server, &v1_ctx, "/items/:id", |req, res| {
     res.text(format!("item:{}", req.params().get("id").unwrap_or_default()));
     Ok(())
@@ -1965,23 +1965,20 @@ async fn cors_preflight_origin_policies_reflect_and_error_reset() {
   pre.assert_headers(&[
     ("access-control-allow-origin", Some("https://app.example")),
     ("access-control-allow-credentials", Some("true")),
-    ("access-control-allow-headers", Some("authorization")),
+    ("access-control-allow-headers", None),
     ("access-control-max-age", Some("600")),
   ]);
   let pv = pre.headers().get_all("vary");
-  assert!(pv.iter().filter(|v| v.eq_ignore_ascii_case("origin")).count() == 1 && pre.has_vary("access-control-request-headers"));
+  assert!(pv.iter().filter(|v| v.eq_ignore_ascii_case("origin")).count() == 1 && !pre.has_vary("access-control-request-headers"));
 
   let pre0 = send(&server, preflight(None)).await;
-  assert!(pre0.status == 204 && pre0.header("access-control-allow-headers").is_none() && pre0.has_vary("access-control-request-headers"));
+  assert!(pre0.status == 204 && pre0.header("access-control-allow-headers").is_none() && !pre0.has_vary("access-control-request-headers"));
 
   for origin in [None, Some("https://evil.example")] {
     let req = origin.map_or_else(|| TestRequest::get("/api"), |o| TestRequest::get("/api").header("origin", o));
     let r = send(&server, req).await;
     assert!(r.status == 200 && r.header("access-control-allow-origin").is_none() && r.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count() == 1);
   }
-  let bad_tab = send(&server, preflight(Some("x-good\tx-bad"))).await;
-  assert_eq!((bad_tab.status, bad_tab.header("access-control-allow-headers")), (400, None));
-
   for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
     let raw = format!(
       "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",
@@ -1993,6 +1990,17 @@ async fn cors_preflight_origin_policies_reflect_and_error_reset() {
       assert!(resp.starts_with("HTTP/1.1 400"));
     }
   }
+
+  // Non-credentialed CORS reflects Access-Control-Request-Headers and rejects control bytes (e.g. tab)
+  let (ctx_nr, srv_nr) = start_default().await;
+  cors::register(&ctx_nr, CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: false, ..CorsConfig::default() }).unwrap();
+  ok_route(&srv_nr, &ctx_nr, "/api");
+  let nr_ok = send(&srv_nr, preflight(Some("x-custom"))).await;
+  assert_eq!((nr_ok.status, nr_ok.header("access-control-allow-headers").as_deref()), (204, Some("x-custom")));
+  assert!(nr_ok.has_vary("access-control-request-headers"));
+  let bad_tab = send(&srv_nr, preflight(Some("x-good\tx-bad"))).await;
+  assert_eq!((bad_tab.status, bad_tab.header("access-control-allow-headers")), (400, None));
+  dispose(&ctx_nr).await;
 
   // Error reset preserves CORS headers while stripping handler headers
   let fail = send_get_hdr(&server, "/cors-fail", "origin", "https://app.example").await;
@@ -2118,14 +2126,18 @@ async fn cors_register_with_origin_predicate_subdomain_tenant_preflight_and_malf
   let calls_cb = Arc::clone(&calls);
 
   // Default cfg.origin is OriginPolicy::Any, yet credentials: true is allowed with a predicate.
-  cors::register_with_origin(&ctx, CorsConfig { credentials: true, exposed_headers: vec!["x-trace".into()], max_age: Some(600), ..CorsConfig::default() }, move |origin, req| {
-    calls_cb.fetch_add(1, Ordering::SeqCst);
-    if let Some(tenant) = req.header_first("x-tenant") {
-      let expected = format!("https://{tenant}.trusted.example");
-      return origin == expected;
-    }
-    origin.ends_with(".trusted.example") && origin.starts_with("https://")
-  })
+  cors::register_with_origin(
+    &ctx,
+    CorsConfig { credentials: true, allowed_headers: Some(vec!["x-tenant".into(), "content-type".into()]), exposed_headers: vec!["x-trace".into()], max_age: Some(600), ..CorsConfig::default() },
+    move |origin, req| {
+      calls_cb.fetch_add(1, Ordering::SeqCst);
+      if let Some(tenant) = req.header_first("x-tenant") {
+        let expected = format!("https://{tenant}.trusted.example");
+        return origin == expected;
+      }
+      origin.ends_with(".trusted.example") && origin.starts_with("https://")
+    },
+  )
   .unwrap();
   ok_route(&srv, &ctx, "/data");
 
@@ -5982,7 +5994,7 @@ async fn acl_early_request_entry_guard_blocks_before_global_hooks_and_options_st
 
   // OPTIONS * allows globally allowed host and rejects banned/unlisted/missing/duplicate/malformed hosts
   let opt_ok = srv.inject(Request::options("*").with_header("host", "app.example")).await;
-  assert_eq!(opt_ok.status, 200);
+  assert_eq!(opt_ok.status, 204);
   assert!(opt_ok.headers.get("allow").is_some());
 
   pre_hits.store(0, Ordering::SeqCst);
@@ -6076,7 +6088,7 @@ async fn native_per_route_allowed_hosts_without_acl_middleware() {
 
   // OPTIONS and 405 must not leak methods to disallowed hosts
   let opt_allowed = send(&srv, TestRequest::options("/admin").header("host", "admin.internal")).await;
-  assert_eq!(opt_allowed.status, 200);
+  assert_eq!(opt_allowed.status, 204);
   assert!(opt_allowed.header("allow").is_some());
   assert_eq!(send(&srv, TestRequest::options("/admin").header("host", "public.example")).await.status, 404);
   assert_eq!(send(&srv, TestRequest::post("/admin").header("host", "admin.internal")).await.status, 405);
