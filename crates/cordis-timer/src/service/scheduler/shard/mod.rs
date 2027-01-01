@@ -383,8 +383,23 @@ impl Shard {
       }
     };
     if deferred {
-      let (def_dg, def_notify) = inner.requeue_deferred_slot(self, slot);
-      let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, def_dg, def_notify) } else { (def_dg, def_notify) };
+      let (mut dg, mut notify) = inner.requeue_deferred_slot(self, slot);
+      if flags & (FLAG_PAUSED | FLAG_RUNNING) == FLAG_RUNNING
+        && matches!(new_policy, OverlapPolicy::BufferAll | OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)
+        && inner.deferred_slots.as_ref().is_none_or(|d| !d.contains_key(&(slot as u32)))
+        && let Some(next) = inner.get_slot_mut(slot).and_then(|j| match &mut j.body {
+          JobBody::Repeat(rb) if j.heap_index == NONE_SLOT && !matches!(rb.spec, RepeatSpec::FixedDelay(_)) => {
+            rb.resched_gen = rb.resched_gen.wrapping_add(1);
+            Some(rb.spec.initial_next(now, now_ms, None, None))
+          }
+          _ => None,
+        })
+      {
+        let (s_dg, s_notify, _) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, false);
+        dg = dg.or(s_dg);
+        notify = notify || s_notify;
+      }
+      let (dg, notify) = if wake_allow_all { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
       return Ok((dg, notify, None, None));
     }
     let cal_changed = update.exclusion_calendar.is_some();

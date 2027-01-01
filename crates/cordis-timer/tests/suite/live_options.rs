@@ -653,3 +653,215 @@ async fn cancel_deferred_job_cleans_up_and_allows_idle_driver_exit() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_upgrade_running_skip_or_buffer_one_to_buffer_all_requeues_heap() {
+  let timer = TimerService;
+  for from in [OverlapPolicy::Skip, OverlapPolicy::BufferOne] {
+    let ctx = Context::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let (st_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&completed), Arc::clone(&gate));
+
+    let handle = timer
+      .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(from), move || {
+        let (st, done, gate) = (Arc::clone(&st_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+        async move {
+          let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+          if n == 1 {
+            gate.notified().await;
+          }
+          done.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 1, "initial run started").await;
+    assert!(handle.is_running());
+
+    handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::BufferAll)).unwrap();
+    assert!(handle.next_run().is_some(), "upgrading {from:?} -> BufferAll must reinsert job onto heap");
+
+    step_ms(50, 3).await;
+    yield_n(8).await;
+    assert_eq!(started.load(Ordering::SeqCst), 1, "BufferAll must not overlap in-flight run");
+
+    gate.notify_one();
+    yield_until(|| completed.load(Ordering::SeqCst) == 4, "in-flight run plus 3 buffered ticks completed").await;
+    yield_n(8).await;
+    assert_eq!(started.load(Ordering::SeqCst), 4, "no duplicate tick should fire on completion");
+
+    adv_ms(50).await;
+    yield_until(|| completed.load(Ordering::SeqCst) == 5, "next scheduled tick fired on cadence").await;
+
+    handle.cancel();
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_upgrade_running_skip_or_buffer_one_to_allow_all_runs_concurrently() {
+  let timer = TimerService;
+  for from in [OverlapPolicy::Skip, OverlapPolicy::BufferOne] {
+    let ctx = Context::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let (st_cb, act_cb, pk_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&active), Arc::clone(&peak), Arc::clone(&completed), Arc::clone(&gate));
+
+    let handle = timer
+      .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(from), move || {
+        let (st, act, pk, done, gate) = (Arc::clone(&st_cb), Arc::clone(&act_cb), Arc::clone(&pk_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+        async move {
+          let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+          pk.fetch_max(cur, Ordering::SeqCst);
+          let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+          if n <= 3 {
+            gate.notified().await;
+          }
+          act.fetch_sub(1, Ordering::SeqCst);
+          done.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 1, "initial run started").await;
+
+    handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(Some(4))).unwrap();
+    assert!(handle.next_run().is_some(), "upgrading {from:?} -> AllowAll must reinsert job onto heap");
+
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 2, "concurrent run 2 started").await;
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 3, "concurrent run 3 started").await;
+    assert_eq!(peak.load(Ordering::SeqCst), 3, "AllowAll should overlap with original {from:?} run");
+
+    gate.notify_waiters();
+    yield_until(|| completed.load(Ordering::SeqCst) == 3, "all 3 concurrent runs completed").await;
+    yield_n(8).await;
+    assert_eq!(started.load(Ordering::SeqCst), 3, "no duplicate tick should fire when original run finishes");
+
+    adv_ms(50).await;
+    yield_until(|| completed.load(Ordering::SeqCst) == 4, "subsequent scheduled tick fired").await;
+
+    handle.cancel();
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_upgrade_fixed_delay_and_paused_stay_off_heap() {
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  // 1. FixedDelay remains off-heap when switching Skip -> BufferAll while running.
+  let fd_started = Arc::new(AtomicUsize::new(0));
+  let fd_gate = Arc::new(Notify::new());
+  let (fd_st_cb, fd_gate_cb) = (Arc::clone(&fd_started), Arc::clone(&fd_gate));
+  let fd = timer
+    .schedule_in(&ctx, TimerSchedule::FixedDelay(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::Skip), move || {
+      let (st, gate) = (Arc::clone(&fd_st_cb), Arc::clone(&fd_gate_cb));
+      async move {
+        if st.fetch_add(1, Ordering::SeqCst) == 0 {
+          gate.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| fd_started.load(Ordering::SeqCst) == 1, "fixed delay run 1 started").await;
+  fd.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::BufferAll)).unwrap();
+  assert!(fd.next_run().is_none(), "FixedDelay must stay off-heap while running");
+
+  step_ms(50, 3).await;
+  fd_gate.notify_one();
+  yield_n(8).await;
+  assert_eq!(fd_started.load(Ordering::SeqCst), 1, "FixedDelay must not buffer ticks while running");
+  adv_ms(50).await;
+  yield_until(|| fd_started.load(Ordering::SeqCst) == 2, "FixedDelay next run fires after completion delay").await;
+  fd.cancel();
+
+  // 2. Paused running Every job stays off-heap when switching Skip -> BufferAll.
+  let p_started = Arc::new(AtomicUsize::new(0));
+  let p_gate = Arc::new(Notify::new());
+  let (p_st_cb, p_gate_cb) = (Arc::clone(&p_started), Arc::clone(&p_gate));
+  let paused = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::Skip), move || {
+      let (st, gate) = (Arc::clone(&p_st_cb), Arc::clone(&p_gate_cb));
+      async move {
+        if st.fetch_add(1, Ordering::SeqCst) == 0 {
+          gate.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| p_started.load(Ordering::SeqCst) == 1, "paused job run 1 started").await;
+  assert!(paused.pause());
+  paused.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::BufferAll)).unwrap();
+  assert!(paused.next_run().is_none(), "paused job must stay off-heap on overlap upgrade");
+
+  step_ms(50, 3).await;
+  p_gate.notify_one();
+  yield_n(8).await;
+  assert_eq!(p_started.load(Ordering::SeqCst), 1, "paused job must not buffer or run ticks");
+  assert!(paused.is_paused());
+  assert!(paused.next_run().is_none());
+  paused.cancel();
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_downgrade_buffer_all_to_buffer_one_or_skip_near_end_at_ms() {
+  let timer = TimerService;
+  for (target, expected_runs) in [(OverlapPolicy::BufferOne, 2usize), (OverlapPolicy::Skip, 1usize)] {
+    let ctx = Context::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Notify::new());
+    let (st_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&completed), Arc::clone(&gate));
+
+    let now = clock_now_ms(&ctx, &timer);
+    let handle = timer
+      .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::BufferAll).with_end_at_ms(now + 120), move || {
+        let (st, done, gate) = (Arc::clone(&st_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+        async move {
+          let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+          if n == 1 {
+            gate.notified().await;
+          }
+          done.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    adv_ms(50).await;
+    yield_until(|| started.load(Ordering::SeqCst) == 1, "run 1 started").await;
+    assert!(handle.is_running());
+
+    handle.update_options(JobOptionsUpdate::new().with_overlap(target)).unwrap();
+
+    // Advance to the +100ms tick while run 1 is still in-flight; next tick (+150ms) exceeds end_at_ms (+120ms).
+    adv_ms(50).await;
+    yield_n(8).await;
+    assert!(handle.is_running(), "run 1 must still be running under {target:?}");
+    assert!(handle.is_active(), "running job must remain active until completion under {target:?}");
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    gate.notify_one();
+    yield_until(|| completed.load(Ordering::SeqCst) == expected_runs, "expected runs completed").await;
+    yield_until(|| !handle.is_active(), "job evicted cleanly after completion").await;
+    assert_eq!(started.load(Ordering::SeqCst), expected_runs);
+    assert!(!handle.is_running());
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
