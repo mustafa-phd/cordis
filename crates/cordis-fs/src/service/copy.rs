@@ -1,8 +1,11 @@
-use super::{Fs, Mount, WriteSource, conf_root, join_child_url, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with, strip_trailing_slash};
+use super::{
+  ATOMIC_TEMP_ATTEMPTS, Fs, Mount, WriteSource, conf_root, decoded_leaf, fast_parent_prefix, join_child_url, join_sibling_url, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with,
+  resolve_target_with, strip_trailing_slash,
+};
 use crate::{
   ByteStream, CopyFilter, CopyFilterEntry, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
-  path::ensure_trailing_slash,
+  path::{ensure_trailing_slash, next_temp_name},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
@@ -69,7 +72,7 @@ impl Fs {
       None => Ok(None),
     }
   }
-  async fn copy_symlink(&self, src: &Url, dst: &Url, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
+  async fn copy_symlink(&self, src: &Url, dst: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     let target = self.read_link(src).await?;
     match self.symlink(target.clone(), dst).await {
       Ok(()) => Ok(0),
@@ -77,12 +80,47 @@ impl Fs {
         if dm.provider.supported_ops().stat && self.lstat_copy_dest(dm, dst).await?.entry_type == EntryType::Directory {
           return Err(fserr(FsErrorCode::IsADirectory, dst, "is a directory"));
         }
-        if opts.force {
-          self.remove_with(dst, RemoveOptions { recursive: false, force: false }).await?;
-          self.symlink(target, dst).await?;
-        } else if opts.error_on_exist {
-          return Err(e);
+        if !opts.force {
+          return if opts.error_on_exist { Err(e) } else { Ok(0) };
         }
+        if sm.provider.supported_ops().stat
+          && dm.provider.supported_ops().stat
+          && let Ok((sf, sctx)) = resolve_target_with(self.policy.as_deref(), sm, src, FsPermissionSet::READ, "copy", false).await
+          && let Ok((dt, dctx)) = resolve_target_with(self.policy.as_deref(), dm, dst, FsPermissionSet::WRITE, "copy", false).await
+          && let Ok(sr) = sm.provider.resolve_and_stat(sf, false, &sctx).await
+          && let Ok(dr) = dm.provider.resolve_and_stat(dt, false, &dctx).await
+          && self.policy.as_deref().is_none_or(|pol| pol.permits(&sr.url, FsPermissionSet::READ) && pol.permits(&dr.url, FsPermissionSet::WRITE))
+          && sr.stats.entry_type == EntryType::Symlink
+          && dr.stats.entry_type == EntryType::Symlink
+          && (sr.url == dr.url || matches!((sr.stats.dev, sr.stats.ino, dr.stats.dev, dr.stats.ino), (Some(sd), Some(si), Some(dd), Some(di)) if sd == dd && si == di))
+        {
+          return Ok(0);
+        }
+        if dm.provider.supported_ops().rename {
+          let dst_clean = strip_trailing_slash(dst);
+          let leaf = decoded_leaf(&dst_clean, false);
+          let fast_par = fast_parent_prefix(&dst_clean);
+          let mut tmp_url = None;
+          for _ in 0..ATOMIC_TEMP_ATTEMPTS {
+            let candidate = join_sibling_url(&dst_clean, fast_par, &next_temp_name(&leaf))?;
+            match self.symlink(target.clone(), &candidate).await {
+              Ok(()) => {
+                tmp_url = Some(candidate);
+                break;
+              }
+              Err(te) if te.code == FsErrorCode::AlreadyExists => continue,
+              Err(te) => return Err(self.redact_err(te, dst, FsPermissionSet::WRITE, "copy")),
+            }
+          }
+          let tmp = tmp_url.ok_or_else(|| fserr(FsErrorCode::AlreadyExists, dst, "failed to allocate temporary symlink"))?;
+          if let Err(re) = self.run_same_mount_pair(dm, (&tmp, FsPermissionSet::WRITE), (&dst_clean, FsPermissionSet::WRITE), |o| o.rename, "rename", |p, cf, ct, ctx| p.rename(cf, ct, ctx)).await {
+            let _ = self.remove_with(&tmp, RemoveOptions { recursive: false, force: true }).await;
+            return Err(self.redact_err(re, dst, FsPermissionSet::WRITE, "copy"));
+          }
+          return Ok(0);
+        }
+        self.remove_with(dst, RemoveOptions { recursive: false, force: false }).await?;
+        self.symlink(target, dst).await?;
         Ok(0)
       }
       Err(e) => Err(e),
@@ -90,7 +128,8 @@ impl Fs {
   }
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
     if sm.id == dm.id && sm.provider.supported_ops().copy {
-      let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", (true, opts.force)).await?;
+      let follow = if sm.provider.capabilities().local_confinement { (opts.dereference, opts.force && opts.dereference) } else { (true, opts.force) };
+      let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", follow).await?;
       match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), filter: None, ..opts.clone() }, &ctx).await {
         Ok(n) => return Ok(n),
         Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
@@ -175,7 +214,8 @@ impl Fs {
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
-    let src_type = if sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some()) {
+    let native_same_mount = !opts.dereference && opts.filter.is_none() && sm.id == dm.id && sm.provider.supported_ops().copy && (self.policy.is_none() || sm.provider.capabilities().local_confinement);
+    let src_type = if !native_same_mount && sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some()) {
       Some((if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type)
     } else {
       None
@@ -184,7 +224,7 @@ impl Fs {
       return Ok(0);
     }
     if !opts.dereference && src_type == Some(EntryType::Symlink) && sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink {
-      return self.copy_symlink(&from, &to, &dm, &opts).await;
+      return self.copy_symlink(&from, &to, &sm, &dm, &opts).await;
     }
     self.copy_single(&from, &to, &sm, &dm, &opts).await
   }
@@ -244,24 +284,20 @@ impl Fs {
           } else {
             None
           };
-          let need_mkdir = if opts.recursive && dm.provider.supported_ops().stat {
-            match self.lstat_copy_dest(&dm, &dst).await {
-              Ok(st) if st.entry_type == EntryType::Directory => false,
-              Ok(_) => return Err(fserr(FsErrorCode::NotADirectory, &dst, "not a directory")),
-              Err(e) if e.code == FsErrorCode::NotFound => true,
-              Err(e) => return Err(e),
+          match self.mkdir(&dst).await {
+            Ok(()) => *created_root |= depth == 0,
+            Err(me) if opts.recursive && dm.provider.supported_ops().stat && me.code == FsErrorCode::AlreadyExists => {
+              ensure(self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory, || fserr(FsErrorCode::NotADirectory, &dst, "not a directory"))?
             }
-          } else {
-            true
-          };
-          if need_mkdir {
-            match self.mkdir(&dst).await {
-              Ok(()) => *created_root |= depth == 0,
-              Err(me) if opts.recursive && dm.provider.supported_ops().stat && me.code == FsErrorCode::AlreadyExists => {
-                ensure(self.lstat_copy_dest(&dm, &dst).await?.entry_type == EntryType::Directory, || fserr(FsErrorCode::NotADirectory, &dst, "not a directory"))?
+            Err(me) if opts.recursive && dm.provider.supported_ops().stat && me.code == FsErrorCode::InterceptDenied => {
+              if let Ok(st) = self.lstat_copy_dest(&dm, &dst).await
+                && st.entry_type != EntryType::Directory
+              {
+                return Err(fserr(FsErrorCode::NotADirectory, &dst, "not a directory"));
               }
-              Err(me) => return Err(me),
+              return Err(me);
             }
+            Err(me) => return Err(me),
           }
           let dst_times = (opts.preserve_timestamps && dm.provider.supported_ops().set_times)
             .then(|| st.as_ref().map(|s| (dst.clone(), FileTimes { accessed_ms: s.atime_ms, modified_ms: Some(s.mtime_ms) })))
@@ -296,7 +332,7 @@ impl Fs {
           stack.extend(children.into_iter().rev());
         }
         EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => {
-          self.copy_symlink(&src, &dst, &dm, &opts).await?;
+          self.copy_symlink(&src, &dst, &sm, &dm, &opts).await?;
         }
         _ => {
           let opts_ref = &opts;

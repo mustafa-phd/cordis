@@ -481,15 +481,13 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>, staged_new_wds: Option<&FastHashSet<i32>>) -> Result<i32, Errno> {
+  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>) -> Result<i32, Errno> {
     let wd = inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS)?;
     let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
     if cap < usize::MAX {
-      let staged_count = staged_new_wds.map_or(0, FastHashSet::len);
-      let already_active = self.wd_ref_counts.contains_key(&wd) || staged_new_wds.is_some_and(|s| s.contains(&wd));
+      let already_active = self.wd_ref_counts.contains_key(&wd);
       let frees_old = replacing.is_some_and(|old| old != wd && self.wd_ref_counts.get(&old) == Some(&1));
-      let total_active = self.wd_ref_counts.len() + staged_count;
-      let effective_len = if frees_old { total_active.saturating_sub(1) } else { total_active };
+      let effective_len = if frees_old { self.wd_ref_counts.len().saturating_sub(1) } else { self.wd_ref_counts.len() };
       if !already_active && effective_len >= cap {
         let _ = inotify::remove_watch(&*self.thread.fd, wd);
         return Err(Errno::NOSPC);
@@ -499,27 +497,13 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn stage_watch_linux(&mut self, path: &Path, staged: &mut Vec<(PathBuf, i32)>, staged_new_wds: &mut FastHashSet<i32>) -> Result<i32, Errno> {
-    let wd = self.add_watch_linux(path, None, Some(staged_new_wds))?;
+  fn register_watch_linux_locked(&mut self, map: &mut WdMap, path: &Path) -> Result<i32, Errno> {
+    let wd = self.add_watch_linux(path, None)?;
     let prev = self.os_dirs.insert(path.to_path_buf(), wd);
     debug_assert!(prev.is_none());
-    staged.push((path.to_path_buf(), wd));
-    if !self.wd_ref_counts.contains_key(&wd) {
-      staged_new_wds.insert(wd);
-    }
+    wd_map_insert(map, wd, Arc::from(path));
+    self.wd_ref_counts.insert(wd, map[&wd].len());
     Ok(wd)
-  }
-
-  #[cfg(target_os = "linux")]
-  fn commit_linux_watches(&mut self, staged: Vec<(PathBuf, i32)>) {
-    if staged.is_empty() {
-      return;
-    }
-    let mut map = write(&self.wd_to_path);
-    for (path, wd) in staged {
-      wd_map_insert(&mut map, wd, Arc::from(path.as_path()));
-      self.wd_ref_counts.insert(wd, map[&wd].len());
-    }
   }
 
   pub(super) fn reset_watch_budget(&mut self, budget: usize) {
@@ -546,28 +530,29 @@ impl OsWatchTable {
     #[cfg(target_os = "linux")]
     {
       let mut to_scan = Vec::with_capacity(budget.min(self.pending_watch.len()));
-      let mut staged: Vec<(PathBuf, i32)> = Vec::new();
-      let mut staged_new_wds: FastHashSet<i32> = FastHashSet::default();
-      while to_scan.len() < budget {
-        let Some(dir) = self.pending_watch.pop_front() else { break };
-        if !self.is_covered_recursive(&dir) {
-          continue;
-        }
-        if !self.os_dirs.contains_key(&dir) {
-          match self.stage_watch_linux(&dir, &mut staged, &mut staged_new_wds) {
-            Ok(_) => {}
-            Err(Errno::NOSPC) => {
-              let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
-              self.pending_watch.remove_subtree(&drop_prefix);
-              self.nospc_paths.push(dir);
-              break;
-            }
-            Err(_) => continue,
+      {
+        let wd_to_path = Arc::clone(&self.wd_to_path);
+        let mut map = write(&wd_to_path);
+        while to_scan.len() < budget {
+          let Some(dir) = self.pending_watch.pop_front() else { break };
+          if !self.is_covered_recursive(&dir) {
+            continue;
           }
+          if !self.os_dirs.contains_key(&dir) {
+            match self.register_watch_linux_locked(&mut map, &dir) {
+              Ok(_) => {}
+              Err(Errno::NOSPC) => {
+                let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
+                self.pending_watch.remove_subtree(&drop_prefix);
+                self.nospc_paths.push(dir);
+                break;
+              }
+              Err(_) => continue,
+            }
+          }
+          to_scan.push(dir);
         }
-        to_scan.push(dir);
       }
-      self.commit_linux_watches(staged);
       let stepped = to_scan.len();
       for dir in to_scan {
         let _ = for_each_subdir_nofollow::<std::convert::Infallible>(&dir, |child| {
@@ -634,20 +619,23 @@ impl OsWatchTable {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    let mut staged = Vec::with_capacity(1);
-    let mut staged_new_wds = FastHashSet::default();
-    self.stage_watch_linux(path, &mut staged, &mut staged_new_wds).map_err(|e| errno_to_notify(e, Some(path)))?;
-    self.commit_linux_watches(staged);
+    let wd_to_path = Arc::clone(&self.wd_to_path);
+    let mut map = write(&wd_to_path);
+    self.register_watch_linux_locked(&mut map, path).map_err(|e| errno_to_notify(e, Some(path)))?;
     Ok(())
   }
 
   #[cfg(target_os = "linux")]
-  fn rollback_staged_linux(&mut self, staged: Vec<(PathBuf, i32)>, staged_new_wds: FastHashSet<i32>) {
-    for (p, _) in staged.into_iter().rev() {
-      self.os_dirs.remove(&p);
+  fn rollback_registered_linux(&mut self, registered: Vec<(PathBuf, i32)>) {
+    if registered.is_empty() {
+      return;
     }
-    for wd in staged_new_wds {
-      let _ = inotify::remove_watch(&*self.thread.fd, wd);
+    let mut map = write(&self.wd_to_path);
+    for (p, wd) in registered.into_iter().rev() {
+      self.os_dirs.remove(&p);
+      if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
+        let _ = inotify::remove_watch(&*self.thread.fd, wd);
+      }
     }
   }
 
@@ -656,22 +644,26 @@ impl OsWatchTable {
     let _ = open_dir_nofollow(root).map_err(|e| {
       if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound).add_path(root.to_path_buf()) } else { notify::Error::io(e).add_path(root.to_path_buf()) }
     })?;
-    let mut staged: Vec<(PathBuf, i32)> = Vec::new();
-    let mut staged_new_wds: FastHashSet<i32> = FastHashSet::default();
+    let mut registered: Vec<(PathBuf, i32)> = Vec::new();
     if !self.os_dirs.contains_key(root) {
-      self.stage_watch_linux(root, &mut staged, &mut staged_new_wds).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd_to_path = Arc::clone(&self.wd_to_path);
+      let mut map = write(&wd_to_path);
+      let wd = self.register_watch_linux_locked(&mut map, root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      registered.push((root.to_path_buf(), wd));
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut drained_pending: Vec<PathBuf> = Vec::new();
+    let mut pending_batch: Vec<PathBuf> = Vec::new();
     while let Some(dir) = stack.pop() {
-      let scan_res = for_each_subdir_nofollow(&dir, |child| {
+      let mut discovered = Vec::new();
+      let _ = for_each_subdir_nofollow::<std::convert::Infallible>(&dir, |child| {
+        discovered.push(child);
+        Ok(())
+      });
+      for child in discovered {
         let was_watched = self.os_dirs.contains_key(&child);
         if !was_watched {
-          match self.stage_watch_linux(&child, &mut staged, &mut staged_new_wds) {
-            Ok(_) => {}
-            Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(&child))),
-            Err(_) => return Ok(()),
-          }
+          pending_batch.push(child.clone());
         }
         if !was_watched || !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
           stack.push(child);
@@ -680,26 +672,42 @@ impl OsWatchTable {
           self.pending_watch.drain_subtree(&child, &mut drained_pending);
           for p in &drained_pending[start..] {
             if !self.os_dirs.contains_key(p) {
-              match self.stage_watch_linux(p, &mut staged, &mut staged_new_wds) {
-                Ok(_) => {}
-                Err(Errno::NOSPC) => return Err(errno_to_notify(Errno::NOSPC, Some(p))),
-                Err(_) => continue,
-              }
+              pending_batch.push(p.clone());
             }
             stack.push(p.clone());
           }
         }
-        Ok(())
-      });
-      if let Err(err) = scan_res {
-        self.rollback_staged_linux(staged, staged_new_wds);
+      }
+      let mut chunk_err = None;
+      for chunk in pending_batch.chunks(WATCH_SLICE_DIRS) {
+        let wd_to_path = Arc::clone(&self.wd_to_path);
+        let mut map = write(&wd_to_path);
+        for p in chunk {
+          if self.os_dirs.contains_key(p) {
+            continue;
+          }
+          match self.register_watch_linux_locked(&mut map, p) {
+            Ok(wd) => registered.push((p.clone(), wd)),
+            Err(Errno::NOSPC) => {
+              chunk_err = Some(errno_to_notify(Errno::NOSPC, Some(p)));
+              break;
+            }
+            Err(_) => {}
+          }
+        }
+        if chunk_err.is_some() {
+          break;
+        }
+      }
+      pending_batch.clear();
+      if let Some(err) = chunk_err {
+        self.rollback_registered_linux(registered);
         for p in drained_pending {
           self.pending_watch.push(p);
         }
         return Err(err);
       }
     }
-    self.commit_linux_watches(staged);
     Ok(())
   }
 
@@ -800,7 +808,7 @@ impl OsWatchTable {
   fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
     let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
-      let wd = self.add_watch_linux(root, Some(old_wd), None).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.add_watch_linux(root, Some(old_wd)).map_err(|e| errno_to_notify(e, Some(root)))?;
       if wd == old_wd {
         return Ok(());
       }

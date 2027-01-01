@@ -130,7 +130,14 @@ pub(in crate::local) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Pa
 }
 
 pub(in crate::local) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: &CopyOptions) -> FsResult<u64> {
-  let (mut r, sm) = open_local(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)?;
+  let (mut r, sm) = if opts.dereference {
+    open_local(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)?
+  } else {
+    match open_local_nofollow(src.0, src.1, cache, src.2, Op::Read, SafeOpenOptions::read_only(), None)? {
+      Some(pair) => pair,
+      None => return copy_symlink_sync(src, dst, cache, opts),
+    }
+  };
   let spec = SafeOpenOptions { write: true, create: opts.force, create_new: !opts.force, ..Default::default() };
   let (mut w, dm) = match open_local(dst.0, dst.1, cache, dst.2, Op::Mut, spec, None) {
     Ok(pair) => pair,
@@ -225,17 +232,85 @@ fn open_symlink_target(path: &Path, root: Option<&Path>, cache: Option<&RootCach
   Ok(SymlinkTarget { root: t.handle, par: par_dir, leaf, confined: Some((par_rel, canon_root)) })
 }
 
+fn create_symlink_in_dir(ph: &CapDir, target: &str, leaf: &OsStr) -> io::Result<()> {
+  #[cfg(not(windows))]
+  {
+    ph.symlink_contents(target, leaf)
+  }
+  #[cfg(windows)]
+  {
+    if ph.metadata(target).is_ok_and(|m| m.is_dir()) { ph.symlink_dir(target, leaf) } else { ph.symlink_file(target, leaf) }
+  }
+}
+
+fn copy_symlink_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, opts: &CopyOptions) -> FsResult<u64> {
+  let target = read_link_sync(src.0, src.1, cache, src.2)?;
+  match symlink_sync(&target, dst.0, dst.1, cache, dst.2) {
+    Ok(()) => Ok(0),
+    Err(e) if e.code == FsErrorCode::AlreadyExists => {
+      let dst_st = match stat_sync(dst.0, dst.1, cache, false, false, dst.2) {
+        Ok(st) if st.entry_type == EntryType::Directory => return Err(is_dir_err(dst.2)),
+        Ok(st) => Some(st),
+        Err(se) if se.code == FsErrorCode::InterceptDenied => return Err(se),
+        Err(_) => None,
+      };
+      if !opts.force {
+        return if opts.error_on_exist { Err(e) } else { Ok(0) };
+      }
+      #[cfg(unix)]
+      if let Some(ds) = dst_st
+        && ds.entry_type == EntryType::Symlink
+        && let Ok(ss) = stat_sync(src.0, src.1, cache, false, false, src.2)
+        && ss.entry_type == EntryType::Symlink
+        && matches!((ss.dev, ss.ino, ds.dev, ds.ino), (Some(sd), Some(si), Some(dd), Some(di)) if sd == dd && si == di)
+      {
+        return Ok(0);
+      }
+      #[cfg(not(unix))]
+      {
+        let _ = dst_st;
+        if src.0 == dst.0 {
+          return Ok(0);
+        }
+      }
+      let st = open_symlink_target(dst.0, dst.1, cache, dst.2, Op::Mut)?;
+      let confined = st.confined.is_some();
+      if let (Some(rp), Some((par_rel, croot))) = (dst.1, &st.confined) {
+        validate_symlink_target_in_dir(&st.root, rp, croot, par_rel, &target, dst.2)?;
+      }
+      let ph = st.parent_dir();
+      let leaf_str = st.leaf.to_string_lossy();
+      for _ in 0..crate::service::ATOMIC_TEMP_ATTEMPTS {
+        let tmp_name = crate::path::next_temp_name(&leaf_str);
+        match create_symlink_in_dir(ph, &target, OsStr::new(&tmp_name)) {
+          Ok(()) => match ph.rename(&tmp_name, ph, &st.leaf) {
+            Ok(()) => {
+              if let Some(c) = cache {
+                c.invalidate_path(dst.0);
+              }
+              return Ok(0);
+            }
+            Err(re) => {
+              let _ = ph.remove_file(&tmp_name);
+              return Err(err_for(confined, re, dst.2, Op::DirMut));
+            }
+          },
+          Err(te) if te.kind() == ErrorKind::AlreadyExists => continue,
+          Err(te) => return Err(err_for(confined, te, dst.2, Op::Mut)),
+        }
+      }
+      Err(fserr(FsErrorCode::AlreadyExists, dst.2, "failed to allocate temporary symlink"))
+    }
+    Err(e) => Err(e),
+  }
+}
+
 pub(in crate::local) fn symlink_sync(target: &str, link: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<()> {
   let st = open_symlink_target(link, root, cache, url, Op::Mut)?;
   if let (Some(rp), Some((par_rel, croot))) = (root, &st.confined) {
     validate_symlink_target_in_dir(&st.root, rp, croot, par_rel, target, url)?;
   }
-  let ph = st.parent_dir();
-  #[cfg(not(windows))]
-  let res = ph.symlink_contents(target, &st.leaf);
-  #[cfg(windows)]
-  let res = if ph.metadata(target).is_ok_and(|m| m.is_dir()) { ph.symlink_dir(target, &st.leaf) } else { ph.symlink_file(target, &st.leaf) };
-  res.map_err(|e| err_for(st.confined.is_some(), e, url, Op::Mut))?;
+  create_symlink_in_dir(st.parent_dir(), target, &st.leaf).map_err(|e| err_for(st.confined.is_some(), e, url, Op::Mut))?;
   if let Some(c) = cache {
     c.invalidate_path(link);
   }

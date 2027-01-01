@@ -3648,3 +3648,100 @@ async fn non_recursive_copy_preserves_symlinks_on_memory_and_cross_mount() {
   assert_err!(fs.copy_with("memory:///dangling_link", "memory:///deref_dangling", CopyOptions { dereference: true, ..Default::default() }).await, NotFound);
   assert_err!(fs.copy_with("memory:///dir_link", "memory:///deref_dir", CopyOptions { dereference: true, ..Default::default() }).await, IsADirectory);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn copy_symlink_self_copy_atomic_overwrite_and_rename_failure_cleanup() {
+  use cordis_fs::{BoxFuture, Capabilities, DirEntryStream, FsError, FsProvider, FsResult, OpContext, RealpathResult, Stats, SupportedOps, WriteOptions, WriteResult};
+
+  struct SymlinkRenameWrapper {
+    inner: MemoryFs,
+    fail_rename: bool,
+    allow_rename: bool,
+  }
+  impl FsProvider for SymlinkRenameWrapper {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      SupportedOps { copy: false, rename: self.allow_rename, ..self.inner.supported_ops() }
+    }
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      self.inner.realpath(url, ctx)
+    }
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+      self.inner.readdir(url, ctx)
+    }
+    fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.mkdir(url, recursive, ctx)
+    }
+    fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.inner.write_bytes(url, data, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.symlink(target, link, ctx)
+    }
+    fn read_link(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
+      self.inner.read_link(url, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      if self.fail_rename {
+        return Box::pin(async move { Err(FsError::new(FsErrorCode::PermissionDenied, Some(dest), "injected rename failure")) });
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+  }
+
+  let fs = Fs::new();
+  let _m1 = fs.mount("mem:", Arc::new(MemoryFs::new())).unwrap();
+  let _m2 = fs.mount("atomic:", Arc::new(SymlinkRenameWrapper { inner: MemoryFs::new(), fail_rename: false, allow_rename: true })).unwrap();
+  let _m3 = fs.mount("failren:", Arc::new(SymlinkRenameWrapper { inner: MemoryFs::new(), fail_rename: true, allow_rename: true })).unwrap();
+  let _m4 = fs.mount("noren:", Arc::new(SymlinkRenameWrapper { inner: MemoryFs::new(), fail_rename: false, allow_rename: false })).unwrap();
+
+  // MemoryFs native copy_with & Fs::copy_symlink (copy: false) both guard self-copy via same path and aliased parent.
+  for scheme in ["mem", "atomic", "noren"] {
+    fs.mkdir(format!("{scheme}:///real_dir")).await.unwrap();
+    fs.write_file(format!("{scheme}:///real_dir/a.txt"), "alpha").await.unwrap();
+    fs.write_file(format!("{scheme}:///real_dir/b.txt"), "beta").await.unwrap();
+    fs.symlink("a.txt", format!("{scheme}:///real_dir/link_a")).await.unwrap();
+    fs.symlink("b.txt", format!("{scheme}:///real_dir/link_b")).await.unwrap();
+    fs.symlink("real_dir", format!("{scheme}:///alias_dir")).await.unwrap();
+    fs.mkdir(format!("{scheme}:///real_dir/sub_dir")).await.unwrap();
+
+    // Self-copy via same path and via aliased parent symlink preserves link.
+    assert_eq!(fs.copy(format!("{scheme}:///real_dir/link_a"), format!("{scheme}:///real_dir/link_a")).await.unwrap(), 0);
+    assert_eq!(fs.copy(format!("{scheme}:///real_dir/link_a"), format!("{scheme}:///alias_dir/link_a")).await.unwrap(), 0);
+    assert_eq!(fs.read_link(format!("{scheme}:///real_dir/link_a")).await.unwrap(), "a.txt");
+
+    // Overwrite existing symlink replaces the link itself without touching b.txt and leaves no temp entries.
+    assert_eq!(fs.copy(format!("{scheme}:///real_dir/link_a"), format!("{scheme}:///real_dir/link_b")).await.unwrap(), 0);
+    assert_eq!(fs.read_link(format!("{scheme}:///real_dir/link_b")).await.unwrap(), "a.txt");
+    assert_eq!(fs.read_text(format!("{scheme}:///real_dir/b.txt")).await.unwrap(), "beta");
+
+    // Directory destination rejected.
+    assert_err!(fs.copy(format!("{scheme}:///real_dir/link_a"), format!("{scheme}:///real_dir/sub_dir")).await, IsADirectory);
+
+    let names: Vec<_> = fs.readdir(format!("{scheme}:///real_dir/")).await.unwrap().into_iter().map(|e| e.name().to_owned()).collect();
+    assert!(!names.iter().any(|n| n.contains(".tmp-")), "unexpected temp entry in {scheme}: {names:?}");
+  }
+
+  // Rename failure cleans up the temporary sibling symlink and preserves the existing destination.
+  fs.mkdir("failren:///d").await.unwrap();
+  fs.write_file("failren:///d/a.txt", "alpha").await.unwrap();
+  fs.write_file("failren:///d/b.txt", "beta").await.unwrap();
+  fs.symlink("a.txt", "failren:///d/src_link").await.unwrap();
+  fs.symlink("b.txt", "failren:///d/dst_link").await.unwrap();
+  assert_err!(fs.copy("failren:///d/src_link", "failren:///d/dst_link").await, PermissionDenied);
+  assert_eq!(fs.read_link("failren:///d/dst_link").await.unwrap(), "b.txt");
+  let names: Vec<_> = fs.readdir("failren:///d/").await.unwrap().into_iter().map(|e| e.name().to_owned()).collect();
+  assert!(!names.iter().any(|n| n.contains(".tmp-")), "orphan temp symlink left after rename failure: {names:?}");
+}

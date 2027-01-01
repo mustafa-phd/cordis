@@ -144,7 +144,7 @@ impl Fs {
       other => other,
     }
   }
-  async fn run_same_mount_pair(
+  pub(super) async fn run_same_mount_pair(
     &self, sm: &Mount, (from, sp): (&Url, FsPermissionSet), (to, dp): (&Url, FsPermissionSet), chk: fn(SupportedOps) -> bool, op: &str,
     f: impl for<'a> FnOnce(&'a dyn FsProvider, Url, Url, &'a OpContext) -> BoxFuture<'a, FsResult<()>>,
   ) -> FsResult<()> {

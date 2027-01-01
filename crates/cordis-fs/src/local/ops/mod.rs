@@ -124,15 +124,29 @@ fn open_in_cap_dir(dir: &CapDir, rel: &Path, s: SafeOpenOptions, single: bool, n
   dir.open_with(rel, &s.to_cap_options(nofollow)).map(cap_std::fs::File::into_std)
 }
 pub(in crate::local) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>) -> FsResult<(std::fs::File, Metadata)> {
+  open_local_inner((path, root, url), cache, op, s, im, false)?.ok_or_else(|| io_err(io::Error::new(ErrorKind::InvalidInput, "unexpected symlink"), url, op))
+}
+pub(in crate::local) fn open_local_nofollow(
+  path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>,
+) -> FsResult<Option<(std::fs::File, Metadata)>> {
+  open_local_inner((path, root, url), cache, op, s, im, true)
+}
+fn open_local_inner(
+  (path, root, url): (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, op: Op, s: SafeOpenOptions, im: Option<&str>, nofollow: bool,
+) -> FsResult<Option<(std::fs::File, Metadata)>> {
   #[cfg(unix)]
   if root.is_none() {
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut o = std::fs::OpenOptions::new();
-    o.read(s.read).write(s.write).append(s.append).create(!s.create_new && s.create).create_new(s.create_new).truncate(s.truncate).custom_flags(OFlags::NONBLOCK.bits() as i32);
+    let flags = if nofollow { OFlags::NONBLOCK | OFlags::NOFOLLOW } else { OFlags::NONBLOCK };
+    o.read(s.read).write(s.write).append(s.append).create(!s.create_new && s.create).create_new(s.create_new).truncate(s.truncate).custom_flags(flags.bits() as i32);
     s.mode.map(|m| o.mode(m & 0o7777));
     return match o.open(path) {
-      Ok(f) => verify_opened_file(f, url, op, im),
+      Ok(f) => verify_opened_file(f, url, op, im).map(Some),
       Err(e) => {
+        if nofollow && super::io_util::is_eloop(&e) && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+          return Ok(None);
+        }
         check_nxio(&e, url, im, || std::fs::metadata(path).ok().map(|m| (m.is_file(), m.is_dir())))?;
         Err(map_open_err(e, url, op, im, false))
       }
@@ -140,8 +154,12 @@ pub(in crate::local) fn open_local(path: &Path, root: Option<&Path>, cache: Opti
   }
   #[cfg(unix)]
   if let Some((vd, rel)) = fast_confined_root(root, path, cache, url, op, false) {
-    match open_in_cap_dir(&vd.dir, &rel, s, is_single_comp(&rel), false) {
-      Ok(f) => return verify_opened_file(f, url, op, im),
+    let single = is_single_comp(&rel);
+    match open_in_cap_dir(&vd.dir, &rel, s, single, nofollow) {
+      Ok(f) => return verify_opened_file(f, url, op, im).map(Some),
+      Err(e) if nofollow && super::io_util::is_eloop(&e) && (single || vd.dir.symlink_metadata(&rel).is_ok_and(|m| m.file_type().is_symlink())) => {
+        return Ok(None);
+      }
       Err(e) if !is_escape_err(&e) && e.raw_os_error() != Some(Errno::NXIO.raw_os_error()) && !(s.create_new && e.kind() == ErrorKind::AlreadyExists) => {
         return Err(map_open_err(e, url, op, im, true));
       }
@@ -152,23 +170,35 @@ pub(in crate::local) fn open_local(path: &Path, root: Option<&Path>, cache: Opti
   let mut target =
     Target::open(path, root, cache, url, op, false, create_any).map_err(|e| if let Some(exp) = im.filter(|_| e.code == FsErrorCode::NotFound) { mismatch(url, exp, "no entry") } else { e })?;
   #[cfg(not(unix))]
-  match target.retry_io(true, false, url, create_any, |t| t.stat_raw(true))? {
-    Ok(st) => check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, url, im)?,
-    Err(e) if e.kind() == ErrorKind::NotFound => {
-      if let Some(exp) = im {
-        return Err(mismatch(url, exp, "no entry").with_cause(e));
+  {
+    if nofollow {
+      if let Ok(st) = target.retry_io(false, false, url, create_any, |t| t.stat_raw(false))?
+        && st.entry_type == EntryType::Symlink
+      {
+        return Ok(None);
       }
     }
-    Err(e) if target.confined && is_escape_err(&e) => return Err(err_for(true, e, url, op)),
-    Err(_) => {}
+    match target.retry_io(!nofollow, false, url, create_any, |t| t.stat_raw(!nofollow))? {
+      Ok(st) => check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, url, im)?,
+      Err(e) if e.kind() == ErrorKind::NotFound => {
+        if let Some(exp) = im {
+          return Err(mismatch(url, exp, "no entry").with_cause(e));
+        }
+      }
+      Err(e) if target.confined && is_escape_err(&e) => return Err(err_for(true, e, url, op)),
+      Err(_) => {}
+    }
   }
   let is_conf = target.confined;
-  let file = match target.retry_io(true, false, url, create_any, |t| t.handle.open_with(&t.rel, &s.to_cap_options(false)).map(cap_std::fs::File::into_std))? {
+  let file = match target.retry_io(!nofollow, false, url, create_any, |t| t.handle.open_with(&t.rel, &s.to_cap_options(nofollow)).map(cap_std::fs::File::into_std))? {
     Ok(f) => f,
     Err(e) => {
       #[cfg(unix)]
       {
-        check_nxio(&e, url, im, || target.stat_raw(true).ok().map(|st| (st.entry_type == EntryType::File, st.entry_type == EntryType::Directory)))?;
+        if nofollow && super::io_util::is_eloop(&e) && target.stat_raw(false).is_ok_and(|st| st.entry_type == EntryType::Symlink) {
+          return Ok(None);
+        }
+        check_nxio(&e, url, im, || target.stat_raw(!nofollow).ok().map(|st| (st.entry_type == EntryType::File, st.entry_type == EntryType::Directory)))?;
         if is_conf
           && s.create_new
           && e.kind() == ErrorKind::AlreadyExists
@@ -182,7 +212,7 @@ pub(in crate::local) fn open_local(path: &Path, root: Option<&Path>, cache: Opti
       return Err(map_open_err(e, url, op, im, is_conf));
     }
   };
-  verify_opened_file(file, url, op, im)
+  verify_opened_file(file, url, op, im).map(Some)
 }
 #[inline]
 fn checked_stats(st: Stats, trail: bool, url: &Url) -> FsResult<Stats> {
