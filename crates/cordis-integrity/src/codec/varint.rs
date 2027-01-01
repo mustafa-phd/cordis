@@ -17,7 +17,7 @@ impl_display_error!(VarintError, |s, f| f.write_str(match s {
 }));
 
 pub const fn varint_u64_len(value: u64) -> usize {
-  ((63 - (value | 1).leading_zeros()) as usize) / 7 + 1
+  ((value | 1).ilog2() as usize) / 7 + 1
 }
 
 pub const fn postcard_varint_len(n: usize) -> usize {

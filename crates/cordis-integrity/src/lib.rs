@@ -153,8 +153,11 @@ pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
   era * 146_097 + doe as i64 - 719_468
 }
 
+#[cfg(not(feature = "std"))]
+use alloc::string::String;
+
 /// Formats a Unix timestamp in seconds as a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn format_rfc3339_utc(unix_secs: u64) -> alloc::string::String {
+pub fn format_rfc3339_utc(unix_secs: u64) -> String {
   let days = (unix_secs / 86_400) as i64;
   let rem = (unix_secs % 86_400) as u32;
   let (year, month, day) = civil_from_days(days);

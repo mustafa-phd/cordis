@@ -361,8 +361,24 @@ fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwn
   envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
   verify_policy: impl FnOnce(&P) -> Result<(), IntegrityError>,
 ) -> Result<(Blake3Hash, Vec<u8>, InTotoStatement<P>), IntegrityError> {
-  let (signer_id, payload) = envelope.verify_with_trust_store_for_role_and_path_at(store, required_role, subject_name, now_unix_secs)?;
-  let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
+  let (signer_id, payload, stmt) = if let Some(name) = subject_name {
+    let (signer_id, payload) = envelope.verify_with_trust_store_for_role_and_path_at(store, required_role, Some(name), now_unix_secs)?;
+    let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
+    (signer_id, payload, stmt)
+  } else {
+    let (signer_id, payload) = envelope.verify_with_trust_store_for_role_without_path_at(store, required_role, now_unix_secs)?;
+    let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
+    let subject = stmt.find_subject(None)?;
+    match subject.name.as_deref() {
+      Some(name) => {
+        let _ = store.resolve_key_for_role_and_path_at(&signer_id, required_role, name, now_unix_secs)?;
+      }
+      None => {
+        let _ = store.resolve_key_for_role_opt_path_at(&signer_id, required_role, None, now_unix_secs)?;
+      }
+    }
+    (signer_id, payload, stmt)
+  };
   stmt.verify_subject_digest_validated(subject_name, artifact_bytes)?;
   verify_policy(&stmt.predicate)?;
   Ok((signer_id, payload, stmt))

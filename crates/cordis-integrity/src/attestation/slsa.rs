@@ -419,14 +419,9 @@ impl SlsaProvenancePolicy {
         return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));
       }
     }
-    verify_timestamp_freshness(
-      provenance.run_details.metadata.as_ref().and_then(|m| m.finished_on.as_deref()),
-      self.min_finished_on_unix_secs,
-      self.max_age_secs,
-      now_unix_secs,
-      "SLSA",
-      "metadata.finishedOn",
-    )?;
+    let metadata = provenance.run_details.metadata.as_ref();
+    verify_timestamp_freshness(metadata.and_then(|m| m.started_on.as_deref()), None, None, now_unix_secs, "SLSA", "metadata.startedOn")?;
+    verify_timestamp_freshness(metadata.and_then(|m| m.finished_on.as_deref()), self.min_finished_on_unix_secs, self.max_age_secs, now_unix_secs, "SLSA", "metadata.finishedOn")?;
     Ok(())
   }
 

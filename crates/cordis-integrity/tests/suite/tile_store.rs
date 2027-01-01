@@ -3378,7 +3378,7 @@ fn posix_tile_store_sigkill_writer_worker() {
 #[cfg(unix)]
 fn collect_tile_store_temps(root: &std::path::Path, label: &str) -> std::collections::BTreeSet<std::path::PathBuf> {
   fn walk(dir: &std::path::Path, root: &std::path::Path, label: &str, temps: &mut std::collections::BTreeSet<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+    for entry in fs::read_dir(dir).unwrap().flatten() {
       let path = entry.path();
       if path.is_dir() {
         walk(&path, root, label, temps);

@@ -36,7 +36,7 @@ pub fn merkle_node_hash(left: &Blake3Hash, right: &Blake3Hash) -> Blake3Hash {
 /// Largest power of two strictly less than `n` (requires `n >= 2`).
 #[cfg(feature = "ledger")]
 pub(crate) const fn largest_power_of_two_less_than(n: u64) -> u64 {
-  1u64 << (63 - (n - 1).leading_zeros())
+  1u64 << (n - 1).ilog2()
 }
 fn fold_peaks(peaks: &[Blake3Hash]) -> Option<Blake3Hash> {
   let (&last, init) = peaks.split_last()?;
@@ -88,7 +88,7 @@ impl MerkleFrontier {
     (lo < hi && hi <= self.size).then_some(())?;
     let (mut pos, mut rem, mut idx, mut start_idx, mut end_idx) = (0u64, self.size, 0usize, None, None);
     while rem != 0 {
-      let span = 1u64 << (63 - rem.leading_zeros());
+      let span = 1u64 << rem.ilog2();
       (pos == lo).then(|| start_idx = Some(idx));
       (pos, idx, rem) = (pos + span, idx + 1, rem ^ span);
       if pos == hi {

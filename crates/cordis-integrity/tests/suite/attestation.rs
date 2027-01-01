@@ -2456,7 +2456,8 @@ fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
     .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
     .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
 
-  assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(expected_empty.clone()));
+  let (prov_kid_inferred, _) = verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap();
+  assert_eq!(prov_kid_inferred, kid);
   assert_eq!(verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &prov_policy), Err(expected_empty.clone()));
   assert_eq!(
     verify_slsa_provenance_v1_at(&prov_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &prov_policy),
@@ -2488,7 +2489,8 @@ fn dsse_and_slsa_verifiers_enforce_active_tuf_delegations_fail_closed() {
     .require_resource_uri("https://cordis.dev/releases/acme/plugin.wasm")
     .require_slsa_version("1.0");
 
-  assert_eq!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy), Err(expected_empty.clone()));
+  let (vsa_kid_inferred, _) = verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap();
+  assert_eq!(vsa_kid_inferred, kid);
   assert_eq!(verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some(""), artifact, &vsa_policy), Err(expected_empty));
   assert_eq!(
     verify_slsa_vsa_v1_at(&vsa_env, &store, KeyRoles::WASM_PLUGIN, now, Some("other/plugin.wasm"), artifact, &vsa_policy),
@@ -2705,9 +2707,13 @@ fn default_slsa_and_vsa_policies_enforce_future_skew_without_explicit_bounds() {
   verify_unix_timestamp_freshness(Some(ts), None, None, Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS), "SLSA", "metadata.finishedOn").unwrap();
   assert!(matches!(verify_unix_timestamp_freshness(Some(ts), None, None, Some(ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), "SLSA", "metadata.finishedOn"), Err(IntegrityError::PolicyViolation(_))));
 
-  // Omitted finishedOn remains allowed when neither min nor max_age is configured.
+  // Omitted finishedOn remains allowed when neither min nor max_age is configured,
+  // while a future startedOn is still rejected relative to now_unix_secs.
   let mut no_finished = prov_stmt.predicate.clone();
   no_finished.run_details.metadata.as_mut().unwrap().finished_on = None;
+  assert!(matches!(prov_policy.verify_at(&no_finished, ts - 10_000), Err(IntegrityError::PolicyViolation(_))));
+  prov_policy.verify_at(&no_finished, ts).unwrap();
+  no_finished.run_details.metadata.as_mut().unwrap().started_on = None;
   prov_policy.verify_at(&no_finished, ts - 10_000).unwrap();
   prov_policy.verify_finished_on_freshness(None, Some(ts - 10_000)).unwrap();
 
@@ -2939,4 +2945,123 @@ fn in_toto_and_slsa_verify_sha384_and_sha512_subject_digests() {
       _ => unreachable!(),
     }
   }
+}
+
+#[test]
+fn verify_single_subject_attestation_on_delegated_store_resolves_subject_name() {
+  use cordis_integrity::{
+    PathDelegation, SLSA_VSA_V1_PREDICATE_TYPE, SlsaProvenancePolicy, SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier, verify_slsa_provenance_v1_at,
+    verify_slsa_vsa_v1_at,
+  };
+
+  let signer = kp(186);
+  let mut store = TrustStore::new();
+  let kid = store.insert_with_window_and_roles(signer.public_key().clone(), Some(1_600_000_000), Some(1_800_000_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.add_delegation(PathDelegation::new("acme-plugins", KeyRoles::WASM_PLUGIN, vec![kid], vec!["acme/*".into()], false).unwrap()).unwrap();
+
+  let now = 1_700_000_500u64;
+  let artifact = b"single-subject-delegated-artifact";
+  let prov_policy = SlsaProvenancePolicy::new()
+    .allow_builder("https://cordis.dev/builders/ci/v1")
+    .allow_build_type("https://cordis.dev/build/wasm-plugin/v1")
+    .require_source_uri("git+https://github.com/mustafa-phd/cordis@refs/heads/main");
+
+  let make_prov_env = |subjects: Vec<ResourceDescriptor>| {
+    let mut stmt = sample_slsa_statement(artifact);
+    stmt.subject = subjects;
+    let meta = stmt.predicate.run_details.metadata.as_mut().unwrap();
+    meta.started_on = Some("2023-11-14T22:19:00Z".to_owned());
+    meta.finished_on = Some("2023-11-14T22:20:00Z".to_owned());
+    DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap()
+  };
+
+  // Authorized single subject succeeds with subject_name = None.
+  let ok_env = make_prov_env(vec![ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact))]);
+  let (verified_kid, _) = verify_slsa_provenance_v1_at(&ok_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy).unwrap();
+  assert_eq!(verified_kid, kid);
+
+  // Unauthorized single subject fails with UnauthorizedTargetPath on the decoded subject name.
+  let unauth_env = make_prov_env(vec![ResourceDescriptor::with_blake3("other/plugin.wasm", blake3_hash(artifact))]);
+  assert_eq!(
+    verify_slsa_provenance_v1_at(&unauth_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
+  );
+
+  // Unnamed single subject fails closed under active delegations.
+  let mut unnamed_desc = ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact));
+  unnamed_desc.name = None;
+  let unnamed_env = make_prov_env(vec![unnamed_desc.clone()]);
+  assert_eq!(
+    verify_slsa_provenance_v1_at(&unnamed_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: String::new() })
+  );
+
+  // Multi-subject statement still requires explicit subject_name.
+  let multi_env = make_prov_env(vec![ResourceDescriptor::with_blake3("acme/a.wasm", blake3_hash(artifact)), ResourceDescriptor::with_blake3("acme/b.wasm", blake3_hash(artifact))]);
+  assert!(matches!(verify_slsa_provenance_v1_at(&multi_env, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &prov_policy), Err(IntegrityError::Serialization(_))));
+
+  // Same single-subject delegation behavior for SLSA VSA.
+  let make_vsa_env = |subject: ResourceDescriptor| {
+    let stmt = InTotoStatement::new(
+      vec![subject],
+      SLSA_VSA_V1_PREDICATE_TYPE,
+      SlsaVerificationSummaryV1 {
+        verifier: SlsaVsaVerifier { id: "https://cordis.dev/verifiers/ci/v1".to_owned(), version: BTreeMap::new() },
+        time_verified: Some("2023-11-14T22:20:00Z".to_owned()),
+        resource_uri: Some("https://cordis.dev/releases/acme/plugin.wasm".to_owned()),
+        policy: None,
+        input_attestations: Vec::new(),
+        verification_result: SlsaVerificationResult::Passed,
+        verified_levels: vec!["SLSA_BUILD_LEVEL_3".to_owned()],
+        dependency_levels: BTreeMap::new(),
+        slsa_version: Some("1.0".to_owned()),
+      },
+    );
+    DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap()
+  };
+  let vsa_policy = SlsaVsaPolicy::new().allow_verifier("https://cordis.dev/verifiers/ci/v1").require_verified_level("SLSA_BUILD_LEVEL_3");
+  let vsa_ok = make_vsa_env(ResourceDescriptor::with_blake3("acme/plugin.wasm", blake3_hash(artifact)));
+  assert_eq!(verify_slsa_vsa_v1_at(&vsa_ok, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy).unwrap().0, kid);
+  let vsa_unauth = make_vsa_env(ResourceDescriptor::with_blake3("other/plugin.wasm", blake3_hash(artifact)));
+  assert_eq!(
+    verify_slsa_vsa_v1_at(&vsa_unauth, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: "other/plugin.wasm".into() })
+  );
+  let vsa_unnamed = make_vsa_env(unnamed_desc);
+  assert_eq!(
+    verify_slsa_vsa_v1_at(&vsa_unnamed, &store, KeyRoles::WASM_PLUGIN, now, None, artifact, &vsa_policy),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: kid, role: KeyRoles::WASM_PLUGIN, target_path: String::new() })
+  );
+}
+
+#[test]
+fn slsa_provenance_rejects_future_started_on_without_finished_on() {
+  use cordis_integrity::{DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SlsaProvenancePolicy, verify_slsa_provenance_v1_at};
+
+  let signer = kp(187);
+  let mut store = TrustStore::new();
+  store.insert_with_roles(signer.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let artifact = b"started-on-only-artifact";
+  let started_ts = 1_767_225_660u64; // 2026-01-01T00:01:00Z
+  let mut stmt = sample_slsa_statement(artifact);
+  let meta = stmt.predicate.run_details.metadata.as_mut().unwrap();
+  meta.started_on = Some("2026-01-01T00:01:00Z".to_owned());
+  meta.finished_on = None;
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+
+  let policy = SlsaProvenancePolicy::new().allow_builder("https://cordis.dev/builders/ci/v1").allow_build_type("https://cordis.dev/build/wasm-plugin/v1");
+
+  // Offline verify (no now_unix_secs) and boundary skew succeed.
+  policy.verify(&stmt.predicate).unwrap();
+  let boundary_now = started_ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS;
+  policy.verify_at(&stmt.predicate, boundary_now).unwrap();
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, boundary_now, None, artifact, &policy).unwrap();
+
+  // Future startedOn beyond DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS is rejected even with finishedOn = None.
+  let too_early_now = started_ts - DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1;
+  let policy_err = policy.verify_at(&stmt.predicate, too_early_now).unwrap_err();
+  assert!(matches!(policy_err, IntegrityError::PolicyViolation(ref msg) if msg.contains("metadata.startedOn")));
+  let env_err = verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, too_early_now, None, artifact, &policy).unwrap_err();
+  assert!(matches!(env_err, IntegrityError::PolicyViolation(ref msg) if msg.contains("metadata.startedOn")));
 }

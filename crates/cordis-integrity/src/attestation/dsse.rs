@@ -213,6 +213,10 @@ impl DsseEnvelope {
     self.verify_with_trust_store_for_role_and_path_at(store, required_role, None, now_unix_secs)
   }
 
+  pub(super) fn verify_with_trust_store_for_role_without_path_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
+    self.verify_signatures(|kid| store.resolve_key_for_role_unchecked_path_at(kid, required_role, now_unix_secs), false)
+  }
+
   pub fn verify_with_trust_store_for_role_and_path_at(
     &self, store: &TrustStore, required_role: KeyRoles, target_path: Option<&str>, now_unix_secs: u64,
   ) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
