@@ -111,11 +111,18 @@ pub enum KeygenRole {
   WasmPlugin,
   Checkpoint,
   Root,
+  Witness,
 }
 impl_cli_enum!(
   KeygenRole,
   "unsupported key role",
-  [(Operational, "operational", ["operational"]), (WasmPlugin, "wasm-plugin", ["wasm-plugin"]), (Checkpoint, "checkpoint", ["checkpoint"]), (Root, "root", ["root"])]
+  [
+    (Operational, "operational", ["operational"]),
+    (WasmPlugin, "wasm-plugin", ["wasm-plugin"]),
+    (Checkpoint, "checkpoint", ["checkpoint"]),
+    (Root, "root", ["root"]),
+    (Witness, "witness", ["witness"])
+  ]
 );
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunOptions {

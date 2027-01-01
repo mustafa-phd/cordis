@@ -603,3 +603,126 @@ fn cli_verify_ledger_witness_directory_roles_and_min_witnesses_zero() {
   .unwrap_err();
   assert!(untrusted_err.contains("checkpoint signed by untrusted key"), "unexpected error: {untrusted_err}");
 }
+
+#[tokio::test]
+async fn cli_provenance_flags_native_runtime_boot_and_witness_keygen() {
+  use cordis_cli::NativeRuntime;
+
+  // 1. CLI parsing for `run` and `dev` provenance flags.
+  let CliAction::Run(run_opts) = parse_args(
+    &sv(&[
+      "run", "cordis.yml", "--require-provenance", "--provenance-builder", "https://ci.example.com/b1", "--provenance-builder", "https://ci.example.com/b2", "--provenance-build-type",
+      "https://cordis.dev/build/v1",
+    ]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected Run")
+  };
+  assert!(run_opts.config.require_provenance);
+  assert_eq!(run_opts.config.provenance_builders, vec!["https://ci.example.com/b1", "https://ci.example.com/b2"]);
+  assert_eq!(run_opts.config.provenance_build_types, vec!["https://cordis.dev/build/v1"]);
+
+  let CliAction::Dev(dev_opts) = parse_args(
+    &sv(&["dev", "cordis.yml", "--require-provenance", "--provenance-builder", "https://ci.example.com/dev", "--provenance-build-type", "https://cordis.dev/build/dev"]),
+    WorkerConfig::default(),
+  )
+  .unwrap() else {
+    panic!("expected Dev")
+  };
+  assert!(dev_opts.config.require_provenance);
+  assert_eq!(dev_opts.config.provenance_builders, vec!["https://ci.example.com/dev"]);
+  assert_eq!(dev_opts.config.provenance_build_types, vec!["https://cordis.dev/build/dev"]);
+
+  // 2. NativeRuntime::boot enforces SLSA provenance sidecar at startup (valid passes; missing, tampered, and disallowed-builder fail).
+  let dir = TestProject::new("cli-boot-provenance");
+  let wasm_kg = gen_key(&dir, "plug", KeygenRole::WasmPlugin);
+  let wasm_path = dir.write_file("demo.wasm", crate::common::wasm_helpers::build_minimal_plugin_wasm());
+  let builder_id = "https://ci.example.com/cordis-builder/v1";
+  let build_type = "https://cordis.dev/build/wasm/v1";
+  let signed = run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&wasm_kg.secret_key_path),
+    provenance: true,
+    builder_id: Some(builder_id.into()),
+    build_type: Some(build_type.into()),
+    ..Default::default()
+  })
+  .unwrap();
+  let prov_path = signed.provenance_path.expect("provenance sidecar must be created");
+  let valid_prov_bytes = std::fs::read(&prov_path).unwrap();
+  let cfg_path = dir.write_config("- id: demo\n  name: ./demo.wasm\n");
+
+  let boot_cfg = |builders: Vec<String>, build_types: Vec<String>| WorkerConfig {
+    path: ps(&cfg_path),
+    trust_keys: vec![ps(wasm_kg.trust_store_path.as_ref().unwrap())],
+    require_provenance: true,
+    provenance_builders: builders,
+    provenance_build_types: build_types,
+    ..Default::default()
+  };
+  let empty_env = std::collections::BTreeMap::new();
+  let log_svc = cordis_logger::LoggerService::default();
+  let boot_opts = || cordis_cli::BootOptions { base_process_env: Some(&empty_env), ..Default::default() };
+
+  // 2a. Valid sidecar with matching builder and buildType boots cleanly.
+  let rt = NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts()).await.expect("valid provenance sidecar must boot cleanly");
+  rt.shutdown().await;
+
+  // 2b. Disallowed builder ID fails closed at boot.
+  let wrong_builder_err = NativeRuntime::boot(&boot_cfg(vec!["https://other-ci.example.com/v2".into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts())
+    .await
+    .err()
+    .expect("disallowed builder must fail boot");
+  assert!(wrong_builder_err.to_string().contains("builder") || wrong_builder_err.to_string().contains("provenance"), "unexpected error: {wrong_builder_err}");
+
+  // 2c. Tampered sidecar fails closed at boot.
+  std::fs::write(&prov_path, b"{\"payloadType\":\"tampered\",\"payload\":\"\",\"signatures\":[]}").unwrap();
+  let tampered_err =
+    NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts()).await.err().expect("tampered provenance sidecar must fail boot");
+  assert!(tampered_err.to_string().contains("provenance") || tampered_err.to_string().contains("DSSE") || tampered_err.to_string().contains("signature"), "unexpected error: {tampered_err}");
+
+  // 2d. Missing sidecar fails closed at boot.
+  std::fs::remove_file(&prov_path).unwrap();
+  let missing_err =
+    NativeRuntime::boot(&boot_cfg(vec![builder_id.into()], vec![build_type.into()]), &log_svc.logger("cordis"), boot_opts()).await.err().expect("missing provenance sidecar must fail boot");
+  assert!(missing_err.to_string().contains("provenance"), "unexpected error: {missing_err}");
+  std::fs::write(&prov_path, &valid_prov_bytes).unwrap();
+
+  // 3. `cordis keygen --role witness` creates a valid KeyRoles::WITNESS trust store accepted by `cordis verify-ledger`.
+  let CliAction::Keygen(kg_args) = parse_args(&sv(&["keygen", "--role", "witness"]), WorkerConfig::default()).unwrap() else { panic!("expected Keygen") };
+  assert_eq!(kg_args.role, KeygenRole::Witness);
+  assert_eq!(KeygenRole::Witness.to_key_roles(), KeyRoles::WITNESS);
+
+  let cp_kg = gen_key(&dir, "cp-w", KeygenRole::Checkpoint);
+  let witness_kg = gen_key(&dir, "wit-role", KeygenRole::Witness);
+  let witness_ts_path = witness_kg.trust_store_path.as_ref().expect("witness trust store must be generated");
+  let witness_ts = TrustStore::from_postcard(&std::fs::read(witness_ts_path).unwrap()).unwrap();
+  assert_eq!(witness_ts.len(), 1);
+  let (wit_kid, _, _) = witness_ts.entries().next().expect("witness key entry");
+  assert_eq!(witness_ts.roles(wit_kid), Some(KeyRoles::WITNESS), "witness trust store must authorize only KeyRoles::WITNESS");
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("audit.witness_keygen", blake3_hash(b"ok")).unwrap();
+  let ledger_path = dir.write_file("witness-keygen.ledger.postcard", ledger.to_postcard().unwrap());
+  let origin = "example.com/cordis/witness-keygen";
+  run_sign_ledger(&SignLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    secret_key_path: ps(&cp_kg.secret_key_path),
+    origin: Some(origin.into()),
+    witness_keys: vec![ps(&witness_kg.secret_key_path)],
+    witness_names: vec!["witness-keygen-1".into()],
+    ..Default::default()
+  })
+  .unwrap();
+  let verified = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some(origin.into()),
+    min_witnesses: 1,
+    witness_trust_keys: vec![ps(witness_ts_path)],
+    ..Default::default()
+  })
+  .unwrap();
+  assert_eq!(verified.verified_witnesses, 1);
+}

@@ -388,6 +388,9 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(c.kv_store);
   c.blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(c.blob_store);
   c.trust_keys = p.trust_keys(c.trust_keys);
+  c.require_provenance |= p.fl("require-provenance");
+  c.provenance_builders.extend(p.vals_iter("provenance-builder").map(str::to_owned));
+  c.provenance_build_types.extend(p.vals_iter("provenance-build-type").map(str::to_owned));
   c.config_overrides = p.merge_overrides(c.config_overrides, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

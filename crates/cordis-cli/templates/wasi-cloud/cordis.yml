@@ -16,6 +16,8 @@
   allowed_provides: [{{project_name}}]
   allowed_kv_stores:
     - default
+  allowed_blob_containers:
+    - default
   allowed_variables:
     - greeting
   # Allow publishing or requesting on WASI Messaging topics (exact or NATS wildcard patterns):

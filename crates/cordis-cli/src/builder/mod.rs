@@ -48,7 +48,7 @@ pub fn resolve_plugin_toolchain(cfg: Option<PluginToolchain>, dir: &Path) -> Bui
 fn wit_world_for_codegen(world: &str) -> &str {
   match world {
     "wasi-http" => "proxy",
-    "wasi-cloud" => "wasi-cloud",
+    "wasi-cloud" => "wasi-cloud-plugin",
     "wasi-messaging-handler" => "wasi-messaging-handler",
     _ => "plugin",
   }

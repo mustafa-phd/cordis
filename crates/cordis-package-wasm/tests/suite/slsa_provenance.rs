@@ -280,3 +280,33 @@ async fn slsa_provenance_loader_binds_subject_name_and_accepts_multi_subject() {
     .expect("multi-subject provenance must reject unattested plugin name");
   assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("in-toto subject \"unlisted-plugin\" not found")), "unexpected error: {err}");
 }
+
+#[tokio::test]
+async fn slsa_provenance_into_component_rejects_manifest_rename_subject_mismatch() {
+  use cordis_package_wasm::{ComponentOptions, WasmPluginManifest};
+
+  let wasm = build_static_plugin_wasm(b"slsa-rename-check", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(policy);
+
+  // Compile signed plugin "plug" with provenance attested for subject "plug".
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some("plug".into()), None).unwrap();
+  let dsse = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let compiled = loader.compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env).with_provenance(dsse)).await.unwrap().expect("compiled");
+
+  // Passing a signed manifest that renames canonical_name to "renamed-plug" must be rejected with IntegrityMismatch + wasm.rejected ledger event.
+  let mut renamed_manifest = WasmPluginManifest::new("renamed-plug");
+  renamed_manifest.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm, Some("renamed-plug".into()), Some(&renamed_manifest)).unwrap());
+  let before = loader.ledger_snapshot().total_count();
+  let err = loader.into_component(compiled, ComponentOptions::default().with_manifest(renamed_manifest)).err().expect("renamed precompiled plugin must be rejected on provenance subject mismatch");
+  assert!(
+    matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { plugin_name, reason } if plugin_name == "renamed-plug" && reason.contains("subject") && reason.contains("plug")),
+    "expected IntegrityMismatch for subject mismatch, got: {err}"
+  );
+  assert!(loader.ledger_snapshot().total_count() > before);
+  assert!(loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+}

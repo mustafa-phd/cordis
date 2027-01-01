@@ -85,6 +85,7 @@ struct PreparedWasmMeta {
   signer: Option<Blake3Hash>,
   provenance_signer_key_id: Option<Blake3Hash>,
   verified_provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
+  verified_provenance_subject: Option<String>,
   verified_manifest_digest: Option<Blake3Hash>,
   verified_manifest_envelope: Option<Arc<WasmSignedEnvelope>>,
   trust_store_gen: u64,
@@ -165,6 +166,7 @@ impl PreparedWasmMeta {
       signer_key_id: self.signer,
       provenance_signer_key_id: self.provenance_signer_key_id,
       verified_provenance_policy: self.verified_provenance_policy,
+      verified_provenance_subject: self.verified_provenance_subject,
       verified_manifest_digest: self.verified_manifest_digest,
       verified_manifest_envelope: self.verified_manifest_envelope,
       trust_store_gen: self.trust_store_gen,
@@ -606,6 +608,13 @@ impl WasmPluginLoader {
     if compiled.verified_provenance_policy.as_deref() != Some(policy) {
       self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
       return Err(WasmHostError::IntegrityMismatch { plugin_name: name.to_owned(), reason: "SLSA provenance policy changed since plugin was compiled".into() });
+    }
+    if compiled.verified_provenance_subject.as_deref() != Some(name) {
+      self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: name.to_owned(),
+        reason: format!("SLSA provenance subject {:?} does not match resolved plugin name {:?}", compiled.verified_provenance_subject.as_deref().unwrap_or("<none>"), name),
+      });
     }
     if let Err(err) = revalidate_cached_signer(trust_store, prov_key_id, (None, None)) {
       self.record_ledger_event("wasm.rejected", name, compiled.digest, Some(prov_key_id));

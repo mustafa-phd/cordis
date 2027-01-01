@@ -35,6 +35,12 @@ pub struct WorkerConfig {
   pub env_allow: Vec<String>,
   pub plugin_builds: Vec<PluginBuildConfig>,
   pub allow_unsigned_wasm: bool,
+  #[serde(default)]
+  pub require_provenance: bool,
+  #[serde(default)]
+  pub provenance_builders: Vec<String>,
+  #[serde(default)]
+  pub provenance_build_types: Vec<String>,
   pub allow_loopback_http: bool,
   pub trust_keys: Vec<String>,
   pub log_format: Option<cordis_logger::OutputFormat>,
@@ -166,6 +172,9 @@ impl Default for WorkerConfig {
       env_allow: vec![],
       plugin_builds: vec![],
       allow_unsigned_wasm: false,
+      require_provenance: false,
+      provenance_builders: vec![],
+      provenance_build_types: vec![],
       allow_loopback_http: false,
       trust_keys: vec![],
       log_format: None,

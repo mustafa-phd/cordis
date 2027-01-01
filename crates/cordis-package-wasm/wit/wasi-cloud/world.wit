@@ -48,6 +48,13 @@ world wasi-cloud-sdk {
     import wasi:messaging/request-reply@0.2.0-draft;
 }
 
+world wasi-cloud-plugin {
+    include wasi-cloud-sdk;
+
+    import cordis:plugin/host@1.0.0;
+    export cordis:plugin/guest@1.0.0;
+}
+
 world wasi-messaging-handler {
     import wasi:messaging/types@0.2.0-draft;
     import wasi:messaging/producer@0.2.0-draft;
