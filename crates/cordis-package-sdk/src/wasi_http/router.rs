@@ -248,10 +248,13 @@ fn decode_path_segment(raw: &str) -> Result<alloc::borrow::Cow<'_, str>, ()> {
           return Err(());
         };
         let decoded = (hi << 4) | lo;
-        if matches!(decoded, 0 | b'/' | b'\\') {
-          return Err(());
+        match decoded {
+          0 | b'/' | b'\\' => return Err(()),
+          b'?' => out.extend_from_slice(b"%3F"),
+          b'#' => out.extend_from_slice(b"%23"),
+          b'%' => out.extend_from_slice(b"%25"),
+          _ => out.push(decoded),
         }
-        out.push(decoded);
         i += 3;
       }
       b => {
@@ -363,10 +366,13 @@ fn build_params(param_names: &[Box<str>], captures: &[Capture<'_>]) -> Params {
       continue;
     }
     let val = match *cap {
-      Capture::Segment(s) => String::from(s),
+      Capture::Segment(s) => percent_decode(s, false),
       Capture::Wildcard([]) => String::new(),
-      Capture::Wildcard([only]) => String::from(*only),
-      Capture::Wildcard(parts) => parts.join("/"),
+      Capture::Wildcard([only]) => percent_decode(only, false),
+      Capture::Wildcard(parts) => {
+        let joined = parts.join("/");
+        if joined.as_bytes().contains(&b'%') { percent_decode(&joined, false) } else { joined }
+      }
     };
     entries.push((String::from(&**name), val));
   }

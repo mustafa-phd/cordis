@@ -543,11 +543,11 @@ fn router_normalizes_paths_before_middlewares_preventing_prefix_bypass() {
   let ok = router.handle(Request::get("/public/../admin/secret?mode=full#top").header("x-auth", "ok"));
   assert_eq!((ok.status, ok.body_text().unwrap()), (200, "secret:/admin/secret:Some(\"mode=full\")"));
 
-  // Single-decoding is preserved when middlewares are registered (no double-decoding of %25).
+  // Canonical %25 is preserved in req.path() while extracted params are single-decoded (no double-decoding).
   let pct = router.handle(Request::get("/users/100%25"));
-  assert_eq!((pct.status, pct.body_text().unwrap()), (200, "/users/100%:100%"));
+  assert_eq!((pct.status, pct.body_text().unwrap()), (200, "/users/100%25:100%"));
   let dbl = router.handle(Request::get("/users/%252e%252e"));
-  assert_eq!((dbl.status, dbl.body_text().unwrap()), (200, "/users/%2e%2e:%2e%2e"));
+  assert_eq!((dbl.status, dbl.body_text().unwrap()), (200, "/users/%252e%252e:%2e%2e"));
 
   // Malformed or root-escaping paths fail with 400 BEFORE middlewares execute.
   let before = mw_hits.load(Ordering::Relaxed);
@@ -697,4 +697,55 @@ fn typed_query_and_path_extractors_with_serde_and_400_errors() {
   // Query<()> succeeds on empty query and fails with 400 on non-empty query.
   assert_eq!(router.handle(Request::get("/unit")).status, 200);
   assert_eq!(router.handle(Request::get("/unit?x=1")).status, 400);
+}
+
+#[test]
+fn router_preserves_encoded_delimiters_in_path_with_query() {
+  use cordis_package_sdk::wasi_http::{Path, Query};
+  use std::collections::BTreeMap;
+
+  // 1. %3F / %3f must NOT inject query parameters into Query or truncate path.
+  let mut query_router = Router::new();
+  query_router
+    .route_typed(Method::Get, "/users/:id", |(req, Path(id), Query(q)): (Request, Path<String>, Query<BTreeMap<String, String>>)| {
+      format!("{}|{}|role={}", req.path(), id, q.get("role").map_or("none", String::as_str))
+    })
+    .get("/users/alice", |_req, _params| Response::text("static-alice"));
+
+  let q_upper = query_router.handle(Request::get("/users/alice%3Frole=admin"));
+  assert_eq!((q_upper.status, q_upper.body_text().unwrap()), (200, "/users/alice%3Frole=admin|alice?role=admin|role=none"));
+
+  let q_lower = query_router.handle(Request::get("/users/alice%3frole=admin?role=user"));
+  assert_eq!((q_lower.status, q_lower.body_text().unwrap()), (200, "/users/alice%3Frole=admin|alice?role=admin|role=user"));
+
+  // 2. %23 must NOT truncate path or route /admin%23public to /admin.
+  let mut frag_router = Router::new();
+  frag_router.get("/admin", |_req, _params| Response::text("admin-only"));
+  assert_eq!(frag_router.handle(Request::get("/admin%23public")).status, 404);
+
+  let mut frag_param_router = Router::new();
+  frag_param_router.get("/admin", |_req, _params| Response::text("admin-only")).get("/:slug", |req, params| Response::text(format!("{}|{}", req.path(), params.get("slug").unwrap_or(""))));
+  let frag_hit = frag_param_router.handle(Request::get("/admin%23public"));
+  assert_eq!((frag_hit.status, frag_hit.body_text().unwrap()), (200, "/admin%23public|admin#public"));
+
+  // 3 & 4. Re-normalization after middleware path rewrite must NOT double-decode %252e%252e
+  //        (ACL bypass) and must NOT return 400 Bad Request on valid /api/items/100%25 literals.
+  let mut mw_router = Router::new();
+  mw_router
+    .middleware(|mut req, next| {
+      if let Some(stripped) = req.path_with_query.strip_prefix("/api") {
+        req.path_with_query = String::from(stripped);
+      }
+      next.run(req)
+    })
+    .middleware(|req, next| if req.path().starts_with("/admin") { Response::forbidden("acl-denied") } else { next.run(req) })
+    .get("/admin", |_req, _params| Response::text("secret-admin"))
+    .get("/public/:seg/admin", |req, params| Response::text(format!("{}|{}", req.path(), params.get("seg").unwrap_or(""))))
+    .get("/items/:id", |req, params| Response::text(format!("{}|{}", req.path(), params.get("id").unwrap_or(""))));
+
+  let dbl = mw_router.handle(Request::get("/api/public/%252e%252e/admin"));
+  assert_eq!((dbl.status, dbl.body_text().unwrap()), (200, "/public/%252e%252e/admin|%2e%2e"));
+
+  let pct = mw_router.handle(Request::get("/api/items/100%25"));
+  assert_eq!((pct.status, pct.body_text().unwrap()), (200, "/items/100%25|100%"));
 }
