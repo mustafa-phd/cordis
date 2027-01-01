@@ -1537,3 +1537,54 @@ async fn single_file_root_cache_isolates_distinct_fs_instances_and_remounts() {
   let r_v2 = inject_get_raw(&srv_rm, "/rm/hello.txt").await;
   assert_eq!((r_v2.status, read_body_bytes(r_v2.body).await), (200, b"from-remounted-memory".to_vec()));
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test(start_paused = true)]
+async fn static_files_root_cache_invalidates_immediately_on_remount() {
+  use cordis_fs::MemoryFs;
+  use cordis_server::static_files::{self, StaticConfig};
+
+  let tmp = TempDir::new("static-files-root-cache-remount");
+  let target_a = tmp.path().join("target_a");
+  let link = tmp.path().join("link");
+  std::fs::create_dir_all(&target_a).unwrap();
+  std::fs::write(target_a.join("hello.txt"), b"from-local-target-a").unwrap();
+  std::os::unix::fs::symlink(&target_a, &link).unwrap();
+
+  let link_str = link.to_string_lossy().into_owned();
+  let link_url = url::Url::from_directory_path(&link).unwrap();
+  let target_a_url = url::Url::from_directory_path(&target_a).unwrap();
+
+  let fs = Fs::new();
+  let mount_v1 = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+
+  let (ctx, srv) = in_mem(no_comp_cfg());
+  ctx.provide(Arc::new(fs.clone())).unwrap();
+  static_files::register(&ctx, StaticConfig { root: link_str, fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+  // Warm StaticFiles RootCache with LocalFs (resolves `link` -> `target_a`).
+  let r_v1 = inject_get_raw(&srv, "/hello.txt").await;
+  assert_eq!((r_v1.status, read_body_bytes(r_v1.body).await), (200, b"from-local-target-a".to_vec()));
+
+  // Unmount LocalFs and mount MemoryFs at the same prefix within the 500 ms TTL (no clock advance).
+  // Populate both `target_a/hello.txt` (the old resolved root) and `link/hello.txt` (the new root)
+  // so reusing the stale cached confined root would silently serve `stale-target-a`.
+  drop(mount_v1);
+  let mount_v2 = fs.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(&target_a_url).await.unwrap();
+  fs.write_file(target_a_url.join("hello.txt").unwrap(), "stale-target-a").await.unwrap();
+  fs.mkdir_all(&link_url).await.unwrap();
+  fs.write_file(link_url.join("hello.txt").unwrap(), "from-remounted-memory-v2").await.unwrap();
+
+  let r_v2 = inject_get_raw(&srv, "/hello.txt").await;
+  assert_eq!((r_v2.status, read_body_bytes(r_v2.body).await), (200, b"from-remounted-memory-v2".to_vec()));
+
+  // Remount again to a fresh MemoryFs containing only `link/hello.txt` within the 500 ms TTL.
+  drop(mount_v2);
+  let _mount_v3 = fs.mount("file:///", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all(&link_url).await.unwrap();
+  fs.write_file(link_url.join("hello.txt").unwrap(), "from-remounted-memory-v3").await.unwrap();
+
+  let r_v3 = inject_get_raw(&srv, "/hello.txt").await;
+  assert_eq!((r_v3.status, read_body_bytes(r_v3.body).await), (200, b"from-remounted-memory-v3".to_vec()));
+}
