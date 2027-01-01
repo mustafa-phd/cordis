@@ -725,3 +725,95 @@ async fn concurrent_root_registration_and_parent_recreation_recovers_and_detects
     assert_eq!(fs.stat(url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   }
 }
+
+#[tokio::test]
+async fn unrelated_sibling_deletions_preserve_concurrent_watch_registration_while_tracked_deletions_invalidate() {
+  let _hub_guard = watch_hub_lock().write().await;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  let base = TempDir::new_canonical("fs-unrelated-sibling-epoch");
+  let parent = base.join("parent");
+  let anchor = parent.join("anchor");
+  std::fs::create_dir_all(&anchor).unwrap();
+  std::fs::write(anchor.join("a.txt"), "anchor").unwrap();
+
+  let anchor_fs = Fs::new();
+  let _anchor_mount = anchor_fs.mount("file:///", Arc::new(LocalFs::confined(&anchor))).unwrap();
+  assert_eq!(anchor_fs.read_text(&file_url(&anchor.join("a.txt"))).await.unwrap(), "anchor");
+
+  #[cfg(target_os = "linux")]
+  let baseline_watches = crate::common::count_inotify_watches();
+
+  const ROOTS: usize = 32;
+  let mut root_dirs = Vec::with_capacity(ROOTS);
+  for i in 0..ROOTS {
+    let root = parent.join(format!("root_{i:02}"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("data.txt"), format!("ok-{i}")).unwrap();
+    root_dirs.push(root);
+  }
+
+  let done = Arc::new(AtomicBool::new(false));
+  let churn_ops = Arc::new(AtomicUsize::new(0));
+  let done_churn = Arc::clone(&done);
+  let ops_churn = Arc::clone(&churn_ops);
+  let parent_churn = parent.clone();
+  let churn = tokio::task::spawn_blocking(move || {
+    let mut seq = 0u64;
+    while !done_churn.load(Ordering::Acquire) {
+      let a = parent_churn.join(format!("unrelated_a_{seq}"));
+      let b = parent_churn.join(format!("unrelated_b_{seq}"));
+      std::fs::create_dir(&a).unwrap();
+      std::fs::rename(&a, &b).unwrap();
+      std::fs::remove_dir(&b).unwrap();
+      seq = seq.wrapping_add(1);
+      ops_churn.fetch_add(1, Ordering::Release);
+    }
+  });
+
+  wait_until("sibling churn started", || async { churn_ops.load(Ordering::Acquire) > 0 }).await;
+
+  let mut mounts = Vec::with_capacity(ROOTS);
+  for (i, root) in root_dirs.iter().enumerate() {
+    let fs = Fs::new();
+    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(root))).unwrap();
+    let url = file_url(&root.join("data.txt"));
+    assert_eq!(fs.read_text(&url).await.unwrap(), format!("ok-{i}"));
+    mounts.push((fs, mount, root.clone(), url));
+  }
+
+  done.store(true, Ordering::Release);
+  churn.await.unwrap();
+
+  #[cfg(target_os = "linux")]
+  assert_eq!(crate::common::count_inotify_watches(), baseline_watches + ROOTS, "unrelated sibling deletions must not abort concurrent RootWatchHub::register");
+
+  // Tracked root deletion must still invalidate and detach its watch.
+  let (ref fs_0, _, ref root_0, ref url_0) = mounts[0];
+  std::fs::remove_dir_all(root_0).unwrap();
+  wait_until("tracked root deletion invalidates confined root", || async { fs_0.read_text(url_0).await.is_err_and(|e| matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound)) }).await;
+
+  // Tracked ancestor rename/swap must still invalidate remaining roots.
+  let moved = base.join("parent_moved");
+  std::fs::rename(&parent, &moved).unwrap();
+  #[cfg(unix)]
+  {
+    let outside = TempDir::new_canonical("fs-unrelated-sibling-outside");
+    std::fs::create_dir_all(outside.join("root_01")).unwrap();
+    std::fs::write(outside.join("root_01/data.txt"), "outside-secret").unwrap();
+    std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+    let (ref fs_1, _, _, ref url_1) = mounts[1];
+    wait_until("tracked ancestor swap invalidates confined root", || async { fs_1.read_text(url_1).await.is_err_and(|e| e.code == FsErrorCode::InterceptDenied) }).await;
+    assert_eq!(fs_1.stat(url_1).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+  #[cfg(not(unix))]
+  {
+    let (ref fs_1, _, _, ref url_1) = mounts[1];
+    wait_until("tracked ancestor rename invalidates confined root", || async { fs_1.read_text(url_1).await.is_err_and(|e| matches!(e.code, FsErrorCode::InterceptDenied | FsErrorCode::NotFound)) })
+      .await;
+  }
+
+  drop(mounts);
+  drop(_anchor_mount);
+  drop(anchor_fs);
+}
