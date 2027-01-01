@@ -507,6 +507,8 @@ impl Http {
           {
             stale.vary = cache_policy::extract_vary_values(rh, &vary_names);
             store.put_entry(&method, key_url, stale.clone(), merged_cc).await;
+          } else {
+            store.delete_url_fast(key_url).await;
           }
           return Ok(build_cached_http_response(Arc::new(stale), method, initial_age));
         } else if resp.status != 304
