@@ -495,6 +495,7 @@ pub(crate) mod native {
 
   #[derive(Clone)]
   pub(crate) struct CachedConfinedRoot {
+    cache_identity: (u64, u64),
     raw_root: Url,
     confined: ConfinedRoot,
     validation: Option<Arc<RootValidation>>,
@@ -651,7 +652,10 @@ pub(crate) mod native {
   }
 
   pub(crate) async fn resolve_confined_root(fs: &Fs, raw_root: &Url, cache: Option<&RootCache>) -> Result<ConfinedRoot, FsError> {
-    let candidate = cache.and_then(|c| cordis_core::lock::read(c).as_ref().filter(|e| e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v)))));
+    let identity = fs.cache_identity();
+    let candidate = cache.and_then(|c| {
+      cordis_core::lock::read(c).as_ref().filter(|e| e.cache_identity == identity && e.raw_root == *raw_root).and_then(|e| e.validation.as_ref().map(|v| (e.confined.clone(), Arc::clone(v))))
+    });
     if let Some((mut confined, v)) = candidate
       && let Some(reused) = try_reuse_validated_root(fs, raw_root, v, |validation, skipped_validation| {
         confined.validation = validation;
@@ -664,13 +668,16 @@ pub(crate) mod native {
     }
     let real = fs.realpath(raw_root.clone()).await?;
     let trimmed = real.as_str().trim_end_matches('/');
-    let confined = match cache.and_then(|c| cordis_core::lock::read(c).as_ref().filter(|e| e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone())) {
-      Some(reused) => reused,
-      None => confine_root_dir(fs, trimmed)?.0,
-    };
+    let confined =
+      match cache.and_then(|c| cordis_core::lock::read(c).as_ref().filter(|e| e.cache_identity == identity && e.confined.root.as_str().trim_end_matches('/') == trimmed).map(|e| e.confined.clone())) {
+        Some(reused) => reused,
+        None => confine_root_dir(fs, trimmed)?.0,
+      };
     if let Some(c) = cache {
       let validation = capture_root_validation(fs, raw_root, &confined.root).await.map(Arc::new);
-      *cordis_core::lock::write(c) = Some(CachedConfinedRoot { raw_root: raw_root.clone(), confined: confined.clone(), validation });
+      if fs.cache_identity() == identity {
+        *cordis_core::lock::write(c) = Some(CachedConfinedRoot { cache_identity: identity, raw_root: raw_root.clone(), confined: confined.clone(), validation });
+      }
     }
     Ok(confined)
   }
