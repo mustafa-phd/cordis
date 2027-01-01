@@ -79,9 +79,12 @@ impl WatchRegistry {
     self.live_trie.insert(&p, p.clone());
     self.live_watches.insert(p);
   }
-  fn remove_live_watch(&mut self, p: &Path) {
+  fn remove_live_watch(&mut self, p: &Path) -> bool {
     if self.live_watches.remove(p) {
       self.live_trie.remove(p);
+      true
+    } else {
+      false
     }
   }
   fn clear_live_watches(&mut self) {
@@ -111,12 +114,11 @@ impl WatchRegistry {
     }
   }
   fn detach_paths(&mut self, paths: &[PathBuf]) {
-    if !paths.is_empty() {
-      self.epoch = self.epoch.wrapping_add(1);
-    }
+    let mut changed = false;
     for p in paths {
-      self.remove_live_watch(p);
+      changed |= self.remove_live_watch(p);
       let empty = if let Some(entries) = self.by_path.get_mut(p) {
+        changed = true;
         mark_weak_map(entries, mark_watch_detached);
         entries.is_empty()
       } else {
@@ -125,6 +127,9 @@ impl WatchRegistry {
       if empty {
         self.by_path.remove(p);
       }
+    }
+    if changed {
+      self.epoch = self.epoch.wrapping_add(1);
     }
   }
   fn missing_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
