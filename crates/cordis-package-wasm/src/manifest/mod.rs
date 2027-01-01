@@ -151,6 +151,35 @@ impl WasmManifestLimits {
   }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WasmManifestDependency {
+  pub name: String,
+  pub path: String,
+  pub expected_blake3: Option<String>,
+}
+
+impl WasmManifestDependency {
+  pub fn new(name: impl Into<String>, path: impl Into<String>) -> Self {
+    Self { name: name.into(), path: path.into(), expected_blake3: None }
+  }
+  opt_builders! {
+    with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
+  }
+  pub fn validate(&self) -> Result<(), WasmHostError> {
+    if is_blank(&self.name) {
+      return Err(inv("manifest dependency name cannot be empty"));
+    }
+    if is_blank(&self.path) {
+      return Err(inv("manifest dependency path cannot be empty"));
+    }
+    if let Some(ref h) = self.expected_blake3 {
+      parse_blake3_hex(h)?;
+    }
+    Ok(())
+  }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WasmPluginManifest {
@@ -165,6 +194,8 @@ pub struct WasmPluginManifest {
   pub allowed_blob_containers: HashSet<String>,
   pub allowed_messaging_topics: HashSet<String>,
   pub allowed_sql_databases: HashSet<String>,
+  #[serde(default)]
+  pub dependencies: Vec<WasmManifestDependency>,
   pub fs_root: Option<String>,
   pub profile: Option<WasmResourceProfile>,
   pub limits: Option<WasmManifestLimits>,
@@ -185,6 +216,7 @@ impl WasmPluginManifest {
     ]
     .iter()
     .any(|s| !s.is_empty())
+      || !self.dependencies.is_empty()
       || self.fs_root.is_some()
       || self.profile.is_some()
       || self.limits.is_some()
@@ -211,6 +243,14 @@ impl WasmPluginManifest {
     with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
     with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
     with_signature(s: signature::WasmSignedEnvelope) => signature = Some(s);
+  }
+  pub fn with_dependency(mut self, dep: WasmManifestDependency) -> Self {
+    self.dependencies.push(dep);
+    self
+  }
+  pub fn with_dependencies(mut self, deps: impl IntoIterator<Item = WasmManifestDependency>) -> Self {
+    self.dependencies.extend(deps);
+    self
   }
   pub fn validate(&self) -> Result<(), WasmHostError> {
     for (set, msg) in [
@@ -242,6 +282,9 @@ impl WasmPluginManifest {
       if is_reserved_service_name(svc) {
         return Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}")));
       }
+    }
+    for dep in &self.dependencies {
+      dep.validate()?;
     }
     if self.fs_root.as_deref().is_some_and(is_blank) {
       return Err(inv("manifest fs_root cannot be empty"));

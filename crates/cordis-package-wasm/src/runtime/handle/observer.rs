@@ -153,12 +153,14 @@ impl WasmPluginObserver {
 }
 
 macro_rules! observer_hooks {
-  ($($has:ident, $rec:ident, $with:ident, $chain:ident => ($flag:ident, $slot:ident, $arg:ty);)+) => {
+  ($($(#[$internal_meta:meta])* $has:ident, $rec:ident, $with:ident, $chain:ident => ($flag:ident, $slot:ident, $arg:ty);)+) => {
     impl WasmPluginObserver {
       $(
+        $(#[$internal_meta])*
         pub(in crate::runtime) fn $has(&self) -> bool {
           self.inner.$flag.load(Ordering::Acquire)
         }
+        $(#[$internal_meta])*
         pub(in crate::runtime) fn $rec(&self, v: &$arg) {
           if self.$has()
             && let Some(h) = lock(&self.inner.$slot).clone()
@@ -191,6 +193,8 @@ macro_rules! observer_hooks {
 
 observer_hooks!(
   has_span_hook, record_span, with_on_span, chain_on_span => (has_span_hook, on_span, crate::runtime::trace::WasmSpanRecord);
+  #[cfg(feature = "wasi-cloud")]
   has_metric_hook, record_metric, with_on_metric, chain_on_metric => (has_metric_hook, on_metric, crate::runtime::trace::WasmOtelMetricRecord);
+  #[cfg(feature = "wasi-cloud")]
   has_log_hook, record_log, with_on_log, chain_on_log => (has_log_hook, on_log, crate::runtime::trace::WasmOtelLogRecord);
 );

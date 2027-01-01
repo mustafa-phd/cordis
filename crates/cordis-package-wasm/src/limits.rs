@@ -71,6 +71,7 @@ mod native {
     DEFAULT_MAX_ACTIVE_TIMERS: usize = 64; DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
     DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000; DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16; DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
     DEFAULT_MAX_WASI_RESOURCES: usize = 1024; DEFAULT_MAX_WASI_HTTP_RESOURCES: usize = 256; DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES: usize = 8; DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
+    DEFAULT_MAX_COMPOSED_DEPENDENCIES: usize = 16;
     DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128; DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256; DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
     DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50); DEFAULT_EPOCH_DEADLINE: u64 = 100; DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
     DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000; DEFAULT_MINIMAL_MAX_WASI_HTTP_HOST_BYTES: usize = 4 * 1024 * 1024; DEFAULT_STANDARD_MAX_WASI_HTTP_HOST_BYTES: usize = 16 * 1024 * 1024;
@@ -181,6 +182,7 @@ mod native {
     pub max_wasi_resources: usize,
     pub event_queue_capacity: usize,
     pub max_cached_components: usize,
+    pub max_composed_dependencies: usize,
     pub max_concurrent_instances: Option<usize>,
     pub enable_pooling_allocator: bool,
     pub pool_total_component_instances: u32,
@@ -281,6 +283,7 @@ mod native {
         max_wasi_resources: DEFAULT_MAX_WASI_RESOURCES,
         event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
         max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
+        max_composed_dependencies: DEFAULT_MAX_COMPOSED_DEPENDENCIES,
         max_concurrent_instances: None,
         enable_pooling_allocator: true,
         pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
@@ -378,7 +381,7 @@ mod native {
         max_memory_bytes, max_wasm_stack_bytes, max_wasm_module_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args,
         max_wasi_socket_addrs, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_slot_providers_per_plugin,
         max_template_helpers_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_messaging_request_timeout_ms,
-        max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes, max_wasi_http_resources, max_wasi_resources, event_queue_capacity, max_table_elements, max_instances, max_tables,
+        max_open_http_streams, max_inbound_stream_bytes, max_wasi_http_host_bytes, max_wasi_http_resources, max_wasi_resources, event_queue_capacity, max_composed_dependencies, max_table_elements, max_instances, max_tables,
         max_memories, max_guest_spans_per_invocation, max_guest_metrics_per_invocation, max_guest_logs_per_invocation, max_span_attributes, max_span_events, max_metric_data_points,
         max_span_string_bytes
       );

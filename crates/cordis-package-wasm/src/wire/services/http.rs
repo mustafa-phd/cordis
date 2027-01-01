@@ -491,23 +491,6 @@ pub(crate) fn validate_http_headers_bounded<'a>(headers: impl IntoIterator<Item 
   }
   Ok(())
 }
-pub fn push_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
-  headers.push((name.into(), value.into()));
-}
-pub fn set_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
-  let n = name.into();
-  headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
-  headers.push((n, value.into()));
-}
-pub fn remove_http_header(headers: &mut Vec<(String, String)>, name: &str) {
-  headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-}
-pub fn find_http_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-  headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-}
-pub fn http_header_values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-  headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-}
 wire_dto! {
   HttpRequest { method: String, url: String, headers: HttpHeaders, body: Vec<u8>, timeout_ms: Option<u64> };
   HttpResponse { status: u16, headers: HttpHeaders, body: Vec<u8> };

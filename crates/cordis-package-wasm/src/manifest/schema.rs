@@ -63,8 +63,13 @@ pub fn decl_wasm_manifest_schema() -> &'static cordis_spec::SchemaType {
       .field("body", sig_body, true)
       .field("signature", fixed_bytes(cordis_integrity::ML_DSA_65_SIGNATURE_LEN), true)
       .build();
+    let dep_obj = SchemaType::object().field("name", s(), true).field("path", s(), true).field("expected_blake3", opt(s()), false).build();
     let inject = SchemaType::union([s(), sa(), SchemaType::object().lenient().build()]);
-    let b = SchemaType::object().field("inject", opt(inject), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field("signature", opt(sig), false);
+    let b = SchemaType::object().field("inject", opt(inject), false).field("dependencies", opt(arr(dep_obj)), false).field("limits", opt(limits), false).field("wasi", opt(wasi), false).field(
+      "signature",
+      opt(sig),
+      false,
+    );
     let b = add_opt(
       b,
       concat!(

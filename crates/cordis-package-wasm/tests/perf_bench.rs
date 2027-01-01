@@ -1117,7 +1117,7 @@ async fn bench_wasi_blobstore_paths() {
   });
 
   let conc_dir = common::TempDir::new("bench-blob-conc-write");
-  let fs_conc = std::sync::Arc::new(FsBlobBackend::open(conc_dir.path()).expect("open fs conc"));
+  let fs_conc = Arc::new(FsBlobBackend::open(conc_dir.path()).expect("open fs conc"));
   for c in ["c0", "c1", "c2", "c3"] {
     fs_conc.create_container(c).expect("create conc container");
   }
@@ -1125,7 +1125,7 @@ async fn bench_wasi_blobstore_paths() {
   bench_sync("blob_fs_concurrent_4_container_write_256k", 100, || {
     std::thread::scope(|s| {
       for idx in 0..4usize {
-        let b = std::sync::Arc::clone(&fs_conc);
+        let b = Arc::clone(&fs_conc);
         let chunk = &write_chunk;
         s.spawn(move || {
           let c = format!("c{idx}");

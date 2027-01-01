@@ -1,4 +1,4 @@
-use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
+use super::{WasmManifestDependency, WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
 use crate::error::WasmHostError;
 pub use cordis_integrity::{
   AttestationValue, DsseEnvelope, DsseSignature, InTotoStatement, KeyRoles, MAX_DSSE_ENVELOPE_BYTES, ResourceDescriptor, SignedEnvelope, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder,
@@ -115,6 +115,7 @@ impl Serialize for SortedSet<'_> {
 struct CanonicalManifest<'a> {
   name: &'a str,
   sets: [SortedSet<'a>; 10],
+  dependencies: &'a [WasmManifestDependency],
   fs_root: Option<&'a str>,
   profile: Option<&'a str>,
   limits: Option<&'a WasmManifestLimits>,
@@ -140,6 +141,7 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
         SortedSet(&m.allowed_messaging_topics),
         SortedSet(&m.allowed_sql_databases),
       ],
+      dependencies: &m.dependencies,
       fs_root: m.fs_root.as_deref(),
       profile: m.profile.map(crate::limits::WasmResourceProfile::as_str),
       limits: m.limits.as_ref(),
@@ -226,6 +228,12 @@ pub fn verify_wasm_slsa_provenance(
 pub fn verify_wasm_slsa_provenance_at(
   store: &TrustStore, wasm: &[u8], envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy, now_unix_secs: u64,
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), WasmHostError> {
+  if subject_name.is_none_or(|s| s.trim().is_empty()) && store.delegations().iter().any(|d| d.roles.contains(KeyRoles::WASM_PLUGIN)) {
+    return Err(WasmHostError::IntegrityMismatch {
+      plugin_name: "<unknown>".into(),
+      reason: "SLSA provenance verification requires a non-empty subject_name when WASM_PLUGIN path delegations are configured".into(),
+    });
+  }
   cordis_integrity::verify_slsa_provenance_v1_at(envelope, store, KeyRoles::WASM_PLUGIN, now_unix_secs, subject_name, wasm, policy).map_err(|err| map_provenance_err(err, subject_name))
 }
 fn now_unix_secs() -> Result<u64, WasmHostError> {

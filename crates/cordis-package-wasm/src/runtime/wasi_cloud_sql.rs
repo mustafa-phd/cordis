@@ -146,7 +146,7 @@ fn resolve_connection(state: &WasmStoreState, this: &Resource<WasiSqlConnection>
   Ok(Ok((entry.connection_id.clone(), sql_store)))
 }
 
-async fn push_sql_resource_or_cleanup<T: 'static + Send, Fut: std::future::Future<Output = Result<(), SqlError>>>(
+async fn push_sql_resource_or_cleanup<T: 'static + Send, Fut: Future<Output = Result<(), SqlError>>>(
   state: &mut WasmStoreState, id_len: usize, build: impl FnOnce(Option<tokio::runtime::Handle>, HostHeapReservation) -> T, cleanup: impl FnOnce() -> Fut,
 ) -> Result<Resource<T>, SqlError> {
   let bytes = id_len.saturating_add(64);
@@ -176,9 +176,9 @@ type SqlResourceResolver<R> = fn(&WasmStoreState, &Resource<R>) -> wasmtime::Res
 fn run_sql_op<'a, R: 'static, Raw: Send + 'static, Out: Send + 'static, Fut>(
   mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, (this, sql, params): (Resource<R>, WasmStr, WasmList<BorrowedWitSqlValue>), resolve: SqlResourceResolver<R>,
   op: impl FnOnce(SqlStore, String, String, Vec<SqlValue>, usize) -> Fut + Send + 'static, map_ok: impl FnOnce(&mut WasmStoreState, Raw) -> Result<Out, SqlError> + Send + 'static,
-) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<Out, SqlError>,)>> + Send + 'a>
+) -> Box<dyn Future<Output = wasmtime::Result<(Result<Out, SqlError>,)>> + Send + 'a>
 where
-  Fut: std::future::Future<Output = Result<Raw, SqlError>> + Send + 'static,
+  Fut: Future<Output = Result<Raw, SqlError>> + Send + 'static,
 {
   charge_async!(store, metric, SqlError::Other);
   let (sql_str, params, param_bytes, req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
@@ -196,7 +196,7 @@ where
 
 fn run_sql_query<'a, R: 'static>(
   store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
-) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlRowSet, SqlError>,)>> + Send + 'a> {
+) -> Box<dyn Future<Output = wasmtime::Result<(Result<SqlRowSet, SqlError>,)>> + Send + 'a> {
   run_sql_op(
     store,
     metric,
@@ -215,7 +215,7 @@ fn run_sql_query<'a, R: 'static>(
 
 fn run_sql_execute<'a, R: 'static>(
   store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<R>, sql: WasmStr, params: WasmList<BorrowedWitSqlValue>, resolve: SqlResourceResolver<R>, is_tx: bool,
-) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<SqlExecuteResult, SqlError>,)>> + Send + 'a> {
+) -> Box<dyn Future<Output = wasmtime::Result<(Result<SqlExecuteResult, SqlError>,)>> + Send + 'a> {
   run_sql_op(
     store,
     metric,
@@ -230,7 +230,7 @@ fn run_sql_execute<'a, R: 'static>(
 
 fn finish_transaction<'a>(
   mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, this: Resource<WasiSqlTransaction>, commit: bool,
-) -> Box<dyn std::future::Future<Output = wasmtime::Result<(Result<(), SqlError>,)>> + Send + 'a> {
+) -> Box<dyn Future<Output = wasmtime::Result<(Result<(), SqlError>,)>> + Send + 'a> {
   charge_async!(store, metric, SqlError::Other);
   let (tx_id, sql_store) = try_res_async!(try_trap_async!(resolve_transaction(store.data(), &this)));
   Box::new(async move {

@@ -246,7 +246,7 @@ impl WasmTraceContext {
     }
   }
 
-  fn inject_headers<V>(&self, headers: &mut Vec<(String, V)>, convert: fn(String) -> V) {
+  pub fn inject_into_bytes(&self, headers: &mut Vec<(String, Vec<u8>)>) {
     let want_ts = self.tracestate.is_some();
     let (mut has_tp, mut has_ts) = (false, !want_ts);
     for (k, _) in headers.iter() {
@@ -260,20 +260,11 @@ impl WasmTraceContext {
       }
     }
     if !has_tp {
-      headers.push(("traceparent".to_owned(), convert(self.to_traceparent())));
+      headers.push(("traceparent".to_owned(), self.to_traceparent().into_bytes()));
       if !has_ts && let Some(ref ts) = self.tracestate {
-        headers.push(("tracestate".to_owned(), convert(ts.clone())));
+        headers.push(("tracestate".to_owned(), ts.as_bytes().to_vec()));
       }
     }
-  }
-
-  pub fn inject_into_bytes(&self, headers: &mut Vec<(String, Vec<u8>)>) {
-    self.inject_headers(headers, String::into_bytes);
-  }
-
-  #[cfg(feature = "bridge-http")]
-  pub fn inject_into_strings(&self, headers: &mut Vec<(String, String)>) {
-    self.inject_headers(headers, std::convert::identity);
   }
 
   #[cfg(feature = "bridge-http")]

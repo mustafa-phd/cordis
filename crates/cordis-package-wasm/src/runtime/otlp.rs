@@ -86,7 +86,7 @@ fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
 }
 
 fn is_loopback_url(raw: &str) -> bool {
-  url::Url::parse(raw).ok().is_some_and(|u| match u.host() {
+  url::Url::parse(raw).is_ok_and(|u| match u.host() {
     Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost"),
     Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
     Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -223,36 +223,24 @@ impl OtlpExporterHandle {
     if traces_url.is_none() && metrics_url.is_none() && logs_url.is_none() {
       return Err("OTLP exporter requires at least one configured endpoint".to_owned());
     }
-    let mut ctxs: Vec<cordis_core::Context> = Vec::with_capacity(2);
-    let mut remote_http: Option<Http> = None;
+    let ctx = cordis_core::Context::new();
+    let base_cfg = HttpConfig::default().block_private_ips(!config.allow_private_ips).allow_loopback(false).redirect(RedirectMode::Error);
+    let base_http = Http::register(&ctx, base_cfg).map_err(|e| format!("failed to initialize OTLP HTTP client: {e}"))?;
     let mut loopback_http: Option<Http> = None;
-    let mut build_endpoint = |url_opt: Option<String>| -> Result<Option<OtlpEndpoint>, String> {
-      let Some(url) = url_opt else {
-        return Ok(None);
-      };
-      let use_loopback = config.allow_loopback && is_loopback_url(&url);
-      let slot = if use_loopback { &mut loopback_http } else { &mut remote_http };
-      let http = match slot {
-        Some(existing) => existing.clone(),
-        None => {
-          let ctx = cordis_core::Context::new();
-          let http_cfg = HttpConfig::default().block_private_ips(!config.allow_private_ips).allow_loopback(use_loopback).redirect(RedirectMode::Error);
-          let client = Http::register(&ctx, http_cfg).map_err(|e| format!("failed to initialize OTLP HTTP client: {e}"))?;
-          ctxs.push(ctx);
-          *slot = Some(client.clone());
-          client
-        }
-      };
-      Ok(Some(OtlpEndpoint { url: Arc::from(url), http }))
+    let mut build_endpoint = |url_opt: Option<String>| -> Option<OtlpEndpoint> {
+      let url = url_opt?;
+      let http =
+        if config.allow_loopback && is_loopback_url(&url) { loopback_http.get_or_insert_with(|| base_http.extend(HttpConfig::default().allow_loopback(true))).clone() } else { base_http.clone() };
+      Some(OtlpEndpoint { url: Arc::from(url), http })
     };
-    let traces_ep = build_endpoint(traces_url)?;
-    let metrics_ep = build_endpoint(metrics_url)?;
-    let logs_ep = build_endpoint(logs_url)?;
+    let traces_ep = build_endpoint(traces_url);
+    let metrics_ep = build_endpoint(metrics_url);
+    let logs_ep = build_endpoint(logs_url);
     let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
     let dropped_records = Arc::new(AtomicU64::new(0));
     let export_timeout = config.export_timeout.max(Duration::from_millis(1));
     let worker = OtlpWorker {
-      _ctxs: ctxs,
+      _ctx: ctx,
       traces_ep,
       metrics_ep,
       logs_ep,
@@ -331,7 +319,7 @@ impl OtlpExporterHandle {
 }
 
 struct OtlpWorker {
-  _ctxs: Vec<cordis_core::Context>,
+  _ctx: cordis_core::Context,
   traces_ep: Option<OtlpEndpoint>,
   metrics_ep: Option<OtlpEndpoint>,
   logs_ep: Option<OtlpEndpoint>,
@@ -358,19 +346,19 @@ impl OtlpWorker {
           Some(ExportCommand::Span(s)) => {
             self.spans.push(s);
             if self.spans.len() >= self.batch_size {
-              self.spawn_spans();
+              self.spawn_batch(|w| &mut w.spans, |w| w.traces_ep.as_ref(), encode_traces_bytes);
             }
           }
           Some(ExportCommand::Metric(m)) => {
             self.metrics.push(m);
             if self.metrics.len() >= self.batch_size {
-              self.spawn_metrics();
+              self.spawn_batch(|w| &mut w.metrics, |w| w.metrics_ep.as_ref(), encode_metrics_bytes);
             }
           }
           Some(ExportCommand::Log(l)) => {
             self.logs.push(l);
             if self.logs.len() >= self.batch_size {
-              self.spawn_logs();
+              self.spawn_batch(|w| &mut w.logs, |w| w.logs_ep.as_ref(), encode_logs_bytes);
             }
           }
           Some(ExportCommand::Flush(reply)) => {
@@ -403,54 +391,24 @@ impl OtlpWorker {
   }
 
   fn spawn_all(&mut self) {
-    self.spawn_spans();
-    self.spawn_metrics();
-    self.spawn_logs();
+    self.spawn_batch(|w| &mut w.spans, |w| w.traces_ep.as_ref(), encode_traces_bytes);
+    self.spawn_batch(|w| &mut w.metrics, |w| w.metrics_ep.as_ref(), encode_metrics_bytes);
+    self.spawn_batch(|w| &mut w.logs, |w| w.logs_ep.as_ref(), encode_logs_bytes);
   }
 
-  fn spawn_spans(&mut self) {
-    if self.spans.is_empty() {
+  fn spawn_batch<T>(&mut self, take_buf: impl FnOnce(&mut Self) -> &mut Vec<T>, get_ep: impl FnOnce(&Self) -> Option<&OtlpEndpoint>, encode: fn(&str, &[T]) -> Result<Vec<u8>, serde_json::Error>) {
+    let buf = take_buf(self);
+    if buf.is_empty() {
       return;
     }
-    let batch = std::mem::take(&mut self.spans);
-    let ep = self.traces_ep.clone();
-    let count = batch.len();
-    let body = ep.as_ref().map(|_| encode_traces_bytes(&self.service_name, &batch));
-    self.spawn_export(ep, count, body);
-  }
-
-  fn spawn_metrics(&mut self) {
-    if self.metrics.is_empty() {
-      return;
-    }
-    let batch = std::mem::take(&mut self.metrics);
-    let ep = self.metrics_ep.clone();
-    let count = batch.len();
-    let body = ep.as_ref().map(|_| encode_metrics_bytes(&self.service_name, &batch));
-    self.spawn_export(ep, count, body);
-  }
-
-  fn spawn_logs(&mut self) {
-    if self.logs.is_empty() {
-      return;
-    }
-    let batch = std::mem::take(&mut self.logs);
-    let ep = self.logs_ep.clone();
-    let count = batch.len();
-    let body = ep.as_ref().map(|_| encode_logs_bytes(&self.service_name, &batch));
-    self.spawn_export(ep, count, body);
-  }
-
-  fn spawn_export(&mut self, ep: Option<OtlpEndpoint>, count: usize, body_res: Option<Result<Vec<u8>, serde_json::Error>>) {
-    let (Some(ep), Some(body_res)) = (ep, body_res) else {
+    let batch = std::mem::take(buf);
+    let Some(ep) = get_ep(self).cloned() else {
       return;
     };
-    let body = match body_res {
-      Ok(b) => b,
-      Err(_) => {
-        self.dropped_records.fetch_add(count as u64, Ordering::Relaxed);
-        return;
-      }
+    let count = batch.len();
+    let Ok(body) = encode(&self.service_name, &batch) else {
+      self.dropped_records.fetch_add(count as u64, Ordering::Relaxed);
+      return;
     };
     if self.in_flight.len() >= MAX_IN_FLIGHT_EXPORTS {
       self.dropped_records.fetch_add(count as u64, Ordering::Relaxed);
