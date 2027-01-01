@@ -174,11 +174,11 @@ impl StreamCore {
     Self { base_id: nid, nid, id_prefix, abort_reg: opts.abort_signal.clone().map(AbortRegistration::from), opts, to, ..Self::default() }
   }
   fn budget(&self, extra_base: usize) -> WalkBudget {
-    WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries)
+    WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries).with_server_island_opts(&self.opts)
   }
   fn budget_with_scanner(&self, extra_base: usize, scanner: Option<Box<Html5Scanner>>) -> WalkBudget {
     match scanner {
-      Some(s) => WalkBudget::with_scanner(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries, *s),
+      Some(s) => WalkBudget::with_scanner(self.emitted_bytes.saturating_add(extra_base), self.opts.max_output_bytes, self.opts.max_suspense_boundaries, *s).with_server_island_opts(&self.opts),
       None => self.budget(extra_base),
     }
   }

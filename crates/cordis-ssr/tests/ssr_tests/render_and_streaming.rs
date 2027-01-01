@@ -1704,8 +1704,10 @@ const ISLAND_RUNTIME_VM_TEST_JS: &str = r#"
   assert.deepEqual(calls[0].bytes, [7, 8, 9]);
   assert.deepEqual(plain(calls[0].meta), { client: 'load', media: null, only: null, margin: null, events: null });
   assert.deepEqual(calls[0].el.childNodes, ['child-a']);
-  env.unmount(el); el.isConnected = true; el.connectedCallback();
+  el.connectedCallback();
   assert.equal(calls.length, 1);
+  env.unmount(el); el.isConnected = true; el.connectedCallback();
+  assert.equal(calls.length, 2);
 }
 
 // 2. Late Proxy assignment, non-function ignored, and prototype-property safety
@@ -12330,17 +12332,27 @@ function createEnv() {
     return () => { log.push('sync:ret'); };
   });
   const sEl = env.mount({ 'data-cordis-island': 'SyncClean', 'data-cordis-props': '' });
+  // Duplicate connectedCallback while already connected remains idempotent
+  sEl.connectedCallback();
+  assert.deepEqual(log, ['sync:mount']);
   env.unmount(sEl);
   // Second disconnect must be a no-op (no double cleanup or double cordis:unmount)
   env.unmount(sEl);
   assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret']);
   assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncClean').length, 1);
 
-  // 2. Re-connecting an already-hydrated island remains idempotent and does not re-run cleanup or hydrate
+  // 2. Re-connecting after disconnect rehydrates cleanly and runs fresh cleanup on next disconnect
   env.remount(sEl);
+  assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret', 'sync:mount']);
+  // Duplicate connectedCallback while re-connected stays idempotent
+  sEl.connectedCallback();
+  assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret', 'sync:mount']);
   env.unmount(sEl);
-  assert.deepEqual(log, ['sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret']);
-  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncClean').length, 1);
+  assert.deepEqual(log, [
+    'sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret',
+    'sync:mount', 'sync:hook1', 'sync:hook2', 'sync:ret',
+  ]);
+  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:unmount' && e.detail.name === 'SyncClean').length, 2);
 
   // 3. Async handler: normal unmount + disconnect-while-pending immediate cleanup
   let resA, resB;

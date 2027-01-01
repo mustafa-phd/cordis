@@ -47,6 +47,7 @@ fn visit_html_children_mut<'a>(node: &'a mut Html, mut f: impl FnMut(&'a mut Htm
   match node {
     Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter_mut().all(|c| f(c, false)),
     Html::Island(i) => if matches!(i.directive, Some(ClientDirective::Only(_))) { i.fallback.as_mut() } else { Some(&mut i.child) }.is_none_or(|c| f(c, false)),
+    Html::ServerIsland(i) => f(&mut i.fallback, false),
     Html::Suspense(fb, err_fb, _) | Html::Postponed(_, fb, err_fb) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
     _ => true,
   }
@@ -166,6 +167,9 @@ fn render_to_string_sync_pass(html: Html, opts: Option<&RenderOptions>) -> Resul
   let require_nonce = opts.is_some_and(|o| o.nonce_policy == NoncePolicy::PerRequest) && elem_nonce.is_none();
   let mut bw = BufferedWalk { hoist_head: true, ..BufferedWalk::default() };
   let mut budget = WalkBudget::new(0, max_output_bytes, max_suspense_boundaries);
+  if let Some(o) = opts {
+    budget = budget.with_server_island_opts(o);
+  }
   walk_sync([html], &mut out, &mut has_island, (elem_nonce, require_nonce), &mut budget, &mut bw);
   budget.check_err()?;
   if !bw.in_order {

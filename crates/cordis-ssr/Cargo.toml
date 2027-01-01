@@ -10,11 +10,12 @@ repository.workspace = true
 [features]
 default = ["runtime"]
 json = ["dep:serde_json"]
-runtime = ["serde/std", "dep:base64", "dep:bytes", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
+runtime = ["serde/std", "cordis-integrity/std", "dep:base64", "dep:bytes", "dep:chacha20poly1305", "dep:futures-util", "dep:memchr", "dep:getrandom", "dep:tokio"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
 cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["hash"] }
 futures-util = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }

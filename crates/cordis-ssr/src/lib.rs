@@ -21,6 +21,8 @@ mod sanitize;
 #[cfg(feature = "runtime")]
 mod scan;
 #[cfg(feature = "runtime")]
+mod server_island;
+#[cfg(feature = "runtime")]
 mod stream;
 mod value;
 #[cfg(feature = "runtime")]
@@ -37,10 +39,10 @@ pub use fragment::{decode_postcard, is_safe_head_element, render_head_elements};
 pub use head::{DEFAULT_MAX_HEAD_ELEMENTS, MAX_HEAD_COLLECT_DEPTH, PageInfo, RenderHead};
 #[cfg(feature = "runtime")]
 pub use html::{
-  ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload, defer_postcard,
-  document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_module_with_options, preinit_script,
-  preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw, style, suspense, title, try_blocking,
-  try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, verified_chunk,
+  ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, ServerIsland, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload,
+  defer_postcard, document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_module_with_options, preinit_script,
+  preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw, server_island, style, suspense, title,
+  try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_server_island, try_suspense, try_suspense_with_fallback, verified_chunk,
 };
 #[cfg(all(feature = "runtime", feature = "json"))]
 pub use html::{defer_json, try_defer_json};
@@ -55,6 +57,11 @@ pub use response::{
 pub use sanitize::{
   AttrKind, classify_attr, is_blocked_fragment_id, is_raw_text_tag, is_reserved_cordis_attr, is_safe_css, is_void_tag, sanitize_precedence, sanitize_style_attr, sanitize_url_slice,
   visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr,
+};
+#[cfg(feature = "runtime")]
+pub use server_island::{
+  DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES, DEFAULT_SERVER_ISLAND_BASE_PATH, ServerIslandKey, ServerIslandKeyRing, ServerIslandRegistry, ServerIslandResponse, decrypt_server_island_props,
+  encrypt_server_island_props, is_valid_server_island_name,
 };
 #[cfg(feature = "runtime")]
 pub use stream::{

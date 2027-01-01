@@ -25,6 +25,57 @@ if (!customElements.get('cordis-island')) {
         e.dispatchEvent(new CustomEvent(t, { bubbles: true, detail: d }))
       } catch (_) {}
     }
+    function so(u, strict) {
+      if (!u || u.indexOf('\\') >= 0) return false
+      if (strict) {
+        if (u.charCodeAt(0) !== 47 || u.charCodeAt(1) === 47) return false
+        for (let i = 0; i < u.length; i++) {
+          const c = u.charCodeAt(i)
+          if (c <= 32 || c === 127) return false
+        }
+      }
+      const lo = typeof location === 'object' && location && location.origin
+      if (!lo || lo === 'null') return false
+      try {
+        return new URL(u, lo).origin === lo
+      } catch (_) {
+        return false
+      }
+    }
+    function sw(e, html) {
+      if (typeof DOMParser === 'function') {
+        const doc = new DOMParser().parseFromString(html, 'text/html')
+        const body = doc && doc.body
+        const ns = []
+        if (body && body.childNodes) {
+          for (let i = 0; i < body.childNodes.length; i++) {
+            const ch = body.childNodes[i]
+            ns.push(typeof document.importNode === 'function' ? document.importNode(ch, true) : ch)
+          }
+        }
+        if (typeof e.replaceChildren === 'function') {
+          e.replaceChildren.apply(e, ns)
+        } else {
+          while (e.firstChild) e.removeChild(e.firstChild)
+          for (let i = 0; i < ns.length; i++) e.appendChild(ns[i])
+        }
+      } else if (typeof document.createElement === 'function') {
+        const tp = document.createElement('template')
+        if ('content' in tp) {
+          tp.innerHTML = html
+          if (typeof e.replaceChildren === 'function') {
+            e.replaceChildren(tp.content)
+          } else {
+            while (e.firstChild) e.removeChild(e.firstChild)
+            e.appendChild(tp.content)
+          }
+        } else {
+          e.innerHTML = html
+        }
+      } else {
+        e.innerHTML = html
+      }
+    }
     function enq(n, e) {
       let s = q[n]
       if (!s) q[n] = s = new Set()
@@ -169,10 +220,17 @@ if (!customElements.get('cordis-island')) {
       }
       disconnectedCallback() {
         this._g = (this._g || 0) + 1
+        if (this._h) this._h = 0
         this._x()
         this._d(1)
         deq(this)
         this._l = null
+        if (this._ac) {
+          try {
+            this._ac.abort()
+          } catch (_) {}
+          this._ac = null
+        }
         const wasHydrated = this._k === 1
         if (this._k) this._k = 0
         this._m()
@@ -259,9 +317,78 @@ if (!customElements.get('cordis-island')) {
         this._m()
         ev(this, 'cordis:hydrate-error', { name: n, error: err })
       }
+      _se(n, u, err) {
+        this._k = 2
+        this._d(1)
+        ev(this, 'cordis:server-error', { name: n, url: u, error: err })
+      }
+      _s() {
+        const e = this,
+          n = e.getAttribute('data-cordis-island'),
+          u = e.getAttribute('data-cordis-url')
+        if (!e.isConnected) return
+        if (!so(u, true)) {
+          e._se(n, u, new Error('Blocked server island URL: ' + u))
+          return
+        }
+        if (typeof fetch !== 'function') {
+          e._se(n, u, new Error('fetch is unavailable'))
+          return
+        }
+        e._h = 1
+        const g = (e._g = (e._g || 0) + 1),
+          p = e.getAttribute('data-cordis-props') || '',
+          gu = p ? u + (u.indexOf('?') < 0 ? '?p=' : '&p=') + encodeURIComponent(p) : u,
+          full = new URL(gu, location.origin).href,
+          useGet = full.length <= 2048,
+          ac = typeof AbortController === 'function' ? new AbortController() : null
+        e._ac = ac
+        const init = useGet
+          ? {
+              method: 'GET',
+              credentials: 'same-origin',
+              headers: { Accept: 'text/html' },
+              signal: ac ? ac.signal : undefined,
+            }
+          : {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'text/plain; charset=utf-8', Accept: 'text/html' },
+              body: p,
+              signal: ac ? ac.signal : undefined,
+            }
+        Promise.resolve()
+          .then(function () {
+            return fetch(useGet ? gu : u, init)
+          })
+          .then(function (res) {
+            if (!e.isConnected || e._g !== g) return null
+            if (!res || !res.ok) throw new Error('Server island HTTP ' + (res ? res.status : 0))
+            return res.text()
+          })
+          .then(
+            function (html) {
+              if (html === null || !e.isConnected || e._g !== g) return
+              e._ac = null
+              sw(e, html)
+              e._k = 1
+              e._d(1)
+              ev(e, 'cordis:server-load', { name: n, url: u })
+            },
+            function (err) {
+              if (!e.isConnected || e._g !== g) return
+              e._ac = null
+              e._se(n, u, err)
+            },
+          )
+      }
       _y() {
         if (this._h) return
         this._x()
+        if (this.getAttribute('data-cordis-server') === '1') {
+          this._s()
+          return
+        }
         const e = this,
           n = e.getAttribute('data-cordis-island'),
           r = window.$cordisIslands,
@@ -337,18 +464,12 @@ if (!customElements.get('cordis-island')) {
           enq(n, e)
           const u = e.getAttribute('data-cordis-url')
           if (u && e._l !== u) {
-            const lo = typeof location === 'object' && location && location.origin
-            let ok = false
-            if (lo && lo !== 'null' && u.indexOf('\\') < 0) {
-              try {
-                ok = new URL(u, lo).origin === lo
-              } catch (_) {}
-            }
-            if (!ok) {
+            if (!so(u, false)) {
               deq(e)
               e._e(n, new Error('Blocked island module URL: ' + u))
               return
             }
+            const g = e._g || 0
             e._l = u
             let pr = im[u]
             if (!pr) {
@@ -359,6 +480,7 @@ if (!customElements.get('cordis-island')) {
             }
             pr.then(
               function (m) {
+                if ((e._g || 0) !== g) return
                 e._l = null
                 if (e._h || !e.isConnected) return
                 const h =
@@ -377,6 +499,7 @@ if (!customElements.get('cordis-island')) {
                 }
               },
               function (err) {
+                if ((e._g || 0) !== g) return
                 e._l = null
                 if (e._h || !e.isConnected) return
                 deq(e)
