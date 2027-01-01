@@ -1,19 +1,46 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+  Arc,
+  atomic::{AtomicU64, Ordering},
+};
 
-use super::dispatch::{GATE_HAS_TARGETS, GATE_SINGLE_FALLBACK, GATE_SINGLE_STATIC, level_allows};
+use arc_swap::Guard;
+
+use super::dispatch::{CACHE_EPOCH_MASK, DispatchSnapshot, GATE_HAS_TARGETS, GATE_SINGLE_FALLBACK, GATE_SINGLE_STATIC, level_allows};
 use super::{LoggerService, SPAN_LEVELS};
 use crate::level::LoggerType;
 use crate::message::{Bindings, FlatBindings, LogValue, MAX_LOG_BINDINGS, MAX_LOG_TOTAL_BYTES, clamp_entries_into_sorted};
 use crate::trace::{Span, SpanContext, SpanFieldsArc, SpanMeta};
 
-#[derive(Clone)]
 pub struct Logger {
   pub name: String,
   pub level: Option<u8>,
   pub(super) flat_bindings: Option<Arc<FlatBindings>>,
   pub(super) shared_name: Arc<str>,
   pub(super) service: LoggerService,
+  pub(super) level_cache: AtomicU64,
+}
+
+impl Clone for Logger {
+  fn clone(&self) -> Self {
+    Self {
+      name: self.name.clone(),
+      level: self.level,
+      flat_bindings: self.flat_bindings.clone(),
+      shared_name: Arc::clone(&self.shared_name),
+      service: self.service.clone(),
+      level_cache: AtomicU64::new(self.level_cache.load(Ordering::Relaxed)),
+    }
+  }
+}
+
+#[inline(always)]
+const fn pack_level_cache(epoch: u64, level: Option<u8>, max_p1: u8) -> u64 {
+  let lv = match level {
+    Some(v) => (1u64 << 8) | (v as u64),
+    None => 0,
+  };
+  ((epoch & CACHE_EPOCH_MASK) << 17) | (lv << 8) | (max_p1 as u64)
 }
 
 macro_rules! impl_level_methods {
@@ -57,7 +84,7 @@ impl Logger {
     }
     let g = self.service.inner.gate.0.1.load(Ordering::Relaxed);
     match self.check_enabled_with_gate(g, level) {
-      Some(0) => self.service.is_enabled(level, &self.name, self.level),
+      Some((0, _)) => self.service.is_enabled(level, &self.name, self.level),
       res => res.is_some(),
     }
   }
@@ -78,14 +105,14 @@ impl Logger {
     if !self.service.maybe_enabled(level, self.level) {
       return;
     }
-    if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
+    if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
       let args = vec![LogValue::String(event.to_owned())];
       if let Some((busy_ns, idle_ns)) = timing {
-        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
           b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
         });
       } else {
-        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), |b, span| {
+        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
           b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref())
         });
       }
@@ -102,22 +129,35 @@ impl Logger {
       clamp_entries_into_sorted(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget, None);
       (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)))
     };
-    Self { name: self.name.clone(), level: self.level, flat_bindings, shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
+    let shared_name = if self.shared_name.as_ref() == self.name.as_str() { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) };
+    Self { name: self.name.clone(), level: self.level, flat_bindings, shared_name, service: self.service.clone(), level_cache: AtomicU64::new(0) }
   }
 
-  fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<u64> {
+  fn check_enabled_with_gate(&self, gate: u64, level: u8) -> Option<(u64, Option<Guard<Arc<DispatchSnapshot>>>)> {
     let epoch = gate >> 16;
     if (gate & GATE_HAS_TARGETS) == 0 {
       if (gate & GATE_SINGLE_STATIC) != 0 {
-        return (level < (gate as u8)).then_some(epoch);
+        return (level < (gate as u8)).then_some((epoch, None));
       }
       if (gate & GATE_SINGLE_FALLBACK) != 0 {
-        return self.level.map_or(level < (gate as u8), |ov| level_allows(ov, level)).then_some(epoch);
+        return self.level.map_or(level < (gate as u8), |ov| level_allows(ov, level)).then_some((epoch, None));
       }
-      return Some(0);
+      return Some((0, None));
+    }
+    let cacheable = self.name.as_str() == self.shared_name.as_ref();
+    if epoch != 0 && cacheable {
+      let key = pack_level_cache(epoch, self.level, 0);
+      let cached = self.level_cache.load(Ordering::Relaxed);
+      if (cached & !0xFF) == key {
+        return (level < (cached as u8)).then_some((epoch, None));
+      }
     }
     let snap = self.service.inner.snapshot.0.load();
-    (level < snap.effective_max_p1(&self.name, self.level)).then_some(snap.epoch)
+    let max_p1 = snap.effective_max_p1(&self.name, self.level);
+    if snap.epoch != 0 && cacheable {
+      self.level_cache.store(pack_level_cache(snap.epoch, self.level, max_p1), Ordering::Relaxed);
+    }
+    (level < max_p1).then_some((snap.epoch, Some(snap)))
   }
 
   #[track_caller]
@@ -161,8 +201,8 @@ impl Logger {
 
   #[inline(never)]
   fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, loc: &'static std::panic::Location<'static>, args: Vec<LogValue>, fill: F) {
-    if let Some(known_epoch) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
-      self.service.dispatch_with_span((kind, level, false, known_epoch, Some((loc.file(), loc.line()))), (&self.name, &self.shared_name, self.level), args, None, fill);
+    if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
+      self.service.dispatch_with_span((kind, level, false, known_epoch, Some((loc.file(), loc.line()))), (&self.name, &self.shared_name, self.level), args, None, cached_snap, fill);
     }
   }
 

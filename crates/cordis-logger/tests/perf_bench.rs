@@ -231,6 +231,27 @@ fn run_perf_benchmarks() {
   bench("dispatch_child_logger_3fields", 200_000, || {
     child_log.info(black_box(Vec::new()));
   });
+  noop_svc.set_base_bindings([("service.name", LogValue::from("api")), ("service.version", LogValue::from("1.0.0")), ("env", LogValue::from("prod"))]);
+  let base_bound_log = noop_svc.logger("http:router");
+  bench("dispatch_base_bindings_3fields", 200_000, || {
+    base_bound_log.info(black_box(Vec::new()));
+  });
+  noop_svc.clear_base_bindings();
+
+  let target_svc = LoggerService::with_buffer_capacity(0);
+  if let Some(cid) = target_svc.console_exporter_id() {
+    target_svc.remove_exporter(cid);
+  }
+  target_svc.set_level_filter(LogLevelFilter::parse("warn,svc00:mod=trace,svc01:mod=trace,svc02:mod=trace,svc03:mod=trace"));
+  target_svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::default())));
+  let target_cold = target_svc.logger("svc99:other:handler");
+  let target_hot = target_svc.logger("svc02:mod:sub:handler");
+  bench("target_filter_disabled_log", 500_000, || {
+    target_cold.debug(black_box(Vec::new()));
+  });
+  bench("target_filter_enabled_single", 200_000, || {
+    target_hot.trace(black_box(Vec::new()));
+  });
   span.in_scope(|| {
     bench("dispatch_anon_span", 200_000, || {
       base_log.info(black_box(Vec::new()));

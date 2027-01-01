@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use crate::level::{LogLevelFilter, LoggerLevel, LoggerType};
-use crate::message::{Bindings, LogValue, Message, clamp_args};
+use crate::message::{Bindings, FlatBindings, LogValue, Message, clamp_args};
 use crate::sampler::Sampler;
 use crate::sink::{CachePadded, Exporter, ExporterConfig};
 use crate::trace::{MAX_SPAN_NAME_BYTES, SpanContext, SpanFieldsArc, SpanMeta};
@@ -274,6 +274,7 @@ pub(super) struct DispatchSnapshot {
   pub(super) buffer_enabled: bool,
   pub(super) capture_thread: u8,
   pub(super) sampler: Option<Arc<Sampler>>,
+  pub(super) base_bindings: Option<Arc<FlatBindings>>,
 }
 impl DispatchSnapshot {
   pub(super) fn buffer_limit(&self, name: &str, ov: Option<u8>, fb: &mut Option<Option<u8>>) -> u8 {

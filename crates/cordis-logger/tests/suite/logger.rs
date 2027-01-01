@@ -584,9 +584,10 @@ fn sink_formats_sanitization_and_buffer_shrinking() {
   }
   #[cfg(not(feature = "json"))]
   {
-    let cexp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json));
-    let err = cexp.export(&make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
-    assert!(err.contains("requires the `json` feature") && cexp.last_error().as_deref() == Some(err.as_str()));
+    let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+    assert_eq!(ConsoleExporter::try_with_config(json_cfg).err(), Some("json output format requires the `json` feature"));
+    let err = encode_record(fo(OutputFormat::Json, false, TimestampFormat::Iso8601, false), &make_msg(1, 0, "j", LoggerType::Info, "no-json")).unwrap_err();
+    assert!(err.contains("requires the `json` feature"));
   }
   assert_eq!(ConsoleExporter::with_config(ExporterConfig::new()).last_error(), None);
 }
@@ -678,9 +679,9 @@ fn file_exporter_formats_rotation_pruning_and_restart() {
   // FileExporter JSON validation/error-path (both with and without `json` feature).
   let json_dir = TempDir::new("file-json");
   let json_path = json_dir.path().join("j.ndjson");
-  let jexp = file_exp(&json_path, ExporterConfig::new().with_format(OutputFormat::Json), RotationPolicy::None, None);
   #[cfg(feature = "json")]
   {
+    let jexp = file_exp(&json_path, ExporterConfig::new().with_format(OutputFormat::Json), RotationPolicy::None, None);
     let mut bad = make_msg(1, 0, "fj", LoggerType::Info, "bad");
     bad.args.push(LogValue::Float(f64::NEG_INFINITY));
     let err = jexp.export(&bad).unwrap_err();
@@ -691,8 +692,11 @@ fn file_exporter_formats_rotation_pruning_and_restart() {
   }
   #[cfg(not(feature = "json"))]
   {
-    let err = jexp.export(&make_msg(1, 0, "fj", LoggerType::Info, "no-json")).unwrap_err();
-    assert!(err.contains("requires the `json` feature") && jexp.last_error().as_deref() == Some(err.as_str()));
+    let err = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json)))
+      .err()
+      .expect("JSON file exporter must fail without json feature");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("requires the `json` feature"));
   }
 }
 
@@ -1758,10 +1762,9 @@ fn shared_console_worker_coalesces_without_crossing_stdout_stderr_or_error_slots
     exp.flush();
     assert_eq!((exp.dropped_count(), exp.last_error()), (0, None));
 
-    let (exp_a, exp_b) = (ConsoleExporter::with_config(block_cfg().with_format(OutputFormat::Json)), ConsoleExporter::with_config(block_cfg()));
+    let (exp_a, exp_b) = (ConsoleExporter::with_config(block_cfg().with_format(OutputFormat::Postcard)), ConsoleExporter::with_config(block_cfg()));
     exp_b.export(&make_msg(100, 100, "iso", LoggerType::Info, "b-before")).unwrap();
-    let mut bad_a = make_msg(101, 101, "iso", LoggerType::Info, "a-bad");
-    bad_a.args.push(LogValue::Float(f64::NAN));
+    let bad_a = make_msg(101, 101, "iso", LoggerType::Info, &"X".repeat(DEFAULT_MAX_ENCODED_BYTES + 64));
     let err_a = exp_a.export(&bad_a).unwrap_err();
     exp_b.export(&make_msg(102, 102, "iso", LoggerType::Info, "b-after")).unwrap();
     exp_a.flush();
@@ -3399,9 +3402,8 @@ fn shared_console_exporter_many_siblings_preserve_independent_error_slots() {
   let output = run_child("shared_console_exporter_many_siblings_preserve_independent_error_slots", "CORDIS_TEST_MANY_SIBLING_SLOTS_CHILD", || {
     println!();
     let ok_exps: Vec<_> = (0..64).map(|_| ConsoleExporter::with_config(block_cfg())).collect();
-    let bad_exp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Json).with_backpressure(BackpressureMode::Block));
-    let mut bad_msg = make_msg(1, 1, "bad", LoggerType::Info, "nan");
-    bad_msg.args.push(LogValue::Float(f64::NAN));
+    let bad_exp = ConsoleExporter::with_config(ExporterConfig::new().with_format(OutputFormat::Postcard).with_backpressure(BackpressureMode::Block));
+    let bad_msg = make_msg(1, 1, "bad", LoggerType::Info, &"X".repeat(DEFAULT_MAX_ENCODED_BYTES + 64));
     let expected_err = bad_exp.export(&bad_msg).unwrap_err();
     scope_barrier(4, |t| {
       for round in 0..8usize {
@@ -6474,4 +6476,95 @@ fn logger_error_helpers_gate_disabled_levels_and_round_trip_wire_formats() {
   let last = ok_cap.snapshot().pop().unwrap();
   let clamped_msg = last.bindings.get("error").and_then(LogValue::as_object).and_then(|o| o.get("message")).and_then(LogValue::as_str).unwrap();
   assert_eq!(clamped_msg.len(), MAX_LOG_STRING_BYTES);
+}
+
+#[test]
+fn target_filtered_per_epoch_cache_handles_disabled_multi_exporter_buffer_and_invalidation() {
+  let svc = service_clean();
+  svc.set_level_filter(LogLevelFilter::parse("warn,app:hot=trace"));
+
+  let exp_a = Arc::new(RecordingExporter::new(ExporterConfig::default()));
+  let id_a = svc.register_exporter(exp_a.clone());
+
+  let cold = svc.logger("app:cold");
+  let hot = svc.logger("app:hot:req");
+
+  // 1. Cold target is below global ceiling (trace), so cache populates on first call and resolves disabled logs in O(1).
+  assert!(!cold.is_enabled(LoggerLevel::Info.as_u8()));
+  assert!(!cold.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(cold.is_enabled(LoggerLevel::Warn.as_u8()));
+  cold.debug(vec!["cold-debug-1".into()]);
+  cold.info(vec!["cold-info-1".into()]);
+  cold.warn(vec!["cold-warn-1".into()]);
+
+  // Hot target is enabled up to trace on single exporter (cache miss -> reuse snapshot, then cache hit).
+  hot.trace(vec!["hot-trace-1".into()]);
+  hot.trace(vec!["hot-trace-2".into()]);
+  assert_eq!(exp_a.len(), 3);
+
+  // 2. Dynamic epoch invalidation via set_level_filter updates cached limits immediately.
+  svc.set_level_filter(LogLevelFilter::parse("warn,app:cold=debug,app:hot=error"));
+  assert!(cold.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!hot.is_enabled(LoggerLevel::Info.as_u8()));
+  cold.debug(vec!["cold-debug-2".into()]);
+  hot.info(vec!["hot-info-blocked".into()]);
+  assert_eq!(exp_a.len(), 4);
+
+  // 3. Multi-exporter dispatch with distinct target rules + active ring buffer.
+  let mut cfg_b = ExporterConfig::new();
+  cfg_b.levels = LogLevelFilter::parse("error,app:hot=trace");
+  let exp_b = Arc::new(RecordingExporter::new(cfg_b));
+  let id_b = svc.register_exporter(exp_b.clone());
+  svc.set_buffer_capacity(16);
+
+  assert!(hot.is_enabled(LoggerLevel::Trace.as_u8()));
+  hot.trace(vec!["hot-trace-exp-b-only".into()]);
+  cold.debug(vec!["cold-debug-exp-a-and-buf".into()]);
+  assert_eq!(exp_a.len(), 5);
+  assert_eq!(exp_b.len(), 1);
+  assert_eq!(svc.history().len(), 1, "ring buffer uses env_filter so only cold-debug is buffered");
+
+  // 4. Buffer-only dispatch (all exporters removed while buffer_enabled is true).
+  assert!(svc.remove_exporter(id_a));
+  assert!(svc.remove_exporter(id_b));
+  assert!(cold.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!hot.is_enabled(LoggerLevel::Info.as_u8()));
+  cold.debug(vec!["cold-buffer-only".into()]);
+  hot.info(vec!["hot-buffer-blocked".into()]);
+  assert_eq!(svc.history().len(), 2);
+
+  // 5. Re-register exporter, verify exporter config reload invalidates cache, and verify direct Logger.level/name mutations + clone/child isolation.
+  let id_c = svc.register_exporter(exp_a.clone());
+  svc.set_buffer_capacity(0);
+  svc.set_level_filter(LogLevelFilter::parse("warn,app:hot=trace"));
+
+  let mut mutable = svc.logger("app:cold");
+  assert!(!mutable.is_enabled(LoggerLevel::Debug.as_u8())); // warms cache for ("app:cold", None)
+  let cloned = mutable.clone();
+  assert!(!cloned.is_enabled(LoggerLevel::Debug.as_u8()));
+
+  // Mutating public `level` invalidates cache via packed level key; `env_filter` takes precedence over logger override, so clear env target default to test override.
+  svc.set_level_filter(LogLevelFilter::parse("app:hot=trace"));
+  assert!(!mutable.is_enabled(LoggerLevel::Debug.as_u8())); // warms cache for ("app:cold", None) -> Info
+  mutable.level = Some(LoggerLevel::Debug.as_u8());
+  assert!(mutable.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!cloned.is_enabled(LoggerLevel::Debug.as_u8()));
+
+  // Child inherits level without sharing mutable cache state.
+  let mut child = cloned.child([("k", LogValue::from("v"))]);
+  assert!(!child.is_enabled(LoggerLevel::Debug.as_u8()));
+  child.level = Some(LoggerLevel::Debug.as_u8());
+  assert!(child.is_enabled(LoggerLevel::Debug.as_u8()));
+  assert!(!cloned.is_enabled(LoggerLevel::Debug.as_u8()));
+
+  // Mutating public `name` bypasses cache safely.
+  let mut renamed = svc.logger("app:cold");
+  assert!(!renamed.is_enabled(LoggerLevel::Trace.as_u8()));
+  renamed.name = "app:hot".into();
+  assert!(renamed.is_enabled(LoggerLevel::Trace.as_u8()));
+
+  // Exporter config update invalidates cache.
+  assert_eq!(svc.update_exporter_config(id_c, ExporterConfig::new().with_default_level(LoggerLevel::Off.as_u8())), Ok(true));
+  assert!(!hot.is_enabled(LoggerLevel::Error.as_u8()));
+  assert!(!renamed.is_enabled(LoggerLevel::Error.as_u8()));
 }

@@ -95,7 +95,10 @@ fn invalid_config_is_rejected_and_preserves_previous_state() {
   let initial_cfg = svc.exporter_config(id).expect("registered exporter config");
 
   let dup_json = JsonFormatOptions::CORDIS.with_level_key("type");
+  #[cfg(feature = "json")]
   let dup_err = dup_json.validate().unwrap_err();
+  #[cfg(not(feature = "json"))]
+  let dup_err = "json output format requires the `json` feature";
   let invalid_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json).with_json_options(dup_json);
 
   assert_eq!(svc.update_exporter_config(id, invalid_cfg), Err(dup_err));
@@ -103,7 +106,10 @@ fn invalid_config_is_rejected_and_preserves_previous_state() {
   assert!(!svc.is_enabled(LoggerLevel::Trace.as_u8(), "app", None));
 
   let reserved_json = JsonFormatOptions::CORDIS.with_bindings_key(Some("code.file.path"));
+  #[cfg(feature = "json")]
   let reserved_err = reserved_json.validate().unwrap_err();
+  #[cfg(not(feature = "json"))]
+  let reserved_err = "json output format requires the `json` feature";
   assert_eq!(
     svc.modify_exporter_config(id, |cfg| {
       cfg.levels = LogLevelFilter::parse("trace");
@@ -619,7 +625,10 @@ fn register_exporter_rejects_invalid_custom_exporter_config() {
   strip_console(&svc);
 
   let dup_json = JsonFormatOptions::CORDIS.with_level_key("type");
+  #[cfg(feature = "json")]
   let expected_err = dup_json.validate().unwrap_err();
+  #[cfg(not(feature = "json"))]
+  let expected_err = "json output format requires the `json` feature";
   let invalid_cfg = ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json).with_json_options(dup_json);
   let bad_exp = Arc::new(RecordingExporter::new(invalid_cfg));
 
@@ -638,4 +647,48 @@ fn register_exporter_rejects_invalid_custom_exporter_config() {
   svc.logger("app").info(vec!["accepted".into()]);
   assert_eq!(bad_exp.len(), 0);
   assert_eq!(valid_exp.len(), 1);
+}
+
+#[cfg(not(feature = "json"))]
+#[test]
+fn json_output_format_rejected_without_json_feature() {
+  use cordis_logger::ConsoleExporter;
+
+  const EXPECTED: &str = "json output format requires the `json` feature";
+  let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+  assert_eq!(json_cfg.validate(), Err(EXPECTED));
+  assert_eq!(ConsoleExporter::try_with_config(json_cfg.clone()).err(), Some(EXPECTED));
+  assert_eq!(WriterExporter::try_with_config(SharedBuf::default(), json_cfg.clone()).err(), Some(EXPECTED));
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    use cordis_logger::{FileExporter, FileExporterConfig};
+    let dir = TempDir::new("no-json-file");
+    let err = FileExporter::new(FileExporterConfig::new(dir.join("out.jsonl")).with_exporter_config(json_cfg.clone())).err().expect("FileExporter must reject JSON without json feature");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains(EXPECTED), "unexpected error: {err}");
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let active = RecordingExporter::with_level(LoggerLevel::Info);
+  let active_id = svc.register_exporter(active.clone());
+  let initial_cfg = svc.exporter_config(active_id).expect("active exporter config");
+
+  let json_exp = Arc::new(RecordingExporter::new(json_cfg.clone()));
+  assert_eq!(svc.try_register_exporter(json_exp.clone()), Err(EXPECTED));
+  assert_eq!(svc.update_exporter_config(active_id, json_cfg), Err(EXPECTED));
+  assert_eq!(
+    svc.modify_exporter_config(active_id, |cfg| {
+      cfg.format = OutputFormat::Json;
+      cfg.levels = LogLevelFilter::parse("trace");
+    }),
+    Err(EXPECTED)
+  );
+
+  // Active exporter configuration and delivery remain intact.
+  assert_eq!(svc.exporter_config(active_id), Some(initial_cfg));
+  svc.logger("app").info(vec!["still-working".into()]);
+  assert_eq!(active.len(), 1);
+  assert_eq!(json_exp.len(), 0);
 }
