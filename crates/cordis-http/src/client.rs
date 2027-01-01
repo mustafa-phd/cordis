@@ -140,6 +140,7 @@ struct HopCtx<'a> {
   on_redirect: Option<&'a RedirectHook>,
   on_informational: Option<&'a InformationalHook>,
   auto_dec: bool,
+  defer_decompress: bool,
   cache_injected_validators: bool,
 }
 impl<'a> HopCtx<'a> {
@@ -208,7 +209,7 @@ impl<'a> HopCtx<'a> {
     (ensure!(!self.eff(|c| c.https_only).unwrap_or(false) || s.eq_ignore_ascii_case("https"), HttpError::policy_denied(format!("HTTPS required by https_only policy (got scheme '{s}')"))), Ok(())).1
   }
   #[inline]
-  fn finalize(self, resp: HttpResponse, method: Cow<'static, str>, url: Option<Cow<'_, Url>>, max_body: Option<usize>, max_body_is_default: bool) -> Result<HttpResponse, HttpError> {
+  fn attach_meta(self, resp: HttpResponse, method: Cow<'static, str>, url: Option<Cow<'_, Url>>, max_body: Option<usize>, max_body_is_default: bool) -> HttpResponse {
     let url = if !resp.url.is_empty() {
       String::new()
     } else {
@@ -221,13 +222,23 @@ impl<'a> HopCtx<'a> {
     let mut resp = resp.with_meta(HttpRequestMeta { method, url });
     let dec_max_body = if self.auto_dec && max_body_is_default && crate::headers::is_event_stream_content_type(&resp.headers) { None } else { max_body };
     resp.body.set_max_body_bytes_with_source(dec_max_body, max_body_is_default && dec_max_body.is_some());
+    resp
+  }
+  #[inline]
+  fn decompress(self, resp: HttpResponse, max_body: Option<usize>, max_body_is_default: bool) -> Result<HttpResponse, HttpError> {
     if self.auto_dec {
+      let dec_max_body = if max_body_is_default && crate::headers::is_event_stream_content_type(&resp.headers) { None } else { max_body };
       let mut resp = maybe_decompress_response(resp, dec_max_body, self.eff(|c| c.max_decompression_ratio).map_or(Some(DEFAULT_MAX_DECOMPRESSION_RATIO), |n| (n > 0).then_some(n)))?;
       resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
       Ok(resp)
     } else {
       Ok(resp)
     }
+  }
+  #[inline]
+  fn finalize(self, resp: HttpResponse, method: Cow<'static, str>, url: Option<Cow<'_, Url>>, max_body: Option<usize>, max_body_is_default: bool) -> Result<HttpResponse, HttpError> {
+    let resp = self.attach_meta(resp, method, url, max_body, max_body_is_default);
+    if self.defer_decompress { Ok(resp) } else { self.decompress(resp, max_body, max_body_is_default) }
   }
 }
 macro_rules! http_verbs {
@@ -347,8 +358,15 @@ impl Http {
       other => other,
     };
     HeaderReplay::apply_body_defaults(header_replay.as_mut(), &mut base_headers, default_ct, remaining_ct, content_len);
-    let mut hop_ctx =
-      HopCtx { base: base_compiled, ov: ov_cfg.as_ref(), on_redirect: req_cfg.on_redirect.as_ref(), on_informational: req_cfg.on_informational.as_ref(), auto_dec, cache_injected_validators: false };
+    let mut hop_ctx = HopCtx {
+      base: base_compiled,
+      ov: ov_cfg.as_ref(),
+      on_redirect: req_cfg.on_redirect.as_ref(),
+      on_informational: req_cfg.on_informational.as_ref(),
+      auto_dec,
+      defer_decompress: false,
+      cache_injected_validators: false,
+    };
     let max_retries = base_compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let (active_sig, mut pinned_addrs) = (req_cfg.signal.as_ref(), req_cfg.pinned_addrs.take());
     #[cfg(not(target_arch = "wasm32"))]
@@ -377,6 +395,7 @@ impl Http {
     } else {
       None
     };
+    hop_ctx.defer_decompress = cache_tx.is_some();
     hop_ctx.cache_injected_validators = cache_tx.as_ref().is_some_and(cache::CacheTx::injected_validators);
     let redirect_target = cache_tx.as_ref().map(cache::CacheTx::redirect_slot);
     #[cfg(not(target_arch = "wasm32"))]
@@ -404,11 +423,19 @@ impl Http {
           let compiled_arc = owned_compiled.as_ref().or(self.compiled.as_ref().ok()).cloned().ok_or_else(|| HttpError::config_error("compiled config missing"))?;
           let init = hop_ctx.build_init(method.clone(), h, attempt_body, active_sig.cloned(), p);
           let payload = Arc::new(HttpFetchPayload { url: target.clone(), init: Mutex::new(init), config: compiled_arc.config.clone() });
-          let (p_in, http, on_redirect, on_informational, rt_slot, civ) =
-            (Arc::clone(&payload), self.clone(), hop_ctx.on_redirect.cloned(), hop_ctx.on_informational.cloned(), redirect_target.clone(), hop_ctx.cache_injected_validators);
+          let (p_in, http, on_redirect, on_informational, rt_slot, defer_dec, civ) =
+            (Arc::clone(&payload), self.clone(), hop_ctx.on_redirect.cloned(), hop_ctx.on_informational.cloned(), redirect_target.clone(), hop_ctx.defer_decompress, hop_ctx.cache_injected_validators);
           let run = move || {
             Box::pin(async move {
-              let hc = HopCtx { base: &compiled_arc, ov: None, on_redirect: on_redirect.as_ref(), on_informational: on_informational.as_ref(), auto_dec, cache_injected_validators: civ };
+              let hc = HopCtx {
+                base: &compiled_arc,
+                ov: None,
+                on_redirect: on_redirect.as_ref(),
+                on_informational: on_informational.as_ref(),
+                auto_dec,
+                defer_decompress: defer_dec,
+                cache_injected_validators: civ,
+              };
               Ok(http.run_fetch_hops(Cow::Owned(p_in.url.clone()), p_in.take_init(), hc, None, rt_slot.as_deref()).await)
             }) as _
           };
@@ -448,11 +475,9 @@ impl Http {
     let resp = run_attempts.await?;
     if let Some(tx) = cache_tx {
       let (resp, revalidated) = tx.finish(resp).await?;
-      if revalidated {
-        let (max_body, max_body_is_default) = hop_ctx.max_body_spec();
-        return hop_ctx.finalize(resp, method, Some(Cow::Borrowed(&target)), max_body, max_body_is_default);
-      }
-      Ok(resp)
+      let (max_body, max_body_is_default) = hop_ctx.max_body_spec();
+      let resp = if revalidated { hop_ctx.attach_meta(resp, method, Some(Cow::Borrowed(&target)), max_body, max_body_is_default) } else { resp };
+      hop_ctx.decompress(resp, max_body, max_body_is_default)
     } else {
       Ok(resp)
     }

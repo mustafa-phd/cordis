@@ -98,6 +98,7 @@ fn cached_response_postcard_roundtrip() {
     body: Bytes::from_static(b"hello-postcard-cache"),
     url: "http://example.test/item".into(),
     vary: vec![("accept".into(), "application/json".into())],
+    credential_fingerprint: Some([0xab; 32]),
     request_time: 1_700_000_000,
     response_time: 1_700_000_001,
     initial_age: 1,
@@ -240,28 +241,28 @@ async fn rfc9111_storability_directives_auth_set_cookie_and_expires() {
   assert_eq!(http.get("http://policy.test/auth-default").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ad-4");
   assert_eq!(http.get("http://policy.test/auth-default").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ad-5");
 
-  // Authorization with explicit private, max-age caches in private cache
+  // Authorization with explicit private, max-age does NOT cache in default shared cache
   assert_eq!(http.get("http://policy.test/auth-private").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ap-6");
-  assert_eq!(http.get("http://policy.test/auth-private").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ap-6");
+  assert_eq!(http.get("http://policy.test/auth-private").bearer_auth("tok").send().await.unwrap().text().await.unwrap(), "ap-7");
 
   // Expires in future caches; Expires in past is stale
-  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-7");
-  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-7");
-  assert_eq!(http.get("http://policy.test/expires-past").send().await.unwrap().text().await.unwrap(), "ep-8");
+  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-8");
+  assert_eq!(http.get("http://policy.test/expires-future").send().await.unwrap().text().await.unwrap(), "ef-8");
   assert_eq!(http.get("http://policy.test/expires-past").send().await.unwrap().text().await.unwrap(), "ep-9");
+  assert_eq!(http.get("http://policy.test/expires-past").send().await.unwrap().text().await.unwrap(), "ep-10");
 
   // Age >= max-age is immediately stale
-  assert_eq!(http.get("http://policy.test/age-expired").send().await.unwrap().text().await.unwrap(), "ae-10");
   assert_eq!(http.get("http://policy.test/age-expired").send().await.unwrap().text().await.unwrap(), "ae-11");
+  assert_eq!(http.get("http://policy.test/age-expired").send().await.unwrap().text().await.unwrap(), "ae-12");
 
   // text/event-stream is never cached
-  assert_eq!(http.get("http://policy.test/sse").send().await.unwrap().text().await.unwrap(), "data: 12\n\n");
   assert_eq!(http.get("http://policy.test/sse").send().await.unwrap().text().await.unwrap(), "data: 13\n\n");
+  assert_eq!(http.get("http://policy.test/sse").send().await.unwrap().text().await.unwrap(), "data: 14\n\n");
 
   // Request Cache-Control: no-cache bypasses fresh entry
-  assert_eq!(http.get("http://policy.test/fresh").send().await.unwrap().text().await.unwrap(), "ok-14");
-  assert_eq!(http.get("http://policy.test/fresh").header("cache-control", "no-cache").send().await.unwrap().text().await.unwrap(), "ok-15");
-  assert_eq!(calls.load(Ordering::SeqCst), 16);
+  assert_eq!(http.get("http://policy.test/fresh").send().await.unwrap().text().await.unwrap(), "ok-15");
+  assert_eq!(http.get("http://policy.test/fresh").header("cache-control", "no-cache").send().await.unwrap().text().await.unwrap(), "ok-16");
+  assert_eq!(calls.load(Ordering::SeqCst), 17);
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -338,6 +339,7 @@ async fn memory_cache_store_o1_lru_eviction_by_entries_bytes_and_variants() {
     body: Bytes::from_static(body),
     url: "http://lru.test/".into(),
     vary,
+    credential_fingerprint: None,
     request_time: 100,
     response_time: 100,
     initial_age: 0,
@@ -545,6 +547,7 @@ async fn cache_sharded_memory_store_concurrent_and_tiny_caps() {
     headers: HttpHeaders::new().with("cache-control", "max-age=60"),
     body: Bytes::from(b),
     vary: Vec::new(),
+    credential_fingerprint: None,
     request_time: now,
     response_time: now,
     initial_age: 0,
@@ -816,6 +819,7 @@ async fn cache_key_normalizes_method_case_fragment_and_userinfo() {
     body: Bytes::from_static(b"norm-body"),
     url: "http://norm.test/item".into(),
     vary: vec![],
+    credential_fingerprint: None,
     request_time: 100,
     response_time: 100,
     initial_age: 0,
@@ -1267,6 +1271,7 @@ async fn vary_evolution_304_and_200_evicts_superseded_schema_and_selects_newest(
     body: Bytes::from_static(body),
     url: "http://store-vary.test/r".into(),
     vary,
+    credential_fingerprint: None,
     request_time: 100,
     response_time: 100,
     initial_age: 0,
@@ -1422,6 +1427,211 @@ async fn cache_304_adding_vary_wildcard_evicts_prior_entry() {
 
   assert_eq!(http.get("http://wild304.test/doc").send().await.unwrap().text().await.unwrap(), "v2");
   assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_cache_default_and_credential_fingerprint_isolation() {
+  assert!(CacheConfig::default().effective_shared(), "CacheConfig must default to shared=true");
+
+  // 1. Default shared cache rejects private responses, rejects Cookie without public/s-maxage,
+  //    and isolates explicitly cacheable Authorization & Cookie entries without Vary.
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |url, init, n| {
+    let auth = init.headers.get("authorization").unwrap_or("none");
+    let cookie = init.headers.get("cookie").unwrap_or("none");
+    match url.path() {
+      "/private" => Ok(HttpResponse::new(200, "OK", format!("priv:{auth}:{n}")).with_header("cache-control", "private, max-age=300")),
+      "/cookie-plain" => Ok(HttpResponse::new(200, "OK", format!("cp:{cookie}:{n}")).with_header("cache-control", "max-age=300")),
+      "/cookie-public" => Ok(HttpResponse::new(200, "OK", format!("cpub:{cookie}:{n}")).with_header("cache-control", "public, max-age=300")),
+      "/auth-public" => Ok(HttpResponse::new(200, "OK", format!("apub:{auth}:{n}")).with_header("cache-control", "public, max-age=300")),
+      "/auth-stale" => {
+        let inm = init.headers.get("if-none-match").unwrap_or("none");
+        Ok(HttpResponse::new(200, "OK", format!("stale:{auth}:{inm}:{n}")).with_header("cache-control", "public, max-age=0").with_header("etag", format!("\"{auth}\"")))
+      }
+      _ => panic!("unexpected path {}", url.path()),
+    }
+  });
+
+  // Cache-Control: private is never stored under default shared cache.
+  assert_eq!(http.get("http://cred.test/private").bearer_auth("secret-a").send().await.unwrap().text().await.unwrap(), "priv:Bearer secret-a:0");
+  assert_eq!(http.get("http://cred.test/private").bearer_auth("secret-a").send().await.unwrap().text().await.unwrap(), "priv:Bearer secret-a:1");
+  assert_eq!(http.get("http://cred.test/private").send().await.unwrap().text().await.unwrap(), "priv:none:2");
+
+  // Cookie request without explicit public or s-maxage is not stored in shared mode.
+  assert_eq!(http.get("http://cred.test/cookie-plain").header("cookie", "sid=a").send().await.unwrap().text().await.unwrap(), "cp:sid=a:3");
+  assert_eq!(http.get("http://cred.test/cookie-plain").header("cookie", "sid=a").send().await.unwrap().text().await.unwrap(), "cp:sid=a:4");
+
+  // Cookie request WITH public is cached and isolated across different cookies and unauthenticated callers.
+  assert_eq!(http.get("http://cred.test/cookie-public").header("cookie", "sid=a").send().await.unwrap().text().await.unwrap(), "cpub:sid=a:5");
+  assert_eq!(http.get("http://cred.test/cookie-public").header("cookie", "sid=b").send().await.unwrap().text().await.unwrap(), "cpub:sid=b:6");
+  assert_eq!(http.get("http://cred.test/cookie-public").send().await.unwrap().text().await.unwrap(), "cpub:none:7");
+  let before_hits = calls.load(Ordering::SeqCst);
+  assert_eq!(http.get("http://cred.test/cookie-public").header("cookie", "sid=a").send().await.unwrap().text().await.unwrap(), "cpub:sid=a:5");
+  assert_eq!(http.get("http://cred.test/cookie-public").header("cookie", "sid=b").send().await.unwrap().text().await.unwrap(), "cpub:sid=b:6");
+  assert_eq!(http.get("http://cred.test/cookie-public").send().await.unwrap().text().await.unwrap(), "cpub:none:7");
+  assert_eq!(calls.load(Ordering::SeqCst), before_hits, "each credential bucket must hit independently");
+
+  // Authorization request WITH public is isolated across tokens and unauthenticated callers even without Vary.
+  let c0 = calls.load(Ordering::SeqCst);
+  assert_eq!(http.get("http://cred.test/auth-public").bearer_auth("tok-a").send().await.unwrap().text().await.unwrap(), format!("apub:Bearer tok-a:{c0}"));
+  assert_eq!(http.get("http://cred.test/auth-public").bearer_auth("tok-b").send().await.unwrap().text().await.unwrap(), format!("apub:Bearer tok-b:{}", c0 + 1));
+  assert_eq!(http.get("http://cred.test/auth-public").send().await.unwrap().text().await.unwrap(), format!("apub:none:{}", c0 + 2));
+  assert_eq!(http.get("http://cred.test/auth-public").bearer_auth("tok-a").send().await.unwrap().text().await.unwrap(), format!("apub:Bearer tok-a:{c0}"));
+  assert_eq!(calls.load(Ordering::SeqCst), c0 + 3);
+
+  // Stale revalidation must NOT attach another caller's ETag across different credentials.
+  let s0 = calls.load(Ordering::SeqCst);
+  assert_eq!(http.get("http://cred.test/auth-stale").bearer_auth("tok-a").send().await.unwrap().text().await.unwrap(), format!("stale:Bearer tok-a:none:{s0}"));
+  assert_eq!(http.get("http://cred.test/auth-stale").bearer_auth("tok-b").send().await.unwrap().text().await.unwrap(), format!("stale:Bearer tok-b:none:{}", s0 + 1));
+  assert_eq!(http.get("http://cred.test/auth-stale").bearer_auth("tok-a").send().await.unwrap().text().await.unwrap(), format!("stale:Bearer tok-a:\"Bearer tok-a\":{}", s0 + 2));
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. Private opt-in (shared=false) caches private responses while still isolating credentials
+  //    and storing ONLY the 32-byte fingerprint (never plaintext secrets).
+  let priv_store = MemoryCacheStore::new();
+  let (ctx2, http2, calls2, _) = mock_http(HttpConfig::new().cache(CacheConfig::new().shared(false)).cache_store(Arc::new(priv_store.clone())), |_url, init, n| {
+    let auth = init.headers.get("authorization").unwrap_or("none");
+    Ok(HttpResponse::new(200, "OK", format!("p:{auth}:{n}")).with_header("cache-control", "private, max-age=300"))
+  });
+  let secret = "SuperSecretTokenValue999";
+  assert_eq!(http2.get("http://priv.test/me").bearer_auth(secret).send().await.unwrap().text().await.unwrap(), format!("p:Bearer {secret}:0"));
+  assert_eq!(http2.get("http://priv.test/me").bearer_auth(secret).send().await.unwrap().text().await.unwrap(), format!("p:Bearer {secret}:0"));
+  assert_eq!(calls2.load(Ordering::SeqCst), 1);
+
+  // Unauthenticated and other-token callers must miss.
+  assert_eq!(http2.get("http://priv.test/me").send().await.unwrap().text().await.unwrap(), "p:none:1");
+  assert_eq!(http2.get("http://priv.test/me").bearer_auth("other-tok").send().await.unwrap().text().await.unwrap(), "p:Bearer other-tok:2");
+  assert_eq!(calls2.load(Ordering::SeqCst), 3);
+
+  // Stored entry contains only fingerprint, never plaintext credential in metadata/vary.
+  let entry = priv_store.get("GET", "http://priv.test/me", &HttpHeaders::new().with("authorization", format!("Bearer {secret}"))).await.expect("authenticated entry stored");
+  assert!(entry.credential_fingerprint.is_some());
+  assert!(entry.vary.is_empty());
+  let headers_debug = format!("{:?}", entry.headers);
+  assert!(!headers_debug.contains(secret));
+  ctx2.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+#[tokio::test]
+async fn wire_cached_gzip_served_raw_to_no_decompress_and_enforces_ratio_and_wire_size() {
+  use cordis_http::{CompressionEncoding, codec};
+
+  let plain = vec![b'A'; 128 * 1024];
+  let gz = Bytes::from(codec::compress_bytes(CompressionEncoding::Gzip, &plain).unwrap());
+  assert!(gz.len() < 512, "compressed wire payload must be much smaller than expanded body");
+  let gz_len_str = gz.len().to_string();
+
+  // max_entry_bytes=512 is larger than compressed wire size (<512) but much smaller than expanded 128 KiB.
+  let store = MemoryCacheStore::with_limits(16, 4096, 512);
+  let gz_buf = gz.clone();
+  let gz_stream = gz.clone();
+  let gz_len_clone = gz_len_str.clone();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new().max_entry_bytes(512)).cache_store(Arc::new(store.clone())), move |url, _init, _n| {
+    if url.path() == "/stream" {
+      let mid = gz_stream.len() / 2;
+      let s = stream::iter([Ok(gz_stream.slice(..mid)), Ok(gz_stream.slice(mid..))]);
+      return Ok(HttpResponse::streaming(200, "OK", s).with_header("content-encoding", "gzip").with_header("content-length", gz_len_clone.clone()).with_header("cache-control", "max-age=300"));
+    }
+    Ok(HttpResponse::new(200, "OK", gz_buf.clone()).with_header("content-encoding", "gzip").with_header("content-length", gz_len_clone.clone()).with_header("cache-control", "max-age=300"))
+  });
+
+  // 1. First caller with auto_decompress=true gets decompressed body; cache stores wire gzip bytes (<512B).
+  let r1 = http.get("http://wire.test/doc").auto_decompress(true).max_decompression_ratio(0).send().await.unwrap();
+  assert!(r1.headers.get("content-encoding").is_none());
+  assert_eq!(r1.bytes().await.unwrap().as_ref(), plain.as_slice());
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  assert_eq!(store.len(), 1, "compressed wire entry (<512B) must be cached even though expanded body is 128 KiB");
+
+  // 2. Second caller with auto_decompress=false hits cache and receives raw gzip wire bytes + intact headers.
+  let r2 = http.get("http://wire.test/doc").auto_decompress(false).send().await.unwrap();
+  assert_eq!(r2.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(r2.headers.get("content-length"), Some(gz_len_str.as_str()));
+  assert_eq!(r2.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 3. Third caller with stricter max_decompression_ratio hits cache and is rejected with DecodeError.
+  let ratio_err = http.get("http://wire.test/doc").auto_decompress(true).max_decompression_ratio(5).send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(ratio_err.code(), Some(HttpErrorCode::DecodeError));
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  // 4. Streaming compressed response cached by auto_decompress=true caller also stores wire bytes for auto_decompress=false caller.
+  let rs1 = http.get("http://wire.test/stream").auto_decompress(true).max_decompression_ratio(0).send().await.unwrap();
+  assert!(rs1.headers.get("content-encoding").is_none());
+  assert_eq!(rs1.bytes().await.unwrap().as_ref(), plain.as_slice());
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  let rs2 = http.get("http://wire.test/stream").auto_decompress(false).send().await.unwrap();
+  assert_eq!(rs2.headers.get("content-encoding"), Some("gzip"));
+  assert_eq!(rs2.headers.get("content-length"), Some(gz_len_str.as_str()));
+  assert_eq!(rs2.bytes().await.unwrap(), gz);
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsafe_responses_invalidate_same_origin_location_and_content_location() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, init, n| match (init.method.as_ref(), url.path()) {
+    ("POST", "/items") => {
+      let mut h = HttpHeaders::new();
+      h.append_str("location", "/items/1");
+      h.append_str("content-location", "http://invloc.test/items/2#frag");
+      h.append_str("location", "http://other.test/items/1");
+      h.append_str("location", "http://invloc.test:8080/items/1");
+      h.append_str("location", "javascript:alert(1)");
+      h.append_str("content-location", ":::malformed");
+      Ok(HttpResponse::new(201, "Created", "created").with_headers(h))
+    }
+    ("PUT", "/items/put") => Ok(HttpResponse::new(200, "OK", "updated").with_header("location", "/items/3").with_header("content-location", "/items/3")),
+    ("DELETE", "/items/del") => Ok(HttpResponse::new(204, "No Content", "").with_header("content-location", "http://INVLOC.TEST:80/items/4")),
+    ("PATCH", "/items/patch") => Ok(HttpResponse::new(200, "OK", "patched").with_header("location", "/items/5")),
+    ("POST", "/items/fail") => Ok(HttpResponse::new(500, "Internal Server Error", "err").with_header("location", "/items/keep")),
+    ("POST", "/submit-303") => Ok(HttpResponse::empty(303, "See Other").with_header("location", "http://invloc.test/after-303")),
+    ("GET", "/after-303") => Ok(HttpResponse::new(200, "OK", "after-303").with_header("content-location", "/items/keep").with_header("cache-control", "no-store")),
+    _ => Ok(HttpResponse::new(200, "OK", format!("{}:{n}", url.as_str())).with_header("cache-control", "max-age=300")),
+  });
+
+  // Prime cache entries across same-origin, cross-origin, and different-port targets.
+  for u in [
+    "http://invloc.test/items", "http://invloc.test/items/1", "http://invloc.test/items/2", "http://invloc.test/items/3", "http://invloc.test/items/4", "http://invloc.test/items/5",
+    "http://invloc.test/items/keep", "http://invloc.test/submit-303", "http://other.test/items/1", "http://invloc.test:8080/items/1",
+  ] {
+    let _ = http.get(u).send().await.unwrap().text().await.unwrap();
+  }
+  assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+  // POST 201 invalidates /items, /items/1 (relative Location), and /items/2 (absolute same-origin Content-Location),
+  // while leaving cross-origin, different-port, and unrelated entries cached.
+  assert_eq!(http.post("http://invloc.test/items").send().await.unwrap().status, 201);
+  for evicted in ["http://invloc.test/items", "http://invloc.test/items/1", "http://invloc.test/items/2"] {
+    let err = http.get(evicted).cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+    assert_eq!(err.status(), Some(504), "{evicted} must be invalidated by POST");
+  }
+  for kept in ["http://other.test/items/1", "http://invloc.test:8080/items/1", "http://invloc.test/items/keep"] {
+    assert_eq!(http.get(kept).cache_mode(CacheMode::OnlyIfCached).send().await.unwrap().status, 200, "{kept} must not be invalidated");
+  }
+
+  // PUT, DELETE, and PATCH invalidate their same-origin Location/Content-Location targets.
+  assert_eq!(http.put("http://invloc.test/items/put").send().await.unwrap().status, 200);
+  assert_eq!(http.get("http://invloc.test/items/3").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err().status(), Some(504));
+
+  assert_eq!(http.delete("http://invloc.test/items/del").send().await.unwrap().status, 204);
+  assert_eq!(http.get("http://invloc.test/items/4").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err().status(), Some(504));
+
+  assert_eq!(http.patch("http://invloc.test/items/patch").send().await.unwrap().status, 200);
+  assert_eq!(http.get("http://invloc.test/items/5").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err().status(), Some(504));
+
+  // 500 error response skips invalidation.
+  assert_eq!(http.post("http://invloc.test/items/fail").send().await.unwrap().status, 500);
+  assert_eq!(http.get("http://invloc.test/items/keep").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap().status, 200);
+
+  // 303 redirect from POST to GET invalidates /submit-303 but does NOT treat final GET's Content-Location as unsafe.
+  assert_eq!(http.post("http://invloc.test/submit-303").send().await.unwrap().text().await.unwrap(), "after-303");
+  assert_eq!(http.get("http://invloc.test/submit-303").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err().status(), Some(504));
+  assert_eq!(http.get("http://invloc.test/items/keep").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap().status, 200, "final GET after 303 must not invalidate Content-Location");
 
   ctx.fiber().dispose().await.unwrap();
 }

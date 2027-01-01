@@ -3135,13 +3135,28 @@ http_test!(file_url_confined_reading_security_checks_and_max_body_bytes, {
   assert_err_code(&http.get("file://evil.example/etc/passwd").send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
   assert_err_code(&http.get(txt_url.as_str()).https_only(true).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
 
-  // Security: symlink inside file_root pointing outside file_root MUST be rejected with PolicyDenied.
+  // Security: symlinks (leaf or intermediate directory, pointing outside or inside file_root) MUST be rejected with PolicyDenied.
   #[cfg(unix)]
   {
     let link_path = root.path().join("escape_link.txt");
     std::os::unix::fs::symlink(&secret, &link_path).unwrap();
     let link_url = Url::from_file_path(&link_path).unwrap();
     assert_err_code(&http.get(link_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+
+    let internal_leaf_link = root.path().join("internal_link.txt");
+    std::os::unix::fs::symlink(&txt, &internal_leaf_link).unwrap();
+    let internal_leaf_url = Url::from_file_path(&internal_leaf_link).unwrap();
+    assert_err_code(&http.get(internal_leaf_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+
+    let dir_link = root.path().join("symdir");
+    std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+    let dir_link_url = Url::from_file_path(dir_link.join("secret.txt")).unwrap();
+    assert_err_code(&http.get(dir_link_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
+
+    let internal_dir_link = root.path().join("sub_link");
+    std::os::unix::fs::symlink(root.path().join("sub"), &internal_dir_link).unwrap();
+    let internal_dir_url = Url::from_file_path(internal_dir_link.join("data.json")).unwrap();
+    assert_err_code(&http.get(internal_dir_url.as_str()).send().await.unwrap_err(), HttpErrorCode::PolicyDenied);
   }
 
   // Security: HTTP redirect to file:// MUST remain blocked even when file_root is configured.

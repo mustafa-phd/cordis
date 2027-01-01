@@ -111,73 +111,26 @@ pub(crate) async fn fetch_file_url(_url: &Url, _method: Cow<'static, str>, _root
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
-  use std::path::{Component, PathBuf};
-  let mut out = PathBuf::new();
-  for comp in path.components() {
-    match comp {
-      Component::CurDir => {}
-      Component::ParentDir => {
-        if !matches!(out.components().next_back(), None | Some(Component::RootDir | Component::Prefix(_))) {
-          out.pop();
-        }
-      }
-      other => out.push(other.as_os_str()),
-    }
-  }
-  out
+enum FileReadOutcome {
+  Ok { len: u64, body: Option<Bytes> },
+  NotFound,
 }
 
-#[cfg(unix)]
-const O_NONBLOCK: i32 = {
-  #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-  {
-    0x0004
-  }
-  #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-  {
-    0x80
-  }
-  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
-  {
-    0x80
-  }
-  #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
-  {
-    0x4000
-  }
-  #[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-    target_os = "solaris",
-    target_os = "illumos",
-    all(
-      any(target_os = "linux", target_os = "android"),
-      any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64")
-    ),
-  )))]
-  {
-    0x800
-  }
-};
-
 #[cfg(not(target_arch = "wasm32"))]
-fn map_file_io_error(err: &std::io::Error, url: &Url, method: Cow<'static, str>) -> Result<HttpResponse, HttpError> {
-  match err.kind() {
-    std::io::ErrorKind::NotFound => Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() })),
-    std::io::ErrorKind::PermissionDenied => Err(HttpError::policy_denied(format!("permission denied for file: URL: {err}"))),
-    _ => Err(HttpError::io_error(format!("file: URL I/O error: {err}"))),
+fn map_confinement_io_error(err: std::io::Error) -> Result<FileReadOutcome, HttpError> {
+  if err.kind() == std::io::ErrorKind::NotFound {
+    Ok(FileReadOutcome::NotFound)
+  } else if cordis_integrity::fs_confinement::is_eloop(&err) || matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied) {
+    Err(HttpError::policy_denied(format!("file: URL must target a regular file: {err}")))
+  } else {
+    Err(HttpError::io_error(format!("file: URL I/O error: {err}")))
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &str, max_body: Option<usize>) -> Result<HttpResponse, HttpError> {
-  use std::path::Path;
-  use tokio::io::AsyncReadExt;
+  use cordis_integrity::fs_confinement::{BoundedReadError, has_trailing_separator, open_ambient_nofollow, open_regular_file_in_dir, read_bounded_file_into, split_anchor_comps, walk_dirs_nofollow};
+  use std::path::PathBuf;
 
   let (is_head, method) = match guard_get_or_head(method, url) {
     Ok(allowed) => allowed,
@@ -189,59 +142,52 @@ pub(crate) async fn fetch_file_url(url: &Url, method: Cow<'static, str>, root: &
   let raw_path = url.to_file_path().map_err(|()| HttpError::invalid_url("invalid file: URL path"))?;
   ensure!(memchr::memchr(0, raw_path.as_os_str().as_encoded_bytes()).is_none(), HttpError::policy_denied("file: URL path must not contain NUL bytes"));
 
-  let canon_root = tokio::fs::canonicalize(root).await.map_err(|e| HttpError::config_error(format!("invalid file_root '{root}': {e}")))?;
-  let root_meta = tokio::fs::metadata(&canon_root).await.map_err(|e| HttpError::config_error(format!("invalid file_root '{root}': {e}")))?;
-  ensure!(root_meta.is_dir(), HttpError::config_error(format!("file_root '{root}' is not a directory")));
-
-  let lex_path = lexical_normalize(&raw_path);
-  let raw_root_path = Path::new(root);
-  let lex_root =
-    if raw_root_path.is_absolute() { lexical_normalize(raw_root_path) } else { std::env::current_dir().map(|cwd| lexical_normalize(&cwd.join(raw_root_path))).unwrap_or_else(|_| canon_root.clone()) };
-  ensure!(lex_path.starts_with(&canon_root) || lex_path.starts_with(&lex_root), HttpError::policy_denied("file: URL path escapes configured file_root"));
-
-  let canon_path = match tokio::fs::canonicalize(&raw_path).await {
-    Ok(p) => p,
-    Err(e) => return map_file_io_error(&e, url, method),
-  };
-  ensure!(canon_path.starts_with(&canon_root), HttpError::policy_denied("file: URL path escapes configured file_root"));
-
-  let pre_meta = match tokio::fs::symlink_metadata(&canon_path).await {
-    Ok(m) => m,
-    Err(e) => return map_file_io_error(&e, url, method),
-  };
-  ensure!(pre_meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
-
-  let mut open_opts = tokio::fs::OpenOptions::new();
-  open_opts.read(true);
-  #[cfg(unix)]
-  open_opts.custom_flags(O_NONBLOCK);
-  let file = match open_opts.open(&canon_path).await {
-    Ok(f) => f,
-    Err(e) => return map_file_io_error(&e, url, method),
-  };
-  let meta = file.metadata().await.map_err(|e| HttpError::io_error(format!("file: URL metadata error: {e}")))?;
-  ensure!(meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
-
-  let declared_len = meta.len();
-  if let Some(max) = max_body {
-    ensure!(declared_len <= max as u64, body_too_large(declared_len, max));
-  }
-
-  let body_bytes = if is_head {
-    None
-  } else {
-    let mut buf = Vec::with_capacity((declared_len as usize).min(max_body.unwrap_or(usize::MAX)).min(4 * 1024 * 1024));
-    if let Some(max) = max_body {
-      file.take((max as u64).saturating_add(1)).read_to_end(&mut buf).await.map_err(|e| HttpError::io_error(format!("file: URL read error: {e}")))?;
-      ensure!(buf.len() <= max, body_too_large(buf.len() as u64, max));
-    } else {
-      let mut file = file;
-      file.read_to_end(&mut buf).await.map_err(|e| HttpError::io_error(format!("file: URL read error: {e}")))?;
+  let root_owned = root.to_owned();
+  let path_owned = raw_path.clone();
+  let outcome = tokio::task::spawn_blocking(move || -> Result<FileReadOutcome, HttpError> {
+    let raw_root = PathBuf::from(&root_owned);
+    let abs_root = if raw_root.is_absolute() { raw_root } else { std::env::current_dir().map_err(|e| HttpError::config_error(format!("invalid file_root '{root_owned}': {e}")))?.join(raw_root) };
+    let (root_base, root_comps) = split_anchor_comps(&abs_root, true, "file_root cannot be empty").map_err(|e| HttpError::config_error(format!("invalid file_root '{root_owned}': {e}")))?;
+    let root_dir = open_ambient_nofollow(&abs_root, true, None).map_err(|e| HttpError::config_error(format!("invalid file_root '{root_owned}': {e}")))?;
+    let (path_base, path_comps) =
+      split_anchor_comps(&path_owned, true, "file: URL path cannot be empty").map_err(|e| HttpError::policy_denied(format!("file: URL path escapes configured file_root: {e}")))?;
+    ensure!(path_base == root_base && path_comps.starts_with(&root_comps), HttpError::policy_denied("file: URL path escapes configured file_root"));
+    ensure!(!has_trailing_separator(&path_owned), HttpError::policy_denied("file: URL must target a regular file"));
+    let Some((&leaf, parent_dirs)) = path_comps[root_comps.len()..].split_last() else {
+      return Err(HttpError::policy_denied("file: URL must target a regular file"));
+    };
+    let parent_dir = match walk_dirs_nofollow(root_dir, parent_dirs, None) {
+      Ok(dir) => dir,
+      Err(e) => return map_confinement_io_error(e),
+    };
+    let file = match open_regular_file_in_dir(&parent_dir, leaf, false) {
+      Ok(f) => f,
+      Err(e) => return map_confinement_io_error(e),
+    };
+    if is_head {
+      let meta = file.metadata().map_err(|e| HttpError::io_error(format!("file: URL metadata error: {e}")))?;
+      ensure!(meta.is_file(), HttpError::policy_denied("file: URL must target a regular file"));
+      let len = meta.len();
+      if let Some(max) = max_body {
+        ensure!(len <= max as u64, body_too_large(len, max));
+      }
+      return Ok(FileReadOutcome::Ok { len, body: None });
     }
-    Some(Bytes::from(buf))
-  };
+    let mut buf = Vec::new();
+    match read_bounded_file_into(file, max_body.unwrap_or(usize::MAX), &mut buf) {
+      Ok(()) => Ok(FileReadOutcome::Ok { len: buf.len() as u64, body: Some(Bytes::from(buf)) }),
+      Err(BoundedReadError::TooLarge(actual)) => Err(body_too_large(actual as u64, max_body.unwrap_or(usize::MAX))),
+      Err(BoundedReadError::Io(e)) => Err(HttpError::io_error(format!("file: URL read error: {e}"))),
+    }
+  })
+  .await
+  .map_err(|e| HttpError::io_error(format!("file: URL blocking task error: {e}")))??;
 
-  let final_len = body_bytes.as_ref().map_or(declared_len, |b| b.len() as u64);
-  let content_type = crate::url::mime_type_for_path(canon_path.to_str().unwrap_or(url.path()));
-  Ok(build_ok_response(url, method, content_type, final_len, body_bytes))
+  match outcome {
+    FileReadOutcome::NotFound => Ok(HttpResponse::empty(404, "Not Found").with_url(sanitize_parsed_url(url)).with_meta(HttpRequestMeta { method, url: String::new() })),
+    FileReadOutcome::Ok { len, body } => {
+      let content_type = crate::url::mime_type_for_path(raw_path.to_str().unwrap_or(url.path()));
+      Ok(build_ok_response(url, method, content_type, len, body))
+    }
+  }
 }

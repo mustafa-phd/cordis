@@ -83,7 +83,7 @@ effective_getters!(
   effective_max_entry_bytes => max_entry_bytes: usize = DEFAULT_CACHE_MAX_ENTRY_BYTES,
   effective_max_variants_per_key => max_variants_per_key: usize = DEFAULT_CACHE_MAX_VARIANTS,
   effective_default_ttl_secs => default_ttl_secs: u64 = 0,
-  effective_shared => shared: bool = false,
+  effective_shared => shared: bool = true,
 );
 
 impl CacheConfig {
@@ -266,6 +266,7 @@ struct PendingCacheEntry {
   headers: HttpHeaders,
   url: String,
   vary: Vec<(String, String)>,
+  credential_fingerprint: Option<[u8; 32]>,
   request_time: u64,
   response_time: u64,
   initial_age: u64,
@@ -282,6 +283,7 @@ impl PendingCacheEntry {
       body,
       url: self.url,
       vary: self.vary,
+      credential_fingerprint: self.credential_fingerprint,
       request_time: self.request_time,
       response_time: self.response_time,
       initial_age: self.initial_age,
@@ -300,6 +302,37 @@ impl CacheTx {
     self.stale_entry.is_some()
   }
 
+  async fn invalidate_location_headers(&self, base_url: &str, headers: &HttpHeaders, redirected_url: Option<&str>) {
+    if !headers.contains("location") && !headers.contains("content-location") {
+      return;
+    }
+    let Ok(base) = Url::parse(base_url) else { return };
+    let mut targets = Vec::new();
+    for hdr in ["location", "content-location"] {
+      for raw in headers.get_all_iter(hdr) {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() {
+          continue;
+        }
+        let Ok(resolved) = base.join(trimmed) else { continue };
+        let same_origin = matches!(resolved.scheme(), "http" | "https")
+          && base.scheme().eq_ignore_ascii_case(resolved.scheme())
+          && base.port_or_known_default() == resolved.port_or_known_default()
+          && base.host_str().zip(resolved.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !same_origin {
+          continue;
+        }
+        let norm = store::normalize_cache_url(resolved.as_str());
+        if norm.as_ref() != self.key_url.as_str() && redirected_url != Some(norm.as_ref()) && !targets.iter().any(|t: &String| t == norm.as_ref()) {
+          targets.push(norm.into_owned());
+        }
+      }
+    }
+    for url in targets {
+      self.store.delete_url_fast(&url).await;
+    }
+  }
+
   pub(crate) async fn finish(self, resp: HttpResponse) -> Result<(HttpResponse, bool), HttpError> {
     let redirected = self.redirect_target.lock().ok().and_then(|mut g| g.take());
     if self.needs_invalidation && resp.status < 400 {
@@ -308,6 +341,10 @@ impl CacheTx {
         && policy::is_unsafe_method(&rt.method)
       {
         self.store.delete_url_fast(&rt.url).await;
+      }
+      if redirected.as_ref().is_none_or(|rt| policy::is_unsafe_method(&rt.method)) {
+        let base_url = redirected.as_ref().map_or(self.key_url.as_str(), |rt| rt.url.as_str());
+        self.invalidate_location_headers(base_url, &resp.headers, redirected.as_ref().map(|rt| rt.url.as_str())).await;
       }
     }
     if !self.cache_active {
@@ -333,6 +370,7 @@ impl CacheTx {
           && let Some(vary_names) = policy::can_store_response(rh, &self.req_cc, stale.status, &stale.headers, &merged_cc, self.shared)
         {
           stale.vary = policy::extract_vary_values(rh, &vary_names);
+          stale.credential_fingerprint = self.store.credential_fingerprint(rh);
           self.store.put_entry(&self.method, &self.key_url, stale.clone(), merged_cc).await;
         } else {
           self.store.delete_url_fast(&self.key_url).await;
@@ -365,6 +403,7 @@ impl CacheTx {
     let Some(vary_names) = policy::can_store_response(req_headers, req_cc, resp.status, &resp.headers, &resp_cc, self.shared) else {
       return;
     };
+    let credential_fingerprint = self.store.credential_fingerprint(req_headers);
     let build_pending = || PendingCacheEntry {
       store: self.store.clone(),
       method: method.to_owned(),
@@ -374,6 +413,7 @@ impl CacheTx {
       headers: resp.headers.clone(),
       url: if resp.url.is_empty() { fallback_url.to_owned() } else { resp.url.clone() },
       vary: policy::extract_vary_values(req_headers, &vary_names),
+      credential_fingerprint,
       request_time: self.request_time,
       response_time,
       initial_age: policy::compute_initial_age(&resp.headers, self.request_time, response_time),

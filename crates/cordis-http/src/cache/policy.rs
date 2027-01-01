@@ -208,6 +208,39 @@ pub(super) fn compute_initial_age(resp_headers: &HttpHeaders, request_time: u64,
   apparent_age.max(corrected_age)
 }
 
+pub(super) fn credential_fingerprint(key: &[u8; 32], headers: &HttpHeaders) -> Option<[u8; 32]> {
+  let has_auth = headers.contains("authorization");
+  let has_cookie = headers.contains("cookie");
+  if !has_auth && !has_cookie {
+    return None;
+  }
+  let mut h = cordis_integrity::Blake3Hasher::new_keyed(key);
+  h.update(&[u8::from(has_auth), u8::from(has_cookie)]);
+  for v in headers.get_all_iter("authorization") {
+    h.update(&[1]).update_len_prefixed(v.trim_ascii().as_bytes());
+  }
+  h.update(&[0]);
+  for v in headers.get_all_iter("cookie") {
+    for part in v.split(';') {
+      let p = part.trim_ascii();
+      if !p.is_empty() {
+        h.update(&[1]).update_len_prefixed(p.as_bytes());
+      }
+    }
+  }
+  h.update(&[0]);
+  Some(*h.finalize().as_bytes())
+}
+
+#[inline]
+pub(super) fn credential_fingerprints_match(a: Option<[u8; 32]>, b: Option<[u8; 32]>) -> bool {
+  match (a, b) {
+    (None, None) => true,
+    (Some(x), Some(y)) => cordis_integrity::constant_time_eq_32(&x, &y),
+    _ => false,
+  }
+}
+
 pub(super) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheControl, status: u16, resp_headers: &HttpHeaders, resp_cc: &CacheControl, shared: bool) -> Option<Vec<String>> {
   bail_if!(status == 206 || status == 304, None);
   bail_if!(req_headers.contains("range") || resp_headers.contains("content-range"), None);
@@ -215,6 +248,9 @@ pub(super) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheContro
   bail_if!(shared && resp_cc.private, None);
   bail_if!(resp_headers.contains("set-cookie"), None);
   bail_if!(crate::headers::is_event_stream_content_type(resp_headers), None);
+  if shared && req_headers.contains("cookie") {
+    bail_if!(!(resp_cc.public || resp_cc.s_maxage.is_some()), None);
+  }
   if req_headers.contains("authorization") {
     let permitted =
       if shared { resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() } else { resp_cc.private || resp_cc.public || resp_cc.must_revalidate || resp_cc.s_maxage.is_some() };
