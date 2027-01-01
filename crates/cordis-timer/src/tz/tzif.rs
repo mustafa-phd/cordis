@@ -15,7 +15,7 @@ const MAX_CACHED_TZIF_ZONES: usize = 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_NEGATIVE_TZIF_ZONES: usize = 1024;
 pub(super) struct TzifZone {
-  name: Box<str>,
+  name: Arc<str>,
   transitions: Box<[i64]>,
   type_indices: Box<[u8]>,
   types: Box<[i32]>,
@@ -73,18 +73,19 @@ impl TzifZone {
         Some(CronTimeZone::Dst(rule)) => rule.segment_at_utc(utc_secs),
         _ => {
           let off = self.footer_fixed_offset(self.initial_offset);
-          Some(OffsetSegment::new(MIN_BOUND, MAX_BOUND, off, off, off))
+          Some(OffsetSegment::new(MIN_BOUND, MAX_BOUND, off, off, off).with_adjacent_bounds(MIN_BOUND, MAX_BOUND))
         }
       };
     }
     if utc_secs < self.transitions[0] {
       let off = self.initial_offset;
-      return Some(OffsetSegment::new(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0)));
+      let next_end = if n >= 2 { self.transitions[1] } else { self.transitions[0] };
+      return Some(OffsetSegment::new(MIN_BOUND, self.transitions[0], off, off, self.offset_at_index(0)).with_adjacent_bounds(MIN_BOUND, next_end));
     }
     let last_t = self.transitions[n - 1];
     if utc_secs >= last_t {
       let last_off = self.offset_at_index(n - 1);
-      let prev_off = if n >= 2 { self.offset_at_index(n - 2) } else { self.initial_offset };
+      let (prev_off, prev_start) = if n >= 2 { (self.offset_at_index(n - 2), self.transitions[n - 2]) } else { (self.initial_offset, MIN_BOUND) };
       return match &self.footer {
         Some(CronTimeZone::Dst(rule)) => {
           let mut seg = rule.segment_at_utc(utc_secs)?;
@@ -92,20 +93,30 @@ impl TzifZone {
             seg.start_utc = last_t;
             seg.offset_secs = last_off;
             seg.prev_offset_secs = prev_off;
+            seg.prev_start_utc = prev_start;
+          } else if seg.prev_start_utc < last_t {
+            seg.prev_start_utc = seg.start_utc;
           }
           Some(seg)
         }
         _ => {
           let off = self.footer_fixed_offset(last_off);
-          Some(OffsetSegment::new(last_t, MAX_BOUND, off, prev_off, off))
+          Some(OffsetSegment::new(last_t, MAX_BOUND, off, prev_off, off).with_adjacent_bounds(prev_start, MAX_BOUND))
         }
       };
     }
     let idx = self.transitions.partition_point(|&t| t <= utc_secs) - 1;
     let off = self.offset_at_index(idx);
-    let prev_off = if idx == 0 { self.initial_offset } else { self.offset_at_index(idx - 1) };
+    let (prev_off, prev_start) = if idx == 0 { (self.initial_offset, MIN_BOUND) } else { (self.offset_at_index(idx - 1), self.transitions[idx - 1]) };
     let next_off = self.offset_at_index(idx + 1);
-    Some(OffsetSegment::new(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off))
+    let next_end = if idx + 2 < n {
+      self.transitions[idx + 2]
+    } else if self.footer.is_none() {
+      MAX_BOUND
+    } else {
+      self.transitions[idx + 1]
+    };
+    Some(OffsetSegment::new(self.transitions[idx], self.transitions[idx + 1], off, prev_off, next_off).with_adjacent_bounds(prev_start, next_end))
   }
 }
 #[derive(Clone)]
@@ -233,7 +244,7 @@ fn parse_tzif_bytes(name: &str, bytes: &[u8]) -> Result<TzifZone, CronError> {
     max_offset_secs = max_offset_secs.max(f_max);
   }
   Ok(TzifZone {
-    name: Box::from(name),
+    name: Arc::from(name),
     transitions: transitions.into_boxed_slice(),
     type_indices: type_indices.into_boxed_slice(),
     types: types.into_boxed_slice(),
@@ -330,37 +341,42 @@ fn load_tzif_from_disk(name: &str) -> Result<Option<TzifZone>, CronError> {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct TzifCache {
-  positive: cordis_core::FastMap<Box<str>, Arc<TzifZone>>,
-  positive_order: VecDeque<Box<str>>,
-  negative: cordis_core::FastMap<Box<str>, ()>,
-  negative_order: VecDeque<Box<str>>,
+  positive: cordis_core::FastMap<Arc<str>, Arc<TzifZone>>,
+  positive_order: VecDeque<Arc<str>>,
+  negative: cordis_core::FastMap<Arc<str>, ()>,
+  negative_order: VecDeque<Arc<str>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
-static TZIF_CACHE: std::sync::LazyLock<std::sync::Mutex<TzifCache>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(TzifCache::default()));
+static TZIF_CACHE: std::sync::LazyLock<std::sync::RwLock<TzifCache>> = std::sync::LazyLock::new(|| std::sync::RwLock::new(TzifCache::default()));
 #[cfg(not(target_arch = "wasm32"))]
 fn lookup_cached_iana(name: &str) -> Option<Option<CronTimeZone>> {
-  let cache = cordis_core::lock::lock(&TZIF_CACHE);
+  let cache = cordis_core::lock::read(&TZIF_CACHE);
   if let Some(tz) = cache.positive.get(name) {
     return Some(Some(CronTimeZone::Iana(IanaZone(Arc::clone(tz)))));
   }
   cache.negative.contains_key(name).then_some(None)
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn push_bounded_cache<V>(map: &mut cordis_core::FastMap<Box<str>, V>, order: &mut VecDeque<Box<str>>, cap: usize, name: &str, val: V) {
+fn push_bounded_cache<V>(map: &mut cordis_core::FastMap<Arc<str>, V>, order: &mut VecDeque<Arc<str>>, cap: usize, key: Arc<str>, val: V) {
   while map.len() >= cap {
     let Some(old) = order.pop_front() else { break };
     map.remove(&old);
   }
-  order.push_back(Box::from(name));
-  map.insert(Box::from(name), val);
+  order.push_back(Arc::clone(&key));
+  map.insert(key, val);
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn insert_cached_iana(name: &str, val: Option<Arc<TzifZone>>) {
-  let mut guard = cordis_core::lock::lock(&TZIF_CACHE);
+  let mut guard = cordis_core::lock::write(&TZIF_CACHE);
   let cache = &mut *guard;
   match val {
-    Some(tz) if !cache.positive.contains_key(name) => push_bounded_cache(&mut cache.positive, &mut cache.positive_order, MAX_CACHED_TZIF_ZONES, name, tz),
-    None if !cache.positive.contains_key(name) && !cache.negative.contains_key(name) => push_bounded_cache(&mut cache.negative, &mut cache.negative_order, MAX_NEGATIVE_TZIF_ZONES, name, ()),
+    Some(tz) if !cache.positive.contains_key(name) => {
+      let key = Arc::clone(&tz.name);
+      push_bounded_cache(&mut cache.positive, &mut cache.positive_order, MAX_CACHED_TZIF_ZONES, key, tz);
+    }
+    None if !cache.positive.contains_key(name) && !cache.negative.contains_key(name) => {
+      push_bounded_cache(&mut cache.negative, &mut cache.negative_order, MAX_NEGATIVE_TZIF_ZONES, Arc::from(name), ());
+    }
     _ => {}
   }
 }
