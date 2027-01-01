@@ -360,13 +360,14 @@ impl MemoryCacheShard {
   fn put(&mut self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     let size_bytes = entry.estimated_bytes();
     bail_if!(self.max_entries == 0 || self.max_bytes == 0 || size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes);
-    // Evict existing slots for this (url, method) whose Vary header name set conflicts with the new response
+    // Evict any existing slots for the same (url, method) whose Vary header set is superseded (or all on Vary: *).
+    let is_vary_star = entry.vary.iter().any(|(k, _)| k.trim_ascii() == "*");
     let mut incompatible = Vec::new();
     if let Some(slots) = self.url_index.get(url) {
       for &idx in slots {
         if let Some(se) = &self.nodes[idx as usize].slot
           && se.method.as_ref() == method
-          && !same_vary_header_names(&se.entry.vary, &entry.vary)
+          && (is_vary_star || !same_vary_header_names(&se.entry.vary, &entry.vary))
         {
           incompatible.push(idx);
         }
@@ -377,6 +378,7 @@ impl MemoryCacheShard {
         self.detach_from_index(&removed.url, idx);
       }
     }
+    bail_if!(is_vary_star);
     // Replace existing matching variant in-place if present
     let existing_idx =
       self.url_index.get(url).and_then(|slots| slots.iter().copied().find(|&idx| self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary)));

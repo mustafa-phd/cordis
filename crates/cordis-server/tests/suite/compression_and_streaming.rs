@@ -3556,6 +3556,118 @@ async fn exact_length_stream_polls_inner_stream_to_eof() {
 
 #[cfg(feature = "compression")]
 #[tokio::test]
+async fn head_compression_matches_get_headers_etag_and_length_and_handles_streams() {
+  use cordis_server::middleware::etag::{EtagConfig, register as register_etag};
+
+  let (ctx, server) = start_with(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() };
+  })
+  .await;
+  let _etag = register_etag(&ctx, EtagConfig::new().with_weak(false)).unwrap();
+
+  let payload = "cordis-head-compression-payload-".repeat(80);
+  let payload_len = payload.len();
+  let p_doc = payload.clone();
+  get_sync(&server, &ctx, "/doc", move |_, res| {
+    res.text(p_doc.clone());
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/small", |_, res| {
+    res.text("tiny");
+    Ok(())
+  });
+  get_sync(&server, &ctx, "/empty", |_, res| {
+    res.no_content();
+    Ok(())
+  });
+
+  let stream_polled = Arc::new(AtomicBool::new(false));
+  let sp = Arc::clone(&stream_polled);
+  get_sync(&server, &ctx, "/stream", move |_, res| {
+    let polled = Arc::clone(&sp);
+    let s = stream::poll_fn(move |_cx| {
+      polled.store(true, Ordering::SeqCst);
+      Poll::Ready(None::<Result<Bytes, ServerError>>)
+    });
+    res.set_header("content-type", "text/plain; charset=utf-8").set_header("content-length", "2048").stream(Box::pin(s));
+    Ok(())
+  });
+
+  // 1. HEAD 200 and GET 200 with Accept-Encoding: gzip must share identical weak ETag,
+  //    Content-Encoding: gzip, Vary: Accept-Encoding, and compressed Content-Length.
+  let get_gz = send(&server, TestRequest::new("GET", "/doc").header("accept-encoding", "gzip")).await;
+  let head_gz = send(&server, TestRequest::new("HEAD", "/doc").header("accept-encoding", "gzip")).await;
+  let weak_etag = get_gz.header("etag").expect("GET must emit ETag");
+  assert!(weak_etag.starts_with("W/\""), "compressed ETag must be weak: {weak_etag}");
+  assert_eq!(get_gz.status, 200);
+  assert_eq!(head_gz.status, 200);
+  assert!(head_gz.body().is_empty(), "HEAD must not return a response body");
+  assert_eq!(head_gz.header("etag").as_deref(), Some(weak_etag.as_str()));
+  assert_eq!(get_gz.header("content-encoding").as_deref(), Some("gzip"));
+  assert_eq!(head_gz.header("content-encoding").as_deref(), Some("gzip"));
+  assert!(get_gz.header("vary").unwrap_or_default().contains("Accept-Encoding"));
+  assert_eq!(head_gz.header("vary"), get_gz.header("vary"));
+  let compressed_len = get_gz.body().len();
+  assert!(compressed_len < payload_len);
+  assert_eq!(head_gz.header("content-length").as_deref(), Some(compressed_len.to_string().as_str()));
+
+  // 2. HEAD without Accept-Encoding and with Accept-Encoding: identity keeps strong ETag and uncompressed Content-Length.
+  for ae in [None, Some("identity")] {
+    let mut req = TestRequest::new("HEAD", "/doc");
+    if let Some(v) = ae {
+      req = req.header("accept-encoding", v);
+    }
+    let resp = send(&server, req).await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.body().is_empty());
+    let etag = resp.header("etag").expect("uncompressed HEAD must emit ETag");
+    assert!(etag.starts_with('"') && !etag.starts_with("W/"), "uncompressed HEAD ETag must be strong: {etag}");
+    assert_eq!(resp.header("content-encoding"), None);
+    assert_eq!(resp.header("content-length").as_deref(), Some(payload_len.to_string().as_str()));
+  }
+
+  // 3. HEAD below compression.threshold keeps strong ETag and uncompressed Content-Length.
+  let head_small = send(&server, TestRequest::new("HEAD", "/small").header("accept-encoding", "gzip")).await;
+  assert_eq!(head_small.status, 200);
+  assert!(head_small.body().is_empty());
+  assert!(head_small.header("etag").as_deref().is_some_and(|e| e.starts_with('"')));
+  assert_eq!(head_small.header("content-encoding"), None);
+  assert_eq!(head_small.header("content-length").as_deref(), Some("4"));
+
+  // 4. HEAD 304 Not Modified and empty 204 responses remain untouched by compression.
+  let head_304 = send(&server, TestRequest::new("HEAD", "/doc").header("accept-encoding", "gzip").header("if-none-match", &weak_etag)).await;
+  assert_eq!(head_304.status, 304);
+  assert!(head_304.body().is_empty());
+  assert_eq!(head_304.header("content-encoding"), None);
+  assert!(head_304.header("vary").unwrap_or_default().contains("Accept-Encoding"));
+
+  let head_204 = send(&server, TestRequest::new("HEAD", "/empty").header("accept-encoding", "gzip")).await;
+  assert_eq!(head_204.status, 204);
+  assert!(head_204.body().is_empty());
+  assert_eq!(head_204.header("content-encoding"), None);
+
+  // 5. Compressed streaming HEAD omits Content-Length, keeps Content-Encoding & Vary, and drops stream without polling.
+  let raw_stream_head = inject_raw(&server, "HEAD", "/stream", &[("accept-encoding", "gzip")]).await;
+  assert_eq!(raw_stream_head.status, 200);
+  assert_eq!(raw_stream_head.headers.get("content-encoding"), Some("gzip"));
+  assert!(raw_stream_head.headers.get("vary").unwrap_or_default().contains("Accept-Encoding"));
+  assert_eq!(raw_stream_head.headers.get("content-length"), None);
+  assert!(matches!(raw_stream_head.body, FinalizedBody::Head { content_length: None }));
+  assert!(!stream_polled.load(Ordering::SeqCst), "HEAD on compressed stream must drop stream without polling");
+
+  let wire_stream_head = send(&server, TestRequest::new("HEAD", "/stream").header("accept-encoding", "gzip")).await;
+  assert_eq!(wire_stream_head.status, 200);
+  assert!(wire_stream_head.body().is_empty());
+  assert_eq!(wire_stream_head.header("content-encoding").as_deref(), Some("gzip"));
+  assert!(wire_stream_head.header("vary").unwrap_or_default().contains("Accept-Encoding"));
+  assert_eq!(wire_stream_head.header("content-length"), None);
+  assert!(!stream_polled.load(Ordering::SeqCst), "wire HEAD on compressed stream must not poll stream");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
 async fn head_compression_etag_parity_uncompressed_and_streaming_behavior() {
   use cordis_server::etag::{self, EtagConfig};
 
