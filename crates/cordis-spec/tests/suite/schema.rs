@@ -4958,3 +4958,97 @@ fn conditional_branch_switch_applies_transforms_and_defaults_idempotently() {
   let osc_out = osc.resolve(&cfg_val!("admin")).unwrap();
   assert_eq!(osc_out, cfg_val!("admin"));
 }
+
+#[test]
+fn custom_transform_try_transform_and_pipe_combinators() {
+  // 1. .transform() + .pipe(): parse trimmed string into bounded integer.
+  let parse_port = SchemaType::string()
+    .trim()
+    .try_transform(|v, ctx| match v {
+      ConfigValue::String(s) => match s.parse::<i64>() {
+        Ok(n) => Some(ConfigValue::Int(n)),
+        Err(_) => {
+          ctx.add_issue(format!("invalid port string: {s:?}"));
+          None
+        }
+      },
+      _ => None,
+    })
+    .pipe(SchemaType::integer_range(Some(1), Some(65535)));
+
+  assert_eq!(parse_port.resolve(&cfg_val!("  8080  ")).unwrap(), cfg_val!(8080));
+  assert!(parse_port.validate(&cfg_val!("  8080  ")).is_ok());
+
+  let err_bad = parse_port.resolve(&cfg_val!("not-a-port")).unwrap_err();
+  assert_eq!(err_bad.code, SchemaErrorCode::Custom);
+  assert!(err_bad.message.contains("invalid port string"));
+  assert_eq!(parse_port.validate(&cfg_val!("not-a-port")).unwrap_err().code, SchemaErrorCode::Custom);
+
+  let err_range = parse_port.resolve(&cfg_val!("70000")).unwrap_err();
+  assert_eq!(err_range.code, SchemaErrorCode::Maximum);
+  assert_eq!(parse_port.validate(&cfg_val!("70000")).unwrap_err().code, SchemaErrorCode::Maximum);
+
+  // 2. Interleaved .refine().transform().refine() executes in exact registration order.
+  let ordered = SchemaType::string()
+    .refine(|v| v.as_str().is_some_and(|s| s.starts_with("id:")), "must start with id:")
+    .transform(|v| match v {
+      ConfigValue::String(s) => ConfigValue::Int(s.trim_start_matches("id:").len() as i64),
+      other => other,
+    })
+    .refine(|v| v.as_i64().is_some_and(|n| n >= 3), "suffix too short");
+
+  assert_eq!(ordered.resolve(&cfg_val!("id:abc")).unwrap(), cfg_val!(3));
+  assert!(ordered.validate(&cfg_val!("id:abc")).is_ok());
+  assert!(ordered.validate(&cfg_val!("bad:abc")).unwrap_err().message.contains("must start with id:"));
+  assert!(ordered.validate(&cfg_val!("id:ab")).unwrap_err().message.contains("suffix too short"));
+
+  // 3. try_transform returning None without explicit issue produces a Custom error; custom path is preserved.
+  let silent_none = SchemaType::integer().try_transform(|_, _| None);
+  assert_eq!(silent_none.resolve(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::Custom);
+
+  let pathed = SchemaType::object().required_field("a", SchemaType::integer()).build().try_transform(|_, ctx| {
+    ctx.add_issue_at_key("a", "bad field a");
+    None
+  });
+  let perr = pathed.resolve(&cfg_val!({ "a" => 1 })).unwrap_err();
+  assert_eq!(perr.path, "$.a");
+  assert_eq!(perr.message, "bad field a");
+
+  // 4. Pipe inside Object, Array, Optional, Union, and object .merge() preserving transforms.
+  let obj = SchemaType::object()
+    .required_field("port", parse_port.clone())
+    .optional_field(
+      "tag",
+      SchemaType::string().transform(|v| match v {
+        ConfigValue::String(s) => ConfigValue::String(format!("v-{s}")),
+        o => o,
+      }),
+    )
+    .build();
+  let resolved = obj.resolve(&cfg_val!({ "port" => "443", "tag" => "prod" })).unwrap();
+  assert_eq!(resolved, cfg_val!({ "port" => 443, "tag" => "v-prod" }));
+
+  let merged = SchemaType::object().required_field("x", SchemaType::integer()).build().merge(SchemaType::object().required_field("y", SchemaType::integer()).build().transform(|mut v| {
+    if let Some(o) = v.as_object_mut() {
+      o.insert("sum", ConfigValue::Int(o.get("x").and_then(ConfigValue::as_i64).unwrap_or(0) + o.get("y").and_then(ConfigValue::as_i64).unwrap_or(0)));
+    }
+    v
+  }));
+  let mres = merged.resolve(&cfg_val!({ "x" => 2, "y" => 3 })).unwrap();
+  assert_eq!(mres, cfg_val!({ "x" => 2, "y" => 3, "sum" => 5 }));
+
+  // 5. Clone, PartialEq, Debug, and serde behavior.
+  let cloned = parse_port.clone();
+  assert_eq!(parse_port, cloned);
+  assert!(format!("{ordered:?}").contains("refinements"));
+  assert!(format!("{ordered:?}").contains("transforms"));
+  assert!(postcard::to_allocvec(&ordered).is_err(), "schemas with runtime transforms must reject serialization");
+
+  // Pure .pipe() without runtime hooks roundtrips via postcard cleanly.
+  let pure_pipe = SchemaType::string().trim().pipe(SchemaType::string().min_len(2).to_uppercase());
+  let bytes = postcard::to_allocvec(&pure_pipe).unwrap();
+  let decoded: SchemaType = postcard::from_bytes(&bytes).unwrap();
+  assert_eq!(decoded, pure_pipe);
+  assert_eq!(decoded.resolve(&cfg_val!("  hi  ")).unwrap(), cfg_val!("HI"));
+  assert!(decoded.validate(&cfg_val!("  a  ")).is_err());
+}

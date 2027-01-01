@@ -205,9 +205,7 @@ impl Context {
     &'a self, payload: Arc<E::Payload>,
   ) -> impl Future<Output = Result<Option<R>, CoreError>> + 'a {
     EventBus::drive_fast_fut::<E, _, _, _, _>(
-      self,
-      payload,
-      None,
+      super::async_dispatch::FastFutStart { ctx: self, input: payload, wild_sync_only: None },
       |_| Ok(None),
       |ctx, shard, cx, snap, inp| {
         let fast = snap.output_fast::<TypedAsync<E::Payload, Option<R>>>(EventListenerKind::Async)?;

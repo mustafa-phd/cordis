@@ -1,7 +1,7 @@
 use super::{
   async_dispatch::{PollStep, finish_agg},
   bus::EventBus,
-  store::{HookEntry, HookSnap},
+  store::HookEntry,
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
@@ -9,20 +9,20 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CachePadded, CoreError, FastMap, IdPath, lock::lock},
+  utils::{AbortSignal, AggregateError, CoreError, FastMap, IdPath, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
-  cell::{Cell, RefCell},
+  cell::Cell,
   collections::VecDeque,
   fmt,
   future::Future,
   hash::Hash,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -54,98 +54,85 @@ const MAX_DROPPED_TRACE_LOG: usize = 4096;
 const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) const EVENT_TLS_SLOTS: usize = 16;
+pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline(always)]
+pub(super) fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
+  ((topic_hash ^ bus_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 6) as usize & (EVENT_TLS_SLOTS - 1)
+}
+#[repr(align(64))]
+pub(super) struct EventTlsLease {
+  pub(super) snap: Arc<super::store::HookSnap>,
+}
+impl std::ops::Deref for EventTlsLease {
+  type Target = super::store::HookSnap;
+  #[inline(always)]
+  fn deref(&self) -> &Self::Target {
+    &self.snap
+  }
+}
+pub(super) struct EventTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) topic_hash: Cell<u64>,
+  pub(super) lease: Cell<Option<std::sync::Weak<EventTlsLease>>>,
+}
+impl EventTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), ver: Cell::new(0), topic_hash: Cell::new(0), lease: Cell::new(None) }
+  }
+  #[inline(always)]
+  pub(super) fn upgrade(&self) -> Option<Arc<EventTlsLease>> {
+    let w = self.lease.take()?;
+    let hit = w.upgrade();
+    if hit.is_some() {
+      self.lease.set(Some(w));
+    }
+    hit
+  }
+  #[inline(always)]
+  pub(super) fn set(&self, bus_id: u64, ver: u64, topic_hash: u64, lease: std::sync::Weak<EventTlsLease>) {
+    self.bus_id.set(bus_id);
+    self.ver.set(ver);
+    self.topic_hash.set(topic_hash);
+    self.lease.set(Some(lease));
+  }
+  #[inline(always)]
+  pub(super) fn clear(&self) {
+    self.ver.set(0);
+    self.lease.set(None);
+  }
+}
 
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
-pub(super) type EventTlsLease = Arc<CachePadded<Arc<HookSnap>>>;
-pub(super) type EventTlsWeakLease = std::sync::Weak<CachePadded<Arc<HookSnap>>>;
-pub(super) struct EventTlsSlot {
-  pub(super) bus_id: Cell<u64>,
-  pub(super) topic_hash: Cell<u64>,
-  pub(super) ver: Cell<u64>,
-  pub(super) lease: RefCell<Weak<CachePadded<Arc<HookSnap>>>>,
-}
-impl EventTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), lease: RefCell::new(Weak::new()) }
-  }
-  #[inline]
-  pub(super) fn clear(&self) -> bool {
-    if let Ok(mut g) = self.lease.try_borrow_mut() {
-      *g = Weak::new();
-      self.bus_id.set(0);
-      self.ver.set(0);
-      true
-    } else {
-      false
-    }
-  }
-}
 pub(super) struct EventTlsState {
   pub(super) depth: Cell<u16>,
-  pub(super) lease_shard: Cell<u8>,
-  pub(super) drop_gen: Cell<u64>,
+  lease_shard: Cell<usize>,
   pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
 }
 impl EventTlsState {
   const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
+    Self { depth: Cell::new(0), lease_shard: Cell::new(usize::MAX), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
   }
-  #[inline(always)]
+  #[inline]
   pub(super) fn lease_shard(&self) -> usize {
     let s = self.lease_shard.get();
-    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
-  }
-  #[cold]
-  #[inline(never)]
-  fn init_lease_shard(&self) -> usize {
-    let s = crate::context::next_lease_shard();
-    self.lease_shard.set(s as u8);
-    s
-  }
-  #[inline]
-  pub(super) fn clear_bus(&self, bus_id: u64) {
-    for slot in &self.slots {
-      if slot.bus_id.get() == bus_id {
-        _ = slot.clear();
-      }
+    if s != usize::MAX {
+      return s;
     }
-  }
-  #[inline]
-  pub(super) fn clear_slot(&self, bus_id: u64, topic_hash: u64) {
-    let slot = &self.slots[event_tls_idx(bus_id, topic_hash)];
-    if slot.bus_id.get() == bus_id {
-      _ = slot.clear();
-    }
-  }
-  #[cold]
-  #[inline(never)]
-  pub(super) fn sweep_other_buses(&self, keep_bus_id: u64) {
-    let gen_now = EVENT_TLS_DROP_GEN.load(Ordering::Acquire);
-    let mut all_swept = true;
-    for slot in &self.slots {
-      let bid = slot.bus_id.get();
-      if bid != 0 && bid != keep_bus_id && !slot.clear() {
-        all_swept = false;
-      }
-    }
-    if all_swept {
-      self.drop_gen.set(gen_now);
-    }
+    let next = crate::context::next_lease_shard();
+    self.lease_shard.set(next);
+    next
   }
 }
 thread_local! {
   pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
-}
-#[inline(always)]
-pub(super) const fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
-  ((bus_id ^ topic_hash ^ (topic_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
 }
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
@@ -674,6 +661,7 @@ struct DroppedTrace {
   emitter: IdPath,
 }
 
+type OverflowKey = (u64, Scope, Option<IdPath>);
 pub(super) struct TracerState {
   pub(super) manual_enabled: bool,
   pub(super) sessions: usize,
@@ -685,8 +673,8 @@ pub(super) struct TracerState {
   pub(super) max_dispatches: usize,
   pub(super) dispatches: VecDeque<TracedDispatch>,
   dropped_log: VecDeque<DroppedTrace>,
-  pub(super) overflow_by_origin: FastMap<(u64, Scope, IdPath), u64>,
-  pub(super) overflow_by_parent: FastMap<(u64, Scope), u64>,
+  overflow: FastMap<OverflowKey, u64>,
+  overflow_order: VecDeque<OverflowKey>,
 }
 impl Default for TracerState {
   fn default() -> Self {
@@ -701,8 +689,8 @@ impl Default for TracerState {
       max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES,
       dispatches: VecDeque::new(),
       dropped_log: VecDeque::new(),
-      overflow_by_origin: FastMap::default(),
-      overflow_by_parent: FastMap::default(),
+      overflow: FastMap::default(),
+      overflow_order: VecDeque::new(),
     }
   }
 }
@@ -719,34 +707,37 @@ impl TracerState {
     }
     (seq, self.epoch)
   }
-  fn bump_capped<K: Eq + Hash>(map: &mut FastMap<K, u64>, key: K) -> Option<K> {
-    if let Some(count) = map.get_mut(&key) {
-      *count += 1;
-      None
-    } else if map.len() < MAX_DROPPED_TRACE_ORIGINS {
-      map.insert(key, 1);
-      None
+  fn bump_overflow(&mut self, key: OverflowKey, add: u64) -> bool {
+    if let Some(count) = self.overflow.get_mut(&key) {
+      *count = count.saturating_add(add);
+      true
+    } else if self.overflow.len() < MAX_DROPPED_TRACE_ORIGINS {
+      self.overflow_order.push_back(key.clone());
+      self.overflow.insert(key, add);
+      true
     } else {
-      Some(key)
+      false
     }
   }
   pub(super) fn record_drop(&mut self, seq: u64, epoch: u64, scope: Scope, emitter: IdPath) {
     if self.dropped_log.len() >= MAX_DROPPED_TRACE_LOG
       && let Some(old) = self.dropped_log.pop_front()
-      && let Some(key) = Self::bump_capped(&mut self.overflow_by_origin, (old.epoch, old.scope, old.emitter))
-      && let Some((ep, _)) = Self::bump_capped(&mut self.overflow_by_parent, (key.0, key.1.parent()))
     {
-      let fallback_key = (ep, Scope::default());
-      if let Some(count) = self.overflow_by_parent.get_mut(&fallback_key) {
-        *count += 1;
-      } else {
+      let parent_scope = old.scope.parent();
+      if !self.bump_overflow((old.epoch, old.scope, Some(old.emitter)), 1) && !self.bump_overflow((old.epoch, parent_scope.clone(), None), 1) {
         let mut carried = 1u64;
-        if let Some(evict_key) = self.overflow_by_parent.keys().min_by_key(|(ep, s)| (*ep, !s.0.is_empty())).cloned()
-          && let Some(evicted) = self.overflow_by_parent.remove(&evict_key)
+        if let Some(evict_key) = self.overflow_order.pop_front()
+          && let Some(evicted) = self.overflow.remove(&evict_key)
         {
           carried = carried.saturating_add(evicted);
         }
-        *self.overflow_by_parent.entry(fallback_key).or_insert(0) += carried;
+        let key = (old.epoch, parent_scope, None);
+        if let Some(count) = self.overflow.get_mut(&key) {
+          *count = count.saturating_add(carried);
+        } else {
+          self.overflow_order.push_back(key.clone());
+          self.overflow.insert(key, carried);
+        }
       }
     }
     self.dropped_log.push_back(DroppedTrace { seq, epoch, scope, emitter });
@@ -761,13 +752,21 @@ impl TracerState {
     }
     let start = self.dropped_log.partition_point(|d| d.seq < eff);
     let mut count = self.dropped_log.range(start..).filter(|d| scope.hears(&d.scope) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(&d.emitter))).count() as u64;
-    if !self.overflow_by_origin.is_empty() {
+    if !self.overflow.is_empty() {
       count = count.saturating_add(
-        self.overflow_by_origin.iter().filter(|((ep, s, emitter), _)| *ep >= eff_epoch && scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &n)| n).sum(),
+        self
+          .overflow
+          .iter()
+          .filter(|((ep, s, emitter), _)| {
+            *ep >= eff_epoch
+              && match emitter {
+                Some(em) => scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(em)),
+                None => scope.hears(s) || s.hears(scope),
+              }
+          })
+          .map(|(_, &n)| n)
+          .sum(),
       );
-    }
-    if !self.overflow_by_parent.is_empty() {
-      count = count.saturating_add(self.overflow_by_parent.iter().filter(|((ep, s), _)| *ep >= eff_epoch && (scope.hears(s) || s.hears(scope))).map(|(_, &n)| n).sum());
     }
     count.min(max_in_window)
   }
@@ -786,8 +785,8 @@ impl TracerState {
     (self.base_seq, self.manual_start_seq, self.manual_start_epoch) = (next, next, ep);
     self.dispatches.clear();
     self.dropped_log.clear();
-    self.overflow_by_origin.clear();
-    self.overflow_by_parent.clear();
+    self.overflow.clear();
+    self.overflow_order.clear();
   }
 }
 

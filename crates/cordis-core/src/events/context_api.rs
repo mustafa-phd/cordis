@@ -174,13 +174,13 @@ impl Context {
   }
   impl_ctx_fwd!(priv:
     reg_exact[E: EventKey](handler: HookHandler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => |s| {
-      s.register_entry(EffectLabel::Borrowed(E::NAME), Ok((const { hash_str_const(E::NAME) }, E::NAME)), TypeId::of::<E::Payload>(), type_name::<E::Payload>(), type_name::<E::Output>(), once, handler, options)
+      s.register_entry(EffectLabel::Borrowed(E::NAME), Ok((const { hash_str_const(E::NAME) }, E::NAME)), (TypeId::of::<E::Payload>(), type_name::<E::Payload>(), type_name::<E::Output>()), once, handler, options)
     };
     reg_typed[E: EventKey, T: Clone + Send + Sync + 'static](kind: EventListenerKind, typed: T, bail: Option<AnyBox>, options: EventOptions, once: bool) -> Result<Disposable, CoreError> => |s| {
       s.reg_exact::<E>(HookHandler::Typed { kind, typed: Box::new(typed), pack: pack_fast_slice::<T>, bail }, options, once)
     };
     reg_wild(wk: WildcardKey, payload_name: &'static str, once: bool, handler: HookHandler, options: EventOptions) -> Result<Disposable, CoreError> => |s| {
-      s.register_entry(wk.effect_label(), Err(wk), TypeId::of::<()>(), payload_name, "()", once, handler, options)
+      s.register_entry(wk.effect_label(), Err(wk), (TypeId::of::<()>(), payload_name, "()"), once, handler, options)
     };
     reg_sync_mut[E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static](l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_typed::<E, TypedMutSyncEmit<E::Payload>>(EventListenerKind::MutSync, Arc::new(move |p, c| Context::err_to_msg(l(p, c))), None, o, once);
     reg_async_mut[E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static](l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_typed::<E, TypedAsyncMut<E::Payload>>(EventListenerKind::MutAsync, Arc::new(move |p, c, cx| poll_async_box_err(E::NAME, cx, || l(p, c))), None, o, once);
@@ -258,10 +258,9 @@ impl Context {
     };
     self.reg_typed::<E, _>(EventListenerKind::Async, typed, bail, o, once)
   }
-  #[allow(clippy::too_many_arguments)]
   fn register_entry(
-    &self, effect_label: EffectLabel, target: Result<(u64, &'static str), WildcardKey>, payload_ty: TypeId, payload_name: &'static str, output_name: &'static str, once: bool, handler: HookHandler,
-    options: EventOptions,
+    &self, effect_label: EffectLabel, target: Result<(u64, &'static str), WildcardKey>, (payload_ty, payload_name, output_name): (TypeId, &'static str, &'static str), once: bool,
+    handler: HookHandler, options: EventOptions,
   ) -> Result<Disposable, CoreError> {
     let (is_global, priority, is_prepend) = (options.is_global(), options.get_priority(), options.is_prepend());
     if is_global && !self.inner.is_root_admin {

@@ -105,9 +105,24 @@ impl ServiceRegistryInner {
   }
   #[cold]
   #[inline(never)]
+  fn lookup_override_checked(&self, ctx: &Context, name: &str) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
+    let ov = self.lookup_override(ctx, name)?;
+    if let Err(e) = ctx.fiber().assert_running_generation(ctx.generation()) {
+      return Some(Err(e));
+    }
+    Some(Ok(ov))
+  }
+  #[cold]
+  #[inline(never)]
   pub(super) fn checked_resolve_hashed<T: Any + Send + Sync + 'static, R>(
     &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>, f: impl FnOnce(&AnyArc, &T) -> R,
   ) -> Result<R, CoreError> {
+    if self.override_count.load(Ordering::Acquire) != 0
+      && let Some(ov) = self.lookup_override_checked(ctx, name)
+    {
+      let ov = ov?;
+      return Self::check_and_apply(ctx, name, &ov.value, ov.check, f);
+    }
     self.resolve_slot_hashed(ctx, name, name_hash, typed, make_lease, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
   pub(super) fn resolve_named_scoped<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
@@ -200,7 +215,9 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, mut f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
-    if let Some((si, realm)) = self.fast_typed_slot::<S>(ctx) {
+    if self.override_count.load(Ordering::Acquire) == 0
+      && let Some((si, realm)) = self.fast_typed_slot::<S>(ctx)
+    {
       match self.lookup_typed_bucket::<S, R, _>(ctx, si, realm, f) {
         Ok(res) => return Ok(res),
         Err(orig) => f = orig,
@@ -279,18 +296,31 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
+    if self.override_count.load(Ordering::Acquire) == 0
+      && let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx)
+    {
       return Ok(scoped);
     }
     self.resolve_typed_slow::<S>(ctx)
   }
   pub(super) async fn resolve_typed_async<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
+    if self.override_count.load(Ordering::Acquire) != 0 {
+      if let Some(ov) = self.lookup_override_checked(ctx, S::NAME) {
+        let ov = ov?;
+        return Self::check_and_apply::<S, _>(ctx, S::NAME, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?;
+      }
+    } else if let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
       return Ok(scoped);
     }
     self.resolve_slot_hashed_async::<S>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>)).await
   }
   pub(super) async fn resolve_named_scoped_async<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
+    if self.override_count.load(Ordering::Acquire) != 0
+      && let Some(ov) = self.lookup_override_checked(ctx, name)
+    {
+      let ov = ov?;
+      return Self::check_and_apply::<S, _>(ctx, name, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, name, v))?;
+    }
     self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
   #[cold]

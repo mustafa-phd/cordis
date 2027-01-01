@@ -162,10 +162,10 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  #[allow(clippy::too_many_arguments)]
   fn eval_dep_schemas<const SILENT: bool, M: EvalMode>(
-    &self, obj: &CompiledObject, fields: &[CompiledField], seen: &mut [u64], val: &ConfigValue, entries: &ConfigObject, cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize,
+    &self, ctx: (&CompiledObject, &[CompiledField], &ConfigValue, &ConfigObject), seen: &mut [u64], cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize,
   ) -> Result<bool, EvalErr> {
+    let (obj, fields, val, entries) = ctx;
     let (ds, bytes, child_depth) = (&self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize], self.strings.as_bytes(), d + 1);
     if !M::CARRY_VALUE {
       consume_steps(steps, ds.len())?;
@@ -363,7 +363,7 @@ impl CompiledSchema {
     if obj.dep_reqs.0 != obj.dep_reqs.1 && (!M::CARRY_VALUE || obj.dep_schemas.0 == obj.dep_schemas.1) {
       self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;
     }
-    let handled = if obj.dep_schemas.0 != obj.dep_schemas.1 { self.eval_dep_schemas::<SILENT, M>(obj, fields, seen, val, entries, &mut cur, d, steps)? } else { false };
+    let handled = if obj.dep_schemas.0 != obj.dep_schemas.1 { self.eval_dep_schemas::<SILENT, M>((obj, fields, val, entries), seen, &mut cur, d, steps)? } else { false };
     if !handled {
       if M::CARRY_VALUE && obj.dep_reqs.0 != obj.dep_reqs.1 && obj.dep_schemas.0 != obj.dep_schemas.1 {
         self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;
@@ -774,7 +774,7 @@ impl CompiledSchema {
         }
         (CompiledNode::Refine(rid), v) => {
           let r = self.refines[rid as usize];
-          let out = if M::CARRY_VALUE {
+          let mut cur = if M::CARRY_VALUE {
             self.eval_node::<SILENT, M>(r.inner, v, d + 1, steps)?.into_opt()
           } else if (self.node_flags[r.inner as usize] & FLAG_TRANSFORM) != 0 {
             self.eval_node::<SILENT, TransformOut>(r.inner, v, d + 1, steps)?.into_opt()
@@ -782,16 +782,46 @@ impl CompiledSchema {
             self.eval_val::<SILENT>(r.inner, v, d + 1, steps)?;
             None
           };
-          let target = out.as_ref().unwrap_or(v);
           for hook in &self.refine_fns[r.funcs.0 as usize..r.funcs.1 as usize] {
             consume_step(steps)?;
             let mut ctx = RefinementContext::default();
-            (hook.0)(target, &mut ctx);
-            if let Some((rel_path, msg)) = ctx.into_issue() {
-              return Err(err_custom::<SILENT>(rel_path, msg));
+            match &hook.0 {
+              SchemaHook::Refine(f) => {
+                f(cur.as_ref().unwrap_or(v), &mut ctx);
+                if let Some((rel_path, msg)) = ctx.into_issue() {
+                  return Err(err_custom::<SILENT>(rel_path, msg));
+                }
+              }
+              SchemaHook::Transform(f) => {
+                let input = cur.take().unwrap_or_else(|| v.clone());
+                let res = f(input, &mut ctx);
+                if let Some((rel_path, msg)) = ctx.into_issue() {
+                  return Err(err_custom::<SILENT>(rel_path, msg));
+                }
+                cur = Some(res.ok_or_else(|| err_custom::<SILENT>(Vec::new(), "transform failed".to_owned()))?);
+              }
             }
           }
-          Ok(M::from_opt(out))
+          Ok(M::from_opt(cur))
+        }
+        (CompiledNode::Pipe(pid), v) => {
+          let (from, to) = self.pipes[pid as usize];
+          let mid = if M::CARRY_VALUE {
+            self.eval_node::<SILENT, M>(from, v, d + 1, steps)?.into_opt()
+          } else if (self.node_flags[from as usize] & FLAG_TRANSFORM) != 0 {
+            self.eval_node::<SILENT, TransformOut>(from, v, d + 1, steps)?.into_opt()
+          } else {
+            self.eval_val::<SILENT>(from, v, d + 1, steps)?;
+            None
+          };
+          let target = mid.as_ref().unwrap_or(v);
+          if M::CARRY_VALUE {
+            let out = self.eval_node::<SILENT, M>(to, target, d + 1, steps)?.into_opt();
+            Ok(M::from_opt(out.or(mid)))
+          } else {
+            self.eval_val::<SILENT>(to, target, d + 1, steps)?;
+            Ok(M::default())
+          }
         }
         (CompiledNode::Coerce(inner), v) => match (self.nodes[inner as usize], v) {
           (CompiledNode::Boolean, V::Bool(_)) => Ok(M::default()),

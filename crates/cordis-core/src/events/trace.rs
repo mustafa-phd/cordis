@@ -11,6 +11,12 @@ use std::{
 };
 
 pub(super) type TraceOutput = (DispatchReport, Vec<IdPath>, Vec<IdPath>);
+pub(super) struct PrepareCtx<'a> {
+  pub(super) once_list: &'a mut Vec<Arc<HookEntry>>,
+  pub(super) expected: EventListenerKind,
+  pub(super) override_skip: Option<SkipReason>,
+  pub(super) errors: &'a mut Vec<String>,
+}
 
 pub(super) struct TraceAcc<'a> {
   event: &'static str,
@@ -95,31 +101,27 @@ impl<'a> TraceAcc<'a> {
     }
     None
   }
-  #[allow(clippy::too_many_arguments)]
   pub(super) fn prepare_entry_with<const TRACED: bool, const ALLOW_ASYNC_WILD: bool, E: EventKey>(
-    &mut self, h: &Arc<HookEntry>, eligible: Result<(), SkipReason>, once_list: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, override_skip: Option<SkipReason>, errors: &mut Vec<String>,
-    extra_compat: impl FnOnce(&HookEntry) -> bool,
+    &mut self, h: &Arc<HookEntry>, eligible: Result<(), SkipReason>, pctx: &mut PrepareCtx<'_>, extra_compat: impl FnOnce(&HookEntry) -> bool,
   ) -> bool {
-    if !self.check_eligible_or_skip::<TRACED>(h, eligible, override_skip) {
+    if !self.check_eligible_or_skip::<TRACED>(h, eligible, pctx.override_skip) {
       return false;
     }
     let wb = h.handler.wild_bits();
-    let compat = (if ALLOW_ASYNC_WILD { wb != 0 } else { (wb & 1) != 0 }) || (h.handler.kind() == expected && h.payload_ty == TypeId::of::<E::Payload>() && extra_compat(h));
+    let compat = (if ALLOW_ASYNC_WILD { wb != 0 } else { (wb & 1) != 0 }) || (h.handler.kind() == pctx.expected && h.payload_ty == TypeId::of::<E::Payload>() && extra_compat(h));
     if !compat {
-      let msg = mismatch_err::<E>(h, expected, "output").to_string();
+      let msg = mismatch_err::<E>(h, pctx.expected, "output").to_string();
       self.record_mismatch::<TRACED>(h, msg.clone());
-      errors.push(msg);
+      pctx.errors.push(msg);
       return false;
     }
-    self.claim_capped_or_skip::<TRACED>(h, once_list)
+    self.claim_capped_or_skip::<TRACED>(h, pctx.once_list)
   }
-  #[allow(clippy::too_many_arguments)]
   pub(super) fn prepare_entry<const TRACED: bool, const ALLOW_ASYNC_WILD: bool, E: EventKey>(
-    &mut self, h: &Arc<HookEntry>, payload: &E::Payload, once_list: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, override_skip: Option<SkipReason>, errors: &mut Vec<String>,
-    extra_compat: impl FnOnce(&HookEntry) -> bool,
+    &mut self, h: &Arc<HookEntry>, payload: &E::Payload, pctx: &mut PrepareCtx<'_>, extra_compat: impl FnOnce(&HookEntry) -> bool,
   ) -> bool {
     let eligible = h.check_eligible_for(self.scope, payload);
-    self.prepare_entry_with::<TRACED, ALLOW_ASYNC_WILD, E>(h, eligible, once_list, expected, override_skip, errors, extra_compat)
+    self.prepare_entry_with::<TRACED, ALLOW_ASYNC_WILD, E>(h, eligible, pctx, extra_compat)
   }
   pub(super) fn bail_prepare<'h, const TRACED: bool, E: EventKey, T: 'static, R>(
     &mut self, h: &'h Arc<HookEntry>, payload: &E::Payload, fired: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, out: &mut Result<Option<R>, crate::utils::CoreError>, prior_err: &mut bool,

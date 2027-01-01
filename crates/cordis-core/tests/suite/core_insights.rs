@@ -2205,3 +2205,240 @@ async fn scope_store_sync_rollback_persists_first_error_across_async_fallback() 
     assert!(err.to_string().contains("concurrent-sync-rollback-err"), "unexpected error: {err}");
   }
 }
+
+#[tokio::test]
+async fn tracked_next_fut_outer_panic_after_pending_attributes_to_outer_layer() {
+  struct OuterPanicCasc;
+  impl EventKey for OuterPanicCasc {
+    const NAME: &'static str = "ci/outer-panic-after-pending";
+    type Mode = cordis_core::AsyncCascadeMode;
+    type Payload = ();
+    type Output = usize;
+  }
+
+  let root = Context::new();
+  let _outer = root
+    .on_cascade_async::<OuterPanicCasc, _>(
+      |_, next| {
+        Box::pin(async move {
+          let mut fut = next();
+          // Poll inner future once (it yields Pending), then outer panics while holding `fut`.
+          let waker = futures_util::task::noop_waker();
+          let mut cx = std::task::Context::from_waker(&waker);
+          let poll = fut.as_mut().poll(&mut cx);
+          assert!(poll.is_pending());
+          panic!("outer-boom-while-holding-next");
+        })
+      },
+      cordis_core::EventOptions::label("outer"),
+    )
+    .unwrap();
+  let _inner = root
+    .on_cascade_async::<OuterPanicCasc, _>(
+      |_, next| {
+        Box::pin(async move {
+          tokio::task::yield_now().await;
+          next().await
+        })
+      },
+      cordis_core::EventOptions::label("inner"),
+    )
+    .unwrap();
+
+  let (res, rep) = root.cascade_async_traced::<OuterPanicCasc, _>(Arc::new(()), || Box::pin(async { Ok(1) })).await;
+  assert!(res.is_err());
+  let outer_tr = rep.called.iter().find(|t| t.label.as_deref() == Some("outer")).expect("outer trace missing");
+  assert!(outer_tr.error.as_deref().is_some_and(|e| e.contains("outer-boom-while-holding-next")), "expected outer panic attribution, got {:?}", outer_tr.error);
+}
+
+#[test]
+fn wildcard_cache_concurrent_clear_and_duplicate_refresh_stay_consistent() {
+  struct WildEvA;
+  impl EventKey for WildEvA {
+    const NAME: &'static str = "ci-wild/a";
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let _exact = root.on_default::<WildEvA, _>(move |v| Ok(h.fetch_add(*v, Ordering::SeqCst)).map(|_| ())).unwrap();
+
+  // Repeatedly churn wildcard registrations while emitting on the same topic to exercise
+  // wild_mask ordering and WildCacheEntries duplicate-key FIFO replacement.
+  let root_bg = root.clone();
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let done_bg = Arc::clone(&done);
+  let t = thread::spawn(move || {
+    while !done_bg.load(Ordering::Relaxed) {
+      let _ = root_bg.emit::<WildEvA>(&1);
+    }
+  });
+  for _ in 0..64 {
+    let w = root.on_pattern_default("ci-wild/*", |_| Ok(())).unwrap();
+    root.emit::<WildEvA>(&1).unwrap();
+    w.dispose_sync().unwrap();
+  }
+  done.store(true, Ordering::Relaxed);
+  t.join().unwrap();
+
+  // After all wildcards are disposed, emitting must only hit the exact listener (1 per emit).
+  let before = hits.load(Ordering::SeqCst);
+  root.emit::<WildEvA>(&7).unwrap();
+  assert_eq!(hits.load(Ordering::SeqCst) - before, 7);
+}
+
+#[test]
+fn service_locator_contains_and_keys_do_not_materialize_deferred_checked_factories() {
+  struct CheckedKeyed(u32);
+  impl Service for CheckedKeyed {
+    const NAME: &'static str = "ci-checked-keyed";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      self.0 > 0
+    }
+  }
+
+  let root = Context::new();
+  let lazy_calls = Arc::new(AtomicUsize::new(0));
+  let trans_calls = Arc::new(AtomicUsize::new(0));
+  let scoped_calls = Arc::new(AtomicUsize::new(0));
+
+  let _e_ok = root.provide_keyed::<CheckedKeyed>("eager-ok", Arc::new(CheckedKeyed(1))).unwrap();
+  let _e_no = root.provide_keyed::<CheckedKeyed>("eager-no", Arc::new(CheckedKeyed(0))).unwrap();
+
+  let lc = Arc::clone(&lazy_calls);
+  let _l = root
+    .provide_keyed_factory::<CheckedKeyed, _>("lazy-err", cordis_core::MultiLifetime::Lazy, move |_| {
+      lc.fetch_add(1, Ordering::SeqCst);
+      Err(CoreError::custom("lazy-boom"))
+    })
+    .unwrap();
+
+  let tc = Arc::clone(&trans_calls);
+  let _t = root
+    .provide_keyed_factory::<CheckedKeyed, _>("transient", cordis_core::MultiLifetime::Transient, move |_| {
+      tc.fetch_add(1, Ordering::SeqCst);
+      Ok(Arc::new(CheckedKeyed(2)))
+    })
+    .unwrap();
+
+  let sc = Arc::clone(&scoped_calls);
+  let _s = root
+    .provide_keyed_factory::<CheckedKeyed, _>("scoped", cordis_core::MultiLifetime::Scoped, move |_| {
+      sc.fetch_add(1, Ordering::SeqCst);
+      Ok(Arc::new(CheckedKeyed(3)))
+    })
+    .unwrap();
+
+  let loc = root.service_locator::<CheckedKeyed>();
+  assert!(loc.contains("eager-ok").unwrap());
+  assert!(!loc.contains("eager-no").unwrap());
+  assert!(loc.contains("lazy-err").unwrap());
+  assert!(loc.contains("transient").unwrap());
+  assert!(loc.contains("scoped").unwrap());
+  assert_eq!(loc.keys().unwrap(), vec!["eager-ok", "lazy-err", "scoped", "transient"]);
+
+  assert_eq!(lazy_calls.load(Ordering::SeqCst), 0, "contains/keys must not invoke Lazy factory");
+  assert_eq!(trans_calls.load(Ordering::SeqCst), 0, "contains/keys must not invoke Transient factory");
+  assert_eq!(scoped_calls.load(Ordering::SeqCst), 0, "contains/keys must not invoke Scoped factory");
+
+  // Direct get() still invokes the factory and surfaces its error.
+  assert!(loc.get("lazy-err").is_err());
+  assert_eq!(lazy_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn derived_combined_lease_eviction_prunes_entry_bound_backrefs_without_corrupting_reuse() {
+  struct ChurnSvc(u32);
+  cordis_core::impl_service!(ChurnSvc => "ci-lease-churn");
+
+  let root = Context::new();
+  let _p = root.provide(Arc::new(ChurnSvc(99))).unwrap();
+
+  // Exercise > MAX_DERIVED_COMBINED_LEASES (64) derived contexts on the same root fiber so
+  // evicted leases drop their entry-bound Arc and are pruned by amortized attach_child_lease.
+  let drops = Arc::new(AtomicUsize::new(0));
+  for i in 0..200u32 {
+    let derived = root.extend_with("probe", LeaseDropProbe(Arc::clone(&drops)));
+    assert_eq!(derived.service::<ChurnSvc>().unwrap().0, 99);
+    if i % 10 == 0 {
+      assert_eq!(derived.service::<ChurnSvc>().unwrap().0, 99);
+    }
+  }
+  assert_eq!(drops.load(Ordering::SeqCst), 200, "all derived contexts must drop cleanly without retention");
+}
+
+#[tokio::test]
+async fn scoped_service_provider_overrides_precedence_isolation_and_cleanup() {
+  struct BaseSvc(&'static str);
+  cordis_core::impl_service!(BaseSvc => "ci-override-base");
+
+  struct CheckedOv(u32);
+  impl Service for CheckedOv {
+    const NAME: &'static str = "ci-override-checked";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      self.0 > 0
+    }
+  }
+
+  let root = Context::new();
+  let _base = root.provide(Arc::new(BaseSvc("root"))).unwrap();
+  let _named_base = root.provide_named("ci-named-ov", Arc::new(10u32)).unwrap();
+
+  async fn mount_child(parent: &Context) -> Context {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let s = Arc::clone(&slot);
+    let comp = cordis_core::Component::new(move |ctx: Context| {
+      *s.lock().unwrap() = Some(ctx);
+      Ok(cordis_core::EffectOutput::None)
+    })
+    .with_inject([BaseSvc::NAME, "ci-named-ov"]);
+    let f = parent.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+    slot.lock().unwrap().take().expect("child context captured")
+  }
+  let child_a = mount_child(&root).await;
+  let child_b = mount_child(&root).await;
+  let grand_a = mount_child(&child_a).await;
+
+  // 1. Override on child_a affects child_a and grand_a, NOT root or child_b.
+  let ov_a = child_a.override_service(Arc::new(BaseSvc("child_a"))).unwrap();
+  assert_eq!(root.service::<BaseSvc>().unwrap().0, "root");
+  assert_eq!(child_b.service::<BaseSvc>().unwrap().0, "root");
+  assert_eq!(child_a.service::<BaseSvc>().unwrap().0, "child_a");
+  assert_eq!(child_a.with_service::<BaseSvc, _>(|s| s.0).unwrap(), "child_a");
+  assert_eq!(grand_a.service::<BaseSvc>().unwrap().0, "child_a");
+  assert_eq!(grand_a.service_async::<BaseSvc>().await.unwrap().0, "child_a");
+
+  // 2. Deeper descendant override on grand_a shadows child_a, and restores on dispose.
+  let ov_ga = grand_a.override_service(Arc::new(BaseSvc("grand_a"))).unwrap();
+  assert_eq!(grand_a.service::<BaseSvc>().unwrap().0, "grand_a");
+  assert_eq!(child_a.service::<BaseSvc>().unwrap().0, "child_a");
+  ov_ga.dispose_sync().unwrap();
+  assert_eq!(grand_a.service::<BaseSvc>().unwrap().0, "child_a");
+
+  // 3. Disposing child_a override restores root base service.
+  ov_a.dispose_sync().unwrap();
+  assert_eq!(child_a.service::<BaseSvc>().unwrap().0, "root");
+  assert_eq!(grand_a.service::<BaseSvc>().unwrap().0, "root");
+
+  // 4. Named override works for sync/async/with_service_named and enforces type safety.
+  let ov_n = child_a.override_service_named("ci-named-ov", Arc::new(42u32)).unwrap();
+  assert_eq!(*child_a.service_named::<u32>("ci-named-ov").unwrap(), 42);
+  assert_eq!(*grand_a.service_named_async::<u32>("ci-named-ov").await.unwrap(), 42);
+  assert_eq!(child_a.with_service_named::<u32, _>("ci-named-ov", |v| *v).unwrap(), 42);
+  assert!(matches!(child_a.service_named::<String>("ci-named-ov"), Err(CoreError::TypeMismatch { .. })));
+  assert_eq!(*root.service_named::<u32>("ci-named-ov").unwrap(), 10);
+  ov_n.dispose_sync().unwrap();
+  assert_eq!(*child_a.service_named::<u32>("ci-named-ov").unwrap(), 10);
+
+  // 5. Checked typed override enforces Service::check.
+  let _ov_chk = root.override_service(Arc::new(CheckedOv(0))).unwrap();
+  assert!(matches!(root.service::<CheckedOv>(), Err(CoreError::NotProvided(_))));
+}
