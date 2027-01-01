@@ -474,3 +474,105 @@ fn file_exporter_retention_max_age_max_total_bytes_and_combined() {
   assert!(remaining_combo.len() <= 10);
   assert!(combo_bytes <= 120, "combined retention exceeded max_total_bytes=120: {combo_bytes} ({remaining_combo:?})");
 }
+
+#[test]
+fn file_exporter_max_age_retains_fresh_size_rotated_archives_midday() {
+  use std::time::{Duration, UNIX_EPOCH};
+
+  let list_archives = |dir: &std::path::Path, base: &str| -> Vec<String> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+      .unwrap()
+      .filter_map(|e| {
+        let name = e.ok()?.file_name().to_string_lossy().into_owned();
+        (name != base).then_some(name)
+      })
+      .collect();
+    out.sort();
+    out
+  };
+
+  let day_ms = 86_400_000u64;
+  let hour_ms = 3_600_000u64;
+  // 2023-11-14T12:00:00Z (12 hours past midnight UTC).
+  let noon_ms = 19_675 * day_ms + 12 * hour_ms;
+  let pad = "0123456789abcdef0123456789abcdef0123456789";
+
+  // 1. Freshly rotated archives under Size(64) + max_age(1h) at 12:00:00Z are retained for full max_age.
+  let dir = TempDir::new("file-retention-midday-size");
+  let path = dir.join("app.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_age(Some(Duration::from_secs(3_600)))).unwrap();
+
+  for i in 0..4u64 {
+    exp.export(&make_msg(i + 1, noon_ms + i * 1_000, &format!("midday-{i}-{pad}"))).unwrap();
+  }
+  exp.flush();
+  assert_eq!(
+    list_archives(dir.path(), "app.log"),
+    vec!["app.log.2023-11-14.000001", "app.log.2023-11-14.000002", "app.log.2023-11-14.000003"],
+    "freshly rotated midday archives must not be deleted immediately by max_age"
+  );
+
+  // At exactly 13:00:00Z (age == max_age), 000001 is still within max_age.
+  exp.export(&make_msg(5, noon_ms + hour_ms, &format!("boundary-{pad}"))).unwrap();
+  exp.flush();
+  assert_eq!(list_archives(dir.path(), "app.log").len(), 4, "archive at exact max_age boundary must still be retained");
+
+  // Past 13:00:03Z, all four 12:00:00Z..12:00:03Z archives expire and only the 13:00:00Z archive remains.
+  exp.export(&make_msg(6, noon_ms + hour_ms + 5_000, &format!("after-expiry-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+  assert_eq!(list_archives(dir.path(), "app.log"), vec!["app.log.2023-11-14.000005"], "only expired midday archives should be pruned once now_ms advances past max_age");
+
+  // 2. Startup archive discovery (scan_archives) preserves in-bucket mtime for max_age retention across restarts.
+  let restart_dir = TempDir::new("file-retention-midday-restart");
+  let restart_path = restart_dir.join("restart.log");
+  let pre_existing = restart_dir.join("restart.log.2023-11-14.000001");
+  {
+    let f = std::fs::File::create(&pre_existing).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_millis(noon_ms)).unwrap();
+  }
+  let exp2 =
+    FileExporter::new(FileExporterConfig::new(&restart_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_age(Some(Duration::from_secs(3_600)))).unwrap();
+  exp2.export(&make_msg(1, noon_ms + 1_800_000, &format!("restart-a-{pad}"))).unwrap();
+  exp2.export(&make_msg(2, noon_ms + 1_801_000, &format!("restart-b-{pad}"))).unwrap();
+  exp2.flush();
+  assert!(pre_existing.exists(), "pre-existing archive rotated 30m ago must be retained after restart");
+
+  exp2.export(&make_msg(3, noon_ms + hour_ms + 60_000, &format!("restart-c-{pad}"))).unwrap();
+  exp2.flush();
+  exp2.shutdown();
+  assert!(!pre_existing.exists(), "pre-existing archive must be pruned once now_ms exceeds its mtime + max_age");
+}
+
+#[test]
+fn file_exporter_invalid_archive_date_stamp_does_not_block_age_pruning() {
+  use std::time::Duration;
+
+  let dir = TempDir::new("file-retention-invalid-stamp");
+  let path = dir.join("app.log");
+  let invalid_feb31_seq = dir.join("app.log.1970-02-31.000001");
+  let invalid_feb29_seq = dir.join("app.log.1970-02-29.000001");
+  let invalid_no_seq = dir.join("app.log.1970-02-31");
+  let expired_mar01 = dir.join("app.log.1970-03-01.000001");
+
+  for p in [&invalid_feb31_seq, &invalid_feb29_seq, &invalid_no_seq, &expired_mar01] {
+    std::fs::write(p, "seeded\n").unwrap();
+  }
+
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_age(Some(Duration::from_secs(86_400)))).unwrap();
+  let day_ms = 86_400_000u64;
+  // 1970-03-03T00:00:00Z (day 61 since 1970-01-01: Jan=31, Feb=28, Mar 1=59, Mar 2=60, Mar 3=61).
+  let mar03_ms = 61 * day_ms;
+  let pad = "0123456789abcdef0123456789abcdef0123456789";
+
+  exp.export(&make_msg(1, mar03_ms, &format!("mar03-a-{pad}"))).unwrap();
+  exp.export(&make_msg(2, mar03_ms + 1_000, &format!("mar03-b-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+
+  assert!(!expired_mar01.exists(), "genuinely expired app.log.1970-03-01.000001 must be pruned despite invalid 1970-02-31 files");
+  assert!(invalid_feb31_seq.exists(), "invalid calendar stamp app.log.1970-02-31.000001 must be skipped, not treated as a managed archive");
+  assert!(invalid_feb29_seq.exists(), "invalid non-leap stamp app.log.1970-02-29.000001 must be skipped");
+  assert!(invalid_no_seq.exists(), "non-archive app.log.1970-02-31 must remain untouched");
+  assert!(dir.join("app.log.1970-03-03.000001").exists(), "freshly rotated archive must be retained");
+}

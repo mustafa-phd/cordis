@@ -32,9 +32,24 @@ fn parse_digits(b: &[u8]) -> Option<u32> {
   }
   Some(v)
 }
+const fn days_in_month(y: i64, m: u32) -> u32 {
+  match m {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 => {
+      if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+        29
+      } else {
+        28
+      }
+    }
+    _ => 0,
+  }
+}
 fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
   let (y, m, d) = (i64::from(parse_digits(&sb[0..4])?), parse_digits(&sb[5..7])?, parse_digits(&sb[8..10])?);
-  if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+  let max_d = days_in_month(y, m);
+  if max_d == 0 || d == 0 || d > max_d {
     return None;
   }
   let hour = if sb.len() >= 13 { parse_digits(&sb[11..13])? } else { 0 };
@@ -54,7 +69,7 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
       break;
     }
     let name = entry.file_name();
-    if let Some((stamp, seq, ts_ms)) = name.to_str().and_then(|n| {
+    if let Some((stamp, seq, bucket_start_ms, bucket_span_ms)) = name.to_str().and_then(|n| {
       let (st, sq) = n.strip_prefix(base)?.strip_prefix('.')?.split_once('.')?;
       let sb = st.as_bytes();
       if !matches!(sb.len(), 10 | 13 | 16)
@@ -64,13 +79,32 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
       {
         return None;
       }
+      let bucket_start_ms = stamp_epoch_ms(sb)?;
+      let bucket_span_ms = match sb.len() {
+        16 => 60_000,
+        13 => 3_600_000,
+        _ => 86_400_000,
+      };
       let mut key = [0u8; 16];
       key[..sb.len()].copy_from_slice(sb);
-      let ts_ms = stamp_epoch_ms(sb).unwrap_or(0);
-      sq.parse().ok().map(|s| (key, s, ts_ms))
+      sq.parse().ok().map(|s| (key, s, bucket_start_ms, bucket_span_ms))
     }) {
       let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
-      let bytes = if is_file { entry.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
+      let bucket_end_ms = bucket_start_ms.saturating_add(bucket_span_ms);
+      let (bytes, ts_ms) = if is_file {
+        entry.metadata().map_or((0, bucket_start_ms), |m| {
+          let ts = m
+            .modified()
+            .ok()
+            .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .filter(|&mt| mt >= bucket_start_ms && mt < bucket_end_ms)
+            .unwrap_or(bucket_start_ms);
+          (m.len(), ts)
+        })
+      } else {
+        (0, bucket_start_ms)
+      };
       out.push((CachedArchive { stamp, seq, name, bytes, ts_ms }, is_file));
     }
   }
@@ -122,6 +156,7 @@ pub(super) struct FileState {
   write_buf: Vec<u8>,
   pub(super) size: u64,
   bucket: Option<u64>,
+  last_write_ts: Option<u64>,
   last_archive: Option<LastArchive>,
   archives: Option<VecDeque<CachedArchive>>,
   archives_total_bytes: u64,
@@ -195,12 +230,12 @@ impl FileState {
   }
   pub(super) fn reopen(&mut self) -> io::Result<()> {
     self.flush_buf()?;
-    (self.file, self.size, self.bucket) = (None, 0, None);
+    (self.file, self.size, self.bucket, self.last_write_ts) = (None, 0, None, None);
     self.open_in_dir(None)?;
     self.last_error.clear();
     Ok(())
   }
-  fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<CachedArchive>> {
+  fn archive_active_file(&mut self, archive_bucket: u64, ts_ms: u64) -> io::Result<Option<CachedArchive>> {
     let archived_bytes = match self.dir.symlink_metadata(&self.file_name) {
       Ok(m) if !m.is_file() => return Err(invalid(if m.file_type().is_symlink() { "symlinked log file" } else { "log path is not a regular file" })),
       Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -225,7 +260,6 @@ impl FileState {
         (buf, len, 1)
       }
     };
-    let ts_ms = archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000);
     let (stamp, mut scanned) = (std::str::from_utf8(&sb[..sl]).map_err(|_| invalid("invalid archive date"))?, false);
     for _ in 0..64 {
       let cand = format!("{}.{stamp}.{seq:06}", self.file_name);
@@ -256,13 +290,26 @@ impl FileState {
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 archive collision retries"))
   }
-  fn prune_cached(&mut self, now_ms: u64) -> io::Result<()> {
+  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<CachedArchive>) -> io::Result<()> {
     let (archives, truncated) = match self.archives.as_mut() {
       Some(a) => (a, false),
       None => {
         let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
-        let mut found: Vec<_> = entries.into_iter().filter_map(|(a, reg)| reg.then_some(a)).collect();
-        found.sort_unstable_by_key(|a| (a.stamp, a.seq));
+        let mut found: Vec<_> = entries
+          .into_iter()
+          .filter_map(|(mut a, reg)| {
+            if !reg {
+              return None;
+            }
+            if let Some(ref fresh) = just_archived
+              && a.name == fresh.name
+            {
+              a.ts_ms = fresh.ts_ms;
+            }
+            Some(a)
+          })
+          .collect();
+        found.sort_unstable_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.name.cmp(&b.name)));
         self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
         (self.archives.insert(VecDeque::from(found)), trunc)
       }
@@ -301,20 +348,26 @@ impl FileState {
       self.bucket = Some(b);
     }
     let rotate = crossed || over_size;
+    let mut just_archived = None;
     if rotate {
       self.flush_buf()?;
       self.file = None;
-      if let Some(arch) = self.archive_active_file(if bms == 0 { b } else { self.bucket.unwrap_or(b) })?
-        && let Some(archives) = self.archives.as_mut()
-      {
-        self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
-        let pos = if archives.back().is_none_or(|l| (l.stamp, l.seq) <= (arch.stamp, arch.seq)) {
-          archives.len()
+      let archive_bucket = if bms == 0 { b } else { self.bucket.unwrap_or(b) };
+      let archive_ts_ms = self.last_write_ts.unwrap_or_else(|| if crossed { archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000) } else { ts });
+      if let Some(arch) = self.archive_active_file(archive_bucket, archive_ts_ms)? {
+        if let Some(archives) = self.archives.as_mut() {
+          self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
+          let pos = if archives.back().is_none_or(|l| (l.ts_ms, l.name.as_os_str()) <= (arch.ts_ms, arch.name.as_os_str())) {
+            archives.len()
+          } else {
+            archives.iter().position(|c| (c.ts_ms, c.name.as_os_str()) > (arch.ts_ms, arch.name.as_os_str())).unwrap_or(archives.len())
+          };
+          archives.insert(pos, arch);
         } else {
-          archives.iter().position(|c| (c.stamp, c.seq) > (arch.stamp, arch.seq)).unwrap_or(archives.len())
-        };
-        archives.insert(pos, arch);
+          just_archived = Some(arch);
+        }
       }
+      self.last_write_ts = None;
       self.open_in_dir((bms > 0).then_some(b))?;
     }
     if self.file.is_none() {
@@ -329,8 +382,9 @@ impl FileState {
       self.write_buf.extend_from_slice(bytes);
     }
     self.size = self.size.saturating_add(rec_len);
+    self.last_write_ts = Some(self.last_write_ts.map_or(ts, |prev| prev.max(ts)));
     if rotate && self.has_retention() {
-      self.prune_cached(ts)?;
+      self.prune_cached(ts, just_archived)?;
     }
     Ok(())
   }
@@ -362,6 +416,7 @@ impl FileExporter {
       write_buf: Vec::with_capacity(FILE_WRITE_BUF_CAP),
       size: 0,
       bucket: None,
+      last_write_ts: None,
       last_archive: None,
       archives: None,
       archives_total_bytes: 0,
