@@ -859,7 +859,10 @@ async fn watched_root_handle_tracks_invalidation_and_fallbacks() {
   wait_until("external ancestor rename invalidates WatchedRoot", || async { !handle2.is_valid() }).await;
 
   // Non-local provider (MemoryFs) gracefully returns None.
-  let mem_fs = Fs::new();
-  let _mem_mount = mem_fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
-  assert!(mem_fs.watch_root("mem:///site/").await.is_none());
+  #[cfg(feature = "memory")]
+  {
+    let mem_fs = Fs::new();
+    let _mem_mount = mem_fs.mount("mem:///", Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    assert!(mem_fs.watch_root("mem:///site/").await.is_none());
+  }
 }

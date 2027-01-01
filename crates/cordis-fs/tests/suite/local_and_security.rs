@@ -1440,7 +1440,7 @@ async fn local_fs_stats_timestamps_set_times_and_copy_preservation() {
   for (at, mt) in [(t_at, t_mt), (-86_400_000, -172_800_000), (t_at, t_mt)] {
     fs.set_times(&file_url, FileTimes { accessed_ms: Some(at), modified_ms: Some(mt) }).await.unwrap();
     let st = fs.stat(&file_url).await.unwrap();
-    assert!((st.atime_ms, st.mtime_ms, st.birthtime_ms) == (Some(at), mt, orig_birth));
+    assert_eq!((st.atime_ms, st.mtime_ms, st.birthtime_ms), (Some(at), mt, orig_birth));
   }
   fs.set_times(&sub_url, FileTimes { accessed_ms: Some(d_at), modified_ms: Some(d_mt) }).await.unwrap();
 
@@ -1448,7 +1448,7 @@ async fn local_fs_stats_timestamps_set_times_and_copy_preservation() {
   let same_copy = dir.url("same_copy.txt");
   fs.copy_with(&file_url, &same_copy, keep_ts.clone()).await.unwrap();
   let st_same = fs.stat(&same_copy).await.unwrap();
-  assert!((st_same.atime_ms, st_same.mtime_ms) == (Some(t_at), t_mt));
+  assert_eq!((st_same.atime_ms, st_same.mtime_ms), (Some(t_at), t_mt));
 
   #[cfg(feature = "memory")]
   {
@@ -1456,17 +1456,17 @@ async fn local_fs_stats_timestamps_set_times_and_copy_preservation() {
     fs.set_times(&file_url, FileTimes { accessed_ms: Some(t_at), modified_ms: Some(t_mt) }).await.unwrap();
     fs.copy_with(&file_url, "memory:///from_local.txt", keep_ts.clone()).await.unwrap();
     let st_tm = fs.stat("memory:///from_local.txt").await.unwrap();
-    assert!((st_tm.atime_ms, st_tm.mtime_ms) == (Some(t_at), t_mt));
+    assert_eq!((st_tm.atime_ms, st_tm.mtime_ms), (Some(t_at), t_mt));
 
     fs.set_times(&sub_url, FileTimes { accessed_ms: Some(d_at), modified_ms: Some(d_mt) }).await.unwrap();
     fs.set_times(&file_url, FileTimes { accessed_ms: Some(t_at), modified_ms: Some(t_mt) }).await.unwrap();
     fs.copy_with(dir.url("src"), "memory:///tree_from_local", CopyOptions { recursive: true, ..keep_ts.clone() }).await.unwrap();
     let (md, mf) = (fs.stat("memory:///tree_from_local/sub").await.unwrap(), fs.stat("memory:///tree_from_local/sub/data.txt").await.unwrap());
-    assert!((md.atime_ms, md.mtime_ms, mf.atime_ms, mf.mtime_ms) == (Some(d_at), d_mt, Some(t_at), t_mt));
+    assert_eq!((md.atime_ms, md.mtime_ms, mf.atime_ms, mf.mtime_ms), (Some(d_at), d_mt, Some(t_at), t_mt));
 
     fs.copy_with("memory:///tree_from_local", dir.url("from_mem"), CopyOptions { recursive: true, ..keep_ts }).await.unwrap();
     let (bd, bf) = (fs.stat(dir.url("from_mem/sub")).await.unwrap(), fs.stat(dir.url("from_mem/sub/data.txt")).await.unwrap());
-    assert!((bd.atime_ms, bd.mtime_ms, bf.atime_ms, bf.mtime_ms) == (Some(d_at), d_mt, Some(t_at), t_mt));
+    assert_eq!((bd.atime_ms, bd.mtime_ms, bf.atime_ms, bf.mtime_ms), (Some(d_at), d_mt, Some(t_at), t_mt));
   }
 }
 
@@ -4752,7 +4752,7 @@ async fn watch_async_convenience_and_nonblocking_local_handle_unlock_close() {
   crate::common::wait_ready(&w).await;
   dir.write("probe.txt", "hi");
   assert!(
-    crate::common::next_matching_event(&mut rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/probe.txt")).await.is_some(),
+    next_matching_event(&mut rx, Duration::from_secs(5), |_| {}, |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/probe.txt")).await.is_some(),
     "watch_async missed file creation event"
   );
   w.dispose();

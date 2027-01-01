@@ -1189,11 +1189,11 @@ async fn memory_fs_stats_timestamps_set_times_and_copy_preservation() {
   let (t_at, t_mt, d_at, d_mt) = (1_700_000_111_000, 1_700_000_222_000, 1_700_000_333_000, 1_700_000_444_000);
   fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(t_at), modified_ms: Some(t_mt) }).await.unwrap();
   let st1 = fs.stat("mem1:///dir/sub/f.txt").await.unwrap();
-  assert!((st1.atime_ms, st1.mtime_ms, st1.birthtime_ms) == (Some(t_at), t_mt, orig_birth));
+  assert_eq!((st1.atime_ms, st1.mtime_ms, st1.birthtime_ms), (Some(t_at), t_mt, orig_birth));
 
   fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(-86_400_000), modified_ms: None }).await.unwrap();
   let st_neg = fs.stat("mem1:///dir/sub/f.txt").await.unwrap();
-  assert!((st_neg.atime_ms, st_neg.mtime_ms, st_neg.birthtime_ms) == (Some(-86_400_000), t_mt, orig_birth));
+  assert_eq!((st_neg.atime_ms, st_neg.mtime_ms, st_neg.birthtime_ms), (Some(-86_400_000), t_mt, orig_birth));
 
   fs.set_times("mem1:///dir/sub/f.txt", FileTimes { accessed_ms: Some(t_at), modified_ms: Some(t_mt) }).await.unwrap();
   fs.set_times("mem1:///dir/sub", FileTimes { accessed_ms: Some(d_at), modified_ms: Some(d_mt) }).await.unwrap();
@@ -3332,7 +3332,7 @@ fn percent_decoding_and_scheme_boundaries() {
   let opaque_base = Url::parse("opaque:root").unwrap();
   assert_err!(resolve_path("rel/file.txt", Some(&opaque_base)), InvalidPath);
   let file_base = Url::parse("file:///root/").unwrap();
-  for bad_segs in [vec!["".to_owned()], vec![".".to_owned()], vec!["..".to_owned()], vec!["a/b".to_owned()]] {
+  for bad_segs in [vec![String::new()], vec![".".to_owned()], vec!["..".to_owned()], vec!["a/b".to_owned()]] {
     assert_err!(resolve_path(PathInput::Segments(bad_segs), Some(&file_base)), InvalidPath);
   }
   assert_eq!(resolve_path(["c|", "file.txt"], Some(&Url::parse("file:///").unwrap())).unwrap().as_str(), "file:///c%7C/file.txt");
@@ -3387,62 +3387,61 @@ async fn memory_fs_mkdir_with_mode_single_recursive_and_masking() {
 #[cfg(feature = "memory")]
 struct BusyRenameProvider {
   inner: MemoryFs,
-  remaining_busy: Arc<std::sync::atomic::AtomicUsize>,
-  rename_calls: Arc<std::sync::atomic::AtomicUsize>,
+  remaining_busy: Arc<AtomicUsize>,
+  rename_calls: Arc<AtomicUsize>,
 }
 
 #[cfg(feature = "memory")]
 impl BusyRenameProvider {
-  fn new(remaining_busy: usize) -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
-    let rename_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prov = Arc::new(Self { inner: MemoryFs::new(), remaining_busy: Arc::new(std::sync::atomic::AtomicUsize::new(remaining_busy)), rename_calls: Arc::clone(&rename_calls) });
+  fn new(remaining_busy: usize) -> (Arc<Self>, Arc<AtomicUsize>) {
+    let rename_calls = Arc::new(AtomicUsize::new(0));
+    let prov = Arc::new(Self { inner: MemoryFs::new(), remaining_busy: Arc::new(AtomicUsize::new(remaining_busy)), rename_calls: Arc::clone(&rename_calls) });
     (prov, rename_calls)
   }
 }
 
 #[cfg(feature = "memory")]
-impl cordis_fs::FsProvider for BusyRenameProvider {
+impl FsProvider for BusyRenameProvider {
   fn capabilities(&self) -> cordis_fs::Capabilities {
     cordis_fs::Capabilities { atomic: false, ..self.inner.capabilities() }
   }
   fn supported_ops(&self) -> cordis_fs::SupportedOps {
     self.inner.supported_ops()
   }
-  fn stat(&self, url: Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
     self.inner.stat(url, follow, ctx)
   }
-  fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::WriteResult>> {
+  fn write(&self, url: Url, body: cordis_fs::ByteStream, opts: WriteOptions, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::WriteResult>> {
     self.inner.write(url, body, opts, ctx)
   }
-  fn read_bytes(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
+  fn read_bytes(&self, url: Url, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<Vec<u8>>> {
     self.inner.read_bytes(url, ctx)
   }
-  fn rename(&self, src: Url, dest: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
-    use std::sync::atomic::Ordering;
+  fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
     self.rename_calls.fetch_add(1, Ordering::AcqRel);
     if self.remaining_busy.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
       return Box::pin(async move { Err(cordis_fs::FsError::new(FsErrorCode::Busy, Some(dest), "transient busy")) });
     }
     self.inner.rename(src, dest, ctx)
   }
-  fn remove(&self, url: Url, recursive: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
+  fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<()>> {
     self.inner.remove(url, recursive, ctx)
   }
-  fn realpath(&self, url: Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+  fn realpath(&self, url: Url, ctx: &OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
     self.inner.realpath(url, ctx)
   }
 }
 
 #[cfg(feature = "memory")]
-struct CountingWaker(std::sync::atomic::AtomicUsize);
+struct CountingWaker(AtomicUsize);
 
 #[cfg(feature = "memory")]
 impl std::task::Wake for CountingWaker {
   fn wake(self: Arc<Self>) {
-    self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    self.0.fetch_add(1, Ordering::AcqRel);
   }
   fn wake_by_ref(self: &Arc<Self>) {
-    self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    self.0.fetch_add(1, Ordering::AcqRel);
   }
 }
 
