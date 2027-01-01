@@ -72,13 +72,24 @@ fn slsa_provenance_sign_verify_roundtrip_and_tamper_rejection() {
   assert!(matches!(err, WasmHostError::RevokedKey { key_id: k } if k == key_id), "unexpected error: {err}");
 
   // Key validity window boundaries via verify_wasm_slsa_provenance_at.
+  let windowed_dsse = cordis_package_wasm::sign_wasm_slsa_provenance_at(
+    kp.secret_key(),
+    &wasm,
+    "demo-plugin",
+    "https://ci.example.com/builder/v1",
+    "https://cordis.dev/build/custom@v1",
+    BTreeMap::new(),
+    Vec::new(),
+    Some(1_000),
+  )
+  .unwrap();
   let mut windowed = TrustStore::new();
   windowed.insert_with_window_and_roles(kp.public_key().clone(), Some(1_000), Some(2_000), KeyRoles::WASM_PLUGIN).unwrap();
-  verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 1_000).unwrap();
-  verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 2_000).unwrap();
-  let early = verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 999).unwrap_err();
+  verify_wasm_slsa_provenance_at(&windowed, &wasm, &windowed_dsse, Some("demo-plugin"), &policy, 1_000).unwrap();
+  verify_wasm_slsa_provenance_at(&windowed, &wasm, &windowed_dsse, Some("demo-plugin"), &policy, 2_000).unwrap();
+  let early = verify_wasm_slsa_provenance_at(&windowed, &wasm, &windowed_dsse, Some("demo-plugin"), &policy, 999).unwrap_err();
   assert!(matches!(early, WasmHostError::SignatureNotYetValid { key_id: k, not_before: 1_000, now: 999 } if k == key_id), "unexpected error: {early}");
-  let expired = verify_wasm_slsa_provenance_at(&windowed, &wasm, &dsse, Some("demo-plugin"), &policy, 2_001).unwrap_err();
+  let expired = verify_wasm_slsa_provenance_at(&windowed, &wasm, &windowed_dsse, Some("demo-plugin"), &policy, 2_001).unwrap_err();
   assert!(matches!(expired, WasmHostError::SignatureExpired { key_id: k, expires_at: 2_000, now: 2_001 } if k == key_id), "unexpected error: {expired}");
 }
 
@@ -456,6 +467,7 @@ fn fail_closed_tuf_delegations_reject_unnamed_and_self_labeled_wasm_and_provenan
   let dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "allowed-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();
   assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, None, &policy, now).is_err());
   assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some(""), &policy, now).is_err());
+  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some("   "), &policy, now).is_err());
   verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some("allowed-plug"), &policy, now).unwrap();
 
   let denied_dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "denied-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();

@@ -86,20 +86,20 @@ impl FsQuotaState {
     self.ledger.add_in_flight_bytes(delta);
     Ok(())
   }
-  fn release_in_flight_bytes(&mut self, container: &str, generation: u64, bytes: u64) {
-    if let Some(stats) = self.containers.get_mut(container)
+  fn sub_container_in_flight(&mut self, container: &str, generation: u64, bytes: u64) {
+    if bytes > 0
+      && let Some(stats) = self.containers.get_mut(container)
       && stats.generation == generation
     {
       stats.in_flight_bytes = stats.in_flight_bytes.saturating_sub(bytes);
     }
+  }
+  fn release_in_flight_bytes(&mut self, container: &str, generation: u64, bytes: u64) {
+    self.sub_container_in_flight(container, generation, bytes);
     self.ledger.sub_in_flight_bytes(bytes);
   }
   fn release_in_flight_stream(&mut self, container: &str, generation: u64, bytes: u64) {
-    if let Some(stats) = self.containers.get_mut(container)
-      && stats.generation == generation
-    {
-      stats.in_flight_bytes = stats.in_flight_bytes.saturating_sub(bytes);
-    }
+    self.sub_container_in_flight(container, generation, bytes);
     self.ledger.release_stream(bytes);
   }
   fn remove_container(&mut self, name: &str) {
@@ -129,12 +129,7 @@ impl FsQuotaState {
     Ok(net_add)
   }
   fn release_dest_move_bytes(&mut self, dest: &str, dest_gen: u64, bytes: u64) {
-    if bytes > 0
-      && let Some(stats) = self.containers.get_mut(dest)
-      && stats.generation == dest_gen
-    {
-      stats.in_flight_bytes = stats.in_flight_bytes.saturating_sub(bytes);
-    }
+    self.sub_container_in_flight(dest, dest_gen, bytes);
   }
   fn record_put(&mut self, container: &str, generation: u64, object: &str, new_len: u64) {
     let Some(stats) = self.containers.get_mut(container) else {
@@ -625,13 +620,10 @@ impl BlobBackend for FsBlobBackend {
     let (container_alive, io_lock, container_generation, cdir) = {
       let mut qs = lock(&self.quota_state);
       qs.ledger.check_stream_limit(&self.quotas)?;
-      let stats = match qs.containers.get(container) {
-        Some(s) => s,
-        None => {
-          drop(qs);
-          let _ = stat_container_dir_opt(&self.root, container)?;
-          return Err(format!("blob container \"{container}\" does not exist"));
-        }
+      let Some(stats) = qs.containers.get(container) else {
+        drop(qs);
+        let _ = stat_container_dir_opt(&self.root, container)?;
+        return Err(format!("blob container \"{container}\" does not exist"));
       };
       let (alive, io_lock, generation, dir, existing) = (Arc::clone(&stats.alive), Arc::clone(&stats.io_lock), stats.generation, Arc::clone(&stats.dir), stats.objects.get(object).copied());
       qs.check_put(&self.quotas, (container, generation), object, existing, 0)?;

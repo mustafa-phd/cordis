@@ -170,8 +170,8 @@ fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) ->
 }
 pub(super) fn spawn_drop_cleanup<C, F1, F2, O1, O2>(runtime: Option<tokio::runtime::Handle>, ctx: C, make_async: impl FnOnce(C) -> F1, make_sync: impl FnOnce(C) -> F2)
 where
-  F1: std::future::Future<Output = O1> + Send + 'static,
-  F2: std::future::Future<Output = O2>,
+  F1: Future<Output = O1> + Send + 'static,
+  F2: Future<Output = O2>,
 {
   if let Some(handle) = tokio::runtime::Handle::try_current().ok().or(runtime) {
     let fut = make_async(ctx);
@@ -983,7 +983,7 @@ fn lift_bounded_otel_data_points(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelDataPoint>, max_pts: usize, max_attrs: usize, max_str: usize, res: &mut HostHeapReservation,
 ) -> wasmtime::Result<Option<Vec<WasmOtelMetricDataPoint>>> {
   lift_bounded_map(store, list, max_pts, |store, dp| {
-    if !res.try_grow(std::mem::size_of::<WasmOtelMetricDataPoint>()) {
+    if !res.try_grow(size_of::<WasmOtelMetricDataPoint>()) {
       return Ok(None);
     }
     let value = match dp.value {
@@ -1001,7 +1001,7 @@ fn lift_bounded_list<T: ComponentType + Lift + 'static>(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, res: &mut HostHeapReservation,
 ) -> wasmtime::Result<Option<Vec<T>>> {
   let count = list.len().min(limit);
-  if !res.try_grow(count.saturating_mul(std::mem::size_of::<T>())) {
+  if !res.try_grow(count.saturating_mul(size_of::<T>())) {
     return Ok(None);
   }
   lift_bounded_map(store, list, limit, |_, item| Ok(Some(item)))

@@ -67,6 +67,9 @@ fn collect_dependency_providers(engine: &Engine, deps: &[WasmComponentDependency
   let mut providers: HashMap<String, ExportProvider> = HashMap::new();
   for (dep_idx, comp) in compiled.iter().enumerate() {
     for (export_name, item) in comp.component_type().exports(engine) {
+      if export_name.starts_with("wasi:") || export_name.starts_with("cordis:") {
+        return Err(wasmtime::Error::msg(format!("component dependency `{}` cannot export reserved host interface `{export_name}`", deps[dep_idx].name)));
+      }
       let provider = match item.ty {
         ComponentItem::ComponentInstance(inst_ty) => {
           let Some(iface_idx) = comp.get_export_index(None, export_name) else {
@@ -104,34 +107,44 @@ fn collect_dependency_providers(engine: &Engine, deps: &[WasmComponentDependency
 fn resolve_topo_order(
   engine: &Engine, root: &WasmComponent, deps: &[WasmComponentDependency], compiled: &[WasmComponent], providers: &HashMap<String, ExportProvider>,
 ) -> wasmtime::Result<Vec<usize>> {
+  enum TopoStep {
+    Enter { idx: usize, import_name: String },
+    Exit(usize),
+  }
   let mut state = vec![0u8; compiled.len()]; // 0 = unvisited, 1 = visiting, 2 = visited
   let mut order = Vec::new();
-  fn visit(
-    engine: &Engine, comp: &WasmComponent, deps: &[WasmComponentDependency], compiled: &[WasmComponent], providers: &HashMap<String, ExportProvider>, state: &mut [u8], order: &mut Vec<usize>,
-  ) -> wasmtime::Result<()> {
-    for (import_name, _) in comp.component_type().imports(engine) {
-      let Some(provider) = providers.get(import_name) else {
-        continue;
-      };
-      let idx = provider.dep_idx();
-      match state[idx] {
-        1 => return Err(wasmtime::Error::msg(format!("cyclic component dependency detected involving `{}` (interface `{import_name}`)", deps[idx].name))),
-        2 => continue,
-        _ => {
-          state[idx] = 1;
-          visit(engine, &compiled[idx], deps, compiled, providers, state, order)?;
+  let mut stack: Vec<TopoStep> = Vec::new();
+  let root_imports: Vec<TopoStep> =
+    root.component_type().imports(engine).filter_map(|(import_name, _)| providers.get(import_name).map(|p| TopoStep::Enter { idx: p.dep_idx(), import_name: import_name.to_owned() })).collect();
+  stack.extend(root_imports.into_iter().rev());
+  while let Some(step) = stack.pop() {
+    match step {
+      TopoStep::Exit(idx) => {
+        if state[idx] == 1 {
           state[idx] = 2;
           order.push(idx);
         }
       }
+      TopoStep::Enter { idx, import_name } => match state[idx] {
+        1 => return Err(wasmtime::Error::msg(format!("cyclic component dependency detected involving `{}` (interface `{import_name}`)", deps[idx].name))),
+        2 => continue,
+        _ => {
+          state[idx] = 1;
+          stack.push(TopoStep::Exit(idx));
+          let child_imports: Vec<TopoStep> = compiled[idx]
+            .component_type()
+            .imports(engine)
+            .filter_map(|(child_import, _)| providers.get(child_import).map(|p| TopoStep::Enter { idx: p.dep_idx(), import_name: child_import.to_owned() }))
+            .collect();
+          stack.extend(child_imports.into_iter().rev());
+        }
+      },
     }
-    Ok(())
   }
-  visit(engine, root, deps, compiled, providers, &mut state, &mut order)?;
   Ok(order)
 }
 
-type ForwardFut<'a> = Box<dyn std::future::Future<Output = wasmtime::Result<()>> + Send + 'a>;
+type ForwardFut<'a> = Box<dyn Future<Output = wasmtime::Result<()>> + Send + 'a>;
 
 const MAX_VAL_ESTIMATE_DEPTH: usize = 32;
 
@@ -177,13 +190,11 @@ fn forward_dep_func(
       return Box::new(std::future::ready(Err(wasmtime::Error::msg(format!("composed dependency call params {msg}")))));
     }
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-    let params_reservation = match store.data().host_heap_budget.try_reserve(params_bytes) {
-      Some(res) => res,
-      None => return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded")))),
+    let Some(params_reservation) = store.data().host_heap_budget.try_reserve(params_bytes) else {
+      return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded"))));
     };
-    let dep_inst = match store.data().dep_instances.get(slot).copied() {
-      Some(inst) => inst,
-      None => return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized")))),
+    let Some(dep_inst) = store.data().dep_instances.get(slot).copied() else {
+      return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized"))));
     };
     Box::new(async move {
       let func = dep_inst.get_func(&mut store, export_idx).ok_or_else(|| wasmtime::Error::msg("composed dependency export function not found"))?;

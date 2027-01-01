@@ -1556,12 +1556,12 @@ async fn component_dependency_composition_direct_transitive_and_error_cases() {
     (core instance $i (instantiate $m))
     (func $base_val (result u32) (canon lift (core func $i "base-val")))
     (instance $exp (export "base-val" (func $base_val)))
-    (export "cordis:test/base@0.1.0" (instance $exp))
+    (export "acme:test/base@0.1.0" (instance $exp))
   )"#;
   let leaf_wasm = wat::parse_str(leaf_wat).expect("parse leaf component");
 
   let mid_wat = r#"(component
-    (import "cordis:test/base@0.1.0" (instance $base
+    (import "acme:test/base@0.1.0" (instance $base
       (export "base-val" (func (result u32)))
     ))
     (alias export $base "base-val" (func $base_val_f))
@@ -1574,14 +1574,14 @@ async fn component_dependency_composition_direct_transitive_and_error_cases() {
     (core instance $i (instantiate $m (with "b" (instance (export "base-val" (func $c_base_val))))))
     (func $add_base (param "x" u32) (result u32) (canon lift (core func $i "add-base")))
     (instance $exp (export "add-base" (func $add_base)))
-    (export "cordis:test/math@0.1.0" (instance $exp))
+    (export "acme:test/math@0.1.0" (instance $exp))
   )"#;
   let mid_wasm = wat::parse_str(mid_wat).expect("parse mid component");
 
   let mem = mem_mod_wat(2, 4096, "");
   let root_wat = format!(
     r#"(component
-      (import "cordis:test/math@0.1.0" (instance $math
+      (import "acme:test/math@0.1.0" (instance $math
         (export "add-base" (func (param "x" u32) (result u32)))
       ))
       (alias export $math "add-base" (func $add_base_f))
@@ -1634,29 +1634,29 @@ async fn component_dependency_composition_direct_transitive_and_error_cases() {
   // 3. Cyclic dependency graph (cyc_a <-> cyc_b) is detected and rejected.
   let cyc_a = wat::parse_str(
     r#"(component
-      (import "cordis:test/b@0.1.0" (instance $b (export "f" (func (result u32)))))
+      (import "acme:test/b@0.1.0" (instance $b (export "f" (func (result u32)))))
       (core module $m (func (export "f") (result i32) (i32.const 1)))
       (core instance $i (instantiate $m))
       (func $f (result u32) (canon lift (core func $i "f")))
       (instance $e (export "f" (func $f)))
-      (export "cordis:test/a@0.1.0" (instance $e))
+      (export "acme:test/a@0.1.0" (instance $e))
     )"#,
   )
   .expect("parse cyc_a");
   let cyc_b = wat::parse_str(
     r#"(component
-      (import "cordis:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
+      (import "acme:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
       (core module $m (func (export "f") (result i32) (i32.const 2)))
       (core instance $i (instantiate $m))
       (func $f (result u32) (canon lift (core func $i "f")))
       (instance $e (export "f" (func $f)))
-      (export "cordis:test/b@0.1.0" (instance $e))
+      (export "acme:test/b@0.1.0" (instance $e))
     )"#,
   )
   .expect("parse cyc_b");
   let cyc_root = wat::parse_str(format!(
     r#"(component
-      (import "cordis:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
+      (import "acme:test/a@0.1.0" (instance $a (export "f" (func (result u32)))))
       {mem}
       (core module $guest
         (import "m" "memory" (memory 1))
@@ -1695,14 +1695,14 @@ async fn composed_dependencies_enforce_size_trust_ledger_ceilings_budget_and_cac
       (core instance $i (instantiate $m))
       (func $base (result u32) (canon lift (core func $i "base")))
       (instance $exp (export "base" (func $base)))
-      (export "cordis:test/leaf@0.1.0" (instance $exp))
+      (export "acme:test/leaf@0.1.0" (instance $exp))
     )"#,
   )
   .expect("parse leaf component");
   let mem = mem_mod_wat(1, 4096, "");
   let root_wasm = wat::parse_str(format!(
     r#"(component
-      (import "cordis:test/leaf@0.1.0" (instance $leaf (export "base" (func (result u32)))))
+      (import "acme:test/leaf@0.1.0" (instance $leaf (export "base" (func (result u32)))))
       {mem}
       (alias export $leaf "base" (func $base_f))
       (core func $c_base (canon lower (func $base_f)))
@@ -1814,12 +1814,209 @@ async fn composed_dependencies_enforce_size_trust_ledger_ceilings_budget_and_cac
   assert!(metered_err.to_string().contains("host call"), "unexpected metering error: {metered_err}");
   metered_fiber.dispose().await.expect("dispose metered");
 
-  // 5. evict_cached_component(&dep_bytes) evicts composed cache entries referencing that dependency.
+  // 5. evict_cached_component(&dep_bytes) and evict_cached_component(&root_bytes) both evict composed cache entries.
   let cache_loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("cached-leaf", leaf_wasm.clone()));
   let _ = compile_bytes(&cache_loader, "cached-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile cached");
   assert!(cache_loader.cached_component_count() >= 1);
   assert!(cache_loader.evict_cached_component(&leaf_wasm), "evicting dependency bytes must evict composed entry");
   assert_eq!(cache_loader.cached_component_count(), 0);
+
+  let _ = compile_bytes(&cache_loader, "cached-root", root_wasm.clone(), CompileOptions::default()).await.expect("recompile cached");
+  assert!(cache_loader.cached_component_count() >= 1);
+  assert!(cache_loader.evict_cached_component(&root_wasm), "evicting root bytes must evict composed entry");
+  assert_eq!(cache_loader.cached_component_count(), 0);
+}
+
+#[tokio::test]
+async fn verified_composition_hardening_provenance_limits_reserved_prefixes_topo_and_manifest() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_integrity::{KeyRoles, MlDsa65Keypair, TrustStore};
+  use cordis_package_wasm::{
+    ComponentOptions, DEFAULT_SLSA_BUILD_TYPE, DEFAULT_SLSA_BUILDER_ID, SlsaProvenancePolicy, WasmComponentDependency, WasmManifestDependency, WasmPluginLoader, WasmPluginManifest, WasmSource,
+    WasmTrustPolicy, manifest_canonical_digest, sign_wasm_artifact, sign_wasm_slsa_provenance,
+  };
+  use std::collections::BTreeMap;
+
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "base") (result i32) (i32.const 10))
+      )
+      (core instance $i (instantiate $m))
+      (func $base (result u32) (canon lift (core func $i "base")))
+      (instance $exp (export "base" (func $base)))
+      (export "acme:hardening/leaf@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf");
+
+  let mid_wasm = wat::parse_str(
+    r#"(component
+      (import "acme:hardening/leaf@0.1.0" (instance $leaf (export "base" (func (result u32)))))
+      (alias export $leaf "base" (func $base_f))
+      (core func $c_base (canon lower (func $base_f)))
+      (core module $m
+        (import "l" "base" (func $base (result i32)))
+        (func (export "step") (result i32) (i32.add (call $base) (i32.const 5)))
+      )
+      (core instance $i (instantiate $m (with "l" (instance (export "base" (func $c_base))))))
+      (func $step (result u32) (canon lift (core func $i "step")))
+      (instance $exp (export "step" (func $step)))
+      (export "acme:hardening/mid@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse mid");
+
+  let unused_dep_wasm = wat::parse_str(
+    r#"(component
+      (core module $m (func (export "noop") (result i32) (i32.const 0)))
+      (core instance $i (instantiate $m))
+      (func $noop (result u32) (canon lift (core func $i "noop")))
+      (instance $exp (export "noop" (func $noop)))
+      (export "acme:hardening/unused@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse unused dep");
+
+  let mem = mem_mod_wat(1, 4096, "");
+  let root_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "acme:hardening/mid@0.1.0" (instance $mid (export "step" (func (result u32)))))
+      {mem}
+      (alias export $mid "step" (func $step_f))
+      (core func $c_step (canon lower (func $step_f)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "mid" "step" (func $step (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $v i32)
+          (local.set $v (call $step))
+          (i32.store (i32.const 2048) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "mid" (instance (export "step" (func $c_step))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  ))
+  .expect("parse root");
+
+  // 1. SLSA provenance enforcement on composed dependencies + revocation revalidation on into_component.
+  let root_kp = MlDsa65Keypair::generate().expect("root kp");
+  let dep_kp = MlDsa65Keypair::generate().expect("dep kp");
+  let dep_prov_kp = MlDsa65Keypair::generate().expect("dep prov kp");
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(root_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust.insert_with_roles(dep_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  let dep_prov_key_id = trust.insert_with_roles(dep_prov_kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let prov_policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_build_type(DEFAULT_SLSA_BUILD_TYPE);
+  let root_env = sign_wasm_artifact(root_kp.secret_key(), &root_wasm, Some("prov-root".into()), None).unwrap();
+  let root_prov = sign_wasm_slsa_provenance(root_kp.secret_key(), &root_wasm, "prov-root", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let leaf_env = sign_wasm_artifact(dep_kp.secret_key(), &leaf_wasm, Some("prov-leaf".into()), None).unwrap();
+  let leaf_prov = sign_wasm_slsa_provenance(dep_prov_kp.secret_key(), &leaf_wasm, "prov-leaf", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let mid_env = sign_wasm_artifact(dep_kp.secret_key(), &mid_wasm, Some("prov-mid".into()), None).unwrap();
+  let mid_prov = sign_wasm_slsa_provenance(dep_prov_kp.secret_key(), &mid_wasm, "prov-mid", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+
+  // Missing provenance on a dependency must fail and record wasm.rejected.
+  let missing_prov_loader =
+    WasmPluginLoader::with_defaults().expect("loader").with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(prov_policy.clone()).with_dependencies([
+      WasmComponentDependency::new("prov-leaf", leaf_wasm.clone()).with_envelope(leaf_env.clone()),
+      WasmComponentDependency::new("prov-mid", mid_wasm.clone()).with_envelope(mid_env.clone()).with_provenance(mid_prov.clone()),
+    ]);
+  let missing_prov_err = missing_prov_loader
+    .compile(WasmSource::bytes("prov-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env.clone()).with_provenance(root_prov.clone()))
+    .await
+    .err()
+    .expect("dependency missing SLSA provenance must fail");
+  assert!(missing_prov_err.to_string().contains("provenance"), "unexpected missing dep provenance error: {missing_prov_err}");
+  assert!(missing_prov_loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+
+  // Valid provenance on all components succeeds, and revoking ONLY the dep provenance key rejects cached into_component.
+  let valid_prov_loader =
+    WasmPluginLoader::with_defaults().expect("loader").with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(prov_policy.clone()).with_dependencies([
+      WasmComponentDependency::new("prov-leaf", leaf_wasm.clone()).with_envelope(leaf_env).with_provenance(leaf_prov),
+      WasmComponentDependency::new("prov-mid", mid_wasm.clone()).with_envelope(mid_env).with_provenance(mid_prov),
+    ]);
+  let prov_compiled = valid_prov_loader
+    .compile(WasmSource::bytes("prov-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env).with_provenance(root_prov))
+    .await
+    .expect("valid provenance composition must compile")
+    .expect("compiled plugin");
+  let mut revoked_prov_trust = trust;
+  revoked_prov_trust.revoke(dep_prov_key_id);
+  let revoked_prov_loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(revoked_prov_trust).with_trust_policy(WasmTrustPolicy::Strict).with_provenance_policy(prov_policy);
+  let revoked_prov_err = revoked_prov_loader.into_component(prov_compiled, ComponentOptions::default()).err().expect("revoked dependency provenance signer must block cached into_component");
+  assert!(revoked_prov_err.to_string().contains("revoked"), "unexpected revoked dep provenance error: {revoked_prov_err}");
+
+  // 2. Aggregate max_wasm_module_bytes: each component fits individually, but root + deps exceeds the limit.
+  let single_max = root_wasm.len().max(leaf_wasm.len()).max(mid_wasm.len());
+  let total_bytes = root_wasm.len() + leaf_wasm.len() + mid_wasm.len();
+  assert!(single_max < total_bytes);
+  let agg_limits = WasmResourceLimits { max_wasm_module_bytes: total_bytes - 1, ..WasmResourceLimits::default() };
+  let agg_loader = permissive_loader(agg_limits).with_dependencies([WasmComponentDependency::new("leaf", leaf_wasm.clone()), WasmComponentDependency::new("mid", mid_wasm.clone())]);
+  let agg_err = agg_loader.compile(WasmSource::bytes("agg-root", root_wasm.clone()), CompileOptions::default()).await.err().expect("aggregate size exceeding max_wasm_module_bytes must fail");
+  assert!(agg_err.to_string().contains(&total_bytes.to_string()) && agg_err.to_string().contains("exceeds maximum allowed size"), "unexpected aggregate size error: {agg_err}");
+
+  // 3. max_composed_dependencies cap rejects excess dependencies.
+  let cap_limits = WasmResourceLimits { max_composed_dependencies: 1, ..WasmResourceLimits::default() };
+  let cap_loader = permissive_loader(cap_limits).with_dependencies([WasmComponentDependency::new("leaf", leaf_wasm.clone()), WasmComponentDependency::new("mid", mid_wasm.clone())]);
+  let cap_err = cap_loader.compile(WasmSource::bytes("cap-root", root_wasm.clone()), CompileOptions::default()).await.err().expect("exceeding max_composed_dependencies must fail");
+  assert!(cap_err.to_string().contains("composed dependency count 2 exceeds maximum allowed (1)"), "unexpected cap error: {cap_err}");
+
+  // 4. Dependencies exporting reserved host interface prefixes (`wasi:` or `cordis:`) are rejected.
+  for reserved_iface in ["wasi:test/spoof@0.1.0", "cordis:test/spoof@0.1.0"] {
+    let spoof_dep = wat::parse_str(format!(
+      r#"(component
+        (core module $m (func (export "f") (result i32) (i32.const 1)))
+        (core instance $i (instantiate $m))
+        (func $f (result u32) (canon lift (core func $i "f")))
+        (instance $e (export "f" (func $f)))
+        (export "{reserved_iface}" (instance $e))
+      )"#
+    ))
+    .expect("parse spoof dep");
+    let spoof_loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("spoof", spoof_dep));
+    let spoof_err = spoof_loader.compile(WasmSource::bytes("spoof-root", root_wasm.clone()), CompileOptions::default()).await.err().expect("reserved host interface export must be rejected");
+    assert!(spoof_err.to_string().contains("reserved host interface"), "unexpected reserved prefix error for {reserved_iface}: {spoof_err}");
+  }
+
+  // 5. Iterative topological sort handles transitive chains and prunes unreferenced dependencies cleanly.
+  let topo_loader = permissive_loader(WasmResourceLimits::default()).with_dependencies([
+    WasmComponentDependency::new("unused", unused_dep_wasm),
+    WasmComponentDependency::new("mid", mid_wasm),
+    WasmComponentDependency::new("leaf", leaf_wasm),
+  ]);
+  let topo_compiled = compile_bytes(&topo_loader, "topo-root", root_wasm, CompileOptions::default()).await.expect("compile topo chain with unreferenced dep");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &topo_loader, topo_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  assert_eq!(handle.call_service("math", "step", Vec::new()).await.expect("topo call"), 15u32.to_le_bytes().to_vec());
+  fiber.dispose().await.expect("dispose topo");
+
+  // 6. WasmPluginManifest::dependencies validation, has_policy_overrides(), and canonical digest coverage.
+  let base_manifest = WasmPluginManifest::new("composed-plugin");
+  assert!(!base_manifest.has_policy_overrides());
+  let with_dep_manifest = base_manifest.clone().with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3("a".repeat(64)));
+  assert!(with_dep_manifest.has_policy_overrides());
+  with_dep_manifest.validate().expect("valid manifest dependency");
+  assert_ne!(manifest_canonical_digest(&base_manifest), manifest_canonical_digest(&with_dep_manifest));
+
+  let bad_name = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("   ", "deps/leaf.wasm"));
+  assert!(bad_name.validate().is_err());
+  let bad_path = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("leaf", ""));
+  assert!(bad_path.validate().is_err());
+  let bad_hash = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3("not-a-blake3-hash"));
+  assert!(bad_hash.validate().is_err());
 }
 
 #[cfg(feature = "wasi-cloud")]

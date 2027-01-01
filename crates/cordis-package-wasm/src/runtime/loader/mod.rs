@@ -597,8 +597,14 @@ impl WasmPluginLoader {
     self.resolve_manifest_wasi_policy_with_limits(m, &l)
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
-    let digest = blake3_hash(bytes);
-    self.lock_cache().evict_by_digest(&digest)
+    let raw_digest = blake3_hash(bytes);
+    let composed_key = composition_cache_key(raw_digest, &self.dependencies);
+    let mut cache = self.lock_cache();
+    let mut evicted = cache.evict_by_digest(&composed_key);
+    if raw_digest != composed_key {
+      evicted |= cache.evict_by_digest(&raw_digest);
+    }
+    evicted
   }
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();

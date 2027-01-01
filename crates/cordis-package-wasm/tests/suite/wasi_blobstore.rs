@@ -2911,7 +2911,7 @@ fn wasi_blobstore_fs_sigkill_mid_write_and_copy_preserve_atomicity_and_sweep_orp
   let deadline = Instant::now() + Duration::from_secs(10);
   let mut observed_write_tmp = false;
   while Instant::now() < deadline {
-    if std::fs::read_dir(&data_dir).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
+    if std::fs::read_dir(&data_dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
       observed_write_tmp = true;
       break;
     }
@@ -2944,7 +2944,7 @@ fn wasi_blobstore_fs_sigkill_mid_write_and_copy_preserve_atomicity_and_sweep_orp
   let deadline = Instant::now() + Duration::from_secs(10);
   let mut observed_copy_tmp = false;
   while Instant::now() < deadline {
-    if std::fs::read_dir(&dst_dir).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
+    if std::fs::read_dir(&dst_dir).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")))) {
       observed_copy_tmp = true;
       break;
     }
@@ -3023,7 +3023,7 @@ fn wasi_blobstore_fs_sigkill_mid_move_and_delete_container_preserve_integrity_an
   let deadline = Instant::now() + Duration::from_secs(10);
   let mut observed_tombstone = false;
   while Instant::now() < deadline {
-    if std::fs::read_dir(&del_root).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-del-")))) {
+    if std::fs::read_dir(&del_root).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-del-")))) {
       observed_tombstone = true;
       break;
     }
@@ -3428,7 +3428,7 @@ fn fs_blob_concurrent_copy_races_delete_recreate_and_clear_without_leaks_or_tomb
   }
 
   let barrier = Arc::new(std::sync::Barrier::new(5));
-  let enotempty_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let enotempty_hits = Arc::new(AtomicUsize::new(0));
   std::thread::scope(|s| {
     for tid in 0..3usize {
       let b = Arc::clone(&backend);
@@ -3452,7 +3452,7 @@ fn fs_blob_concurrent_copy_races_delete_recreate_and_clear_without_leaks_or_tomb
           if let Err(err) = b.delete_container("target")
             && (err.contains("Directory not empty") || err.contains("ENOTEMPTY"))
           {
-            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hits.fetch_add(1, Ordering::Relaxed);
           }
           let _ = b.create_container("target");
         }
@@ -3470,7 +3470,7 @@ fn fs_blob_concurrent_copy_races_delete_recreate_and_clear_without_leaks_or_tomb
     }
   });
 
-  assert_eq!(enotempty_hits.load(std::sync::atomic::Ordering::Relaxed), 0, "delete_container must never fail with ENOTEMPTY");
+  assert_eq!(enotempty_hits.load(Ordering::Relaxed), 0, "delete_container must never fail with ENOTEMPTY");
   for entry in std::fs::read_dir(tmp.path()).expect("read root dir") {
     let name = entry.expect("root entry").file_name();
     let s = name.to_string_lossy();
@@ -3660,7 +3660,7 @@ fn fs_blob_batch_delete_objects_partial_errors_and_cached_handle_cleanup() {
 #[tokio::test]
 async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_finish() {
   struct PanickingWriter;
-  impl cordis_package_wasm::BlobWriteStream for PanickingWriter {
+  impl BlobWriteStream for PanickingWriter {
     fn write_chunk(&mut self, _chunk: &[u8]) -> Result<(), String> {
       panic!("simulated backend writer panic");
     }
@@ -3669,7 +3669,7 @@ async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_fi
     }
   }
   struct PanickingBackend;
-  impl cordis_package_wasm::BlobBackend for PanickingBackend {
+  impl BlobBackend for PanickingBackend {
     fn create_container(&self, _name: &str) -> Result<(), String> {
       Ok(())
     }
@@ -3679,14 +3679,14 @@ async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_fi
     fn delete_container(&self, _name: &str) -> Result<(), String> {
       Ok(())
     }
-    fn get_container_info(&self, name: &str) -> Result<cordis_package_wasm::BlobContainerMetadata, String> {
-      Ok(cordis_package_wasm::BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
+    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
+      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
     }
     fn has_object(&self, _container: &str, _name: &str) -> Result<bool, String> {
       Ok(false)
     }
-    fn object_info(&self, container: &str, name: &str) -> Result<cordis_package_wasm::BlobObjectMetadata, String> {
-      Ok(cordis_package_wasm::BlobObjectMetadata { name: name.to_owned(), container: container.to_owned(), created_at: 0, size: 0 })
+    fn object_info(&self, container: &str, name: &str) -> Result<BlobObjectMetadata, String> {
+      Ok(BlobObjectMetadata { name: name.to_owned(), container: container.to_owned(), created_at: 0, size: 0 })
     }
     fn list_objects(&self, _container: &str) -> Result<Vec<String>, String> {
       Ok(Vec::new())
@@ -3703,10 +3703,10 @@ async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_fi
     fn move_object(&self, _src: &cordis_package_wasm::BlobObjectId, _dest: &cordis_package_wasm::BlobObjectId) -> Result<(), String> {
       Ok(())
     }
-    fn begin_write(&self, _container: &str, _name: &str) -> Result<Box<dyn cordis_package_wasm::BlobWriteStream>, String> {
+    fn begin_write(&self, _container: &str, _name: &str) -> Result<Box<dyn BlobWriteStream>, String> {
       Ok(Box::new(PanickingWriter))
     }
-    fn open_read(&self, _container: &str, _name: &str, _start: u64, _end: u64) -> Result<Box<dyn cordis_package_wasm::BlobReadStream>, String> {
+    fn open_read(&self, _container: &str, _name: &str, _start: u64, _end: u64) -> Result<Box<dyn BlobReadStream>, String> {
       Err("unsupported".into())
     }
   }

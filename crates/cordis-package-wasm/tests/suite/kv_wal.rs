@@ -1794,7 +1794,7 @@ fn wal_sigkill_child_worker() {
       drop(stdout);
       let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("child open WAL").with_compact_threshold_ops(u64::MAX).with_compact_threshold_bytes(u64::MAX).with_sync_on_write(true));
       let kv = Arc::new(KvStore::new().with_backend(wal).expect("child attach WAL"));
-      let out_mu = Arc::new(std::sync::Mutex::new(std::io::stdout()));
+      let out_mu = Arc::new(Mutex::new(std::io::stdout()));
       let barrier = Arc::new(std::sync::Barrier::new(4));
       std::thread::scope(|s| {
         for tid in 0..4usize {

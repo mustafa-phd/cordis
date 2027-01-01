@@ -94,15 +94,28 @@ impl WasmPluginLoader {
       other => other,
     })
   }
-  fn prepare_dependencies(&self, trust_store: &TrustStore, trust_store_gen: u64) -> Result<Vec<VerifiedDependencyMeta>, WasmHostError> {
+  fn prepare_dependencies(&self, root_name: &str, root_bytes_len: usize, trust_store: &TrustStore, trust_store_gen: u64) -> Result<Vec<VerifiedDependencyMeta>, WasmHostError> {
     if self.dependencies.is_empty() {
       return Ok(Vec::new());
     }
+    if self.dependencies.len() > self.limits.max_composed_dependencies {
+      return Err(
+        WasmHostError::InvalidArtifact { message: format!("composed dependency count {} exceeds maximum allowed ({})", self.dependencies.len(), self.limits.max_composed_dependencies) }
+          .with_context(WasmErrorContext::new(root_name, WasmLifecycleStage::Compile)),
+      );
+    }
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
+    let mut total_bytes = root_bytes_len;
     let mut out = Vec::with_capacity(self.dependencies.len());
     for dep in self.dependencies.iter() {
       let dep_name = if dep.name.trim().is_empty() { "wasm-dependency" } else { dep.name.trim() };
       self.check_wasm_bytes_len(dep_name, &dep.bytes)?;
+      total_bytes = total_bytes.saturating_add(dep.bytes.len());
+      if total_bytes > self.limits.max_wasm_module_bytes {
+        return Err(
+          WasmHostError::PayloadTooLarge { actual_bytes: total_bytes, max_bytes: self.limits.max_wasm_module_bytes }.with_context(WasmErrorContext::new(dep_name, WasmLifecycleStage::Compile)),
+        );
+      }
       validate_wasm_component_header(None, &dep.bytes).map_err(|e| e.with_context(WasmErrorContext::new(dep_name, WasmLifecycleStage::Compile)))?;
       let dep_digest = dep.digest();
       if let Some(ref hex) = dep.expected_blake3 {
@@ -184,7 +197,7 @@ impl WasmPluginLoader {
       }));
     }
     let ((trust_store, trust_store_gen), manifest_digest) = (self.load_trust_store(), manifest.as_ref().map(manifest_canonical_digest));
-    let dependencies = self.prepare_dependencies(&trust_store, trust_store_gen)?;
+    let dependencies = self.prepare_dependencies(&source_name, bytes.len(), &trust_store, trust_store_gen)?;
     let (v_signer, verified_manifest_envelope, manifest_window) = match manifest.as_mut() {
       Some(m) => {
         let label = if !m.name.trim().is_empty() { m.name.trim() } else { source_name.as_str() };
