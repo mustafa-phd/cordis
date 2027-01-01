@@ -142,10 +142,11 @@ impl ShardInner {
     &mut self, shard: &Shard, slot: usize, (now, now_ms): (Instant, i64), delay: Duration, evict_if_none: bool,
   ) -> (Option<u64>, bool, Option<EvictedJob>) {
     let Some(job) = self.get_slot_mut(slot) else { return (None, false, None) };
-    if let JobBody::Repeat(rb) = &mut job.body
-      && let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec
-    {
-      *ts = NONE_TS;
+    if let JobBody::Repeat(rb) = &mut job.body {
+      rb.buffered_tick = false;
+      if let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec {
+        *ts = NONE_TS;
+      }
     }
     if job.state.is_paused() {
       job.remaining_delay = delay;

@@ -2,13 +2,14 @@ use super::exec::{
   CancelOtherInit, CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, PendingRepeatRun, RepeatDispatch, RepeatDispatchMode, RepeatFireTimes, apply_allow_all_disposition_locked,
   eval_oneshot_outcome, eval_repeat_disposition, finish_cooperative_cancel, finish_repeat_locked, invoke_repeat_fn, is_run_vetoed, poll_once_caught, post_allow_all_release_locked,
   prepare_after_dispatch_slot, prepare_repeat_dispatch_slot, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke,
+  stop_repeat_at_max_runs,
 };
 use super::{
   AfterTask, DriverDropGuard, EvictedJob, JobBody, PENDING_EVICT_WAKE_THRESHOLD, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, Slot, check_cancelled_or_disposed, drop_evicted,
   drop_one_evicted, is_context_live, note_fiber_disposed,
 };
 use crate::service::box_unit;
-use crate::service::handle::{ActiveCancelHandle, FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobState, release_allow_all_counter};
+use crate::service::handle::{ActiveCancelHandle, FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, JobContext, JobState, release_allow_all_counter};
 use crate::service::types::{MisfireNotice, TimerRemovalReason, emit_misfired, emit_removed};
 use cordis_core::lock::lock;
 use cordis_core::{BoxFuture, Context};
@@ -154,29 +155,27 @@ fn collect_dispatch_batch(
 }
 
 #[inline]
+fn finish_inline_oneshot(sched: &Scheduler, shard: &Shard, ctx: &Context, state: &JobState, completed: bool, pending_ids: &mut Vec<u64>, inline_has_named: &mut bool) {
+  if !state.finish_oneshot(completed, shard, sched) {
+    pending_ids.push(state.id);
+    if state.name().is_some() {
+      *inline_has_named = true;
+    } else {
+      emit_removed(Some(sched), Some(shard), ctx, state);
+    }
+  }
+}
+
+#[inline]
 async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch: OneshotDispatch, started_at: &mut Option<Instant>, pending_ids: &mut Vec<u64>, inline_has_named: &mut bool) {
   let OneshotDispatch { state, ctx, scheduled_ms, fire_time_ms, is_manual_trigger, task, timeout_deadline } = dispatch;
   if is_run_vetoed(&ctx, &state, fire_time_ms, scheduled_ms, is_manual_trigger) {
     state.set_removal_reason(TimerRemovalReason::Completed);
-    if !state.finish_oneshot(true, shard, sched) {
-      pending_ids.push(state.id);
-      if state.name().is_some() {
-        *inline_has_named = true;
-      } else {
-        emit_removed(Some(sched), Some(shard), &ctx, &state);
-      }
-    }
+    finish_inline_oneshot(sched, shard, &ctx, &state, true, pending_ids, inline_has_named);
     return;
   }
   if check_cancelled_or_disposed(&state, &ctx) {
-    if !state.finish_oneshot(false, shard, sched) {
-      pending_ids.push(state.id);
-      if state.name().is_some() {
-        *inline_has_named = true;
-      } else {
-        emit_removed(Some(sched), Some(shard), &ctx, &state);
-      }
-    }
+    finish_inline_oneshot(sched, shard, &ctx, &state, false, pending_ids, inline_has_named);
     return;
   }
   let (run_number, prev_ms) = state.record_run(fire_time_ms);
@@ -219,14 +218,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
     }
   };
   let ok = eval_oneshot_outcome(&sched.clock, &ctx, &state, run_number, start, *started_at.insert(Instant::now()), ready_outcome);
-  if !state.finish_oneshot(ok, shard, sched) {
-    pending_ids.push(state.id);
-    if state.name().is_some() {
-      *inline_has_named = true;
-    } else {
-      emit_removed(Some(sched), Some(shard), &ctx, &state);
-    }
-  }
+  finish_inline_oneshot(sched, shard, &ctx, &state, ok, pending_ids, inline_has_named);
   drop(fut_opt);
 }
 
@@ -363,16 +355,8 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
     let (run_number, prev_ms) = state.record_run(fire_times.fire_ms);
     fire_times.prev_ms = prev_ms;
     if state.has_reached_max_runs() {
-      state.set_removal_reason(TimerRemovalReason::MaxRuns);
-      state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-      state.set_next_run_ms(None);
+      stop_repeat_at_max_runs(&state, shard, !matches!(kind, InlineRepeatKind::Serial { .. }));
       fire_times.next_ms = None;
-      if !matches!(kind, InlineRepeatKind::Serial { .. }) {
-        let mut inner = lock(&shard.inner);
-        if let Some((slot, _)) = inner.get_mut_by_id(state.id) {
-          inner.heap_remove_slot(slot);
-        }
-      }
     } else if let InlineRepeatKind::Serial { cron_target, .. } = &kind {
       fire_times.next_ms =
         deferred_spec.and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) }));

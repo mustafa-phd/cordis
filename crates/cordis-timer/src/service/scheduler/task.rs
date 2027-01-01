@@ -262,11 +262,12 @@ pub(in crate::service) struct RepeatBody {
   pub(super) resched_gen: u64,
   pub(super) run_gen: u64,
   pub(super) active_cancel: Option<ActiveCancelHandle>,
+  pub(super) buffered_tick: bool,
 }
 
 impl RepeatBody {
   pub(super) fn new(spec: RepeatSpec, task: RepeatTaskFn) -> Self {
-    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None }
+    Self { spec, task_fn: Some(task), logical_deadline: None, scheduled_ms: None, resched_gen: 0, run_gen: 0, active_cancel: None, buffered_tick: false }
   }
   pub(super) fn cron_target(&self) -> Option<i64> {
     match &self.spec {
@@ -292,7 +293,7 @@ impl JobBody {
   }
 }
 
-pub(in crate::service) fn validate_job_options(options: &mut JobOptions) -> Result<(), ScheduleError> {
+pub(super) fn validate_job_options(options: &mut JobOptions) -> Result<(), ScheduleError> {
   ensure!(options.start_at_ms.zip(options.end_at_ms).is_none_or(|(s, e)| s <= e), ScheduleError::InvalidWindow);
   ensure!(!options.run_timeout.is_some_and(|d| d.is_zero()), ScheduleError::InvalidTimeout);
   ensure!(options.max_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);

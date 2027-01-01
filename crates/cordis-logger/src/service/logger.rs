@@ -127,7 +127,7 @@ impl Logger {
       clamp_entries_into_sorted(&mut entries, iter, MAX_LOG_BINDINGS, &mut budget, None);
       (!entries.is_empty()).then(|| Arc::new(FlatBindings::new(entries)))
     };
-    let shared_name = if self.shared_name.as_ref() == self.name.as_str() { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) };
+    let shared_name = super::dispatch::shared_or_arc_str(&self.shared_name, self.name.as_str());
     Self { name: self.name.clone(), level: self.level, flat_bindings, shared_name, service: self.service.clone(), level_cache: AtomicU64::new(0) }
   }
 

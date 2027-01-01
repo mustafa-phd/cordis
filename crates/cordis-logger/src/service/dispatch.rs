@@ -119,6 +119,11 @@ fn capture_thread_info(mask: u8) -> (Option<u64>, Option<Arc<str>>) {
   (tid, tname)
 }
 
+#[inline]
+pub(super) fn shared_or_arc_str(shared: &Arc<str>, s: &str) -> Arc<str> {
+  if shared.as_ref() == s { Arc::clone(shared) } else { Arc::from(s) }
+}
+
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
   (sn, ts, kind, level, location): (u64, u64, LoggerType, u8, Option<(&'static str, u32)>), (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>,
   span: Option<(SpanContext, Option<&SpanMeta>)>, capture_thread: u8, pooled: Option<Arc<Message>>, fill: F,
@@ -133,7 +138,7 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     _ => (None, None, None, 0, None),
   };
   let clamped_name = crate::clamp_str(name, MAX_SPAN_NAME_BYTES);
-  let resolve_name = || if shared_name.as_ref() == clamped_name { Arc::clone(shared_name) } else { Arc::from(clamped_name) };
+  let resolve_name = || shared_or_arc_str(shared_name, clamped_name);
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)
@@ -298,7 +303,7 @@ pub(super) fn compute_gate(snap: &DispatchSnapshot) -> (u8, u64) {
     return (0, (snap.epoch & CACHE_EPOCH_MASK) << 16);
   }
   let info = LoggerLevel::Info.as_u8();
-  let mut has_targets = snap.env_filter.as_ref().is_some_and(|f| f.targets().next().is_some());
+  let mut has_targets = snap.env_filter.as_ref().is_some_and(LogLevelFilter::has_targets);
   let env_max = snap.env_filter.as_ref().map_or(info, |f| f.targets().fold(f.default_level().unwrap_or(info), |m, (_, l)| max_non_off(m, l)));
   let max_lvl = snap.exporters.iter().fold(if snap.buffer_enabled { env_max } else { u8::MAX }, |acc, entry| match &entry.rule {
     LevelRule::Static(l) => max_non_off(acc, *l),

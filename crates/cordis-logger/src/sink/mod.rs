@@ -272,7 +272,7 @@ impl ErrorSlot {
     }
   }
   #[inline]
-  pub(super) fn clear(&self) {
+  fn clear(&self) {
     if ((self.state.0.load(Ordering::Acquire) >> 32) & 1) != 0 {
       self.clear_locked(None);
     }

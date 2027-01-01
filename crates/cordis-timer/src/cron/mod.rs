@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{borrow::Cow, fmt, str::FromStr};
 
 pub(crate) const SECS_PER_DAY: i64 = 86_400;
+pub(crate) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
 pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
 pub const MAX_CRON_EXPR_BYTES: usize = 1024;

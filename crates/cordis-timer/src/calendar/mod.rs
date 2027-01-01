@@ -1,13 +1,13 @@
 //! Compact, zero-dependency, WASM-compatible exclusion calendars for `cordis-timer`.
 mod eval;
 
+pub(super) use crate::cron::MS_PER_DAY;
 use crate::cron::{CronSchedule, SECS_PER_DAY, check_utc_offset, days_in_month_leap, de_bounded_vec, is_leap_year};
 use crate::days_from_civil;
 #[cfg(feature = "cron-tz")]
 use crate::tz::CronTimeZone;
 use serde::{Deserialize, Serialize};
 
-pub(super) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 pub(super) const SECS_PER_DAY_U32: u32 = SECS_PER_DAY as u32;
 
 /// Maximum number of epoch-day holiday entries permitted in an [`ExclusionCalendar`].
