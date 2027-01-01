@@ -21,7 +21,7 @@ impl_seq_seed!(
 );
 #[derive(Clone, Copy)]
 struct PathPatternSeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> serde::de::DeserializeSeed<'de> for PathPatternSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for PathPatternSeed<'_> {
   type Value = String;
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
     let pattern = bounded_str_seed(PathDelegation::MAX_PATH_BYTES, "path delegation pattern bytes", Some("path delegation pattern cannot be empty"), self.0).deserialize(d)?;
@@ -34,7 +34,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for PathPatternSeed<'_> {
 }
 #[derive(Clone, Copy)]
 struct PathHashPrefixSeed<'a>(Option<&'a ErrorSlot>);
-impl<'de> serde::de::DeserializeSeed<'de> for PathHashPrefixSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for PathHashPrefixSeed<'_> {
   type Value = String;
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
     let prefix = bounded_str_seed(PathDelegation::MAX_HASH_PREFIX_BYTES, "path delegation hash prefix bytes", Some("path delegation hash prefix cannot be empty"), self.0).deserialize(d)?;

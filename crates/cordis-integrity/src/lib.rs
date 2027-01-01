@@ -153,6 +153,17 @@ pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
   era * 146_097 + doe as i64 - 719_468
 }
 
+/// Formats a Unix timestamp in seconds as a UTC RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_utc(unix_secs: u64) -> alloc::string::String {
+  let days = (unix_secs / 86_400) as i64;
+  let rem = (unix_secs % 86_400) as u32;
+  let (year, month, day) = civil_from_days(days);
+  let hour = rem / 3_600;
+  let minute = (rem % 3_600) / 60;
+  let second = rem % 60;
+  alloc::format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 #[cfg(feature = "std")]
 pub fn sidecar_path_for(path: &std::path::Path, ext: &str) -> std::path::PathBuf {
   let mut os = path.as_os_str().to_os_string();

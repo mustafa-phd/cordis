@@ -4334,3 +4334,92 @@ fn rfc9162_consistency_proof_five_normative_rejection_cases() {
     Err(IntegrityError::SequenceMismatch { index: 0, expected: 9, actual: 8 })
   );
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_fail_closed_delegations_remove_pruning_and_signed_envelope() {
+  use cordis_integrity::{PathDelegation, SignedEnvelope};
+
+  let (root_kp, plugin_kp, cp_kp, wit_kp) = (kp(245), kp(246), kp(247), kp(248));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let id_plugin = store.insert_with_window_and_roles(plugin_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_cp = store.insert_with_window_and_roles(cp_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::CHECKPOINT).unwrap();
+  let id_wit = store.insert_with_window_and_roles(wit_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WITNESS).unwrap();
+
+  // Without delegations, unscoped lookups succeed.
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500).unwrap(), plugin_kp.public_key());
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, None, 500).unwrap(), plugin_kp.public_key());
+
+  // Add delegation only for WASM_PLUGIN.
+  store.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_plugin], vec!["acme/*".into()], false).unwrap()).unwrap();
+
+  // Fail-closed rejection when target_path is missing (resolve_key_for_role_at / None) or empty (Some("")).
+  let expected_empty = IntegrityError::UnauthorizedTargetPath { key_id: id_plugin, role: KeyRoles::WASM_PLUGIN, target_path: String::new() };
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty.clone()));
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, None, 500), Err(expected_empty.clone()));
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, Some(""), 500), Err(expected_empty.clone()));
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, Some("acme/app.wasm"), 500).unwrap(), plugin_kp.public_key());
+  assert_eq!(
+    store.resolve_key_for_role_opt_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, Some("other/app.wasm"), 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_plugin, role: KeyRoles::WASM_PLUGIN, target_path: "other/app.wasm".into() })
+  );
+
+  // Undelegated roles (CHECKPOINT, WITNESS) still pass in O(1) without a target path.
+  assert_eq!(store.resolve_key_for_role_at(&id_cp, KeyRoles::CHECKPOINT, 500).unwrap(), cp_kp.public_key());
+  assert_eq!(store.resolve_key_for_role_at(&id_wit, KeyRoles::WITNESS, 500).unwrap(), wit_kp.public_key());
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_cp, KeyRoles::CHECKPOINT, None, 500).unwrap(), cp_kp.public_key());
+  assert_eq!(store.resolve_key_for_role_opt_path_at(&id_wit, KeyRoles::WITNESS, None, 500).unwrap(), wit_kp.public_key());
+
+  // SignedEnvelope::verify_with_trust_store_for_role_and_path_at enforces active delegations.
+  let digest_fn = |ver: u16, kid: &Blake3Hash, body: &String| {
+    let mut h = blake3::Hasher::new();
+    h.update(&ver.to_le_bytes());
+    h.update(kid.as_bytes());
+    h.update(body.as_bytes());
+    Blake3Hash::from_bytes(*h.finalize().as_bytes())
+  };
+  let env = SignedEnvelope::sign_deterministic(plugin_kp.secret_key(), 1, "payload".to_owned(), digest_fn, b"test:ctx").unwrap();
+  assert_eq!(env.verify_with_trust_store_for_role_at(1, &store, KeyRoles::WASM_PLUGIN, 500, digest_fn, b"test:ctx", "env"), Err(expected_empty.clone()));
+  assert_eq!(env.verify_with_trust_store_for_role_and_path_at(1, &store, KeyRoles::WASM_PLUGIN, None, 500, digest_fn, b"test:ctx", "env"), Err(expected_empty.clone()));
+  assert_eq!(env.verify_with_trust_store_for_role_and_path_at(1, &store, KeyRoles::WASM_PLUGIN, Some(""), 500, digest_fn, b"test:ctx", "env"), Err(expected_empty.clone()));
+  assert_eq!(
+    env.verify_with_trust_store_for_role_and_path_at(1, &store, KeyRoles::WASM_PLUGIN, Some("other/app.wasm"), 500, digest_fn, b"test:ctx", "env"),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_plugin, role: KeyRoles::WASM_PLUGIN, target_path: "other/app.wasm".into() })
+  );
+  assert_eq!(env.verify_with_trust_store_for_role_and_path_at(1, &store, KeyRoles::WASM_PLUGIN, Some("acme/app.wasm"), 500, digest_fn, b"test:ctx", "env").unwrap(), id_plugin);
+
+  // Postcard round-trip, try_extend_from, and apply_signed_update_at all preserve delegated_roles_mask.
+  let rt = TrustStore::from_postcard(&store.to_postcard().unwrap()).unwrap();
+  assert_eq!(rt.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty.clone()));
+  assert_eq!(rt.resolve_key_for_role_at(&id_cp, KeyRoles::CHECKPOINT, 500).unwrap(), cp_kp.public_key());
+
+  let mut merged = TrustStore::new();
+  merged.try_extend_from(store.clone()).unwrap();
+  assert_eq!(merged.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty.clone()));
+
+  let mut base_for_update = TrustStore::new();
+  base_for_update.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 5_000, store.clone()).unwrap();
+  base_for_update.apply_signed_update_at(&update, 500).unwrap();
+  assert_eq!(base_for_update.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty.clone()));
+
+  // TrustStore::remove prunes the removed key ID from delegations so re-inserting it never restores stale path access.
+  assert!(store.remove(&id_plugin).is_some());
+  assert!(!store.delegations().iter().any(|d| d.authorizes_key(&id_plugin)));
+  store.insert_with_window_and_roles(plugin_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_plugin, KeyRoles::WASM_PLUGIN, "acme/app.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_plugin, role: KeyRoles::WASM_PLUGIN, target_path: "acme/app.wasm".into() })
+  );
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty.clone()));
+
+  // Removing or clearing delegations clears the cached mask so unscoped lookups succeed again.
+  assert!(store.remove_delegation("acme").is_some());
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500).unwrap(), plugin_kp.public_key());
+
+  store.add_delegation(PathDelegation::new("acme-2", KeyRoles::WASM_PLUGIN, vec![id_plugin], vec!["acme/*".into()], false).unwrap()).unwrap();
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500), Err(expected_empty));
+  store.clear_delegations();
+  assert_eq!(store.resolve_key_for_role_at(&id_plugin, KeyRoles::WASM_PLUGIN, 500).unwrap(), plugin_kp.public_key());
+}

@@ -873,6 +873,19 @@ fn days_from_civil_and_civil_from_days_round_trip() {
 }
 
 #[test]
+fn format_rfc3339_utc_epoch_leap_days_and_boundaries() {
+  use cordis_integrity::{days_from_civil, format_rfc3339_utc};
+
+  assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
+  assert_eq!(format_rfc3339_utc(86_399), "1970-01-01T23:59:59Z");
+  assert_eq!(format_rfc3339_utc(86_400), "1970-01-02T00:00:00Z");
+  assert_eq!(format_rfc3339_utc((days_from_civil(2000, 2, 29) as u64) * 86_400), "2000-02-29T00:00:00Z");
+  assert_eq!(format_rfc3339_utc((days_from_civil(2024, 2, 29) as u64) * 86_400 + 86_399), "2024-02-29T23:59:59Z");
+  assert_eq!(format_rfc3339_utc((days_from_civil(2100, 3, 1) as u64) * 86_400), "2100-03-01T00:00:00Z");
+  assert_eq!(format_rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+}
+
+#[test]
 fn find_byte_swar_all_offsets_and_edge_bytes() {
   use cordis_integrity::find_byte_swar;
 

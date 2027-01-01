@@ -518,8 +518,15 @@ impl<B> SignedEnvelope<B> {
   pub fn verify_with_trust_store_for_role_at(
     &self, expected_version: u16, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
   ) -> Result<Blake3Hash, IntegrityError> {
+    self.verify_with_trust_store_for_role_and_path_at(expected_version, store, required_role, None, now_unix_secs, payload_digest, ctx, label)
+  }
+  #[allow(clippy::too_many_arguments)]
+  pub fn verify_with_trust_store_for_role_and_path_at(
+    &self, expected_version: u16, store: &TrustStore, required_role: KeyRoles, target_path: Option<&str>, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash,
+    ctx: &[u8], label: &str,
+  ) -> Result<Blake3Hash, IntegrityError> {
     check_version(self.version, expected_version, label)?;
-    self.verify_resolved(store.resolve_key_for_role_at(&self.key_id, required_role, now_unix_secs)?, payload_digest, ctx)?;
+    self.verify_resolved(store.resolve_key_for_role_opt_path_at(&self.key_id, required_role, target_path, now_unix_secs)?, payload_digest, ctx)?;
     Ok(self.key_id)
   }
 }
