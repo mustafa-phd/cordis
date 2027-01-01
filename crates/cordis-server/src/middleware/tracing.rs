@@ -70,7 +70,7 @@ impl TracingConfig {
     self
   }
 }
-pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   let sa = || SchemaType::array(SchemaType::string()).build();
   SchemaType::object()

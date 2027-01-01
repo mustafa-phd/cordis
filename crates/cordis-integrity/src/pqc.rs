@@ -1,12 +1,14 @@
 //! Post-quantum signing (FIPS 204 ML-DSA-65), key encapsulation (FIPS 203 ML-KEM-768),
 //! and revocation-aware [`TrustStore`].
 
+#[path = "mldsa65_verify.rs"]
+mod mldsa65_verify;
+
 use crate::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_hex_array, decode_postcard_canonical_seed_with_limits, encode_hex_lower_stack, encode_postcard_bounded, is_lowercase_hex,
 };
-use crate::error::{ErrorSlot, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, check_limit, check_version, map_decode_err, slot_check, to_arr};
+use crate::error::{ErrorSlot, IntegrityError, check_limit, check_version, map_decode_err, slot_check, to_arr};
 use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
-use crate::mldsa65_verify::ExpandedVerifyKey;
 pub use crate::trust_store::{KeyRoles, RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStore, TrustStoreUpdate};
 use crate::trust_store::{MAX_C2SP_SIGNER_NAME_BYTES, validate_c2sp_signer_name};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -14,6 +16,7 @@ use fips203::ml_kem_768;
 use fips203::traits::{Decaps as KemDecaps, Encaps as KemEncaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer};
+use mldsa65_verify::ExpandedVerifyKey;
 use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -25,7 +28,7 @@ pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 pub const ML_DSA_65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
 pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 pub const ML_DSA_65_SEED_LEN: usize = 32;
-pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
+pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = 255;
 pub const ML_KEM_768_PUBLIC_KEY_LEN: usize = ml_kem_768::EK_LEN;
 pub const ML_KEM_768_SECRET_KEY_LEN: usize = ml_kem_768::DK_LEN;
 pub const ML_KEM_768_CIPHERTEXT_LEN: usize = ml_kem_768::CT_LEN;

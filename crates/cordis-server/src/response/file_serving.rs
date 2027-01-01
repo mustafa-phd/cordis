@@ -5,11 +5,12 @@
 //! confinement, range/freshness negotiation, and streaming semantics behind a
 //! narrow crate-internal API.
 
+use super::{FinalizedBody, Response};
 use crate::http::{append_vary_accept_encoding, format_http_date_hv, if_range_matches, is_fresh, sanitized_header_value};
-use crate::middleware::static_files::{DotfilesPolicy, mime_type_for_path, parse_single_byte_range};
-use crate::response::{FinalizedBody, Response};
-use crate::{Headers, NativeBytes, Request, Res, ServerError};
-use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats};
+use crate::middleware::static_files::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
+use crate::{Headers, HttpResponseData, NativeBytes, Request, Res, RouteNext, ServerError};
+use bytes::Bytes;
+use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, OpenedBody, ResolveAndOpenResult, StatOptions, Stats, glob::GlobMatcher};
 use futures_util::{Stream, StreamExt};
 use ntex::http::header::{self, HeaderName, HeaderValue};
 use std::borrow::{Borrow, Cow};
@@ -27,10 +28,10 @@ const NONE: usize = usize::MAX;
 // Path, segment, and error helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) struct SegBuf<'a>(crate::InlineBuf<&'a str, 16>);
+pub(super) struct SegBuf<'a>(crate::InlineBuf<&'a str, 16>);
 
 impl<'a> SegBuf<'a> {
-  pub(crate) fn from_rel_path(dec: &'a str) -> Self {
+  pub(super) fn from_rel_path(dec: &'a str) -> Self {
     let mut out = crate::InlineBuf::new("");
     for seg in dec.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".") {
       out.push(seg);
@@ -39,26 +40,26 @@ impl<'a> SegBuf<'a> {
   }
 
   #[inline]
-  pub(crate) fn as_slice(&self) -> &[&'a str] {
+  pub(super) fn as_slice(&self) -> &[&'a str] {
     self.0.as_slice()
   }
 }
 
-pub(crate) fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
+pub(super) fn decode_rel<'a>(s: &'a str) -> Option<Cow<'a, str>> {
   if s.contains('%') { cordis_fs::decode_percent_strict(s).map(Cow::Owned) } else { Some(Cow::Borrowed(s)) }
 }
 
-pub(crate) fn validate_rel_path(path: &str) -> Result<Cow<'_, str>, FsError> {
+pub(super) fn validate_rel_path(path: &str) -> Result<Cow<'_, str>, FsError> {
   let dec = decode_rel(path).ok_or_else(|| FsError::new(FsErrorCode::InvalidPath, None, "invalid percent-encoding"))?;
   ensure!(!dec.trim_start_matches('/').split('/').any(|s| s == ".." || s.contains(['\\', '\0'])), FsError::new(FsErrorCode::InvalidPath, None, "invalid path traversal"));
   Ok(dec)
 }
 
-pub(crate) fn dotfile_err(dotfiles: DotfilesPolicy) -> FsError {
+pub(super) fn dotfile_err(dotfiles: DotfilesPolicy) -> FsError {
   FsError::new(if dotfiles == DotfilesPolicy::Deny { FsErrorCode::PermissionDenied } else { FsErrorCode::NotFound }, None, "dotfile")
 }
 
-pub(crate) fn check_single_path_dotfiles(path: &str, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+pub(super) fn check_single_path_dotfiles(path: &str, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
   ensure!(dotfiles == DotfilesPolicy::Allow || !path.split('/').any(|s| s.len() > 1 && s.starts_with('.')), dotfile_err(dotfiles));
   Ok(())
 }
@@ -81,7 +82,7 @@ fn resolve_root_url(root: &str) -> Res<Url> {
   }
 }
 
-pub(crate) fn push_segments<S: AsRef<str>>(base: &Url, segs: &[S]) -> Result<Url, FsError> {
+pub(super) fn push_segments<S: AsRef<str>>(base: &Url, segs: &[S]) -> Result<Url, FsError> {
   let mut u = base.clone();
   if !segs.is_empty() {
     let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?;
@@ -96,7 +97,7 @@ pub(crate) fn push_segments<S: AsRef<str>>(base: &Url, segs: &[S]) -> Result<Url
   Ok(u)
 }
 
-pub(crate) fn fs_error_status(code: FsErrorCode) -> u16 {
+pub(super) fn fs_error_status(code: FsErrorCode) -> u16 {
   match code {
     FsErrorCode::NotFound => 404,
     FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => 403,
@@ -105,7 +106,7 @@ pub(crate) fn fs_error_status(code: FsErrorCode) -> u16 {
   }
 }
 
-pub(crate) async fn retry_fs_transient<T, Fut: Future<Output = Result<T, FsError>>>(mut f: impl FnMut() -> Fut) -> Result<T, FsError> {
+pub(super) async fn retry_fs_transient<T, Fut: Future<Output = Result<T, FsError>>>(mut f: impl FnMut() -> Fut) -> Result<T, FsError> {
   let mut attempt = 0u8;
   loop {
     match f().await {
@@ -126,26 +127,26 @@ fn build_precompressed_url(logical: &Url, ext: &str) -> Option<Url> {
   Some(u)
 }
 
-pub(crate) type ProbeMatch = (Url, ResolveAndOpenResult, Option<&'static str>);
+type ProbeMatch = (Url, ResolveAndOpenResult, Option<&'static str>);
 
-pub(crate) struct FileProbeBatch {
+pub(super) struct FileProbeBatch {
   probe_urls: Vec<Url>,
   logical_urls: Vec<Url>,
   meta: Vec<(usize, Option<&'static str>)>,
 }
 
 impl FileProbeBatch {
-  pub(crate) fn new() -> Self {
+  fn new() -> Self {
     Self { probe_urls: Vec::new(), logical_urls: Vec::new(), meta: Vec::new() }
   }
 
-  pub(crate) fn single(logical: Url, pre_encs: &[(&'static str, &'static str)]) -> Self {
+  pub(super) fn single(logical: Url, pre_encs: &[(&'static str, &'static str)]) -> Self {
     let mut batch = Self { probe_urls: Vec::with_capacity(pre_encs.len() + 1), logical_urls: Vec::with_capacity(1), meta: Vec::with_capacity(pre_encs.len() + 1) };
     batch.push_variants(logical, pre_encs);
     batch
   }
 
-  pub(crate) fn push_variants(&mut self, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
+  fn push_variants(&mut self, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
     let logical_idx = self.logical_urls.len();
     for &(enc, ext) in pre_encs {
       if let Some(u) = build_precompressed_url(&logical, ext) {
@@ -159,22 +160,22 @@ impl FileProbeBatch {
   }
 
   #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
+  fn is_empty(&self) -> bool {
     self.probe_urls.is_empty()
   }
 
   #[inline]
-  pub(crate) fn probe_urls(&self) -> &[Url] {
+  pub(super) fn probe_urls(&self) -> &[Url] {
     &self.probe_urls
   }
 
-  pub(crate) fn take_last_result(&mut self, results: &mut Vec<Result<ResolveAndOpenResult, FsError>>) -> Option<Result<ResolveAndOpenResult, FsError>> {
+  fn take_last_result(&mut self, results: &mut Vec<Result<ResolveAndOpenResult, FsError>>) -> Option<Result<ResolveAndOpenResult, FsError>> {
     let total = self.probe_urls.len();
     self.meta.pop();
     (results.len() >= total && total > 0).then(|| results.swap_remove(total - 1))
   }
 
-  pub(crate) fn select_match<E>(
+  pub(super) fn select_match<E>(
     mut self, results: Vec<Result<ResolveAndOpenResult, FsError>>, mut eval: impl FnMut(&Url, Option<&'static str>, Result<ResolveAndOpenResult, FsError>) -> Result<Option<ResolveAndOpenResult>, E>,
   ) -> Result<Option<ProbeMatch>, E> {
     for ((logical_idx, pre), res) in self.meta.into_iter().zip(results) {
@@ -206,19 +207,19 @@ struct RootValidation {
 
 /// A canonicalized, intercept-confined filesystem root validated for the current request.
 #[derive(Clone)]
-pub(crate) struct ConfinedRoot {
+pub(super) struct ConfinedRoot {
   root: Url,
   fs: Fs,
 }
 
 impl ConfinedRoot {
   #[inline]
-  pub(crate) fn root(&self) -> &Url {
+  pub(super) fn root(&self) -> &Url {
     &self.root
   }
 
   #[inline]
-  pub(crate) fn fs(&self) -> &Fs {
+  pub(super) fn fs(&self) -> &Fs {
     &self.fs
   }
 }
@@ -232,18 +233,18 @@ struct CachedConfinedRoot {
 }
 
 /// Per-instance confined-root cache used by static-file middleware.
-pub(crate) struct ConfinedRootCache {
+struct ConfinedRootCache {
   fs: Fs,
   raw_root: Url,
   entry: RwLock<Option<CachedConfinedRoot>>,
 }
 
 impl ConfinedRootCache {
-  pub(crate) fn new(fs: Fs, root: &str) -> Res<Self> {
+  fn new(fs: Fs, root: &str) -> Res<Self> {
     Ok(Self { fs, raw_root: resolve_root_url(root)?, entry: RwLock::new(None) })
   }
 
-  pub(crate) async fn resolve(&self) -> Result<ConfinedRoot, FsError> {
+  async fn resolve(&self) -> Result<ConfinedRoot, FsError> {
     let fs = &self.fs;
     let raw_root = &self.raw_root;
     let identity = fs.cache_identity();
@@ -597,7 +598,7 @@ async fn is_cached_root_valid(fs: &Fs, raw_root: &Url, v: &RootValidation) -> bo
   validation_permitted(fs, v) && validate_cached_root(fs, raw_root, v).await
 }
 
-pub(in crate::response) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Result<ConfinedRoot, FsError> {
+pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Result<ConfinedRoot, FsError> {
   let direct_key = root_str.contains("://") || std::path::Path::new(root_str).is_absolute();
   let initial_raw_root = if direct_key { None } else { Some(resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?) };
   let (fs_id, mount_gen) = fs.cache_identity();
@@ -682,7 +683,7 @@ fn negotiate_precompressed(header: &str) -> ([(&'static str, &'static str); 3], 
 
 fn format_etag<'a>(size: u64, mtime_ms: i64, pre: Option<&'static str>, buf: &'a mut [u8; 64]) -> &'a [u8] {
   let m = mtime_ms.max(0) as u64;
-  crate::fmt_stack(format_args!("W/\"{:x}-{m:x}{}{}\"", size, if pre.is_some() { "-" } else { "" }, pre.unwrap_or("")), buf)
+  crate::runtime::fmt_stack(format_args!("W/\"{:x}-{m:x}{}{}\"", size, if pre.is_some() { "-" } else { "" }, pre.unwrap_or("")), buf)
 }
 
 async fn drain_empty(strm: &mut cordis_fs::ByteStream) -> Result<(), FsError> {
@@ -767,7 +768,7 @@ fn apply_file_common_headers(
 }
 
 /// Request-scoped negotiation parameters and serving policy for file responses.
-pub(crate) struct FileRequest<'a> {
+pub(super) struct FileRequest<'a> {
   req_hdrs: Option<&'a Headers>,
   is_head: bool,
   pre_buf: [(&'static str, &'static str); 3],
@@ -780,7 +781,7 @@ pub(crate) struct FileRequest<'a> {
 }
 
 impl<'a> FileRequest<'a> {
-  pub(crate) fn new(req: Option<&'a Request>, precompressed: bool, etag: bool, last_modified: bool, accept_ranges: bool, content_type: Option<&'a str>) -> Self {
+  pub(super) fn new(req: Option<&'a Request>, precompressed: bool, etag: bool, last_modified: bool, accept_ranges: bool, content_type: Option<&'a str>) -> Self {
     let (req_hdrs, is_head) = req.map_or((None, false), |r| ((!r.headers().is_empty()).then_some(r.headers()), r.method() == "HEAD"));
     let (pre_buf, pre_len) = precompressed.then(|| req_hdrs.and_then(|h| h.get_ntex_joined(&header::ACCEPT_ENCODING)).map(|ae| negotiate_precompressed(&ae))).flatten().unwrap_or(([("", ""); 3], 0));
     let inline_limit = if is_head || req_hdrs.is_some_and(|h| h.contains_ntex(&header::IF_NONE_MATCH) || h.contains_ntex(&header::IF_MODIFIED_SINCE)) { 0 } else { INLINE_STATIC_LIMIT as usize };
@@ -788,16 +789,16 @@ impl<'a> FileRequest<'a> {
   }
 
   #[inline]
-  pub(crate) fn pre_encs(&self) -> &[(&'static str, &'static str)] {
+  pub(super) fn pre_encs(&self) -> &[(&'static str, &'static str)] {
     &self.pre_buf[..self.pre_len]
   }
 
   #[inline]
-  pub(crate) fn inline_limit(&self) -> usize {
+  pub(super) fn inline_limit(&self) -> usize {
     self.inline_limit
   }
 
-  pub(crate) async fn prepare(&self, fs: &Fs, logical: Url, canonical: Url, mut s: Stats, body: OpenedBody, pre: Option<&'static str>) -> Result<FileResponseOutcome, FsError> {
+  pub(super) async fn prepare(&self, fs: &Fs, logical: Url, canonical: Url, mut s: Stats, body: OpenedBody, pre: Option<&'static str>) -> Result<FileResponseOutcome, FsError> {
     let mut etag_buf = [0u8; 64];
     let etag_bytes = self.etag.then(|| format_etag(s.size, s.mtime_ms, pre, &mut etag_buf));
     let etag_str = etag_bytes.and_then(|b| std::str::from_utf8(b).ok());
@@ -859,10 +860,10 @@ enum FileResponseOutcomeInner {
 }
 
 /// Prepared outcome of opening and negotiating a static or single file response.
-pub(crate) struct FileResponseOutcome(FileResponseOutcomeInner);
+pub(super) struct FileResponseOutcome(FileResponseOutcomeInner);
 
 impl FileResponseOutcome {
-  pub(crate) fn apply(
+  pub(super) fn apply(
     self, res: &Response, accept_ranges: bool, precompressed: bool, cache_control: Option<&HeaderValue>, disposition: Option<HeaderValue>, custom_headers: &[(HeaderName, HeaderValue)],
   ) {
     match self.0 {
@@ -879,7 +880,7 @@ impl FileResponseOutcome {
         res.finish_with(
           |d| {
             d.set_status(416);
-            d.headers.set_str("content-range", std::str::from_utf8(crate::fmt_stack(format_args!("bytes */{total}"), &mut [0u8; 32])).unwrap_or("bytes */0"));
+            d.headers.set_str("content-range", std::str::from_utf8(crate::runtime::fmt_stack(format_args!("bytes */{total}"), &mut [0u8; 32])).unwrap_or("bytes */0"));
           },
           FinalizedBody::Empty,
         );
@@ -902,7 +903,7 @@ impl FileResponseOutcome {
             }
             if let Some((a, end)) = range {
               d.set_status(206);
-              if let Ok(hv) = HeaderValue::from_bytes(crate::fmt_stack(format_args!("bytes {a}-{end}/{total_size}"), &mut cr_buf)) {
+              if let Ok(hv) = HeaderValue::from_bytes(crate::runtime::fmt_stack(format_args!("bytes {a}-{end}/{total_size}"), &mut cr_buf)) {
                 d.headers.set_ntex_header(header::CONTENT_RANGE, hv);
               }
             } else if status != 200 {
@@ -916,24 +917,248 @@ impl FileResponseOutcome {
     }
   }
 
-  pub(in crate::response) fn set_content_type(&mut self, ct: String) {
+  pub(super) fn set_content_type(&mut self, ct: String) {
     if let FileResponseOutcomeInner::Body(ref mut b) = self.0 {
       b.content_type = sanitized_header_value(&ct).unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
       b.content_type_str = Cow::Owned(ct);
     }
   }
 
-  pub(in crate::response) fn content_type(&self) -> Option<&str> {
+  pub(super) fn content_type(&self) -> Option<&str> {
     match &self.0 {
       FileResponseOutcomeInner::Body(b) => Some(&b.content_type_str),
       _ => None,
     }
   }
 
-  pub(in crate::response) fn content_length(&self) -> Option<u64> {
+  pub(super) fn content_length(&self) -> Option<u64> {
     match &self.0 {
       FileResponseOutcomeInner::Body(b) => Some(b.content_length),
       _ => None,
+    }
+  }
+}
+
+struct ResolvedStaticFile {
+  logical: Url,
+  canonical: Url,
+  stats: Stats,
+  body: OpenedBody,
+  precompressed: Option<&'static str>,
+}
+
+enum StaticResolveOutcome {
+  File(Box<ResolvedStaticFile>),
+  RedirectDir,
+}
+
+/// Thin crate-internal facade used by `middleware::static_files`.
+pub(crate) struct StaticFileService {
+  root_cache: ConfinedRootCache,
+  prefix: String,
+  cfg: StaticConfig,
+  index_segs: Vec<Box<[Box<str>]>>,
+  extensions: Vec<Box<str>>,
+  spa_fallback: Option<(Box<[Box<str>]>, bool)>,
+  cache_control_hv: Option<HeaderValue>,
+  custom_headers: Vec<(HeaderName, HeaderValue)>,
+  excludes: GlobMatcher,
+  has_excludes: bool,
+}
+
+impl StaticFileService {
+  pub(crate) fn new(fs: Fs, cfg: StaticConfig, prefix: String) -> Res<Self> {
+    let root_cache = ConfinedRootCache::new(fs, &cfg.root)?;
+    let has_excludes = !cfg.exclude.is_empty();
+    let cache_control_hv = cfg.cache_control.then(|| HeaderValue::from_str(&format!("public, max-age={}{}", cfg.max_age, if cfg.immutable { ", immutable" } else { "" })).ok()).flatten();
+    let custom_headers =
+      cfg.headers.iter().filter_map(|(k, v)| cordis_http::is_valid_http_token(k).then(|| HeaderName::from_bytes(k.as_bytes()).ok().zip(sanitized_header_value(v))).flatten()).collect();
+    let index_segs = cfg.index.iter().map(|i| i.split('/').filter(|s| !s.is_empty()).map(Box::from).collect()).collect();
+    let extensions = cfg.extensions.iter().map(|x| Box::from(x.trim_start_matches('.'))).collect();
+    let spa_fallback = cfg.spa_fallback.as_deref().map(|fb| (fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").map(Box::from).collect(), fb.ends_with('/')));
+    Ok(Self { root_cache, prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, index_segs, extensions, spa_fallback, cache_control_hv, custom_headers, cfg })
+  }
+
+  pub(crate) async fn serve(&self, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
+    bail_if!(!matches!(req.method(), "GET" | "HEAD"), next.run().await);
+    let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
+    let reject = |s, next: RouteNext| async move { if self.cfg.fallthrough { next.run().await } else { empty(s) } };
+    let raw_path = req.path();
+    let sub_path = if self.prefix.is_empty() {
+      raw_path
+    } else if raw_path == self.prefix {
+      ""
+    } else {
+      let Some(rest) = raw_path.strip_prefix(&self.prefix).filter(|r| r.starts_with('/')) else { return next.run().await };
+      rest
+    };
+    let Ok(dec) = validate_rel_path(sub_path) else { return reject(400, next).await };
+    let seg_buf = SegBuf::from_rel_path(&dec);
+    let segs = seg_buf.as_slice();
+    if let Err(e) = check_segments_access(segs, &self.excludes, self.has_excludes, self.cfg.dotfiles) {
+      return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
+    }
+    let Ok(confined) = self.root_cache.resolve().await else { return empty(500) };
+    let file_req = FileRequest::new(Some(&req), self.cfg.precompressed, self.cfg.etag, self.cfg.last_modified, self.cfg.accept_ranges, None);
+    let rctx = StaticResolveCtx { st: self, confined: &confined, pre_encs: file_req.pre_encs(), inline_limit: file_req.inline_limit() };
+    let outcome = match retry_fs_transient(|| async {
+      match rctx.resolve(segs, raw_path.ends_with('/'), self.cfg.redirect && !raw_path.ends_with('/')).await? {
+        StaticResolveOutcome::RedirectDir => Ok(None),
+        StaticResolveOutcome::File(f) => file_req.prepare(confined.fs(), f.logical, f.canonical, f.stats, f.body, f.precompressed).await.map(Some),
+      }
+    })
+    .await
+    {
+      Ok(Some(outcome)) => outcome,
+      Ok(None) => {
+        let base = raw_path.trim_start_matches('/');
+        let loc = req.url().split_once('?').filter(|(_, q)| !q.is_empty()).map_or_else(|| format!("/{base}/"), |(_, q)| format!("/{base}/?{q}"));
+        res.finish_with(
+          |d| {
+            d.set_status(301);
+            d.headers.set_sanitized("location", &loc);
+          },
+          FinalizedBody::Empty,
+        );
+        return Ok(None);
+      }
+      Err(e) => {
+        bail_if!(e.code == FsErrorCode::NotFound && self.cfg.fallthrough, next.run().await);
+        return Ok(Some(HttpResponseData::new(fs_error_status(e.code), Bytes::new())));
+      }
+    };
+    outcome.apply(&res, self.cfg.accept_ranges, self.cfg.precompressed, self.cache_control_hv.as_ref(), None, &self.custom_headers);
+    Ok(None)
+  }
+}
+
+fn check_segments_access(segs: &[&str], excludes: &GlobMatcher, has_excludes: bool, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+  ensure!(dotfiles == DotfilesPolicy::Allow || !segs.iter().any(|s| s.starts_with('.')), dotfile_err(dotfiles));
+  let excluded = has_excludes
+    && excludes.is_match(
+      match segs {
+        [] => Cow::Borrowed(""),
+        [only] => Cow::Borrowed(*only),
+        _ => Cow::Owned(segs.join("/")),
+      }
+      .as_ref(),
+    );
+  ensure!(!excluded, FsError::new(FsErrorCode::NotFound, None, "excluded"));
+  Ok(())
+}
+
+struct StaticResolveCtx<'a> {
+  st: &'a StaticFileService,
+  confined: &'a ConfinedRoot,
+  pre_encs: &'a [(&'static str, &'static str)],
+  inline_limit: usize,
+}
+
+impl StaticResolveCtx<'_> {
+  fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
+    let (root_str, root_trimmed, err_excl) = (self.confined.root().as_str(), self.confined.root().as_str().trim_end_matches('/'), || FsError::new(FsErrorCode::NotFound, None, "excluded"));
+    for url in std::iter::once(logical).chain((canonical.as_str() != logical.as_str()).then_some(canonical)) {
+      let s = url.as_str();
+      if let Some(enc) = s.strip_prefix(root_str) {
+        let dec = decode_rel(enc).ok_or_else(err_excl)?;
+        if self.st.has_excludes {
+          let segs = SegBuf::from_rel_path(&dec);
+          check_segments_access(segs.as_slice(), &self.st.excludes, true, self.st.cfg.dotfiles)?;
+        } else {
+          check_single_path_dotfiles(&dec, self.st.cfg.dotfiles)?;
+        }
+      } else {
+        ensure!(s == root_trimmed, err_excl());
+        check_segments_access(&[], &self.st.excludes, self.st.has_excludes, self.st.cfg.dotfiles)?;
+      }
+    }
+    Ok(())
+  }
+
+  fn eval_probe_batch(&self, batch: FileProbeBatch, results: Vec<Result<ResolveAndOpenResult, FsError>>) -> Result<Option<StaticResolveOutcome>, FsError> {
+    let matched = batch.select_match(results, |logical, precompressed, res| match res {
+      Ok(r) if r.stats.entry_type == EntryType::File => match self.check_url_access(logical, &r.url) {
+        Ok(()) => Ok(Some(r)),
+        Err(e) if e.code == FsErrorCode::PermissionDenied => Err(e),
+        Err(_) => Ok(None),
+      },
+      Err(e)
+        if matches!(e.code, FsErrorCode::VersionMismatch | FsErrorCode::Busy)
+          || (precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)) =>
+      {
+        Err(e)
+      }
+      _ => Ok(None),
+    })?;
+    Ok(matched.map(|(logical, r, precompressed)| StaticResolveOutcome::File(Box::new(ResolvedStaticFile { logical, canonical: r.url, stats: r.stats, body: r.body, precompressed }))))
+  }
+
+  async fn probe_urls(&self, urls: impl IntoIterator<Item = Url>) -> Result<Option<StaticResolveOutcome>, FsError> {
+    let mut batch = FileProbeBatch::new();
+    urls.into_iter().for_each(|u| batch.push_variants(u, self.pre_encs));
+    bail_if!(batch.is_empty(), Ok(None));
+    let results = self.confined.fs().resolve_and_open_batch(batch.probe_urls(), StatOptions::default(), self.inline_limit).await?;
+    self.eval_probe_batch(batch, results)
+  }
+
+  async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<StaticResolveOutcome, FsError> {
+    match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
+      Err(e)
+        if e.code == FsErrorCode::NotFound
+          && let Some((ref spa_segs, ends_slash)) = self.st.spa_fallback =>
+      {
+        self.resolve_phase(spa_segs, ends_slash, false, true, false).await
+      }
+      other => other,
+    }
+  }
+
+  async fn resolve_phase<S: AsRef<str>>(&self, segs: &[S], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<StaticResolveOutcome, FsError> {
+    let (fs, root, not_found) = (self.confined.fs(), self.confined.root(), || FsError::new(FsErrorCode::NotFound, None, "not found"));
+    let t = push_segments(root, segs)?;
+    let (pre_batch, results, direct_res) = if !self.pre_encs.is_empty() && !segs.is_empty() && !ends_with_slash {
+      let mut batch = FileProbeBatch::single(t.clone(), self.pre_encs);
+      let mut results = fs.resolve_and_open_batch(batch.probe_urls(), StatOptions::default(), self.inline_limit).await?;
+      let direct_res = batch.take_last_result(&mut results).unwrap_or_else(|| Err(not_found()));
+      (batch, results, direct_res)
+    } else {
+      let mut results = fs.resolve_and_open_batch(std::slice::from_ref(&t), StatOptions::default(), self.inline_limit).await?;
+      let direct_res = results.pop().unwrap_or_else(|| Err(not_found()));
+      (FileProbeBatch::new(), results, direct_res)
+    };
+    match direct_res {
+      Ok(r) if r.stats.entry_type == EntryType::File => {
+        self.check_url_access(&t, &r.url)?;
+        Ok(
+          self
+            .eval_probe_batch(pre_batch, results)?
+            .unwrap_or_else(|| StaticResolveOutcome::File(Box::new(ResolvedStaticFile { logical: t, canonical: r.url, stats: r.stats, body: r.body, precompressed: None }))),
+        )
+      }
+      Ok(r) if r.stats.entry_type == EntryType::Directory => {
+        self.check_url_access(&t, &r.url)?;
+        bail_if!(allow_redirect, Ok(StaticResolveOutcome::RedirectDir));
+        if probe_index && let Some(found) = self.probe_urls(self.st.index_segs.iter().filter_map(|i| push_segments(&t, i).ok())).await? {
+          return Ok(found);
+        }
+        Err(not_found())
+      }
+      Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
+      Err(e) if e.code == FsErrorCode::NotFound => {
+        if let Some(found) = self.eval_probe_batch(pre_batch, results)? {
+          return Ok(found);
+        }
+        if probe_extensions && let Some((last, init)) = segs.split_last() {
+          let last = last.as_ref();
+          let base = if init.is_empty() { root.clone() } else { push_segments(root, init)? };
+          if let Some(found) = self.probe_urls(self.st.extensions.iter().filter_map(|x| push_segments(&base, &[format!("{last}.{x}")]).ok())).await? {
+            return Ok(found);
+          }
+        }
+        Err(e)
+      }
+      Err(e) => Err(e),
+      Ok(_) => Err(not_found()),
     }
   }
 }

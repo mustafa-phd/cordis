@@ -82,15 +82,6 @@ impl AttestationValue {
   pub fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
     if let Self::Object(o) = self { Some(o) } else { None }
   }
-
-  /// Converts a `serde_json::Value::Object` into a canonical `BTreeMap<String, AttestationValue>`,
-  /// rejecting non-object values, excessive nesting depth, and non-finite or unrepresentable JSON numbers.
-  pub fn try_from_json_object(value: serde_json::Value) -> Result<BTreeMap<String, Self>, IntegrityError> {
-    match value {
-      serde_json::Value::Object(map) => map.into_iter().map(|(k, v)| Ok((k, from_json_value_bounded(v, 0)?))).collect(),
-      _ => Err(ser_err("expected a JSON object for attestation parameters")),
-    }
-  }
 }
 
 macro_rules! impl_attestation_from {
@@ -127,77 +118,27 @@ fn depth_exceeded_err(max_depth: usize) -> IntegrityError {
   ser_err(format!("attestation value nesting depth exceeds maximum of {max_depth}"))
 }
 
-fn from_json_value_bounded(value: serde_json::Value, depth: usize) -> Result<AttestationValue, IntegrityError> {
-  match value {
-    serde_json::Value::Null => Ok(AttestationValue::Null),
-    serde_json::Value::Bool(b) => Ok(AttestationValue::Bool(b)),
-    serde_json::Value::Number(n) => {
-      if let Some(u) = n.as_u64() {
-        Ok(AttestationValue::Uint(u))
-      } else if let Some(i) = n.as_i64() {
-        Ok(AttestationValue::Int(i))
-      } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
-        Ok(AttestationValue::Float(f))
-      } else {
-        Err(ser_err(format!("unrepresentable JSON number in attestation value: {n}")))
+pub(super) fn check_value_depth(val: &AttestationValue, depth: usize, max_depth: usize) -> Result<(), IntegrityError> {
+  match val {
+    AttestationValue::Array(items) => {
+      if depth >= max_depth {
+        return Err(depth_exceeded_err(max_depth));
       }
-    }
-    serde_json::Value::String(s) => Ok(AttestationValue::String(s)),
-    serde_json::Value::Array(arr) => {
-      if depth >= MAX_ATTESTATION_VALUE_DEPTH {
-        return Err(depth_exceeded_err(MAX_ATTESTATION_VALUE_DEPTH));
+      for item in items {
+        check_value_depth(item, depth + 1, max_depth)?;
       }
-      arr.into_iter().map(|item| from_json_value_bounded(item, depth + 1)).collect::<Result<Vec<_>, _>>().map(AttestationValue::Array)
-    }
-    serde_json::Value::Object(map) => {
-      if depth >= MAX_ATTESTATION_VALUE_DEPTH {
-        return Err(depth_exceeded_err(MAX_ATTESTATION_VALUE_DEPTH));
-      }
-      map.into_iter().map(|(k, v)| Ok((k, from_json_value_bounded(v, depth + 1)?))).collect::<Result<BTreeMap<_, _>, _>>().map(AttestationValue::Object)
-    }
-  }
-}
-
-fn into_json_value_bounded(value: AttestationValue, depth: usize) -> Result<serde_json::Value, IntegrityError> {
-  match value {
-    AttestationValue::Null => Ok(serde_json::Value::Null),
-    AttestationValue::Bool(b) => Ok(serde_json::Value::Bool(b)),
-    AttestationValue::Int(i) => Ok(serde_json::Value::from(i)),
-    AttestationValue::Uint(u) => Ok(serde_json::Value::from(u)),
-    AttestationValue::Float(f) => serde_json::Number::from_f64(f).map(serde_json::Value::Number).ok_or_else(|| ser_err("non-finite float in attestation value")),
-    AttestationValue::String(s) => Ok(serde_json::Value::String(s)),
-    AttestationValue::Array(arr) => {
-      if depth >= MAX_ATTESTATION_VALUE_DEPTH {
-        return Err(depth_exceeded_err(MAX_ATTESTATION_VALUE_DEPTH));
-      }
-      arr.into_iter().map(|item| into_json_value_bounded(item, depth + 1)).collect::<Result<Vec<_>, _>>().map(serde_json::Value::Array)
+      Ok(())
     }
     AttestationValue::Object(map) => {
-      if depth >= MAX_ATTESTATION_VALUE_DEPTH {
-        return Err(depth_exceeded_err(MAX_ATTESTATION_VALUE_DEPTH));
+      if depth >= max_depth {
+        return Err(depth_exceeded_err(max_depth));
       }
-      let mut out = serde_json::Map::with_capacity(map.len());
-      for (k, v) in map {
-        out.insert(k, into_json_value_bounded(v, depth + 1)?);
+      for v in map.values() {
+        check_value_depth(v, depth + 1, max_depth)?;
       }
-      Ok(serde_json::Value::Object(out))
+      Ok(())
     }
-  }
-}
-
-impl TryFrom<serde_json::Value> for AttestationValue {
-  type Error = IntegrityError;
-
-  fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-    from_json_value_bounded(value, 0)
-  }
-}
-
-impl TryFrom<AttestationValue> for serde_json::Value {
-  type Error = IntegrityError;
-
-  fn try_from(value: AttestationValue) -> Result<Self, Self::Error> {
-    into_json_value_bounded(value, 0)
+    _ => Ok(()),
   }
 }
 
@@ -241,7 +182,7 @@ impl Serialize for AttestationValue {
   }
 }
 
-const DEFAULT_VALUE_LIMITS: MapLimits = MapLimits {
+pub(super) const DEFAULT_VALUE_LIMITS: MapLimits = MapLimits {
   max_entries: MAX_SLSA_PARAMETER_ENTRIES,
   max_key_bytes: MAX_SLSA_PARAMETER_KEY_BYTES,
   max_total_bytes: MAX_SLSA_PARAMETERS_BYTES,

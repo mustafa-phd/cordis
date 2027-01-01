@@ -23,8 +23,7 @@ macro_rules! bail_if {
 use bytes::Bytes;
 use cordis_http::HttpHeaders;
 use futures_util::Stream;
-use std::any::{Any, TypeId};
-use std::{collections::HashMap, pin::Pin, sync::Arc};
+use std::pin::Pin;
 macro_rules! impl_from {
   ($($src:ty => $dst:ty : |$v:ident| $body:expr);* $(;)?) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })* };
 }
@@ -50,10 +49,32 @@ pub mod extract;
 pub mod http;
 pub mod middleware;
 pub mod protocol;
-mod request;
-mod response;
+#[path = "."]
+mod runtime {
+  use std::any::{Any, TypeId};
+  use std::collections::HashMap;
+  use std::sync::Arc;
+
+  pub(super) mod request;
+  pub(super) mod response;
+  #[cfg(not(target_arch = "wasm32"))]
+  pub mod server;
+
+  pub(in crate::runtime) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
+    map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(in crate::runtime) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [u8; N]) -> &[u8] {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{val}");
+    let n = cur.position() as usize;
+    &buf[..n]
+  }
+}
 #[cfg(not(target_arch = "wasm32"))]
-pub mod server;
+pub use runtime::server;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 pub mod tls;
 pub mod wasm;
@@ -62,9 +83,6 @@ pub type Headers = HttpHeaders;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Send>>;
-pub(crate) fn downcast_arc<T: Send + Sync + 'static>(map: &HashMap<TypeId, Arc<dyn Any + Send + Sync>>) -> Option<Arc<T>> {
-  map.get(&TypeId::of::<T>()).and_then(|v| Arc::clone(v).downcast::<T>().ok())
-}
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) enum InlineBuf<T, const N: usize> {
   Inline([T; N], usize),
@@ -138,15 +156,6 @@ impl<T, const N: usize> InlineBuf<T, N> {
     }
   }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn fmt_stack<const N: usize>(val: impl std::fmt::Display, buf: &mut [u8; N]) -> &[u8] {
-  use std::io::Write;
-  let mut cur = std::io::Cursor::new(&mut buf[..]);
-  let _ = write!(cur, "{val}");
-  let n = cur.position() as usize;
-  &buf[..n]
-}
 pub use events::*;
 pub use extract::{ClientIp, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, MatchedPath, Method, Path, Query, RawQuery, Scheme, State, Uri};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
@@ -167,14 +176,14 @@ pub use middleware::rate_limit::{self, KeyExtractor};
 pub use middleware::static_files;
 pub use middleware::tracing;
 pub use protocol::*;
-pub use request::{Request, RouteParams, RoutePath};
+pub use runtime::request::{Request, RouteParams, RoutePath};
 #[cfg(feature = "json")]
-pub use response::Json;
+pub use runtime::response::Json;
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub use response::NamedFile;
+pub use runtime::response::NamedFile;
 #[cfg(feature = "static-files")]
-pub use response::SendFileOptions;
-pub use response::{
+pub use runtime::response::SendFileOptions;
+pub use runtime::response::{
   AppendHeaders, ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, IntoResponseParts, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseParts,
   ResponseRef, ResponseTrailers, Text,
 };
@@ -217,20 +226,10 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("request_id_header", s().optional(), None),
       ("error_format", SchemaType::one_of(["Legacy", "ProblemDetails"]), None),
       ("expose_internal_errors", SchemaType::boolean(), Some("Include internal error details in HTTP 500 responses")),
-      #[cfg(feature = "forwarded")]
-      ("trust_proxy", middleware::forwarded::trust_proxy_schema(), Some("Trusted reverse proxy configuration")),
-      #[cfg(feature = "acl")]
-      ("acl", middleware::acl::config_schema().optional(), Some("Host access control list middleware configuration")),
-      #[cfg(feature = "cors")]
-      ("cors", middleware::cors::config_schema().optional(), Some("Cross-Origin Resource Sharing middleware configuration")),
-      #[cfg(feature = "rate-limit")]
-      ("rate_limit", middleware::rate_limit::config_schema().optional(), Some("In-memory sliding-window rate limiter middleware configuration")),
-      #[cfg(feature = "static-files")]
-      ("static_files", middleware::static_files::config_schema().optional(), Some("Static file serving middleware configuration (object or list)")),
-      ("tracing", middleware::tracing::config_schema().optional(), Some("Structured HTTP request/response tracing middleware configuration")),
     ] {
       b = desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description);
     }
+    b = middleware::add_config_schema_fields(b);
     ["keep_alive_ms", "client_request_timeout_ms", "request_timeout_ms", "max_connections", "max_header_bytes"].into_iter().fold(b, |b, k| b.field(k, u0(), false)).build()
   });
   &SCHEMA

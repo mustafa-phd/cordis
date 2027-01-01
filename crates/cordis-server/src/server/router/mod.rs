@@ -1,9 +1,10 @@
 mod radix;
+pub(in crate::runtime) use radix::NamedRouteIndex;
 pub use radix::UrlParam;
+pub(crate) use radix::prefix_from_path;
 use radix::*;
-pub(crate) use radix::{NamedRouteIndex, prefix_from_path};
 
-use crate::request::{MatchedParams, ParamSchema};
+use crate::runtime::request::{MatchedParams, ParamSchema};
 use crate::{Res, RoutePath, protocol};
 use cordis_core::FastBuildHasher;
 use std::borrow::Cow;

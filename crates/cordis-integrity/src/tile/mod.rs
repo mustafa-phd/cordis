@@ -1,11 +1,11 @@
 //! C2SP `tlog-tiles` height-8 Merkle tile storage (`MemoryTileStore` and `PosixTileStore`).
 
+use super::ledger::{DEFAULT_LEDGER_MAX_KIND_BYTES, LedgerEntry};
 use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, StackOrVecBuf, StackOrVecFlavor, decode_postcard_with_limits, encode_postcard_bounded, postcard_varint_len};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, map_decode_err, map_encode_bounded_err, ser_err};
 use crate::fxhash::FxHashMap;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher};
 use crate::inline_map::InlineMap;
-use crate::ledger::{DEFAULT_LEDGER_MAX_KIND_BYTES, LedgerEntry};
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -476,7 +476,7 @@ mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod posix;
 mod reader;
-pub(crate) use ledger_store::{HashTileIndex, LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
+pub(in crate::transparency) use ledger_store::{LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
 pub use ledger_store::{tile_consistency_proof, tile_inclusion_proof, tile_merkle_root};
 use memory::MemoryLevels;
 pub use memory::MemoryTileStore;

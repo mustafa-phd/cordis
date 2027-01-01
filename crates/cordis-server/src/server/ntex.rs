@@ -1,7 +1,7 @@
 use super::dispatch::{check_early_reject, early_response, execute_http_pipeline_with_snap, single_content_length};
 use super::{DispatchSnapshot, Res, ServerState};
-use crate::request::{IncomingBody, Request, payload_too_large};
-use crate::response::{FinalizedBody, HttpResponseData, ResponseTrailers};
+use crate::runtime::request::{IncomingBody, Request, payload_too_large};
+use crate::runtime::response::{FinalizedBody, HttpResponseData, ResponseTrailers};
 use crate::{Headers, NativeBytes, ServerError};
 use bytes::Bytes;
 use cordis_core::FastBuildHasher;
@@ -166,7 +166,7 @@ async fn drain_promoted_payload(pre: [Option<NativeBytes>; 2], mut payload: ntex
     permit.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}"))));
   }
 }
-pub(crate) struct NtexPayloadHandle {
+pub(in crate::runtime) struct NtexPayloadHandle {
   owner: ThreadId,
   id: u64,
   bridge: Arc<PayloadBridge>,
@@ -198,10 +198,10 @@ impl NtexPayloadHandle {
   fn into_state(mut self) -> SlabStreamState {
     if current_thread_id() == self.owner { SlabStreamState::Local(self) } else { SlabStreamState::Promoted(self.promote()) }
   }
-  pub(crate) fn into_stream(self, limit: Option<usize>) -> impl Stream<Item = Res<Bytes>> + Send + Unpin + 'static {
+  pub(in crate::runtime) fn into_stream(self, limit: Option<usize>) -> impl Stream<Item = Res<Bytes>> + Send + Unpin + 'static {
     SlabPayloadStream { state: self.into_state(), limit, seen: 0 }
   }
-  pub(crate) fn read_all(self, limit: Option<usize>) -> impl Future<Output = Res<Bytes>> + Send + 'static {
+  pub(in crate::runtime) fn read_all(self, limit: Option<usize>) -> impl Future<Output = Res<Bytes>> + Send + 'static {
     SlabReadAll { state: self.into_state(), limit, acc: cordis_http::ChunkBatch::default() }
   }
 }
@@ -399,7 +399,7 @@ impl<S: Stream<Item = Res<NativeBytes>> + Unpin> Stream for ChunkedTrailerStream
         Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
         Poll::Ready(Some(Ok(chunk))) => {
           let mut hdr_buf = [0u8; 18];
-          let hdr = crate::fmt_stack(format_args!("{:x}\r\n", chunk.len()), &mut hdr_buf);
+          let hdr = crate::runtime::fmt_stack(format_args!("{:x}\r\n", chunk.len()), &mut hdr_buf);
           if chunk.len() <= 4096 {
             let need = hdr.len() + chunk.len() + 2;
             if this.scratch.capacity() < need {

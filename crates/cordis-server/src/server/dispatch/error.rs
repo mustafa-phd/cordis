@@ -1,7 +1,7 @@
 use super::super::{DispatchSnapshot, ServerState};
 use super::timeout::{deadline_expired, with_deadline};
-use crate::request::Request;
-use crate::response::{FinalizedBody, Response};
+use crate::runtime::request::Request;
+use crate::runtime::response::{FinalizedBody, Response};
 use crate::{Headers, NativeBytes, events::*, protocol::*};
 use futures_util::FutureExt;
 use ntex::http::header::{self, HeaderValue};
@@ -48,7 +48,7 @@ fn write_error_body(format: ErrorFormat, status: u16, message: &str, code: Optio
   }
   fn encode<T: serde::Serialize>(body: &T, #[cfg_attr(not(feature = "json"), allow(unused_variables))] json_ct: &'static str) -> (NativeBytes, HeaderValue) {
     #[cfg(feature = "json")]
-    return (NativeBytes::from(serde_json::to_vec(body).unwrap_or_default()), HeaderValue::from_static(json_ct));
+    return (NativeBytes::from(crate::http::json::to_vec(body).unwrap_or_default()), HeaderValue::from_static(json_ct));
     #[cfg(not(feature = "json"))]
     (NativeBytes::from(cordis_integrity::codec::encode_postcard(body).unwrap_or_default()), HeaderValue::from_static(POSTCARD_CONTENT_TYPE))
   }

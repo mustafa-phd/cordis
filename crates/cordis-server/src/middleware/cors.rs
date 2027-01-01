@@ -38,7 +38,7 @@ impl Default for CorsConfig {
     }
   }
 }
-pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   let s = SchemaType::string;
   let b = SchemaType::boolean;
@@ -276,7 +276,10 @@ mod native {
         let _ = if short_circuit {
           p.res.finish_with(
             |d| {
-              d.set_status(cfg.options_success_status);
+              if d.status != cfg.options_success_status {
+                d.status = cfg.options_success_status;
+                d.status_text = None;
+              }
               apply(&mut d.headers);
             },
             crate::FinalizedBody::Empty,

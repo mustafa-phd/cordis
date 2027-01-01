@@ -1,4 +1,4 @@
-use crate::request::{MatchedParams, ParamSchema, RoutePath};
+use crate::runtime::request::{MatchedParams, ParamSchema, RoutePath};
 use crate::{Res, ServerError, http};
 use cordis_core::FastBuildHasher;
 use cordis_integrity::find_byte_swar as find_byte;
@@ -733,14 +733,14 @@ fn render_route_template<'a>(segs: &[ParsedSeg], route_name: &str, find: impl Fn
 }
 pub(super) type NamedTemplate = Arc<[ParsedSeg]>;
 #[derive(Clone, Default)]
-pub(crate) struct NamedRouteIndex {
+pub(in crate::runtime) struct NamedRouteIndex {
   pub(super) by_name: RouteMap<Box<str>, NamedTemplate>,
 }
 impl NamedRouteIndex {
-  pub(crate) fn unknown_route_err(name: &str) -> ServerError {
+  pub(in crate::runtime) fn unknown_route_err(name: &str) -> ServerError {
     ServerError::not_found(format!("unknown route name: '{name}'")).with_code("UNKNOWN_ROUTE")
   }
-  pub(crate) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
+  pub(in crate::runtime) fn url_for<I: IntoIterator<Item = P>, P: UrlParam>(&self, name: &str, params: I) -> Res<String> {
     let tmpl = self.by_name.get(name).ok_or_else(|| Self::unknown_route_err(name))?;
     let mut buf = crate::InlineBuf::<Option<P>, 8>::new_none();
     for p in params {

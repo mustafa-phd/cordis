@@ -1,17 +1,19 @@
 mod body;
 mod file;
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub(crate) mod file_serving;
+mod file_serving;
 mod into;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use body::ExactLengthStream;
+pub(in crate::runtime) use body::ExactLengthStream;
 pub use body::{FinalizedBody, ResponseInfo, ResponseRef, ResponseTrailers};
 #[cfg(feature = "static-files")]
 pub use file::SendFileOptions;
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
 pub use file::native::NamedFile;
 pub use file::{ContentDisposition, DispositionType};
+#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
+pub(crate) use file_serving::StaticFileService;
 #[cfg(feature = "json")]
 pub use into::Json;
 pub use into::{AppendHeaders, Html, IntoResponse, IntoResponseParts, Postcard, Redirect, ResponseParts, Text};
@@ -59,7 +61,7 @@ fn set_static_ct(h: &mut Headers, ct: StaticCt, overwrite: bool) {
   }
 }
 
-pub(crate) fn sanitize_status_text(raw: String) -> Option<String> {
+pub(in crate::runtime) fn sanitize_status_text(raw: String) -> Option<String> {
   let val = match cordis_http::sanitize_header_value(&raw) {
     Cow::Borrowed(_) => raw,
     Cow::Owned(s) => s,
@@ -100,7 +102,7 @@ impl HttpResponseData {
 
   #[cfg(feature = "json")]
   pub fn json<T: Serialize + ?Sized>(status: u16, value: &T) -> Res<Self> {
-    let mut r = Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?);
+    let mut r = Self::new(status, crate::http::json::to_vec(value)?);
     set_static_ct(&mut r.headers, CT_JSON, true);
     Ok(r)
   }
@@ -119,7 +121,7 @@ impl HttpResponseData {
     ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR)
   }
 
-  pub(crate) fn set_status(&mut self, status: u16) {
+  pub(in crate::runtime) fn set_status(&mut self, status: u16) {
     if self.status != status {
       self.status_text = None;
     }
@@ -375,11 +377,11 @@ impl Response {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let mut w = NativeBytesWriter(ntex::util::BytesMut::with_capacity(128));
-      serde_json::to_writer(&mut w, v).map_err(|e| ServerError::internal(e.to_string()))?;
+      crate::http::json::to_writer(&mut w, v)?;
       Ok(self.finish_with(|d| set_static_ct(&mut d.headers, CT_JSON, true), FinalizedBody::from_native_bytes(w.0.freeze())))
     }
     #[cfg(target_arch = "wasm32")]
-    Ok(self.finish_with_ct(CT_JSON, true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?))
+    Ok(self.finish_with_ct(CT_JSON, true, crate::http::json::to_vec(v)?))
   }
 
   pub fn redirect_with_status(&self, status: u16, location: impl AsRef<str>) -> Res<&Self> {
@@ -397,7 +399,7 @@ impl Response {
     ))
   }
 
-  pub(crate) fn apply_data(&self, d: HttpResponseData) {
+  pub(in crate::runtime) fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
       dst.set_status(d.status);
       dst.status_text = d.status_text.or_else(|| dst.status_text.take());
@@ -426,7 +428,7 @@ impl Response {
     self
   }
 
-  pub(crate) fn reset_for_error(&self) {
+  pub(in crate::runtime) fn reset_for_error(&self) {
     const KEEP: &[&str] = &[
       "access-control-allow-origin", "access-control-allow-credentials", "access-control-expose-headers", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age",
       "vary",
@@ -440,7 +442,7 @@ impl Response {
   }
 
   #[inline]
-  pub(crate) fn into_data(self) -> HttpResponseData {
+  pub(in crate::runtime) fn into_data(self) -> HttpResponseData {
     Arc::try_unwrap(self.slot).map_or_else(
       |a| {
         let mut g = lock(&a.inner);

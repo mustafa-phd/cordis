@@ -7,8 +7,8 @@ use super::router::RouteLookup;
 use super::{ActiveGuard, DispatchSnapshot, Res, RouteEntry, RouteNext, RouteNextState, RouteOut, ServerState, run_on_send_hooks, run_pre_handlers};
 #[cfg(feature = "compression")]
 use crate::http::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, apply_compression_headers, select_compression};
-use crate::request::{MatchedParams, Request, RouteStep};
-use crate::response::{FinalizedBody, HttpResponseData, Response, ResponseInfo, ResponseRef};
+use crate::runtime::request::{MatchedParams, Request, RouteStep};
+use crate::runtime::response::{FinalizedBody, HttpResponseData, Response, ResponseInfo, ResponseRef};
 use crate::{Headers, events::*, protocol::*};
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -81,7 +81,7 @@ fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>)
 }
 
 #[inline(always)]
-fn apply_route_request_overrides<'a>(req: &'a Request, state: &ServerState, options: &RouteOptions) -> crate::request::RequestOverrideGuard<'a> {
+fn apply_route_request_overrides<'a>(req: &'a Request, state: &ServerState, options: &RouteOptions) -> crate::runtime::request::RequestOverrideGuard<'a> {
   req.override_guard(
     options.body_limit.unwrap_or(state.config.body_limit),
     #[cfg(feature = "compression")]
@@ -191,7 +191,7 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
         FinalizedBody::Stream { stream, content_length } => {
           let len = content_length.or_else(|| single_content_length(&data.headers));
           let stream = match len {
-            Some(n) => Box::pin(crate::response::ExactLengthStream::new(stream, n)) as crate::BoxByteStream,
+            Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)) as crate::BoxByteStream,
             None => stream,
           };
           data.body = FinalizedBody::Stream { stream, content_length: len };
@@ -199,7 +199,7 @@ pub(super) async fn execute_http_pipeline_with_snap(state: &Arc<ServerState>, sn
         FinalizedBody::NativeStream { stream, content_length } => {
           let len = content_length.or_else(|| single_content_length(&data.headers));
           let stream = match len {
-            Some(n) => Box::pin(crate::response::ExactLengthStream::new(stream, n)) as crate::BoxNativeByteStream,
+            Some(n) => Box::pin(crate::runtime::response::ExactLengthStream::new(stream, n)) as crate::BoxNativeByteStream,
             None => stream,
           };
           data.body = FinalizedBody::NativeStream { stream, content_length: len };

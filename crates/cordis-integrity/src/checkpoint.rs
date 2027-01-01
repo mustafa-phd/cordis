@@ -1,3 +1,4 @@
+use super::ledger::IntegrityLedger;
 use crate::codec::{
   DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_prefix, decode_postcard_canonical_seed_with_limits, encode_hex_lower_stack, encode_postcard_into_bounded,
 };
@@ -6,7 +7,6 @@ use crate::error::{
 };
 use crate::fxhash::FxHashSet;
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
-use crate::ledger::IntegrityLedger;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof};
 #[cfg(feature = "c2sp")]
 use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
@@ -69,12 +69,12 @@ mod c2sp_wire {
 #[cfg(feature = "c2sp")]
 use c2sp_wire::{C2SP_COSIG_PAYLOAD_LEN, C2SP_SIG_PREFIX, MAX_C2SP_CANDIDATE_SIGNATURES, MAX_C2SP_SIGNATURE_LINES, WITNESS_TIMESTAMP_LEN, decode_b64_into, parse_c2sp_ext_line, write_c2sp_sig_line};
 #[cfg(feature = "c2sp")]
-pub(crate) fn decode_b64_hash(s: &str, err_label: &str) -> Result<Blake3Hash, IntegrityError> {
+pub(in crate::transparency) fn decode_b64_hash(s: &str, err_label: &str) -> Result<Blake3Hash, IntegrityError> {
   let (mut buf, mut heap) = ([0u8; crate::hash::BLAKE3_HASH_LEN + 3], Vec::new());
   Blake3Hash::try_from_slice(decode_b64_into(s, &mut buf, &mut heap, err_label)?)
 }
 #[cfg(feature = "c2sp")]
-pub(crate) fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, IntegrityError> {
+pub(in crate::transparency) fn parse_canonical_u64(s: &str, label: &str) -> Result<u64, IntegrityError> {
   (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))).then_some(()).ok_or_else(|| ser_err(format!("invalid C2SP {label}: {s:?}")))?;
   s.parse::<u64>().map_err(|e| ser_err(format!("invalid C2SP {label}: {e}")))
 }
@@ -112,7 +112,7 @@ impl WitnessCosignature {
   pub fn signing_message(timestamp: u64, checkpoint_body: &str) -> String {
     format!("cosignature/v1\ntime {timestamp}\n{checkpoint_body}")
   }
-  pub(crate) fn sign_body_with(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint_body: &str, deterministic: bool) -> Result<Self, IntegrityError> {
+  pub(in crate::transparency) fn sign_body_with(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint_body: &str, deterministic: bool) -> Result<Self, IntegrityError> {
     let signer_name = signer_name.into();
     validate_c2sp_signer_name(&signer_name)?;
     let msg = Self::signing_message(timestamp, checkpoint_body);
@@ -120,7 +120,7 @@ impl WitnessCosignature {
     let [b0, b1, b2, b3, ..] = *id.as_bytes();
     Ok(Self { signer_name, key_hash: [b0, b1, b2, b3], timestamp, signature })
   }
-  pub(crate) fn sign_with(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint: &LedgerCheckpoint, deterministic: bool) -> Result<Self, IntegrityError> {
+  fn sign_with(sk: &MlDsa65SecretKey, signer_name: impl Into<String>, timestamp: u64, checkpoint: &LedgerCheckpoint, deterministic: bool) -> Result<Self, IntegrityError> {
     Self::sign_body_with(sk, signer_name, timestamp, &checkpoint.to_c2sp_body()?, deterministic)
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -224,7 +224,7 @@ impl<'a> VerifyPolicy<'a> {
 fn validate_origin_len(len: usize) -> Result<(), IntegrityError> {
   check_bounded_str(len, MAX_LEDGER_ORIGIN_BYTES, "ledger checkpoint origin bytes", Some("ledger checkpoint origin cannot be empty"))
 }
-pub(crate) fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
+pub(in crate::transparency) fn validate_c2sp_origin(origin: &str) -> Result<(), IntegrityError> {
   validate_origin_len(origin.len())?;
   (!origin.chars().any(|c| c == '\0' || c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')))
     .then_some(())
@@ -423,7 +423,7 @@ impl LedgerCheckpoint {
     write_c2sp_sig_line(out, signer_name, &raw_sig)
   }
   #[cfg(feature = "c2sp")]
-  pub(crate) fn to_c2sp_note_with_body_and_cosig_line(&self, body: &str, signer_name: &str, cosig_line: &str) -> Result<String, IntegrityError> {
+  pub(in crate::transparency) fn to_c2sp_note_with_body_and_cosig_line(&self, body: &str, signer_name: &str, cosig_line: &str) -> Result<String, IntegrityError> {
     self.ensure_normalized()?;
     validate_c2sp_signer_name(signer_name)?;
     let mut note = String::with_capacity((body.len() + 1 + signer_name.len() + 4500 + cosig_line.len()).min(DEFAULT_MAX_POSTCARD_BYTES));

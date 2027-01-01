@@ -74,7 +74,7 @@ impl DsseEnvelope {
 
   fn sign_statement_with<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>, deterministic: bool) -> Result<Self, IntegrityError> {
     statement.validate()?;
-    let payload = serde_json::to_vec(statement).map_err(ser_err)?;
+    let payload = super::json::to_vec(statement)?;
     Self::sign_with(sk, IN_TOTO_PAYLOAD_TYPE.to_owned(), &payload, deterministic)
   }
 
@@ -103,14 +103,11 @@ impl DsseEnvelope {
 
   pub fn to_json(&self) -> Result<String, IntegrityError> {
     self.validate_bounds()?;
-    let json = serde_json::to_string(self).map_err(ser_err)?;
-    check_limit(json.len(), MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
-    Ok(json)
+    super::json::to_string_bounded(self, MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")
   }
 
   pub fn from_json(json: &str) -> Result<Self, IntegrityError> {
-    check_limit(json.len(), MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
-    let env: Self = serde_json::from_str(json).map_err(ser_err)?;
+    let env: Self = super::json::from_str_bounded(json, MAX_DSSE_ENVELOPE_BYTES, "DSSE envelope bytes")?;
     env.validate_bounds()?;
     let _ = validate_standard_base64(&env.payload, MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes", "DSSE payload")?;
     Ok(env)
@@ -132,8 +129,7 @@ impl DsseEnvelope {
 
   fn decode_statement_bytes<P: DeserializeOwned>(payload_type: &str, payload: &[u8]) -> Result<InTotoStatement<P>, IntegrityError> {
     Self::check_in_toto_payload_type(payload_type)?;
-    check_limit(payload.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
-    let stmt: InTotoStatement<P> = serde_json::from_slice(payload).map_err(ser_err)?;
+    let stmt: InTotoStatement<P> = super::json::from_slice_bounded(payload, MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
     stmt.validate()?;
     Ok(stmt)
   }

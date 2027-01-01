@@ -2,6 +2,8 @@ pub mod accept;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod compression;
 pub mod cookie;
+#[cfg(feature = "json")]
+pub(crate) mod json;
 pub mod sse;
 use crate::Headers;
 

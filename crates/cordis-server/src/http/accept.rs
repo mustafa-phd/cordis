@@ -259,7 +259,7 @@ mod enc {
     }
   }
   #[inline]
-  fn score_known_encodings(header: &str) -> ([Option<u16>; 4], u16) {
+  pub(super) fn score_known_encodings(header: &str) -> ([Option<u16>; 4], u16) {
     let (mut scores, mut wc) = ([None::<u16>; 4], 0u16);
     for item in header.split(',') {
       let (k, r) = item.split_once(';').unwrap_or((item, ""));
@@ -277,11 +277,6 @@ mod enc {
       }
     }
     (scores, wc)
-  }
-  #[cfg(feature = "static-files")]
-  pub(crate) fn encoding_q_triple(header: &str) -> (u16, u16, u16) {
-    let (s, wc) = score_known_encodings(header);
-    (s[0].unwrap_or(wc), s[1].unwrap_or(wc), s[2].unwrap_or(wc))
   }
   #[cfg(feature = "compression")]
   #[inline]
@@ -311,6 +306,9 @@ mod enc {
   }
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub(crate) use enc::encoding_q_triple;
+pub(crate) fn encoding_q_triple(header: &str) -> (u16, u16, u16) {
+  let (s, wc) = enc::score_known_encodings(header);
+  (s[0].unwrap_or(wc), s[1].unwrap_or(wc), s[2].unwrap_or(wc))
+}
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub(super) use enc::negotiate_compression_encoding;

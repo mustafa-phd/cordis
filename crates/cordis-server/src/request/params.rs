@@ -20,14 +20,14 @@ impl ParamVal {
     }
   }
 }
-pub(crate) struct ParamSchema {
+pub(in crate::runtime) struct ParamSchema {
   names: Box<[Box<str>]>,
   wildcard_name: Option<Box<str>>,
   has_dup_names: bool,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl ParamSchema {
-  pub(crate) fn new(names: Box<[Box<str>]>, wildcard_name: Option<Box<str>>) -> Self {
+  pub(in crate::runtime) fn new(names: Box<[Box<str>]>, wildcard_name: Option<Box<str>>) -> Self {
     let has_dup_names = (0..names.len()).any(|i| names[i + 1..].iter().any(|p| p == &names[i]));
     Self { names, wildcard_name, has_dup_names }
   }
@@ -73,7 +73,7 @@ impl MatchedVals {
     self.wildcard.as_ref().map(|w| w.as_str(path))
   }
 }
-pub(crate) struct MatchedParams {
+pub(in crate::runtime) struct MatchedParams {
   schema: Arc<ParamSchema>,
   vals: MatchedVals,
   pub(super) materialized: OnceLock<Box<RouteParams>>,
@@ -92,7 +92,7 @@ impl MatchedParams {
     (ptr >= base && end <= base.saturating_add(full_path.len())).then(|| Some((u32::try_from(ptr - base).ok()?, u32::try_from(end - base).ok()?))).flatten()
   }
   #[inline]
-  pub(crate) fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
+  pub(in crate::runtime) fn build<'a>(full_path: &'a str, schema: &Arc<ParamSchema>, vals: &[&'a str], wc: Option<Cow<'a, str>>) -> Self {
     let count = schema.names.len().min(vals.len());
     let to_val = |s: Cow<'_, str>| match s {
       Cow::Borrowed("") => ParamVal::Slice(0, 0),
@@ -136,7 +136,7 @@ impl MatchedParams {
   }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RoutePath(pub(crate) String);
+pub struct RoutePath(pub(in crate::runtime) String);
 impl RoutePath {
   pub fn new(raw: impl AsRef<str>) -> Self {
     let t = raw.as_ref().trim().trim_matches('/');

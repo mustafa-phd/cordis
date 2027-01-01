@@ -2304,3 +2304,61 @@ fn verify_slsa_provenance_v1_with_log_inclusion_enforces_freshness_and_byproduct
     Err(IntegrityError::PolicyViolation(_))
   ));
 }
+
+#[test]
+fn attestation_json_facade_roundtrips_and_enforces_limits() {
+  use cordis_integrity::codec::{decode_postcard, encode_postcard};
+
+  // All AttestationValue variants round-trip through both JSON and postcard.
+  let rich = AttestationValue::Object(BTreeMap::from([
+    ("null".to_owned(), AttestationValue::Null),
+    ("bool".to_owned(), AttestationValue::Bool(true)),
+    ("int".to_owned(), AttestationValue::Int(-42)),
+    ("uint".to_owned(), AttestationValue::Uint(u64::MAX)),
+    ("float".to_owned(), AttestationValue::Float(1.5)),
+    ("str".to_owned(), AttestationValue::String("cordis".to_owned())),
+    ("arr".to_owned(), AttestationValue::Array(vec![AttestationValue::Int(1), AttestationValue::Bool(false)])),
+  ]));
+  let as_json = serde_json::Value::try_from(rich.clone()).expect("AttestationValue -> serde_json::Value");
+  let from_json = AttestationValue::try_from(as_json.clone()).expect("serde_json::Value -> AttestationValue");
+  assert_eq!(from_json, rich);
+  let json_bytes = serde_json::to_vec(&rich).expect("serialize AttestationValue to JSON");
+  let from_json_str: AttestationValue = serde_json::from_slice(&json_bytes).expect("deserialize AttestationValue from JSON");
+  assert_eq!(from_json_str, rich);
+  let pc_bytes = encode_postcard(&rich).expect("encode AttestationValue to postcard");
+  let from_pc: AttestationValue = decode_postcard(&pc_bytes).expect("decode AttestationValue from postcard");
+  assert_eq!(from_pc, rich);
+
+  // Exact depth boundary: 16 nested arrays accepted, 17 rejected in both directions.
+  let nest_att = |depth: usize| (0..depth).fold(AttestationValue::Null, |acc, _| AttestationValue::Array(vec![acc]));
+  let nest_json = |depth: usize| (0..depth).fold(serde_json::Value::Null, |acc, _| serde_json::Value::Array(vec![acc]));
+
+  let ok_att = nest_att(16);
+  let ok_json = serde_json::Value::try_from(ok_att.clone()).expect("depth 16 -> json");
+  assert_eq!(AttestationValue::try_from(ok_json).expect("depth 16 -> AttestationValue"), ok_att);
+
+  assert!(matches!(serde_json::Value::try_from(nest_att(17)), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(AttestationValue::try_from(nest_json(17)), Err(IntegrityError::Serialization(_))));
+
+  // Non-finite floats rejected on JSON conversion and serialization.
+  for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let v = AttestationValue::Float(bad);
+    assert!(serde_json::Value::try_from(v.clone()).is_err(), "non-finite {bad} must fail TryFrom");
+    assert!(serde_json::to_string(&v).is_err(), "non-finite {bad} must fail JSON serialize");
+  }
+
+  // Duplicate JSON object keys rejected during AttestationValue deserialization.
+  let dup_err = serde_json::from_str::<AttestationValue>(r#"{"k":1,"k":2}"#).unwrap_err();
+  assert!(dup_err.to_string().contains("duplicate"), "expected duplicate-key error, got: {dup_err}");
+
+  // DsseEnvelope JSON + postcard round-trip.
+  let signer = kp(77);
+  let stmt = sample_slsa_statement(b"codec-facade-regression-artifact");
+  let env = DsseEnvelope::sign_statement_deterministic(signer.secret_key(), &stmt).unwrap();
+  let env_json = env.to_json().expect("DsseEnvelope::to_json");
+  let env_from_json = DsseEnvelope::from_json(&env_json).expect("DsseEnvelope::from_json");
+  assert_eq!(env_from_json, env);
+  let env_pc = encode_postcard(&env).expect("encode DsseEnvelope postcard");
+  let env_from_pc: DsseEnvelope = decode_postcard(&env_pc).expect("decode DsseEnvelope postcard");
+  assert_eq!(env_from_pc, env);
+}

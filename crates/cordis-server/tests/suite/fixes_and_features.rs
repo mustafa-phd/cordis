@@ -1974,3 +1974,62 @@ async fn cors_rejects_wildcard_and_malformed_origins_in_exact_and_list() {
   }
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "json")]
+#[tokio::test]
+async fn http_json_facade_roundtrips_and_edge_cases() {
+  use cordis_server::{HttpResponseData, Response, ServerError};
+
+  #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+  struct Payload {
+    id: u64,
+    tags: Vec<String>,
+  }
+
+  let sample = Payload { id: 42, tags: vec!["alpha".into(), "beta".into()] };
+
+  // Request::with_json -> Request::json round-trip.
+  let req = Request::post("/items").with_json(&sample).expect("Request::with_json");
+  assert_eq!(req.header_first("content-type"), Some("application/json"));
+  let decoded: Payload = req.json().await.expect("Request::json");
+  assert_eq!(decoded, sample);
+
+  // Invalid JSON request body returns 400 INVALID_JSON.
+  let bad_req = Request::post("/items").with_header("content-type", "application/json").with_body(b"{not-json".to_vec());
+  let err = bad_req.json::<Payload>().await.unwrap_err();
+  assert!(matches!(err, ServerError::Http(ref e) if e.status == 400 && e.code.as_deref() == Some("INVALID_JSON")), "unexpected error: {err:?}");
+
+  // Payload limit enforced before JSON decode.
+  let huge_req = Request::post("/items").with_body_limit(BodyLimit::Bytes(4)).with_json(&sample).expect("with_json");
+  let lim_err = huge_req.json::<Payload>().await.unwrap_err();
+  assert!(matches!(lim_err, ServerError::Http(ref e) if e.status == 413 && e.code.as_deref() == Some("PAYLOAD_TOO_LARGE")), "unexpected error: {lim_err:?}");
+
+  // Response::json and HttpResponseData::json round-trips.
+  let res = Response::new();
+  res.json(&sample).expect("Response::json");
+  let data = res.finalize();
+  assert_eq!(data.headers.get_first("content-type"), Some("application/json"));
+  let res_decoded: Payload = data.into_json().await.expect("HttpResponseData::into_json");
+  assert_eq!(res_decoded, sample);
+
+  let data2 = HttpResponseData::json(201, &sample).expect("HttpResponseData::json");
+  assert_eq!(data2.status, 201);
+  assert_eq!(data2.into_json::<Payload>().await.expect("into_json"), sample);
+
+  // Invalid JSON response body fails cleanly.
+  let bad_res = HttpResponseData::new(200, b"{\"id\":\"wrong-type\"}".to_vec());
+  assert!(bad_res.into_json::<Payload>().await.is_err());
+
+  // SSE json_data formats through the JSON facade.
+  let ev = cordis_server::sse::SseEvent::new().event("update").expect("event").json_data(&sample).expect("SseEvent::json_data");
+  let wire = String::from_utf8(ev.into_bytes().to_vec()).expect("utf8 SSE frame");
+  assert!(wire.contains("event: update\n"));
+  assert!(wire.contains(r#"data: {"id":42,"tags":["alpha","beta"]}"#));
+
+  // Serialization errors fail cleanly across all JSON serialization entry points.
+  let bad_map = std::collections::BTreeMap::from([((1u8, 2u8), "v")]);
+  assert!(Request::post("/x").with_json(&bad_map).is_err());
+  assert!(Response::new().json(&bad_map).is_err());
+  assert!(HttpResponseData::json(200, &bad_map).is_err());
+  assert!(cordis_server::sse::SseEvent::new().json_data(&bad_map).is_err());
+}
