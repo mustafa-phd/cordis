@@ -1497,3 +1497,55 @@ fn verify_checkpoint_with_witness_timestamps_single_pass_and_tamper_rejection() 
   append_entries(&mut other_ledger, 0..6, "other-ledger");
   assert!(matches!(other_ledger.verify_checkpoint_with_witness_timestamps(&cp, &policy_quorum), Err(IntegrityError::DigestMismatch { .. })));
 }
+
+#[test]
+fn tlog_witness_validates_effective_c2sp_signer_name_on_construction() {
+  let witness_kp = kp(120);
+  let log_kp = kp(121);
+  let explicit_signer = "log.cordis.example/v1";
+
+  for origin in ["cordis.example/log alpha", "cordis.example/log+alpha"] {
+    // WitnessLogConfig allows spaces and '+' in origin so callers can chain .with_signer_name(...).
+    let cfg = WitnessLogConfig::with_public_key(origin, log_kp.public_key().clone()).unwrap();
+
+    // Without an explicit signer_name, both from_logs and new fail fast.
+    let err_from_logs = match TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg.clone()], MemoryWitnessStore::new()) {
+      Ok(_) => panic!("expected from_logs to reject invalid effective signer name for origin {origin:?}"),
+      Err(err) => err,
+    };
+    assert!(matches!(err_from_logs, IntegrityError::Serialization(_)), "unexpected error: {err_from_logs:?}");
+
+    let mut map = FxHashMap::default();
+    map.insert(origin.to_owned(), cfg.clone());
+    let err_new = match TlogWitness::new(witness_kp.secret_key().clone(), WITNESS_NAME, map, MemoryWitnessStore::new()) {
+      Ok(_) => panic!("expected new to reject invalid effective signer name for origin {origin:?}"),
+      Err(err) => err,
+    };
+    assert!(matches!(err_new, IntegrityError::Serialization(_)), "unexpected error: {err_new:?}");
+
+    // With a valid explicit signer_name, construction succeeds and end-to-end cosigning works.
+    let cfg_with_signer = cfg.with_signer_name(explicit_signer).unwrap();
+    let witness = TlogWitness::from_logs(witness_kp.secret_key().clone(), WITNESS_NAME, [cfg_with_signer], MemoryWitnessStore::new()).unwrap().with_deterministic_signing(true);
+
+    let mut ledger = IntegrityLedger::new();
+    append_entries(&mut ledger, 0..3, "space-plus-origin");
+    let (_, wire) = build_request_wire(&ledger, 0, &log_kp, origin, explicit_signer);
+    let resp = witness.handle_add_checkpoint_at(&wire, 1_700_060_000).unwrap();
+    assert_eq!(resp.status_code(), 200);
+
+    let stored_note = witness.get_checkpoint(origin).unwrap().expect("cosigned note must be stored");
+    let mut witness_ts = TrustStore::new();
+    witness_ts.insert_with_roles(witness_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
+    let policy = VerifyPolicy::with_public_key(log_kp.public_key())
+      .with_origin(origin)
+      .with_signer_name(explicit_signer)
+      .at(1_700_060_000)
+      .with_min_witnesses(1)
+      .with_witness_store(&witness_ts)
+      .with_max_witness_skew_secs(5);
+    let verified = LedgerCheckpoint::from_c2sp_note_verified(&stored_note, &policy).unwrap();
+    assert_eq!(verified.origin, origin);
+    assert_eq!(verified.entry_count, 3);
+    assert_eq!(verified.cosignatures().len(), 1);
+  }
+}

@@ -414,7 +414,7 @@ impl<S: WitnessStateStore> TlogWitness<S> {
     for (origin, cfg) in &logs {
       validate_c2sp_origin(origin)?;
       (cfg.origin == *origin).then_some(()).ok_or_else(|| IntegrityError::OriginMismatch { expected: origin.clone(), actual: cfg.origin.clone() })?;
-      cfg.signer_name.as_deref().map_or(Ok(()), validate_c2sp_signer_name)?;
+      validate_c2sp_signer_name(cfg.signer_name.as_deref().unwrap_or(origin))?;
       origins_by_hash.insert(blake3_hash(origin.as_bytes()), origin.clone());
     }
     Ok(Self { secret_key, signer_name, logs, origins_by_hash, store, deterministic: false })

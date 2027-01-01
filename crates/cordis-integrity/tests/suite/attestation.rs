@@ -2032,8 +2032,21 @@ fn slsa_provenance_v1_rejects_inverted_build_windows_and_allows_equal() {
 
   let base = sample_slsa_statement(b"build-window-ordering").predicate;
 
-  // Equal timestamps (sub-second build) in UTC and across different timezone offsets pass.
-  for (started, finished) in [("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T10:00:00Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T05:00:01-05:00")] {
+  // Equal and forward timestamps (whole-second, sub-second, trailing-zero equivalence, cross-timezone, pre-1970, and >9 fractional digits) pass.
+  for (started, finished) in [
+    ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+    ("2026-01-01T12:00:00+02:00", "2026-01-01T10:00:00Z"),
+    ("2026-01-01T12:00:00+02:00", "2026-01-01T05:00:01-05:00"),
+    ("2026-01-01T00:00:00.1Z", "2026-01-01T00:00:00.100Z"),
+    ("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00Z"),
+    ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"),
+    ("2026-01-01T00:00:00.100Z", "2026-01-01T00:00:00.900Z"),
+    ("2026-01-01T12:00:00.250+02:00", "2026-01-01T10:00:00.25Z"),
+    ("2026-01-01T12:00:00.250+02:00", "2026-01-01T10:00:00.251Z"),
+    ("1969-12-31T23:59:59.100Z", "1969-12-31T23:59:59.900Z"),
+    ("2026-01-01T00:00:00.123456789001Z", "2026-01-01T00:00:00.123456789002Z"),
+    ("2026-01-01T00:00:00.123456789001Z", "2026-01-01T00:00:00.12345678900100Z"),
+  ] {
     let mut s = base.clone();
     let meta = s.run_details.metadata.as_mut().unwrap();
     meta.started_on = Some(started.to_owned());
@@ -2050,13 +2063,23 @@ fn slsa_provenance_v1_rejects_inverted_build_windows_and_allows_equal() {
   finished_only.run_details.metadata.as_mut().unwrap().started_on = None;
   finished_only.validate().unwrap();
 
-  // Inverted build windows (UTC and cross-timezone offsets) fail with Serialization error.
-  for (started, finished) in [("2026-01-01T00:01:00Z", "2026-01-01T00:00:59Z"), ("2026-01-01T12:00:00+02:00", "2026-01-01T09:59:59Z"), ("2026-01-01T05:00:00-05:00", "2026-01-01T11:59:59+02:00")] {
+  // Inverted build windows (whole-second, same-second sub-second, cross-timezone fractional, pre-1970, and >9 fractional digits) fail with Serialization error.
+  for (started, finished) in [
+    ("2026-01-01T00:01:00Z", "2026-01-01T00:00:59Z"),
+    ("2026-01-01T12:00:00+02:00", "2026-01-01T09:59:59Z"),
+    ("2026-01-01T05:00:00-05:00", "2026-01-01T11:59:59+02:00"),
+    ("2026-01-01T00:00:00.900Z", "2026-01-01T00:00:00.100Z"),
+    ("2026-01-01T00:00:00.001Z", "2026-01-01T00:00:00Z"),
+    ("2026-01-01T12:00:00.500+02:00", "2026-01-01T10:00:00.499Z"),
+    ("1969-12-31T23:59:59.900Z", "1969-12-31T23:59:59.100Z"),
+    ("2026-01-01T00:00:00.123456789002Z", "2026-01-01T00:00:00.123456789001Z"),
+  ] {
     let mut s = base.clone();
     let meta = s.run_details.metadata.as_mut().unwrap();
     meta.started_on = Some(started.to_owned());
     meta.finished_on = Some(finished.to_owned());
-    assert!(matches!(s.validate(), Err(IntegrityError::Serialization(_))), "expected Serialization error for inverted build window ({started}..{finished})");
+    let err = s.validate().expect_err(&format!("expected Serialization error for inverted build window ({started}..{finished})"));
+    assert!(matches!(err, IntegrityError::Serialization(ref msg) if msg.contains(started) && msg.contains(finished)), "unexpected error for ({started}..{finished}): {err:?}");
   }
 }
 
