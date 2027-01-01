@@ -186,3 +186,60 @@ async fn interval_in_disposed_context_and_mid_wait_cancellation() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn sleep_in_and_interval_in_outside_tokio_runtime_do_not_panic() {
+  let (root, timer) = (Context::new(), TimerService);
+  let mut iv = timer.interval_in(&root, Duration::from_millis(10));
+  assert!(iv.is_disposed(), "interval_in outside Tokio runtime must return disposed interval");
+
+  let waker = Waker::noop();
+  let mut cx = TaskContext::from_waker(waker);
+
+  let mut tick_fut = pin!(iv.tick());
+  assert!(matches!(tick_fut.as_mut().poll(&mut cx), Poll::Ready(Err(CoreError::Disposed))));
+
+  let mut sleep_fut = pin!(timer.sleep_in(&root, Duration::from_secs(1)));
+  assert!(matches!(sleep_fut.as_mut().poll(&mut cx), Poll::Ready(Err(CoreError::Disposed))));
+
+  let mut zero_fut = pin!(timer.sleep_in(&root, Duration::ZERO));
+  assert!(matches!(zero_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sleep_in_and_interval_in_duration_max_do_not_overflow_and_cancel_on_disposal() {
+  let (root, timer) = (Context::new(), TimerService);
+  let (_f1, child1) = spawn_child_ctx(&root).await;
+  let (_f2, child2) = spawn_child_ctx(&root).await;
+
+  let sleep_task = tokio::spawn({
+    let ctx = child1.clone();
+    async move { timer.sleep_in(&ctx, Duration::MAX).await }
+  });
+  let mut max_iv = timer.interval_in(&child2, Duration::MAX);
+  assert!(!max_iv.is_disposed());
+  let iv_task = tokio::spawn(async move {
+    let res = max_iv.tick().await;
+    (res, max_iv.is_disposed())
+  });
+
+  tokio::task::yield_now().await;
+  assert!(!sleep_task.is_finished());
+  assert!(!iv_task.is_finished());
+
+  // Advance across one 30-day chunk boundary to verify chunked loop continues cleanly without completing.
+  tokio::time::advance(Duration::from_secs(31 * 86_400)).await;
+  tokio::task::yield_now().await;
+  assert!(!sleep_task.is_finished());
+  assert!(!iv_task.is_finished());
+
+  // Disposing fibers must abort immediately without waiting for chunk boundaries.
+  child1.fiber().dispose().await.unwrap();
+  child2.fiber().dispose().await.unwrap();
+  assert!(matches!(sleep_task.await.unwrap(), Err(CoreError::Disposed)));
+  let (iv_res, iv_disposed) = iv_task.await.unwrap();
+  assert!(matches!(iv_res, Err(CoreError::Disposed)));
+  assert!(iv_disposed);
+
+  root.fiber().dispose().await.unwrap();
+}

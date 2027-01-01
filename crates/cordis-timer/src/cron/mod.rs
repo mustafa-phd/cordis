@@ -156,6 +156,36 @@ impl CronSchedule {
   pub const fn utc_offset_secs(&self) -> i32 {
     self.utc_offset_secs
   }
+
+  /// Converts this cron schedule into a [`crate::trigger::CustomTrigger`].
+  pub fn into_custom(self) -> crate::trigger::CustomTrigger {
+    crate::trigger::CustomTrigger::new(self)
+  }
+}
+
+impl From<CronSchedule> for crate::trigger::CustomTrigger {
+  fn from(schedule: CronSchedule) -> Self {
+    schedule.into_custom()
+  }
+}
+
+impl crate::trigger::Trigger for CronSchedule {
+  fn next_fire_ms(&self, ctx: &crate::trigger::TriggerContext) -> Option<i64> {
+    self.next_utc_millis_after(ctx.last_scheduled_ms.unwrap_or(ctx.now_ms))
+  }
+
+  #[cfg(feature = "cron-tz")]
+  fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<crate::trigger::CustomTrigger>, CronError> {
+    ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
+    let mut updated = self.clone();
+    if let Some(tz) = timezone {
+      updated = updated.with_timezone(tz.clone())?;
+    }
+    if let Some(policy) = dst_policy {
+      updated = updated.with_dst_policy(policy);
+    }
+    Ok(Some(updated.into_custom()))
+  }
 }
 
 #[cfg(feature = "cron-tz")]

@@ -785,3 +785,53 @@ async fn defer_eviction_while_allow_all_and_cancel_other_runs_active() {
   assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancel_other_chained_max_runs_finishes_without_cancelled_flag() {
+  let root = Context::new();
+  let timer = TimerService;
+
+  let removals: Arc<Mutex<HashMap<u64, Vec<TimerRemovalReason>>>> = Arc::new(Mutex::new(HashMap::new()));
+  let (rem_tx, mut rem_rx) = mpsc::unbounded_channel::<u64>();
+  let rc = Arc::clone(&removals);
+  let _dr = root.on_default::<TimerRemovedEvent, _>(move |p| {
+    rc.lock().unwrap().entry(p.job_id).or_default().push(p.reason);
+    let _ = rem_tx.send(p.job_id);
+    Ok(())
+  });
+
+  let started = Arc::new(Notify::new());
+  let gate = Arc::new(Notify::new());
+  let run_idx = Arc::new(AtomicUsize::new(0));
+  let (st, gt, ri) = (Arc::clone(&started), Arc::clone(&gate), Arc::clone(&run_idx));
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::CancelOther).with_cancel_grace_period(ms(500)).with_max_runs(2), move || {
+      let (st, gt, n) = (Arc::clone(&st), Arc::clone(&gt), ri.fetch_add(1, Ordering::SeqCst));
+      async move {
+        st.notify_one();
+        if n == 0 {
+          gt.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  // Run 1 starts at t=50ms and blocks on gate.
+  tokio::time::advance(ms(50)).await;
+  wait_notified(&started, "cancel-other run 1 started").await;
+  assert_eq!(h.runs(), 1);
+
+  // Advance to t=100ms so a chained run wakes waiting on run 1, then release run 1 so chained run 2 hits max_runs=2.
+  tokio::time::advance(ms(50)).await;
+  tokio::task::yield_now().await;
+  gate.notify_one();
+  wait_notified(&started, "cancel-other chained run 2 started").await;
+  recv_id(&mut rem_rx, h.id(), "cancel-other max_runs removal").await;
+
+  assert_eq!(h.runs(), 2);
+  assert!(!h.is_active(), "CancelOther max_runs must report !is_active()");
+  assert!(!h.is_cancelled(), "CancelOther max_runs must report is_cancelled() == false");
+  assert_eq!(removals.lock().unwrap().get(&h.id()).map(Vec::as_slice), Some(&[TimerRemovalReason::MaxRuns][..]));
+  assert_eq!(timer.active_count(), 0);
+  root.fiber().dispose().await.unwrap();
+}

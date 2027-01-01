@@ -458,7 +458,7 @@ pub(in crate::service::scheduler) struct CancelOtherRun {
 pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Scheduler>, run: CancelOtherRun) {
   let (mut guard, task_ctx) = (RepeatRunGuard { sched: Arc::clone(sched), state: run.state, kind: RepeatGuardKind::CancelOther(run.handle.clone()), completed: false }, run.ctx.clone());
   spawn_repeat_bg(sched, &run.ctx, async move {
-    let mut vetoed_chained = false;
+    let mut early_disp = None;
     let resolved = match run.init {
       CancelOtherInit::Started { run_number, started_at, timeout_at, job_ctx, fut, start_gen } => {
         Some(ResolvedCancelOther { run_number, started_at, timeout_at, job_ctx, fut_or_out: Err(fut), start_gen })
@@ -479,11 +479,17 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
           let (fms, start_gen) = (guard.sched.clock.now_ms_at(started_at), guard.state.interrupt_gen());
           if is_run_vetoed(&task_ctx, &guard.state, fms, scheduled_ms, run.is_manual_trigger) {
             drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
-            vetoed_chained = true;
+            early_disp = Some(RepeatDisposition::Continue);
             return None;
           }
-          if check_cancelled_or_disposed(&guard.state, &task_ctx) || guard.state.has_reached_max_runs() {
+          if check_cancelled_or_disposed(&guard.state, &task_ctx) {
             drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
+            return None;
+          }
+          if guard.state.has_reached_max_runs() {
+            drop(return_repeat_task_locked(&mut lock(&shard.inner), guard.state.id, task_fn));
+            guard.state.set_removal_reason(TimerRemovalReason::MaxRuns);
+            early_disp = Some(RepeatDisposition::Stop);
             return None;
           }
           let (run_number, prev_ms) = guard.state.record_run(fms);
@@ -513,13 +519,13 @@ pub(in crate::service::scheduler) fn spawn_cancel_other_task(sched: &Arc<Schedul
         })
       }
     };
-    if vetoed_chained {
+    if let Some(disposition) = early_disp {
       let now = Instant::now();
       let now_ms = guard.sched.clock.now_ms_at(now);
       finish_repeat_drained(
         &guard.sched,
         &guard.state,
-        &FinishRepeatCtx { now, now_ms, resched_gen: run.resched_gen, was_cron_backoff: run.was_cron_backoff, disposition: RepeatDisposition::Continue, mode: Err(run.handle.run_gen) },
+        &FinishRepeatCtx { now, now_ms, resched_gen: run.resched_gen, was_cron_backoff: run.was_cron_backoff, disposition, mode: Err(run.handle.run_gen) },
       );
       guard.completed = true;
     } else if let Some(ResolvedCancelOther { run_number, started_at, timeout_at, job_ctx, fut_or_out, start_gen }) = resolved {

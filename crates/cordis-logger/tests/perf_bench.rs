@@ -878,3 +878,112 @@ fn bench_multilayer_bindings_encode() {
     black_box(scratch.as_bytes().len());
   });
 }
+
+#[cfg(feature = "json")]
+#[test]
+#[ignore = "JSON schema cache & flattened envelope lookup benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_json_schema_and_flattened_bindings -- --exact --ignored --nocapture --test-threads=1"]
+fn bench_json_schema_and_flattened_bindings() {
+  use cordis_logger::{JsonFormatOptions, JsonLevelFormat, TRACE_FLAG_SAMPLED, TraceState};
+  use std::borrow::Cow;
+
+  let mut flat_bindings = BTreeMap::new();
+  for i in 0..16u32 {
+    flat_bindings.insert(format!("field_{i:02}"), LogValue::from(format!("val-{i:02}")));
+  }
+  let base_msg = Message {
+    sn: 42_000,
+    ts: 1_700_000_000_042,
+    name: Arc::from("http:router"),
+    kind: LoggerType::Info,
+    level: LoggerLevel::Info.as_u8(),
+    args: vec![LogValue::from("request completed")],
+    bindings: Bindings::from(flat_bindings),
+    trace_id: None,
+    span_id: None,
+    parent_span_id: None,
+    trace_flags: 0,
+    span_name: None,
+    span_names: None,
+    tracestate: None,
+    file: None,
+    line: None,
+    thread_id: None,
+    thread_name: None,
+  };
+  let meta_msg = Message {
+    trace_id: Some([1; 16]),
+    span_id: Some([2; 8]),
+    parent_span_id: Some([3; 8]),
+    trace_flags: TRACE_FLAG_SAMPLED,
+    span_name: Some(Arc::from("http:request")),
+    span_names: Some(Arc::from([Arc::from("root"), Arc::from("http:request")])),
+    tracestate: Some(Arc::new(TraceState::parse("vendor=1").unwrap())),
+    file: Some(Cow::Borrowed("src/http/router.rs")),
+    line: Some(128),
+    thread_id: Some(7),
+    thread_name: Some(Arc::from("worker-0")),
+    ..base_msg.clone()
+  };
+
+  let custom_nested = JsonFormatOptions::CORDIS
+    .with_sn_key("seq")
+    .with_timestamp_key("time")
+    .with_name_key("logger")
+    .with_type_key("kind")
+    .with_level_key("lvl")
+    .with_args_key("msg")
+    .with_bindings_key(Some("fields"))
+    .with_level_format(JsonLevelFormat::Lowercase);
+  let custom_flat = JsonFormatOptions::GCP.with_sn_key("seq").with_timestamp_key("time").with_name_key("service").with_level_key("sev").with_args_key("msg").with_bindings_key(None);
+  let gcp_lower = JsonFormatOptions::GCP.with_level_format(JsonLevelFormat::Lowercase);
+
+  let mk_opts = |json: JsonFormatOptions, meta: bool| {
+    FormatOptions {
+      format: OutputFormat::Json,
+      timestamps: true,
+      timestamp_format: TimestampFormat::Iso8601,
+      span_list: meta,
+      file: meta,
+      line_number: meta,
+      thread_ids: meta,
+      thread_names: meta,
+      ..FormatOptions::default()
+    }
+    .with_json_options(json)
+  };
+  let opts_custom_nested = mk_opts(custom_nested, false);
+  let opts_custom_flat = mk_opts(custom_flat, false);
+  let opts_gcp_no_meta = mk_opts(JsonFormatOptions::GCP, false);
+  let opts_gcp_meta = mk_opts(JsonFormatOptions::GCP, true);
+  let opts_gcp_lower = mk_opts(gcp_lower, false);
+
+  let mut scratch = EncodeScratch::new(1024);
+
+  bench("json_custom_schema_nested", 100_000, || {
+    encode_record_into(black_box(opts_custom_nested), black_box(&base_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("json_custom_schema_flat_16", 100_000, || {
+    encode_record_into(black_box(opts_custom_flat), black_box(&base_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  let mut flip = false;
+  bench("json_custom_schema_alternating", 100_000, || {
+    flip = !flip;
+    let opts = if flip { opts_custom_nested } else { opts_custom_flat };
+    encode_record_into(black_box(opts), black_box(&base_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("json_gcp_flat_16_no_meta", 100_000, || {
+    encode_record_into(black_box(opts_gcp_no_meta), black_box(&base_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("json_gcp_flat_16_with_meta", 100_000, || {
+    encode_record_into(black_box(opts_gcp_meta), black_box(&meta_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+  bench("json_gcp_lower_level_format", 100_000, || {
+    encode_record_into(black_box(opts_gcp_lower), black_box(&base_msg), &mut scratch).unwrap();
+    black_box(scratch.as_bytes().len());
+  });
+}
