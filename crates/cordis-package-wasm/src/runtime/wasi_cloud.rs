@@ -81,7 +81,7 @@ impl WasiCloudResourceTracker {
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     WasiCloudResourceGuard { live_handles: Arc::clone(&self.live_handles) }
   }
-  fn push<T: 'static + Send>(&self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
+  pub(super) fn push<T: 'static + Send>(&self, table: &mut ResourceTable, val: T) -> Result<Resource<T>, wasmtime_wasi::ResourceTableError> {
     let res = table.push(val)?;
     self.live_handles.fetch_add(1, Ordering::AcqRel);
     Ok(res)
@@ -99,6 +99,10 @@ impl WasiCloudResourceTracker {
 pub(super) fn drop_cloud_resource<T: 'static + Send>(mut store: wasmtime::StoreContextMut<'_, WasmStoreState>, rep: u32) -> wasmtime::Result<()> {
   let s = store.data_mut();
   s.wasi_cloud_resources.drop_rep::<T>(&mut s.wasi_table, rep)
+}
+const HOST_HEAP_BUDGET_ERR: &str = "WASI host heap budget exceeded";
+pub(super) fn reserve_host_heap(state: &WasmStoreState, bytes: usize) -> Result<HostHeapReservation, String> {
+  state.host_heap_budget.try_reserve(bytes).ok_or_else(|| HOST_HEAP_BUDGET_ERR.to_owned())
 }
 pub(super) fn push_cloud_resource<T: 'static + Send>(state: &mut WasmStoreState, bytes: usize, budget_err: &str, build: impl FnOnce(HostHeapReservation) -> T) -> Result<Resource<T>, String> {
   let Some(reservation) = state.host_heap_budget.try_reserve(bytes) else {
@@ -127,6 +131,8 @@ async fn run_wasi_kv_write<T: Send + 'static>(kv: KvStore, timeout: Option<Durat
   }
 }
 type KvKeyPage = (Vec<String>, Option<String>);
+type ReservedKvValue = (Option<Vec<u8>>, HostHeapReservation);
+type OtelRecordBuilder<T, R> = fn(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<Option<(R, HostHeapReservation)>>;
 macro_rules! try_kv {
   ($e:expr) => {
     match $e {
@@ -185,7 +191,7 @@ fn push_cas_entry(state: &mut WasmStoreState, store_name: String, key: String, e
   }
   let (current_value, expected_version) = entry.map_or((None, None), |(v, ver)| (Some(v), Some(ver)));
   let bytes = store_name.len().saturating_add(key.len()).saturating_add(current_value.as_ref().map_or(0, |v| v.len()));
-  push_cloud_resource(state, bytes, "WASI host heap budget exceeded", |_reservation| WasiKvCas { store_name, key, expected_version, current_value, _reservation }).map_err(KvErr::Other)
+  push_cloud_resource(state, bytes, HOST_HEAP_BUDGET_ERR, |_reservation| WasiKvCas { store_name, key, expected_version, current_value, _reservation }).map_err(KvErr::Other)
 }
 fn push_cas_resource(state: &mut WasmStoreState, store_name: String, key: String, kv: &KvStore) -> Result<Resource<WasiKvCas>, KvErr> {
   let entry = kv.get_versioned_shared(&store_name, &key);
@@ -203,27 +209,34 @@ fn lift_bounded_kv_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s:
 fn lift_bounded_kv_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<Vec<u8>, KvErr> {
   lift_bounded_bytes(store, b, kind).map_err(KvErr::Other)
 }
-fn config_get_str(state: &WasmStoreState, key: &str) -> Result<Option<String>, String> {
+fn config_get_str(state: &WasmStoreState, key: &str) -> Result<(Option<String>, HostHeapReservation), String> {
   check_payload_len(state, "config key", key.len())?;
   state.caller_context.check_variable(key)?;
   let svc = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
   let value = svc.get(&state.caller_context, key);
-  if let Some(ref v) = value {
+  let res = if let Some(ref v) = value {
     check_payload_len(state, "config value", v.len())?;
-  }
-  Ok(value)
+    reserve_host_heap(state, v.len())?
+  } else {
+    state.host_heap_budget.empty_reservation()
+  };
+  Ok((value, res))
 }
-fn config_get_all(state: &WasmStoreState) -> Result<Vec<(String, String)>, String> {
+fn config_get_all(state: &mut WasmStoreState) -> Result<Vec<(String, String)>, String> {
   let svc = state.variables_store.as_ref().ok_or_else(|| "variables store is not attached".to_owned())?;
   let max = state.caller_context.max_payload_bytes();
   let keys = svc.list_keys(&state.caller_context);
-  let (mut out, mut total) = (Vec::with_capacity(keys.len()), 0usize);
+  let (mut out, mut total, mut res) = (Vec::with_capacity(keys.len()), 0usize, state.host_heap_budget.empty_reservation());
   for key in keys {
     if let Some(val) = svc.get(&state.caller_context, &key) {
       add_bounded_pair_payload(&mut total, key.len(), val.len(), max, "config get-all payload")?;
+      if !res.try_grow(key.len().saturating_add(val.len())) {
+        return Err(HOST_HEAP_BUDGET_ERR.to_owned());
+      }
       out.push((key, val));
     }
   }
+  state.retain_lowering_reservation(res);
   Ok(out)
 }
 fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<WasiKvBucket>, KvErr> {
@@ -231,22 +244,26 @@ fn kv_open(state: &mut WasmStoreState, identifier: String) -> Result<Resource<Wa
   if state.kv_store.is_none() {
     return Err(KvErr::NoSuchStore);
   }
-  push_cloud_resource(state, identifier.len(), "WASI host heap budget exceeded", |_reservation| WasiKvBucket { store_name: identifier, _reservation }).map_err(KvErr::Other)
+  push_cloud_resource(state, identifier.len(), HOST_HEAP_BUDGET_ERR, |_reservation| WasiKvBucket { store_name: identifier, _reservation }).map_err(KvErr::Other)
 }
-fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<Option<Vec<u8>>, KvErr>> {
+fn kv_bucket_get_str(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, key: &str) -> wasmtime::Result<Result<ReservedKvValue, KvErr>> {
   kv_with_key_ref(state, self_, key, |kv, s, k| {
     kv.with_value(s, k, |v| match v {
       Some(bytes) => {
         KvStore::check_caller_value_len(&state.caller_context, bytes.len())?;
-        Ok(Some(bytes.to_vec()))
+        let res = reserve_host_heap(state, bytes.len()).map_err(KvErr::Other)?;
+        Ok((Some(bytes.to_vec()), res))
       }
-      None => Ok(None),
+      None => Ok((None, state.host_heap_budget.empty_reservation())),
     })
   })
 }
-fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, cursor: Option<&str>) -> wasmtime::Result<Result<KvKeyPage, KvErr>> {
+fn kv_bucket_list_keys(state: &WasmStoreState, self_: &Resource<WasiKvBucket>, cursor: Option<&str>) -> wasmtime::Result<Result<(KvKeyPage, HostHeapReservation), KvErr>> {
   let (store_name, kv) = try_kv!(resolve_kv_bucket_ref(state, self_)?);
-  Ok(kv.validated_list_keys_page(&state.caller_context, store_name, None, cursor, None).map(|p| (p.keys, p.next_cursor)).map_err(KvErr::from))
+  let page = try_kv!(kv.validated_list_keys_page(&state.caller_context, store_name, None, cursor, None).map_err(KvErr::from));
+  let total_bytes = page.keys.iter().map(String::len).fold(page.next_cursor.as_ref().map_or(0, String::len), usize::saturating_add);
+  let res = try_kv!(reserve_host_heap(state, total_bytes).map_err(KvErr::Other));
+  Ok(Ok(((page.keys, page.next_cursor), res)))
 }
 fn wasi_log_str(state: &WasmStoreState, level: wasi::logging::logging::Level, context: &str, message: &str) {
   let Some(sink) = state.log_sink.as_ref() else {
@@ -267,16 +284,21 @@ fn wasi_log_str(state: &WasmStoreState, level: wasi::logging::logging::Level, co
   if context.is_empty() {
     sink(state.plugin_name(), mapped, &message[..message.floor_char_boundary(max_bytes)]);
   } else {
-    let formatted = format!("[{}] {}", &context[..context.floor_char_boundary(max_bytes)], &message[..message.floor_char_boundary(max_bytes)]);
+    let ctx_slice = &context[..context.floor_char_boundary(max_bytes)];
+    let msg_slice = &message[..message.floor_char_boundary(max_bytes)];
+    let Some(_res) = state.host_heap_budget.try_reserve(ctx_slice.len().saturating_add(msg_slice.len()).saturating_add(3)) else {
+      return;
+    };
+    let formatted = format!("[{ctx_slice}] {msg_slice}");
     sink(state.plugin_name(), mapped, &formatted[..formatted.floor_char_boundary(max_bytes)]);
   }
 }
-fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, keys: &WasmList<WasmStr>, op: &str) -> wasmtime::Result<Result<Vec<String>, KvErr>> {
+fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, keys: &WasmList<WasmStr>, op: &str) -> wasmtime::Result<Result<(Vec<String>, HostHeapReservation), KvErr>> {
   let max_batch = max_batch_items(store.data());
   if keys.len() > max_batch {
     return Ok(Err(KvErr::Other(format!("kv {op} batch size ({}) exceeds maximum allowed ({max_batch} items)", keys.len()))));
   }
-  let (max, mut out, mut total) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(keys.len()), 0usize);
+  let (max, mut out, mut total, mut res) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(keys.len()), 0usize, store.data().host_heap_budget.empty_reservation());
   for i in 0..keys.len() {
     let Some(item) = keys.get(&mut *store, i) else {
       break;
@@ -284,16 +306,21 @@ fn lift_bounded_kv_keys(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState
     let k = item?.to_str(&*store)?;
     try_kv!(check_kv_len(store.data(), "kv key", k.len()));
     try_kv!(add_bounded_payload(&mut total, k.len(), max, "kv keys payload").map_err(KvErr::Other));
+    if !res.try_grow(k.len()) {
+      return Ok(Err(KvErr::Other(HOST_HEAP_BUDGET_ERR.to_owned())));
+    }
     out.push(k.into_owned());
   }
-  Ok(Ok(out))
+  Ok(Ok((out, res)))
 }
-fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, kvs: &WasmList<(WasmStr, WasmList<u8>)>) -> wasmtime::Result<Result<Vec<KvSetEntry>, KvErr>> {
+fn lift_bounded_kv_set_many(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, kvs: &WasmList<(WasmStr, WasmList<u8>)>,
+) -> wasmtime::Result<Result<(Vec<KvSetEntry>, HostHeapReservation), KvErr>> {
   let max_batch = max_batch_items(store.data());
   if kvs.len() > max_batch {
     return Ok(Err(KvErr::Other(format!("kv set_many batch size ({}) exceeds maximum allowed ({max_batch} items)", kvs.len()))));
   }
-  let (max, mut out, mut total) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(kvs.len()), 0usize);
+  let (max, mut out, mut total, mut res) = (store.data().caller_context.max_payload_bytes(), Vec::with_capacity(kvs.len()), 0usize, store.data().host_heap_budget.empty_reservation());
   for i in 0..kvs.len() {
     let Some(item) = kvs.get(&mut *store, i) else {
       break;
@@ -304,9 +331,12 @@ fn lift_bounded_kv_set_many(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
     let k = k_wasm.to_str(&*store)?;
     try_kv!(check_kv_len(store.data(), "kv key", k.len()));
     try_kv!(add_bounded_pair_payload(&mut total, k.len(), v.len(), max, "kv set-many payload").map_err(KvErr::Other));
+    if !res.try_grow(k.len().saturating_add(v.len())) {
+      return Ok(Err(KvErr::Other(HOST_HEAP_BUDGET_ERR.to_owned())));
+    }
     out.push(KvSetEntry { key: k.into_owned(), value: v.to_vec(), ttl_ms: None });
   }
-  Ok(Ok(out))
+  Ok(Ok((out, res)))
 }
 fn resolve_kv_bucket_ref<'a>(state: &'a WasmStoreState, bucket: &Resource<WasiKvBucket>) -> wasmtime::Result<Result<(&'a str, &'a KvStore), KvErr>> {
   let store_name = state.wasi_table.get(bucket)?.store_name.as_str();
@@ -339,12 +369,21 @@ macro_rules! link_config_store {
     let mut inst = $linker.instance($iface)?;
     inst.func_wrap("get", |mut store, (key,): (WasmStr,)| {
       charge_sync!(store, concat!($iface, ".get"), Error::Upstream);
-      let k = key.to_str(&store)?;
-      Ok((config_get_str(store.data(), &k).map_err(Error::Upstream),))
+      let res = {
+        let k = key.to_str(&store)?;
+        config_get_str(store.data(), &k)
+      };
+      match res {
+        Ok((val, reservation)) => {
+          store.data_mut().retain_lowering_reservation(reservation);
+          Ok((Ok(val),))
+        }
+        Err(err) => Ok((Err(Error::Upstream(err)),)),
+      }
     })?;
     inst.func_wrap("get-all", |mut store, (): ()| {
       charge_sync!(store, concat!($iface, ".get-all"), Error::Upstream);
-      Ok((config_get_all(store.data()).map_err(Error::Upstream),))
+      Ok((config_get_all(store.data_mut()).map_err(Error::Upstream),))
     })?;
   }};
 }
@@ -377,22 +416,62 @@ macro_rules! link_keyvalue_pkg {
       })?;
       inst.func_wrap("[method]bucket.get", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_sync!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.get"), Error::Other);
-        let k = key.to_str(&store)?;
-        Ok((kv_bucket_get_str(store.data(), &b, &k)?.map_err(Error::from),))
+        let res = {
+          let k = key.to_str(&store)?;
+          kv_bucket_get_str(store.data(), &b, &k)?
+        };
+        match res {
+          Ok((val, reservation)) => {
+            store.data_mut().retain_lowering_reservation(reservation);
+            Ok((Ok(val),))
+          }
+          Err(err) => Ok((Err(Error::from(err)),)),
+        }
       })?;
       inst.func_wrap_async("[method]bucket.set", |mut store, (b, key, val): (Resource<WasiKvBucket>, WasmStr, WasmList<u8>)| {
         charge_async!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.set"), Error::Other);
         try_res_async!(check_kv_len(store.data(), "kv value", val.len()));
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
+        let mut write_res = try_res_async!(reserve_host_heap(store.data(), val.len()).map_err(KvErr::Other));
         let v = try_res_async!(lift_bounded_kv_bytes(&store, &val, "kv value"));
-        dispatch_kv_write!(store, b, "store", "bucket.set", |s, kv| kv.set_ref(s, &k_borrowed, v, None), let k = k_borrowed.into_owned(), |s, kv| kv.set(s, k, v, None))
+        dispatch_kv_write!(
+          store,
+          b,
+          "store",
+          "bucket.set",
+          |s, kv| kv.set_ref(s, &k_borrowed, v, None),
+          let k = {
+            if !write_res.try_grow(k_borrowed.len()) {
+              ready_ret!(Ok((Err(Error::Other(HOST_HEAP_BUDGET_ERR.to_owned())),)));
+            }
+            k_borrowed.into_owned()
+          },
+          |s, kv| {
+            let _write_res = write_res;
+            kv.set(s, k, v, None)
+          }
+        )
       })?;
       inst.func_wrap_async("[method]bucket.delete", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_async!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.delete"), Error::Other);
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
-        dispatch_kv_write!(store, b, "store", "bucket.delete", |s, kv| kv.try_delete(s, &k_borrowed).map(|_| ()), let k = k_borrowed.into_owned(), |s, kv| kv.try_delete(&s, &k).map(|_| ()))
+        dispatch_kv_write!(
+          store,
+          b,
+          "store",
+          "bucket.delete",
+          |s, kv| kv.try_delete(s, &k_borrowed).map(|_| ()),
+          let (k, write_res) = {
+            let write_res = try_res_async!(reserve_host_heap(store.data(), k_borrowed.len()).map_err(KvErr::Other));
+            (k_borrowed.into_owned(), write_res)
+          },
+          |s, kv| {
+            let _write_res = write_res;
+            kv.try_delete(&s, &k).map(|_| ())
+          }
+        )
       })?;
       inst.func_wrap("[method]bucket.exists", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_sync!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.exists"), Error::Other);
@@ -401,8 +480,20 @@ macro_rules! link_keyvalue_pkg {
       })?;
       inst.func_wrap("[method]bucket.list-keys", |mut store, (b, cursor): (Resource<WasiKvBucket>, Option<WasmStr>)| {
         charge_sync!(store, concat!("wasi:keyvalue/store@", $ver, ".bucket.list-keys"), Error::Other);
-        let cursor = try_res_sync!(cursor.map(|c| lift_bounded_kv_str(&store, &c, "kv cursor")).transpose()?.transpose());
-        Ok((kv_bucket_list_keys(store.data(), &b, cursor.as_deref())?.map(|(keys, cursor)| KeyResponse { keys, cursor }).map_err(Error::from),))
+        let res = {
+          let cursor_str = cursor.as_ref().map(|c| c.to_str(&store)).transpose()?;
+          if let Some(ref c) = cursor_str {
+            try_res_sync!(check_kv_len(store.data(), "kv cursor", c.len()));
+          }
+          kv_bucket_list_keys(store.data(), &b, cursor_str.as_deref())?
+        };
+        match res {
+          Ok(((keys, cursor), reservation)) => {
+            store.data_mut().retain_lowering_reservation(reservation);
+            Ok((Ok(KeyResponse { keys, cursor }),))
+          }
+          Err(err) => Ok((Err(Error::from(err)),)),
+        }
       })?;
     }
     {
@@ -413,7 +504,21 @@ macro_rules! link_keyvalue_pkg {
         charge_async!(store, concat!("wasi:keyvalue/atomics@", $ver, ".increment"), Error::Other);
         let k_borrowed = try_trap_async!(key.to_str(&store));
         try_res_async!(check_kv_len(store.data(), "kv key", k_borrowed.len()));
-        dispatch_kv_write!(store, b, "atomics", "increment", |s, kv| kv.increment_ref(s, &k_borrowed, delta, None), let k = k_borrowed.into_owned(), |s, kv| kv.increment(s, k, delta, None))
+        dispatch_kv_write!(
+          store,
+          b,
+          "atomics",
+          "increment",
+          |s, kv| kv.increment_ref(s, &k_borrowed, delta, None),
+          let (k, write_res) = {
+            let write_res = try_res_async!(reserve_host_heap(store.data(), k_borrowed.len()).map_err(KvErr::Other));
+            (k_borrowed.into_owned(), write_res)
+          },
+          |s, kv| {
+            let _write_res = write_res;
+            kv.increment(s, k, delta, None)
+          }
+        )
       })?;
       inst.func_wrap("[static]cas.new", |mut store, (b, key): (Resource<WasiKvBucket>, WasmStr)| {
         charge_sync!(store, concat!("wasi:keyvalue/atomics@", $ver, ".cas.new"), Error::Other);
@@ -427,12 +532,15 @@ macro_rules! link_keyvalue_pkg {
       })?;
       inst.func_wrap_async("swap", |mut store, (cas, val): (Resource<WasiKvCas>, WasmList<u8>)| {
         let val_res = match charge_host_call(&mut store, concat!("wasi:keyvalue/atomics@", $ver, ".swap")) {
-          Ok(Ok(())) => lift_bounded_kv_bytes(&store, &val, "kv value").map_err(Error::from),
+          Ok(Ok(())) => check_kv_len(store.data(), "kv value", val.len())
+            .and_then(|()| reserve_host_heap(store.data(), val.len()).map_err(KvErr::Other))
+            .and_then(|res| lift_bounded_kv_bytes(&store, &val, "kv value").map(|v| (v, res)))
+            .map_err(Error::from),
           Ok(Err(err)) => Err(Error::Other(err)),
           Err(trap) => ready_ret!(Err(trap)),
         };
-        let value = match val_res {
-          Ok(v) => v,
+        let (value, mut val_reservation) = match val_res {
+          Ok(pair) => pair,
           Err(err) => {
             let data = store.data_mut();
             let _ = data.wasi_cloud_resources.take_owned(&mut data.wasi_table, cas);
@@ -459,13 +567,18 @@ macro_rules! link_keyvalue_pkg {
         if !kv.has_backend_for(&store_name) {
           let kv = kv.clone();
           let res = kv.compare_and_swap_ref(&store_name, &key, expected_version, value, None).map_err(KvErr::Other);
+          drop(val_reservation);
           ready_ret!(Ok((map_cas_outcome(state, &kv, store_name, key, res),)));
         }
         let kv = kv.clone();
         let timeout = state.caller_context.limits.max_call_duration;
+        if !val_reservation.try_grow(store_name.len().saturating_add(key.len())) {
+          ready_ret!(Ok((Err(CasError::StoreError(Error::Other(HOST_HEAP_BUDGET_ERR.to_owned()))),)));
+        }
         let (s_move, k_move) = (store_name.clone(), key.clone());
         Box::new(async move {
           let res = run_wasi_kv_write(kv.clone(), timeout, concat!("wasi:keyvalue/atomics@", $ver, ".swap"), move |s| s.compare_and_swap(s_move, k_move, expected_version, value, None)).await;
+          drop(val_reservation);
           Ok((map_cas_outcome(store.data_mut(), &kv, store_name, key, res),))
         })
       })?;
@@ -475,21 +588,52 @@ macro_rules! link_keyvalue_pkg {
       let mut inst = $linker.instance(concat!("wasi:keyvalue/batch@", $ver))?;
       inst.func_wrap("get-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
         charge_sync!(store, concat!("wasi:keyvalue/batch@", $ver, ".get-many"), Error::Other);
-        let keys = try_res_sync!(lift_bounded_kv_keys(&mut store, &keys, "get_many")?);
+        let (keys, mut res) = try_res_sync!(lift_bounded_kv_keys(&mut store, &keys, "get_many")?);
         let (s, kv) = try_res_sync!(resolve_kv_bucket(store.data(), &b)?);
         let vals = try_res_sync!(kv.validated_get_many(&store.data().caller_context, &s, &keys).map_err(KvErr::from));
+        let val_bytes = vals.iter().map(|v| v.as_ref().map_or(0, |b| b.len())).fold(0usize, usize::saturating_add);
+        if !res.try_grow(val_bytes) {
+          return Ok((Err(Error::Other(HOST_HEAP_BUDGET_ERR.to_owned())),));
+        }
+        store.data_mut().retain_lowering_reservation(res);
         Ok((Ok::<_, Error>(keys.into_iter().zip(vals).map(|($k, $v)| $map_get_many).collect::<Vec<_>>()),))
       })?;
       inst.func_wrap_async("set-many", |mut store, (b, kvs): (Resource<WasiKvBucket>, WasmList<(WasmStr, WasmList<u8>)>)| {
         charge_async!(store, concat!("wasi:keyvalue/batch@", $ver, ".set-many"), Error::Other);
-        let entries = try_res_async!(try_trap_async!(lift_bounded_kv_set_many(&mut store, &kvs)));
+        let (entries, write_res) = try_res_async!(try_trap_async!(lift_bounded_kv_set_many(&mut store, &kvs)));
         let max_bytes = store.data().caller_context.max_payload_bytes();
-        dispatch_kv_write!(store, b, "batch", "set-many", |s, kv| kv.set_many_ref(s, entries, Some(max_bytes)), |s, kv| kv.set_many(s, entries, Some(max_bytes)))
+        dispatch_kv_write!(
+          store,
+          b,
+          "batch",
+          "set-many",
+          |s, kv| {
+            let _write_res = write_res;
+            kv.set_many_ref(s, entries, Some(max_bytes))
+          },
+          |s, kv| {
+            let _write_res = write_res;
+            kv.set_many(s, entries, Some(max_bytes))
+          }
+        )
       })?;
       inst.func_wrap_async("delete-many", |mut store, (b, keys): (Resource<WasiKvBucket>, WasmList<WasmStr>)| {
         charge_async!(store, concat!("wasi:keyvalue/batch@", $ver, ".delete-many"), Error::Other);
-        let keys = try_res_async!(try_trap_async!(lift_bounded_kv_keys(&mut store, &keys, "delete_many")));
-        dispatch_kv_write!(store, b, "batch", "delete-many", |s, kv| kv.delete_many(s, &keys).map(|_| ()), |s, kv| kv.delete_many(&s, &keys).map(|_| ()))
+        let (keys, write_res) = try_res_async!(try_trap_async!(lift_bounded_kv_keys(&mut store, &keys, "delete_many")));
+        dispatch_kv_write!(
+          store,
+          b,
+          "batch",
+          "delete-many",
+          |s, kv| {
+            let _write_res = write_res;
+            kv.delete_many(s, &keys).map(|_| ())
+          },
+          |s, kv| {
+            let _write_res = write_res;
+            kv.delete_many(&s, &keys).map(|_| ())
+          }
+        )
       })?;
     }
   }};
@@ -701,8 +845,9 @@ struct LazyOtelSpanData {
   _dropped_links: u32,
 }
 #[inline]
-fn trunc_str(s: &str, max_bytes: usize) -> String {
-  s[..s.floor_char_boundary(max_bytes)].to_owned()
+fn trunc_str_budgeted(s: &str, max_bytes: usize, res: &mut HostHeapReservation) -> Option<String> {
+  let slice = &s[..s.floor_char_boundary(max_bytes)];
+  res.try_grow(slice.len()).then(|| slice.to_owned())
 }
 #[inline]
 fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
@@ -712,23 +857,33 @@ fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
   Some(raw.to_owned())
 }
 fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
-  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<U>,
-) -> wasmtime::Result<Vec<U>> {
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize,
+  mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<Option<U>>,
+) -> wasmtime::Result<Option<Vec<U>>> {
   let count = list.len().min(limit);
   let mut out = Vec::with_capacity(count);
   for i in 0..count {
     let Some(item) = list.get(&mut *store, i) else {
       break;
     };
-    out.push(map(store, item?)?);
+    let Some(mapped) = map(store, item?)? else {
+      return Ok(None);
+    };
+    out.push(mapped);
   }
-  Ok(out)
+  Ok(Some(out))
 }
-fn lift_bounded_otel_attrs(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize) -> wasmtime::Result<Vec<(String, String)>> {
+fn lift_bounded_otel_attrs(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize, res: &mut HostHeapReservation,
+) -> wasmtime::Result<Option<Vec<(String, String)>>> {
   lift_bounded_map(store, list, max_attrs, |store, kv| {
-    let k = trunc_str(&kv.key.to_str(&*store)?, max_str);
-    let v = trunc_str(&kv.value.to_str(&*store)?, max_str);
-    Ok((k, v))
+    let Some(k) = trunc_str_budgeted(&kv.key.to_str(&*store)?, max_str, res) else {
+      return Ok(None);
+    };
+    let Some(v) = trunc_str_budgeted(&kv.value.to_str(&*store)?, max_str, res) else {
+      return Ok(None);
+    };
+    Ok(Some((k, v)))
   })
 }
 #[inline]
@@ -744,24 +899,26 @@ fn empty_otel_span_context() -> wasi::otel::tracing::SpanContext {
     trace_state: Vec::new(),
   }
 }
-fn active_otel_span_context(state: &WasmStoreState) -> wasi::otel::tracing::SpanContext {
+fn active_otel_span_context(state: &mut WasmStoreState) -> wasi::otel::tracing::SpanContext {
   let Some(ctx) = current_trace_context() else {
     return empty_otel_span_context();
   };
   let trace_flags = if (ctx.trace_flags & 0x01) != 0 { wasi::otel::tracing::TraceFlags::SAMPLED } else { wasi::otel::tracing::TraceFlags::empty() };
-  wasi::otel::tracing::SpanContext {
-    trace_id: ctx.trace_id_hex(),
-    span_id: ctx.span_id_hex(),
-    trace_flags,
-    is_remote: true,
-    trace_state: ctx.tracestate_entries(state.max_span_attributes, state.max_span_string_bytes),
-  }
+  let trace_id = ctx.trace_id_hex();
+  let span_id = ctx.span_id_hex();
+  let trace_state = ctx.tracestate_entries(state.max_span_attributes, state.max_span_string_bytes);
+  let bytes = trace_state.iter().fold(trace_id.len().saturating_add(span_id.len()), |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+  let Some(res) = state.host_heap_budget.try_reserve(bytes) else {
+    return empty_otel_span_context();
+  };
+  state.retain_lowering_reservation(res);
+  wasi::otel::tracing::SpanContext { trace_id, span_id, trace_flags, is_remote: true, trace_state }
 }
-fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelSpanData) -> wasmtime::Result<WasmSpanRecord> {
+fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelSpanData) -> wasmtime::Result<Option<(WasmSpanRecord, HostHeapReservation)>> {
   use wasi::otel::tracing::SpanKind as K;
-  let (max_attrs, max_events, max_str) = {
+  let (max_attrs, max_events, max_str, mut res) = {
     let st = store.data();
-    (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes)
+    (st.max_span_attributes, st.max_span_events, st.max_span_string_bytes, st.host_heap_budget.empty_reservation())
   };
   let active = current_trace_context();
   let guest_trace_id = validate_w3c_hex_id(&data.span_context.trace_id.to_str(&*store)?, 32);
@@ -774,7 +931,12 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
   let trace_id = guest_trace_id.or(active_trace_id).unwrap_or_else(|| EMPTY_TRACE_ID.to_owned());
   let span_id = validate_w3c_hex_id(&data.span_context.span_id.to_str(&*store)?, 16).unwrap_or_else(|| EMPTY_SPAN_ID.to_owned());
   let parent_span_id = validate_w3c_hex_id(&data.parent_span_id.to_str(&*store)?, 16).or_else(|| same_trace.then(|| active.as_ref().map(super::trace::WasmTraceContext::span_id_hex)).flatten());
-  let name = trunc_str(&data.name.to_str(&*store)?, max_str);
+  if !res.try_grow(trace_id.len().saturating_add(span_id.len()).saturating_add(parent_span_id.as_ref().map_or(0, String::len))) {
+    return Ok(None);
+  }
+  let Some(name) = trunc_str_budgeted(&data.name.to_str(&*store)?, max_str, &mut res) else {
+    return Ok(None);
+  };
   let start_ns = datetime_to_unix_nanos(data.start_time);
   let end_ns = datetime_to_unix_nanos(data.end_time);
   let start_time_unix_nanos = (start_ns > 0).then_some(start_ns);
@@ -793,36 +955,63 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
   let (is_error, status) = match data.status {
     LazyOtelStatus::Unset => (false, WasmSpanStatus::Unset),
     LazyOtelStatus::Ok => (false, WasmSpanStatus::Ok),
-    LazyOtelStatus::Error(msg) => (true, WasmSpanStatus::Error(trunc_str(&msg.to_str(&*store)?, max_str))),
+    LazyOtelStatus::Error(msg) => {
+      let Some(m) = trunc_str_budgeted(&msg.to_str(&*store)?, max_str, &mut res) else {
+        return Ok(None);
+      };
+      (true, WasmSpanStatus::Error(m))
+    }
   };
-  let attributes = lift_bounded_otel_attrs(store, &data.attributes, max_attrs, max_str)?;
-  let events = lift_bounded_map(store, &data.events, max_events, |store, ev| {
-    let ev_name = trunc_str(&ev.name.to_str(&*store)?, max_str);
-    let ev_attrs = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str)?;
-    Ok(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs })
-  })?;
-  Ok(WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos, end_time_unix_nanos, kind, status, attributes, events })
+  let Some(attributes) = lift_bounded_otel_attrs(store, &data.attributes, max_attrs, max_str, &mut res)? else {
+    return Ok(None);
+  };
+  let Some(events) = lift_bounded_map(store, &data.events, max_events, |store, ev| {
+    let Some(ev_name) = trunc_str_budgeted(&ev.name.to_str(&*store)?, max_str, &mut res) else {
+      return Ok(None);
+    };
+    let Some(ev_attrs) = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str, &mut res)? else {
+      return Ok(None);
+    };
+    Ok(Some(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs }))
+  })?
+  else {
+    return Ok(None);
+  };
+  Ok(Some((WasmSpanRecord { trace_id, span_id, parent_span_id, name, duration_us, is_error, start_time_unix_nanos, end_time_unix_nanos, kind, status, attributes, events }, res)))
 }
 fn lift_bounded_otel_data_points(
-  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelDataPoint>, max_pts: usize, max_attrs: usize, max_str: usize,
-) -> wasmtime::Result<Vec<WasmOtelMetricDataPoint>> {
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelDataPoint>, max_pts: usize, max_attrs: usize, max_str: usize, res: &mut HostHeapReservation,
+) -> wasmtime::Result<Option<Vec<WasmOtelMetricDataPoint>>> {
   lift_bounded_map(store, list, max_pts, |store, dp| {
+    if !res.try_grow(std::mem::size_of::<WasmOtelMetricDataPoint>()) {
+      return Ok(None);
+    }
     let value = match dp.value {
       LazyOtelDataValue::F64(v) => WasmOtelMetricValue::F64(v),
       LazyOtelDataValue::S64(v) => WasmOtelMetricValue::I64(v),
       LazyOtelDataValue::U64(v) => WasmOtelMetricValue::U64(v),
     };
-    let attributes = lift_bounded_otel_attrs(store, &dp.attributes, max_attrs, max_str)?;
-    Ok(WasmOtelMetricDataPoint { value, attributes })
+    let Some(attributes) = lift_bounded_otel_attrs(store, &dp.attributes, max_attrs, max_str, res)? else {
+      return Ok(None);
+    };
+    Ok(Some(WasmOtelMetricDataPoint { value, attributes }))
   })
 }
-fn lift_bounded_list<T: ComponentType + Lift + 'static>(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize) -> wasmtime::Result<Vec<T>> {
-  lift_bounded_map(store, list, limit, |_, item| Ok(item))
+fn lift_bounded_list<T: ComponentType + Lift + 'static>(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, res: &mut HostHeapReservation,
+) -> wasmtime::Result<Option<Vec<T>>> {
+  let count = list.len().min(limit);
+  if !res.try_grow(count.saturating_mul(std::mem::size_of::<T>())) {
+    return Ok(None);
+  }
+  lift_bounded_map(store, list, limit, |_, item| Ok(Some(item)))
 }
-fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: &LazyOtelResourceMetrics, remaining_budget: usize) -> wasmtime::Result<Vec<WasmOtelMetricRecord>> {
-  let (max_attrs, max_pts, max_str) = {
+fn lift_bounded_otel_metrics(
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: &LazyOtelResourceMetrics, remaining_budget: usize,
+) -> wasmtime::Result<Option<(Vec<WasmOtelMetricRecord>, HostHeapReservation)>> {
+  let (max_attrs, max_pts, max_str, mut res) = {
     let st = store.data();
-    (st.max_span_attributes, st.max_metric_data_points, st.max_span_string_bytes)
+    (st.max_span_attributes, st.max_metric_data_points, st.max_span_string_bytes, st.host_heap_budget.empty_reservation())
   };
   let mut out = Vec::new();
   let scope_count = rm.scope_metrics.len().min(remaining_budget);
@@ -834,61 +1023,113 @@ fn lift_bounded_otel_metrics(store: &mut wasmtime::StoreContextMut<'_, WasmStore
       break;
     };
     let sm = s_item?;
-    let scope_name = trunc_str(&sm.scope.name.to_str(&*store)?, max_str);
+    let Some(scope_name) = trunc_str_budgeted(&sm.scope.name.to_str(&*store)?, max_str, &mut res) else {
+      return Ok(None);
+    };
     let m_count = sm.metrics.len().min(remaining_budget.saturating_sub(out.len()));
     for mi in 0..m_count {
       let Some(m_item) = sm.metrics.get(&mut *store, mi) else {
         break;
       };
       let m = m_item?;
-      let name = trunc_str(&m.name.to_str(&*store)?, max_str);
-      let description = trunc_str(&m.description.to_str(&*store)?, max_str);
-      let unit = trunc_str(&m.unit.to_str(&*store)?, max_str);
+      let Some(name) = trunc_str_budgeted(&m.name.to_str(&*store)?, max_str, &mut res) else {
+        return Ok(None);
+      };
+      let Some(description) = trunc_str_budgeted(&m.description.to_str(&*store)?, max_str, &mut res) else {
+        return Ok(None);
+      };
+      let Some(unit) = trunc_str_budgeted(&m.unit.to_str(&*store)?, max_str, &mut res) else {
+        return Ok(None);
+      };
+      if mi > 0 && !res.try_grow(scope_name.len()) {
+        return Ok(None);
+      }
       let (time_unix_nanos, data) = match m.data {
-        LazyOtelMetricData::Gauge(g) => (datetime_to_unix_nanos(g.time), WasmOtelMetricData::Gauge(lift_bounded_otel_data_points(store, &g.data_points, max_pts, max_attrs, max_str)?)),
+        LazyOtelMetricData::Gauge(g) => {
+          let Some(pts) = lift_bounded_otel_data_points(store, &g.data_points, max_pts, max_attrs, max_str, &mut res)? else {
+            return Ok(None);
+          };
+          (datetime_to_unix_nanos(g.time), WasmOtelMetricData::Gauge(pts))
+        }
         LazyOtelMetricData::Sum(s) => {
-          (datetime_to_unix_nanos(s.time), WasmOtelMetricData::Sum { is_monotonic: s.is_monotonic, data_points: lift_bounded_otel_data_points(store, &s.data_points, max_pts, max_attrs, max_str)? })
+          let Some(pts) = lift_bounded_otel_data_points(store, &s.data_points, max_pts, max_attrs, max_str, &mut res)? else {
+            return Ok(None);
+          };
+          (datetime_to_unix_nanos(s.time), WasmOtelMetricData::Sum { is_monotonic: s.is_monotonic, data_points: pts })
         }
         LazyOtelMetricData::Histogram(h) => {
-          let pts = lift_bounded_map(store, &h.data_points, max_pts, |store, hp| {
-            let bounds = lift_bounded_list(store, &hp.bounds, max_pts)?;
-            let bucket_counts = lift_bounded_list(store, &hp.bucket_counts, max_pts.saturating_add(1))?;
-            let attributes = lift_bounded_otel_attrs(store, &hp.attributes, max_attrs, max_str)?;
-            Ok(WasmOtelHistogramDataPoint { count: hp.count, sum: hp.sum, min: hp.min, max: hp.max, bounds, bucket_counts, attributes })
-          })?;
+          let Some(pts) = lift_bounded_map(store, &h.data_points, max_pts, |store, hp| {
+            let Some(bounds) = lift_bounded_list(store, &hp.bounds, max_pts, &mut res)? else {
+              return Ok(None);
+            };
+            let Some(bucket_counts) = lift_bounded_list(store, &hp.bucket_counts, max_pts.saturating_add(1), &mut res)? else {
+              return Ok(None);
+            };
+            let Some(attributes) = lift_bounded_otel_attrs(store, &hp.attributes, max_attrs, max_str, &mut res)? else {
+              return Ok(None);
+            };
+            Ok(Some(WasmOtelHistogramDataPoint { count: hp.count, sum: hp.sum, min: hp.min, max: hp.max, bounds, bucket_counts, attributes }))
+          })?
+          else {
+            return Ok(None);
+          };
           (datetime_to_unix_nanos(h.time), WasmOtelMetricData::Histogram(pts))
         }
       };
       out.push(WasmOtelMetricRecord { name, description, unit, scope_name: scope_name.clone(), time_unix_nanos, data });
     }
   }
-  Ok(out)
+  Ok(Some((out, res)))
 }
-fn build_bounded_guest_log_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelLogRecord) -> wasmtime::Result<WasmOtelLogRecord> {
-  let (max_attrs, max_str) = {
+fn build_bounded_guest_log_record(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, data: LazyOtelLogRecord) -> wasmtime::Result<Option<(WasmOtelLogRecord, HostHeapReservation)>> {
+  let (max_attrs, max_str, mut res) = {
     let st = store.data();
-    (st.max_span_attributes, st.max_span_string_bytes)
+    (st.max_span_attributes, st.max_span_string_bytes, st.host_heap_budget.empty_reservation())
   };
-  let severity_text = data.severity_text.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
-  let body = data.body.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
-  let event_name = data.event_name.map(|s| Ok::<_, wasmtime::Error>(trunc_str(&s.to_str(&*store)?, max_str))).transpose()?;
+  let severity_text = match data.severity_text {
+    Some(s) => match trunc_str_budgeted(&s.to_str(&*store)?, max_str, &mut res) {
+      Some(v) => Some(v),
+      None => return Ok(None),
+    },
+    None => None,
+  };
+  let body = match data.body {
+    Some(s) => match trunc_str_budgeted(&s.to_str(&*store)?, max_str, &mut res) {
+      Some(v) => Some(v),
+      None => return Ok(None),
+    },
+    None => None,
+  };
+  let event_name = match data.event_name {
+    Some(s) => match trunc_str_budgeted(&s.to_str(&*store)?, max_str, &mut res) {
+      Some(v) => Some(v),
+      None => return Ok(None),
+    },
+    None => None,
+  };
   let attributes = match data.attributes {
-    Some(ref list) => lift_bounded_otel_attrs(store, list, max_attrs, max_str)?,
+    Some(ref list) => match lift_bounded_otel_attrs(store, list, max_attrs, max_str, &mut res)? {
+      Some(v) => v,
+      None => return Ok(None),
+    },
     None => Vec::new(),
   };
-  Ok(WasmOtelLogRecord {
-    timestamp_unix_nanos: data.timestamp.map(datetime_to_unix_nanos),
-    observed_timestamp_unix_nanos: data.observed_timestamp.map(datetime_to_unix_nanos),
-    severity_text,
-    severity_number: data.severity_number,
-    body,
-    event_name,
-    attributes,
-  })
+  Ok(Some((
+    WasmOtelLogRecord {
+      timestamp_unix_nanos: data.timestamp.map(datetime_to_unix_nanos),
+      observed_timestamp_unix_nanos: data.observed_timestamp.map(datetime_to_unix_nanos),
+      severity_text,
+      severity_number: data.severity_number,
+      body,
+      event_name,
+      attributes,
+    },
+    res,
+  )))
 }
 fn handle_otel_single<T, R>(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, metric: &'static str, data: T, has_hook: fn(&super::handle::WasmPluginObserver) -> bool,
-  budget: fn(&mut WasmStoreState) -> (&mut u32, u32), build: fn(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<R>, record: fn(&super::handle::WasmPluginObserver, &R),
+  budget: fn(&mut WasmStoreState) -> (&mut u32, u32), build: OtelRecordBuilder<T, R>, record: fn(&super::handle::WasmPluginObserver, &R),
 ) -> wasmtime::Result<()> {
   if charge_host_call(store, metric)?.is_err() {
     return Ok(());
@@ -903,7 +1144,9 @@ fn handle_otel_single<T, R>(
     }
     *emitted = emitted.saturating_add(1);
   }
-  let rec = build(store, data)?;
+  let Some((rec, _res)) = build(store, data)? else {
+    return Ok(());
+  };
   if let Some(obs) = store.data().observer.as_ref() {
     record(obs, &rec);
   }
@@ -931,7 +1174,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.outer-span-context")?.is_err() {
         return Ok((empty_otel_span_context(),));
       }
-      Ok((active_otel_span_context(store.data()),))
+      Ok((active_otel_span_context(store.data_mut()),))
     })?;
     inst.func_wrap("on-start", |mut store, (_context,): (LazyOtelSpanContext,)| {
       let _ = charge_host_call(&mut store, "wasi:otel/tracing@0.2.0-rc.2.on-start")?;
@@ -966,7 +1209,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
       if remaining == 0 {
         return Ok((Ok(()),));
       }
-      let records = lift_bounded_otel_metrics(&mut store, &rm, remaining)?;
+      let Some((records, _res)) = lift_bounded_otel_metrics(&mut store, &rm, remaining)? else {
+        return Ok((Err(HOST_HEAP_BUDGET_ERR.to_owned()),));
+      };
       let added = u32::try_from(records.len()).unwrap_or(u32::MAX);
       store.data_mut().guest_metrics_emitted = store.data().guest_metrics_emitted.saturating_add(added);
       if let Some(obs) = store.data().observer.as_ref() {

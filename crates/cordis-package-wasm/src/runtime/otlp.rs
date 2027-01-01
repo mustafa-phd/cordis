@@ -223,7 +223,7 @@ impl OtlpExporterHandle {
     if traces_url.is_none() && metrics_url.is_none() && logs_url.is_none() {
       return Err("OTLP exporter requires at least one configured endpoint".to_owned());
     }
-    let ctx = cordis_core::Context::new();
+    let mut ctxs: Vec<cordis_core::Context> = Vec::with_capacity(2);
     let mut remote_http: Option<Http> = None;
     let mut loopback_http: Option<Http> = None;
     let mut build_endpoint = |url_opt: Option<String>| -> Result<Option<OtlpEndpoint>, String> {
@@ -235,8 +235,10 @@ impl OtlpExporterHandle {
       let http = match slot {
         Some(existing) => existing.clone(),
         None => {
+          let ctx = cordis_core::Context::new();
           let http_cfg = HttpConfig::default().block_private_ips(!config.allow_private_ips).allow_loopback(use_loopback).redirect(RedirectMode::Error);
           let client = Http::register(&ctx, http_cfg).map_err(|e| format!("failed to initialize OTLP HTTP client: {e}"))?;
+          ctxs.push(ctx);
           *slot = Some(client.clone());
           client
         }
@@ -250,7 +252,7 @@ impl OtlpExporterHandle {
     let dropped_records = Arc::new(AtomicU64::new(0));
     let export_timeout = config.export_timeout.max(Duration::from_millis(1));
     let worker = OtlpWorker {
-      _ctx: ctx,
+      _ctxs: ctxs,
       traces_ep,
       metrics_ep,
       logs_ep,
@@ -329,7 +331,7 @@ impl OtlpExporterHandle {
 }
 
 struct OtlpWorker {
-  _ctx: cordis_core::Context,
+  _ctxs: Vec<cordis_core::Context>,
   traces_ep: Option<OtlpEndpoint>,
   metrics_ep: Option<OtlpEndpoint>,
   logs_ep: Option<OtlpEndpoint>,

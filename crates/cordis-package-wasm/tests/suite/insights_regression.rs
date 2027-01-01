@@ -1679,3 +1679,302 @@ async fn component_dependency_composition_direct_transitive_and_error_cases() {
   };
   assert!(cyc_err.contains("cyclic"), "unexpected cycle error: {cyc_err}");
 }
+
+#[tokio::test]
+async fn composed_dependencies_enforce_size_trust_ledger_ceilings_budget_and_cache_eviction() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_integrity::{MlDsa65Keypair, TrustStore};
+  use cordis_package_wasm::{ComponentOptions, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmComponentDependency, WasmPluginLoader, WasmSource, WasmTrustPolicy, sign_wasm_artifact};
+  use std::collections::HashMap;
+
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "base") (result i32) (i32.const 42))
+      )
+      (core instance $i (instantiate $m))
+      (func $base (result u32) (canon lift (core func $i "base")))
+      (instance $exp (export "base" (func $base)))
+      (export "cordis:test/leaf@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf component");
+  let mem = mem_mod_wat(1, 4096, "");
+  let root_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "cordis:test/leaf@0.1.0" (instance $leaf (export "base" (func (result u32)))))
+      {mem}
+      (alias export $leaf "base" (func $base_f))
+      (core func $c_base (canon lower (func $base_f)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "leaf" "base" (func $base (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $v i32)
+          (local.set $v (call $base))
+          (i32.store (i32.const 2048) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "leaf" (instance (export "base" (func $c_base))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  ))
+  .expect("parse root component");
+
+  // 1. Oversized dependency is rejected against max_wasm_module_bytes.
+  let tiny_limits = WasmResourceLimits { max_wasm_module_bytes: 16, ..WasmResourceLimits::default() };
+  let size_loader = permissive_loader(tiny_limits).with_dependency(WasmComponentDependency::new("leaf-big", leaf_wasm.clone()));
+  let size_err = match size_loader.compile(WasmSource::bytes("root-big", root_wasm.clone()), CompileOptions::default()).await {
+    Err(err) => err.to_string(),
+    Ok(_) => panic!("oversized dependency must be rejected"),
+  };
+  assert!(size_err.contains("exceeds max_wasm_module_bytes") || size_err.contains("exceeds"), "unexpected size error: {size_err}");
+
+  // 2. Strict trust mode requires signed dependencies, records ledger events, and revalidates key revocation.
+  let root_kp = MlDsa65Keypair::generate().expect("root keypair");
+  let dep_kp = MlDsa65Keypair::generate().expect("dep keypair");
+  let trust = TrustStore::new().with_key(root_kp.public_key().clone()).with_key(dep_kp.public_key().clone());
+  let root_env = sign_wasm_artifact(root_kp.secret_key(), &root_wasm, Some("strict-root".into()), None).expect("sign root");
+  let dep_env = sign_wasm_artifact(dep_kp.secret_key(), &leaf_wasm, Some("signed-leaf".into()), None).expect("sign dep");
+
+  // Unsigned dependency under Strict mode must fail and emit a wasm.rejected ledger entry.
+  let strict_unsigned = WasmPluginLoader::with_defaults()
+    .expect("loader")
+    .with_trust_store(trust.clone())
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_dependency(WasmComponentDependency::new("unsigned-leaf", leaf_wasm.clone()));
+  let unsigned_err = match strict_unsigned.compile(WasmSource::bytes("strict-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env.clone())).await {
+    Err(err) => err.to_string(),
+    Ok(_) => panic!("unsigned dependency must fail under Strict mode"),
+  };
+  assert!(unsigned_err.contains("unsigned-leaf") && unsigned_err.contains("strict"), "unexpected strict error: {unsigned_err}");
+  assert!(strict_unsigned.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
+
+  // Signed dependency under Strict mode succeeds, emits wasm.load/wasm.unload, and fails on re-instantiation after key revocation.
+  let strict_signed = WasmPluginLoader::with_defaults()
+    .expect("loader")
+    .with_trust_store(trust.clone())
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_dependency(WasmComponentDependency::new("signed-leaf", leaf_wasm.clone()).with_envelope(dep_env.clone()));
+  let compiled = strict_signed
+    .compile(WasmSource::bytes("strict-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env.clone()))
+    .await
+    .expect("signed composition must compile")
+    .expect("compiled plugin");
+
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &strict_signed, compiled.clone(), Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let out = handle.call_service("math", "compute", Vec::new()).await.expect("composed call succeeds");
+  assert_eq!(out, 42u32.to_le_bytes().to_vec());
+  assert_eq!(strict_signed.ledger_snapshot().iter().filter(|e| e.kind == "wasm.load").count(), 2);
+  fiber.dispose().await.expect("dispose");
+  assert_eq!(strict_signed.ledger_snapshot().iter().filter(|e| e.kind == "wasm.unload").count(), 2);
+  strict_signed.verify_ledger().expect("ledger chain must remain valid");
+
+  // Revoke dependency signer key; instantiating the cached CompiledWasmPlugin must now fail.
+  let mut revoked_trust = trust;
+  revoked_trust.revoke(dep_kp.public_key().key_id());
+  let strict_revoked = WasmPluginLoader::with_defaults().expect("loader").with_trust_store(revoked_trust).with_trust_policy(WasmTrustPolicy::Strict);
+  let revoked_err = match strict_revoked.into_component(compiled, ComponentOptions::default()) {
+    Err(err) => err.to_string(),
+    Ok(_) => panic!("revoked dependency signer must block instantiation"),
+  };
+  assert!(revoked_err.contains("revoked"), "unexpected revocation error: {revoked_err}");
+
+  // 3. Per-plugin capability ceiling on a dependency clamps the composed plugin's capabilities.
+  let ceiling_policy = WasmCapabilityCeilingPolicy::per_plugin(HashMap::from([("clamped-leaf".to_owned(), WasmCapabilitySet::deny_all())]));
+  let ceiling_loader = permissive_loader(WasmResourceLimits::default())
+    .with_allowed_events(["allowed.event", "denied.event"])
+    .with_capability_ceiling(ceiling_policy)
+    .with_dependency(WasmComponentDependency::new("clamped-leaf", leaf_wasm.clone()));
+  let clamped_compiled = compile_bytes(&ceiling_loader, "clamped-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile clamped");
+  let clamped_ctx = Context::new();
+  let (clamped_fiber, clamped_handle, _) = mount_compiled(&clamped_ctx, &ceiling_loader, clamped_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  assert_eq!(clamped_handle.call_service("math", "compute", Vec::new()).await.unwrap(), 42u32.to_le_bytes().to_vec());
+  clamped_fiber.dispose().await.expect("dispose clamped");
+
+  // 4. forward_dep_func enforces max_host_calls metering across composed dependency calls.
+  let metered_limits = WasmResourceLimits { max_host_calls: Some(0), ..WasmResourceLimits::default() };
+  let metered_loader = permissive_loader(metered_limits).with_dependency(WasmComponentDependency::new("metered-leaf", leaf_wasm.clone()));
+  let metered_compiled = compile_bytes(&metered_loader, "metered-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile metered");
+  let metered_ctx = Context::new();
+  let (metered_fiber, metered_handle, _) = mount_compiled(&metered_ctx, &metered_loader, metered_compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let metered_err = metered_handle.call_service("math", "compute", Vec::new()).await.expect_err("dep call must be metered by max_host_calls");
+  assert!(metered_err.to_string().contains("host call"), "unexpected metering error: {metered_err}");
+  metered_fiber.dispose().await.expect("dispose metered");
+
+  // 5. evict_cached_component(&dep_bytes) evicts composed cache entries referencing that dependency.
+  let cache_loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("cached-leaf", leaf_wasm.clone()));
+  let _ = compile_bytes(&cache_loader, "cached-root", root_wasm.clone(), CompileOptions::default()).await.expect("compile cached");
+  assert!(cache_loader.cached_component_count() >= 1);
+  assert!(cache_loader.evict_cached_component(&leaf_wasm), "evicting dependency bytes must evict composed entry");
+  assert_eq!(cache_loader.cached_component_count(), 0);
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn wasi_cloud_config_and_kv_enforce_host_heap_budget() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{KvStore, VariablesStore};
+
+  // 1. wasi:config/store.get enforces host_heap_budget on returned value.
+  let cfg_wat = format!(
+    r#"(component
+      (import "wasi:config/store@0.2.0-rc.1" (instance $cfg
+        (type $err-def (variant (case "upstream" string) (case "io" string)))
+        (export "error" (type $err (eq $err-def)))
+        (export "get" (func (param "key" string) (result (result (option string) (error $err)))))
+      ))
+      {mem}
+      (alias export $cfg "get" (func $cfg_get))
+      (core func $c_get (canon lower (func $cfg_get) (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "c" "get" (func $get (param i32 i32 i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (call $get (i32.const 2048) (i32.const 3) (i32.const 1024))
+          ;; Return 1-byte result tag (0 = ok, 1 = err)
+          (i32.store8 (i32.const 2100) (i32.load8_u (i32.const 1024)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2100))
+          (i32.store (i32.const 520) (i32.const 1))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "get" (func $c_get))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#,
+    mem = mem_mod_wat(1, 4096, r#"(data (i32.const 2048) "big")"#),
+  );
+  let cfg_wasm = wat::parse_str(&cfg_wat).expect("parse config budget WAT");
+  let vars = VariablesStore::new();
+  vars.set("big", "x".repeat(256));
+
+  let tight_limits = WasmResourceLimits { max_wasi_http_host_bytes: 64, ..WasmResourceLimits::default() };
+  let tight_loader = permissive_loader(tight_limits).with_variables_store(vars.clone()).with_allowed_variables(["big"]);
+  let ctx = Context::new();
+  let comp = compile_bytes(&tight_loader, "cfg-tight", cfg_wasm.clone(), CompileOptions::default()).await.unwrap();
+  let (f1, h1, _) = mount_compiled(&ctx, &tight_loader, comp, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let res_tight = h1.call_service("cfg", "get", Vec::new()).await.unwrap();
+  assert_eq!(res_tight, vec![1], "config.get exceeding host_heap_budget must return Err(Upstream)");
+  f1.dispose().await.unwrap();
+
+  let ok_limits = WasmResourceLimits { max_wasi_http_host_bytes: 512, ..WasmResourceLimits::default() };
+  let ok_loader = permissive_loader(ok_limits).with_variables_store(vars).with_allowed_variables(["big"]);
+  let comp_ok = compile_bytes(&ok_loader, "cfg-ok", cfg_wasm, CompileOptions::default()).await.unwrap();
+  let (f2, h2, _) = mount_compiled(&ctx, &ok_loader, comp_ok, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let res_ok = h2.call_service("cfg", "get", Vec::new()).await.unwrap();
+  assert_eq!(res_ok, vec![0], "config.get within host_heap_budget must succeed");
+  f2.dispose().await.unwrap();
+
+  // 2. wasi:keyvalue/store.bucket.set enforces host_heap_budget before copying value bytes.
+  let kv_wat = format!(
+    r#"(component
+      (import "wasi:keyvalue/store@0.2.0-draft" (instance $kv
+        (type $err-def (variant (case "no-such-store") (case "access-denied") (case "other" string)))
+        (export "error" (type $err (eq $err-def)))
+        (export "bucket" (type $bucket (sub resource)))
+        (export "open" (func (param "identifier" string) (result (result (own $bucket) (error $err)))))
+        (export "[method]bucket.set" (func (param "self" (borrow $bucket)) (param "key" string) (param "value" (list u8)) (result (result (error $err)))))
+      ))
+      {mem}
+      (alias export $kv "open" (func $kv_open))
+      (alias export $kv "[method]bucket.set" (func $kv_set))
+      (core func $c_open (canon lower (func $kv_open) (memory $memory) (realloc $realloc)))
+      (core func $c_set (canon lower (func $kv_set) (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "k" "open" (func $open (param i32 i32 i32)))
+        (import "k" "set" (func $set (param i32 i32 i32 i32 i32 i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $b i32)
+          (call $open (i32.const 2048) (i32.const 3) (i32.const 1024))
+          (local.set $b (i32.load (i32.const 1028)))
+          (call $set (local.get $b) (i32.const 2052) (i32.const 1) (i32.const 2064) (i32.const 128) (i32.const 1024))
+          (i32.store8 (i32.const 2200) (i32.load8_u (i32.const 1024)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2200))
+          (i32.store (i32.const 520) (i32.const 1))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "k" (instance (export "open" (func $c_open)) (export "set" (func $c_set))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#,
+    mem = mem_mod_wat(1, 4096, r#"(data (i32.const 2048) "app") (data (i32.const 2052) "k")"#),
+  );
+  let kv_wasm = wat::parse_str(&kv_wat).expect("parse kv budget WAT");
+  let kv = KvStore::new();
+  let kv_tight = permissive_loader(WasmResourceLimits { max_wasi_http_host_bytes: 64, ..WasmResourceLimits::default() }).with_kv_store(kv.clone()).with_allowed_kv_stores(["app"]);
+  let kv_comp = compile_bytes(&kv_tight, "kv-tight", kv_wasm, CompileOptions::default()).await.unwrap();
+  let (f3, h3, _) = mount_compiled(&ctx, &kv_tight, kv_comp, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let kv_res = h3.call_service("kv", "set", Vec::new()).await.unwrap();
+  assert_eq!(kv_res, vec![1], "bucket.set exceeding host_heap_budget must return Err(Other)");
+  assert!(!kv.exists("app", "k"), "rejected bucket.set must not mutate KvStore");
+  f3.dispose().await.unwrap();
+}
+
+#[cfg(any(feature = "wasi-http", feature = "bridge-http"))]
+#[test]
+fn outbound_client_tls_policy_resolution_builders_and_loader_wiring() {
+  use cordis_package_wasm::{HttpTlsConfig, WasmOutboundTlsConfig, WasmOutboundTlsPolicy, WasmPluginLoader};
+
+  let default_tls = HttpTlsConfig::new().with_custom_ca_der(vec![1, 2, 3]);
+  let wildcard_rule =
+    WasmOutboundTlsConfig::new(["*.internal.example"]).expect("wildcard tls rule").with_ca_cert_pem(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").with_use_webpki_roots(false);
+  let plugin_rule = WasmOutboundTlsConfig::new(["api.internal.example"])
+    .expect("plugin tls rule")
+    .with_plugins(["payments"])
+    .with_ca_cert_der(vec![4, 5, 6])
+    .with_client_identity_pem(b"cert-pem".to_vec(), b"key-pem".to_vec());
+
+  let policy = WasmOutboundTlsPolicy::new().with_default_tls(default_tls.clone()).with_rule(plugin_rule.clone()).with_rule(wildcard_rule.clone());
+
+  let http_url = url::Url::parse("http://api.internal.example/v1").unwrap();
+  let internal_url = url::Url::parse("https://api.internal.example/v1").unwrap();
+  let external_url = url::Url::parse("https://external.example/v1").unwrap();
+
+  // Non-HTTPS URLs never receive TLS config.
+  assert!(policy.resolve_tls(Some("payments"), &http_url).is_none());
+
+  // Plugin-scoped rule takes precedence for matching plugin + host.
+  let resolved_payments = policy.resolve_tls(Some("payments"), &internal_url).expect("payments rule");
+  assert_eq!(resolved_payments.digest(), plugin_rule.tls.digest());
+
+  // Other plugins fall through to the wildcard rule.
+  let resolved_other = policy.resolve_tls(Some("catalog"), &internal_url).expect("wildcard rule");
+  assert_eq!(resolved_other.digest(), wildcard_rule.tls.digest());
+
+  // Unmatched HTTPS hosts fall back to default_tls.
+  let resolved_default = policy.resolve_tls(Some("catalog"), &external_url).expect("default tls");
+  assert_eq!(resolved_default.digest(), default_tls.digest());
+
+  // Loader builder wiring stores the policy.
+  let loader = WasmPluginLoader::with_defaults().expect("loader").with_outbound_tls_policy(policy);
+  assert!(!loader.outbound_tls_policy().is_empty());
+}

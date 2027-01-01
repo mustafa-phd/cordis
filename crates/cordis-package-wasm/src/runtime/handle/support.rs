@@ -106,6 +106,16 @@ pub(in crate::runtime) type InFlightCompileOutcome = Option<Result<CachedCompile
 pub(in crate::runtime) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(in crate::runtime) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
 #[derive(Clone)]
+pub(in crate::runtime) struct VerifiedDependencyMeta {
+  pub(in crate::runtime) name: String,
+  pub(in crate::runtime) digest: Blake3Hash,
+  pub(in crate::runtime) signer_key_id: Option<Blake3Hash>,
+  pub(in crate::runtime) verified_validity_window: (Option<u64>, Option<u64>),
+  pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
+  pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
+  pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
+}
+#[derive(Clone)]
 pub struct CompiledWasmPlugin {
   pub(in crate::runtime) name: String,
   pub(in crate::runtime) digest: Blake3Hash,
@@ -118,6 +128,7 @@ pub struct CompiledWasmPlugin {
   pub(in crate::runtime) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
   pub(in crate::runtime) trust_store_gen: u64,
   pub(in crate::runtime) verified_validity_window: (Option<u64>, Option<u64>),
+  pub(in crate::runtime) dependencies: Vec<VerifiedDependencyMeta>,
   pub(in crate::runtime) plugin_pre: Arc<PluginPre>,
 }
 impl CompiledWasmPlugin {

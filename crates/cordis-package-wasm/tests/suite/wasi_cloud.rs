@@ -995,6 +995,12 @@ async fn wasi_kv_cas_set_cas_delete_exhausts_shared_host_heap_budget_on_minimal(
             (loop $lp
               (br_if $done (i32.ge_u (local.get $i) (i32.const 16)))
               (call $set (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 65536) (i32.const 524288) (i32.const 512))
+              (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
+                (then
+                  (local.set $err_tag (i32.add (i32.load8_u (i32.const 516)) (i32.const 1)))
+                  (br $done)
+                )
+              )
               (call $cas-new (local.get $b) (i32.const 1032) (i32.const 1) (i32.const 512))
               (if (i32.ne (i32.load8_u (i32.const 512)) (i32.const 0))
                 (then

@@ -1,7 +1,51 @@
 use super::*;
 impl WasmPluginLoader {
+  fn revalidate_compiled_dependencies(&self, compiled: &mut CompiledWasmPlugin, trust_store: &TrustStore) -> Result<(), WasmHostError> {
+    if compiled.dependencies.is_empty() {
+      return Ok(());
+    }
+    let now = self.now_unix_secs()?;
+    for dep in &mut compiled.dependencies {
+      if let Some(key_id) = dep.signer_key_id {
+        if let Err(err) = revalidate_cached_signer_at(trust_store, key_id, dep.verified_validity_window, Some(&dep.name), now) {
+          if self.trust_policy == WasmTrustPolicy::Strict {
+            self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, Some(key_id));
+            return Err(err);
+          }
+          dep.signer_key_id = None;
+          dep.verified_validity_window = (None, None);
+        }
+      } else if self.trust_policy == WasmTrustPolicy::Strict {
+        return Err(self.reject_unsigned(dep.name.clone(), dep.digest));
+      }
+      if let Some(policy) = self.provenance_policy.as_deref() {
+        let Some(prov_key_id) = dep.provenance_signer_key_id else {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, None);
+          return Err(WasmHostError::IntegrityMismatch {
+            plugin_name: dep.name.clone(),
+            reason: "SLSA provenance policy is configured but cached dependency has no verified provenance attestation".into(),
+          });
+        };
+        if dep.verified_provenance_policy.as_deref() != Some(policy) {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, Some(prov_key_id));
+          return Err(WasmHostError::IntegrityMismatch { plugin_name: dep.name.clone(), reason: "SLSA provenance policy changed since dependency was compiled".into() });
+        }
+        if let Err(err) = revalidate_cached_signer_at(trust_store, prov_key_id, (None, None), Some(&dep.name), now) {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, Some(prov_key_id));
+          return Err(err);
+        }
+        if let Err(err) = policy.verify_finished_on_freshness(dep.provenance_finished_on_unix_secs, Some(now)) {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, Some(prov_key_id));
+          return Err(map_provenance_err(err, Some(&dep.name)));
+        }
+      }
+    }
+    Ok(())
+  }
   pub(super) fn build_component_from_compiled(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions, precomputed_manifest_digest: Option<Blake3Hash>) -> Result<Component, WasmHostError> {
     let (trust_store, current_gen) = self.load_trust_store();
+    self.revalidate_compiled_dependencies(&mut compiled, &trust_store)?;
+    let deps_all_signed = compiled.dependencies.iter().all(|d| d.signer_key_id.is_some());
     let (inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema) = if let Some(mut m) = options.manifest {
       let (digest, trimmed_m_name) = (compiled.digest(), m.name.trim());
       let plugin_name = if !trimmed_m_name.is_empty() { trimmed_m_name.to_owned() } else { compiled.name().to_owned() };
@@ -43,8 +87,13 @@ impl WasmPluginLoader {
       let limits = Arc::new(self.resolve_manifest_limits(&m)?);
       let (wasi, fs_root) = (Arc::new(CompiledWasiPolicy::new(self.resolve_manifest_wasi_policy_with_limits(&m, &limits)?, &limits)), self.resolve_manifest_fs_root(&m)?.map(Arc::from));
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
-      let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
-      let caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
+      let trust_verified = compiled.signer_key_id().is_some() && deps_all_signed && (!m.has_policy_overrides() || manifest_sig_verified);
+      let mut caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
+      for dep in &compiled.dependencies {
+        if !matches!(self.capability_ceiling, WasmCapabilityCeilingPolicy::TrustGatedPassthrough { .. }) || !trust_verified {
+          caps = caps.clamp_to(self.capability_ceiling.ceiling_for_plugin(&dep.name));
+        }
+      }
       let inject = if options.inject.iter().next().is_some() { Self::clamp_inject(options.inject, caps.allowed_inject()) } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
       if canonical_name != compiled.name() {
         compiled.name = canonical_name.to_owned();
@@ -56,7 +105,10 @@ impl WasmPluginLoader {
         return Err(self.reject_unsigned(compiled.name, compiled.digest));
       }
       self.validate_loader_wasi_policy()?;
-      let caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
+      let mut caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
+      for dep in &compiled.dependencies {
+        caps = caps.clamp_to(self.capability_ceiling.ceiling_for_plugin(&dep.name));
+      }
       let inject = Self::clamp_inject(options.inject, caps.allowed_inject());
       (inject, Arc::clone(&self.limits), Arc::clone(&self.wasi_policy), self.fs_root.clone(), caps, CapabilitySource::Loader, None)
     };
@@ -93,6 +145,7 @@ impl WasmPluginLoader {
       ledger: Arc::clone(&self.ledger),
       digest: compiled.digest,
       signer: compiled.signer_key_id,
+      dependency_ledger_entries: compiled.dependencies.into_iter().map(|d| (d.name, d.digest, d.signer_key_id)).collect(),
     });
     Ok(Self::build_component(component_name, inject, spec))
   }
@@ -161,6 +214,9 @@ impl WasmPluginLoader {
           obs.record_handle(handle);
         }
         record_wasm_ledger_event(&spec.ledger, if spec.signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &spec.plugin_name, spec.digest, spec.signer);
+        for (dep_name, dep_digest, dep_signer) in &spec.dependency_ledger_entries {
+          record_wasm_ledger_event(&spec.ledger, if dep_signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, dep_name, *dep_digest, *dep_signer);
+        }
         Ok(EffectOutput::async_disposer(move || {
           let (spec, slot, host, event_delivery) = (Arc::clone(&spec), handle_slot.clone(), Arc::clone(&host), Arc::clone(&event_delivery));
           Box::pin(async move {
@@ -187,6 +243,9 @@ impl WasmPluginLoader {
             }
             host.resources.drain_all();
             record_wasm_ledger_event(&spec.ledger, "wasm.unload", &spec.plugin_name, spec.digest, spec.signer);
+            for (dep_name, dep_digest, dep_signer) in &spec.dependency_ledger_entries {
+              record_wasm_ledger_event(&spec.ledger, "wasm.unload", dep_name, *dep_digest, *dep_signer);
+            }
             host.disposed.store(true, Ordering::Release);
             if let Some(err) = dispose_err {
               return Err(CoreError::from(err));

@@ -6,7 +6,11 @@ mod outbound;
 mod resources;
 mod tracker;
 
-use super::{handle::WasmPluginHandle, http_policy::WasmHttpPolicy, store::HostHeapReservation};
+use super::{
+  handle::WasmPluginHandle,
+  http_policy::{WasmHttpPolicy, WasmOutboundTlsPolicy},
+  store::HostHeapReservation,
+};
 use crate::wire::services::http::{MAX_HTTP_HEADER_NAME_BYTES, MAX_HTTP_HEADER_VALUE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_TOTAL_HEADER_BYTES};
 use cordis_core::lock::{lock, read, write};
 use cordis_http::{BoxByteStream, Bytes, Http, HttpConfig};
@@ -211,6 +215,7 @@ pub(super) struct WasiHttpHostState {
   outbound_semaphore: Arc<std::sync::OnceLock<Arc<Semaphore>>>,
   max_open_streams: usize,
   pub(super) policy: WasmHttpPolicy,
+  pub(super) tls_policy: WasmOutboundTlsPolicy,
   local_services: Arc<std::sync::RwLock<FxHashMap<String, WasmPluginHandle>>>,
   outbound_hook: Arc<std::sync::RwLock<Option<WasiHttpOutboundHook>>>,
   has_outbound_hook: Arc<AtomicBool>,

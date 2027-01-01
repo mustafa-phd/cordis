@@ -7,8 +7,8 @@ use super::engine::{
   instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
 };
 use super::handle::{
-  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, WasmPluginHandle, WasmPluginHandleSlot,
-  WasmPluginObserver, current_active_plugin_stack, run_with_timeout,
+  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, VerifiedDependencyMeta, WasmPluginHandle,
+  WasmPluginHandleSlot, WasmPluginObserver, current_active_plugin_stack, run_with_timeout,
 };
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
@@ -85,6 +85,48 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
     },
   )
 }
+struct ComponentCache {
+  lru: LruCache<Blake3Hash, CachedCompiledPlugin>,
+  by_component: HashMap<Blake3Hash, Vec<Blake3Hash>>,
+}
+impl ComponentCache {
+  fn with_capacity(cap: usize) -> Self {
+    Self { lru: LruCache::with_capacity(cap), by_component: HashMap::new() }
+  }
+  fn len(&self) -> usize {
+    self.lru.len()
+  }
+  fn get(&mut self, key: &Blake3Hash) -> Option<&CachedCompiledPlugin> {
+    self.lru.get(key)
+  }
+  fn insert(&mut self, key: Blake3Hash, val: CachedCompiledPlugin, member_digests: &[Blake3Hash]) {
+    self.lru.insert(key, val);
+    for &digest in member_digests {
+      if digest != key {
+        let entry = self.by_component.entry(digest).or_default();
+        if !entry.contains(&key) {
+          entry.push(key);
+        }
+      }
+    }
+  }
+  fn evict_by_digest(&mut self, digest: &Blake3Hash) -> bool {
+    let mut removed = self.lru.remove(digest).is_some();
+    if let Some(keys) = self.by_component.remove(digest) {
+      for key in keys {
+        removed |= self.lru.remove(&key).is_some();
+      }
+    }
+    if self.lru.is_empty() {
+      self.by_component.clear();
+    }
+    removed
+  }
+  fn clear(&mut self) {
+    self.lru.clear();
+    self.by_component.clear();
+  }
+}
 struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
@@ -97,6 +139,7 @@ struct PreparedWasmMeta {
   verified_manifest_envelope: Option<Arc<WasmSignedEnvelope>>,
   trust_store_gen: u64,
   verified_validity_window: (Option<u64>, Option<u64>),
+  dependencies: Vec<VerifiedDependencyMeta>,
 }
 struct PreparedWasmModule {
   bytes: Vec<u8>,
@@ -154,7 +197,7 @@ pub struct WasmPluginLoader {
   verified_provenances: Arc<Mutex<LruCache<VerifiedProvenanceCacheKey, CachedProvenance>>>,
   clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
   ledger: Arc<Mutex<IntegrityLedger>>,
-  component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
+  component_cache: Arc<Mutex<ComponentCache>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
   dependencies: Arc<[WasmComponentDependency]>,
@@ -183,6 +226,7 @@ impl PreparedWasmMeta {
       verified_manifest_envelope: self.verified_manifest_envelope,
       trust_store_gen: self.trust_store_gen,
       verified_validity_window: self.verified_validity_window,
+      dependencies: self.dependencies,
       plugin_pre: cached.plugin_pre,
     }
   }
@@ -295,7 +339,7 @@ impl WasmPluginLoader {
       verified_provenances: Arc::new(Mutex::new(LruCache::with_capacity(cap.clamp(64, 1024)))),
       clock: None,
       ledger: Arc::new(Mutex::new(IntegrityLedger::new())),
-      component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
+      component_cache: Arc::new(Mutex::new(ComponentCache::with_capacity(cap))),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
       dependencies: Arc::from([]),
@@ -354,6 +398,26 @@ impl WasmPluginLoader {
     self
   }
   #[cfg(feature = "wasi-http")]
+  pub fn with_outbound_tls(mut self, tls: super::http_policy::HttpTlsConfig) -> Self {
+    self.wasi_http.tls_policy.default_tls = Some(tls);
+    self
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_client_tls(mut self, rule: super::http_policy::WasmOutboundTlsConfig) -> Self {
+    self.wasi_http.tls_policy.rules.push(rule);
+    self
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_client_tls_rules(mut self, rules: impl IntoIterator<Item = super::http_policy::WasmOutboundTlsConfig>) -> Self {
+    self.wasi_http.tls_policy.rules.extend(rules);
+    self
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_outbound_tls_policy(mut self, policy: super::http_policy::WasmOutboundTlsPolicy) -> Self {
+    self.wasi_http.tls_policy = policy;
+    self
+  }
+  #[cfg(feature = "wasi-http")]
   pub fn with_allow_loopback_http(mut self, allow: bool) -> Self {
     self.wasi_http.policy.allow_loopback = allow;
     self
@@ -404,6 +468,7 @@ impl WasmPluginLoader {
   }
   loader_accessors! {
     #[cfg(feature = "wasi-http")] allow_loopback_http(&self) -> bool => self.wasi_http.policy.allow_loopback;
+    #[cfg(feature = "wasi-http")] outbound_tls_policy(&self) -> &super::http_policy::WasmOutboundTlsPolicy => &self.wasi_http.tls_policy;
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> Arc<TrustStore> => Arc::clone(&read(&self.trust_store).0);
     provenance_policy(&self) -> Option<&SlsaProvenancePolicy> => self.provenance_policy.as_deref();
@@ -533,12 +598,12 @@ impl WasmPluginLoader {
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
     let digest = blake3_hash(bytes);
-    self.lock_cache().remove(&digest).is_some()
+    self.lock_cache().evict_by_digest(&digest)
   }
   pub fn clear_component_cache(&self) {
     self.lock_cache().clear();
   }
-  fn lock_cache(&self) -> std::sync::MutexGuard<'_, LruCache<Blake3Hash, CachedCompiledPlugin>> {
+  fn lock_cache(&self) -> std::sync::MutexGuard<'_, ComponentCache> {
     lock(&self.component_cache)
   }
   fn lock_in_flight(&self) -> std::sync::MutexGuard<'_, HashMap<Blake3Hash, InFlightCompileSender>> {

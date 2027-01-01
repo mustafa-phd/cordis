@@ -497,3 +497,30 @@ async fn otlp_exporter_never_leaks_vendor_headers_on_redirect_and_blocks_remote_
 
   target_server.abort();
 }
+
+#[tokio::test]
+async fn otlp_exporter_mixed_loopback_and_remote_endpoints_start_without_context_collision() {
+  let (loopback_url, captured, server) = spawn_mock_otlp_collector().await;
+
+  // Mixed local (loopback) traces endpoint + remote metrics/logs endpoints must start cleanly
+  // on separate Cordis contexts without HTTP service registration collisions.
+  let cfg = OtlpExporterConfig::new(&loopback_url)
+    .with_traces_endpoint(format!("{loopback_url}/v1/traces"))
+    .with_metrics_endpoint("https://otel-collector.example.invalid/v1/metrics")
+    .with_logs_endpoint("https://otel-collector.example.invalid/v1/logs")
+    .with_batch_size(1)
+    .with_export_timeout(Duration::from_secs(2));
+
+  let exporter = OtlpExporterHandle::start(cfg).expect("mixed local + remote OTLP endpoints must start without context collision");
+  exporter.record_span(&dummy_span("mixed.loopback.span"));
+  exporter.flush().await;
+
+  {
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 1, "loopback traces endpoint must deliver span");
+    assert_eq!(reqs[0].path, "/v1/traces");
+  }
+
+  exporter.shutdown().await;
+  server.abort();
+}
