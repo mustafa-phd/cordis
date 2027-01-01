@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use common_bench::bench_median_auto as bench_median;
 use cordis_core::Context;
 #[cfg(feature = "cron-tz")]
-use cordis_timer::{CalendarIntervalTrigger, CronTimeZone, ExclusionCalendar, Trigger, TriggerContext};
+use cordis_timer::{CalendarIntervalTrigger, CronTimeZone, DailyTimeIntervalTrigger, DstFoldPolicy, DstGapPolicy, DstPolicy, ExclusionCalendar, TimeOfDay, Trigger, TriggerContext};
 use cordis_timer::{CronSchedule, JobOptions, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
@@ -1042,5 +1042,113 @@ fn bench_calendar_interval_trigger_zoned() {
     black_box(year_ny.next_fire_ms(black_box(&ctx_cross)));
     black_box(year_be.next_fire_ms(black_box(&ctx_cross)));
     black_box(year_sy.next_fire_ms(black_box(&ctx_cross)));
+  });
+}
+
+#[cfg(feature = "cron-tz")]
+#[test]
+#[ignore = "performance benchmark; run with cargo test --release -p cordis-timer --features cron-tz --test perf_bench bench_tzif_rwlock_and_segment_caches -- --ignored --nocapture --test-threads=1"]
+fn bench_tzif_rwlock_and_segment_caches() {
+  // 1. Multi-threaded CronTimeZone::parse and serde Deserialize on cached IANA zones (4 threads).
+  let zones = ["America/New_York", "Europe/Berlin", "Australia/Sydney", "America/Santiago"];
+  let wire_bytes: Vec<Vec<u8>> = zones.iter().map(|z| postcard::to_allocvec(&CronTimeZone::parse(z).unwrap()).unwrap()).collect();
+
+  const THREADS: usize = 4;
+  const OPS_PER_THREAD: usize = 50_000;
+  const SAMPLES: usize = 5;
+
+  let run_mt = |label: &str, f: &(dyn Fn(usize) + Sync)| {
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+      let barrier = std::sync::Barrier::new(THREADS);
+      let elapsed = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..THREADS)
+          .map(|tid| {
+            let b = &barrier;
+            s.spawn(move || {
+              b.wait();
+              let t0 = Instant::now();
+              for i in 0..OPS_PER_THREAD {
+                f((tid + i) & 3);
+              }
+              t0.elapsed()
+            })
+          })
+          .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).max().unwrap()
+      });
+      samples.push(elapsed.as_nanos() as f64 / OPS_PER_THREAD as f64);
+    }
+    samples.sort_by(f64::total_cmp);
+    let med_ns = samples[SAMPLES / 2];
+    let total_ops_s = (THREADS as f64 * 1e9) / med_ns;
+    println!("{label:<42} {:>10.1} ns/op  ({:.0} ops/s across {THREADS}T, median of {SAMPLES})", med_ns, total_ops_s);
+  };
+
+  run_mt("tzif_parse_4T_cached", &|idx| {
+    black_box(CronTimeZone::parse(black_box(zones[idx])).unwrap());
+  });
+  run_mt("tzif_deserialize_4T_cached", &|idx| {
+    black_box(postcard::from_bytes::<CronTimeZone>(black_box(&wire_bytes[idx])).unwrap());
+  });
+
+  // 2. ExclusionCalendar skip loop with 8 DST and IANA cron_rules forcing multi-iteration skips.
+  let ny = CronTimeZone::parse("America/New_York").unwrap();
+  let berlin = CronTimeZone::parse("Europe/Berlin").unwrap();
+  let posix_ny = CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
+  let mut cal_iana = ExclusionCalendar::new();
+  let mut cal_dst = ExclusionCalendar::new();
+  for h in 0..8 {
+    let expr = format!("* * {h} * * *");
+    cal_iana = cal_iana.exclude_cron(CronSchedule::parse_with_timezone(&expr, if h % 2 == 0 { ny.clone() } else { berlin.clone() }).unwrap()).unwrap();
+    cal_dst = cal_dst.exclude_cron(CronSchedule::parse_with_timezone(&expr, posix_ny.clone()).unwrap()).unwrap();
+  }
+  // 2024-07-03 04:00:00 UTC = 2024-07-03 00:00:00 EDT (hits all 8 hourly rules sequentially).
+  let start_ms = 1_719_979_200_000i64;
+  bench("cal_skip_8_iana_cron_rules", 50_000, || {
+    black_box(cal_iana.next_allowed_ms(black_box(start_ms), None));
+  });
+  bench("cal_skip_8_dst_cron_rules", 50_000, || {
+    black_box(cal_dst.next_allowed_ms(black_box(start_ms), None));
+  });
+
+  // 3. DailyTimeIntervalTrigger & CalendarIntervalTrigger across DST fall-back fold.
+  // America/New_York 2024-11-03 fall-back: 02:00 EDT -> 01:00 EST at 06:00:00 UTC.
+  // Fold local window 01:00..02:00 occurs at 05:00..06:00 UTC (EDT) and 06:00..07:00 UTC (EST).
+  let fold_start_utc_ms = 1_730_606_400_000i64; // 2024-11-03 04:00:00 UTC (00:00 EDT)
+  let daily_iana = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(0, 0, 0).unwrap(), TimeOfDay::new(3, 0, 0).unwrap(), 5)
+    .unwrap()
+    .with_timezone(ny.clone())
+    .unwrap()
+    .with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+  let daily_dst = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(0, 0, 0).unwrap(), TimeOfDay::new(3, 0, 0).unwrap(), 5)
+    .unwrap()
+    .with_timezone(posix_ny.clone())
+    .unwrap()
+    .with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+
+  let step_daily = |trig: &DailyTimeIntervalTrigger| {
+    let mut ctx = TriggerContext::initial(fold_start_utc_ms);
+    for _ in 0..48 {
+      let Some(ts) = trig.next_fire_ms(&ctx) else { break };
+      black_box(ts);
+      ctx.runs += 1;
+      ctx.last_scheduled_ms = Some(ts);
+      ctx.now_ms = ts;
+    }
+  };
+  bench("daily_trigger_dst_fold_48_iana", 10_000, || step_daily(&daily_iana));
+  bench("daily_trigger_dst_fold_48_posix", 10_000, || step_daily(&daily_dst));
+
+  // CalendarIntervalTrigger anchored at 01:30 EDT on 2024-11-02 (05:30 UTC), stepping into 2024-11-03 fold.
+  let cal_anchor_ms = 1_730_525_400_000i64; // 2024-11-02 05:30:00 UTC (01:30 EDT)
+  let cal_ctx_fold = TriggerContext::initial(1_730_606_400_000i64); // 2024-11-03 04:00:00 UTC
+  let cal_trig_iana = CalendarIntervalTrigger::days(cal_anchor_ms, 1).with_timezone(ny).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second));
+  let cal_trig_dst = CalendarIntervalTrigger::days(cal_anchor_ms, 1).with_timezone(posix_ny).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second));
+  bench("cal_trigger_dst_fold_iana", 200_000, || {
+    black_box(cal_trig_iana.next_fire_ms(black_box(&cal_ctx_fold)));
+  });
+  bench("cal_trigger_dst_fold_posix", 200_000, || {
+    black_box(cal_trig_dst.next_fire_ms(black_box(&cal_ctx_fold)));
   });
 }

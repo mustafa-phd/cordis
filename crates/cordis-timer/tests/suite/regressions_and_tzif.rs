@@ -360,6 +360,206 @@ mod tzif_tests {
 
   #[cfg(not(target_arch = "wasm32"))]
   #[test]
+  fn concurrent_iana_parse_and_deserialize_rwlock_cache() {
+    let zones = ["America/New_York", "Europe/Berlin", "Australia/Sydney", "America/Santiago"];
+    let probe = utc(2026, 7, 15, 12, 0, 0);
+    let expected: Vec<(CronTimeZone, i32, Vec<u8>)> = zones
+      .iter()
+      .map(|&z| {
+        let tz = CronTimeZone::parse(z).unwrap();
+        let off = tz.offset_at_utc(probe);
+        let wire = postcard::to_allocvec(&tz).unwrap();
+        (tz, off, wire)
+      })
+      .collect();
+
+    const THREADS: usize = 8;
+    let barrier = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|s| {
+      for tid in 0..THREADS {
+        let b = &barrier;
+        let expected = &expected;
+        s.spawn(move || {
+          b.wait();
+          for i in 0..200 {
+            let idx = (tid + i) % zones.len();
+            let parsed = CronTimeZone::parse(zones[idx]).unwrap();
+            let decoded: CronTimeZone = postcard::from_bytes(&expected[idx].2).unwrap();
+            assert_eq!(parsed, expected[idx].0);
+            assert_eq!(decoded, expected[idx].0);
+            assert_eq!(parsed.offset_at_utc(probe), expected[idx].1);
+            assert_eq!(decoded.offset_at_utc(probe), expected[idx].1);
+            // Negative cache path under concurrent reads/writes.
+            let missing = if i % 2 == 0 { "NoSuch/Zone_Alpha" } else { "NoSuch/Zone_Beta" };
+            assert!(CronTimeZone::parse(missing).is_err());
+          }
+        });
+      }
+    });
+  }
+
+  #[test]
+  fn exclusion_calendar_multi_rule_dst_and_iana_segment_cache() {
+    use cordis_timer::{ExclusionCalendar, MAX_CALENDAR_CRON_RULES};
+
+    let ny_iana = CronTimeZone::parse("America/New_York").unwrap();
+    let berlin_iana = CronTimeZone::parse("Europe/Berlin").unwrap();
+    let ny_posix = CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    let sydney_posix = CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
+
+    // Fill all MAX_CALENDAR_CRON_RULES (16) slots covering hours 0..16 in alternating DST/IANA timezones.
+    let mut cal = ExclusionCalendar::new();
+    for h in 0..MAX_CALENDAR_CRON_RULES {
+      let expr = format!("* * {h} * * *");
+      let tz = match h % 4 {
+        0 => ny_iana.clone(),
+        1 => ny_posix.clone(),
+        2 => berlin_iana.clone(),
+        _ => sydney_posix.clone(),
+      };
+      cal = cal.exclude_cron(CronSchedule::parse_with_timezone(&expr, tz).unwrap()).unwrap();
+    }
+
+    // Start at 2024-11-03 04:00:00 UTC (00:00 EDT in NY, crossing the 2024-11-03 06:00 UTC fall-back fold).
+    let start_ms = utc(2024, 11, 3, 4, 0, 0) * 1_000;
+    let allowed = cal.next_allowed_ms(start_ms, None).expect("must find allowed timestamp after multi-rule skip");
+    assert!(allowed > start_ms);
+    assert!(!cal.is_excluded_ms(allowed), "returned timestamp must not be excluded");
+
+    // Verify exact parity with stepping via single-shot exclusion_end_ms.
+    let mut cur = start_ms;
+    while let Some(end) = cal.exclusion_end_ms(cur) {
+      assert!(end > cur);
+      cur = end;
+    }
+    assert_eq!(allowed, cur);
+
+    // Also verify next_allowed_cron_ms with a DST cron schedule against the same 16-rule calendar.
+    let sched = CronSchedule::parse_with_timezone("0 */30 * * * *", ny_iana).unwrap();
+    let cron_allowed = cal.next_allowed_cron_ms(&sched, start_ms, None).expect("must find allowed cron fire");
+    assert!(!cal.is_excluded_ms(cron_allowed));
+    assert!(cron_allowed >= allowed);
+  }
+
+  #[test]
+  fn daily_and_calendar_interval_triggers_dst_fold_policies() {
+    use cordis_timer::{CalendarIntervalTrigger, DailyTimeIntervalTrigger, TimeOfDay, Trigger, TriggerContext};
+
+    // 1. Northern hemisphere fall-back: America/New_York 2024-11-03 06:00 UTC (02:00 EDT -> 01:00 EST).
+    // Local 01:30 occurs at 05:30 UTC (EDT) and 06:30 UTC (EST).
+    for tz in [CronTimeZone::parse("America/New_York").unwrap(), CronTimeZone::parse("EST5EDT,M3.2.0,M11.1.0").unwrap()] {
+      let before_ms = utc(2024, 11, 3, 5, 0, 0) * 1_000;
+      let first_ms = utc(2024, 11, 3, 5, 30, 0) * 1_000;
+      let second_ms = utc(2024, 11, 3, 6, 30, 0) * 1_000;
+
+      let make_daily = |fold| {
+        DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(1, 30, 0).unwrap(), TimeOfDay::new(1, 30, 0).unwrap(), 15)
+          .unwrap()
+          .with_timezone(tz.clone())
+          .unwrap()
+          .with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, fold))
+      };
+
+      assert_eq!(make_daily(DstFoldPolicy::First).next_fire_ms(&TriggerContext::initial(before_ms)), Some(first_ms));
+      assert_eq!(make_daily(DstFoldPolicy::Second).next_fire_ms(&TriggerContext::initial(before_ms)), Some(second_ms));
+      let both = make_daily(DstFoldPolicy::Both);
+      let mut ctx = TriggerContext::initial(before_ms);
+      let f1 = both.next_fire_ms(&ctx).unwrap();
+      ctx.runs += 1;
+      ctx.last_scheduled_ms = Some(f1);
+      ctx.now_ms = f1;
+      let f2 = both.next_fire_ms(&ctx).unwrap();
+      assert_eq!([f1, f2], [first_ms, second_ms]);
+
+      // CalendarIntervalTrigger anchored on 2024-11-02 01:30 EDT (05:30 UTC).
+      let anchor_ms = utc(2024, 11, 2, 5, 30, 0) * 1_000;
+      let make_cal = |fold| CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(tz.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, fold));
+      assert_eq!(make_cal(DstFoldPolicy::First).next_fire_ms(&TriggerContext::initial(before_ms)), Some(first_ms));
+      assert_eq!(make_cal(DstFoldPolicy::Second).next_fire_ms(&TriggerContext::initial(before_ms)), Some(second_ms));
+      let cal_both = make_cal(DstFoldPolicy::Both);
+      let mut cctx = TriggerContext::initial(before_ms);
+      let cf1 = cal_both.next_fire_ms(&cctx).unwrap();
+      cctx.runs += 1;
+      cctx.last_scheduled_ms = Some(cf1);
+      cctx.now_ms = cf1;
+      let cf2 = cal_both.next_fire_ms(&cctx).unwrap();
+      assert_eq!([cf1, cf2], [first_ms, second_ms]);
+    }
+
+    // 2. Southern hemisphere fall-back: Australia/Sydney 2024-04-06 16:00 UTC (2024-04-07 03:00 AEDT -> 02:00 AEST).
+    // Local 02:30 occurs at 2024-04-06 15:30 UTC (AEDT, +11) and 2024-04-06 16:30 UTC (AEST, +10).
+    for tz in [CronTimeZone::parse("Australia/Sydney").unwrap(), CronTimeZone::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap()] {
+      let before_ms = utc(2024, 4, 6, 15, 0, 0) * 1_000;
+      let first_ms = utc(2024, 4, 6, 15, 30, 0) * 1_000;
+      let second_ms = utc(2024, 4, 6, 16, 30, 0) * 1_000;
+      let anchor_ms = utc(2024, 4, 5, 15, 30, 0) * 1_000;
+      let cal_first = CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(tz.clone()).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::First));
+      let cal_second = CalendarIntervalTrigger::days(anchor_ms, 1).with_timezone(tz).unwrap().with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Second));
+      assert_eq!(cal_first.next_fire_ms(&TriggerContext::initial(before_ms)), Some(first_ms));
+      assert_eq!(cal_second.next_fire_ms(&TriggerContext::initial(before_ms)), Some(second_ms));
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn tzif_short_adjacent_segment_fold_falls_back_to_offset_at_utc() {
+    use cordis_timer::{DailyTimeIntervalTrigger, TimeOfDay, Trigger, TriggerContext};
+
+    if std::env::var_os("CORDIS_TZIF_SHORT_SEG_CHILD").is_some() {
+      let tz = CronTimeZone::parse("Short/Fold").unwrap();
+      let base = utc(2026, 6, 1, 0, 0, 0);
+      // Transitions:
+      //   < base          : 0s
+      //   [base, base+20m): +3600s (local 01:00..01:20)
+      //   [base+20m, +40m): 0s     (local 00:20..00:40; prev_off=3600 > off=0, but [base, base+20m) is only 1200s < 3600s)
+      //   >= base+40m     : +7200s (local 02:40..; next segment after +20m is only 1200s < 3600s)
+      // Neither local 00:25 nor local 01:10 is a real fold!
+      let trig_0025 = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(0, 25, 0).unwrap(), TimeOfDay::new(0, 25, 0).unwrap(), 10)
+        .unwrap()
+        .with_timezone(tz.clone())
+        .unwrap()
+        .with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+      let mut ctx = TriggerContext::initial((base + 1_200) * 1_000); // 00:20 UTC
+      let f1 = trig_0025.next_fire_ms(&ctx).unwrap();
+      assert_eq!(f1, (base + 1_500) * 1_000); // 00:25 UTC (single, not a bogus fold at base-2100)
+      ctx.runs += 1;
+      ctx.last_scheduled_ms = Some(f1);
+      ctx.now_ms = f1;
+      let f2 = trig_0025.next_fire_ms(&ctx).unwrap();
+      assert!(f2 > (base + 80_000) * 1_000, "00:25 local must not fire twice on 2026-06-01, got {f2}");
+
+      let trig_0110 = DailyTimeIntervalTrigger::every_minutes(TimeOfDay::new(1, 10, 0).unwrap(), TimeOfDay::new(1, 10, 0).unwrap(), 10)
+        .unwrap()
+        .with_timezone(tz)
+        .unwrap()
+        .with_dst_policy(DstPolicy::new(DstGapPolicy::ShiftForward, DstFoldPolicy::Both));
+      let mut ctx2 = TriggerContext::initial(base * 1_000); // 00:00 UTC (01:00 local)
+      let g1 = trig_0110.next_fire_ms(&ctx2).unwrap();
+      assert_eq!(g1, (base + 600) * 1_000); // 00:10 UTC (01:10 local)
+      ctx2.runs += 1;
+      ctx2.last_scheduled_ms = Some(g1);
+      ctx2.now_ms = g1;
+      let g2 = trig_0110.next_fire_ms(&ctx2).unwrap();
+      assert!(g2 > (base + 80_000) * 1_000, "01:10 local must not fire twice on 2026-06-01, got {g2}");
+      return;
+    }
+
+    let dir = TempDir::new("tzif-short-seg-fold");
+    let base = utc(2026, 6, 1, 0, 0, 0);
+    let data = build_minimal_tzif(b'2', &[base, base + 1_200, base + 2_400], &[1, 0, 2], &[(0, 0, 0), (3600, 1, 0), (7200, 0, 0)], b"\n<+02>-2\n");
+    dir.write_file("Short/Fold", &data);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "regressions_and_tzif::tzif_tests::tzif_short_adjacent_segment_fold_falls_back_to_offset_at_utc", "--nocapture"])
+      .env("TZDIR", dir.path())
+      .env("CORDIS_TZIF_SHORT_SEG_CHILD", "1")
+      .output()
+      .unwrap();
+    drop(dir);
+    assert!(output.status.success(), "short-segment fold child failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
   fn tzif_cache_negative_isolation_and_on_demand_disk_deserialize() {
     if std::env::var_os("CORDIS_TZIF_CACHE_CHILD").is_none() {
       let dir = TempDir::new("tzif-cache-fixture");

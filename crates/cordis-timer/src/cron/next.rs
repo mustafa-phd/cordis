@@ -77,13 +77,27 @@ impl CronSchedule {
   #[inline]
   pub(crate) fn match_end_utc_secs(&self, utc_secs: i64) -> Option<i64> {
     #[cfg(feature = "cron-tz")]
+    {
+      let mut seg_cache = None;
+      self.match_end_utc_secs_cached(utc_secs, &mut seg_cache)
+    }
+    #[cfg(not(feature = "cron-tz"))]
+    {
+      let off = i64::from(self.utc_offset_secs);
+      let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
+      if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
+    }
+  }
+
+  #[cfg(feature = "cron-tz")]
+  #[inline]
+  pub(crate) fn match_end_utc_secs_cached(&self, utc_secs: i64, seg_cache: &mut Option<crate::tz::OffsetSegment>) -> Option<i64> {
     let off = match &self.timezone {
       CronTimeZone::Utc => 0i64,
       CronTimeZone::FixedOffset(o) => i64::from(*o),
       CronTimeZone::Dst(_) | CronTimeZone::Iana(_) => {
-        let mut seg_cache = None;
-        ret_if!(self.next_utc_secs_after_inner(utc_secs.checked_sub(1)?, Some(&mut seg_cache)) != Some(utc_secs), None);
-        let Some(seg) = self.timezone.segment_at_utc_cached(utc_secs, &mut seg_cache) else {
+        ret_if!(self.next_utc_secs_after_inner(utc_secs.checked_sub(1)?, Some(seg_cache)) != Some(utc_secs), None);
+        let Some(seg) = self.timezone.segment_at_utc_cached(utc_secs, seg_cache) else {
           return utc_secs.checked_add(1);
         };
         let (off, next_off) = (i64::from(seg.offset_secs), i64::from(seg.next_offset_secs));
@@ -103,8 +117,6 @@ impl CronSchedule {
         return if end_utc > utc_secs { Some(end_utc) } else { utc_secs.checked_add(1) };
       }
     };
-    #[cfg(not(feature = "cron-tz"))]
-    let off = i64::from(self.utc_offset_secs);
     let end_local = self.match_end_local_secs(utc_secs.checked_add(off)?)?;
     if end_local == i64::MAX { Some(i64::MAX) } else { end_local.checked_sub(off) }
   }

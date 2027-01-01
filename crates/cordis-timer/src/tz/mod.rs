@@ -108,6 +108,8 @@ pub(crate) enum LocalResolution {
 pub(crate) struct OffsetSegment {
   pub(crate) start_utc: i64,
   pub(crate) end_utc: i64,
+  pub(crate) prev_start_utc: i64,
+  pub(crate) next_end_utc: i64,
   pub(crate) offset_secs: i32,
   pub(crate) prev_offset_secs: i32,
   pub(crate) next_offset_secs: i32,
@@ -115,7 +117,13 @@ pub(crate) struct OffsetSegment {
 impl OffsetSegment {
   #[inline]
   pub(super) const fn new(start_utc: i64, end_utc: i64, offset_secs: i32, prev_offset_secs: i32, next_offset_secs: i32) -> Self {
-    Self { start_utc, end_utc, offset_secs, prev_offset_secs, next_offset_secs }
+    Self { start_utc, end_utc, prev_start_utc: start_utc, next_end_utc: end_utc, offset_secs, prev_offset_secs, next_offset_secs }
+  }
+  #[inline]
+  pub(super) const fn with_adjacent_bounds(mut self, prev_start_utc: i64, next_end_utc: i64) -> Self {
+    self.prev_start_utc = prev_start_utc;
+    self.next_end_utc = next_end_utc;
+    self
   }
 }
 struct YearTransitions {
@@ -240,15 +248,15 @@ impl DstRule {
         let lm1 = is_leap_year(year.checked_sub(1)?);
         let ysm1 = ys0.checked_sub(365 + i64::from(lm1))?;
         let prev_end = tr.second_tr.utc_secs_in_year_with_start(ysm1, lm1, tr.in_off)?;
-        return Some(OffsetSegment::new(prev_end, tr.first, tr.out_off, tr.in_off, tr.in_off));
+        return Some(OffsetSegment::new(prev_end, tr.first, tr.out_off, tr.in_off, tr.in_off).with_adjacent_bounds(prev_end.saturating_sub(SECS_PER_DAY), tr.second));
       }
       if utc_secs < tr.second {
-        return Some(OffsetSegment::new(tr.first, tr.second, tr.in_off, tr.out_off, tr.out_off));
+        return Some(OffsetSegment::new(tr.first, tr.second, tr.in_off, tr.out_off, tr.out_off).with_adjacent_bounds(tr.first.saturating_sub(SECS_PER_DAY), tr.second.saturating_add(SECS_PER_DAY)));
       }
       let lp1 = is_leap_year(year.checked_add(1)?);
       let ysp1 = ys0.checked_add(365 + i64::from(l0))?;
       let next_start = tr.first_tr.utc_secs_in_year_with_start(ysp1, lp1, tr.out_off)?;
-      return Some(OffsetSegment::new(tr.second, next_start, tr.out_off, tr.in_off, tr.in_off));
+      return Some(OffsetSegment::new(tr.second, next_start, tr.out_off, tr.in_off, tr.in_off).with_adjacent_bounds(tr.first, next_start.saturating_add(SECS_PER_DAY)));
     }
     self.segment_at_utc_slow(utc_secs, year, ys0, l0, (s0, e0))
   }
@@ -490,13 +498,13 @@ impl CronTimeZone {
           let cand_utc = i64::try_from(local_secs_128 - off).ok()?;
           if off < prev_off && local_secs_128 < i128::from(seg.start_utc) + prev_off {
             let first_utc = i64::try_from(local_secs_128 - prev_off).ok()?;
-            if self.offset_at_utc(first_utc) == seg.prev_offset_secs {
+            if first_utc >= seg.prev_start_utc || self.offset_at_utc(first_utc) == seg.prev_offset_secs {
               return Self::resolve_fold_ms(first_utc, cand_utc, subsec_ms, policy.fold);
             }
           }
           if next_off < off && local_secs_128 >= i128::from(seg.end_utc) + next_off {
             let second_utc = i64::try_from(local_secs_128 - next_off).ok()?;
-            if self.offset_at_utc(second_utc) == seg.next_offset_secs {
+            if second_utc < seg.next_end_utc || self.offset_at_utc(second_utc) == seg.next_offset_secs {
               return Self::resolve_fold_ms(cand_utc, second_utc, subsec_ms, policy.fold);
             }
           }

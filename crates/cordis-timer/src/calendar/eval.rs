@@ -3,6 +3,8 @@ use crate::trigger::{CustomTrigger, TriggerContext};
 #[cfg(feature = "cron-tz")]
 use crate::tz::OffsetSegment;
 
+#[cfg(feature = "cron-tz")]
+use super::MAX_CALENDAR_CRON_RULES;
 use super::{ExclusionCalendar, MAX_CALENDAR_SKIP_ITERATIONS, MS_PER_DAY, SECS_PER_DAY_U32};
 
 #[cfg(feature = "cron-tz")]
@@ -96,10 +98,17 @@ impl ExclusionCalendar {
   /// Returns `None` if `ts_ms` is allowed.
   pub fn exclusion_end_ms(&self, ts_ms: i64) -> Option<i64> {
     let mut seg_cache = new_seg_cache();
-    self.exclusion_end_ms_cached(ts_ms, &mut seg_cache)
+    #[cfg(feature = "cron-tz")]
+    {
+      self.exclusion_end_ms_cached(ts_ms, &mut seg_cache, &mut [])
+    }
+    #[cfg(not(feature = "cron-tz"))]
+    {
+      self.exclusion_end_ms_cached(ts_ms, &mut seg_cache)
+    }
   }
 
-  fn exclusion_end_ms_cached(&self, ts_ms: i64, seg_cache: &mut SegCache) -> Option<i64> {
+  fn exclusion_end_ms_cached(&self, ts_ms: i64, seg_cache: &mut SegCache, #[cfg(feature = "cron-tz")] rule_segs: &mut [Option<OffsetSegment>]) -> Option<i64> {
     if !self.ranges_ms.is_empty() {
       let idx = self.ranges_ms.partition_point(|&(s, _)| s <= ts_ms);
       if idx > 0 && ts_ms < self.ranges_ms[idx - 1].1 {
@@ -167,6 +176,17 @@ impl ExclusionCalendar {
       }
     }
 
+    #[cfg(feature = "cron-tz")]
+    for (idx, rule) in self.cron_rules.iter().enumerate() {
+      let end_sec = match rule_segs.get_mut(idx) {
+        Some(slot) => rule.match_end_utc_secs_cached(ts_sec, slot),
+        None => rule.match_end_utc_secs(ts_sec),
+      };
+      if let Some(end_sec) = end_sec {
+        return if end_sec == i64::MAX { Some(i64::MAX) } else { end_sec.checked_mul(1_000) };
+      }
+    }
+    #[cfg(not(feature = "cron-tz"))]
     for rule in &self.cron_rules {
       if let Some(end_sec) = rule.match_end_utc_secs(ts_sec) {
         return if end_sec == i64::MAX { Some(i64::MAX) } else { end_sec.checked_mul(1_000) };
@@ -178,9 +198,15 @@ impl ExclusionCalendar {
 
   fn skip_excluded_loop(&self, end_at_ms: Option<i64>, mut cand: i64, mut advance: impl FnMut(i64, i64) -> Option<i64>) -> Option<i64> {
     let mut seg_cache = new_seg_cache();
+    #[cfg(feature = "cron-tz")]
+    let mut rule_segs = [None; MAX_CALENDAR_CRON_RULES];
     for _ in 0..=MAX_CALENDAR_SKIP_ITERATIONS {
       ret_if!(end_at_ms.is_some_and(|e| cand > e), None);
-      match self.exclusion_end_ms_cached(cand, &mut seg_cache) {
+      #[cfg(feature = "cron-tz")]
+      let excl = self.exclusion_end_ms_cached(cand, &mut seg_cache, &mut rule_segs);
+      #[cfg(not(feature = "cron-tz"))]
+      let excl = self.exclusion_end_ms_cached(cand, &mut seg_cache);
+      match excl {
         None => return Some(cand),
         Some(i64::MAX) => return None,
         Some(excl_end) if excl_end > cand => {
