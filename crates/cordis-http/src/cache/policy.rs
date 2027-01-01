@@ -16,17 +16,17 @@ pub struct CacheControl {
 }
 
 #[inline]
-pub(crate) fn now_epoch_secs() -> u64 {
+pub(super) fn now_epoch_secs() -> u64 {
   cordis_core::now_epoch_ms() / 1000
 }
 
 #[inline]
-pub(crate) fn is_cacheable_method(method: &str) -> bool {
+pub(super) fn is_cacheable_method(method: &str) -> bool {
   method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
 }
 
 #[inline]
-pub(crate) fn is_unsafe_method(method: &str) -> bool {
+pub(super) fn is_unsafe_method(method: &str) -> bool {
   const SAFE: &[&str] = &["GET", "HEAD", "OPTIONS", "TRACE"];
   !SAFE.iter().any(|s| method.eq_ignore_ascii_case(s))
 }
@@ -144,7 +144,7 @@ pub fn parse_cache_control(headers: &HttpHeaders) -> CacheControl {
 
 /// Parses `Vary` response headers into normalized lowercase header names.
 /// Returns `None` if `Vary: *` is present (uncacheable per RFC 9111 §4.1).
-pub(crate) fn parse_vary(headers: &HttpHeaders) -> Option<Vec<String>> {
+fn parse_vary(headers: &HttpHeaders) -> Option<Vec<String>> {
   let mut names = Vec::new();
   for val in headers.get_all_iter("vary") {
     for part in val.split(',') {
@@ -165,7 +165,7 @@ pub(crate) fn parse_vary(headers: &HttpHeaders) -> Option<Vec<String>> {
   Some(names)
 }
 
-pub(crate) fn extract_vary_values(req_headers: &HttpHeaders, vary_names: &[String]) -> Vec<(String, String)> {
+pub(super) fn extract_vary_values(req_headers: &HttpHeaders, vary_names: &[String]) -> Vec<(String, String)> {
   vary_names.iter().map(|name| (name.clone(), req_headers.get_joined(name).map_or_else(String::new, |v| v.trim_ascii().to_owned()))).collect()
 }
 
@@ -181,7 +181,7 @@ fn parse_http_date_secs(raw: &str) -> Option<u64> {
   st.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-pub(crate) fn compute_freshness_lifetime(resp_headers: &HttpHeaders, resp_cc: &CacheControl, response_time: u64, shared: bool, default_ttl_secs: u64) -> u64 {
+pub(super) fn compute_freshness_lifetime(resp_headers: &HttpHeaders, resp_cc: &CacheControl, response_time: u64, shared: bool, default_ttl_secs: u64) -> u64 {
   if shared && let Some(s) = resp_cc.s_maxage {
     return s;
   }
@@ -198,7 +198,7 @@ pub(crate) fn compute_freshness_lifetime(resp_headers: &HttpHeaders, resp_cc: &C
   default_ttl_secs
 }
 
-pub(crate) fn compute_initial_age(resp_headers: &HttpHeaders, request_time: u64, response_time: u64) -> u64 {
+pub(super) fn compute_initial_age(resp_headers: &HttpHeaders, request_time: u64, response_time: u64) -> u64 {
   let apparent_age = resp_headers.get("date").and_then(parse_http_date_secs).map_or(0, |d| response_time.saturating_sub(d));
   let age_value = resp_headers.get("age").and_then(parse_delta_seconds).unwrap_or(0);
   let response_delay = response_time.saturating_sub(request_time);
@@ -206,7 +206,7 @@ pub(crate) fn compute_initial_age(resp_headers: &HttpHeaders, request_time: u64,
   apparent_age.max(corrected_age)
 }
 
-pub(crate) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheControl, status: u16, resp_headers: &HttpHeaders, resp_cc: &CacheControl, shared: bool) -> Option<Vec<String>> {
+pub(super) fn can_store_response(req_headers: &HttpHeaders, req_cc: &CacheControl, status: u16, resp_headers: &HttpHeaders, resp_cc: &CacheControl, shared: bool) -> Option<Vec<String>> {
   bail_if!(status == 206 || status == 304, None);
   bail_if!(req_headers.contains("range") || resp_headers.contains("content-range"), None);
   bail_if!(req_cc.no_store || resp_cc.no_store, None);
@@ -231,7 +231,7 @@ pub enum FreshnessDecision {
   MustRevalidate,
 }
 
-pub(crate) fn evaluate_freshness(req_cc: &CacheControl, resp_cc: &CacheControl, initial_age: u64, response_time: u64, freshness_lifetime: u64, now: u64) -> (FreshnessDecision, u64) {
+pub(super) fn evaluate_freshness(req_cc: &CacheControl, resp_cc: &CacheControl, initial_age: u64, response_time: u64, freshness_lifetime: u64, now: u64) -> (FreshnessDecision, u64) {
   let age = initial_age.saturating_add(now.saturating_sub(response_time));
   if req_cc.no_cache || resp_cc.no_cache {
     return (FreshnessDecision::MustRevalidate, age);
@@ -264,7 +264,7 @@ fn is_skip_on_304_merge(name: &str) -> bool {
 }
 
 /// Merges HTTP 304 Not Modified response headers onto a stored entry's headers per RFC 9111 §3.2.
-pub(crate) fn merge_304_headers(stored: &HttpHeaders, resp_304: &HttpHeaders) -> HttpHeaders {
+pub(super) fn merge_304_headers(stored: &HttpHeaders, resp_304: &HttpHeaders) -> HttpHeaders {
   let mut merged = stored.clone();
   let mut replaced = Vec::new();
   for (k, v) in resp_304.iter() {

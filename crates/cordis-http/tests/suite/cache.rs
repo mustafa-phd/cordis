@@ -6,8 +6,8 @@ use std::sync::{
 use bytes::Bytes;
 use cordis_core::Context;
 use cordis_http::{
-  CacheConfig, CacheFuture, CacheMode, CachedResponse, FetchFuture, FetchInit, Http, HttpCacheStore, HttpConfig, HttpError, HttpErrorCode, HttpHeaders, HttpResponse, HttpTransport, MemoryCacheStore,
-  RequestConfig, from_postcard_bytes, parse_cache_control, to_postcard_bytes, validate_http_config,
+  CacheConfig, CacheFuture, CacheKey, CacheMode, CachedResponse, DEFAULT_MAX_BODY_BYTES, FetchFuture, FetchInit, Http, HttpCacheStore, HttpConfig, HttpError, HttpErrorCode, HttpHeaders, HttpResponse,
+  HttpTransport, MemoryCacheStore, RequestConfig, ResponseBody, from_postcard_bytes, parse_cache_control, to_postcard_bytes, validate_http_config,
 };
 use futures_util::stream;
 use url::Url;
@@ -701,6 +701,211 @@ async fn revalidate_304_vary_wildcard_evicts_entry() {
   let after = http.get("http://vary304.test/doc").header("cache-control", "max-stale").send().await.unwrap();
   assert_eq!(after.text().await.unwrap(), "origin-after-vary-star");
   assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn caller_supplied_conditional_validators_return_304_untouched_with_stale_entry() {
+  let store = MemoryCacheStore::new();
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()).cache_store(Arc::new(store.clone())), |_url, init, n| match n {
+    0 => Ok(
+      HttpResponse::new(200, "OK", "stale-cached-body").with_header("cache-control", "max-age=0").with_header("etag", "\"stale-etag\"").with_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+    ),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"caller-etag\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300").with_header("etag", "\"caller-etag\""))
+    }
+    2 => {
+      assert_eq!(init.headers.get("if-modified-since"), Some("Thu, 22 Oct 2015 07:28:00 GMT"));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300"))
+    }
+    3 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"stale-etag\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=300").with_header("x-reval", "ok"))
+    }
+    _ => panic!("unexpected call {n}"),
+  });
+
+  // Populate stale entry in cache.
+  assert_eq!(http.get("http://cond304.test/item").send().await.unwrap().text().await.unwrap(), "stale-cached-body");
+  assert_eq!(store.len(), 1);
+
+  // Caller-supplied If-None-Match receives 304 directly and does NOT merge or overwrite cache.
+  let r_inm = http.get("http://cond304.test/item").header("if-none-match", "\"caller-etag\"").send().await.unwrap();
+  assert_eq!(r_inm.status, 304);
+  assert!(r_inm.bytes().await.unwrap().is_empty());
+
+  // Caller-supplied If-Modified-Since receives 304 directly and does NOT merge or overwrite cache.
+  let r_ims = http.get("http://cond304.test/item").header("if-modified-since", "Thu, 22 Oct 2015 07:28:00 GMT").send().await.unwrap();
+  assert_eq!(r_ims.status, 304);
+  assert!(r_ims.bytes().await.unwrap().is_empty());
+
+  // Original stale entry is still intact and revalidates normally on an unconditional request.
+  let r_reval = http.get("http://cond304.test/item").send().await.unwrap();
+  assert_eq!(r_reval.status, 200);
+  assert_eq!(r_reval.headers.get("x-reval"), Some("ok"));
+  assert_eq!(r_reval.text().await.unwrap(), "stale-cached-body");
+  assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_caches_under_final_url_with_post_redirect_headers() {
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |url, init, n| {
+    if url.host_str() == Some("origin-a.test") {
+      assert_eq!(init.headers.get("authorization"), Some("Bearer secret-token"));
+      assert_eq!(init.headers.get("cookie"), Some("sid=secret"));
+      return Ok(HttpResponse::empty(302, "Found").with_header("location", "http://origin-b.test/final#frag"));
+    }
+    // Cross-origin hop must have stripped Authorization and Cookie.
+    assert!(init.headers.get("authorization").is_none(), "Authorization must be stripped on cross-origin redirect");
+    assert!(init.headers.get("cookie").is_none(), "Cookie must be stripped on cross-origin redirect");
+    let accept = init.headers.get("accept").unwrap_or("none");
+    // No `public`/`private` directive: only storable if can_store_response sees stripped Authorization!
+    Ok(HttpResponse::new(200, "OK", format!("b:{accept}:{n}")).with_header("cache-control", "max-age=300").with_header("vary", "Authorization, Cookie, Accept"))
+  });
+
+  let r1 = http.get("http://origin-a.test/start").bearer_auth("secret-token").header("cookie", "sid=secret").header("accept", "application/json").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "b:application/json:1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Direct request to final URL without credentials hits cache (Vary evaluated on post-redirect headers).
+  let r2 = http.get("http://origin-b.test/final").header("accept", "application/json").send().await.unwrap();
+  assert_eq!(r2.url, "http://origin-b.test/final#frag");
+  assert_eq!(r2.text().await.unwrap(), "b:application/json:1");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "cross-origin redirect target must hit cache under final URL");
+
+  // Different Accept header misses cache due to Vary: Accept.
+  let r3 = http.get("http://origin-b.test/final").header("accept", "text/plain").send().await.unwrap();
+  assert_eq!(r3.text().await.unwrap(), "b:text/plain:2");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Pre-redirect URL must NOT be poisoned.
+  let miss = http.get("http://origin-a.test/start").cache_mode(CacheMode::OnlyIfCached).send().await.unwrap_err();
+  assert_eq!(miss.status(), Some(504));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cache_key_normalizes_method_case_fragment_and_userinfo() {
+  // 1. CacheKey::new normalizes method to ASCII-uppercase and strips fragment & userinfo.
+  let k1 = CacheKey::new("get", "http://alice:SuperSecret@norm.test:8080/res?k=1#frag1");
+  let k2 = CacheKey::new("GET", "http://norm.test:8080/res?k=1#frag2");
+  assert_eq!(k1, k2);
+  assert_eq!(k1.method, "GET");
+  assert_eq!(k1.url, "http://norm.test:8080/res?k=1");
+  assert!(!k1.url.contains("SuperSecret"));
+
+  // Preserves '@' in path and query while stripping userinfo and fragment.
+  let k3 = CacheKey::new("head", "http://user@norm.test/user@domain/profile?email=a@b.com#top");
+  assert_eq!(k3.method, "HEAD");
+  assert_eq!(k3.url, "http://norm.test/user@domain/profile?email=a@b.com");
+
+  // 2. MemoryCacheStore normalizes method and URL across put/get/delete_url.
+  let store = MemoryCacheStore::new();
+  let entry = CachedResponse {
+    status: 200,
+    status_text: "OK".into(),
+    headers: HttpHeaders::new().with("cache-control", "max-age=60"),
+    body: Bytes::from_static(b"norm-body"),
+    url: "http://norm.test/item".into(),
+    vary: vec![],
+    request_time: 100,
+    response_time: 100,
+    initial_age: 0,
+    freshness_lifetime: 60,
+  };
+  let empty = HttpHeaders::new();
+  store.put("get", "http://alice:pw@norm.test/item#one", entry).await;
+  assert_eq!(store.get("GET", "http://norm.test/item#two", &empty).await.unwrap().body, Bytes::from_static(b"norm-body"));
+  store.delete_url("http://bob:other@norm.test/item#three").await;
+  assert!(store.get("GET", "http://norm.test/item", &empty).await.is_none());
+
+  // 3. End-to-end Http client shares normalized key without leaking credentials.
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, _init, n| Ok(HttpResponse::new(200, "OK", format!("doc-{n}")).with_header("cache-control", "max-age=300")));
+  let r1 = http.request_builder("get", "http://alice:TopSecret@norm.test/doc#a").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "doc-0");
+  let r2 = http.get("http://norm.test/doc#b").send().await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "doc-0");
+  assert!(!r2.url.contains("TopSecret"), "cached response URL must not leak userinfo");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_response_yields_first_chunk_before_eof_commits_at_eof_and_preserves_metadata() {
+  let store = MemoryCacheStore::new();
+  let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+  let rx_slot = Arc::new(Mutex::new(Some(rx)));
+
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new().max_entry_bytes(1024)).cache_store(Arc::new(store.clone())), move |url, _init, n| {
+    if url.path() == "/live" && n == 0 {
+      let rx = rx_slot.lock().unwrap().take().expect("single stream receiver");
+      let s = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+      let mut body = ResponseBody::from_stream(s);
+      body.set_declared_content_length(Some(11));
+      let mut resp = HttpResponse::empty(200, "OK").with_header("cache-control", "max-age=300");
+      resp.body = body;
+      return Ok(resp);
+    }
+    if url.path() == "/err-stream" {
+      let s = stream::iter([Ok(Bytes::from_static(b"partial")), Err(HttpError::network("GET", "http://tee.test/err-stream", "stream reset", None))]);
+      return Ok(HttpResponse::streaming(200, "OK", s).with_header("cache-control", "max-age=300"));
+    }
+    if url.path() == "/sse-meta" {
+      let s = stream::iter([Ok(Bytes::from_static(b"data: hello\n\n"))]);
+      let mut body = ResponseBody::from_stream(s);
+      body.set_declared_content_length(Some(13));
+      let mut resp = HttpResponse::empty(200, "OK").with_header("cache-control", "max-age=300").with_header("content-type", "text/plain");
+      resp.body = body;
+      return Ok(resp);
+    }
+    Ok(HttpResponse::new(200, "OK", format!("fallback-{n}")).with_header("cache-control", "max-age=300"))
+  });
+
+  // Pre-send only the first chunk; keep `tx` open so EOF has NOT occurred yet.
+  tx.send(Ok(Bytes::from_static(b"hello-"))).unwrap();
+
+  // `send()` must return immediately without blocking for EOF!
+  let mut r1 = http.get("http://tee.test/live").send().await.unwrap();
+  assert_eq!(r1.content_length(), Some(11), "declared_len must be preserved on streaming ResponseBody");
+  assert_eq!(r1.body.max_body_bytes(), Some(DEFAULT_MAX_BODY_BYTES));
+
+  // First chunk must yield immediately before chunk 2 / EOF is sent.
+  let c1 = r1.chunk().await.unwrap();
+  assert_eq!(c1, Some(Bytes::from_static(b"hello-")));
+  assert!(store.is_empty(), "cache must not commit before EOF");
+
+  // Send second chunk and close channel (EOF).
+  tx.send(Ok(Bytes::from_static(b"world"))).unwrap();
+  drop(tx);
+  assert_eq!(r1.chunk().await.unwrap(), Some(Bytes::from_static(b"world")));
+  assert_eq!(r1.chunk().await.unwrap(), None);
+
+  // Completed stream within limit is now committed to the cache.
+  assert_eq!(store.len(), 1);
+  let r2 = http.get("http://tee.test/live").send().await.unwrap();
+  assert_eq!(r2.text().await.unwrap(), "hello-world");
+  assert_eq!(calls.load(Ordering::SeqCst), 1, "completed streaming response must serve from cache on next request");
+
+  // Errored stream must not commit partial data to the cache.
+  let err = http.get("http://tee.test/err-stream").send().await.unwrap().bytes().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+  assert_eq!(store.len(), 1, "errored stream must not be cached");
+
+  // Streaming response preserves declared_len and default max_body_bytes metadata (usable with .sse()).
+  let sse_resp = http.get("http://tee.test/sse-meta").send().await.unwrap();
+  assert_eq!(sse_resp.content_length(), Some(13));
+  assert_eq!(sse_resp.body.max_body_bytes(), Some(DEFAULT_MAX_BODY_BYTES));
+  let mut sse = sse_resp.sse();
+  let ev = sse.next_event().await.expect("sse event").unwrap();
+  assert_eq!(ev.data, "hello");
+  assert!(sse.next_event().await.is_none());
+  assert_eq!(store.len(), 2, "completed SSE-consumed stream should commit at EOF");
 
   ctx.fiber().dispose().await.unwrap();
 }
