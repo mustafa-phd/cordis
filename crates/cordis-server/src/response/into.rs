@@ -158,8 +158,8 @@ impl_into_resp! {
   };
   impl[] Bytes => |self, r| { r.bytes(self); Ok(()) };
   #[cfg(not(target_arch = "wasm32"))] impl[] NativeBytes => |self, r| { r.native_bytes(self); Ok(()) };
-  impl[] Vec<u8> => |self, r| { lock(&r.slot.inner).set_body(FinalizedBody::from_vec(self)); r.slot.finalized.store(true, Ordering::Release); Ok(()) };
-  impl[] &'static [u8] => |self, r| { lock(&r.slot.inner).set_body(FinalizedBody::from_static(self)); r.slot.finalized.store(true, Ordering::Release); Ok(()) };
+  impl[] Vec<u8> => |self, r| { r.set_final_body(FinalizedBody::from_vec(self)); Ok(()) };
+  impl[] &'static [u8] => |self, r| { r.set_final_body(FinalizedBody::from_static(self)); Ok(()) };
   impl[] HttpResponseData => |self, r| { r.apply_data(self); Ok(()) };
   impl[] Option<HttpResponseData> => |self, r| { if let Some(d) = self { r.apply_data(d); } Ok(()) };
   #[cfg(feature = "json")] impl[T: Serialize] Json<T> => |self, r| { r.json(&self.0)?; Ok(()) };

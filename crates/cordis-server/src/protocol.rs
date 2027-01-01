@@ -380,7 +380,7 @@ pub struct RouteDescriptor {
   pub options: RouteOptions,
   #[cfg(all(feature = "acl", not(target_arch = "wasm32")))]
   #[serde(skip)]
-  compiled_allowed_hosts: std::sync::OnceLock<Option<std::sync::Arc<cordis_http::HostPatternSet>>>,
+  compiled_allowed_hosts: std::sync::OnceLock<std::sync::Arc<cordis_http::HostPatternSet>>,
 }
 impl PartialEq for RouteDescriptor {
   fn eq(&self, other: &Self) -> bool {
@@ -390,21 +390,13 @@ impl PartialEq for RouteDescriptor {
 impl RouteDescriptor {
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn new(id: u64, kind: RouteKind, pattern: RoutePatternDescriptor, options: RouteOptions) -> Self {
-    #[cfg(feature = "acl")]
-    let compiled_allowed_hosts = {
-      let cell = std::sync::OnceLock::new();
-      if let Some(ref allowed) = options.allowed_hosts {
-        let _ = cell.set(Some(std::sync::Arc::new(crate::middleware::acl::compile_allowed_hosts(allowed))));
-      }
-      cell
-    };
     Self {
       id,
       kind,
       pattern,
       options,
       #[cfg(feature = "acl")]
-      compiled_allowed_hosts,
+      compiled_allowed_hosts: std::sync::OnceLock::new(),
     }
   }
 
@@ -416,6 +408,6 @@ impl RouteDescriptor {
   #[inline]
   pub(crate) fn compiled_allowed_hosts(&self) -> Option<&cordis_http::HostPatternSet> {
     let allowed = self.options.allowed_hosts.as_ref()?;
-    self.compiled_allowed_hosts.get_or_init(|| Some(std::sync::Arc::new(crate::middleware::acl::compile_allowed_hosts(allowed)))).as_deref()
+    Some(self.compiled_allowed_hosts.get_or_init(|| std::sync::Arc::new(crate::middleware::acl::compile_allowed_hosts(allowed))))
   }
 }

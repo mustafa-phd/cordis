@@ -1,7 +1,7 @@
 use super::h1_wire::{
   CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, has_bare_lf, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
 };
-use super::native::{HAPPY_EYEBALLS_DELAY, TcpSocketOptions, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
+use super::native::{TcpSocketOptions, connect_tcp_addrs, filter_addrs_for_local_address};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, proxy::ResolvedProxy, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytePages, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
@@ -36,6 +36,12 @@ fn inv(m: &'static str) -> io::Error {
 }
 async fn write_flush(io: &Io<Sealed>, bytes: &[u8]) -> Result<(), NtexError<ConnectError>> {
   io.encode_slice(bytes).map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+  io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
+}
+async fn write_flush_zeroizing<T: zeroize::Zeroize + AsRef<[u8]>>(io: &Io<Sealed>, buf: zeroize::Zeroizing<T>) -> Result<(), NtexError<ConnectError>> {
+  let res = io.encode_slice(buf.as_ref());
+  drop(buf);
+  res.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
   io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))
 }
 async fn recv_or_eof<D: Decoder<Error = io::Error>>(io: &Io<Sealed>, codec: &D, eof_msg: &'static str) -> Result<D::Item, NtexError<ConnectError>> {
@@ -187,15 +193,7 @@ impl ProxyBase {
       _ => return Err(NtexError::from(ConnectError::NoRecords)),
     };
     filter_addrs_for_local_address(&mut addrs, self.tcp_opts.local_address).map_err(|msg| conn_err(io::ErrorKind::InvalidInput, msg))?;
-    if addrs.len() == 1 {
-      return connect_tcp_with_options(addrs[0], cfg, self.tcp_opts).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
-    }
-    let ordered = interleave_addrs(addrs);
-    let tcp_opts = self.tcp_opts;
-    happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, cfg.clone(), tcp_opts), || io::Error::other("no addresses"))
-      .await
-      .map(|(_, io)| io)
-      .map_err(|e| NtexError::from(ConnectError::Io(e)))
+    connect_tcp_addrs(addrs, cfg, self.tcp_opts).await
   }
   async fn wrap_io(&self, io: Io<Base>) -> Result<Io<Sealed>, NtexError<ConnectError>> {
     #[cfg(feature = "tls")]
@@ -243,10 +241,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
       let _ = write!(&mut *wire, "{k}: {}\r\n", v.as_str());
     }
     wire.push_str("\r\n");
-    let encode_res = io.encode_slice(wire.as_bytes());
-    drop(wire);
-    encode_res.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+    write_flush_zeroizing(&io, wire).await?;
     let (status, reason) = recv_or_eof(&io, &ConnectCodec, "unexpected EOF reading proxy CONNECT response").await?;
     ensure!(status == 200, conn_err(io::ErrorKind::Other, format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.proxy.sanitized_url())));
     Ok(io)
@@ -371,7 +366,7 @@ impl SocksProxyConnector {
     }
     write_flush(io, if auth.is_some() { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] }).await?;
     let [ver, method] = recv_or_eof(io, &FixedBytesCodec::<2>, "unexpected EOF reading SOCKS5 method selection").await?;
-    ensure!(ver == 0x05, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 version in method selection"))));
+    ensure!(ver == 0x05, typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, "invalid SOCKS5 version in method selection"));
     match method {
       0x00 => {}
       0x02 => {
@@ -383,16 +378,13 @@ impl SocksProxyConnector {
         auth_buf.extend_from_slice(u.as_bytes());
         auth_buf.push(p.len() as u8);
         auth_buf.extend_from_slice(p.as_bytes());
-        let enc = io.encode_slice(&auth_buf);
-        drop(auth_buf);
-        enc.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-        io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+        write_flush_zeroizing(io, auth_buf).await?;
         let [aver, status] = recv_or_eof(io, &FixedBytesCodec::<2>, "unexpected EOF reading SOCKS5 auth response").await?;
-        ensure!(aver == 0x01, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 auth subnegotiation version"))));
+        ensure!(aver == 0x01, typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, "invalid SOCKS5 auth subnegotiation version"));
         ensure!(status == 0x00, conn_err(io::ErrorKind::PermissionDenied, format!("SOCKS5 authentication failed at {} (status 0x{status:02x})", self.proxy.sanitized_url())));
       }
       0xFF => return Err(conn_err(io::ErrorKind::PermissionDenied, format!("SOCKS5 proxy {} rejected all offered authentication methods", self.proxy.sanitized_url()))),
-      other => return Err(NtexError::from(ConnectError::Io(wire_io_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, format!("unsupported SOCKS5 auth method 0x{other:02x}"))))),
+      other => return Err(typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, format!("unsupported SOCKS5 auth method 0x{other:02x}"))),
     }
     let mut req_buf = Vec::with_capacity(32);
     req_buf.extend_from_slice(&[0x05, 0x01, 0x00]);
@@ -417,7 +409,7 @@ impl SocksProxyConnector {
     req_buf.extend_from_slice(&port.to_be_bytes());
     write_flush(io, &req_buf).await?;
     let (rver, rep) = recv_or_eof(io, &Socks5ReplyCodec, "unexpected EOF reading SOCKS5 CONNECT reply").await?;
-    ensure!(rver == 0x05, NtexError::from(ConnectError::Io(inv("invalid SOCKS5 reply version"))));
+    ensure!(rver == 0x05, typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, "invalid SOCKS5 reply version"));
     ensure!(rep == 0x00, conn_err(io::ErrorKind::Other, format!("SOCKS5 CONNECT via {} failed: {} (0x{rep:02x})", self.proxy.sanitized_url(), socks5_reply_reason(rep))));
     Ok(())
   }
@@ -440,12 +432,9 @@ impl SocksProxyConnector {
       req_buf.extend_from_slice(d.as_bytes());
       req_buf.push(0x00);
     }
-    let enc = io.encode_slice(&req_buf);
-    drop(req_buf);
-    enc.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
-    io.flush(true).await.map_err(|e| NtexError::from(ConnectError::Io(e)))?;
+    write_flush_zeroizing(io, req_buf).await?;
     let reply = recv_or_eof(io, &FixedBytesCodec::<8>, "unexpected EOF reading SOCKS4 reply").await?;
-    ensure!(reply[0] == 0x00, NtexError::from(ConnectError::Io(inv("invalid SOCKS4 reply version"))));
+    ensure!(reply[0] == 0x00, typed_conn_err(io::ErrorKind::InvalidData, HttpErrorCode::ProtocolError, "invalid SOCKS4 reply version"));
     ensure!(reply[1] == 0x5A, conn_err(io::ErrorKind::Other, format!("SOCKS4 CONNECT via {} failed: {} (0x{:02x})", self.proxy.sanitized_url(), socks4_reply_reason(reply[1]), reply[1])));
     Ok(())
   }

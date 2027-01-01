@@ -146,41 +146,40 @@ pub struct TlsInfo {
   #[serde(default)]
   alpn_protocol: Option<Vec<u8>>,
 }
+macro_rules! tls_info_accessors {
+  (
+    raw: [$($rf:ident: $rt:ty => $rget:ty, $rw:ident, $rarg:ident);*];
+    opt_copy: [$($cf:ident: $ct:ty => $cw:ident, $carg:ident);*];
+    opt_deref: [$($df:ident: $dt:ty => $dget:ty, $dw:ident, $darg:ident);*];
+  ) => {
+    $(
+      pub fn $rf(&self) -> $rget { &self.$rf }
+      pub fn $rw(mut self, $rarg: $rt) -> Self { (self.$rf = $rarg, self).1 }
+    )*
+    $(
+      pub fn $cf(&self) -> Option<$ct> { self.$cf }
+      pub fn $cw(mut self, $carg: impl Into<Option<$ct>>) -> Self { (self.$cf = $carg.into(), self).1 }
+    )*
+    $(
+      pub fn $df(&self) -> Option<$dget> { self.$df.as_deref() }
+      pub fn $dw(mut self, $darg: impl Into<$dt>) -> Self { (self.$df = Some($darg.into()), self).1 }
+    )*
+  };
+}
 impl TlsInfo {
   default_new!();
   pub fn peer_certificate(&self) -> Option<&[u8]> {
     self.peer_certificate_chain.first().map(Vec::as_slice)
   }
-  pub fn peer_certificate_chain(&self) -> &[Vec<u8>] {
-    &self.peer_certificate_chain
-  }
-  pub fn version(&self) -> Option<TlsVersion> {
-    self.version
-  }
-  pub fn cipher_suite(&self) -> Option<&str> {
-    self.cipher_suite.as_deref()
-  }
-  pub fn key_exchange_group(&self) -> Option<&str> {
-    self.key_exchange_group.as_deref()
-  }
-  pub fn alpn_protocol(&self) -> Option<&[u8]> {
-    self.alpn_protocol.as_deref()
-  }
-  pub fn with_peer_certificate_chain(mut self, chain: Vec<Vec<u8>>) -> Self {
-    (self.peer_certificate_chain = chain, self).1
-  }
-  pub fn with_version(mut self, version: impl Into<Option<TlsVersion>>) -> Self {
-    (self.version = version.into(), self).1
-  }
-  pub fn with_cipher_suite(mut self, cipher_suite: impl Into<String>) -> Self {
-    (self.cipher_suite = Some(cipher_suite.into()), self).1
-  }
-  pub fn with_key_exchange_group(mut self, group: impl Into<String>) -> Self {
-    (self.key_exchange_group = Some(group.into()), self).1
-  }
-  pub fn with_alpn_protocol(mut self, alpn: impl Into<Vec<u8>>) -> Self {
-    (self.alpn_protocol = Some(alpn.into()), self).1
-  }
+  tls_info_accessors!(
+    raw: [peer_certificate_chain: Vec<Vec<u8>> => &[Vec<u8>], with_peer_certificate_chain, chain];
+    opt_copy: [version: TlsVersion => with_version, version];
+    opt_deref: [
+      cipher_suite: String => &str, with_cipher_suite, cipher_suite;
+      key_exchange_group: String => &str, with_key_exchange_group, group;
+      alpn_protocol: Vec<u8> => &[u8], with_alpn_protocol, alpn
+    ];
+  );
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   pub(crate) fn from_rustls_client(conn: &rustls::ClientConnection) -> Self {
     let peer_certificate_chain = conn.peer_certificates().map_or_else(Vec::new, |cs| cs.iter().map(|c| c.as_ref().to_vec()).collect());

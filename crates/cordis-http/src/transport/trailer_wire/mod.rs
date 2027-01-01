@@ -608,24 +608,23 @@ impl FilterLayer for TrailerWireFilter {
             let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
             let (ftype, flags, stream_id) = (hdr[3], hdr[4], u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]));
             *hdr_len = 0;
-            if ftype == 0x00 && (flags & 0x01) != 0 && stream_id != 0 {
-              if let Some(trailers) = self.req_trailers.as_ref().and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty()) {
-                let block = encode_h2_trailers_block(&trailers);
-                if !block.is_empty() {
-                  if len == 0 {
-                    write_h2_trailer_frames(dst, stream_id, &block);
-                    continue;
-                  }
-                  hdr[4] &= !0x01;
-                  dst.extend_from_slice(hdr);
-                  *payload_rem = len;
-                  *end_stream_trailers = Some((stream_id, block));
+            if ftype == 0x00
+              && (flags & 0x01) != 0
+              && stream_id != 0
+              && let Some(trailers) = self.req_trailers.as_ref().and_then(|t| t.borrow_mut().take()).filter(|t| !t.is_empty())
+            {
+              let block = encode_h2_trailers_block(&trailers);
+              if !block.is_empty() {
+                if len == 0 {
+                  write_h2_trailer_frames(dst, stream_id, &block);
                   continue;
                 }
+                hdr[4] &= !0x01;
+                dst.extend_from_slice(hdr);
+                *payload_rem = len;
+                *end_stream_trailers = Some((stream_id, block));
+                continue;
               }
-              dst.extend_from_slice(hdr);
-              *payload_rem = len;
-              continue;
             }
             dst.extend_from_slice(hdr);
             *payload_rem = len;

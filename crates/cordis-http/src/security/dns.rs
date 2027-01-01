@@ -359,13 +359,15 @@ mod native {
       let wait = tokio::time::timeout(self.lookup_timeout, rx.wait_for(Option::is_some)).await.map_err(|_| dns_simple_err("DNS lookup timed out"))?.map_err(|e| dns_simple_err(e.to_string()))?;
       wait.as_ref().cloned().ok_or_else(|| dns_simple_err("DNS lookup cancelled"))?
     }
+    #[inline]
+    fn parse_ip_literal(norm: &str) -> Option<IpAddr> {
+      let bytes = norm.as_bytes();
+      (bytes.first().is_some_and(u8::is_ascii_digit) || memchr::memchr(b':', bytes).is_some()).then(|| norm.parse::<IpAddr>().ok()).flatten()
+    }
     pub async fn resolve_host_port(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, HttpError> {
       let norm = normalize_hostname_cow(host);
       ensure!(!norm.is_empty(), dns_simple_err("empty hostname"));
-      let bytes = norm.as_bytes();
-      if (bytes.first().is_some_and(u8::is_ascii_digit) || memchr::memchr(b':', bytes).is_some())
-        && let Ok(ip) = norm.parse::<IpAddr>()
-      {
+      if let Some(ip) = Self::parse_ip_literal(&norm) {
         return Ok(vec![SocketAddr::new(ip, port)]);
       }
       let addrs = self.resolve_cached(norm.as_ref(), port, None).await?;
@@ -377,10 +379,7 @@ mod native {
       let check = |addrs: &[SocketAddr]| {
         addrs.iter().find(|sa| is_blocked_ip(sa.ip(), lb)).map_or_else(|| Ok(apply_default_port(addrs, port)), |sa| Err(SsrfError::BlockedIp { host: norm.as_ref().to_owned(), ip: sa.ip() }))
       };
-      let bytes = norm.as_bytes();
-      if (bytes.first().is_some_and(u8::is_ascii_digit) || memchr::memchr(b':', bytes).is_some())
-        && let Ok(ip) = norm.parse::<IpAddr>()
-      {
+      if let Some(ip) = Self::parse_ip_literal(&norm) {
         return check(&[SocketAddr::new(ip, port)]);
       }
       ensure!(!is_blocked_hostname_norm(&norm, lb, true), SsrfError::BlockedHostname { host: norm.into_owned() });

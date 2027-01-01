@@ -9,33 +9,7 @@ pub(super) type RouteMap<K, V> = HashMap<K, V, FastBuildHasher>;
 pub(super) type MatchedEntry<'a, E> = (u64, &'a E, Option<MatchedParams>);
 pub(super) const MAX_OPTIONAL_PARAMS: usize = 4;
 
-pub(super) struct CapBuf<'a>(crate::InlineBuf<&'a str, 8>);
-impl<'a> CapBuf<'a> {
-  #[inline]
-  pub(super) const fn new() -> Self {
-    Self(crate::InlineBuf::new(""))
-  }
-  #[inline]
-  fn len(&self) -> usize {
-    self.0.len()
-  }
-  #[inline]
-  fn push(&mut self, s: &'a str) {
-    self.0.push(s);
-  }
-  #[inline]
-  fn truncate(&mut self, n: usize) {
-    self.0.truncate(n);
-  }
-  #[inline]
-  pub(super) fn clear(&mut self) {
-    self.0.clear();
-  }
-  #[inline]
-  fn as_slice(&self) -> &[&'a str] {
-    self.0.as_slice()
-  }
-}
+pub(super) type CapBuf<'a> = crate::InlineBuf<&'a str, 8>;
 pub(super) const M_GET: u16 = 1 << 0;
 pub(super) const M_HEAD: u16 = 1 << 1;
 pub(super) const M_POST: u16 = 1 << 2;
@@ -621,7 +595,7 @@ impl<E> CompiledNode<E> {
   }
   #[inline]
   fn visit_other_only(&self, path: &str, other_mask: &mut u16) {
-    let mut cap = CapBuf::new();
+    let mut cap = CapBuf::new("");
     self.visit_inner(path, &mut cap, &mut OtherVisitor(other_mask));
   }
   #[inline]

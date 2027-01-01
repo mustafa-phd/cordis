@@ -524,6 +524,16 @@ impl Request {
     }
   }
 
+  fn invalidate_header_caches(inner: &mut RequestInner, cookie: bool, #[cfg(feature = "forwarded")] forwarded: bool) {
+    if cookie {
+      Self::reset_lazy(inner, |l| l.cookies = OnceLock::new());
+    }
+    #[cfg(feature = "forwarded")]
+    if forwarded {
+      Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
+    }
+  }
+
   fn apply_header(&mut self, k: &str, v: String, append: bool) {
     bail_if!(!cordis_http::is_valid_http_token(k));
     let v = match cordis_http::sanitize_header_value(&v) {
@@ -532,13 +542,12 @@ impl Request {
     };
     let inner = Arc::make_mut(&mut self.inner);
     (if append { Headers::append } else { Headers::set })(&mut inner.headers, k, v);
-    if k.eq_ignore_ascii_case("cookie") {
-      Self::reset_lazy(inner, |l| l.cookies = OnceLock::new());
-    }
-    #[cfg(feature = "forwarded")]
-    if k.eq_ignore_ascii_case("forwarded") {
-      Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
-    }
+    Self::invalidate_header_caches(
+      inner,
+      k.eq_ignore_ascii_case("cookie"),
+      #[cfg(feature = "forwarded")]
+      k.eq_ignore_ascii_case("forwarded"),
+    );
   }
 
   #[inline]
@@ -560,13 +569,10 @@ impl Request {
     let has_forwarded = headers.contains("forwarded");
     let inner = Arc::make_mut(&mut self.inner);
     inner.headers.extend_from(&headers);
-    if has_cookie {
-      Self::reset_lazy(inner, |l| l.cookies = OnceLock::new());
-    }
-    #[cfg(feature = "forwarded")]
-    if has_forwarded {
-      Self::reset_lazy(inner, |l| l.forwarded_host = OnceLock::new());
-    }
+    Self::invalidate_header_caches(
+      inner, has_cookie, #[cfg(feature = "forwarded")]
+      has_forwarded,
+    );
     self
   }
 

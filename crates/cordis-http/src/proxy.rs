@@ -120,15 +120,11 @@ fn clone_proxy_headers(headers: &[(String, String)]) -> Vec<(String, Zeroizing<S
   headers.iter().map(|(k, v)| (k.clone(), Zeroizing::new(v.clone()))).collect()
 }
 fn compute_proxy_auth_digest(authorization: Option<&Zeroizing<String>>, socks_auth: Option<&(Zeroizing<String>, Zeroizing<String>)>, headers: &[(String, Zeroizing<String>)]) -> Option<[u8; 32]> {
-  let update_len_prefixed = |h: &mut cordis_integrity::Blake3Hasher, b: &[u8]| {
-    h.update(&(b.len() as u64).to_le_bytes());
-    h.update(b);
-  };
   if let Some((u, p)) = socks_auth {
     let mut h = cordis_integrity::Blake3Hasher::new();
     h.update(&[2]);
-    update_len_prefixed(&mut h, u.as_bytes());
-    update_len_prefixed(&mut h, p.as_bytes());
+    h.update_len_prefixed(u.as_bytes());
+    h.update_len_prefixed(p.as_bytes());
     return Some(*h.finalize().as_bytes());
   }
   if authorization.is_none() && headers.is_empty() {
@@ -138,7 +134,7 @@ fn compute_proxy_auth_digest(authorization: Option<&Zeroizing<String>>, socks_au
   match authorization {
     Some(a) => {
       h.update(&[1]);
-      update_len_prefixed(&mut h, a.as_bytes());
+      h.update_len_prefixed(a.as_bytes());
     }
     None => {
       h.update(&[0]);
@@ -147,14 +143,10 @@ fn compute_proxy_auth_digest(authorization: Option<&Zeroizing<String>>, socks_au
   h.update(&(headers.len() as u64).to_le_bytes());
   for (k, v) in headers {
     h.update(&(k.len() as u64).to_le_bytes());
-    let mut lower = [0u8; 64];
-    for chunk in k.as_bytes().chunks(lower.len()) {
-      for (dst, &b) in lower.iter_mut().zip(chunk) {
-        *dst = b.to_ascii_lowercase();
-      }
-      h.update(&lower[..chunk.len()]);
-    }
-    update_len_prefixed(&mut h, v.as_bytes());
+    crate::for_each_ascii_lower_chunk(k.as_bytes(), |chunk| {
+      h.update(chunk);
+    });
+    h.update_len_prefixed(v.as_bytes());
   }
   Some(*h.finalize().as_bytes())
 }

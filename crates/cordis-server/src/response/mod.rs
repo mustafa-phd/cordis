@@ -448,8 +448,15 @@ impl Response {
     self.redirect_with_status(308, location)
   }
 
+  #[inline]
+  pub(super) fn set_final_body(&self, body: FinalizedBody) -> &Self {
+    lock(&self.slot.inner).set_body(body);
+    self.slot.finalized.store(true, Ordering::Release);
+    self
+  }
+
   pub fn stream(&self, s: BoxByteStream) -> &Self {
-    self.with_data(|d, fin| (d.body, d.trailers, *fin) = (FinalizedBody::Stream { stream: s, content_length: None }, None, true))
+    self.set_final_body(FinalizedBody::Stream { stream: s, content_length: None })
   }
 
   pub fn stream_with_trailers(&self, s: BoxByteStream, trailers: ResponseTrailers) -> &Self {
@@ -515,15 +522,11 @@ impl Response {
 #[cfg(not(target_arch = "wasm32"))]
 impl Response {
   pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self {
-    lock(&self.slot.inner).set_body(FinalizedBody::from_native_bytes(d.into()));
-    self.slot.finalized.store(true, Ordering::Release);
-    self
+    self.set_final_body(FinalizedBody::from_native_bytes(d.into()))
   }
 
   pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
-    lock(&self.slot.inner).set_body(FinalizedBody::NativeStream { stream: s, content_length: None });
-    self.slot.finalized.store(true, Ordering::Release);
-    self
+    self.set_final_body(FinalizedBody::NativeStream { stream: s, content_length: None })
   }
 
   pub(in crate::runtime) fn reset_for_error(&self) {

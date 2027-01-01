@@ -36,40 +36,6 @@ fn generate_credential_key() -> [u8; 32] {
 
 pub type CacheFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-mod serde_bytes_body {
-  use bytes::Bytes;
-  use serde::{Deserializer, Serializer, de};
-  use std::fmt;
-
-  pub(super) fn serialize<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bytes(bytes.as_ref())
-  }
-
-  pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
-    struct BytesVisitor;
-    impl<'de> de::Visitor<'de> for BytesVisitor {
-      type Value = Bytes;
-      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a byte buffer")
-      }
-      fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-        Ok(Bytes::copy_from_slice(v))
-      }
-      fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-        Ok(Bytes::from(v))
-      }
-      fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut buf = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(b) = seq.next_element::<u8>()? {
-          buf.push(b);
-        }
-        Ok(Bytes::from(buf))
-      }
-    }
-    deserializer.deserialize_byte_buf(BytesVisitor)
-  }
-}
-
 #[inline]
 pub(super) fn normalize_cache_url(raw: &str) -> Cow<'_, str> {
   let base = memchr::memchr(b'#', raw.as_bytes()).map_or(raw, |h| &raw[..h]);
@@ -102,11 +68,20 @@ fn normalize_cache_url_owned(mut raw: String) -> String {
 }
 
 #[inline]
-fn normalize_method_borrowed(method: &str) -> Cow<'_, str> {
+fn static_method(method: &str) -> Option<&'static str> {
   if method.eq_ignore_ascii_case("GET") {
-    Cow::Borrowed("GET")
+    Some("GET")
   } else if method.eq_ignore_ascii_case("HEAD") {
-    Cow::Borrowed("HEAD")
+    Some("HEAD")
+  } else {
+    None
+  }
+}
+
+#[inline]
+fn normalize_method_borrowed(method: &str) -> Cow<'_, str> {
+  if let Some(m) = static_method(method) {
+    Cow::Borrowed(m)
   } else if !method.bytes().any(|b| b.is_ascii_lowercase()) {
     Cow::Borrowed(method)
   } else {
@@ -135,7 +110,6 @@ pub struct CachedResponse {
   pub status: u16,
   pub status_text: String,
   pub headers: HttpHeaders,
-  #[serde(with = "serde_bytes_body")]
   pub body: Bytes,
   pub url: String,
   pub vary: Vec<(String, String)>,
@@ -257,13 +231,7 @@ const DEFAULT_SHARDS: usize = 16;
 
 #[inline]
 fn method_cow(method: &str) -> Cow<'static, str> {
-  if method.eq_ignore_ascii_case("GET") {
-    Cow::Borrowed("GET")
-  } else if method.eq_ignore_ascii_case("HEAD") {
-    Cow::Borrowed("HEAD")
-  } else {
-    Cow::Owned(method.to_ascii_uppercase())
-  }
+  static_method(method).map_or_else(|| Cow::Owned(method.to_ascii_uppercase()), Cow::Borrowed)
 }
 
 #[inline]

@@ -162,10 +162,14 @@ pub enum PreconditionOutcome {
   NotModified,
   PreconditionFailed,
 }
+#[inline]
+fn is_strong_etag(s: &str) -> bool {
+  !s.starts_with("W/") && !s.starts_with("w/") && s.len() >= 2 && s.starts_with('"') && s.ends_with('"')
+}
 fn matches_etag_list(header: &str, target: &str, strong: bool) -> bool {
   let target = trim_http_ows(target);
   let target_cmp = if strong {
-    bail_if!(target.starts_with("W/") || target.starts_with("w/") || target.len() < 2 || !target.starts_with('"') || !target.ends_with('"'), false);
+    bail_if!(!is_strong_etag(target), false);
     target
   } else {
     target.strip_prefix("W/").unwrap_or(target)
@@ -173,7 +177,7 @@ fn matches_etag_list(header: &str, target: &str, strong: bool) -> bool {
   let check_tok = |raw: &str| {
     let tok = trim_http_ows(raw);
     if strong {
-      !tok.is_empty() && !tok.starts_with("W/") && !tok.starts_with("w/") && tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') && tok == target_cmp
+      is_strong_etag(tok) && tok == target_cmp
     } else {
       let tok = tok.strip_prefix("W/").unwrap_or(tok);
       !tok.is_empty() && tok == target_cmp
@@ -231,6 +235,12 @@ pub fn if_range_matches(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) 
   let Some(ir) = get_hdr!(h, IF_RANGE, "if-range") else { return true };
   let val = trim_http_ows(&ir);
   bail_if!(val.is_empty() || val.starts_with("W/") || val.starts_with("w/"), false);
-  bail_if!(val.starts_with('"'), val.len() >= 2 && val.ends_with('"') && etag.is_some_and(|e| !e.starts_with("W/") && !e.starts_with("w/") && e == val));
+  bail_if!(val.starts_with('"'), is_strong_etag(val) && etag.is_some_and(|e| is_strong_etag(e) && e == val));
   mtime_to_system_time(mtime_ms).is_some_and(|res_time| httpdate::parse_http_date(val).is_ok_and(|ir_time| res_time == ir_time))
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "rate-limit", feature = "static-files")), allow(dead_code))]
+#[inline]
+pub(crate) fn u64_header_value(n: u64) -> ntex::http::header::HeaderValue {
+  ntex::http::header::HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| ntex::http::header::HeaderValue::from_static("0"))
 }

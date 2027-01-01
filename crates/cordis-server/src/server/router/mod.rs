@@ -138,7 +138,7 @@ impl<E: Clone> RouteTable<E> {
     self.descriptors.values().map(|d| (**d).clone()).collect()
   }
   pub(super) fn compile_snapshot(&self) -> CompiledRouteTable<E> {
-    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, CapBuf::new());
+    let (mut exact, mut exact_len_mask, mut cap) = (RouteMap::with_capacity_and_hasher(self.exact.len(), FastBuildHasher::default()), 0u64, CapBuf::new(""));
     for (k, slot) in &self.exact {
       let full_key: Box<str> = if k.is_empty() { Box::from("/") } else { format!("/{k}").into_boxed_str() };
       exact_len_mask |= 1u64 << full_key.len().min(63);
@@ -238,7 +238,7 @@ impl<E> CompiledRouteTable<E> {
     let (req_mask, exact_hit) = (request_match_mask(method), self.lookup_exact(path));
     match exact_hit {
       Some(ex) if !ex.has_dynamic_overlap => Self::exact_other_methods(ex, req_mask, method),
-      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut CapBuf::new()),
+      _ => self.collect_other_methods(exact_hit, path, trim_path_slashes(path), req_mask, method, &mut CapBuf::new("")),
     }
   }
   #[inline]
@@ -310,7 +310,7 @@ impl<E> CompiledRouteTable<E> {
       }
       return Self::lookup_other_methods(ex.mask & !M_ALL, has_route_check, || Self::exact_other_methods(ex, req_mask, method));
     }
-    let (trimmed, mut cap, mut acc, mut other_mask, mut has_hit) = (trim_path_slashes(path), CapBuf::new(), HitAcc::Empty, 0u16, false);
+    let (trimmed, mut cap, mut acc, mut other_mask, mut has_hit) = (trim_path_slashes(path), CapBuf::new(""), HitAcc::Empty, 0u16, false);
     if let Some(ex) = exact_hit {
       if (ex.mask & req_mask) != 0 {
         for r in &ex.routes {

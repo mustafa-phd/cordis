@@ -15,14 +15,13 @@ json = ["dep:serde_json"]
 
 [dependencies]
 base64 = { workspace = true }
-bytes = { workspace = true }
+bytes = { workspace = true, features = ["serde"] }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity" }
 cordis-spec = { path = "../cordis-spec" }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 memchr = { workspace = true }
-percent-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
 serde_urlencoded = { workspace = true }

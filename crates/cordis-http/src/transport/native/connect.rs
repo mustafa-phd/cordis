@@ -241,15 +241,19 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HappyEyeballsConnector {
       if let Some((_, io)) = pre {
         return Ok(io);
       }
-      return connect_tcp_with_options(addr, ctx.st().clone(), self.tcp_opts).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
     }
-    let ordered = interleave_addrs(addrs);
-    let (cfg, tcp_opts) = (ctx.st().clone(), self.tcp_opts);
-    happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, cfg.clone(), tcp_opts), || io::Error::other("no addresses"))
-      .await
-      .map(|(_, io)| io)
-      .map_err(|e| NtexError::from(ConnectError::Io(e)))
+    connect_tcp_addrs(addrs, ctx.st().clone(), self.tcp_opts).await
   }
+}
+pub(in super::super) async fn connect_tcp_addrs(addrs: Vec<SocketAddr>, cfg: SharedCfg, tcp_opts: TcpSocketOptions) -> Result<Io<Base>, NtexError<ConnectError>> {
+  if addrs.len() == 1 {
+    return connect_tcp_with_options(addrs[0], cfg, tcp_opts).await.map_err(|e| NtexError::from(ConnectError::Io(e)));
+  }
+  let ordered = interleave_addrs(addrs);
+  happy_eyeballs_race(&ordered, HAPPY_EYEBALLS_DELAY, |a| connect_tcp_with_options(a, cfg.clone(), tcp_opts), || io::Error::other("no addresses"))
+    .await
+    .map(|(_, io)| io)
+    .map_err(|e| NtexError::from(ConnectError::Io(e)))
 }
 #[cfg(unix)]
 #[derive(Clone)]

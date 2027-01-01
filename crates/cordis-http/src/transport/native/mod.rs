@@ -4,7 +4,7 @@ mod fetch;
 mod pool;
 
 pub use connect::{HAPPY_EYEBALLS_DELAY, happy_eyeballs_race, interleave_addrs};
-pub(super) use connect::{connect_tcp_with_options, filter_addrs_for_local_address};
+pub(super) use connect::{connect_tcp_addrs, filter_addrs_for_local_address};
 use errors::net_err;
 use fetch::execute_fetch;
 pub(super) use pool::TcpSocketOptions;
@@ -411,10 +411,7 @@ impl NtexHttpTransport {
           WorkerCmd::Shutdown => String::new(),
         });
         Box::pin(async move {
-          let rem_to = || -> Result<Option<(Duration, u64)>, HttpError> {
-            let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
-            dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(m_owned.as_ref(), &u_owned, ms))
-          };
+          let rem_to = || remaining_deadline_timeout(headers_dl, req_timeout, &m_owned, || std::borrow::Cow::Borrowed(u_owned.as_str()));
           race_timeout_and_abort(worker_tx.send(cmd), rem_to()?, signal.as_ref(), &m_owned, &u_owned, tokio::time::timeout).await?.map_err(|_| net_err(&m_owned, &u_owned, "worker unavailable"))?;
           race_timeout_and_abort(rx, rem_to()?, signal.as_ref(), &m_owned, &u_owned, tokio::time::timeout).await?.unwrap_or_else(|_| Err(net_err(&m_owned, &u_owned, "worker dropped reply")))
         })
@@ -422,6 +419,13 @@ impl NtexHttpTransport {
       Err(mpsc::error::TrySendError::Closed(WorkerCmd::Shutdown)) => Box::pin(async move { Err(net_err("GET", "", "worker unavailable")) }),
     }
   }
+}
+
+pub(super) fn remaining_deadline_timeout<'a>(
+  dl: Option<Instant>, req_timeout: Option<u64>, method: &str, url: impl FnOnce() -> std::borrow::Cow<'a, str>,
+) -> Result<Option<(Duration, u64)>, HttpError> {
+  let Some((dl, ms)) = dl.zip(req_timeout) else { return Ok(None) };
+  dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(method, &url(), ms))
 }
 
 pub(super) async fn race_timeout_and_abort<F: Future<Output = T>, T, TF: Future<Output = Result<T, E>>, E>(
