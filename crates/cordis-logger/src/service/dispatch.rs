@@ -205,30 +205,29 @@ pub(super) struct ExporterStatus {
   ok_shards: [CachePadded<AtomicU64>; OK_SHARDS],
   err_state: CachePadded<(AtomicU64, AtomicU64)>,
 }
+#[inline(always)]
+fn update_max(atom: &AtomicU64, sn: u64) {
+  if atom.load(Ordering::Relaxed) < sn {
+    #[cfg(not(target_arch = "wasm32"))]
+    atom.fetch_max(sn, Ordering::Release);
+    #[cfg(target_arch = "wasm32")]
+    atom.store(sn, Ordering::Release);
+  }
+}
+
 impl ExporterStatus {
   #[inline(always)]
   pub(super) fn record_ok(&self, shard_idx: usize, sn: u64) {
     let (reported_err_atom, recovery_ok_atom) = &self.err_state.0;
     let reported_err = reported_err_atom.load(Ordering::Relaxed);
     if reported_err == 0 {
-      let shard = &self.ok_shards[shard_idx].0;
-      if shard.load(Ordering::Relaxed) < sn {
-        #[cfg(not(target_arch = "wasm32"))]
-        shard.fetch_max(sn, Ordering::Release);
-        #[cfg(target_arch = "wasm32")]
-        shard.store(sn, Ordering::Release);
-      }
+      update_max(&self.ok_shards[shard_idx].0, sn);
       return;
     }
     if sn <= reported_err {
       return;
     }
-    if recovery_ok_atom.load(Ordering::Relaxed) < sn {
-      #[cfg(not(target_arch = "wasm32"))]
-      recovery_ok_atom.fetch_max(sn, Ordering::Release);
-      #[cfg(target_arch = "wasm32")]
-      recovery_ok_atom.store(sn, Ordering::Release);
-    }
+    update_max(recovery_ok_atom, sn);
   }
   #[cold]
   pub(super) fn should_report_err(&self, sn: u64) -> bool {

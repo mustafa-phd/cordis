@@ -295,6 +295,13 @@ fn splice_prelude_nonces(
   Ok(splice_slice_nonces(prelude, (0, prelude.len()), offsets, &mut idx, nonce, import_map, extra_cap))
 }
 
+#[cfg(feature = "json")]
+fn push_import_map_at(out: &mut String, src: &str, prev: usize, pos: usize, map: &str, map_nonce: Option<&str>) -> usize {
+  out.push_str(&src[prev..pos]);
+  write_import_map_tag(out, map, map_nonce);
+  pos
+}
+
 fn splice_slice_nonces(
   src: &str, (start, end): (usize, usize), offsets: &[usize], nonce_idx: &mut usize, nonce: Option<&str>, import_map: Option<(usize, &str, Option<&str>)>, extra_cap: usize,
 ) -> String {
@@ -314,66 +321,38 @@ fn splice_slice_nonces(
   let Some(n) = nonce.filter(|_| !sub.is_empty()) else {
     let mut out = String::with_capacity((end - start).saturating_add(map_extra).saturating_add(extra_cap));
     #[cfg(feature = "json")]
-    if let Some((pos, map, map_nonce)) = import_map {
-      out.push_str(&src[start..pos]);
-      write_import_map_tag(&mut out, map, map_nonce);
-      out.push_str(&src[pos..end]);
-    } else {
-      out.push_str(&src[start..end]);
-    }
+    let prev = import_map.map_or(start, |(pos, map, map_nonce)| push_import_map_at(&mut out, src, start, pos, map, map_nonce));
     #[cfg(not(feature = "json"))]
-    out.push_str(&src[start..end]);
+    let prev = start;
+    out.push_str(&src[prev..end]);
     return out;
   };
   let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(map_extra).saturating_add(extra_cap));
   let mut prev = start;
   #[cfg(feature = "json")]
-  if let Some((pos, map, map_nonce)) = import_map {
-    let mut pending_map = Some((pos, map, map_nonce));
-    for &off in sub {
-      if let Some((p, m, mn)) = pending_map
-        && p < off
-      {
-        out.push_str(&src[prev..p]);
-        write_import_map_tag(&mut out, m, mn);
-        prev = p;
-        pending_map = None;
-      }
-      out.push_str(&src[prev..off]);
-      out.extend([" nonce=\"", n, "\""]);
-      prev = off;
-      if let Some((p, m, mn)) = pending_map
-        && p == off
-      {
-        if src.as_bytes().get(off) == Some(&b'>') {
-          out.push('>');
-          prev = off + 1;
-        }
-        write_import_map_tag(&mut out, m, mn);
-        pending_map = None;
-      }
+  let mut pending_map = import_map;
+  for &off in sub {
+    #[cfg(feature = "json")]
+    if let Some((p, m, mn)) = pending_map.filter(|&(p, _, _)| p < off) {
+      prev = push_import_map_at(&mut out, src, prev, p, m, mn);
+      pending_map = None;
     }
-    if let Some((p, m, mn)) = pending_map {
-      out.push_str(&src[prev..p]);
+    out.push_str(&src[prev..off]);
+    out.extend([" nonce=\"", n, "\""]);
+    prev = off;
+    #[cfg(feature = "json")]
+    if let Some((_, m, mn)) = pending_map.filter(|&(p, _, _)| p == off) {
+      if src.as_bytes().get(off) == Some(&b'>') {
+        out.push('>');
+        prev = off + 1;
+      }
       write_import_map_tag(&mut out, m, mn);
-      prev = p;
-    }
-  } else {
-    for &off in sub {
-      out.push_str(&src[prev..off]);
-      out.push_str(" nonce=\"");
-      out.push_str(n);
-      out.push('"');
-      prev = off;
+      pending_map = None;
     }
   }
-  #[cfg(not(feature = "json"))]
-  for &off in sub {
-    out.push_str(&src[prev..off]);
-    out.push_str(" nonce=\"");
-    out.push_str(n);
-    out.push('"');
-    prev = off;
+  #[cfg(feature = "json")]
+  if let Some((p, m, mn)) = pending_map {
+    prev = push_import_map_at(&mut out, src, prev, p, m, mn);
   }
   out.push_str(&src[prev..end]);
   out

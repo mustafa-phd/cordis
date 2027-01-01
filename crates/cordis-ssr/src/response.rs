@@ -612,7 +612,7 @@ pub fn compute_error_digest(err: &SsrError) -> String {
   let _ = fmt::Write::write_fmt(&mut input, format_args!("{err}"));
   encode_hex_lower(&blake3_hash(input.as_bytes()).as_bytes()[..8])
 }
-fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
+pub(crate) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
   match (nonce, policy) {
     (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
     (Some(_), _) => Err(SsrError::from("invalid CSP nonce")),

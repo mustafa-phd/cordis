@@ -883,32 +883,37 @@ pub(super) fn collect_active_list_into(out: &mut Vec<TimerHandle>, slots: &[Slot
   }
 }
 
-#[cfg(feature = "cron-tz")]
-pub(super) fn apply_cron_options(mut cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
-  if let Some(ex) = extra {
-    if let Some(tz) = ex.options.timezone.clone() {
-      cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
+pub(super) fn apply_cron_options(cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
+  #[cfg(feature = "cron-tz")]
+  {
+    let mut cron = cron;
+    if let Some(ex) = extra {
+      if let Some(tz) = ex.options.timezone.clone() {
+        cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
+      }
+      if let Some(p) = ex.options.dst_policy {
+        cron = cron.with_dst_policy(p);
+      }
     }
-    if let Some(p) = ex.options.dst_policy {
-      cron = cron.with_dst_policy(p);
-    }
+    Ok(cron)
   }
-  Ok(cron)
+  #[cfg(not(feature = "cron-tz"))]
+  {
+    let _ = extra;
+    Ok(cron)
+  }
 }
 
-#[cfg(not(feature = "cron-tz"))]
-pub(super) fn apply_cron_options(cron: CronSchedule, _extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
-  Ok(cron)
-}
-
-#[cfg(feature = "cron-tz")]
 pub(super) fn apply_custom_options(trigger: CustomTrigger, extra: Option<&JobExtra>) -> Result<CustomTrigger, ScheduleError> {
-  let Some(ex) = extra else { return Ok(trigger) };
-  ret_if!(ex.options.timezone.is_none() && ex.options.dst_policy.is_none(), Ok(trigger));
-  trigger.apply_timezone_options(ex.options.timezone.as_ref(), ex.options.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
-}
-
-#[cfg(not(feature = "cron-tz"))]
-pub(super) fn apply_custom_options(trigger: CustomTrigger, _extra: Option<&JobExtra>) -> Result<CustomTrigger, ScheduleError> {
-  Ok(trigger)
+  #[cfg(feature = "cron-tz")]
+  {
+    let Some(ex) = extra else { return Ok(trigger) };
+    ret_if!(ex.options.timezone.is_none() && ex.options.dst_policy.is_none(), Ok(trigger));
+    trigger.apply_timezone_options(ex.options.timezone.as_ref(), ex.options.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
+  }
+  #[cfg(not(feature = "cron-tz"))]
+  {
+    let _ = extra;
+    Ok(trigger)
+  }
 }

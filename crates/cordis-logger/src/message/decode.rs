@@ -210,18 +210,9 @@ impl<'de> Deserialize<'de> for BindingsInner {
         }
         if !sorted_unique && entries.len() >= 2 {
           entries.sort_by(|a, b| a.0.cmp(&b.0));
-          let mut w = 0usize;
-          for r in 0..entries.len() {
-            if w > 0 && entries[w - 1].0 == entries[r].0 {
-              entries[w - 1].1 = std::mem::replace(&mut entries[r].1, LogValue::Null);
-            } else {
-              if w != r {
-                entries.swap(w, r);
-              }
-              w += 1;
-            }
-          }
-          entries.truncate(w);
+          entries.reverse();
+          entries.dedup_by(|a, b| a.0 == b.0);
+          entries.reverse();
         }
         Ok(BindingsInner(Bindings::from_flat(entries)))
       }

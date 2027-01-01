@@ -223,9 +223,7 @@ pub(super) fn check_render_ready(cancel: Option<&Arc<AtomicBool>>, opts: Option<
     None => check_not_cancelled(cancel),
   }
 }
-pub(super) fn notify_render_err(opts: &RenderOptions, err: &SsrError) -> TemplateError {
-  notify_ssr_err(opts, err)
-}
+pub(super) use self::eval::notify_ssr_err as notify_render_err;
 pub(super) fn map_ssr_err(e: SsrError) -> TemplateError {
   if let Some(err) = e.downcast_source::<TemplateError>() {
     return err.clone();
@@ -400,14 +398,13 @@ async fn resolve_async_segments_inner(mut seg_buf: SegBuf, ctx: &RenderContext, 
   }
   let slot_cancelled = Arc::new(AtomicBool::new(false));
   let html = seg_buf_to_ssr_html(seg_buf, ctx.cancel.as_ref(), false, Some(&slot_cancelled));
-  let rendered = if emit_bootstrap || (!opts.has_bootstrap() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()) {
-    await_cancellable(render_to_string_with_options(html, opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
-  } else {
+  let stripped_opts = (!emit_bootstrap && (opts.has_bootstrap() || opts.on_shell_ready.is_some() || opts.on_all_ready.is_some())).then(|| {
     let mut body_opts = opts.clone();
     body_opts.clear_bootstrap();
     (body_opts.on_shell_ready, body_opts.on_all_ready) = (None, None);
-    await_cancellable(render_to_string_with_options(html, &body_opts), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?
-  };
+    body_opts
+  });
+  let rendered = await_cancellable(render_to_string_with_options(html, stripped_opts.as_ref().unwrap_or(opts)), ctx.cancel.as_ref(), Some(&slot_cancelled)).await?;
   Ok((rendered, TemplateChunkFlags::EMPTY, true))
 }
 #[cfg(not(target_arch = "wasm32"))]

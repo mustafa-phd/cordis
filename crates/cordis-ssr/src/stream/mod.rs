@@ -12,7 +12,7 @@ use crate::{
   escape::write_js_escaped_string,
   head::{AttrCollectorMap, HeadCollector, HeadKeySet, LinkHeaderSet},
   html::{DeferredPayload, Html},
-  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture, is_valid_csp_nonce},
+  response::{AbortRegistration, AbortSignal, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, TimeoutFuture},
   scan::Html5Scanner,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -116,9 +116,6 @@ pub(super) struct DeferredErrPayload {
   pub(super) message: Cow<'static, str>,
   pub(super) digest: Option<String>,
 }
-fn err_fallback_str(opts: &RenderOptions, e: &SsrError, digest: Option<&str>) -> Cow<'static, str> {
-  opts.fallback_html_for_error(e, digest)
-}
 fn slot_index(id: u64, base_id: u64) -> Result<usize, SsrError> {
   id.checked_sub(base_id).and_then(|d| usize::try_from(d).ok()).ok_or_else(|| SsrError::Codec("slot index out of range".into()))
 }
@@ -132,14 +129,7 @@ fn slot_take<T>(v: &mut [Option<T>], idx: usize) -> Option<T> {
   v.get_mut(idx).and_then(Option::take)
 }
 pub(in crate::stream) type AttrCollector = AttrCollectorMap<'static>;
-pub(in crate::stream) fn require_script_nonce(nonce: Option<&str>, policy: NoncePolicy) -> Result<Option<&str>, SsrError> {
-  match (nonce, policy) {
-    (Some(n), _) if is_valid_csp_nonce(n) => Ok(Some(n)),
-    (Some(_), _) => Err(SsrError::from("invalid CSP nonce")),
-    (None, NoncePolicy::PerRequest) => Err(SsrError::from("missing CSP nonce for NoncePolicy::PerRequest")),
-    (None, NoncePolicy::Disabled) => Ok(None),
-  }
-}
+pub(in crate::stream) use crate::response::require_script_nonce;
 fn attrs_empty(a: &[AttrCollector; 2]) -> bool {
   a[0].entries.is_empty() && a[1].entries.is_empty()
 }

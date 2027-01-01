@@ -40,7 +40,7 @@ pub(super) fn check_not_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<()
   if cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire)) { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())) } else { Ok(()) }
 }
 
-pub(super) fn notify_ssr_err(opts: &RenderOptions, err: &SsrError) -> TemplateError {
+pub(in crate::service) fn notify_ssr_err(opts: &RenderOptions, err: &SsrError) -> TemplateError {
   (opts.notify_error(err), TemplateError::Render(err.to_string())).1
 }
 

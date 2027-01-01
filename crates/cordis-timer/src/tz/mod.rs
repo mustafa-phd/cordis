@@ -103,6 +103,30 @@ pub(crate) enum LocalResolution {
   Single(i64),
   Double(i64, i64),
 }
+impl LocalResolution {
+  #[inline]
+  pub(crate) const fn first_at_or_after(self, target: i64) -> Option<i64> {
+    match self {
+      Self::Skipped => None,
+      Self::Single(ts) => {
+        if ts >= target {
+          Some(ts)
+        } else {
+          None
+        }
+      }
+      Self::Double(t1, t2) => {
+        if t1 >= target {
+          Some(t1)
+        } else if t2 >= target {
+          Some(t2)
+        } else {
+          None
+        }
+      }
+    }
+  }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OffsetSegment {

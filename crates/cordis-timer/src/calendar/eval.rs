@@ -44,6 +44,22 @@ impl ExclusionCalendar {
   }
 
   #[inline]
+  fn offset_at_utc_cached(&self, ts_sec: i64, seg_cache: &mut SegCache) -> (i32, Option<(i64, i32)>) {
+    #[cfg(feature = "cron-tz")]
+    {
+      let seg = self.timezone.segment_at_utc_cached(ts_sec, seg_cache);
+      let off = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.offset_secs);
+      let fallback = seg.filter(|s| s.next_offset_secs < s.offset_secs).and_then(|s| s.end_utc.checked_mul(1_000).map(|s1_ms| (s1_ms, s.next_offset_secs)));
+      (off, fallback)
+    }
+    #[cfg(not(feature = "cron-tz"))]
+    {
+      let _ = seg_cache;
+      (self.offset_at_utc(ts_sec), None)
+    }
+  }
+
+  #[inline]
   fn local_to_utc_ms(&self, target_local_ms: i64, hint_off_secs: i32, min_utc_ms: i64, seg_cache: &mut SegCache) -> Option<i64> {
     let approx = target_local_ms.checked_sub(i64::from(hint_off_secs) * 1_000)?;
     #[cfg(not(feature = "cron-tz"))]
@@ -118,14 +134,8 @@ impl ExclusionCalendar {
 
     let ts_sec = div_euclid_pos(ts_ms, 1_000);
     if self.excluded_weekdays != 0 || !self.holidays.is_empty() || !self.daily_windows.is_empty() {
-      #[cfg(feature = "cron-tz")]
-      let seg = self.timezone.segment_at_utc_cached(ts_sec, seg_cache);
-      #[cfg(feature = "cron-tz")]
-      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.offset_secs);
-      #[cfg(not(feature = "cron-tz"))]
-      let off_secs = self.offset_at_utc(ts_sec);
-      #[cfg(feature = "cron-tz")]
-      let fallback_end_ms = seg.filter(|s| s.next_offset_secs < s.offset_secs).and_then(|s| s.end_utc.checked_mul(1_000)).filter(|&s1_ms| s1_ms > ts_ms);
+      let (off_secs, fallback) = self.offset_at_utc_cached(ts_sec, seg_cache);
+      let fallback_end_ms = fallback.map(|(s1_ms, _)| s1_ms).filter(|&s1_ms| s1_ms > ts_ms);
       let local_ms = ts_ms.checked_add(i64::from(off_secs) * 1_000)?;
       let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
       let mut target_local_ms = None;
@@ -170,25 +180,22 @@ impl ExclusionCalendar {
 
       if let Some(target_local_ms) = target_local_ms {
         let end_ms = self.local_to_utc_ms(target_local_ms, off_secs, ts_ms, seg_cache)?;
-        #[cfg(feature = "cron-tz")]
-        let end_ms = fallback_end_ms.map_or(end_ms, |s1_ms| end_ms.min(s1_ms));
-        return Some(end_ms);
+        return Some(fallback_end_ms.map_or(end_ms, |s1_ms| end_ms.min(s1_ms)));
       }
     }
 
-    #[cfg(feature = "cron-tz")]
     for (idx, rule) in self.cron_rules.iter().enumerate() {
+      #[cfg(feature = "cron-tz")]
       let end_sec = match rule_segs.get_mut(idx) {
         Some(slot) => rule.match_end_utc_secs_cached(ts_sec, slot),
         None => rule.match_end_utc_secs(ts_sec),
       };
+      #[cfg(not(feature = "cron-tz"))]
+      let end_sec = {
+        let _ = idx;
+        rule.match_end_utc_secs(ts_sec)
+      };
       if let Some(end_sec) = end_sec {
-        return if end_sec == i64::MAX { Some(i64::MAX) } else { end_sec.checked_mul(1_000) };
-      }
-    }
-    #[cfg(not(feature = "cron-tz"))]
-    for rule in &self.cron_rules {
-      if let Some(end_sec) = rule.match_end_utc_secs(ts_sec) {
         return if end_sec == i64::MAX { Some(i64::MAX) } else { end_sec.checked_mul(1_000) };
       }
     }
@@ -296,12 +303,7 @@ impl ExclusionCalendar {
     let ts_sec = div_euclid_pos(ts_ms, 1_000);
     if self.excluded_weekdays != 0 || !self.holidays.is_empty() || !self.daily_windows.is_empty() {
       let mut seg_cache = new_seg_cache();
-      #[cfg(feature = "cron-tz")]
-      let seg = self.timezone.segment_at_utc_cached(ts_sec, &mut seg_cache);
-      #[cfg(feature = "cron-tz")]
-      let off_secs = seg.map_or_else(|| self.offset_at_utc(ts_sec), |s| s.offset_secs);
-      #[cfg(not(feature = "cron-tz"))]
-      let off_secs = self.offset_at_utc(ts_sec);
+      let (off_secs, fallback) = self.offset_at_utc_cached(ts_sec, &mut seg_cache);
       if let Some(local_ms) = ts_ms.checked_add(i64::from(off_secs) * 1_000) {
         let local_day = div_euclid_pos(local_ms, MS_PER_DAY);
         let local_sod_sec = local_sod_sec(local_ms, local_day);
@@ -333,13 +335,10 @@ impl ExclusionCalendar {
         }
       }
 
-      #[cfg(feature = "cron-tz")]
-      if let Some(seg) = seg
-        && seg.next_offset_secs < seg.offset_secs
-        && let Some(s1_ms) = seg.end_utc.checked_mul(1_000)
+      if let Some((s1_ms, next_offset_secs)) = fallback
         && s1_ms > ts_ms
         && s1_ms <= limit_ms
-        && let Some(post_local_ms) = s1_ms.checked_add(i64::from(seg.next_offset_secs) * 1_000)
+        && let Some(post_local_ms) = s1_ms.checked_add(i64::from(next_offset_secs) * 1_000)
       {
         let post_day = div_euclid_pos(post_local_ms, MS_PER_DAY);
         let post_sod_sec = local_sod_sec(post_local_ms, post_day);
@@ -351,7 +350,7 @@ impl ExclusionCalendar {
           let idx = self.daily_windows.partition_point(|&(s, _)| s <= post_sod_sec);
           if idx > 0 && post_sod_sec < self.daily_windows[idx - 1].1 {
             consider(s1_ms);
-          } else if let Some(utc) = self.next_daily_window_utc_ms(post_day, idx, seg.next_offset_secs, s1_ms.saturating_sub(1), &mut seg_cache) {
+          } else if let Some(utc) = self.next_daily_window_utc_ms(post_day, idx, next_offset_secs, s1_ms.saturating_sub(1), &mut seg_cache) {
             consider(utc);
           }
         }

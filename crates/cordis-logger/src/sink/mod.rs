@@ -353,10 +353,11 @@ mod native;
 pub use file::{FileExporter, FileExporterConfig};
 #[cfg(not(target_arch = "wasm32"))]
 use native as backend;
-fn normalize_queue_config(mut config: ExporterConfig) -> ExporterConfig {
+fn prepare_config(mut config: ExporterConfig) -> Result<(ExporterConfig, Arc<ErrorSlot>), &'static str> {
+  config.validate()?;
   config.queue_capacity = if config.queue_capacity == 0 { DEFAULT_QUEUE_CAPACITY } else { config.queue_capacity };
   config.queue_max_bytes = if config.queue_max_bytes == 0 { DEFAULT_QUEUE_MAX_BYTES } else { config.queue_max_bytes };
-  config
+  Ok((config, Arc::default()))
 }
 pub struct ConsoleExporter {
   config: ExporterConfig,
@@ -373,9 +374,7 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn try_with_config(config: ExporterConfig) -> Result<Self, &'static str> {
-    config.validate()?;
-    let config = normalize_queue_config(config);
-    let last_error = Arc::default();
+    let (config, last_error) = prepare_config(config)?;
     let backend = backend::ConsoleBackend::stdio(config.queue_capacity, config.queue_max_bytes, &last_error);
     Ok(Self { config, backend, last_error })
   }
@@ -400,9 +399,7 @@ impl WriterExporter {
     Self::with_config(writer, ExporterConfig::default())
   }
   pub fn try_with_config<W: std::io::Write + Send + 'static>(writer: W, config: ExporterConfig) -> Result<Self, &'static str> {
-    config.validate()?;
-    let config = normalize_queue_config(config);
-    let last_error = Arc::default();
+    let (config, last_error) = prepare_config(config)?;
     let backend = backend::ConsoleBackend::writer(config.queue_capacity, config.queue_max_bytes, Box::new(writer), &last_error);
     Ok(Self { config, backend, last_error })
   }

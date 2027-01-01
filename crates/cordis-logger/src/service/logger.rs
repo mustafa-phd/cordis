@@ -107,15 +107,13 @@ impl Logger {
     }
     if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
       let args = vec![LogValue::String(event.to_owned())];
-      if let Some((busy_ns, idle_ns)) = timing {
-        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
+      self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
+        if let Some((busy_ns, idle_ns)) = timing {
           b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
-        });
-      } else {
-        self.service.dispatch_with_span((kind, level, false, known_epoch, None), (&self.name, &self.shared_name, self.level), args, Some((ctx, meta)), cached_snap, |b, span| {
+        } else {
           b.set_or_clear_flat_parents(span, self.flat_bindings.as_ref())
-        });
-      }
+        }
+      });
     }
   }
 
