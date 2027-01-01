@@ -1689,3 +1689,227 @@ async fn linux_watch_tree_and_step_watch_concurrent_mutations_drop_zero_events()
   wh.dispose();
   wait_until("locked reg test cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_inotify_concurrent_dir_create_and_immediate_write_during_recursive_watch_registration() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-inotify-reg-immediate-write");
+  dir.create_dir("root");
+  dir.create_dir("root/existing");
+  // > 2x WATCH_SLICE_DIRS (16) so watch_tree_linux and step_watch span multiple slices.
+  const DIRS: usize = 40;
+  for i in 0..DIRS {
+    dir.create_dir(format!("root/existing/e{i:02}"));
+  }
+  let baseline_wd = count_inotify_watches();
+
+  let root_url = dir_url(&dir, "root/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
+  assert!(count_inotify_watches() >= baseline_wd + DIRS + 2);
+
+  // Concurrently create a burst of new subdirectories (> WATCH_SLICE_DIRS) and immediately write
+  // a file inside each newly created directory while step_watch is actively registering watches.
+  const DYN_DIRS: usize = 32;
+  let root_path = dir.join("root");
+  let stop_bg = Arc::new(AtomicBool::new(false));
+  let stop_bg_clone = Arc::clone(&stop_bg);
+  let root_path_bg = root_path.clone();
+  let creator = std::thread::spawn(move || {
+    for i in 0..DYN_DIRS {
+      let sub = root_path_bg.join(format!("dyn_{i:02}"));
+      std::fs::create_dir(&sub).unwrap();
+      std::fs::write(sub.join(format!("immediate_{i:02}.txt")), b"imm").unwrap();
+    }
+    // Keep writing into already-watched existing dirs while step_watch drains pending_watch.
+    let mut seq = 0usize;
+    while !stop_bg_clone.load(Ordering::Acquire) {
+      let idx = seq % DIRS;
+      let _ = std::fs::write(root_path_bg.join(format!("existing/e{idx:02}/concurrent_{seq}.txt")), b"c");
+      seq += 1;
+      if seq.is_multiple_of(8) {
+        std::thread::yield_now();
+      }
+    }
+  });
+
+  // Wait until step_watch has registered every dynamic directory watch.
+  wait_until("step_watch registered dynamic dirs", || async { count_inotify_watches() >= baseline_wd + DIRS + DYN_DIRS + 2 }).await;
+  stop_bg.store(true, Ordering::Release);
+  creator.join().unwrap();
+
+  // Immediately write a follow-up file into every dynamic dir and verify zero dropped events
+  // and exact paths (no misattribution across directories).
+  let mut expected: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(DYN_DIRS);
+  for i in 0..DYN_DIRS {
+    let rel = format!("root/dyn_{i:02}/after_{i:02}.txt");
+    dir.write_file(&rel, "ok");
+    expected.insert(format!("/{rel}"));
+  }
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !expected.is_empty() {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("timed out waiting for dynamic dir writes; remaining={}", expected.len())).expect("watcher closed");
+    if ev.kind == WatchEventKind::Create {
+      let u = ev.url.as_str();
+      // Verify every immediate_XX.txt or after_XX.txt event is attributed to its matching dyn_XX dir.
+      if let Some(rest) = u.rsplit_once("/root/dyn_").map(|(_, r)| r)
+        && let Some((dir_id, fname)) = rest.split_once('/')
+      {
+        if let Some(file_id) = fname.strip_prefix("immediate_").and_then(|s| s.strip_suffix(".txt")) {
+          assert_eq!(dir_id, file_id, "misattributed immediate file event: {u}");
+        }
+        if let Some(file_id) = fname.strip_prefix("after_").and_then(|s| s.strip_suffix(".txt")) {
+          assert_eq!(dir_id, file_id, "misattributed follow-up file event: {u}");
+        }
+      }
+      expected.retain(|sfx| !u.ends_with(sfx));
+    }
+  }
+
+  wh.dispose();
+  wait_until("concurrent reg immediate write cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_inotify_ignored_on_dir_delete_prevents_stale_path_misattribution() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-inotify-ignored-stale");
+  dir.create_dir("root");
+  let baseline_wd = count_inotify_watches();
+
+  let root_url = dir_url(&dir, "root/");
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
+
+  const ROUNDS: usize = 20;
+  for r in 0..ROUNDS {
+    let victim_rel = format!("root/victim_{r:02}");
+    let repl_rel = format!("root/replacement_{r:02}");
+    dir.create_dir(&victim_rel);
+    wh.expect(WatchEventKind::CreateDir, &format!("/{victim_rel}/")).await;
+    wait_until("victim dir watch registered", || async { count_inotify_watches() >= baseline_wd + 2 }).await;
+
+    // Confirm victim dir is actively watched before deletion.
+    let vfile = format!("{victim_rel}/before.txt");
+    dir.write_file(&vfile, "v");
+    wh.expect(WatchEventKind::Create, &format!("/{vfile}")).await;
+
+    // Delete victim dir (kernel emits DELETE_SELF + IGNORED) and immediately create replacement dir.
+    std::fs::remove_dir_all(dir.join(&victim_rel)).unwrap();
+    dir.create_dir(&repl_rel);
+    let rfile = format!("{repl_rel}/fresh_{r:02}.txt");
+    let expected_suffix = format!("/{rfile}");
+    let stale_prefix = format!("/{victim_rel}/");
+
+    // Wait for replacement dir watch registration, then write fresh file and verify exact path.
+    wh.expect(WatchEventKind::CreateDir, &format!("/{repl_rel}/")).await;
+    dir.write_file(&rfile, "fresh");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_fresh = false;
+    while !saw_fresh {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, wh.rx.recv()).await.unwrap_or_else(|_| panic!("round {r}: timed out waiting for {expected_suffix}")).expect("watcher closed");
+      let u = ev.url.as_str();
+      assert!(!(ev.kind == WatchEventKind::Create && u.contains(&stale_prefix) && u.ends_with(&format!("fresh_{r:02}.txt"))), "round {r}: stale-path misattribution for deleted victim dir: {ev:?}");
+      if ev.kind == WatchEventKind::Create && u.ends_with(&expected_suffix) {
+        saw_fresh = true;
+      }
+    }
+
+    std::fs::remove_dir_all(dir.join(&repl_rel)).unwrap();
+    wh.expect(WatchEventKind::RemoveDir, &format!("/{repl_rel}/")).await;
+  }
+
+  wh.dispose();
+  wait_until("ignored stale cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_inotify_duplicate_registration_keeps_wd_ref_counts_and_max_os_watches_exact() {
+  struct ResetMaxWatches;
+  impl Drop for ResetMaxWatches {
+    fn drop(&mut self) {
+      let _ = set_max_os_watches(None);
+    }
+  }
+
+  let _test_guard = watch_hub_lock().write().await;
+  let _reset = ResetMaxWatches;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-inotify-dup-refcount");
+  dir.create_dir("tree");
+  // > 2x PRUNE_SLICE_DIRS (256) so tail dirs remain in pending_unwatch after dispose.
+  for i in 0..600usize {
+    dir.create_dir(format!("tree/d{i:04}"));
+  }
+  let baseline_wd = count_inotify_watches();
+
+  let tree_url = dir_url(&dir, "tree/");
+  let target_rel = "tree/d0590";
+  let target_url = dir_url(&dir, &format!("{target_rel}/"));
+
+  // Start a recursive watch on tree/, then dispose it so d0590 is removed from os_dirs
+  // and queued in pending_unwatch while its (wd, path) entry is still present in wd_to_path.
+  let (drop_tx, drop_rx) = oneshot::channel();
+  let drop_guard = Arc::new(DropNotify(Some(drop_tx)));
+  let rec = WatchHarness::start_exclusive(
+    &fs,
+    &tree_url,
+    WatchOptions {
+      debounce_ms: Some(0),
+      filter: Some(WatchFilter::Predicate(Arc::new(move |_, _| {
+        let _keep = &drop_guard;
+        true
+      }))),
+      recursive: true,
+      ..Default::default()
+    },
+  )
+  .await;
+  assert!(count_inotify_watches() >= baseline_wd + 590);
+
+  rec.dispose();
+  tokio::time::timeout(Duration::from_secs(5), drop_rx).await.expect("timed out waiting for recursive subscriber drop").unwrap();
+
+  // Immediately re-watch d0590 while it is still queued in pending_unwatch (duplicate wd+path registration).
+  let mut w1 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+
+  // Wait for pending_unwatch to drain all other tree/ dirs so only d0590 remains watched (1 active wd).
+  wait_until("pending_unwatch drained to single target watch", || async { count_inotify_watches() <= baseline_wd + 1 }).await;
+
+  // Cap MAX_OS_WATCHES at exactly 1 active watch (the exact count for d0590).
+  // If wd_ref_counts drifted to 2 on duplicate registration, replacing d0590's inode below
+  // would see frees_old == false and fail with ENOSPC (FsErrorCode::Busy).
+  let _ = set_max_os_watches(Some(1));
+
+  // Replace d0590 with a fresh directory inode and add a second Native watcher to trigger
+  // restore_linux_watch_if_stale(..., replacing = Some(old_wd)).
+  let target_path = dir.join(target_rel);
+  std::fs::remove_dir(&target_path).unwrap();
+  std::fs::create_dir(&target_path).unwrap();
+
+  let mut w2 = WatchHarness::start_exclusive(&fs, &target_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: false, mode: WatchMode::Native, ..Default::default() }).await;
+
+  // Both watchers must receive events on the replaced directory inode.
+  dir.write_file(format!("{target_rel}/after_replace.txt"), "ok");
+  w1.expect(WatchEventKind::Create, &format!("/{target_rel}/after_replace.txt")).await;
+  w2.expect(WatchEventKind::Create, &format!("/{target_rel}/after_replace.txt")).await;
+
+  w2.dispose();
+  w1.dispose();
+  let _ = set_max_os_watches(None);
+  wait_until("dup refcount cleanup", || async { count_inotify_watches() <= baseline_wd }).await;
+}
