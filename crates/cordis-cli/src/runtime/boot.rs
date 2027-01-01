@@ -126,7 +126,9 @@ impl NativeRuntime {
     let allow_loopback_http = config.allow_loopback_http;
     let (allow_unsigned_wasm, kv_store, variables_store, messaging_broker, preopen_for_loader) =
       (config.allow_unsigned_wasm, bridges.kv_store.clone(), bridges.variables_store.clone(), bridges.messaging_broker.clone(), resolved_preopened_dirs);
-    let provenance_policy = build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types).map_err(StartupError::boot)?;
+    let provenance_policy =
+      build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types, config.provenance_max_age_secs, config.provenance_min_finished_on_unix_secs)
+        .map_err(StartupError::boot)?;
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let loader = boot_blocking("WASM loader init", move || {
       let blob_store = match blob_store_path {
@@ -398,7 +400,9 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut mpsc::Receiver<T>, over
     }
   }
 }
-pub(crate) fn build_slsa_provenance_policy(require_provenance: bool, builders: &[String], build_types: &[String]) -> Result<Option<cordis_package_wasm::SlsaProvenancePolicy>, String> {
+pub(crate) fn build_slsa_provenance_policy(
+  require_provenance: bool, builders: &[String], build_types: &[String], max_age_secs: Option<u64>, min_finished_on_unix_secs: Option<u64>,
+) -> Result<Option<cordis_package_wasm::SlsaProvenancePolicy>, String> {
   let mut trimmed_builders = Vec::with_capacity(builders.len());
   for raw in builders {
     let t = raw.trim();
@@ -411,7 +415,7 @@ pub(crate) fn build_slsa_provenance_policy(require_provenance: bool, builders: &
     ensure(!t.is_empty(), || "SLSA provenance buildType URI cannot be empty or whitespace-only".to_owned())?;
     trimmed_build_types.push(t);
   }
-  if !require_provenance && trimmed_builders.is_empty() && trimmed_build_types.is_empty() {
+  if !require_provenance && trimmed_builders.is_empty() && trimmed_build_types.is_empty() && max_age_secs.is_none() && min_finished_on_unix_secs.is_none() {
     return Ok(None);
   }
   let mut policy = cordis_package_wasm::SlsaProvenancePolicy::new();
@@ -428,6 +432,12 @@ pub(crate) fn build_slsa_provenance_policy(require_provenance: bool, builders: &
     for bt in trimmed_build_types {
       policy = policy.allow_build_type(bt);
     }
+  }
+  if let Some(max_age) = max_age_secs {
+    policy = policy.with_max_age_secs(max_age);
+  }
+  if let Some(min_ts) = min_finished_on_unix_secs {
+    policy = policy.require_min_finished_on(min_ts);
   }
   Ok(Some(policy))
 }

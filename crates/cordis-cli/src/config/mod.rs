@@ -41,6 +41,10 @@ pub struct WorkerConfig {
   pub provenance_builders: Vec<String>,
   #[serde(default)]
   pub provenance_build_types: Vec<String>,
+  #[serde(default)]
+  pub provenance_max_age_secs: Option<u64>,
+  #[serde(default)]
+  pub provenance_min_finished_on_unix_secs: Option<u64>,
   pub allow_loopback_http: bool,
   pub trust_keys: Vec<String>,
   pub log_format: Option<cordis_logger::OutputFormat>,
@@ -175,6 +179,8 @@ impl Default for WorkerConfig {
       require_provenance: false,
       provenance_builders: vec![],
       provenance_build_types: vec![],
+      provenance_max_age_secs: None,
+      provenance_min_finished_on_unix_secs: None,
       allow_loopback_http: false,
       trust_keys: vec![],
       log_format: None,

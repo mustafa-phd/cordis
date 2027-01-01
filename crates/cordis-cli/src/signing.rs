@@ -1109,26 +1109,33 @@ pub fn run_verify_wasm(o: &VerifyWasmOptions) -> Result<VerifyWasmOutput, String
   let expected_name = resolve_wasm_plugin_name_with_manifest(&wp, o.plugin_name.as_deref(), manifest.as_ref(), None);
   let mode = if o.manifest_path.is_some() { crate::wasm_host::ManifestCheckMode::Explicit } else { crate::wasm_host::ManifestCheckMode::Strict };
   crate::wasm_host::verify_wasm_bundle_envelope(&store, &wp, &bytes, &env, manifest.as_ref(), expected_name.as_deref(), mode).map_err(|e| format!("verify failed: {e}"))?;
-  let (provenance_path, provenance_builder_id, provenance_build_type) = if o.provenance_path.is_some() || o.builder_id.is_some() || o.build_type.is_some() {
-    let pp = o.provenance_path.as_deref().map_or_else(|| wasm_provenance_sidecar_path(&wp), PathBuf::from);
-    let prov_bytes = read_bounded_bytes(&pp, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("read provenance {}: {e}", pp.display()))?;
-    let prov_json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
-    let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid provenance envelope: {e}"))?;
-    let mut policy = SlsaProvenancePolicy::new();
-    policy = match o.builder_id.as_deref() {
-      Some(bid) => policy.allow_builder(bid),
-      None => policy.allow_any_builder(),
+  let (provenance_path, provenance_builder_id, provenance_build_type) =
+    if o.provenance_path.is_some() || o.builder_id.is_some() || o.build_type.is_some() || o.provenance_max_age_secs.is_some() || o.provenance_min_finished_on_unix_secs.is_some() {
+      let pp = o.provenance_path.as_deref().map_or_else(|| wasm_provenance_sidecar_path(&wp), PathBuf::from);
+      let prov_bytes = read_bounded_bytes(&pp, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("read provenance {}: {e}", pp.display()))?;
+      let prov_json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8: {e}"))?;
+      let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid provenance envelope: {e}"))?;
+      let mut policy = SlsaProvenancePolicy::new();
+      policy = match o.builder_id.as_deref() {
+        Some(bid) => policy.allow_builder(bid),
+        None => policy.allow_any_builder(),
+      };
+      policy = match o.build_type.as_deref() {
+        Some(bt) => policy.allow_build_type(bt),
+        None => policy.allow_any_build_type(),
+      };
+      if let Some(max_age) = o.provenance_max_age_secs {
+        policy = policy.with_max_age_secs(max_age);
+      }
+      if let Some(min_ts) = o.provenance_min_finished_on_unix_secs {
+        policy = policy.require_min_finished_on(min_ts);
+      }
+      let subject_name = expected_name.as_deref();
+      let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, subject_name, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
+      (Some(pp), Some(stmt.predicate.run_details.builder.id), Some(stmt.predicate.build_definition.build_type))
+    } else {
+      (None, None, None)
     };
-    policy = match o.build_type.as_deref() {
-      Some(bt) => policy.allow_build_type(bt),
-      None => policy.allow_any_build_type(),
-    };
-    let subject_name = expected_name.as_deref().or(env.body.plugin_name.as_deref());
-    let (_, stmt) = verify_wasm_slsa_provenance(&store, &bytes, &prov_env, subject_name, &policy).map_err(|e| format!("verify provenance failed: {e}"))?;
-    (Some(pp), Some(stmt.predicate.run_details.builder.id), Some(stmt.predicate.build_definition.build_type))
-  } else {
-    (None, None, None)
-  };
   Ok(VerifyWasmOutput {
     wasm_path: wp,
     signature_path: sp,

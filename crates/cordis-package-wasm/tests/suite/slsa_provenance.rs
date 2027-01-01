@@ -392,7 +392,7 @@ async fn slsa_provenance_enforces_max_age_secs_on_cache_hit_and_compiled_reuse()
   assert!(policy.verify_finished_on_freshness(None, Some(finished_on_secs + 10)).is_err());
   assert!(verify_unix_timestamp_freshness(None, None, Some(60), Some(finished_on_secs + 10), "SLSA", "metadata.finishedOn").is_err());
   now.store(finished_on_secs + 10, Ordering::Release);
-  let no_ts_dsse = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let no_ts_dsse = cordis_package_wasm::sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), None).unwrap();
   let missing_ts_err = loader
     .compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env).with_provenance(no_ts_dsse))
     .await
@@ -422,4 +422,75 @@ async fn trust_store_path_delegation_scopes_wasm_plugin_signing_keys() {
   let denied_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("denied-plug".into()), None).unwrap();
   let err = loader.compile(WasmSource::bytes("denied-plug", wasm), CompileOptions::default().with_envelope(denied_sig)).await.err().expect("non-delegated plugin name must be rejected");
   assert!(err.to_string().contains("denied-plug"), "expected path delegation error, got: {err}");
+}
+
+#[test]
+fn fail_closed_tuf_delegations_reject_unnamed_and_self_labeled_wasm_and_provenance() {
+  use cordis_integrity::{PathDelegation, blake3_hash};
+  use cordis_package_wasm::{sign_wasm_slsa_provenance_at, verify_wasm_envelope_with_digest_at};
+
+  let wasm = build_static_plugin_wasm(b"fail-closed-delegation", b"ev");
+  let digest = blake3_hash(&wasm);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust.add_delegation(PathDelegation::new("plugins-allow", KeyRoles::WASM_PLUGIN, vec![key_id], vec!["allowed-plug".into()], true).unwrap()).unwrap();
+
+  let now = 1_700_000_000u64;
+  // Envelope self-labels plugin_name = "allowed-plug", but caller passes expected_name = None and no manifest.
+  // Delegated key MUST NOT bypass fail-closed delegation via untrusted env.body.plugin_name.
+  let self_labeled_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("allowed-plug".into()), None).unwrap();
+  let err = verify_wasm_envelope_with_digest_at(&trust, digest, &self_labeled_sig, None, None, now).unwrap_err();
+  assert!(err.to_string().contains("not delegated"), "expected fail-closed delegation error, got: {err}");
+
+  // With trusted caller-supplied expected_name matching the delegation, verification succeeds.
+  verify_wasm_envelope_with_digest_at(&trust, digest, &self_labeled_sig, Some("allowed-plug"), None, now).unwrap();
+
+  // With trusted caller-supplied expected_name outside the delegation, verification fails.
+  let denied_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("denied-plug".into()), None).unwrap();
+  let err = verify_wasm_envelope_with_digest_at(&trust, digest, &denied_sig, Some("denied-plug"), None, now).unwrap_err();
+  assert!(err.to_string().contains("denied-plug"), "expected path delegation rejection, got: {err}");
+
+  // SLSA provenance: None or empty subject_name must fail closed when delegations exist for WASM_PLUGIN.
+  let policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
+  let dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "allowed-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();
+  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, None, &policy, now).is_err());
+  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some(""), &policy, now).is_err());
+  verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some("allowed-plug"), &policy, now).unwrap();
+
+  let denied_dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "denied-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();
+  let err = verify_wasm_slsa_provenance_at(&trust, &wasm, &denied_dsse, Some("denied-plug"), &policy, now).unwrap_err();
+  assert!(err.to_string().contains("denied-plug"), "expected provenance path delegation rejection, got: {err}");
+}
+
+#[test]
+fn sign_wasm_slsa_provenance_emits_rfc3339_finished_on_and_enforces_freshness() {
+  use cordis_package_wasm::sign_wasm_slsa_provenance_at;
+
+  let wasm = build_static_plugin_wasm(b"finished-on-test", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  // Default sign_wasm_slsa_provenance populates metadata.finishedOn with current UTC timestamp.
+  let policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().with_max_age_secs(3600);
+  let dsse_now = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let (_, stmt_now) = verify_wasm_slsa_provenance(&trust, &wasm, &dsse_now, Some("plug"), &policy).unwrap();
+  let finished_str = stmt_now.predicate.run_details.metadata.as_ref().and_then(|m| m.finished_on.as_deref()).expect("finishedOn must be populated");
+  assert!(finished_str.ends_with('Z'), "expected UTC RFC 3339 finishedOn, got: {finished_str}");
+  assert!(stmt_now.predicate.finished_on_unix_secs().is_some());
+
+  // Deterministic sign_wasm_slsa_provenance_at emits exact RFC 3339 UTC and enforces max_age / min_finished_on.
+  let ts = 1_700_000_000u64;
+  let dsse_at = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(ts)).unwrap();
+  let fresh_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().with_max_age_secs(60).require_min_finished_on(ts);
+  let (_, stmt_at) = verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse_at, Some("plug"), &fresh_policy, ts + 30).unwrap();
+  assert_eq!(stmt_at.predicate.run_details.metadata.as_ref().and_then(|m| m.finished_on.as_deref()), Some("2023-11-14T22:13:20Z"));
+
+  let err_age = verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse_at, Some("plug"), &fresh_policy, ts + 61).unwrap_err();
+  assert!(err_age.to_string().contains("exceeds max_age_secs 60"), "unexpected max_age error: {err_age}");
+
+  let min_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_min_finished_on(ts + 1);
+  let err_min = verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse_at, Some("plug"), &min_policy, ts + 10).unwrap_err();
+  assert!(err_min.to_string().contains("precedes policy minimum"), "unexpected min_finished_on error: {err_min}");
 }

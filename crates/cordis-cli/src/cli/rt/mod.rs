@@ -144,6 +144,8 @@ pub struct RunWasmOptions {
   pub require_provenance: bool,
   pub provenance_builders: Vec<String>,
   pub provenance_build_types: Vec<String>,
+  pub provenance_max_age_secs: Option<u64>,
+  pub provenance_min_finished_on_unix_secs: Option<u64>,
   pub listen: Option<String>,
   pub host: Option<String>,
   pub port: Option<u16>,
@@ -380,6 +382,43 @@ pub struct TrustApplyOptions {
   pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustDelegateAddOptions {
+  pub store_path: String,
+  pub name: String,
+  pub role: Option<String>,
+  pub key_ids: Vec<String>,
+  pub path_patterns: Vec<String>,
+  pub path_hash_prefixes: Vec<String>,
+  pub terminating: bool,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustDelegateRemoveOptions {
+  pub store_path: String,
+  pub name: String,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustDelegateClearOptions {
+  pub store_path: String,
+  pub root_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub expires_at: Option<u64>,
+  pub out_path: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustAction {
   Inspect(TrustInspectOptions),
   Init(TrustInitOptions),
@@ -387,6 +426,9 @@ pub enum TrustAction {
   Revoke(TrustRevokeOptions),
   Rotate(TrustRotateOptions),
   Apply(TrustApplyOptions),
+  DelegateAdd(TrustDelegateAddOptions),
+  DelegateRemove(TrustDelegateRemoveOptions),
+  DelegateClear(TrustDelegateClearOptions),
 }
 impl TrustAction {
   pub const fn json(&self) -> bool {
@@ -397,6 +439,9 @@ impl TrustAction {
       Self::Revoke(o) => o.json,
       Self::Rotate(o) => o.json,
       Self::Apply(o) => o.json,
+      Self::DelegateAdd(o) => o.json,
+      Self::DelegateRemove(o) => o.json,
+      Self::DelegateClear(o) => o.json,
     }
   }
 }
@@ -422,6 +467,8 @@ pub struct VerifyWasmOptions {
   pub provenance_path: Option<String>,
   pub builder_id: Option<String>,
   pub build_type: Option<String>,
+  pub provenance_max_age_secs: Option<u64>,
+  pub provenance_min_finished_on_unix_secs: Option<u64>,
   pub json: bool,
 }
 impl Default for DevOptions {
@@ -504,6 +551,8 @@ pub struct OciPullOptions {
   pub require_provenance: bool,
   pub provenance_builders: Vec<String>,
   pub provenance_build_types: Vec<String>,
+  pub provenance_max_age_secs: Option<u64>,
+  pub provenance_min_finished_on_unix_secs: Option<u64>,
   pub username: Option<String>,
   pub password_stdin: bool,
   pub token_env: Option<String>,
@@ -661,8 +710,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     "run" => {
       if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
         const RUN_WASM_ALLOWED: &[&str] = &[
-          "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type", "listen",
-          "host", "port", "variable", "kv-store", "blob-store", "allow-loopback-http", "help",
+          "wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
+          "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "allow-loopback-http", "help",
         ];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
@@ -690,6 +739,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
         let mut provenance_build_types = base.provenance_build_types;
         push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
+        let provenance_max_age_secs = parse_ts("provenance-max-age")?.or(base.provenance_max_age_secs);
+        let provenance_min_finished_on_unix_secs = parse_ts("provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
         let listen = match p.opt("listen") {
           Some(raw) => {
             let _ = parse_listen_addr(c, raw)?;
@@ -729,6 +780,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           require_provenance,
           provenance_builders,
           provenance_build_types,
+          provenance_max_age_secs,
+          provenance_min_finished_on_unix_secs,
           listen,
           host,
           port,
@@ -920,11 +973,13 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         provenance_path: p.sopt("provenance"),
         builder_id: p.sopt("builder-id"),
         build_type: p.sopt("build-type"),
+        provenance_max_age_secs: parse_ts("provenance-max-age")?,
+        provenance_min_finished_on_unix_secs: parse_ts("provenance-min-finished-on")?,
         json: p.fl("json"),
       }))
     }
     "trust" => {
-      let sub = p.req(c, 0, "missing subcommand (`inspect`, `init`, `add`, `revoke`, `rotate`, or `apply`)")?;
+      let sub = p.req(c, 0, "missing subcommand (`inspect`, `init`, `add`, `revoke`, `rotate`, `apply`, `delegate-add`, `delegate-remove`, or `delegate-clear`)")?;
       let store_path = p.req(c, 1, "missing required <store> path")?;
       let json = p.fl("json");
       let (not_before, key_expires_at, expires_at, now) = (parse_ts("not-before")?, parse_ts("key-expires-at")?, parse_ts("expires-at")?, parse_ts("now")?);
@@ -1014,6 +1069,50 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           };
           TrustAction::Apply(TrustApplyOptions { store_path, update_path, now, json })
         }
+        "delegate-add" => {
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
+          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          let name = p.sopt("name").ok_or_else(|| syn(c, "missing required `--name <name>`"))?;
+          let mut key_ids = Vec::new();
+          push_non_empty_vals(c, "key-id", p.vals_iter("key-id"), &mut key_ids)?;
+          let mut path_patterns = Vec::new();
+          push_non_empty_vals(c, "path", p.vals_iter("path"), &mut path_patterns)?;
+          let mut path_hash_prefixes = Vec::new();
+          push_non_empty_vals(c, "hash-prefix", p.vals_iter("hash-prefix"), &mut path_hash_prefixes)?;
+          ensure(path_patterns.is_empty() != path_hash_prefixes.is_empty(), || {
+            if !path_patterns.is_empty() {
+              syn(c, "cannot specify both `--path` and `--hash-prefix` together")
+            } else {
+              syn(c, "`trust delegate-add` requires at least one `--path <pattern>` or `--hash-prefix <hex>`")
+            }
+          })?;
+          TrustAction::DelegateAdd(TrustDelegateAddOptions {
+            store_path,
+            name,
+            role: p.sopt("role"),
+            key_ids,
+            path_patterns,
+            path_hash_prefixes,
+            terminating: p.fl("terminating"),
+            root_key_path,
+            key_env,
+            password_stdin,
+            expires_at,
+            out_path: p.sopt("out"),
+            json,
+          })
+        }
+        "delegate-remove" => {
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
+          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          let name = p.sopt("name").ok_or_else(|| syn(c, "missing required `--name <name>`"))?;
+          TrustAction::DelegateRemove(TrustDelegateRemoveOptions { store_path, name, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
+        }
+        "delegate-clear" => {
+          check_key_source("root-key", "key-env", "[var]", &root_key_path, &key_env, false)?;
+          ensure(!(root_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--root-key -` and `--password-stdin` together"))?;
+          TrustAction::DelegateClear(TrustDelegateClearOptions { store_path, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
+        }
         other => return Err(syn(c, format_invalid_choice("unknown trust subcommand", other, spec.subcommands, ""))),
       }))
     }
@@ -1089,6 +1188,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           let mut provenance_build_types = base.provenance_build_types;
           push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
           push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
+          let provenance_max_age_secs = parse_ts("provenance-max-age")?.or(base.provenance_max_age_secs);
+          let provenance_min_finished_on_unix_secs = parse_ts("provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
           OciAction::Pull(OciPullOptions {
             reference,
             out_path: p.sopt("out"),
@@ -1097,6 +1198,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
             require_provenance: base.require_provenance | p.fl("require-provenance"),
             provenance_builders,
             provenance_build_types,
+            provenance_max_age_secs,
+            provenance_min_finished_on_unix_secs,
             username,
             password_stdin,
             token_env,

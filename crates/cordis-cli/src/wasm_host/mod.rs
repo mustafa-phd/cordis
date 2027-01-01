@@ -231,52 +231,50 @@ pub(crate) fn wrap_component_with_wasi_http_routes(inner: CoreComponent, observe
     )
   }
 }
-pub(crate) fn wrap_component_with_wasi_messaging_topics(inner: CoreComponent, observer: WasmPluginObserver, topics: &[DeclarativeWasiMessagingTopic]) -> Result<CoreComponent, CoreError> {
-  let false = topics.is_empty() else { return Ok(inner) };
+pub(crate) fn wrap_component_with_wasi_messaging_topics(inner: CoreComponent, observer: WasmPluginObserver, topics: &[DeclarativeWasiMessagingTopic]) -> CoreComponent {
+  let false = topics.is_empty() else { return inner };
   use cordis_core::{EffectOutput, FiberOptions};
   let (inject, topics_arc) =
     (merge_component_inject(inner.inject_deps(), Inject::from_names([crate::runtime::WASM_MESSAGING_BROKER_SERVICE])), Arc::<[DeclarativeWasiMessagingTopic]>::from(topics.to_vec()));
-  Ok(
-    CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
-      let (inner, observer, topics_arc) = (inner.clone(), observer.clone(), Arc::clone(&topics_arc));
-      Box::pin(async move {
-        let child = ctx.use_component_with(inner, raw_cfg, FiberOptions::default())?;
-        child.await_active().await?;
-        let mount_res: Result<Vec<cordis_package_wasm::MessagingSubscription>, CoreError> = (|| {
-          let handle = observer.latest_handle().ok_or_else(|| cerr("WASI_MESSAGING_HANDLE_MISSING: plugin did not produce an active handle"))?;
-          ensure(handle.world() == cordis_package_wasm::WasmComponentWorld::WasiMessagingHandler, || {
-            cerr("WASI_MESSAGING_WORLD_MISMATCH: declarative messaging_topics require a wasi:messaging/incoming-handler component")
-          })?;
-          let backend = ctx
-            .get_named::<cordis_package_wasm::MemoryMessagingBackend>(crate::runtime::WASM_MESSAGING_BROKER_SERVICE)
-            .ok_or_else(|| cerr("WASI_MESSAGING_BROKER_MISSING: messaging broker service is not active"))?;
-          topics_arc
-            .iter()
-            .map(|entry| match &entry.queue_group {
-              Some(group) => backend.subscribe_plugin_in_group(entry.topic.clone(), group.clone(), handle.clone()).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}"))),
-              None => Ok(backend.subscribe_plugin(entry.topic.clone(), handle.clone())),
-            })
-            .collect()
-        })();
-        let subs = match mount_res {
-          Ok(subs) => subs,
-          Err(err) => {
-            _ = child.dispose().await;
-            return Err(err);
-          }
-        };
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            drop(subs);
-            _ = child.dispose().await;
-            Ok(())
+  CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
+    let (inner, observer, topics_arc) = (inner.clone(), observer.clone(), Arc::clone(&topics_arc));
+    Box::pin(async move {
+      let child = ctx.use_component_with(inner, raw_cfg, FiberOptions::default())?;
+      child.await_active().await?;
+      let mount_res: Result<Vec<cordis_package_wasm::MessagingSubscription>, CoreError> = (|| {
+        let handle = observer.latest_handle().ok_or_else(|| cerr("WASI_MESSAGING_HANDLE_MISSING: plugin did not produce an active handle"))?;
+        ensure(handle.world() == cordis_package_wasm::WasmComponentWorld::WasiMessagingHandler, || {
+          cerr("WASI_MESSAGING_WORLD_MISMATCH: declarative messaging_topics require a wasi:messaging/incoming-handler component")
+        })?;
+        let backend = ctx
+          .get_named::<cordis_package_wasm::MemoryMessagingBackend>(crate::runtime::WASM_MESSAGING_BROKER_SERVICE)
+          .ok_or_else(|| cerr("WASI_MESSAGING_BROKER_MISSING: messaging broker service is not active"))?;
+        topics_arc
+          .iter()
+          .map(|entry| match &entry.queue_group {
+            Some(group) => backend.subscribe_plugin_in_group(entry.topic.clone(), group.clone(), handle.clone()).map_err(|e| cerr(format!("WASI_MESSAGING_TOPIC_INVALID: {e}"))),
+            None => Ok(backend.subscribe_plugin(entry.topic.clone(), handle.clone())),
           })
-        }))
-      })
-    }))
-    .with_name("wasm:wasi-messaging")
-    .with_inject(inject),
-  )
+          .collect()
+      })();
+      let subs = match mount_res {
+        Ok(subs) => subs,
+        Err(err) => {
+          _ = child.dispose().await;
+          return Err(err);
+        }
+      };
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          drop(subs);
+          _ = child.dispose().await;
+          Ok(())
+        })
+      }))
+    })
+  }))
+  .with_name("wasm:wasi-messaging")
+  .with_inject(inject)
 }
 pub(crate) async fn spawn_wasm_inner_fiber(
   inner_ctx: &cordis_core::Context, decl: &ConfigValue, name: &str, group_path: &[String], decl_inject: Inject, wasm: &WasmSpawnerState,
@@ -392,7 +390,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?;
       let child_inject = merge_component_inject(raw_component.inject_deps(), decl_inject.clone());
       let component = wrap_component_with_wasi_http_routes(raw_component.with_inject(child_inject), observer.clone(), &cur_routes)?;
-      let component = wrap_component_with_wasi_messaging_topics(component, observer.clone(), &cur_messaging_topics)?;
+      let component = wrap_component_with_wasi_messaging_topics(component, observer.clone(), &cur_messaging_topics);
       let child = ctx.use_component_with(component.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
       match child.settle().await {
         cordis_core::FiberSnapshot::Active | cordis_core::FiberSnapshot::Pending { .. } => {}

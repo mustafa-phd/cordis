@@ -187,7 +187,8 @@ async fn run_wasm_command_resolved(
 ) -> Result<WasiCommandOutput, String> {
   let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, verified_bundle, loader_limits, effective_limits } = resolved;
   let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
-  let provenance_policy = build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types)?;
+  let provenance_policy =
+    build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
 
   let mut merged_env = BTreeMap::new();
   for key in &opts.env_allow {

@@ -897,5 +897,55 @@ async fn oci_pull_verifies_schema_digest_size_provenance_and_cli_flags() {
   let err = run_oci_pull(&OciPullOptions { reference: format!("{reg_host}/org/plug:v1-schema"), allow_unsigned_wasm: true, insecure_http: true, ..Default::default() }).await.unwrap_err();
   assert!(err.contains("schemaVersion"), "unexpected schemaVersion error: {err}");
 
+  // 10. Stale SLSA provenance rejected on OCI pull when --provenance-max-age or --provenance-min-finished-on is set.
+  let stale_dir = dir.join("stale-prov");
+  std::fs::create_dir_all(&stale_dir).unwrap();
+  let stale_wasm = stale_dir.join("plug.wasm");
+  std::fs::write(&stale_wasm, VALID_COMPONENT_WASM_A).unwrap();
+  run_sign_wasm(&SignWasmOptions { wasm_path: ps(&stale_wasm), secret_key_path: ps(&kg.secret_key_path), plugin_name: Some("plug".into()), ..Default::default() }).unwrap();
+  let stale_prov = cordis_package_wasm::sign_wasm_slsa_provenance_at(
+    &cordis_cli::load_secret_key(&kg.secret_key_path).unwrap(),
+    VALID_COMPONENT_WASM_A,
+    "plug",
+    cordis_package_wasm::DEFAULT_SLSA_BUILDER_ID,
+    cordis_package_wasm::DEFAULT_SLSA_BUILD_TYPE,
+    std::collections::BTreeMap::new(),
+    Vec::new(),
+    Some(1_000_000),
+  )
+  .unwrap();
+  std::fs::write(stale_dir.join("plug.wasm.intoto.json"), stale_prov.to_json().unwrap()).unwrap();
+  let stale_ref = format!("{reg_host}/org/plug:stale-prov");
+  run_oci_push(&OciPushOptions { wasm_path: ps(&stale_wasm), reference: stale_ref.clone(), insecure_http: true, ..Default::default() }).await.unwrap();
+  let out_stale = dir.join("out-stale/plug.wasm");
+  let err_stale = run_oci_pull(&OciPullOptions {
+    reference: stale_ref.clone(),
+    out_path: Some(ps(&out_stale)),
+    trust_keys: vec![ps(&pk_path)],
+    require_provenance: true,
+    provenance_max_age_secs: Some(60),
+    cache_dir: Some(ps(dir.join("cache-stale"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err_stale.contains("exceeds max_age_secs 60"), "unexpected stale OCI pull max_age error: {err_stale}");
+  assert!(!out_stale.exists());
+
+  let err_min = run_oci_pull(&OciPullOptions {
+    reference: stale_ref,
+    out_path: Some(ps(&out_stale)),
+    trust_keys: vec![ps(&pk_path)],
+    provenance_min_finished_on_unix_secs: Some(2_000_000),
+    cache_dir: Some(ps(dir.join("cache-stale-min"))),
+    insecure_http: true,
+    ..Default::default()
+  })
+  .await
+  .unwrap_err();
+  assert!(err_min.contains("precedes policy minimum"), "unexpected stale OCI pull min_finished_on error: {err_min}");
+  assert!(!out_stale.exists());
+
   reg_handle.abort();
 }
