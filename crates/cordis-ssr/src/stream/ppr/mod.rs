@@ -7,9 +7,10 @@ use super::{
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
-  find_closing_tail_start_with_head,
+  find_closing_tail_start_with_head, import_map_extra,
   in_order::InOrderMode,
-  limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  insert_import_map, limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap,
+  validate_opt_nonce,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, segs_bytes, walk_body_then_head, walk_with_sink},
 };
 use crate::{
@@ -402,7 +403,6 @@ impl StreamEngine {
       });
       core.synthesize_links_with(None);
     }
-    let boot = has_boot.then_some(&core.opts);
     if has_slots && streaming_mode == StreamingMode::InOrder {
       let segs = split_prelude_with_spans(state, nonce_ref, core.opts.max_output_bytes)?;
       let mut io = Box::<InOrderMode>::default();
@@ -414,10 +414,16 @@ impl StreamEngine {
       core.spawn(pending, None);
       return Ok(Self { core, mode: EngineMode::InOrder(io) });
     }
+    let map_opts = core.opts.has_import_map().then_some(&core.opts);
+    let boot = core.opts.has_tail_bootstrap().then_some(&core.opts);
     let open = Self::make_script_open(nonce_ref);
     let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
-    let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + tail_scripts_extra(has_island, boot, nonce_ref) + tail_len;
+    let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + import_map_extra(map_opts, nonce_ref) + tail_scripts_extra(has_island, boot, nonce_ref) + tail_len;
     let mut init = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce_ref, extra, core.opts.max_output_bytes)?;
+    if core.opts.has_import_map() {
+      insert_import_map(&mut init, &core.opts, nonce_ref);
+      core.import_map_emitted = true;
+    }
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, false);
     if !has_slots {
       if let Some(ref tail) = state.tail {

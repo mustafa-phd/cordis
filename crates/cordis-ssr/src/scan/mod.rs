@@ -524,6 +524,22 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
   }
   (if fallback_doctype && want_head { Some(head_close.unwrap_or_else(|| find_doctype_end(s))) } else { head_close }, html_span, body_span)
 }
+pub(crate) fn find_import_map_insert_pos(s: &str) -> usize {
+  Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, _, attr_end, sc| {
+    if !is_open {
+      return None;
+    }
+    let flags = TagFlags::from(tag);
+    if flags.has(TagFlag::Head) {
+      Some(attr_end + usize::from(sc) + 1)
+    } else if flags.has(TagFlag::Body) {
+      Some(pos)
+    } else {
+      None
+    }
+  })
+  .unwrap_or_else(|| find_doctype_end(s))
+}
 pub(crate) fn validate_script_style_nonce_offsets(src: &str, offsets: &[usize]) -> bool {
   if offsets.is_empty() {
     return true;

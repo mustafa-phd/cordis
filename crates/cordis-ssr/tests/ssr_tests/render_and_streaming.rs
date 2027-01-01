@@ -11180,25 +11180,27 @@ console.log(JSON.stringify(head._ch.map((e) => (e.getAttribute('type') || 'class
 fn script_link_headers_skip_nomodule_and_non_js_types() {
   let scripts = || {
     vec![
-      // Skipped: nomodule (classic, uppercase attribute, and module+nomodule)
+      // Skipped: classic nomodule (lowercase and uppercase attribute)
       h("script").attr("nomodule", "").attr("src", "/assets/legacy.js"),
       h("script").attr("NOMODULE", "nomodule").attr("src", "/assets/legacy-upper.js"),
-      h("script").attr("type", "module").attr("nomodule", "").attr("src", "/assets/mod-nomodule.js"),
-      // Skipped: non-JavaScript data/metadata types & whitespace-only type
+      // Skipped: non-JavaScript data/metadata types, parameterized MIME types, & whitespace-only type
       h("script").attr("type", "application/json").attr("src", "/data/state.json"),
       h("script").attr("TYPE", "application/ld+json").attr("src", "/data/schema.jsonld"),
       h("script").attr("type", "importmap").attr("src", "/data/importmap.json"),
       h("script").attr("type", "speculationrules").attr("src", "/data/speculation.json"),
       h("script").attr("type", "text/plain").attr("src", "/data/notes.txt"),
       h("script").attr("type", "   ").attr("src", "/data/blank-type.js"),
-      // Preloaded: classic JS (omitted type, empty type, JS MIME types with params/whitespace) and ES modules
+      h("script").attr("TYPE", "TEXT/JAVASCRIPT; charset=utf-8").attr("src", "/assets/params.js").attr("crossorigin", "anonymous"),
+      h("script").attr("type", " application/javascript ; charset=utf-8 ").attr("src", "/assets/app-js-params.js"),
+      // Preloaded: classic JS (omitted type, empty type, exact/whitespace-padded JS MIME types) and ES modules (including with nomodule)
       h("script").attr("src", "/assets/classic.js"),
       h("script").attr("type", "").attr("src", "/assets/empty-type.js"),
       h("script").attr("type", "text/javascript").attr("src", "/assets/text-js.js"),
-      h("script").attr("TYPE", "TEXT/JAVASCRIPT; charset=utf-8").attr("src", "/assets/params.js").attr("crossorigin", "anonymous"),
-      h("script").attr("type", " application/javascript ; charset=utf-8 ").attr("src", "/assets/app-js.js"),
+      h("script").attr("TYPE", " TEXT/JAVASCRIPT ").attr("src", "/assets/spaced-js.js").attr("crossorigin", "anonymous"),
+      h("script").attr("type", " application/javascript ").attr("src", "/assets/app-js.js"),
       h("script").attr("type", "module").attr("src", "/assets/module.js"),
-      h("script").attr("TYPE", " MODULE ").attr("src", "/assets/module-upper.js").attr("crossorigin", "anonymous"),
+      h("script").attr("type", "module").attr("nomodule", "").attr("src", "/assets/mod-nomodule.js"),
+      h("script").attr("TYPE", " MODULE ").attr("nomodule", "").attr("src", "/assets/module-upper.js").attr("crossorigin", "anonymous"),
     ]
   };
 
@@ -11210,9 +11212,10 @@ fn script_link_headers_skip_nomodule_and_non_js_types() {
     "</assets/classic.js>; rel=preload; as=script".to_owned(),
     "</assets/empty-type.js>; rel=preload; as=script".to_owned(),
     "</assets/text-js.js>; rel=preload; as=script".to_owned(),
-    "</assets/params.js>; rel=preload; as=script; crossorigin=anonymous".to_owned(),
+    "</assets/spaced-js.js>; rel=preload; as=script; crossorigin=anonymous".to_owned(),
     "</assets/app-js.js>; rel=preload; as=script".to_owned(),
     "</assets/module.js>; rel=modulepreload".to_owned(),
+    "</assets/mod-nomodule.js>; rel=modulepreload".to_owned(),
     "</assets/module-upper.js>; rel=modulepreload; crossorigin=anonymous".to_owned(),
   ];
   assert_eq!(headers, expected);
@@ -11243,17 +11246,24 @@ async fn render_to_string_response_meta_skips_nomodule_and_non_js_script_preload
       h("script").attr("type", "application/json").attr("src", "/data/bootstrap.json"),
       h("script").attr("type", "application/ld+json").attr("src", "/data/ld.json"),
       h("script").attr("type", "importmap").attr("src", "/data/map.json"),
-      h("script").attr("src", "/assets/classic.js"),
       h("script").attr("type", "text/javascript; charset=utf-8").attr("src", "/assets/params.js"),
+      h("script").attr("src", "/assets/classic.js"),
+      h("script").attr("type", " TEXT/JAVASCRIPT ").attr("src", "/assets/spaced.js"),
       h("script").attr("type", "module").attr("src", "/assets/app.js"),
+      h("script").attr("type", "module").attr("nomodule", "").attr("src", "/assets/mod-nomodule.js"),
     ],
     [h("main").text("ok")],
   );
   let html = render_to_string_with_options(tree, &opts).await.expect("render");
-  assert!(html.contains("src=\"/assets/legacy.js\"") && html.contains("src=\"/data/bootstrap.json\""));
+  assert!(html.contains("src=\"/assets/legacy.js\"") && html.contains("src=\"/data/bootstrap.json\"") && html.contains("src=\"/assets/params.js\""));
   assert_eq!(
     meta.header_values("link"),
-    vec!["</assets/classic.js>; rel=preload; as=script".to_owned(), "</assets/params.js>; rel=preload; as=script".to_owned(), "</assets/app.js>; rel=modulepreload".to_owned(),]
+    vec![
+      "</assets/classic.js>; rel=preload; as=script".to_owned(),
+      "</assets/spaced.js>; rel=preload; as=script".to_owned(),
+      "</assets/app.js>; rel=modulepreload".to_owned(),
+      "</assets/mod-nomodule.js>; rel=modulepreload".to_owned(),
+    ]
   );
 }
 
@@ -11360,15 +11370,36 @@ async fn bootstrap_script_sri_crossorigin_import_map_validation_escaping_and_lim
     assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad crossorigin {bad_co:?}");
   }
 
-  // 3. Invalid import_map JSON (non-object or malformed) is rejected.
-  for bad_map in
-    ["[]", "\"imports\"", "123", "true", "null", "{", "{\"imports\":{},}", "{imports:{}}", "{} {}", "{\"a\":\"unterminated}", "{\"a\":\"bad\x01ctrl\"}", "{\"a\":\"\\u123g\"}", "{\"a\":01}"]
-  {
+  // 3. Invalid import_map JSON (non-object, malformed, lone UTF-16 surrogates, or excessive depth) is rejected.
+  let deep_map = format!("{}1{}", "{\"a\":".repeat(130), "}".repeat(130));
+  for bad_map in [
+    "[]",
+    "\"imports\"",
+    "123",
+    "true",
+    "null",
+    "{",
+    "{\"imports\":{},}",
+    "{imports:{}}",
+    "{} {}",
+    "{\"a\":\"unterminated}",
+    "{\"a\":\"bad\x01ctrl\"}",
+    "{\"a\":\"\\u123g\"}",
+    "{\"a\":01}",
+    "{\"a\":\"\\uD800\"}",
+    "{\"a\":\"\\uDC00\"}",
+    "{\"a\":\"\\uD800x\"}",
+    deep_map.as_str(),
+  ] {
     let o = no_nonce_opts().with_import_map(bad_map);
     assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad import_map {bad_map:?}");
     let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
     assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad import_map {bad_map:?}");
   }
+  // Valid UTF-16 surrogate pair and whitespace-padded JSON object are accepted.
+  let valid_surrogate = "  {\"imports\":{\"a\":\"/\\uD83D\\uDE00.mjs\"}}  ";
+  let ok_surrogate = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts().with_import_map(valid_surrogate)).await.expect("valid surrogate pair");
+  assert!(ok_surrogate.contains(r#"<script type="importmap">{"imports":{"a":"/\uD83D\uDE00.mjs"}}</script>"#), "unexpected surrogate output: {ok_surrogate}");
 
   // 4. Empty / whitespace-only import_map behaves as absent (no nonce required under PerRequest, no tag emitted).
   for blank in ["", "   \n\t  "] {
@@ -11400,4 +11431,88 @@ async fn bootstrap_script_sri_crossorigin_import_map_validation_escaping_and_lim
   }
   let tight_sri = no_nonce_opts().with_max_output_bytes(Some(base_len + 40)).with_bootstrap_scripts([BootstrapScript::new("/a.js").with_integrity(valid_sri).with_crossorigin("anonymous")]);
   assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_sri).await, Err(SsrError::Limit(_))));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn import_map_emitted_in_head_before_module_scripts_and_islands() {
+  let map = r#"{"imports":{"app":"/assets/app.mjs"}}"#;
+  let nonce = "mapNonce12345678";
+  let expected_tag = format!(r#"<script nonce="{nonce}" type="importmap">{map}</script>"#);
+  let make_opts = |mode: StreamingMode| RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_import_map(map).with_bootstrap_modules(["/assets/entry.mjs"]);
+  let assert_head_before_scripts = |label: &str, html: &str| {
+    let p_head = html.find("<head>").unwrap_or_else(|| panic!("{label}: missing <head> in {html}"));
+    let p_map = html.find(&expected_tag).unwrap_or_else(|| panic!("{label}: missing importmap in {html}"));
+    let p_head_close = html.find("</head>").unwrap_or_else(|| panic!("{label}: missing </head> in {html}"));
+    let p_mod = html.find(r#"type="module" src="/assets/mod.mjs""#).unwrap_or_else(|| panic!("{label}: missing module script in {html}"));
+    let p_island_rt = html.find("customElements.define").unwrap_or_else(|| panic!("{label}: missing island runtime in {html}"));
+    let p_boot_mod = html.find(r#"src="/assets/entry.mjs""#).unwrap_or_else(|| panic!("{label}: missing bootstrap module in {html}"));
+    assert_eq!(p_map, p_head + "<head>".len(), "{label}: importmap must appear immediately after <head> in {html}");
+    assert!(p_map < p_mod && p_mod < p_head_close && p_head_close < p_island_rt && p_island_rt < p_boot_mod, "{label}: wrong script ordering in {html}");
+  };
+
+  let make_tree = |with_suspense: bool| {
+    let body_nodes: Vec<Html> =
+      if with_suspense { vec![island("app", vec![], None, h("div").text("hi")), suspense("loading", async { h("p").text("done") })] } else { vec![island("app", vec![], None, h("div").text("hi"))] };
+    doc([h("script").attr("type", "module").attr("src", "/assets/mod.mjs")], body_nodes)
+  };
+
+  // Sync buffered
+  let buffered = render_to_string_with_options(make_tree(false), &make_opts(StreamingMode::OutOfOrder)).await.expect("buffered");
+  assert_head_before_scripts("buffered", &buffered);
+
+  // Streaming OOO and InOrder
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let html = drain_to_string(render_stream_with_options(make_tree(true), make_opts(mode))).await;
+    assert_head_before_scripts(&format!("stream({mode:?})"), &html);
+  }
+
+  // PPR OOO and InOrder
+  let ppr_tree = doc([h("script").attr("type", "module").attr("src", "/assets/mod.mjs")], [island("app", vec![], None, h("div").text("hi")), postpone("slot", "fb")]);
+  let state = prerender_with_options(ppr_tree, &no_nonce_opts()).await.expect("prerender");
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+    let html = drain_to_string(resume(&state, slots, make_opts(mode))).await;
+    assert_head_before_scripts(&format!("ppr({mode:?})"), &html);
+  }
+
+  // Document without <head> inserts importmap before <body>; fragment inserts at start before island runtime.
+  let no_head = render_to_string_with_options(
+    fragment([raw("<!DOCTYPE html><!-- <head> --><html>"), h("body").child(island("app", vec![], None, h("p").text("x"))), raw("</html>")]),
+    &no_nonce_opts().with_import_map(map),
+  )
+  .await
+  .expect("no head");
+  let expected_plain = format!(r#"<script type="importmap">{map}</script>"#);
+  let p_comment = no_head.find("<!-- <head> -->").expect("comment");
+  let p_map = no_head.find(&expected_plain).expect("importmap");
+  let p_body = no_head.find("<body>").expect("body");
+  let p_rt = no_head.find("customElements.define").expect("island runtime");
+  assert!(p_comment < p_map && p_map + expected_plain.len() == p_body && p_body < p_rt, "importmap must precede <body> and ignore commented <head>: {no_head}");
+
+  let frag = render_to_string_with_options(fragment([island("app", vec![], None, h("p").text("x"))]), &no_nonce_opts().with_import_map(map)).await.expect("fragment");
+  assert!(frag.starts_with(&expected_plain), "fragment importmap must appear at start: {frag}");
+  assert!(frag.find(&expected_plain).unwrap() < frag.find("customElements.define").unwrap(), "fragment importmap must precede island runtime: {frag}");
+
+  // InOrder with leading blocked slot defers import map until first non-empty chunk and emits it once.
+  let blocked_tree = fragment([suspense("fb", async { h("main").text("after") })]);
+  let blocked_html = drain_to_string(render_stream_with_options(blocked_tree, no_nonce_opts().with_streaming_mode(StreamingMode::InOrder).with_import_map(map))).await;
+  assert_eq!(blocked_html.matches(&expected_plain).count(), 1, "leading blocked slot must emit importmap once: {blocked_html}");
+  assert!(blocked_html.starts_with(&expected_plain), "leading blocked slot importmap must precede content: {blocked_html}");
+
+  // PPR max_output_bytes enforces importmap bytes.
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let base_slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+    let base_len = drain_to_string(resume(&state, base_slots, no_nonce_opts().with_streaming_mode(mode))).await.len();
+    let slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+    let mut s = resume(&state, slots, no_nonce_opts().with_streaming_mode(mode).with_max_output_bytes(Some(base_len + 10)).with_import_map(map));
+    let mut saw_limit = false;
+    while let Some(item) = s.next().await {
+      if matches!(item, Err(SsrError::Limit(_))) {
+        saw_limit = true;
+        break;
+      }
+    }
+    assert!(saw_limit, "ppr({mode:?}) must enforce max_output_bytes for importmap");
+  }
 }

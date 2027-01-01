@@ -10,8 +10,7 @@ use crate::{
   http::{allowlisted_preload_params, is_same_origin_path, is_valid_http_field_value},
   response::{BootstrapScript, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions},
   sanitize::{AttrKind, classify_attr},
-  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, for_each_html_attr},
-  value::DEFAULT_MAX_JSON_DEPTH,
+  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, find_import_map_insert_pos, for_each_html_attr},
 };
 use cordis_integrity::ascii::push_u64;
 use std::{borrow::Cow, prelude::v1::*};
@@ -56,185 +55,8 @@ fn is_valid_sri_integrity(s: &str) -> bool {
   }
   count > 0
 }
-struct JsonCursor<'a> {
-  b: &'a [u8],
-  pos: usize,
-}
-impl<'a> JsonCursor<'a> {
-  #[inline]
-  fn skip_ws(&mut self) {
-    while let Some(&c) = self.b.get(self.pos) {
-      if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
-        self.pos += 1;
-      } else {
-        break;
-      }
-    }
-  }
-  #[inline]
-  fn peek(&self) -> Option<u8> {
-    self.b.get(self.pos).copied()
-  }
-  fn parse_string(&mut self) -> bool {
-    if self.peek() != Some(b'"') {
-      return false;
-    }
-    self.pos += 1;
-    while let Some(&c) = self.b.get(self.pos) {
-      self.pos += 1;
-      match c {
-        b'"' => return true,
-        b'\\' => {
-          let Some(&esc) = self.b.get(self.pos) else { return false };
-          self.pos += 1;
-          match esc {
-            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-            b'u' => {
-              let Some(hex) = self.b.get(self.pos..self.pos + 4) else { return false };
-              if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return false;
-              }
-              self.pos += 4;
-            }
-            _ => return false,
-          }
-        }
-        0x00..=0x1F => return false,
-        _ => {}
-      }
-    }
-    false
-  }
-  fn parse_number(&mut self) -> bool {
-    if self.peek() == Some(b'-') {
-      self.pos += 1;
-    }
-    match self.peek() {
-      Some(b'0') => self.pos += 1,
-      Some(b'1'..=b'9') => {
-        self.pos += 1;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-          self.pos += 1;
-        }
-      }
-      _ => return false,
-    }
-    if self.peek() == Some(b'.') {
-      self.pos += 1;
-      if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        return false;
-      }
-      while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        self.pos += 1;
-      }
-    }
-    if matches!(self.peek(), Some(b'e' | b'E')) {
-      self.pos += 1;
-      if matches!(self.peek(), Some(b'+' | b'-')) {
-        self.pos += 1;
-      }
-      if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        return false;
-      }
-      while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        self.pos += 1;
-      }
-    }
-    true
-  }
-  fn parse_value(&mut self, depth: usize) -> bool {
-    if depth > DEFAULT_MAX_JSON_DEPTH {
-      return false;
-    }
-    self.skip_ws();
-    match self.peek() {
-      Some(b'{') => self.parse_object(depth + 1),
-      Some(b'[') => self.parse_array(depth + 1),
-      Some(b'"') => self.parse_string(),
-      Some(b't') => self.consume_literal(b"true"),
-      Some(b'f') => self.consume_literal(b"false"),
-      Some(b'n') => self.consume_literal(b"null"),
-      Some(b'-' | b'0'..=b'9') => self.parse_number(),
-      _ => false,
-    }
-  }
-  #[inline]
-  fn consume_literal(&mut self, lit: &[u8]) -> bool {
-    if self.b.get(self.pos..).is_some_and(|rest| rest.starts_with(lit)) {
-      self.pos += lit.len();
-      true
-    } else {
-      false
-    }
-  }
-  fn parse_array(&mut self, depth: usize) -> bool {
-    if depth > DEFAULT_MAX_JSON_DEPTH || self.peek() != Some(b'[') {
-      return false;
-    }
-    self.pos += 1;
-    self.skip_ws();
-    if self.peek() == Some(b']') {
-      self.pos += 1;
-      return true;
-    }
-    loop {
-      if !self.parse_value(depth) {
-        return false;
-      }
-      self.skip_ws();
-      match self.peek() {
-        Some(b',') => self.pos += 1,
-        Some(b']') => {
-          self.pos += 1;
-          return true;
-        }
-        _ => return false,
-      }
-    }
-  }
-  fn parse_object(&mut self, depth: usize) -> bool {
-    if depth > DEFAULT_MAX_JSON_DEPTH || self.peek() != Some(b'{') {
-      return false;
-    }
-    self.pos += 1;
-    self.skip_ws();
-    if self.peek() == Some(b'}') {
-      self.pos += 1;
-      return true;
-    }
-    loop {
-      self.skip_ws();
-      if !self.parse_string() {
-        return false;
-      }
-      self.skip_ws();
-      if self.peek() != Some(b':') {
-        return false;
-      }
-      self.pos += 1;
-      if !self.parse_value(depth) {
-        return false;
-      }
-      self.skip_ws();
-      match self.peek() {
-        Some(b',') => self.pos += 1,
-        Some(b'}') => {
-          self.pos += 1;
-          return true;
-        }
-        _ => return false,
-      }
-    }
-  }
-}
 fn is_valid_json_object(s: &str) -> bool {
-  let mut cur = JsonCursor { b: s.as_bytes(), pos: 0 };
-  cur.skip_ws();
-  if !cur.parse_object(1) {
-    return false;
-  }
-  cur.skip_ws();
-  cur.pos == cur.b.len()
+  serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object())
 }
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
   out.push_str("<script");
@@ -243,25 +65,34 @@ pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str])
   }
   out.extend(tail.iter().copied());
 }
+pub(super) fn import_map_extra(opts: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
+  let nl = nonce.map_or(0, |n| n.len() + 9);
+  opts.and_then(|o| non_empty_trimmed(o.import_map.as_deref())).map_or(0, |m| m.len() + 34 + nl)
+}
+pub(super) fn insert_import_map(html: &mut String, opts: &RenderOptions, nonce: Option<&str>) {
+  let Some(map) = non_empty_trimmed(opts.import_map.as_deref()) else {
+    return;
+  };
+  let pos = find_import_map_insert_pos(html);
+  let mut tag = String::with_capacity(import_map_extra(Some(opts), nonce));
+  write_script(&mut tag, nonce, &[" type=\"importmap\">"]);
+  tag.push_str(escape_script_json(map).as_ref());
+  tag.push_str("</script>");
+  html.insert_str(pos, &tag);
+}
 pub(super) fn tail_scripts_extra(has_island: bool, bootstrap: Option<&RenderOptions>, nonce: Option<&str>) -> usize {
   let nl = nonce.map_or(0, |n| n.len() + 9);
   let boot = bootstrap.map_or(0, |o| {
     let script_extra = |s: &BootstrapScript, base: usize| {
       s.src.len() + nl + base + s.integrity.as_deref().map_or(0, |i| i.len() + 13) + s.crossorigin.as_deref().map_or(0, |c| if c.trim().is_empty() { 12 } else { c.len() + 15 })
     };
-    non_empty_trimmed(o.import_map.as_deref()).map_or(0, |m| m.len() + 34 + nl)
-      + non_empty_str(o.bootstrap_script_content.as_deref()).map_or(0, |c| c.len() + 17 + nl)
+    non_empty_str(o.bootstrap_script_content.as_deref()).map_or(0, |c| c.len() + 17 + nl)
       + o.bootstrap_scripts.iter().map(|s| script_extra(s, 30)).sum::<usize>()
       + o.bootstrap_modules.iter().map(|s| script_extra(s, 44)).sum::<usize>()
   });
   usize::from(has_island) * (runtime_len(true, true) + 17 + nl) + boot
 }
 pub(super) fn write_bootstrap_scripts(out: &mut String, nonce: Option<&str>, opts: &RenderOptions) {
-  if let Some(map) = non_empty_trimmed(opts.import_map.as_deref()) {
-    write_script(out, nonce, &[" type=\"importmap\">"]);
-    out.push_str(escape_script_json(map).as_ref());
-    out.push_str("</script>");
-  }
   if let Some(code) = non_empty_str(opts.bootstrap_script_content.as_deref()) {
     write_script(out, nonce, &[">"]);
     write_escaped_script_content(code, out);
@@ -598,8 +429,13 @@ pub(super) fn assemble_sync_final(
   shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>, saw_raw: bool,
 ) -> Result<String, SsrError> {
   let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
-  let boot = opts.filter(|o| o.has_bootstrap());
-  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, tail_scripts_extra(has_island, boot, nonce), max_bytes)?;
+  let map_opts = opts.filter(|o| o.has_import_map());
+  let boot = opts.filter(|o| o.has_tail_bootstrap());
+  let extra = import_map_extra(map_opts, nonce) + tail_scripts_extra(has_island, boot, nonce);
+  let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, extra, max_bytes)?;
+  if let Some(o) = map_opts {
+    insert_import_map(&mut html, o, require_script_nonce(nonce, policy)?);
+  }
   maybe_append_tail_scripts(&mut html, has_island, has_island, boot, nonce, policy, saw_raw)?;
   check_max_bytes(html.len(), max_bytes)?;
   Ok(html)
