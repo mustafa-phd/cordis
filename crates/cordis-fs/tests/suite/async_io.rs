@@ -8,7 +8,6 @@ use futures_util::{
   io::{AsyncBufReadExt, BufReader, BufWriter, copy},
 };
 use std::io::{ErrorKind, SeekFrom};
-#[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 use std::sync::Arc;
 
 mod mock_io {
@@ -468,7 +467,7 @@ async fn opened_file_drains_pending_write_before_flush_close_read_and_seek() {
   use mock_io::{MockFileState, open_mock, poll_once_pending};
   use std::pin::Pin;
 
-  async fn open_gated() -> (cordis_fs::OpenedFile, std::sync::Arc<MockFileState>) {
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<MockFileState>) {
     open_mock("gated:", MockFileState::with_write_gate(), OpenOptions::new().read(true).write(true)).await
   }
 
@@ -630,7 +629,7 @@ async fn opened_file_poll_write_cancellation_drains_mismatched_writes() {
   use mock_io::{MockFileState, open_mock, poll_once_pending};
   use std::{pin::Pin, sync::atomic::Ordering};
 
-  async fn open_gated() -> (cordis_fs::OpenedFile, std::sync::Arc<MockFileState>) {
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<MockFileState>) {
     open_mock("wgate:", MockFileState::with_write_gate(), OpenOptions::new().read(true).write(true)).await
   }
 
@@ -900,7 +899,7 @@ async fn opened_file_poll_read_vectored_scatters_sequentially_across_pending() {
     sync::atomic::Ordering,
   };
 
-  async fn open_gated(data: &[u8]) -> (cordis_fs::OpenedFile, std::sync::Arc<MockFileState>) {
+  async fn open_gated(data: &[u8]) -> (cordis_fs::OpenedFile, Arc<MockFileState>) {
     open_mock("rgate:", MockFileState::with_read_gate(data), OpenOptions::new().read(true)).await
   }
 
@@ -1009,7 +1008,7 @@ async fn opened_file_poll_write_vectored_pending_cancel_and_buffer_change() {
   use mock_io::{MockFileState, open_mock, poll_once_pending};
   use std::{io::IoSlice, pin::Pin, sync::atomic::Ordering};
 
-  async fn open_gated() -> (cordis_fs::OpenedFile, std::sync::Arc<MockFileState>) {
+  async fn open_gated() -> (cordis_fs::OpenedFile, Arc<MockFileState>) {
     open_mock("vwgate:", MockFileState::with_vec_write_gate(), OpenOptions::new().read(true).write(true).create(true)).await
   }
 

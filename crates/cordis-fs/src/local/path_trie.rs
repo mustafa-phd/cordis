@@ -6,6 +6,8 @@ use std::{
   path::Path,
 };
 
+type Trail<'a> = Vec<(usize, &'a OsStr, usize)>;
+
 struct TrieNode<V> {
   children: FastHashMap<OsString, usize>,
   value: Option<V>,
@@ -60,6 +62,18 @@ impl<V> PathTrie<V> {
     Some(cur)
   }
 
+  fn walk_trail<'a>(&self, path: &'a Path) -> Option<(usize, Trail<'a>)> {
+    let mut cur = 0usize;
+    let mut trail = Vec::new();
+    for comp in path.components() {
+      let key = comp.as_os_str();
+      let &next = self.nodes[cur].children.get(key)?;
+      trail.push((cur, key, next));
+      cur = next;
+    }
+    Some((cur, trail))
+  }
+
   fn walk_or_insert(&mut self, path: &Path) -> usize {
     let mut cur = 0usize;
     for comp in path.components() {
@@ -75,7 +89,7 @@ impl<V> PathTrie<V> {
     cur
   }
 
-  fn prune(&mut self, mut trail: Vec<(usize, &OsStr, usize)>) {
+  fn prune(&mut self, mut trail: Trail<'_>) {
     while let Some((parent, key, child)) = trail.pop() {
       if self.nodes[child].value.is_none() && self.nodes[child].children.is_empty() {
         self.nodes[parent].children.remove(key);
@@ -110,14 +124,7 @@ impl<V> PathTrie<V> {
   }
 
   pub(in crate::local) fn mutate_or_remove(&mut self, path: &Path, f: impl FnOnce(&mut V) -> bool) {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in path.components() {
-      let key = comp.as_os_str();
-      let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key, next));
-      cur = next;
-    }
+    let Some((cur, trail)) = self.walk_trail(path) else { return };
     if self.nodes[cur].value.as_mut().is_some_and(f) {
       self.nodes[cur].value = None;
       self.prune(trail);
@@ -208,14 +215,7 @@ impl<V> PathTrie<V> {
 
   #[cfg(target_os = "linux")]
   pub(in crate::local) fn drain_subtree(&mut self, prefix: &Path, mut on_value: impl FnMut(V)) {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in prefix.components() {
-      let key = comp.as_os_str();
-      let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key, next));
-      cur = next;
-    }
+    let Some((cur, trail)) = self.walk_trail(prefix) else { return };
     if let Some(v) = self.nodes[cur].value.take() {
       on_value(v);
     }
@@ -256,14 +256,7 @@ impl<V> PathTrie<V> {
 
   #[cfg(target_os = "linux")]
   pub(in crate::local) fn drain_subtree_except(&mut self, prefix: &Path, mut skip_subtree: impl FnMut(&Path) -> bool, mut on_value: impl FnMut(V)) {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in prefix.components() {
-      let key = comp.as_os_str();
-      let Some(&next) = self.nodes[cur].children.get(key) else { return };
-      trail.push((cur, key, next));
-      cur = next;
-    }
+    let Some((cur, trail)) = self.walk_trail(prefix) else { return };
     let mut cur_path = prefix.to_path_buf();
     self.drain_except_rec(cur, &mut cur_path, true, &mut skip_subtree, &mut on_value);
     self.prune(trail);
