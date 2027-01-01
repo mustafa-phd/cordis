@@ -2577,13 +2577,15 @@ async fn service_override_readiness_and_dependent_unloading() {
   dispose_task.await.unwrap().unwrap();
   assert_eq!(child.settle().await.state(), cordis_core::FiberState::Pending);
 
-  // Checked override failing check shadows base provider and keeps child Pending until disposed.
-  let _base_chk = root.provide(Arc::new(CheckedOvSvc(1))).unwrap();
+  // Checked override failing check keeps child Pending when no passing provider exists,
+  // and falls back to a passing base provider when one is available.
   let bad_ov = root.override_service(Arc::new(CheckedOvSvc(0))).unwrap();
   let chk_child = root.use_component(Component::new(|_: Context| Ok(EffectOutput::None)).with_inject([CheckedOvSvc::NAME])).unwrap();
   assert_eq!(chk_child.settle().await.state(), cordis_core::FiberState::Pending);
-  bad_ov.dispose().await.unwrap();
+  let _base_chk = root.provide(Arc::new(CheckedOvSvc(1))).unwrap();
   chk_child.await_active().await.unwrap();
+  bad_ov.dispose().await.unwrap();
+  assert_eq!(chk_child.settle().await.state(), cordis_core::FiberState::Active);
 }
 
 #[test]

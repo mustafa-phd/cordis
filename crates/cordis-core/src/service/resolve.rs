@@ -2,8 +2,9 @@ use super::{
   CombinedLease, Scoped, Service, ServiceVisibility, ValueCheckFn,
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
   registry::{
-    BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK, SVC_TLS_SETS,
-    SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to, svc_tls_set,
+    BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK,
+    SVC_TLS_SETS, SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, empty_hop_checks, provider_visible_to,
+    svc_tls_set,
   },
 };
 use crate::{
@@ -116,7 +117,12 @@ impl ServiceRegistryInner {
   #[cold]
   #[inline(never)]
   fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
-    let ov = self.lookup_override(ctx, name)?;
+    let realm = ctx.realm_id(name);
+    let si = self.shard_idx(name_hash, realm);
+    if !self.has_shard_overrides(si) {
+      return None;
+    }
+    let ov = self.lookup_override_in_realm(ctx, name, si, realm, OverrideMode::Normal)?;
     if let Err(e) = Self::prepare_slot_lookup(ctx, name, name_hash) {
       return Some(Err(e));
     }
@@ -133,11 +139,11 @@ impl ServiceRegistryInner {
       let (val, chk) = res?;
       return Self::check_and_apply(ctx, name, &val, chk, f);
     }
-    if self.override_count.load(Ordering::Acquire) != 0
+    if self.has_any_overrides()
       && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
     {
       let ov = ov?;
-      return Self::check_and_apply(ctx, name, &ov.value, ov.check, f);
+      return Self::check_and_apply(ctx, name, &ov.value, None, f);
     }
     self.resolve_slot_hashed(ctx, name, name_hash, typed, make_lease, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
   }
@@ -171,18 +177,17 @@ impl ServiceRegistryInner {
   }
   #[inline]
   pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
-    if self.override_count.load(Ordering::Acquire) != 0
-      && let Some(ov) = self.lookup_ancestor_override_in_realm(check_ctx, name, realm)
+    let si = self.shard_idx(hash_str_const(name), realm);
+    let override_mode = OverrideMode::StrictAncestor { require_ready: strict };
+    if self.has_shard_overrides(si)
+      && let Some(ov) = self.lookup_override_in_realm(check_ctx, name, si, realm, override_mode)
     {
-      if ov.check.is_some_and(|c| !c(ov.value.as_ref(), check_ctx)) {
-        return None;
-      }
-      return (!strict || ov.binding.ctx.fiber().is_ready()).then(|| BindingChain::single(ov.binding));
+      return Some(BindingChain::single(ov.binding));
     }
     self
       .resolve_named_slot(
         check_ctx,
-        NamedSlotLookup { shard_idx: self.shard_idx(hash_str_const(name), realm), name, realm, allow_unmaterialized_lazy: true },
+        NamedSlotLookup { shard_idx: si, name, realm, allow_unmaterialized_lazy: true, override_mode },
         |e| match e.visibility {
           ServiceVisibility::Public => e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber())),
           ServiceVisibility::Private => e.provider.is_ancestor_of(check_ctx.fiber()) && (!strict || e.provider.is_ready()),
@@ -239,9 +244,9 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn checked_resolve_typed<S: Service, R>(&self, ctx: &Context, mut f: impl FnOnce(&AnyArc, &S) -> R) -> Result<R, CoreError> {
-    if self.override_count.load(Ordering::Acquire) == 0
-      && !ctx.has_scoped_seeds()
+    if !ctx.has_scoped_seeds()
       && let Some((si, realm)) = self.fast_typed_slot::<S>(ctx)
+      && !self.has_shard_overrides(si)
     {
       match self.lookup_typed_bucket::<S, R, _>(ctx, si, realm, f) {
         Ok(res) => return Ok(res),
@@ -262,6 +267,9 @@ impl ServiceRegistryInner {
   #[inline(never)]
   fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
     let (si, realm, lease_shard) = self.tls_lookup::<S, _>(ctx, true, |_, co, si, sf, ls| ((sf & SVC_TLS_FAST_WEAK) == 0).then(|| (si, co.realm.get(), ls)), |_| None)?;
+    if self.has_shard_overrides(si) {
+      return None;
+    }
     self.lookup_typed_bucket_leased::<S>(ctx, si, realm, lease_shard).map(|lease| Scoped::from_leased(lease, ctx.clone()))
   }
   #[inline(always)]
@@ -281,7 +289,8 @@ impl ServiceRegistryInner {
       let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
       cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber())
     };
-    if !ok || self.by_type[si].ver.load(Ordering::Acquire) != hot.shard_ver.get() {
+    let bucket = &self.by_type[si];
+    if !ok || bucket.ver.load(Ordering::Acquire) != hot.shard_ver.get() || bucket.override_count.load(Ordering::Acquire) != 0 {
       return None;
     }
     Self::upgrade_slot_weak(hot).map(|arc| (arc, combined))
@@ -321,8 +330,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if self.override_count.load(Ordering::Acquire) == 0
-      && !ctx.has_scoped_seeds()
+    if !ctx.has_scoped_seeds()
       && let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx)
     {
       return Ok(scoped);
@@ -335,13 +343,14 @@ impl ServiceRegistryInner {
       let (val, chk) = res?;
       return Self::check_and_apply::<S, _>(ctx, S::NAME, &val, chk, |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?;
     }
-    if self.override_count.load(Ordering::Acquire) != 0 {
-      if let Some(ov) = self.lookup_override_checked(ctx, S::NAME, const { hash_str_const(S::NAME) }) {
-        let ov = ov?;
-        return Self::check_and_apply::<S, _>(ctx, S::NAME, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?;
-      }
-    } else if !has_seeds && let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
+    if !has_seeds && let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
       return Ok(scoped);
+    }
+    if self.has_any_overrides()
+      && let Some(ov) = self.lookup_override_checked(ctx, S::NAME, const { hash_str_const(S::NAME) })
+    {
+      let ov = ov?;
+      return Self::to_scoped::<S>(ctx, S::NAME, &ov.value);
     }
     self.resolve_slot_hashed_async::<S>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>)).await
   }
@@ -352,11 +361,11 @@ impl ServiceRegistryInner {
       let (val, chk) = res?;
       return Self::check_and_apply::<S, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<S>(ctx, name, v))?;
     }
-    if self.override_count.load(Ordering::Acquire) != 0
+    if self.has_any_overrides()
       && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
     {
       let ov = ov?;
-      return Self::check_and_apply::<S, _>(ctx, name, &ov.value, ov.check, |v, _| Self::to_scoped::<S>(ctx, name, v))?;
+      return Self::to_scoped::<S>(ctx, name, &ov.value);
     }
     self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
@@ -472,7 +481,7 @@ impl ServiceRegistryInner {
     };
     match data {
       SlotData::Alias { target: alias_target, target_hash, target_realm } => {
-        let Some((chain, td, checks)) = self.resolve_alias_or_err(ctx, &binding, check, (&alias_target, target_hash, target_realm), is_vis)? else {
+        let Some((chain, td, checks)) = self.resolve_alias_or_err(ctx, target.override_mode, &binding, check, (&alias_target, target_hash, target_realm), is_vis)? else {
           return Ok(None);
         };
         let target_b = Arc::clone(chain.terminal());
@@ -495,27 +504,31 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_and_cache(&self, ctx: &Context, si: usize, l: &SlotLookup<'_>) -> Option<Option<(AnyArc, Option<ValueCheckFn>)>> {
     let tid = l.typed?;
+    let allow_cache = !self.has_shard_overrides(si);
     self
       .with_typed_entry::<true, _, _>(si, tid, l.realm, (), |e, ver, ()| {
         if !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
           return Ok(None);
         }
-        let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
-        let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver)
-          .then(|| {
-            let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
-            let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
-            l.make_lease.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastLeaseEntry { shard_ver: ver, weak, combined, skip_adm })
-          })
-          .flatten();
-        self.populate_tls_cache(ctx, l, tid, si, fast_lease);
+        if allow_cache {
+          let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
+          let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver && !self.has_shard_overrides(si))
+            .then(|| {
+              let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
+              let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
+              l.make_lease.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastLeaseEntry { shard_ver: ver, weak, combined, skip_adm })
+            })
+            .flatten();
+          self.populate_tls_cache(ctx, l, tid, si, fast_lease);
+        }
         Ok(Some((Arc::clone(&e.value), e.check)))
       })
       .ok()
   }
   #[inline]
   fn cache_slow_typed(&self, ctx: &Context, si: usize, l: &SlotLookup<'_>, typed_key: Option<TypeId>, slow_alias: Option<bool>) {
-    if let Some(via_alias) = slow_alias
+    if !self.has_shard_overrides(si)
+      && let Some(via_alias) = slow_alias
       && let Some(tid) = l.typed.filter(|&t| typed_key == Some(t) && (!via_alias || self.by_type[si].map.load().get(&(t, l.realm)).is_some_and(|c| c.load().is_some())))
     {
       self.populate_tls_cache(ctx, l, tid, si, None);
@@ -571,7 +584,7 @@ impl ServiceRegistryInner {
     }
     self.resolve_named_slot(
       ctx,
-      NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false },
+      NamedSlotLookup { shard_idx: si, name: l.name, realm: l.realm, allow_unmaterialized_lazy: false, override_mode: OverrideMode::Normal },
       |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx),
       |_, _, val, chk, typed_key, slow_alias| {
         self.cache_slow_typed(ctx, si, l, typed_key, slow_alias);
@@ -620,7 +633,7 @@ impl ServiceRegistryInner {
     match data {
       SlotData::Alias { target, target_hash, target_realm } => Ok(
         self
-          .resolve_alias_or_err(ctx, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))?
+          .resolve_alias_or_err(ctx, OverrideMode::Normal, &binding, check, (&target, target_hash, target_realm), |e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx))?
           .map(|(chain, data, checks)| AsyncSlotTarget { binding: Arc::clone(chain.terminal()), chain: Some(chain), data, checks, value_check: None, typed_key, slow_alias: Some(true) }),
       ),
       other => {
