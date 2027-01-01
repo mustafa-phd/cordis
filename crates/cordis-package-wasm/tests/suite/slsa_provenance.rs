@@ -563,3 +563,97 @@ async fn tuf_delegation_preserves_host_fallback_names_for_manifest_and_confined_
   verify_confined_wasm_artifact(&allowed_path, Some(tmp.path()), &trust, None, 1024 * 1024, 64 * 1024, 64 * 1024)
     .expect("confined bundle with empty-name sidecar manifest must fall back to file stem");
 }
+
+#[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
+#[test]
+fn tuf_delegation_rejects_unsigned_manifest_name_and_filename_stem_bypass() {
+  use cordis_integrity::PathDelegation;
+  use cordis_package_wasm::{WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, encode_postcard, verify_confined_wasm_artifact};
+
+  let wasm = build_static_plugin_wasm(b"delegation-bypass-regression", b"ev");
+  let kp_slash = MlDsa65Keypair::generate().unwrap();
+  let mut trust_slash = TrustStore::new();
+  let key_slash = trust_slash.insert_with_roles(kp_slash.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust_slash.add_delegation(PathDelegation::new("acme-slash", KeyRoles::WASM_PLUGIN, vec![key_slash], vec!["acme/*".into()], true).unwrap()).unwrap();
+
+  let kp_dash = MlDsa65Keypair::generate().unwrap();
+  let mut trust_dash = TrustStore::new();
+  let key_dash = trust_dash.insert_with_roles(kp_dash.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust_dash.add_delegation(PathDelegation::new("acme-dash", KeyRoles::WASM_PLUGIN, vec![key_dash], vec!["acme-*".into()], true).unwrap()).unwrap();
+
+  let tmp = TempDir::new("tuf-delegation-bypass");
+
+  // 1. Attack vector 1: key delegated to `acme/*` signing `plugin_name = Some("forbidden/evil")`
+  //    with an unsigned `acme/spoof` sidecar manifest (`manifest_digest = None`) MUST be rejected.
+  let evil_slash_path = tmp.path().join("evil.wasm");
+  let evil_slash_sig = sign_wasm_artifact(kp_slash.secret_key(), &wasm, Some("forbidden/evil".into()), None).unwrap();
+  let unsigned_spoof_manifest = WasmPluginManifest::new("acme/spoof");
+  std::fs::write(&evil_slash_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&evil_slash_path), encode_wasm_envelope(&evil_slash_sig).unwrap()).unwrap();
+  std::fs::write(tmp.path().join(format!("evil.wasm.{WASM_MANIFEST_SIDECAR_EXT}")), encode_postcard(&unsigned_spoof_manifest).unwrap()).unwrap();
+
+  let err1 = verify_confined_wasm_artifact(&evil_slash_path, Some(tmp.path()), &trust_slash, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect_err("unsigned acme/spoof sidecar manifest must not bypass acme/* delegation");
+  assert!(err1.to_string().contains("not delegated"), "expected path delegation rejection, got: {err1}");
+
+  // 1b. Unsigned `acme/spoof` sidecar with `plugin_name = None` on `forbidden.wasm` MUST also be rejected.
+  let unnamed_path = tmp.path().join("forbidden.wasm");
+  let unnamed_sig = sign_wasm_artifact(kp_slash.secret_key(), &wasm, None, None).unwrap();
+  std::fs::write(&unnamed_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&unnamed_path), encode_wasm_envelope(&unnamed_sig).unwrap()).unwrap();
+  std::fs::write(tmp.path().join(format!("forbidden.wasm.{WASM_MANIFEST_SIDECAR_EXT}")), encode_postcard(&unsigned_spoof_manifest).unwrap()).unwrap();
+
+  let err1b = verify_confined_wasm_artifact(&unnamed_path, Some(tmp.path()), &trust_slash, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect_err("unsigned acme/spoof sidecar manifest must not override forbidden.wasm stem");
+  assert!(err1b.to_string().contains("forbidden"), "expected forbidden stem delegation rejection, got: {err1b}");
+
+  // 1c. Digest-bound `acme/spoof` manifest cannot smuggle `plugin_name = Some("forbidden/evil")`.
+  let smuggled_path = tmp.path().join("smuggled.wasm");
+  let smuggled_sig = sign_wasm_artifact(kp_slash.secret_key(), &wasm, Some("forbidden/evil".into()), Some(&unsigned_spoof_manifest)).unwrap();
+  std::fs::write(&smuggled_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&smuggled_path), encode_wasm_envelope(&smuggled_sig).unwrap()).unwrap();
+  std::fs::write(tmp.path().join(format!("smuggled.wasm.{WASM_MANIFEST_SIDECAR_EXT}")), encode_postcard(&unsigned_spoof_manifest).unwrap()).unwrap();
+
+  let err1c = verify_confined_wasm_artifact(&smuggled_path, Some(tmp.path()), &trust_slash, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect_err("bound acme/spoof manifest must not smuggle forbidden/evil plugin_name");
+  assert!(err1c.to_string().contains("forbidden/evil"), "expected forbidden/evil delegation rejection, got: {err1c}");
+
+  // 2. Attack vector 2: key delegated to `acme-*` signing `plugin_name = Some("forbidden/evil")`
+  //    renamed to `acme-spoof.wasm` MUST be rejected.
+  let spoof_dash_path = tmp.path().join("acme-spoof.wasm");
+  let evil_dash_sig = sign_wasm_artifact(kp_dash.secret_key(), &wasm, Some("forbidden/evil".into()), None).unwrap();
+  std::fs::write(&spoof_dash_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&spoof_dash_path), encode_wasm_envelope(&evil_dash_sig).unwrap()).unwrap();
+
+  let err2 = verify_confined_wasm_artifact(&spoof_dash_path, Some(tmp.path()), &trust_dash, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect_err("renaming to acme-spoof.wasm must not bypass acme-* delegation for forbidden/evil");
+  assert!(err2.to_string().contains("forbidden/evil"), "expected forbidden/evil delegation rejection, got: {err2}");
+
+  // 3. Legitimate delegated signings where `plugin_name` matches the delegation MUST still succeed.
+  // 3a. `acme/*` via digest-bound manifest with matching `plugin_name`.
+  let legit_slash_path = tmp.path().join("legit_slash.wasm");
+  let legit_slash_manifest = WasmPluginManifest::new("acme/legit");
+  let legit_slash_sig = sign_wasm_artifact(kp_slash.secret_key(), &wasm, Some("acme/legit".into()), Some(&legit_slash_manifest)).unwrap();
+  std::fs::write(&legit_slash_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&legit_slash_path), encode_wasm_envelope(&legit_slash_sig).unwrap()).unwrap();
+  std::fs::write(tmp.path().join(format!("legit_slash.wasm.{WASM_MANIFEST_SIDECAR_EXT}")), encode_postcard(&legit_slash_manifest).unwrap()).unwrap();
+
+  let ok_bound =
+    verify_confined_wasm_artifact(&legit_slash_path, Some(tmp.path()), &trust_slash, None, 1024 * 1024, 64 * 1024, 64 * 1024).expect("legitimate acme/legit signing with bound manifest must succeed");
+  assert_eq!(ok_bound.signer_key_id, key_slash);
+
+  // 3b. `acme/*` via explicit `expected_name`.
+  let ok_expected = verify_confined_wasm_artifact(&legit_slash_path, Some(tmp.path()), &trust_slash, Some("acme/legit"), 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect("legitimate acme/legit signing with expected_name must succeed");
+  assert_eq!(ok_expected.signer_key_id, key_slash);
+
+  // 3c. `acme-*` via matching filename stem and `plugin_name`.
+  let legit_dash_path = tmp.path().join("acme-legit.wasm");
+  let legit_dash_sig = sign_wasm_artifact(kp_dash.secret_key(), &wasm, Some("acme-legit".into()), None).unwrap();
+  std::fs::write(&legit_dash_path, &wasm).unwrap();
+  std::fs::write(wasm_signature_sidecar_path(&legit_dash_path), encode_wasm_envelope(&legit_dash_sig).unwrap()).unwrap();
+
+  let ok_dash = verify_confined_wasm_artifact(&legit_dash_path, Some(tmp.path()), &trust_dash, None, 1024 * 1024, 64 * 1024, 64 * 1024)
+    .expect("legitimate acme-legit signing matching acme-* delegation must succeed");
+  assert_eq!(ok_dash.signer_key_id, key_dash);
+}
