@@ -7,7 +7,7 @@ fn tile_complete_hash(hashes: &[Blake3Hash], internal: &[Blake3Hash], off: usize
   if rem_h == 0 { hashes.get(off).copied() } else { internal.get((TILE_WIDTH >> rem_h) + (off >> rem_h)).copied() }
 }
 
-pub(crate) struct CachedTile {
+pub(in crate::transparency) struct CachedTile {
   pub(super) index: u64,
   pub(super) hashes: Vec<Blake3Hash>,
   internal: Vec<Blake3Hash>,
@@ -26,7 +26,7 @@ impl CachedTile {
     tile_complete_hash(&self.hashes, &self.internal, off, rem_h, count)
   }
 }
-pub(crate) type ProofTileCache = [Option<CachedTile>; TILE_LEVEL_COUNT];
+pub(in crate::transparency) type ProofTileCache = [Option<CachedTile>; TILE_LEVEL_COUNT];
 struct TileCoords {
   level: u8,
   tile_idx: u64,
@@ -87,13 +87,13 @@ impl HashTile {
   }
 }
 #[derive(Clone, Default)]
-pub(crate) struct HashTileIndex {
+struct HashTileIndex {
   levels: [FxHashMap<u64, HashTile>; TILE_LEVEL_COUNT],
   min_tile: [u64; TILE_LEVEL_COUNT],
   evicted_count: u64,
 }
 impl HashTileIndex {
-  pub(crate) fn with_evicted_count(evicted_count: u64) -> Self {
+  fn with_evicted_count(evicted_count: u64) -> Self {
     let mut min_tile = [0u64; TILE_LEVEL_COUNT];
     for (level, slot) in min_tile.iter_mut().enumerate() {
       let shift = 8 * (level as u32 + 1);
@@ -101,7 +101,7 @@ impl HashTileIndex {
     }
     Self { levels: Default::default(), min_tile, evicted_count }
   }
-  pub(crate) fn push_leaf_hash(&mut self, seq: u64, mut cur: Blake3Hash) {
+  fn push_leaf_hash(&mut self, seq: u64, mut cur: Blake3Hash) {
     for (level, level_map) in self.levels.iter_mut().enumerate() {
       let global_idx = seq >> (8 * level as u32);
       let (tile_idx, off) = (global_idx >> 8, (global_idx & 0xFF) as usize);
@@ -246,23 +246,28 @@ impl Default for LedgerTileStoreInner {
   }
 }
 #[derive(Clone, Default)]
-pub(crate) struct LedgerTileStore(LedgerTileStoreInner);
+pub(in crate::transparency) struct LedgerTileStore(LedgerTileStoreInner);
 impl LedgerTileStore {
-  pub(crate) fn hash_index(index: HashTileIndex) -> Self {
-    Self(LedgerTileStoreInner::HashIndex(Box::new(index)))
+  pub(in crate::transparency) fn hash_index(evicted_count: u64) -> Self {
+    Self(LedgerTileStoreInner::HashIndex(Box::new(HashTileIndex::with_evicted_count(evicted_count))))
   }
-  pub(crate) fn memory() -> Self {
+  pub(in crate::transparency) fn push_hash_only(&mut self, seq: u64, cur: Blake3Hash) {
+    if let LedgerTileStoreInner::HashIndex(index) = &mut self.0 {
+      index.push_leaf_hash(seq, cur);
+    }
+  }
+  pub(in crate::transparency) fn memory() -> Self {
     Self(LedgerTileStoreInner::Memory(Box::default()))
   }
-  pub(crate) fn external(store: Arc<dyn MerkleTileStore>) -> Self {
+  pub(in crate::transparency) fn external(store: Arc<dyn MerkleTileStore>) -> Self {
     Self(LedgerTileStoreInner::External { store, active: Vec::new(), active_data: None })
   }
-  pub(crate) fn prune_before(&mut self, evicted_count: u64) {
+  pub(in crate::transparency) fn prune_before(&mut self, evicted_count: u64) {
     if let LedgerTileStoreInner::HashIndex(index) = &mut self.0 {
       index.prune_before(evicted_count);
     }
   }
-  pub(crate) fn append_leaf(&mut self, entry: &LedgerEntry, mut cur: Blake3Hash) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn append_leaf(&mut self, entry: &LedgerEntry, mut cur: Blake3Hash) -> Result<(), IntegrityError> {
     match &mut self.0 {
       LedgerTileStoreInner::HashIndex(index) => {
         index.push_leaf_hash(entry.seq, cur);
@@ -343,7 +348,7 @@ impl LedgerTileStore {
       }
     }
   }
-  pub(crate) fn append_leaves(&mut self, batch: &[(LedgerEntry, Blake3Hash)]) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn append_leaves(&mut self, batch: &[(LedgerEntry, Blake3Hash)]) -> Result<(), IntegrityError> {
     let [(entry, leaf_hash)] = batch else {
       if batch.is_empty() {
         return Ok(());
@@ -433,7 +438,7 @@ impl LedgerTileStore {
     };
     self.append_leaf(entry, *leaf_hash)
   }
-  pub(crate) fn read_verified_entry(&self, tree_size: u64, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
+  pub(in crate::transparency) fn read_verified_entry(&self, tree_size: u64, seq: u64) -> Result<Option<LedgerEntry>, IntegrityError> {
     let Some(TileCoords { tile_idx, offset: off, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(None) };
     let (entry, expected_leaf) = match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => return Ok(None),
@@ -466,7 +471,7 @@ impl LedgerTileStore {
     check_digest("data tile leaf hash", expected_leaf, merkle_leaf_hash(&entry.entry_hash))?;
     Ok(Some(entry))
   }
-  pub(crate) fn has_leaf(&self, tree_size: u64, seq: u64, cache: &mut ProofTileCache) -> Result<bool, IntegrityError> {
+  pub(in crate::transparency) fn has_leaf(&self, tree_size: u64, seq: u64, cache: &mut ProofTileCache) -> Result<bool, IntegrityError> {
     let Some(TileCoords { tile_idx, width, .. }) = tile_coords(tree_size, seq, 0) else { return Ok(false) };
     match &self.0 {
       LedgerTileStoreInner::HashIndex(_) => Ok(false),
@@ -485,7 +490,7 @@ impl LedgerTileStore {
       },
     }
   }
-  pub(crate) fn subtree_hash(&self, tree_size: u64, pos: u64, hi: u64, cache: &mut ProofTileCache, only_if_fast: bool) -> Result<Option<Blake3Hash>, IntegrityError> {
+  pub(in crate::transparency) fn subtree_hash(&self, tree_size: u64, pos: u64, hi: u64, cache: &mut ProofTileCache, only_if_fast: bool) -> Result<Option<Blake3Hash>, IntegrityError> {
     if !only_if_fast && matches!(self.0, LedgerTileStoreInner::HashIndex(_)) {
       return Ok(None);
     }
@@ -495,7 +500,7 @@ impl LedgerTileStore {
     tile_subtree_hash_with(pos, hi, |lo, h| self.complete_subtree_hash(tree_size, lo, h, cache))
   }
 }
-pub(crate) fn build_inclusion_path_with<F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>>(
+pub(in crate::transparency) fn build_inclusion_path_with<F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>>(
   target: u64, lo: u64, hi: u64, out: &mut Vec<Blake3Hash>, subtree: &mut F,
 ) -> Result<Option<()>, IntegrityError> {
   let true = hi - lo > 1 else { return Ok(Some(())) };
@@ -505,7 +510,7 @@ pub(crate) fn build_inclusion_path_with<F: FnMut(u64, u64) -> Result<Option<Blak
   let Some(h) = subtree(sib_lo, sib_hi)? else { return Ok(None) };
   (out.push(h), Ok(Some(()))).1
 }
-pub(crate) fn build_consistency_subproof_with<F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>>(
+pub(in crate::transparency) fn build_consistency_subproof_with<F: FnMut(u64, u64) -> Result<Option<Blake3Hash>, IntegrityError>>(
   m: u64, lo: u64, hi: u64, complete: bool, out: &mut Vec<Blake3Hash>, subtree: &mut F,
 ) -> Result<Option<()>, IntegrityError> {
   let n = hi - lo;

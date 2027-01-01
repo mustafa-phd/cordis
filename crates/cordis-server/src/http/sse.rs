@@ -128,11 +128,11 @@ impl SseEvent {
     self.buf.reserve(72);
     self.buf.extend_from_slice(b"data: ");
     #[cfg(not(target_arch = "wasm32"))]
-    serde_json::to_writer(&mut SseBufWriter(&mut self.buf), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+    super::json::to_writer_sse(&mut SseBufWriter(&mut self.buf), &data)?;
     #[cfg(target_arch = "wasm32")]
     {
       use bytes::BufMut;
-      serde_json::to_writer((&mut self.buf).writer(), &data).map_err(|e| ServerError::internal(format!("SSE JSON error: {e}")))?;
+      super::json::to_writer_sse((&mut self.buf).writer(), &data)?;
     }
     self.buf.extend_from_slice(b"\n");
     Ok(self)
@@ -178,7 +178,7 @@ impl SseKeepAlive {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
-  use crate::{BoxNativeByteStream, NativeBytes, Res, ServerError, response::FinalizedBody};
+  use crate::{BoxNativeByteStream, FinalizedBody, NativeBytes, Res, ServerError};
   impl crate::Response {
     fn sse_stream(&self, s: BoxNativeByteStream) -> &Self {
       use ntex::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};

@@ -4,7 +4,7 @@ mod wal;
 
 use super::*;
 use crate::fxhash::fx_hash_str;
-use crate::posix::PosixRoot;
+use crate::transparency::posix::PosixRoot;
 use cap_std::fs::Dir as CapDir;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;

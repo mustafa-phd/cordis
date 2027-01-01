@@ -4,7 +4,7 @@ use alloc::{borrow::ToOwned, string::ToString};
 use alloc::{string::String, vec::Vec};
 use core::fmt;
 
-pub(crate) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
+const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityError {
   InvalidLength {
@@ -273,11 +273,6 @@ impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> fo
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
     d.deserialize_option(self)
   }
-}
-#[cfg(feature = "attestation")]
-#[inline]
-pub(crate) fn de_opt_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<Option<String>, D::Error> {
-  serde::de::DeserializeSeed::deserialize(OptionSeed(BoundedStrSeed { max, kind, empty_err, err: None }), d)
 }
 #[derive(Clone, Copy)]
 struct BoundedSeqSeed<'a, S> {

@@ -4,8 +4,8 @@ use super::{
 };
 use crate::extract::{Handler, MiddlewareHandler};
 use crate::protocol::*;
-use crate::request::{AppStateMap, Request, RoutePath};
-use crate::response::{HttpResponseData, Response};
+use crate::runtime::request::{AppStateMap, Request, RoutePath};
+use crate::runtime::response::{HttpResponseData, Response};
 use crate::wasm::*;
 use cordis_core::Context;
 use std::any::TypeId;
@@ -53,7 +53,7 @@ pub(super) fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
       let out = h(env).await?;
       out.validate_headers().map_err(ServerError::internal)?;
       let mut res = HttpResponseData::new(out.status, out.body);
-      res.status_text = crate::response::sanitize_status_text(out.status_text);
+      res.status_text = crate::runtime::response::sanitize_status_text(out.status_text);
       out.headers.iter().for_each(|(k, v)| res.headers.append_sanitized(k, v));
       Ok(Some(res))
     })
@@ -168,7 +168,7 @@ impl RouteGroup {
   }
 
   pub fn derive_state<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer> + Send + Sync + 'static>(self) -> Res<Self> {
-    let outer = self.state.as_deref().and_then(crate::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
+    let outer = self.state.as_deref().and_then(crate::runtime::downcast_arc::<Outer>).or_else(|| self.server.state::<Outer>());
     Ok(self.with_state(derive_from_outer::<Outer, Inner>(outer)?))
   }
 

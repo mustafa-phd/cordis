@@ -15,14 +15,14 @@ type BodyBytes = NativeBytes;
 type BodyBytes = Bytes;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ExactLengthStream<S> {
+pub(in crate::runtime) struct ExactLengthStream<S> {
   stream: Option<S>,
   rem: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S> ExactLengthStream<S> {
-  pub(crate) fn new(stream: S, expected_len: u64) -> Self {
+  pub(in crate::runtime) fn new(stream: S, expected_len: u64) -> Self {
     Self { stream: Some(stream), rem: expected_len }
   }
 }
@@ -113,7 +113,7 @@ impl FinalizedBody {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn from_native_bytes(b: NativeBytes) -> Self {
+  pub(in crate::runtime) fn from_native_bytes(b: NativeBytes) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
   }
 
@@ -121,7 +121,7 @@ impl FinalizedBody {
     if b.is_empty() { Self::Empty } else { Self::Bytes(BodyBytes::from(b)) }
   }
 
-  pub(crate) fn from_static(b: &'static [u8]) -> Self {
+  pub(in crate::runtime) fn from_static(b: &'static [u8]) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(BodyBytes::from_static(b)) }
   }
 
@@ -172,7 +172,7 @@ impl FinalizedBody {
 
   #[cfg(feature = "json")]
   pub async fn into_json_with_limit<T: DeserializeOwned>(self, limit: BodyLimit) -> Res<T> {
-    serde_json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
+    crate::http::json::from_slice(&self.into_bytes_with_limit(limit).await?).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
   }
 
   pub async fn into_bytes_with_limit(self, limit: BodyLimit) -> Res<Bytes> {
@@ -234,7 +234,7 @@ impl ResponseTrailers {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn with_headers<R>(&self, f: impl FnOnce(Option<&Headers>) -> R) -> R {
+  pub(in crate::runtime) fn with_headers<R>(&self, f: impl FnOnce(Option<&Headers>) -> R) -> R {
     f(lock(&self.inner).as_ref())
   }
 }
@@ -315,7 +315,7 @@ pub struct ResponseInfo {
 
 impl ResponseInfo {
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn new(status: u16, latency: std::time::Duration, request_id: Option<Arc<str>>, matched_route: Option<Arc<str>>, path: Arc<str>, headers: Arc<Headers>) -> Self {
+  pub(in crate::runtime) fn new(status: u16, latency: std::time::Duration, request_id: Option<Arc<str>>, matched_route: Option<Arc<str>>, path: Arc<str>, headers: Arc<Headers>) -> Self {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 
@@ -335,7 +335,7 @@ pub struct ResponseRef<'a> {
 impl<'a> ResponseRef<'a> {
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  pub(crate) fn new(status: u16, latency: std::time::Duration, request_id: Option<&'a str>, matched_route: Option<&'a str>, path: &'a str, headers: &'a Headers) -> Self {
+  pub(in crate::runtime) fn new(status: u16, latency: std::time::Duration, request_id: Option<&'a str>, matched_route: Option<&'a str>, path: &'a str, headers: &'a Headers) -> Self {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 

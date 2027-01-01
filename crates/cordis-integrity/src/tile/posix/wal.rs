@@ -2,7 +2,7 @@ use super::super::*;
 use crate::codec::{encode_postcard_append_bounded, varint_u64_len, write_varint_u64};
 use crate::fxhash::FxHashSet;
 use crate::hash::blake3_hash;
-use crate::posix::PosixRoot;
+use crate::transparency::posix::PosixRoot;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::{LazyLock, atomic::Ordering};
 
 #[derive(Default)]
-pub(crate) enum IncomingBody {
+pub(in crate::runtime) enum IncomingBody {
   #[default]
   Empty,
   Buffered(InnerBytes),
@@ -143,7 +143,7 @@ impl Request {
 
   #[cfg(feature = "json")]
   pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
-    serde_json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_JSON"))
+    crate::http::json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e).with_code("INVALID_JSON"))
   }
 
   pub async fn form(&self) -> Res<Vec<(String, String)>> {

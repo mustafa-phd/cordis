@@ -1,6 +1,6 @@
 //! Transport-agnostic stateful C2SP `tlog-witness` engine and pluggable state stores.
 
-use crate::checkpoint::{LedgerCheckpoint, VerifyPolicy, WitnessCosignature, decode_b64_hash, parse_canonical_u64, validate_c2sp_origin};
+use super::checkpoint::{LedgerCheckpoint, VerifyPolicy, WitnessCosignature, decode_b64_hash, parse_canonical_u64, validate_c2sp_origin};
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, is_lowercase_hex};
 use crate::error::{IntegrityError, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashMap;
@@ -178,7 +178,7 @@ mod posix {
   use crate::error::{IntegrityError, map_decode_err, map_encode_bounded_err};
   use crate::fxhash::fx_hash_str;
   use crate::hash::blake3_hash;
-  use crate::posix::PosixRoot;
+  use crate::transparency::posix::PosixRoot;
   use serde::Serialize;
   use std::path::{Path, PathBuf};
 

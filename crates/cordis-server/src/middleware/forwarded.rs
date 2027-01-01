@@ -16,7 +16,7 @@ pub enum TrustProxyConfig {
   #[serde(alias = "Ranges")]
   Ranges(Vec<String>),
 }
-pub(crate) fn trust_proxy_schema() -> cordis_spec::SchemaType {
+pub(super) fn trust_proxy_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   let b = SchemaType::boolean;
   let u0 = || SchemaType::integer_range(Some(0), None);
@@ -156,7 +156,7 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  pub(crate) fn trusted_hops_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+  fn trusted_hops_from_headers(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
     if !self.is_trusted_peer(peer_ip) {
       return 0;
     }
@@ -164,11 +164,35 @@ impl TrustProxyMatcher {
   }
 
   #[inline]
-  pub(crate) fn trusted_hops_from_forwarded(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
+  fn trusted_hops_from_forwarded(&self, peer_ip: IpAddr, headers: &crate::Headers) -> usize {
     if !self.is_trusted_peer(peer_ip) {
       return 0;
     }
     self.walk_headers(peer_ip, headers, true, |_| {}).max(1)
+  }
+
+  pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
+    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
+    extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed).or_else(|| {
+      let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
+      extract_forwarded_param_headers(headers, "proto", fwd_hops)
+    })
+  }
+
+  pub(crate) fn resolve_forwarded_host<'a>(
+    &self, peer_ip: IpAddr, headers: &'a crate::Headers, cached_forwarded: impl FnOnce() -> Option<&'a str>, cache_owned: impl FnOnce(String) -> Option<&'a str>,
+  ) -> Option<&'a str> {
+    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
+    extract_header_hop(headers, "x-forwarded-host", xff_hops).or_else(|| {
+      if let Some(cached) = cached_forwarded() {
+        return Some(cached);
+      }
+      let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
+      match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
+        Cow::Borrowed(h) => Some(h),
+        Cow::Owned(h) => cache_owned(h),
+      }
+    })
   }
 }
 
@@ -182,7 +206,7 @@ fn collect_header_lines<'a>(headers: &'a crate::Headers, name: &str) -> crate::I
 }
 
 #[inline]
-pub(crate) fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops: usize) -> Option<&'a str> {
+fn extract_header_hop<'a>(headers: &'a crate::Headers, name: &str, trusted_hops: usize) -> Option<&'a str> {
   let lines = collect_header_lines(headers, name);
   let mut selected = None;
   for seg in lines.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).take(trusted_hops) {
@@ -311,7 +335,7 @@ fn extract_forwarded_param_from_elem<'a>(elem: &'a str, key: &str) -> Option<Cow
 }
 
 #[inline]
-pub(crate) fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<Cow<'a, str>> {
+fn extract_forwarded_param_headers<'a>(headers: &'a crate::Headers, key: &str, trusted_hops: usize) -> Option<Cow<'a, str>> {
   let lines = collect_header_lines(headers, "forwarded");
   let elems = collect_forwarded_elements(lines.as_slice());
   let mut selected = None;

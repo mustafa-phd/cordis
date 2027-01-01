@@ -176,15 +176,15 @@ impl SendFileOptions {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-pub(in crate::response) mod native {
+pub(super) mod native {
   use super::{ContentDisposition, SendFileOptions};
   use crate::http::sanitized_header_value;
   use crate::middleware::static_files::DotfilesPolicy;
-  use crate::response::file_serving::{
+  use crate::runtime::response::file_serving::{
     ConfinedRoot, FileProbeBatch, FileRequest, FileResponseOutcome, SegBuf, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status, push_segments, resolve_shared_confined_root,
     retry_fs_transient, validate_rel_path,
   };
-  use crate::response::{IntoResponse, Response};
+  use crate::runtime::response::{IntoResponse, Response};
   use crate::{HttpError, Request, Res, ServerError};
   use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, StatOptions};
   use ntex::http::header::HeaderValue;
@@ -314,7 +314,7 @@ pub(in crate::response) mod native {
     outcome.apply(res, opts.accept_ranges, opts.precompressed, cc_hv.as_ref(), disp_hv, &[]);
   }
 
-  pub(in crate::response) async fn serve_single_file(req: &Request, res: &Response, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<()> {
+  pub(in crate::runtime::response) async fn serve_single_file(req: &Request, res: &Response, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<()> {
     let outcome = prepare_single_file(Some(req), fs, path, opts).await?;
     apply_outcome(outcome, opts, res);
     Ok(())

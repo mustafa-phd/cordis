@@ -1,7 +1,7 @@
 use super::router::{CompiledRouteTable, PrefixIndex, RouteTable};
 use super::{HttpMiddleware, OnErrorHook, OnResponseHook, OnResponseSyncHook, OnSendHook, PreHook, Res};
 use crate::protocol::*;
-use crate::request::{AppStateMap, RouteStep};
+use crate::runtime::request::{AppStateMap, RouteStep};
 use ::ntex::http::header::{HeaderName, HeaderValue};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{CachePadded, Context, EffectOutput, FastBuildHasher};

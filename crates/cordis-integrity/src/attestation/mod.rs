@@ -37,7 +37,7 @@ macro_rules! de_bounded_fns {
   };
   (@one $name:ident : opt_str($max:expr, $kind:literal, $empty:expr)) => {
     fn $name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-      crate::error::de_opt_bounded_str(d, $max, $kind, $empty)
+      super::de_opt_bounded_str(d, $max, $kind, $empty)
     }
   };
   (@one $name:ident : seq($ty:ty, $max:expr, $kind:literal)) => {
@@ -67,6 +67,7 @@ macro_rules! de_bounded_fns {
 
 mod dsse;
 mod in_toto;
+mod json;
 mod slsa;
 mod value;
 mod vsa;
@@ -78,7 +79,7 @@ pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETE
 pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 
 use crate::codec::is_lowercase_hex;
-use crate::error::{IntegrityError, bounded_str_seed, check_bounded_str, check_limit};
+use crate::error::{IntegrityError, OptionSeed, bounded_str_seed, check_bounded_str, check_limit};
 use crate::hash::Blake3Hash;
 use crate::pqc::{ML_DSA_65_SIGNATURE_LEN, current_unix_secs};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -86,6 +87,11 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
+
+#[inline]
+fn de_opt_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<Option<String>, D::Error> {
+  OptionSeed(bounded_str_seed(max, kind, empty_err, None)).deserialize(d)
+}
 
 #[cold]
 #[inline(never)]
@@ -381,14 +387,14 @@ pub fn anchor_verified_slsa_vsa<'a>(
 }
 
 /// Offline transparency-log inclusion evidence proving that a DSSE attestation was
-/// anchored into a witness-cosigned [`LedgerCheckpoint`](crate::checkpoint::LedgerCheckpoint).
+/// anchored into a witness-cosigned [`LedgerCheckpoint`](crate::ledger::LedgerCheckpoint).
 #[cfg(feature = "ledger")]
 #[derive(Debug, Clone, Copy)]
 pub struct AttestationLogInclusion<'a> {
   pub entry: &'a crate::ledger::LedgerEntry,
   pub inclusion_proof: &'a crate::merkle::MerkleInclusionProof,
-  pub checkpoint: &'a crate::checkpoint::LedgerCheckpoint,
-  pub checkpoint_policy: &'a crate::checkpoint::VerifyPolicy<'a>,
+  pub checkpoint: &'a crate::ledger::LedgerCheckpoint,
+  pub checkpoint_policy: &'a crate::ledger::VerifyPolicy<'a>,
 }
 
 #[cfg(feature = "ledger")]

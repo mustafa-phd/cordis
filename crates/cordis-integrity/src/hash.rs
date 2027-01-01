@@ -243,7 +243,3 @@ impl<const N: usize> postcard::ser_flavors::Flavor for StackBlake3Hasher<N> {
     Ok(StackBlake3Hasher::finalize(self))
   }
 }
-#[cfg(feature = "ledger")]
-pub(crate) fn blake3_hash_postcard<T: serde::Serialize + ?Sized>(value: &T) -> Result<Blake3Hash, postcard::Error> {
-  postcard::serialize_with_flavor(value, StackBlake3Hasher::<256>::new())
-}

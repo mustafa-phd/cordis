@@ -1,14 +1,14 @@
 //! Tamper-evident BLAKE3 hash-chained audit ledger with ML-DSA-65 checkpoints.
 
 #[cfg(feature = "pqc")]
-pub use crate::checkpoint::*;
+pub use super::checkpoint::*;
+use super::tile::{LedgerTileStore, MerkleTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with, tile_merkle_root};
+#[cfg(feature = "c2sp")]
+pub use super::witness::*;
 use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_bounded};
 use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_digest, check_limit, de_bounded_str, map_encode_bounded_err, ser_err, slot_check};
-use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash_postcard};
+use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::merkle::{MAX_MERKLE_PROOF_LEN, MerkleConsistencyProof, MerkleFrontier, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
-use crate::tile::{HashTileIndex, LedgerTileStore, MerkleTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with, tile_merkle_root};
-#[cfg(feature = "c2sp")]
-pub use crate::witness::*;
 use serde::{Deserialize, Serialize, de};
 use std::collections::VecDeque;
 use std::fmt;
@@ -90,12 +90,12 @@ struct LedgerEntriesSeed<'a> {
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
   frontier: MerkleFrontier,
-  hash_index: HashTileIndex,
+  tiles: LedgerTileStore,
   verify: bool,
   err: Option<&'a ErrorSlot>,
 }
 impl<'de> de::Visitor<'de> for LedgerEntriesSeed<'_> {
-  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, HashTileIndex);
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, LedgerTileStore);
   fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "a sequence of at most {} ledger entries", self.limits.max_entries)
   }
@@ -131,18 +131,18 @@ impl<'de> de::Visitor<'de> for LedgerEntriesSeed<'_> {
       {
         let leaf_hash = merkle_leaf_hash(&entry.entry_hash);
         self.frontier.push_leaf_hash(leaf_hash);
-        self.hash_index.push_leaf_hash(entry_seq, leaf_hash);
+        self.tiles.push_hash_only(entry_seq, leaf_hash);
       }
       entries.push_back(entry);
     }
     if self.verify {
       slot_check(self.err, check_anchor(self.evicted_count, self.anchor_prev_hash, entries.len()))?;
     }
-    Ok((entries, self.frontier, self.hash_index))
+    Ok((entries, self.frontier, self.tiles))
   }
 }
 impl<'de> de::DeserializeSeed<'de> for LedgerEntriesSeed<'_> {
-  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, HashTileIndex);
+  type Value = (VecDeque<LedgerEntry>, MerkleFrontier, LedgerTileStore);
   fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
     d.deserialize_seq(self)
   }
@@ -169,9 +169,9 @@ impl_seq_seed!(
     let evicted_peaks = seq.next_element_seed(peaks_seed)?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
     let evicted_frontier = slot_check(s.err, MerkleFrontier::from_parts(evicted_count, evicted_peaks))?;
     let limits = LedgerLimits { max_entries: s.limits.max_entries.max(1), ..s.limits };
-    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), hash_index: HashTileIndex::with_evicted_count(evicted_count), verify: s.verify, err: s.err };
-    let (entries, frontier, hash_index) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
-    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles: LedgerTileStore::hash_index(hash_index), verified: AtomicBool::new(s.verify) })
+    let entries_seed = LedgerEntriesSeed { limits, evicted_count, anchor_prev_hash, frontier: evicted_frontier.clone(), tiles: LedgerTileStore::hash_index(evicted_count), verify: s.verify, err: s.err };
+    let (entries, frontier, tiles) = seq.next_element_seed(entries_seed)?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    Ok(IntegrityLedger { entries, limits, evicted_count, anchor_prev_hash, frontier, evicted_frontier, tiles, verified: AtomicBool::new(s.verify) })
   }
 );
 pub struct IntegrityLedger {
@@ -332,7 +332,7 @@ impl IntegrityLedger {
   pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
     let kind = kind.into();
     self.check_kind(&kind)?;
-    let payload_hash = blake3_hash_postcard(payload).map_err(ser_err)?;
+    let payload_hash = postcard::serialize_with_flavor(payload, StackBlake3Hasher::<256>::new()).map_err(ser_err)?;
     self.try_push_entry(kind, payload_hash)
   }
   pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
@@ -424,7 +424,7 @@ impl IntegrityLedger {
     self.verified.store(true, Ordering::Release);
     Ok(())
   }
-  pub(crate) fn ensure_verified(&self) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn ensure_verified(&self) -> Result<(), IntegrityError> {
     if self.verified.load(Ordering::Acquire) { Ok(()) } else { self.verify() }
   }
   pub fn verify_prefix(&self, entry_count: u64, head_hash: &Blake3Hash) -> Result<(), IntegrityError> {

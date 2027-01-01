@@ -289,13 +289,13 @@ fn unpack_z_and_check_norm(z_bytes: &[u8]) -> Option<[[i32; 256]; L]> {
   }
   (bad == 0).then_some(z)
 }
-pub(crate) struct ExpandedVerifyKey {
+pub(super) struct ExpandedVerifyKey {
   tr_words: [u64; 8],
   a_hat_mont: [[[i32; 256]; L]; K],
   t1_d2_hat_mont: [[i32; 256]; K],
 }
 impl ExpandedVerifyKey {
-  pub(crate) fn from_pk_bytes(pk: &[u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Self {
+  pub(super) fn from_pk_bytes(pk: &[u8; ML_DSA_65_PUBLIC_KEY_LEN]) -> Self {
     let mut tr_xof = Shake256::new();
     tr_xof.absorb(pk);
     tr_xof.finalize_xof();
@@ -315,7 +315,7 @@ impl ExpandedVerifyKey {
     }
     Self { tr_words, a_hat_mont, t1_d2_hat_mont }
   }
-  pub(crate) fn verify(&self, msg: &[u8], sig: &[u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8]) -> bool {
+  pub(super) fn verify(&self, msg: &[u8], sig: &[u8; ML_DSA_65_SIGNATURE_LEN], ctx: &[u8]) -> bool {
     if ctx.len() > 255 {
       return false;
     }

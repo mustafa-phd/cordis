@@ -50,8 +50,6 @@ macro_rules! impl_seq_seed {
 pub mod ascii;
 #[cfg(feature = "attestation")]
 pub mod attestation;
-#[cfg(all(feature = "ledger", feature = "pqc"))]
-mod checkpoint;
 pub mod codec;
 pub mod config_de;
 #[cfg(feature = "hash")]
@@ -63,28 +61,34 @@ pub mod fxhash;
 mod hash;
 pub mod http;
 pub mod inline_map;
-#[cfg(feature = "ledger")]
-pub mod ledger;
 #[cfg(feature = "hash")]
 pub mod merkle;
-#[cfg(feature = "pqc")]
-mod mldsa65_verify;
-#[cfg(all(feature = "ledger", not(target_arch = "wasm32")))]
-mod posix;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 pub mod ssrf;
 #[cfg(feature = "hash")]
 pub mod symmetric_key;
 #[cfg(feature = "ledger")]
-pub mod tile;
+#[path = "."]
+mod transparency {
+  #[cfg(feature = "pqc")]
+  pub(in crate::transparency) mod checkpoint;
+  pub mod ledger;
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(in crate::transparency) mod posix;
+  pub mod tile;
+  #[cfg(feature = "c2sp")]
+  pub mod witness;
+}
+#[cfg(feature = "c2sp")]
+pub use transparency::witness;
+#[cfg(feature = "ledger")]
+pub use transparency::{ledger, tile};
 #[cfg(feature = "pqc")]
 mod trust_store;
 #[cfg(all(unix, feature = "std"))]
 pub mod unix_socket;
 pub mod wire;
-#[cfg(feature = "c2sp")]
-pub mod witness;
 pub use ascii::{find_byte_swar, has_byte_swar, has_byte_swar_mask, has_zero_byte, parse_ascii_u64};
 #[cfg(feature = "attestation")]
 pub use attestation::*;

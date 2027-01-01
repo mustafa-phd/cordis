@@ -42,7 +42,7 @@ impl AclConfig {
     self.compile().allows_host(raw)
   }
 }
-pub(crate) fn config_schema() -> cordis_spec::SchemaType {
+pub(super) fn config_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
   let sa = || SchemaType::array(SchemaType::string()).build();
   let allowed_hosts = SchemaType::union([SchemaType::one_of(["any", "Any"]), SchemaType::object().required_field("list", sa()).build(), SchemaType::object().required_field("List", sa()).build()]);

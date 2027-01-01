@@ -1,10 +1,10 @@
 mod body;
 mod params;
 
-pub(crate) use body::IncomingBody;
-pub(crate) use params::MatchedParams;
+pub(in crate::runtime) use body::IncomingBody;
+pub(in crate::runtime) use params::MatchedParams;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use params::ParamSchema;
+pub(in crate::runtime) use params::ParamSchema;
 use params::ParamsDeserializer;
 pub use params::{RouteParams, RoutePath};
 
@@ -13,9 +13,10 @@ use crate::NativeBytes;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 use crate::RequestDecompressionConfig;
 use crate::protocol::RouteDescriptor;
+use crate::runtime::downcast_arc;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::router::{NamedRouteIndex, UrlParam};
-use crate::{BodyLimit, Headers, Res, ServerError, downcast_arc, http};
+use crate::{BodyLimit, Headers, Res, ServerError, http};
 use bytes::Bytes;
 use cordis_core::lock::{lock, read, write};
 #[cfg(feature = "json")]
@@ -46,7 +47,7 @@ fn decode_body_limit(raw: usize) -> Option<usize> {
   (raw != UNLIMITED_BODY_LIMIT).then_some(raw)
 }
 
-pub(crate) fn payload_too_large() -> ServerError {
+pub(in crate::runtime) fn payload_too_large() -> ServerError {
   ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
 }
 
@@ -74,7 +75,7 @@ fn canonical_method(m: &str) -> Cow<'static, str> {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) type AppStateMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
+pub(in crate::runtime) type AppStateMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 #[derive(Default)]
 struct LazyRequestData {
@@ -185,7 +186,7 @@ const TARGET_BYTE_LUT: [u8; 256] = {
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct RouteStep {
+pub(in crate::runtime) struct RouteStep {
   params: Option<MatchedParams>,
   route: Option<Arc<RouteDescriptor>>,
   state: Option<Arc<AppStateMap>>,
@@ -194,7 +195,7 @@ pub(crate) struct RouteStep {
 #[cfg(not(target_arch = "wasm32"))]
 impl RouteStep {
   #[inline]
-  pub(crate) fn new(params: Option<MatchedParams>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Arc<Self> {
+  pub(in crate::runtime) fn new(params: Option<MatchedParams>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Arc<Self> {
     Arc::new(Self { params, route, state })
   }
 }
@@ -258,7 +259,7 @@ impl Request {
 
   #[cfg(feature = "json")]
   pub fn with_json<T: Serialize + ?Sized>(self, value: &T) -> Res<Self> {
-    Ok(self.with_header("content-type", "application/json").with_body(serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?))
+    Ok(self.with_header("content-type", "application/json").with_body(crate::http::json::to_vec(value)?))
   }
 
   pub fn with_body_limit(mut self, lim: BodyLimit) -> Self {
@@ -267,7 +268,7 @@ impl Request {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn from_ntex(m: &str, url: String, h: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
+  pub(in crate::runtime) fn from_ntex(m: &str, url: String, h: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
     Self::build(canonical_method(m), url, h, body, lim, remote_ip)
   }
 
@@ -353,19 +354,14 @@ impl Request {
 
   pub fn scheme(&self) -> &'static str {
     #[cfg(feature = "forwarded")]
-    if let Some((peer, matcher)) = self.trusted_proxy_peer() {
-      let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
-      let proto = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed).or_else(|| {
-        let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
-        crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "proto", fwd_hops)
-      });
-      if let Some(p) = proto.as_deref() {
-        if p.eq_ignore_ascii_case("https") {
-          return "https";
-        }
-        if p.eq_ignore_ascii_case("http") {
-          return "http";
-        }
+    if let Some((peer, matcher)) = self.trusted_proxy_peer()
+      && let Some(p) = matcher.resolve_forwarded_proto(peer, &self.inner.headers).as_deref()
+    {
+      if p.eq_ignore_ascii_case("https") {
+        return "https";
+      }
+      if p.eq_ignore_ascii_case("http") {
+        return "http";
       }
     }
     if self.inner.is_tls.load(Ordering::Acquire) { "https" } else { "http" }
@@ -379,17 +375,12 @@ impl Request {
   pub fn host(&self) -> Option<&str> {
     #[cfg(feature = "forwarded")]
     if let Some((peer, matcher)) = self.trusted_proxy_peer() {
-      let xff_hops = matcher.trusted_hops_from_headers(peer, &self.inner.headers);
-      let fwd_host = crate::middleware::forwarded::extract_header_hop(&self.inner.headers, "x-forwarded-host", xff_hops).or_else(|| {
-        if let Some(cached) = self.inner.lazy.get().and_then(|l| l.forwarded_host.get()) {
-          return Some(cached.as_str());
-        }
-        let fwd_hops = matcher.trusted_hops_from_forwarded(peer, &self.inner.headers);
-        match crate::middleware::forwarded::extract_forwarded_param_headers(&self.inner.headers, "host", fwd_hops)? {
-          Cow::Borrowed(h) => Some(h),
-          Cow::Owned(h) => cordis_http::is_valid_http_host(&h).then(|| self.lazy().forwarded_host.get_or_init(|| h).as_str()),
-        }
-      });
+      let fwd_host = matcher.resolve_forwarded_host(
+        peer,
+        &self.inner.headers,
+        || self.inner.lazy.get().and_then(|l| l.forwarded_host.get()).map(String::as_str),
+        |h| cordis_http::is_valid_http_host(&h).then(|| self.lazy().forwarded_host.get_or_init(|| h).as_str()),
+      );
       if let Some(h) = fwd_host
         && cordis_http::is_valid_http_host(h)
       {
@@ -673,7 +664,7 @@ impl Request {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct RequestOverrideGuard<'a> {
+pub(in crate::runtime) struct RequestOverrideGuard<'a> {
   req: &'a Request,
   prev_body_limit: Option<usize>,
   #[cfg(feature = "compression")]
@@ -701,7 +692,7 @@ impl Request {
   }
 
   #[inline]
-  pub(crate) fn try_activate_direct(&self, route: &Arc<RouteDescriptor>, params: &mut Option<MatchedParams>) -> bool {
+  pub(in crate::runtime) fn try_activate_direct(&self, route: &Arc<RouteDescriptor>, params: &mut Option<MatchedParams>) -> bool {
     if self.step.is_some() || self.inner.matched_route.get().is_some() || self.inner.matched_route.set(Arc::clone(route)).is_err() {
       return false;
     }
@@ -713,12 +704,12 @@ impl Request {
   }
 
   #[inline]
-  pub(crate) fn deactivate_direct(&self) {
+  pub(in crate::runtime) fn deactivate_direct(&self) {
     self.inner.matched_active.store(false, Ordering::Release);
   }
 
   #[inline]
-  pub(crate) fn set_matched_step(&self, step: &Arc<RouteStep>) {
+  pub(in crate::runtime) fn set_matched_step(&self, step: &Arc<RouteStep>) {
     if let Some(r) = step.route.as_ref()
       && self.inner.matched_route.set(Arc::clone(r)).is_ok()
     {
@@ -730,24 +721,24 @@ impl Request {
   }
 
   #[inline]
-  pub(crate) fn with_prebuilt_step(&self, step: &Arc<RouteStep>) -> Self {
+  pub(in crate::runtime) fn with_prebuilt_step(&self, step: &Arc<RouteStep>) -> Self {
     Self { inner: Arc::clone(&self.inner), step: Some(Arc::clone(step)) }
   }
 
   #[inline]
-  pub(crate) fn with_step(&self, params: Option<MatchedParams>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Self {
+  pub(in crate::runtime) fn with_step(&self, params: Option<MatchedParams>, route: Option<Arc<RouteDescriptor>>, state: Option<Arc<AppStateMap>>) -> Self {
     Self { inner: Arc::clone(&self.inner), step: Some(RouteStep::new(params, route, state)) }
   }
 
   #[inline]
-  pub(crate) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
+  pub(in crate::runtime) fn with_scoped_state(&self, state: Option<Arc<AppStateMap>>) -> Self {
     let Some(state) = state else { return self.clone() };
     let (params, route) = (self.active_params().cloned(), self.active_route().cloned());
     Self { inner: Arc::clone(&self.inner), step: Some(RouteStep::new(params, route, Some(state))) }
   }
 
   #[inline]
-  pub(crate) fn attach_context(
+  pub(in crate::runtime) fn attach_context(
     &self, app_state: Option<&Arc<AppStateMap>>, named: Option<&Arc<NamedRouteIndex>>, #[cfg(feature = "compression")] decomp: Option<&Arc<RequestDecompressionConfig>>, is_tls: bool,
     #[cfg(feature = "forwarded")] trust_proxy: Option<&Arc<crate::middleware::forwarded::TrustProxyMatcher>>,
   ) {
@@ -768,7 +759,7 @@ impl Request {
   }
 
   #[inline]
-  pub(crate) fn override_guard(&self, lim: BodyLimit, #[cfg(feature = "compression")] decomp: Option<bool>) -> RequestOverrideGuard<'_> {
+  pub(in crate::runtime) fn override_guard(&self, lim: BodyLimit, #[cfg(feature = "compression")] decomp: Option<bool>) -> RequestOverrideGuard<'_> {
     fn swap_if<T: PartialEq + Copy>(prev: T, next: T, store: impl FnOnce(T)) -> Option<T> {
       (prev != next).then(|| {
         store(next);

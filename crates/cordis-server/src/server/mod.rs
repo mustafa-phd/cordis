@@ -7,13 +7,13 @@ mod state;
 pub mod unix_socket;
 
 pub use group::{RouteGroup, RouteHooks};
-pub(crate) use ntex::NtexPayloadHandle;
+pub(in crate::runtime) use ntex::NtexPayloadHandle;
 pub use state::{FallbackHandle, HttpRoute, ServerHookHandle};
 #[cfg(unix)]
 pub use unix_socket::{BoundUnixSocket, UnixSocketCleanup, bind_unix_listener, remove_unix_socket_if_owned};
 
-use crate::request::{AppStateMap, Request, RoutePath};
-use crate::response::{HttpResponseData, Response, ResponseInfo, ResponseRef};
+use crate::runtime::request::{AppStateMap, Request, RoutePath};
+use crate::runtime::response::{HttpResponseData, Response, ResponseInfo, ResponseRef};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::{

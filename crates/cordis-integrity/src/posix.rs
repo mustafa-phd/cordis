@@ -21,7 +21,7 @@ fn io_err(path: &Path, err: &std::io::Error) -> IntegrityError {
 
 /// Confined POSIX root directory handle with striped writer locks and atomic `O_NOFOLLOW` I/O.
 #[derive(Debug)]
-pub(crate) struct PosixRoot {
+pub(in crate::transparency) struct PosixRoot {
   root: PathBuf,
   dir: CapDir,
   stripes: Box<[Mutex<()>; WRITE_LOCK_STRIPES]>,
@@ -29,20 +29,20 @@ pub(crate) struct PosixRoot {
 }
 
 impl PosixRoot {
-  pub(crate) fn open(root: PathBuf, kind: &'static str) -> Result<Self, IntegrityError> {
+  pub(in crate::transparency) fn open(root: PathBuf, kind: &'static str) -> Result<Self, IntegrityError> {
     let dir = open_ambient_nofollow(&root, true, Some(None)).map_err(|e| io_err(&root, &e))?;
     Ok(Self { dir, root, stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))), kind })
   }
 
-  pub(crate) fn path(&self) -> &Path {
+  pub(in crate::transparency) fn path(&self) -> &Path {
     &self.root
   }
 
-  pub(crate) fn rel_err(&self, rel: &Path, err: &std::io::Error) -> IntegrityError {
+  pub(in crate::transparency) fn rel_err(&self, rel: &Path, err: &std::io::Error) -> IntegrityError {
     io_err(&self.root.join(rel), err)
   }
 
-  pub(crate) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, ()> {
+  pub(in crate::transparency) fn lock_stripe(&self, hash: u64) -> MutexGuard<'_, ()> {
     self.stripes[(hash as usize) & (WRITE_LOCK_STRIPES - 1)].lock().unwrap_or_else(PoisonError::into_inner)
   }
 
@@ -54,7 +54,7 @@ impl PosixRoot {
     Ok((rel.parent().unwrap_or_else(|| Path::new("")), leaf))
   }
 
-  pub(crate) fn with_dir<R>(&self, rel_dir: &Path, create: bool, f: impl FnOnce(&CapDir) -> Result<R, IntegrityError>) -> Result<Option<R>, IntegrityError> {
+  pub(in crate::transparency) fn with_dir<R>(&self, rel_dir: &Path, create: bool, f: impl FnOnce(&CapDir) -> Result<R, IntegrityError>) -> Result<Option<R>, IntegrityError> {
     let false = rel_dir.as_os_str().is_empty() else { return f(&self.dir).map(Some) };
     let (mut cur_path, mut owned) = (PathBuf::new(), None::<CapDir>);
     for comp in rel_dir.components() {
@@ -82,7 +82,7 @@ impl PosixRoot {
     self.with_dir(rel_dir, true, f)?.ok_or_else(|| self.rel_err(rel_dir, &std::io::Error::new(ErrorKind::NotFound, "directory not found")))
   }
 
-  pub(crate) fn read_leaf(&self, parent_dir: &CapDir, full_rel: &Path, leaf: &OsStr, max_bytes: usize, limit_kind: &'static str) -> Result<Option<Vec<u8>>, IntegrityError> {
+  pub(in crate::transparency) fn read_leaf(&self, parent_dir: &CapDir, full_rel: &Path, leaf: &OsStr, max_bytes: usize, limit_kind: &'static str) -> Result<Option<Vec<u8>>, IntegrityError> {
     let file = match open_leaf_nofollow_in_dir(parent_dir, leaf, SafeOpenOptions::read_only()) {
       Ok(f) => f,
       Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -96,12 +96,12 @@ impl PosixRoot {
     Ok(Some(bytes))
   }
 
-  pub(crate) fn read_file(&self, rel: &Path, max_bytes: usize, limit_kind: &'static str) -> Result<Option<Vec<u8>>, IntegrityError> {
+  pub(in crate::transparency) fn read_file(&self, rel: &Path, max_bytes: usize, limit_kind: &'static str) -> Result<Option<Vec<u8>>, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     Ok(self.with_dir(parent, false, |d| self.read_leaf(d, rel, leaf, max_bytes, limit_kind))?.flatten())
   }
 
-  pub(crate) fn stage_temp(&self, target_rel: &Path, bytes: &[u8]) -> Result<TempFileGuard, IntegrityError> {
+  pub(in crate::transparency) fn stage_temp(&self, target_rel: &Path, bytes: &[u8]) -> Result<TempFileGuard, IntegrityError> {
     const MAX_TEMP_RETRIES: usize = 64;
     let (parent, _) = self.split_parent_leaf(target_rel)?;
     let pid = std::process::id();
@@ -128,7 +128,7 @@ impl PosixRoot {
     Err(IntegrityError::Io { path: self.root.join(target_rel).display().to_string(), message: format!("failed to allocate unique temporary {} file", self.kind) })
   }
 
-  pub(crate) fn publish_temp<'a>(&self, staged: &TempFileGuard, target_rel: &'a Path) -> Result<&'a Path, IntegrityError> {
+  pub(in crate::transparency) fn publish_temp<'a>(&self, staged: &TempFileGuard, target_rel: &'a Path) -> Result<&'a Path, IntegrityError> {
     let (parent, target_leaf) = self.split_parent_leaf(target_rel)?;
     self.with_ensured_dir(parent, |target_parent| {
       (!target_parent.symlink_metadata(Path::new(target_leaf)).is_ok_and(|m| m.file_type().is_symlink()))
@@ -139,16 +139,16 @@ impl PosixRoot {
     Ok(parent)
   }
 
-  pub(crate) fn remove_file(&self, rel: &Path) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn remove_file(&self, rel: &Path) -> Result<(), IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     self.with_dir(parent, false, |d| d.remove_file(Path::new(leaf)).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(self.rel_err(rel, &e)) })).map(|_| ())
   }
 
-  pub(crate) fn remove_empty_dir(&self, rel: &Path) {
+  pub(in crate::transparency) fn remove_empty_dir(&self, rel: &Path) {
     let _ = self.split_parent_leaf(rel).and_then(|(gp, leaf)| self.with_dir(gp, false, |c| c.remove_dir(Path::new(leaf)).map_err(|e| self.rel_err(gp, &e))));
   }
 
-  pub(crate) fn sync_dir(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn sync_dir(&self, rel_dir: &Path) -> Result<(), IntegrityError> {
     #[cfg(unix)]
     return self
       .with_dir(rel_dir, false, |d| fs_confinement::sync_dir(d).map_err(|e| self.rel_err(rel_dir, &e)))?
@@ -158,13 +158,13 @@ impl PosixRoot {
   }
 
   #[cfg(feature = "c2sp")]
-  pub(crate) fn write_atomic_synced(&self, rel: &Path, bytes: &[u8]) -> Result<(), IntegrityError> {
+  pub(in crate::transparency) fn write_atomic_synced(&self, rel: &Path, bytes: &[u8]) -> Result<(), IntegrityError> {
     let staged = self.stage_temp(rel, bytes)?;
     let parent = self.publish_temp(&staged, rel)?;
     self.sync_dir(parent)
   }
 
-  pub(crate) fn lock_exclusive(&self, rel: &Path) -> Result<fs::File, IntegrityError> {
+  pub(in crate::transparency) fn lock_exclusive(&self, rel: &Path) -> Result<fs::File, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     let opts = SafeOpenOptions { read: true, write: true, create: true, ..SafeOpenOptions::default() };
     let file = self.with_ensured_dir(parent, |d| open_leaf_nofollow_in_dir(d, leaf, opts).map_err(|e| self.rel_err(rel, &e)))?;
@@ -172,7 +172,7 @@ impl PosixRoot {
     Ok(file)
   }
 
-  pub(crate) fn open_read_only(&self, rel: &Path) -> Result<Option<fs::File>, IntegrityError> {
+  pub(in crate::transparency) fn open_read_only(&self, rel: &Path) -> Result<Option<fs::File>, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     Ok(
       self
@@ -186,7 +186,7 @@ impl PosixRoot {
   }
 
   #[cfg(feature = "c2sp")]
-  pub(crate) fn read_prefix<const N: usize>(&self, rel: &Path) -> Result<Option<([u8; N], usize)>, IntegrityError> {
+  pub(in crate::transparency) fn read_prefix<const N: usize>(&self, rel: &Path) -> Result<Option<([u8; N], usize)>, IntegrityError> {
     use std::io::Read as _;
     let Some(mut file) = self.open_read_only(rel)? else { return Ok(None) };
     let (mut buf, mut len) = ([0u8; N], 0usize);
@@ -201,7 +201,7 @@ impl PosixRoot {
     Ok(Some((buf, len)))
   }
 
-  pub(crate) fn open_wal_file(&self, rel: &Path, create: bool) -> Result<Option<fs::File>, IntegrityError> {
+  pub(in crate::transparency) fn open_wal_file(&self, rel: &Path, create: bool) -> Result<Option<fs::File>, IntegrityError> {
     let (parent, leaf) = self.split_parent_leaf(rel)?;
     let opts = SafeOpenOptions { read: true, write: true, create, ..SafeOpenOptions::default() };
     let open_in = |d: &CapDir| match open_leaf_nofollow_in_dir(d, leaf, opts) {
