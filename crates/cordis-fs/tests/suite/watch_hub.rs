@@ -1586,3 +1586,55 @@ async fn linux_pending_queue_pruned_on_unwatch_downgrade_and_subtree_removal() {
   w_sibling.dispose();
   wait_for_watcher_threads(0).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfined_follow_symlinks_seeds_sibling_alias_and_blocks_cycles() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-sibling-alias-cycles");
+  dir.create_dir("root/real/leaf");
+  dir.create_dir("root/cyc_a/inner");
+  dir.create_dir("root/cyc_b/inner");
+  std::os::unix::fs::symlink(dir.join("root/real"), dir.join("root/alias")).unwrap();
+  std::os::unix::fs::symlink(dir.join("root/real"), dir.join("root/real/self_loop")).unwrap();
+  std::os::unix::fs::symlink(dir.join("root/cyc_b"), dir.join("root/cyc_a/to_b")).unwrap();
+  std::os::unix::fs::symlink(dir.join("root/cyc_a"), dir.join("root/cyc_b/to_a")).unwrap();
+
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "root/"), opts).await;
+
+  // Removing real/leaf must be classified as RemoveDir on both real/leaf and alias/leaf
+  // (verifying both sibling paths were seeded in known_dirs rather than dropping the second).
+  std::fs::remove_dir(dir.join("root/real/leaf")).unwrap();
+  std::fs::remove_dir(dir.join("root/cyc_a/inner")).unwrap();
+
+  let (mut saw_real_rm, mut saw_alias_rm, mut saw_cyc_rm) = (false, false, false);
+  let mut misclassified = Vec::new();
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(saw_real_rm && saw_alias_rm && saw_cyc_rm) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let Ok(Some(ev)) = tokio::time::timeout(rem, wh.rx.recv()).await else { break };
+    let s = ev.url.as_str();
+    if ev.kind == WatchEventKind::Remove && (s.ends_with("/root/real/leaf") || s.ends_with("/root/alias/leaf") || s.ends_with("/root/cyc_a/inner")) {
+      misclassified.push((ev.kind, s.to_owned()));
+    }
+    if ev.kind == WatchEventKind::RemoveDir {
+      if s.ends_with("/root/real/leaf/") {
+        saw_real_rm = true;
+      } else if s.ends_with("/root/alias/leaf/") {
+        saw_alias_rm = true;
+      } else if s.ends_with("/root/cyc_a/inner/") {
+        saw_cyc_rm = true;
+      }
+    }
+  }
+  assert!(misclassified.is_empty(), "expected RemoveDir (not Remove) for seeded sibling alias dirs: {misclassified:?}");
+  assert!(saw_real_rm && saw_alias_rm && saw_cyc_rm, "expected RemoveDir for real/leaf, alias/leaf, and cyc_a/inner (real={saw_real_rm}, alias={saw_alias_rm}, cyc={saw_cyc_rm})");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_for_watcher_threads(0).await;
+}

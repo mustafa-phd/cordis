@@ -5547,3 +5547,37 @@ async fn local_walk_gitignore_trailing_globstar_descendants_and_negation() {
     }
   }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_symlink_validation_fails_closed_on_eacces_and_preserves_dangling_targets() {
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+  let dir = TestDir::new("confined-symlink-eacces");
+  let outside = TestDir::new("confined-symlink-eacces-outside");
+  let secret = outside.write("secret.txt", "top-secret");
+  dir.mkdir("locked");
+  dir.symlink(&secret, "locked/escape");
+
+  let locked_path = dir.join("locked");
+  let is_root = std::fs::metadata(&locked_path).unwrap().uid() == 0;
+  if is_root {
+    run_unprivileged_self_test("local_and_security::confined_symlink_validation_fails_closed_on_eacces_and_preserves_dangling_targets");
+    return;
+  }
+
+  let fs = confined_local_fs(&dir.url(""), FsPermissionSet::ALL);
+
+  // Valid dangling symlink inside confine_root remains allowed, while escaping dangling symlink is denied.
+  fs.symlink("nonexistent/future.txt", dir.url("good_dangling")).await.unwrap();
+  assert_err!(fs.symlink("nonexistent/../../outside.txt", dir.url("bad_dangling")).await, InterceptDenied);
+
+  // With locked/ chmod 0o000, open_dir_step fails with EACCES: validation MUST fail closed
+  // instead of entering missing_depth = 1 and skipping validation of `locked/escape`.
+  std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let res = fs.symlink("locked/escape", dir.url("via_locked")).await;
+  std::fs::set_permissions(&locked_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+  let err = res.expect_err("EACCES on intermediate dir must fail closed during symlink validation");
+  assert_eq!(err.code, FsErrorCode::PermissionDenied);
+}

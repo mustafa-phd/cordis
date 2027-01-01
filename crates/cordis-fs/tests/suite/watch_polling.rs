@@ -1214,3 +1214,174 @@ async fn confined_poll_overlapping_confine_roots_refcount_and_rescan() {
   #[cfg(target_os = "linux")]
   wait_until("confined poll thread shutdown after overlap test", || async { count_poll_threads() == 0 }).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_sibling_symlink_alias_and_multi_hop_cycles() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-alias-cycles");
+  dir.mkdir("confined/real/sub");
+  dir.mkdir("confined/cyc_a");
+  dir.mkdir("confined/cyc_b");
+  dir.symlink(std::path::Path::new("real"), "confined/alias");
+  dir.symlink(std::path::Path::new("."), "confined/real/self_loop");
+  dir.symlink(std::path::Path::new("../cyc_b"), "confined/cyc_a/to_b");
+  dir.symlink(std::path::Path::new("../cyc_a"), "confined/cyc_b/to_a");
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  dir.write("confined/real/sub/hello.txt", "hi");
+  dir.write("confined/cyc_a/ping.txt", "pong");
+
+  let (mut saw_real, mut saw_alias, mut saw_cyc_a, mut saw_cyc_b_alias) = (false, false, false, false);
+  let mut phantom = Vec::new();
+  let got_all = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |_| {},
+    |e| {
+      let s = e.url.as_str();
+      if s.contains("/self_loop") || s.contains("/to_b/to_a") || s.contains("/to_a/to_b") {
+        phantom.push(s.to_owned());
+      }
+      if e.kind == WatchEventKind::Create {
+        if s.ends_with("/confined/real/sub/hello.txt") {
+          saw_real = true;
+        } else if s.ends_with("/confined/alias/sub/hello.txt") {
+          saw_alias = true;
+        } else if s.ends_with("/confined/cyc_a/ping.txt") {
+          saw_cyc_a = true;
+        } else if s.ends_with("/confined/cyc_b/to_a/ping.txt") {
+          saw_cyc_b_alias = true;
+        }
+      }
+      saw_real && saw_alias && saw_cyc_a && saw_cyc_b_alias
+    },
+  )
+  .await;
+  assert!(got_all.is_some(), "expected events on both real and sibling alias paths (saw_real={saw_real}, saw_alias={saw_alias}, saw_cyc_a={saw_cyc_a}, saw_cyc_b_alias={saw_cyc_b_alias})");
+  assert!(phantom.is_empty(), "must not emit phantom cycle events: {phantom:?}");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after alias test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_follow_confined_watches_across_confined_symlinks_and_blocks_escape() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("linux-follow-confined-pinned");
+  let outside = TestDir::new("linux-follow-confined-outside");
+  dir.mkdir("confined/target/nested");
+  dir.symlink(std::path::Path::new("target"), "confined/link_dir");
+  dir.symlink(outside.path(), "confined/escape_dir");
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  dir.write("confined/target/nested/inside.txt", "ok");
+  let (mut saw_target, mut saw_link) = (false, false);
+  let got_both = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |_| {},
+    |e| {
+      if e.kind == WatchEventKind::Create {
+        if e.url.as_str().ends_with("/confined/target/nested/inside.txt") {
+          saw_target = true;
+        } else if e.url.as_str().ends_with("/confined/link_dir/nested/inside.txt") {
+          saw_link = true;
+        }
+      }
+      saw_target && saw_link
+    },
+  )
+  .await;
+  assert!(got_both.is_some(), "expected Linux FollowConfined events through confined symlink (saw_target={saw_target}, saw_link={saw_link})");
+
+  outside.write("secret.txt", "nope");
+  dir.write("confined/fence.txt", "done");
+  let mut saw_escape = false;
+  let got_fence = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.url.as_str().contains("secret.txt") || e.url.as_str().contains("escape_dir") {
+        saw_escape = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/confined/fence.txt"),
+  )
+  .await;
+  assert!(got_fence.is_some(), "expected fence.txt Create event");
+  assert!(!saw_escape, "FollowConfined must never emit events from escaping symlink target");
+
+  wh.dispose();
+}
+
+#[tokio::test]
+async fn confined_poll_hash_cap_skips_oversized_file_hashing_but_keeps_mtime_fallback() {
+  use cordis_fs::local::watcher::MAX_POLL_HASH_BYTES;
+  use std::io::{Seek, SeekFrom, Write};
+
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-hash-cap");
+  dir.mkdir("confined");
+  let small_path = dir.write("confined/small.bin", "aaaaaaaaaaaaaaaa");
+  let large_path = dir.join("confined/large.bin");
+  {
+    let f = std::fs::File::create(&large_path).unwrap();
+    f.set_len(MAX_POLL_HASH_BYTES + 1).unwrap();
+  }
+  let small_mtime = std::fs::metadata(&small_path).unwrap().modified().unwrap();
+  let large_mtime = std::fs::metadata(&large_path).unwrap().modified().unwrap();
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents: true, follow_symlinks: true, ..Default::default() };
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  // Mutate both files in-place with identical length and restored mtime.
+  {
+    let mut f = std::fs::OpenOptions::new().write(true).open(&large_path).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(&[0x5a]).unwrap();
+    f.set_modified(large_mtime).unwrap();
+  }
+  {
+    let mut f = std::fs::OpenOptions::new().write(true).open(&small_path).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(b"bbbbbbbbbbbbbbbb").unwrap();
+    f.set_modified(small_mtime).unwrap();
+  }
+
+  // Small file must emit Modify via content hash; oversized file must skip hashing (no Modify).
+  let mut saw_large_same_mtime = false;
+  let got_small = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      if e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/confined/large.bin") {
+        saw_large_same_mtime = true;
+      }
+    },
+    |e| e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/confined/small.bin"),
+  )
+  .await;
+  assert!(got_small.is_some(), "expected compare_contents Modify on small.bin with same mtime/len");
+  assert!(!saw_large_same_mtime, "oversized file > MAX_POLL_HASH_BYTES must skip content hashing");
+
+  // Bumping mtime on the oversized file must still trigger Modify via metadata comparison.
+  bump_mtime(&fs, &dir.url("confined/large.bin"), 2_000).await;
+  wh.expect(WatchEventKind::Modify, "/confined/large.bin").await;
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after hash cap test", || async { count_poll_threads() == 0 }).await;
+}

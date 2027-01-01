@@ -1,6 +1,8 @@
 //! Reference-counted OS watch table with O(1) exact lookups and O(depth + D) trie descendant reassertion.
 
 #[cfg(target_os = "linux")]
+use crate::local::confinement::proc_fd_cstr;
+#[cfg(target_os = "linux")]
 use crate::local::linux_inotify::{InotifyInitError, InotifyStep, InotifyThread, assemble_event_path, run_inotify_loop};
 use crate::local::{
   confinement::{CapDir, open_dir_nofollow, open_file_nofollow, resolve_rel_in_dir},
@@ -8,6 +10,8 @@ use crate::local::{
 };
 #[cfg(target_os = "linux")]
 use cordis_core::lock::{read, write};
+#[cfg(target_os = "linux")]
+use cordis_integrity::fs_confinement::open_dir_step;
 #[cfg(target_os = "linux")]
 use notify::event::Flag;
 use notify::event::{CreateKind, DataChange, MetadataKind};
@@ -107,10 +111,24 @@ fn resolve_confined_in_cap(root_cap: &CapDir, canon_root: &Path, path: &Path) ->
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_confined_dir_path(canon_root: &Path, path: &Path) -> Option<PathBuf> {
+fn open_confined_dir(canon_root: &Path, path: &Path) -> Option<(PathBuf, CapDir)> {
   let root_cap = open_dir_nofollow(canon_root).ok()?;
-  let (canon_target, meta) = resolve_confined_in_cap(&root_cap, canon_root, path)?;
-  meta.is_dir().then_some(canon_target)
+  let rel = path.strip_prefix(canon_root).ok()?;
+  if rel.as_os_str().is_empty() {
+    return Some((canon_root.to_path_buf(), root_cap));
+  }
+  let Ok(url) = Url::parse("file:///") else { return None };
+  let resolved = resolve_rel_in_dir(&root_cap, canon_root, canon_root, rel, false, &url, false).ok()?;
+  if resolved.rel.as_os_str().is_empty() {
+    return Some((canon_root.to_path_buf(), root_cap));
+  }
+  if !resolved.meta.as_ref().is_some_and(cap_std::fs::Metadata::is_dir) {
+    return None;
+  }
+  let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
+  let leaf = resolved.rel.file_name()?;
+  let dir = open_dir_step(base, leaf, false).ok()?;
+  Some((canon_root.join(&resolved.rel), dir))
 }
 
 #[cfg(target_os = "linux")]
@@ -917,8 +935,10 @@ impl OsWatchTable {
     let wd = match self.mode {
       NativeMode::FollowConfined => {
         let canon_root = confine_root.ok_or(Errno::ACCESS)?;
-        let target = resolve_confined_dir_path(canon_root, path).ok_or(Errno::ACCESS)?;
-        inotify::add_watch(&*self.thread.fd, &target, LINUX_WATCH_FLAGS)?
+        let (_canon_target, dir) = open_confined_dir(canon_root, path).ok_or(Errno::ACCESS)?;
+        let mut fd_buf = [0u8; 32];
+        let fd_path = proc_fd_cstr(&dir, &mut fd_buf).ok_or(Errno::ACCESS)?;
+        inotify::add_watch(&*self.thread.fd, fd_path, LINUX_WATCH_FLAGS_FOLLOW)?
       }
       NativeMode::FollowUnconfined => inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS_FOLLOW)?,
       NativeMode::NoFollow => inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS)?,
@@ -1078,8 +1098,7 @@ impl OsWatchTable {
         let Some(canon_root) = confine_root else {
           return Err(errno_to_notify(Errno::ACCESS, None));
         };
-        let target = resolve_confined_dir_path(canon_root, root).ok_or_else(|| notify::Error::new(notify::ErrorKind::PathNotFound))?;
-        let _ = open_dir_nofollow(&target).map_err(map_open_err)?;
+        let _ = open_confined_dir(canon_root, root).ok_or_else(|| notify::Error::new(notify::ErrorKind::PathNotFound))?;
       }
       NativeMode::FollowUnconfined => {
         let _ = std::fs::read_dir(root).map_err(map_open_err)?;
@@ -1194,7 +1213,7 @@ impl OsWatchTable {
       }
       NativeMode::FollowConfined => {
         let Some(canon_root) = self.refs.confine_root_for(p) else { return false };
-        resolve_confined_dir_path(&canon_root, p).is_some_and(|canon| canon == p || !p.starts_with(&canon))
+        open_confined_dir(&canon_root, p).is_some_and(|(canon, _)| canon == p || !p.starts_with(&canon))
       }
     }
   }
@@ -1550,22 +1569,38 @@ struct ConfinedPollState {
   watches: FastHashMap<PathBuf, ConfinedPollWatch>,
 }
 
+pub const MAX_POLL_HASH_BYTES: u64 = 4 * 1024 * 1024;
+
 fn hash_file_nofollow(path: &Path, hasher_state: &RandomState) -> Option<u64> {
-  let mut file = open_file_nofollow(path, SafeOpenOptions::read_only()).ok()?;
-  if !file.metadata().ok()?.is_file() {
+  let file = open_file_nofollow(path, SafeOpenOptions::read_only()).ok()?;
+  let meta = file.metadata().ok()?;
+  if !meta.is_file() || meta.len() > MAX_POLL_HASH_BYTES {
     return None;
   }
+  let mut limited = file.take(MAX_POLL_HASH_BYTES + 1);
   let mut hasher = hasher_state.build_hasher();
   let mut buf = [0u8; 4096];
+  let mut total = 0u64;
   loop {
-    match file.read(&mut buf) {
+    match limited.read(&mut buf) {
       Ok(0) => break,
-      Ok(n) => hasher.write(&buf[..n]),
+      Ok(n) => {
+        total += n as u64;
+        if total > MAX_POLL_HASH_BYTES {
+          return None;
+        }
+        hasher.write(&buf[..n]);
+      }
       Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
       Err(_) => return None,
     }
   }
   Some(hasher.finish())
+}
+
+enum ScanFrame {
+  Enter(PathBuf, PathBuf, usize),
+  Exit(PathBuf),
 }
 
 fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> FastHashMap<PathBuf, ConfinedPathData> {
@@ -1591,10 +1626,27 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
     return out;
   }
   let max_depth = if recursive { usize::MAX } else { 1 };
-  let mut visited = FastHashSet::default();
-  visited.insert(canon_start.clone());
-  let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(root.to_path_buf(), canon_start, 0)];
-  while let Some((logical_dir, canon_dir, depth)) = stack.pop() {
+  let mut active_ancestors = FastHashSet::default();
+  let mut scanned_dirs = 0usize;
+  let mut stack = vec![ScanFrame::Enter(root.to_path_buf(), canon_start, 0)];
+  while let Some(frame) = stack.pop() {
+    let (logical_dir, canon_dir, depth) = match frame {
+      ScanFrame::Exit(canon_dir) => {
+        active_ancestors.remove(&canon_dir);
+        continue;
+      }
+      ScanFrame::Enter(logical_dir, canon_dir, depth) => {
+        if scanned_dirs >= MAX_KNOWN_DIRS {
+          break;
+        }
+        if !active_ancestors.insert(canon_dir.clone()) {
+          continue;
+        }
+        scanned_dirs += 1;
+        stack.push(ScanFrame::Exit(canon_dir.clone()));
+        (logical_dir, canon_dir, depth)
+      }
+    };
     out.insert(logical_dir.clone(), ConfinedPathData { mtime: None, len: 0, hash: None });
     if depth >= max_depth {
       continue;
@@ -1609,11 +1661,9 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
           continue;
         };
         if target_meta.is_dir() {
-          if !child_logical.starts_with(&canon_target) {
+          if !active_ancestors.contains(&canon_target) && !child_logical.starts_with(&canon_target) {
             if depth + 1 < max_depth {
-              if visited.insert(canon_target.clone()) {
-                stack.push((child_logical, canon_target, depth + 1));
-              }
+              stack.push(ScanFrame::Enter(child_logical, canon_target, depth + 1));
             } else {
               out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
             }
@@ -1624,12 +1674,12 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
         }
       } else if ft.is_dir() {
         let child_canon = canon_dir.join(entry.file_name());
-        if depth + 1 < max_depth {
-          if visited.insert(child_canon.clone()) {
-            stack.push((child_logical, child_canon, depth + 1));
+        if !active_ancestors.contains(&child_canon) {
+          if depth + 1 < max_depth {
+            stack.push(ScanFrame::Enter(child_logical, child_canon, depth + 1));
+          } else {
+            out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
           }
-        } else {
-          out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
         }
       } else if ft.is_file()
         && let Ok(meta) = entry.metadata()

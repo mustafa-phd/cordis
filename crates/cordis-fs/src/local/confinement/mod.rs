@@ -107,7 +107,7 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_fd_cstr<'a>(dir: &CapDir, buf: &'a mut [u8; 32]) -> Option<&'a CStr> {
+pub(in crate::local) fn proc_fd_cstr<'a>(dir: &CapDir, buf: &'a mut [u8; 32]) -> Option<&'a CStr> {
   use std::os::fd::{AsFd as _, AsRawFd as _};
   const PREFIX: &[u8] = b"/proc/self/fd/";
   let fd = dir.as_fd().as_raw_fd();
