@@ -37,7 +37,8 @@ pub fn format_capability_denial_with_source(plugin: Option<&str>, kind: &str, ta
       | "allowed_variables"
       | "allowed_provides"
       | "allowed_blob_containers"
-      | "allowed_messaging_topics" => {
+      | "allowed_messaging_topics"
+      | "allowed_sql_databases" => {
         format!("grant via `WasmPluginLoader::with_{field}`")
       }
       "fs_root" => "configure via `WasmPluginLoader::with_fs_root`".into(),
@@ -65,6 +66,7 @@ pub struct WasmCapabilitySet {
   pub(super) allowed_provides: CapStringSet,
   pub(super) allowed_blob_containers: CapStringSet,
   pub(super) allowed_messaging_topics: Arc<MessagingTopicMatcher>,
+  pub(super) allowed_sql_databases: CapStringSet,
 }
 
 impl CapStringSet {
@@ -134,9 +136,12 @@ impl WasmCapabilitySet {
   pub fn is_empty(&self) -> bool {
     self.allowed_outbound_hosts.is_empty()
       && self.allowed_messaging_topics.is_empty()
-      && [&self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers]
-        .iter()
-        .all(|s| s.is_empty())
+      && [
+        &self.allowed_inject, &self.allowed_events, &self.allowed_env, &self.allowed_kv_stores, &self.allowed_variables, &self.allowed_provides, &self.allowed_blob_containers,
+        &self.allowed_sql_databases,
+      ]
+      .iter()
+      .all(|s| s.is_empty())
   }
   pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
     self.clamp_to_policy_for_plugin(policy, "", trust_verified)
@@ -155,6 +160,7 @@ impl WasmCapabilitySet {
       allowed_provides: f(&self.allowed_provides, &other.allowed_provides),
       allowed_blob_containers: f(&self.allowed_blob_containers, &other.allowed_blob_containers),
       allowed_messaging_topics: topics,
+      allowed_sql_databases: f(&self.allowed_sql_databases, &other.allowed_sql_databases),
     }
   }
   pub fn from_manifest(m: &WasmPluginManifest) -> Result<Self, WasmHostError> {
@@ -168,6 +174,7 @@ impl WasmCapabilitySet {
       allowed_provides: CapStringSet::from_hash_set(m.allowed_provides.clone()),
       allowed_blob_containers: CapStringSet::from_hash_set(m.allowed_blob_containers.clone()),
       allowed_messaging_topics: Arc::new(MessagingTopicMatcher::compile(m.allowed_messaging_topics.iter().map(String::as_str))?),
+      allowed_sql_databases: CapStringSet::from_hash_set(m.allowed_sql_databases.clone()),
     })
   }
   pub fn clamp_to(&self, ceiling: &Self) -> Self {
@@ -207,6 +214,7 @@ impl WasmCapabilitySet {
     with_allowed_variables, allowed_variables => allowed_variables;
     with_allowed_provides, allowed_provides => allowed_provides;
     with_allowed_blob_containers, allowed_blob_containers => allowed_blob_containers;
+    with_allowed_sql_databases, allowed_sql_databases => allowed_sql_databases;
   }
   pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, hosts: I) -> Result<Self, WasmHostError> {
     let pats: Vec<S> = hosts.into_iter().collect();

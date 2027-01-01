@@ -383,11 +383,8 @@ impl MessagingSubscription {
   pub fn queue_group(&self) -> Option<&str> {
     self.queue_group.as_deref()
   }
-  pub fn unsubscribe(mut self) {
-    if self.active {
-      self.active = false;
-      lock(&self.registry).remove_subscription(&self.snapshot, &self.topic, self.queue_group.as_deref(), self.id, self.kind);
-    }
+  pub fn unsubscribe(self) {
+    drop(self);
   }
 }
 
@@ -433,61 +430,62 @@ impl MemoryMessagingBackend {
     validate_queue_group(queue_group).map_err(MessagingError::InvalidData)
   }
 
+  fn new_active_sub(&self, topic: String, queue_group: Option<String>, id: u64, kind: SubscriptionKind) -> MessagingSubscription {
+    MessagingSubscription { registry: Arc::clone(&self.registry), snapshot: Arc::clone(&self.snapshot), topic, queue_group, id, kind, active: true }
+  }
+
+  fn insert_into_trie<T>(trie: &mut TopicTrie<TopicBucket<T>>, cursors: &mut FxHashMap<String, (Arc<AtomicUsize>, usize)>, topic: &str, queue_group: Option<&str>, id: u64, item: T) {
+    let group_entry = queue_group.map(|g| (g, acquire_group_cursor(cursors, g)));
+    trie.get_or_insert_with(topic, TopicBucket::default).insert(id, group_entry, item);
+  }
+
   fn insert_pubsub(&self, topic: String, queue_group: Option<String>, subscriber: PubSubSubscriber) -> MessagingSubscription {
     let mut guard = lock(&self.registry);
     let id = guard.alloc_id();
-    let group_entry = queue_group.as_deref().map(|g| {
-      let cursor = acquire_group_cursor(&mut guard.pubsub_group_cursors, g);
-      (g, cursor)
-    });
-    guard.pubsub.get_or_insert_with(&topic, TopicBucket::default).insert(id, group_entry, subscriber);
+    let RoutingRegistry { pubsub, pubsub_group_cursors, .. } = &mut *guard;
+    Self::insert_into_trie(pubsub, pubsub_group_cursors, &topic, queue_group.as_deref(), id, subscriber);
     guard.publish_snapshot(&self.snapshot, true, false);
-    MessagingSubscription { registry: Arc::clone(&self.registry), snapshot: Arc::clone(&self.snapshot), topic, queue_group, id, kind: SubscriptionKind::PubSub, active: true }
+    self.new_active_sub(topic, queue_group, id, SubscriptionKind::PubSub)
   }
 
   fn insert_request_handler(&self, topic: String, queue_group: Option<String>, handler: AsyncRequestHandler) -> MessagingSubscription {
     let mut guard = lock(&self.registry);
     let id = guard.alloc_id();
-    let group_entry = queue_group.as_deref().map(|g| {
-      let cursor = acquire_group_cursor(&mut guard.request_group_cursors, g);
-      (g, cursor)
-    });
-    guard.request_handlers.get_or_insert_with(&topic, TopicBucket::default).insert(id, group_entry, handler);
+    let RoutingRegistry { request_handlers, request_group_cursors, .. } = &mut *guard;
+    Self::insert_into_trie(request_handlers, request_group_cursors, &topic, queue_group.as_deref(), id, handler);
     guard.publish_snapshot(&self.snapshot, false, true);
-    MessagingSubscription { registry: Arc::clone(&self.registry), snapshot: Arc::clone(&self.snapshot), topic, queue_group, id, kind: SubscriptionKind::Request, active: true }
+    self.new_active_sub(topic, queue_group, id, SubscriptionKind::Request)
   }
 
   fn insert_plugin(&self, topic: String, queue_group: Option<String>, handle: WasmPluginHandle) -> MessagingSubscription {
-    let pub_handle = handle.clone();
-    let req_handle = handle;
+    let (pub_handle, req_handle) = (handle.clone(), handle);
     let mut guard = lock(&self.registry);
     let id = guard.alloc_id();
-    let pub_group = queue_group.as_deref().map(|g| {
-      let cursor = acquire_group_cursor(&mut guard.pubsub_group_cursors, g);
-      (g, cursor)
-    });
-    let req_group = queue_group.as_deref().map(|g| {
-      let cursor = acquire_group_cursor(&mut guard.request_group_cursors, g);
-      (g, cursor)
-    });
-    guard.pubsub.get_or_insert_with(&topic, TopicBucket::default).insert(
+    let RoutingRegistry { pubsub, pubsub_group_cursors, request_handlers, request_group_cursors, .. } = &mut *guard;
+    Self::insert_into_trie(
+      pubsub,
+      pubsub_group_cursors,
+      &topic,
+      queue_group.as_deref(),
       id,
-      pub_group,
       PubSubSubscriber::Handler(Arc::new(move |msg| {
         let h = pub_handle.clone();
         Box::pin(async move { h.handle_wasi_messaging_message(msg).await.map(|_| ()).map_err(|e| MessagingError::Other(e.to_string())) })
       })),
     );
-    guard.request_handlers.get_or_insert_with(&topic, TopicBucket::default).insert(
+    Self::insert_into_trie(
+      request_handlers,
+      request_group_cursors,
+      &topic,
+      queue_group.as_deref(),
       id,
-      req_group,
       Arc::new(move |msg| {
         let h = req_handle.clone();
         Box::pin(async move { h.handle_wasi_messaging_message(msg).await.map_err(|e| MessagingError::Other(e.to_string())) })
       }),
     );
     guard.publish_snapshot(&self.snapshot, true, true);
-    MessagingSubscription { registry: Arc::clone(&self.registry), snapshot: Arc::clone(&self.snapshot), topic, queue_group, id, kind: SubscriptionKind::Both, active: true }
+    self.new_active_sub(topic, queue_group, id, SubscriptionKind::Both)
   }
 
   /// Subscribes a bounded Tokio channel to `topic` (exact or NATS wildcard pattern) for published messages.

@@ -55,6 +55,9 @@ mod wasi_messaging;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/wasi_sockets.rs"]
 mod wasi_sockets;
+#[cfg(all(feature = "host", feature = "wasi-cloud", not(target_arch = "wasm32")))]
+#[path = "suite/wasi_sql.rs"]
+mod wasi_sql;
 mod wire_roundtrips {
   use cordis_package_wasm::wire::HostLogLevel;
   use cordis_package_wasm::wire::codec::{DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded, decode_bounded_with_depth, encode, encode_bounded};

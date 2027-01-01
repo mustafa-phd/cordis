@@ -1,4 +1,4 @@
-//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:blobstore`, `wasi:messaging`) guest wrappers.
+//! Ergonomic WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:blobstore`, `wasi:messaging`, `cordis:sql`) guest wrappers.
 use alloc::{string::String, string::ToString, vec::Vec};
 use cordis_package_wasm::wire::codec::{GuestError, decode, encode};
 use core::fmt;
@@ -496,45 +496,32 @@ pub mod tracing {
     pub dropped_events: u32,
     pub dropped_links: u32,
   }
+  macro_rules! span_setters {
+    ($($fn:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
+      $(pub fn $fn(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
+    };
+  }
+  macro_rules! span_pushers {
+    ($($fn:ident($($arg:ident: $ty:ty),+) => $field:ident.push($val:expr);)*) => {
+      $(pub fn $fn(mut self, $($arg: $ty),+) -> Self { self.$field.push($val); self })*
+    };
+  }
   impl SpanData {
     pub fn new(name: impl Into<String>, span_context: SpanContext) -> Self {
       Self { name: name.into(), span_context, ..Self::default() }
     }
-    pub fn with_parent_span_id(mut self, parent_span_id: impl Into<String>) -> Self {
-      self.parent_span_id = parent_span_id.into();
-      self
+    span_setters! {
+      with_parent_span_id(parent_span_id: impl Into<String>) => parent_span_id = parent_span_id.into();
+      with_kind(kind: SpanKind) => span_kind = kind;
+      with_start_time(start_time: Datetime) => start_time = start_time;
+      with_end_time(end_time: Datetime) => end_time = end_time;
+      with_status(status: SpanStatus) => status = status;
+      with_scope(scope: InstrumentationScope) => instrumentation_scope = scope;
     }
-    pub fn with_kind(mut self, kind: SpanKind) -> Self {
-      self.span_kind = kind;
-      self
-    }
-    pub fn with_start_time(mut self, start_time: Datetime) -> Self {
-      self.start_time = start_time;
-      self
-    }
-    pub fn with_end_time(mut self, end_time: Datetime) -> Self {
-      self.end_time = end_time;
-      self
-    }
-    pub fn with_attribute(mut self, key: impl Into<String>, value: impl AsRef<str>) -> Self {
-      self.attributes.push(KeyValue::new(key, value));
-      self
-    }
-    pub fn with_attribute_kv(mut self, kv: KeyValue) -> Self {
-      self.attributes.push(kv);
-      self
-    }
-    pub fn with_event(mut self, event: SpanEvent) -> Self {
-      self.events.push(event);
-      self
-    }
-    pub fn with_status(mut self, status: SpanStatus) -> Self {
-      self.status = status;
-      self
-    }
-    pub fn with_scope(mut self, scope: InstrumentationScope) -> Self {
-      self.instrumentation_scope = scope;
-      self
+    span_pushers! {
+      with_attribute(key: impl Into<String>, value: impl AsRef<str>) => attributes.push(KeyValue::new(key, value));
+      with_attribute_kv(kv: KeyValue) => attributes.push(kv);
+      with_event(event: SpanEvent) => events.push(event);
     }
   }
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
@@ -625,6 +612,14 @@ pub mod tracing {
     end_time_overridden: bool,
     ended: bool,
   }
+  macro_rules! span_guard_mutators {
+    ($($fn:ident($($arg:ident: $ty:ty),+) => $field:ident.$op:ident($val:expr);)*) => {
+      $(pub fn $fn(&mut self, $($arg: $ty),+) -> &mut Self { self.data.$field.$op($val); self })*
+    };
+    (set $($fn:ident($arg:ident: $ty:ty) => $field:ident;)*) => {
+      $(pub fn $fn(&mut self, $arg: $ty) -> &mut Self { self.data.$field = $arg; self })*
+    };
+  }
   impl SpanGuard {
     pub fn start(mut data: SpanData) -> Self {
       if data.start_time == Datetime::default() {
@@ -637,29 +632,16 @@ pub mod tracing {
     pub fn data(&self) -> &SpanData {
       &self.data
     }
-    pub fn set_attribute(&mut self, key: impl Into<String>, value: impl AsRef<str>) -> &mut Self {
-      self.data.attributes.push(KeyValue::new(key, value));
-      self
+    span_guard_mutators! {
+      set_attribute(key: impl Into<String>, value: impl AsRef<str>) => attributes.push(KeyValue::new(key, value));
+      set_attribute_kv(kv: KeyValue) => attributes.push(kv);
+      add_event(event: SpanEvent) => events.push(event);
     }
-    pub fn set_attribute_kv(&mut self, kv: KeyValue) -> &mut Self {
-      self.data.attributes.push(kv);
-      self
-    }
-    pub fn add_event(&mut self, event: SpanEvent) -> &mut Self {
-      self.data.events.push(event);
-      self
-    }
-    pub fn set_status(&mut self, status: SpanStatus) -> &mut Self {
-      self.data.status = status;
-      self
-    }
-    pub fn set_kind(&mut self, kind: SpanKind) -> &mut Self {
-      self.data.span_kind = kind;
-      self
-    }
-    pub fn set_start_time(&mut self, start_time: Datetime) -> &mut Self {
-      self.data.start_time = start_time;
-      self
+    span_guard_mutators! {
+      set
+      set_status(status: SpanStatus) => status;
+      set_kind(kind: SpanKind) => span_kind;
+      set_start_time(start_time: Datetime) => start_time;
     }
     pub fn set_end_time(&mut self, end_time: Datetime) -> &mut Self {
       self.data.end_time = end_time;
@@ -1702,4 +1684,212 @@ macro_rules! messaging_handler {
     }
     $crate::__export_wasi_messaging_guest!($name, "messaging_handler!");
   };
+}
+
+/// Portable relational SQL (`cordis:sql/{types,store}@0.1.0`) guest wrapper.
+pub mod sql {
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  use super::wit::cordis::sql::{store as wit_store, store as wit_ty};
+  use super::*;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum SqlError {
+    AccessDenied(String),
+    InvalidQuery(String),
+    Timeout,
+    Connection(String),
+    LimitExceeded(String),
+    Other(String),
+  }
+
+  impl_err!(SqlError, |s, f| match s {
+    Self::AccessDenied(m) => write!(f, "sql access denied: {m}"),
+    Self::InvalidQuery(m) => write!(f, "invalid sql query: {m}"),
+    Self::Timeout => f.write_str("sql query timed out"),
+    Self::Connection(m) => write!(f, "sql connection error: {m}"),
+    Self::LimitExceeded(m) => write!(f, "sql limit exceeded: {m}"),
+    Self::Other(m) => f.write_str(m),
+  });
+
+  #[derive(Debug, Clone, PartialEq)]
+  pub enum SqlValue {
+    Null,
+    Bool(bool),
+    S64(i64),
+    F64(f64),
+    Text(String),
+    Blob(Vec<u8>),
+  }
+
+  impl From<bool> for SqlValue {
+    fn from(v: bool) -> Self {
+      Self::Bool(v)
+    }
+  }
+  impl From<i64> for SqlValue {
+    fn from(v: i64) -> Self {
+      Self::S64(v)
+    }
+  }
+  impl From<f64> for SqlValue {
+    fn from(v: f64) -> Self {
+      Self::F64(v)
+    }
+  }
+  impl From<String> for SqlValue {
+    fn from(v: String) -> Self {
+      Self::Text(v)
+    }
+  }
+  impl From<&str> for SqlValue {
+    fn from(v: &str) -> Self {
+      Self::Text(String::from(v))
+    }
+  }
+  impl From<Vec<u8>> for SqlValue {
+    fn from(v: Vec<u8>) -> Self {
+      Self::Blob(v)
+    }
+  }
+  impl From<&[u8]> for SqlValue {
+    fn from(v: &[u8]) -> Self {
+      Self::Blob(v.to_vec())
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SqlColumn {
+    pub name: String,
+    pub type_name: String,
+  }
+
+  #[derive(Debug, Clone, Default, PartialEq)]
+  pub struct SqlRowSet {
+    pub columns: Vec<SqlColumn>,
+    pub rows: Vec<Vec<SqlValue>>,
+  }
+
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+  pub struct SqlExecuteResult {
+    pub rows_affected: u64,
+    pub last_insert_id: Option<i64>,
+  }
+
+  #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+  fn unsup() -> SqlError {
+    SqlError::Other(String::from("cordis:sql requires wasm32 with the `wasi-cloud` feature"))
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn map_err(err: wit_ty::Error) -> SqlError {
+    match err {
+      wit_ty::Error::AccessDenied(m) => SqlError::AccessDenied(m),
+      wit_ty::Error::InvalidQuery(m) => SqlError::InvalidQuery(m),
+      wit_ty::Error::Timeout => SqlError::Timeout,
+      wit_ty::Error::Connection(m) => SqlError::Connection(m),
+      wit_ty::Error::LimitExceeded(m) => SqlError::LimitExceeded(m),
+      wit_ty::Error::Other(m) => SqlError::Other(m),
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn to_wit_params<'a>(params: &'a [SqlValue]) -> Vec<wit_ty::SqlValueParam<'a>> {
+    params
+      .iter()
+      .map(|v| match v {
+        SqlValue::Null => wit_ty::SqlValueParam::Null,
+        SqlValue::Bool(b) => wit_ty::SqlValueParam::Bool(*b),
+        SqlValue::S64(i) => wit_ty::SqlValueParam::S64(*i),
+        SqlValue::F64(f) => wit_ty::SqlValueParam::F64(*f),
+        SqlValue::Text(s) => wit_ty::SqlValueParam::Text(s.as_str()),
+        SqlValue::Blob(b) => wit_ty::SqlValueParam::Blob(b.as_slice()),
+      })
+      .collect()
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn from_wit_row_set(rs: wit_ty::RowSet) -> SqlRowSet {
+    SqlRowSet {
+      columns: rs.columns.into_iter().map(|c| SqlColumn { name: c.name, type_name: c.type_name }).collect(),
+      rows: rs
+        .rows
+        .into_iter()
+        .map(|row| {
+          row
+            .into_iter()
+            .map(|v| match v {
+              wit_ty::SqlValueResult::Null => SqlValue::Null,
+              wit_ty::SqlValueResult::Bool(b) => SqlValue::Bool(b),
+              wit_ty::SqlValueResult::S64(i) => SqlValue::S64(i),
+              wit_ty::SqlValueResult::F64(f) => SqlValue::F64(f),
+              wit_ty::SqlValueResult::Text(s) => SqlValue::Text(s),
+              wit_ty::SqlValueResult::Blob(b) => SqlValue::Blob(b),
+            })
+            .collect()
+        })
+        .collect(),
+    }
+  }
+
+  #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+  fn from_wit_exec(res: wit_ty::ExecuteResult) -> SqlExecuteResult {
+    SqlExecuteResult { rows_affected: res.rows_affected, last_insert_id: res.last_insert_id }
+  }
+
+  pub struct Connection {
+    database: String,
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_store::Connection,
+  }
+
+  pub struct Transaction {
+    #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
+    handle: wit_store::Transaction,
+  }
+
+  impl_named_debug!(
+    Connection => "Connection", database;
+    Transaction => "Transaction";
+  );
+
+  impl Connection {
+    pub fn database(&self) -> &str {
+      &self.database
+    }
+  }
+
+  impl_wasi_fns! {
+    open(database: &str) -> Result<Connection, SqlError> {
+      wit_store::open(database).map(|handle| Connection { database: String::from(database), handle }).map_err(map_err)
+    }
+  }
+
+  impl_wasi_methods! {
+    Connection;
+    query(&self, sql: &str, params: &[SqlValue]) -> Result<SqlRowSet, SqlError> {
+      self.handle.query(sql, &to_wit_params(params)).map(from_wit_row_set).map_err(map_err)
+    }
+    execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlExecuteResult, SqlError> {
+      self.handle.execute(sql, &to_wit_params(params)).map(from_wit_exec).map_err(map_err)
+    }
+    begin(&self) -> Result<Transaction, SqlError> {
+      self.handle.begin().map(|handle| Transaction { handle }).map_err(map_err)
+    }
+  }
+
+  impl_wasi_methods! {
+    Transaction;
+    query(&self, sql: &str, params: &[SqlValue]) -> Result<SqlRowSet, SqlError> {
+      self.handle.query(sql, &to_wit_params(params)).map(from_wit_row_set).map_err(map_err)
+    }
+    execute(&self, sql: &str, params: &[SqlValue]) -> Result<SqlExecuteResult, SqlError> {
+      self.handle.execute(sql, &to_wit_params(params)).map(from_wit_exec).map_err(map_err)
+    }
+    commit(self) -> Result<(), SqlError> {
+      self.handle.commit().map_err(map_err)
+    }
+    rollback(self) -> Result<(), SqlError> {
+      self.handle.rollback().map_err(map_err)
+    }
+  }
 }

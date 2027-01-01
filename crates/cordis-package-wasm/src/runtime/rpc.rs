@@ -319,6 +319,9 @@ impl WasmRpcCallerContext {
   pub fn check_blob_container(&self, container: &str) -> Result<(), String> {
     self.check_set("blob container", container, "allowed_blob_containers", |c| &c.allowed_blob_containers)
   }
+  pub fn check_sql_database(&self, database: &str) -> Result<(), String> {
+    self.check_set("sql database", database, "allowed_sql_databases", |c| &c.allowed_sql_databases)
+  }
   #[inline]
   pub fn check_messaging_connect(&self, broker_name: &str) -> Result<(), String> {
     if self.capabilities.as_deref().is_some_and(|c| c.allowed_messaging_topics().is_empty()) {
@@ -390,7 +393,7 @@ macro_rules! caller_cap_setters {
     }
   };
 }
-caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; }
+caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; with_allowed_sql_databases => allowed_sql_databases; }
 macro_rules! caller_limit_getters {
   ($($field:ident: $ty:ty),+ $(,)?) => {
     impl WasmRpcCallerContext { $(pub fn $field(&self) -> $ty { self.limits.$field })+ }

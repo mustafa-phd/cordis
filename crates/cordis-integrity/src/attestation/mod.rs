@@ -74,7 +74,7 @@ mod vsa;
 
 pub use dsse::{DsseEnvelope, DsseSignature, dsse_pae};
 pub use in_toto::{InTotoPredicate, InTotoStatement, ResourceDescriptor};
-pub use slsa::{SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails};
+pub use slsa::{SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, verify_unix_timestamp_freshness};
 pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES};
 pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 

@@ -114,7 +114,7 @@ impl Serialize for SortedSet<'_> {
 #[derive(Serialize)]
 struct CanonicalManifest<'a> {
   name: &'a str,
-  sets: [SortedSet<'a>; 9],
+  sets: [SortedSet<'a>; 10],
   fs_root: Option<&'a str>,
   profile: Option<&'a str>,
   limits: Option<&'a WasmManifestLimits>,
@@ -138,6 +138,7 @@ pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
         SortedSet(&m.allowed_provides),
         SortedSet(&m.allowed_blob_containers),
         SortedSet(&m.allowed_messaging_topics),
+        SortedSet(&m.allowed_sql_databases),
       ],
       fs_root: m.fs_root.as_deref(),
       profile: m.profile.map(crate::limits::WasmResourceProfile::as_str),
@@ -188,17 +189,25 @@ pub fn sign_wasm_slsa_provenance(
   let statement = InTotoStatement::slsa_v1(vec![subject], provenance);
   DsseEnvelope::sign_statement(sk, &statement).map_err(sig_err)
 }
-fn map_provenance_err(err: IntegrityError, subject_name: Option<&str>) -> WasmHostError {
-  let plugin_name = subject_name.unwrap_or("<unknown>").to_owned();
+fn map_common_integrity_err(err: IntegrityError) -> Result<WasmHostError, IntegrityError> {
   match err {
-    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
-    IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
-    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
-    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
-    IntegrityError::VerificationFailed => WasmHostError::IntegrityMismatch { plugin_name, reason: "SLSA provenance signature or subject verification failed".into() },
-    other => WasmHostError::IntegrityMismatch { plugin_name, reason: format!("SLSA provenance verification failed: {other}") },
+    IntegrityError::RevokedKey(key_id) => Ok(WasmHostError::RevokedKey { key_id }),
+    IntegrityError::UntrustedKey(key_id) => Ok(WasmHostError::UntrustedKey { key_id }),
+    IntegrityError::UnauthorizedRole { key_id, required, actual } => Ok(WasmHostError::UnauthorizedKeyRole { key_id, required, actual }),
+    IntegrityError::NotYetValid { key_id, not_before, now } => Ok(WasmHostError::SignatureNotYetValid { key_id, not_before, now }),
+    IntegrityError::Expired { key_id, expires_at, now } => Ok(WasmHostError::SignatureExpired { key_id, expires_at, now }),
+    other => Err(other),
   }
+}
+pub(crate) fn map_provenance_err(err: IntegrityError, subject_name: Option<&str>) -> WasmHostError {
+  map_common_integrity_err(err).unwrap_or_else(|other| {
+    let plugin_name = subject_name.unwrap_or("<unknown>").to_owned();
+    let reason = match other {
+      IntegrityError::VerificationFailed => "SLSA provenance signature or subject verification failed".into(),
+      other => format!("SLSA provenance verification failed: {other}"),
+    };
+    WasmHostError::IntegrityMismatch { plugin_name, reason }
+  })
 }
 pub fn verify_wasm_slsa_provenance(
   store: &TrustStore, wasm: &[u8], envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy,
@@ -230,15 +239,18 @@ pub fn verify_wasm_envelope_with_digest_at(
   )
 }
 fn map_trust_store_err(err: IntegrityError, key_id: Blake3Hash) -> WasmHostError {
-  match err {
-    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
-    IntegrityError::UnauthorizedRole { key_id, required, actual } => WasmHostError::UnauthorizedKeyRole { key_id, required, actual },
-    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
-    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
+  map_common_integrity_err(err).unwrap_or_else(|other| match other {
     IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id },
     other => sig_err(other),
+  })
+}
+fn resolve_wasm_plugin_key<'a>(store: &'a TrustStore, key_id: &Blake3Hash, target_path: Option<&str>, now_unix_secs: u64) -> Result<&'a cordis_integrity::MlDsa65PublicKey, IntegrityError> {
+  if store.delegations_len() > 0
+    && let Some(target) = target_path.filter(|s| !s.is_empty())
+  {
+    return store.resolve_key_for_role_and_path_at(key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs);
   }
+  store.resolve_key_for_role_at(key_id, KeyRoles::WASM_PLUGIN, now_unix_secs)
 }
 fn check_validity_window_at(key_id: Blake3Hash, not_before: Option<u64>, expires_at: Option<u64>, now_unix_secs: u64) -> Result<(), WasmHostError> {
   if let Some(nb) = not_before
@@ -275,19 +287,39 @@ fn verified_provenance_cache_key(envelope: &DsseEnvelope, artifact_digest: Blake
   (h.finalize(), artifact_digest, trust_store_gen, subject_hash)
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedProvenance {
+  pub(crate) signer_key_id: Blake3Hash,
+  pub(crate) finished_on_unix_secs: Option<u64>,
+}
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_wasm_provenance_cached(
-  store: &TrustStore, trust_store_gen: u64, wasm: &[u8], artifact_digest: Blake3Hash, envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy,
-  prov_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedProvenanceCacheKey, Blake3Hash>>,
-) -> Result<Blake3Hash, WasmHostError> {
+pub(crate) fn verify_wasm_provenance_cached_at(
+  store: &TrustStore, trust_store_gen: u64, wasm: &[u8], artifact_digest: Blake3Hash, envelope: &DsseEnvelope, subject_name: Option<&str>, policy: &SlsaProvenancePolicy, now_unix_secs: u64,
+  prov_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedProvenanceCacheKey, CachedProvenance>>,
+) -> Result<CachedProvenance, WasmHostError> {
   let key = verified_provenance_cache_key(envelope, artifact_digest, trust_store_gen, subject_name);
-  if let Some(&cached_key_id) = cordis_core::lock::lock(prov_cache).get(&key) {
-    revalidate_cached_signer(store, cached_key_id, (None, None))?;
-    return Ok(cached_key_id);
+  let cached = cordis_core::lock::lock(prov_cache).get(&key).copied();
+  if let Some(cached) = cached {
+    if let Err(err) = revalidate_cached_signer_at(store, cached.signer_key_id, (None, None), subject_name, now_unix_secs) {
+      cordis_core::lock::lock(prov_cache).remove(&key);
+      return Err(err);
+    }
+    if let Err(err) = policy.verify_finished_on_freshness(cached.finished_on_unix_secs, Some(now_unix_secs)) {
+      cordis_core::lock::lock(prov_cache).remove(&key);
+      return Err(map_provenance_err(err, subject_name));
+    }
+    return Ok(cached);
   }
-  let (signer_key_id, _) = verify_wasm_slsa_provenance_at(store, wasm, envelope, subject_name, policy, now_unix_secs()?)?;
-  cordis_core::lock::lock(prov_cache).insert(key, signer_key_id);
-  Ok(signer_key_id)
+  let (signer_key_id, stmt) = verify_wasm_slsa_provenance_at(store, wasm, envelope, subject_name, policy, now_unix_secs)?;
+  if store.delegations_len() > 0
+    && let Some(target) = subject_name.filter(|s| !s.is_empty())
+  {
+    store.resolve_key_for_role_and_path_at(&signer_key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs).map_err(|err| map_provenance_err(err, subject_name))?;
+  }
+  let cached = CachedProvenance { signer_key_id, finished_on_unix_secs: stmt.predicate.finished_on_unix_secs() };
+  cordis_core::lock::lock(prov_cache).insert(key, cached);
+  Ok(cached)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sign_wasm_artifact_with_window(
@@ -319,24 +351,24 @@ pub(crate) fn verified_sig_cache_key(env: &WasmSignedEnvelope) -> VerifiedSigCac
   (env.key_id, wasm_envelope_signing_payload(env.version, &env.key_id, &env.body), blake3_hash(env.signature.as_bytes()))
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_wasm_envelope_cached_with_precomputed_digest_at(
   store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest_name: Option<&str>, expected_manifest_digest: Option<Blake3Hash>,
-  sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
+  now_unix_secs: u64, sig_cache: &std::sync::Mutex<cordis_core::LruCache<VerifiedSigCacheKey, ()>>,
 ) -> Result<VerifiedWasmArtifact, WasmHostError> {
   verify_wasm_envelope_with_precomputed_digest_at(
     store,
     env,
     ExpectedWasmArtifact { digest: actual, name: expected_name, manifest_name: expected_manifest_name, manifest_digest: expected_manifest_digest },
-    now_unix_secs()?,
+    now_unix_secs,
     Some(sig_cache),
   )
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn revalidate_cached_signer(store: &TrustStore, key_id: Blake3Hash, window: (Option<u64>, Option<u64>)) -> Result<(), WasmHostError> {
+pub(crate) fn revalidate_cached_signer_at(store: &TrustStore, key_id: Blake3Hash, window: (Option<u64>, Option<u64>), target_path: Option<&str>, now: u64) -> Result<(), WasmHostError> {
   let (not_before, expires_at) = window;
-  let now = now_unix_secs()?;
   validate_validity_window(not_before, expires_at)?;
-  store.resolve_key_for_role_at(&key_id, KeyRoles::WASM_PLUGIN, now).map_err(|err| map_trust_store_err(err, key_id))?;
+  resolve_wasm_plugin_key(store, &key_id, target_path, now).map_err(|err| map_trust_store_err(err, key_id))?;
   check_validity_window_at(key_id, not_before, expires_at, now)
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -372,7 +404,13 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   if expected.digest != env.body.artifact_digest {
     return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual: expected.digest });
   }
+  let target_path = expected.name.or(expected.manifest_name).or(env.body.plugin_name.as_deref());
   let verify_direct = || {
+    if store.delegations_len() > 0
+      && let Some(target) = target_path.filter(|s| !s.is_empty())
+    {
+      store.resolve_key_for_role_and_path_at(&env.key_id, KeyRoles::WASM_PLUGIN, target, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+    }
     env
       .verify_with_trust_store_for_role_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, KeyRoles::WASM_PLUGIN, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope")
       .map_err(|err| map_trust_store_err(err, env.key_id))
@@ -380,7 +418,7 @@ fn verify_wasm_envelope_with_precomputed_digest_at(
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(cache) = sig_cache {
     let key = verified_sig_cache_key(env);
-    let pk = store.resolve_key_for_role_at(&env.key_id, KeyRoles::WASM_PLUGIN, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
+    let pk = resolve_wasm_plugin_key(store, &env.key_id, target_path, now_unix_secs).map_err(|err| map_trust_store_err(err, env.key_id))?;
     if cordis_core::lock::lock(cache).get(&key).is_none() {
       pk.verify_strict(key.1.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|err| map_trust_store_err(err, env.key_id))?;
       cordis_core::lock::lock(cache).insert(key, ());

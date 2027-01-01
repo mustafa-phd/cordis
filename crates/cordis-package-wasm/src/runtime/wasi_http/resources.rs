@@ -283,38 +283,33 @@ impl_pollable!(WasiHttpFutureIncomingResponse => |self| Box::pin(async move {
   }).await;
   if matches!(self.state, OneShotFuture::Ready(_)) { self.abort_handle = None; }
 }));
-pub(super) fn method_from_str(m: &str) -> Method {
-  match m {
-    "GET" => Method::Get,
-    "HEAD" => Method::Head,
-    "POST" => Method::Post,
-    "PUT" => Method::Put,
-    "DELETE" => Method::Delete,
-    "CONNECT" => Method::Connect,
-    "OPTIONS" => Method::Options,
-    "TRACE" => Method::Trace,
-    "PATCH" => Method::Patch,
-    other => Method::Other(other.to_owned()),
-  }
-}
-pub(super) fn method_to_string(m: &Method) -> Result<String, ErrorCode> {
-  Ok(match m {
-    Method::Get => "GET".to_owned(),
-    Method::Head => "HEAD".to_owned(),
-    Method::Post => "POST".to_owned(),
-    Method::Put => "PUT".to_owned(),
-    Method::Delete => "DELETE".to_owned(),
-    Method::Options => "OPTIONS".to_owned(),
-    Method::Patch => "PATCH".to_owned(),
-    Method::Connect | Method::Trace => return Err(ErrorCode::HttpRequestMethodInvalid),
-    Method::Other(s) => {
-      if s.len() > MAX_WASI_HTTP_METHOD_BYTES || !is_valid_http_token(s) || s.eq_ignore_ascii_case("CONNECT") || s.eq_ignore_ascii_case("TRACE") {
-        return Err(ErrorCode::HttpRequestMethodInvalid);
+macro_rules! http_methods {
+  (allowed: [$($a_str:literal => $a_var:ident),+ $(,)?], forbidden: [$($f_str:literal => $f_var:ident),+ $(,)?]) => {
+    pub(super) fn method_from_str(m: &str) -> Method {
+      match m {
+        $($a_str => Method::$a_var,)+
+        $($f_str => Method::$f_var,)+
+        other => Method::Other(other.to_owned()),
       }
-      s.clone()
     }
-  })
+    pub(super) fn method_to_string(m: &Method) -> Result<String, ErrorCode> {
+      Ok(match m {
+        $(Method::$a_var => $a_str.to_owned(),)+
+        $(Method::$f_var)|+ => return Err(ErrorCode::HttpRequestMethodInvalid),
+        Method::Other(s) => {
+          if s.len() > MAX_WASI_HTTP_METHOD_BYTES || !is_valid_http_token(s) $(|| s.eq_ignore_ascii_case($f_str))+ {
+            return Err(ErrorCode::HttpRequestMethodInvalid);
+          }
+          s.clone()
+        }
+      })
+    }
+  };
 }
+http_methods!(
+  allowed: ["GET" => Get, "HEAD" => Head, "POST" => Post, "PUT" => Put, "DELETE" => Delete, "OPTIONS" => Options, "PATCH" => Patch],
+  forbidden: ["CONNECT" => Connect, "TRACE" => Trace]
+);
 fn scheme_from_str(s: &str) -> Scheme {
   if s.eq_ignore_ascii_case("http") {
     Scheme::Http

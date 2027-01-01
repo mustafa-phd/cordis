@@ -52,17 +52,21 @@ fn validate_outgoing_header(k: &str, v: &[u8], check_syntax: bool) -> Result<(),
   }
   Ok(())
 }
+fn check_header_section_entry(total: &mut usize, k: &str, v: &[u8]) -> Result<(), ErrorCode> {
+  validate_outgoing_header(k, v, true)?;
+  *total = total.checked_add(k.len().saturating_add(v.len())).ok_or(ErrorCode::HttpProtocolError)?;
+  if *total > MAX_HTTP_TOTAL_HEADER_BYTES {
+    return Err(ErrorCode::HttpProtocolError);
+  }
+  Ok(())
+}
 fn validate_passthrough_headers(headers: &[(String, Vec<u8>)]) -> Result<(), ErrorCode> {
   if headers.len() > MAX_HTTP_HEADERS {
     return Err(ErrorCode::HttpProtocolError);
   }
   let mut total = 0usize;
   for (k, v) in headers {
-    validate_outgoing_header(k, v, true)?;
-    total = total.checked_add(k.len().saturating_add(v.len())).ok_or(ErrorCode::HttpProtocolError)?;
-    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
-      return Err(ErrorCode::HttpProtocolError);
-    }
+    check_header_section_entry(&mut total, k, v)?;
   }
   Ok(())
 }
@@ -76,11 +80,7 @@ fn validate_and_convert_outgoing_trailers(raw: Vec<(String, Vec<u8>)>) -> Result
     if is_forbidden_http_trailer(&k) {
       return Err(ErrorCode::HttpProtocolError);
     }
-    validate_outgoing_header(&k, &v, true)?;
-    total = total.checked_add(k.len().saturating_add(v.len())).ok_or(ErrorCode::HttpProtocolError)?;
-    if total > MAX_HTTP_TOTAL_HEADER_BYTES {
-      return Err(ErrorCode::HttpProtocolError);
-    }
+    check_header_section_entry(&mut total, &k, &v)?;
     let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
     headers.append(k, val);
   }
@@ -151,17 +151,13 @@ fn extract_outgoing_headers_direct(headers: WasiHttpFields, request_reservation:
     request_reservation,
     |_, _, _| HeaderPatch::default(),
     |out, k, v, sanitized| {
-      if !sanitized && (validate_header_name(&k).is_err() || !is_valid_header_value_within_limit(&v)) {
-        return Err(ErrorCode::HttpProtocolError);
-      }
+      validate_outgoing_header(&k, &v, !sanitized)?;
       let val = String::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
       out.push_append(k, val);
       Ok(())
     },
     |out, k, v, sanitized| {
-      if !sanitized && (validate_header_name(k).is_err() || !is_valid_header_value_within_limit(v)) {
-        return Err(ErrorCode::HttpProtocolError);
-      }
+      validate_outgoing_header(k, v, !sanitized)?;
       let val = std::str::from_utf8(v).map_err(|_| ErrorCode::HttpProtocolError)?;
       out.push_append(k.to_owned(), val.to_owned());
       Ok(())

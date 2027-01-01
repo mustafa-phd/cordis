@@ -184,11 +184,7 @@ impl PostcardWalBackend {
     let parent_dir = create_dir_all_leaf_nofollow(parent, None).map_err(|e| format!("failed to create WAL directory {}: {e}", parent.display()))?;
     let mut file =
       Self::open_in_parent(&parent_dir, &file_name, SafeOpenOptions { read: true, ..SafeOpenOptions::append_create() }).map_err(|e| format!("failed to open KV WAL {}: {e}", path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", path.display()))?;
-    if !meta.is_file() {
-      return Err(format!("failed to open KV WAL {}: path is not a regular file", path.display()));
-    }
-    let mut file_bytes = meta.len();
+    let mut file_bytes = file.metadata().map_err(|e| format!("failed to stat KV WAL {}: {e}", path.display()))?.len();
     if file_bytes == 0 {
       file.write_all(KV_WAL_MAGIC).map_err(|e| format!("failed to write KV WAL header {}: {e}", path.display()))?;
       file.flush().map_err(|e| format!("failed to flush KV WAL header {}: {e}", path.display()))?;
@@ -256,17 +252,21 @@ impl PostcardWalBackend {
     }
     Ok(())
   }
+  fn write_delta_batch(tmp: &mut TempWalFile<'_>, batch: &[Vec<u8>], written_bytes: &mut u64, delta_bytes: &mut u64, delta_ops: &mut u64, label: &str) -> Result<(), String> {
+    write_all_frames(tmp.file_mut()?, batch).map_err(|e| format!("failed to write KV WAL {label}: {e}"))?;
+    let batch_bytes: u64 = batch.iter().map(|f| f.len() as u64).sum();
+    *written_bytes = written_bytes.saturating_add(batch_bytes);
+    *delta_bytes = delta_bytes.saturating_add(batch_bytes);
+    *delta_ops = delta_ops.saturating_add(batch.len() as u64);
+    Ok(())
+  }
   fn flush_tail_deltas(state: &mut WalFileState, tmp: &mut TempWalFile<'_>, written_bytes: &mut u64, delta_bytes: &mut u64, delta_ops: &mut u64, sync_on_write: bool) -> Result<(), String> {
     use std::io::Write;
     Self::check_compaction_not_aborted(state)?;
     let tail_deltas = state.compaction_deltas.take().unwrap_or_default();
     state.compaction_delta_bytes = 0;
     if !tail_deltas.is_empty() {
-      write_all_frames(tmp.file_mut()?, &tail_deltas).map_err(|e| format!("failed to write KV WAL tail delta: {e}"))?;
-      let tail_bytes: u64 = tail_deltas.iter().map(|f| f.len() as u64).sum();
-      *written_bytes = written_bytes.saturating_add(tail_bytes);
-      *delta_bytes = delta_bytes.saturating_add(tail_bytes);
-      *delta_ops = delta_ops.saturating_add(tail_deltas.len() as u64);
+      Self::write_delta_batch(tmp, &tail_deltas, written_bytes, delta_bytes, delta_ops, "tail delta")?;
       tmp.file_mut()?.flush().map_err(|e| format!("failed to flush KV WAL tail delta: {e}"))?;
       if sync_on_write {
         tmp.file_mut()?.sync_data().map_err(|e| format!("failed to sync KV WAL tail delta: {e}"))?;
@@ -303,11 +303,7 @@ impl PostcardWalBackend {
       if batch.is_empty() {
         break;
       }
-      write_all_frames(tmp.file_mut()?, &batch).map_err(|e| format!("failed to write KV WAL temp delta: {e}"))?;
-      let batch_bytes: u64 = batch.iter().map(|f| f.len() as u64).sum();
-      written_bytes = written_bytes.saturating_add(batch_bytes);
-      delta_bytes = delta_bytes.saturating_add(batch_bytes);
-      delta_ops = delta_ops.saturating_add(batch.len() as u64);
+      Self::write_delta_batch(&mut tmp, &batch, &mut written_bytes, &mut delta_bytes, &mut delta_ops, "temp delta")?;
     }
     let sync_on_write = self.sync_on_write.load(Ordering::Acquire);
     tmp.file_mut()?.flush().map_err(|e| format!("failed to flush KV WAL temp file: {e}"))?;

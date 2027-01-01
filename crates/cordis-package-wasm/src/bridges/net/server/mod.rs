@@ -184,6 +184,14 @@ fn apply_response_head_bytes(res: &cordis_server::Response, status: u16, headers
   }
   Ok(())
 }
+fn apply_validated_response_head(res: &cordis_server::Response, status: u16, status_text: String, headers: impl Into<Vec<(String, String)>>) -> Result<(), ServerError> {
+  let headers = headers.into();
+  validate_and_set_response_status(res, status, status_text, headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
+  for (k, v) in headers {
+    res.append_header(k, v);
+  }
+  Ok(())
+}
 fn dispose_live_route(rec: RouteRecord) {
   if let Some(live) = rec.live_route {
     live.dispose();
@@ -285,10 +293,7 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: Route
     if resp.initial_chunk.len() > target.max_payload_bytes {
       return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.initial_chunk.len(), target.max_payload_bytes)));
     }
-    validate_and_set_response_status(target.res, resp.status, resp.status_text, resp.headers.iter().map(|(k, v)| (k, v.as_bytes())))?;
-    for (k, v) in resp.headers {
-      target.res.append_header(k, v);
-    }
+    apply_validated_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
     if resp.eof {
       target.res.bytes(resp.initial_chunk);
     } else {
@@ -296,10 +301,7 @@ async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(mut target: Route
     }
   } else {
     let resp = target.handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, target.event_name, envelope).await.map_err(map_err)?;
-    validate_and_set_response_status(target.res, resp.status, resp.status_text, resp.headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))?;
-    for (k, v) in resp.headers {
-      target.res.append_header(k, v);
-    }
+    apply_validated_response_head(target.res, resp.status, resp.status_text, resp.headers)?;
     target.res.bytes(resp.body);
   }
   Ok(())

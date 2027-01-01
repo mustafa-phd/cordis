@@ -411,20 +411,27 @@ impl WasmPluginHandle {
       LiveBindings::CordisPlugin(_) => String::new(),
     }
   }
+  async fn with_recorded_span<'a, T, L, Fut>(&self, trace_ctx: crate::runtime::trace::WasmTraceContext, label: L, fut: Fut) -> Result<T, WasmHostError>
+  where
+    L: FnOnce() -> Cow<'a, str>,
+    Fut: Future<Output = Result<T, WasmHostError>>,
+  {
+    let obs = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook());
+    let started = obs.map(|_| Instant::now());
+    let res = crate::runtime::trace::with_trace_context(trace_ctx.clone(), fut).await;
+    if let (Some(obs), Some(started)) = (obs, started) {
+      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+      obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, res.is_err()));
+    }
+    res
+  }
   async fn run_traced_guest_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, f: F) -> Result<T, WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
   {
     let trace_ctx = crate::runtime::trace::current_trace_context().map_or_else(crate::runtime::trace::WasmTraceContext::new_root, |existing| existing.child());
-    let obs = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook());
-    let started = obs.map(|_| Instant::now());
-    let res = crate::runtime::trace::with_trace_context(trace_ctx.clone(), self.run_call(stage, &label, hops, f)).await;
-    if let (Some(obs), Some(started)) = (obs, started) {
-      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-      obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, res.is_err()));
-    }
-    res
+    self.with_recorded_span(trace_ctx, &label, self.run_call(stage, &label, hops, f)).await
   }
   pub(super) async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.host.factory.spec.limits.max_payload_bytes)?;
@@ -525,39 +532,35 @@ impl WasmPluginHandle {
       }
     }
     let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(message.metadata.iter().map(|(k, v)| (k.as_str(), v.as_bytes())));
-    let span_started = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()).map(|_| Instant::now());
-    let result = crate::runtime::trace::with_trace_context(
-      trace_ctx.clone(),
-      self.run_invocation(
-        stage,
+    let replies = self
+      .with_recorded_span(
+        trace_ctx,
         || Cow::Borrowed(label_str),
-        0,
-        async |live| {
-          let LiveBindings::WasiMessagingHandler(handler) = &live.bindings else {
-            return Ok(Err("component does not export wasi:messaging/incoming-handler@0.2.0-draft".to_owned()));
-          };
-          let (msg_res, mut reply_rx) = super::wasi_cloud_messaging::push_incoming_message(live.store.data_mut(), message)?;
-          let outcome = handler.call_handle(&mut live.store, msg_res).await?;
-          match outcome {
-            Ok(()) => {
-              let mut replies = Vec::new();
-              while let Ok(reply) = reply_rx.try_recv() {
-                replies.push(reply);
+        self.run_invocation(
+          stage,
+          || Cow::Borrowed(label_str),
+          0,
+          async |live| {
+            let LiveBindings::WasiMessagingHandler(handler) = &live.bindings else {
+              return Ok(Err("component does not export wasi:messaging/incoming-handler@0.2.0-draft".to_owned()));
+            };
+            let (msg_res, mut reply_rx) = super::wasi_cloud_messaging::push_incoming_message(live.store.data_mut(), message)?;
+            let outcome = handler.call_handle(&mut live.store, msg_res).await?;
+            match outcome {
+              Ok(()) => {
+                let mut replies = Vec::new();
+                while let Ok(reply) = reply_rx.try_recv() {
+                  replies.push(reply);
+                }
+                Ok(Ok(replies))
               }
-              Ok(Ok(replies))
+              Err(err) => Ok(Err(super::wasi_cloud_messaging::format_wit_messaging_err(err))),
             }
-            Err(err) => Ok(Err(super::wasi_cloud_messaging::format_wit_messaging_err(err))),
-          }
-        },
-        |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label_str))),
-      ),
-    )
-    .await;
-    if let (Some(obs), Some(started)) = (&self.host.factory.spec.observer, span_started) {
-      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-      obs.record_span(&trace_ctx.to_span_record(label_str, dur, result.is_err()));
-    }
-    let replies = result?;
+          },
+          |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(stage, label_str))),
+        ),
+      )
+      .await?;
     for reply in &replies {
       self.check_return_size(|| Cow::Borrowed(label_str), reply.encoded_byte_len(), max)?;
     }
@@ -604,34 +607,30 @@ impl WasmPluginHandle {
     let (label, max) = (|| Cow::Borrowed("wasi:http/incoming-handler.handle"), self.host.factory.spec.limits.max_payload_bytes);
     self.check_payload_size(WasmLifecycleStage::Call, label, req.body.len(), max)?;
     let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
-    let span_started = self.host.factory.spec.observer.as_ref().filter(|o| o.has_span_hook()).map(|_| Instant::now());
-    let result = crate::runtime::trace::with_trace_context(
-      trace_ctx.clone(),
-      self.run_invocation(
-        WasmLifecycleStage::Call,
+    let resp = self
+      .with_recorded_span(
+        trace_ctx,
         label,
-        0,
-        async |live| {
-          let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
-            return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
-          };
-          let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
-          proxy.call_handle(&mut live.store, req_res, out_res).await?;
-          match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
-            Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
-            Some(Err(err)) => Ok(Err(err.into_message())),
-            None => Ok(Err("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned())),
-          }
-        },
-        |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(WasmLifecycleStage::Call, label().as_ref()))),
-      ),
-    )
-    .await;
-    if let (Some(obs), Some(started)) = (&self.host.factory.spec.observer, span_started) {
-      let dur = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-      obs.record_span(&trace_ctx.to_span_record(label().as_ref(), dur, result.is_err()));
-    }
-    let resp = result?;
+        self.run_invocation(
+          WasmLifecycleStage::Call,
+          label,
+          0,
+          async |live| {
+            let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+              return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
+            };
+            let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
+            proxy.call_handle(&mut live.store, req_res, out_res).await?;
+            match live.store.data_mut().wasi_http_tasks.take_buffered_response() {
+              Some(Ok(captured)) => Ok(wasi_http::finalize_captured_response(captured)),
+              Some(Err(err)) => Ok(Err(err.into_message())),
+              None => Ok(Err("wasi:http response-outparam dropped without setting response (http-response-incomplete)".to_owned())),
+            }
+          },
+          |_, guest_res, _| guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(self.call_err_ctx(WasmLifecycleStage::Call, label().as_ref()))),
+        ),
+      )
+      .await?;
     self.check_return_size(label, resp.body.len(), max)?;
     Ok(resp)
   }

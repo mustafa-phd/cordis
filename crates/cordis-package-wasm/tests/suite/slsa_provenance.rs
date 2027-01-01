@@ -310,3 +310,116 @@ async fn slsa_provenance_into_component_rejects_manifest_rename_subject_mismatch
   assert!(loader.ledger_snapshot().total_count() > before);
   assert!(loader.ledger_snapshot().iter().any(|e| e.kind == "wasm.rejected"));
 }
+
+#[tokio::test]
+async fn slsa_provenance_enforces_max_age_secs_on_cache_hit_and_compiled_reuse() {
+  use cordis_integrity::{
+    DsseEnvelope, InTotoStatement, ResourceDescriptor, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenanceV1, SlsaRunDetails, blake3_hash, verify_unix_timestamp_freshness,
+  };
+  use cordis_package_wasm::ComponentOptions;
+  use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  };
+
+  let wasm = build_static_plugin_wasm(b"slsa-freshness", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+
+  // 2023-11-14T22:13:20Z == 1_700_000_000 Unix seconds.
+  let finished_on_secs = 1_700_000_000u64;
+  let now = Arc::new(AtomicU64::new(finished_on_secs + 10));
+  let clock_ref = Arc::clone(&now);
+  let policy = SlsaProvenancePolicy::new().allow_builder(DEFAULT_SLSA_BUILDER_ID).allow_build_type(DEFAULT_SLSA_BUILD_TYPE).with_max_age_secs(60);
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_store(trust.clone())
+    .with_trust_policy(WasmTrustPolicy::Strict)
+    .with_provenance_policy(policy.clone())
+    .with_clock(Arc::new(move || clock_ref.load(Ordering::Acquire)));
+
+  let sig_env = sign_wasm_artifact(kp.secret_key(), &wasm, Some("plug".into()), None).unwrap();
+  let prov = SlsaProvenanceV1 {
+    build_definition: SlsaBuildDefinition { build_type: DEFAULT_SLSA_BUILD_TYPE.into(), external_parameters: BTreeMap::new(), internal_parameters: None, resolved_dependencies: Vec::new() },
+    run_details: SlsaRunDetails {
+      builder: SlsaBuilder { id: DEFAULT_SLSA_BUILDER_ID.into(), version: BTreeMap::new(), builder_dependencies: Vec::new() },
+      metadata: Some(SlsaBuildMetadata { invocation_id: None, started_on: None, finished_on: Some("2023-11-14T22:13:20Z".into()) }),
+      byproducts: Vec::new(),
+    },
+  };
+  assert_eq!(prov.finished_on_unix_secs(), Some(finished_on_secs));
+  let stmt = InTotoStatement::slsa_v1(vec![ResourceDescriptor::with_blake3("plug", blake3_hash(&wasm))], prov);
+  let dsse = DsseEnvelope::sign_statement(kp.secret_key(), &stmt).unwrap();
+
+  // 1. Initial compile at t = finished_on + 10 succeeds (populates prov_cache).
+  let compiled = loader
+    .compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(dsse.clone()))
+    .await
+    .unwrap()
+    .expect("fresh provenance must compile");
+
+  // 2. Second compile at t = finished_on + 60 hits prov_cache at exact max_age boundary and succeeds.
+  now.store(finished_on_secs + 60, Ordering::Release);
+  let _compiled2 = loader
+    .compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(dsse.clone()))
+    .await
+    .unwrap()
+    .expect("provenance at exact max_age boundary must hit cache and succeed");
+
+  // 3. CompiledWasmPlugin reuse at exact max_age boundary succeeds.
+  loader.into_component(compiled.clone(), ComponentOptions::default()).expect("compiled reuse at max_age boundary must succeed");
+
+  // 4. Advance clock past max_age_secs (t = finished_on + 61): prov_cache hit MUST reject and log wasm.rejected.
+  now.store(finished_on_secs + 61, Ordering::Release);
+  let before_cache_reject = loader.ledger_snapshot().total_count();
+  let cache_err = loader
+    .compile(WasmSource::bytes("plug", wasm.clone()), CompileOptions::default().with_envelope(sig_env.clone()).with_provenance(dsse))
+    .await
+    .err()
+    .expect("expired provenance must be rejected on prov_cache hit");
+  assert!(matches!(unwrap_err_inner(&cache_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("exceeds max_age_secs 60")), "unexpected cache hit error: {cache_err}");
+  assert!(loader.ledger_snapshot().total_count() > before_cache_reject);
+
+  // 5. CompiledWasmPlugin reuse after expiration MUST reject and record wasm.rejected ledger event.
+  let before_reuse_reject = loader.ledger_snapshot().total_count();
+  let reuse_err = loader.into_component(compiled, ComponentOptions::default()).err().expect("expired compiled plugin must be rejected on reuse");
+  assert!(matches!(unwrap_err_inner(&reuse_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("exceeds max_age_secs 60")), "unexpected compiled reuse error: {reuse_err}");
+  assert!(loader.ledger_snapshot().total_count() > before_reuse_reject);
+
+  // 6. Missing metadata.finishedOn is rejected whenever max_age_secs is set.
+  assert!(policy.verify_finished_on_freshness(None, Some(finished_on_secs + 10)).is_err());
+  assert!(verify_unix_timestamp_freshness(None, None, Some(60), Some(finished_on_secs + 10), "SLSA", "metadata.finishedOn").is_err());
+  now.store(finished_on_secs + 10, Ordering::Release);
+  let no_ts_dsse = sign_wasm_slsa_provenance(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new()).unwrap();
+  let missing_ts_err = loader
+    .compile(WasmSource::bytes("plug", wasm), CompileOptions::default().with_envelope(sig_env).with_provenance(no_ts_dsse))
+    .await
+    .err()
+    .expect("missing finishedOn must fail when max_age_secs is configured");
+  assert!(
+    matches!(unwrap_err_inner(&missing_ts_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("missing required metadata.finishedOn")),
+    "unexpected error: {missing_ts_err}"
+  );
+}
+
+#[tokio::test]
+async fn trust_store_path_delegation_scopes_wasm_plugin_signing_keys() {
+  use cordis_integrity::PathDelegation;
+
+  let wasm = build_static_plugin_wasm(b"delegation-test", b"ev");
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let mut trust = TrustStore::new();
+  let key_id = trust.insert_with_roles(kp.public_key().clone(), KeyRoles::WASM_PLUGIN).unwrap();
+  trust.add_delegation(PathDelegation::new("plugins-allow", KeyRoles::WASM_PLUGIN, vec![key_id], vec!["allowed-plug".into()], true).unwrap()).unwrap();
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_store(trust).with_trust_policy(WasmTrustPolicy::Strict);
+
+  let ok_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("allowed-plug".into()), None).unwrap();
+  loader.compile(WasmSource::bytes("allowed-plug", wasm.clone()), CompileOptions::default().with_envelope(ok_sig)).await.unwrap().expect("delegated plugin name must compile");
+
+  let denied_sig = sign_wasm_artifact(kp.secret_key(), &wasm, Some("denied-plug".into()), None).unwrap();
+  let err = loader.compile(WasmSource::bytes("denied-plug", wasm), CompileOptions::default().with_envelope(denied_sig)).await.err().expect("non-delegated plugin name must be rejected");
+  assert!(err.to_string().contains("denied-plug"), "expected path delegation error, got: {err}");
+}
