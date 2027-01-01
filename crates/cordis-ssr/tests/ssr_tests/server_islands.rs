@@ -126,6 +126,50 @@ async fn server_island_emission_in_render_to_string_stream_and_prerender() {
 }
 
 #[tokio::test]
+async fn server_island_checks_output_budget_before_key_lookup_and_encryption() {
+  let k1 = test_key(b"budget-key-1");
+  let oversized_props = vec![b'x'; 256];
+
+  // Without server_island_keys: oversized props must fail with Limit before key lookup
+  let no_key_opts = no_nonce_opts().with_max_output_bytes(Some(100));
+  let err_no_key = render_to_string_with_options(server_island("cart", oversized_props.clone(), "fb"), &no_key_opts).await.expect_err("oversized props without key must hit Limit");
+  assert!(matches!(err_no_key, SsrError::Limit(_)), "expected Limit before key lookup, got {err_no_key:?}");
+
+  // With server_island_keys: oversized props must also fail with Limit
+  let with_key_opts = no_key_opts.clone().with_server_island_key(k1.clone());
+  let err_with_key = render_to_string_with_options(server_island("cart", oversized_props, "fb"), &with_key_opts).await.expect_err("oversized props with key must hit Limit");
+  assert!(matches!(err_with_key, SsrError::Limit(_)), "expected Limit with key, got {err_with_key:?}");
+
+  // Invalid island name/endpoint still fails with Codec before budget checks
+  let bad_name_err = render_to_string_with_options(server_island("../bad", vec![b'x'; 256], "fb"), &no_key_opts).await.expect_err("invalid name must fail with Codec");
+  assert!(matches!(bad_name_err, SsrError::Codec(_)), "expected Codec for invalid name, got {bad_name_err:?}");
+
+  // In-budget server islands across all raw_len % 3 remainders render unchanged and match exact boundary
+  for prop_len in [1usize, 2, 3] {
+    let props = vec![b'a'; prop_len];
+    let ok_opts = no_nonce_opts().with_server_island_key(k1.clone());
+    let rendered = render_to_string_with_options(server_island("cart", props.clone(), "fb"), &ok_opts).await.expect("unbounded render");
+    let exact_opts = ok_opts.clone().with_max_output_bytes(Some(rendered.len()));
+    let exact_rendered = render_to_string_with_options(server_island("cart", props.clone(), "fb"), &exact_opts).await.expect("exact-budget render");
+    assert_eq!(exact_rendered.len(), rendered.len());
+    let tok = extract_attr(&exact_rendered, "data-cordis-props").expect("encrypted props attr");
+    assert_eq!(decrypt_server_island_props(&ServerIslandKeyRing::new(k1.clone()), "cart", tok, 64).expect("decrypt"), props);
+
+    // One byte under opening-tag minimum must fail with Limit even without keys
+    let open_end = rendered.find('>').expect("open tag end") + 1;
+    let under_open_opts = no_nonce_opts().with_max_output_bytes(Some(open_end - 1));
+    let under_err = render_to_string_with_options(server_island("cart", props, "fb"), &under_open_opts).await.expect_err("under open tag budget must fail with Limit");
+    assert!(matches!(under_err, SsrError::Limit(_)), "expected Limit for prop_len={prop_len}, got {under_err:?}");
+  }
+
+  // Empty-props server island does not add data-cordis-props overhead to budget checks
+  let empty_rendered = render_to_string_with_options(server_island("cart", Vec::new(), "fb"), &no_nonce_opts()).await.expect("empty props render");
+  let empty_exact_opts = no_nonce_opts().with_max_output_bytes(Some(empty_rendered.len()));
+  let empty_exact = render_to_string_with_options(server_island("cart", Vec::new(), "fb"), &empty_exact_opts).await.expect("empty props exact budget");
+  assert_eq!(empty_exact, empty_rendered);
+}
+
+#[tokio::test]
 async fn server_island_registry_o1_dispatch_rotation_meta_and_limits() {
   let k1 = test_key(b"reg-k1");
   let k2 = test_key(b"reg-k2");
