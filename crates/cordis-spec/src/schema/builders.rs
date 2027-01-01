@@ -317,14 +317,16 @@ impl SchemaType {
     self
   }
   pub fn merge(mut self, other: Self) -> Self {
+    let Self { kind: other_kind, refinements: other_refinements, .. } = other;
     let SchemaKind::Object { fields: f, additional: a, min_properties: mn, max_properties: mx, dependent_required: d, dependent_schemas: ds } = self.kind_mut() else {
       return self;
     };
-    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd, dependent_schemas: rds } = other.into_kind() {
+    if let SchemaKind::Object { fields: rf, additional: ra, min_properties: rmn, max_properties: rmx, dependent_required: rd, dependent_schemas: rds } = other_kind {
       f.extend(rf);
       (*a, *mn, *mx) = (ra, rmn.or(*mn), rmx.or(*mx));
       rd.into_iter().for_each(|(k, r)| merge_dep_reqs(d, k, r));
       ds.extend(rds);
+      self.refinements.extend(other_refinements);
     }
     self
   }

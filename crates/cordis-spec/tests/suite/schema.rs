@@ -4865,3 +4865,96 @@ fn wave4a_declarative_scalar_coercion() {
   assert!(!SchemaType::boolean().is_coercing());
   assert!(format!("{cb:?}").contains("coerce"));
 }
+
+#[test]
+fn object_merge_preserves_refinements_from_both_schemas() {
+  let base = SchemaType::object()
+    .required_field("host", SchemaType::string().non_empty())
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)))
+    .build()
+    .refine(|v| !(v.get("host").and_then(ConfigValue::as_str) == Some("localhost") && v.get("port").and_then(ConfigValue::as_i64) == Some(80)), "localhost cannot bind port 80");
+
+  let range = SchemaType::object()
+    .required_field("min", SchemaType::integer())
+    .required_field("max", SchemaType::integer())
+    .build()
+    .refine(
+      |v| match (v.get("min").and_then(ConfigValue::as_i64), v.get("max").and_then(ConfigValue::as_i64)) {
+        (Some(lo), Some(hi)) => lo <= hi,
+        _ => false,
+      },
+      "min must be <= max",
+    )
+    .refine_at(|v| v.get("max").and_then(ConfigValue::as_i64).is_some_and(|hi| hi <= 100), [PathSegment::Key("max".into())], "max must be <= 100")
+    .super_refine(|v, ctx| {
+      if v.get("min").and_then(ConfigValue::as_i64) == Some(0) && v.get("max").and_then(ConfigValue::as_i64) == Some(0) {
+        ctx.add_issue_at_key("min", "range cannot be [0, 0]");
+      }
+    });
+
+  let merged = base.merge(range);
+
+  // Valid value satisfies both left and right refinements
+  let ok = cfg_val!({ "host" => "example.com", "port" => 80, "min" => 1, "max" => 10 });
+  assert!(merged.validate(&ok).is_ok());
+  assert_eq!(merged.resolve(&ok).unwrap(), ok);
+
+  // Left-hand refinement still enforced
+  let bad_left = cfg_val!({ "host" => "localhost", "port" => 80, "min" => 1, "max" => 10 });
+  let err_left = merged.validate(&bad_left).unwrap_err();
+  assert_eq!(err_left.code, SchemaErrorCode::Custom);
+  assert_eq!(err_left.message, "localhost cannot bind port 80");
+  assert_eq!(merged.resolve(&bad_left).unwrap_err().message, "localhost cannot bind port 80");
+
+  // Right-hand refine (min <= max) enforced
+  let bad_range = cfg_val!({ "host" => "example.com", "port" => 8080, "min" => 20, "max" => 10 });
+  let err_range = merged.validate(&bad_range).unwrap_err();
+  assert_eq!(err_range.code, SchemaErrorCode::Custom);
+  assert_eq!(err_range.message, "min must be <= max");
+  assert_eq!(merged.resolve(&bad_range).unwrap_err().message, "min must be <= max");
+
+  // Right-hand refine_at enforced with relative path
+  let bad_max = cfg_val!({ "host" => "example.com", "port" => 8080, "min" => 1, "max" => 200 });
+  let err_max = merged.validate(&bad_max).unwrap_err();
+  assert_eq!(err_max.code, SchemaErrorCode::Custom);
+  assert_eq!(err_max.path, "$.max");
+  assert_eq!(err_max.message, "max must be <= 100");
+
+  // Right-hand super_refine enforced
+  let bad_zero = cfg_val!({ "host" => "example.com", "port" => 8080, "min" => 0, "max" => 0 });
+  let err_zero = merged.validate(&bad_zero).unwrap_err();
+  assert_eq!(err_zero.code, SchemaErrorCode::Custom);
+  assert_eq!(err_zero.path, "$.min");
+  assert_eq!(err_zero.message, "range cannot be [0, 0]");
+}
+
+#[test]
+fn conditional_branch_switch_applies_transforms_and_defaults_idempotently() {
+  // 1. Transform on else-branch causes value to match if-schema; then-branch transform must apply on pass 1.
+  let cond_str = SchemaType::conditional(SchemaType::literal("admin"), Some(SchemaType::string().to_uppercase()), Some(SchemaType::string().trim()));
+  let pass1 = cond_str.resolve(&cfg_val!("  admin  ")).unwrap();
+  assert_eq!(pass1, cfg_val!("ADMIN"));
+  let pass2 = cond_str.resolve(&pass1).unwrap();
+  assert_eq!(pass2, cfg_val!("ADMIN"));
+  assert!(cond_str.validate(&cfg_val!("  admin  ")).is_ok());
+
+  // Non-matching value stays on else-branch and trims cleanly
+  assert_eq!(cond_str.resolve(&cfg_val!("  user  ")).unwrap(), cfg_val!("user"));
+
+  // 2. Branch switch into an object schema with defaults must inject those defaults on pass 1.
+  let cond_obj = SchemaType::conditional(
+    SchemaType::object().required_field("role", SchemaType::literal("admin")).lenient().build(),
+    Some(SchemaType::object().required_field("role", SchemaType::string()).field_with_default("level", SchemaType::integer(), cfg_val!(10)).lenient().build()),
+    Some(SchemaType::object().required_field("role", SchemaType::string().trim()).lenient().build()),
+  );
+  let obj_pass1 = cond_obj.resolve(&cfg_val!({ "role" => "  admin  " })).unwrap();
+  assert_eq!(obj_pass1, cfg_val!({ "role" => "admin", "level" => 10 }));
+  let obj_pass2 = cond_obj.resolve(&obj_pass1).unwrap();
+  assert_eq!(obj_pass2, obj_pass1);
+
+  // 3. Oscillating conditional terminates cleanly without infinite recursion/loop.
+  let osc = SchemaType::conditional(SchemaType::literal("admin"), Some(SchemaType::string().to_uppercase()), Some(SchemaType::string().to_lowercase()));
+  assert!(osc.validate(&cfg_val!("admin")).is_ok());
+  let osc_out = osc.resolve(&cfg_val!("admin")).unwrap();
+  assert_eq!(osc_out, cfg_val!("admin"));
+}

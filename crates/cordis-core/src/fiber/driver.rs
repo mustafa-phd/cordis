@@ -30,6 +30,12 @@ struct ApplyRun {
   epoch: u64,
 }
 
+enum SyncDriverFinish {
+  Spawn(tokio::runtime::Handle),
+  SyncFallbackDispose,
+  NotifySettle,
+}
+
 impl Fiber {
   #[inline]
   pub(crate) fn mount_child_on(&self, parent_ctx: &Context, fiber_ctx: Context, fast_loading: Option<(AnyArc, Arc<ComponentRuntime>)>, on_attached: impl FnOnce(&Context)) -> Result<(), CoreError> {
@@ -38,11 +44,11 @@ impl Fiber {
     self.finish_mount(fiber_ctx, parent_disposer, fast_loading);
     Ok(())
   }
-  fn dispatch_sync_driver_finish(&self, finish: Option<bool>) {
+  fn dispatch_sync_driver_finish(&self, finish: SyncDriverFinish) {
     match finish {
-      Some(true) => self.spawn_drive(),
-      Some(false) => self.run_sync_fallback_locked(true),
-      None => self.notify_settle(),
+      SyncDriverFinish::Spawn(h) => self.spawn_drive_on(h),
+      SyncDriverFinish::SyncFallbackDispose => self.run_sync_fallback_locked(true),
+      SyncDriverFinish::NotifySettle => self.notify_settle(),
     }
   }
   fn wake_provision_contenders(&self, provisions: &RealmMap<Arc<ServiceBinding>>, released_res: &[(Arc<str>, RealmId)]) {
@@ -59,10 +65,10 @@ impl Fiber {
   fn spawn_then_drive<F: Future<Output = ()> + Send + 'static>(&self, make: impl FnOnce(Fiber) -> F) -> bool {
     let f = self.clone();
     self.inner.root.runtime.try_spawn_work(move || {
-      let (f2, fut) = (f.clone(), make(f));
+      let (f2, mut guard, fut) = (f.clone(), f.driver_guard(), make(f));
       async move {
         fut.await;
-        f2.drive().await;
+        f2.drive_with_guard(&mut guard).await;
       }
     })
   }
@@ -115,13 +121,23 @@ impl Fiber {
     self.run_sync_fallback_cleanup(parts, true);
   }
   #[inline]
-  fn finish_sync_driver_locked(&self, d: &mut FiberData) -> Option<bool> {
-    if self.has_pending_work(d) && tokio::runtime::Handle::try_current().is_ok() {
-      (self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel), Some(true)).1
-    } else if d.disposed && d.state != FiberState::Disposed {
-      (self.set_state_locked(d, FiberState::Unloading), Some(false)).1
+  fn finish_sync_driver_locked(&self, d: &mut FiberData) -> SyncDriverFinish {
+    if self.has_pending_work(d) {
+      if let Some(h) = self.inner.root.runtime.handle() {
+        self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
+        SyncDriverFinish::Spawn(h)
+      } else if d.disposed && d.state != FiberState::Disposed {
+        self.set_state_locked(d, FiberState::Unloading);
+        SyncDriverFinish::SyncFallbackDispose
+      } else {
+        d.driver_active = false;
+        self.sync_bits(d);
+        SyncDriverFinish::NotifySettle
+      }
     } else {
-      ((d.driver_active, d.observed) = (false, d.requested), self.sync_bits(d), None).2
+      (d.driver_active, d.observed) = (false, d.requested);
+      self.sync_bits(d);
+      SyncDriverFinish::NotifySettle
     }
   }
   #[inline]
@@ -172,7 +188,7 @@ impl Fiber {
   }
   fn commit_apply_result(
     &self, run_gen: u64, run_epoch: u64, rt: &ComponentRuntime, res: Result<EffectOutput, CoreError>, finish_sync: bool, mount_attach: Option<(Context, ParentDisposer)>,
-  ) -> (ApplyOutcome, Option<bool>) {
+  ) -> (ApplyOutcome, SyncDriverFinish) {
     let detach_pd;
     let out = match res {
       Ok(output) => {
@@ -187,7 +203,7 @@ impl Fiber {
             if let Some(pd) = detach_pd {
               pd.detach(self);
             }
-            return (Some(Ok(entry)), None);
+            return (Some(Ok(entry)), SyncDriverFinish::NotifySettle);
           }
           if !rt.provide.is_empty() && !d.disposed && !Self::is_superseded_locked(&d, run_epoch) {
             let missing: Vec<_> = rt
@@ -201,7 +217,7 @@ impl Fiber {
               .collect();
             if !missing.is_empty() {
               drop(d);
-              return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), None);
+              return (Some(Err((CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing.join(", "))), true))), SyncDriverFinish::NotifySettle);
             }
           }
           let mut withheld = Vec::new();
@@ -214,7 +230,7 @@ impl Fiber {
             }
             self.set_state_locked(&mut d, FiberState::Active)
           };
-          (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { None }, withheld, reserved)
+          (active && d.has_provisions(), if finish_sync { self.finish_sync_driver_locked(&mut d) } else { SyncDriverFinish::NotifySettle }, withheld, reserved)
         };
         if !reserved.is_empty() {
           _ = self.inner.root.services.release_reservations(&reserved, true);
@@ -234,12 +250,12 @@ impl Fiber {
             let had_committed = d.cold.as_deref_mut().is_some_and(|co| co.committed_inject.take().is_some());
             was_live && (had_committed || d.inject.is_some())
           };
-          (d.disposed, c, (d.disposed && finish_sync).then(|| self.finish_sync_driver_locked(&mut d)).flatten(), bump_adm)
+          (d.disposed, c, if d.disposed && finish_sync { self.finish_sync_driver_locked(&mut d) } else { SyncDriverFinish::NotifySettle }, bump_adm)
         };
         if bump_adm {
           self.inner.root.bump_adm_structural();
         }
-        if disposed { (None, finish) } else { (Some(Err((err, cleanup))), None) }
+        if disposed { (None, finish) } else { (Some(Err((err, cleanup))), SyncDriverFinish::NotifySettle) }
       }
     };
     if let Some(pd) = detach_pd {
@@ -470,15 +486,34 @@ impl Fiber {
     });
     signal.into_iter().for_each(|s| s.trigger(None));
     if !in_apply {
-      if let Some(fut) = self.take_inline_driver() {
-        fut.await;
+      self.inner.root.runtime.capture_current();
+      loop {
+        if let Some(fut) = self.take_inline_driver() {
+          fut.await;
+        }
+        if self.state() == FiberState::Disposed {
+          break;
+        }
+        self
+          .wait_settle(|| {
+            let d = read(&self.inner.data);
+            !d.driver_active || d.state == FiberState::Disposed
+          })
+          .await;
       }
-      self.wait_settle(|| self.state() == FiberState::Disposed).await;
     }
   }
-  pub(super) async fn drive(&self) {
+  pub(super) fn driver_guard(&self) -> DropGuard<impl FnOnce() + 'static + use<>> {
     let fiber = self.clone();
-    let mut guard = DropGuard(Some(move || _ = fiber.clear_driver_active().then(|| (fiber.inner.root.runtime.exit_work(), fiber.notify_settle()))));
+    DropGuard(Some(move || {
+      if fiber.clear_driver_active() {
+        fiber.inner.root.runtime.exit_work();
+        fiber.notify_settle();
+      }
+    }))
+  }
+  pub(super) async fn drive_with_guard<F: FnOnce()>(&self, guard: &mut DropGuard<F>) {
+    self.inner.root.runtime.capture_current();
     while self.run_steps(false).await {
       if let Some((config, reply)) = { write(&self.inner.data).cold.as_deref_mut().and_then(|c| c.pending_update.take()) } {
         let res = self.run_update(config).await;
