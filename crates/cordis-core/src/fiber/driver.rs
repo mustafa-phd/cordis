@@ -46,7 +46,7 @@ impl Fiber {
   }
   fn dispatch_sync_driver_finish(&self, finish: SyncDriverFinish) {
     match finish {
-      SyncDriverFinish::Spawn(h) => self.spawn_drive_on(h),
+      SyncDriverFinish::Spawn(h) => self.spawn_drive_on(&h),
       SyncDriverFinish::SyncFallbackDispose => self.run_sync_fallback_locked(true),
       SyncDriverFinish::NotifySettle => self.notify_settle(),
     }

@@ -1325,7 +1325,7 @@ fn fiber_try_dispose_sync_into_without_tokio_reports_upgraded_scope_store_error(
   let mut fut = std::pin::pin!(fiber.dispose());
   let waker = std::task::Waker::noop();
   let mut cx = std::task::Context::from_waker(waker);
-  let poll = std::future::Future::poll(fut.as_mut(), &mut cx);
+  let poll = Future::poll(fut.as_mut(), &mut cx);
   assert!(poll.is_ready());
   assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::AsyncDisposalRequired)), "expected AsyncDisposalRequired error report without Tokio runtime");
   assert!(!scope.is_scope_disposed(), "upgraded ScopeStore must remain undisposed for later async cleanup");
@@ -2178,7 +2178,7 @@ async fn scope_store_sync_rollback_persists_first_error_across_async_fallback() 
       const NAME: &'static str = "ci/ss-err-trigger-concurrent";
       type Metadata = ();
     }
-    let entered = Arc::new(std::sync::Barrier::new(2));
+    let entered = Arc::new(Barrier::new(2));
     let entered_c = Arc::clone(&entered);
 
     let _p_trig = root
@@ -2196,7 +2196,7 @@ async fn scope_store_sync_rollback_persists_first_error_across_async_fallback() 
     let outer = root.with_child_scope();
     let _ = outer.service::<TriggerConcurrent>().unwrap();
     let outer_sync = outer.clone();
-    let t = std::thread::spawn(move || outer_sync.dispose_scope_sync());
+    let t = thread::spawn(move || outer_sync.dispose_scope_sync());
     entered.wait();
     let async_res = outer.dispose_scope().await;
     let sync_res = t.join().unwrap();
@@ -2211,7 +2211,7 @@ async fn tracked_next_fut_outer_panic_after_pending_attributes_to_outer_layer() 
   struct OuterPanicCasc;
   impl EventKey for OuterPanicCasc {
     const NAME: &'static str = "ci/outer-panic-after-pending";
-    type Mode = cordis_core::AsyncCascadeMode;
+    type Mode = AsyncCascadeMode;
     type Payload = ();
     type Output = usize;
   }
@@ -2269,7 +2269,7 @@ fn wildcard_cache_concurrent_clear_and_duplicate_refresh_stay_consistent() {
   // Repeatedly churn wildcard registrations while emitting on the same topic to exercise
   // wild_mask ordering and WildCacheEntries duplicate-key FIFO replacement.
   let root_bg = root.clone();
-  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let done = Arc::new(AtomicBool::new(false));
   let done_bg = Arc::clone(&done);
   let t = thread::spawn(move || {
     while !done_bg.load(Ordering::Relaxed) {
@@ -2312,7 +2312,7 @@ fn service_locator_contains_and_keys_do_not_materialize_deferred_checked_factori
 
   let lc = Arc::clone(&lazy_calls);
   let _l = root
-    .provide_keyed_factory::<CheckedKeyed, _>("lazy-err", cordis_core::MultiLifetime::Lazy, move |_| {
+    .provide_keyed_factory::<CheckedKeyed, _>("lazy-err", MultiLifetime::Lazy, move |_| {
       lc.fetch_add(1, Ordering::SeqCst);
       Err(CoreError::custom("lazy-boom"))
     })
@@ -2320,7 +2320,7 @@ fn service_locator_contains_and_keys_do_not_materialize_deferred_checked_factori
 
   let tc = Arc::clone(&trans_calls);
   let _t = root
-    .provide_keyed_factory::<CheckedKeyed, _>("transient", cordis_core::MultiLifetime::Transient, move |_| {
+    .provide_keyed_factory::<CheckedKeyed, _>("transient", MultiLifetime::Transient, move |_| {
       tc.fetch_add(1, Ordering::SeqCst);
       Ok(Arc::new(CheckedKeyed(2)))
     })
@@ -2328,7 +2328,7 @@ fn service_locator_contains_and_keys_do_not_materialize_deferred_checked_factori
 
   let sc = Arc::clone(&scoped_calls);
   let _s = root
-    .provide_keyed_factory::<CheckedKeyed, _>("scoped", cordis_core::MultiLifetime::Scoped, move |_| {
+    .provide_keyed_factory::<CheckedKeyed, _>("scoped", MultiLifetime::Scoped, move |_| {
       sc.fetch_add(1, Ordering::SeqCst);
       Ok(Arc::new(CheckedKeyed(3)))
     })
@@ -2394,9 +2394,9 @@ async fn scoped_service_provider_overrides_precedence_isolation_and_cleanup() {
   async fn mount_child(parent: &Context) -> Context {
     let slot = Arc::new(std::sync::Mutex::new(None));
     let s = Arc::clone(&slot);
-    let comp = cordis_core::Component::new(move |ctx: Context| {
+    let comp = Component::new(move |ctx: Context| {
       *s.lock().unwrap() = Some(ctx);
-      Ok(cordis_core::EffectOutput::None)
+      Ok(EffectOutput::None)
     })
     .with_inject([BaseSvc::NAME, "ci-named-ov"]);
     let f = parent.use_component(comp).unwrap();
@@ -2458,9 +2458,9 @@ async fn service_override_admission_control_blocks_undeclared_and_inactive_conte
   let undeclared_ctx = Arc::new(std::sync::Mutex::new(None));
   let uc = Arc::clone(&undeclared_ctx);
   let f_undeclared = root
-    .use_component(cordis_core::Component::new(move |ctx: Context| {
+    .use_component(Component::new(move |ctx: Context| {
       *uc.lock().unwrap() = Some(ctx);
-      Ok(cordis_core::EffectOutput::None)
+      Ok(EffectOutput::None)
     }))
     .unwrap();
   f_undeclared.await_active().await.unwrap();
@@ -2481,10 +2481,10 @@ async fn service_override_admission_control_blocks_undeclared_and_inactive_conte
   let dc = Arc::clone(&declared_ctx);
   let f_declared = root
     .use_component(
-      cordis_core::Component::new(move |ctx: Context| {
+      Component::new(move |ctx: Context| {
         *dc.lock().unwrap() = Some(ctx.clone());
         let ur2 = Arc::clone(&ur);
-        Ok(cordis_core::EffectOutput::sync(move || {
+        Ok(EffectOutput::sync(move || {
           *ur2.lock().unwrap() = ctx.service::<AdmSvc>().ok().map(|s| s.0);
           Ok(())
         }))
@@ -2507,9 +2507,9 @@ async fn service_override_admission_control_blocks_undeclared_and_inactive_conte
   let pc = Arc::clone(&pend_ctx);
   let f_pending = root
     .use_component(
-      cordis_core::Component::new(move |ctx: Context| {
+      Component::new(move |ctx: Context| {
         *pc.lock().unwrap() = Some(ctx);
-        Ok(cordis_core::EffectOutput::None)
+        Ok(EffectOutput::None)
       })
       .with_inject([AdmSvc::NAME, MissingDep::NAME]),
     )
@@ -2545,10 +2545,10 @@ async fn service_override_readiness_and_dependent_unloading() {
   let (ue, au, sn) = (Arc::clone(&unloading_entered), Arc::clone(&allow_unload), Arc::clone(&seen));
   let child = root
     .use_component(
-      cordis_core::Component::new(move |ctx: Context| {
+      Component::new(move |ctx: Context| {
         sn.lock().unwrap().push(ctx.service::<OvOnlySvc>()?.0);
         let (ue2, au2) = (Arc::clone(&ue), Arc::clone(&au));
-        Ok(cordis_core::EffectOutput::async_fn(move || async move {
+        Ok(EffectOutput::async_fn(move || async move {
           ue2.notify_one();
           au2.notified().await;
           Ok(())
@@ -2580,7 +2580,7 @@ async fn service_override_readiness_and_dependent_unloading() {
   // Checked override failing check shadows base provider and keeps child Pending until disposed.
   let _base_chk = root.provide(Arc::new(CheckedOvSvc(1))).unwrap();
   let bad_ov = root.override_service(Arc::new(CheckedOvSvc(0))).unwrap();
-  let chk_child = root.use_component(cordis_core::Component::new(|_: Context| Ok(cordis_core::EffectOutput::None)).with_inject([CheckedOvSvc::NAME])).unwrap();
+  let chk_child = root.use_component(Component::new(|_: Context| Ok(EffectOutput::None)).with_inject([CheckedOvSvc::NAME])).unwrap();
   assert_eq!(chk_child.settle().await.state(), cordis_core::FiberState::Pending);
   bad_ov.dispose().await.unwrap();
   chk_child.await_active().await.unwrap();
@@ -2599,7 +2599,7 @@ fn stale_runtime_handle_disposal_does_not_leak_child_fibers_or_scope_stores() {
       let child_slot = Arc::new(std::sync::Mutex::new(None));
       let cs = Arc::clone(&child_slot);
       let parent = root
-        .use_component(cordis_core::Component::new(move |ctx: Context| {
+        .use_component(Component::new(move |ctx: Context| {
           let scoped = ctx.with_child_scope();
           let sd2 = Arc::clone(&sd);
           let _ = scoped.on_dispose(move || {
@@ -2607,15 +2607,15 @@ fn stale_runtime_handle_disposal_does_not_leak_child_fibers_or_scope_stores() {
             Ok(())
           })?;
           let cd2 = Arc::clone(&cd);
-          let cf = ctx.use_component(cordis_core::Component::new(move |_| {
+          let cf = ctx.use_component(Component::new(move |_| {
             let cd3 = Arc::clone(&cd2);
-            Ok(cordis_core::EffectOutput::sync(move || {
+            Ok(EffectOutput::sync(move || {
               cd3.fetch_add(1, Ordering::SeqCst);
               Ok(())
             }))
           }))?;
           *cs.lock().unwrap() = Some(cf);
-          Ok(cordis_core::EffectOutput::None)
+          Ok(EffectOutput::None)
         }))
         .unwrap();
       parent.await_active().await.unwrap();
@@ -2631,7 +2631,7 @@ fn stale_runtime_handle_disposal_does_not_leak_child_fibers_or_scope_stores() {
   // Disposing off-runtime must detect the dead handle and synchronously dispose child & ScopeStore.
   let mut fut = std::pin::pin!(parent_fiber.dispose());
   let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-  let res = std::future::Future::poll(fut.as_mut(), &mut cx);
+  let res = Future::poll(fut.as_mut(), &mut cx);
   assert!(matches!(res, std::task::Poll::Ready(Ok(()))), "off-runtime dispose with dead handle should complete synchronously");
   assert!(parent_fiber.is_disposed());
   assert!(child_fiber.is_disposed());
@@ -2696,16 +2696,16 @@ async fn async_cascade_laziness_sync_panic_recovery_and_inherited_name_updates()
   let ps = Arc::clone(&pctx_slot);
   let parent = root
     .use_component(
-      cordis_core::Component::new(move |ctx: Context| {
+      Component::new(move |ctx: Context| {
         *ps.lock().unwrap() = Some(ctx);
-        Ok(cordis_core::EffectOutput::None)
+        Ok(EffectOutput::None)
       })
       .with_name("named-parent"),
     )
     .unwrap();
   parent.await_active().await.unwrap();
   let pctx = pctx_slot.lock().unwrap().take().unwrap();
-  let anon_child = pctx.use_component(cordis_core::Component::new(|_: Context| Ok(cordis_core::EffectOutput::None))).unwrap();
+  let anon_child = pctx.use_component(Component::new(|_: Context| Ok(EffectOutput::None))).unwrap();
   anon_child.await_active().await.unwrap();
   assert_eq!(parent.name(), "named-parent");
   assert_eq!(anon_child.name(), "named-parent");
@@ -2749,7 +2749,7 @@ async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_
   let root_fiber = root.fiber().clone();
   let child = root
     .use_component(
-      cordis_core::Component::new(move |ctx: Context| {
+      Component::new(move |ctx: Context| {
         let l1 = Arc::clone(&l_child);
         let c1 = ctx.clone();
         let rf1 = root_fiber.clone();
@@ -2768,7 +2768,7 @@ async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_
           Ok(())
         })?;
         let l3 = Arc::clone(&l_child);
-        Ok(cordis_core::EffectOutput::sync(move || {
+        Ok(EffectOutput::sync(move || {
           l3.lock().unwrap().push("child_dispose".to_owned());
           Ok(())
         }))
@@ -2790,10 +2790,10 @@ async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_
   let disposed_after_panic = Arc::new(AtomicBool::new(false));
   let dap = Arc::clone(&disposed_after_panic);
   let child_panic = root_panic
-    .use_component(cordis_core::Component::new(move |ctx: Context| {
+    .use_component(Component::new(move |ctx: Context| {
       let _ = ctx.on_drain_sync(|| panic!("drain-boom"))?;
       let dap2 = Arc::clone(&dap);
-      Ok(cordis_core::EffectOutput::sync(move || {
+      Ok(EffectOutput::sync(move || {
         dap2.store(true, Ordering::SeqCst);
         Ok(())
       }))
@@ -2811,10 +2811,10 @@ async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_
   let disposed_after_timeout = Arc::new(AtomicBool::new(false));
   let dat = Arc::clone(&disposed_after_timeout);
   let child_to = root_to
-    .use_component(cordis_core::Component::new(move |ctx: Context| {
+    .use_component(Component::new(move |ctx: Context| {
       let _ = ctx.on_drain(|| async { std::future::pending::<Result<(), CoreError>>().await })?;
       let dat2 = Arc::clone(&dat);
-      Ok(cordis_core::EffectOutput::sync(move || {
+      Ok(EffectOutput::sync(move || {
         dat2.store(true, Ordering::SeqCst);
         Ok(())
       }))

@@ -524,9 +524,7 @@ async fn failed_decorator_disposal_never_leaves_stale_wrapper_published() {
   let pd = Arc::clone(&panic_d);
   let dp1 = root
     .decorate_priority::<MsgService, _>(1, move |inner, _| {
-      if pd.load(Ordering::Acquire) {
-        panic!("d1-recompose-panic");
-      }
+      assert!(!pd.load(Ordering::Acquire), "d1-recompose-panic");
       Ok(Arc::new(MsgService(format!("p1({})", inner.0))))
     })
     .unwrap();
@@ -680,7 +678,7 @@ async fn wave4a_private_service_decorator_visibility_and_notifications() {
         sr.fetch_add(1, Ordering::SeqCst);
         Ok(EffectOutput::None)
       })
-      .with_inject(cordis_core::Inject::empty().optional::<MsgService>())
+      .with_inject(Inject::empty().optional::<MsgService>())
       .with_static_name("sibling-watcher"),
     )
     .unwrap();

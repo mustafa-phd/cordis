@@ -286,9 +286,7 @@ async fn assert_sync_mount_cancels_spawned_task(should_panic: bool, name: &str, 
           let _g = guard;
           std::future::pending::<()>().await;
         }));
-        if should_panic {
-          panic!("{expected}");
-        }
+        assert!(!should_panic, "{expected}");
         Err(CoreError::custom(expected))
       })
       .with_name(name),
@@ -1633,9 +1631,7 @@ async fn assert_on_update_pre_restart_failure(should_panic: bool, expected: &'st
     })?;
     let _hook = ctx.fiber().on_update(move |_, _next| {
       Box::pin(async move {
-        if should_panic {
-          panic!("{expected}");
-        }
+        assert!(!should_panic, "{expected}");
         Err(CoreError::custom(expected))
       })
     })?;
