@@ -2177,17 +2177,28 @@ async fn linux_follow_confined_watch_narrows_on_narrow_add() {
   wide_w.expect(WatchEventKind::Create, "/wide/sub/narrow/link_shared/before.txt").await;
   let wds_before = count_inotify_watches();
 
-  // Adding narrow_w narrows wide/sub/narrow's confine root to wide/sub/narrow/, pruning link_shared's watch.
+  // Adding narrow_w must NOT blind wide_w: link_shared stays watched for wide_w while narrow_w filters it out.
   let mut narrow_w = WatchHarness::start_exclusive(&narrow_fs, &narrow_url, opts).await;
-  wait_until("link_shared watch pruned after narrow_w added", || async { count_inotify_watches() < wds_before }).await;
+  assert!(count_inotify_watches() >= wds_before, "adding narrower watcher must not prune link_shared while wide_w is active");
 
   dir.write_file("wide/sub/narrow/link_shared/during.txt", "2");
+  wide_w.expect(WatchEventKind::Create, "/wide/sub/narrow/link_shared/during.txt").await;
   dir.write_file("wide/sub/narrow/inside.txt", "ok");
   narrow_w.expect(WatchEventKind::Create, "/wide/sub/narrow/inside.txt").await;
   while let Ok(ev) = narrow_w.rx.try_recv() {
     assert!(!ev.url.as_str().contains("link_shared"), "narrow_w leaked out-of-confine symlink event: {ev:?}");
   }
 
-  narrow_w.dispose();
+  // Once wide_w is disposed, only narrow_w remains, so reconciliation must prune link_shared and never re-attach it.
   wide_w.dispose();
+  wait_until("link_shared watch pruned after wide_w disposed", || async { count_inotify_watches() < wds_before }).await;
+
+  dir.write_file("wide/sub/narrow/link_shared/after_dispose.txt", "3");
+  dir.write_file("wide/sub/narrow/inside2.txt", "ok2");
+  narrow_w.expect(WatchEventKind::Create, "/wide/sub/narrow/inside2.txt").await;
+  while let Ok(ev) = narrow_w.rx.try_recv() {
+    assert!(!ev.url.as_str().contains("link_shared"), "narrow_w leaked symlink event after reconciliation: {ev:?}");
+  }
+
+  narrow_w.dispose();
 }

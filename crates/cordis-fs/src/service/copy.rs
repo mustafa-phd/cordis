@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
   ByteStream, CopyFilter, CopyFilterEntry, CopyOptions, EntryType, FileTimes, FsError, FsErrorCode, FsPermissionSet, FsResult, GlobMatcher, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
-  error::{ensure, fserr, inv_path},
+  error::{ensure, fserr, inv_path, not_sup},
   path::{ensure_trailing_slash, next_temp_name},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -80,8 +80,8 @@ impl Fs {
         if dm.provider.supported_ops().stat && self.lstat_copy_dest(dm, dst).await?.entry_type == EntryType::Directory {
           return Err(fserr(FsErrorCode::IsADirectory, dst, "is a directory"));
         }
-        if !opts.force {
-          return if opts.error_on_exist { Err(e) } else { Ok(0) };
+        if opts.is_no_clobber() {
+          return if opts.is_error_on_exist() { Err(e) } else { Ok(0) };
         }
         if sm.provider.supported_ops().stat
           && dm.provider.supported_ops().stat
@@ -127,17 +127,19 @@ impl Fs {
     }
   }
   async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount, opts: &CopyOptions) -> FsResult<u64> {
-    if sm.id == dm.id && sm.provider.supported_ops().copy {
-      let follow = if sm.provider.capabilities().local_confinement { (opts.dereference, opts.force && opts.dereference) } else { (true, opts.force) };
+    let no_clobber = opts.is_no_clobber();
+    let err_on_exist = opts.is_error_on_exist();
+    if !opts.atomic && sm.id == dm.id && sm.provider.supported_ops().copy {
+      let follow = if sm.provider.capabilities().local_confinement { (opts.dereference, !no_clobber && opts.dereference) } else { (true, !no_clobber) };
       let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", follow).await?;
       match sm.provider.copy_with(cf, ct, CopyOptions { exclude: Vec::new(), filter: None, ..opts.clone() }, &ctx).await {
         Ok(n) => return Ok(n),
-        Err(e) if !opts.force && e.code == FsErrorCode::NotSupported => {}
+        Err(e) if no_clobber && e.code == FsErrorCode::NotSupported => {}
         Err(e) => return Err(redact_err_any(self.policy.as_deref(), e, &[(from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE)], "copy")),
       }
     }
     let (sops, dops) = (sm.provider.supported_ops(), dm.provider.supported_ops());
-    if opts.force
+    if !no_clobber
       && sops.read
       && dops.write
       && sops.stat
@@ -153,21 +155,18 @@ impl Fs {
     {
       return Ok(sr.stats.size);
     }
-    let src_times = if opts.preserve_timestamps && sops.stat && dops.set_times {
-      let st = self.stat(from).await?;
-      Some(FileTimes { accessed_ms: st.atime_ms, modified_ms: Some(st.mtime_ms) })
-    } else {
-      None
-    };
+    let src_stat = if sops.stat && ((opts.preserve_timestamps && dops.set_times) || opts.atomic) { Some(self.stat(from).await?) } else { None };
+    let src_times = src_stat.as_ref().filter(|_| opts.preserve_timestamps && dops.set_times).map(|st| FileTimes { accessed_ms: st.atime_ms, modified_ms: Some(st.mtime_ms) });
+    let src_mode = src_stat.as_ref().and_then(|st| st.mode);
     let rd = self.open_read(from, Vec::new(), None)?.await?;
-    let use_exclusive = !opts.force && dm.provider.capabilities().exclusive;
-    if !opts.force
+    let use_exclusive = no_clobber && dm.provider.capabilities().exclusive;
+    if no_clobber
       && !use_exclusive
-      && let Some(v) = self.check_dest_not_dir(dm, to, None, opts.error_on_exist).await?
+      && let Some(v) = self.check_dest_not_dir(dm, to, None, err_on_exist).await?
     {
       return Ok(v);
     }
-    let cleanup = !opts.force && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
+    let cleanup = no_clobber && !opts.atomic && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let cnt = Arc::clone(&total);
     let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
@@ -176,9 +175,10 @@ impl Fs {
       }
       item
     }));
-    if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), WriteOptions { exclusive: use_exclusive, ..Default::default() }).await {
-      if !opts.force && err.code == FsErrorCode::AlreadyExists {
-        return Ok(self.check_dest_not_dir(dm, to, Some(err), opts.error_on_exist).await?.unwrap_or(0));
+    let write_opts = WriteOptions { exclusive: use_exclusive, atomic: opts.atomic, mode: src_mode, ..Default::default() };
+    if let Err(err) = self.write_source(to.clone(), WriteSource::Stream(counted), write_opts).await {
+      if no_clobber && err.code == FsErrorCode::AlreadyExists {
+        return Ok(self.check_dest_not_dir(dm, to, Some(err), err_on_exist).await?.unwrap_or(0));
       }
       if cleanup && !matches!(err.code, FsErrorCode::AlreadyExists | FsErrorCode::IsADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) {
         let _ = self.remove_with(to, RemoveOptions { recursive: false, force: true }).await;
@@ -209,17 +209,29 @@ impl Fs {
       if sm.provider.supported_ops().stat {
         let st = if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? };
         if st.entry_type == EntryType::Directory {
+          ensure(!opts.atomic, || not_sup(&from, "atomic copy is not supported for directories"))?;
           self.check_containment(&from, &to, &sm, &dm, "copy").await?;
+        } else if opts.atomic && !opts.dereference && st.entry_type == EntryType::Symlink {
+          return Err(not_sup(&from, "atomic copy is not supported for symlinks"));
         }
       }
       return self.copy_tree_tracked(from, to, opts).await.0;
     }
-    let native_same_mount = !opts.dereference && opts.filter.is_none() && sm.id == dm.id && sm.provider.supported_ops().copy && (self.policy.is_none() || sm.provider.capabilities().local_confinement);
-    let src_type = if !native_same_mount && sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some()) {
+    let native_same_mount =
+      !opts.atomic && !opts.dereference && opts.filter.is_none() && sm.id == dm.id && sm.provider.supported_ops().copy && (self.policy.is_none() || sm.provider.capabilities().local_confinement);
+    let src_type = if !native_same_mount && sm.provider.supported_ops().stat && (!opts.dereference || opts.filter.is_some() || opts.atomic) {
       Some((if opts.dereference { self.stat(&from).await? } else { self.lstat(&from).await? }).entry_type)
     } else {
       None
     };
+    if opts.atomic {
+      if src_type == Some(EntryType::Directory) {
+        return Err(not_sup(&from, "atomic copy is not supported for directories"));
+      }
+      if !opts.dereference && src_type == Some(EntryType::Symlink) {
+        return Err(not_sup(&from, "atomic copy is not supported for symlinks"));
+      }
+    }
     if !allows_copy_entry(opts.filter.as_ref(), &from, &to, "", src_type.unwrap_or(EntryType::File), 0) {
       return Ok(0);
     }

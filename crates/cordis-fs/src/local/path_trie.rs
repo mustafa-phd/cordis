@@ -143,6 +143,21 @@ impl<V> PathTrie<V> {
     false
   }
 
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn visit_ancestors<'a>(&'a self, path: &Path, mut f: impl FnMut(&'a V, bool)) {
+    let mut cur = 0usize;
+    for comp in path.components() {
+      if let Some(v) = self.nodes[cur].value.as_ref() {
+        f(v, false);
+      }
+      let Some(&next) = self.nodes[cur].children.get(comp.as_os_str()) else { return };
+      cur = next;
+    }
+    if let Some(v) = self.nodes[cur].value.as_ref() {
+      f(v, true);
+    }
+  }
+
   pub(in crate::local) fn find_deepest_ancestor<R>(&self, path: &Path, mut extract: impl FnMut(&V) -> Option<R>) -> Option<R> {
     let mut cur = 0usize;
     let mut found = None;

@@ -1,6 +1,6 @@
 use super::{
-  CopyOptions, DirEntry, EntryType, FileTimes, FsError, FsPolicy, FsResult, GlobMatcher, OpenOptions, ReadOptions, RealpathResult, ResolveAndStatResult, StatFs, StatOptions, Stats, WalkEntry,
-  WalkOptions, WatchDisposer, Watcher, WriteOptions, WriteResult,
+  AccessMode, CopyOptions, DirEntry, EntryType, FileTimes, FsError, FsPolicy, FsResult, GlobMatcher, OpenOptions, ReadOptions, RealpathResult, ResolveAndStatResult, StatFs, StatOptions, Stats,
+  WalkEntry, WalkOptions, WatchDisposer, Watcher, WriteOptions, WriteResult,
   path::{append_encoded_segments, is_trailing_dir, split_parent_leaf},
 };
 use futures_util::{
@@ -157,6 +157,7 @@ pub struct SupportedOps {
   pub open: bool,
   pub open_temp_file: bool,
   pub statfs: bool,
+  pub access: bool,
 }
 impl SupportedOps {
   pub const ALL: Self = Self {
@@ -179,6 +180,7 @@ impl SupportedOps {
     open: true,
     open_temp_file: true,
     statfs: true,
+    access: true,
   };
 }
 pub const MAX_READ_AT_LEN: usize = 16 * 1024 * 1024;
@@ -316,6 +318,7 @@ pub trait FsProvider: Send + Sync {
     fn open(&self, url: Url, _o: OpenOptions, _ctx: &OpContext) -> Box<dyn FileHandle> => url;
     fn open_temp_file(&self, dir: Url, _mode: Option<u32>, _ctx: &OpContext) -> Box<dyn FileHandle> => dir;
     fn statfs(&self, url: Url, _ctx: &OpContext) -> StatFs => url;
+    fn access(&self, url: Url, _mode: AccessMode, _ctx: &OpContext) -> () => url;
   }
   fn remove_sync(&self, _url: &Url, _recursive: bool, _ctx: &OpContext) -> Option<FsResult<()>> {
     None
@@ -327,7 +330,7 @@ pub trait FsProvider: Send + Sync {
     Box::pin(std::future::ready(Ok(())))
   }
   fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
-    if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
+    if !opts.is_no_clobber() && !opts.atomic { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
   }
   fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     self.write(url, bytes_stream(data), opts, ctx)

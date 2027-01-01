@@ -91,9 +91,11 @@ impl FsProvider for MemoryFs {
         ensure(len <= self.inner.max_file_bytes, || size_limit_err(len, self.inner.max_file_bytes, &dl.url))?;
         CopyPayload::File(data, meta, len)
       };
+      let no_clobber = opts.is_no_clobber();
+      let err_on_exist = opts.is_error_on_exist();
       let (dest_mode, copied_len) = match &payload {
         CopyPayload::Symlink(_) => (NO_FOLLOW_MISS, 0),
-        CopyPayload::File(_, _, len) => (if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS }, *len),
+        CopyPayload::File(_, _, len) => (if no_clobber { NO_FOLLOW_MISS } else { FOLLOW_MISS }, *len),
       };
       let now = now_millis();
       st.root_mut(&dl.root, now);
@@ -101,10 +103,10 @@ impl FsProvider for MemoryFs {
       ensure(!d_key.is_empty(), || err(FsErrorCode::IsADirectory, &dl.url))?;
       let prev = d_ok.then(|| st.entry(&dl.root, &d_key)).flatten();
       ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &dl.url))?;
-      if !opts.force && prev.is_some() {
-        return if opts.error_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, None)) };
+      if no_clobber && prev.is_some() {
+        return if err_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, None)) };
       }
-      if opts.force && sl.root == dl.root && s_key == d_key {
+      if !no_clobber && sl.root == dl.root && s_key == d_key {
         return Ok((copied_len, None));
       }
       let created = prev.is_none();
@@ -314,6 +316,18 @@ impl FsProvider for MemoryFs {
   }
   fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     ready_fut(self.read_lookup(url, follow, false, false, Some(virtual_root_stats), |_, _, entry, trail, u| check_trail_dir(trail, entry.is_dir(), u).map(|()| entry.stats())))
+  }
+  fn access(&self, url: Url, mode: crate::AccessMode, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    ready_fut(self.read_lookup(url, true, false, false, Some(|| ()), |_, _, entry, trail, u| {
+      check_trail_dir(trail, entry.is_dir(), u)?;
+      let perms = match &entry.kind {
+        EntryKind::File(node) => read(node).meta.mode,
+        EntryKind::Dir | EntryKind::Symlink(_) => entry.meta.mode,
+      };
+      match mode {
+        crate::AccessMode::Write => ensure((perms & 0o222) != 0, || fserr(FsErrorCode::PermissionDenied, u, "permission denied")),
+      }
+    }))
   }
   fn statfs(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<crate::StatFs>> {
     const BSIZE: u64 = 4096;

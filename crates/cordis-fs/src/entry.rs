@@ -2,6 +2,12 @@ pub use cordis_integrity::{DirEntry, EntryType, Stats};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, fmt, sync::Arc};
 use url::Url;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+  #[default]
+  Write,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTimes {
   pub accessed_ms: Option<i64>,
@@ -42,6 +48,8 @@ pub struct CopyOptions {
   pub recursive: bool,
   pub force: bool,
   pub error_on_exist: bool,
+  pub exclusive: bool,
+  pub atomic: bool,
   pub dereference: bool,
   pub preserve_timestamps: bool,
   pub exclude: Vec<String>,
@@ -50,7 +58,7 @@ pub struct CopyOptions {
 }
 impl Default for CopyOptions {
   fn default() -> Self {
-    Self { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None }
+    Self { recursive: false, force: true, error_on_exist: false, exclusive: false, atomic: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None }
   }
 }
 impl CopyOptions {
@@ -60,6 +68,14 @@ impl CopyOptions {
   {
     self.filter = Some(Arc::new(f));
     self
+  }
+  #[inline]
+  pub(crate) fn is_no_clobber(&self) -> bool {
+    !self.force || self.exclusive
+  }
+  #[inline]
+  pub(crate) fn is_error_on_exist(&self) -> bool {
+    self.error_on_exist || self.exclusive
   }
 }
 struct FnDebug;
@@ -93,7 +109,7 @@ macro_rules! impl_opts_debug_eq {
     impl Eq for $ty {}
   };
 }
-impl_opts_debug_eq!(CopyOptions, fields: [recursive, force, error_on_exist, dereference, preserve_timestamps, exclude], fns: [filter]);
+impl_opts_debug_eq!(CopyOptions, fields: [recursive, force, error_on_exist, exclusive, atomic, dereference, preserve_timestamps, exclude], fns: [filter]);
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WriteOptions {
@@ -217,6 +233,7 @@ pub struct WalkOptions {
   pub gitignore: bool,
   pub parents: bool,
   pub git_exclude: bool,
+  pub git_global: bool,
   pub ignore: bool,
   pub custom_ignore_filenames: Vec<String>,
   #[serde(skip)]
@@ -242,6 +259,7 @@ impl Default for WalkOptions {
       gitignore: false,
       parents: false,
       git_exclude: false,
+      git_global: false,
       ignore: false,
       custom_ignore_filenames: Vec::new(),
       filter_entry: None,
@@ -250,7 +268,7 @@ impl Default for WalkOptions {
   }
 }
 impl WalkOptions {
-  bool_setters!(ignore_hidden, gitignore, parents, git_exclude, ignore);
+  bool_setters!(ignore_hidden, gitignore, parents, git_exclude, git_global, ignore);
   pub fn custom_ignore_filenames<I, S>(mut self, filenames: I) -> Self
   where
     I: IntoIterator<Item = S>,
@@ -269,7 +287,7 @@ impl WalkOptions {
   }
   #[inline]
   pub(crate) fn needs_ancestor_ignores(&self) -> bool {
-    (self.parents && self.has_dir_ignore_files()) || self.git_exclude
+    (self.parents && self.has_dir_ignore_files()) || self.git_exclude || self.git_global
   }
   pub(crate) fn dir_ignore_filenames(&self) -> impl Iterator<Item = &str> {
     self.gitignore.then_some(".gitignore").into_iter().chain(self.ignore.then_some(".ignore")).chain(self.custom_ignore_filenames.iter().map(String::as_str))
@@ -293,7 +311,7 @@ impl WalkOptions {
     self
   }
 }
-impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore, parents, git_exclude, ignore, custom_ignore_filenames], fns: [filter_entry, sort_by]);
+impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore, parents, git_exclude, git_global, ignore, custom_ignore_filenames], fns: [filter_entry, sort_by]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,

@@ -8,15 +8,17 @@ mod watch;
 
 use slice::{SliceRange, append_slice, resolve_slices, slice_stream};
 
-pub use file_ref::{FileRef, OpenedFile, WriteSource};
+pub use file_ref::{DirEntryRef, DirEntryRefStream, DirRef, EntryRef, FileRef, OpenedFile, WriteSource};
 pub use temp::{PersistError, TempDir, TempFile, TempFileBuilder};
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) use walk::resolve_global_gitignore_path;
 #[cfg(any(feature = "memory", all(not(target_arch = "wasm32"), feature = "local")))]
 pub(crate) use walk::{AncestorIgnoreLayer, MAX_GITIGNORE_BYTES, WalkBackend, WalkDriver, WalkSymTarget, parse_gitdir_file};
 
 use crate::{
-  BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext, OpenOptions,
-  PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WatchOptions, Watcher,
-  WriteOptions, WriteResult, bytes_stream,
+  AccessMode, BoxFuture, ByteStream, CopyOptions, DirEntryStream, EntryType, FileTimes, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, FsResult, MkdirOptions, OpContext,
+  OpenOptions, PathInput, RangeCapability, ReadOptions, ReadResult, ReaddirEntry, RemoveOptions, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WatchOptions,
+  Watcher, WriteOptions, WriteResult, bytes_stream,
   entry::{clamp_range, match_version, validate_atomic_target, validate_open_opts, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   intercept::UrlPrefixTrie,
@@ -424,6 +426,15 @@ impl Fs {
   }
   pub fn file(&self, p: impl Into<PathInput>) -> FsResult<FileRef> {
     Ok(FileRef::new(self.clone(), self.resolve(p)?))
+  }
+  pub fn dir(&self, p: impl Into<PathInput>) -> FsResult<DirRef> {
+    Ok(DirRef::new(self.clone(), self.resolve_dir(p)?))
+  }
+  pub async fn access(&self, p: impl Into<PathInput>, mode: AccessMode) -> FsResult<()> {
+    let req = match mode {
+      AccessMode::Write => FsPermissionSet::WRITE,
+    };
+    self.run_op(p, req, |o| o.access, "access", true, move |prov, c, ctx| prov.access(c, mode, ctx)).await
   }
   pub async fn open(&self, p: impl Into<PathInput>, opts: OpenOptions) -> FsResult<OpenedFile> {
     let url = self.resolve(p)?;

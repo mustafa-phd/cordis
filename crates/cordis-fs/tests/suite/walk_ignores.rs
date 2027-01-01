@@ -248,3 +248,93 @@ async fn local_walk_parent_ignores_git_exclude_confinement_and_leaf_glob() {
   let wt_rels: Vec<_> = unconf.walk_with(dir.url("worktree_root/wt/sub/"), WalkOptions::default().ignore_hidden(true).git_exclude(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
   assert_eq!(wt_rels, vec!["keep.outer_wt".to_owned()], "local gitdir file must apply its exclude and stop upward search: {wt_rels:?}");
 }
+
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn walk_git_global_respects_core_excludes_file_xdg_precedence_and_confinement() {
+  use crate::common::TestDir;
+
+  let exe = std::env::current_exe().unwrap();
+  let dir = TestDir::new("walk-git-global");
+  dir.write("home/.config/git/ignore", "*.xdg\n");
+  dir.write("home/custom_global_ignore", "*.glob\nkeep_neg.glob\n");
+  dir.write("home/.gitconfig", "[core]\n\texcludesFile = ~/custom_global_ignore # inline comment\n");
+  dir.write("empty_cfg", "[core]\n\texcludesFile = \"\"\n");
+
+  dir.write("repo/.gitignore", "!keep_neg.glob\n");
+  dir.write("repo/drop.glob", "ignored globally");
+  dir.write("repo/keep_neg.glob", "re-included by repo .gitignore");
+  dir.write("repo/drop.xdg", "ignored by xdg");
+  dir.write("repo/keep.txt", "always kept");
+
+  let run_child = |mode: &str, extra_envs: &[(&str, &std::path::Path)]| {
+    let mut cmd = std::process::Command::new(&exe);
+    cmd
+      .args(["--exact", "walk_ignores::walk_git_global_child_helper", "--ignored", "--nocapture"])
+      .env("CORDIS_GIT_GLOBAL_TEST_MODE", mode)
+      .env("CORDIS_GIT_GLOBAL_TEST_REPO", dir.join("repo"))
+      .env_remove("GIT_CONFIG_GLOBAL")
+      .env_remove("XDG_CONFIG_HOME")
+      .env("HOME", dir.join("home"));
+    for (k, v) in extra_envs {
+      cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "child mode={mode} failed:\nstdout:\n{}\nstderr:\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+  };
+
+  // 1. Default HOME/.gitconfig core.excludesFile with ~/ expansion + repo .gitignore negation + confinement isolation.
+  run_child("gitconfig", &[]);
+  // 2. GIT_CONFIG_GLOBAL pointing to empty excludesFile disables global ignore fallback.
+  run_child("disabled", &[("GIT_CONFIG_GLOBAL", &dir.join("empty_cfg"))]);
+  // 3. GIT_CONFIG_GLOBAL="" (no excludesFile configured) falls back to XDG_CONFIG_HOME/git/ignore.
+  run_child("xdg", &[("GIT_CONFIG_GLOBAL", std::path::Path::new("")), ("XDG_CONFIG_HOME", &dir.join("home/.config"))]);
+}
+
+#[cfg(all(feature = "local", not(target_arch = "wasm32")))]
+#[tokio::test]
+#[ignore = "invoked by walk_git_global_respects_core_excludes_file_xdg_precedence_and_confinement"]
+async fn walk_git_global_child_helper() {
+  use crate::common::{confined_local_fs, local_fs};
+  use cordis_fs::LocalFs;
+  use url::Url;
+
+  let mode = std::env::var("CORDIS_GIT_GLOBAL_TEST_MODE").unwrap();
+  let repo = std::path::PathBuf::from(std::env::var("CORDIS_GIT_GLOBAL_TEST_REPO").unwrap());
+  let repo_url = Url::from_directory_path(&repo).unwrap();
+  let unconf = local_fs();
+
+  let opts_global = WalkOptions::default().ignore_hidden(true).gitignore(true).git_global(true);
+  let rels: Vec<_> = unconf.walk_with(&repo_url, opts_global.clone()).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+
+  match mode.as_str() {
+    "gitconfig" => {
+      assert!(!rels.iter().any(|p| p == "drop.glob"), "core.excludesFile must ignore drop.glob: {rels:?}");
+      assert!(rels.iter().any(|p| p == "keep_neg.glob"), "repo .gitignore negation must override global ignore: {rels:?}");
+      assert!(rels.iter().any(|p| p == "drop.xdg"), "explicit core.excludesFile overrides default xdg ignore: {rels:?}");
+      assert!(rels.iter().any(|p| p == "keep.txt"));
+
+      // Default (git_global: false) must NOT apply global ignore.
+      let default_rels: Vec<_> = unconf.walk_with(&repo_url, WalkOptions::default().ignore_hidden(true).gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+      assert!(default_rels.iter().any(|p| p == "drop.glob"), "git_global defaults to false: {default_rels:?}");
+
+      // Confined walks (both LocalFs::confined and FsPolicy) must NEVER read global gitignore outside confinement.
+      let policy_fs = confined_local_fs(&repo_url, FsPermissionSet::READ);
+      let direct_conf = Fs::new();
+      direct_conf.mount("file:", Arc::new(LocalFs::confined(&repo))).unwrap().detach();
+      for client in [&policy_fs, &direct_conf] {
+        let conf_rels: Vec<_> = client.walk_with(&repo_url, opts_global.clone()).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+        assert!(conf_rels.iter().any(|p| p == "drop.glob"), "confined walk must not read outside global gitignore: {conf_rels:?}");
+      }
+    }
+    "disabled" => {
+      assert!(rels.iter().any(|p| p == "drop.glob"), "empty excludesFile disables global ignore: {rels:?}");
+      assert!(rels.iter().any(|p| p == "drop.xdg"), "empty excludesFile disables xdg fallback: {rels:?}");
+    }
+    "xdg" => {
+      assert!(!rels.iter().any(|p| p == "drop.xdg"), "XDG_CONFIG_HOME/git/ignore must ignore drop.xdg: {rels:?}");
+      assert!(rels.iter().any(|p| p == "drop.glob"), "xdg fallback must not read custom_global_ignore: {rels:?}");
+    }
+    other => panic!("unexpected mode: {other}"),
+  }
+}

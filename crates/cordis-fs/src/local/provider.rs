@@ -3,17 +3,17 @@ use super::{
   confinement::{ConfinedRoot, RootCache, Target, clean_rel_cow, fast_confined_root, get_or_open_root, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, err_for, io_err, is_escape_err, not_dir, to_entry, to_entry_owned, to_path, to_path_cow, to_version},
   ops::{
-    LocalFileHandle, LocalWalkState, READDIR_BATCH, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync, open_for_write,
-    open_local, open_temp_file_sync, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync, stream_from_file,
-    stream_write_chunks, symlink_sync, sync_parent_dir_sync, to_std_file_times, unlink_if_inode, walk_next_batch,
+    LocalFileHandle, LocalWalkState, READDIR_BATCH, access_sync, batched_stream, check_read_limit, copy_sync, ensure_dir_stats, hard_link_sync, initial_read_len, max_probe_for, mkdir_sync,
+    open_for_write, open_local, open_temp_file_sync, read_chunk_std, read_dir_batch, read_link_sync, read_to_eof_std, rename_sync, resolve_with_root, spawn_fs, stat_sync, statfs_sync,
+    stream_from_file, stream_write_chunks, symlink_sync, sync_parent_dir_sync, to_std_file_times, unlink_if_inode, walk_next_batch,
   },
   safe_open::{CapDir, SafeOpenOptions},
   watcher::{WatcherQuotaSlot, watch_path_with_root},
 };
 use crate::{
-  BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult, GlobMatcher,
-  OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WalkEntry, WalkOptions,
-  WatchDisposer, Watcher, WriteOptions, WriteResult,
+  AccessMode, BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, CopyOptions, DirEntryStream, EntryType, FileHandle, FileTimes, FsError, FsErrorCode, FsPolicy, FsProvider, FsResult,
+  GlobMatcher, OpContext, OpenOptions, RangeCapability, ReadOptions, ReadResult, RealpathResult, ResolveAndOpenResult, ResolveAndStatResult, StatFs, StatOptions, Stats, SupportedOps, WalkEntry,
+  WalkOptions, WatchDisposer, Watcher, WriteOptions, WriteResult,
   entry::{validate_open_opts, validate_write_opts},
   error::{ensure, fserr},
   provider::ready_fut,
@@ -198,6 +198,9 @@ impl FsProvider for LocalFs {
   }
   fn is_confined(&self) -> bool {
     self.confined_root.is_some()
+  }
+  fn access(&self, url: Url, mode: AccessMode, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+    self.run(url, ctx, false, move |e, t, ctx, r, u| access_sync(&e, t, ctx.primary_root(), Some(&r), &u, mode))
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
     let url = watcher.url();
