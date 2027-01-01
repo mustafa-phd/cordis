@@ -6,7 +6,7 @@ use crate::{
   component::{ComponentExecutor, ComponentRuntime},
   context::Context,
   events::run_cascade,
-  reflect::{RealmId, empty_inject},
+  reflect::{Inject, RealmId, empty_inject},
   service::{BindingChain, BindingChainIds, ReservedSlot, ServiceBinding},
   utils::{
     AnyArc, Chain, CoreError, DropGuard, RealmMap, catch_async_call, catch_async_res, catch_sync,
@@ -224,14 +224,21 @@ impl Fiber {
         (None, finish)
       }
       Err(err) => {
-        let (disposed, cleanup, finish) = {
+        let (disposed, cleanup, finish, bump_adm) = {
           let mut d = write(&self.inner.data);
           detach_pd = d.attach_mount(mount_attach);
           let cold_clean = d.cold.as_deref().is_none_or(|c| c.signal.is_none() && c.tasks_cancel.is_none() && c.provisions.is_empty() && c.reserved_provisions.is_empty() && c.dependencies.is_empty());
           let c = !(d.disposables.is_empty() && cold_clean) || self.inner.active_tasks.load(Ordering::Acquire) > 0;
-          (!d.disposed && !c).then(|| d.live = false);
-          (d.disposed, c, (d.disposed && finish_sync).then(|| self.finish_sync_driver_locked(&mut d)).flatten())
+          let bump_adm = !d.disposed && !c && {
+            let was_live = std::mem::replace(&mut d.live, false);
+            let had_committed = d.cold.as_deref_mut().is_some_and(|co| co.committed_inject.take().is_some());
+            was_live && (had_committed || d.inject.is_some())
+          };
+          (d.disposed, c, (d.disposed && finish_sync).then(|| self.finish_sync_driver_locked(&mut d)).flatten(), bump_adm)
         };
+        if bump_adm {
+          self.inner.root.bump_adm_structural();
+        }
         if disposed { (None, finish) } else { (Some(Err((err, cleanup))), None) }
       }
     };
@@ -383,17 +390,24 @@ impl Fiber {
       let fast_deps =
         (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && reserved_provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(
           || {
-            d.live = false;
-            d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
-              c.optional_ids.clear();
-              std::mem::take(&mut c.dependencies)
-            })
+            let was_live = std::mem::replace(&mut d.live, false);
+            let (had_committed, deps) = d.cold.as_deref_mut().map_or_else(
+              || (false, RealmMap::default()),
+              |c| {
+                c.optional_ids.clear();
+                (c.committed_inject.take().is_some(), std::mem::take(&mut c.dependencies))
+              },
+            );
+            (deps, was_live && (had_committed || d.inject.is_some()))
           },
         );
       (signal, tasks_cancel, disposables, provisions, reserved_provisions, combined_leases, fast_deps)
     };
     release_combined_lease_backrefs(combined_leases);
-    if let Some(deps) = fast_deps {
+    if let Some((deps, bump_adm)) = fast_deps {
+      if bump_adm {
+        self.inner.root.bump_adm_structural();
+      }
       return (deps.into_iter().for_each(|dep| dep.remove_dependent(self.id())), Ok(())).1;
     }
     self.detach_provisions_from_providers(&provisions);
@@ -546,14 +560,16 @@ impl Fiber {
     let w = self.set_state_locked(&mut write(&self.inner.data), FiberState::Unloading);
     self.cleanup_effects_and_deps(w).await
   }
-  async fn commit_and_apply(&self, reserved: Vec<ReservedSlot>, opt_ids: Vec<(String, Option<BindingChainIds>)>, mut deps: Vec<(Arc<str>, RealmId, BindingChain)>) {
+  async fn commit_and_apply(
+    &self, reserved: Vec<ReservedSlot>, opt_ids: Vec<(String, Option<BindingChainIds>)>, mut deps: Vec<(Arc<str>, RealmId, BindingChain)>, committed_inject: Option<Arc<Inject>>,
+  ) {
     let (committed, stale_contenders) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         (Err(reserved), Vec::new())
       } else {
         let c = d.cold_mut();
-        (c.optional_ids, c.dependencies, c.reserved_provisions) = (opt_ids, RealmMap::default(), reserved);
+        (c.optional_ids, c.dependencies, c.reserved_provisions, c.committed_inject) = (opt_ids, RealmMap::default(), reserved, committed_inject);
         let stale = std::mem::take(&mut c.contender_keys);
         deps.drain(..).for_each(|(n, r, dep)| _ = c.dependencies.insert(n, r, dep));
         (Ok(self.begin_apply_run(&mut d)), stale)
@@ -582,13 +598,18 @@ impl Fiber {
           if let Some(c) = d.cold.as_deref_mut() {
             c.optional_ids.clear();
             c.dependencies = RealmMap::default();
+            c.committed_inject = None;
           }
           self.begin_apply_run(&mut d)
         })),
         (None, false) => Ok(None),
         (None, true) if d.cold.as_deref().is_none_or(|c| c.dependencies.is_empty() && c.optional_ids.is_empty()) => {
+          let had_committed = d.cold.as_deref_mut().is_some_and(|c| c.committed_inject.take().is_some());
           let notify = d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active);
           drop(d);
+          if had_committed {
+            self.inner.root.bump_adm_structural();
+          }
           return self.notify_provisions_if(notify);
         }
         (inj, _) => Ok(Some(inj.clone().unwrap_or_else(empty_inject))),
@@ -608,7 +629,7 @@ impl Fiber {
       let Ok(reserved) = self.inner.root.services.reserve_slots(self, &base, &provide) else {
         return self.set_pending_reeval(false);
       };
-      return self.commit_and_apply(reserved, Vec::new(), Vec::new()).await;
+      return self.commit_and_apply(reserved, Vec::new(), Vec::new(), None).await;
     };
     let resolve = |dep: &str| {
       let realm = base.realm_id(dep);
@@ -644,7 +665,7 @@ impl Fiber {
           return self.set_pending_reeval(true);
         }
       }
-      return self.commit_and_apply(reserved, opt_ids, res).await;
+      return self.commit_and_apply(reserved, opt_ids, res, (!inject.is_empty()).then_some(inject)).await;
     }
     let changed = {
       let d = read(&self.inner.data);
@@ -662,16 +683,21 @@ impl Fiber {
       }
     } else {
       let keep_iter = res.iter().map(|(_, _, c)| c).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref()).map(|(_, _, c)| c));
+      let new_committed = (!inject.is_empty()).then_some(inject);
       let notify = BindingChain::reconcile_dependents(keep_iter, self.id(), |retain_deps| {
         let mut d = write(&self.inner.data);
         if let Some(c) = d.cold.as_deref_mut() {
           retain_deps(&mut c.dependencies);
           c.optional_ids = opt_ids;
-        } else if !opt_ids.is_empty() {
-          d.cold_mut().optional_ids = opt_ids;
+          c.committed_inject = new_committed;
+        } else if !opt_ids.is_empty() || new_committed.is_some() {
+          let c = d.cold_mut();
+          c.optional_ids = opt_ids;
+          c.committed_inject = new_committed;
         }
         d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active)
       });
+      self.inner.root.bump_adm_structural();
       self.notify_provisions_if(notify);
     }
   }

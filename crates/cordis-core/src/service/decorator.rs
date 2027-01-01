@@ -232,10 +232,10 @@ impl ServiceRegistryInner {
     if self.decorator_registry().remove(name, realm, id) {
       match self.recompose_eager_slot(name, realm, true) {
         Ok(SlotPresence::Absent) => {}
-        Ok(_) => self.notify_service_change(ctx, name, realm),
+        Ok(_) => self.notify_service_change(ctx, name, realm, super::ServiceVisibility::Public),
         Err((err, invalidated)) => {
           if invalidated {
-            self.notify_service_change(ctx, name, realm);
+            self.notify_service_change(ctx, name, realm, super::ServiceVisibility::Public);
           }
           return Err(err);
         }
@@ -266,18 +266,18 @@ impl Context {
       Err((err, _)) => {
         reg.decorator_registry().remove(name, realm, id);
         if matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
-          reg.notify_service_change(self, name, realm);
+          reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
         }
         return Err(err);
       }
     };
     let disp = fiber.attach_decorator(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| {
       if reg.decorator_registry().remove(name, realm, id) && matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
-        reg.notify_service_change(self, name, realm);
+        reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
       }
     })?;
     if presence != SlotPresence::Absent {
-      reg.notify_service_change(self, name, realm);
+      reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
     }
     Ok(disp)
   }

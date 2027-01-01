@@ -13,7 +13,7 @@ use std::{
   collections::BTreeMap,
   sync::{
     Arc, LazyLock, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
   time::Duration,
 };
@@ -57,7 +57,6 @@ impl HookHandler {
 
 pub(crate) struct HookEntry {
   pub(super) state: AtomicUsize,
-  pub(super) meta_flags: AtomicU8,
   pub(super) chain_key: AtomicU64,
   pub(super) is_root: bool,
   pub(super) global: bool,
@@ -108,7 +107,7 @@ impl HookEntry {
     is_alive() -> bool => |s| s.state.load(Ordering::Acquire) != STATE_DEAD;
     to_skipped(event: &str, reason: SkipReason) -> SkippedListener => |s| hook_meta!(s, event => SkippedListener { reason });
     to_trace(event: &str, duration: Duration, stopped_propagation: bool, error: Option<String>) -> ListenerTrace => |s| hook_meta!(s, event => ListenerTrace { duration, stopped_propagation, error });
-    to_info(fallback_name: &str, matches_scope: bool) -> ListenerInfo => |s| { let ev = match &s.slot { HookSlot::Wildcard(wk, _) => wk.as_str(), _ => fallback_name }; hook_meta!(s, ev => ListenerInfo { global: s.global, once: s.once, remaining_calls: s.capped.then(|| s.state.load(Ordering::Acquire)), matches_scope, payload_type: s.payload_name.to_owned(), output_type: s.output_name.to_owned() }) };
+    to_info(fallback_name: &str, matches_scope: bool) -> ListenerInfo => |s| { let ev = match &s.slot { HookSlot::Wildcard(wk, _) => wk.as_str(), _ => fallback_name }; hook_meta!(s, ev => ListenerInfo { global: s.global, once: s.once, remaining_calls: s.capped.then(|| s.state.load(Ordering::Acquire) & STATE_COUNT_MASK), matches_scope, payload_type: s.payload_name.to_owned(), output_type: s.output_name.to_owned() }) };
   );
   #[inline(always)]
   pub(super) fn allows_payload<P: 'static>(&self, payload: &P) -> bool {
@@ -138,8 +137,18 @@ impl HookEntry {
   #[inline]
   pub(super) fn claim_capped(self: &Arc<Self>, bus: &EventBus, once_list: &mut Vec<Arc<HookEntry>>) -> Result<(), SkipReason> {
     if self.capped {
-      let Ok(prev) = self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) else { return Err(SkipReason::AlreadyFiredOrDisposed) };
-      (prev == 1).then(|| (bus.delta_live(self, false), once_list.push(Arc::clone(self))));
+      let Ok(prev) = self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+        let n = s & STATE_COUNT_MASK;
+        (n != 0).then(|| if n == 1 { STATE_DEAD } else { (s & !STATE_COUNT_MASK) | (n - 1) })
+      }) else {
+        return Err(SkipReason::AlreadyFiredOrDisposed);
+      };
+      if (prev & STATE_COUNT_MASK) == 1 {
+        if (prev & STATE_LIVE_BIT) != 0 {
+          bus.delta_live(self, false);
+        }
+        once_list.push(Arc::clone(self));
+      }
     }
     Ok(())
   }
@@ -517,31 +526,15 @@ struct ExactBucket {
   buckets: TopicBuckets,
   slot: Option<Arc<TopicSlot>>,
 }
-pub(super) struct FastEntry {
-  pub(super) snap: Arc<HookSnap>,
-  leases: std::sync::OnceLock<Box<[std::sync::OnceLock<EventTlsLease>; crate::context::LEASE_SHARDS]>>,
-}
-impl FastEntry {
-  #[inline]
-  fn new(snap: Arc<HookSnap>) -> Self {
-    Self { snap, leases: std::sync::OnceLock::new() }
-  }
-  #[cold]
-  #[inline(never)]
-  pub(super) fn weak_lease(&self, shard_idx: usize) -> std::sync::Weak<CachePadded<Arc<HookSnap>>> {
-    let table = self.leases.get_or_init(|| Box::new(std::array::from_fn(|_| std::sync::OnceLock::new())));
-    Arc::downgrade(table[shard_idx].get_or_init(|| Arc::new(CachePadded(Arc::clone(&self.snap)))))
-  }
-}
-type FastSnapEntry = (u64, FastEntry);
+type FastSnapEntry = (u64, Arc<HookSnap>);
 pub(super) enum FastShard {
-  Single(FastEntry),
+  Single(Arc<HookSnap>),
   Table(Box<[Option<FastSnapEntry>]>),
 }
 impl FastShard {
   #[inline]
   fn single(snap: Arc<HookSnap>) -> Arc<Self> {
-    Arc::new(Self::Single(FastEntry::new(snap)))
+    Arc::new(Self::Single(snap))
   }
   fn build_table(entries: Vec<(u64, Arc<HookSnap>)>) -> Option<Arc<Self>> {
     let cap = entries.len().checked_mul(2)?.next_power_of_two().max(4);
@@ -552,30 +545,26 @@ impl FastShard {
       while slots[idx].is_some() {
         idx = (idx + 1) & mask;
       }
-      slots[idx] = Some((h, FastEntry::new(snap)));
+      slots[idx] = Some((h, snap));
     }
     Some(Arc::new(Self::Table(slots.into_boxed_slice())))
   }
   #[inline(always)]
-  pub(super) fn lookup_entry(&self, name_hash: u64, name: &str) -> Option<&FastEntry> {
+  pub(super) fn lookup(&self, name_hash: u64, name: &str) -> Option<&Arc<HookSnap>> {
     match self {
-      Self::Single(entry) => EventBus::str_eq_fast(entry.snap.topic, name).then_some(entry),
+      Self::Single(snap) => EventBus::str_eq_fast(snap.topic, name).then_some(snap),
       Self::Table(slots) => {
         let mask = slots.len() - 1;
         let mut idx = ((name_hash >> 6) as usize) & mask;
         loop {
           match &slots[idx] {
-            Some((h, entry)) if *h == name_hash && EventBus::str_eq_fast(entry.snap.topic, name) => return Some(entry),
+            Some((h, snap)) if *h == name_hash && EventBus::str_eq_fast(snap.topic, name) => return Some(snap),
             Some(_) => idx = (idx + 1) & mask,
             None => return None,
           }
         }
       }
     }
-  }
-  #[inline(always)]
-  pub(super) fn lookup(&self, name_hash: u64, name: &str) -> Option<&Arc<HookSnap>> {
-    self.lookup_entry(name_hash, name).map(|e| &e.snap)
   }
 }
 

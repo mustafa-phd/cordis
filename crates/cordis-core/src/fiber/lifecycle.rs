@@ -230,14 +230,21 @@ impl Fiber {
     }
   }
   pub(super) fn detach_dependencies(&self) {
-    let deps = {
+    let (deps, bump_adm) = {
       let mut d = write(&self.inner.data);
-      d.live = false;
-      d.cold.as_deref_mut().map_or_else(RealmMap::default, |c| {
-        c.optional_ids.clear();
-        std::mem::take(&mut c.dependencies)
-      })
+      let was_live = std::mem::replace(&mut d.live, false);
+      let (had_committed, deps) = d.cold.as_deref_mut().map_or_else(
+        || (false, RealmMap::default()),
+        |c| {
+          c.optional_ids.clear();
+          (c.committed_inject.take().is_some(), std::mem::take(&mut c.dependencies))
+        },
+      );
+      (deps, was_live && (had_committed || d.inject.is_some()))
     };
+    if bump_adm {
+      self.inner.root.bump_adm_structural();
+    }
     deps.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
   }
   fn enter_task(&self) -> DropGuard<impl FnOnce() + 'static> {
@@ -322,14 +329,9 @@ impl Fiber {
       }
     }
   }
-  fn unregister_providers_and_watchers(&self, declared: &[String], rm: bool, base: Option<&Context>, old_inj: Option<&Inject>) {
-    if !self.inner.is_root {
-      if let Some((b, i)) = base.zip(old_inj) {
-        self.inner.root.services.update_watchers(self, b, i, &Inject::empty());
-      }
-      if rm || !declared.is_empty() {
-        self.inner.root.components.unregister_fiber_providers(self.id(), declared);
-      }
+  fn unregister_providers(&self, declared: &[String], rm: bool) {
+    if !self.inner.is_root && (rm || !declared.is_empty()) {
+      self.inner.root.components.unregister_fiber_providers(self.id(), declared);
     }
   }
   #[inline]
@@ -433,7 +435,8 @@ impl Fiber {
     if let Some(id) = runtime_id {
       self.inner.root.components.remove_fiber_and_prune(id, self.id());
     }
-    self.unregister_providers_and_watchers(&declared_provisions, has_provider_entry, base_ctx.as_ref(), old_inject.as_deref());
+    self.unregister_providers(&declared_provisions, has_provider_entry);
+    drop(base_ctx);
     self.wake_withheld_contenders(&withheld_contender_keys);
     dependencies.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
     self.notify_settle();
@@ -625,7 +628,7 @@ impl Fiber {
     (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
     clear_driver.then(|| d.driver_active = false);
     let has_provider_entry = std::mem::take(&mut d.has_provider_entry);
-    let (pending_update, contender_keys, withheld_contender_keys, reserved_provisions, dependencies, combined_leases) = match d.cold.as_deref_mut() {
+    let (pending_update, contender_keys, withheld_contender_keys, reserved_provisions, dependencies, combined_leases, committed_inject) = match d.cold.as_deref_mut() {
       Some(c) => {
         c.optional_ids.clear();
         if !self.inner.is_root {
@@ -638,9 +641,10 @@ impl Fiber {
           std::mem::take(&mut c.reserved_provisions),
           std::mem::take(&mut c.dependencies),
           std::mem::take(&mut c.combined_leases),
+          c.committed_inject.take(),
         )
       }
-      None => (None, Vec::new(), Vec::new(), Vec::new(), RealmMap::default(), Vec::new()),
+      None => (None, Vec::new(), Vec::new(), Vec::new(), RealmMap::default(), Vec::new(), None),
     };
     self.set_state_locked(d, FiberState::Disposed);
     let (base_ctx, declared_provisions, runtime_id, old_inject) = if self.inner.is_root {
@@ -648,9 +652,12 @@ impl Fiber {
     } else {
       let (decl, old_inj) = (d.runtime.as_ref().map_or_default(|r| r.provide.clone()), d.inject.take().filter(|i| !i.is_empty()));
       let base = old_inj.as_ref().map(|_| d.ctx.take().unwrap_or_else(|| self.make_ctx(d.generation)));
+      if let Some((b, i)) = base.as_ref().zip(old_inj.as_deref()) {
+        self.inner.root.services.update_watchers(self, b, i, &Inject::empty());
+      }
       (d.config, d.ctx) = (None, None);
       let rt_id = d.runtime.take().map(|r| r.id);
-      (base, decl, rt_id, old_inj)
+      (base, decl, rt_id, old_inj.or(committed_inject))
     };
     DisposedCleanup {
       base_ctx,
@@ -821,7 +828,7 @@ impl Fiber {
   #[inline]
   pub(crate) fn replace_runtime(&self, runtime: &Arc<ComponentRuntime>, inject: Arc<Inject>) {
     let (base, new_inject) = (self.ctx(), Arc::clone(&inject));
-    let (old_rt, old_inject, stale_contenders, stale_reserved) = {
+    let (old_rt, stale_contenders, stale_reserved) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         drop(d);
@@ -831,7 +838,12 @@ impl Fiber {
       d.has_provider_entry |= !runtime.provide.is_empty();
       self.inner.has_explicit_name.store(valid_fiber_name(runtime.name.as_deref()).is_some(), Ordering::Release);
       let (stale, stale_reserved) = d.cold.as_deref_mut().map_or_else(|| (Vec::new(), Vec::new()), |c| (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)));
-      (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale, stale_reserved)
+      let old_inject = std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject));
+      if !self.inner.is_root {
+        let empty = empty_inject();
+        self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
+      }
+      (d.runtime.replace(Arc::clone(runtime)), stale, stale_reserved)
     };
     if !stale_contenders.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &stale_contenders);
@@ -845,12 +857,10 @@ impl Fiber {
       if old_provs != runtime.provide.as_slice() {
         self.inner.root.components.replace_declared_providers(self, old_provs, &runtime.provide);
       }
-      let empty = empty_inject();
-      self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
     }
     if read(&self.inner.data).disposed {
       self.inner.root.components.remove_fiber_and_prune(runtime.id, self.id());
-      return self.unregister_providers_and_watchers(&runtime.provide, true, Some(&base), Some(&new_inject));
+      return self.unregister_providers(&runtime.provide, true);
     }
     _ = self.restart();
   }
@@ -878,28 +888,33 @@ impl Fiber {
     if !new_inject.is_empty() && !provs.is_empty() {
       self.inner.root.components.detect_cycle_for(self.id(), &self.name(), &base, &new_inject, &provs)?;
     }
-    let old_inject = {
+    let (bump_adm, start) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         return Err(CoreError::Disposed);
       }
-      std::mem::replace(&mut d.inject, (!new_inject.is_empty()).then(|| Arc::clone(&new_inject)))
+      let old_inject = std::mem::replace(&mut d.inject, (!new_inject.is_empty()).then(|| Arc::clone(&new_inject)));
+      let empty = empty_inject();
+      self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
+      let start = if d.failure().is_none() {
+        d.needs_reeval = true;
+        d.requested += 1;
+        let start = !std::mem::replace(&mut d.driver_active, true);
+        self.sync_bits(&d);
+        if start {
+          self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
+        }
+        start
+      } else {
+        false
+      };
+      (!d.live, start)
     };
-    self.inner.root.bump_adm_structural();
-    let empty = empty_inject();
-    self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
-    let mut disposed = false;
-    self.poke_and_notify(|d| {
-      disposed = d.disposed;
-      if disposed || d.failure().is_some() {
-        return false;
-      }
-      d.needs_reeval = true;
-      true
-    });
-    if disposed {
-      self.inner.root.services.update_watchers(self, &base, &new_inject, &Inject::empty());
-      return Err(CoreError::Disposed);
+    if bump_adm {
+      self.inner.root.bump_adm_structural();
+    }
+    if start {
+      self.spawn_drive();
     }
     Ok(())
   }

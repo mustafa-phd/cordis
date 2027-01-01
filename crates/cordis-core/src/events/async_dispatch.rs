@@ -1,5 +1,5 @@
 use super::{
-  bus::{EventBus, OnceGuard},
+  bus::{EventBus, FastEntryGate, OnceGuard},
   store::*,
   trace::{TraceAcc, TraceOutput},
   types::*,
@@ -16,10 +16,7 @@ use std::{
   any::{Any, TypeId},
   future::Future,
   panic::AssertUnwindSafe,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
+  sync::{Arc, atomic::AtomicU64},
   task::{Context as TaskContext, Poll},
 };
 
@@ -384,7 +381,7 @@ impl EventBus {
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
         let mut inp = slot.take();
-        let hit = bus.try_fast_snap_tls::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
+        let hit = bus.try_fast_snap::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
         match hit {
           Some(None) => Poll::Ready(on_empty(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),
@@ -402,19 +399,13 @@ impl EventBus {
   #[inline(always)]
   fn poll_fast_mut_async<P: 'static>(cx: &mut TaskContext<'_>, fast_ctx: AsyncFastCtx<'_>, slice: &[TypedAsyncMut<P>], mut cur: P, mut control: EventControl) -> FastMutAsyncStep<P> {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let unscoped_fast = TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
+    let gate = FastEntryGate::new::<P>(snap, shard_ep, scope);
     for (off, f) in slice[start_idx..].iter().enumerate() {
       if control.is_propagation_stopped() {
         break;
       }
       let i = start_idx + off;
-      let eligible = if unscoped_fast {
-        i == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i)
-      } else {
-        Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, &cur)
-      };
-      if !eligible {
+      if !gate.eligible(i, &cur) {
         continue;
       }
       match poll_mut_step(i + 1, f(cur, control, cx)) {
@@ -461,18 +452,13 @@ impl EventBus {
     cx: &mut TaskContext<'_>, name: &'static str, fast_ctx: AsyncFastCtx<'_>, fast: &[TypedAsyncEmit<P>], payload: &mut Option<Arc<P>>, errors: &mut Option<Box<ErrList>>,
   ) -> FastAsyncSeqStep {
     let AsyncFastCtx { snap, shard_ep, scope, start_idx } = fast_ctx;
-    let unscoped_fast = TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
-    let (all_unscoped, target_scope, snap_ep, len) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch(), fast.len());
+    let gate = FastEntryGate::new::<P>(snap, shard_ep, scope);
+    let len = fast.len();
     for (off, f) in fast[start_idx..].iter().enumerate() {
       let i = start_idx + off;
       let Some(p_ref) = payload.as_ref() else { break };
-      let eligible = if unscoped_fast {
-        i == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i)
-      } else {
-        Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref())
-      };
-      if eligible {
-        let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
+      if gate.eligible(i, p_ref.as_ref()) {
+        let Some(p) = FastEntryGate::take_payload(payload, i, len) else { break };
         match f(p, cx) {
           PollStep::Ready(None) => {}
           PollStep::Ready(Some(e)) => Self::push_err(errors, e),
@@ -528,8 +514,7 @@ impl EventBus {
     mut futs: Option<&mut FuturesUnordered<Fut>>, mut fresh: Vec<Fut>, state: &mut S, mut on_item: impl FnMut(&mut S, Fut::Output),
     mut start_step: impl FnMut(&mut S, &mut TaskContext<'_>, usize, Arc<P>) -> Option<Fut>, finish: impl FnOnce(&mut S) -> Out,
   ) -> Result<Out, Vec<Fut>> {
-    let unscoped_fast = TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
-    let (all_unscoped, target_scope, snap_ep) = (snap.all_unscoped(), &*scope.0, snap.dispose_epoch());
+    let gate = FastEntryGate::new::<P>(snap, shard_ep, scope);
     while *next_idx < len {
       let i = *next_idx;
       let fresh_len = fresh.len();
@@ -540,13 +525,8 @@ impl EventBus {
         }
       }
       let Some(p_ref) = payload.as_ref() else { break };
-      let eligible = if unscoped_fast {
-        i == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i)
-      } else {
-        Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref())
-      };
-      if eligible {
-        let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
+      if gate.eligible(i, p_ref.as_ref()) {
+        let Some(p) = FastEntryGate::take_payload(payload, i, len) else { break };
         if let Some(fut) = start_step(state, cx, i, p) {
           fresh.push(fut);
         }
@@ -685,7 +665,7 @@ impl EventBus {
   fn poll_fast_collect_start<E: EventKey<Mode = AsyncMode>>(
     cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, mut payload: Option<Arc<E::Payload>>,
   ) -> FastCollectPoll<E::Payload, E::Output> {
-    let (snap_ep, len) = (snap.dispose_epoch(), fast.len());
+    let len = fast.len();
     let (mut outputs, mut errors): (Vec<E::Output>, Option<Box<ErrList>>) = (Vec::with_capacity(len), None);
     let transition =
       |cx: &mut TaskContext<'_>, outputs: Vec<E::Output>, fut: CollectStepFut<E::Output>, mut next_idx: usize, mut payload: Option<Arc<E::Payload>>, mut errors: Option<Box<ErrList>>| {
@@ -702,17 +682,11 @@ impl EventBus {
           }
         }
       };
-    let unscoped_fast = TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
-    let (all_unscoped, target_scope) = (snap.all_unscoped(), &*scope.0);
+    let gate = FastEntryGate::new::<E::Payload>(snap, shard_ep, scope);
     for i in 0..len {
       let Some(p_ref) = payload.as_ref() else { break };
-      let eligible = if unscoped_fast {
-        i == 0 || shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i)
-      } else {
-        Self::fast_entry_eligible(snap, shard_ep, all_unscoped, target_scope, snap_ep, i, p_ref.as_ref())
-      };
-      if eligible {
-        let Some(p) = (if i + 1 == len { payload.take() } else { payload.clone() }) else { break };
+      if gate.eligible(i, p_ref.as_ref()) {
+        let Some(p) = FastEntryGate::take_payload(&mut payload, i, len) else { break };
         if let Some(fut) = fast.poll_step(cx, i, p, |v| outputs.extend(v), &mut errors) {
           return transition(cx, outputs, fut, i + 1, payload, errors);
         }

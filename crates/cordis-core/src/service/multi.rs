@@ -1,5 +1,5 @@
 use super::{
-  NEXT_BINDING_ID, Scoped, Service, ValueCheckFn,
+  NEXT_BINDING_ID, Scoped, Service, ServiceVisibility, ValueCheckFn,
   bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
   init::{AsyncFactoryFn, FactorySlot, LazyFactoryFn, LazySlot},
   registry::{ServiceRegistryInner, box_async_factory, box_sync_factory, provider_visible_to},
@@ -46,6 +46,7 @@ struct MultiEntry {
   id: u64,
   priority: i32,
   provider_is_root: bool,
+  visibility: ServiceVisibility,
   provider: Fiber,
   type_id: TypeId,
   slot: MultiSlot,
@@ -95,7 +96,7 @@ impl RealmBucket for MultiBucket {
 }
 impl MultiBucket {
   fn new(entries: Vec<MultiEntry>) -> Arc<Self> {
-    let all_fast = entries.iter().all(|e| matches!(e.slot, MultiSlot::Eager(_)) && e.provider_is_root && e.check.is_none());
+    let all_fast = entries.iter().all(|e| matches!(e.slot, MultiSlot::Eager(_)) && e.provider_is_root && e.visibility == ServiceVisibility::Public && e.check.is_none());
     Arc::new(Self { entries: Arc::from(entries), all_fast, typed_fast: OnceLock::new() })
   }
   #[inline]
@@ -148,7 +149,7 @@ impl ServiceRegistryInner {
 }
 
 impl Context {
-  fn provide_multi_inner(&self, name: &Arc<str>, type_id: TypeId, src: MultiSource, priority: i32, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
+  fn provide_multi_inner(&self, name: &Arc<str>, type_id: TypeId, src: MultiSource, priority: i32, check: Option<ValueCheckFn>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
     let fiber = self.fiber();
     fiber.assert_running_generation(self.generation())?;
     let realm = self.realm_id(name);
@@ -162,7 +163,7 @@ impl Context {
       MultiSource::Async(MultiLifetime::Transient, f) => MultiSlot::AsyncTransient(Arc::new(FactorySlot::new(f, id, Arc::clone(name), self.clone()))),
       MultiSource::Async(MultiLifetime::Scoped, f) => MultiSlot::AsyncScoped(Arc::new(FactorySlot::new(f, id, Arc::clone(name), self.clone()))),
     };
-    let entry = MultiEntry { id, priority, provider_is_root: fiber.is_root(), provider: fiber.clone(), type_id, slot, check };
+    let entry = MultiEntry { id, priority, provider_is_root: fiber.is_root(), visibility, provider: fiber.clone(), type_id, slot, check };
     let reg = Arc::clone(&self.inner.root.services);
     reg.multi_registry().insert(Arc::clone(name), realm, entry);
     fiber.attach_multi_service(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| reg.remove_multi(name, realm, id))
@@ -171,33 +172,60 @@ impl Context {
     self.provide_multi_priority(value, 0)
   }
   pub fn provide_multi_priority<S: Service>(&self, value: Arc<S>, priority: i32) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(S::NAME), TypeId::of::<S>(), MultiSource::Eager(value as AnyArc), priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+    self.provide_multi_inner(&Arc::from(S::NAME), TypeId::of::<S>(), MultiSource::Eager(value as AnyArc), priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), ServiceVisibility::Public)
+  }
+  pub fn provide_multi_private<S: Service>(&self, value: Arc<S>, priority: i32) -> Result<Disposable, CoreError> {
+    self.provide_multi_inner(
+      &Arc::from(S::NAME),
+      TypeId::of::<S>(),
+      MultiSource::Eager(value as AnyArc),
+      priority,
+      S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn),
+      ServiceVisibility::Private,
+    )
   }
   pub fn provide_multi_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
     self.provide_multi_named_priority(name, value, 0)
   }
   pub fn provide_multi_named_priority<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, priority: i32) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Eager(value as AnyArc), priority, None)
+    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Eager(value as AnyArc), priority, None, ServiceVisibility::Public)
+  }
+  pub fn provide_multi_named_private<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, priority: i32) -> Result<Disposable, CoreError> {
+    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Eager(value as AnyArc), priority, None, ServiceVisibility::Private)
   }
   pub fn provide_multi_factory<S: Service, F: Fn(&Context) -> Result<Arc<S>, CoreError> + Send + Sync + 'static>(
     &self, lifetime: MultiLifetime, priority: i32, factory: F,
   ) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(S::NAME), TypeId::of::<S>(), MultiSource::Sync(lifetime, box_sync_factory(factory)), priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+    self.provide_multi_inner(
+      &Arc::from(S::NAME),
+      TypeId::of::<S>(),
+      MultiSource::Sync(lifetime, box_sync_factory(factory)),
+      priority,
+      S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn),
+      ServiceVisibility::Public,
+    )
   }
   pub fn provide_multi_factory_async<S: Service, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<S>, CoreError>> + Send + 'static>(
     &self, lifetime: MultiLifetime, priority: i32, factory: F,
   ) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(S::NAME), TypeId::of::<S>(), MultiSource::Async(lifetime, box_async_factory(factory)), priority, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn))
+    self.provide_multi_inner(
+      &Arc::from(S::NAME),
+      TypeId::of::<S>(),
+      MultiSource::Async(lifetime, box_async_factory(factory)),
+      priority,
+      S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn),
+      ServiceVisibility::Public,
+    )
   }
   pub fn provide_multi_named_factory<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(
     &self, name: impl Into<String>, lifetime: MultiLifetime, priority: i32, factory: F,
   ) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Sync(lifetime, box_sync_factory(factory)), priority, None)
+    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Sync(lifetime, box_sync_factory(factory)), priority, None, ServiceVisibility::Public)
   }
   pub fn provide_multi_named_factory_async<T: Any + Send + Sync + 'static, F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<Arc<T>, CoreError>> + Send + 'static>(
     &self, name: impl Into<String>, lifetime: MultiLifetime, priority: i32, factory: F,
   ) -> Result<Disposable, CoreError> {
-    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Async(lifetime, box_async_factory(factory)), priority, None)
+    self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Async(lifetime, box_async_factory(factory)), priority, None, ServiceVisibility::Public)
   }
   #[inline(always)]
   fn with_multi_bucket<R>(&self, name: &str, f: impl FnOnce(&MultiBucket) -> R) -> Result<Option<R>, CoreError> {
@@ -214,7 +242,7 @@ impl Context {
   fn resolve_multi_sync<T: Any + Send + Sync + 'static>(&self, name: &str, bucket: &MultiBucket) -> Result<Vec<Arc<T>>, CoreError> {
     let (svcs, tid) = (&self.inner.root.services, TypeId::of::<T>());
     let mut vals = Vec::with_capacity(bucket.entries.len());
-    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)) {
+    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self)) {
       if let Some(typed) = self.accept_multi_entry::<T>(e, e.materialize_sync(name, self, svcs)?) {
         vals.push(typed);
       }
@@ -224,7 +252,7 @@ impl Context {
   async fn resolve_multi_async<T: Any + Send + Sync + 'static>(&self, name: &str, bucket: &MultiBucket) -> Result<Vec<Arc<T>>, CoreError> {
     let (svcs, tid) = (&self.inner.root.services, TypeId::of::<T>());
     let mut vals = Vec::with_capacity(bucket.entries.len());
-    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)) {
+    for e in bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self)) {
       if let Some(typed) = self.accept_multi_entry::<T>(e, e.materialize_async(name, self, svcs).await?) {
         vals.push(typed);
       }
@@ -273,14 +301,14 @@ impl Context {
             return slice.len();
           }
           let tid = TypeId::of::<S>();
-          bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)).count()
+          bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self)).count()
         })?
         .unwrap_or(0),
     )
   }
   pub fn multi_service_count_named(&self, name: &str) -> Result<usize, CoreError> {
     match self.with_multi_bucket(name, |bucket| {
-      (!bucket.entries.iter().any(|e| e.check.is_some())).then(|| bucket.entries.iter().filter(|e| provider_visible_to(e.provider_is_root, &e.provider, self)).count())
+      (!bucket.entries.iter().any(|e| e.check.is_some())).then(|| bucket.entries.iter().filter(|e| provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self)).count())
     })? {
       None => return Ok(0),
       Some(Some(count)) => return Ok(count),
@@ -290,7 +318,7 @@ impl Context {
     let svcs = &self.inner.root.services;
     let mut count = 0;
     for e in bucket.entries.iter() {
-      if !provider_visible_to(e.provider_is_root, &e.provider, self) {
+      if !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self) {
         continue;
       }
       if let Some(check) = e.check {

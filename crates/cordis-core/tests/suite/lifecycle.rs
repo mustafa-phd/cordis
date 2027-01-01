@@ -2296,13 +2296,16 @@ async fn fiber_set_inject_narrowing_adding_optional_failed_and_error_guards() {
   // Narrow from [DynA, DynB] -> [DynA].
   consumer.set_inject(Inject::of::<DynA>()).unwrap();
   assert_eq!(consumer.inject().names(), vec![DynA::NAME.to_owned()]);
-  // Admission immediately rejects removed service DynB before settle.
+  // Active execution keeps its committed view until live reconciliation settles.
   let cctx = saved_ctx.lock().unwrap().clone().unwrap();
-  assert!(matches!(cctx.service::<DynB>(), Err(CoreError::NotInjected(_))));
+  assert!(cctx.service::<DynB>().is_ok());
   assert!(cctx.service::<DynA>().is_ok());
 
   let snap = consumer.settle().await;
   assert_eq!((snap, consumer.state(), consumer.generation(), runs.load(Ordering::SeqCst)), (FiberSnapshot::Active, FiberState::Active, gen_before, 1));
+  // Admission rejects removed service DynB once live reconciliation commits.
+  assert!(matches!(cctx.service::<DynB>(), Err(CoreError::NotInjected(_))));
+  assert!(cctx.service::<DynA>().is_ok());
 
   // Disposing prov_b must NOT block or unload consumer since DynB dependent was detached.
   tokio::time::timeout(Duration::from_secs(5), prov_b.dispose()).await.expect("prov_b dispose must not stall").unwrap();
@@ -2374,5 +2377,156 @@ async fn fiber_set_inject_narrowing_adding_optional_failed_and_error_guards() {
     f.dispose().await.unwrap();
   }
   d_b.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn committed_inject_preserves_unloading_disposer_isolates_uncommitted_and_defers_metadata() {
+  #[derive(Clone, Default, Debug, PartialEq, Eq)]
+  struct MetaVal(u32);
+  struct SvcOld;
+  impl cordis_core::Service for SvcOld {
+    const NAME: &'static str = "ci-old-svc";
+    type Metadata = MetaVal;
+  }
+  struct SvcNew;
+  impl cordis_core::Service for SvcNew {
+    const NAME: &'static str = "ci-new-svc";
+    type Metadata = MetaVal;
+  }
+
+  let root = Context::new();
+  let prov = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(SvcOld))?;
+        ctx.provide(Arc::new(SvcNew))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("ci-provider"),
+    )
+    .unwrap();
+  prov.await_active().await.unwrap();
+
+  let (unload_tx, unload_rx) = tokio::sync::oneshot::channel::<()>();
+  let unload_tx = Arc::new(Mutex::new(Some(unload_tx)));
+  let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+  let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+  let disposer_saw = Arc::new(Mutex::new(None::<(bool, bool, MetaVal)>));
+  let saved_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+
+  let (utx, rrx, dsaw, sctx) = (Arc::clone(&unload_tx), Arc::clone(&resume_rx), Arc::clone(&disposer_saw), Arc::clone(&saved_ctx));
+  let fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        *sctx.lock().unwrap() = Some(ctx.clone());
+        let (utx, rrx, dsaw) = (Arc::clone(&utx), Arc::clone(&rrx), Arc::clone(&dsaw));
+        let dctx = ctx.clone();
+        Ok(EffectOutput::async_fn(move || async move {
+          let tx = utx.lock().unwrap().take();
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+          let rx = rrx.lock().unwrap().take();
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+          let old_ok = dctx.service::<SvcOld>().is_ok();
+          let new_denied = matches!(dctx.service::<SvcNew>(), Err(CoreError::NotInjected(_)));
+          let meta = dctx.service::<SvcOld>().map(|s| s.resolve_intercept()).unwrap_or_default();
+          *dsaw.lock().unwrap() = Some((old_ok, new_denied, meta));
+          Ok(())
+        }))
+      })
+      .with_name("committed-inject-worker")
+      .with_inject(Inject::empty().require_meta::<SvcOld>(MetaVal(11))),
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  // Trigger reload by switching from SvcOld(11) to SvcNew(22).
+  fiber.set_inject(Inject::empty().require_meta::<SvcNew>(MetaVal(22))).unwrap();
+  let _ = unload_rx.await;
+
+  // While Unloading, active context still sees committed SvcOld(11) and denies uncommitted SvcNew.
+  let active_ctx = saved_ctx.lock().unwrap().clone().unwrap();
+  assert!(active_ctx.service::<SvcOld>().is_ok());
+  assert_eq!(active_ctx.service::<SvcOld>().unwrap().resolve_intercept(), MetaVal(11));
+  assert!(matches!(active_ctx.service::<SvcNew>(), Err(CoreError::NotInjected(_))));
+
+  let _ = resume_tx.send(());
+  fiber.await_active().await.unwrap();
+  assert_eq!(*disposer_saw.lock().unwrap(), Some((true, true, MetaVal(11))));
+  assert_eq!(saved_ctx.lock().unwrap().as_ref().unwrap().service::<SvcNew>().unwrap().resolve_intercept(), MetaVal(22));
+
+  // Fast-loading fiber (initially empty inject) calling set_inject must not leak new service before reload commits.
+  let fast_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let fc = Arc::clone(&fast_ctx);
+  let fast_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        *fc.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("fast-loader"),
+    )
+    .unwrap();
+  fast_fiber.await_active().await.unwrap();
+  let fctx_before = fast_ctx.lock().unwrap().clone().unwrap();
+  fast_fiber.set_inject(Inject::of::<SvcNew>()).unwrap();
+  // Before settle, fast-loaded execution has empty committed view -> SvcNew is denied.
+  assert!(matches!(fctx_before.service::<SvcNew>(), Err(CoreError::NotInjected(_))));
+  fast_fiber.await_active().await.unwrap();
+  assert!(fast_ctx.lock().unwrap().as_ref().unwrap().service::<SvcNew>().is_ok());
+
+  fiber.dispose().await.unwrap();
+  fast_fiber.dispose().await.unwrap();
+  prov.dispose().await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_set_inject_replace_runtime_and_dispose_serializes_watchers() {
+  struct WatchedA;
+  impl cordis_core::Service for WatchedA {
+    const NAME: &'static str = "watch-ser-a";
+    type Metadata = ();
+  }
+  struct WatchedB;
+  impl cordis_core::Service for WatchedB {
+    const NAME: &'static str = "watch-ser-b";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  for round in 0..16u32 {
+    let f = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name(format!("watch-race-{round}")).require::<WatchedA>()).unwrap();
+    let b = Arc::new(std::sync::Barrier::new(3));
+    let (f1, f2, b1, b2) = (f.clone(), f.clone(), Arc::clone(&b), Arc::clone(&b));
+    let t1 = std::thread::spawn(move || {
+      b1.wait();
+      let _ = f1.set_inject(Inject::of::<WatchedB>());
+    });
+    let t2 = std::thread::spawn(move || {
+      b2.wait();
+      let _ = f2.set_inject(Inject::of::<WatchedA>().require::<WatchedB>());
+    });
+    b.wait();
+    if round % 2 == 0 {
+      let _ = f.dispose().await;
+    }
+    t1.join().unwrap();
+    t2.join().unwrap();
+    if round % 2 != 0 {
+      // Surviving fiber must still wake when both services are provided.
+      let da = root.provide(Arc::new(WatchedA)).unwrap();
+      let db = root.provide(Arc::new(WatchedB)).unwrap();
+      f.await_active().await.unwrap();
+      assert_eq!(f.state(), FiberState::Active);
+      f.dispose().await.unwrap();
+      da.dispose().await.unwrap();
+      db.dispose().await.unwrap();
+    }
+  }
   root.flush().await;
 }

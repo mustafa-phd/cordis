@@ -1,7 +1,7 @@
 use super::{
   async_dispatch::{PollStep, finish_agg},
   bus::EventBus,
-  store::{HookEntry, HookSnap},
+  store::HookEntry,
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
@@ -9,19 +9,19 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CachePadded, CoreError, FastMap, IdPath, lock::lock},
+  utils::{AbortSignal, AggregateError, CoreError, FastMap, IdPath, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
-  cell::{Cell, RefCell},
+  cell::Cell,
   collections::VecDeque,
   fmt,
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -44,86 +44,23 @@ pub(super) const MAX_WILDCARD_PATTERN_BYTES: usize = 512;
 pub(super) const MAX_WILDCARD_SEGMENTS: usize = 64;
 pub(super) const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 pub(super) const STATE_DEAD: usize = 0;
-pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
-pub(super) const META_ANNOUNCED: u8 = 1 << 0;
-pub(super) const META_LIVE: u8 = 1 << 1;
-pub(super) const META_DISPOSED: u8 = 1 << 2;
+pub(super) const STATE_LIVE_BIT: usize = 1 << (usize::BITS - 1);
+pub(super) const STATE_ANNOUNCED_BIT: usize = 1 << (usize::BITS - 2);
+pub(super) const STATE_COUNT_MASK: usize = !(STATE_LIVE_BIT | STATE_ANNOUNCED_BIT);
+pub(super) const STATE_UNBOUNDED: usize = STATE_COUNT_MASK;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const MAX_DROPPED_TRACE_LOG: usize = 4096;
 const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) const EVENT_TLS_SLOTS: usize = 16;
 
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
-pub(super) type EventTlsLease = Arc<CachePadded<Arc<HookSnap>>>;
-pub(super) struct EventTlsSlot {
-  pub(super) bus_id: Cell<u64>,
-  pub(super) topic_hash: Cell<u64>,
-  pub(super) ver: Cell<u64>,
-  pub(super) lease: RefCell<Weak<CachePadded<Arc<HookSnap>>>>,
-}
-impl EventTlsSlot {
-  const fn empty() -> Self {
-    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), lease: RefCell::new(Weak::new()) }
-  }
-}
-pub(super) struct EventTlsState {
-  pub(super) depth: Cell<u16>,
-  pub(super) lease_shard: Cell<u8>,
-  pub(super) drop_gen: Cell<u64>,
-  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
-}
-impl EventTlsState {
-  const fn empty() -> Self {
-    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
-  }
-  #[inline(always)]
-  pub(super) fn lease_shard(&self) -> usize {
-    let s = self.lease_shard.get();
-    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
-  }
-  #[cold]
-  #[inline(never)]
-  fn init_lease_shard(&self) -> usize {
-    let s = crate::context::next_lease_shard();
-    self.lease_shard.set(s as u8);
-    s
-  }
-  #[cold]
-  #[inline(never)]
-  pub(super) fn sweep_other_buses(&self, keep_bus_id: u64) {
-    let gen_now = EVENT_TLS_DROP_GEN.load(Ordering::Acquire);
-    let mut all_swept = true;
-    for slot in &self.slots {
-      let bid = slot.bus_id.get();
-      if bid != 0 && bid != keep_bus_id {
-        if let Ok(mut g) = slot.lease.try_borrow_mut() {
-          *g = Weak::new();
-          slot.bus_id.set(0);
-          slot.ver.set(0);
-        } else {
-          all_swept = false;
-        }
-      }
-    }
-    if all_swept {
-      self.drop_gen.set(gen_now);
-    }
-  }
-}
 thread_local! {
-  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
-}
-#[inline(always)]
-pub(super) const fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
-  ((bus_id ^ topic_hash ^ (topic_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
+  static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
 }
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
@@ -136,36 +73,36 @@ pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
+    SYNC_EMIT_DEPTH.with(|depth| {
+      let d = depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      tls.depth.set(d.wrapping_add(1));
+      depth.set(d.wrapping_add(1));
       Some(Self(d))
     })
   }
   #[inline(always)]
-  pub(super) fn with_tls_depth<R>(f: impl FnOnce(&EventTlsState) -> R, on_limit: impl FnOnce() -> R) -> R {
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
+  pub(super) fn with_tls_depth<R>(f: impl FnOnce() -> R, on_limit: impl FnOnce() -> R) -> R {
+    SYNC_EMIT_DEPTH.with(|depth| {
+      let d = depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return on_limit();
       }
-      tls.depth.set(d.wrapping_add(1));
-      let _reset = ResetDepth(&tls.depth, d);
-      f(tls)
+      depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(depth, d);
+      f()
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce() -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
     Self::with_tls_depth(f, || {
       on_limit();
       Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]))
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce() -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
     Self::with_tls_depth(f, || {
       on_limit();
       Err(Box::new(EventBus::make_agg_err(name, vec![Self::depth_err(name)])))
@@ -173,7 +110,7 @@ impl SyncDepthGuard {
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
+    SYNC_EMIT_DEPTH.with(|depth| depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -185,7 +122,7 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
+    let _ = SYNC_EMIT_DEPTH.try_with(|depth| depth.set(prev));
   }
 }
 
@@ -703,7 +640,18 @@ impl TracerState {
         } else if self.overflow_by_parent.len() < MAX_DROPPED_TRACE_ORIGINS {
           self.overflow_by_parent.insert(parent_key, 1);
         } else {
-          *self.overflow_by_parent.entry((key.0, Scope::default())).or_insert(0) += 1;
+          let fallback_key = (key.0, Scope::default());
+          if let Some(count) = self.overflow_by_parent.get_mut(&fallback_key) {
+            *count += 1;
+          } else {
+            let mut carried = 1u64;
+            if let Some(evict_key) = self.overflow_by_parent.keys().min_by_key(|(ep, s)| (*ep, !s.0.is_empty())).cloned()
+              && let Some(evicted) = self.overflow_by_parent.remove(&evict_key)
+            {
+              carried = carried.saturating_add(evicted);
+            }
+            *self.overflow_by_parent.entry(fallback_key).or_insert(0) += carried;
+          }
         }
       }
     }
@@ -725,7 +673,7 @@ impl TracerState {
       );
     }
     if !self.overflow_by_parent.is_empty() {
-      count = count.saturating_add(self.overflow_by_parent.iter().filter(|((ep, s), _)| *ep >= eff_epoch && scope.hears(s)).map(|(_, &n)| n).sum());
+      count = count.saturating_add(self.overflow_by_parent.iter().filter(|((ep, s), _)| *ep >= eff_epoch && (scope.hears(s) || s.hears(scope))).map(|(_, &n)| n).sum());
     }
     count.min(max_in_window)
   }

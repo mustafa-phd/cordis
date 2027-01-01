@@ -22,7 +22,6 @@ impl Drop for OnceGuard<'_> {
 }
 
 pub(crate) struct EventBus {
-  pub(super) id: u64,
   pub(super) wild_counts: [CachePadded<AtomicUsize>; 2],
   pub(super) wild_locks: [Mutex<()>; 2],
   pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
@@ -40,7 +39,6 @@ pub(crate) struct EventBus {
 impl Default for EventBus {
   fn default() -> Self {
     Self {
-      id: NEXT_BUS_ID.fetch_add(1, Ordering::Relaxed),
       wild_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
       wild_locks: [Mutex::new(()), Mutex::new(())],
       wildcards: OnceLock::new(),
@@ -55,11 +53,6 @@ impl Default for EventBus {
       trace_state: Mutex::default(),
       shards: std::array::from_fn(|_| EventShard::new()),
     }
-  }
-}
-impl Drop for EventBus {
-  fn drop(&mut self) {
-    EVENT_TLS_DROP_GEN.fetch_add(1, Ordering::Release);
   }
 }
 
@@ -122,7 +115,7 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  fn has_meta_targets(&self, idx: usize) -> bool {
+  pub(super) fn has_meta_targets(&self, idx: usize) -> bool {
     self.meta_counts[idx].load(Ordering::Acquire) != 0
   }
   #[inline(always)]
@@ -285,87 +278,6 @@ impl EventBus {
       None => true,
     }
   }
-  #[cold]
-  #[inline(never)]
-  #[allow(clippy::too_many_arguments)]
-  fn try_fast_snap_tls_miss<E: EventKey, R>(
-    &self, tls: &EventTlsState, slot: &EventTlsSlot, shard: &EventShard, name_hash: u64, ver: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    if EVENT_TLS_DROP_GEN.load(Ordering::Relaxed) != tls.drop_gen.get() {
-      tls.sweep_other_buses(self.id);
-    }
-    if slot.bus_id.get() != 0
-      && let Ok(mut g) = slot.lease.try_borrow_mut()
-    {
-      *g = std::sync::Weak::new();
-      slot.bus_id.set(0);
-      slot.ver.set(0);
-    }
-    let fs_guard = shard.fast_snap.load();
-    if let Some(entry) = fs_guard.as_ref().and_then(|s| s.lookup_entry(name_hash, E::NAME)) {
-      let cur_ver = shard.version.load(Ordering::Acquire);
-      if (cur_ver & TRACE_ACTIVE_BIT) == 0 && self.wild_snap_clean_fast(cur_ver, &entry.snap, wild_sync_only) {
-        if cur_ver == ver
-          && let Ok(mut g) = slot.lease.try_borrow_mut()
-        {
-          *g = entry.weak_lease(tls.lease_shard());
-          slot.bus_id.set(self.id);
-          slot.topic_hash.set(name_hash);
-          slot.ver.set(ver);
-        }
-        return on_hit(&entry.snap).map(Some);
-      }
-      return Err(());
-    }
-    drop(fs_guard);
-    self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)
-  }
-  #[inline(always)]
-  pub(super) fn try_fast_snap_with_tls<E: EventKey, R>(
-    &self, tls: &EventTlsState, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    let ver = shard.version.load(Ordering::Acquire);
-    if (ver & (TRACE_ACTIVE_BIT | SHARD_NONEMPTY_BIT)) != SHARD_NONEMPTY_BIT {
-      if (ver & TRACE_ACTIVE_BIT) != 0 {
-        return Err(());
-      }
-      return if wild_sync_only.is_some_and(|s| (ver & if s { WILD_ACTIVE_BIT } else { ALL_WILD_BITS }) != 0) { Err(()) } else { Ok(None) };
-    }
-    let slot = &tls.slots[event_tls_idx(self.id, name_hash)];
-    if slot.ver.get() == ver
-      && slot.bus_id.get() == self.id
-      && slot.topic_hash.get() == name_hash
-      && let Some(lease) = slot.lease.try_borrow().ok().and_then(|w| w.upgrade())
-      && Self::str_eq_fast(lease.topic, E::NAME)
-    {
-      if self.wild_snap_clean_fast(ver, &lease, wild_sync_only) {
-        return on_hit(&lease).map(Some);
-      }
-      drop(lease);
-      if let Ok(mut g) = slot.lease.try_borrow_mut() {
-        *g = std::sync::Weak::new();
-        slot.ver.set(0);
-      }
-      return Err(());
-    }
-    self.try_fast_snap_tls_miss::<E, R>(tls, slot, shard, name_hash, ver, wild_sync_only, on_hit)
-  }
-  #[inline(always)]
-  pub(super) fn try_fast_snap_tls<E: EventKey, R>(
-    &self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, mut on_hit: impl FnMut(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    match EVENT_TLS.try_with(|tls| self.try_fast_snap_with_tls::<E, R>(tls, shard, name_hash, wild_sync_only, &mut on_hit)) {
-      Ok(res) => res,
-      Err(_) => self.try_fast_snap_tls_fallback::<E, R>(shard, name_hash, wild_sync_only, on_hit),
-    }
-  }
-  #[cold]
-  #[inline(never)]
-  fn try_fast_snap_tls_fallback<E: EventKey, R>(
-    &self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>,
-  ) -> Result<Option<R>, ()> {
-    self.try_fast_snap::<E, R>(shard, name_hash, wild_sync_only, on_hit)
-  }
   #[inline(always)]
   pub(super) fn try_fast_snap<E: EventKey, R>(&self, shard: &EventShard, name_hash: u64, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>) -> Result<R, ()>) -> Result<Option<R>, ()> {
     let fs_guard = shard.fast_snap.load();
@@ -401,11 +313,11 @@ impl EventBus {
     }
   }
   pub(crate) fn dispose_hook(&self, entry: &HookEntry) -> bool {
-    if entry.state.swap(STATE_DEAD, Ordering::AcqRel) == STATE_DEAD {
+    let prev = entry.state.swap(STATE_DEAD, Ordering::AcqRel);
+    if prev == STATE_DEAD {
       return false;
     }
-    let prev = entry.meta_flags.fetch_or(META_DISPOSED, Ordering::AcqRel);
-    if (prev & META_LIVE) != 0 {
+    if (prev & STATE_LIVE_BIT) != 0 {
       if let HookSlot::Exact(nh, _, _) = &entry.slot {
         self.shard_hashed(*nh).dispose_epoch.fetch_add(1, Ordering::AcqRel);
       }
@@ -415,7 +327,7 @@ impl EventBus {
     } else {
       entry.teardown(false);
     }
-    if (prev & META_ANNOUNCED) != 0 {
+    if (prev & STATE_ANNOUNCED_BIT) != 0 {
       self.emit_meta_event::<RemoveListenerEvent>(entry);
     }
     true
@@ -444,13 +356,13 @@ impl EventBus {
       None => (self.shards.iter().for_each(|sh| removed.extend(sh.remove_matching(None, pred))), rm_wild(None, &mut removed)).0,
     }
     removed.retain(|h| {
-      if h.state.swap(STATE_DEAD, Ordering::SeqCst) != STATE_DEAD {
-        let prev = h.meta_flags.fetch_or(META_DISPOSED, Ordering::AcqRel);
+      let prev = h.state.swap(STATE_DEAD, Ordering::SeqCst);
+      if prev != STATE_DEAD {
         h.teardown(true);
-        if (prev & META_LIVE) != 0 {
+        if (prev & STATE_LIVE_BIT) != 0 {
           self.delta_live(h, false);
         }
-        (prev & META_ANNOUNCED) != 0
+        (prev & STATE_ANNOUNCED_BIT) != 0
       } else {
         false
       }
@@ -464,5 +376,33 @@ impl EventBus {
       }
     }
     removed.len()
+  }
+}
+
+pub(super) struct FastEntryGate<'a> {
+  snap: &'a HookSnap,
+  shard_ep: &'a AtomicU64,
+  target_scope: &'a [u64],
+  snap_ep: u64,
+  all_unscoped: bool,
+  unscoped_fast: bool,
+}
+impl<'a> FastEntryGate<'a> {
+  #[inline(always)]
+  pub(super) fn new<P: 'static>(snap: &'a HookSnap, shard_ep: &'a AtomicU64, scope: &'a Scope) -> Self {
+    let unscoped_fast = TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch;
+    Self { snap, shard_ep, target_scope: &scope.0, snap_ep: snap.dispose_epoch(), all_unscoped: snap.all_unscoped(), unscoped_fast }
+  }
+  #[inline(always)]
+  pub(super) fn eligible<P: 'static>(&self, i: usize, payload: &P) -> bool {
+    if self.unscoped_fast {
+      i == 0 || self.shard_ep.load(Ordering::Relaxed) == self.snap_ep || EventBus::check_entry_alive_cold(&self.snap.entries, i)
+    } else {
+      EventBus::fast_entry_eligible(self.snap, self.shard_ep, self.all_unscoped, self.target_scope, self.snap_ep, i, payload)
+    }
+  }
+  #[inline(always)]
+  pub(super) fn take_payload<P>(payload: &mut Option<Arc<P>>, i: usize, len: usize) -> Option<Arc<P>> {
+    if i + 1 == len { payload.take() } else { payload.clone() }
   }
 }

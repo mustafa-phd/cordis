@@ -20,7 +20,7 @@ use std::{
   future::Future,
   sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
   },
   task::Context as TaskContext,
 };
@@ -296,7 +296,6 @@ impl Context {
     let fiber_name = fiber.inherited_name();
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
-      meta_flags: AtomicU8::new(0),
       chain_key: AtomicU64::new(u64::MAX),
       id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
       slot,
@@ -319,7 +318,6 @@ impl Context {
     });
     let disp = fiber.attach_event_hook(self, Arc::clone(bus), Arc::clone(&entry), effect_label).inspect_err(|_| {
       entry.state.swap(STATE_DEAD, Ordering::SeqCst);
-      entry.meta_flags.fetch_or(META_DISPOSED, Ordering::AcqRel);
     })?;
     let disp_weak = disp.downgrade();
     _ = entry.disposable.set(disp_weak.clone());
@@ -329,12 +327,14 @@ impl Context {
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
     }
-    if entry.meta_flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| ((f & META_DISPOSED) == 0).then_some(f | META_ANNOUNCED)).is_ok() {
+    let needs_new_meta = bus.has_meta_targets(0);
+    if needs_new_meta && entry.state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != STATE_DEAD).then_some(s | STATE_ANNOUNCED_BIT)).is_ok() {
       bus.emit_meta_event::<NewListenerEvent>(&entry);
     }
-    if (entry.meta_flags.load(Ordering::Acquire) & META_DISPOSED) == 0 {
+    if entry.is_alive() {
       bus.delta_live(&entry, true);
-      if entry.meta_flags.try_update(Ordering::AcqRel, Ordering::Acquire, |f| ((f & META_DISPOSED) == 0).then_some(f | META_LIVE)).is_ok() {
+      let add_bits = if needs_new_meta { STATE_LIVE_BIT } else { STATE_LIVE_BIT | STATE_ANNOUNCED_BIT };
+      if entry.state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != STATE_DEAD).then_some(s | add_bits)).is_ok() {
         let max = bus.max_listeners.load(Ordering::Relaxed);
         let max_guard = (max != 0).then(|| (max, bus.max_listeners_gen.load(Ordering::Relaxed)));
         match target {
