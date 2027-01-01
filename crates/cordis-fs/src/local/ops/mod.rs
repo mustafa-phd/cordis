@@ -126,9 +126,7 @@ fn open_in_cap_dir(dir: &CapDir, rel: &Path, s: SafeOpenOptions, single: bool, n
 pub(in crate::local) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>) -> FsResult<(std::fs::File, Metadata)> {
   open_local_inner((path, root, url), cache, op, s, im, false)?.ok_or_else(|| io_err(io::Error::new(ErrorKind::InvalidInput, "unexpected symlink"), url, op))
 }
-pub(in crate::local) fn open_local_nofollow(
-  path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>,
-) -> FsResult<Option<(std::fs::File, Metadata)>> {
+fn open_local_nofollow(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, op: Op, s: SafeOpenOptions, im: Option<&str>) -> FsResult<Option<(std::fs::File, Metadata)>> {
   open_local_inner((path, root, url), cache, op, s, im, true)
 }
 fn open_local_inner(
