@@ -186,7 +186,7 @@ impl MemoryTileStore {
     self.inner.read().unwrap_or_else(PoisonError::into_inner).complete_subtree_hash(level, tile_idx, off, rem_h, width)
   }
 }
-struct MemoryReadSession<'a>(&'a MemoryTileStore);
+struct MemoryReadSession<'a>(RwLockReadGuard<'a, MemoryLevels>);
 impl TileReadSession for MemoryReadSession<'_> {
   fn read_complete_subtree_hash(&mut self, level: u8, index: u64, width: usize, offset: usize, rem_h: u32) -> Result<Option<Blake3Hash>, IntegrityError> {
     validate_tile_coords(level, width)?;
@@ -225,7 +225,7 @@ impl MerkleTileStore for MemoryTileStore {
     Ok((offset < width).then(|| self.inner.read().unwrap_or_else(PoisonError::into_inner).read_data_slice(index, width).and_then(|s| s.get(offset).cloned())).flatten())
   }
   fn with_tile_read_session(&self, f: &mut dyn FnMut(&mut dyn TileReadSession) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
-    let mut session = MemoryReadSession(self);
+    let mut session = MemoryReadSession(self.inner.read().unwrap_or_else(PoisonError::into_inner));
     f(&mut session)
   }
   fn write_data_tile(&self, index: u64, entries: &[LedgerEntry]) -> Result<(), IntegrityError> {

@@ -20,11 +20,54 @@ impl_seq_seed!(
   }
 );
 #[derive(Clone, Copy)]
+struct PathPatternSeed<'a>(Option<&'a ErrorSlot>);
+impl<'de> serde::de::DeserializeSeed<'de> for PathPatternSeed<'_> {
+  type Value = String;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+    let pattern = bounded_str_seed(PathDelegation::MAX_PATH_BYTES, "path delegation pattern bytes", Some("path delegation pattern cannot be empty"), self.0).deserialize(d)?;
+    let normalized = slot_check(self.0, normalize_path_pattern(&pattern))?;
+    if normalized.as_ref() != pattern.as_str() {
+      return slot_check(self.0, Err(ser_err(format!("non-canonical path delegation pattern {pattern:?}"))));
+    }
+    Ok(pattern)
+  }
+}
+#[derive(Clone, Copy)]
+struct PathDelegationSeed<'a>(Option<&'a ErrorSlot>);
+impl_seq_seed!(
+  PathDelegationSeed<'_> => PathDelegation,
+  expecting: "trust store path delegation",
+  de: |s, d| d.deserialize_tuple(5, s),
+  visit_seq: |s, seq| {
+    let name = seq
+      .next_element_seed(bounded_str_seed(PathDelegation::MAX_NAME_BYTES, "path delegation name bytes", Some("path delegation name cannot be empty"), s.0))?
+      .ok_or_else(|| de::Error::invalid_length(0, &s))?;
+    slot_check(s.0, validate_delegation_name(&name))?;
+    let role_bits: u8 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &s))?;
+    let roles = slot_check(
+      s.0,
+      KeyRoles::from_bits(role_bits)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| ser_err(format!("{} path delegation roles bitmask 0x{role_bits:02x}", if role_bits == 0 { "empty" } else { "invalid" }))),
+    )?;
+    let key_ids = seq
+      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_KEYS, "path delegation keys", s.0, core::marker::PhantomData::<Blake3Hash>))?
+      .ok_or_else(|| de::Error::invalid_length(2, &s))?;
+    let path_patterns = seq
+      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_PATTERNS, "path delegation patterns", s.0, PathPatternSeed(s.0)))?
+      .ok_or_else(|| de::Error::invalid_length(3, &s))?;
+    let terminating: bool = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &s))?;
+    let delegation = PathDelegation { name, roles, key_ids, path_patterns, terminating };
+    slot_check(s.0, delegation.validate_canonical())?;
+    Ok(delegation)
+  }
+);
+#[derive(Clone, Copy)]
 pub(super) struct TrustStoreSeed<'a>(pub(super) Option<&'a ErrorSlot>);
 impl_seq_seed!(
   TrustStoreSeed<'_> => TrustStore,
   expecting: "trust store",
-  de: |s, d| d.deserialize_tuple(6, s),
+  de: |s, d| d.deserialize_tuple(7, s),
   visit_seq: |s, seq| {
     let keys = seq
       .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", s.0, MlDsa65PublicKey::de_seed(s.0)))?
@@ -42,7 +85,10 @@ impl_seq_seed!(
     let signer_names = seq
       .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names", s.0, SignerNameEntrySeed(s.0)))?
       .ok_or_else(|| de::Error::invalid_length(5, &s))?;
-    slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names))
+    let delegations = seq
+      .next_element_seed(bounded_seq_seed(TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, "trust store delegations", s.0, PathDelegationSeed(s.0)))?
+      .ok_or_else(|| de::Error::invalid_length(6, &s))?;
+    slot_check(s.0, TrustStore::from_wire(keys, revoked, windows, version, roles, signer_names, delegations))
   }
 );
 #[derive(Clone, Copy)]
@@ -95,6 +141,7 @@ impl Serialize for TrustStore {
       self.version,
       IterSeq(self.metas.len(), || self.metas.iter().map(|m| m.roles().bits())),
       IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
+      IterSeq(self.delegations.len(), || self.delegations.iter().map(|d| (d.name.as_str(), d.roles.bits(), d.key_ids.as_slice(), d.path_patterns.as_slice(), d.terminating))),
     )
       .serialize(s)
   }

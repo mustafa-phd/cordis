@@ -1,0 +1,202 @@
+use super::KeyRoles;
+use crate::error::{IntegrityError, check_bounded_str, check_limit};
+use crate::hash::Blake3Hash;
+use std::borrow::Cow;
+
+/// Bounded TUF-inspired path delegation rule restricting authorized keys to matching target paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathDelegation {
+  pub name: String,
+  pub roles: KeyRoles,
+  pub key_ids: Vec<Blake3Hash>,
+  pub path_patterns: Vec<String>,
+  pub terminating: bool,
+}
+
+impl PathDelegation {
+  pub const MAX_NAME_BYTES: usize = 128;
+  pub const MAX_PATH_BYTES: usize = 256;
+  pub const MAX_PATTERNS: usize = 64;
+  pub const MAX_KEYS: usize = 64;
+
+  /// Creates and validates a canonical [`PathDelegation`] with sorted, deduplicated `key_ids` and
+  /// normalized `path_patterns`.
+  pub fn new(name: impl Into<String>, roles: KeyRoles, key_ids: Vec<Blake3Hash>, path_patterns: Vec<String>, terminating: bool) -> Result<Self, IntegrityError> {
+    let mut delegation = Self { name: name.into(), roles, key_ids, path_patterns, terminating };
+    delegation.normalize_and_validate()?;
+    Ok(delegation)
+  }
+
+  /// Validates and canonicalizes this delegation in place.
+  pub(super) fn normalize_and_validate(&mut self) -> Result<(), IntegrityError> {
+    validate_delegation_name(&self.name)?;
+    if self.roles.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
+    }
+    check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
+    self.key_ids.sort_unstable();
+    self.key_ids.dedup();
+    if self.path_patterns.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must contain at least one path pattern", self.name)));
+    }
+    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")?;
+    for pattern in &mut self.path_patterns {
+      let normalized = normalize_path_pattern(pattern)?;
+      if let Cow::Owned(owned) = normalized {
+        *pattern = owned;
+      }
+    }
+    Ok(())
+  }
+
+  /// Validates that this delegation is already in canonical wire form.
+  pub(super) fn validate_canonical(&self) -> Result<(), IntegrityError> {
+    validate_delegation_name(&self.name)?;
+    if self.roles.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
+    }
+    check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
+    if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
+      return Err(IntegrityError::Serialization(format!("path delegation {:?} key_ids must be strictly sorted and unique", self.name)));
+    }
+    if self.path_patterns.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must contain at least one path pattern", self.name)));
+    }
+    check_limit(self.path_patterns.len(), Self::MAX_PATTERNS, "path delegation patterns")?;
+    for pattern in &self.path_patterns {
+      let normalized = normalize_path_pattern(pattern)?;
+      if normalized.as_ref() != pattern.as_str() {
+        return Err(IntegrityError::Serialization(format!("non-canonical path delegation pattern {pattern:?}")));
+      }
+    }
+    Ok(())
+  }
+
+  /// Returns whether `key_id` is authorized by this delegation.
+  #[inline]
+  pub fn authorizes_key(&self, key_id: &Blake3Hash) -> bool {
+    self.key_ids.binary_search(key_id).is_ok()
+  }
+
+  /// Returns whether `target_path` (validated and normalized) matches any pattern in this delegation.
+  pub fn matches_path(&self, target_path: &str) -> Result<bool, IntegrityError> {
+    let normalized = normalize_target_path(target_path)?;
+    Ok(self.matches_normalized_path(&normalized))
+  }
+
+  #[inline]
+  pub(super) fn matches_normalized_path(&self, normalized_path: &str) -> bool {
+    self.path_patterns.iter().any(|pattern| pattern_matches(pattern, normalized_path))
+  }
+}
+
+pub(super) fn validate_delegation_name(name: &str) -> Result<(), IntegrityError> {
+  check_bounded_str(name.len(), PathDelegation::MAX_NAME_BYTES, "path delegation name bytes", Some("path delegation name cannot be empty"))?;
+  (!name.chars().any(char::is_control)).then_some(()).ok_or_else(|| IntegrityError::PolicyViolation(format!("path delegation name must not contain control characters: {name:?}")))
+}
+
+fn normalize_path_inner<'a>(raw: &'a str, allow_trailing_slash: bool, kind: &'static str) -> Result<Cow<'a, str>, IntegrityError> {
+  if raw.is_empty() {
+    return Err(IntegrityError::PolicyViolation(format!("{kind} cannot be empty")));
+  }
+  check_limit(raw.len(), PathDelegation::MAX_PATH_BYTES, kind)?;
+  if raw.chars().any(|c| c.is_control() || c == '\\') {
+    return Err(IntegrityError::PolicyViolation(format!("{kind} must not contain control characters or backslashes: {raw:?}")));
+  }
+  let keep_trailing_slash = allow_trailing_slash && raw.ends_with('/');
+  let mut needs_alloc = raw.starts_with('/') || (!keep_trailing_slash && raw.ends_with('/'));
+  let mut has_segment = false;
+  for seg in raw.split('/') {
+    match seg {
+      ".." => return Err(IntegrityError::PolicyViolation(format!("{kind} must not contain '..' traversal segments: {raw:?}"))),
+      "" | "." => needs_alloc = true,
+      _ => has_segment = true,
+    }
+  }
+  if !has_segment {
+    return Err(IntegrityError::PolicyViolation(format!("{kind} must contain at least one path segment: {raw:?}")));
+  }
+  // If raw only had a single trailing slash for a prefix pattern and no other normalization needed,
+  // borrow it directly without allocating.
+  if keep_trailing_slash && !raw.starts_with('/') && raw.strip_suffix('/').is_some_and(|s| s.split('/').all(|seg| !seg.is_empty() && seg != ".")) {
+    return Ok(Cow::Borrowed(raw));
+  }
+  if !needs_alloc {
+    return Ok(Cow::Borrowed(raw));
+  }
+  let mut out = String::with_capacity(raw.len());
+  for seg in raw.split('/') {
+    if seg.is_empty() || seg == "." {
+      continue;
+    }
+    if !out.is_empty() {
+      out.push('/');
+    }
+    out.push_str(seg);
+  }
+  if keep_trailing_slash {
+    out.push('/');
+  }
+  Ok(Cow::Owned(out))
+}
+
+pub(super) fn normalize_target_path(raw: &str) -> Result<Cow<'_, str>, IntegrityError> {
+  normalize_path_inner(raw, false, "target path bytes")
+}
+
+pub(super) fn normalize_path_pattern(raw: &str) -> Result<Cow<'_, str>, IntegrityError> {
+  normalize_path_inner(raw, true, "path delegation pattern bytes")
+}
+
+/// Deterministic zero-regex, linear-time matcher supporting exact paths, segment prefixes (`dir/`),
+/// and `*` / `?` wildcards over UTF-8 target paths.
+pub(super) fn pattern_matches(pattern: &str, text: &str) -> bool {
+  let has_wildcards = pattern.bytes().any(|b| b == b'*' || b == b'?');
+  if !has_wildcards {
+    return if pattern.ends_with('/') { text.starts_with(pattern) } else { text == pattern };
+  }
+  if pattern.ends_with('/') {
+    return text.match_indices('/').any(|(idx, _)| wildcard_match(pattern, &text[..=idx]));
+  }
+  wildcard_match(pattern, text)
+}
+
+/// Linear-time glob matching with `*` (zero or more UTF-8 chars) and `?` (one UTF-8 char).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+  let (pb, tb) = (pattern.as_bytes(), text.as_bytes());
+  let (mut pi, mut ti) = (0usize, 0usize);
+  let (mut star_pi, mut star_ti) = (None, 0usize);
+  while ti < tb.len() {
+    if pi < pb.len() && pb[pi] == b'*' {
+      star_pi = Some(pi);
+      pi += 1;
+      star_ti = ti;
+    } else if pi < pb.len() && pb[pi] == b'?' {
+      pi += 1;
+      ti += text[ti..].chars().next().map_or(1, char::len_utf8);
+    } else if pi < pb.len() {
+      let Some(pc) = pattern[pi..].chars().next() else { break };
+      let Some(tc) = text[ti..].chars().next() else { break };
+      if pc == tc {
+        pi += pc.len_utf8();
+        ti += tc.len_utf8();
+      } else if let Some(sp) = star_pi {
+        pi = sp + 1;
+        star_ti += text[star_ti..].chars().next().map_or(1, char::len_utf8);
+        ti = star_ti;
+      } else {
+        return false;
+      }
+    } else if let Some(sp) = star_pi {
+      pi = sp + 1;
+      star_ti += text[star_ti..].chars().next().map_or(1, char::len_utf8);
+      ti = star_ti;
+    } else {
+      return false;
+    }
+  }
+  while pi < pb.len() && pb[pi] == b'*' {
+    pi += 1;
+  }
+  pi == pb.len()
+}

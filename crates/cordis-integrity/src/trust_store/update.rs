@@ -179,6 +179,13 @@ impl TrustStore {
       next_metas.push(m.clone());
       next_keys.push(k.clone());
     }
+    check_limit(inc.delegations.len(), Self::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, "trust store delegations")?;
+    let mut next_delegations = Vec::with_capacity(inc.delegations.len());
+    for d in &inc.delegations {
+      let mut cloned = d.clone();
+      cloned.key_ids.retain(|id| next_revoked.binary_search(id).is_err());
+      next_delegations.push(cloned);
+    }
     self.revoked = next_revoked;
     self.metas = next_metas;
     self.keys = next_keys;
@@ -190,6 +197,7 @@ impl TrustStore {
         self.signer_names.insert(id, name.clone());
       }
     }
+    self.delegations = next_delegations;
     Ok(())
   }
   fn stage_signed_update_chain_at(&self, updates: &[SignedTrustStoreUpdate], now: u64) -> Result<(Self, Blake3Hash), IntegrityError> {
@@ -266,6 +274,19 @@ impl TrustStore {
     for (id, name) in &self.signer_names {
       h.update(id.as_bytes());
       h.update_len_prefixed(name.as_bytes());
+    }
+    h.update(&(self.delegations.len() as u64).to_le_bytes());
+    for d in &self.delegations {
+      h.update_len_prefixed(d.name.as_bytes());
+      h.update(&[d.roles.bits(), u8::from(d.terminating)]);
+      h.update(&(d.key_ids.len() as u64).to_le_bytes());
+      for id in &d.key_ids {
+        h.update(id.as_bytes());
+      }
+      h.update(&(d.path_patterns.len() as u64).to_le_bytes());
+      for pattern in &d.path_patterns {
+        h.update_len_prefixed(pattern.as_bytes());
+      }
     }
     h.finalize()
   }

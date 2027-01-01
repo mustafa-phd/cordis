@@ -139,3 +139,67 @@ fn mlkem768_acvp_encap_decap_vectors_and_fips203_crosscheck() {
     assert_eq!(ref_ssk.into_bytes().as_slice(), expected_k.as_slice(), "vector {}: fips203 raw k mismatch", v.id);
   }
 }
+
+fn pack_ek_12bit_coeff(ek: &mut [u8], coeff_idx: usize, val: u16) {
+  assert!(coeff_idx < 3 * 256 && val < 4096);
+  let base = (coeff_idx / 2) * 3;
+  if coeff_idx.is_multiple_of(2) {
+    ek[base] = (val & 0xFF) as u8;
+    ek[base + 1] = (ek[base + 1] & 0xF0) | (((val >> 8) & 0x0F) as u8);
+  } else {
+    ek[base + 1] = (ek[base + 1] & 0x0F) | (((val & 0x0F) << 4) as u8);
+    ek[base + 2] = ((val >> 4) & 0xFF) as u8;
+  }
+}
+
+#[test]
+fn mlkem768_fips203_modulus_and_dk_hash_checks() {
+  use cordis_integrity::IntegrityError;
+
+  let kp = MlKem768Keypair::from_seed(&[0x11u8; ML_KEM_768_SEED_LEN], &[0x22u8; ML_KEM_768_SEED_LEN]);
+  let base_ek = kp.public_key().to_bytes();
+  let base_dk = *kp.secret_key().try_to_bytes().expect("dk bytes");
+
+  // FIPS 203 Section 7.2: every 12-bit coefficient in ek must be strictly < q = 3329.
+  // q - 1 = 3328 must be accepted; q = 3329 and 4095 must be rejected.
+  for coeff_idx in [0usize, 1, 255, 256, 766, 767] {
+    let mut max_valid = base_ek;
+    pack_ek_12bit_coeff(&mut max_valid, coeff_idx, 3328);
+    assert!(MlKem768PublicKey::try_from_slice(&max_valid).is_ok(), "coeff {coeff_idx} = 3328 (q - 1) must be accepted");
+    assert!(ml_kem_768::EncapsKey::try_from_bytes(max_valid).is_ok(), "fips203 coeff {coeff_idx} = 3328 must be accepted");
+
+    for invalid_val in [3329u16, 3330, 4095] {
+      let mut out_of_range = base_ek;
+      pack_ek_12bit_coeff(&mut out_of_range, coeff_idx, invalid_val);
+      assert!(matches!(MlKem768PublicKey::try_from_slice(&out_of_range), Err(IntegrityError::InvalidKey(_))), "coeff {coeff_idx} = {invalid_val} (>= q = 3329) must be rejected");
+      assert!(ml_kem_768::EncapsKey::try_from_bytes(out_of_range).is_err(), "fips203 coeff {coeff_idx} = {invalid_val} must be rejected");
+    }
+  }
+
+  // FIPS 203 Section 7.3: dk = dk_pke (1152) || ek (1184) || H(ek) (32) || z (32).
+  // Valid dk must pass both cordis and fips203 checks.
+  assert!(MlKem768SecretKey::try_from_slice(&base_dk).is_ok());
+  assert!(ml_kem_768::DecapsKey::try_from_bytes(base_dk).is_ok());
+
+  // 1. Corrupting H(ek) bytes at offset 2336..2368 must be rejected.
+  for h_offset in [2336usize, 2351, 2367] {
+    let mut bad_hash_dk = base_dk;
+    bad_hash_dk[h_offset] ^= 0x01;
+    assert!(matches!(MlKem768SecretKey::try_from_slice(&bad_hash_dk), Err(IntegrityError::InvalidKey(_))), "corrupted H(ek) at offset {h_offset} must be rejected");
+    assert!(ml_kem_768::DecapsKey::try_from_bytes(bad_hash_dk).is_err(), "fips203 corrupted H(ek) at offset {h_offset} must be rejected");
+  }
+
+  // 2. Corrupting embedded ek bytes at offset 1152..2336 without updating H(ek) must be rejected.
+  for ek_offset in [1152usize, 1700, 2335] {
+    let mut bad_ek_dk = base_dk;
+    bad_ek_dk[ek_offset] ^= 0x01;
+    assert!(matches!(MlKem768SecretKey::try_from_slice(&bad_ek_dk), Err(IntegrityError::InvalidKey(_))), "corrupted embedded ek at offset {ek_offset} must be rejected");
+    assert!(ml_kem_768::DecapsKey::try_from_bytes(bad_ek_dk).is_err(), "fips203 corrupted embedded ek at offset {ek_offset} must be rejected");
+  }
+
+  // 3. Embedding an out-of-modulus (q = 3329) coefficient inside dk's ek slice must be rejected.
+  let mut bad_mod_dk = base_dk;
+  pack_ek_12bit_coeff(&mut bad_mod_dk[1152..2336], 0, 3329);
+  assert!(matches!(MlKem768SecretKey::try_from_slice(&bad_mod_dk), Err(IntegrityError::InvalidKey(_))));
+  assert!(ml_kem_768::DecapsKey::try_from_bytes(bad_mod_dk).is_err());
+}
