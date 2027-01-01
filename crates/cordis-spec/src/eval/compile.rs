@@ -327,6 +327,7 @@ impl CompiledSchema {
     let mut flags = std::mem::take(&mut self.node_flags);
     self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_RESOLVE) != 0, |f| *f |= FLAG_RESOLVE);
     self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_TRANSFORM) != 0, |f| *f |= FLAG_TRANSFORM);
+    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_CUSTOM_TRANSFORM) != 0, |f| *f |= FLAG_CUSTOM_TRANSFORM);
     self.node_flags = flags;
   }
   fn compile_node<'a>(&mut self, s: &'a SchemaType, d: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, u8)> {
@@ -365,7 +366,7 @@ impl CompiledSchema {
       let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
       let mut flags = self.compile_kind_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)?;
       if hooks.iter().any(|h| matches!(h, SchemaHook::Transform(_))) {
-        flags |= FLAG_TRANSFORM;
+        flags |= FLAG_TRANSFORM | FLAG_CUSTOM_TRANSFORM;
       }
       let start = self.refine_fns.len() as u32;
       self.refine_fns.extend(hooks.iter().cloned().map(RefineHook));
@@ -609,7 +610,8 @@ impl CompiledSchema {
         let (fn_idx, f_flags) = self.compile_node(from, depth + 1, defs, hr)?;
         let (tn_idx, t_flags) = self.compile_node(to, depth + 1, defs, hr)?;
         let pid = push_idx(&mut self.pipes, (fn_idx, tn_idx));
-        (CompiledNode::Pipe(pid), f_flags | t_flags)
+        let non_idem = if (t_flags & FLAG_TRANSFORM) != 0 { FLAG_CUSTOM_TRANSFORM } else { 0 };
+        (CompiledNode::Pipe(pid), f_flags | t_flags | non_idem)
       }
     };
     if coerce && schema.kind().is_coercible() {

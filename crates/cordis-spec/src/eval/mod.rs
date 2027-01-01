@@ -21,6 +21,7 @@ const NUM_EMAX: u8 = 16;
 const MASK_FATAL: u8 = 64;
 const FLAG_RESOLVE: u8 = 1;
 const FLAG_TRANSFORM: u8 = 2;
+const FLAG_CUSTOM_TRANSFORM: u8 = 4;
 thread_local! {
   static UNIQUE_SCRATCH: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 }
