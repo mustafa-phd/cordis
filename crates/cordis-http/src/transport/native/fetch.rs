@@ -15,7 +15,7 @@ use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderRep
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
 use ntex::client::{Client, error::ClientError};
-use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
+use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderName, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
 use ntex::{time::timeout, util::Bytes as NtexBytes};
 use std::{cell::RefCell, future::Future, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, time::Duration, time::Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -178,8 +178,14 @@ pub(super) async fn execute_fetch(
     let key_target =
       init.proxy.as_ref().map(|p| PoolTarget { is_https, scheme: p.scheme, host: AsciiStr(p.host.as_str()), port: p.port, addrs: resolved_proxy_addrs.as_deref(), auth_digest: p.auth_digest() });
     let shared_pool_key = ClientPoolKeyRef::new(base, key_target, None, init.unix_socket.as_deref());
-    let proxy_auth =
-      init.proxy.as_ref().filter(|p| !is_https && !p.is_socks() && !init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref().map(String::as_str));
+    let plain_http_proxy = init.proxy.as_ref().filter(|p| !is_https && !p.is_socks());
+    let proxy_headers: &[(String, zeroize::Zeroizing<String>)] = plain_http_proxy.map_or(&[], |p| p.headers.as_slice());
+    for (k, v) in proxy_headers {
+      crate::proxy::validate_proxy_header(k, v).map_err(HttpError::config_error)?;
+    }
+    let req_has_proxy_auth = init.headers.as_ntex().contains_key(&PROXY_AUTHORIZATION);
+    let custom_has_proxy_auth = proxy_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"));
+    let proxy_auth = plain_http_proxy.filter(|_| !req_has_proxy_auth && !custom_has_proxy_auth).and_then(|p| p.authorization.as_deref().map(String::as_str));
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
     let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !wants_close && !is_https;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
@@ -221,6 +227,14 @@ pub(super) async fn execute_fetch(
         fallback_headers.write_to_ntex(req.headers_mut());
       }
       proxy_auth.and_then(|a| HeaderValue::from_bytes(a.as_bytes()).ok()).into_iter().for_each(|hv| req.headers_mut().append(PROXY_AUTHORIZATION, hv));
+      for (k, v) in proxy_headers {
+        if req_has_proxy_auth && k.eq_ignore_ascii_case("proxy-authorization") {
+          continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
+          req.headers_mut().append(hn, hv);
+        }
+      }
       (init.keep_alive == Some(false) && !req.headers().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
       async move {
         let with_trailers = |st: Pin<Box<dyn futures_util::Stream<Item = Result<NtexBytes, io::Error>>>>, tr_fut: TrailersFuture, slot: Option<PendingReqTrailers>| {

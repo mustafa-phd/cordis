@@ -2514,3 +2514,322 @@ http_test!(async_dns_resolver_singleflight_coalescing_cache_hits_and_ssrf_enforc
 
   ctx.fiber().dispose().await.unwrap();
 });
+
+#[test]
+fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
+  use cordis_http::ResolvedProxy;
+  use zeroize::Zeroize;
+
+  let mut cfg = ProxyConfig::http("http://user:url-secret@proxy.local:8080")
+    .with_https_proxy("http://proxy.local:8443")
+    .header("X-Proxy-Region", "us-east")
+    .headers([("X-Proxy-Trace", "trace-123"), ("X-Proxy-Tag", "alpha")])
+    .custom_http_auth("Bearer initial-token")
+    .custom_http_auth("Bearer final-secret-token");
+
+  assert_eq!(
+    cfg.headers,
+    vec![
+      ("X-Proxy-Region".into(), "us-east".into()),
+      ("X-Proxy-Trace".into(), "trace-123".into()),
+      ("X-Proxy-Tag".into(), "alpha".into()),
+      ("Proxy-Authorization".into(), "Bearer final-secret-token".into()),
+    ]
+  );
+
+  // Debug redaction on ProxyConfig and ResolvedProxy
+  let cfg_dbg = format!("{cfg:?}");
+  assert!(cfg_dbg.contains("X-Proxy-Region") && cfg_dbg.contains("Proxy-Authorization") && cfg_dbg.contains("[REDACTED]"));
+  assert!(!cfg_dbg.contains("us-east") && !cfg_dbg.contains("trace-123") && !cfg_dbg.contains("final-secret-token") && !cfg_dbg.contains("url-secret"));
+
+  let url_http = Url::parse("http://example.com/resource").unwrap();
+  let mut resolved = cfg.resolve_for(&url_http).unwrap().unwrap();
+  assert_eq!(resolved.headers.len(), 4);
+  assert_eq!(resolved.headers[0].0, "X-Proxy-Region");
+  assert_eq!(resolved.headers[0].1.as_str(), "us-east");
+  let rp_dbg = format!("{resolved:?}");
+  assert!(rp_dbg.contains("X-Proxy-Region") && rp_dbg.contains("Proxy-Authorization") && rp_dbg.contains("[REDACTED]"));
+  assert!(!rp_dbg.contains("us-east") && !rp_dbg.contains("trace-123") && !rp_dbg.contains("final-secret-token") && !rp_dbg.contains("url-secret"));
+
+  // Serde JSON round-trip and config_schema validation
+  #[cfg(feature = "json")]
+  {
+    let j = serde_json::to_string(&cfg).unwrap();
+    let rt: ProxyConfig = serde_json::from_str(&j).unwrap();
+    assert_eq!(rt, cfg);
+    let legacy: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080"}"#).unwrap();
+    assert!(legacy.headers.is_empty());
+
+    let http_cfg = HttpConfig::default().with_proxy(cfg.clone());
+    let jv = serde_json::to_value(&http_cfg).unwrap();
+    assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
+  }
+
+  // Validation: CRLF, NUL, invalid token/value, and forbidden Host / Content-Length / Transfer-Encoding
+  let bad_cases = [
+    ("", "value"),
+    ("Bad Name", "value"),
+    ("X-Bad\r\nInjected", "value"),
+    ("X-Good", "val\r\nInjected: evil"),
+    ("X-Good", "val\nInjected: evil"),
+    ("X-Good", "val\0nul"),
+    ("Host", "evil.example"),
+    ("host", "evil.example"),
+    ("Content-Length", "0"),
+    ("content-length", "42"),
+    ("Transfer-Encoding", "chunked"),
+    ("transfer-encoding", "chunked"),
+  ];
+  for (k, v) in bad_cases {
+    let bad = ProxyConfig::http("http://proxy.local:8080").header(k, v);
+    let err_cfg = validate_http_config(&HttpConfig::default().with_proxy(bad.clone())).unwrap_err();
+    assert_eq!(err_cfg.path, "proxy.headers", "expected proxy.headers path for ({k:?}, {v:?})");
+    assert!(!err_cfg.message.contains("evil"), "error must not leak header value");
+    let err_res = bad.resolve_for(&url_http).unwrap_err();
+    assert_err_code(&err_res, HttpErrorCode::ConfigError);
+  }
+
+  // TLS_PROXY bypass when headers are non-empty
+  let plain_cfg = ProxyConfig::http("http://cached-proxy.local:8080");
+  let hdr_cfg = ProxyConfig::http("http://cached-proxy.local:8080").header("X-Key", "v1");
+  let rp_plain_1 = plain_cfg.resolve_for(&url_http).unwrap().unwrap();
+  let rp_hdr = hdr_cfg.resolve_for(&url_http).unwrap().unwrap();
+  let rp_plain_2 = plain_cfg.resolve_for(&url_http).unwrap().unwrap();
+  assert!(rp_plain_1.headers.is_empty() && rp_plain_2.headers.is_empty());
+  assert_eq!(rp_hdr.headers.len(), 1);
+  assert_eq!(rp_hdr.headers[0].1.as_str(), "v1");
+
+  // auth_digest pool isolation: case-insensitive names, differing values, delimiter safety
+  let d_plain = ResolvedProxy::from_url("http://proxy.local:8080").unwrap().auth_digest();
+  assert!(d_plain.is_none());
+  let d_upper = ProxyConfig::http("http://proxy.local:8080").header("X-Proxy-Token", "abc").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  let d_lower = ProxyConfig::http("http://proxy.local:8080").header("x-proxy-token", "abc").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  let d_diff_val = ProxyConfig::http("http://proxy.local:8080").header("x-proxy-token", "xyz").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  assert!(d_upper.is_some() && d_upper == d_lower && d_upper != d_diff_val);
+  let d_delim_a = ProxyConfig::http("http://proxy.local:8080").header("a", "bc").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  let d_delim_b = ProxyConfig::http("http://proxy.local:8080").header("ab", "c").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  assert_ne!(d_delim_a, d_delim_b);
+  let d_url_auth = ProxyConfig::http("http://u:p@proxy.local:8080").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  let d_custom_auth = ProxyConfig::http("http://u:p@proxy.local:8080").custom_http_auth("Bearer tok").resolve_for(&url_http).unwrap().unwrap().auth_digest();
+  assert_ne!(d_url_auth, d_custom_auth);
+
+  // Zeroize clears headers on both ProxyConfig and ResolvedProxy
+  cfg.zeroize();
+  assert!(cfg.headers.is_empty());
+  resolved.zeroize();
+  assert!(resolved.headers.is_empty());
+}
+
+http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation, {
+  // 1. Plain-HTTP forward proxy: delivers custom headers + custom_http_auth (suppressing URL Basic auth),
+  //    does NOT leak proxy headers across redirect to a no_proxy origin, and avoids duplicate Proxy-Authorization.
+  let direct_seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+  let direct_seen_s = Arc::clone(&direct_seen);
+  let direct_origin = spawn_raw_server(move |mut sock| {
+    let seen = Arc::clone(&direct_seen_s);
+    async move {
+      let mut leftover = Vec::new();
+      if let Some((_rl, hdrs, _)) = read_http_request(&mut sock, &mut leftover).await {
+        seen.lock().unwrap().push(hdrs);
+        let _ = write_http_ok(&mut sock, b"direct-no-proxy-ok", false).await;
+      }
+    }
+  })
+  .await;
+
+  let redir_loc = format!("http://127.0.0.1:{}/final", direct_origin.port());
+  let proxied_origin = RouteServer::new()
+    .route("/start", {
+      let loc = redir_loc.clone();
+      move |_| RouteAction::raw(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), false)
+    })
+    .route("/echo", |_| RouteAction::ok_close(b"proxied-ok"))
+    .spawn()
+    .await;
+
+  let fwd_seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+  let fwd_seen_s = Arc::clone(&fwd_seen);
+  let fwd_proxy = spawn_raw_server(move |mut sock| {
+    let seen = Arc::clone(&fwd_seen_s);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, headers, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+      seen.lock().unwrap().push(headers);
+      let target = req_line.split_whitespace().nth(1).unwrap_or("");
+      let Ok(url) = Url::parse(target) else { return };
+      let addr = format!("{}:{}", url.host_str().unwrap(), url.port_or_known_default().unwrap());
+      let Ok(mut up) = tokio::net::TcpStream::connect(&addr).await else { return };
+      let pq = url.query().map_or_else(|| url.path().to_owned(), |q| format!("{}?{q}", url.path()));
+      let _ = up.write_all(format!("GET {pq} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+      let mut raw = Vec::new();
+      let _ = up.read_to_end(&mut raw).await;
+      let _ = sock.write_all(&raw).await;
+    }
+  })
+  .await;
+
+  let proxy_cfg = ProxyConfig::http(format!("http://urluser:urlpass@127.0.0.1:{}", fwd_proxy.port()))
+    .with_no_proxy(format!("127.0.0.1:{}", direct_origin.port()))
+    .header("X-Proxy-Trace", "trace-fwd-1")
+    .custom_http_auth("Bearer fwd-bearer-token");
+  let (ctx, http) = single_worker_http(HttpConfig::new().proxy(proxy_cfg));
+
+  let body = timed(get_text(&http, &proxied_origin.url_for("/start")), "plain http proxy redirect to no_proxy").await;
+  assert_eq!(body, "direct-no-proxy-ok");
+  {
+    let f = fwd_seen.lock().unwrap();
+    assert_eq!(f.len(), 1);
+    assert!(f[0].iter().any(|(k, v)| k == "x-proxy-trace" && v == "trace-fwd-1"));
+    let auths: Vec<&str> = f[0].iter().filter(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()).collect();
+    assert_eq!(auths, vec!["Bearer fwd-bearer-token"], "custom_http_auth must suppress URL Basic auth");
+  }
+  {
+    let d = direct_seen.lock().unwrap();
+    assert_eq!(d.len(), 1);
+    assert!(!d[0].iter().any(|(k, _)| k == "x-proxy-trace"), "proxy header must not leak to no_proxy redirect target");
+    assert!(!d[0].iter().any(|(k, _)| k == "proxy-authorization"), "Proxy-Authorization must not leak to no_proxy redirect target");
+  }
+
+  // Explicit request-level Proxy-Authorization must not be duplicated by ProxyConfig.custom_http_auth or URL userinfo
+  let body2 = timed(http.get(proxied_origin.url_for("/echo")).header("Proxy-Authorization", "Bearer req-explicit").send(), "explicit req proxy-auth").await.unwrap().text().await.unwrap();
+  assert_eq!(body2, "proxied-ok");
+  {
+    let f = fwd_seen.lock().unwrap();
+    assert_eq!(f.len(), 2);
+    let auths: Vec<&str> = f[1].iter().filter(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()).collect();
+    assert_eq!(auths, vec!["Bearer req-explicit"]);
+  }
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. HTTPS CONNECT proxy: delivers custom proxy headers + custom_http_auth (suppressing URL Basic auth),
+  //    does NOT leak proxy headers to the TLS origin, and isolates pooled tunnels by proxy headers.
+  #[cfg(feature = "tls")]
+  {
+    let origin_seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let origin_seen_s = Arc::clone(&origin_seen);
+    let tls_origin = spawn_tls_raw_server(build_default_tls_server_config(), move |tls_io| {
+      use std::io::Read as _;
+      let mut buf = Vec::new();
+      let mut chunk = [0u8; 4096];
+      loop {
+        let Ok(n @ 1..) = tls_io.read(&mut chunk) else { return };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+          let head = String::from_utf8_lossy(&buf[..pos]);
+          let hdrs: Vec<(String, String)> = head.lines().skip(1).filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned())).collect();
+          origin_seen_s.lock().unwrap().push(hdrs);
+          let _ = tls_io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\norigin-tls");
+          let _ = tls_io.flush();
+          return;
+        }
+      }
+    })
+    .await;
+
+    let connect_seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+    let connect_seen_s = Arc::clone(&connect_seen);
+    let connect_proxy = spawn_raw_server(move |mut sock| {
+      let seen = Arc::clone(&connect_seen_s);
+      async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, headers, _)) = read_http_request(&mut sock, &mut leftover).await else { return };
+        let mut parts = req_line.split_whitespace();
+        if parts.next() != Some("CONNECT") {
+          return;
+        }
+        let authority = parts.next().unwrap_or("");
+        seen.lock().unwrap().push(headers);
+        let Ok(mut up) = tokio::net::TcpStream::connect(authority).await else { return };
+        let _ = sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+        let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+      }
+    })
+    .await;
+
+    let (ctx_tls, http_tls) = single_worker_http(HttpConfig::new().with_tls(test_tls_config()));
+    let target_url = format!("https://localhost:{}/secret", tls_origin.port());
+    let p_a = ProxyConfig::https(format!("http://urluser:urlpass@127.0.0.1:{}", connect_proxy.port())).header("X-Proxy-Tenant", "tenant-a").custom_http_auth("Bearer connect-token-a");
+    let p_b = ProxyConfig::https(format!("http://urluser:urlpass@127.0.0.1:{}", connect_proxy.port())).header("X-Proxy-Tenant", "tenant-b").custom_http_auth("Bearer connect-token-b");
+
+    let r_a = timed(http_tls.get(&target_url).proxy(p_a).send(), "https connect custom headers A").await.unwrap().text().await.unwrap();
+    let r_b = timed(http_tls.get(&target_url).proxy(p_b).send(), "https connect custom headers B").await.unwrap().text().await.unwrap();
+    assert_eq!((r_a.as_str(), r_b.as_str()), ("origin-tls", "origin-tls"));
+
+    {
+      let cs = connect_seen.lock().unwrap();
+      assert_eq!(cs.len(), 2, "differing proxy headers must isolate CONNECT pool connections");
+      assert!(cs[0].iter().any(|(k, v)| k == "x-proxy-tenant" && v == "tenant-a"));
+      let auths_a: Vec<&str> = cs[0].iter().filter(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()).collect();
+      assert_eq!(auths_a, vec!["Bearer connect-token-a"], "CONNECT custom_http_auth must suppress URL Basic auth");
+      assert!(cs[1].iter().any(|(k, v)| k == "x-proxy-tenant" && v == "tenant-b"));
+      let auths_b: Vec<&str> = cs[1].iter().filter(|(k, _)| k == "proxy-authorization").map(|(_, v)| v.as_str()).collect();
+      assert_eq!(auths_b, vec!["Bearer connect-token-b"]);
+    }
+    {
+      let os = origin_seen.lock().unwrap();
+      assert_eq!(os.len(), 2);
+      for hdrs in os.iter() {
+        assert!(!hdrs.iter().any(|(k, _)| k == "x-proxy-tenant"), "CONNECT proxy header must not leak to TLS origin");
+        assert!(!hdrs.iter().any(|(k, _)| k == "proxy-authorization"), "CONNECT Proxy-Authorization must not leak to TLS origin");
+      }
+    }
+    ctx_tls.fiber().dispose().await.unwrap();
+  }
+
+  // 3. SOCKS5 proxy: ignores HTTP proxy headers and does NOT leak them to the origin server.
+  let socks_origin_seen = Arc::new(Mutex::new(Vec::<Vec<(String, String)>>::new()));
+  let socks_origin_seen_s = Arc::clone(&socks_origin_seen);
+  let socks_origin = spawn_raw_server(move |mut sock| {
+    let seen = Arc::clone(&socks_origin_seen_s);
+    async move {
+      let mut leftover = Vec::new();
+      if let Some((_rl, hdrs, _)) = read_http_request(&mut sock, &mut leftover).await {
+        seen.lock().unwrap().push(hdrs);
+        let _ = write_http_ok(&mut sock, b"socks-origin-ok", false).await;
+      }
+    }
+  })
+  .await;
+
+  let socks_proxy = spawn_raw_server(move |mut sock| async move {
+    let mut head = [0u8; 2];
+    if sock.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+      return;
+    }
+    let mut methods = vec![0u8; usize::from(head[1])];
+    if sock.read_exact(&mut methods).await.is_err() {
+      return;
+    }
+    if sock.write_all(&[0x05, 0x00]).await.is_err() {
+      return;
+    }
+    let mut req = [0u8; 4];
+    if sock.read_exact(&mut req).await.is_err() || req[0] != 0x05 || req[1] != 0x01 || req[3] != 0x01 {
+      return;
+    }
+    let mut addr = [0u8; 6];
+    if sock.read_exact(&mut addr).await.is_err() {
+      return;
+    }
+    let ip = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
+    let port = u16::from_be_bytes([addr[4], addr[5]]);
+    let Ok(mut up) = tokio::net::TcpStream::connect((ip, port)).await else { return };
+    if sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
+      return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut sock, &mut up).await;
+  })
+  .await;
+
+  let socks_cfg = ProxyConfig::all(format!("socks5://127.0.0.1:{}", socks_proxy.port())).header("X-Proxy-Only", "never-leak-over-socks").custom_http_auth("Bearer never-leak-over-socks");
+  let (ctx_s, http_s) = single_worker_http(HttpConfig::new().proxy(socks_cfg));
+  let s_body = timed(get_text(&http_s, &socks_origin.url_for("/socks")), "socks proxy non-leakage").await;
+  assert_eq!(s_body, "socks-origin-ok");
+  {
+    let seen = socks_origin_seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].iter().any(|(k, _)| k == "x-proxy-only"), "HTTP proxy header must not leak over SOCKS");
+    assert!(!seen[0].iter().any(|(k, _)| k == "proxy-authorization"), "HTTP Proxy-Authorization must not leak over SOCKS");
+  }
+  ctx_s.fiber().dispose().await.unwrap();
+});
