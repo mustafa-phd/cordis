@@ -396,6 +396,25 @@ fn dir_identity(path: &Path) -> Option<DirIdentity> {
   }
 }
 
+struct SeedAncestor {
+  id: DirIdentity,
+  parent: Option<Arc<SeedAncestor>>,
+}
+impl SeedAncestor {
+  fn push(parent: Option<Arc<Self>>, id: DirIdentity) -> Arc<Self> {
+    Arc::new(Self { id, parent })
+  }
+  fn contains(mut chain: Option<&Arc<Self>>, id: &DirIdentity) -> bool {
+    while let Some(node) = chain {
+      if &node.id == id {
+        return true;
+      }
+      chain = node.parent.as_ref();
+    }
+    false
+  }
+}
+
 struct Subscriber {
   id: u64,
   hub_epoch: u64,
@@ -416,8 +435,7 @@ struct Subscriber {
   deb: DebounceQueue,
   scheduled_due: Option<Instant>,
   known_dirs: KnownDirs,
-  pending_seed: VecDeque<(PathBuf, usize)>,
-  seed_visited: FastHashSet<DirIdentity>,
+  pending_seed: VecDeque<(PathBuf, usize, Option<Arc<SeedAncestor>>)>,
   weak: Weak<Watcher>,
   last_refresh_gen: u64,
   last_refresh_ok: bool,
@@ -465,19 +483,21 @@ impl Subscriber {
   }
   fn queue_seed(&mut self, start: PathBuf, start_depth: usize) {
     if !self.is_file {
-      if self.follow_symlinks && self.conf.is_none() {
-        if self.pending_seed.is_empty()
-          && let Some(id) = dir_identity(&self.root)
-        {
-          self.seed_visited.insert(id);
-        }
+      let ancestors = if self.follow_symlinks && self.conf.is_none() {
+        let mut chain = dir_identity(&self.root).map(|id| SeedAncestor::push(None, id));
         if start != self.root
           && let Some(id) = dir_identity(&start)
         {
-          self.seed_visited.insert(id);
+          if SeedAncestor::contains(chain.as_ref(), &id) {
+            return;
+          }
+          chain = Some(SeedAncestor::push(chain, id));
         }
-      }
-      self.pending_seed.push_back((start, start_depth));
+        chain
+      } else {
+        None
+      };
+      self.pending_seed.push_back((start, start_depth, ancestors));
     }
   }
   fn has_pending_seed(&self) -> bool {
@@ -492,7 +512,7 @@ impl Subscriber {
     let max_depth = if self.recursive { MAX_SEED_DEPTH } else { 1 };
     let mut visited = 0usize;
     while visited < budget {
-      let Some((dir, depth)) = self.pending_seed.pop_front() else { break };
+      let Some((dir, depth, ancestors)) = self.pending_seed.pop_front() else { break };
       if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
         self.pending_seed.clear();
         break;
@@ -501,9 +521,9 @@ impl Subscriber {
         continue;
       }
       visited += 1;
-      let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
+      let subdirs: Vec<(PathBuf, Option<Arc<SeedAncestor>>)> = if let Some(cs) = self.conf.as_ref() {
         match cs.read_dir(&dir, self.follow_symlinks, w.url()) {
-          Ok(dirs) => dirs,
+          Ok(dirs) => dirs.into_iter().map(|p| (p, None)).collect(),
           Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) => continue,
           Err(e) => {
             w.emit_error(e);
@@ -519,30 +539,27 @@ impl Subscriber {
           let path = e.path();
           if !follow {
             if ft.is_dir() && !ft.is_symlink() {
-              dirs.push(path);
+              dirs.push((path, None));
             }
           } else if (ft.is_dir() || ft.is_symlink())
             && self.filter_ok(&path, None)
             && let Some(id) = dir_identity(&path)
-            && self.seed_visited.insert(id)
+            && !SeedAncestor::contains(ancestors.as_ref(), &id)
           {
-            dirs.push(path);
+            dirs.push((path, Some(SeedAncestor::push(ancestors.clone(), id))));
           }
         }
         dirs
       };
-      for p in subdirs {
+      for (p, child_ancestors) in subdirs {
         if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
           self.pending_seed.clear();
           break;
         }
         if self.filter_ok(&p, None) && self.known_dirs.insert(p.clone()) && depth + 1 < max_depth {
-          self.pending_seed.push_back((p, depth + 1));
+          self.pending_seed.push_back((p, depth + 1, child_ancestors));
         }
       }
-    }
-    if self.pending_seed.is_empty() && !self.seed_visited.is_empty() {
-      self.seed_visited = FastHashSet::default();
     }
     !self.pending_seed.is_empty()
   }
@@ -740,7 +757,6 @@ pub(in crate::local) fn watch_path_with_root(
     scheduled_due: None,
     known_dirs,
     pending_seed: VecDeque::new(),
-    seed_visited: FastHashSet::default(),
     weak: Arc::downgrade(watcher),
     last_refresh_gen: 0,
     last_refresh_ok: true,
@@ -751,4 +767,4 @@ pub(in crate::local) fn watch_path_with_root(
 mod hub;
 mod os_watch;
 use hub::LocalWatchHub;
-pub use os_watch::set_max_os_watches;
+pub use os_watch::{MAX_POLL_HASH_BYTES, set_max_os_watches};

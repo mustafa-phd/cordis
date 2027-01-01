@@ -374,38 +374,60 @@ pub(in crate::local) fn validate_symlink_target_in_dir(root_dir: &CapDir, root: 
       continue;
     }
     let (base, seg_path) = (cur_dir.as_ref().unwrap_or(root_dir), Path::new(&seg));
-    match base.symlink_metadata(seg_path) {
-      Ok(m) if m.file_type().is_symlink() => {
-        ensure(links < MAX_LINKS, || inv(url, "too many symlinks"))?;
-        links += 1;
-        let lt = base.read_link_contents(seg_path).map_err(me)?;
-        let lt_rel = if lt.is_absolute() {
-          cur_rel.clear();
-          cur_dir = None;
-          lt.strip_prefix(canon_root).or_else(|_| lt.strip_prefix(root)).map_err(|_| deny())?
-        } else {
-          lt.as_path()
-        };
-        push_target_front(&mut queue, lt_rel, url)?;
-      }
+    let is_symlink = match base.symlink_metadata(seg_path) {
+      Ok(m) if m.file_type().is_symlink() => true,
       Ok(m) if m.is_dir() => {
-        cur_rel.push(&seg);
-        if !queue.is_empty() {
-          match open_dir_step(base, &seg, true) {
-            Ok(next) => cur_dir = Some(next),
-            Err(_) => missing_depth = 1,
+        if queue.is_empty() {
+          cur_rel.push(&seg);
+          continue;
+        }
+        match open_dir_step(base, &seg, true) {
+          Ok(next) => {
+            cur_rel.push(&seg);
+            cur_dir = Some(next);
+            continue;
           }
+          Err(e) if e.kind() == ErrorKind::NotFound => {
+            cur_rel.push(&seg);
+            missing_depth = 1;
+            continue;
+          }
+          Err(e) => match base.symlink_metadata(seg_path) {
+            Ok(m) if m.file_type().is_symlink() => true,
+            Err(e2) if e2.kind() == ErrorKind::NotFound => {
+              cur_rel.push(&seg);
+              missing_depth = 1;
+              continue;
+            }
+            Ok(_) => return Err(me(e)),
+            Err(e2) => return Err(me(e2)),
+          },
         }
       }
       Ok(_) => {
         cur_rel.push(&seg);
         missing_depth = 1;
+        continue;
       }
       Err(e) if e.kind() == ErrorKind::NotFound => {
         cur_rel.push(&seg);
         missing_depth = 1;
+        continue;
       }
       Err(e) => return Err(me(e)),
+    };
+    if is_symlink {
+      ensure(links < MAX_LINKS, || inv(url, "too many symlinks"))?;
+      links += 1;
+      let lt = base.read_link_contents(seg_path).map_err(me)?;
+      let lt_rel = if lt.is_absolute() {
+        cur_rel.clear();
+        cur_dir = None;
+        lt.strip_prefix(canon_root).or_else(|_| lt.strip_prefix(root)).map_err(|_| deny())?
+      } else {
+        lt.as_path()
+      };
+      push_target_front(&mut queue, lt_rel, url)?;
     }
   }
   Ok(())
