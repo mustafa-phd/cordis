@@ -24,10 +24,11 @@ use futures_util::{
   stream::{Stream, StreamExt},
 };
 use splice::{
-  DocSplice, SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start_with_head, import_map_tag_len,
-  maybe_append_tail_scripts, merge_attrs, resolve_import_map, tail_scripts_extra, validate_bootstrap, write_bootstrap_scripts, write_import_map_tag, write_root_attr_tpls, write_script,
-  write_swap_rc_call, write_tpl_open,
+  DocSplice, SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start_with_head, maybe_append_tail_scripts,
+  merge_attrs, tail_scripts_extra, validate_bootstrap, write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
+#[cfg(feature = "json")]
+use splice::{import_map_tag_len, resolve_import_map, write_import_map_tag};
 use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
 use walk::{Seg, WalkBudget};
 
@@ -168,6 +169,7 @@ struct StreamCore {
   link_headers: Vec<String>,
   island_emitted: bool,
   defer_emitted: bool,
+  #[cfg(feature = "json")]
   import_map_emitted: bool,
   bootstrap_emitted: bool,
   swap_emitted: bool,
@@ -378,9 +380,6 @@ impl PreparedStream {
   }
   pub fn apply_response_headers_to(&self, sink: &mut (impl crate::SsrHeaderSink + ?Sized)) {
     self.options.apply_response_headers_to(sink);
-  }
-  pub fn apply_response_headers(&self, set_status: impl FnMut(u16), has_header: impl FnMut(&str) -> bool, set_header: impl FnMut(&str, &str), append_header: impl FnMut(&str, &str)) {
-    self.options.apply_response_headers(set_status, has_header, set_header, append_header);
   }
   pub fn into_stream(self) -> HtmlStream {
     self.stream

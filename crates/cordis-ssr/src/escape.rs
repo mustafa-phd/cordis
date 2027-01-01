@@ -499,6 +499,7 @@ pub fn escaped_script_json_len(s: &str) -> usize {
   let Some(p) = find_script_json_escape(b) else { return s.len() };
   escaped_script_json_len_from(b, p)
 }
+#[cfg(feature = "json")]
 #[inline]
 pub(crate) fn write_escaped_script_json(s: &str, o: &mut String) {
   match find_script_json_escape(s.as_bytes()) {

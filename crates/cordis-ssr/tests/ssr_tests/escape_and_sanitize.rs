@@ -577,25 +577,28 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
 #[test]
 fn attr_classifiers_and_url_srcset_sanitizers() {
   for a in ["href", "HREF", "src", "SrC", "action", "ACTION", "formaction", "FormAction", "poster", "POSTER", "cite", "CITE", "data", "DATA", "xlink:href", "XLINK:HREF"] {
-    assert!(is_url_attr(a));
+    assert_eq!(classify_attr(a), AttrKind::Url);
   }
   for a in ["class", "id", "srcset", "srcdoc", "data-href", "onclick", ""] {
-    assert!(!is_url_attr(a));
+    assert_ne!(classify_attr(a), AttrKind::Url);
   }
   for ev in ["onclick", "ONERROR", "OnMouseOver", "onx"] {
-    assert!(is_event_handler_attr(ev));
+    assert_eq!(classify_attr(ev), AttrKind::Blocked);
   }
-  for non_ev in ["", "o", "on", "ON", "class", "data-onclick"] {
-    assert!(!is_event_handler_attr(non_ev));
+  for non_ev in ["o", "on", "ON", "class", "data-onclick"] {
+    assert_eq!(classify_attr(non_ev), AttrKind::Normal);
   }
+  assert_eq!(classify_attr(""), AttrKind::Blocked);
   for sd in ["srcdoc", "SRCDOC", "SrCdOc"] {
-    assert!(is_srcdoc_attr(sd));
+    assert_eq!(classify_attr(sd), AttrKind::Blocked);
   }
-  assert!(!is_srcdoc_attr("src") && !is_srcdoc_attr("srcset"));
+  assert_ne!(classify_attr("src"), AttrKind::Blocked);
+  assert_ne!(classify_attr("srcset"), AttrKind::Blocked);
   for ss in ["srcset", "SRCSET", "SrCsEt"] {
-    assert!(is_srcset_attr(ss));
+    assert_eq!(classify_attr(ss), AttrKind::Srcset);
   }
-  assert!(!is_srcset_attr("src") && !is_srcset_attr("srcdoc"));
+  assert_ne!(classify_attr("src"), AttrKind::Srcset);
+  assert_ne!(classify_attr("srcdoc"), AttrKind::Srcset);
 
   fn collect_sanitized(input: &str, label: &str, visit: impl FnOnce(&str, &mut dyn FnMut(&str) -> Result<(), std::convert::Infallible>) -> Result<(), std::convert::Infallible>) -> String {
     let mut out = String::new();
@@ -1232,7 +1235,7 @@ fn rfc8288_link_header_formatting_and_injection_rejection() {
 #[test]
 fn brace_aware_scanner_and_dom_id_helpers() {
   for (name, expected) in [("id", true), ("ID", true), ("name", true), ("Name", true), ("class", false), ("data-id", false), ("id-x", false)] {
-    assert_eq!(is_dom_id_attr(name), expected);
+    assert_eq!(classify_attr(name) == AttrKind::DomId, expected);
   }
 
   assert_eq!(scan_unquoted_bytes(b"\"a/b\" // c", |i, b| b == b'/' && b"\"a/b\" // c".get(i + 1) == Some(&b'/')), Some(6));
@@ -1268,8 +1271,10 @@ fn brace_aware_scanner_and_dom_id_helpers() {
 
 #[test]
 fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
-  assert!(is_url_attr("background") && is_url_attr("BACKGROUND"));
-  assert!(is_srcset_attr("imagesrcset") && is_srcset_attr("ImageSrcSet"));
+  assert_eq!(classify_attr("background"), AttrKind::Url);
+  assert_eq!(classify_attr("BACKGROUND"), AttrKind::Url);
+  assert_eq!(classify_attr("imagesrcset"), AttrKind::Srcset);
+  assert_eq!(classify_attr("ImageSrcSet"), AttrKind::Srcset);
 
   let tree = fragment([
     h("body").attr("background", "javascript:alert(1)"),
@@ -1789,8 +1794,8 @@ fn unicode_whitespace_fragment_ids_and_sanitize_url_slice() {
 
 #[test]
 fn inline_style_attribute_strict_css_sanitization_and_attr_classification() {
-  assert!(is_style_attr("style") && is_style_attr("STYLE") && is_style_attr("Style"));
-  assert!(!is_style_attr("class") && !is_style_attr("data-style"));
+  assert!(classify_attr("style") == AttrKind::Style && classify_attr("STYLE") == AttrKind::Style && classify_attr("Style") == AttrKind::Style);
+  assert!(classify_attr("class") != AttrKind::Style && classify_attr("data-style") != AttrKind::Style);
   let visit_style = |css: &str| {
     let mut visited = String::new();
     let Ok(()) = visit_sanitized_style_attr::<std::convert::Infallible>(css, &mut |s: &str| {

@@ -577,29 +577,9 @@ pub fn is_void_tag(t: &str) -> bool {
 pub fn is_raw_text_tag(t: &str) -> bool {
   classify_tag(t).has(TagFlag::RawtextOrRcdata) && !t.eq_ignore_ascii_case("iframe")
 }
-#[inline]
-pub fn is_url_attr(n: &str) -> bool {
-  classify_attr(n) == AttrKind::Url
-}
 #[inline(always)]
-pub fn is_event_handler_attr(n: &str) -> bool {
+fn is_event_handler_attr(n: &str) -> bool {
   n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on")
-}
-#[inline]
-pub fn is_dom_id_attr(n: &str) -> bool {
-  classify_attr(n) == AttrKind::DomId
-}
-#[inline]
-pub fn is_srcdoc_attr(n: &str) -> bool {
-  n.eq_ignore_ascii_case("srcdoc")
-}
-#[inline]
-pub fn is_srcset_attr(n: &str) -> bool {
-  classify_attr(n) == AttrKind::Srcset
-}
-#[inline]
-pub fn is_style_attr(n: &str) -> bool {
-  classify_attr(n) == AttrKind::Style
 }
 #[inline(always)]
 fn scan_srcset_url_end(b: &[u8], mut i: usize) -> usize {

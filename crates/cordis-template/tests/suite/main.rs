@@ -189,9 +189,11 @@ mod server_helpers {
     observed
   }
   pub fn extract_csp_nonce(csp: &str) -> String {
-    let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'strict-dynamic'; object-src 'none'; base-uri 'none'")).expect("valid CSP nonce header");
-    assert_eq!(n.len(), 22, "expected 128-bit base64url nonce: {n}");
-    n.to_owned()
+    let rest = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix("' 'self'; object-src 'none'; base-uri 'none'")).expect("valid CSP nonce header");
+    let (script_n, style_n) = rest.split_once("' 'strict-dynamic'; style-src 'nonce-").expect("valid CSP nonce header");
+    assert_eq!(script_n, style_n, "script-src and style-src nonces must match");
+    assert_eq!(script_n.len(), 22, "expected 128-bit base64url nonce: {script_n}");
+    script_n.to_owned()
   }
   pub fn get_req(path: &str) -> cordis_server::Request {
     cordis_server::Request::new("GET", path, cordis_server::Headers::new(), None, cordis_server::BodyLimit::default())

@@ -33,19 +33,19 @@ fn map_tpl_err(e: TemplateError) -> ServerError {
     other => ServerError::internal(other.redacted_message()),
   }
 }
-async fn run_until_deadline<T>(deadline: Option<Instant>, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+async fn run_until_deadline<T>(deadline: Option<Instant>, cancel: &CancelAction, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   match deadline {
-    Some(d) => tokio::time::timeout_at(d, fut).await.map_err(|_| (abort.abort(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err),
+    Some(d) => tokio::time::timeout_at(d, fut).await.map_err(|_| (cancel.trigger(), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err),
     None => fut.await.map_err(map_tpl_err),
   }
 }
-async fn run_ssr_until<T>(deadline: Option<Instant>, error_mode: ErrorMode, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
-  if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, abort, fut).await }
+async fn run_ssr_until<T>(deadline: Option<Instant>, error_mode: ErrorMode, cancel: &CancelAction, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
+  if error_mode == ErrorMode::Fallback { fut.await.map_err(map_tpl_err) } else { run_until_deadline(deadline, cancel, fut).await }
 }
 async fn maybe_collect_head(
-  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Option<Instant>, abort: &AbortController,
+  req: &Request, head: Option<&Scoped<RenderHead>>, page_title: Option<String>, opts: &RenderOptions, deadline: Option<Instant>, cancel: &CancelAction,
 ) -> Result<Vec<Html>, ServerError> {
-  run_ssr_until(deadline, opts.error_mode, abort, collect_head_nodes(req.path(), head, page_title, opts, None)).await
+  run_ssr_until(deadline, opts.error_mode, cancel, collect_head_nodes(req.path(), head, page_title, opts, None)).await
 }
 enum CancelAction {
   Abort(AbortController),
@@ -131,10 +131,10 @@ impl Drop for ServiceListenerGuard {
   }
 }
 async fn render_mounted<T: Send + 'static>(
-  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, abort): (Option<Instant>, &AbortController),
+  t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, (deadline, cancel): (Option<Instant>, &CancelAction),
   slot_resolver: Option<TemplateSlotResolverService>, opts: RenderOptions, render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderContext, OwnedSemaphorePermit), ServerError> {
-  let (out, rc) = run_until_deadline(deadline, abort, TemplateService::spawn_resolve_and_eval_with_scope(t, resolved, opts, slot_resolver, None, || (), render)).await?;
+  let (out, rc) = run_until_deadline(deadline, cancel, TemplateService::spawn_resolve_and_eval_with_scope(t, resolved, opts, slot_resolver, None, || (), render)).await?;
   Ok((out, rc, permit))
 }
 fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
@@ -194,15 +194,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
               .await
               .map_err(|_| TemplateError::Render("template render task failed".into()))?
           };
-          let run_task = async {
-            match deadline {
-              Some(d) => {
-                tokio::time::timeout_at(d, task).await.map_err(|_| (cancel.store(true, Ordering::Release), ServerError::internal(VmErrorKind::Cancelled.redacted_label())).1)?.map_err(map_tpl_err)
-              }
-              None => task.await.map_err(map_tpl_err),
-            }
-          };
-          let resp = poll_with_abort(t.cfg.render_options.abort_signal.as_ref(), || cancel.store(true, Ordering::Release), run_task).await?;
+          let resp = poll_with_abort(t.cfg.render_options.abort_signal.as_ref(), || guard.trigger(), run_until_deadline(deadline, &guard.action, task)).await?;
           guard.disarm();
           drop(permit);
           res.set_html_with_nonce_and_links(resp.html, resp.nonce.as_deref(), t.cfg.render_options.nonce_policy, &resp.link_headers);
@@ -228,19 +220,19 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           }
           let slot_cancelled = Arc::new(AtomicBool::new(false));
           let slot_cancelled_bg = Arc::clone(&slot_cancelled);
-          let (prepared, permit) = poll_with_abort(caller_abort.as_ref(), || abort.abort(), async {
+          let (prepared, permit) = poll_with_abort(caller_abort.as_ref(), || guard.trigger(), async {
             let (render_opts, head_opts) = if head_active { (opts.clone(), Some(opts)) } else { (opts, None) };
             let render_fut =
-              render_mounted(t, resolved, permit, (deadline, &abort), active_resolver, render_opts, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_cancelled_bg)));
+              render_mounted(t, resolved, permit, (deadline, &guard.action), active_resolver, render_opts, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_cancelled_bg)));
             let ((html, rc, permit), nodes) = match head_opts {
-              Some(ref h_opts) => try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, h_opts, deadline, &abort)).await?,
+              Some(ref h_opts) => try_join(render_fut, maybe_collect_head(&req, head.as_ref(), page_title, h_opts, deadline, &guard.action)).await?,
               None => (render_fut.await?, Vec::new()),
             };
             let mut opts = rc.options;
             let html = if nodes.is_empty() { html } else { fragment([Html::Head(nodes), html]) };
             opts.render_timeout = rem();
             let error_mode = opts.error_mode;
-            let prepared = run_ssr_until(deadline, error_mode, &abort, async { prepare_stream_with_options(html, opts).await.map_err(map_ssr_err) }).await?;
+            let prepared = run_ssr_until(deadline, error_mode, &guard.action, async { prepare_stream_with_options(html, opts).await.map_err(map_ssr_err) }).await?;
             Ok::<_, ServerError>((prepared, permit))
           })
           .await?;

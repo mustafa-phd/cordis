@@ -3,10 +3,12 @@ use super::{
   blocking::walk_sync,
   check_max_bytes,
   engine::{BoundaryOutcome, DrainStop, resolve_boundary_outcome},
-  import_map_tag_len, maybe_append_tail_scripts, merge_attrs, require_script_nonce, resolve_import_map, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
+  maybe_append_tail_scripts, merge_attrs, require_script_nonce, slot_index, slot_set, slot_take, tail_scripts_extra, validate_opt_nonce,
   walk::{BufferedWalk, HeadShell, HeadState, Seg, deferred_entry_bytes, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged},
-  write_import_map_tag, write_root_attr_tpls, write_tpl_open,
+  write_root_attr_tpls, write_tpl_open,
 };
+#[cfg(feature = "json")]
+use super::{import_map_tag_len, resolve_import_map, write_import_map_tag};
 use crate::{
   error::SsrError,
   head::HeadCollector,
@@ -29,6 +31,12 @@ struct HeadFlushPending {
   attrs: [AttrCollector; 2],
   is_final: bool,
   deferred_err: Option<(u64, SsrError)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferState {
+  Allow,
+  Defer,
+  Block,
 }
 enum ReadySlot {
   Html(String, bool),
@@ -78,40 +86,31 @@ impl InOrderMode {
     Ok(())
   }
   #[inline]
-  fn blocks_inline_swap(&self) -> bool {
-    let st = Html5State::from(&self.out_scan);
-    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers) || (self.flushed && (st.blocks_slot_markers || st.in_foreign || st.in_template))
-  }
-  #[inline]
-  fn can_defer_inline_swap(&self) -> bool {
-    let st = Html5State::from(&self.out_scan);
-    self.flushed && self.head_tmpl.is_none() && !st.blocks_slot_markers && (st.in_foreign || st.in_template)
-  }
-  #[inline]
-  fn blocks_deferred_data(&self, hoist_head: bool) -> bool {
-    self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers)
-      || (hoist_head && {
-        let st = Html5State::from(&self.out_scan);
-        st.blocks_slot_markers || st.in_foreign || st.in_template
-      })
-  }
-  #[inline]
-  fn can_defer_deferred_data(&self, hoist_head: bool) -> bool {
-    hoist_head && self.head_tmpl.is_none() && {
-      let st = Html5State::from(&self.out_scan);
-      !st.blocks_slot_markers && (st.in_foreign || st.in_template)
+  fn defer_state(&self, check_out: bool) -> DeferState {
+    if self.head_tmpl.as_ref().is_some_and(|t| Html5State::from(&**t).blocks_slot_markers) {
+      return DeferState::Block;
     }
+    if check_out {
+      let st = Html5State::from(&self.out_scan);
+      if st.blocks_slot_markers {
+        return DeferState::Block;
+      }
+      if st.in_foreign || st.in_template {
+        return if self.head_tmpl.is_none() { DeferState::Defer } else { DeferState::Block };
+      }
+    }
+    DeferState::Allow
   }
   fn flush_deferred_swaps(&mut self, q: &mut VecDeque<Seg>, hoist_head: bool) {
     if !hoist_head || self.head_tmpl.is_some() {
       return;
     }
-    if !self.blocks_deferred_data(hoist_head) && !self.deferred_data.is_empty() {
+    if self.defer_state(hoist_head) == DeferState::Allow && !self.deferred_data.is_empty() {
       for (key, res) in std::mem::take(&mut self.deferred_data).into_iter().rev() {
         q.push_front(Seg::DeferredData(key, res));
       }
     }
-    if self.blocks_inline_swap() {
+    if self.defer_state(self.flushed) != DeferState::Allow {
       return;
     }
     if !attrs_empty(&self.deferred_root_attrs) {
@@ -207,12 +206,13 @@ impl InOrderMode {
       merge_attrs(&mut self.pending_late_attrs, attrs);
       return Ok(());
     }
-    if self.can_defer_inline_swap() {
-      merge_attrs(&mut self.deferred_root_attrs, attrs);
-      return Ok(());
-    }
-    if self.blocks_inline_swap() {
-      return Ok(());
+    match self.defer_state(self.flushed) {
+      DeferState::Defer => {
+        merge_attrs(&mut self.deferred_root_attrs, attrs);
+        return Ok(());
+      }
+      DeferState::Block => return Ok(()),
+      DeferState::Allow => {}
     }
     require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
     let (hid, mut budget, before) = (self.next_head_id, core.budget(self.pending_bytes()), out.len());
@@ -254,12 +254,15 @@ impl InOrderMode {
         }
         Seg::Head(v) if hoist_head && !self.flushed => self.hs.hoisted.extend(v),
         Seg::Head(v) => {
-          if hoist_head && self.can_defer_inline_swap() {
-            self.deferred_head.extend(v);
-            continue;
-          }
-          if hoist_head && self.blocks_inline_swap() {
-            continue;
+          if hoist_head {
+            match self.defer_state(self.flushed) {
+              DeferState::Defer => {
+                self.deferred_head.extend(v);
+                continue;
+              }
+              DeferState::Block => continue,
+              DeferState::Allow => {}
+            }
           }
           let mut hc = HeadCollector::default();
           hc.extend(v);
@@ -307,15 +310,15 @@ impl InOrderMode {
         Seg::HeadTag(tag, ch) => self.enqueue_walk(core, q, ch, out.len(), (false, false, None), Some(Seg::Html(format!("</{tag}>"))))?,
         Seg::DeferredData(key, res) => {
           self.buffered_bytes = self.buffered_bytes.saturating_sub(deferred_entry_bytes(&key, &res));
-          if self.can_defer_deferred_data(hoist_head) {
-            self.buffered_bytes = self.buffered_bytes.saturating_add(deferred_entry_bytes(&key, &res));
-            self.deferred_data.push((key, res));
-            continue;
+          match self.defer_state(hoist_head) {
+            DeferState::Defer => {
+              self.buffered_bytes = self.buffered_bytes.saturating_add(deferred_entry_bytes(&key, &res));
+              self.deferred_data.push((key, res));
+              continue;
+            }
+            DeferState::Block => continue,
+            DeferState::Allow => core.emit_deferred_script(&key, res.as_ref(), out)?,
           }
-          if self.blocks_deferred_data(hoist_head) {
-            continue;
-          }
-          core.emit_deferred_script(&key, res.as_ref(), out)?;
         }
         Seg::Slot(id) => {
           let idx = slot_index(id, core.base_id)?;
@@ -362,17 +365,17 @@ impl InOrderMode {
                 Err(e) if core.opts.error_mode == ErrorMode::Strict => return Ok(DrainStop::StrictErr(id, e)),
                 Err(e) => Err(core.resolve_deferred_error(&e)),
               };
-              if self.can_defer_deferred_data(hoist_head) {
-                let bytes = deferred_entry_bytes(&key, &resolved);
-                self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
-                self.deferred_data.push((key, resolved));
-                check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
-                continue;
+              match self.defer_state(hoist_head) {
+                DeferState::Defer => {
+                  let bytes = deferred_entry_bytes(&key, &resolved);
+                  self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
+                  self.deferred_data.push((key, resolved));
+                  check_max_bytes(core.emitted_bytes.saturating_add(out.len()).saturating_add(self.pending_bytes()), core.opts.max_output_bytes)?;
+                  continue;
+                }
+                DeferState::Block => continue,
+                DeferState::Allow => core.emit_deferred_script(&key, resolved.as_ref(), out)?,
               }
-              if self.blocks_deferred_data(hoist_head) {
-                continue;
-              }
-              core.emit_deferred_script(&key, resolved.as_ref(), out)?;
             }
             ReadySlot::Html(h, clean) => {
               slot_take(&mut core.err_fbs, idx);
@@ -453,6 +456,7 @@ impl InOrderMode {
   ) -> Result<Option<String>, SsrError> {
     let (out, mut attrs) = (std::mem::take(&mut self.out), std::mem::take(&mut self.unspliced_attrs));
     merge_attrs(&mut attrs, incoming);
+    #[cfg(feature = "json")]
     let need_import_map = core.opts.has_import_map() && !core.import_map_emitted;
     let (need_island, need_bootstrap) = (is_final && self.has_island && !core.island_emitted, is_final && core.opts.has_tail_bootstrap() && !core.bootstrap_emitted);
     let boot = need_bootstrap.then_some(&core.opts);
@@ -467,25 +471,34 @@ impl InOrderMode {
           !Html5State::from(&hs).is_root_data
         }));
     let has_content = shell.0.is_some() || shell.1.is_some() || !out.is_empty() || !head_html.is_empty();
+    #[cfg(feature = "json")]
     let import_map = if need_import_map && (has_content || is_final) {
       let nonce = require_script_nonce(core.opts.nonce.as_deref(), core.opts.nonce_policy)?;
       resolve_import_map(Some(&core.opts), nonce)
     } else {
       None
     };
+    #[cfg(not(feature = "json"))]
+    let import_map = None;
     let tail_extra = tail_scripts_extra(need_island, boot, core.opts.nonce.as_deref());
     let (mut chunk, ok) = if has_content {
       let (c, ok) = assemble_with_root_attrs(shell, head_html, out, &attrs, (import_map, true, tail_extra, max_bytes))?;
+      #[cfg(feature = "json")]
       if import_map.is_some() {
         core.import_map_emitted = true;
       }
       (Some(c), ok)
-    } else if let Some((map, nonce)) = import_map {
-      let mut c = String::with_capacity(import_map_tag_len(map, nonce) + tail_extra);
-      write_import_map_tag(&mut c, map, nonce);
-      core.import_map_emitted = true;
-      (Some(c), [false, false])
     } else {
+      #[cfg(feature = "json")]
+      if let Some((map, nonce)) = import_map {
+        let mut c = String::with_capacity(import_map_tag_len(map, nonce) + tail_extra);
+        write_import_map_tag(&mut c, map, nonce);
+        core.import_map_emitted = true;
+        (Some(c), [false, false])
+      } else {
+        (None, [false, false])
+      }
+      #[cfg(not(feature = "json"))]
       (None, [false, false])
     };
     if need_island || need_bootstrap {
@@ -545,23 +558,31 @@ impl InOrderMode {
       }
     }
   }
+  fn poll_blocked(&mut self, core: &mut StreamCore, cx: &mut Context<'_>) -> Result<Poll<bool>, SsrError> {
+    match core.inf.poll_next_item(cx) {
+      Poll::Pending => Ok(Poll::Pending),
+      Poll::Ready(Some((id, res))) => {
+        self.record_resolved(core, id, res)?;
+        Ok(Poll::Ready(true))
+      }
+      Poll::Ready(None) => Ok(Poll::Ready(false)),
+    }
+  }
   pub(super) fn poll_step(&mut self, core: &mut StreamCore, cx: &mut Context<'_>) -> Result<Poll<Option<String>>, SsrError> {
     loop {
       if let Some(HeadFlushPending { mut hq, mut head_html, shell, mut attrs, is_final, deferred_err: ds }) = self.head_flush.take() {
         match self.drain_queue(core, &mut hq, &mut head_html, false, Some(&mut attrs))? {
           DrainStop::StrictErr(_, e) => return Err(e),
-          DrainStop::Blocked => match core.inf.poll_next_item(cx) {
-            Poll::Pending => {
+          DrainStop::Blocked => {
+            let blocked = self.poll_blocked(core, cx)?;
+            if !matches!(blocked, Poll::Ready(false)) {
               self.head_flush = Some(HeadFlushPending { hq, head_html, shell, attrs, is_final, deferred_err: ds });
-              return Ok(Poll::Pending);
-            }
-            Poll::Ready(Some((id, res))) => {
-              self.head_flush = Some(HeadFlushPending { hq, head_html, shell, attrs, is_final, deferred_err: ds });
-              self.record_resolved(core, id, res)?;
+              if blocked.is_pending() {
+                return Ok(Poll::Pending);
+              }
               continue;
             }
-            Poll::Ready(None) => {}
-          },
+          }
           DrainStop::Done => {}
         }
         let b = self.finish_head_chunk(core, shell, attrs, head_html, is_final, ds)?;
@@ -595,17 +616,18 @@ impl InOrderMode {
           return Ok(Poll::Ready(Some(chunk)));
         }
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked => match core.inf.poll_next_item(cx) {
+        DrainStop::Blocked => match self.poll_blocked(core, cx)? {
           Poll::Pending => return Ok(if self.flushed && !self.out.is_empty() { Poll::Ready(Some(self.flush_out_chunk(core)?)) } else { Poll::Pending }),
-          Poll::Ready(Some((id, res))) => {
-            self.record_resolved(core, id, res)?;
-            continue;
-          }
-          Poll::Ready(None) => {}
+          Poll::Ready(true) => continue,
+          Poll::Ready(false) => {}
         },
         DrainStop::Done => {}
       }
-      let pending_tail = (self.has_island && !core.island_emitted) || (core.opts.has_tail_bootstrap() && !core.bootstrap_emitted) || (core.opts.has_import_map() && !core.import_map_emitted);
+      #[cfg(feature = "json")]
+      let pending_import_map = core.opts.has_import_map() && !core.import_map_emitted;
+      #[cfg(not(feature = "json"))]
+      let pending_import_map = false;
+      let pending_tail = (self.has_island && !core.island_emitted) || (core.opts.has_tail_bootstrap() && !core.bootstrap_emitted) || pending_import_map;
       if self.flushed && !pending_tail {
         return Ok(if self.out.is_empty() { Poll::Ready(None) } else { Poll::Ready(Some(self.flush_out_chunk(core)?)) });
       }

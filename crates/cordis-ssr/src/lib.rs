@@ -52,8 +52,8 @@ pub use response::{
 };
 #[cfg(feature = "runtime")]
 pub use sanitize::{
-  AttrKind, classify_attr, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_raw_text_tag, is_reserved_cordis_attr, is_safe_css, is_srcdoc_attr, is_srcset_attr, is_style_attr,
-  is_url_attr, is_void_tag, sanitize_precedence, sanitize_style_attr, sanitize_url_slice, visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr,
+  AttrKind, classify_attr, is_blocked_fragment_id, is_raw_text_tag, is_reserved_cordis_attr, is_safe_css, is_void_tag, sanitize_precedence, sanitize_style_attr, sanitize_url_slice,
+  visit_sanitized_srcset_attr, visit_sanitized_style_attr, visit_sanitized_url_attr,
 };
 #[cfg(feature = "runtime")]
 pub use stream::{

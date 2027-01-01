@@ -1,4 +1,6 @@
 use super::super::{SuspFut, codec_ensure};
+#[cfg(feature = "json")]
+use crate::scan::find_import_map_insert_pos;
 use crate::{
   error::SsrError,
   fragment::decode_postcard,
@@ -6,7 +8,7 @@ use crate::{
   html::Html,
   http::{is_valid_http_field_value, is_valid_same_origin_link_header},
   response::{DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, validate_identifier_prefix},
-  scan::{find_import_map_insert_pos, validate_script_style_nonce_offsets},
+  scan::validate_script_style_nonce_offsets,
 };
 use cordis_integrity::{
   InlineMap, constant_time_eq_32,
@@ -65,6 +67,7 @@ pub struct PostponedState {
   pub(super) static_nonce_count: usize,
   #[serde(skip)]
   pub(super) has_error_fallback_script: bool,
+  #[cfg(feature = "json")]
   #[serde(skip)]
   pub(super) import_map_pos: usize,
 }
@@ -161,7 +164,10 @@ impl PostponedState {
     self.static_bytes = index.static_bytes;
     self.static_nonce_count = index.static_nonce_count;
     self.has_error_fallback_script = index.has_error_fallback_script;
-    self.import_map_pos = find_import_map_insert_pos(&self.prelude);
+    #[cfg(feature = "json")]
+    {
+      self.import_map_pos = find_import_map_insert_pos(&self.prelude);
+    }
     Ok(())
   }
   pub(super) fn init_in_order_index(&mut self) {
@@ -174,7 +180,10 @@ impl PostponedState {
     self.static_nonce_count = count_static_nonce_offsets::<false>(&self.nonce_offsets, &ordered).unwrap_or(0);
     self.has_error_fallback_script = self.slots.iter().any(|s| s.error_fallback_has_island || !s.error_fallback_nonce_offsets.is_empty());
     self.ordered_spans = ordered;
-    self.import_map_pos = find_import_map_insert_pos(&self.prelude);
+    #[cfg(feature = "json")]
+    {
+      self.import_map_pos = find_import_map_insert_pos(&self.prelude);
+    }
   }
   fn validate_inner<const FULL: bool>(&self) -> Result<InOrderIndex, SsrError> {
     codec_ensure(self.emitted_bytes == self.prelude.len(), "invalid emitted_bytes in postponed state")?;

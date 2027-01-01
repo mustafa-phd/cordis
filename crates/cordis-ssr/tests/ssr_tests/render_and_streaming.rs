@@ -27,9 +27,22 @@ fn make_island(name: &'static str, directive: Option<ClientDirective>) -> Html {
 }
 
 fn apply_ops(meta: &ResponseMeta) -> Vec<(&'static str, String, String)> {
-  let ops = std::cell::RefCell::new(Vec::new());
-  meta.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
-  ops.into_inner()
+  struct OpsSink(Vec<(&'static str, String, String)>);
+  impl SsrHeaderSink for OpsSink {
+    fn set_status(&mut self, _: u16) {}
+    fn has_header(&self, _: &str) -> bool {
+      true
+    }
+    fn set_header(&mut self, k: &str, v: &str) {
+      self.0.push(("set", k.to_owned(), v.to_owned()));
+    }
+    fn append_header(&mut self, k: &str, v: &str) {
+      self.0.push(("append", k.to_owned(), v.to_owned()));
+    }
+  }
+  let mut sink = OpsSink(Vec::new());
+  RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_response_meta(meta.clone()).apply_response_headers_to(&mut sink);
+  sink.0
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -545,7 +558,7 @@ fn render_options_for_request_and_csp_nonce_isolation() {
     assert!(matches!(base.try_for_request(), Err(SsrError::Deferred(_))));
     let failed_req = base.for_request();
     assert!(failed_req.nonce.is_none() && !failed_req.response.is_sealed() && failed_req.response.status().is_none() && failed_req.response.headers().is_empty());
-    let (_, headers) = collect_headers_via(|st, has, set, app| failed_req.apply_response_headers(st, has, set, app));
+    let (_, headers) = collect_headers_via(|s| failed_req.apply_response_headers_to(s));
     assert!(
       headers.contains(&("content-security-policy".into(), "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'".into())),
       "for_request fail-closed must emit script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
@@ -2072,14 +2085,14 @@ fn response_meta_indexed_replace_multi_append_and_equality() {
   assert!(meta.append_header("X-Extra", "yes")); // now count = 3 <= cap
   assert_eq!(meta.headers(), vec![("X-Keep".into(), "ok".into()), ("SET-COOKIE".into(), "c=3".into()), ("X-Extra".into(), "yes".into())]);
 
-  assert_eq!(apply_ops(&meta), vec![("set", "X-Keep".into(), "ok".into()), ("set", "SET-COOKIE".into(), "c=3".into()), ("append", "X-Extra".into(), "yes".into())]);
-
   // Equality ignores internal sequence numbers and prior replacement history.
   let fresh = ResponseMeta::with_limits(3, 64);
   assert!(fresh.insert_header("X-Keep", "ok"));
   assert!(fresh.insert_header("SET-COOKIE", "c=3"));
   assert!(fresh.append_header("X-Extra", "yes"));
   assert_eq!(meta, fresh);
+
+  assert_eq!(apply_ops(&meta), vec![("set", "X-Keep".into(), "ok".into()), ("set", "SET-COOKIE".into(), "c=3".into()), ("append", "X-Extra".into(), "yes".into())]);
 
   // Repeated replacements at cap succeed without leaking count or bytes.
   let cap1 = ResponseMeta::with_limits(1, 16);
@@ -2607,7 +2620,7 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
   let raw_bytes = base64::engine::general_purpose::STANDARD.decode(&html[start..end]).expect("base64");
   assert_eq!(decode_postcard::<CounterProps>(&raw_bytes, 1024).expect("postcard"), props);
 
-  let collect_applied_headers = |ropts: &RenderOptions| collect_headers_via(|st, has, set, app| ropts.apply_response_headers(st, has, set, app));
+  let collect_applied_headers = |ropts: &RenderOptions| collect_headers_via(|s| ropts.apply_response_headers_to(s));
 
   // RenderOptions fluent setters + shared apply_response_headers
   let meta_resp = ResponseMeta::new();
@@ -2933,7 +2946,7 @@ async fn prepare_stream_synthesizes_link_preload_headers_and_partially_blocked_s
   assert_eq!(prepared.link_headers(), expected_links.as_slice());
 
   // Applying response headers commits status, custom headers, synthesized Link preload headers, and CSP nonce BEFORE streaming.
-  let (committed_status, committed_headers) = collect_headers_via(|st, has, set, app| prepared.apply_response_headers(st, has, set, app));
+  let (committed_status, committed_headers) = collect_headers_via(|s| prepared.apply_response_headers_to(s));
   assert_eq!(committed_status, 201);
   assert!(prepared.response().is_sealed());
   assert!(committed_headers.contains(&("x-critical".into(), "resolved".into())));
@@ -3190,7 +3203,7 @@ async fn malformed_csp_nonces_rejected_under_both_policies_across_render_paths()
   let valid = "valid_Nonce-123";
   for policy in [NoncePolicy::PerRequest, NoncePolicy::Disabled] {
     let opts = RenderOptions::new().with_nonce_policy(policy).with_nonce(valid);
-    let (_, hdrs) = collect_headers_via(|st, has, set, app| opts.apply_response_headers(st, has, set, app));
+    let (_, hdrs) = collect_headers_via(|s| opts.apply_response_headers_to(s));
     assert!(
       hdrs.contains(&("content-security-policy".into(), "script-src 'nonce-valid_Nonce-123' 'strict-dynamic'; style-src 'nonce-valid_Nonce-123' 'self'; object-src 'none'; base-uri 'none'".into()))
     );
@@ -5864,7 +5877,7 @@ fn nonce_generator_option_and_cross_target_try_for_request() {
     assert!(matches!(RenderOptions::new().try_for_request(), Err(SsrError::Deferred(_))));
     let fallback = RenderOptions::new().for_request();
     assert_eq!(fallback.nonce, None);
-    let (_, headers) = collect_headers_via(|st, has, set, app| fallback.apply_response_headers(st, has, set, app));
+    let (_, headers) = collect_headers_via(|s| fallback.apply_response_headers_to(s));
     assert!(
       headers.contains(&("content-security-policy".into(), "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'".into())),
       "for_request fail-closed must emit script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none', got: {headers:?}"
@@ -6446,12 +6459,12 @@ async fn ooo_template_scan_foreign_entities_chunk_splits_and_unquoted_lt() {
 fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
   // Default CSP headers must include object-src 'none' and base-uri 'none'.
   let with_nonce = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg");
-  let (_, hdrs_nonce) = collect_headers_via(|st, has, set, app| with_nonce.apply_response_headers(st, has, set, app));
+  let (_, hdrs_nonce) = collect_headers_via(|s| with_nonce.apply_response_headers_to(s));
   let csp_nonce = hdrs_nonce.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
   assert_eq!(csp_nonce, "script-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'strict-dynamic'; style-src 'nonce-dGVzdG5vbmNlMTIzNDU2Nzg' 'self'; object-src 'none'; base-uri 'none'");
 
   let no_nonce = RenderOptions::new();
-  let (_, hdrs_none) = collect_headers_via(|st, has, set, app| no_nonce.apply_response_headers(st, has, set, app));
+  let (_, hdrs_none) = collect_headers_via(|s| no_nonce.apply_response_headers_to(s));
   let csp_none = hdrs_none.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("csp header");
   assert_eq!(csp_none, "script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'");
 
@@ -6459,7 +6472,7 @@ fn response_meta_redirect_hardening_and_csp_object_base_uri_directives() {
   let meta_custom = ResponseMeta::new();
   meta_custom.insert_header("Content-Security-Policy", "default-src 'self'");
   let custom_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg").with_response_meta(meta_custom);
-  let (_, hdrs_custom) = collect_headers_via(|st, has, set, app| custom_opts.apply_response_headers(st, has, set, app));
+  let (_, hdrs_custom) = collect_headers_via(|s| custom_opts.apply_response_headers_to(s));
   assert_eq!(hdrs_custom.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")).map(|(_, v)| v.as_str()), Some("default-src 'self'"));
 
   // ResponseMeta::redirect must reject unsafe URLs and leave status & headers untouched.
@@ -9823,7 +9836,7 @@ async fn insights_scanner_nonce_head_swaps_late_meta_and_lifecycle() {
       })),
     );
     let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
-    prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+    collect_headers_via(|s| prepared.apply_response_headers_to(s));
     assert!(meta_handle.is_sealed());
     open_late();
     let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
@@ -10929,7 +10942,7 @@ async fn late_sealed_redirect_rejects_quoted_and_malformed_targets() {
         })),
       );
       let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
-      prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+      collect_headers_via(|s| prepared.apply_response_headers_to(s));
       assert!(meta_handle.is_sealed());
       open_late();
       let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
@@ -10954,7 +10967,7 @@ async fn late_sealed_redirect_rejects_quoted_and_malformed_targets() {
         })),
       );
       let prepared = prepare_stream_with_options(late_doc, RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_response_meta(meta_handle.clone())).await.expect("prepare");
-      prepared.apply_response_headers(|_| {}, |_| false, |_, _| {}, |_, _| {});
+      collect_headers_via(|s| prepared.apply_response_headers_to(s));
       assert!(meta_handle.is_sealed());
       open_late();
       let out = drain_html_stream(prepared.into_stream()).await.expect("late stream");
@@ -11276,7 +11289,7 @@ async fn render_to_string_response_meta_skips_nomodule_and_non_js_script_preload
   );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn bootstrap_script_sri_crossorigin_import_map_modes_and_link_headers() {
   let sha256 = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
@@ -11380,69 +11393,75 @@ async fn bootstrap_script_sri_crossorigin_import_map_validation_escaping_and_lim
   }
 
   // 3. Invalid import_map JSON (non-object, malformed, lone UTF-16 surrogates, or excessive depth) is rejected.
-  let deep_map = format!("{}1{}", "{\"a\":".repeat(130), "}".repeat(130));
-  for bad_map in [
-    "[]",
-    "\"imports\"",
-    "123",
-    "true",
-    "null",
-    "{",
-    "{\"imports\":{},}",
-    "{imports:{}}",
-    "{} {}",
-    "{\"a\":\"unterminated}",
-    "{\"a\":\"bad\x01ctrl\"}",
-    "{\"a\":\"\\u123g\"}",
-    "{\"a\":01}",
-    "{\"a\":\"\\uD800\"}",
-    "{\"a\":\"\\uDC00\"}",
-    "{\"a\":\"\\uD800x\"}",
-    deep_map.as_str(),
-  ] {
-    let o = no_nonce_opts().with_import_map(bad_map);
-    assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad import_map {bad_map:?}");
-    let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
-    assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad import_map {bad_map:?}");
+  #[cfg(feature = "json")]
+  {
+    let deep_map = format!("{}1{}", "{\"a\":".repeat(130), "}".repeat(130));
+    for bad_map in [
+      "[]",
+      "\"imports\"",
+      "123",
+      "true",
+      "null",
+      "{",
+      "{\"imports\":{},}",
+      "{imports:{}}",
+      "{} {}",
+      "{\"a\":\"unterminated}",
+      "{\"a\":\"bad\x01ctrl\"}",
+      "{\"a\":\"\\u123g\"}",
+      "{\"a\":01}",
+      "{\"a\":\"\\uD800\"}",
+      "{\"a\":\"\\uDC00\"}",
+      "{\"a\":\"\\uD800x\"}",
+      deep_map.as_str(),
+    ] {
+      let o = no_nonce_opts().with_import_map(bad_map);
+      assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &o).await.is_err(), "buffered must reject bad import_map {bad_map:?}");
+      let mut s = render_stream_with_options(body_doc([h("p").text("x")]), o);
+      assert!(matches!(s.next().await, Some(Err(_))), "stream must reject bad import_map {bad_map:?}");
+    }
+    // Valid UTF-16 surrogate pair and whitespace-padded JSON object are accepted.
+    let valid_surrogate = "  {\"imports\":{\"a\":\"/\\uD83D\\uDE00.mjs\"}}  ";
+    let ok_surrogate = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts().with_import_map(valid_surrogate)).await.expect("valid surrogate pair");
+    assert!(ok_surrogate.contains(r#"<script type="importmap">{"imports":{"a":"/\uD83D\uDE00.mjs"}}</script>"#), "unexpected surrogate output: {ok_surrogate}");
+
+    // 4. Empty / whitespace-only import_map behaves as absent (no nonce required under PerRequest, no tag emitted).
+    for blank in ["", "   \n\t  "] {
+      let o = RenderOptions::new().with_import_map(blank);
+      let out = render_to_string_with_options(body_doc([h("p").text("ok")]), &o).await.expect("blank import_map allowed without nonce");
+      assert!(!out.contains("importmap"), "blank import_map must not emit tag: {out}");
+    }
+
+    // 5. Non-empty import_map enforces NoncePolicy::PerRequest.
+    let no_nonce_map = RenderOptions::new().with_import_map(r#"{"imports":{"a":"/a.mjs"}}"#);
+    assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &no_nonce_map).await.is_err());
+    let mut s = render_stream_with_options(body_doc([h("p").text("x")]), no_nonce_map);
+    assert!(matches!(s.next().await, Some(Err(_))));
+
+    // 6. import_map breakout sequences (</script>, <!--, >, &, U+2028, U+2029) are escaped via escape_script_json.
+    let breakout = "{\"imports\":{\"a\":\"/x?</script><!--&>\u{2028}\u{2029}\"}}";
+    let out = render_to_string_with_options(body_doc([h("p").text("safe")]), &no_nonce_opts().with_import_map(breakout)).await.expect("escaped import_map");
+    assert!(out.contains(r#"<script type="importmap">{"imports":{"a":"/x?\u003c/script\u003e\u003c!--\u0026\u003e\u2028\u2029"}}</script>"#), "unexpected import_map output: {out}");
+    assert_eq!(out.matches("</script>").count(), 1, "breakout must not inject extra </script>: {out}");
+    assert!(!out.contains("<!--"), "breakout must not leave raw <!--: {out}");
   }
-  // Valid UTF-16 surrogate pair and whitespace-padded JSON object are accepted.
-  let valid_surrogate = "  {\"imports\":{\"a\":\"/\\uD83D\\uDE00.mjs\"}}  ";
-  let ok_surrogate = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts().with_import_map(valid_surrogate)).await.expect("valid surrogate pair");
-  assert!(ok_surrogate.contains(r#"<script type="importmap">{"imports":{"a":"/\uD83D\uDE00.mjs"}}</script>"#), "unexpected surrogate output: {ok_surrogate}");
-
-  // 4. Empty / whitespace-only import_map behaves as absent (no nonce required under PerRequest, no tag emitted).
-  for blank in ["", "   \n\t  "] {
-    let o = RenderOptions::new().with_import_map(blank);
-    let out = render_to_string_with_options(body_doc([h("p").text("ok")]), &o).await.expect("blank import_map allowed without nonce");
-    assert!(!out.contains("importmap"), "blank import_map must not emit tag: {out}");
-  }
-
-  // 5. Non-empty import_map enforces NoncePolicy::PerRequest.
-  let no_nonce_map = RenderOptions::new().with_import_map(r#"{"imports":{"a":"/a.mjs"}}"#);
-  assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &no_nonce_map).await.is_err());
-  let mut s = render_stream_with_options(body_doc([h("p").text("x")]), no_nonce_map);
-  assert!(matches!(s.next().await, Some(Err(_))));
-
-  // 6. import_map breakout sequences (</script>, <!--, >, &, U+2028, U+2029) are escaped via escape_script_json.
-  let breakout = "{\"imports\":{\"a\":\"/x?</script><!--&>\u{2028}\u{2029}\"}}";
-  let out = render_to_string_with_options(body_doc([h("p").text("safe")]), &no_nonce_opts().with_import_map(breakout)).await.expect("escaped import_map");
-  assert!(out.contains(r#"<script type="importmap">{"imports":{"a":"/x?\u003c/script\u003e\u003c!--\u0026\u003e\u2028\u2029"}}</script>"#), "unexpected import_map output: {out}");
-  assert_eq!(out.matches("</script>").count(), 1, "breakout must not inject extra </script>: {out}");
-  assert!(!out.contains("<!--"), "breakout must not leave raw <!--: {out}");
 
   // 7. max_output_bytes enforces import_map and SRI attribute bytes across buffered, OOO, and InOrder modes.
   let base_len = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts()).await.expect("base").len();
-  let tight_map = no_nonce_opts().with_max_output_bytes(Some(base_len + 20)).with_import_map(r#"{"imports":{"app":"/assets/very-long-app-bundle-path.mjs"}}"#);
-  assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_map).await, Err(SsrError::Limit(_))));
-  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
-    let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), tight_map.clone().with_streaming_mode(mode));
-    assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes for import_map");
+  #[cfg(feature = "json")]
+  {
+    let tight_map = no_nonce_opts().with_max_output_bytes(Some(base_len + 20)).with_import_map(r#"{"imports":{"app":"/assets/very-long-app-bundle-path.mjs"}}"#);
+    assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_map).await, Err(SsrError::Limit(_))));
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let mut s = render_stream_with_options(body_doc([h("p").text("ok")]), tight_map.clone().with_streaming_mode(mode));
+      assert!(matches!(s.next().await, Some(Err(SsrError::Limit(_)))), "{mode:?} must enforce max_output_bytes for import_map");
+    }
   }
   let tight_sri = no_nonce_opts().with_max_output_bytes(Some(base_len + 40)).with_bootstrap_scripts([BootstrapScript::new("/a.js").with_integrity(valid_sri).with_crossorigin("anonymous")]);
   assert!(matches!(render_to_string_with_options(body_doc([h("p").text("ok")]), &tight_sri).await, Err(SsrError::Limit(_))));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn import_map_emitted_in_head_before_module_scripts_and_islands() {
   let map = r#"{"imports":{"app":"/assets/app.mjs"}}"#;
@@ -11526,7 +11545,7 @@ async fn import_map_emitted_in_head_before_module_scripts_and_islands() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn import_map_preserves_charset_window_across_all_modes_and_edge_cases() {
   // Build a >1 KiB import map so inserting it before <meta charset> would push charset past the 1024-byte prescan window.
@@ -11630,7 +11649,7 @@ async fn import_map_preserves_charset_window_across_all_modes_and_edge_cases() {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "json", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn escaped_import_map_len_budget_inplace_splice_and_ppr_tracked_offsets() {
   use cordis_ssr::__internal::escaped_script_json_len;
