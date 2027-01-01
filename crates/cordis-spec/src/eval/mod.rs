@@ -1,7 +1,7 @@
 mod compile;
 mod validate;
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaKind, SchemaType, StringCase, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, RefineFn, RefinementContext, SchemaKind, SchemaType, StringCase, StringFormat};
 use crate::value::{
   ConfigObject, ConfigValue, EMPTY_SLOT, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed,
   set_slot_in, slot_table_cap, try_lookup_or_empty_slice,
@@ -19,6 +19,8 @@ const NUM_MAX: u8 = 4;
 const NUM_EMIN: u8 = 8;
 const NUM_EMAX: u8 = 16;
 const MASK_FATAL: u8 = 64;
+const FLAG_RESOLVE: u8 = 1;
+const FLAG_TRANSFORM: u8 = 2;
 thread_local! {
   static UNIQUE_SCRATCH: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 }
@@ -67,6 +69,7 @@ error_codes!(
   MaxDepthExceeded => "max_depth_exceeded",
   MaxNodesExceeded => "max_nodes_exceeded",
   UnresolvedRef => "unresolved_ref",
+  Custom => "custom",
 );
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaError {
@@ -158,6 +161,15 @@ fn err_plain<const SILENT: bool>(code: SchemaErrorCode, msg: impl FnOnce() -> St
 }
 #[cold]
 #[inline(never)]
+fn err_custom<const SILENT: bool>(mut rel_path: Vec<PathSegment>, msg: String) -> EvalErr {
+  if SILENT {
+    return EvalErr::Mismatch(None);
+  }
+  rel_path.reverse();
+  EvalErr::Mismatch(Some(Box::new((rel_path, ErrBody::Msg(SchemaErrorCode::Custom, msg)))))
+}
+#[cold]
+#[inline(never)]
 fn push_seg(err: EvalErr, seg: PathSegment) -> EvalErr {
   match err {
     EvalErr::Mismatch(Some(mut e)) => (e.0.push(seg), EvalErr::Mismatch(Some(e))).1,
@@ -237,17 +249,43 @@ fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64,
   })
 }
 trait EvalMode: Default {
-  const RESOLVE: bool;
+  const APPLY_DEFAULTS: bool;
+  const CARRY_VALUE: bool;
+  const NEEDED_FLAGS: u8;
   fn from_opt(o: Option<ConfigValue>) -> Self;
+  fn into_opt(self) -> Option<ConfigValue>;
 }
 impl EvalMode for () {
-  const RESOLVE: bool = false;
+  const APPLY_DEFAULTS: bool = false;
+  const CARRY_VALUE: bool = false;
+  const NEEDED_FLAGS: u8 = 0;
   fn from_opt(_: Option<ConfigValue>) {}
+  fn into_opt(self) -> Option<ConfigValue> {
+    None
+  }
+}
+#[derive(Default)]
+struct TransformOut(Option<ConfigValue>);
+impl EvalMode for TransformOut {
+  const APPLY_DEFAULTS: bool = false;
+  const CARRY_VALUE: bool = true;
+  const NEEDED_FLAGS: u8 = FLAG_TRANSFORM;
+  fn from_opt(o: Option<ConfigValue>) -> Self {
+    Self(o)
+  }
+  fn into_opt(self) -> Option<ConfigValue> {
+    self.0
+  }
 }
 impl EvalMode for Option<ConfigValue> {
-  const RESOLVE: bool = true;
+  const APPLY_DEFAULTS: bool = true;
+  const CARRY_VALUE: bool = true;
+  const NEEDED_FLAGS: u8 = FLAG_RESOLVE | FLAG_TRANSFORM;
   fn from_opt(o: Option<ConfigValue>) -> Self {
     o
+  }
+  fn into_opt(self) -> Option<ConfigValue> {
+    self
   }
 }
 struct StackBuf([u8; 32], usize);
@@ -556,9 +594,22 @@ enum CompiledNode {
   Ref(u32),
   UnresolvedRef(Span),
   Not(u32),
+  Refine(u32),
   Limit(bool),
 }
 const _: () = assert!(size_of::<CompiledNode>() <= 16);
+#[derive(Debug, Clone, Copy)]
+struct CompiledRefine {
+  inner: u32,
+  funcs: Span,
+}
+#[derive(Clone)]
+struct RefineHook(RefineFn);
+impl fmt::Debug for RefineHook {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("RefineHook(..)")
+  }
+}
 #[derive(Debug, Clone)]
 struct CompiledStrRule {
   min_len: usize,
@@ -598,7 +649,7 @@ struct CompiledTuple {
 #[derive(Debug, Clone, Default)]
 pub struct CompiledSchema {
   nodes: Vec<CompiledNode>,
-  has_defaults: Vec<bool>,
+  node_flags: Vec<u8>,
   numbers: Vec<CompiledNumber>,
   mults: Vec<CompiledMult>,
   integers: Vec<(i64, i64, Option<i64>)>,
@@ -622,6 +673,8 @@ pub struct CompiledSchema {
   dep_schemas: Vec<CompiledDepSchema>,
   conditionals: Vec<(u32, u32, u32)>,
   tuple_contains: Vec<(u32, usize, usize)>,
+  refines: Vec<CompiledRefine>,
+  refine_fns: Vec<RefineHook>,
   node_names: Vec<&'static str>,
 }
 impl CompiledSchema {
@@ -656,7 +709,7 @@ impl CompiledSchema {
   }
   #[inline]
   pub fn resolve_cow<'a>(&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-    if !self.has_defaults[0] {
+    if self.node_flags[0] == 0 {
       self.validate(value).map(|()| Cow::Borrowed(value))
     } else {
       self.eval_node::<false, Option<ConfigValue>>(0, value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.map_or(Cow::Borrowed(value), Cow::Owned)).map_err(|e| into_schema_error(self, e))
@@ -664,7 +717,7 @@ impl CompiledSchema {
   }
   #[inline]
   pub fn resolve_owned(&self, value: ConfigValue) -> Result<ConfigValue, SchemaError> {
-    if !self.has_defaults[0] {
+    if self.node_flags[0] == 0 {
       self.validate(&value).map(|()| value)
     } else {
       self.eval_node::<false, Option<ConfigValue>>(0, &value, 0, &mut { MAX_EVAL_STEPS }).map(|o| o.unwrap_or(value)).map_err(|e| into_schema_error(self, e))

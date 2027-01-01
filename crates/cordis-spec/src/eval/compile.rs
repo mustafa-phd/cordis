@@ -1,7 +1,7 @@
 use super::*;
 
 fn tag_of(f: &Field) -> Option<&str> {
-  (f.required && f.default.is_none()).then(|| match f.schema.kind() {
+  (f.required && f.default.is_none() && !f.schema.has_refinements()).then(|| match f.schema.kind() {
     SchemaKind::String { min_len, max_len, one_of: Some(vs), format, starts_with, ends_with, contains, trim, case }
       if !*trim
         && case.is_none()
@@ -22,6 +22,9 @@ fn detect_tag(variants: &[SchemaType]) -> Option<DetectedTag<'_>> {
   'cand: for (k, _) in first.iter().filter(|(_, f)| tag_of(f).is_some()) {
     let (mut tags, mut table) = (Vec::with_capacity(variants.len()), (variants.len() >= INDEX_THRESHOLD).then(|| SlotTable::with_capacity(variants.len())));
     for var in variants {
+      if var.has_refinements() {
+        return None;
+      }
       let SchemaKind::Object { fields, .. } = var.kind() else { return None };
       let Some(tag) = fields.get(k).and_then(tag_of) else { continue 'cand };
       if let Some(t) = &mut table {
@@ -57,13 +60,13 @@ impl CompiledSchema {
     self.push_str_set(vs.iter().map(String::as_str), (vs.len() >= INDEX_THRESHOLD).then(|| (s, SlotTable::build(vs.len(), |i| hash_str_with_seed(&vs[i], s)))))
   }
   fn alloc_node(&mut self) -> u32 {
-    (self.node_names.push("schema"), self.has_defaults.push(false), push_idx(&mut self.nodes, CompiledNode::Boolean)).2
+    (self.node_names.push("schema"), self.node_flags.push(0), push_idx(&mut self.nodes, CompiledNode::Boolean)).2
   }
   pub(super) fn compile_from(schema: &SchemaType) -> Self {
     let mut c = Self {
       nodes: Vec::with_capacity(64),
       node_names: Vec::with_capacity(64),
-      has_defaults: Vec::with_capacity(64),
+      node_flags: Vec::with_capacity(64),
       fields: Vec::with_capacity(32),
       bitmasks: Vec::with_capacity(64),
       strings: String::with_capacity(256),
@@ -71,16 +74,16 @@ impl CompiledSchema {
     };
     let (mut defs, mut has_refs) = (HashMap::new(), false);
     if c.compile_node(schema, 0, &mut defs, &mut has_refs).is_none() {
-      return Self { nodes: vec![CompiledNode::Limit(true)], node_names: vec!["schema"], has_defaults: vec![false], ..Self::default() };
+      return Self { nodes: vec![CompiledNode::Limit(true)], node_names: vec!["schema"], node_flags: vec![0], ..Self::default() };
     }
-    _ = has_refs.then(|| c.propagate_has_defaults());
+    _ = has_refs.then(|| c.propagate_node_flags());
     c.compute_union_kind_masks(has_refs);
     if !c.defaults.is_empty() {
       let static_depths: Vec<u8> = c.defaults.iter_mut().map(|d| std::mem::replace(&mut d.2, 0)).collect();
       let mut default_budget = MAX_EVAL_STEPS;
       for di in (0..c.defaults.len()).rev() {
         let (node, sd) = (c.defaults[di].0, usize::from(static_depths[di]));
-        if !c.has_defaults[node as usize] && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
+        if c.node_flags[node as usize] == 0 && sd < MAX_SCHEMA_DEPTH && c.validate_leaf(node, &c.defaults[di].1) {
           c.defaults[di].2 = MAX_SCHEMA_DEPTH as u8;
         } else if default_budget > 0
           && let Ok(out) = c.eval_node::<true, Option<ConfigValue>>(node, &c.defaults[di].1, sd, &mut default_budget)
@@ -95,6 +98,7 @@ impl CompiledSchema {
   fn kind_mask_child(&self, u: usize, idx: usize) -> Option<u32> {
     match self.nodes[u] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) => (idx == 0).then_some(t),
+      CompiledNode::Refine(rid) => (idx == 0).then_some(self.refines[rid as usize].inner),
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).get(idx).map(|&(v, _)| v),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).get(idx).map(|&(v, _)| v),
       CompiledNode::Conditional(ci) => {
@@ -113,6 +117,7 @@ impl CompiledSchema {
       CompiledNode::Object(..) => 32,
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
+      CompiledNode::Refine(rid) => masks[self.refines[rid as usize].inner as usize],
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
       CompiledNode::AllOf(vspan) => {
         let (kind, fatal) = self.variant_slice(vspan).iter().fold((63u8, 0u8), |(k, f), &(v, _)| (k & masks[v as usize], f | (masks[v as usize] & MASK_FATAL)));
@@ -226,6 +231,7 @@ impl CompiledSchema {
     };
     match self.nodes[i] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) => emit(t),
+      CompiledNode::Refine(rid) => emit(self.refines[rid as usize].inner),
       CompiledNode::Not(t) if ALL => emit(t),
       CompiledNode::Object(oid, _) => {
         let obj = self.objects[oid as usize];
@@ -285,12 +291,13 @@ impl CompiledSchema {
       }
     }
   }
-  fn propagate_has_defaults(&mut self) {
-    let mut hd = std::mem::take(&mut self.has_defaults);
-    self.propagate_ancestors::<false, _>(&mut hd, |&b| b, |b| *b = true);
-    self.has_defaults = hd;
+  fn propagate_node_flags(&mut self) {
+    let mut flags = std::mem::take(&mut self.node_flags);
+    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_RESOLVE) != 0, |f| *f |= FLAG_RESOLVE);
+    self.propagate_ancestors::<false, _>(&mut flags, |&f| (f & FLAG_TRANSFORM) != 0, |f| *f |= FLAG_TRANSFORM);
+    self.node_flags = flags;
   }
-  fn compile_node<'a>(&mut self, s: &'a SchemaType, d: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, bool)> {
+  fn compile_node<'a>(&mut self, s: &'a SchemaType, d: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(u32, u8)> {
     let idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
     Some((idx, self.compile_into_slot(idx as usize, s, d, defs, hr)?))
   }
@@ -301,15 +308,32 @@ impl CompiledSchema {
     let (cn, _) = self.compile_node(cs, depth + 1, defs, hr)?;
     Some(push_idx(&mut self.tuple_contains, (cn, min_contains.unwrap_or(1), max_contains.unwrap_or(usize::MAX))))
   }
-  fn compile_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<bool> {
+  fn compile_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
     if depth >= MAX_SCHEMA_DEPTH {
       self.nodes[idx] = CompiledNode::Limit(false);
       self.node_names[idx] = "schema";
-      return Some(false);
+      return Some(0);
+    }
+    if let Some(hooks) = schema.refinements() {
+      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      let flags = self.compile_kind_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)?;
+      let start = self.refine_fns.len() as u32;
+      self.refine_fns.extend(hooks.iter().cloned().map(RefineHook));
+      let rid = push_idx(&mut self.refines, CompiledRefine { inner: inner_idx, funcs: (start, self.refine_fns.len() as u32) });
+      (self.node_names[idx], self.nodes[idx], self.node_flags[idx]) = (schema.name(), CompiledNode::Refine(rid), flags);
+      return Some(flags);
+    }
+    self.compile_kind_into_slot(idx, schema, depth, defs, hr)
+  }
+  fn compile_kind_into_slot<'a>(&mut self, idx: usize, schema: &'a SchemaType, depth: usize, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<u8> {
+    if depth >= MAX_SCHEMA_DEPTH {
+      self.nodes[idx] = CompiledNode::Limit(false);
+      self.node_names[idx] = "schema";
+      return Some(0);
     }
     self.node_names[idx] = schema.name();
-    let (node, has_def) = match schema.kind() {
-      SchemaKind::Boolean => (CompiledNode::Boolean, false),
+    let (node, flags) = match schema.kind() {
+      SchemaKind::Boolean => (CompiledNode::Boolean, 0),
       SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {
           (Some(a), Some(b)) if !a.is_nan() && (b.is_nan() || if is_min { b >= a } else { b <= a }) => (b, hb | eb),
@@ -319,26 +343,26 @@ impl CompiledSchema {
         };
         let ((lo, fl), (hi, fh)) = (pick(*min, *exclusive_min, NUM_MIN, NUM_EMIN, true), pick(*max, *exclusive_max, NUM_MAX, NUM_EMAX, false));
         let mult_idx = multiple_of.map_or(NO_IDX, |step| push_idx(&mut self.mults, CompiledMult::compile(step)));
-        (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: fl | fh, mult: mult_idx })), false)
+        (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: fl | fh, mult: mult_idx })), 0)
       }
       SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));
         let (lo, hi) =
           if *exclusive_min == Some(i64::MAX) || *exclusive_max == Some(i64::MIN) { (1, 0) } else { (exclusive_min.map_or(a, |e| a.max(e + 1)), exclusive_max.map_or(b, |e| b.min(e - 1))) };
         let n = multiple_of.is_none().then(|| i32::try_from(lo).ok().zip(i32::try_from(hi).ok())).flatten();
-        (n.map_or_else(|| CompiledNode::Integer(push_idx(&mut self.integers, (lo, hi, *multiple_of))), |(a, b)| CompiledNode::Integer32(a, b)), false)
+        (n.map_or_else(|| CompiledNode::Integer(push_idx(&mut self.integers, (lo, hi, *multiple_of))), |(a, b)| CompiledNode::Integer32(a, b)), 0)
       }
       SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None } if vs.len() == 1 => {
-        (CompiledNode::StringConst(self.push_str(&vs[0])), false)
+        (CompiledNode::StringConst(self.push_str(&vs[0])), 0)
       }
       SchemaKind::String { min_len: None, max_len: None, one_of: Some(vs), format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None } => {
         let set = self.push_indexed_str_set(vs);
-        (CompiledNode::StringEnum(push_idx(&mut self.str_enums, set)), false)
+        (CompiledNode::StringEnum(push_idx(&mut self.str_enums, set)), 0)
       }
       SchemaKind::String { min_len, max_len, one_of: None, format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None }
         if min_len.is_none_or(|n| n <= u32::MAX as usize) && max_len.is_none_or(|n| n < u32::MAX as usize) =>
       {
-        (CompiledNode::String(min_len.unwrap_or(0) as u32, max_len.map_or(u32::MAX, |n| n as u32)), false)
+        (CompiledNode::String(min_len.unwrap_or(0) as u32, max_len.map_or(u32::MAX, |n| n as u32)), 0)
       }
       SchemaKind::String { min_len, max_len, one_of, format, starts_with, ends_with, contains, trim, case } => {
         let one_of = one_of.as_deref().map(|vs| self.push_indexed_str_set(vs));
@@ -348,23 +372,23 @@ impl CompiledSchema {
             &mut self.str_rules,
             CompiledStrRule { min_len: min_len.unwrap_or(0), max_len: max_len.unwrap_or(usize::MAX), format: *format, one_of, starts_with, ends_with, contains, trim: *trim, case: *case },
           )),
-          *trim || case.is_some(),
+          if *trim || case.is_some() { FLAG_TRANSFORM } else { 0 },
         )
       }
       SchemaKind::Array { items, max_items, min_items, unique_items, contains, min_contains, max_contains } => {
-        let (c, hd) = self.compile_node(items, depth + 1, defs, hr)?;
+        let (c, fl) = self.compile_node(items, depth + 1, defs, hr)?;
         let cidx = self.compile_contains(contains.as_deref(), *min_contains, *max_contains, depth, defs, hr)?;
         (
           CompiledNode::Tuple(push_idx(
             &mut self.tuples,
             CompiledTuple { prefix: (0, 0), rest: c, min_items: min_items.unwrap_or(0), max_items: max_items.unwrap_or(usize::MAX), unique_items: *unique_items, contains: cidx },
           )),
-          hd,
+          fl,
         )
       }
-      SchemaKind::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, hd)| (CompiledNode::Optional(c), hd))?,
+      SchemaKind::Optional { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, fl)| (CompiledNode::Optional(c), fl))?,
       SchemaKind::Map { values, min_properties, max_properties } => {
-        let ((c, hd), ms) = (self.compile_node(values, depth + 1, defs, hr)?, (self.bitmasks.extend_from_slice(&[0, 0]), self.bitmasks.len() as u32 - 2).1);
+        let ((c, fl), ms) = (self.compile_node(values, depth + 1, defs, hr)?, (self.bitmasks.extend_from_slice(&[0, 0]), self.bitmasks.len() as u32 - 2).1);
         let obj = CompiledObject {
           fields: (0, 0),
           addl: c,
@@ -375,36 +399,36 @@ impl CompiledSchema {
           lookup: NO_IDX,
           masks: ms,
         };
-        (CompiledNode::Object(push_idx(&mut self.objects, obj), true), hd)
+        (CompiledNode::Object(push_idx(&mut self.objects, obj), true), fl)
       }
       SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required, dependent_schemas } => {
-        let (fs, flen, ms, mut any_def) = (self.fields.len(), fields.len(), self.bitmasks.len(), false);
+        let (fs, flen, ms, mut any_flags) = (self.fields.len(), fields.len(), self.bitmasks.len(), 0u8);
         (self.nodes.len().saturating_add(flen) <= MAX_SCHEMA_NODES).then_some(())?;
         let words = flen.div_ceil(64).max(1);
         self.bitmasks.resize(ms + words * 2, 0);
         self.fields.resize(fs + flen, ((0, 0), 0, NO_IDX));
         self.nodes.reserve(flen);
         for (i, (k, f)) in fields.iter().enumerate() {
-          let (bit, sp, (cn, chd)) = (1u64 << (i & 63), self.push_str(k), self.compile_node(&f.schema, depth + 1, defs, hr)?);
+          let (bit, sp, (cn, cfl)) = (1u64 << (i & 63), self.push_str(k), self.compile_node(&f.schema, depth + 1, defs, hr)?);
           _ = f.required.then(|| self.bitmasks[ms + (i >> 6)] |= bit);
           let def_idx = f.default.as_ref().map_or(NO_IDX, |d| {
-            any_def = true;
+            any_flags |= FLAG_RESOLVE;
             self.bitmasks[ms + words + (i >> 6)] |= bit;
             push_idx(&mut self.defaults, (cn, d.clone(), (depth + 1) as u8))
           });
-          any_def |= chd;
+          any_flags |= cfl;
           self.fields[fs + i] = (sp, cn, def_idx);
         }
         let addl = match additional {
           ObjectAdditional::Closed => NO_IDX,
           ObjectAdditional::Open => ADDL_OPEN,
           ObjectAdditional::Strip => {
-            any_def = true;
+            any_flags |= FLAG_RESOLVE;
             ADDL_STRIP
           }
           ObjectAdditional::Schema(s) => {
-            let (n, hd) = self.compile_node(s, depth + 1, defs, hr)?;
-            any_def |= hd;
+            let (n, fl) = self.compile_node(s, depth + 1, defs, hr)?;
+            any_flags |= fl;
             n
           }
         };
@@ -435,8 +459,8 @@ impl CompiledSchema {
         for (t, ds) in dependent_schemas {
           let trig_field = self.find_field_idx(fs, flen, t).unwrap_or(NO_IDX);
           let trig_span = if trig_field != NO_IDX { self.fields[fs + trig_field as usize].0 } else { self.push_str(t) };
-          let (cn, chd) = self.compile_node(ds, depth + 1, defs, hr)?;
-          any_def |= chd;
+          let (cn, cfl) = self.compile_node(ds, depth + 1, defs, hr)?;
+          any_flags |= cfl;
           self.dep_schemas.push(CompiledDepSchema { trig_field, trig_span, sub_node: cn });
         }
         let obj = CompiledObject {
@@ -449,7 +473,7 @@ impl CompiledSchema {
           lookup,
           masks: ms as u32,
         };
-        (CompiledNode::Object(push_idx(&mut self.objects, obj), false), any_def)
+        (CompiledNode::Object(push_idx(&mut self.objects, obj), false), any_flags)
       }
       SchemaKind::Union { variants } | SchemaKind::OneOf { variants } => {
         let detected = detect_tag(variants);
@@ -457,7 +481,7 @@ impl CompiledSchema {
         if detected.is_some() {
           self.objects.reserve(variants.len());
         }
-        let (vspan, any_def) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
+        let (vspan, any_flags) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
         let tag_idx = detected.map_or(NO_IDX, |(f, h, tags, l)| {
           let fi_start = self.tag_field_indices.len() as u32;
           self.tag_field_indices.reserve(variants.len());
@@ -478,22 +502,22 @@ impl CompiledSchema {
             &mut self.unions,
             CompiledUnion { variants: vspan, exclusive: matches!(schema.kind(), SchemaKind::OneOf { .. }), all_mask: fm, unique_by_kind: [NO_IDX; 6], tag_idx },
           )),
-          any_def,
+          any_flags,
         )
       }
-      SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, hd)| (CompiledNode::AllOf(v), hd))?,
+      SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, fl)| (CompiledNode::AllOf(v), fl))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
-        let ((prefix, mut any_def), max) = (self.compile_variants(prefix_items, depth + 1, 63, defs, hr)?, max_items.unwrap_or(usize::MAX));
+        let ((prefix, mut any_flags), max) = (self.compile_variants(prefix_items, depth + 1, 63, defs, hr)?, max_items.unwrap_or(usize::MAX));
         let (rest_node, fmax) = rest
           .as_opt()
-          .map_or(Some((NO_IDX, max)), |o| o.map_or(Some((NO_IDX, max.min(prefix_items.len()))), |s| self.compile_node(s, depth + 1, defs, hr).map(|(rn, rhd)| (any_def |= rhd, (rn, max)).1)))?;
+          .map_or(Some((NO_IDX, max)), |o| o.map_or(Some((NO_IDX, max.min(prefix_items.len()))), |s| self.compile_node(s, depth + 1, defs, hr).map(|(rn, rfl)| (any_flags |= rfl, (rn, max)).1)))?;
         let cidx = self.compile_contains(contains.as_deref(), *min_contains, *max_contains, depth, defs, hr)?;
         (
           CompiledNode::Tuple(push_idx(&mut self.tuples, CompiledTuple { prefix, rest: rest_node, min_items: min_items.unwrap_or(0), max_items: fmax, unique_items: *unique_items, contains: cidx })),
-          any_def,
+          any_flags,
         )
       }
-      SchemaKind::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), false),
+      SchemaKind::Const(v) => (CompiledNode::Const(push_idx(&mut self.vals, v.clone())), 0),
       SchemaKind::Enum(vals) => {
         let (start, mask) = (self.vals.len() as u32, vals.iter().fold(0u8, |a, v| a | (1u8 << v.kind_idx())));
         let tbl = (vals.len() >= INDEX_THRESHOLD)
@@ -502,18 +526,18 @@ impl CompiledSchema {
             vals.iter().map(|v| hash_config_value_budgeted(v, depth, seed, &mut budget)).collect::<Result<Vec<_>, _>>().ok().map(|hs| (seed, SlotTable::build(hs.len(), |i| hs[i])))
           })
           .flatten();
-        (self.vals.extend_from_slice(vals), (CompiledNode::Enum(push_idx(&mut self.enums, ((start, self.vals.len() as u32), mask, tbl))), false)).1
+        (self.vals.extend_from_slice(vals), (CompiledNode::Enum(push_idx(&mut self.enums, ((start, self.vals.len() as u32), mask, tbl))), 0)).1
       }
       SchemaKind::Conditional { if_schema, then_schema, else_schema } => {
-        let mut opt = |s: Option<&'a SchemaType>| s.map_or(Some((NO_IDX, false)), |s| self.compile_node(s, depth + 1, defs, hr));
-        let ((if_n, _), (then_n, thd), (else_n, ehd)) = (opt(Some(if_schema))?, opt(then_schema.as_deref())?, opt(else_schema.as_deref())?);
-        (CompiledNode::Conditional(push_idx(&mut self.conditionals, (if_n, then_n, else_n))), thd | ehd)
+        let mut opt = |s: Option<&'a SchemaType>| s.map_or(Some((NO_IDX, 0)), |s| self.compile_node(s, depth + 1, defs, hr));
+        let ((if_n, _), (then_n, tfl), (else_n, efl)) = (opt(Some(if_schema))?, opt(then_schema.as_deref())?, opt(else_schema.as_deref())?);
+        (CompiledNode::Conditional(push_idx(&mut self.conditionals, (if_n, then_n, else_n))), tfl | efl)
       }
       SchemaKind::Ref(name) => {
         if let Some(t) = defs.get(name.as_str()).copied() {
-          (*hr = true, (CompiledNode::Ref(t), self.has_defaults[t as usize])).1
+          (*hr = true, (CompiledNode::Ref(t), self.node_flags[t as usize])).1
         } else {
-          (CompiledNode::UnresolvedRef(self.push_str(name)), false)
+          (CompiledNode::UnresolvedRef(self.push_str(name)), 0)
         }
       }
       SchemaKind::Defs { defs: local, root } => {
@@ -525,25 +549,25 @@ impl CompiledSchema {
           slots.push((slot as usize, def_s));
         }
         slots.into_iter().try_for_each(|(s, ds)| self.compile_into_slot(s, ds, depth + 1, defs, hr).map(|_| ()))?;
-        let hd = self.compile_into_slot(idx, root, depth + 1, defs, hr)?;
+        let fl = self.compile_into_slot(idx, root, depth + 1, defs, hr)?;
         undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { defs.insert(k, p) } else { defs.remove(k) });
-        return Some(hd);
+        return Some(fl);
       }
-      SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), false))?,
+      SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), 0))?,
     };
-    (self.nodes[idx], self.has_defaults[idx]) = (node, has_def);
-    Some(has_def)
+    (self.nodes[idx], self.node_flags[idx]) = (node, flags);
+    Some(flags)
   }
-  fn compile_variants<'a>(&mut self, variants: &'a [SchemaType], child_depth: usize, fixed_mask: u8, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(Span, bool)> {
-    let (start, len, mut any_def) = (self.variants.len(), variants.len(), false);
+  fn compile_variants<'a>(&mut self, variants: &'a [SchemaType], child_depth: usize, fixed_mask: u8, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(Span, u8)> {
+    let (start, len, mut any_flags) = (self.variants.len(), variants.len(), 0u8);
     (self.nodes.len().saturating_add(len) <= MAX_SCHEMA_NODES).then_some(())?;
     self.variants.resize(start + len, (0, fixed_mask));
     self.nodes.reserve(len);
     for (i, v) in variants.iter().enumerate() {
-      let (vn, vhd) = self.compile_node(v, child_depth, defs, hr)?;
-      any_def |= vhd;
+      let (vn, vfl) = self.compile_node(v, child_depth, defs, hr)?;
+      any_flags |= vfl;
       self.variants[start + i].0 = vn;
     }
-    Some(((start as u32, (start + len) as u32), any_def))
+    Some(((start as u32, (start + len) as u32), any_flags))
   }
 }
