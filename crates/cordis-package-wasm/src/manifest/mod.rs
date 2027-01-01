@@ -321,7 +321,7 @@ pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmH
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sidecar_io;
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
-pub use sidecar_io::{ConfinedWasmBundle, ConfinedWasmSidecars, read_confined_wasm_bundle, read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars};
+pub use sidecar_io::{ConfinedWasmBundle, ConfinedWasmSidecars, read_confined_wasm_bundle, read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars, read_confined_wasm_sig_bundle_if_signed};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sidecar_io::{
   decode_and_validate_sidecar, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io,

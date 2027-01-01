@@ -126,7 +126,8 @@ impl WasmPluginLoader {
         }
       }
       let (signer_key_id, verified_validity_window) = if let Some(ref env) = dep.envelope {
-        let verified = self.verify_envelope_sync(trust_store, dep_name, dep_digest, env, None, None)?;
+        let check_md = dep.manifest_digest.filter(|_| env.body.manifest_digest.is_some());
+        let verified = self.verify_envelope_sync(trust_store, dep_name, dep_digest, env, None, check_md)?;
         (verified.signer_key_id, (env.body.not_before, env.body.expires_at))
       } else if require_signature {
         return Err(self.reject_unsigned(dep_name.to_owned(), dep_digest));
@@ -183,6 +184,7 @@ impl WasmPluginLoader {
         meta: PreparedWasmMeta {
           name: source_name,
           digest,
+          composed_digest: digest,
           signer: None,
           provenance_signer_key_id: None,
           provenance_finished_on_unix_secs: None,
@@ -257,7 +259,8 @@ impl WasmPluginLoader {
     } else {
       (None, None, None, None)
     };
-    if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
+    let composed_digest = composition_cache_key(digest, &self.dependencies);
+    if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == composed_digest) {
       return Ok(None);
     }
     Ok(Some(PreparedWasmModule {
@@ -265,6 +268,7 @@ impl WasmPluginLoader {
       meta: PreparedWasmMeta {
         name,
         digest,
+        composed_digest,
         signer,
         provenance_signer_key_id,
         provenance_finished_on_unix_secs,
@@ -280,7 +284,7 @@ impl WasmPluginLoader {
   }
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
     let PreparedWasmModule { bytes, meta } = prepared;
-    let digest = composition_cache_key(meta.digest, &self.dependencies);
+    let digest = meta.composed_digest;
     if let Some(c) = self.lookup_cached_component(&digest) {
       drop(bytes);
       return Ok(meta.into_compiled(c));

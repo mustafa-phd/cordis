@@ -118,7 +118,8 @@ pub(in crate::runtime) struct VerifiedDependencyMeta {
 #[derive(Clone)]
 pub struct CompiledWasmPlugin {
   pub(in crate::runtime) name: String,
-  pub(in crate::runtime) digest: Blake3Hash,
+  pub(in crate::runtime) root_digest: Blake3Hash,
+  pub(in crate::runtime) composed_digest: Blake3Hash,
   pub(in crate::runtime) signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
@@ -144,7 +145,7 @@ impl CompiledWasmPlugin {
     self.plugin_pre.world()
   }
   pub fn digest(&self) -> Blake3Hash {
-    self.digest
+    self.composed_digest
   }
   pub fn signer_key_id(&self) -> Option<Blake3Hash> {
     self.signer_key_id

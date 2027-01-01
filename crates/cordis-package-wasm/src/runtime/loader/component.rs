@@ -47,7 +47,7 @@ impl WasmPluginLoader {
     self.revalidate_compiled_dependencies(&mut compiled, &trust_store)?;
     let deps_all_signed = compiled.dependencies.iter().all(|d| d.signer_key_id.is_some());
     let (inject, limits, wasi_policy, fs_root, capabilities, capability_source, manifest_schema) = if let Some(mut m) = options.manifest {
-      let (digest, trimmed_m_name) = (compiled.digest(), m.name.trim());
+      let (digest, trimmed_m_name) = (compiled.root_digest, m.name.trim());
       let plugin_name = if !trimmed_m_name.is_empty() { trimmed_m_name.to_owned() } else { compiled.name().to_owned() };
       let actual_md = precomputed_manifest_digest.unwrap_or_else(|| manifest_canonical_digest(&m));
       let already_verified = compiled.signer_key_id.is_some()
@@ -102,7 +102,7 @@ impl WasmPluginLoader {
     } else {
       self.revalidate_compiled_signer(&mut compiled, &trust_store, None)?;
       if self.trust_policy == WasmTrustPolicy::Strict && (compiled.signer_key_id().is_none() || compiled.verified_manifest_digest().is_some()) {
-        return Err(self.reject_unsigned(compiled.name, compiled.digest));
+        return Err(self.reject_unsigned(compiled.name, compiled.root_digest));
       }
       self.validate_loader_wasi_policy()?;
       let mut caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
@@ -145,7 +145,7 @@ impl WasmPluginLoader {
       observer: options.observer,
       tick_epoch: Arc::clone(&self.tick_epoch),
       ledger: Arc::clone(&self.ledger),
-      digest: compiled.digest,
+      digest: compiled.root_digest,
       signer: compiled.signer_key_id,
       dependency_ledger_entries: compiled.dependencies.into_iter().map(|d| (d.name, d.digest, d.signer_key_id)).collect(),
     });

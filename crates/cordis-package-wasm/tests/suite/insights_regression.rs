@@ -2175,3 +2175,136 @@ fn outbound_client_tls_policy_resolution_builders_and_loader_wiring() {
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_outbound_tls_policy(policy);
   assert!(!loader.outbound_tls_policy().is_empty());
 }
+
+fn build_leaf_and_root_pair(leaf_val: u32) -> (Vec<u8>, Vec<u8>) {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  let leaf = wat::parse_str(format!(
+    r#"(component
+      (core module $m (func (export "base") (result i32) (i32.const {leaf_val})))
+      (core instance $i (instantiate $m))
+      (func $base (result u32) (canon lift (core func $i "base")))
+      (instance $exp (export "base" (func $base)))
+      (export "acme:test/leaf@0.1.0" (instance $exp))
+    )"#
+  ))
+  .expect("parse leaf");
+  let mem = mem_mod_wat(1, 4096, "");
+  let root = wat::parse_str(format!(
+    r#"(component
+      (import "acme:test/leaf@0.1.0" (instance $leaf (export "base" (func (result u32)))))
+      {mem}
+      (alias export $leaf "base" (func $base_f))
+      (core func $c_base (canon lower (func $base_f)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "leaf" "base" (func $base (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $v i32)
+          (local.set $v (call $base))
+          (i32.store (i32.const 2048) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "leaf" (instance (export "base" (func $c_base))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  ))
+  .expect("parse root");
+  (leaf, root)
+}
+
+#[tokio::test]
+async fn dependency_manifest_digest_verification_enforces_manifest_binding() {
+  use cordis_integrity::{MlDsa65Keypair, TrustStore, blake3_hash};
+  use cordis_package_wasm::{WasmComponentDependency, WasmHostError, WasmPluginLoader, WasmSource, WasmTrustPolicy, manifest_canonical_digest, sign_wasm_artifact};
+
+  let (leaf_wasm, root_wasm) = build_leaf_and_root_pair(42);
+  let kp = MlDsa65Keypair::generate().expect("keypair");
+  let trust = TrustStore::new().with_key(kp.public_key().clone());
+  let dep_manifest = WasmPluginManifest::new("signed-leaf").with_allowed_events(["leaf.evt"]);
+  let dep_md = manifest_canonical_digest(&dep_manifest);
+  let dep_env = sign_wasm_artifact(kp.secret_key(), &leaf_wasm, Some("signed-leaf".into()), Some(&dep_manifest)).expect("sign dep");
+  let root_env = sign_wasm_artifact(kp.secret_key(), &root_wasm, Some("strict-root".into()), None).expect("sign root");
+
+  let make_loader = |dep: WasmComponentDependency| WasmPluginLoader::with_defaults().expect("loader").with_trust_store(trust.clone()).with_trust_policy(WasmTrustPolicy::Strict).with_dependency(dep);
+
+  // 1. Valid manifest_digest passes verification and compiles.
+  let ok_loader = make_loader(WasmComponentDependency::new("signed-leaf", leaf_wasm.clone()).with_envelope(dep_env.clone()).with_manifest_digest(dep_md));
+  let compiled = ok_loader
+    .compile(WasmSource::bytes("strict-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env.clone()))
+    .await
+    .expect("manifest-bound dependency with matching digest must compile")
+    .expect("compiled plugin");
+  assert_eq!(compiled.name(), "strict-root");
+
+  // 2. Missing manifest_digest fails closed with IntegrityMismatch.
+  let missing_loader = make_loader(WasmComponentDependency::new("signed-leaf", leaf_wasm.clone()).with_envelope(dep_env.clone()));
+  let missing_err =
+    missing_loader.compile(WasmSource::bytes("strict-root", root_wasm.clone()), CompileOptions::new().with_envelope(root_env.clone())).await.err().expect("missing manifest_digest must fail");
+  assert!(matches!(missing_err, WasmHostError::IntegrityMismatch { .. }), "expected IntegrityMismatch, got: {missing_err:?}");
+
+  // 3. Tampered manifest_digest fails closed with IntegrityMismatch.
+  let tampered_loader = make_loader(WasmComponentDependency::new("signed-leaf", leaf_wasm).with_envelope(dep_env).with_manifest_digest(blake3_hash(b"tampered-manifest")));
+  let tampered_err = tampered_loader.compile(WasmSource::bytes("strict-root", root_wasm), CompileOptions::new().with_envelope(root_env)).await.err().expect("tampered manifest_digest must fail");
+  assert!(matches!(tampered_err, WasmHostError::IntegrityMismatch { .. }), "expected IntegrityMismatch, got: {tampered_err:?}");
+}
+
+#[tokio::test]
+async fn composed_skip_if_digest_tracks_dependencies_and_keeps_root_expected_blake3() {
+  use cordis_integrity::blake3_hash;
+  use cordis_package_wasm::{WasmComponentDependency, WasmHostError, WasmSource};
+
+  let (leaf_v1, root_wasm) = build_leaf_and_root_pair(42);
+  let (leaf_v2, _) = build_leaf_and_root_pair(99);
+  let root_digest = blake3_hash(&root_wasm);
+
+  // 1. Initial composed compile returns a composed digest distinct from the raw root digest.
+  let loader_v1 = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("leaf", leaf_v1.clone()));
+  let c1 = loader_v1.compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::default()).await.expect("compile v1").expect("compiled v1");
+  assert_ne!(c1.digest(), root_digest, "composed digest must incorporate dependencies");
+
+  // 2. Unchanged root + unchanged dependency skips recompilation via skip_if_digest.
+  let skipped = loader_v1.compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::new().with_skip_if_digest(Some(c1.digest()))).await.expect("skip check");
+  assert!(skipped.is_none(), "unchanged composed plugin must be skipped");
+
+  // 3. Passing raw root digest as skip_if_digest does NOT skip a composed plugin.
+  let not_skipped_raw =
+    loader_v1.compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::new().with_skip_if_digest(Some(root_digest))).await.expect("raw root digest must not skip composed plugin");
+  assert!(not_skipped_raw.is_some());
+
+  // 4. Modifying a dependency with identical root bytes triggers recompilation and runs new dep code.
+  let loader_v2 = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("leaf", leaf_v2));
+  let c2 = loader_v2
+    .compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::new().with_skip_if_digest(Some(c1.digest())))
+    .await
+    .expect("compile v2")
+    .expect("modified dependency must recompile instead of skipping");
+  assert_ne!(c2.digest(), c1.digest());
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader_v2, c2, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  assert_eq!(handle.call_service("math", "compute", Vec::new()).await.unwrap(), 99u32.to_le_bytes().to_vec());
+  fiber.dispose().await.unwrap();
+
+  // 5. Root manifest expected_blake3 checks validate against raw root digest in both compile and into_component.
+  let good_manifest = WasmPluginManifest::new("root").with_expected_blake3(root_digest.to_hex());
+  let c_with_manifest = loader_v1
+    .compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::new().with_manifest(good_manifest.clone()))
+    .await
+    .expect("compile with raw root expected_blake3 must succeed")
+    .expect("compiled with manifest");
+  loader_v1.into_component(c_with_manifest, ComponentOptions::new().with_manifest(good_manifest)).expect("into_component with raw root expected_blake3 must succeed");
+
+  let wrong_manifest = WasmPluginManifest::new("root").with_expected_blake3(c1.digest().to_hex());
+  let err = loader_v1.into_component(c1, ComponentOptions::new().with_manifest(wrong_manifest)).err().expect("composed digest must not match root expected_blake3");
+  assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "expected DigestMismatch, got: {err:?}");
+}

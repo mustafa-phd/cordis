@@ -20,17 +20,19 @@ pub struct WasmComponentDependency {
   pub envelope: Option<WasmSignedEnvelope>,
   pub provenance: Option<DsseEnvelope>,
   pub expected_blake3: Option<String>,
+  pub manifest_digest: Option<Blake3Hash>,
 }
 
 impl WasmComponentDependency {
   pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-    Self { name: name.into(), bytes: Arc::from(bytes.into()), envelope: None, provenance: None, expected_blake3: None }
+    Self { name: name.into(), bytes: Arc::from(bytes.into()), envelope: None, provenance: None, expected_blake3: None, manifest_digest: None }
   }
 
   opt_builders! {
     with_envelope(envelope: WasmSignedEnvelope) => envelope = Some(envelope);
     with_provenance(provenance: DsseEnvelope) => provenance = Some(provenance);
     with_expected_blake3(expected: impl Into<String>) => expected_blake3 = Some(expected.into());
+    with_manifest_digest(digest: Blake3Hash) => manifest_digest = Some(digest);
   }
 
   pub fn digest(&self) -> Blake3Hash {
