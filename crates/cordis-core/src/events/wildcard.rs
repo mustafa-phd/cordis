@@ -177,36 +177,27 @@ impl WildSegMap {
     }
   }
   fn update(&mut self, key: Arc<str>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
-    match self {
-      Self::Small(v) => match entries {
-        Some(es) => {
-          if let Some((_, cur)) = v.iter_mut().find(|(k, _)| *k == key) {
-            let mut vec = cur.to_vec();
-            let added = upsert_wild_pat(&mut vec, delim, segments, pattern, es);
-            *cur = Arc::from(vec);
-            return isize::from(added);
-          }
-          if v.len() < WILD_SEG_SMALL_CAP {
-            v.push((key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)])));
-            return 1;
-          }
-          let mut m = FastMap::with_capacity_and_hasher(v.len() + 1, Default::default());
-          m.extend(v.drain(..));
-          let d = update_seg_map(&mut m, key, delim, segments, pattern, Some(es));
-          *self = Self::Large(m);
-          d
-        }
-        None => {
-          let Some(pos) = v.iter().position(|(k, _)| *k == key) else { return 0 };
-          let Some(next) = remove_from_wild_pats(&v[pos].1, delim, segments) else { return 0 };
-          match next {
-            None => _ = v.swap_remove(pos),
-            Some(arc) => v[pos].1 = arc,
-          }
-          -1
-        }
+    let Self::Small(v) = self else {
+      let Self::Large(m) = self else { unreachable!() };
+      return update_seg_map(m, key, delim, segments, pattern, entries);
+    };
+    let pos = v.iter().position(|(k, _)| *k == key);
+    match (entries, pos) {
+      (Some(es), Some(i)) => update_wild_pat_slot(&mut v[i].1, delim, segments, pattern, es),
+      (Some(es), None) if v.len() < WILD_SEG_SMALL_CAP => (v.push((key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)]))), 1).1,
+      (Some(es), None) => {
+        let mut m = FastMap::with_capacity_and_hasher(v.len() + 1, Default::default());
+        m.extend(v.drain(..));
+        let d = update_seg_map(&mut m, key, delim, segments, pattern, Some(es));
+        *self = Self::Large(m);
+        d
+      }
+      (None, Some(i)) => match remove_from_wild_pats(&v[i].1, delim, segments) {
+        Some(Some(arc)) => (v[i].1 = arc, -1).1,
+        Some(None) => (_ = v.swap_remove(i), -1).1,
+        None => 0,
       },
-      Self::Large(m) => update_seg_map(m, key, delim, segments, pattern, entries),
+      (None, None) => 0,
     }
   }
 }
@@ -240,21 +231,23 @@ fn remove_from_wild_pats(cur: &[WildPat], delim: u8, segments: &[WildcardSeg]) -
   let mut vec = cur.to_vec();
   remove_wild_pat(&mut vec, delim, segments).then(|| (!vec.is_empty()).then(|| Arc::from(vec)))
 }
+fn update_wild_pat_slot(slot: &mut Arc<[WildPat]>, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Arc<[Arc<HookEntry>]>) -> isize {
+  let mut vec = slot.to_vec();
+  let added = upsert_wild_pat(&mut vec, delim, segments, pattern, entries);
+  *slot = Arc::from(vec);
+  isize::from(added)
+}
 fn update_seg_map<K: Eq + Hash>(map: &mut FastMap<K, Arc<[WildPat]>>, key: K, delim: u8, segments: &Arc<[WildcardSeg]>, pattern: &Arc<str>, entries: Option<Arc<[Arc<HookEntry>]>>) -> isize {
   match entries {
-    Some(es) => {
-      let mut vec = map.get(&key).map_or_else(|| Vec::with_capacity(1), |s| s.to_vec());
-      let added = upsert_wild_pat(&mut vec, delim, segments, pattern, es);
-      (map.insert(key, Arc::from(vec)), isize::from(added)).1
-    }
-    None => {
-      let Some(next) = map.get(&key).and_then(|cur| remove_from_wild_pats(cur, delim, segments)) else { return 0 };
-      match next {
-        None => _ = map.remove(&key),
-        Some(arc) => _ = map.insert(key, arc),
-      }
-      -1
-    }
+    Some(es) => match map.get_mut(&key) {
+      Some(slot) => update_wild_pat_slot(slot, delim, segments, pattern, es),
+      None => (map.insert(key, Arc::from([(delim, Arc::clone(segments), Arc::clone(pattern), es)])), 1).1,
+    },
+    None => match map.get(&key).and_then(|cur| remove_from_wild_pats(cur, delim, segments)) {
+      Some(Some(arc)) => (map.insert(key, arc), -1).1,
+      Some(None) => (map.remove(&key), -1).1,
+      None => 0,
+    },
   }
 }
 
@@ -322,6 +315,10 @@ impl WildCacheEntries {
         *self = Self::Many { map, order };
       }
       Self::Many { map, order } => {
+        if let Some(slot) = map.get_mut(name) {
+          *slot = val;
+          return;
+        }
         if map.len() >= MAX_WILD_CACHE_PER_SHARD
           && let Some(oldest) = order.pop_front()
         {

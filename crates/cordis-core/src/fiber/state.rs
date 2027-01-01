@@ -177,6 +177,7 @@ pub(super) struct FiberCold {
   pub(super) withheld_contender_keys: Vec<(Arc<str>, RealmId)>,
   pub(super) pending_update: Option<PendingUpdate>,
   pub(super) combined_leases: CombinedLeaseBackrefs,
+  pub(super) combined_leases_prune_at: usize,
   pub(super) committed_inject: Option<Arc<Inject>>,
 }
 #[derive(Default)]
@@ -323,8 +324,8 @@ impl_debug! {
 }
 
 impl Fiber {
-  #[allow(clippy::too_many_arguments)]
-  fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
+  fn build(ident: (u64, bool, IdPath), root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, options: FiberOptions, data: FiberData) -> Self {
+    let (id, is_root, ancestor_ids) = ident;
     let unattached = derived_root.is_some();
     let has_explicit_name = AtomicBool::new(data.runtime.as_deref().is_some_and(|r| valid_fiber_name(r.name.as_deref()).is_some()));
     let (state_bits, generation, active_tasks, settle_waiters) =
@@ -360,7 +361,7 @@ impl Fiber {
       }
       None => (0, true, None, IdPath::from(0)),
     };
-    Self::build(id, is_root, root, None, derived_root, ancestor_ids, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
+    Self::build((id, is_root, ancestor_ids), root, None, derived_root, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(unit_arc()), ..Default::default() })
   }
   #[inline]
   pub(crate) fn new_child(root: Arc<RootState>, parent: Context, options: FiberOptions, config: AnyArc, inject: Arc<Inject>, runtime: Arc<ComponentRuntime>, fast_loading: bool) -> Self {
@@ -371,7 +372,7 @@ impl Fiber {
     } else {
       FiberData { state: FiberState::Pending, config: Some(config), inject: (!inject.is_empty()).then_some(inject), runtime: Some(runtime), ..Default::default() }
     };
-    Self::build(id, false, root, Some(parent), None, ancestor_ids, options, data)
+    Self::build((id, false, ancestor_ids), root, Some(parent), None, options, data)
   }
   #[inline(always)]
   pub(super) fn is_derived_root_expired_slow(&self) -> bool {
@@ -679,9 +680,11 @@ impl Fiber {
     }
     let (res, cleanup) = insert();
     if let Some(item) = cleanup {
-      let backrefs = &mut d.cold_mut().combined_leases;
-      if backrefs.len() >= 8 {
+      let cold = d.cold_mut();
+      let backrefs = &mut cold.combined_leases;
+      if backrefs.len() >= cold.combined_leases_prune_at.max(8) {
         backrefs.retain(|(w, _)| w.strong_count() > 0);
+        cold.combined_leases_prune_at = backrefs.len().saturating_mul(2).max(8);
       }
       backrefs.push(item);
     }

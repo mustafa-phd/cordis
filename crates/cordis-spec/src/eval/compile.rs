@@ -99,6 +99,10 @@ impl CompiledSchema {
     match self.nodes[u] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) | CompiledNode::Coerce(t) => (idx == 0).then_some(t),
       CompiledNode::Refine(rid) => (idx == 0).then_some(self.refines[rid as usize].inner),
+      CompiledNode::Pipe(pid) => {
+        let (from, to) = self.pipes[pid as usize];
+        [from, to].get(idx).copied()
+      }
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).get(idx).map(|&(v, _)| v),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).get(idx).map(|&(v, _)| v),
       CompiledNode::Conditional(ci) => {
@@ -118,6 +122,10 @@ impl CompiledSchema {
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
       CompiledNode::Refine(rid) => masks[self.refines[rid as usize].inner as usize],
+      CompiledNode::Pipe(pid) => {
+        let (from, to) = self.pipes[pid as usize];
+        masks[from as usize] | (masks[to as usize] & MASK_FATAL)
+      }
       CompiledNode::Coerce(inner) => match self.nodes[inner as usize] {
         CompiledNode::Boolean => 2 | 8,
         CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4 | 8,
@@ -238,6 +246,11 @@ impl CompiledSchema {
     match self.nodes[i] {
       CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Coerce(t) => emit(t),
       CompiledNode::Refine(rid) => emit(self.refines[rid as usize].inner),
+      CompiledNode::Pipe(pid) => {
+        let (from, to) = self.pipes[pid as usize];
+        emit(from);
+        emit(to);
+      }
       CompiledNode::Not(t) if ALL => emit(t),
       CompiledNode::Object(oid, _) => {
         let obj = self.objects[oid as usize];
@@ -320,9 +333,12 @@ impl CompiledSchema {
       self.node_names[idx] = "schema";
       return Some(0);
     }
-    if let Some(hooks) = schema.refinements() {
+    if let Some(hooks) = schema.hooks() {
       let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
-      let flags = self.compile_kind_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)?;
+      let mut flags = self.compile_kind_into_slot(inner_idx as usize, schema, depth + 1, defs, hr)?;
+      if hooks.iter().any(|h| matches!(h, SchemaHook::Transform(_))) {
+        flags |= FLAG_TRANSFORM;
+      }
       let start = self.refine_fns.len() as u32;
       self.refine_fns.extend(hooks.iter().cloned().map(RefineHook));
       let rid = push_idx(&mut self.refines, CompiledRefine { inner: inner_idx, funcs: (start, self.refine_fns.len() as u32) });
@@ -561,6 +577,12 @@ impl CompiledSchema {
         return Some(fl);
       }
       SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), 0))?,
+      SchemaKind::Pipe { from, to } => {
+        let (fn_idx, f_flags) = self.compile_node(from, depth + 1, defs, hr)?;
+        let (tn_idx, t_flags) = self.compile_node(to, depth + 1, defs, hr)?;
+        let pid = push_idx(&mut self.pipes, (fn_idx, tn_idx));
+        (CompiledNode::Pipe(pid), f_flags | t_flags)
+      }
     };
     if coerce && matches!(schema.kind(), SchemaKind::Boolean | SchemaKind::Number { .. } | SchemaKind::Integer { .. } | SchemaKind::String { .. }) {
       let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;

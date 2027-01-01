@@ -455,7 +455,7 @@ impl HookSnap {
       return f(Some(wc));
     }
     drop(wc_guard);
-    let cached = self.compute_and_cache_wild_merged_snap(name, wildcards, sync_only, mode, ep, wild_mask, shard_idx);
+    let cached = self.compute_and_cache_wild_merged_snap(name, wildcards, sync_only, ep, wild_mask, shard_idx);
     f(cached.as_deref())
   }
   #[inline]
@@ -468,8 +468,8 @@ impl HookSnap {
   }
   #[cold]
   #[inline(never)]
-  #[allow(clippy::too_many_arguments)]
-  fn compute_and_cache_wild_merged_snap(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, mode: usize, ep: u64, wild_mask: &AtomicU64, shard_idx: usize) -> Option<Arc<WildSnapCache>> {
+  fn compute_and_cache_wild_merged_snap(&self, name: &str, wildcards: &WildcardRegistry, sync_only: bool, ep: u64, wild_mask: &AtomicU64, shard_idx: usize) -> Option<Arc<WildSnapCache>> {
+    let mode = usize::from(!sync_only);
     let Some(merged) = wildcards.matching_entries(name).and_then(|matched| merge_by_priority_filtered(&self.entries, &matched, sync_only)) else {
       if wildcards.epoch_for(sync_only) == ep {
         self.cold.clean_ep[mode].store(ep, Ordering::Release);
@@ -485,9 +485,11 @@ impl HookSnap {
     });
     drop(prev);
     if wildcards.epoch_for(sync_only) == ep {
-      wild_mask.fetch_or(1u64 << shard_idx, Ordering::SeqCst);
       self.cold.wild_cache.store(Some(Arc::clone(&next)));
-      (wildcards.epoch_for(sync_only) != ep).then(|| self.cold.wild_cache.store(None));
+      wild_mask.fetch_or(1u64 << shard_idx, Ordering::SeqCst);
+      if wildcards.epoch_for(sync_only) != ep {
+        self.cold.wild_cache.store(None);
+      }
     }
     Some(next)
   }
@@ -532,24 +534,22 @@ struct ExactBucket {
   buckets: TopicBuckets,
   slot: Option<Arc<TopicSlot>>,
 }
-struct FastEntry {
-  snap: Arc<HookSnap>,
-  leases: OnceLock<Box<[OnceLock<EventTlsLease>; crate::context::LEASE_SHARDS]>>,
+pub(super) struct FastEntry {
+  pub(super) snap: Arc<HookSnap>,
+  leases: Box<[OnceLock<Arc<EventTlsLease>>; crate::context::LEASE_SHARDS]>,
 }
 impl FastEntry {
-  #[inline]
   fn new(snap: Arc<HookSnap>) -> Self {
-    Self { snap, leases: OnceLock::new() }
+    Self { snap, leases: Box::new(std::array::from_fn(|_| OnceLock::new())) }
   }
-  #[cold]
-  #[inline(never)]
-  fn weak_lease(&self, shard_idx: usize) -> std::sync::Weak<CachePadded<Arc<HookSnap>>> {
-    let table = self.leases.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
-    Arc::downgrade(table[shard_idx].get_or_init(|| Arc::new(CachePadded(Arc::clone(&self.snap)))))
+  #[inline]
+  pub(super) fn lease_weak(&self, shard: usize) -> std::sync::Weak<EventTlsLease> {
+    let slot = &self.leases[shard & (crate::context::LEASE_SHARDS - 1)];
+    Arc::downgrade(slot.get_or_init(|| Arc::new(EventTlsLease { snap: Arc::clone(&self.snap) })))
   }
 }
 type FastSnapEntry = (u64, FastEntry);
-enum FastShard {
+pub(super) enum FastShard {
   Single(FastEntry),
   Table(Box<[Option<FastSnapEntry>]>),
 }
@@ -572,7 +572,7 @@ impl FastShard {
     Some(Arc::new(Self::Table(slots.into_boxed_slice())))
   }
   #[inline(always)]
-  fn lookup_entry(&self, name_hash: u64, name: &str) -> Option<&FastEntry> {
+  pub(super) fn lookup_entry(&self, name_hash: u64, name: &str) -> Option<&FastEntry> {
     match self {
       Self::Single(entry) => EventBus::str_eq_fast(entry.snap.topic, name).then_some(entry),
       Self::Table(slots) => {
@@ -588,10 +588,20 @@ impl FastShard {
       }
     }
   }
+  #[inline(always)]
+  pub(super) fn lookup_snap(&self, name_hash: u64, name: &str) -> Option<&Arc<HookSnap>> {
+    self.lookup_entry(name_hash, name).map(|e| &e.snap)
+  }
 }
 
 #[derive(Default)]
 struct ShardDrops(Vec<Arc<HookSnap>>, Vec<Arc<ShardSnap>>, Vec<Arc<FastShard>>);
+struct BucketRemoveCtx<'a> {
+  pending_keys: &'a mut DirtyKeys<&'static str>,
+  has_snap: &'a mut bool,
+  drops: &'a mut ShardDrops,
+  rem: &'a mut Vec<&'static str>,
+}
 struct ShardState {
   buckets: SingleOrMap<&'static str, ExactBucket>,
   pending_keys: DirtyKeys<&'static str>,
@@ -638,12 +648,8 @@ impl EventShard {
     }
   }
   #[inline(always)]
-  pub(super) fn fast_snap_lookup_lease(&self, name_hash: u64, name: &str, lease_shard: usize) -> Option<(Arc<HookSnap>, EventTlsWeakLease)> {
-    self.fast_snap.load().as_ref().and_then(|s| s.lookup_entry(name_hash, name)).map(|e| (Arc::clone(&e.snap), e.weak_lease(lease_shard)))
-  }
-  #[inline(always)]
-  pub(super) fn fast_snap_lookup(&self, name_hash: u64, name: &str) -> Option<Arc<HookSnap>> {
-    self.fast_snap.load().as_ref().and_then(|s| s.lookup_entry(name_hash, name)).map(|e| Arc::clone(&e.snap))
+  pub(super) fn load_fast_snap(&self) -> arc_swap::Guard<Option<Arc<FastShard>>> {
+    self.fast_snap.load()
   }
   pub(super) fn clear_wild_caches(&self) {
     match &**self.snap.load() {
@@ -893,38 +899,35 @@ impl EventShard {
     drop(old_fast);
     warn
   }
-  #[allow(clippy::too_many_arguments)]
-  fn after_bucket_remove(
-    &self, name: &'static str, b: &mut ExactBucket, pending_keys: &mut DirtyKeys<&'static str>, has_snap: &mut bool, drops: &mut ShardDrops, rem: &mut Vec<&'static str>, already_bumped: bool,
-  ) -> bool {
+  fn after_bucket_remove(&self, name: &'static str, b: &mut ExactBucket, ctx: &mut BucketRemoveCtx<'_>, already_bumped: bool) -> bool {
     let empty = b.buckets.is_empty();
-    let live_snap = b.slot.is_some() || b.in_snap || *has_snap;
+    let live_snap = b.slot.is_some() || b.in_snap || *ctx.has_snap;
     if live_snap && !already_bumped {
       self.dispose_epoch.fetch_add(1, Ordering::AcqRel);
     }
     if let Some(slot) = &b.slot {
-      drops.2.extend(self.fast_snap.swap(None));
+      ctx.drops.2.extend(self.fast_snap.swap(None));
       if empty {
-        drops.0.extend(slot.snap.swap(None));
+        ctx.drops.0.extend(slot.snap.swap(None));
         slot.dirty.store(false, Ordering::Release);
         if b.in_snap {
-          rem.push(name);
+          ctx.rem.push(name);
         }
       } else {
         slot.dirty.store(true, Ordering::Release);
-        drops.0.extend(slot.snap.swap(None));
+        ctx.drops.0.extend(slot.snap.swap(None));
         self.bump_version();
       }
-    } else if b.in_snap || (*has_snap && matches!(&**self.snap.load(), ShardSnap::Single(s) if s.topic == name)) {
+    } else if b.in_snap || (*ctx.has_snap && matches!(&**self.snap.load(), ShardSnap::Single(s) if s.topic == name)) {
       if empty {
-        rem.push(name);
+        ctx.rem.push(name);
       } else {
         b.in_snap = false;
-        *has_snap = false;
-        _ = pending_keys.insert(name, ());
+        *ctx.has_snap = false;
+        _ = ctx.pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
-        drops.2.extend(self.fast_snap.swap(None));
-        drops.1.push(self.snap.swap(Arc::clone(&DIRTY_SHARD_SNAP)));
+        ctx.drops.2.extend(self.fast_snap.swap(None));
+        ctx.drops.1.push(self.snap.swap(Arc::clone(&DIRTY_SHARD_SNAP)));
         self.bump_version();
       }
     }
@@ -981,13 +984,14 @@ impl EventShard {
   pub(super) fn remove_items(&self, items: &[(&'static str, i32, &HookEntry)], already_bumped: bool) -> bool {
     self.remove_with(|st, drops, rem| {
       let ShardState { buckets, pending_keys, has_snap } = st;
+      let mut rctx = BucketRemoveCtx { pending_keys, has_snap, drops, rem };
       let mut hit = false;
       for &(name, prio, entry) in items {
         if let Some(b) = buckets.get_mut(name)
           && b.buckets.remove(prio, entry).is_some()
         {
           hit = true;
-          self.after_bucket_remove(name, b, pending_keys, has_snap, drops, rem, already_bumped).then(|| buckets.remove(name));
+          self.after_bucket_remove(name, b, &mut rctx, already_bumped).then(|| buckets.remove(name));
         }
       }
       (hit, hit)
@@ -996,16 +1000,17 @@ impl EventShard {
   pub(super) fn remove_matching(&self, name: Option<&str>, mut pred: impl FnMut(&HookEntry) -> bool) -> Vec<Arc<HookEntry>> {
     self.remove_with(|st, drops, rem| {
       let ShardState { buckets, pending_keys, has_snap } = st;
+      let mut rctx = BucketRemoveCtx { pending_keys, has_snap, drops, rem };
       let mut removed = Vec::new();
       if let Some(k) = name {
         if let Some(b) = buckets.get_mut(k)
           && b.buckets.remove_where(&mut pred, &mut removed)
         {
           let dk = b.topic;
-          self.after_bucket_remove(dk, b, pending_keys, has_snap, drops, rem, false).then(|| buckets.remove(k));
+          self.after_bucket_remove(dk, b, &mut rctx, false).then(|| buckets.remove(k));
         }
       } else {
-        buckets.retain_kv_mut(|&k, b| !(b.buckets.remove_where(&mut pred, &mut removed) && self.after_bucket_remove(k, b, pending_keys, has_snap, drops, rem, false)) && !b.buckets.is_empty());
+        buckets.retain_kv_mut(|&k, b| !(b.buckets.remove_where(&mut pred, &mut removed) && self.after_bucket_remove(k, b, &mut rctx, false)) && !b.buckets.is_empty());
       }
       let changed = !removed.is_empty();
       (removed, changed)

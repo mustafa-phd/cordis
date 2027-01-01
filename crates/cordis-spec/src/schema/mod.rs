@@ -192,6 +192,12 @@ pub enum SchemaKind {
     #[serde(with = "guarded")]
     inner: Box<SchemaType>,
   },
+  Pipe {
+    #[serde(with = "guarded")]
+    from: Box<SchemaType>,
+    #[serde(with = "guarded")]
+    to: Box<SchemaType>,
+  },
 }
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct SchemaMeta {
@@ -265,23 +271,38 @@ impl RefinementContext {
   }
 }
 pub(crate) type RefineFn = Arc<dyn Fn(&ConfigValue, &mut RefinementContext) + Send + Sync>;
+pub(crate) type TransformFn = Arc<dyn Fn(ConfigValue, &mut RefinementContext) -> Option<ConfigValue> + Send + Sync>;
+#[derive(Clone)]
+pub(crate) enum SchemaHook {
+  Refine(RefineFn),
+  Transform(TransformFn),
+}
+impl SchemaHook {
+  fn ptr_eq(&self, other: &Self) -> bool {
+    match (self, other) {
+      (Self::Refine(a), Self::Refine(b)) => Arc::ptr_eq(a, b),
+      (Self::Transform(a), Self::Transform(b)) => Arc::ptr_eq(a, b),
+      _ => false,
+    }
+  }
+}
 pub struct SchemaType {
   kind: SchemaKind,
   meta: Option<Box<SchemaMeta>>,
   coerce: bool,
-  refinements: Vec<RefineFn>,
+  hooks: Vec<SchemaHook>,
   pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
 }
 impl SchemaType {
   const fn new(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, coerce: false, refinements: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: None, coerce: false, hooks: Vec::new(), compiled: OnceLock::new() }
   }
   const fn new_coerced(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, coerce: true, refinements: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: None, coerce: true, hooks: Vec::new(), compiled: OnceLock::new() }
   }
   fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool) -> Self {
     let coerce = coerce && matches!(kind, SchemaKind::Boolean | SchemaKind::Integer { .. } | SchemaKind::Number { .. } | SchemaKind::String { .. });
-    Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, refinements: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, hooks: Vec::new(), compiled: OnceLock::new() }
   }
   pub fn kind(&self) -> &SchemaKind {
     &self.kind
@@ -299,11 +320,11 @@ impl SchemaType {
   pub fn meta(&self) -> Option<&SchemaMeta> {
     self.meta.as_deref()
   }
-  pub(crate) fn refinements(&self) -> Option<&[RefineFn]> {
-    (!self.refinements.is_empty()).then_some(self.refinements.as_slice())
+  pub(crate) fn hooks(&self) -> Option<&[SchemaHook]> {
+    (!self.hooks.is_empty()).then_some(self.hooks.as_slice())
   }
   pub(crate) fn has_refinements(&self) -> bool {
-    !self.refinements.is_empty()
+    !self.hooks.is_empty()
   }
   pub fn refine<F>(self, predicate: F, message: impl Into<String>) -> Self
   where
@@ -328,8 +349,25 @@ impl SchemaType {
     F: Fn(&ConfigValue, &mut RefinementContext) + Send + Sync + 'static,
   {
     self.compiled.take();
-    self.refinements.push(Arc::new(refinement));
+    self.hooks.push(SchemaHook::Refine(Arc::new(refinement)));
     self
+  }
+  pub fn transform<F>(self, f: F) -> Self
+  where
+    F: Fn(ConfigValue) -> ConfigValue + Send + Sync + 'static,
+  {
+    self.try_transform(move |val, _| Some(f(val)))
+  }
+  pub fn try_transform<F>(mut self, f: F) -> Self
+  where
+    F: Fn(ConfigValue, &mut RefinementContext) -> Option<ConfigValue> + Send + Sync + 'static,
+  {
+    self.compiled.take();
+    self.hooks.push(SchemaHook::Transform(Arc::new(f)));
+    self
+  }
+  pub fn pipe(self, next: SchemaType) -> Self {
+    Self::new(SchemaKind::Pipe { from: Box::new(self), to: Box::new(next) })
   }
 }
 impl From<SchemaKind> for SchemaType {
@@ -339,26 +377,19 @@ impl From<SchemaKind> for SchemaType {
 }
 impl Clone for SchemaType {
   fn clone(&self) -> Self {
-    Self { kind: self.kind.clone(), meta: self.meta.clone(), coerce: self.coerce, refinements: self.refinements.clone(), compiled: OnceLock::new() }
+    Self { kind: self.kind.clone(), meta: self.meta.clone(), coerce: self.coerce, hooks: self.hooks.clone(), compiled: OnceLock::new() }
   }
 }
 impl PartialEq for SchemaType {
   fn eq(&self, other: &Self) -> bool {
-    self.kind == other.kind
-      && self.meta == other.meta
-      && self.coerce == other.coerce
-      && match (self.refinements(), other.refinements()) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y)),
-        _ => false,
-      }
+    self.kind == other.kind && self.meta == other.meta && self.coerce == other.coerce && self.hooks.len() == other.hooks.len() && self.hooks.iter().zip(&other.hooks).all(|(x, y)| x.ptr_eq(y))
   }
 }
 impl fmt::Debug for SchemaType {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match (&self.meta, self.coerce, self.refinements()) {
+    match (&self.meta, self.coerce, self.hooks()) {
       (None, false, None) => self.kind.fmt(f),
-      (meta, coerce, refs) => {
+      (meta, coerce, hooks) => {
         let mut ds = f.debug_struct("SchemaType");
         ds.field("kind", &self.kind);
         if let Some(meta) = meta {
@@ -367,8 +398,15 @@ impl fmt::Debug for SchemaType {
         if coerce {
           ds.field("coerce", &true);
         }
-        if let Some(refs) = refs {
-          ds.field("refinements", &refs.len());
+        if let Some(hooks) = hooks {
+          let r = hooks.iter().filter(|h| matches!(h, SchemaHook::Refine(_))).count();
+          let t = hooks.len() - r;
+          if r > 0 {
+            ds.field("refinements", &r);
+          }
+          if t > 0 {
+            ds.field("transforms", &t);
+          }
         }
         ds.finish()
       }
@@ -378,7 +416,7 @@ impl fmt::Debug for SchemaType {
 impl Serialize for SchemaType {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     if self.has_refinements() {
-      return Err(serde::ser::Error::custom("cannot serialize SchemaType with runtime refinements"));
+      return Err(serde::ser::Error::custom("cannot serialize SchemaType with runtime refinements or transforms"));
     }
     if !s.is_human_readable() {
       (&self.kind, &self.meta, self.coerce).serialize(s)

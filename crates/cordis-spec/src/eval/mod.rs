@@ -1,7 +1,7 @@
 mod compile;
 mod validate;
 use crate::format::check_format;
-use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, RefineFn, RefinementContext, SchemaKind, SchemaType, StringCase, StringFormat};
+use crate::schema::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, RefinementContext, SchemaHook, SchemaKind, SchemaType, StringCase, StringFormat};
 use crate::value::{
   ConfigObject, ConfigValue, EMPTY_SLOT, I64_MIN_F64, PathSegment, SlotTable, cmp_i64_f64, deep_equal_budgeted, f64_as_exact_i64, hash_config_value_budgeted, hash_seed, hash_str_with_seed,
   set_slot_in, slot_table_cap, try_lookup_or_empty_slice,
@@ -578,6 +578,7 @@ enum CompiledNode {
   Not(u32),
   Refine(u32),
   Coerce(u32),
+  Pipe(u32),
   Limit(bool),
 }
 const _: () = assert!(size_of::<CompiledNode>() <= 16);
@@ -587,7 +588,7 @@ struct CompiledRefine {
   funcs: Span,
 }
 #[derive(Clone)]
-struct RefineHook(RefineFn);
+struct RefineHook(SchemaHook);
 impl fmt::Debug for RefineHook {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("RefineHook(..)")
@@ -658,6 +659,7 @@ pub struct CompiledSchema {
   tuple_contains: Vec<(u32, usize, usize)>,
   refines: Vec<CompiledRefine>,
   refine_fns: Vec<RefineHook>,
+  pipes: Vec<(u32, u32)>,
   node_names: Vec<&'static str>,
 }
 impl CompiledSchema {

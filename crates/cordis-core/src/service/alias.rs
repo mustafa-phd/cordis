@@ -95,12 +95,7 @@ impl ServiceRegistryInner {
     &self, shard_idx: usize, cur: &super::registry::NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>,
   ) -> (Option<Arc<super::registry::NamedShard>>, Option<Arc<SlotEntry>>, Option<OldTypedSlot>) {
     let old_typed = typed_key.and_then(|tid| match &entry.data {
-      SlotData::Eager(val) => Some(self.set_type_slot(
-        shard_idx,
-        tid,
-        realm,
-        Arc::new(TypedEntry::new(tid, realm, entry.provider_is_root, entry.visibility, Arc::clone(val), entry.check, entry.binding.id, entry.provider.clone(), entry.binding.ctx.clone())),
-      )),
+      SlotData::Eager(val) => Some(self.set_type_slot(shard_idx, tid, realm, Arc::new(TypedEntry::from_slot(tid, realm, &entry, Arc::clone(val))))),
       _ => None,
     });
     if let Some(cell) = cur.get(name, realm) {

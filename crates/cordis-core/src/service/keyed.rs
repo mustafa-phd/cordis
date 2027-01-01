@@ -117,13 +117,13 @@ impl<S: Service> ServiceLocator<S> {
   pub fn contains(&self, key: &str) -> Result<bool, CoreError> {
     let Some(bucket) = self.ctx.load_keyed_bucket::<S>()? else { return Ok(false) };
     let Some(entry) = bucket.entries.get(key) else { return Ok(false) };
-    self.ctx.keyed_entry_available::<S>(entry)
+    Ok(self.ctx.keyed_entry_available::<S>(entry))
   }
   pub fn keys(&self) -> Result<Vec<String>, CoreError> {
     let Some(bucket) = self.ctx.load_keyed_bucket::<S>()? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for (k, entry) in &bucket.entries {
-      if self.ctx.keyed_entry_available::<S>(entry)? {
+      if self.ctx.keyed_entry_available::<S>(entry) {
         out.push(k.as_ref().to_owned());
       }
     }
@@ -161,18 +161,14 @@ impl Context {
   fn keyed_entry_visible<S: Service>(&self, entry: &KeyedEntry) -> bool {
     entry.type_id == TypeId::of::<S>() && provider_visible_to(entry.provider_is_root, entry.visibility, &entry.provider, self)
   }
-  fn keyed_entry_available<S: Service>(&self, entry: &KeyedEntry) -> Result<bool, CoreError> {
+  fn keyed_entry_available<S: Service>(&self, entry: &KeyedEntry) -> bool {
     if !self.keyed_entry_visible::<S>(entry) {
-      return Ok(false);
+      return false;
     }
-    let Some(check) = entry.check else { return Ok(true) };
+    let Some(check) = entry.check else { return true };
     match &entry.slot {
-      MultiSlot::Eager(v) => Ok(check(v.as_ref(), self)),
-      MultiSlot::Lazy(_) | MultiSlot::Transient(_) | MultiSlot::Scoped(_) => {
-        let val = entry.slot.materialize_sync(S::NAME, self, &self.inner.root.services)?;
-        Ok(check(val.as_ref(), self))
-      }
-      MultiSlot::AsyncLazy(_) | MultiSlot::AsyncTransient(_) | MultiSlot::AsyncScoped(_) => Ok(true),
+      MultiSlot::Eager(v) => check(v.as_ref(), self),
+      MultiSlot::Lazy(_) | MultiSlot::Transient(_) | MultiSlot::Scoped(_) | MultiSlot::AsyncLazy(_) | MultiSlot::AsyncTransient(_) | MultiSlot::AsyncScoped(_) => true,
     }
   }
   fn finish_keyed_val<S: Service>(&self, key: &str, entry: &KeyedEntry, val: AnyArc) -> Result<Scoped<S>, CoreError> {

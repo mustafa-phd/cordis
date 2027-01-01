@@ -384,7 +384,7 @@ thread_local! { pub(super) static SVC_TLS_CACHE: SvcTlsCache = const { SvcTlsCac
 const MAX_DERIVED_COMBINED_LEASES: usize = 64;
 #[derive(Default)]
 struct ChildCombinedState {
-  map: FastMap<usize, Box<dyn Any + Send + Sync>>,
+  map: FastMap<usize, Arc<dyn Any + Send + Sync>>,
   derived_ring: std::collections::VecDeque<usize>,
 }
 type ChildCombinedMap = RwLock<ChildCombinedState>;
@@ -407,11 +407,21 @@ pub(super) struct TypedEntry {
 }
 type LeaseTable<T> = Option<Box<[OnceLock<Arc<CachePadded<T>>>; LEASE_SHARDS]>>;
 impl TypedEntry {
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn new(
-    tid: TypeId, realm: RealmId, provider_is_root: bool, visibility: ServiceVisibility, value: AnyArc, check: Option<ValueCheckFn>, binding_id: u64, provider: Fiber, provider_ctx: Context,
-  ) -> Self {
-    Self { tid, realm, provider_is_root, visibility, value, check, binding_id, provider, provider_ctx, leases: OnceLock::new(), combined_leases: OnceLock::new(), child_combined: OnceLock::new() }
+  pub(super) fn from_slot(tid: TypeId, realm: RealmId, entry: &SlotEntry, value: AnyArc) -> Self {
+    Self {
+      tid,
+      realm,
+      provider_is_root: entry.provider_is_root,
+      visibility: entry.visibility,
+      value,
+      check: entry.check,
+      binding_id: entry.binding.id,
+      provider: entry.provider.clone(),
+      provider_ctx: entry.binding.ctx.clone(),
+      leases: OnceLock::new(),
+      combined_leases: OnceLock::new(),
+      child_combined: OnceLock::new(),
+    }
   }
   #[inline]
   fn get_or_init_lease<'a, S: Service, T: Send + Sync + 'static>(
@@ -480,14 +490,21 @@ impl TypedEntry {
           }
           let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
           let new_weak = Self::child_combined_weak(&arr[shard], svc, ctx);
-          mg.map.insert(ctx_ptr, Box::new(arr));
+          let entry_arc: Arc<dyn Any + Send + Sync> = Arc::new(arr);
+          let alive: Weak<dyn Any + Send + Sync> = Arc::downgrade(&entry_arc);
+          let entry_weak = alive.clone();
+          mg.map.insert(ctx_ptr, entry_arc);
           drop(mg);
           drop(evicted);
           let weak_map = Arc::downgrade(map);
-          let alive: Weak<dyn Any + Send + Sync> = weak_map.clone();
           let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            if let Some(m) = weak_map.upgrade() {
-              let removed = write(&m).map.remove(&ctx_ptr);
+            if let Some(orig) = entry_weak.upgrade()
+              && let Some(m) = weak_map.upgrade()
+            {
+              let removed = {
+                let mut g = write(&m);
+                if g.map.get(&ctx_ptr).is_some_and(|cur| Arc::ptr_eq(cur, &orig)) { g.map.remove(&ctx_ptr) } else { None }
+              };
               drop(removed);
             }
           });
@@ -567,6 +584,59 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
   pub(super) keyed: OnceLock<Box<super::keyed::KeyedRegistry>>,
   pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
+  pub(super) override_count: CachePadded<AtomicUsize>,
+  pub(super) overrides: OnceLock<Box<OverrideRegistry>>,
+}
+#[derive(Clone)]
+pub(super) struct OverrideEntry {
+  pub(super) id: u64,
+  pub(super) scope_path: crate::utils::IdPath,
+  pub(super) value: AnyArc,
+  pub(super) check: Option<ValueCheckFn>,
+}
+#[derive(Default)]
+pub(super) struct OverrideRegistry {
+  write_lock: Mutex<()>,
+  entries: ArcSwap<RealmMap<Arc<[OverrideEntry]>>>,
+}
+impl OverrideRegistry {
+  fn insert(&self, name: Arc<str>, realm: RealmId, entry: OverrideEntry) {
+    let old = {
+      let _w = lock(&self.write_lock);
+      let mut next_map = (**self.entries.load()).clone();
+      let mut next = next_map.get(&name, realm).map(|v| v.to_vec()).unwrap_or_default();
+      next.push(entry);
+      next_map.insert(name, realm, Arc::from(next));
+      self.entries.swap(Arc::new(next_map))
+    };
+    drop(old);
+  }
+  fn remove(&self, name: &str, realm: RealmId, id: u64) -> bool {
+    let (removed, old) = {
+      let _w = lock(&self.write_lock);
+      let cur = self.entries.load();
+      let Some(list) = cur.get(name, realm) else { return false };
+      let Some(pos) = list.iter().position(|e| e.id == id) else { return false };
+      let mut next_map = (**cur).clone();
+      let mut next = list.to_vec();
+      next.remove(pos);
+      if next.is_empty() {
+        next_map.remove(name, realm);
+      } else {
+        next_map.insert(Arc::from(name), realm, Arc::from(next));
+      }
+      (true, self.entries.swap(Arc::new(next_map)))
+    };
+    drop(old);
+    removed
+  }
+  #[inline]
+  pub(super) fn lookup(&self, ctx: &Context, name: &str, realm: RealmId) -> Option<OverrideEntry> {
+    let guard = self.entries.load();
+    let list = guard.get(name, realm)?;
+    let caller_path = ctx.fiber().ancestor_ids();
+    list.iter().filter(|e| e.scope_path.is_ancestor_of(caller_path)).max_by_key(|e| (e.scope_path.len(), e.id)).cloned()
+  }
 }
 impl ServiceRegistryInner {
   #[inline]
@@ -580,6 +650,23 @@ impl ServiceRegistryInner {
   #[inline]
   pub(super) fn decorator_registry(&self) -> &super::decorator::DecoratorRegistry {
     self.decorators.get_or_init(|| Box::new(super::decorator::DecoratorRegistry::default()))
+  }
+  #[inline]
+  pub(super) fn override_registry(&self) -> &OverrideRegistry {
+    self.overrides.get_or_init(|| Box::new(OverrideRegistry::default()))
+  }
+  #[inline]
+  pub(super) fn lookup_override(&self, ctx: &Context, name: &str) -> Option<OverrideEntry> {
+    let reg = self.overrides.get()?;
+    let realm = ctx.realm_id(name);
+    reg.lookup(ctx, name, realm)
+  }
+  pub(crate) fn remove_override(&self, name: &str, realm: RealmId, id: u64) {
+    if let Some(reg) = self.overrides.get()
+      && reg.remove(name, realm, id)
+    {
+      self.override_count.fetch_sub(1, Ordering::AcqRel);
+    }
   }
 }
 impl Drop for ServiceRegistryInner {
@@ -613,6 +700,8 @@ impl Default for ServiceRegistryInner {
       multi: OnceLock::new(),
       keyed: OnceLock::new(),
       decorators: OnceLock::new(),
+      override_count: CachePadded(AtomicUsize::new(0)),
+      overrides: OnceLock::new(),
     }
   }
 }
@@ -715,6 +804,33 @@ impl Context {
   }
   pub fn provide_named_with_visibility<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, true, visibility)
+  }
+  fn override_inner(&self, name: Arc<str>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
+    let fiber = self.fiber();
+    fiber.assert_running_generation(self.generation())?;
+    let realm = self.realm_id(&name);
+    let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
+    let reg = Arc::clone(&self.inner.root.services);
+    reg.override_registry().insert(Arc::clone(&name), realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check });
+    reg.override_count.fetch_add(1, Ordering::AcqRel);
+    let (reg_d, name_d) = (Arc::clone(&reg), Arc::clone(&name));
+    self
+      .effect(
+        || {
+          Ok(crate::fiber::EffectOutput::sync(move || {
+            reg_d.remove_override(&name_d, realm, id);
+            Ok(())
+          }))
+        },
+        Some("override_service"),
+      )
+      .inspect_err(|_| reg.remove_override(&name, realm, id))
+  }
+  pub fn override_service<S: Service>(&self, value: Arc<S>) -> Result<Disposable, CoreError> {
+    self.override_inner(Arc::from(S::NAME), value as AnyArc, S::HAS_CHECK.then_some(super::typed_check::<S> as ValueCheckFn))
+  }
+  pub fn override_service_named<S: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<S>) -> Result<Disposable, CoreError> {
+    self.override_inner(Arc::from(name.into()), value as AnyArc, None)
   }
   impl_provide_factory!((provide_lazy, provide_named_lazy, Lazy), (provide_transient, provide_named_transient, Transient), (provide_scoped, provide_named_scoped, Scoped),);
   impl_provide_factory!(
