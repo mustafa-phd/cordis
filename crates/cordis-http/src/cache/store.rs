@@ -229,8 +229,8 @@ fn method_cow(method: &str) -> Cow<'static, str> {
 }
 
 #[inline]
-fn same_vary_names(a: &[(String, String)], b: &[(String, String)]) -> bool {
-  if a.len() == b.len() && a.iter().zip(b).all(|((ka, _), (kb, _))| ka.eq_ignore_ascii_case(kb)) {
+fn same_vary_header_names(a: &[(String, String)], b: &[(String, String)]) -> bool {
+  if a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, _), (kb, _))| ka.eq_ignore_ascii_case(kb)) {
     return true;
   }
   a.iter().all(|(ka, _)| b.iter().any(|(kb, _)| ka.eq_ignore_ascii_case(kb))) && b.iter().all(|(kb, _)| a.iter().any(|(ka, _)| ka.eq_ignore_ascii_case(kb)))
@@ -365,14 +365,17 @@ impl MemoryCacheShard {
     let mut incompatible = Vec::new();
     if let Some(slots) = self.url_index.get(url) {
       for &idx in slots {
-        if self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method && (is_vary_star || !same_vary_names(&se.entry.vary, &entry.vary))) {
+        if let Some(se) = &self.nodes[idx as usize].slot
+          && se.method.as_ref() == method
+          && (is_vary_star || !same_vary_header_names(&se.entry.vary, &entry.vary))
+        {
           incompatible.push(idx);
         }
       }
     }
-    for evict_idx in incompatible {
-      if let Some(removed) = self.remove_node(evict_idx) {
-        self.detach_from_index(&removed.url, evict_idx);
+    for idx in incompatible {
+      if let Some(removed) = self.remove_node(idx) {
+        self.detach_from_index(&removed.url, idx);
       }
     }
     bail_if!(is_vary_star);
@@ -393,8 +396,7 @@ impl MemoryCacheShard {
         && let Some(pos) = slots.iter().position(|&s| s == idx)
         && pos + 1 < slots.len()
       {
-        slots.remove(pos);
-        slots.push(idx);
+        slots[pos..].rotate_left(1);
       }
       while self.total_bytes > self.max_bytes && self.len > 1 {
         if !self.evict_lru_one() {
