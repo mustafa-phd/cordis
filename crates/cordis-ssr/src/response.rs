@@ -478,10 +478,6 @@ impl ResponseMeta {
       true
     }
   }
-  pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
-    let ops: Vec<_> = lock(&self.0.state).sorted_entries().into_iter().map(|e| (e.replace, e.name.clone(), e.value.clone())).collect();
-    ops.iter().for_each(|(r, k, v)| if *r { set(k, v) } else { append(k, v) });
-  }
 }
 /// Controls how [`RenderOptions::for_request`] populates per-request CSP nonces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -586,10 +582,16 @@ fn is_safe_redirect_location(loc: &str) -> bool {
 fn is_safe_late_meta_redirect(loc: &str) -> bool {
   is_safe_redirect_location(loc) && !loc.as_bytes().iter().any(|&b| matches!(b, b'\'' | b'"' | b';'))
 }
-pub fn is_valid_csp_nonce(nonce: &str) -> bool {
-  let b = nonce.as_bytes();
+pub(crate) fn is_valid_base64_token(s: &str, strict_len: bool) -> bool {
+  let b = s.as_bytes();
   let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
-  pad <= 2 && pad < b.len() && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
+  pad <= 2
+    && pad < b.len()
+    && (!strict_len || (b.len() % 4 != 1 && (pad == 0 || b.len().is_multiple_of(4))))
+    && b[..b.len() - pad].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
+}
+pub fn is_valid_csp_nonce(nonce: &str) -> bool {
+  is_valid_base64_token(nonce, false)
 }
 fn is_valid_identifier_prefix(prefix: &str) -> bool {
   let b = prefix.as_bytes();
@@ -697,6 +699,7 @@ pub struct RenderOptions {
   pub bootstrap_script_content: Option<String>,
   pub bootstrap_scripts: Vec<BootstrapScript>,
   pub bootstrap_modules: Vec<BootstrapScript>,
+  #[cfg(feature = "json")]
   pub import_map: Option<String>,
   pub identifier_prefix: Option<String>,
 }
@@ -727,6 +730,7 @@ impl Default for RenderOptions {
       bootstrap_script_content: None,
       bootstrap_scripts: Vec::new(),
       bootstrap_modules: Vec::new(),
+      #[cfg(feature = "json")]
       import_map: None,
       identifier_prefix: None,
     }
@@ -759,6 +763,7 @@ impl RenderOptions {
   pub fn new() -> Self {
     Self::default()
   }
+  #[cfg(feature = "json")]
   #[inline]
   pub(crate) fn has_import_map(&self) -> bool {
     self.import_map.as_deref().is_some_and(|s| !s.trim().is_empty())
@@ -769,7 +774,20 @@ impl RenderOptions {
   }
   #[inline]
   pub fn has_bootstrap(&self) -> bool {
-    self.has_import_map() || self.has_tail_bootstrap()
+    #[cfg(feature = "json")]
+    if self.has_import_map() {
+      return true;
+    }
+    self.has_tail_bootstrap()
+  }
+  pub fn clear_bootstrap(&mut self) {
+    self.bootstrap_scripts.clear();
+    self.bootstrap_modules.clear();
+    self.bootstrap_script_content = None;
+    #[cfg(feature = "json")]
+    {
+      self.import_map = None;
+    }
   }
   #[inline]
   pub fn validate_nonce(&self) -> Result<Option<&str>, SsrError> {
@@ -792,9 +810,13 @@ impl RenderOptions {
     with_nonce: nonce: impl Into<String>,
     with_abort_signal: abort_signal: AbortSignal,
     with_bootstrap_script_content: bootstrap_script_content: impl Into<String>,
-    with_import_map: import_map: impl Into<String>,
     with_identifier_prefix: identifier_prefix: impl Into<String>,
   );
+  #[cfg(feature = "json")]
+  pub fn with_import_map(mut self, v: impl Into<String>) -> Self {
+    self.import_map = Some(v.into());
+    self
+  }
   opt_builders!(iter_into
     with_bootstrap_scripts: bootstrap_scripts: BootstrapScript,
     with_bootstrap_modules: bootstrap_modules: BootstrapScript,
@@ -869,24 +891,6 @@ impl RenderOptions {
   pub fn apply_response_headers_to(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
     self.response.apply_and_seal(sink);
     apply_html_security_headers_to(sink, self.nonce.as_deref(), self.nonce_policy);
-  }
-  pub fn apply_response_headers(&self, set_status: impl FnMut(u16), has_header: impl FnMut(&str) -> bool, set_header: impl FnMut(&str, &str), append_header: impl FnMut(&str, &str)) {
-    struct ClosureSink<S, H, T, A>(S, core::cell::RefCell<H>, T, A);
-    impl<S: FnMut(u16), H: FnMut(&str) -> bool, T: FnMut(&str, &str), A: FnMut(&str, &str)> SsrHeaderSink for ClosureSink<S, H, T, A> {
-      fn set_status(&mut self, status: u16) {
-        (self.0)(status);
-      }
-      fn has_header(&self, name: &str) -> bool {
-        (self.1.borrow_mut())(name)
-      }
-      fn set_header(&mut self, name: &str, value: &str) {
-        (self.2)(name, value);
-      }
-      fn append_header(&mut self, name: &str, value: &str) {
-        (self.3)(name, value);
-      }
-    }
-    self.apply_response_headers_to(&mut ClosureSink(set_status, core::cell::RefCell::new(has_header), set_header, append_header));
   }
   #[inline]
   pub fn try_resolve_nonce(&self) -> Result<Option<String>, SsrError> {

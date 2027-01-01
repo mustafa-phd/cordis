@@ -949,6 +949,7 @@ fn perf_bench_cordis_ssr_hot_paths() {
   });
 }
 
+#[cfg(feature = "json")]
 #[test]
 #[ignore]
 fn perf_bench_cordis_ssr_import_map() {

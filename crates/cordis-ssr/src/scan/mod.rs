@@ -170,6 +170,7 @@ pub(crate) struct DocMarkers {
   pub(crate) head_close: Option<usize>,
   pub(crate) html_span: Option<Span>,
   pub(crate) body_span: Option<Span>,
+  #[cfg(feature = "json")]
   pub(crate) import_map_pos: Option<usize>,
 }
 pub(crate) fn find_doc_markers(s: &str, want_head: bool, want_html: bool, want_body: bool, want_import_map: bool) -> DocMarkers {
@@ -512,9 +513,11 @@ fn find_doctype_end(s: &str) -> usize {
   }
 }
 type Span = (usize, usize);
+#[cfg(feature = "json")]
 fn is_charset_meta_attrs(attrs: &str) -> bool {
   for_each_html_attr(attrs, |name, val| name.eq_ignore_ascii_case("charset") || (name.eq_ignore_ascii_case("http-equiv") && val.is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case("content-type"))))
 }
+#[cfg(feature = "json")]
 pub(crate) fn leading_charset_meta_end(s: &str) -> usize {
   let b = s.as_bytes();
   let (mut i, mut last_meta_end) = (0usize, 0usize);
@@ -540,10 +543,18 @@ pub(crate) fn leading_charset_meta_end(s: &str) -> usize {
   last_meta_end
 }
 fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: bool, want_import_map: bool, fallback_doctype: bool) -> DocMarkers {
-  let (mut head_close, mut html_span, mut body_span, mut import_map_pos) = (None, None, None, None);
+  let (mut head_close, mut html_span, mut body_span) = (None, None, None);
+  #[cfg(feature = "json")]
+  let mut import_map_pos = None;
+  #[cfg(not(feature = "json"))]
+  let want_import_map = {
+    let _ = want_import_map;
+    false
+  };
   if want_head || want_html || want_body || want_import_map {
     let _ = Html5Scanner::scan_tags::<true, false, _>(s, |is_open, tag, pos, attr_start, attr_end, sc| {
       let flags = TagFlags::from(tag);
+      #[cfg(feature = "json")]
       if want_import_map && import_map_pos.is_none() {
         if is_open && flags.has(TagFlag::Head) {
           let after = attr_end + usize::from(sc) + 1;
@@ -552,6 +563,8 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
           import_map_pos = Some(pos);
         }
       }
+      #[cfg(not(feature = "json"))]
+      let _ = sc;
       if is_open && flags.has(TagFlag::Body) {
         body_span = body_span.or_else(|| want_body.then_some((attr_start, attr_end)));
         return Some(());
@@ -560,16 +573,22 @@ fn find_doc_markers_inner(s: &str, want_head: bool, want_html: bool, want_body: 
       } else if !is_open && want_head && flags.has(TagFlag::Head) {
         head_close.get_or_insert(pos);
       }
-      ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) && (!want_import_map || import_map_pos.is_some())).then_some(())
+      #[cfg(feature = "json")]
+      let map_done = !want_import_map || import_map_pos.is_some();
+      #[cfg(not(feature = "json"))]
+      let map_done = true;
+      ((!want_head || head_close.is_some()) && (!want_html || html_span.is_some()) && (!want_body || body_span.is_some()) && map_done).then_some(())
     });
   }
   DocMarkers {
     head_close: if fallback_doctype && want_head { Some(head_close.unwrap_or_else(|| find_doctype_end(s))) } else { head_close },
     html_span,
     body_span,
+    #[cfg(feature = "json")]
     import_map_pos: if want_import_map { Some(import_map_pos.unwrap_or_else(|| find_doctype_end(s))) } else { None },
   }
 }
+#[cfg(feature = "json")]
 pub(crate) fn find_import_map_insert_pos(s: &str) -> usize {
   find_doc_markers_inner(s, false, false, false, true, false).import_map_pos.unwrap_or(0)
 }

@@ -379,19 +379,40 @@ pub(crate) fn doc(head: impl IntoIterator<Item = impl Into<Html>>, body: impl In
 }
 
 #[cfg(feature = "runtime")]
-pub(crate) fn collect_headers_via(apply: impl FnOnce(&mut dyn FnMut(u16), &mut dyn FnMut(&str) -> bool, &mut dyn FnMut(&str, &str), &mut dyn FnMut(&str, &str))) -> (u16, Vec<(String, String)>) {
-  let mut status = 200u16;
-  let hdrs: std::cell::RefCell<Vec<(String, String)>> = std::cell::RefCell::new(Vec::new());
-  let mut set_status = |s| status = s;
-  let mut has_hdr = |k: &str| hdrs.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k));
-  let mut set_hdr = |k: &str, v: &str| {
-    let mut h = hdrs.borrow_mut();
-    h.retain(|(hk, _)| !hk.eq_ignore_ascii_case(k));
-    h.push((k.to_ascii_lowercase(), v.to_owned()));
-  };
-  let mut append_hdr = |k: &str, v: &str| hdrs.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned()));
-  apply(&mut set_status, &mut has_hdr, &mut set_hdr, &mut append_hdr);
-  (status, hdrs.into_inner())
+pub(crate) struct TestHeaderSink {
+  pub(crate) status: u16,
+  pub(crate) headers: Vec<(String, String)>,
+}
+
+#[cfg(feature = "runtime")]
+impl Default for TestHeaderSink {
+  fn default() -> Self {
+    Self { status: 200, headers: Vec::new() }
+  }
+}
+
+#[cfg(feature = "runtime")]
+impl cordis_ssr::SsrHeaderSink for TestHeaderSink {
+  fn set_status(&mut self, status: u16) {
+    self.status = status;
+  }
+  fn has_header(&self, name: &str) -> bool {
+    self.headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(name))
+  }
+  fn set_header(&mut self, name: &str, value: &str) {
+    self.headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case(name));
+    self.headers.push((name.to_ascii_lowercase(), value.to_owned()));
+  }
+  fn append_header(&mut self, name: &str, value: &str) {
+    self.headers.push((name.to_ascii_lowercase(), value.to_owned()));
+  }
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn collect_headers_via(apply: impl FnOnce(&mut TestHeaderSink)) -> (u16, Vec<(String, String)>) {
+  let mut sink = TestHeaderSink::default();
+  apply(&mut sink);
+  (sink.status, sink.headers)
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -479,7 +500,7 @@ pub(crate) async fn drain_to_string(mut stream: HtmlStream) -> String {
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn collect_csp(ropts: &RenderOptions) -> Option<String> {
-  collect_headers_via(|st, has, set, app| ropts.apply_response_headers(st, has, set, app)).1.into_iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v)
+  collect_headers_via(|s| ropts.apply_response_headers_to(s)).1.into_iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v)
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

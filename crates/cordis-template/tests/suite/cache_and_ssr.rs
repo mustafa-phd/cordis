@@ -1387,14 +1387,27 @@ mod server {
     opts.response.insert_header("x-template-mode", "prepared-stream");
     let prepared = cordis_ssr::prepare_stream_with_options(blocking_doc, opts).await.unwrap();
     assert!(prepared.link_headers().iter().any(|h| h.contains("</app.css>; rel=preload; as=style")));
-    let (mut applied_status, applied_headers) = (None, std::cell::RefCell::new(Vec::<(String, String)>::new()));
-    prepared.apply_response_headers(
-      |s| applied_status = Some(s),
-      |k| applied_headers.borrow().iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k)),
-      |k, v| applied_headers.borrow_mut().push((k.to_owned(), v.to_owned())),
-      |k, v| applied_headers.borrow_mut().push((k.to_owned(), v.to_owned())),
-    );
-    let hdrs = applied_headers.into_inner();
+    struct VecHeaderSink {
+      status: Option<u16>,
+      headers: Vec<(String, String)>,
+    }
+    impl cordis_ssr::SsrHeaderSink for VecHeaderSink {
+      fn set_status(&mut self, status: u16) {
+        self.status = Some(status);
+      }
+      fn has_header(&self, name: &str) -> bool {
+        self.headers.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(name))
+      }
+      fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.push((name.to_owned(), value.to_owned()));
+      }
+      fn append_header(&mut self, name: &str, value: &str) {
+        self.headers.push((name.to_owned(), value.to_owned()));
+      }
+    }
+    let mut sink = VecHeaderSink { status: None, headers: Vec::new() };
+    prepared.apply_response_headers_to(&mut sink);
+    let (applied_status, hdrs) = (sink.status, sink.headers);
     assert!(
       applied_status == Some(201)
         && hdrs.iter().any(|(k, v)| k == "x-template-mode" && v == "prepared-stream")
@@ -5568,7 +5581,7 @@ async fn unified_template_ssr_headers_parity_and_sanitization_across_all_four_pa
     assert_eq!(hdrs.get("cache-control"), Some("no-store"), "{label} cache-control");
     let csp = hdrs.get("content-security-policy").expect("CSP header");
     let nonce = extract_csp_nonce(csp);
-    assert_eq!(csp, format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"), "{label} canonical CSP");
+    assert_eq!(csp, format!("script-src 'nonce-{nonce}' 'strict-dynamic'; style-src 'nonce-{nonce}' 'self'; object-src 'none'; base-uri 'none'"), "{label} canonical CSP");
     assert!(body.contains(&format!(r#"<script nonce="{nonce}" src="/app.js" async></script>"#)), "{label} nonce script in body");
     let links: Vec<&str> = hdrs.get_all("link").into_iter().collect();
     assert_eq!(links, vec!["</app.js>; rel=preload; as=script", "</mod.mjs>; rel=modulepreload"], "{label} link headers");
@@ -5615,7 +5628,7 @@ async fn unified_template_ssr_headers_parity_and_sanitization_across_all_four_pa
   let direct = cordis_server::Response::new();
   direct.set_html_with_nonce_and_links("<p>direct</p>", Some("bad\r\nnonce"), NoncePolicy::PerRequest, &["</ok.js>; rel=preload\r\nX-Smuggled: 1".to_owned()]);
   let data = direct.finalize();
-  assert_eq!(data.headers.get("content-security-policy"), Some("script-src 'none'; object-src 'none'; base-uri 'none'"));
+  assert_eq!(data.headers.get("content-security-policy"), Some("script-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'"));
   assert_eq!(data.headers.get("x-smuggled"), None);
   assert!(data.headers.get("link").is_some_and(|v| !v.contains('\r') && !v.contains('\n')));
   mctx.fiber().dispose().await.unwrap();

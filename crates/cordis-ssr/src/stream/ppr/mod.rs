@@ -7,13 +7,13 @@ use super::{
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
-  find_closing_tail_start_with_head, import_map_tag_len,
+  find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  limit_err, make_to, notify_prepare_err, require_script_nonce, resolve_import_map, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap,
-  validate_opt_nonce,
+  limit_err, make_to, notify_prepare_err, require_script_nonce, shell_timeout_to, slot_index, slot_set, stream_from_engine, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadShell, HeadState, Seg, TmplSink, WalkBudget, WalkMode, alloc_slot_id, emit_slot_marker, segs_bytes, walk_body_then_head, walk_with_sink},
-  write_import_map_tag,
 };
+#[cfg(feature = "json")]
+use super::{import_map_tag_len, resolve_import_map, write_import_map_tag};
 use crate::{
   error::SsrError,
   head::{HeadKeySet, LinkHeaderSet},
@@ -274,6 +274,7 @@ pub async fn prerender_with_options(mut html: Html, opts: &RenderOptions) -> Res
     static_bytes: 0,
     static_nonce_count: 0,
     has_error_fallback_script: false,
+    #[cfg(feature = "json")]
     import_map_pos: 0,
   };
   state.init_in_order_index();
@@ -285,7 +286,10 @@ fn splice_prelude_nonces(
   prelude: &str, offsets: &[usize], nonce: Option<&str>, import_map: Option<(usize, &str, Option<&str>)>, extra_cap: usize, max_bytes: Option<usize>,
 ) -> Result<String, SsrError> {
   let nonce_extra = nonce.map_or(0, |n| offsets.len().saturating_mul(n.len().saturating_add(9)));
+  #[cfg(feature = "json")]
   let map_extra = import_map.map_or(0, |(_, m, n)| import_map_tag_len(m, n));
+  #[cfg(not(feature = "json"))]
+  let map_extra = 0usize;
   check_max_bytes(prelude.len().saturating_add(nonce_extra).saturating_add(map_extra), max_bytes)?;
   let mut idx = 0;
   Ok(splice_slice_nonces(prelude, (0, prelude.len()), offsets, &mut idx, nonce, import_map, extra_cap))
@@ -300,9 +304,16 @@ fn splice_slice_nonces(
   }
   let sub = &offsets[*nonce_idx..seg_end_idx];
   *nonce_idx = seg_end_idx;
+  #[cfg(feature = "json")]
   let map_extra = import_map.map_or(0, |(_, m, n)| import_map_tag_len(m, n));
+  #[cfg(not(feature = "json"))]
+  let map_extra = {
+    let _ = import_map;
+    0usize
+  };
   let Some(n) = nonce.filter(|_| !sub.is_empty()) else {
     let mut out = String::with_capacity((end - start).saturating_add(map_extra).saturating_add(extra_cap));
+    #[cfg(feature = "json")]
     if let Some((pos, map, map_nonce)) = import_map {
       out.push_str(&src[start..pos]);
       write_import_map_tag(&mut out, map, map_nonce);
@@ -310,10 +321,13 @@ fn splice_slice_nonces(
     } else {
       out.push_str(&src[start..end]);
     }
+    #[cfg(not(feature = "json"))]
+    out.push_str(&src[start..end]);
     return out;
   };
   let mut out = String::with_capacity((end - start).saturating_add(sub.len().saturating_mul(n.len() + 9)).saturating_add(map_extra).saturating_add(extra_cap));
   let mut prev = start;
+  #[cfg(feature = "json")]
   if let Some((pos, map, map_nonce)) = import_map {
     let mut pending_map = Some((pos, map, map_nonce));
     for &off in sub {
@@ -352,6 +366,14 @@ fn splice_slice_nonces(
       out.push('"');
       prev = off;
     }
+  }
+  #[cfg(not(feature = "json"))]
+  for &off in sub {
+    out.push_str(&src[prev..off]);
+    out.push_str(" nonce=\"");
+    out.push_str(n);
+    out.push('"');
+    prev = off;
   }
   out.push_str(&src[prev..end]);
   out
@@ -461,12 +483,16 @@ impl StreamEngine {
       core.spawn(pending, None);
       return Ok(Self { core, mode: EngineMode::InOrder(io) });
     }
+    #[cfg(feature = "json")]
     let import_map = resolve_import_map(core.opts.has_import_map().then_some(&core.opts), nonce_ref).map(|(m, n)| (state.import_map_pos, m, n));
+    #[cfg(not(feature = "json"))]
+    let import_map = None;
     let boot = core.opts.has_tail_bootstrap().then_some(&core.opts);
     let open = Self::make_script_open(nonce_ref);
     let tail_len = if has_slots { 0 } else { state.tail.as_deref().map_or(0, str::len) };
     let extra = (if has_slots { open.len() + SWAP_RUNTIME_BODY.len() + 9 } else { 0 }) + tail_scripts_extra(has_island, boot, nonce_ref) + tail_len;
     let mut init = splice_prelude_nonces(&state.prelude, &state.nonce_offsets, nonce_ref, import_map, extra, core.opts.max_output_bytes)?;
+    #[cfg(feature = "json")]
     if import_map.is_some() {
       core.import_map_emitted = true;
     }

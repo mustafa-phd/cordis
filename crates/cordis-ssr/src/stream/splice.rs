@@ -5,12 +5,17 @@ use super::{
 };
 use crate::{
   error::SsrError,
-  escape::{escape_attr, escaped_script_json_len, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content, write_escaped_script_json},
+  escape::{escape_attr, write_attr, write_escaped_attr, write_escaped_attr_preserving_entities, write_escaped_script_content},
   head::{AttrCollectorMap, DEFAULT_MAX_HEAD_ELEMENTS},
   http::{allowlisted_preload_params, is_same_origin_path, is_valid_http_field_value},
-  response::{BootstrapScript, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions},
+  response::{BootstrapScript, DEFAULT_MAX_OUTPUT_BYTES, NoncePolicy, RenderOptions, is_valid_base64_token},
   sanitize::{AttrKind, classify_attr},
-  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, find_import_map_insert_pos, for_each_html_attr, leading_charset_meta_end},
+  scan::{Html5Op, Html5Scanner, Html5State, decode_entities, find_doc_markers, for_each_html_attr},
+};
+#[cfg(feature = "json")]
+use crate::{
+  escape::{escaped_script_json_len, write_escaped_script_json},
+  scan::{find_import_map_insert_pos, leading_charset_meta_end},
 };
 use cordis_integrity::ascii::push_u64;
 use std::{borrow::Cow, prelude::v1::*};
@@ -19,6 +24,7 @@ use std::{borrow::Cow, prelude::v1::*};
 fn non_empty_str(s: Option<&str>) -> Option<&str> {
   s.filter(|s| !s.is_empty())
 }
+#[cfg(feature = "json")]
 #[inline]
 fn non_empty_trimmed(s: Option<&str>) -> Option<&str> {
   s.map(str::trim).filter(|s| !s.is_empty())
@@ -28,19 +34,7 @@ fn canonical_crossorigin(co: &str) -> Option<&'static str> {
   allowlisted_preload_params(None, Some(co)).and_then(|(_, c)| c)
 }
 fn is_valid_sri_token(token: &str) -> bool {
-  let Some(b64) = token.strip_prefix("sha256-").or_else(|| token.strip_prefix("sha384-")).or_else(|| token.strip_prefix("sha512-")) else {
-    return false;
-  };
-  let b = b64.as_bytes();
-  if b.is_empty() || b.len() % 4 == 1 {
-    return false;
-  }
-  let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
-  if pad > 2 || (pad > 0 && b.len() % 4 != 0) {
-    return false;
-  }
-  let body = &b[..b.len() - pad];
-  !body.is_empty() && body.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_'))
+  token.strip_prefix("sha256-").or_else(|| token.strip_prefix("sha384-")).or_else(|| token.strip_prefix("sha512-")).is_some_and(|b64| is_valid_base64_token(b64, true))
 }
 fn is_valid_sri_integrity(s: &str) -> bool {
   if s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
@@ -55,6 +49,7 @@ fn is_valid_sri_integrity(s: &str) -> bool {
   }
   count > 0
 }
+#[cfg(feature = "json")]
 fn parse_hex4(b: &[u8]) -> Option<u16> {
   if b.len() < 4 {
     return None;
@@ -71,6 +66,7 @@ fn parse_hex4(b: &[u8]) -> Option<u16> {
   }
   Some(v)
 }
+#[cfg(feature = "json")]
 fn has_valid_json_depth_and_surrogates(s: &str) -> bool {
   let (b, mut i, mut depth, mut in_str) = (s.as_bytes(), 0usize, 0usize, false);
   while i < b.len() {
@@ -112,6 +108,7 @@ fn has_valid_json_depth_and_surrogates(s: &str) -> bool {
   }
   !in_str
 }
+#[cfg(feature = "json")]
 fn is_valid_json_object(s: &str) -> bool {
   struct JsonObjectVisitor;
   impl<'de> serde::de::Visitor<'de> for JsonObjectVisitor {
@@ -127,6 +124,9 @@ fn is_valid_json_object(s: &str) -> bool {
   let mut de = serde_json::Deserializer::from_str(s);
   serde::Deserializer::deserialize_map(&mut de, JsonObjectVisitor).is_ok() && de.end().is_ok() && has_valid_json_depth_and_surrogates(s)
 }
+#[cfg(feature = "json")]
+pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
+#[cfg(not(feature = "json"))]
 pub(super) type ImportMapSpec<'a> = Option<(&'a str, Option<&'a str>)>;
 pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str]) {
   out.push_str("<script");
@@ -135,14 +135,17 @@ pub(super) fn write_script(out: &mut String, nonce: Option<&str>, tail: &[&str])
   }
   out.extend(tail.iter().copied());
 }
+#[cfg(feature = "json")]
 #[inline]
 pub(super) fn resolve_import_map<'a>(opts: Option<&'a RenderOptions>, nonce: Option<&'a str>) -> ImportMapSpec<'a> {
   opts.and_then(|o| non_empty_trimmed(o.import_map.as_deref())).map(|m| (m, nonce))
 }
+#[cfg(feature = "json")]
 #[inline]
 pub(super) fn import_map_tag_len(map: &str, nonce: Option<&str>) -> usize {
   escaped_script_json_len(map).saturating_add(34).saturating_add(nonce.map_or(0, |n| n.len().saturating_add(9)))
 }
+#[cfg(feature = "json")]
 pub(super) fn write_import_map_tag(out: &mut String, map: &str, nonce: Option<&str>) {
   write_script(out, nonce, &[" type=\"importmap\">"]);
   write_escaped_script_json(map, out);
@@ -337,6 +340,7 @@ fn splice_html_tracked(s: &mut String, a: &AttrCollector, base: &mut usize, max:
 #[derive(Clone, Copy)]
 enum SpliceVal<'a> {
   Str(&'a str),
+  #[cfg(feature = "json")]
   ImportMap(&'a str, Option<&'a str>),
 }
 impl SpliceVal<'_> {
@@ -344,6 +348,7 @@ impl SpliceVal<'_> {
   fn len(self) -> usize {
     match self {
       Self::Str(s) => s.len(),
+      #[cfg(feature = "json")]
       Self::ImportMap(m, n) => import_map_tag_len(m, n),
     }
   }
@@ -363,6 +368,7 @@ fn write_splices_sorted(src: &str, splices: &[PendingSplice<'_>], out: &mut Stri
       out.push_str(&src[pos..sp.start]);
       match sp.val {
         SpliceVal::Str(rep) => out.push_str(rep),
+        #[cfg(feature = "json")]
         SpliceVal::ImportMap(map, nonce) => write_import_map_tag(out, map, nonce),
       }
       pos = sp.end;
@@ -390,12 +396,21 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
   mut post: String, mut head_html: String, attrs: &[AttrCollector; 2], import_map: ImportMapSpec<'_>, extra: usize, max_output_bytes: Option<usize>, track: &mut T,
 ) -> Result<(String, [bool; 2]), SsrError> {
   let markers = find_doc_markers(&post, !head_html.is_empty(), !attrs[0].entries.is_empty(), !attrs[1].entries.is_empty(), import_map.is_some());
-  let (head_pos, html_span, body_span, map_pos) = (markers.head_close, markers.html_span, markers.body_span, markers.import_map_pos);
-  let mut base = post.len().saturating_add(head_html.len()).saturating_add(import_map.map_or(0, |(m, n)| import_map_tag_len(m, n)));
+  let (head_pos, html_span, body_span) = (markers.head_close, markers.html_span, markers.body_span);
+  #[cfg(feature = "json")]
+  let map_pos = markers.import_map_pos;
+  #[cfg(feature = "json")]
+  let map_bytes = import_map.map_or(0, |(m, n)| import_map_tag_len(m, n));
+  #[cfg(not(feature = "json"))]
+  let map_bytes = 0usize;
+  let mut base = post.len().saturating_add(head_html.len()).saturating_add(map_bytes);
   let (html_rep, body_rep) = (splice_one(&post, html_span, &attrs[0], &mut base, max_output_bytes)?, splice_one(&post, body_span, &attrs[1], &mut base, max_output_bytes)?);
   let (mut splices, mut n) = ([PendingSplice { start: 0, end: 0, prio: 0, val: SpliceVal::Str(""), is_head: false }; 5], 0);
   if let Some(hp) = head_pos {
+    #[cfg(feature = "json")]
     let hsplit = if map_pos == Some(hp) { leading_charset_meta_end(&head_html) } else { 0 };
+    #[cfg(not(feature = "json"))]
+    let hsplit = 0usize;
     if hsplit > 0 {
       (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 0, val: SpliceVal::Str(&head_html[..hsplit]), is_head: true }, n + 1);
     }
@@ -403,6 +418,7 @@ fn apply_doc_splices_tracked<T: SpliceTrack>(
       (splices[n], n) = (PendingSplice { start: hp, end: hp, prio: 2, val: SpliceVal::Str(&head_html[hsplit..]), is_head: true }, n + 1);
     }
   }
+  #[cfg(feature = "json")]
   if let (Some(mp), Some((map, nonce))) = (map_pos, import_map) {
     (splices[n], n) = (PendingSplice { start: mp, end: mp, prio: 1, val: SpliceVal::ImportMap(map, nonce), is_head: false }, n + 1);
   }
@@ -457,13 +473,20 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
 ) -> Result<(String, [bool; 2]), SsrError> {
   let Some(mut p) = pre else { return apply_doc_splices_tracked(body, head_html, attrs, import_map, extra, max_output_bytes, track) };
   let close_len = close_tag.map_or(0, |t| t.len() + 3);
+  #[cfg(feature = "json")]
   let map_len = import_map.map_or(0, |(m, n)| import_map_tag_len(m, n));
+  #[cfg(not(feature = "json"))]
+  let map_len = {
+    let _ = saw_raw;
+    0usize
+  };
   let mut base = p.len().saturating_add(head_html.len()).saturating_add(close_len).saturating_add(map_len).saturating_add(body.len());
   let mut hs = splice_html_tracked(&mut p, &attrs[0], &mut base, max_output_bytes, |s, old, new| track.on_pre_splice(s, old, new))?;
   let body_splice = splice_one(&body, (!attrs[1].entries.is_empty()).then(|| find_doc_markers(&body, false, false, true, false).body_span).flatten(), &attrs[1], &mut base, max_output_bytes)?;
   if let Some((s, e, ref rep)) = body_splice {
     track.on_body_splice(s, e - s, rep.len());
   }
+  #[cfg(feature = "json")]
   let head_import_map = match import_map {
     Some((map, nonce)) if saw_raw => {
       let pos = find_import_map_insert_pos(&p);
@@ -481,12 +504,15 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
     }
     other => other,
   };
-  let head_map_pos = if head_import_map.is_some() { leading_charset_meta_end(&head_html) } else { 0 };
-  let head_map_len = if head_import_map.is_some() { map_len } else { 0 };
+  #[cfg(feature = "json")]
+  let (head_map_pos, head_map_len) = if head_import_map.is_some() { (leading_charset_meta_end(&head_html), map_len) } else { (0, 0) };
+  #[cfg(not(feature = "json"))]
+  let head_map_len = 0usize;
   let head_base = p.len();
   track.on_join_pre(head_base, head_base + head_html.len() + head_map_len + close_len);
   let (bs, (body_cut, body_rep_len)) = (body_splice.is_some(), body_splice.as_ref().map_or((0, 0), |(s, e, r)| (*e, s + r.len())));
   let mut res = finish_prefix_splice(body, body_cut, p, head_html.len() + close_len + head_map_len + body_rep_len, extra, |pre_body, out| {
+    #[cfg(feature = "json")]
     if let Some((map, nonce)) = head_import_map {
       out.push_str(&head_html[..head_map_pos]);
       write_import_map_tag(out, map, nonce);
@@ -494,6 +520,8 @@ pub(super) fn assemble_with_root_attrs_tracked<T: SpliceTrack>(
     } else {
       out.push_str(&head_html);
     }
+    #[cfg(not(feature = "json"))]
+    out.push_str(&head_html);
     if let Some(tag) = close_tag {
       out.extend(["</", tag, ">"]);
     }
@@ -526,6 +554,7 @@ pub(super) fn validate_bootstrap(opts: &RenderOptions) -> Result<(), SsrError> {
       return Err(SsrError::from(format!("invalid bootstrap script crossorigin: {co:?}")));
     }
   }
+  #[cfg(feature = "json")]
   if let Some(map) = non_empty_trimmed(opts.import_map.as_deref())
     && !is_valid_json_object(map)
   {
@@ -574,9 +603,14 @@ pub(super) fn assemble_sync_final(
   shell: HeadShell, head_html: String, body: String, attrs: &[AttrCollector; 2], has_island: bool, opts: Option<&RenderOptions>, saw_raw: bool,
 ) -> Result<String, SsrError> {
   let (nonce, policy, max_bytes) = opts.map_or((None, NoncePolicy::Disabled, Some(DEFAULT_MAX_OUTPUT_BYTES)), |o| (o.nonce.as_deref(), o.nonce_policy, o.max_output_bytes));
-  let map_opts = opts.filter(|o| o.has_import_map());
-  let map_nonce = if map_opts.is_some() { require_script_nonce(nonce, policy)? } else { nonce };
-  let import_map = resolve_import_map(map_opts, map_nonce);
+  #[cfg(feature = "json")]
+  let import_map = {
+    let map_opts = opts.filter(|o| o.has_import_map());
+    let map_nonce = if map_opts.is_some() { require_script_nonce(nonce, policy)? } else { nonce };
+    resolve_import_map(map_opts, map_nonce)
+  };
+  #[cfg(not(feature = "json"))]
+  let import_map = None;
   let boot = opts.filter(|o| o.has_tail_bootstrap());
   let extra = tail_scripts_extra(has_island, boot, nonce);
   let (mut html, _) = assemble_with_root_attrs(shell, head_html, body, attrs, (import_map, saw_raw, extra, max_bytes))?;
