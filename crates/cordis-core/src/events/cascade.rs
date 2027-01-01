@@ -260,8 +260,8 @@ impl Context {
                         }
                       }
                     }
-                    FastSlice::Two(_) | FastSlice::Many(_) => {
-                      let slice = fast.as_slice();
+                    FastSlice::Many(slice) => {
+                      let slice = slice.as_ref();
                       if slice.len() <= 64 {
                         let all_unscoped = lease.snap.all_unscoped();
                         let snap_ep = lease.snap.dispose_epoch();

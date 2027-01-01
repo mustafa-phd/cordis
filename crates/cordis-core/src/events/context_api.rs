@@ -47,7 +47,7 @@ macro_rules! impl_ctx_inspect {
 
 impl RootHandle {
   impl_ctx_inspect!(of_common);
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     trace_events() -> EventTraceSession => |s| s.ctx.inner.root.events.start_trace_session(s.ctx.inner.scope.clone());
     has_any_hooks() -> bool => |s| s.ctx.inner.root.events.live_hooks.load(Ordering::Acquire) > 0;
     has_hooks(name: &str) -> bool => |s| s.ctx.inner.root.events.has_any_for_hashed(hash_str_const(name), name, None, false, None);
@@ -55,6 +55,8 @@ impl RootHandle {
     event_names() -> Vec<String> => |s| s.ctx.inner.root.events.event_names(None, None);
     listeners(name: &str) -> Vec<ListenerInfo> => |s| s.ctx.inner.root.events.listeners(name, &s.ctx.inner.scope, false, None);
     all_listeners() -> Vec<ListenerInfo> => |s| s.ctx.inner.root.events.all_live_listeners(None, &s.ctx.inner.scope, false, true, None);
+  );
+  impl_ctx_fwd!(sync:
     remove_all_listeners(name: Option<&str>) -> usize => |s| s.ctx.inner.root.events.remove_all_listeners(name, &s.ctx.inner.scope, false, None);
     set_max_listeners_hook[F: Fn(&MaxListenersWarning) + Send + Sync + 'static](hook: F) -> () => |s| s.ctx.inner.root.events.max_listeners_hook.store(Some(Arc::new(Box::new(hook))));
     clear_max_listeners_hook() -> () => |s| s.ctx.inner.root.events.max_listeners_hook.store(None);
@@ -68,13 +70,12 @@ impl RootHandle {
 }
 impl Context {
   impl_ctx_inspect!(of_common);
-  impl_ctx_fwd!(sync:
+  impl_ctx_fwd!(must_use:
     has_hooks(name: &str) -> bool => |s| s.inner.root.events.has_any_for_hashed(hash_str_const(name), name, Some(&s.inner.scope), false, s.caller_fiber());
     listener_count(name: &str) -> usize => |s| s.inner.root.events.count_hashed(hash_str_const(name), name, Some(&s.inner.scope), s.caller_fiber());
     event_names() -> Vec<String> => |s| s.inner.root.events.event_names(Some(&s.inner.scope), s.caller_fiber());
     listeners(name: &str) -> Vec<ListenerInfo> => |s| s.inner.root.events.listeners(name, &s.inner.scope, true, s.caller_fiber());
     all_listeners() -> Vec<ListenerInfo> => |s| s.inner.root.events.all_live_listeners(None, &s.inner.scope, true, true, s.caller_fiber());
-    remove_all_listeners(name: Option<&str>) -> usize => |s| s.inner.root.events.remove_all_listeners(name, &s.inner.scope, true, s.caller_fiber());
     listener_priority(name: &str, handle: &Disposable) -> Option<i32> => |s| s.inner.root.events.listener_priority(name, handle);
     listener_priority_of[E: EventKey](handle: &Disposable) -> Option<i32> => |s| s.listener_priority(E::NAME, handle);
     event_trace_report() -> EventTraceReport => |s| s.inner.root.events.build_trace_report(None, &s.inner.scope, s.caller_fiber());
@@ -82,6 +83,10 @@ impl Context {
     is_event_tracing_enabled() -> bool => |s| s.inner.root.events.trace_active.load(Ordering::Acquire);
     max_listeners() -> usize => |s| s.inner.root.events.max_listeners.load(Ordering::Relaxed);
     has_event_listener_observer() -> bool => |s| s.inner.root.events.observer_active.load(Ordering::Acquire);
+    event_trace_limit() -> usize => |s| lock(&s.inner.root.events.trace_state).max_dispatches;
+  );
+  impl_ctx_fwd!(sync:
+    remove_all_listeners(name: Option<&str>) -> usize => |s| s.inner.root.events.remove_all_listeners(name, &s.inner.scope, true, s.caller_fiber());
     emit_traced[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> DispatchReport => |s| {
       let Some(_depth) = SyncDepthGuard::enter() else { return s.record_if_tracing(s.depth_limit_trace(E::NAME, EventListenerKind::Sync)) };
       let mut p = payload;
@@ -101,7 +106,6 @@ impl Context {
     on_new_listener[F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<NewListenerEvent, F>(l);
     on_remove_listener[F: Fn(&ListenerInfo) -> Result<(), CoreError> + Send + Sync + 'static](l: F) -> Result<Disposable, CoreError> => |s| s.on_default::<RemoveListenerEvent, F>(l);
     bail_traced[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { let (r, rep) = s.bail_inner::<true, E, R>(payload); (r, s.finish_traced_report(E::NAME, rep)) };
-    event_trace_limit() -> usize => |s| lock(&s.inner.root.events.trace_state).max_dispatches;
     emit_with[E: EventKey<Mode = SyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| if s.has_lazy::<E>(true) { s.emit::<E>(&make_payload()) } else { Ok(()) };
     emit_mut_with[E: EventKey<Mode = MutSyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => |s| if !s.has_lazy::<E>(true) { Ok(None) } else { let mut p = make_payload(); s.emit_mut::<E>(&mut p).map(|st| Some((p, st))) };
     bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> Result<Option<R>, CoreError> => |s| dispatch_traced!(&s.inner.root.events, &s.inner.scope, s.fiber().ancestor_ids(), |T| s.bail_inner::<T, E, R>(payload));

@@ -278,7 +278,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
         }
         FastSync::Two(pair) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
           let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
-          return Some(EventBus::run_fast_two::<false, _, _>(E::NAME, us, pair, &mut (), |f, _| f.call(payload), |_| false));
+          return Some(EventBus::run_fast_two(E::NAME, us, pair, |f| f.call(payload)));
         }
         FastSync::Many(slice) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
           return Some(EventBus::run_fast_sync_unscoped(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, slice, payload));
@@ -326,7 +326,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
   }
 }
 
-pub(super) struct MutSyncModeDispatch;
+struct MutSyncModeDispatch;
 impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   const KIND: EventListenerKind = EventListenerKind::MutSync;
   type Arg<'a> = &'a mut E::Payload;
@@ -334,16 +334,10 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut &mut E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = snap.fast.as_ref()?.downcast_ref::<FastMutSync<E::Payload>>()?;
     let mut state = (&mut **arg, EventControl::default());
-    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap) {
-      match fast {
-        FastSlice::One(f) => return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1)).map(|()| usize::from(state.1.is_propagation_stopped()))),
-        FastSlice::Two(pair) => {
-          let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
-          let res = EventBus::run_fast_two::<true, _, _>(E::NAME, us, pair, &mut state, |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped());
-          return Some(res.map(|_| usize::from(state.1.is_propagation_stopped())));
-        }
-        FastSlice::Many(_) => {}
-      }
+    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap)
+      && let FastSlice::One(f) = fast
+    {
+      return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1)).map(|()| usize::from(state.1.is_propagation_stopped())));
     }
     let ctx = FastDispatchCtx { name: E::NAME, snap, dispose_epoch: &shard.dispose_epoch, scope };
     let res = EventBus::run_fast_auto::<true, E::Payload, _, _>(ctx, fast.as_slice(), &mut state, |h, s| h.allows_payload(&*s.0), |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped());
@@ -397,26 +391,24 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  fn run_fast_two<const STOPPABLE: bool, F, S>(
-    name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[F; 2], state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<ErrMsg>, stopped: impl Fn(&S) -> bool,
-  ) -> Result<usize, Box<AggregateError>> {
+  fn run_fast_two<F>(name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[F; 2], mut call: impl FnMut(&F) -> Option<ErrMsg>) -> Result<usize, Box<AggregateError>> {
     let (mut errs, mut ran, mut second_started): (Option<Box<ErrList>>, usize, bool) = (None, 1, false);
     let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-      if let Some(err) = call(f0, state) {
+      if let Some(err) = call(f0) {
         Self::push_err(&mut errs, err);
       }
-      if (!STOPPABLE || !stopped(state)) && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
+      if us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1) {
         (second_started, ran) = (true, 2);
-        if let Some(err) = call(f1, state) {
+        if let Some(err) = call(f1) {
           Self::push_err(&mut errs, err);
         }
       }
     }));
     if let Err(p) = res {
       Self::push_err(&mut errs, CoreError::from_panic(p, name));
-      if !second_started && (!STOPPABLE || !stopped(state)) && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
+      if !second_started && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
         ran = 2;
-        match std::panic::catch_unwind(AssertUnwindSafe(|| call(f1, state))) {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| call(f1))) {
           Ok(Some(err)) => Self::push_err(&mut errs, err),
           Ok(None) => {}
           Err(p2) => Self::push_err(&mut errs, CoreError::from_panic(p2, name)),
