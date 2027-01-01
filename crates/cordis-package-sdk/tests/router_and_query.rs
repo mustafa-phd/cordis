@@ -223,7 +223,7 @@ fn from_request_extractors_and_router_route_typed() {
   struct BearerToken(String);
   impl FromRequest for BearerToken {
     type Error = ExtractError;
-    fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+    fn from_request(req: &Request, _params: &Params, _state: &()) -> Result<Self, Self::Error> {
       req.header_value("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(|t| Self(String::from(t))).ok_or_else(|| ExtractError::new(401, "missing bearer token"))
     }
   }
@@ -820,5 +820,230 @@ fn router_canonical_percent_encoding_acceptance_and_static_patterns() {
       let resp = interop_router.handle(Request::get(input));
       assert_eq!((resp.status, resp.body_text().unwrap()), (200, expected), "http interop for {input:?}");
     }
+  }
+}
+
+#[test]
+fn extensions_map_operations_clone_eq_and_map_body() {
+  use cordis_package_sdk::wasi_http::Extensions;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct UserId(u64);
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct Role(String);
+
+  let mut ext = Extensions::new();
+  assert!(ext.is_empty());
+  assert_eq!(ext.len(), 0);
+  assert!(!ext.contains::<UserId>());
+  assert_eq!(ext.get::<UserId>(), None);
+  assert!(ext.remove::<UserId>().is_none());
+
+  assert!(ext.insert(UserId(10)).is_none());
+  assert!(ext.insert(Role(String::from("admin"))).is_none());
+  assert!(!ext.is_empty());
+  assert_eq!(ext.len(), 2);
+  assert!(ext.contains::<UserId>());
+  assert_eq!(ext.get::<UserId>(), Some(&UserId(10)));
+  assert_eq!(ext.get::<Role>(), Some(&Role(String::from("admin"))));
+
+  // Overwriting returns previous value.
+  let prev = ext.insert(UserId(42)).expect("previous UserId");
+  assert_eq!(*prev, UserId(10));
+  assert_eq!(ext.get::<UserId>(), Some(&UserId(42)));
+  assert_eq!(ext.len(), 2);
+
+  // Cloning shares Rc handles in O(1) without affecting mutations on the original.
+  let cloned = ext.clone();
+  assert_eq!(cloned.get::<UserId>(), Some(&UserId(42)));
+  let removed = ext.remove::<UserId>().expect("removed UserId");
+  assert_eq!(*removed, UserId(42));
+  assert!(!ext.contains::<UserId>());
+  assert_eq!(ext.len(), 1);
+  assert_eq!(cloned.get::<UserId>(), Some(&UserId(42)));
+
+  // Debug formatting succeeds.
+  assert!(format!("{ext:?}").contains("Extensions"));
+
+  // Clear empties the map.
+  ext.clear();
+  assert!(ext.is_empty());
+  assert_eq!(ext.len(), 0);
+  assert_eq!(ext.get::<Role>(), None);
+
+  // Request PartialEq/Eq compares HTTP wire fields only, ignoring extensions.
+  let mut r1 = Request::get("/items").header("x-k", "v");
+  let r2 = Request::get("/items").header("x-k", "v");
+  r1.extensions_mut().insert(UserId(7));
+  assert_eq!(r1, r2);
+
+  // Request::map_body preserves extensions.
+  let mapped = r1.map_body(|b| b.len());
+  assert_eq!(mapped.body, 0);
+  assert_eq!(mapped.extensions().get::<UserId>(), Some(&UserId(7)));
+}
+
+#[test]
+fn router_with_state_from_ref_and_middleware_next_state() {
+  use cordis_package_sdk::wasi_http::{FromRef, State};
+
+  #[derive(Clone)]
+  struct DbConfig {
+    bucket: String,
+  }
+
+  #[derive(Clone)]
+  struct AuthConfig {
+    secret: String,
+  }
+
+  #[derive(Clone)]
+  struct AppState {
+    db: DbConfig,
+    auth: AuthConfig,
+  }
+
+  impl FromRef<AppState> for DbConfig {
+    fn from_ref(input: &AppState) -> Self {
+      input.db.clone()
+    }
+  }
+
+  impl FromRef<AppState> for AuthConfig {
+    fn from_ref(input: &AppState) -> Self {
+      input.auth.clone()
+    }
+  }
+
+  let state = AppState { db: DbConfig { bucket: String::from("users-kv") }, auth: AuthConfig { secret: String::from("s3cr3t") } };
+  let mut router = Router::with_state(state);
+  assert_eq!(router.state().db.bucket, "users-kv");
+
+  router
+    .middleware(|req, next| {
+      if req.path().starts_with("/private") && req.header_value("x-api-key") != Some(next.state().auth.secret.as_str()) {
+        return Response::unauthorized("bad api key");
+      }
+      next.run(req)
+    })
+    .route_typed(Method::Get, "/full", |State(app): State<AppState>| format!("{}:{}", app.db.bucket, app.auth.secret))
+    .route_typed(Method::Get, "/private/bucket", |mut db: State<DbConfig>| {
+      db.bucket.push_str(":ro");
+      db.bucket.clone()
+    });
+
+  let full = router.handle(Request::get("/full"));
+  assert_eq!((full.status, full.body_text().unwrap()), (200, "users-kv:s3cr3t"));
+
+  let denied = router.handle(Request::get("/private/bucket"));
+  assert_eq!((denied.status, denied.body_text().unwrap()), (401, "bad api key"));
+
+  let ok = router.handle(Request::get("/private/bucket").header("x-api-key", "s3cr3t"));
+  assert_eq!((ok.status, ok.body_text().unwrap()), (200, "users-kv:ro"));
+}
+
+#[test]
+fn request_extensions_extractor_option_overwrite_remove_and_missing_500() {
+  use cordis_package_sdk::wasi_http::Extension;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct AuthUser {
+    name: String,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  struct TraceId(u64);
+
+  let mut router = Router::new();
+  router
+    .middleware(|mut req, next| {
+      req.extensions_mut().insert(TraceId(1));
+      if let Some(user) = req.header_value("x-user").map(String::from) {
+        req.extensions_mut().insert(AuthUser { name: user });
+      }
+      next.run(req)
+    })
+    .middleware(|mut req, next| {
+      if req.header_value("x-override-trace") == Some("1") {
+        let prev = req.extensions_mut().insert(TraceId(99)).expect("previous TraceId");
+        assert_eq!(*prev, TraceId(1));
+      }
+      if req.header_value("x-drop-user") == Some("1") {
+        let removed = req.extensions_mut().remove::<AuthUser>().expect("AuthUser to remove");
+        assert_eq!(removed.name, "alice");
+      }
+      next.run(req)
+    })
+    .route_typed(Method::Get, "/protected", |(mut user, trace): (Extension<AuthUser>, Extension<TraceId>)| {
+      user.name.push('!');
+      format!("{}:{}", user.name, (*trace).0)
+    })
+    .route_typed(Method::Get, "/optional", |opt: Option<Extension<AuthUser>>| match opt {
+      Some(Extension(u)) => format!("user:{}", u.name),
+      None => String::from("anon"),
+    });
+
+  let ok = router.handle(Request::get("/protected").header("x-user", "alice"));
+  assert_eq!((ok.status, ok.body_text().unwrap()), (200, "alice!:1"));
+
+  let overwritten = router.handle(Request::get("/protected").header("x-user", "alice").header("x-override-trace", "1"));
+  assert_eq!((overwritten.status, overwritten.body_text().unwrap()), (200, "alice!:99"));
+
+  // Missing required extension returns HTTP 500 instead of panicking.
+  let missing = router.handle(Request::get("/protected"));
+  assert_eq!(missing.status, 500);
+  assert!(missing.body_text().unwrap().contains("missing request extension"));
+
+  // Removed extension in middleware also triggers HTTP 500 for required Extension<T>.
+  let dropped = router.handle(Request::get("/protected").header("x-user", "alice").header("x-drop-user", "1"));
+  assert_eq!(dropped.status, 500);
+
+  // Optional extension yields None when absent or removed.
+  assert_eq!(router.handle(Request::get("/optional")).body_text().unwrap(), "anon");
+  assert_eq!(router.handle(Request::get("/optional").header("x-user", "bob")).body_text().unwrap(), "user:bob");
+  assert_eq!(router.handle(Request::get("/optional").header("x-user", "alice").header("x-drop-user", "1")).body_text().unwrap(), "anon");
+}
+
+#[test]
+fn from_request_six_tuple_composition_and_http_interop() {
+  use cordis_package_sdk::Deserialize;
+  use cordis_package_sdk::wasi_http::{Extension, Path, Query, State};
+
+  #[derive(Clone)]
+  struct Env(&'static str);
+
+  #[derive(Clone)]
+  struct Actor(String);
+
+  #[derive(Deserialize)]
+  struct Q {
+    mode: String,
+  }
+
+  let mut router = Router::with_state(Env("prod"));
+  router
+    .middleware(|mut req, next| {
+      req.extensions_mut().insert(Actor(String::from("svc")));
+      next.run(req)
+    })
+    .route_typed(Method::Post, "/items/:id", |(State(env), Extension(actor), Path(id), Query(q), params, body): (State<Env>, Extension<Actor>, Path<u64>, Query<Q>, Params, String)| {
+      format!("{}|{}|{id}|{}|{}|{}", env.0, actor.0, q.mode, params.get("id").unwrap_or(""), body.as_ptr() as usize)
+    });
+
+  let payload = b"six-tuple-body".to_vec();
+  let ptr = payload.as_ptr() as usize;
+  let resp = router.handle(Request::post("/items/42?mode=fast").body(payload));
+  assert_eq!((resp.status, resp.body_text().unwrap()), (200, format!("prod|svc|42|fast|42|{ptr}").as_str()));
+
+  #[cfg(feature = "http")]
+  {
+    let std_req = http::Request::builder().method("GET").uri("https://example.com/hello?a=1").header("x-test", "1").body(b"hi".to_vec()).unwrap();
+    let mut sdk_req = Request::try_from(std_req).unwrap();
+    assert!(sdk_req.extensions().is_empty());
+    sdk_req.extensions_mut().insert(Actor(String::from("interop")));
+    assert_eq!(sdk_req.extensions().get::<Actor>().map(|a| a.0.as_str()), Some("interop"));
+    let back = http::Request::try_from(sdk_req).unwrap();
+    assert_eq!(back.uri(), "https://example.com/hello?a=1");
+    assert_eq!(back.body(), b"hi");
   }
 }

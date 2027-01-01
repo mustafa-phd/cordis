@@ -1,6 +1,6 @@
 //! Bidirectional conversions and [`IntoResponse`] implementations for the standard `http` crate.
 
-use super::{HttpError, HttpHeaders, IntoResponse, Method, Request, Response, Scheme};
+use super::{Extensions, HttpError, HttpHeaders, IntoResponse, Method, Request, Response, Scheme};
 use alloc::{format, string::String, vec::Vec};
 
 macro_rules! map_http_enum {
@@ -89,7 +89,7 @@ impl<B> TryFrom<::http::Request<B>> for Request<B> {
       None => String::from("/"),
     };
     let headers = headers_from_http_map(&parts.headers)?;
-    Ok(Self { method, path_with_query, scheme, authority, headers, body })
+    Ok(Self { method, path_with_query, scheme, authority, headers, body, extensions: Extensions::new() })
   }
 }
 

@@ -1,5 +1,6 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 mod error;
+mod extensions;
 mod extract;
 #[cfg(feature = "http")]
 mod http_interop;
@@ -17,9 +18,10 @@ use core::{fmt, str::Utf8Error};
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
+pub use extensions::Extensions;
 #[cfg(feature = "json")]
 pub use extract::DEFAULT_MAX_JSON_BODY_BYTES;
-pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, ExtractError, FromRequest, Path, Postcard, Query};
+pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Extension, ExtractError, FromRef, FromRequest, Path, Postcard, Query, State};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
 pub use router::{Next, Params, Router};
@@ -146,7 +148,7 @@ macro_rules! impl_http_body_methods {
     }
   };
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Request<B = Vec<u8>> {
   pub method: Method,
   pub path_with_query: String,
@@ -154,7 +156,19 @@ pub struct Request<B = Vec<u8>> {
   pub authority: Option<String>,
   pub headers: HttpHeaders,
   pub body: B,
+  pub extensions: Extensions,
 }
+impl<B: PartialEq> PartialEq for Request<B> {
+  fn eq(&self, other: &Self) -> bool {
+    self.method == other.method
+      && self.path_with_query == other.path_with_query
+      && self.scheme == other.scheme
+      && self.authority == other.authority
+      && self.headers == other.headers
+      && self.body == other.body
+  }
+}
+impl<B: Eq> Eq for Request<B> {}
 pub type StreamingRequest = Request<IncomingBodyStream>;
 #[cold]
 fn parse_request_target_slow(input: String) -> (Option<Scheme>, Option<String>, String) {
@@ -181,10 +195,18 @@ impl<B> Request<B> {
   pub fn with_body(method: Method, path_with_query: impl Into<String>, body: B) -> Self {
     let input = path_with_query.into();
     let (scheme, authority, path_with_query) = if input.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { parse_request_target_slow(input) } else { (None, None, input) };
-    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body }
+    Self { method, path_with_query, scheme, authority, headers: HttpHeaders::new(), body, extensions: Extensions::new() }
   }
   pub fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Request<B2> {
-    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body) }
+    Request { method: self.method, path_with_query: self.path_with_query, scheme: self.scheme, authority: self.authority, headers: self.headers, body: f(self.body), extensions: self.extensions }
+  }
+  #[inline]
+  pub fn extensions(&self) -> &Extensions {
+    &self.extensions
+  }
+  #[inline]
+  pub fn extensions_mut(&mut self) -> &mut Extensions {
+    &mut self.extensions
   }
   pub fn scheme(mut self, scheme: Scheme) -> Self {
     self.scheme = Some(scheme);
@@ -261,13 +283,13 @@ impl Request {
   /// Extracts a typed value implementing [`FromRequest`] from this request and matched [`Params`].
   #[inline]
   pub fn extract<T: FromRequest>(&self, params: &Params) -> Result<T, T::Error> {
-    T::from_request(self, params)
+    T::from_request(self, params, &())
   }
   /// Extracts a typed value implementing [`FromRequest`], taking ownership of the request and [`Params`]
   /// to avoid cloning request bodies or route parameters.
   #[inline]
   pub fn into_extract<T: FromRequest>(self, params: Params) -> Result<T, T::Error> {
-    T::from_request_owned(self, params)
+    T::from_request_owned(self, params, &())
   }
   /// Deserializes the JSON request body, rejecting payloads larger than `max_bytes` with [`HttpError::RequestBodyTooLarge`].
   #[cfg(feature = "json")]

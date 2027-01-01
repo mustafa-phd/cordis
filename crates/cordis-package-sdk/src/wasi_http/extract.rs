@@ -4,7 +4,10 @@
 use super::Json;
 use super::{IntoErrorResponse, IntoResponse, Params, Request, Response};
 use alloc::{format, string::String, vec::Vec};
-use core::fmt;
+use core::{
+  fmt,
+  ops::{Deref, DerefMut},
+};
 use serde::{
   Serialize,
   de::{
@@ -77,87 +80,147 @@ impl<T: Serialize> IntoResponse for Postcard<T> {
   }
 }
 
-/// Extracts a typed value from an incoming [`Request`] and matched route [`Params`].
-pub trait FromRequest: Sized {
+/// Derives a substate `Self` from a shared reference to router state `T`.
+pub trait FromRef<T> {
+  fn from_ref(input: &T) -> Self;
+}
+
+impl<T: Clone> FromRef<T> for T {
+  #[inline]
+  fn from_ref(input: &T) -> Self {
+    input.clone()
+  }
+}
+
+/// Extracts shared router state `T` derived from the router's state `S` via [`FromRef`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct State<T>(pub T);
+
+/// Extracts a cloned typed value `T` previously inserted into [`Request::extensions`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extension<T>(pub T);
+
+macro_rules! impl_wrapper_deref {
+  ($($ty:ident),+ $(,)?) => {
+    $(
+      impl<T> Deref for $ty<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+          &self.0
+        }
+      }
+      impl<T> DerefMut for $ty<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+          &mut self.0
+        }
+      }
+    )+
+  };
+}
+
+impl_wrapper_deref!(State, Extension);
+
+/// Extracts a typed value from an incoming [`Request`], matched route [`Params`], and router state `S`.
+pub trait FromRequest<S = ()>: Sized {
   type Error: IntoErrorResponse;
 
-  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error>;
+  fn from_request(req: &Request, params: &Params, state: &S) -> Result<Self, Self::Error>;
 
   /// Extracts a typed value taking ownership of `req` and `params` to avoid cloning
   /// request bodies or route parameters.
   #[inline]
-  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
-    Self::from_request(&req, &params)
+  fn from_request_owned(req: Request, params: Params, state: &S) -> Result<Self, Self::Error> {
+    Self::from_request(&req, &params, state)
   }
 }
 
-impl FromRequest for () {
+impl<S, T: FromRef<S>> FromRequest<S> for State<T> {
   type Error = ExtractError;
 
   #[inline]
-  fn from_request(_req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(_req: &Request, _params: &Params, state: &S) -> Result<Self, Self::Error> {
+    Ok(Self(T::from_ref(state)))
+  }
+}
+
+impl<S, T: Clone + 'static> FromRequest<S> for Extension<T> {
+  type Error = ExtractError;
+
+  #[inline]
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
+    req.extensions().get::<T>().cloned().map(Self).ok_or_else(|| ExtractError::new(500, format!("missing request extension `{}`", core::any::type_name::<T>())))
+  }
+}
+
+impl<S> FromRequest<S> for () {
+  type Error = ExtractError;
+
+  #[inline]
+  fn from_request(_req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(())
   }
 }
 
-impl FromRequest for Params {
+impl<S> FromRequest<S> for Params {
   type Error = ExtractError;
 
   #[inline]
-  fn from_request(_req: &Request, params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(_req: &Request, params: &Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(params.clone())
   }
 
   #[inline]
-  fn from_request_owned(_req: Request, params: Params) -> Result<Self, Self::Error> {
+  fn from_request_owned(_req: Request, params: Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(params)
   }
 }
 
-impl FromRequest for Request {
+impl<S> FromRequest<S> for Request {
   type Error = ExtractError;
 
   #[inline]
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(req.clone())
   }
 
   #[inline]
-  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(req)
   }
 }
 
-impl FromRequest for Vec<u8> {
+impl<S> FromRequest<S> for Vec<u8> {
   type Error = ExtractError;
 
   #[inline]
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(req.body.clone())
   }
 
   #[inline]
-  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(req.body)
   }
 }
 
-impl FromRequest for String {
+impl<S> FromRequest<S> for String {
   type Error = ExtractError;
 
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     req.text().map(String::from).map_err(|_| ExtractError::bad_request("invalid UTF-8 request body"))
   }
 
-  fn from_request_owned(req: Request, _params: Params) -> Result<Self, Self::Error> {
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
     String::from_utf8(req.body).map_err(|_| ExtractError::bad_request("invalid UTF-8 request body"))
   }
 }
 
-impl<T: DeserializeOwned> FromRequest for Postcard<T> {
+impl<S, T: DeserializeOwned> FromRequest<S> for Postcard<T> {
   type Error = ExtractError;
 
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     if req.body.len() > DEFAULT_MAX_POSTCARD_BODY_BYTES {
       return Err(ExtractError::new(413, format!("postcard request body exceeds limit of {DEFAULT_MAX_POSTCARD_BODY_BYTES} bytes")));
     }
@@ -165,19 +228,19 @@ impl<T: DeserializeOwned> FromRequest for Postcard<T> {
   }
 }
 
-impl<T: DeserializeOwned> FromRequest for Query<T> {
+impl<S, T: DeserializeOwned> FromRequest<S> for Query<T> {
   type Error = ExtractError;
 
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     let pairs = req.query_params();
     T::deserialize(QueryDeserializer(&pairs)).map(Self).map_err(|e| ExtractError::bad_request(format!("invalid query parameters: {e}")))
   }
 }
 
-impl<T: DeserializeOwned> FromRequest for Path<T> {
+impl<S, T: DeserializeOwned> FromRequest<S> for Path<T> {
   type Error = ExtractError;
 
-  fn from_request(_req: &Request, params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(_req: &Request, params: &Params, _state: &S) -> Result<Self, Self::Error> {
     T::deserialize(PathDeserializer(params)).map(Self).map_err(|e| ExtractError::bad_request(format!("invalid path parameters: {e}")))
   }
 }
@@ -342,10 +405,10 @@ impl<'de> de::Deserializer<'de> for PathDeserializer<'de> {
 }
 
 #[cfg(feature = "json")]
-impl<T: DeserializeOwned> FromRequest for Json<T> {
+impl<S, T: DeserializeOwned> FromRequest<S> for Json<T> {
   type Error = ExtractError;
 
-  fn from_request(req: &Request, _params: &Params) -> Result<Self, Self::Error> {
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
     if req.body.len() > DEFAULT_MAX_JSON_BODY_BYTES {
       return Err(ExtractError::new(413, format!("JSON request body exceeds limit of {DEFAULT_MAX_JSON_BODY_BYTES} bytes")));
     }
@@ -353,50 +416,42 @@ impl<T: DeserializeOwned> FromRequest for Json<T> {
   }
 }
 
-impl<T: FromRequest> FromRequest for Option<T> {
+impl<S, T: FromRequest<S>> FromRequest<S> for Option<T> {
   type Error = ExtractError;
 
   #[inline]
-  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
-    Ok(T::from_request(req, params).ok())
+  fn from_request(req: &Request, params: &Params, state: &S) -> Result<Self, Self::Error> {
+    Ok(T::from_request(req, params, state).ok())
   }
 
   #[inline]
-  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
-    Ok(T::from_request_owned(req, params).ok())
+  fn from_request_owned(req: Request, params: Params, state: &S) -> Result<Self, Self::Error> {
+    Ok(T::from_request_owned(req, params, state).ok())
   }
 }
 
-impl<A: FromRequest, B: FromRequest> FromRequest for (A, B) {
-  type Error = Response;
+macro_rules! impl_from_request_tuple {
+  ($($ty:ident => $var:ident),+; $last_ty:ident => $last_var:ident) => {
+    impl<S, $($ty: FromRequest<S>,)+ $last_ty: FromRequest<S>> FromRequest<S> for ($($ty,)+ $last_ty) {
+      type Error = Response;
 
-  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
-    let a = A::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    let b = B::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    Ok((a, b))
-  }
+      fn from_request(req: &Request, params: &Params, state: &S) -> Result<Self, Self::Error> {
+        $(let $var = $ty::from_request(req, params, state).map_err(IntoErrorResponse::into_error_response)?;)+
+        let $last_var = $last_ty::from_request(req, params, state).map_err(IntoErrorResponse::into_error_response)?;
+        Ok(($($var,)+ $last_var))
+      }
 
-  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
-    let a = A::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
-    let b = B::from_request_owned(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    Ok((a, b))
-  }
+      fn from_request_owned(req: Request, params: Params, state: &S) -> Result<Self, Self::Error> {
+        $(let $var = $ty::from_request(&req, &params, state).map_err(IntoErrorResponse::into_error_response)?;)+
+        let $last_var = $last_ty::from_request_owned(req, params, state).map_err(IntoErrorResponse::into_error_response)?;
+        Ok(($($var,)+ $last_var))
+      }
+    }
+  };
 }
 
-impl<A: FromRequest, B: FromRequest, C: FromRequest> FromRequest for (A, B, C) {
-  type Error = Response;
-
-  fn from_request(req: &Request, params: &Params) -> Result<Self, Self::Error> {
-    let a = A::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    let b = B::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    let c = C::from_request(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    Ok((a, b, c))
-  }
-
-  fn from_request_owned(req: Request, params: Params) -> Result<Self, Self::Error> {
-    let a = A::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
-    let b = B::from_request(&req, &params).map_err(IntoErrorResponse::into_error_response)?;
-    let c = C::from_request_owned(req, params).map_err(IntoErrorResponse::into_error_response)?;
-    Ok((a, b, c))
-  }
-}
+impl_from_request_tuple!(A => a; B => b);
+impl_from_request_tuple!(A => a, B => b; C => c);
+impl_from_request_tuple!(A => a, B => b, C => c; D => d);
+impl_from_request_tuple!(A => a, B => b, C => c, D => d; E => e);
+impl_from_request_tuple!(A => a, B => b, C => c, D => d, E => e; F => f);
