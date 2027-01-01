@@ -88,10 +88,40 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<i64> {
   Some(utc_minute_secs + i64::from(second.min(59)))
 }
 
-pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<(), IntegrityError> {
+pub(super) fn validate_rfc3339_timestamp(ts: &str, field: &'static str) -> Result<i64, IntegrityError> {
   check_bounded_str(ts.len(), MAX_SLSA_TIMESTAMP_BYTES, field, Some("SLSA metadata timestamp cannot be empty"))?;
-  if parse_rfc3339_unix_secs(ts).is_none() {
-    return Err(ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")));
+  parse_rfc3339_unix_secs(ts).ok_or_else(|| ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")))
+}
+
+pub(super) fn verify_timestamp_freshness(
+  timestamp: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
+) -> Result<(), IntegrityError> {
+  if min_unix_secs.is_none() && max_age_secs.is_none() {
+    return Ok(());
+  }
+  let Some(ts) = timestamp else {
+    return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
+  };
+  let Some(ts_secs) = parse_rfc3339_unix_secs(ts) else {
+    return Err(IntegrityError::PolicyViolation(format!("{policy_label} invalid {field_name} timestamp: {ts:?}")));
+  };
+  let ts_i128 = i128::from(ts_secs);
+  if let Some(min_secs) = min_unix_secs
+    && ts_i128 < i128::from(min_secs)
+  {
+    return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} precedes policy minimum {min_secs}")));
+  }
+  if let Some(max_age) = max_age_secs {
+    let Some(now) = now_unix_secs else {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} policy with max_age_secs requires verify_at with an explicit timestamp")));
+    };
+    if ts_i128 > i128::from(now) {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} is in the future relative to {now}")));
+    }
+    let oldest_allowed = i128::from(now.saturating_sub(max_age));
+    if ts_i128 < oldest_allowed {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {ts:?} exceeds max_age_secs {max_age} at {now}")));
+    }
   }
   Ok(())
 }
@@ -233,11 +263,12 @@ impl InTotoPredicate for SlsaProvenanceV1 {
       if let Some(inv_id) = meta.invocation_id.as_deref() {
         check_bounded_str(inv_id.len(), MAX_SLSA_INVOCATION_ID_BYTES, "SLSA metadata.invocationId bytes", Some("SLSA metadata.invocationId cannot be empty"))?;
       }
-      if let Some(started_on) = meta.started_on.as_deref() {
-        validate_rfc3339_timestamp(started_on, "SLSA metadata.startedOn")?;
-      }
-      if let Some(finished_on) = meta.finished_on.as_deref() {
-        validate_rfc3339_timestamp(finished_on, "SLSA metadata.finishedOn")?;
+      let started_secs = meta.started_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.startedOn")).transpose()?;
+      let finished_secs = meta.finished_on.as_deref().map(|ts| validate_rfc3339_timestamp(ts, "SLSA metadata.finishedOn")).transpose()?;
+      if let (Some(started), Some(finished)) = (started_secs, finished_secs)
+        && finished < started
+      {
+        return Err(ser_err(format!("SLSA metadata.finishedOn precedes startedOn: finished={finished}, started={started}")));
       }
     }
     for (list, label) in [
@@ -304,6 +335,9 @@ pub struct SlsaProvenancePolicy {
   pub required_dependency_digests: BTreeMap<String, BTreeMap<String, String>>,
   pub required_builder_versions: BTreeMap<String, String>,
   pub required_builder_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+  pub required_byproducts: BTreeMap<String, BTreeMap<String, String>>,
+  pub min_finished_on_unix_secs: Option<u64>,
+  pub max_age_secs: Option<u64>,
 }
 
 impl SlsaProvenancePolicy {
@@ -339,8 +373,19 @@ impl SlsaProvenancePolicy {
   pub fn require_builder_dependency_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
     (self.required_builder_dependencies.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
   }
+  pub fn require_byproduct_digest(mut self, uri: impl Into<String>, algorithm: impl Into<String>, hex_digest: impl Into<String>) -> Self {
+    (self.required_byproducts.entry(uri.into()).or_default().insert(algorithm.into(), hex_digest.into()), self).1
+  }
+  pub fn require_min_finished_on(mut self, unix_secs: u64) -> Self {
+    self.min_finished_on_unix_secs = Some(unix_secs);
+    self
+  }
+  pub fn with_max_age_secs(mut self, max_age_secs: u64) -> Self {
+    self.max_age_secs = Some(max_age_secs);
+    self
+  }
 
-  pub(super) fn verify_validated(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {
+  pub(super) fn verify_validated(&self, provenance: &SlsaProvenanceV1, now_unix_secs: Option<u64>) -> Result<(), IntegrityError> {
     if !self.allow_any_builder {
       if self.allowed_builders.is_empty() {
         return Err(IntegrityError::PolicyViolation("SLSA policy requires at least one allowed builder or explicit allow_any_builder".into()));
@@ -371,16 +416,33 @@ impl SlsaProvenancePolicy {
       let builder_deps_by_uri = index_descriptors_by_uri(&provenance.run_details.builder.builder_dependencies);
       verify_pinned_digests(&builder_deps_by_uri, &self.required_builder_dependencies, "builderDependencies")?;
     }
+    if !self.required_byproducts.is_empty() {
+      let byproducts_by_uri = index_descriptors_by_uri(&provenance.run_details.byproducts);
+      verify_pinned_digests(&byproducts_by_uri, &self.required_byproducts, "byproducts")?;
+    }
     for (key, expected) in &self.required_external_parameters {
       if provenance.build_definition.external_parameters.get(key) != Some(expected) {
         return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));
       }
     }
+    verify_timestamp_freshness(
+      provenance.run_details.metadata.as_ref().and_then(|m| m.finished_on.as_deref()),
+      self.min_finished_on_unix_secs,
+      self.max_age_secs,
+      now_unix_secs,
+      "SLSA",
+      "metadata.finishedOn",
+    )?;
     Ok(())
   }
 
   pub fn verify(&self, provenance: &SlsaProvenanceV1) -> Result<(), IntegrityError> {
     provenance.validate()?;
-    self.verify_validated(provenance)
+    self.verify_validated(provenance, None)
+  }
+
+  pub fn verify_at(&self, provenance: &SlsaProvenanceV1, now_unix_secs: u64) -> Result<(), IntegrityError> {
+    provenance.validate()?;
+    self.verify_validated(provenance, Some(now_unix_secs))
   }
 }

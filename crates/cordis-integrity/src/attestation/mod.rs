@@ -312,7 +312,7 @@ fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwn
 pub fn verify_slsa_provenance_v1_at(
   envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy,
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>), IntegrityError> {
-  let (signer_id, _, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
+  let (signer_id, _, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p, Some(now_unix_secs)))?;
   Ok((signer_id, stmt))
 }
 
@@ -362,7 +362,8 @@ pub fn anchor_verified_slsa_provenance<'a>(
   ledger: &'a mut crate::ledger::IntegrityLedger, envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64, subject_name: Option<&str>, artifact_bytes: &[u8],
   policy: &SlsaProvenancePolicy,
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, &'a crate::ledger::LedgerEntry), IntegrityError> {
-  let (signer_id, payload, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
+  let (signer_id, payload, stmt) =
+    verify_typed_attestation_with_payload(envelope, store, required_role, now_unix_secs, subject_name, artifact_bytes, |p| policy.verify_validated(p, Some(now_unix_secs)))?;
   Ok((signer_id, stmt, append_dsse_digest(ledger, envelope, &payload)?))
 }
 
@@ -452,7 +453,8 @@ pub fn verify_slsa_provenance_v1_with_log_inclusion(
   envelope: &DsseEnvelope, store: &TrustStore, required_role: KeyRoles, subject_name: Option<&str>, artifact_bytes: &[u8], policy: &SlsaProvenancePolicy, inclusion: &AttestationLogInclusion<'_>,
 ) -> Result<(Blake3Hash, InTotoStatement<SlsaProvenanceV1>, u64), IntegrityError> {
   let log_timestamp = verify_log_inclusion_timestamp(inclusion)?;
-  let (signer_id, payload, stmt) = verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |p| policy.verify_validated(p))?;
+  let (signer_id, payload, stmt) =
+    verify_typed_attestation_with_payload(envelope, store, required_role, log_timestamp, subject_name, artifact_bytes, |p| policy.verify_validated(p, Some(log_timestamp)))?;
   verify_inclusion_digest(inclusion, envelope, &payload)?;
   Ok((signer_id, stmt, log_timestamp))
 }

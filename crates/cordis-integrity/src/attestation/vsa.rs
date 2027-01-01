@@ -1,4 +1,4 @@
-use super::slsa::{index_descriptors_by_uri, parse_rfc3339_unix_secs, validate_rfc3339_timestamp, verify_pinned_digests, verify_required_versions};
+use super::slsa::{index_descriptors_by_uri, validate_rfc3339_timestamp, verify_pinned_digests, verify_required_versions, verify_timestamp_freshness};
 use super::{
   BoundedUniqueMapSeed, InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
   MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_TIMESTAMP_BYTES, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
@@ -275,32 +275,7 @@ impl SlsaVsaPolicy {
     {
       return Err(IntegrityError::PolicyViolation(format!("SLSA VSA slsaVersion mismatch: expected {expected_ver:?}, got {:?}", vsa.slsa_version)));
     }
-    if self.min_time_verified_unix_secs.is_some() || self.max_age_secs.is_some() {
-      let Some(ts) = vsa.time_verified.as_deref() else {
-        return Err(IntegrityError::PolicyViolation("SLSA VSA missing required timeVerified timestamp".into()));
-      };
-      let Some(verified_secs) = parse_rfc3339_unix_secs(ts) else {
-        return Err(IntegrityError::PolicyViolation(format!("SLSA VSA invalid timeVerified timestamp: {ts:?}")));
-      };
-      let verified = i128::from(verified_secs);
-      if let Some(min_secs) = self.min_time_verified_unix_secs
-        && verified < i128::from(min_secs)
-      {
-        return Err(IntegrityError::PolicyViolation(format!("SLSA VSA timeVerified {ts:?} precedes policy minimum {min_secs}")));
-      }
-      if let Some(max_age) = self.max_age_secs {
-        let Some(now) = now_unix_secs else {
-          return Err(IntegrityError::PolicyViolation("SLSA VSA policy with max_age_secs requires verify_at with an explicit timestamp".into()));
-        };
-        if verified > i128::from(now) {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA VSA timeVerified {ts:?} is in the future relative to {now}")));
-        }
-        let oldest_allowed = i128::from(now.saturating_sub(max_age));
-        if verified < oldest_allowed {
-          return Err(IntegrityError::PolicyViolation(format!("SLSA VSA timeVerified {ts:?} exceeds max_age_secs {max_age} at {now}")));
-        }
-      }
-    }
+    verify_timestamp_freshness(vsa.time_verified.as_deref(), self.min_time_verified_unix_secs, self.max_age_secs, now_unix_secs, "SLSA VSA", "timeVerified")?;
     Ok(())
   }
 
