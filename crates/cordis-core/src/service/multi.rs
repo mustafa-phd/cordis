@@ -14,10 +14,7 @@ use crate::{
 use std::{
   any::{Any, TypeId},
   future::Future,
-  sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
-  },
+  sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,8 +130,20 @@ impl MultiRegistry {
     _ = self.inner.remove_with(name, realm, id, MultiBucket::new);
   }
   #[inline(always)]
+  fn with_bucket<R>(&self, name: &str, realm: RealmId, f: impl FnOnce(&MultiBucket) -> R) -> Option<R> {
+    self.inner.with_bucket(name, realm, f)
+  }
+  #[inline(always)]
   fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<MultiBucket>> {
     self.inner.get_bucket(name, realm)
+  }
+}
+
+impl ServiceRegistryInner {
+  pub(crate) fn remove_multi(&self, name: &str, realm: RealmId, id: u64) {
+    if let Some(m) = self.multi.get() {
+      m.remove(name, realm, id);
+    }
   }
 }
 
@@ -156,20 +165,7 @@ impl Context {
     let entry = MultiEntry { id, priority, provider_is_root: fiber.is_root(), provider: fiber.clone(), type_id, slot, check };
     let reg = Arc::clone(&self.inner.root.services);
     reg.multi_registry().insert(Arc::clone(name), realm, entry);
-    let removed = Arc::new(AtomicBool::new(false));
-    let (r_cb, n_cb, rm_cb) = (Arc::clone(&reg), Arc::clone(name), Arc::clone(&removed));
-    self
-      .on_dispose(move || {
-        if !rm_cb.swap(true, Ordering::AcqRel) {
-          r_cb.multi_registry().remove(&n_cb, realm, id);
-        }
-        Ok(())
-      })
-      .inspect_err(|_| {
-        if !removed.swap(true, Ordering::AcqRel) {
-          reg.multi_registry().remove(name, realm, id);
-        }
-      })
+    fiber.attach_multi_service(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| reg.remove_multi(name, realm, id))
   }
   pub fn provide_multi<S: Service>(&self, value: Arc<S>) -> Result<Disposable, CoreError> {
     self.provide_multi_priority(value, 0)
@@ -203,6 +199,11 @@ impl Context {
   ) -> Result<Disposable, CoreError> {
     self.provide_multi_inner(&Arc::from(name.into()), TypeId::of::<T>(), MultiSource::Async(lifetime, box_async_factory(factory)), priority, None)
   }
+  #[inline(always)]
+  fn with_multi_bucket<R>(&self, name: &str, f: impl FnOnce(&MultiBucket) -> R) -> Result<Option<R>, CoreError> {
+    self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
+    Ok(self.inner.root.services.multi.get().and_then(|m| m.with_bucket(name, self.realm_id(name), f)))
+  }
   fn load_multi_bucket(&self, name: &str) -> Result<Option<Arc<MultiBucket>>, CoreError> {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
     Ok(self.inner.root.services.multi.get().and_then(|m| m.get_bucket(name, self.realm_id(name))))
@@ -231,12 +232,16 @@ impl Context {
     Ok(vals)
   }
   pub fn with_multi_services<S: Service, R>(&self, f: impl FnOnce(&[Arc<S>]) -> R) -> Result<R, CoreError> {
-    let Some(bucket) = self.load_multi_bucket(S::NAME)? else { return Ok(f(&[])) };
-    if let Some(slice) = bucket.fast_typed_slice::<S>() {
-      return Ok(f(slice));
+    let mut f = Some(f);
+    match self.with_multi_bucket(S::NAME, |b| b.fast_typed_slice::<S>().and_then(|s| f.take().map(|cb| cb(s))))? {
+      None => Ok((f.take().expect("closure available"))(&[])),
+      Some(Some(res)) => Ok(res),
+      Some(None) => {
+        let Some(bucket) = self.load_multi_bucket(S::NAME)? else { return Ok((f.take().expect("closure available"))(&[])) };
+        let vals = self.resolve_multi_sync::<S>(S::NAME, &bucket)?;
+        Ok((f.take().expect("closure available"))(&vals))
+      }
     }
-    let vals = self.resolve_multi_sync::<S>(S::NAME, &bucket)?;
-    Ok(f(&vals))
   }
   pub fn multi_services<S: Service>(&self) -> Result<Vec<Scoped<S>>, CoreError> {
     self.with_multi_services::<S, _>(|vals| vals.iter().map(|s| Scoped::from_direct(Arc::clone(s), self.clone())).collect())
@@ -261,14 +266,26 @@ impl Context {
     if S::HAS_CHECK {
       return self.with_multi_services::<S, _>(<[Arc<S>]>::len);
     }
-    let Some(bucket) = self.load_multi_bucket(S::NAME)? else { return Ok(0) };
-    if let Some(slice) = bucket.fast_typed_slice::<S>() {
-      return Ok(slice.len());
-    }
-    let tid = TypeId::of::<S>();
-    Ok(bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)).count())
+    Ok(
+      self
+        .with_multi_bucket(S::NAME, |bucket| {
+          if let Some(slice) = bucket.fast_typed_slice::<S>() {
+            return slice.len();
+          }
+          let tid = TypeId::of::<S>();
+          bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, &e.provider, self)).count()
+        })?
+        .unwrap_or(0),
+    )
   }
   pub fn multi_service_count_named(&self, name: &str) -> Result<usize, CoreError> {
+    match self.with_multi_bucket(name, |bucket| {
+      (!bucket.entries.iter().any(|e| e.check.is_some())).then(|| bucket.entries.iter().filter(|e| provider_visible_to(e.provider_is_root, &e.provider, self)).count())
+    })? {
+      None => return Ok(0),
+      Some(Some(count)) => return Ok(count),
+      Some(None) => {}
+    }
     let Some(bucket) = self.load_multi_bucket(name)? else { return Ok(0) };
     let svcs = &self.inner.root.services;
     let mut count = 0;

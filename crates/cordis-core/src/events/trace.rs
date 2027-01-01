@@ -6,10 +6,7 @@ use crate::{
 use std::{
   any::TypeId,
   panic::AssertUnwindSafe,
-  sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-  },
+  sync::{Arc, Mutex, atomic::Ordering},
   time::Duration,
 };
 
@@ -41,7 +38,8 @@ impl<'a> TraceAcc<'a> {
     enter[const TRACED: bool](h: &Arc<HookEntry>) -> Option<TraceSpan> => |s| TRACED.then(|| TraceSpan::start(&s.observer, h, s.event));
   );
   impl_ctx_fwd!(priv_mut:
-    check_skip[const TRACED: bool, P: 'static](h: &HookEntry, payload: &P, override_skip: Option<SkipReason>) -> bool => |s| h.check_eligible_for(s.scope, payload).err().or(override_skip).is_none_or(|r| (s.skip::<TRACED>(h, r), false).1);
+    check_eligible_or_skip[const TRACED: bool](h: &HookEntry, eligible: Result<(), SkipReason>, override_skip: Option<SkipReason>) -> bool => |s| eligible.err().or(override_skip).is_none_or(|r| (s.skip::<TRACED>(h, r), false).1);
+    check_skip[const TRACED: bool, P: 'static](h: &HookEntry, payload: &P, override_skip: Option<SkipReason>) -> bool => |s| s.check_eligible_or_skip::<TRACED>(h, h.check_eligible_for(s.scope, payload), override_skip);
     claim_capped_or_skip[const TRACED: bool](h: &Arc<HookEntry>, fired: &mut Vec<Arc<HookEntry>>) -> bool => |s| h.claim_capped(s.bus, fired).map_or_else(|r| (s.skip::<TRACED>(h, r), false).1, |()| true);
     push_called(tr: ListenerTrace, fp: IdPath) -> () => |s| { s.called.push(tr); s.called_fibers.push(fp); };
     push_skipped(sk: SkippedListener, fp: IdPath) -> () => |s| { s.skipped.push(sk); s.skipped_fibers.push(fp); };
@@ -81,11 +79,11 @@ impl<'a> TraceAcc<'a> {
     None
   }
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn prepare_entry<const TRACED: bool, const ALLOW_ASYNC_WILD: bool, E: EventKey>(
-    &mut self, h: &Arc<HookEntry>, payload: &E::Payload, once_list: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, override_skip: Option<SkipReason>, errors: &mut Vec<String>,
+  pub(super) fn prepare_entry_with<const TRACED: bool, const ALLOW_ASYNC_WILD: bool, E: EventKey>(
+    &mut self, h: &Arc<HookEntry>, eligible: Result<(), SkipReason>, once_list: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, override_skip: Option<SkipReason>, errors: &mut Vec<String>,
     extra_compat: impl FnOnce(&HookEntry) -> bool,
   ) -> bool {
-    if !self.check_skip::<TRACED, E::Payload>(h, payload, override_skip) {
+    if !self.check_eligible_or_skip::<TRACED>(h, eligible, override_skip) {
       return false;
     }
     let wb = h.handler.wild_bits();
@@ -97,6 +95,14 @@ impl<'a> TraceAcc<'a> {
       return false;
     }
     self.claim_capped_or_skip::<TRACED>(h, once_list)
+  }
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn prepare_entry<const TRACED: bool, const ALLOW_ASYNC_WILD: bool, E: EventKey>(
+    &mut self, h: &Arc<HookEntry>, payload: &E::Payload, once_list: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, override_skip: Option<SkipReason>, errors: &mut Vec<String>,
+    extra_compat: impl FnOnce(&HookEntry) -> bool,
+  ) -> bool {
+    let eligible = h.check_eligible_for(self.scope, payload);
+    self.prepare_entry_with::<TRACED, ALLOW_ASYNC_WILD, E>(h, eligible, once_list, expected, override_skip, errors, extra_compat)
   }
   pub(super) fn bail_prepare<'h, const TRACED: bool, E: EventKey, T: 'static, R>(
     &mut self, h: &'h Arc<HookEntry>, payload: &E::Payload, fired: &mut Vec<Arc<HookEntry>>, expected: EventListenerKind, out: &mut Result<Option<R>, crate::utils::CoreError>, prior_err: &mut bool,
@@ -120,9 +126,9 @@ impl EventBus {
     let mut st = lock(&self.trace_state);
     let was = st.active();
     st.sessions += 1;
-    let start_seq = st.next_seq();
+    let start = st.advance_epoch();
     (!was).then(|| self.sync_trace_flag(true));
-    EventTraceSession { bus: Arc::clone(self), start_seq: AtomicU64::new(start_seq), scope }
+    EventTraceSession { bus: Arc::clone(self), start: Mutex::new(start), scope }
   }
   #[cold]
   pub(super) fn record_skipped_trace(&self, event_hash: u64, event: &str, scope: &Scope, emitter: &IdPath, sync_only: bool) {
@@ -171,14 +177,15 @@ impl EventBus {
     if !st.active() {
       return;
     }
+    let epoch = st.epoch;
     if st.max_dispatches == 0 {
       let seq = st.next_seq();
-      st.record_drop(seq, scope.clone(), emitter.clone());
+      st.record_drop(seq, epoch, scope.clone(), emitter.clone());
       st.base_seq += 1;
     } else {
       let cap = st.max_dispatches - 1;
       st.trim_to(cap);
-      st.dispatches.push_back(TracedDispatch { scope: scope.clone(), emitter: emitter.clone(), report, called_fibers, skipped_fibers });
+      st.dispatches.push_back(TracedDispatch { epoch, scope: scope.clone(), emitter: emitter.clone(), report, called_fibers, skipped_fibers });
     }
   }
   pub(super) fn listener_priority(&self, name: &str, handle: &Disposable) -> Option<i32> {
@@ -216,10 +223,10 @@ impl EventBus {
     let stopped_by = report.stopped_by.filter(|id| called.iter().any(|c| c.id == *id));
     DispatchReport { event: report.event.clone(), called, skipped, stopped_by, total_duration: report.total_duration }
   }
-  pub(super) fn build_trace_report(&self, start_seq: Option<u64>, scope: &Scope, caller_fiber: Option<&IdPath>) -> EventTraceReport {
+  pub(super) fn build_trace_report(&self, start: Option<(u64, u64)>, scope: &Scope, caller_fiber: Option<&IdPath>) -> EventTraceReport {
     let (dispatches, dropped_dispatches): (Vec<DispatchReport>, u64) = {
       let st = lock(&self.trace_state);
-      let eff = start_seq.unwrap_or(st.manual_start_seq);
+      let (eff, eff_epoch) = start.unwrap_or((st.manual_start_seq, st.manual_start_epoch));
       let dispatches = st
         .dispatches
         .iter()
@@ -230,7 +237,7 @@ impl EventBus {
           Some(cf) => Self::filter_dispatch_report(&td.report, &td.called_fibers, &td.skipped_fibers, cf),
         })
         .collect();
-      (dispatches, st.dropped_for(eff, scope, caller_fiber))
+      (dispatches, st.dropped_for(eff, eff_epoch, scope, caller_fiber))
     };
     let (mut called, mut skipped, mut orphaned_events, mut orphaned_seen, mut called_ids, mut total_duration) =
       (Vec::new(), Vec::new(), Vec::new(), FastSet::default(), FastSet::default(), Duration::ZERO);

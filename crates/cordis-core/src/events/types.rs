@@ -21,7 +21,7 @@ use std::{
   future::Future,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Weak,
+    Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -45,6 +45,9 @@ pub(super) const MAX_WILDCARD_SEGMENTS: usize = 64;
 pub(super) const MAX_WILDCARD_MULTI_SEGMENTS: usize = 16;
 pub(super) const STATE_DEAD: usize = 0;
 pub(super) const STATE_UNBOUNDED: usize = usize::MAX;
+pub(super) const META_ANNOUNCED: u8 = 1 << 0;
+pub(super) const META_LIVE: u8 = 1 << 1;
+pub(super) const META_DISPOSED: u8 = 1 << 2;
 const DEFAULT_MAX_TRACE_DISPATCHES: usize = 4096;
 const MAX_DROPPED_TRACE_LOG: usize = 4096;
 const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
@@ -155,10 +158,17 @@ impl SyncDepthGuard {
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
     Self::with_tls_depth(f, || {
       on_limit();
       Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]))
+    })
+  }
+  #[inline(always)]
+  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+    Self::with_tls_depth(f, || {
+      on_limit();
+      Err(Box::new(EventBus::make_agg_err(name, vec![Self::depth_err(name)])))
     })
   }
   #[inline(always)]
@@ -271,6 +281,9 @@ pub(crate) struct Scope(pub(super) IdPath);
 impl Scope {
   pub(crate) fn child(&self) -> Self {
     Self(self.0.push(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)))
+  }
+  pub(super) fn parent(&self) -> Self {
+    Self(self.0.parent())
   }
   pub(super) fn hears(&self, target: &Self) -> bool {
     let (a, b): (&[u64], &[u64]) = (&self.0, &target.0);
@@ -592,13 +605,13 @@ impl EventTraceReport {
 
 pub struct EventTraceSession {
   pub(super) bus: Arc<EventBus>,
-  pub(super) start_seq: AtomicU64,
+  pub(super) start: Mutex<(u64, u64)>,
   pub(super) scope: Scope,
 }
 impl EventTraceSession {
   impl_ctx_fwd!(sync:
-    report() -> EventTraceReport => |s| s.bus.build_trace_report(Some(s.start_seq.load(Ordering::Acquire)), &s.scope, None);
-    clear() -> () => |s| s.start_seq.store(lock(&s.bus.trace_state).next_seq(), Ordering::Release);
+    report() -> EventTraceReport => |s| { let start = *lock(&s.start); s.bus.build_trace_report(Some(start), &s.scope, None) };
+    clear() -> () => |s| { let next = lock(&s.bus.trace_state).advance_epoch(); *lock(&s.start) = next; };
   );
   pub fn finish(self) -> EventTraceReport {
     self.report()
@@ -611,9 +624,10 @@ impl Drop for EventTraceSession {
     (!st.active()).then(|| (self.bus.sync_trace_flag(false), st.reset_buf()));
   }
 }
-impl_debug! { EventTraceSession: |s, f| f.debug_struct("EventTraceSession").field("start_seq", &s.start_seq.load(Ordering::Relaxed)).finish(); }
+impl_debug! { EventTraceSession: |s, f| f.debug_struct("EventTraceSession").field("start_seq", &lock(&s.start).0).finish(); }
 
 pub(super) struct TracedDispatch {
+  pub(super) epoch: u64,
   pub(super) scope: Scope,
   pub(super) emitter: IdPath,
   pub(super) report: DispatchReport,
@@ -623,6 +637,7 @@ pub(super) struct TracedDispatch {
 
 pub(super) struct DroppedTrace {
   pub(super) seq: u64,
+  pub(super) epoch: u64,
   pub(super) scope: Scope,
   pub(super) emitter: IdPath,
 }
@@ -631,13 +646,15 @@ pub(super) struct TracerState {
   pub(super) manual_enabled: bool,
   pub(super) sessions: usize,
   pub(super) base_seq: u64,
+  pub(super) epoch: u64,
+  pub(super) last_epoch_seq: u64,
   pub(super) manual_start_seq: u64,
+  pub(super) manual_start_epoch: u64,
   pub(super) max_dispatches: usize,
   pub(super) dispatches: VecDeque<TracedDispatch>,
   pub(super) dropped_log: VecDeque<DroppedTrace>,
-  pub(super) overflow_by_origin: FastMap<(Scope, IdPath), (u64, u64)>,
-  pub(super) overflow_untracked: u64,
-  pub(super) overflow_untracked_max_seq: u64,
+  pub(super) overflow_by_origin: FastMap<(u64, Scope, IdPath), u64>,
+  pub(super) overflow_by_parent: FastMap<(u64, Scope), u64>,
 }
 impl Default for TracerState {
   fn default() -> Self {
@@ -645,13 +662,15 @@ impl Default for TracerState {
       manual_enabled: false,
       sessions: 0,
       base_seq: 0,
+      epoch: 0,
+      last_epoch_seq: 0,
       manual_start_seq: 0,
+      manual_start_epoch: 0,
       max_dispatches: DEFAULT_MAX_TRACE_DISPATCHES,
       dispatches: VecDeque::new(),
       dropped_log: VecDeque::new(),
       overflow_by_origin: FastMap::default(),
-      overflow_untracked: 0,
-      overflow_untracked_max_seq: 0,
+      overflow_by_parent: FastMap::default(),
     }
   }
 }
@@ -660,24 +679,37 @@ impl TracerState {
     active() -> bool => |s| s.manual_enabled || s.sessions > 0;
     next_seq() -> u64 => |s| s.base_seq + s.dispatches.len() as u64;
   );
-  pub(super) fn record_drop(&mut self, seq: u64, scope: Scope, emitter: IdPath) {
+  pub(super) fn advance_epoch(&mut self) -> (u64, u64) {
+    let seq = self.next_seq();
+    if seq > self.last_epoch_seq {
+      self.epoch = self.epoch.wrapping_add(1);
+      self.last_epoch_seq = seq;
+    }
+    (seq, self.epoch)
+  }
+  pub(super) fn record_drop(&mut self, seq: u64, epoch: u64, scope: Scope, emitter: IdPath) {
     if self.dropped_log.len() >= MAX_DROPPED_TRACE_LOG
       && let Some(old) = self.dropped_log.pop_front()
     {
-      let key = (old.scope, old.emitter);
-      if let Some((count, max_seq)) = self.overflow_by_origin.get_mut(&key) {
+      let key = (old.epoch, old.scope, old.emitter);
+      if let Some(count) = self.overflow_by_origin.get_mut(&key) {
         *count += 1;
-        *max_seq = (*max_seq).max(old.seq);
       } else if self.overflow_by_origin.len() < MAX_DROPPED_TRACE_ORIGINS {
-        self.overflow_by_origin.insert(key, (1, old.seq));
+        self.overflow_by_origin.insert(key, 1);
       } else {
-        self.overflow_untracked += 1;
-        self.overflow_untracked_max_seq = self.overflow_untracked_max_seq.max(old.seq);
+        let parent_key = (key.0, key.1.parent());
+        if let Some(count) = self.overflow_by_parent.get_mut(&parent_key) {
+          *count += 1;
+        } else if self.overflow_by_parent.len() < MAX_DROPPED_TRACE_ORIGINS {
+          self.overflow_by_parent.insert(parent_key, 1);
+        } else {
+          *self.overflow_by_parent.entry((key.0, Scope::default())).or_insert(0) += 1;
+        }
       }
     }
-    self.dropped_log.push_back(DroppedTrace { seq, scope, emitter });
+    self.dropped_log.push_back(DroppedTrace { seq, epoch, scope, emitter });
   }
-  pub(super) fn dropped_for(&self, eff: u64, scope: &Scope, caller_fiber: Option<&IdPath>) -> u64 {
+  pub(super) fn dropped_for(&self, eff: u64, eff_epoch: u64, scope: &Scope, caller_fiber: Option<&IdPath>) -> u64 {
     if self.base_seq <= eff {
       return 0;
     }
@@ -689,11 +721,11 @@ impl TracerState {
     let mut count = self.dropped_log.range(start..).filter(|d| scope.hears(&d.scope) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(&d.emitter))).count() as u64;
     if !self.overflow_by_origin.is_empty() {
       count = count.saturating_add(
-        self.overflow_by_origin.iter().filter(|((s, emitter), (_, max_seq))| *max_seq >= eff && scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &(n, _))| n).sum(),
+        self.overflow_by_origin.iter().filter(|((ep, s, emitter), _)| *ep >= eff_epoch && scope.hears(s) && caller_fiber.is_none_or(|cf| cf.is_ancestor_of(emitter))).map(|(_, &n)| n).sum(),
       );
     }
-    if self.overflow_untracked > 0 && self.overflow_untracked_max_seq >= eff {
-      count = count.saturating_add(self.overflow_untracked);
+    if !self.overflow_by_parent.is_empty() {
+      count = count.saturating_add(self.overflow_by_parent.iter().filter(|((ep, s), _)| *ep >= eff_epoch && scope.hears(s)).map(|(_, &n)| n).sum());
     }
     count.min(max_in_window)
   }
@@ -703,18 +735,17 @@ impl TracerState {
       if let Some(td) = self.dispatches.pop_front() {
         let seq = self.base_seq;
         self.base_seq += 1;
-        self.record_drop(seq, td.scope, td.emitter);
+        self.record_drop(seq, td.epoch, td.scope, td.emitter);
       }
     }
   }
   pub(super) fn reset_buf(&mut self) {
-    let next = self.next_seq();
-    (self.base_seq, self.manual_start_seq) = (next, next);
+    let (next, ep) = self.advance_epoch();
+    (self.base_seq, self.manual_start_seq, self.manual_start_epoch) = (next, next, ep);
     self.dispatches.clear();
     self.dropped_log.clear();
     self.overflow_by_origin.clear();
-    self.overflow_untracked = 0;
-    self.overflow_untracked_max_seq = 0;
+    self.overflow_by_parent.clear();
   }
 }
 

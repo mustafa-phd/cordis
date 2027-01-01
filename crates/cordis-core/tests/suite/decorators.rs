@@ -544,3 +544,62 @@ async fn failed_decorator_disposal_never_leaves_stale_wrapper_published() {
   assert_eq!(root.service::<MsgService>().unwrap().0, "base");
   assert_eq!(root.with_service::<MsgService, _>(|s| s.0.clone()).unwrap(), "base");
 }
+
+#[tokio::test]
+async fn arcswap_multi_service_and_decorator_disposal_idempotency_partial_removal_and_recomposition() {
+  #[derive(Debug, PartialEq, Eq)]
+  struct TagSvc(u32);
+  impl Service for TagSvc {
+    const NAME: &'static str = "arcswap-tag-svc";
+    type Metadata = ();
+  }
+
+  let root = RootHandle::new();
+
+  // 1. Multi-service partial removal reuses keys and keeps remaining entries intact; disposal is idempotent.
+  let m1 = root.provide_multi_priority(Arc::new(TagSvc(1)), 1).unwrap();
+  let m2 = root.provide_multi_priority(Arc::new(TagSvc(2)), 2).unwrap();
+  let m3 = root.provide_multi_priority(Arc::new(TagSvc(3)), 3).unwrap();
+  assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 3);
+  assert_eq!(root.with_multi_services::<TagSvc, _>(|s| s.iter().map(|v| v.0).collect::<Vec<_>>()).unwrap(), vec![1, 2, 3]);
+
+  m2.dispose_sync().unwrap();
+  m2.dispose_sync().unwrap(); // idempotent
+  assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 2);
+  assert_eq!(root.with_multi_services::<TagSvc, _>(|s| s.iter().map(|v| v.0).collect::<Vec<_>>()).unwrap(), vec![1, 3]);
+
+  // 2. Scoped child fiber multi-service + decorator cleanup via dedicated sync InternalDisposer.
+  let _base = root.provide(Arc::new(TagSvc(10))).unwrap();
+  let f = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_multi_priority(Arc::new(TagSvc(4)), 4)?;
+        ctx.decorate::<TagSvc, _>(|prev, _| Ok(Arc::new(TagSvc(prev.0 + 100))))?;
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("scoped-multi-dec"),
+    )
+    .unwrap();
+  root.flush().await;
+  assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 3);
+  assert_eq!(root.service::<TagSvc>().unwrap().0, 110);
+
+  // Disposing the fiber removes both multi-service and decorator and recomposes the eager slot back to 10.
+  f.dispose().await.unwrap();
+  assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 2);
+  assert_eq!(root.service::<TagSvc>().unwrap().0, 10);
+
+  // 3. Direct decorator partial removal + idempotent dispose_sync + eager recomposition.
+  let d1 = root.decorate_priority::<TagSvc, _>(1, |prev, _| Ok(Arc::new(TagSvc(prev.0 + 1)))).unwrap();
+  let d2 = root.decorate_priority::<TagSvc, _>(2, |prev, _| Ok(Arc::new(TagSvc(prev.0 * 2)))).unwrap();
+  assert_eq!(root.service::<TagSvc>().unwrap().0, 22);
+  d1.dispose_sync().unwrap();
+  d1.dispose_sync().unwrap(); // idempotent
+  assert_eq!(root.service::<TagSvc>().unwrap().0, 20);
+  d2.dispose_sync().unwrap();
+  assert_eq!(root.service::<TagSvc>().unwrap().0, 10);
+
+  m1.dispose_sync().unwrap();
+  m3.dispose_sync().unwrap();
+  assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 0);
+}

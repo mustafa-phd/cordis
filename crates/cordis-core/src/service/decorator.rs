@@ -17,7 +17,7 @@ use std::{
   any::{Any, type_name},
   sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
   },
 };
 
@@ -75,11 +75,15 @@ impl DecoratorRegistry {
     self.inner.remove_with(name, realm, id, |list| self.build_bucket(list))
   }
   #[inline(always)]
+  fn with_bucket<R>(&self, name: &str, realm: RealmId, f: impl FnOnce(&DecoratorBucket) -> R) -> Option<R> {
+    self.inner.with_bucket(name, realm, f)
+  }
+  #[inline(always)]
   fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
     self.inner.get_bucket(name, realm)
   }
   pub(super) fn inspect_info(&self, name: &str, realm: RealmId) -> Vec<ServiceDecoratorInfo> {
-    self.get_bucket(name, realm).map_or_else(Vec::new, |b| b.entries.iter().map(|e| ServiceDecoratorInfo { fiber_id: e.fiber_id, priority: e.priority }).collect())
+    self.with_bucket(name, realm, |b| b.entries.iter().map(|e| ServiceDecoratorInfo { fiber_id: e.fiber_id, priority: e.priority }).collect()).unwrap_or_default()
   }
 }
 
@@ -104,7 +108,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn decorator_version(&self, name: &str, realm: RealmId) -> u64 {
-    self.snapshot_decorators(name, realm).map_or(0, |b| b.version)
+    self.decorators.get().and_then(|reg| reg.with_bucket(name, realm, |b| b.version)).unwrap_or(0)
   }
   pub(super) fn compose_for_slot(&self, name: &str, realm: RealmId, base: AnyArc) -> Result<(AnyArc, u64), CoreError> {
     match self.snapshot_decorators(name, realm) {
@@ -224,6 +228,21 @@ impl ServiceRegistryInner {
       return Ok(SlotPresence::EagerUpdated);
     }
   }
+  pub(crate) fn dispose_decorator(&self, ctx: &Context, name: &str, realm: RealmId, id: u64) -> Result<(), CoreError> {
+    if self.decorator_registry().remove(name, realm, id) {
+      match self.recompose_eager_slot(name, realm, true) {
+        Ok(SlotPresence::Absent) => {}
+        Ok(_) => self.notify_service_change(ctx, name, realm),
+        Err((err, invalidated)) => {
+          if invalidated {
+            self.notify_service_change(ctx, name, realm);
+          }
+          return Err(err);
+        }
+      }
+    }
+    Ok(())
+  }
 }
 
 fn box_decorator<T: Any + Send + Sync + 'static, F: Fn(Arc<T>, &Context) -> Result<Arc<T>, CoreError> + Send + Sync + 'static>(name: Arc<str>, f: F) -> Arc<DecoratorFn> {
@@ -252,29 +271,11 @@ impl Context {
         return Err(err);
       }
     };
-    let removed = Arc::new(AtomicBool::new(false));
-    let (r_cb, n_cb, rm_cb, ctx_cb) = (Arc::clone(&reg), Arc::clone(name), Arc::clone(&removed), self.clone());
-    let disp = self
-      .on_dispose(move || {
-        if !rm_cb.swap(true, Ordering::AcqRel) && r_cb.decorator_registry().remove(&n_cb, realm, id) {
-          match r_cb.recompose_eager_slot(&n_cb, realm, true) {
-            Ok(SlotPresence::Absent) => {}
-            Ok(_) => r_cb.notify_service_change(&ctx_cb, &n_cb, realm),
-            Err((err, invalidated)) => {
-              if invalidated {
-                r_cb.notify_service_change(&ctx_cb, &n_cb, realm);
-              }
-              return Err(err);
-            }
-          }
-        }
-        Ok(())
-      })
-      .inspect_err(|_| {
-        if !removed.swap(true, Ordering::AcqRel) && reg.decorator_registry().remove(name, realm, id) && matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
-          reg.notify_service_change(self, name, realm);
-        }
-      })?;
+    let disp = fiber.attach_decorator(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| {
+      if reg.decorator_registry().remove(name, realm, id) && matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
+        reg.notify_service_change(self, name, realm);
+      }
+    })?;
     if presence != SlotPresence::Absent {
       reg.notify_service_change(self, name, realm);
     }

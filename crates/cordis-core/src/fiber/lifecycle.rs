@@ -1,5 +1,5 @@
 use super::{
-  disposable::{DeferredCleanup, Disposable, DisposerFn, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
+  disposable::{DeferredCleanup, Disposable, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
   state::{DisposableSlot, DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, ParentDisposer, release_combined_lease_backrefs},
 };
 use crate::{
@@ -141,7 +141,7 @@ impl Fiber {
       let d = read(&self.inner.data);
       self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
       drop(d);
-      let is_async = !matches!(disposer, InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. });
+      let is_async = !disposer.is_sync();
       let disp = Disposable { entry: EffectEntry::mk(is_async, Vec::new(), Some(disposer), Some(label), None, None) };
       if let Err(err) = store.attach_disposable(disp.clone(), true) {
         self.cleanup_detached_entry(&disp.entry);
@@ -440,7 +440,7 @@ impl Fiber {
   }
   #[inline]
   fn push_internal_disposable(&self, d: &mut FiberData, disposer: InternalDisposer, label: Option<EffectLabel>) -> Disposable {
-    let (ow, mut out, is_async) = (Some(Arc::downgrade(&self.inner)), None, !matches!(disposer, InternalDisposer::User(DisposerFn::Sync(_)) | InternalDisposer::EventHook { .. }));
+    let (ow, mut out, is_async) = (Some(Arc::downgrade(&self.inner)), None, !disposer.is_sync());
     d.disposables.push_back_with(|key| {
       let e = EffectEntry::mk(is_async, Vec::new(), Some(disposer), label, ow, Some(key));
       out = Some(Arc::clone(&e));
