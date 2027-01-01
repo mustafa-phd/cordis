@@ -71,7 +71,7 @@ pub(crate) struct HookEntry {
   pub(super) abort_sub: OnceLock<Box<Mutex<Option<AbortSubscription>>>>,
   pub(super) scope: Scope,
   pub(super) fiber_path: Option<IdPath>,
-  pub(super) fiber_name: OnceLock<Arc<str>>,
+  pub(super) fiber_name: Option<Arc<str>>,
   pub(super) label: Option<Arc<str>>,
   pub(super) payload_ty: TypeId,
   pub(super) payload_name: &'static str,
@@ -98,7 +98,7 @@ macro_rules! hook_meta {
 }
 impl HookEntry {
   impl_ctx_fwd!(priv:
-    fiber_name_str() -> &str => |s| if s.fiber_id == 0 { "root" } else { s.fiber_name.get_or_init(|| Arc::from(format!("fiber#{}", s.fiber_id))) };
+    fiber_name_str() -> &str => |s| s.fiber_name.as_deref().unwrap_or("root");
     matches(scope: &Scope) -> bool => |s| s.global || s.scope.hears(scope);
     clone_fiber_path() -> IdPath => |s| s.fiber_path.clone().unwrap_or_else(|| IdPath::from(s.fiber_id));
     is_eligible(scope: Option<&Scope>) -> bool => |s| scope.map_or_else(|| s.is_alive(), |sc| s.check_eligible(sc).is_ok());

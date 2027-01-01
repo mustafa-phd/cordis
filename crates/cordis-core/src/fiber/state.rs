@@ -101,6 +101,11 @@ pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)
 pub(super) type ChildLeaseCleanup = (Weak<dyn Any + Send + Sync>, Box<dyn FnOnce() + Send + Sync>);
 pub(super) type CombinedLeaseBackrefs = Vec<ChildLeaseCleanup>;
 
+#[inline]
+pub(super) fn valid_fiber_name(name: Option<&str>) -> Option<&str> {
+  name.filter(|n| !n.is_empty() && *n != "apply")
+}
+
 pub(super) fn release_combined_lease_backrefs(backrefs: CombinedLeaseBackrefs) {
   for (_, cleanup) in backrefs {
     cleanup();
@@ -239,7 +244,7 @@ impl FiberData {
     };
     CleanupParts { signal, tasks_cancel, disposables: std::mem::take(&mut self.disposables), provisions, reserved_provisions, combined_leases }
   }
-  fn provision_keys(&self) -> Vec<(String, RealmId)> {
+  pub(super) fn provision_keys(&self) -> Vec<(String, RealmId)> {
     self.cold.as_deref().map_or_else(Vec::new, |c| {
       c.provisions
         .values()
@@ -316,7 +321,7 @@ impl Fiber {
   #[allow(clippy::too_many_arguments)]
   fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, ancestor_ids: IdPath, options: FiberOptions, data: FiberData) -> Self {
     let unattached = derived_root.is_some();
-    let has_explicit_name = AtomicBool::new(data.runtime.as_deref().is_some_and(|r| r.name.is_some()));
+    let has_explicit_name = AtomicBool::new(data.runtime.as_deref().is_some_and(|r| valid_fiber_name(r.name.as_deref()).is_some()));
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy(), unattached)), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tasks_notify, settle_notify, data) = (OnceLock::new(), OnceLock::new(), RwLock::new(data));
@@ -391,18 +396,22 @@ impl Fiber {
   pub(crate) fn ancestor_ids(&self) -> &IdPath {
     &self.inner.ancestor_ids
   }
-  fn fiber_name(&self, d: &FiberData) -> String {
-    if self.inner.is_root { "root".to_owned() } else { d.runtime.as_deref().and_then(|r| r.name.as_deref()).map_or_else(|| format!("fiber#{}", self.inner.id), str::to_owned) }
-  }
   pub fn name(&self) -> String {
-    if self.inner.is_root { "root".to_owned() } else { self.fiber_name(&read(&self.inner.data)) }
+    self.inherited_name().map_or_else(|| "root".to_owned(), |n| n.as_ref().to_owned())
   }
   #[inline]
-  pub(crate) fn explicit_name(&self) -> Option<Arc<str>> {
-    if self.inner.is_root || !self.inner.has_explicit_name.load(Ordering::Acquire) {
-      return None;
+  pub(crate) fn inherited_name(&self) -> Option<Arc<str>> {
+    let mut cur = self;
+    while !cur.inner.is_root {
+      if cur.inner.has_explicit_name.load(Ordering::Acquire)
+        && let Some(name) = read(&cur.inner.data).runtime.as_deref().and_then(|r| valid_fiber_name(r.name.as_deref())).map(Arc::from)
+      {
+        return Some(name);
+      }
+      let Some(parent) = cur.inner.parent.as_ref() else { break };
+      cur = parent.fiber();
     }
-    read(&self.inner.data).runtime.as_deref().and_then(|r| r.name.as_ref().map(Arc::from))
+    None
   }
   pub fn parent(&self) -> Option<Fiber> {
     self.inner.parent.as_ref().map(|p| p.fiber().clone())
@@ -539,7 +548,8 @@ impl Fiber {
     let snap = {
       let d = read(&self.inner.data);
       if d.runtime.as_ref().is_some_and(|rt| !rt.provide.is_empty() && !rt.provide.iter().any(|p| p == name)) {
-        return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", self.fiber_name(&d))));
+        drop(d);
+        return Err(CoreError::custom(format!("component `{}` attempted to provide undeclared service `{name}`", self.name())));
       }
       let Some(inject) = d.inject.as_ref().filter(|i| !i.is_empty()).cloned() else {
         return Ok(());
@@ -600,9 +610,8 @@ impl Fiber {
   #[inline]
   pub(crate) fn inspect_info(&self) -> (FiberInfo, Vec<DependencyEdge>) {
     let snapshot = self.snapshot();
-    let (name, inject, mut provisions, bound_deps, ctx) = {
+    let (inject, mut provisions, bound_deps, ctx) = {
       let d = read(&self.inner.data);
-      let name = self.fiber_name(&d);
       let mut provs: Vec<String> = d.runtime.as_deref().map_or_else(Vec::new, |r| r.provide.clone());
       let mut deps = Vec::new();
       if let Some(c) = d.cold.as_deref() {
@@ -612,8 +621,9 @@ impl Fiber {
           deps.push((edge_name.to_owned(), edge_realm, provider_id));
         }
       }
-      (name, d.inject.clone(), provs, deps, d.ctx.clone())
+      (d.inject.clone(), provs, deps, d.ctx.clone())
     };
+    let name = self.name();
     provisions.sort_unstable();
     provisions.dedup();
     let (mut required, mut optional, mut edges) = (Vec::new(), Vec::new(), Vec::new());

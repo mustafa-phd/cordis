@@ -1,12 +1,12 @@
 use super::{
   disposable::{DeferredCleanup, Disposable, EffectEntry, EffectOutput, InternalDisposer, SyncMode, UpdateHookFn, in_active_apply},
-  state::{DisposableSlot, DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, ParentDisposer, release_combined_lease_backrefs},
+  state::{DisposableSlot, DisposedCleanup, Fiber, FiberData, FiberSnapshot, FiberState, ParentDisposer, release_combined_lease_backrefs, valid_fiber_name},
 };
 use crate::{
   component::ComponentRuntime,
   context::Context,
   events::AsyncNext,
-  reflect::{Inject, RealmId, empty_inject},
+  reflect::{Inject, RealmId, declared_provisions, empty_inject},
   service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, Key, RealmMap,
@@ -829,7 +829,7 @@ impl Fiber {
         return;
       }
       d.has_provider_entry |= !runtime.provide.is_empty();
-      self.inner.has_explicit_name.store(runtime.name.is_some(), Ordering::Release);
+      self.inner.has_explicit_name.store(valid_fiber_name(runtime.name.as_deref()).is_some(), Ordering::Release);
       let (stale, stale_reserved) = d.cold.as_deref_mut().map_or_else(|| (Vec::new(), Vec::new()), |c| (std::mem::take(&mut c.contender_keys), std::mem::take(&mut c.reserved_provisions)));
       (d.runtime.replace(Arc::clone(runtime)), std::mem::replace(&mut d.inject, (!inject.is_empty()).then_some(inject)), stale, stale_reserved)
     };
@@ -853,6 +853,55 @@ impl Fiber {
       return self.unregister_providers_and_watchers(&runtime.provide, true, Some(&base), Some(&new_inject));
     }
     _ = self.restart();
+  }
+  pub fn set_inject(&self, inject: impl Into<Inject>) -> Result<(), CoreError> {
+    if self.is_derived_root_expired() {
+      self.mark_derived_root_disposed();
+      return Err(CoreError::Disposed);
+    }
+    if self.inner.is_root || self.is_derived_root() {
+      return Err(CoreError::custom("cannot call set_inject on a root fiber"));
+    }
+    let new_inject = Arc::new(inject.into());
+    let (base, provs) = {
+      let d = read(&self.inner.data);
+      if d.disposed {
+        return Err(CoreError::Disposed);
+      }
+      let ctx = d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation));
+      let mut provs = d.provision_keys();
+      if let Some(rt) = &d.runtime {
+        provs.extend(declared_provisions(&ctx, &rt.provide));
+      }
+      (ctx, provs)
+    };
+    if !new_inject.is_empty() && !provs.is_empty() {
+      self.inner.root.components.detect_cycle_for(self.id(), &self.name(), &base, &new_inject, &provs)?;
+    }
+    let old_inject = {
+      let mut d = write(&self.inner.data);
+      if d.disposed {
+        return Err(CoreError::Disposed);
+      }
+      std::mem::replace(&mut d.inject, (!new_inject.is_empty()).then(|| Arc::clone(&new_inject)))
+    };
+    self.inner.root.bump_adm_structural();
+    let empty = empty_inject();
+    self.inner.root.services.update_watchers(self, &base, old_inject.as_deref().unwrap_or(&empty), &new_inject);
+    let mut disposed = false;
+    self.poke_and_notify(|d| {
+      disposed = d.disposed;
+      if disposed || d.failure().is_some() {
+        return false;
+      }
+      d.needs_reeval = true;
+      true
+    });
+    if disposed {
+      self.inner.root.services.update_watchers(self, &base, &new_inject, &Inject::empty());
+      return Err(CoreError::Disposed);
+    }
+    Ok(())
   }
   pub async fn settle(&self) -> FiberSnapshot {
     if let Some(fut) = self.take_inline_driver() {

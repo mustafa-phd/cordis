@@ -483,6 +483,9 @@ impl Fiber {
       let (action, wake) = {
         let mut d = write(&self.inner.data);
         (after_update && self.inner.is_root).then(|| d.needs_reeval = false);
+        if d.failure().is_some() {
+          d.needs_reeval = false;
+        }
         let action = match (d.needs_restart || (!self.inner.is_root && d.disposed && d.state != FiberState::Disposed), !self.inner.is_root && d.disposed, !after_update && d.has_pending_update()) {
           (true, _, _) => 0u8,
           (_, true, _) => 4,
@@ -638,8 +641,12 @@ impl Fiber {
     }
     let changed = {
       let d = read(&self.inner.data);
-      res.iter().any(|(n, r, c)| d.cold.as_deref().and_then(|co| co.dependencies.get(n, *r)).is_none_or(|cur| cur.ids() != c.ids()))
-        || d.cold.as_deref().map_or(!opt_ids.is_empty(), |co| co.optional_ids != opt_ids)
+      let deps = d.cold.as_deref().map(|co| &co.dependencies);
+      res.iter().any(|(n, r, c)| deps.and_then(|m| m.get(n, *r)).is_none_or(|cur| cur.ids() != c.ids()))
+        || opt_resolved.iter().any(|(n, o)| match o {
+          Some((on, r, c)) => deps.and_then(|m| m.get(on, *r)).is_none_or(|cur| cur.ids() != c.ids()),
+          None => deps.is_some_and(|m| m.get(n.as_str(), base.realm_id(n)).is_some()),
+        })
     };
     if changed {
       match self.unload_cleanup().await {
@@ -652,6 +659,9 @@ impl Fiber {
         let mut d = write(&self.inner.data);
         if let Some(c) = d.cold.as_deref_mut() {
           retain_deps(&mut c.dependencies);
+          c.optional_ids = opt_ids;
+        } else if !opt_ids.is_empty() {
+          d.cold_mut().optional_ids = opt_ids;
         }
         d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active)
       });
