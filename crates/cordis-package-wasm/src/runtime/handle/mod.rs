@@ -515,7 +515,7 @@ impl WasmPluginHandle {
     self.check_payload_size(stage, || Cow::Borrowed(label_str), message.encoded_byte_len(), max)?;
     if let Some(ref topic) = message.topic {
       crate::stores::validate_messaging_topic(topic).map_err(|msg| WasmHostError::GuestError(msg).with_context(self.call_err_ctx(stage, label_str)))?;
-      if !self.host.factory.spec.capabilities.allowed_messaging_topics.contains(topic) {
+      if !self.host.factory.spec.capabilities.allowed_messaging_topics().is_allowed(topic) {
         let msg =
           crate::runtime::capability::format_capability_denial_with_source(Some(&self.plugin_name), "messaging topic", topic, "allowed_messaging_topics", self.host.factory.spec.capability_source);
         return Err(WasmHostError::CapabilityDenied(msg).with_context(self.call_err_ctx(stage, label_str)));

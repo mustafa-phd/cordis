@@ -24,6 +24,8 @@ mod runtime;
 #[cfg(all(any(feature = "bridges", feature = "wasi-cloud"), not(target_arch = "wasm32")))]
 mod stores;
 #[cfg(feature = "host")]
+pub(crate) mod topic_trie;
+#[cfg(feature = "host")]
 pub mod wasm_policy;
 pub mod wire;
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
@@ -47,8 +49,8 @@ pub(crate) fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host {
   pub use crate::runtime::{
-    CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
-    format_capability_denial_with_source,
+    CapabilitySource, MessagingTopicMatcher, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcService, WasmStoreState, Wire,
+    format_capability_denial, format_capability_denial_with_source,
   };
 }
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
@@ -72,8 +74,7 @@ pub mod loader {
     BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobStore, BlobWriteStream, BrokerMessage, BrokerRequestOptions,
     DEFAULT_MAX_BLOB_CONTAINER_BYTES, DEFAULT_MAX_BLOB_CONTAINERS, DEFAULT_MAX_BLOB_IN_FLIGHT_STREAMS, DEFAULT_MAX_BLOB_NAME_BYTES, DEFAULT_MAX_BLOB_OBJECT_BYTES,
     DEFAULT_MAX_BLOB_OBJECTS_PER_CONTAINER, DEFAULT_MAX_BLOB_TOTAL_BYTES, DEFAULT_MAX_BLOB_TOTAL_OBJECTS, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES,
-    DEFAULT_MAX_MESSAGING_TOPIC_BYTES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, FsBlobBackend, MemoryBlobBackend, MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError,
-    MessagingSubscription, validate_blob_name, validate_messaging_topic,
+    DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, FsBlobBackend, MemoryBlobBackend, MemoryMessagingBackend, MessagingBackend, MessagingBroker, MessagingError, MessagingSubscription, validate_blob_name,
   };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef, KvStore, PostcardWalBackend, VariablesStore};
@@ -96,5 +97,7 @@ pub use manifest::signature;
 pub use manifest::*;
 #[cfg(feature = "host")]
 pub use signature::*;
+#[cfg(feature = "host")]
+pub use topic_trie::{DEFAULT_MAX_MESSAGING_TOPIC_BYTES, validate_messaging_topic, validate_messaging_topic_pattern};
 #[cfg(feature = "host")]
 pub use wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path, strip_query_and_fragment};

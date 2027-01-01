@@ -320,7 +320,10 @@ impl WasmRpcCallerContext {
     self.check_set("blob container", container, "allowed_blob_containers", |c| &c.allowed_blob_containers)
   }
   pub fn check_messaging_topic(&self, topic: &str) -> Result<(), String> {
-    self.check_set("messaging topic", topic, "allowed_messaging_topics", |c| &c.allowed_messaging_topics)
+    if self.capabilities.as_deref().is_some_and(|c| !c.allowed_messaging_topics().is_allowed(topic)) {
+      return Err(self.deny("messaging topic", topic, "allowed_messaging_topics"));
+    }
+    Ok(())
   }
   #[inline]
   pub fn is_variable_allowed(&self, k: &str) -> bool {
@@ -365,6 +368,10 @@ impl WasmRpcCallerContext {
     Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).allowed_outbound_hosts = v;
     self
   }
+  pub fn with_allowed_messaging_topics(mut self, v: Arc<super::capability::MessagingTopicMatcher>) -> Self {
+    Arc::make_mut(self.capabilities.get_or_insert_with(|| Arc::new(WasmCapabilitySet::deny_all()))).allowed_messaging_topics = v;
+    self
+  }
 }
 macro_rules! caller_cap_setters {
   ($($fn:ident => $field:ident);+ $(;)?) => {
@@ -376,7 +383,7 @@ macro_rules! caller_cap_setters {
     }
   };
 }
-caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; with_allowed_messaging_topics => allowed_messaging_topics; }
+caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; }
 macro_rules! caller_limit_getters {
   ($($field:ident: $ty:ty),+ $(,)?) => {
     impl WasmRpcCallerContext { $(pub fn $field(&self) -> $ty { self.limits.$field })+ }

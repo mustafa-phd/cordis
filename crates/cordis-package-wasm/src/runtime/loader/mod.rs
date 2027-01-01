@@ -288,6 +288,11 @@ impl WasmPluginLoader {
     *caps = std::mem::take(caps).with_allowed_outbound_hosts(h)?;
     Ok(self)
   }
+  pub fn with_allowed_messaging_topics<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, topics: I) -> Result<Self, WasmHostError> {
+    let caps = self.capability_ceiling.as_allowlist_mut();
+    *caps = std::mem::take(caps).with_allowed_messaging_topics(topics)?;
+    Ok(self)
+  }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
     self.fs_root = Some(Arc::from(validate_fs_root(&root.into())?));
     Ok(self)
@@ -410,9 +415,7 @@ macro_rules! loader_cap_builders {
     }
   };
 }
-loader_cap_builders!(
-  with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers, with_allowed_messaging_topics
-);
+loader_cap_builders!(with_allowed_inject, with_allowed_events, with_allowed_env, with_allowed_kv_stores, with_allowed_variables, with_allowed_provides, with_allowed_blob_containers);
 impl WasmPluginLoader {
   fn verify_manifest_signature_with_store(
     &self, trust_store: &TrustStore, m: &WasmPluginManifest, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest_digest: Blake3Hash,
