@@ -89,6 +89,52 @@ fn has_route_host_acl(state: &ServerState) -> bool {
   }
 }
 
+#[cfg(feature = "acl")]
+pub(crate) struct EntryHostCheck {
+  state: Arc<ServerState>,
+  snap: Arc<DispatchSnapshot>,
+  req: Request,
+  is_options_star: bool,
+  has_route_host_acl: bool,
+}
+
+#[cfg(feature = "acl")]
+impl EntryHostCheck {
+  #[inline]
+  pub(crate) fn req(&self) -> &Request {
+    &self.req
+  }
+
+  #[inline]
+  pub(crate) fn is_options_star(&self) -> bool {
+    self.is_options_star
+  }
+
+  #[inline]
+  pub(crate) fn has_route_host_acl(&self) -> bool {
+    self.has_route_host_acl
+  }
+
+  #[inline]
+  pub(crate) fn route_override_allows_host(&self, pred: impl Fn(&cordis_http::HostPatternSet) -> bool) -> bool {
+    route_override_allows_host(&self.state, &self.snap, &self.req, pred)
+  }
+}
+
+#[cfg(feature = "acl")]
+fn route_override_allows_host(state: &ServerState, snap: &DispatchSnapshot, req: &Request, pred: impl Fn(&cordis_http::HostPatternSet) -> bool) -> bool {
+  let check_entry = |entry: &RouteEntry| entry.desc.compiled_allowed_hosts().is_some_and(&pred);
+  let allowed = match snap.routes.lookup(req.method(), req.path(), true) {
+    RouteLookup::Single(entry, _) => check_entry(entry) || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e)),
+    RouteLookup::Matched(list) => list.iter().any(|(_, e, _)| check_entry(e)) || snap.routes.other_methods_for_path(req.method(), req.path()).iter().any(|(_, e, _)| check_entry(e)),
+    RouteLookup::OtherMethods(list) => list.iter().any(|(_, e, _)| check_entry(e)),
+    RouteLookup::MethodNotAllowed(_) | RouteLookup::NotFound => false,
+  };
+  allowed
+    || (state.flags.has_fallbacks.load(Ordering::Acquire)
+      && snap.fallbacks.index.match_longest_first(req.path()).filter_map(|id| snap.fallbacks.items.get(&id)).any(|fb| fb.0.compiled_allowed_hosts().is_some_and(&pred)))
+}
+
 #[inline]
 fn route_host_denied(req: &Request, route: &RouteDescriptor) -> bool {
   #[cfg(feature = "acl")]
@@ -534,6 +580,19 @@ pub(super) fn step_global_mw(c: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
 }
 
 async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, has_global: bool, dl: &mut RequestDeadline) -> Res {
+  #[cfg(feature = "acl")]
+  if state.ctx.has_hooks_of::<crate::middleware::acl::ServerHostCheckEvent>() {
+    let check = EntryHostCheck {
+      state: Arc::clone(state),
+      snap: Arc::clone(snap),
+      req: req.clone(),
+      is_options_star: req.method().as_bytes() == b"OPTIONS" && req.path() == "*",
+      has_route_host_acl: has_route_host_acl(state),
+    };
+    if state.ctx.bail::<crate::middleware::acl::ServerHostCheckEvent, bool>(&check).ok() == Some(Some(true)) {
+      return Err(ServerError::not_found("Not Found"));
+    }
+  }
   if state.ctx.has_hooks_of::<ServerRequestEvent>() {
     let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
     with_dl(dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(std::future::ready(Ok(Ok(()))))).await.map_err(ServerError::from)? }).await?;

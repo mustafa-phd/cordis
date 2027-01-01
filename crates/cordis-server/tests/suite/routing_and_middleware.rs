@@ -6105,3 +6105,190 @@ async fn native_per_route_allowed_hosts_without_acl_middleware() {
 
   dispose(&ctx).await;
 }
+
+#[cfg(all(feature = "acl", feature = "cors"))]
+#[tokio::test]
+async fn acl_global_allowlist_blocks_disallowed_hosts_before_cors_and_global_layers() {
+  for cors_first in [true, false] {
+    let (ctx, srv) = start_default().await;
+    let pre_hits = Arc::new(AtomicUsize::new(0));
+    let mw_hits = Arc::new(AtomicUsize::new(0));
+    let pre_c = Arc::clone(&pre_hits);
+    let mw_c = Arc::clone(&mw_hits);
+
+    srv
+      .pre_handler(&ctx, move |req, res| {
+        let pre_c = Arc::clone(&pre_c);
+        async move {
+          pre_c.fetch_add(1, Ordering::SeqCst);
+          if req.path() == "/pre-short-circuit" {
+            res.text("bypassed-pre");
+          }
+          Ok(None)
+        }
+      })
+      .unwrap();
+    srv
+      .wrap(&ctx, move |req, res, next| {
+        let mw_c = Arc::clone(&mw_c);
+        async move {
+          mw_c.fetch_add(1, Ordering::SeqCst);
+          if req.path() == "/mw-short-circuit" {
+            res.text("bypassed-mw");
+            return Ok(None);
+          }
+          next.run().await
+        }
+      })
+      .unwrap();
+
+    let acl_cfg = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into(), "::1".into()])), deny_hosts: vec!["banned.example".into()] };
+    let cors_cfg = CorsConfig::default();
+    if cors_first {
+      cors::register(&ctx, cors_cfg).unwrap();
+      acl::register(&ctx, acl_cfg).unwrap();
+    } else {
+      acl::register(&ctx, acl_cfg).unwrap();
+      cors::register(&ctx, cors_cfg).unwrap();
+    }
+
+    text_route(&srv, &ctx, "GET", "/api", "api-ok");
+
+    // Disallowed hosts must be rejected before CORS preflight, global pre-handlers, and global middlewares
+    for req in [
+      Request::options("/api").with_header("host", "evil.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET"),
+      Request::get("/pre-short-circuit").with_header("host", "evil.example").with_header("origin", "https://frontend.example"),
+      Request::get("/mw-short-circuit").with_header("host", "evil.example").with_header("origin", "https://frontend.example"),
+      Request::get("/api").with_header("host", "evil.example").with_header("origin", "https://frontend.example"),
+      Request::get("/api").with_header("host", "banned.example"),
+      Request::get("/api"),
+    ] {
+      let r = srv.inject(req).await;
+      assert_eq!(r.status, 404, "cors_first={cors_first}");
+      assert!(r.headers.get("access-control-allow-origin").is_none(), "CORS header leaked (cors_first={cors_first})");
+      assert!(r.headers.get("access-control-allow-methods").is_none(), "CORS preflight header leaked (cors_first={cors_first})");
+    }
+    assert_eq!(pre_hits.load(Ordering::SeqCst), 0, "global pre_handler must not run for disallowed hosts (cors_first={cors_first})");
+    assert_eq!(mw_hits.load(Ordering::SeqCst), 0, "global middleware must not run for disallowed hosts (cors_first={cors_first})");
+
+    // Allowed hosts (including host:port and IPv6) work normally with CORS preflight, global layers, and routes
+    let preflight =
+      srv.inject(Request::options("/api").with_header("host", "app.example:8080").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET")).await;
+    assert_eq!(preflight.status, 204);
+    assert_eq!(preflight.headers.get("access-control-allow-origin"), Some("*"));
+
+    let ok_domain = srv.inject(Request::get("/api").with_header("host", "app.example").with_header("origin", "https://frontend.example")).await;
+    assert_eq!(ok_domain.status, 200);
+    assert_eq!(ok_domain.body.as_bytes(), Some(&b"api-ok"[..]));
+    assert_eq!(ok_domain.headers.get("access-control-allow-origin"), Some("*"));
+    assert_eq!(pre_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mw_hits.load(Ordering::SeqCst), 1);
+
+    let ok_ipv6 = srv.inject(Request::get("/api").with_header("host", "[::1]:8080")).await;
+    assert_eq!(ok_ipv6.status, 200);
+    assert_eq!(ok_ipv6.body.as_bytes(), Some(&b"api-ok"[..]));
+
+    dispose(&ctx).await;
+  }
+}
+
+#[cfg(all(feature = "acl", feature = "cors"))]
+#[tokio::test]
+async fn acl_per_route_override_still_blocks_disallowed_hosts_on_non_matching_routes_and_cors() {
+  let (ctx, srv) = start_default().await;
+  let pre_hits = Arc::new(AtomicUsize::new(0));
+  let mw_hits = Arc::new(AtomicUsize::new(0));
+  let pre_c = Arc::clone(&pre_hits);
+  let mw_c = Arc::clone(&mw_hits);
+
+  srv
+    .pre_handler(&ctx, move |_req, _res| {
+      let pre_c = Arc::clone(&pre_c);
+      async move {
+        pre_c.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+      }
+    })
+    .unwrap();
+  srv
+    .wrap(&ctx, move |_req, _res, next| {
+      let mw_c = Arc::clone(&mw_c);
+      async move {
+        mw_c.fetch_add(1, Ordering::SeqCst);
+        next.run().await
+      }
+    })
+    .unwrap();
+
+  // Register CORS before ACL to verify ACL still executes first
+  cors::register(&ctx, CorsConfig::default()).unwrap();
+  acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec!["banned.example".into()] }).unwrap();
+
+  text_route(&srv, &ctx, "GET", "/default", "default-ok");
+  srv
+    .on_with_options(&ctx, "POST", "/override", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["override.example".into()])), |_req, res| async move {
+      res.text("override-ok");
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .on_with_options(&ctx, "GET", "/public", RouteOptions::new().with_allowed_hosts(AllowedHosts::Any), |_req, res| async move {
+      res.text("public-ok");
+      Ok(())
+    })
+    .unwrap();
+  srv
+    .prefix_fallback(
+      &ctx,
+      "/fb",
+      async_middleware(|_req, res, _next| async move {
+        res.status(200).text("fb-ok");
+        Ok(None)
+      }),
+      RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["fb.internal".into()])),
+    )
+    .unwrap();
+
+  // Disallowed hosts and hosts only allowed on other routes must be rejected before CORS and global hooks
+  for req in [
+    Request::options("/default").with_header("host", "evil.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET"),
+    Request::options("/override").with_header("host", "evil.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "POST"),
+    Request::options("/default").with_header("host", "override.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET"),
+    Request::options("*").with_header("host", "override.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET"),
+    Request::get("/default").with_header("host", "override.example").with_header("origin", "https://frontend.example"),
+    Request::get("/nonexistent").with_header("host", "override.example").with_header("origin", "https://frontend.example"),
+    Request::get("/fb/item").with_header("host", "evil.example").with_header("origin", "https://frontend.example"),
+    Request::get("/public").with_header("host", "banned.example").with_header("origin", "https://frontend.example"),
+    Request::options("/public").with_header("host", "banned.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "GET"),
+  ] {
+    let r = srv.inject(req).await;
+    assert_eq!(r.status, 404);
+    assert!(r.headers.get("access-control-allow-origin").is_none(), "CORS header must not be returned for rejected host");
+  }
+  assert_eq!(pre_hits.load(Ordering::SeqCst), 0, "global pre_handler must not run for rejected hosts");
+  assert_eq!(mw_hits.load(Ordering::SeqCst), 0, "global middleware must not run for rejected hosts");
+
+  // Legitimate per-route override works for both CORS preflight and actual request
+  let ov_preflight =
+    srv.inject(Request::options("/override").with_header("host", "override.example").with_header("origin", "https://frontend.example").with_header("access-control-request-method", "POST")).await;
+  assert_eq!(ov_preflight.status, 204);
+  assert_eq!(ov_preflight.headers.get("access-control-allow-origin"), Some("*"));
+
+  let ov_post = srv.inject(Request::post("/override").with_header("host", "override.example").with_header("origin", "https://frontend.example")).await;
+  assert_eq!(ov_post.status, 200);
+  assert_eq!(ov_post.body.as_bytes(), Some(&b"override-ok"[..]));
+  assert_eq!(ov_post.headers.get("access-control-allow-origin"), Some("*"));
+  assert_eq!(pre_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(mw_hits.load(Ordering::SeqCst), 1);
+
+  // Per-route fallback override and global allowlist continue to work normally
+  let fb_ok = srv.inject(Request::get("/fb/item").with_header("host", "fb.internal")).await;
+  assert_eq!(fb_ok.status, 200);
+  assert_eq!(fb_ok.body.as_bytes(), Some(&b"fb-ok"[..]));
+
+  let def_ok = srv.inject(Request::get("/default").with_header("host", "app.example")).await;
+  assert_eq!(def_ok.status, 200);
+  assert_eq!(def_ok.body.as_bytes(), Some(&b"default-ok"[..]));
+
+  dispose(&ctx).await;
+}
