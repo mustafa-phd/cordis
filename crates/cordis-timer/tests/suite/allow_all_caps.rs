@@ -1017,3 +1017,66 @@ async fn raising_allow_all_max_concurrent_runs_keeps_paused_job_paused() {
   handle.cancel();
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn allow_all_release_wakes_queued_work_when_prev_below_raised_cap() {
+  let root = Context::new();
+  let timer = TimerService;
+  let active = Arc::new(AtomicUsize::new(0));
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+
+  let active_cb = Arc::clone(&active);
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(2), move || {
+      let active = Arc::clone(&active_cb);
+      let stx = started_tx.clone();
+      let dtx = done_tx.clone();
+      async move {
+        active.fetch_add(1, Ordering::SeqCst);
+        let gate = Arc::new(Notify::new());
+        let _ = stx.send(Arc::clone(&gate));
+        gate.notified().await;
+        active.fetch_sub(1, Ordering::SeqCst);
+        let _ = dtx.send(());
+      }
+    })
+    .unwrap();
+
+  // Saturate cap = 2, pause the job, then queue a manual trigger while saturated.
+  assert!(handle.trigger());
+  assert!(handle.trigger());
+  let g1 = recv_msg(&mut started_rx, "run 1 start").await;
+  let g2 = recv_msg(&mut started_rx, "run 2 start").await;
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+
+  assert!(handle.pause());
+  assert!(handle.is_paused());
+  assert!(handle.trigger(), "queued trigger while paused and saturated");
+
+  // Raising max_concurrent_runs on a paused job must NOT wake queued work.
+  handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(4))).unwrap();
+  tokio::task::yield_now().await;
+  assert!(handle.is_paused());
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "paused job must not wake on update_options");
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+
+  // Completing run 1 drops active 2 -> 1 (1 < prev = 2 < max_concurrent_runs = 4) and must wake the queued work.
+  g1.notify_one();
+  recv_msg(&mut done_rx, "run 1 done").await;
+  let g3 = recv_msg(&mut started_rx, "completing run with active < max_concurrent_runs must wake queued work").await;
+  assert!(handle.is_paused());
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+
+  g2.notify_one();
+  g3.notify_one();
+  for _ in 0..2 {
+    recv_msg(&mut done_rx, "remaining runs done").await;
+  }
+  assert_eq!(active.load(Ordering::SeqCst), 0);
+  assert_eq!(handle.runs(), 3);
+  assert!(handle.is_paused());
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+}
