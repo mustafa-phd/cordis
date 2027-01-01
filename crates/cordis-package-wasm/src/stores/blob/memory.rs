@@ -12,6 +12,7 @@ struct MemoryObject {
 }
 
 struct MemoryContainer {
+  generation: u64,
   created_at: u64,
   bytes: u64,
   in_flight_bytes: u64,
@@ -21,6 +22,7 @@ struct MemoryContainer {
 #[derive(Default)]
 struct MemoryState {
   containers: FxHashMap<String, MemoryContainer>,
+  next_generation: u64,
   total_bytes: u64,
   total_in_flight_bytes: u64,
   total_objects: usize,
@@ -34,11 +36,22 @@ impl MemoryContainer {
 }
 
 impl MemoryState {
+  fn alloc_generation(&mut self) -> u64 {
+    let generation = self.next_generation.max(1);
+    self.next_generation = generation.saturating_add(1);
+    generation
+  }
   fn totals(&self) -> QuotaTotals {
     QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
   }
   fn container(&self, name: &str) -> Result<&MemoryContainer, String> {
     self.containers.get(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
+  }
+  fn container_with_gen(&self, name: &str, generation: u64) -> Result<&MemoryContainer, String> {
+    match self.containers.get(name) {
+      Some(c) if c.generation == generation => Ok(c),
+      _ => Err(format!("blob container \"{name}\" does not exist")),
+    }
   }
   fn container_mut(&mut self, name: &str) -> Result<&mut MemoryContainer, String> {
     self.containers.get_mut(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
@@ -48,18 +61,22 @@ impl MemoryState {
     let existing = c.objects.get(object).map(|existing| existing.data.len() as u64);
     check_put_quotas(quotas, container, object, c.totals(), self.totals(), existing, new_len)
   }
-  fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: &str, object: &str, next_len: u64, delta: u64) -> Result<(), String> {
-    let c = self.container(container)?;
+  fn reserve_in_flight(&mut self, quotas: &BlobQuotaConfig, container: (&str, u64), object: &str, next_len: u64, delta: u64) -> Result<(), String> {
+    let c = self.container_with_gen(container.0, container.1)?;
     let existing = c.objects.get(object).map(|existing| existing.data.len() as u64);
-    check_in_flight_quotas(quotas, container, object, c.totals(), self.totals(), existing, next_len, delta)?;
-    if let Some(c) = self.containers.get_mut(container) {
+    check_in_flight_quotas(quotas, container.0, object, c.totals(), self.totals(), existing, next_len, delta)?;
+    if let Some(c) = self.containers.get_mut(container.0)
+      && c.generation == container.1
+    {
       c.in_flight_bytes = c.in_flight_bytes.saturating_add(delta);
     }
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
     Ok(())
   }
-  fn release_in_flight_stream(&mut self, container: &str, bytes: u64) {
-    if let Some(c) = self.containers.get_mut(container) {
+  fn release_in_flight_stream(&mut self, container: &str, generation: u64, bytes: u64) {
+    if let Some(c) = self.containers.get_mut(container)
+      && c.generation == generation
+    {
       c.in_flight_bytes = c.in_flight_bytes.saturating_sub(bytes);
     }
     self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
@@ -141,6 +158,7 @@ struct MemoryBlobWriteStream {
   state: Arc<RwLock<MemoryState>>,
   quotas: BlobQuotaConfig,
   container: String,
+  container_generation: u64,
   object: String,
   buf: Vec<u8>,
   reserved_bytes: u64,
@@ -152,7 +170,7 @@ impl Drop for MemoryBlobWriteStream {
     if self.active {
       self.active = false;
       let reserved = std::mem::take(&mut self.reserved_bytes);
-      write(&self.state).release_in_flight_stream(&self.container, reserved);
+      write(&self.state).release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
   }
 }
@@ -166,7 +184,7 @@ impl BlobWriteStream for MemoryBlobWriteStream {
     let next_len = self.reserved_bytes.checked_add(delta).ok_or_else(|| "blob object size overflow".to_owned())?;
     {
       let mut s = write(&self.state);
-      s.reserve_in_flight(&self.quotas, &self.container, &self.object, next_len, delta)?;
+      s.reserve_in_flight(&self.quotas, (&self.container, self.container_generation), &self.object, next_len, delta)?;
       self.reserved_bytes = next_len;
     }
     self.buf.extend_from_slice(chunk);
@@ -177,8 +195,9 @@ impl BlobWriteStream for MemoryBlobWriteStream {
     if self.active {
       self.active = false;
       let reserved = std::mem::take(&mut self.reserved_bytes);
-      s.release_in_flight_stream(&self.container, reserved);
+      s.release_in_flight_stream(&self.container, self.container_generation, reserved);
     }
+    s.container_with_gen(&self.container, self.container_generation)?;
     let object = std::mem::take(&mut self.object);
     let data = Arc::from(std::mem::take(&mut self.buf));
     s.commit_put(&self.quotas, &self.container, object, data)
@@ -200,7 +219,8 @@ impl BlobBackend for MemoryBlobBackend {
     if s.containers.len() >= self.quotas.max_containers {
       return Err(format!("blob container limit ({}) exceeded", self.quotas.max_containers));
     }
-    s.containers.insert(name.to_owned(), MemoryContainer { created_at: now_unix_secs(), bytes: 0, in_flight_bytes: 0, objects: FxHashMap::default() });
+    let generation = s.alloc_generation();
+    s.containers.insert(name.to_owned(), MemoryContainer { generation, created_at: now_unix_secs(), bytes: 0, in_flight_bytes: 0, objects: FxHashMap::default() });
     Ok(())
   }
   fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
@@ -248,12 +268,14 @@ impl BlobBackend for MemoryBlobBackend {
     if s.in_flight_streams >= self.quotas.max_in_flight_streams {
       return Err(format!("blob store in-flight write stream limit ({}) exceeded", self.quotas.max_in_flight_streams));
     }
+    let container_generation = s.container(container)?.generation;
     s.check_put_quotas(&self.quotas, container, object, 0)?;
     s.in_flight_streams = s.in_flight_streams.saturating_add(1);
     Ok(Box::new(MemoryBlobWriteStream {
       state: Arc::clone(&self.state),
       quotas: self.quotas,
       container: container.to_owned(),
+      container_generation,
       object: object.to_owned(),
       buf: Vec::new(),
       reserved_bytes: 0,
