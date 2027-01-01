@@ -981,3 +981,170 @@ impl OsWatchTable {
     }
   }
 }
+
+const DEFAULT_POLL_INTERVAL_MS: u64 = 1_000;
+
+fn effective_poll_interval_ms(interval_ms: Option<u64>) -> u64 {
+  interval_ms.filter(|&ms| ms > 0).unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+}
+
+pub(super) struct PollWatchTable {
+  tx: mpsc::SyncSender<HubMsg>,
+  overflow_flag: Arc<AtomicBool>,
+  overflow_state: Arc<Mutex<OverflowState>>,
+  shutdown: Arc<AtomicBool>,
+  pw: Option<PollWatcher>,
+  active_interval_ms: Option<u64>,
+  watches: FastHashMap<PathBuf, OsWatchRef>,
+  trie: OsWatchTrie,
+  intervals: BTreeMap<u64, usize>,
+}
+
+impl PollWatchTable {
+  pub(super) fn new(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>) -> Self {
+    Self { tx, overflow_flag, overflow_state, shutdown, pw: None, active_interval_ms: None, watches: FastHashMap::default(), trie: OsWatchTrie::new(), intervals: BTreeMap::new() }
+  }
+
+  fn spawn_watcher(&self, interval_ms: u64) -> notify::Result<PollWatcher> {
+    let (tx, ov_flag, ov_state, sh) = (self.tx.clone(), Arc::clone(&self.overflow_flag), Arc::clone(&self.overflow_state), Arc::clone(&self.shutdown));
+    let cfg = Config::default().with_follow_symlinks(false).with_poll_interval(Duration::from_millis(interval_ms));
+    PollWatcher::new(move |res| send_hub_ev(&tx, &ov_flag, &ov_state, &sh, res), cfg)
+  }
+
+  fn watch_all_maximal(&self, pw: &mut PollWatcher) {
+    for (p, rc) in &self.watches {
+      if !self.trie.has_recursive_ancestor(p) {
+        let mode = if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        let _ = pw.watch(p, mode);
+      }
+    }
+  }
+
+  fn reassert_descendants(trie: &OsWatchTrie, pw: &mut PollWatcher, root: &Path) {
+    let mut descendants = Vec::new();
+    trie.maximal_descendants(root, &mut descendants);
+    for (p, rec) in descendants {
+      let mode = if rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+      let _ = pw.watch(&p, mode);
+    }
+  }
+
+  fn record_add(&mut self, root: &Path, recursive: bool, eff_ms: u64) {
+    if let Some(rc) = self.watches.get_mut(root) {
+      if recursive && rc.recursive == 0 {
+        self.trie.set_recursive(root, true);
+      }
+      if recursive {
+        rc.recursive += 1;
+      } else {
+        rc.non_recursive += 1;
+      }
+    } else {
+      self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
+      self.trie.insert(root, recursive);
+    }
+    *self.intervals.entry(eff_ms).or_insert(0) += 1;
+  }
+
+  pub(super) fn add(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) -> notify::Result<()> {
+    let eff_ms = effective_poll_interval_ms(poll_interval_ms);
+    let new_min_ms = self.intervals.keys().next().copied().map_or(eff_ms, |cur| cur.min(eff_ms));
+    if self.pw.is_none() || self.active_interval_ms != Some(new_min_ms) {
+      let mut new_pw = self.spawn_watcher(new_min_ms)?;
+      self.record_add(root, recursive, eff_ms);
+      self.watch_all_maximal(&mut new_pw);
+      self.pw = Some(new_pw);
+      self.active_interval_ms = Some(new_min_ms);
+      return Ok(());
+    }
+    let covered = self.trie.has_recursive_ancestor(root);
+    let needs_watch = self.watches.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
+    if !covered
+      && needs_watch
+      && let Some(pw) = self.pw.as_mut()
+    {
+      let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+      pw.watch(root, mode)?;
+    }
+    self.record_add(root, recursive, eff_ms);
+    Ok(())
+  }
+
+  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
+    let eff_ms = effective_poll_interval_ms(poll_interval_ms);
+    if let Some(cnt) = self.intervals.get_mut(&eff_ms) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        self.intervals.remove(&eff_ms);
+      }
+    }
+    enum Action {
+      None,
+      Unwatch,
+      Downgrade,
+    }
+    let action = if let Some(rc) = self.watches.get_mut(root) {
+      if recursive {
+        let was_rec = rc.recursive > 0;
+        rc.recursive = rc.recursive.saturating_sub(1);
+        if rc.recursive == 0 && rc.non_recursive == 0 {
+          Action::Unwatch
+        } else if was_rec && rc.recursive == 0 && rc.non_recursive > 0 {
+          Action::Downgrade
+        } else {
+          Action::None
+        }
+      } else {
+        rc.non_recursive = rc.non_recursive.saturating_sub(1);
+        if rc.recursive == 0 && rc.non_recursive == 0 { Action::Unwatch } else { Action::None }
+      }
+    } else {
+      Action::None
+    };
+    let covered = self.trie.has_recursive_ancestor(root);
+    match action {
+      Action::None => {}
+      Action::Unwatch => {
+        if self.watches.remove(root).is_some() {
+          self.trie.remove(root);
+        }
+      }
+      Action::Downgrade => {
+        self.trie.set_recursive(root, false);
+      }
+    }
+    if self.watches.is_empty() {
+      self.pw = None;
+      self.active_interval_ms = None;
+      return;
+    }
+    let new_min_ms = self.intervals.keys().next().copied().unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+    if self.active_interval_ms != Some(new_min_ms)
+      && let Ok(mut new_pw) = self.spawn_watcher(new_min_ms)
+    {
+      self.watch_all_maximal(&mut new_pw);
+      self.pw = Some(new_pw);
+      self.active_interval_ms = Some(new_min_ms);
+      return;
+    }
+    if covered {
+      return;
+    }
+    if let Some(pw) = self.pw.as_mut() {
+      match action {
+        Action::None => {}
+        Action::Unwatch => {
+          let _ = pw.unwatch(root);
+          if recursive {
+            Self::reassert_descendants(&self.trie, pw, root);
+          }
+        }
+        Action::Downgrade => {
+          let _ = pw.unwatch(root);
+          let _ = pw.watch(root, RecursiveMode::NonRecursive);
+          Self::reassert_descendants(&self.trie, pw, root);
+        }
+      }
+    }
+  }
+}

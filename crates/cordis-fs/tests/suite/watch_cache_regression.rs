@@ -417,7 +417,7 @@ async fn global_root_watch_hub_shares_single_inotify_across_200_confined_roots_a
   // Start LocalWatchHub watchers alongside 200 active confined LocalFs instances (no EMFILE).
   let watch_fs = Fs::new();
   let watch_mount = watch_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let mut harness = WatchHarness::start_exclusive(&watch_fs, &dir_url(&watch_dir), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut harness = WatchHarness::start_exclusive(&watch_fs, &dir_url(&watch_dir), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   std::fs::write(watch_dir.join("probe.txt"), "ok").unwrap();
   let ev = harness.expect(WatchEventKind::Create, "/probe.txt").await;
   assert!(ev.is_file());

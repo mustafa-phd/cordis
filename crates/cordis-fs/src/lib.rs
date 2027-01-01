@@ -50,4 +50,4 @@ pub use provider::{
   SupportedOps, WatchedRoot, bytes_stream, collect_stream, empty_stream,
 };
 pub use service::{FileRef, Fs, MountGuard, OpenedFile, PersistError, TempDir, TempFile, TempFileBuilder, WriteSource};
-pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchMode, WatchOptions, Watcher};

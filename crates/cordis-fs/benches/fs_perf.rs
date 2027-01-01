@@ -355,7 +355,7 @@ fn bench_watch_hub_recursive_downgrade_and_unwatch() {
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
 
   let start_ready = |url: &Url, recursive: bool| {
-    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(10), filter: None, recursive }).expect("watch");
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(10), filter: None, recursive, ..Default::default() }).expect("watch");
     rt.block_on(async {
       tokio::time::timeout(Duration::from_secs(5), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
@@ -408,7 +408,7 @@ fn bench_watch_hub_prune_and_unconfined_policy() {
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
 
   let start_ready = |fs_ref: &Fs, url: &Url, recursive: bool, debounce_ms: u64| {
-    let w = fs_ref.watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: None, recursive }).expect("watch");
+    let w = fs_ref.watch_with(url, WatchOptions { debounce_ms: Some(debounce_ms), filter: None, recursive, ..Default::default() }).expect("watch");
     rt.block_on(async {
       tokio::time::timeout(Duration::from_secs(30), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
@@ -559,7 +559,7 @@ fn bench_linux_inotify_reader_burst_10k() {
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
   let root_url = Url::from_directory_path(&watch_dir).unwrap();
 
-  let w = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: Some(WatchFilter::Patterns(vec!["s0/sentinel.txt".into()])), recursive: true }).expect("watch");
+  let w = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: Some(WatchFilter::Patterns(vec!["s0/sentinel.txt".into()])), recursive: true, ..Default::default() }).expect("watch");
   rt.block_on(async {
     tokio::time::timeout(Duration::from_secs(10), w.wait_ready()).await.expect("ready timeout").unwrap();
   });
@@ -568,7 +568,7 @@ fn bench_linux_inotify_reader_burst_10k() {
   let churn_dir = base.join("churn");
   std::fs::create_dir_all(&churn_dir).expect("mkdir churn");
   let churn_url = Url::from_directory_path(&churn_dir).unwrap();
-  let churn_w = fs.watch_with(&churn_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).expect("churn watch");
+  let churn_w = fs.watch_with(&churn_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).expect("churn watch");
   rt.block_on(async {
     tokio::time::timeout(Duration::from_secs(10), churn_w.wait_ready()).await.expect("churn ready timeout").unwrap();
   });
@@ -673,7 +673,7 @@ fn bench_linux_sibling_latency_under_500_dir_subtree() {
   let sibling_url = Url::from_directory_path(&sibling_dir).unwrap();
 
   let start_ready = |url: &Url, recursive: bool| {
-    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).expect("watch");
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive, ..Default::default() }).expect("watch");
     rt.block_on(async {
       tokio::time::timeout(Duration::from_secs(10), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
@@ -789,7 +789,7 @@ fn bench_linux_watch_registration_and_burst() {
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).expect("mount");
 
   let start_ready = |url: &Url, recursive: bool| {
-    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive }).expect("watch");
+    let w = fs.watch_with(url, WatchOptions { debounce_ms: Some(0), filter: None, recursive, ..Default::default() }).expect("watch");
     rt.block_on(async {
       tokio::time::timeout(Duration::from_secs(30), w.wait_ready()).await.expect("ready timeout").unwrap();
     });
@@ -942,6 +942,8 @@ fn bench_linux_watch_registration_and_burst() {
             true
           }))),
           recursive: true,
+
+          ..Default::default()
         },
       )
       .expect("watch nested0");
@@ -961,7 +963,7 @@ fn bench_linux_watch_registration_and_burst() {
 
     // Queue overlapping ancestor recursive watch on root/ while pending_watch is populated.
     let root_url = Url::from_directory_path(&root).unwrap();
-    let ancestor = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).expect("watch ancestor");
+    let ancestor = fs.watch_with(&root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).expect("watch ancestor");
     let t0 = Instant::now();
     let _ = resume_tx.send(());
     rt.block_on(async {

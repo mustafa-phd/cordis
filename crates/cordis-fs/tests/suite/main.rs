@@ -19,3 +19,5 @@ mod watch_boundary_races;
 mod watch_cache_regression;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 mod watch_hub;
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+mod watch_polling;

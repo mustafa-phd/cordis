@@ -52,7 +52,7 @@ pub struct TemplateWatcher {
 }
 impl TemplateWatcher {
   fn make_watch_options(debounce_ms: Option<u64>) -> WatchOptions {
-    WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)), recursive: true }
+    WatchOptions { debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)), ..WatchOptions::default() }
   }
   pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
     Self::watch_with_root(fs, root, None, cache, debounce_ms, on_inv)

@@ -9,15 +9,24 @@ pub type EventListener = Arc<dyn Fn(WatchEvent) + Send + Sync>;
 pub type ReadyListener = Arc<dyn Fn() + Send + Sync>;
 pub type ErrorListener = Arc<dyn Fn(FsError) + Send + Sync>;
 pub type WatchDisposer = Box<dyn FnOnce() + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WatchMode {
+  #[default]
+  Auto,
+  Native,
+  Poll,
+}
 #[derive(Debug, Clone)]
 pub struct WatchOptions {
   pub filter: Option<WatchFilter>,
   pub debounce_ms: Option<u64>,
   pub recursive: bool,
+  pub mode: WatchMode,
+  pub poll_interval_ms: Option<u64>,
 }
 impl Default for WatchOptions {
   fn default() -> Self {
-    Self { filter: None, debounce_ms: None, recursive: true }
+    Self { filter: None, debounce_ms: None, recursive: true, mode: WatchMode::Auto, poll_interval_ms: None }
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

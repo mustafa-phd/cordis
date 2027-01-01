@@ -41,6 +41,8 @@ impl HubWorkerPauser {
           true
         }))),
         recursive: false,
+
+        ..Default::default()
       },
     )
     .await;
@@ -78,7 +80,7 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   let dir = TempDir::new_canonical("fs-hub-200-watches");
-  let opts = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true };
+  let opts = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() };
 
   let mut harnesses = Vec::with_capacity(200);
   for i in 0..200 {
@@ -99,12 +101,12 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
 
   // Verify OS watch deduplication + NonRecursive -> Recursive upgrade on the same canonical root.
   dir.create_dir("shared/nested");
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
-  let mut rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
+  let mut rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
   dir.write_file("shared/nested/deep.txt", "v1");
   rec.expect(WatchEventKind::Create, "/shared/nested/deep.txt").await;
   rec.dispose();
-  WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
   dir.write_file("shared/top.txt", "v2");
   non_rec.expect(WatchEventKind::Create, "/shared/top.txt").await;
   non_rec.dispose();
@@ -122,6 +124,8 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
         true
       }))),
       recursive: false,
+
+      ..Default::default()
     },
   )
   .await;
@@ -156,6 +160,8 @@ async fn local_watch_hub_multiplexes_200_concurrent_watches_and_shuts_down() {
           true
         }))),
         recursive: true,
+
+        ..Default::default()
       },
     )
     .await;
@@ -195,11 +201,11 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     for i in 0..24 {
       dir.create_dir(format!("shared/sub{i:02}"));
     }
-    let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+    let mut non_rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
     #[cfg(target_os = "linux")]
     let before_rec = count_inotify_watches();
 
-    let mut rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let mut rec = WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
     #[cfg(target_os = "linux")]
     let with_rec = count_inotify_watches();
     #[cfg(target_os = "linux")]
@@ -208,7 +214,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     dir.write_file("shared/sub00/deep.txt", "deep");
     rec.expect(WatchEventKind::Create, "/shared/sub00/deep.txt").await;
     rec.dispose();
-    WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+    WatchHarness::start_exclusive(&fs, &dir_url(&dir, "shared/"), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
 
     // Verify non-recursive subscriber still receives direct events after downgrade.
     dir.write_file("shared/after_downgrade.txt", "top");
@@ -254,10 +260,12 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
           true
         }))),
         recursive: true,
+
+        ..Default::default()
       },
     )
     .await;
-    let mut wh_b = WatchHarness::start_exclusive(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+    let mut wh_b = WatchHarness::start_exclusive(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
 
     dir_a.write_file("trigger.txt", "go");
     tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("worker did not pause").unwrap();
@@ -310,8 +318,8 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     let fs_b = Fs::new();
     let _mb = fs_b.mount("file:///", Arc::new(LocalFs::confined(dir_b.path()))).unwrap();
 
-    let wh_a = WatchHarness::start_exclusive(&fs_a, &dir_url(&dir_a, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
-    let mut wh_b = WatchHarness::start_exclusive(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let wh_a = WatchHarness::start_exclusive(&fs_a, &dir_url(&dir_a, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
+    let mut wh_b = WatchHarness::start_exclusive(&fs_b, &dir_url(&dir_b, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
 
     let (err_a_tx, _err_a_rx) = mpsc::unbounded_channel();
     let _ua = wh_a.watcher.on_error(move |e| {
@@ -350,7 +358,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     let pauser = HubWorkerPauser::start("fs-hub-quota-pauser").await;
 
     let capped = LocalFs::new().with_max_watchers(1);
-    let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
     let (err_tx, err_rx) = oneshot::channel();
     let err_tx = std::sync::Mutex::new(Some(err_tx));
     let _err_unsub = w_fail.on_error(move |e| {
@@ -364,7 +372,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
       let (c, w) = (capped.clone(), Arc::clone(&w_fail));
       crate::common::watch_off_runtime(move || c.watch(w)).expect("initial watch should acquire quota slot")
     };
-    let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
     {
       let (c, w) = (capped.clone(), Arc::clone(&w_busy));
       assert_eq!(crate::common::watch_off_runtime(move || c.watch(w)).err().expect("quota should be full").code, FsErrorCode::Busy);
@@ -378,7 +386,7 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
     assert!(matches!(async_err.code, FsErrorCode::NotFound | FsErrorCode::Unknown), "unexpected async error: {async_err:?}");
 
     // Without calling d_fail() or disposing/dropping w_fail, the quota slot MUST already be released!
-    let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+    let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
     let d_ok = {
       let (c, w) = (capped.clone(), Arc::clone(&w_ok));
       crate::common::watch_off_runtime(move || c.watch(w)).expect("quota slot must be released immediately after async watch failure")
@@ -468,6 +476,8 @@ async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thr
         true
       }))),
       recursive: false,
+
+      ..Default::default()
     },
   ));
   let disposer = cordis_fs::local::watcher::watch_path(&watcher, dir.path().to_path_buf()).unwrap();
@@ -487,7 +497,7 @@ async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thr
   // 2. Verify a subsequent watch starts cleanly on a fresh hub thread and receives events.
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let mut next = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut next = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   assert_eq!(count_watcher_threads(), 1, "expected 1 cordis-fs-watcher thread after restarting hub");
   dir.write_file("after_restart.txt", "ok");
@@ -509,6 +519,8 @@ async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thr
         true
       }))),
       recursive: false,
+
+      ..Default::default()
     },
   ));
   let stale_disposer = cordis_fs::local::watcher::watch_path(&watcher2, dir.path().to_path_buf()).unwrap();
@@ -520,7 +532,7 @@ async fn pruning_dead_subscriber_releases_active_hub_count_and_exits_watcher_thr
   #[cfg(target_os = "linux")]
   wait_for_watcher_threads(0).await;
 
-  let mut active = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut active = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   stale_disposer();
   #[cfg(target_os = "linux")]
   assert_eq!(count_watcher_threads(), 1, "invoking stale disposer must not shut down active hub");
@@ -546,13 +558,13 @@ async fn watch_hub_deep_tree_downgrade_releases_nested_watches_and_reasserts_des
 
   let root_url = dir_url(&dir, "tree/");
   let desc_url = dir_url(&dir, "tree/a0/b0/c0/");
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
-  let mut desc = WatchHarness::start_exclusive(&fs, &desc_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
+  let mut desc = WatchHarness::start_exclusive(&fs, &desc_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
 
   #[cfg(target_os = "linux")]
   let before_rec = count_inotify_watches();
 
-  let mut rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   {
     let with_rec = count_inotify_watches();
@@ -564,7 +576,7 @@ async fn watch_hub_deep_tree_downgrade_releases_nested_watches_and_reasserts_des
 
   // Downgrade recursive watch and synchronize on worker draining the removal.
   rec.dispose();
-  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
 
   #[cfg(target_os = "linux")]
   {
@@ -598,14 +610,14 @@ async fn watch_hub_repeated_downgrade_cycles_do_not_leak_descriptors() {
     }
   }
   let root_url = dir_url(&dir, "root/");
-  let non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   let baseline = count_inotify_watches();
 
   for _ in 0..20 {
-    let rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
     rec.dispose();
-    WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+    WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
   }
 
   #[cfg(target_os = "linux")]
@@ -629,12 +641,12 @@ async fn watch_hub_downgrade_with_concurrent_writes_drops_zero_events() {
     dir.create_dir(format!("root/sub{i}/leaf"));
   }
   let root_url = dir_url(&dir, "root/");
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   let baseline = count_inotify_watches();
 
   for cycle in 0..15 {
-    let rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
     let write_path = dir.join(format!("root/concurrent_{cycle}.txt"));
     let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let writer = std::thread::spawn(move || {
@@ -664,7 +676,7 @@ async fn watch_hub_downgrade_with_concurrent_writes_drops_zero_events() {
   }
 
   // Synchronize worker drain before checking descriptor count.
-  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
   #[cfg(target_os = "linux")]
   {
     let after = count_inotify_watches();
@@ -690,13 +702,13 @@ async fn watch_hub_recursive_ancestor_unwatch_preserves_descendants_under_concur
   let root_url = dir_url(&dir, "root/");
   let keep_rec_url = dir_url(&dir, "root/keep_rec/");
   let keep_nonrec_url = dir_url(&dir, "root/keep_nonrec/");
-  let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
-  let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
+  let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   let baseline = count_inotify_watches();
 
   for cycle in 0..10 {
-    let parent_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+    let parent_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
     let rec_file = dir.join(format!("root/keep_rec/nested/r{cycle}.txt"));
     let nonrec_file = dir.join(format!("root/keep_nonrec/n{cycle}.txt"));
     let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -712,7 +724,7 @@ async fn watch_hub_recursive_ancestor_unwatch_preserves_descendants_under_concur
     keep_nonrec.expect(WatchEventKind::Create, &format!("/root/keep_nonrec/n{cycle}.txt")).await;
   }
 
-  WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await.dispose();
+  WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await.dispose();
   #[cfg(target_os = "linux")]
   {
     let after = count_inotify_watches();
@@ -735,21 +747,21 @@ async fn watch_hub_child_changes_under_recursive_ancestor_preserve_parent_and_ne
 
   let root_url = dir_url(&dir, "root/");
   let child_url = dir_url(&dir, "root/child/");
-  let mut parent_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut parent_rec = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
 
   // Add and dispose a non-recursive child watch under the active recursive ancestor.
   for _ in 0..3 {
-    let child_nonrec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+    let child_nonrec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
     child_nonrec.dispose();
   }
   // Also exercise child recursive -> non-recursive downgrade under the active recursive ancestor.
-  let child_nonrec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
-  let child_rec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let child_nonrec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
+  let child_rec = WatchHarness::start_exclusive(&fs, &child_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
   child_rec.dispose();
   child_nonrec.dispose();
 
   // Synchronize worker drain, then create nested subdirectories under `root/child`.
-  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await.dispose();
+  WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await.dispose();
   dir.write_file("root/child/direct.txt", "direct");
   parent_rec.expect(WatchEventKind::Create, "/root/child/direct.txt").await;
 
@@ -775,8 +787,8 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   let pauser = HubWorkerPauser::start("fs-hub-quota-cb-pauser").await;
 
   let capped = LocalFs::new().with_max_watchers(1);
-  let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
-  let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  let w_fail = Arc::new(Watcher::new(dir_url(&victim_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
+  let w_ok = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
 
   let (res_tx, res_rx) = oneshot::channel();
   let res_tx = std::sync::Mutex::new(Some(res_tx));
@@ -808,7 +820,7 @@ async fn async_watch_error_callback_can_immediately_reacquire_quota_slot() {
   // The re-acquired watch must become ready, and disposing the failed watcher must not underflow quota.
   wait_ready(&w_ok).await;
   d_fail();
-  let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  let w_busy = Arc::new(Watcher::new(dir_url(&ok_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
   {
     let c = capped.clone();
     assert_eq!(crate::common::watch_off_runtime(move || c.watch(w_busy)).err().expect("quota should still be 1/1 occupied by w_ok").code, FsErrorCode::Busy);
@@ -859,6 +871,8 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
         true
       }))),
       recursive: false,
+
+      ..Default::default()
     },
   )
   .await;
@@ -867,11 +881,11 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
   tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
 
   // Case 1: Register and immediately dispose a pending watcher while HubWorker is paused.
-  let pending = fs.watch_async_with(dir_url(&pending_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await.unwrap();
+  let pending = fs.watch_async_with(dir_url(&pending_dir, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await.unwrap();
   pending.dispose();
 
   // Case 2: Mount a live Watcher onto remount_old, release that mount while still pending, and keep the Watcher alive.
-  let live_w = Arc::new(Watcher::new(dir_url(&remount_old, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }));
+  let live_w = Arc::new(Watcher::new(dir_url(&remount_old, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }));
   let stale_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
   let stale_cb = Arc::clone(&stale_events);
   let _unsub = live_w.on_event(move |ev| stale_cb.lock().unwrap().push(ev.url.to_string()));
@@ -885,7 +899,7 @@ async fn disposed_pending_watcher_does_not_leak_os_watches_or_emit_stale_events(
   let _ = resume_tx.send(());
 
   // Wait for a fresh watcher on remount_new to become ready, ensuring the hub processed the queued controls.
-  let mut sentinel = WatchHarness::start_exclusive(&fs, &dir_url(&remount_new, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false }).await;
+  let mut sentinel = WatchHarness::start_exclusive(&fs, &dir_url(&remount_new, ""), WatchOptions { debounce_ms: Some(10), filter: None, recursive: false, ..Default::default() }).await;
   pending_dir.write_file("ghost.txt", "no-watch");
   remount_old.write_file("stale.txt", "no-event");
   remount_new.write_file("sync.txt", "ok");
@@ -924,22 +938,22 @@ async fn watch_hub_large_tree_downgrade_and_unwatch_preserves_responsiveness_and
   let keep_rec_url = dir_url(&dir, "tree/d0000/");
   let keep_nonrec_url = dir_url(&dir, "tree/d0001/");
 
-  let mut unrelated_w = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
-  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
-  let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
-  let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  let mut unrelated_w = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false, ..Default::default() }).await;
+  let mut non_rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false, ..Default::default() }).await;
+  let mut keep_rec = WatchHarness::start_exclusive(&fs, &keep_rec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
+  let mut keep_nonrec = WatchHarness::start_exclusive(&fs, &keep_nonrec_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false, ..Default::default() }).await;
 
   #[cfg(target_os = "linux")]
   let baseline_wd = count_inotify_watches();
 
   // 1. Recursive -> NonRecursive downgrade over 1,000 subdirectories.
-  let rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let rec = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   assert!(count_inotify_watches() >= baseline_wd + 990, "expected >=990 added inotify watches on 1,000-dir tree");
 
   rec.dispose();
   // Concurrent unrelated registration and event delivery must stay responsive without stalling.
-  let probe = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  let probe = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false, ..Default::default() }).await;
   dir.write_file("unrelated/ping1.txt", "ok");
   unrelated_w.expect(WatchEventKind::Create, "/unrelated/ping1.txt").await;
   probe.dispose();
@@ -957,12 +971,12 @@ async fn watch_hub_large_tree_downgrade_and_unwatch_preserves_responsiveness_and
 
   // 2. Recursive ancestor unwatch with kept descendants over 1,000 subdirectories.
   non_rec.dispose();
-  let rec2 = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let rec2 = WatchHarness::start_exclusive(&fs, &tree_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
   #[cfg(target_os = "linux")]
   assert!(count_inotify_watches() >= baseline_wd + 990, "expected >=990 added inotify watches on second recursive attach");
 
   rec2.dispose();
-  let probe2 = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false }).await;
+  let probe2 = WatchHarness::start_exclusive(&fs, &unrelated_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: false, ..Default::default() }).await;
   dir.write_file("unrelated/ping2.txt", "ok");
   unrelated_w.expect(WatchEventKind::Create, "/unrelated/ping2.txt").await;
   probe2.dispose();
@@ -1002,7 +1016,7 @@ async fn unconfined_policy_watcher_caches_dirs_and_preserves_symlink_and_rename_
   let pol_fs = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::ALL)).unwrap();
 
   let root_url = dir_url(&dir, "");
-  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&pol_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
 
   // Burst regular files in the same directory to exercise CanonDirCache hits.
   for i in 0..32usize {
@@ -1035,7 +1049,7 @@ async fn unconfined_policy_watcher_caches_dirs_and_preserves_symlink_and_rename_
 
     // Confined policy watcher must still reject symlink targets escaping the allowed root.
     let conf_fs = base_fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::WATCH)).unwrap();
-    let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true }).await;
+    let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &root_url, WatchOptions { debounce_ms: Some(0), filter: None, recursive: true, ..Default::default() }).await;
     std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("sub/escape.txt")).unwrap();
     dir.write_file("sub/inside_sentinel.txt", "ok");
     let mut saw_escape = false;
@@ -1070,7 +1084,7 @@ async fn linux_pending_watch_slices_cover_burst_nested_dirs_and_create_delete_ra
   let dir = TempDir::new_canonical("fs-hub-pending-watch-burst");
   dir.create_dir("root");
   let root_url = dir_url(&dir, "root/");
-  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
   let baseline_wd = count_inotify_watches();
 
   // 1. Create a nested burst of 101 directories (burst + 4 a + 16 b + 80 c > WATCH_SLICE_DIRS) so multiple watch slices execute.
@@ -1124,7 +1138,7 @@ async fn linux_pending_watch_slices_rewatch_renamed_subtrees_and_shutdown_cleanl
     }
   }
   let root_url = dir_url(&dir, "root/");
-  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(5), filter: None, recursive: true, ..Default::default() }).await;
   let base_wd = count_inotify_watches();
 
   // 1. Move a 37-dir subtree into watched root (MOVED_TO) and verify deep watch coverage across slices.
@@ -1173,7 +1187,7 @@ async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   let root_url = dir_url(&dir, "");
-  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut wh = WatchHarness::start_exclusive(&fs, &root_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
   let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
   let changes_cb = Arc::clone(&changes);
   let _unsub_change = wh.watcher.on_change(move |u| changes_cb.lock().unwrap().push(u));
@@ -1271,7 +1285,7 @@ async fn paired_rename_events_cover_files_dirs_cross_root_temp_saves_and_policy_
 
   // Confined local watcher: moving from outside allowed dir into allowed dir emits Modify with from_url: None.
   let conf_fs = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::WATCH)).unwrap();
-  let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &allowed_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true }).await;
+  let mut conf_wh = WatchHarness::start_exclusive(&conf_fs, &allowed_url, WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, ..Default::default() }).await;
   std::fs::rename(pol_dir.join("secret/private.txt"), pol_dir.join("allowed/imported.txt")).unwrap();
   let imp_ev = conf_wh.expect(WatchEventKind::Modify, "/allowed/imported.txt").await;
   assert_eq!(imp_ev.from_url, None, "confined watcher must not leak out-of-policy from_url");
@@ -1307,7 +1321,7 @@ async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_r
   fs.write_file("memory:///outside/moving_in.txt", "hi").await.unwrap();
   fs.write_file("memory:///outside/overwrite_in.txt", "new").await.unwrap();
 
-  let w_rec = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let w_rec = fs.watch_with("memory:///ws/", WatchOptions { debounce_ms: None, filter: None, recursive: true, ..Default::default() }).unwrap();
   let (mut rx_rec, _u_rec) = crate::common::watch_rx(&w_rec);
   let changes = Arc::new(std::sync::Mutex::new(Vec::<url::Url>::new()));
   let changes_cb = Arc::clone(&changes);
@@ -1393,7 +1407,7 @@ async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_r
   fs.write_file("memory:///flt/keep.rs", "old").await.unwrap();
   fs.write_file("memory:///flt/raw2.txt", "new").await.unwrap();
   fs.write_file("memory:///flt/skip.md", "md").await.unwrap();
-  let w_flt = fs.watch_with("memory:///flt/", WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["**/*.rs".into()])), recursive: true }).unwrap();
+  let w_flt = fs.watch_with("memory:///flt/", WatchOptions { debounce_ms: None, filter: Some(WatchFilter::Patterns(vec!["**/*.rs".into()])), recursive: true, ..Default::default() }).unwrap();
   let (mut rx_flt, _u_flt) = crate::common::watch_rx(&w_flt);
 
   fs.rename("memory:///flt/a.rs", "memory:///flt/b.rs").await.unwrap();
@@ -1426,8 +1440,8 @@ async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_r
   fs.mkdir_all("memory:///nr/nested").await.unwrap();
   fs.write_file("memory:///nr/top.txt", "top").await.unwrap();
   fs.write_file("memory:///nr/nested/deep.txt", "deep").await.unwrap();
-  let w_nonrec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: false }).unwrap();
-  let w_both_rec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: true }).unwrap();
+  let w_nonrec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: false, ..Default::default() }).unwrap();
+  let w_both_rec = fs.watch_with("memory:///nr/", WatchOptions { debounce_ms: None, filter: None, recursive: true, ..Default::default() }).unwrap();
   let (mut rx_nr, _u_nr) = crate::common::watch_rx(&w_nonrec);
   let (mut rx_br, _u_br) = crate::common::watch_rx(&w_both_rec);
 
@@ -1485,7 +1499,7 @@ async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_r
     fs_pol.mkdir_all("memory:///pol/allowed").await.unwrap();
     fs_pol.write_file("memory:///pol/secret/private.txt", "secret").await.unwrap();
     let policy = Arc::new(FsPolicy::compile(FsIntercept::allow("memory:///pol/allowed/", FsPermissionSet::WATCH)).unwrap());
-    let w_pol = Arc::new(Watcher::new(url::Url::parse("memory:///pol/").unwrap(), WatchOptions { debounce_ms: None, filter: None, recursive: true }).with_policy(Some(policy)));
+    let w_pol = Arc::new(Watcher::new(url::Url::parse("memory:///pol/").unwrap(), WatchOptions { debounce_ms: None, filter: None, recursive: true, ..Default::default() }).with_policy(Some(policy)));
     let (mut rx_pol, _u_pol) = crate::common::watch_rx(&w_pol);
     let disp_pol = mem.watch(Arc::clone(&w_pol)).unwrap();
 
