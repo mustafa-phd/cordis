@@ -9,7 +9,7 @@ use crate::inline_map::InlineMap;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 pub const TILE_HEIGHT: u8 = 8;
 pub const TILE_WIDTH: usize = 1 << TILE_HEIGHT;
@@ -336,6 +336,10 @@ pub trait MerkleTileStore: Send + Sync {
     }
     Ok(self.read_data_tile(index, width)?.and_then(|mut v| (offset < v.len()).then(|| v.swap_remove(offset))))
   }
+  /// Runs `f` with an operation-scoped read session.
+  ///
+  /// Callbacks must not invoke write methods on the same store because a shared read guard may
+  /// remain held for the duration of `f`.
   fn with_tile_read_session(&self, f: &mut dyn FnMut(&mut dyn TileReadSession) -> Result<(), IntegrityError>) -> Result<(), IntegrityError> {
     let mut session = DefaultTileReadSession { store: self, cache: Default::default() };
     f(&mut session)

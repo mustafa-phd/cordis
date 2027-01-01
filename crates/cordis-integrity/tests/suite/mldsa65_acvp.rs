@@ -355,3 +355,55 @@ fn mldsa65_acvp_siggen_deterministic_vectors_and_fips204_crosscheck() {
   assert!(saw_empty_ctx, "sigGen fixture must include an empty-context vector");
   assert!(saw_max_ctx, "sigGen fixture must include a 255-byte-context vector");
 }
+
+#[test]
+fn mldsa65_acvp_siggen_hedged_vectors_and_fips204_crosscheck() {
+  let fixture: SigGenFixture = serde_json::from_str(SIGGEN_FIXTURE_JSON).expect("valid ML-DSA-65 sigGen ACVP JSON");
+  assert!(!fixture.vectors.is_empty());
+
+  // Non-zero 32-byte hedged randomness vectors (FIPS 204 Algorithm 2 / 7 hedged signing with rnd != 0^32).
+  let hedged_rnds: [[u8; ML_DSA_65_SEED_LEN]; 3] = [
+    [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0xED, 0xCB, 0xA9, 0x87, 0x65, 0x43, 0x21],
+    [0xFF; ML_DSA_65_SEED_LEN],
+    [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F],
+  ];
+
+  for (idx, v) in fixture.vectors.iter().enumerate() {
+    let sk_bytes = decode_hex_bytes(&v.sk).expect("sk hex");
+    let msg = decode_hex_bytes(&v.message).expect("message hex");
+    let ctx = decode_hex_bytes(&v.context).expect("context hex");
+    let det_sig = decode_hex_bytes(&v.signature).expect("deterministic signature hex");
+
+    let sk = MlDsa65SecretKey::try_from_slice(&sk_bytes).expect("valid ML-DSA-65 sk");
+    let pk = sk.public_key();
+    let ref_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes.try_into().expect("sk len")).expect("valid fips204 sk");
+    let ref_pk = ref_sk.get_public_key();
+
+    let rnd = &hedged_rnds[idx % hedged_rnds.len()];
+    let hedged_raw = ref_sk.try_sign_with_seed(rnd, &msg, &ctx).expect("fips204 hedged sign");
+    let hedged_raw_repeat = ref_sk.try_sign_with_seed(rnd, &msg, &ctx).expect("fips204 hedged sign repeat");
+    assert_eq!(hedged_raw, hedged_raw_repeat, "vector {}: hedged signing must be reproducible for fixed rnd", v.id);
+    assert_ne!(hedged_raw.as_slice(), det_sig.as_slice(), "vector {}: hedged signature must differ from deterministic signature", v.id);
+
+    let hedged_sig = MlDsa65Signature::from_bytes(hedged_raw);
+    assert!(pk.verify(&msg, &hedged_sig, &ctx), "vector {}: cordis verify must accept hedged sig", v.id);
+    assert_eq!(pk.verify_strict(&msg, &hedged_sig, &ctx), Ok(()), "vector {}: cordis verify_strict must accept hedged sig", v.id);
+    assert!(ref_pk.verify(&msg, &hedged_raw, &ctx), "vector {}: fips204 verify must accept hedged sig", v.id);
+
+    // Flipping a bit in message or signature must be rejected by both verifiers.
+    let mut bad_sig = hedged_raw;
+    bad_sig[0] ^= 0x01;
+    assert_rejects_and_matches_ref(&pk, &ref_pk, &msg, bad_sig, &ctx, &format!("hedged vector {} tampered c_tilde", v.id));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let os_hedged_1 = sk.sign(&msg, &ctx).expect("OS-RNG hedged sign 1");
+      let os_hedged_2 = sk.sign(&msg, &ctx).expect("OS-RNG hedged sign 2");
+      assert_ne!(os_hedged_1, os_hedged_2, "vector {}: two OS-RNG hedged signatures must differ", v.id);
+      assert_eq!(pk.verify_strict(&msg, &os_hedged_1, &ctx), Ok(()));
+      assert_eq!(pk.verify_strict(&msg, &os_hedged_2, &ctx), Ok(()));
+      assert!(ref_pk.verify(&msg, os_hedged_1.as_bytes(), &ctx));
+      assert!(ref_pk.verify(&msg, os_hedged_2.as_bytes(), &ctx));
+    }
+  }
+}

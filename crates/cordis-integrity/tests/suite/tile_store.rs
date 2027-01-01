@@ -4262,3 +4262,155 @@ fn posix_tile_store_zero_clone_and_batched_proof_benchmark() {
     "POSIX ZERO-CLONE & BATCHED PROOFS: serve_hash={serve_hash_ns:.1} ns/op, serve_data={serve_data_ns:.1} ns/op, verified_entry={verified_entry_ns:.1} ns/op, merkle_root={merkle_root_ns:.1} ns/op, inc_proof={inc_proof_ns:.1} ns/op, cons_proof={cons_proof_ns:.1} ns/op"
   );
 }
+
+#[test]
+fn memory_read_session_blocks_writer_and_allows_parallel_readers() {
+  use std::sync::{Barrier, mpsc};
+
+  let store = Arc::new(MemoryTileStore::new());
+  let initial_hashes = tile_hashes();
+  store.write_tile(0, 0, &initial_hashes[..4]).unwrap();
+
+  let writer_entered = Arc::new(Barrier::new(2));
+  let writer_done = Arc::new(AtomicBool::new(false));
+  let (done_tx, done_rx) = mpsc::channel();
+
+  std::thread::scope(|s| {
+    let store_w = Arc::clone(&store);
+    let barrier_w = Arc::clone(&writer_entered);
+    let done_w = Arc::clone(&writer_done);
+    let next_hashes = initial_hashes[..8].to_vec();
+    let writer = s.spawn(move || {
+      barrier_w.wait();
+      store_w.write_tile(0, 0, &next_hashes).unwrap();
+      done_w.store(true, Ordering::Release);
+      done_tx.send(()).unwrap();
+    });
+
+    store
+      .with_tile_read_session(&mut |session| {
+        writer_entered.wait();
+        for _ in 0..64 {
+          std::thread::yield_now();
+          assert!(!writer_done.load(Ordering::Acquire), "writer must remain blocked while MemoryReadSession holds RwLockReadGuard");
+        }
+        // Snapshot still observes the pre-write width=4 tile and does not observe width=8 yet.
+        assert_eq!(
+          session.read_complete_subtree_hash(0, 0, 4, 0, 2)?,
+          Some(merkle_node_hash(&merkle_node_hash(&initial_hashes[0], &initial_hashes[1]), &merkle_node_hash(&initial_hashes[2], &initial_hashes[3])))
+        );
+        assert_eq!(session.read_complete_subtree_hash(0, 0, 8, 0, 3)?, None);
+        Ok(())
+      })
+      .unwrap();
+
+    done_rx.recv().unwrap();
+    writer.join().unwrap();
+    assert!(writer_done.load(Ordering::Acquire));
+  });
+
+  // After the read session drops its guard, the writer's update is visible.
+  assert_eq!(store.read_tile(0, 0, 8).unwrap().as_deref(), Some(&initial_hashes[..8]));
+
+  // Two parallel read sessions can hold shared read guards simultaneously without blocking each other.
+  let reader_barrier = Arc::new(Barrier::new(2));
+  std::thread::scope(|s| {
+    let store_a = Arc::clone(&store);
+    let barrier_a = Arc::clone(&reader_barrier);
+    let h1 = s.spawn(move || {
+      store_a
+        .with_tile_read_session(&mut |session| {
+          barrier_a.wait();
+          assert!(session.read_complete_subtree_hash(0, 0, 8, 0, 3)?.is_some());
+          Ok(())
+        })
+        .unwrap();
+    });
+    let store_b = Arc::clone(&store);
+    let barrier_b = Arc::clone(&reader_barrier);
+    let h2 = s.spawn(move || {
+      store_b
+        .with_tile_read_session(&mut |session| {
+          barrier_b.wait();
+          assert!(session.read_complete_subtree_hash(0, 0, 8, 4, 2)?.is_some());
+          Ok(())
+        })
+        .unwrap();
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+  });
+}
+
+#[test]
+fn memory_tile_store_concurrent_proofs_under_appends_and_parallel_readers() {
+  use std::sync::atomic::AtomicU64;
+
+  const TOTAL: u64 = 600;
+  let store = Arc::new(MemoryTileStore::new());
+  let mut ledger = IntegrityLedger::with_tile_store(LedgerLimits { max_entries: 32, ..LedgerLimits::default() }, Arc::clone(&store) as Arc<dyn MerkleTileStore>);
+
+  // Pre-seed an initial prefix so readers can query immediately while appends run concurrently.
+  let mut expected_entries = Vec::with_capacity(TOTAL as usize);
+  let mut expected_roots = Vec::with_capacity(TOTAL as usize + 1);
+  expected_roots.push(ledger.merkle_root());
+  for i in 0..32u64 {
+    let eh = ledger.append(format!("seed-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash;
+    expected_entries.push(eh);
+    expected_roots.push(ledger.merkle_root());
+  }
+
+  let committed_size = Arc::new(AtomicU64::new(32));
+  let writer_finished = Arc::new(AtomicBool::new(false));
+  let seed_entries = Arc::new(expected_entries.clone());
+  let seed_roots = Arc::new(expected_roots.clone());
+
+  std::thread::scope(|s| {
+    let mut readers = Vec::new();
+    for reader_id in 0..4u64 {
+      let store_r = Arc::clone(&store);
+      let committed_r = Arc::clone(&committed_size);
+      let finished_r = Arc::clone(&writer_finished);
+      let entries_r = Arc::clone(&seed_entries);
+      let roots_r = Arc::clone(&seed_roots);
+      readers.push(s.spawn(move || {
+        let mut iterations = 0usize;
+        loop {
+          let size = committed_r.load(Ordering::Acquire);
+          let root = tile_merkle_root(store_r.as_ref(), size).unwrap();
+          let leaf_idx = (reader_id * 7) % 32;
+          let inc = tile_inclusion_proof(store_r.as_ref(), size, leaf_idx).unwrap();
+          verify_inclusion(&inc, &entries_r[leaf_idx as usize], &root).unwrap();
+          let old_size = (reader_id + 1) * 8;
+          let cons = tile_consistency_proof(store_r.as_ref(), old_size, size).unwrap();
+          verify_consistency(&cons, &roots_r[old_size as usize], &root).unwrap();
+          iterations += 1;
+          if finished_r.load(Ordering::Acquire) && iterations >= 4 {
+            break;
+          }
+          std::thread::yield_now();
+        }
+      }));
+    }
+
+    for i in 32..TOTAL {
+      let eh = ledger.append(format!("live-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash;
+      expected_entries.push(eh);
+      expected_roots.push(ledger.merkle_root());
+      committed_size.store(i + 1, Ordering::Release);
+    }
+    writer_finished.store(true, Ordering::Release);
+
+    for r in readers {
+      r.join().unwrap();
+    }
+  });
+
+  // Final consistency check across the full 600-entry tree.
+  let final_root = tile_merkle_root(store.as_ref(), TOTAL).unwrap();
+  assert_eq!(final_root, expected_roots[TOTAL as usize]);
+  for &old_size in &[1u64, 32, 255, 256, 257, 512, 599, TOTAL] {
+    let cons = tile_consistency_proof(store.as_ref(), old_size, TOTAL).unwrap();
+    verify_consistency(&cons, &expected_roots[old_size as usize], &final_root).unwrap();
+  }
+}

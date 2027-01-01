@@ -28,6 +28,12 @@ pub enum IntegrityError {
     required: crate::trust_store::KeyRoles,
     actual: crate::trust_store::KeyRoles,
   },
+  #[cfg(feature = "pqc")]
+  UnauthorizedTargetPath {
+    key_id: Blake3Hash,
+    role: crate::trust_store::KeyRoles,
+    target_path: String,
+  },
   NotYetValid {
     key_id: Blake3Hash,
     not_before: u64,
@@ -111,6 +117,10 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::UntrustedKey(id) => write!(f, "ML-DSA-65 key {id} is not trusted"),
   #[cfg(feature = "pqc")]
   Self::UnauthorizedRole { key_id, required, actual } => write!(f, "ML-DSA-65 key {key_id} lacks required role {required} (has {actual})"),
+  #[cfg(feature = "pqc")]
+  Self::UnauthorizedTargetPath { key_id, role, target_path } => {
+    write!(f, "ML-DSA-65 key {key_id} is not delegated for role {role} on target path {target_path:?}")
+  }
   Self::NotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 key {key_id} is not yet valid: not_before {not_before}, now {now}"),
   Self::Expired { key_id, expires_at, now } => write!(f, "ML-DSA-65 key {key_id} is expired: expires_at {expires_at}, now {now}"),
   Self::ClockUnavailable(m) => f.write_str(m),

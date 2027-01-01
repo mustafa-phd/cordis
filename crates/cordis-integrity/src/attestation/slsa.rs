@@ -31,7 +31,7 @@ fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
   u32::try_from(crate::ascii::parse_ascii_u64(bytes)?).ok()
 }
 
-pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, &[u8])> {
+pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, bool, &[u8])> {
   let b = ts.as_bytes();
   if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
     return None;
@@ -91,10 +91,10 @@ pub(super) fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, &[u8])> {
   if second == 60 && utc_minute_secs.rem_euclid(86_400) != 86_340 {
     return None;
   }
-  Some((utc_minute_secs + i64::from(second.min(59)), frac))
+  Some((utc_minute_secs + i64::from(second.min(59)), second == 60, frac))
 }
 
-pub(super) fn validate_rfc3339_timestamp<'a>(ts: &'a str, field: &'static str) -> Result<(i64, &'a [u8]), IntegrityError> {
+pub(super) fn validate_rfc3339_timestamp<'a>(ts: &'a str, field: &'static str) -> Result<(i64, bool, &'a [u8]), IntegrityError> {
   check_bounded_str(ts.len(), MAX_SLSA_TIMESTAMP_BYTES, field, Some("SLSA metadata timestamp cannot be empty"))?;
   parse_rfc3339_unix_secs(ts).ok_or_else(|| ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")))
 }
@@ -108,7 +108,7 @@ pub(super) fn verify_timestamp_freshness(
   let Some(ts) = timestamp else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
   };
-  let Some((ts_secs, _)) = parse_rfc3339_unix_secs(ts) else {
+  let Some((ts_secs, _, _)) = parse_rfc3339_unix_secs(ts) else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} invalid {field_name} timestamp: {ts:?}")));
   };
   let ts_i128 = i128::from(ts_secs);

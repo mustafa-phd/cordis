@@ -88,8 +88,11 @@ fn simple_digest(v: u16, k: &Blake3Hash, body: &String) -> Blake3Hash {
 }
 
 #[cfg(feature = "pqc")]
+const EMPTY_DELEGATIONS: &[()] = &[];
+
+#[cfg(feature = "pqc")]
 fn build_store_wire(pk: &MlDsa65PublicKey, f: [&[u8]; 8]) -> Vec<u8> {
-  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()], &[0]])
+  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()], &[0], &[0]])
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -800,6 +803,7 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
     0u64,
     vec![KeyRoles::OPERATIONAL.bits(); 2],
     &empty_names,
+    EMPTY_DELEGATIONS,
   ))
   .unwrap();
   let dup_store = TrustStore::from_postcard(&dup_ok).unwrap();
@@ -812,11 +816,13 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
     0u64,
     vec![KeyRoles::OPERATIONAL.bits(); 2],
     &empty_names,
+    EMPTY_DELEGATIONS,
   ))
   .unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_disjoint), Err(IntegrityError::InvalidKey(_))));
 
-  let valid_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()], &empty_names)).unwrap();
+  let valid_win =
+    encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()], &empty_names, EMPTY_DELEGATIONS)).unwrap();
   let mut corrupt_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
   corrupt_win.extend_from_slice(&[1u8, 0xFF]);
   let mismatched_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new(), 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
@@ -883,7 +889,7 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
   trailing.push(0x00);
   assert!(matches!(TrustStore::from_postcard(&trailing), Err(IntegrityError::Serialization(ref m)) if m.contains("trailing byte")));
 
-  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new())).unwrap();
+  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new(), EMPTY_DELEGATIONS)).unwrap();
   assert_eq!(TrustStore::from_postcard(&high_ver).unwrap().version(), 128);
   assert!(matches!(TrustStore::from_postcard(&high_ver[..high_ver.len() - 1]), Err(IntegrityError::Serialization(_))));
 
@@ -938,6 +944,7 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
     0u64,
     vec![KeyRoles::OPERATIONAL.bits(); wire_keys.len()],
     Vec::<(Blake3Hash, String)>::new(),
+    EMPTY_DELEGATIONS,
   ))
   .unwrap();
   let mut key_base = TrustStore::new();
@@ -1838,9 +1845,16 @@ fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
   target.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
   assert_eq!(target.version(), 0);
 
-  let forged_wire =
-    encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new()))
-      .unwrap();
+  let forged_wire = encode_postcard(&(
+    vec![root_kp.public_key().clone()],
+    Vec::<Blake3Hash>::new(),
+    vec![(None::<u64>, None::<u64>)],
+    u64::MAX,
+    vec![KeyRoles::ROOT.bits()],
+    Vec::<(Blake3Hash, String)>::new(),
+    EMPTY_DELEGATIONS,
+  ))
+  .unwrap();
   let forged = TrustStore::from_postcard(&forged_wire).unwrap();
   assert_eq!(forged.version(), u64::MAX);
   assert_ne!(target.digest(b"dom"), forged.digest(b"dom"));
@@ -2957,8 +2971,8 @@ fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
   let windows = vec![(None::<u64>, None::<u64>); 2];
   let roles = vec![KeyRoles::WITNESS.bits(); 2];
 
-  let encode_with_names = |names: Vec<(Blake3Hash, String)>| encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles, &names)).unwrap();
-  let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names)).unwrap();
+  let encode_with_names = |names: Vec<(Blake3Hash, String)>| encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS)).unwrap();
+  let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS)).unwrap();
 
   // Duplicate key, out-of-order keys, orphan/unknown key, revoked key, empty/invalid signer names.
   let bad_cases: Vec<(Vec<(Blake3Hash, String)>, &str)> = vec![
@@ -3140,7 +3154,8 @@ fn trust_store_tuf_sequential_versions_reject_skip_replay_rollback_and_overflow(
 
   // Overflow when current store is at u64::MAX fails with TrustStoreVersionOverflow.
   let empty_names = Vec::<(Blake3Hash, String)>::new();
-  let max_wire = encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], &empty_names)).unwrap();
+  let max_wire =
+    encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], &empty_names, EMPTY_DELEGATIONS)).unwrap();
   let mut max_store = TrustStore::from_postcard(&max_wire).unwrap();
   assert_eq!(max_store.version(), u64::MAX);
   let u_max = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), u64::MAX, 5_000, target).unwrap();
@@ -3391,6 +3406,7 @@ fn trust_store_sorted_storage_index_consistency_and_reference_digest() {
     ref_h.update(id.as_bytes());
     ref_h.update_len_prefixed(name.as_bytes());
   }
+  ref_h.update(&0u64.to_le_bytes());
   assert_eq!(store.digest(domain), ref_h.finalize());
 
   // Unsorted legacy wire with duplicate revocations deserializes to byte-for-byte identical canonical store.
@@ -3400,7 +3416,7 @@ fn trust_store_sorted_storage_index_consistency_and_reference_digest() {
   let mut dup_revoked: Vec<_> = revoked_ids.iter().rev().copied().collect();
   dup_revoked.push(revoked_ids[0]);
   let signer_vec: Vec<_> = signer_map.iter().map(|(&id, n)| (id, n.clone())).collect();
-  let legacy_wire = encode_postcard(&(rev_keys, dup_revoked, rev_windows, store.version(), rev_roles, signer_vec)).unwrap();
+  let legacy_wire = encode_postcard(&(rev_keys, dup_revoked, rev_windows, store.version(), rev_roles, signer_vec, EMPTY_DELEGATIONS)).unwrap();
   let reloaded = TrustStore::from_postcard(&legacy_wire).unwrap();
   assert_eq!(reloaded, store);
   assert_eq!(reloaded.to_postcard().unwrap(), store.to_postcard().unwrap());
@@ -3942,4 +3958,235 @@ fn blake3_hex_serde_helpers_serialize_expected_json() {
   assert_eq!(val["some"], serde_json::Value::String(h2.to_hex()));
   assert_eq!(val["none"], serde_json::Value::Null);
   assert_eq!(val["list"], serde_json::json!([h1.to_hex(), h2.to_hex()]));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_path_delegations_exact_prefix_glob_terminating_and_traversal() {
+  use cordis_integrity::PathDelegation;
+
+  let (root_kp, pub_a, pub_b, internal_kp, cp_kp) = (kp(230), kp(231), kp(232), kp(233), kp(234));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let id_a = store.insert_with_window_and_roles(pub_a.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_b = store.insert_with_window_and_roles(pub_b.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_int = store.insert_with_window_and_roles(internal_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_cp = store.insert_with_window_and_roles(cp_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::CHECKPOINT).unwrap();
+
+  // Empty delegation table preserves existing unscoped behavior while rejecting malformed paths.
+  assert!(store.delegations().is_empty());
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "anything/plugin.wasm", 500).unwrap(), pub_a.public_key());
+  for bad_path in ["", "/", ".", "..", "../secret.wasm", "acme/../secret.wasm", "acme/foo\0bar.wasm", "acme/foo\nbar.wasm", "acme\\auth.wasm", &"a".repeat(PathDelegation::MAX_PATH_BYTES + 1)] {
+    assert!(
+      matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, bad_path, 500), Err(IntegrityError::PolicyViolation(_) | IntegrityError::LimitExceeded { .. })),
+      "malformed path {bad_path:?} must be rejected"
+    );
+  }
+
+  // Add ordered delegations: terminating core/*, exact + prefix + glob rules, and fallback wildcard *.
+  store.add_delegation(PathDelegation::new("core", KeyRoles::WASM_PLUGIN, vec![id_int], vec!["core/*".into()], true).unwrap()).unwrap();
+  store
+    .add_delegation(
+      PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["/acme/exact.wasm".into(), "acme/dir/".into(), "acme/v?/mod-*.wasm".into(), "utf8/café-?.wasm".into()], false).unwrap(),
+    )
+    .unwrap();
+  store.add_delegation(PathDelegation::new("partner", KeyRoles::WASM_PLUGIN, vec![id_b], vec!["partner/*".into()], false).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("fallback", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["*".into()], false).unwrap()).unwrap();
+  assert_eq!(store.delegations_len(), 4);
+
+  // Terminating rule: internal key passes core/router.wasm, pub_a is blocked despite trailing '*' fallback!
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_int, KeyRoles::WASM_PLUGIN, "core/router.wasm", 500).unwrap(), internal_kp.public_key());
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "core/router.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_a, role: KeyRoles::WASM_PLUGIN, target_path: "core/router.wasm".into() })
+  );
+
+  // Exact, segment prefix, ? and * wildcards, UTF-8 single-char ?, and leading/redundant slash normalization.
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "/acme//./exact.wasm", 500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/dir/sub/p.wasm", 500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/v2/mod-auth.wasm", 500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "utf8/café-α.wasm", 500).is_ok());
+  assert!(store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::WASM_PLUGIN, "partner/billing.wasm", 500).is_ok());
+
+  // Non-matching publisher fails with UnauthorizedTargetPath on non-fallback paths; pub_a reaches '*' fallback for other/*.
+  assert!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "other/misc.wasm", 500).is_ok());
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_b, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_b, role: KeyRoles::WASM_PLUGIN, target_path: "acme/exact.wasm".into() })
+  );
+
+  // Remove fallback rule: now partner/billing.wasm rejects pub_a.
+  assert!(store.remove_delegation("fallback").is_some());
+  assert_eq!(
+    store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "partner/billing.wasm", 500),
+    Err(IntegrityError::UnauthorizedTargetPath { key_id: id_a, role: KeyRoles::WASM_PLUGIN, target_path: "partner/billing.wasm".into() })
+  );
+  // Segment prefix 'acme/dir/' must not match 'acme/dir-other/x.wasm' or 'acme/dir'.
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/dir-other/x.wasm", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/dir", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+  // UTF-8 '?' must match exactly one scalar value, not two.
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "utf8/café-αβ.wasm", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+
+  // Unscoped roles (CHECKPOINT) are unaffected when delegations only govern WASM_PLUGIN.
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_cp, KeyRoles::CHECKPOINT, "checkpoint/prod", 500).unwrap(), cp_kp.public_key());
+
+  // Validity window, role mismatch, and revocation take precedence over path checks.
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 50), Err(IntegrityError::NotYetValid { .. })));
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 9_500), Err(IntegrityError::Expired { .. })));
+  assert!(matches!(store.resolve_key_for_role_and_path_at(&id_cp, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 500), Err(IntegrityError::UnauthorizedRole { .. })));
+
+  assert!(store.revoke(id_a));
+  assert_eq!(store.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/exact.wasm", 500), Err(IntegrityError::RevokedKey(id_a)));
+  assert!(!store.delegations().iter().any(|d| d.authorizes_key(&id_a)), "revoke must prune revoked key ID from all delegations");
+  assert_eq!(store.add_delegation(PathDelegation::new("rev-attempt", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["x/*".into()], false).unwrap()), Err(IntegrityError::RevokedKey(id_a)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_path_delegations_postcard_digest_signed_update_and_bounds() {
+  use cordis_integrity::PathDelegation;
+
+  let (root_kp, pub_a, pub_b) = (kp(235), kp(236), kp(237));
+  let mut base = TrustStore::new();
+  base.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let id_a = base.insert_with_window_and_roles(pub_a.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  let id_b = base.insert_with_window_and_roles(pub_b.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let d0 = base.digest(b"delegation-digest");
+
+  let mut next = base.clone();
+  next.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*".into()], false).unwrap()).unwrap();
+  let d1 = next.digest(b"delegation-digest");
+  assert_ne!(d0, d1, "adding a delegation must change TrustStore::digest");
+
+  // Mutating terminating flag, pattern, or key_ids each changes digest.
+  let mut next_term = next.clone();
+  next_term.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/*".into()], true).unwrap()).unwrap();
+  assert_ne!(d1, next_term.digest(b"delegation-digest"));
+
+  let mut next_pat = next.clone();
+  next_pat.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/v1/*".into()], false).unwrap()).unwrap();
+  assert_ne!(d1, next_pat.digest(b"delegation-digest"));
+
+  let mut next_key = next.clone();
+  next_key.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id_a, id_b], vec!["acme/*".into()], false).unwrap()).unwrap();
+  assert_ne!(d1, next_key.digest(b"delegation-digest"));
+
+  // Postcard & JSON round-trip preserves delegations identically.
+  let wire = next_term.to_postcard().unwrap();
+  let rt = TrustStore::from_postcard(&wire).unwrap();
+  assert_eq!(rt, next_term);
+  assert_eq!(rt.delegations(), next_term.delegations());
+  let json = serde_json::to_string(&next_term).unwrap();
+  assert_eq!(serde_json::from_str::<TrustStore>(&json).unwrap(), next_term);
+
+  // SignedTrustStoreUpdate authenticates delegations and rejects tampered delegation bytes.
+  let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 5_000, next_term.clone()).unwrap();
+  let mut tampered = update.clone();
+  tampered.body.store.clear_delegations();
+  assert_eq!(base.verify_signed_update_at(&tampered, 500), Err(IntegrityError::VerificationFailed));
+
+  let update_wire = update.to_postcard().unwrap();
+  let update_rt = TrustStoreUpdate::from_postcard(&update_wire).unwrap();
+  base.apply_signed_update_at(&update_rt, 500).unwrap();
+  assert_eq!(base.delegations(), next_term.delegations());
+  assert!(base.resolve_key_for_role_and_path_at(&id_a, KeyRoles::WASM_PLUGIN, "acme/auth.wasm", 500).is_ok());
+  assert!(matches!(base.resolve_key_for_role_and_path_at(&id_b, KeyRoles::WASM_PLUGIN, "acme/auth.wasm", 500), Err(IntegrityError::UnauthorizedTargetPath { .. })));
+
+  // try_extend_from merges non-conflicting delegations and rejects conflicting ones.
+  let mut extra = TrustStore::new();
+  extra.insert_with_window_and_roles(pub_b.public_key().clone(), Some(100), Some(9_000), KeyRoles::WASM_PLUGIN).unwrap();
+  extra.add_delegation(PathDelegation::new("partner", KeyRoles::WASM_PLUGIN, vec![id_b], vec!["partner/*".into()], false).unwrap()).unwrap();
+  base.try_extend_from(extra).unwrap();
+  assert_eq!(base.delegations_len(), 2);
+  assert!(base.resolve_key_for_role_and_path_at(&id_b, KeyRoles::WASM_PLUGIN, "partner/pay.wasm", 500).is_ok());
+
+  let mut conflict = TrustStore::new();
+  conflict.add_delegation(PathDelegation::new("partner", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["partner/*".into()], false).unwrap()).unwrap();
+  assert!(matches!(base.try_extend_from(conflict), Err(IntegrityError::PolicyViolation(_))));
+
+  // Malformed wire delegations (duplicate name, unsorted key_ids, traversal pattern, >MAX_DELEGATIONS) fail closed.
+  let keys = vec![root_kp.public_key().clone()];
+  let empty_rev = Vec::<Blake3Hash>::new();
+  let wins = vec![(None::<u64>, None::<u64>)];
+  let roles = vec![KeyRoles::ROOT.bits()];
+  let empty_names = Vec::<(Blake3Hash, String)>::new();
+  let dup_dels =
+    vec![("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["a/*".to_owned()], false), ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_b], vec!["b/*".to_owned()], false)];
+  let dup_wire = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, &dup_dels)).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&dup_wire), Err(IntegrityError::Serialization(_))));
+
+  let (hi, lo) = if id_a > id_b { (id_a, id_b) } else { (id_b, id_a) };
+  let unsorted_keys_wire =
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![hi, lo], vec!["a/*".to_owned()], false)])).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&unsorted_keys_wire), Err(IntegrityError::Serialization(_))));
+
+  let traversal_wire =
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("t".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["../x".to_owned()], false)])).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&traversal_wire), Err(IntegrityError::PolicyViolation(_))));
+
+  let prefix = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names)).unwrap();
+  let mut too_many_dels = prefix;
+  too_many_dels.extend_from_slice(&encode_postcard(&((TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS + 1) as u64)).unwrap());
+  assert_eq!(
+    TrustStore::from_postcard(&too_many_dels),
+    Err(IntegrityError::LimitExceeded { kind: "trust store delegations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, actual: TrustStore::DEFAULT_MAX_TRUST_STORE_DELEGATIONS + 1 })
+  );
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn rfc9162_consistency_proof_five_normative_rejection_cases() {
+  let mut ledger = IntegrityLedger::new();
+  let mut roots = vec![ledger.merkle_root()];
+  for i in 0..16u64 {
+    ledger.append(format!("rfc9162-{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+    roots.push(ledger.merkle_root());
+  }
+
+  // 1. Empty old tree (old_size == 0): non-empty proof hashes or non-empty old/new root rejected.
+  let empty_with_hash = MerkleConsistencyProof { old_size: 0, new_size: 8, hashes: vec![blake3_hash(b"extra")] };
+  assert_eq!(verify_consistency(&empty_with_hash, &merkle_empty_root(), &roots[8]), Err(IntegrityError::VerificationFailed));
+  let empty_bad_old = MerkleConsistencyProof { old_size: 0, new_size: 8, hashes: Vec::new() };
+  assert!(matches!(verify_consistency(&empty_bad_old, &blake3_hash(b"not-empty-root"), &roots[8]), Err(IntegrityError::DigestMismatch { .. })));
+  let zero_to_zero_bad_new = MerkleConsistencyProof { old_size: 0, new_size: 0, hashes: Vec::new() };
+  assert!(matches!(verify_consistency(&zero_to_zero_bad_new, &merkle_empty_root(), &blake3_hash(b"not-empty-root")), Err(IntegrityError::DigestMismatch { .. })));
+
+  // 2. Equal non-zero tree sizes (old_size == new_size): non-empty proof hashes or mismatched roots rejected.
+  let eq_with_hash = MerkleConsistencyProof { old_size: 8, new_size: 8, hashes: vec![roots[8]] };
+  assert_eq!(verify_consistency(&eq_with_hash, &roots[8], &roots[8]), Err(IntegrityError::VerificationFailed));
+  let eq_mismatched = MerkleConsistencyProof { old_size: 8, new_size: 8, hashes: Vec::new() };
+  assert!(matches!(verify_consistency(&eq_mismatched, &roots[8], &roots[7]), Err(IntegrityError::DigestMismatch { .. })));
+
+  // 3. Truncated proof (empty or missing trailing hashes) for both non-power-of-two and power-of-two old_size.
+  let p5 = ledger.merkle_consistency_proof(5).unwrap();
+  assert!(verify_consistency(&p5, &roots[5], &roots[16]).is_ok());
+  assert_eq!(verify_consistency(&MerkleConsistencyProof { old_size: 5, new_size: 16, hashes: Vec::new() }, &roots[5], &roots[16]), Err(IntegrityError::VerificationFailed));
+  let mut p5_trunc = p5.clone();
+  p5_trunc.hashes.pop();
+  assert_eq!(verify_consistency(&p5_trunc, &roots[5], &roots[16]), Err(IntegrityError::VerificationFailed));
+  assert_eq!(verify_consistency(&MerkleConsistencyProof { old_size: 4, new_size: 16, hashes: Vec::new() }, &roots[4], &roots[16]), Err(IntegrityError::VerificationFailed));
+
+  // 4. Trailing extra hashes after reaching tree root and oversized (> 64) proof hashes.
+  let mut p5_extra = p5.clone();
+  p5_extra.hashes.push(blake3_hash(b"trailing"));
+  assert_eq!(verify_consistency(&p5_extra, &roots[5], &roots[16]), Err(IntegrityError::VerificationFailed));
+  let oversized = MerkleConsistencyProof { old_size: 5, new_size: 16, hashes: vec![blake3_hash(b"x"); 65] };
+  assert_eq!(verify_consistency(&oversized, &roots[5], &roots[16]), Err(IntegrityError::VerificationFailed));
+
+  // 5. Power-of-two vs non-power-of-two structural confusion (prepending old_root on power-of-two,
+  // omitting first on non-power-of-two, and old_size > new_size).
+  let p4 = ledger.merkle_consistency_proof(4).unwrap();
+  assert!(verify_consistency(&p4, &roots[4], &roots[16]).is_ok());
+  let mut p4_prepended = p4.clone();
+  p4_prepended.hashes.insert(0, roots[4]);
+  assert_eq!(verify_consistency(&p4_prepended, &roots[4], &roots[16]), Err(IntegrityError::VerificationFailed));
+  let mut p5_missing_first = p5;
+  p5_missing_first.hashes.remove(0);
+  assert_eq!(verify_consistency(&p5_missing_first, &roots[5], &roots[16]), Err(IntegrityError::VerificationFailed));
+  assert_eq!(
+    verify_consistency(&MerkleConsistencyProof { old_size: 9, new_size: 8, hashes: Vec::new() }, &roots[9], &roots[8]),
+    Err(IntegrityError::SequenceMismatch { index: 0, expected: 9, actual: 8 })
+  );
 }
