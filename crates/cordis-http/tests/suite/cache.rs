@@ -1177,3 +1177,130 @@ async fn cache_hits_and_304_revalidations_enforce_auto_decompress_and_decompress
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn vary_evolution_304_and_200_evicts_superseded_schema_and_selects_newest() {
+  // 1. 304 Not Modified adding Vary: Accept-Language must evict the old unvaried slot so
+  //    subsequent matching requests hit cache (0 origin calls) and non-matching requests miss.
+  let (ctx, http, calls, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "body-en").with_header("cache-control", "max-age=0").with_header("etag", "\"v1\"")),
+    1 => {
+      assert_eq!(init.headers.get("if-none-match"), Some("\"v1\""));
+      Ok(HttpResponse::empty(304, "Not Modified").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language"))
+    }
+    2 => {
+      assert_eq!(init.headers.get("accept-language"), Some("fr"));
+      Ok(HttpResponse::new(200, "OK", "body-fr").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language"))
+    }
+    _ => panic!("unexpected origin call {n}"),
+  });
+
+  let r1 = http.get("http://vary-evo.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r1.text().await.unwrap(), "body-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+  let r2 = http.get("http://vary-evo.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers.get("vary"), Some("Accept-Language"));
+  assert_eq!(r2.text().await.unwrap(), "body-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+  // Matching Accept-Language: en must hit the fresh revalidated variant (0 origin calls).
+  let r3 = http.get("http://vary-evo.test/page").header("accept-language", "en").send().await.unwrap();
+  assert_eq!(r3.headers.get("vary"), Some("Accept-Language"));
+  assert_eq!(r3.text().await.unwrap(), "body-en");
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "matching variant must hit cache without origin call");
+
+  // Different Accept-Language: fr must NOT serve the old unvaried slot.
+  let r4 = http.get("http://vary-evo.test/page").header("accept-language", "fr").send().await.unwrap();
+  assert_eq!(r4.text().await.unwrap(), "body-fr");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+  // Both en and fr variants share the same Vary header names and must coexist in cache.
+  assert_eq!(http.get("http://vary-evo.test/page").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "body-en");
+  assert_eq!(http.get("http://vary-evo.test/page").header("accept-language", "fr").send().await.unwrap().text().await.unwrap(), "body-fr");
+  assert_eq!(calls.load(Ordering::SeqCst), 3);
+  ctx.fiber().dispose().await.unwrap();
+
+  // 2. 200 OK tightening Vary (unvaried -> Vary: Accept-Language -> Vary: Accept-Language, Accept)
+  //    must evict superseded schemas while keeping same-schema variants isolated.
+  let (ctx2, http2, calls2, _) = mock_http(HttpConfig::new().cache(CacheConfig::new()), |_url, init, n| match n {
+    0 => Ok(HttpResponse::new(200, "OK", "unvaried-0").with_header("cache-control", "max-age=0")),
+    1 => Ok(HttpResponse::new(200, "OK", "lang-en-1").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language")),
+    2 => Ok(HttpResponse::new(200, "OK", "lang-fr-2").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language")),
+    3 => Ok(
+      HttpResponse::new(200, "OK", format!("tight:{}:{}", init.headers.get("accept-language").unwrap_or(""), init.headers.get("accept").unwrap_or("")))
+        .with_header("cache-control", "max-age=3600")
+        .with_header("vary", "Accept-Language, Accept"),
+    ),
+    4 => Ok(HttpResponse::new(200, "OK", "tight-fr-text").with_header("cache-control", "max-age=3600").with_header("vary", "Accept-Language, Accept")),
+    _ => panic!("unexpected origin call {n}"),
+  });
+
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "unvaried-0");
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "lang-en-1");
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "en").send().await.unwrap().text().await.unwrap(), "lang-en-1");
+  assert_eq!(calls2.load(Ordering::SeqCst), 2);
+  // Different Accept-Language must miss (old unvaried slot was evicted).
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "fr").send().await.unwrap().text().await.unwrap(), "lang-fr-2");
+  assert_eq!(calls2.load(Ordering::SeqCst), 3);
+  // Reload tightens Vary to Accept-Language, Accept -> evicts prior Accept-Language-only slots.
+  assert_eq!(
+    http2.get("http://vary-tight.test/doc").header("accept-language", "en").header("accept", "application/json").cache_mode(CacheMode::Reload).send().await.unwrap().text().await.unwrap(),
+    "tight:en:application/json"
+  );
+  assert_eq!(calls2.load(Ordering::SeqCst), 4);
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "en").header("accept", "application/json").send().await.unwrap().text().await.unwrap(), "tight:en:application/json");
+  assert_eq!(calls2.load(Ordering::SeqCst), 4);
+  // Previously cached Accept-Language: fr slot was evicted by the stricter Vary schema.
+  assert_eq!(http2.get("http://vary-tight.test/doc").header("accept-language", "fr").header("accept", "text/plain").send().await.unwrap().text().await.unwrap(), "tight-fr-text");
+  assert_eq!(calls2.load(Ordering::SeqCst), 5);
+  ctx2.fiber().dispose().await.unwrap();
+
+  // 3. Direct MemoryCacheStore invariants: byte/len accounting on schema eviction,
+  //    in-place update recency, method isolation, and Vary: * cleanup.
+  let store = MemoryCacheStore::new();
+  let mk = |body: &'static [u8], vary: Vec<(String, String)>| CachedResponse {
+    status: 200,
+    status_text: "OK".into(),
+    headers: HttpHeaders::new().with("cache-control", "max-age=300"),
+    body: Bytes::from_static(body),
+    url: "http://store-vary.test/r".into(),
+    vary,
+    request_time: 100,
+    response_time: 100,
+    initial_age: 0,
+    freshness_lifetime: 300,
+  };
+  let e_unvaried = mk(b"old-unvaried", vec![]);
+  let e_head = mk(b"", vec![]);
+  let e_en = mk(b"v-en", vec![("accept-language".into(), "en".into())]);
+  let e_fr = mk(b"v-fr", vec![("accept-language".into(), "fr".into())]);
+  let e_en_v2 = mk(b"v-en-2", vec![("accept-language".into(), "en".into())]);
+
+  store.put("GET", "http://store-vary.test/r", e_unvaried).await;
+  store.put("HEAD", "http://store-vary.test/r", e_head.clone()).await;
+  assert_eq!(store.len(), 2);
+
+  // Inserting GET with Vary: Accept-Language evicts GET unvaried but keeps HEAD intact.
+  store.put("GET", "http://store-vary.test/r", e_en).await;
+  assert_eq!(store.len(), 2);
+  assert_eq!(store.total_bytes(), e_head.estimated_bytes() + mk(b"v-en", vec![("accept-language".into(), "en".into())]).estimated_bytes());
+  assert!(store.get("GET", "http://store-vary.test/r", &HttpHeaders::new().with("accept-language", "de")).await.is_none());
+  assert!(store.get("HEAD", "http://store-vary.test/r", &HttpHeaders::new()).await.is_some());
+
+  // Coexistence of en & fr, plus in-place update of en.
+  store.put("GET", "http://store-vary.test/r", e_fr.clone()).await;
+  store.put("GET", "http://store-vary.test/r", e_en_v2.clone()).await;
+  assert_eq!(store.len(), 3);
+  assert_eq!(store.get("GET", "http://store-vary.test/r", &HttpHeaders::new().with("accept-language", "en")).await.unwrap().body.as_ref(), b"v-en-2");
+  assert_eq!(store.get("GET", "http://store-vary.test/r", &HttpHeaders::new().with("accept-language", "fr")).await.unwrap().body.as_ref(), b"v-fr");
+
+  // Vary: * evicts all GET variants and leaves HEAD intact; Vary: * on HEAD cleans up url_index completely.
+  store.put("GET", "http://store-vary.test/r", mk(b"wild", vec![("*".into(), String::new())])).await;
+  assert_eq!(store.len(), 1);
+  assert_eq!(store.total_bytes(), e_head.estimated_bytes());
+  store.put("HEAD", "http://store-vary.test/r", mk(b"", vec![("*".into(), String::new())])).await;
+  assert_eq!(store.len(), 0);
+  assert_eq!(store.total_bytes(), 0);
+}
