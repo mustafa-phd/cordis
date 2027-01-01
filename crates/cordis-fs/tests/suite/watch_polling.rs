@@ -496,9 +496,11 @@ async fn poll_watch_propagates_errors_and_unwatches_subsumed_descendants() {
   let mut parent = WatchHarness::start_exclusive(&fs, &dir.url("tree/"), poll_opts(true, Some(25))).await;
 
   dir.write("tree/child/a.txt", "a");
+  child.expect(WatchEventKind::Create, "/tree/child/a.txt").await;
+  parent.expect(WatchEventKind::Create, "/tree/child/a.txt").await;
   dir.write("tree/child/b.txt", "b");
 
-  let (mut child_a, mut parent_a) = (0usize, 0usize);
+  let (mut child_a, mut parent_a) = (1usize, 1usize);
   let child_b = next_matching_event(
     &mut child.rx,
     Duration::from_secs(5),
@@ -792,4 +794,160 @@ async fn watch_follow_symlinks_native_and_poll_with_cycle_protection_and_isolati
   poll_no_follow.dispose();
   #[cfg(target_os = "linux")]
   wait_until("all poll threads released after follow_symlinks test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_watch_follow_symlinks_native_blocks_external_escape_and_quota() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-watch-native-symlink");
+  dir.mkdir("confined/inner");
+  dir.mkdir("outside");
+  for i in 0..5usize {
+    dir.mkdir(&format!("outside/d{i}"));
+  }
+  dir.write("outside/secret.txt", "secret-v1");
+  dir.write("confined/inner/ok.txt", "ok-v1");
+
+  // External symlinks (dir + file) and an internal symlink inside ConfinedRoot.
+  dir.symlink(dir.join("outside"), "confined/escape_dir");
+  dir.symlink(dir.join("outside/secret.txt"), "confined/escape_file");
+  dir.symlink(dir.join("confined/inner"), "confined/link_in");
+
+  let outside_str = dir.join("outside").to_string_lossy().into_owned();
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+
+  let follow_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: true, ..Default::default() };
+
+  // Direct watch on external symlink targets must be denied without leaking outside path.
+  let err_dir = fs.watch_async_with(dir.url("confined/escape_dir/"), follow_opts.clone()).await.err().expect("external symlink dir watch must fail");
+  assert_eq!(err_dir.code, FsErrorCode::InterceptDenied);
+  assert!(!err_dir.to_string().contains(&outside_str), "error must not leak external path: {err_dir}");
+
+  let err_file = fs.watch_async_with(dir.url("confined/escape_file"), follow_opts.clone()).await.err().expect("external symlink file watch must fail");
+  assert_eq!(err_file.code, FsErrorCode::InterceptDenied);
+  assert!(!err_file.to_string().contains(&outside_str), "error must not leak external path: {err_file}");
+
+  // Under a tight OS watch cap (only 2 watches: confined + confined/inner), external symlink
+  // subdirs (outside + d0..d4 = 6 dirs) must consume zero OS watch quota.
+  #[cfg(target_os = "linux")]
+  let baseline_wd = crate::common::count_inotify_watches();
+  #[cfg(target_os = "linux")]
+  let _cap = MaxOsWatchesGuard::set(2);
+
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), follow_opts).await;
+  let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let err_sink = Arc::clone(&errors);
+  let _err_unsub = wh.watcher.on_error(move |e| {
+    err_sink.lock().unwrap().push(e.to_string());
+  });
+
+  #[cfg(target_os = "linux")]
+  assert!(crate::common::count_inotify_watches() <= baseline_wd + 2, "external symlink subdirs must not consume inotify watch descriptors");
+
+  // Create a dynamic external symlink while watching, mutate outside targets, and mutate inside.
+  dir.symlink(dir.join("outside"), "confined/dyn_escape");
+  dir.write("outside/d0/leak.txt", "leak");
+  dir.write("outside/secret.txt", "secret-v2");
+  dir.write("confined/inner/in.txt", "inside");
+  dir.write("confined/direct.txt", "direct");
+
+  let (mut saw_direct, mut saw_inner, mut saw_escape) = (false, false, false);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while !(saw_direct && saw_inner) {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let ev = tokio::time::timeout(rem, wh.rx.recv()).await.expect("confined native watch timed out").expect("watch closed");
+    let s = ev.url.as_str();
+    if s.contains("outside") || s.contains("/escape_dir/") || s.contains("/dyn_escape/") || s.contains("leak.txt") || s.contains("secret.txt") {
+      saw_escape = true;
+    }
+    if ev.kind == WatchEventKind::Create && s.ends_with("/confined/direct.txt") {
+      saw_direct = true;
+    } else if ev.kind == WatchEventKind::Create && (s.ends_with("/confined/inner/in.txt") || s.ends_with("/confined/link_in/in.txt")) {
+      saw_inner = true;
+    }
+  }
+  assert!(!saw_escape, "confined native watcher must never emit events for external symlink targets");
+  let recorded_errors = errors.lock().unwrap().clone();
+  assert!(recorded_errors.is_empty(), "confined native watcher must not emit errors: {recorded_errors:?}");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined native watches cleaned up", || async { crate::common::count_inotify_watches() <= baseline_wd }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_watch_follow_symlinks_poll_blocks_external_escape_and_hashing() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-watch-poll-symlink");
+  dir.mkdir("confined/inner");
+  dir.mkdir("outside/sub");
+  dir.write("outside/secret.txt", "secret-v1");
+  dir.write("confined/inner/target.txt", "aaaa");
+
+  // External FIFO: if Poll mode with compare_contents: true ever opens/hashes the external target,
+  // snapshot or poll scan will block forever on O_RDONLY open().
+  let fifo_path = dir.join("outside/hang.fifo");
+  crate::common::create_fifo(&fifo_path);
+
+  dir.symlink(dir.join("outside"), "confined/escape_dir");
+  dir.symlink(dir.join("outside/secret.txt"), "confined/escape_file");
+  dir.symlink(&fifo_path, "confined/escape_fifo");
+  dir.symlink(dir.join("confined/inner"), "confined/link_in");
+  dir.symlink(dir.join("confined/inner/target.txt"), "confined/link_file");
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+
+  for compare_contents in [false, true] {
+    let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents, follow_symlinks: true, ..Default::default() };
+    let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_sink = Arc::clone(&errors);
+    let _err_unsub = wh.watcher.on_error(move |e| {
+      err_sink.lock().unwrap().push(e.to_string());
+    });
+
+    // Mutate external targets (must produce zero events and zero errors).
+    dir.write("outside/secret.txt", if compare_contents { "secret-v3" } else { "secret-v2" });
+    dir.write(&format!("outside/sub/new_{compare_contents}.txt"), "external");
+
+    // Mutate internal files: for compare_contents=true, do an equal-length same-mtime swap.
+    let target_url = dir.url("confined/inner/target.txt");
+    if compare_contents {
+      let st = fs.stat(&target_url).await.unwrap();
+      dir.write("confined/inner/target.txt", "bbbb");
+      fs.set_times(&target_url, FileTimes { accessed_ms: None, modified_ms: Some(st.mtime_ms) }).await.unwrap();
+    } else {
+      dir.write("confined/inner/target.txt", "cccc-longer");
+      bump_mtime(&fs, &target_url, 2_000).await;
+    }
+    let direct_name = format!("direct_{compare_contents}.txt");
+    dir.write(&format!("confined/{direct_name}"), "ok");
+
+    let (mut saw_direct, mut saw_target, mut saw_escape) = (false, false, false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_direct && saw_target) {
+      let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let ev = tokio::time::timeout(rem, wh.rx.recv()).await.expect("confined poll watch timed out").expect("watch closed");
+      let s = ev.url.as_str();
+      if s.contains("outside") || s.contains("/escape_dir") || s.contains("/escape_file") || s.contains("/escape_fifo") || s.contains("secret.txt") {
+        saw_escape = true;
+      }
+      if ev.kind == WatchEventKind::Create && s.ends_with(&format!("/confined/{direct_name}")) {
+        saw_direct = true;
+      } else if ev.kind == WatchEventKind::Modify && (s.ends_with("/confined/inner/target.txt") || s.ends_with("/confined/link_file") || s.ends_with("/confined/link_in/target.txt")) {
+        saw_target = true;
+      }
+    }
+    assert!(!saw_escape, "confined poll watcher (compare_contents={compare_contents}) must never emit events for external symlink targets");
+    let recorded_errors = errors.lock().unwrap().clone();
+    assert!(recorded_errors.is_empty(), "confined poll watcher must not emit errors: {recorded_errors:?}");
+
+    wh.dispose();
+    #[cfg(target_os = "linux")]
+    wait_until("confined poll thread shutdown", || async { count_poll_threads() == 0 }).await;
+  }
 }

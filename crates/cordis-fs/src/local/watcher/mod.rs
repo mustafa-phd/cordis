@@ -59,7 +59,7 @@ struct OverflowState {
   paths: FastHashSet<PathBuf>,
   collapsed_dirs: FastHashSet<PathBuf>,
   #[cfg(target_os = "linux")]
-  ignored_wds: Vec<(bool, i32, u64)>,
+  ignored_wds: Vec<(NativeMode, i32, u64)>,
 }
 impl OverflowState {
   fn record(&mut self, dropped: notify::Result<Event>) {
@@ -162,16 +162,43 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeMode {
+  NoFollow,
+  FollowUnconfined,
+  FollowConfined,
+}
+impl NativeMode {
+  const fn idx(self) -> usize {
+    match self {
+      Self::NoFollow => 0,
+      Self::FollowUnconfined => 1,
+      Self::FollowConfined => 2,
+    }
+  }
+  const fn from_idx(idx: usize) -> Self {
+    match idx {
+      1 => Self::FollowUnconfined,
+      2 => Self::FollowConfined,
+      _ => Self::NoFollow,
+    }
+  }
+  #[cfg(target_os = "linux")]
+  const fn follows_symlinks(self) -> bool {
+    !matches!(self, Self::NoFollow)
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EventSource {
-  Native { follow_symlinks: bool },
-  Poll { compare_contents: bool, follow_symlinks: bool },
+  Native(NativeMode),
+  Poll { compare_contents: bool, follow_symlinks: bool, confined: bool },
 }
 
 enum HubMsg {
   Ev(EventSource, notify::Result<Event>),
   #[cfg(target_os = "linux")]
   LinuxIgnored {
-    follow_symlinks: bool,
+    mode: NativeMode,
     wd: i32,
     epoch: u64,
   },
@@ -393,6 +420,18 @@ impl Subscriber {
   fn os_recursive(&self) -> bool {
     !self.is_file && self.recursive
   }
+  fn confine_root(&self) -> Option<&Path> {
+    self.conf.as_ref().map(ConfinedRoot::canon_root)
+  }
+  fn native_mode(&self) -> NativeMode {
+    if !self.follow_symlinks {
+      NativeMode::NoFollow
+    } else if self.conf.is_some() {
+      NativeMode::FollowConfined
+    } else {
+      NativeMode::FollowUnconfined
+    }
+  }
   fn alive(&self) -> Option<Arc<Watcher>> {
     (!self.hub_released.load(Ordering::Acquire)).then(|| self.weak.upgrade().filter(|w| !w.is_closed())).flatten()
   }
@@ -432,8 +471,8 @@ impl Subscriber {
       }
       visited += 1;
       let subdirs: Vec<PathBuf> = if let Some(cs) = self.conf.as_ref() {
-        match cs.read_dir(&dir, w.url()) {
-          Ok(it) => it.collect(),
+        match cs.read_dir(&dir, self.follow_symlinks, w.url()) {
+          Ok(dirs) => dirs,
           Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory | FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied) => continue,
           Err(e) => {
             w.emit_error(e);
@@ -668,7 +707,4 @@ pub(in crate::local) fn watch_path_with_root(
 mod hub;
 mod os_watch;
 use hub::LocalWatchHub;
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub use os_watch::LinuxWdRegistryHarness;
 pub use os_watch::set_max_os_watches;

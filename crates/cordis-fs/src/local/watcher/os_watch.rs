@@ -1,19 +1,29 @@
 //! Reference-counted OS watch table with O(1) exact lookups and O(depth + D) trie descendant reassertion.
 
 #[cfg(target_os = "linux")]
+use crate::local::linux_inotify::{InotifyInitError, InotifyStep, InotifyThread, assemble_event_path, run_inotify_loop};
 use crate::local::{
-  confinement::open_dir_nofollow,
-  linux_inotify::{InotifyInitError, InotifyStep, InotifyThread, assemble_event_path, run_inotify_loop},
+  confinement::{CapDir, open_dir_nofollow, open_file_nofollow, resolve_rel_in_dir},
+  safe_open::SafeOpenOptions,
 };
 #[cfg(target_os = "linux")]
 use cordis_core::lock::{read, write};
 #[cfg(target_os = "linux")]
-use notify::event::{CreateKind, DataChange, Flag, MetadataKind};
+use notify::event::Flag;
+use notify::event::{CreateKind, DataChange, MetadataKind};
 #[cfg(target_os = "linux")]
 use rustix::{
   fd::OwnedFd,
   fs::inotify::{self, ReadFlags, WatchFlags},
   io::Errno,
+};
+use std::{
+  collections::hash_map::RandomState,
+  hash::{BuildHasher, Hash, Hasher},
+  io::Read,
+  sync::Condvar,
+  thread::JoinHandle,
+  time::SystemTime,
 };
 #[cfg(target_os = "linux")]
 use std::{ops::ControlFlow, sync::RwLock};
@@ -65,12 +75,50 @@ fn send_hub_ev(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overfl
   }
 }
 
+fn decrement_count<K: Eq + Hash>(map: &mut FastHashMap<K, usize>, key: &K) -> bool {
+  match map.get_mut(key) {
+    Some(cnt) if *cnt > 1 => {
+      *cnt -= 1;
+      true
+    }
+    Some(_) => {
+      map.remove(key);
+      true
+    }
+    None => false,
+  }
+}
+
+fn resolve_confined_in_cap(root_cap: &CapDir, canon_root: &Path, path: &Path) -> Option<(PathBuf, cap_std::fs::Metadata)> {
+  let rel = path.strip_prefix(canon_root).ok()?;
+  if rel.as_os_str().is_empty() {
+    let meta = root_cap.dir_metadata().ok()?;
+    return Some((canon_root.to_path_buf(), meta));
+  }
+  let Ok(url) = Url::parse("file:///") else { return None };
+  let resolved = resolve_rel_in_dir(root_cap, canon_root, canon_root, rel, false, &url, false).ok()?;
+  let meta = match resolved.meta {
+    Some(m) => m,
+    None if resolved.rel.as_os_str().is_empty() => root_cap.dir_metadata().ok()?,
+    None => return None,
+  };
+  let canon_target = if resolved.rel.as_os_str().is_empty() { canon_root.to_path_buf() } else { canon_root.join(&resolved.rel) };
+  Some((canon_target, meta))
+}
+
 #[cfg(target_os = "linux")]
-fn send_hub_ignored(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool, follow_symlinks: bool, wd: i32, epoch: u64) {
+fn resolve_confined_dir_path(canon_root: &Path, path: &Path) -> Option<PathBuf> {
+  let root_cap = open_dir_nofollow(canon_root).ok()?;
+  let (canon_target, meta) = resolve_confined_in_cap(&root_cap, canon_root, path)?;
+  meta.is_dir().then_some(canon_target)
+}
+
+#[cfg(target_os = "linux")]
+fn send_hub_ignored(tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool, mode: NativeMode, wd: i32, epoch: u64) {
   if !shutdown.load(Ordering::Acquire)
-    && let Err(TrySendError::Full(_)) = tx.try_send(HubMsg::LinuxIgnored { follow_symlinks, wd, epoch })
+    && let Err(TrySendError::Full(_)) = tx.try_send(HubMsg::LinuxIgnored { mode, wd, epoch })
   {
-    lock(overflow_state).ignored_wds.push((follow_symlinks, wd, epoch));
+    lock(overflow_state).ignored_wds.push((mode, wd, epoch));
     overflow_flag.store(true, Ordering::Release);
     let _ = tx.try_send(HubMsg::Overflow);
   }
@@ -87,7 +135,7 @@ type WdMap = FastHashMap<i32, WdEntry>;
 
 #[cfg(target_os = "linux")]
 struct WdRegistry {
-  follow_symlinks: bool,
+  mode: NativeMode,
   map: RwLock<WdMap>,
   pending_ignored: Mutex<FastHashMap<i32, usize>>,
   reg_gate: Mutex<()>,
@@ -95,8 +143,8 @@ struct WdRegistry {
 
 #[cfg(target_os = "linux")]
 impl WdRegistry {
-  fn new(follow_symlinks: bool) -> Self {
-    Self { follow_symlinks, map: RwLock::new(FastHashMap::default()), pending_ignored: Mutex::new(FastHashMap::default()), reg_gate: Mutex::new(()) }
+  fn new(mode: NativeMode) -> Self {
+    Self { mode, map: RwLock::new(FastHashMap::default()), pending_ignored: Mutex::new(FastHashMap::default()), reg_gate: Mutex::new(()) }
   }
 
   fn note_removing(&self, wd: i32) {
@@ -104,31 +152,11 @@ impl WdRegistry {
   }
 
   fn rollback_removing(&self, wd: i32) {
-    let mut pending = lock(&self.pending_ignored);
-    if let Some(cnt) = pending.get_mut(&wd) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        pending.remove(&wd);
-      }
-    }
+    let _ = decrement_count(&mut lock(&self.pending_ignored), &wd);
   }
 
   fn consume_ignored(&self, wd: i32) -> Option<u64> {
-    let expected = {
-      let mut pending = lock(&self.pending_ignored);
-      match pending.get_mut(&wd) {
-        Some(cnt) if *cnt > 1 => {
-          *cnt -= 1;
-          true
-        }
-        Some(_) => {
-          pending.remove(&wd);
-          true
-        }
-        None => false,
-      }
-    };
-    if expected {
+    if decrement_count(&mut lock(&self.pending_ignored), &wd) {
       return None;
     }
     let mut epoch = read(&self.map).get(&wd).map(|e| e.epoch);
@@ -137,61 +165,6 @@ impl WdRegistry {
       epoch = read(&self.map).get(&wd).map(|e| e.epoch);
     }
     epoch
-  }
-}
-
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub struct LinuxWdRegistryHarness {
-  reg: WdRegistry,
-  next_epoch: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for LinuxWdRegistryHarness {
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxWdRegistryHarness {
-  pub fn new() -> Self {
-    Self { reg: WdRegistry::new(false), next_epoch: 0 }
-  }
-
-  pub fn insert(&mut self, wd: i32, path: &Path) -> u64 {
-    let mut map = write(&self.reg.map);
-    wd_map_insert(&mut map, &mut self.next_epoch, wd, Arc::from(path));
-    map.get(&wd).map_or(0, |e| e.epoch)
-  }
-
-  pub fn remove_and_note_kernel_rm(&self, wd: i32, path: &Path, rm_succeeded: bool) {
-    let emptied = wd_map_remove(&mut write(&self.reg.map), wd, path);
-    if emptied {
-      self.reg.note_removing(wd);
-      if !rm_succeeded {
-        self.reg.rollback_removing(wd);
-      }
-    }
-  }
-
-  pub fn on_reader_ignored(&self, wd: i32) -> Option<u64> {
-    self.reg.consume_ignored(wd)
-  }
-
-  pub fn on_hub_ignored(&self, wd: i32, epoch: u64) -> bool {
-    let mut map = write(&self.reg.map);
-    if map.get(&wd).is_some_and(|e| e.epoch == epoch) {
-      map.remove(&wd);
-      true
-    } else {
-      false
-    }
-  }
-
-  pub fn contains(&self, wd: i32, path: &Path) -> bool {
-    read(&self.reg.map).get(&wd).is_some_and(|e| e.paths.iter().any(|p| p.as_ref() == path))
   }
 }
 
@@ -249,34 +222,62 @@ const LINUX_EMIT_FLAGS: ReadFlags = ReadFlags::MOVED_FROM
 const MAX_PENDING_RENAMES: usize = 64;
 
 #[cfg(target_os = "linux")]
-fn for_each_subdir<E>(dir: &Path, follow_symlinks: bool, mut f: impl FnMut(PathBuf) -> Result<(), E>) -> Result<(), E> {
-  if !follow_symlinks {
-    let Ok(dir_cap) = open_dir_nofollow(dir) else { return Ok(()) };
-    let Ok(rd) = dir_cap.entries() else { return Ok(()) };
-    for entry in rd.flatten() {
-      if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
-        f(dir.join(entry.file_name()))?;
+fn for_each_subdir<E>(dir: &Path, mode: NativeMode, confine_root: Option<&Path>, mut f: impl FnMut(PathBuf) -> Result<(), E>) -> Result<(), E> {
+  match mode {
+    NativeMode::NoFollow => {
+      let Ok(dir_cap) = open_dir_nofollow(dir) else { return Ok(()) };
+      let Ok(rd) = dir_cap.entries() else { return Ok(()) };
+      for entry in rd.flatten() {
+        if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+          f(dir.join(entry.file_name()))?;
+        }
       }
+      Ok(())
     }
-    return Ok(());
-  }
-  let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
-  for entry in rd.flatten() {
-    let Ok(ft) = entry.file_type() else { continue };
-    let path = entry.path();
-    if (ft.is_dir() && !ft.is_symlink()) || (ft.is_symlink() && std::fs::canonicalize(&path).is_ok_and(|canon| canon.is_dir() && !path.starts_with(&canon))) {
-      f(path)?;
+    NativeMode::FollowConfined => {
+      let Some(canon_root) = confine_root else { return Ok(()) };
+      let Ok(root_cap) = open_dir_nofollow(canon_root) else { return Ok(()) };
+      let Some((canon_dir, meta)) = resolve_confined_in_cap(&root_cap, canon_root, dir) else { return Ok(()) };
+      if !meta.is_dir() {
+        return Ok(());
+      }
+      let Ok(dir_cap) = open_dir_nofollow(&canon_dir) else { return Ok(()) };
+      let Ok(rd) = dir_cap.entries() else { return Ok(()) };
+      for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let child = dir.join(entry.file_name());
+        if ft.is_dir() && !ft.is_symlink() {
+          f(child)?;
+        } else if ft.is_symlink()
+          && let Some((canon_target, target_meta)) = resolve_confined_in_cap(&root_cap, canon_root, &child)
+          && target_meta.is_dir()
+          && !child.starts_with(&canon_target)
+        {
+          f(child)?;
+        }
+      }
+      Ok(())
+    }
+    NativeMode::FollowUnconfined => {
+      let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
+      for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if (ft.is_dir() && !ft.is_symlink()) || (ft.is_symlink() && std::fs::canonicalize(&path).is_ok_and(|canon| canon.is_dir() && !path.starts_with(&canon))) {
+          f(path)?;
+        }
+      }
+      Ok(())
     }
   }
-  Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn run_linux_inotify_reader(
   fd: &OwnedFd, wake_fd: &OwnedFd, wd_reg: &WdRegistry, tx: &mpsc::SyncSender<HubMsg>, overflow_flag: &AtomicBool, overflow_state: &Mutex<OverflowState>, shutdown: &AtomicBool,
 ) {
-  let follow_symlinks = wd_reg.follow_symlinks;
-  let source = EventSource::Native { follow_symlinks };
+  let mode = wd_reg.mode;
+  let source = EventSource::Native(mode);
   let mut pending_renames: VecDeque<(u32, Vec<PathBuf>, bool)> = VecDeque::new();
   let mut paired_dirs_in_batch: Vec<PathBuf> = Vec::new();
   run_inotify_loop(fd, wake_fd, shutdown, |step| {
@@ -306,7 +307,7 @@ fn run_linux_inotify_reader(
     }
     if flags.contains(ReadFlags::IGNORED) {
       if let Some(epoch) = wd_reg.consume_ignored(ev.wd()) {
-        send_hub_ignored(tx, overflow_flag, overflow_state, shutdown, follow_symlinks, ev.wd(), epoch);
+        send_hub_ignored(tx, overflow_flag, overflow_state, shutdown, mode, ev.wd(), epoch);
       }
       return ControlFlow::Continue(());
     }
@@ -439,50 +440,136 @@ impl OsWatchRef {
   }
 }
 
-fn reassert_descendants<W: NotifyWatcher>(trie: &OsWatchTrie, watcher: &mut W, root: &Path) {
+fn reassert_descendants<W: NotifyWatcher>(refs: &WatchRefSet, watcher: &mut W, root: &Path) {
   let mut descendants = Vec::new();
-  trie.maximal_descendants(root, &mut descendants);
+  refs.maximal_descendants(root, &mut descendants);
   for (p, rec) in descendants {
     let mode = if rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
     let _ = watcher.watch(&p, mode);
   }
 }
 
-struct OsWatchTrie(crate::local::path_trie::PathTrie<(PathBuf, bool)>);
+struct WatchRefSet {
+  watches: FastHashMap<PathBuf, OsWatchRef>,
+  trie: crate::local::path_trie::PathTrie<(PathBuf, bool, Option<PathBuf>)>,
+}
 
-impl OsWatchTrie {
+impl WatchRefSet {
   fn new() -> Self {
-    Self(crate::local::path_trie::PathTrie::new())
+    Self { watches: FastHashMap::default(), trie: crate::local::path_trie::PathTrie::new() }
   }
 
-  fn insert(&mut self, path: &Path, recursive: bool) {
-    self.0.insert(path, (path.to_path_buf(), recursive));
+  fn is_empty(&self) -> bool {
+    self.watches.is_empty()
   }
 
-  fn set_recursive(&mut self, path: &Path, recursive: bool) {
-    if let Some((_, rec)) = self.0.get_mut(path) {
-      *rec = recursive;
-    }
+  fn get(&self, path: &Path) -> Option<&OsWatchRef> {
+    self.watches.get(path)
   }
 
-  fn remove(&mut self, path: &Path) {
-    self.0.remove(path);
+  fn is_recursive(&self, path: &Path) -> bool {
+    self.watches.get(path).is_some_and(|rc| rc.recursive > 0)
   }
 
   fn has_recursive_ancestor(&self, path: &Path) -> bool {
-    self.0.any_strict_ancestor(path, |(_, rec)| *rec)
+    self.trie.any_strict_ancestor(path, |(_, rec, _)| *rec)
+  }
+
+  #[cfg(target_os = "linux")]
+  fn is_covered_recursive(&self, path: &Path) -> bool {
+    self.is_recursive(path) || self.has_recursive_ancestor(path)
   }
 
   #[cfg(target_os = "linux")]
   fn recursive_root_for(&self, path: &Path) -> Option<PathBuf> {
-    self.0.find_deepest_ancestor(path, |(p, rec)| (*rec).then(|| p.clone()))
+    self.trie.find_deepest_ancestor(path, |(p, rec, _)| (*rec).then(|| p.clone()))
+  }
+
+  fn confine_root_for(&self, path: &Path) -> Option<PathBuf> {
+    self.trie.find_deepest_ancestor(path, |(_, _, conf)| conf.clone())
   }
 
   fn maximal_descendants(&self, root: &Path, out: &mut Vec<(PathBuf, bool)>) {
-    self.0.visit_maximal_descendants(root, |(p, rec)| {
+    self.trie.visit_maximal_descendants(root, |(p, rec, _)| {
       out.push((p.clone(), *rec));
       *rec
     });
+  }
+
+  fn set_recursive(&mut self, path: &Path, recursive: bool) {
+    if let Some((_, rec, _)) = self.trie.get_mut(path) {
+      *rec = recursive;
+    }
+  }
+
+  fn record_add(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) {
+    if let Some(rc) = self.watches.get_mut(root) {
+      let promote = recursive && rc.recursive == 0;
+      if recursive {
+        rc.recursive += 1;
+      } else {
+        rc.non_recursive += 1;
+      }
+      if promote {
+        self.set_recursive(root, true);
+      }
+      if let Some(new_conf) = confine_root
+        && let Some((_, _, slot)) = self.trie.get_mut(root)
+        && slot.as_deref().is_none_or(|cur| new_conf.components().count() > cur.components().count())
+      {
+        *slot = Some(new_conf.to_path_buf());
+      }
+    } else {
+      self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
+      self.trie.insert(root, (root.to_path_buf(), recursive, confine_root.map(Path::to_path_buf)));
+    }
+  }
+
+  fn remove_entry(&mut self, root: &Path) {
+    if self.watches.remove(root).is_some() {
+      self.trie.remove(root);
+    }
+  }
+
+  fn decrement(&mut self, root: &Path, recursive: bool) -> (RemoveAction, bool) {
+    let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
+    let covered = self.has_recursive_ancestor(root);
+    match action {
+      RemoveAction::None => {}
+      RemoveAction::Unwatch => self.remove_entry(root),
+      RemoveAction::Downgrade => self.set_recursive(root, false),
+    }
+    (action, covered)
+  }
+
+  fn iter(&self) -> impl Iterator<Item = (&PathBuf, &OsWatchRef)> {
+    self.watches.iter()
+  }
+}
+
+#[derive(Default)]
+struct IntervalSet(BTreeMap<u64, usize>);
+
+impl IntervalSet {
+  fn add(&mut self, ms: u64) {
+    *self.0.entry(ms).or_insert(0) += 1;
+  }
+
+  fn remove(&mut self, ms: u64) {
+    if let Some(cnt) = self.0.get_mut(&ms) {
+      *cnt = cnt.saturating_sub(1);
+      if *cnt == 0 {
+        self.0.remove(&ms);
+      }
+    }
+  }
+
+  fn min_with(&self, ms: u64) -> u64 {
+    self.0.keys().next().copied().map_or(ms, |cur| cur.min(ms))
+  }
+
+  fn min_or(&self, fallback: u64) -> u64 {
+    self.0.keys().next().copied().unwrap_or(fallback)
   }
 }
 
@@ -649,7 +736,7 @@ pub(super) struct OsWatchTable {
   #[cfg(not(target_os = "linux"))]
   nw: RecommendedWatcher,
   #[cfg(target_os = "linux")]
-  follow_symlinks: bool,
+  mode: NativeMode,
   #[cfg(target_os = "linux")]
   thread: InotifyThread,
   #[cfg(target_os = "linux")]
@@ -658,8 +745,7 @@ pub(super) struct OsWatchTable {
   next_wd_gen: u64,
   #[cfg(target_os = "linux")]
   wd_ref_counts: FastHashMap<i32, usize>,
-  watches: FastHashMap<PathBuf, OsWatchRef>,
-  trie: OsWatchTrie,
+  refs: WatchRefSet,
   #[cfg(target_os = "linux")]
   os_dirs: BTreeMap<PathBuf, i32>,
   #[cfg(target_os = "linux")]
@@ -677,10 +763,7 @@ impl Drop for OsWatchTable {
   fn drop(&mut self) {
     self.thread.signal_shutdown();
     self.pending_watch.clear();
-    for (_, wd) in std::mem::take(&mut self.os_dirs) {
-      let _ = inotify::remove_watch(&*self.thread.fd, wd);
-    }
-    for (_, wd) in self.pending_unwatch.drain(..) {
+    for (_, wd) in std::mem::take(&mut self.os_dirs).into_iter().chain(self.pending_unwatch.drain(..)) {
       let _ = inotify::remove_watch(&*self.thread.fd, wd);
     }
     write(&self.wd_reg.map).clear();
@@ -689,12 +772,10 @@ impl Drop for OsWatchTable {
 }
 
 impl OsWatchTable {
-  pub(super) fn start(
-    tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>, follow_symlinks: bool,
-  ) -> notify::Result<Self> {
+  pub(super) fn start(tx: mpsc::SyncSender<HubMsg>, overflow_flag: Arc<AtomicBool>, overflow_state: Arc<Mutex<OverflowState>>, shutdown: Arc<AtomicBool>, mode: NativeMode) -> notify::Result<Self> {
     #[cfg(target_os = "linux")]
     {
-      let wd_reg = Arc::new(WdRegistry::new(follow_symlinks));
+      let wd_reg = Arc::new(WdRegistry::new(mode));
       let r_reg = Arc::clone(&wd_reg);
       let thread = InotifyThread::start("cordis-fs-inotify", shutdown, move |fd, wake_fd, sh| {
         run_linux_inotify_reader(&fd, &wake_fd, &r_reg, &tx, &overflow_flag, &overflow_state, &sh);
@@ -704,13 +785,12 @@ impl OsWatchTable {
         InotifyInitError::Spawn(io_err) => notify::Error::io(io_err),
       })?;
       Ok(Self {
-        follow_symlinks,
+        mode,
         thread,
         wd_reg,
         next_wd_gen: 0,
         wd_ref_counts: FastHashMap::default(),
-        watches: FastHashMap::default(),
-        trie: OsWatchTrie::new(),
+        refs: WatchRefSet::new(),
         os_dirs: BTreeMap::new(),
         pending_watch: PendingWatchQueue::new(),
         batch_watch_budget: WATCH_SLICE_DIRS,
@@ -720,15 +800,10 @@ impl OsWatchTable {
     }
     #[cfg(not(target_os = "linux"))]
     {
-      let source = EventSource::Native { follow_symlinks };
+      let source = EventSource::Native(mode);
+      let follow_symlinks = mode == NativeMode::FollowUnconfined;
       let nw = RecommendedWatcher::new(move |res| send_hub_ev(&tx, &overflow_flag, &overflow_state, &shutdown, source, res), Config::default().with_follow_symlinks(follow_symlinks))?;
-      Ok(Self { nw, watches: FastHashMap::default(), trie: OsWatchTrie::new() })
-    }
-  }
-
-  fn remove_entry(&mut self, root: &Path) {
-    if self.watches.remove(root).is_some() {
-      self.trie.remove(root);
+      Ok(Self { nw, refs: WatchRefSet::new() })
     }
   }
 
@@ -752,6 +827,39 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
+  fn detach_wds_linux<I>(&mut self, entries: I, remove_from_os_dirs: bool)
+  where
+    I: IntoIterator<Item = (PathBuf, i32)>,
+  {
+    let iter = entries.into_iter();
+    let mut to_remove_wds = Vec::with_capacity(iter.size_hint().0);
+    {
+      let mut map = write(&self.wd_reg.map);
+      for (p, wd) in iter {
+        if remove_from_os_dirs {
+          self.os_dirs.remove(&p);
+        } else if self.os_dirs.get(&p) == Some(&wd) {
+          continue;
+        }
+        if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
+          to_remove_wds.push(wd);
+        }
+      }
+    }
+    for wd in to_remove_wds {
+      self.remove_watch_linux(wd);
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn detach_wd_linux(&mut self, path: &Path, wd: i32) {
+    let emptied = wd_map_remove_tracked(&mut write(&self.wd_reg.map), &mut self.wd_ref_counts, wd, path);
+    if emptied {
+      self.remove_watch_linux(wd);
+    }
+  }
+
+  #[cfg(target_os = "linux")]
   pub(super) fn handle_linux_ignored(&mut self, wd: i32, epoch: u64) {
     let paths = {
       let mut map = write(&self.wd_reg.map);
@@ -769,9 +877,16 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>) -> Result<i32, Errno> {
-    let flags = if self.follow_symlinks { LINUX_WATCH_FLAGS_FOLLOW } else { LINUX_WATCH_FLAGS };
-    let wd = inotify::add_watch(&*self.thread.fd, path, flags)?;
+  fn add_watch_linux(&self, path: &Path, replacing: Option<i32>, confine_root: Option<&Path>) -> Result<i32, Errno> {
+    let wd = match self.mode {
+      NativeMode::FollowConfined => {
+        let canon_root = confine_root.ok_or(Errno::ACCESS)?;
+        let target = resolve_confined_dir_path(canon_root, path).ok_or(Errno::ACCESS)?;
+        inotify::add_watch(&*self.thread.fd, &target, LINUX_WATCH_FLAGS)?
+      }
+      NativeMode::FollowUnconfined => inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS_FOLLOW)?,
+      NativeMode::NoFollow => inotify::add_watch(&*self.thread.fd, path, LINUX_WATCH_FLAGS)?,
+    };
     let cap = MAX_OS_WATCHES.load(Ordering::Acquire);
     if cap < usize::MAX {
       let already_active = self.wd_ref_counts.contains_key(&wd);
@@ -786,11 +901,11 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn register_watch_linux(&mut self, path: &Path) -> Result<i32, Errno> {
+  fn register_watch_linux(&mut self, path: &Path, confine_root: Option<&Path>) -> Result<i32, Errno> {
     let _reg = lock(&self.wd_reg.reg_gate);
-    let wd = self.add_watch_linux(path, None)?;
+    let wd = self.add_watch_linux(path, None, confine_root)?;
     let mut map = write(&self.wd_reg.map);
-    if self.follow_symlinks && map.get(&wd).is_some_and(|e| e.paths.iter().any(|existing| path != existing.as_ref() && path.starts_with(existing.as_ref()))) {
+    if self.mode.follows_symlinks() && map.get(&wd).is_some_and(|e| e.paths.iter().any(|existing| path != existing.as_ref() && path.starts_with(existing.as_ref()))) {
       return Err(Errno::LOOP);
     }
     let prev = self.os_dirs.insert(path.to_path_buf(), wd);
@@ -827,14 +942,15 @@ impl OsWatchTable {
       let mut to_scan = Vec::with_capacity(cap);
       while to_scan.len() < budget {
         let Some(dir) = self.pending_watch.pop_front() else { break };
-        if !self.is_covered_recursive(&dir) {
+        if !self.refs.is_covered_recursive(&dir) {
           continue;
         }
+        let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(&dir)).flatten();
         if !self.os_dirs.contains_key(&dir) {
-          match self.register_watch_linux(&dir) {
+          match self.register_watch_linux(&dir, confine_root.as_deref()) {
             Ok(_) => {}
             Err(Errno::NOSPC) => {
-              let drop_prefix = self.trie.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
+              let drop_prefix = self.refs.recursive_root_for(&dir).unwrap_or_else(|| dir.clone());
               self.pending_watch.remove_subtree(&drop_prefix);
               self.nospc_paths.push(dir);
               break;
@@ -842,12 +958,12 @@ impl OsWatchTable {
             Err(_) => continue,
           }
         }
-        to_scan.push(dir);
+        to_scan.push((dir, confine_root));
       }
       let stepped = to_scan.len();
-      for dir in to_scan {
-        let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.follow_symlinks, |child| {
-          if !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) || !self.os_dirs.contains_key(&child) {
+      for (dir, confine_root) in to_scan {
+        let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.mode, confine_root.as_deref(), |child| {
+          if !self.refs.is_recursive(&child) || !self.os_dirs.contains_key(&child) {
             self.pending_watch.push(child);
           }
           Ok(())
@@ -888,74 +1004,57 @@ impl OsWatchTable {
   pub(super) fn step_unwatch(&mut self, budget: usize) {
     #[cfg(target_os = "linux")]
     {
-      if self.pending_unwatch.is_empty() || budget == 0 {
+      let n = budget.min(self.pending_unwatch.len());
+      if n == 0 {
         return;
       }
-      let mut to_remove_wds = Vec::with_capacity(budget.min(self.pending_unwatch.len()));
-      {
-        let mut map = write(&self.wd_reg.map);
-        for _ in 0..budget {
-          let Some((p, wd)) = self.pending_unwatch.pop_front() else { break };
-          if self.os_dirs.get(&p) != Some(&wd) && wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-            to_remove_wds.push(wd);
-          }
-        }
-      }
-      for wd in to_remove_wds {
-        self.remove_watch_linux(wd);
-      }
+      let batch: Vec<_> = self.pending_unwatch.drain(..n).collect();
+      self.detach_wds_linux(batch, false);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = budget;
   }
 
   #[cfg(target_os = "linux")]
-  fn is_covered_recursive(&self, path: &Path) -> bool {
-    self.watches.get(path).is_some_and(|rc| rc.recursive > 0) || self.trie.has_recursive_ancestor(path)
-  }
-
-  #[cfg(target_os = "linux")]
-  fn watch_single_linux(&mut self, path: &Path) -> notify::Result<()> {
+  fn watch_single_linux(&mut self, path: &Path, confine_root: Option<&Path>) -> notify::Result<()> {
     if self.os_dirs.contains_key(path) {
       return Ok(());
     }
-    self.register_watch_linux(path).map_err(|e| errno_to_notify(e, Some(path)))?;
+    self.register_watch_linux(path, confine_root).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(path)))?;
     Ok(())
   }
 
   #[cfg(target_os = "linux")]
   fn rollback_registered_linux(&mut self, registered: Vec<(PathBuf, i32)>) {
-    if registered.is_empty() {
-      return;
-    }
-    let mut to_remove_wds = Vec::with_capacity(registered.len());
-    {
-      let mut map = write(&self.wd_reg.map);
-      for (p, wd) in registered.into_iter().rev() {
-        self.os_dirs.remove(&p);
-        if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-          to_remove_wds.push(wd);
-        }
-      }
-    }
-    for wd in to_remove_wds {
-      self.remove_watch_linux(wd);
+    if !registered.is_empty() {
+      self.detach_wds_linux(registered.into_iter().rev(), true);
     }
   }
 
   #[cfg(target_os = "linux")]
-  fn watch_tree_linux(&mut self, root: &Path) -> notify::Result<()> {
+  fn watch_tree_linux(&mut self, root: &Path, confine_root: Option<&Path>) -> notify::Result<()> {
     let map_open_err = |e: std::io::Error| {
-      if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound).add_path(root.to_path_buf()) } else { notify::Error::io(e).add_path(root.to_path_buf()) }
+      let err = if e.kind() == std::io::ErrorKind::NotFound { notify::Error::new(notify::ErrorKind::PathNotFound) } else { notify::Error::io(e) };
+      if self.mode == NativeMode::FollowConfined { err } else { err.add_path(root.to_path_buf()) }
     };
-    if self.follow_symlinks {
-      let _ = std::fs::read_dir(root).map_err(map_open_err)?;
-    } else {
-      let _ = open_dir_nofollow(root).map_err(map_open_err)?;
+    match self.mode {
+      NativeMode::FollowConfined => {
+        let Some(canon_root) = confine_root else {
+          return Err(errno_to_notify(Errno::ACCESS, None));
+        };
+        let target = resolve_confined_dir_path(canon_root, root).ok_or_else(|| notify::Error::new(notify::ErrorKind::PathNotFound))?;
+        let _ = open_dir_nofollow(&target).map_err(map_open_err)?;
+      }
+      NativeMode::FollowUnconfined => {
+        let _ = std::fs::read_dir(root).map_err(map_open_err)?;
+      }
+      NativeMode::NoFollow => {
+        let _ = open_dir_nofollow(root).map_err(map_open_err)?;
+      }
     }
     let mut registered: Vec<(PathBuf, i32)> = Vec::new();
     if !self.os_dirs.contains_key(root) {
-      let wd = self.register_watch_linux(root).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.register_watch_linux(root, confine_root).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
       registered.push((root.to_path_buf(), wd));
     }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
@@ -966,7 +1065,7 @@ impl OsWatchTable {
         continue;
       }
       let mut discovered = Vec::new();
-      let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.follow_symlinks, |child| {
+      let _ = for_each_subdir::<std::convert::Infallible>(&dir, self.mode, confine_root, |child| {
         discovered.push(child);
         Ok(())
       });
@@ -975,7 +1074,7 @@ impl OsWatchTable {
         if !was_watched {
           pending_batch.push(child.clone());
         }
-        if !was_watched || !self.watches.get(&child).is_some_and(|rc| rc.recursive > 0) {
+        if !was_watched || !self.refs.is_recursive(&child) {
           stack.push(child);
         } else if !self.pending_watch.is_empty() {
           let start = drained_pending.len();
@@ -993,10 +1092,10 @@ impl OsWatchTable {
         if self.os_dirs.contains_key(&p) {
           continue;
         }
-        match self.register_watch_linux(&p) {
+        match self.register_watch_linux(&p, confine_root) {
           Ok(wd) => registered.push((p, wd)),
           Err(Errno::NOSPC) => {
-            chunk_err = Some(errno_to_notify(Errno::NOSPC, Some(&p)));
+            chunk_err = Some(errno_to_notify(Errno::NOSPC, (self.mode != NativeMode::FollowConfined).then_some(p.as_path())));
             break;
           }
           Err(_) => {}
@@ -1016,8 +1115,8 @@ impl OsWatchTable {
 
   #[cfg(target_os = "linux")]
   fn queue_prune_linux(&mut self, root: &Path) {
-    let watches = &self.watches;
-    self.pending_watch.remove_subtree_except(root, |p| watches.get(p).is_some_and(|rc| rc.recursive > 0));
+    let refs = &self.refs;
+    self.pending_watch.remove_subtree_except(root, |p| refs.is_recursive(p));
     let mut to_remove: Vec<(PathBuf, i32)> = Vec::new();
     let mut skip_prefix: Option<PathBuf> = None;
     for (p, &wd) in self.os_dirs.range::<Path, _>((Bound::Excluded(root), Bound::Unbounded)).take_while(|(p, _)| p.starts_with(root)) {
@@ -1025,7 +1124,7 @@ impl OsWatchTable {
         continue;
       }
       skip_prefix = None;
-      match self.watches.get(p) {
+      match self.refs.get(p) {
         Some(rc) if rc.recursive > 0 => skip_prefix = Some(p.clone()),
         Some(_) => {}
         None => to_remove.push((p.clone(), wd)),
@@ -1045,54 +1144,45 @@ impl OsWatchTable {
       return;
     }
     let keys: Vec<(PathBuf, i32)> = self.os_dirs.range::<Path, _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(p, _)| p.starts_with(prefix)).map(|(p, &wd)| (p.clone(), wd)).collect();
-    if keys.is_empty() {
-      return;
+    if !keys.is_empty() {
+      self.detach_wds_linux(keys, true);
     }
-    let mut to_remove_wds = Vec::with_capacity(keys.len());
-    {
-      let mut map = write(&self.wd_reg.map);
-      for (p, wd) in keys {
-        self.os_dirs.remove(&p);
-        if wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, &p) {
-          to_remove_wds.push(wd);
-        }
+  }
+
+  #[cfg(target_os = "linux")]
+  fn is_watchable_dir_linux(&self, p: &Path) -> bool {
+    match self.mode {
+      NativeMode::NoFollow => std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()),
+      NativeMode::FollowUnconfined => {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() || (m.file_type().is_symlink() && std::fs::canonicalize(p).is_ok_and(|canon| canon.is_dir() && !p.starts_with(&canon))))
       }
-    }
-    for wd in to_remove_wds {
-      self.remove_watch_linux(wd);
+      NativeMode::FollowConfined => {
+        let Some(canon_root) = self.refs.confine_root_for(p) else { return false };
+        resolve_confined_dir_path(&canon_root, p).is_some_and(|canon| !p.starts_with(&canon))
+      }
     }
   }
 
   pub(super) fn sync_linux_event(&mut self, ev: &Event) {
     #[cfg(target_os = "linux")]
-    let follow = self.follow_symlinks;
-    #[cfg(target_os = "linux")]
-    let is_watchable_dir = |p: &Path| {
-      if follow {
-        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() || (m.file_type().is_symlink() && std::fs::canonicalize(p).is_ok_and(|canon| canon.is_dir() && !p.starts_with(&canon))))
-      } else {
-        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
-      }
-    };
-    #[cfg(target_os = "linux")]
     match ev.kind {
       EventKind::Create(CreateKind::Folder) => {
         for p in &ev.paths {
-          if self.is_covered_recursive(p) {
+          if self.refs.is_covered_recursive(p) {
             self.queue_watch_linux(p.clone());
           }
         }
       }
-      EventKind::Create(CreateKind::File) if self.follow_symlinks => {
+      EventKind::Create(CreateKind::File) if self.mode.follows_symlinks() => {
         for p in &ev.paths {
-          if self.is_covered_recursive(p) && is_watchable_dir(p) {
+          if self.refs.is_covered_recursive(p) && self.is_watchable_dir_linux(p) {
             self.queue_watch_linux(p.clone());
           }
         }
       }
       EventKind::Create(CreateKind::Any) | EventKind::Modify(MK::Name(RM::To | RM::Any)) => {
         for p in &ev.paths {
-          if self.is_covered_recursive(p) && is_watchable_dir(p) {
+          if self.refs.is_covered_recursive(p) && self.is_watchable_dir_linux(p) {
             self.queue_watch_linux(p.clone());
           }
         }
@@ -1102,8 +1192,8 @@ impl OsWatchTable {
           self.forget_linux_subtree(src);
         }
         if let Some(dst) = ev.paths.get(1)
-          && self.is_covered_recursive(dst)
-          && is_watchable_dir(dst)
+          && self.refs.is_covered_recursive(dst)
+          && self.is_watchable_dir_linux(dst)
         {
           self.queue_watch_linux(dst.clone());
         }
@@ -1120,9 +1210,9 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool) -> notify::Result<()> {
+  fn ensure_linux_tree_watch(&mut self, root: &Path, covered: bool, confine_root: Option<&Path>) -> notify::Result<()> {
     if !covered || !self.os_dirs.contains_key(root) || self.pending_watch.overlaps(root) {
-      self.watch_tree_linux(root)?;
+      self.watch_tree_linux(root, confine_root)?;
       self.pending_watch.remove_subtree(root);
     }
     Ok(())
@@ -1134,11 +1224,11 @@ impl OsWatchTable {
   }
 
   #[cfg(target_os = "linux")]
-  fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool) -> notify::Result<()> {
+  fn restore_linux_watch_if_stale(&mut self, root: &Path, want_rec: bool, confine_root: Option<&Path>) -> notify::Result<()> {
     let mut probe_wd = None;
     if let Some(&old_wd) = self.os_dirs.get(root) {
       let _reg = lock(&self.wd_reg.reg_gate);
-      let wd = self.add_watch_linux(root, Some(old_wd)).map_err(|e| errno_to_notify(e, Some(root)))?;
+      let wd = self.add_watch_linux(root, Some(old_wd), confine_root).map_err(|e| errno_to_notify(e, (self.mode != NativeMode::FollowConfined).then_some(root)))?;
       let len = wd_map_insert(&mut write(&self.wd_reg.map), &mut self.next_wd_gen, wd, Arc::from(root));
       if wd == old_wd {
         self.wd_ref_counts.insert(wd, len);
@@ -1149,13 +1239,15 @@ impl OsWatchTable {
       probe_wd = Some(wd);
     }
     let res = if want_rec {
-      self.watch_tree_linux(root).inspect(|()| self.pending_watch.remove_subtree(root))
+      self.watch_tree_linux(root, confine_root).inspect(|()| self.pending_watch.remove_subtree(root))
     } else {
-      self.watch_single_linux(root).and_then(|()| {
+      self.watch_single_linux(root, confine_root).and_then(|()| {
         let mut descendants = Vec::new();
-        self.trie.maximal_descendants(root, &mut descendants);
+        self.refs.maximal_descendants(root, &mut descendants);
         for (desc, desc_rec) in descendants {
-          let desc_res = if desc_rec { self.watch_tree_linux(&desc).inspect(|()| self.pending_watch.remove_subtree(&desc)) } else { self.watch_single_linux(&desc) };
+          let desc_conf = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(&desc)).flatten();
+          let desc_res =
+            if desc_rec { self.watch_tree_linux(&desc, desc_conf.as_deref()).inspect(|()| self.pending_watch.remove_subtree(&desc)) } else { self.watch_single_linux(&desc, desc_conf.as_deref()) };
           match desc_res {
             Ok(()) => {}
             Err(err) if Self::is_not_found_notify_err(&err) => {}
@@ -1168,84 +1260,67 @@ impl OsWatchTable {
     if let Some(wd) = probe_wd
       && self.os_dirs.get(root) != Some(&wd)
     {
-      let emptied = wd_map_remove_tracked(&mut write(&self.wd_reg.map), &mut self.wd_ref_counts, wd, root);
-      if emptied {
-        self.remove_watch_linux(wd);
-      }
+      self.detach_wd_linux(root, wd);
     }
     res
   }
 
-  pub(super) fn add(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
-    let covered = self.trie.has_recursive_ancestor(root);
+  pub(super) fn add(&mut self, root: &Path, recursive: bool, confine_root: Option<&Path>) -> notify::Result<()> {
+    let covered = self.refs.has_recursive_ancestor(root);
     let effective_rec = recursive || covered;
-    if let Some((needs_upgrade, _want_rec)) = self.watches.get(root).map(|rc| (recursive && rc.recursive == 0, effective_rec || rc.recursive > 0)) {
+    #[cfg(target_os = "linux")]
+    let effective_conf = (self.mode == NativeMode::FollowConfined).then_some(confine_root).flatten();
+    if let Some((needs_upgrade, _want_rec)) = self.refs.get(root).map(|rc| (recursive && rc.recursive == 0, effective_rec || rc.recursive > 0)) {
       if needs_upgrade {
         #[cfg(target_os = "linux")]
         {
           if self.os_dirs.contains_key(root) {
-            self.restore_linux_watch_if_stale(root, true)?;
+            self.restore_linux_watch_if_stale(root, true, effective_conf)?;
           }
-          self.ensure_linux_tree_watch(root, covered)?;
+          self.ensure_linux_tree_watch(root, covered, effective_conf)?;
         }
         #[cfg(not(target_os = "linux"))]
         if !covered {
           self.nw.watch(root, RecursiveMode::Recursive)?;
         }
-        self.trie.set_recursive(root, true);
       } else {
         #[cfg(target_os = "linux")]
-        self.restore_linux_watch_if_stale(root, _want_rec)?;
+        self.restore_linux_watch_if_stale(root, _want_rec, effective_conf)?;
       }
-      if let Some(rc) = self.watches.get_mut(root) {
-        if recursive {
-          rc.recursive += 1;
-        } else {
-          rc.non_recursive += 1;
-        }
-      }
+      self.refs.record_add(root, recursive, confine_root);
       return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
       if self.os_dirs.contains_key(root) {
-        self.restore_linux_watch_if_stale(root, effective_rec)?;
+        self.restore_linux_watch_if_stale(root, effective_rec, effective_conf)?;
       }
       if recursive {
-        self.ensure_linux_tree_watch(root, covered)?;
+        self.ensure_linux_tree_watch(root, covered, effective_conf)?;
       } else {
-        self.watch_single_linux(root)?;
+        self.watch_single_linux(root, effective_conf)?;
       }
     }
     #[cfg(not(target_os = "linux"))]
     if !covered {
       self.nw.watch(root, if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive })?;
     }
-    self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
-    self.trie.insert(root, recursive);
+    self.refs.record_add(root, recursive, confine_root);
     Ok(())
   }
 
   pub(super) fn remove(&mut self, root: &Path, recursive: bool) -> notify::Result<()> {
-    let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
-    let covered = self.trie.has_recursive_ancestor(root);
+    let (action, covered) = self.refs.decrement(root, recursive);
     match action {
       RemoveAction::None => Ok(()),
       RemoveAction::Unwatch => {
-        self.remove_entry(root);
         if covered {
           return Ok(());
         }
         #[cfg(target_os = "linux")]
         {
           if let Some(wd) = self.os_dirs.remove(root) {
-            let emptied = {
-              let mut map = write(&self.wd_reg.map);
-              wd_map_remove_tracked(&mut map, &mut self.wd_ref_counts, wd, root)
-            };
-            if emptied {
-              self.remove_watch_linux(wd);
-            }
+            self.detach_wd_linux(root, wd);
           }
           if recursive {
             self.queue_prune_linux(root);
@@ -1255,21 +1330,21 @@ impl OsWatchTable {
         {
           let _ = self.nw.unwatch(root);
           if recursive {
-            reassert_descendants(&self.trie, &mut self.nw, root);
+            reassert_descendants(&self.refs, &mut self.nw, root);
           }
         }
         Ok(())
       }
       RemoveAction::Downgrade => {
-        self.trie.set_recursive(root, false);
         if covered {
           return Ok(());
         }
         #[cfg(target_os = "linux")]
         {
-          let res = self.watch_single_linux(root);
+          let confine_root = (self.mode == NativeMode::FollowConfined).then(|| self.refs.confine_root_for(root)).flatten();
+          let res = self.watch_single_linux(root, confine_root.as_deref());
           if res.is_err() {
-            self.remove_entry(root);
+            self.refs.remove_entry(root);
           }
           self.queue_prune_linux(root);
           res
@@ -1279,9 +1354,9 @@ impl OsWatchTable {
           let _ = self.nw.unwatch(root);
           let res = self.nw.watch(root, RecursiveMode::NonRecursive);
           if res.is_err() {
-            self.remove_entry(root);
+            self.refs.remove_entry(root);
           }
-          reassert_descendants(&self.trie, &mut self.nw, root);
+          reassert_descendants(&self.refs, &mut self.nw, root);
           res
         }
       }
@@ -1314,71 +1389,54 @@ struct PollWatchSlot {
   follow_symlinks: bool,
   pw: Option<PollWatcher>,
   active_interval_ms: Option<u64>,
-  watches: FastHashMap<PathBuf, OsWatchRef>,
-  trie: OsWatchTrie,
-  intervals: BTreeMap<u64, usize>,
+  refs: WatchRefSet,
+  intervals: IntervalSet,
 }
 
 impl PollWatchSlot {
   fn new(compare_contents: bool, follow_symlinks: bool) -> Self {
-    Self { compare_contents, follow_symlinks, pw: None, active_interval_ms: None, watches: FastHashMap::default(), trie: OsWatchTrie::new(), intervals: BTreeMap::new() }
+    Self { compare_contents, follow_symlinks, pw: None, active_interval_ms: None, refs: WatchRefSet::new(), intervals: IntervalSet::default() }
   }
 
   fn spawn_watcher(&self, sink: &PollSink, interval_ms: u64) -> notify::Result<PollWatcher> {
     let (tx, ov_flag, ov_state, sh) = (sink.tx.clone(), Arc::clone(&sink.overflow_flag), Arc::clone(&sink.overflow_state), Arc::clone(&sink.shutdown));
-    let source = EventSource::Poll { compare_contents: self.compare_contents, follow_symlinks: self.follow_symlinks };
+    let source = EventSource::Poll { compare_contents: self.compare_contents, follow_symlinks: self.follow_symlinks, confined: false };
     let cfg = Config::default().with_follow_symlinks(self.follow_symlinks).with_poll_interval(Duration::from_millis(interval_ms)).with_compare_contents(self.compare_contents);
     PollWatcher::new(move |res| send_hub_ev(&tx, &ov_flag, &ov_state, &sh, source, res), cfg)
   }
 
   fn watch_all_maximal(&self, pw: &mut PollWatcher, skip: Option<&Path>) {
-    for (p, rc) in &self.watches {
+    for (p, rc) in self.refs.iter() {
       if skip.is_some_and(|s| s == p.as_path()) {
         continue;
       }
-      if !self.trie.has_recursive_ancestor(p) {
+      if !self.refs.has_recursive_ancestor(p) {
         let mode = if rc.recursive > 0 { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         let _ = pw.watch(p, mode);
       }
     }
   }
 
-  fn record_add(&mut self, root: &Path, recursive: bool, eff_ms: u64) {
-    if let Some(rc) = self.watches.get_mut(root) {
-      if recursive && rc.recursive == 0 {
-        self.trie.set_recursive(root, true);
-      }
-      if recursive {
-        rc.recursive += 1;
-      } else {
-        rc.non_recursive += 1;
-      }
-    } else {
-      self.watches.insert(root.to_path_buf(), OsWatchRef { non_recursive: usize::from(!recursive), recursive: usize::from(recursive) });
-      self.trie.insert(root, recursive);
-    }
-    *self.intervals.entry(eff_ms).or_insert(0) += 1;
-  }
-
   fn add(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) -> notify::Result<()> {
     check_poll_root(root)?;
     let eff_ms = effective_poll_interval_ms(poll_interval_ms);
-    let new_min_ms = self.intervals.keys().next().copied().map_or(eff_ms, |cur| cur.min(eff_ms));
-    let covered = self.trie.has_recursive_ancestor(root);
+    let new_min_ms = self.intervals.min_with(eff_ms);
+    let covered = self.refs.has_recursive_ancestor(root);
     if self.pw.is_none() || self.active_interval_ms != Some(new_min_ms) {
       let mut new_pw = self.spawn_watcher(sink, new_min_ms)?;
       if !covered {
-        let effective_rec = recursive || self.watches.get(root).is_some_and(|rc| rc.recursive > 0);
+        let effective_rec = recursive || self.refs.is_recursive(root);
         let mode = if effective_rec { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         new_pw.watch(root, mode)?;
       }
-      self.record_add(root, recursive, eff_ms);
+      self.refs.record_add(root, recursive, None);
+      self.intervals.add(eff_ms);
       self.watch_all_maximal(&mut new_pw, (!covered).then_some(root));
       self.pw = Some(new_pw);
       self.active_interval_ms = Some(new_min_ms);
       return Ok(());
     }
-    let needs_watch = self.watches.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
+    let needs_watch = self.refs.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
     if !covered
       && needs_watch
       && let Some(pw) = self.pw.as_mut()
@@ -1387,43 +1445,26 @@ impl PollWatchSlot {
       pw.watch(root, mode)?;
       if recursive {
         let mut subsumed = Vec::new();
-        self.trie.maximal_descendants(root, &mut subsumed);
+        self.refs.maximal_descendants(root, &mut subsumed);
         for (desc, _) in subsumed {
           let _ = pw.unwatch(&desc);
         }
       }
     }
-    self.record_add(root, recursive, eff_ms);
+    self.refs.record_add(root, recursive, None);
+    self.intervals.add(eff_ms);
     Ok(())
   }
 
   fn remove(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
-    let eff_ms = effective_poll_interval_ms(poll_interval_ms);
-    if let Some(cnt) = self.intervals.get_mut(&eff_ms) {
-      *cnt = cnt.saturating_sub(1);
-      if *cnt == 0 {
-        self.intervals.remove(&eff_ms);
-      }
-    }
-    let action = self.watches.get_mut(root).map_or(RemoveAction::None, |rc| rc.decrement(recursive));
-    let covered = self.trie.has_recursive_ancestor(root);
-    match action {
-      RemoveAction::None => {}
-      RemoveAction::Unwatch => {
-        if self.watches.remove(root).is_some() {
-          self.trie.remove(root);
-        }
-      }
-      RemoveAction::Downgrade => {
-        self.trie.set_recursive(root, false);
-      }
-    }
-    if self.watches.is_empty() {
+    self.intervals.remove(effective_poll_interval_ms(poll_interval_ms));
+    let (action, covered) = self.refs.decrement(root, recursive);
+    if self.refs.is_empty() {
       self.pw = None;
       self.active_interval_ms = None;
       return;
     }
-    let new_min_ms = self.intervals.keys().next().copied().unwrap_or(DEFAULT_POLL_INTERVAL_MS);
+    let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
     if self.active_interval_ms != Some(new_min_ms)
       && let Ok(mut new_pw) = self.spawn_watcher(sink, new_min_ms)
     {
@@ -1441,15 +1482,314 @@ impl PollWatchSlot {
         RemoveAction::Unwatch => {
           let _ = pw.unwatch(root);
           if recursive {
-            reassert_descendants(&self.trie, pw, root);
+            reassert_descendants(&self.refs, pw, root);
           }
         }
         RemoveAction::Downgrade => {
           let _ = pw.unwatch(root);
           let _ = pw.watch(root, RecursiveMode::NonRecursive);
-          reassert_descendants(&self.trie, pw, root);
+          reassert_descendants(&self.refs, pw, root);
         }
       }
+    }
+  }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConfinedPathData {
+  mtime: Option<SystemTime>,
+  len: u64,
+  hash: Option<u64>,
+}
+
+struct ConfinedPollWatch {
+  recursive: bool,
+  confine_root: PathBuf,
+  entries: FastHashMap<PathBuf, ConfinedPathData>,
+}
+
+struct ConfinedPollState {
+  stop: bool,
+  interval_ms: u64,
+  watches: FastHashMap<PathBuf, ConfinedPollWatch>,
+}
+
+fn hash_file_nofollow(path: &Path, hasher_state: &RandomState) -> Option<u64> {
+  let mut file = open_file_nofollow(path, SafeOpenOptions::read_only()).ok()?;
+  if !file.metadata().ok()?.is_file() {
+    return None;
+  }
+  let mut hasher = hasher_state.build_hasher();
+  let mut buf = [0u8; 4096];
+  loop {
+    match file.read(&mut buf) {
+      Ok(0) => break,
+      Ok(n) => hasher.write(&buf[..n]),
+      Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(_) => return None,
+    }
+  }
+  Some(hasher.finish())
+}
+
+fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> FastHashMap<PathBuf, ConfinedPathData> {
+  let mut out = FastHashMap::default();
+  let Ok(root_cap) = open_dir_nofollow(confine_root) else {
+    if let Ok(meta) = std::fs::symlink_metadata(confine_root)
+      && !meta.file_type().is_symlink()
+      && meta.is_file()
+    {
+      let hash = hasher_state.and_then(|hs| hash_file_nofollow(confine_root, hs));
+      out.insert(confine_root.to_path_buf(), ConfinedPathData { mtime: meta.modified().ok(), len: meta.len(), hash });
+    }
+    return out;
+  };
+  let Some((canon_start, start_meta)) = resolve_confined_in_cap(&root_cap, confine_root, root) else {
+    return out;
+  };
+  if !start_meta.is_dir() {
+    if start_meta.is_file() {
+      let hash = hasher_state.and_then(|hs| hash_file_nofollow(&canon_start, hs));
+      out.insert(root.to_path_buf(), ConfinedPathData { mtime: start_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: start_meta.len(), hash });
+    }
+    return out;
+  }
+  let max_depth = if recursive { usize::MAX } else { 1 };
+  let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(root.to_path_buf(), canon_start, 0)];
+  while let Some((logical_dir, canon_dir, depth)) = stack.pop() {
+    out.insert(logical_dir.clone(), ConfinedPathData { mtime: None, len: 0, hash: None });
+    if depth >= max_depth {
+      continue;
+    }
+    let Ok(dir_cap) = open_dir_nofollow(&canon_dir) else { continue };
+    let Ok(rd) = dir_cap.entries() else { continue };
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else { continue };
+      let child_logical = logical_dir.join(entry.file_name());
+      if ft.is_symlink() {
+        let Some((canon_target, target_meta)) = resolve_confined_in_cap(&root_cap, confine_root, &child_logical) else {
+          continue;
+        };
+        if target_meta.is_dir() {
+          if !child_logical.starts_with(&canon_target) {
+            if depth + 1 < max_depth {
+              stack.push((child_logical, canon_target, depth + 1));
+            } else {
+              out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
+            }
+          }
+        } else if target_meta.is_file() {
+          let hash = hasher_state.and_then(|hs| hash_file_nofollow(&canon_target, hs));
+          out.insert(child_logical, ConfinedPathData { mtime: target_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: target_meta.len(), hash });
+        }
+      } else if ft.is_dir() {
+        let child_canon = canon_dir.join(entry.file_name());
+        if depth + 1 < max_depth {
+          stack.push((child_logical, child_canon, depth + 1));
+        } else {
+          out.insert(child_logical, ConfinedPathData { mtime: None, len: 0, hash: None });
+        }
+      } else if ft.is_file()
+        && let Ok(meta) = entry.metadata()
+      {
+        let child_canon = canon_dir.join(entry.file_name());
+        let hash = hasher_state.and_then(|hs| hash_file_nofollow(&child_canon, hs));
+        out.insert(child_logical, ConfinedPathData { mtime: meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: meta.len(), hash });
+      }
+    }
+  }
+  out
+}
+
+fn check_confined_poll_root(root: &Path, confine_root: &Path) -> notify::Result<()> {
+  if let Ok(root_cap) = open_dir_nofollow(confine_root) {
+    if resolve_confined_in_cap(&root_cap, confine_root, root).is_some() {
+      return Ok(());
+    }
+  } else if std::fs::symlink_metadata(confine_root).is_ok_and(|m| !m.file_type().is_symlink()) {
+    return Ok(());
+  }
+  Err(notify::Error::new(notify::ErrorKind::PathNotFound))
+}
+
+struct ConfinedPollSlot {
+  compare_contents: bool,
+  hasher_state: Option<RandomState>,
+  refs: WatchRefSet,
+  intervals: IntervalSet,
+  shared: Option<Arc<(Mutex<ConfinedPollState>, Condvar)>>,
+  thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ConfinedPollSlot {
+  fn drop(&mut self) {
+    self.stop_worker();
+  }
+}
+
+impl ConfinedPollSlot {
+  fn new(compare_contents: bool) -> Self {
+    Self { compare_contents, hasher_state: compare_contents.then(RandomState::default), refs: WatchRefSet::new(), intervals: IntervalSet::default(), shared: None, thread: None }
+  }
+
+  fn stop_worker(&mut self) {
+    if let Some(shared) = self.shared.take() {
+      {
+        let mut st = lock(&shared.0);
+        st.stop = true;
+        st.watches.clear();
+      }
+      shared.1.notify_all();
+    }
+    if let Some(handle) = self.thread.take()
+      && handle.thread().id() != std::thread::current().id()
+    {
+      let _ = handle.join();
+    }
+  }
+
+  fn ensure_worker(&mut self, sink: &PollSink, interval_ms: u64) -> notify::Result<&Arc<(Mutex<ConfinedPollState>, Condvar)>> {
+    if let Some(ref shared) = self.shared {
+      return Ok(shared);
+    }
+    let shared = Arc::new((Mutex::new(ConfinedPollState { stop: false, interval_ms, watches: FastHashMap::default() }), Condvar::new()));
+    let worker_shared = Arc::clone(&shared);
+    let (tx, ov_flag, ov_state, shutdown) = (sink.tx.clone(), Arc::clone(&sink.overflow_flag), Arc::clone(&sink.overflow_state), Arc::clone(&sink.shutdown));
+    let source = EventSource::Poll { compare_contents: self.compare_contents, follow_symlinks: true, confined: true };
+    let hasher_state = self.hasher_state.clone();
+    let handle = std::thread::Builder::new()
+      .name("notify-rs poll".into())
+      .spawn(move || {
+        let (mu, cvar) = &*worker_shared;
+        loop {
+          let targets: Vec<(PathBuf, bool, PathBuf)> = {
+            let mut guard = lock(mu);
+            if guard.stop || shutdown.load(Ordering::Acquire) {
+              break;
+            }
+            let dur = Duration::from_millis(guard.interval_ms);
+            guard = cvar.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner()).0;
+            if guard.stop || shutdown.load(Ordering::Acquire) {
+              break;
+            }
+            guard.watches.iter().map(|(r, w)| (r.clone(), w.recursive, w.confine_root.clone())).collect()
+          };
+          for (root, recursive, confine_root) in targets {
+            if shutdown.load(Ordering::Acquire) {
+              return;
+            }
+            let next = scan_confined_tree(&root, recursive, &confine_root, hasher_state.as_ref());
+            let events = {
+              let mut guard = lock(mu);
+              if guard.stop {
+                return;
+              }
+              let Some(entry) = guard.watches.get_mut(&root) else { continue };
+              let prev = std::mem::replace(&mut entry.entries, next);
+              let mut evs = Vec::new();
+              for (path, cur) in &entry.entries {
+                match prev.get(path) {
+                  None => evs.push(Event::new(EventKind::Create(CreateKind::Any)).add_path(path.clone())),
+                  Some(old) => {
+                    if cur.mtime != old.mtime || cur.len != old.len {
+                      evs.push(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::WriteTime))).add_path(path.clone()));
+                    } else if cur.hash != old.hash {
+                      evs.push(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(path.clone()));
+                    }
+                  }
+                }
+              }
+              for path in prev.keys() {
+                if !entry.entries.contains_key(path) {
+                  evs.push(Event::new(EventKind::Remove(RK::Any)).add_path(path.clone()));
+                }
+              }
+              evs
+            };
+            for ev in events {
+              send_hub_ev(&tx, &ov_flag, &ov_state, &shutdown, source, Ok(ev));
+            }
+          }
+        }
+      })
+      .map_err(notify::Error::io)?;
+    self.thread = Some(handle);
+    Ok(self.shared.insert(shared))
+  }
+
+  fn add(&mut self, sink: &PollSink, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, confine_root: &Path) -> notify::Result<()> {
+    check_confined_poll_root(root, confine_root)?;
+    let eff_ms = effective_poll_interval_ms(poll_interval_ms);
+    let new_min_ms = self.intervals.min_with(eff_ms);
+    let covered = self.refs.has_recursive_ancestor(root);
+    let needs_watch = !covered && self.refs.get(root).is_none_or(|rc| recursive && rc.recursive == 0);
+    let snapshot = needs_watch.then(|| scan_confined_tree(root, recursive, confine_root, self.hasher_state.as_ref()));
+    let has_subsumed = needs_watch && recursive;
+    let mut subsumed = Vec::new();
+    if has_subsumed {
+      self.refs.maximal_descendants(root, &mut subsumed);
+    }
+    let shared = Arc::clone(self.ensure_worker(sink, new_min_ms)?);
+    self.refs.record_add(root, recursive, Some(confine_root));
+    self.intervals.add(eff_ms);
+    {
+      let mut st = lock(&shared.0);
+      st.interval_ms = new_min_ms;
+      if let Some(entries) = snapshot {
+        st.watches.insert(root.to_path_buf(), ConfinedPollWatch { recursive, confine_root: confine_root.to_path_buf(), entries });
+        for (desc, _) in subsumed {
+          st.watches.remove(&desc);
+        }
+      }
+    }
+    shared.1.notify_one();
+    Ok(())
+  }
+
+  fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>) {
+    self.intervals.remove(effective_poll_interval_ms(poll_interval_ms));
+    let (action, covered) = self.refs.decrement(root, recursive);
+    if self.refs.is_empty() {
+      self.stop_worker();
+      return;
+    }
+    let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
+    let mut reseed = Vec::new();
+    if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+      if action == RemoveAction::Downgrade
+        && let Some(conf) = self.refs.confine_root_for(root)
+      {
+        reseed.push((root.to_path_buf(), false, conf));
+      }
+      if recursive || action == RemoveAction::Downgrade {
+        let mut descendants = Vec::new();
+        self.refs.maximal_descendants(root, &mut descendants);
+        for (desc, desc_rec) in descendants {
+          if let Some(conf) = self.refs.confine_root_for(&desc) {
+            reseed.push((desc, desc_rec, conf));
+          }
+        }
+      }
+    }
+    let seeded: Vec<_> = reseed
+      .into_iter()
+      .map(|(p, rec, conf)| {
+        let entries = scan_confined_tree(&p, rec, &conf, self.hasher_state.as_ref());
+        (p, ConfinedPollWatch { recursive: rec, confine_root: conf, entries })
+      })
+      .collect();
+    if let Some(ref shared) = self.shared {
+      {
+        let mut st = lock(&shared.0);
+        st.interval_ms = new_min_ms;
+        if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+          st.watches.remove(root);
+        }
+        for (p, watch) in seeded {
+          st.watches.insert(p, watch);
+        }
+      }
+      shared.1.notify_one();
     }
   }
 }
@@ -1461,6 +1801,7 @@ const fn poll_slot_idx(compare_contents: bool, follow_symlinks: bool) -> usize {
 pub(super) struct PollWatchTable {
   sink: PollSink,
   slots: [PollWatchSlot; 4],
+  confined_slots: [ConfinedPollSlot; 2],
 }
 
 impl PollWatchTable {
@@ -1468,14 +1809,23 @@ impl PollWatchTable {
     Self {
       sink: PollSink { tx, overflow_flag, overflow_state, shutdown },
       slots: [PollWatchSlot::new(false, false), PollWatchSlot::new(false, true), PollWatchSlot::new(true, false), PollWatchSlot::new(true, true)],
+      confined_slots: [ConfinedPollSlot::new(false), ConfinedPollSlot::new(true)],
     }
   }
 
-  pub(super) fn add(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool) -> notify::Result<()> {
-    self.slots[poll_slot_idx(compare_contents, follow_symlinks)].add(&self.sink, root, recursive, poll_interval_ms)
+  pub(super) fn add(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool, confine_root: Option<&Path>) -> notify::Result<()> {
+    if follow_symlinks && let Some(conf) = confine_root {
+      self.confined_slots[usize::from(compare_contents)].add(&self.sink, root, recursive, poll_interval_ms, conf)
+    } else {
+      self.slots[poll_slot_idx(compare_contents, follow_symlinks)].add(&self.sink, root, recursive, poll_interval_ms)
+    }
   }
 
-  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool) {
-    self.slots[poll_slot_idx(compare_contents, follow_symlinks)].remove(&self.sink, root, recursive, poll_interval_ms);
+  pub(super) fn remove(&mut self, root: &Path, recursive: bool, poll_interval_ms: Option<u64>, compare_contents: bool, follow_symlinks: bool, confined: bool) {
+    if follow_symlinks && confined {
+      self.confined_slots[usize::from(compare_contents)].remove(root, recursive, poll_interval_ms);
+    } else {
+      self.slots[poll_slot_idx(compare_contents, follow_symlinks)].remove(&self.sink, root, recursive, poll_interval_ms);
+    }
   }
 }

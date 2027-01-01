@@ -569,7 +569,7 @@ impl RootCache {
     let vd = slot.load_full()?;
     (!vd.is_evicted()).then_some(vd)
   }
-  pub(in crate::local) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
+  pub(super) fn get(&self, root: &Path) -> Option<Arc<ConfinedDir>> {
     let dir = {
       let inner = read(&self.inner);
       let &idx = inner.map.get(root)?;
