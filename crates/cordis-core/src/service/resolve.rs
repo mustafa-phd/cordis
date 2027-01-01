@@ -124,8 +124,8 @@ impl ServiceRegistryInner {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::StaleEager => self.recompose_stale_eager(binding).map(Some),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
-      SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?).map(Some),
-      SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?).map(Some),
+      SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?, &binding.ctx, binding.visibility).map(Some),
+      SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?, &binding.ctx, binding.visibility).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } | SlotData::Reserved => Ok(None),
     }
@@ -133,8 +133,8 @@ impl ServiceRegistryInner {
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
       SlotData::AsyncLazy(lazy) => self.materialize_async_slot(binding, &lazy).await.map(Some),
-      SlotData::AsyncTransient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create_async().await?).map(Some),
-      SlotData::AsyncScoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped_async(ctx, &self.async_coord).await?).map(Some),
+      SlotData::AsyncTransient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create_async().await?, &binding.ctx, binding.visibility).map(Some),
+      SlotData::AsyncScoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped_async(ctx, &self.async_coord).await?, &binding.ctx, binding.visibility).map(Some),
       sync => self.materialize_data(ctx, binding, sync),
     }
   }
@@ -234,7 +234,7 @@ impl ServiceRegistryInner {
     }
     let si = (sf as usize) & (SVC_SHARDS - 1);
     let ok = if (sf & SVC_TLS_SKIP_ADM) != 0 {
-      (sf >> 31) == 0 || ctx.fiber().is_active_or_unloading()
+      (sf >> 31) == 0 || ctx.fiber().is_active_or_unloading_fast()
     } else {
       let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
       cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber())
@@ -297,7 +297,8 @@ impl ServiceRegistryInner {
   fn promote_lazy_slot(&self, binding: &Arc<ServiceBinding>, val: &AnyArc) -> Result<AnyArc, CoreError> {
     let si = self.shard_idx(binding.name_hash, binding.realm);
     let (promoted, out, old) = loop {
-      let (published, dec_ver) = if self.decorators.get().is_some() { self.compose_for_slot(&binding.name, binding.realm, Arc::clone(val))? } else { (Arc::clone(val), 0) };
+      let (published, dec_ver) =
+        if self.decorators.get().is_some() { self.compose_for_slot(&binding.name, binding.realm, Arc::clone(val), &binding.ctx, binding.visibility)? } else { (Arc::clone(val), 0) };
       let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
       let Some(e) = cur.get(&binding.name, binding.realm).and_then(|c| c.load_full()).filter(|e| e.binding.id == binding.id) else {
         break (false, published, None);
@@ -515,7 +516,7 @@ impl ServiceRegistryInner {
     let bound = chain.terminal();
     let raw = match materialized {
       Some(v) => {
-        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v)? } else { v };
+        let v = if is_eager { self.apply_decorators(&bound.name, bound.realm, v, &bound.ctx, bound.visibility)? } else { v };
         Some(self.apply_alias_decorators(chain, v)?)
       }
       None => None,

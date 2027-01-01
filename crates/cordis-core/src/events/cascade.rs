@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
   context::Context,
-  utils::{CoreError, catch_async_res, catch_sync, hash_str_const, lock::lock},
+  utils::{CoreError, IdPath, catch_async_res, catch_sync, hash_str_const, lock::lock},
 };
 use futures_util::{
   FutureExt,
@@ -108,54 +108,85 @@ pub(crate) fn run_cascade<
   drive_cascade_step(&state, 0)
 }
 
-struct FastCascadeStep<P: 'static, F> {
+struct FastCascadeState<P: 'static, F> {
   snap: Arc<HookSnap>,
   bus: Arc<EventBus>,
   shard_idx: usize,
   payload: Arc<P>,
   scope: Option<Box<Scope>>,
   name: &'static str,
-  inner: F,
-  idx: usize,
+  inner: Mutex<Option<F>>,
+  called: CascadeCalled,
 }
 #[inline]
-fn drive_fast_cascade_slot<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
-  slot: &Mutex<Option<FastCascadeStep<P, F>>>, name: &'static str,
+fn drive_fast_cascade<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static>(
+  state: &Arc<FastCascadeState<P, F>>, idx: usize,
 ) -> BoxFuture<'static, Result<O, CoreError>> {
-  let Some(step) = lock(slot).take() else {
-    return cascade_dup_err(name);
-  };
-  let FastCascadeStep { snap, bus, shard_idx, payload, scope, name, inner, idx } = step;
-  let Some(fast) = snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
-    return cascade_invoke_inner(name, Some(inner));
+  let Some(fast) = state.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastCascade<P, O>>()) else {
+    return invoke_inner_slot(&state.inner, state.name, false);
   };
   let slice = fast.as_slice();
   let len = slice.len();
-  let snap_ep = snap.dispose_epoch();
-  let shard_ep = &bus.shards[shard_idx].dispose_epoch;
+  if idx >= len {
+    return invoke_inner_slot(&state.inner, state.name, idx > 0);
+  }
+  if let Some(err) = cascade_mark_dup(&state.called, idx, state.name) {
+    return err;
+  }
+  let snap_ep = state.snap.dispose_epoch();
+  let shard_ep = &state.bus.shards[state.shard_idx].dispose_epoch;
   for cur in idx..len {
-    if let Some(sc) = scope.as_ref()
-      && !scope_tag_matches(snap.cold.scopes[cur], &sc.0)
+    if let Some(sc) = state.scope.as_ref()
+      && !scope_tag_matches(state.snap.scopes()[cur], &sc.0)
     {
       continue;
     }
-    if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !snap.entries[cur].allows_payload(payload.as_ref()) {
+    if TypeId::of::<P>() == TypeId::of::<FiberErrorReport>() && !state.snap.entries[cur].allows_payload(state.payload.as_ref()) {
       continue;
     }
-    if shard_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(&snap.entries, cur) {
+    if shard_ep.load(Ordering::Relaxed) != snap_ep && !EventBus::check_entry_alive_cold(&state.snap.entries, cur) {
       continue;
     }
     let next_idx = cur + 1;
-    if next_idx >= len {
-      return (slice[cur])(payload, terminal_next(name, inner));
-    }
-    let p = Arc::clone(&payload);
-    let f = Arc::clone(&slice[cur]);
-    let next_slot = Mutex::new(Some(FastCascadeStep { snap, bus, shard_idx, payload, scope, name, inner, idx: next_idx }));
-    let next: AsyncNext<O> = Arc::new(move || drive_fast_cascade_slot(&next_slot, name));
-    return f(p, next);
+    let d = Arc::clone(state);
+    let next: AsyncNext<O> = if next_idx >= len { Arc::new(move || invoke_inner_slot(&d.inner, d.name, true)) } else { Arc::new(move || drive_fast_cascade(&d, next_idx)) };
+    return (slice[cur])(Arc::clone(&state.payload), next);
   }
-  cascade_invoke_inner(name, Some(inner))
+  invoke_inner_slot(&state.inner, state.name, false)
+}
+
+struct CascadeTraceState {
+  called: Vec<(Arc<HookEntry>, Option<ListenerTrace>)>,
+  skipped: Vec<(SkippedListener, IdPath)>,
+  reached: usize,
+  stopped_by: Option<u64>,
+  had_error: bool,
+  child_unwinding: bool,
+}
+struct TrackedNextFut<O> {
+  nf: Arc<AtomicBool>,
+  raw_next: Option<AsyncNext<O>>,
+  fut: Option<BoxFuture<'static, Result<O, CoreError>>>,
+  st: Arc<Mutex<CascadeTraceState>>,
+}
+impl<O> std::future::Future for TrackedNextFut<O> {
+  type Output = Result<O, CoreError>;
+  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    if self.fut.is_none() {
+      self.nf.store(true, Ordering::Release);
+      if let Some(rn) = self.raw_next.take() {
+        self.fut = Some(rn());
+      }
+    }
+    self.fut.as_mut().expect("polled after completion").as_mut().poll(cx)
+  }
+}
+impl<O> Drop for TrackedNextFut<O> {
+  fn drop(&mut self) {
+    if !std::thread::panicking() {
+      lock(&self.st).child_unwinding = false;
+    }
+  }
 }
 
 #[cold]
@@ -209,17 +240,17 @@ impl Context {
             return Ok(Some((slice[i0])(payload, terminal_next(E::NAME, inner))));
           }
           let p0 = Arc::clone(&payload);
-          let next_slot = Mutex::new(Some(FastCascadeStep {
+          let state = Arc::new(FastCascadeState {
             snap: Arc::clone(snap),
             bus: Arc::clone(bus),
             shard_idx,
             payload,
             scope: (!all_unscoped).then(|| Box::new(scope.clone())),
             name: E::NAME,
-            inner,
-            idx: next_idx,
-          }));
-          let next: AsyncNext<E::Output> = Arc::new(move || drive_fast_cascade_slot(&next_slot, E::NAME));
+            inner: Mutex::new(Some(inner)),
+            called: new_cascade_called(slice.len()),
+          });
+          let next: AsyncNext<E::Output> = Arc::new(move || drive_fast_cascade(&state, next_idx));
           Ok(Some((slice[i0])(p0, next)))
         }
       }
@@ -252,7 +283,11 @@ impl Context {
       let (bus, scope) = (Arc::clone(&self.inner.root.events), &self.inner.scope);
       let mut acc = TraceAcc::new::<TRACED>(E::NAME, &bus, scope);
       let Some(snap) = preloaded.or_else(|| bus.shard_hashed(const { hash_str_const(E::NAME) }).load_topic_snap(E::NAME)) else {
-        return (catch_async_res(E::NAME, inner).await, acc.finish());
+        let res = catch_async_res(E::NAME, inner).await;
+        if TRACED && let Err(err) = &res {
+          acc.inner_error = Some(err.to_string());
+        }
+        return (res, acc.finish());
       };
       let mut layers: Vec<TracedCascadeLayer<E::Payload, E::Output>> = Vec::with_capacity(snap.entries.len());
       for (idx, h) in snap.entries.iter().enumerate() {
@@ -278,7 +313,12 @@ impl Context {
         let (fired_drop, bus_drop) = (Arc::clone(f), Arc::clone(&bus));
         crate::utils::DropGuard(Some(move || _ = OnceGuard(&bus_drop, std::mem::take(&mut *lock(&fired_drop)))))
       });
-      let trace_st = TRACED.then(|| (Arc::new(Mutex::new((Vec::with_capacity(layers_arc.len()), Vec::new(), 0usize, None::<u64>, false, None::<usize>))), acc.observer.clone()));
+      let trace_st = TRACED.then(|| {
+        (
+          Arc::new(Mutex::new(CascadeTraceState { called: Vec::with_capacity(layers_arc.len()), skipped: Vec::new(), reached: 0, stopped_by: None, had_error: false, child_unwinding: false })),
+          acc.observer.clone(),
+        )
+      });
       let (fired_cb, bus_cb, trace_cb) = (fired, Arc::clone(&bus), trace_st.clone());
       let trace_inner = trace_st.as_ref().map(|(st, _)| Arc::clone(st));
       let wrapped_inner = move || -> BoxFuture<'static, Result<E::Output, CoreError>> {
@@ -289,10 +329,10 @@ impl Context {
             match AssertUnwindSafe(fut).catch_unwind().await {
               Ok(res) => res,
               Err(p) => {
-                let ptr = (&*p as *const (dyn std::any::Any + Send) as *const ()).addr();
                 {
                   let mut s = lock(&st_inner);
-                  (s.4, s.5) = (true, Some(ptr));
+                  s.had_error = true;
+                  s.child_unwinding = true;
                 }
                 std::panic::resume_unwind(p);
               }
@@ -306,7 +346,7 @@ impl Context {
         move |(idx, e, f_opt), make_next| {
           if let Some((st, _)) = &trace_cb {
             let mut s = lock(st);
-            s.2 = s.2.max(*idx + 1);
+            s.reached = s.reached.max(*idx + 1);
           }
           let claimed = match (e.capped, &fired_cb) {
             (true, Some(fired_mu)) => e.claim_traced(&bus_cb, &mut lock(fired_mu), &scope_cb, payload.as_ref()),
@@ -318,42 +358,46 @@ impl Context {
               Some((st, obs)) => {
                 let (next_called, raw_next, slot_idx) = (Arc::new(AtomicBool::new(false)), make_next(), {
                   let mut s = lock(st);
-                  (s.0.push((Arc::clone(e), None)), s.0.len() - 1).1
+                  s.called.push((Arc::clone(e), None));
+                  s.called.len() - 1
                 });
-                let nf = Arc::clone(&next_called);
-                let tracked: AsyncNext<E::Output> = Arc::new(move || {
-                  let (nf, rn) = (Arc::clone(&nf), Arc::clone(&raw_next));
-                  Box::pin(async move { (nf.store(true, Ordering::Release), rn().await).1 })
-                });
+                let (nf, st_next) = (Arc::clone(&next_called), Arc::clone(st));
+                let tracked: AsyncNext<E::Output> = Arc::new(move || Box::pin(TrackedNextFut { nf: Arc::clone(&nf), raw_next: Some(Arc::clone(&raw_next)), fut: None, st: Arc::clone(&st_next) }));
                 let (span, fut, e, st_fut) = (TraceSpan::start(obs, e, E::NAME), f(Arc::clone(&payload), tracked), Arc::clone(e), Arc::clone(st));
                 Box::pin(async move {
                   let res = match AssertUnwindSafe(fut).catch_unwind().await {
                     Ok(res) => {
-                      lock(&st_fut).5 = None;
+                      lock(&st_fut).child_unwinding = false;
                       res
                     }
                     Err(p) => {
-                      let ptr = (&*p as *const (dyn std::any::Any + Send) as *const ()).addr();
-                      let already = lock(&st_fut).5 == Some(ptr);
+                      let already = lock(&st_fut).child_unwinding;
                       if already {
-                        lock(&st_fut).0[slot_idx].1 = Some(span.finish(false, None));
+                        lock(&st_fut).called[slot_idx].1 = Some(span.finish(false, None));
                         std::panic::resume_unwind(p);
                       }
                       let msg = p.downcast_ref::<&str>().copied().or_else(|| p.downcast_ref::<String>().map(String::as_str)).unwrap_or("non-string panic payload").to_owned();
                       let err_str = CoreError::from_panic(Box::new(msg), E::NAME).to_string();
                       {
                         let mut s = lock(&st_fut);
-                        (s.4, s.5, s.0[slot_idx].1) = (true, Some(ptr), Some(span.finish(false, Some(err_str))));
+                        s.had_error = true;
+                        s.child_unwinding = true;
+                        s.called[slot_idx].1 = Some(span.finish(false, Some(err_str)));
                       }
                       std::panic::resume_unwind(p);
                     }
                   };
                   let (stopped, mut s) = (!next_called.load(Ordering::Acquire) && res.is_ok(), lock(&st_fut));
-                  ((stopped && s.3.is_none()).then(|| s.3 = Some(e.id)), s.4 |= res.is_err(), s.0[slot_idx].1 = Some(span.finish(stopped, res.as_ref().err().map(ToString::to_string))), res).3
+                  if stopped && s.stopped_by.is_none() {
+                    s.stopped_by = Some(e.id);
+                  }
+                  s.had_error |= res.is_err();
+                  s.called[slot_idx].1 = Some(span.finish(stopped, res.as_ref().err().map(ToString::to_string)));
+                  res
                 })
               }
             }),
-            (res, _) => (trace_cb.as_ref().map(|(st, _)| lock(st).1.push((e.to_skipped(E::NAME, res.err().unwrap_or(SkipReason::OutOfScope)), e.clone_fiber_path()))), None).1,
+            (res, _) => (trace_cb.as_ref().map(|(st, _)| lock(st).skipped.push((e.to_skipped(E::NAME, res.err().unwrap_or(SkipReason::OutOfScope)), e.clone_fiber_path()))), None).1,
           }
         },
         wrapped_inner,
@@ -361,12 +405,20 @@ impl Context {
       let res = AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, E::NAME)));
       let rep = trace_st.and_then(|(st, _)| {
         let mut s = lock(&st);
-        let reason = if s.4 || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };
+        let reason = if s.had_error || res.is_err() { SkipReason::PriorError } else { SkipReason::PropagationStopped };
         let panic_err = res.as_ref().err().map(ToString::to_string);
-        std::mem::take(&mut s.0).into_iter().for_each(|(e, tr)| acc.push_called(tr.unwrap_or_else(|| e.to_trace(E::NAME, Duration::ZERO, false, panic_err.clone())), e.clone_fiber_path()));
-        std::mem::take(&mut s.1).into_iter().for_each(|(sk, fp)| acc.push_skipped(sk, fp));
-        layers_tail[s.2..].iter().for_each(|(_, e, _)| _ = acc.check_skip::<TRACED, _>(e, payload_tail.as_ref(), Some(reason)));
-        acc.stopped_by = s.3;
+        let mut any_called_err = false;
+        std::mem::take(&mut s.called).into_iter().for_each(|(e, tr)| {
+          let tr = tr.unwrap_or_else(|| e.to_trace(E::NAME, Duration::ZERO, false, panic_err.clone()));
+          any_called_err |= tr.error.is_some();
+          acc.push_called(tr, e.clone_fiber_path());
+        });
+        std::mem::take(&mut s.skipped).into_iter().for_each(|(sk, fp)| acc.push_skipped(sk, fp));
+        layers_tail[s.reached..].iter().for_each(|(_, e, _)| _ = acc.check_skip::<TRACED, _>(e, payload_tail.as_ref(), Some(reason)));
+        acc.stopped_by = s.stopped_by;
+        if !any_called_err && let Err(err) = &res {
+          acc.inner_error = Some(err.to_string());
+        }
         acc.finish()
       });
       (res, rep)

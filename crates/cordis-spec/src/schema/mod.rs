@@ -53,8 +53,9 @@ impl TupleRest {
     }
   }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum ObjectAdditional {
+  #[default]
   Closed,
   Open,
   Schema(#[serde(with = "guarded")] Box<SchemaType>),
@@ -267,15 +268,20 @@ pub(crate) type RefineFn = Arc<dyn Fn(&ConfigValue, &mut RefinementContext) + Se
 pub struct SchemaType {
   kind: SchemaKind,
   meta: Option<Box<SchemaMeta>>,
+  coerce: bool,
   refinements: Vec<RefineFn>,
   pub(crate) compiled: OnceLock<Box<CompiledSchema>>,
 }
 impl SchemaType {
   const fn new(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, refinements: Vec::new(), compiled: OnceLock::new() }
+    Self { kind, meta: None, coerce: false, refinements: Vec::new(), compiled: OnceLock::new() }
   }
-  fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>) -> Self {
-    Self { kind, meta: meta.filter(|m| !m.is_empty()), refinements: Vec::new(), compiled: OnceLock::new() }
+  const fn new_coerced(kind: SchemaKind) -> Self {
+    Self { kind, meta: None, coerce: true, refinements: Vec::new(), compiled: OnceLock::new() }
+  }
+  fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool) -> Self {
+    let coerce = coerce && matches!(kind, SchemaKind::Boolean | SchemaKind::Integer { .. } | SchemaKind::Number { .. } | SchemaKind::String { .. });
+    Self { kind, meta: meta.filter(|m| !m.is_empty()), coerce, refinements: Vec::new(), compiled: OnceLock::new() }
   }
   pub fn kind(&self) -> &SchemaKind {
     &self.kind
@@ -286,6 +292,9 @@ impl SchemaType {
   }
   pub fn into_kind(self) -> SchemaKind {
     self.kind
+  }
+  pub fn is_coercing(&self) -> bool {
+    self.coerce
   }
   pub fn meta(&self) -> Option<&SchemaMeta> {
     self.meta.as_deref()
@@ -300,12 +309,7 @@ impl SchemaType {
   where
     F: Fn(&ConfigValue) -> bool + Send + Sync + 'static,
   {
-    let msg = message.into();
-    self.super_refine(move |val, ctx| {
-      if !predicate(val) {
-        ctx.add_issue(msg.clone());
-      }
-    })
+    self.refine_at(predicate, std::iter::empty(), message)
   }
   pub fn refine_at<F>(self, predicate: F, path: impl IntoIterator<Item = PathSegment>, message: impl Into<String>) -> Self
   where
@@ -335,13 +339,14 @@ impl From<SchemaKind> for SchemaType {
 }
 impl Clone for SchemaType {
   fn clone(&self) -> Self {
-    Self { kind: self.kind.clone(), meta: self.meta.clone(), refinements: self.refinements.clone(), compiled: OnceLock::new() }
+    Self { kind: self.kind.clone(), meta: self.meta.clone(), coerce: self.coerce, refinements: self.refinements.clone(), compiled: OnceLock::new() }
   }
 }
 impl PartialEq for SchemaType {
   fn eq(&self, other: &Self) -> bool {
     self.kind == other.kind
       && self.meta == other.meta
+      && self.coerce == other.coerce
       && match (self.refinements(), other.refinements()) {
         (None, None) => true,
         (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y)),
@@ -351,13 +356,16 @@ impl PartialEq for SchemaType {
 }
 impl fmt::Debug for SchemaType {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match (&self.meta, self.refinements()) {
-      (None, None) => self.kind.fmt(f),
-      (meta, refs) => {
+    match (&self.meta, self.coerce, self.refinements()) {
+      (None, false, None) => self.kind.fmt(f),
+      (meta, coerce, refs) => {
         let mut ds = f.debug_struct("SchemaType");
         ds.field("kind", &self.kind);
         if let Some(meta) = meta {
           ds.field("meta", meta);
+        }
+        if coerce {
+          ds.field("coerce", &true);
         }
         if let Some(refs) = refs {
           ds.field("refinements", &refs.len());
@@ -373,12 +381,18 @@ impl Serialize for SchemaType {
       return Err(serde::ser::Error::custom("cannot serialize SchemaType with runtime refinements"));
     }
     if !s.is_human_readable() {
-      (&self.kind, &self.meta).serialize(s)
-    } else if let Some(meta) = &self.meta {
+      (&self.kind, &self.meta, self.coerce).serialize(s)
+    } else if self.meta.is_some() || self.coerce {
       use serde::ser::SerializeStruct as _;
-      let mut st = s.serialize_struct("SchemaType", 2)?;
+      let len = 1 + usize::from(self.meta.is_some()) + usize::from(self.coerce);
+      let mut st = s.serialize_struct("SchemaType", len)?;
       st.serialize_field("kind", &self.kind)?;
-      st.serialize_field("meta", meta)?;
+      if let Some(meta) = &self.meta {
+        st.serialize_field("meta", meta)?;
+      }
+      if self.coerce {
+        st.serialize_field("coerce", &true)?;
+      }
       st.end()
     } else {
       self.kind.serialize(s)
@@ -389,8 +403,8 @@ impl<'de> Deserialize<'de> for SchemaType {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
     let _g = SerdeGuard::enter(true, serde::de::Error::custom)?;
     if !d.is_human_readable() {
-      let (kind, meta) = <(SchemaKind, Option<Box<SchemaMeta>>)>::deserialize(d)?;
-      return Ok(Self::from_parts(kind, meta));
+      let (kind, meta, coerce) = <(SchemaKind, Option<Box<SchemaMeta>>, bool)>::deserialize(d)?;
+      return Ok(Self::from_parts(kind, meta, coerce));
     }
     struct PrependKey<'a, A>(Option<String>, &'a mut A);
     impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for PrependKey<'_, A> {
@@ -418,8 +432,8 @@ impl<'de> Deserialize<'de> for SchemaType {
         let Some(first_key) = map.next_key::<String>()? else {
           return Err(serde::de::Error::invalid_length(0, &"a SchemaKind variant or {\"kind\", \"meta\"} object"));
         };
-        if first_key == "kind" || first_key == "meta" {
-          let (mut kind, mut meta): (Option<SchemaKind>, Option<Option<Box<SchemaMeta>>>) = (None, None);
+        if first_key == "kind" || first_key == "meta" || first_key == "coerce" {
+          let (mut kind, mut meta, mut coerce): (Option<SchemaKind>, Option<Option<Box<SchemaMeta>>>, Option<bool>) = (None, None, None);
           let mut cur = Some(first_key);
           while let Some(k) = cur {
             match k.as_str() {
@@ -427,11 +441,13 @@ impl<'de> Deserialize<'de> for SchemaType {
               "kind" => return Err(serde::de::Error::duplicate_field("kind")),
               "meta" if meta.is_none() => meta = Some(map.next_value()?),
               "meta" => return Err(serde::de::Error::duplicate_field("meta")),
-              other => return Err(serde::de::Error::unknown_field(other, &["kind", "meta"])),
+              "coerce" if coerce.is_none() => coerce = Some(map.next_value()?),
+              "coerce" => return Err(serde::de::Error::duplicate_field("coerce")),
+              other => return Err(serde::de::Error::unknown_field(other, &["kind", "meta", "coerce"])),
             }
             cur = map.next_key()?;
           }
-          Ok(SchemaType::from_parts(kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?, meta.flatten()))
+          Ok(SchemaType::from_parts(kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?, meta.flatten(), coerce.unwrap_or(false)))
         } else {
           let kind = SchemaKind::deserialize(serde::de::value::MapAccessDeserializer::new(PrependKey(Some(first_key), &mut map)))?;
           if let Some(extra) = map.next_key::<String>()? {
@@ -472,6 +488,12 @@ macro_rules! schema_mutators {
   ($($m:ident($ty:ty) => $($pat:ident)|+ { $field:ident };)+) => {
     $(pub fn $m(mut self, val: $ty) -> Self {
       match self.kind_mut() { $(SchemaKind::$pat { $field, .. })|+ => *$field = Some(val.into()), _ => {} }
+      self
+    })+
+  };
+  ($($m:ident() => $($pat:ident)|+ { $field:ident = $val:expr };)+) => {
+    $(pub fn $m(mut self) -> Self {
+      match self.kind_mut() { $(SchemaKind::$pat { $field, .. })|+ => *$field = $val, _ => {} }
       self
     })+
   };

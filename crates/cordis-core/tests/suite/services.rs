@@ -4701,3 +4701,110 @@ async fn service_visibility_private_subtree_isolation_watchers_and_snapshot() ->
   root.flush().await;
   Ok(())
 }
+
+#[tokio::test]
+async fn wave4a_keyed_service_locator_full_lifecycle_visibility_check_inject_realm_and_dedup() -> Result<(), CoreError> {
+  #[derive(Debug)]
+  struct KeyedStore {
+    tag: String,
+    allow_root_only: bool,
+  }
+  impl Service for KeyedStore {
+    const NAME: &'static str = "wave4a.keyed.store";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      !self.allow_root_only || dependent_ctx.fiber().is_root()
+    }
+  }
+
+  let root = Context::new();
+  let loc = root.service_locator::<KeyedStore>();
+  assert!(loc.keys()?.is_empty());
+  assert!(!loc.contains("alpha")?);
+  assert!(matches!(root.service_keyed::<KeyedStore>("alpha"), Err(CoreError::NotProvided(_))));
+
+  // Eager + duplicate key rejection + Disposable cleanup
+  let d_alpha = root.provide_keyed("alpha", Arc::new(KeyedStore { tag: "a1".into(), allow_root_only: false }))?;
+  let dup = root.provide_keyed("alpha", Arc::new(KeyedStore { tag: "a2".into(), allow_root_only: false }));
+  assert!(matches!(dup, Err(CoreError::AlreadyRegistered { .. })));
+  assert!(loc.contains("alpha")?);
+  assert_eq!(loc.get("alpha")?.tag, "a1");
+  assert_eq!(root.service_keyed::<KeyedStore>("alpha")?.tag, "a1");
+
+  // Sync factory (Lazy + Transient) & Async factory (Lazy)
+  let lazy_calls = Arc::new(AtomicUsize::new(0));
+  let lc = Arc::clone(&lazy_calls);
+  let _d_lazy = root.provide_keyed_factory("lazy", cordis_core::MultiLifetime::Lazy, move |_| {
+    let n = lc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(KeyedStore { tag: format!("lazy-{n}"), allow_root_only: false }))
+  })?;
+  let trans_calls = Arc::new(AtomicUsize::new(0));
+  let tc = Arc::clone(&trans_calls);
+  let _d_trans = root.provide_keyed_factory("trans", cordis_core::MultiLifetime::Transient, move |_| {
+    let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+    Ok(Arc::new(KeyedStore { tag: format!("trans-{n}"), allow_root_only: false }))
+  })?;
+  let _d_async = root.provide_keyed_factory_async("async_k", cordis_core::MultiLifetime::Lazy, |_| async { Ok(Arc::new(KeyedStore { tag: "async-ok".into(), allow_root_only: false })) })?;
+  assert_eq!(loc.get("lazy")?.tag, "lazy-1");
+  assert_eq!(loc.get("lazy")?.tag, "lazy-1");
+  assert_eq!(lazy_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(loc.get("trans")?.tag, "trans-1");
+  assert_eq!(loc.get("trans")?.tag, "trans-2");
+  assert!(matches!(loc.get("async_k"), Err(CoreError::AsyncResolutionRequired(_))));
+  assert_eq!(loc.get_async("async_k").await?.tag, "async-ok");
+
+  // Service::check gating
+  let _d_root_only = root.provide_keyed("root_only", Arc::new(KeyedStore { tag: "secret".into(), allow_root_only: true }))?;
+  assert_eq!(loc.get("root_only")?.tag, "secret");
+  assert_eq!(loc.keys()?, vec!["alpha", "async_k", "lazy", "root_only", "trans"]);
+
+  // Inject enforcement + Service::check + ServiceVisibility::Private
+  let no_inject_res = Arc::new(Mutex::new(None));
+  let nir = Arc::clone(&no_inject_res);
+  let f_no_inj = root.use_component(Component::new(move |ctx| {
+    *nir.lock().unwrap() = Some(ctx.service_keyed::<KeyedStore>("alpha").map(|s| s.tag.clone()));
+    Ok(EffectOutput::None)
+  }))?;
+  f_no_inj.await_active().await?;
+  assert!(matches!(no_inject_res.lock().unwrap().take(), Some(Err(CoreError::NotInjected(_)))));
+  f_no_inj.dispose().await?;
+
+  let with_inj_out = Arc::new(Mutex::new(None));
+  let wio = Arc::clone(&with_inj_out);
+  let f_inj = root.use_component(
+    Component::new(move |ctx| {
+      ctx.provide_keyed_private("priv_k", Arc::new(KeyedStore { tag: "mine".into(), allow_root_only: false }))?;
+      let l = ctx.service_locator::<KeyedStore>();
+      let alpha = l.get("alpha")?.tag.clone();
+      let priv_v = l.get("priv_k")?.tag.clone();
+      let root_only_denied = matches!(l.get("root_only"), Err(CoreError::NotProvided(_)));
+      let contains_root_only = l.contains("root_only")?;
+      *wio.lock().unwrap() = Some((alpha, priv_v, root_only_denied, contains_root_only));
+      Ok(EffectOutput::None)
+    })
+    .optional::<KeyedStore>(),
+  )?;
+  f_inj.await_active().await?;
+  assert_eq!(with_inj_out.lock().unwrap().take(), Some(("a1".into(), "mine".into(), true, false)));
+  // Root cannot see child's private keyed service
+  assert!(!loc.contains("priv_k")?);
+  assert!(matches!(loc.get("priv_k"), Err(CoreError::NotProvided(_))));
+  f_inj.dispose().await?;
+
+  // Realm isolation
+  let iso = root.isolate_named(KeyedStore::NAME, Some(RealmId::new()));
+  let iso_loc = iso.service_locator::<KeyedStore>();
+  assert!(!iso_loc.contains("alpha")?);
+  let _d_iso = iso.provide_keyed("alpha", Arc::new(KeyedStore { tag: "iso-a".into(), allow_root_only: false }))?;
+  assert_eq!(iso_loc.get("alpha")?.tag, "iso-a");
+  assert_eq!(loc.get("alpha")?.tag, "a1");
+
+  // Disposal removes entry and allows re-registration
+  d_alpha.dispose_sync()?;
+  assert!(!loc.contains("alpha")?);
+  let d_alpha2 = root.provide_keyed("alpha", Arc::new(KeyedStore { tag: "a2".into(), allow_root_only: false }))?;
+  assert_eq!(loc.get("alpha")?.tag, "a2");
+  d_alpha2.dispose_sync()?;
+  Ok(())
+}

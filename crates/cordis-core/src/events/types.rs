@@ -1,7 +1,7 @@
 use super::{
   async_dispatch::{PollStep, finish_agg},
   bus::EventBus,
-  store::HookEntry,
+  store::{HookEntry, HookSnap},
   wildcard::{WildcardKey, parse_wildcard_pattern},
 };
 use crate::{
@@ -9,19 +9,20 @@ use crate::{
   fiber::{Disposable, FiberState},
   reflect::RealmId,
   service::Service,
-  utils::{AbortSignal, AggregateError, CoreError, FastMap, IdPath, lock::lock},
+  utils::{AbortSignal, AggregateError, CachePadded, CoreError, FastMap, IdPath, lock::lock},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
-  cell::Cell,
+  cell::{Cell, RefCell},
   collections::VecDeque,
   fmt,
   future::Future,
+  hash::Hash,
   panic::AssertUnwindSafe,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
   },
   task::Context as TaskContext,
@@ -53,14 +54,98 @@ const MAX_DROPPED_TRACE_LOG: usize = 4096;
 const MAX_DROPPED_TRACE_ORIGINS: usize = 4096;
 const MAX_SYNC_EMIT_DEPTH: u16 = 64;
 pub(super) static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static NEXT_BUS_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static EVENT_TLS_DROP_GEN: AtomicU64 = AtomicU64::new(0);
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) const EVENT_TLS_SLOTS: usize = 16;
 
 #[inline(always)]
 pub(super) fn unit_output<O: 'static>() -> Option<O> {
   (Box::new(()) as Box<dyn Any>).downcast::<O>().ok().map(|b| *b)
 }
+pub(super) type EventTlsLease = Arc<CachePadded<Arc<HookSnap>>>;
+pub(super) type EventTlsWeakLease = std::sync::Weak<CachePadded<Arc<HookSnap>>>;
+pub(super) struct EventTlsSlot {
+  pub(super) bus_id: Cell<u64>,
+  pub(super) topic_hash: Cell<u64>,
+  pub(super) ver: Cell<u64>,
+  pub(super) lease: RefCell<Weak<CachePadded<Arc<HookSnap>>>>,
+}
+impl EventTlsSlot {
+  const fn empty() -> Self {
+    Self { bus_id: Cell::new(0), topic_hash: Cell::new(0), ver: Cell::new(0), lease: RefCell::new(Weak::new()) }
+  }
+  #[inline]
+  pub(super) fn clear(&self) -> bool {
+    if let Ok(mut g) = self.lease.try_borrow_mut() {
+      *g = Weak::new();
+      self.bus_id.set(0);
+      self.ver.set(0);
+      true
+    } else {
+      false
+    }
+  }
+}
+pub(super) struct EventTlsState {
+  pub(super) depth: Cell<u16>,
+  pub(super) lease_shard: Cell<u8>,
+  pub(super) drop_gen: Cell<u64>,
+  pub(super) slots: [EventTlsSlot; EVENT_TLS_SLOTS],
+}
+impl EventTlsState {
+  const fn empty() -> Self {
+    Self { depth: Cell::new(0), lease_shard: Cell::new(u8::MAX), drop_gen: Cell::new(0), slots: [const { EventTlsSlot::empty() }; EVENT_TLS_SLOTS] }
+  }
+  #[inline(always)]
+  pub(super) fn lease_shard(&self) -> usize {
+    let s = self.lease_shard.get();
+    if s != u8::MAX { s as usize } else { self.init_lease_shard() }
+  }
+  #[cold]
+  #[inline(never)]
+  fn init_lease_shard(&self) -> usize {
+    let s = crate::context::next_lease_shard();
+    self.lease_shard.set(s as u8);
+    s
+  }
+  #[inline]
+  pub(super) fn clear_bus(&self, bus_id: u64) {
+    for slot in &self.slots {
+      if slot.bus_id.get() == bus_id {
+        _ = slot.clear();
+      }
+    }
+  }
+  #[inline]
+  pub(super) fn clear_slot(&self, bus_id: u64, topic_hash: u64) {
+    let slot = &self.slots[event_tls_idx(bus_id, topic_hash)];
+    if slot.bus_id.get() == bus_id {
+      _ = slot.clear();
+    }
+  }
+  #[cold]
+  #[inline(never)]
+  pub(super) fn sweep_other_buses(&self, keep_bus_id: u64) {
+    let gen_now = EVENT_TLS_DROP_GEN.load(Ordering::Acquire);
+    let mut all_swept = true;
+    for slot in &self.slots {
+      let bid = slot.bus_id.get();
+      if bid != 0 && bid != keep_bus_id && !slot.clear() {
+        all_swept = false;
+      }
+    }
+    if all_swept {
+      self.drop_gen.set(gen_now);
+    }
+  }
+}
 thread_local! {
-  static SYNC_EMIT_DEPTH: Cell<u16> = const { Cell::new(0) };
+  pub(super) static EVENT_TLS: EventTlsState = const { EventTlsState::empty() };
+}
+#[inline(always)]
+pub(super) const fn event_tls_idx(bus_id: u64, topic_hash: u64) -> usize {
+  ((bus_id ^ topic_hash ^ (topic_hash >> 32)) as usize) & (EVENT_TLS_SLOTS - 1)
 }
 struct ResetDepth<'a>(&'a Cell<u16>, u16);
 impl Drop for ResetDepth<'_> {
@@ -73,44 +158,45 @@ pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    SYNC_EMIT_DEPTH.with(|depth| {
-      let d = depth.get();
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return None;
       }
-      depth.set(d.wrapping_add(1));
+      tls.depth.set(d.wrapping_add(1));
       Some(Self(d))
     })
   }
   #[inline(always)]
-  pub(super) fn with_tls_depth<R>(f: impl FnOnce() -> R, on_limit: impl FnOnce() -> R) -> R {
-    SYNC_EMIT_DEPTH.with(|depth| {
-      let d = depth.get();
+  pub(super) fn with_tls_depth<R>(f: impl FnOnce(&EventTlsState) -> R, on_limit: impl FnOnce() -> R) -> R {
+    EVENT_TLS.with(|tls| {
+      let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
         return on_limit();
       }
-      depth.set(d.wrapping_add(1));
-      let _reset = ResetDepth(depth, d);
-      f()
+      tls.depth.set(d.wrapping_add(1));
+      let _reset = ResetDepth(&tls.depth, d);
+      f(tls)
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce() -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
+  fn with_depth_err<R, E>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, E>, on_limit: impl FnOnce(), map_err: fn(AggregateError) -> E) -> Result<R, E> {
     Self::with_tls_depth(f, || {
       on_limit();
-      Err(EventBus::make_agg_err(name, vec![Self::depth_err(name)]))
+      Err(map_err(EventBus::make_agg_err(name, vec![Self::depth_err(name)])))
     })
   }
   #[inline(always)]
-  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce() -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
-    Self::with_tls_depth(f, || {
-      on_limit();
-      Err(Box::new(EventBus::make_agg_err(name, vec![Self::depth_err(name)])))
-    })
+  pub(super) fn with_depth<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, AggregateError>, on_limit: impl FnOnce()) -> Result<R, AggregateError> {
+    Self::with_depth_err(name, f, on_limit, std::convert::identity)
+  }
+  #[inline(always)]
+  pub(super) fn with_depth_boxed<R>(name: &'static str, f: impl FnOnce(&EventTlsState) -> Result<R, Box<AggregateError>>, on_limit: impl FnOnce()) -> Result<R, Box<AggregateError>> {
+    Self::with_depth_err(name, f, on_limit, Box::new)
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    SYNC_EMIT_DEPTH.with(|depth| depth.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
   }
   #[cold]
   #[inline(never)]
@@ -122,22 +208,22 @@ impl Drop for SyncDepthGuard {
   #[inline(always)]
   fn drop(&mut self) {
     let prev = self.0;
-    let _ = SYNC_EMIT_DEPTH.try_with(|depth| depth.set(prev));
+    let _ = EVENT_TLS.try_with(|tls| tls.depth.set(prev));
   }
 }
 
-pub(super) type ErrMsg = String;
+pub(super) type ErrMsg = Box<str>;
 pub(super) type ErrList = Vec<String>;
 
 pub type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 pub(super) trait SyncEmitFn<P>: Any + Send + Sync {
-  fn call(&self, payload: &P) -> Option<Box<ErrMsg>>;
+  fn call(&self, payload: &P) -> Option<ErrMsg>;
   fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 pub(super) struct SyncListener<F, O>(pub(super) F, pub(super) std::marker::PhantomData<fn() -> O>);
 impl<P: 'static, O: 'static, F: Fn(&P) -> Result<O, CoreError> + Send + Sync + 'static> SyncEmitFn<P> for SyncListener<F, O> {
   #[inline(always)]
-  fn call(&self, payload: &P) -> Option<Box<ErrMsg>> {
+  fn call(&self, payload: &P) -> Option<ErrMsg> {
     Context::err_to_msg((self.0)(payload))
   }
   #[inline(always)]
@@ -154,7 +240,7 @@ pub(super) type TypedSyncEmit<P> = Arc<dyn SyncEmitFn<P>>;
 pub(super) type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Result<O, CoreError>> + Send + Sync>;
 pub(super) type TypedAsyncEmit<P> = Arc<dyn Fn(Arc<P>, &mut TaskContext<'_>) -> PollStep<Option<Box<str>>> + Send + Sync>;
 pub(super) type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
-pub(super) type TypedMutSyncEmit<P> = Arc<dyn Fn(&mut P, &mut EventControl) -> Option<Box<ErrMsg>> + Send + Sync>;
+pub(super) type TypedMutSyncEmit<P> = Arc<dyn Fn(&mut P, &mut EventControl) -> Option<ErrMsg> + Send + Sync>;
 pub(super) type TypedAsyncMut<P> = Arc<dyn Fn(P, EventControl, &mut TaskContext<'_>) -> PollStep<Result<(P, EventControl), Box<CoreError>>> + Send + Sync>;
 pub(super) type ScopeTag = (u32, u64);
 #[inline(always)]
@@ -219,7 +305,7 @@ impl Scope {
   pub(crate) fn child(&self) -> Self {
     Self(self.0.push(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)))
   }
-  pub(super) fn parent(&self) -> Self {
+  fn parent(&self) -> Self {
     Self(self.0.parent())
   }
   pub(super) fn hears(&self, target: &Self) -> bool {
@@ -235,6 +321,7 @@ pub trait EventMode: sealed::Sealed + 'static {}
 macro_rules! event_modes { ($($m:ident),+ $(,)?) => { $(pub struct $m; impl sealed::Sealed for $m {} impl EventMode for $m {})+ }; }
 event_modes!(SyncMode, AsyncMode, AsyncCascadeMode, MutSyncMode, MutAsyncMode);
 
+#[must_use]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EventControl {
   stopped: bool,
@@ -497,6 +584,7 @@ pub struct SkippedListener {
   pub reason: SkipReason,
 }
 
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchReport {
   pub event: String,
@@ -504,21 +592,27 @@ pub struct DispatchReport {
   pub skipped: Vec<SkippedListener>,
   pub stopped_by: Option<u64>,
   pub total_duration: Duration,
+  #[serde(default)]
+  pub inner_error: Option<String>,
 }
 impl DispatchReport {
   impl_ctx_fwd!(sync:
     is_propagation_stopped() -> bool => |s| s.stopped_by.is_some();
-    has_errors() -> bool => |s| s.called.iter().any(|t| t.error.is_some());
+    has_errors() -> bool => |s| s.inner_error.is_some() || s.called.iter().any(|t| t.error.is_some());
   );
   pub(super) fn empty(event: &str) -> Self {
-    Self { event: event.to_owned(), called: Vec::new(), skipped: Vec::new(), stopped_by: None, total_duration: Duration::ZERO }
+    Self { event: event.to_owned(), called: Vec::new(), skipped: Vec::new(), stopped_by: None, total_duration: Duration::ZERO, inner_error: None }
   }
   pub fn into_result(self) -> Result<Self, AggregateError> {
-    let errs: Vec<String> = self.called.iter().filter_map(|t| t.error.clone()).collect();
+    let mut errs: Vec<String> = self.called.iter().filter_map(|t| t.error.clone()).collect();
+    if let Some(err) = &self.inner_error {
+      errs.push(err.clone());
+    }
     finish_agg(&self.event.clone(), self, errs)
   }
 }
 
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventTraceReport {
   pub dispatches: Vec<DispatchReport>,
@@ -540,6 +634,7 @@ impl EventTraceReport {
   );
 }
 
+#[must_use]
 pub struct EventTraceSession {
   pub(super) bus: Arc<EventBus>,
   pub(super) start: Mutex<(u64, u64)>,
@@ -572,11 +667,11 @@ pub(super) struct TracedDispatch {
   pub(super) skipped_fibers: Vec<IdPath>,
 }
 
-pub(super) struct DroppedTrace {
-  pub(super) seq: u64,
-  pub(super) epoch: u64,
-  pub(super) scope: Scope,
-  pub(super) emitter: IdPath,
+struct DroppedTrace {
+  seq: u64,
+  epoch: u64,
+  scope: Scope,
+  emitter: IdPath,
 }
 
 pub(super) struct TracerState {
@@ -589,7 +684,7 @@ pub(super) struct TracerState {
   pub(super) manual_start_epoch: u64,
   pub(super) max_dispatches: usize,
   pub(super) dispatches: VecDeque<TracedDispatch>,
-  pub(super) dropped_log: VecDeque<DroppedTrace>,
+  dropped_log: VecDeque<DroppedTrace>,
   pub(super) overflow_by_origin: FastMap<(u64, Scope, IdPath), u64>,
   pub(super) overflow_by_parent: FastMap<(u64, Scope), u64>,
 }
@@ -624,35 +719,34 @@ impl TracerState {
     }
     (seq, self.epoch)
   }
+  fn bump_capped<K: Eq + Hash>(map: &mut FastMap<K, u64>, key: K) -> Option<K> {
+    if let Some(count) = map.get_mut(&key) {
+      *count += 1;
+      None
+    } else if map.len() < MAX_DROPPED_TRACE_ORIGINS {
+      map.insert(key, 1);
+      None
+    } else {
+      Some(key)
+    }
+  }
   pub(super) fn record_drop(&mut self, seq: u64, epoch: u64, scope: Scope, emitter: IdPath) {
     if self.dropped_log.len() >= MAX_DROPPED_TRACE_LOG
       && let Some(old) = self.dropped_log.pop_front()
+      && let Some(key) = Self::bump_capped(&mut self.overflow_by_origin, (old.epoch, old.scope, old.emitter))
+      && let Some((ep, _)) = Self::bump_capped(&mut self.overflow_by_parent, (key.0, key.1.parent()))
     {
-      let key = (old.epoch, old.scope, old.emitter);
-      if let Some(count) = self.overflow_by_origin.get_mut(&key) {
+      let fallback_key = (ep, Scope::default());
+      if let Some(count) = self.overflow_by_parent.get_mut(&fallback_key) {
         *count += 1;
-      } else if self.overflow_by_origin.len() < MAX_DROPPED_TRACE_ORIGINS {
-        self.overflow_by_origin.insert(key, 1);
       } else {
-        let parent_key = (key.0, key.1.parent());
-        if let Some(count) = self.overflow_by_parent.get_mut(&parent_key) {
-          *count += 1;
-        } else if self.overflow_by_parent.len() < MAX_DROPPED_TRACE_ORIGINS {
-          self.overflow_by_parent.insert(parent_key, 1);
-        } else {
-          let fallback_key = (key.0, Scope::default());
-          if let Some(count) = self.overflow_by_parent.get_mut(&fallback_key) {
-            *count += 1;
-          } else {
-            let mut carried = 1u64;
-            if let Some(evict_key) = self.overflow_by_parent.keys().min_by_key(|(ep, s)| (*ep, !s.0.is_empty())).cloned()
-              && let Some(evicted) = self.overflow_by_parent.remove(&evict_key)
-            {
-              carried = carried.saturating_add(evicted);
-            }
-            *self.overflow_by_parent.entry(fallback_key).or_insert(0) += carried;
-          }
+        let mut carried = 1u64;
+        if let Some(evict_key) = self.overflow_by_parent.keys().min_by_key(|(ep, s)| (*ep, !s.0.is_empty())).cloned()
+          && let Some(evicted) = self.overflow_by_parent.remove(&evict_key)
+        {
+          carried = carried.saturating_add(evicted);
         }
+        *self.overflow_by_parent.entry(fallback_key).or_insert(0) += carried;
       }
     }
     self.dropped_log.push_back(DroppedTrace { seq, epoch, scope, emitter });
@@ -706,6 +800,7 @@ impl<F: FnOnce(&mut EventSubscriptions<'_>) -> Result<(), CoreError>> EventSubsc
   }
 }
 
+#[must_use]
 pub struct EventSubscriptions<'a> {
   pub(super) ctx: &'a Context,
   pub(super) handles: Vec<Disposable>,

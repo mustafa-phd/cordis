@@ -153,12 +153,12 @@ impl Context {
     &self, payload: &E::Payload,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
     SyncDepthGuard::with_tls_depth(
-      || {
+      |tls| {
         let bus = &self.inner.root.events;
         let nh = const { hash_str_const(E::NAME) };
         let shard = bus.shard_hashed(nh);
         if !TRACED
-          && let Ok(opt) = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+          && let Ok(opt) = bus.try_fast_snap_tls::<E, _>(tls, shard, nh, None, |snap| {
             Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
           })
         {

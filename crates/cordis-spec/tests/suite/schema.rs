@@ -4776,3 +4776,92 @@ fn schema_refine_and_super_refine_hooks() {
   assert_eq!(postcard::to_allocvec(&auth_schema), Err(postcard::Error::SerdeSerCustom));
   assert!(format!("{port_range:?}").contains("refinements"));
 }
+
+#[test]
+fn wave4a_declarative_scalar_coercion() {
+  // 1. Boolean coercion (constructor and fluent .coerce())
+  let cb = SchemaType::coerce_boolean();
+  assert!(cb.is_coercing());
+  assert_eq!(cb, SchemaType::boolean().coerce());
+  for (input, expected) in [("true", true), ("TRUE", true), (" True ", true), ("1", true), (" 1 ", true), ("false", false), ("FALSE", false), (" 0 ", false)] {
+    assert!(cb.validate(&cfg_val!(input)).is_ok(), "validate failed for {input:?}");
+    assert_eq!(cb.resolve(&cfg_val!(input)).unwrap(), ConfigValue::Bool(expected));
+  }
+  assert_eq!(cb.resolve(&cfg_val!(true)).unwrap(), ConfigValue::Bool(true));
+  for bad in [cfg_val!("maybe"), cfg_val!("2"), cfg_val!(""), cfg_val!(1), ConfigValue::Null, cfg_val!([true])] {
+    assert_eq!(cb.validate(&bad).unwrap_err().code, SchemaErrorCode::TypeMismatch, "expected TypeMismatch for {bad:?}");
+  }
+
+  // 2. Integer coercion with bounds & multiple_of applied after coercion
+  let ci = SchemaType::integer_range(Some(1), Some(65535)).multiple_of_i64(2).coerce();
+  assert!(ci.is_coercing());
+  assert_eq!(ci.resolve(&cfg_val!("8080")).unwrap(), ConfigValue::Int(8080));
+  assert_eq!(ci.resolve(&cfg_val!(" 442 ")).unwrap(), ConfigValue::Int(442));
+  assert!(ci.validate(&cfg_val!("8080")).is_ok());
+  assert_eq!(ci.validate(&cfg_val!("0")).unwrap_err().code, SchemaErrorCode::Minimum);
+  assert_eq!(ci.validate(&cfg_val!("70000")).unwrap_err().code, SchemaErrorCode::Maximum);
+  assert_eq!(ci.validate(&cfg_val!("8081")).unwrap_err().code, SchemaErrorCode::MultipleOf);
+  for bad in [cfg_val!("abc"), cfg_val!("3.14"), cfg_val!("NaN"), cfg_val!("Infinity"), ConfigValue::Null, cfg_val!({})] {
+    assert_eq!(ci.validate(&bad).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  }
+  assert_eq!(SchemaType::coerce_integer().resolve(&cfg_val!("-42")).unwrap(), ConfigValue::Int(-42));
+
+  // 3. Number coercion with bounds & non-finite rejection
+  let cn = SchemaType::number_range(Some(0.0), Some(100.0)).coerce();
+  assert_eq!(cn.resolve(&cfg_val!("3.5")).unwrap(), ConfigValue::Float(3.5));
+  assert_eq!(cn.resolve(&cfg_val!(" 42 ")).unwrap(), ConfigValue::Float(42.0));
+  assert_eq!(cn.validate(&cfg_val!("-0.5")).unwrap_err().code, SchemaErrorCode::Minimum);
+  assert_eq!(cn.validate(&cfg_val!("100.5")).unwrap_err().code, SchemaErrorCode::Maximum);
+  for non_fin in ["NaN", "Infinity", "-Infinity", "inf", "-inf"] {
+    assert_eq!(cn.validate(&cfg_val!(non_fin)).unwrap_err().code, SchemaErrorCode::NonFiniteNumber, "expected NonFiniteNumber for {non_fin}");
+  }
+  assert_eq!(cn.validate(&cfg_val!("not-a-number")).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  assert_eq!(SchemaType::coerce_number().resolve(&cfg_val!("-1.25")).unwrap(), ConfigValue::Float(-1.25));
+
+  // 4. String coercion with length/case/one_of applied after coercion
+  let cs = SchemaType::coerce_string().min_len(2).max_len(6).to_uppercase();
+  assert_eq!(cs.resolve(&cfg_val!(42)).unwrap(), ConfigValue::String("42".into()));
+  assert_eq!(cs.resolve(&cfg_val!(true)).unwrap(), ConfigValue::String("TRUE".into()));
+  assert_eq!(cs.resolve(&cfg_val!(2.5)).unwrap(), ConfigValue::String("2.5".into()));
+  assert_eq!(cs.resolve(&cfg_val!("ab")).unwrap(), ConfigValue::String("AB".into()));
+  assert_eq!(cs.validate(&cfg_val!(7)).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(cs.validate(&cfg_val!(1234567)).unwrap_err().code, SchemaErrorCode::MaxLength);
+  assert_eq!(cs.validate(&ConfigValue::Float(f64::NAN)).unwrap_err().code, SchemaErrorCode::NonFiniteNumber);
+  for bad in [ConfigValue::Null, cfg_val!([1]), cfg_val!({ "a" => 1 })] {
+    assert_eq!(cs.validate(&bad).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  }
+
+  // 5. Nested object with coerced fields + strict sibling fields + refinement seeing coerced value
+  let env_schema = SchemaType::object()
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)).coerce().refine(|v| v.as_i64() != Some(22), "port 22 forbidden"))
+    .required_field("debug", SchemaType::coerce_boolean())
+    .required_field("timeout", SchemaType::number_range(Some(0.1), Some(60.0)).coerce())
+    .required_field("api_version", SchemaType::integer())
+    .build();
+  let raw_env = cfg_val!({ "port" => "8080", "debug" => "true", "timeout" => "2.5", "api_version" => 2 });
+  assert!(env_schema.validate(&raw_env).is_ok());
+  assert_eq!(env_schema.resolve(&raw_env).unwrap(), cfg_val!({ "port" => 8080, "debug" => true, "timeout" => 2.5, "api_version" => 2 }));
+  // Strict sibling field rejects string
+  let bad_strict = cfg_val!({ "port" => "8080", "debug" => "true", "timeout" => "2.5", "api_version" => "2" });
+  assert_eq!(env_schema.validate(&bad_strict).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  // Refinement sees coerced Int(22)
+  let bad_ref = cfg_val!({ "port" => "22", "debug" => "false", "timeout" => "1.0", "api_version" => 2 });
+  assert_eq!(env_schema.validate(&bad_ref).unwrap_err().code, SchemaErrorCode::Custom);
+
+  // 6. Union with coerced variant
+  let u = SchemaType::union([SchemaType::coerce_integer(), SchemaType::boolean()]);
+  assert_eq!(u.resolve(&cfg_val!("123")).unwrap(), ConfigValue::Int(123));
+  assert_eq!(u.resolve(&cfg_val!(false)).unwrap(), ConfigValue::Bool(false));
+
+  // 7. Postcard round-trip & compiled parity
+  let ser_obj = SchemaType::object()
+    .required_field("port", SchemaType::integer_range(Some(1), Some(65535)).coerce())
+    .required_field("debug", SchemaType::coerce_boolean())
+    .required_field("api_version", SchemaType::integer())
+    .build();
+  for s in [&cb, &ci, &cn, &cs, &SchemaType::integer(), &ser_obj, &u] {
+    assert_postcard_rt(s);
+  }
+  assert!(!SchemaType::boolean().is_coercing());
+  assert!(format!("{cb:?}").contains("coerce"));
+}

@@ -81,19 +81,27 @@ impl EffectOutput {
 }
 impl_from! { () => EffectOutput: |_v| Self::None; Disposable => EffectOutput: |d| Self::Children(vec![d]); Vec<Disposable> => EffectOutput: |ds| Self::Children(ds); }
 
+pub(super) struct KeyedDisposer {
+  pub(super) svcs: Arc<ServiceRegistryInner>,
+  pub(super) name: Arc<str>,
+  pub(super) realm: RealmId,
+  pub(super) key: Arc<str>,
+  pub(super) id: u64,
+}
 pub(super) enum InternalDisposer {
   User(DisposerFn),
   Provider { svcs: Arc<ServiceRegistryInner>, binding: Arc<ServiceBinding> },
   ChildFiber(Fiber),
   EventHook { bus: Arc<EventBus>, entry: Arc<HookEntry> },
   MultiService { svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64 },
+  KeyedService(Box<KeyedDisposer>),
   Decorator { svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64, ctx: Context },
   ScopeStore(Arc<ScopeStore>),
 }
 impl InternalDisposer {
   #[inline(always)]
   pub(super) fn is_sync(&self) -> bool {
-    matches!(self, Self::User(DisposerFn::Sync(_)) | Self::EventHook { .. } | Self::MultiService { .. } | Self::Decorator { .. })
+    matches!(self, Self::User(DisposerFn::Sync(_)) | Self::EventHook { .. } | Self::MultiService { .. } | Self::KeyedService(_) | Self::Decorator { .. })
   }
 }
 
@@ -259,6 +267,10 @@ impl EffectEntry {
       }
       Some(InternalDisposer::MultiService { svcs, name, realm, id }) => {
         svcs.remove_multi(&name, realm, id);
+        SyncDisposerResult::Ok
+      }
+      Some(InternalDisposer::KeyedService(kd)) => {
+        kd.svcs.remove_keyed(&kd.name, kd.realm, &kd.key, kd.id);
         SyncDisposerResult::Ok
       }
       Some(InternalDisposer::Decorator { svcs, name, realm, id, ctx }) => match svcs.dispose_decorator(&ctx, &name, realm, id) {

@@ -258,6 +258,10 @@ impl Context {
     }
   }
   #[inline(always)]
+  pub(crate) fn can_cache_derived_combined_lease(&self) -> bool {
+    self.inner.meta.is_empty() && self.inner.intercepts.is_empty() && self.inner.scoped_instances.is_none()
+  }
+  #[inline(always)]
   pub(super) fn inner_ptr(&self) -> usize {
     Arc::as_ptr(&self.inner) as usize
   }

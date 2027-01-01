@@ -25,6 +25,21 @@ fn needs_case(s: &str, case: StringCase) -> bool {
     s.chars().any(|c| if lower { differs(c, c.to_lowercase()) } else { differs(c, c.to_uppercase()) })
   }
 }
+#[inline(always)]
+fn cur_obj<'a>(cur: &'a Option<ConfigValue>, entries: &'a ConfigObject) -> &'a ConfigObject {
+  cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries)
+}
+#[inline]
+fn coerce_bool_str(s: &str) -> Option<bool> {
+  let t = s.trim();
+  if t.eq_ignore_ascii_case("true") || t == "1" {
+    Some(true)
+  } else if t.eq_ignore_ascii_case("false") || t == "0" {
+    Some(false)
+  } else {
+    None
+  }
+}
 impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
   pub(super) fn eval_val<const SILENT: bool>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
@@ -162,12 +177,12 @@ impl CompiledSchema {
       return Ok(false);
     }
     let lookup = (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]);
-    let base_obj = cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries).clone();
+    let base_obj = cur_obj(cur, entries).clone();
     let (mut dep_mutated, mut need_full_reval, mut i, mut clean, mut checks, max_checks) = (false, false, 0usize, 0usize, 0usize, ds.len().saturating_mul(ds.len()));
     while clean < ds.len() && checks < max_checks {
       consume_step(steps)?;
       let dep = ds[i];
-      let cur_obj = cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries);
+      let cur_obj = cur_obj(cur, entries);
       if self.has_dep_key(dep.trig_field, dep.trig_span, seen, cur_obj) {
         let target = cur.as_ref().unwrap_or(val);
         if (self.node_flags[dep.sub_node as usize] & M::NEEDED_FLAGS) == 0 {
@@ -346,18 +361,15 @@ impl CompiledSchema {
       ConfigValue::Object(ConfigObject::from_deduped(e, idx))
     });
     if obj.dep_reqs.0 != obj.dep_reqs.1 && (!M::CARRY_VALUE || obj.dep_schemas.0 == obj.dep_schemas.1) {
-      let check_obj = cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries);
-      self.check_dep_req::<SILENT>(obj, fields, seen, check_obj)?;
+      self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;
     }
     let handled = if obj.dep_schemas.0 != obj.dep_schemas.1 { self.eval_dep_schemas::<SILENT, M>(obj, fields, seen, val, entries, &mut cur, d, steps)? } else { false };
     if !handled {
       if M::CARRY_VALUE && obj.dep_reqs.0 != obj.dep_reqs.1 && obj.dep_schemas.0 != obj.dep_schemas.1 {
-        let final_obj = cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries);
-        self.check_dep_req::<SILENT>(obj, fields, seen, final_obj)?;
+        self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;
       }
       if M::APPLY_DEFAULTS {
-        let final_obj = cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries);
-        check_len::<SILENT>(final_obj.len(), obj.min_props, obj.max_props, false)?;
+        check_len::<SILENT>(cur_obj(&cur, entries).len(), obj.min_props, obj.max_props, false)?;
       }
     }
     Ok(M::from_opt(cur))
@@ -769,6 +781,52 @@ impl CompiledSchema {
           }
           Ok(M::from_opt(out))
         }
+        (CompiledNode::Coerce(inner), v) => match (self.nodes[inner as usize], v) {
+          (CompiledNode::Boolean, V::Bool(_)) => Ok(M::default()),
+          (CompiledNode::Boolean, V::String(s)) => match coerce_bool_str(s) {
+            Some(b) => Ok(M::from_opt(Some(V::Bool(b)))),
+            None => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to boolean"))),
+          },
+          (CompiledNode::Integer32(..) | CompiledNode::Integer(_), V::Int(_) | V::Float(_)) => self.eval_node::<SILENT, M>(inner, v, d, steps),
+          (CompiledNode::Integer32(..) | CompiledNode::Integer(_), V::String(s)) => match s.trim().parse::<i64>() {
+            Ok(i) => {
+              let coerced = V::Int(i);
+              self.eval_node::<SILENT, ()>(inner, &coerced, d, steps)?;
+              Ok(M::from_opt(Some(coerced)))
+            }
+            Err(_) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to integer"))),
+          },
+          (CompiledNode::Number(_), V::Int(_) | V::Float(_)) => self.eval_node::<SILENT, M>(inner, v, d, steps),
+          (CompiledNode::Number(_), V::String(s)) => match s.trim().parse::<f64>() {
+            Ok(f) if f.is_finite() => {
+              let coerced = V::Float(f);
+              self.eval_node::<SILENT, ()>(inner, &coerced, d, steps)?;
+              Ok(M::from_opt(Some(coerced)))
+            }
+            Ok(f) => Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))),
+            Err(_) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to number"))),
+          },
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::String(_)) => self.eval_node::<SILENT, M>(inner, v, d, steps),
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::Bool(b)) => {
+            let coerced = V::String(if *b { "true" } else { "false" }.to_owned());
+            let out = self.eval_node::<SILENT, M>(inner, &coerced, d, steps)?.into_opt();
+            Ok(M::from_opt(Some(out.unwrap_or(coerced))))
+          }
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::Int(i)) => {
+            let coerced = V::String(i.to_string());
+            let out = self.eval_node::<SILENT, M>(inner, &coerced, d, steps)?.into_opt();
+            Ok(M::from_opt(Some(out.unwrap_or(coerced))))
+          }
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::Float(f)) => {
+            if !f.is_finite() {
+              return Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}")));
+            }
+            let coerced = V::String(f.to_string());
+            let out = self.eval_node::<SILENT, M>(inner, &coerced, d, steps)?.into_opt();
+            Ok(M::from_opt(Some(out.unwrap_or(coerced))))
+          }
+          (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
+        },
         (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
         (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),

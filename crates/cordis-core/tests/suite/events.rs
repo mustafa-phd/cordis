@@ -4194,7 +4194,7 @@ async fn work_item_8_ambient_event_bus_tracing_session_and_manual_toggle() {
     assert!(not_called.contains(&lbl));
   }
   assert!(!not_called.contains(&"sync-ok"));
-  postcard_roundtrip(&report);
+  let _ = postcard_roundtrip(&report);
 
   root.set_event_tracing(true);
   assert!(root.is_event_tracing_enabled());
@@ -11522,4 +11522,192 @@ async fn packed_hook_state_meta_events_capped_remaining_and_fast_cascade_step() 
   let _dc2 = dup_root.on_cascade_async_default::<CascEv, _>(|_, next| Box::pin(async move { next().await })).unwrap();
   let err = dup_root.cascade_async::<CascEv, _>(Arc::new(1), || Box::pin(async { Ok(7) })).await.unwrap_err();
   assert!(err.to_string().contains("multiple times"));
+}
+
+#[tokio::test]
+async fn wave4a_traced_cascade_zst_panic_inner_error_and_disposed_wildcard_skip() {
+  struct ZstCascEv;
+  impl EventKey for ZstCascEv {
+    const NAME: &'static str = "wave4a/casc";
+    type Payload = u64;
+    type Mode = AsyncCascadeMode;
+    type Output = u64;
+  }
+  struct ZstPanic;
+
+  // 1. ZST panic inside inner middleware + outer middleware catching and panicking with ZST:
+  //    inner panic is attributed to inner layer only; outer panic is attributed to outer layer.
+  let root = Context::new();
+  let _outer = root
+    .on_cascade_async::<ZstCascEv, _>(
+      |v, next| {
+        Box::pin(async move {
+          if *v == 1 {
+            // Propagate inner panic — should be attributed to inner layer, not outer.
+            let _ = next().await?;
+            Ok(0)
+          } else {
+            // Swallow inner error/panic then throw our own ZST panic — must be attributed to outer!
+            let _ = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(next())).await;
+            std::panic::panic_any(ZstPanic);
+          }
+        })
+      },
+      EventOptions::label("outer"),
+    )
+    .unwrap();
+  let _inner = root
+    .on_cascade_async::<ZstCascEv, _>(
+      |_, _| {
+        Box::pin(async move {
+          std::panic::panic_any(ZstPanic);
+        })
+      },
+      EventOptions::label("inner"),
+    )
+    .unwrap();
+
+  let (res_prop, rep_prop) = root.cascade_async_traced::<ZstCascEv, _>(Arc::new(1), || Box::pin(async { Ok(42) })).await;
+  assert!(res_prop.is_err());
+  assert!(rep_prop.has_errors());
+  let inner_tr = rep_prop.called.iter().find(|t| t.label.as_deref() == Some("inner")).unwrap();
+  assert!(inner_tr.error.is_some(), "inner layer must record ZST panic");
+
+  let (res_rethrow, rep_rethrow) = root.cascade_async_traced::<ZstCascEv, _>(Arc::new(2), || Box::pin(async { Ok(42) })).await;
+  assert!(res_rethrow.is_err());
+  assert!(rep_rethrow.has_errors());
+  let outer_tr = rep_rethrow.called.iter().find(|t| t.label.as_deref() == Some("outer")).unwrap();
+  let inner_tr2 = rep_rethrow.called.iter().find(|t| t.label.as_deref() == Some("inner")).unwrap();
+  assert!(inner_tr2.error.is_some(), "inner ZST panic must be recorded");
+  assert!(outer_tr.error.is_some(), "outer ZST panic after swallowing inner must also be recorded");
+
+  // 2. Async panic inside inner().await populates DispatchReport::inner_error, has_errors(), into_result().
+  let root2 = Context::new();
+  let _pass = root2.on_cascade_async::<ZstCascEv, _>(|_, next| Box::pin(async move { next().await }), EventOptions::label("pass")).unwrap();
+  let (res_inner_panic, rep_inner_panic) = root2
+    .cascade_async_traced::<ZstCascEv, _>(Arc::new(1), || {
+      Box::pin(async move {
+        panic!("async-inner-boom");
+      })
+    })
+    .await;
+  assert!(res_inner_panic.is_err());
+  assert!(rep_inner_panic.inner_error.as_deref().is_some_and(|e| e.contains("async-inner-boom")), "expected inner_error, got {:?}", rep_inner_panic.inner_error);
+  assert!(rep_inner_panic.has_errors());
+  assert!(rep_inner_panic.clone().into_result().is_err());
+
+  // 3. Mid-dispatch wildcard disposal under tracing records SkipReason::AlreadyFiredOrDisposed instead of phantom called entry.
+  struct WSyncEv;
+  impl EventKey for WSyncEv {
+    const NAME: &'static str = "w4a/sync";
+    type Payload = u64;
+    type Mode = SyncMode;
+    type Output = ();
+  }
+  struct WMutSyncEv;
+  impl EventKey for WMutSyncEv {
+    const NAME: &'static str = "w4a/mutsync";
+    type Payload = u64;
+    type Mode = MutSyncMode;
+    type Output = ();
+  }
+  struct WAsyncEv;
+  impl EventKey for WAsyncEv {
+    const NAME: &'static str = "w4a/async";
+    type Payload = u64;
+    type Mode = AsyncMode;
+    type Output = ();
+  }
+  struct WMutAsyncEv;
+  impl EventKey for WMutAsyncEv {
+    const NAME: &'static str = "w4a/mutasync";
+    type Payload = u64;
+    type Mode = MutAsyncMode;
+    type Output = ();
+  }
+
+  let wroot = Context::new();
+  // Sync: high-priority exact listener disposes lower-priority wildcard before it runs.
+  let disp_slot: Arc<Mutex<Option<Disposable>>> = Arc::new(Mutex::new(None));
+  let ds1 = Arc::clone(&disp_slot);
+  let _e1 = wroot
+    .on::<WSyncEv, _>(
+      move |_| {
+        if let Some(d) = ds1.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::label("disposer").with_priority(-10),
+    )
+    .unwrap();
+  let dw1 = wroot.on_pattern("w4a/*", |_| Ok(()), EventOptions::label("victim-wild").with_priority(0)).unwrap();
+  *disp_slot.lock().unwrap() = Some(dw1);
+  let rep_sync = wroot.emit_traced::<WSyncEv>(&1);
+  assert!(!rep_sync.called.iter().any(|t| t.label.as_deref() == Some("victim-wild")));
+  assert!(rep_sync.skipped.iter().any(|s| s.label.as_deref() == Some("victim-wild") && s.reason == SkipReason::AlreadyFiredOrDisposed));
+
+  // MutSync: same mid-dispatch wildcard disposal.
+  let ds2 = Arc::clone(&disp_slot);
+  let _e2 = wroot
+    .on_mut::<WMutSyncEv, _>(
+      move |_, _| {
+        if let Some(d) = ds2.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::label("disposer-mut").with_priority(-10),
+    )
+    .unwrap();
+  let dw2 = wroot.on_pattern("w4a/*", |_| Ok(()), EventOptions::label("victim-mut-wild").with_priority(0)).unwrap();
+  *disp_slot.lock().unwrap() = Some(dw2);
+  let mut mv = 1u64;
+  let rep_mut = wroot.emit_mut_traced::<WMutSyncEv>(&mut mv);
+  assert!(!rep_mut.called.iter().any(|t| t.label.as_deref() == Some("victim-mut-wild")));
+  assert!(rep_mut.skipped.iter().any(|s| s.label.as_deref() == Some("victim-mut-wild") && s.reason == SkipReason::AlreadyFiredOrDisposed));
+
+  // Async: high-priority async exact listener disposes lower-priority async wildcard.
+  let ds3 = Arc::clone(&disp_slot);
+  let _e3 = wroot
+    .on_async::<WAsyncEv, _, _>(
+      move |_| {
+        let ds = Arc::clone(&ds3);
+        async move {
+          if let Some(d) = ds.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          Ok(())
+        }
+      },
+      EventOptions::label("disposer-async").with_priority(-10),
+    )
+    .unwrap();
+  let dw3 = wroot.on_pattern_async("w4a/*", |_| async { Ok(()) }, EventOptions::label("victim-async-wild").with_priority(0)).unwrap();
+  *disp_slot.lock().unwrap() = Some(dw3);
+  let rep_async = wroot.emit_async_traced::<WAsyncEv>(Arc::new(1)).await;
+  assert!(!rep_async.called.iter().any(|t| t.label.as_deref() == Some("victim-async-wild")));
+  assert!(rep_async.skipped.iter().any(|s| s.label.as_deref() == Some("victim-async-wild") && s.reason == SkipReason::AlreadyFiredOrDisposed));
+
+  // MutAsync: high-priority mut-async exact listener disposes lower-priority wildcard.
+  let ds4 = Arc::clone(&disp_slot);
+  let _e4 = wroot
+    .on_mut_async::<WMutAsyncEv, _, _>(
+      move |v, c| {
+        let ds = Arc::clone(&ds4);
+        async move {
+          if let Some(d) = ds.lock().unwrap().take() {
+            d.dispose_sync().unwrap();
+          }
+          Ok((v, c))
+        }
+      },
+      EventOptions::label("disposer-mut-async").with_priority(-10),
+    )
+    .unwrap();
+  let dw4 = wroot.on_pattern("w4a/*", |_| Ok(()), EventOptions::label("victim-mut-async-wild").with_priority(0)).unwrap();
+  *disp_slot.lock().unwrap() = Some(dw4);
+  let (_, rep_mut_async) = wroot.emit_mut_async_traced::<WMutAsyncEv>(1).await;
+  assert!(!rep_mut_async.called.iter().any(|t| t.label.as_deref() == Some("victim-mut-async-wild")));
+  assert!(rep_mut_async.skipped.iter().any(|s| s.label.as_deref() == Some("victim-mut-async-wild") && s.reason == SkipReason::AlreadyFiredOrDisposed));
 }

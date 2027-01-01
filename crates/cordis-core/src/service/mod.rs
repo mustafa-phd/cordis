@@ -2,10 +2,12 @@ mod alias;
 mod bucket;
 mod decorator;
 mod init;
+mod keyed;
 mod multi;
 mod registry;
 mod resolve;
 
+pub use keyed::ServiceLocator;
 pub use multi::MultiLifetime;
 pub(crate) use {
   init::ScopeStore,

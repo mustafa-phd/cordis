@@ -388,19 +388,8 @@ impl Fiber {
       }
       let CleanupParts { signal, tasks_cancel, disposables, provisions, reserved_provisions, combined_leases } = d.take_cleanup_parts();
       let fast_deps =
-        (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && reserved_provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0).then(
-          || {
-            let was_live = std::mem::replace(&mut d.live, false);
-            let (had_committed, deps) = d.cold.as_deref_mut().map_or_else(
-              || (false, RealmMap::default()),
-              |c| {
-                c.optional_ids.clear();
-                (c.committed_inject.take().is_some(), std::mem::take(&mut c.dependencies))
-              },
-            );
-            (deps, was_live && (had_committed || d.inject.is_some()))
-          },
-        );
+        (signal.is_none() && tasks_cancel.is_none() && disposables.is_empty() && provisions.is_empty() && reserved_provisions.is_empty() && self.inner.active_tasks.load(Ordering::Acquire) == 0)
+          .then(|| Self::take_dependencies_locked(&mut d));
       (signal, tasks_cancel, disposables, provisions, reserved_provisions, combined_leases, fast_deps)
     };
     release_combined_lease_backrefs(combined_leases);
