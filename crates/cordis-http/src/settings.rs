@@ -1,7 +1,7 @@
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 use crate::security::cached_http_rustls_client_config;
 use crate::{
-  body::RequestBody,
+  body::{HttpVersion, RequestBody},
   cache::{CacheConfig, CacheMode, HttpCacheStore, SharedCacheStore, validate_cache_config},
   error::ConfigValidationError,
   error::HttpError,
@@ -16,7 +16,7 @@ use crate::{
 use crate::{retry::RetryConfig, retry::validate_retry_config, security::DnsResolver, security::HttpTlsConfig, security::SharedDnsResolver};
 use cordis_core::AbortSignal;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, fmt, future::Future, net::IpAddr, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use url::Url;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
@@ -115,6 +115,14 @@ impl RedirectAction {
   }
 }
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InformationalResponse {
+  pub status: u16,
+  pub status_text: Cow<'static, str>,
+  pub version: HttpVersion,
+  pub headers: HttpHeaders,
+}
+pub type InformationalHook = Arc<dyn Fn(&InformationalResponse) + Send + Sync>;
 macro_rules! header_patch_builders {
   ($($path:tt)+) => {
     pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.$($path)+.push_set(k, v); self }
@@ -137,7 +145,7 @@ macro_rules! header_patch_builders {
     );
   };
 }
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct HttpConfig {
   pub base_url: Option<String>,
   #[serde(default)]
@@ -194,6 +202,94 @@ pub struct HttpConfig {
   pub cache_store: Option<SharedCacheStore>,
   #[serde(skip)]
   pub dns_resolver: Option<SharedDnsResolver>,
+  #[serde(skip)]
+  pub on_informational: Option<InformationalHook>,
+}
+impl PartialEq for HttpConfig {
+  fn eq(&self, o: &Self) -> bool {
+    let Self {
+      base_url,
+      headers,
+      timeout,
+      connect_timeout,
+      headers_timeout,
+      body_timeout,
+      read_timeout,
+      redirect,
+      max_redirects,
+      max_body_bytes,
+      auto_decompress,
+      max_decompression_ratio,
+      keep_alive,
+      pool_idle_timeout,
+      pool_max_idle_per_host,
+      retry,
+      tls,
+      proxy,
+      block_private_ips,
+      allow_loopback,
+      https_only,
+      http_version,
+      http2_initial_stream_window_size,
+      http2_initial_connection_window_size,
+      http2_max_frame_size,
+      http2_keep_alive_interval,
+      unix_socket,
+      resolve_overrides,
+      local_address,
+      tcp_nodelay,
+      tcp_keepalive,
+      capture_trailers,
+      allow_data_urls,
+      file_root,
+      cache,
+      cache_store,
+      dns_resolver,
+      on_informational,
+    } = self;
+    base_url == &o.base_url
+      && headers == &o.headers
+      && timeout == &o.timeout
+      && connect_timeout == &o.connect_timeout
+      && headers_timeout == &o.headers_timeout
+      && body_timeout == &o.body_timeout
+      && read_timeout == &o.read_timeout
+      && redirect == &o.redirect
+      && max_redirects == &o.max_redirects
+      && max_body_bytes == &o.max_body_bytes
+      && auto_decompress == &o.auto_decompress
+      && max_decompression_ratio == &o.max_decompression_ratio
+      && keep_alive == &o.keep_alive
+      && pool_idle_timeout == &o.pool_idle_timeout
+      && pool_max_idle_per_host == &o.pool_max_idle_per_host
+      && retry == &o.retry
+      && tls == &o.tls
+      && proxy == &o.proxy
+      && block_private_ips == &o.block_private_ips
+      && allow_loopback == &o.allow_loopback
+      && https_only == &o.https_only
+      && http_version == &o.http_version
+      && http2_initial_stream_window_size == &o.http2_initial_stream_window_size
+      && http2_initial_connection_window_size == &o.http2_initial_connection_window_size
+      && http2_max_frame_size == &o.http2_max_frame_size
+      && http2_keep_alive_interval == &o.http2_keep_alive_interval
+      && unix_socket == &o.unix_socket
+      && resolve_overrides == &o.resolve_overrides
+      && local_address == &o.local_address
+      && tcp_nodelay == &o.tcp_nodelay
+      && tcp_keepalive == &o.tcp_keepalive
+      && capture_trailers == &o.capture_trailers
+      && allow_data_urls == &o.allow_data_urls
+      && file_root == &o.file_root
+      && cache == &o.cache
+      && cache_store == &o.cache_store
+      && dns_resolver == &o.dns_resolver
+      && match (on_informational, &o.on_informational) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+      }
+  }
 }
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -212,6 +308,7 @@ impl fmt::Debug for HttpConfig {
       .field("cache", &self.cache)
       .field("cache_store", &self.cache_store)
       .field("dns_resolver", &self.dns_resolver)
+      .field("on_informational", &self.on_informational.is_some())
       .finish()
   }
 }
@@ -238,7 +335,7 @@ impl HttpConfig {
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
     http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64,
-    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, allow_data_urls: bool, cache: CacheConfig,
+    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, allow_data_urls: bool, cache: CacheConfig, on_informational: InformationalHook,
   );
   header_patch_builders!(headers);
   effective_getters!(
@@ -292,6 +389,7 @@ impl HttpConfig {
       && self.cache.is_none()
       && self.cache_store.is_none()
       && self.dns_resolver.is_none()
+      && self.on_informational.is_none()
       && for_copy_cfg_fields!(all_none)
   }
   pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
@@ -301,12 +399,12 @@ impl HttpConfig {
     let (mut rest, mut n, mut spill) = ([second; 4], 1usize, Vec::new());
     it.for_each(|c| if n < rest.len() { (rest[n], n) = (c, n + 1) } else { spill.push(c) });
     let all = || std::iter::once(first).chain(rest[..n].iter().copied()).chain(spill.iter().copied());
-    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut last_file_root, mut last_dns, mut last_cache_store, mut hdr_ops, mut hdr_srcs, mut retry, mut cache) =
-      (Self::default(), None, None, None, None, None, None, None, 0usize, 0usize, None::<RetryConfig>, None::<CacheConfig>);
+    let (mut acc, mut last_base, mut last_tls, mut last_proxy, mut last_uds, mut last_file_root, mut last_dns, mut last_cache_store, mut last_on_info, mut hdr_ops, mut hdr_srcs, mut retry, mut cache) =
+      (Self::default(), None, None, None, None, None, None, None, None, 0usize, 0usize, None::<RetryConfig>, None::<CacheConfig>);
     for ov in all() {
       macro_rules! ov_copy { ($($f:ident),*) => { $(if let Some(v) = ov.$f { acc.$f = Some(v); })* }; }
       for_copy_cfg_fields!(ov_copy);
-      (last_base, last_tls, last_proxy, last_uds, last_file_root, last_dns, last_cache_store) = (
+      (last_base, last_tls, last_proxy, last_uds, last_file_root, last_dns, last_cache_store, last_on_info) = (
         ov.base_url.as_ref().or(last_base),
         ov.tls.as_ref().or(last_tls),
         ov.proxy.as_ref().or(last_proxy),
@@ -314,14 +412,15 @@ impl HttpConfig {
         ov.file_root.as_ref().or(last_file_root),
         ov.dns_resolver.as_ref().or(last_dns),
         ov.cache_store.as_ref().or(last_cache_store),
+        ov.on_informational.as_ref().or(last_on_info),
       );
       (!ov.headers.is_empty()).then(|| (hdr_ops, hdr_srcs) = (hdr_ops + ov.headers.entries().len(), hdr_srcs + 1));
       ov.retry.as_ref().into_iter().for_each(|o| retry = Some(retry.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.cache.as_ref().into_iter().for_each(|o| cache = Some(cache.as_ref().map_or_else(|| o.clone(), |b| b.merge(o))));
       ov.resolve_overrides.iter().for_each(|(h, a)| drop(acc.resolve_overrides.insert(h.to_ascii_lowercase(), a.clone())));
     }
-    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.file_root, acc.dns_resolver, acc.cache_store, acc.retry, acc.cache) =
-      (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), last_file_root.cloned(), last_dns.cloned(), last_cache_store.cloned(), retry, cache);
+    (acc.base_url, acc.tls, acc.proxy, acc.unix_socket, acc.file_root, acc.dns_resolver, acc.cache_store, acc.on_informational, acc.retry, acc.cache) =
+      (last_base.cloned(), last_tls.cloned(), last_proxy.cloned(), last_uds.cloned(), last_file_root.cloned(), last_dns.cloned(), last_cache_store.cloned(), last_on_info.cloned(), retry, cache);
     acc.headers = match hdr_srcs {
       0 => HeaderPatch::new(),
       1 => all().find(|c| !c.headers.is_empty()).map_or_else(HeaderPatch::new, |c| c.headers.clone()),
@@ -343,6 +442,7 @@ pub struct RequestConfig {
   pub signal: Option<AbortSignal>,
   pub pinned_addrs: Option<Vec<SocketAddr>>,
   pub on_redirect: Option<RedirectHook>,
+  pub on_informational: Option<InformationalHook>,
   pub cache_mode: Option<CacheMode>,
 }
 macro_rules! req_cfg_setters {
@@ -363,7 +463,7 @@ impl RequestConfig {
       local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, allow_data_urls: bool,
       redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool, cache: CacheConfig
     ];
-    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, cache_mode: CacheMode];
+    own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, on_informational: InformationalHook, cache_mode: CacheMode];
     body_res: [#[cfg(feature = "json")] json, form]
   );
   header_patch_builders!(config.headers);
@@ -403,9 +503,18 @@ impl RequestConfig {
     self
   }
   pub fn try_clone(&self) -> Option<Self> {
-    let (body, method, config, params, signal, pinned_addrs, on_redirect, cache_mode) =
-      (self.body.try_clone_replayable()?, self.method.clone(), self.config.clone(), self.params.clone(), self.signal.clone(), self.pinned_addrs.clone(), self.on_redirect.clone(), self.cache_mode);
-    Some(Self { method, body, config, params, signal, pinned_addrs, on_redirect, cache_mode })
+    let (body, method, config, params, signal, pinned_addrs, on_redirect, on_informational, cache_mode) = (
+      self.body.try_clone_replayable()?,
+      self.method.clone(),
+      self.config.clone(),
+      self.params.clone(),
+      self.signal.clone(),
+      self.pinned_addrs.clone(),
+      self.on_redirect.clone(),
+      self.on_informational.clone(),
+      self.cache_mode,
+    );
+    Some(Self { method, body, config, params, signal, pinned_addrs, on_redirect, on_informational, cache_mode })
   }
   pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
     let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;

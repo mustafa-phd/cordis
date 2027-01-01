@@ -1,14 +1,16 @@
 mod framing;
 
 use super::h1_wire::{
-  CursorBuf, DeferredEnd, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
+  CursorBuf, DeferredEnd, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head, trim_ows,
 };
 use framing::{H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, encode_h2_trailers_block, write_h1_trailers, write_h2_trailer_frames, write_head_with_trailer_id};
 pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
 
 use crate::{
+  body::HttpVersion,
   error::HttpError,
   headers::{HttpHeaders, is_valid_http_field_value, is_valid_http_token},
+  settings::{InformationalHook, InformationalResponse},
 };
 use ntex::{
   Error as NtexError, SharedCfg,
@@ -19,6 +21,7 @@ use ntex::{
 };
 use ntex_httparse::Status;
 use std::{
+  borrow::Cow,
   cell::RefCell,
   collections::VecDeque,
   convert::Infallible,
@@ -260,11 +263,13 @@ impl FilterInner {
 struct TrailerWireFilter {
   registry: TrailerRegistry,
   req_trailers: Option<PendingReqTrailers>,
+  on_informational: Option<InformationalHook>,
+  capture_trailers: bool,
   state: RefCell<FilterInner>,
 }
 impl std::fmt::Debug for TrailerWireFilter {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("TrailerWireFilter").field("has_req_trailers", &self.req_trailers.is_some()).finish()
+    f.debug_struct("TrailerWireFilter").field("has_req_trailers", &self.req_trailers.is_some()).field("has_on_informational", &self.on_informational.is_some()).finish()
   }
 }
 impl Drop for TrailerWireFilter {
@@ -273,18 +278,21 @@ impl Drop for TrailerWireFilter {
   }
 }
 impl TrailerWireFilter {
-  fn new(registry: TrailerRegistry, req_trailers: Option<PendingReqTrailers>, is_h2: bool, capture_trailers: bool) -> Self {
+  fn new(registry: TrailerRegistry, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, is_h2: bool, capture_trailers: bool) -> Self {
+    let read_framing = !is_h2 && (capture_trailers || on_informational.is_some());
     let write = if req_trailers.is_some() {
       WriteState::Detect(Vec::new())
-    } else if capture_trailers && !is_h2 {
+    } else if read_framing {
       WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new(), current_req_is_head: None }
     } else {
       WriteState::Passthrough(CursorBuf::new())
     };
-    let mode = if capture_trailers && !is_h2 { ReadMode::Framing(H1Phase::Head) } else { ReadMode::Passthrough };
+    let mode = if read_framing { ReadMode::Framing(H1Phase::Head) } else { ReadMode::Passthrough };
     Self {
       registry,
       req_trailers,
+      on_informational,
+      capture_trailers,
       state: RefCell::new(FilterInner { write, read: ReadState { mode, buf: CursorBuf::new(), pending_trailer_id: None, passthrough_after_responses: None }, pending_req_is_head: VecDeque::new() }),
     }
   }
@@ -352,23 +360,49 @@ impl H1FramingHooks<(), WriteBufs<'_>, Infallible> for H1WriteHooks<'_> {
   }
 }
 
+#[inline]
+fn status_text_for_1xx(code: u16, reason: &[u8]) -> Cow<'static, str> {
+  let canonical = match code {
+    100 => Some("Continue"),
+    102 => Some("Processing"),
+    103 => Some("Early Hints"),
+    _ => ntex::http::StatusCode::from_u16(code).ok().and_then(|s| s.canonical_reason()),
+  };
+  if let Ok(r) = std::str::from_utf8(trim_ows(reason))
+    && !r.is_empty()
+  {
+    return if canonical == Some(r) { Cow::Borrowed(canonical.unwrap_or("")) } else { Cow::Owned(r.to_owned()) };
+  }
+  Cow::Borrowed(canonical.unwrap_or(""))
+}
+
 enum ClassifiedRespHead {
   NeedMore,
   Passthrough,
   Upgrade101,
-  Info1xx(usize),
+  Info1xx(usize, Option<InformationalResponse>),
   Chunked { head_len: usize, has_detected_header: bool },
   NoBody(usize),
   FixedBody { head_len: usize, content_length: u64 },
   EofDelimited,
 }
 
-fn classify_h1_response_head(buf: &[u8], pending_req_is_head: &mut VecDeque<bool>) -> ClassifiedRespHead {
-  match parse_h1_response_head(buf, MAX_HEADER_SLOTS, false, true, Some(INTERNAL_TRAILER_ID_HEADER.as_bytes())) {
+fn classify_h1_response_head(buf: &[u8], pending_req_is_head: &mut VecDeque<bool>, collect_1xx: bool) -> ClassifiedRespHead {
+  let scan = &buf[..buf.len().min(MAX_HEAD_BYTES)];
+  match parse_h1_response_head(scan, MAX_HEADER_SLOTS, false, true, Some(INTERNAL_TRAILER_ID_HEADER.as_bytes()), collect_1xx) {
     Ok(Status::Complete(p)) if p.head_len <= MAX_HEAD_BYTES => {
       let n = p.head_len;
       if (100..=199).contains(&p.code) {
-        return if p.code == 101 { ClassifiedRespHead::Upgrade101 } else { ClassifiedRespHead::Info1xx(n) };
+        if p.code == 101 {
+          return ClassifiedRespHead::Upgrade101;
+        }
+        let info = p.headers.map(|headers| InformationalResponse {
+          status: p.code,
+          status_text: status_text_for_1xx(p.code, p.reason),
+          version: if p.is_http11 { HttpVersion::Http11 } else { HttpVersion::Http10 },
+          headers,
+        });
+        return ClassifiedRespHead::Info1xx(n, info);
       }
       let no_body = pending_req_is_head.pop_front().unwrap_or(false) || p.code == 204 || p.code == 304;
       if p.is_http11 && p.framing.chunked && !no_body {
@@ -395,6 +429,8 @@ fn replace_pending_trailer(registry: &TrailerRegistry, slot: &mut Option<u128>, 
 
 struct H1ReadHooks<'a> {
   registry: &'a TrailerRegistry,
+  on_informational: Option<&'a InformationalHook>,
+  capture_trailers: bool,
   pending_req_is_head: &'a mut VecDeque<bool>,
   pending_trailer_id: &'a mut Option<u128>,
   passthrough_after_responses: &'a mut Option<usize>,
@@ -419,11 +455,19 @@ impl H1FramingHooks<ChunkedReadTrailers, ReadBufs<'_>, Infallible> for H1ReadHoo
   const MAX_TRAILER_BYTES: usize = MAX_TRAILER_SECTION_BYTES;
   const REQUIRE_TRAILER_CRLF: bool = true;
   fn on_head(&mut self, buf: &[u8], dst: &mut NtexBytesMut, can_defer: bool) -> Result<HeadStep<ChunkedReadTrailers>, Infallible> {
-    Ok(match classify_h1_response_head(buf, self.pending_req_is_head) {
+    Ok(match classify_h1_response_head(buf, self.pending_req_is_head, self.on_informational.is_some()) {
       ClassifiedRespHead::NeedMore => HeadStep::NeedMore,
       ClassifiedRespHead::Upgrade101 | ClassifiedRespHead::EofDelimited | ClassifiedRespHead::Passthrough => (self.clear_pending(), HeadStep::Passthrough).1,
-      ClassifiedRespHead::Info1xx(n) => HeadStep::Forward { consumed: n, next: H1Phase::Head },
+      ClassifiedRespHead::Info1xx(n, info) => {
+        if let (Some(hook), Some(resp)) = (self.on_informational, info.as_ref()) {
+          hook(resp);
+        }
+        HeadStep::Forward { consumed: n, next: H1Phase::Head }
+      }
       ClassifiedRespHead::Chunked { head_len: n, has_detected_header } => {
+        if !self.capture_trailers {
+          return Ok((self.clear_pending(), HeadStep::Passthrough).1);
+        }
         if can_defer {
           HeadStep::Defer { consumed: n, next: H1Phase::ChunkSize(ChunkedReadTrailers { tx: None, headers: HttpHeaders::new(), count: 0, bytes: 0, has_detected_header }) }
         } else if let Some((id, tx)) = self.registry.register() {
@@ -623,6 +667,8 @@ impl FilterLayer for TrailerWireFilter {
       if let ReadMode::Framing(phase) = &mut inner.read.mode {
         let mut hooks = H1ReadHooks {
           registry: &self.registry,
+          on_informational: self.on_informational.as_ref(),
+          capture_trailers: self.capture_trailers,
           pending_req_is_head: &mut inner.pending_req_is_head,
           pending_trailer_id: &mut inner.read.pending_trailer_id,
           passthrough_after_responses: &mut inner.read.passthrough_after_responses,
@@ -647,6 +693,7 @@ pub(super) struct TrailerWireConnector<S> {
   pub(super) inner: S,
   pub(super) registry: TrailerRegistry,
   pub(super) req_trailers: Option<PendingReqTrailers>,
+  pub(super) on_informational: Option<InformationalHook>,
   pub(super) capture_trailers: bool,
 }
 impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for TrailerWireConnector<S> {
@@ -655,9 +702,10 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let io = ctx.call(&self.inner, req).await?;
     let is_h2 = io.query::<HttpProtocol>().get() == Some(HttpProtocol::Http2);
-    if (is_h2 || !self.capture_trailers) && self.req_trailers.is_none() {
+    let need_read_framing = !is_h2 && (self.capture_trailers || self.on_informational.is_some());
+    if !need_read_framing && self.req_trailers.is_none() {
       return Ok(io.seal());
     }
-    Ok(io.add_filter(TrailerWireFilter::new(self.registry.clone(), self.req_trailers.clone(), is_h2, self.capture_trailers)).seal())
+    Ok(io.add_filter(TrailerWireFilter::new(self.registry.clone(), self.req_trailers.clone(), self.on_informational.clone(), is_h2, self.capture_trailers)).seal())
   }
 }
