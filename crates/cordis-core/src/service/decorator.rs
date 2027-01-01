@@ -1,11 +1,11 @@
 use super::{
-  NEXT_BINDING_ID, Service,
+  NEXT_BINDING_ID, Service, ServiceVisibility,
   bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
   registry::{BindingChain, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry},
 };
 use crate::{
   context::Context,
-  fiber::Disposable,
+  fiber::{Disposable, Fiber},
   inspect::ServiceDecoratorInfo,
   reflect::RealmId,
   utils::{
@@ -68,34 +68,27 @@ impl DecoratorRegistry {
     let version = self.next_version.fetch_add(1, Ordering::Relaxed);
     Arc::new(DecoratorBucket { version, entries: Arc::from(entries) })
   }
-  fn insert(&self, name: Arc<str>, realm: RealmId, entry: DecoratorEntry) {
-    self.inner.insert_with(name, realm, entry, |list| self.build_bucket(list));
-  }
-  fn remove(&self, name: &str, realm: RealmId, id: u64) -> bool {
-    self.inner.remove_with(name, realm, id, |list| self.build_bucket(list))
-  }
-  #[inline(always)]
-  fn with_bucket<R>(&self, name: &str, realm: RealmId, f: impl FnOnce(&DecoratorBucket) -> R) -> Option<R> {
-    self.inner.with_bucket(name, realm, f)
-  }
-  #[inline(always)]
-  fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
-    self.inner.get_bucket(name, realm)
-  }
   pub(super) fn inspect_info(&self, name: &str, realm: RealmId) -> Vec<ServiceDecoratorInfo> {
-    self.with_bucket(name, realm, |b| b.entries.iter().map(|e| ServiceDecoratorInfo { fiber_id: e.fiber_id, priority: e.priority }).collect()).unwrap_or_default()
+    self.inner.with_bucket(name, realm, |b| b.entries.iter().map(|e| ServiceDecoratorInfo { fiber_id: e.fiber_id, priority: e.priority }).collect()).unwrap_or_default()
   }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlotPresence {
-  Absent,
-  Deferred,
-  EagerUpdated,
+type SlotTarget = (Context, ServiceVisibility);
+type RecomposeResult = Result<Option<(Option<AnyArc>, SlotTarget)>, (CoreError, Option<SlotTarget>)>;
+
+#[inline(always)]
+fn decorator_visible(visibility: ServiceVisibility, provider: &Fiber, dec_ctx: &Context) -> bool {
+  match visibility {
+    ServiceVisibility::Public => true,
+    ServiceVisibility::Private => provider.is_ancestor_of(dec_ctx.fiber()),
+  }
 }
 
-fn compose_chain(name: &str, mut val: AnyArc, entries: &[DecoratorEntry]) -> Result<AnyArc, CoreError> {
+fn compose_chain(name: &str, mut val: AnyArc, entries: &[DecoratorEntry], visibility: ServiceVisibility, provider: &Fiber) -> Result<AnyArc, CoreError> {
   for entry in entries {
+    if !decorator_visible(visibility, provider, &entry.ctx) {
+      continue;
+    }
     val = catch_sync(name, || (entry.transform)(val, &entry.ctx))?;
   }
   Ok(val)
@@ -104,24 +97,24 @@ fn compose_chain(name: &str, mut val: AnyArc, entries: &[DecoratorEntry]) -> Res
 impl ServiceRegistryInner {
   #[inline(always)]
   fn snapshot_decorators(&self, name: &str, realm: RealmId) -> Option<Arc<DecoratorBucket>> {
-    self.decorators.get().and_then(|reg| reg.get_bucket(name, realm))
+    self.decorators.get().and_then(|reg| reg.inner.get_bucket(name, realm))
   }
   #[inline(always)]
   pub(super) fn decorator_version(&self, name: &str, realm: RealmId) -> u64 {
-    self.decorators.get().and_then(|reg| reg.with_bucket(name, realm, |b| b.version)).unwrap_or(0)
+    self.decorators.get().and_then(|reg| reg.inner.with_bucket(name, realm, |b| b.version)).unwrap_or(0)
   }
-  pub(super) fn compose_for_slot(&self, name: &str, realm: RealmId, base: AnyArc) -> Result<(AnyArc, u64), CoreError> {
+  pub(super) fn compose_for_slot(&self, name: &str, realm: RealmId, base: AnyArc, provider_ctx: &Context, visibility: ServiceVisibility) -> Result<(AnyArc, u64), CoreError> {
     match self.snapshot_decorators(name, realm) {
-      Some(bucket) => compose_chain(name, base, &bucket.entries).map(|v| (v, bucket.version)),
+      Some(bucket) => compose_chain(name, base, &bucket.entries, visibility, provider_ctx.fiber()).map(|v| (v, bucket.version)),
       None => Ok((base, 0)),
     }
   }
   #[inline]
-  pub(super) fn apply_decorators(&self, name: &str, realm: RealmId, base: AnyArc) -> Result<AnyArc, CoreError> {
+  pub(super) fn apply_decorators(&self, name: &str, realm: RealmId, base: AnyArc, provider_ctx: &Context, visibility: ServiceVisibility) -> Result<AnyArc, CoreError> {
     let Some(bucket) = self.snapshot_decorators(name, realm) else {
       return Ok(base);
     };
-    compose_chain(name, base, &bucket.entries)
+    compose_chain(name, base, &bucket.entries, visibility, provider_ctx.fiber())
   }
   #[inline]
   pub(super) fn apply_alias_decorators(&self, chain: &BindingChain, mut val: AnyArc) -> Result<AnyArc, CoreError> {
@@ -129,7 +122,7 @@ impl ServiceRegistryInner {
       return Ok(val);
     }
     for hop in chain.intermediates[..chain.inter_len as usize].iter().rev().flatten() {
-      val = self.apply_decorators(&hop.name, hop.realm, val)?;
+      val = self.apply_decorators(&hop.name, hop.realm, val, &hop.ctx, hop.visibility)?;
     }
     Ok(val)
   }
@@ -155,7 +148,7 @@ impl ServiceRegistryInner {
     drop(old);
     invalidated
   }
-  fn recompose_eager_inner(&self, si: usize, name: &str, realm: RealmId, target: Option<&Arc<ServiceBinding>>, invalidate_on_err: bool) -> Result<Option<Option<AnyArc>>, (CoreError, bool)> {
+  fn recompose_eager_inner(&self, si: usize, name: &str, realm: RealmId, target: Option<&Arc<ServiceBinding>>, caller: Option<&Context>, invalidate_on_err: bool) -> RecomposeResult {
     loop {
       let binding = match target {
         Some(b) => Arc::clone(b),
@@ -164,36 +157,42 @@ impl ServiceRegistryInner {
           None => return Ok(None),
         },
       };
+      if let Some(c) = caller
+        && !decorator_visible(binding.visibility, binding.ctx.fiber(), c)
+      {
+        return Ok(None);
+      }
+      let target_info = || (binding.ctx.clone(), binding.visibility);
       let base_ver = binding.base_ver.load(Ordering::Acquire);
       let base_val = match &read(&binding.val).0 {
         SlotData::Eager(v) => Arc::clone(v),
-        _ => return Ok(Some(None)),
+        _ => return Ok(Some((None, target_info()))),
       };
       let dec_ver_before = self.decorator_version(name, realm);
-      let (published, dec_ver) = match self.compose_for_slot(name, realm, base_val) {
+      let (published, dec_ver) = match self.compose_for_slot(name, realm, base_val, &binding.ctx, binding.visibility) {
         Ok(pair) => pair,
         Err(err) => {
           if target.is_none() && self.decorator_version(name, realm) != dec_ver_before {
             continue;
           }
-          let invalidated = invalidate_on_err && self.invalidate_eager_slot(si, name, realm, &binding, base_ver, dec_ver_before);
+          let invalidated = (invalidate_on_err && self.invalidate_eager_slot(si, name, realm, &binding, base_ver, dec_ver_before)).then(target_info);
           return Err((err, invalidated));
         }
       };
       let (out, old) = {
         let (_w, guard) = (lock(&self.shard_locks[si]), self.by_name[si].load());
         let Some(cur) = guard.get(name, realm).and_then(|c| c.load_full()) else {
-          return Ok(target.map(|_| Some(published)));
+          return Ok(target.map(|_| (Some(published), target_info())));
         };
         let same_ver = cur.binding.id == binding.id && cur.binding.base_ver.load(Ordering::Acquire) == base_ver && self.decorator_version(name, realm) == dec_ver;
         let should_write = if target.is_some() {
           if cur.binding.id != binding.id {
-            return Ok(Some(Some(published)));
+            return Ok(Some((Some(published), target_info())));
           }
           match &cur.data {
             SlotData::StaleEager if !same_ver => continue,
             SlotData::StaleEager => true,
-            SlotData::Eager(existing) => return Ok(Some(Some(Arc::clone(existing)))),
+            SlotData::Eager(existing) => return Ok(Some((Some(Arc::clone(existing)), target_info()))),
             _ => false,
           }
         } else if !same_ver {
@@ -208,34 +207,31 @@ impl ServiceRegistryInner {
         (published, old)
       };
       drop(old);
-      return Ok(Some(Some(out)));
+      return Ok(Some((Some(out), target_info())));
     }
   }
   #[cold]
   pub(super) fn recompose_stale_eager(&self, binding: &Arc<ServiceBinding>) -> Result<AnyArc, CoreError> {
     let si = self.shard_idx(binding.name_hash, binding.realm);
-    match self.recompose_eager_inner(si, &binding.name, binding.realm, Some(binding), false) {
-      Ok(Some(Some(val))) => Ok(val),
+    match self.recompose_eager_inner(si, &binding.name, binding.realm, Some(binding), None, false) {
+      Ok(Some((Some(val), _))) => Ok(val),
       Ok(_) => Err(CoreError::NotProvided(binding.name.as_ref().to_owned())),
       Err((err, _)) => Err(err),
     }
   }
-  fn recompose_eager_slot(&self, name: &str, realm: RealmId, invalidate_on_err: bool) -> Result<SlotPresence, (CoreError, bool)> {
+  fn recompose_eager_slot(&self, name: &str, realm: RealmId, caller: &Context, invalidate_on_err: bool) -> Result<Option<SlotTarget>, (CoreError, Option<SlotTarget>)> {
     let si = self.shard_idx(hash_str_const(name), realm);
-    self.recompose_eager_inner(si, name, realm, None, invalidate_on_err).map(|r| match r {
-      None => SlotPresence::Absent,
-      Some(None) => SlotPresence::Deferred,
-      Some(Some(_)) => SlotPresence::EagerUpdated,
-    })
+    self.recompose_eager_inner(si, name, realm, None, Some(caller), invalidate_on_err).map(|r| r.map(|(_, t)| t))
   }
   pub(crate) fn dispose_decorator(&self, ctx: &Context, name: &str, realm: RealmId, id: u64) -> Result<(), CoreError> {
-    if self.decorator_registry().remove(name, realm, id) {
-      match self.recompose_eager_slot(name, realm, true) {
-        Ok(SlotPresence::Absent) => {}
-        Ok(_) => self.notify_service_change(ctx, name, realm, super::ServiceVisibility::Public),
+    let reg = self.decorator_registry();
+    if reg.inner.remove_with(name, realm, id, |list| reg.build_bucket(list)) {
+      match self.recompose_eager_slot(name, realm, ctx, true) {
+        Ok(None) => {}
+        Ok(Some((provider_ctx, vis))) => self.notify_service_change(&provider_ctx, name, realm, vis),
         Err((err, invalidated)) => {
-          if invalidated {
-            self.notify_service_change(ctx, name, realm, super::ServiceVisibility::Public);
+          if let Some((provider_ctx, vis)) = invalidated {
+            self.notify_service_change(&provider_ctx, name, realm, vis);
           }
           return Err(err);
         }
@@ -260,24 +256,26 @@ impl Context {
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let entry = DecoratorEntry { id, priority, fiber_id: fiber.id(), ctx: self.clone(), transform };
     let reg = Arc::clone(&self.inner.root.services);
-    reg.decorator_registry().insert(Arc::clone(name), realm, entry);
-    let presence = match reg.recompose_eager_slot(name, realm, false) {
-      Ok(p) => p,
+    let dec_reg = reg.decorator_registry();
+    dec_reg.inner.insert_with(Arc::clone(name), realm, entry, |list| dec_reg.build_bucket(list));
+    let rollback = || {
+      let dec_reg = reg.decorator_registry();
+      if dec_reg.inner.remove_with(name, realm, id, |list| dec_reg.build_bucket(list))
+        && let Err((_, Some((provider_ctx, vis)))) = reg.recompose_eager_slot(name, realm, self, true)
+      {
+        reg.notify_service_change(&provider_ctx, name, realm, vis);
+      }
+    };
+    let target = match reg.recompose_eager_slot(name, realm, self, false) {
+      Ok(t) => t,
       Err((err, _)) => {
-        reg.decorator_registry().remove(name, realm, id);
-        if matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
-          reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
-        }
+        rollback();
         return Err(err);
       }
     };
-    let disp = fiber.attach_decorator(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| {
-      if reg.decorator_registry().remove(name, realm, id) && matches!(reg.recompose_eager_slot(name, realm, true), Err((_, true))) {
-        reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
-      }
-    })?;
-    if presence != SlotPresence::Absent {
-      reg.notify_service_change(self, name, realm, super::ServiceVisibility::Public);
+    let disp = fiber.attach_decorator(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| rollback())?;
+    if let Some((provider_ctx, vis)) = target {
+      reg.notify_service_change(&provider_ctx, name, realm, vis);
     }
     Ok(disp)
   }

@@ -22,16 +22,33 @@ pub(super) struct TraceAcc<'a> {
   skipped: Vec<SkippedListener>,
   skipped_fibers: Vec<IdPath>,
   pub(super) stopped_by: Option<u64>,
+  pub(super) inner_error: Option<String>,
   pub(super) observer: Option<Arc<ListenerObserverHook>>,
 }
 impl<'a> TraceAcc<'a> {
   pub(super) fn new<const TRACED: bool>(event: &'static str, bus: &'a EventBus, scope: &'a Scope) -> Self {
     let observer = (TRACED && bus.observer_active.load(Ordering::Acquire)).then(|| bus.listener_observer.load_full()).flatten();
-    Self { event, bus, scope, total_t: TRACED.then(TraceTimer::now), called: Vec::new(), called_fibers: Vec::new(), skipped: Vec::new(), skipped_fibers: Vec::new(), stopped_by: None, observer }
+    Self {
+      event,
+      bus,
+      scope,
+      total_t: TRACED.then(TraceTimer::now),
+      called: Vec::new(),
+      called_fibers: Vec::new(),
+      skipped: Vec::new(),
+      skipped_fibers: Vec::new(),
+      stopped_by: None,
+      inner_error: None,
+      observer,
+    }
   }
   pub(super) fn finish(self) -> Option<TraceOutput> {
     self.total_t.map(|t| {
-      (DispatchReport { event: self.event.to_owned(), called: self.called, skipped: self.skipped, stopped_by: self.stopped_by, total_duration: t.elapsed() }, self.called_fibers, self.skipped_fibers)
+      (
+        DispatchReport { event: self.event.to_owned(), called: self.called, skipped: self.skipped, stopped_by: self.stopped_by, total_duration: t.elapsed(), inner_error: self.inner_error },
+        self.called_fibers,
+        self.skipped_fibers,
+      )
     })
   }
   impl_ctx_fwd!(priv:
@@ -141,7 +158,11 @@ impl EventBus {
         }
       }
     }
-    self.record_trace(scope, emitter, (DispatchReport { event: event.to_owned(), called: Vec::new(), skipped, stopped_by: None, total_duration: Duration::ZERO }, Vec::new(), skipped_fibers));
+    self.record_trace(
+      scope,
+      emitter,
+      (DispatchReport { event: event.to_owned(), called: Vec::new(), skipped, stopped_by: None, total_duration: Duration::ZERO, inner_error: None }, Vec::new(), skipped_fibers),
+    );
   }
   pub(super) fn listeners(&self, name: &str, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> Vec<ListenerInfo> {
     match Self::parse_wild_name(name) {
@@ -221,7 +242,7 @@ impl EventBus {
     let called: Vec<_> = report.called.iter().zip(called_fibers).filter(|(_, fp)| cf.is_ancestor_of(fp)).map(|(c, _)| c.clone()).collect();
     let skipped: Vec<_> = report.skipped.iter().zip(skipped_fibers).filter(|(_, fp)| cf.is_ancestor_of(fp)).map(|(s, _)| s.clone()).collect();
     let stopped_by = report.stopped_by.filter(|id| called.iter().any(|c| c.id == *id));
-    DispatchReport { event: report.event.clone(), called, skipped, stopped_by, total_duration: report.total_duration }
+    DispatchReport { event: report.event.clone(), called, skipped, stopped_by, total_duration: report.total_duration, inner_error: report.inner_error.clone() }
   }
   pub(super) fn build_trace_report(&self, start: Option<(u64, u64)>, scope: &Scope, caller_fiber: Option<&IdPath>) -> EventTraceReport {
     let (dispatches, dropped_dispatches): (Vec<DispatchReport>, u64) = {

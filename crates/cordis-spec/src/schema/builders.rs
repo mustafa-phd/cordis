@@ -83,7 +83,7 @@ macro_rules! meta_setters {
     }
   };
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ObjectBuilder {
   fields: BTreeMap<String, Field>,
   additional: ObjectAdditional,
@@ -172,11 +172,23 @@ impl SchemaType {
   pub const fn boolean() -> Self {
     Self::new(SchemaKind::Boolean)
   }
+  pub const fn coerce_boolean() -> Self {
+    Self::new_coerced(SchemaKind::Boolean)
+  }
   const fn string_with(format: Option<StringFormat>, one_of: Option<Vec<String>>) -> Self {
     Self::new(SchemaKind::String { min_len: None, max_len: None, one_of, format, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
   }
   pub const fn string() -> Self {
     Self::string_with(None, None)
+  }
+  pub const fn coerce_string() -> Self {
+    Self::new_coerced(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
+  }
+  pub const fn coerce_integer() -> Self {
+    Self::new_coerced(SchemaKind::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None })
+  }
+  pub const fn coerce_number() -> Self {
+    Self::new_coerced(SchemaKind::Number { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None })
   }
   pub const fn string_format(format: StringFormat) -> Self {
     Self::string_with(Some(format), None)
@@ -189,15 +201,7 @@ impl SchemaType {
     Self::new(SchemaKind::Map { values: Box::new(values), min_properties: None, max_properties: None })
   }
   pub fn object() -> ObjectBuilder {
-    ObjectBuilder {
-      fields: BTreeMap::new(),
-      additional: ObjectAdditional::Closed,
-      min_properties: None,
-      max_properties: None,
-      dependent_required: BTreeMap::new(),
-      dependent_schemas: BTreeMap::new(),
-      last: None,
-    }
+    ObjectBuilder::default()
   }
   pub fn tuple(prefix_items: impl Into<Vec<SchemaType>>) -> TupleBuilder {
     TupleBuilder { prefix_items: prefix_items.into(), rest: TupleRest::Closed, bounds: SeqBounds::default() }
@@ -260,13 +264,19 @@ impl SchemaType {
     self.mod_self(|s| s.meta_mut().default = Some(default))
   }
   pub fn with_defs(self, defs: impl IntoIterator<Item = (impl Into<String>, SchemaType)>) -> Self {
-    let Self { kind, meta, refinements, .. } = self;
+    let Self { kind, meta, coerce, refinements, .. } = self;
     match kind {
       SchemaKind::Defs { defs: mut e, root } => {
         e.extend(defs.into_iter().map(|(k, v)| (k.into(), v)));
-        Self { kind: SchemaKind::Defs { defs: e, root }, meta, refinements, compiled: OnceLock::new() }
+        Self { kind: SchemaKind::Defs { defs: e, root }, meta, coerce, refinements, compiled: OnceLock::new() }
       }
-      kind => Self { kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self::new(kind)) }, meta, refinements, compiled: OnceLock::new() },
+      kind => Self {
+        kind: SchemaKind::Defs { defs: defs.into_iter().map(|(k, v)| (k.into(), v)).collect(), root: Box::new(Self { kind, meta: None, coerce, refinements: Vec::new(), compiled: OnceLock::new() }) },
+        meta,
+        coerce: false,
+        refinements,
+        compiled: OnceLock::new(),
+      },
     }
   }
   schema_mutators! {
@@ -288,23 +298,17 @@ impl SchemaType {
   pub fn non_empty(self) -> Self {
     self.min_len(1)
   }
-  pub fn trim(mut self) -> Self {
-    if let SchemaKind::String { trim, .. } = self.kind_mut() {
-      *trim = true;
+  pub fn coerce(mut self) -> Self {
+    if matches!(self.kind, SchemaKind::Boolean | SchemaKind::Integer { .. } | SchemaKind::Number { .. } | SchemaKind::String { .. }) {
+      self.compiled.take();
+      self.coerce = true;
     }
     self
   }
-  pub fn to_lowercase(mut self) -> Self {
-    if let SchemaKind::String { case, .. } = self.kind_mut() {
-      *case = Some(StringCase::Lower);
-    }
-    self
-  }
-  pub fn to_uppercase(mut self) -> Self {
-    if let SchemaKind::String { case, .. } = self.kind_mut() {
-      *case = Some(StringCase::Upper);
-    }
-    self
+  schema_mutators! {
+    trim() => String { trim = true };
+    to_lowercase() => String { case = Some(StringCase::Lower) };
+    to_uppercase() => String { case = Some(StringCase::Upper) };
   }
   pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self {
     if let SchemaKind::Object { fields, .. } = self.kind_mut() {

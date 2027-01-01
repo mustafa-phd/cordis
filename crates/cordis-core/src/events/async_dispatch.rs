@@ -240,7 +240,7 @@ impl<P, O> CollectFast<'_, P, O> {
 #[inline(always)]
 fn collect_fast<E: EventKey<Mode = AsyncMode>>(snap: &HookSnap) -> Option<CollectFast<'_, E::Payload, E::Output>> {
   if TypeId::of::<E::Output>() == TypeId::of::<()>() {
-    snap.cold.all_unit_output.then(|| snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>().map(|f| CollectFast::Unit(f.as_slice()))).flatten()
+    snap.all_unit_output().then(|| snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>().map(|f| CollectFast::Unit(f.as_slice()))).flatten()
   } else {
     snap.output_fast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async).map(|f| CollectFast::Typed(f.as_slice()))
   }
@@ -252,6 +252,42 @@ struct AsyncFastCtx<'a> {
   shard_ep: &'a AtomicU64,
   scope: &'a Scope,
   start_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BoundedCtx<'a> {
+  snap: &'a HookSnap,
+  shard_ep: &'a AtomicU64,
+  scope: &'a Scope,
+  limit: usize,
+}
+
+struct BoundedState<'a, P, Fut> {
+  next_idx: &'a mut usize,
+  payload: &'a mut Option<Arc<P>>,
+  futs: Option<&'a mut FuturesUnordered<Fut>>,
+  fresh: Vec<Fut>,
+}
+
+struct FastFutOps<OnEmpty, TryFast, PollStepFn, Resume, MakeSlow> {
+  wild_sync_only: Option<bool>,
+  on_empty: OnEmpty,
+  try_fast: TryFast,
+  poll_step: PollStepFn,
+  resume: Resume,
+  make_slow: MakeSlow,
+}
+
+enum PreloadedWild {
+  Sync(Arc<WildcardFn>),
+  Async(Arc<AsyncWildcardFn>),
+}
+
+struct AsyncLoopOps<ExtraCompat, Dispatch, OnAccept, OnOk> {
+  extra_compat: ExtraCompat,
+  dispatch: Dispatch,
+  on_accept: OnAccept,
+  on_ok: OnOk,
 }
 
 #[inline(always)]
@@ -272,13 +308,6 @@ fn drain_futs_while<Fut: Future>(cx: &mut TaskContext<'_>, fu: &mut FuturesUnord
 }
 
 #[inline(always)]
-fn flush_fresh_into<Fut>(fu: &mut FuturesUnordered<Fut>, fresh: Vec<Fut>) {
-  for f in fresh {
-    fu.push(f);
-  }
-}
-
-#[inline(always)]
 fn poll_mut_step<P>(next_idx: usize, step: PollStep<Result<(P, EventControl), Box<CoreError>>>) -> MutStepPoll<P> {
   match step {
     PollStep::Ready(Ok(pair)) => Ok(Ok(pair)),
@@ -288,9 +317,15 @@ fn poll_mut_step<P>(next_idx: usize, step: PollStep<Result<(P, EventControl), Bo
 }
 
 impl EventBus {
-  async fn dispatch_async<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<(), CoreError> {
+  async fn dispatch_async<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, wild: Option<PreloadedWild>, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<(), CoreError> {
+    if let Some(w) = wild {
+      return match w {
+        PreloadedWild::Sync(f) => crate::utils::catch_sync(E::NAME, || f(&WildcardEvent { name: E::NAME, payload: payload.as_ref() })),
+        PreloadedWild::Async(f) => f(AsyncWildcardEvent { name: E::NAME, payload: payload_any }).await,
+      };
+    }
     match &h.handler {
-      HookHandler::Wildcard(_) => Self::dispatch_wild_or_err::<E>(h, payload.as_ref(), EventListenerKind::Async),
+      HookHandler::Wildcard(_) => Self::dispatch_wild_or_err::<E>(h, None, payload.as_ref(), EventListenerKind::Async),
       HookHandler::AsyncWildcard(slot) => match slot.load_full() {
         Some(f) => f(AsyncWildcardEvent { name: E::NAME, payload: payload_any }).await,
         None => Ok(()),
@@ -330,6 +365,16 @@ impl EventBus {
         if !acc.claim_capped_or_skip::<TRACED>(h, &mut guard.1) {
           continue;
         }
+        let wild = match &h.handler {
+          HookHandler::Wildcard(slot) => match slot.load_full() {
+            Some(f) => Some(f),
+            None => {
+              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
+              continue;
+            }
+          },
+          _ => None,
+        };
         let t = acc.enter::<TRACED>(h);
         let (stopped_now, step_err) = if let Some(f) = typed.flatten()
           && let Some(p) = cur.take()
@@ -339,7 +384,7 @@ impl EventBus {
             Err(e) => (false, Some(*e)),
           }
         } else if let Some(p_ref) = cur.as_ref() {
-          (false, Self::dispatch_wild_or_err::<E>(h, p_ref, EventListenerKind::MutAsync).err())
+          (false, Self::dispatch_wild_or_err::<E>(h, wild.as_deref(), p_ref, EventListenerKind::MutAsync).err())
         } else {
           continue;
         };
@@ -368,33 +413,46 @@ impl EventBus {
     if let FastFut::Slow(f) = st { f.as_mut().poll(cx) } else { Poll::Pending }
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
-  pub(super) fn drive_fast_fut<'a, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
-    ctx: &'a Context, input: In, wild_sync_only: Option<bool>, mut on_empty: impl FnMut(Option<In>) -> Out + 'a,
-    mut try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
-    mut poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a, mut resume: impl FnMut(&'a Context, &'a EventShard, &mut Pend, Step, &mut TaskContext<'_>) -> Poll<Out> + 'a,
-    mut make_slow: impl FnMut(&'a Context, In) -> BoxFuture<'a, Out> + 'a,
-  ) -> impl Future<Output = Out> + 'a {
+  fn drive_fast_fut_ops<'a, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a, OnEmpty, TryFast, PollStepFn, Resume, MakeSlow>(
+    ctx: &'a Context, input: In, mut ops: FastFutOps<OnEmpty, TryFast, PollStepFn, Resume, MakeSlow>,
+  ) -> impl Future<Output = Out> + 'a
+  where
+    OnEmpty: FnMut(Option<In>) -> Out + 'a,
+    TryFast: FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
+    PollStepFn: FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a,
+    Resume: FnMut(&'a Context, &'a EventShard, &mut Pend, Step, &mut TaskContext<'_>) -> Poll<Out> + 'a,
+    MakeSlow: FnMut(&'a Context, In) -> BoxFuture<'a, Out> + 'a,
+  {
     let (bus, mut st): (_, FastFut<'a, In, Out, Box<Pend>>) = (&ctx.inner.root.events, FastFut::Start(Some(input)));
     let nh = const { hash_str_const(E::NAME) };
     let shard = bus.shard_hashed(nh);
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
         let mut inp = slot.take();
-        let hit = bus.try_fast_snap::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
+        let hit = bus.try_fast_snap::<E, _>(shard, nh, ops.wild_sync_only, |snap| (ops.try_fast)(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
         match hit {
-          Some(None) => Poll::Ready(on_empty(inp)),
+          Some(None) => Poll::Ready((ops.on_empty)(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),
           Some(Some(Err(pm))) => (st = FastFut::Pending(pm), Poll::Pending).1,
-          None => Self::start_slow_fut(&mut st, ctx, inp, &mut on_empty, &mut make_slow, cx),
+          None => Self::start_slow_fut(&mut st, ctx, inp, &mut ops.on_empty, &mut ops.make_slow, cx),
         }
       }
       FastFut::Pending(pm) => {
-        let Poll::Ready(step) = poll_step(pm, cx) else { return Poll::Pending };
-        resume(ctx, shard, pm, step, cx)
+        let Poll::Ready(step) = (ops.poll_step)(pm, cx) else { return Poll::Pending };
+        (ops.resume)(ctx, shard, pm, step, cx)
       }
       FastFut::Slow(f) => f.as_mut().poll(cx),
     })
+  }
+  #[inline(always)]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn drive_fast_fut<'a, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
+    ctx: &'a Context, input: In, wild_sync_only: Option<bool>, on_empty: impl FnMut(Option<In>) -> Out + 'a,
+    try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
+    poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a, resume: impl FnMut(&'a Context, &'a EventShard, &mut Pend, Step, &mut TaskContext<'_>) -> Poll<Out> + 'a,
+    make_slow: impl FnMut(&'a Context, In) -> BoxFuture<'a, Out> + 'a,
+  ) -> impl Future<Output = Out> + 'a {
+    Self::drive_fast_fut_ops::<E, In, Out, Step, Pend, _, _, _, _, _>(ctx, input, FastFutOps { wild_sync_only, on_empty, try_fast, poll_step, resume, make_slow })
   }
   #[inline(always)]
   fn poll_fast_mut_async<P: 'static>(cx: &mut TaskContext<'_>, fast_ctx: AsyncFastCtx<'_>, slice: &[TypedAsyncMut<P>], mut cur: P, mut control: EventControl) -> FastMutAsyncStep<P> {
@@ -510,58 +568,49 @@ impl EventBus {
   #[inline(always)]
   #[allow(clippy::too_many_arguments)]
   fn advance_fast_bounded<P: 'static, Fut: Future, S, Out>(
-    cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, len: usize, limit: usize, next_idx: &mut usize, payload: &mut Option<Arc<P>>,
-    mut futs: Option<&mut FuturesUnordered<Fut>>, mut fresh: Vec<Fut>, state: &mut S, mut on_item: impl FnMut(&mut S, Fut::Output),
+    cx: &mut TaskContext<'_>, bctx: BoundedCtx<'_>, len: usize, mut run: BoundedState<'_, P, Fut>, state: &mut S, mut on_item: impl FnMut(&mut S, Fut::Output),
     mut start_step: impl FnMut(&mut S, &mut TaskContext<'_>, usize, Arc<P>) -> Option<Fut>, finish: impl FnOnce(&mut S) -> Out,
   ) -> Result<Out, Vec<Fut>> {
-    let gate = FastEntryGate::new::<P>(snap, shard_ep, scope);
-    while *next_idx < len {
-      let i = *next_idx;
-      let fresh_len = fresh.len();
-      if futs.as_deref().map_or(0, FuturesUnordered::len) + fresh_len >= limit {
-        let drained = futs.as_deref_mut().is_some_and(|fu| drain_futs_while(cx, fu, |cur_len| cur_len + fresh_len >= limit, |item| on_item(state, item)) && fu.len() + fresh_len < limit);
+    let gate = FastEntryGate::new::<P>(bctx.snap, bctx.shard_ep, bctx.scope);
+    while *run.next_idx < len {
+      let i = *run.next_idx;
+      let fresh_len = run.fresh.len();
+      if run.futs.as_deref().map_or(0, FuturesUnordered::len) + fresh_len >= bctx.limit {
+        let drained = run.futs.as_deref_mut().is_some_and(|fu| drain_futs_while(cx, fu, |cur_len| cur_len + fresh_len >= bctx.limit, |item| on_item(state, item)) && fu.len() + fresh_len < bctx.limit);
         if !drained {
-          return Err(fresh);
+          return Err(run.fresh);
         }
       }
-      let Some(p_ref) = payload.as_ref() else { break };
+      let Some(p_ref) = run.payload.as_ref() else { break };
       if gate.eligible(i, p_ref.as_ref()) {
-        let Some(p) = FastEntryGate::take_payload(payload, i, len) else { break };
+        let Some(p) = FastEntryGate::take_payload(run.payload, i, len) else { break };
         if let Some(fut) = start_step(state, cx, i, p) {
-          fresh.push(fut);
+          run.fresh.push(fut);
         }
       }
-      *next_idx = i + 1;
+      *run.next_idx = i + 1;
     }
-    *next_idx = len;
-    *payload = None;
-    if let Some(fu) = futs
+    *run.next_idx = len;
+    *run.payload = None;
+    if let Some(fu) = run.futs
       && !drain_futs_while(cx, fu, |_| true, |item| on_item(state, item))
     {
-      return Err(fresh);
+      return Err(run.fresh);
     }
-    if !fresh.is_empty() {
-      return Err(fresh);
+    if !run.fresh.is_empty() {
+      return Err(run.fresh);
     }
     Ok(finish(state))
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn advance_fast_async_par<P: 'static>(
-    cx: &mut TaskContext<'_>, name: &'static str, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, fast: &[TypedAsyncEmit<P>], limit: usize, next_idx: &mut usize, payload: &mut Option<Arc<P>>,
-    futs: Option<&mut ParFuts>, errors: &mut Option<Box<ErrList>>,
+    cx: &mut TaskContext<'_>, name: &'static str, bctx: BoundedCtx<'_>, fast: &[TypedAsyncEmit<P>], run: BoundedState<'_, P, ParFut>, errors: &mut Option<Box<ErrList>>,
   ) -> Result<Result<(), AggregateError>, Vec<ParFut>> {
     Self::advance_fast_bounded(
       cx,
-      snap,
-      shard_ep,
-      scope,
+      bctx,
       fast.len(),
-      limit,
-      next_idx,
-      payload,
-      futs,
-      Vec::new(),
+      run,
       errors,
       |errors, res| {
         if let Some(e) = res {
@@ -587,11 +636,13 @@ impl EventBus {
       move |ctx, shard, cx, snap, inp| {
         let fast = snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>()?;
         let (mut next_idx, mut payload, mut errors) = (0usize, inp.take(), None);
-        Some(match Self::advance_fast_async_par(cx, E::NAME, snap, &shard.dispose_epoch, &ctx.inner.scope, fast.as_slice(), limit, &mut next_idx, &mut payload, None, &mut errors) {
+        let bctx = BoundedCtx { snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, limit };
+        let run = BoundedState { next_idx: &mut next_idx, payload: &mut payload, futs: None, fresh: Vec::new() };
+        Some(match Self::advance_fast_async_par(cx, E::NAME, bctx, fast.as_slice(), run, &mut errors) {
           Ok(done) => Ok(done),
           Err(fresh) => {
             let mut futs = ParFuts::new();
-            flush_fresh_into(&mut futs, fresh);
+            futs.extend(fresh);
             Err(Box::new(ParPending { snap: Arc::clone(snap), next_idx, limit, payload, futs, errors }))
           }
         })
@@ -603,22 +654,12 @@ impl EventBus {
         }
         match pm.snap.fast.as_ref().and_then(|a| a.downcast_ref::<FastAsync<E::Payload>>()) {
           Some(fast) => {
-            match Self::advance_fast_async_par(
-              cx,
-              E::NAME,
-              &pm.snap,
-              &shard.dispose_epoch,
-              &ctx.inner.scope,
-              fast.as_slice(),
-              pm.limit,
-              &mut pm.next_idx,
-              &mut pm.payload,
-              Some(&mut pm.futs),
-              &mut pm.errors,
-            ) {
+            let bctx = BoundedCtx { snap: &pm.snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, limit: pm.limit };
+            let run = BoundedState { next_idx: &mut pm.next_idx, payload: &mut pm.payload, futs: Some(&mut pm.futs), fresh: Vec::new() };
+            match Self::advance_fast_async_par(cx, E::NAME, bctx, fast.as_slice(), run, &mut pm.errors) {
               Ok(done) => Poll::Ready(done),
               Err(fresh) => {
-                flush_fresh_into(&mut pm.futs, fresh);
+                pm.futs.extend(fresh);
                 Poll::Pending
               }
             }
@@ -630,23 +671,16 @@ impl EventBus {
     )
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn advance_fast_collect<E: EventKey<Mode = AsyncMode>>(
-    cx: &mut TaskContext<'_>, snap: &HookSnap, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, next_idx: &mut usize,
-    payload: &mut Option<Arc<E::Payload>>, outputs: &mut Vec<Option<E::Output>>, futs: Option<&mut CollectFuts<E::Output>>, fresh: Vec<CollectFut<E::Output>>, errors: &mut Option<Box<ErrList>>,
+    cx: &mut TaskContext<'_>, bctx: BoundedCtx<'_>, fast: CollectFast<'_, E::Payload, E::Output>, run: BoundedState<'_, E::Payload, CollectFut<E::Output>>, outputs: &mut Vec<Option<E::Output>>,
+    errors: &mut Option<Box<ErrList>>,
   ) -> FastCollectAdvance<E::Output> {
     let mut st = (outputs, errors);
     Self::advance_fast_bounded(
       cx,
-      snap,
-      shard_ep,
-      scope,
+      bctx,
       fast.len(),
-      limit,
-      next_idx,
-      payload,
-      futs,
-      fresh,
+      run,
       &mut st,
       |(outputs, errors), (slot, res)| match res {
         Ok(v) => outputs[slot] = Some(v),
@@ -661,9 +695,8 @@ impl EventBus {
     )
   }
   #[inline(always)]
-  #[allow(clippy::too_many_arguments)]
   fn poll_fast_collect_start<E: EventKey<Mode = AsyncMode>>(
-    cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, shard_ep: &AtomicU64, scope: &Scope, fast: CollectFast<'_, E::Payload, E::Output>, limit: usize, mut payload: Option<Arc<E::Payload>>,
+    cx: &mut TaskContext<'_>, snap: &Arc<HookSnap>, bctx: BoundedCtx<'_>, fast: CollectFast<'_, E::Payload, E::Output>, mut payload: Option<Arc<E::Payload>>,
   ) -> FastCollectPoll<E::Payload, E::Output> {
     let len = fast.len();
     let (mut outputs, mut errors): (Vec<E::Output>, Option<Box<ErrList>>) = (Vec::with_capacity(len), None);
@@ -673,16 +706,17 @@ impl EventBus {
         opt_out.extend(outputs.into_iter().map(Some));
         let slot = opt_out.len();
         opt_out.push(None);
-        match Self::advance_fast_collect::<E>(cx, snap, shard_ep, scope, fast, limit, &mut next_idx, &mut payload, &mut opt_out, None, vec![IndexedFut { slot, fut }], &mut errors) {
+        let run = BoundedState { next_idx: &mut next_idx, payload: &mut payload, futs: None, fresh: vec![IndexedFut { slot, fut }] };
+        match Self::advance_fast_collect::<E>(cx, bctx, fast, run, &mut opt_out, &mut errors) {
           Ok(done) => Ok(done),
           Err(rem_fresh) => {
             let mut futs = CollectFuts::new();
-            flush_fresh_into(&mut futs, rem_fresh);
-            Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx, limit, payload, outputs: opt_out, futs, errors }))
+            futs.extend(rem_fresh);
+            Err(Box::new(CollectPending { snap: Arc::clone(snap), next_idx, limit: bctx.limit, payload, outputs: opt_out, futs, errors }))
           }
         }
       };
-    let gate = FastEntryGate::new::<E::Payload>(snap, shard_ep, scope);
+    let gate = FastEntryGate::new::<E::Payload>(snap, bctx.shard_ep, bctx.scope);
     for i in 0..len {
       let Some(p_ref) = payload.as_ref() else { break };
       if gate.eligible(i, p_ref.as_ref()) {
@@ -706,7 +740,8 @@ impl EventBus {
       |_| Ok(Vec::new()),
       move |ctx, shard, cx, snap, inp| {
         let fast = collect_fast::<E>(snap)?;
-        Some(Self::poll_fast_collect_start::<E>(cx, snap, &shard.dispose_epoch, &ctx.inner.scope, fast, limit, inp.take()))
+        let bctx = BoundedCtx { snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, limit };
+        Some(Self::poll_fast_collect_start::<E>(cx, snap, bctx, fast, inp.take()))
       },
       |pm, cx| pm.futs.poll_next_unpin(cx),
       |ctx, shard, pm, step, cx| {
@@ -717,23 +752,12 @@ impl EventBus {
         }
         match collect_fast::<E>(&pm.snap) {
           Some(fast) => {
-            match Self::advance_fast_collect::<E>(
-              cx,
-              &pm.snap,
-              &shard.dispose_epoch,
-              &ctx.inner.scope,
-              fast,
-              pm.limit,
-              &mut pm.next_idx,
-              &mut pm.payload,
-              &mut pm.outputs,
-              Some(&mut pm.futs),
-              Vec::new(),
-              &mut pm.errors,
-            ) {
+            let bctx = BoundedCtx { snap: &pm.snap, shard_ep: &shard.dispose_epoch, scope: &ctx.inner.scope, limit: pm.limit };
+            let run = BoundedState { next_idx: &mut pm.next_idx, payload: &mut pm.payload, futs: Some(&mut pm.futs), fresh: Vec::new() };
+            match Self::advance_fast_collect::<E>(cx, bctx, fast, run, &mut pm.outputs, &mut pm.errors) {
               Ok(done) => Poll::Ready(done),
               Err(fresh) => {
-                flush_fresh_into(&mut pm.futs, fresh);
+                pm.futs.extend(fresh);
                 Poll::Pending
               }
             }
@@ -744,10 +768,9 @@ impl EventBus {
       move |ctx, p| ctx.inner.root.events.parallel_collect_slow::<E>(ctx, p, limit),
     )
   }
-  #[allow(clippy::too_many_arguments)]
   async fn run_async_loop<const TRACED: bool, E: EventKey<Mode = AsyncMode>, R, S, Fut: Future<Output = Result<R, CoreError>>>(
-    &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: Arc<E::Payload>, concurrency: usize, state: &mut S, extra_compat: impl Fn(&HookEntry) -> bool,
-    dispatch: impl Fn(Arc<HookEntry>, Arc<E::Payload>, AnyArc) -> Fut, mut on_accept: impl FnMut(&mut S) -> usize, on_ok: impl Fn(&mut S, usize, R),
+    &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: Arc<E::Payload>, concurrency: usize, state: &mut S,
+    mut ops: AsyncLoopOps<impl Fn(&HookEntry) -> bool, impl Fn(Arc<HookEntry>, Option<PreloadedWild>, Arc<E::Payload>, AnyArc) -> Fut, impl FnMut(&mut S) -> usize, impl Fn(&mut S, usize, R)>,
   ) -> (Result<(), AggregateError>, Option<TraceOutput>) {
     let (limit, payload_any, mut acc, mut errors, mut guard): (usize, AnyArc, _, _, _) =
       (concurrency.max(1), Arc::clone(&payload) as AnyArc, TraceAcc::new::<TRACED>(E::NAME, self, scope), Vec::new(), OnceGuard(self, Vec::new()));
@@ -755,7 +778,7 @@ impl EventBus {
       let mut futs = (limit > 1).then(FuturesUnordered::new);
       let record_done = |acc: &mut TraceAcc, state: &mut S, errors: &mut Vec<String>, (slot, res, tr): (usize, Result<R, String>, Option<(ListenerTrace, IdPath)>)| {
         match res {
-          Ok(v) => on_ok(state, slot, v),
+          Ok(v) => (ops.on_ok)(state, slot, v),
           Err(e) => errors.push(e),
         }
         if let Some((tr, fp)) = tr {
@@ -770,23 +793,40 @@ impl EventBus {
             }
           }
         }
-        if !acc.prepare_entry::<TRACED, true, E>(h, payload.as_ref(), &mut guard.1, EventListenerKind::Async, None, &mut errors, &extra_compat) {
+        if !acc.prepare_entry::<TRACED, true, E>(h, payload.as_ref(), &mut guard.1, EventListenerKind::Async, None, &mut errors, &ops.extra_compat) {
           continue;
         }
-        let slot = on_accept(state);
+        let wild = match &h.handler {
+          HookHandler::Wildcard(slot) => match slot.load_full() {
+            Some(f) => Some(PreloadedWild::Sync(f)),
+            None => {
+              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
+              continue;
+            }
+          },
+          HookHandler::AsyncWildcard(slot) => match slot.load_full() {
+            Some(f) => Some(PreloadedWild::Async(f)),
+            None => {
+              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
+              continue;
+            }
+          },
+          HookHandler::Typed { .. } => None,
+        };
+        let slot = (ops.on_accept)(state);
         if let Some(fu) = futs.as_mut() {
           let (h, pr, pa, obs) = (Arc::clone(h), Arc::clone(&payload), Arc::clone(&payload_any), acc.observer.clone());
-          let fut = dispatch(Arc::clone(&h), pr, pa);
+          let fut = (ops.dispatch)(Arc::clone(&h), wild, pr, pa);
           fu.push(async move {
             let (span, res) = (TRACED.then(|| TraceSpan::start(&obs, &h, E::NAME)), fut.await.map_err(|e| e.to_string()));
             let err = res.as_ref().err().cloned();
             (slot, res, span.map(|s| (s.finish(false, err), h.clone_fiber_path())))
           });
         } else {
-          let (t, res) = (acc.enter::<TRACED>(h), dispatch(Arc::clone(h), Arc::clone(&payload), Arc::clone(&payload_any)).await);
+          let (t, res) = (acc.enter::<TRACED>(h), (ops.dispatch)(Arc::clone(h), wild, Arc::clone(&payload), Arc::clone(&payload_any)).await);
           acc.exit::<TRACED>(h, t, false, res.as_ref().err().map(ToString::to_string));
           match res {
-            Ok(v) => on_ok(state, slot, v),
+            Ok(v) => (ops.on_ok)(state, slot, v),
             Err(e) => errors.push(e.to_string()),
           }
         }
@@ -804,18 +844,30 @@ impl EventBus {
     &self, entries: Option<&[Arc<HookEntry>]>, scope: &Scope, payload: Arc<E::Payload>, concurrency: usize,
   ) -> (Result<(), AggregateError>, Option<TraceOutput>) {
     self
-      .run_async_loop::<TRACED, E, (), _, _>(entries, scope, payload, concurrency, &mut (), |_| true, |h, p, pa| async move { Self::dispatch_async::<E>(&h, p, pa).await }, |_| 0, |_, _, ()| {})
+      .run_async_loop::<TRACED, E, (), _, _>(
+        entries,
+        scope,
+        payload,
+        concurrency,
+        &mut (),
+        AsyncLoopOps {
+          extra_compat: |_: &HookEntry| true,
+          dispatch: |h: Arc<HookEntry>, w, p, pa| async move { Self::dispatch_async::<E>(&h, w, p, pa).await },
+          on_accept: |_: &mut ()| 0,
+          on_ok: |_: &mut (), _: usize, (): ()| {},
+        },
+      )
       .await
   }
-  async fn dispatch_async_collect<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<Option<E::Output>, CoreError> {
+  async fn dispatch_async_collect<E: EventKey<Mode = AsyncMode>>(h: &HookEntry, wild: Option<PreloadedWild>, payload: Arc<E::Payload>, payload_any: AnyArc) -> Result<Option<E::Output>, CoreError> {
     if h.handler.wild_bits() != 0 {
-      return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| None);
+      return Self::dispatch_async::<E>(h, wild, payload, payload_any).await.map(|()| None);
     }
     if TypeId::of::<E::Output>() == TypeId::of::<()>() {
       if !h.handler.is_unit_output(EventListenerKind::Async) {
         return Err(mismatch_err::<E>(h, EventListenerKind::Async, "output"));
       }
-      return Self::dispatch_async::<E>(h, payload, payload_any).await.map(|()| unit_output::<E::Output>());
+      return Self::dispatch_async::<E>(h, wild, payload, payload_any).await.map(|()| unit_output::<E::Output>());
     }
     match h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true) {
       Some(f) => await_poll_step(|cx| f(payload, cx)).await.map(Some),
@@ -833,15 +885,17 @@ impl EventBus {
         payload,
         concurrency,
         &mut ordered,
-        |h| {
-          if is_unit { h.handler.is_unit_output(EventListenerKind::Async) } else { h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true).is_some() }
-        },
-        |h, p, pa| async move { Self::dispatch_async_collect::<E>(&h, p, pa).await },
-        |o| (o.push(None), o.len() - 1).1,
-        |o, i, v| {
-          if v.is_some() {
-            o[i] = v;
-          }
+        AsyncLoopOps {
+          extra_compat: |h: &HookEntry| {
+            if is_unit { h.handler.is_unit_output(EventListenerKind::Async) } else { h.handler.downcast::<TypedAsync<E::Payload, E::Output>>(EventListenerKind::Async, true).is_some() }
+          },
+          dispatch: |h: Arc<HookEntry>, w, p, pa| async move { Self::dispatch_async_collect::<E>(&h, w, p, pa).await },
+          on_accept: |o: &mut Vec<Option<E::Output>>| (o.push(None), o.len() - 1).1,
+          on_ok: |o: &mut Vec<Option<E::Output>>, i: usize, v: Option<E::Output>| {
+            if v.is_some() {
+              o[i] = v;
+            }
+          },
         },
       )
       .await;

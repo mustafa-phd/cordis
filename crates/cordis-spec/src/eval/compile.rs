@@ -1,7 +1,7 @@
 use super::*;
 
 fn tag_of(f: &Field) -> Option<&str> {
-  (f.required && f.default.is_none() && !f.schema.has_refinements()).then(|| match f.schema.kind() {
+  (f.required && f.default.is_none() && !f.schema.has_refinements() && !f.schema.is_coercing()).then(|| match f.schema.kind() {
     SchemaKind::String { min_len, max_len, one_of: Some(vs), format, starts_with, ends_with, contains, trim, case }
       if !*trim
         && case.is_none()
@@ -97,7 +97,7 @@ impl CompiledSchema {
   }
   fn kind_mask_child(&self, u: usize, idx: usize) -> Option<u32> {
     match self.nodes[u] {
-      CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) => (idx == 0).then_some(t),
+      CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Not(t) | CompiledNode::Coerce(t) => (idx == 0).then_some(t),
       CompiledNode::Refine(rid) => (idx == 0).then_some(self.refines[rid as usize].inner),
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).get(idx).map(|&(v, _)| v),
       CompiledNode::AllOf(vspan) => self.variant_slice(vspan).get(idx).map(|&(v, _)| v),
@@ -118,6 +118,12 @@ impl CompiledSchema {
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
       CompiledNode::Refine(rid) => masks[self.refines[rid as usize].inner as usize],
+      CompiledNode::Coerce(inner) => match self.nodes[inner as usize] {
+        CompiledNode::Boolean => 2 | 8,
+        CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4 | 8,
+        CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_) => 2 | 4 | 8,
+        _ => masks[inner as usize],
+      },
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
       CompiledNode::AllOf(vspan) => {
         let (kind, fatal) = self.variant_slice(vspan).iter().fold((63u8, 0u8), |(k, f), &(v, _)| (k & masks[v as usize], f | (masks[v as usize] & MASK_FATAL)));
@@ -230,7 +236,7 @@ impl CompiledSchema {
       }
     };
     match self.nodes[i] {
-      CompiledNode::Ref(t) | CompiledNode::Optional(t) => emit(t),
+      CompiledNode::Ref(t) | CompiledNode::Optional(t) | CompiledNode::Coerce(t) => emit(t),
       CompiledNode::Refine(rid) => emit(self.refines[rid as usize].inner),
       CompiledNode::Not(t) if ALL => emit(t),
       CompiledNode::Object(oid, _) => {
@@ -332,6 +338,7 @@ impl CompiledSchema {
       return Some(0);
     }
     self.node_names[idx] = schema.name();
+    let coerce = schema.is_coercing();
     let (node, flags) = match schema.kind() {
       SchemaKind::Boolean => (CompiledNode::Boolean, 0),
       SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
@@ -555,6 +562,13 @@ impl CompiledSchema {
       }
       SchemaKind::Not { inner } => self.compile_node(inner, depth + 1, defs, hr).map(|(c, _)| (CompiledNode::Not(c), 0))?,
     };
+    if coerce && matches!(schema.kind(), SchemaKind::Boolean | SchemaKind::Number { .. } | SchemaKind::Integer { .. } | SchemaKind::String { .. }) {
+      let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
+      (self.node_names[inner_idx as usize], self.nodes[inner_idx as usize], self.node_flags[inner_idx as usize]) = (schema.name(), node, flags);
+      let cflags = flags | FLAG_TRANSFORM;
+      (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::Coerce(inner_idx), cflags);
+      return Some(cflags);
+    }
     (self.nodes[idx], self.node_flags[idx]) = (node, flags);
     Some(flags)
   }

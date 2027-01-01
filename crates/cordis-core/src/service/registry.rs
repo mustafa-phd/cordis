@@ -381,7 +381,13 @@ impl SvcTlsCache {
 }
 thread_local! { pub(super) static SVC_TLS_CACHE: SvcTlsCache = const { SvcTlsCache::empty() }; }
 
-type ChildCombinedMap = RwLock<FastMap<usize, Box<dyn Any + Send + Sync>>>;
+const MAX_DERIVED_COMBINED_LEASES: usize = 64;
+#[derive(Default)]
+struct ChildCombinedState {
+  map: FastMap<usize, Box<dyn Any + Send + Sync>>,
+  derived_ring: std::collections::VecDeque<usize>,
+}
+type ChildCombinedMap = RwLock<ChildCombinedState>;
 type ChildCombinedTable<S> = Box<[OnceLock<Arc<CachePadded<CombinedLease<S>>>>; LEASE_SHARDS]>;
 pub(super) type NamedCell = Arc<ArcSwapOption<SlotEntry>>;
 pub(super) type NamedShard = RealmMap<NamedCell>;
@@ -441,11 +447,11 @@ impl TypedEntry {
     if ctx.ptr_eq(&self.provider_ctx) {
       return self.combined_lease_for::<S>(shard).map(|a| (Self::downgrade_any(a), true));
     }
-    if !ctx.inner.is_root_fiber && !ctx.inner.is_derived_root {
+    if !ctx.inner.is_root_fiber && (!ctx.inner.is_derived_root || ctx.can_cache_derived_combined_lease()) {
       let ctx_ptr = ctx.inner_ptr();
       if let Some(map) = self.child_combined.get() {
         let guard = read(map);
-        if let Some(arr) = guard.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+        if let Some(arr) = guard.map.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
           let weak = match arr[shard].get() {
             Some(existing) => Self::downgrade_any(existing),
             None => Self::child_combined_weak(&arr[shard], Arc::clone(&self.value).downcast::<S>().ok()?, ctx),
@@ -453,22 +459,36 @@ impl TypedEntry {
           return Some((weak, true));
         }
       }
+      let is_derived = ctx.inner.is_derived_root;
       let weak = ctx.fiber().attach_child_lease(ctx, || {
         let Ok(svc) = Arc::clone(&self.value).downcast::<S>() else { return (None, None) };
-        let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(FastMap::default())));
+        let map = self.child_combined.get_or_init(|| Arc::new(RwLock::new(ChildCombinedState::default())));
         let mut mg = write(map);
-        if let Some(existing) = mg.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
+        if let Some(existing) = mg.map.get(&ctx_ptr).and_then(|t| t.downcast_ref::<ChildCombinedTable<S>>()) {
           (Some(Self::child_combined_weak(&existing[shard], svc, ctx)), None)
         } else {
+          let mut evicted = None;
+          if is_derived {
+            while mg.derived_ring.len() >= MAX_DERIVED_COMBINED_LEASES {
+              let Some(old_ptr) = mg.derived_ring.pop_front() else { break };
+              if let Some(old_table) = mg.map.remove(&old_ptr) {
+                evicted = Some(old_table);
+                break;
+              }
+            }
+            mg.derived_ring.push_back(ctx_ptr);
+          }
           let arr: ChildCombinedTable<S> = Box::new(std::array::from_fn(|_| OnceLock::new()));
           let new_weak = Self::child_combined_weak(&arr[shard], svc, ctx);
-          mg.insert(ctx_ptr, Box::new(arr));
+          mg.map.insert(ctx_ptr, Box::new(arr));
           drop(mg);
+          drop(evicted);
           let weak_map = Arc::downgrade(map);
           let alive: Weak<dyn Any + Send + Sync> = weak_map.clone();
           let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
             if let Some(m) = weak_map.upgrade() {
-              drop(write(&m).remove(&ctx_ptr));
+              let removed = write(&m).map.remove(&ctx_ptr);
+              drop(removed);
             }
           });
           (Some(new_weak), Some((alive, cleanup)))
@@ -545,12 +565,17 @@ pub(crate) struct ServiceRegistryInner {
   pub(super) lazy_coord: InitCoordinator,
   pub(super) async_coord: AsyncInitCoordinator,
   pub(super) multi: OnceLock<Box<super::multi::MultiRegistry>>,
+  pub(super) keyed: OnceLock<Box<super::keyed::KeyedRegistry>>,
   pub(super) decorators: OnceLock<Box<super::decorator::DecoratorRegistry>>,
 }
 impl ServiceRegistryInner {
   #[inline]
   pub(super) fn multi_registry(&self) -> &super::multi::MultiRegistry {
     self.multi.get_or_init(|| Box::new(super::multi::MultiRegistry::default()))
+  }
+  #[inline]
+  pub(super) fn keyed_registry(&self) -> &super::keyed::KeyedRegistry {
+    self.keyed.get_or_init(|| Box::new(super::keyed::KeyedRegistry::default()))
   }
   #[inline]
   pub(super) fn decorator_registry(&self) -> &super::decorator::DecoratorRegistry {
@@ -586,6 +611,7 @@ impl Default for ServiceRegistryInner {
       lazy_coord,
       async_coord,
       multi: OnceLock::new(),
+      keyed: OnceLock::new(),
       decorators: OnceLock::new(),
     }
   }
@@ -773,7 +799,7 @@ impl Context {
           return Err(CoreError::CannotSetWithoutProvide(name.to_owned()));
         };
         check_owner(&entry)?;
-        inner.compose_for_slot(name, realm, Arc::clone(value))?
+        inner.compose_for_slot(name, realm, Arc::clone(value), &entry.binding.ctx, entry.binding.visibility)?
       } else {
         (Arc::clone(value), 0)
       };
@@ -833,7 +859,7 @@ impl Context {
           if inner.decorators.get().is_some()
             && inner.by_name[si].load().get(&name, realm).and_then(|c| c.load_full()).is_none_or(|e| matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id()) =>
         {
-          let (published, ver) = inner.compose_for_slot(&name, realm, Arc::clone(base))?;
+          let (published, ver) = inner.compose_for_slot(&name, realm, Arc::clone(base), self, visibility)?;
           (SlotData::Eager(published), ver)
         }
         _ => (data.clone(), 0),

@@ -25,7 +25,7 @@ pub enum MultiLifetime {
 }
 
 #[derive(Clone)]
-enum MultiSlot {
+pub(super) enum MultiSlot {
   Eager(AnyArc),
   Lazy(Arc<LazySlot<LazyFactoryFn>>),
   Transient(Arc<FactorySlot<LazyFactoryFn>>),
@@ -34,11 +34,47 @@ enum MultiSlot {
   AsyncTransient(Arc<FactorySlot<AsyncFactoryFn>>),
   AsyncScoped(Arc<FactorySlot<AsyncFactoryFn>>),
 }
+impl MultiSlot {
+  pub(super) fn materialize_sync(&self, name: &str, ctx: &Context, svcs: &ServiceRegistryInner) -> Result<AnyArc, CoreError> {
+    match self {
+      Self::Eager(v) => Ok(Arc::clone(v)),
+      Self::Lazy(slot) => slot.get_or_init(&svcs.lazy_coord),
+      Self::Transient(slot) => slot.create(),
+      Self::Scoped(slot) => slot.get_or_init_scoped(ctx, &svcs.lazy_coord),
+      Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(name.to_owned())),
+    }
+  }
+  pub(super) async fn materialize_async(&self, name: &str, ctx: &Context, svcs: &ServiceRegistryInner) -> Result<AnyArc, CoreError> {
+    match self {
+      Self::AsyncLazy(slot) => slot.get_or_init_async(&svcs.async_coord).await,
+      Self::AsyncTransient(slot) => slot.create_async().await,
+      Self::AsyncScoped(slot) => slot.get_or_init_scoped_async(ctx, &svcs.async_coord).await,
+      _ => self.materialize_sync(name, ctx, svcs),
+    }
+  }
+}
 
-enum MultiSource {
+pub(super) enum MultiSource {
   Eager(AnyArc),
   Sync(MultiLifetime, Box<LazyFactoryFn>),
   Async(MultiLifetime, Box<AsyncFactoryFn>),
+}
+
+pub(super) fn build_multi_slot(src: MultiSource, id: u64, name: Arc<str>, ctx: &Context) -> MultiSlot {
+  macro_rules! mk_slot {
+    ($ctor:ident, $f:expr) => {
+      Arc::new($ctor::new($f, id, name, ctx.clone()))
+    };
+  }
+  match src {
+    MultiSource::Eager(v) => MultiSlot::Eager(v),
+    MultiSource::Sync(MultiLifetime::Lazy, f) => MultiSlot::Lazy(mk_slot!(LazySlot, f)),
+    MultiSource::Sync(MultiLifetime::Transient, f) => MultiSlot::Transient(mk_slot!(FactorySlot, f)),
+    MultiSource::Sync(MultiLifetime::Scoped, f) => MultiSlot::Scoped(mk_slot!(FactorySlot, f)),
+    MultiSource::Async(MultiLifetime::Lazy, f) => MultiSlot::AsyncLazy(mk_slot!(LazySlot, f)),
+    MultiSource::Async(MultiLifetime::Transient, f) => MultiSlot::AsyncTransient(mk_slot!(FactorySlot, f)),
+    MultiSource::Async(MultiLifetime::Scoped, f) => MultiSlot::AsyncScoped(mk_slot!(FactorySlot, f)),
+  }
 }
 
 #[derive(Clone)]
@@ -63,22 +99,13 @@ impl SortedRealmEntry for MultiEntry {
   }
 }
 impl MultiEntry {
+  #[inline]
   fn materialize_sync(&self, name: &str, ctx: &Context, svcs: &ServiceRegistryInner) -> Result<AnyArc, CoreError> {
-    match &self.slot {
-      MultiSlot::Eager(v) => Ok(Arc::clone(v)),
-      MultiSlot::Lazy(slot) => slot.get_or_init(&svcs.lazy_coord),
-      MultiSlot::Transient(slot) => slot.create(),
-      MultiSlot::Scoped(slot) => slot.get_or_init_scoped(ctx, &svcs.lazy_coord),
-      MultiSlot::AsyncLazy(_) | MultiSlot::AsyncTransient(_) | MultiSlot::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(name.to_owned())),
-    }
+    self.slot.materialize_sync(name, ctx, svcs)
   }
+  #[inline]
   async fn materialize_async(&self, name: &str, ctx: &Context, svcs: &ServiceRegistryInner) -> Result<AnyArc, CoreError> {
-    match &self.slot {
-      MultiSlot::AsyncLazy(slot) => slot.get_or_init_async(&svcs.async_coord).await,
-      MultiSlot::AsyncTransient(slot) => slot.create_async().await,
-      MultiSlot::AsyncScoped(slot) => slot.get_or_init_scoped_async(ctx, &svcs.async_coord).await,
-      _ => self.materialize_sync(name, ctx, svcs),
-    }
+    self.slot.materialize_async(name, ctx, svcs).await
   }
 }
 
@@ -123,27 +150,11 @@ impl MultiBucket {
 pub(super) struct MultiRegistry {
   inner: RealmBucketRegistry<MultiBucket>,
 }
-impl MultiRegistry {
-  fn insert(&self, name: Arc<str>, realm: RealmId, entry: MultiEntry) {
-    self.inner.insert_with(name, realm, entry, MultiBucket::new);
-  }
-  fn remove(&self, name: &str, realm: RealmId, id: u64) {
-    _ = self.inner.remove_with(name, realm, id, MultiBucket::new);
-  }
-  #[inline(always)]
-  fn with_bucket<R>(&self, name: &str, realm: RealmId, f: impl FnOnce(&MultiBucket) -> R) -> Option<R> {
-    self.inner.with_bucket(name, realm, f)
-  }
-  #[inline(always)]
-  fn get_bucket(&self, name: &str, realm: RealmId) -> Option<Arc<MultiBucket>> {
-    self.inner.get_bucket(name, realm)
-  }
-}
 
 impl ServiceRegistryInner {
   pub(crate) fn remove_multi(&self, name: &str, realm: RealmId, id: u64) {
     if let Some(m) = self.multi.get() {
-      m.remove(name, realm, id);
+      _ = m.inner.remove_with(name, realm, id, MultiBucket::new);
     }
   }
 }
@@ -170,23 +181,10 @@ impl Context {
     fiber.assert_running_generation(self.generation())?;
     let realm = self.realm_id(name);
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
-    macro_rules! mk_slot {
-      ($ctor:ident, $f:expr) => {
-        Arc::new($ctor::new($f, id, Arc::clone(name), self.clone()))
-      };
-    }
-    let slot = match src {
-      MultiSource::Eager(v) => MultiSlot::Eager(v),
-      MultiSource::Sync(MultiLifetime::Lazy, f) => MultiSlot::Lazy(mk_slot!(LazySlot, f)),
-      MultiSource::Sync(MultiLifetime::Transient, f) => MultiSlot::Transient(mk_slot!(FactorySlot, f)),
-      MultiSource::Sync(MultiLifetime::Scoped, f) => MultiSlot::Scoped(mk_slot!(FactorySlot, f)),
-      MultiSource::Async(MultiLifetime::Lazy, f) => MultiSlot::AsyncLazy(mk_slot!(LazySlot, f)),
-      MultiSource::Async(MultiLifetime::Transient, f) => MultiSlot::AsyncTransient(mk_slot!(FactorySlot, f)),
-      MultiSource::Async(MultiLifetime::Scoped, f) => MultiSlot::AsyncScoped(mk_slot!(FactorySlot, f)),
-    };
+    let slot = build_multi_slot(src, id, Arc::clone(name), self);
     let entry = MultiEntry { id, priority, provider_is_root: fiber.is_root(), visibility, provider: fiber.clone(), type_id, slot, check };
     let reg = Arc::clone(&self.inner.root.services);
-    reg.multi_registry().insert(Arc::clone(name), realm, entry);
+    reg.multi_registry().inner.insert_with(Arc::clone(name), realm, entry, MultiBucket::new);
     fiber.attach_multi_service(self, Arc::clone(&reg), Arc::clone(name), realm, id).inspect_err(|_| reg.remove_multi(name, realm, id))
   }
   pub fn provide_multi<S: Service>(&self, value: Arc<S>) -> Result<Disposable, CoreError> {
@@ -210,11 +208,11 @@ impl Context {
   #[inline(always)]
   fn with_multi_bucket<R>(&self, name: &str, f: impl FnOnce(&MultiBucket) -> R) -> Result<Option<R>, CoreError> {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
-    Ok(self.inner.root.services.multi.get().and_then(|m| m.with_bucket(name, self.realm_id(name), f)))
+    Ok(self.inner.root.services.multi.get().and_then(|m| m.inner.with_bucket(name, self.realm_id(name), f)))
   }
   fn load_multi_bucket(&self, name: &str) -> Result<Option<Arc<MultiBucket>>, CoreError> {
     self.fiber().assert_running_generation(self.generation()).map_err(|_| CoreError::InactiveContext(name.to_owned()))?;
-    Ok(self.inner.root.services.multi.get().and_then(|m| m.get_bucket(name, self.realm_id(name))))
+    Ok(self.inner.root.services.multi.get().and_then(|m| m.inner.get_bucket(name, self.realm_id(name))))
   }
   fn accept_multi_entry<T: Any + Send + Sync + 'static>(&self, e: &MultiEntry, val: AnyArc) -> Option<Arc<T>> {
     (!e.check.is_some_and(|c| !c(val.as_ref(), self))).then(|| val.downcast::<T>().ok()).flatten()
@@ -284,8 +282,7 @@ impl Context {
           if let Some(slice) = bucket.fast_typed_slice::<S>() {
             return slice.len();
           }
-          let tid = TypeId::of::<S>();
-          bucket.entries.iter().filter(|e| e.type_id == tid && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, self)).count()
+          self.visible_multi_entries::<S>(bucket).count()
         })?
         .unwrap_or(0),
     )

@@ -3,7 +3,7 @@ use super::{
   bail::{wait_when, wait_with},
   bus::EventBus,
   store::*,
-  sync_dispatch::{MutSyncModeDispatch, pack_fast_sync},
+  sync_dispatch::pack_fast_sync,
   trace::TraceOutput,
   types::*,
   wildcard::*,
@@ -27,12 +27,15 @@ use std::{
 
 macro_rules! impl_ctx_inspect {
   (of_common) => {
+    #[must_use]
     pub fn has_hooks_of<E: EventKey>(&self) -> bool {
       self.has_hooks(E::NAME)
     }
+    #[must_use]
     pub fn listener_count_of<E: EventKey>(&self) -> usize {
       self.listener_count(E::NAME)
     }
+    #[must_use]
     pub fn listeners_of<E: EventKey>(&self) -> Vec<ListenerInfo> {
       self.listeners(E::NAME)
     }
@@ -82,11 +85,11 @@ impl Context {
     emit_traced[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> DispatchReport => |s| {
       let Some(_depth) = SyncDepthGuard::enter() else { return s.record_if_tracing(s.depth_limit_trace(E::NAME, EventListenerKind::Sync)) };
       let mut p = payload;
-      s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::Sync, &s.inner.scope, &mut p, |p| *p, |h, p, _| EventBus::dispatch_sync::<E>(h, *p)))
+      s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::Sync, &s.inner.scope, &mut p, |p| *p, |h, w, p, _| EventBus::dispatch_sync::<E>(h, w, *p)))
     };
     emit_mut_traced[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> DispatchReport => |s| {
       let Some(_depth) = SyncDepthGuard::enter() else { return s.record_if_tracing(s.depth_limit_trace(E::NAME, EventListenerKind::MutSync)) };
-      s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::MutSync, &s.inner.scope, payload, |p| p, |h, p, c| EventBus::dispatch_mut_sync::<E>(h, p, c)))
+      s.record_if_tracing(s.inner.root.events.run_traced_sync_with::<E, _>(EventListenerKind::MutSync, &s.inner.scope, payload, |p| p, |h, w, p, c| EventBus::dispatch_mut_sync::<E>(h, w, p, c)))
     };
     wait_for[E: EventKey<Mode = SyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<E::Payload, CoreError>> where [E::Payload: Clone, E::Output: Default] => |s| wait_with(signal, |tx| s.once::<E, _>(move |p| Ok((_ = lock(&tx).take().map(|tx| tx.send(Ok(p.clone()))), E::Output::default()).1), o));
     wait_for_async[E: EventKey<Mode = AsyncMode>](o: EventOptions, signal: Option<AbortSignal>) -> BoxFuture<'static, Result<Arc<E::Payload>, CoreError>> where [E::Output: Default] => |s| wait_with(signal, |tx| s.once_async::<E, _, _>(move |p| ready(Ok((_ = lock(&tx).take().map(|tx| tx.send(Ok(p))), E::Output::default()).1)), o));
@@ -151,7 +154,11 @@ impl Context {
       stopped_propagation: false,
       error: Some(SyncDepthGuard::depth_err(name)),
     };
-    (DispatchReport { event: name.to_owned(), called: vec![trace], skipped: Vec::new(), stopped_by: None, total_duration: std::time::Duration::ZERO }, vec![fiber.ancestor_ids().clone()], Vec::new())
+    (
+      DispatchReport { event: name.to_owned(), called: vec![trace], skipped: Vec::new(), stopped_by: None, total_duration: std::time::Duration::ZERO, inner_error: None },
+      vec![fiber.ancestor_ids().clone()],
+      Vec::new(),
+    )
   }
   fn record_if_tracing(&self, trace: TraceOutput) -> DispatchReport {
     let tracing = self.inner.root.events.trace_active.load(Ordering::Acquire);
@@ -181,38 +188,16 @@ impl Context {
     reg_wildcard[F: Fn(&WildcardEvent<'_>) -> Result<(), CoreError> + Send + Sync + 'static](wk: WildcardKey, l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_wild(wk, "WildcardEvent", once, HookHandler::Wildcard(ArcSwapOption::from_pointee(Box::new(l) as WildcardFn)), o);
     reg_wildcard_async[F: Fn(AsyncWildcardEvent) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(), CoreError>> + Send + 'static](wk: WildcardKey, l: F, once: bool, o: EventOptions) -> Result<Disposable, CoreError> => |s| s.reg_wild(wk, "AsyncWildcardEvent", once, HookHandler::AsyncWildcard(ArcSwapOption::from_pointee(Box::new(move |ev: AsyncWildcardEvent| catch_async_call(ev.name, || l(ev))) as AsyncWildcardFn)), o);
   );
-  #[inline(always)]
-  pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
-    self.inner.root.events.emit_sync::<E>(self, payload).map(|_| ()).map_err(|e| *e)
-  }
-  #[inline(always)]
-  pub fn emit_collect<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> {
-    self.inner.root.events.emit_collect_sync::<E>(self, payload)
-  }
-  #[inline(always)]
-  pub fn serial_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {
-    EventBus::parallel_collect_fast::<E>(self, payload, 1)
-  }
-  #[inline(always)]
-  pub fn parallel_collect<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ {
-    EventBus::parallel_collect_fast::<E>(self, payload, concurrency)
-  }
-  #[inline(always)]
-  pub fn emit_mut<E: EventKey<Mode = MutSyncMode>>(&self, mut payload: &mut E::Payload) -> Result<bool, AggregateError> {
-    self.inner.root.events.emit_sync_core::<E, MutSyncModeDispatch>(self, &mut payload).map(|v| v != 0).map_err(|e| *e)
-  }
-  #[inline(always)]
-  pub fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ {
-    EventBus::emit_async_seq::<E>(self, payload)
-  }
-  #[inline(always)]
-  pub fn emit_async_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ {
-    EventBus::emit_async_parallel_fast::<E>(self, payload, concurrency)
-  }
-  #[inline(always)]
-  pub fn emit_mut_async<E: EventKey<Mode = MutAsyncMode>>(&self, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ {
-    EventBus::emit_mut_async_in_scope::<E>(self, payload)
-  }
+  impl_ctx_fwd!(pub_inline:
+    emit[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> Result<(), AggregateError> => |s| s.inner.root.events.emit_sync::<E>(s, payload).map(|_| ()).map_err(|e| *e);
+    emit_collect[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> => |s| s.inner.root.events.emit_collect_sync::<E>(s, payload);
+    serial_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| EventBus::parallel_collect_fast::<E>(s, payload, 1);
+    parallel_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| EventBus::parallel_collect_fast::<E>(s, payload, concurrency);
+    emit_mut[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> Result<bool, AggregateError> => |s| s.inner.root.events.emit_mut_sync::<E>(s, payload).map(|v| v != 0).map_err(|e| *e);
+    emit_async[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| EventBus::emit_async_seq::<E>(s, payload);
+    emit_async_parallel[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| EventBus::emit_async_parallel_fast::<E>(s, payload, concurrency);
+    emit_mut_async[E: EventKey<Mode = MutAsyncMode>](payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ => |s| EventBus::emit_mut_async_in_scope::<E>(s, payload);
+  );
   pub fn report_error(&self, err: CoreError) {
     let (fiber, err) = (self.fiber(), err.with_fiber(&self.fiber().name()));
     let extra = if SyncDepthGuard::is_at_limit() {
@@ -234,11 +219,11 @@ impl Context {
   }
   #[cold]
   #[inline(never)]
-  fn box_err_msg(e: &CoreError) -> Box<ErrMsg> {
-    Box::new(e.to_string())
+  fn box_err_msg(e: &CoreError) -> ErrMsg {
+    e.to_string().into_boxed_str()
   }
   #[inline(always)]
-  pub(super) fn err_to_msg<T>(res: Result<T, CoreError>) -> Option<Box<ErrMsg>> {
+  pub(super) fn err_to_msg<T>(res: Result<T, CoreError>) -> Option<ErrMsg> {
     match res {
       Ok(_) => None,
       Err(e) => Some(Self::box_err_msg(&e)),

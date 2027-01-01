@@ -22,7 +22,7 @@ pub use fiber::{Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, Fiber
 pub use futures_util::future::BoxFuture;
 pub use inspect::{ContainerSnapshot, DependencyEdge, FiberInfo, ServiceDecoratorInfo, ServiceInfo, ServiceKind, ServiceTarget, ValidationIssue, ValidationOptions, ValidationReport};
 pub use reflect::{Inject, RealmId};
-pub use service::{CallableService, MultiLifetime, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceVisibility};
+pub use service::{CallableService, MultiLifetime, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceLocator, ServiceVisibility};
 pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError, CachePadded, CoreError, FastBuildHasher, FastHasher, FastMap, FastSet, LruCache, lock, now_epoch_ms};
 
 pub mod prelude {
@@ -31,7 +31,7 @@ pub mod prelude {
     CoreError, DependencyEdge, DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventOptions, EventSubscriber,
     EventSubscriptions, EventTraceReport, EventTraceSession, Fiber, FiberErrorReport, FiberInfo, FiberOptions, FiberSnapshot, FiberState, Inject, ListenerEvent, ListenerInfo, ListenerTrace,
     MaxListenersWarning, MultiLifetime, MutAsyncMode, MutSyncMode, NewListenerEvent, Plugin, RealmId, RemoveListenerEvent, RootHandle, Scoped, Service, ServiceChangePayload, ServiceDecoratorInfo,
-    ServiceEvent, ServiceInfo, ServiceKind, ServiceTarget, ServiceVisibility, SkipReason, SkippedListener, SyncMode, ValidationIssue, ValidationOptions, ValidationReport, WildcardEvent, event_key,
-    impl_service,
+    ServiceEvent, ServiceInfo, ServiceKind, ServiceLocator, ServiceTarget, ServiceVisibility, SkipReason, SkippedListener, SyncMode, ValidationIssue, ValidationOptions, ValidationReport,
+    WildcardEvent, event_key, impl_service,
   };
 }

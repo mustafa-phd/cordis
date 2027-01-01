@@ -603,3 +603,99 @@ async fn arcswap_multi_service_and_decorator_disposal_idempotency_partial_remova
   m3.dispose_sync().unwrap();
   assert_eq!(root.multi_service_count::<TagSvc>().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn wave4a_private_service_decorator_visibility_and_notifications() {
+  let root = Context::new();
+  let sibling_events = Arc::new(Mutex::new(Vec::<String>::new()));
+  let se = Arc::clone(&sibling_events);
+
+  let (tx_child, rx_child) = tokio::sync::oneshot::channel::<Context>();
+  let tx_child = Arc::new(Mutex::new(Some(tx_child)));
+  let tc = Arc::clone(&tx_child);
+  let fiber_a = root
+    .use_component(
+      Component::new(move |ctx| {
+        ctx.provide_private(Arc::new(MsgService("priv-base".into())))?;
+        let child = ctx.with_child_scope();
+        let _ = child.decorate_priority::<MsgService, _>(1, |inner, _| Ok(Arc::new(MsgService(format!("in-subtree({})", inner.0)))))?;
+        if let Some(tx) = tc.lock().unwrap().take() {
+          let _ = tx.send(ctx.clone());
+        }
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("priv-provider"),
+    )
+    .unwrap();
+  fiber_a.await_active().await.unwrap();
+  let ctx_a = rx_child.await.unwrap();
+  assert_eq!(ctx_a.service::<MsgService>().unwrap().0, "in-subtree(priv-base)");
+
+  let (tx_b, rx_b) = tokio::sync::oneshot::channel::<Context>();
+  let tx_b = Arc::new(Mutex::new(Some(tx_b)));
+  let tb = Arc::clone(&tx_b);
+  let fiber_b = root
+    .use_component(
+      Component::new(move |ctx| {
+        let se2 = Arc::clone(&se);
+        ctx.on_default::<ServiceEvent, _>(move |p| {
+          se2.lock().unwrap().push(p.name.clone());
+          Ok(())
+        })?;
+        if let Some(tx) = tb.lock().unwrap().take() {
+          let _ = tx.send(ctx.clone());
+        }
+        Ok(EffectOutput::None)
+      })
+      .with_static_name("unrelated-sibling"),
+    )
+    .unwrap();
+  fiber_b.await_active().await.unwrap();
+  let ctx_b = rx_b.await.unwrap();
+  sibling_events.lock().unwrap().clear();
+
+  // Unrelated sibling B registers a decorator on MsgService — MUST NOT wrap private service OR trigger notifications.
+  let dec_b_called = Arc::new(AtomicUsize::new(0));
+  let dbc = Arc::clone(&dec_b_called);
+  let d_b = ctx_b
+    .decorate_priority::<MsgService, _>(2, move |inner, _| {
+      dbc.fetch_add(1, Ordering::SeqCst);
+      Ok(Arc::new(MsgService(format!("hijacked({})", inner.0))))
+    })
+    .unwrap();
+  assert_eq!(dec_b_called.load(Ordering::SeqCst), 0, "invisible decorator must not run on private service");
+  assert_eq!(ctx_a.service::<MsgService>().unwrap().0, "in-subtree(priv-base)");
+  assert!(sibling_events.lock().unwrap().is_empty(), "invisible decorator must not emit ServiceEvent");
+
+  d_b.dispose_sync().unwrap();
+  assert!(sibling_events.lock().unwrap().is_empty());
+  assert_eq!(ctx_a.service::<MsgService>().unwrap().0, "in-subtree(priv-base)");
+
+  // Visible in-subtree decorator wraps private service without waking unrelated sibling watcher.
+  let sibling_restarts = Arc::new(AtomicUsize::new(0));
+  let sr = Arc::clone(&sibling_restarts);
+  let sibling_watcher = root
+    .use_component(
+      Component::new(move |_| {
+        sr.fetch_add(1, Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      })
+      .with_inject(cordis_core::Inject::empty().optional::<MsgService>())
+      .with_static_name("sibling-watcher"),
+    )
+    .unwrap();
+  sibling_watcher.await_active().await.unwrap();
+  assert_eq!(sibling_restarts.load(Ordering::SeqCst), 1);
+
+  let d_a2 = ctx_a.decorate_priority::<MsgService, _>(3, |inner, _| Ok(Arc::new(MsgService(format!("a2({})", inner.0))))).unwrap();
+  assert_eq!(ctx_a.service::<MsgService>().unwrap().0, "a2(in-subtree(priv-base))");
+  tokio::task::yield_now().await;
+  sibling_watcher.await_active().await.unwrap();
+  assert_eq!(sibling_restarts.load(Ordering::SeqCst), 1, "private service decorator change must not wake unrelated sibling watcher");
+  d_a2.dispose_sync().unwrap();
+  assert_eq!(ctx_a.service::<MsgService>().unwrap().0, "in-subtree(priv-base)");
+
+  sibling_watcher.dispose().await.unwrap();
+  fiber_b.dispose().await.unwrap();
+  fiber_a.dispose().await.unwrap();
+}

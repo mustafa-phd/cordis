@@ -288,23 +288,9 @@ impl EvalMode for Option<ConfigValue> {
     self
   }
 }
-struct StackBuf([u8; 32], usize);
-impl fmt::Write for StackBuf {
-  fn write_str(&mut self, s: &str) -> fmt::Result {
-    let end = self.1 + s.len();
-    if end > self.0.len() {
-      return Err(fmt::Error);
-    }
-    self.0[self.1..end].copy_from_slice(s.as_bytes());
-    self.1 = end;
-    Ok(())
-  }
-}
 fn decimal_int_divisor(step: f64) -> Option<u64> {
-  use fmt::Write as _;
-  let mut buf = StackBuf([0; 32], 0);
-  write!(buf, "{step:e}").ok()?;
-  let bytes = &buf.0[..buf.1];
+  let formatted = format!("{step:e}");
+  let bytes = formatted.as_bytes();
   let e_pos = bytes.iter().position(|&b| b == b'e')?;
   let (mut p, mut frac, mut in_frac) = (0u64, 0i32, false);
   for &b in &bytes[..e_pos] {
@@ -591,6 +577,7 @@ enum CompiledNode {
   UnresolvedRef(Span),
   Not(u32),
   Refine(u32),
+  Coerce(u32),
   Limit(bool),
 }
 const _: () = assert!(size_of::<CompiledNode>() <= 16);

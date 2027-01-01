@@ -447,6 +447,10 @@ impl Fiber {
     self.attach_running_disposable(ctx, InternalDisposer::MultiService { svcs, name, realm, id }, EffectLabel::Borrowed("dispose"), true)
   }
   #[inline]
+  pub(crate) fn attach_keyed_service(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, key: Arc<str>, id: u64) -> Result<Disposable, CoreError> {
+    self.attach_running_disposable(ctx, InternalDisposer::KeyedService(Box::new(super::disposable::KeyedDisposer { svcs, name, realm, key, id })), EffectLabel::Borrowed("dispose"), true)
+  }
+  #[inline]
   pub(crate) fn attach_decorator(&self, ctx: &Context, svcs: Arc<ServiceRegistryInner>, name: Arc<str>, realm: RealmId, id: u64) -> Result<Disposable, CoreError> {
     self.attach_running_disposable(ctx, InternalDisposer::Decorator { svcs, name, realm, id, ctx: ctx.clone() }, EffectLabel::Borrowed("dispose"), true)
   }
@@ -532,6 +536,14 @@ impl Fiber {
   pub(crate) fn is_active_or_unloading(&self) -> bool {
     let b = self.inner.state_bits.load(Ordering::Acquire);
     if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.is_derived_root_expired_slow() {
+      return false;
+    }
+    FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
+  }
+  #[inline(always)]
+  pub(crate) fn is_active_or_unloading_fast(&self) -> bool {
+    let b = self.inner.state_bits.load(Ordering::Relaxed);
+    if (b & FiberState::DERIVED_UNATTACHED_BIT) != 0 && self.inner.derived_root.as_ref().is_some_and(|(_, gen_id)| self.inner.root.root_generation.load(Ordering::Relaxed) != *gen_id) {
       return false;
     }
     FiberState::is_running_bits(b) || (b & FiberState::STATE_MASK) == FiberState::Unloading as u8
@@ -653,7 +665,11 @@ impl Fiber {
     if self.inner.is_root {
       return None;
     }
-    let can_attach = |d: &FiberData| !d.disposed && d.state != FiberState::Disposed && d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx));
+    let is_derived = self.is_derived_root();
+    if is_derived && self.is_derived_root_expired() {
+      return None;
+    }
+    let can_attach = |d: &FiberData| !d.disposed && d.state != FiberState::Disposed && (is_derived || d.ctx.as_ref().is_some_and(|c| c.ptr_eq(ctx)));
     if !can_attach(&read(&self.inner.data)) {
       return None;
     }

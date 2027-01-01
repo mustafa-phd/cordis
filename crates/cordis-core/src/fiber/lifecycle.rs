@@ -7,7 +7,7 @@ use crate::{
   context::Context,
   events::AsyncNext,
   reflect::{Inject, RealmId, declared_provisions, empty_inject},
-  service::{ScopeStore, ServiceBinding, ServiceRegistryInner},
+  service::{BindingChain, ScopeStore, ServiceBinding, ServiceRegistryInner},
   utils::{
     AbortSignal, AnyArc, CoreError, DropGuard, EffectLabel, Key, RealmMap,
     lock::{lock, read, write},
@@ -224,19 +224,20 @@ impl Fiber {
       }
     }
   }
+  #[inline]
+  pub(super) fn take_dependencies_locked(d: &mut FiberData) -> (RealmMap<BindingChain>, bool) {
+    let was_live = std::mem::replace(&mut d.live, false);
+    let (had_committed, deps) = d.cold.as_deref_mut().map_or_else(
+      || (false, RealmMap::default()),
+      |c| {
+        c.optional_ids.clear();
+        (c.committed_inject.take().is_some(), std::mem::take(&mut c.dependencies))
+      },
+    );
+    (deps, was_live && (had_committed || d.inject.is_some()))
+  }
   pub(super) fn detach_dependencies(&self) {
-    let (deps, bump_adm) = {
-      let mut d = write(&self.inner.data);
-      let was_live = std::mem::replace(&mut d.live, false);
-      let (had_committed, deps) = d.cold.as_deref_mut().map_or_else(
-        || (false, RealmMap::default()),
-        |c| {
-          c.optional_ids.clear();
-          (c.committed_inject.take().is_some(), std::mem::take(&mut c.dependencies))
-        },
-      );
-      (deps, was_live && (had_committed || d.inject.is_some()))
-    };
+    let (deps, bump_adm) = Self::take_dependencies_locked(&mut write(&self.inner.data));
     if bump_adm {
       self.inner.root.bump_adm_structural();
     }
