@@ -14,7 +14,8 @@ pub use manifest::{
 pub(crate) use manifest::{walk_config_objects, walk_wasm_decls};
 pub use policy::resolve_worker_wasm_capabilities;
 pub(crate) use policy::{
-  BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified, read_confined_provenance_async, verify_wasm_bundle_envelope,
+  BootWasmPolicy, ManifestCheckMode, build_cli_wasm_inserts, load_cli_wasm_dependencies, load_manifest_wasm_dependencies, prepare_boot_wasm_policy, prepare_wasm_decl_with_verified,
+  read_confined_provenance_async, verify_wasm_bundle_envelope,
 };
 #[cfg(feature = "hmr")]
 pub(crate) use policy::{resolve_wasm_manifest_from_preread, validate_manifest_policy};
@@ -68,11 +69,12 @@ pub struct WasmPluginTable {
 pub(crate) struct WasmManifestRegistry {
   by_decl_id: HashMap<String, WasmPluginManifest>,
   by_stem: HashMap<String, WasmPluginManifest>,
+  pub(super) manifest_dirs: HashMap<String, PathBuf>,
   synthetic_cli_ids: HashSet<String>,
 }
 impl WasmManifestRegistry {
   pub(crate) fn from_map(map: HashMap<String, WasmPluginManifest>) -> Self {
-    Self { by_decl_id: HashMap::new(), by_stem: map, synthetic_cli_ids: HashSet::new() }
+    Self { by_decl_id: HashMap::new(), by_stem: map, manifest_dirs: HashMap::new(), synthetic_cli_ids: HashSet::new() }
   }
   fn is_synthetic_cli_id(&self, id: &str) -> bool {
     self.synthetic_cli_ids.contains(id)
@@ -82,6 +84,10 @@ impl WasmManifestRegistry {
     id.and_then(|k| self.by_decl_id.get(k))
       .or_else(|| id.filter(|k| !self.synthetic_cli_ids.contains(*k)).and_then(|k| self.by_stem.get(k)))
       .or_else(|| wasm_stem(name).and_then(|st| self.by_stem.get(st)))
+  }
+  fn resolve_dir(&self, decl_id: Option<&str>, name: &str) -> Option<&Path> {
+    let id = decl_id.map(str::trim).filter(|s| !s.is_empty());
+    id.and_then(|k| self.manifest_dirs.get(k)).or_else(|| wasm_stem(name).and_then(|st| self.manifest_dirs.get(st))).map(PathBuf::as_path)
   }
   pub(crate) fn all_manifests(&self) -> impl Iterator<Item = (&str, &WasmPluginManifest)> {
     self.by_decl_id.iter().chain(self.by_stem.iter()).map(|(k, v)| (k.as_str(), v))
@@ -311,11 +317,18 @@ pub(crate) async fn spawn_wasm_inner_fiber(
     Mutex::new((!manifest.name.trim().is_empty()).then(|| lock(&wasm.verified_boot).get(&path).and_then(|b| (!b.wasm_bytes.is_empty()).then(|| (b.wasm_bytes.clone(), b.envelope.clone())))).flatten());
   let manifest = Arc::new(manifest);
   let preloaded_manifest = wasm.manifest_registry.resolve(decl.spec_id(), name).cloned();
+  let manifest_dir = wasm
+    .manifest_registry
+    .resolve_dir(decl.spec_id(), name)
+    .map(Path::to_path_buf)
+    .or_else(|| path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf))
+    .or_else(|| wasm.base_dir.clone());
   let ignore_decl_id = decl.spec_id().is_some_and(|id| wasm.manifest_registry.is_synthetic_cli_id(id));
   let wrapper_inject = decl_inject.clone();
   struct SharedWasmSpawnState {
     path: PathBuf,
     manifest: Arc<WasmPluginManifest>,
+    manifest_dir: Option<PathBuf>,
     loader: WasmPluginLoader,
     table: WasmPluginTable,
     preloaded_manifest: Option<WasmPluginManifest>,
@@ -329,6 +342,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
   let shared = Arc::new(SharedWasmSpawnState {
     path,
     manifest,
+    manifest_dir,
     loader,
     table: wasm.plugins.clone(),
     preloaded_manifest,
@@ -342,12 +356,25 @@ pub(crate) async fn spawn_wasm_inner_fiber(
   let wrapper = CoreComponent::from_executor(Arc::new(move |ctx, raw_cfg| {
     let shared = Arc::clone(&shared);
     Box::pin(async move {
-      let SharedWasmSpawnState { path, manifest, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id, otlp_exporter } = &*shared;
+      let SharedWasmSpawnState { path, manifest, manifest_dir, loader, table, preloaded_manifest, decl_inject, base_dir, pre_verified, cli_inject, ignore_decl_id, otlp_exporter } = &*shared;
       let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
       let false = matches!(cur.get("disabled"), Some(ConfigValue::Bool(true))) else { return Ok(EffectOutput::None) };
       let cur_routes = parse_decl_wasi_http_routes(&cur)?;
       let cur_messaging_topics = parse_decl_wasi_messaging_topics(&cur)?;
       validate_decl_wasi_messaging_topics(&cur_messaging_topics, manifest)?;
+      let plugin_loader = if manifest.dependencies.is_empty() {
+        loader.clone()
+      } else {
+        let deps_spec = manifest.dependencies.clone();
+        let mdir = manifest_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        let load_prov = loader.provenance_policy().is_some();
+        let loaded_deps = crate::blocking(
+          move || load_manifest_wasm_dependencies(&deps_spec, &mdir, crate::MAX_WASM_FILE_BYTES, load_prov).map_err(|e| cerr(format!("WASM_DEPENDENCY_LOAD_FAILED: {e}"))),
+          |e| cerr(format!("WASM_DEPENDENCY_JOIN_ERROR: {e}")),
+        )
+        .await?;
+        loader.clone().with_dependencies(loaded_deps)
+      };
       let taken_pre_verified = lock(pre_verified).take();
       let (source, envelope, provenance) = match taken_pre_verified {
         Some((bytes, env)) => {
@@ -360,13 +387,16 @@ pub(crate) async fn spawn_wasm_inner_fiber(
               ))
             })?;
           }
-          let provenance =
-            if loader.provenance_policy().is_some() { read_confined_provenance_async(path.clone(), base_dir.clone()).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))? } else { None };
+          let provenance = if plugin_loader.provenance_policy().is_some() {
+            read_confined_provenance_async(path.clone(), base_dir.clone()).await.map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?
+          } else {
+            None
+          };
           (WasmSource::bytes(manifest.name.clone(), bytes), manifest.signature.is_none().then_some(env), provenance)
         }
         None => (WasmSource::File(path.clone()), None, None),
       };
-      let compiled = loader
+      let compiled = plugin_loader
         .compile(source, CompileOptions { envelope, manifest: Some((**manifest).clone()), provenance, ..Default::default() })
         .await
         .map_err(|e| cerr(format!("WASM_COMPILE_FAILED: {e}")))?
@@ -380,7 +410,7 @@ pub(crate) async fn spawn_wasm_inner_fiber(
       if let Some(exporter) = otlp_exporter {
         observer = observer.with_otlp_exporter(exporter);
       }
-      let raw_component = loader
+      let raw_component = plugin_loader
         .into_component(compiled, ComponentOptions { manifest: Some((**manifest).clone()), observer: Some(observer.clone()), ..Default::default() })
         .map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?;
       let child_inject = merge_component_inject(raw_component.inject_deps(), decl_inject.clone());

@@ -1,6 +1,8 @@
 use crate::cli::RunWasmOptions;
 use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, load_kv_store_snapshot, resolve_host_wasi_preopened_dirs};
-use crate::wasm_host::{ManifestCheckMode, load_confined_sidecar_manifest, load_wasm_manifest_file, read_confined_provenance_async, verify_wasm_bundle_envelope};
+use crate::wasm_host::{
+  ManifestCheckMode, load_cli_wasm_dependencies, load_confined_sidecar_manifest, load_manifest_wasm_dependencies, load_wasm_manifest_file, read_confined_provenance_async, verify_wasm_bundle_envelope,
+};
 use cordis_core::{Context, Fiber, FiberOptions};
 use cordis_fs::resolve_relative_path;
 use cordis_package_wasm::bridges::{KvStore, VariablesStore};
@@ -22,6 +24,7 @@ struct ResolvedStandaloneWasm {
   wasm_path: PathBuf,
   trust_store: Option<TrustStore>,
   manifest: Option<WasmPluginManifest>,
+  manifest_dir: Option<PathBuf>,
   manifest_trusted_for_ceiling: bool,
   verified_bundle: Option<VerifiedWasmBundle>,
   loader_limits: WasmResourceLimits,
@@ -65,9 +68,10 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
   let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
-  let (manifest, manifest_trusted_for_ceiling, verified_bundle, promoted_profile) = match opts.wasm_manifest.as_deref() {
+  let (manifest, manifest_dir, manifest_trusted_for_ceiling, verified_bundle, promoted_profile) = match opts.wasm_manifest.as_deref() {
     Some(mp) => {
       let manifest_path = resolve_relative_path(&base_dir, mp);
+      let m_dir = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(&base_dir).to_path_buf();
       let m = load_wasm_manifest_file(&manifest_path)?;
       let verified = if let Some(ref store) = trust_store {
         let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.or(m.profile).unwrap_or_default()).max_wasm_module_bytes;
@@ -111,15 +115,17 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
       };
       let profile_trusted = verified.is_some() || (trust_store.is_none() && opts.allow_unsigned_wasm);
       let prof = profile_trusted.then_some(m.profile).flatten();
-      (Some(m), verified.is_some(), verified, prof)
+      (Some(m), Some(m_dir), verified.is_some(), verified, prof)
     }
     None => {
       let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or(WasmResourceProfile::Polyglot)).max_wasm_module_bytes;
       let mut verified: Option<VerifiedWasmBundle> = None;
+      let mut sidecar_dir: Option<PathBuf> = None;
       let disk_manifest: Option<WasmPluginManifest> = if let Some(ref store) = trust_store {
         match read_confined_wasm_bundle_if_signed(&wasm_path, None, pre_verify_max, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES, false) {
           Ok(Some(bundle)) => {
             let disk_sidecar = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
+            sidecar_dir = disk_sidecar.as_ref().and_then(|(p, _)| p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf));
             let sidecar_manifest = disk_sidecar.as_ref().map(|(_, m)| m.clone());
             verified = verify_standalone_bundle_bytes(
               store,
@@ -136,16 +142,26 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
             )?;
             sidecar_manifest
           }
-          Ok(None) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+          Ok(None) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(p, m)| {
+            sidecar_dir = p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+            m
+          }),
           Err(e) if !opts.allow_unsigned_wasm => return Err(e.to_string()),
-          Err(_) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+          Err(_) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(p, m)| {
+            sidecar_dir = p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+            m
+          }),
         }
       } else {
-        load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m)
+        load_confined_sidecar_manifest(&wasm_path, None)?.map(|(p, m)| {
+          sidecar_dir = p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf);
+          m
+        })
       };
       let trusted = verified.is_some();
       let prof = verified.as_ref().and_then(|b| b.manifest.as_ref()).and_then(|m| m.profile);
-      (disk_manifest, trusted, verified, prof)
+      let m_dir = sidecar_dir.or_else(|| wasm_path.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf));
+      (disk_manifest, m_dir, trusted, verified, prof)
     }
   };
   let effective_profile = opts.wasm_profile.or(promoted_profile).unwrap_or_default();
@@ -159,7 +175,7 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
     Some(m) => loader_limits.apply_manifest_profile_and_limits(m.profile, m.limits.as_ref()).map_err(|e| e.to_string())?,
     None => loader_limits.clone(),
   };
-  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits })
+  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_dir, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits })
 }
 
 fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
@@ -272,7 +288,7 @@ where
 async fn run_wasm_command_resolved(
   opts: &RunWasmOptions, resolved: ResolvedStandaloneWasm, stdin_source: StdinSource, host_env: Option<&BTreeMap<String, String>>, http_hooks: HttpServeHooks,
 ) -> Result<WasiCommandOutput, String> {
-  let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits } = resolved;
+  let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, manifest_dir, manifest_trusted_for_ceiling, verified_bundle, loader_limits, effective_limits } = resolved;
   let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
   let provenance_policy =
     build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
@@ -384,6 +400,27 @@ async fn run_wasm_command_resolved(
   if let Some(policy) = provenance_policy {
     loader = loader.with_provenance_policy(policy);
   }
+  let has_manifest_deps = manifest.as_ref().is_some_and(|m| !m.dependencies.is_empty());
+  if has_manifest_deps || !opts.deps.is_empty() {
+    let manifest_deps_spec = manifest.as_ref().map(|m| m.dependencies.clone()).unwrap_or_default();
+    let mdir = manifest_dir.unwrap_or_else(|| base_dir.clone());
+    let cli_deps_spec = opts.deps.clone();
+    let base_dir_b = base_dir.clone();
+    let max_dep_bytes = effective_limits.max_wasm_module_bytes;
+    let load_prov = loader.provenance_policy().is_some();
+    let loaded_deps = crate::blocking(
+      move || -> Result<Vec<cordis_package_wasm::WasmComponentDependency>, String> {
+        let mut all = load_manifest_wasm_dependencies(&manifest_deps_spec, &mdir, max_dep_bytes, load_prov)?;
+        all.extend(load_cli_wasm_dependencies(&cli_deps_spec, &base_dir_b, max_dep_bytes, load_prov)?);
+        Ok(all)
+      },
+      |e| format!("wasm dependency load task failed: {e}"),
+    )
+    .await?;
+    for dep in loaded_deps {
+      loader = loader.with_dependency(dep);
+    }
+  }
 
   let res = async {
     let mut compile_opts = CompileOptions::new();
@@ -453,9 +490,10 @@ async fn run_wasm_command_resolved(
           let ctx = Context::new();
           let server_cfg = cordis_server::ServerConfig { host: bind_host.clone(), port: bind_port, workers: Some(1), ..cordis_server::ServerConfig::default() };
           let server = cordis_server::Server::start(&ctx, server_cfg).await.map_err(|e| format!("failed to start standalone HTTP server: {e}"))?;
-          let bound_port = server.port();
-          let bound_ip = bind_host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-          let bound_addr = SocketAddr::new(bound_ip, bound_port);
+          let bound_addr = server.local_addr().unwrap_or_else(|| {
+            let bound_ip = bind_host.parse().unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            SocketAddr::new(bound_ip, server.port())
+          });
           let bridge = cordis_package_wasm::bridges::WasmHttpBridge::new(server);
           let (fiber, handle) = match mount_standalone_wasi_component(&ctx, &loader, compiled, manifest, &opts.wasm_path, "WASI HTTP", otlp_exporter.as_ref()).await {
             Ok(pair) => pair,

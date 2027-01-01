@@ -441,10 +441,10 @@ impl Include {
     }
     Ok(())
   }
-  async fn check_disk_digest(fs: &Fs, url: &Url, expected: Option<Blake3Hash>) -> Result<(), IncludeError> {
-    let Some(exp) = expected else { return Ok(()) };
+  async fn check_disk_digest(fs: &Fs, url: &Url, expected: Option<Blake3Hash>) -> Result<Option<String>, IncludeError> {
+    let Some(exp) = expected else { return Ok(None) };
     match Self::read_bounded_config_text(fs, url).await {
-      Ok(text) if blake3_hash(text.as_bytes()) == exp => Ok(()),
+      Ok(text) if blake3_hash(text.as_bytes()) == exp => Ok(Some(text)),
       Ok(_) => Err(IncludeError::Conflict(format!("external modification detected on `{url}`; call refresh() before committing"))),
       Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => Err(IncludeError::Conflict(format!("config file `{url}` was removed externally; call refresh() before committing"))),
       Err(e) => Err(e),
@@ -519,7 +519,7 @@ impl Include {
       i.programmatic_patches = next_patches;
     }
     if (base_dirty || overlay_dirty.iter().any(|&d| d))
-      && let Err(err) = self.commit_locked(base_dirty, overlay_dirty).await
+      && let Err(err) = self.commit_locked(base_dirty, overlay_dirty, Some((&prev_base, &prev_overlays))).await
     {
       {
         let mut i = lock(&self.state.inner);
@@ -658,36 +658,105 @@ impl Include {
       })
       .await
   }
-  async fn commit_locked(&self, write_base: bool, dirty_overlays: [bool; 3]) -> Result<(), IncludeError> {
-    let (base_items, base_digest, overlay_layers, mut overlay_digests) = {
+  async fn read_actual_disk_digest(fs: &Fs, url: &Url, fallback: Option<Blake3Hash>) -> Option<Blake3Hash> {
+    match Self::read_bounded_config_text(fs, url).await {
+      Ok(text) => Some(blake3_hash(text.as_bytes())),
+      Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => None,
+      Err(_) => fallback,
+    }
+  }
+  async fn commit_locked(&self, write_base: bool, dirty_overlays: [bool; 3], prev_snapshot: Option<(&[ConfigValue], &OverlayLayers)>) -> Result<(), IncludeError> {
+    enum CommitSlot {
+      Base,
+      Overlay(usize),
+    }
+    struct StagedWrite<'a> {
+      slot: CommitSlot,
+      url: &'a Url,
+      new_text: String,
+      new_digest: Blake3Hash,
+      prev_text: Option<String>,
+      prev_digest: Option<Blake3Hash>,
+    }
+    let (base_items, base_digest, overlay_layers, orig_overlay_digests) = {
       let i = lock(&self.state.inner);
       if i.disposed {
         return Ok(());
       }
       (i.base_items.clone(), i.base_digest, i.overlay_layers.clone(), i.overlay_digests)
     };
+    let mut overlay_digests = orig_overlay_digests;
+    let mut staged: Vec<StagedWrite<'_>> = Vec::with_capacity(4);
     if write_base {
-      Self::check_disk_digest(&self.state.fs, &self.state.url, base_digest).await?;
+      let disk_prev = Self::check_disk_digest(&self.state.fs, &self.state.url, base_digest).await?;
+      let new_text = Self::serialize_declarations(&self.state.url, &base_items)?;
+      let new_digest = blake3_hash(new_text.as_bytes());
+      let prev_text = match (disk_prev, prev_snapshot) {
+        (Some(t), _) => Some(t),
+        (None, Some((pb, _))) if base_digest.is_some() => Some(Self::serialize_declarations(&self.state.url, pb)?),
+        _ => None,
+      };
+      staged.push(StagedWrite { slot: CommitSlot::Base, url: &self.state.url, new_text, new_digest, prev_text, prev_digest: base_digest });
     }
     for (slot, dirty) in dirty_overlays.iter().enumerate() {
       if *dirty && let Some(ref ov_url) = self.state.overlay_urls[slot] {
-        Self::check_disk_digest(&self.state.fs, ov_url, overlay_digests[slot]).await?;
+        let disk_prev = Self::check_disk_digest(&self.state.fs, ov_url, overlay_digests[slot]).await?;
+        if let Some(ref items) = overlay_layers[slot] {
+          let new_text = Self::serialize_declarations(ov_url, items)?;
+          let new_digest = blake3_hash(new_text.as_bytes());
+          let prev_text = match (disk_prev, prev_snapshot) {
+            (Some(t), _) => Some(t),
+            (None, Some((_, po))) if overlay_digests[slot].is_some() => po[slot].as_deref().map(|items| Self::serialize_declarations(ov_url, items)).transpose()?,
+            _ => None,
+          };
+          staged.push(StagedWrite { slot: CommitSlot::Overlay(slot), url: ov_url, new_text, new_digest, prev_text, prev_digest: overlay_digests[slot] });
+        }
       }
     }
     let mut new_base_digest = base_digest;
-    if write_base {
-      let text = Self::serialize_declarations(&self.state.url, &base_items)?;
-      Self::write_config_atomic(&self.state.fs, &self.state.url, &text).await?;
-      new_base_digest = Some(blake3_hash(text.as_bytes()));
-    }
-    for (slot, dirty) in dirty_overlays.iter().enumerate() {
-      if *dirty
-        && let Some(ref ov_url) = self.state.overlay_urls[slot]
-        && let Some(ref items) = overlay_layers[slot]
-      {
-        let text = Self::serialize_declarations(ov_url, items)?;
-        Self::write_config_atomic(&self.state.fs, ov_url, &text).await?;
-        overlay_digests[slot] = Some(blake3_hash(text.as_bytes()));
+    let mut written: Vec<usize> = Vec::with_capacity(staged.len());
+    for (idx, entry) in staged.iter().enumerate() {
+      if let Err(err) = Self::write_config_atomic(&self.state.fs, entry.url, &entry.new_text).await {
+        let mut rollback_base_digest = base_digest;
+        let mut rollback_overlay_digests = orig_overlay_digests;
+        let mut digest_changed = false;
+        for w_idx in written.into_iter().rev() {
+          let w = &staged[w_idx];
+          let restored_digest = match &w.prev_text {
+            Some(prev_text) => match Self::write_config_atomic(&self.state.fs, w.url, prev_text).await {
+              Ok(()) => w.prev_digest.or_else(|| Some(blake3_hash(prev_text.as_bytes()))),
+              Err(_) => Self::read_actual_disk_digest(&self.state.fs, w.url, Some(w.new_digest)).await,
+            },
+            None => match self.state.fs.remove(PathInput::from(w.url.clone())).await {
+              Ok(()) => None,
+              Err(e) if e.code == FsErrorCode::NotFound => None,
+              Err(_) => Self::read_actual_disk_digest(&self.state.fs, w.url, Some(w.new_digest)).await,
+            },
+          };
+          match w.slot {
+            CommitSlot::Base if restored_digest != rollback_base_digest => {
+              rollback_base_digest = restored_digest;
+              digest_changed = true;
+            }
+            CommitSlot::Overlay(s) if restored_digest != rollback_overlay_digests[s] => {
+              rollback_overlay_digests[s] = restored_digest;
+              digest_changed = true;
+            }
+            _ => {}
+          }
+        }
+        if digest_changed {
+          let mut i = lock(&self.state.inner);
+          i.base_digest = rollback_base_digest;
+          i.overlay_digests = rollback_overlay_digests;
+          i.cached_digest = None;
+        }
+        return Err(err);
+      }
+      written.push(idx);
+      match entry.slot {
+        CommitSlot::Base => new_base_digest = Some(entry.new_digest),
+        CommitSlot::Overlay(s) => overlay_digests[s] = Some(entry.new_digest),
       }
     }
     let mut i = lock(&self.state.inner);
@@ -702,7 +771,7 @@ impl Include {
   }
   pub async fn commit(&self) -> Result<(), IncludeError> {
     let _guard = self.state.flush_lock.lock().await;
-    self.commit_locked(true, [false; 3]).await
+    self.commit_locked(true, [false; 3], None).await
   }
   pub fn wasm_plugins(&self) -> WasmPluginTable {
     lock(&self.state.inner).wasm.plugins.clone()

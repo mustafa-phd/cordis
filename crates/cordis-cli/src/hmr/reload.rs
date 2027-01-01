@@ -391,8 +391,23 @@ impl WasmHmr {
     };
     let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
     let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && prov_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
+    let plugin_loader = if effective_manifest.dependencies.is_empty() {
+      loader.clone()
+    } else {
+      let deps_spec = effective_manifest.dependencies.clone();
+      let mdir = non_empty_parent(&key).map(Path::to_path_buf).or_else(|| e.reload_context.as_ref().and_then(|rc| rc.base_dir.clone())).unwrap_or_else(|| PathBuf::from("."));
+      let load_prov = loader.provenance_policy().is_some();
+      let loaded_deps =
+        match crate::blocking(move || crate::wasm_host::load_manifest_wasm_dependencies(&deps_spec, &mdir, crate::MAX_WASM_FILE_BYTES, load_prov), |err| format!("dependency load task failed: {err}"))
+          .await
+        {
+          Ok(deps) => deps,
+          Err(msg) => return (invalidate_digests(), compile_err(&name, msg)).1,
+        };
+      loader.clone().with_dependencies(loaded_deps)
+    };
     let source = WasmSource::bytes(name.clone(), preread_wasm);
-    let comp = match loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
+    let comp = match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip }).await {
       Ok(Some(c)) => c,
       Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
       Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
@@ -400,7 +415,8 @@ impl WasmHmr {
     let (digest, obs) =
       (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
     let replace_res = (|| -> Result<_, String> {
-      let nc = loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }).map_err(|e| e.to_string())?;
+      let nc =
+        plugin_loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }).map_err(|e| e.to_string())?;
       let inj = merge_component_inject(nc.inject_deps(), e.reload_context.as_ref().map_or_else(|| e.component.inject_deps().clone(), |rc| rc.decl_inject.clone()));
       let mut new_comp = nc.with_inject(inj);
       if let (Some(rc), Some(observer)) = (&e.reload_context, &obs) {

@@ -8,10 +8,13 @@ use super::{
 };
 use crate::{MAX_MANIFEST_FILE_BYTES, ensure};
 use cordis_fs::{ConfineError, canonicalize_confined};
-use cordis_package_wasm::manifest::sidecar_io::{confine_sidecar_with_canon, decode_bundle_envelope, decode_optional_sidecar, normalize_wasm_specifier, validate_confined_wasm_specifier_with_canon};
+use cordis_package_wasm::manifest::sidecar_io::{
+  confine_sidecar_with_canon, decode_bundle_envelope, decode_optional_sidecar, normalize_wasm_specifier, read_confined_wasm_bundle, read_confined_wasm_provenance,
+  validate_confined_wasm_specifier_with_canon,
+};
 use cordis_package_wasm::{
-  VerifiedWasmBundle, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmSignedEnvelope, is_wasm_path, parse_blake3_hex, read_confined_wasm_bundle_if_signed,
-  read_confined_wasm_sidecars, verify_wasm_envelope,
+  VerifiedWasmBundle, WasmComponentDependency, WasmHostError, WasmManifestDependency, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmSignedEnvelope, is_wasm_path, parse_blake3_hex,
+  read_confined_wasm_bundle_if_signed, read_confined_wasm_sidecars, verify_wasm_envelope,
 };
 use cordis_spec::value::ConfigValue;
 use std::collections::{HashMap, HashSet};
@@ -116,6 +119,73 @@ pub(crate) fn validate_manifest_policy(loader: &WasmPluginLoader, manifest: &Was
   loader.resolve_manifest_wasi_policy(manifest)?;
   loader.resolve_manifest_fs_root(manifest)?;
   Ok(limits)
+}
+pub(crate) fn load_cli_wasm_dependencies(raw_deps: &[String], base_dir: &Path, max_wasm_bytes: usize, load_provenance: bool) -> Result<Vec<WasmComponentDependency>, String> {
+  if raw_deps.is_empty() {
+    return Ok(Vec::new());
+  }
+  let mut out = Vec::with_capacity(raw_deps.len());
+  for raw in raw_deps {
+    let clean = normalize_wasm_specifier(raw);
+    ensure(!clean.is_empty() && !clean.contains('\0') && is_wasm_path(clean), || format!("invalid `--dep` path `{raw}`: expected a .wasm file"))?;
+    let dep_path = cordis_fs::resolve_relative_path(base_dir, clean);
+    let dep_name = dep_path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("wasm-dep").to_owned();
+    out.push(load_wasm_dependency_from_path(dep_name, &dep_path, None, None, max_wasm_bytes, load_provenance)?);
+  }
+  Ok(out)
+}
+pub(crate) fn load_manifest_wasm_dependencies(deps: &[WasmManifestDependency], manifest_dir: &Path, max_wasm_bytes: usize, load_provenance: bool) -> Result<Vec<WasmComponentDependency>, String> {
+  if deps.is_empty() {
+    return Ok(Vec::new());
+  }
+  let canon_dir = std::fs::canonicalize(manifest_dir).map_err(|e| format!("failed to canonicalize wasm manifest dependency directory {}: {e}", manifest_dir.display()))?;
+  let mut out = Vec::with_capacity(deps.len());
+  for entry in deps {
+    entry.validate().map_err(|e| e.to_string())?;
+    let clean = normalize_wasm_specifier(&entry.path);
+    ensure(!clean.is_empty() && !clean.contains('\0'), || format!("wasm dependency `{}` path `{}` is invalid", entry.name, entry.path))?;
+    ensure(!clean.as_bytes().get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"file:")), || {
+      format!("wasm dependency `{}` path `{}` must be relative to {}", entry.name, entry.path, manifest_dir.display())
+    })?;
+    let rel = Path::new(clean);
+    ensure(!cordis_fs::has_traversal_or_abs(rel), || format!("wasm dependency `{}` path `{}` escapes manifest directory {}", entry.name, entry.path, manifest_dir.display()))?;
+    ensure(is_wasm_path(clean), || format!("wasm dependency `{}` path `{}` must be a .wasm file", entry.name, entry.path))?;
+    out.push(load_wasm_dependency_from_path(entry.name.trim().to_owned(), rel, Some(&canon_dir), entry.expected_blake3.clone(), max_wasm_bytes, load_provenance)?);
+  }
+  Ok(out)
+}
+fn load_wasm_dependency_from_path(
+  name: String, target_path: &Path, confined_base: Option<&Path>, expected_blake3: Option<String>, max_wasm_bytes: usize, load_provenance: bool,
+) -> Result<WasmComponentDependency, String> {
+  let bundle = read_confined_wasm_bundle(target_path, confined_base, max_wasm_bytes, crate::MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES)
+    .map_err(|e| format!("failed to load wasm dependency `{name}`: {e}"))?;
+  let sidecar = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
+  let sidecar_manifest = sidecar.as_ref().map(|(_, m)| m);
+  let envelope = decode_bundle_envelope(bundle.sig_bytes.as_deref(), sidecar_manifest).map_err(|e| format!("failed to decode wasm dependency signature for `{name}`: {e}"))?;
+  let provenance = if load_provenance {
+    match read_confined_wasm_provenance(target_path, confined_base, cordis_package_wasm::MAX_DSSE_ENVELOPE_BYTES) {
+      Ok(Some((p, prov_bytes))) => {
+        let json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8 {}: {e}", p.display()))?;
+        let env = cordis_package_wasm::DsseEnvelope::from_json(json).map_err(|e| format!("invalid provenance envelope {}: {e}", p.display()))?;
+        Some(env)
+      }
+      Ok(None) => None,
+      Err(e) => return Err(format!("failed to read wasm dependency provenance for `{name}`: {e}")),
+    }
+  } else {
+    None
+  };
+  let mut dep = WasmComponentDependency::new(name, bundle.wasm_bytes);
+  if let Some(env) = envelope {
+    dep = dep.with_envelope(env);
+  }
+  if let Some(prov) = provenance {
+    dep = dep.with_provenance(prov);
+  }
+  if let Some(hex) = expected_blake3 {
+    dep = dep.with_expected_blake3(hex);
+  }
+  Ok(dep)
 }
 pub(crate) async fn read_confined_provenance_async(wasm_path: PathBuf, base_dir: Option<PathBuf>) -> Result<Option<cordis_package_wasm::DsseEnvelope>, String> {
   crate::blocking(
@@ -381,18 +451,21 @@ pub(crate) fn prepare_boot_wasm_policy(
 pub(crate) fn build_cli_wasm_inserts(
   wasm_plugins: &[String], wasm_manifests: &[String], wasm_inject: &[String], wasm_preopened_dirs: &[cordis_package_wasm::WasmWasiPreopenDir], base_dir: &Path, cfg_dir: &Path,
 ) -> Result<(Vec<ConfigValue>, WasmManifestRegistry), String> {
-  let (mut manifests, mut manifests_by_name) = (Vec::with_capacity(wasm_manifests.len()), HashMap::with_capacity(wasm_manifests.len()));
+  let (mut manifests, mut manifest_dirs, mut manifests_by_name) = (Vec::with_capacity(wasm_manifests.len()), Vec::with_capacity(wasm_manifests.len()), HashMap::with_capacity(wasm_manifests.len()));
   for raw in wasm_manifests {
-    let manifest = load_wasm_manifest_file(&cordis_fs::resolve_relative_path(base_dir, raw))?;
+    let resolved_path = cordis_fs::resolve_relative_path(base_dir, raw);
+    let manifest = load_wasm_manifest_file(&resolved_path)?;
     ensure(manifest.name.is_empty() || manifests_by_name.insert(manifest.name.clone(), manifests.len()).is_none(), || format!("duplicate --wasm-manifest name {:?}", manifest.name))?;
+    manifest_dirs.push(resolved_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(base_dir).to_path_buf());
     manifests.push(manifest);
   }
   let trimmed_inject: Vec<&str> = wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
   let mut registry = WasmManifestRegistry::default();
   if wasm_plugins.is_empty() {
-    for (i, m) in manifests.into_iter().enumerate() {
+    for (i, (m, dir)) in manifests.into_iter().zip(manifest_dirs).enumerate() {
       let name = m.name.trim();
       ensure(!name.is_empty(), || format!("unnamed --wasm-manifest {:?} cannot match any cordis.yml plugin without a non-empty `name`", wasm_manifests.get(i).map_or("<unnamed>", String::as_str)))?;
+      registry.manifest_dirs.insert(name.to_owned(), dir);
       registry.by_stem.insert(name.to_owned(), m);
     }
     return Ok((Vec::new(), registry));
@@ -416,8 +489,8 @@ pub(crate) fn build_cli_wasm_inserts(
     let p = Path::new(normalize_wasm_specifier(raw));
     let rel_if_abs = |cb: &Path| cordis_fs::canonicalize_under_canon_root(cb, p, true).ok().and_then(|cp| cp.strip_prefix(cb).ok().map(|r| r.to_string_lossy().replace('\\', "/")));
     let specifier = p.is_absolute().then(|| canon_cfg_dir.as_deref().and_then(rel_if_abs)).flatten().unwrap_or_else(|| raw.clone());
-    let matched = matched_indices[idx].map(|m_idx| &manifests[m_idx]);
-    let (plugin_id, is_synthetic) = matched.filter(|m| !m.name.is_empty()).map_or_else(|| (format!("cli-wasm-{idx}"), true), |m| (m.name.clone(), false));
+    let matched = matched_indices[idx].map(|m_idx| (&manifests[m_idx], &manifest_dirs[m_idx]));
+    let (plugin_id, is_synthetic) = matched.filter(|(m, _)| !m.name.is_empty()).map_or_else(|| (format!("cli-wasm-{idx}"), true), |(m, _)| (m.name.clone(), false));
     if is_synthetic {
       registry.synthetic_cli_ids.insert(plugin_id.clone());
     }
@@ -431,11 +504,12 @@ pub(crate) fn build_cli_wasm_inserts(
       let (_, rel) = validate_confined_wasm_specifier_with_canon(cfg_dir, cc, &specifier)?;
       probe_confined_sidecars(&rel, Some(cfg_dir), cc)
     };
-    if let Some(m) = matched {
+    if let Some((m, m_dir)) = matched {
       if !trimmed_inject.is_empty() && (m.signature.is_some() || canon_cfg_dir.as_deref().map_or(Ok::<_, String>(false), |cc| Ok(probe_spec(Some(cc))?.1.is_some()))?) {
         let mut base: Vec<String> = m.inject.iter().cloned().collect();
         _ = (base.sort(), push_inject(&mut fields, base));
       }
+      registry.manifest_dirs.insert(plugin_id.clone(), m_dir.clone());
       registry.by_decl_id.insert(plugin_id, m.clone());
     } else {
       push_inject(&mut fields, Vec::new());

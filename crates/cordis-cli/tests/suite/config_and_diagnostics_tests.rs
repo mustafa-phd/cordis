@@ -3293,3 +3293,171 @@ async fn include_commit_detects_disk_conflict_and_routes_overlay_and_patch_mutat
   inc.commit().await.unwrap();
   inc.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn include_partial_commit_rollback_restores_base_second_overlay_and_syncs_on_rollback_failure() {
+  use cordis_fs::{BoxFuture, ByteStream, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, MemoryFs, OpContext, ReadOptions, ReadResult, SupportedOps, WriteOptions, WriteResult};
+  use std::sync::Mutex;
+  use url::Url;
+
+  struct FailRenameFs {
+    inner: MemoryFs,
+    fail_targets: Mutex<Vec<(String, usize)>>,
+  }
+  impl FailRenameFs {
+    fn new(fail_targets: Vec<(&str, usize)>) -> Self {
+      Self { inner: MemoryFs::new(), fail_targets: Mutex::new(fail_targets.into_iter().map(|(s, n)| (s.to_owned(), n)).collect()) }
+    }
+    fn should_fail(&self, dest: &Url) -> bool {
+      let mut list = self.fail_targets.lock().unwrap();
+      if let Some(pos) = list.iter().position(|(suffix, rem)| *rem > 0 && dest.as_str().ends_with(suffix)) {
+        list[pos].1 -= 1;
+        return true;
+      }
+      false
+    }
+  }
+  impl FsProvider for FailRenameFs {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+      self.inner.read(url, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.inner.write(url, body, opts, ctx)
+    }
+    fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.inner.write_bytes(url, data, opts, ctx)
+    }
+    fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.mkdir(url, recursive, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      if self.should_fail(&dest) {
+        return Box::pin(std::future::ready(Err(FsError::new(FsErrorCode::PermissionDenied, Some(dest.clone()), format!("injected permission denied on {dest}")))));
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+  }
+
+  let comps = || {
+    let c = ComponentMap::new();
+    c.register("noop", Component::with_config::<ConfigValue, _>(|_, _| Ok(EffectOutput::None)));
+    c
+  };
+
+  // 1. Overlay PermissionDenied rolls back cordis.yml so subsequent edits succeed without Conflict.
+  let backend1 = Arc::new(FailRenameFs::new(vec![("cordis.local.yml", 1)]));
+  let fs1 = Fs::new();
+  let _g1 = fs1.mount("memory:///", backend1.clone()).unwrap();
+  let base_orig = b"- id: p1\n  name: noop\n  config:\n    v: 1\n- id: p2\n  name: noop\n  config:\n    v: 2\n";
+  let ov_orig = b"- id: p1\n  config:\n    v: 10\n";
+  fs1.write_file("memory:///cordis.yml", base_orig.to_vec()).await.unwrap();
+  fs1.write_file("memory:///cordis.local.yml", ov_orig.to_vec()).await.unwrap();
+
+  let inc1 = Include::start(Context::new(), fs1.clone(), IncludeConfig { path: "memory:///cordis.yml".into(), ..Default::default() }, comps()).await.unwrap();
+  let err = inc1.remove("p1").await.expect_err("overlay PermissionDenied must fail remove");
+  assert!(matches!(err, IncludeError::Fs(ref e) if e.code == FsErrorCode::PermissionDenied), "expected PermissionDenied, got {err:?}");
+  assert_eq!(fs1.read_bytes("memory:///cordis.yml").await.unwrap().as_slice(), base_orig, "cordis.yml must be restored byte-for-byte on overlay failure");
+  assert_eq!(fs1.read_bytes("memory:///cordis.local.yml").await.unwrap().as_slice(), ov_orig, "overlay must remain intact");
+  // Subsequent remove of p2 must succeed without IncludeError::Conflict!
+  inc1.remove("p2").await.expect("subsequent remove after rollback must succeed without Conflict");
+  assert!(inc1.effective_tree().iter().any(|d| d.spec_id() == Some("p1")));
+  assert!(inc1.effective_tree().iter().all(|d| d.spec_id() != Some("p2")));
+  inc1.dispose().await.unwrap();
+
+  // 2. Second dirty overlay write failure rolls back both the first overlay and cordis.yml.
+  let backend2 = Arc::new(FailRenameFs::new(vec![("cordis.dev.local.yml", 1)]));
+  let fs2 = Fs::new();
+  let _g2 = fs2.mount("memory:///", backend2.clone()).unwrap();
+  let ov_dev_orig = b"- id: p1\n  config:\n    v: 20\n";
+  let ov_dev_local_orig = b"- id: p1\n  config:\n    v: 30\n";
+  fs2.write_file("memory:///cordis.yml", base_orig.to_vec()).await.unwrap();
+  fs2.write_file("memory:///cordis.dev.yml", ov_dev_orig.to_vec()).await.unwrap();
+  fs2.write_file("memory:///cordis.dev.local.yml", ov_dev_local_orig.to_vec()).await.unwrap();
+
+  let inc2 = Include::start(Context::new(), fs2.clone(), IncludeConfig { path: "memory:///cordis.yml".into(), mode: Some("dev".into()), ..Default::default() }, comps()).await.unwrap();
+  let err2 = inc2.remove("p1").await.expect_err("second overlay failure must abort commit");
+  assert!(matches!(err2, IncludeError::Fs(ref e) if e.code == FsErrorCode::PermissionDenied), "expected PermissionDenied, got {err2:?}");
+  assert_eq!(fs2.read_bytes("memory:///cordis.yml").await.unwrap().as_slice(), base_orig, "base must be rolled back");
+  assert_eq!(fs2.read_bytes("memory:///cordis.dev.yml").await.unwrap().as_slice(), ov_dev_orig, "first overlay must be rolled back");
+  assert_eq!(fs2.read_bytes("memory:///cordis.dev.local.yml").await.unwrap().as_slice(), ov_dev_local_orig, "second overlay must remain untouched");
+  // Now that the injected failure counter is 0, retrying remove("p1") succeeds cleanly.
+  inc2.remove("p1").await.expect("retry after two-overlay rollback must succeed");
+  assert!(inc2.effective_tree().iter().all(|d| d.spec_id() != Some("p1")));
+  inc2.dispose().await.unwrap();
+
+  // 3. Rollback-failure digest sync: if restoring cordis.yml itself fails, in-memory base_digest is updated to actual disk digest so subsequent operations do not fail with Conflict.
+  struct FailNthRenameFs {
+    inner: MemoryFs,
+    counts: Mutex<std::collections::HashMap<String, usize>>,
+    fail_on: Vec<(String, usize)>,
+  }
+  impl FailNthRenameFs {
+    fn new(fail_on: Vec<(&str, usize)>) -> Self {
+      Self { inner: MemoryFs::new(), counts: Mutex::new(std::collections::HashMap::new()), fail_on: fail_on.into_iter().map(|(s, n)| (s.to_owned(), n)).collect() }
+    }
+  }
+  impl FsProvider for FailNthRenameFs {
+    fn capabilities(&self) -> Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+      self.inner.read(url, opts, ctx)
+    }
+    fn read_bytes(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<Vec<u8>>> {
+      self.inner.read_bytes(url, ctx)
+    }
+    fn write(&self, url: Url, body: ByteStream, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.inner.write(url, body, opts, ctx)
+    }
+    fn write_bytes(&self, url: Url, data: Vec<u8>, opts: WriteOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      self.inner.write_bytes(url, data, opts, ctx)
+    }
+    fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.mkdir(url, recursive, ctx)
+    }
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      let name = dest.path().rsplit('/').next().unwrap_or("").to_owned();
+      let mut map = self.counts.lock().unwrap();
+      let n = map.entry(name.clone()).and_modify(|c| *c += 1).or_insert(1);
+      let cur = *n;
+      drop(map);
+      if self.fail_on.iter().any(|(target, nth)| target == &name && *nth == cur) {
+        return Box::pin(std::future::ready(Err(FsError::new(FsErrorCode::PermissionDenied, Some(dest.clone()), format!("injected failure #{cur} on {dest}")))));
+      }
+      self.inner.rename(src, dest, ctx)
+    }
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      self.inner.remove(url, recursive, ctx)
+    }
+  }
+
+  let backend_rb = Arc::new(FailNthRenameFs::new(vec![("cordis.local.yml", 1), ("cordis.yml", 2)]));
+  let fs_rb = Fs::new();
+  let _g_rb = fs_rb.mount("memory:///", backend_rb).unwrap();
+  fs_rb.write_file("memory:///cordis.yml", base_orig.to_vec()).await.unwrap();
+  fs_rb.write_file("memory:///cordis.local.yml", ov_orig.to_vec()).await.unwrap();
+
+  let inc_rb = Include::start(Context::new(), fs_rb.clone(), IncludeConfig { path: "memory:///cordis.yml".into(), ..Default::default() }, comps()).await.unwrap();
+  let err_rb = inc_rb.remove("p1").await.expect_err("overlay failure must return error even when rollback also fails");
+  assert!(matches!(err_rb, IncludeError::Fs(ref e) if e.code == FsErrorCode::PermissionDenied), "expected PermissionDenied, got {err_rb:?}");
+  // Disk has the mutated cordis.yml (p1 removed) because rollback write #2 failed,
+  // AND in-memory base_digest was synced to actual disk digest so subsequent commit()/mutation does NOT return Conflict!
+  inc_rb.remove("p2").await.expect("subsequent mutation must not hit IncludeError::Conflict after rollback-failure digest sync");
+  assert!(inc_rb.effective_tree().iter().all(|d| d.spec_id() != Some("p2")));
+  inc_rb.dispose().await.unwrap();
+}
