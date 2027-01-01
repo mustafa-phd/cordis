@@ -228,3 +228,47 @@ async fn wrap_typed_extractor_failure_skips_next_and_propagates_to_on_error() {
   assert_eq!(ok.into_text().await.unwrap(), "ok");
   assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+struct AsyncCustomUser(String);
+
+impl cordis_server::FromRequestParts for AsyncCustomUser {
+  async fn from_request_parts(req: &Request) -> Result<Self, ServerError> {
+    tokio::task::yield_now().await;
+    req.header("x-async-user").map(|v| Self(v.into_owned())).ok_or_else(|| ServerError::unauthorized("missing async user"))
+  }
+}
+
+#[tokio::test]
+async fn typed_handler_and_middleware_async_extractor_fallback_and_sync_short_circuit() {
+  let (ctx, srv) = in_mem(ServerConfig::default());
+  let handler_hits = Arc::new(AtomicUsize::new(0));
+  let hits_ref = Arc::clone(&handler_hits);
+
+  // Middleware mixing sync (Headers) and custom async (AsyncCustomUser) extractors
+  let grp = srv.group(&ctx, "/mixed").wrap_typed(|hdrs: Headers, user: AsyncCustomUser, next: RouteNext| async move {
+    let tag = format!("{}:{}", hdrs.get("x-tag").unwrap_or("-"), user.0);
+    Ok::<_, ServerError>(([("x-mixed-mw", tag)], next.run().await?))
+  });
+
+  // Handler mixing sync (Method) and custom async (AsyncCustomUser) extractors
+  grp
+    .handle("GET", "/ok", move |method: cordis_server::Method, user: AsyncCustomUser| {
+      let hits = Arc::clone(&hits_ref);
+      async move {
+        hits.fetch_add(1, Ordering::SeqCst);
+        format!("{}:{}", method.as_str(), user.0)
+      }
+    })
+    .unwrap();
+
+  let ok = srv.inject(Request::get("/mixed/ok").with_header("x-tag", "t1").with_header("x-async-user", "bob")).await;
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.headers.get("x-mixed-mw"), Some("t1:bob"));
+  assert_eq!(ok.into_text().await.unwrap(), "GET:bob");
+  assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+
+  // Missing async header fails with 401 and skips downstream handler
+  let unauth = srv.inject(Request::get("/mixed/ok").with_header("x-tag", "t1")).await;
+  assert_eq!(unauth.status, 401);
+  assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+}

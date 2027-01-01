@@ -608,3 +608,207 @@ async fn rfc9113_http2_protocol_error_conformance() {
 
   dispose(&ctx).await;
 }
+
+// ============================================================================
+// RFC 9110 §13.2.2 Preconditions, RFC 6265bis Cookie Prefixes,
+// Credentialed CORS Invariants, and RFC 7239 Forwarded Precedence
+// ============================================================================
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn rfc9110_preconditions_strong_etag_and_412_over_live_http() {
+  use cordis_server::http::{PreconditionOutcome, evaluate_preconditions};
+
+  let fx = StaticApp::no_comp("precond-rfc9110", &[("doc.txt", &b"hello preconditions"[..])], |c| {
+    c.etag = true;
+    c.last_modified = true;
+  })
+  .await;
+
+  let base = send(&fx.server, TestRequest::get("/doc.txt")).await;
+  assert_eq!(base.status, 200);
+  assert_eq!(base.text(), "hello preconditions");
+  let weak_etag = base.header("etag").expect("weak etag");
+  assert!(weak_etag.starts_with("W/\"") && weak_etag.ends_with('"'), "etag={weak_etag}");
+  let strong_form = weak_etag.trim_start_matches("W/").to_owned();
+  let last_mod = base.header("last-modified").expect("last-modified");
+
+  // 1. Live HTTP If-Match: '*' succeeds; weak server ETag fails strong comparison (412 with empty body)
+  assert_eq!(send(&fx.server, TestRequest::get("/doc.txt").header("if-match", "*")).await.status, 200);
+
+  for bad_if_match in ["\"nope\"", weak_etag.as_str(), strong_form.as_str()] {
+    let r = send(&fx.server, TestRequest::get("/doc.txt").header("if-match", bad_if_match)).await;
+    assert_eq!(r.status, 412, "If-Match: {bad_if_match} must fail strong comparison against weak ETag");
+    assert!(r.body.is_empty());
+  }
+
+  // 2. Live HTTP If-Unmodified-Since: stale returns 412; equal/future succeeds
+  let r_stale = send(&fx.server, TestRequest::get("/doc.txt").header("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")).await;
+  assert_eq!(r_stale.status, 412);
+  assert!(r_stale.body.is_empty());
+  assert_eq!(send(&fx.server, TestRequest::get("/doc.txt").header("if-unmodified-since", &last_mod)).await.status, 200);
+
+  // 3. Precedence (RFC 9110 §13.2.2): If-Match present ignores stale If-Unmodified-Since
+  let r_im_wins = send(&fx.server, TestRequest::get("/doc.txt").header("if-match", "*").header("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")).await;
+  assert_eq!(r_im_wins.status, 200);
+
+  // 4. Precedence: If-Match succeeds, then If-None-Match (weak comparison) returns 304 Not Modified
+  let r_im_inm = send(&fx.server, TestRequest::get("/doc.txt").header("if-match", "*").header("if-none-match", &strong_form)).await;
+  assert_eq!(r_im_inm.status, 304);
+  assert!(r_im_inm.body.is_empty());
+
+  // 5. Direct helper checks for strong ETag matching, weak rejection on If-Match, and non-GET/HEAD 412
+  let mut hdrs = cordis_server::Headers::new();
+  hdrs.set("if-match", "\"strong-1\"");
+  assert_eq!(evaluate_preconditions(&hdrs, Some("\"strong-1\""), None, true), PreconditionOutcome::Proceed);
+  hdrs.set("if-match", "\"other\", \"strong-1\"");
+  assert_eq!(evaluate_preconditions(&hdrs, Some("\"strong-1\""), None, true), PreconditionOutcome::Proceed);
+  hdrs.set("if-match", "W/\"strong-1\"");
+  assert_eq!(evaluate_preconditions(&hdrs, Some("\"strong-1\""), None, true), PreconditionOutcome::PreconditionFailed);
+
+  let mut inm_hdrs = cordis_server::Headers::new();
+  inm_hdrs.set("if-none-match", "W/\"strong-1\"");
+  assert_eq!(evaluate_preconditions(&inm_hdrs, Some("\"strong-1\""), None, true), PreconditionOutcome::NotModified);
+  assert_eq!(evaluate_preconditions(&inm_hdrs, Some("\"strong-1\""), None, false), PreconditionOutcome::PreconditionFailed);
+
+  fx.dispose().await;
+}
+
+#[tokio::test]
+async fn rfc6265bis_secure_and_host_cookie_prefixes_enforced_over_live_http() {
+  use cordis_server::cookie::{CookieJar, format_set_cookie};
+
+  // __Secure- (case-insensitive) requires Secure
+  for name in ["__Secure-sid", "__secure-sid", "__SeCuRe-sid"] {
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(false)).is_err(), "{name} without Secure must fail");
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(true)).is_ok(), "{name} with Secure must succeed");
+  }
+
+  // __Host- (case-insensitive) requires Secure, no Domain, and Path=/
+  for name in ["__Host-sid", "__host-sid", "__HoSt-sid"] {
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(false)).is_err(), "{name} without Secure must fail");
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(true).with_domain("example.com")).is_err(), "{name} with Domain must fail");
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(true).with_path("/api")).is_err(), "{name} with non-root Path must fail");
+    let mut no_path = CookieOptions::new().with_secure(true);
+    no_path.path = None;
+    assert!(format_set_cookie(name, "v", &no_path).is_err(), "{name} without Path=/ must fail");
+    assert!(format_set_cookie(name, "v", &CookieOptions::new().with_secure(true)).is_ok(), "{name} with Secure + Path=/ + no Domain must succeed");
+  }
+
+  // Live HTTP verification via CookieJar and Response::set_cookie
+  let (ctx, srv) = start_no_comp().await;
+  srv
+    .handle(&ctx, "GET", "/bad-host-jar", || async {
+      let jar = CookieJar::new().add("__Host-bad", "1", CookieOptions::new().with_secure(true).with_path("/sub"));
+      (jar, "nope")
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/good-host-jar", || async {
+      let jar = CookieJar::new().add("__Host-ok", "1", CookieOptions::new().with_secure(true)).add("__Secure-ok", "2", CookieOptions::new().with_secure(true).with_path("/app"));
+      (jar, "ok")
+    })
+    .unwrap();
+
+  let r_bad = send_get(&srv, "/bad-host-jar").await;
+  assert_eq!(r_bad.status, 500);
+  assert!(r_bad.headers().get_all("set-cookie").is_empty());
+
+  let r_good = send_get(&srv, "/good-host-jar").await;
+  assert_eq!((r_good.status, r_good.text().as_str()), (200, "ok"));
+  assert_eq!(r_good.headers().get_all("set-cookie").len(), 2);
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn credentialed_cors_rejects_reflect_and_wildcards_over_live_http() {
+  use cordis_server::cors::{self, CorsConfig, OriginPolicy};
+
+  let (ctx, srv) = start_no_comp().await;
+
+  // Reject Reflect and Any with credentials: true
+  assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).is_err());
+  assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).is_err());
+
+  // Reject wildcard '*' in methods, allowed_headers, and exposed_headers when credentials: true
+  let base_exact = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, ..CorsConfig::default() };
+  assert!(cors::register(&ctx, CorsConfig { methods: vec!["GET".into(), " * ".into()], ..base_exact.clone() }).is_err());
+  assert!(cors::register(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), ..base_exact.clone() }).is_err());
+  assert!(cors::register(&ctx, CorsConfig { exposed_headers: vec![" * ".into()], ..base_exact.clone() }).is_err());
+  assert!(cors::register_with_origin(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), credentials: true, ..CorsConfig::default() }, |_, _| true).is_err());
+
+  // Explicit origin + non-wildcard headers with credentials: true succeeds over live HTTP
+  cors::register(
+    &ctx,
+    CorsConfig {
+      origin: OriginPolicy::Exact("https://app.example".into()),
+      credentials: true,
+      allowed_headers: Some(vec!["x-token".into()]),
+      exposed_headers: vec!["x-request-id".into()],
+      ..CorsConfig::default()
+    },
+  )
+  .unwrap();
+  get_sync(&srv, &ctx, "/data", |_, res| {
+    res.text("secret");
+    Ok(())
+  });
+
+  let ok = send(&srv, TestRequest::get("/data").header("origin", "https://app.example")).await;
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.header("access-control-allow-origin").as_deref(), Some("https://app.example"));
+  assert_eq!(ok.header("access-control-allow-credentials").as_deref(), Some("true"));
+  assert_eq!(ok.header("access-control-expose-headers").as_deref(), Some("x-request-id"));
+
+  let denied = send(&srv, TestRequest::get("/data").header("origin", "https://evil.example")).await;
+  assert_eq!(denied.status, 200);
+  assert!(denied.header("access-control-allow-origin").is_none());
+  assert!(denied.header("access-control-allow-credentials").is_none());
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "forwarded")]
+#[tokio::test]
+async fn rfc7239_forwarded_precedes_x_forwarded_headers_over_live_http() {
+  use cordis_server::forwarded::TrustProxyConfig;
+
+  let (ctx, srv) = start_with(|cfg: &mut ServerConfig| {
+    cfg.compression = cordis_server::CompressionConfig::disabled();
+    cfg.trust_proxy = TrustProxyConfig::Hops(1);
+  })
+  .await;
+
+  get_sync(&srv, &ctx, "/who", |req, res| {
+    let ip = req.client_ip().map(|ip| ip.to_string()).unwrap_or_default();
+    let scheme = req.scheme();
+    let host = req.host().unwrap_or("");
+    res.text(format!("{ip}|{scheme}|{host}"));
+    Ok(())
+  });
+
+  // Dual-header spoofing: Forwarded must win over spoofed X-Forwarded-* for IP, scheme, and host
+  let dual = send(
+    &srv,
+    TestRequest::get("/who")
+      .header("x-forwarded-for", "203.0.113.99")
+      .header("x-forwarded-proto", "http")
+      .header("x-forwarded-host", "spoofed.evil")
+      .header("forwarded", "for=198.51.100.42;proto=https;host=real.example"),
+  )
+  .await;
+  assert_eq!((dual.status, dual.text().as_str()), (200, "198.51.100.42|https|real.example"));
+
+  // When Forwarded is present without proto/host, do not fall back to spoofed X-Forwarded-Proto/Host
+  let partial = send(&srv, TestRequest::get("/who").header("x-forwarded-proto", "https").header("x-forwarded-host", "spoofed.evil").header("forwarded", "for=198.51.100.7")).await;
+  assert_eq!(partial.status, 200);
+  assert!(partial.text().starts_with("198.51.100.7|http|127.0.0.1:"), "got {}", partial.text());
+
+  // When Forwarded is absent, X-Forwarded-* fallback still works
+  let xff = send(&srv, TestRequest::get("/who").header("x-forwarded-for", "203.0.113.5").header("x-forwarded-proto", "https").header("x-forwarded-host", "legacy.example")).await;
+  assert_eq!((xff.status, xff.text().as_str()), (200, "203.0.113.5|https|legacy.example"));
+
+  dispose(&ctx).await;
+}

@@ -1,6 +1,6 @@
 #[cfg(feature = "json")]
 use crate::Json;
-use crate::http::cookie::{CookieJar, CookieKeyRing, SignedCookieJar};
+use crate::http::cookie::{CookieJar, CookieKeyRing, PrivateCookieJar, SignedCookieJar};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::RouteNext;
 use crate::{Headers, Postcard, Request, Res, ServerError, protocol::RouteDescriptor};
@@ -24,9 +24,17 @@ impl<T: Clone> FromRef<T> for T {
   }
 }
 pub trait FromRequestParts: Sized {
+  #[inline]
+  fn try_from_request_parts_sync(_req: &Request) -> Option<Res<Self>> {
+    None
+  }
   fn from_request_parts(req: &Request) -> impl Future<Output = Res<Self>> + Send;
 }
 pub trait FromRequest: Sized {
+  #[inline]
+  fn try_from_request_sync(_req: &Request) -> Option<Res<Self>> {
+    None
+  }
   fn from_request(req: Request) -> impl Future<Output = Res<Self>> + Send;
 }
 macro_rules! def_wrappers {
@@ -113,7 +121,19 @@ impl PartialEq for MatchedPath {
 impl Eq for MatchedPath {}
 macro_rules! impl_extract {
   (parts: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
-    $($(#[$m])* impl<$($g)*> FromRequestParts for $ty { #[inline] fn from_request_parts($req: &Request) -> impl Future<Output = Res<Self>> + Send { std::future::ready($body) } })*
+    $(
+      $(#[$m])*
+      impl<$($g)*> FromRequestParts for $ty {
+        #[inline]
+        fn try_from_request_parts_sync($req: &Request) -> Option<Res<Self>> {
+          Some($body)
+        }
+        #[inline]
+        fn from_request_parts($req: &Request) -> impl Future<Output = Res<Self>> + Send {
+          std::future::ready($body)
+        }
+      }
+    )*
   };
   (async: $($(#[$m:meta])* impl[$($g:tt)*] $ty:ty => |$req:ident| $body:expr;)*) => {
     $($(#[$m])* impl<$($g)*> FromRequest for $ty { #[inline] async fn from_request($req: Request) -> Res<Self> { $body } })*
@@ -141,8 +161,18 @@ impl_extract! {
       .map(|ring| SignedCookieJar::from_jar(CookieJar::from_cookies(req.cookies().clone()), ring))
       .ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<CookieKeyRing>())))
   };
+  impl[] PrivateCookieJar => |req| {
+    req
+      .state::<CookieKeyRing>()
+      .map(|ring| PrivateCookieJar::from_jar(CookieJar::from_cookies(req.cookies().clone()), ring))
+      .ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<CookieKeyRing>())))
+  };
 }
 impl<T: FromRequestParts + Send> FromRequestParts for Option<T> {
+  #[inline]
+  fn try_from_request_parts_sync(req: &Request) -> Option<Res<Self>> {
+    T::try_from_request_parts_sync(req).map(|r| Ok(r.ok()))
+  }
   #[inline]
   async fn from_request_parts(req: &Request) -> Res<Self> {
     Ok(T::from_request_parts(req).await.ok())
@@ -150,11 +180,19 @@ impl<T: FromRequestParts + Send> FromRequestParts for Option<T> {
 }
 impl<T: FromRequestParts + Send> FromRequestParts for Result<T, ServerError> {
   #[inline]
+  fn try_from_request_parts_sync(req: &Request) -> Option<Res<Self>> {
+    T::try_from_request_parts_sync(req).map(Ok)
+  }
+  #[inline]
   async fn from_request_parts(req: &Request) -> Res<Self> {
     Ok(T::from_request_parts(req).await)
   }
 }
 impl<T: FromRequestParts + Send> FromRequest for T {
+  #[inline]
+  fn try_from_request_sync(req: &Request) -> Option<Res<Self>> {
+    T::try_from_request_parts_sync(req)
+  }
   #[inline]
   async fn from_request(req: Request) -> Res<Self> {
     T::from_request_parts(&req).await
@@ -171,11 +209,11 @@ impl_extract! {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub trait Handler<T>: Send + Sync + 'static {
-  fn call(self: Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
+  fn call(self: &Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<F: Fn() -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse> Handler<()> for F {
-  fn call(self: Arc<Self>, _req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+  fn call(self: &Arc<Self>, _req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
     let fut = (self)();
     Box::pin(async move {
       fut.await.into_response(&res)?;
@@ -187,14 +225,46 @@ impl<F: Fn() -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 's
 macro_rules! impl_handlers {
   ($(([$($p:ident),*], $last:ident)),* $(,)?) => {
     $(
-      #[allow(non_snake_case)]
+      #[allow(non_snake_case, unused_mut)]
       impl<F, Fut, R, $($p,)* $last> Handler<($($p,)* $last,)> for F
       where F: Fn($($p,)* $last) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse, $($p: FromRequestParts + Send,)* $last: FromRequest + Send {
-        fn call(self: Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+        fn call(self: &Arc<Self>, req: Request, res: Response) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+          let mut all_sync = true;
+          $(
+            let $p = if all_sync {
+              match $p::try_from_request_parts_sync(&req) {
+                Some(Ok(v)) => Some(v),
+                Some(Err(e)) => return Box::pin(std::future::ready(Err(e))),
+                None => {
+                  all_sync = false;
+                  None
+                }
+              }
+            } else {
+              None
+            };
+          )*
+          let _ = all_sync;
+          #[allow(irrefutable_let_patterns)]
+          if let ($(Some($p),)*) = ($($p,)*) {
+            match $last::try_from_request_sync(&req) {
+              Some(Ok($last)) => {
+                drop(req);
+                let fut = (self)($($p,)* $last);
+                return Box::pin(async move {
+                  fut.await.into_response(&res)?;
+                  Ok(None)
+                });
+              }
+              Some(Err(e)) => return Box::pin(std::future::ready(Err(e))),
+              None => {}
+            }
+          }
+          let this = Arc::clone(self);
           Box::pin(async move {
             $(let $p = $p::from_request_parts(&req).await?;)*
             let $last = $last::from_request(req).await?;
-            (self)($($p,)* $last).await.into_response(&res)?;
+            (this)($($p,)* $last).await.into_response(&res)?;
             Ok(None)
           })
         }
@@ -206,20 +276,55 @@ macro_rules! impl_handlers {
 impl_handlers!(([], T1), ([T1], T2), ([T1, T2], T3), ([T1, T2, T3], T4), ([T1, T2, T3, T4], T5), ([T1, T2, T3, T4, T5], T6), ([T1, T2, T3, T4, T5, T6], T7), ([T1, T2, T3, T4, T5, T6, T7], T8),);
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MiddlewareHandler<T>: Send + Sync + 'static {
-  fn call(self: Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
+  fn call(self: &Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>>;
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<F: Fn(RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse> MiddlewareHandler<()> for F {
+  fn call(self: &Arc<Self>, _req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+    let fut = (self)(next);
+    Box::pin(async move {
+      fut.await.into_response(&res)?;
+      Ok(None)
+    })
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
 macro_rules! impl_middleware_handlers {
-  ($([$($p:ident),*]),* $(,)?) => {
+  ($([$($p:ident),+]),* $(,)?) => {
     $(
       #[allow(non_snake_case)]
-      impl<F, Fut, R, $($p,)*> MiddlewareHandler<($($p,)*)> for F
-      where F: Fn($($p,)* RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse, $($p: FromRequestParts + Send,)* {
-        fn call(self: Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
-          Box::pin(async move {
-            $(let $p = $p::from_request_parts(&req).await?;)*
+      impl<F, Fut, R, $($p,)+> MiddlewareHandler<($($p,)+)> for F
+      where F: Fn($($p,)+ RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse, $($p: FromRequestParts + Send,)+ {
+        fn call(self: &Arc<Self>, req: Request, res: Response, next: RouteNext) -> BoxFuture<'static, Res<Option<HttpResponseData>>> {
+          let mut all_sync = true;
+          $(
+            let $p = if all_sync {
+              match $p::try_from_request_parts_sync(&req) {
+                Some(Ok(v)) => Some(v),
+                Some(Err(e)) => return Box::pin(std::future::ready(Err(e))),
+                None => {
+                  all_sync = false;
+                  None
+                }
+              }
+            } else {
+              None
+            };
+          )+
+          let _ = all_sync;
+          if let ($(Some($p),)+) = ($($p,)+) {
             drop(req);
-            (self)($($p,)* next).await.into_response(&res)?;
+            let fut = (self)($($p,)+ next);
+            return Box::pin(async move {
+              fut.await.into_response(&res)?;
+              Ok(None)
+            });
+          }
+          let this = Arc::clone(self);
+          Box::pin(async move {
+            $(let $p = $p::from_request_parts(&req).await?;)+
+            drop(req);
+            (this)($($p,)+ next).await.into_response(&res)?;
             Ok(None)
           })
         }
@@ -228,4 +333,4 @@ macro_rules! impl_middleware_handlers {
   };
 }
 #[cfg(not(target_arch = "wasm32"))]
-impl_middleware_handlers!([], [T1], [T1, T2], [T1, T2, T3], [T1, T2, T3, T4], [T1, T2, T3, T4, T5], [T1, T2, T3, T4, T5, T6], [T1, T2, T3, T4, T5, T6, T7], [T1, T2, T3, T4, T5, T6, T7, T8]);
+impl_middleware_handlers!([T1], [T1, T2], [T1, T2, T3], [T1, T2, T3, T4], [T1, T2, T3, T4, T5], [T1, T2, T3, T4, T5, T6], [T1, T2, T3, T4, T5, T6, T7], [T1, T2, T3, T4, T5, T6, T7, T8]);

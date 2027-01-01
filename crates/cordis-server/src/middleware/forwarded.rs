@@ -122,16 +122,16 @@ impl TrustProxyMatcher {
 
   #[inline]
   fn walk_headers(&self, peer_ip: IpAddr, headers: &crate::Headers, forwarded_only: bool, on_ip: impl FnMut(IpAddr)) -> usize {
+    let fwd = collect_header_lines(headers, "forwarded");
+    if !fwd.as_slice().is_empty() {
+      let elems = collect_forwarded_elements(fwd.as_slice());
+      return self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
+    }
     if !forwarded_only {
       let xff = collect_header_lines(headers, "x-forwarded-for");
       if !xff.as_slice().is_empty() {
         return self.walk_right_to_left(peer_ip, xff.as_slice().iter().rev().flat_map(|line| line.rsplit(',')).map(Some), on_ip);
       }
-    }
-    let fwd = collect_header_lines(headers, "forwarded");
-    if !fwd.as_slice().is_empty() {
-      let elems = collect_forwarded_elements(fwd.as_slice());
-      return self.walk_right_to_left(peer_ip, elems.as_slice().iter().rev().map(|elem| extract_forwarded_param_from_elem(elem, "for")), on_ip);
     }
     0
   }
@@ -172,27 +172,29 @@ impl TrustProxyMatcher {
   }
 
   pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
-    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
-    extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed).or_else(|| {
+    if headers.get_all_iter("forwarded").next().is_some() {
       let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-      extract_forwarded_param_headers(headers, "proto", fwd_hops)
-    })
+      return extract_forwarded_param_headers(headers, "proto", fwd_hops);
+    }
+    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
+    extract_header_hop(headers, "x-forwarded-proto", xff_hops).map(Cow::Borrowed)
   }
 
   pub(crate) fn resolve_forwarded_host<'a>(
     &self, peer_ip: IpAddr, headers: &'a crate::Headers, cached_forwarded: impl FnOnce() -> Option<&'a str>, cache_owned: impl FnOnce(String) -> Option<&'a str>,
   ) -> Option<&'a str> {
-    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
-    extract_header_hop(headers, "x-forwarded-host", xff_hops).or_else(|| {
+    if headers.get_all_iter("forwarded").next().is_some() {
       if let Some(cached) = cached_forwarded() {
         return Some(cached);
       }
       let fwd_hops = self.trusted_hops_from_forwarded(peer_ip, headers);
-      match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
+      return match extract_forwarded_param_headers(headers, "host", fwd_hops)? {
         Cow::Borrowed(h) => Some(h),
         Cow::Owned(h) => cache_owned(h),
-      }
-    })
+      };
+    }
+    let xff_hops = self.trusted_hops_from_headers(peer_ip, headers);
+    extract_header_hop(headers, "x-forwarded-host", xff_hops)
   }
 }
 

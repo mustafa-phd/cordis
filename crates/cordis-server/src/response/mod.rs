@@ -335,6 +335,10 @@ impl Response {
     self.set_cookie(name, &http::cookie::sign_cookie_value(name, value, ring), options)
   }
 
+  pub fn set_private_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions, ring: &http::cookie::CookieKeyRing) -> Res<&Self> {
+    self.set_cookie(name, &http::cookie::encrypt_cookie_value(name, value, ring)?, options)
+  }
+
   pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
     self.set_cookie(name, "", &http::cookie::CookieOptions { max_age: Some(0), expires: Some(0), ..options.clone() })
   }

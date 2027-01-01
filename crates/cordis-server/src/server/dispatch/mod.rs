@@ -76,6 +76,30 @@ fn noop_next() -> RouteNext {
   RouteNext::noop()
 }
 
+#[inline]
+fn has_route_host_acl(state: &ServerState) -> bool {
+  #[cfg(feature = "acl")]
+  {
+    state.flags.has_route_host_acl.load(Ordering::Acquire)
+  }
+  #[cfg(not(feature = "acl"))]
+  {
+    let _ = state;
+    false
+  }
+}
+
+#[inline]
+fn route_host_denied(req: &Request, route: &RouteDescriptor) -> bool {
+  #[cfg(feature = "acl")]
+  if let Some(allow) = route.compiled_allowed_hosts() {
+    return !matches!(req.headers().get_ntex_joined(&header::HOST), Some(Cow::Borrowed(h)) if cordis_http::HostPatternSet::allows_host(allow, None, h));
+  }
+  #[cfg(not(feature = "acl"))]
+  let _ = (req, route);
+  false
+}
+
 fn route_bailed(state: &ServerState, req: Request, route: &Arc<RouteDescriptor>) -> bool {
   state.ctx.bail::<ServerRouteCheckEvent, bool>(&ServerRouteCheckPayload { req, route: Arc::clone(route) }).ok() == Some(Some(true))
 }
@@ -262,10 +286,13 @@ async fn apply_response_compression(comp: &CompressionConfig, ae: Option<&str>, 
 
 async fn run_fallbacks(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, dl: &mut RequestDeadline) -> Res<bool> {
   bail_if!(!state.flags.has_fallbacks.load(Ordering::Acquire), Ok(false));
-  let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+  let has_event_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   for entry in snap.fallbacks.index.match_longest_first(req.path()).filter_map(|id| snap.fallbacks.items.get(&id)) {
+    if route_host_denied(req, &entry.0) {
+      continue;
+    }
     let fb_req = req.with_scoped_state(entry.2.clone());
-    if has_route_check && route_bailed(state, fb_req.clone(), &entry.0) {
+    if has_event_check && route_bailed(state, fb_req.clone(), &entry.0) {
       continue;
     }
     let _g = apply_route_request_overrides(req, state, &entry.0.options);
@@ -336,10 +363,12 @@ fn run_route_with_timeout(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req
   if entry.desc.options.timeout_ms.is_none() && dl.timeout_ms == 0 && dl.state.is_none() { fut } else { with_route_timeout_boxed(entry.desc.options.timeout_ms, dl.clone(), fut) }
 }
 
-fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_route_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
+fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_event_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();
   for (_, entry, params) in other_methods {
-    if has_route_check && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params, None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc) {
+    if route_host_denied(req, &entry.desc)
+      || (has_event_check && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params, None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc))
+    {
       continue;
     }
     let RouteKind::Http { method: ref rm } = entry.desc.kind;
@@ -418,7 +447,8 @@ fn finish_unmatched_cold(
   Box::pin(async move {
     if all_bailed && !res.is_finalized() {
       let other = snap.routes.other_methods_for_path(req.method(), req.path());
-      bail_if!(!other.is_empty() && resolve_other_methods(&state, &req, &res, is_options, true, other)?, Ok(None));
+      let has_event_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+      bail_if!(!other.is_empty() && resolve_other_methods(&state, &req, &res, is_options, has_event_check, other)?, Ok(None));
     }
     ensure!(res.is_finalized() || run_fallbacks(&state, &snap, &req, &res, &mut sub_dl).await?, HttpError::new(404, Some("Not Found")).into());
     Ok(None)
@@ -451,11 +481,13 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
     );
     Ok(None)
   });
-  let (has_route_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
+  let (has_event_check, mut all_bailed) = (state.ctx.has_hooks_of::<ServerRouteCheckEvent>(), false);
+  let has_route_check = has_event_check || has_route_host_acl(state);
   let out = match snap.routes.lookup(req.method(), req.path(), has_route_check) {
     RouteLookup::Single(entry, mut params) => {
-      if has_route_check
-        && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc)
+      if route_host_denied(req, &entry.desc)
+        || (has_event_check
+          && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc))
       {
         all_bailed = true;
         None
@@ -479,7 +511,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
     }
     RouteLookup::MethodNotAllowed(allow_hdr) => return respond_allow(state, res, is_options, allow_hdr).map(|_| None),
     RouteLookup::OtherMethods(other) => {
-      bail_if!(resolve_other_methods(state, req, res, is_options, has_route_check, other)?, Ok(None));
+      bail_if!(resolve_other_methods(state, req, res, is_options, has_event_check, other)?, Ok(None));
       None
     }
     RouteLookup::NotFound => None,
@@ -537,10 +569,11 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
 }
 
 pub(super) fn step_route_chain(ctx: Arc<RouteChainCtx>, mut idx: usize) -> RouteOut {
-  let has_route_check = ctx.state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
+  let has_event_check = ctx.state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
   while let Some((_, entry, params)) = ctx.routes.get(idx) {
-    if has_route_check
-      && route_bailed(&ctx.state, if params.is_some() || entry.scoped_state.is_some() { ctx.req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { ctx.req.clone() }, &entry.desc)
+    if route_host_denied(&ctx.req, &entry.desc)
+      || (has_event_check
+        && route_bailed(&ctx.state, if params.is_some() || entry.scoped_state.is_some() { ctx.req.with_step(params.clone(), None, entry.scoped_state.clone()) } else { ctx.req.clone() }, &entry.desc))
     {
       idx += 1;
       continue;

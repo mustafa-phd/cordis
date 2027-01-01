@@ -21,6 +21,12 @@ pub struct AclMatcher {
   deny: HostPatternSet,
   has_deny: bool,
 }
+pub(crate) fn compile_allowed_hosts(allowed: &AllowedHosts) -> HostPatternSet {
+  match allowed {
+    AllowedHosts::Any => HostPatternSet::from_acl_patterns(&["*".into()]),
+    AllowedHosts::List(l) => HostPatternSet::from_acl_patterns(l),
+  }
+}
 impl AclMatcher {
   pub fn new(cfg: &AclConfig) -> Self {
     let allow = match &cfg.allowed_hosts {
@@ -29,22 +35,22 @@ impl AclMatcher {
     };
     Self { allow, deny: HostPatternSet::from_acl_patterns(&cfg.deny_hosts), has_deny: !cfg.deny_hosts.is_empty() }
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  fn with_allowed_hosts(&self, allowed: &AllowedHosts) -> Self {
-    let allow = match allowed {
-      AllowedHosts::Any => HostPatternSet::from_acl_patterns(&["*".into()]),
-      AllowedHosts::List(l) => HostPatternSet::from_acl_patterns(l),
-    };
-    Self { allow, deny: self.deny.clone(), has_deny: self.has_deny }
+  #[inline]
+  pub fn allows_host_with_allow(&self, allow: &HostPatternSet, raw: &str) -> bool {
+    HostPatternSet::allows_host(allow, self.has_deny.then_some(&self.deny), raw)
   }
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
-  fn is_denied(&self, raw: &str) -> bool {
-    self.has_deny && self.deny.matches_host(raw)
+  fn allows_request_entry(&self, raw: &str, is_options_star: bool) -> bool {
+    if is_options_star {
+      return self.allows_host(raw);
+    }
+    static WILDCARD_ALLOW: std::sync::LazyLock<HostPatternSet> = std::sync::LazyLock::new(|| HostPatternSet::from_acl_patterns(&["*".into()]));
+    self.allows_host_with_allow(&WILDCARD_ALLOW, raw)
   }
   #[inline]
   pub fn allows_host(&self, raw: &str) -> bool {
-    HostPatternSet::allows_host(&self.allow, self.has_deny.then_some(&self.deny), raw)
+    self.allows_host_with_allow(&self.allow, raw)
   }
 }
 impl AclConfig {
@@ -62,47 +68,25 @@ pub(super) fn config_schema() -> cordis_spec::SchemaType {
   SchemaType::object().field("allowed_hosts", allowed_hosts.optional(), false).field("deny_hosts", sa(), false).build()
 }
 #[cfg(not(target_arch = "wasm32"))]
-type RouteAclCache = cordis_core::FastMap<(u64, usize), (std::sync::Weak<crate::RouteDescriptor>, AclMatcher)>;
-#[cfg(not(target_arch = "wasm32"))]
 pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
-  const MAX_CACHED_ROUTES: usize = 4096;
-  let global = cfg.compile();
-  let deny_global = global.clone();
+  let global = std::sync::Arc::new(cfg.compile());
+  let req_global = std::sync::Arc::clone(&global);
   let req_disp = on_request!(ctx, move |p, next| {
-    if matches!(p.req.headers().get_ntex_joined(&ntex::http::header::HOST), Some(std::borrow::Cow::Borrowed(h)) if !deny_global.is_denied(h)) {
+    let is_options_star = p.req.method().as_bytes() == b"OPTIONS" && p.req.path() == "*";
+    if matches!(p.req.headers().get_ntex_joined(&ntex::http::header::HOST), Some(std::borrow::Cow::Borrowed(h)) if req_global.allows_request_entry(h, is_options_star)) {
       return next();
     }
     Box::pin(std::future::ready(Ok(Err(crate::ServerError::not_found("Not Found")))))
   })?;
-  let route_cache: std::sync::RwLock<RouteAclCache> = std::sync::RwLock::new(RouteAclCache::default());
   let route_disp = match ctx.on::<crate::ServerRouteCheckEvent, _>(
     move |p| {
       let host = match p.req.headers().get_ntex_joined(&ntex::http::header::HOST) {
         Some(std::borrow::Cow::Borrowed(h)) => h,
         _ => return Ok(Some(true)),
       };
-      let allowed = match p.route.options.allowed_hosts {
+      let allowed = match p.route.compiled_allowed_hosts() {
         None => global.allows_host(host),
-        Some(ref route_allowed) => {
-          let key = (p.route.id, std::sync::Arc::as_ptr(&p.route) as usize);
-          if let Some((weak, m)) = cordis_core::lock::read(&route_cache).get(&key)
-            && weak.strong_count() > 0
-          {
-            m.allows_host(host)
-          } else {
-            let compiled = global.with_allowed_hosts(route_allowed);
-            let ok = compiled.allows_host(host);
-            let mut cache = cordis_core::lock::write(&route_cache);
-            if cache.len() >= MAX_CACHED_ROUTES {
-              cache.retain(|_, (w, _)| w.strong_count() > 0);
-              if cache.len() >= MAX_CACHED_ROUTES {
-                cache.clear();
-              }
-            }
-            cache.insert(key, (std::sync::Arc::downgrade(&p.route), compiled));
-            ok
-          }
-        }
+        Some(allow) => global.allows_host_with_allow(allow, host),
       };
       Ok((!allowed).then_some(true))
     },

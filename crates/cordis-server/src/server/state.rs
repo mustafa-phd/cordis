@@ -106,6 +106,8 @@ pub(super) struct ServerFlags {
   pub(super) has_on_response: AtomicBool,
   pub(super) has_fallbacks: AtomicBool,
   pub(super) has_route_timeout_override: AtomicBool,
+  #[cfg(feature = "acl")]
+  pub(super) has_route_host_acl: AtomicBool,
   pub(super) dispatch_dirty: AtomicBool,
 }
 

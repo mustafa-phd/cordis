@@ -102,15 +102,28 @@ macro_rules! get_hdr {
     }
   }};
 }
-fn matches_if_none_match(header: &str, target: &str) -> bool {
-  fn strip(s: &str) -> &str {
-    let t = trim_http_ows(s);
-    t.strip_prefix("W/").unwrap_or(t)
-  }
-  let target = strip(target);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreconditionOutcome {
+  Proceed,
+  NotModified,
+  PreconditionFailed,
+}
+fn matches_etag_list(header: &str, target: &str, strong: bool) -> bool {
+  let target = trim_http_ows(target);
+  let target_cmp = if strong {
+    bail_if!(target.starts_with("W/") || target.starts_with("w/") || target.len() < 2 || !target.starts_with('"') || !target.ends_with('"'), false);
+    target
+  } else {
+    target.strip_prefix("W/").unwrap_or(target)
+  };
   let check_tok = |raw: &str| {
-    let tok = strip(raw);
-    !tok.is_empty() && tok == target
+    let tok = trim_http_ows(raw);
+    if strong {
+      !tok.is_empty() && !tok.starts_with("W/") && !tok.starts_with("w/") && tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') && tok == target_cmp
+    } else {
+      let tok = tok.strip_prefix("W/").unwrap_or(tok);
+      !tok.is_empty() && tok == target_cmp
+    }
   };
   let (bytes, mut start, mut in_quotes) = (header.as_bytes(), 0usize, false);
   for (i, &b) in bytes.iter().enumerate() {
@@ -127,10 +140,37 @@ fn matches_if_none_match(header: &str, target: &str) -> bool {
   }
   !in_quotes && check_tok(&header[start..])
 }
+pub fn evaluate_preconditions(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>, is_get_or_head: bool) -> PreconditionOutcome {
+  if let Some(im) = get_hdr!(h, IF_MATCH, "if-match") {
+    let t = trim_http_ows(&im);
+    let matched = t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, true));
+    if !matched {
+      return PreconditionOutcome::PreconditionFailed;
+    }
+  } else if let Some(ius) = get_hdr!(h, IF_UNMODIFIED_SINCE, "if-unmodified-since")
+    && let Some(res_time) = mtime_to_system_time(mtime_ms)
+    && httpdate::parse_http_date(trim_http_ows(&ius)).is_ok_and(|ius_time| res_time > ius_time)
+  {
+    return PreconditionOutcome::PreconditionFailed;
+  }
+  if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
+    let t = trim_http_ows(&inm);
+    if t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, false)) {
+      return if is_get_or_head { PreconditionOutcome::NotModified } else { PreconditionOutcome::PreconditionFailed };
+    }
+  } else if is_get_or_head
+    && let Some(ims) = get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since")
+    && let Some(res_time) = mtime_to_system_time(mtime_ms)
+    && httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)
+  {
+    return PreconditionOutcome::NotModified;
+  }
+  PreconditionOutcome::Proceed
+}
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
   if let Some(inm) = get_hdr!(h, IF_NONE_MATCH, "if-none-match") {
     let t = trim_http_ows(&inm);
-    return t == "*" || etag.is_some_and(|e| matches_if_none_match(t, e));
+    return t == "*" || etag.is_some_and(|e| matches_etag_list(t, e, false));
   }
   let (Some(ims), Some(res_time)) = (get_hdr!(h, IF_MODIFIED_SINCE, "if-modified-since"), mtime_to_system_time(mtime_ms)) else { return false };
   httpdate::parse_http_date(trim_http_ows(&ims)).is_ok_and(|ims_time| res_time <= ims_time)

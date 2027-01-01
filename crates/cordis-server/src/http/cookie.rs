@@ -1,8 +1,12 @@
 use crate::{Headers, Res};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use cordis_integrity::symmetric_key::{SYMMETRIC_KEY_LEN, SymmetricKey, SymmetricKeyRing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SameSite {
@@ -115,8 +119,16 @@ const COOKIE_LUT: [u8; 256] = {
 #[inline]
 pub fn format_set_cookie(name: &str, value: &str, opt: &CookieOptions) -> Res<String> {
   let inner = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(value);
+  let nb = name.as_bytes();
+  let prefix_ok = if nb.len() >= 9 && nb[..9].eq_ignore_ascii_case(b"__secure-") {
+    opt.secure
+  } else if nb.len() >= 7 && nb[..7].eq_ignore_ascii_case(b"__host-") {
+    opt.secure && opt.domain.is_none() && opt.path.as_deref() == Some("/")
+  } else {
+    true
+  };
   ensure!(
-    cordis_http::is_valid_http_token(name) && (super::scan_lut_or(inner.as_bytes(), &COOKIE_LUT) & 1) == 0 && !((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure),
+    cordis_http::is_valid_http_token(name) && prefix_ok && (super::scan_lut_or(inner.as_bytes(), &COOKIE_LUT) & 1) == 0 && !((opt.same_site == Some(SameSite::None) || opt.partitioned) && !opt.secure),
     crate::ServerError::internal("invalid cookie")
   );
   let expires = opt.expires.map(|ts| super::format_http_date_buf(ts).ok_or_else(|| crate::ServerError::internal("invalid cookie attribute"))).transpose()?;
@@ -238,6 +250,116 @@ impl SignedCookieJar {
     let signed = sign_cookie_value(&name, &value, &self.ring);
     self.jar = self.jar.add(name, signed, options);
     self
+  }
+
+  pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {
+    self.jar = self.jar.remove(name, options);
+    self
+  }
+
+  #[inline]
+  pub(crate) fn into_jar(self) -> CookieJar {
+    self.jar
+  }
+}
+
+const PRIVATE_COOKIE_KEY_DOMAIN: &[u8] = b"cordis-server:private-cookie-key:v1\0";
+const PRIVATE_COOKIE_AAD_DOMAIN: &[u8] = b"cordis-server:private-cookie:v1\0";
+const PRIVATE_COOKIE_NONCE_LEN: usize = 24;
+const PRIVATE_COOKIE_TAG_LEN: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecryptedCookie {
+  pub value: String,
+  pub rotated: bool,
+}
+
+#[inline]
+fn derive_private_cookie_key(key: &CookieKey) -> Zeroizing<[u8; SYMMETRIC_KEY_LEN]> {
+  Zeroizing::new(*key.keyed_hash(PRIVATE_COOKIE_KEY_DOMAIN).as_bytes())
+}
+
+fn build_private_cookie_aad(name: &str) -> Vec<u8> {
+  let nb = name.as_bytes();
+  let mut aad = Vec::with_capacity(PRIVATE_COOKIE_AAD_DOMAIN.len() + 8 + nb.len());
+  aad.extend_from_slice(PRIVATE_COOKIE_AAD_DOMAIN);
+  aad.extend_from_slice(&(nb.len() as u64).to_le_bytes());
+  aad.extend_from_slice(nb);
+  aad
+}
+
+fn fill_private_cookie_nonce(buf: &mut [u8; PRIVATE_COOKIE_NONCE_LEN]) -> Res<()> {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    getrandom::fill(buf).map_err(|e| crate::ServerError::internal(format!("cookie nonce generation failed: {e}")))
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = buf;
+    Err(crate::ServerError::internal("cookie nonce generation unavailable on wasm32"))
+  }
+}
+
+pub fn encrypt_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Res<String> {
+  let mut nonce_bytes = [0u8; PRIVATE_COOKIE_NONCE_LEN];
+  fill_private_cookie_nonce(&mut nonce_bytes)?;
+  let subkey = derive_private_cookie_key(ring.primary());
+  let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
+  let aad = build_private_cookie_aad(name);
+  let ct = cipher.encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: value.as_bytes(), aad: &aad }).map_err(|_| crate::ServerError::internal("cookie encryption failed"))?;
+  let mut combined = Vec::with_capacity(PRIVATE_COOKIE_NONCE_LEN + ct.len());
+  combined.extend_from_slice(&nonce_bytes);
+  combined.extend_from_slice(&ct);
+  Ok(URL_SAFE_NO_PAD.encode(combined))
+}
+
+pub fn decrypt_cookie_value(name: &str, encrypted: &str, ring: &CookieKeyRing) -> Option<DecryptedCookie> {
+  let raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
+  if raw.len() < PRIVATE_COOKIE_NONCE_LEN + PRIVATE_COOKIE_TAG_LEN {
+    return None;
+  }
+  let (nonce_bytes, ct) = raw.split_at(PRIVATE_COOKIE_NONCE_LEN);
+  let nonce = XNonce::from_slice(nonce_bytes);
+  let aad = build_private_cookie_aad(name);
+  let try_key = |key: &CookieKey| -> Option<String> {
+    let subkey = derive_private_cookie_key(key);
+    let cipher = XChaCha20Poly1305::new(subkey.as_ref().into());
+    let pt = cipher.decrypt(nonce, Payload { msg: ct, aad: &aad }).ok()?;
+    String::from_utf8(pt).ok()
+  };
+  if let Some(value) = try_key(ring.primary()) {
+    return Some(DecryptedCookie { value, rotated: false });
+  }
+  ring.fallbacks().iter().find_map(try_key).map(|value| DecryptedCookie { value, rotated: true })
+}
+
+#[derive(Debug, Clone)]
+pub struct PrivateCookieJar {
+  jar: CookieJar,
+  ring: Arc<CookieKeyRing>,
+}
+
+impl PrivateCookieJar {
+  #[inline]
+  pub fn from_jar(jar: CookieJar, ring: Arc<CookieKeyRing>) -> Self {
+    Self { jar, ring }
+  }
+
+  #[inline]
+  pub fn get_decrypted(&self, name: &str) -> Option<DecryptedCookie> {
+    decrypt_cookie_value(name, self.jar.get(name)?, &self.ring)
+  }
+
+  #[inline]
+  pub fn get(&self, name: &str) -> Option<String> {
+    self.get_decrypted(name).map(|v| v.value)
+  }
+
+  pub fn add(mut self, name: impl Into<String>, value: impl Into<String>, options: CookieOptions) -> Res<Self> {
+    let (name, value) = (name.into(), value.into());
+    let encrypted = encrypt_cookie_value(&name, &value, &self.ring)?;
+    self.jar = self.jar.add(name, encrypted, options);
+    Ok(self)
   }
 
   pub fn remove(mut self, name: impl Into<String>, options: CookieOptions) -> Self {

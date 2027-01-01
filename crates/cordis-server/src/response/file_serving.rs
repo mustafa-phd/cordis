@@ -6,7 +6,7 @@
 //! narrow crate-internal API.
 
 use super::{FinalizedBody, Response};
-use crate::http::{append_vary_accept_encoding, format_http_date_hv, if_range_matches, is_fresh, sanitized_header_value};
+use crate::http::{PreconditionOutcome, append_vary_accept_encoding, evaluate_preconditions, format_http_date_hv, if_range_matches, sanitized_header_value};
 use crate::middleware::static_files::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
 use crate::{Headers, HttpResponseData, NativeBytes, Request, Res, RouteNext, ServerError};
 use bytes::Bytes;
@@ -771,6 +771,7 @@ fn apply_file_common_headers(
 pub(super) struct FileRequest<'a> {
   req_hdrs: Option<&'a Headers>,
   is_head: bool,
+  is_get_or_head: bool,
   pre_buf: [(&'static str, &'static str); 3],
   pre_len: usize,
   inline_limit: usize,
@@ -782,10 +783,17 @@ pub(super) struct FileRequest<'a> {
 
 impl<'a> FileRequest<'a> {
   pub(super) fn new(req: Option<&'a Request>, precompressed: bool, etag: bool, last_modified: bool, accept_ranges: bool, content_type: Option<&'a str>) -> Self {
-    let (req_hdrs, is_head) = req.map_or((None, false), |r| ((!r.headers().is_empty()).then_some(r.headers()), r.method() == "HEAD"));
+    let (req_hdrs, is_head, is_get_or_head) = req.map_or((None, false, true), |r| ((!r.headers().is_empty()).then_some(r.headers()), r.method() == "HEAD", matches!(r.method(), "GET" | "HEAD")));
     let (pre_buf, pre_len) = precompressed.then(|| req_hdrs.and_then(|h| h.get_ntex_joined(&header::ACCEPT_ENCODING)).map(|ae| negotiate_precompressed(&ae))).flatten().unwrap_or(([("", ""); 3], 0));
-    let inline_limit = if is_head || req_hdrs.is_some_and(|h| h.contains_ntex(&header::IF_NONE_MATCH) || h.contains_ntex(&header::IF_MODIFIED_SINCE)) { 0 } else { INLINE_STATIC_LIMIT as usize };
-    Self { req_hdrs, is_head, pre_buf, pre_len, inline_limit, etag, last_modified, accept_ranges, content_type }
+    let inline_limit = if is_head
+      || req_hdrs
+        .is_some_and(|h| h.contains_ntex(&header::IF_NONE_MATCH) || h.contains_ntex(&header::IF_MODIFIED_SINCE) || h.contains_ntex(&header::IF_MATCH) || h.contains_ntex(&header::IF_UNMODIFIED_SINCE))
+    {
+      0
+    } else {
+      INLINE_STATIC_LIMIT as usize
+    };
+    Self { req_hdrs, is_head, is_get_or_head, pre_buf, pre_len, inline_limit, etag, last_modified, accept_ranges, content_type }
   }
 
   #[inline]
@@ -804,10 +812,12 @@ impl<'a> FileRequest<'a> {
     let etag_str = etag_bytes.and_then(|b| std::str::from_utf8(b).ok());
     let etag_hv = etag_bytes.and_then(|b| HeaderValue::from_bytes(b).ok());
     let last_mod = (self.last_modified && s.mtime_ms >= 0).then(|| format_http_date_hv((s.mtime_ms / 1000) as u64)).flatten();
-    if let Some(h) = self.req_hdrs
-      && is_fresh(h, etag_str, self.last_modified.then_some(s.mtime_ms))
-    {
-      return Ok(FileResponseOutcome(FileResponseOutcomeInner::NotModified { etag: etag_hv, last_mod, pre }));
+    if let Some(h) = self.req_hdrs {
+      match evaluate_preconditions(h, etag_str, self.last_modified.then_some(s.mtime_ms), self.is_get_or_head) {
+        PreconditionOutcome::PreconditionFailed => return Ok(FileResponseOutcome(FileResponseOutcomeInner::PreconditionFailed)),
+        PreconditionOutcome::NotModified => return Ok(FileResponseOutcome(FileResponseOutcomeInner::NotModified { etag: etag_hv, last_mod, pre })),
+        PreconditionOutcome::Proceed => {}
+      }
     }
     let range = match self.accept_ranges.then(|| self.req_hdrs.and_then(|h| h.get_ntex_joined(&header::RANGE))).flatten() {
       Some(rh) if self.req_hdrs.is_some_and(|h| if_range_matches(h, etag_str, last_mod.is_some().then_some(s.mtime_ms))) => match parse_single_byte_range(&rh, s.size) {
@@ -826,7 +836,6 @@ impl<'a> FileRequest<'a> {
       }
     };
     Ok(FileResponseOutcome(FileResponseOutcomeInner::Body(Box::new(PreparedFileBody {
-      status: if range.is_some() { 206 } else { 200 },
       content_type: ct_hv,
       content_type_str: ct_str,
       content_length: expected_len,
@@ -841,7 +850,6 @@ impl<'a> FileRequest<'a> {
 }
 
 struct PreparedFileBody {
-  status: u16,
   content_type: HeaderValue,
   content_type_str: Cow<'static, str>,
   content_length: u64,
@@ -855,6 +863,7 @@ struct PreparedFileBody {
 
 enum FileResponseOutcomeInner {
   NotModified { etag: Option<HeaderValue>, last_mod: Option<HeaderValue>, pre: Option<&'static str> },
+  PreconditionFailed,
   RangeNotSatisfiable { total: u64 },
   Body(Box<PreparedFileBody>),
 }
@@ -876,6 +885,9 @@ impl FileResponseOutcome {
           FinalizedBody::Empty,
         );
       }
+      FileResponseOutcomeInner::PreconditionFailed => {
+        res.finish_with(|d| d.set_status(412), FinalizedBody::Empty);
+      }
       FileResponseOutcomeInner::RangeNotSatisfiable { total } => {
         res.finish_with(
           |d| {
@@ -886,7 +898,7 @@ impl FileResponseOutcome {
         );
       }
       FileResponseOutcomeInner::Body(b) => {
-        let PreparedFileBody { status, content_type, content_length, total_size, range, etag, last_mod, pre, opened, .. } = *b;
+        let PreparedFileBody { content_type, content_length, total_size, range, etag, last_mod, pre, opened, .. } = *b;
         let mut cl_buf = [0u8; 20];
         let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(content_length, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
         let mut cr_buf = [0u8; 72];
@@ -906,8 +918,6 @@ impl FileResponseOutcome {
               if let Ok(hv) = HeaderValue::from_bytes(crate::runtime::fmt_stack(format_args!("bytes {a}-{end}/{total_size}"), &mut cr_buf)) {
                 d.headers.set_ntex_header(header::CONTENT_RANGE, hv);
               }
-            } else if status != 200 {
-              d.set_status(status);
             }
             d.headers.set_ntex_header(header::CONTENT_LENGTH, cl_hv);
           },
@@ -979,12 +989,10 @@ impl StaticFileService {
     let spa_fallback = cfg.spa_fallback.as_deref().map(|fb| (fb.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").map(Box::from).collect(), fb.ends_with('/')));
     let mut error_pages = cordis_core::FastMap::default();
     for (&status, path) in &cfg.error_pages {
-      if let Ok(dec) = validate_rel_path(path) {
-        let seg_buf = SegBuf::from_rel_path(&dec);
-        if !seg_buf.as_slice().is_empty() {
-          error_pages.insert(status, seg_buf.as_slice().iter().map(|&s| Box::from(s)).collect());
-        }
-      }
+      let dec = validate_rel_path(path).map_err(|_| ServerError::internal(format!("invalid static error_pages path for status {status}: {path:?}")))?;
+      let seg_buf = SegBuf::from_rel_path(&dec);
+      ensure!(!seg_buf.as_slice().is_empty(), ServerError::internal(format!("empty static error_pages path for status {status}: {path:?}")));
+      error_pages.insert(status, seg_buf.as_slice().iter().map(|&s| Box::from(s)).collect());
     }
     Ok(Self { root_cache, prefix, excludes: GlobMatcher::new(&cfg.exclude), has_excludes, index_segs, extensions, spa_fallback, error_pages, cache_control_hv, custom_headers, cfg })
   }
@@ -1038,6 +1046,7 @@ impl StaticFileService {
     res.finish_with(
       |d| {
         d.set_status(status);
+        self.custom_headers.iter().for_each(|(k, v)| d.headers.set_ntex_header(k.clone(), v.clone()));
         d.headers.set_ntex_header(header::CONTENT_TYPE, ct_hv);
         d.headers.set_ntex_header(header::CONTENT_LENGTH, cl_hv);
       },
