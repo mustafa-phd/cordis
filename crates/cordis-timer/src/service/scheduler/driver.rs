@@ -229,7 +229,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
 }
 
 enum InlineRepeatKind {
-  Serial { due_deadline: Option<Instant>, cron_target: Option<i64>, resched_gen: u64, was_cron_backoff: bool },
+  Serial { replan: Option<(Option<Instant>, Option<i64>)>, resched_gen: u64, was_cron_backoff: bool },
   AllowAll { was_cron_backoff: bool },
   CancelOther { run_gen: u64, resched_gen: u64, was_cron_backoff: bool },
 }
@@ -346,9 +346,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       );
       return;
     }
-    RepeatDispatchMode::Serial { task_fn, due_deadline, cron_target, resched_gen, was_cron_backoff, deferred_spec } => {
-      (task_fn, InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff }, deferred_spec)
-    }
+    RepeatDispatchMode::Serial { task_fn, replan, resched_gen, was_cron_backoff, deferred_spec } => (task_fn, InlineRepeatKind::Serial { replan, resched_gen, was_cron_backoff }, deferred_spec),
     RepeatDispatchMode::AllowAll { task_fn, was_cron_backoff } => (task_fn, InlineRepeatKind::AllowAll { was_cron_backoff }, None),
     RepeatDispatchMode::CancelOtherFresh { task_fn, run_gen, resched_gen, was_cron_backoff } => (task_fn, InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff }, None),
   };
@@ -364,11 +362,14 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
     let (run_number, prev_ms) = state.record_run(fire_times.fire_ms);
     fire_times.prev_ms = prev_ms;
     if state.has_reached_max_runs() {
-      stop_repeat_at_max_runs(&state, shard, !matches!(kind, InlineRepeatKind::Serial { .. }));
+      stop_repeat_at_max_runs(&state, shard, !matches!(kind, InlineRepeatKind::Serial { replan: Some(_), .. }));
       fire_times.next_ms = None;
-    } else if let InlineRepeatKind::Serial { cron_target, .. } = &kind {
-      fire_times.next_ms = deferred_spec
-        .and_then(|spec| spec.next_fire_ms(&state, if is_manual_trigger || is_backfill { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) }));
+    } else if let Some(spec) = deferred_spec {
+      let cron_target = match &kind {
+        InlineRepeatKind::Serial { replan: Some((_, ct)), .. } => *ct,
+        _ => None,
+      };
+      fire_times.next_ms = spec.next_fire_ms(&state, if is_manual_trigger || is_backfill { fire_times.fire_ms } else { cron_target.unwrap_or(fire_times.scheduled_ms).max(fire_times.fire_ms) });
     }
     let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
     let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, is_manual_trigger, is_backfill), fire_times, start);
@@ -386,11 +387,11 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
               shard,
               PendingCancelOther { state, ctx, label, run_number, is_manual_trigger, is_backfill, run_gen, resched_gen, was_cron_backoff, start, timeout_at, start_gen, job_ctx, fut, task_fn },
             ),
-            InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
+            InlineRepeatKind::Serial { replan, resched_gen, was_cron_backoff } => {
               drop(return_repeat_task_locked(&mut lock(&shard.inner), state.id, task_fn));
               spawn_pending_repeat(
                 sched,
-                PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff, job_ctx, fut, kind: Some((due_deadline, cron_target, resched_gen)) },
+                PendingRepeatRun { state, ctx, label, run_number, started_at: start, timeout_at, start_gen, was_cron_backoff, job_ctx, fut, kind: Some((replan, resched_gen)) },
               );
             }
             InlineRepeatKind::AllowAll { was_cron_backoff } => {
@@ -425,8 +426,8 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       let ev = post_allow_all_release_locked(shard, &mut inner, &state, counter).2;
       (ev, dt, true, mf)
     }
-    InlineRepeatKind::Serial { due_deadline, cron_target, resched_gen, was_cron_backoff } => {
-      let ctx = FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok((due_deadline, cron_target)) };
+    InlineRepeatKind::Serial { replan, resched_gen, was_cron_backoff } => {
+      let ctx = FinishRepeatCtx { now: end, now_ms: end_ms, resched_gen, was_cron_backoff, disposition, mode: Ok(replan) };
       let out = finish_repeat_locked(sched, shard, &mut lock(&shard.inner), &state, Some(task_fn), &ctx);
       (out.evicted, out.dropped_task, false, out.misfired)
     }

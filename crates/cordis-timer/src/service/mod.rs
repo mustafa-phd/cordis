@@ -9,9 +9,10 @@ pub use handle::{JobContext, TimerHandle};
 #[doc(hidden)]
 pub use scheduler::__reclaim_test;
 pub use types::{
-  BackfillOutcome, BackfillRequest, DEFAULT_BACKFILL_MAX_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, DrainOutcome, FailurePolicy,
-  JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind,
-  TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
+  BackfillOutcome, BackfillRequest, DEFAULT_BACKFILL_MAX_RUNS, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY,
+  DrainOutcome, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,
+  TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload,
+  TimerVetoEvent, TimerVetoPayload,
 };
 
 use crate::CronSchedule;

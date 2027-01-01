@@ -12,8 +12,10 @@ use std::{fmt, time::Duration};
 
 /// Default fail-closed maximum concurrent in-flight runs for [`OverlapPolicy::AllowAll`] jobs.
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
-/// Default fail-closed maximum queued manual triggers for [`OverlapPolicy::AllowAll`] jobs.
+/// Default fail-closed maximum queued manual triggers for [`OverlapPolicy::AllowAll`] and [`OverlapPolicy::BufferAll`] jobs.
 pub const DEFAULT_MAX_PENDING_TRIGGERS: u32 = 64;
+/// Default fail-closed maximum queued overlapping ticks for [`OverlapPolicy::BufferAll`] jobs.
+pub const DEFAULT_MAX_BUFFERED_RUNS: usize = 64;
 /// Default fail-closed maximum number of occurrences replayed by a single [`TimerHandle::backfill`] request.
 pub const DEFAULT_BACKFILL_MAX_RUNS: usize = 1_000;
 /// Default misfire grace window (`0 ms`, meaning any overrun triggers [`MisfirePolicy`]).
@@ -104,6 +106,7 @@ pub enum OverlapPolicy {
   #[default]
   Skip,
   BufferOne,
+  BufferAll,
   CancelOther,
   AllowAll,
 }
@@ -135,8 +138,10 @@ pub struct JobOptions {
   pub cancel_grace_period: Option<Duration>,
   /// Maximum concurrent in-flight runs permitted for [`OverlapPolicy::AllowAll`] jobs (defaults to [`DEFAULT_MAX_CONCURRENT_RUNS`]).
   pub max_concurrent_runs: Option<usize>,
-  /// Maximum queued manual triggers permitted for [`OverlapPolicy::AllowAll`] jobs (defaults to [`DEFAULT_MAX_PENDING_TRIGGERS`]).
+  /// Maximum queued manual triggers permitted for [`OverlapPolicy::AllowAll`] and [`OverlapPolicy::BufferAll`] jobs (defaults to [`DEFAULT_MAX_PENDING_TRIGGERS`]).
   pub max_pending_triggers: Option<u32>,
+  /// Maximum queued overlapping scheduled ticks permitted for [`OverlapPolicy::BufferAll`] jobs (defaults to [`DEFAULT_MAX_BUFFERED_RUNS`]).
+  pub max_buffered_runs: Option<usize>,
   /// Optional immutable exclusion calendar defining blocked weekdays, holidays, daily blackout windows, maintenance ranges, or cron rules.
   pub exclusion_calendar: Option<Arc<ExclusionCalendar>>,
 }
@@ -169,6 +174,7 @@ impl JobOptions {
     with_cancel_grace_period => cancel_grace_period: Duration,
     with_max_concurrent_runs => max_concurrent_runs: usize,
     with_max_pending_triggers => max_pending_triggers: u32,
+    with_max_buffered_runs => max_buffered_runs: usize,
     with_exclusion_calendar => exclusion_calendar: Arc<ExclusionCalendar>,
     #[cfg(feature = "cron-tz")]
     with_timezone => timezone: CronTimeZone,
@@ -196,6 +202,7 @@ pub struct JobOptionsUpdate {
   pub cancel_grace_period: Option<Option<Duration>>,
   pub max_concurrent_runs: Option<Option<usize>>,
   pub max_pending_triggers: Option<Option<u32>>,
+  pub max_buffered_runs: Option<Option<usize>>,
 }
 impl JobOptionsUpdate {
   pub fn new() -> Self {
@@ -216,6 +223,7 @@ impl JobOptionsUpdate {
     with_cancel_grace_period => cancel_grace_period: Option<Duration>,
     with_max_concurrent_runs => max_concurrent_runs: Option<usize>,
     with_max_pending_triggers => max_pending_triggers: Option<u32>,
+    with_max_buffered_runs => max_buffered_runs: Option<usize>,
   );
   pub(super) fn apply_to(&self, opts: &mut JobOptions) {
     if let Some(cal) = &self.exclusion_calendar {
@@ -260,6 +268,9 @@ impl JobOptionsUpdate {
     if let Some(max) = self.max_pending_triggers {
       opts.max_pending_triggers = max;
     }
+    if let Some(max) = self.max_buffered_runs {
+      opts.max_buffered_runs = max;
+    }
   }
 }
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
@@ -301,8 +312,8 @@ impl fmt::Display for ScheduleError {
       #[cfg(feature = "cron-tz")]
       Self::InvalidTimezone => "invalid timer timezone configuration",
       Self::InvalidFailurePolicy => "invalid timer failure policy configuration",
-      Self::InvalidOverlapPolicy => "invalid timer overlap policy: fixed-delay jobs require serial execution (Skip or BufferOne)",
-      Self::InvalidConcurrencyLimit => "invalid timer concurrency or pending trigger limit: value must be greater than zero",
+      Self::InvalidOverlapPolicy => "invalid timer overlap policy: fixed-delay jobs require serial execution (Skip, BufferOne, or BufferAll)",
+      Self::InvalidConcurrencyLimit => "invalid timer concurrency, buffer, or pending trigger limit: value must be greater than zero",
       Self::InvalidCalendar => "invalid timer exclusion calendar configuration",
       Self::Draining => "timer scheduler is draining and not accepting new jobs",
     })

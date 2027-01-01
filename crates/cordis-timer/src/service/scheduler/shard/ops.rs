@@ -144,10 +144,12 @@ impl ShardInner {
     let Some(job) = self.get_slot_mut(slot) else { return (None, false, None) };
     if let JobBody::Repeat(rb) = &mut job.body {
       rb.buffered_tick = false;
+      rb.buffered_ticks.clear();
       if let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec {
         *ts = NONE_TS;
       }
     }
+    job.sync_pending_work();
     if job.state.is_paused() {
       job.remaining_delay = delay;
       job.rec_flags = REC_FLAG_SAVED_REM;

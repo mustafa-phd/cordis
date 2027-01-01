@@ -7,7 +7,8 @@ use super::{
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock, load_ts};
 use crate::service::types::{
-  BackfillOutcome, BackfillRequest, DEFAULT_MAX_CONCURRENT_RUNS, JobOptionsUpdate, MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule, emit_misfired,
+  BackfillOutcome, BackfillRequest, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, JobOptionsUpdate, MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason,
+  TimerSchedule, emit_misfired,
 };
 use cordis_core::lock::lock;
 use cordis_core::{Context, FastMap};
@@ -82,7 +83,7 @@ pub(in crate::service) struct JobRecord {
 impl JobRecord {
   #[inline]
   pub(super) fn has_pending_work(&self) -> bool {
-    self.pending_triggers > 0 || matches!(&self.body, JobBody::Repeat(rb) if !rb.backfill_queue.is_empty())
+    self.pending_triggers > 0 || matches!(&self.body, JobBody::Repeat(rb) if !rb.backfill_queue.is_empty() || !rb.buffered_ticks.is_empty())
   }
   #[inline]
   pub(super) fn sync_pending_work(&self) {
@@ -96,7 +97,7 @@ impl JobRecord {
           self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
           return counter.load(Ordering::SeqCst) > 0;
         }
-        if rb.active_cancel.is_some() && self.state.has_flag(FLAG_RUNNING) {
+        if (rb.active_cancel.is_some() || self.state.overlap_policy() == OverlapPolicy::BufferAll) && self.state.has_flag(FLAG_RUNNING) {
           self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
           return true;
         }
@@ -304,12 +305,19 @@ impl Shard {
     };
     let new_policy = candidate.overlap.unwrap_or(OverlapPolicy::Skip);
     let new_limit = candidate.max_concurrent_runs.unwrap_or(DEFAULT_MAX_CONCURRENT_RUNS);
+    let new_max_buffered = candidate.max_buffered_runs.unwrap_or(DEFAULT_MAX_BUFFERED_RUNS);
     job.state.write_opts(candidate);
-    if new_policy != OverlapPolicy::BufferOne
-      && let JobBody::Repeat(rb) = &mut job.body
-    {
-      rb.buffered_tick = false;
+    if let JobBody::Repeat(rb) = &mut job.body {
+      if new_policy != OverlapPolicy::BufferOne {
+        rb.buffered_tick = false;
+      }
+      if new_policy != OverlapPolicy::BufferAll {
+        rb.buffered_ticks.clear();
+      } else if rb.buffered_ticks.len() > new_max_buffered {
+        rb.buffered_ticks.truncate(new_max_buffered);
+      }
     }
+    job.sync_pending_work();
     if was_wc != is_now_wc {
       inner.set_slot_wall_clock(self, slot, is_now_wc);
     }
@@ -438,7 +446,7 @@ impl Shard {
           .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
       }
       JobBody::Repeat(rb) => {
-        let keep_rem = (!is_running || job.state.overlap_policy() == OverlapPolicy::AllowAll)
+        let keep_rem = (!is_running || matches!(job.state.overlap_policy(), OverlapPolicy::AllowAll | OverlapPolicy::BufferAll))
           && (matches!(&rb.spec, RepeatSpec::Every(_) | RepeatSpec::FixedDelay(_)) || matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
         (job.remaining_delay, job.rec_flags) = (keep_rem && h_idx != NONE_SLOT)
           .then(|| inner.heap_keys[h_idx as usize].0.saturating_duration_since(now).saturating_add(job.remaining_delay))
@@ -446,9 +454,11 @@ impl Shard {
         rb.logical_deadline = None;
         rb.scheduled_ms = None;
         rb.buffered_tick = false;
+        rb.buffered_ticks.clear();
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
       }
     }
+    job.sync_pending_work();
     (true, h_idx != NONE_SLOT && inner.heap_remove_at(h_idx as usize))
   }
   pub(in crate::service) fn resume_slot_locked(&self, inner: &mut ShardInner, slot: usize, now: Instant, now_ms: i64) -> Option<SlotPlanOutcome> {
@@ -529,6 +539,7 @@ impl Shard {
     };
     if let JobBody::Repeat(rb) = &mut job.body {
       rb.buffered_tick = false;
+      rb.buffered_ticks.clear();
       rb.backfill_queue.clear();
     }
     let (is_now_wc, deferred) = (job.body.is_wall_clock(opts_snap.as_ref()), flags & FLAG_PAUSED != 0 || (job.state.defers_schedule_while_running(flags) && job.heap_index == NONE_SLOT));
@@ -574,7 +585,7 @@ impl Shard {
           let ok = match policy {
             OverlapPolicy::Skip => !is_running && job.pending_triggers == 0,
             OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => job.pending_triggers == 0,
-            OverlapPolicy::AllowAll => {
+            OverlapPolicy::BufferAll | OverlapPolicy::AllowAll => {
               job.pending_triggers < job.state.max_pending_triggers()
                 && !job.state.with_opts(|o| o.max_runs).flatten().is_some_and(|max| job.state.runs().saturating_add(u64::from(job.pending_triggers)) >= max)
             }
@@ -585,6 +596,7 @@ impl Shard {
           job.sync_pending_work();
           match policy {
             OverlapPolicy::Skip | OverlapPolicy::BufferOne => !job.state.is_running(),
+            OverlapPolicy::BufferAll => prev == 0 && !job.state.is_running(),
             OverlapPolicy::CancelOther => true,
             OverlapPolicy::AllowAll => prev == 0 && job.state.allow_all_active().load(Ordering::SeqCst) < job.state.max_concurrent_runs(),
           }
@@ -619,7 +631,7 @@ impl Shard {
       };
       let (mut candidates, mut truncated) = rb.spec.enumerate_window(&job.state, request.start_at_ms, request.end_at_ms, request.max_runs).ok_or(ScheduleError::UnsupportedReschedule)?;
       if let Some(max) = job.state.with_opts(|o| o.max_runs).flatten() {
-        let used = job.state.runs().saturating_add(u64::from(job.pending_triggers)).saturating_add(rb.backfill_queue.len() as u64);
+        let used = job.state.runs().saturating_add(u64::from(job.pending_triggers)).saturating_add(rb.backfill_queue.len() as u64).saturating_add(rb.buffered_ticks.len() as u64);
         let remaining = usize::try_from(max.saturating_sub(used)).unwrap_or(usize::MAX);
         if remaining < candidates.len() {
           candidates.truncate(remaining);
@@ -631,7 +643,7 @@ impl Shard {
       }
       let policy = request.overlap.unwrap_or_else(|| job.state.overlap_policy());
       let is_running = job.state.is_running();
-      let has_queued = job.pending_triggers > 0 || !rb.backfill_queue.is_empty();
+      let has_queued = job.pending_triggers > 0 || !rb.backfill_queue.is_empty() || !rb.buffered_ticks.is_empty();
       let skipped = match policy {
         OverlapPolicy::Skip => {
           if is_running || has_queued {
@@ -663,7 +675,7 @@ impl Shard {
           }
           0
         }
-        OverlapPolicy::AllowAll => 0,
+        OverlapPolicy::BufferAll | OverlapPolicy::AllowAll => 0,
       };
       let should_enqueue = !candidates.is_empty();
       let was_empty = !has_queued;
@@ -674,7 +686,7 @@ impl Shard {
       should_enqueue.then(|| job.sync_pending_work());
       let push_to_worklist = should_enqueue
         && match policy {
-          OverlapPolicy::Skip | OverlapPolicy::BufferOne => !is_running && was_empty,
+          OverlapPolicy::Skip | OverlapPolicy::BufferOne | OverlapPolicy::BufferAll => !is_running && was_empty,
           OverlapPolicy::CancelOther => !is_running || active_cancel_some,
           OverlapPolicy::AllowAll => was_empty && job.state.allow_all_active().load(Ordering::SeqCst) < job.state.max_concurrent_runs(),
         };
