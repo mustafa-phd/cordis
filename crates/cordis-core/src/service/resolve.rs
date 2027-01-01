@@ -155,13 +155,12 @@ impl ServiceRegistryInner {
   }
   #[inline]
   pub(crate) fn lookup_slot(&self, name: &str, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<BindingChain> {
-    let ov = (self.override_count.load(Ordering::Acquire) != 0).then(|| self.lookup_override_in_realm(check_ctx, name, realm)).flatten();
-    if let Some(ref ov) = ov
-      && ov.check.is_some_and(|c| !c(ov.value.as_ref(), check_ctx))
+    if self.override_count.load(Ordering::Acquire) != 0
+      && let Some(ov) = self.lookup_override_in_realm(check_ctx, name, realm)
     {
-      return None;
+      return (ov.check.is_none_or(|c| c(ov.value.as_ref(), check_ctx)) && (!strict || ov.binding.ctx.fiber().is_ready())).then(|| BindingChain::single(ov.binding));
     }
-    let base = self
+    self
       .resolve_named_slot(
         check_ctx,
         NamedSlotLookup { shard_idx: self.shard_idx(hash_str_const(name), realm), name, realm, allow_unmaterialized_lazy: true },
@@ -173,11 +172,7 @@ impl ServiceRegistryInner {
       )
       .ok()
       .flatten()
-      .flatten();
-    if base.is_some() {
-      return base;
-    }
-    ov.filter(|ov| !strict || ov.binding.ctx.fiber().is_ready()).map(|ov| BindingChain::single(ov.binding))
+      .flatten()
   }
   #[inline(always)]
   fn with_typed_entry<const LOAD_VER: bool, Ctx, R>(&self, si: usize, tid: TypeId, realm: RealmId, ctx: Ctx, f: impl FnOnce(&TypedEntry, u64, Ctx) -> Result<R, Ctx>) -> Result<R, Ctx> {

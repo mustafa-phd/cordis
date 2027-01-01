@@ -5445,3 +5445,127 @@ fn all_of_conjunction_soundness_revalidates_transformed_variants() {
   assert_eq!(non_idem_ok.resolve(&cfg_val!("42")).unwrap(), cfg_val!(43));
   assert_compiled_parity(&non_idem_ok, &[cfg_val!("42")]);
 }
+
+#[test]
+fn dependent_schema_reval_preserves_transformed_fields() {
+  let parse_pos_int = SchemaType::string()
+    .try_transform(|v, _| match v {
+      ConfigValue::String(s) => s.trim().parse::<i64>().ok().map(ConfigValue::Int),
+      _ => None,
+    })
+    .refine(|v| v.as_i64().is_some_and(|n| n > 0), "must be positive");
+  let strip_prefix = s_str().starts_with("pre_").transform(|v| ConfigValue::String(v.as_str().unwrap().strip_prefix("pre_").unwrap().to_owned()));
+
+  // 1. Type-changing & non-idempotent field transforms + dependent_schema with .strip() (full reval branch).
+  let strip_dep = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("tag", strip_prefix.clone())
+    .required_field("flag", SchemaType::boolean())
+    .lenient()
+    .dependent_schema("flag", SchemaType::object().required_field("a", s_int()).required_field("tag", s_str()).required_field("flag", SchemaType::boolean()).strip().build())
+    .build();
+  let strip_in = cfg_val!({ "a" => "5", "tag" => "pre_ok", "flag" => true, "extra" => 1 });
+  assert!(strip_dep.validate(&strip_in).is_ok());
+  assert_eq!(strip_dep.resolve(&strip_in).unwrap(), cfg_val!({ "a" => 5, "tag" => "ok", "flag" => true }));
+  assert_compiled_parity(&strip_dep, &[strip_in]);
+
+  // 2. Key-reordering dependent_schema (full reval branch via key order mismatch).
+  let reorder_dep = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema(
+      "flag",
+      SchemaType::object().lenient().build().transform(|v| {
+        let mut entries = v.as_object_ref().unwrap().as_slice().to_vec();
+        entries.reverse();
+        ConfigValue::Object(cordis_spec::ConfigObject::from_entries(entries))
+      }),
+    )
+    .build();
+  let reorder_in = cfg_val!({ "a" => "7", "flag" => true });
+  assert!(reorder_dep.validate(&reorder_in).is_ok());
+  assert_eq!(reorder_dep.resolve(&reorder_in).unwrap(), cfg_val!({ "flag" => true, "a" => 7 }));
+  assert_compiled_parity(&reorder_dep, &[reorder_in]);
+
+  // 3. Field-mutating dependent_schema (incremental branch): valid post-transform value passes, invalid post-transform fails.
+  let mutate_ok = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("a", s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 4))).build())
+    .build();
+  let mutate_in = cfg_val!({ "a" => "5", "flag" => true });
+  assert!(mutate_ok.validate(&mutate_in).is_ok());
+  assert_eq!(mutate_ok.resolve(&mutate_in).unwrap(), cfg_val!({ "a" => 9, "flag" => true }));
+  assert_compiled_parity(&mutate_ok, std::slice::from_ref(&mutate_in));
+
+  let mutate_bad = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema("flag", SchemaType::object().lenient().optional_field("a", s_int().transform(|_| ConfigValue::Int(-1))).build())
+    .build();
+  assert_eq!(mutate_bad.validate(&mutate_in).unwrap_err().code, SchemaErrorCode::Custom);
+  assert_eq!(mutate_bad.resolve(&mutate_in).unwrap_err().code, SchemaErrorCode::Custom);
+  assert_compiled_parity(&mutate_bad, std::slice::from_ref(&mutate_in));
+
+  // 4. dependent_schema removing a required field via .strip() (during resolve) or .transform() (both validate & resolve) fails with MissingRequired.
+  let drop_req_strip = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema("flag", SchemaType::object().required_field("flag", SchemaType::boolean()).strip().build())
+    .build();
+  assert!(drop_req_strip.validate(&mutate_in).is_ok());
+  assert_eq!(drop_req_strip.resolve(&mutate_in).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_compiled_parity(&drop_req_strip, std::slice::from_ref(&mutate_in));
+
+  let drop_req_tf = SchemaType::object()
+    .required_field("a", parse_pos_int.clone())
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema("flag", SchemaType::object().lenient().build().transform(|_| cfg_val!({ "flag" => true })))
+    .build();
+  assert_eq!(drop_req_tf.validate(&mutate_in).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_eq!(drop_req_tf.resolve(&mutate_in).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_compiled_parity(&drop_req_tf, std::slice::from_ref(&mutate_in));
+
+  // 5. dependent_schema injecting an unknown field on strict outer object still fails with UnknownField.
+  let inject_unknown = SchemaType::object()
+    .required_field("a", parse_pos_int)
+    .required_field("flag", SchemaType::boolean())
+    .dependent_schema("flag", SchemaType::object().lenient().field_with_default("ghost", s_int(), cfg_val!(1)).build())
+    .build();
+  assert!(inject_unknown.validate(&mutate_in).is_ok());
+  assert_eq!(inject_unknown.resolve(&mutate_in).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_compiled_parity(&inject_unknown, &[mutate_in]);
+}
+
+#[test]
+fn all_of_one_of_reval_enforces_exclusivity() {
+  let one_of_tf = SchemaType::from(SchemaKind::OneOf {
+    variants: vec![s_ir(Some(0), Some(10)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 1)).refine(|v| v.as_i64().is_some_and(|n| n <= 25), "must be <= 25"), s_ir(Some(10), Some(30))],
+  });
+
+  // 1. Later AllOf branch moves transformed value into overlap of both OneOf variants -> OneOfAmbiguous.
+  let ambiguous = SchemaType::all_of([one_of_tf.clone(), s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 18))]);
+  assert_eq!(ambiguous.validate(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+  assert_eq!(ambiguous.resolve(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+  assert_compiled_parity(&ambiguous, &[cfg_val!(1)]);
+
+  // 2. Later AllOf branch keeps value matching exactly one OneOf variant -> Ok.
+  let unique = SchemaType::all_of([one_of_tf.clone(), s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 2))]);
+  assert!(unique.validate(&cfg_val!(1)).is_ok());
+  assert_eq!(unique.resolve(&cfg_val!(1)).unwrap(), cfg_val!(4));
+  assert_compiled_parity(&unique, &[cfg_val!(1)]);
+
+  // 3. Later AllOf branch moves value outside all OneOf variants -> UnionNoMatch.
+  let no_match = SchemaType::all_of([one_of_tf, s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 50))]);
+  assert_eq!(no_match.validate(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_eq!(no_match.resolve(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::UnionNoMatch);
+  assert_compiled_parity(&no_match, &[cfg_val!(1)]);
+
+  // 4. Non-exclusive AnyOf still allows matching multiple variants after later AllOf transform.
+  let any_of_tf =
+    SchemaType::union([s_ir(Some(0), Some(10)).transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 1)).refine(|v| v.as_i64().is_some_and(|n| n <= 25), "must be <= 25"), s_ir(Some(10), Some(30))]);
+  let any_ok = SchemaType::all_of([any_of_tf, s_int().transform(|v| ConfigValue::Int(v.as_i64().unwrap() + 18))]);
+  assert!(any_ok.validate(&cfg_val!(1)).is_ok());
+  assert_eq!(any_ok.resolve(&cfg_val!(1)).unwrap(), cfg_val!(20));
+  assert_compiled_parity(&any_ok, &[cfg_val!(1)]);
+}
