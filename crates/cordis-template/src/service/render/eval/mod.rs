@@ -28,9 +28,14 @@ const STR_CMP_CHUNK: usize = 64;
 static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
 #[inline(always)]
+pub(super) fn fmt_i64_str(v: i64, buf: &mut [u8; 21]) -> Option<&str> {
+  std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, buf)).ok()
+}
+
+#[inline(always)]
 pub(super) fn push_i64_str(out: &mut String, v: i64) {
   let mut buf = [0u8; 21];
-  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, &mut buf)) {
+  if let Some(s) = fmt_i64_str(v, &mut buf) {
     out.push_str(s);
   }
 }

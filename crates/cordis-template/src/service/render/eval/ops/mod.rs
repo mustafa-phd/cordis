@@ -98,7 +98,7 @@ impl<'b, 'a> Eval<'b, 'a> {
   where
     'a: 'p,
   {
-    let mut st = StraightLine { prog, pool: prog.pool(), env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+    let mut st = StraightLine::new(prog, env, self.ctx.host_lookup(), self.budget, &mut out.buf, &mut self.tag_has_nonce);
     exec_straight_line(ops, &mut st)
   }
   #[inline]

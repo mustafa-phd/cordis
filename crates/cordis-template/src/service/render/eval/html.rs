@@ -1,6 +1,7 @@
 use super::{
   STR_CMP_CHUNK, SlotVal, VmBudget,
   expr::{FastVal, FmtVal, fast_field, push_budgeted_str, write_compound_value},
+  fmt_i64_str,
 };
 use crate::{
   error::{SourceSpan, TemplateError},
@@ -36,19 +37,24 @@ fn write_escaped_slow(affix: (&str, &str), s: &str, precharged: usize, out: &mut
 }
 
 #[inline(always)]
+fn try_write_optimistic(max_out: usize, precharged: usize, budget: &mut VmBudget, buf: &mut String, fast: impl FnOnce(&mut String)) -> bool {
+  if max_out <= budget.alloc_remaining.saturating_add(precharged) && max_out <= budget.output_remaining {
+    let before = buf.len();
+    fast(buf);
+    let written = buf.len() - before;
+    budget.alloc_remaining = budget.alloc_remaining.saturating_sub(written.saturating_sub(precharged));
+    budget.sub_output_unchecked(written);
+    true
+  } else {
+    false
+  }
+}
+
+#[inline(always)]
 fn write_optimistic_charged(
   max_out: usize, precharged: usize, out: &mut HtmlOut<'_>, fast: impl FnOnce(&mut String), slow: impl FnOnce(&mut HtmlOut<'_>) -> Result<(), TemplateError>,
 ) -> Result<(), TemplateError> {
-  if max_out <= out.budget.alloc_remaining.saturating_add(precharged) && max_out <= out.budget.output_remaining {
-    let before = out.buf.len();
-    fast(out.buf);
-    let written = out.buf.len() - before;
-    out.budget.alloc_remaining = out.budget.alloc_remaining.saturating_sub(written.saturating_sub(precharged));
-    out.budget.sub_output_unchecked(written);
-    Ok(())
-  } else {
-    slow(out)
-  }
+  if try_write_optimistic(max_out, precharged, out.budget, out.buf, fast) { Ok(()) } else { slow(out) }
 }
 
 #[inline(always)]
@@ -143,6 +149,17 @@ pub(super) fn write_str_ctx<const FAST: bool>(s: &str, out: &mut HtmlOut<'_>, ct
 }
 
 #[inline(always)]
+pub(super) fn push_maybe_quoted(buf: &mut String, s: &str, quote: bool) {
+  if quote {
+    buf.push('"');
+  }
+  buf.push_str(s);
+  if quote {
+    buf.push('"');
+  }
+}
+
+#[inline(always)]
 pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
   let need = s.len() + usize::from(quote) * 2;
   if need > out.budget.alloc_remaining {
@@ -153,13 +170,7 @@ pub(super) fn write_raw_charged(s: &str, quote: bool, out: &mut HtmlOut<'_>) -> 
   }
   out.budget.alloc_remaining -= need;
   out.budget.sub_output_unchecked(need);
-  if quote {
-    out.buf.push('"');
-  }
-  out.buf.push_str(s);
-  if quote {
-    out.buf.push('"');
-  }
+  push_maybe_quoted(out.buf, s, quote);
   Ok(())
 }
 
@@ -171,7 +182,7 @@ pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> R
 #[inline(always)]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
   let mut buf = [0u8; 21];
-  let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut buf)) else { return Ok(()) };
+  let Some(s) = fmt_i64_str(n, &mut buf) else { return Ok(()) };
   write_raw_charged(s, ctx == Some(EscapeContext::AttrUnquoted), out)
 }
 
@@ -200,6 +211,10 @@ fn push_escaped_budgeted<const ATTR: bool>(buf: &mut String, s: &str, budget: &m
   if s.is_empty() {
     return Ok(());
   }
+  let esc = if ATTR { write_escaped_attr } else { write_escaped_text };
+  if try_write_optimistic(s.len().saturating_mul(6), 0, budget, buf, |b| esc(s, b)) {
+    return Ok(());
+  }
   if s.len() > budget.alloc_remaining {
     return budget.charge_alloc(s.len(), sp);
   }
@@ -207,11 +222,7 @@ fn push_escaped_budgeted<const ATTR: bool>(buf: &mut String, s: &str, budget: &m
     return budget.charge_output(s.len(), sp);
   }
   let before = buf.len();
-  if ATTR {
-    write_escaped_attr(s, buf);
-  } else {
-    write_escaped_text(s, buf);
-  }
+  esc(s, buf);
   let written = buf.len() - before;
   budget.charge_alloc(written, sp).and_then(|()| budget.charge_output(written, sp)).inspect_err(|_| buf.truncate(before))
 }
@@ -273,7 +284,7 @@ pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &
     FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, out),
     FmtVal::Scalar(s) => s,
     FmtVal::Int(n) => {
-      let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut num)) else { return Ok(()) };
+      let Some(s) = fmt_i64_str(n, &mut num) else { return Ok(()) };
       s
     }
     FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, out),
