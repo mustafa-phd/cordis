@@ -656,3 +656,91 @@ async fn server_intercept_route_overrides_public_url_and_options_204() {
   assert!(raw_resp.starts_with("HTTP/1.1 200"));
   dispose(&ctx3).await;
 }
+
+#[cfg(feature = "forwarded")]
+#[tokio::test]
+async fn forwarded_first_falls_back_to_x_forwarded_when_forwarded_has_no_trusted_hops() {
+  let loopback_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+  let trust_loopback = || TrustProxyConfig::Ranges(vec!["loopback".into()]);
+  let inspect = |srv: &Server, ctx: &cordis_core::Context| {
+    get_sync(srv, ctx, "/who", |req, res| {
+      let ip = req.client_ip().map_or_else(String::new, |ip| ip.to_string());
+      let ips = req.ips().into_iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+      let h1 = req.host().unwrap_or("");
+      let h2 = req.host().unwrap_or("");
+      assert_eq!(h1, h2);
+      res.text(format!("{ip}|{}|{h1}|{ips}", req.scheme()));
+      Ok(())
+    });
+  };
+
+  let (ctx, srv) = start_with(|c| {
+    c.trust_proxy = trust_loopback();
+    c.forwarded_headers = ForwardedHeaderPolicy::ForwardedFirst;
+  })
+  .await;
+  inspect(&srv, &ctx);
+
+  for bad_fwd in ["x", "for=unknown", "for=198.51.100.1;host=\"unclosed"] {
+    let r = srv
+      .inject(
+        Request::get("/who")
+          .with_remote_ip(loopback_ip)
+          .with_header("host", "internal.local")
+          .with_header("forwarded", bad_fwd)
+          .with_header("x-forwarded-for", "203.0.113.5")
+          .with_header("x-forwarded-proto", "https")
+          .with_header("x-forwarded-host", "app.example.com"),
+      )
+      .await;
+    assert_eq!(body_text(r.body), "203.0.113.5|https|app.example.com|203.0.113.5", "expected X-Forwarded-* fallback for Forwarded: {bad_fwd}");
+  }
+
+  // Valid Forwarded `for=` hop without `proto`/`host` must NEVER mix with X-Forwarded-Proto/Host.
+  let no_mix = srv
+    .inject(
+      Request::get("/who")
+        .with_remote_ip(loopback_ip)
+        .with_header("host", "internal.local")
+        .with_header("forwarded", "for=198.51.100.1")
+        .with_header("x-forwarded-for", "203.0.113.5")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "evil.example"),
+    )
+    .await;
+  assert_eq!(body_text(no_mix.body), "198.51.100.1|http|internal.local|198.51.100.1");
+
+  // Valid quoted escaped host in Forwarded still works across repeated host() calls (cached_forwarded path).
+  let quoted = srv
+    .inject(
+      Request::get("/who")
+        .with_remote_ip(loopback_ip)
+        .with_header("host", "internal.local")
+        .with_header("forwarded", "for=198.51.100.1;proto=https;host=\"a\\.b.example\"")
+        .with_header("x-forwarded-host", "evil.example"),
+    )
+    .await;
+  assert_eq!(body_text(quoted.body), "198.51.100.1|https|a.b.example|198.51.100.1");
+  dispose(&ctx).await;
+
+  // ForwardedOnly must still never read X-Forwarded-*.
+  let (ctx_only, srv_only) = start_with(|c| {
+    c.trust_proxy = trust_loopback();
+    c.forwarded_headers = ForwardedHeaderPolicy::ForwardedOnly;
+  })
+  .await;
+  inspect(&srv_only, &ctx_only);
+  let r_only = srv_only
+    .inject(
+      Request::get("/who")
+        .with_remote_ip(loopback_ip)
+        .with_header("host", "internal.local")
+        .with_header("forwarded", "x")
+        .with_header("x-forwarded-for", "203.0.113.5")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "app.example.com"),
+    )
+    .await;
+  assert_eq!(body_text(r_only.body), "127.0.0.1|http|internal.local|");
+  dispose(&ctx_only).await;
+}

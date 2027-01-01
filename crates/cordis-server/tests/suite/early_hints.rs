@@ -1,4 +1,6 @@
-use crate::common::{connect_loopback, dispose, start_h2_server, start_with, timed};
+#[cfg(feature = "tls")]
+use crate::common::start_h2_server;
+use crate::common::{connect_loopback, dispose, start_with, timed};
 use cordis_core::Context;
 use cordis_server::{Request, Server, ServerConfig};
 use std::sync::Arc;

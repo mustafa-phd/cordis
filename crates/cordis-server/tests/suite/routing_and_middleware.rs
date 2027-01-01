@@ -6302,3 +6302,156 @@ async fn acl_per_route_override_still_blocks_disallowed_hosts_on_non_matching_ro
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn server_request_event_wraps_downstream_dispatch_in_onion_order() {
+  let (ctx, srv) = start_no_comp().await;
+  let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let push = |l: &Arc<std::sync::Mutex<Vec<&'static str>>>, s: &'static str| l.lock().unwrap().push(s);
+
+  let (l_req, l_pre, l_mw, l_route, l_fb, l_send) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
+  let _req_hook = on_cascade::<ServerRequestEvent, _, _>(&ctx, move |p, next| {
+    let l_req = Arc::clone(&l_req);
+    async move {
+      if p.req.header("x-short-unfinalized").is_some() {
+        push(&l_req, "req:short");
+        return Ok(Ok(()));
+      }
+      push(&l_req, "req:before");
+      let out = next().await;
+      match out {
+        Ok(Ok(())) => {
+          let st = p.res.status_code();
+          p.res.set_header("x-after-status", st.to_string());
+          p.res.set_header("x-wrapped", "yes");
+          push(&l_req, "req:after");
+          Ok(Ok(()))
+        }
+        Ok(Err(err)) => {
+          push(&l_req, "req:err");
+          if p.req.header("x-recover").is_some() {
+            p.res.status(200).set_header("x-recovered", "1").text("recovered");
+            Ok(Ok(()))
+          } else {
+            let err = match err {
+              ServerError::Http(e) => e.with_header("x-saw-err", "1").into(),
+              other => other,
+            };
+            Ok(Err(err))
+          }
+        }
+        Err(e) => Err(e),
+      }
+    }
+  });
+
+  srv
+    .pre_handler(&ctx, move |_, _| {
+      let l_pre = Arc::clone(&l_pre);
+      async move {
+        push(&l_pre, "pre");
+        Ok(None)
+      }
+    })
+    .unwrap();
+  srv
+    .wrap(&ctx, move |_, _, next| {
+      let l_mw = Arc::clone(&l_mw);
+      async move {
+        push(&l_mw, "mw:before");
+        let r = next.run().await;
+        push(&l_mw, "mw:after");
+        r
+      }
+    })
+    .unwrap();
+  srv
+    .on_send(&ctx, move |_, res| {
+      let l_send = Arc::clone(&l_send);
+      async move {
+        push(&l_send, "on_send");
+        res.with_headers(|h| {
+          if h.get("x-wrapped") == Some("yes") {
+            h.set_str("x-on-send", "saw-wrap");
+          }
+        });
+        Ok(())
+      }
+    })
+    .unwrap();
+  get_sync(&srv, &ctx, "/ok", move |_, res| {
+    push(&l_route, "route");
+    res.status(201).text("created");
+    Ok(())
+  });
+  get_sync(&srv, &ctx, "/fail", |_, _| Err(HttpError::new(500, Some("boom")).into()));
+  srv
+    .fallback_async(&ctx, move |_, res| {
+      let l_fb = Arc::clone(&l_fb);
+      async move {
+        push(&l_fb, "fallback");
+        res.status(404).text("fb");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // 1. Strict onion order + post-next() status inspection and header mutation (live HTTP + inject).
+  let live = send_get(&srv, "/ok").await;
+  assert_eq!((live.status, live.text().as_str()), (201, "created"));
+  assert_eq!(live.header("x-after-status").as_deref(), Some("201"));
+  assert_eq!(live.header("x-wrapped").as_deref(), Some("yes"));
+  assert_eq!(live.header("x-on-send").as_deref(), Some("saw-wrap"));
+  assert_eq!(*log.lock().unwrap(), vec!["req:before", "pre", "mw:before", "route", "mw:after", "req:after", "on_send"]);
+
+  log.lock().unwrap().clear();
+  let inj = srv.inject(Request::get("/ok")).await;
+  assert_eq!(inj.status, 201);
+  assert_eq!((inj.headers.get("x-after-status"), inj.headers.get("x-wrapped"), inj.headers.get("x-on-send")), (Some("201"), Some("yes"), Some("saw-wrap")));
+  assert_eq!(inj.into_text().await.unwrap(), "created");
+  assert_eq!(*log.lock().unwrap(), vec!["req:before", "pre", "mw:before", "route", "mw:after", "req:after", "on_send"]);
+
+  // 2. Omitting next().await without finalizing p.res skips pre-handlers, middlewares, routes, and fallbacks while running on_send.
+  log.lock().unwrap().clear();
+  let sc = srv.inject(Request::get("/missing").with_header("x-short-unfinalized", "1")).await;
+  assert_eq!((sc.status, sc.into_text().await.unwrap().as_str()), (200, ""));
+  assert_eq!(*log.lock().unwrap(), vec!["req:short", "on_send"]);
+
+  // 3. Error catch & propagation vs recovery via ServerRequestEvent.
+  log.lock().unwrap().clear();
+  let err_prop = send_get(&srv, "/fail").await;
+  assert_eq!((err_prop.status, err_prop.header("x-saw-err").as_deref()), (500, Some("1")));
+  assert_eq!(*log.lock().unwrap(), vec!["req:before", "pre", "mw:before", "mw:after", "req:err", "on_send"]);
+
+  log.lock().unwrap().clear();
+  let err_rec = send_get_hdr(&srv, "/fail", "x-recover", "1").await;
+  assert_eq!((err_rec.status, err_rec.text().as_str(), err_rec.header("x-recovered").as_deref()), (200, "recovered", Some("1")));
+  assert_eq!(*log.lock().unwrap(), vec!["req:before", "pre", "mw:before", "mw:after", "req:err", "on_send"]);
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_request_event_pauses_deadline_for_route_timeout_override_without_global_hooks() {
+  let (ctx, srv) = in_mem(ServerConfig { request_timeout_ms: 40, ..no_comp_cfg() });
+  let (entered, release) = gate();
+  let _hook = on_cascade::<ServerRequestEvent, _, _>(&ctx, |p, next| async move {
+    let out = next().await;
+    if matches!(out, Ok(Ok(()))) {
+      p.res.set_header("x-after-override", "1");
+    }
+    out
+  });
+  gated_route(&srv, &ctx, "/unlimited", RouteOptions::new().with_timeout_ms(0), Arc::clone(&entered), Arc::clone(&release), "ok-after-pause");
+
+  let srv_c = srv.clone();
+  let task = tokio::spawn(async move { srv_c.inject(Request::get("/unlimited")).await });
+  timed(entered.notified(), "unlimited route did not start").await;
+  tokio::time::advance(Duration::from_millis(100)).await;
+  assert!(!task.is_finished(), "route timeout override must pause outer ServerRequestEvent deadline");
+  release.notify_one();
+  let resp = timed(task, "unlimited route completion").await.unwrap();
+  assert_eq!((resp.status, resp.headers.get("x-after-override")), (200, Some("1")));
+  assert_eq!(resp.into_text().await.unwrap(), "ok-after-pause");
+  dispose(&ctx).await;
+}

@@ -1,5 +1,4 @@
 use crate::common::*;
-#[cfg(feature = "compression")]
 use bytes::Bytes;
 #[cfg(all(feature = "compression", feature = "json"))]
 use cordis_server::Json;

@@ -263,12 +263,13 @@ pub(super) async fn execute_http_pipeline_guarded(
   let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
   let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new_with_early_hints(early_hints), false);
   let has_global = state.flags.has_global_hooks.load(Ordering::Acquire);
-  let mut dl = if has_global && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
+  let has_req_hooks = state.ctx.has_hooks_of::<ServerRequestEvent>();
+  let mut dl = if (has_global || has_req_hooks) && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
     RequestDeadline::from_ms(state.config.request_timeout_ms, true)
   } else {
     RequestDeadline { timeout_ms: state.config.request_timeout_ms, base: None, state: None }
   };
-  let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran, has_global, &mut dl)).catch_unwind().await {
+  let err = match AssertUnwindSafe(dispatch_http_request(state, snap, &req, &res, &mut on_send_ran, (has_global, has_req_hooks), &mut dl)).catch_unwind().await {
     Ok(Ok(())) => None,
     Ok(Err(e)) => Some(e),
     Err(p) => Some(ServerError::internal(format!("handler panicked: {}", panic_message(&*p)))),
@@ -654,24 +655,8 @@ pub(super) fn step_global_mw(c: Arc<GlobalMwChain>, idx: usize) -> RouteOut {
   }
 }
 
-async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, has_global: bool, dl: &mut RequestDeadline) -> Res {
-  #[cfg(feature = "acl")]
-  if state.ctx.has_hooks_of::<crate::middleware::acl::ServerHostCheckEvent>() {
-    let check = EntryHostCheck {
-      state: Arc::clone(state),
-      snap: Arc::clone(snap),
-      req: req.clone(),
-      is_options_star: req.method().as_bytes() == b"OPTIONS" && req.path() == "*",
-      has_route_host_acl: has_route_host_acl(state),
-    };
-    if state.ctx.bail::<crate::middleware::acl::ServerHostCheckEvent, bool>(&check).ok() == Some(Some(true)) {
-      return Err(ServerError::not_found("Not Found"));
-    }
-  }
-  if state.ctx.has_hooks_of::<ServerRequestEvent>() {
-    let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-    with_dl(dl, async { state.ctx.cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(std::future::ready(Ok(Ok(()))))).await.map_err(ServerError::from)? }).await?;
-  }
+#[inline]
+async fn dispatch_after_request_event(state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, has_global: bool, dl: &mut RequestDeadline) -> Res {
   if !has_global {
     if !res.is_finalized()
       && let Some(data) = dispatch_route_and_fallbacks(state, snap, req, res, dl).await?
@@ -695,9 +680,45 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
       res.apply_data(data);
     }
   }
-  if !hooks.on_send.is_empty() {
+  Ok(())
+}
+
+async fn dispatch_http_request(
+  state: &Arc<ServerState>, snap: &Arc<DispatchSnapshot>, req: &Request, res: &Response, on_send_ran: &mut bool, (has_global, has_req_hooks): (bool, bool), dl: &mut RequestDeadline,
+) -> Res {
+  #[cfg(feature = "acl")]
+  if state.ctx.has_hooks_of::<crate::middleware::acl::ServerHostCheckEvent>() {
+    let check = EntryHostCheck {
+      state: Arc::clone(state),
+      snap: Arc::clone(snap),
+      req: req.clone(),
+      is_options_star: req.method().as_bytes() == b"OPTIONS" && req.path() == "*",
+      has_route_host_acl: has_route_host_acl(state),
+    };
+    if state.ctx.bail::<crate::middleware::acl::ServerHostCheckEvent, bool>(&check).ok() == Some(Some(true)) {
+      return Err(ServerError::not_found("Not Found"));
+    }
+  }
+  if has_req_hooks {
+    if dl.timeout_ms > 0 && dl.base.is_none() {
+      dl.base = Some(Instant::now() + Duration::from_millis(dl.timeout_ms));
+    }
+    let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
+    let (st, sn, rq, rs, mut sub_dl) = (Arc::clone(state), Arc::clone(snap), req.clone(), res.clone(), dl.clone());
+    with_dl(dl, async {
+      state
+        .ctx
+        .cascade_async::<ServerRequestEvent, _>(payload, move || Box::pin(async move { Ok(dispatch_after_request_event(&st, &sn, &rq, &rs, has_global, &mut sub_dl).await) }) as BoxFuture<'static, _>)
+        .await
+        .map_err(ServerError::from)?
+    })
+    .await?;
+  } else {
+    dispatch_after_request_event(state, snap, req, res, has_global, dl).await?;
+  }
+  if has_global && !snap.global_hooks.on_send.is_empty() {
     *on_send_ran = true;
-    with_dl(dl, run_on_send_hooks(&hooks.on_send, req, res)).await?;
+    with_dl(dl, run_on_send_hooks(&snap.global_hooks.on_send, req, res)).await?;
   }
   Ok(())
 }
