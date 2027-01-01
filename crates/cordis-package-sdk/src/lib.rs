@@ -86,7 +86,8 @@ pub mod prelude {
   #[cfg(feature = "json")]
   pub use crate::wasi_http::Json;
   pub use crate::wasi_http::{
-    HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Params, Request, Response, Router, Scheme, StreamingHttpHandler, StreamingRequest, StreamingResponse,
+    ExtractError, FromRequest, HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Next, Params, Postcard, Request, Response, Router, Scheme, StreamingHttpHandler,
+    StreamingRequest, StreamingResponse,
   };
   pub use crate::{
     ConfigEncoding, ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,

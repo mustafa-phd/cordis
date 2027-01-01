@@ -1872,4 +1872,21 @@ fn wasi_http_interop_utf8_headers_and_authority_form_uris() {
   let schemeless_std = std_http::Request::try_from(schemeless_req.clone()).expect("scheme-less authority Request -> http::Request");
   assert_eq!(schemeless_std.uri(), "service.internal:8080");
   assert_eq!(Request::try_from(schemeless_std).expect("round-trip scheme-less authority"), schemeless_req);
+
+  // 4. Partial URI with authority and non-empty path/query but no explicit scheme defaults to `http`.
+  let partial_req = Request::get("/v1/items?page=2&sort=asc").authority("api.example.com:8080");
+  let partial_std = std_http::Request::try_from(partial_req).expect("authority+path without scheme -> http::Request");
+  assert_eq!(partial_std.uri(), "http://api.example.com:8080/v1/items?page=2&sort=asc");
+  assert_eq!(partial_std.uri().scheme(), Some(&std_http::uri::Scheme::HTTP));
+  assert_eq!(partial_std.uri().authority().map(|a| a.as_str()), Some("api.example.com:8080"));
+  assert_eq!(partial_std.uri().path_and_query().map(|pq| pq.as_str()), Some("/v1/items?page=2&sort=asc"));
+  let partial_back = Request::try_from(partial_std).expect("round-trip partial URI");
+  assert_eq!((partial_back.scheme_ref(), partial_back.authority_str(), partial_back.path_with_query()), (Some(&Scheme::Http), Some("api.example.com:8080"), "/v1/items?page=2&sort=asc"));
+
+  let partial_root = Request::post("/").authority("service.internal");
+  let partial_root_std = std_http::Request::try_from(partial_root).expect("authority+/ without scheme -> http::Request");
+  assert_eq!(partial_root_std.uri(), "http://service.internal/");
+
+  // Invalid authority still fails cleanly even on partial URIs.
+  assert!(matches!(std_http::Request::try_from(Request::get("/v1").authority("bad host")), Err(HttpError::Other(_))));
 }
