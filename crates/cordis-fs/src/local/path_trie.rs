@@ -40,11 +40,6 @@ impl<V> PathTrie<V> {
     self.free.clear();
   }
 
-  #[cfg(target_os = "linux")]
-  pub(in crate::local) fn is_empty(&self) -> bool {
-    self.nodes[0].value.is_none() && self.nodes[0].children.is_empty()
-  }
-
   fn alloc(&mut self) -> usize {
     if let Some(idx) = self.free.pop() {
       self.nodes[idx].children.clear();
@@ -199,21 +194,6 @@ impl<V> PathTrie<V> {
   }
 
   #[cfg(target_os = "linux")]
-  pub(in crate::local) fn take(&mut self, path: &Path) -> Option<V> {
-    let mut cur = 0usize;
-    let mut trail = Vec::new();
-    for comp in path.components() {
-      let key = comp.as_os_str();
-      let &next = self.nodes[cur].children.get(key)?;
-      trail.push((cur, key, next));
-      cur = next;
-    }
-    let val = self.nodes[cur].value.take()?;
-    self.prune(trail);
-    Some(val)
-  }
-
-  #[cfg(target_os = "linux")]
   pub(in crate::local) fn has_overlap(&self, path: &Path) -> bool {
     let mut cur = 0usize;
     for comp in path.components() {
@@ -247,6 +227,45 @@ impl<V> PathTrie<V> {
       stack.extend(self.nodes[idx].children.drain().map(|(_, child)| child));
       self.free.push(idx);
     }
+    self.prune(trail);
+  }
+
+  #[cfg(target_os = "linux")]
+  fn drain_except_rec(&mut self, idx: usize, cur_path: &mut std::path::PathBuf, is_root: bool, skip_subtree: &mut impl FnMut(&Path) -> bool, on_value: &mut impl FnMut(V)) -> bool {
+    if !is_root && skip_subtree(cur_path) {
+      return false;
+    }
+    if let Some(v) = self.nodes[idx].value.take() {
+      on_value(v);
+    }
+    let mut children = std::mem::take(&mut self.nodes[idx].children);
+    children.retain(|k, &mut child| {
+      cur_path.push(k);
+      let empty = self.drain_except_rec(child, cur_path, false, skip_subtree, on_value);
+      cur_path.pop();
+      if empty {
+        self.free.push(child);
+        false
+      } else {
+        true
+      }
+    });
+    self.nodes[idx].children = children;
+    self.nodes[idx].value.is_none() && self.nodes[idx].children.is_empty()
+  }
+
+  #[cfg(target_os = "linux")]
+  pub(in crate::local) fn drain_subtree_except(&mut self, prefix: &Path, mut skip_subtree: impl FnMut(&Path) -> bool, mut on_value: impl FnMut(V)) {
+    let mut cur = 0usize;
+    let mut trail = Vec::new();
+    for comp in prefix.components() {
+      let key = comp.as_os_str();
+      let Some(&next) = self.nodes[cur].children.get(key) else { return };
+      trail.push((cur, key, next));
+      cur = next;
+    }
+    let mut cur_path = prefix.to_path_buf();
+    self.drain_except_rec(cur, &mut cur_path, true, &mut skip_subtree, &mut on_value);
     self.prune(trail);
   }
 }

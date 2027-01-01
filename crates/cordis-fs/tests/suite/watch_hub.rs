@@ -1511,3 +1511,78 @@ async fn memory_fs_paired_rename_events_match_local_fs_scope_filter_and_policy_r
     w_pol.dispose();
   }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_pending_queue_pruned_on_unwatch_downgrade_and_subtree_removal() {
+  let _test_guard = watch_hub_lock().write().await;
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  let dir = TempDir::new_canonical("fs-hub-pending-prune");
+  dir.create_dir("outer/keep_nested/sub");
+  dir.create_dir("outer/removed_branch");
+  dir.create_dir("sibling");
+
+  let outer_url = dir_url(&dir, "outer/");
+  let nested_url = dir_url(&dir, "outer/keep_nested/");
+  let sibling_url = dir_url(&dir, "sibling/");
+
+  let mut w_nested = WatchHarness::start_exclusive(&fs, &nested_url, WatchOptions { debounce_ms: Some(5), recursive: true, ..Default::default() }).await;
+  let mut w_sibling = WatchHarness::start_exclusive(&fs, &sibling_url, WatchOptions { debounce_ms: Some(5), recursive: true, ..Default::default() }).await;
+  let baseline_wd = count_inotify_watches();
+
+  // 1. Unwatch + subtree removal while worker is paused prunes pending subdirs while preserving nested recursive watch.
+  let w_outer = WatchHarness::start_exclusive(&fs, &outer_url, WatchOptions { debounce_ms: Some(5), recursive: true, ..Default::default() }).await;
+  let pauser = HubWorkerPauser::start("fs-hub-pending-prune-pause-1").await;
+  for i in 0..30 {
+    dir.create_dir(format!("outer/prune_me/d{i}"));
+  }
+  for i in 0..10 {
+    dir.create_dir(format!("outer/keep_nested/sub/k{i}"));
+  }
+  for i in 0..20 {
+    dir.create_dir(format!("outer/removed_branch/r{i}"));
+  }
+  std::fs::remove_dir_all(dir.join("outer/removed_branch")).unwrap();
+  w_outer.dispose();
+  pauser.resume();
+  pauser.dispose();
+
+  // Wait for k9 directory creation to be processed and nested k0..k9 watches to be installed.
+  w_nested.expect(WatchEventKind::CreateDir, "/outer/keep_nested/sub/k9/").await;
+  crate::common::wait_until("nested k0..k9 watched", || async { count_inotify_watches() >= baseline_wd + 10 }).await;
+
+  dir.write_file("outer/keep_nested/sub/k9/ok.txt", "nested");
+  w_nested.expect(WatchEventKind::Create, "/outer/keep_nested/sub/k9/ok.txt").await;
+  dir.write_file("sibling/alive.txt", "ok");
+  w_sibling.expect(WatchEventKind::Create, "/sibling/alive.txt").await;
+
+  let wd_after_unwatch = count_inotify_watches();
+  // Only the 10 new k0..k9 dirs under keep_nested should remain watched (not the 30 prune_me or 20 removed_branch dirs).
+  assert!(wd_after_unwatch <= baseline_wd + 15, "pending queue was not pruned on unwatch/subtree removal (baseline={baseline_wd}, after={wd_after_unwatch})");
+
+  // 2. Downgrade (recursive -> non-recursive) prunes pending subdirs while preserving root non-recursive & nested recursive watches.
+  let mut w_outer_nr = WatchHarness::start_exclusive(&fs, &outer_url, WatchOptions { debounce_ms: Some(5), recursive: false, ..Default::default() }).await;
+  let w_outer_rec = WatchHarness::start_exclusive(&fs, &outer_url, WatchOptions { debounce_ms: Some(5), recursive: true, ..Default::default() }).await;
+  let pauser2 = HubWorkerPauser::start("fs-hub-pending-prune-pause-2").await;
+  for i in 0..30 {
+    dir.create_dir(format!("outer/downgrade_burst/d{i}"));
+  }
+  w_outer_rec.dispose();
+  pauser2.resume();
+  pauser2.dispose();
+
+  WatchHarness::start_exclusive(&fs, &outer_url, WatchOptions { debounce_ms: Some(5), recursive: false, ..Default::default() }).await.dispose();
+  let wd_after_downgrade = count_inotify_watches();
+  assert!(wd_after_downgrade <= wd_after_unwatch + 5, "pending queue was not pruned on downgrade (before={wd_after_unwatch}, after={wd_after_downgrade})");
+
+  dir.write_file("outer/top_after_downgrade.txt", "top");
+  w_outer_nr.expect(WatchEventKind::Create, "/outer/top_after_downgrade.txt").await;
+  dir.write_file("outer/keep_nested/sub/k0/still_ok.txt", "nested");
+  w_nested.expect(WatchEventKind::Create, "/outer/keep_nested/sub/k0/still_ok.txt").await;
+
+  w_outer_nr.dispose();
+  w_nested.dispose();
+  w_sibling.dispose();
+  wait_for_watcher_threads(0).await;
+}

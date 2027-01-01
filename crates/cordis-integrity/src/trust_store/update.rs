@@ -287,6 +287,10 @@ impl TrustStore {
       for pattern in &d.path_patterns {
         h.update_len_prefixed(pattern.as_bytes());
       }
+      h.update(&(d.path_hash_prefixes.len() as u64).to_le_bytes());
+      for prefix in &d.path_hash_prefixes {
+        h.update_len_prefixed(prefix.as_bytes());
+      }
     }
     h.finalize()
   }

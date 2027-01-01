@@ -33,11 +33,24 @@ impl<'de> serde::de::DeserializeSeed<'de> for PathPatternSeed<'_> {
   }
 }
 #[derive(Clone, Copy)]
+struct PathHashPrefixSeed<'a>(Option<&'a ErrorSlot>);
+impl<'de> serde::de::DeserializeSeed<'de> for PathHashPrefixSeed<'_> {
+  type Value = String;
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
+    let prefix = bounded_str_seed(PathDelegation::MAX_HASH_PREFIX_BYTES, "path delegation hash prefix bytes", Some("path delegation hash prefix cannot be empty"), self.0).deserialize(d)?;
+    let normalized = slot_check(self.0, normalize_hash_prefix(&prefix))?;
+    if normalized.as_ref() != prefix.as_str() {
+      return slot_check(self.0, Err(ser_err(format!("non-canonical path delegation hash prefix {prefix:?}"))));
+    }
+    Ok(prefix)
+  }
+}
+#[derive(Clone, Copy)]
 struct PathDelegationSeed<'a>(Option<&'a ErrorSlot>);
 impl_seq_seed!(
   PathDelegationSeed<'_> => PathDelegation,
   expecting: "trust store path delegation",
-  de: |s, d| d.deserialize_tuple(5, s),
+  de: |s, d| d.deserialize_tuple(6, s),
   visit_seq: |s, seq| {
     let name = seq
       .next_element_seed(bounded_str_seed(PathDelegation::MAX_NAME_BYTES, "path delegation name bytes", Some("path delegation name cannot be empty"), s.0))?
@@ -56,8 +69,11 @@ impl_seq_seed!(
     let path_patterns = seq
       .next_element_seed(bounded_seq_seed(PathDelegation::MAX_PATTERNS, "path delegation patterns", s.0, PathPatternSeed(s.0)))?
       .ok_or_else(|| de::Error::invalid_length(3, &s))?;
-    let terminating: bool = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &s))?;
-    let delegation = PathDelegation { name, roles, key_ids, path_patterns, terminating };
+    let path_hash_prefixes = seq
+      .next_element_seed(bounded_seq_seed(PathDelegation::MAX_HASH_PREFIXES, "path delegation hash prefixes", s.0, PathHashPrefixSeed(s.0)))?
+      .ok_or_else(|| de::Error::invalid_length(4, &s))?;
+    let terminating: bool = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(5, &s))?;
+    let delegation = PathDelegation { name, roles, key_ids, path_patterns, path_hash_prefixes, terminating };
     slot_check(s.0, delegation.validate_canonical())?;
     Ok(delegation)
   }
@@ -141,7 +157,9 @@ impl Serialize for TrustStore {
       self.version,
       IterSeq(self.metas.len(), || self.metas.iter().map(|m| m.roles().bits())),
       IterSeq(self.signer_names.len(), || self.signer_names.iter().map(|(id, name)| (id, name.as_str()))),
-      IterSeq(self.delegations.len(), || self.delegations.iter().map(|d| (d.name.as_str(), d.roles.bits(), d.key_ids.as_slice(), d.path_patterns.as_slice(), d.terminating))),
+      IterSeq(self.delegations.len(), || {
+        self.delegations.iter().map(|d| (d.name.as_str(), d.roles.bits(), d.key_ids.as_slice(), d.path_patterns.as_slice(), d.path_hash_prefixes.as_slice(), d.terminating))
+      }),
     )
       .serialize(s)
   }

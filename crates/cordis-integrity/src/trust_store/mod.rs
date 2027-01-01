@@ -7,7 +7,7 @@ use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed
 use crate::fxhash::FxHashSet;
 use crate::hash::Blake3Hash;
 use crate::pqc::{C2spKeyType, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
-use delegation::{normalize_path_pattern, normalize_target_path, validate_delegation_name};
+use delegation::{normalize_hash_prefix, normalize_path_pattern, normalize_target_path, validate_delegation_name};
 use serde_wire::{TrustStoreSeed, TrustStoreUpdateSeed};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -499,25 +499,42 @@ impl TrustStore {
     if self.delegations.is_empty() {
       return Ok(pk);
     }
-    let mut has_role_delegations = false;
+    let req = required.bits();
+    let mut has_delegation: u8 = 0;
+    let mut authorized: u8 = 0;
+    let mut target_hash_hex: Option<[u8; 64]> = None;
     for rule in &self.delegations {
-      if !rule.roles.contains(required) {
+      let overlap = rule.roles.bits() & req;
+      if overlap == 0 {
         continue;
       }
-      has_role_delegations = true;
-      if rule.matches_normalized_path(&normalized) {
+      has_delegation |= overlap;
+      let undecided = overlap & !authorized;
+      if undecided == 0 {
+        continue;
+      }
+      let matched = if rule.uses_hash_prefixes() {
+        let hex_buf = target_hash_hex.get_or_insert_with(|| {
+          let digest = crate::hash::blake3_hash(normalized.as_bytes());
+          crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes())
+        });
+        let hex_str = core::str::from_utf8(hex_buf).unwrap_or("");
+        rule.matches_normalized_path_with_hash(&normalized, Some(hex_str))
+      } else {
+        rule.matches_normalized_path(&normalized)
+      };
+      if matched {
         if rule.authorizes_key(id) {
-          return Ok(pk);
-        }
-        if rule.terminating {
+          authorized |= undecided;
+        } else if rule.terminating {
           return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() });
         }
       }
     }
-    if !has_role_delegations {
-      return Ok(pk);
+    if (has_delegation & !authorized) != 0 {
+      return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() });
     }
-    Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() })
+    Ok(pk)
   }
   pub fn delegations(&self) -> &[PathDelegation] {
     &self.delegations
