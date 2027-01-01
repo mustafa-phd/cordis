@@ -225,3 +225,53 @@ pub fn inspect_wasm_component(path: Option<&Path>, bytes: &[u8], check_link: boo
 
   Ok(WasmComponentInspection { size_bytes: bytes.len(), digest, world, imports, exports, inferred_capabilities, link_check })
 }
+
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+pub(super) fn find_exported_handle_fn(engine: &wasmtime::Engine, component: &WasmComponent, matches_iface: fn(&str) -> bool) -> Option<(String, wasmtime::component::ComponentExportIndex)> {
+  component.component_type().exports(engine).find_map(|(name, _)| {
+    if !matches_iface(name) {
+      return None;
+    }
+    let iface_idx = component.get_export_index(None, name)?;
+    let handle_idx = component.get_export_index(Some(&iface_idx), "handle")?;
+    Some((name.to_owned(), handle_idx))
+  })
+}
+
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+pub(super) struct IncomingHandlerPre<Params, Results> {
+  instance_pre: wasmtime::component::InstancePre<super::store::WasmStoreState>,
+  handle_index: wasmtime::component::ComponentExportIndex,
+  _marker: std::marker::PhantomData<fn(Params) -> Results>,
+}
+
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+impl<Params, Results> IncomingHandlerPre<Params, Results>
+where
+  Params: wasmtime::component::ComponentNamedList + wasmtime::component::Lower,
+  Results: wasmtime::component::ComponentNamedList + wasmtime::component::Lift,
+{
+  pub(super) fn new(instance_pre: wasmtime::component::InstancePre<super::store::WasmStoreState>, handle_index: wasmtime::component::ComponentExportIndex) -> Self {
+    Self { instance_pre, handle_index, _marker: std::marker::PhantomData }
+  }
+  pub(super) async fn instantiate_async(&self, store: &mut wasmtime::Store<super::store::WasmStoreState>) -> wasmtime::Result<IncomingHandler<Params, Results>> {
+    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
+    Ok(IncomingHandler { handle: instance.get_typed_func::<Params, Results>(&mut *store, &self.handle_index)? })
+  }
+}
+
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+pub(super) struct IncomingHandler<Params, Results> {
+  handle: wasmtime::component::TypedFunc<Params, Results>,
+}
+
+#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+impl<Params, Results> IncomingHandler<Params, Results>
+where
+  Params: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
+  Results: wasmtime::component::ComponentNamedList + wasmtime::component::Lift + Send + Sync + 'static,
+{
+  pub(super) async fn call(&self, store: &mut wasmtime::Store<super::store::WasmStoreState>, params: Params) -> wasmtime::Result<Results> {
+    self.handle.call_async(store, params).await
+  }
+}

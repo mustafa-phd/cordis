@@ -62,8 +62,11 @@ pub struct WasmStoreState {
   pub(super) allow_monotonic_clock: bool,
   pub(super) allow_random: bool,
   pub(super) wasi_transient_resources: WasiTransientResourceTracker,
+  pub(super) dep_instances: Vec<wasmtime::component::Instance>,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(super) host_heap_budget: HostHeapBudget,
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  lowering_reservation: Option<HostHeapReservation>,
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http: wasi_http::WasiHttpHostState,
   #[cfg(feature = "wasi-http")]
@@ -271,12 +274,15 @@ impl WasmStoreState {
       allow_monotonic_clock: wp.allow_monotonic_clock,
       allow_random: wp.allow_random,
       wasi_transient_resources: WasiTransientResourceTracker::default(),
+      dep_instances: Vec::new(),
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
       wasi_http_tasks: wasi_http::WasiHttpTaskTracker::new(host_heap_budget.clone(), limits.max_wasi_http_resources.clamp(1, limits.max_wasi_resources.max(1))),
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       host_heap_budget,
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      lowering_reservation: None,
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
       #[cfg(feature = "wasi-cloud")]
@@ -362,6 +368,11 @@ impl WasmStoreState {
   #[inline]
   pub(super) fn host_heap_used_bytes(&self) -> usize {
     self.host_heap_budget.used()
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  #[inline]
+  pub(super) fn retain_lowering_reservation(&mut self, reservation: HostHeapReservation) {
+    self.lowering_reservation = Some(reservation);
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
@@ -475,6 +486,10 @@ impl WasmStoreState {
     Ok(())
   }
   pub(super) fn reset_transient_wasi_state(&mut self) {
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+    {
+      self.lowering_reservation = None;
+    }
     let active = self.wasi_transient_resources.is_active();
     if active {
       self.wasi_transient_resources.reset_pollables(&mut self.wasi_table);
@@ -651,6 +666,10 @@ pub(super) fn reconcile_wasi_fuel(store: &mut StoreContextMut<'_, WasmStoreState
 }
 #[inline]
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  {
+    store.data_mut().lowering_reservation = None;
+  }
   reconcile_wasi_fuel(store)?;
   let state = store.data();
   let next_calls = state.host_calls_used.load(Ordering::Relaxed).saturating_add(1);

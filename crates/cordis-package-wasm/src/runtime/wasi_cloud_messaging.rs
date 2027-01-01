@@ -10,7 +10,7 @@ use crate::stores::{
   validate_messaging_topic,
 };
 use tokio::sync::mpsc;
-use wasmtime::component::{ComponentExportIndex, InstancePre, Linker, Resource, ResourceType, TypedFunc, WasmList, WasmStr};
+use wasmtime::component::{ComponentExportIndex, Linker, Resource, ResourceType, WasmList, WasmStr};
 
 const HOST_HEAP_BUDGET_ERR: &str = "WASI messaging host heap budget exceeded";
 const NO_BROKER_ERR: &str = "messaging broker is not attached";
@@ -164,38 +164,15 @@ pub(super) fn push_incoming_message(state: &mut WasmStoreState, message: BrokerM
 }
 
 pub(super) fn find_incoming_handler_export(engine: &wasmtime::Engine, component: &wasmtime::component::Component) -> Option<(String, ComponentExportIndex)> {
-  component.component_type().exports(engine).find_map(|(name, _)| {
-    if !super::inspect::is_wasi_messaging_incoming_handler(name) {
-      return None;
-    }
-    let iface_idx = component.get_export_index(None, name)?;
-    let handle_idx = component.get_export_index(Some(&iface_idx), "handle")?;
-    Some((name.to_owned(), handle_idx))
-  })
+  super::inspect::find_exported_handle_fn(engine, component, super::inspect::is_wasi_messaging_incoming_handler)
 }
 
-pub(super) struct WasiMessagingHandlerPre {
-  instance_pre: InstancePre<WasmStoreState>,
-  handle_index: ComponentExportIndex,
-}
-
-impl WasiMessagingHandlerPre {
-  pub(super) fn new(instance_pre: InstancePre<WasmStoreState>, handle_index: ComponentExportIndex) -> Self {
-    Self { instance_pre, handle_index }
-  }
-  pub(super) async fn instantiate_async(&self, store: &mut wasmtime::Store<WasmStoreState>) -> wasmtime::Result<WasiMessagingHandler> {
-    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
-    Ok(WasiMessagingHandler { handle: instance.get_typed_func::<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>(&mut *store, &self.handle_index)? })
-  }
-}
-
-pub(super) struct WasiMessagingHandler {
-  handle: TypedFunc<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>,
-}
+pub(super) type WasiMessagingHandlerPre = super::inspect::IncomingHandlerPre<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>;
+pub(super) type WasiMessagingHandler = super::inspect::IncomingHandler<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>;
 
 impl WasiMessagingHandler {
   pub(super) async fn call_handle(&self, store: &mut wasmtime::Store<WasmStoreState>, msg: Resource<WasiMessagingMessage>) -> wasmtime::Result<Result<(), WitMsgErr>> {
-    let (res,) = self.handle.call_async(store, (msg,)).await?;
+    let (res,) = self.call(store, (msg,)).await?;
     Ok(res)
   }
 }

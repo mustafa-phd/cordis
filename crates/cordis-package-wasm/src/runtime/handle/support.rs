@@ -24,6 +24,10 @@ pub(in crate::runtime) enum PluginPre {
   #[cfg(feature = "wasi-cloud")]
   WasiMessagingHandler(super::super::wasi_cloud_messaging::WasiMessagingHandlerPre),
   WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre<WasmStoreState>),
+  Composed {
+    deps: Vec<wasmtime::component::InstancePre<WasmStoreState>>,
+    root: Box<PluginPre>,
+  },
 }
 impl PluginPre {
   pub(in crate::runtime) fn world(&self) -> WasmComponentWorld {
@@ -34,6 +38,7 @@ impl PluginPre {
       #[cfg(feature = "wasi-cloud")]
       Self::WasiMessagingHandler(_) => WasmComponentWorld::WasiMessagingHandler,
       Self::WasiCliCommand(_) => WasmComponentWorld::WasiCliCommand,
+      Self::Composed { root, .. } => root.world(),
     }
   }
   pub(in crate::runtime) async fn instantiate_async(&self, store: &mut Store<WasmStoreState>) -> wasmtime::Result<LiveBindings> {
@@ -44,6 +49,14 @@ impl PluginPre {
       #[cfg(feature = "wasi-cloud")]
       Self::WasiMessagingHandler(pre) => Ok(LiveBindings::WasiMessagingHandler(pre.instantiate_async(store).await?)),
       Self::WasiCliCommand(pre) => Ok(LiveBindings::WasiCliCommand(pre.instantiate_async(store).await?)),
+      Self::Composed { deps, root } => {
+        store.data_mut().dep_instances.clear();
+        for dep_pre in deps {
+          let inst = dep_pre.instantiate_async(&mut *store).await?;
+          store.data_mut().dep_instances.push(inst);
+        }
+        Box::pin(root.instantiate_async(store)).await
+      }
     }
   }
 }

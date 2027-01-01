@@ -191,6 +191,52 @@ pub(super) struct QuotaTotals {
   pub(super) objects: usize,
 }
 
+#[derive(Default)]
+pub(super) struct QuotaLedger {
+  next_generation: u64,
+  pub(super) total_bytes: u64,
+  pub(super) total_in_flight_bytes: u64,
+  pub(super) total_objects: usize,
+  pub(super) in_flight_streams: usize,
+}
+
+impl QuotaLedger {
+  pub(super) fn alloc_generation(&mut self) -> u64 {
+    let generation = self.next_generation.max(1);
+    self.next_generation = generation.saturating_add(1);
+    generation
+  }
+  pub(super) fn totals(&self) -> QuotaTotals {
+    QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
+  }
+  pub(super) fn check_stream_limit(&self, quotas: &BlobQuotaConfig) -> Result<(), String> {
+    if self.in_flight_streams >= quotas.max_in_flight_streams {
+      return Err(format!("blob store in-flight write stream limit ({}) exceeded", quotas.max_in_flight_streams));
+    }
+    Ok(())
+  }
+  pub(super) fn add_in_flight_bytes(&mut self, delta: u64) {
+    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
+  }
+  pub(super) fn sub_in_flight_bytes(&mut self, bytes: u64) {
+    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
+  }
+  pub(super) fn release_stream(&mut self, bytes: u64) {
+    self.sub_in_flight_bytes(bytes);
+    self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
+  }
+  pub(super) fn record_put(&mut self, old_len: u64, new_len: u64, is_new: bool) {
+    if is_new {
+      self.total_objects = self.total_objects.saturating_add(1);
+    }
+    self.total_bytes = self.total_bytes.saturating_sub(old_len).saturating_add(new_len);
+  }
+  pub(super) fn record_delete(&mut self, removed_bytes: u64, removed_objects: usize) {
+    self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    self.total_objects = self.total_objects.saturating_sub(removed_objects);
+  }
+}
+
 pub(super) fn check_object_size(quotas: &BlobQuotaConfig, object: &str, len: u64) -> Result<(), String> {
   if len > quotas.max_object_bytes {
     return Err(format!("blob object \"{object}\" ({len} bytes) exceeds max_object_bytes ({})", quotas.max_object_bytes));

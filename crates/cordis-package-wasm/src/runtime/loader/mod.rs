@@ -1,6 +1,7 @@
 mod compile;
 mod component;
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
+use super::composition::{WasmComponentDependency, compile_composed_pre, composition_cache_key};
 use super::engine::{
   ComponentSpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_provenance_suffix, has_wasm_sig_suffix,
   instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
@@ -53,9 +54,13 @@ fn next_trust_store_gen() -> u64 {
 fn merge_validity_windows(a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> (Option<u64>, Option<u64>) {
   (a.0.map_or(b.0, |x| Some(b.0.map_or(x, |y| x.max(y)))), a.1.map_or(b.1, |x| Some(b.1.map_or(x, |y| x.min(y)))))
 }
-fn compile_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes: &[u8]) -> wasmtime::Result<PluginPre> {
-  let comp = WasmComponent::new(engine, bytes)?;
-  instantiate_plugin_pre(linker, &comp)
+fn compile_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes: &[u8], deps: &[WasmComponentDependency]) -> wasmtime::Result<PluginPre> {
+  if deps.is_empty() {
+    let comp = WasmComponent::new(engine, bytes)?;
+    instantiate_plugin_pre(linker, &comp)
+  } else {
+    compile_composed_pre(engine, linker, bytes, deps)
+  }
 }
 fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: &WasmResourceLimits) -> WasmWasiPolicy {
   policy.clamp_to(
@@ -152,6 +157,7 @@ pub struct WasmPluginLoader {
   component_cache: Arc<Mutex<LruCache<Blake3Hash, CachedCompiledPlugin>>>,
   in_flight: InFlightCompileMap,
   tick_epoch: Arc<AtomicU64>,
+  dependencies: Arc<[WasmComponentDependency]>,
 }
 /// Source artifact passed to [`WasmPluginLoader::compile`].
 #[derive(Debug, Clone)]
@@ -292,7 +298,23 @@ impl WasmPluginLoader {
       component_cache: Arc::new(Mutex::new(LruCache::with_capacity(cap))),
       in_flight: Arc::default(),
       tick_epoch: built.tick_epoch,
+      dependencies: Arc::from([]),
     })
+  }
+  /// Registers a local/configured WASM dependency component whose exported WIT interfaces
+  /// can be imported by components compiled through this loader.
+  pub fn with_dependency(mut self, dep: WasmComponentDependency) -> Self {
+    let mut next = self.dependencies.to_vec();
+    next.push(dep);
+    self.dependencies = Arc::from(next);
+    self
+  }
+  /// Registers multiple WASM dependency components for component-to-component composition.
+  pub fn with_dependencies(mut self, deps: impl IntoIterator<Item = WasmComponentDependency>) -> Self {
+    let mut next = self.dependencies.to_vec();
+    next.extend(deps);
+    self.dependencies = Arc::from(next);
+    self
   }
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
     self.fs_root = Some(Arc::from(validate_fs_root(&root.into())?));

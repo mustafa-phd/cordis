@@ -94,40 +94,17 @@ macro_rules! wasi_http_field_ops {
 }
 
 pub(in super::super) fn find_incoming_handler_export(engine: &wasmtime::Engine, component: &wasmtime::component::Component) -> Option<(String, wasmtime::component::ComponentExportIndex)> {
-  component.component_type().exports(engine).find_map(|(name, _)| {
-    if !super::super::inspect::is_wasi_http_incoming_handler(name) {
-      return None;
-    }
-    let iface_idx = component.get_export_index(None, name)?;
-    let handle_idx = component.get_export_index(Some(&iface_idx), "handle")?;
-    Some((name.to_owned(), handle_idx))
-  })
+  super::super::inspect::find_exported_handle_fn(engine, component, super::super::inspect::is_wasi_http_incoming_handler)
 }
 
-pub(in super::super) struct WasiHttpProxyPre {
-  instance_pre: wasmtime::component::InstancePre<WasmStoreState>,
-  handle_index: wasmtime::component::ComponentExportIndex,
-}
-
-impl WasiHttpProxyPre {
-  pub(in super::super) fn new(instance_pre: wasmtime::component::InstancePre<WasmStoreState>, handle_index: wasmtime::component::ComponentExportIndex) -> Self {
-    Self { instance_pre, handle_index }
-  }
-  pub(in super::super) async fn instantiate_async(&self, store: &mut wasmtime::Store<WasmStoreState>) -> wasmtime::Result<WasiHttpProxy> {
-    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
-    Ok(WasiHttpProxy { handle: instance.get_typed_func::<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>(&mut *store, &self.handle_index)? })
-  }
-}
-
-pub(in super::super) struct WasiHttpProxy {
-  handle: wasmtime::component::TypedFunc<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>,
-}
+pub(in super::super) type WasiHttpProxyPre = super::super::inspect::IncomingHandlerPre<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>;
+pub(in super::super) type WasiHttpProxy = super::super::inspect::IncomingHandler<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>;
 
 impl WasiHttpProxy {
   pub(in super::super) async fn call_handle(
     &self, store: &mut wasmtime::Store<WasmStoreState>, req: Resource<WasiHttpIncomingRequest>, out: Resource<WasiHttpResponseOutparam>,
   ) -> wasmtime::Result<()> {
-    self.handle.call_async(store, (req, out)).await
+    self.call(store, (req, out)).await
   }
 }
 

@@ -1,5 +1,5 @@
 use super::{
-  BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
+  BlobBackend, BlobContainerMetadata, BlobObjectId, BlobObjectMetadata, BlobQuotaConfig, BlobReadStream, BlobWriteStream, QuotaLedger, QuotaTotals, check_in_flight_quotas, check_move_dest_quotas,
   check_object_size, check_put_quotas, now_unix_secs, resolve_inclusive_range,
 };
 use cordis_core::lock::{read, write};
@@ -23,11 +23,7 @@ struct MemoryContainer {
 #[derive(Default)]
 struct MemoryState {
   containers: FxHashMap<String, MemoryContainer>,
-  next_generation: u64,
-  total_bytes: u64,
-  total_in_flight_bytes: u64,
-  total_objects: usize,
-  in_flight_streams: usize,
+  ledger: QuotaLedger,
 }
 
 impl MemoryContainer {
@@ -38,12 +34,10 @@ impl MemoryContainer {
 
 impl MemoryState {
   fn alloc_generation(&mut self) -> u64 {
-    let generation = self.next_generation.max(1);
-    self.next_generation = generation.saturating_add(1);
-    generation
+    self.ledger.alloc_generation()
   }
   fn totals(&self) -> QuotaTotals {
-    QuotaTotals { bytes: self.total_bytes, in_flight_bytes: self.total_in_flight_bytes, objects: self.total_objects }
+    self.ledger.totals()
   }
   fn container(&self, name: &str) -> Result<&MemoryContainer, String> {
     self.containers.get(name).ok_or_else(|| format!("blob container \"{name}\" does not exist"))
@@ -71,7 +65,7 @@ impl MemoryState {
     {
       c.in_flight_bytes = c.in_flight_bytes.saturating_add(delta);
     }
-    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_add(delta);
+    self.ledger.add_in_flight_bytes(delta);
     Ok(())
   }
   fn release_in_flight_stream(&mut self, container: &str, generation: u64, bytes: u64) {
@@ -80,8 +74,7 @@ impl MemoryState {
     {
       c.in_flight_bytes = c.in_flight_bytes.saturating_sub(bytes);
     }
-    self.total_in_flight_bytes = self.total_in_flight_bytes.saturating_sub(bytes);
-    self.in_flight_streams = self.in_flight_streams.saturating_sub(1);
+    self.ledger.release_stream(bytes);
   }
   fn commit_put(&mut self, quotas: &BlobQuotaConfig, container: &str, object: String, data: Bytes) -> Result<(), String> {
     let new_len = data.len() as u64;
@@ -95,10 +88,7 @@ impl MemoryState {
       c.bytes = c.bytes.saturating_sub(old_len).saturating_add(new_len);
       (old_len, is_new)
     };
-    if is_new {
-      self.total_objects = self.total_objects.saturating_add(1);
-    }
-    self.total_bytes = self.total_bytes.saturating_sub(old_len).saturating_add(new_len);
+    self.ledger.record_put(old_len, new_len, is_new);
     Ok(())
   }
 }
@@ -124,10 +114,10 @@ impl MemoryBlobBackend {
     Self { state: Arc::new(RwLock::new(MemoryState::default())), quotas }
   }
   pub fn total_bytes(&self) -> u64 {
-    read(&self.state).total_bytes
+    read(&self.state).ledger.total_bytes
   }
   pub fn total_objects(&self) -> usize {
-    read(&self.state).total_objects
+    read(&self.state).ledger.total_objects
   }
 }
 
@@ -235,8 +225,7 @@ impl BlobBackend for MemoryBlobBackend {
   fn delete_container(&self, name: &str) -> Result<(), String> {
     let mut s = write(&self.state);
     if let Some(removed) = s.containers.remove(name) {
-      s.total_bytes = s.total_bytes.saturating_sub(removed.bytes);
-      s.total_objects = s.total_objects.saturating_sub(removed.objects.len());
+      s.ledger.record_delete(removed.bytes, removed.objects.len());
     }
     Ok(())
   }
@@ -269,12 +258,10 @@ impl BlobBackend for MemoryBlobBackend {
   }
   fn begin_write(&self, container: &str, object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
     let mut s = write(&self.state);
-    if s.in_flight_streams >= self.quotas.max_in_flight_streams {
-      return Err(format!("blob store in-flight write stream limit ({}) exceeded", self.quotas.max_in_flight_streams));
-    }
+    s.ledger.check_stream_limit(&self.quotas)?;
     let container_generation = s.container(container)?.generation;
     s.check_put_quotas(&self.quotas, container, object, 0)?;
-    s.in_flight_streams = s.in_flight_streams.saturating_add(1);
+    s.ledger.in_flight_streams = s.ledger.in_flight_streams.saturating_add(1);
     Ok(Box::new(MemoryBlobWriteStream {
       state: Arc::clone(&self.state),
       quotas: self.quotas,
@@ -297,8 +284,7 @@ impl BlobBackend for MemoryBlobBackend {
       c.bytes = c.bytes.saturating_sub(len);
       len
     };
-    s.total_bytes = s.total_bytes.saturating_sub(removed_len);
-    s.total_objects = s.total_objects.saturating_sub(1);
+    s.ledger.record_delete(removed_len, 1);
     Ok(())
   }
   fn clear(&self, container: &str) -> Result<(), String> {
@@ -310,8 +296,7 @@ impl BlobBackend for MemoryBlobBackend {
       c.bytes = 0;
       out
     };
-    s.total_bytes = s.total_bytes.saturating_sub(freed_bytes);
-    s.total_objects = s.total_objects.saturating_sub(freed_objs);
+    s.ledger.record_delete(freed_bytes, freed_objs);
     Ok(())
   }
   fn copy_object(&self, src: &BlobObjectId, dest: &BlobObjectId) -> Result<(), String> {
@@ -361,8 +346,7 @@ impl BlobBackend for MemoryBlobBackend {
       (overwritten_len, overwrote)
     };
     if overwrote {
-      s.total_bytes = s.total_bytes.saturating_sub(overwritten_len);
-      s.total_objects = s.total_objects.saturating_sub(1);
+      s.ledger.record_delete(overwritten_len, 1);
     }
     Ok(())
   }

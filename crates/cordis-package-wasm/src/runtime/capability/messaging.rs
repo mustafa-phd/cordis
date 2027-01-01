@@ -158,10 +158,19 @@ impl MessagingTopicMatcher {
         None => Ok(out),
       };
     }
+    if self.trie.wildcard_count() > 0 && ceiling.trie.wildcard_count() > 0 {
+      self.trie.intersect_wildcards(&ceiling.trie, |inter| {
+        if out.is_pattern_allowed(inter) {
+          return Ok(());
+        }
+        out.try_insert(inter)
+      })?;
+    }
     let mut err = None;
     self.trie.for_each_exact(|topic| {
       if err.is_none()
         && ceiling.is_allowed(topic)
+        && !out.is_allowed(topic)
         && let Err(e) = out.try_insert(topic)
       {
         err = Some(e);
@@ -173,6 +182,7 @@ impl MessagingTopicMatcher {
     ceiling.trie.for_each_exact(|topic| {
       if err.is_none()
         && self.is_allowed(topic)
+        && !out.is_allowed(topic)
         && let Err(e) = out.try_insert(topic)
       {
         err = Some(e);
@@ -180,9 +190,6 @@ impl MessagingTopicMatcher {
     });
     if let Some(e) = err {
       return Err(e);
-    }
-    if self.trie.wildcard_count() > 0 && ceiling.trie.wildcard_count() > 0 {
-      self.trie.intersect_wildcards(&ceiling.trie, |inter| out.try_insert(inter))?;
     }
     Ok(out)
   }

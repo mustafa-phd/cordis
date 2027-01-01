@@ -535,12 +535,42 @@ macro_rules! http_verb_constructors {
     $(pub fn $fn(url: impl Into<String>) -> Self { Self::new($method, url) })+
   };
 }
+macro_rules! http_header_mutators {
+  () => {
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+      self.headers.append(name, value);
+      self
+    }
+    pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+      self.headers.set(name, value);
+      self
+    }
+    pub fn remove_header(mut self, name: &str) -> Self {
+      self.headers.remove(name);
+      self
+    }
+  };
+}
+pub(super) use http_header_mutators;
+macro_rules! http_header_readers {
+  () => {
+    pub fn header(&self, name: &str) -> Option<&str> {
+      self.headers.get(name)
+    }
+    pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
+      self.headers.values(name)
+    }
+    #[inline]
+    pub fn validate_headers(&self) -> Result<(), &'static str> {
+      self.headers.validate()
+    }
+  };
+}
+pub(super) use http_header_readers;
 macro_rules! http_request_builders {
   () => {
     http_verb_constructors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
-    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.append(name, value); self }
-    pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.set(name, value); self }
-    pub fn remove_header(mut self, name: &str) -> Self { self.headers.remove(name); self }
+    http_header_mutators!();
     pub fn timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = Some(timeout_ms); self }
     #[inline] pub fn validate_headers(&self) -> Result<(), &'static str> { self.headers.validate() }
     pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self {
@@ -582,18 +612,9 @@ impl HttpResponse {
   pub const fn is_server_error(&self) -> bool {
     self.status >= 500 && self.status < 600
   }
-  pub fn header(&self, name: &str) -> Option<&str> {
-    self.headers.get(name)
-  }
+  http_header_readers!();
   pub fn text(&self) -> Result<&str, Utf8Error> {
     core::str::from_utf8(&self.body)
-  }
-  #[inline]
-  pub fn validate_headers(&self) -> Result<(), &'static str> {
-    self.headers.validate()
-  }
-  pub fn header_values<'a>(&'a self, name: &'a str) -> HttpHeaderValues<'a> {
-    self.headers.values(name)
   }
   pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
     crate::wire::codec::decode(&self.body)

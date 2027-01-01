@@ -385,7 +385,7 @@ impl<V> TopicTrie<V> {
       let prev = Self::push_seg(buf, ">");
       let res = f(buf.as_str());
       buf.truncate(prev);
-      res?;
+      return res;
     }
     Self::collect_non_terminal_wildcards(node, buf, f)
   }
@@ -430,17 +430,16 @@ impl<V> TopicTrie<V> {
     if a.value.is_some() && b.value.is_some() {
       f(buf.as_str())?;
     }
-    if a.gt.is_some() && b.gt.is_some() {
-      let prev = Self::push_seg(buf, ">");
-      let res = f(buf.as_str());
-      buf.truncate(prev);
-      res?;
-    }
-    if a.gt.is_some() {
-      Self::collect_non_terminal_wildcards(b, buf, f)?;
-    }
-    if b.gt.is_some() {
-      Self::collect_non_terminal_wildcards(a, buf, f)?;
+    match (a.gt.is_some(), b.gt.is_some()) {
+      (true, true) => {
+        let prev = Self::push_seg(buf, ">");
+        let res = f(buf.as_str());
+        buf.truncate(prev);
+        return res;
+      }
+      (true, false) => return Self::collect_non_terminal_wildcards(b, buf, f),
+      (false, true) => return Self::collect_non_terminal_wildcards(a, buf, f),
+      (false, false) => {}
     }
     if let (Some(sa), Some(sb)) = (a.star.as_deref(), b.star.as_deref()) {
       let prev = Self::push_seg(buf, "*");
