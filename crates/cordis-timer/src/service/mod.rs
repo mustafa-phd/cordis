@@ -1,15 +1,17 @@
+mod async_timer;
 mod handle;
 mod scheduler;
 mod types;
 
+pub use async_timer::TimerInterval;
 pub use handle::{JobContext, TimerHandle};
 #[cfg(feature = "reclaim-test-hooks")]
 #[doc(hidden)]
 pub use scheduler::__reclaim_test;
 pub use types::{
   DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, DrainOutcome, FailurePolicy, JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError,
-  TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule,
-  TimerStartedEvent, TimerStartedPayload,
+  TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent,
+  TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
 };
 
 use crate::CronSchedule;
@@ -223,6 +225,14 @@ macro_rules! repeat_in_pair {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerService;
 impl TimerService {
+  /// Sleeps for `delay`, returning `Err(CoreError::Disposed)` immediately if `ctx`'s fiber disposes first.
+  pub async fn sleep_in(&self, ctx: &Context, delay: Duration) -> Result<(), CoreError> {
+    async_timer::sleep_in(ctx, delay).await
+  }
+  /// Creates a fiber-scoped repeating async interval ticker that yields every `period` (clamped to 1ms) and returns `Err(CoreError::Disposed)` on disposal.
+  pub fn interval_in(&self, ctx: &Context, period: Duration) -> TimerInterval {
+    TimerInterval::new(ctx, period)
+  }
   /// Creates a fiber-scoped debounced handle that invokes `callback` with the latest argument after `delay` of inactivity.
   pub fn debounce_in<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(&self, ctx: &Context, delay: Duration, callback: F) -> ScheduledHandle<T> {
     ScheduledHandle(ScheduledInner::new(ctx, delay, None, Arc::new(callback)))
@@ -327,7 +337,7 @@ impl TimerService {
       let now = s.now_on_runtime();
       s.mutate_group(group, |_shard, inner, slot| {
         let (changed, top) = Shard::pause_slot_locked(inner, slot, now);
-        GroupMutation { changed, driver_gen: None, should_notify: changed && top && inner.take_notify_token(), evicted: None }
+        GroupMutation { changed, driver_gen: None, should_notify: changed && top && inner.take_notify_token(), evicted: None, misfired: None }
       })
     })
   }
@@ -336,11 +346,12 @@ impl TimerService {
       let now = s.now_on_runtime();
       let now_ms = s.clock.now_ms_at(now);
       s.mutate_group(group, |shard, inner, slot| {
-        shard.resume_slot_locked(inner, slot, now, now_ms).map_or_else(GroupMutation::default, |(driver_gen, should_notify, evicted)| GroupMutation {
+        shard.resume_slot_locked(inner, slot, now, now_ms).map_or_else(GroupMutation::default, |(driver_gen, should_notify, evicted, misfired)| GroupMutation {
           changed: true,
           driver_gen,
           should_notify,
           evicted,
+          misfired,
         })
       })
     })

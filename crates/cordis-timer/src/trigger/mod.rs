@@ -1,4 +1,22 @@
 //! Unified pluggable [`Trigger`] trait, [`CustomTrigger`], [`CalendarIntervalTrigger`], and [`DailyTimeIntervalTrigger`] (WASM-compatible).
+
+macro_rules! impl_apply_timezone_options {
+  () => {
+    #[cfg(feature = "cron-tz")]
+    fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
+      ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
+      let mut updated = self.clone();
+      if let Some(tz) = timezone {
+        updated = updated.with_timezone(tz.clone())?;
+      }
+      if let Some(policy) = dst_policy {
+        updated = updated.with_dst_policy(policy);
+      }
+      Ok(Some(updated.into_custom()))
+    }
+  };
+}
+
 mod daily;
 
 #[cfg(feature = "cron-tz")]
@@ -15,6 +33,32 @@ use std::sync::Arc;
 pub(super) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 #[cfg(feature = "cron-tz")]
 pub(super) const MAX_DST_SKIP_ITERATIONS: usize = 400;
+
+#[inline]
+fn next_target_ms(ctx: &TriggerContext) -> Option<i64> {
+  match ctx.last_scheduled_ms {
+    Some(last) => last.checked_add(1),
+    None => Some(ctx.now_ms),
+  }
+}
+
+#[cfg(feature = "cron-tz")]
+#[inline]
+fn first_at_or_after(res: LocalResolution, target: i64) -> Option<i64> {
+  match res {
+    LocalResolution::Skipped => None,
+    LocalResolution::Single(ts) => (ts >= target).then_some(ts),
+    LocalResolution::Double(t1, t2) => {
+      if t1 >= target {
+        Some(t1)
+      } else if t2 >= target {
+        Some(t2)
+      } else {
+        None
+      }
+    }
+  }
+}
 
 /// Snapshot of scheduler timing and execution history passed to [`Trigger::next_fire_ms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,33 +397,17 @@ impl CalendarIntervalTrigger {
     let target_local_ms = i128::from(target) + i128::from(target_off) * 1_000;
     let mut k = self.estimate_k(anchor.local_anchor_ms, || anchor.anchor_civil, target_local_ms)?;
 
-    let first_at_or_after = |res: LocalResolution| -> Option<i64> {
-      match res {
-        LocalResolution::Skipped => None,
-        LocalResolution::Single(ts) => (ts >= target).then_some(ts),
-        LocalResolution::Double(t1, t2) => {
-          if t1 >= target {
-            Some(t1)
-          } else if t2 >= target {
-            Some(t2)
-          } else {
-            None
-          }
-        }
-      }
-    };
-
     let mut resolve_k = |idx: i64| -> Option<LocalResolution> {
       let local_ms = self.step_ms(idx, anchor.local_anchor_ms, anchor.anchor_tod_ms, || anchor.anchor_civil)?;
       self.timezone.resolve_local_ms_cached(local_ms, self.dst_policy, &mut seg_cache)
     };
 
-    while k > 0 && resolve_k(k - 1).and_then(first_at_or_after).is_some() {
+    while k > 0 && resolve_k(k - 1).and_then(|res| first_at_or_after(res, target)).is_some() {
       k -= 1;
     }
     for _ in 0..=MAX_DST_SKIP_ITERATIONS {
       let res = resolve_k(k)?;
-      if let Some(ts) = first_at_or_after(res) {
+      if let Some(ts) = first_at_or_after(res, target) {
         return Some(ts);
       }
       k = k.checked_add(1)?;
@@ -402,10 +430,7 @@ impl From<CalendarIntervalTrigger> for CustomTrigger {
 
 impl Trigger for CalendarIntervalTrigger {
   fn next_fire_ms(&self, ctx: &TriggerContext) -> Option<i64> {
-    let target = match ctx.last_scheduled_ms {
-      Some(last) => last.checked_add(1)?,
-      None => ctx.now_ms,
-    };
+    let target = next_target_ms(ctx)?;
     #[cfg(feature = "cron-tz")]
     if self.preserve_hour_of_day_across_dst && !matches!(self.timezone, CronTimeZone::Utc) {
       return self.next_fire_ms_zoned(target.max(self.anchor_ms));
@@ -423,16 +448,5 @@ impl Trigger for CalendarIntervalTrigger {
     self.occurrence(k)
   }
 
-  #[cfg(feature = "cron-tz")]
-  fn apply_timezone_options(&self, timezone: Option<&CronTimeZone>, dst_policy: Option<DstPolicy>) -> Result<Option<CustomTrigger>, CronError> {
-    ret_if!(timezone.is_none() && dst_policy.is_none(), Ok(None));
-    let mut updated = self.clone();
-    if let Some(tz) = timezone {
-      updated = updated.with_timezone(tz.clone())?;
-    }
-    if let Some(policy) = dst_policy {
-      updated = updated.with_dst_policy(policy);
-    }
-    Ok(Some(updated.into_custom()))
-  }
+  impl_apply_timezone_options!();
 }

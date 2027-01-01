@@ -5,7 +5,7 @@ use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
 };
-use crate::service::types::{DEFAULT_PRIORITY, TimerKind, TimerRemovalReason};
+use crate::service::types::{DEFAULT_PRIORITY, MisfireNotice, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
@@ -123,13 +123,20 @@ impl ShardInner {
   }
   pub(in crate::service::scheduler) fn replan_repeat_slot(
     &mut self, shard: &Shard, slot: usize, (now, now_ms): (Instant, i64), was_rescheduled: bool, (dd, ct): (Option<Instant>, Option<i64>), evict_if_none: bool,
-  ) -> (Option<u64>, bool, Option<EvictedJob>) {
-    let Some(next) =
-      self.get_slot_mut(slot).and_then(|j| if let JobBody::Repeat(rb) = &mut j.body { Some(compute_next_repeat_schedule(&mut rb.spec, &j.state, now, now_ms, was_rescheduled, dd, ct)) } else { None })
-    else {
-      return (None, false, None);
+  ) -> (Option<u64>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
+    let Some((next, misfired)) = self.get_slot_mut(slot).and_then(|j| {
+      if let JobBody::Repeat(rb) = &mut j.body {
+        let (next, info) = compute_next_repeat_schedule(&mut rb.spec, &j.state, now, now_ms, was_rescheduled, dd, ct);
+        let notice = info.map(|info| MisfireNotice { ctx: j.ctx.clone(), state: Arc::clone(&j.state), timestamp_ms: now_ms, info });
+        Some((next, notice))
+      } else {
+        None
+      }
+    }) else {
+      return (None, false, None, None);
     };
-    self.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none)
+    let (dg, notify, ev) = self.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none);
+    (dg, notify, ev, misfired)
   }
   pub(in crate::service::scheduler) fn apply_repeat_backoff_slot(
     &mut self, shard: &Shard, slot: usize, (now, now_ms): (Instant, i64), delay: Duration, evict_if_none: bool,
@@ -515,21 +522,27 @@ impl ShardInner {
   }
   pub(in crate::service::scheduler) fn schedule_after_or_evict(
     &mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, target: Result<Duration, i64>,
-  ) -> (Option<u64>, bool, Option<EvictedJob>) {
+  ) -> (Option<u64>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
     let prev_top = self.heap_keys.first().map(|&(d, _)| d);
+    let mut misfired = None;
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| {
       let plan = match target {
         Ok(delay) => compute_delay_plan(&j.state, now, now_ms, delay, None, None),
-        Err(ts) => compute_at_plan(&j.state, now, now_ms, ts),
+        Err(ts) => {
+          let (plan, info) = compute_at_plan(&j.state, now, now_ms, ts);
+          misfired = info.map(|info| MisfireNotice { ctx: j.ctx.clone(), state: Arc::clone(&j.state), timestamp_ms: now_ms, info });
+          plan
+        }
       }?;
       j.remaining_delay = plan.remaining;
       j.rec_flags = if plan.wc_anchored { REC_FLAG_WC_ANCHORED } else { 0 };
       j.state.set_next_run_ms(plan.target_ms);
       Some((j.heap_index, plan.deadline))
     }) else {
-      return (None, self.idle_notify(), self.terminal_evict_slot(slot, shard, FLAG_FINISHED));
+      return (None, self.idle_notify(), self.terminal_evict_slot(slot, shard, FLAG_FINISHED), misfired);
     };
-    self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top)
+    let (dg, notify, ev) = self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top);
+    (dg, notify, ev, misfired)
   }
 }
 

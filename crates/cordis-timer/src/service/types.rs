@@ -234,6 +234,10 @@ define_timer_event_payloads!(
   TimerFailedPayload { run_number: u64, duration: Duration, consecutive_failures: u64, reason: TimerFailureReason },
   /// Payload emitted by [`TimerRemovedEvent`] when a timer job reaches a terminal state and leaves the scheduler.
   TimerRemovedPayload { runs: u64, reason: TimerRemovalReason },
+  /// Payload emitted by [`TimerMisfiredEvent`] when an overdue scheduled tick is handled by [`MisfirePolicy`].
+  TimerMisfiredPayload { scheduled_fire_time_ms: i64, policy: MisfirePolicy, overdue: Duration },
+  /// Payload passed to synchronous [`TimerVetoEvent`] listeners before a scheduled timer run executes.
+  TimerVetoPayload { scheduled_fire_time_ms: i64, is_manual_trigger: bool, runs: u64 },
 );
 cordis_core::event_key!(
   /// Event emitted when a scheduled timer job starts executing a run.
@@ -251,6 +255,34 @@ cordis_core::event_key!(
   /// Event emitted once when a scheduled timer job reaches a terminal state and is removed.
   pub TimerRemovedEvent => "timer/removed", TimerRemovedPayload
 );
+cordis_core::event_key!(
+  /// Event emitted when a scheduled timer tick misses its fire time past `misfire_threshold`.
+  pub TimerMisfiredEvent => "timer/misfired", TimerMisfiredPayload
+);
+cordis_core::event_key!(
+  /// Synchronous bail hook checked before executing a timer job; returning `Ok(Some(reason))` skips the run.
+  pub TimerVetoEvent => "timer/veto", cordis_core::SyncMode, TimerVetoPayload, Option<String>
+);
+
+#[derive(Clone, Copy)]
+pub(super) struct MisfireInfo {
+  pub(super) scheduled_fire_time_ms: i64,
+  pub(super) policy: MisfirePolicy,
+  pub(super) overdue: Duration,
+}
+
+pub(super) struct MisfireNotice {
+  pub(super) ctx: Context,
+  pub(super) state: Arc<JobState>,
+  pub(super) timestamp_ms: i64,
+  pub(super) info: MisfireInfo,
+}
+
+pub(super) fn emit_misfired(notice: Option<MisfireNotice>) {
+  if let Some(n) = notice {
+    let _ = n.ctx.emit_with::<TimerMisfiredEvent>(|| TimerMisfiredPayload::new(&n.state, n.timestamp_ms, n.info.scheduled_fire_time_ms, n.info.policy, n.info.overdue));
+  }
+}
 pub(super) fn emit_removed(sched_opt: Option<&Scheduler>, shard_opt: Option<&Shard>, ctx: &Context, state: &JobState) {
   ret_if!(state.flags.load(Ordering::Relaxed) & FLAG_REMOVAL_EMITTED != 0 || state.flags.fetch_or(FLAG_REMOVAL_EMITTED, Ordering::AcqRel) & FLAG_REMOVAL_EMITTED != 0);
   const REASONS: [TimerRemovalReason; 6] =

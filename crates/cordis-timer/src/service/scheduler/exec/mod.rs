@@ -8,8 +8,8 @@ use super::{
 use crate::TriggerContext;
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobContext, JobExtra, JobState, TimerHandle, VirtualClock, load_ts};
 use crate::service::types::{
-  JobOptions, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind, TimerRemovalReason,
-  TimerStartedEvent, TimerStartedPayload, emit_removed,
+  JobOptions, MisfireInfo, MisfireNotice, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerKind,
+  TimerRemovalReason, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload, emit_misfired, emit_removed,
 };
 use cordis_core::lock::lock;
 use cordis_core::{AbortSignal, BoxFuture, Context, CoreError, FastMap};
@@ -96,25 +96,33 @@ pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, de
   }
   Some(finalize_plan(state, (now, now_ms), eff, logical_dl, target_ms, target_ms, wc_anchored))
 }
-pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, timestamp_ms: i64) -> Option<RepeatPlan> {
+pub(super) fn compute_at_plan(state: &JobState, now: Instant, now_ms: i64, timestamp_ms: i64) -> (Option<RepeatPlan>, Option<MisfireInfo>) {
   let opts = state.opts();
-  ret_if!(opts.is_some_and(|o| o.max_runs.is_some_and(|max| state.runs() >= max)), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
+  ret_if!(opts.is_some_and(|o| o.max_runs.is_some_and(|max| state.runs() >= max)), (state.set_removal_reason(TimerRemovalReason::MaxRuns), (None, None)).1);
   let mut target_ms = opts.and_then(|o| o.start_at_ms).map_or(timestamp_ms, |s| timestamp_ms.max(s));
-  ret_if!(
-    target_ms < now_ms && opts.and_then(|o| o.misfire) == Some(MisfirePolicy::Skip) && Duration::from_millis(now_ms.saturating_sub(target_ms) as u64) > state.misfire_threshold(),
-    (state.set_next_run_ms(None), None).1
-  );
+  let mut misfire = None;
+  if target_ms < now_ms {
+    let overdue = Duration::from_millis(now_ms.saturating_sub(target_ms) as u64);
+    if overdue > state.misfire_threshold() {
+      let policy = opts.and_then(|o| o.misfire).unwrap_or(MisfirePolicy::FireOnceNow);
+      misfire = Some(MisfireInfo { scheduled_fire_time_ms: target_ms, policy, overdue });
+      if policy == MisfirePolicy::Skip {
+        state.set_next_run_ms(None);
+        return (None, misfire);
+      }
+    }
+  }
   let end_at_ms = opts.and_then(|o| o.end_at_ms);
   if let Some(cal) = opts.and_then(|o| o.exclusion_calendar.as_deref()) {
     let mut allowed = cal.next_allowed_ms(target_ms, end_at_ms);
     if allowed.is_some_and(|ts| ts <= now_ms) && cal.is_excluded_ms(now_ms) {
       allowed = cal.next_allowed_ms(now_ms, end_at_ms);
     }
-    let Some(allowed_ts) = allowed else { return (state.set_next_run_ms(None), None).1 };
+    let Some(allowed_ts) = allowed else { return (state.set_next_run_ms(None), (None, misfire)).1 };
     target_ms = allowed_ts;
   }
-  ret_if!(end_at_ms.is_some_and(|end| target_ms > end || now_ms > end), (state.set_next_run_ms(None), None).1);
-  Some(finalize_plan(state, (now, now_ms), Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64), None, Some(target_ms), Some(target_ms.max(now_ms)), false))
+  ret_if!(end_at_ms.is_some_and(|end| target_ms > end || now_ms > end), (state.set_next_run_ms(None), (None, misfire)).1);
+  (Some(finalize_plan(state, (now, now_ms), Duration::from_millis(target_ms.saturating_sub(now_ms).max(0) as u64), None, Some(target_ms), Some(target_ms.max(now_ms)), false)), misfire)
 }
 fn splitmix64(mut x: u64) -> u64 {
   x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -123,6 +131,17 @@ fn splitmix64(mut x: u64) -> u64 {
   x ^ (x >> 31)
 }
 type StartInvoke<T> = Option<Result<T, Box<dyn std::any::Any + Send>>>;
+pub(super) fn is_run_vetoed(ctx: &Context, state: &JobState, fire_time_ms: i64, scheduled_fire_time_ms: i64, is_manual_trigger: bool) -> bool {
+  let payload = TimerVetoPayload::new(state, fire_time_ms, scheduled_fire_time_ms, is_manual_trigger, state.runs());
+  match ctx.bail::<TimerVetoEvent, String>(&payload) {
+    Ok(Some(_)) => true,
+    Ok(None) => false,
+    Err(err) => {
+      ctx.report_error(err);
+      false
+    }
+  }
+}
 pub(super) fn start_and_invoke<T>(ctx: &Context, state: &JobState, run_number: u64, fire_time_ms: i64, is_manual_trigger: bool, invoke: impl FnOnce() -> T) -> StartInvoke<T> {
   ret_if!(check_cancelled_or_disposed(state, ctx), None);
   let _ = ctx.emit_with::<TimerStartedEvent>(|| TimerStartedPayload::new(state, fire_time_ms, run_number, is_manual_trigger));
@@ -161,11 +180,11 @@ pub(super) fn compute_bounded_jitter(state: &JobState, clock_ms: i64, target_ms:
 pub(super) struct OneshotDispatch {
   pub(super) state: Arc<JobState>,
   pub(super) ctx: Context,
-  pub(super) run_number: u64,
+  pub(super) scheduled_ms: i64,
   pub(super) fire_time_ms: i64,
   pub(super) is_manual_trigger: bool,
   pub(super) task: AfterTask,
-  pub(super) job_ctx: Option<JobContext>,
+  pub(super) timeout_deadline: Option<Instant>,
 }
 
 struct CallbackExitGuard {
@@ -273,7 +292,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
         && bn.contains_key(k)
         && let Err(err) = check_and_evict_stale_name(sched, bn, k, &mut pending_evicted)
       {
-        break 'locked Ok((Err(err), None, false, false));
+        break 'locked Ok((Err(err), None, false, false, None));
       }
       let mut inner = lock(&shard.inner);
       if inner.detached {
@@ -287,7 +306,7 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
         .then_some(ScheduleError::Draining)
         .or_else(|| (signal_opt.as_ref().is_none_or(AbortSignal::is_aborted) || !is_fiber_live(fiber, ctx)).then_some(ScheduleError::InactiveContext));
       if let Some(err) = pre_err {
-        break 'locked Ok((Err(err), None, !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0));
+        break 'locked Ok((Err(err), None, !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0, None));
       }
       if fiber_meta_opt.is_none() && !inner.by_fiber.contains_key(&fk) && !inner.cached_fiber_meta.as_ref().is_some_and(|(k, _)| *k == fk) {
         break 'locked Err(true);
@@ -306,22 +325,24 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
           None,
           !inner.needs_driver() && inner.driver_gen.is_some() && inner.take_notify_token(),
           inner.driver_gen.is_none() && inner.live_count == 0,
+          None,
         ));
       }
-      let (driver_gen, should_notify, ev) = if let Some(target) = after_target {
+      let (driver_gen, should_notify, ev, misfired) = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
       } else {
         let next = inner
           .get_slot_mut(slot)
           .map_or(NextSchedule::None, |j| if let JobBody::Repeat(rb) = &j.body { rb.spec.initial_next(now, now_ms, None, j.state.opts().and_then(|o| o.initial_delay)) } else { NextSchedule::None });
-        inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true)
+        let (dg, notify, ev) = inner.schedule_repeat_or_evict(&shard, slot, now, now_ms, next, true);
+        (dg, notify, ev, None)
       };
       ev.is_none().then(|| by_name_guard.as_mut().zip(name_arc).map(|(bn, key)| bn.insert(key, state.id)));
       pending_evicted.extend(ev);
-      Ok((Ok(state), driver_gen, should_notify, driver_gen.is_none() && inner.driver_gen.is_none() && inner.live_count == 0))
+      Ok((Ok(state), driver_gen, should_notify, driver_gen.is_none() && inner.driver_gen.is_none() && inner.live_count == 0, misfired))
     };
     drop_evicted(sched_opt.as_deref(), Some(&shard), pending_evicted);
-    let (ok, driver_gen, should_notify, needs_prune) = match locked_res {
+    let (ok, driver_gen, should_notify, needs_prune, misfired) = match locked_res {
       Err(false) => {
         fiber_meta_opt = None;
         continue;
@@ -338,21 +359,23 @@ fn register_job(ctx: &Context, kind: Result<(AfterTask, Result<Duration, i64>), 
     } else {
       shard.maybe_wake(sched_opt.as_ref(), driver_gen, should_notify)
     }
+    emit_misfired(misfired);
     return ok;
   }
 }
 
 pub(super) fn compute_next_repeat_schedule(
   spec: &mut RepeatSpec, state: &JobState, now: Instant, now_ms: i64, was_rescheduled: bool, due_deadline: Option<Instant>, cron_target_ms: Option<i64>,
-) -> NextSchedule {
+) -> (NextSchedule, Option<MisfireInfo>) {
   let (misfire, threshold, buffer_one) = (state.opts().and_then(|o| o.misfire), state.misfire_threshold(), state.overlap_policy() == OverlapPolicy::BufferOne);
   match spec {
     RepeatSpec::FixedDelay(d) => {
       let delay = *d;
-      NextSchedule::Delay(delay, now.checked_add(delay))
+      (NextSchedule::Delay(delay, now.checked_add(delay)), None)
     }
     RepeatSpec::Every(p) => {
       let period = *p;
+      let mut info = None;
       let (delay, logical) = match (!was_rescheduled).then_some(due_deadline).flatten() {
         None => (period, now.checked_add(period)),
         Some(due) => match due.checked_add(period) {
@@ -367,6 +390,11 @@ pub(super) fn compute_next_repeat_schedule(
               let slot_dur = Duration::new((slot_ns / 1_000_000_000) as u64, (slot_ns % 1_000_000_000) as u32);
               (Duration::ZERO, due.checked_add(slot_dur).or(Some(now)))
             } else {
+              let overdue = next_opt.map_or(Duration::ZERO, |next| now.saturating_duration_since(next));
+              if overdue > threshold {
+                let overdue_ms = i64::try_from(overdue.as_millis()).unwrap_or(i64::MAX);
+                info = Some(MisfireInfo { scheduled_fire_time_ms: now_ms.saturating_sub(overdue_ms), policy, overdue });
+              }
               match policy {
                 MisfirePolicy::Delay => (period, now.checked_add(period)),
                 MisfirePolicy::Skip => {
@@ -381,54 +409,76 @@ pub(super) fn compute_next_repeat_schedule(
           }
         },
       };
-      NextSchedule::Delay(delay, logical)
+      (NextSchedule::Delay(delay, logical), info)
     }
     RepeatSpec::Cron(cron, next_ts) => {
       let policy = misfire.unwrap_or(MisfirePolicy::Skip);
-      if !was_rescheduled
-        && (policy == MisfirePolicy::FireOnceNow || buffer_one)
-        && let Some(target) = cron_target_ms
-      {
+      let mut info = None;
+      if !was_rescheduled && let Some(target) = cron_target_ms {
         let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
         let cal = state.exclusion_calendar();
-        let next = if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, target, end_at_ms) } else { cron.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts));
-        return match next {
-          None => NextSchedule::None,
-          Some(next) if next <= now_ms => {
-            if let Some(cal) = cal
-              && cal.is_excluded_ms(now_ms)
-            {
-              NextSchedule::Cursor(now_ms)
-            } else {
-              *next_ts = now_ms;
-              NextSchedule::Delay(Duration::ZERO, Some(now))
-            }
-          }
-          Some(_) => NextSchedule::Cursor(target),
+        let next = if policy == MisfirePolicy::FireOnceNow || buffer_one || target < now_ms {
+          if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, target, end_at_ms) } else { cron.next_utc_millis_after(target) }.filter(|&ts| state.is_within_end_at(ts))
+        } else {
+          None
         };
+        if !buffer_one
+          && let Some(cand) = next
+          && cand < now_ms
+        {
+          let overdue = Duration::from_millis(now_ms.saturating_sub(cand) as u64);
+          if overdue > threshold {
+            info = Some(MisfireInfo { scheduled_fire_time_ms: cand, policy, overdue });
+          }
+        }
+        if policy == MisfirePolicy::FireOnceNow || buffer_one {
+          let sched = match next {
+            None => NextSchedule::None,
+            Some(next) if next <= now_ms => {
+              if let Some(cal) = cal
+                && cal.is_excluded_ms(now_ms)
+              {
+                NextSchedule::Cursor(now_ms)
+              } else {
+                *next_ts = now_ms;
+                NextSchedule::Delay(Duration::ZERO, Some(now))
+              }
+            }
+            Some(_) => NextSchedule::Cursor(target),
+          };
+          return (sched, info);
+        }
       }
       let threshold_ms = i64::try_from(threshold.as_millis()).unwrap_or(i64::MAX);
       let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms).saturating_sub(1) } else { now_ms };
-      NextSchedule::Cursor(match (was_rescheduled, policy) {
-        (true, _) => now_ms,
-        (false, MisfirePolicy::Burst) => cron_target_ms.unwrap_or(now_ms),
-        (false, _) => cron_target_ms.map_or(now_ms, |t| t.max(cutoff_ms)),
-      })
+      (
+        NextSchedule::Cursor(match (was_rescheduled, policy) {
+          (true, _) => now_ms,
+          (false, MisfirePolicy::Burst) => cron_target_ms.unwrap_or(now_ms),
+          (false, _) => cron_target_ms.map_or(now_ms, |t| t.max(cutoff_ms)),
+        }),
+        info,
+      )
     }
     RepeatSpec::Custom(trigger, _) => {
       if was_rescheduled {
-        return NextSchedule::Cursor(now_ms);
+        return (NextSchedule::Cursor(now_ms), None);
       }
       let policy = misfire.unwrap_or(MisfirePolicy::Skip);
       let last_sched = cron_target_ms.or_else(|| load_ts(&state.last_scheduled_ms));
       let Some(cand) = eval_custom_cursor(trigger, state, now_ms, last_sched, false) else {
-        return NextSchedule::None;
+        return (NextSchedule::None, None);
       };
+      let mut info = None;
       if cand < now_ms {
         let overdue_ms = now_ms.saturating_sub(cand);
+        let overdue = Duration::from_millis(overdue_ms as u64);
         let threshold_ms = i64::try_from(threshold.as_millis()).unwrap_or(i64::MAX);
+        if !buffer_one && overdue > threshold {
+          info = Some(MisfireInfo { scheduled_fire_time_ms: cand, policy, overdue });
+        }
         if policy == MisfirePolicy::FireOnceNow || buffer_one {
-          return if state.is_within_end_at(now_ms) { NextSchedule::CustomTarget(now_ms) } else { NextSchedule::None };
+          return (if state.is_within_end_at(now_ms) { NextSchedule::CustomTarget(now_ms) } else { NextSchedule::None }, info);
         }
         if overdue_ms > threshold_ms && !matches!(policy, MisfirePolicy::Burst) {
           let cutoff_ms = if threshold_ms > 0 { now_ms.saturating_sub(threshold_ms) } else { now_ms.saturating_add(1) };
@@ -441,22 +491,22 @@ pub(super) fn compute_next_repeat_schedule(
             consecutive_failures: state.consecutive_failures.load(Ordering::Acquire),
           };
           let Some(mut skipped) = advance_custom_until(trigger, state, ctx, cand, cutoff_ms) else {
-            return NextSchedule::None;
+            return (NextSchedule::None, info);
           };
           if skipped <= now_ms
             && let Some(cal) = state.exclusion_calendar()
             && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
           {
-            ret_if!(excl_end == i64::MAX, NextSchedule::None);
+            ret_if!(excl_end == i64::MAX, (NextSchedule::None, info));
             let Some(next) = advance_custom_until(trigger, state, ctx, skipped, excl_end) else {
-              return NextSchedule::None;
+              return (NextSchedule::None, info);
             };
             skipped = next;
           }
-          return if state.is_within_end_at(skipped) { NextSchedule::CustomTarget(skipped) } else { NextSchedule::None };
+          return (if state.is_within_end_at(skipped) { NextSchedule::CustomTarget(skipped) } else { NextSchedule::None }, info);
         }
       }
-      NextSchedule::CustomTarget(cand)
+      (NextSchedule::CustomTarget(cand), info)
     }
   }
 }
@@ -467,50 +517,42 @@ fn pending_rearm_delay(state: &JobState, rem: Duration, now_ms: i64) -> Option<D
 
 pub(super) fn prepare_after_dispatch_slot(
   inner: &mut ShardInner, shard: &Shard, slot: usize, now: Instant, now_ms: i64, is_manual_trigger: bool,
-) -> (Option<OneshotDispatch>, bool, Option<EvictedJob>) {
-  let Some(job) = inner.get_slot_mut(slot) else { return (None, false, None) };
-  ret_if!(is_manual_trigger && check_cancelled_or_disposed(&job.state, &job.ctx), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED)));
-  ret_if!(job.state.has_flag(FLAG_RUNNING), (None, false, None));
-  ret_if!(job.state.has_reached_max_runs(), (job.state.set_removal_reason(TimerRemovalReason::MaxRuns), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED))).1);
+) -> (Option<OneshotDispatch>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
+  let Some(job) = inner.get_slot_mut(slot) else { return (None, false, None, None) };
+  ret_if!(is_manual_trigger && check_cancelled_or_disposed(&job.state, &job.ctx), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED), None));
+  ret_if!(job.state.has_flag(FLAG_RUNNING), (None, false, None, None));
+  ret_if!(job.state.has_reached_max_runs(), (job.state.set_removal_reason(TimerRemovalReason::MaxRuns), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None)).1);
   if !is_manual_trigger {
     if let Some(d) = pending_rearm_delay(&job.state, if job.rec_flags & REC_FLAG_SAVED_REM != 0 { Duration::ZERO } else { job.remaining_delay }, now_ms) {
       inner.rearm_slot_delay(slot, now, d);
-      return (None, false, None);
+      return (None, false, None, None);
     }
-    ret_if!(!job.state.is_within_end_at(now_ms), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED)));
+    ret_if!(!job.state.is_within_end_at(now_ms), (None, false, inner.terminal_evict_slot(slot, shard, FLAG_FINISHED), None));
     if let JobBody::After(_, Some(target_ms)) = &job.body
       && let Some(rem_ms) = Some(load_ts(&job.state.next_run_ms).unwrap_or(*target_ms).saturating_sub(now_ms)).filter(|&r| r > 0)
     {
       inner.rearm_slot_delay(slot, now, Duration::from_millis(rem_ms as u64));
-      return (None, false, None);
+      return (None, false, None, None);
     }
     if let Some(cal) = job.state.exclusion_calendar()
       && cal.is_excluded_ms(now_ms)
     {
       let target = if matches!(job.body, JobBody::After(_, Some(_))) { Err(now_ms) } else { Ok(Duration::ZERO) };
-      let (_, _, ev) = inner.schedule_after_or_evict(shard, slot, now, now_ms, target);
-      return (None, false, ev);
+      let (_, _, ev, misfired) = inner.schedule_after_or_evict(shard, slot, now, now_ms, target);
+      return (None, false, ev, misfired);
     }
     job.remaining_delay = Duration::ZERO;
     job.rec_flags = 0;
   }
-  let JobBody::After(task_slot, _) = &mut job.body else { return (None, false, None) };
-  let Some(task) = task_slot.take() else { return (None, false, None) };
+  let JobBody::After(task_slot, _) = &mut job.body else { return (None, false, None, None) };
+  let Some(task) = task_slot.take() else { return (None, false, None, None) };
   let scheduled_ms = if is_manual_trigger { now_ms } else { load_ts(&job.state.next_run_ms).unwrap_or(now_ms) };
   job.state.set_next_run_ms(None);
   let newly_running = job.state.flags.fetch_or(FLAG_RUNNING, Ordering::AcqRel) & FLAG_RUNNING == 0;
-  let ((run_number, prev_ms), state, ctx) = (job.state.record_run(now_ms), Arc::clone(&job.state), job.ctx.clone());
+  let (state, ctx) = (Arc::clone(&job.state), job.ctx.clone());
   is_manual_trigger.then(|| inner.heap_remove_slot(slot));
-  let job_ctx = matches!(task, AfterTask::WithContext(_)).then(|| {
-    JobContext::new(
-      &state,
-      run_number,
-      RepeatFireTimes { scheduled_ms, fire_ms: now_ms, prev_ms, next_ms: None },
-      is_manual_trigger,
-      state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d)),
-    )
-  });
-  (Some(OneshotDispatch { state, ctx, run_number, fire_time_ms: now_ms, is_manual_trigger, task, job_ctx }), newly_running, None)
+  let timeout_deadline = state.opts().and_then(|o| o.run_timeout).and_then(|d| now.checked_add(d));
+  (Some(OneshotDispatch { state, ctx, scheduled_ms, fire_time_ms: now_ms, is_manual_trigger, task, timeout_deadline }), newly_running, None, None)
 }
 
 #[derive(Clone, Copy)]
