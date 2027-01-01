@@ -309,7 +309,7 @@ impl<P> InTotoStatement<P> {
     Ok(())
   }
 
-  fn find_subject(&self, subject_name: Option<&str>) -> Result<&ResourceDescriptor, IntegrityError> {
+  pub(super) fn find_subject(&self, subject_name: Option<&str>) -> Result<&ResourceDescriptor, IntegrityError> {
     if let Some(name) = subject_name {
       self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))
     } else if self.subject.len() != 1 {

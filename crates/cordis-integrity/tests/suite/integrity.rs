@@ -4247,6 +4247,69 @@ fn trust_store_multi_role_path_delegations_enforce_per_role_bit_and_terminating(
 
 #[cfg(feature = "pqc")]
 #[test]
+fn trust_store_path_delegation_rejects_root_role_via_api_and_postcard_wire() {
+  use cordis_integrity::PathDelegation;
+
+  let (root_kp, op_kp) = (kp(245), kp(246));
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::ROOT).unwrap();
+  let id_op = store.insert_with_window_and_roles(op_kp.public_key().clone(), Some(100), Some(9_000), KeyRoles::OPERATIONAL).unwrap();
+
+  for forbidden_roles in [KeyRoles::ROOT, KeyRoles::ROOT | KeyRoles::WASM_PLUGIN, KeyRoles::ALL] {
+    assert!(matches!(PathDelegation::new("root-pat", forbidden_roles, vec![id_op], vec!["acme/*".into()], false), Err(IntegrityError::PolicyViolation(_))));
+    assert!(matches!(PathDelegation::new_hash_prefixes("root-hash", forbidden_roles, vec![id_op], vec!["ab".into()], false), Err(IntegrityError::PolicyViolation(_))));
+    let raw_struct =
+      PathDelegation { name: "root-raw".to_owned(), roles: forbidden_roles, key_ids: vec![id_op], path_patterns: vec!["acme/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false };
+    assert!(matches!(store.add_delegation(raw_struct), Err(IntegrityError::PolicyViolation(_))));
+  }
+  assert!(store.delegations().is_empty());
+
+  // Postcard wire deserialization (PathDelegationSeed) must also reject ROOT delegations.
+  let keys = vec![root_kp.public_key().clone()];
+  let empty_rev = Vec::<Blake3Hash>::new();
+  let wins = vec![(None::<u64>, None::<u64>)];
+  let roles = vec![KeyRoles::ROOT.bits()];
+  let empty_names = Vec::<(Blake3Hash, String)>::new();
+  let empty_prefixes = Vec::<String>::new();
+  for forbidden_bits in [KeyRoles::ROOT.bits(), (KeyRoles::ROOT | KeyRoles::WASM_PLUGIN).bits(), KeyRoles::ALL.bits()] {
+    let wire =
+      encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("root-wire".to_owned(), forbidden_bits, vec![id_op], vec!["acme/*".to_owned()], empty_prefixes.clone(), false)]))
+        .unwrap();
+    assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::PolicyViolation(_))));
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_path_delegation_trailing_slash_double_star_matches_top_level_unlike_single_star() {
+  use cordis_integrity::PathDelegation;
+
+  let id_a = kp(247).public_key().key_id();
+  let double_star_slash = PathDelegation::new("dstar-slash", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["**/".into()], false).unwrap();
+  assert!(double_star_slash.matches_path("foo.wasm").unwrap());
+  assert!(double_star_slash.matches_path("a/foo.wasm").unwrap());
+  assert!(double_star_slash.matches_path("a/b/c/foo.wasm").unwrap());
+
+  let single_star_slash = PathDelegation::new("star-slash", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["*/".into()], false).unwrap();
+  assert!(!single_star_slash.matches_path("foo.wasm").unwrap());
+  assert!(single_star_slash.matches_path("a/foo.wasm").unwrap());
+  assert!(single_star_slash.matches_path("a/b/foo.wasm").unwrap());
+
+  let dir_slash = PathDelegation::new("dir-slash", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["dir/".into()], false).unwrap();
+  assert!(!dir_slash.matches_path("foo.wasm").unwrap());
+  assert!(!dir_slash.matches_path("dir").unwrap());
+  assert!(dir_slash.matches_path("dir/foo.wasm").unwrap());
+  assert!(dir_slash.matches_path("dir/sub/foo.wasm").unwrap());
+
+  let nested_dstar_slash = PathDelegation::new("nested-dstar-slash", KeyRoles::WASM_PLUGIN, vec![id_a], vec!["acme/**/".into()], false).unwrap();
+  assert!(!nested_dstar_slash.matches_path("foo.wasm").unwrap());
+  assert!(!nested_dstar_slash.matches_path("other/foo.wasm").unwrap());
+  assert!(nested_dstar_slash.matches_path("acme/foo.wasm").unwrap());
+  assert!(nested_dstar_slash.matches_path("acme/sub/foo.wasm").unwrap());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
 fn trust_store_path_hash_prefixes_delegations_and_wire_codec() {
   use cordis_integrity::PathDelegation;
 

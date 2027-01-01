@@ -27,6 +27,7 @@ impl CachedTile {
   }
 }
 pub(in crate::transparency) type ProofTileCache = [Option<CachedTile>; TILE_LEVEL_COUNT];
+#[derive(Clone, Copy)]
 pub(super) struct TileCoords {
   pub(super) level: u8,
   pub(super) tile_idx: u64,
@@ -62,7 +63,7 @@ fn tile_complete_subtree_hash<S: MerkleTileStore + ?Sized>(store: &S, tree_size:
 fn tile_subtree_hash_with<F: FnMut(u64, u32) -> Result<Option<Blake3Hash>, IntegrityError>>(mut pos: u64, hi: u64, mut complete: F) -> Result<Option<Blake3Hash>, IntegrityError> {
   let (mut peaks, mut count) = ([Blake3Hash::ZERO; 64], 0usize);
   while pos < hi {
-    let h = 63 - (hi - pos).leading_zeros();
+    let h = (hi - pos).ilog2();
     let span = 1u64 << h;
     let Some(peak) = ((pos & (span - 1)) == 0).then(|| complete(pos, h)).transpose()?.flatten() else { return Ok(None) };
     (peaks[count], count, pos) = (peak, count + 1, pos + span);

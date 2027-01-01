@@ -88,6 +88,17 @@ impl PosixTileStore {
   ) -> Result<Option<R>, IntegrityError> {
     self.visit_active_tile_with_session(width, select, key, pdir_fn, None, visit)
   }
+  fn reset_active_cache(index: &mut ActiveIndex, local_gen: u64, disk_gen: Option<u64>, session: &mut Option<ActiveSessionState<'_>>) {
+    if index.local_gen == local_gen {
+      index.hash_tiles.clear();
+      index.data_tiles.clear();
+      index.local_gen = disk_gen.unwrap_or(0);
+    }
+    if let Some(s) = session.as_mut() {
+      *s.gen_slot = None;
+      *s.wal_slot = None;
+    }
+  }
   fn visit_active_tile_with_session<K: Eq + Hash, V, R>(
     &self, width: usize, select: impl Fn(&ActiveIndex) -> &FxHashMap<K, ActiveTile<V>>, key: &K, pdir_fn: impl FnOnce() -> Result<PathBuf, IntegrityError>,
     mut session: Option<ActiveSessionState<'_>>, visit: impl FnOnce(&[V]) -> Result<R, IntegrityError>,
@@ -147,15 +158,7 @@ impl PosixTileStore {
         if unlinked && lock_reader.as_ref().is_some_and(|old| index.lock_reader.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, old))) {
           index.lock_reader = new_reader;
         }
-        if index.local_gen == local_gen {
-          index.hash_tiles.clear();
-          index.data_tiles.clear();
-          index.local_gen = disk_gen.unwrap_or(0);
-        }
-        if let Some(s) = session {
-          *s.gen_slot = None;
-          *s.wal_slot = None;
-        }
+        Self::reset_active_cache(&mut index, local_gen, disk_gen, &mut session);
         Ok(None)
       }
       LockCheck::Cold { local_gen } => {
@@ -168,15 +171,7 @@ impl PosixTileStore {
             index.lock_reader = opened;
           }
           if disk_gen != Some(local_gen) {
-            if index.local_gen == local_gen {
-              index.hash_tiles.clear();
-              index.data_tiles.clear();
-              index.local_gen = disk_gen.unwrap_or(0);
-            }
-            if let Some(s) = session {
-              *s.gen_slot = None;
-              *s.wal_slot = None;
-            }
+            Self::reset_active_cache(&mut index, local_gen, disk_gen, &mut session);
             return Ok(None);
           }
         }

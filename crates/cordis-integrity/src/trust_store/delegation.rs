@@ -43,6 +43,9 @@ impl PathDelegation {
     if self.roles.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} must specify at least one KeyRoles bit", self.name)));
     }
+    if self.roles.contains(KeyRoles::ROOT) {
+      return Err(IntegrityError::PolicyViolation(format!("path delegation {:?} cannot delegate KeyRoles::ROOT", self.name)));
+    }
     check_limit(self.key_ids.len(), Self::MAX_KEYS, "path delegation keys")?;
     let has_patterns = !self.path_patterns.is_empty();
     let has_prefixes = !self.path_hash_prefixes.is_empty();
@@ -257,7 +260,7 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
     return if pattern.ends_with('/') { text.starts_with(pattern) } else { text == pattern };
   }
   if pattern.ends_with('/') {
-    return text.match_indices('/').any(|(idx, _)| wildcard_match(pattern, &text[..=idx]));
+    return wildcard_match(pattern, "") || text.match_indices('/').any(|(idx, _)| wildcard_match(pattern, &text[..=idx]));
   }
   wildcard_match(pattern, text)
 }

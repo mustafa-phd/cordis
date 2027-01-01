@@ -499,6 +499,11 @@ impl TrustStore {
   fn recompute_delegated_roles_mask(&mut self) {
     self.delegated_roles_mask = self.delegations.iter().fold(0u8, |mask, d| mask | d.roles.bits());
   }
+  #[cfg(feature = "attestation")]
+  #[inline]
+  pub(crate) fn resolve_key_for_role_unchecked_path_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
+    self.resolve_slot(id, Some(now_unix_secs), Some(required))
+  }
   #[inline]
   pub fn resolve_key_for_role_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
     self.resolve_key_for_role_opt_path_at(id, required, None, now_unix_secs)
