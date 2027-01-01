@@ -702,6 +702,7 @@ pub struct RenderOptions {
   pub identifier_prefix: Option<String>,
   pub server_island_keys: Option<SymmetricKeyRing>,
   pub server_island_base_path: Option<String>,
+  pub server_island_ttl: Option<Duration>,
 }
 impl Default for RenderOptions {
   fn default() -> Self {
@@ -736,6 +737,7 @@ impl Default for RenderOptions {
       identifier_prefix: None,
       server_island_keys: None,
       server_island_base_path: None,
+      server_island_ttl: None,
     }
   }
 }
@@ -817,6 +819,7 @@ impl RenderOptions {
     with_identifier_prefix: identifier_prefix: impl Into<String>,
     with_server_island_keys: server_island_keys: impl Into<SymmetricKeyRing>,
     with_server_island_base_path: server_island_base_path: impl Into<String>,
+    with_server_island_ttl: server_island_ttl: Duration,
   );
   pub fn with_server_island_key(mut self, key: SymmetricKey) -> Self {
     self.server_island_keys = Some(SymmetricKeyRing::new(key));

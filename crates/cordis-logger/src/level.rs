@@ -130,7 +130,7 @@ impl PartialEq for SpanDirective {
 impl Eq for SpanDirective {}
 
 #[inline]
-const fn max_non_off_level(a: u8, b: u8) -> u8 {
+pub(crate) const fn max_non_off_level(a: u8, b: u8) -> u8 {
   if a == u8::MAX {
     b
   } else if b == u8::MAX || a >= b {

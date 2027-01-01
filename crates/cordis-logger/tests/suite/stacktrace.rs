@@ -354,3 +354,43 @@ fn postcard_and_json_wire_roundtrip_bounds_and_backward_compat() {
     assert_eq!(legacy.stacktrace(), None);
   }
 }
+
+#[test]
+fn stacktrace_captured_only_when_matching_exporter_requests_it() {
+  let svc = LoggerService::with_clock(16, || PINNED_EPOCH_MS);
+  strip_console(&svc);
+
+  // Exporter A wants stacktraces at Error, but ONLY matches target "db".
+  let mut cfg_a = ExporterConfig::new().with_stacktrace_level(LoggerLevel::Error);
+  cfg_a.levels = Some(cordis_logger::LogLevelFilter::parse("off,db=error").unwrap());
+  let exp_a = Arc::new(RecordingExporter::new(cfg_a));
+  // Exporter B matches everything at Trace, but has stacktrace_level = Off.
+  let exp_b = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_stacktrace_level(LoggerLevel::Off)));
+  svc.register_exporter(exp_a.clone());
+  svc.register_exporter(exp_b.clone());
+
+  // Logging an error to "http" matches Exporter B (stacktrace=Off) and ring buffer, NOT Exporter A.
+  svc.logger("http").error(vec!["http-err".into()]);
+  // Logging an error to "db" matches BOTH Exporter A (stacktrace=Error) and Exporter B.
+  svc.logger("db").error(vec!["db-err".into()]);
+
+  let b_snap = exp_b.snapshot();
+  assert_eq!(b_snap.len(), 2);
+  assert_eq!(b_snap[0].stacktrace(), None, "non-matching exporter with stacktrace enabled must not trigger capture for 'http'");
+  #[cfg(not(target_arch = "wasm32"))]
+  assert!(b_snap[1].stacktrace().is_some_and(|s| !s.is_empty()), "matching exporter A must trigger stacktrace capture for 'db'");
+  #[cfg(target_arch = "wasm32")]
+  assert_eq!(b_snap[1].stacktrace(), None);
+
+  // Ring buffer alone (when no exporter matches) must NOT capture stacktraces even though Exporter A has stacktrace enabled.
+  let svc2 = LoggerService::with_clock(16, || PINNED_EPOCH_MS);
+  strip_console(&svc2);
+  let mut cfg_db = ExporterConfig::new().with_stacktrace_level(LoggerLevel::Error);
+  cfg_db.levels = Some(cordis_logger::LogLevelFilter::parse("off,db=error").unwrap());
+  let exp_only_db = Arc::new(RecordingExporter::new(cfg_db));
+  svc2.register_exporter(exp_only_db);
+  svc2.logger("other").error(vec!["ring-only-err".into()]);
+  let hist = svc2.history();
+  assert_eq!(hist.len(), 1);
+  assert_eq!(hist[0].stacktrace(), None, "ring-buffer-only record must not capture stacktrace when no matching exporter requests it");
+}

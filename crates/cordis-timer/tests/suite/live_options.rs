@@ -865,3 +865,215 @@ async fn live_downgrade_buffer_all_to_buffer_one_or_skip_near_end_at_ms() {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn live_transition_out_of_allow_all_to_cancel_other_requeues_deferred_tick_and_continues() {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let started = Arc::new(AtomicUsize::new(0));
+  let completed = Arc::new(AtomicUsize::new(0));
+  let gate = Arc::new(Notify::new());
+  let (st_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&completed), Arc::clone(&gate));
+
+  let handle = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll), move || {
+      let (st, done, gate) = (Arc::clone(&st_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+      async move {
+        let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+          gate.notified().await;
+        }
+        done.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == 1, "allow_all run 1 started").await;
+  assert!(handle.is_running());
+
+  // Switch out of AllowAll to CancelOther while run 1 is in-flight.
+  handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::CancelOther)).unwrap();
+
+  // Next tick arrives while allow_all_active > 0 and gets deferred.
+  adv_ms(50).await;
+  yield_n(8).await;
+  assert_eq!(started.load(Ordering::SeqCst), 1, "deferred while allow_all run is active");
+
+  // Releasing run 1 must requeue the deferred tick so the job never stalls or leaks its slot.
+  gate.notify_one();
+  yield_until(|| completed.load(Ordering::SeqCst) >= 2, "deferred tick requeued and executed").await;
+  assert!(handle.is_active());
+
+  // Subsequent scheduled ticks must continue firing normally.
+  adv_ms(50).await;
+  yield_until(|| completed.load(Ordering::SeqCst) >= 3, "subsequent tick executed").await;
+
+  handle.cancel();
+  yield_until(|| timer.active_count() == 0, "no leaked timer slots").await;
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_transition_buffer_all_to_skip_pause_resume_while_running_does_not_evict() {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let started = Arc::new(AtomicUsize::new(0));
+  let completed = Arc::new(AtomicUsize::new(0));
+  let gate = Arc::new(Notify::new());
+  let (st_cb, done_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&completed), Arc::clone(&gate));
+
+  let handle = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::BufferAll), move || {
+      let (st, done, gate) = (Arc::clone(&st_cb), Arc::clone(&done_cb), Arc::clone(&gate_cb));
+      async move {
+        let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+          gate.notified().await;
+        }
+        done.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == 1, "run 1 started under BufferAll").await;
+
+  // Switch to Skip, then pause and resume while run 1 is still executing.
+  handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::Skip)).unwrap();
+  assert!(handle.pause());
+  assert!(handle.resume());
+
+  // Complete run 1: the job must replan instead of being prematurely evicted.
+  gate.notify_one();
+  yield_until(|| completed.load(Ordering::SeqCst) == 1, "run 1 finished").await;
+  yield_n(8).await;
+  assert!(handle.is_active(), "job must not be prematurely evicted after pause/resume while running");
+  assert!(handle.next_run().is_some(), "job must have a next_run scheduled");
+
+  adv_ms(50).await;
+  yield_until(|| completed.load(Ordering::SeqCst) == 2, "run 2 executed after replan").await;
+
+  handle.cancel();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_transition_out_of_allow_all_to_skip_trigger_checks_is_running() {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let started = Arc::new(AtomicUsize::new(0));
+  let gate = Arc::new(Notify::new());
+  let (st_cb, gate_cb) = (Arc::clone(&started), Arc::clone(&gate));
+
+  let handle = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(100)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll), move || {
+      let (st, gate) = (Arc::clone(&st_cb), Arc::clone(&gate_cb));
+      async move {
+        let n = st.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+          gate.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  adv_ms(100).await;
+  yield_until(|| started.load(Ordering::SeqCst) == 1, "run 1 started").await;
+  handle.update_options(JobOptionsUpdate::new().with_overlap(OverlapPolicy::Skip)).unwrap();
+  assert!(!handle.trigger(), "Skip trigger must reject while AllowAll run is still active");
+
+  gate.notify_one();
+  yield_until(|| !handle.is_running(), "run 1 finished").await;
+  assert!(handle.trigger(), "Skip trigger succeeds once AllowAll run finishes");
+  yield_until(|| started.load(Ordering::SeqCst) == 2, "manual trigger ran").await;
+
+  handle.cancel();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failure_policy_pause_on_error_and_pause_after_consecutive_failures() {
+  let ctx = Context::new();
+  let timer = TimerService;
+
+  // Validation: pause_after_consecutive_failures == 0 is invalid.
+  let err = timer.try_schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_pause_after_consecutive_failures(0), || async { Ok::<(), cordis_core::CoreError>(()) }).unwrap_err();
+  assert_eq!(err, ScheduleError::InvalidFailurePolicy);
+
+  // 1. FailurePolicy::PauseOnError pauses immediately after the first failure, and resume() recovers.
+  let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let runs = Arc::new(AtomicUsize::new(0));
+  let (ff_cb, runs_cb) = (Arc::clone(&fail_flag), Arc::clone(&runs));
+  let h1 = timer
+    .try_schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_failure_policy(FailurePolicy::PauseOnError), move || {
+      let (ff, runs) = (Arc::clone(&ff_cb), Arc::clone(&runs_cb));
+      async move {
+        runs.fetch_add(1, Ordering::SeqCst);
+        if ff.load(Ordering::SeqCst) { Err(cordis_core::CoreError::custom("boom")) } else { Ok(()) }
+      }
+    })
+    .unwrap();
+
+  adv_ms(50).await;
+  yield_until(|| h1.is_paused(), "PauseOnError paused job on first failure").await;
+  assert!(h1.is_active());
+  assert_eq!(h1.consecutive_failures(), 1);
+  assert_eq!(h1.next_run(), None);
+
+  // While paused, advancing time must not trigger additional runs.
+  step_ms(50, 3).await;
+  assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+  // Fix failure and resume: job runs again and resets consecutive_failures to 0.
+  fail_flag.store(false, Ordering::SeqCst);
+  assert!(h1.resume());
+  adv_ms(50).await;
+  yield_until(|| runs.load(Ordering::SeqCst) == 2 && h1.consecutive_failures() == 0, "resumed job succeeded").await;
+  assert!(!h1.is_paused());
+  h1.cancel();
+
+  // 2. pause_after_consecutive_failures(2): tolerates 1 failure, pauses on 2nd; live update below streak also pauses.
+  let runs2 = Arc::new(AtomicUsize::new(0));
+  let runs2_cb = Arc::clone(&runs2);
+  let h2 = timer
+    .try_schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_pause_after_consecutive_failures(2), move || {
+      let runs = Arc::clone(&runs2_cb);
+      async move {
+        runs.fetch_add(1, Ordering::SeqCst);
+        Err::<(), _>(cordis_core::CoreError::custom("transient"))
+      }
+    })
+    .unwrap();
+  assert_eq!(h2.pause_after_consecutive_failures(), Some(2));
+
+  adv_ms(50).await;
+  yield_until(|| runs2.load(Ordering::SeqCst) == 1, "first failure").await;
+  assert!(!h2.is_paused(), "should not pause after 1 of 2 failures");
+
+  adv_ms(50).await;
+  yield_until(|| h2.is_paused(), "paused on 2nd consecutive failure").await;
+  assert_eq!(h2.consecutive_failures(), 2);
+  assert!(h2.is_active());
+
+  // Raising threshold & resuming, then lowering threshold live below current streak pauses immediately.
+  h2.update_options(JobOptionsUpdate::new().with_pause_after_consecutive_failures(Some(5))).unwrap();
+  assert!(h2.resume());
+  assert!(!h2.is_paused());
+  h2.update_options(JobOptionsUpdate::new().with_pause_after_consecutive_failures(Some(2))).unwrap();
+  assert!(h2.is_paused(), "lowering pause threshold <= current streak must pause immediately");
+  h2.cancel();
+
+  // 3. AllowAll + FailurePolicy::PauseOnError pauses cleanly.
+  let h3 = timer
+    .try_schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_failure_policy(FailurePolicy::PauseOnError), || async {
+      Err::<(), _>(cordis_core::CoreError::custom("allow-all boom"))
+    })
+    .unwrap();
+  adv_ms(50).await;
+  yield_until(|| h3.is_paused(), "AllowAll PauseOnError paused job").await;
+  assert!(h3.is_active());
+  h3.cancel();
+
+  ctx.fiber().dispose().await.unwrap();
+}

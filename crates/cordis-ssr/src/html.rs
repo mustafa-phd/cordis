@@ -39,6 +39,7 @@ pub struct ServerIsland {
   pub directive: Option<ClientDirective>,
   pub endpoint: Option<Cow<'static, str>>,
   pub fallback: Html,
+  pub slots: Vec<(Cow<'static, str>, Html)>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeferredPayload {
@@ -107,7 +108,10 @@ impl Html {
       match &mut node {
         Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) => stack.extend(std::mem::take(v)),
         Html::Island(i) => stack.extend([std::mem::replace(&mut i.child, Html::Empty)].into_iter().chain(i.fallback.take())),
-        Html::ServerIsland(i) => stack.push(std::mem::replace(&mut i.fallback, Html::Empty)),
+        Html::ServerIsland(i) => {
+          stack.push(std::mem::replace(&mut i.fallback, Html::Empty));
+          stack.extend(std::mem::take(&mut i.slots).into_iter().map(|(_, h)| h));
+        }
         Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) => stack.extend([std::mem::replace(fb.as_mut(), Html::Empty)].into_iter().chain(efb.take().map(|b| *b))),
         Html::Blocking(efb, _) => stack.extend(efb.take().map(|b| *b)),
         _ => {}
@@ -121,7 +125,7 @@ impl Drop for Html {
     match self {
       Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => self.drop_iterative(),
       Html::Island(i) if !matches!(i.child, Html::Empty) || i.fallback.is_some() => self.drop_iterative(),
-      Html::ServerIsland(i) if !matches!(i.fallback, Html::Empty) => self.drop_iterative(),
+      Html::ServerIsland(i) if !matches!(i.fallback, Html::Empty) || !i.slots.is_empty() => self.drop_iterative(),
       Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
       Html::Blocking(Some(_), _) => self.drop_iterative(),
       _ => {}
@@ -176,7 +180,7 @@ pub fn island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, directive: Opt
 }
 /// Creates a deferred Server Island with pre-encoded `postcard` props and fallback HTML.
 pub fn server_island(name: impl Into<Cow<'static, str>>, props: Vec<u8>, fallback: impl Into<Html>) -> Html {
-  Html::ServerIsland(Box::new(ServerIsland { name: name.into(), props, directive: None, endpoint: None, fallback: fallback.into() }))
+  Html::ServerIsland(Box::new(ServerIsland { name: name.into(), props, directive: None, endpoint: None, fallback: fallback.into(), slots: Vec::new() }))
 }
 /// Creates a deferred Server Island by `postcard`-encoding `props`.
 pub fn try_server_island<T: Serialize>(name: impl Into<Cow<'static, str>>, props: &T, fallback: impl Into<Html>) -> Result<Html, SsrError> {
@@ -446,6 +450,17 @@ impl Html {
       _ => {}
     }
     self
+  }
+  /// Attaches a named static slot child to a [`Html::ServerIsland`].
+  pub fn slot(mut self, name: impl Into<Cow<'static, str>>, content: impl Into<Html>) -> Self {
+    if let Html::ServerIsland(island) = &mut self {
+      island.slots.push((name.into(), content.into()));
+    }
+    self
+  }
+  /// Attaches a default (`"default"`) static slot child to a [`Html::ServerIsland`].
+  pub fn slot_default(self, content: impl Into<Html>) -> Self {
+    self.slot("default", content)
   }
 }
 pub trait IntoHtml {

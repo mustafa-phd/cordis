@@ -1,7 +1,7 @@
 use crate::{body_doc, collect_stream_str, no_nonce_opts, run_node_vm, run_node_vm_modules};
 use cordis_ssr::{
-  ClientDirective, DEFAULT_SERVER_ISLAND_BASE_PATH, ServerIslandKey, ServerIslandKeyRing, ServerIslandRegistry, SsrError, decrypt_server_island_props, encrypt_server_island_props, h,
-  is_valid_server_island_name, prerender_with_options, render_to_string, render_to_string_with_options, server_island, try_server_island,
+  ClientDirective, DEFAULT_SERVER_ISLAND_BASE_PATH, NoncePolicy, RenderOptions, ServerIslandKey, ServerIslandKeyRing, ServerIslandRegistry, SsrError, decrypt_server_island_props,
+  encrypt_server_island_props, h, is_valid_server_island_name, prerender_with_options, render_to_string, render_to_string_with_options, server_island, try_server_island,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,8 +206,11 @@ async fn server_island_registry_o1_dispatch_rotation_meta_and_limits() {
   assert_eq!(resp.meta.header_values("cache-control"), vec!["private, max-age=30"]);
   assert_eq!(resp.meta.header_values("set-cookie"), vec!["cart_seen=1; Path=/; HttpOnly"]);
 
-  // Prop-less island
-  let ping = reg.render("ping", None).await.expect("render ping");
+  // Prop-less island on a keyed registry MUST require a valid capability token
+  assert!(matches!(reg.render("ping", None).await, Err(SsrError::Codec(_))));
+  assert!(matches!(reg.render("ping", Some("")).await, Err(SsrError::Codec(_))));
+  let ping_tok = encrypt_server_island_props(&k2, "ping", &[]).expect("encrypt empty props");
+  let ping = reg.render("ping", Some(&ping_tok)).await.expect("render ping with capability token");
   assert_eq!(ping.html, "<span>pong</span>");
   assert_eq!(ping.meta.header_values("cache-control"), vec!["no-store"]);
 
@@ -337,22 +340,27 @@ function createServerEnv(fetchImpl) {
     return { ok: true, status: 200, text: async () => '<p>fresh</p>' };
   });
 
-  // 1. GET at exact 2048-byte full URL boundary vs POST at 2049 bytes
-  // origin = "https://shop.example" (20), path = "/_server-islands/cart" (21), "?p=" (3) => prefix = 44 bytes
-  const p2048 = 'a'.repeat(2048 - 44);
-  const p2049 = 'a'.repeat(2049 - 44);
-  const elGet = env.mount({ 'data-cordis-island': 'cart', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/cart', 'data-cordis-props': p2048 });
-  const elPost = env.mount({ 'data-cordis-island': 'cart', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/cart', 'data-cordis-props': p2049 });
+  // 1. Any non-empty capability token MUST use POST body (never leaked in GET ?p= query string);
+  //    only empty-props islands use bare GET URL.
+  const pSmall = 'a'.repeat(32);
+  const pLarge = 'b'.repeat(2100);
+  const elPostSmall = env.mount({ 'data-cordis-island': 'cart', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/cart', 'data-cordis-props': pSmall });
+  const elPostLarge = env.mount({ 'data-cordis-island': 'cart', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/cart', 'data-cordis-props': pLarge });
+  const elGetEmpty = env.mount({ 'data-cordis-island': 'cart', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/cart' });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  assert.equal(calls[0].method, 'GET');
-  assert.equal(calls[0].url, '/_server-islands/cart?p=' + p2048);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, '/_server-islands/cart');
+  assert.equal(calls[0].body, pSmall);
   assert.equal(calls[1].method, 'POST');
   assert.equal(calls[1].url, '/_server-islands/cart');
-  assert.equal(calls[1].body, p2049);
-  assert.equal(elGet.childNodes[0].textContent, '<p>fresh</p>');
-  assert.equal(elPost.childNodes[0].textContent, '<p>fresh</p>');
-  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:server-load').length, 2);
+  assert.equal(calls[1].body, pLarge);
+  assert.equal(calls[2].method, 'GET');
+  assert.equal(calls[2].url, '/_server-islands/cart');
+  assert.equal(elPostSmall.childNodes[0].textContent, '<p>fresh</p>');
+  assert.equal(elPostLarge.childNodes[0].textContent, '<p>fresh</p>');
+  assert.equal(elGetEmpty.childNodes[0].textContent, '<p>fresh</p>');
+  assert.equal(env.docEvents.filter((e) => e.type === 'cordis:server-load').length, 3);
 
   // 2. Nested client island inside swapped server HTML hydrates automatically
   const nestedHydrated = [];
@@ -439,4 +447,182 @@ async fn island_runtime_stale_lazy_import_is_ignored_after_disconnect_reconnect(
 "#;
 
   run_node_vm_modules(js, &[("CORDIS_RUNTIME_JS", &runtime_js)]);
+}
+
+#[tokio::test]
+async fn server_island_capability_token_expiry_and_empty_props_auth() {
+  use cordis_ssr::{SERVER_ISLAND_PROPS_HEADER, decrypt_server_island_props_at, encrypt_server_island_props_with_expiry};
+  use std::time::Duration;
+
+  assert_eq!(SERVER_ISLAND_PROPS_HEADER, "x-cordis-island-props");
+
+  let key = test_key(b"expiry-k1");
+  let ring = ServerIslandKeyRing::new(key.clone());
+
+  // 1. Deterministic expiry validation via decrypt_server_island_props_at
+  let tok = encrypt_server_island_props_with_expiry(&key, "widget", b"payload", Some(1_000)).expect("encrypt");
+  assert_eq!(decrypt_server_island_props_at(&ring, "widget", &tok, 1024, 999).expect("valid before expiry"), b"payload");
+  assert!(matches!(decrypt_server_island_props_at(&ring, "widget", &tok, 1024, 1_000), Err(SsrError::Codec(_))));
+  assert!(matches!(decrypt_server_island_props_at(&ring, "widget", &tok, 1024, 1_500), Err(SsrError::Codec(_))));
+
+  // 2. Keyed RenderOptions emits a capability token even for empty props, and TTL=0 expires immediately on render
+  let opts_live = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key.clone()).with_server_island_ttl(Duration::from_secs(60));
+  let shell_live = render_to_string_with_options(server_island("ping", Vec::new(), h("span").text("...")), &opts_live).await.expect("render live shell");
+  let live_tok = shell_live.split("data-cordis-props=\"").nth(1).and_then(|s| s.split('"').next()).expect("keyed empty-props island must emit capability token");
+  assert!(!live_tok.is_empty());
+
+  let mut reg = ServerIslandRegistry::new().with_keys(ring);
+  reg.register("ping", |(): (), _| async move { Ok(h("b").text("ok")) }).expect("register");
+  assert!(matches!(reg.render("ping", None).await, Err(SsrError::Codec(_))));
+  assert_eq!(reg.render("ping", Some(live_tok)).await.expect("live token succeeds").html, "<b>ok</b>");
+
+  let opts_expired = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key).with_server_island_ttl(Duration::ZERO);
+  let shell_exp = render_to_string_with_options(server_island("ping", Vec::new(), h("span").text("...")), &opts_expired).await.expect("render expired shell");
+  let exp_tok = shell_exp.split("data-cordis-props=\"").nth(1).and_then(|s| s.split('"').next()).expect("token");
+  assert!(matches!(reg.render("ping", Some(exp_tok)).await, Err(SsrError::Codec(_))));
+}
+
+#[tokio::test]
+async fn server_island_encrypted_slotted_children_round_trip_and_security() {
+  let key = test_key(b"slots-k1");
+  let opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key.clone());
+
+  let props = CartProps { user_id: 99, currency: "EUR".into() };
+  let node = try_server_island("card", &props, h("p").text("Loading card")).expect("build island").slot("header", h("h2").text("Order Summary")).slot_default(h("p").text("Static <safe&> body"));
+
+  let shell = render_to_string_with_options(node, &opts).await.expect("render shell");
+  assert!(shell.contains("Loading card"));
+  assert!(!shell.contains("Order Summary"), "slot HTML must be encrypted inside capability token, not leaked in shell");
+  assert!(!shell.contains("Static &lt;safe&amp;&gt; body"));
+
+  let tok = shell.split("data-cordis-props=\"").nth(1).and_then(|s| s.split('"').next()).expect("token");
+
+  let mut reg = ServerIslandRegistry::new().with_keys(key.clone());
+  reg
+    .register_with_slots("card", |p: CartProps, slots: cordis_ssr::ServerIslandSlots, _| async move {
+      assert_eq!(slots.len(), 2);
+      assert!(!slots.is_empty());
+      Ok(h("article").attr("data-user", p.user_id.to_string()).child(slots.get("header")).child(h("div").attr("class", "currency").text(p.currency)).child(slots.default_slot()))
+    })
+    .expect("register card");
+
+  let resp = reg.render("card", Some(tok)).await.expect("render slotted island");
+  assert_eq!(resp.html, "<article data-user=\"99\"><h2>Order Summary</h2><div class=\"currency\">EUR</div><p>Static &lt;safe&amp;&gt; body</p></article>");
+
+  // Async suspense node inside a slot must be rejected (slots must be static HTML).
+  let bad_slot = server_island("card", Vec::new(), h("span")).slot_default(cordis_ssr::suspense(h("span"), async { h("p") }));
+  assert!(matches!(render_to_string_with_options(bad_slot, &opts).await, Err(SsrError::Codec(_))));
+
+  // Replaying the token against a different island name fails AAD verification.
+  reg.register_with_slots("other", |_: CartProps, _, _| async move { Ok(h("div")) }).expect("register other");
+  assert!(matches!(reg.render("other", Some(tok)).await, Err(SsrError::Codec(_))));
+}
+
+#[tokio::test]
+async fn island_runtime_preserves_style_link_and_table_rows_on_swap() {
+  let shell_html = render_to_string(body_doc([server_island("rows", Vec::new(), h("tr").child(h("td").text("...")))])).await;
+  let runtime_js = extract_island_runtime_js(&shell_html);
+
+  let js = r#"
+const rt = process.env.CORDIS_RUNTIME_JS;
+function runSwapTest(useTemplate) {
+  const byTag = new Map();
+  class EventTarget {
+    constructor() { this._l = new Map(); }
+    addEventListener(t, fn) { (this._l.get(t) || this._l.set(t, []).get(t)).push(fn); }
+    removeEventListener() {}
+    dispatchEvent(ev) { for (const fn of [...(this._l.get(ev.type) || [])]) fn(ev); return true; }
+  }
+  class FakeNode extends EventTarget {
+    constructor(attrs = {}, html = '') {
+      super();
+      this._attrs = { ...attrs };
+      this.childNodes = [];
+      this.html = html;
+      this.isConnected = false;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+    removeChild(ch) { const i = this.childNodes.indexOf(ch); if (i >= 0) this.childNodes.splice(i, 1); return ch; }
+    appendChild(ch) { this.childNodes.push(ch); return ch; }
+    replaceChildren(...nodes) {
+      this.childNodes = [];
+      for (const n of nodes) {
+        if (n && Array.isArray(n._fragNodes)) {
+          for (const ch of n._fragNodes) this.childNodes.push(ch);
+        } else {
+          this.childNodes.push(n);
+        }
+      }
+    }
+  }
+  class FakeDOMParser {
+    parseFromString(html) {
+      // Simulate browser DOMParser hoisting <style> and <link> into doc.head and leaving body nodes in doc.body.
+      const headNodes = [], bodyNodes = [];
+      const styleM = html.match(/<style[^>]*>[\s\S]*?<\/style>/g) || [];
+      const linkM = html.match(/<link[^>]*>/g) || [];
+      for (const s of styleM) headNodes.push(new FakeNode({}, s));
+      for (const l of linkM) headNodes.push(new FakeNode({}, l));
+      const rest = html.replace(/<style[^>]*>[\s\S]*?<\/style>/g, '').replace(/<link[^>]*>/g, '');
+      if (rest) bodyNodes.push(new FakeNode({}, rest));
+      return { head: { childNodes: headNodes }, body: { childNodes: bodyNodes } };
+    }
+  }
+  const doc = {
+    readyState: 'complete',
+    currentScript: { remove() {} },
+    addEventListener() {},
+    importNode: (n) => n,
+    createElement: useTemplate
+      ? (tag) => {
+          if (tag !== 'template') return new FakeNode();
+          const tp = {
+            content: { _fragNodes: [] },
+            set innerHTML(h) {
+              // HTML5 <template> preserves <style>, <link>, <tr>, <td> without stripping or hoisting.
+              const parts = h.match(/<style[^>]*>[\s\S]*?<\/style>|<link[^>]*>|<tr[^>]*>[\s\S]*?<\/tr>/g) || [h];
+              tp.content._fragNodes = parts.map((p) => new FakeNode({}, p));
+            },
+          };
+          return tp;
+        }
+      : undefined,
+  };
+  const customElements = { get: (n) => byTag.get(n), define: (n, c) => byTag.set(n, c) };
+  const payload = '<style>.x{color:red}</style><link rel="stylesheet" href="/a.css"><tr><td>Cell 1</td><td>Cell 2</td></tr>';
+  const sandbox = {
+    console, URL, location: { origin: 'https://shop.example' },
+    encodeURIComponent, Uint8Array, Set, Promise, Object, CustomEvent,
+    HTMLElement: FakeNode, DOMParser: FakeDOMParser,
+    fetch: async () => ({ ok: true, status: 200, text: async () => payload }),
+    document: doc, customElements,
+    setTimeout: (fn) => fn(), clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(rt, sandbox);
+  const Ctor = byTag.get('cordis-island');
+  const el = new Ctor({ 'data-cordis-island': 'rows', 'data-cordis-server': '1', 'data-cordis-url': '/_server-islands/rows' });
+  el.isConnected = true;
+  el.connectedCallback();
+  return el;
+}
+(async () => {
+  const elTmpl = runSwapTest(true);
+  const elDomParser = runSwapTest(false);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const tmplHtml = elTmpl.childNodes.map((n) => n.html).join('');
+  assert.ok(tmplHtml.includes('<style>.x{color:red}</style>'), 'template path must preserve <style>');
+  assert.ok(tmplHtml.includes('<link rel="stylesheet" href="/a.css">'), 'template path must preserve <link>');
+  assert.ok(tmplHtml.includes('<tr><td>Cell 1</td><td>Cell 2</td></tr>'), 'template path must preserve <tr>/<td>');
+
+  const dpHtml = elDomParser.childNodes.map((n) => n.html).join('');
+  assert.ok(dpHtml.includes('<style>.x{color:red}</style>'), 'DOMParser fallback must preserve <style> from doc.head');
+  assert.ok(dpHtml.includes('<link rel="stylesheet" href="/a.css">'), 'DOMParser fallback must preserve <link> from doc.head');
+  assert.ok(dpHtml.includes('<tr><td>Cell 1</td><td>Cell 2</td></tr>'), 'DOMParser fallback must preserve body nodes');
+})().catch((err) => { console.error(err); process.exit(1); });
+"#;
+
+  run_node_vm(js, &[("CORDIS_RUNTIME_JS", &runtime_js)]);
 }

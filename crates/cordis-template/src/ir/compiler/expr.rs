@@ -6,12 +6,7 @@ use cordis_ssr::{
 };
 use std::collections::HashMap;
 fn advance_span(base: SourceSpan, src: &str, off: usize) -> SourceSpan {
-  let (bytes, mut nl, mut last, mut pos) = (&src.as_bytes()[..off.min(src.len())], 0usize, None, 0usize);
-  while let Some(rel) = find_byte(b'\n', &bytes[pos..]) {
-    (nl, last, pos) = (nl + 1, Some(pos + rel), pos + rel + 1);
-  }
-  let (line, column) = last.map_or((base.line, base.column + bytes.len()), |i| (base.line + nl, bytes.len() - i));
-  SourceSpan::new(line, column, base.offset + bytes.len())
+  base.advance(src, off)
 }
 pub(super) struct ScopeTable<'a>(HashMap<&'a str, u32>);
 impl<'a> ScopeTable<'a> {

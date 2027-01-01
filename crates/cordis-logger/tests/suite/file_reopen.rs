@@ -709,3 +709,49 @@ fn reopen_invalidates_stale_archive_cache_and_prune_rescans_on_external_delete()
   let after2 = list_archives(dir2.path(), "app.log");
   assert_eq!(after2.len(), 2, "expected 2 fresh archives after reopen cleared stale cache: {after2:?}");
 }
+
+#[test]
+fn file_exporter_gzip_archive_rotation_decompresses_and_prunes() {
+  let dir = TempDir::new("file-gzip-rotation");
+  let active = dir.join("app.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true).with_max_files(Some(2))).unwrap();
+
+  let pad = "repeated-log-payload-for-compression-".repeat(3);
+  let base_ts = 1_700_000_000_000u64;
+  for i in 0..5u64 {
+    exp.export(&make_msg(i + 1, base_ts + i * 1_000, &format!("gz-line-{i}-{pad}"))).unwrap();
+  }
+  exp.flush();
+  exp.shutdown();
+
+  let list_gz = |p: &std::path::Path| -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("app.log.")).collect();
+    v.sort();
+    v
+  };
+
+  assert_eq!(exp.last_error(), None);
+  let archives = list_gz(dir.path());
+  assert_eq!(archives.len(), 2, "max_files=2 must retain exactly 2 compressed archives: {archives:?}");
+  for name in &archives {
+    assert!(name.ends_with(".gz"), "expected .gz archive, got {name}");
+    let raw = std::fs::read(dir.join(name)).unwrap();
+    assert!(raw.len() >= 18 && raw[0] == 0x1f && raw[1] == 0x8b && raw[2] == 0x08, "invalid RFC 1952 gzip header in {name}");
+    // Verify real gzip decompression matches original log format.
+    let out = Command::new("gzip").args(["-dc"]).arg(dir.join(name)).output().expect("gzip -dc must run");
+    assert!(out.status.success(), "gzip -dc failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("[I] reopen gz-line-") && text.contains(&pad), "decompressed content mismatch in {name}: {text:?}");
+    assert!(raw.len() < text.len(), "compressed archive ({}B) should be smaller than raw ({}B)", raw.len(), text.len());
+  }
+
+  // Verify retention pruning across restart (scan_archives recognizing existing .gz archives) and max_total_bytes.
+  let exp2 = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true).with_max_files(Some(1))).unwrap();
+  exp2.export(&make_msg(10, base_ts + 10_000, &format!("gz-line-10-{pad}"))).unwrap();
+  exp2.export(&make_msg(11, base_ts + 11_000, &format!("gz-line-11-{pad}"))).unwrap();
+  exp2.flush();
+  exp2.shutdown();
+  let after = list_gz(dir.path());
+  assert_eq!(after.len(), 1, "max_files=1 across restart must prune older .gz archives: {after:?}");
+  assert!(after[0].ends_with(".gz"));
+}

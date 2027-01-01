@@ -43,25 +43,9 @@ if (!customElements.get('cordis-island')) {
       }
     }
     function sw(e, html) {
-      if (typeof DOMParser === 'function') {
-        const doc = new DOMParser().parseFromString(html, 'text/html')
-        const body = doc && doc.body
-        const ns = []
-        if (body && body.childNodes) {
-          for (let i = 0; i < body.childNodes.length; i++) {
-            const ch = body.childNodes[i]
-            ns.push(typeof document.importNode === 'function' ? document.importNode(ch, true) : ch)
-          }
-        }
-        if (typeof e.replaceChildren === 'function') {
-          e.replaceChildren.apply(e, ns)
-        } else {
-          while (e.firstChild) e.removeChild(e.firstChild)
-          for (let i = 0; i < ns.length; i++) e.appendChild(ns[i])
-        }
-      } else if (typeof document.createElement === 'function') {
+      if (typeof document.createElement === 'function') {
         const tp = document.createElement('template')
-        if ('content' in tp) {
+        if (tp && 'content' in tp) {
           tp.innerHTML = html
           if (typeof e.replaceChildren === 'function') {
             e.replaceChildren(tp.content)
@@ -69,8 +53,27 @@ if (!customElements.get('cordis-island')) {
             while (e.firstChild) e.removeChild(e.firstChild)
             e.appendChild(tp.content)
           }
+          return
+        }
+      }
+      if (typeof DOMParser === 'function') {
+        const doc = new DOMParser().parseFromString(html, 'text/html')
+        const ns = []
+        const roots = [doc && doc.head, doc && doc.body]
+        for (let r = 0; r < roots.length; r++) {
+          const root = roots[r]
+          if (root && root.childNodes) {
+            for (let i = 0; i < root.childNodes.length; i++) {
+              const ch = root.childNodes[i]
+              ns.push(typeof document.importNode === 'function' ? document.importNode(ch, true) : ch)
+            }
+          }
+        }
+        if (typeof e.replaceChildren === 'function') {
+          e.replaceChildren.apply(e, ns)
         } else {
-          e.innerHTML = html
+          while (e.firstChild) e.removeChild(e.firstChild)
+          for (let i = 0; i < ns.length; i++) e.appendChild(ns[i])
         }
       } else {
         e.innerHTML = html
@@ -338,28 +341,25 @@ if (!customElements.get('cordis-island')) {
         e._h = 1
         const g = (e._g = (e._g || 0) + 1),
           p = e.getAttribute('data-cordis-props') || '',
-          gu = p ? u + (u.indexOf('?') < 0 ? '?p=' : '&p=') + encodeURIComponent(p) : u,
-          full = new URL(gu, location.origin).href,
-          useGet = full.length <= 2048,
           ac = typeof AbortController === 'function' ? new AbortController() : null
         e._ac = ac
-        const init = useGet
+        const init = p
           ? {
-              method: 'GET',
-              credentials: 'same-origin',
-              headers: { Accept: 'text/html' },
-              signal: ac ? ac.signal : undefined,
-            }
-          : {
               method: 'POST',
               credentials: 'same-origin',
               headers: { 'Content-Type': 'text/plain; charset=utf-8', Accept: 'text/html' },
               body: p,
               signal: ac ? ac.signal : undefined,
             }
+          : {
+              method: 'GET',
+              credentials: 'same-origin',
+              headers: { Accept: 'text/html' },
+              signal: ac ? ac.signal : undefined,
+            }
         Promise.resolve()
           .then(function () {
-            return fetch(useGet ? gu : u, init)
+            return fetch(u, init)
           })
           .then(function (res) {
             if (!e.isConnected || e._g !== g) return null

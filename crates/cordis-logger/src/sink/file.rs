@@ -64,6 +64,7 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
     }
     let name = entry.file_name();
     if let Some((stamp, seq, bucket_start_ms, bucket_span_ms)) = name.to_str().and_then(|n| {
+      let n = n.strip_suffix(".gz").unwrap_or(n);
       let (st, sq) = n.strip_prefix(base)?.strip_prefix('.')?.split_once('.')?;
       let sb = st.as_bytes();
       if !matches!(sb.len(), 10 | 13 | 16)
@@ -109,6 +110,7 @@ pub struct FileExporterConfig {
   pub path: PathBuf,
   pub exporter: ExporterConfig,
   pub rotation: RotationPolicy,
+  pub compress: bool,
   pub max_files: Option<usize>,
   pub max_age: Option<Duration>,
   pub max_total_bytes: Option<u64>,
@@ -120,6 +122,7 @@ impl FileExporterConfig {
   builder_setters!(
     with_exporter_config(exporter: ExporterConfig),
     with_rotation(rotation: RotationPolicy),
+    with_compress(compress: bool),
     with_max_files(max_files: Option<usize>),
     with_max_age(max_age: Option<Duration>),
     with_max_total_bytes(max_total_bytes: Option<u64>),
@@ -143,6 +146,7 @@ pub(super) struct FileState {
   dir: CapDir,
   file_name: String,
   pub(super) policy: (u64, u64),
+  compress: bool,
   max_files: Option<usize>,
   max_age_ms: Option<u64>,
   max_total_bytes: Option<u64>,
@@ -261,24 +265,62 @@ impl FileState {
     let (stamp, mut scanned) = (std::str::from_utf8(&sb[..sl]).map_err(|_| invalid("invalid archive date"))?, false);
     for _ in 0..64 {
       let cand = format!("{}.{stamp}.{seq:06}", self.file_name);
-      let renamed = match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
-          Err(me) if me.kind() == io::ErrorKind::NotFound => {
-            self.dir.rename(&self.file_name, &self.dir, &cand)?;
-            true
-          }
-          Ok(_) => false,
-          Err(me) => return Err(me),
-        },
-        Err(e) => return Err(e),
+      let gz_cand = self.compress.then(|| format!("{cand}.gz"));
+      let gz_exists = match gz_cand.as_deref().map(|g| self.dir.symlink_metadata(g)) {
+        Some(Ok(_)) => true,
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
+        Some(Err(e)) => return Err(e),
+        None => false,
+      };
+      let renamed = if gz_exists {
+        false
+      } else {
+        match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
+          Ok(()) => true,
+          Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+          Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
+            Err(me) if me.kind() == io::ErrorKind::NotFound => {
+              self.dir.rename(&self.file_name, &self.dir, &cand)?;
+              true
+            }
+            Ok(_) => false,
+            Err(me) => return Err(me),
+          },
+          Err(e) => return Err(e),
+        }
       };
       if renamed {
+        let (final_name, final_bytes) = if let Some(gz_name) = gz_cand {
+          let tmp_name = format!("{gz_name}.tmp");
+          let res = (|| -> io::Result<u64> {
+            let mut src = self.dir.open(&cand)?;
+            let mut dst = self.dir.create(&tmp_name)?;
+            let compressed = super::gzip::compress_to_gzip(&mut src, &mut dst)?;
+            dst.flush()?;
+            drop(dst);
+            drop(src);
+            match rename_noreplace(&self.dir, OsStr::new(&tmp_name), OsStr::new(&gz_name)) {
+              Ok(()) => {}
+              Err(e) if e.kind() == io::ErrorKind::Unsupported => self.dir.rename(&tmp_name, &self.dir, &gz_name)?,
+              Err(e) => return Err(e),
+            }
+            let _ = self.dir.remove_file(&cand);
+            Ok(compressed)
+          })();
+          match res {
+            Ok(bytes) => (OsString::from(gz_name), bytes),
+            Err(err) => {
+              let _ = self.dir.remove_file(&tmp_name);
+              return Err(err);
+            }
+          }
+        } else {
+          (OsString::from(cand), archived_bytes)
+        };
         sync_dir(&self.dir)?;
         self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-        return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
+        return Ok(Some(CachedArchive { stamp: sb, seq, name: final_name, bytes: final_bytes, ts_ms }));
       }
       if !std::mem::replace(&mut scanned, true) {
         self.archives = None;
@@ -418,6 +460,7 @@ impl FileExporter {
       dir,
       file_name,
       policy: (bms, limit.unwrap_or(u64::MAX)),
+      compress: config.compress,
       max_files: config.max_files,
       max_age_ms: config.max_age.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)),
       max_total_bytes: config.max_total_bytes,

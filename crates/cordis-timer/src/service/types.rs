@@ -94,6 +94,7 @@ pub enum FailurePolicy {
   #[default]
   Continue,
   StopOnError,
+  PauseOnError,
   Backoff {
     initial_delay: Duration,
     max_delay: Duration,
@@ -133,6 +134,7 @@ pub struct JobOptions {
   pub dst_policy: Option<DstPolicy>,
   pub failure_policy: Option<FailurePolicy>,
   pub max_consecutive_failures: Option<u64>,
+  pub pause_after_consecutive_failures: Option<u64>,
   pub overlap: Option<OverlapPolicy>,
   /// Optional cooperative cancellation grace period before an in-flight context-aware run is dropped.
   pub cancel_grace_period: Option<Duration>,
@@ -170,6 +172,7 @@ impl JobOptions {
     with_initial_delay => initial_delay: Duration,
     with_failure_policy => failure_policy: FailurePolicy,
     with_max_consecutive_failures => max_consecutive_failures: u64,
+    with_pause_after_consecutive_failures => pause_after_consecutive_failures: u64,
     with_overlap => overlap: OverlapPolicy,
     with_cancel_grace_period => cancel_grace_period: Duration,
     with_max_concurrent_runs => max_concurrent_runs: usize,
@@ -193,6 +196,7 @@ pub struct JobOptionsUpdate {
   pub overlap: Option<OverlapPolicy>,
   pub end_at_ms: Option<Option<i64>>,
   pub max_consecutive_failures: Option<Option<u64>>,
+  pub pause_after_consecutive_failures: Option<Option<u64>>,
   pub failure_policy: Option<FailurePolicy>,
   pub max_runs: Option<Option<u64>>,
   pub misfire: Option<Option<MisfirePolicy>>,
@@ -214,6 +218,7 @@ impl JobOptionsUpdate {
     with_overlap => overlap: OverlapPolicy,
     with_end_at_ms => end_at_ms: Option<i64>,
     with_max_consecutive_failures => max_consecutive_failures: Option<u64>,
+    with_pause_after_consecutive_failures => pause_after_consecutive_failures: Option<u64>,
     with_failure_policy => failure_policy: FailurePolicy,
     with_max_runs => max_runs: Option<u64>,
     with_misfire => misfire: Option<MisfirePolicy>,
@@ -240,6 +245,9 @@ impl JobOptionsUpdate {
     }
     if let Some(max) = self.max_consecutive_failures {
       opts.max_consecutive_failures = max;
+    }
+    if let Some(max) = self.pause_after_consecutive_failures {
+      opts.pause_after_consecutive_failures = max;
     }
     if let Some(policy) = self.failure_policy {
       opts.failure_policy = Some(policy);

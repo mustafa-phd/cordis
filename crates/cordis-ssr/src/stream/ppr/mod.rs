@@ -102,9 +102,7 @@ impl WalkMode for PrerenderWalk<'_> {
       let mut fb_html = String::new();
       let mut fb_island = false;
       let mut fb_walk = FallbackWalk::default();
-      let mut fb_budget = WalkBudget::new(budget.base_bytes.saturating_add(out.len()), budget.max_bytes, budget.max_suspense);
-      fb_budget.server_island_key = budget.server_island_key.clone();
-      fb_budget.server_island_base_path = budget.server_island_base_path.clone();
+      let mut fb_budget = budget.child_budget(budget.base_bytes.saturating_add(out.len()));
       walk_with_sink::<_, _, _, false>([*efb], &mut fb_html, &mut fb_island, (None, false), &mut fb_budget, &mut fb_walk, ());
       if let Some(e) = fb_budget.err {
         budget.err = Some(e);
