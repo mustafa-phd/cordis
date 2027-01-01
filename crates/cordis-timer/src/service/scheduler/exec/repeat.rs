@@ -169,6 +169,9 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     is_manual_trigger.then(|| job.pending_triggers -= 1);
     None
   };
+  if is_manual_trigger {
+    job.sync_pending_work();
+  }
   let eff_manual = is_manual_trigger && !is_backfill;
   let JobBody::Repeat(rb) = &mut job.body else { return (None, 0, None, None) };
   let (due_deadline, cron_target_ms, scheduled_ms) = if let Some(ts) = backfill_scheduled_ms {
@@ -402,7 +405,8 @@ impl Drop for RepeatRunGuard {
       RepeatGuardKind::AllowAll => {
         let counter = self.state.allow_all_active();
         let (prev, shard) = (release_allow_all_counter(counter), Arc::clone(self.sched.shard_for_id(self.state.id)));
-        let needs_post = prev == 1 || prev.saturating_sub(1) < self.state.max_concurrent_runs();
+        let active = prev.saturating_sub(1);
+        let needs_post = active == 0 || (self.state.has_pending_work.load(Ordering::SeqCst) && active < self.state.max_concurrent_runs());
         if needs_post && !self.state.has_flag(FLAG_EVICTED) {
           shard.run_drained(Some(&self.sched), |shard, inner| {
             let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter);

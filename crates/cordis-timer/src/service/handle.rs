@@ -213,6 +213,7 @@ pub(super) struct JobState {
   pub(super) kind: AtomicU8,
   pub(super) flags: AtomicU8,
   pub(super) removal_reason: AtomicU8,
+  pub(super) has_pending_work: AtomicBool,
   pub(super) next_run_ms: AtomicI64,
   pub(super) previous_run_ms: AtomicI64,
   pub(super) last_scheduled_ms: AtomicI64,

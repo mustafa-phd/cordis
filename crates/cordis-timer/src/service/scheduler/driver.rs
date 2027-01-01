@@ -76,7 +76,13 @@ fn drain_manual_triggers(
       JobBody::After(..) => (s, true, true),
       JobBody::Repeat(rb) => (s, false, rb.can_dispatch(rb.next_dispatch_policy(j.state.overlap_policy(), j.pending_triggers))),
     }) {
-      Some((slot, true, _)) if inner.get_slot_mut(slot).is_some_and(|j| std::mem::take(&mut j.pending_triggers) != 0) => {
+      Some((slot, true, _))
+        if inner.get_slot_mut(slot).is_some_and(|j| {
+          let had = std::mem::take(&mut j.pending_triggers) != 0;
+          had.then(|| j.sync_pending_work());
+          had
+        }) =>
+      {
         let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
         push_item(d.map(DispatchItem::After), usize::from(nr), ev, mf);
       }

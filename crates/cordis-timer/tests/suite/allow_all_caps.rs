@@ -834,136 +834,194 @@ async fn allow_all_switched_to_buffer_one_drains_buffered_trigger_and_unblocks_f
 }
 
 #[tokio::test(start_paused = true)]
-async fn raising_allow_all_max_concurrent_runs_wakes_queued_work_immediately() {
+async fn raising_allow_all_max_concurrent_runs_from_1_to_2_wakes_queued_manual_triggers() {
   let root = Context::new();
   let timer = TimerService;
+  let active = Arc::new(AtomicUsize::new(0));
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
 
-  // 1. Limit increase 1 -> 2 with queued manual triggers wakes queued trigger #2 immediately.
-  {
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+  let active_cb = Arc::clone(&active);
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(1).with_max_pending_triggers(4), move || {
+      let active = Arc::clone(&active_cb);
+      let stx = started_tx.clone();
+      let dtx = done_tx.clone();
+      async move {
+        active.fetch_add(1, Ordering::SeqCst);
+        let gate = Arc::new(Notify::new());
+        let _ = stx.send(Arc::clone(&gate));
+        gate.notified().await;
+        active.fetch_sub(1, Ordering::SeqCst);
+        let _ = dtx.send(());
+      }
+    })
+    .unwrap();
 
-    let active_cb = Arc::clone(&active);
-    let peak_cb = Arc::clone(&peak);
-    let handle = timer
-      .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(1), move || {
-        let active = Arc::clone(&active_cb);
-        let peak = Arc::clone(&peak_cb);
-        let stx = started_tx.clone();
-        let dtx = done_tx.clone();
-        async move {
-          let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          peak.fetch_max(cur, Ordering::SeqCst);
-          let gate = Arc::new(Notify::new());
-          let _ = stx.send(Arc::clone(&gate));
-          gate.notified().await;
-          active.fetch_sub(1, Ordering::SeqCst);
-          let _ = dtx.send(());
-        }
-      })
-      .unwrap();
+  // Saturate cap = 1 with run 1, then queue 2 manual triggers while saturated.
+  assert!(handle.trigger());
+  let g1 = recv_msg(&mut started_rx, "expected run 1 to start").await;
+  assert!(handle.trigger());
+  assert!(handle.trigger());
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "queued triggers must wait while cap = 1 is saturated");
+  assert_eq!(active.load(Ordering::SeqCst), 1);
+  assert_eq!(handle.runs(), 1);
 
-    assert!(handle.trigger());
-    let g1 = recv_msg(&mut started_rx, "run 1 should start").await;
-    assert!(handle.trigger(), "trigger 2 should be queued while cap=1");
-    tokio::task::yield_now().await;
-    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "trigger 2 must wait while cap=1");
-    assert_eq!(active.load(Ordering::SeqCst), 1);
+  // Raise cap 1 -> 2: run 2 must start immediately while run 1 is still in-flight, without advancing time.
+  handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(2))).unwrap();
+  let g2 = recv_msg(&mut started_rx, "expected queued trigger 2 to wake immediately on 1 -> 2 limit increase").await;
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "3rd trigger must remain queued at cap = 2");
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+  assert_eq!(handle.runs(), 2);
 
-    handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(2))).unwrap();
-    let g2 = recv_msg(&mut started_rx, "raising cap 1 -> 2 must wake queued trigger 2 immediately").await;
-    assert_eq!(active.load(Ordering::SeqCst), 2);
-    assert_eq!(peak.load(Ordering::SeqCst), 2);
-    assert_eq!(handle.runs(), 2);
+  // Completing run 1 frees a slot and must immediately dispatch the remaining queued trigger 3.
+  g1.notify_one();
+  recv_msg(&mut done_rx, "expected run 1 to complete").await;
+  let g3 = recv_msg(&mut started_rx, "expected queued trigger 3 to start after run 1 completed").await;
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+  assert_eq!(handle.runs(), 3);
 
-    g1.notify_one();
-    g2.notify_one();
-    for _ in 0..2 {
-      recv_msg(&mut done_rx, "both runs should complete").await;
-    }
-    assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
-    handle.cancel();
-  }
+  g2.notify_one();
+  g3.notify_one();
+  recv_msg(&mut done_rx, "expected run 2 to complete").await;
+  recv_msg(&mut done_rx, "expected run 3 to complete").await;
+  assert_eq!(active.load(Ordering::SeqCst), 0);
 
-  // 2. Limit increase 2 -> 4 with 2 active runs + queued manual triggers and backfill (plus replan option).
-  {
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(bool, Arc<Notify>)>();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
-
-    let active_cb = Arc::clone(&active);
-    let peak_cb = Arc::clone(&peak);
-    let handle = timer
-      .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(2), move |jctx: JobContext| {
-        let active = Arc::clone(&active_cb);
-        let peak = Arc::clone(&peak_cb);
-        let stx = started_tx.clone();
-        let dtx = done_tx.clone();
-        async move {
-          let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
-          peak.fetch_max(cur, Ordering::SeqCst);
-          let gate = Arc::new(Notify::new());
-          let _ = stx.send((jctx.is_backfill(), Arc::clone(&gate)));
-          gate.notified().await;
-          active.fetch_sub(1, Ordering::SeqCst);
-          let _ = dtx.send(());
-        }
-      })
-      .unwrap();
-
-    assert!(handle.trigger());
-    assert!(handle.trigger());
-    let (_, g1) = recv_msg(&mut started_rx, "run 1 start").await;
-    let (_, g2) = recv_msg(&mut started_rx, "run 2 start").await;
-    assert_eq!(active.load(Ordering::SeqCst), 2);
-
-    // Queue 2 manual triggers + 1 backfill entry while saturated at cap=2.
-    assert!(handle.trigger());
-    assert!(handle.trigger());
-    let bf = handle.backfill(BackfillRequest::new(10_000, 10_000)).unwrap();
-    assert_eq!(bf.scheduled_times_ms, vec![10_000]);
-    tokio::task::yield_now().await;
-    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "queued work must wait while cap=2");
-
-    // Raise cap 2 -> 4 together with a replan option (jitter): 2 queued runs must start immediately to fill cap=4.
-    handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(4)).with_jitter(Some(ms(5)))).unwrap();
-    let (bf3, g3) = recv_msg(&mut started_rx, "queued run 3 should start immediately after cap 2 -> 4").await;
-    let (bf4, g4) = recv_msg(&mut started_rx, "queued run 4 should start immediately after cap 2 -> 4").await;
-    assert!(!bf3 && !bf4);
-    assert_eq!(active.load(Ordering::SeqCst), 4);
-    assert_eq!(peak.load(Ordering::SeqCst), 4);
-    tokio::task::yield_now().await;
-    assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "5th queued item must wait at cap=4");
-
-    // Completing 1 active run frees a slot and wakes the remaining queued backfill entry.
-    g1.notify_one();
-    recv_msg(&mut done_rx, "run 1 done").await;
-    let (bf5, g5) = recv_msg(&mut started_rx, "queued backfill run 5 should start when slot frees").await;
-    assert!(bf5);
-    assert_eq!(active.load(Ordering::SeqCst), 4);
-
-    for g in [g2, g3, g4, g5] {
-      g.notify_one();
-    }
-    for _ in 0..4 {
-      recv_msg(&mut done_rx, "remaining runs should complete").await;
-    }
-    assert_eq!(active.load(Ordering::SeqCst), 0);
-    assert_eq!(handle.runs(), 5);
-    handle.cancel();
-  }
-
+  handle.cancel();
   root.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-async fn raising_allow_all_max_concurrent_runs_keeps_paused_job_paused_and_wakes_on_release() {
+async fn raising_allow_all_max_concurrent_runs_from_2_to_4_wakes_queued_triggers_and_backfill() {
   let root = Context::new();
   let timer = TimerService;
+  let active = Arc::new(AtomicUsize::new(0));
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(bool, Arc<Notify>)>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
 
+  let active_cb = Arc::clone(&active);
+  let handle = timer
+    .schedule_in_with_context(
+      &root,
+      TimerSchedule::Every(Duration::from_secs(60)),
+      JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(2).with_max_pending_triggers(4),
+      move |ctx: JobContext| {
+        let active = Arc::clone(&active_cb);
+        let stx = started_tx.clone();
+        let dtx = done_tx.clone();
+        async move {
+          active.fetch_add(1, Ordering::SeqCst);
+          let gate = Arc::new(Notify::new());
+          let _ = stx.send((ctx.is_backfill(), Arc::clone(&gate)));
+          gate.notified().await;
+          active.fetch_sub(1, Ordering::SeqCst);
+          let _ = dtx.send(());
+        }
+      },
+    )
+    .unwrap();
+
+  // Saturate cap = 2 with 2 active runs.
+  assert!(handle.trigger());
+  assert!(handle.trigger());
+  let (bf1, g1) = recv_msg(&mut started_rx, "expected run 1 to start").await;
+  let (bf2, g2) = recv_msg(&mut started_rx, "expected run 2 to start").await;
+  assert!(!bf1 && !bf2);
+  assert_eq!(active.load(Ordering::SeqCst), 2);
+
+  // Queue 2 manual triggers + 1 backfill entry while saturated.
+  assert!(handle.trigger());
+  assert!(handle.trigger());
+  let bf_out = handle.backfill(BackfillRequest::new(10_000, 10_000)).unwrap();
+  assert_eq!(bf_out.scheduled_times_ms, vec![10_000]);
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "queued work must wait while cap = 2 is saturated");
+
+  // Raise cap 2 -> 4 alongside a schedule replan option (jitter): runs 3 and 4 must wake immediately.
+  handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(4)).with_jitter(Some(ms(10)))).unwrap();
+  let (bf3, g3) = recv_msg(&mut started_rx, "expected queued trigger 3 to wake immediately on 2 -> 4").await;
+  let (bf4, g4) = recv_msg(&mut started_rx, "expected queued trigger 4 to wake immediately on 2 -> 4").await;
+  assert!(!bf3 && !bf4);
+  tokio::task::yield_now().await;
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "backfill entry must wait while cap = 4 is saturated");
+  assert_eq!(active.load(Ordering::SeqCst), 4);
+  assert_eq!(handle.runs(), 4);
+
+  // Completing run 1 frees a slot and must immediately dispatch the queued backfill entry.
+  g1.notify_one();
+  recv_msg(&mut done_rx, "expected run 1 to complete").await;
+  let (bf5, g5) = recv_msg(&mut started_rx, "expected queued backfill entry to start after run 1 completed").await;
+  assert!(bf5);
+  assert_eq!(active.load(Ordering::SeqCst), 4);
+  assert_eq!(handle.runs(), 5);
+
+  for gate in [g2, g3, g4, g5] {
+    gate.notify_one();
+  }
+  for _ in 0..4 {
+    recv_msg(&mut done_rx, "expected remaining runs to complete").await;
+  }
+  assert_eq!(active.load(Ordering::SeqCst), 0);
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn raising_allow_all_max_concurrent_runs_keeps_paused_job_paused() {
+  let root = Context::new();
+  let timer = TimerService;
+  let active = Arc::new(AtomicUsize::new(0));
+  let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
+  let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+
+  let active_cb = Arc::clone(&active);
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_secs(3600)), JobOptions::new().with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(1).with_max_pending_triggers(4), move || {
+      let active = Arc::clone(&active_cb);
+      let stx = started_tx.clone();
+      let dtx = done_tx.clone();
+      async move {
+        active.fetch_add(1, Ordering::SeqCst);
+        let gate = Arc::new(Notify::new());
+        let _ = stx.send(Arc::clone(&gate));
+        gate.notified().await;
+        active.fetch_sub(1, Ordering::SeqCst);
+        let _ = dtx.send(());
+      }
+    })
+    .unwrap();
+
+  // Start run 1, pause the job, then queue a manual trigger while saturated.
+  assert!(handle.trigger());
+  let g1 = recv_msg(&mut started_rx, "expected run 1 to start").await;
+  assert!(handle.pause());
+  assert!(handle.is_paused());
+  assert!(handle.trigger());
+
+  // Raising max_concurrent_runs on a paused job must NOT wake the paused job.
+  handle.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(2))).unwrap();
+  for _ in 0..8 {
+    tokio::task::yield_now().await;
+  }
+  assert!(handle.is_paused());
+  assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "paused job must not wake queued work on update_options");
+  assert_eq!(active.load(Ordering::SeqCst), 1);
+  assert_eq!(handle.runs(), 1);
+
+  // Clean up.
+  g1.notify_one();
+  recv_msg(&mut done_rx, "expected run 1 to complete").await;
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn allow_all_release_wakes_queued_work_when_prev_below_raised_cap() {
+  let root = Context::new();
+  let timer = TimerService;
   let active = Arc::new(AtomicUsize::new(0));
   let (started_tx, mut started_rx) = mpsc::unbounded_channel::<Arc<Notify>>();
   let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
@@ -1003,7 +1061,7 @@ async fn raising_allow_all_max_concurrent_runs_keeps_paused_job_paused_and_wakes
   assert!(matches!(started_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "paused job must not wake on update_options");
   assert_eq!(active.load(Ordering::SeqCst), 2);
 
-  // Completing run 1 drops active 2 -> 1 (< max_concurrent_runs = 4, prev = 2 < 4) and must wake the queued work.
+  // Completing run 1 drops active 2 -> 1 (1 < prev = 2 < max_concurrent_runs = 4) and must wake the queued work.
   g1.notify_one();
   recv_msg(&mut done_rx, "run 1 done").await;
   let g3 = recv_msg(&mut started_rx, "completing run with active < max_concurrent_runs must wake queued work").await;

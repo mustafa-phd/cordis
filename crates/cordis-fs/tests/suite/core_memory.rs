@@ -3833,3 +3833,79 @@ async fn walk_ignore_hidden_and_hierarchical_gitignore_memory_and_serde() {
   assert!(!both.iter().any(|p| p == "build" || p == "debug.log" || p == "src/old.bak"), "gitignore rules not applied with ignore_hidden: {both:?}");
   assert!(both.contains(&"important.log".to_owned()) && both.contains(&"src/debug.log".to_owned()) && both.contains(&"docs/build".to_owned()));
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn walk_gitignore_trailing_globstar_descendants_and_negation() {
+  let fs = mounted_mem();
+  mkdirs(
+    &fs,
+    &[
+      "memory:///gi/build/keep", "memory:///gi/build/other", "memory:///gi/dist", "memory:///gi/sub/dist/keep", "memory:///gi/pruned", "memory:///gi/multi", "memory:///gi/sub/deep_multi",
+      "memory:///gi/esc", "memory:///gi/esc_slash", "memory:///gi/logs", "memory:///gi/sub/logs/nested", "memory:///gi/out/allow/inner",
+    ],
+  )
+  .await;
+  writes(
+    &fs,
+    &[
+      (
+        "memory:///gi/.gitignore",
+        concat!(
+          "build/**\n", "!build/keep.txt\n", "!build/keep/\n", "!build/keep/inner.txt\n", "**/dist/**\n", "!sub/dist/keep.txt\n", "!sub/dist/keep/\n", "!sub/dist/keep/inner.txt\n", "pruned/\n",
+          "!pruned/keep.txt\n", "multi/**/**\n", "!multi/keep.txt\n", "**/deep_multi/**/**\n", "!sub/deep_multi/keep.txt\n", "esc/\\*\\*\n", "esc_slash\\/**\n", "!esc_slash/keep.txt\n", "*.log\n",
+          "!**/logs/**\n", "out/**\n", "!out/allow/\n", "!**/allow/**\n",
+        ),
+      ),
+      ("memory:///gi/build/keep.txt", "keep"),
+      ("memory:///gi/build/drop.txt", "drop"),
+      ("memory:///gi/build/keep/inner.txt", "keep"),
+      ("memory:///gi/build/keep/drop.txt", "drop"),
+      ("memory:///gi/build/other/drop.txt", "drop"),
+      ("memory:///gi/dist/drop.txt", "drop"),
+      ("memory:///gi/sub/dist/keep.txt", "keep"),
+      ("memory:///gi/sub/dist/drop.txt", "drop"),
+      ("memory:///gi/sub/dist/keep/inner.txt", "keep"),
+      ("memory:///gi/sub/dist/keep/drop.txt", "drop"),
+      ("memory:///gi/pruned/keep.txt", "pruned-dir"),
+      ("memory:///gi/multi/keep.txt", "keep"),
+      ("memory:///gi/multi/drop.txt", "drop"),
+      ("memory:///gi/sub/deep_multi/keep.txt", "keep"),
+      ("memory:///gi/sub/deep_multi/drop.txt", "drop"),
+      ("memory:///gi/esc/**", "literal-stars"),
+      ("memory:///gi/esc/keep.txt", "keep"),
+      ("memory:///gi/esc_slash/keep.txt", "keep"),
+      ("memory:///gi/esc_slash/drop.txt", "drop"),
+      ("memory:///gi/top.log", "drop"),
+      ("memory:///gi/logs/a.log", "keep"),
+      ("memory:///gi/sub/logs/b.log", "keep"),
+      ("memory:///gi/sub/logs/nested/c.log", "keep"),
+      ("memory:///gi/out/drop.txt", "drop"),
+      ("memory:///gi/out/allow/a.txt", "keep"),
+      ("memory:///gi/out/allow/inner/b.txt", "keep"),
+    ],
+  )
+  .await;
+
+  let rels: Vec<_> = fs.walk_with("memory:///gi/", WalkOptions::default().gitignore(true)).map(Result::unwrap).map(|e| e.relative_path).collect().await;
+
+  for expected in [
+    "build", "build/keep.txt", "build/keep", "build/keep/inner.txt", "dist", "sub/dist", "sub/dist/keep.txt", "sub/dist/keep", "sub/dist/keep/inner.txt", "multi", "multi/keep.txt", "sub/deep_multi",
+    "sub/deep_multi/keep.txt", "esc", "esc/keep.txt", "esc_slash", "esc_slash/keep.txt", "logs/a.log", "sub/logs/b.log", "sub/logs/nested/c.log", "out", "out/allow", "out/allow/a.txt",
+    "out/allow/inner", "out/allow/inner/b.txt",
+  ] {
+    assert!(rels.iter().any(|p| p == expected), "expected {expected:?} in gitignore walk, got {rels:?}");
+  }
+
+  for skipped in [
+    "build/drop.txt", "build/keep/drop.txt", "build/other", "build/other/drop.txt", "dist/drop.txt", "sub/dist/drop.txt", "sub/dist/keep/drop.txt", "pruned", "pruned/keep.txt", "multi/drop.txt",
+    "sub/deep_multi/drop.txt", "esc/**", "esc_slash/drop.txt", "top.log", "out/drop.txt",
+  ] {
+    assert!(!rels.iter().any(|p| p == skipped), "expected {skipped:?} to be gitignored, got {rels:?}");
+  }
+
+  // Non-gitignore GlobMatcher semantics remain unchanged: D/** and **/D/** still match D itself.
+  let direct = GlobMatcher::try_new(["build/**", "**/dist/**"]).unwrap();
+  assert!(direct.is_match("build") && direct.is_match("build/a.txt"));
+  assert!(direct.is_match("dist") && direct.is_match("sub/dist") && direct.is_match("sub/dist/a.txt"));
+}
