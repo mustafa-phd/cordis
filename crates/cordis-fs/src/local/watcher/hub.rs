@@ -17,6 +17,35 @@ fn matches_source(sub: &Subscriber, source: Option<EventSource>) -> bool {
   }
 }
 
+fn walk_ancestor_subs(by_root: &FastHashMap<PathBuf, PathBucket>, p: &Path, start_depth: usize, source: Option<EventSource>, mut f: impl FnMut(&Subscriber, bool)) {
+  for (offset, anc) in p.ancestors().enumerate() {
+    let Some(bucket) = by_root.get(anc) else { continue };
+    let slices: [(&[Subscriber], bool); 2] = if start_depth + offset <= 1 { [(&bucket.direct, true), (&bucket.recursive, false)] } else { [(&[], true), (&bucket.recursive, false)] };
+    for (slice, is_direct) in slices {
+      for sub in slice {
+        if matches_source(sub, source) {
+          f(sub, is_direct);
+        }
+      }
+    }
+  }
+}
+
+fn try_walk_ancestor_subs_mut(by_root: &mut FastHashMap<PathBuf, PathBucket>, p: &Path, source: Option<EventSource>, mut f: impl FnMut(&mut Subscriber) -> bool) -> bool {
+  for (depth, anc) in p.ancestors().enumerate() {
+    let Some(bucket) = by_root.get_mut(anc) else { continue };
+    let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
+    for slice in slices {
+      for sub in slice {
+        if matches_source(sub, source) && !f(sub) {
+          return false;
+        }
+      }
+    }
+  }
+  true
+}
+
 enum BatchItem {
   Ev(EventSource, notify::Result<Event>),
   #[cfg(target_os = "linux")]
@@ -238,8 +267,8 @@ impl HubWorker {
   }
 
   fn visit_matching_path(&self, p: &Path, start_depth: usize, source: Option<EventSource>, seen: &mut FastHashSet<u64>, dead: &mut Vec<u64>, mut f: impl FnMut(&Watcher)) {
-    let mut visit = |sub: &Subscriber| {
-      if !matches_source(sub, source) {
+    walk_ancestor_subs(&self.by_root, p, start_depth, source, |sub, is_direct| {
+      if is_direct && sub.is_file && start_depth == 0 && p != sub.root && (p.parent() != Some(sub.root.as_path()) || sub.target_file.as_deref() != p.file_name()) {
         return;
       }
       if seen.insert(sub.id) {
@@ -249,22 +278,7 @@ impl HubWorker {
           dead.push(sub.id);
         }
       }
-    };
-    let (mut cur, mut depth) = (Some(p), start_depth);
-    while let Some(anc) = cur {
-      if let Some(bucket) = self.by_root.get(anc) {
-        if depth <= 1 {
-          for sub in &bucket.direct {
-            if !(sub.is_file && start_depth == 0 && p != sub.root && (p.parent() != Some(sub.root.as_path()) || sub.target_file.as_deref() != p.file_name())) {
-              visit(sub);
-            }
-          }
-        }
-        bucket.recursive.iter().for_each(&mut visit);
-      }
-      cur = anc.parent();
-      depth += 1;
-    }
+    });
   }
 
   fn emit_any_global(&mut self, source: Option<EventSource>) {
@@ -349,28 +363,17 @@ impl HubWorker {
       return;
     }
     let (mut seen, mut dead, mut matched) = (FastHashSet::default(), Vec::new(), Vec::new());
+    let source = Some(EventSource::Native { follow_symlinks });
     for p in &paths {
-      let mut cur: Option<&Path> = Some(p.as_path());
-      let mut depth = 0usize;
-      while let Some(anc) = cur {
-        if let Some(bucket) = self.by_root.get(anc) {
-          let slices: [&[Subscriber]; 2] = if depth <= 1 { [&bucket.direct, &bucket.recursive] } else { [&[], &bucket.recursive] };
-          for slice in slices {
-            for sub in slice {
-              if sub.using_poll || sub.follow_symlinks != follow_symlinks || !seen.insert(sub.id) {
-                continue;
-              }
-              if sub.alive().is_some() {
-                matched.push((sub.id, p.clone()));
-              } else {
-                dead.push(sub.id);
-              }
-            }
+      walk_ancestor_subs(&self.by_root, p, 0, source, |sub, _| {
+        if seen.insert(sub.id) {
+          if sub.alive().is_some() {
+            matched.push((sub.id, p.clone()));
+          } else {
+            dead.push(sub.id);
           }
         }
-        cur = anc.parent();
-        depth += 1;
-      }
+      });
     }
     for (id, p) in matched {
       let Some(loc) = self.by_id.get(&id) else { continue };
@@ -447,38 +450,25 @@ impl HubWorker {
     let ctx = DispatchCtx { kind: ev.kind, batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
     let (mut dead, mut new_dues, mut new_seeds) = (Vec::new(), Vec::new(), Vec::new());
     let mut dispatch_ancestors = |p: &Path, handle: SubHandler<'_>| -> bool {
-      let mut cur: Option<&Path> = Some(p);
-      let mut depth = 0usize;
-      while let Some(anc) = cur {
-        if let Some(bucket) = self.by_root.get_mut(anc) {
-          let slices: [&mut [Subscriber]; 2] = if depth <= 1 { [&mut bucket.direct, &mut bucket.recursive] } else { [&mut [], &mut bucket.recursive] };
-          for slice in slices {
-            for sub in slice {
-              if self.shutdown.load(Ordering::Acquire) {
-                return false;
+      try_walk_ancestor_subs_mut(&mut self.by_root, p, Some(source), |sub| {
+        if self.shutdown.load(Ordering::Acquire) {
+          return false;
+        }
+        if let Some(res) = handle(sub, &mut self.canon_dirs) {
+          match res {
+            Ok((due, needs_seed)) => {
+              if let Some(d) = due {
+                new_dues.push((d, sub.id));
               }
-              if !matches_source(sub, Some(source)) {
-                continue;
-              }
-              let Some(res) = handle(sub, &mut self.canon_dirs) else { continue };
-              match res {
-                Ok((due, needs_seed)) => {
-                  if let Some(d) = due {
-                    new_dues.push((d, sub.id));
-                  }
-                  if needs_seed {
-                    new_seeds.push(sub.id);
-                  }
-                }
-                Err(()) => dead.push(sub.id),
+              if needs_seed {
+                new_seeds.push(sub.id);
               }
             }
+            Err(()) => dead.push(sub.id),
           }
         }
-        cur = anc.parent();
-        depth += 1;
-      }
-      true
+        true
+      })
     };
     if matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
       && let [src, dst, ..] = ev.paths.as_slice()
