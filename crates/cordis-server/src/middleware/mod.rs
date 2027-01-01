@@ -32,7 +32,6 @@ pub(super) fn get_server(ctx: &cordis_core::Context) -> crate::Res<cordis_core::
   ctx.get_named::<crate::Server>("std:server").ok_or_else(|| crate::ServerError::internal("std:server not registered"))
 }
 
-#[allow(unused_mut)]
 pub(crate) fn add_config_schema_fields(mut b: cordis_spec::ObjectBuilder) -> cordis_spec::ObjectBuilder {
   #[cfg(feature = "forwarded")]
   {

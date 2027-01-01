@@ -316,9 +316,7 @@ async fn on_response_hook_fires_after_headers_and_compression_across_all_paths_a
   // First hook intentionally panics on /panic-hook to verify isolation
   server
     .on_response(&ctx, |req, _info| async move {
-      if req.path() == "/panic-hook" {
-        panic!("on_response hook boom");
-      }
+      assert!(req.path() != "/panic-hook", "on_response hook boom");
     })
     .unwrap();
 
@@ -676,9 +674,7 @@ async fn on_response_sync_provides_borrowed_view_isolates_panics_and_coexists_wi
   // Panicking sync hook must not break response, subsequent sync hooks, or async hooks
   srv
     .on_response_sync(&ctx, |req, _info| {
-      if req.path() == "/users/panic" {
-        panic!("sync hook boom");
-      }
+      assert!(req.path() != "/users/panic", "sync hook boom");
     })
     .unwrap();
 

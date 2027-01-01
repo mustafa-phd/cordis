@@ -129,10 +129,9 @@ fn run_perf_benchmarks() {
         &jb_ctx,
         "POST",
         "/api/v1/typed/orgs/:org/repos/:repo/issues/:id",
-        |cordis_server::Path(p): cordis_server::Path<IssueParams>,
-         cordis_server::Query(q): cordis_server::Query<BenchQuery>,
-         _h: Headers,
-         cordis_server::Json(b): cordis_server::Json<BenchBody>| async move { format!("{}:{}:{}", p.org, q.page, b.priority) },
+        |Path(p): Path<IssueParams>, cordis_server::Query(q): cordis_server::Query<BenchQuery>, _h: Headers, cordis_server::Json(b): cordis_server::Json<BenchBody>| async move {
+          format!("{}:{}:{}", p.org, q.page, b.priority)
+        },
       )
       .unwrap();
     let req_typed_json = Request::post("/api/v1/typed/orgs/acme/repos/cordis/issues/42?page=2&sort=asc")

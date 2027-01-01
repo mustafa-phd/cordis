@@ -2044,7 +2044,7 @@ async fn http_json_facade_roundtrips_and_edge_cases() {
   assert!(wire.contains(r#"data: {"id":42,"tags":["alpha","beta"]}"#));
 
   // Serialization errors fail cleanly across all JSON serialization entry points.
-  let bad_map = std::collections::BTreeMap::from([((1u8, 2u8), "v")]);
+  let bad_map = BTreeMap::from([((1u8, 2u8), "v")]);
   assert!(Request::post("/x").with_json(&bad_map).is_err());
   assert!(Response::new().json(&bad_map).is_err());
   assert!(HttpResponseData::json(200, &bad_map).is_err());
@@ -2099,7 +2099,7 @@ async fn etag_middleware_weak_strong_304_412_no_store_streaming_and_schema() {
       &ctx,
       "/stream",
       cordis_server::async_handler(|_, res| async move {
-        let s = futures_util::stream::iter(vec![Ok(bytes::Bytes::from_static(b"chunked"))]);
+        let s = futures_util::stream::iter(vec![Ok(Bytes::from_static(b"chunked"))]);
         res.stream(Box::pin(s));
         Ok(())
       }),
@@ -2186,7 +2186,7 @@ async fn etag_middleware_weak_strong_304_412_no_store_streaming_and_schema() {
     .unwrap();
   srv4
     .on(&ctx4, "HEAD", "/empty-head", |_, res| async move {
-      res.status(200).bytes(bytes::Bytes::new());
+      res.status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
@@ -2449,4 +2449,38 @@ async fn etag_middleware_head_get_parity_with_compression_and_if_match() {
   assert_eq!(get_if_match.headers.get("etag"), Some(strong_tag.as_str()));
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_local_addr_reports_bound_tcp_addr_and_none_otherwise() {
+  use cordis_core::Context;
+  use cordis_server::Server;
+  use std::net::{IpAddr, Ipv4Addr};
+
+  let (mem_ctx, mem_srv) = in_mem(ServerConfig::default());
+  assert_eq!(mem_srv.local_addr(), None);
+  dispose(&mem_ctx).await;
+
+  let tcp_ctx = Context::new();
+  let tcp_cfg = ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() };
+  let tcp_srv = Server::start(&tcp_ctx, tcp_cfg).await.expect("start tcp server");
+  let addr = tcp_srv.local_addr().expect("tcp server should expose local_addr");
+  assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+  assert_ne!(addr.port(), 0);
+  assert_eq!(addr.port(), tcp_srv.port());
+  tcp_srv.close().await;
+  dispose(&tcp_ctx).await;
+
+  #[cfg(unix)]
+  {
+    let dir = TempDir::new("local-addr-uds");
+    let sock = dir.join("srv.sock");
+    let sock_str = sock.to_str().unwrap().to_owned();
+    let uds_ctx = Context::new();
+    let uds_srv = Server::start(&uds_ctx, ServerConfig::default().with_unix_socket(&sock_str)).await.expect("start unix socket server");
+    assert_eq!(uds_srv.local_addr(), None);
+    assert_eq!(uds_srv.port(), 0);
+    uds_srv.close().await;
+    dispose(&uds_ctx).await;
+  }
 }

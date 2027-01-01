@@ -78,9 +78,8 @@ async fn sse_live_stream_delivers_events_and_keep_alive_frames() {
   tx.send(Ok(SseEvent::new().event("greet").unwrap().data("hello"))).await.unwrap();
   let env = inject_get_raw(&server, "/events").await;
   assert_eq!(env.status, 200);
-  let mut stream = match env.body {
-    FinalizedBody::NativeStream { stream, .. } => stream,
-    _ => panic!("expected NativeStream for SSE"),
+  let FinalizedBody::NativeStream { mut stream, .. } = env.body else {
+    panic!("expected NativeStream for SSE");
   };
 
   let first = stream.next().await.expect("first frame").expect("ok");
@@ -1875,7 +1874,7 @@ async fn static_custom_error_pages_emit_custom_headers_without_overriding_conten
   let body_403 = b"<h1>Custom 403</h1>";
   let app = StaticApp::no_comp("static-error-page-headers", &[("errors/404.html", body_404), ("errors/403.html", body_403), (".hidden.txt", b"secret")], |c| {
     c.fallthrough = false;
-    c.dotfiles = cordis_server::static_files::DotfilesPolicy::Deny;
+    c.dotfiles = DotfilesPolicy::Deny;
     c.error_pages.insert(404, "errors/404.html".into());
     c.error_pages.insert(403, "errors/403.html".into());
     c.headers.insert("content-security-policy".into(), "default-src 'self'".into());

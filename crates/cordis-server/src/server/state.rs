@@ -6,6 +6,7 @@ use ::ntex::http::header::{HeaderName, HeaderValue};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{CachePadded, Context, EffectOutput, FastBuildHasher};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Notify;
@@ -130,6 +131,7 @@ pub(super) struct ServerState {
   pub(super) request_id_header: Option<HeaderName>,
   pub(super) security_headers: Vec<(HeaderName, HeaderValue)>,
   pub(super) bound_port: u16,
+  pub(super) bound_addr: Option<SocketAddr>,
   pub(super) bound_unix_socket: Option<String>,
   #[cfg(unix)]
   pub(super) unix_socket_cleanup: Mutex<Option<super::UnixSocketCleanup>>,
@@ -261,7 +263,7 @@ impl ServerState {
   }
 
   #[inline]
-  pub(super) fn release_active(&self) {
+  fn release_active(&self) {
     if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
       self.drain.notify_waiters();
     }
