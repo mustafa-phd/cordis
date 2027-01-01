@@ -2839,3 +2839,123 @@ fn host_pattern_set_large_fastmap_promotion_exact_suffix_ip_and_acl() {
   assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9000/v1").unwrap()).unwrap().is_none());
   assert!(proxy_cfg.resolve_for(&Url::parse("http://192.168.50.10:9001/v1").unwrap()).unwrap().is_some());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn multipart_part_file_zero_copy_streaming_and_edge_cases() {
+  use cordis_http::{Form, Part, RequestBody};
+  use futures_util::StreamExt;
+
+  async fn collect_chunks(body: RequestBody) -> Vec<ntex::util::Bytes> {
+    let mut stream = match body {
+      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
+      other => panic!("expected streaming RequestBody, got {other:?}"),
+    };
+    let mut chunks = Vec::new();
+    while let Some(item) = stream.next().await {
+      chunks.push(item.unwrap());
+    }
+    chunks
+  }
+
+  let tmp = crate::common::TempDir::new("part-file-zero-copy");
+
+  // 1. Empty file (0 bytes)
+  let empty_path = tmp.path().join("empty.txt");
+  std::fs::write(&empty_path, b"").unwrap();
+  let empty_body = Form::with_boundary("b-empty").unwrap().part("f", Part::file(&empty_path).await.unwrap()).into_body();
+  let empty_cl = empty_body.content_length().expect("empty regular file must have exact Content-Length");
+  let empty_chunks = collect_chunks(empty_body).await;
+  let empty_wire: Vec<u8> = empty_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+  assert_eq!(empty_wire.len() as u64, empty_cl);
+  assert_eq!(empty_chunks.len(), 2, "empty file should emit only header and closing boundary chunks");
+  assert_eq!(empty_wire, b"--b-empty\r\nContent-Disposition: form-data; name=\"f\"; filename=\"empty.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\r\n--b-empty--\r\n");
+
+  // 2. Small file (< 64 KiB)
+  let small_path = tmp.path().join("small.bin");
+  let small_data: Vec<u8> = (0..1337).map(|i| (i % 251) as u8).collect();
+  std::fs::write(&small_path, &small_data).unwrap();
+  let small_body = Form::with_boundary("b-small").unwrap().part("f", Part::file(&small_path).await.unwrap()).into_body();
+  let small_cl = small_body.content_length().expect("small regular file must have exact Content-Length");
+  let small_chunks = collect_chunks(small_body).await;
+  let small_wire: Vec<u8> = small_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+  assert_eq!(small_wire.len() as u64, small_cl);
+  let mut expected_small = b"--b-small\r\nContent-Disposition: form-data; name=\"f\"; filename=\"small.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+  expected_small.extend_from_slice(&small_data);
+  expected_small.extend_from_slice(b"\r\n--b-small--\r\n");
+  assert_eq!(small_wire, expected_small);
+
+  // 3. Multi-chunk file (> 64 KiB, non-aligned tail)
+  let large_path = tmp.path().join("large.bin");
+  let large_data: Vec<u8> = (0..(200 * 1024 + 37)).map(|i| ((i * 31) % 251) as u8).collect();
+  std::fs::write(&large_path, &large_data).unwrap();
+  let large_body = Form::with_boundary("b-large").unwrap().part("f", Part::file(&large_path).await.unwrap()).into_body();
+  let large_cl = large_body.content_length().expect("multi-chunk regular file must have exact Content-Length");
+  let large_chunks = collect_chunks(large_body).await;
+  let large_wire: Vec<u8> = large_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+  assert_eq!(large_wire.len() as u64, large_cl);
+  // Header + at least 4 file chunks (200 KiB + 37 B across 64 KiB chunks) + closing boundary
+  assert!(large_chunks.len() >= 6, "expected multiple file chunks, got {} total chunks", large_chunks.len());
+  let mut expected_large = b"--b-large\r\nContent-Disposition: form-data; name=\"f\"; filename=\"large.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+  expected_large.extend_from_slice(&large_data);
+  expected_large.extend_from_slice(b"\r\n--b-large--\r\n");
+  assert_eq!(large_wire, expected_large);
+
+  // 4. Partial reads from a non-regular file (Unix FIFO / named pipe)
+  #[cfg(unix)]
+  {
+    let fifo_path = tmp.path().join("stream.fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on Unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let fifo_writer_path = fifo_path.clone();
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+      use std::io::Write;
+      let mut f = std::fs::OpenOptions::new().write(true).open(&fifo_writer_path).unwrap();
+      f.write_all(b"partial-chunk-1|").unwrap();
+      f.flush().unwrap();
+      ack_rx.recv().unwrap();
+      f.write_all(b"partial-chunk-2|").unwrap();
+      f.flush().unwrap();
+      ack_rx.recv().unwrap();
+      f.write_all(b"partial-chunk-3").unwrap();
+      f.flush().unwrap();
+    });
+
+    let fifo_part = Part::file(&fifo_path).await.unwrap();
+    let fifo_body = Form::with_boundary("b-fifo").unwrap().part("pipe", fifo_part).into_body();
+    assert_eq!(fifo_body.content_length(), None, "FIFO non-regular file must not set Content-Length");
+
+    let mut stream = match fifo_body {
+      RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),
+      other => panic!("expected streaming RequestBody, got {other:?}"),
+    };
+    let mut fifo_chunks = Vec::new();
+    let mut chunk_idx = 0usize;
+    while let Some(item) = stream.next().await {
+      let chunk = item.unwrap();
+      fifo_chunks.push(chunk);
+      if chunk_idx >= 1 {
+        let _ = ack_tx.send(());
+      }
+      chunk_idx += 1;
+    }
+    writer.join().unwrap();
+
+    // Header + 3 partial data chunks + closing boundary
+    assert!(fifo_chunks.len() >= 5, "expected separate partial reads from FIFO, got {} chunks", fifo_chunks.len());
+    let fifo_wire: Vec<u8> = fifo_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+    assert_eq!(
+      fifo_wire,
+      b"--b-fifo\r\nContent-Disposition: form-data; name=\"pipe\"; filename=\"stream.fifo\"\r\nContent-Type: application/octet-stream\r\n\r\npartial-chunk-1|partial-chunk-2|partial-chunk-3\r\n--b-fifo--\r\n"
+    );
+  }
+
+  // 5. Directory rejection
+  #[cfg(unix)]
+  {
+    let err = Part::file(tmp.path()).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+  }
+}
