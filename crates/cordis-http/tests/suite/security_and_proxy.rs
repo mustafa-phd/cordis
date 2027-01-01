@@ -70,11 +70,11 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   assert!(IpRange::parse("10.0.0.0/33").is_none() && IpRange::parse("::1/129").is_none() && split_host_port("host:65536").is_none());
 
   // ProxyConfig validation, env, scheme precedence, redaction, auth_digest
-  assert_eq!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::http("not a url"))).unwrap_err().path, "proxy.http_proxy");
-  let e_scheme = validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::https("ftp://user:supersecret@127.0.0.1:21"))).unwrap_err();
+  assert_eq!(validate_http_config(&HttpConfig::default().proxy(ProxyConfig::http("not a url"))).unwrap_err().path, "proxy.http_proxy");
+  let e_scheme = validate_http_config(&HttpConfig::default().proxy(ProxyConfig::https("ftp://user:supersecret@127.0.0.1:21"))).unwrap_err();
   assert!(e_scheme.path == "proxy.https_proxy" && !e_scheme.message.contains("supersecret"));
-  assert_eq!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::all("ftp://127.0.0.1:21"))).unwrap_err().path, "proxy.all_proxy");
-  assert!(validate_http_config(&HttpConfig::default().with_proxy(ProxyConfig::http("http://user:pass@127.0.0.1:8080").with_https_proxy("http://127.0.0.1:8443"))).is_ok());
+  assert_eq!(validate_http_config(&HttpConfig::default().proxy(ProxyConfig::all("ftp://127.0.0.1:21"))).unwrap_err().path, "proxy.all_proxy");
+  assert!(validate_http_config(&HttpConfig::default().proxy(ProxyConfig::http("http://user:pass@127.0.0.1:8080").with_https_proxy("http://127.0.0.1:8443"))).is_ok());
 
   let _ = ProxyConfig::from_env();
   let env_map = HashMap::from([
@@ -130,7 +130,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
     &["http://127.0.0.1:1234/", "http://192.168.1.5:9000/", "http://10.25.30.40/", "http://[::1]:8080/", "https://[2001:db8::1]:8443/", "http://[fe80::1234]/"],
     &["http://192.168.1.5:9001/", "http://11.0.0.1/", "https://[2001:db8::1]:443/", "http://[2001:4860:4860::8888]/"],
   );
-  assert!(validate_http_config(&HttpConfig::default().with_proxy(net)).is_ok() && validate_http_config(&HttpConfig::default().with_proxy(base.clone().with_no_proxy(" , , "))).is_ok());
+  assert!(validate_http_config(&HttpConfig::default().proxy(net)).is_ok() && validate_http_config(&HttpConfig::default().proxy(base.clone().with_no_proxy(" , , "))).is_ok());
   assert_no_proxy(&base.clone().with_no_proxy("0.0.0.0/0"), &["http://93.184.216.34/", "http://[::ffff:93.184.216.34]/"], &["http://[::1]/"]);
   assert_no_proxy(&base.clone().with_no_proxy("::/0"), &["http://[::1]/", "http://[::ffff:10.0.0.1]/"], &["http://10.0.0.1/"]);
   assert_no_proxy(
@@ -168,7 +168,7 @@ fn proxy_config_validation_env_no_proxy_and_host_normalization() {
   ] {
     let c = base.clone().with_no_proxy(bad);
     assert_err_code(&c.resolve_for(&probe).unwrap_err(), HttpErrorCode::ConfigError);
-    assert_eq!(validate_http_config(&HttpConfig::default().with_proxy(c)).unwrap_err().path, "proxy.no_proxy");
+    assert_eq!(validate_http_config(&HttpConfig::default().proxy(c)).unwrap_err().path, "proxy.no_proxy");
   }
   assert_no_proxy(
     &base.clone().with_no_proxy("svc.internal:8080, svc.internal:8443, svc.internal:8080, 10.1.2.3:8080, 10.1.2.3:9090, widen-a.test:8080, widen-a.test, widen-b.test, widen-b.test:8080"),
@@ -436,7 +436,7 @@ http_test!(pinned_https_direct_unpinned_and_connect_proxy_isolation, {
   // Pinned HTTPS CONNECT proxy isolation (both block_private_ips=false and true)
   for block_priv in [false, true] {
     let (proxy, seen) = spawn_connect_proxy(None).await;
-    let mut cfg = HttpConfig::new().with_tls(tls.clone()).with_proxy(ProxyConfig::https(proxy.url())).keep_alive(true);
+    let mut cfg = HttpConfig::new().tls(tls.clone()).proxy(ProxyConfig::https(proxy.url())).keep_alive(true);
     if block_priv {
       cfg = cfg.block_private_ips(true).allow_loopback(true);
     }
@@ -453,7 +453,7 @@ http_test!(pinned_forward_proxy_colocated_concurrent_and_upgrade_pool_isolation,
   // Pinned forward HTTP proxy isolation
   let proxy = spawn_forward_proxy(true).await;
   let (srv_a, srv_b) = (spawn_keep_alive_server("proxy-a").await, spawn_keep_alive_server("proxy-b").await);
-  let (ctx, http) = http_with_ntex(HttpConfig::default().with_proxy(ProxyConfig::http(proxy.server.url())), NtexTransportConfig::new().workers(1));
+  let (ctx, http) = http_with_ntex(HttpConfig::default().proxy(ProxyConfig::http(proxy.server.url())), NtexTransportConfig::new().workers(1));
   for (addr, exp) in [(srv_a.addr(), "proxy-a"), (srv_b.addr(), "proxy-b"), (srv_a.addr(), "proxy-a"), (srv_b.addr(), "proxy-b")] {
     assert_eq!(http.get("http://same-proxy-host.cordis.invalid/probe").pinned_addrs(vec![addr]).send().await.unwrap().text().await.unwrap(), exp);
   }
@@ -1160,7 +1160,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
     .spawn()
     .await;
   let proxy = spawn_forward_proxy(false).await;
-  let (_c, http) = http_client(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy.server.port()))));
+  let (_c, http) = http_client(HttpConfig::default().proxy(ProxyConfig::http(format!("http://alice%40corp:p%3Ass@127.0.0.1:{}", proxy.server.port()))));
   let tget = origin.url_for("/hello?x=1");
   assert_eq!(get_text(&http, &tget).await, "origin:GET /hello?x=1 HTTP/1.1:");
   assert_eq!(
@@ -1181,7 +1181,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
     .await;
   let oa = spawn_redirect_server(302, ob.url_for("/final")).await;
   let pcfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy.server.port()));
-  let (_c2, http2) = http_client(HttpConfig::default().with_proxy(pcfg.clone()));
+  let (_c2, http2) = http_client(HttpConfig::default().proxy(pcfg.clone()));
   assert_eq!(http2.get(oa.url_for("/start")).header("proxy-authorization", "Basic explicit").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap(), "origin-b");
   assert_eq!(seen_pauth.lock().unwrap().as_slice(), &[None]);
   assert_ssrf_blocked(&http2.request(&oa.url_for("/start"), req().block_private_ips(true).proxy(pcfg)).await.unwrap_err());
@@ -1200,7 +1200,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
     .spawn_at("[::1]:0")
     .await
     .unwrap();
-  let (ctx6, http6) = http_client(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://[::1]:{}", v6_srv.port()))));
+  let (ctx6, http6) = http_client(HttpConfig::default().proxy(ProxyConfig::http(format!("http://[::1]:{}", v6_srv.port()))));
   assert_eq!(get_text(&http6, "http://example.invalid/v6").await, "via-ipv6");
   assert_eq!(*seen_v6.lock().unwrap(), "GET http://example.invalid/v6 HTTP/1.1");
   ctx6.fiber().dispose().await.unwrap();
@@ -1215,7 +1215,7 @@ http_test!(forward_proxy_auth_redirect_ipv6_ssrf_and_no_proxy, {
     http_redirect_response(302, &rtgt, &[])
   })
   .await;
-  let (ctx_np, http_np) = http_client(HttpConfig::default().with_proxy(ProxyConfig::http(psrv.url()).with_no_proxy(format!("127.0.0.1:{}", orig.addr().port()))));
+  let (ctx_np, http_np) = http_client(HttpConfig::default().proxy(ProxyConfig::http(psrv.url()).with_no_proxy(format!("127.0.0.1:{}", orig.addr().port()))));
   assert_eq!(http_np.get("http://external.example/s").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap(), "direct-ok");
   assert_eq!(get_text(&http_np, &orig.url_for("/d")).await, "direct-ok");
   assert_eq!((phits.load(Ordering::SeqCst), orig.total_reqs.load(Ordering::SeqCst)), (1, 2));
@@ -1695,7 +1695,7 @@ http_test!(proxy_stream_upload_100_continue_sharding_eviction_and_wire_limits, {
 
   // Proxy multi-worker sharding & same-origin affinity + LRU eviction closes idle socket
   let ps = RouteServer::new().fallback(|_| RouteAction::raw(http_ok_plain(b"ok"), true)).spawn().await;
-  let (ctx, hs) = http_with_ntex(HttpConfig::default().with_proxy(ProxyConfig::http(ps.url())), NtexTransportConfig::new().workers(4));
+  let (ctx, hs) = http_with_ntex(HttpConfig::default().proxy(ProxyConfig::http(ps.url())), NtexTransportConfig::new().workers(4));
   let workers = Arc::new(Mutex::new(HashSet::<String>::new()));
   for i in 0..32 {
     let w = Arc::clone(&workers);
@@ -1772,10 +1772,10 @@ http_test!(https_connect_tunnel_errors_lf_wire_limits_and_https_egress_proxy, {
   let exp_auth = format!("Basic {}", BASE64_STANDARD.encode("proxyuser:very-secret-pass"));
   let (psrv, connects) = spawn_connect_proxy(Some(exp_auth)).await;
   let tls = test_tls_config();
-  let (_c, http) = http_client(HttpConfig::new().with_tls(tls.clone()).with_proxy(ProxyConfig::https(format!("http://proxyuser:very-secret-pass@127.0.0.1:{}", psrv.port()))));
+  let (_c, http) = http_client(HttpConfig::new().tls(tls.clone()).proxy(ProxyConfig::https(format!("http://proxyuser:very-secret-pass@127.0.0.1:{}", psrv.port()))));
   assert_eq!(get_text(&http, &format!("https://127.0.0.1:{}/s", origin.port())).await, "tunnel-ok!");
   assert_eq!((connects.lock().unwrap().len(), saw_pauth.load(Ordering::SeqCst)), (1, 0));
-  let bad = http.extend(HttpConfig::new().with_tls(tls.clone()).with_proxy(ProxyConfig::https(format!("http://proxyuser:wrong-secret-pass@127.0.0.1:{}", psrv.port()))));
+  let bad = http.extend(HttpConfig::new().tls(tls.clone()).proxy(ProxyConfig::https(format!("http://proxyuser:wrong-secret-pass@127.0.0.1:{}", psrv.port()))));
   let e407 = expect_err_code(bad.get(format!("https://127.0.0.1:{}/s", origin.port())).send().await, HttpErrorCode::NetworkError);
   assert!(e407.message().contains("407") && !e407.message().contains("wrong-secret-pass"));
 
@@ -2164,7 +2164,7 @@ http_test!(proxy_tcp_socket_options_local_address_nodelay_keepalive_and_family_m
 
     let tls = test_tls_config();
     let target_url = format!("https://localhost:{}/tunnel", tls_origin.port());
-    let (ctx_c, http_c) = single_worker_http(HttpConfig::new().with_tls(tls).proxy(ProxyConfig::https(conn_proxy.url())).local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
+    let (ctx_c, http_c) = single_worker_http(HttpConfig::new().tls(tls).proxy(ProxyConfig::https(conn_proxy.url())).local_address(v4).tcp_nodelay(true).tcp_keepalive(ka));
     assert_eq!(timed(get_text(&http_c, &target_url), "connect proxy tcp opts").await, "connect-tcp-ok");
     assert_eq!(*observed_conn_peer.lock().unwrap(), Some(v4));
 
@@ -2387,7 +2387,7 @@ http_test!(async_dns_resolver_http_https_proxy_port0_and_static_override_precede
   #[cfg(feature = "tls")]
   {
     let tls_srv = spawn_tls_keep_alive_server("tls-async-dns").await;
-    let http_tls = http.extend(HttpConfig::new().with_tls(test_tls_config()));
+    let http_tls = http.extend(HttpConfig::new().tls(test_tls_config()));
     assert_eq!(timed(get_text(&http_tls, &format!("https://localhost:{}/direct-tls", tls_srv.port())), "direct https via async dns").await, "tls-async-dns");
 
     let (connect_proxy, seen) = spawn_connect_proxy(None).await;
@@ -2561,7 +2561,7 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
     let legacy: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080"}"#).unwrap();
     assert!(legacy.headers.is_empty());
 
-    let http_cfg = HttpConfig::default().with_proxy(cfg.clone());
+    let http_cfg = HttpConfig::default().proxy(cfg.clone());
     let jv = serde_json::to_value(&http_cfg).unwrap();
     assert!(cordis_http::config_schema().validate(&json_to_cv(&jv)).is_ok());
   }
@@ -2595,7 +2595,7 @@ fn proxy_custom_headers_builders_validation_redaction_serde_and_auth_digest() {
   ];
   for (k, v) in bad_cases {
     let bad = ProxyConfig::http("http://proxy.local:8080").header(k, v);
-    let err_cfg = validate_http_config(&HttpConfig::default().with_proxy(bad.clone())).unwrap_err();
+    let err_cfg = validate_http_config(&HttpConfig::default().proxy(bad.clone())).unwrap_err();
     assert_eq!(err_cfg.path, "proxy.headers", "expected proxy.headers path for ({k:?}, {v:?})");
     assert!(!err_cfg.message.contains("evil"), "error must not leak header value");
     let err_res = bad.resolve_for(&url_http).unwrap_err();
@@ -2819,7 +2819,7 @@ http_test!(proxy_custom_headers_http_https_connect_redirect_and_socks_isolation,
     })
     .await;
 
-    let (ctx_tls, http_tls) = single_worker_http(HttpConfig::new().with_tls(test_tls_config()));
+    let (ctx_tls, http_tls) = single_worker_http(HttpConfig::new().tls(test_tls_config()));
     let target_url = format!("https://localhost:{}/secret", tls_origin.port());
     let p_a = ProxyConfig::https(format!("http://urluser:urlpass@127.0.0.1:{}", connect_proxy.port())).header("X-Proxy-Tenant", "tenant-a").custom_http_auth("Bearer connect-token-a");
     let p_b = ProxyConfig::https(format!("http://urluser:urlpass@127.0.0.1:{}", connect_proxy.port())).header("X-Proxy-Tenant", "tenant-b").custom_http_auth("Bearer connect-token-b");

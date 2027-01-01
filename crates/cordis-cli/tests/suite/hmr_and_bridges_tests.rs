@@ -3066,22 +3066,24 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   assert_eq!(tpl_html(&child_svc, "child.cordis"), "<p>child-v2</p>");
   hmr.dispose();
 
-  // 2. Failed synchronous watcher is pruned and disposed by wait_watchers_ready so retry succeeds.
-  let FailOnceWatchFixture { provider, .. } = fail_once_watch_fs("simulated sync watch failure");
+  // 2. Failed watch_dir_async disposes the failed watcher and leaves active_watchers empty so retry succeeds.
+  let FailOnceWatchFixture { provider, watchers, .. } = fail_once_watch_fs("simulated async watch failure");
   let fs = Fs::new();
   let _mount = fs.mount("file:", provider).unwrap();
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
   let url = Url::from_directory_path(&root_dir).unwrap();
 
-  #[allow(deprecated)]
-  let failed = hmr2.watch_dir(&fs, url.clone()).expect("sync watch_dir registers watcher before readiness");
-  assert_eq!(hmr2.active_watchers().len(), 1);
+  let err = match hmr2.watch_dir_async(&fs, url.clone()).await {
+    Err(e) => e,
+    Ok(_) => panic!("first watch_dir_async must fail"),
+  };
+  assert!(matches!(err, HmrError::Fs(_)), "expected HmrError::Fs, got: {err:?}");
+  assert!(hmr2.active_watchers().is_empty(), "failed watcher must not remain in active_watchers");
   let ready2 = hmr2.wait_watchers_ready().await;
   assert!(ready2.is_empty(), "failed watcher must not be returned as ready");
-  assert!(hmr2.active_watchers().is_empty(), "failed watcher must be pruned from active_watchers");
-  assert!(failed.is_closed(), "pruned watcher must be disposed");
+  assert!(watchers.lock().unwrap()[0].is_closed(), "failed watcher must be disposed");
 
-  let retried = hmr2.watch_dir_async(&fs, url).await.expect("retry after pruning failed watcher must succeed");
+  let retried = hmr2.watch_dir_async(&fs, url).await.expect("retry after failed watcher must succeed");
   assert!(retried.is_ready());
   assert_eq!(hmr2.active_watchers().len(), 1);
   hmr2.dispose();
@@ -3406,22 +3408,11 @@ fn hmr_template_cache_registration_sync_fallback_without_tokio_runtime() {
 
 #[cfg(feature = "hmr")]
 #[test]
-fn hmr_watch_dir_outside_tokio_returns_invalid_error_and_local_fs_watch_dir_async_delivers_events() {
-  use cordis_fs::{Fs, LocalFs, MemoryFs};
+fn hmr_local_fs_watch_dir_async_delivers_events() {
+  use cordis_fs::{Fs, LocalFs};
   use url::Url;
 
-  // 1. Calling deprecated sync watch_dir outside a Tokio runtime returns Err(HmrError::Invalid) instead of panicking.
-  let fs_mem = Fs::new();
-  let _m = fs_mem.mount("mem:", Arc::new(MemoryFs::new())).unwrap();
-  let hmr_sync = WasmHmr::with_defaults(Context::new(), test_loader());
-  #[allow(deprecated)]
-  let Err(err) = hmr_sync.watch_dir(&fs_mem, "mem:///root") else {
-    panic!("watch_dir outside Tokio must return Err");
-  };
-  assert!(matches!(err, HmrError::Invalid(_)), "expected HmrError::Invalid outside Tokio, got: {err:?}");
-  hmr_sync.dispose();
-
-  // 2. Real LocalFs with watch_dir_async registers and delivers CSS change events inside Tokio.
+  // Real LocalFs with watch_dir_async registers and delivers CSS change events inside Tokio.
   let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
   rt.block_on(async {
     let dir = TestProject::new("hmr-localfs-watch-async");

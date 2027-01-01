@@ -33,7 +33,7 @@ impl Request {
     let bad = self
       .inner
       .headers
-      .get_first("content-type")
+      .get("content-type")
       .and_then(|ct| ct.split(';').next())
       .map(http::trim_http_ows)
       .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded"));

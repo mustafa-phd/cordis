@@ -1719,7 +1719,7 @@ fn tls_unit_pq_digest_cache_validation_and_mtls_redaction() {
   let base = HttpTlsConfig::new().with_session_cache_capacity(111);
   let exp = base.digest();
   let cloned = base.clone();
-  let merged = HttpConfig::default().with_tls(base.clone()).merge(&HttpConfig::default());
+  let merged = HttpConfig::default().tls(base.clone()).merge(&HttpConfig::default());
   let fresh = HttpTlsConfig::new().with_session_cache_capacity(111);
   for c in [&cloned, merged.tls.as_ref().unwrap(), &fresh] {
     assert_eq!((c, c.digest()), (&base, exp));
@@ -1740,10 +1740,10 @@ fn tls_unit_pq_digest_cache_validation_and_mtls_redaction() {
 
   // Validated TLS cache reuse & never cache invalid
   let (t1, t2) = (HttpTlsConfig::new().with_session_cache_capacity(313), HttpTlsConfig::new().with_session_cache_capacity(313));
-  validate_http_config(&HttpConfig::default().with_tls(t1.clone())).unwrap();
+  validate_http_config(&HttpConfig::default().tls(t1.clone())).unwrap();
   let (a1, a2) = (cached_http_rustls_client_config(&t1).unwrap(), cached_http_rustls_client_config(&t2).unwrap());
   assert!(Arc::ptr_eq(&a1, &a2) && a1.alpn_protocols == vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-  for bad in [HttpConfig::default().with_tls(HttpTlsConfig::new().with_custom_ca_pem("bad")), HttpConfig::default().with_tls(HttpTlsConfig::new().with_custom_ca_der(vec![0xFF, 0x00]))] {
+  for bad in [HttpConfig::default().tls(HttpTlsConfig::new().with_custom_ca_pem("bad")), HttpConfig::default().tls(HttpTlsConfig::new().with_custom_ca_der(vec![0xFF, 0x00]))] {
     let (e1, e2) = (validate_http_config(&bad).unwrap_err(), validate_http_config(&bad).unwrap_err());
     assert_eq!((e1.path.as_str(), e2.path.as_str(), e1.message), ("tls", "tls", e2.message));
   }
@@ -1767,7 +1767,7 @@ fn tls_unit_pq_digest_cache_validation_and_mtls_redaction() {
     ("mismatched-cert-and-key", ClientIdentity::from_pem(TEST_CLIENT_CERT_PEM.as_bytes(), TEST_UNTRUSTED_CLIENT_KEY_PEM.as_bytes())),
   ] {
     let tls_cfg = test_tls_config().with_client_identity(id);
-    let http_cfg = HttpConfig::default().with_tls(tls_cfg.clone());
+    let http_cfg = HttpConfig::default().tls(tls_cfg.clone());
     let ve = validate_http_config(&http_cfg).expect_err(label);
     if label.starts_with("empty-") {
       assert_eq!(ve.path, "tls.clientIdentity");
@@ -1785,7 +1785,7 @@ fn tls_unit_pq_digest_cache_validation_and_mtls_redaction() {
     HttpTlsConfig::new().with_client_identity_pem_bundle([TEST_CLIENT_CERT_PEM.as_bytes(), TEST_CLIENT_KEY_PEM.as_bytes()].concat()),
     HttpTlsConfig::new().with_client_identity_der(vec![cert_d], pkcs8_der),
   ] {
-    for dbg in [format!("{cfg:?}"), format!("{:?}", HttpConfig::default().with_tls(cfg.clone()))] {
+    for dbg in [format!("{cfg:?}"), format!("{:?}", HttpConfig::default().tls(cfg.clone()))] {
       assert!(dbg.contains("[REDACTED]") && !dbg.contains(key_marker) && !dbg.contains("BEGIN PRIVATE KEY") && !dbg.contains(&der_prefix));
     }
     assert_eq!(from_postcard_bytes::<HttpTlsConfig>(&to_postcard_bytes(&cfg).unwrap()).unwrap(), cfg);
@@ -1922,7 +1922,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   assert_eq!(transport.thread_count(), 0);
   assert_err_code(&root.request(&format!("https://localhost:{}/root", srv.port()), req().timeout(3_000)).await.unwrap_err(), HttpErrorCode::TlsCertificateError);
   assert_eq!(transport.thread_count(), 2);
-  let ext = root.extend(HttpConfig::default().with_tls(mtls_config_a()));
+  let ext = root.extend(HttpConfig::default().tls(mtls_config_a()));
   assert!(ext.request(&format!("https://localhost:{}/extended", srv.port()), req()).await.unwrap().text().await.unwrap().contains("client=client-a:path=/extended"));
   assert_eq!(transport.thread_count(), 2);
 
@@ -1938,7 +1938,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
     HttpTlsConfig::new().with_client_identity(ClientIdentity::from_der(vec![cert_der(TEST_CLIENT_A_CERT_PEM)], vec![0xFF, 0x00, 0x01])),
     HttpTlsConfig::new().with_client_identity_pem(TEST_CLIENT_A_CERT_PEM.as_bytes(), TEST_CLIENT_B_KEY_PEM.as_bytes()),
   ] {
-    expect_err_code(root.extend(HttpConfig::default().with_tls(bad)).request("https://127.0.0.1:1/never-dialed", req()).await, HttpErrorCode::ConfigError);
+    expect_err_code(root.extend(HttpConfig::default().tls(bad)).request("https://127.0.0.1:1/never-dialed", req()).await, HttpErrorCode::ConfigError);
   }
   ctx.fiber().dispose().await.unwrap();
   drop(conns);
@@ -1947,15 +1947,15 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   let ((pq_srv, _), (cl_srv, _)) = (spawn_tls_server(false, ServerKexMode::PqOnly).await, spawn_tls_server(false, ServerKexMode::ClassicalOnly).await);
   let root_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(false);
   let strict_tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(PROP_CA_CERT_PEM.as_bytes()).with_require_pq_kex(true);
-  let (ctx2, root2) = http_client(HttpConfig::default().with_tls(root_tls));
+  let (ctx2, root2) = http_client(HttpConfig::default().tls(root_tls));
   assert_eq!(root2.request(&format!("https://localhost:{}/base", cl_srv.port()), req()).await.unwrap().status, 200);
-  let child_ctx = ctx2.extend().intercept::<Http>(HttpConfig::default().with_tls(strict_tls.clone()));
+  let child_ctx = ctx2.extend().intercept::<Http>(HttpConfig::default().tls(strict_tls.clone()));
   let ih = root2.for_context(&child_ctx);
   assert_eq!(ih.request(&format!("https://localhost:{}/ipq", pq_srv.port()), req()).await.unwrap().status, 200);
   assert_err_code(&ih.request(&format!("https://localhost:{}/icl", cl_srv.port()), req().timeout(3_000)).await.unwrap_err(), HttpErrorCode::TlsProtocolError);
-  assert_eq!(root2.request(&format!("https://localhost:{}/ppq", pq_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls.clone()))).await.unwrap().status, 200);
+  assert_eq!(root2.request(&format!("https://localhost:{}/ppq", pq_srv.port()), req_with_config(HttpConfig::default().tls(strict_tls.clone()))).await.unwrap().status, 200);
   assert_err_code(
-    &root2.request(&format!("https://localhost:{}/pcl", cl_srv.port()), req_with_config(HttpConfig::default().with_tls(strict_tls)).timeout(3_000)).await.unwrap_err(),
+    &root2.request(&format!("https://localhost:{}/pcl", cl_srv.port()), req_with_config(HttpConfig::default().tls(strict_tls)).timeout(3_000)).await.unwrap_err(),
     HttpErrorCode::TlsProtocolError,
   );
   ctx2.fiber().dispose().await.unwrap();
@@ -1964,7 +1964,7 @@ http_test!(tls_propagation_overrides_pool_isolation_redirects_and_invalid_fail_c
   let (psrv, pconns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
   let (addr, url) = (psrv.addr(), format!("https://localhost:{}/pool", psrv.port()));
   let (ctx3, _, root3) = register_with_workers(1);
-  let (ca, cb) = (root3.extend(HttpConfig::default().with_tls(mtls_config_a())), root3.extend(HttpConfig::default().with_tls(mtls_config_b())));
+  let (ca, cb) = (root3.extend(HttpConfig::default().tls(mtls_config_a())), root3.extend(HttpConfig::default().tls(mtls_config_b())));
   let (a1, b1, a2, b2) = (req_text(&ca, &url, req()).await, req_text(&cb, &url, req()).await, req_text(&ca, &url, req()).await, req_text(&cb, &url, req()).await);
   assert!(a1.contains("client=client-a") && b1.contains("client=client-b") && a1 == a2 && b1 == b2 && a1.split(':').next() != b1.split(':').next() && pconns.load(Ordering::SeqCst) == 2);
   let to_cfg = HttpConfig { connect_timeout: Some(3_000), ..HttpConfig::default() };
@@ -1984,28 +1984,28 @@ async fn tls_config_and_shared_validated_caches_hit_across_overrides_and_validat
   let (ctx, transport, root) = register_with_workers(2);
   let b0 = transport.tls_cache_builds();
   assert_err_code(
-    &root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await.unwrap_err(),
+    &root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().tls(HttpTlsConfig::default())).timeout(2_000)).await.unwrap_err(),
     HttpErrorCode::TlsCertificateError,
   );
   assert_eq!(transport.tls_cache_builds(), b0);
 
   let (ua, ub) = (mtls_config_a().with_session_cache_capacity(911), mtls_config_b().with_session_cache_capacity(912));
   let (ba, ha) = (transport.tls_cache_builds(), transport.tls_cache_hits());
-  let ca = root.extend(HttpConfig::default().with_tls(ua.clone()));
+  let ca = root.extend(HttpConfig::default().tls(ua.clone()));
   for i in 0..4 {
     assert_eq!(ca.request(&format!("https://localhost:{port}/a-{i}"), req()).await.unwrap().status, 200);
   }
   for i in 0..3 {
-    assert_eq!(root.request(&format!("https://localhost:{port}/oa-{i}"), req_with_config(HttpConfig::default().with_tls(ua.clone()))).await.unwrap().status, 200);
+    assert_eq!(root.request(&format!("https://localhost:{port}/oa-{i}"), req_with_config(HttpConfig::default().tls(ua.clone()))).await.unwrap().status, 200);
   }
   assert!(transport.tls_cache_len() >= 1 && transport.tls_cache_builds() > ba && transport.tls_cache_hits() >= ha + 3);
 
   let (bb, hb) = (transport.tls_cache_builds(), transport.tls_cache_hits());
-  let cb = root.extend(HttpConfig::default().with_tls(ub.clone()));
+  let cb = root.extend(HttpConfig::default().tls(ub.clone()));
   for i in 0..2 {
     assert_eq!(cb.request(&format!("https://localhost:{port}/b-{i}"), req()).await.unwrap().status, 200);
   }
-  assert_eq!(root.request(&format!("https://localhost:{port}/ob"), req_with_config(HttpConfig::default().with_tls(ub))).await.unwrap().status, 200);
+  assert_eq!(root.request(&format!("https://localhost:{port}/ob"), req_with_config(HttpConfig::default().tls(ub))).await.unwrap().status, 200);
   assert!(transport.tls_cache_len() >= 2 && transport.tls_cache_builds() > bb && transport.tls_cache_hits() > hb);
 
   // Shared validated TLS cache builds once across validation + requests
@@ -2013,16 +2013,16 @@ async fn tls_config_and_shared_validated_caches_hit_across_overrides_and_validat
   let mk_u = || mtls_config_a().with_session_cache_capacity(777);
   let t_init = mk_u();
   let vb0 = validated_tls_cache_builds();
-  validate_http_config(&HttpConfig::default().with_tls(t_init.clone())).unwrap();
+  validate_http_config(&HttpConfig::default().tls(t_init.clone())).unwrap();
   let cached1 = cached_http_rustls_client_config(&t_init).unwrap();
   let th0 = transport.tls_cache_hits();
-  let c_shared = root.extend(HttpConfig::default().with_tls(t_init.clone()));
+  let c_shared = root.extend(HttpConfig::default().tls(t_init.clone()));
   for _ in 0..3 {
     assert_eq!(c_shared.request(&url, req()).await.unwrap().status, 200);
   }
   let fresh = mk_u();
   assert!(fresh.digest() == t_init.digest() && Arc::ptr_eq(&cached1, &cached_http_rustls_client_config(&fresh).unwrap()));
-  assert_eq!(root.request(&url, req_with_config(HttpConfig::default().with_tls(fresh))).await.unwrap().status, 200);
+  assert_eq!(root.request(&url, req_with_config(HttpConfig::default().tls(fresh))).await.unwrap().status, 200);
   assert!(validated_tls_cache_builds() == vb0 + 1 && transport.tls_cache_len() >= 1 && transport.tls_cache_hits() >= th0 + 3);
   ctx.fiber().dispose().await.unwrap();
 }

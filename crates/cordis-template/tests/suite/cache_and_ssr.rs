@@ -5423,7 +5423,7 @@ async fn csp_nonce_enforcement_blocks_ssr_bypass_in_buffered_async_slots_and_mou
   mount_template_route(&ctx, "/csp-slot", "csp_slot.cordis", |_| HashMap::new()).unwrap();
   let (st, hdrs, body) = inject_bytes(&server, "/csp-slot").await;
   assert_eq!(st, 200);
-  let header_nonce = extract_csp_nonce(hdrs.get_first("content-security-policy").expect("CSP nonce header must be emitted"));
+  let header_nonce = extract_csp_nonce(hdrs.get("content-security-policy").expect("CSP nonce header must be emitted"));
   assert!(body.contains(&format!(r#"<script nonce="{header_nonce}">w()</script>"#)), "mounted script missing CSP nonce: {body}");
   assert!(body.contains(&format!(r#"<style nonce="{header_nonce}">.w{{display:block}}</style>"#)), "mounted style missing CSP nonce: {body}");
   assert!(body.contains("<section>w</section>"), "async slot content missing: {body}");
@@ -5448,7 +5448,7 @@ async fn mounted_route_inline_ssr_bootstrap_links_abort_and_cached_hook_lifecycl
   mount_template_route(&ctx, "/boot", "boot.cordis", |_| HashMap::from([("msg".into(), TemplateValue::String("ok".into()))])).unwrap();
   let (st, hdrs, body) = inject_bytes(&server, "/boot").await;
   assert_eq!(st, 200);
-  let nonce = extract_csp_nonce(hdrs.get_first("content-security-policy").expect("CSP nonce header"));
+  let nonce = extract_csp_nonce(hdrs.get("content-security-policy").expect("CSP nonce header"));
   assert!(body.contains(r#"src="/app.js""#) && body.contains(&format!(r#"nonce="{nonce}""#)), "bootstrap script missing: {body}");
   assert!(body.contains(r#"src="/mod.mjs""#), "bootstrap module missing: {body}");
   let links = hdrs.get_all("link");

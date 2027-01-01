@@ -1022,14 +1022,12 @@ async fn wasi_blobstore_in_flight_quotas_and_drop_release_memory_and_fs() {
   }
 }
 
-#[tokio::test]
-async fn wasi_blobstore_streaming_host_heap_budget_and_dropped_outgoing_value() {
-  // Guest binds outgoing-value via write-data, takes output-stream, DROPS outgoing-value,
-  // then streams 4 KiB chunks into MemoryBlobBackend until HostHeapBudget rejects it.
-  let mem = mem_mod_wat(8, 131072, "");
-  let wat = format!(
-    r#"(component
-      (import "wasi:io/error@0.2.0" (instance $io-err (export "error" (type $err (sub resource)))))
+fn wat_blobstore_write_preamble(mem: &str, include_finish: bool) -> String {
+  let fin_export = if include_finish { "\n        (export \"[static]outgoing-value.finish\" (func (param \"this\" (own $ov)) (result (result (error string)))))" } else { "" };
+  let fin_alias = if include_finish { "\n      (alias export $bs-types \"[static]outgoing-value.finish\" (func $f-ov-fin))" } else { "" };
+  let fin_lower = if include_finish { "\n      (core func $c-ov-fin (canon lower (func $f-ov-fin) (memory $memory) (realloc $realloc)))" } else { "" };
+  format!(
+    r#"      (import "wasi:io/error@0.2.0" (instance $io-err (export "error" (type $err (sub resource)))))
       (alias export $io-err "error" (type $io-err-ty))
       (import "wasi:io/streams@0.2.0" (instance $io-streams
         (alias outer 1 $io-err-ty (type $e-outer))
@@ -1045,7 +1043,7 @@ async fn wasi_blobstore_streaming_host_heap_budget_and_dropped_outgoing_value() 
         (export "output-stream" (type $out-s (eq $out-outer)))
         (export "outgoing-value" (type $ov (sub resource)))
         (export "[static]outgoing-value.new-outgoing-value" (func (result (own $ov))))
-        (export "[method]outgoing-value.outgoing-value-write-body" (func (param "self" (borrow $ov)) (result (result (own $out-s)))))
+        (export "[method]outgoing-value.outgoing-value-write-body" (func (param "self" (borrow $ov)) (result (result (own $out-s))))){fin_export}
       ))
       (alias export $bs-types "outgoing-value" (type $ov-ty))
       (import "wasi:blobstore/container@0.2.0-draft" (instance $bs-cont
@@ -1062,7 +1060,7 @@ async fn wasi_blobstore_streaming_host_heap_budget_and_dropped_outgoing_value() 
       ))
       (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $f-out-write))
       (alias export $bs-types "[static]outgoing-value.new-outgoing-value" (func $f-ov-new))
-      (alias export $bs-types "[method]outgoing-value.outgoing-value-write-body" (func $f-ov-body))
+      (alias export $bs-types "[method]outgoing-value.outgoing-value-write-body" (func $f-ov-body)){fin_alias}
       (alias export $bs-cont "[method]container.write-data" (func $f-c-write))
       (alias export $bs "get-container" (func $f-get))
       {mem}
@@ -1070,11 +1068,55 @@ async fn wasi_blobstore_streaming_host_heap_budget_and_dropped_outgoing_value() 
       (core func $c-out-drop (canon resource.drop $out-ty))
       (core func $c-io-edrop (canon resource.drop $io-err-ty))
       (core func $c-ov-new (canon lower (func $f-ov-new)))
-      (core func $c-ov-body (canon lower (func $f-ov-body) (memory $memory)))
+      (core func $c-ov-body (canon lower (func $f-ov-body) (memory $memory))){fin_lower}
       (core func $c-ov-drop (canon resource.drop $ov-ty))
       (core func $c-c-write (canon lower (func $f-c-write) (memory $memory) (realloc $realloc)))
       (core func $c-c-drop (canon resource.drop $c-ty))
-      (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
+      (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))"#
+  )
+}
+
+macro_rules! impl_stub_blob_backend_defaults {
+  (size: $size:expr) => {
+    fn create_container(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
+      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
+    }
+    fn delete_container(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn container_exists(&self, _: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn list_objects(&self, _: &str) -> Result<Vec<String>, String> {
+      Ok(Vec::new())
+    }
+    fn has_object(&self, _: &str, _: &str) -> Result<bool, String> {
+      Ok(true)
+    }
+    fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
+      Ok(BlobObjectMetadata { name: object.to_owned(), container: container.to_owned(), created_at: 0, size: $size })
+    }
+    fn delete_object(&self, _: &str, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn clear(&self, _: &str) -> Result<(), String> {
+      Ok(())
+    }
+  };
+}
+
+#[tokio::test]
+async fn wasi_blobstore_streaming_host_heap_budget_and_dropped_outgoing_value() {
+  // Guest binds outgoing-value via write-data, takes output-stream, DROPS outgoing-value,
+  // then streams 4 KiB chunks into MemoryBlobBackend until HostHeapBudget rejects it.
+  let mem = mem_mod_wat(8, 131072, "");
+  let preamble = wat_blobstore_write_preamble(&mem, false);
+  let wat = format!(
+    r#"(component
+{preamble}
       (core module $impl
         (import "env" "memory" (memory 8))
         (import "env" "out-write" (func $out-write (param i32 i32 i32 i32)))
@@ -1494,38 +1536,12 @@ async fn wasi_blobstore_async_pollable_offload_zero_read_and_finish_wait() {
     committed: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
   }
   impl BlobBackend for GatedBackend {
-    fn create_container(&self, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
-      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
-    }
-    fn delete_container(&self, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn container_exists(&self, _: &str) -> Result<bool, String> {
-      Ok(true)
-    }
-    fn list_objects(&self, _: &str) -> Result<Vec<String>, String> {
-      Ok(Vec::new())
-    }
-    fn has_object(&self, _: &str, _: &str) -> Result<bool, String> {
-      Ok(true)
-    }
-    fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-      Ok(BlobObjectMetadata { name: object.to_owned(), container: container.to_owned(), created_at: 0, size: 6 })
-    }
+    impl_stub_blob_backend_defaults!(size: 6);
     fn open_read(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Box<dyn BlobReadStream>, String> {
       Ok(Box::new(GatedReadStream { data: b"offload".to_vec(), off: 0, entered: self.read_entered.clone(), release: Arc::clone(&self.read_release) }))
     }
     fn begin_write(&self, _: &str, _: &str) -> Result<Box<dyn BlobWriteStream>, String> {
       Ok(Box::new(GatedWriteStream { buf: Vec::new(), committed: Arc::clone(&self.committed), entered: self.write_entered.clone(), release: Arc::clone(&self.write_release) }))
-    }
-    fn delete_object(&self, _: &str, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn clear(&self, _: &str) -> Result<(), String> {
-      Ok(())
     }
   }
 
@@ -1855,38 +1871,12 @@ async fn wasi_blobstore_zero_length_read_and_postcondition_enforcement() {
     fn is_blocking(&self) -> bool {
       self.blocking
     }
-    fn create_container(&self, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn get_container_info(&self, name: &str) -> Result<BlobContainerMetadata, String> {
-      Ok(BlobContainerMetadata { name: name.to_owned(), created_at: 0 })
-    }
-    fn delete_container(&self, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn container_exists(&self, _: &str) -> Result<bool, String> {
-      Ok(true)
-    }
-    fn list_objects(&self, _: &str) -> Result<Vec<String>, String> {
-      Ok(Vec::new())
-    }
-    fn has_object(&self, _: &str, _: &str) -> Result<bool, String> {
-      Ok(true)
-    }
-    fn object_info(&self, container: &str, object: &str) -> Result<BlobObjectMetadata, String> {
-      Ok(BlobObjectMetadata { name: object.to_owned(), container: container.to_owned(), created_at: 0, size: 1024 })
-    }
+    impl_stub_blob_backend_defaults!(size: 1024);
     fn open_read(&self, _: &str, _: &str, _: u64, _: u64) -> Result<Box<dyn BlobReadStream>, String> {
       Ok(Box::new(OverReturningStream))
     }
     fn begin_write(&self, _: &str, _: &str) -> Result<Box<dyn BlobWriteStream>, String> {
       Err("unsupported".to_owned())
-    }
-    fn delete_object(&self, _: &str, _: &str) -> Result<(), String> {
-      Ok(())
-    }
-    fn clear(&self, _: &str) -> Result<(), String> {
-      Ok(())
     }
   }
 
@@ -2357,59 +2347,10 @@ async fn wasi_blobstore_outgoing_value_double_write_and_post_finish_errors() {
   // - "double_body": calls outgoing-value-write-body twice on the same outgoing-value
   // - "post_finish": opens output-stream, binds write-data, finishes outgoing-value, then writes to output-stream
   let mem = mem_mod_wat(8, 65536, "");
+  let preamble = wat_blobstore_write_preamble(&mem, true);
   let wat = format!(
     r#"(component
-      (import "wasi:io/error@0.2.0" (instance $io-err
-        (export "error" (type $err (sub resource)))
-      ))
-      (alias export $io-err "error" (type $io-err-ty))
-      (import "wasi:io/streams@0.2.0" (instance $io-streams
-        (alias outer 1 $io-err-ty (type $e-outer))
-        (export "error" (type $e (eq $e-outer)))
-        (type $se-def (variant (case "last-operation-failed" (own $e)) (case "closed")))
-        (export "stream-error" (type $se (eq $se-def)))
-        (export "output-stream" (type $out (sub resource)))
-        (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $out)) (param "contents" (list u8)) (result (result (error $se)))))
-      ))
-      (alias export $io-streams "output-stream" (type $out-ty))
-      (import "wasi:blobstore/types@0.2.0-draft" (instance $bs-types
-        (alias outer 1 $out-ty (type $out-outer))
-        (export "output-stream" (type $out-s (eq $out-outer)))
-        (export "outgoing-value" (type $ov (sub resource)))
-        (export "[static]outgoing-value.new-outgoing-value" (func (result (own $ov))))
-        (export "[method]outgoing-value.outgoing-value-write-body" (func (param "self" (borrow $ov)) (result (result (own $out-s)))))
-        (export "[static]outgoing-value.finish" (func (param "this" (own $ov)) (result (result (error string)))))
-      ))
-      (alias export $bs-types "outgoing-value" (type $ov-ty))
-      (import "wasi:blobstore/container@0.2.0-draft" (instance $bs-cont
-        (alias outer 1 $ov-ty (type $ov-o))
-        (export "outgoing-value" (type $ov (eq $ov-o)))
-        (export "container" (type $c (sub resource)))
-        (export "[method]container.write-data" (func (param "self" (borrow $c)) (param "name" string) (param "data" (borrow $ov)) (result (result (error string)))))
-      ))
-      (alias export $bs-cont "container" (type $c-ty))
-      (import "wasi:blobstore/blobstore@0.2.0-draft" (instance $bs
-        (alias outer 1 $c-ty (type $c-o))
-        (export "container" (type $c (eq $c-o)))
-        (export "get-container" (func (param "name" string) (result (result (own $c) (error string)))))
-      ))
-      (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $f-out-write))
-      (alias export $bs-types "[static]outgoing-value.new-outgoing-value" (func $f-ov-new))
-      (alias export $bs-types "[method]outgoing-value.outgoing-value-write-body" (func $f-ov-body))
-      (alias export $bs-types "[static]outgoing-value.finish" (func $f-ov-fin))
-      (alias export $bs-cont "[method]container.write-data" (func $f-c-write))
-      (alias export $bs "get-container" (func $f-get))
-      {mem}
-      (core func $c-out-write (canon lower (func $f-out-write) (memory $memory) (realloc $realloc)))
-      (core func $c-out-drop (canon resource.drop $out-ty))
-      (core func $c-io-edrop (canon resource.drop $io-err-ty))
-      (core func $c-ov-new (canon lower (func $f-ov-new)))
-      (core func $c-ov-body (canon lower (func $f-ov-body) (memory $memory)))
-      (core func $c-ov-fin (canon lower (func $f-ov-fin) (memory $memory) (realloc $realloc)))
-      (core func $c-ov-drop (canon resource.drop $ov-ty))
-      (core func $c-c-write (canon lower (func $f-c-write) (memory $memory) (realloc $realloc)))
-      (core func $c-c-drop (canon resource.drop $c-ty))
-      (core func $c-get (canon lower (func $f-get) (memory $memory) (realloc $realloc)))
+{preamble}
       (core module $impl
         (import "env" "memory" (memory 8))
         (import "env" "out-write" (func $out-write (param i32 i32 i32 i32)))

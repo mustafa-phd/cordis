@@ -163,7 +163,7 @@ fn read_client_h2_error_code(stream: &mut impl Read, expected_sid: u32) -> Optio
 }
 
 fn h2_client() -> (cordis_core::Context, cordis_http::Http) {
-  single_worker_http(HttpConfig::default().with_tls(test_tls_config()).http2_only())
+  single_worker_http(HttpConfig::default().tls(test_tls_config()).http2_only())
 }
 
 #[tokio::test]

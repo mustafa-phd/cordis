@@ -47,7 +47,7 @@ pub(crate) fn single_worker_http(cfg: HttpConfig) -> (Context, Http) {
 }
 
 pub(crate) fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
-  single_worker_http(HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))))
+  single_worker_http(HttpConfig::default().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))))
 }
 
 pub(crate) fn req() -> RequestConfig {

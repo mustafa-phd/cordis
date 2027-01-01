@@ -39,13 +39,13 @@ async fn server_wrap_typed_auth_guard_ext_and_short_circuit() {
 
   srv
     .wrap_typed(&ctx, |State(cfg): State<AuthCfg>, headers: Headers, req: Request, next: RouteNext| async move {
-      let auth = headers.get_first("authorization").unwrap_or("");
+      let auth = headers.get("authorization").unwrap_or("");
       if auth == format!("Bearer {}", cfg.token) {
-        let user = headers.get_first("x-user").unwrap_or("anonymous").to_owned();
+        let user = headers.get("x-user").unwrap_or("anonymous").to_owned();
         req.insert_ext(AuthUser(user));
         return next.run().await;
       }
-      if headers.get_first("x-login-redirect") == Some("1") {
+      if headers.get("x-login-redirect") == Some("1") {
         return Ok(Some(Redirect::to("/login").to_response_data()?));
       }
       Ok(Some((StatusCode::UNAUTHORIZED, "unauthorized").to_response_data()?))
@@ -73,7 +73,7 @@ async fn server_wrap_typed_auth_guard_ext_and_short_circuit() {
   // Redirect short-circuit skips downstream handler and sets Location header
   let redir = srv.inject(Request::get("/me").with_header("x-login-redirect", "1")).await;
   assert_eq!(redir.status, 303);
-  assert_eq!(redir.headers.get_first("location"), Some("/login"));
+  assert_eq!(redir.headers.get("location"), Some("/login"));
   assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
@@ -109,7 +109,7 @@ async fn wrap_typed_short_circuit_direct_into_response_and_redirect() {
   check_inject(&srv, Request::get("/gated/secret"), 401, "denied").await;
   let redir = srv.inject(Request::get("/old/page")).await;
   assert_eq!(redir.status, 303);
-  assert_eq!(redir.headers.get_first("location"), Some("/login"));
+  assert_eq!(redir.headers.get("location"), Some("/login"));
   assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
@@ -147,7 +147,7 @@ async fn wrap_typed_zero_to_eight_extractors_group_hooks_and_adapter() {
      req: Request,
      next: RouteNext| async move {
       let sid = jar.get("sid").unwrap_or_default();
-      let summary = format!("{}|{}|{}|{}|{}|{}|{}|{}", cfg.token, headers.get_first("x-k").unwrap_or("-"), seed.0, ip, sid, opt.is_some(), res_ext.is_err(), req.path());
+      let summary = format!("{}|{}|{}|{}|{}|{}|{}|{}", cfg.token, headers.get("x-k").unwrap_or("-"), seed.0, ip, sid, opt.is_some(), res_ext.is_err(), req.path());
       Ok::<_, ServerError>(([("x-eight", summary)], next.run().await?))
     },
   );
@@ -163,19 +163,19 @@ async fn wrap_typed_zero_to_eight_extractors_group_hooks_and_adapter() {
   let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
   let r_eight = srv.inject(Request::get("/api/eight").with_remote_ip(peer).with_header("x-k", "v1").with_header("cookie", format!("sid={signed_val}"))).await;
   assert_eq!(r_eight.status, 201);
-  assert_eq!(r_eight.headers.get_first("x-api-version"), Some("1"));
-  assert_eq!(r_eight.headers.get_first("x-eight"), Some("tok|v1|seeded|192.0.2.10|s-99|false|true|/api/eight"));
+  assert_eq!(r_eight.headers.get("x-api-version"), Some("1"));
+  assert_eq!(r_eight.headers.get("x-eight"), Some("tok|v1|seeded|192.0.2.10|s-99|false|true|/api/eight"));
   assert_eq!(r_eight.into_text().await.unwrap(), "ok-body");
 
   let r_raw = srv.inject(Request::get("/api/raw-data")).await;
   assert_eq!(r_raw.status, 202);
-  assert_eq!(r_raw.headers.get_first("x-api-version"), Some("1"));
-  assert_eq!(r_raw.headers.get_first("x-inner"), Some("yes"));
+  assert_eq!(r_raw.headers.get("x-api-version"), Some("1"));
+  assert_eq!(r_raw.headers.get("x-inner"), Some("yes"));
   assert_eq!(r_raw.into_text().await.unwrap(), "from-data");
 
   let r_req_first = srv.inject(Request::post("/api/req-first").with_text("payload")).await;
   assert_eq!(r_req_first.status, 200);
-  assert_eq!(r_req_first.headers.get_first("x-api-version"), Some("1"));
+  assert_eq!(r_req_first.headers.get("x-api-version"), Some("1"));
   assert_eq!(r_req_first.into_text().await.unwrap(), "POST:payload");
 }
 

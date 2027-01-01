@@ -251,7 +251,7 @@ impl Request {
   }
 
   pub fn with_text(mut self, text: impl Into<String>) -> Self {
-    if !self.inner.headers.has("content-type") {
+    if !self.inner.headers.contains("content-type") {
       Arc::make_mut(&mut self.inner).headers.set_sanitized("content-type", "text/plain; charset=utf-8");
     }
     self.with_body(text.into().into_bytes())
@@ -387,7 +387,7 @@ impl Request {
         return Some(h);
       }
     }
-    self.inner.headers.get_first("host").map(str::trim).filter(|h| !h.is_empty())
+    self.inner.headers.get("host").map(str::trim).filter(|h| !h.is_empty())
   }
 
   pub fn hostname(&self) -> Option<&str> {
@@ -412,7 +412,7 @@ impl Request {
   }
 
   pub fn header_first(&self, k: &str) -> Option<&str> {
-    self.inner.headers.get_first(k)
+    self.inner.headers.get(k)
   }
 
   pub fn accepts<'a>(&self, offered: &'a [&'a str]) -> Option<&'a str> {
@@ -541,9 +541,9 @@ impl Request {
   }
 
   pub fn with_headers(mut self, headers: Headers) -> Self {
-    let has_cookie = headers.has("cookie");
+    let has_cookie = headers.contains("cookie");
     #[cfg(feature = "forwarded")]
-    let has_forwarded = headers.has("forwarded");
+    let has_forwarded = headers.contains("forwarded");
     let inner = Arc::make_mut(&mut self.inner);
     inner.headers.extend_from(&headers);
     if has_cookie {

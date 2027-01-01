@@ -99,7 +99,7 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   get_sync(&server, &ctx, "/panic", |_, _| panic!("boom"));
 
   let gz = send_ae(&server, "/compress", "gzip").await;
-  assert_eq!((gz.status, gz.header("x-content-type-options").as_deref(), gz.headers().has("x-request-id")), (200, Some("nosniff"), true));
+  assert_eq!((gz.status, gz.header("x-content-type-options").as_deref(), gz.headers().contains("x-request-id")), (200, Some("nosniff"), true));
   #[cfg(feature = "compression")]
   assert!(gz.header("content-encoding").as_deref() == Some("gzip") && gz.header("etag").as_deref() == Some("W/\"abc\"") && gz.header("vary").unwrap_or_default().contains("Accept-Encoding"));
 
@@ -310,7 +310,10 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
     }
   }
   let head = send(&server, TestRequest::head("/large").header("Accept-Encoding", "br")).await;
-  assert_eq!((head.status, head.headers().has("content-encoding"), head.header("content-length").as_deref(), head.body.is_empty()), (200, false, Some(large_payload.len().to_string().as_str()), true));
+  assert_eq!(
+    (head.status, head.headers().contains("content-encoding"), head.header("content-length").as_deref(), head.body.is_empty()),
+    (200, false, Some(large_payload.len().to_string().as_str()), true)
+  );
 
   let fb_in = Bytes::from(large_payload.clone());
   let fb_out = std::thread::spawn(move || {
@@ -847,14 +850,14 @@ async fn h2_streaming_body_limit_sse_and_rst_stream_cancellation() {
   let port = server.port();
   server
     .post_async(&ctx, "/echo-post", |req, res| async move {
-      let cl = req.headers().has("content-length");
+      let cl = req.headers().contains("content-length");
       res.set_header("content-type", "application/octet-stream").set_header("x-had-content-length", if cl { "1" } else { "0" }).bytes(req.bytes().await?);
       Ok(())
     })
     .unwrap();
   server
     .put_async(&ctx, "/echo-put", |req, res| async move {
-      let cl = req.headers().has("content-length");
+      let cl = req.headers().contains("content-length");
       res.set_header("x-had-content-length", if cl { "1" } else { "0" }).text(req.text().await?);
       Ok(())
     })
@@ -3059,7 +3062,7 @@ async fn stream_with_trailers_filters_forbidden_rfc9110_fields_identically_live_
   let injected_trailers = slot.get().expect("valid trailer preserved in inject");
   assert_eq!(injected_trailers.get("x-checksum"), Some("sha256=ok"));
   for name in forbidden {
-    assert!(!injected_trailers.has(name), "forbidden trailer {name} leaked in Server::inject");
+    assert!(!injected_trailers.contains(name), "forbidden trailer {name} leaked in Server::inject");
   }
 
   let resp_only_bad = inject_raw(&server, "GET", "/only-forbidden-trailers", &[]).await;

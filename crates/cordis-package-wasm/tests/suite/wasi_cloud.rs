@@ -1710,15 +1710,8 @@ async fn wasi_otel_tracing_lazy_lifting_defeats_aliased_amplification_bomb() {
   fiber_b.dispose().await.unwrap();
 }
 
-#[tokio::test]
-async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
-  use crate::common::{compile_bytes, mount_compiled};
-  use cordis_core::Inject;
-  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord, WasmTraceContext, with_trace_context};
-
-  // Guest writes caller-supplied (trace_id, span_id, parent_span_id) from payload `[tlen, tid.., slen, sid.., plen, pid..]`
-  // into `on-end`.
-  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "id.check")"#);
+fn build_otel_tracing_component(mem_data: &str, on_call_body: &str) -> Vec<u8> {
+  let mem = mem_mod_wat(2, 16384, mem_data);
   let otel_tracing = wat_otel_tracing_import("$tr", None, true);
   let wat = format!(
     r#"(component
@@ -1733,6 +1726,107 @@ async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
         (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
         (func (export "dispose"))
         (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          {on_call_body}
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 0))
+          (i32.store (i32.const 264) (i32.const 0))
+          (i32.const 256)
+        )
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on-end" (func $c-end))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  wat::parse_str(&wat).expect("parse otel tracing component WAT")
+}
+
+fn wat_otel_full_preamble(mem_mod: &str) -> String {
+  let otel_tracing = wat_otel_tracing_import("$otel_tracing", Some(("$dt", "$kv", "$is")), false);
+  format!(
+    r#"      (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
+        (type $dt_def (record (field "seconds" u64) (field "nanoseconds" u32)))
+        (export "datetime" (type $dt (eq $dt_def)))
+      ))
+      (alias export $wc "datetime" (type $dt))
+      (import "wasi:otel/types@0.2.0-rc.2" (instance $otel_types
+        (type $kv_def (record (field "key" string) (field "value" string)))
+        (export "key-value" (type $kv (eq $kv_def)))
+        (type $res_def (record (field "attributes" (list $kv)) (field "schema-url" (option string))))
+        (export "resource" (type $res (eq $res_def)))
+        (type $is_def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
+        (export "instrumentation-scope" (type $is (eq $is_def)))
+      ))
+      (alias export $otel_types "key-value" (type $kv))
+      (alias export $otel_types "resource" (type $res))
+      (alias export $otel_types "instrumentation-scope" (type $is))
+      {otel_tracing}
+      (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
+        (alias outer 1 $dt (type $mdt))
+        (alias outer 1 $kv (type $mkv))
+        (alias outer 1 $res (type $mres))
+        (alias outer 1 $is (type $mis))
+        (type $temp_def (enum "cumulative" "delta" "low-memory"))
+        (export "temporality" (type $temp (eq $temp_def)))
+        (type $dv_def (variant (case "f64" f64) (case "s64" s64) (case "u64" u64)))
+        (export "data-value" (type $dv (eq $dv_def)))
+        (type $dp_def (record (field "attributes" (list $mkv)) (field "value" $dv)))
+        (export "data-point" (type $dp (eq $dp_def)))
+        (type $hdp_def (record (field "attributes" (list $mkv)) (field "count" u64) (field "bounds" (list f64)) (field "bucket-counts" (list u64)) (field "min" (option f64)) (field "max" (option f64)) (field "sum" f64)))
+        (export "histogram-data-point" (type $hdp (eq $hdp_def)))
+        (type $g_def (record (field "data-points" (list $dp)) (field "start-time" (option $mdt)) (field "time" $mdt)))
+        (export "gauge" (type $g (eq $g_def)))
+        (type $s_def (record (field "data-points" (list $dp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp) (field "is-monotonic" bool)))
+        (export "sum" (type $s (eq $s_def)))
+        (type $h_def (record (field "data-points" (list $hdp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp)))
+        (export "histogram" (type $h (eq $h_def)))
+        (type $md_def (variant (case "gauge" $g) (case "sum" $s) (case "histogram" $h)))
+        (export "metric-data" (type $md (eq $md_def)))
+        (type $m_def (record (field "name" string) (field "description" string) (field "unit" string) (field "data" $md)))
+        (export "metric" (type $m (eq $m_def)))
+        (type $sm_def (record (field "scope" $mis) (field "metrics" (list $m))))
+        (export "scope-metrics" (type $sm (eq $sm_def)))
+        (type $rm_def (record (field "resource" $mres) (field "scope-metrics" (list $sm))))
+        (export "resource-metrics" (type $rm (eq $rm_def)))
+        (export "export" (func (param "rm" $rm) (result (result (error string)))))
+      ))
+      (import "wasi:otel/logs@0.2.0-rc.2" (instance $otel_logs
+        (alias outer 1 $dt (type $ldt))
+        (alias outer 1 $kv (type $lkv))
+        (alias outer 1 $res (type $lres))
+        (alias outer 1 $is (type $lis))
+        (type $lr_def (record
+          (field "timestamp" (option $ldt)) (field "observed-timestamp" (option $ldt))
+          (field "severity-text" (option string)) (field "severity-number" (option u8))
+          (field "body" (option string)) (field "attributes" (option (list $lkv)))
+          (field "event-name" (option string)) (field "resource" (option $lres))
+          (field "instrumentation-scope" (option $lis))))
+        (export "log-record" (type $lr (eq $lr_def)))
+        (export "on-emit" (func (param "data" $lr)))
+      ))
+      {mem_mod}
+      (alias export $otel_tracing "on-end" (func $on_end))
+      (alias export $otel_metrics "export" (func $export_metrics))
+      (alias export $otel_logs "on-emit" (func $on_emit))
+      (core func $c_on_end (canon lower (func $on_end) (memory $memory)))
+      (core func $c_export_metrics (canon lower (func $export_metrics) (memory $memory) (realloc $realloc)))
+      (core func $c_on_emit (canon lower (func $on_emit) (memory $memory)))"#
+  )
+}
+
+#[tokio::test]
+async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
+  use crate::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord, WasmTraceContext, with_trace_context};
+
+  // Guest writes caller-supplied (trace_id, span_id, parent_span_id) from payload `[tlen, tid.., slen, sid.., plen, pid..]`
+  // into `on-end`.
+  let wasm = build_otel_tracing_component(
+    r#"(data (i32.const 2048) "id.check")"#,
+    r#"
           (local $pos i32) (local $tl i32) (local $tp i32) (local $sl2 i32) (local $sp2 i32) (local $pl2 i32) (local $pp2 i32)
           (local.set $pos (local.get $pp))
           (local.set $tl (i32.load8_u (local.get $pos)))
@@ -1753,20 +1847,8 @@ async fn wasi_otel_tracing_validates_w3c_hex_ids_and_rejects_control_chars() {
           (i32.store (i32.const 1060) (local.get $pp2))
           (i32.store (i32.const 1064) (local.get $pl2))
           (call $on-end (i32.const 1024))
-          (i32.store (i32.const 256) (i32.const 0))
-          (i32.store (i32.const 260) (i32.const 0))
-          (i32.store (i32.const 264) (i32.const 0))
-          (i32.const 256)
-        )
-      )
-      (core instance $impl_inst (instantiate $impl (with "env" (instance
-        (export "memory" (memory $memory))
-        (export "on-end" (func $c-end))
-      ))))
-      {GUEST_LIFTS_AND_EXPORT_WAT}
-    )"#
+    "#,
   );
-  let wasm = wat::parse_str(&wat).expect("parse otel id validation WAT");
   let pack = |t: &str, s: &str, p: &str| {
     let mut out = Vec::new();
     for part in [t, s, p] {
@@ -2048,21 +2130,9 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
   use cordis_core::Inject;
   use cordis_package_wasm::{CompileOptions, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord};
 
-  let mem = mem_mod_wat(2, 16384, r#"(data (i32.const 2048) "s")(data (i32.const 2064) "k")(data (i32.const 2080) "e")"#);
-  let otel_tracing = wat_otel_tracing_import("$tr", None, true);
-  let wat = format!(
-    r#"(component
-      {otel_tracing}
-      (alias export $tr "on-end" (func $f-end))
-      {mem}
-      (core func $c-end (canon lower (func $f-end) (memory $memory) (realloc $realloc)))
-      (core module $impl
-        (import "env" "memory" (memory 2))
-        (import "env" "on-end" (func $on-end (param i32)))
-        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
-        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
-        (func (export "dispose"))
-        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+  let wasm = build_otel_tracing_component(
+    r#"(data (i32.const 2048) "s")(data (i32.const 2064) "k")(data (i32.const 2080) "e")"#,
+    r#"
           ;; key-value at 2112 (16 bytes): key="k", value=payload
           (i32.store (i32.const 2112) (i32.const 2064))
           (i32.store (i32.const 2116) (i32.const 1))
@@ -2083,20 +2153,8 @@ async fn wasi_otel_tracing_truncates_multibyte_json_attr_values_without_suffix_c
           (i32.store (i32.const 1112) (i32.const 2144))
           (i32.store (i32.const 1116) (i32.const 1))
           (call $on-end (i32.const 1024))
-          (i32.store (i32.const 256) (i32.const 0))
-          (i32.store (i32.const 260) (i32.const 0))
-          (i32.store (i32.const 264) (i32.const 0))
-          (i32.const 256)
-        )
-      )
-      (core instance $impl_inst (instantiate $impl (with "env" (instance
-        (export "memory" (memory $memory))
-        (export "on-end" (func $c-end))
-      ))))
-      {GUEST_LIFTS_AND_EXPORT_WAT}
-    )"#
+    "#,
   );
-  let wasm = wat::parse_str(&wat).expect("parse otel attr truncation WAT");
 
   let ctx = Context::new();
   let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2171,76 +2229,10 @@ async fn wasi_otel_guest_root_span_oversize_json_and_metrics_logs() {
       r#"(data (i32.const 1310) "\"hello-otel-log\"")"#, r#"(data (i32.const 1340) "evt.boot")"#,
     ),
   );
-  let otel_tracing = wat_otel_tracing_import("$otel_tracing", Some(("$dt", "$kv", "$is")), false);
+  let preamble = wat_otel_full_preamble(&mem_mod);
   let wat = format!(
     r#"(component
-      (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
-        (type $dt_def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt_def)))
-      ))
-      (alias export $wc "datetime" (type $dt))
-      (import "wasi:otel/types@0.2.0-rc.2" (instance $otel_types
-        (type $kv_def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv_def)))
-        (type $res_def (record (field "attributes" (list $kv)) (field "schema-url" (option string))))
-        (export "resource" (type $res (eq $res_def)))
-        (type $is_def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $is (eq $is_def)))
-      ))
-      (alias export $otel_types "key-value" (type $kv))
-      (alias export $otel_types "resource" (type $res))
-      (alias export $otel_types "instrumentation-scope" (type $is))
-      {otel_tracing}
-      (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
-        (alias outer 1 $dt (type $mdt))
-        (alias outer 1 $kv (type $mkv))
-        (alias outer 1 $res (type $mres))
-        (alias outer 1 $is (type $mis))
-        (type $temp_def (enum "cumulative" "delta" "low-memory"))
-        (export "temporality" (type $temp (eq $temp_def)))
-        (type $dv_def (variant (case "f64" f64) (case "s64" s64) (case "u64" u64)))
-        (export "data-value" (type $dv (eq $dv_def)))
-        (type $dp_def (record (field "attributes" (list $mkv)) (field "value" $dv)))
-        (export "data-point" (type $dp (eq $dp_def)))
-        (type $hdp_def (record (field "attributes" (list $mkv)) (field "count" u64) (field "bounds" (list f64)) (field "bucket-counts" (list u64)) (field "min" (option f64)) (field "max" (option f64)) (field "sum" f64)))
-        (export "histogram-data-point" (type $hdp (eq $hdp_def)))
-        (type $g_def (record (field "data-points" (list $dp)) (field "start-time" (option $mdt)) (field "time" $mdt)))
-        (export "gauge" (type $g (eq $g_def)))
-        (type $s_def (record (field "data-points" (list $dp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp) (field "is-monotonic" bool)))
-        (export "sum" (type $s (eq $s_def)))
-        (type $h_def (record (field "data-points" (list $hdp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp)))
-        (export "histogram" (type $h (eq $h_def)))
-        (type $md_def (variant (case "gauge" $g) (case "sum" $s) (case "histogram" $h)))
-        (export "metric-data" (type $md (eq $md_def)))
-        (type $m_def (record (field "name" string) (field "description" string) (field "unit" string) (field "data" $md)))
-        (export "metric" (type $m (eq $m_def)))
-        (type $sm_def (record (field "scope" $mis) (field "metrics" (list $m))))
-        (export "scope-metrics" (type $sm (eq $sm_def)))
-        (type $rm_def (record (field "resource" $mres) (field "scope-metrics" (list $sm))))
-        (export "resource-metrics" (type $rm (eq $rm_def)))
-        (export "export" (func (param "rm" $rm) (result (result (error string)))))
-      ))
-      (import "wasi:otel/logs@0.2.0-rc.2" (instance $otel_logs
-        (alias outer 1 $dt (type $ldt))
-        (alias outer 1 $kv (type $lkv))
-        (alias outer 1 $res (type $lres))
-        (alias outer 1 $is (type $lis))
-        (type $lr_def (record
-          (field "timestamp" (option $ldt)) (field "observed-timestamp" (option $ldt))
-          (field "severity-text" (option string)) (field "severity-number" (option u8))
-          (field "body" (option string)) (field "attributes" (option (list $lkv)))
-          (field "event-name" (option string)) (field "resource" (option $lres))
-          (field "instrumentation-scope" (option $lis))))
-        (export "log-record" (type $lr (eq $lr_def)))
-        (export "on-emit" (func (param "data" $lr)))
-      ))
-      {mem_mod}
-      (alias export $otel_tracing "on-end" (func $on_end))
-      (alias export $otel_metrics "export" (func $export_metrics))
-      (alias export $otel_logs "on-emit" (func $on_emit))
-      (core func $c_on_end (canon lower (func $on_end) (memory $memory)))
-      (core func $c_export_metrics (canon lower (func $export_metrics) (memory $memory) (realloc $realloc)))
-      (core func $c_on_emit (canon lower (func $on_emit) (memory $memory)))
+{preamble}
       (core module $impl
         (import "env" "memory" (memory 2))
         (import "env" "on_end" (func $on_end (param i32)))
@@ -2423,76 +2415,10 @@ async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
       r#"(data (i32.const 1300) "INFO")"#, r#"(data (i32.const 1310) "\"hello-log\"")"#, r#"(data (i32.const 1340) "evt.log")"#,
     ),
   );
-  let otel_tracing = wat_otel_tracing_import("$otel_tracing", Some(("$dt", "$kv", "$is")), false);
+  let preamble = wat_otel_full_preamble(&mem_mod);
   let wat = format!(
     r#"(component
-      (import "wasi:clocks/wall-clock@0.2.0" (instance $wc
-        (type $dt_def (record (field "seconds" u64) (field "nanoseconds" u32)))
-        (export "datetime" (type $dt (eq $dt_def)))
-      ))
-      (alias export $wc "datetime" (type $dt))
-      (import "wasi:otel/types@0.2.0-rc.2" (instance $otel_types
-        (type $kv_def (record (field "key" string) (field "value" string)))
-        (export "key-value" (type $kv (eq $kv_def)))
-        (type $res_def (record (field "attributes" (list $kv)) (field "schema-url" (option string))))
-        (export "resource" (type $res (eq $res_def)))
-        (type $is_def (record (field "name" string) (field "version" (option string)) (field "schema-url" (option string)) (field "attributes" (list $kv))))
-        (export "instrumentation-scope" (type $is (eq $is_def)))
-      ))
-      (alias export $otel_types "key-value" (type $kv))
-      (alias export $otel_types "resource" (type $res))
-      (alias export $otel_types "instrumentation-scope" (type $is))
-      {otel_tracing}
-      (import "wasi:otel/metrics@0.2.0-rc.2" (instance $otel_metrics
-        (alias outer 1 $dt (type $mdt))
-        (alias outer 1 $kv (type $mkv))
-        (alias outer 1 $res (type $mres))
-        (alias outer 1 $is (type $mis))
-        (type $temp_def (enum "cumulative" "delta" "low-memory"))
-        (export "temporality" (type $temp (eq $temp_def)))
-        (type $dv_def (variant (case "f64" f64) (case "s64" s64) (case "u64" u64)))
-        (export "data-value" (type $dv (eq $dv_def)))
-        (type $dp_def (record (field "attributes" (list $mkv)) (field "value" $dv)))
-        (export "data-point" (type $dp (eq $dp_def)))
-        (type $hdp_def (record (field "attributes" (list $mkv)) (field "count" u64) (field "bounds" (list f64)) (field "bucket-counts" (list u64)) (field "min" (option f64)) (field "max" (option f64)) (field "sum" f64)))
-        (export "histogram-data-point" (type $hdp (eq $hdp_def)))
-        (type $g_def (record (field "data-points" (list $dp)) (field "start-time" (option $mdt)) (field "time" $mdt)))
-        (export "gauge" (type $g (eq $g_def)))
-        (type $s_def (record (field "data-points" (list $dp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp) (field "is-monotonic" bool)))
-        (export "sum" (type $s (eq $s_def)))
-        (type $h_def (record (field "data-points" (list $hdp)) (field "start-time" $mdt) (field "time" $mdt) (field "temporality" $temp)))
-        (export "histogram" (type $h (eq $h_def)))
-        (type $md_def (variant (case "gauge" $g) (case "sum" $s) (case "histogram" $h)))
-        (export "metric-data" (type $md (eq $md_def)))
-        (type $m_def (record (field "name" string) (field "description" string) (field "unit" string) (field "data" $md)))
-        (export "metric" (type $m (eq $m_def)))
-        (type $sm_def (record (field "scope" $mis) (field "metrics" (list $m))))
-        (export "scope-metrics" (type $sm (eq $sm_def)))
-        (type $rm_def (record (field "resource" $mres) (field "scope-metrics" (list $sm))))
-        (export "resource-metrics" (type $rm (eq $rm_def)))
-        (export "export" (func (param "rm" $rm) (result (result (error string)))))
-      ))
-      (import "wasi:otel/logs@0.2.0-rc.2" (instance $otel_logs
-        (alias outer 1 $dt (type $ldt))
-        (alias outer 1 $kv (type $lkv))
-        (alias outer 1 $res (type $lres))
-        (alias outer 1 $is (type $lis))
-        (type $lr_def (record
-          (field "timestamp" (option $ldt)) (field "observed-timestamp" (option $ldt))
-          (field "severity-text" (option string)) (field "severity-number" (option u8))
-          (field "body" (option string)) (field "attributes" (option (list $lkv)))
-          (field "event-name" (option string)) (field "resource" (option $lres))
-          (field "instrumentation-scope" (option $lis))))
-        (export "log-record" (type $lr (eq $lr_def)))
-        (export "on-emit" (func (param "data" $lr)))
-      ))
-      {mem_mod}
-      (alias export $otel_tracing "on-end" (func $on_end))
-      (alias export $otel_metrics "export" (func $export_metrics))
-      (alias export $otel_logs "on-emit" (func $on_emit))
-      (core func $c_on_end (canon lower (func $on_end) (memory $memory)))
-      (core func $c_export_metrics (canon lower (func $export_metrics) (memory $memory) (realloc $realloc)))
-      (core func $c_on_emit (canon lower (func $on_emit) (memory $memory)))
+{preamble}
       (core module $impl
         (import "env" "memory" (memory 2))
         (import "env" "on_end" (func $on_end (param i32)))

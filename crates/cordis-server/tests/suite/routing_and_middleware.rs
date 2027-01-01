@@ -438,7 +438,7 @@ async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
     assert_eq!((r.status, r.text().as_str(), r.header("x-api-pre").as_deref(), r.header("x-api-send").as_deref()), (status, body, pre, send_h));
   }
   let r_seg = send_get(&server, "/api-other").await;
-  assert_eq!((r_seg.status, r_seg.text().as_str(), r_seg.headers().has("x-request-id"), r_seg.header("x-content-type-options").as_deref()), (404, "root-fb:/api-other", true, Some("nosniff")));
+  assert_eq!((r_seg.status, r_seg.text().as_str(), r_seg.headers().contains("x-request-id"), r_seg.header("x-content-type-options").as_deref()), (404, "root-fb:/api-other", true, Some("nosniff")));
   let r_405 = send(&server, TestRequest::post("/api/only-get")).await;
   assert_eq!((r_405.status, r_405.header("allow").as_deref()), (405, Some("GET, HEAD, OPTIONS")));
   let r_wasm = send_get(&server, "/wasm-scope/anything").await;
@@ -457,16 +457,16 @@ async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
 #[tokio::test]
 async fn headers_dates_freshness_mime_and_live_sanitization() {
   let mut h = Headers::new();
-  assert!(h.get("x-missing").is_none() && h.get_first("x-missing").is_none() && h.get_all("x-missing").is_empty());
+  assert!(h.get("x-missing").is_none() && h.get("x-missing").is_none() && h.get_all("x-missing").is_empty());
   for (k, v) in [("Set-Cookie", "a=1; Path=/"), ("set-cookie", "b=2; HttpOnly"), ("SET-COOKIE", "c=3")] {
     h.append(k, v);
   }
-  assert!(h.has("set-cookie") && h.has("Set-Cookie") && h.get_first("set-cookie") == Some("a=1; Path=/"));
+  assert!(h.contains("set-cookie") && h.contains("Set-Cookie") && h.get("set-cookie") == Some("a=1; Path=/"));
   assert_eq!(h.get_all("SET-COOKIE"), vec!["a=1; Path=/", "b=2; HttpOnly", "c=3"]);
   assert_eq!(h.get_joined("set-cookie").as_deref(), Some("a=1; Path=/, b=2; HttpOnly, c=3"));
 
   h.set("Set-Cookie", "only=1");
-  assert_eq!((h.get_first("set-cookie"), h.get("SET-COOKIE"), h.get_all("set-cookie")), (Some("only=1"), Some("only=1"), vec!["only=1"]));
+  assert_eq!((h.get("set-cookie"), h.get("SET-COOKIE"), h.get_all("set-cookie")), (Some("only=1"), Some("only=1"), vec!["only=1"]));
 
   h.set_sanitized("X-Clean", "ok\r\nX-Injected: evil\0\tend");
   assert_eq!(h.get("x-clean"), Some("okX-Injected: evil\tend"));
@@ -475,10 +475,10 @@ async fn headers_dates_freshness_mime_and_live_sanitization() {
   for bad in ["bad\r\nname", "bad\0name", ""] {
     h.set(bad, "value");
     h.append(bad, "value");
-    assert!(!h.has(bad));
+    assert!(!h.contains(bad));
   }
-  h.delete("X-CLEAN");
-  assert!(!h.has("x-clean") && h.get("x-clean").is_none() && h.get_all("x-clean").is_empty());
+  h.remove_discard("X-CLEAN");
+  assert!(!h.contains("x-clean") && h.get("x-clean").is_none() && h.get_all("x-clean").is_empty());
 
   h.set("X-Single", "alpha");
   for (k, v) in [("X-Multi", "first"), ("x-multi", "second"), ("X-MULTI", "third")] {
@@ -1903,7 +1903,7 @@ async fn response_status_text_mutations_apply_data_wasm_and_feature_clears() {
       Ok(HttpResponseEnvelope { status: 200, status_text: st.into(), headers, body: b"ok".to_vec() })
     });
     let (inj, tcp) = (inject_get_raw(&server, path).await, send_get(&server, path).await);
-    assert!(inj.status == 500 && !inj.headers.has("x-injected") && tcp.status == 500 && !tcp.headers().has("x-injected"), "path={path}");
+    assert!(inj.status == 500 && !inj.headers.contains("x-injected") && tcp.status == 500 && !tcp.headers().contains("x-injected"), "path={path}");
   }
   dispose(&ctx).await;
 
@@ -2007,7 +2007,7 @@ async fn cors_preflight_origin_policies_reflect_and_error_reset() {
     ("location", None),
     ("content-disposition", None),
   ]);
-  assert!(fail.headers().has("x-request-id") && fail.has_vary("origin"));
+  assert!(fail.headers().contains("x-request-id") && fail.has_vary("origin"));
   dispose(&ctx).await;
 
   // Static allowed_headers & wildcard OriginPolicy::Any
@@ -2528,7 +2528,7 @@ async fn rate_limit_quota_o1_slab_eviction_and_expiry() {
   ok_route(&server, &ctx, "/rl");
   assert_eq!((send_get(&server, "/rl").await.status, send_get(&server, "/rl").await.header("x-ratelimit-remaining").as_deref()), (200, Some("0")));
   let r3 = send_get(&server, "/rl").await;
-  assert_eq!((r3.status, r3.headers().has("retry-after")), (429, true));
+  assert_eq!((r3.status, r3.headers().contains("retry-after")), (429, true));
   dispose(&ctx).await;
 
   // Expired-front pruning before eviction
@@ -2605,7 +2605,7 @@ async fn rate_limit_zero_max_is_consistently_fail_closed() {
   ok_route(&server2, &ctx2, "/zero-no-hdr");
   let resp = send_get(&server2, "/zero-no-hdr").await;
   assert_eq!(resp.status, 429);
-  assert!(!resp.headers().has("x-ratelimit-limit") && !resp.headers().has("retry-after"));
+  assert!(!resp.headers().contains("x-ratelimit-limit") && !resp.headers().contains("retry-after"));
   dispose(&ctx2).await;
 }
 
@@ -2622,7 +2622,7 @@ async fn rate_limit_custom_key_extractor_and_skip_predicate() {
   for _ in 0..5 {
     let h = send(&server, TestRequest::get("/health").header("x-api-key", "tenant-a")).await;
     assert_eq!(h.status, 200);
-    assert!(!h.headers().has("x-ratelimit-limit") && !h.headers().has("x-ratelimit-remaining") && !h.headers().has("x-ratelimit-reset"));
+    assert!(!h.headers().contains("x-ratelimit-limit") && !h.headers().contains("x-ratelimit-remaining") && !h.headers().contains("x-ratelimit-reset"));
   }
 
   // Tenant A gets its own quota of 2, then 429; Tenant B is isolated and unaffected.
@@ -2652,7 +2652,7 @@ async fn rate_limit_custom_key_extractor_and_skip_predicate() {
   assert_eq!(send_get(&server2, "/work").await.status, 429);
   let ready = send_get(&server2, "/ready").await;
   assert_eq!(ready.status, 200);
-  assert!(!ready.headers().has("x-ratelimit-limit"));
+  assert!(!ready.headers().contains("x-ratelimit-limit"));
   dispose(&ctx2).await;
 }
 
@@ -2720,7 +2720,7 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
   }))
   .await;
   assert_eq!((resps.iter().filter(|r| r.status == 200).count(), resps.iter().filter(|r| r.status == 429).count()), (8, 16));
-  assert!(resps.iter().filter(|r| r.status == 429).all(|r| r.headers().has("retry-after") && r.header("x-ratelimit-remaining").as_deref() == Some("0")));
+  assert!(resps.iter().filter(|r| r.status == 429).all(|r| r.headers().contains("retry-after") && r.header("x-ratelimit-remaining").as_deref() == Some("0")));
   dispose(&ctx).await;
 }
 
@@ -3541,7 +3541,7 @@ async fn error_reset_allowlist_named_constructors_html_getters_and_head_cl() {
 
   for (path, status) in [("/err-4xx", 429), ("/err-500", 500), ("/err-panic", 500)] {
     let r = send_get(&server, path).await;
-    assert_eq!((r.status, r.header("x-content-type-options").as_deref(), r.headers().has("x-request-id")), (status, Some("nosniff"), true));
+    assert_eq!((r.status, r.header("x-content-type-options").as_deref(), r.headers().contains("x-request-id")), (status, Some("nosniff"), true));
     for (k, v) in kept_hdrs {
       assert_eq!(r.header(k).as_deref(), Some(v));
     }
@@ -4550,7 +4550,7 @@ async fn composable_response_parts_tuples_append_headers_and_fallible_parts() {
       if let Some(err) = self.fail {
         return Err(err);
       }
-      if !res.headers().has("x-seen-before") {
+      if !res.headers().contains("x-seen-before") {
         res.headers_mut().set_sanitized("x-seen-before", "yes");
       }
       res.headers_mut().append_sanitized(self.key, self.val);

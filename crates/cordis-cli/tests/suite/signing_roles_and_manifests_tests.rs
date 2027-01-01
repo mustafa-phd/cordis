@@ -1,9 +1,9 @@
-use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, build_static_plugin_wasm, no_env_opts, ps, sv, try_boot_runtime_with_trust_keys};
+use crate::common::{TestProject, VALID_COMPONENT_WASM, assert_err_contains, build_static_plugin_wasm, gen_key, no_env_opts, ps, sv, try_boot_runtime_with_trust_keys};
 #[cfg(feature = "json")]
 use cordis_cli::{CheckStatus, DoctorOptions, run_doctor};
 use cordis_cli::{
-  CliAction, KeygenOptions, KeygenOutput, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, build_runtime_trust_store, parse_args, run_keygen,
-  run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm,
+  CliAction, KeygenRole, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions, VerifyWasmOptions, WorkerConfig, build_runtime_trust_store, parse_args, run_sign_ledger, run_sign_wasm,
+  run_verify_ledger, run_verify_wasm,
 };
 use cordis_integrity::{IntegrityError, IntegrityLedger, KeyRoles, MlDsa65Keypair, TrustStore, TrustStoreUpdate, blake3_hash};
 use cordis_package_wasm::{WasmPluginManifest, encode_postcard, encode_wasm_envelope, sign_wasm_artifact, verify_wasm_envelope};
@@ -13,18 +13,6 @@ use std::collections::BTreeMap;
 #[cfg(any(feature = "json", feature = "builder"))]
 use std::collections::HashSet;
 use std::path::Path;
-fn gen_key(dir: &TestProject, pfx: &str, role: KeygenRole, ts: Option<String>, force: bool) -> Result<KeygenOutput, String> {
-  run_keygen(&KeygenOptions {
-    out_secret: ps(dir.path().join(format!("{pfx}.sk"))),
-    out_public: ps(dir.path().join(format!("{pfx}.pk"))),
-    role,
-    out_trust_store: ts,
-    encrypt: false,
-    password_stdin: false,
-    force,
-    json: false,
-  })
-}
 fn sign_w(wasm: &Path, sk: &Path, out: Option<&Path>, name: Option<&str>, man: Option<&Path>) -> Result<cordis_cli::SignWasmOutput, String> {
   run_sign_wasm(&SignWasmOptions { wasm_path: ps(wasm), secret_key_path: ps(sk), out_path: out.map(ps), plugin_name: name.map(str::to_owned), manifest_path: man.map(ps), ..Default::default() })
 }

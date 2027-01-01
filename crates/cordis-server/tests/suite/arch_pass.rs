@@ -459,7 +459,7 @@ fn iso_29119_inline_map_and_headers_spill_boundary_matrix() {
     assert_eq!((headers.len(), headers.iter().count()), (target, target));
     for i in 0..target {
       let (lo, up, val) = (format!("x-boundary-{i}"), format!("X-BOUNDARY-{i}"), format!("val-{i}"));
-      assert!(headers.has(&lo) && headers.get(&lo) == Some(val.as_str()) && headers.get(&up) == Some(val.as_str()));
+      assert!(headers.contains(&lo) && headers.get(&lo) == Some(val.as_str()) && headers.get(&up) == Some(val.as_str()));
     }
   }
   headers.append("x-boundary-8", "extra-8");
@@ -468,7 +468,7 @@ fn iso_29119_inline_map_and_headers_spill_boundary_matrix() {
   assert_eq!((headers.get("x-boundary-8"), headers.get_all("x-boundary-8").len()), (Some("replaced-8"), 1));
   for i in 0..24 {
     headers.remove(&format!("x-boundary-{i}"));
-    assert!(!headers.has(&format!("x-boundary-{i}")));
+    assert!(!headers.contains(&format!("x-boundary-{i}")));
   }
   assert!(headers.is_empty());
 }

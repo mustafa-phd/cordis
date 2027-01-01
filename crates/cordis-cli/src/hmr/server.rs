@@ -178,7 +178,7 @@ impl HmrHttpControl {
       _ => return false,
     };
     [("origin", 128, false), ("referer", 2048, true)].into_iter().all(|(n, max, ap)| req.headers().get_all(n).into_iter().all(|s| s.len() <= max && Self::is_loopback(s.trim(), ap)))
-      && (!saw_ss || req.headers().has("origin") || req.headers().has("referer"))
+      && (!saw_ss || req.headers().contains("origin") || req.headers().contains("referer"))
   }
   fn is_loopback(raw: &str, allow_path: bool) -> bool {
     let Some(url) = (!raw.contains('\\')).then(|| Url::parse(raw).ok()).flatten() else { return false };

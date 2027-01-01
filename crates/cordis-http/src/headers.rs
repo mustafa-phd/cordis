@@ -107,10 +107,6 @@ impl<'de> Deserialize<'de> for HttpHeaders {
   }
 }
 macro_rules! hdr_pairs {
-  (alias: [$($a:ident(&self) -> $r:ty => $t:ident),*]; mode: [$($sf:ident, $af:ident => $mf:ident ($($arg:ident: $ty:ty),*)),*]) => {
-    $(pub fn $a(&self, k: &str) -> $r { self.$t(k) })*
-    hdr_pairs!(mode: [$($sf, $af => $mf($($arg: $ty),*)),*]);
-  };
   (mode: [$($sf:ident, $af:ident => $mf:ident ($($arg:ident: $ty:ty),*)),*]) => {
     $(pub fn $sf(&mut self, $($arg: $ty),*) { self.$mf($($arg),*, false) }
       pub fn $af(&mut self, $($arg: $ty),*) { self.$mf($($arg),*, true) })*
@@ -123,10 +119,7 @@ macro_rules! hdr_pairs {
 }
 impl HttpHeaders {
   default_new!();
-  hdr_pairs!(
-    alias: [has(&self) -> bool => contains, get_first(&self) -> Option<&str> => get];
-    mode: [set_sanitized, append_sanitized => mutate_sanitized(k: &str, v: &str), set, append => set_owned(k: impl AsRef<str>, v: impl Into<String>)]
-  );
+  hdr_pairs!(mode: [set_sanitized, append_sanitized => mutate_sanitized(k: &str, v: &str), set, append => set_owned(k: impl AsRef<str>, v: impl Into<String>)]);
   pub fn is_empty(&self) -> bool {
     self.map.is_empty()
   }
@@ -138,9 +131,6 @@ impl HttpHeaders {
   }
   pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
     join_header_vals(self.get_all_iter(k))
-  }
-  pub fn delete(&mut self, k: &str) {
-    self.remove_discard(k)
   }
   pub fn with(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     (self.set(k, v), self).1
