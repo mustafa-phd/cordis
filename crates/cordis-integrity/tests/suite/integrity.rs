@@ -1046,12 +1046,21 @@ fn trust_store_from_postcard_accepts_raw_keys_with_varint_gt_1024_and_enforces_p
 #[test]
 fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
   assert_eq!(
-    (KeyRoles::NONE.bits(), KeyRoles::ROOT.bits(), KeyRoles::CHECKPOINT.bits(), KeyRoles::WASM_PLUGIN.bits(), KeyRoles::WITNESS.bits(), KeyRoles::TIMESTAMP.bits(), KeyRoles::SNAPSHOT.bits()),
-    (0, 1, 2, 4, 8, 16, 32)
+    (
+      KeyRoles::NONE.bits(),
+      KeyRoles::ROOT.bits(),
+      KeyRoles::CHECKPOINT.bits(),
+      KeyRoles::WASM_PLUGIN.bits(),
+      KeyRoles::WITNESS.bits(),
+      KeyRoles::TIMESTAMP.bits(),
+      KeyRoles::SNAPSHOT.bits(),
+      KeyRoles::TARGETS.bits(),
+    ),
+    (0, 1, 2, 4, 8, 16, 32, 64)
   );
   assert_eq!(
     (KeyRoles::OPERATIONAL, KeyRoles::ALL),
-    (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN | KeyRoles::WITNESS | KeyRoles::TIMESTAMP | KeyRoles::SNAPSHOT)
+    (KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN, KeyRoles::ROOT | KeyRoles::CHECKPOINT | KeyRoles::WASM_PLUGIN | KeyRoles::WITNESS | KeyRoles::TIMESTAMP | KeyRoles::SNAPSHOT | KeyRoles::TARGETS)
   );
   assert!(
     KeyRoles::NONE.is_empty()
@@ -1061,10 +1070,12 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
       && KeyRoles::ALL.contains(KeyRoles::WITNESS)
       && KeyRoles::ALL.contains(KeyRoles::TIMESTAMP)
       && KeyRoles::ALL.contains(KeyRoles::SNAPSHOT)
+      && KeyRoles::ALL.contains(KeyRoles::TARGETS)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::ROOT)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::WITNESS)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::TIMESTAMP)
       && !KeyRoles::OPERATIONAL.contains(KeyRoles::SNAPSHOT)
+      && !KeyRoles::OPERATIONAL.contains(KeyRoles::TARGETS)
   );
   assert_eq!(KeyRoles::ROOT.union(KeyRoles::CHECKPOINT), KeyRoles::ROOT | KeyRoles::CHECKPOINT);
   assert_eq!(KeyRoles::ALL.intersection(KeyRoles::OPERATIONAL), KeyRoles::OPERATIONAL);
@@ -1076,9 +1087,10 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
       KeyRoles::from_bits(1 << 4),
       KeyRoles::from_bits(1 << 5),
       KeyRoles::from_bits(1 << 6),
+      KeyRoles::from_bits(1 << 7),
       KeyRoles::from_bits(0xFF)
     ),
-    (Some(KeyRoles::ALL), Some(KeyRoles::NONE), Some(KeyRoles::WITNESS), Some(KeyRoles::TIMESTAMP), Some(KeyRoles::SNAPSHOT), None, None)
+    (Some(KeyRoles::ALL), Some(KeyRoles::NONE), Some(KeyRoles::WITNESS), Some(KeyRoles::TIMESTAMP), Some(KeyRoles::SNAPSHOT), Some(KeyRoles::TARGETS), None, None)
   );
   for (r, s) in [
     (KeyRoles::NONE, "NONE"),
@@ -1086,8 +1098,9 @@ fn trust_store_key_roles_separation_of_duties_wire_digest_and_merge() {
     (KeyRoles::WITNESS, "WITNESS"),
     (KeyRoles::TIMESTAMP, "TIMESTAMP"),
     (KeyRoles::SNAPSHOT, "SNAPSHOT"),
+    (KeyRoles::TARGETS, "TARGETS"),
     (KeyRoles::OPERATIONAL, "CHECKPOINT|WASM_PLUGIN"),
-    (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN|WITNESS|TIMESTAMP|SNAPSHOT"),
+    (KeyRoles::ALL, "ROOT|CHECKPOINT|WASM_PLUGIN|WITNESS|TIMESTAMP|SNAPSHOT|TARGETS"),
   ] {
     assert_eq!(format!("{r}"), s);
   }
@@ -3513,34 +3526,34 @@ fn trust_store_root_chain_offline_recovery_with_expired_intermediates_and_monoto
   let (r1_id, r2_id, r3_id, r4_id, op2_id) = (root1.public_key().key_id(), root2.public_key().key_id(), root3.public_key().key_id(), root4.public_key().key_id(), op2.public_key().key_id());
 
   let mut store = TrustStore::new();
-  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
   store.insert(op1.public_key().clone()).unwrap();
   let snapshot = store.clone();
 
-  // v0 -> v1 (expired update, expired root1, no root rotation, adds op2 with signer name).
+  // v0 -> v1 (expired intermediate update metadata, valid root1, no root rotation, adds op2 with signer name).
   let mut v1_store = TrustStore::new();
-  v1_store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  v1_store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
   v1_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
   let v1 = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 250, v1_store).unwrap();
 
-  // v1 -> v2 (expired update, rotates root1 -> root2, revokes root1).
+  // v1 -> v2 (expired intermediate update metadata, rotates root1 -> root2, revokes root1).
   let mut v2_store = TrustStore::new();
-  v2_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(400), KeyRoles::ROOT).unwrap();
+  v2_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(2_500), KeyRoles::ROOT).unwrap();
   v2_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
   v2_store.revoke(r1_id);
   let v2 = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 2, 350, v2_store).unwrap();
 
-  // v2 -> v3 (expired update, rotates root2 -> root3, revokes root2).
+  // v2 -> v3 (expired intermediate update metadata, rotates root2 -> root3, revokes root2).
   let mut v3_store = TrustStore::new();
-  v3_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(600), KeyRoles::ROOT).unwrap();
+  v3_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(3_000), KeyRoles::ROOT).unwrap();
   v3_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
   v3_store.revoke(r2_id);
   let v3 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 3, 500, v3_store).unwrap();
 
-  // v3 -> v4 (valid at now = 1_000; rotates expired root3 -> valid root4, attempts to re-insert revoked root1).
+  // v3 -> v4 (valid at now = 1_000; rotates root3 -> valid root4, attempts to re-insert revoked root1).
   let mut v4_store = TrustStore::new();
   v4_store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(5_000), KeyRoles::ROOT).unwrap();
-  v4_store.insert_with_window_and_roles(root4.public_key().clone(), Some(500), Some(5_000), KeyRoles::ROOT).unwrap();
+  v4_store.insert_with_window_and_roles(root4.public_key().clone(), Some(500), None, KeyRoles::ROOT).unwrap();
   v4_store.insert_with_window_roles_and_signer_name(op2.public_key().clone(), None, None, KeyRoles::OPERATIONAL, "op2.example").unwrap();
   v4_store.revoke(r3_id);
   let v4 = TrustStoreUpdate::sign_rotation_deterministic(root3.secret_key(), root4.secret_key(), 4, 2_000, v4_store).unwrap();
@@ -3582,20 +3595,20 @@ fn trust_store_root_chain_rejects_failures_atomically_without_mutation() {
   let (r1_id, r2_id, op1_id) = (root1.public_key().key_id(), root2.public_key().key_id(), op1.public_key().key_id());
 
   let mut store = TrustStore::new();
-  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(200), KeyRoles::ROOT).unwrap();
+  store.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(2_000), KeyRoles::ROOT).unwrap();
   store.insert_with_window_and_roles(op1.public_key().clone(), Some(500), Some(5_000), KeyRoles::OPERATIONAL).unwrap();
   let snapshot = store.clone();
 
   // Valid hop 1: v0 -> v1 (root1 -> root2, revokes root1).
   let mut v1_store = TrustStore::new();
-  v1_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(400), KeyRoles::ROOT).unwrap();
+  v1_store.insert_with_window_and_roles(root2.public_key().clone(), Some(150), Some(2_500), KeyRoles::ROOT).unwrap();
   v1_store.insert_with_window_and_roles(op1.public_key().clone(), Some(500), Some(5_000), KeyRoles::OPERATIONAL).unwrap();
   v1_store.revoke(r1_id);
   let v1 = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 250, v1_store).unwrap();
 
   // Valid hop 2: v1 -> v2 (root2 -> root3, revokes root2).
   let mut v2_store = TrustStore::new();
-  v2_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(600), KeyRoles::ROOT).unwrap();
+  v2_store.insert_with_window_and_roles(root3.public_key().clone(), Some(300), Some(3_000), KeyRoles::ROOT).unwrap();
   v2_store.revoke(r2_id);
   let v2 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 2, 500, v2_store).unwrap();
 
@@ -3683,6 +3696,73 @@ fn trust_store_root_chain_rejects_failures_atomically_without_mutation() {
   let v2_op_signer = TrustStoreUpdate::sign_rotation_deterministic(op1.secret_key(), root3.secret_key(), 2, 5_000, r3_store).unwrap();
   assert_eq!(store.apply_signed_update_chain_at(&[v1, v2_op_signer], 1_000), Err(IntegrityError::UnauthorizedRole { key_id: op1_id, required: KeyRoles::ROOT, actual: KeyRoles::OPERATIONAL }));
   assert_eq!(store, snapshot);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_root_chain_enforces_key_validity_windows_on_initial_and_intermediate_keys() {
+  let (root1, root2, root3) = (kp(25), kp(26), kp(27));
+  let (r1_id, r2_id) = (root1.public_key().key_id(), root2.public_key().key_id());
+
+  // 1. Expired initial root key cannot sign a chain (even if final root is valid at `now = 1_000`).
+  let mut expired_init = TrustStore::new();
+  expired_init.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+  let exp_snap = expired_init.clone();
+  let mut r3_valid_store = TrustStore::new();
+  r3_valid_store.insert_with_window_and_roles(root3.public_key().clone(), Some(500), Some(5_000), KeyRoles::ROOT).unwrap();
+  let v1_from_expired = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root3.secret_key(), 1, 5_000, r3_valid_store.clone()).unwrap();
+  assert_eq!(expired_init.verify_signed_update_chain_at(std::slice::from_ref(&v1_from_expired), 1_000), Err(IntegrityError::Expired { key_id: r1_id, expires_at: 999, now: 1_000 }));
+  assert_eq!(expired_init.apply_signed_update_chain_at(&[v1_from_expired], 1_000), Err(IntegrityError::Expired { key_id: r1_id, expires_at: 999, now: 1_000 }));
+  assert_eq!(expired_init, exp_snap);
+
+  // 2. Future (not_before > now) initial root key cannot sign a chain.
+  let mut future_init = TrustStore::new();
+  future_init.insert_with_window_and_roles(root1.public_key().clone(), Some(1_001), Some(5_000), KeyRoles::ROOT).unwrap();
+  let fut_snap = future_init.clone();
+  let v1_from_future = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root3.secret_key(), 1, 5_000, r3_valid_store.clone()).unwrap();
+  assert_eq!(future_init.verify_signed_update_chain_at(std::slice::from_ref(&v1_from_future), 1_000), Err(IntegrityError::NotYetValid { key_id: r1_id, not_before: 1_001, now: 1_000 }));
+  assert_eq!(future_init.apply_signed_update_chain_at(&[v1_from_future], 1_000), Err(IntegrityError::NotYetValid { key_id: r1_id, not_before: 1_001, now: 1_000 }));
+  assert_eq!(future_init, fut_snap);
+
+  // 3. Intermediate root key validity windows enforced for both counter-signers and primary signers.
+  let mut valid_init = TrustStore::new();
+  valid_init.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(5_000), KeyRoles::ROOT).unwrap();
+  let valid_snap = valid_init.clone();
+
+  // 3a. Expired intermediate root2 as counter-signer alongside valid root1 -> Expired.
+  let mut v1_with_exp_r2 = TrustStore::new();
+  v1_with_exp_r2.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(5_000), KeyRoles::ROOT).unwrap();
+  v1_with_exp_r2.insert_with_window_and_roles(root2.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+  let hop1_exp_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, v1_with_exp_r2.clone()).unwrap();
+  let hop2_from_r2 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 2, 5_000, r3_valid_store.clone()).unwrap();
+  assert_eq!(valid_init.apply_signed_update_chain_at(&[hop1_exp_cosig, hop2_from_r2.clone()], 1_000), Err(IntegrityError::Expired { key_id: r2_id, expires_at: 999, now: 1_000 }));
+  assert_eq!(valid_init, valid_snap);
+
+  // 3b. Expired intermediate root2 installed without counter-sig in hop 1, then signing hop 2 -> Expired.
+  let hop1_install_exp_r2 = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, v1_with_exp_r2).unwrap();
+  assert_eq!(valid_init.apply_signed_update_chain_at(&[hop1_install_exp_r2, hop2_from_r2.clone()], 1_000), Err(IntegrityError::Expired { key_id: r2_id, expires_at: 999, now: 1_000 }));
+  assert_eq!(valid_init, valid_snap);
+
+  // 3c. Future intermediate root2 as counter-signer alongside valid root1 -> NotYetValid.
+  let mut v1_with_fut_r2 = TrustStore::new();
+  v1_with_fut_r2.insert_with_window_and_roles(root1.public_key().clone(), Some(100), Some(5_000), KeyRoles::ROOT).unwrap();
+  v1_with_fut_r2.insert_with_window_and_roles(root2.public_key().clone(), Some(1_001), Some(5_000), KeyRoles::ROOT).unwrap();
+  let hop1_fut_cosig = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, v1_with_fut_r2.clone()).unwrap();
+  assert_eq!(valid_init.apply_signed_update_chain_at(&[hop1_fut_cosig, hop2_from_r2.clone()], 1_000), Err(IntegrityError::NotYetValid { key_id: r2_id, not_before: 1_001, now: 1_000 }));
+  assert_eq!(valid_init, valid_snap);
+
+  // 3d. Future intermediate root2 installed without counter-sig in hop 1, then signing hop 2 -> NotYetValid.
+  let hop1_install_fut_r2 = TrustStoreUpdate::sign_deterministic(root1.secret_key(), 1, 5_000, v1_with_fut_r2).unwrap();
+  assert_eq!(valid_init.apply_signed_update_chain_at(&[hop1_install_fut_r2, hop2_from_r2], 1_000), Err(IntegrityError::NotYetValid { key_id: r2_id, not_before: 1_001, now: 1_000 }));
+  assert_eq!(valid_init, valid_snap);
+
+  // 3e. Rotating solely into an expired or future intermediate root -> TrustStoreRootLockout on hop 1.
+  let mut sole_exp_r2 = TrustStore::new();
+  sole_exp_r2.insert_with_window_and_roles(root2.public_key().clone(), Some(100), Some(999), KeyRoles::ROOT).unwrap();
+  let hop1_sole_exp = TrustStoreUpdate::sign_rotation_deterministic(root1.secret_key(), root2.secret_key(), 1, 5_000, sole_exp_r2).unwrap();
+  let hop2_valid_r3 = TrustStoreUpdate::sign_rotation_deterministic(root2.secret_key(), root3.secret_key(), 2, 5_000, r3_valid_store).unwrap();
+  assert_eq!(valid_init.apply_signed_update_chain_at(&[hop1_sole_exp, hop2_valid_r3], 1_000), Err(IntegrityError::TrustStoreRootLockout { version: 1 }));
+  assert_eq!(valid_init, valid_snap);
 }
 
 #[cfg(feature = "c2sp")]

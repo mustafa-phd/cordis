@@ -109,16 +109,16 @@ impl TrustStoreUpdate {
 impl TrustStore {
   pub const DEFAULT_MAX_ROOT_ROTATIONS: usize = 64;
 
-  fn resolve_effective_root<'a>(&self, inc: &'a TrustStore, id: &Blake3Hash, now: Option<u64>) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
+  fn resolve_effective_root<'a>(&self, inc: &'a TrustStore, id: &Blake3Hash, now: u64) -> Result<&'a MlDsa65PublicKey, IntegrityError> {
     if self.is_revoked(id) {
       return Err(IntegrityError::RevokedKey(*id));
     }
-    inc.resolve_slot(id, now, Some(KeyRoles::ROOT))
+    inc.resolve_slot(id, Some(now), Some(KeyRoles::ROOT))
   }
-  fn has_effective_root(&self, inc: &TrustStore, now: Option<u64>) -> bool {
-    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && m.is_valid_at(now) && !self.is_revoked(&m.id))
+  fn has_effective_root(&self, inc: &TrustStore, now: u64) -> bool {
+    inc.metas.iter().any(|m| m.roles().contains(KeyRoles::ROOT) && m.is_valid_at(Some(now)) && !self.is_revoked(&m.id))
   }
-  fn verify_signed_update_step(&self, update: &SignedTrustStoreUpdate, now: Option<u64>) -> Result<Blake3Hash, IntegrityError> {
+  fn verify_signed_update_step(&self, update: &SignedTrustStoreUpdate, now: u64, enforce_update_expiry: bool) -> Result<Blake3Hash, IntegrityError> {
     check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
     let expected_version = self.version.checked_add(1).ok_or(IntegrityError::TrustStoreVersionOverflow { current_version: self.version })?;
     if update.body.version <= self.version {
@@ -127,10 +127,10 @@ impl TrustStore {
     if update.body.version != expected_version {
       return Err(IntegrityError::TrustStoreVersionSkip { current_version: self.version, expected_version, update_version: update.body.version });
     }
-    if let Some(ts) = now {
-      (ts <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now: ts })?;
+    if enforce_update_expiry {
+      (now <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now })?;
     }
-    let signer_pk = self.resolve_slot(&update.key_id, now, Some(KeyRoles::ROOT))?;
+    let signer_pk = self.resolve_slot(&update.key_id, Some(now), Some(KeyRoles::ROOT))?;
     let inc = &update.body.store;
     let store_digest = inc.digest(TRUST_STORE_UPDATE_DOMAIN);
     let primary_digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &update.key_id, &update.body, &store_digest);
@@ -209,7 +209,7 @@ impl TrustStore {
     let mut staged = self.clone();
     let mut last_signer = final_update.key_id;
     for update in updates {
-      last_signer = staged.verify_signed_update_step(update, None)?;
+      last_signer = staged.verify_signed_update_step(update, now, false)?;
       staged.apply_verified_update(update)?;
     }
     (now <= final_update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: final_update.body.version, expires_at: final_update.body.expires_at, now })?;
@@ -222,13 +222,13 @@ impl TrustStore {
     self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
   }
   pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now: u64) -> Result<Blake3Hash, IntegrityError> {
-    self.verify_signed_update_step(update, Some(now))
+    self.verify_signed_update_step(update, now, true)
   }
   pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
     self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
   }
   pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
-    let signer = self.verify_signed_update_step(update, Some(now_unix_secs))?;
+    let signer = self.verify_signed_update_step(update, now_unix_secs, true)?;
     self.apply_verified_update(update)?;
     Ok(signer)
   }
