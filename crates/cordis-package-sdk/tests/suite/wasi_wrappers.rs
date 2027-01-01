@@ -1640,3 +1640,160 @@ fn wasi_cloud_and_http_borrowing_api_contracts() {
   let resp = Response::text("ok").header("x-resp", "1").with_trailers(trailers);
   assert_eq!(resp.trailers().and_then(|t| t.get("x-digest")), Some("sha256:00"));
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn wasi_http_crate_interop_round_trips_into_response_and_errors() {
+  use cordis_package_sdk::wasi_http::http as std_http;
+  use cordis_package_sdk::wasi_http::{HttpHeaders, headers_from_http_map, headers_to_http_map};
+
+  // 1. Re-export coexists with crate::http (services::http)
+  let _service_http_marker: fn(&str) -> bool = cordis_package_sdk::http::is_valid_http_token;
+
+  // 2. Method conversions (all standard variants + custom + invalid)
+  for (wasi_m, http_m) in [
+    (Method::Get, std_http::Method::GET),
+    (Method::Head, std_http::Method::HEAD),
+    (Method::Post, std_http::Method::POST),
+    (Method::Put, std_http::Method::PUT),
+    (Method::Delete, std_http::Method::DELETE),
+    (Method::Connect, std_http::Method::CONNECT),
+    (Method::Options, std_http::Method::OPTIONS),
+    (Method::Trace, std_http::Method::TRACE),
+    (Method::Patch, std_http::Method::PATCH),
+    (Method::Other(String::from("PURGE")), std_http::Method::from_bytes(b"PURGE").expect("valid custom method")),
+  ] {
+    assert_eq!(Method::from(&http_m), wasi_m);
+    assert_eq!(Method::from(http_m.clone()), wasi_m);
+    assert_eq!(std_http::Method::try_from(&wasi_m).expect("method ref to http"), http_m);
+    assert_eq!(std_http::Method::try_from(wasi_m).expect("method to http"), http_m);
+  }
+  for bad in ["", "BAD METHOD", "GET\r\n"] {
+    assert!(matches!(std_http::Method::try_from(Method::Other(String::from(bad))), Err(HttpError::Other(_))));
+  }
+
+  // 3. Scheme conversions (http, https, custom, invalid)
+  for (wasi_s, http_s) in [
+    (Scheme::Http, std_http::uri::Scheme::HTTP),
+    (Scheme::Https, std_http::uri::Scheme::HTTPS),
+    (Scheme::Other(String::from("custom+v1")), std_http::uri::Scheme::try_from("custom+v1").expect("valid scheme")),
+  ] {
+    assert_eq!(Scheme::from(&http_s), wasi_s);
+    assert_eq!(Scheme::from(http_s.clone()), wasi_s);
+    assert_eq!(std_http::uri::Scheme::try_from(&wasi_s).expect("scheme ref to http"), http_s);
+    assert_eq!(std_http::uri::Scheme::try_from(wasi_s).expect("scheme to http"), http_s);
+  }
+  for bad in ["", "bad:scheme", "bad scheme"] {
+    assert!(matches!(std_http::uri::Scheme::try_from(Scheme::Other(String::from(bad))), Err(HttpError::Other(_))));
+  }
+
+  // 4. Multi-value header map helpers and error cases
+  let mut http_map = std_http::HeaderMap::new();
+  http_map.append(std_http::header::SET_COOKIE, std_http::HeaderValue::from_static("a=1"));
+  http_map.append(std_http::header::SET_COOKIE, std_http::HeaderValue::from_static("b=2"));
+  http_map.append(std_http::header::HeaderName::from_static("x-trace"), std_http::HeaderValue::from_static("t1"));
+  let wasi_hdrs = headers_from_http_map(&http_map).expect("headers_from_http_map");
+  assert_eq!(wasi_hdrs.values("set-cookie").collect::<Vec<_>>(), vec!["a=1", "b=2"]);
+  assert_eq!(wasi_hdrs.get("x-trace"), Some("t1"));
+
+  let round_tripped_map = headers_to_http_map(&wasi_hdrs).expect("headers_to_http_map");
+  let cookies: Vec<&str> = round_tripped_map.get_all(std_http::header::SET_COOKIE).iter().map(|v| v.to_str().expect("ascii")).collect();
+  assert_eq!(cookies, vec!["a=1", "b=2"]);
+  assert_eq!(round_tripped_map.get("x-trace").and_then(|v| v.to_str().ok()), Some("t1"));
+
+  let mut non_utf8_map = std_http::HeaderMap::new();
+  non_utf8_map.insert(std_http::header::HeaderName::from_static("x-bin"), std_http::HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("obs-text bytes"));
+  assert!(matches!(headers_from_http_map(&non_utf8_map), Err(HttpError::InvalidHeader(_))));
+
+  let mut bad_name_hdrs = HttpHeaders::new();
+  bad_name_hdrs.append("bad header\r\n", "ok");
+  assert!(matches!(headers_to_http_map(&bad_name_hdrs), Err(HttpError::InvalidHeader(_))));
+
+  let mut bad_val_hdrs = HttpHeaders::new();
+  bad_val_hdrs.append("x-ok", "bad\r\nvalue");
+  assert!(matches!(headers_to_http_map(&bad_val_hdrs), Err(HttpError::InvalidHeader(_))));
+
+  // 5. Request<B> <-> ::http::Request<B> round-trips and edge cases
+  let orig_req =
+    Request::post("https://api.cordis.test:8443/v1/items?page=2&tag=rust").header("x-multi", "one").header("x-multi", "two").header("content-type", TEXT_CONTENT_TYPE).body(b"payload".to_vec());
+  let std_req = std_http::Request::try_from(orig_req.clone()).expect("Request -> http::Request");
+  assert_eq!(std_req.method(), &std_http::Method::POST);
+  assert_eq!(std_req.uri(), "https://api.cordis.test:8443/v1/items?page=2&tag=rust");
+  let multi_vals: Vec<&str> = std_req.headers().get_all("x-multi").iter().map(|v| v.to_str().expect("utf8")).collect();
+  assert_eq!(multi_vals, vec!["one", "two"]);
+  assert_eq!(std_req.body(), b"payload");
+
+  let back_req = Request::try_from(std_req).expect("http::Request -> Request");
+  assert_eq!(back_req, orig_req);
+
+  // Path-only URI and custom body type
+  let rel_req = Request::with_body(Method::Get, "/items?q=1", 42u32);
+  let rel_std = std_http::Request::try_from(rel_req.clone()).expect("relative Request -> http::Request");
+  assert_eq!(rel_std.uri(), "/items?q=1");
+  assert_eq!(*rel_std.body(), 42u32);
+  assert_eq!(Request::try_from(rel_std).expect("relative http::Request -> Request"), rel_req);
+
+  // Omitted URI path defaults to "/"
+  let omitted_path_req = std_http::Request::builder().method(std_http::Method::GET).uri("https://example.com").body(()).expect("build request without path");
+  let converted_omitted = Request::try_from(omitted_path_req).expect("convert omitted path");
+  assert_eq!((converted_omitted.scheme_ref(), converted_omitted.authority_str(), converted_omitted.path_with_query()), (Some(&Scheme::Https), Some("example.com"), "/"));
+
+  // Empty path_with_query on wasi_http::Request defaults to "/"
+  let empty_path_std = std_http::Request::try_from(Request::get("")).expect("empty path defaults to /");
+  assert_eq!(empty_path_std.uri(), "/");
+
+  // Request conversion error paths
+  let bad_std_req = std_http::Request::builder().uri("/x").header("x-bin", std_http::HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("bytes")).body(Vec::<u8>::new()).expect("build");
+  assert!(matches!(Request::try_from(bad_std_req), Err(HttpError::InvalidHeader(_))));
+  assert!(matches!(std_http::Request::try_from(Request::get("/x").header("bad name", "v")), Err(HttpError::InvalidHeader(_))));
+  assert!(matches!(std_http::Request::try_from(Request::get("/bad path with space")), Err(HttpError::Other(_))));
+
+  // 6. Response<B> <-> ::http::Response<B> round-trips, trailers omission, and error cases
+  let mut trailers = HttpHeaders::new();
+  trailers.append("x-digest", "sha256:abc");
+  let orig_resp = Response::created(b"created-body".to_vec()).header("x-tag", "a").header("x-tag", "b").with_trailers(trailers);
+  let std_resp = std_http::Response::try_from(orig_resp.clone()).expect("Response -> http::Response");
+  assert_eq!(std_resp.status(), std_http::StatusCode::CREATED);
+  let tags: Vec<&str> = std_resp.headers().get_all("x-tag").iter().map(|v| v.to_str().expect("utf8")).collect();
+  assert_eq!(tags, vec!["a", "b"]);
+  assert_eq!(std_resp.body(), b"created-body");
+
+  let back_resp = Response::try_from(std_resp).expect("http::Response -> Response");
+  assert_eq!((back_resp.status_code(), back_resp.body_bytes(), back_resp.trailers()), (201, b"created-body".as_slice(), None));
+  assert_eq!(back_resp.header_values("x-tag").collect::<Vec<_>>(), vec!["a", "b"]);
+
+  for bad_status in [0u16, 99, 1000] {
+    assert_eq!(std_http::Response::try_from(Response::new(bad_status, Vec::new())).expect_err("invalid status"), HttpError::InvalidStatus(bad_status));
+  }
+  assert!(matches!(std_http::Response::try_from(Response::ok("hi").header("bad name", "1")), Err(HttpError::InvalidHeader(_))));
+
+  let non_utf8_resp = std_http::Response::builder().status(200).header("x-bin", std_http::HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("bytes")).body(Vec::<u8>::new()).expect("build");
+  assert!(matches!(Response::try_from(non_utf8_resp), Err(HttpError::InvalidHeader(_))));
+
+  // 7. IntoResponse for StatusCode, (StatusCode, R), and ::http::Response<B>
+  let status_only = std_http::StatusCode::NO_CONTENT.into_response();
+  assert_eq!((status_only.status_code(), status_only.body_bytes()), (204, b"".as_slice()));
+
+  let tuple_resp = (std_http::StatusCode::ACCEPTED, "queued").into_response();
+  assert_eq!((tuple_resp.status_code(), tuple_resp.body_text().expect("utf8"), tuple_resp.header_value("content-type")), (202, "queued", Some(TEXT_CONTENT_TYPE)));
+
+  let from_std_string = std_http::Response::builder().status(std_http::StatusCode::CREATED).header("x-k", "v1").header("x-k", "v2").body(String::from("hello-http")).expect("build").into_response();
+  assert_eq!((from_std_string.status_code(), from_std_string.body_text().expect("utf8")), (201, "hello-http"));
+  assert_eq!(from_std_string.header_values("x-k").collect::<Vec<_>>(), vec!["v1", "v2"]);
+
+  let from_std_slice = std_http::Response::builder().status(200).body(b"bytes".as_slice()).expect("build").into_response();
+  assert_eq!((from_std_slice.status_code(), from_std_slice.body_bytes()), (200, b"bytes".as_slice()));
+
+  let fallback_500 = std_http::Response::builder().status(200).header("x-bin", std_http::HeaderValue::from_bytes(&[0xFF, 0xFE]).expect("bytes")).body(Vec::<u8>::new()).expect("build").into_response();
+  assert_eq!((fallback_500.status_code(), fallback_500.body_text().expect("utf8")), (500, "internal HTTP request error"));
+
+  struct HttpCrateHandler;
+  impl HttpHandler for HttpCrateHandler {
+    type Response = std_http::Response<String>;
+    fn handle(request: Request) -> Self::Response {
+      std_http::Response::builder().status(std_http::StatusCode::OK).header("x-path", request.path()).body(format!("method={}", request.method())).expect("build response")
+    }
+  }
+  let dispatched = dispatch_handler::<HttpCrateHandler>(Request::get("/hello"));
+  assert_eq!((dispatched.status_code(), dispatched.header_value("x-path"), dispatched.body_text().expect("utf8")), (200, Some("/hello"), "method=GET"));
+}

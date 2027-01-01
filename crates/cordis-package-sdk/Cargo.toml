@@ -13,12 +13,14 @@ std = ["cordis-package-wasm/std", "serde_json?/std"]
 runtime = ["std", "dep:wit-bindgen"]
 ssr = ["cordis-package-wasm/ssr"]
 json = ["dep:serde_json"]
+http = ["std", "dep:http"]
 wasi-http = ["dep:wit-bindgen"]
 wasi-cloud = ["dep:wit-bindgen"]
 
 [dependencies]
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
+http = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 

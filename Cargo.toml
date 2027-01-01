@@ -46,6 +46,7 @@ fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"
 flate2 = "1.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4"
+http = "1"
 httpdate = "1"
 lexopt = "0.3"
 memchr = "2"
