@@ -938,8 +938,16 @@ impl PluginBuildConfig {
     self.artifact.as_deref().map_or(Ok(()), validate_wasm_plugin_path)?;
     self.world.as_deref().map_or(Ok(()), |w| validate_wit_world(w).map(|_| ()).map_err(|r| perr(&r)))?;
     if let Some(wit_dir) = self.wit_dir.as_deref() {
-      ensure(!wit_dir.trim().is_empty(), || perr("plugin build `wit_dir` path cannot be empty"))?;
+      let trimmed = wit_dir.trim();
+      ensure(!trimmed.is_empty(), || perr("plugin build `wit_dir` path cannot be empty"))?;
       ensure(!wit_dir.contains('\0'), || perr("plugin build `wit_dir` path cannot contain NUL bytes"))?;
+      ensure(!trimmed.starts_with('-'), || perr("plugin build `wit_dir` path cannot start with `-`"))?;
+      let p = Path::new(trimmed);
+      let is_abs_or_prefixed = p.is_absolute()
+        || trimmed.starts_with(['/', '\\'])
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':')
+        || p.components().any(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Prefix(_)));
+      ensure(!is_abs_or_prefixed, || perr("plugin build `wit_dir` path must be relative"))?;
     }
     ensure(!self.sign_key.as_deref().is_some_and(|s| s.trim().is_empty()), || perr("plugin build `sign_key` path cannot be empty"))?;
     ensure(!self.watch.iter().any(|p| p.trim().is_empty()), || perr("plugin build `watch` pattern cannot be empty"))?;

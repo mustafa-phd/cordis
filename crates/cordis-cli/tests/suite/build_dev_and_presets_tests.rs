@@ -2570,15 +2570,16 @@ fn preset_toolchains_resolve_local_node_modules_and_virtual_env_with_confinement
 fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
   let dir = TestProject::new("wit-dir-e2e");
 
-  // 1. PluginBuildConfig::validate rejects empty, whitespace-only, and NUL-containing `wit_dir`.
-  for bad in ["", "   ", "wit\0bad"] {
+  // 1. PluginBuildConfig::validate rejects empty, whitespace-only, NUL, leading-hyphen, and absolute/drive-prefixed `wit_dir`.
+  for bad in ["", "   ", "wit\0bad", "-o", "  --out-dir=/tmp", "/etc/wit", "\\windows\\wit", "C:\\wit", "D:/wit"] {
     let mut cfg = mk_build_cfg(Some("bad-wit"), dir.path(), Path::new("./build/p.wasm"), vec![]);
     cfg.wit_dir = Some(bad.into());
     assert!(cfg.validate().is_err(), "expected invalid wit_dir `{bad:?}` to fail validation");
   }
 
-  // 2. `resolve_plugin_builds` emits configured `wit_dir: ../wit` across all 6 non-Rust toolchains,
-  //    and defaults to `"wit"` when omitted; `preset_build_steps` remains backward-compatible with `"wit"`.
+  // 2. `resolve_plugin_builds` emits configured `wit_dir: ../wit` across all 6 non-Rust toolchains
+  //    when `source` sits under `project_root` (`shared_ws`), and rejects `../wit` escaping `project_root`.
+  let shared_ws = dir.create_dir("shared-ws");
   let shared_wit = dir.create_dir("shared-ws/wit");
   wr(shared_wit.join("plugin.wit"), CANONICAL_CORDIS_PLUGIN_WIT);
   let plug_dir = dir.create_dir("shared-ws/my-plug");
@@ -2590,10 +2591,10 @@ fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
     (PluginToolchain::Ts, "../wit"),
     (PluginToolchain::Python, "../wit"),
   ] {
-    let mut cfg = mk_build_cfg(Some("p-wit"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+    let mut cfg = mk_build_cfg(Some("p-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
     cfg.toolchain = Some(tc);
     cfg.wit_dir = Some("../wit".into());
-    let resolved = resolve_plugin_builds(&plug_dir, &[cfg], &BuildRunOptions::default()).unwrap();
+    let resolved = resolve_plugin_builds(&shared_ws, &[cfg], &BuildRunOptions::default()).unwrap();
     assert_eq!(resolved[0].wit_dir_arg, "../wit");
     assert!(resolved[0].has_explicit_wit_dir);
     let steps = resolved[0].command_steps();
@@ -2603,62 +2604,101 @@ fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
     assert!(compat_steps.iter().any(|step| step.iter().any(|arg| arg == "wit")), "expected preset_build_steps({tc:?}) to default to `wit`, got: {compat_steps:?}");
   }
 
+  // Escaping `wit_dir: ../wit` when `source: .` at `project_root` is rejected by `resolve_plugin_builds`.
+  let mut escape_root_cfg = mk_build_cfg(Some("p-esc-root"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  escape_root_cfg.toolchain = Some(PluginToolchain::Js);
+  escape_root_cfg.wit_dir = Some("../wit".into());
+  let escape_root_err = resolve_plugin_builds(&plug_dir, &[escape_root_cfg], &BuildRunOptions::default()).unwrap_err();
+  assert!(escape_root_err.to_string().contains("escapes project root"), "expected project root confinement error, got: {escape_root_err}");
+
   // Default omitted `wit_dir` resolves to `<source_dir>/wit` and arg `"wit"`.
-  let mut default_cfg = mk_build_cfg(Some("p-default-wit"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  let mut default_cfg = mk_build_cfg(Some("p-default-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
   default_cfg.toolchain = Some(PluginToolchain::Js);
-  let default_resolved = resolve_plugin_builds(&plug_dir, &[default_cfg], &BuildRunOptions::default()).unwrap();
+  let default_resolved = resolve_plugin_builds(&shared_ws, &[default_cfg], &BuildRunOptions::default()).unwrap();
   assert_eq!(default_resolved[0].wit_dir_arg, "wit");
   assert!(!default_resolved[0].has_explicit_wit_dir);
   assert_eq!(default_resolved[0].wit_dir, plug_dir.join("wit"));
 
   // 3. `validate_polyglot_plugin_source` accepts valid explicit `../wit` (dir and `.wit` file),
-  //    rejects missing/non-.wit targets, rejects symlink escapes, and preserves confinement when omitted.
-  let mut ok_cfg = mk_build_cfg(Some("p-ok-wit"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  //    rejects missing/non-.wit targets, rejects top-level and nested symlink escapes, and enforces depth/entry bounds.
+  let mut ok_cfg = mk_build_cfg(Some("p-ok-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
   ok_cfg.toolchain = Some(PluginToolchain::Js);
   ok_cfg.wit_dir = Some("../wit".into());
-  let ok_res = resolve_plugin_builds(&plug_dir, &[ok_cfg], &BuildRunOptions::default()).unwrap();
+  let ok_res = resolve_plugin_builds(&shared_ws, &[ok_cfg], &BuildRunOptions::default()).unwrap();
   cordis_cli::validate_polyglot_plugin_source(&ok_res[0], ok_res[0].command_steps()).unwrap();
 
-  let mut ok_file_cfg = mk_build_cfg(Some("p-ok-file"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  let mut ok_file_cfg = mk_build_cfg(Some("p-ok-file"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
   ok_file_cfg.toolchain = Some(PluginToolchain::Js);
   ok_file_cfg.wit_dir = Some("../wit/plugin.wit".into());
-  let ok_file_res = resolve_plugin_builds(&plug_dir, &[ok_file_cfg], &BuildRunOptions::default()).unwrap();
+  let ok_file_res = resolve_plugin_builds(&shared_ws, &[ok_file_cfg], &BuildRunOptions::default()).unwrap();
   cordis_cli::validate_polyglot_plugin_source(&ok_file_res[0], ok_file_res[0].command_steps()).unwrap();
 
-  let mut missing_cfg = mk_build_cfg(Some("p-miss-wit"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  let mut missing_cfg = mk_build_cfg(Some("p-miss-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
   missing_cfg.toolchain = Some(PluginToolchain::Js);
   missing_cfg.wit_dir = Some("../no-such-wit".into());
-  let missing_res = resolve_plugin_builds(&plug_dir, &[missing_cfg], &BuildRunOptions::default()).unwrap();
+  let missing_res = resolve_plugin_builds(&shared_ws, &[missing_cfg], &BuildRunOptions::default()).unwrap();
   let miss_err = cordis_cli::validate_polyglot_plugin_source(&missing_res[0], missing_res[0].command_steps()).unwrap_err();
   assert!(miss_err.to_string().contains("unreadable") || miss_err.to_string().contains("does not exist"), "expected missing wit_dir error, got: {miss_err}");
 
   wr(dir.join("shared-ws/not-a-wit.txt"), "hello");
-  let mut bad_ext_cfg = mk_build_cfg(Some("p-bad-ext"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+  let mut bad_ext_cfg = mk_build_cfg(Some("p-bad-ext"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
   bad_ext_cfg.toolchain = Some(PluginToolchain::Js);
   bad_ext_cfg.wit_dir = Some("../not-a-wit.txt".into());
-  let bad_ext_res = resolve_plugin_builds(&plug_dir, &[bad_ext_cfg], &BuildRunOptions::default()).unwrap();
+  let bad_ext_res = resolve_plugin_builds(&shared_ws, &[bad_ext_cfg], &BuildRunOptions::default()).unwrap();
   let bad_ext_err = cordis_cli::validate_polyglot_plugin_source(&bad_ext_res[0], bad_ext_res[0].command_steps()).unwrap_err();
   assert!(bad_ext_err.to_string().contains(".wit"), "expected non-.wit error, got: {bad_ext_err}");
 
+  // Fail-closed depth bound (> 16 nested dirs).
+  let mut deep_dir = dir.create_dir("shared-ws/deep-wit");
+  for i in 0..18 {
+    deep_dir = deep_dir.join(format!("d{i}"));
+    std::fs::create_dir_all(&deep_dir).unwrap();
+  }
+  let mut deep_cfg = mk_build_cfg(Some("p-deep-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
+  deep_cfg.toolchain = Some(PluginToolchain::Js);
+  deep_cfg.wit_dir = Some("../deep-wit".into());
+  let deep_res = resolve_plugin_builds(&shared_ws, &[deep_cfg], &BuildRunOptions::default()).unwrap();
+  let deep_err = cordis_cli::validate_polyglot_plugin_source(&deep_res[0], deep_res[0].command_steps()).unwrap_err();
+  assert!(deep_err.to_string().contains("maximum nesting depth"), "expected nesting depth error, got: {deep_err}");
+
   #[cfg(unix)]
   {
-    // Escaping symlink inside explicit `wit_dir` is rejected.
+    // Escaping symlink inside explicit `wit_dir` (top-level and nested `deps/pkg/escape.wit`) is rejected.
     let outside_wit = dir.write_file("outside-secret/evil.wit", CANONICAL_CORDIS_PLUGIN_WIT);
     let esc_wit_dir = dir.create_dir("shared-ws/wit-with-escape");
     std::os::unix::fs::symlink(&outside_wit, esc_wit_dir.join("evil.wit")).unwrap();
-    let mut esc_cfg = mk_build_cfg(Some("p-esc-wit"), &plug_dir, Path::new("./build/p.wasm"), vec![]);
+    let mut esc_cfg = mk_build_cfg(Some("p-esc-wit"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
     esc_cfg.toolchain = Some(PluginToolchain::Js);
     esc_cfg.wit_dir = Some("../wit-with-escape".into());
-    let esc_res = resolve_plugin_builds(&plug_dir, &[esc_cfg], &BuildRunOptions::default()).unwrap();
+    let esc_res = resolve_plugin_builds(&shared_ws, &[esc_cfg], &BuildRunOptions::default()).unwrap();
     let esc_err = cordis_cli::validate_polyglot_plugin_source(&esc_res[0], esc_res[0].command_steps()).unwrap_err();
     assert!(esc_err.to_string().contains("escapes"), "expected symlink escape error, got: {esc_err}");
+
+    let nested_esc_dir = dir.create_dir("shared-ws/wit-nested-escape/deps/pkg");
+    std::os::unix::fs::symlink(&outside_wit, nested_esc_dir.join("escape.wit")).unwrap();
+    let mut nested_esc_cfg = mk_build_cfg(Some("p-nested-esc"), &plug_dir, Path::new("./my-plug/build/p.wasm"), vec![]);
+    nested_esc_cfg.toolchain = Some(PluginToolchain::Js);
+    nested_esc_cfg.wit_dir = Some("../wit-nested-escape".into());
+    let nested_esc_res = resolve_plugin_builds(&shared_ws, &[nested_esc_cfg], &BuildRunOptions::default()).unwrap();
+    let nested_esc_err = cordis_cli::validate_polyglot_plugin_source(&nested_esc_res[0], nested_esc_res[0].command_steps()).unwrap_err();
+    assert!(nested_esc_err.to_string().contains("escapes"), "expected nested symlink escape error, got: {nested_esc_err}");
+
+    // When `wit_dir` is omitted, nested symlink escape inside `<source_dir>/wit/deps/pkg/escape.wit` is also rejected.
+    let omit_nested_plug = dir.create_dir("shared-ws/omit-nested-plug");
+    let omit_deps = dir.create_dir("shared-ws/omit-nested-plug/wit/deps/pkg");
+    std::os::unix::fs::symlink(&outside_wit, omit_deps.join("escape.wit")).unwrap();
+    let mut omit_nested_cfg = mk_build_cfg(Some("p-omit-nested"), &omit_nested_plug, Path::new("./omit-nested-plug/build/p.wasm"), vec![]);
+    omit_nested_cfg.toolchain = Some(PluginToolchain::Js);
+    let omit_nested_res = resolve_plugin_builds(&shared_ws, &[omit_nested_cfg], &BuildRunOptions::default()).unwrap();
+    let omit_nested_err = cordis_cli::validate_polyglot_plugin_source(&omit_nested_res[0], omit_nested_res[0].command_steps()).unwrap_err();
+    assert!(omit_nested_err.to_string().contains("escapes plugin source directory"), "expected nested default wit escape error, got: {omit_nested_err}");
 
     // When `wit_dir` is omitted, strict `source_dir` confinement still rejects a `<source_dir>/wit` symlink escaping `source_dir`.
     let omit_plug = dir.create_dir("shared-ws/omit-plug");
     std::os::unix::fs::symlink(&shared_wit, omit_plug.join("wit")).unwrap();
-    let mut omit_cfg = mk_build_cfg(Some("p-omit-wit"), &omit_plug, Path::new("./build/p.wasm"), vec![]);
+    let mut omit_cfg = mk_build_cfg(Some("p-omit-wit"), &omit_plug, Path::new("./omit-plug/build/p.wasm"), vec![]);
     omit_cfg.toolchain = Some(PluginToolchain::Js);
-    let omit_res = resolve_plugin_builds(&omit_plug, &[omit_cfg], &BuildRunOptions::default()).unwrap();
+    let omit_res = resolve_plugin_builds(&shared_ws, &[omit_cfg], &BuildRunOptions::default()).unwrap();
     let omit_err = cordis_cli::validate_polyglot_plugin_source(&omit_res[0], omit_res[0].command_steps()).unwrap_err();
     assert!(omit_err.to_string().contains("escapes plugin source directory"), "expected strict confinement error when wit_dir omitted, got: {omit_err}");
   }
@@ -2676,7 +2716,7 @@ fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
     }
   }
 
-  // 5. End-to-end `cordis build` with `wit_dir: ../wit` passes `--wit ../wit` to local `jco` and produces `.wasm`.
+  // 5. End-to-end `cordis build` with `wit_dir: ../wit` inside workspace root passes `--wit ../wit` to local `jco` and produces `.wasm`.
   #[cfg(unix)]
   {
     let e2e_root = dir.create_dir("e2e-wit-dir");
@@ -2685,8 +2725,8 @@ fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
     let js_plug = e2e_root.join("plugin-js");
     std::fs::create_dir_all(&js_plug).unwrap();
     write_exec(&js_plug.join("node_modules/.bin/jco"), "#!/bin/sh\nprintf '%s\\n' \"$*\" > jco-args.log\nprintf '\\000asm\\015\\000\\001\\000' > build/plugin.wasm\n");
-    let e2e_cfg = js_plug.join("cordis.yml");
-    wr(&e2e_cfg, "- id: js-shared-wit\n  name: ./build/plugin.wasm\n  source: .\n  toolchain: js\n  wit_dir: ../wit\n");
+    let e2e_cfg = e2e_root.join("cordis.yml");
+    wr(&e2e_cfg, "- id: js-shared-wit\n  name: ./plugin-js/build/plugin.wasm\n  source: ./plugin-js\n  toolchain: js\n  wit_dir: ../wit\n");
     let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["build", &ps(&e2e_cfg)]).env("PATH", "").env_remove("VIRTUAL_ENV").output().unwrap();
     assert!(out.status.success(), "JS build with wit_dir: ../wit failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert_eq!(std::fs::read(js_plug.join("build/plugin.wasm")).unwrap(), VALID_COMPONENT_WASM);
@@ -2694,3 +2734,51 @@ fn wit_dir_config_validation_preset_resolution_confinement_doctor_and_build() {
     assert!(jco_args.contains("--wit ../wit"), "expected `--wit ../wit` in jco args, got: {jco_args}");
   }
 }
+
+#[cfg(unix)]
+crate::common::mt_test!(run_build_watch_loop_rebuilds_plugins_sharing_external_wit_dir_and_filters_non_wit, async {
+  let dir = TestProject::new("build-watch-shared-wit");
+  let _ = dir.create_dir("wit");
+  let _ = dir.create_dir("plug-a");
+  let _ = dir.create_dir("plug-b");
+  let stub_wasm = dir.write_file("stub.wasm", VALID_COMPONENT_WASM);
+  let wit_file = dir.write_file("wit/plugin.wit", CANONICAL_CORDIS_PLUGIN_WIT);
+  let non_wit_file = dir.write_file("wit/README.md", "notes\n");
+  let count_a = dir.join("a.count");
+  let count_b = dir.join("b.count");
+  let out_a = dir.join("plug-a.wasm");
+  let out_b = dir.join("plug-b.wasm");
+  let cfg_path = dir.write_file(
+    "cordis.yml",
+    format!(
+      "builds:\n  - id: plug-a\n    source: ./plug-a\n    wit_dir: ../wit\n    output: ./plug-a.wasm\n    build: [sh, -c, \"cp '{}' '{}' && printf x >> '{}'\"]\n  - id: plug-b\n    source: ./plug-b\n    wit_dir: ../wit\n    output: ./plug-b.wasm\n    build: [sh, -c, \"cp '{}' '{}' && printf x >> '{}'\"]\n",
+      stub_wasm.display(),
+      out_a.display(),
+      count_a.display(),
+      stub_wasm.display(),
+      out_b.display(),
+      count_b.display()
+    ),
+  );
+
+  let opts = BuildOptions { path: ps(&cfg_path), watch: true, env: no_env_opts(), ..Default::default() };
+  let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+  let handle = tokio::spawn(async move {
+    run_build(&opts, BuildExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, async move {
+      let _ = shut_rx.await;
+    })
+    .await
+  });
+  let count = |p: &Path| std::fs::read(p).map(|b| b.len()).unwrap_or(0);
+  assert!(wait_dir_until(dir.path(), Duration::from_secs(6), || count(&count_a) >= 1 && count(&count_b) >= 1).await, "initial build should run for both plugins");
+  // Editing a non-.wit file in the shared external wit_dir followed by a .wit edit must only rebuild once per plugin.
+  wr(&non_wit_file, "notes v2\n");
+  wr(&wit_file, format!("{CANONICAL_CORDIS_PLUGIN_WIT}\n// v2\n"));
+  assert!(
+    wait_dir_until(dir.path(), Duration::from_secs(6), || count(&count_a) >= 2 && count(&count_b) >= 2).await,
+    "editing external shared .wit file must trigger rebuild for both referencing plugins"
+  );
+  assert_eq!((count(&count_a), count(&count_b)), (2, 2), "non-.wit edit in external wit_dir must be ignored while .wit edit fans out to both plugins");
+  let _ = shut_tx.send(());
+  assert_eq!(tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap().unwrap(), 0);
+});

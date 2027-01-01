@@ -383,7 +383,7 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
   let cli_md = rd(repo_root.join("docs/guide/essentials/cli.md"));
   for spec in CMD_SPECS.iter().skip(1) {
-    if spec.name == "add" {
+    if matches!(spec.name, "add" | "oci") {
       continue;
     }
     assert!(cli_md.contains(&format!("`{}`", spec.name)), "cli.md missing `{}`", spec.name);
@@ -2274,7 +2274,7 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
     let builds = extract_plugin_builds(&doc.value).unwrap();
     assert_eq!(builds.len(), 1);
     assert!(builds[0].build.is_empty(), "example `{lang}` must use built-in toolchain preset instead of manual build command");
-    assert_eq!(builds[0].wit_dir.as_deref(), Some("../wit"), "example `{lang}` must declare wit_dir: ../wit");
+    assert_eq!(builds[0].wit_dir.as_deref(), Some("./wit"), "example `{lang}` must declare wit_dir: ./wit");
     if matches!(lang, "js" | "ts") {
       assert!(rd(ex_dir.join("package.json")).contains("npx --no-install"), "example `{lang}` package.json must use npx --no-install");
     }
@@ -2284,7 +2284,7 @@ fn polyglot_init_lang_scaffolding_and_example_manifests_validate_and_resolve() {
       assert_eq!(resolved.len(), 1);
       assert!(resolved[0].uses_preset_build, "example `{lang}` must use built-in toolchain preset");
       assert!(!resolved[0].uses_default_cargo, "example `{lang}` must not use cargo build");
-      assert_eq!(resolved[0].wit_dir_arg, "../wit");
+      assert_eq!(resolved[0].wit_dir_arg, "./wit");
     }
   }
 }

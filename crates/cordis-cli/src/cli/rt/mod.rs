@@ -141,6 +141,9 @@ pub struct RunWasmOptions {
   pub preopened_dirs: Vec<WasmWasiPreopenDir>,
   pub trust_keys: Vec<String>,
   pub allow_unsigned_wasm: bool,
+  pub require_provenance: bool,
+  pub provenance_builders: Vec<String>,
+  pub provenance_build_types: Vec<String>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct DevOptions {
@@ -470,6 +473,47 @@ pub enum ManifestAction {
   Inspect { path: String, json: bool },
   Validate { path: String, json: bool },
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OciPushOptions {
+  pub reference: String,
+  pub wasm_path: String,
+  pub manifest_path: Option<String>,
+  pub sig_path: Option<String>,
+  pub provenance_path: Option<String>,
+  pub annotations: Vec<(String, String)>,
+  pub username: Option<String>,
+  pub password_stdin: bool,
+  pub token_env: Option<String>,
+  pub ca_cert: Option<String>,
+  pub insecure_http: bool,
+  pub json: bool,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OciPullOptions {
+  pub reference: String,
+  pub out_path: Option<String>,
+  pub trust_keys: Vec<String>,
+  pub username: Option<String>,
+  pub password_stdin: bool,
+  pub token_env: Option<String>,
+  pub ca_cert: Option<String>,
+  pub insecure_http: bool,
+  pub cache_dir: Option<String>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OciAction {
+  Push(OciPushOptions),
+  Pull(OciPullOptions),
+}
+impl OciAction {
+  pub fn json(&self) -> bool {
+    match self {
+      Self::Push(o) => o.json,
+      Self::Pull(o) => o.json,
+    }
+  }
+}
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CliAction {
@@ -497,6 +541,7 @@ pub enum CliAction {
   Wit { version: String, world: String, out_path: Option<String> },
   Schema { service: Option<String>, schema_path: Option<String>, out_path: Option<String> },
   Manifest(ManifestAction),
+  Oci(OciAction),
   Completions(Shell),
   ListCommands,
   External { name: String, args: Vec<String> },
@@ -564,7 +609,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   };
   let max_p = match c {
     "keygen" | "schema" => 0,
-    "trust" => 3,
+    "trust" | "oci" => 3,
     "manifest" | "help" | "key" => 2,
     _ => 1,
   };
@@ -604,7 +649,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
     })),
     "run" => {
       if let Some(wasm_path) = p.pos.first().filter(|s| is_wasm_target_path(s)).cloned() {
-        const RUN_WASM_ALLOWED: &[&str] = &["wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "help"];
+        const RUN_WASM_ALLOWED: &[&str] =
+          &["wasm-profile", "wasm-manifest", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type", "help"];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
           if (seen & (1u64 << oi)) != 0 && !RUN_WASM_ALLOWED.contains(&opt.long) {
@@ -626,7 +672,25 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         parse_wasi_dir_specs(c, p.vals_iter("dir"), &mut preopened_dirs)?;
         let trust_keys = p.trust_keys(base.trust_keys);
         let allow_unsigned_wasm = base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm");
-        return Ok(CliAction::RunWasm(RunWasmOptions { wasm_path, guest_args: p.guest_args, wasm_profile, wasm_manifest, env_allow, env, preopened_dirs, trust_keys, allow_unsigned_wasm }));
+        let require_provenance = base.require_provenance || p.fl("require-provenance");
+        let mut provenance_builders = base.provenance_builders;
+        push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
+        let mut provenance_build_types = base.provenance_build_types;
+        push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
+        return Ok(CliAction::RunWasm(RunWasmOptions {
+          wasm_path,
+          guest_args: p.guest_args,
+          wasm_profile,
+          wasm_manifest,
+          env_allow,
+          env,
+          preopened_dirs,
+          trust_keys,
+          allow_unsigned_wasm,
+          require_provenance,
+          provenance_builders,
+          provenance_build_types,
+        }));
       }
       ensure(p.vals_iter("env").next().is_none(), || syn(c, "option `--env` is only supported when running a standalone `.wasm` component"))?;
       let env = p.env(c)?;
@@ -932,6 +996,63 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         o => return Err(syn(c, format_invalid_choice("unknown manifest subcommand", o, spec.subcommands, ""))),
       }))
     }
+    "oci" => {
+      let sub = p.req(c, 0, "missing subcommand (`push` or `pull`)")?;
+      let reference = p.req(c, 1, "missing required OCI <reference>")?;
+      let token_env = p
+        .opt("token-env")
+        .map(|raw| -> Result<String, CliError> {
+          let t = raw.trim();
+          ensure(!t.is_empty(), || syn(c, "`--token-env` variable name cannot be empty"))?;
+          Ok(t.to_owned())
+        })
+        .transpose()?;
+      let (username, password_stdin, ca_cert, insecure_http, json) = (p.sopt("username"), p.fl("password-stdin"), p.sopt("ca-cert"), p.fl("insecure-http"), p.fl("json"));
+      Ok(CliAction::Oci(match sub.as_str() {
+        "push" => {
+          let wasm_path = p.req(c, 2, "missing required <wasm_path>")?;
+          let mut annotations = Vec::new();
+          for raw in p.vals_iter("annotation") {
+            let Some((k, v)) = raw.split_once('=') else {
+              return Err(syn(c, format!("invalid `--annotation` `{raw}`: expected `key=value`")));
+            };
+            let k = k.trim();
+            ensure(!k.is_empty(), || syn(c, format!("invalid `--annotation` `{raw}`: key cannot be empty")))?;
+            annotations.push((k.to_owned(), v.to_owned()));
+          }
+          OciAction::Push(OciPushOptions {
+            reference,
+            wasm_path,
+            manifest_path: p.sopt("manifest"),
+            sig_path: p.sopt("sig"),
+            provenance_path: p.sopt("provenance"),
+            annotations,
+            username,
+            password_stdin,
+            token_env,
+            ca_cert,
+            insecure_http,
+            json,
+          })
+        }
+        "pull" => {
+          ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
+          OciAction::Pull(OciPullOptions {
+            reference,
+            out_path: p.sopt("out"),
+            trust_keys: p.trust_keys(base.trust_keys),
+            username,
+            password_stdin,
+            token_env,
+            ca_cert,
+            insecure_http,
+            cache_dir: p.sopt("cache-dir"),
+            json,
+          })
+        }
+        other => return Err(syn(c, format_invalid_choice("unknown oci subcommand", other, spec.subcommands, ""))),
+      }))
+    }
     "completions" => {
       let sh = p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?;
       Ok(CliAction::Completions(Shell::parse(&sh).map_err(|_| syn(c, format_invalid_choice("unsupported shell", &sh, spec.subcommands, "")))?))
@@ -944,6 +1065,6 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 }
 
 mod helpers;
-use helpers::{apply_worker, format_invalid_choice, parse_for_spec, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint};
+use helpers::{apply_worker, format_invalid_choice, parse_for_spec, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile, posint, push_non_empty_vals};
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_wasi_guest_path, validate_wasi_dir_paths};

@@ -1,11 +1,13 @@
 use crate::cli::RunWasmOptions;
-use crate::runtime::{build_runtime_trust_store, resolve_host_wasi_preopened_dirs};
-use crate::wasm_host::{load_confined_sidecar_manifest, load_wasm_manifest_file};
+use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, resolve_host_wasi_preopened_dirs};
+use crate::wasm_host::{ManifestCheckMode, load_confined_sidecar_manifest, load_wasm_manifest_file, verify_wasm_bundle_envelope};
 use cordis_core::{Context, FiberOptions};
 use cordis_fs::resolve_relative_path;
+use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar, read_confined_wasm_provenance};
 use cordis_package_wasm::{
-  CapabilitySource, CompileOptions, ComponentOptions, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
-  WasmResourceLimits, WasmSource, WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source,
+  CapabilitySource, CompileOptions, ComponentOptions, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, TrustStore, VerifiedWasmBundle, WasiCommandInput, WasiCommandOutput, WasmComponentWorld, WasmPluginConfig,
+  WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmResourceLimits, WasmSource, WasmTrustPolicy, WasmWasiPolicy, format_capability_denial_with_source, manifest_canonical_digest,
+  read_confined_wasm_bundle_if_signed,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{IsTerminal as _, Read as _};
@@ -15,7 +17,9 @@ use std::sync::Arc;
 struct ResolvedStandaloneWasm {
   base_dir: PathBuf,
   wasm_path: PathBuf,
+  trust_store: Option<TrustStore>,
   manifest: Option<WasmPluginManifest>,
+  verified_bundle: Option<VerifiedWasmBundle>,
   loader_limits: WasmResourceLimits,
   effective_limits: WasmResourceLimits,
 }
@@ -23,11 +27,65 @@ struct ResolvedStandaloneWasm {
 fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWasm, String> {
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let wasm_path = resolve_relative_path(&base_dir, &opts.wasm_path);
-  let manifest = match opts.wasm_manifest.as_deref() {
-    Some(mp) => Some(load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?),
-    None => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
+  let (manifest, verified_bundle, promoted_profile) = match opts.wasm_manifest.as_deref() {
+    Some(mp) => {
+      let m = load_wasm_manifest_file(&resolve_relative_path(&base_dir, mp))?;
+      let prof = m.profile;
+      (Some(m), None, prof)
+    }
+    None => {
+      let pre_verify_max = WasmResourceLimits::from_profile(opts.wasm_profile.unwrap_or_default()).max_wasm_module_bytes;
+      let mut verified: Option<VerifiedWasmBundle> = None;
+      let disk_manifest: Option<WasmPluginManifest> = if let Some(ref store) = trust_store {
+        match read_confined_wasm_bundle_if_signed(&wasm_path, None, pre_verify_max, crate::MAX_SIGNATURE_FILE_BYTES, crate::MAX_MANIFEST_FILE_BYTES, false) {
+          Ok(Some(bundle)) => {
+            let disk_sidecar = decode_optional_sidecar(bundle.manifest_path.as_deref(), bundle.manifest_bytes.as_deref())?;
+            let sidecar_manifest = disk_sidecar.as_ref().map(|(_, m)| m.clone());
+            let env_res = decode_bundle_envelope(bundle.sig_bytes.as_deref(), sidecar_manifest.as_ref())
+              .map_err(|e| format!("failed to decode wasm signature {}: {e}", bundle.sig_path.as_deref().unwrap_or(&wasm_path).display()));
+            match env_res {
+              Ok(Some(envelope)) => {
+                let expected_name = crate::signing::resolve_wasm_plugin_name_with_manifest(&wasm_path, None, sidecar_manifest.as_ref(), None);
+                match verify_wasm_bundle_envelope(store, &wasm_path, &bundle.wasm_bytes, &envelope, sidecar_manifest.as_ref(), expected_name.as_deref(), ManifestCheckMode::WithFallback) {
+                  Ok(v) => {
+                    let manifest_digest = sidecar_manifest.as_ref().map(manifest_canonical_digest);
+                    let signer_key_id = v.signer_key_id.unwrap_or(envelope.key_id);
+                    verified = Some(VerifiedWasmBundle {
+                      wasm_path: bundle.wasm_path,
+                      wasm_bytes: bundle.wasm_bytes,
+                      digest: v.digest,
+                      signer_key_id,
+                      envelope,
+                      manifest_path: bundle.manifest_path,
+                      manifest: sidecar_manifest.clone(),
+                      manifest_digest,
+                    });
+                    sidecar_manifest
+                  }
+                  Err(e) if !opts.allow_unsigned_wasm => {
+                    return Err(format!("wasm signature verification failed for {}: {e}", wasm_path.display()));
+                  }
+                  Err(_) => sidecar_manifest,
+                }
+              }
+              Ok(None) => sidecar_manifest,
+              Err(e) if !opts.allow_unsigned_wasm => return Err(e),
+              Err(_) => sidecar_manifest,
+            }
+          }
+          Ok(None) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+          Err(e) if !opts.allow_unsigned_wasm => return Err(e.to_string()),
+          Err(_) => load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m),
+        }
+      } else {
+        load_confined_sidecar_manifest(&wasm_path, None)?.map(|(_, m)| m)
+      };
+      let prof = verified.as_ref().and_then(|b| b.manifest.as_ref()).and_then(|m| m.profile);
+      (disk_manifest, verified, prof)
+    }
   };
-  let effective_profile = opts.wasm_profile.or_else(|| manifest.as_ref().and_then(|m| m.profile)).unwrap_or_default();
+  let effective_profile = opts.wasm_profile.or(promoted_profile).unwrap_or_default();
   let mut loader_limits = WasmResourceLimits::from_profile(effective_profile);
   loader_limits.wasi_allow_stdin = true;
   loader_limits.wasi_allow_stdout = true;
@@ -38,7 +96,7 @@ fn resolve_standalone_wasm(opts: &RunWasmOptions) -> Result<ResolvedStandaloneWa
     Some(m) => loader_limits.apply_manifest_profile_and_limits(m.profile, m.limits.as_ref()).map_err(|e| e.to_string())?,
     None => loader_limits.clone(),
   };
-  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, manifest, loader_limits, effective_limits })
+  Ok(ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, verified_bundle, loader_limits, effective_limits })
 }
 
 fn read_piped_stdin(max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
@@ -70,9 +128,9 @@ pub async fn run_wasm_command_with_io(opts: &RunWasmOptions, stdin: Option<Vec<u
 }
 
 async fn run_wasm_command_resolved(opts: &RunWasmOptions, resolved: ResolvedStandaloneWasm, stdin: Option<Vec<u8>>, host_env: Option<&BTreeMap<String, String>>) -> Result<WasiCommandOutput, String> {
-  let ResolvedStandaloneWasm { base_dir, wasm_path, manifest, loader_limits, effective_limits: _ } = resolved;
+  let ResolvedStandaloneWasm { base_dir, wasm_path, trust_store, manifest, verified_bundle, loader_limits, effective_limits: _ } = resolved;
   let resolved_preopened_dirs = resolve_host_wasi_preopened_dirs(&opts.preopened_dirs, &base_dir)?;
-  let trust_store = build_runtime_trust_store(&opts.trust_keys, &[], Some(&base_dir), None)?;
+  let provenance_policy = build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types)?;
 
   let mut merged_env = BTreeMap::new();
   for key in &opts.env_allow {
@@ -114,12 +172,49 @@ async fn run_wasm_command_resolved(opts: &RunWasmOptions, resolved: ResolvedStan
   if let Some(store) = trust_store {
     loader = loader.with_trust_store(store);
   }
+  if let Some(policy) = provenance_policy {
+    loader = loader.with_provenance_policy(policy);
+  }
 
   let mut compile_opts = CompileOptions::new();
   if let Some(ref m) = manifest {
     compile_opts = compile_opts.with_manifest(m.clone());
   }
-  let compiled = loader.compile(WasmSource::file(&wasm_path), compile_opts).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("failed to compile WASM component `{}`", opts.wasm_path))?;
+  let source = match verified_bundle {
+    Some(bundle) => {
+      if manifest.as_ref().is_none_or(|m| m.signature.is_none()) {
+        compile_opts.envelope = Some(bundle.envelope);
+      }
+      if loader.provenance_policy().is_some() {
+        let wp = wasm_path.clone();
+        compile_opts.provenance = crate::blocking(
+          move || -> Result<Option<DsseEnvelope>, String> {
+            match read_confined_wasm_provenance(&wp, None, MAX_DSSE_ENVELOPE_BYTES) {
+              Ok(Some((p, prov_bytes))) => {
+                let json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8 {}: {e}", p.display()))?;
+                let prov_env = DsseEnvelope::from_json(json).map_err(|e| format!("invalid provenance envelope {}: {e}", p.display()))?;
+                Ok(Some(prov_env))
+              }
+              Ok(None) => Ok(None),
+              Err(e) => Err(e.to_string()),
+            }
+          },
+          |e| format!("provenance read task failed: {e}"),
+        )
+        .await?;
+      }
+      let source_name = manifest
+        .as_ref()
+        .map(|m| m.name.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::signing::resolve_wasm_plugin_name_with_manifest(&wasm_path, None, manifest.as_ref(), None))
+        .unwrap_or_else(|| opts.wasm_path.clone());
+      WasmSource::bytes(source_name, bundle.wasm_bytes)
+    }
+    None => WasmSource::file(&wasm_path),
+  };
+  let compiled = loader.compile(source, compile_opts).await.map_err(|e| e.to_string())?.ok_or_else(|| format!("failed to compile WASM component `{}`", opts.wasm_path))?;
   if compiled.world() != WasmComponentWorld::WasiCliCommand {
     return Err(format!("component `{}` exports {:?}, expected `wasi:cli/run@0.2.x` (`WasiCliCommand`)", opts.wasm_path, compiled.world()));
   }
