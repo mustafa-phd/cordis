@@ -14,10 +14,58 @@ use std::{fmt, time::Duration};
 pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
 /// Default fail-closed maximum queued manual triggers for [`OverlapPolicy::AllowAll`] jobs.
 pub const DEFAULT_MAX_PENDING_TRIGGERS: u32 = 64;
+/// Default fail-closed maximum number of occurrences replayed by a single [`TimerHandle::backfill`] request.
+pub const DEFAULT_BACKFILL_MAX_RUNS: usize = 1_000;
 /// Default misfire grace window (`0 ms`, meaning any overrun triggers [`MisfirePolicy`]).
 pub const DEFAULT_MISFIRE_THRESHOLD: Duration = Duration::ZERO;
 /// Default job dispatch priority (`0`, where lower numeric values dispatch first).
 pub const DEFAULT_PRIORITY: i32 = 0;
+
+/// Request parameters for deterministic historical schedule backfill via [`TimerHandle::backfill`] or [`TimerService::backfill_by_name`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillRequest {
+  /// Inclusive start of the historical replay window in UTC epoch milliseconds.
+  pub start_at_ms: i64,
+  /// Inclusive end of the historical replay window in UTC epoch milliseconds.
+  pub end_at_ms: i64,
+  /// Optional override for the job's configured [`OverlapPolicy`] during backfill.
+  pub overlap: Option<OverlapPolicy>,
+  /// Maximum number of missed occurrences to enqueue in this backfill request (defaults to [`DEFAULT_BACKFILL_MAX_RUNS`]).
+  pub max_runs: usize,
+}
+impl BackfillRequest {
+  /// Creates a backfill request covering `[start_at_ms, end_at_ms]` with default overlap and replay limits.
+  pub const fn new(start_at_ms: i64, end_at_ms: i64) -> Self {
+    Self { start_at_ms, end_at_ms, overlap: None, max_runs: DEFAULT_BACKFILL_MAX_RUNS }
+  }
+  /// Overrides the job's [`OverlapPolicy`] for this backfill request.
+  pub const fn with_overlap(mut self, overlap: OverlapPolicy) -> Self {
+    self.overlap = Some(overlap);
+    self
+  }
+  /// Sets the maximum number of occurrences to enqueue for this backfill request.
+  pub const fn with_max_runs(mut self, max_runs: usize) -> Self {
+    self.max_runs = max_runs;
+    self
+  }
+}
+/// Summary returned by [`TimerHandle::backfill`] and [`TimerService::backfill_by_name`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BackfillOutcome {
+  /// Scheduled UTC epoch millisecond timestamps enqueued for replay, in chronological order.
+  pub scheduled_times_ms: Vec<i64>,
+  /// Number of candidate occurrences skipped due to [`OverlapPolicy`].
+  pub skipped: usize,
+  /// `true` if the window contained additional occurrences beyond `max_runs` or the job's remaining `max_runs` budget.
+  pub truncated: bool,
+}
+impl BackfillOutcome {
+  /// Returns the number of occurrences enqueued for replay.
+  #[inline]
+  pub fn enqueued(&self) -> usize {
+    self.scheduled_times_ms.len()
+  }
+}
 
 /// Kind of scheduled timer job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

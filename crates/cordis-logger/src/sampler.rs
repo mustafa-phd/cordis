@@ -205,20 +205,35 @@ fn next_counter(policy: &SamplingPolicy, cur_count: u32) -> Option<u32> {
   (folded <= u64::from(COUNT_MASK)).then_some(folded as u32)
 }
 
+#[inline(always)]
+fn next_u64_counter(policy: &SamplingPolicy, cur: u64) -> u64 {
+  if cur < u64::MAX {
+    return cur + 1;
+  }
+  if policy.thereafter == 0 {
+    return u64::MAX;
+  }
+  let (init, step) = (u64::from(policy.initial), u64::from(policy.thereafter));
+  let rem = ((cur - init) % step + 1) % step;
+  init + if rem == 0 { step } else { rem }
+}
+
 struct Slot {
   state: AtomicU64,
   window: AtomicU64,
+  overflow_count: AtomicU64,
 }
 
 impl Slot {
   fn new() -> Self {
-    Self { state: AtomicU64::new(0), window: AtomicU64::new(0) }
+    Self { state: AtomicU64::new(0), window: AtomicU64::new(0), overflow_count: AtomicU64::new(u64::from(COUNT_MASK)) }
   }
 
   #[inline(always)]
   fn try_claim(&self, cur: u64, cur_gen: u32, tag: u32, window: u64) -> bool {
     if self.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
       self.window.store(window, Ordering::Relaxed);
+      self.overflow_count.store(u64::from(COUNT_MASK), Ordering::Relaxed);
       self.state.store(pack_state(tag, cur_gen.wrapping_add(1), 1), Ordering::Release);
       true
     } else {
@@ -265,7 +280,13 @@ impl Sampler {
 
   #[inline(always)]
   const fn should_emit(&self, n: u32) -> bool {
-    n <= self.policy.initial || (self.policy.thereafter != 0 && (n - self.policy.initial).is_multiple_of(self.policy.thereafter))
+    self.should_emit_u64(n as u64)
+  }
+
+  #[inline(always)]
+  const fn should_emit_u64(&self, n: u64) -> bool {
+    let init = self.policy.initial as u64;
+    n <= init || (self.policy.thereafter != 0 && (n - init).is_multiple_of(self.policy.thereafter as u64))
   }
 
   #[inline]
@@ -345,8 +366,11 @@ impl Sampler {
           continue;
         }
         let Some(next_count) = next_counter(&self.policy, cur_count) else {
-          if slot.state.load(Ordering::Acquire) == cur {
-            return true;
+          if slot.state.compare_exchange_weak(cur, cur | UPDATING_BIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            let next_n = next_u64_counter(&self.policy, slot.overflow_count.load(Ordering::Relaxed));
+            slot.overflow_count.store(next_n, Ordering::Relaxed);
+            slot.state.store(cur, Ordering::Release);
+            return self.should_emit_u64(next_n);
           }
           continue;
         };

@@ -1,7 +1,7 @@
 use super::scheduler::{FiberKey, JobBody, Scheduler, Shard};
 use super::types::{
-  DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError,
-  TimerKind, TimerRemovalReason, TimerSchedule,
+  BackfillOutcome, BackfillRequest, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy,
+  OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
 };
 use crate::ExclusionCalendar;
 #[cfg(feature = "cron-tz")]
@@ -53,6 +53,7 @@ struct JobContextInner {
   next_fire_time_ms: Option<i64>,
   consecutive_failures: u64,
   is_manual_trigger: bool,
+  is_backfill: bool,
   deadline: Option<Instant>,
   cancelled: AtomicBool,
   cancel_notify: Notify,
@@ -69,7 +70,7 @@ macro_rules! field_getters {
 }
 
 impl JobContext {
-  pub(super) fn new(s: &JobState, run_number: u64, fire_times: super::scheduler::RepeatFireTimes, manual: bool, deadline: Option<Instant>) -> Self {
+  pub(super) fn new(s: &JobState, run_number: u64, fire_times: super::scheduler::RepeatFireTimes, manual: bool, backfill: bool, deadline: Option<Instant>) -> Self {
     Self(Arc::new(JobContextInner {
       job_id: s.id,
       name: s.name_arc(),
@@ -81,6 +82,7 @@ impl JobContext {
       next_fire_time_ms: fire_times.next_ms,
       consecutive_failures: s.consecutive_failures.load(Ordering::Acquire),
       is_manual_trigger: manual,
+      is_backfill: backfill,
       deadline,
       cancelled: AtomicBool::new(false),
       cancel_notify: Notify::new(),
@@ -98,6 +100,7 @@ impl JobContext {
     pub next_fire_time_ms -> Option<i64>: |s| s.0.next_fire_time_ms,
     pub consecutive_failures -> u64: |s| s.0.consecutive_failures,
     pub is_manual_trigger -> bool: |s| s.0.is_manual_trigger,
+    pub is_backfill -> bool: |s| s.0.is_backfill,
     pub deadline -> Option<Instant>: |s| s.0.deadline,
     pub name -> Option<&str>: |s| s.0.name.as_deref(),
     pub group -> Option<&str>: |s| s.0.group.as_deref(),
@@ -424,6 +427,12 @@ impl TimerHandle {
   pub fn update_options(&self, update: JobOptionsUpdate) -> Result<(), ScheduleError> {
     let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
     s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.update_options(None, s.id, update, false).map(|_| ())
+  }
+  /// Deterministically replays missed occurrences of this repeating schedule within `[request.start_at_ms, request.end_at_ms]`,
+  /// respecting exclusion calendars, overlap policies, and bounded replay limits.
+  pub fn backfill(&self, request: BackfillRequest) -> Result<BackfillOutcome, ScheduleError> {
+    let s = self.0.as_deref().ok_or(ScheduleError::UnsupportedReschedule)?;
+    s.shard.upgrade().ok_or(ScheduleError::UnsupportedReschedule)?.backfill_job(None, s.id, request, false)?.ok_or(ScheduleError::UnsupportedReschedule)
   }
   pub fn cancel(&self) {
     let Some(s) = self.0.as_deref() else { return };

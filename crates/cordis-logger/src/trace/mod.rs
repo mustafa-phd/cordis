@@ -250,6 +250,9 @@ impl Span {
   pub fn name(&self) -> Option<&str> {
     self.meta.as_deref().and_then(|m| m.name.as_deref())
   }
+  pub(crate) fn meta(&self) -> Option<&SpanMeta> {
+    self.meta.as_deref()
+  }
   pub fn span_names(&self) -> &[Arc<str>] {
     self.meta.as_deref().map_or(&[], |m| &m.names)
   }

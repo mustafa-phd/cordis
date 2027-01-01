@@ -639,3 +639,73 @@ fn file_exporter_retention_sorts_archives_by_numeric_sequence_on_timestamp_ties(
   exp_rt.shutdown();
   assert_eq!(list_archives(rt_dir.path(), "app.log"), vec!["app.log.2023-11-14.1000000", "app.log.2023-11-14.1000001"]);
 }
+
+#[test]
+fn reopen_invalidates_stale_archive_cache_and_prune_rescans_on_external_delete() {
+  let list_archives = |dir: &std::path::Path, base: &str| -> Vec<String> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+      .unwrap()
+      .filter_map(|e| {
+        let name = e.ok()?.file_name().to_string_lossy().into_owned();
+        (name != base).then_some(name)
+      })
+      .collect();
+    out.sort();
+    out
+  };
+
+  let base_ts = 1_700_000_000_000u64;
+  let pad = "0123456789abcdef0123456789abcdef0123456789";
+
+  // 1. External deletion without reopen: prune_cached hits NotFound, rescans once, and retains valid archives.
+  let dir = TempDir::new("file-prune-external-delete");
+  let active = dir.join("app.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(2))).unwrap();
+
+  // 3 writes -> 2 rotations (.000001, .000002), both cached.
+  for i in 0..3u64 {
+    exp.export(&make_msg(i + 1, base_ts + i * 1_000, &format!("rot-{i}-{pad}"))).unwrap();
+  }
+  exp.flush();
+  let before = list_archives(dir.path(), "app.log");
+  assert_eq!(before.len(), 2, "expected 2 archives before external delete: {before:?}");
+
+  // Externally delete the oldest archive (.000001).
+  std::fs::remove_file(dir.join(&before[0])).unwrap();
+
+  // Trigger one more rotation (.000003). Without NotFound rescan, stale cache would have count=3 and could
+  // mis-track total archive count/bytes; with rescan, both .000002 and .000003 are retained.
+  exp.export(&make_msg(4, base_ts + 3_000, &format!("rot-3-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+
+  let after = list_archives(dir.path(), "app.log");
+  assert_eq!(after.len(), 2, "rescan on NotFound must retain both surviving archives: {after:?}");
+  assert!(after.contains(&before[1]), "surviving archive {} should not have been over-pruned: {after:?}", before[1]);
+
+  // 2. Reopen invalidates cached archive inventory so externally added/removed archives are respected.
+  let dir2 = TempDir::new("file-reopen-invalidates-cache");
+  let active2 = dir2.join("app.log");
+  let exp2 = FileExporter::new(FileExporterConfig::new(&active2).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(2))).unwrap();
+  for i in 0..3u64 {
+    exp2.export(&make_msg(i + 1, base_ts + i * 1_000, &format!("reopen-rot-{i}-{pad}"))).unwrap();
+  }
+  exp2.flush();
+  let before2 = list_archives(dir2.path(), "app.log");
+  assert_eq!(before2.len(), 2);
+
+  // Externally remove both archives, then reopen.
+  for name in &before2 {
+    std::fs::remove_file(dir2.join(name)).unwrap();
+  }
+  exp2.reopen().unwrap();
+
+  // Trigger 2 new rotations; both must be retained because reopen cleared the stale archive cache.
+  for i in 10..13u64 {
+    exp2.export(&make_msg(i, base_ts + i * 1_000, &format!("post-reopen-{i}-{pad}"))).unwrap();
+  }
+  exp2.flush();
+  exp2.shutdown();
+  let after2 = list_archives(dir2.path(), "app.log");
+  assert_eq!(after2.len(), 2, "expected 2 fresh archives after reopen cleared stale cache: {after2:?}");
+}

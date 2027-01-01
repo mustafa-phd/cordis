@@ -18,6 +18,8 @@ mod allow_all_caps;
 #[cfg(not(target_arch = "wasm32"))]
 mod async_sleep_interval;
 #[cfg(not(target_arch = "wasm32"))]
+mod backfill;
+#[cfg(not(target_arch = "wasm32"))]
 mod cron_serial_overlap;
 mod custom_trigger;
 mod daily_interval_trigger;

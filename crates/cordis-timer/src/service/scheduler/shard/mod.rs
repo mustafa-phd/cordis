@@ -1,11 +1,12 @@
 mod ops;
 use super::driver::driver_loop;
+use super::task::BackfillEntry;
 use super::{
   DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, MIN_INTERVAL, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, Scheduler, apply_cron_options,
   apply_custom_options, drop_evicted, is_context_live, validate_job_options,
 };
 use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock, load_ts};
-use crate::service::types::{JobOptionsUpdate, MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule, emit_misfired};
+use crate::service::types::{BackfillOutcome, BackfillRequest, JobOptionsUpdate, MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule, emit_misfired};
 use cordis_core::lock::lock;
 use cordis_core::{Context, FastMap};
 use std::collections::VecDeque;
@@ -77,6 +78,10 @@ pub(in crate::service) struct JobRecord {
 }
 
 impl JobRecord {
+  #[inline]
+  pub(super) fn has_pending_work(&self) -> bool {
+    self.pending_triggers > 0 || matches!(&self.body, JobBody::Repeat(rb) if !rb.backfill_queue.is_empty())
+  }
   pub(super) fn defer_evict_if_inflight(&self) -> bool {
     match &self.body {
       JobBody::Repeat(rb) => {
@@ -502,6 +507,7 @@ impl Shard {
     };
     if let JobBody::Repeat(rb) = &mut job.body {
       rb.buffered_tick = false;
+      rb.backfill_queue.clear();
     }
     let (is_now_wc, deferred) = (job.body.is_wall_clock(opts_snap.as_ref()), flags & FLAG_PAUSED != 0 || (job.state.defers_schedule_while_running(flags) && job.heap_index == NONE_SLOT));
     (job.pending_triggers, job.remaining_delay, job.rec_flags) =
@@ -568,5 +574,92 @@ impl Shard {
     };
     self.maybe_wake(None, spawn_driver, should_notify);
     true
+  }
+  pub(in crate::service) fn backfill_job(
+    self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, request: BackfillRequest, require_active: bool,
+  ) -> Result<Option<BackfillOutcome>, ScheduleError> {
+    ensure!(request.start_at_ms <= request.end_at_ms, ScheduleError::InvalidWindow);
+    ensure!(request.max_runs > 0, ScheduleError::InvalidConcurrencyLimit);
+    ensure!(!self.sync.draining.load(Ordering::Acquire), ScheduleError::Draining);
+    let (res, spawn_driver, should_notify) = {
+      let mut inner = lock(&self.inner);
+      ensure!(!self.sync.draining.load(Ordering::Acquire), ScheduleError::Draining);
+      let Some((_, job)) = inner.get_mut_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) else {
+        return if require_active { Ok(None) } else { Err(ScheduleError::UnsupportedReschedule) };
+      };
+      let flags = job.state.flags.load(Ordering::Acquire);
+      ensure!(flags & (FLAG_CANCELLED | FLAG_FINISHED | FLAG_STOPPED) == 0 && !job.state.signal.is_aborted() && is_context_live(&job.ctx), ScheduleError::UnsupportedReschedule);
+      let JobBody::Repeat(rb) = &mut job.body else {
+        return Err(ScheduleError::UnsupportedReschedule);
+      };
+      let (mut candidates, mut truncated) = rb.spec.enumerate_window(&job.state, request.start_at_ms, request.end_at_ms, request.max_runs).ok_or(ScheduleError::UnsupportedReschedule)?;
+      if let Some(max) = job.state.with_opts(|o| o.max_runs).flatten() {
+        let used = job.state.runs().saturating_add(u64::from(job.pending_triggers)).saturating_add(rb.backfill_queue.len() as u64);
+        let remaining = usize::try_from(max.saturating_sub(used)).unwrap_or(usize::MAX);
+        if remaining < candidates.len() {
+          candidates.truncate(remaining);
+          truncated = true;
+        }
+      }
+      if candidates.is_empty() {
+        return Ok(Some(BackfillOutcome { scheduled_times_ms: Vec::new(), skipped: 0, truncated }));
+      }
+      let policy = request.overlap.unwrap_or_else(|| job.state.overlap_policy());
+      let is_running = job.state.is_running();
+      let has_queued = job.pending_triggers > 0 || !rb.backfill_queue.is_empty();
+      let skipped = match policy {
+        OverlapPolicy::Skip => {
+          if is_running || has_queued {
+            let n = candidates.len();
+            candidates.clear();
+            n
+          } else {
+            0
+          }
+        }
+        OverlapPolicy::BufferOne => {
+          if is_running {
+            if has_queued {
+              let n = candidates.len();
+              candidates.clear();
+              n
+            } else {
+              let n = candidates.len().saturating_sub(1);
+              candidates.truncate(1);
+              n
+            }
+          } else {
+            0
+          }
+        }
+        OverlapPolicy::CancelOther => {
+          if is_running && rb.active_cancel.is_none() {
+            let _ = job.state.interrupt();
+          }
+          0
+        }
+        OverlapPolicy::AllowAll => 0,
+      };
+      let should_enqueue = !candidates.is_empty();
+      let was_empty = !has_queued;
+      for &scheduled_ms in &candidates {
+        rb.backfill_queue.push_back(BackfillEntry { scheduled_ms, overlap: policy });
+      }
+      let push_to_worklist = should_enqueue
+        && match policy {
+          OverlapPolicy::Skip | OverlapPolicy::BufferOne => !is_running && was_empty,
+          OverlapPolicy::CancelOther => !is_running || rb.active_cancel.is_some(),
+          OverlapPolicy::AllowAll => was_empty && job.state.allow_all_active().load(Ordering::Acquire) < job.state.max_concurrent_runs(),
+        };
+      let (dg, notify) = if push_to_worklist {
+        inner.manual_triggers.push_back(job_id);
+        inner.ensure_driver_gen(self).map_or_else(|| (None, inner.take_notify_token()), |dg| (Some(dg), false))
+      } else {
+        (None, false)
+      };
+      (Ok(Some(BackfillOutcome { scheduled_times_ms: candidates, skipped, truncated })), dg, notify)
+    };
+    self.maybe_wake(sched_opt, spawn_driver, should_notify);
+    res
   }
 }
