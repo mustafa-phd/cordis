@@ -103,6 +103,7 @@ pub(super) fn drop_cloud_resource<T: 'static + Send>(mut store: wasmtime::StoreC
   s.wasi_cloud_resources.drop_rep::<T>(&mut s.wasi_table, rep)
 }
 const HOST_HEAP_BUDGET_ERR: &str = "WASI host heap budget exceeded";
+const MAX_OTEL_METRIC_SCOPES_SCANNED: usize = 256;
 pub(super) fn reserve_host_heap(state: &WasmStoreState, bytes: usize) -> Result<HostHeapReservation, String> {
   state.host_heap_budget.try_reserve(bytes).ok_or_else(|| HOST_HEAP_BUDGET_ERR.to_owned())
 }
@@ -1016,7 +1017,7 @@ fn lift_bounded_otel_metrics(
     (st.max_span_attributes, st.max_metric_data_points, st.max_span_string_bytes, st.host_heap_budget.empty_reservation())
   };
   let mut out = Vec::new();
-  let scope_count = rm.scope_metrics.len().min(remaining_budget);
+  let scope_count = rm.scope_metrics.len().min(MAX_OTEL_METRIC_SCOPES_SCANNED);
   for si in 0..scope_count {
     if out.len() >= remaining_budget {
       break;
@@ -1025,15 +1026,21 @@ fn lift_bounded_otel_metrics(
       break;
     };
     let sm = s_item?;
+    let m_count = sm.metrics.len().min(remaining_budget.saturating_sub(out.len()));
+    if m_count == 0 {
+      continue;
+    }
     let Some(scope_name) = trunc_str_budgeted(&sm.scope.name.to_str(&*store)?, max_str, &mut res) else {
       return Ok(None);
     };
-    let m_count = sm.metrics.len().min(remaining_budget.saturating_sub(out.len()));
     for mi in 0..m_count {
       let Some(m_item) = sm.metrics.get(&mut *store, mi) else {
         break;
       };
       let m = m_item?;
+      if !res.try_grow(size_of::<WasmOtelMetricRecord>()) {
+        return Ok(None);
+      }
       let Some(name) = trunc_str_budgeted(&m.name.to_str(&*store)?, max_str, &mut res) else {
         return Ok(None);
       };
@@ -1061,6 +1068,9 @@ fn lift_bounded_otel_metrics(
         }
         LazyOtelMetricData::Histogram(h) => {
           let Some(pts) = lift_bounded_map(store, &h.data_points, max_pts, |store, hp| {
+            if !res.try_grow(size_of::<WasmOtelHistogramDataPoint>()) {
+              return Ok(None);
+            }
             let Some(bounds) = lift_bounded_list(store, &hp.bounds, max_pts, &mut res)? else {
               return Ok(None);
             };
@@ -1144,11 +1154,14 @@ fn handle_otel_single<T, R>(
     if *emitted >= max {
       return Ok(());
     }
-    *emitted = emitted.saturating_add(1);
   }
   let Some((rec, _res)) = build(store, data)? else {
     return Ok(());
   };
+  {
+    let (emitted, _) = budget(store.data_mut());
+    *emitted = emitted.saturating_add(1);
+  }
   if let Some(obs) = store.data().observer.as_ref() {
     record(obs, &rec);
   }

@@ -2565,3 +2565,203 @@ async fn wasi_otel_metric_and_log_budgets_are_isolated_from_span_limits() {
     }
   }
 }
+
+#[tokio::test]
+async fn wasi_otel_empty_leading_scopes_heap_reservations_and_retained_quotas() {
+  use super::common::{compile_bytes, mount_compiled};
+  use cordis_core::Inject;
+  use cordis_package_wasm::{
+    CompileOptions, WasmOtelHistogramDataPoint, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricRecord, WasmOtelMetricValue, WasmPluginConfig, WasmPluginObserver, WasmSpanRecord,
+  };
+  use std::sync::{Arc, Mutex};
+
+  // Component exercising:
+  //   'e' -> 2 leading empty scopes (with 24B names) followed by 1 valid gauge metric scope; returns export result tag byte (0=Ok, 1=Err)
+  //   'z' -> 2 empty scopes only, followed by 1 valid gauge metric export; returns [tag_empty, tag_valid]
+  //   'g' -> 1 gauge metric with empty strings and 0 data points (tests WasmOtelMetricRecord heap reservation)
+  //   'h' -> 1 histogram metric with empty strings and 1 empty histogram data point (count=3) (tests WasmOtelHistogramDataPoint heap reservation)
+  //   's' -> 1 over-budget span (64B name) followed by 1 small span ("ok") in the same invocation
+  //   'l' -> 1 over-budget log (128B body) followed by 1 small log ("ok") in the same invocation
+  let mem_mod = mem_mod_wat(
+    2,
+    16384,
+    concat!(
+      r#"(data (i32.const 1024) "empty-scope-padding-0001")"#, r#"(data (i32.const 1056) "empty-scope-padding-0002")"#, r#"(data (i32.const 1088) "real-scope")"#, r#"(data (i32.const 1104) "ok_m")"#,
+      r#"(data (i32.const 1120) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")"#, r#"(data (i32.const 1160) "1111111111111111")"#, r#"(data (i32.const 1184) "ok")"#,
+      r#"(data (i32.const 1200) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")"#,
+      r#"(data (i32.const 1280) "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")"#,
+    ),
+  );
+  let preamble = wat_otel_full_preamble(&mem_mod);
+  let wat = format!(
+    r#"(component
+{preamble}
+      (core module $impl
+        (import "env" "memory" (memory 2))
+        (import "env" "on_end" (func $on_end (param i32)))
+        (import "env" "export_metrics" (func $export_metrics (param i32 i32 i32 i32 i32 i32 i32 i32)))
+        (import "env" "on_emit" (func $on_emit (param i32)))
+        (func $ret (param $p i32) (param $l i32) (result i32)
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (local.get $p))
+          (i32.store (i32.const 264) (local.get $l))
+          (i32.const 256))
+        (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+        (func (export "on-call") (param i32 i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+          (local $m0 i32)
+          (local.set $m0 (i32.load8_u (local.get $m_ptr)))
+          ;; Clear scratch area 2048..4096 on every call
+          (memory.fill (i32.const 2048) (i32.const 0) (i32.const 2048))
+          (if (i32.eq (local.get $m0) (i32.const 101)) (then
+            ;; 'e': 2 empty scopes + 1 valid gauge scope
+            ;; dp at 2200: value=U64(7)
+            (i32.store (i32.const 2208) (i32.const 2)) (i64.store (i32.const 2216) (i64.const 7))
+            ;; metric at 2304 (80B): name="ok_m"(4), gauge with 1 dp
+            (i32.store (i32.const 2304) (i32.const 1104)) (i32.store (i32.const 2308) (i32.const 4))
+            (i32.store (i32.const 2336) (i32.const 2200)) (i32.store (i32.const 2340) (i32.const 1))
+            ;; 3 scope-metrics at 2500 (48B each): [0]=empty, [1]=empty, [2]=real-scope + 1 metric
+            (i32.store (i32.const 2500) (i32.const 1024)) (i32.store (i32.const 2504) (i32.const 24))
+            (i32.store (i32.const 2548) (i32.const 1056)) (i32.store (i32.const 2552) (i32.const 24))
+            (i32.store (i32.const 2596) (i32.const 1088)) (i32.store (i32.const 2600) (i32.const 10))
+            (i32.store (i32.const 2636) (i32.const 2304)) (i32.store (i32.const 2640) (i32.const 1))
+            (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2500) (i32.const 3) (i32.const 3100))
+            (i32.store8 (i32.const 3200) (i32.load8_u (i32.const 3100)))
+            (return (call $ret (i32.const 3200) (i32.const 1)))
+          ))
+          (if (i32.eq (local.get $m0) (i32.const 122)) (then
+            ;; 'z': all-empty export followed by valid export
+            (i32.store (i32.const 2500) (i32.const 1024)) (i32.store (i32.const 2504) (i32.const 24))
+            (i32.store (i32.const 2548) (i32.const 1056)) (i32.store (i32.const 2552) (i32.const 24))
+            (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2500) (i32.const 2) (i32.const 3100))
+            (i32.store8 (i32.const 3200) (i32.load8_u (i32.const 3100)))
+            (i32.store (i32.const 2304) (i32.const 1104)) (i32.store (i32.const 2308) (i32.const 4))
+            (i32.store (i32.const 2600) (i32.const 1088)) (i32.store (i32.const 2604) (i32.const 10))
+            (i32.store (i32.const 2640) (i32.const 2304)) (i32.store (i32.const 2644) (i32.const 1))
+            (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2600) (i32.const 1) (i32.const 3100))
+            (i32.store8 (i32.const 3201) (i32.load8_u (i32.const 3100)))
+            (return (call $ret (i32.const 3200) (i32.const 2)))
+          ))
+          (if (i32.eq (local.get $m0) (i32.const 103)) (then
+            ;; 'g': gauge metric with empty strings and 0 data points at 2304
+            (i32.store (i32.const 2540) (i32.const 2304)) (i32.store (i32.const 2544) (i32.const 1))
+            (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2500) (i32.const 1) (i32.const 3100))
+            (i32.store8 (i32.const 3200) (i32.load8_u (i32.const 3100)))
+            (return (call $ret (i32.const 3200) (i32.const 1)))
+          ))
+          (if (i32.eq (local.get $m0) (i32.const 104)) (then
+            ;; 'h': histogram metric with empty strings and 1 histogram data point (count=3)
+            ;; histogram-data-point at 2200 (72B): count=3 at +8
+            (i64.store (i32.const 2208) (i64.const 3))
+            ;; metric at 2304: data discriminant=2 (histogram) at +24 (2328), data-points=(2200, 1) at +32 (2336)
+            (i32.store (i32.const 2328) (i32.const 2))
+            (i32.store (i32.const 2336) (i32.const 2200)) (i32.store (i32.const 2340) (i32.const 1))
+            (i32.store (i32.const 2540) (i32.const 2304)) (i32.store (i32.const 2544) (i32.const 1))
+            (call $export_metrics (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 2500) (i32.const 1) (i32.const 3100))
+            (i32.store8 (i32.const 3200) (i32.load8_u (i32.const 3100)))
+            (return (call $ret (i32.const 3200) (i32.const 1)))
+          ))
+          (if (i32.eq (local.get $m0) (i32.const 115)) (then
+            ;; 's': over-budget span (64B name) then small span ("ok")
+            (i32.store (i32.const 2048) (i32.const 1200)) (i32.store (i32.const 2052) (i32.const 64))
+            (i32.store (i32.const 2056) (i32.const 1120)) (i32.store (i32.const 2060) (i32.const 32))
+            (i32.store (i32.const 2064) (i32.const 1160)) (i32.store (i32.const 2068) (i32.const 16))
+            (call $on_end (i32.const 2048))
+            (i32.store (i32.const 2048) (i32.const 1184)) (i32.store (i32.const 2052) (i32.const 2))
+            (call $on_end (i32.const 2048))
+          ))
+          (if (i32.eq (local.get $m0) (i32.const 108)) (then
+            ;; 'l': over-budget log (128B body) then small log ("ok")
+            (i32.store8 (i32.const 3264) (i32.const 1)) (i32.store (i32.const 3268) (i32.const 1280)) (i32.store (i32.const 3272) (i32.const 128))
+            (call $on_emit (i32.const 3200))
+            (i32.store (i32.const 3268) (i32.const 1184)) (i32.store (i32.const 3272) (i32.const 2))
+            (call $on_emit (i32.const 3200))
+          ))
+          (call $ret (i32.const 0) (i32.const 0)))
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl (with "env" (instance
+        (export "memory" (memory $memory))
+        (export "on_end" (func $c_on_end))
+        (export "export_metrics" (func $c_export_metrics))
+        (export "on_emit" (func $c_on_emit))
+      ))))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse wasi:otel regression WAT");
+
+  async fn run_one(wasm: Vec<u8>, name: &str, method: &str, limits: WasmResourceLimits) -> (Vec<u8>, Vec<WasmSpanRecord>, Vec<WasmOtelMetricRecord>, Vec<WasmOtelLogRecord>) {
+    let ctx = Context::new();
+    let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let metrics: Arc<Mutex<Vec<WasmOtelMetricRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<WasmOtelLogRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let (s_cb, m_cb, l_cb) = (Arc::clone(&spans), Arc::clone(&metrics), Arc::clone(&logs));
+    let obs = WasmPluginObserver::new()
+      .with_on_span(move |s| s_cb.lock().unwrap().push(s.clone()))
+      .with_on_metric(move |m| m_cb.lock().unwrap().push(m.clone()))
+      .with_on_log(move |l| l_cb.lock().unwrap().push(l.clone()));
+    let loader = permissive_loader(limits);
+    let compiled = compile_bytes(&loader, name, wasm, CompileOptions::default()).await.unwrap();
+    let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(obs)).await;
+    let ret = handle.call_service("svc", method, Vec::new()).await.unwrap();
+    fiber.dispose().await.unwrap();
+    let guest_spans = spans.lock().unwrap().iter().filter(|s| s.name == "ok").cloned().collect();
+    let out_metrics = metrics.lock().unwrap().clone();
+    let out_logs = logs.lock().unwrap().clone();
+    (ret, guest_spans, out_metrics, out_logs)
+  }
+
+  // 1. Empty leading scopes must be skipped without consuming metric quota or host heap budget.
+  let metric_rec_sz = size_of::<WasmOtelMetricRecord>();
+  let dp_sz = size_of::<cordis_package_wasm::WasmOtelMetricDataPoint>();
+  let hist_dp_sz = size_of::<WasmOtelHistogramDataPoint>();
+  let exact_for_real = metric_rec_sz + dp_sz + "real-scope".len() + "ok_m".len();
+  let (ret_e, _, metrics_e, _) =
+    run_one(wasm.clone(), "otel-empty-leading", "e", WasmResourceLimits { max_guest_metrics_per_invocation: 1, max_wasi_http_host_bytes: exact_for_real, ..WasmResourceLimits::default() }).await;
+  assert_eq!(ret_e, vec![0], "export with empty leading scopes must succeed within exact real-scope heap budget");
+  assert_eq!(metrics_e.len(), 1, "valid metric after empty leading scopes must not be dropped");
+  assert_eq!((metrics_e[0].scope_name.as_str(), metrics_e[0].name.as_str()), ("real-scope", "ok_m"));
+  match &metrics_e[0].data {
+    WasmOtelMetricData::Gauge(pts) => assert_eq!(pts[0].value, WasmOtelMetricValue::U64(7)),
+    other => panic!("expected Gauge, got {other:?}"),
+  }
+
+  // All-empty export must succeed without consuming metric quota for the subsequent valid export.
+  let (ret_z, _, metrics_z, _) = run_one(wasm.clone(), "otel-all-empty", "z", WasmResourceLimits { max_guest_metrics_per_invocation: 1, ..WasmResourceLimits::default() }).await;
+  assert_eq!(ret_z, vec![0, 0]);
+  assert_eq!(metrics_z.len(), 1);
+  assert_eq!(metrics_z[0].name, "ok_m");
+
+  // 2. Tight host heap budget must reject metric records and histogram data points by struct size.
+  let (ret_g_reject, _, metrics_g_reject, _) =
+    run_one(wasm.clone(), "otel-rec-reject", "g", WasmResourceLimits { max_wasi_http_host_bytes: metric_rec_sz.saturating_sub(1), ..WasmResourceLimits::default() }).await;
+  assert_eq!(ret_g_reject, vec![1], "metric record must be rejected when budget < size_of::<WasmOtelMetricRecord>()");
+  assert!(metrics_g_reject.is_empty());
+
+  let (ret_h_reject, _, metrics_h_reject, _) =
+    run_one(wasm.clone(), "otel-hist-reject", "h", WasmResourceLimits { max_wasi_http_host_bytes: metric_rec_sz + hist_dp_sz.saturating_sub(1), ..WasmResourceLimits::default() }).await;
+  assert_eq!(ret_h_reject, vec![1], "histogram data point must be rejected when budget < record + histogram point size");
+  assert!(metrics_h_reject.is_empty());
+
+  let (ret_h_ok, _, metrics_h_ok, _) = run_one(wasm.clone(), "otel-hist-ok", "h", WasmResourceLimits { max_wasi_http_host_bytes: metric_rec_sz + hist_dp_sz, ..WasmResourceLimits::default() }).await;
+  assert_eq!(ret_h_ok, vec![0], "histogram export must succeed when exact record + histogram point budget fits");
+  assert_eq!(metrics_h_ok.len(), 1);
+  match &metrics_h_ok[0].data {
+    WasmOtelMetricData::Histogram(pts) => {
+      assert_eq!(pts.len(), 1);
+      assert_eq!(pts[0].count, 3);
+    }
+    other => panic!("expected Histogram, got {other:?}"),
+  }
+
+  // 3. Budget-rejected span and log payloads must not burn guest span/log quotas.
+  let tight_single = WasmResourceLimits { max_guest_spans_per_invocation: 1, max_guest_logs_per_invocation: 1, max_wasi_http_host_bytes: 96, ..WasmResourceLimits::default() };
+  let (_, spans_s, _, _) = run_one(wasm.clone(), "otel-span-quota", "s", tight_single.clone()).await;
+  assert_eq!(spans_s.len(), 1, "in-budget span after budget-rejected span must still be recorded");
+  assert_eq!(spans_s[0].name, "ok");
+
+  let (_, _, _, logs_l) = run_one(wasm, "otel-log-quota", "l", tight_single).await;
+  assert_eq!(logs_l.len(), 1, "in-budget log after budget-rejected log must still be recorded");
+  assert_eq!(logs_l[0].body.as_deref(), Some("ok"));
+}

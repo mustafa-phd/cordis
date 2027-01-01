@@ -3049,3 +3049,112 @@ async fn wasi_pooled_clock_pollables_reclaimed_across_invocations_under_tight_re
   }
   fiber.dispose().await.expect("dispose pooled-pollables");
 }
+
+#[tokio::test]
+async fn wasi_confined_clock_pollable_parents_reuse_without_leaks_or_forced_recycling() {
+  // Under default confined WASI policy (`allow_monotonic_clock: false`), repeated
+  // subscribe-and-drop cycles far exceeding `max_wasi_resources` must reuse at most two
+  // per-store singleton parents, and abandoned pollables must be reclaimed on checkin
+  // without triggering `should_recycle_on_checkin` (verified via persistent guest `$calls`).
+  let mem = mem_mod_wat(2, 4096, "");
+  let wat = format!(
+    r#"(component
+      (import "wasi:io/poll@0.2.0" (instance $poll
+        (export "pollable" (type $p (sub resource)))
+        (export "[method]pollable.ready" (func (param "self" (borrow $p)) (result bool)))
+      ))
+      (alias export $poll "pollable" (type $p-ty))
+      (alias export $poll "[method]pollable.ready" (func $p-ready))
+      (import "wasi:clocks/monotonic-clock@0.2.0" (instance $mono
+        (alias outer 1 $p-ty (type $mp-outer))
+        (export "pollable" (type $mp (eq $mp-outer)))
+        (export "subscribe-instant" (func (param "when" u64) (result (own $mp))))
+        (export "subscribe-duration" (func (param "when" u64) (result (own $mp))))
+      ))
+      {mem}
+      (alias export $mono "subscribe-instant" (func $sub-inst))
+      (alias export $mono "subscribe-duration" (func $sub-dur))
+      (core func $c-sub-inst (canon lower (func $sub-inst)))
+      (core func $c-sub-dur (canon lower (func $sub-dur)))
+      (core func $c-ready (canon lower (func $p-ready)))
+      (core func $c-pdrop (canon resource.drop $p-ty))
+      (core module $impl
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "c" "sub_inst" (func $sub_inst (param i64) (result i32)))
+        (import "c" "sub_dur" (func $sub_dur (param i64) (result i32)))
+        (import "c" "ready" (func $ready (param i32) (result i32)))
+        (import "c" "pdrop" (func $pdrop (param i32)))
+        (global $calls (mut i32) (i32.const 0))
+        (func $ok_unit (result i32) (i32.store8 (i32.const 512) (i32.const 0)) (i32.const 512))
+        (func $ret_u32 (param $v i32) (result i32)
+          (i32.store (i32.const 600) (local.get $v))
+          (i32.store (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 600))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-call") (param $sp i32) (param $sl i32) (param $mp i32) (param $ml i32) (param $pp i32) (param $pl i32) (result i32)
+          (local $i i32) (local $h i32)
+          (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
+          (if (i32.eq (i32.load8_u (local.get $mp)) (i32.const 99)) (then
+            ;; 'c': 24 * 4 = 96 subscribe-and-drop cycles (> max_wasi_resources=8)
+            (loop $lp
+              (local.set $h (call $sub_dur (i64.const 0)))
+              (if (i32.ne (call $ready (local.get $h)) (i32.const 1)) (then (unreachable)))
+              (call $pdrop (local.get $h))
+              (local.set $h (call $sub_dur (i64.const 1000)))
+              (if (i32.ne (call $ready (local.get $h)) (i32.const 0)) (then (unreachable)))
+              (call $pdrop (local.get $h))
+              (local.set $h (call $sub_inst (i64.const 0)))
+              (if (i32.ne (call $ready (local.get $h)) (i32.const 1)) (then (unreachable)))
+              (call $pdrop (local.get $h))
+              (local.set $h (call $sub_inst (i64.const 1000)))
+              (if (i32.ne (call $ready (local.get $h)) (i32.const 0)) (then (unreachable)))
+              (call $pdrop (local.get $h))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $lp (i32.lt_u (local.get $i) (i32.const 24)))
+            )
+          ) (else
+            ;; 'l': leave 4 confined clock pollables (2 ready, 2 pending) abandoned for checkin cleanup
+            (drop (call $sub_dur (i64.const 0)))
+            (drop (call $sub_dur (i64.const 500)))
+            (drop (call $sub_inst (i64.const 0)))
+            (drop (call $sub_inst (i64.const 500)))
+          ))
+          (call $ret_u32 (global.get $calls)))
+        (func (export "dispose"))
+      )
+      (core instance $impl_inst (instantiate $impl
+        (with "m" (instance $mem_inst))
+        (with "c" (instance
+          (export "sub_inst" (func $c-sub-inst))
+          (export "sub_dur" (func $c-sub-dur))
+          (export "ready" (func $c-ready))
+          (export "pdrop" (func $c-pdrop))
+        ))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse confined clock reuse WAT");
+  let limits = WasmResourceLimits { max_wasi_resources: 8, max_concurrent_instances: Some(1), max_invocations_per_instance: Some(100), max_host_calls: Some(500), ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_wasi_policy(WasmWasiPolicy::default());
+  let ctx = Context::new();
+  let (fiber, handle) = common::mount_loaded(&ctx, &loader, "confined-clock-reuse", wasm).await.expect("mount confined-clock-reuse");
+  let mut expected_calls = 0u32;
+  // 1. Repeated subscribe-and-drop cycles exceeding max_wasi_resources in a single invocation.
+  for _ in 0..3 {
+    expected_calls += 1;
+    let out = handle.call_service("svc", "cycle", Vec::new()).await.expect("confined clock subscribe-and-drop cycles must not exhaust wasi_table");
+    assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), expected_calls, "pooled instance must stay warm without forced recycling");
+  }
+  // 2. Abandoned confined clock pollables reclaimed on checkin without leaking or recycling.
+  for _ in 0..12 {
+    expected_calls += 1;
+    let out = handle.call_service("svc", "leak", Vec::new()).await.expect("abandoned confined clock pollables must be reclaimed on checkin");
+    assert_eq!(u32::from_le_bytes(out.try_into().unwrap()), expected_calls, "abandoned confined clock pollables must not trigger forced pool recycling");
+  }
+  fiber.dispose().await.expect("dispose confined-clock-reuse");
+}
