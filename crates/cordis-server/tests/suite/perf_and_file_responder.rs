@@ -1616,3 +1616,120 @@ async fn static_files_root_cache_invalidates_immediately_on_remount() {
   let r_v3 = inject_get_raw(&srv, "/hello.txt").await;
   assert_eq!((r_v3.status, read_body_bytes(r_v3.body).await), (200, b"from-remounted-memory-v3".to_vec()));
 }
+
+#[cfg(all(unix, feature = "static-files"))]
+#[tokio::test]
+async fn single_file_root_cache_isolates_policies_and_reuses_confined_root() {
+  use cordis_fs::{FsIntercept, FsPermissionSet};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct RealpathCountingLocalFs {
+    inner: LocalFs,
+    realpath_calls: Arc<AtomicUsize>,
+  }
+  impl cordis_fs::FsProvider for RealpathCountingLocalFs {
+    fn capabilities(&self) -> cordis_fs::Capabilities {
+      self.inner.capabilities()
+    }
+    fn supported_ops(&self) -> cordis_fs::SupportedOps {
+      self.inner.supported_ops()
+    }
+    fn realpath(&self, url: url::Url, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::RealpathResult>> {
+      self.realpath_calls.fetch_add(1, Ordering::Relaxed);
+      self.inner.realpath(url, ctx)
+    }
+    fn stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::Stats>> {
+      self.inner.stat(url, follow, ctx)
+    }
+    fn read(&self, url: url::Url, opts: cordis_fs::ReadOptions, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ReadResult>> {
+      self.inner.read(url, opts, ctx)
+    }
+    fn resolve_and_stat(&self, url: url::Url, follow: bool, ctx: &cordis_fs::OpContext) -> cordis_fs::BoxFuture<'_, cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>> {
+      self.inner.resolve_and_stat(url, follow, ctx)
+    }
+    fn resolve_and_stat_batch(
+      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, ctx: &cordis_fs::OpContext,
+    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndStatResult>>> {
+      self.inner.resolve_and_stat_batch(urls, opts, ctx)
+    }
+    fn resolve_and_open_batch(
+      &self, urls: &[url::Url], opts: cordis_fs::StatOptions, inline_limit: usize, ctx: &cordis_fs::OpContext,
+    ) -> cordis_fs::BoxFuture<'_, Vec<cordis_fs::FsResult<cordis_fs::ResolveAndOpenResult>>> {
+      self.inner.resolve_and_open_batch(urls, opts, inline_limit, ctx)
+    }
+  }
+
+  let tmp = TempDir::new("single-file-root-cache-policy");
+  let root_dir = tmp.path().join("root");
+  let sub_a = root_dir.join("sub_a");
+  let sub_b = root_dir.join("sub_b");
+  std::fs::create_dir_all(&sub_a).unwrap();
+  std::fs::create_dir_all(&sub_b).unwrap();
+  std::fs::write(sub_a.join("secret.txt"), b"only-a").unwrap();
+  std::fs::write(sub_b.join("secret.txt"), b"only-b").unwrap();
+
+  let rp_calls = Arc::new(AtomicUsize::new(0));
+  let fs_base = Fs::new();
+  let _m = fs_base.mount("file:///", Arc::new(RealpathCountingLocalFs { inner: LocalFs::new(), realpath_calls: Arc::clone(&rp_calls) })).unwrap();
+
+  let sub_a_url = url::Url::from_directory_path(&sub_a).unwrap();
+  let sub_b_url = url::Url::from_directory_path(&sub_b).unwrap();
+  let fs_all_read = fs_base.with_intercept(FsIntercept::allow("file:///", FsPermissionSet::READ)).unwrap();
+  let fs_only_a = fs_base.with_intercept(FsIntercept::allow(sub_a_url.as_str(), FsPermissionSet::READ)).unwrap();
+  let fs_only_b = fs_base.with_intercept(FsIntercept::allow(sub_b_url.as_str(), FsPermissionSet::READ)).unwrap();
+
+  // Monotonic policy_id semantics (0 for unrestricted, strictly increasing non-zero for compiled policies).
+  assert_eq!(fs_base.policy_id(), 0);
+  assert_eq!(fs_base.clone().policy_id(), 0);
+  assert!(fs_all_read.policy_id() > 0);
+  assert_eq!(fs_all_read.clone().policy_id(), fs_all_read.policy_id());
+  assert!(fs_only_a.policy_id() > fs_all_read.policy_id());
+  assert!(fs_only_b.policy_id() > fs_only_a.policy_id());
+  let transient_id = {
+    let transient = fs_base.with_intercept(FsIntercept::allow("file:///", FsPermissionSet::READ)).unwrap();
+    transient.policy_id()
+  };
+  let after_drop = fs_base.with_intercept(FsIntercept::allow("file:///", FsPermissionSet::READ)).unwrap();
+  assert!(after_drop.policy_id() > transient_id, "policy_id must remain monotonic after drop");
+
+  // All handles share one FsInner cache_identity().
+  assert_eq!(fs_base.cache_identity(), fs_all_read.cache_identity());
+  assert_eq!(fs_base.cache_identity(), fs_only_a.cache_identity());
+  assert_eq!(fs_base.cache_identity(), fs_only_b.cache_identity());
+
+  let root_str = root_dir.to_string_lossy().into_owned();
+
+  // Warm cache with unrestricted fs_base (policy_id == 0): 1 realpath call, then cached hit.
+  let f1 = NamedFile::open_with_options(&fs_base, "sub_a/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+  assert_eq!(f1.content_length(), Some(b"only-a".len() as u64));
+  let f2 = NamedFile::open_with_options(&fs_base, "sub_b/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+  assert_eq!(f2.content_length(), Some(b"only-b".len() as u64));
+  assert_eq!(rp_calls.load(Ordering::Relaxed), 1, "unrestricted cache hit must reuse ConfinedRoot without realpath");
+
+  // Scoped fs_all_read (policy_id > 0) uses its own cache slot, caches once, and reuses on hit.
+  let f3 = NamedFile::open_with_options(&fs_all_read, "sub_a/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+  assert_eq!(f3.content_length(), Some(b"only-a".len() as u64));
+  let f4 = NamedFile::open_with_options(&fs_all_read, "sub_b/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.unwrap();
+  assert_eq!(f4.content_length(), Some(b"only-b".len() as u64));
+  assert_eq!(rp_calls.load(Ordering::Relaxed), 2, "scoped fs_all_read must not share policy_id 0 slot, then hit its own slot");
+
+  // Scoped fs_only_a and fs_only_b share FsInner with fs_base but must never inherit fs_base's cached ConfinedRoot.
+  assert!(NamedFile::open_with_options(&fs_only_a, "sub_b/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.is_err());
+  assert!(NamedFile::open_with_options(&fs_only_b, "sub_a/secret.txt", SendFileOptions::new().with_root(root_str.clone())).await.is_err());
+
+  // URL roots with missing or duplicate trailing slashes normalize in place and cache cleanly.
+  let root_url = url::Url::from_directory_path(&root_dir).unwrap();
+  let url_no_slash = root_url.as_str().trim_end_matches('/').to_owned();
+  let url_double_slash = format!("{url_no_slash}//");
+  let before_url = rp_calls.load(Ordering::Relaxed);
+  let _ = NamedFile::open_with_options(&fs_base, "sub_a/secret.txt", SendFileOptions::new().with_root(url_no_slash.clone())).await.unwrap();
+  let _ = NamedFile::open_with_options(&fs_base, "sub_b/secret.txt", SendFileOptions::new().with_root(url_no_slash)).await.unwrap();
+  assert_eq!(rp_calls.load(Ordering::Relaxed), before_url + 1, "URL root without trailing slash must cache cleanly");
+  let _ = NamedFile::open_with_options(&fs_base, "sub_a/secret.txt", SendFileOptions::new().with_root(url_double_slash.clone())).await.unwrap();
+  let _ = NamedFile::open_with_options(&fs_base, "sub_b/secret.txt", SendFileOptions::new().with_root(url_double_slash)).await.unwrap();
+  assert_eq!(rp_calls.load(Ordering::Relaxed), before_url + 2, "URL root with duplicate trailing slashes must cache cleanly");
+
+  // Relative opts.root resolves via current_dir() before cache lookup.
+  let rel_file = NamedFile::open_with_options(&fs_base, "lib.rs", SendFileOptions::new().with_root("src")).await.unwrap();
+  assert!(rel_file.content_length().unwrap_or(0) > 0);
+}

@@ -181,7 +181,7 @@ pub(in crate::response) mod native {
   use crate::http::sanitized_header_value;
   use crate::middleware::static_files::DotfilesPolicy;
   use crate::response::file_serving::{
-    FileProbeBatch, FileRequest, FileResponseOutcome, SegBuf, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status, push_segments, resolve_root_url, resolve_shared_confined_root,
+    ConfinedRoot, FileProbeBatch, FileRequest, FileResponseOutcome, SegBuf, check_single_path_dotfiles, decode_rel, dotfile_err, fs_error_status, push_segments, resolve_shared_confined_root,
     retry_fs_transient, validate_rel_path,
   };
   use crate::response::{IntoResponse, Response};
@@ -190,22 +190,43 @@ pub(in crate::response) mod native {
   use ntex::http::header::HeaderValue;
   use url::Url;
 
+  enum TargetFs<'a> {
+    Confined(ConfinedRoot),
+    Unconfined(&'a Fs),
+  }
+
+  impl TargetFs<'_> {
+    #[inline]
+    fn fs(&self) -> &Fs {
+      match self {
+        Self::Confined(c) => c.fs(),
+        Self::Unconfined(fs) => fs,
+      }
+    }
+
+    #[inline]
+    fn root_pfx(&self) -> Option<&str> {
+      match self {
+        Self::Confined(c) => Some(c.root().as_str()),
+        Self::Unconfined(_) => None,
+      }
+    }
+  }
+
   fn fs_err_to_server_error(e: FsError) -> ServerError {
     HttpError::new(fs_error_status(e.code), Some(e.message)).into()
   }
 
-  async fn resolve_target_fs_and_url(fs: &Fs, path: &str, opts: &SendFileOptions) -> Result<(Fs, Url, Option<String>), FsError> {
+  async fn resolve_target_fs_and_url<'a>(fs: &'a Fs, path: &str, opts: &SendFileOptions) -> Result<(TargetFs<'a>, Url), FsError> {
     if let Some(ref root_str) = opts.root {
       let dec = validate_rel_path(path)?;
       let seg_buf = SegBuf::from_rel_path(&dec);
       let segs = seg_buf.as_slice();
       ensure!(!segs.is_empty(), FsError::new(FsErrorCode::NotFound, None, "empty file path"));
       ensure!(opts.dotfiles == DotfilesPolicy::Allow || !segs.iter().any(|s| s.starts_with('.')), dotfile_err(opts.dotfiles));
-      let raw_root = resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-      let (confined_fs, confined_root) = resolve_shared_confined_root(fs, &raw_root).await?.into_parts();
-      let target = push_segments(&confined_root, segs)?;
-      let pfx = confined_root.as_str().to_owned();
-      Ok((confined_fs, target, Some(pfx)))
+      let confined = resolve_shared_confined_root(fs, root_str).await?;
+      let target = push_segments(confined.root(), segs)?;
+      Ok((TargetFs::Confined(confined), target))
     } else {
       ensure!(!path.contains('\0'), FsError::new(FsErrorCode::InvalidPath, None, "invalid NUL byte in path"));
       let url = if path.contains("://") {
@@ -218,7 +239,7 @@ pub(in crate::response) mod native {
       };
       let dec_path = decode_rel(url.path()).ok_or_else(|| FsError::new(FsErrorCode::InvalidPath, None, "invalid percent-encoding"))?;
       check_single_path_dotfiles(&dec_path, opts.dotfiles)?;
-      Ok((fs.clone(), url, None))
+      Ok((TargetFs::Unconfined(fs), url))
     }
   }
 
@@ -235,7 +256,9 @@ pub(in crate::response) mod native {
   }
 
   async fn prepare_single_file(req: Option<&Request>, fs: &Fs, path: &str, opts: &SendFileOptions) -> Res<FileResponseOutcome> {
-    let (confined, target, root_pfx) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
+    let (target_fs, target) = resolve_target_fs_and_url(fs, path, opts).await.map_err(fs_err_to_server_error)?;
+    let confined = target_fs.fs();
+    let root_pfx = target_fs.root_pfx();
     let file_req = FileRequest::new(req, opts.precompressed, opts.etag, opts.last_modified, opts.accept_ranges, opts.content_type.as_deref());
     let pre_encs = file_req.pre_encs();
     let inline_limit = file_req.inline_limit();
@@ -247,7 +270,7 @@ pub(in crate::response) mod native {
         let mut results = confined.resolve_and_open_batch(std::slice::from_ref(&target), StatOptions::default(), inline_limit).await?;
         match results.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found"))) {
           Ok(r) if r.stats.entry_type == EntryType::File => {
-            check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles)?;
+            check_confined_canonical(&r.url, root_pfx, opts.dotfiles)?;
             chosen = Some((r.url, r.stats, r.body, None));
           }
           Ok(_) => primary_err = Some(FsError::new(FsErrorCode::NotFound, None, "not a file")),
@@ -257,7 +280,7 @@ pub(in crate::response) mod native {
         let batch = FileProbeBatch::single(target.clone(), pre_encs);
         let results = confined.resolve_and_open_batch(batch.probe_urls(), StatOptions::default(), inline_limit).await?;
         if let Some((_, r, pre)) = batch.select_match(results, |_, pre, res| match res {
-          Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx.as_deref(), opts.dotfiles) {
+          Ok(r) if r.stats.entry_type == EntryType::File => match check_confined_canonical(&r.url, root_pfx, opts.dotfiles) {
             Ok(()) => Ok(Some(r)),
             Err(e) if pre.is_none() => Err(e),
             Err(_) => Ok(None),
@@ -279,7 +302,7 @@ pub(in crate::response) mod native {
       let Some((canonical, s, body, pre)) = chosen else {
         return Err(primary_err.unwrap_or_else(|| FsError::new(FsErrorCode::NotFound, None, "not found")));
       };
-      file_req.prepare(&confined, target.clone(), canonical, s, body, pre).await
+      file_req.prepare(confined, target.clone(), canonical, s, body, pre).await
     })
     .await
     .map_err(fs_err_to_server_error)
