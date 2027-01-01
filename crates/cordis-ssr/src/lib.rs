@@ -48,7 +48,7 @@ pub use http::{format_link_header, is_html_limited_bot, is_valid_http_field_valu
 pub use response::{
   AbortController, AbortSignal, BootstrapScript, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_MAX_HEADER_NAME_BYTES, DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_RESPONSE_HEADER_BYTES,
   DEFAULT_MAX_RESPONSE_HEADERS, DEFAULT_MAX_SUSPENSE_BOUNDARIES, DEFAULT_RENDER_TIMEOUT, DebugFn, ErrorMode, ErrorRedaction, NoncePolicy, RenderOptions, ResponseMeta, SsrHeaderSink, StreamingMode,
-  compute_error_digest, is_valid_csp_nonce, try_generate_csp_nonce,
+  apply_html_security_headers_to, compute_error_digest, is_valid_csp_nonce, try_generate_csp_nonce,
 };
 #[cfg(feature = "runtime")]
 pub use sanitize::{

@@ -10,8 +10,8 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use cordis_core::{Context as CordisContext, Scoped};
-use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError};
-use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, NoncePolicy, RenderHead, RenderOptions, TemplateValue, fragment, is_valid_csp_nonce, prepare_stream_with_options};
+use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, RouteOptions, RoutePath, Server, ServerError};
+use cordis_ssr::{AbortController, AbortSignal, ErrorMode, Html, RenderHead, RenderOptions, TemplateValue, fragment, prepare_stream_with_options};
 use futures_util::{
   future::{BoxFuture, try_join},
   stream::Stream,
@@ -32,30 +32,6 @@ fn map_tpl_err(e: TemplateError) -> ServerError {
     TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
     other => ServerError::internal(other.redacted_message()),
   }
-}
-fn finish_html_response(res: &Response, html: String, nonce: Option<&str>, nonce_policy: NoncePolicy, link_headers: &[String]) {
-  res.batch(|b| {
-    if !b.headers().has("content-security-policy") {
-      if let Some(n) = nonce.filter(|n| is_valid_csp_nonce(n)) {
-        let mut csp = String::with_capacity(69 + n.len());
-        csp.push_str("script-src 'nonce-");
-        csp.push_str(n);
-        csp.push_str("' 'strict-dynamic'; object-src 'none'; base-uri 'none'");
-        b.set_header("content-security-policy", csp);
-      } else if nonce_policy == NoncePolicy::PerRequest {
-        b.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
-      }
-    }
-    for hdr in link_headers {
-      b.append_header("link", hdr);
-    }
-    for (k, v) in [("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
-      if !b.headers().has(k) {
-        b.set_header(k, v);
-      }
-    }
-    b.html(html);
-  });
 }
 async fn run_until_deadline<T>(deadline: Option<Instant>, abort: &AbortController, fut: impl Future<Output = Result<T, TemplateError>>) -> Result<T, ServerError> {
   match deadline {
@@ -178,7 +154,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
         if !stream && !hooks.slots_active && !hooks.head_active {
           if let Some((html, nonce, link_headers)) = t.try_render_inline(&resolved.0, shard_idx, resolved.1.as_deref(), &props).map_err(map_tpl_err)? {
             drop(permit);
-            finish_html_response(&res, html, nonce.as_deref(), t.cfg.render_options.nonce_policy, &link_headers);
+            res.set_html_with_nonce_and_links(html, nonce.as_deref(), t.cfg.render_options.nonce_policy, &link_headers);
             return Ok(());
           }
           if t.cfg.render_options.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
@@ -204,7 +180,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           let resp = poll_with_abort(t.cfg.render_options.abort_signal.as_ref(), || cancel.store(true, Ordering::Release), run_task).await?;
           guard.disarm();
           drop(permit);
-          finish_html_response(&res, resp.html, resp.nonce.as_deref(), t.cfg.render_options.nonce_policy, &resp.link_headers);
+          res.set_html_with_nonce_and_links(resp.html, resp.nonce.as_deref(), t.cfg.render_options.nonce_policy, &resp.link_headers);
           return Ok(());
         }
         let (deadline, abort) = (t.render_timeout().and_then(|d| Instant::now().checked_add(d)), AbortController::new());
@@ -243,35 +219,10 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
             Ok::<_, ServerError>((prepared, permit))
           })
           .await?;
-          struct HeaderMapSink<'a> {
-            status: Option<u16>,
-            hdrs: &'a mut cordis_server::Headers,
-          }
-          impl cordis_ssr::SsrHeaderSink for HeaderMapSink<'_> {
-            fn set_status(&mut self, status: u16) {
-              self.status = Some(status);
-            }
-            fn has_header(&self, name: &str) -> bool {
-              self.hdrs.has(name)
-            }
-            fn set_header(&mut self, name: &str, value: &str) {
-              self.hdrs.set(name, value);
-            }
-            fn append_header(&mut self, name: &str, value: &str) {
-              self.hdrs.append(name, value);
-            }
-          }
-          let mut status = None;
-          res.with_headers(|hdrs| {
-            let mut sink = HeaderMapSink { status: None, hdrs };
-            prepared.apply_response_headers_to(&mut sink);
-            status = sink.status;
-          });
-          if let Some(s) = status {
-            res.status(s);
-          }
           let stream_abort = caller_abort.map(|sig| Box::pin(async move { sig.cancelled().await }) as BoxFuture<'static, ()>);
-          res.native_stream(Box::pin(GuardedTemplateStream { stream: TemplateStream::new(prepared.into_stream(), None, Some(slot_cancelled)).with_permit(permit), guard, caller_abort: stream_abort }));
+          res.set_prepared_native_stream_with(prepared, |stream| {
+            Box::pin(GuardedTemplateStream { stream: TemplateStream::new(stream, None, Some(slot_cancelled)).with_permit(permit), guard, caller_abort: stream_abort })
+          });
         } else {
           let (_digest, html, final_opts) = poll_with_abort(
             caller_abort.as_ref(),

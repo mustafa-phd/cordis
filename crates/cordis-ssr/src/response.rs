@@ -868,18 +868,7 @@ impl RenderOptions {
   }
   pub fn apply_response_headers_to(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
     self.response.apply_and_seal(sink);
-    if !sink.has_header("content-security-policy") {
-      if let Some(nonce) = self.nonce.as_deref().filter(|n| is_valid_csp_nonce(n)) {
-        sink.set_header("content-security-policy", &format!("script-src 'nonce-{nonce}' 'strict-dynamic'; object-src 'none'; base-uri 'none'"));
-      } else if self.nonce_policy == NoncePolicy::PerRequest {
-        sink.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
-      }
-    }
-    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
-      if !sink.has_header(k) {
-        sink.set_header(k, v);
-      }
-    }
+    apply_html_security_headers_to(sink, self.nonce.as_deref(), self.nonce_policy);
   }
   pub fn apply_response_headers(&self, set_status: impl FnMut(u16), has_header: impl FnMut(&str) -> bool, set_header: impl FnMut(&str, &str), append_header: impl FnMut(&str, &str)) {
     struct ClosureSink<S, H, T, A>(S, core::cell::RefCell<H>, T, A);
@@ -921,5 +910,26 @@ impl RenderOptions {
   pub fn try_for_request_with<F: FnOnce() -> Result<String, SsrError>>(&self, gen_nonce: F) -> Result<Self, SsrError> {
     let nonce = self.try_resolve_nonce_with(gen_nonce)?;
     Ok(Self { response: ResponseMeta::new(), nonce, ..self.clone() })
+  }
+}
+
+pub fn apply_html_security_headers_to(sink: &mut (impl SsrHeaderSink + ?Sized), nonce: Option<&str>, nonce_policy: NoncePolicy) {
+  if !sink.has_header("content-security-policy") {
+    if let Some(nonce) = nonce.filter(|n| is_valid_csp_nonce(n)) {
+      const PREFIX: &str = "script-src 'nonce-";
+      const SUFFIX: &str = "' 'strict-dynamic'; object-src 'none'; base-uri 'none'";
+      let mut csp = String::with_capacity(PREFIX.len() + nonce.len() + SUFFIX.len());
+      csp.push_str(PREFIX);
+      csp.push_str(nonce);
+      csp.push_str(SUFFIX);
+      sink.set_header("content-security-policy", &csp);
+    } else if nonce_policy == NoncePolicy::PerRequest {
+      sink.set_header("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'");
+    }
+  }
+  for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+    if !sink.has_header(k) {
+      sink.set_header(k, v);
+    }
   }
 }
