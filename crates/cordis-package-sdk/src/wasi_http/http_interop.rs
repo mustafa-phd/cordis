@@ -103,11 +103,11 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
     let mut host_fallback: Option<::http::uri::Authority> = None;
     if let Some(authority) = &req.authority {
       let parse_authority = || authority.parse::<::http::uri::Authority>().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")));
-      if let Some(scheme) = validated_scheme.take() {
+      if req.method == Method::Options && req.path_with_query == "*" {
+        host_fallback = Some(parse_authority()?);
+      } else if let Some(scheme) = validated_scheme.take() {
         uri_parts.scheme = Some(scheme);
         uri_parts.authority = Some(parse_authority()?);
-      } else if req.method == Method::Options && req.path_with_query == "*" {
-        host_fallback = Some(parse_authority()?);
       } else if req.path_with_query.is_empty() {
         uri_parts.authority = Some(parse_authority()?);
       } else {

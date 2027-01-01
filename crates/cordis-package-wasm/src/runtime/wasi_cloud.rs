@@ -126,12 +126,15 @@ impl From<KvOpError> for KvErr {
     }
   }
 }
-async fn run_wasi_kv_write<T: Send + 'static>(kv: KvStore, timeout: Option<Duration>, label: &'static str, op: impl FnOnce(KvStore) -> Result<T, String> + Send + 'static) -> Result<T, KvErr> {
-  let fut = kv.run_blocking_write(op);
+pub(super) async fn run_with_opt_timeout<T>(timeout: Option<Duration>, fut: impl std::future::Future<Output = T>) -> Option<T> {
   match timeout {
-    Some(dur) => tokio::time::timeout(dur, fut).await.map_err(|_| KvErr::Other(format!("{label} timed out after {}ms", dur.as_millis())))?.map_err(KvErr::Other),
-    None => fut.await.map_err(KvErr::Other),
+    Some(dur) => tokio::time::timeout(dur, fut).await.ok(),
+    None => Some(fut.await),
   }
+}
+async fn run_wasi_kv_write<T: Send + 'static>(kv: KvStore, timeout: Option<Duration>, label: &'static str, op: impl FnOnce(KvStore) -> Result<T, String> + Send + 'static) -> Result<T, KvErr> {
+  let res = run_with_opt_timeout(timeout, kv.run_blocking_write(op)).await.ok_or_else(|| KvErr::Other(format!("{label} timed out after {}ms", timeout.map_or(0, |d| d.as_millis()))))?;
+  res.map_err(KvErr::Other)
 }
 type KvKeyPage = (Vec<String>, Option<String>);
 type ReservedKvValue = (Option<Vec<u8>>, HostHeapReservation);
@@ -860,16 +863,19 @@ fn validate_w3c_hex_id(raw: &str, expected_len: usize) -> Option<String> {
   Some(raw.to_owned())
 }
 fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
-  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize,
-  mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T) -> wasmtime::Result<Option<U>>,
+  store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, res: &mut HostHeapReservation,
+  mut map: impl FnMut(&mut wasmtime::StoreContextMut<'_, WasmStoreState>, T, &mut HostHeapReservation) -> wasmtime::Result<Option<U>>,
 ) -> wasmtime::Result<Option<Vec<U>>> {
   let count = list.len().min(limit);
+  if !res.try_grow(count.saturating_mul(size_of::<U>())) {
+    return Ok(None);
+  }
   let mut out = Vec::with_capacity(count);
   for i in 0..count {
     let Some(item) = list.get(&mut *store, i) else {
       break;
     };
-    let Some(mapped) = map(store, item?)? else {
+    let Some(mapped) = map(store, item?, res)? else {
       return Ok(None);
     };
     out.push(mapped);
@@ -879,7 +885,7 @@ fn lift_bounded_map<T: ComponentType + Lift + 'static, U>(
 fn lift_bounded_otel_attrs(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelKeyValue>, max_attrs: usize, max_str: usize, res: &mut HostHeapReservation,
 ) -> wasmtime::Result<Option<Vec<(String, String)>>> {
-  lift_bounded_map(store, list, max_attrs, |store, kv| {
+  lift_bounded_map(store, list, max_attrs, res, |store, kv, res| {
     let Some(k) = trunc_str_budgeted(&kv.key.to_str(&*store)?, max_str, res) else {
       return Ok(None);
     };
@@ -910,7 +916,9 @@ fn active_otel_span_context(state: &mut WasmStoreState) -> wasi::otel::tracing::
   let trace_id = ctx.trace_id_hex();
   let span_id = ctx.span_id_hex();
   let trace_state = ctx.tracestate_entries(state.max_span_attributes, state.max_span_string_bytes);
-  let bytes = trace_state.iter().fold(trace_id.len().saturating_add(span_id.len()), |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+  let bytes = trace_state.iter().fold(trace_id.len().saturating_add(span_id.len()).saturating_add(trace_state.len().saturating_mul(size_of::<(String, String)>())), |acc, (k, v)| {
+    acc.saturating_add(k.len()).saturating_add(v.len())
+  });
   let Some(res) = state.host_heap_budget.try_reserve(bytes) else {
     return empty_otel_span_context();
   };
@@ -968,11 +976,11 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
   let Some(attributes) = lift_bounded_otel_attrs(store, &data.attributes, max_attrs, max_str, &mut res)? else {
     return Ok(None);
   };
-  let Some(events) = lift_bounded_map(store, &data.events, max_events, |store, ev| {
-    let Some(ev_name) = trunc_str_budgeted(&ev.name.to_str(&*store)?, max_str, &mut res) else {
+  let Some(events) = lift_bounded_map(store, &data.events, max_events, &mut res, |store, ev, res| {
+    let Some(ev_name) = trunc_str_budgeted(&ev.name.to_str(&*store)?, max_str, res) else {
       return Ok(None);
     };
-    let Some(ev_attrs) = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str, &mut res)? else {
+    let Some(ev_attrs) = lift_bounded_otel_attrs(store, &ev.attributes, max_attrs, max_str, res)? else {
       return Ok(None);
     };
     Ok(Some(WasmSpanEvent { name: ev_name, time_unix_nanos: datetime_to_unix_nanos(ev.time), attributes: ev_attrs }))
@@ -985,10 +993,7 @@ fn build_bounded_guest_span_record(store: &mut wasmtime::StoreContextMut<'_, Was
 fn lift_bounded_otel_data_points(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<LazyOtelDataPoint>, max_pts: usize, max_attrs: usize, max_str: usize, res: &mut HostHeapReservation,
 ) -> wasmtime::Result<Option<Vec<WasmOtelMetricDataPoint>>> {
-  lift_bounded_map(store, list, max_pts, |store, dp| {
-    if !res.try_grow(size_of::<WasmOtelMetricDataPoint>()) {
-      return Ok(None);
-    }
+  lift_bounded_map(store, list, max_pts, res, |store, dp, res| {
     let value = match dp.value {
       LazyOtelDataValue::F64(v) => WasmOtelMetricValue::F64(v),
       LazyOtelDataValue::S64(v) => WasmOtelMetricValue::I64(v),
@@ -1003,11 +1008,7 @@ fn lift_bounded_otel_data_points(
 fn lift_bounded_list<T: ComponentType + Lift + 'static>(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, list: &WasmList<T>, limit: usize, res: &mut HostHeapReservation,
 ) -> wasmtime::Result<Option<Vec<T>>> {
-  let count = list.len().min(limit);
-  if !res.try_grow(count.saturating_mul(size_of::<T>())) {
-    return Ok(None);
-  }
-  lift_bounded_map(store, list, limit, |_, item| Ok(Some(item)))
+  lift_bounded_map(store, list, limit, res, |_, item, _| Ok(Some(item)))
 }
 fn lift_bounded_otel_metrics(
   store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, rm: &LazyOtelResourceMetrics, remaining_budget: usize,
@@ -1067,17 +1068,14 @@ fn lift_bounded_otel_metrics(
           (datetime_to_unix_nanos(s.time), WasmOtelMetricData::Sum { is_monotonic: s.is_monotonic, data_points: pts })
         }
         LazyOtelMetricData::Histogram(h) => {
-          let Some(pts) = lift_bounded_map(store, &h.data_points, max_pts, |store, hp| {
-            if !res.try_grow(size_of::<WasmOtelHistogramDataPoint>()) {
-              return Ok(None);
-            }
-            let Some(bounds) = lift_bounded_list(store, &hp.bounds, max_pts, &mut res)? else {
+          let Some(pts) = lift_bounded_map(store, &h.data_points, max_pts, &mut res, |store, hp, res| {
+            let Some(bounds) = lift_bounded_list(store, &hp.bounds, max_pts, res)? else {
               return Ok(None);
             };
-            let Some(bucket_counts) = lift_bounded_list(store, &hp.bucket_counts, max_pts.saturating_add(1), &mut res)? else {
+            let Some(bucket_counts) = lift_bounded_list(store, &hp.bucket_counts, max_pts.saturating_add(1), res)? else {
               return Ok(None);
             };
-            let Some(attributes) = lift_bounded_otel_attrs(store, &hp.attributes, max_attrs, max_str, &mut res)? else {
+            let Some(attributes) = lift_bounded_otel_attrs(store, &hp.attributes, max_attrs, max_str, res)? else {
               return Ok(None);
             };
             Ok(Some(WasmOtelHistogramDataPoint { count: hp.count, sum: hp.sum, min: hp.min, max: hp.max, bounds, bucket_counts, attributes }))

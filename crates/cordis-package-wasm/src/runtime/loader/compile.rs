@@ -126,8 +126,7 @@ impl WasmPluginLoader {
         }
       }
       let (signer_key_id, verified_validity_window) = if let Some(ref env) = dep.envelope {
-        let check_md = dep.manifest_digest.filter(|_| env.body.manifest_digest.is_some());
-        let verified = self.verify_envelope_sync(trust_store, dep_name, dep_digest, env, None, check_md)?;
+        let verified = self.verify_envelope_sync(trust_store, dep_name, dep_digest, env, None, dep.manifest_digest)?;
         (verified.signer_key_id, (env.body.not_before, env.body.expires_at))
       } else if require_signature {
         return Err(self.reject_unsigned(dep_name.to_owned(), dep_digest));

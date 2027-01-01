@@ -300,6 +300,9 @@ impl WasmRpcCallerContext {
   pub fn allowed_secrets(&self) -> Option<&HashSet<String>> {
     self.capabilities.as_deref().map(WasmCapabilitySet::allowed_secrets)
   }
+  pub fn allowed_secret_reveals(&self) -> Option<&HashSet<String>> {
+    self.capabilities.as_deref().map(WasmCapabilitySet::allowed_secret_reveals)
+  }
   pub(super) fn deny(&self, k: &str, t: &str, f: &str) -> String {
     format_capability_denial_with_source(self.plugin_name(), k, t, f, self.capability_source)
   }
@@ -327,6 +330,10 @@ impl WasmRpcCallerContext {
   #[inline]
   pub fn is_secret_allowed(&self, k: &str) -> bool {
     self.capabilities.as_deref().is_none_or(|c| c.allowed_secrets.contains(k))
+  }
+  #[inline]
+  pub fn is_secret_reveal_allowed(&self, k: &str) -> bool {
+    self.capabilities.as_deref().is_none_or(|c| c.allowed_secret_reveals.contains(k))
   }
   #[inline]
   pub fn has_outbound_http_capability(&self) -> bool {
@@ -387,6 +394,7 @@ caller_cap_checks! {
   check_sql_database => ("sql database", "allowed_sql_databases", allowed_sql_databases);
   check_variable => ("variable", "allowed_variables", allowed_variables);
   check_secret => ("secret", "allowed_secrets", allowed_secrets);
+  check_secret_reveal => ("secret reveal", "allowed_secret_reveals", allowed_secret_reveals);
 }
 macro_rules! caller_cap_setters {
   ($($fn:ident => $field:ident);+ $(;)?) => {
@@ -398,7 +406,7 @@ macro_rules! caller_cap_setters {
     }
   };
 }
-caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; with_allowed_sql_databases => allowed_sql_databases; with_allowed_secrets => allowed_secrets; }
+caller_cap_setters! { with_allowed_inject => allowed_inject; with_allowed_env => allowed_env; with_allowed_kv_stores => allowed_kv_stores; with_allowed_variables => allowed_variables; with_allowed_blob_containers => allowed_blob_containers; with_allowed_sql_databases => allowed_sql_databases; with_allowed_secrets => allowed_secrets; with_allowed_secret_reveals => allowed_secret_reveals; }
 macro_rules! caller_limit_getters {
   ($($field:ident: $ty:ty),+ $(,)?) => {
     impl WasmRpcCallerContext { $(pub fn $field(&self) -> $ty { self.limits.$field })+ }

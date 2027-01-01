@@ -154,56 +154,35 @@ impl FromSqlValue for SqlValue {
   }
 }
 
-impl FromSqlValue for bool {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    value.as_bool().ok_or_else(|| type_mismatch("bool", value))
-  }
+macro_rules! impl_from_sql_value {
+  (direct: $($ty:ty => $accessor:ident, $label:literal $(, $map:expr)?;)*) => {
+    $(impl FromSqlValue for $ty {
+      #[inline]
+      fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
+        let opt = value.$accessor()$(.map($map))?;
+        opt.ok_or_else(|| type_mismatch($label, value))
+      }
+    })*
+  };
+  (int: $($ty:ty => $label:literal;)*) => {
+    $(impl FromSqlValue for $ty {
+      #[inline]
+      fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
+        let raw = value.as_i64().ok_or_else(|| type_mismatch($label, value))?;
+        Self::try_from(raw).map_err(|_| SqlError::InvalidQuery(format!("sql integer {raw} out of {} range", $label)))
+      }
+    })*
+  };
 }
 
-impl FromSqlValue for i64 {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    value.as_i64().ok_or_else(|| type_mismatch("s64", value))
-  }
-}
-
-impl FromSqlValue for i32 {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    let raw = value.as_i64().ok_or_else(|| type_mismatch("i32", value))?;
-    Self::try_from(raw).map_err(|_| SqlError::InvalidQuery(format!("sql integer {raw} out of i32 range")))
-  }
-}
-
-impl FromSqlValue for u32 {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    let raw = value.as_i64().ok_or_else(|| type_mismatch("u32", value))?;
-    Self::try_from(raw).map_err(|_| SqlError::InvalidQuery(format!("sql integer {raw} out of u32 range")))
-  }
-}
-
-impl FromSqlValue for f64 {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    value.as_f64().ok_or_else(|| type_mismatch("f64", value))
-  }
-}
-
-impl FromSqlValue for String {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    value.as_str().map(String::from).ok_or_else(|| type_mismatch("text", value))
-  }
-}
-
-impl FromSqlValue for Vec<u8> {
-  #[inline]
-  fn from_sql_value(value: &SqlValue) -> Result<Self, SqlError> {
-    value.as_blob().map(<[u8]>::to_vec).ok_or_else(|| type_mismatch("blob", value))
-  }
-}
+impl_from_sql_value!(direct:
+  bool => as_bool, "bool";
+  i64 => as_i64, "s64";
+  f64 => as_f64, "f64";
+  String => as_str, "text", String::from;
+  Vec<u8> => as_blob, "blob", <[u8]>::to_vec;
+);
+impl_from_sql_value!(int: i32 => "i32"; u32 => "u32";);
 
 impl<T: FromSqlValue> FromSqlValue for Option<T> {
   #[inline]
@@ -313,6 +292,15 @@ pub struct OwnedRow {
   values: Vec<SqlValue>,
 }
 
+macro_rules! delegate_owned_row {
+  ($($fn:ident $(<$gen:ident : $bound:path>)? -> $ret:ty;)*) => {
+    $(#[inline]
+    pub fn $fn $(<$gen : $bound>)? (&self, col: impl ColumnIndex) -> $ret {
+      self.as_row().$fn(col)
+    })*
+  };
+}
+
 impl OwnedRow {
   #[inline]
   pub fn new(columns: Vec<SqlColumn>, values: Vec<SqlValue>) -> Self {
@@ -342,41 +330,16 @@ impl OwnedRow {
   pub fn is_empty(&self) -> bool {
     self.values.is_empty()
   }
-  #[inline]
-  pub fn get(&self, col: impl ColumnIndex) -> Option<&SqlValue> {
-    self.as_row().get(col)
-  }
-  #[inline]
-  pub fn is_null(&self, col: impl ColumnIndex) -> bool {
-    self.as_row().is_null(col)
-  }
-  #[inline]
-  pub fn get_as<T: FromSqlValue>(&self, col: impl ColumnIndex) -> Result<T, SqlError> {
-    self.as_row().get_as(col)
-  }
-  #[inline]
-  pub fn get_opt<T: FromSqlValue>(&self, col: impl ColumnIndex) -> Result<Option<T>, SqlError> {
-    self.as_row().get_opt(col)
-  }
-  #[inline]
-  pub fn get_bool(&self, col: impl ColumnIndex) -> Result<bool, SqlError> {
-    self.as_row().get_bool(col)
-  }
-  #[inline]
-  pub fn get_i64(&self, col: impl ColumnIndex) -> Result<i64, SqlError> {
-    self.as_row().get_i64(col)
-  }
-  #[inline]
-  pub fn get_f64(&self, col: impl ColumnIndex) -> Result<f64, SqlError> {
-    self.as_row().get_f64(col)
-  }
-  #[inline]
-  pub fn get_str(&self, col: impl ColumnIndex) -> Result<&str, SqlError> {
-    self.as_row().get_str(col)
-  }
-  #[inline]
-  pub fn get_blob(&self, col: impl ColumnIndex) -> Result<&[u8], SqlError> {
-    self.as_row().get_blob(col)
+  delegate_owned_row! {
+    get -> Option<&SqlValue>;
+    is_null -> bool;
+    get_as<T: FromSqlValue> -> Result<T, SqlError>;
+    get_opt<T: FromSqlValue> -> Result<Option<T>, SqlError>;
+    get_bool -> Result<bool, SqlError>;
+    get_i64 -> Result<i64, SqlError>;
+    get_f64 -> Result<f64, SqlError>;
+    get_str -> Result<&str, SqlError>;
+    get_blob -> Result<&[u8], SqlError>;
   }
 }
 
@@ -490,6 +453,27 @@ impl_named_debug!(
   Transaction => "Transaction";
 );
 
+macro_rules! impl_sql_query_helpers {
+  ($($ty:ty),+ $(,)?) => {
+    $(impl $ty {
+      /// Executes a query and wraps the resulting [`SqlRowSet`] in [`Rows`] for named/typed column access.
+      pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
+        self.query(sql, params).map(Rows::new)
+      }
+      /// Executes a query and returns the first row as an [`OwnedRow`], or `None` if empty.
+      pub fn query_one(&self, sql: &str, params: &[SqlValue]) -> Result<Option<OwnedRow>, SqlError> {
+        self.query_rows(sql, params).map(Rows::into_first)
+      }
+      /// Executes a query and returns the first column of the first row, or `None` if empty.
+      pub fn query_scalar(&self, sql: &str, params: &[SqlValue]) -> Result<Option<SqlValue>, SqlError> {
+        self.query_rows(sql, params).map(Rows::into_scalar)
+      }
+    })+
+  };
+}
+
+impl_sql_query_helpers!(Connection, Transaction);
+
 impl Connection {
   /// Opens a logical SQL database connection by name (alias for [`open`]).
   #[inline]
@@ -499,18 +483,6 @@ impl Connection {
   pub fn database(&self) -> &str {
     &self.database
   }
-  /// Executes a query and wraps the resulting [`SqlRowSet`] in [`Rows`] for named/typed column access.
-  pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
-    self.query(sql, params).map(Rows::new)
-  }
-  /// Executes a query and returns the first row as an [`OwnedRow`], or `None` if empty.
-  pub fn query_one(&self, sql: &str, params: &[SqlValue]) -> Result<Option<OwnedRow>, SqlError> {
-    self.query_rows(sql, params).map(Rows::into_first)
-  }
-  /// Executes a query and returns the first column of the first row, or `None` if empty.
-  pub fn query_scalar(&self, sql: &str, params: &[SqlValue]) -> Result<Option<SqlValue>, SqlError> {
-    self.query_rows(sql, params).map(Rows::into_scalar)
-  }
   /// Begins a transaction, runs `f`, commits on `Ok`, and rolls back on `Err`.
   pub fn in_transaction<T, E>(&self, f: impl FnOnce(&Transaction) -> Result<T, E>) -> Result<T, E>
   where
@@ -518,21 +490,6 @@ impl Connection {
   {
     let tx = self.begin().map_err(E::from)?;
     run_transaction_with(tx, f, Transaction::commit, Transaction::rollback)
-  }
-}
-
-impl Transaction {
-  /// Executes a query inside this transaction and wraps the result in [`Rows`].
-  pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
-    self.query(sql, params).map(Rows::new)
-  }
-  /// Executes a query inside this transaction and returns the first row as an [`OwnedRow`].
-  pub fn query_one(&self, sql: &str, params: &[SqlValue]) -> Result<Option<OwnedRow>, SqlError> {
-    self.query_rows(sql, params).map(Rows::into_first)
-  }
-  /// Executes a query inside this transaction and returns the first column of the first row.
-  pub fn query_scalar(&self, sql: &str, params: &[SqlValue]) -> Result<Option<SqlValue>, SqlError> {
-    self.query_rows(sql, params).map(Rows::into_scalar)
   }
 }
 

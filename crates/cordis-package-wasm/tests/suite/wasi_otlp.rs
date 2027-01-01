@@ -524,3 +524,28 @@ async fn otlp_exporter_mixed_loopback_and_remote_endpoints_start_without_context
   exporter.shutdown().await;
   server.abort();
 }
+
+#[tokio::test]
+async fn wasi_otel_lifting_accounts_for_host_heap_budget() {
+  use crate::common::permissive_loader;
+  use cordis_package_wasm::WasmResourceLimits;
+
+  let spans: Arc<Mutex<Vec<WasmSpanRecord>>> = Arc::new(Mutex::new(Vec::new()));
+  let spans_cb = Arc::clone(&spans);
+  let observer = WasmPluginObserver::new().with_on_span(move |span| {
+    spans_cb.lock().unwrap().push(span.clone());
+  });
+
+  // With a 10-byte host heap budget (smaller than trace/span IDs + span name heap strings),
+  // lifting even a minimal guest span must fail the host heap reservation and drop the span.
+  let tiny_limits = WasmResourceLimits { max_wasi_http_host_bytes: 10, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(tiny_limits);
+  let compiled = compile_bytes(&loader, "otel-tiny-heap", build_minimal_otel_span_component(), CompileOptions::default()).await.expect("compile");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), Some(observer)).await;
+
+  let res = handle.call_service("s", "m", Vec::new()).await.expect("on-call completes without trapping");
+  assert_eq!(res, b"guest.otlp.span");
+  assert!(!spans.lock().unwrap().iter().any(|s| s.name == "guest.otlp.span"), "guest span must be dropped when host heap budget cannot reserve WasmSpanRecord");
+  fiber.dispose().await.unwrap();
+}

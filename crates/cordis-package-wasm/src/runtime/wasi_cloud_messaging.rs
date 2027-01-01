@@ -1,11 +1,12 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, messaging_wit, push_cloud_resource, reserve_host_heap},
+  wasi_cloud::{add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, messaging_wit, push_cloud_resource, reserve_host_heap, run_with_opt_timeout},
 };
 use crate::stores::{
   BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, MessagingBroker, MessagingError,
   validate_messaging_topic,
 };
+use std::time::Duration;
 use tokio::sync::mpsc;
 use wasmtime::component::{ComponentExportIndex, Linker, Resource, ResourceType, WasmList, WasmStr};
 
@@ -186,7 +187,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.resource("message", ResourceType::host::<WasiMessagingMessage>(), drop_cloud_resource::<WasiMessagingMessage>)?;
     inst.func_wrap_async("[static]client.connect", |mut store, (name,): (WasmStr,)| {
       charge_async!(store, "wasi:messaging/types@0.2.0-draft.client.connect", WitMsgErr::Other);
-      let (broker_name, connect_res, broker) = {
+      let (broker_name, connect_res, broker, timeout) = {
         let borrowed = try_trap_async!(name.to_str(&store));
         try_res_async!(check_payload_len(store.data(), "messaging broker name", borrowed.len()));
         try_res_async!(store.data().caller_context.check_messaging_connect(&borrowed).map_err(WitMsgErr::PermissionDenied));
@@ -194,10 +195,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
           ready_ret!(Ok((Err(WitMsgErr::Connection(NO_BROKER_ERR.to_owned())),)));
         };
         let connect_res = try_res_async!(reserve_host_heap(store.data(), borrowed.len()).map_err(|_| WitMsgErr::Other(HOST_HEAP_BUDGET_ERR.to_owned())));
-        (borrowed.into_owned(), connect_res, broker)
+        (borrowed.into_owned(), connect_res, broker, store.data().caller_context.limits.max_call_duration)
       };
       Box::new(async move {
-        let conn_id = match broker.connect(&broker_name).await {
+        let Some(connect_out) = run_with_opt_timeout(timeout, broker.connect(&broker_name)).await else {
+          drop(connect_res);
+          return Ok((Err(WitMsgErr::Timeout),));
+        };
+        let conn_id = match connect_out {
           Ok(id) => id,
           Err(err) => return Ok((Err(map_messaging_err(err)),)),
         };
@@ -213,7 +218,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         match res {
           Ok(handle) => Ok((Ok(handle),)),
           Err(err) => {
-            let _ = broker.disconnect(&conn_id).await;
+            let _ = run_with_opt_timeout(timeout, broker.disconnect(&conn_id)).await;
             Ok((Err(WitMsgErr::Other(err)),))
           }
         }
@@ -221,18 +226,22 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
     inst.func_wrap_async("[method]client.disconnect", |mut store, (this,): (Resource<WasiMessagingClient>,)| {
       charge_async!(store, "wasi:messaging/types@0.2.0-draft.client.disconnect", WitMsgErr::Other);
-      let (conn_id, broker) = {
+      let (conn_id, broker, timeout) = {
         let Some(broker) = store.data().messaging_broker.clone() else {
           ready_ret!(Ok((Err(WitMsgErr::Connection(NO_BROKER_ERR.to_owned())),)));
         };
+        let timeout = store.data().caller_context.limits.max_call_duration;
         let entry = try_trap_async!(store.data_mut().wasi_table.get_mut(&this));
         if entry.disconnected {
           ready_ret!(Ok((Err(WitMsgErr::Connection("messaging client is already disconnected".to_owned())),)));
         }
         entry.disconnected = true;
-        (entry.connection_id.clone(), broker)
+        (entry.connection_id.clone(), broker, timeout)
       };
-      Box::new(async move { Ok((broker.disconnect(&conn_id).await.map_err(map_messaging_err),)) })
+      Box::new(async move {
+        let res = run_with_opt_timeout(timeout, broker.disconnect(&conn_id)).await.map_or(Err(WitMsgErr::Timeout), |r| r.map_err(map_messaging_err));
+        Ok((res,))
+      })
     })?;
     inst.func_wrap("[constructor]message", |mut store, (data,): (WasmList<u8>,)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.new");
@@ -383,9 +392,11 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     inst.func_wrap_async("send", |mut store, (client, topic, message): (Resource<WasiMessagingClient>, WasmStr, Resource<WasiMessagingMessage>)| {
       let PreparedOutbound { conn_id, broker, topic_str, message: msg, reservation } =
         try_res_async!(try_trap_async!(prepare_outbound_message(&mut store, &client, &topic, message, "wasi:messaging/producer@0.2.0-draft.send",)));
+      let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
         let _reservation = reservation;
-        Ok((broker.publish(&conn_id, topic_str, msg).await.map_err(map_messaging_err),))
+        let res = run_with_opt_timeout(timeout, broker.publish(&conn_id, topic_str, msg)).await.map_or(Err(WitMsgErr::Timeout), |r| r.map_err(map_messaging_err));
+        Ok((res,))
       })
     })?;
   }
@@ -400,13 +411,16 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         max_timeout_ms = max_timeout_ms.min(u32::try_from(max_call.as_millis()).unwrap_or(u32::MAX));
       }
       let clamped_timeout_ms = options.as_ref().and_then(|o| o.timeout_ms).unwrap_or(DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS).min(max_timeout_ms);
+      let req_dur = Duration::from_millis(u64::from(clamped_timeout_ms));
+      let host_timeout = Some(caller.limits.max_call_duration.map_or(req_dur, |d| d.min(req_dur)));
       let opts = Some(BrokerRequestOptions { expected_replies: options.and_then(|o| o.expected_replies), timeout_ms: Some(clamped_timeout_ms) });
       Box::new(async move {
         let replies = {
           let _reservation = reservation;
-          match broker.request(&conn_id, topic_str, msg, opts).await {
-            Ok(r) => r,
-            Err(err) => return Ok((Err(map_messaging_err(err)),)),
+          match run_with_opt_timeout(host_timeout, broker.request(&conn_id, topic_str, msg, opts)).await {
+            Some(Ok(r)) => r,
+            Some(Err(err)) => return Ok((Err(map_messaging_err(err)),)),
+            None => return Ok((Err(WitMsgErr::Timeout),)),
           }
         };
         let mut handles = Vec::with_capacity(replies.len());
@@ -433,11 +447,13 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
         ready_ret!(Ok((Err(WitMsgErr::InvalidData("message has no reply channel".to_owned())),)));
       };
       let WasiMessagingMessage { message: reply, reservation, .. } = taken_reply;
+      let timeout = store.data().caller_context.limits.max_call_duration;
       Box::new(async move {
         let _reservation = reservation;
-        match tx.send(reply).await {
-          Ok(()) => Ok((Ok(()),)),
-          Err(_) => Ok((Err(WitMsgErr::Other("reply channel closed".to_owned())),)),
+        match run_with_opt_timeout(timeout, tx.send(reply)).await {
+          Some(Ok(())) => Ok((Ok(()),)),
+          Some(Err(_)) => Ok((Err(WitMsgErr::Other("reply channel closed".to_owned())),)),
+          None => Ok((Err(WitMsgErr::Timeout),)),
         }
       })
     })?;
