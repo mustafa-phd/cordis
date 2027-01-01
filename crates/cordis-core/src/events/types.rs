@@ -145,17 +145,28 @@ pub(super) struct SyncDepthGuard(u16);
 impl SyncDepthGuard {
   #[inline(always)]
   pub(super) fn enter() -> Option<Self> {
-    EVENT_TLS.with(|tls| {
-      let d = tls.depth.get();
-      if d >= MAX_SYNC_EMIT_DEPTH {
-        return None;
-      }
-      tls.depth.set(d.wrapping_add(1));
-      Some(Self(d))
-    })
+    EVENT_TLS
+      .try_with(|tls| {
+        let d = tls.depth.get();
+        if d >= MAX_SYNC_EMIT_DEPTH {
+          return None;
+        }
+        tls.depth.set(d.wrapping_add(1));
+        Some(Self(d))
+      })
+      .unwrap_or_else(|_| Some(Self(0)))
+  }
+  #[cold]
+  #[inline(never)]
+  fn with_fallback_tls<R>(f: impl FnOnce(&EventTlsState) -> R) -> R {
+    let fallback = Box::new(EventTlsState::empty());
+    f(&fallback)
   }
   #[inline(always)]
   pub(super) fn with_tls_depth<R>(f: impl FnOnce(&EventTlsState) -> R, on_limit: impl FnOnce() -> R) -> R {
+    if EVENT_TLS.try_with(|_| ()).is_err() {
+      return Self::with_fallback_tls(f);
+    }
     EVENT_TLS.with(|tls| {
       let d = tls.depth.get();
       if d >= MAX_SYNC_EMIT_DEPTH {
@@ -183,7 +194,7 @@ impl SyncDepthGuard {
   }
   #[inline(always)]
   pub(super) fn is_at_limit() -> bool {
-    EVENT_TLS.with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH)
+    EVENT_TLS.try_with(|tls| tls.depth.get() >= MAX_SYNC_EMIT_DEPTH).unwrap_or(false)
   }
   #[cold]
   #[inline(never)]

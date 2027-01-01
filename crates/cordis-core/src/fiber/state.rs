@@ -12,6 +12,7 @@ use crate::{
     unit_arc,
   },
 };
+use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 use std::{
   any::Any,
@@ -96,6 +97,7 @@ impl FiberSnapshot {
 }
 
 pub(super) type UpdateHookEntry = (AtomicBool, UpdateHookFn);
+pub(super) type DrainHookEntry = (AtomicBool, std::sync::Mutex<Option<DisposerFn>>);
 pub(super) type PendingUpdate = (AnyArc, oneshot::Sender<Result<(), CoreError>>);
 pub(super) type ApplyOutcome = Option<Result<Arc<EffectEntry>, (CoreError, bool)>>;
 pub(super) type ChildLeaseCleanup = (Weak<dyn Any + Send + Sync>, Box<dyn FnOnce() + Send + Sync>);
@@ -169,7 +171,9 @@ pub(super) struct FiberCold {
   pub(super) tasks_cancel: Option<AbortSignal>,
   pub(super) failure: Option<CoreError>,
   pub(super) update_hooks: Chain<Arc<UpdateHookEntry>>,
+  pub(super) drain_hooks: Chain<Arc<DrainHookEntry>>,
   pub(super) provisions: RealmMap<Arc<ServiceBinding>>,
+  pub(super) overrides: Vec<Arc<ServiceBinding>>,
   pub(super) reserved_provisions: Vec<ReservedSlot>,
   pub(super) dependencies: RealmMap<BindingChain>,
   pub(super) optional_ids: Vec<(String, Option<BindingChainIds>)>,
@@ -212,6 +216,10 @@ impl FiberData {
     self.cold.as_deref().is_some_and(|c| !c.provisions.is_empty())
   }
   #[inline]
+  pub(super) fn has_overrides(&self) -> bool {
+    self.cold.as_deref().is_some_and(|c| !c.overrides.is_empty())
+  }
+  #[inline]
   pub(super) fn has_reserved_provisions(&self) -> bool {
     self.cold.as_deref().is_some_and(|c| !c.reserved_provisions.is_empty())
   }
@@ -245,7 +253,11 @@ impl FiberData {
   }
   pub(super) fn take_cleanup_parts(&mut self) -> CleanupParts {
     let (signal, tasks_cancel, provisions, reserved_provisions, combined_leases) = match self.cold.as_deref_mut() {
-      Some(c) => (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.reserved_provisions), std::mem::take(&mut c.combined_leases)),
+      Some(c) => {
+        c.overrides.clear();
+        drop(std::mem::take(&mut c.drain_hooks));
+        (c.signal.take(), c.tasks_cancel.take(), std::mem::take(&mut c.provisions), std::mem::take(&mut c.reserved_provisions), std::mem::take(&mut c.combined_leases))
+      }
       None => (None, None, RealmMap::default(), Vec::new(), Vec::new()),
     };
     CleanupParts { signal, tasks_cancel, disposables: std::mem::take(&mut self.disposables), provisions, reserved_provisions, combined_leases }
@@ -289,9 +301,10 @@ pub(super) struct FiberInner {
   pub(super) parent: Option<Context>,
   pub(super) derived_root: Option<(Weak<FiberInner>, u64)>,
   ancestor_ids: IdPath,
-  options: FiberOptions,
+  pub(super) options: FiberOptions,
   pub(super) derived_attached: AtomicBool,
-  pub(super) has_explicit_name: AtomicBool,
+  pub(super) draining: AtomicBool,
+  pub(super) explicit_name: ArcSwapOption<Arc<str>>,
   pub(super) state_bits: AtomicU8,
   pub(super) generation: AtomicU64,
   pub(super) active_tasks: AtomicUsize,
@@ -327,7 +340,7 @@ impl Fiber {
   fn build(ident: (u64, bool, IdPath), root: Arc<RootState>, parent: Option<Context>, derived_root: Option<(Weak<FiberInner>, u64)>, options: FiberOptions, data: FiberData) -> Self {
     let (id, is_root, ancestor_ids) = ident;
     let unattached = derived_root.is_some();
-    let has_explicit_name = AtomicBool::new(data.runtime.as_deref().is_some_and(|r| valid_fiber_name(r.name.as_deref()).is_some()));
+    let explicit_name = ArcSwapOption::new(data.runtime.as_deref().and_then(|r| valid_fiber_name(r.name.as_deref())).map(|n| Arc::new(Arc::<str>::from(n))));
     let (state_bits, generation, active_tasks, settle_waiters) =
       (AtomicU8::new(data.state.encode(data.disposed, data.is_busy(), unattached)), AtomicU64::new(data.generation), AtomicUsize::new(0), AtomicUsize::new(0));
     let (tasks_notify, settle_notify, data) = (OnceLock::new(), OnceLock::new(), RwLock::new(data));
@@ -338,7 +351,8 @@ impl Fiber {
         root,
         parent,
         derived_attached: AtomicBool::new(derived_root.is_none()),
-        has_explicit_name,
+        draining: AtomicBool::new(false),
+        explicit_name,
         derived_root,
         ancestor_ids,
         options,
@@ -409,10 +423,8 @@ impl Fiber {
   pub(crate) fn inherited_name(&self) -> Option<Arc<str>> {
     let mut cur = self;
     while !cur.inner.is_root {
-      if cur.inner.has_explicit_name.load(Ordering::Acquire)
-        && let Some(name) = read(&cur.inner.data).runtime.as_deref().and_then(|r| valid_fiber_name(r.name.as_deref())).map(Arc::from)
-      {
-        return Some(name);
+      if let Some(name) = cur.inner.explicit_name.load().as_deref() {
+        return Some(Arc::clone(name));
       }
       let Some(parent) = cur.inner.parent.as_ref() else { break };
       cur = parent.fiber();
@@ -430,6 +442,9 @@ impl Fiber {
   }
   pub fn generation(&self) -> u64 {
     self.inner.generation.load(Ordering::Acquire)
+  }
+  pub fn is_draining(&self) -> bool {
+    self.inner.draining.load(Ordering::Acquire)
   }
   pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     self.effect_in_context(&self.ctx(), setup, label)

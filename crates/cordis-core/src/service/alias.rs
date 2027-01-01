@@ -55,7 +55,7 @@ impl ServiceRegistryInner {
       self.alias_count.store(rev.len(), Ordering::Release);
     }
   }
-  fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility, ef: Option<Fiber>, er: Vec<Fiber>) {
+  pub(super) fn notify_service_change_with_deps(&self, ctx: &Context, name: &str, realm: RealmId, visibility: ServiceVisibility, ef: Option<Fiber>, er: Vec<Fiber>) {
     let deps = self.collect_dependent_aliases(name, realm);
     self.notify_single_service_change(ctx, name, realm, visibility, ef, er);
     deps.iter().filter(|a| a.binding.ctx.fiber().is_ready()).for_each(|a| self.notify_single_service_change(&a.binding.ctx, &a.binding.name, a.binding.realm, a.visibility, None, Vec::new()));

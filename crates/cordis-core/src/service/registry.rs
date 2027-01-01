@@ -174,6 +174,7 @@ pub(crate) struct ServiceBinding {
   pub(super) ctx: Context,
   pub(super) realm: RealmId,
   pub(super) visibility: ServiceVisibility,
+  pub(super) is_override: bool,
   pub(super) val: RwLock<SlotValue>,
   pub(super) base_ver: AtomicU64,
   pub(super) dependents: Mutex<ServiceDependents>,
@@ -181,6 +182,13 @@ pub(crate) struct ServiceBinding {
 }
 impl ServiceBinding {
   fn new(id: u64, name_hash: u64, name: Arc<str>, ctx: Context, realm: RealmId, visibility: ServiceVisibility, val: SlotValue) -> Arc<Self> {
+    Self::new_inner(id, name_hash, name, ctx, realm, visibility, false, val)
+  }
+  fn new_override(id: u64, name_hash: u64, name: Arc<str>, ctx: Context, realm: RealmId, val: SlotValue) -> Arc<Self> {
+    Self::new_inner(id, name_hash, name, ctx, realm, ServiceVisibility::Private, true, val)
+  }
+  #[allow(clippy::too_many_arguments)]
+  fn new_inner(id: u64, name_hash: u64, name: Arc<str>, ctx: Context, realm: RealmId, visibility: ServiceVisibility, is_override: bool, val: SlotValue) -> Arc<Self> {
     Arc::new(Self {
       id,
       name_hash,
@@ -188,6 +196,7 @@ impl ServiceBinding {
       ctx,
       realm,
       visibility,
+      is_override,
       val: RwLock::new(val),
       base_ver: AtomicU64::new(0),
       dependents: Mutex::new((false, SingleOrMap::Empty)),
@@ -196,10 +205,15 @@ impl ServiceBinding {
   }
   pub(super) fn try_add_dependent(&self, fiber: &Fiber, svcs: &ServiceRegistryInner) -> bool {
     let mut d = lock(&self.dependents);
-    !d.0 && self.ctx.fiber().is_ready() && svcs.has_binding_id(&self.name, self.realm, self.id) && {
+    let active = if self.is_override { svcs.has_override_id(&self.name, self.realm, self.id) } else { svcs.has_binding_id(&self.name, self.realm, self.id) };
+    !d.0 && self.ctx.fiber().is_ready() && active && {
       d.1.get(&fiber.id()).is_none().then(|| d.1.insert(fiber.id(), fiber.clone()));
       true
     }
+  }
+  #[inline]
+  pub(crate) fn has_dependents(&self) -> bool {
+    !lock(&self.dependents).1.is_empty()
   }
   pub(super) fn remove_dependent(&self, fiber_id: u64) {
     let empty = {
@@ -593,6 +607,7 @@ pub(super) struct OverrideEntry {
   pub(super) scope_path: crate::utils::IdPath,
   pub(super) value: AnyArc,
   pub(super) check: Option<ValueCheckFn>,
+  pub(super) binding: Arc<ServiceBinding>,
 }
 #[derive(Default)]
 pub(super) struct OverrideRegistry {
@@ -637,6 +652,10 @@ impl OverrideRegistry {
     let caller_path = ctx.fiber().ancestor_ids();
     list.iter().filter(|e| e.scope_path.is_ancestor_of(caller_path)).max_by_key(|e| (e.scope_path.len(), e.id)).cloned()
   }
+  #[inline]
+  fn has_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
+    self.entries.load().get(name, realm).is_some_and(|list| list.iter().any(|e| e.id == id))
+  }
 }
 impl ServiceRegistryInner {
   #[inline]
@@ -661,12 +680,49 @@ impl ServiceRegistryInner {
     let realm = ctx.realm_id(name);
     reg.lookup(ctx, name, realm)
   }
-  pub(crate) fn remove_override(&self, name: &str, realm: RealmId, id: u64) {
+  #[inline]
+  pub(super) fn has_override_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
+    self.overrides.get().is_some_and(|reg| reg.has_id(name, realm, id))
+  }
+  fn remove_override(&self, name: &str, realm: RealmId, id: u64) -> bool {
     if let Some(reg) = self.overrides.get()
       && reg.remove(name, realm, id)
     {
       self.override_count.fetch_sub(1, Ordering::AcqRel);
+      true
+    } else {
+      false
     }
+  }
+  #[inline]
+  pub(crate) fn notify_if_active_override(&self, binding: &ServiceBinding) {
+    if self.has_override_id(&binding.name, binding.realm, binding.id) {
+      self.notify_service_change(&binding.ctx, &binding.name, binding.realm, ServiceVisibility::Private);
+    }
+  }
+  #[inline]
+  pub(crate) fn unregister_override(&self, binding: &Arc<ServiceBinding>, notify: bool) -> (bool, bool) {
+    let removed = self.remove_override(&binding.name, binding.realm, binding.id);
+    binding.ctx.fiber().remove_override_binding(binding.id);
+    if !removed {
+      return (false, false);
+    }
+    let (first_dep, rest_deps) = {
+      let mut d = lock(&binding.dependents);
+      d.0 = true;
+      match &d.1 {
+        SingleOrMap::Empty => (None, Vec::new()),
+        SingleOrMap::Single(_, v) => (Some(v.clone()), Vec::new()),
+        SingleOrMap::Map(m) => (None, m.values().cloned().collect()),
+      }
+    };
+    let had_deps = first_dep.is_some() || !rest_deps.is_empty();
+    if notify {
+      self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, ServiceVisibility::Private, first_dep, rest_deps);
+    } else {
+      first_dep.into_iter().chain(rest_deps).for_each(|f| f.wake_for_service(false));
+    }
+    (true, had_deps)
   }
 }
 impl Drop for ServiceRegistryInner {
@@ -810,21 +866,15 @@ impl Context {
     fiber.assert_running_generation(self.generation())?;
     let realm = self.realm_id(&name);
     let id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
+    let name_hash = hash_str_const(&name);
     let reg = Arc::clone(&self.inner.root.services);
-    reg.override_registry().insert(Arc::clone(&name), realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check });
+    let binding = ServiceBinding::new_override(id, name_hash, Arc::clone(&name), self.clone(), realm, (SlotData::Eager(Arc::clone(&value)), None, check));
+    reg.override_registry().insert(Arc::clone(&name), realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
     reg.override_count.fetch_add(1, Ordering::AcqRel);
-    let (reg_d, name_d) = (Arc::clone(&reg), Arc::clone(&name));
-    self
-      .effect(
-        || {
-          Ok(crate::fiber::EffectOutput::sync(move || {
-            reg_d.remove_override(&name_d, realm, id);
-            Ok(())
-          }))
-        },
-        Some("override_service"),
-      )
-      .inspect_err(|_| reg.remove_override(&name, realm, id))
+    fiber
+      .attach_override(self, Arc::clone(&reg), Arc::clone(&binding))
+      .map(|disp| (fiber.is_ready().then(|| reg.notify_service_change(self, &binding.name, realm, ServiceVisibility::Private)), disp).1)
+      .inspect_err(|_| _ = reg.unregister_override(&binding, false))
   }
   pub fn override_service<S: Service>(&self, value: Arc<S>) -> Result<Disposable, CoreError> {
     self.override_inner(Arc::from(S::NAME), value as AnyArc, S::HAS_CHECK.then_some(super::typed_check::<S> as ValueCheckFn))

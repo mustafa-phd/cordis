@@ -2442,3 +2442,387 @@ async fn scoped_service_provider_overrides_precedence_isolation_and_cleanup() {
   let _ov_chk = root.override_service(Arc::new(CheckedOv(0))).unwrap();
   assert!(matches!(root.service::<CheckedOv>(), Err(CoreError::NotProvided(_))));
 }
+
+#[tokio::test]
+async fn service_override_admission_control_blocks_undeclared_and_inactive_contexts() {
+  struct AdmSvc(&'static str);
+  cordis_core::impl_service!(AdmSvc => "ci-ov-adm-svc");
+  struct MissingDep;
+  cordis_core::impl_service!(MissingDep => "ci-ov-adm-missing");
+
+  let root = Context::new();
+  let _ov = root.override_service(Arc::new(AdmSvc("ov-root"))).unwrap();
+  let _ov_named = root.override_service_named("ci-ov-adm-named", Arc::new(77u32)).unwrap();
+
+  // Undeclared child fiber must be denied override access across all lookup entrypoints.
+  let undeclared_ctx = Arc::new(std::sync::Mutex::new(None));
+  let uc = Arc::clone(&undeclared_ctx);
+  let f_undeclared = root
+    .use_component(cordis_core::Component::new(move |ctx: Context| {
+      *uc.lock().unwrap() = Some(ctx);
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+  f_undeclared.await_active().await.unwrap();
+  let uctx = undeclared_ctx.lock().unwrap().take().unwrap();
+  assert!(matches!(uctx.service::<AdmSvc>(), Err(CoreError::NotInjected { .. })));
+  assert!(matches!(uctx.service_async::<AdmSvc>().await, Err(CoreError::NotInjected { .. })));
+  assert!(matches!(uctx.with_service::<AdmSvc, _>(|s| s.0), Err(CoreError::NotInjected { .. })));
+  assert!(matches!(uctx.service_named::<u32>("ci-ov-adm-named"), Err(CoreError::NotInjected { .. })));
+  assert!(matches!(uctx.service_named_async::<u32>("ci-ov-adm-named").await, Err(CoreError::NotInjected { .. })));
+  assert!(matches!(uctx.with_service_named::<u32, _>("ci-ov-adm-named", |v| *v), Err(CoreError::NotInjected { .. })));
+  assert!(uctx.get_service::<AdmSvc>().is_none());
+  assert!(uctx.get_named::<u32>("ci-ov-adm-named").is_none());
+
+  // Declared active fiber CAN read override during Active and Unloading, and is denied after Pending/Disposed.
+  let unloading_read = Arc::new(std::sync::Mutex::new(None));
+  let ur = Arc::clone(&unloading_read);
+  let declared_ctx = Arc::new(std::sync::Mutex::new(None));
+  let dc = Arc::clone(&declared_ctx);
+  let f_declared = root
+    .use_component(
+      cordis_core::Component::new(move |ctx: Context| {
+        *dc.lock().unwrap() = Some(ctx.clone());
+        let ur2 = Arc::clone(&ur);
+        Ok(cordis_core::EffectOutput::sync(move || {
+          *ur2.lock().unwrap() = ctx.service::<AdmSvc>().ok().map(|s| s.0);
+          Ok(())
+        }))
+      })
+      .with_inject([AdmSvc::NAME, "ci-ov-adm-named"]),
+    )
+    .unwrap();
+  f_declared.await_active().await.unwrap();
+  let dctx = declared_ctx.lock().unwrap().take().unwrap();
+  assert_eq!(dctx.service::<AdmSvc>().unwrap().0, "ov-root");
+  assert_eq!(*dctx.service_named::<u32>("ci-ov-adm-named").unwrap(), 77);
+  f_declared.dispose().await.unwrap();
+  assert_eq!(*unloading_read.lock().unwrap(), Some("ov-root"));
+  assert!(matches!(dctx.service::<AdmSvc>(), Err(CoreError::InactiveContext(_))));
+  assert!(dctx.get_service::<AdmSvc>().is_none());
+
+  // Fiber that transitions to Pending (when a required dependency is removed) is denied override access.
+  let dep_disp = root.provide(Arc::new(MissingDep)).unwrap();
+  let pend_ctx = Arc::new(std::sync::Mutex::new(None));
+  let pc = Arc::clone(&pend_ctx);
+  let f_pending = root
+    .use_component(
+      cordis_core::Component::new(move |ctx: Context| {
+        *pc.lock().unwrap() = Some(ctx);
+        Ok(cordis_core::EffectOutput::None)
+      })
+      .with_inject([AdmSvc::NAME, MissingDep::NAME]),
+    )
+    .unwrap();
+  f_pending.await_active().await.unwrap();
+  let pctx = pend_ctx.lock().unwrap().take().unwrap();
+  dep_disp.dispose().await.unwrap();
+  assert_eq!(f_pending.settle().await.state(), cordis_core::FiberState::Pending);
+  assert!(matches!(pctx.service::<AdmSvc>(), Err(CoreError::InactiveContext(_))));
+  assert!(pctx.get_service::<AdmSvc>().is_none());
+}
+
+#[tokio::test]
+async fn service_override_readiness_and_dependent_unloading() {
+  struct OvOnlySvc(&'static str);
+  cordis_core::impl_service!(OvOnlySvc => "ci-ov-only-svc");
+
+  struct CheckedOvSvc(u32);
+  impl Service for CheckedOvSvc {
+    const NAME: &'static str = "ci-ov-checked-ready";
+    const HAS_CHECK: bool = true;
+    type Metadata = ();
+    fn check(&self, _ctx: &Context) -> bool {
+      self.0 > 0
+    }
+  }
+
+  let root = Context::new();
+  let unloading_entered = Arc::new(tokio::sync::Notify::new());
+  let allow_unload = Arc::new(tokio::sync::Notify::new());
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+
+  let (ue, au, sn) = (Arc::clone(&unloading_entered), Arc::clone(&allow_unload), Arc::clone(&seen));
+  let child = root
+    .use_component(
+      cordis_core::Component::new(move |ctx: Context| {
+        sn.lock().unwrap().push(ctx.service::<OvOnlySvc>()?.0);
+        let (ue2, au2) = (Arc::clone(&ue), Arc::clone(&au));
+        Ok(cordis_core::EffectOutput::async_fn(move || async move {
+          ue2.notify_one();
+          au2.notified().await;
+          Ok(())
+        }))
+      })
+      .with_inject([OvOnlySvc::NAME]),
+    )
+    .unwrap();
+
+  // Child starts Pending until override satisfies required injection.
+  assert!(matches!(child.settle().await, cordis_core::FiberSnapshot::Pending { missing, .. } if missing == vec![OvOnlySvc::NAME.to_owned()]));
+
+  // Registering override wakes and activates the waiting child fiber.
+  let ov = root.override_service(Arc::new(OvOnlySvc("ov-v1"))).unwrap();
+  child.await_active().await.unwrap();
+  assert_eq!(*seen.lock().unwrap(), vec!["ov-v1"]);
+
+  // Sync disposal of override with active dependent must require async disposal.
+  assert!(matches!(ov.dispose_sync(), Err(CoreError::AsyncDisposalRequired)));
+
+  // Async disposal of override unloads dependent and waits for its async disposer.
+  let dispose_task = tokio::spawn(async move { ov.dispose().await });
+  unloading_entered.notified().await;
+  assert!(!dispose_task.is_finished(), "override disposal must wait for dependent async teardown");
+  allow_unload.notify_one();
+  dispose_task.await.unwrap().unwrap();
+  assert_eq!(child.settle().await.state(), cordis_core::FiberState::Pending);
+
+  // Checked override failing check shadows base provider and keeps child Pending until disposed.
+  let _base_chk = root.provide(Arc::new(CheckedOvSvc(1))).unwrap();
+  let bad_ov = root.override_service(Arc::new(CheckedOvSvc(0))).unwrap();
+  let chk_child = root.use_component(cordis_core::Component::new(|_: Context| Ok(cordis_core::EffectOutput::None)).with_inject([CheckedOvSvc::NAME])).unwrap();
+  assert_eq!(chk_child.settle().await.state(), cordis_core::FiberState::Pending);
+  bad_ov.dispose().await.unwrap();
+  chk_child.await_active().await.unwrap();
+}
+
+#[test]
+fn stale_runtime_handle_disposal_does_not_leak_child_fibers_or_scope_stores() {
+  let child_disposed = Arc::new(AtomicUsize::new(0));
+  let scope_disposed = Arc::new(AtomicUsize::new(0));
+
+  let rt1 = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+  let (parent_fiber, child_fiber) = rt1.block_on({
+    let (cd, sd) = (Arc::clone(&child_disposed), Arc::clone(&scope_disposed));
+    async move {
+      let root = Context::new();
+      let child_slot = Arc::new(std::sync::Mutex::new(None));
+      let cs = Arc::clone(&child_slot);
+      let parent = root
+        .use_component(cordis_core::Component::new(move |ctx: Context| {
+          let scoped = ctx.with_child_scope();
+          let sd2 = Arc::clone(&sd);
+          let _ = scoped.on_dispose(move || {
+            sd2.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })?;
+          let cd2 = Arc::clone(&cd);
+          let cf = ctx.use_component(cordis_core::Component::new(move |_| {
+            let cd3 = Arc::clone(&cd2);
+            Ok(cordis_core::EffectOutput::sync(move || {
+              cd3.fetch_add(1, Ordering::SeqCst);
+              Ok(())
+            }))
+          }))?;
+          *cs.lock().unwrap() = Some(cf);
+          Ok(cordis_core::EffectOutput::None)
+        }))
+        .unwrap();
+      parent.await_active().await.unwrap();
+      let child = child_slot.lock().unwrap().take().unwrap();
+      child.await_active().await.unwrap();
+      (parent, child)
+    }
+  });
+
+  // Drop the original Tokio runtime so RuntimeTracker holds a stale dead handle.
+  drop(rt1);
+
+  // Disposing off-runtime must detect the dead handle and synchronously dispose child & ScopeStore.
+  let mut fut = std::pin::pin!(parent_fiber.dispose());
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  let res = std::future::Future::poll(fut.as_mut(), &mut cx);
+  assert!(matches!(res, std::task::Poll::Ready(Ok(()))), "off-runtime dispose with dead handle should complete synchronously");
+  assert!(parent_fiber.is_disposed());
+  assert!(child_fiber.is_disposed());
+  assert_eq!(child_disposed.load(Ordering::SeqCst), 1, "child fiber must not leak when cached runtime handle is dead");
+  assert_eq!(scope_disposed.load(Ordering::SeqCst), 1, "scope store must not leak when cached runtime handle is dead");
+}
+
+#[tokio::test]
+async fn async_cascade_laziness_sync_panic_recovery_and_inherited_name_updates() {
+  cordis_core::event_key!(LazyCascEv => "ci.cascade.lazy", AsyncCascadeMode, u32, u32);
+  let root = Context::new();
+
+  // 1. Unpolled cascade_async future must NOT eagerly execute middleware.
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let d1 = root
+    .on_cascade_async_default::<LazyCascEv, _>(move |p, next| {
+      h.fetch_add(1, Ordering::SeqCst);
+      let v = *p;
+      Box::pin(async move { Ok(next().await? + v) })
+    })
+    .unwrap();
+  let unpolled = root.cascade_async::<LazyCascEv, _>(Arc::new(5), || Box::pin(async { Ok(10) }));
+  assert_eq!(hits.load(Ordering::SeqCst), 0, "cascade_async must remain lazy until first poll");
+  drop(unpolled);
+  assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+  // Polling works normally.
+  assert_eq!(root.cascade_async::<LazyCascEv, _>(Arc::new(5), || Box::pin(async { Ok(10) })).await.unwrap(), 15);
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+  d1.dispose_sync().unwrap();
+
+  // 2. Sync panic before returning future in single-layer fast path is caught as CoreError::Panic.
+  let d_single = root
+    .on_cascade_async_default::<LazyCascEv, _>(|_p, _next| -> futures_util::future::BoxFuture<'static, Result<u32, CoreError>> {
+      panic!("sync-panic-single-layer");
+    })
+    .unwrap();
+  let err = root.cascade_async::<LazyCascEv, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.unwrap_err();
+  assert!(matches!(err, CoreError::Panic(ref message) if message.contains("sync-panic-single-layer")), "unexpected error: {err:?}");
+  d_single.dispose_sync().unwrap();
+
+  // 3. Sync panic in multi-layer fast path (second layer) is caught as CoreError::Panic.
+  let d_l1 = root.on_cascade_async_default::<LazyCascEv, _>(|_p, next| next()).unwrap();
+  let d_l2 = root
+    .on_cascade_async_default::<LazyCascEv, _>(|_p, _next| -> futures_util::future::BoxFuture<'static, Result<u32, CoreError>> {
+      panic!("sync-panic-second-layer");
+    })
+    .unwrap();
+  let err2 = root.cascade_async::<LazyCascEv, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await.unwrap_err();
+  assert!(matches!(err2, CoreError::Panic(ref message) if message.contains("sync-panic-second-layer")), "unexpected error: {err2:?}");
+
+  // 4. Sync panic in traced/slow path is caught as CoreError::Panic.
+  let (res_traced, _trace) = root.cascade_async_traced::<LazyCascEv, _>(Arc::new(1), || Box::pin(async { Ok(0) })).await;
+  let err3 = res_traced.unwrap_err();
+  assert!(matches!(err3, CoreError::Panic(ref message) if message.contains("sync-panic-second-layer")), "unexpected error: {err3:?}");
+  d_l2.dispose_sync().unwrap();
+  d_l1.dispose_sync().unwrap();
+
+  // 5. Inherited fiber name reflects named ancestor cleanly.
+  let pctx_slot = Arc::new(std::sync::Mutex::new(None));
+  let ps = Arc::clone(&pctx_slot);
+  let parent = root
+    .use_component(
+      cordis_core::Component::new(move |ctx: Context| {
+        *ps.lock().unwrap() = Some(ctx);
+        Ok(cordis_core::EffectOutput::None)
+      })
+      .with_name("named-parent"),
+    )
+    .unwrap();
+  parent.await_active().await.unwrap();
+  let pctx = pctx_slot.lock().unwrap().take().unwrap();
+  let anon_child = pctx.use_component(cordis_core::Component::new(|_: Context| Ok(cordis_core::EffectOutput::None))).unwrap();
+  anon_child.await_active().await.unwrap();
+  assert_eq!(parent.name(), "named-parent");
+  assert_eq!(anon_child.name(), "named-parent");
+}
+
+#[tokio::test]
+async fn two_phase_graceful_shutdown_drains_before_dispose_and_handles_timeouts_and_panics() {
+  struct SharedDb(&'static str);
+  cordis_core::impl_service!(SharedDb => "ci-shutdown-db");
+
+  let root = Context::new();
+  let _db = root.provide(Arc::new(SharedDb("live-db"))).unwrap();
+  let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+  // Removable drain hook should never execute once disposed.
+  let l_rem = Arc::clone(&log);
+  let d_rem = root
+    .on_drain_sync(move || {
+      l_rem.lock().unwrap().push("removed".to_owned());
+      Ok(())
+    })
+    .unwrap();
+  d_rem.dispose_sync().unwrap();
+
+  let l_root_drain = Arc::clone(&log);
+  let _ = root
+    .on_drain_sync(move || {
+      l_root_drain.lock().unwrap().push("root_drain".to_owned());
+      Ok(())
+    })
+    .unwrap();
+  let l_root_disp = Arc::clone(&log);
+  let _ = root
+    .on_dispose(move || {
+      l_root_disp.lock().unwrap().push("root_dispose".to_owned());
+      Ok(())
+    })
+    .unwrap();
+
+  let l_child = Arc::clone(&log);
+  let root_fiber = root.fiber().clone();
+  let child = root
+    .use_component(
+      cordis_core::Component::new(move |ctx: Context| {
+        let l1 = Arc::clone(&l_child);
+        let c1 = ctx.clone();
+        let rf1 = root_fiber.clone();
+        let _ = ctx.on_drain(move || async move {
+          assert!(c1.fiber().is_draining());
+          assert!(rf1.is_draining());
+          assert_eq!(c1.service::<SharedDb>()?.0, "live-db");
+          l1.lock().unwrap().push("child_drain_1".to_owned());
+          Ok(())
+        })?;
+        let l2 = Arc::clone(&l_child);
+        let c2 = ctx.clone();
+        let _ = ctx.on_drain(move || async move {
+          assert_eq!(c2.service::<SharedDb>()?.0, "live-db");
+          l2.lock().unwrap().push("child_drain_2".to_owned());
+          Ok(())
+        })?;
+        let l3 = Arc::clone(&l_child);
+        Ok(cordis_core::EffectOutput::sync(move || {
+          l3.lock().unwrap().push("child_dispose".to_owned());
+          Ok(())
+        }))
+      })
+      .with_inject([SharedDb::NAME]),
+    )
+    .unwrap();
+  child.await_active().await.unwrap();
+
+  assert!(!root.fiber().is_draining());
+  assert!(!child.is_draining());
+  root.shutdown().await.unwrap();
+  assert!(!root.fiber().is_draining(), "root draining flag resets after root shutdown");
+  assert!(child.is_disposed());
+  assert_eq!(*log.lock().unwrap(), vec!["child_drain_2", "child_drain_1", "root_drain", "child_dispose", "root_dispose"]);
+
+  // Panic in a drain hook is caught and still proceeds to Phase 2 disposal.
+  let root_panic = Context::new();
+  let disposed_after_panic = Arc::new(AtomicBool::new(false));
+  let dap = Arc::clone(&disposed_after_panic);
+  let child_panic = root_panic
+    .use_component(cordis_core::Component::new(move |ctx: Context| {
+      let _ = ctx.on_drain_sync(|| panic!("drain-boom"))?;
+      let dap2 = Arc::clone(&dap);
+      Ok(cordis_core::EffectOutput::sync(move || {
+        dap2.store(true, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  child_panic.await_active().await.unwrap();
+  let err = root_panic.shutdown().await.unwrap_err();
+  assert!(matches!(err, CoreError::Panic(ref message) if message.contains("drain-boom")), "unexpected error: {err:?}");
+  assert!(disposed_after_panic.load(Ordering::SeqCst), "Phase 2 dispose must still run after drain panic");
+  assert!(child_panic.is_disposed());
+
+  // Timeout in Phase 1 drain still proceeds to Phase 2 disposal (deterministic paused virtual clock).
+  tokio::time::pause();
+  let root_to = Context::new();
+  let disposed_after_timeout = Arc::new(AtomicBool::new(false));
+  let dat = Arc::clone(&disposed_after_timeout);
+  let child_to = root_to
+    .use_component(cordis_core::Component::new(move |ctx: Context| {
+      let _ = ctx.on_drain(|| async { std::future::pending::<Result<(), CoreError>>().await })?;
+      let dat2 = Arc::clone(&dat);
+      Ok(cordis_core::EffectOutput::sync(move || {
+        dat2.store(true, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  child_to.await_active().await.unwrap();
+  let to_err = root_to.shutdown_with_timeout(Some(std::time::Duration::from_millis(50))).await.unwrap_err();
+  assert!(matches!(to_err, CoreError::Timeout { ref phase, .. } if phase == "drain"), "unexpected error: {to_err:?}");
+  assert!(disposed_after_timeout.load(Ordering::SeqCst), "Phase 2 dispose must still run after drain timeout");
+  assert!(child_to.is_disposed());
+}
