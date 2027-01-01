@@ -1,17 +1,20 @@
-//! Unified pluggable [`Trigger`] trait, [`CustomTrigger`], and zero-dependency [`CalendarIntervalTrigger`] (WASM-compatible).
+//! Unified pluggable [`Trigger`] trait, [`CustomTrigger`], [`CalendarIntervalTrigger`], and [`DailyTimeIntervalTrigger`] (WASM-compatible).
+mod daily;
+
 #[cfg(feature = "cron-tz")]
 use crate::cron::CronError;
 use crate::cron::{SECS_PER_DAY, days_in_month_leap, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution, OffsetSegment};
 use crate::{civil_from_days, days_from_civil};
+pub use daily::{DailyIntervalUnit, DailyTimeIntervalTrigger, TimeOfDay};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
+pub(super) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 #[cfg(feature = "cron-tz")]
-const MAX_DST_SKIP_ITERATIONS: usize = 400;
+pub(super) const MAX_DST_SKIP_ITERATIONS: usize = 400;
 
 /// Snapshot of scheduler timing and execution history passed to [`Trigger::next_fire_ms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

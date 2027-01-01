@@ -17,6 +17,7 @@ mod allow_all_caps;
 #[cfg(not(target_arch = "wasm32"))]
 mod cron_serial_overlap;
 mod custom_trigger;
+mod daily_interval_trigger;
 mod exclusion_calendar;
 #[cfg(not(target_arch = "wasm32"))]
 mod fixed_delay;
