@@ -10,7 +10,17 @@ struct SubLoc {
 }
 
 fn matches_source(sub: &Subscriber, source: Option<EventSource>) -> bool {
-  source.is_none_or(|s| sub.using_poll == (s == EventSource::Poll))
+  match source {
+    None => true,
+    Some(EventSource::Native { follow_symlinks }) => !sub.using_poll && sub.follow_symlinks == follow_symlinks,
+    Some(EventSource::Poll { compare_contents, follow_symlinks }) => sub.using_poll && sub.compare_contents == compare_contents && sub.follow_symlinks == follow_symlinks,
+  }
+}
+
+enum BatchItem {
+  Ev(EventSource, notify::Result<Event>),
+  #[cfg(target_os = "linux")]
+  LinuxIgnored(bool, i32, u64),
 }
 
 fn is_os_watch_limit_err(err: &notify::Error) -> bool {
@@ -31,7 +41,7 @@ struct HubWorker {
   tx: mpsc::SyncSender<HubMsg>,
   overflow_flag: Arc<AtomicBool>,
   overflow_state: Arc<Mutex<OverflowState>>,
-  os_watches: Option<OsWatchTable>,
+  os_watches: [Option<OsWatchTable>; 2],
   poll_watches: PollWatchTable,
   by_root: FastHashMap<PathBuf, PathBucket>,
   by_id: FastHashMap<u64, SubLoc>,
@@ -53,7 +63,7 @@ impl HubWorker {
       tx,
       overflow_flag,
       overflow_state,
-      os_watches: None,
+      os_watches: [None, None],
       poll_watches,
       by_root: FastHashMap::default(),
       by_id: FastHashMap::default(),
@@ -67,22 +77,23 @@ impl HubWorker {
     }
   }
 
-  fn ensure_os_watches(&mut self) -> notify::Result<&mut OsWatchTable> {
-    if self.os_watches.is_none() {
-      let os = OsWatchTable::start(self.tx.clone(), Arc::clone(&self.overflow_flag), Arc::clone(&self.overflow_state), Arc::clone(&self.shutdown))?;
-      self.os_watches = Some(os);
+  fn ensure_os_watches(&mut self, follow_symlinks: bool) -> notify::Result<&mut OsWatchTable> {
+    let slot = &mut self.os_watches[usize::from(follow_symlinks)];
+    if slot.is_none() {
+      let os = OsWatchTable::start(self.tx.clone(), Arc::clone(&self.overflow_flag), Arc::clone(&self.overflow_state), Arc::clone(&self.shutdown), follow_symlinks)?;
+      *slot = Some(os);
     }
-    Ok(self.os_watches.as_mut().expect("os_watches initialized"))
+    Ok(slot.as_mut().expect("os_watches initialized"))
   }
 
-  fn remove_os_watch(&mut self, root: &Path, recursive: bool) {
-    let Some(os) = self.os_watches.as_mut() else { return };
+  fn remove_os_watch(&mut self, root: &Path, recursive: bool, follow_symlinks: bool) {
+    let Some(os) = self.os_watches[usize::from(follow_symlinks)].as_mut() else { return };
     if let Err(e) = os.remove(root, recursive) {
       let (code, msg) = (notify_err_code(&e.kind), e.to_string());
       let mut dead = Vec::new();
       if let Some(bucket) = self.by_root.get(root) {
         for sub in bucket.iter_all() {
-          if sub.using_poll {
+          if sub.using_poll || sub.follow_symlinks != follow_symlinks {
             continue;
           }
           if let Some(w) = sub.alive() {
@@ -134,18 +145,18 @@ impl HubWorker {
     } else {
       None
     };
-    let (using_poll, poll_interval_ms, compare_contents) = if let Some(sub) = removed {
-      let info = (sub.using_poll, sub.poll_interval_ms, sub.compare_contents);
+    let (using_poll, poll_interval_ms, compare_contents, follow_symlinks) = if let Some(sub) = removed {
+      let info = (sub.using_poll, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks);
       LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
       drop(sub);
       info
     } else {
-      (false, None, false)
+      (false, None, false, false)
     };
     if using_poll {
-      self.poll_watches.remove(&loc.root, loc.recursive, poll_interval_ms, compare_contents);
+      self.poll_watches.remove(&loc.root, loc.recursive, poll_interval_ms, compare_contents, follow_symlinks);
     } else {
-      self.remove_os_watch(&loc.root, loc.recursive);
+      self.remove_os_watch(&loc.root, loc.recursive, follow_symlinks);
     }
   }
 
@@ -175,17 +186,18 @@ impl HubWorker {
         continue;
       };
       let os_rec = sub.os_recursive();
+      let follow = sub.follow_symlinks;
       let reg_res = match sub.mode {
         WatchMode::Poll => {
           sub.using_poll = true;
-          self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents)
+          self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents, follow)
         }
-        WatchMode::Native => self.ensure_os_watches().and_then(|os| os.add(&sub.root, os_rec)),
-        WatchMode::Auto => match self.ensure_os_watches().and_then(|os| os.add(&sub.root, os_rec)) {
+        WatchMode::Native => self.ensure_os_watches(follow).and_then(|os| os.add(&sub.root, os_rec)),
+        WatchMode::Auto => match self.ensure_os_watches(follow).and_then(|os| os.add(&sub.root, os_rec)) {
           Ok(()) => Ok(()),
           Err(e) if is_os_watch_limit_err(&e) => {
             sub.using_poll = true;
-            self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents)
+            self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents, follow)
           }
           Err(e) => Err(e),
         },
@@ -201,13 +213,13 @@ impl HubWorker {
         sub.seed_slice(&w, &self.shutdown, SEED_SLICE_DIRS);
       }
       if self.shutdown.load(Ordering::Acquire) || w.is_closed() || sub.hub_released.load(Ordering::Acquire) {
-        let (root, using_poll, poll_interval_ms, compare_contents) = (sub.root.clone(), sub.using_poll, sub.poll_interval_ms, sub.compare_contents);
+        let (root, using_poll, poll_interval_ms, compare_contents, follow_symlinks) = (sub.root.clone(), sub.using_poll, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks);
         LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
         drop(sub);
         if using_poll {
-          self.poll_watches.remove(&root, os_rec, poll_interval_ms, compare_contents);
+          self.poll_watches.remove(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks);
         } else {
-          self.remove_os_watch(&root, os_rec);
+          self.remove_os_watch(&root, os_rec, follow_symlinks);
         }
         continue;
       }
@@ -330,8 +342,8 @@ impl HubWorker {
     self.prune_dead(dead);
   }
 
-  fn flush_nospc(&mut self) {
-    let Some(os) = self.os_watches.as_mut() else { return };
+  fn flush_nospc(&mut self, follow_symlinks: bool) {
+    let Some(os) = self.os_watches[usize::from(follow_symlinks)].as_mut() else { return };
     let paths = os.take_nospc_paths();
     if paths.is_empty() {
       return;
@@ -345,7 +357,7 @@ impl HubWorker {
           let slices: [&[Subscriber]; 2] = if depth <= 1 { [&bucket.direct, &bucket.recursive] } else { [&[], &bucket.recursive] };
           for slice in slices {
             for sub in slice {
-              if sub.using_poll || !seen.insert(sub.id) {
+              if sub.using_poll || sub.follow_symlinks != follow_symlinks || !seen.insert(sub.id) {
                 continue;
               }
               if sub.alive().is_some() {
@@ -369,18 +381,18 @@ impl HubWorker {
           dead.push(id);
           continue;
         };
-        if sub.using_poll {
+        if sub.using_poll || sub.follow_symlinks != follow_symlinks {
           continue;
         }
         (w, sub.mode, sub.poll_interval_ms, sub.compare_contents)
       };
       if mode == WatchMode::Auto {
-        match self.poll_watches.add(&root, os_rec, poll_interval_ms, compare_contents) {
+        match self.poll_watches.add(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks) {
           Ok(()) => {
             if let Some(sub) = self.by_root.get_mut(&root).and_then(|b| b.vec_mut(os_rec).get_mut(idx)) {
               sub.using_poll = true;
             }
-            self.remove_os_watch(&root, os_rec);
+            self.remove_os_watch(&root, os_rec, follow_symlinks);
             w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None });
           }
           Err(e) => w.emit_error(notify_err(e, w.url())),
@@ -420,11 +432,11 @@ impl HubWorker {
     if map_event_kind(&ev.kind).is_none() {
       return;
     }
-    if source == EventSource::Native {
-      if let Some(os) = self.os_watches.as_mut() {
+    if let EventSource::Native { follow_symlinks } = source {
+      if let Some(os) = self.os_watches[usize::from(follow_symlinks)].as_mut() {
         os.sync_linux_event(&ev);
       }
-      self.flush_nospc();
+      self.flush_nospc(follow_symlinks);
     }
     if matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(MK::Name(_))) {
       for p in &ev.paths {
@@ -434,7 +446,6 @@ impl HubWorker {
     type SubHandler<'a> = &'a mut dyn FnMut(&mut Subscriber, &mut CanonDirCache) -> Option<Result<(Option<Instant>, bool), ()>>;
     let ctx = DispatchCtx { kind: ev.kind, batch_gen: self.batch_gen, now, shutdown: &self.shutdown };
     let (mut dead, mut new_dues, mut new_seeds) = (Vec::new(), Vec::new(), Vec::new());
-    let expect_poll = source == EventSource::Poll;
     let mut dispatch_ancestors = |p: &Path, handle: SubHandler<'_>| -> bool {
       let mut cur: Option<&Path> = Some(p);
       let mut depth = 0usize;
@@ -446,7 +457,7 @@ impl HubWorker {
               if self.shutdown.load(Ordering::Acquire) {
                 return false;
               }
-              if sub.using_poll != expect_poll {
+              if !matches_source(sub, Some(source)) {
                 continue;
               }
               let Some(res) = handle(sub, &mut self.canon_dirs) else { continue };
@@ -501,23 +512,39 @@ impl HubWorker {
         break;
       }
       if overflow_flag.swap(false, Ordering::AcqRel) {
-        let state = std::mem::take(&mut *lock(overflow_state));
-        self.emit_overflow(&state);
+        let mut state = std::mem::take(&mut *lock(overflow_state));
+        #[cfg(target_os = "linux")]
+        for (follow, wd, epoch) in std::mem::take(&mut state.ignored_wds) {
+          if let Some(os) = self.os_watches[usize::from(follow)].as_mut() {
+            os.handle_linux_ignored(wd, epoch);
+          }
+        }
+        if state.global || !state.paths.is_empty() || !state.collapsed_dirs.is_empty() {
+          self.emit_overflow(&state);
+        }
         if self.shutdown.load(Ordering::Acquire) {
           break;
         }
       }
       let mut stepped_watch = 0usize;
-      let has_pending_watch = self.os_watches.as_ref().is_some_and(OsWatchTable::has_pending_watch);
-      let has_pending_unwatch = self.os_watches.as_ref().is_some_and(OsWatchTable::has_pending_unwatch);
-      let mut first = if has_pending_watch || has_pending_unwatch || !self.seeding_ids.is_empty() {
-        if has_pending_watch {
-          if let Some(os) = self.os_watches.as_mut() {
+      let pending_watch_slot = self.os_watches.iter().position(|os| os.as_ref().is_some_and(OsWatchTable::has_pending_watch));
+      let pending_unwatch_slot = self.os_watches.iter().position(|os| os.as_ref().is_some_and(OsWatchTable::has_pending_unwatch));
+      let decode_msg = |msg: HubMsg| -> Option<BatchItem> {
+        match msg {
+          HubMsg::Ev(src, res) => Some(BatchItem::Ev(src, res)),
+          #[cfg(target_os = "linux")]
+          HubMsg::LinuxIgnored { follow_symlinks, wd, epoch } => Some(BatchItem::LinuxIgnored(follow_symlinks, wd, epoch)),
+          HubMsg::Overflow | HubMsg::Wake => None,
+        }
+      };
+      let mut first = if pending_watch_slot.is_some() || pending_unwatch_slot.is_some() || !self.seeding_ids.is_empty() {
+        if let Some(slot) = pending_watch_slot {
+          if let Some(os) = self.os_watches[slot].as_mut() {
             stepped_watch = os.step_watch(WATCH_SLICE_DIRS);
           }
-          self.flush_nospc();
-        } else if has_pending_unwatch {
-          if let Some(os) = self.os_watches.as_mut() {
+          self.flush_nospc(slot != 0);
+        } else if let Some(slot) = pending_unwatch_slot {
+          if let Some(os) = self.os_watches[slot].as_mut() {
             os.step_unwatch(PRUNE_SLICE_DIRS);
           }
         } else {
@@ -525,20 +552,19 @@ impl HubWorker {
         }
         match rx.try_recv() {
           Err(TryRecvError::Disconnected) => break,
-          Ok(HubMsg::Ev(src, res)) => Some((src, res)),
-          Ok(HubMsg::Overflow | HubMsg::Wake) | Err(TryRecvError::Empty) => None,
+          Ok(msg) => decode_msg(msg),
+          Err(TryRecvError::Empty) => None,
         }
       } else {
         match self.next_due() {
           None => match rx.recv() {
             Err(_) => break,
-            Ok(HubMsg::Ev(src, res)) => Some((src, res)),
-            Ok(HubMsg::Overflow | HubMsg::Wake) => None,
+            Ok(msg) => decode_msg(msg),
           },
           Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Err(RecvTimeoutError::Disconnected) => break,
-            Ok(HubMsg::Ev(src, res)) => Some((src, res)),
-            Ok(HubMsg::Overflow | HubMsg::Wake) | Err(RecvTimeoutError::Timeout) => None,
+            Ok(msg) => decode_msg(msg),
+            Err(RecvTimeoutError::Timeout) => None,
           },
         }
       };
@@ -548,13 +574,13 @@ impl HubWorker {
       self.drain_control();
       let batch_now = Instant::now();
       self.batch_gen = self.batch_gen.wrapping_add(1);
-      if let Some(os) = self.os_watches.as_mut() {
+      for os in self.os_watches.iter_mut().flatten() {
         os.reset_watch_budget(WATCH_SLICE_DIRS.saturating_sub(stepped_watch));
       }
       for _ in 0..256 {
-        let Some((src, res)) = first.take().or_else(|| match rx.try_recv() {
-          Ok(HubMsg::Ev(s, r)) => Some((s, r)),
-          Ok(HubMsg::Overflow | HubMsg::Wake) | Err(TryRecvError::Empty) => None,
+        let Some(item) = first.take().or_else(|| match rx.try_recv() {
+          Ok(msg) => decode_msg(msg),
+          Err(TryRecvError::Empty) => None,
           Err(TryRecvError::Disconnected) => {
             self.shutdown.store(true, Ordering::Release);
             None
@@ -565,7 +591,15 @@ impl HubWorker {
         if self.shutdown.load(Ordering::Acquire) {
           break 'outer;
         }
-        self.handle(src, res, batch_now);
+        match item {
+          BatchItem::Ev(src, res) => self.handle(src, res, batch_now),
+          #[cfg(target_os = "linux")]
+          BatchItem::LinuxIgnored(follow, wd, epoch) => {
+            if let Some(os) = self.os_watches[usize::from(follow)].as_mut() {
+              os.handle_linux_ignored(wd, epoch);
+            }
+          }
+        }
       }
       if !self.shutdown.load(Ordering::Acquire) {
         self.flush_due(Instant::now());

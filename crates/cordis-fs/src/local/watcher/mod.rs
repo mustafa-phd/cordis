@@ -58,6 +58,8 @@ struct OverflowState {
   global: bool,
   paths: FastHashSet<PathBuf>,
   collapsed_dirs: FastHashSet<PathBuf>,
+  #[cfg(target_os = "linux")]
+  ignored_wds: Vec<(bool, i32, u64)>,
 }
 impl OverflowState {
   fn record(&mut self, dropped: notify::Result<Event>) {
@@ -161,12 +163,18 @@ fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bo
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EventSource {
-  Native,
-  Poll,
+  Native { follow_symlinks: bool },
+  Poll { compare_contents: bool, follow_symlinks: bool },
 }
 
 enum HubMsg {
   Ev(EventSource, notify::Result<Event>),
+  #[cfg(target_os = "linux")]
+  LinuxIgnored {
+    follow_symlinks: bool,
+    wd: i32,
+    epoch: u64,
+  },
   Overflow,
   Wake,
 }
@@ -354,6 +362,7 @@ struct Subscriber {
   mode: WatchMode,
   poll_interval_ms: Option<u64>,
   compare_contents: bool,
+  follow_symlinks: bool,
   using_poll: bool,
   target_file: Option<OsString>,
   filter: Option<CompiledWatchFilter>,
@@ -433,7 +442,15 @@ impl Subscriber {
         }
       } else {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        rd.flatten().filter_map(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()).then(|| e.path())).collect()
+        let follow = self.follow_symlinks;
+        rd.flatten()
+          .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            let path = e.path();
+            let is_dir = (ft.is_dir() && !ft.is_symlink()) || (follow && ft.is_symlink() && std::fs::canonicalize(&path).is_ok_and(|canon| canon.is_dir() && !path.starts_with(&canon)));
+            is_dir.then_some(path)
+          })
+          .collect()
       };
       for p in subdirs {
         if shutdown.load(Ordering::Acquire) || w.is_closed() || self.hub_released.load(Ordering::Acquire) || self.known_dirs.entries.len() >= MAX_KNOWN_DIRS {
@@ -618,7 +635,7 @@ pub(in crate::local) fn watch_path_with_root(
   let root = if conf.is_some() { base_dir.to_path_buf() } else { std::fs::canonicalize(base_dir).map_err(map_io)? };
   let opts = watcher.options();
   let (filter, debounce) = (opts.filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(opts.debounce_ms.unwrap_or(50)));
-  let (recursive, mode, poll_interval_ms, compare_contents) = (opts.recursive, opts.mode, opts.poll_interval_ms, opts.compare_contents);
+  let (recursive, mode, poll_interval_ms, compare_contents, follow_symlinks) = (opts.recursive, opts.mode, opts.poll_interval_ms, opts.compare_contents, opts.follow_symlinks);
   let known_dirs = KnownDirs { cap: if is_file { 0 } else { MAX_KNOWN_DIRS }, ..Default::default() };
   let sub = Subscriber {
     id: 0,
@@ -631,6 +648,7 @@ pub(in crate::local) fn watch_path_with_root(
     mode,
     poll_interval_ms,
     compare_contents,
+    follow_symlinks,
     using_poll: false,
     target_file,
     filter,
@@ -650,4 +668,7 @@ pub(in crate::local) fn watch_path_with_root(
 mod hub;
 mod os_watch;
 use hub::LocalWatchHub;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use os_watch::LinuxWdRegistryHarness;
 pub use os_watch::set_max_os_watches;

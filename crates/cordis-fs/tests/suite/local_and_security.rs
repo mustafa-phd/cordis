@@ -24,7 +24,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use url::Url;
 
-const W10: WatchOptions = WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, mode: cordis_fs::WatchMode::Auto, poll_interval_ms: None, compare_contents: false };
+const W10: WatchOptions =
+  WatchOptions { debounce_ms: Some(10), filter: None, recursive: true, mode: cordis_fs::WatchMode::Auto, poll_interval_ms: None, compare_contents: false, follow_symlinks: false };
 
 #[cfg(unix)]
 fn run_unprivileged_self_test(exact_test: &str) {
