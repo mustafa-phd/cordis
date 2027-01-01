@@ -521,6 +521,8 @@ mod native {
   #[derive(Debug)]
   struct PinnedServerCertVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
+    supported_algs: &'static [&'static dyn rustls::pki_types::SignatureVerificationAlgorithm],
     spki_pins: Vec<[u8; 32]>,
     leaf_pins: Vec<[u8; 32]>,
     scope: TlsPinScope,
@@ -531,7 +533,25 @@ mod native {
       pins.iter().fold(false, |acc, pin| acc | cordis_integrity::constant_time_eq_32(digest, pin))
     }
 
-    fn verify_pins(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> bool {
+    fn verify_chain_spki_pins(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], now: UnixTime) -> bool {
+      let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
+        return false;
+      };
+      let Ok(verified_path) = ee.verify_for_usage(self.supported_algs, &self.roots.roots, intermediates, now, webpki::KeyUsage::server_auth(), None, None) else {
+        return false;
+      };
+      let mut matched = false;
+      for cert in verified_path.intermediate_certificates() {
+        let spki_digest = sha256_bytes(cert.subject_public_key_info().as_ref());
+        matched |= Self::matches_any_pin(&spki_digest, &self.spki_pins);
+      }
+      let anchor_spki = webpki::spki_for_anchor(verified_path.anchor());
+      let anchor_digest = sha256_bytes(anchor_spki.as_ref());
+      matched |= Self::matches_any_pin(&anchor_digest, &self.spki_pins);
+      matched
+    }
+
+    fn verify_pins(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], now: UnixTime) -> bool {
       let mut matched = false;
       if !self.leaf_pins.is_empty() {
         let leaf_digest = sha256_bytes(end_entity.as_ref());
@@ -541,12 +561,8 @@ mod native {
         if let Ok(spki_digest) = cert_spki_sha256(end_entity.as_ref()) {
           matched |= Self::matches_any_pin(&spki_digest, &self.spki_pins);
         }
-        if self.scope == TlsPinScope::Chain {
-          for cert in intermediates {
-            if let Ok(spki_digest) = cert_spki_sha256(cert.as_ref()) {
-              matched |= Self::matches_any_pin(&spki_digest, &self.spki_pins);
-            }
-          }
+        if !matched && self.scope == TlsPinScope::Chain {
+          matched = self.verify_chain_spki_pins(end_entity, intermediates, now);
         }
       }
       matched
@@ -558,7 +574,11 @@ mod native {
       &self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
       let verified = self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
-      if self.verify_pins(end_entity, intermediates) { Ok(verified) } else { Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError))))) }
+      if self.verify_pins(end_entity, intermediates, now) {
+        Ok(verified)
+      } else {
+        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError)))))
+      }
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
@@ -689,8 +709,9 @@ mod native {
     let provider = pq_crypto_provider(tls.require_pq_kex);
     let base = ClientConfig::builder_with_provider(Arc::clone(&provider)).with_protocol_versions(versions).map_err(|e| ce("TLS protocol error", &e))?;
     let b = if tls.has_pins() {
-      let inner = WebPkiServerVerifier::builder_with_provider(roots, provider).build().map_err(|e| ce("TLS verifier error", &e))?;
-      let verifier = Arc::new(PinnedServerCertVerifier { inner, spki_pins: tls.spki_sha256_pins.clone(), leaf_pins: tls.leaf_cert_sha256_pins.clone(), scope: tls.pin_scope });
+      let supported_algs = provider.signature_verification_algorithms.all;
+      let inner = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider).build().map_err(|e| ce("TLS verifier error", &e))?;
+      let verifier = Arc::new(PinnedServerCertVerifier { inner, roots, supported_algs, spki_pins: tls.spki_sha256_pins.clone(), leaf_pins: tls.leaf_cert_sha256_pins.clone(), scope: tls.pin_scope });
       base.dangerous().with_custom_certificate_verifier(verifier)
     } else {
       base.with_root_certificates(roots)
