@@ -100,11 +100,13 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
     let mut uri_parts = ::http::uri::Parts::default();
     if let Some(scheme) = &req.scheme {
       uri_parts.scheme = Some(::http::uri::Scheme::try_from(scheme)?);
+    } else if req.authority.is_some() && !req.path_with_query.is_empty() {
+      uri_parts.scheme = Some(::http::uri::Scheme::HTTP);
     }
     if let Some(authority) = &req.authority {
       uri_parts.authority = Some(authority.parse().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")))?);
     }
-    if !(uri_parts.scheme.is_none() && uri_parts.authority.is_some() && req.path_with_query.is_empty()) {
+    if !(req.scheme.is_none() && uri_parts.authority.is_some() && req.path_with_query.is_empty()) {
       let pq = if req.path_with_query.is_empty() { "/" } else { req.path_with_query.as_str() };
       uri_parts.path_and_query = Some(pq.parse().map_err(|e| HttpError::Other(format!("invalid URI path/query: {e}")))?);
     }

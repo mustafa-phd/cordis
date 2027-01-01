@@ -1,5 +1,6 @@
 //! Ergonomic WASI HTTP (`wasi:http@0.2.0`) guest request/response wrappers, streaming bodies, traits, and macros.
 mod error;
+mod extract;
 #[cfg(feature = "http")]
 mod http_interop;
 mod router;
@@ -16,9 +17,10 @@ use core::{fmt, str::Utf8Error};
 use error::map_wit_error_code;
 use error::transport_err;
 pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAlertReceivedPayload};
+pub use extract::{ExtractError, FromRequest, Postcard};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
-pub use router::{Params, Router};
+pub use router::{Next, Params, Router};
 use serde::{Serialize, de::DeserializeOwned};
 #[doc(hidden)]
 pub use transport::__wait_all_with;
@@ -206,22 +208,15 @@ impl<B> Request<B> {
   }
   /// Returns all percent-decoded `(key, value)` query parameters (`+` decoded as space).
   pub fn query_params(&self) -> Vec<(String, String)> {
-    let Some(raw) = self.query() else {
-      return Vec::new();
-    };
-    let raw = raw.split('#').next().unwrap_or(raw);
-    raw
-      .split('&')
-      .filter(|pair| !pair.is_empty())
-      .map(|pair| match pair.split_once('=') {
-        Some((k, v)) => (router::percent_decode(k, true), router::percent_decode(v, true)),
-        None => (router::percent_decode(pair, true), String::new()),
-      })
-      .collect()
+    self.query_pairs().map(|(k, v)| (router::percent_decode(k, true), router::percent_decode(v, true))).collect()
   }
   /// Returns the first percent-decoded query parameter value matching `key`.
   pub fn query_param(&self, key: &str) -> Option<String> {
-    self.query_params().into_iter().find_map(|(k, v)| (k == key).then_some(v))
+    self.query_pairs().find_map(|(k, v)| (router::percent_decode(k, true) == key).then(|| router::percent_decode(v, true)))
+  }
+  fn query_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+    let raw = self.query().map_or("", |q| q.split('#').next().unwrap_or(q));
+    raw.split('&').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap_or((pair, "")))
   }
   pub fn scheme_ref(&self) -> Option<&Scheme> {
     self.scheme.as_ref()
@@ -258,6 +253,11 @@ impl Request {
   }
   pub fn body_postcard<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, HttpError> {
     Ok(self.body_with_ct(POSTCARD_CONTENT_TYPE, encode(value)?))
+  }
+  /// Extracts a typed value implementing [`FromRequest`] from this request and matched [`Params`].
+  #[inline]
+  pub fn extract<T: FromRequest>(&self, params: &Params) -> Result<T, T::Error> {
+    T::from_request(self, params)
   }
   impl_method_constructors!(get => Get, head => Head, post => Post, put => Put, patch => Patch, delete => Delete, options => Options);
   impl_http_body_methods!(text, postcard, json);
@@ -336,6 +336,12 @@ pub trait IntoResponse {
 /// response bodies so sensitive internal details are not exposed to callers.
 pub trait IntoErrorResponse {
   fn into_error_response(self) -> Response;
+}
+impl IntoErrorResponse for Response {
+  #[inline]
+  fn into_error_response(self) -> Response {
+    self
+  }
 }
 macro_rules! impl_into_response {
   ($($ty:ty => |$v:ident| $body:expr;)*) => { $(impl IntoResponse for $ty { #[inline] fn into_response(self) -> Response { let $v = self; $body } })* };
