@@ -1017,3 +1017,94 @@ async fn unconfined_watch_follow_symlinks_cycle_does_not_starve_real_dir_classif
 
   wh.dispose();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_follow_symlinks_sibling_cycle_is_bounded_without_amplification() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-sibling-cycle");
+  dir.mkdir("confined/watched");
+  dir.mkdir("confined/cycle");
+  // Sibling symlink entering a cycle with two self-links (would trigger O(2^39) traversal
+  // and 40x phantom cyclic events without canonical-dir visited tracking).
+  dir.symlink(std::path::Path::new("../cycle"), "confined/watched/enter");
+  dir.symlink(std::path::Path::new("../cycle"), "confined/cycle/loop1");
+  dir.symlink(std::path::Path::new("../cycle"), "confined/cycle/loop2");
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/watched/"), opts).await;
+
+  dir.write("confined/cycle/one.txt", "hello");
+  let mut one_count = 0usize;
+  let mut phantom_cycle_events = Vec::new();
+  let got_one = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      let s = e.url.as_str();
+      if s.contains("/loop1") || s.contains("/loop2") {
+        phantom_cycle_events.push(s.to_owned());
+      }
+      if e.kind == WatchEventKind::Create && s.ends_with("/watched/enter/one.txt") {
+        one_count += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/enter/one.txt"),
+  )
+  .await;
+  assert!(got_one.is_some(), "expected Create event for /watched/enter/one.txt");
+
+  // Write a fence file to flush any remaining events from the poll tick containing one.txt.
+  dir.write("confined/watched/fence.txt", "done");
+  let got_fence = next_matching_event(
+    &mut wh.rx,
+    Duration::from_secs(5),
+    |e| {
+      let s = e.url.as_str();
+      if s.contains("/loop1") || s.contains("/loop2") {
+        phantom_cycle_events.push(s.to_owned());
+      }
+      if e.kind == WatchEventKind::Create && s.ends_with("/watched/enter/one.txt") {
+        one_count += 1;
+      }
+    },
+    |e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/watched/fence.txt"),
+  )
+  .await;
+  assert!(got_fence.is_some(), "expected Create event for /watched/fence.txt");
+  assert_eq!(one_count, 1, "expected exactly 1 event for one.txt without cyclic amplification");
+  assert!(phantom_cycle_events.is_empty(), "must not emit phantom cyclic events: {phantom_cycle_events:?}");
+
+  wh.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after cycle test", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_native_follow_symlinks_tracks_writes_in_renamed_directory() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-native-rename-dir");
+  dir.mkdir("confined/a/sub");
+
+  let fs = confined_local_fs(&dir.url("confined/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Native, follow_symlinks: true, ..Default::default() };
+
+  let mut wh = WatchHarness::start_exclusive(&fs, &dir.url("confined/"), opts).await;
+
+  std::fs::rename(dir.join("confined/a"), dir.join("confined/b")).unwrap();
+  wh.expect_dir_rename("/confined/a/", "/confined/b/").await;
+
+  // Writes directly inside the renamed directory and its nested subdir must deliver events.
+  dir.write("confined/b/after.txt", "renamed");
+  wh.expect(WatchEventKind::Create, "/confined/b/after.txt").await;
+
+  dir.write("confined/b/sub/nested.txt", "nested");
+  wh.expect(WatchEventKind::Create, "/confined/b/sub/nested.txt").await;
+
+  wh.dispose();
+}
