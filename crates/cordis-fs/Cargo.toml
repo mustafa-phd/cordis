@@ -17,7 +17,6 @@ cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 fast-glob = { workspace = true }
 futures-util = { workspace = true, features = ["io"] }
-percent-encoding = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 

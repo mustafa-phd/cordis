@@ -112,6 +112,8 @@ pub enum KeygenRole {
   Checkpoint,
   Root,
   Witness,
+  Timestamp,
+  Snapshot,
 }
 impl_cli_enum!(
   KeygenRole,
@@ -121,7 +123,9 @@ impl_cli_enum!(
     (WasmPlugin, "wasm-plugin", ["wasm-plugin"]),
     (Checkpoint, "checkpoint", ["checkpoint"]),
     (Root, "root", ["root"]),
-    (Witness, "witness", ["witness"])
+    (Witness, "witness", ["witness"]),
+    (Timestamp, "timestamp", ["timestamp"]),
+    (Snapshot, "snapshot", ["snapshot"])
   ]
 );
 #[derive(Debug, Clone, PartialEq)]

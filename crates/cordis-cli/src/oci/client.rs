@@ -27,7 +27,7 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
 fn oci_manifest_sidecar_path(wasm_path: &Path) -> PathBuf {
-  PathBuf::from(format!("{}.postcard", wasm_path.display()))
+  cordis_integrity::sidecar_path_for(wasm_path, "postcard")
 }
 
 const MAX_OCI_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
@@ -217,20 +217,24 @@ impl OciClient {
     self.base_url.origin() == target.origin()
   }
 
+  fn validate_remote_url(&self, url: &Url, kind: &str) -> Result<(), String> {
+    if self.base_url.scheme() == "https" && url.scheme() != "https" {
+      return Err(format!("refusing non-HTTPS {kind} `{url}` for HTTPS registry `{}`", self.base_url));
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+      return Err(format!("unsupported {kind} scheme `{}` in `{url}`", url.scheme()));
+    }
+    if is_loopback_url(url) && !self.is_same_origin(url) {
+      return Err(format!("refusing non-same-origin loopback {kind} `{url}` for registry `{}`", self.base_url));
+    }
+    Ok(())
+  }
+
   fn validate_realm_url(&self, token_url: &Url) -> Result<(), String> {
     if token_url.host_str().is_none() {
       return Err(format!("invalid Bearer realm `{token_url}`: missing host"));
     }
-    if self.base_url.scheme() == "https" && token_url.scheme() != "https" {
-      return Err(format!("refusing non-HTTPS Bearer realm `{token_url}` for HTTPS registry `{}`", self.base_url));
-    }
-    if !matches!(token_url.scheme(), "http" | "https") {
-      return Err(format!("unsupported Bearer realm scheme `{}` in `{token_url}`", token_url.scheme()));
-    }
-    if is_loopback_url(token_url) && !self.is_same_origin(token_url) {
-      return Err(format!("refusing non-same-origin loopback Bearer realm `{token_url}` for registry `{}`", self.base_url));
-    }
-    Ok(())
+    self.validate_remote_url(token_url, "Bearer realm")
   }
 
   fn is_trusted_auth_realm(&self, token_url: &Url) -> bool {
@@ -245,16 +249,7 @@ impl OciClient {
   }
 
   fn validate_upload_url(&self, url: &Url) -> Result<(), String> {
-    if self.base_url.scheme() == "https" && url.scheme() != "https" {
-      return Err(format!("refusing non-HTTPS OCI upload Location `{url}` for HTTPS registry `{}`", self.base_url));
-    }
-    if !matches!(url.scheme(), "http" | "https") {
-      return Err(format!("unsupported OCI upload Location scheme `{}` in `{url}`", url.scheme()));
-    }
-    if is_loopback_url(url) && !self.is_same_origin(url) {
-      return Err(format!("refusing non-same-origin loopback OCI upload Location `{url}` for registry `{}`", self.base_url));
-    }
-    Ok(())
+    self.validate_remote_url(url, "OCI upload Location")
   }
 
   fn basic_auth_header(&self) -> Option<String> {
@@ -608,9 +603,7 @@ fn discover_manifest_sidecar(explicit: Option<&str>, base_dir: &Path, wasm_path:
   if let Some(found) = find_wasm_sidecar_manifest(wasm_path) {
     return Some(found);
   }
-  let mut legacy = wasm_path.as_os_str().to_os_string();
-  legacy.push(".manifest.bin");
-  let legacy_path = PathBuf::from(legacy);
+  let legacy_path = cordis_integrity::sidecar_path_for(wasm_path, "manifest.bin");
   legacy_path.is_file().then_some(legacy_path)
 }
 
@@ -646,17 +639,18 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
 
       let sig_path = discover_optional_file(sig_opt.as_deref(), &base_for_read, &[wasm_signature_sidecar_path(&wasm_path)]);
       let manifest_path = discover_manifest_sidecar(manifest_opt.as_deref(), &base_for_read, &wasm_path);
-      let mut prov_alt_os = wasm_path.as_os_str().to_os_string();
-      prov_alt_os.push(".provenance.json");
-      let prov_path = discover_optional_file(prov_opt.as_deref(), &base_for_read, &[wasm_provenance_sidecar_path(&wasm_path), PathBuf::from(prov_alt_os)]);
+      let prov_path = discover_optional_file(prov_opt.as_deref(), &base_for_read, &[wasm_provenance_sidecar_path(&wasm_path), cordis_integrity::sidecar_path_for(&wasm_path, "provenance.json")]);
 
       let mut layers = vec![PreparedLayer { media_type: OCI_WASM_LAYER_MEDIA_TYPE, digest: wasm_digest.clone(), body: RequestBody::from(wasm_bytes), len: wasm_len }];
       let mut sidecars = Vec::new();
+      let mut push_sidecar = |media_type: &'static str, label: &str, bytes: Vec<u8>| {
+        let len = bytes.len();
+        layers.push(PreparedLayer { media_type, digest: sha256_digest(&bytes), body: RequestBody::from(bytes), len });
+        sidecars.push(label.to_owned());
+      };
       if let Some(p) = sig_path {
         let b = read_bounded_bytes(&p, MAX_SIGNATURE_FILE_BYTES).map_err(|e| format!("failed to read signature `{}`: {e}", p.display()))?;
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_SIG_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("signature".to_owned());
+        push_sidecar(OCI_SIG_LAYER_MEDIA_TYPE, "signature", b);
       }
       if let Some(p) = manifest_path {
         let manifest = load_wasm_manifest_file(&p)?;
@@ -664,15 +658,11 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
         if b.len() > MAX_MANIFEST_FILE_BYTES {
           return Err(format!("encoded manifest `{}` exceeds limit of {MAX_MANIFEST_FILE_BYTES} bytes", p.display()));
         }
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_MANIFEST_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("manifest".to_owned());
+        push_sidecar(OCI_MANIFEST_LAYER_MEDIA_TYPE, "manifest", b);
       }
       if let Some(p) = prov_path {
         let b = read_bounded_bytes(&p, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("failed to read provenance `{}`: {e}", p.display()))?;
-        let len = b.len();
-        layers.push(PreparedLayer { media_type: OCI_PROVENANCE_LAYER_MEDIA_TYPE, digest: sha256_digest(&b), body: RequestBody::from(b), len });
-        sidecars.push("provenance".to_owned());
+        push_sidecar(OCI_PROVENANCE_LAYER_MEDIA_TYPE, "provenance", b);
       }
       Ok(PreparedPush { wasm_digest, wasm_len, layers, sidecars })
     },

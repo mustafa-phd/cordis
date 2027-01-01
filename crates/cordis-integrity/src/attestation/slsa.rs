@@ -318,7 +318,7 @@ impl InTotoStatement<SlsaProvenanceV1> {
   }
 }
 
-pub(super) fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&str, Vec<&ResourceDescriptor>> {
+fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> FxHashMap<&str, Vec<&ResourceDescriptor>> {
   let mut by_uri: FxHashMap<&str, Vec<&ResourceDescriptor>> = FxHashMap::default();
   for desc in descriptors {
     if let Some(uri) = desc.uri.as_deref() {
@@ -328,7 +328,7 @@ pub(super) fn index_descriptors_by_uri(descriptors: &[ResourceDescriptor]) -> Fx
   by_uri
 }
 
-pub(super) fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescriptor>>, required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
+fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescriptor>>, required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
   for (uri, expected_digests) in required {
     if expected_digests.is_empty() {
       return Err(IntegrityError::PolicyViolation(format!("SLSA policy dependency {uri:?} requires at least one pinned digest")));
@@ -348,6 +348,14 @@ pub(super) fn verify_pinned_digests(by_uri: &FxHashMap<&str, Vec<&ResourceDescri
     if !matched {
       return Err(IntegrityError::PolicyViolation(format!("SLSA {field_name} digest mismatch for URI {uri:?}")));
     }
+  }
+  Ok(())
+}
+
+pub(super) fn verify_optional_pinned_digests(descriptors: &[ResourceDescriptor], required: &BTreeMap<String, BTreeMap<String, String>>, field_name: &str) -> Result<(), IntegrityError> {
+  if !required.is_empty() {
+    let by_uri = index_descriptors_by_uri(descriptors);
+    verify_pinned_digests(&by_uri, required, field_name)?;
   }
   Ok(())
 }
@@ -406,14 +414,8 @@ impl SlsaProvenancePolicy {
       }
       verify_pinned_digests(&deps_by_uri, &self.required_dependency_digests, "resolvedDependencies")?;
     }
-    if !self.required_builder_dependencies.is_empty() {
-      let builder_deps_by_uri = index_descriptors_by_uri(&provenance.run_details.builder.builder_dependencies);
-      verify_pinned_digests(&builder_deps_by_uri, &self.required_builder_dependencies, "builderDependencies")?;
-    }
-    if !self.required_byproducts.is_empty() {
-      let byproducts_by_uri = index_descriptors_by_uri(&provenance.run_details.byproducts);
-      verify_pinned_digests(&byproducts_by_uri, &self.required_byproducts, "byproducts")?;
-    }
+    verify_optional_pinned_digests(&provenance.run_details.builder.builder_dependencies, &self.required_builder_dependencies, "builderDependencies")?;
+    verify_optional_pinned_digests(&provenance.run_details.byproducts, &self.required_byproducts, "byproducts")?;
     for (key, expected) in &self.required_external_parameters {
       if provenance.build_definition.external_parameters.get(key) != Some(expected) {
         return Err(IntegrityError::PolicyViolation(format!("SLSA externalParameters[{key:?}] does not match policy")));

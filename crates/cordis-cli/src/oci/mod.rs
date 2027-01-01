@@ -208,7 +208,7 @@ pub fn normalize_registry_key(raw: &str) -> String {
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-  cordis_integrity::sha256_bytes(data)
+  cordis_http::security::cert_sha256(data)
 }
 
 pub fn sha256_digest(data: &[u8]) -> String {

@@ -360,7 +360,7 @@ const DEV_O: &[OptSpec] = &[
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
-  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational", "witness"]),
+  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational", "witness", "timestamp", "snapshot"]),
   OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
   OptSpec::fl("encrypt", None, "Encrypt secret key at rest (Argon2id + ChaCha20-Poly1305)"),
   PW_STDIN,
@@ -374,7 +374,7 @@ const KEY_PUBLIC_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, OUT, KEY_FORCE, JS, H
 const KEY_PASSWD_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, NEW_PW_STDIN, OUT, KEY_FORCE, JS, H];
 const KEY_O: &[OptSpec] = KEY_PASSWD_O;
 const TR_PK: OptSpec = OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path");
-const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, operational, all)");
+const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, timestamp, snapshot, operational, all)");
 const TR_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)");
 const TR_KEXP: OptSpec = OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)");
 const TR_SIGNER: OptSpec = OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name");

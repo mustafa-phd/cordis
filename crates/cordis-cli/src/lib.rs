@@ -64,6 +64,7 @@ pub const CANONICAL_WASI_CLOUD_WIT_FILES: &[(&str, &str)] = &[
   ("deps/otel-rc2/metrics.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/metrics.wit")),
   ("deps/otel-rc2/tracing.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/tracing.wit")),
   ("deps/otel-rc2/types.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/otel-rc2/types.wit")),
+  ("deps/secrets-draft/world.wit", include_str!("../../cordis-package-wasm/wit/wasi-cloud/deps/secrets-draft/world.wit")),
 ];
 pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin, wasi-http, wasi-cloud, wasi-messaging-handler";
 pub const SUPPORTED_PLUGIN_LANGS: &str = "rust, c, cpp, go, js, python, ts";

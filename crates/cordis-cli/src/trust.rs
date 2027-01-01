@@ -20,8 +20,15 @@ pub(crate) fn now_unix_secs(at_method: &'static str) -> Result<u64, String> {
 }
 
 fn role_names(roles: KeyRoles) -> Vec<String> {
-  let mut out = Vec::with_capacity(4);
-  for (flag, name) in [(KeyRoles::ROOT, "ROOT"), (KeyRoles::CHECKPOINT, "CHECKPOINT"), (KeyRoles::WASM_PLUGIN, "WASM_PLUGIN"), (KeyRoles::WITNESS, "WITNESS")] {
+  let mut out = Vec::with_capacity(6);
+  for (flag, name) in [
+    (KeyRoles::ROOT, "ROOT"),
+    (KeyRoles::CHECKPOINT, "CHECKPOINT"),
+    (KeyRoles::WASM_PLUGIN, "WASM_PLUGIN"),
+    (KeyRoles::WITNESS, "WITNESS"),
+    (KeyRoles::TIMESTAMP, "TIMESTAMP"),
+    (KeyRoles::SNAPSHOT, "SNAPSHOT"),
+  ] {
     if roles.contains(flag) {
       out.push(name.to_owned());
     }
@@ -41,9 +48,11 @@ pub fn parse_key_roles(raw: &str) -> Result<KeyRoles, String> {
       "checkpoint" => KeyRoles::CHECKPOINT,
       "wasm-plugin" | "wasm_plugin" => KeyRoles::WASM_PLUGIN,
       "witness" => KeyRoles::WITNESS,
+      "timestamp" => KeyRoles::TIMESTAMP,
+      "snapshot" => KeyRoles::SNAPSHOT,
       "operational" => KeyRoles::OPERATIONAL,
       "all" => KeyRoles::ALL,
-      other => return Err(format!("unsupported trust key role `{other}` (expected one of: root, checkpoint, wasm-plugin, witness, operational, all)")),
+      other => return Err(format!("unsupported trust key role `{other}` (expected one of: root, checkpoint, wasm-plugin, witness, timestamp, snapshot, operational, all)")),
     };
     roles |= flag;
   }
