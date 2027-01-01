@@ -17,6 +17,7 @@ macro_rules! impl_apply_timezone_options {
   };
 }
 
+mod composite;
 mod daily;
 
 #[cfg(feature = "cron-tz")]
@@ -25,6 +26,7 @@ use crate::cron::{SECS_PER_DAY, days_in_month_leap, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution, OffsetSegment};
 use crate::{civil_from_days, days_from_civil};
+pub use composite::{AndTrigger, DEFAULT_AND_TRIGGER_MAX_STEPS, OrTrigger};
 pub use daily::{DailyIntervalUnit, DailyTimeIntervalTrigger, TimeOfDay};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};

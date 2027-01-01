@@ -1212,4 +1212,152 @@ mod tz_native {
     assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
     root.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test(start_paused = true)]
+  async fn composite_triggers_propagate_timezone_and_dst_policy() {
+    use cordis_timer::{AndTrigger, CronSchedule, OrTrigger};
+
+    let (root, timer) = (Context::new(), TimerService);
+    let ny = CronTimeZone::parse("America/New_York").unwrap();
+
+    // 2030 America/New_York spring-forward: Sunday 2030-03-10 02:00 EST -> 03:00 EDT (07:00 UTC).
+    // Cron at 02:30 local time + CalendarIntervalTrigger at 2030-03-09 02:30 EST (07:30 UTC).
+    let cron = CronSchedule::parse("0 30 2 * * *").unwrap();
+    let cal = CalendarIntervalTrigger::days(utc_ms(2030, 3, 9, 7, 30, 0), 1);
+
+    let or_trig = OrTrigger::new([cron.clone().into_custom(), cal.clone().into_custom()]);
+    let or_handle = timer
+      .schedule_in(
+        &root,
+        TimerSchedule::Custom(or_trig.into_custom()),
+        JobOptions::new().with_start_at_ms(utc_ms(2030, 3, 9, 0, 0, 0)).with_timezone(ny.clone()).with_dst_policy(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First)),
+        || async {},
+      )
+      .unwrap();
+    let or_next = or_handle.next_runs(3);
+    // 2030-03-10 02:30 is skipped in America/New_York under DstGapPolicy::Skip -> 2030-03-11 02:30 EDT = 06:30 UTC.
+    assert_eq!(or_next, vec![utc_ms(2030, 3, 9, 7, 30, 0), utc_ms(2030, 3, 11, 6, 30, 0), utc_ms(2030, 3, 12, 6, 30, 0)]);
+
+    let and_trig = AndTrigger::new([cron.into_custom(), cal.into_custom()]);
+    let and_handle = timer
+      .schedule_in(&root, TimerSchedule::Custom(and_trig.into_custom()), JobOptions::new().with_timezone(ny).with_dst_policy(DstPolicy::new(DstGapPolicy::Skip, DstFoldPolicy::First)), || async {})
+      .unwrap();
+    assert_eq!(and_handle.next_runs(3), vec![utc_ms(2030, 3, 9, 7, 30, 0), utc_ms(2030, 3, 11, 6, 30, 0), utc_ms(2030, 3, 12, 6, 30, 0)]);
+
+    or_handle.cancel();
+    and_handle.cancel();
+    assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+    root.fiber().dispose().await.unwrap();
+  }
+}
+
+#[test]
+fn cron_schedule_trigger_parity_and_or_and_composites() {
+  use cordis_timer::{AndTrigger, CronSchedule, DEFAULT_AND_TRIGGER_MAX_STEPS, DailyIntervalUnit, DailyTimeIntervalTrigger, OrTrigger, TimeOfDay};
+
+  // 1. CronSchedule implements Trigger and matches next_utc_millis_after identically.
+  let cron = CronSchedule::parse("0 */15 * * * *").unwrap();
+  let t0 = utc_ms(2026, 6, 1, 10, 0, 0);
+  let custom_cron = CustomTrigger::new(cron.clone());
+  let mut cursor = t0;
+  let mut last = None;
+  for _ in 0..5 {
+    let expected = cron.next_utc_millis_after(cursor).unwrap();
+    let got = custom_cron.as_trigger().next_fire_ms(&TriggerContext { last_scheduled_ms: last, ..TriggerContext::initial(cursor) }).unwrap();
+    assert_eq!(got, expected);
+    cursor = got;
+    last = Some(got);
+  }
+
+  // 2. OrTrigger computes earliest next fire across heterogeneous triggers and stops only when all exhaust.
+  let every_2m = CronSchedule::parse("0 */2 * * * *").unwrap().into_custom();
+  let every_3m = CronSchedule::parse("0 */3 * * * *").unwrap().into_custom();
+  let one_shot = CustomTrigger::from_fn(move |ctx| {
+    let target = t0 + 30_000;
+    if ctx.last_scheduled_ms.is_some_and(|l| l >= target) { None } else { Some(target) }
+  });
+  let or = OrTrigger::new([every_2m.clone(), every_3m.clone(), one_shot]);
+  assert_eq!(or.triggers().len(), 3);
+  let mut or_seq = Vec::new();
+  let mut or_last = None;
+  for _ in 0..5 {
+    let next = or.next_fire_ms(&TriggerContext { last_scheduled_ms: or_last, ..TriggerContext::initial(t0) }).unwrap();
+    or_seq.push(next - t0);
+    or_last = Some(next);
+  }
+  assert_eq!(or_seq, vec![30_000, 120_000, 180_000, 240_000, 360_000]);
+
+  // Empty or all-exhausted OrTrigger returns None.
+  assert_eq!(OrTrigger::new([]).next_fire_ms(&TriggerContext::initial(t0)), None);
+  let exhausted = CustomTrigger::from_fn(|_| None);
+  assert_eq!(OrTrigger::new([exhausted.clone()]).next_fire_ms(&TriggerContext::initial(t0)), None);
+
+  // 3. AndTrigger intersects triggers (every 2m AND every 3m => every 6m).
+  let and = AndTrigger::new([every_2m.clone(), every_3m.clone()]);
+  assert_eq!(and.max_steps(), DEFAULT_AND_TRIGGER_MAX_STEPS);
+  assert_eq!(and.triggers().len(), 2);
+  let mut and_seq = Vec::new();
+  let mut and_last = None;
+  for _ in 0..3 {
+    let next = and.next_fire_ms(&TriggerContext { last_scheduled_ms: and_last, ..TriggerContext::initial(t0) }).unwrap();
+    and_seq.push(next - t0);
+    and_last = Some(next);
+  }
+  assert_eq!(and_seq, vec![360_000, 720_000, 1_080_000]);
+
+  // AndTrigger with disjoint schedules terminates cleanly with None via bounded step cap.
+  let at_sec_0 = CronSchedule::parse("0 * * * * *").unwrap().into_custom();
+  let at_sec_30 = CronSchedule::parse("30 * * * * *").unwrap().into_custom();
+  let disjoint = AndTrigger::new([at_sec_0, at_sec_30]).with_max_steps(32);
+  assert_eq!(disjoint.max_steps(), 32);
+  assert_eq!(disjoint.next_fire_ms(&TriggerContext::initial(t0)), None);
+  assert_eq!(AndTrigger::new([]).next_fire_ms(&TriggerContext::initial(t0)), None);
+  assert_eq!(AndTrigger::new([every_2m.clone(), exhausted]).next_fire_ms(&TriggerContext::initial(t0)), None);
+
+  // 4. Nested composite: (every 2m OR every 3m) AND DailyTimeIntervalTrigger (every 1m in 10:00..=10:05).
+  let daily = DailyTimeIntervalTrigger::new(TimeOfDay::new(10, 0, 0).unwrap(), TimeOfDay::new(10, 5, 0).unwrap(), 1, DailyIntervalUnit::Minute).unwrap().into_custom();
+  let nested = AndTrigger::new([OrTrigger::new([every_2m, every_3m]).into_custom(), daily]);
+  let mut nested_seq = Vec::new();
+  let mut n_last = None;
+  for _ in 0..3 {
+    let next = nested.next_fire_ms(&TriggerContext { last_scheduled_ms: n_last, ..TriggerContext::initial(t0) }).unwrap();
+    nested_seq.push(next - t0);
+    n_last = Some(next);
+  }
+  assert_eq!(nested_seq, vec![120_000, 180_000, 240_000]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(start_paused = true)]
+async fn composite_trigger_single_job_enforces_shared_overlap_max_runs_and_exclusion() {
+  use cordis_core::Context;
+  use cordis_timer::{DrainOutcome, JobOptions, OrTrigger, OverlapPolicy, TimerSchedule, TimerService};
+  use std::time::Duration;
+
+  let (root, timer) = (Context::new(), TimerService);
+  let runs = Arc::new(AtomicU64::new(0));
+  let r = Arc::clone(&runs);
+
+  let step_100 = CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 100, |l| l + 100)));
+  let step_150 = CustomTrigger::from_fn(|ctx| Some(ctx.last_scheduled_ms.map_or(ctx.now_ms + 150, |l| l + 150)));
+  let combined = OrTrigger::new([step_100, step_150]);
+
+  let handle = timer
+    .schedule_in(&root, TimerSchedule::Custom(combined.into_custom()), JobOptions::new().with_name("composite-shared").with_overlap(OverlapPolicy::Skip).with_max_runs(3), move || {
+      let r = Arc::clone(&r);
+      async move {
+        r.fetch_add(1, Ordering::SeqCst);
+      }
+    })
+    .unwrap();
+
+  for _ in 0..6 {
+    tokio::time::advance(Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(timer.drain(Some(Duration::from_secs(1))).await, DrainOutcome::Idle);
+  assert_eq!(runs.load(Ordering::SeqCst), 3);
+  assert!(!handle.is_active());
+  assert!(!handle.is_cancelled());
+  root.fiber().dispose().await.unwrap();
 }

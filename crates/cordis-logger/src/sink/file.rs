@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::native::{ConsoleBackend, FILE_WRITE_BUF_CAP, Sink};
 use super::{ErrorSlot, Exporter, ExporterConfig, RotationPolicy};
@@ -17,7 +18,33 @@ use cordis_integrity::ascii::DEC_DIGITS_LUT;
 fn invalid(msg: &str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
-type CachedArchive = ([u8; 16], u64, OsString);
+struct CachedArchive {
+  stamp: [u8; 16],
+  seq: u64,
+  name: OsString,
+  bytes: u64,
+  ts_ms: u64,
+}
+fn parse_digits(b: &[u8]) -> Option<u32> {
+  let mut v = 0u32;
+  for &c in b {
+    v = v * 10 + u32::from(c.checked_sub(b'0')?);
+  }
+  Some(v)
+}
+fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
+  let (y, m, d) = (i64::from(parse_digits(&sb[0..4])?), parse_digits(&sb[5..7])?, parse_digits(&sb[8..10])?);
+  if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    return None;
+  }
+  let hour = if sb.len() >= 13 { parse_digits(&sb[11..13])? } else { 0 };
+  let min = if sb.len() >= 16 { parse_digits(&sb[14..16])? } else { 0 };
+  if hour >= 24 || min >= 60 {
+    return None;
+  }
+  let secs = cordis_integrity::days_from_civil(y, m, d).checked_mul(86_400)?.checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60)?;
+  u64::try_from(secs).ok()?.checked_mul(1_000)
+}
 fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Vec<(CachedArchive, bool)>, bool)> {
   let (mut out, mut truncated) = (Vec::new(), false);
   for (idx, entry) in dir.entries()?.take(max_entries.saturating_add(1)).enumerate() {
@@ -27,7 +54,7 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
       break;
     }
     let name = entry.file_name();
-    if let Some((stamp, seq)) = name.to_str().and_then(|n| {
+    if let Some((stamp, seq, ts_ms)) = name.to_str().and_then(|n| {
       let (st, sq) = n.strip_prefix(base)?.strip_prefix('.')?.split_once('.')?;
       let sb = st.as_bytes();
       if !matches!(sb.len(), 10 | 13 | 16)
@@ -39,9 +66,12 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
       }
       let mut key = [0u8; 16];
       key[..sb.len()].copy_from_slice(sb);
-      sq.parse().ok().map(|s| (key, s))
+      let ts_ms = stamp_epoch_ms(sb).unwrap_or(0);
+      sq.parse().ok().map(|s| (key, s, ts_ms))
     }) {
-      out.push(((stamp, seq, name), entry.file_type().is_ok_and(|ft| ft.is_file())));
+      let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
+      let bytes = if is_file { entry.metadata().map(|m| m.len()).unwrap_or(0) } else { 0 };
+      out.push((CachedArchive { stamp, seq, name, bytes, ts_ms }, is_file));
     }
   }
   Ok((out, truncated))
@@ -52,12 +82,20 @@ pub struct FileExporterConfig {
   pub exporter: ExporterConfig,
   pub rotation: RotationPolicy,
   pub max_files: Option<usize>,
+  pub max_age: Option<Duration>,
+  pub max_total_bytes: Option<u64>,
 }
 impl FileExporterConfig {
   pub fn new(path: impl Into<PathBuf>) -> Self {
     Self { path: path.into(), ..Self::default() }
   }
-  builder_setters!(with_exporter_config(exporter: ExporterConfig), with_rotation(rotation: RotationPolicy), with_max_files(max_files: Option<usize>));
+  builder_setters!(
+    with_exporter_config(exporter: ExporterConfig),
+    with_rotation(rotation: RotationPolicy),
+    with_max_files(max_files: Option<usize>),
+    with_max_age(max_age: Option<Duration>),
+    with_max_total_bytes(max_total_bytes: Option<u64>),
+  );
 }
 #[derive(Clone, Copy)]
 struct LastArchive {
@@ -78,15 +116,21 @@ pub(super) struct FileState {
   file_name: String,
   pub(super) policy: (u64, u64),
   max_files: Option<usize>,
+  max_age_ms: Option<u64>,
+  max_total_bytes: Option<u64>,
   file: Option<File>,
   write_buf: Vec<u8>,
   pub(super) size: u64,
   bucket: Option<u64>,
   last_archive: Option<LastArchive>,
   archives: Option<VecDeque<CachedArchive>>,
+  archives_total_bytes: u64,
   pub(super) last_error: Arc<ErrorSlot>,
 }
 impl FileState {
+  const fn has_retention(&self) -> bool {
+    self.max_files.is_some() || self.max_age_ms.is_some() || self.max_total_bytes.is_some()
+  }
   const fn cadence_secs(&self) -> u64 {
     if self.policy.0 == 0 { 86_400 } else { self.policy.0 / 1_000 }
   }
@@ -117,7 +161,7 @@ impl FileState {
         let shares_archive_inode = scan_archives(&self.dir, &self.file_name, 16_384)?
           .0
           .into_iter()
-          .any(|((_, _, arch_name), reg)| reg && self.dir.symlink_metadata(&arch_name).is_ok_and(|am| am.is_file() && am.dev() == dev && am.ino() == ino));
+          .any(|(arch, reg)| reg && self.dir.symlink_metadata(&arch.name).is_ok_and(|am| am.is_file() && am.dev() == dev && am.ino() == ino));
         if shares_archive_inode {
           drop(file);
           if let Err(e) = self.dir.remove_file(&self.file_name)
@@ -156,13 +200,13 @@ impl FileState {
     self.last_error.clear();
     Ok(())
   }
-  fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<(OsString, [u8; 16], u64)>> {
-    match self.dir.symlink_metadata(&self.file_name) {
+  fn archive_active_file(&mut self, archive_bucket: u64) -> io::Result<Option<CachedArchive>> {
+    let archived_bytes = match self.dir.symlink_metadata(&self.file_name) {
       Ok(m) if !m.is_file() => return Err(invalid(if m.file_type().is_symlink() { "symlinked log file" } else { "log path is not a regular file" })),
       Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
       Err(e) => return Err(e),
-      Ok(_) => {}
-    }
+      Ok(m) => m.len(),
+    };
     let (sb, sl, mut seq) = match self.last_archive {
       Some(LastArchive { bucket, stamp_buf, stamp_len, seq }) if bucket == archive_bucket => (stamp_buf, stamp_len, seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?),
       _ => {
@@ -181,6 +225,7 @@ impl FileState {
         (buf, len, 1)
       }
     };
+    let ts_ms = archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000);
     let (stamp, mut scanned) = (std::str::from_utf8(&sb[..sl]).map_err(|_| invalid("invalid archive date"))?, false);
     for _ in 0..64 {
       let cand = format!("{}.{stamp}.{seq:06}", self.file_name);
@@ -188,7 +233,7 @@ impl FileState {
         Ok(()) => {
           sync_dir(&self.dir)?;
           self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-          return Ok(Some((OsString::from(cand), sb, seq)));
+          return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -197,7 +242,7 @@ impl FileState {
             self.dir.rename(&self.file_name, &self.dir, &cand)?;
             sync_dir(&self.dir)?;
             self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-            return Ok(Some((OsString::from(cand), sb, seq)));
+            return Ok(Some(CachedArchive { stamp: sb, seq, name: OsString::from(cand), bytes: archived_bytes, ts_ms }));
           }
           Ok(_) => {}
           Err(me) => return Err(me),
@@ -205,36 +250,44 @@ impl FileState {
         Err(e) => return Err(e),
       }
       if !std::mem::replace(&mut scanned, true) {
-        seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|((d, _, _), _)| d == &sb).map(|((_, s, _), _)| s).max().unwrap_or(seq).max(seq);
+        seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|(a, _)| a.stamp == sb).map(|(a, _)| a.seq).max().unwrap_or(seq).max(seq);
       }
       seq = seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?;
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 archive collision retries"))
   }
-  fn prune_cached(&mut self, max_files: usize) -> io::Result<()> {
+  fn prune_cached(&mut self, now_ms: u64) -> io::Result<()> {
     let (archives, truncated) = match self.archives.as_mut() {
       Some(a) => (a, false),
       None => {
         let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
         let mut found: Vec<_> = entries.into_iter().filter_map(|(a, reg)| reg.then_some(a)).collect();
-        found.sort_unstable_by_key(|a| (a.0, a.1));
+        found.sort_unstable_by_key(|a| (a.stamp, a.seq));
+        self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
         (self.archives.insert(VecDeque::from(found)), trunc)
       }
     };
     let mut err = None;
-    while archives.len() > max_files
-      && let Some((_, _, old)) = archives.front()
-    {
-      if let Err(e) = self.dir.symlink_metadata(old).and_then(|m| if m.is_file() { self.dir.remove_file(old) } else { Ok(()) })
+    while let Some(front) = archives.front() {
+      let over_files = self.max_files.is_some_and(|lim| archives.len() > lim);
+      let over_bytes = self.max_total_bytes.is_some_and(|lim| self.archives_total_bytes > lim);
+      let over_age = self.max_age_ms.is_some_and(|lim| now_ms.saturating_sub(front.ts_ms) > lim);
+      if !over_files && !over_bytes && !over_age {
+        break;
+      }
+      if let Err(e) = self.dir.symlink_metadata(&front.name).and_then(|m| if m.is_file() { self.dir.remove_file(&front.name) } else { Ok(()) })
         && e.kind() != io::ErrorKind::NotFound
       {
         err = Some(e);
         break;
       }
-      archives.pop_front();
+      if let Some(removed) = archives.pop_front() {
+        self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+      }
     }
     if truncated {
       self.archives = None;
+      self.archives_total_bytes = 0;
       err.get_or_insert_with(|| io::Error::other("archive scan truncated after 16384 entries"));
     }
     err.map_or(Ok(()), Err)
@@ -251,11 +304,16 @@ impl FileState {
     if rotate {
       self.flush_buf()?;
       self.file = None;
-      if let Some((target, sb, seq)) = self.archive_active_file(if bms == 0 { b } else { self.bucket.unwrap_or(b) })?
+      if let Some(arch) = self.archive_active_file(if bms == 0 { b } else { self.bucket.unwrap_or(b) })?
         && let Some(archives) = self.archives.as_mut()
       {
-        let pos = if archives.back().is_none_or(|l| (l.0, l.1) <= (sb, seq)) { archives.len() } else { archives.iter().position(|c| (c.0, c.1) > (sb, seq)).unwrap_or(archives.len()) };
-        archives.insert(pos, (sb, seq, target));
+        self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
+        let pos = if archives.back().is_none_or(|l| (l.stamp, l.seq) <= (arch.stamp, arch.seq)) {
+          archives.len()
+        } else {
+          archives.iter().position(|c| (c.stamp, c.seq) > (arch.stamp, arch.seq)).unwrap_or(archives.len())
+        };
+        archives.insert(pos, arch);
       }
       self.open_in_dir((bms > 0).then_some(b))?;
     }
@@ -271,8 +329,8 @@ impl FileState {
       self.write_buf.extend_from_slice(bytes);
     }
     self.size = self.size.saturating_add(rec_len);
-    if rotate && let Some(limit) = self.max_files {
-      self.prune_cached(limit)?;
+    if rotate && self.has_retention() {
+      self.prune_cached(ts)?;
     }
     Ok(())
   }
@@ -285,8 +343,8 @@ pub struct FileExporter {
 impl FileExporter {
   pub fn new(config: FileExporterConfig) -> io::Result<Self> {
     let (cap, max_bytes, (_, bms, limit)) = (config.exporter.queue_capacity, config.exporter.queue_max_bytes, config.rotation.parts());
-    if limit == Some(0) || config.max_files == Some(0) || cap == 0 || max_bytes == 0 {
-      return Err(invalid("rotation size, max_files, queue_capacity, and queue_max_bytes must be greater than 0"));
+    if limit == Some(0) || config.max_files == Some(0) || config.max_age == Some(Duration::ZERO) || config.max_total_bytes == Some(0) || cap == 0 || max_bytes == 0 {
+      return Err(invalid("rotation size, max_files, max_age, max_total_bytes, queue_capacity, and queue_max_bytes must be greater than 0"));
     }
     config.exporter.validate().map_err(invalid)?;
     let path = &config.path;
@@ -298,12 +356,15 @@ impl FileExporter {
       file_name,
       policy: (bms, limit.unwrap_or(u64::MAX)),
       max_files: config.max_files,
+      max_age_ms: config.max_age.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)),
+      max_total_bytes: config.max_total_bytes,
       file: None,
       write_buf: Vec::with_capacity(FILE_WRITE_BUF_CAP),
       size: 0,
       bucket: None,
       last_archive: None,
       archives: None,
+      archives_total_bytes: 0,
       last_error: Arc::clone(&last_error),
     };
     state.open_in_dir(None)?;

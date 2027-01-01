@@ -6,7 +6,10 @@ use cordis_integrity::encode_hex_lower_stack;
 use serde::Serialize;
 use serde::ser::{Error as _, SerializeMap as _};
 
-use super::{EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, check_val_depth, enc_err_msg, hex4, match_utf8_control, utf8_width};
+use super::{
+  EMPTY_CORE_SLOT, EncErr, EncodeScratch, FormatOptions, JsonFormatOptions, JsonLevelFormat, TimestampFormat, check_msg_depth, check_val_depth, enc_err_msg, hash_envelope_key, hex4,
+  match_utf8_control, utf8_width,
+};
 use crate::level::LoggerType;
 use crate::message::{Bindings, LogValue, Message};
 use crate::trace::TraceState;
@@ -132,8 +135,46 @@ enum JsonTs<'a> {
   Ascii(&'a str),
 }
 
+#[inline(always)]
+const fn const_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < a.len() {
+    if a[i] != b[i] {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
+
+#[inline(always)]
+const fn meta_key_bit(key: &str) -> u16 {
+  let b = key.as_bytes();
+  match b.len() {
+    5 if const_bytes_eq(b, b"spans") => 1 << 1,
+    7 if const_bytes_eq(b, b"span_id") => 1 << 3,
+    8 if const_bytes_eq(b, b"trace_id") => 1 << 2,
+    9 if const_bytes_eq(b, b"span_name") => 1 << 0,
+    9 if const_bytes_eq(b, b"thread.id") => 1 << 9,
+    10 if const_bytes_eq(b, b"tracestate") => 1 << 6,
+    11 if const_bytes_eq(b, b"trace_flags") => 1 << 5,
+    11 if const_bytes_eq(b, b"thread.name") => 1 << 10,
+    14 if const_bytes_eq(b, b"parent_span_id") => 1 << 4,
+    14 if const_bytes_eq(b, b"code.file.path") => 1 << 7,
+    16 if const_bytes_eq(b, b"code.line.number") => 1 << 8,
+    _ => 0,
+  }
+}
+
 struct JsonEnvelope<'a> {
   json: JsonFormatOptions,
+  core_slots: [u8; 16],
+  core_len_mask: u32,
+  active_core: u8,
+  active_meta: u16,
   sn: u64,
   ts: Option<JsonTs<'a>>,
   name: &'a str,
@@ -155,26 +196,34 @@ struct JsonEnvelope<'a> {
 }
 
 impl JsonEnvelope<'_> {
-  #[inline]
+  #[inline(always)]
+  fn core_key(&self, idx: u8) -> &'static str {
+    match idx {
+      0 => self.json.sn_key,
+      1 => self.json.timestamp_key,
+      2 => self.json.name_key,
+      3 => self.json.type_key,
+      4 => self.json.level_key,
+      _ => self.json.args_key,
+    }
+  }
+
+  #[inline(always)]
   fn is_active_envelope_key(&self, key: &str) -> bool {
-    let o = &self.json;
-    (!o.sn_key.is_empty() && key == o.sn_key)
-      || (self.ts.is_some() && !o.timestamp_key.is_empty() && key == o.timestamp_key)
-      || (!o.name_key.is_empty() && key == o.name_key)
-      || (!o.type_key.is_empty() && key == o.type_key)
-      || (!o.level_key.is_empty() && key == o.level_key)
-      || (!o.args_key.is_empty() && key == o.args_key)
-      || (self.span_name.is_some() && key == "span_name")
-      || (self.spans.is_some() && key == "spans")
-      || (self.trace_id.is_some() && key == "trace_id")
-      || (self.span_id.is_some() && key == "span_id")
-      || (self.parent_span_id.is_some() && key == "parent_span_id")
-      || (self.trace_flags.is_some() && key == "trace_flags")
-      || (self.tracestate.is_some() && key == "tracestate")
-      || (self.code_file_path.is_some() && key == "code.file.path")
-      || (self.code_line_number.is_some() && key == "code.line.number")
-      || (self.thread_id.is_some() && key == "thread.id")
-      || (self.thread_name.is_some() && key == "thread.name")
+    if (self.core_len_mask & (1u32 << key.len().min(31))) != 0 {
+      let mut slot = hash_envelope_key(key);
+      loop {
+        let idx = self.core_slots[slot];
+        if idx == EMPTY_CORE_SLOT {
+          break;
+        }
+        if (self.active_core & (1u8 << idx)) != 0 && key == self.core_key(idx) {
+          return true;
+        }
+        slot = (slot + 1) & 15;
+      }
+    }
+    self.active_meta != 0 && (self.active_meta & meta_key_bit(key)) != 0
   }
 }
 
@@ -238,9 +287,7 @@ impl Serialize for JsonEnvelope<'_> {
 }
 
 pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
-  if opts.json != JsonFormatOptions::CORDIS && opts.json != JsonFormatOptions::GCP {
-    opts.json.validate().map_err(str::to_owned)?;
-  }
+  let (core_slots, core_len_mask) = scratch.resolve_json_core_slots(&opts.json)?;
   let max_bytes = scratch.max_bytes;
   let iso_ok = opts.timestamps && !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);
   let ts = opts.timestamps.then(|| {
@@ -273,8 +320,35 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
   let code_line_number = opts.line_number.then_some(msg.line).flatten();
   let thread_id = opts.thread_ids.then(|| msg.thread_id()).flatten();
   let thread_name = opts.thread_names.then(|| msg.thread_name()).flatten();
+  let (active_core, active_meta) = if opts.json.bindings_key.is_none() {
+    let o = &opts.json;
+    let ac = u8::from(!o.sn_key.is_empty())
+      | (u8::from(ts.is_some() && !o.timestamp_key.is_empty()) << 1)
+      | (u8::from(!o.name_key.is_empty()) << 2)
+      | (u8::from(!o.type_key.is_empty()) << 3)
+      | (u8::from(!o.level_key.is_empty()) << 4)
+      | (u8::from(!o.args_key.is_empty()) << 5);
+    let am = u16::from(span_name.is_some())
+      | (u16::from(spans.is_some()) << 1)
+      | (u16::from(trace_id.is_some()) << 2)
+      | (u16::from(span_id.is_some()) << 3)
+      | (u16::from(parent_span_id.is_some()) << 4)
+      | (u16::from(trace_flags.is_some()) << 5)
+      | (u16::from(tracestate.is_some()) << 6)
+      | (u16::from(code_file_path.is_some()) << 7)
+      | (u16::from(code_line_number.is_some()) << 8)
+      | (u16::from(thread_id.is_some()) << 9)
+      | (u16::from(thread_name.is_some()) << 10);
+    (ac, am)
+  } else {
+    (0, 0)
+  };
   let env = JsonEnvelope {
     json: opts.json,
+    core_slots,
+    core_len_mask,
+    active_core,
+    active_meta,
     sn: msg.sn,
     ts,
     name: &msg.name,

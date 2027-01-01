@@ -62,4 +62,7 @@ pub use service::{
   ScheduleError, ScheduledHandle, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerHandle, TimerInterval, TimerKind, TimerMisfiredEvent,
   TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
 };
-pub use trigger::{CalendarIntervalTrigger, CalendarIntervalUnit, CustomTrigger, DailyIntervalUnit, DailyTimeIntervalTrigger, FnTrigger, TimeOfDay, Trigger, TriggerContext};
+pub use trigger::{
+  AndTrigger, CalendarIntervalTrigger, CalendarIntervalUnit, CustomTrigger, DEFAULT_AND_TRIGGER_MAX_STEPS, DailyIntervalUnit, DailyTimeIntervalTrigger, FnTrigger, OrTrigger, TimeOfDay, Trigger,
+  TriggerContext,
+};

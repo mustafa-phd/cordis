@@ -522,3 +522,103 @@ fn console_and_writer_exporters_validate_json_options_and_keep_runtime_override_
   exp.shutdown();
   assert!(buf.text().is_empty());
 }
+
+#[test]
+fn encode_scratch_caches_custom_schemas_alternating_variants_and_flattened_metadata_parity() {
+  let schema_a = JsonFormatOptions::CORDIS.with_sn_key("seq").with_timestamp_key("time").with_name_key("svc").with_type_key("kind").with_level_key("lvl").with_args_key("msg").with_bindings_key(None);
+  let schema_b = JsonFormatOptions::GCP.with_sn_key("id").with_timestamp_key("at").with_name_key("mod").with_level_key("sev").with_args_key("body").with_bindings_key(Some("extra"));
+  let gcp_lower = JsonFormatOptions::GCP.with_level_format(JsonLevelFormat::Lowercase);
+  let cordis_upper = JsonFormatOptions::CORDIS.with_level_format(JsonLevelFormat::Uppercase);
+
+  // Bindings colliding with both core keys and all 11 metadata keys.
+  let bindings = Bindings::from_iter([
+    ("seq", LogValue::from("drop-a")),
+    ("time", LogValue::from("drop-ts-when-enabled")),
+    ("sn", LogValue::from("drop-gcp")),
+    ("timestamp", LogValue::from("drop-gcp-ts")),
+    ("span_name", LogValue::from("b-span-name")),
+    ("spans", LogValue::from("b-spans")),
+    ("trace_id", LogValue::from("b-trace-id")),
+    ("span_id", LogValue::from("b-span-id")),
+    ("parent_span_id", LogValue::from("b-parent-span-id")),
+    ("trace_flags", LogValue::from("b-trace-flags")),
+    ("tracestate", LogValue::from("b-tracestate")),
+    ("code.file.path", LogValue::from("b-file")),
+    ("code.line.number", LogValue::from("b-line")),
+    ("thread.id", LogValue::from("b-tid")),
+    ("thread.name", LogValue::from("b-tname")),
+    ("custom_ok", LogValue::from("keep")),
+  ]);
+  let msg_plain = msg_full(5, PINNED_EPOCH_MS, "api", LoggerType::Warn, vec![LogValue::from("ok")], bindings.clone());
+  let msg_meta = Message {
+    trace_id: Some([0x11; 16]),
+    span_id: Some([0x22; 8]),
+    parent_span_id: Some([0x33; 8]),
+    trace_flags: TRACE_FLAG_SAMPLED,
+    span_name: Some(Arc::from("req")),
+    span_names: Some(Arc::from([Arc::from("root"), Arc::from("req")])),
+    tracestate: Some(Arc::new(TraceState::parse("k=v").unwrap())),
+    file: Some(Cow::Borrowed("src/lib.rs")),
+    line: Some(42),
+    thread_id: Some(9),
+    thread_name: Some(Arc::from("main")),
+    ..msg_plain.clone()
+  };
+
+  let mut scratch = EncodeScratch::new(512);
+
+  // Alternate two custom schemas + level_format-only preset variants on a single EncodeScratch.
+  for _ in 0..4 {
+    encode_record_into(json_opts(schema_a), &msg_plain, &mut scratch).unwrap();
+    let va: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+    assert_eq!(va["seq"], 5);
+    assert_eq!(va["custom_ok"], "keep");
+    // Inactive metadata keys pass through when metadata is absent.
+    assert_eq!(va["trace_id"], "b-trace-id");
+    assert_eq!(va["code.file.path"], "b-file");
+    assert_eq!(va["thread.name"], "b-tname");
+
+    encode_record_into(json_opts(schema_b), &msg_plain, &mut scratch).unwrap();
+    let vb: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+    assert_eq!(vb["id"], 5);
+    assert_eq!(vb["extra"]["custom_ok"], "keep");
+
+    encode_record_into(json_opts(gcp_lower), &msg_plain, &mut scratch).unwrap();
+    let vg: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+    assert_eq!(vg["severity"], "warn");
+
+    encode_record_into(json_opts(cordis_upper), &msg_plain, &mut scratch).unwrap();
+    let vc: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+    assert_eq!(vc["level"], "WARN");
+  }
+
+  // When timestamps=false, flattened binding matching timestamp_key ("time") MUST pass through.
+  let no_ts_opts = FormatOptions { format: OutputFormat::Json, timestamps: false, ..FormatOptions::default() }.with_json_options(schema_a);
+  encode_record_into(no_ts_opts, &msg_plain, &mut scratch).unwrap();
+  let v_no_ts: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+  assert_eq!(v_no_ts["time"], "drop-ts-when-enabled");
+
+  // When metadata is active, all 11 metadata keys win over colliding flattened bindings.
+  let meta_opts = FormatOptions { format: OutputFormat::Json, timestamps: true, span_list: true, file: true, line_number: true, thread_ids: true, thread_names: true, ..FormatOptions::default() }
+    .with_json_options(JsonFormatOptions::GCP);
+  encode_record_into(meta_opts, &msg_meta, &mut scratch).unwrap();
+  let vm: Value = serde_json::from_slice(scratch.as_bytes()).unwrap();
+  assert_eq!(vm["span_name"], "req");
+  assert_eq!(vm["spans"], json!(["root", "req"]));
+  assert_eq!(vm["trace_id"], "11111111111111111111111111111111");
+  assert_eq!(vm["span_id"], "2222222222222222");
+  assert_eq!(vm["parent_span_id"], "3333333333333333");
+  assert_eq!(vm["trace_flags"], TRACE_FLAG_SAMPLED);
+  assert_eq!(vm["tracestate"], "k=v");
+  assert_eq!(vm["code.file.path"], "src/lib.rs");
+  assert_eq!(vm["code.line.number"], 42);
+  assert_eq!(vm["thread.id"], 9);
+  assert_eq!(vm["thread.name"], "main");
+  assert_eq!(vm["custom_ok"], "keep");
+
+  // Invalid custom schema on warm EncodeScratch must still fail and leave scratch clean.
+  let bad = JsonFormatOptions::CORDIS.with_level_key("trace_id");
+  let err = encode_record_into(json_opts(bad), &msg_plain, &mut scratch).unwrap_err();
+  assert_eq!(err, bad.validate().unwrap_err());
+  assert!(scratch.as_bytes().is_empty());
+}

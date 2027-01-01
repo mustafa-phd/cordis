@@ -389,3 +389,88 @@ fn file_exporter_sigkill_mid_rotation_recovers_cleanly() {
     start = last_reported + 50;
   }
 }
+
+#[test]
+fn file_exporter_retention_zero_values_rejected() {
+  use std::time::Duration;
+
+  let dir = TempDir::new("file-retention-zero");
+  let path = dir.join("app.log");
+
+  let err_age = FileExporter::new(FileExporterConfig::new(&path).with_max_age(Some(Duration::ZERO))).err().expect("max_age=0 must fail");
+  assert_eq!(err_age.kind(), io::ErrorKind::InvalidInput);
+
+  let err_bytes = FileExporter::new(FileExporterConfig::new(&path).with_max_total_bytes(Some(0))).err().expect("max_total_bytes=0 must fail");
+  assert_eq!(err_bytes.kind(), io::ErrorKind::InvalidInput);
+  assert!(!path.exists());
+}
+
+#[test]
+fn file_exporter_retention_max_age_max_total_bytes_and_combined() {
+  use std::time::Duration;
+
+  let archive_entries = |dir: &std::path::Path, base: &str| -> Vec<(String, u64)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+      .unwrap()
+      .filter_map(|e| {
+        let e = e.ok()?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        (name != base).then(|| (name, e.metadata().unwrap().len()))
+      })
+      .collect();
+    out.sort();
+    out
+  };
+
+  // 1. max_age prunes archives older than 2 days on daily rotation.
+  let dir_age = TempDir::new("file-retention-age");
+  let path_age = dir_age.join("age.log");
+  let exp_age =
+    FileExporter::new(FileExporterConfig::new(&path_age).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Daily).with_max_age(Some(Duration::from_secs(2 * 86_400)))).unwrap();
+  let day_ms = 86_400_000u64;
+  // Write 1 line per day at exact midnight for days 10..=15 (rotates on days 11, 12, 13, 14, 15).
+  for d in 10..=15u64 {
+    exp_age.export(&make_msg(d, d * day_ms, &format!("day-{d}"))).unwrap();
+  }
+  exp_age.flush();
+  exp_age.shutdown();
+  // On day 15 (ts = 15*day_ms), archives with stamp <= day 12 have age >= 3 days > 2 days and are pruned; days 13 and 14 remain.
+  let remaining_age = archive_entries(dir_age.path(), "age.log");
+  assert_eq!(remaining_age.len(), 2, "expected only 2 recent archives within max_age: {remaining_age:?}");
+
+  // 2. max_total_bytes caps total retained archive bytes on size rotation.
+  let dir_bytes = TempDir::new("file-retention-bytes");
+  let path_bytes = dir_bytes.join("bytes.log");
+  let exp_bytes = FileExporter::new(FileExporterConfig::new(&path_bytes).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_total_bytes(Some(160))).unwrap();
+  for i in 0..12u64 {
+    exp_bytes.export(&make_msg(i + 1, 1_700_000_000_000 + i * 1_000, &format!("payload-line-{i:02}-0123456789abcdef"))).unwrap();
+  }
+  exp_bytes.flush();
+  exp_bytes.shutdown();
+  let remaining_bytes = archive_entries(dir_bytes.path(), "bytes.log");
+  let total_bytes: u64 = remaining_bytes.iter().map(|(_, b)| *b).sum();
+  assert!(!remaining_bytes.is_empty(), "expected at least one archive retained");
+  assert!(total_bytes <= 160, "total archive bytes {total_bytes} exceeded max_total_bytes=160: {remaining_bytes:?}");
+
+  // 3. Combined max_files + max_age + max_total_bytes applies strictest bound.
+  let dir_combo = TempDir::new("file-retention-combo");
+  let path_combo = dir_combo.join("combo.log");
+  let exp_combo = FileExporter::new(
+    FileExporterConfig::new(&path_combo)
+      .with_exporter_config(block_cfg())
+      .with_rotation(RotationPolicy::DailyOrSize(64))
+      .with_max_files(Some(10))
+      .with_max_age(Some(Duration::from_secs(3 * 86_400)))
+      .with_max_total_bytes(Some(120)),
+  )
+  .unwrap();
+  for d in 20..=28u64 {
+    exp_combo.export(&make_msg(d, d * day_ms + 500, &format!("combo-day-{d:02}-0123456789abcdef0123456789"))).unwrap();
+  }
+  exp_combo.flush();
+  exp_combo.shutdown();
+  let remaining_combo = archive_entries(dir_combo.path(), "combo.log");
+  let combo_bytes: u64 = remaining_combo.iter().map(|(_, b)| *b).sum();
+  assert!(remaining_combo.len() <= 10);
+  assert!(combo_bytes <= 120, "combined retention exceeded max_total_bytes=120: {combo_bytes} ({remaining_combo:?})");
+}

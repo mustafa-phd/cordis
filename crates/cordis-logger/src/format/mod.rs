@@ -244,6 +244,113 @@ impl JsonFormatOptions {
   }
 }
 
+#[cfg(feature = "json")]
+const EMPTY_CORE_SLOT: u8 = 0xFF;
+
+#[cfg(feature = "json")]
+#[inline(always)]
+const fn hash_envelope_key(key: &str) -> usize {
+  let b = key.as_bytes();
+  let len = b.len();
+  if len == 0 {
+    return 0;
+  }
+  ((b[0] as usize) ^ ((b[len - 1] as usize) << 1) ^ (len << 2)) & 15
+}
+
+#[cfg(feature = "json")]
+const fn build_core_slots(keys: [&'static str; 6]) -> [u8; 16] {
+  let mut table = [EMPTY_CORE_SLOT; 16];
+  let mut idx = 0;
+  while idx < 6 {
+    if !keys[idx].is_empty() {
+      let mut slot = hash_envelope_key(keys[idx]);
+      while table[slot] != EMPTY_CORE_SLOT {
+        slot = (slot + 1) & 15;
+      }
+      table[slot] = idx as u8;
+    }
+    idx += 1;
+  }
+  table
+}
+
+#[cfg(feature = "json")]
+const fn build_core_len_mask(keys: [&'static str; 6]) -> u32 {
+  let mut mask = 0u32;
+  let mut idx = 0;
+  while idx < 6 {
+    let len = keys[idx].len();
+    if len > 0 {
+      mask |= 1u32 << if len < 31 { len } else { 31 };
+    }
+    idx += 1;
+  }
+  mask
+}
+
+#[cfg(feature = "json")]
+#[inline(always)]
+fn fast_str_eq(a: &str, b: &str) -> bool {
+  a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+}
+
+#[cfg(feature = "json")]
+#[inline(always)]
+fn json_keys_eq(a: &JsonFormatOptions, b: &JsonFormatOptions) -> bool {
+  fast_str_eq(a.sn_key, b.sn_key)
+    && fast_str_eq(a.timestamp_key, b.timestamp_key)
+    && fast_str_eq(a.name_key, b.name_key)
+    && fast_str_eq(a.type_key, b.type_key)
+    && fast_str_eq(a.level_key, b.level_key)
+    && fast_str_eq(a.args_key, b.args_key)
+    && match (a.bindings_key, b.bindings_key) {
+      (None, None) => true,
+      (Some(x), Some(y)) => fast_str_eq(x, y),
+      _ => false,
+    }
+}
+
+#[cfg(feature = "json")]
+#[derive(Clone, Copy)]
+struct CachedJsonSchema {
+  core: [&'static str; 6],
+  bindings: Option<&'static str>,
+  core_slots: [u8; 16],
+  core_len_mask: u32,
+}
+
+#[cfg(feature = "json")]
+impl CachedJsonSchema {
+  #[inline(always)]
+  fn matches(&self, opts: &JsonFormatOptions) -> bool {
+    fast_str_eq(self.core[0], opts.sn_key)
+      && fast_str_eq(self.core[1], opts.timestamp_key)
+      && fast_str_eq(self.core[2], opts.name_key)
+      && fast_str_eq(self.core[3], opts.type_key)
+      && fast_str_eq(self.core[4], opts.level_key)
+      && fast_str_eq(self.core[5], opts.args_key)
+      && match (self.bindings, opts.bindings_key) {
+        (None, None) => true,
+        (Some(a), Some(b)) => fast_str_eq(a, b),
+        _ => false,
+      }
+  }
+}
+
+#[cfg(feature = "json")]
+impl JsonFormatOptions {
+  #[inline(always)]
+  const fn core_keys(&self) -> [&'static str; 6] {
+    [self.sn_key, self.timestamp_key, self.name_key, self.type_key, self.level_key, self.args_key]
+  }
+}
+
+#[cfg(feature = "json")]
+const CORDIS_CORE_SLOTS: ([u8; 16], u32) = (build_core_slots(JsonFormatOptions::CORDIS.core_keys()), build_core_len_mask(JsonFormatOptions::CORDIS.core_keys()));
+#[cfg(feature = "json")]
+const GCP_CORE_SLOTS: ([u8; 16], u32) = (build_core_slots(JsonFormatOptions::GCP.core_keys()), build_core_len_mask(JsonFormatOptions::GCP.core_keys()));
+
 const _: () = {
   assert!(JsonFormatOptions::CORDIS.validate().is_ok());
   assert!(JsonFormatOptions::GCP.validate().is_ok());
@@ -304,6 +411,10 @@ pub struct EncodeScratch {
   last_sec_start: u64,
   last_ts: u64,
   pub(super) last_iso_ansi: [u8; 33],
+  #[cfg(feature = "json")]
+  json_cache: [Option<CachedJsonSchema>; 2],
+  #[cfg(feature = "json")]
+  json_cache_next: u8,
 }
 impl Default for EncodeScratch {
   fn default() -> Self {
@@ -319,7 +430,47 @@ impl EncodeScratch {
     last_sec_start: 0,
     last_ts: u64::MAX,
     last_iso_ansi: *b"\x1b[2m1970-01-01T00:00:00.000Z\x1b[0m ",
+    #[cfg(feature = "json")]
+    json_cache: [None, None],
+    #[cfg(feature = "json")]
+    json_cache_next: 0,
   };
+
+  #[cfg(feature = "json")]
+  #[inline(always)]
+  fn resolve_json_core_slots(&mut self, opts: &JsonFormatOptions) -> Result<([u8; 16], u32), String> {
+    if json_keys_eq(opts, &JsonFormatOptions::CORDIS) {
+      return Ok(CORDIS_CORE_SLOTS);
+    }
+    if json_keys_eq(opts, &JsonFormatOptions::GCP) {
+      return Ok(GCP_CORE_SLOTS);
+    }
+    if let Some(c) = &self.json_cache[0]
+      && c.matches(opts)
+    {
+      return Ok((c.core_slots, c.core_len_mask));
+    }
+    if let Some(c) = &self.json_cache[1]
+      && c.matches(opts)
+    {
+      return Ok((c.core_slots, c.core_len_mask));
+    }
+    self.resolve_json_core_slots_cold(opts)
+  }
+
+  #[cfg(feature = "json")]
+  #[cold]
+  #[inline(never)]
+  fn resolve_json_core_slots_cold(&mut self, opts: &JsonFormatOptions) -> Result<([u8; 16], u32), String> {
+    opts.validate().map_err(str::to_owned)?;
+    let core = opts.core_keys();
+    let core_slots = build_core_slots(core);
+    let core_len_mask = build_core_len_mask(core);
+    let idx = usize::from(self.json_cache_next & 1);
+    self.json_cache[idx] = Some(CachedJsonSchema { core, bindings: opts.bindings_key, core_slots, core_len_mask });
+    self.json_cache_next ^= 1;
+    Ok((core_slots, core_len_mask))
+  }
 
   pub(super) fn update_civil_ts(&mut self, ts: u64) -> bool {
     if self.last_ts != ts || ts == u64::MAX {
