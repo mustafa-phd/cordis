@@ -350,10 +350,6 @@ mod native {
     }
   }
   use crate::http::u64_header_value;
-  pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
-    register_with(ctx, cfg, extractor, |_| false)
-  }
   struct RateLimitState<E: KeyExtractor, S> {
     store: RateLimitStore<Option<E::Key>>,
     extractor: E,
@@ -362,34 +358,85 @@ mod native {
     limit_header: HeaderValue,
     limit_text: String,
   }
-  pub fn register_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
-    ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S,
-  ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    let limit_text = cfg.max.to_string();
-    let limit_header = HeaderValue::from_bytes(limit_text.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
-    let st = Arc::new(RateLimitState { store: RateLimitStore::<Option<E::Key>>::new(&cfg), extractor, skip, config: cfg, limit_header, limit_text });
-    on_request!(ctx, move |p, next| {
-      bail_if!((st.skip)(&p.req), next());
-      let r = st.store.check(st.extractor.extract(&p.req));
+  impl<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static> RateLimitState<E, S> {
+    fn new(cfg: RateLimitConfig, extractor: E, skip: S) -> Arc<Self> {
+      let limit_text = cfg.max.to_string();
+      let limit_header = HeaderValue::from_bytes(limit_text.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static("0"));
+      Arc::new(Self { store: RateLimitStore::<Option<E::Key>>::new(&cfg), extractor, skip, config: cfg, limit_header, limit_text })
+    }
+    fn check(&self, req: &crate::Request, res: &crate::Response) -> Result<(), crate::ServerError> {
+      if (self.skip)(req) {
+        return Ok(());
+      }
+      let r = self.store.check(self.extractor.extract(req));
       if r.allowed {
-        st.config.add_headers.then(|| {
+        self.config.add_headers.then(|| {
           let (rem_val, rst_val) = (u64_header_value(r.remaining), u64_header_value(r.reset_secs));
-          p.res.with_headers(|h| {
-            h.set_ntex_header(HeaderName::from_static("x-ratelimit-limit"), st.limit_header.clone());
+          res.with_headers(|h| {
+            h.set_ntex_header(HeaderName::from_static("x-ratelimit-limit"), self.limit_header.clone());
             h.set_ntex_header(HeaderName::from_static("x-ratelimit-remaining"), rem_val);
             h.set_ntex_header(HeaderName::from_static("x-ratelimit-reset"), rst_val);
           });
         });
+        return Ok(());
+      }
+      let mut err = crate::HttpError::new(429, Some(self.config.error_message.clone())).with_code("RATE_LIMITED");
+      self
+        .config
+        .add_headers
+        .then(|| err.headers.extend([("x-ratelimit-limit".into(), self.limit_text.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]));
+      Err(err.into())
+    }
+  }
+  fn register_scoped<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
+    ctx: &cordis_core::Context, prefix: Option<String>, cfg: RateLimitConfig, extractor: E, skip: S,
+  ) -> Result<cordis_core::Disposable, crate::ServerError> {
+    let st = RateLimitState::new(cfg, extractor, skip);
+    on_request!(ctx, move |p, next| {
+      if let Some(ref pfx) = prefix
+        && !super::super::path_matches_prefix(p.req.path(), pfx)
+      {
         return next();
       }
-      let mut err = crate::HttpError::new(429, Some(st.config.error_message.clone())).with_code("RATE_LIMITED");
-      st.config
-        .add_headers
-        .then(|| err.headers.extend([("x-ratelimit-limit".into(), st.limit_text.clone()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]));
-      Box::pin(std::future::ready(Ok(Err(err.into()))))
+      match st.check(&p.req, &p.res) {
+        Ok(()) => next(),
+        Err(e) => Box::pin(std::future::ready(Ok(Err(e)))),
+      }
     })
     .map_err(Into::into)
   }
+  pub fn middleware(cfg: RateLimitConfig) -> crate::HttpMiddleware {
+    let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
+    middleware_with(cfg, extractor, |_| false)
+  }
+  pub fn middleware_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(cfg: RateLimitConfig, extractor: E, skip: S) -> crate::HttpMiddleware {
+    let st = RateLimitState::new(cfg, extractor, skip);
+    Arc::new(move |req, res, next| {
+      let st = Arc::clone(&st);
+      Box::pin(async move {
+        st.check(&req, &res)?;
+        next.run().await
+      })
+    })
+  }
+  pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+    let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
+    register_with(ctx, cfg, extractor, |_| false)
+  }
+  pub fn register_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
+    ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S,
+  ) -> Result<cordis_core::Disposable, crate::ServerError> {
+    register_scoped(ctx, super::super::resolve_server_prefix(ctx), cfg, extractor, skip)
+  }
+  pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+    let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
+    register_prefix_with(ctx, prefix, cfg, extractor, |_| false)
+  }
+  pub fn register_prefix_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
+    ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: RateLimitConfig, extractor: E, skip: S,
+  ) -> Result<cordis_core::Disposable, crate::ServerError> {
+    register_scoped(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), cfg, extractor, skip)
+  }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{ClientIpKeyExtractor, register, register_with};
+pub use native::{ClientIpKeyExtractor, middleware, middleware_with, register, register_prefix, register_prefix_with, register_with};

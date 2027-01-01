@@ -144,6 +144,11 @@ pub fn parse_cache_control(headers: &HttpHeaders) -> CacheControl {
   cc
 }
 
+/// Returns `true` if any `Vary` header contains `*`.
+pub(super) fn has_vary_star(headers: &HttpHeaders) -> bool {
+  headers.get_all_iter("vary").any(|val| val.split(',').any(|part| part.trim_ascii() == "*"))
+}
+
 /// Parses `Vary` response headers into normalized lowercase header names.
 /// Returns `None` if `Vary: *` is present (uncacheable per RFC 9111 §4.1).
 fn parse_vary(headers: &HttpHeaders) -> Option<Vec<String>> {

@@ -1,10 +1,12 @@
 mod framing;
+mod h2_info;
 
 use super::h1_wire::{
   CursorBuf, DeferredEnd, H1FramingError, H1FramingHooks, H1Phase, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, move_read_bytes, parse_h1_request_head, parse_h1_response_head, trim_ows,
 };
 use framing::{H2_PREFACE, MAX_HEAD_BYTES, MAX_TRAILER_HEADERS, MAX_TRAILER_SECTION_BYTES, encode_h2_trailers_block, write_h1_trailers, write_h2_trailer_frames, write_head_with_trailer_id};
 pub(super) use framing::{INTERNAL_TRAILER_ID_HEADER, parse_trailer_id};
+use h2_info::H2InfoReader;
 
 use crate::{
   body::HttpVersion,
@@ -189,6 +191,7 @@ struct ChunkedReadTrailers {
 }
 enum ReadMode {
   Framing(H1Phase<ChunkedReadTrailers>),
+  H2Info(H2InfoReader),
   Passthrough,
 }
 #[inline]
@@ -279,15 +282,21 @@ impl Drop for TrailerWireFilter {
 }
 impl TrailerWireFilter {
   fn new(registry: TrailerRegistry, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, is_h2: bool, capture_trailers: bool) -> Self {
-    let read_framing = !is_h2 && (capture_trailers || on_informational.is_some());
-    let write = if req_trailers.is_some() {
+    let h1_read_framing = !is_h2 && (capture_trailers || on_informational.is_some());
+    let write = if req_trailers.is_some() || (!is_h2 && on_informational.is_some()) {
       WriteState::Detect(Vec::new())
-    } else if read_framing {
+    } else if h1_read_framing {
       WriteState::H1 { phase: H1Phase::Head, buf: CursorBuf::new(), current_req_is_head: None }
     } else {
       WriteState::Passthrough(CursorBuf::new())
     };
-    let mode = if read_framing { ReadMode::Framing(H1Phase::Head) } else { ReadMode::Passthrough };
+    let mode = if is_h2 && on_informational.is_some() {
+      ReadMode::H2Info(H2InfoReader::new())
+    } else if h1_read_framing {
+      ReadMode::Framing(H1Phase::Head)
+    } else {
+      ReadMode::Passthrough
+    };
     Self {
       registry,
       req_trailers,
@@ -571,7 +580,7 @@ impl FilterLayer for TrailerWireFilter {
               dst.extend_from_slice(det);
               inner.read.clear_pending_trailer(&self.registry);
               inner.read.passthrough_after_responses = None;
-              inner.read.mode = ReadMode::Passthrough;
+              inner.read.mode = if self.on_informational.is_some() { ReadMode::H2Info(H2InfoReader::new()) } else { ReadMode::Passthrough };
               inner.write =
                 if self.req_trailers.is_some() { WriteState::H2Frames { hdr: [0; 9], hdr_len: 0, payload_rem: 0, end_stream_trailers: None } } else { WriteState::Passthrough(CursorBuf::new()) };
               continue;
@@ -655,6 +664,23 @@ impl FilterLayer for TrailerWireFilter {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     buf.with_read_buffers(|src_opt, dst| {
       let inner = &mut *self.state.borrow_mut();
+      if let ReadMode::H2Info(h2) = &mut inner.read.mode {
+        if !inner.read.buf.is_empty() {
+          let pending = inner.read.buf.as_slice();
+          if let Some(hook) = self.on_informational.as_ref() {
+            h2.observe(pending, hook);
+          }
+          dst.extend_from_slice(pending);
+          inner.read.buf.clear();
+        }
+        if let Some(src) = src_opt.take().filter(|b| !b.is_empty()) {
+          if let Some(hook) = self.on_informational.as_ref() {
+            h2.observe(&src, hook);
+          }
+          move_read_bytes(src, dst);
+        }
+        return;
+      }
       if matches!(inner.read.mode, ReadMode::Passthrough) {
         if !inner.read.buf.is_empty() {
           dst.extend_from_slice(inner.read.buf.as_slice());
@@ -701,7 +727,7 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let io = ctx.call(&self.inner, req).await?;
     let is_h2 = io.query::<HttpProtocol>().get() == Some(HttpProtocol::Http2);
-    let need_read_framing = !is_h2 && (self.capture_trailers || self.on_informational.is_some());
+    let need_read_framing = (!is_h2 && self.capture_trailers) || self.on_informational.is_some();
     if !need_read_framing && self.req_trailers.is_none() {
       return Ok(io.seal());
     }

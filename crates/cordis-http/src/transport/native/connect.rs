@@ -523,10 +523,10 @@ macro_rules! attach_connector {
   ($b:expr, $method:ident, $base:expr, $h2_wrap:ident, $force_h2:expr, $timeout:expr, $registry:expr, $req_trailers:expr, $on_info:expr, $capture_trailers:expr, $need_h1_wire:expr) => {{
     let (b, base, timeout, req_trailers, on_informational) = ($b, $base, $timeout, $req_trailers, $on_info);
     if $force_h2 {
-      if req_trailers.is_none() {
+      if req_trailers.is_none() && on_informational.is_none() {
         b.$method(TimeoutConnector($h2_wrap(base), timeout))
       } else {
-        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers, on_informational: None, capture_trailers: $capture_trailers }), timeout))
+        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers, on_informational, capture_trailers: $capture_trailers }), timeout))
       }
     } else if !$need_h1_wire {
       b.$method(TimeoutConnector(base, timeout))

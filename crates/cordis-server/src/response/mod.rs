@@ -337,12 +337,23 @@ impl Response {
     ensure!(g.data.early_hints.len() < MAX_EARLY_HINTS_FLUSHES, ServerError::internal("early-hints flush limit exceeded"));
     let new_total = g.early_hints_bytes.saturating_add(block_bytes);
     ensure!(new_total <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(sink) = self.slot.early_hints_sink.as_ref() {
-      sink.flush(&block)?;
+    let delivered = {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        match self.slot.early_hints_sink.as_ref() {
+          Some(sink) => sink.flush(&block)?,
+          None => true,
+        }
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        true
+      }
+    };
+    if delivered {
+      g.early_hints_bytes = new_total;
+      g.data.early_hints.push(block);
     }
-    g.early_hints_bytes = new_total;
-    g.data.early_hints.push(block);
     Ok(self)
   }
 

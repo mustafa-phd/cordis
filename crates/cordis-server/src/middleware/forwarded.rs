@@ -202,7 +202,10 @@ impl TrustProxyMatcher {
         let hops = self.walk_forwarded(peer_ip, headers, &mut on_ip);
         if hops == 0 && self.policy == ForwardedHeaderPolicy::ForwardedFirst { self.walk_xff(peer_ip, headers, on_ip) } else { hops }
       }
-      Some(false) => self.walk_xff(peer_ip, headers, on_ip),
+      Some(false) => {
+        let hops = self.walk_xff(peer_ip, headers, &mut on_ip);
+        if hops == 0 && self.policy == ForwardedHeaderPolicy::XForwardedFirst { self.walk_forwarded(peer_ip, headers, on_ip) } else { hops }
+      }
       None => 0,
     }
   }
@@ -265,7 +268,7 @@ impl TrustProxyMatcher {
         None if self.policy == ForwardedHeaderPolicy::ForwardedFirst => x_proto(),
         None => None,
       },
-      false => x_proto(),
+      false => x_proto().or_else(|| (self.policy == ForwardedHeaderPolicy::XForwardedFirst).then(|| self.resolve_forwarded_param(peer_ip, headers, "proto").flatten()).flatten()),
     }
   }
 
@@ -281,7 +284,16 @@ impl TrustProxyMatcher {
         None if self.policy == ForwardedHeaderPolicy::ForwardedFirst => x_host(),
         None => None,
       },
-      false => x_host(),
+      false => x_host().or_else(|| {
+        if self.policy != ForwardedHeaderPolicy::XForwardedFirst {
+          return None;
+        }
+        match self.resolve_forwarded_param(peer_ip, headers, "host") {
+          Some(Some(Cow::Borrowed(h))) => Some(h),
+          Some(Some(Cow::Owned(h))) => cached_forwarded().or_else(|| cache_owned(h)),
+          _ => None,
+        }
+      }),
     }
   }
 }

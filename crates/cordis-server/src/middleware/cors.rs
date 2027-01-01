@@ -266,91 +266,129 @@ mod native {
       }
     }
   }
-  fn register_compiled(ctx: &cordis_core::Context, cfg: CompiledCors) -> Result<cordis_core::Disposable, crate::ServerError> {
+  fn apply_cors(cfg: &CompiledCors, req: &crate::Request, res: &crate::Response) -> Result<bool, crate::ServerError> {
     const HV_VARY_ORIGIN: HeaderValue = HeaderValue::from_static("Origin");
-    on_request!(ctx, move |p, next| {
-      let headers = p.req.headers();
-      let origin = (!headers.is_empty()).then(|| headers.get_ntex_joined(&ORIGIN)).flatten();
-      let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o, &p.req));
-      let is_preflight = p.req.method().as_bytes() == b"OPTIONS" && origin.is_some() && headers.get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
-      if is_preflight && matched.is_none() {
-        let _ = p.res.finish_with(
-          |d| {
-            d.status = 403;
-            d.status_text = None;
-            if cfg.varies {
-              d.headers.append_ntex_header(VARY, HV_VARY_ORIGIN);
+    let headers = req.headers();
+    let origin = (!headers.is_empty()).then(|| headers.get_ntex_joined(&ORIGIN)).flatten();
+    let matched = origin.as_deref().and_then(|o| cfg.match_origin_hv(o, req));
+    let is_preflight = req.method().as_bytes() == b"OPTIONS" && origin.is_some() && headers.get_ntex_first(&ACCESS_CONTROL_REQUEST_METHOD).is_some();
+    if is_preflight && matched.is_none() {
+      let _ = res.finish_with(
+        |d| {
+          d.status = 403;
+          d.status_text = None;
+          if cfg.varies {
+            d.headers.append_ntex_header(VARY, HV_VARY_ORIGIN);
+          }
+        },
+        crate::FinalizedBody::Empty,
+      );
+      return Ok(true);
+    }
+    let reflect_req_headers = is_preflight && cfg.allowed_headers_val.is_none() && !cfg.credentials;
+    let req_hdrs = reflect_req_headers.then(|| headers.get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
+    if req_hdrs.as_deref().is_some_and(|h| h.bytes().any(|b| !(0x20..=0x7e).contains(&b))) {
+      cfg.varies.then(|| res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN)));
+      return Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into());
+    }
+    let short_circuit = is_preflight && !cfg.preflight_continue;
+    if cfg.varies || matched.is_some() {
+      let apply = |h: &mut crate::Headers| {
+        if cfg.varies {
+          h.append_ntex_header(VARY, HV_VARY_ORIGIN);
+        }
+        let Some(o) = matched else { return };
+        h.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        if cfg.credentials {
+          h.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+        }
+        if let Some(ref e) = cfg.exposed_headers_val {
+          h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, e.clone());
+        }
+        if is_preflight {
+          if let Some(ref v) = cfg.methods_val {
+            h.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, v.clone());
+          }
+          if let Some(ref v) = cfg.allowed_headers_val {
+            h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, v.clone());
+          }
+          if let Some(ref v) = cfg.max_age_val {
+            h.set_ntex_header(ACCESS_CONTROL_MAX_AGE, v.clone());
+          }
+          if reflect_req_headers {
+            h.append_ntex_header(VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
+            if let Some(hv) = req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
+              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
             }
+          }
+        }
+      };
+      let _ = if short_circuit {
+        res.finish_with(
+          |d| {
+            if d.status != cfg.options_success_status {
+              d.status = cfg.options_success_status;
+              d.status_text = None;
+            }
+            apply(&mut d.headers);
           },
           crate::FinalizedBody::Empty,
-        );
-        return Box::pin(std::future::ready(Ok(Ok(()))));
+        )
+      } else {
+        res.with_headers(apply)
+      };
+    }
+    Ok(short_circuit)
+  }
+  fn middleware_compiled(cfg: CompiledCors) -> crate::HttpMiddleware {
+    let cfg = std::sync::Arc::new(cfg);
+    std::sync::Arc::new(move |req, res, next| {
+      let cfg = std::sync::Arc::clone(&cfg);
+      Box::pin(async move {
+        if apply_cors(&cfg, &req, &res)? {
+          return Ok(None);
+        }
+        next.run().await
+      })
+    })
+  }
+  fn register_compiled(ctx: &cordis_core::Context, prefix: Option<String>, cfg: CompiledCors) -> Result<cordis_core::Disposable, crate::ServerError> {
+    on_request!(ctx, move |p, next| {
+      if let Some(ref pfx) = prefix
+        && !super::super::path_matches_prefix(p.req.path(), pfx)
+      {
+        return next();
       }
-      let reflect_req_headers = is_preflight && cfg.allowed_headers_val.is_none() && !cfg.credentials;
-      let req_hdrs = reflect_req_headers.then(|| headers.get_ntex_joined(&ACCESS_CONTROL_REQUEST_HEADERS)).flatten();
-      if req_hdrs.as_deref().is_some_and(|h| h.bytes().any(|b| !(0x20..=0x7e).contains(&b))) {
-        cfg.varies.then(|| p.res.with_headers(|hdrs| hdrs.append_ntex_header(VARY, HV_VARY_ORIGIN)));
-        return Box::pin(std::future::ready(Ok(Err(crate::HttpError::new(400, Some("Invalid Access-Control-Request-Headers")).into()))));
+      match apply_cors(&cfg, &p.req, &p.res) {
+        Ok(true) => Box::pin(std::future::ready(Ok(Ok(())))),
+        Ok(false) => next(),
+        Err(e) => Box::pin(std::future::ready(Ok(Err(e)))),
       }
-      let short_circuit = is_preflight && !cfg.preflight_continue;
-      if cfg.varies || matched.is_some() {
-        let apply = |h: &mut crate::Headers| {
-          if cfg.varies {
-            h.append_ntex_header(VARY, HV_VARY_ORIGIN);
-          }
-          let Some(o) = matched else { return };
-          h.set_ntex_header(ACCESS_CONTROL_ALLOW_ORIGIN, o);
-          if cfg.credentials {
-            h.set_ntex_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
-          }
-          if let Some(ref e) = cfg.exposed_headers_val {
-            h.set_ntex_header(ACCESS_CONTROL_EXPOSE_HEADERS, e.clone());
-          }
-          if is_preflight {
-            if let Some(ref v) = cfg.methods_val {
-              h.set_ntex_header(ACCESS_CONTROL_ALLOW_METHODS, v.clone());
-            }
-            if let Some(ref v) = cfg.allowed_headers_val {
-              h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, v.clone());
-            }
-            if let Some(ref v) = cfg.max_age_val {
-              h.set_ntex_header(ACCESS_CONTROL_MAX_AGE, v.clone());
-            }
-            if reflect_req_headers {
-              h.append_ntex_header(VARY, HeaderValue::from_static("Access-Control-Request-Headers"));
-              if let Some(hv) = req_hdrs.as_deref().and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
-                h.set_ntex_header(ACCESS_CONTROL_ALLOW_HEADERS, hv);
-              }
-            }
-          }
-        };
-        let _ = if short_circuit {
-          p.res.finish_with(
-            |d| {
-              if d.status != cfg.options_success_status {
-                d.status = cfg.options_success_status;
-                d.status_text = None;
-              }
-              apply(&mut d.headers);
-            },
-            crate::FinalizedBody::Empty,
-          )
-        } else {
-          p.res.with_headers(apply)
-        };
-      }
-      if short_circuit { Box::pin(std::future::ready(Ok(Ok(())))) } else { next() }
     })
     .map_err(Into::into)
   }
+  pub fn middleware(cfg: CorsConfig) -> crate::Res<crate::HttpMiddleware> {
+    Ok(middleware_compiled(CompiledCors::new(cfg, None)?))
+  }
+  pub fn middleware_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(cfg: CorsConfig, predicate: F) -> crate::Res<crate::HttpMiddleware> {
+    Ok(middleware_compiled(CompiledCors::new(cfg, Some(Box::new(predicate)))?))
+  }
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, CompiledCors::new(cfg, None)?)
+    register_compiled(ctx, super::super::resolve_server_prefix(ctx), CompiledCors::new(cfg, None)?)
   }
   pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: CorsConfig, predicate: F,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, CompiledCors::new(cfg, Some(Box::new(predicate)))?)
+    register_compiled(ctx, super::super::resolve_server_prefix(ctx), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
+  }
+  pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+    register_compiled(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), CompiledCors::new(cfg, None)?)
+  }
+  pub fn register_prefix_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
+    ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: CorsConfig, predicate: F,
+  ) -> Result<cordis_core::Disposable, crate::ServerError> {
+    register_compiled(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{register, register_with_origin};
+pub use native::{middleware, middleware_with_origin, register, register_prefix, register_prefix_with_origin, register_with_origin};

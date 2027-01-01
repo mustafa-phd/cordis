@@ -193,6 +193,7 @@ struct EarlyHintsCmd {
   slot: usize,
   generation: u64,
   headers: Headers,
+  reply: std::sync::mpsc::SyncSender<Res<bool>>,
 }
 struct EarlyHintsBridge {
   cmd_tx: mpsc::UnboundedSender<EarlyHintsCmd>,
@@ -215,7 +216,7 @@ impl EarlyHintsSlab {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EarlyHintsCmd>();
     ntex::rt::spawn(async move {
       while let Some(cmd) = cmd_rx.recv().await {
-        let _ = flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers);
+        let _ = cmd.reply.send(flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers));
       }
     });
     let bridge = Arc::new(EarlyHintsBridge { cmd_tx });
@@ -251,27 +252,33 @@ thread_local! {
   static PAYLOAD_SLAB: RefCell<PayloadSlab> = RefCell::new(PayloadSlab::new());
   static EARLY_HINTS_SLAB: RefCell<EarlyHintsSlab> = RefCell::new(EarlyHintsSlab::new());
 }
-fn flush_early_hints_local(slot: usize, generation: u64, headers: &Headers) -> Res<()> {
+fn flush_early_hints_local(slot: usize, generation: u64, headers: &Headers) -> Res<bool> {
   EARLY_HINTS_SLAB.with(|cell| {
     let slab = cell.borrow();
     match slab.entries.get(slot).and_then(Option::as_ref) {
-      Some(entry) if entry.generation == generation => entry.transport.flush(headers),
-      _ => Ok(()),
+      Some(entry) if entry.generation == generation => entry.transport.flush(headers).map(|()| true),
+      _ => Err(ServerError::internal("early hints sink closed")),
     }
   })
 }
-pub(in crate::runtime) struct EarlyHintsSink {
-  owner: ThreadId,
-  slot: usize,
-  generation: u64,
-  bridge: Arc<EarlyHintsBridge>,
+enum EarlyHintsSinkInner {
+  Live { owner: ThreadId, slot: usize, generation: u64, bridge: Arc<EarlyHintsBridge> },
+  Unsupported,
 }
+pub(in crate::runtime) struct EarlyHintsSink(EarlyHintsSinkInner);
 impl EarlyHintsSink {
-  pub(in crate::runtime) fn flush(&self, headers: &Headers) -> Res<()> {
-    if current_thread_id() == self.owner {
-      flush_early_hints_local(self.slot, self.generation, headers)
-    } else {
-      self.bridge.cmd_tx.send(EarlyHintsCmd { slot: self.slot, generation: self.generation, headers: headers.clone() }).map_err(|_| ServerError::internal("early hints worker unavailable"))
+  pub(in crate::runtime) fn flush(&self, headers: &Headers) -> Res<bool> {
+    match &self.0 {
+      EarlyHintsSinkInner::Unsupported => Ok(false),
+      EarlyHintsSinkInner::Live { owner, slot, generation, bridge } => {
+        if current_thread_id() == *owner {
+          flush_early_hints_local(*slot, *generation, headers)
+        } else {
+          let (reply, rx) = std::sync::mpsc::sync_channel(1);
+          bridge.cmd_tx.send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).map_err(|_| ServerError::internal("early hints worker unavailable"))?;
+          rx.recv().map_err(|_| ServerError::internal("early hints worker unavailable"))?
+        }
+      }
     }
   }
 }
@@ -296,10 +303,10 @@ fn register_early_hints(nreq: &ntex::http::Request, version: Version) -> (Option
     Version::HTTP_11 => nreq.io().cloned().map(EarlyHintsTransport::H1),
     _ => None,
   };
-  let Some(transport) = transport else { return (None, None) };
+  let Some(transport) = transport else { return (Some(EarlyHintsSink(EarlyHintsSinkInner::Unsupported)), None) };
   let owner = current_thread_id();
   let (slot, generation, bridge) = EARLY_HINTS_SLAB.with(|cell| cell.borrow_mut().insert(transport));
-  (Some(EarlyHintsSink { owner, slot, generation, bridge }), Some(EarlyHintsGuard { slot, generation }))
+  (Some(EarlyHintsSink(EarlyHintsSinkInner::Live { owner, slot, generation, bridge })), Some(EarlyHintsGuard { slot, generation }))
 }
 #[inline(always)]
 fn current_thread_id() -> ThreadId {
@@ -497,6 +504,9 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot
     return encode_ntex_response(early, version, None::<NoH2Trailers>);
   }
   let bad_req = || encode_ntex_response(early_response(400, b"Bad Request", version != Version::HTTP_2), version, None::<NoH2Trailers>);
+  if !Request::is_valid_live_target(nreq.method().as_str().as_bytes(), nreq.uri().scheme_str(), nreq.uri().authority().map(ntex::url::Authority::as_str), nreq.uri().path_and_query().as_str()) {
+    return bad_req();
+  }
   let authority = match (nreq.head().authority(), nreq.uri().authority().map(ntex::url::Authority::as_str)) {
     (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => return bad_req(),
     (a, b) => a.or(b),

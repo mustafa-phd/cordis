@@ -63,20 +63,31 @@ pub(super) fn check_single_path_dotfiles(path: &str, dotfiles: DotfilesPolicy) -
   Ok(())
 }
 
-fn resolve_root_url(root: &str) -> Res<Url> {
+fn ensure_trailing_slash(mut raw: Url) -> Url {
+  let path = raw.path();
+  let trimmed = path.trim_end_matches('/');
+  if path.len() != trimmed.len() + 1 || !path.ends_with('/') {
+    let mut normalized = String::with_capacity(trimmed.len() + 1);
+    normalized.push_str(trimmed);
+    normalized.push('/');
+    raw.set_path(&normalized);
+  }
+  raw
+}
+
+fn resolve_root_url(fs: &Fs, root: &str) -> Res<Url> {
   if root.contains("://") {
-    let mut raw = Url::parse(root).map_err(|e| ServerError::internal(e.to_string()))?;
-    let path = raw.path();
-    let trimmed = path.trim_end_matches('/');
-    if path.len() != trimmed.len() + 1 || !path.ends_with('/') {
-      let mut normalized = String::with_capacity(trimmed.len() + 1);
-      normalized.push_str(trimmed);
-      normalized.push('/');
-      raw.set_path(&normalized);
-    }
-    Ok(raw)
+    let raw = Url::parse(root).map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(ensure_trailing_slash(raw))
   } else {
     let p = std::path::PathBuf::from(root);
+    if !p.is_absolute()
+      && let Some(base) = fs.base_url()
+    {
+      let base_dir = ensure_trailing_slash(base.clone());
+      let joined = if root.is_empty() || root == "." { base_dir } else { base_dir.join(root).map_err(|e| ServerError::internal(e.to_string()))? };
+      return Ok(ensure_trailing_slash(joined));
+    }
     Url::from_directory_path(if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) }).map_err(|_| ServerError::internal(format!("invalid root: {root}")))
   }
 }
@@ -245,7 +256,8 @@ struct ConfinedRootCache {
 
 impl ConfinedRootCache {
   fn new(fs: Fs, root: &str) -> Res<Self> {
-    Ok(Self { fs, raw_root: resolve_root_url(root)?, entry: ArcSwapOption::empty() })
+    let raw_root = resolve_root_url(&fs, root)?;
+    Ok(Self { fs, raw_root, entry: ArcSwapOption::empty() })
   }
 
   async fn resolve(&self) -> Result<ConfinedRoot, FsError> {
@@ -424,7 +436,7 @@ async fn is_cached_root_valid(fs: &Fs, raw_root: &Url, validity: &RootValidity) 
 
 pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Result<ConfinedRoot, FsError> {
   let direct_key = root_str.contains("://") || std::path::Path::new(root_str).is_absolute();
-  let initial_raw_root = if direct_key { None } else { Some(resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?) };
+  let initial_raw_root = if direct_key { None } else { Some(resolve_root_url(fs, root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?) };
   let (fs_id, mount_gen) = fs.cache_identity();
   let policy_id = fs.policy_id();
   let key: SharedRootKey = (fs_id, mount_gen, policy_id, Arc::from(initial_raw_root.as_ref().map_or(root_str, Url::as_str)));
@@ -438,7 +450,7 @@ pub(super) async fn resolve_shared_confined_root(fs: &Fs, root_str: &str) -> Res
   }
   let raw_root = match initial_raw_root.or(stale_raw_root) {
     Some(u) => u,
-    None => resolve_root_url(root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?,
+    None => resolve_root_url(fs, root_str).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?,
   };
   let real = fs.realpath(raw_root.clone()).await?;
   let confined = confine_root_dir(fs, real.as_str().trim_end_matches('/'))?;

@@ -261,7 +261,7 @@ pub(super) async fn execute_http_pipeline_guarded(
   });
   #[cfg(feature = "compression")]
   let ae = (state.config.compression.enabled && has_headers).then(|| req.headers().get_ntex_joined(&header::ACCEPT_ENCODING)).flatten();
-  let (is_head, res, mut on_send_ran) = (req.method().as_bytes() == b"HEAD", Response::new_with_early_hints(early_hints), false);
+  let (res, mut on_send_ran) = (Response::new_with_early_hints(early_hints), false);
   let has_global = state.flags.has_global_hooks.load(Ordering::Acquire);
   let has_req_hooks = state.ctx.has_hooks_of::<ServerRequestEvent>();
   let mut dl = if (has_global || has_req_hooks) && state.flags.has_route_timeout_override.load(Ordering::Acquire) {
@@ -293,7 +293,7 @@ pub(super) async fn execute_http_pipeline_guarded(
   }
   #[cfg(feature = "compression")]
   apply_response_compression(&state.config.compression, ae.as_deref(), &mut data).await;
-  if is_head {
+  if req.method().as_bytes() == b"HEAD" {
     let content_length = match &data.body {
       FinalizedBody::Bytes(b) => Some(b.len() as u64),
       FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } | FinalizedBody::Head { content_length } => {

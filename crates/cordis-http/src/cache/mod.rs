@@ -401,6 +401,9 @@ impl CacheTx {
   async fn store_response(&self, method: &str, key_url: &str, fallback_url: &str, req_headers: &HttpHeaders, req_cc: &CacheControl, resp: &HttpResponse, response_time: u64) {
     let resp_cc = parse_cache_control(&resp.headers);
     let Some(vary_names) = policy::can_store_response(req_headers, req_cc, resp.status, &resp.headers, &resp_cc, self.shared) else {
+      if resp_cc.no_store || policy::has_vary_star(&resp.headers) {
+        self.store.delete_url_fast(key_url).await;
+      }
       return;
     };
     let credential_fingerprint = self.store.credential_fingerprint(req_headers);

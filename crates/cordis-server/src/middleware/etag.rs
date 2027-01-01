@@ -141,13 +141,34 @@ mod native {
     });
   }
 
-  pub fn register(ctx: &cordis_core::Context, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
+  pub(crate) fn on_send_with_compression(cfg: EtagConfig, #[cfg(feature = "compression")] comp: CompressionConfig) -> crate::OnSendHook {
+    std::sync::Arc::new(move |req, res| {
+      if cfg.enabled && matches!(req.method(), "GET" | "HEAD") {
+        apply_etag(
+          &req, &res, &cfg, #[cfg(feature = "compression")]
+          &comp,
+        );
+      }
+      Box::pin(std::future::ready(Ok(())))
+    })
+  }
+
+  pub fn on_send(cfg: EtagConfig) -> crate::OnSendHook {
+    on_send_with_compression(
+      cfg,
+      #[cfg(feature = "compression")]
+      CompressionConfig { enabled: false, ..CompressionConfig::default() },
+    )
+  }
+
+  fn register_scoped(ctx: &cordis_core::Context, prefix: Option<String>, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
     let srv = super::super::get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
     #[cfg(feature = "compression")]
     let comp = srv.compression_config().clone();
     srv.on_send(ctx, move |req, res| {
-      if matches!(req.method(), "GET" | "HEAD") {
+      let in_scope = prefix.as_deref().is_none_or(|pfx| super::super::path_matches_prefix(req.path(), pfx));
+      if in_scope && matches!(req.method(), "GET" | "HEAD") {
         apply_etag(
           &req, &res, &cfg, #[cfg(feature = "compression")]
           &comp,
@@ -156,7 +177,17 @@ mod native {
       std::future::ready(Ok(()))
     })
   }
+
+  pub fn register(ctx: &cordis_core::Context, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
+    register_scoped(ctx, super::super::resolve_server_prefix(ctx), cfg)
+  }
+
+  pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
+    register_scoped(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), cfg)
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::register;
+pub(crate) use native::on_send_with_compression;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{on_send, register, register_prefix};

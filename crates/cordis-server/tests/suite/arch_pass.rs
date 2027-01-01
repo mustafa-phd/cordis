@@ -23,7 +23,7 @@ use crate::common::{run_h2_client, start_h2_server};
 async fn h2_authority_preserved_for_host_acl_and_request_host_accessors() {
   let (ctx, server, cert_pem) = start_h2_server(|_| {}).await;
   let port = server.port();
-  acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["localhost".into()])), deny_hosts: vec![] }).unwrap();
+  acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["localhost".into()])), deny_hosts: vec!["127.0.0.1".into()] }).unwrap();
   get_sync(&server, &ctx, "/whoami", |req, res| {
     res.text(format!("{}|{}", req.header("host").unwrap_or_default(), req.headers().get("host").unwrap_or("<missing>")));
     Ok(())

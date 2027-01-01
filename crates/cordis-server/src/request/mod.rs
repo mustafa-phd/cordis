@@ -660,6 +660,54 @@ impl Request {
     }
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
+  #[inline]
+  pub(in crate::runtime) fn is_valid_live_target(method: &[u8], scheme: Option<&str>, authority: Option<&str>, path_and_query: &str) -> bool {
+    #[inline]
+    fn valid_percent_escapes(bytes: &[u8]) -> bool {
+      let mut i = 0;
+      while i < bytes.len() {
+        if bytes[i] == b'%' {
+          if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+            return false;
+          }
+          i += 3;
+        } else {
+          i += 1;
+        }
+      }
+      true
+    }
+    #[inline]
+    fn valid_target_bytes(s: &str) -> bool {
+      let bytes = s.as_bytes();
+      let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
+      (acc & 2) == 0 && ((acc & 1) == 0 || valid_percent_escapes(bytes))
+    }
+    match (scheme, authority) {
+      (None, None) => {
+        if path_and_query.is_empty() || !valid_target_bytes(path_and_query) {
+          return false;
+        }
+        if path_and_query.starts_with('/') && method != b"CONNECT" {
+          true
+        } else if path_and_query == "*" {
+          method == b"OPTIONS"
+        } else {
+          false
+        }
+      }
+      (None, Some(auth)) => {
+        method == b"CONNECT"
+          && valid_target_bytes(auth)
+          && !auth.contains(['/', '?', '@'])
+          && auth.rsplit_once(':').is_some_and(|(h, p)| cordis_http::parse_port_bytes(p.as_bytes()).is_some_and(|port| port != 0) && url::Host::parse(h).is_ok())
+      }
+      (Some(_), Some(auth)) => method != b"CONNECT" && !auth.is_empty() && !auth.contains('@') && valid_target_bytes(auth) && (path_and_query.is_empty() || valid_target_bytes(path_and_query)),
+      (Some(_), None) => false,
+    }
+  }
+
   #[inline]
   pub fn query_param(&self, key: &str) -> Option<&str> {
     let raw = self.raw_query()?;

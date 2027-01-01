@@ -17,6 +17,7 @@ mod core;
 mod h2_conformance;
 mod informational;
 mod insights_regression;
+mod parity_regression;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_proxy;
 mod socks_and_perf;

@@ -1,4 +1,4 @@
-use super::policy::{CacheControl, credential_fingerprint, credential_fingerprints_match, parse_cache_control, vary_matches};
+use super::policy::{CacheControl, credential_fingerprint, credential_fingerprints_match, has_vary_star, parse_cache_control, vary_matches};
 use super::{CacheConfig, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS};
 use crate::headers::HttpHeaders;
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use std::{
   ops::Deref,
   pin::Pin,
   sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
   },
 };
@@ -153,10 +153,15 @@ pub struct SharedCacheStore {
   credential_key: [u8; 32],
 }
 
+fn custom_store_credential_key() -> [u8; 32] {
+  static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+  *KEY.get_or_init(generate_credential_key)
+}
+
 impl SharedCacheStore {
   pub fn new(store: Arc<dyn HttpCacheStore>) -> Self {
     let memory = store.as_memory_store().cloned();
-    let credential_key = memory.as_ref().map_or_else(generate_credential_key, |m| m.inner.credential_key);
+    let credential_key = memory.as_ref().map_or_else(custom_store_credential_key, |m| m.inner.credential_key);
     Self { store, memory, credential_key }
   }
   pub(crate) fn from_memory(store: MemoryCacheStore) -> Self {
@@ -180,6 +185,7 @@ impl SharedCacheStore {
     let entry = self.store.get(method, url, req_headers).await?;
     let expected_fp = self.credential_fingerprint(req_headers);
     bail_if!(!credential_fingerprints_match(entry.credential_fingerprint, expected_fp), None);
+    bail_if!(entry.vary.iter().any(|(k, _)| k.trim_ascii() == "*") || has_vary_star(&entry.headers) || !vary_matches(req_headers, &entry.vary), None);
     let resp_cc = parse_cache_control(&entry.headers);
     Some(CacheLookupHit { entry: Arc::new(entry), resp_cc })
   }
