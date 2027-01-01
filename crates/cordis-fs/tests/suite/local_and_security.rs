@@ -1853,6 +1853,102 @@ async fn local_copy_options_exclude_and_deref_symlinks() {
 }
 
 #[tokio::test]
+async fn local_copy_filter_single_recursive_pruning_exclude_and_deref() {
+  use std::collections::HashSet;
+  use std::sync::Mutex;
+
+  let (dir, fs) = (TestDir::new("local-copy-filter"), local_fs());
+  dir.write("src/keep/a.rs", "fn a() {}");
+  dir.write("src/keep/skip.txt", "skip");
+  dir.write("src/keep/debug.log", "log");
+  dir.write("src/pruned/deep/secret.rs", "secret");
+  dir.write("src/excluded_dir/ignored.rs", "ignored");
+  dir.write("src/real_file.txt", "real-file");
+  dir.write("src/real_dir/inside.rs", "inside");
+  #[cfg(unix)]
+  {
+    dir.symlink(dir.join("src/real_file.txt"), "src/link_file.txt");
+    dir.symlink(dir.join("src/real_dir"), "src/link_dir");
+    dir.symlink(dir.join("src/real_dir"), "src/excluded_link_dir");
+  }
+
+  // Single-entry rejection & acceptance
+  let single_seen = Arc::new(Mutex::new(Vec::new()));
+  let single_seen_cb = Arc::clone(&single_seen);
+  let rej_opts = CopyOptions::default().filter(move |e| {
+    single_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    false
+  });
+  assert_eq!(fs.copy_with(dir.url("src/keep/a.rs"), dir.url("single_rej.rs"), rej_opts).await.unwrap(), 0);
+  assert!(!dir.join("single_rej.rs").exists());
+  assert_eq!(*single_seen.lock().unwrap(), vec![(String::new(), EntryType::File, 0)]);
+
+  let ok_opts = CopyOptions::default().filter(|e| e.relative_path.is_empty() && e.depth == 0 && e.entry_type == EntryType::File);
+  assert_eq!(fs.copy_with(dir.url("src/keep/a.rs"), dir.url("single_ok.rs"), ok_opts).await.unwrap(), 9);
+  assert_eq!(fs.read_text(dir.url("single_ok.rs")).await.unwrap(), "fn a() {}");
+
+  // Root rejection
+  let root_seen = Arc::new(Mutex::new(Vec::new()));
+  let root_seen_cb = Arc::clone(&root_seen);
+  let root_opts = CopyOptions { recursive: true, ..Default::default() }.filter(move |e| {
+    root_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    e.depth > 0
+  });
+  assert_eq!(fs.copy_with(dir.url("src"), dir.url("dst_root_rej"), root_opts).await.unwrap(), 0);
+  assert!(!dir.join("dst_root_rej").exists());
+  assert_eq!(*root_seen.lock().unwrap(), vec![(String::new(), EntryType::Directory, 0)]);
+
+  // Recursive allowlist, pruning, and exclude precedence
+  let rec_seen = Arc::new(Mutex::new(Vec::new()));
+  let rec_seen_cb = Arc::clone(&rec_seen);
+  let rec_opts = CopyOptions { recursive: true, exclude: vec!["**/*.log".into(), "excluded_dir/".into()], ..Default::default() }.filter(move |e| {
+    rec_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    if e.relative_path == "pruned" {
+      return false;
+    }
+    e.entry_type == EntryType::Directory || (e.entry_type == EntryType::File && e.relative_path.ends_with(".rs"))
+  });
+  assert_eq!(fs.copy_with(dir.url("src"), dir.url("dst_rec"), rec_opts).await.unwrap(), 15);
+  assert!(
+    dir.join("dst_rec/keep/a.rs").exists()
+      && dir.join("dst_rec/real_dir/inside.rs").exists()
+      && !dir.join("dst_rec/keep/skip.txt").exists()
+      && !dir.join("dst_rec/keep/debug.log").exists()
+      && !dir.join("dst_rec/pruned").exists()
+      && !dir.join("dst_rec/excluded_dir").exists()
+  );
+  {
+    let rec_log = rec_seen.lock().unwrap();
+    assert!(rec_log.iter().any(|(r, et, d)| r == "pruned" && *et == EntryType::Directory && *d == 1));
+    assert!(!rec_log.iter().any(|(r, _, _)| r.starts_with("pruned/")));
+    assert!(!rec_log.iter().any(|(r, _, _)| r == "keep/debug.log" || r == "excluded_dir" || r.starts_with("excluded_dir/")));
+  }
+
+  #[cfg(unix)]
+  {
+    let deref_seen = Arc::new(Mutex::new(Vec::new()));
+    let deref_seen_cb = Arc::clone(&deref_seen);
+    let deref_opts = CopyOptions { recursive: true, dereference: true, exclude: vec!["**/*.log".into(), "excluded_dir/".into(), "excluded_link_dir/".into()], ..Default::default() }.filter(move |e| {
+      deref_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+      e.relative_path != "pruned"
+    });
+    fs.copy_with(dir.url("src"), dir.url("dst_deref"), deref_opts).await.unwrap();
+    assert!(
+      dir.join("dst_deref/link_file.txt").exists() && dir.join("dst_deref/link_dir/inside.rs").exists() && !dir.join("dst_deref/excluded_link_dir").exists() && !dir.join("dst_deref/pruned").exists()
+    );
+    assert_eq!(fs.lstat(dir.url("dst_deref/link_file.txt")).await.unwrap().entry_type, EntryType::File);
+    assert_eq!(fs.lstat(dir.url("dst_deref/link_dir")).await.unwrap().entry_type, EntryType::Directory);
+    let deref_log = deref_seen.lock().unwrap();
+    assert!(deref_log.iter().any(|(r, et, d)| r == "link_file.txt" && *et == EntryType::File && *d == 1));
+    assert!(deref_log.iter().any(|(r, et, d)| r == "link_dir" && *et == EntryType::Directory && *d == 1));
+    assert!(!deref_log.iter().any(|(r, _, _)| r == "excluded_link_dir" || r.starts_with("excluded_link_dir/")));
+    assert!(!deref_log.iter().any(|(r, _, _)| r.starts_with("pruned/")));
+    let unique: HashSet<&str> = deref_log.iter().map(|(r, _, _)| r.as_str()).collect();
+    assert_eq!(unique.len(), deref_log.len(), "each entry should be evaluated at most once: {deref_log:?}");
+  }
+}
+
+#[tokio::test]
 async fn local_resolve_and_open_batch_inline_stream_head_and_confinement() {
   let (dir, fs) = (TestDir::new("local-resolve-open-batch"), local_fs());
   dir.write("root/small.txt", "hello-small");

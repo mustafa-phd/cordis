@@ -344,16 +344,25 @@ async fn policy_enforces_and_redacts_on_memory_fs() {
 #[test]
 fn copy_options_defaults_and_serde() {
   let def = CopyOptions::default();
-  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new() });
+  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false, dereference: false, preserve_timestamps: false, exclude: Vec::new(), filter: None });
   for (json, exp) in [
     ("{}", def.clone()),
     (r#"{"recursive":true}"#, CopyOptions { recursive: true, ..def.clone() }),
     (r#"{"force":false,"error_on_exist":true}"#, CopyOptions { force: false, error_on_exist: true, ..def.clone() }),
     (r#"{"dereference":true,"preserve_timestamps":true}"#, CopyOptions { dereference: true, preserve_timestamps: true, ..def.clone() }),
-    (r#"{"recursive":true,"exclude":["*.log","node_modules/"]}"#, CopyOptions { recursive: true, exclude: vec!["*.log".into(), "node_modules/".into()], ..def }),
+    (r#"{"recursive":true,"exclude":["*.log","node_modules/"]}"#, CopyOptions { recursive: true, exclude: vec!["*.log".into(), "node_modules/".into()], ..def.clone() }),
   ] {
     assert_eq!(serde_json::from_str::<CopyOptions>(json).unwrap(), exp);
   }
+  let with_filter = CopyOptions::default().filter(|e| e.depth == 0);
+  assert!(with_filter.filter.is_some());
+  assert!(format!("{with_filter:?}").contains("filter: Some(<fn>)"));
+  assert_eq!(with_filter, with_filter.clone());
+  assert_ne!(with_filter, CopyOptions::default().filter(|e| e.depth == 0));
+  assert_ne!(with_filter, def);
+  let ser = serde_json::to_string(&with_filter).unwrap();
+  assert!(!ser.contains("filter"));
+  assert_eq!(serde_json::from_str::<CopyOptions>(&ser).unwrap(), def);
 }
 
 #[cfg(feature = "memory")]
@@ -1457,6 +1466,146 @@ async fn copy_options_exclude_files_subtrees_symlinks_and_invalid_glob() {
   ] {
     assert_eq!(fs.exists(p).await.unwrap(), exp, "{p}");
   }
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_copy_filter_single_recursive_pruning_exclude_and_deref() {
+  use std::collections::HashSet;
+  use std::sync::Mutex;
+
+  let fs = mounted_mem();
+  mkdirs(&fs, &["memory:///src/keep", "memory:///src/pruned/deep", "memory:///src/excluded_dir", "memory:///src/real_dir"]).await;
+  writes(
+    &fs,
+    &[
+      ("memory:///src/keep/a.rs", "fn a() {}"),
+      ("memory:///src/keep/notes.txt", "notes"),
+      ("memory:///src/keep/debug.log", "log"),
+      ("memory:///src/pruned/deep/secret.rs", "secret"),
+      ("memory:///src/excluded_dir/ignored.rs", "ignored"),
+      ("memory:///src/real_file.txt", "real-file"),
+      ("memory:///src/real_dir/inside.rs", "inside"),
+    ],
+  )
+  .await;
+  fs.symlink("real_file.txt", "memory:///src/link_file.txt").await.unwrap();
+  fs.symlink("real_dir", "memory:///src/link_dir").await.unwrap();
+  fs.symlink("real_dir", "memory:///src/excluded_link_dir").await.unwrap();
+
+  // Single-entry rejection & acceptance
+  let single_seen = Arc::new(Mutex::new(Vec::new()));
+  let single_seen_cb = Arc::clone(&single_seen);
+  let rej_opts = CopyOptions::default().filter(move |e| {
+    single_seen_cb.lock().unwrap().push((e.src.as_str().to_owned(), e.dest.as_str().to_owned(), e.relative_path.to_owned(), e.entry_type, e.depth));
+    false
+  });
+  assert_eq!(fs.copy_with("memory:///src/keep/a.rs", "memory:///single_rej.rs", rej_opts).await.unwrap(), 0);
+  assert!(!fs.exists("memory:///single_rej.rs").await.unwrap());
+  assert_eq!(*single_seen.lock().unwrap(), vec![("memory:///src/keep/a.rs".to_owned(), "memory:///single_rej.rs".to_owned(), String::new(), EntryType::File, 0)]);
+
+  let ok_opts = CopyOptions::default().filter(|e| e.relative_path.is_empty() && e.depth == 0 && e.entry_type == EntryType::File);
+  assert_eq!(fs.copy_with("memory:///src/keep/a.rs", "memory:///single_ok.rs", ok_opts).await.unwrap(), 9);
+  assert_eq!(fs.read_text("memory:///single_ok.rs").await.unwrap(), "fn a() {}");
+
+  let sym_seen = Arc::new(Mutex::new(Vec::new()));
+  let sym_seen_cb = Arc::clone(&sym_seen);
+  assert_eq!(
+    fs.copy_with(
+      "memory:///src/link_file.txt",
+      "memory:///single_sym_rej.txt",
+      CopyOptions::default().filter(move |e| {
+        sym_seen_cb.lock().unwrap().push(e.entry_type);
+        false
+      }),
+    )
+    .await
+    .unwrap(),
+    0
+  );
+  let sym_deref_seen = Arc::new(Mutex::new(Vec::new()));
+  let sym_deref_cb = Arc::clone(&sym_deref_seen);
+  assert_eq!(
+    fs.copy_with(
+      "memory:///src/link_file.txt",
+      "memory:///single_sym_deref_rej.txt",
+      CopyOptions { dereference: true, ..Default::default() }.filter(move |e| {
+        sym_deref_cb.lock().unwrap().push(e.entry_type);
+        false
+      }),
+    )
+    .await
+    .unwrap(),
+    0
+  );
+  assert_eq!(*sym_seen.lock().unwrap(), vec![EntryType::Symlink]);
+  assert_eq!(*sym_deref_seen.lock().unwrap(), vec![EntryType::File]);
+
+  // Root rejection (depth == 0) must return Ok(0), not create destination, and not visit children
+  let root_seen = Arc::new(Mutex::new(Vec::new()));
+  let root_seen_cb = Arc::clone(&root_seen);
+  let root_rej = CopyOptions { recursive: true, ..Default::default() }.filter(move |e| {
+    root_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    e.depth > 0
+  });
+  assert_eq!(fs.copy_with("memory:///src", "memory:///dst_root_rej", root_rej).await.unwrap(), 0);
+  assert!(!fs.exists("memory:///dst_root_rej").await.unwrap());
+  assert_eq!(*root_seen.lock().unwrap(), vec![(String::new(), EntryType::Directory, 0)]);
+
+  // Recursive allowlist, directory pruning without visiting descendants, and exclude precedence
+  let rec_seen = Arc::new(Mutex::new(Vec::new()));
+  let rec_seen_cb = Arc::clone(&rec_seen);
+  let rec_opts = CopyOptions { recursive: true, exclude: vec!["**/*.log".into(), "excluded_dir/".into()], ..Default::default() }.filter(move |e| {
+    rec_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    if e.relative_path == "pruned" {
+      return false;
+    }
+    e.entry_type == EntryType::Directory || (e.entry_type == EntryType::File && e.relative_path.ends_with(".rs"))
+  });
+  assert_eq!(fs.copy_with("memory:///src", "memory:///dst_rec", rec_opts).await.unwrap(), 15);
+  for (p, exp) in [
+    ("memory:///dst_rec/keep/a.rs", true),
+    ("memory:///dst_rec/real_dir/inside.rs", true),
+    ("memory:///dst_rec/keep/notes.txt", false),
+    ("memory:///dst_rec/keep/debug.log", false),
+    ("memory:///dst_rec/pruned", false),
+    ("memory:///dst_rec/excluded_dir", false),
+    ("memory:///dst_rec/link_file.txt", false),
+    ("memory:///dst_rec/link_dir", false),
+  ] {
+    assert_eq!(fs.exists(p).await.unwrap(), exp, "{p}");
+  }
+  {
+    let rec_log = rec_seen.lock().unwrap();
+    assert!(rec_log.iter().any(|(r, et, d)| r == "pruned" && *et == EntryType::Directory && *d == 1));
+    assert!(!rec_log.iter().any(|(r, _, _)| r.starts_with("pruned/")));
+    assert!(!rec_log.iter().any(|(r, _, _)| r == "keep/debug.log" || r == "excluded_dir" || r.starts_with("excluded_dir/")));
+    assert!(rec_log.iter().any(|(r, et, d)| r == "link_file.txt" && *et == EntryType::Symlink && *d == 1));
+    assert!(rec_log.iter().any(|(r, et, d)| r == "link_dir" && *et == EntryType::Symlink && *d == 1));
+  }
+
+  // Dereference symlinks: resolved EntryType, exclude precedence on dereferenced dir symlink, single evaluation per entry
+  let deref_seen = Arc::new(Mutex::new(Vec::new()));
+  let deref_seen_cb = Arc::clone(&deref_seen);
+  let deref_opts = CopyOptions { recursive: true, dereference: true, exclude: vec!["**/*.log".into(), "excluded_dir/".into(), "excluded_link_dir/".into()], ..Default::default() }.filter(move |e| {
+    deref_seen_cb.lock().unwrap().push((e.relative_path.to_owned(), e.entry_type, e.depth));
+    e.relative_path != "pruned"
+  });
+  fs.copy_with("memory:///src", "memory:///dst_deref", deref_opts).await.unwrap();
+  for (p, exp) in
+    [("memory:///dst_deref/link_file.txt", true), ("memory:///dst_deref/link_dir/inside.rs", true), ("memory:///dst_deref/excluded_link_dir", false), ("memory:///dst_deref/pruned", false)]
+  {
+    assert_eq!(fs.exists(p).await.unwrap(), exp, "{p}");
+  }
+  assert_eq!(fs.lstat("memory:///dst_deref/link_file.txt").await.unwrap().entry_type, EntryType::File);
+  assert_eq!(fs.lstat("memory:///dst_deref/link_dir").await.unwrap().entry_type, EntryType::Directory);
+  let deref_log = deref_seen.lock().unwrap();
+  assert!(deref_log.iter().any(|(r, et, d)| r == "link_file.txt" && *et == EntryType::File && *d == 1));
+  assert!(deref_log.iter().any(|(r, et, d)| r == "link_dir" && *et == EntryType::Directory && *d == 1));
+  assert!(!deref_log.iter().any(|(r, _, _)| r == "excluded_link_dir" || r.starts_with("excluded_link_dir/")));
+  assert!(!deref_log.iter().any(|(r, _, _)| r.starts_with("pruned/")));
+  let unique: HashSet<&str> = deref_log.iter().map(|(r, _, _)| r.as_str()).collect();
+  assert_eq!(unique.len(), deref_log.len(), "each entry should be evaluated at most once: {deref_log:?}");
 }
 
 #[cfg(feature = "memory")]
