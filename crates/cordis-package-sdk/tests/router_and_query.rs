@@ -320,3 +320,192 @@ fn router_middleware_chaining_mutation_and_short_circuit() {
   assert_eq!(r405.status, 405);
   assert_eq!(r405.header_values("x-resp-order").collect::<Vec<_>>(), vec!["m2", "m1"]);
 }
+
+#[test]
+fn router_multi_wildcard_matching_is_linear_and_resists_backtracking_dos() {
+  let mut router = Router::new();
+  router.get("/*a/*b/*c/*d/end", |_req, params| {
+    Response::text(format!("{}|{}|{}|{}", params.get("a").unwrap_or(""), params.get("b").unwrap_or(""), params.get("c").unwrap_or(""), params.get("d").unwrap_or(""),))
+  });
+
+  // Valid multi-wildcard match still works.
+  let hit = router.handle(Request::get("/one/two/three/end"));
+  assert_eq!(hit.status, 200);
+  assert_eq!(hit.body_text().unwrap(), "one/two/three|||");
+
+  // Unmatched 64-segment path against a 4-wildcard route would take ~700k recursive calls
+  // without memoization; with O(nodes * N) memoization it completes in microseconds.
+  let long_unmatched = format!("/{}", (0..64).map(|i| format!("seg{i}")).collect::<Vec<_>>().join("/"));
+  let start = std::time::Instant::now();
+  let miss = router.handle(Request::get(long_unmatched));
+  let elapsed = start.elapsed();
+  assert_eq!(miss.status, 404);
+  assert!(elapsed.as_millis() < 250, "4-wildcard unmatched path took unexpectedly long: {elapsed:?}");
+}
+
+#[test]
+fn router_normalizes_and_percent_decodes_paths_before_matching() {
+  let mut router = Router::new();
+  router
+    .get("/users/me", |_req, _params| Response::text("static-me"))
+    .get("/users/:id", |_req, params| Response::text(format!("param:{}", params.get("id").unwrap_or(""))))
+    .get("/files/*path", |_req, params| Response::text(format!("file:{}", params.get("path").unwrap_or(""))));
+
+  // Percent-encoded characters cannot bypass static routes to hit dynamic routes.
+  assert_eq!(router.handle(Request::get("/users/%6de")).body_text().unwrap(), "static-me");
+  assert_eq!(router.handle(Request::get("/users/%6d%65")).body_text().unwrap(), "static-me");
+
+  // Dot and dot-dot segments are normalized before static & dynamic matching.
+  assert_eq!(router.handle(Request::get("/users/./me")).body_text().unwrap(), "static-me");
+  assert_eq!(router.handle(Request::get("/users/%2e/me")).body_text().unwrap(), "static-me");
+  assert_eq!(router.handle(Request::get("/users/other/../me")).body_text().unwrap(), "static-me");
+  assert_eq!(router.handle(Request::get("/users/other/%2e%2e/me")).body_text().unwrap(), "static-me");
+  assert_eq!(router.handle(Request::get("/files/a/../b")).body_text().unwrap(), "file:b");
+  assert_eq!(router.handle(Request::get("/files/a/..")).body_text().unwrap(), "file:");
+
+  // Dotfiles and filenames with dots still work cleanly.
+  assert_eq!(router.handle(Request::get("/files/.hidden")).body_text().unwrap(), "file:.hidden");
+  assert_eq!(router.handle(Request::get("/files/report.v1.pdf")).body_text().unwrap(), "file:report.v1.pdf");
+
+  // Single-decoding: percent-encoded '%' must not be double-decoded.
+  assert_eq!(router.handle(Request::get("/users/100%25")).body_text().unwrap(), "param:100%");
+  assert_eq!(router.handle(Request::get("/users/%252e%252e")).body_text().unwrap(), "param:%2e%2e");
+
+  // Root-escaping traversal, encoded slashes/backslashes/NUL, and malformed percent-encoding -> 400.
+  for bad in [
+    "/../etc/passwd", "/files/../../etc/passwd", "/files/%2e%2e/%2e%2e/etc/passwd", "/users/a%2fb", "/users/a%2Fb", "/users/a%5cb", "/users/a%5Cb", "/users/a%00b", "/users/bad%2", "/users/bad%ZZ",
+    "/users/bad%FF",
+  ] {
+    let resp = router.handle(Request::get(bad));
+    assert_eq!(resp.status, 400, "path {bad:?} must be rejected with 400");
+  }
+}
+
+#[test]
+fn request_path_and_query_strip_fragments_on_relative_paths() {
+  let r1 = Request::get("/plain#hash");
+  assert_eq!((r1.path(), r1.query()), ("/plain", None));
+
+  let r2 = Request::get("/search?q=1#section");
+  assert_eq!((r2.path(), r2.query()), ("/search", Some("q=1")));
+
+  let r3 = Request::get("/a#b?c=1");
+  assert_eq!((r3.path(), r3.query()), ("/a", None));
+
+  let mut router = Router::new();
+  router.get("/users/me", |_req, _params| Response::text("ok"));
+  let hit = router.handle(Request::get("/users/me#top"));
+  assert_eq!((hit.status, hit.body_text().unwrap()), (200, "ok"));
+}
+
+#[test]
+fn router_handle_strips_body_and_trailers_on_all_head_responses() {
+  use cordis_package_sdk::wasi_http::HttpHeaders;
+
+  let mut router = Router::new();
+  router
+    .middleware(|req, next| {
+      if req.header_value("x-block") == Some("1") {
+        return Response::forbidden("blocked by middleware");
+      }
+      next.run(req)
+    })
+    .get("/get-only", |_req, _params| {
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-digest", "abc");
+      Response::text("get body").with_trailers(trailers)
+    })
+    .head("/explicit-head", |_req, _params| {
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-digest", "def");
+      Response::text("should be stripped").header("x-head", "1").with_trailers(trailers)
+    })
+    .any("/any", |_req, _params| Response::text("any body"))
+    .post("/post-only", |_req, _params| Response::text("posted"));
+
+  // Explicit HEAD handler body & trailers stripped, headers preserved.
+  let exp = router.handle(Request::head("/explicit-head"));
+  assert_eq!((exp.status, exp.header_value("x-head"), exp.body_bytes(), exp.trailers()), (200, Some("1"), b"".as_slice(), None));
+
+  // GET fallback body & trailers stripped.
+  let fb = router.handle(Request::head("/get-only"));
+  assert_eq!((fb.status, fb.body_bytes(), fb.trailers()), (200, b"".as_slice(), None));
+
+  // `any` handler body stripped on HEAD.
+  let any = router.handle(Request::head("/any"));
+  assert_eq!((any.status, any.body_bytes()), (200, b"".as_slice()));
+
+  // Middleware short-circuit body stripped on HEAD.
+  let mw = router.handle(Request::head("/get-only").header("x-block", "1"));
+  assert_eq!((mw.status, mw.body_bytes()), (403, b"".as_slice()));
+
+  // 404 on HEAD has empty body.
+  let r404 = router.handle(Request::head("/missing"));
+  assert_eq!((r404.status, r404.body_bytes()), (404, b"".as_slice()));
+
+  // 405 on HEAD preserves Allow header and has empty body.
+  let r405 = router.handle(Request::head("/post-only"));
+  assert_eq!((r405.status, r405.headers.get("allow"), r405.body_bytes()), (405, Some("POST"), b"".as_slice()));
+
+  // 400 from path normalization on HEAD has empty body.
+  let r400 = router.handle(Request::head("/../etc/passwd"));
+  assert_eq!((r400.status, r400.body_bytes()), (400, b"".as_slice()));
+}
+
+#[test]
+fn typed_extractors_avoid_body_cloning_and_enforce_json_limit() {
+  let payload = b"zero-clone-payload-buffer".to_vec();
+  let orig_ptr = payload.as_ptr() as usize;
+
+  let mut router = Router::new();
+  router
+    .route_typed(Method::Post, "/raw", |body: Vec<u8>| Response::text(format!("{}", body.as_ptr() as usize)))
+    .route_typed(Method::Post, "/str", |body: String| Response::text(format!("{}", body.as_ptr() as usize)))
+    .route_typed(Method::Post, "/req", |req: Request| Response::text(format!("{}", req.body.as_ptr() as usize)))
+    .route_typed(Method::Post, "/tuple/:id", |(params, body): (Params, Vec<u8>)| Response::text(format!("{}:{}", params.get("id").unwrap_or(""), body.as_ptr() as usize)));
+
+  let raw_resp = router.handle(Request::post("/raw").body(payload));
+  assert_eq!(raw_resp.body_text().unwrap(), format!("{orig_ptr}"));
+
+  let s_payload = b"utf8-zero-clone-buffer".to_vec();
+  let s_ptr = s_payload.as_ptr() as usize;
+  let str_resp = router.handle(Request::post("/str").body(s_payload));
+  assert_eq!(str_resp.body_text().unwrap(), format!("{s_ptr}"));
+
+  let r_payload = b"req-zero-clone-buffer".to_vec();
+  let r_ptr = r_payload.as_ptr() as usize;
+  let req_resp = router.handle(Request::post("/req").body(r_payload));
+  assert_eq!(req_resp.body_text().unwrap(), format!("{r_ptr}"));
+
+  let t_payload = b"tuple-zero-clone-buffer".to_vec();
+  let t_ptr = t_payload.as_ptr() as usize;
+  let tuple_resp = router.handle(Request::post("/tuple/42").body(t_payload));
+  assert_eq!(tuple_resp.body_text().unwrap(), format!("42:{t_ptr}"));
+
+  // Direct Request::into_extract also avoids cloning.
+  let direct_payload = b"direct-owned".to_vec();
+  let direct_ptr = direct_payload.as_ptr() as usize;
+  let extracted = Request::post("/direct").body(direct_payload).into_extract::<Vec<u8>>(Params::default()).unwrap();
+  assert_eq!(extracted.as_ptr() as usize, direct_ptr);
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_package_sdk::wasi_http::{DEFAULT_MAX_JSON_BODY_BYTES, HttpError, Json};
+    use cordis_package_sdk::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct Item {
+      n: u32,
+    }
+
+    router.route_typed(Method::Post, "/bounded-json", |Json(item): Json<Item>| Response::text(format!("{}", item.n)));
+    let oversized = vec![b' '; DEFAULT_MAX_JSON_BODY_BYTES + 1];
+    let resp_413 = router.handle(Request::post("/bounded-json").body(oversized));
+    assert_eq!(resp_413.status, 413);
+    assert!(resp_413.body_text().unwrap().contains("exceeds limit"));
+
+    let small_req = Request::post("/bounded-json").body_json(r#"{"n":7}"#);
+    assert_eq!(small_req.json_bounded::<Item>(64).unwrap(), Item { n: 7 });
+    assert!(matches!(small_req.json_bounded::<Item>(2), Err(HttpError::RequestBodyTooLarge { limit: 2, .. })));
+  }
+}

@@ -1890,3 +1890,197 @@ fn wasi_http_interop_utf8_headers_and_authority_form_uris() {
   // Invalid authority still fails cleanly even on partial URIs.
   assert!(matches!(std_http::Request::try_from(Request::get("/v1").authority("bad host")), Err(HttpError::Other(_))));
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn wasi_http_interop_scheme_without_authority_status_bounds_and_authority_query_uris() {
+  use cordis_package_sdk::wasi_http::http as std_http;
+
+  // 1. Request with scheme (e.g. HTTPS) and no authority converts cleanly without invalid URI error.
+  let health_req = Request::get("/health").scheme(Scheme::Https);
+  let health_std = std_http::Request::try_from(health_req).expect("GET /health with HTTPS scheme and no authority must convert");
+  assert_eq!(health_std.method(), &std_http::Method::GET);
+  assert_eq!(health_std.uri(), "/health");
+  assert!(health_std.uri().scheme().is_none());
+  assert!(health_std.uri().authority().is_none());
+
+  let health_query = Request::get("/health?verbose=1").scheme(Scheme::Https);
+  let health_query_std = std_http::Request::try_from(health_query).expect("GET /health?verbose=1 with HTTPS scheme and no authority must convert");
+  assert_eq!(health_query_std.uri(), "/health?verbose=1");
+
+  // 2. Status codes 600..=999 are rejected in both directions so transport validation and interop agree.
+  for bad_status in [0u16, 99, 600, 650, 700, 999, 1000] {
+    assert_eq!(std_http::Response::try_from(Response::new(bad_status, Vec::new())).expect_err("status must be rejected"), HttpError::InvalidStatus(bad_status));
+  }
+  for bad_ext_status in [600u16, 777, 999] {
+    let ext_resp = std_http::Response::builder().status(std_http::StatusCode::from_u16(bad_ext_status).expect("http crate allows 600..=999")).body(Vec::<u8>::new()).expect("build response");
+    assert_eq!(Response::try_from(ext_resp).expect_err("600..=999 from http::Response must be rejected"), HttpError::InvalidStatus(bad_ext_status));
+  }
+  for ok_status in [100u16, 200, 404, 599] {
+    let std_resp = std_http::Response::try_from(Response::new(ok_status, Vec::new())).expect("valid 100..=599 status");
+    assert_eq!(Response::try_from(std_resp).expect("round-trip valid status").status_code(), ok_status);
+  }
+
+  // 3. Authority URIs with query strings (`?query` without leading `/`) convert and round-trip cleanly.
+  let auth_query_no_scheme = Request::get("?foo=bar&n=1").authority("api.example.com:8080");
+  let auth_query_std = std_http::Request::try_from(auth_query_no_scheme).expect("authority + ?query without scheme");
+  assert_eq!(auth_query_std.uri(), "http://api.example.com:8080/?foo=bar&n=1");
+
+  let auth_query_https = Request::get("?foo=bar").scheme(Scheme::Https).authority("api.example.com");
+  let auth_query_https_std = std_http::Request::try_from(auth_query_https).expect("authority + ?query with https scheme");
+  assert_eq!(auth_query_https_std.uri(), "https://api.example.com/?foo=bar");
+  let back = Request::try_from(auth_query_https_std).expect("round-trip authority + query");
+  assert_eq!((back.scheme_ref(), back.authority_str(), back.path_with_query()), (Some(&Scheme::Https), Some("api.example.com"), "/?foo=bar"));
+
+  let ext_auth_query = std_http::Request::builder().uri("https://api.example.com?x=1").body(Vec::<u8>::new()).expect("build authority?query");
+  let wasi_auth_query = Request::try_from(ext_auth_query).expect("http::Request authority?query -> Request");
+  assert_eq!((wasi_auth_query.scheme_ref(), wasi_auth_query.authority_str(), wasi_auth_query.path_with_query()), (Some(&Scheme::Https), Some("api.example.com"), "/?x=1"));
+}
+
+#[test]
+fn wasi_cloud_sql_ergonomics_typed_values_named_columns_and_transactions() {
+  use cordis_package_sdk::sql_params;
+  use cordis_package_sdk::wasi_cloud::sql::{
+    self, Connection, FromSqlValue, OwnedRow, Row, Rows, SqlColumn, SqlError, SqlExecuteResult, SqlRowSet, SqlValue, SqlValueExt, opt_param, run_transaction_with,
+  };
+
+  // 1. Native unsupported connection open errors.
+  assert!(matches!(sql::open("app"), Err(SqlError::Other(ref m)) if m.contains("wasm32")));
+  assert!(matches!(Connection::open("app"), Err(SqlError::Other(ref m)) if m.contains("wasm32")));
+
+  // 2. sql_params! macro and opt_param helper.
+  let empty: Vec<SqlValue> = sql_params![];
+  assert!(empty.is_empty());
+  let params = sql_params![42i64, "alice", true, 3.5f64, b"bin".as_slice(), opt_param(Some("note")), opt_param(None::<i64>)];
+  assert_eq!(params.len(), 7);
+  assert_eq!(params[0], SqlValue::S64(42));
+  assert_eq!(params[1], SqlValue::Text(String::from("alice")));
+  assert_eq!(params[2], SqlValue::Bool(true));
+  assert_eq!(params[3], SqlValue::F64(3.5));
+  assert_eq!(params[4], SqlValue::Blob(b"bin".to_vec()));
+  assert_eq!(params[5], SqlValue::Text(String::from("note")));
+  assert_eq!(params[6], SqlValue::Null);
+
+  // 3. SqlValueExt accessors and FromSqlValue conversions.
+  assert!(SqlValue::Null.is_null());
+  assert_eq!(SqlValue::Bool(true).as_bool(), Some(true));
+  assert_eq!(SqlValue::S64(99).as_i64(), Some(99));
+  assert_eq!(SqlValue::F64(1.25).as_f64(), Some(1.25));
+  assert_eq!(SqlValue::Text(String::from("hi")).as_str(), Some("hi"));
+  assert_eq!(SqlValue::Blob(vec![1, 2]).as_blob(), Some([1u8, 2].as_slice()));
+  assert_eq!(SqlValue::S64(1).as_str(), None);
+
+  assert!(!bool::from_sql_value(&SqlValue::Bool(false)).unwrap());
+  assert_eq!(i64::from_sql_value(&SqlValue::S64(-7)).unwrap(), -7);
+  assert_eq!(i32::from_sql_value(&SqlValue::S64(123)).unwrap(), 123);
+  assert_eq!(u32::from_sql_value(&SqlValue::S64(456)).unwrap(), 456);
+  assert_eq!(f64::from_sql_value(&SqlValue::F64(2.5)).unwrap(), 2.5);
+  assert_eq!(String::from_sql_value(&SqlValue::Text(String::from("ok"))).unwrap(), "ok");
+  assert_eq!(Vec::<u8>::from_sql_value(&SqlValue::Blob(vec![9, 8])).unwrap(), vec![9, 8]);
+  assert_eq!(Option::<i64>::from_sql_value(&SqlValue::Null).unwrap(), None);
+  assert_eq!(Option::<i64>::from_sql_value(&SqlValue::S64(5)).unwrap(), Some(5));
+  assert_eq!(SqlValue::from_sql_value(&SqlValue::Bool(true)).unwrap(), SqlValue::Bool(true));
+
+  // Checked range and type mismatch errors.
+  assert!(matches!(i32::from_sql_value(&SqlValue::S64(i64::MAX)), Err(SqlError::InvalidQuery(_))));
+  assert!(matches!(u32::from_sql_value(&SqlValue::S64(-1)), Err(SqlError::InvalidQuery(_))));
+  assert!(matches!(String::from_sql_value(&SqlValue::S64(1)), Err(SqlError::InvalidQuery(ref m)) if m.contains("expected text, got s64")));
+
+  // 4. Rows, Row, and OwnedRow named and positional access.
+  let raw_set = SqlRowSet {
+    columns: vec![
+      SqlColumn { name: String::from("id"), type_name: String::from("INTEGER") },
+      SqlColumn { name: String::from("name"), type_name: String::from("TEXT") },
+      SqlColumn { name: String::from("active"), type_name: String::from("BOOLEAN") },
+      SqlColumn { name: String::from("score"), type_name: String::from("REAL") },
+      SqlColumn { name: String::from("payload"), type_name: String::from("BLOB") },
+      SqlColumn { name: String::from("nickname"), type_name: String::from("TEXT") },
+    ],
+    rows: vec![
+      vec![SqlValue::S64(1), SqlValue::Text(String::from("alice")), SqlValue::Bool(true), SqlValue::F64(9.5), SqlValue::Blob(vec![0xAA, 0xBB]), SqlValue::Null],
+      vec![SqlValue::S64(2), SqlValue::Text(String::from("bob")), SqlValue::Bool(false), SqlValue::F64(7.0), SqlValue::Blob(vec![0xCC]), SqlValue::Text(String::from("bobby"))],
+    ],
+  };
+
+  let rows = Rows::from(raw_set.clone());
+  assert_eq!((rows.len(), rows.is_empty(), rows.columns().len()), (2, false, 6));
+  assert_eq!(rows.column_index("name"), Some(1));
+  assert_eq!(rows.column_index("missing"), None);
+  assert_eq!(rows.scalar(), Some(&SqlValue::S64(1)));
+  assert_eq!(rows.as_row_set(), &raw_set);
+
+  let r0: Row<'_> = rows.first().expect("first row");
+  assert_eq!((r0.len(), r0.is_empty()), (6, false));
+  assert_eq!(r0.get_i64("id").unwrap(), 1);
+  assert_eq!(r0.get_i64(0).unwrap(), 1);
+  assert_eq!(r0.get_str("name").unwrap(), "alice");
+  assert!(r0.get_bool("active").unwrap());
+  assert_eq!(r0.get_f64("score").unwrap(), 9.5);
+  assert_eq!(r0.get_blob("payload").unwrap(), &[0xAA, 0xBB]);
+  assert!(r0.is_null("nickname"));
+  assert_eq!(r0.get_opt::<String>("nickname").unwrap(), None);
+  assert_eq!(r0.get_as::<Option<String>>("nickname").unwrap(), None);
+  assert!(matches!(r0.get_str("missing"), Err(SqlError::InvalidQuery(_))));
+  assert!(matches!(r0.get_i64(99), Err(SqlError::InvalidQuery(_))));
+  assert!(matches!(r0.get_i64("name"), Err(SqlError::InvalidQuery(_))));
+
+  let names: Vec<&str> = rows.iter().map(|r| r.get_str("name").unwrap()).collect();
+  assert_eq!(names, vec!["alice", "bob"]);
+  assert_eq!(rows.get(1).unwrap().get_opt::<String>("nickname").unwrap().as_deref(), Some("bobby"));
+
+  let owned: OwnedRow = rows.clone().into_first().expect("into_first");
+  assert_eq!((owned.len(), owned.is_empty()), (6, false));
+  assert_eq!(owned.get_i64("id").unwrap(), 1);
+  assert_eq!(owned.get_str("name").unwrap(), "alice");
+  assert!(owned.get_bool("active").unwrap());
+  assert_eq!(owned.get_f64("score").unwrap(), 9.5);
+  assert_eq!(owned.get_blob("payload").unwrap(), &[0xAA, 0xBB]);
+  assert!(owned.is_null("nickname"));
+  assert_eq!(owned.get_opt::<String>("nickname").unwrap(), None);
+  assert_eq!(owned.into_values().len(), 6);
+
+  assert_eq!(rows.clone().into_scalar(), Some(SqlValue::S64(1)));
+  assert_eq!(SqlRowSet::from(rows), raw_set);
+  assert!(Rows::default().is_empty());
+  assert!(Rows::default().into_first().is_none());
+  assert!(Rows::default().into_scalar().is_none());
+
+  let exec = SqlExecuteResult { rows_affected: 3, last_insert_id: Some(10) };
+  assert_eq!((exec.rows_affected, exec.last_insert_id), (3, Some(10)));
+
+  // 5. Transaction helper: commit on Ok, rollback on Err, preserve original error.
+  let mut committed = false;
+  let mut rolled_back = false;
+  let ok_res: Result<i64, SqlError> = run_transaction_with(
+    "tx-1",
+    |tx| {
+      assert_eq!(*tx, "tx-1");
+      Ok(42)
+    },
+    |_| {
+      committed = true;
+      Ok(())
+    },
+    |_| {
+      rolled_back = true;
+      Ok(())
+    },
+  );
+  assert_eq!((ok_res.unwrap(), committed, rolled_back), (42, true, false));
+
+  let commit_err: Result<i64, SqlError> = run_transaction_with("tx-2", |_| Ok(1), |_| Err(SqlError::Timeout), |_| Ok(()));
+  assert_eq!(commit_err.unwrap_err(), SqlError::Timeout);
+
+  let mut rolled_back_err = false;
+  let err_res: Result<i64, SqlError> = run_transaction_with(
+    "tx-3",
+    |_| Err(SqlError::InvalidQuery(String::from("bad constraint"))),
+    |_| Ok(()),
+    |_| {
+      rolled_back_err = true;
+      Err(SqlError::Connection(String::from("rollback failed")))
+    },
+  );
+  assert!(rolled_back_err);
+  assert_eq!(err_res.unwrap_err(), SqlError::InvalidQuery(String::from("bad constraint")));
+}

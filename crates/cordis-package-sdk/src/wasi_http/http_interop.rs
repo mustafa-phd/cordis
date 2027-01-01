@@ -83,6 +83,7 @@ impl<B> TryFrom<::http::Request<B>> for Request<B> {
     let scheme = parts.uri.scheme().map(Scheme::from);
     let authority = parts.uri.authority().map(|a| String::from(a.as_str()));
     let path_with_query = match parts.uri.path_and_query() {
+      Some(pq) if authority.is_some() && pq.as_str().starts_with('?') => format!("/{}", pq.as_str()),
       Some(pq) => String::from(pq.as_str()),
       None if scheme.is_none() && authority.is_some() => String::new(),
       None => String::from("/"),
@@ -98,16 +99,24 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
   fn try_from(req: Request<B>) -> Result<Self, Self::Error> {
     let method = ::http::Method::try_from(&req.method)?;
     let mut uri_parts = ::http::uri::Parts::default();
-    if let Some(scheme) = &req.scheme {
-      uri_parts.scheme = Some(::http::uri::Scheme::try_from(scheme)?);
-    } else if req.authority.is_some() && !req.path_with_query.is_empty() {
-      uri_parts.scheme = Some(::http::uri::Scheme::HTTP);
-    }
     if let Some(authority) = &req.authority {
+      if let Some(scheme) = &req.scheme {
+        uri_parts.scheme = Some(::http::uri::Scheme::try_from(scheme)?);
+      } else if !req.path_with_query.is_empty() {
+        uri_parts.scheme = Some(::http::uri::Scheme::HTTP);
+      }
       uri_parts.authority = Some(authority.parse().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")))?);
     }
     if !(req.scheme.is_none() && uri_parts.authority.is_some() && req.path_with_query.is_empty()) {
-      let pq = if req.path_with_query.is_empty() { "/" } else { req.path_with_query.as_str() };
+      let pq_owned;
+      let pq = if req.path_with_query.is_empty() {
+        "/"
+      } else if uri_parts.authority.is_some() && req.path_with_query.starts_with('?') {
+        pq_owned = format!("/{}", req.path_with_query);
+        pq_owned.as_str()
+      } else {
+        req.path_with_query.as_str()
+      };
       uri_parts.path_and_query = Some(pq.parse().map_err(|e| HttpError::Other(format!("invalid URI path/query: {e}")))?);
     }
     let uri = ::http::Uri::from_parts(uri_parts).map_err(|e| HttpError::Other(format!("invalid HTTP URI: {e}")))?;
@@ -125,8 +134,12 @@ impl<B> TryFrom<::http::Response<B>> for Response<B> {
 
   fn try_from(resp: ::http::Response<B>) -> Result<Self, Self::Error> {
     let (parts, body) = resp.into_parts();
+    let status = parts.status.as_u16();
+    if !(100..=599).contains(&status) {
+      return Err(HttpError::InvalidStatus(status));
+    }
     let headers = headers_from_http_map(&parts.headers)?;
-    Ok(Self { status: parts.status.as_u16(), headers, body, trailers: None })
+    Ok(Self { status, headers, body, trailers: None })
   }
 }
 
@@ -138,6 +151,9 @@ impl<B> TryFrom<Response<B>> for ::http::Response<B> {
   type Error = HttpError;
 
   fn try_from(resp: Response<B>) -> Result<Self, Self::Error> {
+    if !(100..=599).contains(&resp.status) {
+      return Err(HttpError::InvalidStatus(resp.status));
+    }
     let status = ::http::StatusCode::from_u16(resp.status).map_err(|_| HttpError::InvalidStatus(resp.status))?;
     let headers = headers_to_http_map(&resp.headers)?;
     let mut out = Self::new(resp.body);
