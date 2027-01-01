@@ -449,6 +449,10 @@ impl CronTimeZone {
       }
     }
   }
+  #[inline]
+  pub(crate) fn offset_at_utc_cached(&self, utc_secs: i64, cache: &mut Option<OffsetSegment>) -> i32 {
+    self.segment_at_utc_cached(utc_secs, cache).map_or_else(|| self.offset_at_utc(utc_secs), |seg| seg.offset_secs)
+  }
   pub const fn dst(rule: DstRule) -> Self {
     Self::Dst(rule)
   }

@@ -5,7 +5,8 @@ mod task;
 
 pub(super) use exec::{RepeatFireTimes, schedule_after_job, schedule_repeat_job};
 pub(super) use shard::{DrainedStep, JobRecord, Shard, ShardInner, ShardSync, Slot};
-pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_job_options, validate_options};
+use task::validate_job_options;
+pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_options};
 
 use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobState, TimerHandle, VirtualClock, wait_until};
 use super::types::{DrainOutcome, JobOptions, MisfireNotice, ScheduleError, TimerRemovalReason, emit_misfired, emit_removed};

@@ -297,7 +297,13 @@ impl Shard {
     } else {
       None
     };
+    let new_policy = candidate.overlap.unwrap_or(OverlapPolicy::Skip);
     job.state.write_opts(candidate);
+    if new_policy != OverlapPolicy::BufferOne
+      && let JobBody::Repeat(rb) = &mut job.body
+    {
+      rb.buffered_tick = false;
+    }
     if was_wc != is_now_wc {
       inner.set_slot_wall_clock(self, slot, is_now_wc);
     }
@@ -313,13 +319,7 @@ impl Shard {
     }
     let (h_idx, wc_anchored, remaining_delay, next_run_ms, deferred) = {
       let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
-      (
-        job.heap_index,
-        job.rec_flags & REC_FLAG_WC_ANCHORED != 0,
-        job.remaining_delay,
-        load_ts(&job.state.next_run_ms),
-        flags & FLAG_PAUSED != 0 || job.state.defers_schedule_while_running(flags) || job.heap_index == NONE_SLOT,
-      )
+      (job.heap_index, job.rec_flags & REC_FLAG_WC_ANCHORED != 0, job.remaining_delay, load_ts(&job.state.next_run_ms), flags & FLAG_PAUSED != 0 || job.heap_index == NONE_SLOT)
     };
     ret_if!(deferred, Ok((None, false, None, None)));
     let cal_changed = update.exclusion_calendar.is_some();
@@ -418,6 +418,7 @@ impl Shard {
           .map_or((Duration::ZERO, 0), |r| (r, REC_FLAG_SAVED_REM));
         rb.logical_deadline = None;
         rb.scheduled_ms = None;
+        rb.buffered_tick = false;
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
       }
     }
@@ -499,7 +500,10 @@ impl Shard {
       }
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
-    let (is_now_wc, deferred) = (job.body.is_wall_clock(opts_snap.as_ref()), flags & FLAG_PAUSED != 0 || job.state.defers_schedule_while_running(flags));
+    if let JobBody::Repeat(rb) = &mut job.body {
+      rb.buffered_tick = false;
+    }
+    let (is_now_wc, deferred) = (job.body.is_wall_clock(opts_snap.as_ref()), flags & FLAG_PAUSED != 0 || (job.state.defers_schedule_while_running(flags) && job.heap_index == NONE_SLOT));
     (job.pending_triggers, job.remaining_delay, job.rec_flags) =
       if deferred && flags & FLAG_PAUSED != 0 { paused_rem.map_or((0, Duration::ZERO, 0), |r| (0, r, REC_FLAG_SAVED_REM)) } else { (0, Duration::ZERO, 0) };
     if deferred {

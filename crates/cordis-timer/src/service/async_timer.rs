@@ -37,7 +37,7 @@ pub(super) async fn sleep_in(ctx: &Context, delay: Duration) -> Result<(), CoreE
 
 enum IntervalState {
   Native(Interval),
-  Chunked(Duration),
+  Chunked { period: Duration, next_deadline: Option<Instant> },
 }
 
 /// Fiber-scoped repeating async interval ticker returned by [`super::TimerService::interval_in`].
@@ -58,14 +58,15 @@ impl TimerInterval {
     let signal = ctx.fiber().signal();
     let state = (!signal.is_aborted() && is_context_live(ctx) && Handle::try_current().is_ok()).then(|| {
       let clamped = period.max(MIN_INTERVAL);
+      let first_deadline = Instant::now().checked_add(clamped);
       if clamped <= MAX_SLEEP_CHUNK
-        && let Some(start) = Instant::now().checked_add(clamped)
+        && let Some(start) = first_deadline
       {
         let mut interval = tokio::time::interval_at(start, clamped);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         IntervalState::Native(interval)
       } else {
-        IntervalState::Chunked(clamped)
+        IntervalState::Chunked { period: clamped, next_deadline: first_deadline }
       }
     });
     Self { ctx: ctx.clone(), signal, state }
@@ -94,9 +95,22 @@ impl TimerInterval {
         })
         .await
       }
-      Some(IntervalState::Chunked(period)) => {
+      Some(IntervalState::Chunked { period, next_deadline }) => {
         let period = *period;
-        sleep_in(&self.ctx, period).await.map(|()| Instant::now())
+        let remaining = next_deadline.map_or(period, |dl| dl.saturating_duration_since(Instant::now()));
+        sleep_in(&self.ctx, remaining).await.map(|()| {
+          let now = Instant::now();
+          *next_deadline = match *next_deadline {
+            Some(dl) => {
+              let elapsed_nanos = now.saturating_duration_since(dl).as_nanos();
+              let period_nanos = period.as_nanos().max(1);
+              let steps = elapsed_nanos / period_nanos + 1;
+              u32::try_from(steps).ok().and_then(|s| period.checked_mul(s)).and_then(|d| dl.checked_add(d)).or_else(|| now.checked_add(period))
+            }
+            None => now.checked_add(period),
+          };
+          now
+        })
       }
     };
     if res.is_err() {

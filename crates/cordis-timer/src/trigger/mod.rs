@@ -5,7 +5,8 @@ mod daily;
 
 #[cfg(feature = "cron-tz")]
 use crate::cron::CronError;
-use crate::cron::{SECS_PER_DAY, days_in_month_leap, is_leap_year};
+pub(super) use crate::cron::MS_PER_DAY;
+use crate::cron::{days_in_month_leap, is_leap_year};
 #[cfg(feature = "cron-tz")]
 use crate::tz::{CronTimeZone, DstFoldPolicy, DstGapPolicy, DstPolicy, LocalResolution, OffsetSegment};
 use crate::{civil_from_days, days_from_civil};
@@ -15,7 +16,6 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-pub(super) const MS_PER_DAY: i64 = SECS_PER_DAY * 1_000;
 #[cfg(feature = "cron-tz")]
 pub(super) const MAX_DST_SKIP_ITERATIONS: usize = 400;
 
@@ -301,7 +301,7 @@ impl CalendarIntervalTrigger {
     ret_if!(matches!(self.timezone, CronTimeZone::Utc), None);
     let mut anchor_segment = None;
     let anchor_utc_secs = self.anchor_ms.div_euclid(1_000);
-    let anchor_off = self.timezone.segment_at_utc_cached(anchor_utc_secs, &mut anchor_segment).map_or_else(|| self.timezone.offset_at_utc(anchor_utc_secs), |seg| seg.offset_secs);
+    let anchor_off = self.timezone.offset_at_utc_cached(anchor_utc_secs, &mut anchor_segment);
     let local_anchor_ms = i128::from(self.anchor_ms) + i128::from(anchor_off) * 1_000;
     let anchor_day = i64::try_from(local_anchor_ms.div_euclid(i128::from(MS_PER_DAY))).ok()?;
     let anchor_tod_ms = local_anchor_ms.rem_euclid(i128::from(MS_PER_DAY));
@@ -355,7 +355,7 @@ impl CalendarIntervalTrigger {
     let anchor = self.zoned_anchor?;
     let mut seg_cache = anchor.anchor_segment;
     let target_utc_secs = target.div_euclid(1_000);
-    let target_off = self.timezone.segment_at_utc_cached(target_utc_secs, &mut seg_cache).map_or_else(|| self.timezone.offset_at_utc(target_utc_secs), |seg| seg.offset_secs);
+    let target_off = self.timezone.offset_at_utc_cached(target_utc_secs, &mut seg_cache);
     let target_local_ms = i128::from(target) + i128::from(target_off) * 1_000;
     let mut k = self.estimate_k(anchor.local_anchor_ms, || anchor.anchor_civil, target_local_ms)?;
 

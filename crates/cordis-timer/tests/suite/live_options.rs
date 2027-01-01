@@ -389,3 +389,73 @@ async fn live_update_by_name_and_inactive_noop() {
   assert_eq!(handle.update_options(JobOptionsUpdate::new().with_jitter(Some(ms(10)))), Err(ScheduleError::UnsupportedReschedule));
   assert_eq!(timer.update_options_by_name("named-live", JobOptionsUpdate::new().with_jitter(Some(ms(10)))), Ok(false));
 }
+
+async fn assert_live_overlap_transition(from: OverlapPolicy, to: OverlapPolicy) {
+  let ctx = Context::new();
+  let timer = TimerService;
+  let started = Arc::new(AtomicUsize::new(0));
+  let gate = Arc::new(tokio::sync::Notify::new());
+  let started_cb = Arc::clone(&started);
+  let gate_cb = Arc::clone(&gate);
+
+  let handle = timer
+    .schedule_in(&ctx, TimerSchedule::Every(ms(50)), JobOptions::new().with_overlap(from), move || {
+      let started_cb = Arc::clone(&started_cb);
+      let gate_cb = Arc::clone(&gate_cb);
+      async move {
+        let n = started_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+          gate_cb.notified().await;
+        }
+      }
+    })
+    .unwrap();
+
+  // Trigger run #1 and keep it in-flight while the next tick is pre-armed on the heap.
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == 1, "initial run started").await;
+  assert!(handle.is_running());
+
+  // Switch overlap policy while run #1 is active.
+  handle.update_options(JobOptionsUpdate::new().with_overlap(to)).unwrap();
+
+  // Advance across two scheduled ticks while run #1 is still active.
+  step_ms(50, 2).await;
+  yield_n(8).await;
+  assert_eq!(started.load(Ordering::SeqCst), 1, "new policy {to:?} must not overlap in-flight {from:?} run");
+  assert!(handle.is_active(), "job must remain active after pre-armed ticks fire under {from:?} -> {to:?}");
+
+  // Release run #1.
+  gate.notify_one();
+  yield_n(8).await;
+  assert!(handle.is_active(), "job must not be evicted or orphaned when in-flight {from:?} run completes under {to:?}");
+
+  let expected_after_release = if to == OverlapPolicy::BufferOne {
+    yield_until(|| started.load(Ordering::SeqCst) == 2, "buffered tick fired immediately after release").await;
+    2
+  } else {
+    assert_eq!(started.load(Ordering::SeqCst), 1, "Skip policy must not fire a buffered tick on completion");
+    1
+  };
+
+  // Subsequent scheduled ticks must continue firing normally.
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == expected_after_release + 1, "next scheduled tick fired").await;
+  adv_ms(50).await;
+  yield_until(|| started.load(Ordering::SeqCst) == expected_after_release + 2, "following scheduled tick fired").await;
+
+  handle.cancel();
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_update_overlap_cancel_other_to_skip_and_buffer_one_while_running() {
+  assert_live_overlap_transition(OverlapPolicy::CancelOther, OverlapPolicy::Skip).await;
+  assert_live_overlap_transition(OverlapPolicy::CancelOther, OverlapPolicy::BufferOne).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_update_overlap_allow_all_to_skip_and_buffer_one_while_running() {
+  assert_live_overlap_transition(OverlapPolicy::AllowAll, OverlapPolicy::Skip).await;
+  assert_live_overlap_transition(OverlapPolicy::AllowAll, OverlapPolicy::BufferOne).await;
+}

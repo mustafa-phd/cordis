@@ -243,3 +243,37 @@ async fn sleep_in_and_interval_in_duration_max_do_not_overflow_and_cancel_on_dis
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn interval_in_chunked_preserves_progress_across_select_cancellation() {
+  let (root, timer) = (Context::new(), TimerService);
+  let start = Instant::now();
+  let day = Duration::from_secs(86_400);
+  let mut iv = timer.interval_in(&root, day * 35);
+  let mut fast = tokio::time::interval(day * 10);
+  fast.tick().await; // consume initial immediate tick
+
+  let horizon = start + day * 200;
+  let mut fired_days = Vec::new();
+  let mut fast_ticks = 0usize;
+
+  loop {
+    tokio::select! {
+      res = iv.tick() => {
+        let at = res.unwrap();
+        fired_days.push(at.duration_since(start).as_secs() / 86_400);
+      }
+      at = fast.tick() => {
+        if at >= horizon {
+          break;
+        }
+        fast_ticks += 1;
+      }
+    }
+  }
+
+  assert_eq!(fired_days, vec![35, 70, 105, 140, 175], "35-day chunked interval must preserve elapsed progress across select! cancellations");
+  assert!(fast_ticks >= 19, "competing 10-day branch should have cancelled tick() repeatedly across 200 days");
+
+  root.fiber().dispose().await.unwrap();
+}
