@@ -2366,6 +2366,135 @@ async fn loader_component_cache_zero_cap_lru_order_and_concurrent_invalidation()
 }
 
 #[tokio::test]
+async fn loader_component_cache_prunes_reverse_index_on_eviction_reinsert_and_invalidation() {
+  use crate::common::OK_UNIT_WAT;
+  use cordis_package_wasm::WasmComponentDependency;
+
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (core module $m (func (export "base-val") (result i32) (i32.const 20)))
+      (core instance $i (instantiate $m))
+      (func $base_val (result u32) (canon lift (core func $i "base-val")))
+      (instance $exp (export "base-val" (func $base_val)))
+      (export "acme:test/base@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf component");
+
+  let composed_root = |addend: u32| {
+    let mem = mem_mod_wat(2, 4096, "");
+    let wat = format!(
+      r#"(component
+        (import "acme:test/base@0.1.0" (instance $base
+          (export "base-val" (func (result u32)))
+        ))
+        (alias export $base "base-val" (func $base_val_f))
+        (core func $c_base_val (canon lower (func $base_val_f)))
+        {mem}
+        (core module $guest
+          (import "m" "memory" (memory 1))
+          (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+          (import "base" "base-val" (func $base_val (result i32)))
+          (func $ok_unit (result i32) {OK_UNIT_WAT})
+          (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+          (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+          (func (export "dispose"))
+          (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+            (i32.store (i32.const 2048) (i32.add (call $base_val) (i32.const {addend})))
+            (i32.store8 (i32.const 512) (i32.const 0))
+            (i32.store (i32.const 516) (i32.const 2048))
+            (i32.store (i32.const 520) (i32.const 4))
+            (i32.const 512))
+        )
+        (core instance $impl_inst (instantiate $guest
+          (with "m" (instance $mem_inst))
+          (with "base" (instance (export "base-val" (func $c_base_val))))
+        ))
+        {GUEST_LIFTS_AND_EXPORT_WAT}
+      )"#
+    );
+    wat::parse_str(&wat).expect("parse composed root component")
+  };
+
+  let roots: Vec<Vec<u8>> = (1..=6u32).map(composed_root).collect();
+
+  // 1. Compiling more composed components than cache capacity keeps `by_component` strictly bounded.
+  let loader = permissive_loader(WasmResourceLimits { max_cached_components: 2, ..Default::default() }).with_dependency(WasmComponentDependency::new("leaf", leaf_wasm.clone()));
+  compile_bytes(&loader, "root-1", roots[0].clone(), CompileOptions::default()).await.expect("compile root 1");
+  assert_eq!(loader.cached_component_count(), 1);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (2, 2));
+
+  for (idx, root) in roots.iter().enumerate().skip(1) {
+    compile_bytes(&loader, &format!("root-{}", idx + 1), root.clone(), CompileOptions::default()).await.expect("compile composed root");
+    assert_eq!(loader.cached_component_count(), 2);
+    assert_eq!(loader.cached_component_reverse_index_counts(), (3, 4), "reverse index must stay bounded at 2 active roots + 1 shared dep bucket after root {}", idx + 1);
+  }
+
+  // Evicted entries must already be pruned from both LRU and reverse index.
+  for evicted in &roots[..4] {
+    assert!(!loader.evict_cached_component(evicted), "LRU-evicted root must not remain in cache or reverse index");
+  }
+  assert_eq!(loader.cached_component_count(), 2);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (3, 4));
+
+  // Evicting one active composed entry removes only its root bucket and its link from the shared dependency bucket.
+  assert!(loader.evict_cached_component(&roots[4]));
+  assert_eq!(loader.cached_component_count(), 1);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (2, 2));
+
+  // Evicting the shared dependency invalidates the remaining active dependent and cleans up all empty buckets.
+  assert!(loader.evict_cached_component(&leaf_wasm));
+  assert_eq!(loader.cached_component_count(), 0);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (0, 0));
+
+  // 2. Re-inserting an existing composite key prunes old reverse links cleanly without disturbing shared entries.
+  compile_bytes(&loader, "re-1", roots[0].clone(), CompileOptions::default()).await.expect("compile re-1");
+  compile_bytes(&loader, "re-2", roots[1].clone(), CompileOptions::default()).await.expect("compile re-2");
+  assert_eq!(loader.cached_component_count(), 2);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (3, 4));
+
+  let new_dep = blake3_hash(b"replacement-dep-digest");
+  assert!(loader.reinsert_cached_component_for_test(&roots[0], &[blake3_hash(&roots[0]), new_dep, new_dep]));
+  assert_eq!(loader.cached_component_count(), 2);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (4, 4), "re-insert must deduplicate and prune old leaf link for roots[0] while keeping roots[1]");
+
+  // Evicting `leaf_wasm` must invalidate only `roots[1]`, leaving `roots[0]` intact and deleting empty buckets.
+  assert!(loader.evict_cached_component(&leaf_wasm));
+  assert_eq!(loader.cached_component_count(), 1);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (2, 2));
+  assert!(!loader.evict_cached_component(&leaf_wasm));
+
+  // Re-inserting `roots[0]` with only its own root digest must delete the now-empty `new_dep` bucket.
+  assert!(loader.reinsert_cached_component_for_test(&roots[0], &[blake3_hash(&roots[0])]));
+  assert_eq!(loader.cached_component_count(), 1);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (1, 1));
+  assert!(!loader.evict_cached_component(b"replacement-dep-digest"));
+  assert_eq!(loader.cached_component_count(), 1);
+
+  assert!(loader.evict_cached_component(&roots[0]));
+  assert_eq!(loader.cached_component_count(), 0);
+  assert_eq!(loader.cached_component_reverse_index_counts(), (0, 0));
+
+  // 3. `evict_by_digest` invalidates multiple active dependents and cleans up their buckets even when unrelated entries remain.
+  let multi_loader = permissive_loader(WasmResourceLimits { max_cached_components: 4, ..Default::default() }).with_dependency(WasmComponentDependency::new("leaf", leaf_wasm.clone()));
+  compile_bytes(&multi_loader, "m-1", roots[0].clone(), CompileOptions::default()).await.expect("compile m-1");
+  compile_bytes(&multi_loader, "m-2", roots[1].clone(), CompileOptions::default()).await.expect("compile m-2");
+  compile_bytes(&multi_loader, "m-3", roots[2].clone(), CompileOptions::default()).await.expect("compile m-3");
+  let other_dep = blake3_hash(b"other-dep-digest");
+  assert!(multi_loader.reinsert_cached_component_for_test(&roots[2], &[blake3_hash(&roots[2]), other_dep]));
+  assert_eq!(multi_loader.cached_component_count(), 3);
+  assert_eq!(multi_loader.cached_component_reverse_index_counts(), (5, 6));
+
+  // Evicting `leaf_wasm` removes `roots[0]` and `roots[1]` and deletes `leaf`, `roots[0]`, and `roots[1]` buckets while preserving `roots[2]`.
+  assert!(multi_loader.evict_cached_component(&leaf_wasm));
+  assert_eq!(multi_loader.cached_component_count(), 1);
+  assert_eq!(multi_loader.cached_component_reverse_index_counts(), (2, 2));
+  assert!(multi_loader.evict_cached_component(b"other-dep-digest"));
+  assert_eq!(multi_loader.cached_component_count(), 0);
+  assert_eq!(multi_loader.cached_component_reverse_index_counts(), (0, 0));
+}
+
+#[tokio::test]
 async fn wasi_fuel_reconciliation_prevents_combined_overrun_and_reports_exact_metrics() {
   let ctx = Context::new();
   // Component with 3 modes in on-event topic:
