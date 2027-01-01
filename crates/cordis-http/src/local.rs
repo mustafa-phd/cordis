@@ -75,7 +75,7 @@ pub(crate) fn fetch_data_url(url: &Url, method: Cow<'static, str>, max_body: Opt
 
   let decoded: Vec<u8> = if is_base64 {
     let pct_decoded: Cow<'_, [u8]> =
-      if memchr::memchr(b'%', data_raw.as_bytes()).is_some() { percent_encoding::percent_decode_str(data_raw).collect::<Vec<u8>>().into() } else { Cow::Borrowed(data_raw.as_bytes()) };
+      if memchr::memchr(b'%', data_raw.as_bytes()).is_some() { crate::url::percent_decode_bytes(data_raw.as_bytes()).collect::<Vec<u8>>().into() } else { Cow::Borrowed(data_raw.as_bytes()) };
     let clean: Cow<'_, [u8]> = if pct_decoded.iter().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)) {
       pct_decoded.iter().copied().filter(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)).collect::<Vec<u8>>().into()
     } else {
@@ -92,7 +92,7 @@ pub(crate) fn fetch_data_url(url: &Url, method: Cow<'static, str>, max_body: Opt
     bytes
   } else {
     let mut out = Vec::with_capacity(data_raw.len().min(max_body.unwrap_or(data_raw.len()).min(64 * 1024)));
-    for b in percent_encoding::percent_decode_str(data_raw) {
+    for b in crate::url::percent_decode_bytes(data_raw.as_bytes()) {
       if let Some(max) = max_body {
         ensure!(out.len() < max, body_too_large((out.len() + 1) as u64, max));
       }

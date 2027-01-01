@@ -240,53 +240,7 @@ impl ResponseTrailers {
 }
 
 macro_rules! impl_response_meta_getters {
-  (owned) => {
-    impl_response_meta_getters!(@common);
-    #[inline]
-    pub fn request_id(&self) -> Option<&str> {
-      self.request_id.as_deref()
-    }
-    #[inline]
-    pub fn matched_route(&self) -> Option<&str> {
-      self.matched_route.as_deref()
-    }
-    #[inline]
-    pub fn path(&self) -> &str {
-      &self.path
-    }
-    #[inline]
-    pub fn headers(&self) -> &Headers {
-      &self.headers
-    }
-    #[inline]
-    pub fn header(&self, name: &str) -> Option<Cow<'_, str>> {
-      self.headers.get_joined(name)
-    }
-  };
-  (borrowed $lt:lifetime) => {
-    impl_response_meta_getters!(@common);
-    #[inline]
-    pub fn request_id(&self) -> Option<&$lt str> {
-      self.request_id
-    }
-    #[inline]
-    pub fn matched_route(&self) -> Option<&$lt str> {
-      self.matched_route
-    }
-    #[inline]
-    pub fn path(&self) -> &$lt str {
-      self.path
-    }
-    #[inline]
-    pub fn headers(&self) -> &$lt Headers {
-      self.headers
-    }
-    #[inline]
-    pub fn header(&self, name: &str) -> Option<Cow<$lt, str>> {
-      self.headers.get_joined(name)
-    }
-  };
-  (@common) => {
+  ($lt:lifetime, $as_opt:expr, $as_ref:expr) => {
     #[inline]
     pub fn status(&self) -> u16 {
       self.status
@@ -299,6 +253,26 @@ macro_rules! impl_response_meta_getters {
     #[inline]
     pub fn latency(&self) -> std::time::Duration {
       self.latency
+    }
+    #[inline]
+    pub fn request_id(&self) -> Option<&$lt str> {
+      ($as_opt)(&self.request_id)
+    }
+    #[inline]
+    pub fn matched_route(&self) -> Option<&$lt str> {
+      ($as_opt)(&self.matched_route)
+    }
+    #[inline]
+    pub fn path(&self) -> &$lt str {
+      ($as_ref)(&self.path)
+    }
+    #[inline]
+    pub fn headers(&self) -> &$lt Headers {
+      ($as_ref)(&self.headers)
+    }
+    #[inline]
+    pub fn header(&self, name: &str) -> Option<Cow<$lt, str>> {
+      self.headers.get_joined(name)
     }
   };
 }
@@ -319,7 +293,7 @@ impl ResponseInfo {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 
-  impl_response_meta_getters!(owned);
+  impl_response_meta_getters!('_, Option::as_deref, std::ops::Deref::deref);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -339,7 +313,7 @@ impl<'a> ResponseRef<'a> {
     Self { status, latency, request_id, matched_route, path, headers }
   }
 
-  impl_response_meta_getters!(borrowed 'a);
+  impl_response_meta_getters!('a, |v: &Option<&'a str>| *v, |v: &&'a _| *v);
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn to_owned_info(&self) -> ResponseInfo {

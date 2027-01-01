@@ -285,10 +285,7 @@ pub(super) async fn execute_fetch(
       filter_addrs_for_local_address(addrs, tcp_opts.local_address).map_err(|msg| net_err(&init.method, &sanitize_parsed_url(&url), msg))?;
     }
     let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
-    let remaining_to = || {
-      let Some((dl, ms)) = headers_dl.zip(req_timeout) else { return Ok(None) };
-      dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).map(|rem| Some((rem, ms))).ok_or_else(|| HttpError::timeout(init.method.as_ref(), &sanitize_parsed_url(&url), ms))
-    };
+    let remaining_to = || super::remaining_deadline_timeout(headers_dl, req_timeout, init.method.as_ref(), || std::borrow::Cow::Owned(sanitize_parsed_url(&url)));
     let mut _preconnect_guard = None;
     let auth_key = AuthorityKeyRef { pool: shared_pool_key, is_https, host: AsciiStr(target_host), port: target_port };
     if init.proxy.is_none()

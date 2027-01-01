@@ -349,10 +349,7 @@ mod native {
       req.remote_ip().map(|ip| self.trust_proxy.resolve_client_ip_from_headers(ip, req.headers()))
     }
   }
-  #[inline]
-  fn u64_header_value(n: u64) -> HeaderValue {
-    HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(n, &mut [0u8; 20])).unwrap_or_else(|_| HeaderValue::from_static("0"))
-  }
+  use crate::http::u64_header_value;
   pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
     let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
     register_with(ctx, cfg, extractor, |_| false)

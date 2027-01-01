@@ -463,9 +463,7 @@ fn run_route_with_timeout(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req
 fn resolve_other_methods(state: &ServerState, req: &Request, res: &Response, is_options: bool, has_event_check: bool, other_methods: Vec<RouteCandidate<'_>>) -> Res<bool> {
   let mut allowed = BTreeSet::new();
   for (_, entry, params) in other_methods {
-    if route_host_denied(req, &entry.desc)
-      || (has_event_check && route_bailed(state, if params.is_some() || entry.scoped_state.is_some() { req.with_step(params, None, entry.scoped_state.clone()) } else { req.clone() }, &entry.desc))
-    {
+    if route_denied(state, req, entry, params.as_ref(), has_event_check) {
       continue;
     }
     let RouteKind::Http { method: ref rm } = entry.desc.kind;

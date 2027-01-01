@@ -251,21 +251,29 @@ mod native {
     register_with_writer(ctx, cfg, std::io::stderr(), DEFAULT_WRITER_CAPACITY).map(|(handle, _)| handle)
   }
 
+  fn register_filtered(ctx: &Context, cfg: TracingConfig, on_match: impl Fn(TraceLevel, &Request, &crate::ResponseRef<'_>) + Send + Sync + 'static) -> Res<Arc<ServerHookHandle>> {
+    let srv = super::super::get_server(ctx)?;
+    bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
+    let filter = TraceFilter::from_config(cfg);
+    srv.on_response_sync(ctx, move |req, info| {
+      if let Some(level) = filter.match_level(info.status(), req.path()) {
+        on_match(level, req, info);
+      }
+    })
+  }
+
   pub fn register_with_writer<W: Write + Send + 'static>(ctx: &Context, cfg: TracingConfig, writer: W, channel_capacity: usize) -> Res<(Arc<ServerHookHandle>, Arc<AtomicU64>)> {
     let srv = super::super::get_server(ctx)?;
     bail_if!(!cfg.enabled, Ok((srv.noop_hook_handle(), Arc::new(AtomicU64::new(0)))));
     let bg = BackgroundWriter::spawn(channel_capacity, writer)?;
     let dropped = Arc::clone(&bg.dropped);
-    let filter = TraceFilter::from_config(cfg);
-    let handle = srv.on_response_sync(ctx, move |req, info| {
-      if let Some(level) = filter.match_level(info.status(), req.path()) {
-        let cap = 72 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
-        let mut line = String::with_capacity(cap);
-        let _ = TraceFields { level, method: req.method(), path: req.path(), matched_route: info.matched_route(), status: info.status(), latency: info.latency(), request_id: info.request_id() }
-          .write_to(&mut line);
-        line.push('\n');
-        bg.send(line);
-      }
+    let handle = register_filtered(ctx, cfg, move |level, req, info| {
+      let cap = 72 + req.method().len() + req.path().len() + info.matched_route().map_or(0, |r| 7 + r.len()) + info.request_id().map_or(0, |id| 12 + id.len());
+      let mut line = String::with_capacity(cap);
+      let _ = TraceFields { level, method: req.method(), path: req.path(), matched_route: info.matched_route(), status: info.status(), latency: info.latency(), request_id: info.request_id() }
+        .write_to(&mut line);
+      line.push('\n');
+      bg.send(line);
     })?;
     Ok((handle, dropped))
   }
@@ -274,23 +282,18 @@ mod native {
   where
     F: Fn(TraceRecord, &Request, &ResponseInfo) + Send + Sync + 'static,
   {
-    let srv = super::super::get_server(ctx)?;
-    bail_if!(!cfg.enabled, Ok(srv.noop_hook_handle()));
-    let filter = TraceFilter::from_config(cfg);
-    srv.on_response_sync(ctx, move |req, info| {
-      if let Some(level) = filter.match_level(info.status(), req.path()) {
-        let record = TraceRecord {
-          level,
-          method: req.method().to_owned(),
-          path: req.path().to_owned(),
-          matched_route: info.matched_route().map(str::to_owned),
-          status: info.status(),
-          latency: info.latency(),
-          request_id: info.request_id().map(str::to_owned),
-        };
-        let owned_info = info.to_owned_info();
-        sink(record, req, &owned_info);
-      }
+    register_filtered(ctx, cfg, move |level, req, info| {
+      let record = TraceRecord {
+        level,
+        method: req.method().to_owned(),
+        path: req.path().to_owned(),
+        matched_route: info.matched_route().map(str::to_owned),
+        status: info.status(),
+        latency: info.latency(),
+        request_id: info.request_id().map(str::to_owned),
+      };
+      let owned_info = info.to_owned_info();
+      sink(record, req, &owned_info);
     })
   }
 }

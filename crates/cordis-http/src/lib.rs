@@ -141,16 +141,20 @@ impl std::hash::Hash for AsciiStr<'_> {
     hash_ascii_lower(self.0, state);
   }
 }
+#[inline]
+pub(crate) fn for_each_ascii_lower_chunk(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+  bail_if!(!bytes.iter().any(u8::is_ascii_uppercase), f(bytes));
+  let mut buf = [0u8; 64];
+  for chunk in bytes.chunks(64) {
+    buf.iter_mut().zip(chunk).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
+    f(&buf[..chunk.len()]);
+  }
+}
 pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
   use std::hash::Hash;
   let bytes = s.as_bytes();
   bytes.len().hash(h);
-  bail_if!(!bytes.iter().any(u8::is_ascii_uppercase), h.write(bytes));
-  let mut buf = [0u8; 64];
-  for chunk in bytes.chunks(64) {
-    buf.iter_mut().zip(chunk).for_each(|(d, &b)| *d = b.to_ascii_lowercase());
-    h.write(&buf[..chunk.len()]);
-  }
+  for_each_ascii_lower_chunk(bytes, |c| h.write(c));
 }
 mod addr;
 mod body;

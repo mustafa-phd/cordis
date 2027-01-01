@@ -721,8 +721,7 @@ impl FileResponseOutcome {
       }
       FileResponseOutcomeInner::Body(b) => {
         let PreparedFileBody { content_type, content_length, total_size, range, etag, last_mod, pre, opened, .. } = *b;
-        let mut cl_buf = [0u8; 20];
-        let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(content_length, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+        let cl_hv = crate::http::u64_header_value(content_length);
         let mut cr_buf = [0u8; 72];
         let body = opened_to_body(opened, content_length);
         res.finish_with(
@@ -862,8 +861,7 @@ impl StaticFileService {
     let Ok((opened, size)) = opened else {
       return Ok(Some(HttpResponseData::new(status, Bytes::new())));
     };
-    let mut cl_buf = [0u8; 20];
-    let cl_hv = HeaderValue::from_bytes(cordis_integrity::ascii::fmt_u64(size, &mut cl_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+    let cl_hv = crate::http::u64_header_value(size);
     let ct_hv = HeaderValue::from_static(mime_type_for_path(target.path()));
     res.finish_with(
       |d| {

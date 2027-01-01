@@ -359,20 +359,22 @@ impl WorkerEnv {
     {
       return (*id, ActiveDns::Custom(cache.clone()));
     }
+    let make_cache = || {
+      let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
+      (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
+    };
     let pair = if let Ok(mut guard) = self.custom_dns_caches.lock() {
       if let Some((id, cache)) = guard.get(&key)
         && cache.uses_resolver(resolver.as_arc())
       {
         (*id, cache.clone())
       } else {
-        let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
-        let cache = SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc()));
-        guard.insert(key, (id, cache.clone()));
-        (id, cache)
+        let pair = make_cache();
+        guard.insert(key, pair.clone());
+        pair
       }
     } else {
-      let id = self.next_custom_dns_id.fetch_add(1, Ordering::Relaxed);
-      (id, SsrfDnsCache::with_config_and_async_resolver(DnsCacheConfig { ttl: self.pin_ttl, ..DnsCacheConfig::default() }, Arc::clone(resolver.as_arc())))
+      make_cache()
     };
     self.local_custom_dns_caches.borrow_mut().insert(key, pair.clone());
     (pair.0, ActiveDns::Custom(pair.1))

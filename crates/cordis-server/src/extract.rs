@@ -155,29 +155,16 @@ impl_extract! {
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
   impl[] Request => |req| Ok(req.clone());
   impl[] CookieJar => |req| Ok(CookieJar::from_cookies(req.cookies().clone()));
+  impl[] SignedCookieJar => |req| extract_keyed_cookie_jar(req, Self::from_jar);
+  impl[] PrivateCookieJar => |req| extract_keyed_cookie_jar(req, Self::from_jar);
 }
-macro_rules! impl_keyed_cookie_jar_extract {
-  ($($ty:ident),* $(,)?) => {
-    $(
-      impl FromRequestParts for $ty {
-        #[inline]
-        fn try_from_request_parts_sync(req: &Request) -> Option<Res<Self>> {
-          Some(
-            req
-              .state::<CookieKeyRing>()
-              .map(|ring| Self::from_jar(CookieJar::from_cookies(req.cookies().clone()), ring))
-              .ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<CookieKeyRing>()))),
-          )
-        }
-        #[inline]
-        fn from_request_parts(req: &Request) -> impl Future<Output = Res<Self>> + Send {
-          std::future::ready(Self::try_from_request_parts_sync(req).unwrap())
-        }
-      }
-    )*
-  };
+#[inline]
+fn extract_keyed_cookie_jar<T>(req: &Request, f: fn(CookieJar, Arc<CookieKeyRing>) -> T) -> Res<T> {
+  req
+    .state::<CookieKeyRing>()
+    .map(|ring| f(CookieJar::from_cookies(req.cookies().clone()), ring))
+    .ok_or_else(|| ServerError::internal(format!("missing application state: {}", std::any::type_name::<CookieKeyRing>())))
 }
-impl_keyed_cookie_jar_extract!(SignedCookieJar, PrivateCookieJar);
 impl<T: FromRequestParts + Send> FromRequestParts for Option<T> {
   #[inline]
   fn try_from_request_parts_sync(req: &Request) -> Option<Res<Self>> {

@@ -67,25 +67,37 @@ fn hex_byte(b: &[u8], pos: usize) -> Option<u8> {
   ((hi | lo) < 16).then_some((hi << 4) | lo)
 }
 #[inline]
+pub(crate) fn percent_decode_bytes(input: &[u8]) -> impl Iterator<Item = u8> + '_ {
+  let mut pos = 0;
+  std::iter::from_fn(move || {
+    if pos >= input.len() {
+      return None;
+    }
+    let (byte, step) = if input[pos] == b'%' { hex_byte(input, pos).map_or((b'%', 1), |d| (d, 3)) } else { (input[pos], 1) };
+    pos += step;
+    Some(byte)
+  })
+}
+#[inline]
 pub fn decode_percent_lenient(input: &str) -> Cow<'_, str> {
   let b = input.as_bytes();
   let Some((pct, first_byte)) = memchr::memchr_iter(b'%', b).find_map(|p| hex_byte(b, p).map(|d| (p, d))) else { return Cow::Borrowed(input) };
-  bail_if!(b.len() > 128, {
-    let mut out = Vec::with_capacity(b.len() - 2);
-    out.extend_from_slice(&b[..pct]);
-    out.push(first_byte);
-    out.extend(percent_encoding::percent_decode_str(&input[pct + 3..]));
-    Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
-  });
-  let (mut buf, mut w, mut pos) = ([0u8; 128], pct + 1, pct + 3);
-  buf[..pct].copy_from_slice(&b[..pct]);
-  buf[pct] = first_byte;
-  while pos < b.len() {
-    let (byte, step) = if b[pos] == b'%' { hex_byte(b, pos).map_or((b'%', 1), |d| (d, 3)) } else { (b[pos], 1) };
-    (buf[w], w, pos) = (byte, w + 1, pos + step);
+  if b.len() <= 128 {
+    let (mut buf, mut w) = ([0u8; 128], pct + 1);
+    buf[..pct].copy_from_slice(&b[..pct]);
+    buf[pct] = first_byte;
+    for byte in percent_decode_bytes(&b[pct + 3..]) {
+      buf[w] = byte;
+      w += 1;
+    }
+    let decoded = &buf[..w];
+    return Cow::Owned(std::str::from_utf8(decoded).map_or_else(|_| String::from_utf8_lossy(decoded).into_owned(), str::to_owned));
   }
-  let decoded = &buf[..w];
-  Cow::Owned(std::str::from_utf8(decoded).map_or_else(|_| String::from_utf8_lossy(decoded).into_owned(), str::to_owned))
+  let mut out = Vec::with_capacity(b.len() - 2);
+  out.extend_from_slice(&b[..pct]);
+  out.push(first_byte);
+  out.extend(percent_decode_bytes(&b[pct + 3..]));
+  Cow::Owned(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
   cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")))
