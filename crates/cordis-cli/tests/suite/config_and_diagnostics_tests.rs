@@ -3066,6 +3066,54 @@ fn schema_meta_serde_json_and_json_schema_draft_2020_12_emission() {
 }
 
 #[test]
+fn to_json_schema_emits_null_and_nullable_types() {
+  use cordis_spec::schema::SchemaType;
+  use cordis_spec::value::ConfigValue;
+
+  // 1. Standalone SchemaType::null() emits "type": "null".
+  let js_null = cordis_cli::to_json_schema(&SchemaType::null(), None, None);
+  assert_eq!(js_null.get("type").and_then(ConfigValue::as_str), Some("null"));
+
+  // 2. Metadata on SchemaType::null() is emitted alongside "type": "null".
+  let js_null_meta = cordis_cli::to_json_schema(&SchemaType::null().title("Empty").describe("Always null"), None, None);
+  assert_eq!(js_null_meta.get("type").and_then(ConfigValue::as_str), Some("null"));
+  assert_eq!(js_null_meta.get("title").and_then(ConfigValue::as_str), Some("Empty"));
+  assert_eq!(js_null_meta.get("description").and_then(ConfigValue::as_str), Some("Always null"));
+
+  // 3. SchemaType::nullable() emits anyOf with the inner schema and {"type": "null"}.
+  let js_nullable = cordis_cli::to_json_schema(&SchemaType::string().nullable(), None, None);
+  assert!(js_nullable.get("type").is_none());
+  let any_of = js_nullable.get("anyOf").and_then(ConfigValue::as_array).expect("anyOf array");
+  assert_eq!(any_of.len(), 2);
+  assert_eq!(any_of[0].get("type").and_then(ConfigValue::as_str), Some("string"));
+  assert_eq!(any_of[1].get("type").and_then(ConfigValue::as_str), Some("null"));
+
+  // 4. Object properties with null() and nullable() emit native null JSON Schema.
+  let obj = SchemaType::object().required_field("empty", SchemaType::null()).optional_field("label", SchemaType::string().nullable()).build();
+  let js_obj = cordis_cli::to_json_schema(&obj, None, None);
+  let props = js_obj.get("properties").expect("properties");
+  assert_eq!(props.get("empty").and_then(|p| p.get("type")).and_then(ConfigValue::as_str), Some("null"));
+  let label_any_of = props.get("label").and_then(|p| p.get("anyOf")).and_then(ConfigValue::as_array).expect("label anyOf");
+  assert_eq!(label_any_of.len(), 2);
+  assert_eq!(label_any_of[0].get("type").and_then(ConfigValue::as_str), Some("string"));
+  assert_eq!(label_any_of[1].get("type").and_then(ConfigValue::as_str), Some("null"));
+
+  // 5. Serde JSON roundtrips for Null, nullable(), annotated Null, and coerce:true normalization.
+  #[cfg(feature = "json")]
+  {
+    let annotated_null = SchemaType::null().title("Empty").describe("Always null");
+    for schema in [SchemaType::null(), SchemaType::string().nullable(), annotated_null] {
+      let json = serde_json::to_string(&schema).expect("serialize SchemaType JSON");
+      let decoded: SchemaType = serde_json::from_str(&json).expect("deserialize SchemaType JSON");
+      assert_eq!(decoded, schema);
+    }
+    let from_json_coerce: SchemaType = serde_json::from_str(r#"{"kind":"Null","coerce":true}"#).expect("deserialize coerced null");
+    assert!(!from_json_coerce.is_coercing());
+    assert_eq!(from_json_coerce, SchemaType::null());
+  }
+}
+
+#[test]
 fn wasi_messaging_validation_in_check_doctor_include_and_root_schema() {
   use cordis_cli::{ComponentMap, Group, build_spec_spawner};
   use cordis_core::Context;

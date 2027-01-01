@@ -198,6 +198,7 @@ pub enum SchemaKind {
     #[serde(with = "guarded")]
     to: Box<SchemaType>,
   },
+  Null,
 }
 impl SchemaKind {
   pub(crate) const fn is_coercible(&self) -> bool {

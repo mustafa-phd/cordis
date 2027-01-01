@@ -76,6 +76,10 @@ fn f64_to_exact_i64(f: f64) -> Option<i64> {
 
 fn naive_eval(schema: &SchemaType, val: &ConfigValue, apply_defaults: bool) -> Result<ConfigValue, ()> {
   match schema.kind() {
+    SchemaKind::Null => match val {
+      ConfigValue::Null => Ok(val.clone()),
+      _ => Err(()),
+    },
     SchemaKind::Boolean => match val {
       ConfigValue::Bool(_) => Ok(val.clone()),
       _ => Err(()),
@@ -474,6 +478,7 @@ fn gen_leaf_schema(rng: &mut SplitMix64) -> SchemaType {
 
 fn gen_default_for_leaf(rng: &mut SplitMix64, schema: &SchemaType) -> ConfigValue {
   match schema.kind() {
+    SchemaKind::Null => ConfigValue::Null,
     SchemaKind::Boolean => ConfigValue::Bool(rng.next_bool()),
     SchemaKind::Integer { min, max, .. } => {
       let lo = min.unwrap_or(0);
@@ -630,6 +635,7 @@ fn gen_guided_value(rng: &mut SplitMix64, schema: &SchemaType, mutate: bool) -> 
     return gen_random_value(rng, 0);
   }
   match schema.kind() {
+    SchemaKind::Null => ConfigValue::Null,
     SchemaKind::Boolean => ConfigValue::Bool(rng.next_bool()),
     SchemaKind::Integer { min, max, .. } => {
       let lo = min.unwrap_or(-2);
@@ -771,5 +777,43 @@ fn differential_compiled_schema_seeded_oracle() {
   let seeds = case_seeds(512, 0x5ec0_de55_1234_9876);
   for seed in seeds {
     run_seeded_schema_case(seed);
+  }
+}
+
+#[test]
+fn differential_null_and_nullable_oracle() {
+  let schemas = [
+    SchemaType::null(),
+    SchemaType::string().nullable(),
+    SchemaType::integer_range(Some(0), Some(5)).nullable(),
+    SchemaType::null().nullable(),
+    SchemaType::string().nullable().nullable(),
+    SchemaType::string().optional().nullable(),
+    SchemaType::string().nullable().optional(),
+    SchemaType::union([SchemaType::null(), SchemaType::boolean(), SchemaType::integer()]),
+    SchemaType::one_of_schemas([SchemaType::null(), SchemaType::string()]),
+    SchemaType::one_of_schemas([SchemaType::null(), SchemaType::literal(ConfigValue::Null)]),
+    SchemaType::not(SchemaType::null()),
+  ];
+  let values = [
+    ConfigValue::Null,
+    ConfigValue::Bool(true),
+    ConfigValue::Int(3),
+    ConfigValue::Int(9),
+    ConfigValue::Float(1.5),
+    ConfigValue::String("ok".to_owned()),
+    ConfigValue::Array(vec![]),
+    ConfigValue::Object(ConfigObject::new()),
+  ];
+  for schema in &schemas {
+    let compiled = schema.compile();
+    for val in &values {
+      assert_eq!(compiled.validate(val).is_ok(), naive_validate(schema, val), "validate mismatch for schema={schema:?} val={val:?}");
+      match (compiled.resolve(val), naive_resolve(schema, val)) {
+        (Ok(cv), Ok(ov)) => assert!(deep_equal(&cv, &ov), "resolve value mismatch for schema={schema:?} val={val:?}: {cv:?} vs {ov:?}"),
+        (Err(_), Err(_)) => {}
+        (c, o) => panic!("resolve outcome mismatch for schema={schema:?} val={val:?}: {c:?} vs {o:?}"),
+      }
+    }
   }
 }

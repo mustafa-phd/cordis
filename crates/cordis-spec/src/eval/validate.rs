@@ -404,7 +404,7 @@ impl CompiledSchema {
   pub(super) fn validate_leaf(&self, node: u32, val: &ConfigValue) -> bool {
     use ConfigValue as V;
     match (self.nodes[node as usize], val) {
-      (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => true,
+      (CompiledNode::Null, V::Null) | (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => true,
       (CompiledNode::Integer32(lo, hi), V::Int(i)) => *i >= i64::from(lo) && *i <= i64::from(hi),
       (CompiledNode::Integer(ix), V::Int(i)) => self.integers[ix as usize].2.is_none() && *i >= self.integers[ix as usize].0 && *i <= self.integers[ix as usize].1,
       (CompiledNode::Number(nx), V::Float(f)) => {
@@ -892,7 +892,7 @@ impl CompiledSchema {
         return Err(EvalErr::Fatal(FatalKind::MaxDepth));
       }
       return match (self.nodes[node as usize], val) {
-        (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(M::default()),
+        (CompiledNode::Null, V::Null) | (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(M::default()),
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
         (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => {

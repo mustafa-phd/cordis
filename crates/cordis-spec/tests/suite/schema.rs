@@ -5775,3 +5775,96 @@ fn conditional_ping_pong_runs_custom_transforms_once_and_carries_non_custom_tran
   assert_eq!(ping_pong_structural.validate(&in_abcd).unwrap_err().code, SchemaErrorCode::MinLength);
   assert_compiled_parity(&ping_pong_structural, &[in_abcd]);
 }
+
+#[test]
+fn null_schema_nullable_builders_serde_and_union_dispatch() {
+  let null_schema = SchemaType::null();
+  assert_eq!(null_schema.name(), "null");
+  assert_eq!(null_schema.kind(), &SchemaKind::Null);
+  assert!(!null_schema.is_coercing());
+
+  // 1. Standalone SchemaType::null() accepts only Null and returns TypeMismatch for all other kinds.
+  let all_kinds = [cfg_val!(null), cfg_val!(false), cfg_val!(0), cfg_val!(1.5), cfg_val!("null"), cfg_val!([]), cfg_val!({})];
+  check_cases(
+    &null_schema,
+    &[cfg_val!(null)],
+    &[
+      (cfg_val!(false), "expected null, got boolean"),
+      (cfg_val!(0), "expected null, got number"),
+      (cfg_val!(1.5), "expected null, got number"),
+      (cfg_val!("null"), "expected null, got string"),
+      (cfg_val!([]), "expected null, got array"),
+      (cfg_val!({}), "expected null, got object"),
+    ],
+  );
+  for non_null in &all_kinds[1..] {
+    assert_eq!(null_schema.validate(non_null).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  }
+  assert_eq!(null_schema.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
+  assert_compiled_parity(&null_schema, &all_kinds);
+
+  // 2. `.coerce()` on SchemaType::null() is a no-op and human-readable `"Null"` deserializes to SchemaType::null().
+  let coerced_null = SchemaType::null().coerce();
+  assert!(!coerced_null.is_coercing());
+  assert_eq!(coerced_null.validate(&cfg_val!("null")).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  let from_str_null: SchemaType = serde::Deserialize::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new("Null")).expect("deserialize Null unit variant");
+  assert_eq!(from_str_null, SchemaType::null());
+
+  // 3. SchemaType::nullable() builds union([self, null()]) with O(1) kind-bitmask dispatch.
+  let nullable_str = SchemaType::string().nullable();
+  assert_eq!(nullable_str, SchemaType::union([SchemaType::string(), SchemaType::null()]));
+  check_cases(
+    &nullable_str,
+    &[cfg_val!(null), cfg_val!("hello")],
+    &[(cfg_val!(true), "no union variant matched"), (cfg_val!(42), "no union variant matched"), (cfg_val!([]), "no union variant matched"), (cfg_val!({}), "no union variant matched")],
+  );
+  assert_compiled_parity(&nullable_str, &all_kinds);
+
+  // Required nullable field accepts explicit null, rejects omitted key, and caches Null defaults cleanly.
+  let obj_schema = SchemaType::object()
+    .required_field("nick", SchemaType::string().nullable())
+    .field_with_default("marker", SchemaType::null(), cfg_val!(null))
+    .field_with_default("note", SchemaType::string().nullable(), cfg_val!(null))
+    .build();
+  let resolved_null = obj_schema.resolve(&cfg_val!({ "nick" => null })).unwrap();
+  assert_eq!(resolved_null.get("nick"), Some(&cfg_val!(null)));
+  assert_eq!(resolved_null.get("marker"), Some(&cfg_val!(null)));
+  assert_eq!(resolved_null.get("note"), Some(&cfg_val!(null)));
+  assert_eq!(obj_schema.validate(&cfg_val!({})).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_compiled_parity(&obj_schema, &[cfg_val!({ "nick" => null }), cfg_val!({ "nick" => "ada" }), cfg_val!({ "nick" => 7 }), cfg_val!({})]);
+
+  // 4. Multi-kind O(1) union and oneOf dispatch with Null.
+  let multi_union = SchemaType::union([SchemaType::null(), SchemaType::boolean(), SchemaType::integer(), SchemaType::string()]);
+  check_cases(&multi_union, &[cfg_val!(null), cfg_val!(true), cfg_val!(7), cfg_val!("ok")], &[(cfg_val!([]), "no union variant matched"), (cfg_val!({}), "no union variant matched")]);
+  assert_compiled_parity(&multi_union, &all_kinds);
+
+  let one_of_null_str = SchemaType::one_of_schemas([SchemaType::null(), SchemaType::string()]);
+  assert!(one_of_null_str.validate(&cfg_val!(null)).is_ok());
+  assert!(one_of_null_str.validate(&cfg_val!("ok")).is_ok());
+  assert!(one_of_null_str.validate(&cfg_val!(1)).is_err());
+  let one_of_ambiguous = SchemaType::one_of_schemas([SchemaType::null(), SchemaType::literal(cfg_val!(null))]);
+  assert_eq!(one_of_ambiguous.validate(&cfg_val!(null)).unwrap_err().code, SchemaErrorCode::OneOfAmbiguous);
+  assert_compiled_parity(&one_of_ambiguous, &all_kinds);
+
+  // 5. Edge cases: nullable-on-nullable, nullable-on-optional, optional-on-nullable, null-on-nullable.
+  for nested in [SchemaType::null().nullable(), SchemaType::string().nullable().nullable(), SchemaType::string().optional().nullable(), SchemaType::string().nullable().optional()] {
+    assert!(nested.validate(&cfg_val!(null)).is_ok());
+    assert_eq!(nested.resolve(&cfg_val!(null)).unwrap(), cfg_val!(null));
+    assert_compiled_parity(&nested, &all_kinds);
+  }
+
+  // 6. Existing Optional and Const(Null) semantics are preserved.
+  let opt_str = SchemaType::string().optional();
+  assert!(opt_str.validate(&cfg_val!(null)).is_ok());
+  assert!(opt_str.validate(&cfg_val!("ok")).is_ok());
+  assert_eq!(opt_str.validate(&cfg_val!(1)).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  let const_null = SchemaType::literal(cfg_val!(null));
+  assert!(const_null.validate(&cfg_val!(null)).is_ok());
+  assert_eq!(const_null.validate(&cfg_val!("x")).unwrap_err().code, SchemaErrorCode::ConstMismatch);
+
+  // 7. Postcard roundtrips.
+  let annotated_null = SchemaType::null().title("Empty").describe("Explicit null value");
+  for schema in [&null_schema, &nullable_str, &annotated_null] {
+    assert_postcard_rt(schema);
+  }
+}

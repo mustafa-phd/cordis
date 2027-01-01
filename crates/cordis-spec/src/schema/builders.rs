@@ -173,6 +173,9 @@ macro_rules! impl_num_constructors {
   };
 }
 impl SchemaType {
+  pub const fn null() -> Self {
+    Self::new(SchemaKind::Null)
+  }
   pub const fn boolean() -> Self {
     Self::new(SchemaKind::Boolean)
   }
@@ -246,6 +249,9 @@ impl SchemaType {
   }
   pub fn optional(self) -> Self {
     Self::new(SchemaKind::Optional { inner: Box::new(self) })
+  }
+  pub fn nullable(self) -> Self {
+    Self::union([self, Self::null()])
   }
   pub fn partial(self) -> Self {
     self.set_required(false)
@@ -365,6 +371,7 @@ impl SchemaType {
   }
   pub fn name(&self) -> &'static str {
     match self.kind() {
+      SchemaKind::Null => "null",
       SchemaKind::Boolean => "boolean",
       SchemaKind::Number { .. } | SchemaKind::Integer { .. } => "number",
       SchemaKind::String { .. } => "string",

@@ -558,6 +558,7 @@ fn find_span<T>(lookup: Option<&(u64, SlotTable)>, bytes: &[u8], items: &[T], sp
 }
 #[derive(Debug, Clone, Copy)]
 enum CompiledNode {
+  Null,
   Boolean,
   Number(u32),
   Integer32(i32, i32),
