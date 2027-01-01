@@ -37,13 +37,14 @@ pub use fragment::{decode_postcard, is_safe_head_element, render_head_elements};
 pub use head::{DEFAULT_MAX_HEAD_ELEMENTS, MAX_HEAD_COLLECT_DEPTH, PageInfo, RenderHead};
 #[cfg(feature = "runtime")]
 pub use html::{
-  ClientDirective, DeferredPayload, Html, IntoHtml, Island, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload, defer_postcard, document, fragment, h,
-  head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_script, preinit_style, preload, preload_module, raw, style, suspense, title,
-  try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, typed_chunk, verified_chunk,
+  ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload, defer_postcard,
+  document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_module_with_options, preinit_script,
+  preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw, style, suspense, title, try_blocking,
+  try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_suspense, try_suspense_with_fallback, typed_chunk, verified_chunk,
 };
 #[cfg(all(feature = "runtime", feature = "json"))]
 pub use html::{defer_json, try_defer_json};
-pub use http::{format_link_header, is_html_limited_bot, is_valid_http_field_value, is_valid_http_token};
+pub use http::{LinkHeaderOptions, format_link_header, format_link_header_with_options, is_html_limited_bot, is_valid_http_field_value, is_valid_http_token};
 #[cfg(feature = "runtime")]
 pub use response::{
   AbortController, AbortSignal, BootstrapScript, DEFAULT_BOUNDARY_TIMEOUT, DEFAULT_MAX_HEADER_NAME_BYTES, DEFAULT_MAX_HEADER_VALUE_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_RESPONSE_HEADER_BYTES,

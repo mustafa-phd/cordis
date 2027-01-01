@@ -5,7 +5,7 @@ pub use self::render::{
   RenderContext, SERVICE_TEMPLATE_SLOT_RESOLVER, SlotFuture, TemplateSlotResolver, TemplateSlotResolverService, TemplateStream, VmBudget, render_stream, render_to_string, render_to_string_async,
   render_via_ssr_document_stream_async,
 };
-use self::render::{can_bypass_ssr, can_bypass_ssr_for_chunk, check_render_ready, eval_entry_to_chunk, notify_render_err, render_raw_via_ssr_sync};
+use self::render::{can_bypass_ssr, check_render_ready, eval_entry_to_chunk, notify_render_err, render_raw_via_ssr_sync};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use self::server::{mount_template_route, mount_template_stream_route};
 #[cfg(not(target_arch = "wasm32"))]
@@ -239,6 +239,8 @@ impl PermitPool {
 pub struct TemplateService {
   resolved: Arc<ResolvedCache>,
   render_permits: PermitPool,
+  can_bypass_ssr_cfg: bool,
+  nonce_disabled_cfg: bool,
   cfg: TemplateConfig,
   hosts: ArcSwap<HostRegistry>,
   scoped_hosts: ArcSwap<HashMap<String, Arc<HostRegistry>>>,
@@ -266,7 +268,9 @@ impl TemplateService {
       (ArcSwap::from_pointee(HostRegistry::new()), ArcSwap::from_pointee(HashMap::new()), ArcSwap::from_pointee(HashMap::new()), AtomicBool::new(false));
     let (cache, render_head, slot_resolver) = (Arc::new(RwLock::new(cache)), ArcSwapOption::empty(), ArcSwapOption::empty());
     let render_permits = PermitPool::new(cfg.max_concurrent_renders);
-    Self { cache, resolved, hosts, scoped_hosts, async_slots, has_async_slots, render_head, slot_resolver, compiler, cfg, render_permits }
+    let can_bypass_ssr_cfg = can_bypass_ssr(&cfg.render_options, true);
+    let nonce_disabled_cfg = cfg.render_options.nonce_policy == cordis_ssr::NoncePolicy::Disabled && cfg.render_options.nonce.is_none();
+    Self { cache, resolved, hosts, scoped_hosts, async_slots, has_async_slots, render_head, slot_resolver, compiler, cfg, render_permits, can_bypass_ssr_cfg, nonce_disabled_cfg }
   }
   pub fn bind_context(&self, ctx: &CordisContext) {
     ctx.get_named::<RenderHead>("std:ssr").inspect(|h| self.render_head.store(Some(Arc::new(h.clone()))));
@@ -412,7 +416,7 @@ impl TemplateService {
     self.has_async_slots.store(true, AtomicOrdering::Release);
   }
   fn request_opts(&self) -> Result<RenderOptions, TemplateError> {
-    self.cfg.render_options.try_for_request().map_err(|e| TemplateError::Render(e.to_string()))
+    self.cfg.render_options.try_for_request().map_err(|e| notify_render_err(&self.cfg.render_options, &e))
   }
   fn request_opts_with_nonce(&self, nonce: Option<String>) -> RenderOptions {
     RenderOptions { response: ResponseMeta::new(), nonce, ..self.cfg.render_options.clone() }
@@ -430,10 +434,10 @@ impl TemplateService {
   fn eval_entry_rendered(
     &self, target: (&ResolvedEntry, Option<&Path>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
   ) -> Result<(String, Option<String>, Vec<String>), TemplateError> {
-    let (html, flags, opts) = if can_bypass_ssr(&self.cfg.render_options, true) {
-      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| TemplateError::Render(e.to_string()))?;
+    let (html, flags, opts) = if self.can_bypass_ssr_cfg {
+      let nonce = self.cfg.render_options.try_resolve_nonce().map_err(|e| notify_render_err(&self.cfg.render_options, &e))?;
       let (html, flags) = self.eval_entry_with_limits(target, props, limits, cancel, &self.cfg.render_options, nonce.as_deref())?;
-      if can_bypass_ssr_for_chunk(&self.cfg.render_options, true, flags) {
+      if flags.is_clean() || self.nonce_disabled_cfg {
         return Ok((html, nonce, Vec::new()));
       }
       (html, flags, self.request_opts_with_nonce(nonce))
@@ -451,7 +455,9 @@ impl TemplateService {
   fn render_buffered(
     &self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>, cancel: Option<&Arc<AtomicBool>>, acquire_permit: bool,
   ) -> Result<TemplateResponse, TemplateError> {
-    check_render_ready(cancel, None)?;
+    if cancel.is_some() {
+      check_render_ready(cancel, None)?;
+    }
     let _permit = acquire_permit.then(|| self.render_permits.try_acquire()).transpose()?;
     TemplateCache::with_resolved_entry(&self.cache, &self.resolved, path, namespace, |entry| {
       let (html, nonce, link_headers) = self.eval_entry_rendered((entry, namespace), props, self.cfg.limits, cancel)?;
@@ -464,7 +470,7 @@ impl TemplateService {
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> Result<RenderContext, TemplateError> {
     let path = path.as_ref();
     if let Ok(entry) = TemplateCache::resolve_for_render_cached(&self.cache, &self.resolved, path, None) {
-      return Ok(self.build_render_context(&entry.graph, self.hosts.load_full(), None, entry.exec_hints().0.cloned(), self.request_opts()?));
+      return Ok(self.build_render_context(&entry.graph, self.hosts.load_full(), None, entry.resolved_plan().cloned(), self.request_opts()?));
     }
     Ok(RenderContext::from_resolved(
       Arc::new(ComponentLibrary::new()),
@@ -654,7 +660,7 @@ impl TemplateService {
   fn entry_render_context(&self, entry: &ResolvedEntry, namespace: Option<&Path>, opts: RenderOptions) -> RenderContext {
     let hosts = if entry.has_host_call { self.hosts.load_full() } else { Arc::clone(&EMPTY_HOSTS) };
     let scoped_hosts = if entry.has_host_call { self.load_scoped_hosts(namespace) } else { None };
-    self.build_render_context(&entry.graph, hosts, scoped_hosts, entry.exec_hints().0.cloned(), opts)
+    self.build_render_context(&entry.graph, hosts, scoped_hosts, entry.resolved_plan().cloned(), opts)
   }
   fn build_render_context(
     &self, graph: &ResolvedGraph, hosts: Arc<HostRegistry>, scoped_hosts: Option<Arc<HostRegistry>>, plan: Option<Arc<crate::cache::ResolvedPlan>>, opts: RenderOptions,

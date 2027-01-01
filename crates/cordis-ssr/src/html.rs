@@ -195,60 +195,146 @@ pub fn style(css: impl Into<Cow<'static, str>>) -> Html {
   let css = css.into();
   h("style").child(Html::Raw(if let Cow::Owned(s) = escape_style(&css) { Cow::Owned(s) } else { css }))
 }
+/// Optional attributes for resource hint helpers (`preload*_with_options`, `preinit*_with_options`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceHintOptions {
+  pub crossorigin: Option<Cow<'static, str>>,
+  pub fetchpriority: Option<Cow<'static, str>>,
+  pub integrity: Option<Cow<'static, str>>,
+  pub imagesrcset: Option<Cow<'static, str>>,
+  pub imagesizes: Option<Cow<'static, str>>,
+  pub media: Option<Cow<'static, str>>,
+  pub nonce: Option<Cow<'static, str>>,
+}
+impl ResourceHintOptions {
+  pub fn with_crossorigin(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.crossorigin = Some(v.into());
+    self
+  }
+  pub fn with_fetchpriority(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.fetchpriority = Some(v.into());
+    self
+  }
+  pub fn with_integrity(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.integrity = Some(v.into());
+    self
+  }
+  pub fn with_imagesrcset(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.imagesrcset = Some(v.into());
+    self
+  }
+  pub fn with_imagesizes(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.imagesizes = Some(v.into());
+    self
+  }
+  pub fn with_media(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.media = Some(v.into());
+    self
+  }
+  pub fn with_nonce(mut self, v: impl Into<Cow<'static, str>>) -> Self {
+    self.nonce = Some(v.into());
+    self
+  }
+}
 #[inline]
-fn head_link(rel: &'static str, href: Cow<'static, str>, extra: &[Option<(&'static str, Cow<'static, str>)>]) -> Html {
-  let mut attrs = Vec::with_capacity(2 + extra.iter().filter(|e| e.is_some()).count());
+fn push_hint_opts(attrs: &mut Attrs, opts: ResourceHintOptions, allow_image: bool, allow_media: bool) {
+  let pairs = [
+    ("crossorigin", opts.crossorigin),
+    ("fetchpriority", opts.fetchpriority),
+    ("integrity", opts.integrity),
+    ("imagesrcset", if allow_image { opts.imagesrcset } else { None }),
+    ("imagesizes", if allow_image { opts.imagesizes } else { None }),
+    ("media", if allow_media { opts.media } else { None }),
+    ("nonce", opts.nonce),
+  ];
+  for (k, v) in pairs {
+    if let Some(val) = v {
+      attrs.push((Cow::Borrowed(k), val));
+    }
+  }
+}
+#[inline]
+fn head_link(rel: &'static str, href: Cow<'static, str>, extra: &[Option<(&'static str, Cow<'static, str>)>], opts: Option<(ResourceHintOptions, bool)>) -> Html {
+  let mut attrs = Vec::with_capacity(2 + extra.iter().filter(|e| e.is_some()).count() + usize::from(opts.is_some()) * 4);
   attrs.push((Cow::Borrowed("rel"), Cow::Borrowed(rel)));
   attrs.push((Cow::Borrowed("href"), href));
   for (k, v) in extra.iter().flatten() {
     attrs.push((Cow::Borrowed(*k), v.clone()));
+  }
+  if let Some((o, allow_image)) = opts {
+    push_hint_opts(&mut attrs, o, allow_image, true);
   }
   Html::Head(vec![Html::Element("link", attrs, Vec::new())])
 }
 /// Emits a hoisted `<link rel="dns-prefetch" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn prefetch_dns(href: impl Into<Cow<'static, str>>) -> Html {
-  head_link("dns-prefetch", href.into(), &[])
+  head_link("dns-prefetch", href.into(), &[], None)
 }
 /// Emits a hoisted `<link rel="preconnect" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preconnect(href: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_link("preconnect", href.into(), &[crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))])
+  head_link("preconnect", href.into(), &[crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))], None)
 }
 /// Emits a hoisted `<link rel="preload" href="..." as="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preload(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_link("preload", href.into(), &[Some(("as", as_type.into())), crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))])
+  head_link("preload", href.into(), &[Some(("as", as_type.into())), crossorigin.map(|co| ("crossorigin", Cow::Borrowed(co)))], None)
+}
+/// Emits a hoisted `<link rel="preload" href="..." as="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
+#[inline]
+pub fn preload_with_options(href: impl Into<Cow<'static, str>>, as_type: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
+  let as_val = as_type.into();
+  let allow_image = as_val.trim().eq_ignore_ascii_case("image");
+  head_link("preload", href.into(), &[Some(("as", as_val))], Some((opts, allow_image)))
 }
 /// Emits a hoisted `<link rel="modulepreload" href="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preload_module(href: impl Into<Cow<'static, str>>) -> Html {
-  head_link("modulepreload", href.into(), &[])
+  head_link("modulepreload", href.into(), &[], None)
+}
+/// Emits a hoisted `<link rel="modulepreload" href="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
+#[inline]
+pub fn preload_module_with_options(href: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
+  head_link("modulepreload", href.into(), &[], Some((opts, false)))
 }
 /// Emits a hoisted `<link rel="stylesheet" href="...">` with optional precedence wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_style(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>) -> Html {
-  head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))])
+  head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))], None)
+}
+/// Emits a hoisted `<link rel="stylesheet" href="...">` with optional precedence and [`ResourceHintOptions`] wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_style_with_options(href: impl Into<Cow<'static, str>>, precedence: Option<&'static str>, opts: ResourceHintOptions) -> Html {
+  head_link("stylesheet", href.into(), &[precedence.map(|p| ("precedence", Cow::Borrowed(p)))], Some((opts, false)))
 }
 #[inline]
-fn head_script(src: Cow<'static, str>, is_module: bool, crossorigin: Option<&'static str>) -> Html {
-  let mut attrs = Vec::with_capacity(2 + usize::from(crossorigin.is_some()));
+fn head_script(src: Cow<'static, str>, is_module: bool, opts: ResourceHintOptions) -> Html {
+  let mut attrs = Vec::with_capacity(6);
   attrs.push(if is_module { (Cow::Borrowed("type"), Cow::Borrowed("module")) } else { (Cow::Borrowed("async"), Cow::Borrowed("")) });
   attrs.push((Cow::Borrowed("src"), src));
-  if let Some(co) = crossorigin {
-    attrs.push((Cow::Borrowed("crossorigin"), Cow::Borrowed(co)));
-  }
+  push_hint_opts(&mut attrs, opts, false, false);
   Html::Head(vec![Html::Element("script", attrs, Vec::new())])
 }
 /// Emits a hoisted `<script async src="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_script(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_script(src.into(), false, crossorigin)
+  head_script(src.into(), false, ResourceHintOptions { crossorigin: crossorigin.map(Cow::Borrowed), ..ResourceHintOptions::default() })
+}
+/// Emits a hoisted `<script async src="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_script_with_options(src: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
+  head_script(src.into(), false, opts)
 }
 /// Emits a hoisted `<script type="module" src="...">` resource hint wrapped in [`Html::Head`].
 #[inline]
 pub fn preinit_module(src: impl Into<Cow<'static, str>>, crossorigin: Option<&'static str>) -> Html {
-  head_script(src.into(), true, crossorigin)
+  head_script(src.into(), true, ResourceHintOptions { crossorigin: crossorigin.map(Cow::Borrowed), ..ResourceHintOptions::default() })
+}
+/// Emits a hoisted `<script type="module" src="...">` resource hint with [`ResourceHintOptions`] wrapped in [`Html::Head`].
+#[inline]
+pub fn preinit_module_with_options(src: impl Into<Cow<'static, str>>, opts: ResourceHintOptions) -> Html {
+  head_script(src.into(), true, opts)
 }
 macro_rules! boundary_helpers {
   ($plain:ident, $try_fn:ident, $with_fb:ident, $( $pre:ident : $pre_ty:ty, )? |$efb:ident, $fut:ident| $build:expr) => {

@@ -7,7 +7,7 @@ use crate::{
   error::{SourceSpan, TemplateError},
   ir::{EscapeContext, ExecOp, ExecProgram, GuardedExec, GuardedTarget, SimpleRef},
 };
-use cordis_ssr::TemplateValue;
+use cordis_ssr::{TemplateValue, write_escaped_attr, write_escaped_text};
 
 #[derive(Clone, Copy)]
 pub(super) struct LeafCtx<'a, 'e> {
@@ -19,11 +19,14 @@ pub(super) struct LeafCtx<'a, 'e> {
 
 pub(super) struct StraightLine<'a, 'e> {
   pub(super) prog: &'a ExecProgram,
+  pub(super) pool: &'a str,
   pub(super) env: &'e EvalEnv<'a, 'e>,
   pub(super) hosts: HostLookup<'a>,
   pub(super) budget: &'e mut VmBudget,
   pub(super) buf: &'e mut String,
   pub(super) tag_has_nonce: &'e mut bool,
+  pub(super) loop_item: Option<(u32, &'e TemplateValue)>,
+  pub(super) loop_index: Option<(u32, i64)>,
 }
 
 #[cold]
@@ -177,11 +180,182 @@ pub(super) fn exec_leaf_op<const FAST: bool>(op: ExecOp, lctx: LeafCtx<'_, '_>, 
   Ok(())
 }
 
+#[inline(always)]
+fn slice_pool(pool: &str, (off, len): (u32, u32)) -> &str {
+  &pool[off as usize..off as usize + len as usize]
+}
+
+#[inline(always)]
+fn push_i64_alloc(n: i64, ctx: Option<EscapeContext>, buf: &mut String, alloc_rem: &mut usize) -> bool {
+  let mut ibuf = [0u8; 21];
+  if let Ok(s) = std::str::from_utf8(cordis_integrity::ascii::fmt_i64(n, &mut ibuf)) {
+    let quote = ctx == Some(EscapeContext::AttrUnquoted);
+    let need = s.len() + usize::from(quote) * 2;
+    if need > *alloc_rem {
+      return false;
+    }
+    *alloc_rem -= need;
+    if quote {
+      buf.push('"');
+    }
+    buf.push_str(s);
+    if quote {
+      buf.push('"');
+    }
+  }
+  true
+}
+
+#[cold]
+#[inline(never)]
+fn straight_line_fallback(op: ExecOp, st: &mut StraightLine<'_, '_>, alloc_rem: &mut usize) -> Result<(), TemplateError> {
+  st.budget.alloc_remaining = *alloc_rem;
+  let lctx = LeafCtx { prog: st.prog, env: st.env, hosts: st.hosts, raw_attr: false };
+  let res = exec_leaf_op::<true>(op, lctx, st.budget, st.buf, st.tag_has_nonce);
+  *alloc_rem = st.budget.alloc_remaining;
+  res
+}
+
 #[inline]
 pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) -> Result<(), TemplateError> {
-  let lctx = LeafCtx { prog: st.prog, env: st.env, hosts: st.hosts, raw_attr: false };
+  let mut alloc_rem = st.budget.alloc_remaining;
+  let res = exec_straight_line_with_alloc(ops, st, &mut alloc_rem);
+  st.budget.alloc_remaining = alloc_rem;
+  res
+}
+
+#[inline]
+pub(super) fn exec_straight_line_with_alloc(ops: &[ExecOp], st: &mut StraightLine<'_, '_>, alloc_rem_ref: &mut usize) -> Result<(), TemplateError> {
+  let (prog, pool, env, loop_item, loop_index) = (st.prog, st.pool, st.env, st.loop_item, st.loop_index);
+  let slot_slice = env.slots;
+  let ternaries = prog.view().ternaries;
+  let mut alloc_rem = *alloc_rem_ref;
   for &op in ops {
-    exec_leaf_op::<true>(op, lctx, st.budget, st.buf, st.tag_has_nonce)?;
+    match op {
+      ExecOp::StaticHtml(span) => {
+        if span.1 > 0 {
+          st.buf.push_str(slice_pool(pool, span));
+        }
+      }
+      ExecOp::WriteLocalField { slot, field, ctx, span } => {
+        let sv = if let Some((item_slot, item_val)) = loop_item
+          && slot == item_slot
+        {
+          SlotVal::Ref(item_val)
+        } else {
+          slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty)
+        };
+        if let SlotVal::Ref(TemplateValue::Map(m)) = sv {
+          match m.get(slice_pool(pool, field)) {
+            Some(TemplateValue::String(s)) if matches!(ctx, Some(EscapeContext::Text | EscapeContext::AttrQuoted)) && s.len().saturating_mul(6) <= alloc_rem => {
+              if !s.is_empty() {
+                let before = st.buf.len();
+                if ctx == Some(EscapeContext::AttrQuoted) {
+                  write_escaped_attr(s, st.buf);
+                } else {
+                  write_escaped_text(s, st.buf);
+                }
+                alloc_rem -= st.buf.len() - before;
+              }
+              continue;
+            }
+            Some(TemplateValue::String(s))
+              if ctx == Some(EscapeContext::UrlAttr)
+                && s.len() <= 64
+                && s.len().saturating_mul(6) <= alloc_rem
+                && (s.starts_with("https://") || s.starts_with("http://"))
+                && !s.as_bytes().last().is_some_and(u8::is_ascii_whitespace) =>
+            {
+              let before = st.buf.len();
+              write_escaped_attr(s, st.buf);
+              alloc_rem -= st.buf.len() - before;
+              continue;
+            }
+            Some(TemplateValue::Int(n)) => {
+              if push_i64_alloc(*n, ctx, st.buf, &mut alloc_rem) {
+                continue;
+              }
+              *alloc_rem_ref = alloc_rem;
+              st.budget.alloc_remaining = alloc_rem;
+              return st.budget.alloc_exceeded(prog.span(span));
+            }
+            None if ctx != Some(EscapeContext::AttrUnquoted) => continue,
+            _ => {}
+          }
+        }
+        straight_line_fallback(op, st, &mut alloc_rem)?;
+      }
+      ExecOp::WriteLocalAddInt { slot, imm, ctx, span, .. } => {
+        let fast_int = if let Some((idx_slot, idx_val)) = loop_index
+          && slot == idx_slot
+        {
+          Some(idx_val)
+        } else {
+          match slot_slice.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
+            SlotVal::Int(n) => Some(n),
+            SlotVal::Ref(TemplateValue::Int(n)) => Some(*n),
+            _ => None,
+          }
+        };
+        if let Some(sum) = fast_int.and_then(|n| n.checked_add(i64::from(imm))) {
+          if push_i64_alloc(sum, ctx, st.buf, &mut alloc_rem) {
+            continue;
+          }
+          *alloc_rem_ref = alloc_rem;
+          st.budget.alloc_remaining = alloc_rem;
+          return st.budget.alloc_exceeded(prog.span(span));
+        }
+        straight_line_fallback(op, st, &mut alloc_rem)?;
+      }
+      ExecOp::WriteLocalFieldTernary(idx) => {
+        let t = ternaries[idx as usize];
+        if t.has_pre {
+          let sv = if let Some((item_slot, item_val)) = loop_item
+            && t.slot == item_slot
+          {
+            SlotVal::Ref(item_val)
+          } else {
+            slot_slice.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty)
+          };
+          if let SlotVal::Ref(TemplateValue::Map(m)) = sv {
+            let truthy = m.get(slice_pool(pool, t.field)).is_some_and(TemplateValue::is_truthy);
+            let chosen = slice_pool(pool, if truthy { t.then_str } else { t.else_str });
+            if !chosen.is_empty() {
+              if chosen.len() > alloc_rem {
+                *alloc_rem_ref = alloc_rem;
+                st.budget.alloc_remaining = alloc_rem;
+                return st.budget.alloc_exceeded(prog.span(t.span));
+              }
+              alloc_rem -= chosen.len();
+              st.buf.push_str(chosen);
+            }
+            continue;
+          }
+        }
+        straight_line_fallback(op, st, &mut alloc_rem)?;
+      }
+      ExecOp::WriteRef { target: SimpleRef::PropField(idx, _), ctx: Some(EscapeContext::Text), .. } => {
+        let name = slice_pool(pool, prog.view().prop_names[idx as usize]);
+        let val = match env.props {
+          super::super::Props::Single(k, v) if k == name => Some(v),
+          super::super::Props::Root(m) => m.get(name),
+          _ => None,
+        };
+        if let Some(TemplateValue::String(s)) = val
+          && s.len().saturating_mul(6) <= alloc_rem
+        {
+          if !s.is_empty() {
+            let before = st.buf.len();
+            write_escaped_text(s, st.buf);
+            alloc_rem -= st.buf.len() - before;
+          }
+          continue;
+        }
+        straight_line_fallback(op, st, &mut alloc_rem)?;
+      }
+      other => straight_line_fallback(other, st, &mut alloc_rem)?,
+    }
   }
+  *alloc_rem_ref = alloc_rem;
   Ok(())
 }

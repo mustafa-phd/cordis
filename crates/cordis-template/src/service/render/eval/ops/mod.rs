@@ -3,7 +3,7 @@ mod leaf;
 
 use self::{
   component::{COMP_CACHE_SIZE, CachedCall},
-  leaf::{LeafCtx, StraightLine, exec_leaf_op, exec_straight_line},
+  leaf::{LeafCtx, StraightLine, exec_leaf_op, exec_straight_line, exec_straight_line_with_alloc},
 };
 use super::{
   EvalCtx, EvalEnv, InlineSlots, Props, SegBuf, SlotVal, VmBudget,
@@ -13,7 +13,7 @@ use super::{
 use crate::{
   cache::ScopeMap,
   error::{SourceSpan, TemplateError, VmErrorKind},
-  ir::{BlockBatch, CompiledTemplate, ExecOp, ExecProgram, GuardedExec, GuardedTarget, PropSchema},
+  ir::{BlockBatch, CompiledTemplate, EscapeContext, ExecOp, ExecProgram, GuardedExec, GuardedTarget, PropSchema, SimpleRef},
 };
 use cordis_ssr::{TemplateChunkFlags, TemplateValue};
 use std::{cell::RefCell, path::Path};
@@ -97,7 +97,17 @@ impl<'b, 'a> Eval<'b, 'a> {
   fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ops = &frame.prog.view().ops[range.0 as usize..range.1 as usize];
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      let mut st = StraightLine { prog: frame.prog, env: frame.env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+      let mut st = StraightLine {
+        prog: frame.prog,
+        pool: frame.prog.pool(),
+        env: frame.env,
+        hosts: self.ctx.host_lookup(),
+        budget: self.budget,
+        buf: &mut out.buf,
+        tag_has_nonce: &mut self.tag_has_nonce,
+        loop_item: None,
+        loop_index: None,
+      };
       return exec_straight_line(ops, &mut st);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
@@ -137,7 +147,9 @@ impl<'b, 'a> Eval<'b, 'a> {
   #[inline(always)]
   pub(super) fn eval_tpl(&mut self, call: TplCall<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ChildTarget(tpl, prog, cur_path, plan_node) = call.target;
-    self.budget.check_cancelled(SourceSpan::default())?;
+    if self.budget.has_cancel() {
+      self.budget.check_cancelled(SourceSpan::default())?;
+    }
     if self.depth > self.ctx.max_component_depth {
       return Err(TemplateError::Render(format!("maximum component nesting depth ({}) exceeded", self.ctx.max_component_depth)));
     }
@@ -152,7 +164,17 @@ impl<'b, 'a> Eval<'b, 'a> {
       && self.budget.try_commit_batch(1 + u64::from(pv.root_batch.static_fuel), pv.root_batch.static_bytes as usize, usize::from(pv.root_batch.max_depth))
     {
       let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
-      let mut st = StraightLine { prog, env: &env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+      let mut st = StraightLine {
+        prog,
+        pool: prog.pool(),
+        env: &env,
+        hosts: self.ctx.host_lookup(),
+        budget: self.budget,
+        buf: &mut out.buf,
+        tag_has_nonce: &mut self.tag_has_nonce,
+        loop_item: None,
+        loop_index: None,
+      };
       return exec_straight_line(&pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &mut st);
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
@@ -212,14 +234,30 @@ impl<'b, 'a> Eval<'b, 'a> {
         if can_batch {
           let chunk = e.budget.charge_loop_batch(slice.len() - i, u64::from(lp.batch.static_fuel), lp.batch.static_bytes as usize, usize::from(lp.batch.max_depth), sp)?;
           if chunk > 0 {
-            let (prog, hosts, buf) = (frame.prog, e.ctx.host_lookup(), &mut out.buf);
+            let (prog, pool, hosts, buf) = (frame.prog, frame.prog.pool(), e.ctx.host_lookup(), &mut out.buf);
+            let mut alloc_rem = e.budget.alloc_remaining;
+            let idx_slot_u32 = idx_slot.map(|s| s as u32);
             for elem in &slice[i..i + chunk] {
               bind_iter(slot_buf, i, elem);
               let iter_env = EvalEnv { props: frame.env.props, prop_schema: frame.env.prop_schema, slots: slot_buf, nonce: frame.env.nonce, require_nonce: frame.env.require_nonce };
-              let mut st = StraightLine { prog, env: &iter_env, hosts, budget: e.budget, buf, tag_has_nonce: &mut e.tag_has_nonce };
-              exec_straight_line(body_ops, &mut st)?;
+              let mut st = StraightLine {
+                prog,
+                pool,
+                env: &iter_env,
+                hosts,
+                budget: e.budget,
+                buf,
+                tag_has_nonce: &mut e.tag_has_nonce,
+                loop_item: has_item.then_some((lp.item_slot, elem)),
+                loop_index: idx_slot_u32.map(|s| (s, i as i64)),
+              };
+              if let Err(err) = exec_straight_line_with_alloc(body_ops, &mut st, &mut alloc_rem) {
+                e.budget.alloc_remaining = alloc_rem;
+                return Err(err);
+              }
               i += 1;
             }
+            e.budget.alloc_remaining = alloc_rem;
             continue;
           }
         }
@@ -245,8 +283,34 @@ impl<'b, 'a> Eval<'b, 'a> {
             write_guarded_str(pq, quote, combined, combined.len(), &mut HtmlOut { budget: e.budget, prog, span, buf: &mut dst.buf })
           })?;
         }
-        ExecOp::StaticHtml(_)
-        | ExecOp::CspNonceAttr
+        ExecOp::StaticHtml(span) => {
+          self.budget.charge_fuel(1, SourceSpan::default())?;
+          if span.1 > 0 {
+            self.budget.charge_alloc(span.1 as usize, SourceSpan::default())?;
+            out.buf.push_str(prog.pool_str(span));
+          }
+        }
+        ExecOp::WriteRef { target: SimpleRef::PropField(idx, _), ctx: Some(EscapeContext::Text), .. } if !self.raw_attr_mode => {
+          let name = prog.pool_str(pv.prop_names[idx as usize]);
+          let val = match env.props {
+            Props::Root(m) => m.get(name),
+            Props::Single(k, v) if k == name => Some(v),
+            _ => None,
+          };
+          if let Some(TemplateValue::String(s)) = val
+            && self.budget.try_commit_batch(2, 0, 1)
+            && s.len().saturating_mul(6) <= self.budget.alloc_remaining
+          {
+            if !s.is_empty() {
+              let before = out.buf.len();
+              cordis_ssr::write_escaped_text(s, &mut out.buf);
+              self.budget.alloc_remaining -= out.buf.len() - before;
+            }
+          } else {
+            exec_leaf_op::<false>(op, LeafCtx { prog, env, hosts, raw_attr: false }, self.budget, &mut out.buf, &mut self.tag_has_nonce)?;
+          }
+        }
+        ExecOp::CspNonceAttr
         | ExecOp::CspNonceAttrIfMissing
         | ExecOp::CspNonceMark(_)
         | ExecOp::WriteLocalField { .. }
@@ -307,7 +371,17 @@ impl<'b, 'a> Eval<'b, 'a> {
                 && self.budget.try_commit_batch(1 + u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth).saturating_add(1))
               {
                 self.budget.depth += 1;
-                let mut st = StraightLine { prog: slot_scope.parent.prog, env: slot_scope.parent.env, hosts, budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+                let mut st = StraightLine {
+                  prog: slot_scope.parent.prog,
+                  pool: slot_scope.parent.prog.pool(),
+                  env: slot_scope.parent.env,
+                  hosts,
+                  budget: self.budget,
+                  buf: &mut out.buf,
+                  tag_has_nonce: &mut self.tag_has_nonce,
+                  loop_item: None,
+                  loop_index: None,
+                };
                 let res = exec_straight_line(&slot_scope.parent.prog.view().ops[slot_info.1.0 as usize..slot_info.1.1 as usize], &mut st);
                 self.budget.exit_depth();
                 res?;

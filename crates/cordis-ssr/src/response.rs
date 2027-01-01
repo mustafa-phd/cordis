@@ -4,8 +4,6 @@ use crate::{
   http::{ascii_lower_stack, is_html_limited_bot, is_protocol_relative, is_valid_http_field_value, is_valid_http_token},
   stream::FALLBACK,
 };
-#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use cordis_integrity::{InlineMap, blake3_hash, encode_hex_lower};
 use serde::Deserialize;
 use std::{
@@ -548,21 +546,33 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
       })
     };
   }
-  let mut buf = [0u8; 16];
+  const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let mut enc = [0u8; 22];
   POOL.with(|cell| -> Result<(), SsrError> {
     let mut pool = cell.borrow_mut();
     if pool.pos + 16 > POOL_BYTES {
       refill_pool(&mut pool)?;
     }
     let pos = pool.pos;
-    buf.copy_from_slice(&pool.buf[pos..pos + 16]);
-    pool.buf[pos..pos + 16].fill(0);
+    let src = &mut pool.buf[pos..pos + 16];
+    let (mut i, mut j) = (0, 0);
+    while i < 15 {
+      let n = (u32::from(src[i]) << 16) | (u32::from(src[i + 1]) << 8) | u32::from(src[i + 2]);
+      enc[j] = B64URL[((n >> 18) & 0x3F) as usize];
+      enc[j + 1] = B64URL[((n >> 12) & 0x3F) as usize];
+      enc[j + 2] = B64URL[((n >> 6) & 0x3F) as usize];
+      enc[j + 3] = B64URL[(n & 0x3F) as usize];
+      i += 3;
+      j += 4;
+    }
+    let tail = u32::from(src[15]);
+    enc[20] = B64URL[(tail >> 2) as usize];
+    enc[21] = B64URL[((tail & 0x03) << 4) as usize];
+    src.fill(0);
     pool.pos = pos + 16;
     Ok(())
   })?;
-  let mut out = String::with_capacity(22);
-  URL_SAFE_NO_PAD.encode_string(buf, &mut out);
-  Ok(out)
+  Ok(String::from_utf8(enc.to_vec()).unwrap_or_default())
 }
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {

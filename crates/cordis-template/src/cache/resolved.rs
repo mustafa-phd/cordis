@@ -223,19 +223,21 @@ impl ResolvedEntry {
     }
   }
   #[inline]
-  pub(crate) fn exec_hints(&self) -> (Option<&Arc<ResolvedPlan>>, bool) {
-    let plan = if let Some(plan) = self.plan.get() {
+  pub(crate) fn resolved_plan(&self) -> Option<&Arc<ResolvedPlan>> {
+    if let Some(plan) = self.plan.get() {
       plan.as_ref()
     } else {
       let summary = self.tpl.exec_meta().1;
       (summary.has_comp && (summary.has_loop || self.warm.swap(true, AtomicOrdering::Relaxed)))
         .then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref())
         .flatten()
-    };
-    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    }
+  }
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  #[inline]
+  pub(crate) fn exec_hints(&self) -> (Option<&Arc<ResolvedPlan>>, bool) {
+    let plan = self.resolved_plan();
     let inline = *self.inline_safe.get_or_init(|| is_inline_safe(&self.tpl, &self.graph));
-    #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
-    let inline = false;
     (plan, inline)
   }
 }

@@ -140,7 +140,7 @@ pub(in crate::stream) trait WalkMode {
   fn record_nonce_offset(&mut self, _off: usize) {}
 }
 
-pub(in crate::stream) fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: Vec<Html>) -> Option<Vec<Html>> {
+fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: Vec<Html>) -> Option<Vec<Html>> {
   if let Some(hs) = head {
     hs.hoisted.extend(v);
     return None;
@@ -153,7 +153,7 @@ pub(in crate::stream) fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: 
   Some(hc.finish(None).0)
 }
 #[inline(always)]
-pub(in crate::stream) fn is_walk_blocked<T: TmplSink>(tmpl: &T, budget: &WalkBudget) -> bool {
+fn is_walk_blocked<T: TmplSink>(tmpl: &T, budget: &WalkBudget) -> bool {
   if T::HAS_TMPL { tmpl.blocks_slot_markers() } else { budget.in_rawtext() }
 }
 

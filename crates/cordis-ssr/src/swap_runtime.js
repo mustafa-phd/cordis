@@ -243,8 +243,13 @@ window.$cordisRC = (() => {
             sa(lr, 'role', 'status')
             sa(lr, 'aria-live', 'polite')
             sa(lr, 'aria-atomic', 'true')
-            lr.style.cssText =
-              'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap'
+            const st = lr.style
+            st.position = 'absolute'
+            st.width = '1px'
+            st.height = '1px'
+            st.overflow = 'hidden'
+            st.clipPath = 'inset(50%)'
+            st.whiteSpace = 'nowrap'
             bd.appendChild(lr)
           }
           lr.textContent = ''

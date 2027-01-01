@@ -382,8 +382,9 @@ impl PreparedStream {
   }
 }
 
-fn stream_from_engine(res: Result<StreamEngine, SsrError>, opts: &RenderOptions) -> HtmlStream {
-  let (on_shell_ready, on_shell_error, on_error) = (opts.on_shell_ready.clone(), opts.on_shell_error.clone(), opts.on_error.clone());
+type StreamCbs =
+  (Option<crate::response::DebugFn<dyn Fn() + Send + Sync>>, Option<crate::response::DebugFn<dyn Fn(&SsrError) + Send + Sync>>, Option<crate::response::DebugFn<dyn Fn(&SsrError) + Send + Sync>>);
+fn stream_from_engine_cbs(res: Result<StreamEngine, SsrError>, (on_shell_ready, on_shell_error, on_error): StreamCbs) -> HtmlStream {
   Box::pin(match res {
     Ok(eng) => {
       on_shell_ready.inspect(|cb| cb());
@@ -397,6 +398,9 @@ fn stream_from_engine(res: Result<StreamEngine, SsrError>, opts: &RenderOptions)
       }
     }
   })
+}
+fn stream_from_engine(res: Result<StreamEngine, SsrError>, opts: &RenderOptions) -> HtmlStream {
+  stream_from_engine_cbs(res, (opts.on_shell_ready.clone(), opts.on_shell_error.clone(), opts.on_error.clone()))
 }
 
 pub fn render_stream(html: Html) -> HtmlStream {

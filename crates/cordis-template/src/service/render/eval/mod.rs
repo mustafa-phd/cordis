@@ -128,8 +128,15 @@ impl VmBudget {
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| vm_err(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
+  #[inline(always)]
+  fn has_cancel(&self) -> bool {
+    self.cancel.is_some() || self.abort.is_some()
+  }
   #[inline]
   fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+    if !self.has_cancel() {
+      return Ok(());
+    }
     let cancelled = self.cancel.as_deref().is_some_and(|f| f.load(AtomicOrdering::Relaxed)) || self.abort.as_ref().is_some_and(AbortSignal::is_aborted);
     (!cancelled).then_some(()).ok_or_else(|| vm_err(VmErrorKind::Cancelled, sp))
   }
@@ -456,13 +463,20 @@ impl<'a> EvalCtx<'a> {
   }
 }
 
+#[inline]
 pub(super) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, allow_async: bool) -> Result<SegBuf, TemplateError> {
-  check_not_cancelled(ctx.cancel)?;
+  if ctx.cancel.is_some() {
+    check_not_cancelled(ctx.cancel)?;
+  }
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations).min(ctx.max_output_bytes.unwrap_or(usize::MAX));
   let (exec, _, chunk_flags) = tpl.exec_meta();
   let (mut seg_buf, mut budget) = (SegBuf { buf: String::with_capacity(cap), buf_flags: chunk_flags, segs: Vec::new() }, VmBudget::new(ctx.limits));
-  ctx.cancel.into_iter().for_each(|c| budget.set_cancel_flag(Some(Arc::clone(c))));
-  ctx.abort.into_iter().for_each(|a| budget.set_abort_signal(Some(a.clone())));
+  if let Some(c) = ctx.cancel {
+    budget.set_cancel_flag(Some(Arc::clone(c)));
+  }
+  if let Some(a) = ctx.abort {
+    budget.set_abort_signal(Some(a.clone()));
+  }
   let (root_plan, root_prog, root_path) = match ctx.resolved_plan.and_then(|p| p.root_prog(tpl)) {
     Some((prog, path)) => (Some(0u32), prog, path),
     None => (None, exec.as_ref(), ctx.scoped_components.and_then(|sc| sc.root_path_for(tpl))),
@@ -473,9 +487,16 @@ pub(super) fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, Template
 
 #[inline]
 pub(super) fn eval_to_chunk(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &EvalCtx<'_>, opts: &RenderOptions) -> Result<(String, TemplateChunkFlags), TemplateError> {
-  check_ready(ctx.cancel, opts)?;
+  let has_cancel = ctx.cancel.is_some() || opts.abort_signal.is_some();
+  if has_cancel {
+    check_ready(ctx.cancel, opts)?;
+  }
   let seg_buf = eval_root(tpl, props, ctx, false).map_err(|e| {
     if matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }) && opts.abort_signal.as_ref().is_some_and(AbortSignal::is_aborted) { notify_ssr_err(opts, &SsrError::Aborted) } else { e }
   })?;
-  (check_ready(ctx.cancel, opts)?, check_max_output_with_opts(seg_buf.buf.len(), opts)?, Ok((seg_buf.buf, seg_buf.buf_flags))).2
+  if has_cancel {
+    check_ready(ctx.cancel, opts)?;
+  }
+  check_max_output_with_opts(seg_buf.buf.len(), opts)?;
+  Ok((seg_buf.buf, seg_buf.buf_flags))
 }

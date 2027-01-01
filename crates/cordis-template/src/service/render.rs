@@ -190,6 +190,7 @@ impl Stream for TemplateStream {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct EvalSegments(SegBuf);
+#[inline]
 pub(super) fn eval_entry_to_chunk(
   entry: &ResolvedEntry, (hosts, scoped_hosts): (&HostRegistry, Option<&HostRegistry>), props: &HashMap<String, TemplateValue>, limits: VmLimits, cancel: Option<&Arc<AtomicBool>>,
   opts: &RenderOptions, nonce: Option<&str>,
@@ -204,7 +205,7 @@ pub(super) fn eval_entry_to_chunk(
     async_slots: None,
     slot_resolver: None,
     scoped_components: Some(&entry.graph.scoped),
-    resolved_plan: entry.exec_hints().0.map(Arc::as_ref),
+    resolved_plan: entry.resolved_plan().map(Arc::as_ref),
     components_overridden: false,
     cancel,
     abort: opts.abort_signal.as_ref(),
@@ -242,7 +243,7 @@ pub(super) fn render_raw_via_ssr_sync(html: String, flags: TemplateChunkFlags, o
 }
 #[inline(always)]
 pub(super) fn can_bypass_ssr(opts: &RenderOptions, emit_bootstrap: bool) -> bool {
-  !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none()
+  !(emit_bootstrap && opts.has_bootstrap()) && opts.abort_signal.is_none() && opts.on_shell_ready.is_none() && opts.on_all_ready.is_none() && opts.identifier_prefix.is_none()
 }
 #[inline(always)]
 pub(super) fn can_bypass_ssr_for_chunk(opts: &RenderOptions, emit_bootstrap: bool, flags: TemplateChunkFlags) -> bool {
