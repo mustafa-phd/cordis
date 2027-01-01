@@ -576,3 +576,66 @@ fn file_exporter_invalid_archive_date_stamp_does_not_block_age_pruning() {
   assert!(invalid_no_seq.exists(), "non-archive app.log.1970-02-31 must remain untouched");
   assert!(dir.join("app.log.1970-03-03.000001").exists(), "freshly rotated archive must be retained");
 }
+
+#[test]
+fn file_exporter_retention_sorts_archives_by_numeric_sequence_on_timestamp_ties() {
+  use std::time::{Duration, UNIX_EPOCH};
+
+  let list_archives = |dir: &std::path::Path, base: &str| -> Vec<String> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+      .unwrap()
+      .filter_map(|e| {
+        let name = e.ok()?.file_name().to_string_lossy().into_owned();
+        (name != base).then_some(name)
+      })
+      .collect();
+    out.sort();
+    out
+  };
+
+  let day_ms = 86_400_000u64;
+  // 2023-11-14T12:00:00Z
+  let noon_ms = 19_675 * day_ms + 12 * 3_600_000;
+  let pad = "0123456789abcdef0123456789abcdef0123456789";
+
+  // 1. Cold-start pruning on timestamp ties: `.2` and `.9` must be pruned before `.10`
+  //    (lexicographical filename order would wrongly sort `.10` before `.2`).
+  let cold_dir = TempDir::new("file-retention-numeric-cold");
+  let cold_path = cold_dir.join("app.log");
+  for seq in ["2", "9", "10"] {
+    let p = cold_dir.join(format!("app.log.2023-11-14.{seq}"));
+    std::fs::write(&p, "seeded\n").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_millis(noon_ms)).unwrap();
+  }
+  let exp_cold = FileExporter::new(FileExporterConfig::new(&cold_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(2))).unwrap();
+  // Two writes at the same timestamp trigger one rotation (producing .000001 at noon_ms).
+  exp_cold.export(&make_msg(1, noon_ms, &format!("cold-a-{pad}"))).unwrap();
+  exp_cold.export(&make_msg(2, noon_ms, &format!("cold-b-{pad}"))).unwrap();
+  exp_cold.flush();
+  exp_cold.shutdown();
+  // Archives present at prune time all share ts_ms == noon_ms:
+  // seq=1 (app.log.2023-11-14.000001), seq=2 (.2), seq=9 (.9), seq=10 (.10).
+  // With max_files=2, seq=1 and seq=2 are oldest and pruned; seq=9 and seq=10 remain.
+  assert_eq!(list_archives(cold_dir.path(), "app.log"), vec!["app.log.2023-11-14.10", "app.log.2023-11-14.9"]);
+
+  // 2. Runtime rotation crossing 6->7 digit boundary (999999 -> 1000000 -> 1000001) at identical ts_ms:
+  //    lexicographical order would put `.1000000` before `.999999` and immediately delete the newest archive.
+  let rt_dir = TempDir::new("file-retention-numeric-runtime");
+  let rt_path = rt_dir.join("app.log");
+  for name in ["app.log.2023-11-14.000001", "app.log.2023-11-14.999999"] {
+    let p = rt_dir.join(name);
+    std::fs::write(&p, "seeded\n").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_millis(noon_ms)).unwrap();
+  }
+  let exp_rt = FileExporter::new(FileExporterConfig::new(&rt_path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(64)).with_max_files(Some(2))).unwrap();
+  // Rotation 1 collides with .000001, scans max seq=999999, creates .1000000 (cold-start prune keeps .999999 and .1000000).
+  // Rotation 2 (cached runtime path) creates .1000001 at identical ts_ms; runtime insertion must place .1000001 after .1000000 and prune .999999.
+  exp_rt.export(&make_msg(1, noon_ms, &format!("rt-a-{pad}"))).unwrap();
+  exp_rt.export(&make_msg(2, noon_ms, &format!("rt-b-{pad}"))).unwrap();
+  exp_rt.export(&make_msg(3, noon_ms, &format!("rt-c-{pad}"))).unwrap();
+  exp_rt.flush();
+  exp_rt.shutdown();
+  assert_eq!(list_archives(rt_dir.path(), "app.log"), vec!["app.log.2023-11-14.1000000", "app.log.2023-11-14.1000001"]);
+}

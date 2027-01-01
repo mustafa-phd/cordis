@@ -485,7 +485,7 @@ impl LoggerService {
     };
     let ts = if !is_report
       && let Some(sampler) = snap.sampler.as_ref()
-      && level >= sampler.policy().min_level
+      && level >= sampler.min_level()
     {
       let now = self.now_ms();
       if !sampler.allow_at(level, name, args.first(), now) {

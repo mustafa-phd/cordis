@@ -5,11 +5,11 @@ use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
 };
-use crate::service::types::{DEFAULT_PRIORITY, MisfireNotice, TimerKind, TimerRemovalReason};
+use crate::service::types::{DEFAULT_PRIORITY, JobOptions, MisfireNotice, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -227,7 +227,7 @@ impl ShardInner {
     self.heap_write(idx, key, slot);
   }
   #[inline]
-  fn heap_upsert_at(&mut self, slot: usize, existing_idx: u32, deadline: Instant) {
+  pub(super) fn heap_upsert_at(&mut self, slot: usize, existing_idx: u32, deadline: Instant) {
     let priority = match self.slots.get(slot) {
       Some(Slot::Occupied(r)) => r.state.priority(),
       _ => DEFAULT_PRIORITY,
@@ -265,7 +265,8 @@ impl ShardInner {
     (0..if write > 1 { ((write - 2) >> 2) + 1 } else { 0 }).rev().for_each(|i| self.heap_sift_down(i, self.heap_keys[i], self.heap_slots[i]));
   }
   pub(in crate::service::scheduler) fn insert_job(
-    &mut self, shard: &Arc<Shard>, ctx: Context, (fiber_key, meta_opt): (FiberKey, Option<Arc<FiberMeta>>), body: JobBody, extra: Option<Box<JobExtra>>, signal: AbortSignal,
+    &mut self, shard: &Arc<Shard>, ctx: Context, (fiber_key, meta_opt): (FiberKey, Option<Arc<FiberMeta>>), body: JobBody, (extra, opts): (Option<Box<JobExtra>>, Option<JobOptions>),
+    signal: AbortSignal,
   ) -> (usize, Arc<JobState>) {
     let slot = if let Some(&Slot::Vacant(next_free)) = self.slots.get(self.free_head as usize) {
       std::mem::replace(&mut self.free_head, next_free) as usize
@@ -291,10 +292,17 @@ impl ShardInner {
         RepeatSpec::Custom(..) => TimerKind::Custom,
       },
     };
+    let is_wc = body.is_wall_clock(opts.as_ref());
+    let options = OnceLock::new();
+    if let Some(o) = opts {
+      let _ = options.set(RwLock::new(o));
+    }
     let state = Arc::new(JobState {
       id,
       fiber_key,
       extra,
+      options,
+      allow_all_active: AtomicUsize::new(0),
       kind: AtomicU8::new(kind as u8),
       flags: AtomicU8::new(FLAG_COUNTED),
       removal_reason: AtomicU8::new(0),
@@ -339,7 +347,7 @@ impl ShardInner {
       }
     });
     let old_active = list_link_head(&mut self.slots, &mut self.active_head, slot as u32, LIST_ACTIVE);
-    if body.is_wall_clock(state.opts()) {
+    if is_wc {
       self.set_slot_wall_clock(shard, slot, true);
     }
     self.slots[slot] = Slot::Occupied(JobRecord {
@@ -372,7 +380,7 @@ impl ShardInner {
     let _ = list_unlink(&mut self.slots, slot as u32, record.list_links[LIST_ACTIVE], &mut self.active_head, LIST_ACTIVE);
     self.live_count -= 1;
     store_live.then(|| shard.sync.live_count.store(self.live_count, Ordering::Release));
-    if record.body.is_wall_clock(record.state.opts()) {
+    if record.state.with_opts(|o| record.body.is_wall_clock(Some(o))).unwrap_or_else(|| record.body.is_wall_clock(None)) {
       self.set_slot_wall_clock(shard, slot, false);
     }
     if unlink_group
@@ -441,11 +449,11 @@ impl ShardInner {
               let d = if !j.state.is_within_end_at(now_ms) { Duration::ZERO } else { Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64) };
               (RealignAction::Rearm { delay: d, target_ms: None, wc_anchored }, false)
             }
-            RepeatSpec::Every(p) if rb.spec.is_wall_clock(j.state.opts()) => {
+            RepeatSpec::Every(p) if j.state.with_opts(|o| rb.spec.is_wall_clock(Some(o))).unwrap_or(false) => {
               let p_ms = i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0);
               (realign_window(&j.state, now_ms, wc_anchored, p_ms, || rem), true)
             }
-            RepeatSpec::FixedDelay(_) if rb.spec.is_wall_clock(j.state.opts()) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), true),
+            RepeatSpec::FixedDelay(_) if j.state.with_opts(|o| rb.spec.is_wall_clock(Some(o))).unwrap_or(false) => (realign_window(&j.state, now_ms, wc_anchored, None, || rem), true),
             _ => (RealignAction::Keep, false),
           },
         };
@@ -554,7 +562,8 @@ enum RealignAction {
 }
 
 fn realign_window(state: &JobState, now_ms: i64, wc_anchored: bool, period_ms: Option<i64>, rem_dl: impl FnOnce() -> Duration) -> RealignAction {
-  let Some(opts) = state.opts() else { return RealignAction::Keep };
+  let Some(opts) = state.opts_cloned() else { return RealignAction::Keep };
+  let opts = &opts;
   ret_if!(opts.end_at_ms.is_some_and(|end| now_ms > end), RealignAction::Evict);
   if wc_anchored {
     let Some(mut target) = load_ts(&state.next_run_ms) else { return RealignAction::Keep };

@@ -6,7 +6,7 @@ use crate::{CronSchedule, CustomTrigger, MAX_CALENDAR_SKIP_ITERATIONS, TriggerCo
 use cordis_core::{BoxFuture, CoreError};
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -83,8 +83,8 @@ pub(in crate::service) enum RunOutcome {
 }
 
 fn eval_custom_trigger_once(trigger: &CustomTrigger, state: &JobState, ctx: TriggerContext, min_exclusive_ms: Option<i64>) -> Option<i64> {
-  let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
-  if let Some(cal) = state.exclusion_calendar() {
+  let (cal, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.end_at_ms)).unwrap_or((None, None));
+  if let Some(cal) = cal.as_deref() {
     cal.next_allowed_trigger_ms(trigger, ctx, min_exclusive_ms, end_at_ms)
   } else {
     let cand = trigger.safe_next_fire_ms(&ctx)?;
@@ -107,7 +107,7 @@ pub(super) fn advance_custom_until(trigger: &CustomTrigger, state: &JobState, mu
 }
 
 pub(super) fn eval_custom_cursor(trigger: &CustomTrigger, state: &JobState, now_ms: i64, last_scheduled_ms: Option<i64>, skip_past_now: bool) -> Option<i64> {
-  let start_at_ms = state.opts().and_then(|o| o.start_at_ms);
+  let (start_at_ms, cal) = state.with_opts(|o| (o.start_at_ms, o.exclusion_calendar.clone())).unwrap_or((None, None));
   let eff_now_ms = if last_scheduled_ms.is_none() { start_at_ms.map_or(now_ms, |s| now_ms.max(s)) } else { now_ms };
   let ctx = TriggerContext {
     now_ms: eff_now_ms,
@@ -127,7 +127,7 @@ pub(super) fn eval_custom_cursor(trigger: &CustomTrigger, state: &JobState, now_
     cand = advance_custom_until(trigger, state, ctx, cand, now_ms)?;
   }
   if cand <= now_ms
-    && let Some(cal) = state.exclusion_calendar()
+    && let Some(cal) = cal.as_deref()
     && let Some(excl_end) = cal.exclusion_end_ms(now_ms)
   {
     ret_if!(excl_end == i64::MAX, None);
@@ -156,20 +156,19 @@ impl RepeatSpec {
     self.next_fire_ms_at(state, cur_ms, state.runs())
   }
   pub(in crate::service) fn next_fire_ms_at(&self, state: &JobState, cur_ms: i64, sim_runs: u64) -> Option<i64> {
-    let (cal, end_at_ms) = (state.exclusion_calendar(), state.opts().and_then(|o| o.end_at_ms));
+    let (cal, start_at_ms, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.start_at_ms, o.end_at_ms)).unwrap_or((None, None, None));
     match self {
       Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0).and_then(|ms| {
         let cand = cur_ms.checked_add(ms)?;
-        let cand = state.opts().and_then(|o| o.start_at_ms).map_or(cand, |s| cand.max(s));
-        if let Some(cal) = cal { cal.next_allowed_every_ms(cand, ms, end_at_ms) } else { Some(cand) }
+        let cand = start_at_ms.map_or(cand, |s| cand.max(s));
+        if let Some(cal) = cal.as_deref() { cal.next_allowed_every_ms(cand, ms, end_at_ms) } else { Some(cand) }
       }),
       Self::FixedDelay(_) => None,
       Self::Cron(cron, _) => {
-        let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cur_ms, |s| cur_ms.max(s.saturating_sub(1)));
-        if let Some(cal) = cal { cal.next_allowed_cron_ms(cron, eff, end_at_ms) } else { cron.next_utc_millis_after(eff) }
+        let eff = start_at_ms.map_or(cur_ms, |s| cur_ms.max(s.saturating_sub(1)));
+        if let Some(cal) = cal.as_deref() { cal.next_allowed_cron_ms(cron, eff, end_at_ms) } else { cron.next_utc_millis_after(eff) }
       }
       Self::Custom(trigger, _) => {
-        let start_at_ms = state.opts().and_then(|o| o.start_at_ms);
         let eff_now_ms = start_at_ms.map_or(cur_ms, |s| cur_ms.max(s));
         let ctx = TriggerContext { now_ms: eff_now_ms, last_scheduled_ms: Some(cur_ms), last_actual_ms: Some(cur_ms), last_completion_ms: Some(cur_ms), runs: sim_runs, consecutive_failures: 0 };
         let mut cand = eval_custom_trigger_once(trigger, state, ctx, Some(cur_ms))?;
@@ -181,7 +180,7 @@ impl RepeatSpec {
         Some(cand)
       }
     }
-    .filter(|&ts| state.is_within_end_at(ts))
+    .filter(|&ts| end_at_ms.is_none_or(|end| ts <= end))
   }
   pub(super) fn is_wall_clock(&self, opts: Option<&JobOptions>) -> bool {
     matches!(self, Self::Cron(..) | Self::Custom(..)) || opts.is_some_and(|o| o.start_at_ms.is_some() || o.end_at_ms.is_some() || o.exclusion_calendar.is_some())
@@ -205,9 +204,9 @@ impl RepeatSpec {
         ret_if!(state.has_reached_max_runs(), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
         let (next, next_ts) = match self {
           Self::Cron(cron, next_ts) => {
-            let end_at_ms = state.opts().and_then(|o| o.end_at_ms);
-            let eff = state.opts().and_then(|o| o.start_at_ms).map_or(cursor, |s| cursor.max(s.saturating_sub(1)));
-            let cand = if let Some(cal) = state.exclusion_calendar() {
+            let (cal, start_at_ms, end_at_ms) = state.with_opts(|o| (o.exclusion_calendar.clone(), o.start_at_ms, o.end_at_ms)).unwrap_or((None, None, None));
+            let eff = start_at_ms.map_or(cursor, |s| cursor.max(s.saturating_sub(1)));
+            let cand = if let Some(cal) = cal.as_deref() {
               let mut c = cal.next_allowed_cron_ms(cron, eff, end_at_ms);
               if let Some(ts) = c
                 && ts <= now_ms
@@ -219,7 +218,7 @@ impl RepeatSpec {
             } else {
               cron.next_utc_millis_after(eff)
             }
-            .filter(|&ts| state.is_within_end_at(ts));
+            .filter(|&ts| end_at_ms.is_none_or(|end| ts <= end));
             (cand, next_ts)
           }
           Self::Custom(trigger, next_ts) => {
@@ -293,7 +292,7 @@ impl JobBody {
   }
 }
 
-pub(in crate::service) fn validate_options(mut options: JobOptions) -> Result<Option<Box<JobExtra>>, ScheduleError> {
+pub(in crate::service) fn validate_job_options(options: &mut JobOptions) -> Result<(), ScheduleError> {
   ensure!(options.start_at_ms.zip(options.end_at_ms).is_none_or(|(s, e)| s <= e), ScheduleError::InvalidWindow);
   ensure!(!options.run_timeout.is_some_and(|d| d.is_zero()), ScheduleError::InvalidTimeout);
   ensure!(options.max_consecutive_failures != Some(0), ScheduleError::InvalidFailurePolicy);
@@ -309,8 +308,13 @@ pub(in crate::service) fn validate_options(mut options: JobOptions) -> Result<Op
   if let Some(cal) = options.exclusion_calendar.as_deref() {
     cal.validate().map_err(|_| ScheduleError::InvalidCalendar)?;
   }
-  Ok((options != JobOptions::default()).then(|| {
-    let (name, group) = (options.name.take().map(Arc::from), options.group.take().map(Arc::from));
-    Box::new(JobExtra { name, group, options, allow_all_active: AtomicUsize::new(0) })
-  }))
+  Ok(())
+}
+
+pub(in crate::service) fn validate_options(mut options: JobOptions) -> Result<(Option<Box<JobExtra>>, Option<JobOptions>), ScheduleError> {
+  validate_job_options(&mut options)?;
+  let (name, group) = (options.name.take().map(Arc::from), options.group.take().map(Arc::from));
+  let extra = (name.is_some() || group.is_some()).then(|| Box::new(JobExtra { name, group }));
+  let opts = (options != JobOptions::default()).then_some(options);
+  Ok((extra, opts))
 }

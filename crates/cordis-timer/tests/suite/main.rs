@@ -29,6 +29,8 @@ mod interrupt;
 #[cfg(not(target_arch = "wasm32"))]
 mod lifecycle_events;
 #[cfg(not(target_arch = "wasm32"))]
+mod live_options;
+#[cfg(not(target_arch = "wasm32"))]
 mod memory_reclamation;
 #[cfg(not(target_arch = "wasm32"))]
 mod misfire_and_veto;

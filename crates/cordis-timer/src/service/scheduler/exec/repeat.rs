@@ -25,12 +25,8 @@ pub(in crate::service::scheduler) fn eval_repeat_disposition(
     RecordedOutcome::Completed => return RepeatDisposition::Continue,
     RecordedOutcome::Failed(streak) => streak,
   };
-  let opts = state.opts();
-  let policy = opts.and_then(|o| o.failure_policy).unwrap_or(FailurePolicy::Continue);
-  ret_if!(
-    matches!(policy, FailurePolicy::StopOnError) || opts.and_then(|o| o.max_consecutive_failures).is_some_and(|max| streak >= max),
-    (state.set_removal_reason(TimerRemovalReason::FailureStopped), RepeatDisposition::Stop).1
-  );
+  let (policy, max_failures) = state.with_opts(|o| (o.failure_policy.unwrap_or(FailurePolicy::Continue), o.max_consecutive_failures)).unwrap_or((FailurePolicy::Continue, None));
+  ret_if!(matches!(policy, FailurePolicy::StopOnError) || max_failures.is_some_and(|max| streak >= max), (state.set_removal_reason(TimerRemovalReason::FailureStopped), RepeatDisposition::Stop).1);
   match policy {
     FailurePolicy::Backoff { initial_delay, max_delay, multiplier } => {
       let base = initial_delay.min(max_delay);
@@ -84,8 +80,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
   let policy = job.state.overlap_policy();
   let stop_early = |inner: &mut ShardInner, mark_stopped: bool| {
     let inflight = inner.get_slot_mut(slot).is_some_and(|j| match &j.body {
-      JobBody::Repeat(_) if policy == OverlapPolicy::AllowAll => j.state.allow_all_active().is_some_and(|c| c.load(Ordering::SeqCst) > 0),
-      JobBody::Repeat(rb) if policy == OverlapPolicy::CancelOther => rb.active_cancel.is_some(),
+      JobBody::Repeat(rb) => j.state.allow_all_active().load(Ordering::SeqCst) > 0 || rb.active_cancel.is_some(),
       _ => false,
     });
     if !inflight {
@@ -101,7 +96,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     (None, 0, None, None)
   };
   ret_if!(should_stop_repeat(&job.state, shard, None, true), stop_early(inner, false));
-  ret_if!(matches!(policy, OverlapPolicy::Skip | OverlapPolicy::BufferOne) && job.state.has_flag(FLAG_RUNNING), (None, 0, None, None));
+  ret_if!(matches!(policy, OverlapPolicy::Skip | OverlapPolicy::BufferOne) && job.state.is_running(), (None, 0, None, None));
   if !is_manual_trigger {
     if let Some(d) = pending_rearm_delay(&job.state, if job.rec_flags & REC_FLAG_SAVED_REM != 0 { Duration::ZERO } else { job.remaining_delay }, now_ms) {
       inner.rearm_slot_delay(slot, now, d);
@@ -114,7 +109,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       inner.rearm_slot_delay(slot, now, Duration::from_millis(rem_ms as u64));
       return (None, 0, None, None);
     }
-    if let Some(cal) = job.state.exclusion_calendar()
+    if let Some(cal) = job.state.exclusion_calendar_arc()
       && cal.is_excluded_ms(now_ms)
     {
       let next = if let JobBody::Repeat(rb) = &job.body {
@@ -136,7 +131,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
   let JobBody::Repeat(rb) = &job.body else { return (None, 0, None, None) };
   ret_if!(!rb.can_dispatch(policy), (None, 0, None, None));
   if policy == OverlapPolicy::AllowAll {
-    let Some(counter) = job.state.allow_all_active() else { return (None, 0, None, None) };
+    let counter = job.state.allow_all_active();
     if !try_acquire_allow_all(counter, job.state.max_concurrent_runs()) {
       ret_if!(is_manual_trigger, (None, 0, None, None));
       let counter_zero = counter.load(Ordering::SeqCst) == 0;
@@ -346,15 +341,14 @@ impl Drop for RepeatRunGuard {
         self.sched.dec_running(self.sched.shard_for_id(self.state.id));
       }
       RepeatGuardKind::AllowAll => {
-        if let Some(counter) = self.state.allow_all_active() {
-          let (prev, shard) = (release_allow_all_counter(counter), Arc::clone(self.sched.shard_for_id(self.state.id)));
-          let stopped_or_draining = self.state.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 || shard.sync.draining.load(Ordering::SeqCst);
-          if (prev >= self.state.max_concurrent_runs() || (prev == 1 && stopped_or_draining)) && !self.state.has_flag(FLAG_EVICTED) {
-            shard.run_drained(Some(&self.sched), |shard, inner| {
-              let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
-              DrainedStep { result: (), evicted, misfired: None, driver_gen, should_notify }
-            });
-          }
+        let counter = self.state.allow_all_active();
+        let (prev, shard) = (release_allow_all_counter(counter), Arc::clone(self.sched.shard_for_id(self.state.id)));
+        let stopped_or_draining = self.state.flags.load(Ordering::SeqCst) & FLAG_STOPPED != 0 || shard.sync.draining.load(Ordering::SeqCst);
+        if (prev >= self.state.max_concurrent_runs() || (prev == 1 && stopped_or_draining)) && !self.state.has_flag(FLAG_EVICTED) {
+          shard.run_drained(Some(&self.sched), |shard, inner| {
+            let (driver_gen, should_notify, evicted) = post_allow_all_release_locked(shard, inner, &self.state, counter, prev);
+            DrainedStep { result: (), evicted, misfired: None, driver_gen, should_notify }
+          });
         }
         self.sched.dec_running(self.sched.shard_for_id(self.state.id));
       }
@@ -421,7 +415,7 @@ type RepeatInvokeRes = (Option<(Duration, Instant)>, Option<JobContext>, Result<
 pub(in crate::service::scheduler) fn invoke_repeat_fn(
   sched: &Scheduler, ctx: &Context, state: &JobState, task_fn: &mut RepeatTaskFn, (run_number, is_manual_trigger): (u64, bool), fire_times: RepeatFireTimes, start: Instant,
 ) -> RepeatInvokeRes {
-  let timeout_at = state.opts().and_then(|o| o.run_timeout).and_then(|d| start.checked_add(d).map(|dl| (d, dl)));
+  let timeout_at = state.with_opts(|o| o.run_timeout).flatten().and_then(|d| start.checked_add(d).map(|dl| (d, dl)));
   let job_ctx = task_fn.0.then(|| JobContext::new(state, run_number, fire_times, is_manual_trigger, timeout_at.map(|(_, dl)| dl)));
   job_ctx.as_ref().filter(|_| sched.sync.draining.load(Ordering::Acquire)).inspect(|jctx| jctx.cancel());
   let res = match start_and_invoke(ctx, state, run_number, fire_times.fire_ms, is_manual_trigger, || (task_fn.1)(job_ctx.clone())) {

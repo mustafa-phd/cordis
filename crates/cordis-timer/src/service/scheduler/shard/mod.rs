@@ -2,10 +2,10 @@ mod ops;
 use super::driver::driver_loop;
 use super::{
   DriverDropGuard, EvictedJob, FiberKey, FiberMeta, JobBody, MIN_INTERVAL, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatPlan, RepeatSpec, Scheduler, apply_cron_options,
-  apply_custom_options, drop_evicted, is_context_live,
+  apply_custom_options, drop_evicted, is_context_live, validate_job_options,
 };
-use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock};
-use crate::service::types::{MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerSchedule, emit_misfired};
+use crate::service::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_PAUSED, FLAG_RUNNING, FLAG_STOPPED, JobState, NONE_TS, VirtualClock, load_ts};
+use crate::service::types::{JobOptionsUpdate, MisfireNotice, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule, emit_misfired};
 use cordis_core::lock::lock;
 use cordis_core::{Context, FastMap};
 use std::collections::VecDeque;
@@ -78,20 +78,20 @@ pub(in crate::service) struct JobRecord {
 
 impl JobRecord {
   pub(super) fn defer_evict_if_inflight(&self) -> bool {
-    match (self.state.overlap_policy(), &self.body) {
-      (OverlapPolicy::AllowAll, JobBody::Repeat(_)) => self.state.allow_all_active().is_some_and(|c| {
-        if c.load(Ordering::Acquire) > 0 {
+    match &self.body {
+      JobBody::Repeat(rb) => {
+        let counter = self.state.allow_all_active();
+        if counter.load(Ordering::Acquire) > 0 {
           self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-          c.load(Ordering::SeqCst) > 0
-        } else {
-          false
+          return counter.load(Ordering::SeqCst) > 0;
         }
-      }),
-      (OverlapPolicy::CancelOther, JobBody::Repeat(_)) if self.state.has_flag(FLAG_RUNNING) => {
-        self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-        true
+        if rb.active_cancel.is_some() && self.state.has_flag(FLAG_RUNNING) {
+          self.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
+          return true;
+        }
+        false
       }
-      _ => false,
+      JobBody::After(..) => false,
     }
   }
   fn plan_repeat_body(&mut self, now: Instant, now_ms: i64, next: NextSchedule) -> Option<RepeatPlan> {
@@ -260,6 +260,109 @@ impl Shard {
     empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
     res
   }
+  pub(in crate::service) fn update_options(self: &Arc<Self>, sched_opt: Option<&Arc<Scheduler>>, job_id: u64, update: JobOptionsUpdate, require_active: bool) -> Result<bool, ScheduleError> {
+    let (now, now_ms) = self.now_and_ms_on_runtime().ok_or(ScheduleError::UnsupportedReschedule)?;
+    let (res, empty) = self.run_drained(sched_opt, |shard, inner| match inner.get_by_id(job_id).filter(|(_, j)| !require_active || j.state.is_active()) {
+      Some((slot, _)) => match shard.update_options_slot_locked(inner, slot, update, now, now_ms) {
+        Ok((driver_gen, should_notify, evicted, misfired)) => {
+          DrainedStep { result: (Ok(true), driver_gen.is_none() && inner.live_count == 0 && inner.driver_gen.is_none()), evicted, misfired, driver_gen, should_notify }
+        }
+        Err(e) => DrainedStep::new((Err(e), false)),
+      },
+      None => DrainedStep::new((if require_active { Ok(false) } else { Err(ScheduleError::UnsupportedReschedule) }, false)),
+    });
+    empty.then(|| sched_opt.cloned().or_else(|| self.sched()).inspect(Scheduler::schedule_reclaim_if_idle));
+    res
+  }
+  fn update_options_slot_locked(&self, inner: &mut ShardInner, slot: usize, update: JobOptionsUpdate, now: Instant, now_ms: i64) -> Result<SlotPlanOutcome, ScheduleError> {
+    ensure!(!self.sync.draining.load(Ordering::Acquire), ScheduleError::Draining);
+    let job = inner.get_slot_mut(slot).ok_or(ScheduleError::UnsupportedReschedule)?;
+    let flags = job.state.flags.load(Ordering::Acquire);
+    ensure!(flags & (FLAG_CANCELLED | FLAG_FINISHED | FLAG_STOPPED) == 0 && !job.state.signal.is_aborted() && is_context_live(&job.ctx), ScheduleError::UnsupportedReschedule);
+    let old_opts = job.state.opts_cloned();
+    let was_wc = job.body.is_wall_clock(old_opts.as_ref());
+    let mut candidate = old_opts.unwrap_or_default();
+    update.apply_to(&mut candidate);
+    validate_job_options(&mut candidate)?;
+    if matches!(&job.body, JobBody::Repeat(rb) if matches!(rb.spec, RepeatSpec::FixedDelay(_))) {
+      ensure!(!matches!(candidate.overlap, Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
+    }
+    let is_now_wc = job.body.is_wall_clock(Some(&candidate));
+    let terminal_reason = if candidate.max_runs.is_some_and(|max| job.state.runs() >= max) {
+      Some(TimerRemovalReason::MaxRuns)
+    } else if candidate.max_consecutive_failures.is_some_and(|max| job.state.consecutive_failures.load(Ordering::Acquire) >= max) {
+      Some(TimerRemovalReason::FailureStopped)
+    } else if candidate.end_at_ms.is_some_and(|end| now_ms > end) {
+      Some(TimerRemovalReason::Completed)
+    } else {
+      None
+    };
+    job.state.write_opts(candidate);
+    if was_wc != is_now_wc {
+      inner.set_slot_wall_clock(self, slot, is_now_wc);
+    }
+    if let Some(reason) = terminal_reason {
+      let (defer, on_heap) = inner.get_slot_mut(slot).map_or((false, false), |j| {
+        j.state.set_removal_reason(reason);
+        j.state.set_next_run_ms(None);
+        (j.defer_evict_if_inflight(), j.heap_index != NONE_SLOT)
+      });
+      on_heap.then(|| inner.heap_remove_slot(slot));
+      let ev = (!defer).then(|| inner.terminal_evict_slot(slot, self, FLAG_FINISHED)).flatten();
+      return Ok((None, inner.idle_notify(), ev, None));
+    }
+    let (h_idx, wc_anchored, remaining_delay, next_run_ms, deferred) = {
+      let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
+      (
+        job.heap_index,
+        job.rec_flags & REC_FLAG_WC_ANCHORED != 0,
+        job.remaining_delay,
+        load_ts(&job.state.next_run_ms),
+        flags & FLAG_PAUSED != 0 || job.state.defers_schedule_while_running(flags) || job.heap_index == NONE_SLOT,
+      )
+    };
+    ret_if!(deferred, Ok((None, false, None, None)));
+    let cal_changed = update.exclusion_calendar.is_some();
+    let needs_replan = cal_changed || update.jitter.is_some() || update.end_at_ms.is_some() || update.misfire.is_some() || update.misfire_threshold.is_some();
+    if !needs_replan {
+      if update.priority.is_some() {
+        let dl = inner.heap_keys[h_idx as usize].0;
+        inner.heap_upsert_at(slot, h_idx, dl);
+      }
+      return Ok((None, false, None, None));
+    }
+    let heap_dl = inner.heap_keys[h_idx as usize].0;
+    let Some(job) = inner.get_slot_mut(slot) else { return Ok((None, false, None, None)) };
+    let replan = match &job.body {
+      JobBody::After(_, Some(ts)) => Ok(Err(*ts)),
+      JobBody::After(_, None) => {
+        let rem = next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)).unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
+        Ok(Ok(rem))
+      }
+      JobBody::Repeat(rb) => Err(match &rb.spec {
+        RepeatSpec::Every(p) | RepeatSpec::FixedDelay(p) => {
+          if cal_changed && wc_anchored {
+            NextSchedule::Delay(*p, None)
+          } else {
+            let rem = rb
+              .logical_deadline
+              .map(|dl| dl.saturating_duration_since(now))
+              .or_else(|| next_run_ms.map(|ts| Duration::from_millis(ts.saturating_sub(now_ms).max(0) as u64)))
+              .unwrap_or_else(|| heap_dl.saturating_duration_since(now).saturating_add(remaining_delay));
+            NextSchedule::Delay(rem, rb.logical_deadline)
+          }
+        }
+        RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
+      }),
+    };
+    Ok(match replan {
+      Ok(target) => inner.schedule_after_or_evict(self, slot, now, now_ms, target),
+      Err(next) => {
+        let (dg, notify, ev) = inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true);
+        (dg, notify, ev, None)
+      }
+    })
+  }
   pub(in crate::service) fn remove_job_fast(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
     let empty = self.run_drained(None, |shard, inner| {
       let (evicted, was_top) = inner.get_by_id(job_id).map(|(s, _)| s).and_then(|s| inner.evict_slot(s, shard, true)).map_or((None, false), |(ev, top)| (Some(ev), top));
@@ -351,7 +454,8 @@ impl Shard {
     let job = inner.get_slot_mut(slot).ok_or(ScheduleError::UnsupportedReschedule)?;
     let flags = job.state.flags.load(Ordering::Acquire);
     ensure!(flags & (FLAG_CANCELLED | FLAG_FINISHED | FLAG_STOPPED) == 0 && !job.state.signal.is_aborted() && is_context_live(&job.ctx), ScheduleError::UnsupportedReschedule);
-    let (is_after, was_wc) = (matches!(job.body, JobBody::After(..)), job.body.is_wall_clock(job.state.opts()));
+    let opts_snap = job.state.opts_cloned();
+    let (is_after, was_wc) = (matches!(job.body, JobBody::After(..)), job.body.is_wall_clock(opts_snap.as_ref()));
     let (next_sched, paused_rem) = match (&mut job.body, schedule) {
       (JobBody::After(fut, target), TimerSchedule::After(d)) => {
         ensure!(fut.is_some() && flags & FLAG_RUNNING == 0 && job.pending_triggers == 0, ScheduleError::UnsupportedReschedule);
@@ -381,13 +485,13 @@ impl Shard {
         (NextSchedule::Delay(d, None), Some(d))
       }
       (JobBody::Repeat(rb), TimerSchedule::Cron(cron)) => {
-        rb.spec = RepeatSpec::Cron(Arc::new(apply_cron_options(cron, job.state.extra.as_deref())?), NONE_TS);
+        rb.spec = RepeatSpec::Cron(Arc::new(apply_cron_options(cron, opts_snap.as_ref())?), NONE_TS);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Cron as u8, Ordering::Release);
         (NextSchedule::Cursor(now_ms), None)
       }
       (JobBody::Repeat(rb), TimerSchedule::Custom(trigger)) => {
-        rb.spec = RepeatSpec::Custom(apply_custom_options(trigger, job.state.extra.as_deref())?, NONE_TS);
+        rb.spec = RepeatSpec::Custom(apply_custom_options(trigger, opts_snap.as_ref())?, NONE_TS);
         rb.resched_gen = rb.resched_gen.wrapping_add(1);
         job.state.kind.store(TimerKind::Custom as u8, Ordering::Release);
         job.state.last_scheduled_ms.store(NONE_TS, Ordering::Release);
@@ -395,7 +499,7 @@ impl Shard {
       }
       _ => return Err(ScheduleError::UnsupportedReschedule),
     };
-    let (is_now_wc, deferred) = (job.body.is_wall_clock(job.state.opts()), flags & FLAG_PAUSED != 0 || job.state.defers_schedule_while_running(flags));
+    let (is_now_wc, deferred) = (job.body.is_wall_clock(opts_snap.as_ref()), flags & FLAG_PAUSED != 0 || job.state.defers_schedule_while_running(flags));
     (job.pending_triggers, job.remaining_delay, job.rec_flags) =
       if deferred && flags & FLAG_PAUSED != 0 { paused_rem.map_or((0, Duration::ZERO, 0), |r| (0, r, REC_FLAG_SAVED_REM)) } else { (0, Duration::ZERO, 0) };
     if deferred {
@@ -438,16 +542,16 @@ impl Shard {
             OverlapPolicy::BufferOne | OverlapPolicy::CancelOther => job.pending_triggers == 0,
             OverlapPolicy::AllowAll => {
               job.pending_triggers < job.state.max_pending_triggers()
-                && !job.state.opts().and_then(|o| o.max_runs).is_some_and(|max| job.state.runs().saturating_add(u64::from(job.pending_triggers)) >= max)
+                && !job.state.with_opts(|o| o.max_runs).flatten().is_some_and(|max| job.state.runs().saturating_add(u64::from(job.pending_triggers)) >= max)
             }
           };
           ret_if!(!ok, false);
           let prev = job.pending_triggers;
           job.pending_triggers = job.pending_triggers.saturating_add(1);
           match policy {
-            OverlapPolicy::Skip | OverlapPolicy::BufferOne => !is_running,
+            OverlapPolicy::Skip | OverlapPolicy::BufferOne => !job.state.is_running(),
             OverlapPolicy::CancelOther => true,
-            OverlapPolicy::AllowAll => prev == 0 && job.state.allow_all_active().is_none_or(|c| c.load(Ordering::Acquire) < job.state.max_concurrent_runs()),
+            OverlapPolicy::AllowAll => prev == 0 && job.state.allow_all_active().load(Ordering::Acquire) < job.state.max_concurrent_runs(),
           }
         }
       };

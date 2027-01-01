@@ -5,10 +5,10 @@ mod task;
 
 pub(super) use exec::{RepeatFireTimes, schedule_after_job, schedule_repeat_job};
 pub(super) use shard::{DrainedStep, JobRecord, Shard, ShardInner, ShardSync, Slot};
-pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_options};
+pub(super) use task::{AfterTask, CtxTask, IntoRunOutcome, JobBody, RepeatBody, RepeatSpec, RepeatTask, RepeatTaskFn, RunOutcome, ZeroArgTask, validate_job_options, validate_options};
 
-use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobExtra, JobState, TimerHandle, VirtualClock, wait_until};
-use super::types::{DrainOutcome, MisfireNotice, OverlapPolicy, ScheduleError, TimerRemovalReason, emit_misfired, emit_removed};
+use super::handle::{FLAG_CANCELLED, FLAG_FINISHED, FLAG_RUNNING, FLAG_STOPPED, JobState, TimerHandle, VirtualClock, wait_until};
+use super::types::{DrainOutcome, JobOptions, MisfireNotice, ScheduleError, TimerRemovalReason, emit_misfired, emit_removed};
 use crate::{CronSchedule, CustomTrigger};
 use cordis_core::lock::{lock, try_lock};
 use cordis_core::{AbortSubscription, CachePadded, Context, FastMap, FiberState};
@@ -715,9 +715,9 @@ impl Scheduler {
         let mut cur = inner.active_head;
         while let Some(Slot::Occupied(j)) = (cur != NONE_SLOT).then(|| inner.slots.get(cur as usize)).flatten() {
           let slot = std::mem::replace(&mut cur, j.list_links[LIST_ACTIVE].next) as usize;
-          let defer_evict = if j.state.overlap_policy() == OverlapPolicy::AllowAll {
+          let defer_evict = if j.state.allow_all_active().load(Ordering::SeqCst) > 0 {
             j.state.flags.fetch_or(FLAG_STOPPED, Ordering::SeqCst);
-            j.state.allow_all_active().is_some_and(|c| c.load(Ordering::SeqCst) > 0)
+            j.state.allow_all_active().load(Ordering::SeqCst) > 0
           } else {
             j.state.has_flag(FLAG_RUNNING)
           };
@@ -883,15 +883,15 @@ pub(super) fn collect_active_list_into(out: &mut Vec<TimerHandle>, slots: &[Slot
   }
 }
 
-pub(super) fn apply_cron_options(cron: CronSchedule, extra: Option<&JobExtra>) -> Result<CronSchedule, ScheduleError> {
+pub(super) fn apply_cron_options(cron: CronSchedule, opts: Option<&JobOptions>) -> Result<CronSchedule, ScheduleError> {
   #[cfg(feature = "cron-tz")]
   {
     let mut cron = cron;
-    if let Some(ex) = extra {
-      if let Some(tz) = ex.options.timezone.clone() {
+    if let Some(o) = opts {
+      if let Some(tz) = o.timezone.clone() {
         cron = cron.with_timezone(tz).map_err(|_| ScheduleError::InvalidTimezone)?;
       }
-      if let Some(p) = ex.options.dst_policy {
+      if let Some(p) = o.dst_policy {
         cron = cron.with_dst_policy(p);
       }
     }
@@ -899,21 +899,21 @@ pub(super) fn apply_cron_options(cron: CronSchedule, extra: Option<&JobExtra>) -
   }
   #[cfg(not(feature = "cron-tz"))]
   {
-    let _ = extra;
+    let _ = opts;
     Ok(cron)
   }
 }
 
-pub(super) fn apply_custom_options(trigger: CustomTrigger, extra: Option<&JobExtra>) -> Result<CustomTrigger, ScheduleError> {
+pub(super) fn apply_custom_options(trigger: CustomTrigger, opts: Option<&JobOptions>) -> Result<CustomTrigger, ScheduleError> {
   #[cfg(feature = "cron-tz")]
   {
-    let Some(ex) = extra else { return Ok(trigger) };
-    ret_if!(ex.options.timezone.is_none() && ex.options.dst_policy.is_none(), Ok(trigger));
-    trigger.apply_timezone_options(ex.options.timezone.as_ref(), ex.options.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
+    let Some(o) = opts else { return Ok(trigger) };
+    ret_if!(o.timezone.is_none() && o.dst_policy.is_none(), Ok(trigger));
+    trigger.apply_timezone_options(o.timezone.as_ref(), o.dst_policy).map_err(|_| ScheduleError::InvalidTimezone)
   }
   #[cfg(not(feature = "cron-tz"))]
   {
-    let _ = extra;
+    let _ = opts;
     Ok(trigger)
   }
 }
