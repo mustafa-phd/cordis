@@ -2083,3 +2083,166 @@ fn wasi_cloud_sql_ergonomics_typed_values_named_columns_and_transactions() {
   assert!(rolled_back_err);
   assert_eq!(err_res.unwrap_err(), SqlError::InvalidQuery(String::from("bad constraint")));
 }
+
+#[test]
+fn wasi_http_incoming_body_state_caches_errors_and_drops_in_order() {
+  use cordis_package_sdk::wasi_http::{__IncomingBodyState, __StreamReadOutcome, ErrorCode, HttpHeaders};
+  use std::cell::RefCell;
+  use std::rc::Rc;
+
+  struct TrackedHandle {
+    label: &'static str,
+    log: Rc<RefCell<Vec<&'static str>>>,
+  }
+  impl Drop for TrackedHandle {
+    fn drop(&mut self) {
+      self.log.borrow_mut().push(self.label);
+    }
+  }
+
+  // 1. Terminal read error drops stream before body, skips finish_body, and caches error for retries & trailers().
+  let log = Rc::new(RefCell::new(Vec::new()));
+  let mut state = __IncomingBodyState::new(TrackedHandle { label: "drop:stream", log: Rc::clone(&log) }, TrackedHandle { label: "drop:body", log: Rc::clone(&log) });
+  let mut reads = 0usize;
+  let chunk = state
+    .next_chunk(
+      |_| {
+        reads += 1;
+        __StreamReadOutcome::Chunk(b"part".to_vec())
+      },
+      |_| panic!("finish_body must not run on chunk"),
+    )
+    .expect("first chunk");
+  assert_eq!(chunk.as_deref(), Some(b"part".as_slice()));
+
+  let err = state
+    .next_chunk(
+      |_| {
+        reads += 1;
+        __StreamReadOutcome::Failed(HttpError::Wasi(ErrorCode::ConnectionTerminated))
+      },
+      |_| panic!("finish_body must not run on stream failure"),
+    )
+    .expect_err("second read fails");
+  assert_eq!(err, HttpError::Wasi(ErrorCode::ConnectionTerminated));
+  assert_eq!(*log.borrow(), vec!["drop:stream", "drop:body"]);
+
+  // Subsequent next_chunk and trailers() return the cached error without calling read_fn or resolve_trailers.
+  let retry_err = state.next_chunk(|_| panic!("read_fn must not be called after failure"), |_| panic!("finish_body must not run on retry")).expect_err("retry returns cached error");
+  assert_eq!(retry_err, HttpError::Wasi(ErrorCode::ConnectionTerminated));
+  let trailers_err = state.trailers(|_: ()| panic!("resolve_trailers must not run after failure")).expect_err("trailers returns cached error");
+  assert_eq!(trailers_err, HttpError::Wasi(ErrorCode::ConnectionTerminated));
+  assert_eq!(reads, 2);
+
+  // Drop cleanup after failure does not invoke finish_body.
+  state.drop_with(|_| {
+    log.borrow_mut().push("finish:body");
+  });
+  assert_eq!(*log.borrow(), vec!["drop:stream", "drop:body"]);
+
+  // 2. Dropping a healthy unread stream drops child stream before calling finish_body on parent body.
+  let drop_log = Rc::new(RefCell::new(Vec::new()));
+  let mut unread = __IncomingBodyState::new(TrackedHandle { label: "drop:stream", log: Rc::clone(&drop_log) }, TrackedHandle { label: "drop:body", log: Rc::clone(&drop_log) });
+  unread.drop_with(|b| {
+    drop_log.borrow_mut().push("finish:body");
+    drop(b);
+  });
+  assert_eq!(*drop_log.borrow(), vec!["drop:stream", "finish:body", "drop:body"]);
+
+  // 3. Normal EOF drops child stream before finish_body and resolves/caches trailers.
+  let eof_log = Rc::new(RefCell::new(Vec::new()));
+  let mut healthy = __IncomingBodyState::new(TrackedHandle { label: "drop:stream", log: Rc::clone(&eof_log) }, TrackedHandle { label: "drop:body", log: Rc::clone(&eof_log) });
+  assert!(matches!(healthy.trailers(|_: &'static str| Ok(None)), Err(HttpError::Transport(ref m)) if m.contains("before body stream reaches EOF")));
+  let mut step = 0usize;
+  let data = healthy
+    .next_chunk(
+      |_| {
+        step += 1;
+        if step == 1 { __StreamReadOutcome::Chunk(Vec::new()) } else { __StreamReadOutcome::Chunk(b"ok".to_vec()) }
+      },
+      |_| panic!("finish_body must not run before EOF"),
+    )
+    .expect("chunk after empty");
+  assert_eq!(data.as_deref(), Some(b"ok".as_slice()));
+
+  let eof = healthy
+    .next_chunk(
+      |_| __StreamReadOutcome::Closed,
+      |b| {
+        eof_log.borrow_mut().push("finish:body");
+        drop(b);
+        "future-trailers"
+      },
+    )
+    .expect("EOF");
+  assert_eq!(eof, None);
+  assert_eq!(*eof_log.borrow(), vec!["drop:stream", "finish:body", "drop:body"]);
+  assert_eq!(healthy.next_chunk(|_| panic!("no reads after EOF"), |_| "unused").expect("second EOF"), None);
+
+  let mut resolved = 0usize;
+  let expected_trailers = HttpHeaders::from_pairs([("x-checksum", "abc")]);
+  let t1 = healthy
+    .trailers(|tag| {
+      assert_eq!(tag, "future-trailers");
+      resolved += 1;
+      Ok(Some(expected_trailers.clone()))
+    })
+    .expect("first trailers");
+  let t2 = healthy.trailers(|_| panic!("trailers must be cached")).expect("cached trailers");
+  assert_eq!(resolved, 1);
+  assert_eq!(t1, Some(expected_trailers.clone()));
+  assert_eq!(t2, Some(expected_trailers));
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn wasi_http_interop_scheme_validation_and_options_asterisk() {
+  use cordis_package_sdk::wasi_http::http as std_http;
+
+  // 1. Invalid Scheme::Other is rejected even when authority is None.
+  for bad_scheme in ["", "bad scheme", "bad/scheme"] {
+    let req = Request::get("/health").scheme(Scheme::Other(String::from(bad_scheme)));
+    assert!(matches!(std_http::Request::try_from(req), Err(HttpError::Other(ref m)) if m.contains("scheme")), "expected invalid scheme error for `{bad_scheme}`");
+  }
+
+  // 2. Valid schemes without authority are preserved in extensions and round-trip losslessly.
+  for scheme in [Scheme::Http, Scheme::Https, Scheme::Other(String::from("custom"))] {
+    let req = Request::get("/health?ok=1").scheme(scheme.clone());
+    let std_req = std_http::Request::try_from(req).expect("scheme without authority converts");
+    assert_eq!(std_req.uri(), "/health?ok=1");
+    assert!(std_req.uri().scheme().is_none());
+    assert!(std_req.uri().authority().is_none());
+    assert_eq!(std_req.extensions().get::<std_http::uri::Scheme>().map(Scheme::from), Some(scheme.clone()));
+
+    let back = Request::try_from(std_req).expect("round-trip scheme without authority");
+    assert_eq!(back.scheme_ref(), Some(&scheme));
+    assert_eq!(back.authority_str(), None);
+    assert_eq!(back.path_with_query(), "/health?ok=1");
+  }
+
+  // 3. RFC 9110 OPTIONS * with authority and no scheme produces asterisk-form URI and inserts Host header.
+  let opt_req = Request::options("*").authority("example.com:8443");
+  let opt_std = std_http::Request::try_from(opt_req).expect("OPTIONS * with authority converts");
+  assert_eq!(opt_std.method(), &std_http::Method::OPTIONS);
+  assert_eq!(opt_std.uri(), "*");
+  assert!(opt_std.uri().scheme().is_none());
+  assert!(opt_std.uri().authority().is_none());
+  assert_eq!(opt_std.headers().get(std_http::header::HOST).and_then(|v| v.to_str().ok()), Some("example.com:8443"));
+
+  // Existing Host header on OPTIONS * is preserved without duplication.
+  let opt_with_host = Request::options("*").authority("fallback.example").header("Host", "explicit.example");
+  let opt_with_host_std = std_http::Request::try_from(opt_with_host).expect("OPTIONS * with existing Host converts");
+  assert_eq!(opt_with_host_std.uri(), "*");
+  let host_vals: Vec<&str> = opt_with_host_std.headers().get_all(std_http::header::HOST).iter().map(|v| v.to_str().expect("utf8")).collect();
+  assert_eq!(host_vals, vec!["explicit.example"]);
+
+  // Invalid authority on OPTIONS * is rejected.
+  let opt_bad_auth = Request::options("*").authority("bad host");
+  assert!(matches!(std_http::Request::try_from(opt_bad_auth), Err(HttpError::Other(ref m)) if m.contains("authority")));
+
+  // 4. Non-OPTIONS methods with `*` and authority without scheme remain rejected.
+  for method in [Method::Get, Method::Post] {
+    let req = Request::new(method, "*").authority("example.com");
+    assert!(matches!(std_http::Request::try_from(req), Err(HttpError::Other(ref m)) if m.contains("scheme")));
+  }
+}

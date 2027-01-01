@@ -26,10 +26,10 @@ pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Extension, ExtractError, From
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
 pub use router::{Next, Params, Router};
 use serde::{Serialize, de::DeserializeOwned};
-#[doc(hidden)]
-pub use transport::__wait_all_with;
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use transport::dispatch_streaming_handler;
+#[doc(hidden)]
+pub use transport::{__IncomingBodyState, __StreamReadOutcome, __wait_all_with};
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
 pub use transport::{__handle_wasi_incoming, __handle_wasi_streaming_incoming};
