@@ -90,12 +90,12 @@ pub fn async_handler<F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fu
 
 pub fn typed_handler<H: Handler<T>, T>(h: H) -> HttpMiddleware {
   let h = Arc::new(h);
-  Arc::new(move |req, res, _| Arc::clone(&h).call(req, res))
+  Arc::new(move |req, res, _| h.call(req, res))
 }
 
 pub fn typed_middleware<M: MiddlewareHandler<T>, T>(m: M) -> HttpMiddleware {
   let m = Arc::new(m);
-  Arc::new(move |req, res, next| Arc::clone(&m).call(req, res, next))
+  Arc::new(move |req, res, next| m.call(req, res, next))
 }
 
 pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static>(f: F) -> HttpMiddleware {
@@ -515,7 +515,11 @@ impl Server {
   fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
     let (prefix, pattern) = (self.resolve_intercept(ctx).path.map_or_default(prefix_from_path), p.into().0);
     let full = join_prefix(&prefix, &pattern);
-    (full.clone(), Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full } }))
+    #[cfg(feature = "acl")]
+    if options.allowed_hosts.is_some() {
+      self.state.flags.has_route_host_acl.store(true, Ordering::Release);
+    }
+    (full.clone(), Arc::new(RouteDescriptor::new(id, RouteKind::Http { method }, RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full }, options)))
   }
 
   pub fn register_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> RouteRes {
@@ -590,6 +594,8 @@ impl Server {
       let pair = (std::mem::take(&mut *m), std::mem::replace(&mut *write(&self.state.dispatch_pub), Arc::new(DispatchSnapshot::default())));
       let f = &self.state.flags;
       [&f.has_app_state, &f.has_global_hooks, &f.has_error_hooks, &f.has_on_response, &f.has_fallbacks, &f.dispatch_dirty].into_iter().for_each(|fl| fl.store(false, Ordering::Release));
+      #[cfg(feature = "acl")]
+      f.has_route_host_acl.store(false, Ordering::Release);
       self.state.ids.dispatch_ver.fetch_add(1, Ordering::Release);
       pair
     });

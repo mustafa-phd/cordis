@@ -148,6 +148,12 @@ mod native {
     ok.then(|| HeaderValue::from_bytes(origin.as_bytes()).ok()).flatten()
   }
   const WILDCARD_CREDENTIALS_ERR: &str = "CORS credentials cannot be combined with wildcard origin '*'";
+  const REFLECT_CREDENTIALS_ERR: &str = "CORS credentials cannot be combined with OriginPolicy::Reflect; use Exact, List, or register_with_origin";
+  const WILDCARD_FIELD_CREDENTIALS_ERR: &str = "CORS credentials cannot be combined with wildcard '*' in methods, allowed_headers, or exposed_headers";
+  #[inline]
+  fn has_wildcard_token(list: &[String]) -> bool {
+    list.iter().any(|s| s.trim() == "*")
+  }
   #[inline]
   fn validate_configured_origin(origin: &str, credentials: bool) -> Result<HeaderValue, crate::ServerError> {
     ensure!(!(credentials && origin.trim() == "*"), crate::ServerError::internal(WILDCARD_CREDENTIALS_ERR));
@@ -171,6 +177,12 @@ mod native {
   }
   impl CompiledCors {
     fn new(cfg: CorsConfig, predicate: Option<OriginPredicate>) -> Result<Self, crate::ServerError> {
+      if cfg.credentials {
+        ensure!(
+          !has_wildcard_token(&cfg.methods) && !cfg.allowed_headers.as_deref().is_some_and(has_wildcard_token) && !has_wildcard_token(&cfg.exposed_headers),
+          crate::ServerError::internal(WILDCARD_FIELD_CREDENTIALS_ERR)
+        );
+      }
       let allowed_headers_val = match cfg.allowed_headers {
         Some(ref list) => Some(strict_header_value(&list.join(", "), "allowed_headers")?),
         None => None,
@@ -179,8 +191,14 @@ mod native {
       let origin = match predicate {
         Some(pred) => CompiledOrigin::Predicate(pred),
         None => match cfg.origin {
-          OriginPolicy::Any => CompiledOrigin::Any,
-          OriginPolicy::Reflect => CompiledOrigin::Reflect,
+          OriginPolicy::Any => {
+            ensure!(!cfg.credentials, crate::ServerError::internal(WILDCARD_CREDENTIALS_ERR));
+            CompiledOrigin::Any
+          }
+          OriginPolicy::Reflect => {
+            ensure!(!cfg.credentials, crate::ServerError::internal(REFLECT_CREDENTIALS_ERR));
+            CompiledOrigin::Reflect
+          }
           OriginPolicy::Exact(e) => {
             let hv = validate_configured_origin(&e, cfg.credentials)?;
             CompiledOrigin::Exact(e.into_boxed_str(), hv)
@@ -293,7 +311,6 @@ mod native {
     .map_err(Into::into)
   }
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    ensure!(!(cfg.credentials && matches!(cfg.origin, OriginPolicy::Any)), crate::ServerError::internal(WILDCARD_CREDENTIALS_ERR));
     register_compiled(ctx, CompiledCors::new(cfg, None)?)
   }
   pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(

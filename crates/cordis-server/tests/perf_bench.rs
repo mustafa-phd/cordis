@@ -134,7 +134,7 @@ fn run_perf_benchmarks() {
   // 6: CORS Reflect, List, and Preflight middleware
   let cors_ctx = Context::new();
   let cors_srv = Server::new_in_memory(&cors_ctx, ServerConfig::default()).unwrap();
-  let _cors = cordis_server::cors::register(&cors_ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
+  let _cors = cordis_server::cors::register(&cors_ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: false, ..CorsConfig::default() }).unwrap();
   cors_srv
     .get_async(&cors_ctx, "/api/v1/health", |_req, res| async move {
       res.text("ok");

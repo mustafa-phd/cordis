@@ -2039,13 +2039,14 @@ async fn cors_preflight_origin_policies_reflect_and_error_reset() {
     dispose(&c).await;
   }
 
-  // Reflect rejects null, malformed, and duplicate Origin headers
+  // Reflect with credentials: true is rejected; Reflect without credentials rejects null, malformed, and duplicate Origin headers
   let (ctx_r, srv_r) = start_default().await;
-  cors::register(&ctx_r, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
+  assert!(cors::register(&ctx_r, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).is_err());
+  cors::register(&ctx_r, CorsConfig { origin: OriginPolicy::Reflect, credentials: false, ..CorsConfig::default() }).unwrap();
   ok_route(&srv_r, &ctx_r, "/reflect");
   for valid in ["https://app.example", "http://localhost:3000", "http://[::1]:8080"] {
     let r = send_get_hdr(&srv_r, "/reflect", "origin", valid).await;
-    assert_eq!((r.status, r.header("access-control-allow-origin").as_deref(), r.header("access-control-allow-credentials").as_deref()), (200, Some(valid), Some("true")));
+    assert_eq!((r.status, r.header("access-control-allow-origin").as_deref(), r.header("access-control-allow-credentials").as_deref()), (200, Some(valid), None));
     assert!(r.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
   }
   for invalid in [
@@ -2505,7 +2506,7 @@ async fn precompiled_matchers_and_tagged_serde_roundtrips_json_and_postcard() {
     assert_eq!(tp_m.resolve_client_ip(ip(p), Some(x)), ip(e));
   }
 
-  let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
+  let cors_cfg = CorsConfig { origin: OriginPolicy::Exact("https://browser.example".into()), credentials: true, ..CorsConfig::default() };
   assert_rt(&cors_cfg);
   let cors_bin: CorsConfig = decode_postcard_bounded(&encode_postcard(&cors_cfg).unwrap()).unwrap();
   let (ctx, server) = start_default().await;
@@ -5796,7 +5797,7 @@ async fn static_files_disposition_and_confined_error_pages() {
   use cordis_server::DispositionType;
   use cordis_server::static_files::DotfilesPolicy;
 
-  // 1. Attachment disposition (ASCII + non-ASCII RFC 5987) + custom 404 & 403 error pages
+  // 1. Attachment disposition (ASCII + non-ASCII RFC 5987) + custom 404 & 403 error pages + custom headers
   let fx = StaticApp::no_comp(
     "disp-err",
     &[
@@ -5810,6 +5811,8 @@ async fn static_files_disposition_and_confined_error_pages() {
       c.fallthrough = false;
       c.dotfiles = DotfilesPolicy::Deny;
       c.disposition = Some(DispositionType::Attachment);
+      c.headers.insert("x-static-custom".into(), "error-safe".into());
+      c.headers.insert("content-security-policy".into(), "default-src 'none'".into());
       c.error_pages.insert(404, "errors/404.html".into());
       c.error_pages.insert(403, "errors/403.html".into());
     },
@@ -5828,11 +5831,13 @@ async fn static_files_disposition_and_confined_error_pages() {
   assert!(cd.starts_with("attachment; filename=\""), "cd={cd}");
   assert!(cd.contains("filename*=UTF-8''r%C3%A9sum%C3%A9.txt"), "cd={cd}");
 
-  // Missing path -> serves custom 404 page with 404 status, text/html, and no attachment disposition
+  // Missing path -> serves custom 404 page with 404 status, text/html, custom headers, and no attachment disposition
   let r_404 = send(&fx.server, TestRequest::get("/does-not-exist")).await;
   assert_eq!(r_404.status, 404);
   assert_eq!(r_404.text(), "<h1>Custom 404</h1>");
   assert_eq!(r_404.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+  assert_eq!(r_404.header("x-static-custom").as_deref(), Some("error-safe"));
+  assert_eq!(r_404.header("content-security-policy").as_deref(), Some("default-src 'none'"));
   assert!(r_404.header("content-disposition").is_none());
 
   // HEAD on missing path -> preserves 404 status and Content-Length without body
@@ -5841,11 +5846,12 @@ async fn static_files_disposition_and_confined_error_pages() {
   assert!(r_404_head.body.is_empty());
   assert_eq!(r_404_head.header("content-length").as_deref(), Some("19"));
 
-  // Denied dotfile -> serves custom 403 page with 403 status
+  // Denied dotfile -> serves custom 403 page with 403 status and custom headers
   let r_403 = send(&fx.server, TestRequest::get("/.secret")).await;
   assert_eq!(r_403.status, 403);
   assert_eq!(r_403.text(), "<h1>Custom 403</h1>");
   assert_eq!(r_403.header("content-type").as_deref(), Some("text/html; charset=utf-8"));
+  assert_eq!(r_403.header("x-static-custom").as_deref(), Some("error-safe"));
   assert!(r_403.header("content-disposition").is_none());
 
   fx.dispose().await;
@@ -5865,24 +5871,196 @@ async fn static_files_disposition_and_confined_error_pages() {
   assert_eq!((r_ft.status, r_ft.text().as_str()), (200, "next-route-ok"));
   fx_inline.dispose().await;
 
-  // 3. Traversal error_pages path rejected & missing error page falls back cleanly without recursion
+  // 3. Invalid/traversal/empty error_pages paths fail fast at registration; valid missing error page falls back cleanly
   let parent = TempDir::new("err-escape");
   let root_dir = parent.path().join("public");
   std::fs::create_dir_all(&root_dir).unwrap();
   std::fs::write(parent.path().join("outside.html"), b"SECRET_OUTSIDE").unwrap();
   std::fs::write(root_dir.join("ok.txt"), b"ok").unwrap();
+  let (ctx_bad, _srv_bad) = start_no_comp().await;
+  let fs = cordis_fs::Fs::new();
+  let _bad_mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx_bad.provide(Arc::new(fs)).unwrap();
+  for bad_path in ["../outside.html", "", "/", ".", "./."] {
+    let mut cfg = cordis_server::static_files::StaticConfig::new(root_dir.to_string_lossy().into_owned());
+    cfg.error_pages.insert(404, bad_path.into());
+    let err = cordis_server::static_files::register(&ctx_bad, cfg).err().expect("invalid error_pages must fail fast");
+    assert!(err.to_string().contains("404"), "error for {bad_path:?} should mention status 404: {err}");
+  }
+  dispose(&ctx_bad).await;
+
   let (ctx_esc, srv_esc, _mg) = mount_static_no_comp(&root_dir, Arc::new(LocalFs::new()), |c| {
     c.fallthrough = false;
     c.dotfiles = DotfilesPolicy::Deny;
-    c.error_pages.insert(404, "../outside.html".into());
     c.error_pages.insert(403, "missing-403.html".into());
   })
   .await;
-  let r_trav = send(&srv_esc, TestRequest::get("/nope")).await;
-  assert_eq!(r_trav.status, 404);
-  assert!(r_trav.body.is_empty(), "must not leak outside.html");
   let r_miss_ep = send(&srv_esc, TestRequest::get("/.hidden")).await;
   assert_eq!(r_miss_ep.status, 403);
   assert!(r_miss_ep.body.is_empty(), "missing error page must fall back to empty 403");
   dispose(&ctx_esc).await;
+}
+
+#[cfg(feature = "acl")]
+#[tokio::test]
+async fn acl_early_request_entry_guard_blocks_before_global_hooks_and_options_star() {
+  let (ctx, srv) = start_default().await;
+  let pre_hits = Arc::new(AtomicUsize::new(0));
+  let mw_hits = Arc::new(AtomicUsize::new(0));
+  let pre_c = Arc::clone(&pre_hits);
+  let mw_c = Arc::clone(&mw_hits);
+
+  srv
+    .pre_handler(&ctx, move |_req, _res| {
+      let pre_c = Arc::clone(&pre_c);
+      async move {
+        pre_c.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+      }
+    })
+    .unwrap();
+  srv
+    .wrap(&ctx, move |_req, _res, next| {
+      let mw_c = Arc::clone(&mw_c);
+      async move {
+        mw_c.fetch_add(1, Ordering::SeqCst);
+        next.run().await
+      }
+    })
+    .unwrap();
+
+  let acl_disp = acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec!["banned.example".into()] }).unwrap();
+
+  text_route(&srv, &ctx, "GET", "/early", "early-ok");
+  srv
+    .on_with_options(&ctx, "GET", "/override", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["override.example".into()])), |_req, res| async move {
+      res.text("override-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // OPTIONS * allows globally allowed host and rejects banned/unlisted/missing/duplicate/malformed hosts
+  let opt_ok = srv.inject(Request::options("*").with_header("host", "app.example")).await;
+  assert_eq!(opt_ok.status, 200);
+  assert!(opt_ok.headers.get("allow").is_some());
+
+  pre_hits.store(0, Ordering::SeqCst);
+  mw_hits.store(0, Ordering::SeqCst);
+  for req in [
+    Request::options("*").with_header("host", "banned.example"),
+    Request::options("*").with_header("host", "other.example"),
+    Request::options("*"),
+    Request::options("*").with_header("host", "app.example").with_append_header("host", "app.example"),
+    Request::options("*").with_header("host", "bad host!!"),
+    Request::get("/early").with_header("host", "banned.example"),
+    Request::get("/early"),
+    Request::get("/early").with_header("host", "app.example").with_append_header("host", "evil.example"),
+    Request::get("/early").with_header("host", "bad host!!"),
+  ] {
+    let r = srv.inject(req).await;
+    assert_eq!(r.status, 404);
+  }
+  assert_eq!(pre_hits.load(Ordering::SeqCst), 0, "global pre_handler must not run for early-rejected hosts");
+  assert_eq!(mw_hits.load(Ordering::SeqCst), 0, "global middleware must not run for early-rejected hosts");
+
+  // Non-OPTIONS * valid non-denied host still reaches per-route allowed_hosts override
+  let ov = srv.inject(Request::get("/override").with_header("host", "override.example")).await;
+  assert_eq!(ov.status, 200);
+  assert_eq!(pre_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(mw_hits.load(Ordering::SeqCst), 1);
+
+  // Disposing ACL handle removes both early and route hooks
+  acl_disp.dispose().await.unwrap();
+  let after = srv.inject(Request::get("/early").with_header("host", "banned.example")).await;
+  assert_eq!(after.status, 200);
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "acl")]
+#[tokio::test]
+async fn native_per_route_allowed_hosts_without_acl_middleware() {
+  let (ctx, srv) = start_default().await;
+
+  // Single route with allowed_hosts (no acl::register installed)
+  srv
+    .on_with_options(&ctx, "GET", "/admin", RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["admin.internal".into()])), |_req, res| async move {
+      res.text("admin-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // Chained routes on same path with different allowed_hosts
+  srv
+    .get(
+      &ctx,
+      "/chain",
+      async_middleware(|_req, res, _next| async move {
+        res.text("chain-a");
+        Ok(None)
+      }),
+      RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["a.internal".into()])),
+    )
+    .unwrap();
+  srv
+    .get(
+      &ctx,
+      "/chain",
+      async_middleware(|_req, res, _next| async move {
+        res.text("chain-b");
+        Ok(None)
+      }),
+      RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["b.internal".into()])),
+    )
+    .unwrap();
+
+  // Fallback with allowed_hosts
+  srv
+    .prefix_fallback(
+      &ctx,
+      "/fb",
+      async_middleware(|_req, res, _next| async move {
+        res.status(200).text("fb-ok");
+        Ok(None)
+      }),
+      RouteOptions::new().with_allowed_hosts(AllowedHosts::List(vec!["fb.internal".into()])),
+    )
+    .unwrap();
+
+  // Single route enforcement + missing/duplicate Host rejection
+  assert_eq!(send_get_hdr(&srv, "/admin", "host", "admin.internal").await.status, 200);
+  assert_eq!(send_get_hdr(&srv, "/admin", "host", "public.example").await.status, 404);
+  assert_eq!(srv.inject(Request::get("/admin")).await.status, 404);
+  assert_eq!(srv.inject(Request::get("/admin").with_header("host", "admin.internal").with_append_header("host", "admin.internal")).await.status, 404);
+
+  // OPTIONS and 405 must not leak methods to disallowed hosts
+  let opt_allowed = send(&srv, TestRequest::options("/admin").header("host", "admin.internal")).await;
+  assert_eq!(opt_allowed.status, 200);
+  assert!(opt_allowed.header("allow").is_some());
+  assert_eq!(send(&srv, TestRequest::options("/admin").header("host", "public.example")).await.status, 404);
+  assert_eq!(send(&srv, TestRequest::post("/admin").header("host", "admin.internal")).await.status, 405);
+  assert_eq!(send(&srv, TestRequest::post("/admin").header("host", "public.example")).await.status, 404);
+
+  // Multi-route chain skips host-denied route and dispatches matching route
+  let ca = send_get_hdr(&srv, "/chain", "host", "a.internal").await;
+  assert_eq!((ca.status, ca.text().as_str()), (200, "chain-a"));
+  let cb = send_get_hdr(&srv, "/chain", "host", "b.internal").await;
+  assert_eq!((cb.status, cb.text().as_str()), (200, "chain-b"));
+  assert_eq!(send_get_hdr(&srv, "/chain", "host", "c.internal").await.status, 404);
+
+  // Fallback enforcement
+  let fb_ok = send_get_hdr(&srv, "/fb/item", "host", "fb.internal").await;
+  assert_eq!((fb_ok.status, fb_ok.text().as_str()), (200, "fb-ok"));
+  assert_eq!(send_get_hdr(&srv, "/fb/item", "host", "public.example").await.status, 404);
+
+  // RouteDescriptor serde round-trip preserves equality ignoring cached HostPatternSet
+  #[cfg(feature = "json")]
+  {
+    let routes = srv.routes();
+    let admin_desc = routes.iter().find(|d| d.pattern.full_pattern() == "/admin").unwrap();
+    let rt: cordis_server::RouteDescriptor = serde_json::from_str(&serde_json::to_string(admin_desc).unwrap()).unwrap();
+    assert_eq!(&rt, admin_desc);
+  }
+
+  dispose(&ctx).await;
 }

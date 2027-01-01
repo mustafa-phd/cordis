@@ -1069,3 +1069,103 @@ async fn signed_cookie_jar_extractor_and_response_part_handles_signing_rotation_
 
   dispose(&ctx_no_ring).await;
 }
+
+#[tokio::test]
+async fn private_cookie_jar_encryption_rotation_tampering_aad_and_missing_state() {
+  use cordis_server::{CookieKey, CookieKeyRing, DecryptedCookie, PrivateCookieJar, Request, cookie::CookieOptions};
+
+  let k1 = CookieKey::from_bytes([0x11u8; 32]);
+  let k2 = CookieKey::from_bytes([0x22u8; 32]);
+  let wrong_key = CookieKey::from_bytes([0x99u8; 32]);
+  let ring_v1 = CookieKeyRing::new(k1.clone());
+  let ring_v2 = CookieKeyRing::new(k2.clone()).with_fallback(k1);
+  let wrong_ring = CookieKeyRing::new(wrong_key);
+
+  // 1. Direct encrypt/decrypt: opacity, unique nonces, rotation, tampering, truncation, name-swap AAD
+  let ct1 = cookie::encrypt_cookie_value("session", "secret-user-42", &ring_v1).unwrap();
+  let ct2 = cookie::encrypt_cookie_value("session", "secret-user-42", &ring_v1).unwrap();
+  assert_ne!(ct1, ct2, "unique random nonces must produce distinct ciphertexts");
+  assert!(!ct1.contains("secret-user-42"), "ciphertext must be opaque");
+  assert_eq!(cookie::decrypt_cookie_value("session", &ct1, &ring_v1), Some(DecryptedCookie { value: "secret-user-42".into(), rotated: false }));
+  assert_eq!(cookie::decrypt_cookie_value("session", &ct1, &ring_v2), Some(DecryptedCookie { value: "secret-user-42".into(), rotated: true }));
+  assert_eq!(cookie::decrypt_cookie_value("session", &ct1, &wrong_ring), None);
+  assert_eq!(cookie::decrypt_cookie_value("other_name", &ct1, &ring_v1), None, "AAD must reject cross-cookie name swap");
+  assert_eq!(cookie::decrypt_cookie_value("session", "!!!not-base64!!!", &ring_v1), None);
+  assert_eq!(cookie::decrypt_cookie_value("session", "short", &ring_v1), None);
+  let mut tampered = ct1.clone().into_bytes();
+  tampered[0] = if tampered[0] == b'A' { b'B' } else { b'A' };
+  assert_eq!(cookie::decrypt_cookie_value("session", std::str::from_utf8(&tampered).unwrap(), &ring_v1), None);
+
+  // 2. Live HTTP server with PrivateCookieJar extractor, IntoResponseParts, IntoResponse, and Request/Response helpers
+  let (ctx, srv) = start_default().await;
+  srv.with_state(ring_v2.clone());
+
+  srv
+    .handle(&ctx, "GET", "/login", |jar: PrivateCookieJar| async move {
+      let jar = jar.add("session", "alice-secret", CookieOptions::new())?;
+      Ok::<_, ServerError>((jar, "logged-in"))
+    })
+    .unwrap();
+  srv
+    .handle(&ctx, "GET", "/me", |jar: PrivateCookieJar| async move {
+      match jar.get_decrypted("session") {
+        Some(c) => format!("{}:rotated={}", c.value, c.rotated),
+        None => "anon".into(),
+      }
+    })
+    .unwrap();
+  srv.handle(&ctx, "GET", "/standalone", |jar: PrivateCookieJar| async move { jar.add("tok", "t-1", CookieOptions::new()) }).unwrap();
+  srv.handle(&ctx, "GET", "/logout", |jar: PrivateCookieJar| async move { (jar.remove("session", CookieOptions::new()), "bye") }).unwrap();
+  let ring_helper = ring_v2.clone();
+  srv
+    .get_async(&ctx, "/helper", move |req, res| {
+      let ring = ring_helper.clone();
+      async move {
+        let cur = req.private_cookie("session", &ring).unwrap_or_else(|| "none".into());
+        res.set_private_cookie("helper", &format!("seen:{cur}"), &CookieOptions::new(), &ring)?;
+        res.text(cur);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let r_login = send_get(&srv, "/login").await;
+  assert_eq!((r_login.status(), r_login.text().as_str()), (200, "logged-in"));
+  let sc = r_login.header("set-cookie").expect("set-cookie");
+  assert!(!sc.contains("alice-secret"));
+  let enc_cookie = sc.split(';').next().unwrap().strip_prefix("session=").unwrap().to_owned();
+
+  let r_me = send(&srv, TestRequest::get("/me").header("cookie", format!("session={enc_cookie}"))).await;
+  assert_eq!((r_me.status(), r_me.text().as_str()), (200, "alice-secret:rotated=false"));
+
+  let r_rot = send(&srv, TestRequest::get("/me").header("cookie", format!("session={ct1}"))).await;
+  assert_eq!((r_rot.status(), r_rot.text().as_str()), (200, "secret-user-42:rotated=true"));
+
+  let r_swap = send(&srv, TestRequest::get("/me").header("cookie", format!("other={enc_cookie}"))).await;
+  assert_eq!((r_swap.status(), r_swap.text().as_str()), (200, "anon"));
+
+  let r_helper = send(&srv, TestRequest::get("/helper").header("cookie", format!("session={enc_cookie}"))).await;
+  assert_eq!((r_helper.status(), r_helper.text().as_str()), (200, "alice-secret"));
+  let helper_val = r_helper.header("set-cookie").unwrap().split(';').next().unwrap().strip_prefix("helper=").unwrap().to_owned();
+  assert_eq!(cookie::decrypt_cookie_value("helper", &helper_val, &ring_v2).map(|c| c.value), Some("seen:alice-secret".into()));
+
+  let r_standalone = send_get(&srv, "/standalone").await;
+  assert_eq!(r_standalone.status(), 200);
+  let tok_val = r_standalone.header("set-cookie").unwrap().split(';').next().unwrap().strip_prefix("tok=").unwrap().to_owned();
+  assert_eq!(cookie::decrypt_cookie_value("tok", &tok_val, &ring_v2).map(|c| c.value), Some("t-1".into()));
+
+  let r_logout = send_get(&srv, "/logout").await;
+  assert_eq!((r_logout.status(), r_logout.text().as_str()), (200, "bye"));
+  assert!(r_logout.header("set-cookie").unwrap().contains("Max-Age=0"));
+
+  dispose(&ctx).await;
+
+  // 3. Missing CookieKeyRing state fails 500 for direct PrivateCookieJar and succeeds for Option
+  let (ctx_no_ring, srv_no_ring) = crate::common::in_mem(crate::common::no_comp_cfg());
+  srv_no_ring.handle(&ctx_no_ring, "GET", "/req", |_jar: PrivateCookieJar| async move { "ok" }).unwrap();
+  srv_no_ring.handle(&ctx_no_ring, "GET", "/opt", |jar: Option<PrivateCookieJar>| async move { if jar.is_some() { "yes" } else { "no" } }).unwrap();
+  assert_eq!(srv_no_ring.inject(Request::get("/req")).await.status, 500);
+  let r_opt = srv_no_ring.inject(Request::get("/opt")).await;
+  assert_eq!((r_opt.status, r_opt.into_text().await.unwrap().as_str()), (200, "no"));
+  dispose(&ctx_no_ring).await;
+}

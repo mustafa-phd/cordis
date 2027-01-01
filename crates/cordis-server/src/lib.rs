@@ -160,7 +160,7 @@ pub use events::*;
 pub use extract::{ClientIp, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, MatchedPath, Method, Path, Query, RawQuery, Scheme, State, Uri};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
-pub use http::cookie::{self, CookieJar, CookieKey, CookieKeyRing, SignedCookieJar, VerifiedCookie};
+pub use http::cookie::{self, CookieJar, CookieKey, CookieKeyRing, DecryptedCookie, PrivateCookieJar, SignedCookieJar, VerifiedCookie};
 pub use http::{accept, sse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;

@@ -1,7 +1,7 @@
 use super::{CT_TEXT_PLAIN, FinalizedBody, HttpResponseData, Response, set_static_ct};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::NativeBytes;
-use crate::http::cookie::{CookieJar, SignedCookieJar};
+use crate::http::cookie::{CookieJar, PrivateCookieJar, SignedCookieJar};
 use crate::{Headers, Res, ServerError};
 use bytes::Bytes;
 use cordis_core::lock::lock;
@@ -157,6 +157,14 @@ impl IntoResponseParts for SignedCookieJar {
   }
 }
 
+impl IntoResponseParts for PrivateCookieJar {
+  type Error = ServerError;
+  #[inline]
+  fn into_response_parts<'a>(self, res: ResponseParts<'a>) -> Result<ResponseParts<'a>, Self::Error> {
+    self.into_jar().into_response_parts(res)
+  }
+}
+
 macro_rules! def_resp_wrappers {
   ($($(#[$m:meta])* $ty:ident),* $(,)?) => {
     $($(#[$m])* #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct $ty<T>(pub T);)*
@@ -236,6 +244,7 @@ impl_into_resp! {
   impl[K: AsRef<str>, V: AsRef<str>, const N: usize] [(K, V); N] => |self, r| part_into_response(self, r);
   impl[] CookieJar => |self, r| part_into_response(self, r);
   impl[] SignedCookieJar => |self, r| part_into_response(self, r);
+  impl[] PrivateCookieJar => |self, r| part_into_response(self, r);
   impl[T: IntoResponse, E: Into<ServerError>] Result<T, E> => |self, r| match self { Ok(v) => v.into_response(r), Err(e) => Err(e.into()) };
 }
 

@@ -483,6 +483,14 @@ impl Request {
     self.signed_cookie_verified(name, ring).map(|v| v.value)
   }
 
+  pub fn private_cookie_decrypted(&self, name: &str, ring: &http::cookie::CookieKeyRing) -> Option<http::cookie::DecryptedCookie> {
+    http::cookie::decrypt_cookie_value(name, self.cookie(name)?, ring)
+  }
+
+  pub fn private_cookie(&self, name: &str, ring: &http::cookie::CookieKeyRing) -> Option<String> {
+    self.private_cookie_decrypted(name, ring).map(|v| v.value)
+  }
+
   pub(super) fn effective_body_limit(&self) -> Option<usize> {
     decode_body_limit(self.inner.body_limit.load(Ordering::Acquire))
   }
