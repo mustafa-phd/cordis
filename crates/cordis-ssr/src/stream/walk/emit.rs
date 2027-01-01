@@ -96,6 +96,7 @@ pub(super) fn write_island_open_prefix(n: &str, d: Option<&ClientDirective>, mod
       ClientDirective::Visible(Some(m)) if !m.is_empty() => write_attr(o, "data-cordis-margin", m),
       ClientDirective::Media(q) => write_attr(o, "data-cordis-media", q),
       ClientDirective::Only(Some(h)) => write_attr(o, "data-cordis-only", h),
+      ClientDirective::Interaction(Some(ev)) if !ev.is_empty() => write_attr(o, "data-cordis-events", ev),
       _ => {}
     }
   }
@@ -136,6 +137,7 @@ pub(super) fn island_open_min_bytes(island: &Island, mod_url: Option<&str>) -> u
       ClientDirective::Visible(Some(m)) if !m.is_empty() => 22 + m.len(),
       ClientDirective::Media(q) => 21 + q.len(),
       ClientDirective::Only(Some(h)) => 20 + h.len(),
+      ClientDirective::Interaction(Some(ev)) if !ev.is_empty() => 22 + ev.len(),
       _ => 0,
     })
   });

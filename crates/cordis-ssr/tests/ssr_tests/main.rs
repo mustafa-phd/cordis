@@ -578,9 +578,48 @@ function createIslandEnv({ preIslands, readyState = 'loading', moduleLoader, ori
   const docListeners = new Map(), docEvents = [], ioCalls = [], idleCbs = [], mediaListeners = new Map(), activeTimers = new Map();
   let nextTimerId = 1;
   class FakeHTMLElement {
-    constructor(attrs = {}, children = []) { this._attrs = Object.assign(Object.create(null), attrs); this.childNodes = children; this.isConnected = false; }
+    constructor(attrs = {}, children = []) {
+      this._attrs = Object.assign(Object.create(null), attrs);
+      this.childNodes = children;
+      this.parentNode = null;
+      this.isConnected = false;
+      this._ls = [];
+      for (const ch of children) { if (ch && typeof ch === 'object') ch.parentNode = this; }
+    }
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
-    dispatchEvent(ev) { if (ev.bubbles) sandbox.document.dispatchEvent(ev); return true; }
+    addEventListener(type, fn, capture = false) {
+      const cap = typeof capture === 'boolean' ? capture : !!(capture && capture.capture);
+      if (!this._ls.some((l) => l.type === type && l.fn === fn && l.cap === cap)) this._ls.push({ type, fn, cap });
+    }
+    removeEventListener(type, fn, capture = false) {
+      const cap = typeof capture === 'boolean' ? capture : !!(capture && capture.capture);
+      const idx = this._ls.findIndex((l) => l.type === type && l.fn === fn && l.cap === cap);
+      if (idx >= 0) this._ls.splice(idx, 1);
+    }
+    contains(node) {
+      if (node === this) return true;
+      for (const ch of this.childNodes) {
+        if (ch === node || (ch && typeof ch.contains === 'function' && ch.contains(node))) return true;
+      }
+      return false;
+    }
+    dispatchEvent(ev) {
+      if (!ev.target) ev.target = this;
+      const path = [];
+      for (let cur = this; cur; cur = cur.parentNode) path.push(cur);
+      for (let i = path.length - 1; i >= 1; i--) {
+        for (const l of path[i]._ls.slice()) if (l.type === ev.type && l.cap) l.fn.call(path[i], ev);
+      }
+      for (const l of this._ls.slice()) if (l.type === ev.type && l.cap) l.fn.call(this, ev);
+      for (const l of this._ls.slice()) if (l.type === ev.type && !l.cap) l.fn.call(this, ev);
+      if (ev.bubbles) {
+        for (let i = 1; i < path.length; i++) {
+          for (const l of path[i]._ls.slice()) if (l.type === ev.type && !l.cap) l.fn.call(path[i], ev);
+        }
+        sandbox.document.dispatchEvent(ev);
+      }
+      return true;
+    }
   }
   class FakeIntersectionObserver {
     constructor(cb, opts) { Object.assign(this, { cb, opts, observed: [], disconnected: false }); ioCalls.push(this); }

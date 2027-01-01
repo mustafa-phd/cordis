@@ -356,10 +356,11 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
 
   assert_borrowed_eq(decode_entities("plain text / café 🚀"), "plain text / café 🚀", "decode_entities plain");
   for (input, expected) in [
-    ("&amp;&lt;&gt;&quot;&apos;&colon;&tab;&newline;&sol;&bsol;", "&<>\"':\t\n/\\"),
-    ("&AMP;&LT;&GT;&QUOT;&APOS;&COLON;&TAB;&NewLine;&SOL;&BSOL;", "&<>\"':\t\n/\\"),
+    ("&amp;&lt;&gt;&quot;&apos;&colon;&Tab;&NewLine;&sol;&bsol;", "&<>\"':\t\n/\\"),
+    ("&AMP;&LT;&GT;&QUOT;&APOS;&COLON;&TAB;&tab;&NewLine;&newline;&SOL;&BSOL;", "&<>\"&APOS;&COLON;&TAB;&tab;\n&newline;&SOL;&BSOL;"),
     ("java&#115;cript&#58;&#x61;lert&#X28;1&#41;", "javascript:alert(1)"),
     ("&#0;&#x110000;&#xD800;", "\u{FFFD}\u{FFFD}\u{FFFD}"),
+    ("&#127;&#128;&#x80;&#129;&#146;&#159;&#160;", "\x7F€€\u{0081}’Ÿ\u{00A0}"),
     ("a&#58b", "a:b"),
     ("&unknown;&&colon&#;", "&unknown;&&colon&#;"),
     ("&ééé;&日本語;&🚀colon;&colon;", "&ééé;&日本語;&🚀colon;:"),
@@ -1954,32 +1955,81 @@ fn css_multi_comment_bypass_and_safe_comments() {
 fn scan_strict_entity_decoding_and_find_head_close() {
   for (name, expected) in [
     (&b"lt"[..], b'<'),
+    (b"LT", b'<'),
     (b"gt", b'>'),
+    (b"GT", b'>'),
     (b"amp", b'&'),
-    (b"tab", b'\t'),
+    (b"AMP", b'&'),
+    (b"Tab", b'\t'),
     (b"sol", b'/'),
     (b"quot", b'"'),
+    (b"QUOT", b'"'),
     (b"apos", b'\''),
     (b"bsol", b'\\'),
+    (b"plus", b'+'),
     (b"dash", b'-'),
     (b"hyphen", b'-'),
     (b"colon", b':'),
     (b"dollar", b'$'),
     (b"lowbar", b'_'),
-    (b"newline", b'\n'),
+    (b"NewLine", b'\n'),
   ] {
-    let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
-    let mixed: Vec<u8> = name.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }).collect();
-    assert_eq!(decode_named_entity(name), Some(expected), "lower {:?}", core::str::from_utf8(name));
-    assert_eq!(decode_named_entity(&upper), Some(expected), "upper {:?}", core::str::from_utf8(&upper));
-    assert_eq!(decode_named_entity(&mixed), Some(expected), "mixed {:?}", core::str::from_utf8(&mixed));
+    assert_eq!(decode_named_entity(name), Some(expected), "exact {:?}", core::str::from_utf8(name));
+  }
+  for wrong_case in [
+    &b"Lt"[..],
+    b"lT",
+    b"Gt",
+    b"gT",
+    b"Amp",
+    b"aMp",
+    b"Quot",
+    b"APOS",
+    b"Apos",
+    b"tab",
+    b"TAB",
+    b"newline",
+    b"NEWLINE",
+    b"Newline",
+    b"SOL",
+    b"BSOL",
+    b"PLUS",
+    b"COLON",
+    b"Colon",
+    b"DOLLAR",
+    b"LOWBAR",
+    b"DASH",
+    b"HYPHEN",
+  ] {
+    assert_eq!(decode_named_entity(wrong_case), None, "wrong case must return None for {:?}", core::str::from_utf8(wrong_case));
   }
   for unknown in [&b""[..], b"a", b"lx", b"gx", b"amx", b"tax", b"sox", b"quox", b"apox", b"bsox", b"dasx", b"colox", b"hyphex", b"dollax", b"lowbax", b"newlinx", b"unknown", b"newlines"] {
     assert_eq!(decode_named_entity(unknown), None, "expected None for {:?}", core::str::from_utf8(unknown));
   }
 
+  // WHATWG HTML5 §13.2.5.80 Windows-1252 C1 remapping (all 32 code points 0x80..=0x9F + adjacent boundaries).
+  const WIN1252_EXPECTED: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+  ];
+  for (off, expected_ch) in WIN1252_EXPECTED.into_iter().enumerate() {
+    let cp = 0x80u32 + off as u32;
+    let dec = format!("&#{cp};");
+    let hex_lo = format!("&#x{cp:x};");
+    let hex_hi = format!("&#X{cp:X};");
+    let want = expected_ch.to_string();
+    assert_eq!(decode_entities(&dec).as_ref(), want, "dec {dec}");
+    assert_eq!(decode_entities(&hex_lo).as_ref(), want, "hex {hex_lo}");
+    assert_eq!(decode_entities(&hex_hi).as_ref(), want, "HEX {hex_hi}");
+    assert_eq!(decode_entities_strict(&dec).as_deref(), Some(want.as_str()), "strict {dec}");
+  }
+  assert_eq!(decode_entities("&#127;&#160;").as_ref(), "\x7F\u{00A0}");
+
   assert_eq!(decode_entities_strict("plain").as_deref(), Some("plain"));
   assert_eq!(decode_entities_strict("a&amp;b&dash;c&#65;&#x42;").as_deref(), Some("a&b-cAB"));
+  assert_eq!(decode_entities_strict("a&Tab;b&NewLine;c").as_deref(), Some("a\tb\nc"));
+  assert_eq!(decode_entities_strict("a&tab;b"), None);
+  assert_eq!(decode_entities_strict("a&COLON;b"), None);
   assert_eq!(decode_entities_strict("a&unknown;b"), None);
   assert_eq!(decode_entities_strict("a&notsemi"), Some(Cow::Owned("a&notsemi".into())));
 
