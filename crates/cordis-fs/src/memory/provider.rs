@@ -350,7 +350,14 @@ impl FsProvider for MemoryFs {
   fn walk(
     &self, root: Url, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>, _ctx: &OpContext,
   ) -> Option<BoxStream<'static, FsResult<WalkEntry>>> {
-    Some(Box::pin(MemoryWalkState { fs: Arc::clone(&self.inner), root_key: None, base_url: None, driver: WalkDriver::new(root, opts, exclude, matcher, policy), batch: VecDeque::new() }))
+    Some(Box::pin(MemoryWalkState {
+      fs: Arc::clone(&self.inner),
+      root_key: None,
+      start_key: None,
+      base_url: None,
+      driver: WalkDriver::new(root, opts, exclude, matcher, policy),
+      batch: VecDeque::new(),
+    }))
   }
   fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
     ready_fut(self.readdir_sync(url).map(|entries| Box::pin(stream::iter(entries.into_iter().map(Ok))) as DirEntryStream))
@@ -431,6 +438,7 @@ impl FsProvider for MemoryFs {
 struct MemoryWalkState {
   fs: Arc<MemInner>,
   root_key: Option<String>,
+  start_key: Option<String>,
   base_url: Option<Url>,
   driver: WalkDriver<String>,
   batch: VecDeque<FsResult<WalkEntry>>,
@@ -446,7 +454,8 @@ impl futures_util::Stream for MemoryWalkState {
       return Poll::Ready(None);
     }
     let st = read(&this.fs.state);
-    let mut backend = MemWalkBackend { st: &st, store: this.root_key.as_deref().and_then(|k| st.roots.get(k)), root_key: &mut this.root_key, base_url: &mut this.base_url };
+    let mut backend =
+      MemWalkBackend { st: &st, store: this.root_key.as_deref().and_then(|k| st.roots.get(k)), root_key: &mut this.root_key, start_key: &mut this.start_key, base_url: &mut this.base_url };
     while this.batch.len() < 512 && !this.driver.is_done() {
       match this.driver.next_entry_sync(&mut backend) {
         Ok(Some(entry)) => this.batch.push_back(Ok(entry)),
@@ -457,9 +466,29 @@ impl futures_util::Stream for MemoryWalkState {
     Poll::Ready(this.batch.pop_front())
   }
 }
+fn read_mem_ignore_file(store: &RootStore, key: &str) -> Option<String> {
+  store.entries.get(key).and_then(Entry::file_node).and_then(|n| {
+    let g = read(n);
+    (g.data.len() <= crate::service::MAX_GITIGNORE_BYTES).then(|| std::str::from_utf8(&g.data).ok().map(str::to_owned)).flatten()
+  })
+}
+fn resolve_mem_rel_key(base: &str, rel: &str) -> Option<String> {
+  let mut segs: Vec<&str> = if rel.starts_with('/') { Vec::new() } else { base.split('/').filter(|s| !s.is_empty()).collect() };
+  for part in rel.split('/') {
+    match part {
+      "" | "." => {}
+      ".." => {
+        segs.pop()?;
+      }
+      s => segs.push(s),
+    }
+  }
+  Some(segs.join("/"))
+}
 struct MemWalkBackend<'a> {
   st: &'a State,
   root_key: &'a mut Option<String>,
+  start_key: &'a mut Option<String>,
   store: Option<&'a RootStore>,
   base_url: &'a mut Option<Url>,
 }
@@ -478,6 +507,7 @@ impl WalkBackend for MemWalkBackend<'_> {
       ensure(!exists || self.st.entry(&root, &start_key).is_some_and(Entry::is_dir), || err(FsErrorCode::NotADirectory, root_url))?;
       self.store = self.st.roots.get(&root);
       *self.root_key = Some(root);
+      *self.start_key = Some(start_key.clone());
       Ok(Some((start_key, None, canon)))
     })())
   }
@@ -498,10 +528,101 @@ impl WalkBackend for MemWalkBackend<'_> {
       Ok(Some(WalkSymTarget { canonical: key_to_url_from_base(base_url, &target_key, et == EntryType::Directory), entry_type: et, target_dir: target_key, stats: Some(target_entry.stats()) }))
     })())
   }
-  fn read_gitignore(&self, dir: &String, _dir_url: &Url) -> impl Future<Output = Option<String>> {
-    std::future::ready(self.store.and_then(|s| s.entries.get(&join_key(dir, ".gitignore"))).and_then(Entry::file_node).and_then(|n| {
-      let g = read(n);
-      (g.data.len() <= crate::service::MAX_GITIGNORE_BYTES).then(|| std::str::from_utf8(&g.data).ok().map(str::to_owned)).flatten()
-    }))
+  fn read_ignore_file(&self, dir: &String, _dir_url: &Url, filename: &str) -> impl Future<Output = Option<String>> {
+    std::future::ready(self.store.and_then(|s| read_mem_ignore_file(s, &join_key(dir, filename))))
+  }
+  fn load_ancestor_ignores(&self, _root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> impl Future<Output = Vec<AncestorIgnoreLayer>> {
+    std::future::ready((|| {
+      let (Some(store), Some(root_key), Some(start_key)) = (self.store, self.root_key.as_deref(), self.start_key.as_deref()) else {
+        return Vec::new();
+      };
+      let parsed_base;
+      let base_url = if let Some(u) = self.base_url.as_ref() {
+        u
+      } else {
+        let Ok(u) = parse_url(root_key) else { return Vec::new() };
+        parsed_base = u;
+        &parsed_base
+      };
+      let permits = |key: &str, is_dir: bool| policy.is_none_or(|p| p.permits(&key_to_url_from_base(base_url, key, is_dir), FsPermissionSet::READ));
+      let read_git_exclude = |dir_key: &str| -> (bool, Option<String>) {
+        let git_key = join_key(dir_key, ".git");
+        if !permits(&git_key, false) {
+          return (false, None);
+        }
+        match store.entries.get(&git_key).map(Entry::entry_type) {
+          Some(EntryType::Directory) => {
+            let ex_key = join_key(&git_key, "info/exclude");
+            let content = permits(&ex_key, false).then(|| read_mem_ignore_file(store, &ex_key)).flatten();
+            (true, content)
+          }
+          Some(EntryType::File) => {
+            let content = read_mem_ignore_file(store, &git_key)
+              .as_deref()
+              .and_then(parse_gitdir_file)
+              .and_then(|raw| resolve_mem_rel_key(dir_key, raw))
+              .map(|gd| join_key(&gd, "info/exclude"))
+              .filter(|ex_key| permits(ex_key, false))
+              .and_then(|ex_key| read_mem_ignore_file(store, &ex_key));
+            (true, content)
+          }
+          _ => (false, None),
+        }
+      };
+      let want_parents = opts.parents && opts.has_dir_ignore_files();
+      let mut found_git = false;
+      let mut git_exclude: Option<AncestorIgnoreLayer> = None;
+      let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
+      if opts.git_exclude {
+        let (found, content) = read_git_exclude(start_key);
+        found_git = found;
+        if let Some(content) = content {
+          git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
+        }
+      }
+      let mut cur = start_key;
+      let mut prefix = String::new();
+      while !cur.is_empty() && (want_parents || (opts.git_exclude && !found_git)) {
+        let (parent, leaf) = split_parent_name(cur);
+        if prefix.is_empty() {
+          prefix = leaf.to_owned();
+        } else {
+          prefix = format!("{leaf}/{prefix}");
+        }
+        cur = parent;
+        if !permits(cur, true) {
+          continue;
+        }
+        if opts.git_exclude && !found_git {
+          let (found, content) = read_git_exclude(cur);
+          found_git = found;
+          if let Some(content) = content {
+            git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+          }
+        }
+        if want_parents {
+          let mut group = Vec::new();
+          for filename in opts.dir_ignore_filenames() {
+            let fk = join_key(cur, filename);
+            if permits(&fk, false)
+              && let Some(content) = read_mem_ignore_file(store, &fk)
+            {
+              group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+            }
+          }
+          if !group.is_empty() {
+            anc_groups.push(group);
+          }
+        }
+      }
+      let mut out = Vec::new();
+      if let Some(layer) = git_exclude {
+        out.push(layer);
+      }
+      for group in anc_groups.into_iter().rev() {
+        out.extend(group);
+      }
+      out
+    })())
   }
 }

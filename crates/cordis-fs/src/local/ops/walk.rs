@@ -238,6 +238,8 @@ struct LocalWalkBackend {
   root: WalkRoot,
   follow_symlinks: bool,
   gitignore: bool,
+  ignore: bool,
+  custom_ignore_filenames: Vec<String>,
   leaf_matcher: Option<GlobMatcher>,
   min_depth: usize,
   rel_buf: String,
@@ -266,6 +268,81 @@ fn should_keep_file(leaf_matcher: Option<&GlobMatcher>, min_depth: usize, rel_bu
     crate::service::join_rel_into(rel_buf, rel_prefix, name);
     matcher.is_match(rel_buf)
   }
+}
+fn read_local_ignore_file(dir: &CapDir, filename: &str) -> Option<String> {
+  crate::local::confine::read_bounded_string_in_dir(dir, Path::new(filename), Path::new(filename), crate::service::MAX_GITIGNORE_BYTES).ok()
+}
+fn read_git_exclude_in_cap(anc_dir: &CapDir, anc_path: &Path, confined: Option<&ConfinedDir>, root_url: &Url, policy: Option<&FsPolicy>) -> (bool, Option<String>) {
+  let Ok(m) = anc_dir.symlink_metadata(".git") else { return (false, None) };
+  if m.file_type().is_symlink() {
+    return (false, None);
+  }
+  let permits = |rel_or_abs: &Path| -> bool {
+    let Some(pol) = policy else { return true };
+    let url_res = match confined {
+      Some(vd) => vd.join_canon_url(rel_or_abs, false, root_url),
+      None => path_to_url(rel_or_abs, false, root_url),
+    };
+    url_res.is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ))
+  };
+  if m.is_dir() {
+    let ex_path = anc_path.join(".git").join("info").join("exclude");
+    let content = if permits(&ex_path)
+      && let Ok(git_dir) = open_dir_step(anc_dir, OsStr::new(".git"), false)
+      && let Ok(info_dir) = open_dir_step(&git_dir, OsStr::new("info"), false)
+    {
+      read_local_ignore_file(&info_dir, "exclude")
+    } else {
+      None
+    };
+    return (true, content);
+  }
+  if m.is_file() {
+    let git_file_path = anc_path.join(".git");
+    let content = if permits(&git_file_path)
+      && let Some(text) = read_local_ignore_file(anc_dir, ".git")
+      && let Some(raw_gitdir) = parse_gitdir_file(&text)
+    {
+      let raw_p = Path::new(raw_gitdir);
+      match confined {
+        Some(vd) => {
+          let rel_gd = if raw_p.is_absolute() {
+            clean_rel(&vd.canon_root, raw_p, root_url).or_else(|_| clean_rel(&vd.root, raw_p, root_url)).ok()
+          } else {
+            crate::local::confine::normalize_confined_rel_path(&anc_path.join(raw_p))
+          };
+          if let Some(gd_rel) = rel_gd
+            && permits(&gd_rel.join("info").join("exclude"))
+            && let Ok(gd_dir) = open_rel_walk_dir(&vd.dir, &gd_rel)
+            && let Ok(info_dir) = open_dir_step(&gd_dir, OsStr::new("info"), false)
+          {
+            read_local_ignore_file(&info_dir, "exclude")
+          } else {
+            None
+          }
+        }
+        None => {
+          let gd_path = if raw_p.is_absolute() { raw_p.to_path_buf() } else { anc_path.join(raw_p) };
+          if permits(&gd_path.join("info").join("exclude"))
+            && let Ok(gd_dir) = open_walk_dir(None, &gd_path)
+            && let Ok(info_dir) = open_dir_step(&gd_dir, OsStr::new("info"), false)
+          {
+            read_local_ignore_file(&info_dir, "exclude")
+          } else {
+            None
+          }
+        }
+      }
+    } else {
+      None
+    };
+    return (true, content);
+  }
+  (false, None)
+}
+#[inline]
+fn is_ignore_filename(gitignore: bool, ignore: bool, custom: &[String], name: &str) -> bool {
+  (gitignore && name == ".gitignore") || (ignore && name == ".ignore") || custom.iter().any(|f| f == name)
 }
 impl LocalWalkBackend {
   fn read_dir_entries(&mut self, dir_url: &Url, is_conf: bool, depth: usize, rel_prefix: &str) -> FsResult<Option<Vec<DirEntry>>> {
@@ -297,7 +374,7 @@ impl LocalWalkBackend {
           _ => EntryType::Other,
         };
         if entry_type == EntryType::File
-          && !(self.gitignore && name_str == ".gitignore")
+          && !is_ignore_filename(self.gitignore, self.ignore, &self.custom_ignore_filenames, name_str)
           && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, name_str, depth, rel_prefix)
         {
           continue;
@@ -311,7 +388,10 @@ impl LocalWalkBackend {
       let ft = ent.file_type().map_err(map_e)?;
       let name = decode_os(&ent.file_name(), dir_url)?;
       let entry_type = entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink());
-      if entry_type == EntryType::File && !(self.gitignore && name == ".gitignore") && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, &name, depth, rel_prefix) {
+      if entry_type == EntryType::File
+        && !is_ignore_filename(self.gitignore, self.ignore, &self.custom_ignore_filenames, &name)
+        && !should_keep_file(self.leaf_matcher.as_ref(), self.min_depth, &mut self.rel_buf, &name, depth, rel_prefix)
+      {
         continue;
       }
       entries.push(DirEntry { name, entry_type });
@@ -439,10 +519,137 @@ impl WalkBackend for LocalWalkBackend {
       }
     })())
   }
-  fn read_gitignore(&self, _dir: &LocalWalkDir, _dir_url: &Url) -> impl Future<Output = Option<String>> {
-    std::future::ready(
-      self.dir_stack.top().and_then(|dir| crate::local::confine::read_bounded_string_in_dir(dir, Path::new(".gitignore"), Path::new(".gitignore"), crate::service::MAX_GITIGNORE_BYTES).ok()),
-    )
+  fn read_ignore_file(&self, _dir: &LocalWalkDir, _dir_url: &Url, filename: &str) -> impl Future<Output = Option<String>> {
+    std::future::ready(self.dir_stack.top().and_then(|dir| read_local_ignore_file(dir, filename)))
+  }
+  fn load_ancestor_ignores(&self, root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> impl Future<Output = Vec<AncestorIgnoreLayer>> {
+    std::future::ready((|| {
+      let Some(SlotPath::Anchor(root_anchor)) = self.dir_stack.slots.first().map(|s| &s.path) else {
+        return Vec::new();
+      };
+      let want_parents = opts.parents && opts.has_dir_ignore_files();
+      let mut found_git = false;
+      let mut git_exclude: Option<AncestorIgnoreLayer> = None;
+      let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
+      let mut prefix = String::new();
+      match &self.root {
+        WalkRoot::Confined { vd } => {
+          if opts.git_exclude
+            && let Some(top) = self.dir_stack.top()
+          {
+            let (found, content) = read_git_exclude_in_cap(top, root_anchor, Some(vd), root_url, policy);
+            found_git = found;
+            if let Some(content) = content {
+              git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
+            }
+          }
+          let mut cur_rel = root_anchor.as_path();
+          while !cur_rel.as_os_str().is_empty() && (want_parents || (opts.git_exclude && !found_git)) {
+            let Some(leaf) = cur_rel.file_name().and_then(OsStr::to_str) else { break };
+            if prefix.is_empty() {
+              prefix = leaf.to_owned();
+            } else {
+              prefix = format!("{leaf}/{prefix}");
+            }
+            cur_rel = cur_rel.parent().unwrap_or_else(|| Path::new(""));
+            if let Some(pol) = policy
+              && !vd.join_canon_url(cur_rel, true, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ))
+            {
+              continue;
+            }
+            let opened;
+            let anc_dir = if cur_rel.as_os_str().is_empty() {
+              &vd.dir
+            } else {
+              let Ok(d) = open_rel_walk_dir(&vd.dir, cur_rel) else { continue };
+              opened = d;
+              &opened
+            };
+            if opts.git_exclude && !found_git {
+              let (found, content) = read_git_exclude_in_cap(anc_dir, cur_rel, Some(vd), root_url, policy);
+              found_git = found;
+              if let Some(content) = content {
+                git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+              }
+            }
+            if want_parents {
+              let mut group = Vec::new();
+              for filename in opts.dir_ignore_filenames() {
+                if policy.is_none_or(|pol| vd.join_canon_url(&cur_rel.join(filename), false, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ)))
+                  && let Some(content) = read_local_ignore_file(anc_dir, filename)
+                {
+                  group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+                }
+              }
+              if !group.is_empty() {
+                anc_groups.push(group);
+              }
+            }
+          }
+        }
+        WalkRoot::Unconfined => {
+          if opts.git_exclude
+            && let Some(top) = self.dir_stack.top()
+          {
+            let (found, content) = read_git_exclude_in_cap(top, root_anchor, None, root_url, policy);
+            found_git = found;
+            if let Some(content) = content {
+              git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
+            }
+          }
+          let mut cur_path = root_anchor.as_path();
+          while (want_parents || (opts.git_exclude && !found_git))
+            && let Some(parent) = cur_path.parent()
+          {
+            if parent == cur_path {
+              break;
+            }
+            let Some(leaf) = cur_path.file_name().and_then(OsStr::to_str) else { break };
+            if prefix.is_empty() {
+              prefix = leaf.to_owned();
+            } else {
+              prefix = format!("{leaf}/{prefix}");
+            }
+            cur_path = parent;
+            if let Some(pol) = policy
+              && !path_to_url(cur_path, true, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ))
+            {
+              continue;
+            }
+            let Ok(anc_dir) = open_walk_dir(None, cur_path) else { continue };
+            if opts.git_exclude && !found_git {
+              let (found, content) = read_git_exclude_in_cap(&anc_dir, cur_path, None, root_url, policy);
+              found_git = found;
+              if let Some(content) = content {
+                git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+              }
+            }
+            if want_parents {
+              let mut group = Vec::new();
+              for filename in opts.dir_ignore_filenames() {
+                if policy.is_none_or(|pol| path_to_url(&cur_path.join(filename), false, root_url).is_ok_and(|u| pol.permits(&u, FsPermissionSet::READ)))
+                  && let Some(content) = read_local_ignore_file(&anc_dir, filename)
+                {
+                  group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+                }
+              }
+              if !group.is_empty() {
+                anc_groups.push(group);
+              }
+            }
+          }
+        }
+        WalkRoot::Uninit { .. } => {}
+      }
+      let mut out = Vec::new();
+      if let Some(layer) = git_exclude {
+        out.push(layer);
+      }
+      for group in anc_groups.into_iter().rev() {
+        out.extend(group);
+      }
+      out
+    })())
   }
 }
 
@@ -451,12 +658,14 @@ impl LocalWalkState {
     root_url: Url, root_path: Option<PathBuf>, roots: Arc<RootCache>, opts: WalkOptions, exclude: Option<GlobMatcher>, matcher: Option<GlobMatcher>, policy: Option<Arc<FsPolicy>>,
   ) -> Self {
     let leaf_matcher = (!opts.follow_symlinks && opts.filter_entry.is_none()).then(|| matcher.clone()).flatten();
-    let (min_depth, max_open, gitignore) = (opts.min_depth, opts.max_open.max(1), opts.gitignore);
+    let (min_depth, max_open, gitignore, ignore, custom_ignore_filenames) = (opts.min_depth, opts.max_open.max(1), opts.gitignore, opts.ignore, opts.custom_ignore_filenames.clone());
     let driver = WalkDriver::new(root_url, opts, exclude, matcher, policy);
     let backend = LocalWalkBackend {
       root: WalkRoot::Uninit { root_path, roots },
       follow_symlinks: false,
       gitignore,
+      ignore,
+      custom_ignore_filenames,
       leaf_matcher,
       min_depth,
       rel_buf: String::new(),

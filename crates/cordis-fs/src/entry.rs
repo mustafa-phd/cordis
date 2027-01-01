@@ -215,6 +215,10 @@ pub struct WalkOptions {
   pub stat: bool,
   pub ignore_hidden: bool,
   pub gitignore: bool,
+  pub parents: bool,
+  pub git_exclude: bool,
+  pub ignore: bool,
+  pub custom_ignore_filenames: Vec<String>,
   #[serde(skip)]
   pub filter_entry: Option<WalkFilter>,
   #[serde(skip)]
@@ -236,13 +240,40 @@ impl Default for WalkOptions {
       stat: false,
       ignore_hidden: false,
       gitignore: false,
+      parents: false,
+      git_exclude: false,
+      ignore: false,
+      custom_ignore_filenames: Vec::new(),
       filter_entry: None,
       sort_by: None,
     }
   }
 }
 impl WalkOptions {
-  bool_setters!(ignore_hidden, gitignore);
+  bool_setters!(ignore_hidden, gitignore, parents, git_exclude, ignore);
+  pub fn custom_ignore_filenames<I, S>(mut self, filenames: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+  {
+    self.custom_ignore_filenames = filenames.into_iter().map(Into::into).collect();
+    self
+  }
+  pub fn add_custom_ignore_filename(mut self, filename: impl Into<String>) -> Self {
+    self.custom_ignore_filenames.push(filename.into());
+    self
+  }
+  #[inline]
+  pub(crate) fn has_dir_ignore_files(&self) -> bool {
+    self.gitignore || self.ignore || !self.custom_ignore_filenames.is_empty()
+  }
+  #[inline]
+  pub(crate) fn needs_ancestor_ignores(&self) -> bool {
+    (self.parents && self.has_dir_ignore_files()) || self.git_exclude
+  }
+  pub(crate) fn dir_ignore_filenames(&self) -> impl Iterator<Item = &str> {
+    self.gitignore.then_some(".gitignore").into_iter().chain(self.ignore.then_some(".ignore")).chain(self.custom_ignore_filenames.iter().map(String::as_str))
+  }
   pub fn max_open(mut self, max_open: usize) -> Self {
     self.max_open = max_open.max(1);
     self
@@ -262,7 +293,7 @@ impl WalkOptions {
     self
   }
 }
-impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore], fns: [filter_entry, sort_by]);
+impl_opts_debug_eq!(WalkOptions, fields: [min_depth, max_depth, follow_symlinks, include_dirs, contents_first, max_entries, max_open, exclude, sort, same_file_system, stat, ignore_hidden, gitignore, parents, git_exclude, ignore, custom_ignore_filenames], fns: [filter_entry, sort_by]);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkEntry {
   pub url: Url,
@@ -282,6 +313,14 @@ pub(crate) fn clamp_range(start: Option<i64>, end: Option<i64>, len: u64) -> (u6
   let c = |v: i64| if v < 0 { len.saturating_sub(v.unsigned_abs()) } else { (v as u64).min(len) };
   let a = start.map_or(0, c);
   (a, end.map_or(len, c).max(a))
+}
+pub(crate) fn validate_walk_opts(opts: &WalkOptions, url: &Url) -> FsResult<()> {
+  for name in &opts.custom_ignore_filenames {
+    ensure(!name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\') && !name.contains('\0'), || {
+      inv_path(url, format!("invalid custom ignore filename: {name:?}"))
+    })?;
+  }
+  Ok(())
 }
 pub(crate) fn validate_write_opts(opts: &WriteOptions, url: &Url) -> FsResult<()> {
   ensure(!(opts.exclusive && opts.if_match.is_some()), || inv_path(url, "cannot combine exclusive and ifMatch"))?;

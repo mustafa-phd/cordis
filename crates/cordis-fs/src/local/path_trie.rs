@@ -143,7 +143,6 @@ impl<V> PathTrie<V> {
     false
   }
 
-  #[cfg(target_os = "linux")]
   pub(in crate::local) fn find_deepest_ancestor<R>(&self, path: &Path, mut extract: impl FnMut(&V) -> Option<R>) -> Option<R> {
     let mut cur = 0usize;
     let mut found = None;

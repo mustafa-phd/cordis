@@ -9,6 +9,17 @@ use url::Url;
 
 pub(crate) const MAX_GITIGNORE_BYTES: usize = 256 * 1024;
 
+pub(crate) fn parse_gitdir_file(content: &str) -> Option<&str> {
+  let line = content.lines().next()?.trim_end_matches('\r');
+  let rest = line.strip_prefix("gitdir:")?.trim();
+  (!rest.is_empty()).then_some(rest)
+}
+
+pub(crate) struct AncestorIgnoreLayer {
+  pub(crate) prefix: String,
+  pub(crate) content: String,
+}
+
 #[derive(Default)]
 struct GitignoreGroup {
   neg: bool,
@@ -29,10 +40,12 @@ impl GitignoreGroup {
 
 struct GitignoreLayer {
   groups: Vec<GitignoreGroup>,
+  has_path_rules: bool,
 }
 impl GitignoreLayer {
   fn parse(content: &str) -> Option<Self> {
     let mut groups: Vec<GitignoreGroup> = Vec::new();
+    let mut has_path_rules = false;
     for raw_line in content.lines() {
       let mut line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
       while let Some(prefix) = line.strip_suffix(' ') {
@@ -57,6 +70,7 @@ impl GitignoreLayer {
       if pat.is_empty() {
         continue;
       }
+      has_path_rules |= anchored;
       let ext_pat;
       let compiled = if !anchored
         && let Some(suf) = pat.strip_prefix('*')
@@ -82,7 +96,7 @@ impl GitignoreLayer {
       };
       let _ = slot.get_or_insert_with(GlobMatcher::default).push_gitignore_pattern(compiled);
     }
-    (!groups.is_empty()).then_some(Self { groups })
+    (!groups.is_empty()).then_some(Self { groups, has_path_rules })
   }
   #[inline]
   fn matches(&self, name: &str, sub_rel: &str, is_dir: bool) -> Option<bool> {
@@ -90,17 +104,33 @@ impl GitignoreLayer {
   }
 }
 
+enum IgnoreScope {
+  Descendant(usize),
+  Ancestor(Box<str>),
+}
+
 struct IgnoreChain {
   parent: Option<Arc<IgnoreChain>>,
-  prefix_len: usize,
+  scope: IgnoreScope,
   layer: GitignoreLayer,
 }
 impl IgnoreChain {
   #[inline]
-  fn is_ignored(&self, name: &str, rel: &str, is_dir: bool) -> bool {
+  fn is_ignored(&self, name: &str, rel: &str, is_dir: bool, scratch: &mut String) -> bool {
     let mut cur = Some(self);
     while let Some(node) = cur {
-      let sub_rel = if node.prefix_len == 0 { rel } else { rel.get(node.prefix_len + 1..).unwrap_or(rel) };
+      let sub_rel = match &node.scope {
+        IgnoreScope::Descendant(0) => rel,
+        IgnoreScope::Descendant(prefix_len) => rel.get(*prefix_len + 1..).unwrap_or(rel),
+        IgnoreScope::Ancestor(anc_prefix) => {
+          if node.layer.has_path_rules {
+            super::join_rel_into(scratch, anc_prefix, rel);
+            scratch.as_str()
+          } else {
+            rel
+          }
+        }
+      };
       if let Some(ignored) = node.layer.matches(name, sub_rel, is_dir) {
         return ignored;
       }
@@ -140,8 +170,11 @@ pub(crate) trait WalkBackend {
   }
   fn stat_child(&self, parent: &Self::Dir, name: &str, url: &Url) -> impl Future<Output = FsResult<Option<Stats>>>;
   fn resolve_symlink(&mut self, parent: &Self::Dir, name: &str, sym_url: &Url) -> impl Future<Output = FsResult<Option<WalkSymTarget<Self::Dir>>>>;
-  fn read_gitignore(&self, _dir: &Self::Dir, _dir_url: &Url) -> impl Future<Output = Option<String>> {
+  fn read_ignore_file(&self, _dir: &Self::Dir, _dir_url: &Url, _filename: &str) -> impl Future<Output = Option<String>> {
     std::future::ready(None)
+  }
+  fn load_ancestor_ignores(&self, _root_url: &Url, _opts: &WalkOptions, _policy: Option<&FsPolicy>) -> impl Future<Output = Vec<AncestorIgnoreLayer>> {
+    std::future::ready(Vec::new())
   }
 }
 
@@ -151,6 +184,7 @@ type FrameDirEntry<P> = (WalkFrame<(P, Url)>, Option<WalkEntry>);
 struct WalkState {
   pending: Vec<DirEntry>,
   rel_buf: String,
+  ignore_buf: String,
   visited: FastHashSet<Url>,
   root_dev: Option<u64>,
   yielded: usize,
@@ -220,6 +254,10 @@ impl<P> WalkDriver<P> {
     }
     if !self.s.inited {
       self.s.inited = true;
+      if let Err(e) = crate::entry::validate_walk_opts(&self.opts, &self.root_url) {
+        self.s.done = true;
+        return Err(e);
+      }
       let init_res = match (!self.permits_read(&self.root_url), self.opts.max_depth) {
         (true, _) => Err(denied(&self.root_url, format!("policy denied walk() for {}", self.root_url))),
         (false, Some(0)) => Ok(None),
@@ -229,7 +267,16 @@ impl<P> WalkDriver<P> {
         Ok(Some((start_dir, root_dev, canon))) => {
           self.s.root_dev = root_dev;
           let canon = canon.and_then(|u| self.visit_canon(u));
-          self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1, ignore: None }));
+          let mut init_ignore: Option<Arc<IgnoreChain>> = None;
+          if self.opts.needs_ancestor_ignores() {
+            for AncestorIgnoreLayer { prefix, content } in backend.load_ancestor_ignores(&self.root_url, &self.opts, self.policy.as_deref()).await {
+              if let Some(layer) = GitignoreLayer::parse(&content) {
+                let scope = if prefix.is_empty() { IgnoreScope::Descendant(0) } else { IgnoreScope::Ancestor(prefix.into_boxed_str()) };
+                init_ignore = Some(Arc::new(IgnoreChain { parent: init_ignore.take(), scope, layer }));
+              }
+            }
+          }
+          self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1, ignore: init_ignore }));
         }
         Ok(None) => {
           self.s.done = true;
@@ -261,12 +308,15 @@ impl<P> WalkDriver<P> {
           }
           Some(WalkTask::Enter(mut frame)) => {
             if let Some(mut entries) = backend.read_dir_with_rel(&frame.dir.0, &frame.dir.1, frame.depth, &frame.rel).await? {
-              if self.opts.gitignore
-                && entries.iter().any(|e| e.name == ".gitignore" && e.entry_type != EntryType::Directory)
-                && let Some(content) = backend.read_gitignore(&frame.dir.0, &frame.dir.1).await
-                && let Some(layer) = GitignoreLayer::parse(&content)
-              {
-                frame.ignore = Some(Arc::new(IgnoreChain { parent: frame.ignore.take(), prefix_len: frame.rel.len(), layer }));
+              if self.opts.has_dir_ignore_files() {
+                for filename in self.opts.dir_ignore_filenames() {
+                  if entries.iter().any(|e| e.name == filename && e.entry_type != EntryType::Directory)
+                    && let Some(content) = backend.read_ignore_file(&frame.dir.0, &frame.dir.1, filename).await
+                    && let Some(layer) = GitignoreLayer::parse(&content)
+                  {
+                    frame.ignore = Some(Arc::new(IgnoreChain { parent: frame.ignore.take(), scope: IgnoreScope::Descendant(frame.rel.len()), layer }));
+                  }
+                }
               }
               if let Some(cmp) = self.opts.sort_by.as_ref() {
                 entries.sort_unstable_by(|a, b| cmp(b, a));
@@ -285,7 +335,7 @@ impl<P> WalkDriver<P> {
         super::join_rel_into(&mut self.s.rel_buf, &f.rel, &name);
       }
       let rel_str = if rel_is_name { name.as_str() } else { &self.s.rel_buf };
-      let is_ignored = (self.opts.ignore_hidden && name.starts_with('.')) || f.ignore.as_deref().is_some_and(|ig| ig.is_ignored(&name, rel_str, is_dir));
+      let is_ignored = (self.opts.ignore_hidden && name.starts_with('.')) || f.ignore.as_deref().is_some_and(|ig| ig.is_ignored(&name, rel_str, is_dir, &mut self.s.ignore_buf));
       if is_ignored || self.is_excluded(rel_str, is_dir) || (!is_sym && !self.allows_entry(&name, rel_str, raw_type, depth)) {
         continue;
       }
@@ -332,7 +382,7 @@ impl<P> WalkDriver<P> {
         let stat = if self.opts.stat { if let Some(s) = st_opt { Some(s) } else { backend.stat_child(parent_dir, &name, &sym_url).await? } } else { None };
         let rel_s = if rel_is_name { name.as_str() } else { self.s.rel_buf.as_str() };
         if et == EntryType::Directory {
-          let allowed = !self.cur.as_ref().and_then(|f| f.ignore.as_deref()).is_some_and(|chain| chain.is_ignored(&name, rel_s, true))
+          let allowed = !self.cur.as_ref().and_then(|f| f.ignore.as_deref()).is_some_and(|chain| chain.is_ignored(&name, rel_s, true, &mut self.s.ignore_buf))
             && !self.is_excluded(rel_s, true)
             && self.allows_entry(&name, rel_s, EntryType::Directory, depth);
           let Some(c) = allowed.then(|| self.visit_canon(canon)).flatten() else { continue };
@@ -403,10 +453,128 @@ impl WalkBackend for FsWalkBackend {
     let et = st_opt.as_ref().map_or(EntryType::Symlink, |s| s.entry_type);
     Ok(Some(WalkSymTarget { canonical: canon, entry_type: et, target_dir: (), stats: st_opt }))
   }
-  async fn read_gitignore(&self, _: &(), dir_url: &Url) -> Option<String> {
-    let url = join_child_url(dir_url, ".gitignore").ok()?;
-    let bytes = self.0.read_bytes(&url).await.ok()?;
+  async fn read_ignore_file(&self, _: &(), dir_url: &Url, filename: &str) -> Option<String> {
+    let url = join_child_url(dir_url, filename).ok()?;
+    self.read_bounded_file(&url).await
+  }
+  async fn load_ancestor_ignores(&self, root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> Vec<AncestorIgnoreLayer> {
+    let mut cur_url = root_url.clone();
+    ensure_trailing_slash(&mut cur_url);
+    let mut prefix = String::new();
+    let mut found_git = false;
+    let mut git_exclude: Option<AncestorIgnoreLayer> = None;
+    let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
+    if opts.git_exclude {
+      let (found, content) = self.read_git_exclude_at(&cur_url, policy).await;
+      found_git = found;
+      if let Some(content) = content {
+        git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
+      }
+    }
+    let want_parents = opts.parents && opts.has_dir_ignore_files();
+    while (want_parents || (opts.git_exclude && !found_git))
+      && let Some((parent_url, encoded_leaf, _)) = crate::path::split_parent_leaf(&cur_url)
+    {
+      let leaf = crate::path::percent_decode_segment(&encoded_leaf, &cur_url).unwrap_or(encoded_leaf);
+      if prefix.is_empty() {
+        prefix = leaf;
+      } else {
+        prefix = format!("{leaf}/{prefix}");
+      }
+      cur_url = parent_url;
+      if self.0.route(&cur_url).is_err() {
+        break;
+      }
+      let dir_permitted = policy.is_none_or(|p| p.permits(&cur_url, FsPermissionSet::READ));
+      if !dir_permitted {
+        continue;
+      }
+      if opts.git_exclude && !found_git {
+        let (found, content) = self.read_git_exclude_at(&cur_url, policy).await;
+        found_git = found;
+        if let Some(content) = content {
+          git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+        }
+      }
+      if want_parents {
+        let mut group = Vec::new();
+        for filename in opts.dir_ignore_filenames() {
+          if let Ok(file_url) = join_child_url(&cur_url, filename)
+            && policy.is_none_or(|p| p.permits(&file_url, FsPermissionSet::READ))
+            && let Some(content) = self.read_bounded_file(&file_url).await
+          {
+            group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+          }
+        }
+        if !group.is_empty() {
+          anc_groups.push(group);
+        }
+      }
+    }
+    let mut out = Vec::new();
+    if let Some(layer) = git_exclude {
+      out.push(layer);
+    }
+    for group in anc_groups.into_iter().rev() {
+      out.extend(group);
+    }
+    out
+  }
+}
+
+impl FsWalkBackend {
+  async fn read_bounded_file(&self, url: &Url) -> Option<String> {
+    match self.0.lstat(url).await {
+      Ok(st) if st.entry_type != EntryType::File => return None,
+      Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::InterceptDenied | FsErrorCode::PermissionDenied) => return None,
+      _ => {}
+    }
+    let bytes = self.0.read_bytes(url).await.ok()?;
     (bytes.len() <= MAX_GITIGNORE_BYTES).then(|| String::from_utf8(bytes).ok()).flatten()
+  }
+  async fn read_git_exclude_at(&self, dir_url: &Url, policy: Option<&FsPolicy>) -> (bool, Option<String>) {
+    let Ok(git_url) = join_child_url(dir_url, ".git") else { return (false, None) };
+    if !policy.is_none_or(|p| p.permits(&git_url, FsPermissionSet::READ)) {
+      return (false, None);
+    }
+    let Ok(st) = self.0.lstat(&git_url).await else { return (false, None) };
+    match st.entry_type {
+      EntryType::Directory => {
+        let mut g = git_url;
+        ensure_trailing_slash(&mut g);
+        let content = if let Ok(info_url) = join_child_url(&g, "info")
+          && let Ok(ex_url) = join_child_url(&info_url, "exclude")
+          && policy.is_none_or(|p| p.permits(&ex_url, FsPermissionSet::READ))
+        {
+          self.read_bounded_file(&ex_url).await
+        } else {
+          None
+        };
+        (true, content)
+      }
+      EntryType::File => {
+        let content = if let Some(text) = self.read_bounded_file(&git_url).await
+          && let Some(raw_gitdir) = parse_gitdir_file(&text)
+        {
+          let mut base = dir_url.clone();
+          ensure_trailing_slash(&mut base);
+          let joined = if raw_gitdir.ends_with('/') { base.join(raw_gitdir).ok() } else { base.join(&format!("{raw_gitdir}/")).ok() };
+          if let Some(gitdir_url) = joined.filter(|u| u.scheme() == dir_url.scheme())
+            && let Ok(info_url) = join_child_url(&gitdir_url, "info")
+            && let Ok(ex_url) = join_child_url(&info_url, "exclude")
+            && policy.is_none_or(|p| p.permits(&ex_url, FsPermissionSet::READ))
+          {
+            self.read_bounded_file(&ex_url).await
+          } else {
+            None
+          }
+        } else {
+          None
+        };
+        (true, content)
+      }
+      _ => (false, None),
+    }
   }
 }
 
@@ -414,6 +582,7 @@ impl Fs {
   fn walk_stream(&self, root: PathInput, matcher: Option<GlobMatcher>, empty_glob: bool, mut opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
     let build = || -> FsResult<BoxStream<'static, FsResult<WalkEntry>>> {
       let root_url = self.resolve_dir(root)?;
+      crate::entry::validate_walk_opts(&opts, &root_url)?;
       let exclude = (!opts.exclude.is_empty()).then(|| GlobMatcher::try_new(&opts.exclude)).transpose()?;
       if empty_glob {
         self.check_policy(&root_url, FsPermissionSet::READ, "glob")?;

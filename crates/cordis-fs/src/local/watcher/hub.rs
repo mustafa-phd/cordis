@@ -117,9 +117,9 @@ impl HubWorker {
     Ok(slot.as_mut().expect("os_watches initialized"))
   }
 
-  fn remove_os_watch(&mut self, root: &Path, recursive: bool, mode: NativeMode) {
+  fn remove_os_watch(&mut self, root: &Path, recursive: bool, mode: NativeMode, confine_root: Option<&Path>) {
     let Some(os) = self.os_watches[mode.idx()].as_mut() else { return };
-    if let Err(e) = os.remove(root, recursive) {
+    if let Err(e) = os.remove(root, recursive, confine_root) {
       let (code, msg) = (notify_err_code(&e.kind), e.to_string());
       let mut dead = Vec::new();
       if let Some(bucket) = self.by_root.get(root) {
@@ -162,14 +162,14 @@ impl HubWorker {
   }
 
   fn release_sub_watch(&mut self, sub: Subscriber) {
-    let (root, os_rec, using_poll, poll_interval_ms, compare_contents, follow_symlinks, native_mode, confined) =
-      (sub.root.clone(), sub.os_recursive(), sub.using_poll, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks, sub.native_mode(), sub.conf.is_some());
+    let (root, os_rec, using_poll, poll_interval_ms, compare_contents, follow_symlinks, native_mode, confine_root) =
+      (sub.root.clone(), sub.os_recursive(), sub.using_poll, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks, sub.native_mode(), sub.confine_root().map(Path::to_path_buf));
     LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
     drop(sub);
     if using_poll {
-      self.poll_watches.remove(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confined);
+      self.poll_watches.remove(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confine_root.as_deref());
     } else {
-      self.remove_os_watch(&root, os_rec, native_mode);
+      self.remove_os_watch(&root, os_rec, native_mode, confine_root.as_deref());
     }
   }
 
@@ -191,7 +191,7 @@ impl HubWorker {
     if let Some(sub) = removed {
       self.release_sub_watch(sub);
     } else {
-      self.remove_os_watch(&loc.root, loc.recursive, NativeMode::NoFollow);
+      self.remove_os_watch(&loc.root, loc.recursive, NativeMode::NoFollow, None);
     }
   }
 
@@ -396,7 +396,7 @@ impl HubWorker {
             if let Some(sub) = self.by_root.get_mut(&root).and_then(|b| b.vec_mut(os_rec).get_mut(idx)) {
               sub.using_poll = true;
             }
-            self.remove_os_watch(&root, os_rec, native_mode);
+            self.remove_os_watch(&root, os_rec, native_mode, confine_root.as_deref());
             w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any, from_url: None });
           }
           Err(e) => w.emit_error(notify_err(e, w.url())),
