@@ -535,3 +535,52 @@ fn span_filter_exporter_panic_preserves_current_span_metadata() {
   assert_eq!(cur.field("k"), Some(LogValue::from("v")));
   assert_eq!(cur.to_tracestate().as_deref(), Some("p=1"));
 }
+
+#[test]
+fn target_prefix_specificity_compares_span_and_target_directives() {
+  let req = Span::named("req");
+
+  // 1. [req]=debug,app:auth=off: specific target rule (len 8) beats wildcard span rule (len 0).
+  let f1 = LogLevelFilter::parse_strict("[req]=debug,app:auth=off").unwrap();
+  assert_eq!(f1.effective_level_in_span("app:auth", Some(&req)), Some(LoggerLevel::Off.as_u8()));
+  assert_eq!(f1.effective_level_in_span("app:auth:jwt", Some(&req)), Some(LoggerLevel::Off.as_u8()));
+  assert_eq!(f1.effective_level_in_span("app:other", Some(&req)), Some(LoggerLevel::Debug.as_u8()));
+  assert_eq!(f1.effective_level_in_span("app:auth", None), Some(LoggerLevel::Off.as_u8()));
+  assert_eq!(f1.effective_level_in_span("app:other", None), None);
+
+  // 2. app:auth[req]=debug,app:auth=off: equal target prefix length (8 == 8) breaks tie in favor of span directive.
+  let f2 = LogLevelFilter::parse_strict("app:auth[req]=debug,app:auth=off").unwrap();
+  assert_eq!(f2.effective_level_in_span("app:auth", Some(&req)), Some(LoggerLevel::Debug.as_u8()));
+  assert_eq!(f2.effective_level_in_span("app:auth:jwt", Some(&req)), Some(LoggerLevel::Debug.as_u8()));
+  assert_eq!(f2.effective_level_in_span("app:auth", None), Some(LoggerLevel::Off.as_u8()));
+
+  // 3. app:auth[req]=trace,app=warn: longer span target prefix (len 8) beats broader target rule (len 3).
+  let f3 = LogLevelFilter::parse_strict("app:auth[req]=trace,app=warn").unwrap();
+  assert_eq!(f3.effective_level_in_span("app:auth", Some(&req)), Some(LoggerLevel::Trace.as_u8()));
+  assert_eq!(f3.effective_level_in_span("app:other", Some(&req)), Some(LoggerLevel::Warn.as_u8()));
+  assert_eq!(f3.effective_level_in_span("app:auth", None), Some(LoggerLevel::Warn.as_u8()));
+
+  // 4. [req]=debug,info: wildcard span rule enables unmatched targets inside span, default applies outside.
+  let f4 = LogLevelFilter::parse_strict("[req]=debug,info").unwrap();
+  assert_eq!(f4.effective_level_in_span("app:auth", Some(&req)), Some(LoggerLevel::Debug.as_u8()));
+  assert_eq!(f4.effective_level_in_span("app:auth", None), Some(LoggerLevel::Info.as_u8()));
+
+  // End-to-end LoggerService dispatch with [req]=debug,app:auth=off.
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let exp = RecordingExporter::with_fallback();
+  svc.register_exporter(exp.clone());
+  svc.set_level_filter(Some(f1));
+
+  let auth = svc.logger("app:auth");
+  let other = svc.logger("app:other");
+  req.in_scope(|| {
+    assert!(!auth.is_enabled(LoggerLevel::Error.as_u8()));
+    assert!(other.is_enabled(LoggerLevel::Debug.as_u8()));
+    auth.error(vec!["auth-suppressed".into()]);
+    other.debug(vec!["other-enabled".into()]);
+  });
+  let msgs = exp.take_messages();
+  assert_eq!(msgs.len(), 1);
+  assert_eq!(msgs[0].args[0], LogValue::from("other-enabled"));
+}
