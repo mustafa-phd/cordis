@@ -366,17 +366,19 @@ fn verify_typed_attestation_with_payload<P: InTotoPredicate + de::DeserializeOwn
     let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
     (signer_id, payload, stmt)
   } else {
-    let (signer_id, payload) = envelope.verify_with_trust_store_for_role_without_path_at(store, required_role, now_unix_secs)?;
+    let (first_idx, first_signer, payload, pae) = envelope.verify_with_trust_store_for_role_without_path_at(store, required_role, now_unix_secs)?;
     let stmt = DsseEnvelope::decode_typed_statement_bytes::<P>(&envelope.payload_type, &payload)?;
-    let subject = stmt.find_subject(None)?;
-    match subject.name.as_deref() {
-      Some(name) => {
-        let _ = store.resolve_key_for_role_and_path_at(&signer_id, required_role, name, now_unix_secs)?;
+    let derived_path = stmt.find_subject(None)?.name.as_deref();
+    let signer_id = match store.resolve_key_for_role_opt_path_at(&first_signer, required_role, derived_path, now_unix_secs) {
+      Ok(_) => first_signer,
+      Err(first_path_err) => {
+        if first_idx + 1 < envelope.signatures.len() {
+          envelope.verify_remaining_signatures_for_role_and_path_at(first_idx + 1, &pae, store, required_role, derived_path, now_unix_secs).map_err(|_| first_path_err)?
+        } else {
+          return Err(first_path_err);
+        }
       }
-      None => {
-        let _ = store.resolve_key_for_role_opt_path_at(&signer_id, required_role, None, now_unix_secs)?;
-      }
-    }
+    };
     (signer_id, payload, stmt)
   };
   stmt.verify_subject_digest_validated(subject_name, artifact_bytes)?;
