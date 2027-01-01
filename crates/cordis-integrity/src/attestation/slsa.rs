@@ -105,11 +105,8 @@ pub const DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS: u64 = 5;
 fn verify_unix_secs_freshness_i128(
   ts_i128: Option<i128>, raw_label: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
 ) -> Result<(), IntegrityError> {
-  if min_unix_secs.is_none() && max_age_secs.is_none() {
-    return Ok(());
-  }
   let Some(ts_i128) = ts_i128 else {
-    return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
+    return if min_unix_secs.is_some() || max_age_secs.is_some() { Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp"))) } else { Ok(()) };
   };
   let fmt_ts = || raw_label.map_or_else(|| ts_i128.to_string(), |s| format!("{s:?}"));
   if let Some(min_secs) = min_unix_secs
@@ -146,12 +143,12 @@ pub fn verify_unix_timestamp_freshness(
 pub(super) fn verify_timestamp_freshness(
   timestamp: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
 ) -> Result<(), IntegrityError> {
-  if min_unix_secs.is_none() && max_age_secs.is_none() {
+  let Some(ts) = timestamp else {
+    return if min_unix_secs.is_some() || max_age_secs.is_some() { Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp"))) } else { Ok(()) };
+  };
+  if min_unix_secs.is_none() && max_age_secs.is_none() && now_unix_secs.is_none() {
     return Ok(());
   }
-  let Some(ts) = timestamp else {
-    return Err(IntegrityError::PolicyViolation(format!("{policy_label} missing required {field_name} timestamp")));
-  };
   let Some((ts_secs, _, _)) = parse_rfc3339_unix_secs(ts) else {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} invalid {field_name} timestamp: {ts:?}")));
   };
