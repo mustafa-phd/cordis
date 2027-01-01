@@ -2740,3 +2740,63 @@ fn straight_line_loop_intercepts_item_and_idx_slots_cb2f6fc7() {
   let err_seq_ternary = render_to_string(&seq_ternary_tpl, &p_seq, &ctx).unwrap_err();
   assert!(matches!(err_seq_ternary, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "sequential loop idx_slot in WriteLocalFieldTernary must not read stale map: {err_seq_ternary:?}");
 }
+
+#[test]
+fn prop_text_fallback_does_not_double_charge_fuel_under_tight_budgets() {
+  // Non-straight-line template forces `exec_leaf_op::<false>` on `WriteRef(PropField, Text)`.
+  // Exact fuel budget: 1 (eval_tpl) + 1 (Cond) + 1 (cond expr `ok`) + 2 (WriteRef PropField) = 5.
+  let tpl = compile("{#if ok}{msg}{/if}");
+  let plain = "abcdefghij"; // len = 10, conservative 6 * len = 60
+  let p_plain = props([("ok", TemplateValue::Bool(true)), ("msg", TemplateValue::String(plain.into()))]);
+
+  // 1. Tight max_allocations (10 <= remaining < 60): fast path budget check fails and falls through
+  //    to `eval_simple_ref`, consuming 2 fuel total (5 total), never 4 (7 total).
+  let mut alloc_ctx = RenderContext::new();
+  alloc_ctx.limits = VmLimits { max_fuel: 5, max_allocations: plain.len(), ..VmLimits::default() };
+  assert_eq!(render_to_string(&tpl, &p_plain, &alloc_ctx).unwrap(), plain);
+
+  let mut alloc_under_fuel = alloc_ctx.clone();
+  alloc_under_fuel.limits.max_fuel = 4;
+  let err_fuel = render_to_string(&tpl, &p_plain, &alloc_under_fuel).unwrap_err();
+  assert!(matches!(err_fuel, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 4 }, .. }), "expected FuelExhausted(4), got {err_fuel:?}");
+
+  let mut alloc_too_small = alloc_ctx.clone();
+  alloc_too_small.limits.max_allocations = plain.len() - 1;
+  assert_alloc_err(&render_to_string(&tpl, &p_plain, &alloc_too_small), Some(plain.len() - 1));
+
+  // 2. Tight max_output_bytes (10 <= remaining < 60) with generous max_allocations.
+  let mut out_ctx = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(plain.len())));
+  out_ctx.limits = VmLimits { max_fuel: 5, ..VmLimits::default() };
+  assert_eq!(render_to_string(&tpl, &p_plain, &out_ctx).unwrap(), plain);
+
+  let mut out_under_fuel = out_ctx.clone();
+  out_under_fuel.limits.max_fuel = 4;
+  let err_out_fuel = render_to_string(&tpl, &p_plain, &out_under_fuel).unwrap_err();
+  assert!(matches!(err_out_fuel, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 4 }, .. }), "expected FuelExhausted(4), got {err_out_fuel:?}");
+
+  let out_too_small = out_ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(plain.len() - 1)));
+  let err_out_small = render_to_string(&tpl, &p_plain, &out_too_small).unwrap_err();
+  assert!(matches!(err_out_small, TemplateError::Render(ref m) if m.contains("max_output_bytes (9)")), "expected max_output_bytes (9), got {err_out_small:?}");
+
+  // 3. Escaped prop fallback ("a&b" -> "a&amp;b", len 7 < 6 * 3 = 18) under exact fuel + tight alloc/output.
+  let p_esc = props([("ok", TemplateValue::Bool(true)), ("msg", TemplateValue::String("a&b".into()))]);
+  let mut esc_alloc = RenderContext::new();
+  esc_alloc.limits = VmLimits { max_fuel: 5, max_allocations: 7, ..VmLimits::default() };
+  assert_eq!(render_to_string(&tpl, &p_esc, &esc_alloc).unwrap(), "a&amp;b");
+  esc_alloc.limits.max_allocations = 6;
+  assert_alloc_err(&render_to_string(&tpl, &p_esc, &esc_alloc), Some(6));
+
+  let mut esc_out = RenderContext::new().with_options(no_nonce_opts().with_max_output_bytes(Some(7)));
+  esc_out.limits = VmLimits { max_fuel: 5, ..VmLimits::default() };
+  assert_eq!(render_to_string(&tpl, &p_esc, &esc_out).unwrap(), "a&amp;b");
+  let esc_out_small = esc_out.with_options(no_nonce_opts().with_max_output_bytes(Some(6)));
+  let err_esc_out = render_to_string(&tpl, &p_esc, &esc_out_small).unwrap_err();
+  assert!(matches!(err_esc_out, TemplateError::Render(ref m) if m.contains("max_output_bytes (6)")), "expected max_output_bytes (6), got {err_esc_out:?}");
+
+  // 4. Integer formatting boundary values (0, negatives, powers of 10, i64::MIN/MAX) in loop & direct output.
+  let nums = [i64::MIN, -1_000_000, -10_000, -999, -100, -10, -1, 0, 1, 9, 10, 99, 100, 999, 1_000, 9_999, 10_000, 999_999, 1_000_000, i64::MAX];
+  let loop_tpl = compile("{#each xs as x}{x.v}|{/each}");
+  let loop_props = props([("xs", TemplateValue::List(nums.iter().map(|&n| TemplateValue::Map(map([("v", TemplateValue::Int(n))]))).collect()))]);
+  let expected: String = nums.iter().map(|n| format!("{n}|")).collect();
+  assert_eq!(render_to_string(&loop_tpl, &loop_props, &RenderContext::new()).unwrap(), expected);
+}

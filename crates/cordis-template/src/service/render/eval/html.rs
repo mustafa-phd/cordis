@@ -1,7 +1,7 @@
 use super::{
   STR_CMP_CHUNK, SlotVal, VmBudget,
   expr::{FastVal, FmtVal, fast_field, push_budgeted_str, write_compound_value},
-  fmt_i64_str,
+  i64_decimal_len, push_i64_str,
 };
 use crate::{
   error::{SourceSpan, TemplateError},
@@ -18,22 +18,28 @@ pub(super) struct HtmlOut<'a> {
 
 #[cold]
 #[inline(never)]
-fn write_escaped_slow(affix: (&str, &str), s: &str, precharged: usize, out: &mut HtmlOut<'_>, escape_fn: fn(&str, &mut String)) -> Result<(), TemplateError> {
+fn write_escaped_slow_inner(affix: (&str, &str), s: &str, precharged: usize, buf: &mut String, budget: &mut VmBudget, sp: SourceSpan, escape_fn: fn(&str, &mut String)) -> Result<(), TemplateError> {
   let (prefix, suffix) = affix;
-  let (sp, min_len) = (out.prog.span(out.span), prefix.len().saturating_add(s.len()).saturating_add(suffix.len()));
-  if min_len > precharged && min_len - precharged > out.budget.alloc_remaining {
-    return out.budget.charge_alloc(min_len - precharged, sp);
+  let min_len = prefix.len().saturating_add(s.len()).saturating_add(suffix.len());
+  if min_len > precharged && min_len - precharged > budget.alloc_remaining {
+    return budget.charge_alloc(min_len - precharged, sp);
   }
-  if min_len > out.budget.output_remaining {
-    return out.budget.charge_output(min_len, sp);
+  if min_len > budget.output_remaining {
+    return budget.charge_output(min_len, sp);
   }
-  let before = out.buf.len();
-  out.buf.push_str(prefix);
-  escape_fn(s, out.buf);
-  out.buf.push_str(suffix);
-  let need = out.buf.len() - before;
-  let res = if need > precharged { out.budget.charge_alloc(need - precharged, sp) } else { Ok(()) }.and_then(|()| out.budget.charge_output(need, sp));
-  res.inspect_err(|_| out.buf.truncate(before))
+  let before = buf.len();
+  buf.push_str(prefix);
+  escape_fn(s, buf);
+  buf.push_str(suffix);
+  let need = buf.len() - before;
+  let res = if need > precharged { budget.charge_alloc(need - precharged, sp) } else { Ok(()) }.and_then(|()| budget.charge_output(need, sp));
+  res.inspect_err(|_| buf.truncate(before))
+}
+
+#[cold]
+#[inline(never)]
+fn write_escaped_slow(affix: (&str, &str), s: &str, precharged: usize, out: &mut HtmlOut<'_>, escape_fn: fn(&str, &mut String)) -> Result<(), TemplateError> {
+  write_escaped_slow_inner(affix, s, precharged, out.buf, out.budget, out.prog.span(out.span), escape_fn)
 }
 
 #[inline(always)]
@@ -181,9 +187,24 @@ pub(super) fn write_null(out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> R
 
 #[inline(always)]
 pub(super) fn write_i64(n: i64, out: &mut HtmlOut<'_>, ctx: Option<EscapeContext>) -> Result<(), TemplateError> {
-  let mut buf = [0u8; 21];
-  let Some(s) = fmt_i64_str(n, &mut buf) else { return Ok(()) };
-  write_raw_charged(s, ctx == Some(EscapeContext::AttrUnquoted), out)
+  let quote = ctx == Some(EscapeContext::AttrUnquoted);
+  let need = i64_decimal_len(n) + usize::from(quote) * 2;
+  if need > out.budget.alloc_remaining {
+    return out.budget.alloc_exceeded(out.prog.span(out.span));
+  }
+  if need > out.budget.output_remaining {
+    return out.budget.output_exceeded(out.prog.span(out.span));
+  }
+  out.budget.alloc_remaining -= need;
+  out.budget.sub_output_unchecked(need);
+  if quote {
+    out.buf.push('"');
+  }
+  push_i64_str(out.buf, n);
+  if quote {
+    out.buf.push('"');
+  }
+  Ok(())
 }
 
 #[inline]
@@ -215,16 +236,7 @@ fn push_escaped_budgeted<const ATTR: bool>(buf: &mut String, s: &str, budget: &m
   if try_write_optimistic(s.len().saturating_mul(6), 0, budget, buf, |b| esc(s, b)) {
     return Ok(());
   }
-  if s.len() > budget.alloc_remaining {
-    return budget.charge_alloc(s.len(), sp);
-  }
-  if s.len() > budget.output_remaining {
-    return budget.charge_output(s.len(), sp);
-  }
-  let before = buf.len();
-  esc(s, buf);
-  let written = buf.len() - before;
-  budget.charge_alloc(written, sp).and_then(|()| budget.charge_output(written, sp)).inspect_err(|_| buf.truncate(before))
+  write_escaped_slow_inner(("", ""), s, 0, buf, budget, sp, esc)
 }
 
 fn write_wrapped_compound(prefix: &str, suffix: &str, v: &TemplateValue, out: &mut HtmlOut<'_>, sp: SourceSpan) -> Result<(), TemplateError> {
@@ -278,14 +290,15 @@ pub(super) fn write_fast_val<const FAST: bool>(w: Option<EscapeContext>, v: &Fas
 
 #[inline]
 pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &mut HtmlOut<'_>) -> Result<(), TemplateError> {
-  let (sp, mut num) = (out.prog.span(out.span), [0u8; 21]);
+  let sp = out.prog.span(out.span);
+  let mut int_val = None;
   let s: &str = match v.to_fast().fmt_kind() {
     FmtVal::Null => return Ok(()),
     FmtVal::Str(s) => return write_guarded_str(pq, quote, s, 0, out),
     FmtVal::Scalar(s) => s,
     FmtVal::Int(n) => {
-      let Some(s) = fmt_i64_str(n, &mut num) else { return Ok(()) };
-      s
+      int_val = Some(n);
+      ""
     }
     FmtVal::Float(f) => return write_guarded_str(pq, quote, &format!("{f}"), 0, out),
     FmtVal::Compound(tv) => {
@@ -294,13 +307,18 @@ pub(super) fn write_guarded_simple(pq: &str, quote: char, v: SlotVal<'_>, out: &
       return write_wrapped_compound(pq, q, tv, out, sp);
     }
   };
+  let val_len = int_val.map_or(s.len(), i64_decimal_len);
   out.budget.charge_fuel(1, sp)?;
-  let need = pq.len().saturating_add(s.len()).saturating_add(quote.len_utf8());
+  let need = pq.len().saturating_add(val_len).saturating_add(quote.len_utf8());
   out.budget.charge_alloc(need, sp)?;
   out.budget.charge_output(need, sp)?;
   out.buf.reserve(need);
   out.buf.push_str(pq);
-  out.buf.push_str(s);
+  if let Some(n) = int_val {
+    push_i64_str(out.buf, n);
+  } else {
+    out.buf.push_str(s);
+  }
   out.buf.push(quote);
   Ok(())
 }

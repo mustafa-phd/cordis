@@ -27,16 +27,106 @@ const FUEL_CANCEL_STRIDE: u64 = 64;
 const STR_CMP_CHUNK: usize = 64;
 static NULL_VALUE: TemplateValue = TemplateValue::Null;
 
+const DEC_DIGITS_STR: &str = "\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline(always)]
-pub(super) fn fmt_i64_str(v: i64, buf: &mut [u8; 21]) -> Option<&str> {
-  std::str::from_utf8(cordis_integrity::ascii::fmt_i64(v, buf)).ok()
+pub(super) fn i64_decimal_len(v: i64) -> usize {
+  let n = v.unsigned_abs();
+  let digits = if n < 10_000 {
+    if n < 100 {
+      if n < 10 { 1 } else { 2 }
+    } else if n < 1_000 {
+      3
+    } else {
+      4
+    }
+  } else if n < 100_000_000 {
+    if n < 1_000_000 {
+      if n < 100_000 { 5 } else { 6 }
+    } else if n < 10_000_000 {
+      7
+    } else {
+      8
+    }
+  } else if n < 1_000_000_000_000 {
+    if n < 10_000_000_000 {
+      if n < 1_000_000_000 { 9 } else { 10 }
+    } else if n < 100_000_000_000 {
+      11
+    } else {
+      12
+    }
+  } else if n < 10_000_000_000_000_000 {
+    if n < 100_000_000_000_000 {
+      if n < 10_000_000_000_000 { 13 } else { 14 }
+    } else if n < 1_000_000_000_000_000 {
+      15
+    } else {
+      16
+    }
+  } else if n < 1_000_000_000_000_000_000 {
+    if n < 100_000_000_000_000_000 { 17 } else { 18 }
+  } else if n < 10_000_000_000_000_000_000 {
+    19
+  } else {
+    20
+  };
+  digits + usize::from(v < 0)
+}
+
+#[inline(always)]
+fn push_u64_small(out: &mut String, n: u64) {
+  if n < 10 {
+    out.push((b'0' + n as u8) as char);
+  } else {
+    let d = (n as usize) * 2;
+    out.push_str(&DEC_DIGITS_STR[d..d + 2]);
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn push_u64_large(out: &mut String, mut n: u64) {
+  let mut pairs = [0u8; 10];
+  let mut idx = 10usize;
+  while n >= 100 {
+    idx -= 1;
+    pairs[idx] = (n % 100) as u8;
+    n /= 100;
+  }
+  push_u64_small(out, n);
+  for &p in &pairs[idx..] {
+    let d = usize::from(p) * 2;
+    out.push_str(&DEC_DIGITS_STR[d..d + 2]);
+  }
 }
 
 #[inline(always)]
 pub(super) fn push_i64_str(out: &mut String, v: i64) {
-  let mut buf = [0u8; 21];
-  if let Some(s) = fmt_i64_str(v, &mut buf) {
-    out.push_str(s);
+  if v < 0 {
+    out.push('-');
+  }
+  let n = v.unsigned_abs();
+  if n < 100 {
+    push_u64_small(out, n);
+  } else if n < 10_000 {
+    push_u64_small(out, n / 100);
+    let lo = (n % 100) as usize * 2;
+    out.push_str(&DEC_DIGITS_STR[lo..lo + 2]);
+  } else if n < 1_000_000 {
+    push_u64_small(out, n / 10_000);
+    let r = (n % 10_000) as usize;
+    let mid = (r / 100) * 2;
+    let lo = (r % 100) * 2;
+    out.push_str(&DEC_DIGITS_STR[mid..mid + 2]);
+    out.push_str(&DEC_DIGITS_STR[lo..lo + 2]);
+  } else {
+    push_u64_large(out, n);
   }
 }
 

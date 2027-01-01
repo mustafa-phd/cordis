@@ -4,7 +4,7 @@ mod clean;
 pub use clean::{CleanHtmlScanState, CleanHtmlValidator, scan_clean_html_chunk};
 
 use super::{
-  TagMatch, TagPending, TagScanStop, VecNsScope, foreign_raw_kind, gt_script_esc_u8, html_tag_name_len, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding,
+  NsScope, TagMatch, TagPending, TagScanStop, foreign_raw_kind, gt_script_esc_u8, html_tag_name_len, is_boundary_byte, is_foreign_font_breakout_attr, is_html_annotation_encoding,
   scan_tag_unquoted_kernel, step_comment, step_script_esc_u8, tail_window,
 };
 use crate::sanitize::{TagFlag, TagFlags};
@@ -104,7 +104,7 @@ pub(crate) enum Html5Op<'a> {
 
 #[derive(Default, Clone)]
 pub(crate) struct Html5Scanner {
-  scope: VecNsScope,
+  scope: NsScope,
   raw_tag: Option<&'static str>,
   script_esc: u8,
   mode: ScanMode,
