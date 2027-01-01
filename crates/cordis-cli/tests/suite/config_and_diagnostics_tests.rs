@@ -3065,6 +3065,7 @@ fn schema_meta_serde_json_and_json_schema_draft_2020_12_emission() {
   assert!(js_strip.get("additionalProperties").is_none());
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn to_json_schema_emits_null_and_nullable_types() {
   use cordis_spec::schema::SchemaType;
@@ -3547,4 +3548,178 @@ async fn include_failed_reload_preserves_base_overlay_state_and_digests() {
   let persisted_overlay = std::fs::read_to_string(ws.join("cordis.local.yml")).unwrap();
   assert!(persisted_overlay.contains("from-overlay-v1") && !persisted_overlay.contains("polluted-overlay"), "unexpected persisted overlay: {persisted_overlay}");
   inc.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn patch_options_and_include_plugin_config_decode_flat_yaml_and_json() {
+  use cordis_cli::{BuiltinComponentDeps, parse_yaml, register_builtin_components_with_wasm_loader, validate_builtin_service_config};
+
+  // 1. serde_json::from_str::<PatchOptions> on flat JSON with and without override keys.
+  let flat: PatchOptions = serde_json::from_str(r#"{"id":"svc-1","disabled":true,"customFlag":"keepCase","config":{"maxRetries":5}}"#).expect("flat PatchOptions JSON");
+  assert_eq!(flat.id.as_deref(), Some("svc-1"));
+  assert_eq!(flat.overrides.get("disabled"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(flat.overrides.get("customFlag"), Some(&ConfigValue::String("keepCase".into())));
+  assert_eq!(flat.overrides.get("config").and_then(|c| c.get("maxRetries")), Some(&ConfigValue::Int(5)));
+
+  let minimal: PatchOptions = serde_json::from_str(r#"{"id":"svc-2"}"#).expect("minimal PatchOptions JSON");
+  assert_eq!(minimal.id.as_deref(), Some("svc-2"));
+  assert!(minimal.overrides.is_empty());
+
+  let insert_only: PatchOptions = serde_json::from_str(r#"{"insert":[{"id":"added","name":"demo"}]}"#).expect("insert-only PatchOptions JSON");
+  assert_eq!(insert_only.insert.as_ref().map(Vec::len), Some(1));
+
+  // 2. Real YAML @cordisjs/include config with flat overrides, camelCase keys, insert, and initial.
+  let include_yaml = r#"
+path: child.yml
+watch: false
+initial:
+  - id: init-item
+    name: demo
+patches:
+  - id: target
+    disabled: false
+    camelCaseOverride: yes
+    config:
+      maxRetries: 7
+      nestedCamelKey: preserved
+  - insert:
+      - id: extra
+        name: demo
+        config:
+          tagName: inserted
+"#;
+  let parsed_cfg = parse_yaml(include_yaml);
+  assert!(parsed_cfg.errors.is_empty(), "yaml errors: {:?}", parsed_cfg.errors);
+  validate_builtin_service_config("@cordisjs/include", &parsed_cfg.value).expect("valid @cordisjs/include config with flat patches must pass validation");
+
+  // 3. Unknown top-level field on @cordisjs/include must fail validation.
+  let bad_cfg = parse_yaml("path: child.yml\nunknownOption: true\n");
+  assert!(bad_cfg.errors.is_empty());
+  let err = validate_builtin_service_config("@cordisjs/include", &bad_cfg.value).expect_err("unknown field must fail");
+  assert!(err.contains("unknown field"), "unexpected error: {err}");
+
+  // 4. End-to-end runtime load of @cordisjs/include applying flat YAML patches with exact camelCase keys.
+  let ws = TestProject::new("include-flat-yaml-patches");
+  ws.write_file("child.yml", "- id: target\n  name: demo\n  disabled: true\n  config:\n    maxRetries: 1\n");
+  ws.write_file(
+    "cordis.yml",
+    r#"- id: inc-root
+  name: '@cordisjs/include'
+  config:
+    path: child.yml
+    patches:
+      - id: target
+        disabled: false
+        camelCaseOverride: active
+        config:
+          maxRetries: 9
+          nestedCamelKey: exactCase
+      - insert:
+          - id: extra
+            name: demo
+            config:
+              tagName: fromInsert
+"#,
+  );
+  let seen = Arc::new(std::sync::Mutex::new(Vec::<ConfigValue>::new()));
+  let seen_c = Arc::clone(&seen);
+  let comps = ComponentMap::new();
+  comps.register(
+    "demo",
+    Component::with_config::<ConfigValue, _>(move |_, cfg| {
+      seen_c.lock().unwrap().push((*cfg).clone());
+      Ok(EffectOutput::None)
+    }),
+  );
+  let (ctx, (fs, _m)) = (Context::new(), ws.local_fs());
+  register_builtin_components_with_wasm_loader(
+    &comps,
+    BuiltinComponentDeps {
+      fs: fs.clone(),
+      logger: build_logger(&WorkerConfig::default()).unwrap().logger("test"),
+      base_dir: Some(ws.path().to_path_buf()),
+      env_map: None,
+      route_registry: cordis_cli::wasm_bridges::ServerRouteRegistry::new(),
+      allow_loopback_http: false,
+      wasm_loader: None,
+      env_reload: None,
+      #[cfg(feature = "template")]
+      template_registry: None,
+    },
+  );
+  let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.expect("boot with flat YAML patches");
+  inc.settle().await.unwrap();
+  ctx.flush().await;
+
+  let recorded = seen.lock().unwrap().clone();
+  assert_eq!(recorded.len(), 2, "expected patched target + inserted extra, got: {recorded:?}");
+  assert!(
+    recorded.iter().any(|c| c.get("maxRetries") == Some(&ConfigValue::Int(9)) && c.get("nestedCamelKey") == Some(&ConfigValue::String("exactCase".into()))),
+    "expected exact camelCase keys in patched config, got: {recorded:?}"
+  );
+  assert!(recorded.iter().any(|c| c.get("tagName") == Some(&ConfigValue::String("fromInsert".into()))), "expected inserted declaration config, got: {recorded:?}");
+  inc.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_resolve_indexes_nested_groups_in_o1_across_lifecycle() {
+  let ws = TestProject::new("include-nested-resolve").with_config(
+    r#"- id: top-leaf
+  name: leaf
+- id: grp-1
+  name: '@cordisjs/group'
+  config:
+    - id: d1-leaf
+      name: leaf
+    - id: grp-2
+      name: '@cordisjs/group'
+      config:
+        - id: d2-leaf
+          name: leaf
+"#,
+  );
+  let comps = ComponentMap::new();
+  comps.register("leaf", Component::new(|_| Ok(EffectOutput::None)));
+  let (ctx, (fs, _m)) = (Context::new(), ws.local_fs());
+  let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.unwrap();
+  inc.settle().await.unwrap();
+  ctx.flush().await;
+
+  // Depth 0, depth 1, depth 2, and groups themselves are all resolvable in O(1).
+  let f_top = inc.resolve("top-leaf").expect("depth 0 leaf must resolve");
+  let f_g1 = inc.resolve("grp-1").expect("depth 0 group must resolve");
+  let f_d1 = inc.resolve("d1-leaf").expect("depth 1 leaf must resolve");
+  let f_g2 = inc.resolve("grp-2").expect("depth 1 group must resolve");
+  let f_d2 = inc.resolve("d2-leaf").expect("depth 2 leaf must resolve");
+  assert_ne!(f_top.id(), f_d1.id());
+  assert_ne!(f_d1.id(), f_d2.id());
+  assert_ne!(f_g1.id(), f_g2.id());
+
+  // Move d2-leaf from grp-2 to grp-1 (replacement in another group): stale fiber must not evict new fiber.
+  inc.update("d2-leaf", cfg_val!({ "config": { "moved": true } }), Some(Some("grp-1")), None).await.unwrap();
+  inc.settle().await.unwrap();
+  ctx.flush().await;
+  let f_d2_moved = inc.resolve("d2-leaf").expect("moved nested leaf must still resolve");
+  assert_ne!(f_d2_moved.id(), f_d2.id(), "moved leaf should have a new fiber handle");
+  assert!(!f_d2_moved.is_disposed());
+
+  // Create a brand new depth-2 leaf inside grp-2.
+  let created_id = inc.create(cfg_val!({ "id": "d2-new", "name": "leaf" }), Some("grp-2"), None).await.unwrap();
+  assert_eq!(created_id, "d2-new");
+  inc.settle().await.unwrap();
+  ctx.flush().await;
+  assert!(inc.resolve("d2-new").is_some(), "newly created depth-2 leaf must resolve");
+
+  // Remove d1-leaf and verify it disappears from index while siblings remain.
+  inc.remove("d1-leaf").await.unwrap();
+  inc.settle().await.unwrap();
+  ctx.flush().await;
+  assert!(inc.resolve("d1-leaf").is_none(), "removed nested leaf must return None");
+  assert!(inc.resolve("d2-new").is_some(), "remaining nested leaf must still resolve");
+
+  // Dispose Include and verify all entries are cleared.
+  inc.dispose().await.unwrap();
+  assert!(inc.resolve("top-leaf").is_none());
+  assert!(inc.resolve("d2-leaf").is_none());
+  assert!(inc.resolve("d2-new").is_none());
 }

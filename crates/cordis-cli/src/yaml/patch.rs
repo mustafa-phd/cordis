@@ -20,10 +20,157 @@ impl std::error::Error for InvalidModeError {}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PatchOptions {
+  #[serde(default)]
   pub id: Option<String>,
+  #[serde(default, with = "untagged_opt_vec")]
   pub insert: Option<Vec<ConfigValue>>,
+  #[serde(default)]
   pub name: Option<String>,
+  #[serde(flatten, default, with = "untagged_map")]
   pub overrides: HashMap<String, ConfigValue>,
+}
+
+struct UntaggedConfigValue(ConfigValue);
+
+struct UntaggedConfigValueRef<'a>(&'a ConfigValue);
+
+impl Serialize for UntaggedConfigValueRef<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::{SerializeMap, SerializeSeq};
+    match self.0 {
+      ConfigValue::Null => serializer.serialize_unit(),
+      ConfigValue::Bool(b) => serializer.serialize_bool(*b),
+      ConfigValue::Int(i) => serializer.serialize_i64(*i),
+      ConfigValue::Float(f) => serializer.serialize_f64(*f),
+      ConfigValue::String(s) => serializer.serialize_str(s),
+      ConfigValue::Array(xs) => {
+        let mut seq = serializer.serialize_seq(Some(xs.len()))?;
+        for x in xs {
+          seq.serialize_element(&UntaggedConfigValueRef(x))?;
+        }
+        seq.end()
+      }
+      ConfigValue::Object(obj) => {
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for (k, v) in obj {
+          map.serialize_entry(k, &UntaggedConfigValueRef(v))?;
+        }
+        map.end()
+      }
+    }
+  }
+}
+
+impl<'de> Deserialize<'de> for UntaggedConfigValue {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = ConfigValue;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a YAML or JSON value")
+      }
+      fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Null)
+      }
+      fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Null)
+      }
+      fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+      }
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Bool(v))
+      }
+      fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Int(v))
+      }
+      fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(i64::try_from(v).map(ConfigValue::Int).unwrap_or_else(|_| ConfigValue::Float(v as f64)))
+      }
+      fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(ConfigValue::Float(v))
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(ConfigValue::String(v.to_owned()))
+      }
+      fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(ConfigValue::String(v))
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(el) = seq.next_element::<UntaggedConfigValue>()? {
+          items.push(el.0);
+        }
+        Ok(ConfigValue::Array(items))
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        while let Some((k, v)) = map.next_entry::<String, UntaggedConfigValue>()? {
+          entries.push((k, v.0));
+        }
+        Ok(ConfigValue::Object(ConfigObject::from_entries(entries)))
+      }
+    }
+    deserializer.deserialize_any(Visitor).map(Self)
+  }
+}
+
+mod untagged_opt_vec {
+  use super::{ConfigValue, UntaggedConfigValue, UntaggedConfigValueRef};
+  use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
+
+  pub(super) fn serialize<S: Serializer>(val: &Option<Vec<ConfigValue>>, serializer: S) -> Result<S::Ok, S::Error> {
+    struct SeqRef<'a>(&'a [ConfigValue]);
+    impl Serialize for SeqRef<'_> {
+      fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+          seq.serialize_element(&UntaggedConfigValueRef(item))?;
+        }
+        seq.end()
+      }
+    }
+    match val {
+      Some(items) => serializer.serialize_some(&SeqRef(items)),
+      None => serializer.serialize_none(),
+    }
+  }
+
+  pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<ConfigValue>>, D::Error> {
+    let opt = Option::<Vec<UntaggedConfigValue>>::deserialize(deserializer)?;
+    Ok(opt.map(|xs| xs.into_iter().map(|x| x.0).collect()))
+  }
+}
+
+mod untagged_map {
+  use super::{ConfigValue, HashMap, UntaggedConfigValue, UntaggedConfigValueRef};
+  use serde::{Deserializer, Serializer, de::MapAccess, ser::SerializeMap};
+
+  pub(super) fn serialize<S: Serializer>(map: &HashMap<String, ConfigValue>, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut s = serializer.serialize_map(Some(map.len()))?;
+    for (k, v) in map {
+      s.serialize_entry(k, &UntaggedConfigValueRef(v))?;
+    }
+    s.end()
+  }
+
+  pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<HashMap<String, ConfigValue>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = HashMap<String, ConfigValue>;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map of override fields")
+      }
+      fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut out = HashMap::with_capacity(access.size_hint().unwrap_or(0));
+        while let Some((k, v)) = access.next_entry::<String, UntaggedConfigValue>()? {
+          out.insert(k, v.0);
+        }
+        Ok(out)
+      }
+    }
+    deserializer.deserialize_map(Visitor)
+  }
 }
 impl PatchOptions {
   pub fn set_override(&mut self, key: String, value: ConfigValue) {

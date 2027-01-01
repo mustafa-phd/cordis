@@ -375,23 +375,75 @@ fn parse_server_plugin_config(v: &ConfigValue) -> Result<(cordis_server::ServerC
   let tracing = decode_opt_section(tr_raw, "tracing", decode_cv::<cordis_server::tracing::TracingConfig>)?;
   Ok((config, ServerMiddlewareConfig { acl, cors, rate_limit, static_files, tracing }))
 }
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct IncludePluginConfig {
   path: String,
-  #[serde(default)]
   mode: Option<String>,
-  #[serde(default)]
   watch: bool,
-  #[serde(default)]
   initial: Option<Vec<ConfigValue>>,
-  #[serde(default)]
   patches: Vec<PatchOptions>,
 }
+fn parse_patch_option(v: &ConfigValue) -> Result<PatchOptions, String> {
+  let obj = v.as_object_ref().ok_or_else(|| format!("patch entry must be an object, got {}", v.kind()))?;
+  let mut patch = PatchOptions::default();
+  for (k, val) in obj {
+    match k.as_str() {
+      "id" => match val {
+        ConfigValue::Null => patch.id = None,
+        ConfigValue::String(s) => patch.id = Some(s.clone()),
+        other => return Err(format!("patch `id` must be a string, got {}", other.kind())),
+      },
+      "name" => match val {
+        ConfigValue::Null => patch.name = None,
+        ConfigValue::String(s) => patch.name = Some(s.clone()),
+        other => return Err(format!("patch `name` must be a string, got {}", other.kind())),
+      },
+      "insert" => match val {
+        ConfigValue::Null => patch.insert = None,
+        ConfigValue::Array(items) => patch.insert = Some(items.clone()),
+        other => return Err(format!("patch `insert` must be an array, got {}", other.kind())),
+      },
+      _ => {
+        patch.overrides.insert(k.clone(), val.clone());
+      }
+    }
+  }
+  Ok(patch)
+}
 fn parse_include_plugin_config(v: &ConfigValue) -> Result<IncludePluginConfig, String> {
-  let cfg: IncludePluginConfig = crate::config::extract_config(v)?;
-  ensure(!cfg.path.trim().is_empty(), || "`path` must be a non-empty config file path".to_owned())?;
-  Ok(cfg)
+  let obj = v.as_object_ref().ok_or_else(|| format!("expected object, got {}", v.kind()))?;
+  let (mut path, mut mode, mut watch, mut initial, mut patches) = (None, None, false, None, Vec::new());
+  for (k, val) in obj {
+    match k.as_str() {
+      "path" => match val {
+        ConfigValue::String(s) => path = Some(s.clone()),
+        other => return Err(format!("`path` must be a string, got {}", other.kind())),
+      },
+      "mode" => match val {
+        ConfigValue::Null => mode = None,
+        ConfigValue::String(s) => mode = Some(s.clone()),
+        other => return Err(format!("`mode` must be a string, got {}", other.kind())),
+      },
+      "watch" => match val {
+        ConfigValue::Null => watch = false,
+        ConfigValue::Bool(b) => watch = *b,
+        other => return Err(format!("`watch` must be a boolean, got {}", other.kind())),
+      },
+      "initial" => match val {
+        ConfigValue::Null => initial = None,
+        ConfigValue::Array(items) => initial = Some(items.clone()),
+        other => return Err(format!("`initial` must be an array, got {}", other.kind())),
+      },
+      "patches" => match val {
+        ConfigValue::Null => patches = Vec::new(),
+        ConfigValue::Array(items) => patches = items.iter().map(parse_patch_option).collect::<Result<Vec<_>, _>>()?,
+        other => return Err(format!("`patches` must be an array, got {}", other.kind())),
+      },
+      other => return Err(format!("unknown field `{other}`, expected one of `path`, `mode`, `watch`, `initial`, `patches`")),
+    }
+  }
+  let path = path.ok_or_else(|| "missing field `path`".to_owned())?;
+  ensure(!path.trim().is_empty(), || "`path` must be a non-empty config file path".to_owned())?;
+  Ok(IncludePluginConfig { path, mode, watch, initial, patches })
 }
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
@@ -789,8 +841,9 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
   let svc = LoggerService::new();
   config.log_level.as_ref().into_iter().for_each(|lvl| svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| lvl.clone())));
   let base_cfg = config.log_format.map_or_else(ExporterConfig::default, |f| ExporterConfig::default().with_format(f));
+  let console = Arc::new(ConsoleExporter::try_with_config(base_cfg.clone().with_ansi(config.color.should_color_stderr())).map_err(StartupError::boot)?);
   svc.console_exporter_id().into_iter().for_each(|id| _ = svc.remove_exporter(id));
-  svc.register_exporter(Arc::new(ConsoleExporter::with_config(base_cfg.clone().with_ansi(config.color.should_color_stderr()))));
+  svc.try_register_exporter(console).map_err(StartupError::boot)?;
   let rotation = config.log_rotate.as_deref().map_or(Ok(RotationPolicy::None), |s| s.parse::<RotationPolicy>().map_err(StartupError::boot))?;
   ensure(config.log_max_files != Some(0), || StartupError::boot("`--log-max-files` must be greater than zero"))?;
   ensure(!(config.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (config.log_rotate.is_some() || config.log_max_files.is_some())), || {
@@ -798,7 +851,7 @@ pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, Startup
   })?;
   if let Some(ref path) = config.log_file {
     let fcfg = FileExporterConfig::new(path).with_exporter_config(base_cfg.with_ansi(false)).with_rotation(rotation).with_max_files(config.log_max_files);
-    svc.register_exporter(Arc::new(FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?));
+    svc.try_register_exporter(Arc::new(FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?)).map_err(StartupError::boot)?;
   }
   Ok(Arc::new(svc))
 }
@@ -839,6 +892,7 @@ pub struct BootOptions<'a> {
 pub struct LiveEnvReader(LiveEnvMap);
 
 mod boot;
+mod in_memory_sql;
 mod services;
 #[cfg(feature = "builder")]
 pub(crate) use boot::flush_logger_async;
