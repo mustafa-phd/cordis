@@ -319,6 +319,13 @@ impl WasmRpcCallerContext {
   pub fn check_blob_container(&self, container: &str) -> Result<(), String> {
     self.check_set("blob container", container, "allowed_blob_containers", |c| &c.allowed_blob_containers)
   }
+  #[inline]
+  pub fn check_messaging_connect(&self, broker_name: &str) -> Result<(), String> {
+    if self.capabilities.as_deref().is_some_and(|c| c.allowed_messaging_topics().is_empty()) {
+      return Err(self.deny("messaging broker", broker_name, "allowed_messaging_topics"));
+    }
+    Ok(())
+  }
   pub fn check_messaging_topic(&self, topic: &str) -> Result<(), String> {
     if self.capabilities.as_deref().is_some_and(|c| !c.allowed_messaging_topics().is_allowed(topic)) {
       return Err(self.deny("messaging topic", topic, "allowed_messaging_topics"));
@@ -391,7 +398,7 @@ macro_rules! caller_limit_getters {
 }
 caller_limit_getters!(
   max_payload_bytes: usize, max_event_hops: u8, max_routes_per_plugin: usize, max_head_hooks_per_plugin: usize, max_slot_providers_per_plugin: usize, max_template_helpers_per_plugin: usize,
-  max_active_timers: usize, min_timer_interval_ms: u64, max_outbound_http_timeout_ms: u64, max_open_http_streams: usize, max_inbound_stream_bytes: usize
+  max_active_timers: usize, min_timer_interval_ms: u64, max_outbound_http_timeout_ms: u64, max_messaging_request_timeout_ms: u32, max_open_http_streams: usize, max_inbound_stream_bytes: usize
 );
 pub(crate) enum WasmRpcOutput {
   Ready(Result<Vec<u8>, String>),
