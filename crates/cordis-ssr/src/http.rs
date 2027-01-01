@@ -282,6 +282,7 @@ pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
       Some((p, r)) => (p, r),
       None => (tail, ""),
     };
+    let valid_quoted = |prefix: &str, check: fn(&str) -> bool| part.strip_prefix(prefix).and_then(|s| s.strip_suffix('"')).is_some_and(|v| v == v.trim() && check(v));
     if stage < 1 && matches!(part, "crossorigin" | "crossorigin=anonymous" | "crossorigin=use-credentials") {
       stage = 1;
     } else if !is_origin
@@ -290,26 +291,11 @@ pub(crate) fn is_valid_same_origin_link_header(hdr: &str) -> bool {
       && FETCH_PRIORITIES.binary_search(&fp).is_ok()
     {
       stage = 2;
-    } else if is_image_preload
-      && stage < 3
-      && let Some(v) = part.strip_prefix("imagesrcset=\"").and_then(|s| s.strip_suffix('"'))
-      && v == v.trim()
-      && is_valid_link_imagesrcset(v)
-    {
+    } else if is_image_preload && stage < 3 && valid_quoted("imagesrcset=\"", is_valid_link_imagesrcset) {
       stage = 3;
-    } else if is_image_preload
-      && stage < 4
-      && let Some(v) = part.strip_prefix("imagesizes=\"").and_then(|s| s.strip_suffix('"'))
-      && v == v.trim()
-      && is_valid_quoted_link_param(v)
-    {
+    } else if is_image_preload && stage < 4 && valid_quoted("imagesizes=\"", is_valid_quoted_link_param) {
       stage = 4;
-    } else if !is_origin
-      && stage < 5
-      && let Some(v) = part.strip_prefix("media=\"").and_then(|s| s.strip_suffix('"'))
-      && v == v.trim()
-      && is_valid_quoted_link_param(v)
-    {
+    } else if !is_origin && stage < 5 && valid_quoted("media=\"", is_valid_quoted_link_param) {
       stage = 5;
     } else {
       return false;

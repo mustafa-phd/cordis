@@ -93,13 +93,19 @@ impl<'b, 'a> Eval<'b, 'a> {
     self.budget.exit_depth();
     r
   }
+  #[inline(always)]
+  fn run_straight_line<'p>(&mut self, prog: &'p ExecProgram, ops: &[ExecOp], env: &EvalEnv<'p, '_>, out: &mut SegBuf) -> Result<(), TemplateError>
+  where
+    'a: 'p,
+  {
+    let mut st = StraightLine { prog, pool: prog.pool(), env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
+    exec_straight_line(ops, &mut st)
+  }
   #[inline]
   fn exec_maybe_batched(&mut self, range: (u32, u32), extra_fuel: u64, batch: BlockBatch, frame: EvalFrame<'_>, out: &mut SegBuf) -> Result<(), TemplateError> {
     let ops = &frame.prog.view().ops[range.0 as usize..range.1 as usize];
     if batch.straight_line && !self.raw_attr_mode && self.budget.try_commit_batch(extra_fuel + u64::from(batch.static_fuel), batch.static_bytes as usize, usize::from(batch.max_depth)) {
-      let mut st =
-        StraightLine { prog: frame.prog, pool: frame.prog.pool(), env: frame.env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-      return exec_straight_line(ops, &mut st);
+      return self.run_straight_line(frame.prog, ops, frame.env, out);
     }
     (extra_fuel > 0).then(|| self.budget.charge_fuel(extra_fuel, SourceSpan::default())).transpose()?;
     self.exec_ops(ops, frame, out)
@@ -142,8 +148,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       let prop_schema = (!tpl.prop_schema.is_empty()).then_some(&tpl.prop_schema);
       let env = EvalEnv { props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
       self.budget.depth += 1;
-      let mut st = StraightLine { prog, pool: prog.pool(), env: &env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-      let res = exec_straight_line(&pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &mut st);
+      let res = self.run_straight_line(prog, &pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &env, out);
       self.budget.exit_depth();
       return res;
     }
@@ -174,8 +179,7 @@ impl<'b, 'a> Eval<'b, 'a> {
       && self.budget.try_commit_batch(1 + u64::from(pv.root_batch.static_fuel), pv.root_batch.static_bytes as usize, usize::from(pv.root_batch.max_depth))
     {
       let env = EvalEnv { props: call.props, prop_schema, slots: &[], nonce: self.ctx.nonce, require_nonce: self.ctx.require_nonce };
-      let mut st = StraightLine { prog, pool: prog.pool(), env: &env, hosts: self.ctx.host_lookup(), budget: self.budget, buf: &mut out.buf, tag_has_nonce: &mut self.tag_has_nonce };
-      return exec_straight_line(&pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &mut st);
+      return self.run_straight_line(prog, &pv.ops[pv.root_range.0 as usize..pv.root_range.1 as usize], &env, out);
     }
     self.budget.charge_fuel(1, SourceSpan::default())?;
     let scope = FrameScope(cur_path, (plan_node.is_none() && !tpl.imports.is_empty()).then(|| self.ctx.scoped_components.zip(cur_path).and_then(|(sc, p)| sc.scope_map(p))).flatten());
@@ -343,16 +347,7 @@ impl<'b, 'a> Eval<'b, 'a> {
                 && self.budget.try_commit_batch(1 + u64::from(slot_info.2.static_fuel), slot_info.2.static_bytes as usize, usize::from(slot_info.2.max_depth).saturating_add(1))
               {
                 self.budget.depth += 1;
-                let mut st = StraightLine {
-                  prog: slot_scope.parent.prog,
-                  pool: slot_scope.parent.prog.pool(),
-                  env: slot_scope.parent.env,
-                  hosts,
-                  budget: self.budget,
-                  buf: &mut out.buf,
-                  tag_has_nonce: &mut self.tag_has_nonce,
-                };
-                let res = exec_straight_line(&slot_scope.parent.prog.view().ops[slot_info.1.0 as usize..slot_info.1.1 as usize], &mut st);
+                let res = self.run_straight_line(slot_scope.parent.prog, &slot_scope.parent.prog.view().ops[slot_info.1.0 as usize..slot_info.1.1 as usize], slot_scope.parent.env, out);
                 self.budget.exit_depth();
                 res?;
               } else {

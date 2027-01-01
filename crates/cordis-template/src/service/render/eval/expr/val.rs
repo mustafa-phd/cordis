@@ -49,6 +49,26 @@ pub(in super::super) fn write_compound_value(
   let mut stack = Vec::new();
   let mut cur = Some(root);
   let res = (|| {
+    let open_compound = |out: &mut String, budget: &mut VmBudget, depth: usize, len: usize, per_item: usize, empty: &str, open: &str| -> Result<bool, TemplateError> {
+      budget.check_depth(depth, sp)?;
+      if (len as u64) > budget.fuel_remaining {
+        return budget.charge_fuel(len as u64, sp).map(|()| false);
+      }
+      let min_bytes = if len == 0 { 2 } else { len.saturating_mul(per_item) };
+      if min_bytes > budget.alloc_remaining {
+        return budget.charge_alloc(min_bytes, sp).map(|()| false);
+      }
+      push_budgeted_str(out, if len == 0 { empty } else { open }, budget, sp)?;
+      Ok(len > 0)
+    };
+    let write_sep = |out: &mut String, budget: &mut VmBudget, first: &mut bool| -> Result<(), TemplateError> {
+      if *first {
+        *first = false;
+        Ok(())
+      } else {
+        push_budgeted_str(out, ", ", budget, sp)
+      }
+    };
     loop {
       if let Some(v) = cur.take() {
         budget.charge_fuel(1, sp)?;
@@ -59,34 +79,12 @@ pub(in super::super) fn write_compound_value(
           TemplateValue::Int(n) => push_budgeted_fmt(out, budget, sp, |o| push_i64_str(o, *n))?,
           TemplateValue::String(s) => emit_str(out, s, budget, sp)?,
           TemplateValue::List(xs) => {
-            budget.check_depth(stack.len() + 1, sp)?;
-            if (xs.len() as u64) > budget.fuel_remaining {
-              return budget.charge_fuel(xs.len() as u64, sp);
-            }
-            let min_bytes = if xs.is_empty() { 2 } else { xs.len().saturating_mul(2) };
-            if min_bytes > budget.alloc_remaining {
-              return budget.charge_alloc(min_bytes, sp);
-            }
-            if xs.is_empty() {
-              push_budgeted_str(out, "[]", budget, sp)?;
-            } else {
-              push_budgeted_str(out, "[", budget, sp)?;
+            if open_compound(out, budget, stack.len() + 1, xs.len(), 2, "[]", "[")? {
               stack.push(Frame::List(xs.iter(), true));
             }
           }
           TemplateValue::Map(m) => {
-            budget.check_depth(stack.len() + 1, sp)?;
-            if (m.len() as u64) > budget.fuel_remaining {
-              return budget.charge_fuel(m.len() as u64, sp);
-            }
-            let min_bytes = if m.is_empty() { 2 } else { m.len().saturating_mul(4) };
-            if min_bytes > budget.alloc_remaining {
-              return budget.charge_alloc(min_bytes, sp);
-            }
-            if m.is_empty() {
-              push_budgeted_str(out, "{}", budget, sp)?;
-            } else {
-              push_budgeted_str(out, "{", budget, sp)?;
+            if open_compound(out, budget, stack.len() + 1, m.len(), 4, "{}", "{")? {
               stack.push(Frame::Map(m.iter(), true));
             }
           }
@@ -96,11 +94,7 @@ pub(in super::super) fn write_compound_value(
       match stack.last_mut() {
         Some(Frame::List(it, first)) => {
           if let Some(next) = it.next() {
-            if *first {
-              *first = false;
-            } else {
-              push_budgeted_str(out, ", ", budget, sp)?;
-            }
+            write_sep(out, budget, first)?;
             cur = Some(next);
           } else {
             stack.pop();
@@ -109,11 +103,7 @@ pub(in super::super) fn write_compound_value(
         }
         Some(Frame::Map(it, first)) => {
           if let Some((k, next)) = it.next() {
-            if *first {
-              *first = false;
-            } else {
-              push_budgeted_str(out, ", ", budget, sp)?;
-            }
+            write_sep(out, budget, first)?;
             emit_str(out, k, budget, sp)?;
             push_budgeted_str(out, ": ", budget, sp)?;
             cur = Some(next);
