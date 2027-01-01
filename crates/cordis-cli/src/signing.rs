@@ -347,7 +347,7 @@ impl PluginToolchain {
 }
 impl KeygenRole {
   pub const fn to_key_roles(self) -> KeyRoles {
-    [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT, KeyRoles::WITNESS][self as usize]
+    [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT, KeyRoles::WITNESS, KeyRoles::TIMESTAMP, KeyRoles::SNAPSHOT][self as usize]
   }
 }
 pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {
@@ -724,9 +724,9 @@ pub fn validate_wasm_plugin_path(path: &str) -> Result<(), PluginPolicyError> {
   ensure(!t.is_empty(), || perr("plugin path cannot be empty".into()))?;
   let clean = t.split(['?', '#']).next().unwrap_or(t);
   ensure(!cordis_fs::has_traversal_or_abs(Path::new(clean)), || perr("plugin path must be relative without `..` traversal or absolute prefix".into()))?;
-  let None = find_forbidden_native_extension(t) else {
-    return Err(perr(format!("native plugin/addon ({}) is forbidden; only .wasm plugins are allowed", find_forbidden_native_extension(t).unwrap_or_default())));
-  };
+  if let Some(ext) = find_forbidden_native_extension(t) {
+    return Err(perr(format!("native plugin/addon ({ext}) is forbidden; only .wasm plugins are allowed")));
+  }
   ensure(is_wasm_path(t), || perr("only .wasm plugin modules are supported".into()))
 }
 fn read_verified_ledger(path: &Path) -> Result<IntegrityLedger, String> {
@@ -1158,8 +1158,7 @@ pub fn run_key_inspect(o: &KeyInspectOptions) -> Result<KeyInspectOutput, String
   let src = resolve_secret_key_source(Some(o.secret_key_path.as_str()), o.key_env.as_deref())?;
   ensure_no_stdin_conflict(&src, o.password_stdin)?;
   let pw = resolve_passphrase(o.password_stdin, None)?;
-  let (bytes, label, try_b64) = read_secret_key_source_bytes(&src)?;
-  inspect_secret_key_bytes(&bytes, &label, pw.as_deref().map(Vec::as_slice), try_b64)
+  run_key_inspect_with_passphrase(o, pw.as_deref().map(Vec::as_slice))
 }
 fn export_public_key_output(source: String, sk: &MlDsa65SecretKey, out_path: Option<&str>, force: bool) -> Result<KeyPublicKeyOutput, String> {
   let pk = sk.public_key();

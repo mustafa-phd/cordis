@@ -1,4 +1,4 @@
-use super::slsa::{index_descriptors_by_uri, validate_rfc3339_timestamp, verify_pinned_digests, verify_required_versions, verify_timestamp_freshness};
+use super::slsa::{validate_rfc3339_timestamp, verify_optional_pinned_digests, verify_required_versions, verify_timestamp_freshness};
 use super::{
   BoundedUniqueMapSeed, InTotoPredicate, InTotoStatement, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_SUBJECTS, MAX_SLSA_BUILDER_VERSION_KEY_BYTES,
   MAX_SLSA_BUILDER_VERSION_VALUE_BYTES, MAX_SLSA_BUILDER_VERSIONS, MAX_SLSA_TIMESTAMP_BYTES, MAX_SLSA_VSA_DEPENDENCY_LEVELS, MAX_SLSA_VSA_LEVEL_BYTES, MAX_SLSA_VSA_VERIFIED_LEVELS,
@@ -232,10 +232,7 @@ impl SlsaVsaPolicy {
         }
       }
     }
-    if !self.required_input_attestations.is_empty() {
-      let by_uri = index_descriptors_by_uri(&vsa.input_attestations);
-      verify_pinned_digests(&by_uri, &self.required_input_attestations, "inputAttestations")?;
-    }
+    verify_optional_pinned_digests(&vsa.input_attestations, &self.required_input_attestations, "inputAttestations")?;
     if let Some(expected_ver) = self.required_slsa_version.as_deref()
       && vsa.slsa_version.as_deref() != Some(expected_ver)
     {

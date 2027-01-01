@@ -137,7 +137,7 @@ async fn build_single_plugin_inner(
           provenance_path = Some(pp);
         }
       } else if post_spec.emit_provenance {
-        return Err(bmsg("`--provenance` requires a signing key (`--sign-key <path>` or plugin `sign_key` in cordis.yml)"));
+        return Err(bmsg(MISSING_PROVENANCE_KEY_ERR));
       }
       Ok((bytes.len(), signed, provenance_path))
     },

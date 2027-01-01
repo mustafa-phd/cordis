@@ -93,7 +93,50 @@ fn cli_parses_trust_subcommands_key_encryption_and_ci_key_flags() {
   assert_eq!(parse_key_roles("root").unwrap(), KeyRoles::ROOT);
   assert_eq!(parse_key_roles("checkpoint,wasm-plugin").unwrap(), KeyRoles::OPERATIONAL);
   assert_eq!(parse_key_roles("witness|root").unwrap(), KeyRoles::WITNESS | KeyRoles::ROOT);
+  assert_eq!(parse_key_roles("timestamp").unwrap(), KeyRoles::TIMESTAMP);
+  assert_eq!(parse_key_roles("snapshot").unwrap(), KeyRoles::SNAPSHOT);
+  assert_eq!(parse_key_roles("timestamp,snapshot").unwrap(), KeyRoles::TIMESTAMP | KeyRoles::SNAPSHOT);
+  assert_eq!(KeygenRole::parse("timestamp").unwrap(), KeygenRole::Timestamp);
+  assert_eq!(KeygenRole::parse("snapshot").unwrap(), KeygenRole::Snapshot);
+  assert_eq!(KeygenRole::Timestamp.to_key_roles(), KeyRoles::TIMESTAMP);
+  assert_eq!(KeygenRole::Snapshot.to_key_roles(), KeyRoles::SNAPSHOT);
   assert_err_contains(parse_key_roles("invalid-role"), "unsupported trust key role");
+}
+
+#[test]
+fn trust_store_timestamp_and_snapshot_roles_roundtrip_and_display() {
+  let dir = TestProject::new("trust-tuf-roles");
+  let ts_sk = dir.path().join("ts.sk");
+  let ts_pk = dir.path().join("ts.pk");
+  let ts_out =
+    run_keygen(&KeygenOptions { out_secret: ps(&ts_sk), out_public: ps(&ts_pk), role: KeygenRole::Timestamp, out_trust_store: None, encrypt: false, password_stdin: false, force: true, json: false })
+      .unwrap();
+  assert_eq!(ts_out.role, KeygenRole::Timestamp);
+  let ts_store = ts_out.trust_store_path.as_ref().expect("timestamp role emits trust store");
+  let ts_insp = run_trust_inspect(&TrustInspectOptions { store_path: ps(ts_store), json: false }).unwrap();
+  assert_eq!(ts_insp.active_keys.len(), 1);
+  assert_eq!(ts_insp.active_keys[0].roles, vec!["TIMESTAMP"]);
+  assert!(ts_insp.to_string().contains("roles=TIMESTAMP"));
+
+  let snap_sk = dir.path().join("snap.sk");
+  let snap_pk = dir.path().join("snap.pk");
+  let snap_out = run_keygen(&KeygenOptions {
+    out_secret: ps(&snap_sk),
+    out_public: ps(&snap_pk),
+    role: KeygenRole::Snapshot,
+    out_trust_store: None,
+    encrypt: false,
+    password_stdin: false,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+  assert_eq!(snap_out.role, KeygenRole::Snapshot);
+  let snap_store = snap_out.trust_store_path.as_ref().expect("snapshot role emits trust store");
+  let snap_insp = run_trust_inspect(&TrustInspectOptions { store_path: ps(snap_store), json: false }).unwrap();
+  assert_eq!(snap_insp.active_keys.len(), 1);
+  assert_eq!(snap_insp.active_keys[0].roles, vec!["SNAPSHOT"]);
+  assert!(snap_insp.to_string().contains("roles=SNAPSHOT"));
 }
 
 #[test]

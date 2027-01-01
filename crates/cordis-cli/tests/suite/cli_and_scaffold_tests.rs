@@ -2184,7 +2184,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let wit_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../cordis-package-wasm/wit");
 
   let disk_cloud = walk_wit_tree(&wit_root.join("wasi-cloud"));
-  assert_eq!(disk_cloud.len(), 19, "expected 19 canonical wasi-cloud .wit files on disk");
+  assert_eq!(disk_cloud.len(), 20, "expected 20 canonical wasi-cloud .wit files on disk");
   assert_eq!(cordis_cli::CANONICAL_WASI_CLOUD_WIT_FILES[0].0, "world.wit");
   assert!(disk_cloud.contains_key("deps/cordis-plugin/plugin.wit"), "expected deps/cordis-plugin/plugin.wit in canonical wasi-cloud WIT tree");
   assert!(disk_cloud.contains_key("deps/cordis-sql/sql.wit"), "expected deps/cordis-sql/sql.wit in canonical wasi-cloud WIT tree");
@@ -2201,7 +2201,7 @@ fn embedded_wit_trees_match_canonical_disk_files_and_export_and_scaffold() {
   let dir = TestProject::new("wit-disk-parity");
   let exported_dir = dir.path().join("exported-cloud");
   let msg = run_wit_for_world("0.1.0", "wasi-cloud", Some(&ps(&exported_dir))).unwrap();
-  assert!(msg.contains("19 files"), "unexpected export status: {msg}");
+  assert!(msg.contains("20 files"), "unexpected export status: {msg}");
   assert_eq!(walk_wit_tree(&exported_dir), disk_cloud);
 
   assert_eq!(scaf_yes(dir.path(), "cloud-parity", "wasi-cloud"), 0);

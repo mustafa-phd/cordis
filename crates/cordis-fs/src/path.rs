@@ -1,7 +1,6 @@
 use crate::error::{FsError, FsResult, ensure, inv_path};
 pub use cordis_core::FastBuildHasher;
 use cordis_integrity::HEX_LOWER;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use std::{
   collections::hash_map::RandomState,
   hash::{BuildHasher, Hasher},
@@ -13,7 +12,7 @@ use std::{
 };
 use url::Url;
 
-const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 macro_rules! impl_from {
@@ -182,10 +181,21 @@ fn try_extend_segments(base: &Url, f: impl FnOnce(&mut url::PathSegmentsMut<'_>)
   Some(out)
 }
 pub(crate) fn push_encoded_path(out: &mut String, s: &str) {
-  if s.as_bytes().iter().all(|&c| !needs_name_encode(c)) {
-    out.push_str(s);
-  } else {
-    utf8_percent_encode(s, NAME_ENCODE_SET).for_each(|c| out.push_str(c));
+  let bytes = s.as_bytes();
+  let mut start = 0;
+  for (i, &b) in bytes.iter().enumerate() {
+    if needs_name_encode(b) {
+      if start < i {
+        out.push_str(&s[start..i]);
+      }
+      out.push('%');
+      out.push(HEX_UPPER[(b >> 4) as usize] as char);
+      out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+      start = i + 1;
+    }
+  }
+  if start < bytes.len() {
+    out.push_str(&s[start..]);
   }
 }
 #[inline]
@@ -225,7 +235,7 @@ fn write_segments<'a>(names: impl IntoIterator<Item = &'a str>, base: &Url, out:
       (last_was_dotdot, count) = (false, count + 1);
       continue;
     }
-    utf8_percent_encode(n, NAME_ENCODE_SET).for_each(|c| out.push_str(c));
+    push_encoded_path(out, n);
     (last_was_dotdot, count) = (n == "..", count + 1);
   }
   count > 0
