@@ -2692,3 +2692,51 @@ fn flat_plan_matches_vm_on_component_depth_and_unused_props() {
   let err = svc2.render("pages/unused_prop.cordis", &bad_props).unwrap_err();
   assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "expected TypeMismatch for unused props.foo with scalar props, got {err:?}");
 }
+
+#[test]
+fn straight_line_loop_intercepts_item_and_idx_slots_cb2f6fc7() {
+  let ctx = RenderContext::new();
+
+  // 1. Integer list with `{x + 1}` must evaluate each item rather than reading stale iteration-0 slot_buf.
+  let add_tpl = compile("{#each nums as x}{x + 1},{/each}");
+  let int_nums = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::Int(20), TemplateValue::Int(30)]))]);
+  assert_eq!(render_to_string(&add_tpl, &int_nums, &ctx).unwrap(), "11,21,31,");
+
+  // Longer integer list (>= 16 elements) exercising batched reserve path.
+  let many_nums = props([("nums", TemplateValue::List((1..=20).map(TemplateValue::Int).collect()))]);
+  let expected_many: String = (2..=21).map(|n| format!("{n},")).collect();
+  assert_eq!(render_to_string(&add_tpl, &many_nums, &ctx).unwrap(), expected_many);
+
+  // 2. Mixed-type list (`[10, "hi", 30]`) must fall back for string concatenation without poisoning later ints.
+  let mixed = props([("nums", TemplateValue::List(vec![TemplateValue::Int(10), TemplateValue::String("hi".into()), TemplateValue::Int(30)]))]);
+  assert_eq!(render_to_string(&add_tpl, &mixed, &ctx).unwrap(), "11,hi1,31,");
+
+  // 3. Negative offsets (`{x - 1}`) on integer and mixed lists.
+  let sub_tpl = compile("{#each nums as x}{x - 1},{/each}");
+  assert_eq!(render_to_string(&sub_tpl, &int_nums, &ctx).unwrap(), "9,19,29,");
+
+  // 4. Overflow (`i64::MAX + 1`) falls through to fallback and reports overflow cleanly.
+  let overflow_nums = props([("nums", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(i64::MAX)]))]);
+  let overflow_err = render_to_string(&add_tpl, &overflow_nums, &ctx).unwrap_err();
+  assert!(matches!(overflow_err, TemplateError::Vm { .. }), "expected VM overflow error, got {overflow_err:?}");
+
+  // 5. Outer-slot arithmetic inside straight-line loop keeps fast-path behavior alongside item_slot and idx_slot.
+  let outer_tpl = compile("---\nconst base = 100\n---\n{#each nums as x, i}{base + 1}:{x + 1}:{i + 1},{/each}");
+  assert_eq!(render_to_string(&outer_tpl, &int_nums, &ctx).unwrap(), "101:11:1,101:21:2,101:31:3,");
+
+  // 6. Shadowed idx_slot in WriteLocalField and WriteLocalFieldTernary must never read a stale map from slot_buf.
+  // Sequential loops reuse slots 0 and 1: first loop populates slot 1 with a map, second loop binds idx at slot 1.
+  let stale_map = TemplateValue::Map(map([("name", TemplateValue::String("STALE".into())), ("ok", TemplateValue::Bool(true))]));
+  let seq_field_tpl = compile("{#each first as _k}{#each inner as item}{item.name}{/each}{/each}{#each second as _v, idx}{idx.name}{/each}");
+  let p_seq = props([
+    ("first", TemplateValue::List(vec![TemplateValue::Int(0)])),
+    ("inner", TemplateValue::List(vec![stale_map.clone()])),
+    ("second", TemplateValue::List(vec![TemplateValue::Int(1), TemplateValue::Int(2)])),
+  ]);
+  let err_seq_field = render_to_string(&seq_field_tpl, &p_seq, &ctx).unwrap_err();
+  assert!(matches!(err_seq_field, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "sequential loop idx_slot in WriteLocalField must not read stale map: {err_seq_field:?}");
+
+  let seq_ternary_tpl = compile(r#"{#each first as _k}{#each inner as item}{item.ok ? "Y" : "N"}{/each}{/each}{#each second as _v, idx}{idx.ok ? "Y" : "N"}{/each}"#);
+  let err_seq_ternary = render_to_string(&seq_ternary_tpl, &p_seq, &ctx).unwrap_err();
+  assert!(matches!(err_seq_ternary, TemplateError::Vm { kind: VmErrorKind::TypeMismatch(_), .. }), "sequential loop idx_slot in WriteLocalFieldTernary must not read stale map: {err_seq_ternary:?}");
+}
