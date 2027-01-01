@@ -80,7 +80,7 @@ impl<B> TryFrom<::http::Request<B>> for Request<B> {
   fn try_from(req: ::http::Request<B>) -> Result<Self, Self::Error> {
     let (parts, body) = req.into_parts();
     let method = Method::from(&parts.method);
-    let scheme = parts.uri.scheme().map(Scheme::from);
+    let scheme = parts.uri.scheme().or_else(|| parts.extensions.get::<::http::uri::Scheme>()).map(Scheme::from);
     let authority = parts.uri.authority().map(|a| String::from(a.as_str()));
     let path_with_query = match parts.uri.path_and_query() {
       Some(pq) if authority.is_some() && pq.as_str().starts_with('?') => format!("/{}", pq.as_str()),
@@ -98,14 +98,21 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
 
   fn try_from(req: Request<B>) -> Result<Self, Self::Error> {
     let method = ::http::Method::try_from(&req.method)?;
+    let mut validated_scheme = req.scheme.as_ref().map(::http::uri::Scheme::try_from).transpose()?;
     let mut uri_parts = ::http::uri::Parts::default();
+    let mut host_fallback: Option<::http::uri::Authority> = None;
     if let Some(authority) = &req.authority {
-      if let Some(scheme) = &req.scheme {
-        uri_parts.scheme = Some(::http::uri::Scheme::try_from(scheme)?);
-      } else if !req.path_with_query.is_empty() {
+      let parse_authority = || authority.parse::<::http::uri::Authority>().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")));
+      if let Some(scheme) = validated_scheme.take() {
+        uri_parts.scheme = Some(scheme);
+        uri_parts.authority = Some(parse_authority()?);
+      } else if req.method == Method::Options && req.path_with_query == "*" {
+        host_fallback = Some(parse_authority()?);
+      } else if req.path_with_query.is_empty() {
+        uri_parts.authority = Some(parse_authority()?);
+      } else {
         return Err(HttpError::Other(String::from("missing URI scheme for request with authority and path")));
       }
-      uri_parts.authority = Some(authority.parse().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")))?);
     }
     if !(req.scheme.is_none() && uri_parts.authority.is_some() && req.path_with_query.is_empty()) {
       let pq_owned;
@@ -120,11 +127,20 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
       uri_parts.path_and_query = Some(pq.parse().map_err(|e| HttpError::Other(format!("invalid URI path/query: {e}")))?);
     }
     let uri = ::http::Uri::from_parts(uri_parts).map_err(|e| HttpError::Other(format!("invalid HTTP URI: {e}")))?;
-    let headers = headers_to_http_map(&req.headers)?;
+    let mut headers = headers_to_http_map(&req.headers)?;
+    if let Some(auth) = host_fallback
+      && !headers.contains_key(::http::header::HOST)
+    {
+      let host_val = ::http::header::HeaderValue::from_str(auth.as_str()).map_err(|e| HttpError::InvalidHeader(format!("invalid host header: {e}")))?;
+      headers.insert(::http::header::HOST, host_val);
+    }
     let mut out = Self::new(req.body);
     *out.method_mut() = method;
     *out.uri_mut() = uri;
     *out.headers_mut() = headers;
+    if let Some(scheme) = validated_scheme {
+      out.extensions_mut().insert(scheme);
+    }
     Ok(out)
   }
 }

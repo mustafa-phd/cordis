@@ -27,13 +27,70 @@ pub(super) fn validate_headers(headers: &HttpHeaders, is_trailer: bool) -> Resul
 pub(super) fn validate_head(status: u16, headers: &HttpHeaders) -> Result<(), HttpError> {
   if !(100..=599).contains(&status) { Err(HttpError::InvalidStatus(status)) } else { validate_headers(headers, false) }
 }
+#[doc(hidden)]
+pub enum __StreamReadOutcome {
+  Chunk(Vec<u8>),
+  Closed,
+  Failed(HttpError),
+}
+#[doc(hidden)]
+pub struct __IncomingBodyState<S, B, F> {
+  stream: Option<S>,
+  body: Option<B>,
+  future_trailers: Option<F>,
+  trailers: Option<Result<Option<HttpHeaders>, HttpError>>,
+  read_error: Option<HttpError>,
+}
+impl<S, B, F> __IncomingBodyState<S, B, F> {
+  pub fn new(stream: S, body: B) -> Self {
+    Self { stream: Some(stream), body: Some(body), future_trailers: None, trailers: None, read_error: None }
+  }
+  pub fn next_chunk(&mut self, mut read_fn: impl FnMut(&S) -> __StreamReadOutcome, finish_body: impl FnOnce(B) -> F) -> Result<Option<Vec<u8>>, HttpError> {
+    if let Some(err) = &self.read_error {
+      return Err(err.clone());
+    }
+    let Some(st) = self.stream.as_ref() else { return Ok(None) };
+    loop {
+      match read_fn(st) {
+        __StreamReadOutcome::Chunk(c) if c.is_empty() => continue,
+        __StreamReadOutcome::Chunk(c) => return Ok(Some(c)),
+        __StreamReadOutcome::Closed => {
+          drop(self.stream.take());
+          self.future_trailers = self.body.take().map(finish_body);
+          return Ok(None);
+        }
+        __StreamReadOutcome::Failed(err) => {
+          drop(self.stream.take());
+          drop(self.body.take());
+          drop(self.future_trailers.take());
+          self.read_error = Some(err.clone());
+          return Err(err);
+        }
+      }
+    }
+  }
+  pub fn trailers(&mut self, resolve_trailers: impl FnOnce(F) -> Result<Option<HttpHeaders>, HttpError>) -> Result<Option<HttpHeaders>, HttpError> {
+    if let Some(err) = &self.read_error {
+      return Err(err.clone());
+    }
+    if self.stream.is_some() || self.body.is_some() {
+      return Err(transport_err(TRAILERS_BEFORE_EOF_ERR));
+    }
+    let Some(fut) = self.future_trailers.take() else { return self.trailers.clone().unwrap_or(Ok(None)) };
+    let out = resolve_trailers(fut);
+    self.trailers = Some(out.clone());
+    out
+  }
+  pub fn drop_with(&mut self, finish_body: impl FnOnce(B) -> F) {
+    drop(self.stream.take());
+    drop(self.future_trailers.take());
+    drop(self.body.take().map(finish_body));
+  }
+}
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 pub struct IncomingBodyStream {
   is_request: bool,
-  stream: Option<wit::wasi::io::streams::InputStream>,
-  body: Option<wit::wasi::http::types::IncomingBody>,
-  future_trailers: Option<wit::wasi::http::types::FutureTrailers>,
-  trailers: Option<Result<Option<HttpHeaders>, HttpError>>,
+  state: __IncomingBodyState<wit::wasi::io::streams::InputStream, wit::wasi::http::types::IncomingBody, wit::wasi::http::types::FutureTrailers>,
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub struct IncomingBodyStream {
@@ -255,44 +312,32 @@ mod imp {
   }
   impl IncomingBodyStream {
     fn from_wit(is_request: bool, b: types::IncomingBody, err_msg: &str) -> Result<Self, HttpError> {
-      Ok(Self { is_request, stream: Some(wit_ok(b.stream(), err_msg)?), body: Some(b), future_trailers: None, trailers: None })
+      Ok(Self { is_request, state: __IncomingBodyState::new(wit_ok(b.stream(), err_msg)?, b) })
     }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
-      let Some(st) = self.stream.as_ref() else { return Ok(None) };
-      loop {
-        match st.blocking_read(max_bytes.clamp(1, WASI_CHUNK_BYTES) as u64) {
-          Ok(c) if c.is_empty() => continue,
-          Ok(c) => return Ok(Some(c)),
-          Err(StreamError::Closed) => {
-            if let Some(stream) = self.stream.take() {
-              drop(stream);
-            }
-            self.future_trailers = self.body.take().map(types::IncomingBody::finish);
-            return Ok(None);
+      let limit = max_bytes.clamp(1, WASI_CHUNK_BYTES) as u64;
+      self.state.next_chunk(
+        |st| match st.blocking_read(limit) {
+          Ok(c) => __StreamReadOutcome::Chunk(c),
+          Err(StreamError::Closed) => __StreamReadOutcome::Closed,
+          Err(StreamError::LastOperationFailed(err)) => {
+            __StreamReadOutcome::Failed(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c)))
           }
-          Err(StreamError::LastOperationFailed(err)) => return Err(types::http_error_code(&err).map_or_else(|| transport_err("HTTP stream operation failed"), |c| map_wit_error_code(&c))),
-        }
-      }
+        },
+        types::IncomingBody::finish,
+      )
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
-      if self.stream.is_some() || self.body.is_some() {
-        return Err(transport_err(TRAILERS_BEFORE_EOF_ERR));
-      }
-      let Some(fut) = self.future_trailers.take() else { return self.trailers.clone().unwrap_or(Ok(None)) };
-      fut.subscribe().block();
-      let res = fut.get().ok_or_else(|| transport_err("incoming HTTP trailers not ready after block"))?.map_err(|()| transport_err("incoming HTTP trailers already consumed"));
-      let out = res.and_then(|r| r.map_err(|e| map_wit_error_code(&e))).map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()));
-      self.trailers = Some(out.clone());
-      out
+      self.state.trailers(|fut| {
+        fut.subscribe().block();
+        let res = fut.get().ok_or_else(|| transport_err("incoming HTTP trailers not ready after block"))?.map_err(|()| transport_err("incoming HTTP trailers already consumed"));
+        res.and_then(|r| r.map_err(|e| map_wit_error_code(&e))).map(|f| f.map(|f| decode_headers(&f)).filter(|h| !h.is_empty()))
+      })
     }
   }
   impl Drop for IncomingBodyStream {
     fn drop(&mut self) {
-      if let Some(stream) = self.stream.take() {
-        drop(stream);
-      }
-      drop(self.future_trailers.take());
-      drop(self.body.take().map(types::IncomingBody::finish));
+      self.state.drop_with(types::IncomingBody::finish);
     }
   }
   fn map_write_stream_err(e: StreamError) -> HttpError {
