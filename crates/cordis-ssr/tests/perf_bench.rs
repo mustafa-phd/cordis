@@ -948,3 +948,83 @@ fn perf_bench_cordis_ssr_hot_paths() {
     black_box(is_safe_css(black_box(&css_style_block)));
   });
 }
+
+#[test]
+#[ignore]
+fn perf_bench_cordis_ssr_import_map() {
+  use cordis_ssr::{PostponedSlots, postpone, prerender, resume};
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+  let mut import_map = String::from(r#"{"imports":{"#);
+  for i in 0..50 {
+    if i > 0 {
+      import_map.push(',');
+    }
+    import_map.push_str(&format!(r#""@app/mod-{i:02}":"/assets/chunks/mod-{i:02}.abcdef012345.mjs""#));
+  }
+  import_map.push_str("}}");
+  let nonce = "dGVzdG5vbmNlMTIzNDU2Nzg";
+  let sync_opts = RenderOptions::new().with_nonce(nonce).with_import_map(import_map.clone());
+  let ooo_opts = RenderOptions::new().with_nonce(nonce).with_streaming_mode(StreamingMode::OutOfOrder).with_import_map(import_map.clone());
+
+  bench("render_sync_50kb_import_map_2kb", 400, || {
+    let page = make_sized_structured_doc(50);
+    let html = rt.block_on(render_to_string_with_options(page, &sync_opts)).expect("render");
+    black_box(html.len());
+  });
+
+  bench("render_sync_raw_50kb_import_map_2kb", 400, || {
+    let page = make_sized_raw_shell_doc(50);
+    let html = rt.block_on(render_to_string_with_options(page, &sync_opts)).expect("render");
+    black_box(html.len());
+  });
+
+  let make_ppr_or_live = |live: bool| {
+    let mut children = make_sized_body_nodes(50);
+    for i in 0..4 {
+      let fb = h("div").attr("class", "skel").text(format!("loading-{i}"));
+      if live {
+        children.push(suspense(fb, async move { h("section").attr("data-slot", format!("{i}")).text(format!("dynamic-{i}")) }));
+      } else {
+        children.push(postpone(format!("slot-{i}"), fb));
+      }
+    }
+    document(
+      "en",
+      h("head").child(charset("utf-8")).child(title("ImportMap Bench")).child(h("script").text("window.__APP__=1;")).child(h("link").attr("rel", "stylesheet").attr("href", "/app.css")),
+      h("body").child(h("main").children(children)),
+    )
+  };
+
+  bench("render_ooo_50kb_import_map_2kb", 400, || {
+    let page = make_ppr_or_live(true);
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async {
+      let mut s = render_stream_with_options(page, opts);
+      let mut bytes = 0usize;
+      while let Some(c) = s.next().await {
+        bytes += c.expect("chunk").len();
+      }
+      bytes
+    });
+    black_box(total);
+  });
+
+  let postponed = rt.block_on(prerender(make_ppr_or_live(false))).expect("prerender");
+  bench("ppr_resume_50kb_import_map_2kb", 500, || {
+    let mut slots = PostponedSlots::new();
+    for i in 0..4 {
+      slots = slots.insert(format!("slot-{i}"), async move { h("section").attr("data-slot", format!("{i}")).text(format!("dynamic-{i}")) });
+    }
+    let opts = ooo_opts.clone();
+    let total = rt.block_on(async {
+      let mut s = resume(&postponed, slots, opts);
+      let mut bytes = 0usize;
+      while let Some(c) = s.next().await {
+        bytes += c.expect("chunk").len();
+      }
+      bytes
+    });
+    black_box(total);
+  });
+}

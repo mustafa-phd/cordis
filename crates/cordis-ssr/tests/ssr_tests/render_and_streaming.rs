@@ -11516,3 +11516,107 @@ async fn import_map_emitted_in_head_before_module_scripts_and_islands() {
     assert!(saw_limit, "ppr({mode:?}) must enforce max_output_bytes for importmap");
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn import_map_preserves_charset_window_across_all_modes_and_edge_cases() {
+  // Build a >1 KiB import map so inserting it before <meta charset> would push charset past the 1024-byte prescan window.
+  let mut large_map = String::from(r#"{"imports":{"#);
+  for i in 0..32 {
+    if i > 0 {
+      large_map.push(',');
+    }
+    large_map.push_str(&format!(r#""@pkg/mod-{i:02}":"/assets/chunks/mod-{i:02}.1234567890abcdef.mjs""#));
+  }
+  large_map.push_str("}}");
+  assert!(large_map.len() > 1024);
+
+  let nonce = "charsetNonce1234";
+  let expected_tag = format!(r#"<script nonce="{nonce}" type="importmap">{large_map}</script>"#);
+  let make_opts = |mode: StreamingMode| RenderOptions::new().with_nonce(nonce).with_streaming_mode(mode).with_import_map(large_map.clone());
+  let assert_charset_before_map = |label: &str, html: &str, charset_tag: &str| {
+    let p_charset = html.find(charset_tag).unwrap_or_else(|| panic!("{label}: missing {charset_tag} in {html}"));
+    let p_map = html.find(&expected_tag).unwrap_or_else(|| panic!("{label}: missing importmap in {html}"));
+    let p_mod = html.find(r#"src="/assets/mod.mjs""#).unwrap_or_else(|| panic!("{label}: missing module script in {html}"));
+    let p_head_close = html.find("</head>").unwrap_or_else(|| panic!("{label}: missing </head> in {html}"));
+    assert!(p_charset + charset_tag.len() <= 1024, "{label}: charset pushed past 1024-byte prescan window");
+    assert_eq!(p_map, p_charset + charset_tag.len(), "{label}: importmap must immediately follow charset meta");
+    assert!(p_map < p_mod && p_mod < p_head_close, "{label}: importmap must precede module scripts and </head>");
+  };
+
+  let make_structured = |with_suspense: bool| {
+    let body_nodes: Vec<Html> = if with_suspense { vec![suspense("loading", async { h("p").text("done") })] } else { vec![h("p").text("sync")] };
+    doc([charset("utf-8"), h("title").text("Charset"), h("script").attr("type", "module").attr("src", "/assets/mod.mjs")], body_nodes)
+  };
+
+  // 1. Sync blocking
+  let sync_html = render_to_string_with_options(make_structured(false), &make_opts(StreamingMode::OutOfOrder)).await.expect("sync");
+  assert_charset_before_map("sync", &sync_html, r#"<meta charset="utf-8">"#);
+
+  // 2. OOO & InOrder streaming
+  for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+    let html = drain_to_string(render_stream_with_options(make_structured(true), make_opts(mode))).await;
+    assert_charset_before_map(&format!("stream({mode:?})"), &html, r#"<meta charset="utf-8">"#);
+  }
+
+  // 3. PPR resume (fresh, postcard round-trip, and signed round-trip) in both OOO and InOrder modes
+  let ppr_tree = doc([charset("utf-8"), h("script").attr("type", "module").attr("src", "/assets/mod.mjs")], [postpone("slot", "fb")]);
+  let state = prerender_with_options(ppr_tree, &no_nonce_opts()).await.expect("prerender");
+  let roundtrip = PostponedState::from_bytes(&state.to_bytes().expect("to_bytes")).expect("from_bytes");
+  let key = PprKey::from_bytes([7u8; 32]);
+  let ring = PprKeyRing::new(key.clone());
+  let signed = PostponedState::from_signed_bytes(&state.to_signed_bytes(&key).expect("to_signed"), &ring).expect("from_signed");
+  for (label, st) in [("ppr-fresh", &state), ("ppr-bytes", &roundtrip), ("ppr-signed", &signed)] {
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+      let html = drain_to_string(resume(st, slots, make_opts(mode))).await;
+      assert_charset_before_map(&format!("{label}({mode:?})"), &html, r#"<meta charset="utf-8">"#);
+    }
+  }
+  // PPR resume with NoncePolicy::PerRequest and missing nonce rejects import_map.
+  let no_nonce_ppr = RenderOptions::new().with_import_map(large_map.clone());
+  let slots = PostponedSlots::new().insert("slot", async { h("span").text("resumed") });
+  assert!(matches!(resume(&state, slots, no_nonce_ppr).next().await, Some(Err(_))));
+
+  // 4. Raw HTML shells with self-closing, mixed-case, http-equiv="Content-Type", and leading comments
+  for (label, meta_tag) in [
+    ("self-closing", r#"<meta charset="utf-8" />"#),
+    ("mixed-case", "<META CHARSET=utf-8>"),
+    ("http-equiv", r#"<meta http-equiv="Content-Type" content="text/html; charset=utf-8">"#),
+    ("comment-before-meta", r#"<!-- enc --><meta charset="utf-8">"#),
+  ] {
+    let raw_doc = raw(format!(r#"<!doctype html><html><head>{meta_tag}<script type="module" src="/assets/mod.mjs"></script></head><body>ok</body></html>"#));
+    let html = render_to_string_with_options(raw_doc, &make_opts(StreamingMode::OutOfOrder)).await.expect(label);
+    assert_charset_before_map(label, &html, meta_tag);
+  }
+
+  // 5. Raw empty <head></head> with hoisted <meta charset> and hoisted module script
+  let hoisted_raw = fragment([raw("<!doctype html><html><head></head><body>"), head([charset("utf-8"), h("script").attr("type", "module").attr("src", "/assets/mod.mjs")]), raw("ok</body></html>")]);
+  let hoisted_html = render_to_string_with_options(hoisted_raw, &make_opts(StreamingMode::OutOfOrder)).await.expect("hoisted_raw");
+  assert_charset_before_map("hoisted_raw", &hoisted_html, r#"<meta charset="utf-8">"#);
+
+  // 6. No-<head> fallbacks: before </head>, before first <script>, after <!doctype>, and empty InOrder flush
+  let plain_tag = format!(r#"<script type="importmap">{large_map}</script>"#);
+  let plain_opts = no_nonce_opts().with_import_map(large_map.clone());
+
+  let close_head_only = render_to_string_with_options(raw("<!doctype html><html></head><body>ok</body></html>"), &plain_opts).await.expect("close_head_only");
+  assert_eq!(close_head_only.find(&plain_tag), Some(close_head_only.find("</head>").unwrap() - plain_tag.len()));
+
+  let script_no_head = render_to_string_with_options(raw(r#"<meta charset="utf-8"><script type="module" src="/assets/mod.mjs"></script>"#), &plain_opts).await.expect("script_no_head");
+  assert!(script_no_head.starts_with(&format!(r#"<meta charset="utf-8">{plain_tag}<script type="module""#)), "unexpected script_no_head: {script_no_head}");
+
+  let doctype_only = render_to_string_with_options(raw("<!doctype html><p>hi</p>"), &plain_opts).await.expect("doctype_only");
+  assert!(doctype_only.starts_with(&format!("<!doctype html>{plain_tag}<p>hi</p>")), "unexpected doctype_only: {doctype_only}");
+
+  let empty_in_order = drain_to_string(render_stream_with_options(Html::Empty, plain_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
+  assert_eq!(empty_in_order, plain_tag);
+
+  // 7. Additional JSON object validation edge cases (complex valid objects + lone surrogates in keys)
+  let complex_valid = r#"  {"imports":{"a":"/a.mjs"},"scopes":{"/x/":{"b":[1,-2,3.5,true,false,null,{"k":"\uD83D\uDE00"}]}}}  "#;
+  let ok_complex = render_to_string_with_options(body_doc([h("p").text("ok")]), &no_nonce_opts().with_import_map(complex_valid)).await.expect("complex valid");
+  assert!(ok_complex.contains(r#"<script type="importmap">{"imports":{"a":"/a.mjs"},"scopes":{"/x/":{"b":[1,-2,3.5,true,false,null,{"k":"\uD83D\uDE00"}]}}}</script>"#));
+
+  for bad in [r#"{"\uD800":"v"}"#, r#"{"a":[1, "\uDC00"]}"#, r#"{"a":1} trailing"#] {
+    assert!(render_to_string_with_options(body_doc([h("p").text("x")]), &no_nonce_opts().with_import_map(bad)).await.is_err(), "must reject {bad}");
+  }
+}

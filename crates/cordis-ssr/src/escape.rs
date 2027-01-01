@@ -407,11 +407,10 @@ fn push_script_json_esc(s: &str, b: &[u8], pos: usize, last: &mut usize, o: &mut
   *last = pos + step;
 }
 #[inline(never)]
-fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
+fn write_escaped_script_json_from(s: &str, p: usize, o: &mut String) {
   let b = s.as_bytes();
-  let mut o = String::with_capacity(b.len().saturating_add(b.len().max(32)));
   let mut last = 0usize;
-  push_script_json_esc(s, b, p, &mut last, &mut o);
+  push_script_json_esc(s, b, p, &mut last, o);
   let (chunks, rem) = b[last..].as_chunks::<8>();
   let mut base = last;
   for chunk in chunks {
@@ -420,17 +419,16 @@ fn escape_script_json_from(s: &str, p: usize) -> Cow<'_, str> {
     while m != 0 {
       let pos = base + first_mask_offset(m);
       m &= m - 1;
-      push_script_json_esc(s, b, pos, &mut last, &mut o);
+      push_script_json_esc(s, b, pos, &mut last, o);
     }
     base += 8;
   }
   for (j, &c) in rem.iter().enumerate() {
     if matches!(c, b'&' | b'<' | b'>' | 0xE2) {
-      push_script_json_esc(s, b, base + j, &mut last, &mut o);
+      push_script_json_esc(s, b, base + j, &mut last, o);
     }
   }
   o.push_str(&s[last..]);
-  Cow::Owned(o)
 }
 #[inline(always)]
 fn find_script_json_swar(b: &[u8]) -> Option<usize> {
@@ -455,17 +453,36 @@ fn find_script_json_swar(b: &[u8]) -> Option<usize> {
   }
   None
 }
-pub fn escape_script_json(s: &str) -> Cow<'_, str> {
-  let b = s.as_bytes();
-  let first = if b.len() < 64 {
+#[inline(always)]
+fn find_script_json_escape(b: &[u8]) -> Option<usize> {
+  if b.len() < 64 {
     find_script_json_swar(b)
   } else {
     match memchr3(b'&', b'<', b'>', b) {
       None => memchr(0xE2, b).and_then(|rel| find_ls_or_ps_from(b, rel, b.len())),
       Some(p1) => Some(memchr(0xE2, &b[..p1]).and_then(|rel| find_ls_or_ps_from(b, rel, p1)).unwrap_or(p1)),
     }
-  };
-  first.map_or(Cow::Borrowed(s), |p| escape_script_json_from(s, p))
+  }
+}
+#[inline]
+pub(crate) fn write_escaped_script_json(s: &str, o: &mut String) {
+  match find_script_json_escape(s.as_bytes()) {
+    None => o.push_str(s),
+    Some(p) => {
+      o.reserve(s.len().saturating_add(16));
+      write_escaped_script_json_from(s, p, o);
+    }
+  }
+}
+pub fn escape_script_json(s: &str) -> Cow<'_, str> {
+  match find_script_json_escape(s.as_bytes()) {
+    None => Cow::Borrowed(s),
+    Some(p) => {
+      let mut o = String::with_capacity(s.len().saturating_add(s.len().max(32)));
+      write_escaped_script_json_from(s, p, &mut o);
+      Cow::Owned(o)
+    }
+  }
 }
 fn write_rep(s: &str, mut p: usize, o: &mut String, find: fn(&str, usize) -> Option<usize>, rep: &str, step: usize) {
   o.reserve(s.len().saturating_add(8));
