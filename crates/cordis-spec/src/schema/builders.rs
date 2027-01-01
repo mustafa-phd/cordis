@@ -299,7 +299,7 @@ impl SchemaType {
     self.min_len(1)
   }
   pub fn coerce(mut self) -> Self {
-    if matches!(self.kind, SchemaKind::Boolean | SchemaKind::Integer { .. } | SchemaKind::Number { .. } | SchemaKind::String { .. }) {
+    if self.kind.is_coercible() {
       self.compiled.take();
       self.coerce = true;
     }

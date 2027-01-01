@@ -423,7 +423,7 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64
   let Some(im) = mult.int_mult else { return Err(err_plain::<SILENT>(SchemaErrorCode::InvalidSchema, || format!("invalid multipleOf {}: expected positive finite number", mult.step))) };
   match *val {
     ConfigValue::Int(i) if !im.matches(i) => Some(i.to_string()),
-    ConfigValue::Float(f) if f.is_finite() && !mult.matches_f64(f) => Some(f.to_string()),
+    ConfigValue::Float(f) if !mult.matches_f64(f) => Some(f.to_string()),
     _ => None,
   }
   .map_or(Ok(()), |s| Err(err_plain::<SILENT>(SchemaErrorCode::MultipleOf, || format!("{s} is not a multiple of {}", mult.step))))

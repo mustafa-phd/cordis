@@ -134,7 +134,17 @@ impl CompiledSchema {
       },
       CompiledNode::Union(uid) => self.variant_slice(self.unions[uid as usize].variants).iter().fold(0u8, |a, &(v, _)| a | masks[v as usize]),
       CompiledNode::AllOf(vspan) => {
-        let (kind, fatal) = self.variant_slice(vspan).iter().fold((63u8, 0u8), |(k, f), &(v, _)| (k & masks[v as usize], f | (masks[v as usize] & MASK_FATAL)));
+        let (mut kind, mut fatal, mut transformed) = (63u8, 0u8, false);
+        for &(v, _) in self.variant_slice(vspan) {
+          let m = masks[v as usize];
+          fatal |= m & MASK_FATAL;
+          if !transformed {
+            kind &= m;
+            if (self.node_flags[v as usize] & FLAG_TRANSFORM) != 0 {
+              transformed = true;
+            }
+          }
+        }
         kind | fatal
       }
       CompiledNode::Const(ci) => 1u8 << self.vals[ci as usize].kind_idx(),
@@ -584,7 +594,7 @@ impl CompiledSchema {
         (CompiledNode::Pipe(pid), f_flags | t_flags)
       }
     };
-    if coerce && matches!(schema.kind(), SchemaKind::Boolean | SchemaKind::Number { .. } | SchemaKind::Integer { .. } | SchemaKind::String { .. }) {
+    if coerce && schema.kind().is_coercible() {
       let inner_idx = (self.nodes.len() < MAX_SCHEMA_NODES).then(|| self.alloc_node())?;
       (self.node_names[inner_idx as usize], self.nodes[inner_idx as usize], self.node_flags[inner_idx as usize]) = (schema.name(), node, flags);
       let cflags = flags | FLAG_TRANSFORM;
