@@ -3256,3 +3256,96 @@ fn wasi_blobstore_fs_clear_concurrent_with_writes_preserves_exact_quotas() {
   assert_eq!(backend.total_bytes(), 0);
   assert_eq!(backend.total_objects(), 0);
 }
+
+#[test]
+fn memory_blob_delete_and_recreate_with_open_write_stream_preserves_quotas() {
+  let quotas =
+    BlobQuotaConfig { max_containers: 4, max_objects_per_container: 8, max_total_objects: 8, max_object_bytes: 256, max_container_bytes: 128, max_total_bytes: 256, max_in_flight_streams: 2 };
+  let backend = MemoryBlobBackend::with_quotas(quotas);
+
+  // 1. Stale stream finish after delete + recreate must fail without committing or mutating recreated container.
+  backend.create_container("reused").expect("create reused");
+  let mut stale = backend.begin_write("reused", "stale.txt").expect("begin stale");
+  stale.write_chunk(&[b's'; 64]).expect("write stale");
+  backend.delete_container("reused").expect("delete reused");
+  backend.create_container("reused").expect("recreate reused");
+
+  let mut live = backend.begin_write("reused", "fresh.txt").expect("begin live");
+  live.write_chunk(b"ok").expect("write live");
+  live.finish().expect("finish live");
+
+  let chunk_err = stale.write_chunk(b"x").expect_err("stale write_chunk must fail against recreated container");
+  assert!(chunk_err.contains("does not exist"), "unexpected stale write_chunk error: {chunk_err}");
+  let fin_err = stale.finish().expect_err("stale finish must fail against recreated container");
+  assert!(fin_err.contains("does not exist"), "unexpected stale finish error: {fin_err}");
+  assert_eq!(backend.list_objects("reused").expect("list reused"), vec!["fresh.txt".to_owned()]);
+  assert!(!backend.has_object("reused", "stale.txt").expect("has stale"));
+  assert_eq!(backend.total_objects(), 1);
+  assert_eq!(backend.total_bytes(), 2);
+
+  // 2. Dropping a stale stream after delete + recreate must not decrement the recreated container's in_flight_bytes.
+  let mut stale_drop = backend.begin_write("reused", "drop.txt").expect("begin stale_drop");
+  stale_drop.write_chunk(&[b'a'; 100]).expect("write stale_drop");
+  backend.delete_container("reused").expect("delete reused 2");
+  backend.create_container("reused").expect("recreate reused 2");
+
+  let mut live2 = backend.begin_write("reused", "live2.txt").expect("begin live2");
+  live2.write_chunk(&[b'y'; 100]).expect("write live2");
+  drop(stale_drop);
+
+  // Remaining container quota for live2 is 28 bytes (128 - 100); exceeding 128 must fail immediately.
+  let over_err = live2.write_chunk(&[b'z'; 29]).expect_err("dropping stale stream must not grant extra container quota");
+  assert!(over_err.contains("byte quota"), "unexpected quota error: {over_err}");
+  live2.write_chunk(&[b'z'; 28]).expect("write remaining 28 bytes up to 128");
+  live2.finish().expect("finish live2");
+  assert_eq!(backend.total_bytes(), 128);
+  assert_eq!(backend.total_objects(), 1);
+
+  // 3. Global in-flight stream and byte counters must be fully released (2 streams and 128 more bytes fit in 256 total).
+  backend.create_container("other").expect("create other");
+  let mut w1 = backend.begin_write("other", "a.bin").expect("begin w1");
+  let mut w2 = backend.begin_write("other", "b.bin").expect("begin w2");
+  w1.write_chunk(&[b'1'; 64]).expect("write w1");
+  w2.write_chunk(&[b'2'; 64]).expect("write w2");
+  w1.finish().expect("finish w1");
+  w2.finish().expect("finish w2");
+  assert_eq!(backend.total_bytes(), 256);
+  assert_eq!(backend.total_objects(), 3);
+}
+
+#[test]
+fn fs_blob_write_chunk_queries_live_target_size_after_delete_and_refill() {
+  let tmp = TempDir::new("cordis-blob-fs-live-overwrite-quota");
+  let quotas = BlobQuotaConfig::default().with_max_object_bytes(128).with_max_container_bytes(128).with_max_total_bytes(256);
+  let backend = FsBlobBackend::open_with_quotas(tmp.path(), quotas).expect("open FsBlobBackend");
+  backend.create_container("c").expect("create c");
+
+  // Fill container to full 128-byte quota with target.bin.
+  let mut init = backend.begin_write("c", "target.bin").expect("begin init");
+  init.write_chunk(&[b'a'; 128]).expect("write init");
+  init.finish().expect("finish init");
+
+  // Open an overwrite stream on target.bin, then delete target.bin and refill the container with filler.bin.
+  let mut overwrite = backend.begin_write("c", "target.bin").expect("begin overwrite");
+  backend.delete_object("c", "target.bin").expect("delete target.bin");
+  let mut filler = backend.begin_write("c", "filler.bin").expect("begin filler");
+  filler.write_chunk(&[b'b'; 128]).expect("write filler");
+  filler.finish().expect("finish filler");
+
+  // write_chunk must re-stat target.bin (now absent) and reject immediately without staging bytes on disk.
+  let err = overwrite.write_chunk(&[b'c'; 64]).expect_err("write_chunk must reject when overwrite target was deleted and quota refilled");
+  assert!(err.contains("byte quota"), "expected container byte quota error, got: {err}");
+
+  let mut temp_bytes = 0u64;
+  for entry in std::fs::read_dir(tmp.path().join("c")).expect("read_dir c") {
+    let entry = entry.expect("dir entry");
+    if entry.file_name().to_str().is_some_and(|n| n.starts_with(".cordis-blob-tmp-")) {
+      temp_bytes += entry.metadata().expect("temp metadata").len();
+    }
+  }
+  assert_eq!(temp_bytes, 0, "rejected write_chunk must not stage bytes on disk");
+
+  drop(overwrite);
+  assert_eq!(backend.total_bytes(), 128);
+  assert_eq!(backend.total_objects(), 1);
+}

@@ -315,7 +315,6 @@ struct FsBlobWriteStream {
   file: Option<std::fs::File>,
   written: u64,
   reserved_bytes: u64,
-  existing_len: Option<u64>,
   quotas: BlobQuotaConfig,
   quota_state: Arc<Mutex<FsQuotaState>>,
   active: bool,
@@ -345,7 +344,9 @@ impl BlobWriteStream for FsBlobWriteStream {
     let next_written = self.written.checked_add(delta).ok_or_else(|| "blob object size overflow".to_owned())?;
     {
       let mut qs = lock(&self.quota_state);
-      qs.reserve_in_flight(&self.quotas, (&self.container, self.container_generation), &self.object, self.existing_len, next_written, delta)?;
+      qs.container_with_gen(&self.container, self.container_generation)?;
+      let current_existing = stat_regular_object_opt(&self.container_dir, &self.container, &self.object)?;
+      qs.reserve_in_flight(&self.quotas, (&self.container, self.container_generation), &self.object, current_existing, next_written, delta)?;
       self.reserved_bytes = self.reserved_bytes.saturating_add(delta);
     }
     let file = match self.file.as_mut() {
@@ -514,8 +515,7 @@ impl BlobBackend for FsBlobBackend {
     }
     let cdir = open_container_dir(&self.root, container)?;
     let container_generation = qs.container(container)?.generation;
-    let existing_len = stat_regular_object_opt(&cdir, container, object)?;
-    qs.check_put(&self.quotas, (container, container_generation), object, existing_len, 0)?;
+    qs.check_put(&self.quotas, (container, container_generation), object, stat_regular_object_opt(&cdir, container, object)?, 0)?;
     let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
     let temp_name = format!("{TEMP_PREFIX}{}-{seq}", std::process::id());
     let file = open_file_nofollow_in_dir(&cdir, Path::new(&temp_name), SafeOpenOptions::write_create_new()).map_err(|e| format!("failed to create blob temp file in \"{container}\": {e}"))?;
@@ -530,7 +530,6 @@ impl BlobBackend for FsBlobBackend {
       file: Some(file),
       written: 0,
       reserved_bytes: 0,
-      existing_len,
       quotas: self.quotas,
       quota_state: Arc::clone(&self.quota_state),
       active: true,
