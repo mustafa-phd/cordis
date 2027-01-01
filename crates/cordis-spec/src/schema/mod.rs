@@ -199,6 +199,11 @@ pub enum SchemaKind {
     to: Box<SchemaType>,
   },
   Null,
+  DiscriminatedUnion {
+    discriminator: String,
+    #[serde(with = "guarded")]
+    variants: Vec<SchemaType>,
+  },
 }
 impl SchemaKind {
   pub(crate) const fn is_coercible(&self) -> bool {

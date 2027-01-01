@@ -9,6 +9,7 @@ mod eventbus_perf_and_inject;
 mod events;
 mod introspection_and_perf;
 mod lifecycle;
+mod lifecycle_scopes_tests;
 mod primitives;
 mod regressions;
 mod security;

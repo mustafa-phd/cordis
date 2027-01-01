@@ -115,6 +115,7 @@ pub(super) fn release_combined_lease_backrefs(backrefs: CombinedLeaseBackrefs) {
 }
 
 pub(super) struct DisposedCleanup {
+  pub(super) old_state: FiberState,
   pub(super) base_ctx: Option<Context>,
   pub(super) declared_provisions: Vec<String>,
   pub(super) runtime_id: Option<u64>,

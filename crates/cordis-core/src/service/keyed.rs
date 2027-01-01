@@ -208,19 +208,20 @@ impl Context {
   ) -> Result<Disposable, CoreError> {
     self.provide_keyed_inner::<S>(key, MultiSource::Async(lifetime, box_async_factory(factory)), ServiceVisibility::Public)
   }
-  pub fn service_keyed<S: Service>(&self, key: &str) -> Result<Scoped<S>, CoreError> {
+  fn load_keyed_entry<S: Service>(&self, key: &str) -> Result<KeyedEntry, CoreError> {
     let miss = || CoreError::NotProvided(format!("{}[{key}]", S::NAME));
     let bucket = self.load_keyed_bucket::<S>()?.ok_or_else(miss)?;
-    let entry = bucket.entries.get(key).filter(|e| self.keyed_entry_visible::<S>(e)).ok_or_else(miss)?;
+    bucket.entries.get(key).filter(|e| self.keyed_entry_visible::<S>(e)).cloned().ok_or_else(miss)
+  }
+  pub fn service_keyed<S: Service>(&self, key: &str) -> Result<Scoped<S>, CoreError> {
+    let entry = self.load_keyed_entry::<S>(key)?;
     let val = entry.slot.materialize_sync(S::NAME, self, &self.inner.root.services)?;
-    self.finish_keyed_val::<S>(key, entry, val)
+    self.finish_keyed_val::<S>(key, &entry, val)
   }
   pub async fn service_keyed_async<S: Service>(&self, key: &str) -> Result<Scoped<S>, CoreError> {
-    let miss = || CoreError::NotProvided(format!("{}[{key}]", S::NAME));
-    let bucket = self.load_keyed_bucket::<S>()?.ok_or_else(miss)?;
-    let entry = bucket.entries.get(key).filter(|e| self.keyed_entry_visible::<S>(e)).ok_or_else(miss)?;
+    let entry = self.load_keyed_entry::<S>(key)?;
     let val = entry.slot.materialize_async(S::NAME, self, &self.inner.root.services).await?;
-    self.finish_keyed_val::<S>(key, entry, val)
+    self.finish_keyed_val::<S>(key, &entry, val)
   }
   #[inline]
   pub fn service_locator<S: Service>(&self) -> ServiceLocator<S> {

@@ -4,8 +4,9 @@ use super::{
   registry::{
     BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK,
     SVC_TLS_SETS, SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, binding_visible_to, empty_hop_checks,
-    provider_visible_to, svc_tls_set,
+    entry_visible_to, provider_visible_to, svc_tls_set,
   },
+  typed_check_if_match,
 };
 use crate::{
   context::Context,
@@ -116,45 +117,54 @@ impl ServiceRegistryInner {
   }
   #[cold]
   #[inline(never)]
-  fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
+  fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64, extra_check: Option<ValueCheckFn>) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
     let realm = ctx.realm_id(name);
     let si = self.shard_idx(name_hash, realm);
     if !self.has_shard_overrides(si) {
       return None;
     }
-    let ov = self.lookup_override_in_realm(ctx, name, si, realm, OverrideMode::Normal)?;
     if let Err(e) = Self::prepare_slot_lookup(ctx, name, name_hash) {
       return Some(Err(e));
     }
-    Some(Ok(ov))
+    self.lookup_override_in_realm(ctx, name, si, realm, OverrideMode::Normal, extra_check).map(Ok)
+  }
+  #[inline]
+  fn try_seeded_or_override<T: Any + Send + Sync + 'static, R>(
+    &self, ctx: &Context, name: &str, name_hash: u64, extra_check: Option<ValueCheckFn>, f: impl FnOnce(&AnyArc, &T) -> R,
+  ) -> Option<Result<R, CoreError>> {
+    if ctx.has_scoped_seeds()
+      && let Some(res) = Self::lookup_seeded_checked(ctx, name, name_hash)
+    {
+      return Some(res.and_then(|(val, chk)| Self::check_and_apply(ctx, name, &val, chk, f)));
+    }
+    if self.has_any_overrides()
+      && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash, extra_check)
+    {
+      return Some(ov.and_then(|ov| Self::check_and_apply(ctx, name, &ov.value, None, f)));
+    }
+    None
   }
   #[cold]
   #[inline(never)]
   pub(super) fn checked_resolve_hashed<T: Any + Send + Sync + 'static, R>(
-    &self, ctx: &Context, name: &str, name_hash: u64, typed: Option<TypeId>, make_lease: Option<MakeLeaseFn>, f: impl FnOnce(&AnyArc, &T) -> R,
+    &self, ctx: &Context, (name, name_hash): (&str, u64), (typed, make_lease, extra_check): (Option<TypeId>, Option<MakeLeaseFn>, Option<ValueCheckFn>), f: impl FnOnce(&AnyArc, &T) -> R,
   ) -> Result<R, CoreError> {
-    if ctx.has_scoped_seeds()
-      && let Some(res) = Self::lookup_seeded_checked(ctx, name, name_hash)
-    {
-      let (val, chk) = res?;
-      return Self::check_and_apply(ctx, name, &val, chk, f);
+    let mut f = Some(f);
+    if let Some(res) = self.try_seeded_or_override::<T, R>(ctx, name, name_hash, extra_check, |v, s| (f.take().expect("closure available"))(v, s)) {
+      return res;
     }
-    if self.has_any_overrides()
-      && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
-    {
-      let ov = ov?;
-      return Self::check_and_apply(ctx, name, &ov.value, None, f);
-    }
-    self.resolve_slot_hashed(ctx, name, name_hash, typed, make_lease, |val, chk| Self::check_and_apply(ctx, name, val, chk, f))
+    self.resolve_slot_hashed(ctx, name, name_hash, typed, make_lease, |val, chk| Self::check_and_apply(ctx, name, val, chk, f.take().expect("closure available")))
   }
   pub(super) fn resolve_named_scoped<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
-    self.checked_resolve_hashed::<S, _>(ctx, name, name_hash, None, None, |v, _| Self::to_scoped::<S>(ctx, name, v))?
+    self.checked_resolve_hashed::<S, _>(ctx, (name, name_hash), (None, None, None), |v, _| Self::to_scoped::<S>(ctx, name, v))?
   }
   #[cold]
   #[inline(never)]
   fn resolve_typed_slow<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    self
-      .checked_resolve_hashed::<S, _>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>), |v, _| Self::to_scoped::<S>(ctx, S::NAME, v))?
+    let extra = S::HAS_CHECK.then_some(typed_check_if_match::<S> as ValueCheckFn);
+    self.checked_resolve_hashed::<S, _>(ctx, (S::NAME, const { hash_str_const(S::NAME) }), (Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>), extra), |v, _| {
+      Self::to_scoped::<S>(ctx, S::NAME, v)
+    })?
   }
   fn materialize_data(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
@@ -180,7 +190,7 @@ impl ServiceRegistryInner {
     let si = self.shard_idx(hash_str_const(name), realm);
     let override_mode = OverrideMode::StrictAncestor { require_ready: strict };
     if self.has_shard_overrides(si)
-      && let Some(ov) = self.lookup_override_in_realm(check_ctx, name, si, realm, override_mode)
+      && let Some(ov) = self.lookup_override_in_realm(check_ctx, name, si, realm, override_mode, None)
     {
       return Some(BindingChain::single(ov.binding));
     }
@@ -221,11 +231,15 @@ impl ServiceRegistryInner {
     }
   }
   #[inline(always)]
+  fn typed_entry_fast_visible<S: Service>(e: &TypedEntry, ctx: &Context) -> bool {
+    !e.binding.is_closing()
+      && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
+      && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)))
+  }
+  #[inline(always)]
   fn lookup_typed_bucket<S: Service, R, F: FnOnce(&AnyArc, &S) -> R>(&self, ctx: &Context, si: usize, realm: RealmId, f: F) -> Result<R, F> {
     self.with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, f, |e, _, f| {
-      if !e.binding.is_closing()
-        && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
-        && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)))
+      if Self::typed_entry_fast_visible::<S>(e, ctx)
         && let Some(svc) = e.value.downcast_ref::<S>()
       {
         return Ok(f(&e.value, svc));
@@ -236,15 +250,7 @@ impl ServiceRegistryInner {
   #[inline(always)]
   fn lookup_typed_bucket_leased<S: Service>(&self, ctx: &Context, si: usize, realm: RealmId, shard: usize) -> Option<Arc<CachePadded<Arc<S>>>> {
     self
-      .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| {
-        Ok(
-          (!e.binding.is_closing()
-            && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx)
-            && (!S::HAS_CHECK || e.check.is_none() || e.value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))))
-          .then(|| e.lease_for::<S>(shard).map(Arc::clone))
-          .flatten(),
-        )
-      })
+      .with_typed_entry::<false, _, _>(si, TypeId::of::<S>(), realm, (), |e, _, ()| Ok(Self::typed_entry_fast_visible::<S>(e, ctx).then(|| e.lease_for::<S>(shard).map(Arc::clone)).flatten()))
       .ok()
       .flatten()
   }
@@ -259,7 +265,8 @@ impl ServiceRegistryInner {
         Err(orig) => f = orig,
       }
     }
-    self.checked_resolve_hashed::<S, R>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), None, f)
+    let extra = S::HAS_CHECK.then_some(typed_check_if_match::<S> as ValueCheckFn);
+    self.checked_resolve_hashed::<S, R>(ctx, (S::NAME, const { hash_str_const(S::NAME) }), (Some(TypeId::of::<S>()), None, extra), f)
   }
   #[inline(always)]
   fn to_scoped<T: Any + Send + Sync + 'static>(ctx: &Context, name: &str, v: &AnyArc) -> Result<Scoped<T>, CoreError> {
@@ -353,7 +360,7 @@ impl ServiceRegistryInner {
       return Ok(scoped);
     }
     if self.has_any_overrides()
-      && let Some(ov) = self.lookup_override_checked(ctx, S::NAME, const { hash_str_const(S::NAME) })
+      && let Some(ov) = self.lookup_override_checked(ctx, S::NAME, const { hash_str_const(S::NAME) }, S::HAS_CHECK.then_some(typed_check_if_match::<S> as ValueCheckFn))
     {
       let ov = ov?;
       return Self::to_scoped::<S>(ctx, S::NAME, &ov.value);
@@ -361,17 +368,8 @@ impl ServiceRegistryInner {
     self.resolve_slot_hashed_async::<S>(ctx, S::NAME, const { hash_str_const(S::NAME) }, Some(TypeId::of::<S>()), Some(TypedEntry::weak_lease_for::<S>)).await
   }
   pub(super) async fn resolve_named_scoped_async<S: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, name_hash: u64) -> Result<Scoped<S>, CoreError> {
-    if ctx.has_scoped_seeds()
-      && let Some(res) = Self::lookup_seeded_checked(ctx, name, name_hash)
-    {
-      let (val, chk) = res?;
-      return Self::check_and_apply::<S, _>(ctx, name, &val, chk, |v, _| Self::to_scoped::<S>(ctx, name, v))?;
-    }
-    if self.has_any_overrides()
-      && let Some(ov) = self.lookup_override_checked(ctx, name, name_hash)
-    {
-      let ov = ov?;
-      return Self::to_scoped::<S>(ctx, name, &ov.value);
+    if let Some(res) = self.try_seeded_or_override::<S, _>(ctx, name, name_hash, None, |v, _| Self::to_scoped::<S>(ctx, name, v)) {
+      return res?;
     }
     self.resolve_slot_hashed_async::<S>(ctx, name, name_hash, None, None).await
   }
@@ -513,10 +511,10 @@ impl ServiceRegistryInner {
     let allow_cache = !self.has_shard_overrides(si);
     self
       .with_typed_entry::<true, _, _>(si, tid, l.realm, (), |e, ver, ()| {
-        if e.binding.is_closing() || !provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
+        if !entry_visible_to(e.provider_is_root, e.visibility, &e.provider, &e.binding, ctx) {
           return Ok(None);
         }
-        if allow_cache {
+        if allow_cache && !e.binding.is_closing() && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
           let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
           let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver && !self.has_shard_overrides(si))
             .then(|| {

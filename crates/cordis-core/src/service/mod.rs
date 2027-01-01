@@ -40,6 +40,9 @@ macro_rules! impl_service {
 pub(crate) fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
   value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
 }
+pub(crate) fn typed_check_if_match<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
+  value.downcast_ref::<S>().is_none_or(|s| s.check(ctx))
+}
 #[inline(always)]
 pub(crate) fn resolve_intercept_internal<S: Service + ?Sized>(svc: &S, use_site: &Context, caller: Option<&Context>) -> S::Metadata {
   let target = caller.unwrap_or(use_site);
@@ -184,6 +187,14 @@ pub struct ServiceChangePayload {
   pub realm: RealmId,
 }
 crate::event_key!(pub ServiceEvent => "service", ServiceChangePayload);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalServicePayload {
+  pub name: String,
+  pub realm: RealmId,
+  pub ready: bool,
+}
+crate::event_key!(pub InternalServiceEvent => "internal/service", InternalServicePayload);
 
 #[derive(Clone, Copy)]
 pub(crate) struct BindingKeyInfo<'a> {

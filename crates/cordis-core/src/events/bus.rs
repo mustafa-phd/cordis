@@ -35,7 +35,7 @@ pub(crate) struct EventBus {
   pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
   pub(super) wild_cache_mask: AtomicU64,
   pub(super) meta_counts: [CachePadded<AtomicUsize>; 2],
-  pub(super) live_hooks: CachePadded<AtomicUsize>,
+  pub(crate) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
   pub(super) max_listeners_gen: AtomicU64,
   pub(super) max_listeners_hook: ArcSwapOption<MaxListenersHook>,
@@ -128,6 +128,35 @@ impl EventBus {
   #[inline(always)]
   pub(super) fn has_meta_targets(&self, idx: usize) -> bool {
     self.meta_counts[idx].load(Ordering::Acquire) != 0
+  }
+  #[inline(always)]
+  pub(crate) fn emit_exact_only_with<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, emitter: &IdPath, make_payload: impl FnOnce() -> E::Payload) {
+    if self.live_hooks.load(Ordering::Acquire) == 0 {
+      return;
+    }
+    let Some(snap) = self.shard_hashed(const { hash_str_const(E::NAME) }).load_topic_snap(E::NAME) else {
+      return;
+    };
+    if snap.entries.is_empty() {
+      return;
+    }
+    self.emit_exact_only_slow::<E>(scope, emitter, &snap.entries, make_payload());
+  }
+  #[cold]
+  #[inline(never)]
+  fn emit_exact_only_slow<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, emitter: &IdPath, entries: &[Arc<HookEntry>], payload: E::Payload) {
+    let Some(_depth) = SyncDepthGuard::enter() else {
+      return;
+    };
+    let mut p = &payload;
+    let eligible = |h: &HookEntry, p: &&E::Payload| h.check_eligible_for(scope, *p);
+    let dispatch = |h: &HookEntry, wild: Option<&WildcardFn>, p: &mut &E::Payload, _: &mut EventControl| Self::dispatch_sync::<E>(h, wild, *p);
+    if self.is_traced() {
+      let pair = self.run_sync_entries_with::<true, E, _>((Some(entries), EventListenerKind::Sync, scope), &mut p, eligible, |_| true, dispatch);
+      _ = self.finish_traced_opt(scope, emitter, pair);
+    } else {
+      _ = self.run_sync_entries_with::<false, E, _>((Some(entries), EventListenerKind::Sync, scope), &mut p, eligible, |_| true, dispatch);
+    }
   }
   #[inline(always)]
   pub(super) fn emit_meta_event<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry) {

@@ -16,6 +16,32 @@ fn tag_of(f: &Field) -> Option<&str> {
     _ => None,
   })?
 }
+fn validate_discriminated_tag<'a>(discriminator: &'a str, variants: &'a [SchemaType]) -> Result<DetectedTag<'a>, String> {
+  if discriminator.is_empty() {
+    return Err("discriminated union discriminator field must not be empty".to_owned());
+  }
+  if variants.is_empty() {
+    return Err("discriminated union must have at least one variant".to_owned());
+  }
+  let seed = hash_seed();
+  let mut tags = Vec::with_capacity(variants.len());
+  let mut table = SlotTable::with_capacity(variants.len());
+  for (i, var) in variants.iter().enumerate() {
+    let SchemaKind::Object { fields, .. } = var.kind() else {
+      return Err(format!("discriminated union variant {i} must be an object schema"));
+    };
+    let Some(tag) = fields.get(discriminator).and_then(tag_of) else {
+      return Err(format!("discriminated union variant {i} must declare required string literal field \"{discriminator}\""));
+    };
+    let h = hash_str_with_seed(tag, seed);
+    let Err(pos) = table.lookup_or_empty(h, |idx| tags[idx] == tag) else {
+      return Err(format!("discriminated union has duplicate discriminator value \"{tag}\""));
+    };
+    table.set_slot(pos, h, tags.len());
+    tags.push(tag);
+  }
+  Ok((discriminator, hash_str_with_seed(discriminator, seed), tags, Some((seed, table))))
+}
 fn detect_tag(variants: &[SchemaType]) -> Option<DetectedTag<'_>> {
   let SchemaKind::Object { fields: first, .. } = (variants.len() >= 2).then(|| variants.first()).flatten()?.kind() else { return None };
   let seed = hash_seed();
@@ -159,6 +185,7 @@ impl CompiledSchema {
         (((im & tm) | em) & 63) | ((im | tm | em) & MASK_FATAL)
       }
       CompiledNode::Not(inner) => 63 | (masks[inner as usize] & MASK_FATAL),
+      CompiledNode::InvalidSchema(_) => 63,
       CompiledNode::UnresolvedRef(_) | CompiledNode::Limit(_) => 63 | MASK_FATAL,
     }
   }
@@ -537,29 +564,24 @@ impl CompiledSchema {
           self.objects.reserve(variants.len());
         }
         let (vspan, any_flags) = self.compile_variants(variants, depth + 1, fm, defs, hr)?;
-        let tag_idx = detected.map_or(NO_IDX, |(f, h, tags, l)| {
-          let fi_start = self.tag_field_indices.len() as u32;
-          self.tag_field_indices.reserve(variants.len());
-          for vi in vspan.0 as usize..vspan.1 as usize {
-            let fi = if let CompiledNode::Object(oid, false) = self.nodes[self.variants[vi].0 as usize] {
-              let (ofs, ofe) = self.objects[oid as usize].fields;
-              self.find_field_idx(ofs as usize, (ofe - ofs) as usize, f).unwrap_or(NO_IDX)
-            } else {
-              NO_IDX
-            };
-            self.tag_field_indices.push(fi);
-          }
-          let (field, tags) = (self.push_str(f), self.push_str_set(tags, l));
-          push_idx(&mut self.union_tags, CompiledUnionTag { field, hash: h, tags, field_indices: fi_start })
-        });
+        let tag_idx = detected.map_or(NO_IDX, |tag| self.push_union_tag(vspan, variants.len(), tag));
         (
           CompiledNode::Union(push_idx(
             &mut self.unions,
-            CompiledUnion { variants: vspan, exclusive: matches!(schema.kind(), SchemaKind::OneOf { .. }), all_mask: fm, unique_by_kind: [NO_IDX; 6], tag_idx },
+            CompiledUnion { variants: vspan, exclusive: matches!(schema.kind(), SchemaKind::OneOf { .. }), discriminated: false, all_mask: fm, unique_by_kind: [NO_IDX; 6], tag_idx },
           )),
           any_flags,
         )
       }
+      SchemaKind::DiscriminatedUnion { discriminator, variants } => match validate_discriminated_tag(discriminator, variants) {
+        Err(msg) => (CompiledNode::InvalidSchema(self.push_str(&msg)), 0),
+        Ok(tag) => {
+          self.objects.reserve(variants.len());
+          let (vspan, any_flags) = self.compile_variants(variants, depth + 1, 32, defs, hr)?;
+          let tag_idx = self.push_union_tag(vspan, variants.len(), tag);
+          (CompiledNode::Union(push_idx(&mut self.unions, CompiledUnion { variants: vspan, exclusive: true, discriminated: true, all_mask: 32, unique_by_kind: [NO_IDX; 6], tag_idx })), any_flags)
+        }
+      },
       SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, fl)| (CompiledNode::AllOf(v), fl))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
         let ((prefix, mut any_flags), max) = (self.compile_variants(prefix_items, depth + 1, 63, defs, hr)?, max_items.unwrap_or(usize::MAX));
@@ -626,6 +648,21 @@ impl CompiledSchema {
     }
     (self.nodes[idx], self.node_flags[idx]) = (node, flags);
     Some(flags)
+  }
+  fn push_union_tag(&mut self, vspan: Span, variant_len: usize, (f, h, tags, l): DetectedTag<'_>) -> u32 {
+    let fi_start = self.tag_field_indices.len() as u32;
+    self.tag_field_indices.reserve(variant_len);
+    for vi in vspan.0 as usize..vspan.1 as usize {
+      let fi = if let CompiledNode::Object(oid, false) = self.nodes[self.variants[vi].0 as usize] {
+        let (ofs, ofe) = self.objects[oid as usize].fields;
+        self.find_field_idx(ofs as usize, (ofe - ofs) as usize, f).unwrap_or(NO_IDX)
+      } else {
+        NO_IDX
+      };
+      self.tag_field_indices.push(fi);
+    }
+    let (field, tags) = (self.push_str(f), self.push_str_set(tags, l));
+    push_idx(&mut self.union_tags, CompiledUnionTag { field, hash: h, tags, field_indices: fi_start })
   }
   fn compile_variants<'a>(&mut self, variants: &'a [SchemaType], child_depth: usize, fixed_mask: u8, defs: &mut HashMap<&'a str, u32>, hr: &mut bool) -> Option<(Span, u8)> {
     let (start, len, mut any_flags) = (self.variants.len(), variants.len(), 0u8);

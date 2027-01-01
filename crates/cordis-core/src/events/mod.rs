@@ -113,7 +113,8 @@ mod wildcard;
 
 pub use types::{
   AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, DispatchReport, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventMode, EventOptions, EventSubscriber,
-  EventSubscriptions, EventTraceReport, EventTraceSession, FiberErrorReport, ListenerEvent, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode, NewListenerEvent,
-  RemoveListenerEvent, SkipReason, SkippedListener, SyncMode, WildcardEvent,
+  EventSubscriptions, EventTraceReport, EventTraceSession, FiberErrorReport, InternalFiberEvent, InternalFiberPayload, InternalReplaceEvent, InternalReplacePayload, InternalStatusEvent,
+  InternalStatusPayload, ListenerEvent, ListenerInfo, ListenerTrace, MaxListenersWarning, MutAsyncMode, MutSyncMode, NewListenerEvent, RemoveListenerEvent, SkipReason, SkippedListener, SyncMode,
+  WildcardEvent,
 };
 pub(crate) use {bus::EventBus, cascade::run_cascade, store::HookEntry, types::Scope};

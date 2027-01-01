@@ -24,6 +24,19 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[derive(Clone, Copy)]
+pub(super) struct StateTransition {
+  pub(super) old: FiberState,
+  pub(super) new: FiberState,
+  pub(super) ready_changed: bool,
+}
+impl StateTransition {
+  #[inline(always)]
+  pub(super) fn emit(self, fiber: &Fiber) {
+    fiber.emit_internal_status(self.old, self.new);
+  }
+}
+
 impl Fiber {
   pub(super) fn complete_disposed(&self, clear_driver: bool) {
     let c = self.extract_disposed_locked(&mut write(&self.inner.data), clear_driver);
@@ -65,10 +78,17 @@ impl Fiber {
   }
   #[inline]
   fn mark_derived_root_disposed(&self) {
-    let mut d = write(&self.inner.data);
-    if !d.disposed || d.state != FiberState::Disposed {
-      d.disposed = true;
-      self.set_state_locked(&mut d, FiberState::Disposed);
+    let tr = {
+      let mut d = write(&self.inner.data);
+      if !d.disposed || d.state != FiberState::Disposed {
+        d.disposed = true;
+        Some(self.set_state_locked(&mut d, FiberState::Disposed))
+      } else {
+        None
+      }
+    };
+    if let Some(tr) = tr {
+      tr.emit(self);
     }
   }
   #[inline]
@@ -167,25 +187,48 @@ impl Fiber {
     self.ensure_running_gen_locked(&d, ctx.generation(), stale)?;
     Ok(self.push_internal_disposable(&mut d, disposer, Some(label)))
   }
-  pub(super) fn set_state_locked(&self, d: &mut FiberData, st: FiberState) -> bool {
-    let ch = matches!(d.state, FiberState::Active | FiberState::Updating) != matches!(st, FiberState::Active | FiberState::Updating);
+  #[inline]
+  pub(super) fn emit_internal_status(&self, old_state: FiberState, new_state: FiberState) {
+    if old_state != new_state && self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
+      if let Some(parent) = &self.inner.parent {
+        parent.emit_internal_with::<crate::events::InternalStatusEvent>(|| crate::events::InternalStatusPayload { fiber: self.clone(), old_state, new_state });
+      } else {
+        self.ctx().emit_internal_with::<crate::events::InternalStatusEvent>(|| crate::events::InternalStatusPayload { fiber: self.clone(), old_state, new_state });
+      }
+    }
+  }
+  #[inline]
+  pub(super) fn emit_internal_fiber_disposed(&self) {
+    if self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
+      if let Some(parent) = &self.inner.parent {
+        parent.emit_internal_with::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: self.clone(), disposed: true });
+      } else {
+        self.ctx().emit_internal_with::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: self.clone(), disposed: true });
+      }
+    }
+  }
+  pub(super) fn set_state_locked(&self, d: &mut FiberData, st: FiberState) -> StateTransition {
+    let old = d.state;
+    let ready_changed = matches!(old, FiberState::Active | FiberState::Updating) != matches!(st, FiberState::Active | FiberState::Updating);
     d.state = st;
     self.sync_bits(d);
-    ch
+    StateTransition { old, new: st, ready_changed }
   }
   pub(super) fn wake_withheld_contenders(&self, keys: &[(Arc<str>, RealmId)]) {
     keys.iter().for_each(|(name, realm)| self.inner.root.services.wake_contenders(name, *realm));
   }
   pub(super) fn set_pending_reeval(&self, reeval: bool) {
-    let withheld = {
+    let (withheld, tr) = {
       let mut d = write(&self.inner.data);
       if d.disposed {
         return;
       }
       d.needs_reeval |= reeval;
-      self.set_state_locked(&mut d, FiberState::Pending);
-      if reeval { Vec::new() } else { d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.withheld_contender_keys)) }
+      let tr = self.set_state_locked(&mut d, FiberState::Pending);
+      let withheld = if reeval { Vec::new() } else { d.cold.as_deref_mut().map_or_else(Vec::new, |c| std::mem::take(&mut c.withheld_contender_keys)) };
+      (withheld, tr)
     };
+    tr.emit(self);
     self.wake_withheld_contenders(&withheld);
   }
   pub(super) fn attach_disposable_locked(&self, d: &mut FiberData, gen_id: u64, entry: &Arc<EffectEntry>) -> bool {
@@ -416,6 +459,7 @@ impl Fiber {
   #[inline]
   fn finish_disposed_cleanup(&self, cleanup: DisposedCleanup) {
     let DisposedCleanup {
+      old_state,
       base_ctx,
       declared_provisions,
       runtime_id,
@@ -439,13 +483,20 @@ impl Fiber {
     if !contender_keys.is_empty() {
       self.inner.root.services.remove_contender(self.id(), &contender_keys);
     }
-    if let Some(id) = runtime_id {
+    let removed_component = if let Some(id) = runtime_id {
       self.inner.root.components.remove_fiber_and_prune(id, self.id());
-    }
+      true
+    } else {
+      false
+    };
     self.unregister_providers(&declared_provisions, has_provider_entry);
     drop(base_ctx);
     self.wake_withheld_contenders(&withheld_contender_keys);
     dependencies.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
+    self.emit_internal_status(old_state, FiberState::Disposed);
+    if removed_component {
+      self.emit_internal_fiber_disposed();
+    }
     self.notify_settle();
   }
   #[inline]
@@ -519,8 +570,9 @@ impl Fiber {
     let cold = d.cold_mut();
     cold.failure = Some(err.clone());
     let withheld = std::mem::take(&mut cold.withheld_contender_keys);
-    self.set_state_locked(&mut d, FiberState::Failed);
+    let tr = self.set_state_locked(&mut d, FiberState::Failed);
     drop(d);
+    tr.emit(self);
     self.wake_withheld_contenders(&withheld);
     self.ctx().report_error(err);
   }
@@ -639,7 +691,7 @@ impl Fiber {
       }
       None => (None, Vec::new(), Vec::new(), Vec::new(), RealmMap::default(), Vec::new(), None),
     };
-    self.set_state_locked(d, FiberState::Disposed);
+    let old_state = self.set_state_locked(d, FiberState::Disposed).old;
     let (base_ctx, declared_provisions, runtime_id, old_inject) = if self.inner.is_root {
       (None, Vec::new(), None, None)
     } else {
@@ -653,6 +705,7 @@ impl Fiber {
       (base, decl, rt_id, old_inj.or(committed_inject))
     };
     DisposedCleanup {
+      old_state,
       base_ctx,
       declared_provisions,
       runtime_id,
@@ -934,7 +987,7 @@ impl Fiber {
     })
   }
   pub(super) fn try_dispose_sync_into(&self, detach_parent: bool, prechecked: bool) -> bool {
-    let (parent_disp, signal, tasks_cancel, mut disposables, fast_cleanup) = {
+    let (parent_disp, signal, tasks_cancel, mut disposables, fast_cleanup, unloading_tr) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return true;
@@ -949,13 +1002,17 @@ impl Fiber {
         None => (None, None),
       };
       let disposables = std::mem::take(&mut d.disposables);
-      let fast = if disposables.is_empty() && signal.is_none() {
-        Some(self.extract_disposed_locked(&mut d, true))
+      let (fast, unloading_tr) = if disposables.is_empty() && signal.is_none() {
+        (Some(self.extract_disposed_locked(&mut d, true)), None)
       } else {
-        (d.driver_active = true, self.set_state_locked(&mut d, FiberState::Unloading), None).2
+        d.driver_active = true;
+        (None, Some(self.set_state_locked(&mut d, FiberState::Unloading)))
       };
-      (parent_disp, signal, tasks_cancel, disposables, fast)
+      (parent_disp, signal, tasks_cancel, disposables, fast, unloading_tr)
     };
+    if let Some(tr) = unloading_tr {
+      tr.emit(self);
+    }
     if let Some(pd) = parent_disp {
       pd.detach(self);
     }
