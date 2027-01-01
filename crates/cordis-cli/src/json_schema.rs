@@ -101,7 +101,12 @@ fn build_node<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSchemaEmitt
   let extra_cap = usize::from(desc.is_some()) + usize::from(default.is_some()) + usize::from(schema.meta().is_some()) * 2;
   let base = if matches!(
     schema.kind(),
-    SchemaKind::Boolean | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, .. } | SchemaKind::Union { .. } | SchemaKind::Ref(_) | SchemaKind::Not { .. }
+    SchemaKind::Null
+      | SchemaKind::Boolean
+      | SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, .. }
+      | SchemaKind::Union { .. }
+      | SchemaKind::Ref(_)
+      | SchemaKind::Not { .. }
   ) {
     1
   } else {
@@ -244,7 +249,7 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     }
     SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
     SchemaKind::Pipe { from, .. } if depth + 1 < MAX_SCHEMA_DEPTH => write_json_schema(from, depth + 1, em, out, skip_meta),
-    SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } | SchemaKind::Pipe { .. } => {}
+    SchemaKind::Null | SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } | SchemaKind::Pipe { .. } => {}
   }
 }
 

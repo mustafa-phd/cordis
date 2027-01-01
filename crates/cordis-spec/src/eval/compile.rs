@@ -116,6 +116,7 @@ impl CompiledSchema {
   }
   fn eval_kind_mask(&self, i: usize, masks: &[u8]) -> u8 {
     match self.nodes[i] {
+      CompiledNode::Null => 1,
       CompiledNode::Boolean => 2,
       CompiledNode::Number(_) | CompiledNode::Integer32(..) | CompiledNode::Integer(_) => 4,
       CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_) => 8,
@@ -386,6 +387,7 @@ impl CompiledSchema {
     self.node_names[idx] = schema.name();
     let coerce = schema.is_coercing();
     let (node, flags) = match schema.kind() {
+      SchemaKind::Null => (CompiledNode::Null, 0),
       SchemaKind::Boolean => (CompiledNode::Boolean, 0),
       SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {
