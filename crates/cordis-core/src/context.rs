@@ -3,7 +3,7 @@ use crate::{
   events::{EventBus, Scope},
   fiber::{Disposable, EffectOutput, Fiber, RuntimeTracker},
   reflect::{InterceptLink, NEXT_ISOLATE_VER, RealmId},
-  service::{ScopeStore, Service, ServiceRegistryInner},
+  service::{ScopeStore, Service, ServiceRegistryInner, ValueCheckFn, typed_check},
   utils::{AnyArc, CachePadded, CoreError, FastMap, SingleOrMap},
 };
 use futures_util::future::BoxFuture;
@@ -244,6 +244,20 @@ impl Context {
   #[inline]
   pub(super) fn scoped_instances(&self) -> Option<&ScopeStore> {
     self.inner.scoped_instances.as_deref()
+  }
+  #[inline(always)]
+  pub(crate) fn has_scoped_seeds(&self) -> bool {
+    self.inner.scoped_instances.as_deref().is_some_and(ScopeStore::has_seeds)
+  }
+  pub fn seed_scoped<S: Service>(&self, value: Arc<S>) -> Result<(), CoreError> {
+    let store = self.scoped_instances().ok_or_else(|| CoreError::InactiveContext(S::NAME.to_owned()))?;
+    store.seed(Arc::from(S::NAME), self.realm_id(S::NAME), value as AnyArc, S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn), &self.fiber().name())
+  }
+  pub fn seed_scoped_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<(), CoreError> {
+    let name = name.into();
+    let store = self.scoped_instances().ok_or_else(|| CoreError::InactiveContext(name.clone()))?;
+    let realm = self.realm_id(&name);
+    store.seed(Arc::from(name), realm, value as AnyArc, None, &self.fiber().name())
   }
   pub fn is_scope_disposed(&self) -> bool {
     self.scoped_instances().is_some_and(ScopeStore::is_disposed)

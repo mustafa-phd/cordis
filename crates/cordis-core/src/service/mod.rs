@@ -28,7 +28,7 @@ use std::{
   sync::{Arc, atomic::AtomicU64},
 };
 
-type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
+pub(crate) type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
 static NEXT_BINDING_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -37,7 +37,7 @@ macro_rules! impl_service {
   ($ty:ty => $name:expr $(,)?) => { $crate::impl_service!($ty => $name, ()); };
   ($ty:ty => $name:expr, $meta:ty $(,)?) => { impl $crate::Service for $ty { const NAME: &'static str = $name; type Metadata = $meta; } };
 }
-fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
+pub(crate) fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
   value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
 }
 #[inline(always)]

@@ -96,15 +96,8 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     let idx = self.map.remove(k)?;
     self.remove_idx(idx).map(|(_, v)| v)
   }
-  pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-    if self.cap == 0 {
-      return None;
-    }
-    if let Some(&idx) = self.map.get(&k) {
-      self.move_to_back(idx);
-      return self.nodes[idx as usize].entry.as_mut().map(|(_, old)| std::mem::replace(old, v));
-    }
-    let evicted = (self.len >= self.cap && self.head != NIL).then(|| self.remove_idx(self.head)).flatten().map(|(ok, ov)| (self.map.remove(&ok), ov).1);
+  fn insert_new(&mut self, k: K, v: V) -> Option<(K, V)> {
+    let evicted = (self.len >= self.cap && self.head != NIL).then(|| self.remove_idx(self.head)).flatten().inspect(|(ok, _)| _ = self.map.remove(ok));
     let idx = if self.free != NIL {
       let i = self.free;
       self.free = self.nodes[i as usize].next;
@@ -119,5 +112,28 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.link_back(idx);
     self.map.insert(k, idx);
     evicted
+  }
+  pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+    if self.cap == 0 {
+      return None;
+    }
+    if let Some(&idx) = self.map.get(&k) {
+      self.move_to_back(idx);
+      return self.nodes[idx as usize].entry.as_mut().map(|(_, old)| std::mem::replace(old, v));
+    }
+    self.insert_new(k, v).map(|(_, ov)| ov)
+  }
+  pub fn insert_with_evicted(&mut self, key: K, value: V) -> Option<(K, V)> {
+    if self.cap == 0 {
+      return None;
+    }
+    if let Some(&idx) = self.map.get(&key) {
+      self.move_to_back(idx);
+      if let Some((_, old)) = self.nodes[idx as usize].entry.as_mut() {
+        *old = value;
+      }
+      return None;
+    }
+    self.insert_new(key, value)
   }
 }
