@@ -335,12 +335,12 @@ impl TimerService {
   /// Updates schedule options in place on the active timer job registered under `name`.
   /// Returns `Ok(true)` if an active job was found and updated, or `Ok(false)` if no active job matched `name`.
   pub fn update_options_by_name(&self, name: &str, update: JobOptionsUpdate) -> Result<bool, ScheduleError> {
-    current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).update_options(Some(&s), id, update, true)))
+    current_scheduler().map_or(Ok(false), |s| s.id_by_name(name).map_or(Ok(false), |id| s.shard_for_id(id).update_options(Some(&s), id, &update, true)))
   }
   /// Deterministically replays missed occurrences of the active repeating schedule registered under `name`.
   /// Returns `Ok(None)` if no active job matched `name`.
   pub fn backfill_by_name(&self, name: &str, request: BackfillRequest) -> Result<Option<BackfillOutcome>, ScheduleError> {
-    current_scheduler().map_or(Ok(None), |s| s.id_by_name(name).map_or(Ok(None), |id| s.shard_for_id(id).backfill_job(Some(&s), id, request, true)))
+    current_scheduler().map_or(Ok(None), |s| s.id_by_name(name).map_or(Ok(None), |id| s.shard_for_id(id).backfill_job(Some(&s), id, &request, true)))
   }
   pub fn pause_group(&self, group: &str) -> usize {
     current_scheduler().map_or(0, |s| {
