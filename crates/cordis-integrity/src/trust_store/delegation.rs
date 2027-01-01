@@ -249,8 +249,8 @@ pub(super) fn normalize_path_pattern(raw: &str) -> Result<Cow<'_, str>, Integrit
   normalize_path_inner(raw, true, "path delegation pattern bytes")
 }
 
-/// Deterministic zero-regex, linear-time matcher supporting exact paths, segment prefixes (`dir/`),
-/// and `*` / `?` wildcards over UTF-8 target paths.
+/// Deterministic zero-regex matcher supporting exact paths, segment prefixes (`dir/`),
+/// single-segment `*` / `?` wildcards, and multi-segment `**` wildcards over UTF-8 target paths.
 fn pattern_matches(pattern: &str, text: &str) -> bool {
   let has_wildcards = pattern.bytes().any(|b| b == b'*' || b == b'?');
   if !has_wildcards {
@@ -262,8 +262,9 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
   wildcard_match(pattern, text)
 }
 
-/// Linear-time glob matching with `*` (zero or more UTF-8 chars) and `?` (one UTF-8 char).
-fn wildcard_match(pattern: &str, text: &str) -> bool {
+/// Linear-time single-segment glob matching with `*` (zero or more UTF-8 chars) and `?` (one UTF-8 char).
+/// Neither `pattern` nor `text` contains `'/'`.
+fn segment_wildcard_match(pattern: &str, text: &str) -> bool {
   let (pb, tb) = (pattern.as_bytes(), text.as_bytes());
   let (mut pi, mut ti) = (0usize, 0usize);
   let (mut star_pi, mut star_ti) = (None, 0usize);
@@ -300,4 +301,103 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi += 1;
   }
   pi == pb.len()
+}
+
+/// Path-aware glob matching:
+/// - `*` matches zero or more non-`/` UTF-8 characters (never crosses `/`).
+/// - `?` matches one non-`/` UTF-8 scalar value.
+/// - `**` matches zero or more UTF-8 characters including `/` (`**/` also matches zero segments).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+  if !pattern.contains("**") {
+    let mut p_segs = pattern.split('/');
+    let mut t_segs = text.split('/');
+    loop {
+      match (p_segs.next(), t_segs.next()) {
+        (Some(p), Some(t)) => {
+          if !segment_wildcard_match(p, t) {
+            return false;
+          }
+        }
+        (None, None) => return true,
+        _ => return false,
+      }
+    }
+  }
+
+  let text_chars: Vec<char> = text.chars().collect();
+  let n = text_chars.len();
+  let mut dp = vec![false; n + 1];
+  let mut next = vec![false; n + 1];
+  dp[0] = true;
+
+  let p_chars: Vec<char> = pattern.chars().collect();
+  let mut pi = 0usize;
+  while pi < p_chars.len() {
+    next.fill(false);
+    if p_chars[pi] == '*' {
+      let start = pi;
+      while pi < p_chars.len() && p_chars[pi] == '*' {
+        pi += 1;
+      }
+      if pi - start >= 2 {
+        let is_seg_start = start == 0 || p_chars[start - 1] == '/';
+        if is_seg_start && pi < p_chars.len() && p_chars[pi] == '/' {
+          pi += 1;
+          let mut active = false;
+          for j in 0..=n {
+            if dp[j] {
+              next[j] = true;
+              active = true;
+            }
+            if active && j < n && text_chars[j] == '/' {
+              next[j + 1] = true;
+            }
+          }
+        } else {
+          let mut active = false;
+          for j in 0..=n {
+            if dp[j] {
+              active = true;
+            }
+            if active {
+              next[j] = true;
+            }
+          }
+        }
+      } else {
+        let mut active = false;
+        for j in 0..=n {
+          if dp[j] {
+            active = true;
+          }
+          if active {
+            next[j] = true;
+          }
+          if j < n && text_chars[j] == '/' {
+            active = false;
+          }
+        }
+      }
+    } else if p_chars[pi] == '?' {
+      pi += 1;
+      for j in 0..n {
+        if dp[j] && text_chars[j] != '/' {
+          next[j + 1] = true;
+        }
+      }
+    } else {
+      let pc = p_chars[pi];
+      pi += 1;
+      for j in 0..n {
+        if dp[j] && text_chars[j] == pc {
+          next[j + 1] = true;
+        }
+      }
+    }
+    core::mem::swap(&mut dp, &mut next);
+    if !dp.iter().any(|&b| b) {
+      return false;
+    }
+  }
+  dp[n]
 }

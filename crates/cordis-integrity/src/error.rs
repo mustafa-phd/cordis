@@ -260,10 +260,10 @@ pub(crate) fn bounded_str_seed<'a>(
 pub(crate) fn de_bounded_str<'de, D: serde::Deserializer<'de>>(d: D, max: usize, kind: &'static str, empty_err: Option<&'static str>) -> Result<String, D::Error> {
   serde::de::DeserializeSeed::deserialize(BoundedStrSeed { max, kind, empty_err, err: None }, d)
 }
-#[cfg(any(feature = "pqc", feature = "attestation"))]
+#[cfg(feature = "pqc")]
 #[derive(Clone, Copy)]
 pub(crate) struct OptionSeed<S>(pub(crate) S);
-#[cfg(any(feature = "pqc", feature = "attestation"))]
+#[cfg(feature = "pqc")]
 impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for OptionSeed<S> {
   type Value = Option<S::Value>;
   fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -282,7 +282,7 @@ impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::Visitor<'de> for Option
     self.0.deserialize(d).map(Some)
   }
 }
-#[cfg(any(feature = "pqc", feature = "attestation"))]
+#[cfg(feature = "pqc")]
 impl<'de, S: serde::de::DeserializeSeed<'de>> serde::de::DeserializeSeed<'de> for OptionSeed<S> {
   type Value = Option<S::Value>;
   #[inline]

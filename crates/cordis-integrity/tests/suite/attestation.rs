@@ -10,7 +10,7 @@ use crate::common::kp;
 
 fn sample_slsa_statement(artifact_bytes: &[u8]) -> InTotoStatement<SlsaProvenanceV1> {
   let mut subject = ResourceDescriptor::with_blake3("cordis-plugin.wasm", blake3_hash(artifact_bytes));
-  subject.digest.insert("sha256".to_owned(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned());
+  subject.digest.insert("sha256".to_owned(), cordis_integrity::encode_hex_lower(&cordis_integrity::sha256_bytes(artifact_bytes)));
   subject.media_type = Some("application/wasm".to_owned());
 
   let mut builder_version = BTreeMap::new();
@@ -1242,11 +1242,21 @@ fn slsa_vsa_v1_sign_verify_policy_freshness_and_ledger_anchoring() {
   let permissive_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level();
   assert!(matches!(verify_slsa_vsa_v1_at(&failed_env, &store, KeyRoles::WASM_PLUGIN, now_secs, None, artifact, &permissive_policy), Err(IntegrityError::PolicyViolation(_))));
 
-  // Freshness checks: stale VSA (past max_age_secs), future-dated VSA, and pre-min_time_verified VSA are rejected.
+  // Freshness checks: stale VSA (past max_age_secs), bounded future skew tolerance, excessive future-dated VSA, and pre-min_time_verified VSA.
   assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts + 601, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - 1, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
+  // 1-second and max default skew are tolerated; exceeding DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS fails closed.
+  verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - 1, None, artifact, &policy).unwrap();
+  verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, None, artifact, &policy).unwrap();
+  assert!(matches!(
+    verify_slsa_vsa_v1_at(&parsed_env, &store, KeyRoles::WASM_PLUGIN, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &policy),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
   let min_ts_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(verified_ts + 1);
   assert!(matches!(min_ts_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
+  // Minimum-time-only policy also bounds future timestamps when verify_at is given an explicit clock.
+  let min_only_vsa_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(verified_ts - 60);
+  min_only_vsa_policy.verify_at(&stmt.predicate, verified_ts - 1).unwrap();
+  assert!(matches!(min_only_vsa_policy.verify_at(&stmt.predicate, verified_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
   // Policy with max_age_secs fails closed when verify() is called without an explicit timestamp.
   assert!(matches!(policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
   // Timezone offset (+02:00) converts identically to UTC for freshness checks.
@@ -1264,7 +1274,11 @@ fn slsa_vsa_v1_sign_verify_policy_freshness_and_ledger_anchoring() {
     let boundary_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts).with_max_age_secs(10);
     boundary_policy.verify_at(&leap_vsa, leap_clamped_ts).unwrap();
     boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 10).unwrap();
-    assert!(matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - 1), Err(IntegrityError::PolicyViolation(_))), "expected future-dated rejection for {valid_leap_ts}");
+    boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - 1).unwrap();
+    assert!(
+      matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))),
+      "expected future-dated rejection for {valid_leap_ts}"
+    );
     assert!(matches!(boundary_policy.verify_at(&leap_vsa, leap_clamped_ts + 11), Err(IntegrityError::PolicyViolation(_))), "expected max_age rejection for {valid_leap_ts}");
 
     let rolled_min_policy = SlsaVsaPolicy::new().allow_any_verifier().allow_any_verified_level().require_min_time_verified(leap_clamped_ts + 1);
@@ -2142,16 +2156,37 @@ fn slsa_provenance_policy_enforces_finished_on_freshness_and_byproducts() {
   tz_prov.run_details.metadata.as_mut().unwrap().finished_on = Some("2026-01-01T02:01:00+02:00".to_owned());
   policy.verify_at(&tz_prov, now_secs).unwrap();
 
-  // Stale finishedOn (exceeds max_age_secs) and future-dated finishedOn fail closed.
+  // Stale finishedOn (exceeds max_age_secs) fails closed; bounded clock skew is tolerated while excessive future-dated finishedOn fails closed.
   assert!(matches!(policy.verify_at(&stmt.predicate, finished_ts + 601), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(policy.verify_at(&stmt.predicate, finished_ts - 1), Err(IntegrityError::PolicyViolation(_))));
+  policy.verify_at(&stmt.predicate, finished_ts - 1).unwrap();
+  policy.verify_at(&stmt.predicate, finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS).unwrap();
+  assert!(matches!(policy.verify_at(&stmt.predicate, finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
   assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts + 601, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
-  assert!(matches!(verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts - 1, None, artifact, &policy), Err(IntegrityError::PolicyViolation(_))));
+  verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts - 1, None, artifact, &policy).unwrap();
+  assert!(matches!(
+    verify_slsa_provenance_v1_at(&env, &store, KeyRoles::WASM_PLUGIN, finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1, None, artifact, &policy),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
 
-  // min_finished_on_unix_secs rejects older finishedOn in both verify and verify_at.
+  // min_finished_on_unix_secs rejects older finishedOn in both verify and verify_at, and bounds future timestamps when verify_at provides now_unix_secs.
   let min_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_min_finished_on(finished_ts + 1);
   assert!(matches!(min_policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
   assert!(matches!(min_policy.verify_at(&stmt.predicate, now_secs), Err(IntegrityError::PolicyViolation(_))));
+  let min_only_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type().require_min_finished_on(finished_ts - 60);
+  min_only_policy.verify_at(&stmt.predicate, finished_ts - 1).unwrap();
+  min_only_policy.verify_at(&stmt.predicate, finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS).unwrap();
+  assert!(matches!(min_only_policy.verify_at(&stmt.predicate, finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(
+    cordis_integrity::verify_unix_timestamp_freshness(
+      Some(finished_ts),
+      Some(finished_ts - 60),
+      None,
+      Some(finished_ts - cordis_integrity::DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS - 1),
+      "SLSA",
+      "metadata.finishedOn",
+    ),
+    Err(IntegrityError::PolicyViolation(_))
+  ));
 
   // Policy with max_age_secs fails closed when verify() is called without an explicit timestamp.
   assert!(matches!(policy.verify(&stmt.predicate), Err(IntegrityError::PolicyViolation(_))));
@@ -2550,6 +2585,16 @@ fn in_toto_and_slsa_verify_sha256_subject_digests() {
   let mut mixed_bad_b3 = ResourceDescriptor::with_blake3("plugin.wasm", blake3_hash(b"wrong-artifact"));
   mixed_bad_b3.digest.insert("sha256".to_owned(), actual_sha256_hex.clone());
   assert!(matches!(mixed_bad_b3.verify_digest(artifact), Err(IntegrityError::DigestMismatch { .. })));
+
+  // Counterexample: valid blake3 + tampered all-zero sha256 MUST be rejected (never skip sha256 when blake3 passes).
+  let mut mixed_bad_sha256 = ResourceDescriptor::with_blake3("plugin.wasm", blake3_hash(artifact));
+  mixed_bad_sha256.digest.insert("sha256".to_owned(), "0".repeat(64));
+  assert!(matches!(mixed_bad_sha256.verify_digest(artifact), Err(IntegrityError::Sha256DigestMismatch { .. })));
+
+  // Valid blake3 + valid sha256 both present passes verify_digest.
+  let mut mixed_both_valid = ResourceDescriptor::with_blake3("plugin.wasm", blake3_hash(artifact));
+  mixed_both_valid.digest.insert("sha256".to_owned(), actual_sha256_hex.clone());
+  mixed_both_valid.verify_digest(artifact).unwrap();
 
   // Multi-subject InTotoStatement verify_subject_sha256 & verify_subject_digest.
   let multi = InTotoStatement::new(

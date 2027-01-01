@@ -99,6 +99,9 @@ pub(super) fn validate_rfc3339_timestamp<'a>(ts: &'a str, field: &'static str) -
   parse_rfc3339_unix_secs(ts).ok_or_else(|| ser_err(format!("invalid RFC 3339 timestamp in {field}: {ts:?}")))
 }
 
+/// Default maximum forward clock skew (in seconds) tolerated when checking SLSA freshness timestamps.
+pub const DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS: u64 = 5;
+
 fn verify_unix_secs_freshness_i128(
   ts_i128: Option<i128>, raw_label: Option<&str>, min_unix_secs: Option<u64>, max_age_secs: Option<u64>, now_unix_secs: Option<u64>, policy_label: &str, field_name: &str,
 ) -> Result<(), IntegrityError> {
@@ -114,13 +117,16 @@ fn verify_unix_secs_freshness_i128(
   {
     return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} precedes policy minimum {min_secs}", fmt_ts())));
   }
+  if let Some(now) = now_unix_secs {
+    let latest_allowed = i128::from(now) + i128::from(DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS);
+    if ts_i128 > latest_allowed {
+      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} is in the future relative to {now} (max skew {DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS}s)", fmt_ts())));
+    }
+  }
   if let Some(max_age) = max_age_secs {
     let Some(now) = now_unix_secs else {
       return Err(IntegrityError::PolicyViolation(format!("{policy_label} policy with max_age_secs requires verify_at with an explicit timestamp")));
     };
-    if ts_i128 > i128::from(now) {
-      return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} is in the future relative to {now}", fmt_ts())));
-    }
     let oldest_allowed = i128::from(now.saturating_sub(max_age));
     if ts_i128 < oldest_allowed {
       return Err(IntegrityError::PolicyViolation(format!("{policy_label} {field_name} {} exceeds max_age_secs {max_age} at {now}", fmt_ts())));

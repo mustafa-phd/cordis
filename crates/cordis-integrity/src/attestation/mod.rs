@@ -116,7 +116,7 @@ mod vsa;
 
 pub use dsse::{DsseEnvelope, DsseSignature, dsse_pae};
 pub use in_toto::{InTotoPredicate, InTotoStatement, ResourceDescriptor};
-pub use slsa::{SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, verify_unix_timestamp_freshness};
+pub use slsa::{DEFAULT_SLSA_MAX_FUTURE_SKEW_SECS, SlsaBuildDefinition, SlsaBuildMetadata, SlsaBuilder, SlsaProvenancePolicy, SlsaProvenanceV1, SlsaRunDetails, verify_unix_timestamp_freshness};
 pub use value::{AttestationValue, MAX_ATTESTATION_VALUE_DEPTH, MAX_SLSA_PARAMETER_ENTRIES, MAX_SLSA_PARAMETER_KEY_BYTES, MAX_SLSA_PARAMETERS_BYTES};
 pub use vsa::{SlsaVerificationResult, SlsaVerificationSummaryV1, SlsaVsaPolicy, SlsaVsaVerifier};
 
@@ -137,17 +137,17 @@ fn de_opt_bounded_str<'de, D: Deserializer<'de>>(d: D, max: usize, kind: &'stati
 
 #[cold]
 #[inline(never)]
-pub(super) fn dup_key_err<E: de::Error>(key: &str, kind: &'static str) -> E {
+fn dup_key_err<E: de::Error>(key: &str, kind: &'static str) -> E {
   E::custom(format!("duplicate key {key:?} in {kind}"))
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn limit_err<E: de::Error>(kind: &'static str, limit: usize, actual: usize) -> E {
+fn limit_err<E: de::Error>(kind: &'static str, limit: usize, actual: usize) -> E {
   E::custom(IntegrityError::LimitExceeded { kind, limit, actual })
 }
 
-pub(super) fn verify_allowlist(allow_any: bool, allowed: &crate::fxhash::FxHashSet<String>, actual: &str, empty_err: &'static str, field_label: &str) -> Result<(), IntegrityError> {
+fn verify_allowlist(allow_any: bool, allowed: &crate::fxhash::FxHashSet<String>, actual: &str, empty_err: &'static str, field_label: &str) -> Result<(), IntegrityError> {
   if !allow_any {
     if allowed.is_empty() {
       return Err(IntegrityError::PolicyViolation(empty_err.into()));
@@ -160,7 +160,7 @@ pub(super) fn verify_allowlist(allow_any: bool, allowed: &crate::fxhash::FxHashS
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct BoundedUniqueMapSeed<K, V> {
+struct BoundedUniqueMapSeed<K, V> {
   pub max_entries: usize,
   pub entries_kind: &'static str,
   pub key_seed: K,
@@ -215,7 +215,7 @@ where
   }
 }
 
-pub(super) struct StrMapLimits {
+struct StrMapLimits {
   pub max_entries: usize,
   pub entries_kind: &'static str,
   pub max_key: usize,
@@ -237,7 +237,7 @@ fn de_bounded_str_map<'de, D: Deserializer<'de>>(d: D, limits: &StrMapLimits) ->
   .deserialize(d)
 }
 
-pub(super) fn validate_str_map(map: &BTreeMap<String, String>, limits: &StrMapLimits) -> Result<(), IntegrityError> {
+fn validate_str_map(map: &BTreeMap<String, String>, limits: &StrMapLimits) -> Result<(), IntegrityError> {
   check_limit(map.len(), limits.max_entries, limits.entries_kind)?;
   for (k, v) in map {
     check_bounded_str(k.len(), limits.max_key, limits.key_kind, limits.empty_key_err)?;

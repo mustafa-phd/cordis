@@ -124,7 +124,7 @@ fn intersect_roles(id: &Blake3Hash, a: KeyRoles, b: KeyRoles) -> Result<KeyRoles
   let next = a & b;
   (!next.is_empty()).then_some(next).ok_or_else(|| IntegrityError::InvalidKey(format!("disjoint roles for ML-DSA-65 key {id}: {a} & {b} yields NONE")))
 }
-pub(super) fn parse_non_empty_roles(bits: u8, kind: &str) -> Result<KeyRoles, IntegrityError> {
+fn parse_non_empty_roles(bits: u8, kind: &str) -> Result<KeyRoles, IntegrityError> {
   KeyRoles::from_bits(bits).filter(|r| !r.is_empty()).ok_or_else(|| ser_err(format!("{} {kind} roles bitmask 0x{bits:02x}", if bits == 0 { "empty" } else { "invalid" })))
 }
 #[inline(always)]
@@ -496,7 +496,7 @@ impl TrustStore {
   pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
     self.resolve_slot(id, Some(now_unix_secs), None)
   }
-  pub(super) fn recompute_delegated_roles_mask(&mut self) {
+  fn recompute_delegated_roles_mask(&mut self) {
     self.delegated_roles_mask = self.delegations.iter().fold(0u8, |mask, d| mask | d.roles.bits());
   }
   #[inline]

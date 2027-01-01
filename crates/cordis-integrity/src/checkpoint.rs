@@ -30,7 +30,6 @@ const C2SP_KEY_HASH_LEN: usize = 4;
 #[cfg(feature = "c2sp")]
 mod c2sp_wire {
   use super::*;
-  use crate::pqc::ML_DSA_65_SIGNATURE_LEN;
   pub(super) const C2SP_SIG_PREFIX: &str = "\u{2014} ";
   pub(super) const WITNESS_TIMESTAMP_LEN: usize = 8;
   pub(super) const C2SP_COSIG_PAYLOAD_LEN: usize = C2SP_KEY_HASH_LEN + WITNESS_TIMESTAMP_LEN + ML_DSA_65_SIGNATURE_LEN;

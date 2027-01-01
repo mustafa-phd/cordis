@@ -184,13 +184,19 @@ impl ResourceDescriptor {
   }
 
   fn verify_digest_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    let mut verified_any = false;
     if self.digest.contains_key("blake3") {
-      self.verify_blake3_validated(artifact_bytes)
-    } else if self.digest.contains_key("sha256") {
-      self.verify_sha256_validated(artifact_bytes)
-    } else {
-      Err(ser_err("in-toto subject missing supported digest (blake3 or sha256)"))
+      self.verify_blake3_validated(artifact_bytes)?;
+      verified_any = true;
     }
+    if self.digest.contains_key("sha256") {
+      self.verify_sha256_validated(artifact_bytes)?;
+      verified_any = true;
+    }
+    if !verified_any {
+      return Err(ser_err("in-toto subject missing supported digest (blake3 or sha256)"));
+    }
+    Ok(())
   }
 
   /// Validates all digests on this descriptor and verifies its `blake3` digest against `artifact_bytes`.
@@ -205,8 +211,8 @@ impl ResourceDescriptor {
     self.verify_sha256_validated(artifact_bytes)
   }
 
-  /// Validates all digests on this descriptor and verifies its `blake3` (preferred) or `sha256`
-  /// digest against `artifact_bytes`.
+  /// Validates all digests on this descriptor and verifies all present supported digests
+  /// (`blake3` and/or `sha256`) against `artifact_bytes`.
   pub fn verify_digest(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate_digests()?;
     self.verify_digest_validated(artifact_bytes)
@@ -294,8 +300,8 @@ impl<P> InTotoStatement<P> {
     self.find_subject(subject_name)?.verify_sha256_validated(artifact_bytes)
   }
 
-  /// Validates the statement and verifies that the matching subject's `blake3` (preferred) or `sha256`
-  /// digest matches `artifact_bytes`.
+  /// Validates the statement and verifies that all present supported digests (`blake3` and/or
+  /// `sha256`) on the matching subject match `artifact_bytes`.
   pub fn verify_subject_digest(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate()?;
     self.verify_subject_digest_validated(subject_name, artifact_bytes)

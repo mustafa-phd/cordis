@@ -367,7 +367,6 @@ pub fn rename_noreplace(dir: &CapDir, from: &OsStr, to: &OsStr) -> io::Result<()
     if is_single_leaf(from_bytes) && is_single_leaf(to_bytes) {
       match renameat_with(dir.as_fd(), from_bytes, dir.as_fd(), to_bytes, RenameFlags::NOREPLACE) {
         Ok(()) => return Ok(()),
-        Err(Errno::EXIST) => return Err(io::Error::from_raw_os_error(Errno::EXIST.raw_os_error())),
         Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {}
         Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
       }
