@@ -1,121 +1,15 @@
-use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
+pub use crate::wire::cloud::{DEFAULT_MAX_SQL_DB_NAME_BYTES, SqlColumn, SqlError, SqlExecuteResult, SqlRowSet, SqlValue, validate_sql_database_name};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
-use wasmtime::component::{ComponentType, Lift, Lower};
 
 pub const DEFAULT_MAX_SQL_CONCURRENT_QUERIES: usize = 32;
 pub const DEFAULT_MAX_SQL_RESULT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_SQL_RESULT_ROWS: usize = 10_000;
 pub const DEFAULT_MAX_SQL_QUERY_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_SQL_PARAMS: usize = 256;
-pub const DEFAULT_MAX_SQL_DB_NAME_BYTES: usize = 128;
+pub const DEFAULT_MAX_SQL_PARAM_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_SQL_QUERY_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_SQL_QUERY_TIMEOUT_MS: u64 = 300_000;
-
-/// Portable scalar value passed to or returned from a `cordis:sql` query.
-#[derive(Debug, Clone, PartialEq, ComponentType, Lift, Lower)]
-#[component(variant)]
-pub enum SqlValue {
-  #[component(name = "null")]
-  Null,
-  #[component(name = "bool")]
-  Bool(bool),
-  #[component(name = "s64")]
-  S64(i64),
-  #[component(name = "f64")]
-  F64(f64),
-  #[component(name = "text")]
-  Text(String),
-  #[component(name = "blob")]
-  Blob(Vec<u8>),
-}
-
-impl SqlValue {
-  #[inline]
-  pub fn encoded_byte_len(&self) -> usize {
-    match self {
-      Self::Null => 1,
-      Self::Bool(_) => 2,
-      Self::S64(_) | Self::F64(_) => 9,
-      Self::Text(s) => 8usize.saturating_add(s.len()),
-      Self::Blob(b) => 8usize.saturating_add(b.len()),
-    }
-  }
-}
-
-/// Column metadata returned as part of a [`SqlRowSet`].
-#[derive(Debug, Clone, PartialEq, Eq, ComponentType, Lift, Lower)]
-#[component(record)]
-pub struct SqlColumn {
-  pub name: String,
-  #[component(name = "type-name")]
-  pub type_name: String,
-}
-
-impl SqlColumn {
-  #[inline]
-  pub fn encoded_byte_len(&self) -> usize {
-    16usize.saturating_add(self.name.len()).saturating_add(self.type_name.len())
-  }
-}
-
-/// Bounded tabular result returned by a parameterized SQL query.
-#[derive(Debug, Clone, Default, PartialEq, ComponentType, Lift, Lower)]
-#[component(record)]
-pub struct SqlRowSet {
-  pub columns: Vec<SqlColumn>,
-  pub rows: Vec<Vec<SqlValue>>,
-}
-
-impl SqlRowSet {
-  pub fn encoded_byte_len(&self) -> usize {
-    let cols = self.columns.iter().fold(0usize, |acc, c| acc.saturating_add(c.encoded_byte_len()));
-    let rows = self.rows.iter().fold(0usize, |acc, row| row.iter().fold(acc.saturating_add(8), |racc, v| racc.saturating_add(v.encoded_byte_len())));
-    cols.saturating_add(rows)
-  }
-}
-
-/// Mutation result returned by a parameterized SQL execute statement.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ComponentType, Lift, Lower)]
-#[component(record)]
-pub struct SqlExecuteResult {
-  #[component(name = "rows-affected")]
-  pub rows_affected: u64,
-  #[component(name = "last-insert-id")]
-  pub last_insert_id: Option<i64>,
-}
-
-/// Error returned by [`SqlBackend`] and [`SqlStore`] operations.
-#[derive(Debug, Clone, PartialEq, Eq, ComponentType, Lift, Lower)]
-#[component(variant)]
-pub enum SqlError {
-  #[component(name = "access-denied")]
-  AccessDenied(String),
-  #[component(name = "invalid-query")]
-  InvalidQuery(String),
-  #[component(name = "timeout")]
-  Timeout,
-  #[component(name = "connection")]
-  Connection(String),
-  #[component(name = "limit-exceeded")]
-  LimitExceeded(String),
-  #[component(name = "other")]
-  Other(String),
-}
-
-impl fmt::Display for SqlError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::AccessDenied(m) => write!(f, "sql access denied: {m}"),
-      Self::InvalidQuery(m) => write!(f, "invalid sql query: {m}"),
-      Self::Timeout => f.write_str("sql query timed out"),
-      Self::Connection(m) => write!(f, "sql connection error: {m}"),
-      Self::LimitExceeded(m) => write!(f, "sql limit exceeded: {m}"),
-      Self::Other(m) => f.write_str(m),
-    }
-  }
-}
-
-impl std::error::Error for SqlError {}
 
 /// Resource and timeout quotas enforced by [`SqlStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +19,7 @@ pub struct SqlQuotaConfig {
   pub max_result_rows: usize,
   pub max_query_bytes: usize,
   pub max_params: usize,
+  pub max_param_bytes: usize,
   pub query_timeout_ms: u64,
 }
 
@@ -136,6 +31,7 @@ impl Default for SqlQuotaConfig {
       max_result_rows: DEFAULT_MAX_SQL_RESULT_ROWS,
       max_query_bytes: DEFAULT_MAX_SQL_QUERY_BYTES,
       max_params: DEFAULT_MAX_SQL_PARAMS,
+      max_param_bytes: DEFAULT_MAX_SQL_PARAM_BYTES,
       query_timeout_ms: DEFAULT_SQL_QUERY_TIMEOUT_MS,
     }
   }
@@ -155,22 +51,8 @@ sql_quota_builders! {
   with_max_result_rows => max_result_rows: usize,
   with_max_query_bytes => max_query_bytes: usize,
   with_max_params => max_params: usize,
+  with_max_param_bytes => max_param_bytes: usize,
   with_query_timeout_ms => query_timeout_ms: u64,
-}
-
-/// Validates a logical `cordis:sql` database name (rejecting empty names, whitespace, path separators,
-/// and connection-string URIs).
-pub fn validate_sql_database_name(name: &str) -> Result<(), String> {
-  if name.is_empty() {
-    return Err("sql database name cannot be empty".to_owned());
-  }
-  if name.len() > DEFAULT_MAX_SQL_DB_NAME_BYTES {
-    return Err(format!("sql database name ({} bytes) exceeds maximum allowed ({DEFAULT_MAX_SQL_DB_NAME_BYTES} bytes)", name.len()));
-  }
-  if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-    return Err(format!("invalid sql database name {name:?}: only ASCII alphanumeric, '-', '_', and '.' are allowed"));
-  }
-  Ok(())
 }
 
 pub type SqlFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SqlError>> + Send + 'a>>;
@@ -225,8 +107,8 @@ impl SqlStore {
     if param_count > self.quotas.max_params {
       return Err(SqlError::LimitExceeded(format!("sql parameter count ({param_count}) exceeds maximum allowed ({})", self.quotas.max_params)));
     }
-    if param_bytes > self.quotas.max_result_bytes {
-      return Err(SqlError::LimitExceeded(format!("sql parameters ({param_bytes} bytes) exceed maximum allowed ({} bytes)", self.quotas.max_result_bytes)));
+    if param_bytes > self.quotas.max_param_bytes {
+      return Err(SqlError::LimitExceeded(format!("sql parameters ({param_bytes} bytes) exceed maximum allowed ({} bytes)", self.quotas.max_param_bytes)));
     }
     Ok(())
   }

@@ -1819,3 +1819,57 @@ fn wasi_messaging_message_with_content_type_and_reply_text() {
   assert_eq!(replies[0].data(), b"pong");
   assert_eq!(replies[0].content_type().as_deref(), Some("text/plain; charset=utf-8"));
 }
+
+#[cfg(feature = "http")]
+#[test]
+fn wasi_http_interop_utf8_headers_and_authority_form_uris() {
+  use cordis_package_sdk::wasi_http::http as std_http;
+  use cordis_package_sdk::wasi_http::{HttpHeaders, headers_from_http_map, headers_to_http_map};
+
+  // 1. Non-ASCII UTF-8 header values round-trip cleanly without HttpError::InvalidHeader.
+  let mut utf8_hdrs = HttpHeaders::new();
+  utf8_hdrs.append("x-city", "München");
+  utf8_hdrs.append("x-greeting", "こんにちは");
+  utf8_hdrs.append("x-note", "café-naïve");
+  utf8_hdrs.validate().expect("UTF-8 headers are valid");
+
+  let http_map = headers_to_http_map(&utf8_hdrs).expect("headers_to_http_map accepts valid non-ASCII UTF-8");
+  assert_eq!(http_map.get("x-city").map(|v| v.as_bytes()), Some("München".as_bytes()));
+  assert_eq!(http_map.get("x-greeting").map(|v| v.as_bytes()), Some("こんにちは".as_bytes()));
+  let back_hdrs = headers_from_http_map(&http_map).expect("headers_from_http_map round-trips UTF-8");
+  assert_eq!(back_hdrs.get("x-city"), Some("München"));
+  assert_eq!(back_hdrs.get("x-greeting"), Some("こんにちは"));
+  assert_eq!(back_hdrs.get("x-note"), Some("café-naïve"));
+
+  let utf8_resp = Response::ok("ok").header("x-label", "über");
+  let std_resp = std_http::Response::try_from(utf8_resp).expect("Response -> http::Response with UTF-8 header");
+  let back_resp = Response::try_from(std_resp).expect("http::Response -> Response with UTF-8 header");
+  assert_eq!(back_resp.header_value("x-label"), Some("über"));
+
+  // 2. Authority-form CONNECT request round-trips without forcing path_and_query = Some("/").
+  let connect_std = std_http::Request::builder()
+    .method(std_http::Method::CONNECT)
+    .uri("example.com:443")
+    .header("x-proxy", std_http::header::HeaderValue::from_bytes("café".as_bytes()).expect("utf8 HeaderValue"))
+    .body(Vec::<u8>::new())
+    .expect("build CONNECT request");
+  let connect_wasi = Request::try_from(connect_std).expect("CONNECT http::Request -> Request");
+  assert_eq!(connect_wasi.method(), &Method::Connect);
+  assert_eq!(connect_wasi.scheme_ref(), None);
+  assert_eq!(connect_wasi.authority_str(), Some("example.com:443"));
+  assert_eq!(connect_wasi.path_with_query(), "");
+  assert_eq!(connect_wasi.header_value("x-proxy"), Some("café"));
+
+  let connect_back = std_http::Request::try_from(connect_wasi).expect("CONNECT Request -> http::Request");
+  assert_eq!(connect_back.method(), &std_http::Method::CONNECT);
+  assert_eq!(connect_back.uri(), "example.com:443");
+  assert!(connect_back.uri().scheme().is_none());
+  assert_eq!(connect_back.uri().authority().map(|a| a.as_str()), Some("example.com:443"));
+  assert!(connect_back.uri().path_and_query().is_none());
+
+  // 3. Scheme-less request with an authority and empty path converts cleanly without breaking Uri::from_parts.
+  let schemeless_req = Request::new(Method::Get, "").authority("service.internal:8080");
+  let schemeless_std = std_http::Request::try_from(schemeless_req.clone()).expect("scheme-less authority Request -> http::Request");
+  assert_eq!(schemeless_std.uri(), "service.internal:8080");
+  assert_eq!(Request::try_from(schemeless_std).expect("round-trip scheme-less authority"), schemeless_req);
+}

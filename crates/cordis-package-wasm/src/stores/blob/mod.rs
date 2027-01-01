@@ -67,28 +67,7 @@ impl BlobQuotaConfig {
   }
 }
 
-/// Container metadata returned by `wasi:blobstore/container.info`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobContainerMetadata {
-  pub name: String,
-  pub created_at: u64,
-}
-
-/// Object metadata returned by `wasi:blobstore/container.object-info`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobObjectMetadata {
-  pub name: String,
-  pub container: String,
-  pub created_at: u64,
-  pub size: u64,
-}
-
-/// Fully qualified `(container, object)` identifier for copy/move operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobObjectId {
-  pub container: String,
-  pub object: String,
-}
+pub use crate::wire::cloud::{BlobContainerMetadata, BlobObjectId, BlobObjectMetadata};
 
 /// Streaming read handle returned by [`BlobBackend::open_read`].
 pub trait BlobReadStream: Send {

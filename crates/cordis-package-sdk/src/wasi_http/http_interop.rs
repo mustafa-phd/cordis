@@ -68,7 +68,7 @@ pub fn headers_to_http_map(headers: &HttpHeaders) -> Result<::http::HeaderMap, H
   let mut out = ::http::HeaderMap::with_capacity(headers.len());
   for (name, value) in headers.iter() {
     let header_name = ::http::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| HttpError::InvalidHeader(format!("invalid header name `{name}`: {e}")))?;
-    let header_value = ::http::header::HeaderValue::from_str(value).map_err(|e| HttpError::InvalidHeader(format!("invalid header value for `{name}`: {e}")))?;
+    let header_value = ::http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|e| HttpError::InvalidHeader(format!("invalid header value for `{name}`: {e}")))?;
     out.append(header_name, header_value);
   }
   Ok(out)
@@ -82,7 +82,11 @@ impl<B> TryFrom<::http::Request<B>> for Request<B> {
     let method = Method::from(&parts.method);
     let scheme = parts.uri.scheme().map(Scheme::from);
     let authority = parts.uri.authority().map(|a| String::from(a.as_str()));
-    let path_with_query = parts.uri.path_and_query().map_or_else(|| String::from("/"), |pq| String::from(pq.as_str()));
+    let path_with_query = match parts.uri.path_and_query() {
+      Some(pq) => String::from(pq.as_str()),
+      None if scheme.is_none() && authority.is_some() => String::new(),
+      None => String::from("/"),
+    };
     let headers = headers_from_http_map(&parts.headers)?;
     Ok(Self { method, path_with_query, scheme, authority, headers, body })
   }
@@ -100,8 +104,10 @@ impl<B> TryFrom<Request<B>> for ::http::Request<B> {
     if let Some(authority) = &req.authority {
       uri_parts.authority = Some(authority.parse().map_err(|e| HttpError::Other(format!("invalid URI authority: {e}")))?);
     }
-    let pq = if req.path_with_query.is_empty() { "/" } else { req.path_with_query.as_str() };
-    uri_parts.path_and_query = Some(pq.parse().map_err(|e| HttpError::Other(format!("invalid URI path/query: {e}")))?);
+    if !(uri_parts.scheme.is_none() && uri_parts.authority.is_some() && req.path_with_query.is_empty()) {
+      let pq = if req.path_with_query.is_empty() { "/" } else { req.path_with_query.as_str() };
+      uri_parts.path_and_query = Some(pq.parse().map_err(|e| HttpError::Other(format!("invalid URI path/query: {e}")))?);
+    }
     let uri = ::http::Uri::from_parts(uri_parts).map_err(|e| HttpError::Other(format!("invalid HTTP URI: {e}")))?;
     let headers = headers_to_http_map(&req.headers)?;
     let mut out = Self::new(req.body);

@@ -2352,3 +2352,57 @@ fn wal_seeded_splitmix64_differential_against_btreemap_model() {
     }
   }
 }
+
+#[test]
+fn wal_corrupt_tail_truncation_syncs_and_propagates_io_errors() {
+  let tmp = TempDir::new("kv-wal-trunc-sync");
+  let wal_path = tmp.path().join("sync.wal");
+
+  // 1. Corrupt-tail truncation with sync_on_write(true) truncates cleanly to the exact valid offset
+  //    and allows subsequent O_APPEND writes to replay cleanly on reopen.
+  let valid_len = {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("open WAL").with_sync_on_write(true));
+    let kv = KvStore::new().with_backend(wal).expect("attach WAL");
+    kv.set("app".to_owned(), "k1".to_owned(), b"v1".to_vec(), None).expect("set k1");
+    std::fs::metadata(&wal_path).expect("stat WAL").len()
+  };
+  {
+    let mut f = OpenOptions::new().append(true).open(&wal_path).expect("open for corrupt tail");
+    f.write_all(&[0xFF, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x42]).expect("append corrupt tail");
+    f.sync_data().expect("sync corrupt tail");
+  }
+  assert!(std::fs::metadata(&wal_path).expect("stat corrupt WAL").len() > valid_len);
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL").with_sync_on_write(true));
+    let kv = KvStore::new().with_backend(wal).expect("load and truncate corrupt tail");
+    assert_eq!(std::fs::metadata(&wal_path).expect("stat truncated WAL").len(), valid_len, "corrupt tail must be truncated to exact valid offset");
+    assert_eq!(kv.get("app", "k1").as_deref(), Some(b"v1".as_slice()));
+    kv.set("app".to_owned(), "k2".to_owned(), b"v2".to_vec(), None).expect("set k2 after truncation");
+  }
+  {
+    let wal = Arc::new(PostcardWalBackend::open(&wal_path).expect("reopen WAL 2").with_sync_on_write(true));
+    let kv = KvStore::new().with_backend(wal).expect("replay post-truncation writes");
+    assert_eq!(kv.get("app", "k1").as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(kv.get("app", "k2").as_deref(), Some(b"v2".as_slice()));
+  }
+
+  // 2. When truncating a corrupt tail fails (e.g. read-only WAL file), load() must propagate the error.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let ro_path = tmp.path().join("readonly.wal");
+    let wal = Arc::new(PostcardWalBackend::open(&ro_path).expect("open ro WAL"));
+    let kv = KvStore::new().with_backend(Arc::clone(&wal) as Arc<dyn KvBackend>).expect("attach ro WAL");
+    kv.set("app".to_owned(), "k1".to_owned(), b"v1".to_vec(), None).expect("write frame");
+    drop(kv);
+    {
+      let mut f = OpenOptions::new().append(true).open(&ro_path).expect("append corrupt tail");
+      f.write_all(&[0xFF, 0x01, 0x02, 0x03]).expect("write corrupt tail");
+    }
+    let orig_perms = std::fs::metadata(&ro_path).expect("stat ro WAL").permissions();
+    std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    let err = wal.load().expect_err("corrupt-tail truncation I/O error must be propagated, not swallowed");
+    std::fs::set_permissions(&ro_path, orig_perms).expect("restore permissions");
+    assert!(err.contains("truncation") || err.contains("truncate"), "unexpected error: {err}");
+  }
+}

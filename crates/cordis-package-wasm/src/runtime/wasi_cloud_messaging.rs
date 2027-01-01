@@ -50,7 +50,8 @@ fn map_messaging_err(err: MessagingError) -> WitMsgErr {
     MessagingError::Timeout => WitMsgErr::Timeout,
     MessagingError::Connection(m) => WitMsgErr::Connection(m),
     MessagingError::PermissionDenied(m) => WitMsgErr::PermissionDenied(m),
-    MessagingError::InvalidData(m) => WitMsgErr::InvalidData(m),
+    MessagingError::InvalidData(m) | MessagingError::Json(m) | MessagingError::Utf8(m) => WitMsgErr::InvalidData(m),
+    MessagingError::Codec(e) => WitMsgErr::InvalidData(e.to_string()),
     MessagingError::Other(m) => WitMsgErr::Other(m),
   }
 }

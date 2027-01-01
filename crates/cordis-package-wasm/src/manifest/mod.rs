@@ -235,6 +235,9 @@ impl WasmPluginManifest {
     for topic in &self.allowed_messaging_topics {
       crate::topic_trie::validate_messaging_topic_pattern(topic).map_err(|e| inv(format!("manifest allowed_messaging_topics: {e}")))?;
     }
+    for db in &self.allowed_sql_databases {
+      crate::wire::cloud::validate_sql_database_name(db).map_err(|e| inv(format!("manifest allowed_sql_databases: {e}")))?;
+    }
     for svc in &self.allowed_provides {
       if is_reserved_service_name(svc) {
         return Err(inv(format!("manifest allowed_provides cannot include reserved host service {svc:?}")));

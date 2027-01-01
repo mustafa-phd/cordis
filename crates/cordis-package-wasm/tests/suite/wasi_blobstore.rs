@@ -3723,3 +3723,41 @@ async fn wasi_blobstore_uncontended_write_panic_does_not_deadlock_pollable_or_fi
   assert_ne!(res, vec![0], "panicking writer must surface an error, not Ok");
   let _ = fiber.dispose().await;
 }
+
+#[cfg(unix)]
+#[test]
+fn fs_blob_writer_finish_keeps_quota_consistent_when_sync_dir_fails() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TempDir::new("cordis-blob-sync-dir-fail");
+  let quotas = BlobQuotaConfig::default().with_max_container_bytes(16).with_max_total_bytes(32).with_max_objects_per_container(2);
+  let store = BlobStore::with_fs_quotas(dir.path(), quotas).expect("open fs blob store");
+  store.create_container("c").expect("create container");
+
+  let mut writer = store.begin_write("c", "obj1").expect("begin write");
+  writer.write_chunk(b"0123456789ab").expect("write 12 bytes");
+
+  // Mode 0o300 (wx without r): rename inside `c` succeeds, while sync_dir's O_RDONLY open fails with PermissionDenied.
+  let c_path = dir.path().join("c");
+  let orig_perms = std::fs::metadata(&c_path).expect("stat container dir").permissions();
+  std::fs::set_permissions(&c_path, std::fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+
+  let finish_err = writer.finish().expect_err("sync_dir must fail on unreadable container dir");
+  std::fs::set_permissions(&c_path, orig_perms).expect("restore container dir permissions");
+  assert!(finish_err.contains("failed to sync blob container"), "unexpected finish error: {finish_err}");
+
+  // Object is live on disk after rename, and FsQuotaState must have recorded its 12 bytes.
+  assert!(store.has_object("c", "obj1").expect("has_object"));
+  assert_eq!(store.object_info("c", "obj1").expect("object_info").size, 12);
+
+  // Attempting to write 8 more bytes (12 + 8 = 20 > 16) must be rejected by quota enforcement.
+  let mut w_over = store.begin_write("c", "obj2").expect("begin obj2");
+  let over_err = w_over.write_chunk(b"12345678").expect_err("quota must account for committed obj1");
+  assert!(over_err.contains("byte quota"), "unexpected quota error: {over_err}");
+  drop(w_over);
+
+  // Writing 4 bytes (12 + 4 = 16 <= 16) must still succeed.
+  let mut w_fit = store.begin_write("c", "obj2").expect("begin obj2 fit");
+  w_fit.write_chunk(b"1234").expect("write 4 bytes");
+  w_fit.finish().expect("finish obj2 fit");
+}

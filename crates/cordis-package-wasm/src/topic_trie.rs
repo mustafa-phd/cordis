@@ -157,6 +157,33 @@ impl<V> TopicTrie<V> {
     node.value.as_ref()
   }
 
+  fn get_wildcard_mut(&mut self, pattern: &str) -> Option<&mut V> {
+    let mut node = self.wildcard_root.as_deref_mut()?;
+    for token in pattern.split('.') {
+      if token == ">" {
+        return node.gt.as_mut();
+      }
+      node = if token == "*" { node.star.as_deref_mut()? } else { node.children.get_mut(token)? };
+    }
+    node.value.as_mut()
+  }
+
+  pub(crate) fn try_insert_with(&mut self, pattern: &str, max_patterns: usize, init: impl FnOnce() -> V) -> Result<&mut V, ()> {
+    if !is_wildcard_topic_pattern(pattern) {
+      if self.exact.contains_key(pattern) {
+        return Ok(self.exact.entry(pattern.to_owned()).or_insert_with(init));
+      }
+      if self.len() >= max_patterns {
+        return Err(());
+      }
+      return Ok(self.exact.entry(pattern.to_owned()).or_insert_with(init));
+    }
+    if self.len() >= max_patterns {
+      return self.get_wildcard_mut(pattern).ok_or(());
+    }
+    Ok(self.get_or_insert_with(pattern, init))
+  }
+
   pub(crate) fn get_or_insert_with(&mut self, pattern: &str, init: impl FnOnce() -> V) -> &mut V {
     if !is_wildcard_topic_pattern(pattern) {
       return self.exact.entry(pattern.to_owned()).or_insert_with(init);
@@ -342,32 +369,36 @@ impl<V> TopicTrie<V> {
     }
   }
 
-  pub(crate) fn for_each_wildcard_pattern(&self, mut f: impl FnMut(&str)) {
+  pub(crate) fn try_for_each_wildcard_pattern<E>(&self, mut f: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if let Some(root) = self.wildcard_root.as_deref() {
       let mut buf = String::new();
-      Self::collect_wildcard_patterns(root, &mut buf, &mut f);
+      Self::collect_wildcard_patterns(root, &mut buf, &mut f)?;
     }
+    Ok(())
   }
 
-  fn collect_wildcard_patterns(node: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str)) {
+  fn collect_wildcard_patterns<E>(node: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if node.value.is_some() {
-      f(buf.as_str());
+      f(buf.as_str())?;
     }
     if node.gt.is_some() {
       let prev = Self::push_seg(buf, ">");
-      f(buf.as_str());
+      let res = f(buf.as_str());
       buf.truncate(prev);
+      res?;
     }
-    Self::collect_non_terminal_wildcards(node, buf, f);
+    Self::collect_non_terminal_wildcards(node, buf, f)
   }
-  pub(crate) fn intersect_wildcards(&self, other: &Self, mut f: impl FnMut(&str)) {
+
+  pub(crate) fn intersect_wildcards<E>(&self, other: &Self, mut f: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if self.wildcard_count == 0 || other.wildcard_count == 0 {
-      return;
+      return Ok(());
     }
     if let (Some(ra), Some(rb)) = (self.wildcard_root.as_deref(), other.wildcard_root.as_deref()) {
       let mut buf = String::new();
-      Self::intersect_nodes(ra, rb, &mut buf, &mut f);
+      Self::intersect_nodes(ra, rb, &mut buf, &mut f)?;
     }
+    Ok(())
   }
 
   fn push_seg(buf: &mut String, seg: &str) -> usize {
@@ -379,60 +410,69 @@ impl<V> TopicTrie<V> {
     prev
   }
 
-  fn collect_non_terminal_wildcards(node: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str)) {
+  fn collect_non_terminal_wildcards<E>(node: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if let Some(star) = node.star.as_deref() {
       let prev = Self::push_seg(buf, "*");
-      Self::collect_wildcard_patterns(star, buf, f);
+      let res = Self::collect_wildcard_patterns(star, buf, f);
       buf.truncate(prev);
+      res?;
     }
     for (seg, child) in &node.children {
       let prev = Self::push_seg(buf, seg);
-      Self::collect_wildcard_patterns(child, buf, f);
+      let res = Self::collect_wildcard_patterns(child, buf, f);
       buf.truncate(prev);
+      res?;
     }
+    Ok(())
   }
 
-  fn intersect_nodes(a: &TrieNode<V>, b: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str)) {
+  fn intersect_nodes<E>(a: &TrieNode<V>, b: &TrieNode<V>, buf: &mut String, f: &mut impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
     if a.value.is_some() && b.value.is_some() {
-      f(buf.as_str());
+      f(buf.as_str())?;
     }
     if a.gt.is_some() && b.gt.is_some() {
       let prev = Self::push_seg(buf, ">");
-      f(buf.as_str());
+      let res = f(buf.as_str());
       buf.truncate(prev);
+      res?;
     }
     if a.gt.is_some() {
-      Self::collect_non_terminal_wildcards(b, buf, f);
+      Self::collect_non_terminal_wildcards(b, buf, f)?;
     }
     if b.gt.is_some() {
-      Self::collect_non_terminal_wildcards(a, buf, f);
+      Self::collect_non_terminal_wildcards(a, buf, f)?;
     }
     if let (Some(sa), Some(sb)) = (a.star.as_deref(), b.star.as_deref()) {
       let prev = Self::push_seg(buf, "*");
-      Self::intersect_nodes(sa, sb, buf, f);
+      let res = Self::intersect_nodes(sa, sb, buf, f);
       buf.truncate(prev);
+      res?;
     }
     if let Some(sa) = a.star.as_deref() {
       for (seg, cb) in &b.children {
         let prev = Self::push_seg(buf, seg);
-        Self::intersect_nodes(sa, cb, buf, f);
+        let res = Self::intersect_nodes(sa, cb, buf, f);
         buf.truncate(prev);
+        res?;
       }
     }
     if let Some(sb) = b.star.as_deref() {
       for (seg, ca) in &a.children {
         let prev = Self::push_seg(buf, seg);
-        Self::intersect_nodes(ca, sb, buf, f);
+        let res = Self::intersect_nodes(ca, sb, buf, f);
         buf.truncate(prev);
+        res?;
       }
     }
     let (smaller, larger) = if a.children.len() <= b.children.len() { (&a.children, &b.children) } else { (&b.children, &a.children) };
     for (seg, cs) in smaller {
       if let Some(cl) = larger.get(seg) {
         let prev = Self::push_seg(buf, seg);
-        Self::intersect_nodes(cs, cl, buf, f);
+        let res = Self::intersect_nodes(cs, cl, buf, f);
         buf.truncate(prev);
+        res?;
       }
     }
+    Ok(())
   }
 }

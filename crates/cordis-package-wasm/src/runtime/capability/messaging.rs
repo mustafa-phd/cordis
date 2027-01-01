@@ -7,9 +7,16 @@ use crate::{
 ///
 /// Exact literal topics resolve in O(1) via `FxHashMap`; `*` and trailing `>` wildcard patterns
 /// resolve in O(segment depth) with zero heap allocations during lookup.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MessagingTopicMatcher {
   trie: TopicTrie<()>,
+  max_patterns: usize,
+}
+
+impl Default for MessagingTopicMatcher {
+  fn default() -> Self {
+    Self::with_max_patterns(DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS)
+  }
 }
 
 impl MessagingTopicMatcher {
@@ -17,16 +24,33 @@ impl MessagingTopicMatcher {
     Self::default()
   }
 
+  pub fn with_max_patterns(max_patterns: usize) -> Self {
+    Self { trie: TopicTrie::default(), max_patterns }
+  }
+
+  #[inline]
+  pub fn max_patterns(&self) -> usize {
+    self.max_patterns
+  }
+
+  fn cap_exceeded_err(max_patterns: usize) -> WasmHostError {
+    WasmHostError::InvalidManifest(format!("messaging topic allowlist pattern count exceeds maximum ({max_patterns})"))
+  }
+
+  fn try_insert(&mut self, pattern: &str) -> Result<(), WasmHostError> {
+    self.trie.try_insert_with(pattern, self.max_patterns, || ()).map(|_| ()).map_err(|()| Self::cap_exceeded_err(self.max_patterns))
+  }
+
   pub fn compile<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Self, WasmHostError> {
     let mut matcher = Self::empty();
     let mut count = 0usize;
     for raw in patterns {
       count += 1;
-      if count > DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS {
-        return Err(WasmHostError::InvalidManifest(format!("messaging topic allowlist pattern count exceeds maximum ({DEFAULT_MAX_MESSAGING_TOPIC_PATTERNS})")));
+      if count > matcher.max_patterns {
+        return Err(Self::cap_exceeded_err(matcher.max_patterns));
       }
       validate_messaging_topic_pattern(raw).map_err(WasmHostError::InvalidManifest)?;
-      let _ = matcher.trie.get_or_insert_with(raw, || ());
+      matcher.try_insert(raw)?;
     }
     Ok(matcher)
   }
@@ -77,48 +101,96 @@ impl MessagingTopicMatcher {
     self.is_allowed(topic)
   }
 
-  pub(super) fn merge(&mut self, other: &Self) {
+  pub(super) fn try_merge(&mut self, other: &Self) -> Result<(), WasmHostError> {
     if other.is_empty() {
-      return;
+      return Ok(());
     }
+    let cap = self.max_patterns.min(other.max_patterns);
+    let mut staged = self.clone();
+    staged.max_patterns = cap;
+    if staged.len() > cap {
+      return Err(Self::cap_exceeded_err(cap));
+    }
+    let mut err = None;
     other.trie.for_each_exact(|pat| {
-      let _ = self.trie.get_or_insert_with(pat, || ());
+      if err.is_none()
+        && let Err(e) = staged.try_insert(pat)
+      {
+        err = Some(e);
+      }
     });
-    other.trie.for_each_wildcard_pattern(|pat| {
-      let _ = self.trie.get_or_insert_with(pat, || ());
-    });
+    if let Some(e) = err {
+      return Err(e);
+    }
+    other.trie.try_for_each_wildcard_pattern(|pat| staged.try_insert(pat))?;
+    *self = staged;
+    Ok(())
   }
 
-  /// Returns a sound and complete intersection of `self` and `ceiling`.
-  pub fn clamp_to(&self, ceiling: &Self) -> Self {
-    if self.is_empty() || ceiling.is_empty() {
-      return Self::empty();
+  pub(super) fn merge(&mut self, other: &Self) {
+    let cap = self.max_patterns.min(other.max_patterns);
+    if self.try_merge(other).is_err() {
+      *self = Self::with_max_patterns(cap);
     }
-    let mut out = Self::empty();
+  }
+
+  /// Returns a sound and complete intersection of `self` and `ceiling`, returning an error if
+  /// the resulting pattern count would exceed the configured pattern cap.
+  pub fn try_clamp_to(&self, ceiling: &Self) -> Result<Self, WasmHostError> {
+    let cap = self.max_patterns.min(ceiling.max_patterns);
+    if self.is_empty() || ceiling.is_empty() {
+      return Ok(Self::with_max_patterns(cap));
+    }
+    let mut out = Self::with_max_patterns(cap);
     if self.trie.wildcard_count() == 0 && ceiling.trie.wildcard_count() == 0 {
       let (small, large) = if self.trie.len() <= ceiling.trie.len() { (&self.trie, &ceiling.trie) } else { (&ceiling.trie, &self.trie) };
+      let mut err = None;
       small.for_each_exact(|topic| {
-        if large.contains_exact(topic) {
-          let _ = out.trie.get_or_insert_with(topic, || ());
+        if err.is_none()
+          && large.contains_exact(topic)
+          && let Err(e) = out.try_insert(topic)
+        {
+          err = Some(e);
         }
       });
-      return out;
+      return match err {
+        Some(e) => Err(e),
+        None => Ok(out),
+      };
     }
+    let mut err = None;
     self.trie.for_each_exact(|topic| {
-      if ceiling.is_allowed(topic) {
-        let _ = out.trie.get_or_insert_with(topic, || ());
+      if err.is_none()
+        && ceiling.is_allowed(topic)
+        && let Err(e) = out.try_insert(topic)
+      {
+        err = Some(e);
       }
     });
-    ceiling.trie.for_each_exact(|topic| {
-      if self.is_allowed(topic) {
-        let _ = out.trie.get_or_insert_with(topic, || ());
-      }
-    });
-    if self.trie.wildcard_count() > 0 && ceiling.trie.wildcard_count() > 0 {
-      self.trie.intersect_wildcards(&ceiling.trie, |inter| {
-        let _ = out.trie.get_or_insert_with(inter, || ());
-      });
+    if let Some(e) = err {
+      return Err(e);
     }
-    out
+    ceiling.trie.for_each_exact(|topic| {
+      if err.is_none()
+        && self.is_allowed(topic)
+        && let Err(e) = out.try_insert(topic)
+      {
+        err = Some(e);
+      }
+    });
+    if let Some(e) = err {
+      return Err(e);
+    }
+    if self.trie.wildcard_count() > 0 && ceiling.trie.wildcard_count() > 0 {
+      self.trie.intersect_wildcards(&ceiling.trie, |inter| out.try_insert(inter))?;
+    }
+    Ok(out)
+  }
+
+  /// Returns a sound and complete intersection of `self` and `ceiling`, failing closed (empty)
+  /// if the resulting pattern count would exceed the configured pattern cap.
+  pub fn clamp_to(&self, ceiling: &Self) -> Self {
+    let cap = self.max_patterns.min(ceiling.max_patterns);
+    self.try_clamp_to(ceiling).unwrap_or_else(|_| Self::with_max_patterns(cap))
   }
 }

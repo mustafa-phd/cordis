@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 /// Structured log severity level for `cordis:plugin/host@1.0.0`.
 pub use services::logger::LogLevel as HostLogLevel;
+pub mod cloud;
 pub mod codec;
 pub mod config;
 macro_rules! wire_dto {
