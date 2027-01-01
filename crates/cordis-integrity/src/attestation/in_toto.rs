@@ -4,10 +4,10 @@ use super::{
   MAX_IN_TOTO_DESCRIPTOR_CONTENT_B64_BYTES, MAX_IN_TOTO_DESCRIPTOR_CONTENT_BYTES, MAX_IN_TOTO_DESCRIPTOR_URI_BYTES, MAX_IN_TOTO_DIGEST_ALG_BYTES, MAX_IN_TOTO_DIGEST_HEX_BYTES,
   MAX_IN_TOTO_DIGESTS_PER_SUBJECT, MAX_IN_TOTO_SUBJECTS, StrMapLimits, is_valid_lowercase_hex, validate_standard_base64,
 };
-use crate::codec::decode_hex_array;
+use crate::codec::{decode_hex_array, encode_hex_lower};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, ser_err};
 use crate::fxhash::FxHashSet;
-use crate::hash::{Blake3Hash, blake3_hash};
+use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -74,10 +74,18 @@ impl_dual_format_serialize!(ResourceDescriptor, 7, {
 });
 
 impl ResourceDescriptor {
-  pub fn with_blake3(name: impl Into<String>, digest: Blake3Hash) -> Self {
+  fn with_digest(name: impl Into<String>, alg: &str, hex: String) -> Self {
     let mut map = BTreeMap::new();
-    map.insert("blake3".to_owned(), digest.to_hex());
+    map.insert(alg.to_owned(), hex);
     Self { name: Some(name.into()), digest: map, ..Self::default() }
+  }
+
+  pub fn with_blake3(name: impl Into<String>, digest: Blake3Hash) -> Self {
+    Self::with_digest(name, "blake3", digest.to_hex())
+  }
+
+  pub fn with_sha256(name: impl Into<String>, digest: [u8; 32]) -> Self {
+    Self::with_digest(name, "sha256", encode_hex_lower(&digest))
   }
 
   fn validate_present_digests(&self) -> Result<(), IntegrityError> {
@@ -164,10 +172,44 @@ impl ResourceDescriptor {
     check_digest(self.name.as_deref().unwrap_or("in-toto subject"), expected, actual)
   }
 
+  fn verify_sha256_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    let hex = self.digest.get("sha256").ok_or_else(|| ser_err("in-toto subject missing sha256 digest"))?;
+    let expected = decode_hex_array::<32>(hex).map_err(|e| IntegrityError::InvalidHex(format!("invalid sha256 subject digest hex: {e}")))?;
+    let actual = sha256_bytes(artifact_bytes);
+    if constant_time_eq_32(&expected, &actual) {
+      Ok(())
+    } else {
+      Err(IntegrityError::Sha256DigestMismatch { label: self.name.as_deref().unwrap_or("in-toto subject").into(), expected: hex.clone(), actual: encode_hex_lower(&actual) })
+    }
+  }
+
+  fn verify_digest_validated(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    if self.digest.contains_key("blake3") {
+      self.verify_blake3_validated(artifact_bytes)
+    } else if self.digest.contains_key("sha256") {
+      self.verify_sha256_validated(artifact_bytes)
+    } else {
+      Err(ser_err("in-toto subject missing supported digest (blake3 or sha256)"))
+    }
+  }
+
   /// Validates all digests on this descriptor and verifies its `blake3` digest against `artifact_bytes`.
   pub fn verify_blake3(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate_digests()?;
     self.verify_blake3_validated(artifact_bytes)
+  }
+
+  /// Validates all digests on this descriptor and verifies its `sha256` digest against `artifact_bytes`.
+  pub fn verify_sha256(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate_digests()?;
+    self.verify_sha256_validated(artifact_bytes)
+  }
+
+  /// Validates all digests on this descriptor and verifies its `blake3` (preferred) or `sha256`
+  /// digest against `artifact_bytes`.
+  pub fn verify_digest(&self, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate_digests()?;
+    self.verify_digest_validated(artifact_bytes)
   }
 }
 
@@ -226,21 +268,36 @@ impl<P> InTotoStatement<P> {
     Ok(())
   }
 
-  pub(super) fn verify_subject_blake3_validated(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
-    let target = if let Some(name) = subject_name {
-      self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))?
+  fn find_subject(&self, subject_name: Option<&str>) -> Result<&ResourceDescriptor, IntegrityError> {
+    if let Some(name) = subject_name {
+      self.subject.iter().find(|s| s.name.as_deref() == Some(name)).ok_or_else(|| ser_err(format!("in-toto subject {name:?} not found")))
+    } else if self.subject.len() != 1 {
+      Err(ser_err(format!("in-toto statement has {} subjects; explicit subject_name is required", self.subject.len())))
     } else {
-      if self.subject.len() != 1 {
-        return Err(ser_err(format!("in-toto statement has {} subjects; explicit subject_name is required", self.subject.len())));
-      }
-      &self.subject[0]
-    };
-    target.verify_blake3_validated(artifact_bytes)
+      Ok(&self.subject[0])
+    }
+  }
+
+  pub(super) fn verify_subject_digest_validated(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.find_subject(subject_name)?.verify_digest_validated(artifact_bytes)
   }
 
   /// Validates the statement and verifies that the matching subject's `blake3` digest equals `blake3_hash(artifact_bytes)`.
   pub fn verify_subject_blake3(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
     self.validate()?;
-    self.verify_subject_blake3_validated(subject_name, artifact_bytes)
+    self.find_subject(subject_name)?.verify_blake3_validated(artifact_bytes)
+  }
+
+  /// Validates the statement and verifies that the matching subject's `sha256` digest equals `sha256_bytes(artifact_bytes)`.
+  pub fn verify_subject_sha256(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate()?;
+    self.find_subject(subject_name)?.verify_sha256_validated(artifact_bytes)
+  }
+
+  /// Validates the statement and verifies that the matching subject's `blake3` (preferred) or `sha256`
+  /// digest matches `artifact_bytes`.
+  pub fn verify_subject_digest(&self, subject_name: Option<&str>, artifact_bytes: &[u8]) -> Result<(), IntegrityError> {
+    self.validate()?;
+    self.verify_subject_digest_validated(subject_name, artifact_bytes)
   }
 }

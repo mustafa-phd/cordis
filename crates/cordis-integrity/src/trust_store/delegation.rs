@@ -63,19 +63,9 @@ impl PathDelegation {
     self.validate_common()?;
     self.key_ids.sort_unstable();
     self.key_ids.dedup();
-    for pattern in &mut self.path_patterns {
-      let normalized = normalize_path_pattern(pattern)?;
-      if let Cow::Owned(owned) = normalized {
-        *pattern = owned;
-      }
-    }
+    normalize_items(&mut self.path_patterns, normalize_path_pattern)?;
     if !self.path_hash_prefixes.is_empty() {
-      for prefix in &mut self.path_hash_prefixes {
-        let normalized = normalize_hash_prefix(prefix)?;
-        if let Cow::Owned(owned) = normalized {
-          *prefix = owned;
-        }
-      }
+      normalize_items(&mut self.path_hash_prefixes, normalize_hash_prefix)?;
       self.path_hash_prefixes.sort_unstable();
       self.path_hash_prefixes.dedup();
     }
@@ -88,22 +78,16 @@ impl PathDelegation {
     if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
       return Err(IntegrityError::Serialization(format!("path delegation {:?} key_ids must be strictly sorted and unique", self.name)));
     }
-    for pattern in &self.path_patterns {
-      let normalized = normalize_path_pattern(pattern)?;
-      if normalized.as_ref() != pattern.as_str() {
-        return Err(IntegrityError::Serialization(format!("non-canonical path delegation pattern {pattern:?}")));
-      }
-    }
-    for prefix in &self.path_hash_prefixes {
-      let normalized = normalize_hash_prefix(prefix)?;
-      if normalized.as_ref() != prefix.as_str() {
-        return Err(IntegrityError::Serialization(format!("non-canonical path delegation hash prefix {prefix:?}")));
-      }
-    }
+    check_canonical_items(&self.path_patterns, normalize_path_pattern, "path delegation pattern")?;
+    check_canonical_items(&self.path_hash_prefixes, normalize_hash_prefix, "path delegation hash prefix")?;
     if !self.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]) {
       return Err(IntegrityError::Serialization(format!("path delegation {:?} path_hash_prefixes must be strictly sorted and unique", self.name)));
     }
     Ok(())
+  }
+
+  pub(super) fn prune_revoked_keys(&mut self, revoked: &[Blake3Hash]) {
+    self.key_ids.retain(|id| revoked.binary_search(id).is_err());
   }
 
   /// Returns whether `key_id` is authorized by this delegation.
@@ -121,8 +105,7 @@ impl PathDelegation {
   pub fn matches_path(&self, target_path: &str) -> Result<bool, IntegrityError> {
     let normalized = normalize_target_path(target_path)?;
     if self.uses_hash_prefixes() {
-      let digest = crate::hash::blake3_hash(normalized.as_bytes());
-      let hex_buf = crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes());
+      let hex_buf = target_path_hash_hex(&normalized);
       let hex_str = core::str::from_utf8(&hex_buf).unwrap_or("");
       Ok(self.matches_normalized_path_with_hash(&normalized, Some(hex_str)))
     } else {
@@ -139,6 +122,30 @@ impl PathDelegation {
   pub(super) fn matches_normalized_path_with_hash(&self, normalized_path: &str, target_hash_hex: Option<&str>) -> bool {
     if self.uses_hash_prefixes() { target_hash_hex.is_some_and(|hex| hash_prefix_matches(&self.path_hash_prefixes, hex)) } else { self.matches_normalized_path(normalized_path) }
   }
+}
+
+#[inline]
+pub(super) fn target_path_hash_hex(normalized_path: &str) -> [u8; 64] {
+  let digest = crate::hash::blake3_hash(normalized_path.as_bytes());
+  crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes())
+}
+
+fn normalize_items(items: &mut [String], normalize: fn(&str) -> Result<Cow<'_, str>, IntegrityError>) -> Result<(), IntegrityError> {
+  for item in items {
+    if let Cow::Owned(owned) = normalize(item)? {
+      *item = owned;
+    }
+  }
+  Ok(())
+}
+
+fn check_canonical_items(items: &[String], normalize: fn(&str) -> Result<Cow<'_, str>, IntegrityError>, label: &str) -> Result<(), IntegrityError> {
+  for item in items {
+    if normalize(item)?.as_ref() != item.as_str() {
+      return Err(IntegrityError::Serialization(format!("non-canonical {label} {item:?}")));
+    }
+  }
+  Ok(())
 }
 
 pub(super) fn normalize_hash_prefix(raw: &str) -> Result<Cow<'_, str>, IntegrityError> {

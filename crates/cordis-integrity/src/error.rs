@@ -94,6 +94,11 @@ pub enum IntegrityError {
     expected: Blake3Hash,
     actual: Blake3Hash,
   },
+  Sha256DigestMismatch {
+    label: String,
+    expected: String,
+    actual: String,
+  },
   LimitExceeded {
     kind: &'static str,
     limit: usize,
@@ -140,6 +145,7 @@ impl_display_error!(IntegrityError, |s, f| match s {
   Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),
   Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
   Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
+  Self::Sha256DigestMismatch { label, expected, actual } => write!(f, "SHA-256 digest mismatch for {label}: expected {expected}, got {actual}"),
   Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
   Self::PolicyViolation(m) => write!(f, "integrity policy violation: {m}"),
   Self::Io { path, message } => write!(f, "I/O error for {path}: {message}"),

@@ -251,6 +251,9 @@ impl<'a> TileAppend<'a> {
     self.prefix_digest = Some(prefix_digest);
     self
   }
+  const fn as_write(&self) -> TileWrite<'a> {
+    TileWrite { level: self.level, index: self.index, hashes: self.hashes }
+  }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct DataTileAppend<'a> {
@@ -274,6 +277,9 @@ impl<'a> DataTileAppend<'a> {
     self.encoded_tile = Some(encoded_tile);
     self
   }
+  const fn as_write(&self) -> (u64, &'a [LedgerEntry]) {
+    (self.index, self.entries)
+  }
 }
 /// Operation-scoped read session for amortized tile validation during Merkle root and proof queries.
 pub trait TileReadSession {
@@ -287,17 +293,7 @@ impl<S: MerkleTileStore + ?Sized> TileReadSession for DefaultTileReadSession<'_,
   fn read_complete_subtree_hash(&mut self, level: u8, index: u64, width: usize, offset: usize, rem_h: u32) -> Result<Option<Blake3Hash>, IntegrityError> {
     validate_tile_coords(level, width)?;
     let Some(count) = valid_subtree_span(width, offset, rem_h) else { return Ok(None) };
-    let slot = &mut self.cache[usize::from(level)];
-    if let Some(cached) = slot.as_mut().filter(|c| c.index == index && c.hashes.len() >= offset + count) {
-      return Ok(cached.complete_subtree_hash(offset, rem_h, count));
-    }
-    let Some(hashes) = self.store.read_tile(level, index, width)? else { return Ok(None) };
-    let mut cached = ledger_store::CachedTile::new(index, hashes);
-    let root = cached.complete_subtree_hash(offset, rem_h, count);
-    if root.is_some() {
-      *slot = Some(cached);
-    }
-    Ok(root)
+    ledger_store::read_cached_complete_subtree(self.store, &mut self.cache, ledger_store::TileCoords { level, tile_idx: index, offset, count, width }, rem_h)
   }
 }
 /// Pluggable storage backend for height-8 C2SP `tlog-tiles` Merkle hash and data tiles.
@@ -360,8 +356,8 @@ pub trait MerkleTileStore: Send + Sync {
     self.write_tiles(batch)
   }
   fn append_tiles_with_data(&self, batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
-    let writes: Vec<_> = batch.iter().map(|t| TileWrite { level: t.level, index: t.index, hashes: t.hashes }).collect();
-    self.write_tiles_with_data(&writes, data_tile.map(|d| (d.index, d.entries)))
+    let writes: Vec<_> = batch.iter().map(TileAppend::as_write).collect();
+    self.write_tiles_with_data(&writes, data_tile.as_ref().map(DataTileAppend::as_write))
   }
 }
 impl<S: MerkleTileStore + ?Sized> MerkleTileStore for Arc<S> {
