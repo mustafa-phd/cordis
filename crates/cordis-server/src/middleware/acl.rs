@@ -149,6 +149,7 @@ impl cordis_core::EventKey for ServerHostCheckEvent {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::needless_pass_by_value)]
 pub fn register(ctx: &cordis_core::Context, cfg: AclConfig) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
   let global = std::sync::Arc::new(cfg.compile());
   let req_global = std::sync::Arc::clone(&global);

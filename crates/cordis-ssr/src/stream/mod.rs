@@ -24,8 +24,8 @@ use futures_util::{
   stream::{Stream, StreamExt},
 };
 use splice::{
-  DocSplice, SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start_with_head, maybe_append_tail_scripts,
-  merge_attrs, tail_scripts_extra, validate_bootstrap, write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
+  DocSplice, RootAttrAssemblyOpts, SpliceTrack, apply_doc_splices, assemble_sync_final, assemble_with_root_attrs, assemble_with_root_attrs_tracked, find_closing_tail_start_with_head,
+  maybe_append_tail_scripts, merge_attrs, tail_scripts_extra, validate_bootstrap, write_bootstrap_scripts, write_root_attr_tpls, write_script, write_swap_rc_call, write_tpl_open,
 };
 #[cfg(feature = "json")]
 use splice::{import_map_tag_len, resolve_import_map, write_import_map_tag};

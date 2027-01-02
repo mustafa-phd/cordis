@@ -3854,7 +3854,8 @@ fn c2sp_vkey_roundtrip_validation_and_trust_store_helpers() {
 
   // Reject invalid signer names on format
   for bad_name in ["", "bad name", "bad+name", "bad\nname", "bad\tname"] {
-    assert!(log_kp.public_key().to_c2sp_vkey(bad_name, C2spKeyType::Checkpoint).is_err());
+    let err = log_kp.public_key().to_c2sp_vkey(bad_name, C2spKeyType::Checkpoint).unwrap_err();
+    assert!(matches!(err, IntegrityError::InvalidC2spFormat(_)), "expected InvalidC2spFormat for {bad_name:?}, got: {err}");
   }
 
   let (v_name, rest) = log_vkey.split_once('+').unwrap();

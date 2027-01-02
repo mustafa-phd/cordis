@@ -3,7 +3,7 @@ use std::sync::{
   atomic::{AtomicU64, Ordering},
 };
 
-use cordis_integrity::{KeyRoles, MlDsa65Keypair, SnapshotEntry, SnapshotMeta, TargetEntry, TargetsMeta, TimestampMeta, TrustStore, blake3_hash};
+use cordis_integrity::{IntegrityError, KeyRoles, MlDsa65Keypair, SnapshotEntry, SnapshotMeta, TargetEntry, TargetsMeta, TimestampMeta, TrustStore, blake3_hash};
 use cordis_package_wasm::{
   CompileOptions, MAX_TUF_METADATA_BYTES, MAX_TUF_STATE_BYTES, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufFreshnessPolicy, TufMetadataBundle, TufMetadataState,
   WasmHostError, WasmPluginLoader, WasmResourceLimits, WasmSource, WasmTrustPolicy, discover_tuf_bundle_in_dir, load_tuf_state, save_tuf_state_atomic, sign_wasm_artifact,
@@ -344,21 +344,21 @@ async fn tuf_freshness_rejects_corrupt_truncated_oversized_and_symlinked_files()
   // 1. Corrupt tuf-state.postcard.
   let corrupt_state = dir.join("corrupt-state.postcard");
   std::fs::write(&corrupt_state, b"\xff\xfe\xfdnot-valid-postcard").unwrap();
-  assert!(load_tuf_state(&corrupt_state).is_err());
+  assert!(matches!(load_tuf_state(&corrupt_state), Err(IntegrityError::Serialization(_))));
   let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&corrupt_state)).err().expect("corrupt state must fail");
   assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected corrupt state error: {err}");
 
   // 2. Truncated tuf-state.postcard.
   let truncated_state = dir.join("truncated-state.postcard");
   std::fs::write(&truncated_state, &valid_state_bytes[..valid_state_bytes.len() / 2]).unwrap();
-  assert!(load_tuf_state(&truncated_state).is_err());
+  assert!(matches!(load_tuf_state(&truncated_state), Err(IntegrityError::Serialization(_))));
   let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&truncated_state)).err().expect("truncated state must fail");
   assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected truncated state error: {err}");
 
   // 3. Oversized tuf-state.postcard (> MAX_TUF_STATE_BYTES).
   let oversized_state = dir.join("oversized-state.postcard");
   std::fs::write(&oversized_state, vec![0x42u8; MAX_TUF_STATE_BYTES + 1]).unwrap();
-  assert!(load_tuf_state(&oversized_state).is_err());
+  assert!(matches!(load_tuf_state(&oversized_state), Err(IntegrityError::Io { .. })));
   let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&oversized_state)).err().expect("oversized state must fail");
   assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected oversized state error: {err}");
 
@@ -367,7 +367,7 @@ async fn tuf_freshness_rejects_corrupt_truncated_oversized_and_symlinked_files()
   {
     let symlink_state = dir.join("symlink-state.postcard");
     std::os::unix::fs::symlink(&valid_state_path, &symlink_state).unwrap();
-    assert!(load_tuf_state(&symlink_state).is_err());
+    assert!(matches!(load_tuf_state(&symlink_state), Err(IntegrityError::Io { .. })));
     let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&symlink_state)).err().expect("symlinked state must fail");
     assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected symlink state error: {err}");
   }

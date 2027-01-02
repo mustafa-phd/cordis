@@ -157,14 +157,18 @@ impl Fiber {
     });
   }
   #[inline]
-  pub(super) fn schedule_driver_locked(&self, d: &mut FiberData, has_handle: bool) -> bool {
-    d.requested += 1;
-    let start = has_handle && !std::mem::replace(&mut d.driver_active, true);
+  pub(super) fn request_driver_locked(&self, d: &mut FiberData, can_start: bool) -> bool {
+    let start = can_start && !std::mem::replace(&mut d.driver_active, true);
     self.sync_bits(d);
     if start {
       self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
     }
     start
+  }
+  #[inline]
+  pub(super) fn schedule_driver_locked(&self, d: &mut FiberData, has_handle: bool) -> bool {
+    d.requested += 1;
+    self.request_driver_locked(d, has_handle)
   }
   pub(super) fn poke_and_notify(&self, f: impl FnOnce(&mut FiberData) -> bool) {
     let handle = self.inner.root.runtime.handle();
@@ -313,12 +317,7 @@ impl Fiber {
     }
     let ok = {
       let mut d = write(&self.inner.data);
-      !d.driver_active && self.has_pending_work(&d) && {
-        d.driver_active = true;
-        self.sync_bits(&d);
-        self.inner.root.runtime.active.fetch_add(1, Ordering::AcqRel);
-        true
-      }
+      self.has_pending_work(&d) && self.request_driver_locked(&mut d, true)
     };
     ok.then(|| {
       let mut guard = self.driver_guard();

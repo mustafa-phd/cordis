@@ -611,6 +611,7 @@ impl KvStore {
   pub(crate) fn with_value<R>(&self, store: &str, key: &str, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
     self.with_entry(store, key, |e| f(e.map(|e| e.value.as_ref())))
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
     self.set_ref(&store, &key, value, ttl_ms)
   }
@@ -692,6 +693,7 @@ impl KvStore {
     let compact = should_compact(&outcome.0);
     Ok(self.finish_write(backend, outcome, compact))
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
     self.increment_ref(&store, &key, delta, ttl_ms)
   }
@@ -742,6 +744,7 @@ impl KvStore {
   pub fn get_versioned(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
     self.with_entry(store, key, |e| e.map(|e| KvVersionedValue { value: e.value.to_vec(), version: e.version }))
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
     self.compare_and_swap_ref(&store, &key, expected_version, value, ttl_ms)
   }

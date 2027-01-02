@@ -3,7 +3,7 @@ mod state;
 pub use state::{PostponedSlot, PostponedSlots, PostponedState, PprKey, PprKeyRing};
 
 use super::{
-  AttrCollector, DocSplice, HtmlStream, PendItem, PendKind, PreparedStream, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
+  AttrCollector, DocSplice, HtmlStream, PendItem, PendKind, PreparedStream, RootAttrAssemblyOpts, SWAP_RUNTIME_BODY, SpliceTrack, StreamCore, To, assemble_with_root_attrs_tracked,
   blocking::resolve_blocking_slice_inner,
   check_aborted, check_max_bytes,
   engine::{EngineMode, StreamEngine},
@@ -237,7 +237,7 @@ fn assemble_prerender_prelude(
   (pre_slot_end, body_slot_end): (usize, usize), max_output_bytes: Option<usize>,
 ) -> Result<(String, Vec<usize>), SsrError> {
   let mut track = PrerenderTrack { pre_offsets, head_offsets, body_offsets, out_offsets: Vec::new(), slots, pre_slot_end, body_slot_end, used_splices: false };
-  let (res, _) = assemble_with_root_attrs_tracked(shell, head_html, body, attrs, (None, false, 0, max_output_bytes), &mut track)?;
+  let (res, _) = assemble_with_root_attrs_tracked(shell, head_html, body, attrs, RootAttrAssemblyOpts { import_map: None, saw_raw: false, extra: 0, max_output_bytes }, &mut track)?;
   Ok((res, if track.used_splices { track.out_offsets } else { track.body_offsets }))
 }
 

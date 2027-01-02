@@ -161,9 +161,8 @@ impl AsyncWrite for Upgraded {
       permit.send(UpgradeWriteCmd::Flush(tx));
       this.pending_ack = Some(PendingAck::Flush(rx));
     }
-    let rx = match this.pending_ack.as_mut() {
-      Some(PendingAck::Flush(rx) | PendingAck::Shutdown(rx)) => rx,
-      None => return Poll::Ready(Ok(())),
+    let Some(PendingAck::Flush(rx) | PendingAck::Shutdown(rx)) = this.pending_ack.as_mut() else {
+      return Poll::Ready(Ok(()));
     };
     let res = ready!(Pin::new(rx).poll(cx));
     this.pending_ack = None;
@@ -179,13 +178,10 @@ impl AsyncWrite for Upgraded {
       this.pending_ack = None;
     }
     if this.pending_ack.is_none() {
-      let permit = match ready!(this.poll_write_permit(cx)) {
-        Ok(p) => p,
-        Err(_) => {
-          this.write_tx = None;
-          this.shutdown_done = true;
-          return Poll::Ready(Ok(()));
-        }
+      let Ok(permit) = ready!(this.poll_write_permit(cx)) else {
+        this.write_tx = None;
+        this.shutdown_done = true;
+        return Poll::Ready(Ok(()));
       };
       let (tx, rx) = oneshot::channel();
       permit.send(UpgradeWriteCmd::Shutdown(tx));

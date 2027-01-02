@@ -470,13 +470,21 @@ impl WasmHmr {
         };
       loader.clone().with_dependencies(loaded_deps)
     };
+    let tuf_metadata = if plugin_loader.tuf_policy().is_some() {
+      match crate::wasm_host::read_confined_tuf_bundle_async(key.clone()).await {
+        Ok(b) => b,
+        Err(msg) => return (invalidate_digests(), compile_err(&name, msg)).1,
+      }
+    } else {
+      None
+    };
     let source = WasmSource::bytes(name.clone(), preread_wasm);
-    let comp =
-      match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, tuf_metadata: None }).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
-        Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
-      };
+    let comp = match plugin_loader.compile(source, CompileOptions { envelope: detached_envelope, provenance, manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, tuf_metadata }).await
+    {
+      Ok(Some(c)) => c,
+      Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
+      Err(er) => return (invalidate_digests(), compile_err(&name, er.to_string())).1,
+    };
     let (digest, obs) =
       (comp.digest(), (e.observer.is_some() || e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty() || !rc.messaging_topics.is_empty())).then(WasmPluginObserver::new));
     let replace_res = (|| -> Result<_, String> {

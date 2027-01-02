@@ -2012,11 +2012,14 @@ async fn verified_composition_hardening_provenance_limits_reserved_prefixes_topo
   assert_ne!(manifest_canonical_digest(&base_manifest), manifest_canonical_digest(&with_dep_manifest));
 
   let bad_name = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("   ", "deps/leaf.wasm"));
-  assert!(bad_name.validate().is_err());
+  let err_name = bad_name.validate().unwrap_err().to_string();
+  assert!(err_name.to_ascii_lowercase().contains("name"), "expected name error, got: {err_name}");
   let bad_path = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("leaf", ""));
-  assert!(bad_path.validate().is_err());
+  let err_path = bad_path.validate().unwrap_err().to_string();
+  assert!(err_path.to_ascii_lowercase().contains("path"), "expected path error, got: {err_path}");
   let bad_hash = WasmPluginManifest::new("bad").with_dependency(WasmManifestDependency::new("leaf", "deps/leaf.wasm").with_expected_blake3("not-a-blake3-hash"));
-  assert!(bad_hash.validate().is_err());
+  let err_hash = bad_hash.validate().unwrap_err().to_string();
+  assert!(err_hash.to_ascii_lowercase().contains("blake3") || err_hash.to_ascii_lowercase().contains("hash") || err_hash.to_ascii_lowercase().contains("hex"), "expected hash error, got: {err_hash}");
 }
 
 #[cfg(feature = "wasi-cloud")]

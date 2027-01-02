@@ -86,16 +86,16 @@ fn drain_manual_triggers(
           had
         }) =>
       {
-        let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
-        push_item(d.map(DispatchItem::After), usize::from(nr), ev, mf);
+        let prep = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, true);
+        push_item(prep.dispatch.map(DispatchItem::After), usize::from(prep.running), prep.evicted, prep.misfired);
       }
       Some((_, false, false)) => {}
       Some((slot, false, true)) => {
-        let (d, nr, ev, mf) = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, true, None);
-        if d.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.can_dispatch_manual_work(false)) {
+        let prep = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, true, None);
+        if prep.dispatch.is_some() && inner.get_by_id(job_id).is_some_and(|(_, j)| j.can_dispatch_manual_work(false)) {
           requeue_triggers.push(job_id);
         }
-        push_item(d.map(DispatchItem::Repeat), nr, ev, mf);
+        push_item(prep.dispatch.map(DispatchItem::Repeat), prep.running, prep.evicted, prep.misfired);
       }
       _ => {}
     }
@@ -133,11 +133,11 @@ fn collect_due_heap_batch(
     let is_after = matches!(job.body, JobBody::After(..));
     inner.heap_remove_at(0);
     if is_after && flags & FLAG_RUNNING == 0 {
-      let (d, nr, ev, mf) = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, false);
-      push_item(d.map(DispatchItem::After), usize::from(nr), ev, mf);
+      let prep = prepare_after_dispatch_slot(inner, shard, slot, now, now_ms, false);
+      push_item(prep.dispatch.map(DispatchItem::After), usize::from(prep.running), prep.evicted, prep.misfired);
     } else if !is_after {
-      let (d, nr, ev, mf) = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, false, Some(top_deadline));
-      push_item(d.map(DispatchItem::Repeat), nr, ev, mf);
+      let prep = prepare_repeat_dispatch_slot(inner, shard, slot, now, now_ms, false, Some(top_deadline));
+      push_item(prep.dispatch.map(DispatchItem::Repeat), prep.running, prep.evicted, prep.misfired);
     }
   }
 }

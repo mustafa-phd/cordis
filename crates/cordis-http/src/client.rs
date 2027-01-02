@@ -267,6 +267,7 @@ impl Http {
   pub fn for_context(&self, ctx: &Context) -> Self {
     Self::compile_with(ctx.clone(), self.config.clone(), Arc::clone(&self.shared))
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn extend(&self, overrides: HttpConfig) -> Self {
     Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared))
   }
@@ -355,7 +356,7 @@ impl Http {
           .map_err(|(path, msg)| HttpError::config_error(format!("{path}: {msg}")))?;
         let eff_auto_dec = c.auto_decompress.unwrap_or_else(|| base.config.effective_auto_decompress());
         let ov_headers = std::mem::take(&mut c.headers);
-        let (h, ad, shared_base, replay) =
+        let crate::headers::OverlayResult { headers: h, auto_dec_applied: ad, empty_overlay: shared_base, replay } =
           HeaderReplay::apply_overlay(&base.headers_raw, &base.headers_auto_dec, base.config.effective_auto_decompress(), base.auto_dec, eff_auto_dec, ov_headers, touches);
         Some(((!c.is_empty()).then(|| std::mem::take(c)), h, ad, shared_base, replay))
       }
@@ -702,6 +703,7 @@ impl RequestBuilder<'_> {
   pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
     if is_valid_http_field_value(tok.as_ref()) { self.header("authorization", format!("Bearer {}", tok.as_ref())) } else { self.with_err("invalid bearer token") }
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
     if u.as_ref().contains(':') { self.with_err("basic auth username must not contain ':'") } else { self.header("authorization", encode_basic_auth(u.as_ref(), p.as_ref().map_or("", AsRef::as_ref))) }
   }

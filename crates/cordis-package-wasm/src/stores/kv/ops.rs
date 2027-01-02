@@ -150,6 +150,7 @@ impl KvStore {
     }
     Ok(values)
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
     self.set_many_ref(&store, entries, max_value_bytes)
   }

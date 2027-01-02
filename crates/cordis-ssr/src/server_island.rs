@@ -161,7 +161,7 @@ impl ServerIslandSlots {
   }
 }
 
-pub(crate) fn encode_v2_plaintext(props: &[u8], slots: &[(String, String)], expires_at_epoch_secs: Option<u64>) -> Result<Vec<u8>, SsrError> {
+fn encode_v2_plaintext(props: &[u8], slots: &[(String, String)], expires_at_epoch_secs: Option<u64>) -> Result<Vec<u8>, SsrError> {
   if slots.len() > MAX_SLOTS_COUNT {
     return Err(SsrError::Limit(format!("server island slots exceed max ({MAX_SLOTS_COUNT})")));
   }

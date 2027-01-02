@@ -65,6 +65,7 @@ mod imp {
   pub(crate) const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
 
   /// Declarative specification for compiling a `cordis:plugin/guest@1.0.0` test component.
+  #[derive(Clone, Copy)]
   pub(crate) struct PluginSpec<'a> {
     pub pages: usize,
     pub bump_start: usize,
@@ -532,6 +533,7 @@ mod imp {
   (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
 "#;
 
+  #[derive(Clone, Copy)]
   pub(crate) struct WasiHttpWatSpec<'a> {
     pub pages: usize,
     pub bump_start: usize,
@@ -794,7 +796,7 @@ mod imp {
     (export "log" (func (param "level" $lvl-t) (param "context" string) (param "message" string)))
   ))"#;
 
-  #[derive(Default)]
+  #[derive(Clone, Copy, Default)]
   pub(crate) struct WasiKvWatSpec<'a> {
     pub data: &'a str,
     pub with_atomics: bool,

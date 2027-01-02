@@ -5,6 +5,14 @@ fn cur_obj<'a>(cur: &'a Option<ConfigValue>, entries: &'a ConfigObject) -> &'a C
   cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DepSchemaCtx<'a> {
+  pub(super) obj: &'a CompiledObject,
+  pub(super) fields: &'a [CompiledField],
+  pub(super) val: &'a ConfigValue,
+  pub(super) entries: &'a ConfigObject,
+}
+
 impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
   pub(super) fn check_missing_req<const SILENT: bool>(&self, fields: &[CompiledField], wi: usize, missing: u64) -> Result<(), EvalErr> {
@@ -43,10 +51,8 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn eval_dep_schemas<const SILENT: bool, M: EvalMode>(
-    &self, ctx: (&CompiledObject, &[CompiledField], &ConfigValue, &ConfigObject), seen: &mut [u64], cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize,
-  ) -> Result<bool, EvalErr> {
-    let (obj, fields, val, entries) = ctx;
+  pub(super) fn eval_dep_schemas<const SILENT: bool, M: EvalMode>(&self, ctx: DepSchemaCtx<'_>, seen: &mut [u64], cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
+    let DepSchemaCtx { obj, fields, val, entries } = ctx;
     let (ds, bytes, child_depth) = (&self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize], self.strings.as_bytes(), d + 1);
     if !M::CARRY_VALUE {
       consume_steps(steps, ds.len())?;
@@ -253,7 +259,7 @@ impl CompiledSchema {
     if obj.dep_reqs.0 != obj.dep_reqs.1 && (!M::CARRY_VALUE || obj.dep_schemas.0 == obj.dep_schemas.1) {
       self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;
     }
-    let handled = if obj.dep_schemas.0 != obj.dep_schemas.1 { self.eval_dep_schemas::<SILENT, M>((obj, fields, val, entries), seen, &mut cur, d, steps)? } else { false };
+    let handled = if obj.dep_schemas.0 != obj.dep_schemas.1 { self.eval_dep_schemas::<SILENT, M>(DepSchemaCtx { obj, fields, val, entries }, seen, &mut cur, d, steps)? } else { false };
     if !handled {
       if M::CARRY_VALUE && obj.dep_reqs.0 != obj.dep_reqs.1 && obj.dep_schemas.0 != obj.dep_schemas.1 {
         self.check_dep_req::<SILENT>(obj, fields, seen, cur_obj(&cur, entries))?;

@@ -429,18 +429,16 @@ async fn confined_root_inotify_exhaustion_child_helper() {
   assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads initially");
   assert_eq!(count_inotify_watches(), 0, "expected 0 inotify watches initially");
 
-  let Some(max_instances) = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances").ok().and_then(|s| s.trim().parse::<usize>().ok()) else {
-    eprintln!("skipping inotify exhaustion check: unable to read /proc/sys/fs/inotify/max_user_instances");
-    return;
-  };
-  let Some(soft_nofile) = read_nofile_soft_limit() else {
-    eprintln!("skipping inotify exhaustion check: unable to read Max open files from /proc/self/limits");
-    return;
-  };
-  if max_instances > 4096 || soft_nofile < max_instances.saturating_add(64) {
-    eprintln!("skipping inotify exhaustion check: insufficient headroom (max_user_instances={max_instances}, soft_nofile={soft_nofile})");
-    return;
-  }
+  let max_instances = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
+    .expect("read /proc/sys/fs/inotify/max_user_instances on Linux")
+    .trim()
+    .parse::<usize>()
+    .expect("parse /proc/sys/fs/inotify/max_user_instances");
+  let soft_nofile = read_nofile_soft_limit().expect("read Max open files from /proc/self/limits on Linux");
+  assert!(
+    max_instances <= 4096 && soft_nofile >= max_instances.saturating_add(64),
+    "insufficient inotify/nofile headroom for exhaustion test (max_user_instances={max_instances}, soft_nofile={soft_nofile})"
+  );
 
   let mut held_inotify_fds = Vec::with_capacity(max_instances);
   let mut exhausted = false;

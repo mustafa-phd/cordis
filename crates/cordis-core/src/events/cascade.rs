@@ -114,7 +114,7 @@ struct FastCascadeChain<P: 'static, O: 'static, F> {
   scope: Option<Box<Scope>>,
   name: &'static str,
   inner: Mutex<Option<F>>,
-  called: std::sync::atomic::AtomicU64,
+  called: AtomicU64,
   _out: std::marker::PhantomData<fn() -> O>,
 }
 impl<P: Send + Sync + 'static, O: Send + Sync + 'static, F: FnOnce() -> BoxFuture<'static, Result<O, CoreError>> + Send + 'static> FastCascadeChain<P, O, F> {
@@ -190,7 +190,7 @@ struct TrackedNextFut<O> {
   st: Arc<Mutex<CascadeTraceState>>,
   poll_unwinding: bool,
 }
-impl<O> std::future::Future for TrackedNextFut<O> {
+impl<O> Future for TrackedNextFut<O> {
   type Output = Result<O, CoreError>;
   fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
     if self.fut.is_none() {
@@ -248,7 +248,7 @@ impl Context {
   #[inline]
   pub fn cascade_async<'a, E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static>(
     &'a self, payload: Arc<E::Payload>, inner: F,
-  ) -> impl std::future::Future<Output = Result<E::Output, CoreError>> + 'a {
+  ) -> impl Future<Output = Result<E::Output, CoreError>> + 'a {
     let mut st: CascadeFut<'a, (Arc<E::Payload>, F), E::Output> = CascadeFut::Init(Some((payload, inner)));
     std::future::poll_fn(move |cx| {
       loop {
@@ -295,7 +295,7 @@ impl Context {
                   scope: (!all_unscoped).then(|| Box::new(scope.clone())),
                   name: E::NAME,
                   inner: Mutex::new(Some(inner)),
-                  called: std::sync::atomic::AtomicU64::new(0),
+                  called: AtomicU64::new(0),
                   _out: std::marker::PhantomData,
                 });
                 let next: AsyncNext<E::Output> = Arc::new(move || chain.step(next_idx));

@@ -166,18 +166,20 @@ impl ServiceRegistryInner {
     res
   }
   #[inline]
+  pub(super) fn clear_slot<T>(&self, si: usize, name: &str, realm: RealmId, pred: impl FnOnce(&SlotEntry) -> bool, on_clear: impl FnOnce(&SlotEntry) -> T) -> Option<(Option<Arc<SlotEntry>>, T)> {
+    let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
+    cur.get(name, realm).and_then(|cell| {
+      let e = cell.load_full().filter(|e| pred(e))?;
+      let extra = on_clear(&e);
+      Some((cell.swap(None), extra))
+    })
+  }
+  #[inline]
   pub(crate) fn release_reservations(&self, reserved: &[ReservedSlot], wake: bool) -> Vec<(Arc<str>, RealmId)> {
     let mut released = Vec::new();
     for (name, realm, bid) in reserved {
       let si = self.shard_idx(hash_str_const(name), *realm);
-      let removed = {
-        let (_w, cur) = (lock(&self.shard_locks[si]), self.by_name[si].load());
-        cur.get(name, *realm).and_then(|cell| {
-          let e = cell.load_full().filter(|e| matches!(e.data, SlotData::Reserved) && e.binding.id == *bid)?;
-          Some((e, cell.swap(None)))
-        })
-      };
-      if removed.is_some() {
+      if self.clear_slot(si, name, *realm, |e| matches!(e.data, SlotData::Reserved) && e.binding.id == *bid, |_| ()).is_some() {
         released.push((Arc::clone(name), *realm));
       }
     }

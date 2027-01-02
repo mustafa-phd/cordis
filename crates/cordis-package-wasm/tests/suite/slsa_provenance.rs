@@ -400,8 +400,10 @@ async fn slsa_provenance_enforces_max_age_secs_on_cache_hit_and_compiled_reuse()
   assert!(loader.ledger_snapshot().total_count() > before_reuse_reject);
 
   // 6. Missing metadata.finishedOn is rejected whenever max_age_secs is set.
-  assert!(policy.verify_finished_on_freshness(None, Some(finished_on_secs + 10)).is_err());
-  assert!(verify_unix_timestamp_freshness(None, None, Some(60), Some(finished_on_secs + 10), "SLSA", "metadata.finishedOn").is_err());
+  let err_fin = policy.verify_finished_on_freshness(None, Some(finished_on_secs + 10)).unwrap_err();
+  assert!(err_fin.to_string().contains("finishedOn"), "expected finishedOn error, got: {err_fin}");
+  let err_ts = verify_unix_timestamp_freshness(None, None, Some(60), Some(finished_on_secs + 10), "SLSA", "metadata.finishedOn").unwrap_err();
+  assert!(err_ts.to_string().contains("finishedOn"), "expected finishedOn error, got: {err_ts}");
   now.store(finished_on_secs + 10, Ordering::Release);
   let no_ts_dsse = cordis_package_wasm::sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), None).unwrap();
   let missing_ts_err = loader
@@ -465,9 +467,10 @@ fn fail_closed_tuf_delegations_reject_unnamed_and_self_labeled_wasm_and_provenan
   // SLSA provenance: None or empty subject_name must fail closed when delegations exist for WASM_PLUGIN.
   let policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
   let dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "allowed-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();
-  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, None, &policy, now).is_err());
-  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some(""), &policy, now).is_err());
-  assert!(verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some("   "), &policy, now).is_err());
+  for subject in [None, Some(""), Some("   ")] {
+    let err = verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, subject, &policy, now).unwrap_err();
+    assert!(err.to_string().contains("not delegated") || err.to_string().contains("subject"), "expected fail-closed delegation error for {subject:?}, got: {err}");
+  }
   verify_wasm_slsa_provenance_at(&trust, &wasm, &dsse, Some("allowed-plug"), &policy, now).unwrap();
 
   let denied_dsse = sign_wasm_slsa_provenance_at(kp.secret_key(), &wasm, "denied-plug", DEFAULT_SLSA_BUILDER_ID, DEFAULT_SLSA_BUILD_TYPE, BTreeMap::new(), Vec::new(), Some(now)).unwrap();

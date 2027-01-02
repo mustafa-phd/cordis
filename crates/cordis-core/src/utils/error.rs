@@ -55,6 +55,7 @@ impl CoreError {
   pub fn custom(msg: impl Into<String>) -> Self {
     Self::Custom(msg.into())
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn from_panic(payload: Box<dyn Any + Send>, ctx: &str) -> Self {
     let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
     Self::Panic(format!("{ctx} panicked: {d}"))

@@ -140,7 +140,7 @@ fn reopen_canon_dir_in_cap(root_cap: &CapDir, canon_root: &Path, canon_dir: &Pat
   if rel.as_os_str().is_empty() {
     return root_cap.try_clone().ok();
   }
-  let comps: Vec<&std::ffi::OsStr> = rel
+  let comps: Vec<&OsStr> = rel
     .components()
     .filter_map(|c| match c {
       std::path::Component::Normal(s) => Some(s),
@@ -2095,39 +2095,30 @@ impl ConfinedPollSlot {
     let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
     let next_conf = self.refs.widest_confine_root_for(root);
     let mut reseed = Vec::new();
-    let remove_root = if !covered {
-      if matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
-        if action == RemoveAction::Downgrade
-          && let Some(conf) = next_conf
-        {
-          reseed.push((root.to_path_buf(), false, conf));
-        }
-        if recursive || action == RemoveAction::Downgrade {
-          let mut descendants = Vec::new();
-          self.refs.maximal_descendants(root, &mut descendants);
-          for (desc, desc_rec) in descendants {
-            if let Some(conf) = self.refs.widest_confine_root_for(&desc) {
-              reseed.push((desc, desc_rec, conf));
-            }
+    let remove_root = if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+      if action == RemoveAction::Downgrade
+        && let Some(conf) = next_conf
+      {
+        reseed.push((root.to_path_buf(), false, conf));
+      }
+      if recursive || action == RemoveAction::Downgrade {
+        let mut descendants = Vec::new();
+        self.refs.maximal_descendants(root, &mut descendants);
+        for (desc, desc_rec) in descendants {
+          if let Some(conf) = self.refs.widest_confine_root_for(&desc) {
+            reseed.push((desc, desc_rec, conf));
           }
         }
-        true
-      } else {
-        if next_conf != prev_conf
-          && let Some(conf) = next_conf
-        {
-          reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
-        }
-        false
       }
+      true
     } else if action == RemoveAction::Unwatch {
       true
-    } else if next_conf != prev_conf
-      && let Some(conf) = next_conf
-    {
-      reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
-      false
     } else {
+      if next_conf != prev_conf
+        && let Some(conf) = next_conf
+      {
+        reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+      }
       false
     };
     let seeded: Vec<_> = reseed

@@ -21,7 +21,8 @@ pub use logger::Logger;
 
 pub(crate) use dispatch::level_allows;
 use dispatch::{
-  CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, compute_stacktrace_level, recycle_message,
+  CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, MessageMeta, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, compute_stacktrace_level,
+  recycle_message,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
@@ -481,14 +482,15 @@ impl LoggerService {
   }
 
   fn dispatch_with_span<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
-    explicit_span: Option<(SpanContext, Option<&SpanMeta>)>, cached_snap: Option<Guard<Arc<DispatchSnapshot>>>, fill_bindings: F,
+    &self, meta: DispatchMeta, (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>, explicit_span: Option<(SpanContext, Option<&SpanMeta>)>,
+    cached_snap: Option<Guard<Arc<DispatchSnapshot>>>, fill_bindings: F,
   ) {
+    let is_report = meta.is_report;
     let snap = cached_snap.unwrap_or_else(|| self.inner.snapshot.0.load());
     let prepared = if !is_report && explicit_span.is_none() && snap.has_spans {
-      with_current_span(|cur| self.prepare_dispatch(&snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, cur, fill_bindings))
+      with_current_span(|cur| self.prepare_dispatch(&snap, meta, (name, shared_name, ov), args, cur, fill_bindings))
     } else {
-      self.prepare_dispatch(&snap, (kind, level, is_report, known_epoch, location), (name, shared_name, ov), args, explicit_span, fill_bindings)
+      self.prepare_dispatch(&snap, meta, (name, shared_name, ov), args, explicit_span, fill_bindings)
     };
     let Some(PreparedDispatch { msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer }) = prepared else {
       return;
@@ -532,13 +534,22 @@ impl LoggerService {
         b.set_or_clear_flat_parents(None, None);
       }
       let name: Arc<str> = Arc::from("logger");
-      failures.into_iter().for_each(|err| self.dispatch_with_span((LoggerType::Error, 0, true, 0, None), (&name, &name, None), vec![LogValue::String(err)], None, None, clear));
+      failures.into_iter().for_each(|err| {
+        self.dispatch_with_span(
+          DispatchMeta { kind: LoggerType::Error, level: 0, is_report: true, known_epoch: 0, location: None },
+          (&name, &name, None),
+          vec![LogValue::String(err)],
+          None,
+          None,
+          clear,
+        )
+      });
     }
   }
 
   fn prepare_dispatch<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-    &self, snap: &DispatchSnapshot, (kind, level, is_report, known_epoch, location): (LoggerType, u8, bool, u64, Option<(&'static str, u32)>), (name, shared_name, ov): (&str, &Arc<str>, Option<u8>),
-    args: Vec<LogValue>, resolved_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
+    &self, snap: &DispatchSnapshot, DispatchMeta { kind, level, is_report, known_epoch, location }: DispatchMeta, (name, shared_name, ov): (&str, &Arc<str>, Option<u8>), args: Vec<LogValue>,
+    resolved_span: Option<(SpanContext, Option<&SpanMeta>)>, fill_bindings: F,
   ) -> Option<PreparedDispatch> {
     let span_meta = if is_report { None } else { resolved_span.and_then(|(_, m)| m) };
     let (exporters, buf_on, mut fb) = (snap.exporters.as_slice(), snap.buffer_enabled, None);
@@ -590,8 +601,9 @@ impl LoggerService {
     let push_buffer = buf_on && (buf_allows || level_allows(snap.buffer_limit(name, ov, span_meta, &mut fb), level));
     let (sn, pooled, shard_idx) = self.acquire_local(is_report);
     let capture_thread = if is_report { 0 } else { snap.capture_thread };
-    let make =
-      |span: Option<(SpanContext, Option<&SpanMeta>)>| alloc_message((sn, ts, kind, level, location), (name, shared_name), args, span, (capture_thread, capture_stacktrace), pooled, fill_bindings);
+    let make = |span: Option<(SpanContext, Option<&SpanMeta>)>| {
+      alloc_message(MessageMeta { sn, ts, kind, level, location }, (name, shared_name), args, span, (capture_thread, capture_stacktrace), pooled, fill_bindings)
+    };
     let msg = if is_report {
       make(None)
     } else if resolved_span.is_some() || snap.has_spans {
@@ -601,6 +613,15 @@ impl LoggerService {
     };
     Some(PreparedDispatch { msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer })
   }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DispatchMeta {
+  pub(super) kind: LoggerType,
+  pub(super) level: u8,
+  pub(super) is_report: bool,
+  pub(super) known_epoch: u64,
+  pub(super) location: Option<(&'static str, u32)>,
 }
 
 struct PreparedDispatch {

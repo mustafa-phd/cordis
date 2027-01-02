@@ -122,6 +122,7 @@ impl Html5Scanner {
     OpenElementToken(())
   }
   #[inline(always)]
+  #[allow(clippy::needless_pass_by_value)] // Consumes move-only OpenElementToken linear witness
   pub(crate) fn apply(&mut self, op: Html5Op<'_>) {
     match op {
       Html5Op::Reset => self.reset(),

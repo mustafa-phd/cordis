@@ -2086,10 +2086,10 @@ async fn supervisor_async_ipc_bind_and_cleanup_removes_socket_and_dir_across_rel
 #[test]
 fn validate_builtin_server_rejects_nul_byte_static_root() {
   let mut sf = cordis_spec::ConfigObject::new();
-  sf.insert("root".to_owned(), cordis_cli::ConfigValue::String("public\0evil".to_owned()));
+  sf.insert("root".to_owned(), ConfigValue::String("public\0evil".to_owned()));
   let mut top = cordis_spec::ConfigObject::new();
-  top.insert("static_files".to_owned(), cordis_cli::ConfigValue::Object(sf));
-  let cfg = cordis_cli::ConfigValue::Object(top);
+  top.insert("static_files".to_owned(), ConfigValue::Object(sf));
+  let cfg = ConfigValue::Object(top);
   let err = cordis_cli::validate_builtin_service_config("@cordisjs/server", &cfg).unwrap_err();
   assert!(err.contains("NUL"), "expected NUL-byte rejection error, got: {err}");
 }
@@ -2346,8 +2346,8 @@ async fn include_crud_concurrency_rollback_and_same_parent_reorder() {
   );
   let inc_r =
     Include::start(Context::new(), fs.clone(), IncludeConfig { path: url::Url::from_file_path(&reorder_cfg).unwrap().to_string(), ..IncludeConfig::default() }, components.clone()).await.unwrap();
-  inc_r.update("c", cordis_spec::value::ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
-  inc_r.update("z", cordis_spec::value::ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
+  inc_r.update("c", ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
+  inc_r.update("z", ConfigValue::Object(Default::default()), None, Some(0)).await.unwrap();
   let reordered = cordis_cli::parse_yaml(&rd(&reorder_cfg)).value;
   let root_ids: Vec<&str> = reordered.as_array().unwrap().iter().filter_map(|v| v.spec_id()).collect();
   assert_eq!(root_ids, vec!["c", "a", "b", "grp"]);

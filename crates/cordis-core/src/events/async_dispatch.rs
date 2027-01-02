@@ -83,7 +83,7 @@ fn box_err_str(e: &CoreError) -> Box<str> {
 #[cold]
 #[inline(never)]
 fn box_panic_str(p: Box<dyn Any + Send>, name: &'static str) -> Box<str> {
-  CoreError::from_panic(p, name).to_string().into_boxed_str()
+  box_err_str(&CoreError::from_panic(p, name))
 }
 #[inline(always)]
 fn poll_async_with<R: Send + 'static, Fut: MappedFuture<R>>(
@@ -156,6 +156,14 @@ struct BoundedPending<P, Fut, S> {
   futs: FuturesUnordered<Fut>,
   state: S,
 }
+impl<P, Fut: Future, S> BoundedPending<P, Fut, S> {
+  #[inline]
+  fn from_fresh(snap: &Arc<HookSnap>, next_idx: usize, limit: usize, payload: Option<Arc<P>>, fresh: Vec<Fut>, state: S) -> Box<Self> {
+    let mut futs = FuturesUnordered::new();
+    futs.extend(fresh);
+    Box::new(Self { snap: Arc::clone(snap), next_idx, limit, payload, futs, state })
+  }
+}
 enum CollectStepFut<O> {
   Typed(CatchFuture<Result<O, CoreError>>),
   Unit(CatchFuture<Option<Box<str>>>),
@@ -167,7 +175,7 @@ struct IndexedFut<O> {
 impl<O: 'static> Future for IndexedFut<O> {
   type Output = (usize, Result<O, CoreError>);
   #[inline]
-  fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+  fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
     let res = match &mut self.fut {
       CollectStepFut::Typed(f) => match f.as_mut().poll(cx) {
         Poll::Ready(r) => r,
@@ -269,6 +277,15 @@ enum PreloadedWild {
   Sync(Arc<WildcardFn>),
   Async(Arc<AsyncWildcardFn>),
 }
+impl PreloadedWild {
+  fn preload<const TRACED: bool>(h: &HookEntry, acc: &mut TraceAcc) -> Result<Option<Self>, ()> {
+    match &h.handler {
+      HookHandler::Wildcard(slot) => slot.load_full().map(|f| Some(Self::Sync(f))).ok_or_else(|| acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed)),
+      HookHandler::AsyncWildcard(slot) => slot.load_full().map(|f| Some(Self::Async(f))).ok_or_else(|| acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed)),
+      HookHandler::Typed { .. } => Ok(None),
+    }
+  }
+}
 
 struct AsyncLoopOps<ExtraCompat, Dispatch, OnAccept, OnOk> {
   extra_compat: ExtraCompat,
@@ -352,14 +369,11 @@ impl EventBus {
         if !acc.claim_capped_or_skip::<TRACED>(h, &mut guard.1) {
           continue;
         }
-        let wild = match &h.handler {
-          HookHandler::Wildcard(slot) => match slot.load_full() {
-            Some(f) => Some(f),
-            None => {
-              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
-              continue;
-            }
-          },
+        let Ok(wild) = PreloadedWild::preload::<TRACED>(h, &mut acc) else {
+          continue;
+        };
+        let wild_sync = match wild {
+          Some(PreloadedWild::Sync(f)) => Some(f),
           _ => None,
         };
         let t = acc.enter::<TRACED>(h);
@@ -371,7 +385,7 @@ impl EventBus {
             Err(e) => (false, Some(*e)),
           }
         } else if let Some(p_ref) = cur.as_ref() {
-          (false, Self::dispatch_wild_or_err::<E>(h, wild.as_deref(), p_ref, EventListenerKind::MutAsync).err())
+          (false, Self::dispatch_wild_or_err::<E>(h, wild_sync.as_deref(), p_ref, EventListenerKind::MutAsync).err())
         } else {
           continue;
         };
@@ -608,11 +622,7 @@ impl EventBus {
         let run = BoundedState { next_idx: &mut next_idx, payload: &mut payload, futs: None, fresh: Vec::new() };
         Some(match Self::advance_fast_async_par(cx, E::NAME, bctx, fast.as_slice(), run, &mut errors) {
           Ok(done) => Ok(done),
-          Err(fresh) => {
-            let mut futs = FuturesUnordered::new();
-            futs.extend(fresh);
-            Err(Box::new(BoundedPending { snap: Arc::clone(snap), next_idx, limit, payload, futs, state: errors }))
-          }
+          Err(fresh) => Err(BoundedPending::from_fresh(snap, next_idx, limit, payload, fresh, errors)),
         })
       },
       |pm, cx| pm.futs.poll_next_unpin(cx),
@@ -676,11 +686,7 @@ impl EventBus {
         let run = BoundedState { next_idx: &mut next_idx, payload: &mut payload, futs: None, fresh: vec![IndexedFut { slot, fut }] };
         match Self::advance_fast_collect::<E>(cx, bctx, fast, run, &mut opt_out, &mut errors) {
           Ok(done) => Ok(done),
-          Err(rem_fresh) => {
-            let mut futs = FuturesUnordered::new();
-            futs.extend(rem_fresh);
-            Err(Box::new(BoundedPending { snap: Arc::clone(snap), next_idx, limit: bctx.limit, payload, futs, state: (opt_out, errors) }))
-          }
+          Err(rem_fresh) => Err(BoundedPending::from_fresh(snap, next_idx, bctx.limit, payload, rem_fresh, (opt_out, errors))),
         }
       };
     let gate = FastEntryGate::new::<E::Payload>(snap, bctx.shard_ep, bctx.scope);
@@ -762,22 +768,8 @@ impl EventBus {
         if !acc.prepare_entry::<TRACED, true, E>(h, payload.as_ref(), &mut pctx, &ops.extra_compat) {
           continue;
         }
-        let wild = match &h.handler {
-          HookHandler::Wildcard(slot) => match slot.load_full() {
-            Some(f) => Some(PreloadedWild::Sync(f)),
-            None => {
-              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
-              continue;
-            }
-          },
-          HookHandler::AsyncWildcard(slot) => match slot.load_full() {
-            Some(f) => Some(PreloadedWild::Async(f)),
-            None => {
-              acc.skip::<TRACED>(h, SkipReason::AlreadyFiredOrDisposed);
-              continue;
-            }
-          },
-          HookHandler::Typed { .. } => None,
+        let Ok(wild) = PreloadedWild::preload::<TRACED>(h, &mut acc) else {
+          continue;
         };
         let slot = (ops.on_accept)(state);
         if let Some(fu) = futs.as_mut() {

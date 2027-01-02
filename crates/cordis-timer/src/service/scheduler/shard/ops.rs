@@ -1,4 +1,4 @@
-use super::{FiberSlotList, GroupSlotList, JobRecord, ListLink, Slot, list_link_head, list_unlink};
+use super::{FiberSlotList, GroupSlotList, JobRecord, ListLink, Slot, SlotPlanOutcome, list_link_head, list_unlink};
 use crate::service::handle::{FLAG_CANCELLED, FLAG_COUNTED, FLAG_EVICTED, FLAG_FINISHED, FLAG_STOPPED, JobExtra, JobState, NONE_TS, load_ts};
 use crate::service::scheduler::exec::{apply_start_and_calendar, compute_at_plan, compute_delay_plan, compute_next_repeat_schedule};
 use crate::service::scheduler::{
@@ -152,7 +152,7 @@ impl ShardInner {
   }
   pub(in crate::service::scheduler) fn replan_repeat_slot(
     &mut self, shard: &Shard, slot: usize, (now, now_ms): (Instant, i64), was_rescheduled: bool, (dd, ct): (Option<Instant>, Option<i64>), evict_if_none: bool,
-  ) -> (Option<u64>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
+  ) -> SlotPlanOutcome {
     let Some((next, misfired)) = self.get_slot_mut(slot).and_then(|j| {
       if let JobBody::Repeat(rb) = &mut j.body {
         let (next, info) = compute_next_repeat_schedule(&mut rb.spec, &j.state, now, now_ms, was_rescheduled, dd, ct);
@@ -162,10 +162,10 @@ impl ShardInner {
         None
       }
     }) else {
-      return (None, false, None, None);
+      return SlotPlanOutcome::empty();
     };
-    let (dg, notify, ev) = self.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none);
-    (dg, notify, ev, misfired)
+    let (driver_gen, should_notify, evicted) = self.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none);
+    SlotPlanOutcome { driver_gen, should_notify, evicted, misfired }
   }
   pub(in crate::service::scheduler) fn apply_repeat_backoff_slot(
     &mut self, shard: &Shard, slot: usize, (now, now_ms): (Instant, i64), delay: Duration, evict_if_none: bool,
@@ -566,9 +566,7 @@ impl ShardInner {
     (uncount_total > 0).then(|| shard.sync.active_count.fetch_sub(uncount_total, Ordering::AcqRel));
     uncount_total
   }
-  pub(in crate::service::scheduler) fn schedule_after_or_evict(
-    &mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, target: Result<Duration, i64>,
-  ) -> (Option<u64>, bool, Option<EvictedJob>, Option<MisfireNotice>) {
+  pub(in crate::service::scheduler) fn schedule_after_or_evict(&mut self, shard: &Shard, slot: usize, now: Instant, now_ms: i64, target: Result<Duration, i64>) -> SlotPlanOutcome {
     let prev_top = self.heap_keys.first().map(|&(d, _)| d);
     let mut misfired = None;
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| {
@@ -585,10 +583,10 @@ impl ShardInner {
       j.state.set_next_run_ms(plan.target_ms);
       Some((j.heap_index, plan.deadline))
     }) else {
-      return (None, self.idle_notify(), self.terminal_evict_slot(slot, shard, FLAG_FINISHED), misfired);
+      return SlotPlanOutcome { driver_gen: None, should_notify: self.idle_notify(), evicted: self.terminal_evict_slot(slot, shard, FLAG_FINISHED), misfired };
     };
-    let (dg, notify, ev) = self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top);
-    (dg, notify, ev, misfired)
+    let (driver_gen, should_notify, evicted) = self.finish_schedule_slot(shard, slot, h_idx, dl, prev_top);
+    SlotPlanOutcome { driver_gen, should_notify, evicted, misfired }
   }
 }
 

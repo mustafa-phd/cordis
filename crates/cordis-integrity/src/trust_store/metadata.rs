@@ -616,9 +616,8 @@ impl SignedTargetsMeta {
     check_version(self.version, TUF_TARGETS_VERSION, TUF_TARGETS_LABEL)?;
     self.body.validate_canonical()?;
     let key_id = sk.key_id();
-    let pos = match self.signatures.binary_search_by_key(&key_id, |s| s.key_id) {
-      Ok(_) => return Err(IntegrityError::PolicyViolation(format!("duplicate TUF targets signature for ML-DSA-65 key {key_id}"))),
-      Err(pos) => pos,
+    let Err(pos) = self.signatures.binary_search_by_key(&key_id, |s| s.key_id) else {
+      return Err(IntegrityError::PolicyViolation(format!("duplicate TUF targets signature for ML-DSA-65 key {key_id}")));
     };
     check_limit(self.signatures.len().saturating_add(1), Self::MAX_SIGNATURES, "TUF targets signatures")?;
     let digest = TargetsMeta::signing_payload(self.version, &self.body);
@@ -1169,15 +1168,9 @@ impl<'de> de::Visitor<'de> for TargetRoleMapSeed<'_> {
         return slot_check(Some(self.0), Err(IntegrityError::LimitExceeded { kind: "TUF snapshot entries", limit: SnapshotMeta::MAX_ENTRIES, actual }));
       }
       slot_check(Some(self.0), validate_target_role(&role))?;
-      if let Some(ref p) = prev
-        && role.as_str() <= p.as_str()
-      {
-        let kind = if role == *p { "duplicate" } else { "out-of-order" };
-        return slot_check(Some(self.0), Err(ser_err(format!("{kind} TUF metadata state target role {role:?}"))));
-      }
+      slot_check(Some(self.0), check_strictly_sorted(&mut prev, role.clone(), |kind, cur| format!("{kind} TUF metadata state target role {cur:?}")))?;
       let version: u64 = map.next_value()?;
       slot_check(Some(self.0), validate_positive_version(version, "TUF target role"))?;
-      prev = Some(role.clone());
       out.insert(role, version);
     }
     Ok(out)

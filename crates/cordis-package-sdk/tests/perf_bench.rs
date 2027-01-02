@@ -296,7 +296,7 @@ fn cordis_package_sdk_perf_suite() {
 
   let blob_payload_256k = vec![0x5Au8; 256 * 1024];
   bench("wasi_cloud_blob_write_chunk_256k", 10_000, || {
-    let (mut w, sink) = cordis_package_sdk::wasi_cloud::blobstore::OutgoingValueWriter::in_memory();
+    let (mut w, sink) = wasi_cloud::blobstore::OutgoingValueWriter::in_memory();
     w.write_chunk(black_box(&blob_payload_256k)).expect("write 256k");
     w.finish().expect("finish");
     black_box(sink.borrow().len());

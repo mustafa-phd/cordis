@@ -202,8 +202,9 @@ async fn native_runtime_boot_wires_secrets_store_and_enforces_reveal_allowlist()
   assert_eq!(res, vec![0], "expected Ok for get_only on OPAQUE_ONLY");
 
   // 4) Calling reveal on OPAQUE_ONLY (not in allowed_secret_reveals) -> traps/denied by host!
-  let reveal_err = handle.call_service("self", "get", b"OPAQUE_ONLY".to_vec()).await;
-  assert!(reveal_err.is_err(), "expected host trap/denial when revealing non-reveal-allowed secret");
+  let reveal_err = handle.call_service("self", "get", b"OPAQUE_ONLY".to_vec()).await.expect_err("expected host trap/denial when revealing non-reveal-allowed secret");
+  let reveal_msg = reveal_err.to_string().to_ascii_lowercase();
+  assert!(reveal_msg.contains("reveal") || reveal_msg.contains("denied") || reveal_msg.contains("trap") || reveal_msg.contains("secret"), "unexpected reveal error: {reveal_err}");
 
   runtime.shutdown().await;
 }

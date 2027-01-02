@@ -540,7 +540,18 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
       Ok(r) => r.bytes().await.map(|_| ()),
       Err(e) => Err(e),
     };
-    assert!(outcome.is_err(), "{label} ({path}) must return an error, not silently succeed");
+    let err = outcome.expect_err(&format!("{label} ({path}) must return an error, not silently succeed")).to_string();
+    let err_lower = err.to_ascii_lowercase();
+    assert!(
+      err_lower.contains("chunk")
+        || err_lower.contains("trailer")
+        || err_lower.contains("malformed")
+        || err_lower.contains("invalid")
+        || err_lower.contains("size")
+        || err_lower.contains("limit")
+        || err_lower.contains("crlf"),
+      "{label} ({path}) returned unexpected error: {err}"
+    );
     assert_eq!(transport.pending_trailers_len(), 0, "{label} must not leak TrailerRegistry entries");
   }
 

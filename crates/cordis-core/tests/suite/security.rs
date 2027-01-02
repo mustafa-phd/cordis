@@ -1806,11 +1806,15 @@ async fn internal_lifecycle_events_are_isolated_from_siblings_and_derived_roots_
       Component::new(move |ctx| {
         attach_watchers(&ctx, &sib_log);
         // Spoofing attempts by a non-root plugin must all fail.
-        assert!(ctx.on_default::<SpoofFiber, _>(|_| Ok(())).is_err());
-        assert!(ctx.on_default::<CustomInternal, _>(|_| Ok(())).is_err());
-        assert!(ctx.on_pattern("internal/*", |_| Ok(()), EventOptions::default()).is_err());
-        assert!(ctx.emit::<CustomInternal>(&1).is_err());
-        assert!(ctx.emit::<InternalServiceEvent>(&InternalServicePayload { name: "x".into(), realm: RealmId::SHARED, ready: true }).is_err());
+        for err_msg in [
+          ctx.on_default::<SpoofFiber, _>(|_| Ok(())).expect_err("non-root internal event spoofing must fail").to_string(),
+          ctx.on_default::<CustomInternal, _>(|_| Ok(())).expect_err("non-root internal event spoofing must fail").to_string(),
+          ctx.on_pattern("internal/*", |_| Ok(()), EventOptions::default()).expect_err("non-root internal event spoofing must fail").to_string(),
+          ctx.emit::<CustomInternal>(&1).expect_err("non-root internal event spoofing must fail").to_string(),
+          ctx.emit::<InternalServiceEvent>(&InternalServicePayload { name: "x".into(), realm: RealmId::SHARED, ready: true }).expect_err("non-root internal event spoofing must fail").to_string(),
+        ] {
+          assert!(err_msg.to_ascii_lowercase().contains("internal"), "expected internal-event restriction error, got: {err_msg}");
+        }
         Ok(EffectOutput::None)
       })
       .with_name("sibling-a"),

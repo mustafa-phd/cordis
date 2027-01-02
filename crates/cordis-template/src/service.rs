@@ -517,10 +517,12 @@ impl TemplateService {
     let (path, ns) = resolve_scoped_entry(scope, &input.path)?;
     scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.into().as_ref(), acquire_permit)
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn call_with_cancel(scope: &Scoped<Self>, input: TemplateRequest, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Result<TemplateResponse, TemplateError> {
     Self::call_scoped(scope, &input, cancel, true)
   }
   #[cfg(not(target_arch = "wasm32"))]
+  #[allow(clippy::needless_pass_by_value)]
   pub fn call_with_permit_and_cancel(
     scope: &Scoped<Self>, input: TemplateRequest, _permit: tokio::sync::OwnedSemaphorePermit, cancel: impl Into<Option<Arc<AtomicBool>>>,
   ) -> Result<TemplateResponse, TemplateError> {

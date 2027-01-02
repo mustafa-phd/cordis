@@ -32,22 +32,6 @@ mod imp {
     assert!(wait_notified(notify, timeout, pred).await, "{msg}");
   }
 
-  /// Polls `condition()` every `poll_interval` up to `timeout`, returning `true` once satisfied.
-  pub(crate) async fn poll_until(timeout: Duration, poll_interval: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    tokio::time::timeout(timeout, async {
-      let mut ticker = tokio::time::interval(poll_interval);
-      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      loop {
-        ticker.tick().await;
-        if condition() {
-          return;
-        }
-      }
-    })
-    .await
-    .is_ok()
-  }
-
   /// Awaits `fut` with a 5-second timeout, panicking with `msg` on timeout.
   pub(crate) async fn timed<F: Future>(fut: F, msg: &str) -> F::Output {
     tokio::time::timeout(Duration::from_secs(5), fut).await.expect(msg)
@@ -75,4 +59,4 @@ mod imp {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unused_imports)]
-pub(crate) use imp::{poll_until, ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};
+pub(crate) use imp::{ready_signal, timed, wait_notified, wait_notified_or_panic, wait_ready};

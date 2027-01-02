@@ -412,7 +412,12 @@ fn cli_sign_and_verify_ledger_c2sp_witness_quorum_split_view_and_tiles() {
   // Sanity check: unrelated keypair cannot verify checkpoint.
   let other_kp = MlDsa65Keypair::generate().unwrap();
   let other_pk = dir.write_file("other.pk", other_kp.public_key().to_bytes());
-  assert!(run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&other_pk)], origin: Some(origin.into()), ..Default::default() }).is_err());
+  let wrong_key_err = run_verify_ledger(&VerifyLedgerOptions { ledger_path: ps(&ledger_path), trust_keys: vec![ps(&other_pk)], origin: Some(origin.into()), ..Default::default() }).unwrap_err();
+  let wrong_key_lower = wrong_key_err.to_ascii_lowercase();
+  assert!(
+    wrong_key_lower.contains("signature") || wrong_key_lower.contains("key") || wrong_key_lower.contains("verify") || wrong_key_lower.contains("trust"),
+    "expected signature/key verification error, got: {wrong_key_err}"
+  );
 }
 
 #[test]
@@ -1010,4 +1015,169 @@ async fn cli_slsa_provenance_finished_on_and_freshness_policy_in_verify_and_run(
   run_sign_wasm(&SignWasmOptions { wasm_path: ps(&denied_wasm), secret_key_path: ps(&sk_path), plugin_name: Some("denied-plug".into()), ..Default::default() }).unwrap();
   let del_err = run_verify_wasm(&VerifyWasmOptions { wasm_path: ps(&denied_wasm), trust_keys: vec![ps(&ts)], plugin_name: Some("denied-plug".into()), ..Default::default() }).unwrap_err();
   assert!(del_err.contains("denied-plug") && del_err.contains("not delegated"), "expected TUF delegation error, got: {del_err}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by signed_update_and_ledger_checkpoint_sigkill_recover_cleanly"]
+fn cli_atomic_writes_sigkill_worker() {
+  use cordis_cli::{TrustAddOptions, run_trust_add};
+  use std::io::Write as _;
+
+  let Ok(mode) = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_MODE") else { return };
+  let Ok(target_path) = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_TARGET") else { return };
+  let max_count: u64 = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
+  let mut stdout = std::io::stdout().lock();
+
+  match mode.as_str() {
+    "signed_update" => {
+      let store_path = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_STORE").expect("store path");
+      let root_sk = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_KEY").expect("root sk");
+      let pk_path = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_PK").expect("pk path");
+      for step in 1..max_count {
+        run_trust_add(&TrustAddOptions {
+          store_path: store_path.clone(),
+          public_key_path: pk_path.clone(),
+          role: Some("wasm-plugin".into()),
+          not_before: None,
+          key_expires_at: None,
+          signer_name: None,
+          root_key_path: Some(root_sk.clone()),
+          key_env: None,
+          password_stdin: false,
+          expires_at: Some(9_000_000_000 + step),
+          out_path: Some(target_path.clone()),
+          json: false,
+        })
+        .unwrap();
+        writeln!(stdout, "PROGRESS:{step}").unwrap();
+        stdout.flush().unwrap();
+      }
+    }
+    "ledger_checkpoint" => {
+      let ledger_path = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_LEDGER").expect("ledger path");
+      let cp_sk = std::env::var("CORDIS_CLI_ATOMIC_SIGKILL_KEY").expect("cp sk");
+      for step in 1..max_count {
+        run_sign_ledger(&SignLedgerOptions {
+          ledger_path: ledger_path.clone(),
+          secret_key_path: cp_sk.clone(),
+          out_path: Some(target_path.clone()),
+          origin: Some("example.com/sigkill-ledger".into()),
+          ..Default::default()
+        })
+        .unwrap();
+        writeln!(stdout, "PROGRESS:{step}").unwrap();
+        stdout.flush().unwrap();
+      }
+    }
+    other => panic!("unknown CORDIS_CLI_ATOMIC_SIGKILL_MODE: {other}"),
+  }
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_update_and_ledger_checkpoint_sigkill_recover_cleanly() {
+  use cordis_cli::{TrustAddOptions, TrustInitOptions, run_trust_add, run_trust_init};
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command as StdCommand, Stdio};
+
+  let dir = TestProject::new("cli-atomic-sigkill");
+  let exe = std::env::current_exe().unwrap();
+
+  let run_sigkill_round = |mode: &str, target: &std::path::Path, extra_env: &[(&str, String)], kill_after: u64| {
+    let mut cmd = StdCommand::new(&exe);
+    cmd
+      .args(["--exact", "slsa_and_witness_tests::cli_atomic_writes_sigkill_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_CLI_ATOMIC_SIGKILL_MODE", mode)
+      .env("CORDIS_CLI_ATOMIC_SIGKILL_TARGET", target)
+      .env("CORDIS_CLI_ATOMIC_SIGKILL_MAX", (kill_after + 5_000).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit());
+    for (k, v) in extra_env {
+      cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last = 0u64;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "{mode}: SIGKILL worker exited before PROGRESS:{kill_after} (last={last})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(step) = rest.parse::<u64>()
+      {
+        last = step;
+        if step >= kill_after {
+          break;
+        }
+      }
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "{mode}: expected worker killed by SIGKILL (9), got {status:?}");
+    last
+  };
+
+  // 1. write_signed_update_atomic SIGKILL crash recovery
+  let store_path = dir.path().join("trust.postcard");
+  let update_path = dir.path().join("signed.update.postcard");
+  let root_kg = gen_key(&dir, "root", KeygenRole::Root, None, true).unwrap();
+  let wasm_kg = gen_key(&dir, "wasm", KeygenRole::WasmPlugin, None, true).unwrap();
+  run_trust_init(&TrustInitOptions {
+    store_path: ps(&store_path),
+    public_key_path: Some(ps(&root_kg.public_key_path)),
+    role: Some("root".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    force: true,
+    json: false,
+  })
+  .unwrap();
+  let _ = run_sigkill_round(
+    "signed_update",
+    &update_path,
+    &[("CORDIS_CLI_ATOMIC_SIGKILL_STORE", ps(&store_path)), ("CORDIS_CLI_ATOMIC_SIGKILL_KEY", ps(&root_kg.secret_key_path)), ("CORDIS_CLI_ATOMIC_SIGKILL_PK", ps(&wasm_kg.public_key_path))],
+    8,
+  );
+  let applied = cordis_cli::run_trust_apply(&cordis_cli::TrustApplyOptions { store_path: ps(&store_path), update_path: ps(&update_path), now: Some(2_000), json: false })
+    .expect("signed update written before SIGKILL must decode, verify, and apply cleanly");
+  assert_eq!(applied.version, 1);
+  run_trust_add(&TrustAddOptions {
+    store_path: ps(&store_path),
+    public_key_path: ps(&wasm_kg.public_key_path),
+    role: Some("wasm-plugin".into()),
+    not_before: None,
+    key_expires_at: None,
+    signer_name: None,
+    root_key_path: Some(ps(&root_kg.secret_key_path)),
+    key_env: None,
+    password_stdin: false,
+    expires_at: Some(9_999_999_999),
+    out_path: Some(ps(&update_path)),
+    json: false,
+  })
+  .unwrap();
+
+  // 2. sign_and_write_ledger_checkpoint SIGKILL crash recovery
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..4u32 {
+    ledger.append("sigkill.ev", blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  let ledger_path = dir.write_file("audit.ledger.postcard", ledger.to_postcard().unwrap());
+  let checkpoint_path = dir.path().join("audit.checkpoint.postcard");
+  let cp_kg = gen_key(&dir, "cp", KeygenRole::Checkpoint, None, true).unwrap();
+  let _ = run_sigkill_round("ledger_checkpoint", &checkpoint_path, &[("CORDIS_CLI_ATOMIC_SIGKILL_LEDGER", ps(&ledger_path)), ("CORDIS_CLI_ATOMIC_SIGKILL_KEY", ps(&cp_kg.secret_key_path))], 8);
+  let verified = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ps(&ledger_path),
+    sig_path: Some(ps(&checkpoint_path)),
+    trust_keys: vec![ps(cp_kg.trust_store_path.as_ref().unwrap())],
+    origin: Some("example.com/sigkill-ledger".into()),
+    ..Default::default()
+  })
+  .expect("ledger checkpoint must remain intact and verifiable after SIGKILL");
+  assert_eq!(verified.entry_count, 4);
 }

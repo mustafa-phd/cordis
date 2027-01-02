@@ -664,6 +664,11 @@ impl FsWalkBackend {
     }
     String::from_utf8(buf).ok()
   }
+  async fn read_info_exclude(&self, gitdir_url: &Url, policy: Option<&FsPolicy>) -> Option<String> {
+    let info_url = join_child_url(gitdir_url, "info").ok()?;
+    let ex_url = join_child_url(&info_url, "exclude").ok()?;
+    if policy.is_none_or(|p| p.permits(&ex_url, FsPermissionSet::READ)) { self.read_bounded_file(&ex_url).await } else { None }
+  }
   async fn read_git_exclude_at(&self, dir_url: &Url, policy: Option<&FsPolicy>) -> (bool, Option<String>) {
     let Ok(git_url) = join_child_url(dir_url, ".git") else { return (false, None) };
     if !policy.is_none_or(|p| p.permits(&git_url, FsPermissionSet::READ)) {
@@ -674,15 +679,7 @@ impl FsWalkBackend {
       EntryType::Directory => {
         let mut g = git_url;
         ensure_trailing_slash(&mut g);
-        let content = if let Ok(info_url) = join_child_url(&g, "info")
-          && let Ok(ex_url) = join_child_url(&info_url, "exclude")
-          && policy.is_none_or(|p| p.permits(&ex_url, FsPermissionSet::READ))
-        {
-          self.read_bounded_file(&ex_url).await
-        } else {
-          None
-        };
-        (true, content)
+        (true, self.read_info_exclude(&g, policy).await)
       }
       EntryType::File => {
         let content = if let Some(text) = self.read_bounded_file(&git_url).await
@@ -691,15 +688,7 @@ impl FsWalkBackend {
           let mut base = dir_url.clone();
           ensure_trailing_slash(&mut base);
           let joined = if raw_gitdir.ends_with('/') { base.join(raw_gitdir).ok() } else { base.join(&format!("{raw_gitdir}/")).ok() };
-          if let Some(gitdir_url) = joined.filter(|u| u.scheme() == dir_url.scheme())
-            && let Ok(info_url) = join_child_url(&gitdir_url, "info")
-            && let Ok(ex_url) = join_child_url(&info_url, "exclude")
-            && policy.is_none_or(|p| p.permits(&ex_url, FsPermissionSet::READ))
-          {
-            self.read_bounded_file(&ex_url).await
-          } else {
-            None
-          }
+          if let Some(gitdir_url) = joined.filter(|u| u.scheme() == dir_url.scheme()) { self.read_info_exclude(&gitdir_url, policy).await } else { None }
         } else {
           None
         };

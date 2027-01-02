@@ -53,6 +53,13 @@ pub struct DsseEnvelope {
   pub signatures: Vec<DsseSignature>,
 }
 
+pub(super) struct IndexedVerification {
+  pub(super) index: usize,
+  pub(super) signer: Blake3Hash,
+  pub(super) payload: Vec<u8>,
+  pub(super) pae: Vec<u8>,
+}
+
 impl DsseEnvelope {
   fn sign_with(sk: &MlDsa65SecretKey, payload_type: String, payload: &[u8], deterministic: bool) -> Result<Self, IntegrityError> {
     check_bounded_str(payload_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))?;
@@ -196,21 +203,19 @@ impl DsseEnvelope {
     Err(if collapse_err { IntegrityError::VerificationFailed } else { first_err.unwrap_or(IntegrityError::VerificationFailed) })
   }
 
-  fn verify_signatures_indexed<'a>(
-    &self, resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool,
-  ) -> Result<(usize, Blake3Hash, Vec<u8>, Vec<u8>), IntegrityError> {
+  fn verify_signatures_indexed<'a>(&self, resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<IndexedVerification, IntegrityError> {
     self.validate_bounds()?;
     if self.signatures.is_empty() {
       return Err(IntegrityError::VerificationFailed);
     }
     let payload = self.decode_payload()?;
     let pae = dsse_pae(&self.payload_type, &payload);
-    let (idx, kid) = Self::scan_signatures(&self.signatures, &pae, resolve, collapse_err)?;
-    Ok((idx, kid, payload, pae))
+    let (index, signer) = Self::scan_signatures(&self.signatures, &pae, resolve, collapse_err)?;
+    Ok(IndexedVerification { index, signer, payload, pae })
   }
 
   fn verify_signatures<'a>(&self, resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, collapse_err: bool) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
-    self.verify_signatures_indexed(resolve, collapse_err).map(|(_, kid, payload, _)| (kid, payload))
+    self.verify_signatures_indexed(resolve, collapse_err).map(|v| (v.signer, v.payload))
   }
 
   pub fn verify_with_key(&self, pk: &MlDsa65PublicKey) -> Result<Vec<u8>, IntegrityError> {
@@ -226,9 +231,7 @@ impl DsseEnvelope {
     self.verify_with_trust_store_for_role_and_path_at(store, required_role, None, now_unix_secs)
   }
 
-  pub(super) fn verify_with_trust_store_for_role_without_path_at(
-    &self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64,
-  ) -> Result<(usize, Blake3Hash, Vec<u8>, Vec<u8>), IntegrityError> {
+  pub(super) fn verify_with_trust_store_for_role_without_path_at(&self, store: &TrustStore, required_role: KeyRoles, now_unix_secs: u64) -> Result<IndexedVerification, IntegrityError> {
     self.verify_signatures_indexed(|kid| store.resolve_key_for_role_unchecked_path_at(kid, required_role, now_unix_secs), false)
   }
 

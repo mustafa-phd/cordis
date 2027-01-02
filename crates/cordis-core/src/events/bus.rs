@@ -139,15 +139,16 @@ impl EventBus {
     if snap.entries.is_empty() {
       return;
     }
-    self.emit_exact_only_slow::<E>(scope, emitter, &snap.entries, make_payload());
+    let payload = make_payload();
+    self.emit_exact_only_slow::<E>(scope, emitter, &snap.entries, &payload);
   }
   #[cold]
   #[inline(never)]
-  fn emit_exact_only_slow<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, emitter: &IdPath, entries: &[Arc<HookEntry>], payload: E::Payload) {
+  fn emit_exact_only_slow<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, emitter: &IdPath, entries: &[Arc<HookEntry>], payload: &E::Payload) {
     let Some(_depth) = SyncDepthGuard::enter() else {
       return;
     };
-    let mut p = &payload;
+    let mut p = payload;
     let is_internal_non_fiber = const { is_internal_event_name(E::NAME) } && !payload_needs_auth::<E::Payload>();
     let eligible = |h: &HookEntry, p: &&E::Payload| {
       if is_internal_non_fiber && !h.is_root && !h.fiber_path.as_ref().is_some_and(|fp| fp.is_ancestor_of(emitter)) {
@@ -285,6 +286,27 @@ impl EventBus {
       (ver & wild_bit) == 0 || self.snap_wild_clean_ep(snap, sync_only)
     })
   }
+  #[inline(always)]
+  fn classify_empty_outcome<R>(wild_sync_only: Option<bool>, has_wild_for: impl FnOnce(bool) -> bool) -> FastSnapOutcome<R> {
+    match wild_sync_only {
+      Some(s) if has_wild_for(s) => {
+        if s {
+          FastSnapOutcome::WildOnly
+        } else {
+          FastSnapOutcome::Miss
+        }
+      }
+      _ => FastSnapOutcome::Empty,
+    }
+  }
+  #[inline(always)]
+  fn finish_fast_snap_hit<R>(&self, ver: u64, snap: &Arc<HookSnap>, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>, bool) -> Result<R, ()>) -> FastSnapOutcome<R> {
+    let clean = self.wild_snap_clean_fast(ver, snap, wild_sync_only);
+    if clean || wild_sync_only == Some(true) {
+      return on_hit(snap, !clean).map_or(FastSnapOutcome::Miss, FastSnapOutcome::Hit);
+    }
+    FastSnapOutcome::Miss
+  }
   #[cold]
   #[inline(never)]
   fn try_fast_snap_miss<R>(&self, shard: &EventShard, name: &'static str, wild_sync_only: Option<bool>, on_hit: impl FnOnce(&Arc<HookSnap>, bool) -> Result<R, ()>) -> FastSnapOutcome<R> {
@@ -293,13 +315,7 @@ impl EventBus {
       return FastSnapOutcome::Miss;
     }
     if (ver & SHARD_NONEMPTY_BIT) == 0 {
-      return if wild_sync_only == Some(true) && self.has_wild_for(true) {
-        FastSnapOutcome::WildOnly
-      } else if wild_sync_only.is_some_and(|s| self.has_wild_for(s)) {
-        FastSnapOutcome::Miss
-      } else {
-        FastSnapOutcome::Empty
-      };
+      return Self::classify_empty_outcome(wild_sync_only, |s| self.has_wild_for(s));
     }
     match shard.lookup_clean_snap(name) {
       Ok(Some(snap)) => {
@@ -314,13 +330,7 @@ impl EventBus {
       }
       Ok(None) => {
         if !shard.pending_inserts.load(Ordering::Acquire) && shard.version.load(Ordering::Acquire) == ver {
-          return if wild_sync_only == Some(true) && self.has_wild_for(true) {
-            FastSnapOutcome::WildOnly
-          } else if wild_sync_only.is_some_and(|s| self.has_wild_for(s)) {
-            FastSnapOutcome::Miss
-          } else {
-            FastSnapOutcome::Empty
-          };
+          return Self::classify_empty_outcome(wild_sync_only, |s| self.has_wild_for(s));
         }
         FastSnapOutcome::Miss
       }
@@ -336,32 +346,18 @@ impl EventBus {
       if (ver & TRACE_ACTIVE_BIT) != 0 {
         return FastSnapOutcome::Miss;
       }
-      return if wild_sync_only == Some(true) && (ver & WILD_ACTIVE_BIT) != 0 {
-        FastSnapOutcome::WildOnly
-      } else if wild_sync_only.is_some_and(|s| (ver & if s { WILD_ACTIVE_BIT } else { ALL_WILD_BITS }) != 0) {
-        FastSnapOutcome::Miss
-      } else {
-        FastSnapOutcome::Empty
-      };
+      return Self::classify_empty_outcome(wild_sync_only, |s| (ver & if s { WILD_ACTIVE_BIT } else { ALL_WILD_BITS }) != 0);
     }
     let single = shard.load_fast_single();
     if let Some(snap) = single.as_ref() {
       if Self::str_eq_fast(snap.topic, E::NAME) {
-        let clean = self.wild_snap_clean_fast(ver, snap, wild_sync_only);
-        if clean || wild_sync_only == Some(true) {
-          return on_hit(snap, !clean).map_or(FastSnapOutcome::Miss, FastSnapOutcome::Hit);
-        }
-        return FastSnapOutcome::Miss;
+        return self.finish_fast_snap_hit(ver, snap, wild_sync_only, on_hit);
       }
     } else {
       drop(single);
       let table = shard.load_fast_table();
       if let Some(snap) = table.as_ref().and_then(|t| t.lookup_snap(name_hash, E::NAME)) {
-        let clean = self.wild_snap_clean_fast(ver, snap, wild_sync_only);
-        if clean || wild_sync_only == Some(true) {
-          return on_hit(snap, !clean).map_or(FastSnapOutcome::Miss, FastSnapOutcome::Hit);
-        }
-        return FastSnapOutcome::Miss;
+        return self.finish_fast_snap_hit(ver, snap, wild_sync_only, on_hit);
       }
     }
     self.try_fast_snap_miss(shard, E::NAME, wild_sync_only, on_hit)

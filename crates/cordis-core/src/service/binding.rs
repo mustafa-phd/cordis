@@ -207,7 +207,7 @@ impl ServiceBinding {
     self.closing.load(Ordering::Acquire)
   }
   #[cold]
-  pub(super) fn has_dependent_ancestor(&self, fiber: &Fiber) -> bool {
+  fn has_dependent_ancestor(&self, fiber: &Fiber) -> bool {
     let d = lock(&self.dependents);
     !d.1.is_empty() && fiber.ancestor_ids().iter().any(|id| d.1.get(id).is_some())
   }

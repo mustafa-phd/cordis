@@ -234,7 +234,7 @@ if (c3.oNonce !== '' || c3.oAttr !== null || c3.sNonce !== '' || c3.sAttr !== nu
   throw new Error('Empty nonce mismatch: ' + JSON.stringify(c3));
 }
 "#;
-  let js_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
+  let js_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
   let out = std::process::Command::new("node").args(["-e", node_script]).arg(&js_path).output().expect("execute node to verify hmr_client.js CSP nonce");
   assert!(out.status.success(), "node CSP nonce check failed:\n{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -392,7 +392,7 @@ if (r5.length !== 1 || r5[0].nonceAtInsert !== '' || r5[0].attrAtInsert !== null
   throw new Error('Case 5 failed: ' + JSON.stringify(r5));
 }
 "#;
-  let js_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
+  let js_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/hmr_client.js");
   let out = std::process::Command::new("node").args(["-e", node_script]).arg(&js_path).output().expect("execute node to verify swapCss CSP nonce");
   assert!(out.status.success(), "node swapCss CSP nonce check failed:\n{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -3147,9 +3147,8 @@ async fn watch_dir_async_failure_leaves_no_stale_state_and_allows_retry() {
   ctx.provide::<TemplateService>(Arc::clone(&tpl_svc)).unwrap();
   let hmr = WasmHmr::with_defaults(ctx, test_loader());
 
-  let err = match hmr.watch_dir_async(&fs, url.clone()).await {
-    Err(err) => err,
-    Ok(_) => panic!("first watch_dir_async must fail"),
+  let Err(err) = hmr.watch_dir_async(&fs, url.clone()).await else {
+    panic!("first watch_dir_async must fail");
   };
   assert!(matches!(err, HmrError::Fs(_)), "expected HmrError::Fs, got {err:?}");
   assert!(hmr.active_watchers().is_empty(), "failed watch_dir_async must not register stale watcher");
@@ -3303,9 +3302,8 @@ crate::common::mt_test!(wait_watchers_ready_awaits_local_fs_template_watchers_an
   let hmr2 = WasmHmr::with_defaults(Context::new(), test_loader());
   let url = Url::from_directory_path(&root_dir).unwrap();
 
-  let err = match hmr2.watch_dir_async(&fs, url.clone()).await {
-    Err(e) => e,
-    Ok(_) => panic!("first watch_dir_async must fail"),
+  let Err(err) = hmr2.watch_dir_async(&fs, url.clone()).await else {
+    panic!("first watch_dir_async must fail");
   };
   assert!(matches!(err, HmrError::Fs(_)), "expected HmrError::Fs, got: {err:?}");
   assert!(hmr2.active_watchers().is_empty(), "failed watcher must not remain in active_watchers");
@@ -3442,10 +3440,10 @@ crate::common::mt_test!(hmr_template_watcher_recovers_symlinked_and_later_create
   let (ctx, loader, (fs, _m)) = (Context::new(), crate::common::allow_unsigned_wasm_loader(), dir.local_fs());
   let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
   let mut rx = hmr.subscribe();
-  let reg = cordis_cli::TemplateServiceRegistry::new();
+  let reg = TemplateServiceRegistry::new();
   hmr.bind_template_registry(&reg);
 
-  let svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   let _reg_id = reg.register_with_root(Arc::clone(&svc), Some(link_tpls.clone()));
   let _watcher = hmr.watch_dir_async(&fs, dir.url()).await.unwrap();
 
@@ -3456,7 +3454,7 @@ crate::common::mt_test!(hmr_template_watcher_recovers_symlinked_and_later_create
 
   // 2. Later-created root: register service before its root directory exists, then create the dir and write a template.
   let late_root = dir.join("late_tpls");
-  let late_svc = Arc::new(cordis_template::TemplateService::with_config(cordis_template::TemplateConfig::default()));
+  let late_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
   let _late_id = reg.register_with_root(Arc::clone(&late_svc), Some(late_root.clone()));
 
   std::fs::create_dir_all(&late_root).unwrap();
@@ -3743,7 +3741,7 @@ crate::common::mt_test!(hmr_reload_resolves_sidecar_first_and_bounds_wasm_read_t
   // 2. With a valid sidecar, oversized sparse .wasm files (both < 64 MiB and > 64 MiB) must be
   // rejected against the strict effective limit without buffering beyond strict_limit.
   let valid_man = WasmPluginManifest::new("bounded");
-  wr(&sidecar_path, cordis_package_wasm::encode_postcard(&valid_man).unwrap());
+  wr(&sidecar_path, encode_postcard(&valid_man).unwrap());
   for oversized_bytes in [16 * 1024 * 1024u64, 128 * 1024 * 1024u64] {
     let f = std::fs::File::create(&wasm_path).unwrap();
     f.set_len(oversized_bytes).unwrap();
@@ -3969,7 +3967,7 @@ crate::common::mt_test!(wasm_head_hook_error_reaches_strict_ssr_render_head, asy
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let slot = WasmPluginHandleSlot::new();
   slot.set(obs.latest_handle().unwrap());
-  let caller = cordis_package_wasm::WasmRpcCallerContext::host().with_context(rt.ctx().clone()).with_plugin_handle(slot);
+  let caller = WasmRpcCallerContext::host().with_context(rt.ctx().clone()).with_plugin_handle(slot);
   let req = RegisterHeadHookRequest { event_name: "boom-head".into(), priority: 0 };
   ssr_svc.call_with_context(&caller, "register_head_hook", encode_postcard(&req).unwrap()).await.unwrap();
 

@@ -9,7 +9,7 @@ use super::{
 use crate::{MAX_MANIFEST_FILE_BYTES, ensure};
 use cordis_fs::{ConfineError, canonicalize_confined};
 use cordis_package_wasm::manifest::sidecar_io::{
-  confine_sidecar_with_canon, decode_bundle_envelope, decode_optional_sidecar, normalize_wasm_specifier, read_confined_wasm_bundle, read_confined_wasm_provenance,
+  confine_sidecar_with_canon, decode_bundle_envelope, decode_optional_sidecar, normalize_wasm_specifier, read_confined_wasm_bundle, read_confined_wasm_provenance, read_confined_wasm_tuf_bundle,
   validate_confined_wasm_specifier_with_canon,
 };
 use cordis_package_wasm::{
@@ -29,6 +29,7 @@ fn probe_confined_sidecars(wasm_path: &Path, base_dir: Option<&Path>, canon_base
   let sidecars = read_confined_wasm_sidecars(target, base.as_deref(), crate::MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES).map_err(|e| e.to_string())?;
   Ok((decode_optional_sidecar(sidecars.manifest_path.as_deref(), sidecars.manifest_bytes.as_deref())?, sidecars.sig_path))
 }
+#[derive(Clone, Copy)]
 struct WorkerCapCliGrants<'a> {
   wasm_inject: &'a [String],
   env_allow_list: &'a [String],
@@ -210,7 +211,7 @@ fn load_wasm_dependency_from_path(
 }
 pub(crate) async fn read_confined_provenance_async(wasm_path: PathBuf, base_dir: Option<PathBuf>) -> Result<Option<cordis_package_wasm::DsseEnvelope>, String> {
   crate::blocking(
-    move || match cordis_package_wasm::manifest::sidecar_io::read_confined_wasm_provenance(&wasm_path, base_dir.as_deref(), cordis_package_wasm::MAX_DSSE_ENVELOPE_BYTES) {
+    move || match read_confined_wasm_provenance(&wasm_path, base_dir.as_deref(), cordis_package_wasm::MAX_DSSE_ENVELOPE_BYTES) {
       Ok(Some((p, prov_bytes))) => {
         let json = std::str::from_utf8(&prov_bytes).map_err(|e| format!("invalid provenance UTF-8 {}: {e}", p.display()))?;
         let prov_env = cordis_package_wasm::DsseEnvelope::from_json(json).map_err(|e| format!("invalid provenance envelope {}: {e}", p.display()))?;
@@ -222,6 +223,9 @@ pub(crate) async fn read_confined_provenance_async(wasm_path: PathBuf, base_dir:
     |e| format!("provenance read task failed: {e}"),
   )
   .await
+}
+pub(crate) async fn read_confined_tuf_bundle_async(wasm_path: PathBuf) -> Result<Option<cordis_package_wasm::TufMetadataBundle>, String> {
+  crate::blocking(move || read_confined_wasm_tuf_bundle(&wasm_path).map_err(|e| e.to_string()), |e| format!("TUF metadata read task failed: {e}")).await
 }
 fn resolve_confined_wasm_path(spec: &str, base_dir: Option<&Path>, canon_base: Option<&Path>) -> Result<PathBuf, String> {
   let clean = normalize_wasm_specifier(spec);

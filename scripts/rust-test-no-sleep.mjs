@@ -140,26 +140,21 @@ const stripRust = (src) => {
 }
 
 const bad = []
+const badSkips = []
 for (const file of files) {
   const raw = fs.readFileSync(file, 'utf8')
   const rawLines = raw.split(/\r?\n/)
   const codeLines = stripRust(raw).split(/\r?\n/)
-  const isCommonAsync = file === 'tests/common_async.rs' || file.endsWith('/tests/common_async.rs')
   let braceDepth = 0
   let pendingPaused = false
   let pendingDepth = -1
   let pausedDepth = -1
-  let pendingPollUntil = false
-  let pollUntilDepth = -1
   let attr = ''
   let attrDepth = 0
   for (let idx = 0; idx < codeLines.length; idx++) {
     const line = codeLines[idx]
+    const rawLine = rawLines[idx]
     let pausedOnLine = pausedDepth !== -1
-    if (isCommonAsync && /\bfn\s+poll_until\b/.test(line)) {
-      pendingPollUntil = true
-    }
-    let inPollUntilOnLine = pollUntilDepth !== -1
     for (let j = 0; j < line.length; j++) {
       const ch = line[j]
       if (attrDepth > 0) {
@@ -190,16 +185,10 @@ for (const file of files) {
           pausedOnLine = true
           pendingPaused = false
         }
-        if (pendingPollUntil) {
-          pollUntilDepth = braceDepth
-          inPollUntilOnLine = true
-          pendingPollUntil = false
-        }
         braceDepth++
       } else if (ch === '}') {
         braceDepth = Math.max(0, braceDepth - 1)
         if (pausedDepth !== -1 && braceDepth <= pausedDepth) pausedDepth = -1
-        if (pollUntilDepth !== -1 && braceDepth <= pollUntilDepth) pollUntilDepth = -1
       }
     }
     if (/(?<![\w.])sleep\s*\(/.test(line) && !/\bfn\s+sleep\s*\(/.test(line)) {
@@ -208,20 +197,35 @@ for (const file of files) {
         (/(?:\w+::)+sleep\s*\(/.test(line) &&
           !/(?:^|[^\w:])(?:tokio::)?time::sleep\s*\(/.test(line))
       if (isNonTokioSleep || !pausedOnLine) {
-        bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
+        bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
       }
     }
     if (/(?<![\w.])park_timeout\s*\(/.test(line) && !/\bfn\s+park_timeout\s*\(/.test(line)) {
-      bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
+      bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
     }
     const hasInterval =
-      (/(?:tokio::)?time::interval\s*\(/.test(line) ||
-        (/(?<![\w.])interval_at\s*\(/.test(line) && !/\bfn\s+interval_at\s*\(/.test(line))) &&
-      !inPollUntilOnLine
+      /(?:tokio::)?time::interval\s*\(/.test(line) ||
+      (/(?<![\w.])interval_at\s*\(/.test(line) && !/\bfn\s+interval_at\s*\(/.test(line))
     const hasSleepUntil =
       /(?<![\w.])sleep_until\s*\(/.test(line) && !/\bfn\s+sleep_until\s*\(/.test(line)
     if ((hasInterval || hasSleepUntil) && !pausedOnLine) {
-      bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
+      bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
+    }
+    if (/\b(?:e?println!)\s*\([^)]*\bskip(?:ping|ped)?\b/i.test(rawLine)) {
+      const nextCode = (codeLines[idx + 1] ?? '') + ' ' + (codeLines[idx + 2] ?? '')
+      if (/\breturn\s*;/.test(line) || /\breturn\s*;/.test(nextCode)) {
+        badSkips.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
+      }
+    }
+    if (/^\s*return\s*;\s*$/.test(line) && idx > 0) {
+      const prevRaw = `${rawLines[idx - 2] ?? ''}\n${rawLines[idx - 1] ?? ''}`
+      if (
+        (/\/\/.*\b(?:skip(?:ping|ped)?|exit early|bypass(?:es)?\b.*\broot)\b/i.test(prevRaw) &&
+          !/run_unprivileged_self_test|CORDIS_.*_DROPPED_UID/.test(prevRaw)) ||
+        /\bif\s+!\s*Command::new\s*\(/.test(prevRaw)
+      ) {
+        badSkips.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
+      }
     }
   }
 }
@@ -231,5 +235,12 @@ if (bad.length) {
     'Wall-clock sleep/interval/park_timeout found in Rust tests (use #[tokio::test(start_paused = true)] or synchronization primitives instead):',
   )
   for (const hit of bad) console.error(`  ${hit}`)
+  process.exit(1)
+}
+if (badSkips.length) {
+  console.error(
+    'Silent early-return test skip found in Rust tests (fail closed or drop privileges via subprocess instead):',
+  )
+  for (const hit of badSkips) console.error(`  ${hit}`)
   process.exit(1)
 }

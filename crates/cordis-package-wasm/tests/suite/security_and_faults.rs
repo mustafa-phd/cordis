@@ -2906,7 +2906,11 @@ async fn wasm_component_max_tables_and_max_memories_pooling_and_ondemand() {
     let wide_t = WasmResourceLimits { max_tables: 4, enable_pooling_allocator: pooling, ..Default::default() };
     let l_tight_t = permissive_loader(tight_t);
     let l_wide_t = permissive_loader(wide_t);
-    assert!(common::mount_loaded(&ctx, &l_tight_t, &format!("tbl-tight-{pooling}"), multi_table_wasm.clone()).await.is_err(), "pooling={pooling}: 3 tables must fail when max_tables=2");
+    let tbl_err = common::mount_loaded(&ctx, &l_tight_t, &format!("tbl-tight-{pooling}"), multi_table_wasm.clone()).await.err().expect("3 tables must fail when max_tables=2").to_string();
+    assert!(
+      tbl_err.to_ascii_lowercase().contains("table") || tbl_err.to_ascii_lowercase().contains("limit") || tbl_err.to_ascii_lowercase().contains("resource"),
+      "pooling={pooling}: unexpected table-limit error: {tbl_err}"
+    );
     let (ft, ht) = common::mount_loaded(&ctx, &l_wide_t, &format!("tbl-wide-{pooling}"), multi_table_wasm.clone()).await.expect("3 tables must succeed when max_tables=4");
     ht.call_service("svc", "ping", vec![]).await.expect("call multi-table component");
     ft.dispose().await.expect("dispose multi-table");
@@ -2916,7 +2920,11 @@ async fn wasm_component_max_tables_and_max_memories_pooling_and_ondemand() {
     let wide_m = WasmResourceLimits { max_memories: 4, enable_pooling_allocator: pooling, ..Default::default() };
     let l_tight_m = permissive_loader(tight_m);
     let l_wide_m = permissive_loader(wide_m);
-    assert!(common::mount_loaded(&ctx, &l_tight_m, &format!("mem-tight-{pooling}"), multi_mem_wasm.clone()).await.is_err(), "pooling={pooling}: 3 memories must fail when max_memories=2");
+    let mem_err = common::mount_loaded(&ctx, &l_tight_m, &format!("mem-tight-{pooling}"), multi_mem_wasm.clone()).await.err().expect("3 memories must fail when max_memories=2").to_string();
+    assert!(
+      mem_err.to_ascii_lowercase().contains("memor") || mem_err.to_ascii_lowercase().contains("limit") || mem_err.to_ascii_lowercase().contains("resource"),
+      "pooling={pooling}: unexpected memory-limit error: {mem_err}"
+    );
     let (fm, hm) = common::mount_loaded(&ctx, &l_wide_m, &format!("mem-wide-{pooling}"), multi_mem_wasm.clone()).await.expect("3 memories must succeed when max_memories=4");
     hm.call_service("svc", "ping", vec![]).await.expect("call multi-memory component");
     fm.dispose().await.expect("dispose multi-memory");

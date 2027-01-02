@@ -126,7 +126,8 @@ async fn declarative_server_and_http_typed_intercepts_and_standalone_builtins() 
   std::fs::write(static_dir.join("hello.txt"), "hi-static").unwrap();
 
   assert!(validate_builtin_service_config("@cordisjs/server-static", &cordis_cli::parse_yaml("root: public").value).is_ok());
-  assert!(validate_builtin_service_config("@cordisjs/server-static", &cordis_cli::parse_yaml("root: ''").value).is_err());
+  let root_err = validate_builtin_service_config("@cordisjs/server-static", &cordis_cli::parse_yaml("root: ''").value).unwrap_err();
+  assert!(root_err.contains("root"), "expected empty root validation error, got: {root_err}");
   assert!(validate_builtin_service_config("@cordisjs/server-acl", &cordis_cli::parse_yaml("default_action: allow").value).is_ok());
 
   let cfg_path = dir.path().join("cordis.yml");

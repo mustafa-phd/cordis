@@ -41,9 +41,11 @@ pub fn assert_parse_err(src: &str, expected_sub: &str) {
     other => panic!("expected Parse error containing `{expected_sub}`, got {other:?}"),
   }
 }
+#[allow(clippy::needless_pass_by_value)]
 pub fn assert_cache_err<T: Debug>(res: Result<T, TemplateError>, sub: &str) {
   assert!(matches!(&res, Err(TemplateError::Cache(m)) if m.contains(sub)), "expected Cache error containing `{sub}`, got {res:?}");
 }
+#[allow(clippy::needless_pass_by_value)]
 pub fn assert_cancelled<T: Debug>(res: Result<T, TemplateError>) {
   assert!(matches!(res, Err(TemplateError::Vm { kind: cordis_template::VmErrorKind::Cancelled, .. })), "expected Cancelled, got {res:?}");
 }

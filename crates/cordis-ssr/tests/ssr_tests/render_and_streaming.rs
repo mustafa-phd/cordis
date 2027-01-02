@@ -1117,10 +1117,7 @@ async fn error_boundaries_and_timeouts_across_modes() {
   assert!(has_digest_fallback(&collect_stream_str(make_failing(), Some(no_nonce_opts())).await));
   assert!(has_digest_fallback(&render_to_string(make_failing()).await));
   assert!(has_digest_fallback(&collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback))).await));
-  assert_eq!(
-    collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback).with_error_redaction(cordis_ssr::ErrorRedaction::Expose))).await,
-    format!("<div>{FALLBACK}<span>OK</span></div>")
-  );
+  assert_eq!(collect_stream_str(make_failing(), Some(in_order_opts(ErrorMode::Fallback).with_error_redaction(ErrorRedaction::Expose))).await, format!("<div>{FALLBACK}<span>OK</span></div>"));
   assert_eq!(render_to_string_with_options(make_failing(), &RenderOptions::new().with_error_mode(ErrorMode::Strict)).await, Err(SsrError::Deferred("db timeout".into())));
 
   let strict_doc = body_doc([try_suspense("w1", async { Err::<Html, _>("boom") }), suspense("w2", async { std::future::pending::<Html>().await })]);
@@ -1232,7 +1229,7 @@ async fn custom_error_fallbacks_and_strict_bypass_across_modes() {
   );
   let pb_buf_expose = render_to_string_with_options(
     make_pb_page(),
-    &opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5))).with_error_redaction(cordis_ssr::ErrorRedaction::Expose),
+    &opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5))).with_error_redaction(ErrorRedaction::Expose),
   )
   .await
   .unwrap();
@@ -10669,11 +10666,8 @@ async fn ssr_open_template_root_data_foreign_tail_in_order_deferred_and_fail_clo
   // 3b. InOrderMode deferred payload errors: Graceful (Fallback) emits $cordisDE + invokes on_error; Strict returns Err; Aborted returns SsrError::Aborted.
   let err_hits = Arc::new(AtomicUsize::new(0));
   let err_hits_cb = Arc::clone(&err_hits);
-  let err_graceful_page = document(
-    "en",
-    h("head").child(title("DeferErrGraceful")),
-    h("body").child(h("svg").child(cordis_ssr::try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("boom-defer")) }))),
-  );
+  let err_graceful_page =
+    document("en", h("head").child(title("DeferErrGraceful")), h("body").child(h("svg").child(try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("boom-defer")) }))));
   let graceful_out = drain_html_stream(render_stream_with_options(
     err_graceful_page,
     RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Fallback).with_on_error(move |_| {
@@ -10688,7 +10682,7 @@ async fn ssr_open_template_root_data_foreign_tail_in_order_deferred_and_fail_clo
   assert_eq!(err_hits.load(Ordering::SeqCst), 1, "on_error must be invoked once for deferred payload error");
 
   let err_strict_page =
-    document("en", h("head").child(title("DeferErrStrict")), h("body").child(h("svg").child(cordis_ssr::try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("strict-boom")) }))));
+    document("en", h("head").child(title("DeferErrStrict")), h("body").child(h("svg").child(try_defer_payload("bad", async { Err::<DeferredPayload, _>(SsrError::from("strict-boom")) }))));
   let strict_res = drain_html_stream(render_stream_with_options(
     err_strict_page,
     RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Strict),
@@ -10699,7 +10693,7 @@ async fn ssr_open_template_root_data_foreign_tail_in_order_deferred_and_fail_clo
   let abort_ctrl = AbortController::new();
   let abort_sig = abort_ctrl.signal();
   abort_ctrl.abort();
-  let abort_page = document("en", h("head").child(title("DeferAbort")), h("body").child(h("svg").child(cordis_ssr::try_defer_payload("ab", async { Err::<DeferredPayload, _>(SsrError::Aborted) }))));
+  let abort_page = document("en", h("head").child(title("DeferAbort")), h("body").child(h("svg").child(try_defer_payload("ab", async { Err::<DeferredPayload, _>(SsrError::Aborted) }))));
   let abort_res = drain_html_stream(render_stream_with_options(
     abort_page,
     RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_streaming_mode(StreamingMode::InOrder).with_error_mode(ErrorMode::Fallback).with_abort_signal(abort_sig),
@@ -11132,7 +11126,7 @@ async fn compute_error_digest_matches_redacted_fallback_and_on_error() {
   let observed = Arc::new(Mutex::new(Vec::<String>::new()));
   let obs_cl = Arc::clone(&observed);
   let opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=").with_error_redaction(ErrorRedaction::Redact).with_on_error(move |err| {
-    obs_cl.lock().unwrap().push(cordis_ssr::compute_error_digest(err));
+    obs_cl.lock().unwrap().push(compute_error_digest(err));
   });
   let tree = doc([h("title").text("Err")], [try_suspense(h("p").text("loading"), async { Err::<Html, SsrError>(SsrError::from("secret db failure")) })]);
   let html = render_to_string_with_options(tree, &opts).await.expect("render");
@@ -11152,16 +11146,14 @@ async fn preinit_script_and_module_hoist_dedup_link_headers_swap_runtime_and_ppr
   let tree = doc(
     [h("title").text("Preinit")],
     [
-      cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")),
-      cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")),
-      cordis_ssr::preinit_module("/assets/app.js", None),
-      cordis_ssr::preinit_module("/assets/mod.js", Some("anonymous")),
-      cordis_ssr::preinit_module("/assets/mod.js", Some("anonymous")),
-      cordis_ssr::preinit_script("https://evil.example/ext.js", None),
+      preinit_script("/assets/app.js", Some("anonymous")),
+      preinit_script("/assets/app.js", Some("anonymous")),
+      preinit_module("/assets/app.js", None),
+      preinit_module("/assets/mod.js", Some("anonymous")),
+      preinit_module("/assets/mod.js", Some("anonymous")),
+      preinit_script("https://evil.example/ext.js", None),
       Html::Head(vec![h("script").text("window.__inlineA = 1;"), h("script").text("window.__inlineB = 2;")]),
-      suspense(h("div").text("loading"), async {
-        fragment([cordis_ssr::preinit_script("/assets/app.js", Some("anonymous")), cordis_ssr::preinit_module("/assets/late.js", None), h("p").text("ready")])
-      }),
+      suspense(h("div").text("loading"), async { fragment([preinit_script("/assets/app.js", Some("anonymous")), preinit_module("/assets/late.js", None), h("p").text("ready")]) }),
     ],
   );
   let html = render_to_string_with_options(tree, &opts).await.expect("render");
@@ -11221,7 +11213,7 @@ console.log(JSON.stringify(head._ch.map((e) => (e.getAttribute('type') || 'class
 
   // Verify PPR PostponedState roundtrip preserves Script and ModuleScript HeadKey validation.
   let ppr_opts = RenderOptions::new().with_nonce("dGVzdG5vbmNlMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=");
-  let ppr_doc = doc([h("title").text("PPR")], [cordis_ssr::preinit_script("/ppr/a.js", None), cordis_ssr::preinit_module("/ppr/m.js", None), postpone("slot1", h("span").text("loading"))]);
+  let ppr_doc = doc([h("title").text("PPR")], [preinit_script("/ppr/a.js", None), preinit_module("/ppr/m.js", None), postpone("slot1", h("span").text("loading"))]);
   let state = prerender_with_options(ppr_doc, &ppr_opts).await.expect("prerender");
   let bytes = state.to_bytes().expect("serialize");
   let decoded = PostponedState::from_bytes(&bytes).expect("deserialize valid script HeadKeys");

@@ -348,6 +348,7 @@ impl Bindings {
   fn from_flat(flat: Vec<(String, LogValue)>) -> Self {
     if flat.is_empty() { Self::default() } else { Self { span: None, parent: Some(Arc::new(FlatBindings::new(flat))), overlay: Vec::new() } }
   }
+  #[allow(clippy::needless_pass_by_value)]
   pub fn from_parent(parent: Arc<BTreeMap<String, LogValue>>) -> Self {
     Self::from_flat(parent.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
   }

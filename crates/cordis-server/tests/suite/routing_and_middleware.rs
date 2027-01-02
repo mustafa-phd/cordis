@@ -6389,8 +6389,8 @@ async fn acl_per_route_override_still_blocks_disallowed_hosts_on_non_matching_ro
 #[tokio::test]
 async fn server_request_event_wraps_downstream_dispatch_in_onion_order() {
   let (ctx, srv) = start_no_comp().await;
-  let log: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-  let push = |l: &Arc<std::sync::Mutex<Vec<&'static str>>>, s: &'static str| l.lock().unwrap().push(s);
+  let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+  let push = |l: &Arc<Mutex<Vec<&'static str>>>, s: &'static str| l.lock().unwrap().push(s);
 
   let (l_req, l_pre, l_mw, l_route, l_fb, l_send) = (Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log), Arc::clone(&log));
   let _req_hook = on_cascade::<ServerRequestEvent, _, _>(&ctx, move |p, next| {

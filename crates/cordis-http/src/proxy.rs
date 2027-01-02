@@ -621,9 +621,6 @@ impl HostPatternSet {
       IpAddr::V6(a) => search_cidr_ranges(self.any_v6, &self.v6_cidrs, u128::from(a)) || a.to_ipv4_mapped().is_some_and(|v4| search_cidr_ranges(self.any_v4, &self.v4_cidrs, u32::from(v4))),
     }
   }
-  pub fn matches_normalized_cidr_ip(&self, ip: IpAddr) -> bool {
-    self.matches_cidr_ip(ip)
-  }
   pub fn matches_ip_addr(&self, ip: IpAddr) -> bool {
     self.wildcard || self.matches_ip(ip, None)
   }

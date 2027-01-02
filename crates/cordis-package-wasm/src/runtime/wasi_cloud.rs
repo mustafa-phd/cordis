@@ -126,13 +126,13 @@ impl From<KvOpError> for KvErr {
     }
   }
 }
-pub(super) async fn run_with_opt_timeout<T>(timeout: Option<Duration>, fut: impl std::future::Future<Output = T>) -> Option<T> {
+pub(super) async fn run_with_opt_timeout<T>(timeout: Option<Duration>, fut: impl Future<Output = T>) -> Option<T> {
   match timeout {
     Some(dur) => tokio::time::timeout(dur, fut).await.ok(),
     None => Some(fut.await),
   }
 }
-pub(super) async fn run_with_timeout_err<T>(timeout: Option<Duration>, label: &'static str, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+pub(super) async fn run_with_timeout_err<T>(timeout: Option<Duration>, label: &'static str, fut: impl Future<Output = T>) -> Result<T, String> {
   run_with_opt_timeout(timeout, fut).await.ok_or_else(|| format!("{label} timed out after {}ms", timeout.map_or(0, |d| d.as_millis())))
 }
 async fn run_wasi_kv_write<T: Send + 'static>(kv: KvStore, timeout: Option<Duration>, label: &'static str, op: impl FnOnce(KvStore) -> Result<T, String> + Send + 'static) -> Result<T, KvErr> {
@@ -160,7 +160,7 @@ pub(super) fn lift_bounded_str(store: &wasmtime::StoreContextMut<'_, WasmStoreSt
   }
   Ok(Ok(borrowed.into_owned()))
 }
-pub(super) fn lift_bounded_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<Vec<u8>, String> {
+fn lift_bounded_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<Vec<u8>, String> {
   let slice = b.as_le_slice(store);
   check_payload_len(store.data(), kind, slice.len())?;
   Ok(slice.to_vec())

@@ -44,27 +44,15 @@ pub(crate) struct FlatPlan {
   chunk_flags: TemplateChunkFlags,
   has_check_props_key: bool,
 }
+#[cold]
+#[inline(never)]
 fn write_escaped_text_bounded(s: &str, buf: &mut String, max: usize) -> Result<(), usize> {
-  let mut last = 0;
-  for (i, b) in s.bytes().enumerate() {
-    let ent = match b {
-      b'&' => "&amp;",
-      b'<' => "&lt;",
-      b'>' => "&gt;",
-      _ => continue,
-    };
-    if buf.len().saturating_add(i - last).saturating_add(ent.len()) > max {
-      return Err(max);
-    }
-    buf.push_str(&s[last..i]);
-    buf.push_str(ent);
-    last = i + 1;
-  }
-  let tail = &s[last..];
-  if buf.len().saturating_add(tail.len()) > max {
+  let before = buf.len();
+  write_escaped_text(s, buf);
+  if buf.len() > max {
+    buf.truncate(before);
     return Err(max);
   }
-  buf.push_str(tail);
   Ok(())
 }
 impl FlatPlan {

@@ -64,9 +64,16 @@ impl log::Log for LogBridge {
       };
       let location = record.file_static().zip(record.line());
       let shared_name: Arc<str> = Arc::from(crate::clamp_str(target, MAX_SPAN_NAME_BYTES));
-      self.service.dispatch_with_span((kind, level, false, 0, location), (target, &shared_name, None), vec![LogValue::String(text)], None, Some(snap), move |b, span| {
-        b.set_or_clear_flat_parents(span, base_bindings.as_ref());
-      });
+      self.service.dispatch_with_span(
+        super::DispatchMeta { kind, level, is_report: false, known_epoch: 0, location },
+        (target, &shared_name, None),
+        vec![LogValue::String(text)],
+        None,
+        Some(snap),
+        move |b, span| {
+          b.set_or_clear_flat_parents(span, base_bindings.as_ref());
+        },
+      );
     });
   }
 

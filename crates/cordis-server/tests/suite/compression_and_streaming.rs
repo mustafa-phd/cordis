@@ -2513,7 +2513,7 @@ async fn head_and_non_get_file_requests_ignore_range_per_rfc9110() {
   let single_srv = Server::new_in_memory(&single_ctx, no_comp_cfg()).unwrap();
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
-  let root_url = url::Url::from_directory_path(tmp.path()).unwrap().to_string();
+  let root_url = Url::from_directory_path(tmp.path()).unwrap().to_string();
   let opts = cordis_server::SendFileOptions::new().with_root(root_url);
   let (fs_h, opts_h) = (fs.clone(), opts.clone());
   single_srv

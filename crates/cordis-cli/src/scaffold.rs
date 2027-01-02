@@ -520,6 +520,7 @@ pub enum TargetState {
   NonEmptyDir,
   File,
 }
+#[allow(clippy::needless_pass_by_value)]
 pub fn run_add_with_args(o: ScaffoldOptions, a: AddArgs, cwd: &Path) -> i32 {
   run_add_with_args_reader(&o, &a, cwd, &mut std::io::stdin().lock())
 }
@@ -840,6 +841,7 @@ fn add_run_inner<R: BufRead>(o: &ScaffoldOptions, a: &AddArgs, cwd: &Path, r: &m
   say(&format!("  {done_label} Added plugin \"{cargo}\" to {}\n", manifest_path.display()));
   Ok(())
 }
+#[allow(clippy::needless_pass_by_value)]
 pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
   run_scaffold_with_args_reader(&o, &a, cwd, &mut std::io::stdin().lock())
 }

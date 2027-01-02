@@ -608,24 +608,31 @@ impl From<HttpHeaders> for HeaderReplay {
   }
 }
 
+pub(crate) struct OverlayResult {
+  pub(crate) headers: HttpHeaders,
+  pub(crate) auto_dec_applied: bool,
+  pub(crate) empty_overlay: bool,
+  pub(crate) replay: HeaderReplay,
+}
+
 impl HeaderReplay {
   pub(crate) fn apply_overlay(
     base_raw: &HttpHeaders, base_auto_dec: &HttpHeaders, base_eff_ae: bool, base_auto_dec_applied: bool, eff_auto_dec: bool, overlay: HeaderPatch, touches_ae_or_range: bool,
-  ) -> (HttpHeaders, bool, bool, Self) {
+  ) -> OverlayResult {
     if eff_auto_dec == base_eff_ae && (overlay.is_empty() || !touches_ae_or_range) {
-      let mut hdrs = base_auto_dec.clone();
-      let empty_ov = overlay.is_empty();
-      if !empty_ov {
-        overlay.apply_to_unique(&mut hdrs);
+      let mut headers = base_auto_dec.clone();
+      let empty_overlay = overlay.is_empty();
+      if !empty_overlay {
+        overlay.apply_to_unique(&mut headers);
       }
       let replay = Self { overlay, ..Self::from(base_auto_dec.clone()) };
-      (hdrs, base_auto_dec_applied, empty_ov, replay)
+      OverlayResult { headers, auto_dec_applied: base_auto_dec_applied, empty_overlay, replay }
     } else {
-      let mut hdrs = base_raw.clone();
-      overlay.apply_to_unique(&mut hdrs);
-      let ad = hdrs.apply_auto_accept_encoding(eff_auto_dec);
+      let mut headers = base_raw.clone();
+      overlay.apply_to_unique(&mut headers);
+      let auto_dec_applied = headers.apply_auto_accept_encoding(eff_auto_dec);
       let replay = Self { overlay, auto_ae: Some(eff_auto_dec), ..Self::from(base_raw.clone()) };
-      (hdrs, ad, false, replay)
+      OverlayResult { headers, auto_dec_applied, empty_overlay: false, replay }
     }
   }
 

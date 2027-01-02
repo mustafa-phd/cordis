@@ -2950,7 +2950,8 @@ async fn part_file_read_error_is_non_retryable_io_error() {
 
   // On Linux, reading `/proc/self/mem` at offset 0 fails with EIO, exercising the live `Part::file` stream error path.
   #[cfg(target_os = "linux")]
-  if let Ok(part) = Part::file("/proc/self/mem").await {
+  {
+    let part = Part::file("/proc/self/mem").await.expect("opening /proc/self/mem must succeed on Linux");
     let body = Form::with_boundary("b-io-err").unwrap().part("mem", part).into_body();
     let mut stream = match body {
       RequestBody::Stream { stream, .. } => stream.lock().unwrap().take().unwrap(),

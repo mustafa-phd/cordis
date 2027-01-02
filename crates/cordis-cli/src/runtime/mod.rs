@@ -104,11 +104,11 @@ async fn read_env_file_via_fs(fs: &Fs, path: &str, reader_dir: &Path, has_base_d
   } else {
     cordis_fs::PathInput::from(path)
   };
-  let file = fs.file(input).map_err(|e| map_fs_env_err(path, e))?;
-  let mut stream = file.stream().map_err(|e| map_fs_env_err(path, e))?;
+  let file = fs.file(input).map_err(|e| map_fs_env_err(path, &e))?;
+  let mut stream = file.stream().map_err(|e| map_fs_env_err(path, &e))?;
   let mut buf = Vec::new();
   while let Some(chunk) = stream.next().await {
-    let bytes = chunk.map_err(|e| map_fs_env_err(path, e))?;
+    let bytes = chunk.map_err(|e| map_fs_env_err(path, &e))?;
     if buf.len().saturating_add(bytes.len()) > crate::env::DEFAULT_MAX_ENV_FILE_BYTES {
       return Err(crate::env::EnvError::Io(format!("env file `{path}` exceeds maximum allowed size of {} bytes", crate::env::DEFAULT_MAX_ENV_FILE_BYTES)));
     }
@@ -116,7 +116,7 @@ async fn read_env_file_via_fs(fs: &Fs, path: &str, reader_dir: &Path, has_base_d
   }
   String::from_utf8(buf).map_err(|e| crate::env::EnvError::Io(format!("env file `{path}` is not valid UTF-8: {e}")))
 }
-fn map_fs_env_err(path: &str, err: cordis_fs::FsError) -> crate::env::EnvError {
+fn map_fs_env_err(path: &str, err: &cordis_fs::FsError) -> crate::env::EnvError {
   match err.code {
     cordis_fs::FsErrorCode::NotFound => crate::env::EnvError::NotFound(path.to_owned()),
     cordis_fs::FsErrorCode::PermissionDenied => crate::env::EnvError::PermissionDenied(err.to_string()),
