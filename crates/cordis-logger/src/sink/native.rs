@@ -739,9 +739,9 @@ impl ConsoleBackend {
           init.max_bytes = max_bytes;
           return Ok(());
         }
-        match w.worker.get() {
-          Some(Ok(handle)) => handle.q.resize(cap, max_bytes),
-          _ => Err("exporter worker disconnected"),
+        match w.worker.get_or_init(|| Err(STATIC_ERRS[usize::from(w.err_base) + 1].to_owned())) {
+          Ok(handle) => handle.q.resize(cap, max_bytes),
+          Err(_) => Err("exporter worker disconnected"),
         }
       }
     }

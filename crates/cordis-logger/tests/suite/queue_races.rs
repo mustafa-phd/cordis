@@ -1,9 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, LoggerType, WriterExporter};
+use cordis_logger::{BackpressureMode, Exporter, ExporterConfig, FileExporter, FileExporterConfig, LogValue, LoggerService, LoggerType, WriterExporter};
 
-use crate::common::{GatedWriter, SharedBuf, WriteGate, make_msg};
+use crate::common::{GatedWriter, SharedBuf, WriteGate, block_cfg, make_msg, strip_console};
+use crate::common_temp_dir::TempDir;
 
 #[test]
 fn shared_queue_lossy_concurrent_16_plus_producers_small_capacity_without_flush() {
@@ -238,4 +239,104 @@ fn shared_queue_lossy_large_record_succeeds_after_budget_fragmented_across_shard
   assert_eq!(exp.dropped_count(), 0);
   assert_eq!(exp.last_error(), None);
   assert_eq!(out.line_count(), 1 + IDLE_THREADS + 3);
+}
+
+#[test]
+fn update_queue_limits_concurrent_with_first_export_never_disconnects() {
+  const ROUNDS: usize = 64;
+  const UPDATERS: usize = 4;
+
+  let oversized = "x".repeat(512);
+  for round in 0..ROUNDS {
+    let out = SharedBuf::default();
+    let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Block).with_queue_capacity(64).with_queue_max_bytes(64 * 1024);
+    let exp = Arc::new(WriterExporter::with_config(out.clone(), cfg));
+    let barrier = Arc::new(Barrier::new(UPDATERS + 1));
+
+    std::thread::scope(|s| {
+      for _ in 0..UPDATERS {
+        let (exp, barrier) = (Arc::clone(&exp), Arc::clone(&barrier));
+        s.spawn(move || {
+          barrier.wait();
+          for _ in 0..4 {
+            exp.update_queue_limits(4, 128).unwrap_or_else(|err| panic!("round {round}: spurious update_queue_limits failure during lazy init: {err}"));
+          }
+        });
+      }
+
+      barrier.wait();
+      exp.export(&make_msg(1, 1_700_000_000_001, "init", LoggerType::Info, "first")).unwrap_or_else(|err| panic!("round {round}: first export failed: {err}"));
+    });
+
+    exp.flush();
+    assert_eq!(exp.dropped_count(), 0, "round {round}: small first record must not be dropped");
+    assert_eq!(out.line_count(), 1, "round {round}: first record must be written");
+
+    let err = exp.export(&make_msg(2, 1_700_000_000_002, "init", LoggerType::Info, &oversized)).expect_err("updated 128-byte limit must reject 512-byte record");
+    assert!(err.contains("queue full"), "round {round}: expected queue full error, got: {err}");
+    assert_eq!(exp.dropped_count(), 1, "round {round}: oversized record must increment dropped_count");
+
+    exp.update_queue_limits(16, 64 * 1024).unwrap();
+    exp.export(&make_msg(3, 1_700_000_000_003, "init", LoggerType::Info, &oversized)).expect("512-byte record must succeed after growing queue_max_bytes");
+    exp.flush();
+    exp.shutdown();
+
+    assert_eq!(out.line_count(), 2, "round {round}: expected first + grown record");
+    assert_eq!(exp.dropped_count(), 1, "round {round}: only the single oversized record should be dropped");
+  }
+}
+
+#[test]
+fn update_queue_limits_concurrent_with_first_file_log_via_service_reload() {
+  const ROUNDS: usize = 32;
+
+  let dir = TempDir::new("queue-limits-init-race");
+  let oversized = "y".repeat(512);
+  for round in 0..ROUNDS {
+    let path = dir.join(format!("race-{round}.log"));
+    let exp = Arc::new(FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(block_cfg().with_queue_capacity(64).with_queue_max_bytes(64 * 1024))).unwrap());
+    let svc = LoggerService::with_buffer_capacity(0);
+    strip_console(&svc);
+    let id = svc.register_exporter(exp.clone());
+
+    let barrier = Arc::new(Barrier::new(3));
+    std::thread::scope(|s| {
+      for r in 0..2 {
+        let (svc, barrier) = (svc.clone(), Arc::clone(&barrier));
+        s.spawn(move || {
+          barrier.wait();
+          let res = svc.modify_exporter_config(id, |cfg| {
+            cfg.queue_capacity = 4 + r;
+            cfg.queue_max_bytes = 128;
+          });
+          assert_eq!(res, Ok(true), "round {round}: reloader {r} hit spurious error during lazy worker init");
+        });
+      }
+
+      let log = svc.logger("file:init-race");
+      barrier.wait();
+      log.info(vec![LogValue::from("first")]);
+    });
+
+    exp.flush();
+    assert_eq!(svc.exporter_config(id).unwrap().queue_max_bytes, 128);
+    assert_eq!(exp.dropped_count(), 0, "round {round}: first small record must not be dropped");
+
+    svc.logger("file:init-race").info(vec![LogValue::from(oversized.as_str())]);
+    exp.flush();
+    assert_eq!(exp.dropped_count(), 1, "round {round}: updated 128-byte limit must reject 512-byte record");
+    exp.shutdown();
+  }
+}
+
+#[test]
+fn update_queue_limits_after_shutdown_returns_disconnected() {
+  let pre_exp = WriterExporter::with_config(SharedBuf::default(), ExporterConfig::new().with_queue_capacity(16).with_queue_max_bytes(4096));
+  pre_exp.shutdown();
+  assert_eq!(pre_exp.update_queue_limits(8, 1024), Err("exporter worker disconnected"));
+
+  let post_exp = WriterExporter::with_config(SharedBuf::default(), ExporterConfig::new().with_queue_capacity(16).with_queue_max_bytes(4096));
+  post_exp.export(&make_msg(1, 1_700_000_000_001, "shut", LoggerType::Info, "spawn")).unwrap();
+  post_exp.shutdown();
+  assert_eq!(post_exp.update_queue_limits(8, 1024), Err("exporter worker disconnected"));
 }
