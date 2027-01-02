@@ -104,6 +104,22 @@ impl SecretValue {
     }
   }
 
+  /// Consumes the secret and decodes it as a UTF-8 [`String`].
+  ///
+  /// Validates UTF-8 before taking ownership of binary bytes so invalid UTF-8
+  /// secrets remain inside `self` and are zeroized on drop.
+  pub fn into_utf8_string(mut self) -> Result<String, SecretsError> {
+    match &mut self {
+      Self::String(s) => Ok(mem::take(s)),
+      Self::Binary(b) => {
+        if let Err(e) = core::str::from_utf8(b) {
+          return Err(SecretsError::Other(alloc::format!("secret is not valid UTF-8: {e}")));
+        }
+        String::from_utf8(mem::take(b)).map_err(|e| SecretsError::Other(alloc::format!("secret is not valid UTF-8: {e}")))
+      }
+    }
+  }
+
   /// Consumes the secret and returns its inner byte buffer.
   pub fn into_bytes(mut self) -> Vec<u8> {
     match &mut self {
@@ -163,7 +179,12 @@ pub fn get_string(key: &str) -> Result<String, SecretsError> {
   let mut val = get_and_reveal(key)?;
   match &mut val {
     SecretValue::String(s) => Ok(mem::take(s)),
-    SecretValue::Binary(b) => String::from_utf8(mem::take(b)).map_err(|e| SecretsError::Other(alloc::format!("secret `{key}` is not valid UTF-8: {e}"))),
+    SecretValue::Binary(b) => {
+      if let Err(e) = core::str::from_utf8(b) {
+        return Err(SecretsError::Other(alloc::format!("secret `{key}` is not valid UTF-8: {e}")));
+      }
+      String::from_utf8(mem::take(b)).map_err(|e| SecretsError::Other(alloc::format!("secret `{key}` is not valid UTF-8: {e}")))
+    }
   }
 }
 

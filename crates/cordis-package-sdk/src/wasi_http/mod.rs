@@ -24,7 +24,7 @@ pub use extract::DEFAULT_MAX_JSON_BODY_BYTES;
 pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Extension, ExtractError, FromRef, FromRequest, Handler, Headers, Path, Postcard, Query, State};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
-pub use router::{Next, Params, Router};
+pub use router::{Body, EVENT_STREAM_CONTENT_TYPE, Event, Next, Params, Router, Sse, SseWriter};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use transport::dispatch_streaming_handler;

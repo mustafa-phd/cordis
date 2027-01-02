@@ -176,7 +176,7 @@ impl<S, T: Clone + 'static> FromRequest<S> for Extension<T> {
 
   #[inline]
   fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    req.extensions().get::<T>().cloned().map(Self).ok_or_else(|| ExtractError::new(500, format!("missing request extension `{}`", core::any::type_name::<T>())))
+    req.extensions().get::<T>().cloned().map(Self).ok_or_else(|| ExtractError::new(500, "missing request extension"))
   }
 }
 
