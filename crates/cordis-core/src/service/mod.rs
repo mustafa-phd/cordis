@@ -1,17 +1,22 @@
 mod alias;
+mod binding;
 mod bucket;
 mod decorator;
+mod facade;
 mod init;
 mod keyed;
 mod multi;
+mod overrides;
 mod registry;
 mod resolve;
+mod tls;
 
 pub use keyed::ServiceLocator;
 pub use multi::MultiLifetime;
 pub(crate) use {
+  binding::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ReservedSlot, ServiceBinding},
   init::ScopeStore,
-  registry::{BindingChain, BindingChainIds, MAX_ALIAS_HOPS, ReservedSlot, ServiceBinding, ServiceRegistryInner},
+  registry::ServiceRegistryInner,
 };
 
 use crate::{

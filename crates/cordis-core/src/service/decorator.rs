@@ -1,7 +1,8 @@
 use super::{
   NEXT_BINDING_ID, Service, ServiceVisibility,
+  binding::{BindingChain, ServiceBinding, SlotData, SlotEntry},
   bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
-  registry::{BindingChain, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry},
+  registry::ServiceRegistryInner,
 };
 use crate::{
   context::Context,

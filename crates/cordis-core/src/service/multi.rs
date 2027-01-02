@@ -1,8 +1,9 @@
 use super::{
   NEXT_BINDING_ID, Scoped, Service, ServiceVisibility, ValueCheckFn,
+  binding::{box_async_factory, box_sync_factory, provider_visible_to},
   bucket::{RealmBucket, RealmBucketRegistry, SortedRealmEntry},
   init::{AsyncFactoryFn, FactorySlot, LazyFactoryFn, LazySlot},
-  registry::{ServiceRegistryInner, box_async_factory, box_sync_factory, provider_visible_to},
+  registry::ServiceRegistryInner,
   typed_check,
 };
 use crate::{
