@@ -82,12 +82,31 @@ fn stage_gzip_archive(dir: &CapDir, src_name: &str, gz_name: &str) -> io::Result
   let (mut dst, mut cleanup) = create_gzip_temp_file(dir)?;
   let compressed = super::gzip::compress_to_gzip(&mut src, &mut dst)?;
   dst.flush()?;
+  dst.sync_all()?;
   drop(dst);
   drop(src);
   rename_no_clobber(dir, &cleanup.name, gz_name)?;
   cleanup.committed = true;
   let _ = dir.remove_file(src_name);
   Ok(compressed)
+}
+
+fn cleanup_orphan_gzip_temps(dir: &CapDir) {
+  let Ok(entries) = dir.entries() else { return };
+  let mut removed_any = false;
+  for entry in entries.take(16_384) {
+    let Ok(entry) = entry else { continue };
+    let name = entry.file_name();
+    if !name.to_str().is_some_and(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")) {
+      continue;
+    }
+    if dir.symlink_metadata(&name).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) && dir.remove_file(&name).is_ok() {
+      removed_any = true;
+    }
+  }
+  if removed_any {
+    let _ = sync_dir(dir);
+  }
 }
 
 fn invalid(msg: &str) -> io::Error {
@@ -530,6 +549,7 @@ impl FileExporter {
       archives_total_bytes: 0,
       last_error: Arc::clone(&last_error),
     };
+    cleanup_orphan_gzip_temps(&state.dir);
     state.open_in_dir(None)?;
     Ok(Self { config: config.exporter, backend: ConsoleBackend::lazy("cordis-file", 2, cap, max_bytes, Sink::File(Box::new(state))), last_error })
   }

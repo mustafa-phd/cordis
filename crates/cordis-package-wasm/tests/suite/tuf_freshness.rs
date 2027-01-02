@@ -1,12 +1,12 @@
 use std::sync::{
-  Arc,
+  Arc, Mutex,
   atomic::{AtomicU64, Ordering},
 };
 
 use cordis_integrity::{KeyRoles, MlDsa65Keypair, SnapshotEntry, SnapshotMeta, TargetEntry, TargetsMeta, TimestampMeta, TrustStore, blake3_hash};
 use cordis_package_wasm::{
-  CompileOptions, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufFreshnessPolicy, TufMetadataBundle, WasmHostError, WasmPluginLoader, WasmResourceLimits, WasmSource,
-  WasmTrustPolicy, load_tuf_state, sign_wasm_artifact,
+  CompileOptions, MAX_TUF_METADATA_BYTES, MAX_TUF_STATE_BYTES, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufFreshnessPolicy, TufMetadataBundle, TufMetadataState,
+  WasmHostError, WasmPluginLoader, WasmResourceLimits, WasmSource, WasmTrustPolicy, discover_tuf_bundle_in_dir, load_tuf_state, save_tuf_state_atomic, sign_wasm_artifact,
 };
 
 use super::common::{TempDir, build_static_plugin_wasm};
@@ -215,4 +215,364 @@ async fn tuf_freshness_auto_discovers_sidecar_bundle_and_rejects_partial_bundle(
   std::fs::remove_file(dir.join(TUF_TARGETS_FILENAME)).unwrap();
   let err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("expected partial bundle error");
   assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("incomplete TUF metadata bundle")), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by tuf_state_sigkill_mid_atomic_save_recovers_cleanly"]
+fn tuf_state_sigkill_worker() {
+  use std::io::Write as _;
+
+  let Ok(path) = std::env::var("CORDIS_TUF_SIGKILL_PATH") else { return };
+  let start: u64 = std::env::var("CORDIS_TUF_SIGKILL_START").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+  let max_count: u64 = std::env::var("CORDIS_TUF_SIGKILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
+  let state_path = std::path::PathBuf::from(path);
+  let mut stdout = std::io::stdout().lock();
+
+  for ver in start..max_count {
+    let mut state = TufMetadataState::new();
+    state.timestamp_version = ver;
+    state.snapshot_version = ver;
+    state.timestamp_blake3 = Some(blake3_hash(&ver.to_le_bytes()));
+    state.snapshot_blake3 = Some(blake3_hash(&(ver ^ 0x55aa_55aa).to_le_bytes()));
+    state.target_role_versions.insert("targets".to_owned(), ver);
+    save_tuf_state_atomic(&state_path, &state).unwrap();
+    writeln!(stdout, "PROGRESS:{ver}").unwrap();
+    stdout.flush().unwrap();
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tuf_state_sigkill_mid_atomic_save_recovers_cleanly() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::{Command, Stdio};
+
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-state-sigkill");
+  let state_path = dir.join("tuf-state.postcard");
+  let wasm = build_static_plugin_wasm(b"tuf-sigkill", b"ev");
+  let exe = std::env::current_exe().unwrap();
+
+  let mut start = 1u64;
+  for round in 0..2u64 {
+    let kill_after = start + 15;
+    let mut child = Command::new(&exe)
+      .args(["--exact", "tuf_freshness::tuf_state_sigkill_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_TUF_SIGKILL_PATH", &state_path)
+      .env("CORDIS_TUF_SIGKILL_START", start.to_string())
+      .env("CORDIS_TUF_SIGKILL_MAX", (start + 10_000).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last_reported = 0u64;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "round {round}: TUF SIGKILL worker exited before PROGRESS:{kill_after} (last={last_reported})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(ver) = rest.parse::<u64>()
+      {
+        last_reported = ver;
+        if ver >= kill_after {
+          break;
+        }
+      }
+    }
+
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "round {round}: expected worker killed by SIGKILL (9), got {status:?}");
+
+    let recovered = load_tuf_state(&state_path).expect("persisted TUF state must remain valid after SIGKILL");
+    assert!(recovered.timestamp_version >= last_reported, "round {round}: state regressed below acknowledged version {last_reported}: {recovered:?}");
+    assert_eq!(recovered.timestamp_version, recovered.snapshot_version, "round {round}: torn timestamp/snapshot versions after SIGKILL");
+    assert_eq!(recovered.target_role_versions.get("targets").copied(), Some(recovered.timestamp_version), "round {round}: torn target role version after SIGKILL");
+    assert_eq!(recovered.timestamp_blake3, Some(blake3_hash(&recovered.timestamp_version.to_le_bytes())));
+    assert_eq!(recovered.snapshot_blake3, Some(blake3_hash(&(recovered.snapshot_version ^ 0x55aa_55aa).to_le_bytes())));
+
+    // Verify a restarted WasmPluginLoader enforces rollback protection against the recovered version
+    // and can cleanly advance to recovered + 1.
+    let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+      .unwrap()
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_trust_store(fx.trust.clone())
+      .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+      .unwrap()
+      .with_clock(Arc::new(|| 1_000));
+
+    let rollback_ver = recovered.timestamp_version - 1;
+    let rollback_bundle = fx.build_bundle("sigkill-plugin", &wasm, (rollback_ver, rollback_ver, rollback_ver), (9_000, 9_000, 9_000));
+    let err =
+      loader.compile(WasmSource::bytes("sigkill-plugin", wasm.clone()), CompileOptions::default().with_tuf_metadata(rollback_bundle)).await.err().expect("expected rollback rejection after SIGKILL");
+    assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("rolls back")), "round {round}: unexpected error: {err}");
+
+    let next_ver = recovered.timestamp_version + 1;
+    let next_bundle = fx.build_bundle("sigkill-plugin", &wasm, (next_ver, next_ver, next_ver), (9_000, 9_000, 9_000));
+    let compiled = loader.compile(WasmSource::bytes("sigkill-plugin", wasm.clone()), CompileOptions::default().with_tuf_metadata(next_bundle)).await.unwrap().unwrap();
+    assert_eq!(compiled.digest(), blake3_hash(&wasm));
+    assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, next_ver);
+
+    start = next_ver + 1;
+  }
+}
+
+#[tokio::test]
+async fn tuf_freshness_rejects_corrupt_truncated_oversized_and_symlinked_files() {
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-negative-files");
+  let wasm = build_static_plugin_wasm(b"tuf-neg", b"ev");
+
+  // Prepare a valid persisted state file to derive truncated & symlink cases from.
+  let valid_state_path = dir.join("valid-state.postcard");
+  let mut valid_state = TufMetadataState::new();
+  valid_state.timestamp_version = 3;
+  valid_state.snapshot_version = 3;
+  valid_state.timestamp_blake3 = Some(blake3_hash(b"ts-3"));
+  valid_state.snapshot_blake3 = Some(blake3_hash(b"snap-3"));
+  valid_state.target_role_versions.insert("targets".to_owned(), 3);
+  save_tuf_state_atomic(&valid_state_path, &valid_state).unwrap();
+  let valid_state_bytes = std::fs::read(&valid_state_path).unwrap();
+  assert!(valid_state_bytes.len() > 8);
+
+  // 1. Corrupt tuf-state.postcard.
+  let corrupt_state = dir.join("corrupt-state.postcard");
+  std::fs::write(&corrupt_state, b"\xff\xfe\xfdnot-valid-postcard").unwrap();
+  assert!(load_tuf_state(&corrupt_state).is_err());
+  let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&corrupt_state)).err().expect("corrupt state must fail");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected corrupt state error: {err}");
+
+  // 2. Truncated tuf-state.postcard.
+  let truncated_state = dir.join("truncated-state.postcard");
+  std::fs::write(&truncated_state, &valid_state_bytes[..valid_state_bytes.len() / 2]).unwrap();
+  assert!(load_tuf_state(&truncated_state).is_err());
+  let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&truncated_state)).err().expect("truncated state must fail");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected truncated state error: {err}");
+
+  // 3. Oversized tuf-state.postcard (> MAX_TUF_STATE_BYTES).
+  let oversized_state = dir.join("oversized-state.postcard");
+  std::fs::write(&oversized_state, vec![0x42u8; MAX_TUF_STATE_BYTES + 1]).unwrap();
+  assert!(load_tuf_state(&oversized_state).is_err());
+  let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&oversized_state)).err().expect("oversized state must fail");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected oversized state error: {err}");
+
+  // 4. Symlinked tuf-state.postcard.
+  #[cfg(unix)]
+  {
+    let symlink_state = dir.join("symlink-state.postcard");
+    std::os::unix::fs::symlink(&valid_state_path, &symlink_state).unwrap();
+    assert!(load_tuf_state(&symlink_state).is_err());
+    let err = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&symlink_state)).err().expect("symlinked state must fail");
+    assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected symlink state error: {err}");
+  }
+
+  // 5. Corrupt, truncated, and oversized sidecar metadata files.
+  let bundle = fx.build_bundle("neg-plugin.wasm", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  let sidecar_dir = dir.join("sidecars");
+  std::fs::create_dir_all(&sidecar_dir).unwrap();
+  let wasm_path = sidecar_dir.join("neg-plugin.wasm");
+  std::fs::write(&wasm_path, &wasm).unwrap();
+
+  let write_sidecars = |ts: &[u8], snap: &[u8], tgt: &[u8]| {
+    std::fs::write(sidecar_dir.join(TUF_TIMESTAMP_FILENAME), ts).unwrap();
+    std::fs::write(sidecar_dir.join(TUF_SNAPSHOT_FILENAME), snap).unwrap();
+    std::fs::write(sidecar_dir.join(TUF_TARGETS_FILENAME), tgt).unwrap();
+  };
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_metadata_dir(&sidecar_dir))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  // Corrupt targets sidecar.
+  write_sidecars(&bundle.timestamp_bytes, &bundle.snapshot_bytes, b"\xff\x00corrupt-targets");
+  let err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("corrupt targets sidecar must fail");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { .. }), "unexpected corrupt sidecar error: {err}");
+
+  // Truncated snapshot sidecar.
+  write_sidecars(&bundle.timestamp_bytes, &bundle.snapshot_bytes[..bundle.snapshot_bytes.len() / 2], &bundle.targets_bytes);
+  let err = loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("truncated snapshot sidecar must fail");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { .. }), "unexpected truncated sidecar error: {err}");
+
+  // Oversized timestamp sidecar (> MAX_TUF_METADATA_BYTES).
+  let oversized_meta = vec![0x55u8; MAX_TUF_METADATA_BYTES + 1];
+  write_sidecars(&oversized_meta, &bundle.snapshot_bytes, &bundle.targets_bytes);
+  let err = discover_tuf_bundle_in_dir(&sidecar_dir).expect_err("oversized sidecar must fail discovery");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "unexpected oversized sidecar error: {err}");
+
+  // 6. Symlinked sidecar files (both valid target and dangling symlink) must fail explicitly.
+  #[cfg(unix)]
+  {
+    let backing_dir = dir.join("backing");
+    std::fs::create_dir_all(&backing_dir).unwrap();
+    std::fs::write(backing_dir.join(TUF_TIMESTAMP_FILENAME), &bundle.timestamp_bytes).unwrap();
+    std::fs::write(backing_dir.join(TUF_SNAPSHOT_FILENAME), &bundle.snapshot_bytes).unwrap();
+    std::fs::write(backing_dir.join(TUF_TARGETS_FILENAME), &bundle.targets_bytes).unwrap();
+
+    for sidecar_name in [TUF_TIMESTAMP_FILENAME, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME] {
+      let sym_dir = dir.join(format!("sym-{sidecar_name}"));
+      std::fs::create_dir_all(&sym_dir).unwrap();
+      for name in [TUF_TIMESTAMP_FILENAME, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME] {
+        let dst = sym_dir.join(name);
+        if name == sidecar_name {
+          std::os::unix::fs::symlink(backing_dir.join(name), &dst).unwrap();
+        } else {
+          std::fs::copy(backing_dir.join(name), &dst).unwrap();
+        }
+      }
+      let err = discover_tuf_bundle_in_dir(&sym_dir).expect_err("symlinked sidecar must be rejected");
+      assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("symlink")), "expected symlink IntegrityMismatch for {sidecar_name}, got: {err}");
+
+      let sym_loader = WasmPluginLoader::new(WasmResourceLimits::default())
+        .unwrap()
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_trust_store(fx.trust.clone())
+        .with_tuf_policy(TufFreshnessPolicy::new().with_metadata_dir(&sym_dir))
+        .unwrap()
+        .with_clock(Arc::new(|| 1_000));
+      let compile_err = sym_loader.compile(WasmSource::file(&wasm_path), CompileOptions::default()).await.err().expect("compile with symlinked sidecar must fail");
+      assert!(matches!(unwrap_err_inner(&compile_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("symlink")), "unexpected compile error for {sidecar_name}: {compile_err}");
+    }
+
+    // Dangling symlink alone (no other sidecars present) must still fail explicitly instead of Ok(None).
+    let dangling_dir = dir.join("sym-dangling");
+    std::fs::create_dir_all(&dangling_dir).unwrap();
+    std::os::unix::fs::symlink(backing_dir.join("does-not-exist.postcard"), dangling_dir.join(TUF_TIMESTAMP_FILENAME)).unwrap();
+    let err = discover_tuf_bundle_in_dir(&dangling_dir).expect_err("dangling symlink sidecar must be rejected");
+    assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("symlink")), "expected symlink IntegrityMismatch for dangling sidecar, got: {err}");
+  }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tuf_freshness_compile_offloads_verification_and_state_io_off_tokio_worker() {
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-async-offload");
+  let state_path = dir.join("tuf-state.postcard");
+  let wasm = build_static_plugin_wasm(b"tuf-offload", b"ev");
+  assert!(wasm.len() <= 256 * 1024, "test payload must be small enough to hit inline threshold if unguarded");
+
+  let runtime_tid = std::thread::current().id();
+  let recorded_tid = Arc::new(Mutex::new(None));
+
+  // Case 1: tuf_policy is configured (with state persistence) + small WasmSource::Bytes + AllowUnsigned.
+  let loader_with_policy = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new({
+      let slot = Arc::clone(&recorded_tid);
+      move || {
+        *slot.lock().unwrap() = Some(std::thread::current().id());
+        1_000
+      }
+    }));
+
+  let bundle = fx.build_bundle("offload-plugin", &wasm, (1, 1, 1), (9_000, 9_000, 9_000));
+  loader_with_policy.compile(WasmSource::bytes("offload-plugin", wasm.clone()), CompileOptions::default().with_tuf_metadata(bundle.clone())).await.unwrap().unwrap();
+  let policy_tid = recorded_tid.lock().unwrap().take().expect("clock must be invoked during TUF verification");
+  assert_ne!(policy_tid, runtime_tid, "TUF policy verification and state persistence must run on a blocking thread, not the Tokio worker");
+
+  // Case 2: tuf_policy is None, but options.tuf_metadata is provided.
+  let loader_no_policy = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_trust_store(fx.trust.clone()).with_clock(Arc::new({
+    let slot = Arc::clone(&recorded_tid);
+    move || {
+      *slot.lock().unwrap() = Some(std::thread::current().id());
+      1_000
+    }
+  }));
+
+  loader_no_policy.compile(WasmSource::bytes("offload-plugin", wasm), CompileOptions::default().with_tuf_metadata(bundle)).await.unwrap().unwrap();
+  let opt_tid = recorded_tid.lock().unwrap().take().expect("clock must be invoked during per-call TUF metadata verification");
+  assert_ne!(opt_tid, runtime_tid, "per-call options.tuf_metadata verification must run on a blocking thread, not the Tokio worker");
+}
+
+#[tokio::test]
+async fn tuf_freshness_enforces_m_of_n_targets_threshold_and_rejects_duplicates() {
+  let ts_kp = MlDsa65Keypair::generate().unwrap();
+  let snap_kp = MlDsa65Keypair::generate().unwrap();
+  let tgt_kp_1 = MlDsa65Keypair::generate().unwrap();
+  let tgt_kp_2 = MlDsa65Keypair::generate().unwrap();
+  let tgt_kp_3 = MlDsa65Keypair::generate().unwrap();
+
+  let mut trust = TrustStore::new();
+  trust.insert_with_roles(ts_kp.public_key().clone(), KeyRoles::TIMESTAMP).unwrap();
+  trust.insert_with_roles(snap_kp.public_key().clone(), KeyRoles::SNAPSHOT).unwrap();
+  trust.insert_with_roles(tgt_kp_1.public_key().clone(), KeyRoles::TARGETS).unwrap();
+  trust.insert_with_roles(tgt_kp_2.public_key().clone(), KeyRoles::TARGETS).unwrap();
+  trust.insert_with_roles(tgt_kp_3.public_key().clone(), KeyRoles::TARGETS).unwrap();
+
+  let build_bundle_from_targets_bytes = |targets_bytes: Vec<u8>, ver: u64| -> TufMetadataBundle {
+    let snap_entry = SnapshotEntry::new("targets", ver, Some(targets_bytes.len() as u64), Some(blake3_hash(&targets_bytes))).unwrap();
+    let snapshot = SnapshotMeta::new(ver, 9_000, vec![snap_entry]).unwrap();
+    let snapshot_bytes = SnapshotMeta::sign(snap_kp.secret_key(), snapshot).unwrap().to_postcard().unwrap();
+
+    let timestamp = TimestampMeta::for_snapshot_bytes(ver, 9_000, ver, &snapshot_bytes);
+    let timestamp_bytes = TimestampMeta::sign(ts_kp.secret_key(), timestamp).unwrap().to_postcard().unwrap();
+
+    TufMetadataBundle::new(timestamp_bytes, snapshot_bytes, targets_bytes)
+  };
+
+  let dir = TempDir::new("tuf-m-of-n");
+  let state_path = dir.join("tuf-state.postcard");
+  let wasm_v1 = build_static_plugin_wasm(b"tuf-quorum-v1", b"ev");
+  let wasm_v2 = build_static_plugin_wasm(b"tuf-quorum-v2", b"ev");
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_trust_store(trust)
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path).with_targets_threshold(2))
+    .unwrap()
+    .with_clock(Arc::new(|| 1_000));
+
+  // 1. Valid 2-of-3 quorum (signers 1 & 3) succeeds and persists version 1.
+  let targets_v1 = TargetsMeta::new(1, 9_000, vec![TargetEntry::for_bytes("quorum-plugin", &wasm_v1).unwrap()]).unwrap();
+  let signed_v1 = TargetsMeta::sign_multi(&[tgt_kp_1.secret_key(), tgt_kp_3.secret_key()], targets_v1).unwrap();
+  let bundle_v1 = build_bundle_from_targets_bytes(signed_v1.to_postcard().unwrap(), 1);
+  let compiled_v1 = loader.compile(WasmSource::bytes("quorum-plugin", wasm_v1.clone()), CompileOptions::default().with_tuf_metadata(bundle_v1)).await.unwrap().unwrap();
+  assert_eq!(compiled_v1.digest(), blake3_hash(&wasm_v1));
+  assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 1);
+
+  // 2. Insufficient 1-of-2 signatures for version 2 is rejected; persisted state stays at version 1.
+  let targets_v2 = TargetsMeta::new(2, 9_000, vec![TargetEntry::for_bytes("quorum-plugin", &wasm_v2).unwrap()]).unwrap();
+  let single_sig_v2 = TargetsMeta::sign(tgt_kp_1.secret_key(), targets_v2.clone()).unwrap();
+  let insufficient_bundle = build_bundle_from_targets_bytes(single_sig_v2.to_postcard().unwrap(), 2);
+  let err = loader
+    .compile(WasmSource::bytes("quorum-plugin", wasm_v2.clone()), CompileOptions::default().with_tuf_metadata(insufficient_bundle))
+    .await
+    .err()
+    .expect("1-of-2 signatures must be rejected when targets_threshold = 2");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { .. }), "unexpected insufficient quorum error: {err}");
+  assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 1);
+
+  // 3. Duplicate signer rejected at signing time AND during verification if forged into postcard bytes.
+  let dup_sign_err = TargetsMeta::sign_multi(&[tgt_kp_1.secret_key(), tgt_kp_1.secret_key()], targets_v2.clone()).expect_err("sign_multi must reject duplicate signers");
+  assert!(dup_sign_err.to_string().contains("duplicate"), "unexpected duplicate sign_multi error: {dup_sign_err}");
+
+  let mut forged_dup = TargetsMeta::sign(tgt_kp_1.secret_key(), targets_v2.clone()).unwrap();
+  forged_dup.signatures.push(forged_dup.signatures[0].clone());
+  let forged_bytes = postcard::to_allocvec(&forged_dup).unwrap();
+  let forged_bundle = build_bundle_from_targets_bytes(forged_bytes, 2);
+  let err =
+    loader.compile(WasmSource::bytes("quorum-plugin", wasm_v2.clone()), CompileOptions::default().with_tuf_metadata(forged_bundle)).await.err().expect("duplicate signer payload must be rejected");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { .. }), "unexpected duplicate signer verification error: {err}");
+  assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 1);
+
+  // 4. Valid 2-of-3 quorum (signers 2 & 3) advances cleanly to version 2.
+  let signed_v2 = TargetsMeta::sign_multi(&[tgt_kp_2.secret_key(), tgt_kp_3.secret_key()], targets_v2).unwrap();
+  let bundle_v2 = build_bundle_from_targets_bytes(signed_v2.to_postcard().unwrap(), 2);
+  let compiled_v2 = loader.compile(WasmSource::bytes("quorum-plugin", wasm_v2.clone()), CompileOptions::default().with_tuf_metadata(bundle_v2)).await.unwrap().unwrap();
+  assert_eq!(compiled_v2.digest(), blake3_hash(&wasm_v2));
+  assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 2);
 }

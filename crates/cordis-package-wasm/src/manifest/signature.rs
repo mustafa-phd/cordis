@@ -700,7 +700,18 @@ pub fn discover_tuf_bundle_in_dir(dir: &Path) -> Result<Option<TufMetadataBundle
   let ts_path = dir.join(TUF_TIMESTAMP_FILENAME);
   let snap_path = dir.join(TUF_SNAPSHOT_FILENAME);
   let tgt_path = dir.join(TUF_TARGETS_FILENAME);
-  let present = [ts_path.exists(), snap_path.exists(), tgt_path.exists()];
+  let inspect_sidecar = |p: &Path| -> Result<bool, WasmHostError> {
+    match std::fs::symlink_metadata(p) {
+      Ok(meta) if meta.file_type().is_symlink() => {
+        Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("refusing symlinked TUF metadata file {}", p.display()) })
+      }
+      Ok(meta) if !meta.is_file() => Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("TUF metadata path {} is not a regular file", p.display()) }),
+      Ok(_) => Ok(true),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+      Err(e) => Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("failed to inspect TUF metadata {}: {e}", p.display()) }),
+    }
+  };
+  let present = [inspect_sidecar(&ts_path)?, inspect_sidecar(&snap_path)?, inspect_sidecar(&tgt_path)?];
   if present.iter().all(|&p| !p) {
     return Ok(None);
   }

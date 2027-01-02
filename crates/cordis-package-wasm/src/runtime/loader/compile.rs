@@ -413,6 +413,8 @@ impl WasmPluginLoader {
       && self.dependencies.is_empty()
       && self.provenance_policy.is_none()
       && options.provenance.is_none()
+      && self.tuf_policy.is_none()
+      && options.tuf_metadata.is_none()
       && ((self.trust_policy != WasmTrustPolicy::Strict && options.envelope.is_none() && options.manifest.as_ref().is_none_or(|m| m.signature.is_none()))
         || (options.envelope.is_some() || options.manifest.as_ref().is_some_and(|m| m.signature.is_some()))
           && [options.envelope.as_ref(), options.manifest.as_ref().and_then(|m| m.signature.as_ref())]
