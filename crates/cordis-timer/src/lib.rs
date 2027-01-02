@@ -51,7 +51,7 @@ pub use service::__reclaim_test;
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{
   BackfillOutcome, BackfillRequest, DEFAULT_BACKFILL_MAX_RUNS, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY,
-  DrainOutcome, FailurePolicy, JobContext, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, RetryPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent, TimerCompletedPayload,
-  TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerHandle, TimerInterval, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent,
-  TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
+  DrainOutcome, FailurePolicy, JobContext, JobOptions, JobOptionsUpdate, MisfirePolicy, MissedTickBehavior, OverlapPolicy, RetryPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent,
+  TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerHandle, TimerInterval, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason,
+  TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
 };
