@@ -257,3 +257,229 @@ async fn mount_server_islands_emits_per_request_nonce_and_csp_header() {
 
   dispose(&ctx).await;
 }
+
+fn b64url_decode_nopad(input: &str) -> Vec<u8> {
+  fn val(b: u8) -> u8 {
+    match b {
+      b'A'..=b'Z' => b - b'A',
+      b'a'..=b'z' => b - b'a' + 26,
+      b'0'..=b'9' => b - b'0' + 52,
+      b'-' => 62,
+      b'_' => 63,
+      _ => panic!("invalid base64url byte: {b}"),
+    }
+  }
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+  let mut i = 0;
+  while i < bytes.len() {
+    let rem = bytes.len() - i;
+    let a = u32::from(val(bytes[i]));
+    let b = u32::from(val(bytes[i + 1]));
+    if rem == 2 {
+      out.push(((a << 2) | (b >> 4)) as u8);
+      break;
+    }
+    let c = u32::from(val(bytes[i + 2]));
+    if rem == 3 {
+      out.push(((a << 2) | (b >> 4)) as u8);
+      out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+      break;
+    }
+    let d = u32::from(val(bytes[i + 3]));
+    out.push(((a << 2) | (b >> 4)) as u8);
+    out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+    out.push((((c & 0x03) << 6) | d) as u8);
+    i += 4;
+  }
+  out
+}
+
+fn b64url_encode_nopad(data: &[u8]) -> String {
+  const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
+  let mut i = 0;
+  while i < data.len() {
+    let rem = data.len() - i;
+    let b0 = data[i];
+    out.push(TBL[(b0 >> 2) as usize] as char);
+    if rem == 1 {
+      out.push(TBL[((b0 & 0x03) << 4) as usize] as char);
+      break;
+    }
+    let b1 = data[i + 1];
+    out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+    if rem == 2 {
+      out.push(TBL[((b1 & 0x0f) << 2) as usize] as char);
+      break;
+    }
+    let b2 = data[i + 2];
+    out.push(TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+    out.push(TBL[(b2 & 0x3f) as usize] as char);
+    i += 3;
+  }
+  out
+}
+
+async fn raw_http_exchange(port: u16, req_bytes: &[u8]) -> String {
+  let mut tcp = connect_loopback(port).await;
+  tcp.write_all(req_bytes).await.unwrap();
+  let mut resp = Vec::new();
+  timed(tcp.read_to_end(&mut resp), "read raw island security response").await.unwrap();
+  String::from_utf8(resp).expect("utf8 http response")
+}
+
+#[tokio::test]
+async fn live_http_server_islands_enforce_aead_tag_aad_expiry_key_rotation_get_csrf_and_dual_source() {
+  use cordis_ssr::{decrypt_server_island_props, encrypt_server_island_props_with_expiry};
+
+  let primary_key = ServerIslandKey::from_bytes([0xA1; 32]);
+  let fallback_key = ServerIslandKey::from_bytes([0xB2; 32]);
+  let revoked_key = ServerIslandKey::from_bytes([0xC3; 32]);
+  let ring = ServerIslandKeyRing::new(primary_key.clone()).with_fallback(fallback_key.clone());
+
+  let mut reg = ServerIslandRegistry::new().with_keys(ring.clone()).with_max_props_bytes(256);
+  reg.register("island-a", |props: CardProps, _| async move { Ok(h("div").text(format!("A:{}", props.user))) }).unwrap();
+  reg.register("island-b", |props: CardProps, _| async move { Ok(h("div").text(format!("B:{}", props.user))) }).unwrap();
+
+  let (ctx, srv) = start_with(|c| c.compression.enabled = false).await;
+  let _route = srv.mount_server_islands(&ctx, reg).unwrap();
+  let port = srv.port();
+
+  async fn mint_token(key: &ServerIslandKey, island: &'static str, user: &str) -> String {
+    let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key.clone());
+    let html = render_to_string_with_options(try_server_island(island, &CardProps { user: user.into() }, h("span")).unwrap(), &opts).await.unwrap();
+    extract_attr(&html, "data-cordis-props").to_owned()
+  }
+
+  let valid_tok_a = mint_token(&primary_key, "island-a", "Ada").await;
+  let fallback_tok_a = mint_token(&fallback_key, "island-a", "Ada").await;
+  let revoked_tok_a = mint_token(&revoked_key, "island-a", "Ada").await;
+  let props_ada = decrypt_server_island_props(&ring, "island-a", &valid_tok_a, 256).unwrap();
+  let expired_tok_a = encrypt_server_island_props_with_expiry(&primary_key, "island-a", &props_ada, Some(1)).unwrap();
+  let future_tok_a = encrypt_server_island_props_with_expiry(&primary_key, "island-a", &props_ada, Some(u64::MAX / 2)).unwrap();
+  let tok_body = mint_token(&primary_key, "island-a", "FromBody").await;
+  let tok_hdr = mint_token(&primary_key, "island-a", "FromHeader").await;
+
+  // 1. Single-bit AEAD Poly1305 tag flip must be rejected with 400 on both POST and GET.
+  let mut raw_env = b64url_decode_nopad(&valid_tok_a);
+  let last = raw_env.last_mut().expect("non-empty envelope");
+  *last ^= 0x01;
+  let flipped_tok = b64url_encode_nopad(&raw_env);
+  assert_ne!(flipped_tok, valid_tok_a);
+
+  let flipped_post = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{flipped_tok}",
+    flipped_tok.len()
+  );
+  let r_flip_post = raw_http_exchange(port, flipped_post.as_bytes()).await;
+  assert!(r_flip_post.starts_with("HTTP/1.1 400 "), "single-bit AEAD tag flip on POST must return 400: {r_flip_post:?}");
+
+  let flipped_get = format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {flipped_tok}\r\nConnection: close\r\n\r\n");
+  let r_flip_get = raw_http_exchange(port, flipped_get.as_bytes()).await;
+  assert!(r_flip_get.starts_with("HTTP/1.1 400 "), "single-bit AEAD tag flip on GET must return 400: {r_flip_get:?}");
+
+  // 2. Cross-island AAD substitution (island-a token submitted to island-b) must return 400 on POST and GET.
+  let aad_post = format!(
+    "POST /_server-islands/island-b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid_tok_a}",
+    valid_tok_a.len()
+  );
+  let r_aad_post = raw_http_exchange(port, aad_post.as_bytes()).await;
+  assert!(r_aad_post.starts_with("HTTP/1.1 400 "), "cross-island AAD substitution on POST must return 400: {r_aad_post:?}");
+
+  let aad_get = format!("GET /_server-islands/island-b HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n");
+  let r_aad_get = raw_http_exchange(port, aad_get.as_bytes()).await;
+  assert!(r_aad_get.starts_with("HTTP/1.1 400 "), "cross-island AAD substitution on GET must return 400: {r_aad_get:?}");
+
+  // 3. Expired token replay returns 400 while valid future-expiry token succeeds with 200.
+  let exp_post = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{expired_tok_a}",
+    expired_tok_a.len()
+  );
+  let r_exp = raw_http_exchange(port, exp_post.as_bytes()).await;
+  assert!(r_exp.starts_with("HTTP/1.1 400 "), "expired token replay must return 400: {r_exp:?}");
+
+  let fut_post = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{future_tok_a}",
+    future_tok_a.len()
+  );
+  let r_fut = raw_http_exchange(port, fut_post.as_bytes()).await;
+  assert!(r_fut.starts_with("HTTP/1.1 200 OK\r\n") && r_fut.ends_with("<div>A:Ada</div>"), "future-expiry token must succeed: {r_fut:?}");
+
+  // 4. ServerIslandKeyRing rotation: primary & fallback succeed, revoked key rejected with 400.
+  let fb_get = format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {fallback_tok_a}\r\nConnection: close\r\n\r\n");
+  let r_fb = raw_http_exchange(port, fb_get.as_bytes()).await;
+  assert!(r_fb.starts_with("HTTP/1.1 200 OK\r\n") && r_fb.ends_with("<div>A:Ada</div>"), "fallback key in ring must decrypt: {r_fb:?}");
+
+  let rev_get = format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {revoked_tok_a}\r\nConnection: close\r\n\r\n");
+  let r_rev = raw_http_exchange(port, rev_get.as_bytes()).await;
+  assert!(r_rev.starts_with("HTTP/1.1 400 "), "revoked key not in ring must return 400: {r_rev:?}");
+
+  // 5. GET and HEAD cross-site Sec-Fetch-Site and Origin headers must return 403; same-origin succeeds.
+  let bad_get_head = [
+    format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+    format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-site\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+    format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+    format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+    format!("HEAD /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+    format!("HEAD /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"),
+  ];
+  for req in &bad_get_head {
+    let resp = raw_http_exchange(port, req.as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 403 "), "cross-site GET/HEAD must return 403 for {req:?}, got: {resp:?}");
+  }
+
+  let ok_get = format!(
+    "GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"
+  );
+  let r_ok_get = raw_http_exchange(port, ok_get.as_bytes()).await;
+  assert!(r_ok_get.starts_with("HTTP/1.1 200 OK\r\n") && r_ok_get.ends_with("<div>A:Ada</div>"), "same-origin GET must succeed: {r_ok_get:?}");
+
+  let ok_head = format!(
+    "HEAD /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n"
+  );
+  let r_ok_head = raw_http_exchange(port, ok_head.as_bytes()).await;
+  assert!(r_ok_head.starts_with("HTTP/1.1 200 OK\r\n") && r_ok_head.ends_with("\r\n\r\n"), "same-origin HEAD must return 200 with empty body: {r_ok_head:?}");
+
+  // 6. Dual-source POST precedence: body wins over x-cordis-island-props header; empty body falls back to header;
+  //    tampered body fails with 400 instead of silently falling back to a valid header.
+  let dual_both = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\n{SERVER_ISLAND_PROPS_HEADER}: {tok_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tok_body}",
+    tok_body.len()
+  );
+  let r_dual_both = raw_http_exchange(port, dual_both.as_bytes()).await;
+  assert!(r_dual_both.starts_with("HTTP/1.1 200 OK\r\n") && r_dual_both.ends_with("<div>A:FromBody</div>"), "POST body must take precedence over header: {r_dual_both:?}");
+
+  let dual_empty_body = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\n{SERVER_ISLAND_PROPS_HEADER}: {tok_hdr}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n   "
+  );
+  let r_dual_fb = raw_http_exchange(port, dual_empty_body.as_bytes()).await;
+  assert!(r_dual_fb.starts_with("HTTP/1.1 200 OK\r\n") && r_dual_fb.ends_with("<div>A:FromHeader</div>"), "whitespace POST body must fall back to header: {r_dual_fb:?}");
+
+  let dual_bad_body = format!(
+    "POST /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\n{SERVER_ISLAND_PROPS_HEADER}: {tok_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{flipped_tok}",
+    flipped_tok.len()
+  );
+  let r_dual_bad = raw_http_exchange(port, dual_bad_body.as_bytes()).await;
+  assert!(r_dual_bad.starts_with("HTTP/1.1 400 "), "tampered POST body must fail with 400 even when header is valid: {r_dual_bad:?}");
+
+  dispose(&ctx).await;
+
+  // 7. Key revocation: once fallback_key is removed from the ring, old fallback tokens are rejected while primary still works.
+  let mut reg_rotated = ServerIslandRegistry::new().with_keys(ServerIslandKeyRing::new(primary_key)).with_max_props_bytes(256);
+  reg_rotated.register("island-a", |props: CardProps, _| async move { Ok(h("div").text(format!("A:{}", props.user))) }).unwrap();
+  let (ctx2, srv2) = start_with(|c| c.compression.enabled = false).await;
+  let _route2 = srv2.mount_server_islands(&ctx2, reg_rotated).unwrap();
+  let port2 = srv2.port();
+
+  let r_old_rejected =
+    raw_http_exchange(port2, format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\n{SERVER_ISLAND_PROPS_HEADER}: {fallback_tok_a}\r\nConnection: close\r\n\r\n").as_bytes())
+      .await;
+  assert!(r_old_rejected.starts_with("HTTP/1.1 400 "), "revoked fallback key must be rejected with 400: {r_old_rejected:?}");
+
+  let r_new_ok =
+    raw_http_exchange(port2, format!("GET /_server-islands/island-a HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\n{SERVER_ISLAND_PROPS_HEADER}: {valid_tok_a}\r\nConnection: close\r\n\r\n").as_bytes()).await;
+  assert!(r_new_ok.starts_with("HTTP/1.1 200 OK\r\n") && r_new_ok.ends_with("<div>A:Ada</div>"), "primary key must still succeed after fallback revocation: {r_new_ok:?}");
+
+  dispose(&ctx2).await;
+}
