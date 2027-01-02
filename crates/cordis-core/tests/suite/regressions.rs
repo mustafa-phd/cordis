@@ -2107,3 +2107,220 @@ async fn nested_subtree_service_overrides_nearest_active_ancestor_wins() {
   leaf.await_active().await.unwrap();
   assert_eq!(*leaf_seen.lock().unwrap(), vec!["base", "mid", "inner", "mid", "inner2", "base"]);
 }
+
+#[test]
+fn eventbus_trace_drop_eviction_preserves_evicted_epoch_and_parent_scope() {
+  use cordis_core::{EventKey, RootHandle, SyncMode};
+
+  struct DropEvictEv;
+  impl EventKey for DropEvictEv {
+    const NAME: &'static str = "reg/trace-drop-evict";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = RootHandle::new();
+  let _l = root.on_default::<DropEvictEv, _>(|_| Ok(())).unwrap();
+  root.set_event_trace_limit(1);
+  root.set_event_tracing(true);
+  // Keep an active session so clear_event_trace advances trace_epoch rather than resetting buffers.
+  let session = root.trace_events();
+
+  let branch_a = root.with_child_scope();
+  let branch_b = root.with_child_scope();
+
+  // Fill dropped_log (4096) + dropped_by_origin (4096) with distinct child scopes under branch_a in epoch 1.
+  // Total emits in epoch 1 = 1 (retained in dispatches) + 4096 (dropped_log) + 4096 (dropped_by_origin) = 8193.
+  for i in 0..8193u32 {
+    let leaf = branch_a.with_child_scope();
+    leaf.emit::<DropEvictEv>(&i).unwrap();
+  }
+
+  // Advance manual trace epoch while session keeps epoch 1 alive in dropped_by_origin.
+  root.clear_event_trace();
+
+  // Emit 16 dispatches in distinct child scopes under branch_b in epoch 2.
+  // Each new origin overflows dropped_by_origin (> 4096) and evicts an epoch-1 branch_a origin.
+  const BRANCH_B_EMITS: u64 = 16;
+  for i in 0..BRANCH_B_EMITS as u32 {
+    let leaf = branch_b.with_child_scope();
+    leaf.emit::<DropEvictEv>(&i).unwrap();
+  }
+
+  // branch_b's manual report (epoch >= 2, scope = branch_b) must only reflect branch_b's own drops,
+  // never the evicted epoch-1 branch_a counts.
+  let rep_b = branch_b.event_trace_report();
+  assert_eq!(rep_b.dispatches.len(), 1);
+  assert_eq!(rep_b.dropped_dispatches, BRANCH_B_EMITS - 1, "evicted epoch-1 branch_a drops leaked into epoch-2 branch_b report");
+
+  // Session started before epoch 1 still accounts for every dropped dispatch across both branches.
+  let rep_session = session.report();
+  assert_eq!(rep_session.dispatches.len(), 1);
+  assert_eq!(rep_session.dropped_dispatches, 8193 + BRANCH_B_EMITS - 1);
+}
+
+#[tokio::test]
+async fn eventbus_cascade_trace_isolates_outer_panic_after_catching_child_panic() {
+  use cordis_core::EventKey;
+  use futures_util::FutureExt;
+  use std::panic::AssertUnwindSafe;
+
+  struct CascadeCatchEv;
+  impl EventKey for CascadeCatchEv {
+    const NAME: &'static str = "reg/cascade-catch-unwind";
+    type Mode = AsyncCascadeMode;
+    type Payload = &'static str;
+    type Output = u32;
+  }
+
+  // Case 1: outer wraps `async { next().await }` in catch_unwind (TrackedNextFut dropped while panicking),
+  // catches child panic, and then panics itself.
+  let root = Context::new();
+  let _outer = root
+    .on_cascade_async::<CascadeCatchEv, _>(
+      |_p, next| {
+        Box::pin(async move {
+          let caught = AssertUnwindSafe(async { next().await }).catch_unwind().await;
+          assert!(caught.is_err());
+          panic!("outer-boom-wrapped");
+        })
+      },
+      EventOptions::default().with_priority(1).with_label("outer"),
+    )
+    .unwrap();
+  let _child = root
+    .on_cascade_async::<CascadeCatchEv, _>(
+      |_p, _next| {
+        Box::pin(async move {
+          panic!("child-boom-wrapped");
+        })
+      },
+      EventOptions::default().with_priority(2).with_label("child"),
+    )
+    .unwrap();
+
+  let (res, report) = root.cascade_async_traced::<CascadeCatchEv, _>(Arc::new("case1"), || Box::pin(std::future::ready(Ok(1u32)))).await;
+  assert!(res.is_err());
+  let outer_trace = report.called.iter().find(|t| t.label.as_deref() == Some("outer")).expect("outer trace");
+  let child_trace = report.called.iter().find(|t| t.label.as_deref() == Some("child")).expect("child trace");
+  assert!(child_trace.error.as_deref().is_some_and(|e| e.contains("child-boom-wrapped")), "child error: {:?}", child_trace.error);
+  assert!(outer_trace.error.as_deref().is_some_and(|e| e.contains("outer-boom-wrapped")), "outer error: {:?}", outer_trace.error);
+
+  // Case 2: outer holds `let mut f = next()` across catch_unwind, drops `f` normally, then panics itself.
+  let root2 = Context::new();
+  let _outer2 = root2
+    .on_cascade_async::<CascadeCatchEv, _>(
+      |_p, next| {
+        Box::pin(async move {
+          let mut f = next();
+          let caught = AssertUnwindSafe(&mut f).catch_unwind().await;
+          assert!(caught.is_err());
+          drop(f);
+          panic!("outer-boom-held");
+        })
+      },
+      EventOptions::default().with_priority(1).with_label("outer"),
+    )
+    .unwrap();
+  let _child2 = root2
+    .on_cascade_async::<CascadeCatchEv, _>(
+      |_p, _next| {
+        Box::pin(async move {
+          panic!("child-boom-held");
+        })
+      },
+      EventOptions::default().with_priority(2).with_label("child"),
+    )
+    .unwrap();
+
+  let (res2, report2) = root2.cascade_async_traced::<CascadeCatchEv, _>(Arc::new("case2"), || Box::pin(std::future::ready(Ok(2u32)))).await;
+  assert!(res2.is_err());
+  let outer_trace2 = report2.called.iter().find(|t| t.label.as_deref() == Some("outer")).expect("outer trace");
+  let child_trace2 = report2.called.iter().find(|t| t.label.as_deref() == Some("child")).expect("child trace");
+  assert!(child_trace2.error.as_deref().is_some_and(|e| e.contains("child-boom-held")), "child error: {:?}", child_trace2.error);
+  assert!(outer_trace2.error.as_deref().is_some_and(|e| e.contains("outer-boom-held")), "outer error: {:?}", outer_trace2.error);
+
+  // Case 3: outer does NOT catch child panic — child panic propagates through outer without double-blaming outer.
+  let root3 = Context::new();
+  let _outer3 = root3.on_cascade_async::<CascadeCatchEv, _>(|_p, next| Box::pin(async move { next().await }), EventOptions::default().with_priority(1).with_label("outer")).unwrap();
+  let _child3 = root3
+    .on_cascade_async::<CascadeCatchEv, _>(
+      |_p, _next| {
+        Box::pin(async move {
+          panic!("child-propagate");
+        })
+      },
+      EventOptions::default().with_priority(2).with_label("child"),
+    )
+    .unwrap();
+
+  let (res3, report3) = root3.cascade_async_traced::<CascadeCatchEv, _>(Arc::new("case3"), || Box::pin(std::future::ready(Ok(3u32)))).await;
+  assert!(res3.is_err());
+  let outer_trace3 = report3.called.iter().find(|t| t.label.as_deref() == Some("outer")).expect("outer trace");
+  let child_trace3 = report3.called.iter().find(|t| t.label.as_deref() == Some("child")).expect("child trace");
+  assert!(child_trace3.error.as_deref().is_some_and(|e| e.contains("child-propagate")), "child error: {:?}", child_trace3.error);
+  assert_eq!(outer_trace3.error, None, "propagated child panic should not be misattributed to outer");
+}
+
+#[tokio::test]
+async fn eventbus_wildcard_cache_sync_does_not_resurrect_disposed_async_wildcard() {
+  use cordis_core::{AsyncMode, EventKey, SyncMode};
+
+  struct WildSyncIsoEv;
+  impl EventKey for WildSyncIsoEv {
+    const NAME: &'static str = "iso/wild-mode";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct WildAsyncIsoEv;
+  impl EventKey for WildAsyncIsoEv {
+    const NAME: &'static str = "iso/wild-mode";
+    type Mode = AsyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let _exact = root.on_default::<WildSyncIsoEv, _>(|_| Ok(())).unwrap();
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&sync_hits);
+  let _sync_wild = root
+    .on_pattern_default("iso/*", move |_| {
+      sh.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  let async_sentinel = Arc::new(());
+  let async_weak = Arc::downgrade(&async_sentinel);
+  let async_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&async_hits);
+  let d_async = root
+    .on_pattern_async_default("iso/*", move |_| {
+      let _keep = Arc::clone(&async_sentinel);
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // Populate async wildcard cache on the shared HookSnap (exact sync listener triggers mismatch error,
+  // while the async wildcard listener still executes and populates wild_cache[1]).
+  let _ = root.emit_async::<WildAsyncIsoEv>(Arc::new(1)).await;
+  assert_eq!(async_hits.load(Ordering::Relaxed), 1);
+
+  // Dispose async wildcard listener, then run sync emit which populates/uses the sync wildcard cache.
+  d_async.dispose_sync().unwrap();
+  root.emit::<WildSyncIsoEv>(&2).unwrap();
+  assert_eq!(sync_hits.load(Ordering::Relaxed), 2);
+  assert_eq!(async_weak.strong_count(), 0, "disposed async wildcard closure must not be retained by wildcard caches");
+
+  // Subsequent async emit must not see the disposed async wildcard.
+  let _ = root.emit_async::<WildAsyncIsoEv>(Arc::new(3)).await;
+  assert_eq!(async_hits.load(Ordering::Relaxed), 1);
+  assert_eq!(async_weak.strong_count(), 0);
+}

@@ -28,6 +28,7 @@ pub(super) struct FastDispatchCtx<'a> {
   pub(super) scope: &'a Scope,
 }
 
+#[must_use]
 struct Progress<'a> {
   out: &'a mut usize,
   next: usize,
@@ -236,7 +237,7 @@ trait SyncDispatch<E: EventKey> {
   where
     E::Payload: 'a;
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>>;
-  fn run_merged_fast(_bus: &EventBus, _wc: &WildSnapCache, _scope: &Scope, _arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>> {
+  fn run_merged_fast(_bus: &EventBus, _wc: &WildModeCache, _scope: &Scope, _arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>> {
     None
   }
   fn run_wild_fast(_bus: &EventBus, _cached: &WildCachedEntry, _scope: &Scope, _arg: &mut Self::Arg<'_>) -> Option<Result<usize, Box<AggregateError>>> {
@@ -299,10 +300,9 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
     Some(EventBus::run_fast_auto::<false, E::Payload, _, _>(ctx, slice, &mut (), |h, _| h.allows_payload(payload), |f, _| f.call(payload), |_| false))
   }
   #[inline]
-  fn run_merged_fast(_bus: &EventBus, wc: &WildSnapCache, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
+  fn run_merged_fast(_bus: &EventBus, wc: &WildModeCache, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = wc.sync_fast_for::<E::Payload>()?;
-    let entries = wc.sync_entries().map(AsRef::as_ref)?;
-    Some(EventBus::run_packed_merged_sync::<E>(entries, fast, scope, *arg))
+    Some(EventBus::run_packed_merged_sync::<E>(&wc.entries, fast, scope, *arg))
   }
   #[inline]
   fn run_wild_fast(_bus: &EventBus, cached: &WildCachedEntry, scope: &Scope, arg: &mut &E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
@@ -334,10 +334,17 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
   fn run_fast(shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut &mut E::Payload) -> Option<Result<usize, Box<AggregateError>>> {
     let fast = snap.fast.as_ref()?.downcast_ref::<FastMutSync<E::Payload>>()?;
     let mut state = (&mut **arg, EventControl::default());
-    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap)
-      && let FastSlice::One(f) = fast
-    {
-      return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1)).map(|()| usize::from(state.1.is_propagation_stopped())));
+    if FastEntryGate::is_unscoped_fast_for::<E::Payload>(&shard.dispose_epoch, snap) {
+      match fast {
+        FastSlice::One(f) => {
+          return Some(SyncModeDispatch::run_fast_one(E::NAME, || f(state.0, &mut state.1)).map(|()| usize::from(state.1.is_propagation_stopped())));
+        }
+        FastSlice::Two(pair) => {
+          let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
+          return Some(EventBus::run_fast_two_mut(E::NAME, us, pair, &mut state).map(|()| usize::from(state.1.is_propagation_stopped())));
+        }
+        FastSlice::Many(_) => {}
+      }
     }
     let ctx = FastDispatchCtx { name: E::NAME, snap, dispose_epoch: &shard.dispose_epoch, scope };
     let res = EventBus::run_fast_auto::<true, E::Payload, _, _>(ctx, fast.as_slice(), &mut state, |h, s| h.allows_payload(&*s.0), |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped());
@@ -389,6 +396,32 @@ impl EventBus {
       Some(f) => catch_sync(E::NAME, || f(payload, control).map_or(Ok(()), |e| Err(CoreError::custom(e.into_string())))),
       None => Self::dispatch_wild_or_err::<E>(h, wild, payload, EventListenerKind::MutSync),
     }
+  }
+  #[inline(always)]
+  fn run_fast_two_mut<P>(name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[TypedMutSyncEmit<P>; 2], state: &mut (&mut P, EventControl)) -> Result<(), Box<AggregateError>> {
+    let (mut errs, mut second_started): (Option<Box<ErrList>>, bool) = (None, false);
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+      if let Some(err) = f0(state.0, &mut state.1) {
+        Self::push_err(&mut errs, err);
+      }
+      if !state.1.is_propagation_stopped() && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
+        second_started = true;
+        if let Some(err) = f1(state.0, &mut state.1) {
+          Self::push_err(&mut errs, err);
+        }
+      }
+    }));
+    if let Err(p) = res {
+      Self::push_err(&mut errs, CoreError::from_panic(p, name));
+      if !second_started && !state.1.is_propagation_stopped() && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| f1(state.0, &mut state.1))) {
+          Ok(Some(err)) => Self::push_err(&mut errs, err),
+          Ok(None) => {}
+          Err(p2) => Self::push_err(&mut errs, CoreError::from_panic(p2, name)),
+        }
+      }
+    }
+    errs.map_or(Ok(()), |e| Err(Box::new(Self::make_agg_err(name, *e))))
   }
   #[inline(always)]
   fn run_fast_two<F>(name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[F; 2], mut call: impl FnMut(&F) -> Option<ErrMsg>) -> Result<usize, Box<AggregateError>> {
@@ -499,17 +532,18 @@ impl EventBus {
       self.record_trace(&ctx.inner.scope, ctx.fiber().ancestor_ids(), ctx.depth_limit_trace(name, kind));
     }
   }
-  #[inline(always)]
+  #[cold]
+  #[inline(never)]
   fn run_wild_only_sync<E: EventKey, D: SyncDispatch<E>>(&self, nh: u64, scope: &Scope, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
     let Some(w) = self.wildcards_opt() else { return Ok(0) };
     w.lookup_resolved(nh, E::NAME, true, |matched| matched.map_or(Ok(0), |cached| D::run_wild_fast(self, cached, scope, arg).unwrap_or_else(|| D::run_entries(self, &cached.entries, scope, arg))))
   }
-  #[inline(always)]
+  #[cold]
+  #[inline(never)]
   fn run_snap_with_wild<E: EventKey, D: SyncDispatch<E>>(&self, shard_idx: usize, shard: &EventShard, snap: &HookSnap, scope: &Scope, arg: &mut D::Arg<'_>) -> Result<usize, Box<AggregateError>> {
     if let Some(w) = self.wildcards_opt()
-      && let Some(res) = snap.with_wild_merged_sync(E::NAME, w, &self.wild_cache_mask, shard_idx, |wc| {
-        wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| w.sync_entries().map_or(Ok(0), |m| D::run_entries(self, m, scope, arg))))
-      })
+      && let Some(res) = snap
+        .with_wild_merged_sync(E::NAME, w, &self.wild_cache_mask, shard_idx, |wc| wc.map(|w| D::run_merged_fast(self, w, scope, arg).unwrap_or_else(|| D::run_entries(self, &w.entries, scope, arg))))
     {
       return res;
     }
@@ -523,7 +557,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth_boxed(
       E::NAME,
-      |tls| match self.try_fast_snap_tls_wild::<E, _>(tls, shard, nh, Some(true), |snap, has_wild| {
+      || match self.try_fast_snap_wild::<E, _>(shard, nh, Some(true), |snap, has_wild| {
         Ok(if has_wild {
           self.run_snap_with_wild::<E, D>(shard_idx, shard, snap, scope, arg)
         } else {
@@ -684,7 +718,7 @@ impl EventBus {
     let scope = &ctx.inner.scope;
     SyncDepthGuard::with_depth(
       E::NAME,
-      |tls| match self.try_fast_snap_tls::<E, _>(tls, shard, nh, Some(true), |snap| {
+      || match self.try_fast_snap::<E, _>(shard, nh, Some(true), |snap| {
         Ok(Self::run_fast_collect_sync::<E>(shard, snap, scope, payload).unwrap_or_else(|| self.run_sync_collect::<false, E>(Some(&snap.entries), scope, payload).0))
       }) {
         Ok(Some(res)) => res,
