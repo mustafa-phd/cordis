@@ -238,6 +238,48 @@ impl ConfigObject {
   pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
     matches!((&self.0, &other.0), (None, None)) || self.0.as_ref().zip(other.0.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
   }
+  #[inline(always)]
+  pub(crate) fn is_unique(&self) -> bool {
+    self.0.as_ref().is_none_or(|a| Arc::strong_count(a) == 1)
+  }
+  #[inline(always)]
+  pub(crate) fn entries_mut(&mut self) -> &mut [(String, ConfigValue)] {
+    match &mut self.0 {
+      Some(a) => &mut Arc::make_mut(a).0,
+      None => &mut [],
+    }
+  }
+  pub(crate) fn truncate_and_reindex(&mut self, len: usize) {
+    let Some(a) = &mut self.0 else { return };
+    if len == 0 {
+      self.0 = None;
+      return;
+    }
+    let d = Arc::make_mut(a);
+    d.0.truncate(len);
+    d.1 = if len > OBJECT_INDEX_THRESHOLD { rebuild_index(&d.0) } else { SlotTable::default() };
+  }
+  pub(crate) fn extend_new_entries(&mut self, extra: usize) -> &mut Vec<(String, ConfigValue)> {
+    let d = Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(ObjectData(Vec::with_capacity(extra), SlotTable::default()))));
+    d.0.reserve(extra);
+    &mut d.0
+  }
+  pub(crate) fn sync_index_after_append(&mut self, old_len: usize) {
+    let Some(a) = &mut self.0 else { return };
+    let d = Arc::make_mut(a);
+    let (len, cap) = (d.0.len(), d.1.0.len());
+    if len <= old_len {
+      return;
+    }
+    if (cap == 0 && len > OBJECT_INDEX_THRESHOLD) || (cap > 0 && len * 10 > cap * 7) {
+      d.1 = rebuild_index(&d.0);
+    } else if cap > 0 {
+      let seed = hash_seed();
+      for (i, (k, _)) in d.0.iter().enumerate().skip(old_len) {
+        d.1.insert_unique(hash_str_with_seed(k, seed), i);
+      }
+    }
+  }
   fn data_mut(&mut self) -> &mut ObjectData {
     Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(ObjectData(Vec::with_capacity(4), SlotTable::default()))))
   }

@@ -773,8 +773,12 @@ impl CompiledSchema {
     self.resolve_opt(value).map(|o| o.map_or(Cow::Borrowed(value), Cow::Owned))
   }
   #[inline]
-  pub fn resolve_owned(&self, value: ConfigValue) -> Result<ConfigValue, SchemaError> {
-    self.resolve_opt(&value).map(|o| o.unwrap_or(value))
+  pub fn resolve_owned(&self, mut value: ConfigValue) -> Result<ConfigValue, SchemaError> {
+    if self.node_flags[0] == 0 {
+      self.validate(&value).map(|()| value)
+    } else {
+      self.eval_node_owned(0, &mut value, 0, &mut { MAX_EVAL_STEPS }).map(|()| value).map_err(|e| into_schema_error(self, e))
+    }
   }
   #[inline]
   pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, SchemaError> {

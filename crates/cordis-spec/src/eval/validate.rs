@@ -430,8 +430,15 @@ impl CompiledSchema {
               if !M::CARRY_VALUE {
                 self.eval_val::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
               } else if let Some(io) = self.eval_node::<SILENT, M>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?.into_opt() {
-                cow_vec(&mut out, arr, arr.len())[i] = io;
+                cow_vec(&mut out, &arr[..i], arr.len()).push(io);
+              } else if let Some(v_out) = &mut out {
+                v_out.push(item.clone());
               }
+            }
+            if let Some(v_out) = &mut out
+              && head < arr.len()
+            {
+              v_out.extend_from_slice(&arr[head..]);
             }
           }
           if !M::CARRY_VALUE && tuple.rest != NO_IDX && arr.len() > ps.len() {
@@ -447,12 +454,12 @@ impl CompiledSchema {
         (CompiledNode::Object(oid, _), V::Object(entries)) => {
           let obj = &self.objects[oid as usize];
           if !M::CARRY_VALUE && obj.dep_schemas.0 != obj.dep_schemas.1 && (self.node_flags[node as usize] & FLAG_TRANSFORM) != 0 {
-            return self.eval_object_slow::<SILENT, TransformOut>(obj, val, entries, d, steps, 0).map(|_| M::default());
+            return self.eval_object_slow::<SILENT, TransformOut>(obj, val, entries, d, steps, 0, None).map(|_| M::default());
           }
           if Self::obj_fast_ok(obj, d) {
             self.eval_object_fast::<SILENT, M>(obj, self.field_slice(obj.fields), val, entries, d, steps)
           } else {
-            self.eval_object_slow::<SILENT, M>(obj, val, entries, d, steps, 0)
+            self.eval_object_slow::<SILENT, M>(obj, val, entries, d, steps, 0, None)
           }
         }
         (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
@@ -599,6 +606,101 @@ impl CompiledSchema {
         (CompiledNode::InvalidSchema(sp), _) => Err(EvalErr::Fatal(FatalKind::InvalidSchema(sp))),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
         (_, got) => Err(err_type::<SILENT>(self.node_names[node as usize], got)),
+      };
+    }
+  }
+  pub(super) fn eval_node_owned(&self, mut node: u32, val: &mut ConfigValue, mut d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+    use ConfigValue as V;
+    loop {
+      if (self.node_flags[node as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
+        return self.eval_val::<false>(node, val, d, steps);
+      }
+      check_depth(d)?;
+      return match (self.nodes[node as usize], &mut *val) {
+        (CompiledNode::Optional(_), V::Null) => Ok(()),
+        (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
+          matches!(self.nodes[node as usize], CompiledNode::Ref(_)).then(|| consume_step(steps)).transpose()?;
+          (node, d) = (inner, d + 1);
+          continue;
+        }
+        (CompiledNode::StringRule(ri), v @ V::String(_)) => {
+          if let V::String(s) = v
+            && let Some(new_v) = self.eval_str_rule::<false, Option<ConfigValue>>(ri, s)?
+          {
+            *v = new_v;
+          }
+          Ok(())
+        }
+        (CompiledNode::Tuple(tid), V::Array(arr)) => {
+          let tuple = self.tuples[tid as usize];
+          check_len::<false>(arr.len(), tuple.min_items, tuple.max_items, true)?;
+          let ps = self.variant_slice(tuple.prefix);
+          let head = if tuple.rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
+          if head > 0 {
+            consume_steps(steps, head)?;
+            for (i, item) in arr[..head].iter_mut().enumerate() {
+              let n = ps.get(i).map_or(tuple.rest, |&(n, _)| n);
+              self.eval_node_owned(n, item, d + 1, steps).map_err(|e| err_idx::<false>(e, i))?;
+            }
+          }
+          tuple.unique_items.then(|| check_unique::<false>(arr, d, steps)).transpose()?;
+          if tuple.contains != NO_IDX {
+            self.check_contains::<false>(tuple.contains, arr, d, steps)?;
+          }
+          Ok(())
+        }
+        (CompiledNode::Object(oid, _), v @ V::Object(_)) => {
+          let obj = &self.objects[oid as usize];
+          let use_owned = obj.dep_schemas.0 == obj.dep_schemas.1 && matches!(v, V::Object(e) if e.is_unique());
+          if use_owned {
+            let V::Object(entries) = v else { unreachable!() };
+            self.eval_object_owned(obj, entries, d, steps)
+          } else if let Some(next) = self.eval_node::<false, Option<ConfigValue>>(node, v, d, steps)? {
+            *v = next;
+            Ok(())
+          } else {
+            Ok(())
+          }
+        }
+        (CompiledNode::Pipe(pid), v) => {
+          let (from, to) = self.pipes[pid as usize];
+          self.eval_node_owned(from, v, d + 1, steps)?;
+          (node, d) = (to, d + 1);
+          continue;
+        }
+        (CompiledNode::Refine(rid), v) => {
+          let r = self.refines[rid as usize];
+          self.eval_node_owned(r.inner, v, d + 1, steps)?;
+          for hook in &self.refine_fns[r.funcs.0 as usize..r.funcs.1 as usize] {
+            consume_step(steps)?;
+            match &hook.0 {
+              SchemaHook::Refine(f) => run_refine_hook::<false>(f.as_ref(), v)?,
+              SchemaHook::Transform(f) => {
+                let mut ctx = RefinementContext::default();
+                let input = std::mem::replace(v, V::Null);
+                let res = f(input, &mut ctx);
+                if let Some((rel_path, msg)) = ctx.into_issue() {
+                  return Err(err_custom::<false>(rel_path, msg));
+                }
+                *v = res.ok_or_else(|| err_custom::<false>(Vec::new(), "transform failed".to_owned()))?;
+              }
+            }
+          }
+          Ok(())
+        }
+        (CompiledNode::Union(uid), v) if self.unions[uid as usize].discriminated => {
+          consume_step(steps)?;
+          check_depth(d + 1)?;
+          let (_, _, var) = self.resolve_discriminated_variant::<false>(&self.unions[uid as usize], v)?;
+          (node, d) = (var, d + 1);
+          continue;
+        }
+        (_, v) => {
+          if let Some(next) = self.eval_node::<false, Option<ConfigValue>>(node, v, d, steps)? {
+            *v = next;
+          }
+          Ok(())
+        }
       };
     }
   }
