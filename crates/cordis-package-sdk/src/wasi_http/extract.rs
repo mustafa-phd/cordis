@@ -2,7 +2,7 @@
 
 #[cfg(feature = "json")]
 use super::Json;
-use super::{HttpHeaders, IntoErrorResponse, IntoResponse, Method, Params, Request, Response};
+use super::{HttpHeaders, IntoErrorResponse, IntoResponse, IntoResponseParts, Method, Params, Request, Response, ResponseParts};
 use alloc::{format, string::String, vec::Vec};
 use core::{
   fmt,
@@ -126,6 +126,15 @@ impl IntoResponse for Headers {
   }
 }
 
+impl IntoResponseParts for Headers {
+  type Error = core::convert::Infallible;
+
+  #[inline]
+  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    self.0.into_response_parts(res)
+  }
+}
+
 macro_rules! impl_wrapper_deref {
   ($($ty:ident),+ $(,)?) => {
     $(
@@ -189,88 +198,33 @@ impl<S> FromRequest<S> for () {
   }
 }
 
-impl<S> FromRequest<S> for Params {
-  type Error = ExtractError;
+macro_rules! impl_from_request_owned_clone {
+  ($($ty:ty => |$req:ident, $params:ident| $borrowed:expr ; $owned:expr;)*) => {
+    $(
+      impl<S> FromRequest<S> for $ty {
+        type Error = ExtractError;
 
-  #[inline]
-  fn from_request(_req: &Request, params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(params.clone())
-  }
+        #[inline]
+        fn from_request($req: &Request, $params: &Params, _state: &S) -> Result<Self, Self::Error> {
+          Ok($borrowed)
+        }
 
-  #[inline]
-  fn from_request_owned(_req: Request, params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(params)
-  }
+        #[inline]
+        fn from_request_owned($req: Request, $params: Params, _state: &S) -> Result<Self, Self::Error> {
+          Ok($owned)
+        }
+      }
+    )*
+  };
 }
 
-impl<S> FromRequest<S> for Request {
-  type Error = ExtractError;
-
-  #[inline]
-  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.clone())
-  }
-
-  #[inline]
-  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req)
-  }
-}
-
-impl<S> FromRequest<S> for HttpHeaders {
-  type Error = ExtractError;
-
-  #[inline]
-  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.headers.clone())
-  }
-
-  #[inline]
-  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.headers)
-  }
-}
-
-impl<S> FromRequest<S> for Headers {
-  type Error = ExtractError;
-
-  #[inline]
-  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(Self(req.headers.clone()))
-  }
-
-  #[inline]
-  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(Self(req.headers))
-  }
-}
-
-impl<S> FromRequest<S> for Method {
-  type Error = ExtractError;
-
-  #[inline]
-  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.method.clone())
-  }
-
-  #[inline]
-  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.method)
-  }
-}
-
-impl<S> FromRequest<S> for Vec<u8> {
-  type Error = ExtractError;
-
-  #[inline]
-  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.body.clone())
-  }
-
-  #[inline]
-  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
-    Ok(req.body)
-  }
+impl_from_request_owned_clone! {
+  Params => |_req, params| params.clone() ; params;
+  Request => |req, _params| req.clone() ; req;
+  HttpHeaders => |req, _params| req.headers.clone() ; req.headers;
+  Headers => |req, _params| Self(req.headers.clone()) ; Self(req.headers);
+  Method => |req, _params| req.method.clone() ; req.method;
+  Vec<u8> => |req, _params| req.body.clone() ; req.body;
 }
 
 impl<S> FromRequest<S> for String {

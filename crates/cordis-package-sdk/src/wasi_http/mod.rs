@@ -367,8 +367,203 @@ impl_response_builders!(
   str text => TEXT_CONTENT_TYPE, html => HTML_CONTENT_TYPE, json => JSON_CONTENT_TYPE;
   bytes json_bytes => JSON_CONTENT_TYPE, bytes => BYTES_CONTENT_TYPE
 );
+pub(super) fn merge_headers_replace(dst: &mut HttpHeaders, src: HttpHeaders) {
+  if src.is_empty() {
+    return;
+  }
+  if dst.is_empty() {
+    *dst = src;
+    return;
+  }
+  let pairs = src.into_vec();
+  for (k, _) in &pairs {
+    if !k.eq_ignore_ascii_case("set-cookie") {
+      dst.remove(k);
+    }
+  }
+  for (k, v) in pairs {
+    dst.append(k, v);
+  }
+}
 pub trait IntoResponse {
   fn into_response(self) -> Response;
+}
+/// Parts of a [`Response`] that can be modified by [`IntoResponseParts`] implementations.
+#[derive(Debug)]
+pub struct ResponseParts {
+  resp: Response,
+}
+impl ResponseParts {
+  #[inline]
+  pub(super) fn new(resp: Response) -> Self {
+    Self { resp }
+  }
+  #[inline]
+  pub(super) fn into_response(self) -> Response {
+    self.resp
+  }
+  #[inline]
+  pub fn headers(&self) -> &HttpHeaders {
+    &self.resp.headers
+  }
+  #[inline]
+  pub fn headers_mut(&mut self) -> &mut HttpHeaders {
+    &mut self.resp.headers
+  }
+  #[inline]
+  pub fn trailers(&self) -> Option<&HttpHeaders> {
+    self.resp.trailers.as_ref()
+  }
+  #[inline]
+  pub fn trailers_mut(&mut self) -> &mut Option<HttpHeaders> {
+    &mut self.resp.trailers
+  }
+}
+/// Trait for adding headers or trailers to an existing [`Response`] in response tuples.
+pub trait IntoResponseParts {
+  type Error: IntoResponse;
+  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error>;
+}
+impl IntoResponse for core::convert::Infallible {
+  #[inline]
+  fn into_response(self) -> Response {
+    match self {}
+  }
+}
+impl IntoResponseParts for HttpHeaders {
+  type Error = core::convert::Infallible;
+  #[inline]
+  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    merge_headers_replace(res.headers_mut(), self);
+    Ok(res)
+  }
+}
+impl<K: Into<String>, V: Into<String>, const N: usize> IntoResponseParts for [(K, V); N] {
+  type Error = core::convert::Infallible;
+  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    for (k, v) in self {
+      res.headers_mut().set(k, v);
+    }
+    Ok(res)
+  }
+}
+impl<K: Into<String>, V: Into<String>, const N: usize> IntoResponse for [(K, V); N] {
+  fn into_response(self) -> Response {
+    let mut headers = HttpHeaders::with_capacity(N);
+    for (k, v) in self {
+      headers.set(k, v);
+    }
+    Response { status: 200, headers, body: Vec::new(), trailers: None }
+  }
+}
+/// Appends header pairs to a response without overwriting existing headers with the same name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendHeaders<I>(pub I);
+impl<I, K, V> IntoResponseParts for AppendHeaders<I>
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: Into<String>,
+  V: Into<String>,
+{
+  type Error = core::convert::Infallible;
+  fn into_response_parts(self, mut res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    for (k, v) in self.0 {
+      res.headers_mut().append(k, v);
+    }
+    Ok(res)
+  }
+}
+impl<I, K, V> IntoResponse for AppendHeaders<I>
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: Into<String>,
+  V: Into<String>,
+{
+  fn into_response(self) -> Response {
+    Response { status: 200, headers: HttpHeaders::from_pairs(self.0), body: Vec::new(), trailers: None }
+  }
+}
+impl<T: IntoResponseParts> IntoResponseParts for Option<T> {
+  type Error = T::Error;
+  #[inline]
+  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    match self {
+      Some(parts) => parts.into_response_parts(res),
+      None => Ok(res),
+    }
+  }
+}
+impl<T: IntoResponseParts, E: IntoResponse> IntoResponseParts for Result<T, E> {
+  type Error = Response;
+  #[inline]
+  fn into_response_parts(self, res: ResponseParts) -> Result<ResponseParts, Self::Error> {
+    match self {
+      Ok(parts) => parts.into_response_parts(res).map_err(IntoResponse::into_response),
+      Err(err) => Err(err.into_response()),
+    }
+  }
+}
+/// HTML response wrapper setting `content-type: text/html; charset=utf-8`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Html<T>(pub T);
+impl<T> From<T> for Html<T> {
+  #[inline]
+  fn from(inner: T) -> Self {
+    Self(inner)
+  }
+}
+impl<T: Into<Vec<u8>>> IntoResponse for Html<T> {
+  #[inline]
+  fn into_response(self) -> Response {
+    Response::new(200, self.0).header("content-type", HTML_CONTENT_TYPE)
+  }
+}
+/// HTTP redirect response helper (`303`, `307`, `308`, `302`, `301`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+  status: u16,
+  location: String,
+}
+impl Redirect {
+  /// Creates a `303 See Other` redirect to `uri`.
+  #[inline]
+  pub fn to(uri: impl Into<String>) -> Self {
+    Self { status: 303, location: uri.into() }
+  }
+  /// Creates a `307 Temporary Redirect` to `uri`.
+  #[inline]
+  pub fn temporary(uri: impl Into<String>) -> Self {
+    Self { status: 307, location: uri.into() }
+  }
+  /// Creates a `308 Permanent Redirect` to `uri`.
+  #[inline]
+  pub fn permanent(uri: impl Into<String>) -> Self {
+    Self { status: 308, location: uri.into() }
+  }
+  /// Creates a `302 Found` redirect to `uri`.
+  #[inline]
+  pub fn found(uri: impl Into<String>) -> Self {
+    Self { status: 302, location: uri.into() }
+  }
+  /// Creates a `301 Moved Permanently` redirect to `uri`.
+  #[inline]
+  pub fn moved_permanently(uri: impl Into<String>) -> Self {
+    Self { status: 301, location: uri.into() }
+  }
+  #[inline]
+  pub const fn status_code(&self) -> u16 {
+    self.status
+  }
+  #[inline]
+  pub fn location(&self) -> &str {
+    &self.location
+  }
+}
+impl IntoResponse for Redirect {
+  #[inline]
+  fn into_response(self) -> Response {
+    Response::redirect(self.status, self.location)
+  }
 }
 /// Converts a handler error into an HTTP error [`Response`].
 ///
@@ -398,6 +593,40 @@ impl<R: IntoResponse> IntoResponse for (u16, R) {
     self.1.into_response().status(self.0)
   }
 }
+macro_rules! impl_into_response_tuples {
+  ($($($ty:ident => $var:ident),+);+ $(;)?) => {
+    $(
+      impl<$($ty: IntoResponseParts,)+ R: IntoResponse> IntoResponse for ($($ty,)+ R) {
+        fn into_response(self) -> Response {
+          let ($($var,)+ res) = self;
+          let parts = ResponseParts::new(res.into_response());
+          $(let parts = match $var.into_response_parts(parts) {
+            Ok(p) => p,
+            Err(err) => return err.into_response(),
+          };)+
+          parts.into_response()
+        }
+      }
+      impl<$($ty: IntoResponseParts,)+ R: IntoResponse> IntoResponse for (u16, $($ty,)+ R) {
+        fn into_response(self) -> Response {
+          let (status, $($var,)+ res) = self;
+          let parts = ResponseParts::new(res.into_response());
+          $(let parts = match $var.into_response_parts(parts) {
+            Ok(p) => p,
+            Err(err) => return err.into_response(),
+          };)+
+          parts.into_response().status(status)
+        }
+      }
+    )+
+  };
+}
+impl_into_response_tuples!(
+  T1 => t1;
+  T1 => t1, T2 => t2;
+  T1 => t1, T2 => t2, T3 => t3;
+  T1 => t1, T2 => t2, T3 => t3, T4 => t4;
+);
 impl<T: IntoResponse, E: IntoErrorResponse> IntoResponse for Result<T, E> {
   fn into_response(self) -> Response {
     self.map_or_else(IntoErrorResponse::into_error_response, IntoResponse::into_response)
