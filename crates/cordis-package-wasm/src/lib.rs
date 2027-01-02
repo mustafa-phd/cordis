@@ -61,8 +61,8 @@ pub mod loader {
     CompileOptions, CompiledWasmPlugin, ComponentOptions, DetectedWasmWorld, InferredCapability, WasiCommandInput, WasiCommandOutput, WasmComponentDependency, WasmComponentInspection,
     WasmComponentInterface, WasmComponentWorld, WasmLinkCheckResult, WasmManifestCapabilityDiff, WasmOtelHistogramDataPoint, WasmOtelLogRecord, WasmOtelMetricData, WasmOtelMetricDataPoint,
     WasmOtelMetricRecord, WasmOtelMetricValue, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmSource, WasmSpanEvent,
-    WasmSpanKind, WasmSpanRecord, WasmSpanStatus, WasmTraceContext, current_trace_context, detect_component_world_from_exports, diff_manifest_capabilities, infer_capability_for_wit_interface,
-    inspect_wasm_component, validate_fs_root, validate_wasm_component_header, with_trace_context,
+    WasmSpanKind, WasmSpanRecord, WasmSpanStatus, WasmTraceContext, current_trace_context, detect_component_world_from_exports, detect_component_worlds_from_exports, diff_manifest_capabilities,
+    infer_capability_for_wit_interface, inspect_wasm_component, validate_fs_root, validate_wasm_component_header, with_trace_context,
   };
   #[cfg(feature = "wasi-http")]
   pub use crate::runtime::{

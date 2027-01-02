@@ -693,39 +693,121 @@ pub fn save_tuf_state_atomic(path: &Path, state: &TufMetadataState) -> Result<()
   cordis_fs::write_file_atomic_nofollow(path, &bytes, 0o644, "TUF metadata state", true).map_err(|e| IntegrityError::Io { path: path.display().to_string(), message: e })
 }
 
-/// Discovers and reads `timestamp.postcard`, `snapshot.postcard`, and `targets.postcard` from `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_monotonic_tuf_version(label: &str, a_ver: u64, a_hash: Option<Blake3Hash>, b_ver: u64, b_hash: Option<Blake3Hash>) -> Result<(u64, Option<Blake3Hash>), IntegrityError> {
+  match a_ver.cmp(&b_ver) {
+    std::cmp::Ordering::Greater => Ok((a_ver, a_hash)),
+    std::cmp::Ordering::Less => Ok((b_ver, b_hash)),
+    std::cmp::Ordering::Equal => match (a_hash, b_hash) {
+      (Some(ah), Some(bh)) if ah != bh => Err(IntegrityError::DigestMismatch { label: label.to_owned(), expected: ah, actual: bh }),
+      (Some(ah), _) => Ok((a_ver, Some(ah))),
+      (None, bh) => Ok((b_ver, bh)),
+    },
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_tuf_states(a: &TufMetadataState, b: &TufMetadataState) -> Result<TufMetadataState, IntegrityError> {
+  let (timestamp_version, timestamp_blake3) = merge_monotonic_tuf_version("TUF timestamp metadata", a.timestamp_version, a.timestamp_blake3, b.timestamp_version, b.timestamp_blake3)?;
+  let (snapshot_version, snapshot_blake3) = merge_monotonic_tuf_version("TUF snapshot metadata", a.snapshot_version, a.snapshot_blake3, b.snapshot_version, b.snapshot_blake3)?;
+  let mut target_role_versions = a.target_role_versions.clone();
+  for (role, &ver) in &b.target_role_versions {
+    target_role_versions.entry(role.clone()).and_modify(|cur| *cur = (*cur).max(ver)).or_insert(ver);
+  }
+  Ok(TufMetadataState { timestamp_version, snapshot_version, timestamp_blake3, snapshot_blake3, target_role_versions })
+}
+
+/// Serializes cross-process TUF rollback state updates using an OS exclusive file lock on a
+/// symlink-safe sibling `.lock` file. Reloads the persisted state under the lock, merges
+/// monotonic versions with `in_memory_state`, invokes `verify_fn` on the merged candidate,
+/// and atomically persists the updated state on success.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn update_tuf_state_locked<T, F>(state_path: &Path, in_memory_state: &mut TufMetadataState, verify_fn: F) -> Result<T, IntegrityError>
+where
+  F: FnOnce(&mut TufMetadataState) -> Result<T, IntegrityError>,
+{
+  use cordis_fs::local::safe_open::{SafeOpenOptions, open_file_nofollow};
+  if let Some(parent) = cordis_fs::non_empty_parent(state_path) {
+    cordis_fs::create_dir_all_nofollow(parent, None).map_err(|e| trust_path_io_err(parent, e))?;
+  }
+  let lock_path = sidecar_path_for(state_path, "lock");
+  let lock_opts = SafeOpenOptions { read: true, write: true, create: true, mode: Some(0o644), ..SafeOpenOptions::default() };
+  let lock_file = open_file_nofollow(&lock_path, lock_opts).map_err(|e| trust_path_io_err(&lock_path, e))?;
+  lock_file.lock().map_err(|e| trust_path_io_err(&lock_path, e))?;
+  let disk_state = load_tuf_state(state_path)?;
+  let mut candidate = merge_tuf_states(in_memory_state, &disk_state)?;
+  let result = verify_fn(&mut candidate)?;
+  save_tuf_state_atomic(state_path, &candidate)?;
+  *in_memory_state = candidate;
+  drop(lock_file);
+  Ok(result)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn discover_tuf_bundle_in_cap_dir(dir: &cordis_fs::local::safe_open::CapDir, rel_dir: Option<&Path>, display_dir: &Path) -> Result<Option<TufMetadataBundle>, WasmHostError> {
+  use cordis_fs::local::safe_open::{BoundedReadError, SafeOpenOptions, is_symlink_io_error, open_file_nofollow_in_dir, read_bounded_file_into};
+  let read_opt = |filename: &str| -> Result<Option<Vec<u8>>, WasmHostError> {
+    let rel_path = match rel_dir {
+      Some(sub) if !sub.as_os_str().is_empty() => sub.join(filename),
+      _ => PathBuf::from(filename),
+    };
+    let display = display_dir.join(filename);
+    let file = match open_file_nofollow_in_dir(dir, &rel_path, SafeOpenOptions::read_only()) {
+      Ok(f) => f,
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+      Err(e) => {
+        let reason = if is_symlink_io_error(&e, dir, &rel_path) {
+          format!("refusing symlinked TUF metadata file {}", display.display())
+        } else {
+          format!("failed to open TUF metadata {}: {e}", display.display())
+        };
+        return Err(WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason });
+      }
+    };
+    let meta =
+      file.metadata().map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("failed to inspect TUF metadata {}: {e}", display.display()) })?;
+    if !meta.is_file() {
+      return Err(WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason: format!("TUF metadata path {} is not a regular file", display.display()) });
+    }
+    let mut buf = Vec::new();
+    read_bounded_file_into(file, MAX_TUF_METADATA_BYTES, &mut buf).map_err(|e| {
+      let reason = match e {
+        BoundedReadError::Io(io) => format!("failed to read TUF metadata {}: {io}", display.display()),
+        BoundedReadError::TooLarge(actual) => format!("TUF metadata {} size ({actual} bytes) exceeds maximum ({MAX_TUF_METADATA_BYTES} bytes)", display.display()),
+      };
+      WasmHostError::IntegrityMismatch { plugin_name: display.display().to_string(), reason }
+    })?;
+    Ok(Some(buf))
+  };
+  let ts = read_opt(TUF_TIMESTAMP_FILENAME)?;
+  let snap = read_opt(TUF_SNAPSHOT_FILENAME)?;
+  let tgt = read_opt(TUF_TARGETS_FILENAME)?;
+  match (ts, snap, tgt) {
+    (None, None, None) => Ok(None),
+    (Some(ts), Some(snap), Some(tgt)) => Ok(Some(TufMetadataBundle::new(ts, snap, tgt))),
+    _ => Err(WasmHostError::IntegrityMismatch {
+      plugin_name: display_dir.display().to_string(),
+      reason: format!("incomplete TUF metadata bundle in {}: expected {TUF_TIMESTAMP_FILENAME}, {TUF_SNAPSHOT_FILENAME}, and {TUF_TARGETS_FILENAME}", display_dir.display()),
+    }),
+  }
+}
+
+/// Discovers and reads `timestamp.postcard`, `snapshot.postcard`, and `targets.postcard` from `dir`
+/// using symlink-safe `open_dir_nofollow` / `open_file_nofollow_in_dir`.
 /// Returns `Ok(None)` if none of the three files exist; returns an error if only a partial set exists.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_tuf_bundle_in_dir(dir: &Path) -> Result<Option<TufMetadataBundle>, WasmHostError> {
-  let ts_path = dir.join(TUF_TIMESTAMP_FILENAME);
-  let snap_path = dir.join(TUF_SNAPSHOT_FILENAME);
-  let tgt_path = dir.join(TUF_TARGETS_FILENAME);
-  let inspect_sidecar = |p: &Path| -> Result<bool, WasmHostError> {
-    match std::fs::symlink_metadata(p) {
-      Ok(meta) if meta.file_type().is_symlink() => {
-        Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("refusing symlinked TUF metadata file {}", p.display()) })
-      }
-      Ok(meta) if !meta.is_file() => Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("TUF metadata path {} is not a regular file", p.display()) }),
-      Ok(_) => Ok(true),
-      Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-      Err(e) => Err(WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("failed to inspect TUF metadata {}: {e}", p.display()) }),
+  let cap_dir = match cordis_fs::local::safe_open::open_dir_nofollow(dir) {
+    Ok(d) => d,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    Err(e) => {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: dir.display().to_string(),
+        reason: format!("failed to open TUF metadata directory {} without following symlinks: {e}", dir.display()),
+      });
     }
   };
-  let present = [inspect_sidecar(&ts_path)?, inspect_sidecar(&snap_path)?, inspect_sidecar(&tgt_path)?];
-  if present.iter().all(|&p| !p) {
-    return Ok(None);
-  }
-  if !present.iter().all(|&p| p) {
-    return Err(WasmHostError::IntegrityMismatch {
-      plugin_name: dir.display().to_string(),
-      reason: format!("incomplete TUF metadata bundle in {}: expected {TUF_TIMESTAMP_FILENAME}, {TUF_SNAPSHOT_FILENAME}, and {TUF_TARGETS_FILENAME}", dir.display()),
-    });
-  }
-  let read_meta = |p: &Path| {
-    cordis_fs::read_bounded_bytes(p, MAX_TUF_METADATA_BYTES)
-      .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("failed to read TUF metadata {}: {e}", p.display()) })
-  };
-  Ok(Some(TufMetadataBundle::new(read_meta(&ts_path)?, read_meta(&snap_path)?, read_meta(&tgt_path)?)))
+  discover_tuf_bundle_in_cap_dir(&cap_dir, None, dir)
 }
 
 /// Verifies a [`TufMetadataBundle`] against `store`, `state`, and `wasm_bytes` at `now_unix_secs`,

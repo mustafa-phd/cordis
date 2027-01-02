@@ -1244,3 +1244,113 @@ fn run_inspect_and_sql_benchmarks() {
     black_box(ex);
   });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "performance benchmark harness; run with --release -- --ignored --nocapture"]
+async fn run_composed_wit_benchmarks() {
+  use common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::WasmComponentDependency;
+
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (core module $m
+        (func (export "base-val") (result i32) (i32.const 20))
+      )
+      (core instance $i (instantiate $m))
+      (func $base_val (result u32) (canon lift (core func $i "base-val")))
+      (instance $exp (export "base-val" (func $base_val)))
+      (export "acme:bench/base@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf");
+
+  let mid_wasm = wat::parse_str(
+    r#"(component
+      (import "acme:bench/base@0.1.0" (instance $base
+        (export "base-val" (func (result u32)))
+      ))
+      (alias export $base "base-val" (func $base_val_f))
+      (core func $c_base_val (canon lower (func $base_val_f)))
+      (core module $m
+        (import "b" "base-val" (func $base_val (result i32)))
+        (func (export "add-base") (param $x i32) (result i32)
+          (i32.add (call $base_val) (local.get $x)))
+      )
+      (core instance $i (instantiate $m (with "b" (instance (export "base-val" (func $c_base_val))))))
+      (func $add_base (param "x" u32) (result u32) (canon lift (core func $i "add-base")))
+      (instance $exp (export "add-base" (func $add_base)))
+      (export "acme:bench/math@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse mid");
+
+  let mem = mem_mod_wat(32, 4096, "");
+  let root_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "acme:bench/math@0.1.0" (instance $math
+        (export "add-base" (func (param "x" u32) (result u32)))
+      ))
+      (alias export $math "add-base" (func $add_base_f))
+      (core func $c_add_base (canon lower (func $add_base_f)))
+      {mem}
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "m" "realloc" (func $realloc (param i32 i32 i32 i32) (result i32)))
+        (import "math" "add-base" (func $add_base (param i32) (result i32)))
+        (func $ok_unit (result i32) {OK_UNIT_WAT})
+        (func (export "apply") (param i32 i32) (result i32) (call $ok_unit))
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) (call $ok_unit))
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+          (local $i i32)
+          (local $acc i32)
+          (local $iters i32)
+          (local.set $iters (if (result i32) (i32.gt_u (local.get $p_len) (i32.const 0)) (then (i32.load8_u (local.get $p_ptr))) (else (i32.const 1))))
+          (loop $lp
+            (local.set $acc (i32.add (local.get $acc) (call $add_base (local.get $i))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $lp (i32.lt_u (local.get $i) (local.get $iters)))
+          )
+          (i32.store (i32.const 2048) (local.get $acc))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 2048))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512))
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "math" (instance (export "add-base" (func $c_add_base))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  ))
+  .expect("parse root");
+
+  let loader = default_loader().with_dependency(WasmComponentDependency::new("leaf", leaf_wasm)).with_dependency(WasmComponentDependency::new("mid", mid_wasm));
+  let ctx = Context::new();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.load_bytes("bench-composed", root_wasm, ComponentOptions::new().with_observer(obs.clone())).await.expect("load composed");
+  let fiber = ctx.use_component(comp).expect("mount composed");
+  fiber.await_active().await.expect("active composed");
+  let handle = obs.latest_handle().expect("composed handle");
+
+  let one = [1u8];
+  let thirty_two = [32u8];
+  bench_async("composed_wit_call_2_hops", 1_500, || {
+    let h = &handle;
+    async move {
+      let out = h.call_service_bytes("bench", "math", &one).await.expect("call 1");
+      black_box(out);
+    }
+  })
+  .await;
+  bench_async("composed_wit_call_64_hops", 300, || {
+    let h = &handle;
+    async move {
+      let out = h.call_service_bytes("bench", "math", &thirty_two).await.expect("call 32");
+      black_box(out);
+    }
+  })
+  .await;
+  fiber.dispose().await.expect("dispose composed");
+}

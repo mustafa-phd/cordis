@@ -33,8 +33,8 @@ pub use observer::{WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnap
 use support::{ACTIVE_PLUGIN_STACK, CallRaceState, CheckedOutInstance, ReentrantSlot, race_disposed_inner, record_active_reentrant_call, try_push_active_plugin_fiber};
 pub(crate) use support::{ActivePluginStack, current_active_plugin_stack, with_inherited_plugin_stack};
 pub(super) use support::{
-  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, VerifiedDependencyMeta, active_plugin_fiber_depth,
-  clear_active_reentrant_call, run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
+  CachedCompiledPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, SinglePluginPre, VerifiedDependencyMeta, VerifiedTufMeta,
+  active_plugin_fiber_depth, clear_active_reentrant_call, run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
 };
 pub use support::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput};
 struct CheckinMeta {
@@ -59,6 +59,14 @@ impl WasmPluginHandle {
   #[inline]
   pub fn world(&self) -> WasmComponentWorld {
     self.host.factory.spec.plugin_pre.world()
+  }
+  #[inline]
+  pub fn exported_worlds(&self) -> &[WasmComponentWorld] {
+    self.host.factory.spec.plugin_pre.exported_worlds()
+  }
+  #[inline]
+  pub fn exports_world(&self, world: WasmComponentWorld) -> bool {
+    self.host.factory.spec.plugin_pre.exports_world(world)
   }
   fn decode_ctx(&self, ev: Option<&str>) -> WasmErrorContext {
     let ctx = WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Decode);
@@ -401,15 +409,16 @@ impl WasmPluginHandle {
   pub async fn call_event_bytes(&self, topic: &str, payload: &[u8]) -> Result<(), WasmHostError> {
     self.call_event_with_hops(topic, payload, 0).await
   }
-  fn wrong_plugin_export(bindings: &LiveBindings) -> String {
-    match bindings {
+  fn missing_export_err(&self, expected: &str) -> String {
+    let primary = match self.world() {
+      WasmComponentWorld::CordisPlugin => "cordis:plugin/guest@1.0.0",
       #[cfg(feature = "wasi-http")]
-      LiveBindings::WasiHttpProxy(_) => "component exports wasi:http/incoming-handler@0.2.0, not cordis:plugin/guest@1.0.0".to_owned(),
+      WasmComponentWorld::WasiHttpProxy => "wasi:http/incoming-handler@0.2.0",
       #[cfg(feature = "wasi-cloud")]
-      LiveBindings::WasiMessagingHandler(_) => "component exports wasi:messaging/incoming-handler@0.2.0-draft, not cordis:plugin/guest@1.0.0".to_owned(),
-      LiveBindings::WasiCliCommand(_) => "component exports wasi:cli/run@0.2.x, not cordis:plugin/guest@1.0.0".to_owned(),
-      LiveBindings::CordisPlugin(_) => String::new(),
-    }
+      WasmComponentWorld::WasiMessagingHandler => "wasi:messaging/incoming-handler@0.2.0-draft",
+      WasmComponentWorld::WasiCliCommand => "wasi:cli/run@0.2.x",
+    };
+    format!("component exports {primary}, not {expected}")
   }
   async fn with_recorded_span<'a, T, L, Fut>(&self, trace_ctx: crate::runtime::trace::WasmTraceContext, label: L, fut: Fut) -> Result<T, WasmHostError>
   where
@@ -440,9 +449,9 @@ impl WasmPluginHandle {
         WasmLifecycleStage::Event,
         || Cow::Borrowed(topic),
         hops,
-        async |live| match &live.bindings {
-          LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await,
-          other => Ok(Err(Self::wrong_plugin_export(other))),
+        async |live| match &live.bindings.cordis_plugin {
+          Some(b) => b.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await,
+          None => Ok(Err(self.missing_export_err("cordis:plugin/guest@1.0.0"))),
         },
       )
       .await
@@ -454,9 +463,9 @@ impl WasmPluginHandle {
     let (label, max) = (|| Cow::Owned(format!("{service}.{method}")), self.host.factory.spec.limits.max_payload_bytes);
     self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
     let bytes = self
-      .run_traced_guest_call(WasmLifecycleStage::Call, label, 0, async |live| match &live.bindings {
-        LiveBindings::CordisPlugin(b) => b.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await,
-        other => Ok(Err(Self::wrong_plugin_export(other))),
+      .run_traced_guest_call(WasmLifecycleStage::Call, label, 0, async |live| match &live.bindings.cordis_plugin {
+        Some(b) => b.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await,
+        None => Ok(Err(self.missing_export_err("cordis:plugin/guest@1.0.0"))),
       })
       .await?;
     self.check_return_size(label, bytes.len(), max)?;
@@ -499,6 +508,11 @@ impl WasmPluginHandle {
         return Err(denied(format!("plugin \"{}\" WASI env entry count ({merged_count}) exceeds max_wasi_env_entries ({})", self.plugin_name, limits.max_wasi_env_entries)));
       }
       let mut total = 0usize;
+      for (k, v) in &wp.env {
+        if !env.contains_key(k) {
+          total = total.saturating_add(k.len()).saturating_add(v.len());
+        }
+      }
       for (k, v) in env {
         if k.trim().is_empty() {
           return Err(invalid("wasi.env key cannot be empty".to_owned()));
@@ -541,7 +555,7 @@ impl WasmPluginHandle {
           || Cow::Borrowed(label_str),
           0,
           async |live| {
-            let LiveBindings::WasiMessagingHandler(handler) = &live.bindings else {
+            let Some(handler) = &live.bindings.wasi_messaging_handler else {
               return Ok(Err("component does not export wasi:messaging/incoming-handler@0.2.0-draft".to_owned()));
             };
             let (msg_res, mut reply_rx) = super::wasi_cloud_messaging::push_incoming_message(live.store.data_mut(), message)?;
@@ -580,7 +594,7 @@ impl WasmPluginHandle {
         0,
         overrides,
         async |live| {
-          let LiveBindings::WasiCliCommand(cmd) = &live.bindings else {
+          let Some(cmd) = &live.bindings.wasi_cli_command else {
             return Ok(None);
           };
           match cmd.wasi_cli_run().call_run(&mut live.store).await {
@@ -616,8 +630,8 @@ impl WasmPluginHandle {
           label,
           0,
           async |live| {
-            let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
-              return Ok(Err("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()));
+            let Some(proxy) = &live.bindings.wasi_http_proxy else {
+              return Ok(Err(self.missing_export_err("wasi:http/incoming-handler@0.2.0")));
             };
             let (req_res, out_res) = wasi_http::push_incoming_request_and_outparam(live.store.data_mut(), req)?;
             proxy.call_handle(&mut live.store, req_res, out_res).await?;
@@ -640,12 +654,12 @@ impl WasmPluginHandle {
     let (err_ctx, timeout) = (|| WasmErrorContext::new(&*self.plugin_name, stage).with_event(label_str), self.host.factory.spec.limits.max_call_duration);
     let trace_ctx = crate::runtime::trace::WasmTraceContext::extract_or_new_from_bytes(req.headers.iter().map(|(k, v)| (k.as_str(), v.as_slice())));
     let CheckedOutInstance { mut live, permit, next_stack, deadline, dispose_rx } = self.checkout_instance_owned(stage, &|| Cow::Borrowed(label_str)).await?;
-    if !matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
+    if live.bindings.wasi_http_proxy.is_none() {
       let mut idle = lock(&self.host.idle);
       if idle.len() < self.host.max_concurrent {
         idle.push_back(live);
       }
-      return Err(WasmHostError::GuestError("component exports cordis:plugin/guest@1.0.0, not wasi:http/incoming-handler@0.2.0".to_owned()).with_context(err_ctx()));
+      return Err(WasmHostError::GuestError(self.missing_export_err("wasi:http/incoming-handler@0.2.0")).with_context(err_ctx()));
     }
     let (initial_fuel, req_res, out_res, outparam_slot, effective_max_body, inbound_overflowed) = {
       let inbound_cap = self.host.factory.spec.limits.max_inbound_stream_bytes;
@@ -707,7 +721,7 @@ impl WasmPluginHandle {
       let (mut deadline, mut dispose_rx) = (deadline, dispose_rx);
       let outcome = {
         let call_fut = async {
-          let LiveBindings::WasiHttpProxy(proxy) = &live.bindings else {
+          let Some(proxy) = &live.bindings.wasi_http_proxy else {
             return Ok(());
           };
           proxy.call_handle(&mut live.store, req_res, out_res).await

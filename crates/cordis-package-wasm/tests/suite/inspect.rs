@@ -129,3 +129,104 @@ fn inspect_repeated_calls_reuse_cached_engine_with_identical_results() {
     assert_eq!(r2.link_check.as_ref().map(|l| l.ok), Some(true));
   }
 }
+
+#[tokio::test]
+async fn multi_export_component_inspection_and_single_instance_shared_state() {
+  use cordis_core::{Context, Inject};
+  use cordis_package_wasm::{CompileOptions, WasmComponentWorld, WasmPluginConfig, WasmResourceLimits, detect_component_worlds_from_exports};
+
+  // 1. detect_component_worlds_from_exports returns all exported worlds in canonical precedence order.
+  assert_eq!(
+    detect_component_worlds_from_exports(["wasi:cli/run@0.2.0", "cordis:plugin/guest@1.0.0", "wasi:http/incoming-handler@0.2.2"]),
+    vec![DetectedWasmWorld::CordisPlugin, DetectedWasmWorld::WasiHttpProxy, DetectedWasmWorld::WasiCliCommand]
+  );
+
+  // 2. Build a real component exporting BOTH `cordis:plugin/guest@1.0.0` AND `wasi:cli/run@0.2.0`
+  // backed by a single core module with shared mutable global `$counter`.
+  let dual_wasm = wat::parse_str(
+    r#"(component
+      (core module $impl
+        (memory (export "memory") 1)
+        (global $counter (mut i32) (i32.const 0))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+        (func (export "apply") (param i32 i32) (result i32)
+          (global.set $counter (i32.const 10))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.const 512)
+        )
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.const 512)
+        )
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $v i32)
+          (local.set $v (i32.add (global.get $counter) (i32.const 1)))
+          (global.set $counter (local.get $v))
+          (i32.store (i32.const 256) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+        (func (export "dispose"))
+        (func (export "run") (result i32)
+          (global.set $counter (i32.add (global.get $counter) (i32.const 5)))
+          (i32.const 0)
+        )
+      )
+      (core instance $i (instantiate $impl))
+      (alias core export $i "memory" (core memory $memory))
+      (alias core export $i "realloc" (core func $realloc))
+      (alias core export $i "apply" (core func $c_apply))
+      (alias core export $i "on-event" (core func $c_event))
+      (alias core export $i "on-call" (core func $c_call))
+      (alias core export $i "dispose" (core func $c_dispose))
+      (alias core export $i "run" (core func $c_run))
+      (func $f_apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $c_apply) (memory $memory) (realloc $realloc)))
+      (func $f_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $c_event) (memory $memory) (realloc $realloc)))
+      (func $f_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $c_call) (memory $memory) (realloc $realloc)))
+      (func $f_dispose (canon lift (core func $c_dispose)))
+      (func $f_run (result (result)) (canon lift (core func $c_run)))
+      (instance $guest
+        (export "apply" (func $f_apply))
+        (export "on-event" (func $f_event))
+        (export "on-call" (func $f_call))
+        (export "dispose" (func $f_dispose))
+      )
+      (instance $cli_run
+        (export "run" (func $f_run))
+      )
+      (export "cordis:plugin/guest@1.0.0" (instance $guest))
+      (export "wasi:cli/run@0.2.0" (instance $cli_run))
+    )"#,
+  )
+  .expect("parse dual-export component");
+
+  let report = inspect_wasm_component(None, &dual_wasm, true).expect("inspect dual-export component");
+  assert_eq!(report.world, DetectedWasmWorld::CordisPlugin);
+  assert_eq!(report.worlds, vec![DetectedWasmWorld::CordisPlugin, DetectedWasmWorld::WasiCliCommand]);
+  assert_eq!(report.link_check.as_ref().map(|l| l.ok), Some(true));
+
+  let loader = common::permissive_loader(WasmResourceLimits::default());
+  let compiled = common::compile_bytes(&loader, "dual-export", dual_wasm, CompileOptions::default()).await.expect("compile dual-export");
+  assert_eq!(compiled.world(), WasmComponentWorld::CordisPlugin);
+  assert_eq!(compiled.exported_worlds(), &[WasmComponentWorld::CordisPlugin, WasmComponentWorld::WasiCliCommand]);
+  assert!(compiled.exports_world(WasmComponentWorld::CordisPlugin));
+  assert!(compiled.exports_world(WasmComponentWorld::WasiCliCommand));
+
+  let ctx = Context::new();
+  let (fiber, handle, _) = common::mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  assert_eq!(handle.exported_worlds(), &[WasmComponentWorld::CordisPlugin, WasmComponentWorld::WasiCliCommand]);
+  assert!(handle.exports_world(WasmComponentWorld::CordisPlugin));
+  assert!(handle.exports_world(WasmComponentWorld::WasiCliCommand));
+
+  // apply() initialized $counter = 10; on-call increments 10 -> 11.
+  assert_eq!(handle.call_service("svc", "inc", Vec::new()).await.unwrap(), 11u32.to_le_bytes().to_vec());
+  // wasi:cli/run runs on the SAME live instance and adds 5 (11 -> 16).
+  let cli_out = handle.run_wasi_command().await.expect("run_wasi_command on dual-export succeeds");
+  assert_eq!(cli_out.exit_code, 0);
+  // Subsequent on-call observes 16 and increments 16 -> 17!
+  assert_eq!(handle.call_service("svc", "inc", Vec::new()).await.unwrap(), 17u32.to_le_bytes().to_vec());
+
+  fiber.dispose().await.unwrap();
+}

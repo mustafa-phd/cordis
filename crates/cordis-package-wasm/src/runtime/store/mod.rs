@@ -52,7 +52,7 @@ use wasmtime_wasi::{
   sockets::SocketAddrUse,
 };
 struct WasiScopeBuilt {
-  wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_ctx: Box<wasmtime_wasi::WasiCtx>,
   wasi_dns_policy: Arc<WasiDnsPolicy>,
   has_bind_addrs: bool,
   allow_outbound_tcp: bool,
@@ -166,7 +166,7 @@ fn build_wasi_scope(
     (false, false, false)
   };
   Ok(WasiScopeBuilt {
-    wasi_ctx: wb.build(),
+    wasi_ctx: Box::new(wb.build()),
     wasi_dns_policy: Arc::clone(&compiled.dns_policy),
     has_bind_addrs,
     allow_outbound_tcp,
@@ -179,7 +179,7 @@ fn build_wasi_scope(
 }
 
 pub(super) struct DepCapabilityScope {
-  wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_ctx: Box<wasmtime_wasi::WasiCtx>,
   wasi_dns_policy: Arc<WasiDnsPolicy>,
   has_bind_addrs: bool,
   allow_outbound_tcp: bool,
@@ -189,6 +189,7 @@ pub(super) struct DepCapabilityScope {
   inject: Inject,
   caller_context: Arc<WasmRpcCallerContext>,
   service_cache: FxHashMap<String, Arc<WasmRpcService>>,
+  service_cache_epoch: (u64, u64),
 }
 
 pub(super) struct DepScopeToken {
@@ -199,7 +200,7 @@ pub(super) struct DepScopeToken {
 
 pub struct WasmStoreState {
   pub(super) limits: TrackingStoreLimits,
-  wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_ctx: Box<wasmtime_wasi::WasiCtx>,
   pub(super) wasi_table: wasmtime_wasi::ResourceTable,
   pub(super) wasi_dns_policy: Arc<WasiDnsPolicy>,
   pub(super) has_bind_addrs: bool,
@@ -325,6 +326,7 @@ impl WasmStoreState {
       trusted: spec.signer.is_some(),
       call_flags: Arc::clone(&call_flags),
     });
+    let service_cache_epoch = (inst.resources.service_epoch(), inst.wire.as_ref().map_or(0, |w| w.service_epoch()));
     let dep_indices = spec.plugin_pre.composed_dep_indices();
     let mut dep_scopes = Vec::with_capacity(dep_indices.len());
     for &dep_idx in dep_indices {
@@ -361,9 +363,9 @@ impl WasmStoreState {
         inject: dep_spec.inject.clone(),
         caller_context: dep_caller_context,
         service_cache: FxHashMap::default(),
+        service_cache_epoch,
       }));
     }
-    let service_cache_epoch = (inst.resources.service_epoch(), inst.wire.as_ref().map_or(0, |w| w.service_epoch()));
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
     let host_heap_budget = HostHeapBudget::new(limits.max_wasi_http_host_bytes);
     Ok(Self {
@@ -463,6 +465,7 @@ impl WasmStoreState {
     std::mem::swap(&mut self.inject, &mut scope.inject);
     std::mem::swap(&mut self.caller_context, &mut scope.caller_context);
     std::mem::swap(&mut self.service_cache, &mut scope.service_cache);
+    std::mem::swap(&mut self.service_cache_epoch, &mut scope.service_cache_epoch);
   }
   pub(super) fn enter_dep_scope(&mut self, slot: usize) -> wasmtime::Result<DepScopeToken> {
     let prev_slot = self.active_dep_slot;

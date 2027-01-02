@@ -576,3 +576,155 @@ async fn tuf_freshness_enforces_m_of_n_targets_threshold_and_rejects_duplicates(
   assert_eq!(compiled_v2.digest(), blake3_hash(&wasm_v2));
   assert_eq!(load_tuf_state(&state_path).unwrap().timestamp_version, 2);
 }
+
+#[tokio::test]
+async fn tuf_freshness_enforces_composed_dependencies_and_revalidates_cached_reuse() {
+  use cordis_package_wasm::{ComponentOptions, WasmComponentDependency};
+
+  let fx = TufFixture::new();
+  let dir = TempDir::new("tuf-composed-and-cached");
+  let state_path = dir.join("tuf-state.postcard");
+  let clock = Arc::new(AtomicU64::new(1_000));
+
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (component $iface
+        (core module $impl (func (export "val") (result i32) (i32.const 7)))
+        (core instance $i (instantiate $impl))
+        (func $f (result u32) (canon lift (core func $i "val")))
+        (export "val" (func $f))
+      )
+      (instance $exp (instantiate $iface))
+      (export "acme:tuf/leaf@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf");
+  let root_wasm = wat::parse_str(format!(
+    r#"(component
+      (import "acme:tuf/leaf@0.1.0" (instance $leaf (export "val" (func (result u32)))))
+      (alias export $leaf "val" (func $val))
+      {mem}
+      (core func $c_val (canon lower (func $val)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "l" "val" (func $val (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {ok})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {ok})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (i32.store (i32.const 256) (call $val))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "l" (instance (export "val" (func $c_val))))
+      ))
+      {lifts}
+    )"#,
+    mem = super::common::mem_mod_wat(1, 1024, ""),
+    ok = super::common::OK_UNIT_WAT,
+    lifts = super::common::GUEST_LIFTS_AND_EXPORT_WAT,
+  ))
+  .expect("parse root");
+
+  let root_env = sign_wasm_artifact(fx.plugin_kp.secret_key(), &root_wasm, Some("root-comp".into()), None).unwrap();
+  let leaf_env = sign_wasm_artifact(fx.plugin_kp.secret_key(), &leaf_wasm, Some("leaf-dep".into()), None).unwrap();
+
+  // 1. Root-only TUF bundle (omitting leaf-dep) must fail closed when compiling composed plugin.
+  let root_only_bundle = fx.build_bundle("root-comp", &root_wasm, (1, 1, 1), (5_000, 5_000, 5_000));
+  let loader_missing = WasmPluginLoader::new(WasmResourceLimits::default())
+    .unwrap()
+    .with_trust_store(fx.trust.clone())
+    .with_tuf_policy(TufFreshnessPolicy::new().with_state_path(&state_path))
+    .unwrap()
+    .with_clock(Arc::new({
+      let c = Arc::clone(&clock);
+      move || c.load(Ordering::Acquire)
+    }))
+    .with_dependency(WasmComponentDependency::new("leaf-dep", leaf_wasm.clone()).with_envelope(leaf_env.clone()));
+  let err = loader_missing
+    .compile(WasmSource::bytes("root-comp", root_wasm.clone()), CompileOptions::default().with_envelope(root_env.clone()).with_tuf_metadata(root_only_bundle))
+    .await
+    .err()
+    .expect("composed dependency missing from TUF targets must fail closed");
+  assert!(matches!(unwrap_err_inner(&err), WasmHostError::IntegrityMismatch { .. }), "unexpected error: {err}");
+
+  // 2. Shared TUF TargetsMeta containing BOTH root-comp and leaf-dep compiles cleanly.
+  let both_targets = TargetsMeta::new(2, 5_000, vec![TargetEntry::for_bytes("root-comp", &root_wasm).unwrap(), TargetEntry::for_bytes("leaf-dep", &leaf_wasm).unwrap()]).unwrap();
+  let both_targets_bytes = TargetsMeta::sign(fx.tgt_kp.secret_key(), both_targets).unwrap().to_postcard().unwrap();
+  let snap_entry = SnapshotEntry::new("targets", 2, Some(both_targets_bytes.len() as u64), Some(blake3_hash(&both_targets_bytes))).unwrap();
+  let snap_bytes = SnapshotMeta::sign(fx.snap_kp.secret_key(), SnapshotMeta::new(2, 5_000, vec![snap_entry]).unwrap()).unwrap().to_postcard().unwrap();
+  let ts_bytes = TimestampMeta::sign(fx.ts_kp.secret_key(), TimestampMeta::for_snapshot_bytes(2, 5_000, 2, &snap_bytes)).unwrap().to_postcard().unwrap();
+  let shared_bundle = TufMetadataBundle::new(ts_bytes, snap_bytes, both_targets_bytes);
+
+  let compiled = loader_missing
+    .compile(WasmSource::bytes("root-comp", root_wasm.clone()), CompileOptions::default().with_envelope(root_env.clone()).with_tuf_metadata(shared_bundle))
+    .await
+    .expect("shared TUF targets covering root + dep must compile")
+    .expect("compiled");
+
+  // 3. Cached CompiledWasmPlugin reuse via into_component succeeds while fresh.
+  loader_missing.into_component(compiled.clone(), ComponentOptions::default()).expect("fresh cached plugin must mount");
+
+  // 4. Advancing clock past TUF expiry (5_000) rejects cached reuse in O(1) without recompiling.
+  clock.store(5_001, Ordering::Release);
+  let exp_err = loader_missing.into_component(compiled.clone(), ComponentOptions::default()).err().expect("expired cached TUF metadata must fail closed");
+  assert!(matches!(unwrap_err_inner(&exp_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("expired")), "unexpected expiry error: {exp_err}");
+
+  // 5. Rewind clock, but revoke targets signer key in TrustStore -> cached reuse must fail closed.
+  clock.store(1_500, Ordering::Release);
+  let mut revoked_trust = fx.trust.clone();
+  revoked_trust.revoke(fx.tgt_kp.public_key().key_id());
+  loader_missing.replace_trust_store(revoked_trust);
+  let rev_err = loader_missing.into_component(compiled, ComponentOptions::default()).err().expect("revoked TUF targets signer must reject cached plugin");
+  assert!(matches!(unwrap_err_inner(&rev_err), WasmHostError::IntegrityMismatch { reason, .. } if reason.contains("threshold")), "unexpected revocation error: {rev_err}");
+}
+
+#[test]
+fn tuf_locked_state_conflict_and_symlink_discovery_rejected() {
+  use cordis_package_wasm::update_tuf_state_locked;
+
+  let dir = TempDir::new("tuf-locked-and-symlink");
+  let state_path = dir.join("state.postcard");
+
+  // First locked update persists version 3 with snapshot_blake3 = hash A.
+  let mut mem_a = TufMetadataState::default();
+  update_tuf_state_locked(&state_path, &mut mem_a, |s| {
+    s.timestamp_version = 3;
+    s.timestamp_blake3 = Some(blake3_hash(b"ts-3"));
+    s.snapshot_version = 3;
+    s.snapshot_blake3 = Some(blake3_hash(b"hash-A"));
+    s.target_role_versions.insert("targets".into(), 3);
+    Ok(())
+  })
+  .expect("initial locked state write");
+
+  // Equal-version in-memory state with conflicting snapshot_blake3 = hash B must be rejected and leave hash A intact.
+  let mut mem_conflict = TufMetadataState {
+    timestamp_version: 3,
+    snapshot_version: 3,
+    timestamp_blake3: Some(blake3_hash(b"ts-3")),
+    snapshot_blake3: Some(blake3_hash(b"hash-B")),
+    target_role_versions: [("targets".to_owned(), 3)].into_iter().collect(),
+  };
+  let err = update_tuf_state_locked(&state_path, &mut mem_conflict, |_| Ok(())).expect_err("equal-version hash conflict must fail");
+  assert!(err.to_string().contains("conflict") || err.to_string().contains("mismatch") || err.to_string().contains("differs"), "unexpected conflict error: {err}");
+  assert_eq!(load_tuf_state(&state_path).unwrap().snapshot_blake3, Some(blake3_hash(b"hash-A")));
+
+  #[cfg(unix)]
+  {
+    let bundle_dir = dir.join("bundle");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    let outside = dir.join("outside.bin");
+    std::fs::write(&outside, b"symlink-target").unwrap();
+    std::os::unix::fs::symlink(&outside, bundle_dir.join(TUF_TIMESTAMP_FILENAME)).unwrap();
+    std::fs::write(bundle_dir.join(TUF_SNAPSHOT_FILENAME), b"snap").unwrap();
+    std::fs::write(bundle_dir.join(TUF_TARGETS_FILENAME), b"tgts").unwrap();
+    let sym_err = discover_tuf_bundle_in_dir(&bundle_dir).expect_err("symlinked TUF metadata file must be rejected");
+    assert!(matches!(sym_err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("symlink")), "expected symlink IntegrityMismatch, got: {sym_err:?}");
+  }
+}

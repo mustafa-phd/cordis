@@ -65,6 +65,17 @@ impl MessagingTopicMatcher {
     self.trie.len()
   }
 
+  pub(in crate::runtime) fn canonical_patterns(&self) -> Vec<String> {
+    let mut out = Vec::with_capacity(self.trie.len());
+    self.trie.for_each_exact(|p| out.push(p.to_owned()));
+    let _ = self.trie.try_for_each_wildcard_pattern(|p| {
+      out.push(p.to_owned());
+      Ok::<(), ()>(())
+    });
+    out.sort_unstable();
+    out
+  }
+
   /// Returns `true` if concrete `topic` is permitted by this matcher.
   #[inline]
   pub fn is_allowed(&self, topic: &str) -> bool {

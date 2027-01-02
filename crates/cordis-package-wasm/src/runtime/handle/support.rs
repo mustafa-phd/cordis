@@ -17,45 +17,77 @@ pub(super) struct CheckedOutInstance<P> {
 pub(in crate::runtime) struct CachedCompiledPlugin {
   pub(in crate::runtime) plugin_pre: Arc<PluginPre>,
 }
-pub(in crate::runtime) enum PluginPre {
-  CordisPlugin(bindings::PluginPre<WasmStoreState>),
+pub(in crate::runtime) struct SinglePluginPre {
+  pub(in crate::runtime) instance_pre: wasmtime::component::InstancePre<WasmStoreState>,
+  pub(in crate::runtime) primary_world: WasmComponentWorld,
+  pub(in crate::runtime) exported_worlds: Box<[WasmComponentWorld]>,
+  pub(in crate::runtime) cordis_plugin_indices: Option<bindings::PluginIndices>,
   #[cfg(feature = "wasi-http")]
-  WasiHttpProxy(wasi_http::WasiHttpProxyPre),
+  pub(in crate::runtime) wasi_http_handle_index: Option<wasmtime::component::ComponentExportIndex>,
   #[cfg(feature = "wasi-cloud")]
-  WasiMessagingHandler(super::super::wasi_cloud_messaging::WasiMessagingHandlerPre),
-  WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre<WasmStoreState>),
-  Composed {
-    deps: Vec<wasmtime::component::InstancePre<WasmStoreState>>,
-    dep_indices: Vec<usize>,
-    root: Box<PluginPre>,
-  },
+  pub(in crate::runtime) wasi_messaging_handle_index: Option<wasmtime::component::ComponentExportIndex>,
+  pub(in crate::runtime) wasi_cli_command_indices: Option<wasmtime_wasi::p2::bindings::CommandIndices>,
+}
+impl SinglePluginPre {
+  async fn instantiate_async(&self, store: &mut Store<WasmStoreState>) -> wasmtime::Result<LiveBindings> {
+    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
+    let cordis_plugin = match &self.cordis_plugin_indices {
+      Some(indices) => Some(indices.load(&mut *store, &instance)?),
+      None => None,
+    };
+    #[cfg(feature = "wasi-http")]
+    let wasi_http_proxy = match &self.wasi_http_handle_index {
+      Some(handle_idx) => Some(wasi_http::WasiHttpProxy::from_instance(&mut *store, &instance, handle_idx)?),
+      None => None,
+    };
+    #[cfg(feature = "wasi-cloud")]
+    let wasi_messaging_handler = match &self.wasi_messaging_handle_index {
+      Some(handle_idx) => Some(super::super::wasi_cloud_messaging::WasiMessagingHandler::from_instance(&mut *store, &instance, handle_idx)?),
+      None => None,
+    };
+    let wasi_cli_command = match &self.wasi_cli_command_indices {
+      Some(indices) => Some(indices.load(&mut *store, &instance)?),
+      None => None,
+    };
+    Ok(LiveBindings {
+      cordis_plugin,
+      #[cfg(feature = "wasi-http")]
+      wasi_http_proxy,
+      #[cfg(feature = "wasi-cloud")]
+      wasi_messaging_handler,
+      wasi_cli_command,
+    })
+  }
+}
+pub(in crate::runtime) enum PluginPre {
+  Single(SinglePluginPre),
+  Composed { deps: Vec<wasmtime::component::InstancePre<WasmStoreState>>, dep_indices: Vec<usize>, root: Box<PluginPre> },
 }
 impl PluginPre {
   pub(in crate::runtime) fn composed_dep_indices(&self) -> &[usize] {
     match self {
       Self::Composed { dep_indices, .. } => dep_indices,
-      _ => &[],
+      Self::Single(_) => &[],
     }
   }
   pub(in crate::runtime) fn world(&self) -> WasmComponentWorld {
     match self {
-      Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin,
-      #[cfg(feature = "wasi-http")]
-      Self::WasiHttpProxy(_) => WasmComponentWorld::WasiHttpProxy,
-      #[cfg(feature = "wasi-cloud")]
-      Self::WasiMessagingHandler(_) => WasmComponentWorld::WasiMessagingHandler,
-      Self::WasiCliCommand(_) => WasmComponentWorld::WasiCliCommand,
+      Self::Single(s) => s.primary_world,
       Self::Composed { root, .. } => root.world(),
     }
   }
+  pub(in crate::runtime) fn exported_worlds(&self) -> &[WasmComponentWorld] {
+    match self {
+      Self::Single(s) => &s.exported_worlds,
+      Self::Composed { root, .. } => root.exported_worlds(),
+    }
+  }
+  pub(in crate::runtime) fn exports_world(&self, world: WasmComponentWorld) -> bool {
+    self.exported_worlds().contains(&world)
+  }
   pub(in crate::runtime) async fn instantiate_async(&self, store: &mut Store<WasmStoreState>) -> wasmtime::Result<LiveBindings> {
     match self {
-      Self::CordisPlugin(pre) => Ok(LiveBindings::CordisPlugin(pre.instantiate_async(store).await?)),
-      #[cfg(feature = "wasi-http")]
-      Self::WasiHttpProxy(pre) => Ok(LiveBindings::WasiHttpProxy(pre.instantiate_async(store).await?)),
-      #[cfg(feature = "wasi-cloud")]
-      Self::WasiMessagingHandler(pre) => Ok(LiveBindings::WasiMessagingHandler(pre.instantiate_async(store).await?)),
-      Self::WasiCliCommand(pre) => Ok(LiveBindings::WasiCliCommand(pre.instantiate_async(store).await?)),
+      Self::Single(s) => s.instantiate_async(store).await,
       Self::Composed { deps, root, .. } => {
         store.data_mut().dep_instances.clear();
         for (slot, dep_pre) in deps.iter().enumerate() {
@@ -70,13 +102,40 @@ impl PluginPre {
     }
   }
 }
-pub(in crate::runtime) enum LiveBindings {
-  CordisPlugin(bindings::Plugin),
+pub(in crate::runtime) struct LiveBindings {
+  pub(in crate::runtime) cordis_plugin: Option<bindings::Plugin>,
   #[cfg(feature = "wasi-http")]
-  WasiHttpProxy(wasi_http::WasiHttpProxy),
+  pub(in crate::runtime) wasi_http_proxy: Option<wasi_http::WasiHttpProxy>,
   #[cfg(feature = "wasi-cloud")]
-  WasiMessagingHandler(super::super::wasi_cloud_messaging::WasiMessagingHandler),
-  WasiCliCommand(wasmtime_wasi::p2::bindings::Command),
+  pub(in crate::runtime) wasi_messaging_handler: Option<super::super::wasi_cloud_messaging::WasiMessagingHandler>,
+  pub(in crate::runtime) wasi_cli_command: Option<wasmtime_wasi::p2::bindings::Command>,
+}
+impl LiveBindings {
+  pub(in crate::runtime) fn is_pure_wasi_cli_command(&self) -> bool {
+    if self.wasi_cli_command.is_none() || self.cordis_plugin.is_some() {
+      return false;
+    }
+    #[cfg(feature = "wasi-http")]
+    if self.wasi_http_proxy.is_some() {
+      return false;
+    }
+    #[cfg(feature = "wasi-cloud")]
+    if self.wasi_messaging_handler.is_some() {
+      return false;
+    }
+    true
+  }
+  #[cfg(feature = "wasi-cloud")]
+  pub(in crate::runtime) fn is_stateless_incoming_handler(&self) -> bool {
+    if self.cordis_plugin.is_some() {
+      return false;
+    }
+    #[cfg(feature = "wasi-http")]
+    if self.wasi_http_proxy.is_some() {
+      return true;
+    }
+    self.wasi_messaging_handler.is_some()
+  }
 }
 /// Per-invocation input overrides for [`WasmPluginHandle::run_wasi_command_with`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -115,6 +174,55 @@ pub struct WasiCommandOutput {
 pub(in crate::runtime) type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
 pub(in crate::runtime) type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 pub(in crate::runtime) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runtime) struct VerifiedTufMeta {
+  pub(in crate::runtime) expires_at: u64,
+  pub(in crate::runtime) timestamp_key_id: Blake3Hash,
+  pub(in crate::runtime) snapshot_key_id: Blake3Hash,
+  pub(in crate::runtime) targets_key_ids: Box<[Blake3Hash]>,
+  pub(in crate::runtime) targets_threshold: usize,
+}
+impl VerifiedTufMeta {
+  pub(in crate::runtime) fn from_verified(snap: &crate::signature::VerifiedSnapshot, targets: &crate::signature::VerifiedTargets, targets_threshold: usize) -> Self {
+    let expires_at = snap.timestamp().expires_at.min(snap.snapshot_expires_at()).min(targets.expires_at());
+    Self {
+      expires_at,
+      timestamp_key_id: snap.timestamp_key_id(),
+      snapshot_key_id: snap.snapshot_key_id(),
+      targets_key_ids: targets.signer_key_ids().to_vec().into_boxed_slice(),
+      targets_threshold: targets_threshold.max(1),
+    }
+  }
+  pub(in crate::runtime) fn revalidate_at(
+    &self, store: &crate::signature::TrustStore, policy: &crate::signature::TufFreshnessPolicy, plugin_name: &str, now_unix_secs: u64,
+  ) -> Result<(), WasmHostError> {
+    use crate::signature::KeyRoles;
+    if now_unix_secs > self.expires_at {
+      return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("cached TUF metadata expired at {} (now: {now_unix_secs})", self.expires_at) });
+    }
+    let required_threshold = policy.targets_threshold.max(1);
+    if required_threshold > self.targets_threshold || self.targets_key_ids.len() < required_threshold {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: plugin_name.to_owned(),
+        reason: format!("TUF targets threshold increased to {required_threshold} (cached artifact verified with threshold {})", self.targets_threshold),
+      });
+    }
+    store
+      .resolve_key_for_role_at(&self.timestamp_key_id, KeyRoles::TIMESTAMP, now_unix_secs)
+      .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("cached TUF timestamp signer key is no longer valid: {e}") })?;
+    store
+      .resolve_key_for_role_at(&self.snapshot_key_id, KeyRoles::SNAPSHOT, now_unix_secs)
+      .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("cached TUF snapshot signer key is no longer valid: {e}") })?;
+    let valid_targets_keys = self.targets_key_ids.iter().filter(|k| store.resolve_key_for_role_at(k, KeyRoles::TARGETS, now_unix_secs).is_ok()).count();
+    if valid_targets_keys < required_threshold {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: plugin_name.to_owned(),
+        reason: format!("cached TUF targets signers no longer meet threshold {required_threshold} ({valid_targets_keys} valid remaining)"),
+      });
+    }
+    Ok(())
+  }
+}
 #[derive(Clone)]
 pub(in crate::runtime) struct VerifiedDependencyMeta {
   pub(in crate::runtime) name: String,
@@ -124,6 +232,7 @@ pub(in crate::runtime) struct VerifiedDependencyMeta {
   pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
   pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
+  pub(in crate::runtime) verified_tuf: Option<VerifiedTufMeta>,
   pub(in crate::runtime) capabilities: Option<crate::runtime::WasmCapabilitySet>,
   pub(in crate::runtime) fs_root: Option<String>,
   pub(in crate::runtime) wasi_policy: Option<crate::manifest::WasmWasiPolicy>,
@@ -132,12 +241,13 @@ pub(in crate::runtime) struct VerifiedDependencyMeta {
 pub struct CompiledWasmPlugin {
   pub(in crate::runtime) name: String,
   pub(in crate::runtime) root_digest: Blake3Hash,
-  pub(in crate::runtime) composed_digest: Blake3Hash,
+  pub(in crate::runtime) composition_state_digest: Blake3Hash,
   pub(in crate::runtime) signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
   pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
   pub(in crate::runtime) verified_provenance_subject: Option<String>,
+  pub(in crate::runtime) verified_tuf: Option<VerifiedTufMeta>,
   pub(in crate::runtime) verified_manifest_digest: Option<Blake3Hash>,
   pub(in crate::runtime) verified_manifest_envelope: Option<Arc<crate::signature::WasmSignedEnvelope>>,
   pub(in crate::runtime) trust_store_gen: u64,
@@ -157,8 +267,19 @@ impl CompiledWasmPlugin {
   pub fn world(&self) -> WasmComponentWorld {
     self.plugin_pre.world()
   }
+  #[inline]
+  pub fn exported_worlds(&self) -> &[WasmComponentWorld] {
+    self.plugin_pre.exported_worlds()
+  }
+  #[inline]
+  pub fn exports_world(&self, world: WasmComponentWorld) -> bool {
+    self.plugin_pre.exports_world(world)
+  }
   pub fn digest(&self) -> Blake3Hash {
-    self.composed_digest
+    self.composition_state_digest
+  }
+  pub fn composition_state_digest(&self) -> Blake3Hash {
+    self.composition_state_digest
   }
   pub fn signer_key_id(&self) -> Option<Blake3Hash> {
     self.signer_key_id

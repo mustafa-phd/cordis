@@ -170,7 +170,6 @@ pub(super) fn find_incoming_handler_export(engine: &wasmtime::Engine, component:
   super::inspect::find_exported_handle_fn(engine, component, super::inspect::is_wasi_messaging_incoming_handler)
 }
 
-pub(super) type WasiMessagingHandlerPre = super::inspect::IncomingHandlerPre<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>;
 pub(super) type WasiMessagingHandler = super::inspect::IncomingHandler<(Resource<WasiMessagingMessage>,), (Result<(), WitMsgErr>,)>;
 
 impl WasiMessagingHandler {

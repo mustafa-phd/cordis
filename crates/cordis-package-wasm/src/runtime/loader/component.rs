@@ -39,6 +39,16 @@ impl WasmPluginLoader {
           return Err(map_provenance_err(err, Some(&dep.name)));
         }
       }
+      if let Some(tuf_policy) = self.tuf_policy.as_deref() {
+        let Some(ref tuf_meta) = dep.verified_tuf else {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, None);
+          return Err(WasmHostError::IntegrityMismatch { plugin_name: dep.name.clone(), reason: "TUF freshness policy is configured but cached dependency has no verified TUF metadata".into() });
+        };
+        if let Err(err) = tuf_meta.revalidate_at(trust_store, tuf_policy, &dep.name, now) {
+          self.record_ledger_event("wasm.rejected", &dep.name, dep.digest, None);
+          return Err(err);
+        }
+      }
     }
     Ok(())
   }
@@ -105,6 +115,16 @@ impl WasmPluginLoader {
       (inject, Arc::clone(&self.limits), Arc::clone(&self.wasi_policy), self.fs_root.clone(), caps, CapabilitySource::Loader, None)
     };
     self.revalidate_compiled_provenance(&compiled, &trust_store, Some(compiled.name()))?;
+    if let Some(tuf_policy) = self.tuf_policy.as_deref() {
+      let Some(ref tuf_meta) = compiled.verified_tuf else {
+        self.record_ledger_event("wasm.rejected", compiled.name(), compiled.root_digest, None);
+        return Err(WasmHostError::IntegrityMismatch { plugin_name: compiled.name().to_owned(), reason: "TUF freshness policy is configured but cached plugin has no verified TUF metadata".into() });
+      };
+      if let Err(err) = tuf_meta.revalidate_at(&trust_store, tuf_policy, compiled.name(), self.now_unix_secs()?) {
+        self.record_ledger_event("wasm.rejected", compiled.name(), compiled.root_digest, None);
+        return Err(err);
+      }
+    }
     let mut dep_specs = Vec::with_capacity(compiled.dependencies.len());
     for dep in &compiled.dependencies {
       let dep_trusted = dep.signer_key_id.is_some();
@@ -206,9 +226,11 @@ impl WasmPluginLoader {
         };
         let initial = factory.instantiate_and_apply(false).await?;
         #[cfg(feature = "wasi-http")]
-        let default_concurrent = match spec.plugin_pre.world() {
-          crate::runtime::WasmComponentWorld::WasiHttpProxy => crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES,
-          _ => 1,
+        let default_concurrent = if spec.plugin_pre.exports_world(crate::runtime::WasmComponentWorld::WasiHttpProxy) && !spec.plugin_pre.exports_world(crate::runtime::WasmComponentWorld::CordisPlugin)
+        {
+          crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES
+        } else {
+          1
         };
         #[cfg(not(feature = "wasi-http"))]
         let default_concurrent = 1;

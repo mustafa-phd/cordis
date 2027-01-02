@@ -1,15 +1,15 @@
 mod compile;
 mod component;
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
-use super::composition::{WasmComponentDependency, compile_composed_pre, composition_cache_key};
+use super::composition::{WasmComponentDependency, compile_composed_pre, composition_cache_key, composition_state_digest};
 use super::engine::{
   ComponentSpec, DepCapabilitySpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_provenance_suffix,
   has_wasm_sig_suffix, instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header,
   validate_wasm_file_path,
 };
 use super::handle::{
-  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, VerifiedDependencyMeta, WasmPluginHandle,
-  WasmPluginHandleSlot, WasmPluginObserver, current_active_plugin_stack, run_with_timeout,
+  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, VerifiedDependencyMeta, VerifiedTufMeta,
+  WasmPluginHandle, WasmPluginHandleSlot, WasmPluginObserver, current_active_plugin_stack, run_with_timeout,
 };
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
@@ -19,9 +19,9 @@ use super::{
 };
 use crate::signature::{
   CachedProvenance, DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, TrustStore, TufFreshnessPolicy, TufMetadataBundle, TufMetadataState, VerifiedProvenanceCacheKey, VerifiedSigCacheKey,
-  VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, discover_tuf_bundle_in_dir, load_tuf_state, manifest_canonical_digest, map_provenance_err,
-  reject_unbound_policy_overrides, revalidate_cached_signer_at, save_tuf_state_atomic, verified_sig_cache_key, verify_tuf_bundle_for_wasm_at, verify_wasm_envelope_cached_with_precomputed_digest_at,
-  verify_wasm_provenance_cached_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  VerifiedTargets, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, discover_tuf_bundle_in_cap_dir, discover_tuf_bundle_in_dir, load_tuf_state,
+  manifest_canonical_digest, map_provenance_err, reject_unbound_policy_overrides, revalidate_cached_signer_at, update_tuf_state_locked, verified_sig_cache_key, verify_tuf_bundle_for_wasm_at,
+  verify_wasm_envelope_cached_with_precomputed_digest_at, verify_wasm_provenance_cached_at, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use crate::{
   abi::WasmLogSink,
@@ -165,11 +165,13 @@ struct PreparedWasmMeta {
   name: String,
   digest: Blake3Hash,
   composed_digest: Blake3Hash,
+  composition_state_digest: Blake3Hash,
   signer: Option<Blake3Hash>,
   provenance_signer_key_id: Option<Blake3Hash>,
   provenance_finished_on_unix_secs: Option<u64>,
   verified_provenance_policy: Option<Arc<SlsaProvenancePolicy>>,
   verified_provenance_subject: Option<String>,
+  verified_tuf: Option<VerifiedTufMeta>,
   verified_manifest_digest: Option<Blake3Hash>,
   verified_manifest_envelope: Option<Arc<WasmSignedEnvelope>>,
   trust_store_gen: u64,
@@ -257,12 +259,13 @@ impl PreparedWasmMeta {
     CompiledWasmPlugin {
       name: self.name,
       root_digest: self.digest,
-      composed_digest: self.composed_digest,
+      composition_state_digest: self.composition_state_digest,
       signer_key_id: self.signer,
       provenance_signer_key_id: self.provenance_signer_key_id,
       provenance_finished_on_unix_secs: self.provenance_finished_on_unix_secs,
       verified_provenance_policy: self.verified_provenance_policy,
       verified_provenance_subject: self.verified_provenance_subject,
+      verified_tuf: self.verified_tuf,
       verified_manifest_digest: self.verified_manifest_digest,
       verified_manifest_envelope: self.verified_manifest_envelope,
       trust_store_gen: self.trust_store_gen,
