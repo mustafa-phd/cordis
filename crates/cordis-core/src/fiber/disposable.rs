@@ -581,24 +581,42 @@ async fn spawn_tracked_dispose<F: Future<Output = Result<(), CoreError>> + Send 
   }
 }
 
+trait SyncDispose: Send + Sync {
+  fn dispose_sync(self: Arc<Self>);
+}
+impl SyncDispose for EffectEntry {
+  fn dispose_sync(self: Arc<Self>) {
+    _ = Disposable { entry: self }.dispose_sync();
+  }
+}
+
+trait ErrorReporter: Send + Sync {
+  fn report_error(self: Arc<Self>, scope: &Scope, err: CoreError);
+}
+impl ErrorReporter for FiberInner {
+  fn report_error(self: Arc<Self>, scope: &Scope, err: CoreError) {
+    Fiber { inner: self }.ctx().report_error_in_scope(scope, err);
+  }
+}
+
 #[derive(Clone)]
 pub(crate) struct WeakDisposable {
-  entry: Weak<EffectEntry>,
-  fiber: Weak<FiberInner>,
+  entry: Weak<dyn SyncDispose>,
+  fiber: Option<Weak<dyn ErrorReporter>>,
 }
 impl WeakDisposable {
   #[inline]
   pub(crate) fn dispose_sync(&self) {
     if let Some(entry) = self.entry.upgrade() {
-      _ = Disposable { entry }.dispose_sync();
+      entry.dispose_sync();
     }
   }
   #[inline]
   pub(crate) fn report_error(&self, scope: &Scope, err: CoreError) -> bool {
-    let Some(inner) = self.fiber.upgrade() else {
+    let Some(inner) = self.fiber.as_ref().and_then(Weak::upgrade) else {
       return false;
     };
-    Fiber { inner }.ctx().report_error_in_scope(scope, err);
+    inner.report_error(scope, err);
     true
   }
 }
@@ -610,11 +628,11 @@ pub struct Disposable {
 impl Disposable {
   #[inline]
   pub(crate) fn downgrade(&self) -> WeakDisposable {
-    WeakDisposable { entry: Arc::downgrade(&self.entry), fiber: Weak::new() }
+    WeakDisposable { entry: Arc::downgrade(&self.entry) as Weak<dyn SyncDispose>, fiber: None }
   }
   #[inline]
   pub(crate) fn downgrade_with_fiber(&self, fiber: &Fiber) -> WeakDisposable {
-    WeakDisposable { entry: Arc::downgrade(&self.entry), fiber: Arc::downgrade(&fiber.inner) }
+    WeakDisposable { entry: Arc::downgrade(&self.entry) as Weak<dyn SyncDispose>, fiber: Some(Arc::downgrade(&fiber.inner) as Weak<dyn ErrorReporter>) }
   }
   #[inline]
   pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {
