@@ -216,7 +216,7 @@ pub struct WasmStoreState {
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(super) host_heap_budget: HostHeapBudget,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-  lowering_reservation: Option<HostHeapReservation>,
+  lowering_reservations: Vec<HostHeapReservation>,
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http: wasi_http::WasiHttpHostState,
   #[cfg(feature = "wasi-http")]
@@ -390,7 +390,7 @@ impl WasmStoreState {
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       host_heap_budget,
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-      lowering_reservation: None,
+      lowering_reservations: Vec::new(),
       #[cfg(feature = "wasi-cloud")]
       wasi_cloud_resources: wasi_cloud::WasiCloudResourceTracker::default(),
       #[cfg(feature = "wasi-cloud")]
@@ -477,10 +477,14 @@ impl WasmStoreState {
     };
     self.swap_active_scope(&mut next_scope);
     self.active_dep_slot = Some(slot);
+    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+    self.push_lowering_scope();
     Ok(DepScopeToken { slot, prev_slot, saved: Some(next_scope) })
   }
   pub(super) fn exit_dep_scope(&mut self, mut token: DepScopeToken) {
     if let Some(mut saved) = token.saved.take() {
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      self.pop_lowering_scope();
       self.swap_active_scope(&mut saved);
       self.active_dep_slot = token.prev_slot;
       if let Some(slot_entry) = self.dep_scopes.get_mut(token.slot) {
@@ -488,8 +492,11 @@ impl WasmStoreState {
       }
     }
   }
-  pub(super) fn plugin_name(&self) -> &str {
+  pub fn plugin_name(&self) -> &str {
     self.caller_context.plugin_name().unwrap_or("")
+  }
+  pub fn caller_context(&self) -> &WasmRpcCallerContext {
+    &self.caller_context
   }
   pub(super) fn set_active_event_hops(&self, h: u8) {
     self.caller_context.set_active_event_hops(h)
@@ -515,8 +522,37 @@ impl WasmStoreState {
   }
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   #[inline]
+  fn push_lowering_scope(&mut self) {
+    if self.lowering_reservations.is_empty() {
+      self.lowering_reservations.push(self.host_heap_budget.empty_reservation());
+    }
+    self.lowering_reservations.push(self.host_heap_budget.empty_reservation());
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  #[inline]
+  fn pop_lowering_scope(&mut self) {
+    if self.lowering_reservations.len() > 1 {
+      self.lowering_reservations.pop();
+    }
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  #[inline]
+  fn clear_top_lowering_reservation(&mut self) {
+    if let Some(top) = self.lowering_reservations.last_mut() {
+      top.release_all();
+    }
+  }
+  #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+  #[inline]
   pub(super) fn retain_lowering_reservation(&mut self, reservation: HostHeapReservation) {
-    self.lowering_reservation = Some(reservation);
+    if reservation.bytes() == 0 {
+      return;
+    }
+    if let Some(top) = self.lowering_reservations.last_mut() {
+      top.absorb(reservation);
+    } else {
+      self.lowering_reservations.push(reservation);
+    }
   }
   #[cfg(feature = "wasi-http")]
   #[inline]
@@ -633,7 +669,7 @@ impl WasmStoreState {
   pub(super) fn reset_transient_wasi_state(&mut self) {
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
     {
-      self.lowering_reservation = None;
+      self.lowering_reservations.clear();
     }
     let active = self.wasi_transient_resources.is_active();
     if active {
@@ -813,7 +849,7 @@ pub(super) fn reconcile_wasi_fuel(store: &mut StoreContextMut<'_, WasmStoreState
 pub(super) fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name: &str) -> wasmtime::Result<Result<(), String>> {
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   {
-    store.data_mut().lowering_reservation = None;
+    store.data_mut().clear_top_lowering_reservation();
   }
   reconcile_wasi_fuel(store)?;
   let state = store.data();

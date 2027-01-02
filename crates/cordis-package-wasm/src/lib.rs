@@ -83,6 +83,7 @@ pub mod loader {
   };
   #[cfg(any(feature = "bridges", feature = "wasi-cloud"))]
   pub use crate::stores::{KvBackend, KvBatchMutation, KvLoadedEntry, KvLoadedState, KvMutation, KvMutationRef, KvStore, PostcardWalBackend, VariablesStore};
+  pub use wasmtime::component::Linker as WasmComponentLinker;
 }
 #[cfg(feature = "host")]
 pub use abi::*;

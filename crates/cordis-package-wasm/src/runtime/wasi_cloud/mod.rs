@@ -122,18 +122,23 @@ pub(super) fn check_payload_len(state: &WasmStoreState, kind: &str, len: usize) 
   if len > max { Err(format!("{kind} ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
 }
 
-pub(super) fn lift_bounded_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: &WasmStr, kind: &str) -> wasmtime::Result<Result<String, String>> {
+pub(super) fn lift_bounded_str(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, s: &WasmStr, kind: &str) -> wasmtime::Result<Result<(String, HostHeapReservation), String>> {
   let borrowed = s.to_str(store)?;
   if let Err(err) = check_payload_len(store.data(), kind, borrowed.len()) {
     return Ok(Err(err));
   }
-  Ok(Ok(borrowed.into_owned()))
+  let res = match reserve_host_heap(store.data(), borrowed.len()) {
+    Ok(r) => r,
+    Err(err) => return Ok(Err(err)),
+  };
+  Ok(Ok((borrowed.into_owned(), res)))
 }
 
-fn lift_bounded_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<Vec<u8>, String> {
+fn lift_bounded_bytes(store: &wasmtime::StoreContextMut<'_, WasmStoreState>, b: &WasmList<u8>, kind: &str) -> Result<(Vec<u8>, HostHeapReservation), String> {
   let slice = b.as_le_slice(store);
   check_payload_len(store.data(), kind, slice.len())?;
-  Ok(slice.to_vec())
+  let res = reserve_host_heap(store.data(), slice.len())?;
+  Ok((slice.to_vec(), res))
 }
 
 fn add_bounded_payload(total: &mut usize, add: usize, max: usize, kind: &str) -> Result<(), String> {
@@ -151,10 +156,13 @@ where
   F2: Future<Output = O2>,
 {
   if let Some(handle) = tokio::runtime::Handle::try_current().ok().or(runtime) {
-    let fut = make_async(ctx);
-    handle.spawn(async move {
-      let _ = fut.await;
-    });
+    let _enter = handle.enter();
+    let mut fut = Box::pin(make_async(ctx));
+    if futures_util::FutureExt::now_or_never(&mut fut).is_none() {
+      handle.spawn(async move {
+        let _ = fut.await;
+      });
+    }
   } else {
     let _ = futures_util::FutureExt::now_or_never(make_sync(ctx));
   }

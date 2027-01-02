@@ -751,9 +751,9 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
 
   // 4. Resource handle rollback in `request` when a later reply exceeds host heap budget or check_message_bounds.
   let (rb_broker, rb_mem) = MessagingBroker::in_memory();
-  let _rb1 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'A'; 60])]))));
-  let _rb2 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'B'; 60])]))));
-  let _rb_meta1 = rb_mem.register_request_handler("rr.meta_rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'C'; 60])]))));
+  let _rb1 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'A'; 80])]))));
+  let _rb2 = rb_mem.register_request_handler("rr.rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'B'; 80])]))));
+  let _rb_meta1 = rb_mem.register_request_handler("rr.meta_rollback", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'C'; 80])]))));
   let _rb_meta2 = rb_mem.register_request_handler("rr.meta_rollback", |_| {
     let mut bad = BrokerMessage::new(b"x".to_vec());
     bad.metadata = (0..=DEFAULT_MAX_MESSAGING_METADATA_ENTRIES).map(|i| (format!("k{i}"), "v".to_owned())).collect();
@@ -761,7 +761,9 @@ async fn wasi_messaging_request_reply_zero_multi_no_handler_and_rollback() {
   });
   let _rb_ok = rb_mem.register_request_handler("rr.small", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'Z'; 60])]))));
 
-  let rb_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 96, ..WasmResourceLimits::default() };
+  // 140B budget: 2x80B replies (160B) overflow; 1x60B reply + 60B message.data() lowering copy + 5B conn_id (125B) fits,
+  // while an un-rolled-back 80B reply + 60B reply (145B) would still overflow.
+  let rb_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 140, ..WasmResourceLimits::default() };
   let rb_loader = permissive_loader(rb_limits).with_messaging_broker(rb_broker).with_allowed_messaging_topics(["rr.rollback", "rr.meta_rollback", "rr.small"]).expect("allow topics");
   let (_ctx, rb_fiber, rb_handle) = load_messaging_handle(&rb_loader, "rr-rollback-client", wasm).await.expect("load rollback client");
 
@@ -1974,4 +1976,47 @@ async fn wasi_messaging_async_hostcalls_enforce_max_call_duration_timeout() {
   let err_pub = h2.call_service_bytes("svc", "publish", &enc_topic_payload("events", b"x")).await.expect_err("hanging publish must time out");
   assert!(err_pub.to_string().contains("timeout"), "expected timeout error on publish, got: {err_pub}");
   let _ = f2.dispose().await;
+}
+
+#[tokio::test]
+async fn wasi_messaging_exact_topic_multi_group_spill_and_getter_host_heap_budget() {
+  // 1. Exact-topic pub/sub and request dispatch across 10 queue groups (> SMALL_GROUP_REF_CAP=8) exercises both inline and spilled SmallRefBuf paths.
+  let (broker, mem) = MessagingBroker::in_memory();
+  let conn = broker.connect("local").await.unwrap();
+  let mut subs = Vec::new();
+  let mut rxs = Vec::new();
+  for i in 0..10usize {
+    let (sub, rx) = mem.subscribe_channel_in_group("exact.spill", format!("g{i}"), 4).unwrap();
+    subs.push(sub);
+    rxs.push(rx);
+    let rsub = mem
+      .register_request_handler_in_group("exact.req.spill", format!("g{i}"), move |msg| {
+        let mut data = msg.data;
+        data.push(u8::try_from(i).unwrap());
+        Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(data)])))
+      })
+      .unwrap();
+    subs.push(rsub);
+  }
+  broker.publish(&conn, "exact.spill".into(), BrokerMessage::new(b"hi".to_vec())).await.unwrap();
+  for (i, rx) in rxs.iter_mut().enumerate() {
+    let got = rx.try_recv().unwrap_or_else(|_| panic!("group g{i} must receive published message"));
+    assert_eq!(got.data, b"hi");
+    assert_eq!(got.topic.as_deref(), Some("exact.spill"));
+  }
+  let replies = broker.request(&conn, "exact.req.spill".into(), BrokerMessage::new(b"q".to_vec()), Some(BrokerRequestOptions { expected_replies: Some(10), timeout_ms: Some(1_000) })).await.unwrap();
+  assert_eq!(replies.len(), 10, "all 10 exact-topic queue groups must reply");
+  drop(subs);
+
+  // 2. message.data() enforces HostHeapBudget before cloning buffer onto host heap.
+  let (hb_broker, hb_mem) = MessagingBroker::in_memory();
+  let _hb_sub = hb_mem.register_request_handler("hb.topic", |_| Box::pin(std::future::ready(Ok(vec![BrokerMessage::new(vec![b'X'; 60])]))));
+  // 96B budget fits the incoming 60B message resource + 5B conn_id (65B),
+  // but message.data() needs another 60B to clone the Vec<u8> for Wasmtime lowering (125B > 96B).
+  let hb_limits = WasmResourceLimits { max_payload_bytes: 1024, max_wasi_http_host_bytes: 96, ..WasmResourceLimits::default() };
+  let hb_loader = permissive_loader(hb_limits).with_messaging_broker(hb_broker).with_allowed_messaging_topics(["hb.topic"]).expect("allow");
+  let (_ctx, hb_fiber, hb_handle) = load_messaging_handle(&hb_loader, "hb-getter", build_wasi_messaging_client_component()).await.expect("load");
+  let err = hb_handle.call_service_bytes("svc", "request", &enc_request_opts("hb.topic", 1, 1_000, b"go")).await.expect_err("message.data() exceeding host heap budget must fail");
+  assert!(err.to_string().contains("host heap budget exceeded"), "expected host heap budget exceeded, got: {err}");
+  hb_fiber.dispose().await.unwrap();
 }

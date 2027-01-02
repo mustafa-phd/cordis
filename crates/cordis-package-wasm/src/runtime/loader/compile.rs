@@ -26,6 +26,25 @@ impl WasmPluginLoader {
     let dir = open_dir_nofollow(&canonical_root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm module root {}: {e}", root.display())))?;
     Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
   }
+  fn strip_under_module_root<'a>(&self, path: &'a Path, anchor: &ModuleRootAnchor, include_self: bool, err_prefix: &str) -> Result<&'a Path, WasmHostError> {
+    if !path.is_absolute() {
+      return Ok(path);
+    }
+    if let Ok(r) = path.strip_prefix(&anchor.canonical_root) {
+      return Ok(r);
+    }
+    if let Some(raw_root) = self.module_root.as_deref()
+      && let Ok(r) = path.strip_prefix(raw_root)
+    {
+      return Ok(r);
+    }
+    let skip = usize::from(!include_self);
+    path
+      .ancestors()
+      .skip(skip)
+      .find_map(|anc| (std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path())).then(|| path.strip_prefix(anc).ok()).flatten())
+      .ok_or_else(|| WasmHostError::CapabilityDenied(format!("{err_prefix} {} escapes configured module root {}", path.display(), anchor.canonical_root.display())))
+  }
   pub(super) fn resolve_confined_path_sync(&self, path: &Path, kind: ConfinedArtifactKind) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
     match kind {
       ConfinedArtifactKind::Module => validate_wasm_file_path(path)?,
@@ -44,21 +63,7 @@ impl WasmPluginLoader {
       return Ok(ResolvedModuleTarget::Unconfined(path.to_path_buf()));
     };
     let label = kind.label();
-    let raw_rel = if !path.is_absolute() {
-      path
-    } else if let Ok(r) = path.strip_prefix(&anchor.canonical_root) {
-      r
-    } else if let Some(raw_root) = self.module_root.as_deref()
-      && let Ok(r) = path.strip_prefix(raw_root)
-    {
-      r
-    } else {
-      let matched = path.ancestors().skip(1).find_map(|anc| if std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path()) { path.strip_prefix(anc).ok() } else { None });
-      let Some(r) = matched else {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm {label} path {} escapes configured module root {}", path.display(), anchor.canonical_root.display())));
-      };
-      r
-    };
+    let raw_rel = self.strip_under_module_root(path, anchor, false, &format!("wasm {label} path"))?;
     let rel = crate::normalize_confined_rel(raw_rel, path, &anchor.canonical_root, label, "configured module root")?;
     let display = anchor.canonical_root.join(&rel);
     Ok(ResolvedModuleTarget::Confined { anchor, rel, display })
@@ -98,21 +103,7 @@ impl WasmPluginLoader {
     let Some(anchor) = self.module_root_anchor_sync()? else {
       return discover_tuf_bundle_in_dir(dir);
     };
-    let raw_rel = if !dir.is_absolute() {
-      dir
-    } else if let Ok(r) = dir.strip_prefix(&anchor.canonical_root) {
-      r
-    } else if let Some(raw_root) = self.module_root.as_deref()
-      && let Ok(r) = dir.strip_prefix(raw_root)
-    {
-      r
-    } else {
-      let matched = dir.ancestors().find_map(|anc| if std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path()) { dir.strip_prefix(anc).ok() } else { None });
-      let Some(r) = matched else {
-        return Err(WasmHostError::CapabilityDenied(format!("TUF metadata directory {} escapes configured module root {}", dir.display(), anchor.canonical_root.display())));
-      };
-      r
-    };
+    let raw_rel = self.strip_under_module_root(dir, anchor, true, "TUF metadata directory")?;
     let norm_rel = cordis_fs::normalize_confined_rel_path(raw_rel)
       .ok_or_else(|| WasmHostError::CapabilityDenied(format!("TUF metadata directory {} escapes configured module root {}", dir.display(), anchor.canonical_root.display())))?;
     let (rel_opt, display) = if norm_rel.as_os_str().is_empty() { (None, anchor.canonical_root.clone()) } else { (Some(norm_rel.as_path()), anchor.canonical_root.join(&norm_rel)) };
@@ -135,7 +126,7 @@ impl WasmPluginLoader {
         return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("TUF freshness verification failed: {err}") });
       }
     };
-    let meta = VerifiedTufMeta::from_verified(&verified_snap, &verified_targets, targets_threshold);
+    let meta = VerifiedTufMeta::from_verified(&verified_snap, &verified_targets, target_path, targets_threshold);
     Ok((meta, verified_targets))
   }
   fn prepare_dependencies(
@@ -203,7 +194,7 @@ impl WasmPluginLoader {
             self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
             return Err(WasmHostError::IntegrityMismatch { plugin_name: dep_name.to_owned(), reason: format!("TUF freshness verification failed for composed dependency `{dep_name}`: {err}") });
           }
-          Some(root_meta.clone())
+          Some(root_meta.with_target_path(dep_name))
         } else {
           self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
           return Err(WasmHostError::IntegrityMismatch {
@@ -344,7 +335,7 @@ impl WasmPluginLoader {
       let resolved_bundle = if let Some(bundle) = tuf_metadata {
         Some(bundle)
       } else if let Some(dir) = self.tuf_policy.as_deref().and_then(|p| p.metadata_dir.as_deref()) {
-        self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
+        discover_tuf_bundle_in_dir(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
       } else if let Some(dir) = path.as_deref().map(cordis_fs::parent_dir_or_dot) {
         self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
       } else {

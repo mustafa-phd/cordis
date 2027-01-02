@@ -1,6 +1,8 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, messaging_wit, push_cloud_resource, reserve_host_heap, run_with_opt_timeout},
+  wasi_cloud::{
+    add_bounded_pair_payload, check_payload_len as check_cloud_payload_len, drop_cloud_resource, messaging_wit, push_cloud_resource, reserve_host_heap, run_with_opt_timeout, spawn_drop_cleanup,
+  },
 };
 use crate::stores::{
   BrokerMessage, BrokerRequestOptions, DEFAULT_MAX_MESSAGING_EXPECTED_REPLIES, DEFAULT_MAX_MESSAGING_METADATA_ENTRIES, DEFAULT_MESSAGING_REQUEST_TIMEOUT_MS, MessagingBroker, MessagingError,
@@ -34,14 +36,8 @@ impl Drop for WasiMessagingClient {
     self.disconnected = true;
     let broker = self.broker.clone();
     let conn_id = std::mem::take(&mut self.connection_id);
-    let mut fut = broker.disconnect(&conn_id);
-    if futures_util::FutureExt::now_or_never(&mut fut).is_none()
-      && let Some(handle) = tokio::runtime::Handle::try_current().ok().or_else(|| self.runtime.take())
-    {
-      handle.spawn(async move {
-        let _ = fut.await;
-      });
-    }
+    let runtime = self.runtime.take();
+    spawn_drop_cleanup(runtime, (broker, conn_id), |(broker, conn_id)| async move { broker.disconnect(&conn_id).await }, |(broker, conn_id)| async move { broker.disconnect(&conn_id).await });
   }
 }
 
@@ -259,11 +255,35 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
     inst.func_wrap("[method]message.topic", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.topic");
-      Ok((store.data().wasi_table.get(&this)?.message.topic.clone(),))
+      let (topic, res) = {
+        let state = store.data();
+        match state.wasi_table.get(&this)?.message.topic.as_deref() {
+          Some(t) => {
+            check_payload_len(state, "messaging topic", t.len()).map_err(trap_msg_err)?;
+            let res = reserve_host_heap(state, t.len()).map_err(|_| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+            (Some(t.to_owned()), res)
+          }
+          None => (None, state.host_heap_budget.empty_reservation()),
+        }
+      };
+      store.data_mut().retain_lowering_reservation(res);
+      Ok((topic,))
     })?;
     inst.func_wrap("[method]message.content-type", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.content-type");
-      Ok((store.data().wasi_table.get(&this)?.message.content_type.clone(),))
+      let (ct, res) = {
+        let state = store.data();
+        match state.wasi_table.get(&this)?.message.content_type.as_deref() {
+          Some(c) => {
+            check_payload_len(state, "messaging content-type", c.len()).map_err(trap_msg_err)?;
+            let res = reserve_host_heap(state, c.len()).map_err(|_| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+            (Some(c.to_owned()), res)
+          }
+          None => (None, state.host_heap_budget.empty_reservation()),
+        }
+      };
+      store.data_mut().retain_lowering_reservation(res);
+      Ok((ct,))
     })?;
     inst.func_wrap("[method]message.set-content-type", |mut store, (this, ct): (Resource<WasiMessagingMessage>, WasmStr)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.set-content-type");
@@ -284,8 +304,19 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
     inst.func_wrap("[method]message.metadata", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.metadata");
-      let meta = &store.data().wasi_table.get(&this)?.message.metadata;
-      Ok(((!meta.is_empty()).then(|| meta.clone()),))
+      let (out, res) = {
+        let state = store.data();
+        let meta = &state.wasi_table.get(&this)?.message.metadata;
+        if meta.is_empty() {
+          (None, state.host_heap_budget.empty_reservation())
+        } else {
+          let bytes = meta.iter().fold(meta.len().saturating_mul(size_of::<(String, String)>()), |acc, (k, v)| acc.saturating_add(k.len()).saturating_add(v.len()));
+          let res = reserve_host_heap(state, bytes).map_err(|_| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+          (Some(meta.clone()), res)
+        }
+      };
+      store.data_mut().retain_lowering_reservation(res);
+      Ok((out,))
     })?;
     inst.func_wrap("[method]message.set-metadata", |mut store, (this, meta): (Resource<WasiMessagingMessage>, WasmList<(WasmStr, WasmStr)>)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.set-metadata");
@@ -365,8 +396,14 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     })?;
     inst.func_wrap("[method]message.data", |mut store, (this,): (Resource<WasiMessagingMessage>,)| {
       charge_trap!(store, "wasi:messaging/types@0.2.0-draft.message.data");
-      let data = store.data().wasi_table.get(&this)?.message.data.clone();
-      check_payload_len(store.data(), "messaging payload", data.len()).map_err(trap_msg_err)?;
+      let (data, res) = {
+        let state = store.data();
+        let slice = state.wasi_table.get(&this)?.message.data.as_slice();
+        check_payload_len(state, "messaging payload", slice.len()).map_err(trap_msg_err)?;
+        let res = reserve_host_heap(state, slice.len()).map_err(|_| wasmtime::Error::msg(HOST_HEAP_BUDGET_ERR))?;
+        (slice.to_vec(), res)
+      };
+      store.data_mut().retain_lowering_reservation(res);
       Ok((data,))
     })?;
     inst.func_wrap("[method]message.set-data", |mut store, (this, data): (Resource<WasiMessagingMessage>, WasmList<u8>)| {

@@ -707,7 +707,7 @@ fn merge_monotonic_tuf_version(label: &str, a_ver: u64, a_hash: Option<Blake3Has
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn merge_tuf_states(a: &TufMetadataState, b: &TufMetadataState) -> Result<TufMetadataState, IntegrityError> {
+pub(crate) fn merge_tuf_states(a: &TufMetadataState, b: &TufMetadataState) -> Result<TufMetadataState, IntegrityError> {
   let (timestamp_version, timestamp_blake3) = merge_monotonic_tuf_version("TUF timestamp metadata", a.timestamp_version, a.timestamp_blake3, b.timestamp_version, b.timestamp_blake3)?;
   let (snapshot_version, snapshot_blake3) = merge_monotonic_tuf_version("TUF snapshot metadata", a.snapshot_version, a.snapshot_blake3, b.snapshot_version, b.snapshot_blake3)?;
   let mut target_role_versions = a.target_role_versions.clone();

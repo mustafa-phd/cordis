@@ -273,6 +273,7 @@ pub(super) struct LivePluginInstance {
   pub(super) invocations: u64,
   pub(super) last_used_at: Option<tokio::time::Instant>,
   pub(super) disposed: bool,
+  pub(super) unwound: bool,
   ephemeral: bool,
 }
 static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
@@ -504,10 +505,7 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
 }
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
-    if self.bindings.is_pure_wasi_cli_command() {
-      return true;
-    }
-    if self.ephemeral {
+    if self.bindings.is_pure_wasi_cli_command() || self.ephemeral || self.unwound {
       return true;
     }
     let d = self.store.data();
@@ -553,6 +551,9 @@ impl LivePluginInstance {
     self.store.data_mut().reset_transient_wasi_state();
     if clear_abort_callback {
       self.store.data_mut().ignore_abort = true;
+    }
+    if self.unwound {
+      return Ok(());
     }
     let Some(plugin_bindings) = &self.bindings.cordis_plugin else {
       return Ok(());
@@ -890,6 +891,7 @@ impl InstanceFactory {
       invocations: 0,
       last_used_at: spec.limits.idle_ttl.map(|_| tokio::time::Instant::now()),
       disposed: false,
+      unwound: false,
       ephemeral,
     })
   }

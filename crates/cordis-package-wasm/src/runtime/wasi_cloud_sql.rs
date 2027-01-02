@@ -79,13 +79,12 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
   if count > max_params {
     return Ok(Err(SqlError::LimitExceeded(format!("sql parameter count ({count}) exceeds maximum allowed ({max_params})"))));
   }
-  let sql_str = match lift_bounded_str(store, sql, "sql query")? {
+  let (sql_str, mut reservation) = match lift_bounded_str(store, sql, "sql query")? {
     Ok(s) => s,
     Err(err) => return Ok(Err(SqlError::LimitExceeded(err))),
   };
   let mut borrowed = Vec::with_capacity(count);
   let mut param_bytes = 0usize;
-  let mut total_bytes = sql_str.len();
   for i in 0..count {
     let Some(item) = raw_params.get(&mut *store, i) else {
       break;
@@ -108,12 +107,11 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
       return Ok(Err(SqlError::LimitExceeded(err)));
     }
     param_bytes = next_param_bytes;
-    total_bytes = next_total_bytes;
     borrowed.push(val);
   }
-  let Some(reservation) = store.data().host_heap_budget.try_reserve(total_bytes) else {
+  if !reservation.try_grow(param_bytes) {
     return Ok(Err(SqlError::LimitExceeded(HOST_HEAP_BUDGET_ERR.to_owned())));
-  };
+  }
   let mut params = Vec::with_capacity(borrowed.len());
   for val in borrowed {
     let owned = match val {
@@ -258,7 +256,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
 
   inst.func_wrap_async("open", |mut store, (database,): (WasmStr,)| {
     charge_async!(store, "cordis:sql/store@0.1.0.open", SqlError::Other);
-    let db_name = try_res_async!(try_trap_async!(lift_bounded_str(&store, &database, "sql database")).map_err(SqlError::InvalidQuery));
+    let (db_name, db_res) = try_res_async!(try_trap_async!(lift_bounded_str(&store, &database, "sql database")).map_err(SqlError::InvalidQuery));
     try_res_async!(validate_sql_database_name(&db_name).map_err(SqlError::InvalidQuery));
     try_res_async!(store.data().caller_context.check_sql_database(&db_name).map_err(SqlError::AccessDenied));
     let Some(sql_store) = store.data().sql_store.clone() else {
@@ -266,9 +264,12 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     };
     let timeout = store.data().caller_context.limits.max_call_duration;
     Box::new(async move {
-      let conn_id = match run_sql_with_timeout(timeout, sql_store.open(&db_name)).await {
-        Ok(id) => id,
-        Err(err) => return Ok((Err(err),)),
+      let conn_id = {
+        let _db_res = db_res;
+        match run_sql_with_timeout(timeout, sql_store.open(&db_name)).await {
+          Ok(id) => id,
+          Err(err) => return Ok((Err(err),)),
+        }
       };
       let res = push_sql_resource_or_cleanup(
         store.data_mut(),

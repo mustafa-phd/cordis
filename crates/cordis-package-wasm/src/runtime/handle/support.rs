@@ -177,28 +177,63 @@ pub(in crate::runtime) type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, I
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) struct VerifiedTufMeta {
   pub(in crate::runtime) expires_at: u64,
+  pub(in crate::runtime) timestamp_version: u64,
+  pub(in crate::runtime) snapshot_version: u64,
+  pub(in crate::runtime) targets_role: String,
+  pub(in crate::runtime) targets_version: u64,
+  pub(in crate::runtime) target_path: String,
   pub(in crate::runtime) timestamp_key_id: Blake3Hash,
   pub(in crate::runtime) snapshot_key_id: Blake3Hash,
   pub(in crate::runtime) targets_key_ids: Box<[Blake3Hash]>,
   pub(in crate::runtime) targets_threshold: usize,
 }
 impl VerifiedTufMeta {
-  pub(in crate::runtime) fn from_verified(snap: &crate::signature::VerifiedSnapshot, targets: &crate::signature::VerifiedTargets, targets_threshold: usize) -> Self {
+  pub(in crate::runtime) fn from_verified(snap: &crate::signature::VerifiedSnapshot, targets: &crate::signature::VerifiedTargets, target_path: &str, targets_threshold: usize) -> Self {
     let expires_at = snap.timestamp().expires_at.min(snap.snapshot_expires_at()).min(targets.expires_at());
     Self {
       expires_at,
+      timestamp_version: snap.timestamp().version,
+      snapshot_version: snap.snapshot_version(),
+      targets_role: targets.role().to_owned(),
+      targets_version: targets.version(),
+      target_path: target_path.to_owned(),
       timestamp_key_id: snap.timestamp_key_id(),
       snapshot_key_id: snap.snapshot_key_id(),
       targets_key_ids: targets.signer_key_ids().to_vec().into_boxed_slice(),
       targets_threshold: targets_threshold.max(1),
     }
   }
+  pub(in crate::runtime) fn with_target_path(&self, target_path: &str) -> Self {
+    let mut cloned = self.clone();
+    cloned.target_path = target_path.to_owned();
+    cloned
+  }
   pub(in crate::runtime) fn revalidate_at(
-    &self, store: &crate::signature::TrustStore, policy: &crate::signature::TufFreshnessPolicy, plugin_name: &str, now_unix_secs: u64,
+    &self, store: &crate::signature::TrustStore, policy: &crate::signature::TufFreshnessPolicy, state: &crate::signature::TufMetadataState, plugin_name: &str, now_unix_secs: u64,
   ) -> Result<(), WasmHostError> {
     use crate::signature::KeyRoles;
     if now_unix_secs > self.expires_at {
       return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("cached TUF metadata expired at {} (now: {now_unix_secs})", self.expires_at) });
+    }
+    if self.timestamp_version < state.timestamp_version {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: plugin_name.to_owned(),
+        reason: format!("cached TUF timestamp version {} rolls back current state version {}", self.timestamp_version, state.timestamp_version),
+      });
+    }
+    if self.snapshot_version < state.snapshot_version {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: plugin_name.to_owned(),
+        reason: format!("cached TUF snapshot version {} rolls back current state version {}", self.snapshot_version, state.snapshot_version),
+      });
+    }
+    if let Some(&min_targets_ver) = state.target_role_versions.get(self.targets_role.as_str())
+      && self.targets_version < min_targets_ver
+    {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: plugin_name.to_owned(),
+        reason: format!("cached TUF targets role {:?} version {} rolls back current state version {min_targets_ver}", self.targets_role, self.targets_version),
+      });
     }
     let required_threshold = policy.targets_threshold.max(1);
     if required_threshold > self.targets_threshold || self.targets_key_ids.len() < required_threshold {
@@ -213,7 +248,7 @@ impl VerifiedTufMeta {
     store
       .resolve_key_for_role_at(&self.snapshot_key_id, KeyRoles::SNAPSHOT, now_unix_secs)
       .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("cached TUF snapshot signer key is no longer valid: {e}") })?;
-    let valid_targets_keys = self.targets_key_ids.iter().filter(|k| store.resolve_key_for_role_at(k, KeyRoles::TARGETS, now_unix_secs).is_ok()).count();
+    let valid_targets_keys = self.targets_key_ids.iter().filter(|k| store.resolve_key_for_role_and_path_at(k, KeyRoles::TARGETS, &self.target_path, now_unix_secs).is_ok()).count();
     if valid_targets_keys < required_threshold {
       return Err(WasmHostError::IntegrityMismatch {
         plugin_name: plugin_name.to_owned(),
