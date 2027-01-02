@@ -4,8 +4,8 @@ mod serde_wire;
 mod update;
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits, encode_postcard_into_bounded};
-use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit, map_encode_bounded_err, ser_err, slot_check};
-use crate::fxhash::FxHashSet;
+use crate::error::{ErrorSlot, IntegrityError, bounded_seq_seed, bounded_str_seed, check_bounded_str, check_limit, check_strictly_sorted, map_encode_bounded_err, ser_err, slot_check};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::Blake3Hash;
 use crate::pqc::{C2spKeyType, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey};
 use delegation::{normalize_hash_prefix, normalize_path_pattern, normalize_target_path, target_path_hash_hex, validate_delegation_name};
@@ -17,7 +17,7 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 pub use delegation::PathDelegation;
 pub use metadata::{
   SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry,
-  TargetsMeta, TargetsSignature, TimestampMeta, TufMetadataState, VerifiedSnapshot, VerifiedTargets,
+  TargetsMeta, TargetsSignature, TimestampMeta, TufMetadataState, TufTargetsVerifier, VerifiedSnapshot, VerifiedTargets,
 };
 pub use update::{RootCounterSignature, SignedTrustStoreUpdate, TRUST_STORE_UPDATE_VERSION, TrustStoreUpdate};
 
@@ -156,7 +156,7 @@ fn index_insert_slot(index: &mut [u32], id: &Blake3Hash, tag: u32) {
 
 /// Cache-friendly O(1) ML-DSA-65 trust store with permanent revocation tracking, optional key
 /// validity windows, optional canonical witness signer-name bindings, and canonical serde.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TrustStore {
   index: Vec<u32>,
   metas: Vec<KeyMeta>,
@@ -164,13 +164,33 @@ pub struct TrustStore {
   revoked: Vec<Blake3Hash>,
   signer_names: BTreeMap<Blake3Hash, String>,
   version: u64,
+  root_threshold: usize,
   delegations: Vec<PathDelegation>,
+  delegation_index: FxHashMap<String, usize>,
   delegated_roles_mask: u8,
+}
+
+impl Default for TrustStore {
+  fn default() -> Self {
+    Self {
+      index: Vec::new(),
+      metas: Vec::new(),
+      keys: Vec::new(),
+      revoked: Vec::new(),
+      signer_names: BTreeMap::new(),
+      version: 0,
+      root_threshold: 1,
+      delegations: Vec::new(),
+      delegation_index: FxHashMap::default(),
+      delegated_roles_mask: 0,
+    }
+  }
 }
 
 impl PartialEq for TrustStore {
   fn eq(&self, other: &Self) -> bool {
     self.version == other.version
+      && self.root_threshold == other.root_threshold
       && self.metas == other.metas
       && self.keys == other.keys
       && self.revoked == other.revoked
@@ -223,6 +243,27 @@ impl TrustStore {
   pub const DEFAULT_MAX_TRUST_STORE_KEYS: usize = 1024;
   pub const DEFAULT_MAX_TRUST_STORE_REVOKED: usize = 4096;
   pub const DEFAULT_MAX_TRUST_STORE_DELEGATIONS: usize = 256;
+  pub const DEFAULT_MAX_ROOT_SIGNATURES: usize = 64;
+
+  fn validate_root_threshold(threshold: usize) -> Result<(), IntegrityError> {
+    if threshold == 0 || threshold > Self::DEFAULT_MAX_ROOT_SIGNATURES {
+      return Err(IntegrityError::PolicyViolation(format!("trust store root_threshold {threshold} must be within 1..={}", Self::DEFAULT_MAX_ROOT_SIGNATURES)));
+    }
+    Ok(())
+  }
+  #[must_use]
+  pub const fn root_threshold(&self) -> usize {
+    self.root_threshold
+  }
+  pub fn set_root_threshold(&mut self, threshold: usize) -> Result<(), IntegrityError> {
+    Self::validate_root_threshold(threshold)?;
+    self.root_threshold = threshold;
+    Ok(())
+  }
+  pub fn with_root_threshold(mut self, threshold: usize) -> Result<Self, IntegrityError> {
+    self.set_root_threshold(threshold)?;
+    Ok(self)
+  }
 
   pub fn new() -> Self {
     Self::default()
@@ -516,6 +557,14 @@ impl TrustStore {
   fn recompute_delegated_roles_mask(&mut self) {
     self.delegated_roles_mask = self.delegations.iter().fold(0u8, |mask, d| mask | d.roles.bits());
   }
+  fn rebuild_delegation_index(&mut self) {
+    self.delegation_index.clear();
+    self.delegation_index.reserve(self.delegations.len());
+    for (idx, d) in self.delegations.iter().enumerate() {
+      self.delegation_index.insert(d.name.clone(), idx);
+    }
+    self.recompute_delegated_roles_mask();
+  }
   #[cfg(feature = "attestation")]
   #[inline]
   pub(crate) fn resolve_key_for_role_unchecked_path_at(&self, id: &Blake3Hash, required: KeyRoles, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
@@ -586,6 +635,10 @@ impl TrustStore {
   pub fn delegations_len(&self) -> usize {
     self.delegations.len()
   }
+  #[inline]
+  pub fn delegation(&self, name: &str) -> Option<&PathDelegation> {
+    self.delegation_index.get(name).map(|&idx| &self.delegations[idx])
+  }
   pub fn add_delegation(&mut self, mut delegation: PathDelegation) -> Result<(), IntegrityError> {
     delegation.normalize_and_validate()?;
     for id in &delegation.key_ids {
@@ -593,24 +646,27 @@ impl TrustStore {
         return Err(IntegrityError::RevokedKey(*id));
       }
     }
-    if let Some(existing) = self.delegations.iter_mut().find(|d| d.name == delegation.name) {
-      *existing = delegation;
+    if let Some(&idx) = self.delegation_index.get(&delegation.name) {
+      self.delegations[idx] = delegation;
       self.recompute_delegated_roles_mask();
       return Ok(());
     }
     check_limit(self.delegations.len().saturating_add(1), Self::DEFAULT_MAX_TRUST_STORE_DELEGATIONS, "trust store delegations")?;
+    let idx = self.delegations.len();
     self.delegated_roles_mask |= delegation.roles.bits();
+    self.delegation_index.insert(delegation.name.clone(), idx);
     self.delegations.push(delegation);
     Ok(())
   }
   pub fn remove_delegation(&mut self, name: &str) -> Option<PathDelegation> {
-    let pos = self.delegations.iter().position(|d| d.name == name)?;
+    let pos = self.delegation_index.remove(name)?;
     let removed = self.delegations.remove(pos);
-    self.recompute_delegated_roles_mask();
+    self.rebuild_delegation_index();
     Some(removed)
   }
   pub fn clear_delegations(&mut self) {
     self.delegations.clear();
+    self.delegation_index.clear();
     self.delegated_roles_mask = 0;
   }
   #[inline]
@@ -773,14 +829,16 @@ impl TrustStore {
       }
     }
     self.delegations = next_delegations;
-    self.recompute_delegated_roles_mask();
+    self.rebuild_delegation_index();
     self.version = self.version.max(other.version);
+    self.root_threshold = self.root_threshold.max(other.root_threshold);
     Ok(())
   }
   fn from_wire(
-    wire_keys: Vec<MlDsa65PublicKey>, mut revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, version: u64, roles: Vec<u8>, wire_signer_names: Vec<(Blake3Hash, String)>,
-    wire_delegations: Vec<PathDelegation>,
+    wire_keys: Vec<MlDsa65PublicKey>, mut revoked: Vec<Blake3Hash>, windows: Vec<ValidityWindow>, (version, root_threshold): (u64, usize), roles: Vec<u8>,
+    wire_signer_names: Vec<(Blake3Hash, String)>, wire_delegations: Vec<PathDelegation>,
   ) -> Result<Self, IntegrityError> {
+    Self::validate_root_threshold(root_threshold)?;
     let klen = wire_keys.len();
     (windows.len() == klen).then_some(()).ok_or_else(|| ser_err(format!("trust store validity windows count ({}) does not match key count ({klen})", windows.len())))?;
     (roles.len() == klen).then_some(()).ok_or_else(|| ser_err(format!("trust store key roles count ({}) does not match key count ({klen})", roles.len())))?;
@@ -790,7 +848,7 @@ impl TrustStore {
       revoked.sort_unstable();
       revoked.dedup();
     }
-    let mut store = Self { metas: Vec::with_capacity(klen), keys: Vec::with_capacity(klen), revoked, version, ..Self::default() };
+    let mut store = Self { metas: Vec::with_capacity(klen), keys: Vec::with_capacity(klen), revoked, version, root_threshold, ..Self::default() };
     for ((key, (nb, exp)), rb) in wire_keys.into_iter().zip(windows).zip(roles) {
       let kr = parse_non_empty_roles(rb, "trust store key")?;
       let id = key.key_id();
@@ -819,9 +877,7 @@ impl TrustStore {
     store.rebuild_index();
     let mut prev_id: Option<Blake3Hash> = None;
     for (id, name) in wire_signer_names {
-      if let Some(p) = prev_id.replace(id).filter(|&p| id <= p) {
-        return Err(ser_err(format!("{} trust store signer name entry for ML-DSA-65 key {id}", if id == p { "duplicate" } else { "out-of-order" })));
-      }
+      check_strictly_sorted(&mut prev_id, id, |kind, cur| format!("{kind} trust store signer name entry for ML-DSA-65 key {cur}"))?;
       validate_c2sp_signer_name(&name)?;
       match store.probe_tag(&id) {
         Some(t) if (t & REVOKED_BIT) == 0 => _ = store.signer_names.insert(id, name),
@@ -841,10 +897,11 @@ impl TrustStore {
       }
     }
     store.delegations = wire_delegations;
-    store.recompute_delegated_roles_mask();
+    store.rebuild_delegation_index();
     Ok(store)
   }
   fn check_limits(&self) -> Result<(), IntegrityError> {
+    Self::validate_root_threshold(self.root_threshold)?;
     check_limit(self.metas.len(), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys")?;
     check_limit(self.revoked.len(), Self::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations")?;
     check_limit(self.signer_names.len(), Self::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store signer names")?;
@@ -868,9 +925,23 @@ impl TrustStore {
       return Ok(Self::new().with_key(pk));
     }
     let err = ErrorSlot::default();
-    match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err)), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
+    match decode_postcard_canonical_seed_with_limits(TrustStoreSeed(Some(&err), false), bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, "trust store bytes", "trust store", &err) {
       Ok(store) => Ok(store),
       Err(primary_err) => {
+        if !err.has_err() && matches!(&primary_err, IntegrityError::Serialization(m) if m.contains("trailing byte")) {
+          let ext_err = ErrorSlot::default();
+          if let Ok(store) = decode_postcard_canonical_seed_with_limits(
+            TrustStoreSeed(Some(&ext_err), true),
+            bytes,
+            DEFAULT_MAX_POSTCARD_BYTES,
+            DEFAULT_MAX_POSTCARD_DEPTH,
+            "trust store bytes",
+            "trust store",
+            &ext_err,
+          ) {
+            return Ok(store);
+          }
+        }
         let pk_err = ErrorSlot::default();
         decode_postcard_canonical_seed_with_limits(
           MlDsa65PublicKey::de_seed(Some(&pk_err)),

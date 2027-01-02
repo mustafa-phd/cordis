@@ -12,7 +12,7 @@ use crate::hash::{Blake3Hash, blake3_hash, constant_time_eq_32};
 pub use crate::trust_store::{
   KeyRoles, PathDelegation, RootCounterSignature, SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SignedTrustStoreUpdate, SnapshotEntry, SnapshotMeta, TRUST_STORE_UPDATE_VERSION,
   TUF_SNAPSHOT_VERSION, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, TUF_TIMESTAMP_VERSION, TargetEntry, TargetsMeta, TargetsSignature, TimestampMeta, TrustStore, TrustStoreUpdate, TufMetadataState,
-  VerifiedSnapshot, VerifiedTargets,
+  TufTargetsVerifier, VerifiedSnapshot, VerifiedTargets,
 };
 use crate::trust_store::{MAX_C2SP_SIGNER_NAME_BYTES, validate_c2sp_signer_name};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
