@@ -745,3 +745,75 @@ async fn http2_transport_tuning_validation_and_wire_settings() {
   let err = client.get(format!("https://127.0.0.1:{}/bad", srv.port())).http2_max_frame_size(1024).send().await.unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
 }
+
+#[tokio::test]
+async fn rfc9113_h2_client_rejects_status_101_and_upgrade_requests() {
+  let _guard = tls_cache_read_guard().await;
+
+  // 1. Server returning :status: 101 over HTTP/2 is rejected as a protocol error (RFC 9113 §8.6).
+  for (label, flags) in [(":status 101 without END_STREAM", FLAG_END_HEADERS), (":status 101 with END_STREAM", FLAG_END_HEADERS | FLAG_END_STREAM)] {
+    let block = h2_encode_literal_headers(&[(":status", "101")]);
+    let (wire_tx, wire_rx) = oneshot::channel::<Option<(u8, u32)>>();
+    let wire_tx = Arc::new(std::sync::Mutex::new(Some(wire_tx)));
+    let srv = spawn_h2_peer(move |stream, sid| {
+      let _ = write_h2_frame_sync(stream, FRAME_HEADERS, flags, sid, &block);
+      let obs = read_client_h2_error_code(stream, sid);
+      if let Some(tx) = wire_tx.lock().unwrap().take() {
+        let _ = tx.send(obs);
+      }
+    })
+    .await;
+    let err = {
+      let (_ctx, client) = h2_client();
+      timed(client.get(format!("https://127.0.0.1:{}/status-101", srv.port())).send(), label).await.expect_err(&format!("{label} must be rejected"))
+    };
+    assert_h2_protocol_rejection(&err, label);
+    let wire = timed(wire_rx, "status-101 wire error frame").await.expect("wire channel");
+    assert!(
+      wire.is_none() || matches!(wire, Some((FRAME_RST_STREAM | FRAME_GOAWAY, H2_ERR_PROTOCOL_ERROR))),
+      "{label}: expected RST_STREAM/GOAWAY PROTOCOL_ERROR or clean close on wire, got: {wire:?}"
+    );
+  }
+
+  // 2. Client requests with Upgrade or Connection: Upgrade under Http2Only / Http2PriorKnowledge
+  //    are rejected before connecting (RFC 9113 §8.6).
+  let hits = Arc::new(AtomicUsize::new(0));
+  let hits_srv = Arc::clone(&hits);
+  let srv = spawn_h2_peer(move |_stream, _sid| {
+    hits_srv.fetch_add(1, Ordering::SeqCst);
+  })
+  .await;
+
+  let (_ctx_h2, h2_only) = h2_client();
+  let https_url = format!("https://127.0.0.1:{}/h2-upgrade", srv.port());
+  for (label, hdrs) in [
+    ("Http2Only + Upgrade", vec![("Upgrade", "websocket")]),
+    ("Http2Only + Connection: Upgrade", vec![("Connection", "Upgrade")]),
+    ("Http2Only + Connection: keep-alive, upgrade", vec![("Connection", "keep-alive, upgrade")]),
+    ("Http2Only + Upgrade + Connection", vec![("Connection", "Upgrade"), ("Upgrade", "echo-proto")]),
+  ] {
+    let mut rb = h2_only.get(&https_url);
+    for (k, v) in hdrs {
+      rb = rb.header(k, v);
+    }
+    let err = rb.send().await.expect_err(&format!("{label} must be rejected"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "{label}: expected ConfigError, got: {err:?}");
+  }
+
+  let (_ctx_h2c, h2c) = single_worker_http(HttpConfig::default().http2_prior_knowledge());
+  let http_url = format!("http://127.0.0.1:{}/h2c-upgrade", srv.port());
+  for (label, hdrs) in [
+    ("Http2PriorKnowledge + Upgrade", vec![("Upgrade", "h2c")]),
+    ("Http2PriorKnowledge + Connection: Upgrade", vec![("Connection", "Upgrade")]),
+    ("Http2PriorKnowledge + Upgrade + Connection", vec![("Connection", "Upgrade"), ("Upgrade", "websocket")]),
+  ] {
+    let mut rb = h2c.get(&http_url);
+    for (k, v) in hdrs {
+      rb = rb.header(k, v);
+    }
+    let err = rb.send().await.expect_err(&format!("{label} must be rejected"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "{label}: expected ConfigError, got: {err:?}");
+  }
+
+  assert_eq!(hits.load(Ordering::SeqCst), 0, "forbidden HTTP/2 upgrade requests must fail before connecting");
+}

@@ -480,6 +480,371 @@ async fn http_proxy_keep_alive_body_containing_101_preserves_request_rewriting()
   );
 }
 
+#[tokio::test]
+async fn http1_unsolicited_101_with_capture_trailers_false() {
+  let srv = spawn_raw_server(|mut stream| async move {
+    loop {
+      let mut peek = [0u8; 1];
+      if stream.peek(&mut peek).await.unwrap_or(0) == 0 {
+        break;
+      }
+      let req = read_http_head_async(&mut stream).await;
+      let first_line = std::str::from_utf8(&req).unwrap().lines().next().unwrap();
+      if first_line.contains("/warm") {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").await.unwrap();
+        stream.flush().await.unwrap();
+      } else {
+        stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: surprise\r\n\r\nSURPRISE").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"PING");
+        stream.write_all(b"PONG").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut drain = [0u8; 8];
+        let _ = stream.read(&mut drain).await;
+        break;
+      }
+    }
+  })
+  .await;
+
+  let base = format!("http://127.0.0.1:{}", srv.addr().port());
+
+  // Case A: Fresh connection with capture_trailers(false) and NO Upgrade request header.
+  let (_ctx_a, http_a) = single_worker_http(HttpConfig::default().capture_trailers(false));
+  let resp_a = http_a.get(format!("{base}/surprise-fresh")).send().await.unwrap();
+  assert_eq!(resp_a.status, 101);
+  let mut up_a = resp_a.upgrade().await.expect("unsolicited 101 must succeed when capture_trailers(false)");
+  let mut init = [0u8; 8];
+  up_a.read_exact(&mut init).await.unwrap();
+  assert_eq!(&init, b"SURPRISE");
+  up_a.write_all(b"PING").await.unwrap();
+  up_a.flush().await.unwrap();
+  let mut pong = [0u8; 4];
+  up_a.read_exact(&mut pong).await.unwrap();
+  assert_eq!(&pong, b"PONG");
+  up_a.shutdown().await.unwrap();
+
+  // Case B: Pooled keep-alive connection with capture_trailers(false) after a prior 200 OK.
+  let (_ctx_b, http_b) = single_worker_http(HttpConfig::default().capture_trailers(false));
+  let warm = http_b.get(format!("{base}/warm")).send().await.unwrap();
+  assert_eq!(warm.status, 200);
+  assert_eq!(warm.text().await.unwrap(), "ok");
+
+  let resp_b = http_b.get(format!("{base}/surprise-reused")).send().await.unwrap();
+  assert_eq!(resp_b.status, 101);
+  let mut up_b = resp_b.upgrade().await.expect("unsolicited 101 on reused keep-alive connection must succeed");
+  up_b.read_exact(&mut init).await.unwrap();
+  assert_eq!(&init, b"SURPRISE");
+  up_b.write_all(b"PING").await.unwrap();
+  up_b.flush().await.unwrap();
+  up_b.read_exact(&mut pong).await.unwrap();
+  assert_eq!(&pong, b"PONG");
+  up_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_direct_100_and_103_before_101_with_on_informational() {
+  let srv = spawn_raw_server(|mut stream| async move {
+    let _req = read_http_head_async(&mut stream).await;
+    let wire = concat!(
+      "HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nLink: </early.js>; rel=preload\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: direct-1xx\r\n\r\n",
+      "AFTER-1XX"
+    );
+    stream.write_all(wire.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut msg = [0u8; 5];
+    stream.read_exact(&mut msg).await.unwrap();
+    assert_eq!(&msg, b"HELLO");
+    stream.write_all(b"WORLD").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut drain = [0u8; 8];
+    let _ = stream.read(&mut drain).await;
+  })
+  .await;
+
+  let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let seen_cb = Arc::clone(&seen);
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let resp = http
+    .get(format!("http://127.0.0.1:{}/direct-1xx", srv.addr().port()))
+    .header("Connection", "Upgrade")
+    .header("Upgrade", "direct-1xx")
+    .on_informational(Arc::new(move |info: &cordis_http::InformationalResponse| {
+      seen_cb.lock().unwrap().push((info.status, info.headers.get("link").map(str::to_owned)));
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(resp.status, 101);
+  assert_eq!(*seen.lock().unwrap(), vec![(100, None), (103, Some("</early.js>; rel=preload".to_owned()))]);
+
+  let mut up = resp.upgrade().await.expect("direct 100+103->101 upgrade succeeds");
+  let mut tail = [0u8; 9];
+  up.read_exact(&mut tail).await.unwrap();
+  assert_eq!(&tail, b"AFTER-1XX");
+  up.write_all(b"HELLO").await.unwrap();
+  up.flush().await.unwrap();
+  let mut reply = [0u8; 5];
+  up.read_exact(&mut reply).await.unwrap();
+  assert_eq!(&reply, b"WORLD");
+  up.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_upgrade_redirects_302_and_307_same_and_cross_origin() {
+  // Target server on a second port (distinct origin for cross-origin redirect verification).
+  let cross_srv = spawn_raw_server(|mut stream| async move {
+    let req = read_http_head_async(&mut stream).await;
+    let req_lower = String::from_utf8_lossy(&req).to_ascii_lowercase();
+    assert!(!req_lower.contains("\r\nupgrade:"), "cross-origin redirect must strip Upgrade header, got: {req_lower}");
+    let has_conn_upgrade = req_lower.lines().any(|l| l.starts_with("connection:") && l.contains("upgrade"));
+    assert!(!has_conn_upgrade, "cross-origin redirect must strip Connection: Upgrade header, got: {req_lower}");
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nno-leak").await.unwrap();
+    stream.flush().await.unwrap();
+  })
+  .await;
+  let cross_port = cross_srv.addr().port();
+
+  // Origin server handles same-origin 302/307 -> /upgrade-target and cross-origin 302/307 -> cross_srv.
+  let origin_srv = spawn_raw_server(move |mut stream| async move {
+    let req = read_http_head_async(&mut stream).await;
+    let req_str = String::from_utf8_lossy(&req);
+    let first_line = req_str.lines().next().unwrap_or("");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    match path {
+      "/same-302" => {
+        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /upgrade-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+      }
+      "/same-307" => {
+        stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /upgrade-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+      }
+      "/cross-302" => {
+        let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cross_port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(resp.as_bytes()).await.unwrap();
+      }
+      "/cross-307" => {
+        let resp = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{cross_port}/landing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        stream.write_all(resp.as_bytes()).await.unwrap();
+      }
+      "/upgrade-target" => {
+        let lower = req_str.to_ascii_lowercase();
+        assert!(lower.contains("upgrade: redir-proto"), "same-origin redirect must preserve Upgrade header, got: {lower}");
+        stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: redir-proto\r\n\r\nOK-101").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut drain = [0u8; 8];
+        let _ = stream.read(&mut drain).await;
+      }
+      other => panic!("unexpected path: {other}"),
+    }
+    stream.flush().await.unwrap();
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let base = format!("http://127.0.0.1:{}", origin_srv.addr().port());
+
+  // Same-origin 302 & 307 preserve Upgrade and complete 101.
+  for path in ["/same-302", "/same-307"] {
+    let resp = http.get(format!("{base}{path}")).header("Connection", "Upgrade").header("Upgrade", "redir-proto").send().await.unwrap();
+    assert_eq!(resp.status, 101, "{path} must follow same-origin redirect to 101");
+    let mut up = resp.upgrade().await.unwrap();
+    let mut tail = [0u8; 6];
+    up.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"OK-101");
+    up.shutdown().await.unwrap();
+  }
+
+  // Cross-origin 302 & 307 strip Upgrade and Connection headers.
+  for path in ["/cross-302", "/cross-307"] {
+    let resp = http.get(format!("{base}{path}")).header("Connection", "Upgrade").header("Upgrade", "redir-proto").send().await.unwrap();
+    assert_eq!(resp.status, 200, "{path} must complete cross-origin redirect without leaking Upgrade");
+    assert_eq!(resp.text().await.unwrap(), "no-leak");
+  }
+}
+
+#[tokio::test]
+async fn http1_upgrade_half_close_broken_pipe_and_peer_rst() {
+  // Part 1: Upgraded::poll_shutdown half-close & post-shutdown BrokenPipe.
+  let (eof_tx, eof_rx) = oneshot::channel::<()>();
+  let eof_tx = Arc::new(std::sync::Mutex::new(Some(eof_tx)));
+  let eof_tx_srv = Arc::clone(&eof_tx);
+  let hc_srv = spawn_raw_server(move |mut stream| {
+    let eof_tx_srv = Arc::clone(&eof_tx_srv);
+    async move {
+      let _req = read_http_head_async(&mut stream).await;
+      stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: half-close\r\n\r\n").await.unwrap();
+      stream.flush().await.unwrap();
+
+      let mut msg = [0u8; 5];
+      stream.read_exact(&mut msg).await.unwrap();
+      assert_eq!(&msg, b"hello");
+
+      let mut buf = [0u8; 8];
+      let n = stream.read(&mut buf).await.unwrap_or(0);
+      assert_eq!(n, 0, "server must observe EOF after client poll_shutdown");
+      if let Some(tx) = eof_tx_srv.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let resp = http.get(format!("http://127.0.0.1:{}/hc", hc_srv.addr().port())).header("Connection", "Upgrade").header("Upgrade", "half-close").send().await.unwrap();
+  let mut up = resp.upgrade().await.unwrap();
+  up.write_all(b"hello").await.unwrap();
+  up.flush().await.unwrap();
+  up.shutdown().await.unwrap();
+  // Second shutdown is idempotent.
+  up.shutdown().await.unwrap();
+  // Writing after shutdown returns BrokenPipe.
+  let post_err = up.write_all(b"after-shutdown").await.expect_err("write after shutdown must fail with BrokenPipe");
+  assert_eq!(post_err.kind(), std::io::ErrorKind::BrokenPipe, "expected BrokenPipe, got: {post_err:?}");
+  eof_rx.await.expect("server observed EOF after half-close");
+
+  // Part 2: Peer TCP RST write-error propagation.
+  let ready_for_rst = Arc::new(tokio::sync::Notify::new());
+  let rst_sent = Arc::new(tokio::sync::Notify::new());
+  let ready_srv = Arc::clone(&ready_for_rst);
+  let rst_srv = Arc::clone(&rst_sent);
+  let rst_server = spawn_raw_server(move |mut stream| {
+    let ready_srv = Arc::clone(&ready_srv);
+    let rst_srv = Arc::clone(&rst_srv);
+    async move {
+      let _req = read_http_head_async(&mut stream).await;
+      stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rst-proto\r\n\r\n").await.unwrap();
+      stream.flush().await.unwrap();
+      ready_srv.notified().await;
+      // Send TCP RST via SO_LINGER(0) on drop.
+      socket2::SockRef::from(&stream).set_linger(Some(std::time::Duration::ZERO)).unwrap();
+      drop(stream);
+      rst_srv.notify_one();
+    }
+  })
+  .await;
+
+  let resp_rst = http.get(format!("http://127.0.0.1:{}/rst", rst_server.addr().port())).header("Connection", "Upgrade").header("Upgrade", "rst-proto").send().await.unwrap();
+  let mut up_rst = resp_rst.upgrade().await.unwrap();
+  ready_for_rst.notify_one();
+  rst_sent.notified().await;
+
+  // Write and flush until the TCP RST propagates back as an io::Error.
+  let mut observed_err = None;
+  let chunk = vec![b'x'; 4096];
+  for _ in 0..128 {
+    match up_rst.write_all(&chunk).await {
+      Err(e) => {
+        observed_err = Some(e);
+        break;
+      }
+      Ok(()) => {
+        if let Err(e) = up_rst.flush().await {
+          observed_err = Some(e);
+          break;
+        }
+      }
+    }
+    tokio::task::yield_now().await;
+  }
+  let err = observed_err.expect("peer TCP RST must propagate a write error on Upgraded");
+  assert!(
+    matches!(err.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionAborted),
+    "expected ConnectionReset/BrokenPipe/ConnectionAborted after peer RST, got: {err:?}"
+  );
+}
+
+#[tokio::test]
+async fn http1_upgrade_backpressure_beyond_32_frames() {
+  const FRAME_COUNT: usize = 80;
+  const FRAME_SIZE: usize = 512;
+  const TOTAL_BYTES: usize = FRAME_COUNT * FRAME_SIZE;
+
+  let srv = spawn_raw_server(|mut stream| async move {
+    stream.set_nodelay(true).unwrap();
+    let _req = read_http_head_async(&mut stream).await;
+    stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: bp-proto\r\n\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut received = vec![0u8; TOTAL_BYTES];
+    stream.read_exact(&mut received).await.unwrap();
+
+    // Echo back in FRAME_COUNT (> 32) distinct writes to exercise read-side channel backpressure too.
+    for chunk in received.chunks(FRAME_SIZE) {
+      stream.write_all(chunk).await.unwrap();
+      stream.flush().await.unwrap();
+    }
+    let mut drain = [0u8; 8];
+    let _ = stream.read(&mut drain).await;
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let resp = http.get(format!("http://127.0.0.1:{}/bp", srv.addr().port())).header("Connection", "Upgrade").header("Upgrade", "bp-proto").send().await.unwrap();
+  let upgraded = resp.upgrade().await.unwrap();
+  let (mut rd, mut wr) = tokio::io::split(upgraded);
+
+  let expected: Vec<u8> = (0..TOTAL_BYTES).map(|i| (i % 251) as u8).collect();
+  let to_send = expected.clone();
+  let writer = tokio::spawn(async move {
+    // Issue FRAME_COUNT (> 32) individual write_all calls without intermediate flush to exceed mpsc::channel(32).
+    for chunk in to_send.chunks(FRAME_SIZE) {
+      wr.write_all(chunk).await.unwrap();
+    }
+    wr.flush().await.unwrap();
+    wr
+  });
+
+  let mut echoed = vec![0u8; TOTAL_BYTES];
+  rd.read_exact(&mut echoed).await.unwrap();
+  assert_eq!(echoed, expected);
+
+  let mut wr = writer.await.unwrap();
+  wr.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_upgrade_headers_timeout_and_abort_signal() {
+  let release = Arc::new(tokio::sync::Notify::new());
+  let req_seen = Arc::new(tokio::sync::Notify::new());
+  let release_srv = Arc::clone(&release);
+  let req_seen_srv = Arc::clone(&req_seen);
+
+  let stall_srv = spawn_raw_server(move |mut stream| {
+    let release_srv = Arc::clone(&release_srv);
+    let req_seen_srv = Arc::clone(&req_seen_srv);
+    async move {
+      let _req = read_http_head_async(&mut stream).await;
+      req_seen_srv.notify_one();
+      release_srv.notified().await;
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let url = format!("http://127.0.0.1:{}/stall-upgrade", stall_srv.addr().port());
+
+  // 1. headers_timeout cancels stalled Upgrade handshake.
+  let to_err = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "stall-proto").headers_timeout(50).send().await.expect_err("stalled upgrade must time out");
+  assert_eq!(to_err.code(), Some(HttpErrorCode::Timeout), "expected Timeout, got: {to_err:?}");
+
+  // 2. AbortSignal cancels in-flight Upgrade handshake.
+  let controller = cordis_core::AbortController::new();
+  let signal = controller.signal();
+  let req_fut = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "stall-proto").signal(signal).send();
+  let abort_task = tokio::spawn(async move {
+    req_seen.notified().await;
+    controller.abort_with_reason("upgrade aborted");
+  });
+  let abort_err = req_fut.await.expect_err("aborted upgrade must fail");
+  abort_task.await.unwrap();
+  assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted), "expected Aborted, got: {abort_err:?}");
+
+  release.notify_waiters();
+}
+
 #[cfg(feature = "tls")]
 mod tls_upgrade {
   use std::io::{Read, Write};

@@ -481,6 +481,10 @@ pub(super) async fn execute_fetch(
         })
     };
     let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or(""));
+    ensure!(
+      !(http_version == Some(HttpVersion::Http2) && status == 101),
+      HttpError::with_code(HttpErrorCode::ProtocolError, init.method.as_ref(), &sanitize_parsed_url(&url), "HTTP/2 response with forbidden status 101 Switching Protocols", None)
+    );
     let mut resp_headers = HttpHeaders::from_ntex_owned(std::mem::take(resp.headers_mut()));
     let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| parse_content_length(v.as_bytes()));
