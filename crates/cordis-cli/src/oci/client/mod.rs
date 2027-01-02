@@ -94,45 +94,43 @@ pub struct OciLogoutOutput {
   pub removed_from_config: bool,
 }
 
+fn emit_oci_output<T: Serialize>(json: bool, out: &T, status: impl FnOnce() -> String) -> Result<CommandOutput, String> {
+  if json { serde_json::to_string_pretty(out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}")) } else { Ok(CommandOutput::Status(status())) }
+}
+
 pub async fn run_oci(action: &OciAction) -> Result<CommandOutput, String> {
   match action {
     OciAction::Push(o) => {
       let out = run_oci_push(o).await?;
-      if o.json {
-        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
-      } else {
-        Ok(CommandOutput::Status(format!("Pushed {} ({})\n  wasm: {} ({} bytes, {} blob(s) uploaded)", out.reference, out.digest, out.wasm_digest, out.wasm_bytes, out.layers_uploaded)))
-      }
+      emit_oci_output(o.json, &out, || format!("Pushed {} ({})\n  wasm: {} ({} bytes, {} blob(s) uploaded)", out.reference, out.digest, out.wasm_digest, out.wasm_bytes, out.layers_uploaded))
     }
     OciAction::Pull(o) => {
       let out = run_oci_pull(o).await?;
-      if o.json {
-        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
-      } else {
+      emit_oci_output(o.json, &out, || {
         let ver = if out.verified { ", ML-DSA-65 verified" } else { "" };
-        Ok(CommandOutput::Status(format!("Pulled {} ({}) -> {} ({} bytes, {} cache hit(s){ver})", out.reference, out.digest, out.wasm_path.display(), out.wasm_bytes, out.cache_hits)))
-      }
+        format!("Pulled {} ({}) -> {} ({} bytes, {} cache hit(s){ver})", out.reference, out.digest, out.wasm_path.display(), out.wasm_bytes, out.cache_hits)
+      })
     }
     OciAction::Login(o) => {
       let out = run_oci_login(o).await?;
-      if o.json {
-        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
-      } else if let Some(ref helper) = out.helper {
-        Ok(CommandOutput::Status(format!("Logged in to {} (stored via credential helper `{helper}`)", out.server)))
-      } else {
-        let loc = out.config_path.as_deref().map_or_else(|| "Docker config".to_owned(), |p| p.display().to_string());
-        Ok(CommandOutput::Status(format!("Logged in to {} (stored in `{loc}`)", out.server)))
-      }
+      emit_oci_output(o.json, &out, || {
+        if let Some(ref helper) = out.helper {
+          format!("Logged in to {} (stored via credential helper `{helper}`)", out.server)
+        } else {
+          let loc = out.config_path.as_deref().map_or_else(|| "Docker config".to_owned(), |p| p.display().to_string());
+          format!("Logged in to {} (stored in `{loc}`)", out.server)
+        }
+      })
     }
     OciAction::Logout(o) => {
       let out = run_oci_logout(o).await?;
-      if o.json {
-        serde_json::to_string_pretty(&out).map(CommandOutput::Payload).map_err(|e| format!("JSON encode failed: {e}"))
-      } else if out.helper.is_some() || out.removed_from_config {
-        Ok(CommandOutput::Status(format!("Logged out of {}", out.server)))
-      } else {
-        Ok(CommandOutput::Status(format!("No stored credentials found for {}", out.server)))
-      }
+      emit_oci_output(
+        o.json,
+        &out,
+        || {
+          if out.helper.is_some() || out.removed_from_config { format!("Logged out of {}", out.server) } else { format!("No stored credentials found for {}", out.server) }
+        },
+      )
     }
   }
 }

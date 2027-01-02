@@ -615,14 +615,21 @@ pub fn parse_cli_value(type_name: &str, raw: &str) -> Result<CliArgValue, String
   }
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+  u32::try_from(cordis_integrity::parse_ascii_u64(bytes)?).ok()
+}
+
 fn validate_iso_date(s: &str) -> Result<(), String> {
+  if !s.is_ascii() {
+    return Err(format!("invalid date `{s}` (expected YYYY-MM-DD[THH:MM:SS[Z|±HH:MM]])"));
+  }
   let b = s.as_bytes();
   if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
     return Err(format!("invalid date `{s}` (expected YYYY-MM-DD[THH:MM:SS[Z|±HH:MM]])"));
   }
-  let year: u32 = s[0..4].parse().map_err(|_| format!("invalid year in date `{s}`"))?;
-  let month: u32 = s[5..7].parse().map_err(|_| format!("invalid month in date `{s}`"))?;
-  let day: u32 = s[8..10].parse().map_err(|_| format!("invalid day in date `{s}`"))?;
+  let year = parse_ascii_u32(&b[0..4]).ok_or_else(|| format!("invalid year in date `{s}`"))?;
+  let month = parse_ascii_u32(&b[5..7]).ok_or_else(|| format!("invalid month in date `{s}`"))?;
+  let day = parse_ascii_u32(&b[8..10]).ok_or_else(|| format!("invalid day in date `{s}`"))?;
   if !(1..=12).contains(&month) {
     return Err(format!("invalid month in date `{s}`"));
   }
@@ -648,9 +655,9 @@ fn validate_iso_date(s: &str) -> Result<(), String> {
   if !matches!(b[10], b'T' | b't' | b' ') || b.len() < 19 || b[13] != b':' || b[16] != b':' {
     return Err(format!("invalid datetime `{s}`"));
   }
-  let hour: u32 = s[11..13].parse().map_err(|_| format!("invalid hour in datetime `{s}`"))?;
-  let min: u32 = s[14..16].parse().map_err(|_| format!("invalid minute in datetime `{s}`"))?;
-  let sec: u32 = s[17..19].parse().map_err(|_| format!("invalid second in datetime `{s}`"))?;
+  let hour = parse_ascii_u32(&b[11..13]).ok_or_else(|| format!("invalid hour in datetime `{s}`"))?;
+  let min = parse_ascii_u32(&b[14..16]).ok_or_else(|| format!("invalid minute in datetime `{s}`"))?;
+  let sec = parse_ascii_u32(&b[17..19]).ok_or_else(|| format!("invalid second in datetime `{s}`"))?;
   if hour > 23 || min > 59 || sec > 60 {
     return Err(format!("invalid time in datetime `{s}`"));
   }
@@ -672,8 +679,8 @@ fn validate_iso_date(s: &str) -> Result<(), String> {
     return Ok(());
   }
   if matches!(b[idx], b'+' | b'-') && idx + 6 == b.len() && b[idx + 3] == b':' {
-    let oh: u32 = s[idx + 1..idx + 3].parse().map_err(|_| format!("invalid timezone offset in `{s}`"))?;
-    let om: u32 = s[idx + 4..idx + 6].parse().map_err(|_| format!("invalid timezone offset in `{s}`"))?;
+    let oh = parse_ascii_u32(&b[idx + 1..idx + 3]).ok_or_else(|| format!("invalid timezone offset in `{s}`"))?;
+    let om = parse_ascii_u32(&b[idx + 4..idx + 6]).ok_or_else(|| format!("invalid timezone offset in `{s}`"))?;
     if oh <= 23 && om <= 59 {
       return Ok(());
     }

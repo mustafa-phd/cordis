@@ -4374,10 +4374,10 @@ async fn in_memory_sql_backend_concurrent_tx_execute_enforces_limits() {
 }
 
 #[tokio::test]
-async fn in_memory_sql_backend_failed_commit_retains_tx_and_if_not_exists_preserves_columns() {
+async fn in_memory_sql_backend_failed_commit_cleans_up_tx_and_if_not_exists_preserves_columns() {
   use cordis_cli::{InMemorySqlLimits, sql_store_with_limits};
   use cordis_package_wasm::{SqlError, SqlValue};
-  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 4, max_tables: 4, max_rows_per_table: 10, max_total_rows: 2, max_tx_ops: 10 });
+  let store = sql_store_with_limits(InMemorySqlLimits { max_connections: 4, max_transactions: 1, max_tables: 4, max_rows_per_table: 10, max_total_rows: 2, max_tx_ops: 10 });
   let conn = store.open("atomic").await.unwrap();
   store.execute(&conn, "CREATE TABLE t1 (id INTEGER, name TEXT)", &[]).await.unwrap();
   store.execute(&conn, "CREATE TABLE t2 (id INTEGER)", &[]).await.unwrap();
@@ -4386,18 +4386,22 @@ async fn in_memory_sql_backend_failed_commit_retains_tx_and_if_not_exists_preser
   // CREATE TABLE IF NOT EXISTS inside a transaction must preserve existing schema and col_index.
   store.tx_execute(&tx, "CREATE TABLE IF NOT EXISTS t1 (other TEXT)", &[]).await.unwrap();
   store.tx_execute(&tx, "INSERT INTO t1 (id, name) VALUES (?, ?)", &[SqlValue::S64(1), SqlValue::Text("staged".into())]).await.unwrap();
+  let staged = store.tx_query(&tx, "SELECT * FROM t1 WHERE name = 'staged'", &[]).await.expect("staged row must be readable before commit");
+  assert_eq!(staged.rows.len(), 1);
+  assert_eq!(staged.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id", "name"]);
   // Concurrent committed writes fill up max_total_rows=2 before tx commits.
   store.execute(&conn, "INSERT INTO t2 VALUES (?)", &[SqlValue::S64(10)]).await.unwrap();
   store.execute(&conn, "INSERT INTO t2 VALUES (?)", &[SqlValue::S64(20)]).await.unwrap();
 
   let err = store.commit(&tx).await.expect_err("commit exceeding max_total_rows must fail");
   assert!(matches!(err, SqlError::LimitExceeded(_)), "expected LimitExceeded, got {err:?}");
-  // Transaction must still be open for inspection and rollback.
-  let staged = store.tx_query(&tx, "SELECT * FROM t1 WHERE name = 'staged'", &[]).await.expect("tx must remain active after failed commit");
-  assert_eq!(staged.rows.len(), 1);
-  assert_eq!(staged.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id", "name"]);
-  store.rollback(&tx).await.expect("rollback after failed commit must succeed");
+  // Failed commit must release the open transaction slot so transaction limits do not leak.
+  let post_err = store.tx_query(&tx, "SELECT * FROM t1", &[]).await.expect_err("failed commit must clean up tx");
+  assert!(matches!(post_err, SqlError::Connection(_)), "expected Connection error after tx cleanup, got {post_err:?}");
   assert!(store.query(&conn, "SELECT * FROM t1", &[]).await.unwrap().rows.is_empty(), "failed commit must not mutate t1");
+  // With max_transactions=1, opening a new transaction proves the slot was freed.
+  let tx2 = store.begin(&conn).await.expect("transaction slot must be released after failed commit");
+  store.rollback(&tx2).await.unwrap();
 }
 
 #[tokio::test]

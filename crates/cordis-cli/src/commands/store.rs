@@ -49,6 +49,20 @@ struct BlobListOut<'a> {
 }
 
 #[derive(Serialize)]
+struct BlobValueOut<'a> {
+  store: &'a str,
+  container: &'a str,
+  object: &'a str,
+  found: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  value: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  bytes: Option<usize>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  encoding: Option<&'static str>,
+}
+
+#[derive(Serialize)]
 struct BlobMutationOut<'a> {
   store: &'a str,
   container: &'a str,
@@ -209,6 +223,13 @@ pub fn run_store(action: &StoreAction) -> Result<ConfigOutput, String> {
     }
     StoreAction::BlobGet { store_dir, container, object, out_path, json } => {
       let blob = BlobStore::with_fs(store_dir)?;
+      if !blob.container_exists(container)? || !blob.has_object(container, object)? {
+        if *json {
+          let out = BlobValueOut { store: store_dir, container, object, found: false, value: None, bytes: None, encoding: None };
+          return emit_json_or(true, &out, || ConfigOutput::Text(String::new()));
+        }
+        return Err(format!("object `{object}` not found in container `{container}`"));
+      }
       let info = blob.object_info(container, object)?;
       let size = usize::try_from(info.size).map_err(|_| "blob object size exceeds platform usize".to_owned())?;
       if size > MAX_STORE_FILE_BYTES {
@@ -224,7 +245,7 @@ pub fn run_store(action: &StoreAction) -> Result<ConfigOutput, String> {
       }
       emit_bytes_out(data, out_path.as_deref(), *json, |raw| {
         let (value, encoding) = encode_value_preview(raw);
-        let out = KvValueOut { store: store_dir, bucket: container, key: object, found: true, value: Some(value), bytes: Some(raw.len()), encoding: Some(encoding) };
+        let out = BlobValueOut { store: store_dir, container, object, found: true, value: Some(value), bytes: Some(raw.len()), encoding: Some(encoding) };
         emit_json_or(true, &out, || ConfigOutput::Text(String::new()))
       })
     }

@@ -411,10 +411,11 @@ async fn run_wasm_command_resolved(
     let base_dir_b = base_dir.clone();
     let max_dep_bytes = effective_limits.max_wasm_module_bytes;
     let load_prov = loader.provenance_policy().is_some();
+    let load_tuf = loader.tuf_policy().is_some();
     let loaded_deps = crate::blocking(
       move || -> Result<Vec<cordis_package_wasm::WasmComponentDependency>, String> {
-        let mut all = load_manifest_wasm_dependencies(&manifest_deps_spec, &mdir, max_dep_bytes, load_prov)?;
-        all.extend(load_cli_wasm_dependencies(&cli_deps_spec, &base_dir_b, max_dep_bytes, load_prov)?);
+        let mut all = load_manifest_wasm_dependencies(&manifest_deps_spec, &mdir, max_dep_bytes, load_prov, load_tuf)?;
+        all.extend(load_cli_wasm_dependencies(&cli_deps_spec, &base_dir_b, max_dep_bytes, load_prov, load_tuf)?);
         Ok(all)
       },
       |e| format!("wasm dependency load task failed: {e}"),

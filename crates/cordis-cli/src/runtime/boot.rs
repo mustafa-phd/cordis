@@ -156,7 +156,8 @@ impl NativeRuntime {
         None => cordis_package_wasm::BlobStore::new(),
       };
       let limits = WasmResourceLimits::from_profile(effective_profile);
-      let loaded_cli_deps = crate::wasm_host::load_cli_wasm_dependencies(&cli_wasm_deps, &base_dir_for_deps, limits.max_wasm_module_bytes, provenance_policy.is_some()).map_err(StartupError::boot)?;
+      let loaded_cli_deps = crate::wasm_host::load_cli_wasm_dependencies(&cli_wasm_deps, &base_dir_for_deps, limits.max_wasm_module_bytes, provenance_policy.is_some(), tuf_policy.is_some())
+        .map_err(StartupError::boot)?;
       let mut loader = WasmPluginLoader::new(limits)
         .map_err(StartupError::boot)?
         .with_log_sink(log_sink)

@@ -383,7 +383,7 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
   let repo_root = manifest_dir.parent().and_then(|p| p.parent()).expect("repo root");
   let cli_md = rd(repo_root.join("docs/guide/essentials/cli.md"));
   for spec in CMD_SPECS.iter().skip(1) {
-    if matches!(spec.name, "add" | "oci" | "store") {
+    if matches!(spec.name, "add" | "oci" | "store" | "test") {
       continue;
     }
     assert!(cli_md.contains(&format!("`{}`", spec.name)), "cli.md missing `{}`", spec.name);

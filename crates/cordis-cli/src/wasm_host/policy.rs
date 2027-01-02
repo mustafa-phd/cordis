@@ -132,7 +132,7 @@ pub(crate) fn validate_manifest_policy(loader: &WasmPluginLoader, manifest: &Was
   loader.resolve_manifest_fs_root(manifest)?;
   Ok(limits)
 }
-pub(crate) fn load_cli_wasm_dependencies(raw_deps: &[String], base_dir: &Path, max_wasm_bytes: usize, load_provenance: bool) -> Result<Vec<WasmComponentDependency>, String> {
+pub(crate) fn load_cli_wasm_dependencies(raw_deps: &[String], base_dir: &Path, max_wasm_bytes: usize, load_provenance: bool, load_tuf: bool) -> Result<Vec<WasmComponentDependency>, String> {
   if raw_deps.is_empty() {
     return Ok(Vec::new());
   }
@@ -142,11 +142,13 @@ pub(crate) fn load_cli_wasm_dependencies(raw_deps: &[String], base_dir: &Path, m
     ensure(!clean.is_empty() && !clean.contains('\0') && is_wasm_path(clean), || format!("invalid `--dep` path `{raw}`: expected a .wasm file"))?;
     let dep_path = cordis_fs::resolve_relative_path(base_dir, clean);
     let dep_name = dep_path.file_stem().and_then(|s| s.to_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("wasm-dep").to_owned();
-    out.push(load_wasm_dependency_from_path(dep_name, &dep_path, None, None, max_wasm_bytes, load_provenance)?);
+    out.push(load_wasm_dependency_from_path(dep_name, &dep_path, None, None, max_wasm_bytes, load_provenance, load_tuf)?);
   }
   Ok(out)
 }
-pub(crate) fn load_manifest_wasm_dependencies(deps: &[WasmManifestDependency], manifest_dir: &Path, max_wasm_bytes: usize, load_provenance: bool) -> Result<Vec<WasmComponentDependency>, String> {
+pub(crate) fn load_manifest_wasm_dependencies(
+  deps: &[WasmManifestDependency], manifest_dir: &Path, max_wasm_bytes: usize, load_provenance: bool, load_tuf: bool,
+) -> Result<Vec<WasmComponentDependency>, String> {
   if deps.is_empty() {
     return Ok(Vec::new());
   }
@@ -162,12 +164,12 @@ pub(crate) fn load_manifest_wasm_dependencies(deps: &[WasmManifestDependency], m
     let rel = Path::new(clean);
     ensure(!cordis_fs::has_traversal_or_abs(rel), || format!("wasm dependency `{}` path `{}` escapes manifest directory {}", entry.name, entry.path, manifest_dir.display()))?;
     ensure(is_wasm_path(clean), || format!("wasm dependency `{}` path `{}` must be a .wasm file", entry.name, entry.path))?;
-    out.push(load_wasm_dependency_from_path(entry.name.trim().to_owned(), rel, Some(&canon_dir), entry.expected_blake3.clone(), max_wasm_bytes, load_provenance)?);
+    out.push(load_wasm_dependency_from_path(entry.name.trim().to_owned(), rel, Some(&canon_dir), entry.expected_blake3.clone(), max_wasm_bytes, load_provenance, load_tuf)?);
   }
   Ok(out)
 }
 fn load_wasm_dependency_from_path(
-  name: String, target_path: &Path, confined_base: Option<&Path>, expected_blake3: Option<String>, max_wasm_bytes: usize, load_provenance: bool,
+  name: String, target_path: &Path, confined_base: Option<&Path>, expected_blake3: Option<String>, max_wasm_bytes: usize, load_provenance: bool, load_tuf: bool,
 ) -> Result<WasmComponentDependency, String> {
   let bundle = read_confined_wasm_bundle(target_path, confined_base, max_wasm_bytes, crate::MAX_SIGNATURE_FILE_BYTES, MAX_MANIFEST_FILE_BYTES)
     .map_err(|e| format!("failed to load wasm dependency `{name}`: {e}"))?;
@@ -187,6 +189,7 @@ fn load_wasm_dependency_from_path(
   } else {
     None
   };
+  let tuf_metadata = if load_tuf { read_confined_wasm_tuf_bundle(&bundle.wasm_path).map_err(|e| format!("failed to read wasm dependency TUF metadata for `{name}`: {e}"))? } else { None };
   if let Some(m) = sidecar_manifest {
     let sidecar_name = m.name.trim();
     if !sidecar_name.is_empty() && sidecar_name != name {
@@ -203,6 +206,9 @@ fn load_wasm_dependency_from_path(
   }
   if let Some(prov) = provenance {
     dep = dep.with_provenance(prov);
+  }
+  if let Some(tuf) = tuf_metadata {
+    dep = dep.with_tuf_metadata(tuf);
   }
   if let Some(hex) = expected_blake3 {
     dep = dep.with_expected_blake3(hex);

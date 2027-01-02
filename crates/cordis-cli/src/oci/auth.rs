@@ -270,7 +270,8 @@ async fn helper_erase(helper: &str, server: &str) -> Result<(), String> {
 /// Resolves stored credentials in precedence order: `credHelpers` -> `credsStore` -> `auths`.
 pub(super) async fn resolve_stored_credentials(registry: &str, config_path: Option<&Path>) -> Result<Option<RegistryCredentials>, String> {
   let key = normalize_registry_key(registry);
-  let cfg = load_docker_credential_config(config_path);
+  let cfg_path_owned = config_path.map(Path::to_path_buf);
+  let cfg = crate::blocking(move || Ok(load_docker_credential_config(cfg_path_owned.as_deref())), |e| format!("Docker config read task failed: {e}")).await?;
   match cfg.select_helper(&key) {
     HelperSelection::Helper(helper, raw_key) => {
       let extra = cfg.auth_keys.get(&key).map_or(&[][..], Vec::as_slice);
@@ -300,7 +301,8 @@ fn write_docker_config_atomic(config_path: &Path, root: &Map<String, Value>) -> 
 pub(super) async fn store_credentials(server: &str, username: &str, secret: &str, config_path: Option<&Path>) -> Result<StoredCredentialTarget, String> {
   let config_path =
     config_path.map(Path::to_path_buf).or_else(default_docker_config_path).ok_or_else(|| "cannot determine Docker config path (neither `DOCKER_CONFIG` nor `HOME` is set)".to_owned())?;
-  let mut root = read_docker_config_object(&config_path)?;
+  let path_for_read = config_path.clone();
+  let mut root = crate::blocking(move || read_docker_config_object(&path_for_read), |e| format!("Docker config read task failed: {e}")).await?;
   let cfg = parse_docker_config_map(&root);
   let existing_auth_key = root.get("auths").and_then(Value::as_object).and_then(|auths| auths.keys().find(|k| normalize_registry_key(k) == server).cloned());
   let default_key = || if server == DEFAULT_OCI_REGISTRY { DOCKER_HUB_LEGACY_KEY.to_owned() } else { server.to_owned() };
@@ -350,7 +352,8 @@ pub(super) async fn erase_credentials(server: &str, config_path: Option<&Path>) 
   let Some(config_path) = config_path.map(Path::to_path_buf).or_else(default_docker_config_path) else {
     return Ok(EraseCredentialsResult { helper: None, removed_from_config: false });
   };
-  let mut root = read_docker_config_object(&config_path)?;
+  let path_for_read = config_path.clone();
+  let mut root = crate::blocking(move || read_docker_config_object(&path_for_read), |e| format!("Docker config read task failed: {e}")).await?;
   let cfg = parse_docker_config_map(&root);
   let helper_used = if let HelperSelection::Helper(helper, raw_key) = cfg.select_helper(server) {
     let mut erased = Vec::new();

@@ -505,8 +505,11 @@ impl WasmHmr {
       let deps_spec = effective_manifest.dependencies.clone();
       let mdir = dep_dir.clone().unwrap_or_else(|| PathBuf::from("."));
       let load_prov = loader.provenance_policy().is_some();
+      let load_tuf = loader.tuf_policy().is_some();
       let loaded_deps =
-        match crate::blocking(move || crate::wasm_host::load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov), |err| format!("dependency load task failed: {err}")).await {
+        match crate::blocking(move || crate::wasm_host::load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov, load_tuf), |err| format!("dependency load task failed: {err}"))
+          .await
+        {
           Ok(deps) => deps,
           Err(msg) => return (invalidate_digests(), compile_err(&name, msg)).1,
         };
