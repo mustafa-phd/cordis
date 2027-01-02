@@ -1,16 +1,19 @@
 use super::h1_wire::{
-  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, WriteBufs, drive_h1_framing, has_bare_lf, move_read_bytes, parse_h1_request_head, parse_h1_response_head,
+  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, has_bare_lf, move_read_bytes, parse_h1_request_head,
+  parse_h1_response_head,
 };
 use super::native::{TcpSocketOptions, connect_tcp_addrs, filter_addrs_for_local_address};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, proxy::ResolvedProxy, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
 use ntex::{Error as NtexError, SharedCfg, codec::Decoder, connect::Connect, connect::ConnectError, http::StatusCode, util::BytePages, util::BytesMut as NtexBytesMut};
 use ntex::{io::Base, io::FilterBuf, io::FilterLayer, io::Io, io::Layer, io::Sealed, service::Ctx, service::Service};
-use std::{borrow::Cow, cell::RefCell, fmt, io, net::IpAddr, net::SocketAddr, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::VecDeque, convert::Infallible, fmt, io, net::IpAddr, net::SocketAddr, sync::Arc};
 #[cfg(feature = "tls")]
 pub(super) type TlsArg = Arc<rustls::ClientConfig>;
 #[cfg(not(feature = "tls"))]
 pub(super) type TlsArg = ();
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+const MAX_RESP_HEAD_BYTES: usize = 64 * 1024;
+const MAX_RESP_HEADERS: usize = 1024;
 #[derive(Debug)]
 pub(super) struct WireTypedError {
   pub(super) code: HttpErrorCode,
@@ -79,6 +82,8 @@ fn framing_err_to_io(err: FramingError) -> io::Error {
 }
 struct ProxyWriteHooks<'a> {
   origin: &'a str,
+  pending_req_is_head: &'a mut VecDeque<bool>,
+  track_head: bool,
 }
 impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
   const MAX_HEAD_BYTES: usize = MAX_HEAD_BYTES;
@@ -92,6 +97,9 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
       Err(HeadParseError::Framing(fe)) => return Err(framing_err_to_io(fe)),
       _ => return Err(inv("invalid proxy request head")),
     };
+    if self.track_head {
+      self.pending_req_is_head.push_back(parsed.is_head);
+    }
     let head = &buf[..parsed.head_len];
     if let Some(sp) = memchr::memchr(b' ', head).filter(|&sp| head.get(sp + 1) == Some(&b'/')) {
       dst.put_slices(&[&head[..=sp], self.origin.as_bytes(), &head[sp + 1..]]);
@@ -115,21 +123,102 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
     })
   }
 }
+struct ProxyReadHooks<'a> {
+  pending_req_is_head: &'a mut VecDeque<bool>,
+  upgraded: bool,
+}
+impl H1FramingHooks<(), ReadBufs<'_>, Infallible> for ProxyReadHooks<'_> {
+  const MAX_HEAD_BYTES: usize = MAX_RESP_HEAD_BYTES;
+  const MAX_TRAILER_BYTES: usize = MAX_RESP_HEAD_BYTES;
+  const REQUIRE_TRAILER_CRLF: bool = true;
+
+  fn on_head(&mut self, buf: &[u8], _dst: &mut NtexBytesMut, _can_defer: bool) -> Result<HeadStep<()>, Infallible> {
+    let scan = &buf[..buf.len().min(MAX_RESP_HEAD_BYTES)];
+    Ok(match parse_h1_response_head(scan, MAX_RESP_HEADERS, false, true, None, false) {
+      Ok(ntex_httparse::Status::Complete(p)) if p.head_len <= MAX_RESP_HEAD_BYTES => {
+        if (100..=199).contains(&p.code) {
+          if p.code == 101 {
+            self.upgraded = true;
+            HeadStep::Passthrough
+          } else {
+            HeadStep::Forward { consumed: p.head_len, next: H1Phase::Head }
+          }
+        } else {
+          let no_body = self.pending_req_is_head.pop_front().unwrap_or(false) || p.code == 204 || p.code == 304;
+          if p.is_http11 && p.framing.chunked && !no_body {
+            HeadStep::Forward { consumed: p.head_len, next: H1Phase::ChunkSize(()) }
+          } else if no_body || p.framing.content_length == Some(0) {
+            HeadStep::Forward { consumed: p.head_len, next: H1Phase::Head }
+          } else if let Some(rem) = p.framing.content_length {
+            HeadStep::Forward { consumed: p.head_len, next: H1Phase::Body { rem, chunked: None } }
+          } else {
+            HeadStep::Passthrough
+          }
+        }
+      }
+      Ok(ntex_httparse::Status::Partial) if buf.len() <= MAX_RESP_HEAD_BYTES => HeadStep::NeedMore,
+      _ => HeadStep::Passthrough,
+    })
+  }
+
+  fn on_framing_error(&mut self, _err: H1FramingError, _tr: Option<()>, _dst: &mut NtexBytesMut) -> Result<bool, Infallible> {
+    Ok(true)
+  }
+}
+#[derive(Debug)]
+struct ProxyOriginState {
+  write_phase: H1Phase,
+  write_cursor: CursorBuf,
+  write_passthrough: bool,
+  read_phase: H1Phase,
+  read_cursor: CursorBuf,
+  read_passthrough: bool,
+  pending_req_is_head: VecDeque<bool>,
+}
+impl ProxyOriginState {
+  fn new() -> Self {
+    Self {
+      write_phase: H1Phase::Head,
+      write_cursor: CursorBuf::new(),
+      write_passthrough: false,
+      read_phase: H1Phase::Head,
+      read_cursor: CursorBuf::new(),
+      read_passthrough: false,
+      pending_req_is_head: VecDeque::new(),
+    }
+  }
+}
 #[derive(Debug)]
 pub(super) struct ProxyOriginPrefix {
   origin: String,
-  state: RefCell<(H1Phase, CursorBuf, bool)>,
+  state: RefCell<ProxyOriginState>,
 }
 impl FilterLayer for ProxyOriginPrefix {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
-    buf.with_read_buffers(|src, dst| {
-      if let Some(b) = src.take() {
-        let mut st = self.state.borrow_mut();
-        if !st.2 && b.starts_with(b"HTTP/1.") && b.len() >= 12 && &b[8..12] == b" 101" {
-          st.2 = true;
+    buf.with_read_buffers(|src_opt, dst| {
+      let st = &mut *self.state.borrow_mut();
+      if st.read_passthrough {
+        if !st.read_cursor.is_empty() {
+          dst.extend_from_slice(st.read_cursor.as_slice());
+          st.read_cursor.clear();
         }
-        drop(st);
-        move_read_bytes(b, dst);
+        if let Some(src) = src_opt.take().filter(|b| !b.is_empty()) {
+          move_read_bytes(src, dst);
+        }
+        return;
+      }
+      let Some(mut src) = src_opt.take().filter(|b| !b.is_empty()) else {
+        return;
+      };
+      let mut hooks = ProxyReadHooks { pending_req_is_head: &mut st.pending_req_is_head, upgraded: false };
+      let Ok(switched) = drive_h1_framing(&mut st.read_phase, &mut st.read_cursor, &mut ReadBufs(&mut src, dst), &mut hooks);
+      let upgraded = hooks.upgraded;
+      if switched {
+        st.read_passthrough = true;
+        st.pending_req_is_head.clear();
+        if upgraded {
+          st.write_passthrough = true;
+        }
       }
     });
     Ok(())
@@ -137,18 +226,19 @@ impl FilterLayer for ProxyOriginPrefix {
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     let mut res = Ok(());
     buf.with_write_buffers(|src, dst| {
-      let (phase, cursor, passthrough) = &mut *self.state.borrow_mut();
-      if *passthrough {
-        if !cursor.is_empty() {
-          dst.extend_from_slice(cursor.as_slice());
-          cursor.clear();
+      let st = &mut *self.state.borrow_mut();
+      if st.write_passthrough {
+        if !st.write_cursor.is_empty() {
+          dst.extend_from_slice(st.write_cursor.as_slice());
+          st.write_cursor.clear();
         }
         if !src.is_empty() {
           src.move_to(dst);
         }
         return;
       }
-      res = drive_h1_framing(phase, cursor, &mut WriteBufs(src, dst), &mut ProxyWriteHooks { origin: &self.origin }).map(|_| ());
+      let mut hooks = ProxyWriteHooks { origin: &self.origin, pending_req_is_head: &mut st.pending_req_is_head, track_head: !st.read_passthrough };
+      res = drive_h1_framing(&mut st.write_phase, &mut st.write_cursor, &mut WriteBufs(src, dst), &mut hooks).map(|_| ());
     });
     res
   }
@@ -231,7 +321,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let (h, p) = proxy_target(&req, self.0.bp, self.0.allow_loopback, "missing pinned address for proxied request")?;
     let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
-    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((H1Phase::Head, CursorBuf::new(), false)) }))
+    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new(ProxyOriginState::new()) }))
   }
 }
 #[derive(Clone)]
