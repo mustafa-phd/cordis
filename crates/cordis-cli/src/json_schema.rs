@@ -217,8 +217,13 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
         push_opts(out, [("minProperties", min_properties.map(il)), ("maxProperties", max_properties.map(il)), ("dependentRequired", dep_req), ("dependentSchemas", dep_sch)]);
       }
     }
-    SchemaKind::Union { variants: vs } | SchemaKind::OneOf { variants: vs } | SchemaKind::AllOf { variants: vs } => {
-      out.push((if matches!(schema.kind(), SchemaKind::Union { .. }) { "anyOf" } else { schema.name() }.into(), em.build_seq(vs, depth + 1)))
+    SchemaKind::Union { variants: vs } | SchemaKind::OneOf { variants: vs } | SchemaKind::AllOf { variants: vs } | SchemaKind::DiscriminatedUnion { variants: vs, .. } => {
+      let kw = match schema.kind() {
+        SchemaKind::Union { .. } => "anyOf",
+        SchemaKind::DiscriminatedUnion { .. } => "oneOf",
+        _ => schema.name(),
+      };
+      out.push((kw.into(), em.build_seq(vs, depth + 1)))
     }
     SchemaKind::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![em.node(inner, depth + 1), V::Object(obj([("type".into(), V::String("null".into()))]))]))),
     SchemaKind::Map { values: vs, min_properties: mn, max_properties: mx } => {

@@ -434,6 +434,17 @@ fn cli_docs_match_cmd_specs_and_relative_links_exist() {
           | "cache-dir"
           | "insecure-http"
           | "dep"
+          | "secret"
+          | "require-tuf"
+          | "tuf-state"
+          | "tuf-targets-threshold"
+          | "tuf-timestamp"
+          | "tuf-snapshot"
+          | "tuf-targets"
+          | "target"
+          | "role-name"
+          | "key"
+          | "version"
       )
     }) {
       assert!(cli_md.contains(&format!("--{}", opt.long)), "cli.md missing `--{}` (from `{}`)", opt.long, spec.name);
@@ -2633,7 +2644,7 @@ fn polyglot_init_and_add_lang_across_all_worlds_and_languages() {
     ("python", "app.py", "polyglot"),
     ("ts", "src/plugin.ts", "polyglot"),
   ] {
-    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 19)] {
+    for (tpl, expected_wit_count) in [("wasm-plugin", 1usize), ("wasi-http", 3), ("wasi-cloud", 20)] {
       let proj_name = format!("init-{tpl}-{lang}");
       assert_eq!(
         scaf(dir.path(), CreateArgs { project: Some(proj_name.clone()), template: Some(tpl.into()), lang: Some(lang.into()), yes: true, ..Default::default() }),

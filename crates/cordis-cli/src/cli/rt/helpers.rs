@@ -311,6 +311,24 @@ pub(super) fn parse_variable_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item 
   }
   Ok(())
 }
+pub(super) fn parse_secret_specs<'a>(cmd: &str, raw_specs: impl Iterator<Item = &'a str>, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+  for raw in raw_specs {
+    let (k, v) = raw.split_once('=').ok_or_else(|| syn(cmd, format!("invalid `--secret` `{raw}`: expected `KEY=VALUE` or `KEY=@FILE`")))?;
+    let key = k.trim();
+    ensure(!key.is_empty(), || syn(cmd, format!("invalid `--secret` `{raw}`: key cannot be empty")))?;
+    let val = if let Some(file_path) = v.strip_prefix('@') {
+      let trimmed = file_path.trim();
+      ensure(!trimmed.is_empty(), || syn(cmd, format!("invalid `--secret` `{raw}`: file path after `@` cannot be empty")))?;
+      crate::read_bounded_string(std::path::Path::new(trimmed), crate::MAX_CONFIG_FILE_BYTES)
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+        .map_err(|e| CliError::Runtime(format!("read `--secret` value file `{trimmed}`: {e}")))?
+    } else {
+      v.to_owned()
+    };
+    out.push((key.to_owned(), val));
+  }
+  Ok(())
+}
 pub(crate) fn normalize_wasi_guest_path(path: &str) -> String {
   let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
   if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
@@ -438,6 +456,7 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.env_allow.extend(p.vals_iter("env-allow").map(str::to_owned));
   parse_wasi_dir_specs(cmd, p.vals_iter("dir"), &mut c.wasm_preopened_dirs)?;
   parse_variable_specs(cmd, p.vals_iter("variable"), &mut c.variables)?;
+  parse_secret_specs(cmd, p.vals_iter("secret"), &mut c.secrets)?;
   c.kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(c.kv_store);
   c.blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(c.blob_store);
   parse_sql_db_specs(cmd, p.vals_iter("sql-db"), &mut c.sql_databases)?;
@@ -457,6 +476,9 @@ pub(super) fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result
   c.provenance_min_finished_on_unix_secs = map_opt(p, cmd, "provenance-min-finished-on", c.provenance_min_finished_on_unix_secs, |cmd, raw| {
     raw.trim().parse::<u64>().map_err(|_| syn(cmd, format!("invalid timestamp `{raw}` for `--provenance-min-finished-on`")))
   })?;
+  c.require_tuf |= p.fl("require-tuf");
+  c.tuf_state = trim_opt("tuf-state", "`--tuf-state` requires a non-empty file path")?.or(c.tuf_state);
+  c.tuf_targets_threshold = map_opt(p, cmd, "tuf-targets-threshold", c.tuf_targets_threshold, |cmd, raw| posint(cmd, "tuf-targets-threshold", raw))?;
   c.config_overrides = p.merge_overrides(c.config_overrides, cmd)?;
   apply_bind_overrides(cmd, p, &mut c.config_overrides)?;
   Ok(c)

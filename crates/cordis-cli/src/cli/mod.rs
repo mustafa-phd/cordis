@@ -252,6 +252,7 @@ const PT: OptSpec = OptSpec::vl("port", None, "port", "Override server bind port
 const HS: OptSpec = OptSpec::new("host", None, OptKind::OptionalValue("host"), "Override server bind host (bare --host binds 0.0.0.0)");
 const LS: OptSpec = OptSpec::vl("listen", None, "addr", "Override server bind host:port");
 const VAR: OptSpec = OptSpec::ml("variable", None, "spec", "Set WASI Cloud variable (KEY=VALUE, KEY=@FILE, @FILE.json, @FILE.toml)");
+const SECRET: OptSpec = OptSpec::ml("secret", None, "spec", "Set WASI Cloud secret (KEY=VALUE or KEY=@FILE)");
 const KV: OptSpec = OptSpec::vl("kv-store", None, "path", "WASI Cloud KV store snapshot path");
 const BLOB: OptSpec = OptSpec::vl("blob-store", None, "path", "WASI Cloud blob store directory path (or `memory`)");
 const SQL_DB: OptSpec = OptSpec::ml("sql-db", None, "name", "Allow WASI SQL database name (repeatable)");
@@ -302,6 +303,13 @@ const PROV_BUILDER: OptSpec = OptSpec::ml("provenance-builder", None, "uri", "Al
 const PROV_BUILD_TYPE: OptSpec = OptSpec::ml("provenance-build-type", None, "uri", "Allowed SLSA provenance buildType URI (repeatable)");
 const PROV_MAX_AGE: OptSpec = OptSpec::vl("provenance-max-age", None, "secs", "Maximum allowed age in seconds for SLSA provenance metadata.finishedOn");
 const PROV_MIN_FINISHED_ON: OptSpec = OptSpec::vl("provenance-min-finished-on", None, "ts", "Minimum allowed UNIX timestamp for SLSA provenance metadata.finishedOn");
+const REQ_TUF: OptSpec = OptSpec::fl("require-tuf", None, "Require verified TUF Timestamp/Snapshot/Targets metadata freshness");
+const TUF_STATE: OptSpec = OptSpec::vl("tuf-state", None, "path", "Persisted TUF rollback state postcard path");
+const TUF_THRESHOLD: OptSpec = OptSpec::vl("tuf-targets-threshold", None, "n", "Minimum required distinct TUF Targets key signatures (default: 1)");
+const TUF_TIMESTAMP: OptSpec = OptSpec::vl("tuf-timestamp", None, "path", "Signed TUF Timestamp metadata postcard path");
+const TUF_SNAPSHOT: OptSpec = OptSpec::vl("tuf-snapshot", None, "path", "Signed TUF Snapshot metadata postcard path");
+const TUF_TARGETS: OptSpec = OptSpec::ml("tuf-targets", None, "path", "Signed TUF Targets metadata postcard path");
+const TUF_TARGET_PATH: OptSpec = OptSpec::vl("tuf-target-path", None, "path", "Expected target path inside TUF Targets metadata");
 const LEDGER_ORIGIN: OptSpec = OptSpec::vl("origin", None, "origin", "C2SP checkpoint origin line");
 const WITNESS_KEY: OptSpec = OptSpec::ml("witness-key", None, "path", "ML-DSA-65 witness secret key file for C2SP cosigning (repeatable)");
 const WITNESS_NAME: OptSpec = OptSpec::ml("witness-name", None, "name", "C2SP witness signer name matching --witness-key (repeatable)");
@@ -349,18 +357,18 @@ const ADD_O: &[OptSpec] = &[
   H,
 ];
 const RUN_O: &[OptSpec] = &[
-  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, DEP, WM, WI, EA, WASI_ENV, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP, OTLP_LOGS_EP,
-  OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP,
-  OCI_CACHE_DIR, H,
+  DM, RW, IP, LFL, LRT, LMF, PT, HS, LS, LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, DEP, WM, WI, EA, WASI_ENV, DIR, VAR, SECRET, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP,
+  OTLP_LOGS_EP, OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, REQ_TUF, TUF_STATE, TUF_THRESHOLD, LH, OCI_USER, PW_STDIN,
+  OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_CACHE_DIR, H,
 ];
 const DEV_O: &[OptSpec] = &[
-  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP, OTLP_METRICS_EP,
-  OTLP_LOGS_EP, OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, LH, H,
+  DB, HP, NH, SB, OP, CS, NCS, PT, SP, HS, LS, PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, DIR, VAR, SECRET, KV, BLOB, SQL_DB, OTLP_EP, OTLP_TRACES_EP,
+  OTLP_METRICS_EP, OTLP_LOGS_EP, OTLP_HDR, OTLP_SVC, OTLP_PRIV, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, REQ_TUF, TUF_STATE, TUF_THRESHOLD, LH, H,
 ];
 const KEYGEN_O: &[OptSpec] = &[
   OptSpec::vl("out-secret", Some('s'), "path", "Secret key output"),
   OptSpec::vl("out-public", Some('p'), "path", "Public key output"),
-  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational", "witness", "timestamp", "snapshot"]),
+  OptSpec::vl("role", None, "role", "Authorized key role").vals(&["wasm-plugin", "checkpoint", "root", "operational", "witness", "timestamp", "snapshot", "targets"]),
   OptSpec::vl("out-trust-store", None, "path", "Role-scoped postcard trust store output"),
   OptSpec::fl("encrypt", None, "Encrypt secret key at rest (Argon2id + ChaCha20-Poly1305)"),
   PW_STDIN,
@@ -374,7 +382,7 @@ const KEY_PUBLIC_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, OUT, KEY_FORCE, JS, H
 const KEY_PASSWD_O: &[OptSpec] = &[KEY, KEY_ENV, PW_STDIN, NEW_PW_STDIN, OUT, KEY_FORCE, JS, H];
 const KEY_O: &[OptSpec] = KEY_PASSWD_O;
 const TR_PK: OptSpec = OptSpec::vl("public-key", Some('p'), "path", "ML-DSA-65 public key or single-key trust store path");
-const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, timestamp, snapshot, operational, all)");
+const TR_ROLE: OptSpec = OptSpec::vl("role", None, "role", "Authorized key roles (root, checkpoint, wasm-plugin, witness, timestamp, snapshot, targets, operational, all)");
 const TR_NB: OptSpec = OptSpec::vl("not-before", None, "ts", "Key validity start (UNIX seconds)");
 const TR_KEXP: OptSpec = OptSpec::vl("key-expires-at", None, "ts", "Key validity expiry (UNIX seconds)");
 const TR_SIGNER: OptSpec = OptSpec::vl("signer-name", None, "name", "Canonical C2SP witness signer name");
@@ -392,6 +400,10 @@ const TR_REV: OptSpec = OptSpec::fl("revoke-old", None, "Permanently revoke prev
 const TR_UPD: OptSpec = OptSpec::vl("update", Some('u'), "path", "Signed trust store update postcard path");
 const TR_NOW: OptSpec = OptSpec::vl("now", None, "ts", "Override current UNIX timestamp for verification");
 const TR_FORCE: OptSpec = OptSpec::fl("force", Some('f'), "Overwrite existing trust store");
+const TR_VER: OptSpec = OptSpec::vl("version", None, "n", "Monotonic TUF metadata version (>= 1)");
+const TR_TARGET: OptSpec = OptSpec::ml("target", None, "spec", "Target artifact file (`FILE` or `TARGET_PATH=FILE`, repeatable)");
+const TR_ROLE_NAME: OptSpec = OptSpec::vl("role-name", None, "name", "TUF targets role name (default: targets)");
+const TR_SIGN_KEY: OptSpec = OptSpec::ml("key", None, "path", "ML-DSA-65 signing secret key file (repeatable for threshold)");
 const TRUST_INSPECT_O: &[OptSpec] = &[JS, H];
 const TRUST_INIT_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_FORCE, JS, H];
 const TRUST_ADD_O: &[OptSpec] = &[TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
@@ -401,9 +413,14 @@ const TRUST_APPLY_O: &[OptSpec] = &[TR_UPD, TR_NOW, JS, H];
 const TRUST_DELEGATE_ADD_O: &[OptSpec] = &[TR_NAME, TR_ROLE, TR_KID, TR_PATH, TR_HASH_PREFIX, TR_TERMINATING, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
 const TRUST_DELEGATE_REMOVE_O: &[OptSpec] = &[TR_NAME, TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
 const TRUST_DELEGATE_CLEAR_O: &[OptSpec] = &[TR_RK, KEY_ENV, PW_STDIN, TR_EXP, OUT, JS, H];
+const TRUST_SIGN_TARGETS_O: &[OptSpec] = &[TR_VER, TR_EXP, TR_ROLE_NAME, TR_TARGET, TR_SIGN_KEY, KEY_ENV, PW_STDIN, OUT, JS, H];
+const TRUST_SIGN_SNAPSHOT_O: &[OptSpec] = &[TR_VER, TR_EXP, TUF_TARGETS, TR_SIGN_KEY, KEY_ENV, PW_STDIN, OUT, JS, H];
+const TRUST_SIGN_TIMESTAMP_O: &[OptSpec] = &[TR_VER, TR_EXP, TUF_SNAPSHOT, TR_SIGN_KEY, KEY_ENV, PW_STDIN, OUT, JS, H];
+const TRUST_VERIFY_TUF_O: &[OptSpec] = &[TUF_TIMESTAMP, TUF_SNAPSHOT, TUF_TARGETS, TR_TARGET, TUF_STATE, TUF_THRESHOLD, TR_NOW, JS, H];
+const TRUST_INSPECT_TUF_O: &[OptSpec] = &[JS, H];
 const TRUST_O: &[OptSpec] = &[
   TR_PK, TR_ROLE, TR_NB, TR_KEXP, TR_SIGNER, TR_KID, TR_NAME, TR_PATH, TR_HASH_PREFIX, TR_TERMINATING, TR_RK, KEY_ENV, TR_NRK, TR_NRKE, PW_STDIN, TR_EXP, TR_KEEP, TR_REV, TR_UPD, TR_NOW, OUT,
-  TR_FORCE, JS, H,
+  TR_FORCE, TR_VER, TR_TARGET, TR_ROLE_NAME, TR_SIGN_KEY, TUF_TIMESTAMP, TUF_SNAPSHOT, TUF_TARGETS, TUF_STATE, TUF_THRESHOLD, JS, H,
 ];
 const MANIFEST_COMPILE_O: &[OptSpec] = &[OUT, H];
 const MANIFEST_READ_O: &[OptSpec] = &[JS, H];
@@ -413,14 +430,16 @@ const OCI_CA_CERT: OptSpec = OptSpec::vl("ca-cert", None, "path", "Custom CA cer
 const OCI_INSECURE_HTTP: OptSpec = OptSpec::fl("insecure-http", None, "Allow plain HTTP registry connections (local/dev only)");
 const OCI_ANNOTATION: OptSpec = OptSpec::ml("annotation", Some('a'), "key=val", "OCI manifest annotation (repeatable)");
 const OCI_CACHE_DIR: OptSpec = OptSpec::vl("cache-dir", None, "dir", "Local OCI digest cache directory");
-const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, JS, H];
-const OCI_PULL_O: &[OptSpec] =
-  &[OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H];
+const OCI_PUSH_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TUF_TIMESTAMP, TUF_SNAPSHOT, TUF_TARGETS, JS, H];
+const OCI_PULL_O: &[OptSpec] = &[
+  OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE, PROV_MIN_FINISHED_ON, REQ_TUF, TUF_STATE,
+  TUF_THRESHOLD, TUF_TIMESTAMP, TUF_SNAPSHOT, TUF_TARGETS, TUF_TARGET_PATH, OCI_CACHE_DIR, JS, H,
+];
 const OCI_LOGIN_O: &[OptSpec] = &[OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, JS, H];
 const OCI_LOGOUT_O: &[OptSpec] = &[JS, H];
 const OCI_O: &[OptSpec] = &[
   OUT, PNE, OCI_USER, PW_STDIN, OCI_TOKEN_ENV, OCI_CA_CERT, OCI_INSECURE_HTTP, OCI_ANNOTATION, MNF, SG, PROV_IN, TK, TS, UW, REQ_PROV, PROV_BUILDER, PROV_BUILD_TYPE, PROV_MAX_AGE,
-  PROV_MIN_FINISHED_ON, OCI_CACHE_DIR, JS, H,
+  PROV_MIN_FINISHED_ON, REQ_TUF, TUF_STATE, TUF_THRESHOLD, TUF_TIMESTAMP, TUF_SNAPSHOT, TUF_TARGETS, TUF_TARGET_PATH, OCI_CACHE_DIR, JS, H,
 ];
 pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSpec]> {
   match (cmd, sub) {
@@ -436,6 +455,11 @@ pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSp
     ("trust", "delegate-add") => Some(TRUST_DELEGATE_ADD_O),
     ("trust", "delegate-remove") => Some(TRUST_DELEGATE_REMOVE_O),
     ("trust", "delegate-clear") => Some(TRUST_DELEGATE_CLEAR_O),
+    ("trust", "sign-targets") => Some(TRUST_SIGN_TARGETS_O),
+    ("trust", "sign-snapshot") => Some(TRUST_SIGN_SNAPSHOT_O),
+    ("trust", "sign-timestamp") => Some(TRUST_SIGN_TIMESTAMP_O),
+    ("trust", "verify-tuf") => Some(TRUST_VERIFY_TUF_O),
+    ("trust", "inspect-tuf") => Some(TRUST_INSPECT_TUF_O),
     ("manifest", "compile") => Some(MANIFEST_COMPILE_O),
     ("manifest", "inspect" | "validate") => Some(MANIFEST_READ_O),
     ("oci", "push") => Some(OCI_PUSH_O),
@@ -503,9 +527,9 @@ pub const CMD_SPECS: &[CmdSpec] = &[
   cmd(
     "trust",
     &[],
-    &["inspect", "init", "add", "revoke", "rotate", "apply", "delegate-add", "delegate-remove", "delegate-clear"],
-    "cordis trust <inspect|init|add|revoke|rotate|apply|delegate-add|delegate-remove|delegate-clear> <store> [options]",
-    "Manage ML-DSA-65 trust stores",
+    &["inspect", "init", "add", "revoke", "rotate", "apply", "delegate-add", "delegate-remove", "delegate-clear", "sign-targets", "sign-snapshot", "sign-timestamp", "verify-tuf", "inspect-tuf"],
+    "cordis trust <inspect|init|add|revoke|rotate|apply|delegate-*|sign-targets|sign-snapshot|sign-timestamp|verify-tuf|inspect-tuf> <path> [options]",
+    "Manage ML-DSA-65 trust stores and TUF metadata",
     TRUST_O,
   ),
   cmd("wit", &[], &["export"], "cordis wit [export] [options]", "Export plugin WIT contract", &[OptSpec::vl("version", Some('v'), "ver", "WIT contract version"), WD, OUT, H]),

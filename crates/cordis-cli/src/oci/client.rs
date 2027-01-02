@@ -1,7 +1,8 @@
 use super::auth::{StoredCredentialTarget, erase_credentials, normalize_registry_server, resolve_stored_credentials, store_credentials};
 use super::{
   AuthChallenge, OCI_EMPTY_CONFIG_BYTES, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_MANIFEST_LAYER_MEDIA_TYPE, OCI_MANIFEST_MEDIA_TYPE, OCI_PROVENANCE_LAYER_MEDIA_TYPE, OCI_SIG_LAYER_MEDIA_TYPE,
-  OCI_WASM_LAYER_MEDIA_TYPE, OciReference, RegistryCredentials, parse_www_authenticate, sha256_digest, validate_sha256_digest,
+  OCI_TUF_SNAPSHOT_LAYER_MEDIA_TYPE, OCI_TUF_TARGETS_LAYER_MEDIA_TYPE, OCI_TUF_TIMESTAMP_LAYER_MEDIA_TYPE, OCI_WASM_LAYER_MEDIA_TYPE, OciReference, RegistryCredentials, parse_www_authenticate,
+  sha256_digest, validate_sha256_digest,
 };
 use crate::cli::{OciAction, OciLoginOptions, OciLogoutOptions, OciPullOptions, OciPushOptions};
 use crate::commands::CommandOutput;
@@ -15,7 +16,8 @@ use cordis_fs::{create_dir_all_nofollow, non_empty_parent, read_bounded_bytes, r
 use cordis_http::{Bytes, Http, HttpConfig, HttpResponse, HttpTlsConfig, RedirectMode, RequestBody};
 use cordis_package_wasm::manifest::sidecar_io::{decode_bundle_envelope, decode_optional_sidecar, find_wasm_sidecar_manifest};
 use cordis_package_wasm::{
-  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, SlsaProvenancePolicy, validate_wasm_component_header, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
+  DsseEnvelope, MAX_DSSE_ENVELOPE_BYTES, MAX_TUF_METADATA_BYTES, SlsaProvenancePolicy, TUF_SNAPSHOT_FILENAME, TUF_TARGETS_FILENAME, TUF_TIMESTAMP_FILENAME, TufMetadataBundle, TufMetadataState,
+  load_tuf_state, save_tuf_state_atomic, validate_wasm_component_header, verify_tuf_bundle_for_wasm_at, verify_wasm_slsa_provenance, wasm_provenance_sidecar_path, wasm_signature_sidecar_path,
 };
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -105,6 +107,7 @@ pub struct OciPullOutput {
   pub wasm_bytes: usize,
   pub cache_hits: usize,
   pub verified: bool,
+  pub tuf_verified: bool,
   pub sidecars: Vec<PathBuf>,
 }
 
@@ -667,6 +670,9 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
   let sig_opt = opts.sig_path.clone();
   let manifest_opt = opts.manifest_path.clone();
   let prov_opt = opts.provenance_path.clone();
+  let tuf_ts_opt = opts.tuf_timestamp_path.clone();
+  let tuf_snap_opt = opts.tuf_snapshot_path.clone();
+  let tuf_tgt_opt = opts.tuf_targets_path.clone();
   let base_for_read = base_dir.clone();
   struct PreparedLayer {
     media_type: &'static str,
@@ -713,6 +719,17 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
       if let Some(p) = prov_path {
         let b = read_bounded_bytes(&p, MAX_DSSE_ENVELOPE_BYTES).map_err(|e| format!("failed to read provenance `{}`: {e}", p.display()))?;
         push_sidecar(OCI_PROVENANCE_LAYER_MEDIA_TYPE, "provenance", b);
+      }
+      for (explicit, media_type, label) in [
+        (tuf_ts_opt.as_deref(), OCI_TUF_TIMESTAMP_LAYER_MEDIA_TYPE, "tuf-timestamp"),
+        (tuf_snap_opt.as_deref(), OCI_TUF_SNAPSHOT_LAYER_MEDIA_TYPE, "tuf-snapshot"),
+        (tuf_tgt_opt.as_deref(), OCI_TUF_TARGETS_LAYER_MEDIA_TYPE, "tuf-targets"),
+      ] {
+        if let Some(raw) = explicit {
+          let p = resolve_relative_path(&base_for_read, raw);
+          let b = read_bounded_bytes(&p, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read {label} `{}`: {e}", p.display()))?;
+          push_sidecar(media_type, label, b);
+        }
       }
       Ok(PreparedPush { wasm_digest, wasm_len, layers, sidecars })
     },
@@ -782,6 +799,9 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
   if provenance_policy.is_some() && trust_store.is_none() {
     return Err("SLSA provenance verification requires `--trust-key` or `--trust-store`".to_owned());
   }
+  if opts.require_tuf && trust_store.is_none() {
+    return Err("TUF freshness verification requires `--trust-key` or `--trust-store`".to_owned());
+  }
   if trust_store.is_none() && !opts.allow_unsigned_wasm {
     return Err(format!("refusing to pull unverified OCI artifact `{}` without `--trust-key` / `--trust-store` (pass `--allow-unsigned-wasm` to allow unsigned pulls in local/dev)", opts.reference));
   }
@@ -819,17 +839,26 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
       Sig,
       Manifest,
       Provenance,
+      TufTimestamp,
+      TufSnapshot,
+      TufTargets,
     }
     let mut wasm_layer: Option<&OciDescriptor> = None;
     let mut sig_layer: Option<&OciDescriptor> = None;
     let mut manifest_layer: Option<&OciDescriptor> = None;
     let mut prov_layer: Option<&OciDescriptor> = None;
+    let mut tuf_ts_layer: Option<&OciDescriptor> = None;
+    let mut tuf_snap_layer: Option<&OciDescriptor> = None;
+    let mut tuf_tgt_layer: Option<&OciDescriptor> = None;
     for layer in &layers {
       let slot = match layer.media_type.as_str() {
         OCI_WASM_LAYER_MEDIA_TYPE => Some(&mut wasm_layer),
         OCI_SIG_LAYER_MEDIA_TYPE => Some(&mut sig_layer),
         OCI_MANIFEST_LAYER_MEDIA_TYPE => Some(&mut manifest_layer),
         OCI_PROVENANCE_LAYER_MEDIA_TYPE => Some(&mut prov_layer),
+        OCI_TUF_TIMESTAMP_LAYER_MEDIA_TYPE => Some(&mut tuf_ts_layer),
+        OCI_TUF_SNAPSHOT_LAYER_MEDIA_TYPE => Some(&mut tuf_snap_layer),
+        OCI_TUF_TARGETS_LAYER_MEDIA_TYPE => Some(&mut tuf_tgt_layer),
         _ => None,
       };
       if let Some(slot) = slot {
@@ -841,9 +870,14 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
     }
     let wasm_layer = wasm_layer.ok_or_else(|| format!("OCI manifest `{manifest_digest}` contains no `{OCI_WASM_LAYER_MEDIA_TYPE}` layer"))?;
     let mut fetch_plan: Vec<(LayerKind, &str, u64, usize)> = vec![(LayerKind::Wasm, wasm_layer.digest.as_str(), wasm_layer.size, MAX_WASM_FILE_BYTES)];
-    for (kind, layer, max_bytes) in
-      [(LayerKind::Sig, sig_layer, MAX_SIGNATURE_FILE_BYTES), (LayerKind::Manifest, manifest_layer, MAX_MANIFEST_FILE_BYTES), (LayerKind::Provenance, prov_layer, MAX_DSSE_ENVELOPE_BYTES)]
-    {
+    for (kind, layer, max_bytes) in [
+      (LayerKind::Sig, sig_layer, MAX_SIGNATURE_FILE_BYTES),
+      (LayerKind::Manifest, manifest_layer, MAX_MANIFEST_FILE_BYTES),
+      (LayerKind::Provenance, prov_layer, MAX_DSSE_ENVELOPE_BYTES),
+      (LayerKind::TufTimestamp, tuf_ts_layer, MAX_TUF_METADATA_BYTES),
+      (LayerKind::TufSnapshot, tuf_snap_layer, MAX_TUF_METADATA_BYTES),
+      (LayerKind::TufTargets, tuf_tgt_layer, MAX_TUF_METADATA_BYTES),
+    ] {
       if let Some(layer) = layer {
         fetch_plan.push((kind, layer.digest.as_str(), layer.size, max_bytes));
       }
@@ -862,6 +896,9 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
     let mut sig_bytes: Option<Bytes> = None;
     let mut sidecar_manifest_bytes: Option<Bytes> = None;
     let mut prov_bytes: Option<Bytes> = None;
+    let mut tuf_ts_bytes: Option<Bytes> = None;
+    let mut tuf_snap_bytes: Option<Bytes> = None;
+    let mut tuf_tgt_bytes: Option<Bytes> = None;
     for (kind, bytes, hit) in fetched {
       cache_hits += usize::from(hit);
       match kind {
@@ -869,11 +906,26 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
         LayerKind::Sig => sig_bytes = Some(bytes),
         LayerKind::Manifest => sidecar_manifest_bytes = Some(bytes),
         LayerKind::Provenance => prov_bytes = Some(bytes),
+        LayerKind::TufTimestamp => tuf_ts_bytes = Some(bytes),
+        LayerKind::TufSnapshot => tuf_snap_bytes = Some(bytes),
+        LayerKind::TufTargets => tuf_tgt_bytes = Some(bytes),
       }
+    }
+    if let Some(ref p) = opts.tuf_timestamp_path {
+      let full = resolve_relative_path(&base_dir, p);
+      tuf_ts_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF timestamp `{}`: {e}", full.display()))?));
+    }
+    if let Some(ref p) = opts.tuf_snapshot_path {
+      let full = resolve_relative_path(&base_dir, p);
+      tuf_snap_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF snapshot `{}`: {e}", full.display()))?));
+    }
+    if let Some(ref p) = opts.tuf_targets_path {
+      let full = resolve_relative_path(&base_dir, p);
+      tuf_tgt_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF targets `{}`: {e}", full.display()))?));
     }
     validate_wasm_component_header(Some(&out_path), &wasm_bytes).map_err(|e| e.to_string())?;
 
-    let verified = if let Some(ref store) = trust_store {
+    let (verified, tuf_verified) = if let Some(ref store) = trust_store {
       let decoded_manifest = decode_optional_sidecar(Some(&oci_manifest_sidecar_path(&out_path)), sidecar_manifest_bytes.as_deref())?.map(|(_, m)| m);
       let envelope = decode_bundle_envelope(sig_bytes.as_deref(), decoded_manifest.as_ref())
         .map_err(|e| format!("failed to decode ML-DSA-65 signature from OCI artifact: {e}"))?
@@ -897,9 +949,36 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
       } else if provenance_policy.is_some() {
         return Err(format!("OCI artifact `{}` is missing required SLSA provenance layer (`{OCI_PROVENANCE_LAYER_MEDIA_TYPE}`)", opts.reference));
       }
-      true
+      let has_any_tuf = tuf_ts_bytes.is_some() || tuf_snap_bytes.is_some() || tuf_tgt_bytes.is_some();
+      let tuf_ok = if opts.require_tuf || has_any_tuf {
+        let (Some(ts), Some(snap), Some(tgt)) = (tuf_ts_bytes.as_deref(), tuf_snap_bytes.as_deref(), tuf_tgt_bytes.as_deref()) else {
+          return Err(format!("OCI artifact `{}` is missing required TUF metadata layers (timestamp, snapshot, targets)", opts.reference));
+        };
+        let state_path = opts.tuf_state.as_deref().map(|p| resolve_relative_path(&base_dir, p)).or_else(|| {
+          cache_root.as_deref().map(|root| {
+            let repo_key = cordis_integrity::blake3_hash(format!("{}/{}", reference.registry, reference.repository).as_bytes()).to_hex();
+            root.join("tuf").join(format!("{repo_key}.state.postcard"))
+          })
+        });
+        let mut tuf_state = match state_path.as_deref() {
+          Some(p) => load_tuf_state(p).map_err(|e| format!("failed to load TUF rollback state `{}`: {e}", p.display()))?,
+          None => TufMetadataState::new(),
+        };
+        let target_path = opts.tuf_target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| reference.default_wasm_filename());
+        let bundle = TufMetadataBundle::new(ts.to_vec(), snap.to_vec(), tgt.to_vec());
+        let now = cordis_integrity::current_unix_secs("run_oci_pull").map_err(|e| e.to_string())?;
+        verify_tuf_bundle_for_wasm_at(store, &mut tuf_state, &bundle, &target_path, &wasm_bytes, opts.tuf_targets_threshold.unwrap_or(1), now)
+          .map_err(|e| format!("TUF freshness verification failed for OCI artifact `{}`: {e}", opts.reference))?;
+        if let Some(ref p) = state_path {
+          save_tuf_state_atomic(p, &tuf_state).map_err(|e| format!("failed to persist TUF rollback state `{}`: {e}", p.display()))?;
+        }
+        true
+      } else {
+        false
+      };
+      (true, tuf_ok)
     } else {
-      false
+      (false, false)
     };
 
     let wasm_len = wasm_bytes.len();
@@ -924,13 +1003,33 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
             sidecars.push(p);
           }
         }
+        let parent_dir = non_empty_parent(&out_for_write).unwrap_or_else(|| Path::new("."));
+        for (bytes, fname, label) in
+          [(tuf_ts_bytes, TUF_TIMESTAMP_FILENAME, "pulled TUF timestamp"), (tuf_snap_bytes, TUF_SNAPSHOT_FILENAME, "pulled TUF snapshot"), (tuf_tgt_bytes, TUF_TARGETS_FILENAME, "pulled TUF targets")]
+        {
+          if let Some(bytes) = bytes {
+            let p = parent_dir.join(fname);
+            write_file_atomic(&p, &bytes, label)?;
+            sidecars.push(p);
+          }
+        }
         Ok(sidecars)
       },
       |e| format!("OCI output write task failed: {e}"),
     )
     .await?;
 
-    Ok(OciPullOutput { reference: opts.reference.clone(), digest: manifest_digest, wasm_path: out_path, wasm_digest: wasm_layer.digest.clone(), wasm_bytes: wasm_len, cache_hits, verified, sidecars })
+    Ok(OciPullOutput {
+      reference: opts.reference.clone(),
+      digest: manifest_digest,
+      wasm_path: out_path,
+      wasm_digest: wasm_layer.digest.clone(),
+      wasm_bytes: wasm_len,
+      cache_hits,
+      verified,
+      tuf_verified,
+      sidecars,
+    })
   }
   .await;
   client.dispose().await;

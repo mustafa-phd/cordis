@@ -1,14 +1,14 @@
 use crate::cli::{
-  TrustAction, TrustAddOptions, TrustApplyOptions, TrustDelegateAddOptions, TrustDelegateClearOptions, TrustDelegateRemoveOptions, TrustInitOptions, TrustInspectOptions, TrustRevokeOptions,
-  TrustRotateOptions,
+  TrustAction, TrustAddOptions, TrustApplyOptions, TrustDelegateAddOptions, TrustDelegateClearOptions, TrustDelegateRemoveOptions, TrustInitOptions, TrustInspectOptions, TrustInspectTufOptions,
+  TrustRevokeOptions, TrustRotateOptions, TrustSignSnapshotOptions, TrustSignTargetsOptions, TrustSignTimestampOptions, TrustVerifyTufOptions,
 };
 use crate::signing::{SecretKeySource, load_secret_key_with_password_stdin, resolve_secret_key_source};
-use crate::{DEFAULT_KEY_PASSWORD_ENV, NEW_KEY_PASSWORD_ENV, ensure, read_bounded_bytes};
+use crate::{DEFAULT_KEY_PASSWORD_ENV, MAX_WASM_FILE_BYTES, NEW_KEY_PASSWORD_ENV, ensure, read_bounded_bytes};
 use cordis_integrity::{
-  Blake3Hash, KeyRoles, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, PathDelegation, PostcardCodec as _, TrustStore, TrustStoreUpdate, Zeroizing, ser_blake3_hex, ser_blake3_hex_slice,
-  ser_opt_blake3_hex,
+  Blake3Hash, KeyRoles, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey, PathDelegation, PostcardCodec as _, SnapshotEntry, SnapshotMeta, TargetEntry, TargetsMeta, TimestampMeta, TrustStore,
+  TrustStoreUpdate, TufMetadataState, Zeroizing, blake3_hash, ser_blake3_hex, ser_blake3_hex_slice, ser_opt_blake3_hex,
 };
-use cordis_package_wasm::parse_blake3_hex;
+use cordis_package_wasm::{MAX_TUF_METADATA_BYTES, load_tuf_state, parse_blake3_hex, save_tuf_state_atomic};
 use serde::Serialize;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub(crate) fn now_unix_secs(at_method: &'static str) -> Result<u64, String> {
 }
 
 fn role_names(roles: KeyRoles) -> Vec<String> {
-  let mut out = Vec::with_capacity(6);
+  let mut out = Vec::with_capacity(7);
   for (flag, name) in [
     (KeyRoles::ROOT, "ROOT"),
     (KeyRoles::CHECKPOINT, "CHECKPOINT"),
@@ -28,6 +28,7 @@ fn role_names(roles: KeyRoles) -> Vec<String> {
     (KeyRoles::WITNESS, "WITNESS"),
     (KeyRoles::TIMESTAMP, "TIMESTAMP"),
     (KeyRoles::SNAPSHOT, "SNAPSHOT"),
+    (KeyRoles::TARGETS, "TARGETS"),
   ] {
     if roles.contains(flag) {
       out.push(name.to_owned());
@@ -50,9 +51,10 @@ pub fn parse_key_roles(raw: &str) -> Result<KeyRoles, String> {
       "witness" => KeyRoles::WITNESS,
       "timestamp" => KeyRoles::TIMESTAMP,
       "snapshot" => KeyRoles::SNAPSHOT,
+      "targets" => KeyRoles::TARGETS,
       "operational" => KeyRoles::OPERATIONAL,
       "all" => KeyRoles::ALL,
-      other => return Err(format!("unsupported trust key role `{other}` (expected one of: root, checkpoint, wasm-plugin, witness, timestamp, snapshot, operational, all)")),
+      other => return Err(format!("unsupported trust key role `{other}` (expected one of: root, checkpoint, wasm-plugin, witness, timestamp, snapshot, targets, operational, all)")),
     };
     roles |= flag;
   }
@@ -256,12 +258,105 @@ impl fmt::Display for TrustApplyOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustSignTufOutput {
+  pub role: String,
+  pub out_path: PathBuf,
+  pub version: u64,
+  pub expires_at: u64,
+  pub entries: usize,
+  #[serde(serialize_with = "ser_blake3_hex_slice")]
+  pub signer_key_ids: Vec<Blake3Hash>,
+  #[serde(serialize_with = "ser_blake3_hex")]
+  pub metadata_blake3: Blake3Hash,
+}
+
+impl fmt::Display for TrustSignTufOutput {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let signers: Vec<String> = self.signer_key_ids.iter().map(Blake3Hash::to_hex).collect();
+    write!(
+      f,
+      "Signed TUF {} metadata\nOutput     : {}\nVersion    : {}\nExpires at : {}\nEntries    : {}\nSigners    : {}\nBLAKE3     : {}",
+      self.role,
+      self.out_path.display(),
+      self.version,
+      self.expires_at,
+      self.entries,
+      signers.join(", "),
+      self.metadata_blake3.to_hex()
+    )
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustVerifyTufOutput {
+  pub store_path: PathBuf,
+  pub timestamp_version: u64,
+  pub snapshot_version: u64,
+  pub targets_version: Option<u64>,
+  pub targets_verified: usize,
+  pub state_path: Option<PathBuf>,
+  pub verified: bool,
+}
+
+impl fmt::Display for TrustVerifyTufOutput {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "Verified TUF metadata\nStore      : {}\nTimestamp  : v{}\nSnapshot   : v{}", self.store_path.display(), self.timestamp_version, self.snapshot_version)?;
+    if let Some(tv) = self.targets_version {
+      write!(f, "\nTargets    : v{} ({} artifact(s) verified)", tv, self.targets_verified)?;
+    }
+    if let Some(ref sp) = self.state_path {
+      write!(f, "\nState      : {}", sp.display())?;
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustInspectTufOutput {
+  pub path: PathBuf,
+  pub kind: String,
+  pub version: Option<u64>,
+  pub expires_at: Option<u64>,
+  pub role: Option<String>,
+  #[serde(serialize_with = "ser_blake3_hex_slice")]
+  pub signer_key_ids: Vec<Blake3Hash>,
+  pub entries: Vec<String>,
+}
+
+impl fmt::Display for TrustInspectTufOutput {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "TUF File   : {}\nKind       : {}", self.path.display(), self.kind)?;
+    if let Some(ref role) = self.role {
+      write!(f, "\nRole       : {role}")?;
+    }
+    if let Some(v) = self.version {
+      write!(f, "\nVersion    : {v}")?;
+    }
+    if let Some(exp) = self.expires_at {
+      write!(f, "\nExpires at : {exp}")?;
+    }
+    if !self.signer_key_ids.is_empty() {
+      let signers: Vec<String> = self.signer_key_ids.iter().map(Blake3Hash::to_hex).collect();
+      write!(f, "\nSigners    : {}", signers.join(", "))?;
+    }
+    write!(f, "\nEntries    : {}", self.entries.len())?;
+    for entry in &self.entries {
+      write!(f, "\n  - {entry}")?;
+    }
+    Ok(())
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum TrustCommandOutput {
   Inspect(TrustInspectOutput),
   Init(TrustInitOutput),
   Update(TrustUpdateOutput),
   Apply(TrustApplyOutput),
+  SignTuf(TrustSignTufOutput),
+  VerifyTuf(TrustVerifyTufOutput),
+  InspectTuf(TrustInspectTufOutput),
 }
 
 impl fmt::Display for TrustCommandOutput {
@@ -271,6 +366,9 @@ impl fmt::Display for TrustCommandOutput {
       Self::Init(v) => fmt::Display::fmt(v, f),
       Self::Update(v) => fmt::Display::fmt(v, f),
       Self::Apply(v) => fmt::Display::fmt(v, f),
+      Self::SignTuf(v) => fmt::Display::fmt(v, f),
+      Self::VerifyTuf(v) => fmt::Display::fmt(v, f),
+      Self::InspectTuf(v) => fmt::Display::fmt(v, f),
     }
   }
 }
@@ -562,6 +660,201 @@ pub fn run_trust_apply(o: &TrustApplyOptions) -> Result<TrustApplyOutput, String
   Ok(TrustApplyOutput { store_path, update_path, previous_version, version: store.version(), signer_key_id, counter_signer_key_id, active_keys: store.len(), revoked_keys: store.revoked_len() })
 }
 
+fn parse_target_spec(raw: &str) -> Result<(String, PathBuf), String> {
+  if let Some((tp, fp)) = raw.split_once('=') {
+    let tp = tp.trim();
+    let fp = fp.trim();
+    ensure(!tp.is_empty() && !fp.is_empty(), || format!("invalid `--target` `{raw}`: expected `FILE` or `TARGET_PATH=FILE`"))?;
+    Ok((tp.to_owned(), PathBuf::from(fp)))
+  } else {
+    let fp = PathBuf::from(raw.trim());
+    let name = fp.file_name().and_then(|n| n.to_str()).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| format!("invalid `--target` `{raw}`: cannot derive target filename"))?;
+    Ok((name.to_owned(), fp))
+  }
+}
+
+pub fn run_trust_sign_targets(o: &TrustSignTargetsOptions) -> Result<TrustSignTufOutput, String> {
+  let store = load_store_file(Path::new(&o.store_path))?;
+  let mut entries = Vec::with_capacity(o.targets.len());
+  for raw in &o.targets {
+    let (target_path, file_path) = parse_target_spec(raw)?;
+    let bytes = read_bounded_bytes(&file_path, MAX_WASM_FILE_BYTES).map_err(|e| format!("read target `{}`: {e}", file_path.display()))?;
+    entries.push(TargetEntry::for_bytes(target_path, &bytes).map_err(|e| format!("build TUF target entry: {e}"))?);
+  }
+  let meta = TargetsMeta::new_for_role(&o.role_name, o.version, o.expires_at, entries).map_err(|e| format!("build TUF targets metadata: {e}"))?;
+  let mut secret_keys = Vec::new();
+  if let Some(ref env_var) = o.key_env {
+    let src = resolve_secret_key_source(None, Some(env_var.as_str()))?;
+    secret_keys.push(load_secret_key_with_password_stdin(&src, o.password_stdin)?);
+  } else {
+    for kp in &o.signing_keys {
+      let src = resolve_secret_key_source(Some(kp.as_str()), None)?;
+      secret_keys.push(load_secret_key_with_password_stdin(&src, o.password_stdin)?);
+    }
+  }
+  let now_secs = crate::now_epoch_ms() / 1000;
+  let mut sk_refs = Vec::with_capacity(secret_keys.len());
+  for sk in &secret_keys {
+    let kid = sk.key_id();
+    store.resolve_key_for_role_at(&kid, KeyRoles::TARGETS, now_secs).map_err(|e| format!("signing key {} is not authorized for TARGETS role in {}: {e}", kid.to_hex(), o.store_path))?;
+    sk_refs.push(sk);
+  }
+  let signed = TargetsMeta::sign_multi(&sk_refs, meta).map_err(|e| format!("sign TUF targets metadata: {e}"))?;
+  let bytes = signed.to_postcard().map_err(|e| format!("encode TUF targets metadata: {e}"))?;
+  let out_path = PathBuf::from(&o.out_path);
+  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF targets metadata", true)?;
+  Ok(TrustSignTufOutput {
+    role: signed.body.role,
+    out_path,
+    version: signed.body.version,
+    expires_at: signed.body.expires_at,
+    entries: signed.body.targets.len(),
+    signer_key_ids: signed.signatures.iter().map(|s| s.key_id).collect(),
+    metadata_blake3: blake3_hash(&bytes),
+  })
+}
+
+pub fn run_trust_sign_snapshot(o: &TrustSignSnapshotOptions) -> Result<TrustSignTufOutput, String> {
+  let store = load_store_file(Path::new(&o.store_path))?;
+  let mut entries = Vec::with_capacity(o.targets_files.len());
+  for tf in &o.targets_files {
+    let p = Path::new(tf);
+    let raw = read_bounded_bytes(p, MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF targets metadata `{}`: {e}", p.display()))?;
+    let signed_targets = TargetsMeta::from_postcard(&raw).map_err(|e| format!("invalid TUF targets metadata `{}`: {e}", p.display()))?;
+    let entry = SnapshotEntry::new(signed_targets.body.role, signed_targets.body.version, Some(raw.len() as u64), Some(blake3_hash(&raw))).map_err(|e| format!("build TUF snapshot entry: {e}"))?;
+    entries.push(entry);
+  }
+  let meta = SnapshotMeta::new(o.version, o.expires_at, entries).map_err(|e| format!("build TUF snapshot metadata: {e}"))?;
+  let src = resolve_secret_key_source(o.signing_key_path.as_deref(), o.key_env.as_deref())?;
+  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
+  let kid = sk.key_id();
+  let now_secs = crate::now_epoch_ms() / 1000;
+  store.resolve_key_for_role_at(&kid, KeyRoles::SNAPSHOT, now_secs).map_err(|e| format!("signing key {} is not authorized for SNAPSHOT role in {}: {e}", kid.to_hex(), o.store_path))?;
+  let signed = SnapshotMeta::sign(&sk, meta).map_err(|e| format!("sign TUF snapshot metadata: {e}"))?;
+  let bytes = signed.to_postcard().map_err(|e| format!("encode TUF snapshot metadata: {e}"))?;
+  let out_path = PathBuf::from(&o.out_path);
+  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF snapshot metadata", true)?;
+  Ok(TrustSignTufOutput {
+    role: "snapshot".to_owned(),
+    out_path,
+    version: signed.body.version,
+    expires_at: signed.body.expires_at,
+    entries: signed.body.entries.len(),
+    signer_key_ids: vec![kid],
+    metadata_blake3: blake3_hash(&bytes),
+  })
+}
+
+pub fn run_trust_sign_timestamp(o: &TrustSignTimestampOptions) -> Result<TrustSignTufOutput, String> {
+  let store = load_store_file(Path::new(&o.store_path))?;
+  let snap_path = Path::new(&o.snapshot_path);
+  let snap_bytes = read_bounded_bytes(snap_path, MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF snapshot metadata `{}`: {e}", snap_path.display()))?;
+  let signed_snap = SnapshotMeta::from_postcard(&snap_bytes).map_err(|e| format!("invalid TUF snapshot metadata `{}`: {e}", snap_path.display()))?;
+  let meta = TimestampMeta::for_snapshot_bytes(o.version, o.expires_at, signed_snap.body.version, &snap_bytes);
+  let src = resolve_secret_key_source(o.signing_key_path.as_deref(), o.key_env.as_deref())?;
+  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
+  let kid = sk.key_id();
+  let now_secs = crate::now_epoch_ms() / 1000;
+  store.resolve_key_for_role_at(&kid, KeyRoles::TIMESTAMP, now_secs).map_err(|e| format!("signing key {} is not authorized for TIMESTAMP role in {}: {e}", kid.to_hex(), o.store_path))?;
+  let signed = TimestampMeta::sign(&sk, meta).map_err(|e| format!("sign TUF timestamp metadata: {e}"))?;
+  let bytes = signed.to_postcard().map_err(|e| format!("encode TUF timestamp metadata: {e}"))?;
+  let out_path = PathBuf::from(&o.out_path);
+  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF timestamp metadata", true)?;
+  Ok(TrustSignTufOutput {
+    role: "timestamp".to_owned(),
+    out_path,
+    version: signed.body.version,
+    expires_at: signed.body.expires_at,
+    entries: 1,
+    signer_key_ids: vec![kid],
+    metadata_blake3: blake3_hash(&bytes),
+  })
+}
+
+pub fn run_trust_verify_tuf(o: &TrustVerifyTufOptions) -> Result<TrustVerifyTufOutput, String> {
+  let store_path = PathBuf::from(&o.store_path);
+  let store = load_store_file(&store_path)?;
+  let ts_bytes = read_bounded_bytes(Path::new(&o.timestamp_path), MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF timestamp `{}`: {e}", o.timestamp_path))?;
+  let snap_bytes = read_bounded_bytes(Path::new(&o.snapshot_path), MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF snapshot `{}`: {e}", o.snapshot_path))?;
+  let now = match o.now {
+    Some(ts) => ts,
+    None => now_unix_secs("verify_tuf_at")?,
+  };
+  let state_path = o.state_path.as_deref().map(PathBuf::from);
+  let mut state = match state_path.as_deref() {
+    Some(p) => load_tuf_state(p).map_err(|e| format!("load TUF state `{}`: {e}", p.display()))?,
+    None => TufMetadataState::new(),
+  };
+  let (ts_ver, snap_ver, targets_ver, targets_verified) = if let Some(ref targets_path) = o.targets_path {
+    let tgt_bytes = read_bounded_bytes(Path::new(targets_path), MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF targets `{targets_path}`: {e}"))?;
+    let mut candidate = state.clone();
+    let (vsnap, vtargets) = candidate.verify_and_advance_with_targets_at(&store, &ts_bytes, &snap_bytes, &tgt_bytes, o.targets_threshold, now).map_err(|e| format!("TUF verification failed: {e}"))?;
+    for raw in &o.target_files {
+      let (target_path, file_path) = parse_target_spec(raw)?;
+      let bytes = read_bounded_bytes(&file_path, MAX_WASM_FILE_BYTES).map_err(|e| format!("read target `{}`: {e}", file_path.display()))?;
+      vtargets.verify_target_bytes(&target_path, &bytes).map_err(|e| format!("TUF target verification failed for `{target_path}`: {e}"))?;
+    }
+    state = candidate;
+    (vsnap.timestamp().version, vsnap.snapshot_version(), Some(vtargets.version()), o.target_files.len())
+  } else {
+    ensure(o.target_files.is_empty(), || "`--target` requires `--tuf-targets <targets.postcard>`".to_owned())?;
+    let vsnap = state.verify_and_advance_at(&store, &ts_bytes, &snap_bytes, now).map_err(|e| format!("TUF verification failed: {e}"))?;
+    (vsnap.timestamp().version, vsnap.snapshot_version(), None, 0)
+  };
+  if let Some(ref p) = state_path {
+    save_tuf_state_atomic(p, &state).map_err(|e| format!("save TUF state `{}`: {e}", p.display()))?;
+  }
+  Ok(TrustVerifyTufOutput { store_path, timestamp_version: ts_ver, snapshot_version: snap_ver, targets_version: targets_ver, targets_verified, state_path, verified: true })
+}
+
+pub fn run_trust_inspect_tuf(o: &TrustInspectTufOptions) -> Result<TrustInspectTufOutput, String> {
+  let path = PathBuf::from(&o.path);
+  let bytes = read_bounded_bytes(&path, MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF file `{}`: {e}", path.display()))?;
+  if let Ok(ts) = TimestampMeta::from_postcard(&bytes) {
+    return Ok(TrustInspectTufOutput {
+      path,
+      kind: "timestamp".to_owned(),
+      version: Some(ts.body.version),
+      expires_at: Some(ts.body.expires_at),
+      role: Some("timestamp".to_owned()),
+      signer_key_ids: vec![ts.key_id],
+      entries: vec![format!("snapshot v{} len={} blake3={}", ts.body.snapshot_version, ts.body.snapshot_length, ts.body.snapshot_blake3.to_hex())],
+    });
+  }
+  if let Ok(snap) = SnapshotMeta::from_postcard(&bytes) {
+    let entries = snap.body.entries.iter().map(|e| format!("{} v{} len={:?} blake3={}", e.target_role, e.version, e.length, e.blake3.map_or_else(|| "none".to_owned(), |h| h.to_hex()))).collect();
+    return Ok(TrustInspectTufOutput {
+      path,
+      kind: "snapshot".to_owned(),
+      version: Some(snap.body.version),
+      expires_at: Some(snap.body.expires_at),
+      role: Some("snapshot".to_owned()),
+      signer_key_ids: vec![snap.key_id],
+      entries,
+    });
+  }
+  if let Ok(tgt) = TargetsMeta::from_postcard(&bytes) {
+    let entries = tgt.body.targets.iter().map(|t| format!("{} len={} blake3={}", t.path, t.length, t.blake3.to_hex())).collect();
+    return Ok(TrustInspectTufOutput {
+      path,
+      kind: "targets".to_owned(),
+      version: Some(tgt.body.version),
+      expires_at: Some(tgt.body.expires_at),
+      role: Some(tgt.body.role),
+      signer_key_ids: tgt.signatures.iter().map(|s| s.key_id).collect(),
+      entries,
+    });
+  }
+  if let Ok(state) = TufMetadataState::from_postcard(&bytes) {
+    let mut entries = vec![format!("timestamp_version={}", state.timestamp_version), format!("snapshot_version={}", state.snapshot_version)];
+    for (role, ver) in &state.target_role_versions {
+      entries.push(format!("role:{role} v{ver}"));
+    }
+    return Ok(TrustInspectTufOutput { path, kind: "state".to_owned(), version: None, expires_at: None, role: None, signer_key_ids: Vec::new(), entries });
+  }
+  Err(format!("file `{}` is not a valid TUF Timestamp, Snapshot, Targets, or State postcard file", path.display()))
+}
+
 pub fn run_trust(action: &TrustAction) -> Result<TrustCommandOutput, String> {
   match action {
     TrustAction::Inspect(o) => run_trust_inspect(o).map(TrustCommandOutput::Inspect),
@@ -573,5 +866,10 @@ pub fn run_trust(action: &TrustAction) -> Result<TrustCommandOutput, String> {
     TrustAction::DelegateAdd(o) => run_trust_delegate_add(o).map(TrustCommandOutput::Update),
     TrustAction::DelegateRemove(o) => run_trust_delegate_remove(o).map(TrustCommandOutput::Update),
     TrustAction::DelegateClear(o) => run_trust_delegate_clear(o).map(TrustCommandOutput::Update),
+    TrustAction::SignTargets(o) => run_trust_sign_targets(o).map(TrustCommandOutput::SignTuf),
+    TrustAction::SignSnapshot(o) => run_trust_sign_snapshot(o).map(TrustCommandOutput::SignTuf),
+    TrustAction::SignTimestamp(o) => run_trust_sign_timestamp(o).map(TrustCommandOutput::SignTuf),
+    TrustAction::VerifyTuf(o) => run_trust_verify_tuf(o).map(TrustCommandOutput::VerifyTuf),
+    TrustAction::InspectTuf(o) => run_trust_inspect_tuf(o).map(TrustCommandOutput::InspectTuf),
   }
 }

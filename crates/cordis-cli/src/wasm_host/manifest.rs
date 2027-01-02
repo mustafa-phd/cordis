@@ -324,6 +324,8 @@ fn builtin_schemas() -> &'static [SchemaType; 2] {
         SchemaField::new("allowed_provides", F::StrOrArr, false, Some("Allowed Cordis services provided by the WASM plugin")),
         SchemaField::new("allowed_messaging_topics", F::StrOrArr, false, Some("Allowed WASI messaging topic patterns for the WASM plugin")),
         SchemaField::new("allowed_sql_databases", F::StrOrArr, false, Some("Allowed WASI SQL databases for the WASM plugin")),
+        SchemaField::new("allowed_secrets", F::StrOrArr, false, Some("Allowed wasmcloud:secrets keys for the WASM plugin")),
+        SchemaField::new("allowed_secret_reveals", F::StrOrArr, false, Some("Allowed wasmcloud:secrets keys permitted to be revealed by the WASM plugin")),
         SchemaField::new("messaging_topics", F::StrObjOrArr, false, Some("Declarative WASI messaging topic subscriptions")),
         SchemaField::new("messaging_queue_group", F::Str, false, Some("Default WASI messaging queue group for subscriptions")),
         SchemaField::new("routes", F::StrObjOrArr, false, Some("Declarative WASI HTTP routes")),
@@ -446,6 +448,8 @@ pub(super) fn resolve_decl_wasm_manifest_with_sidecar(
       ("allowed_provides", &["allowed_provides", "allowedProvides"], &mut m.allowed_provides),
       ("allowed_messaging_topics", &["allowed_messaging_topics", "allowedMessagingTopics"], &mut m.allowed_messaging_topics),
       ("allowed_sql_databases", &["allowed_sql_databases", "allowedSqlDatabases"], &mut m.allowed_sql_databases),
+      ("allowed_secrets", &["allowed_secrets", "allowedSecrets"], &mut m.allowed_secrets),
+      ("allowed_secret_reveals", &["allowed_secret_reveals", "allowedSecretReveals"], &mut m.allowed_secret_reveals),
     ] {
       obj_get_any(o, keys).map_or(Ok(()), |v| apply_set(k, parse_str_or_vec_set(v).map_err(|e| merr(spec, e))?, dst))?;
     }

@@ -224,6 +224,26 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
     ("trust", "delegate-clear") => {
       Some(("Clear all TUF path delegation rules from a trust store (directly on v0 or via signed root update)", "cordis trust delegate-clear <store> [--root-key <sk>] [--out <update>]".into()))
     }
+    ("trust", "sign-targets") => Some((
+      "Sign TUF Targets metadata for one or more artifact files",
+      "cordis trust sign-targets <store> --version <n> --expires-at <ts> --target <[path=]file>... (--key <sk>... | --key-env [var]) --out <targets.postcard> [--role-name <name>] [--json]".into(),
+    )),
+    ("trust", "sign-snapshot") => Some((
+      "Sign TUF Snapshot metadata referencing one or more signed Targets metadata files",
+      "cordis trust sign-snapshot <store> --version <n> --expires-at <ts> --tuf-targets <targets.postcard>... (--key <sk> | --key-env [var]) --out <snapshot.postcard> [--json]".into(),
+    )),
+    ("trust", "sign-timestamp") => Some((
+      "Sign TUF Timestamp metadata referencing a signed Snapshot metadata file",
+      "cordis trust sign-timestamp <store> --version <n> --expires-at <ts> --tuf-snapshot <snapshot.postcard> (--key <sk> | --key-env [var]) --out <timestamp.postcard> [--json]".into(),
+    )),
+    ("trust", "verify-tuf") => Some((
+      "Verify TUF Timestamp, Snapshot, and optional Targets metadata against a trust store with rollback tracking",
+      "cordis trust verify-tuf <store> --tuf-timestamp <ts> --tuf-snapshot <snap> [--tuf-targets <targets>] [--target <path=file>...] [--tuf-state <state>] [--tuf-targets-threshold <n>] [--now <ts>] [--json]".into(),
+    )),
+    ("trust", "inspect-tuf") => Some((
+      "Inspect a signed TUF Timestamp, Snapshot, Targets, or persisted TUF state postcard file",
+      "cordis trust inspect-tuf <path> [--json]".into(),
+    )),
     ("manifest", "compile") => Some(("Compile a JSON, YAML, or compiled postcard WASM manifest into postcard binary format", "cordis manifest compile <path> [--out <path>]".into())),
     ("manifest", "inspect") => Some(("Inspect a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest inspect <path> [--json]".into())),
     ("manifest", "validate") => Some(("Validate a JSON, YAML, or compiled postcard WASM manifest", "cordis manifest validate <path> [--json]".into())),

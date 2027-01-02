@@ -114,6 +114,7 @@ pub enum KeygenRole {
   Witness,
   Timestamp,
   Snapshot,
+  Targets,
 }
 impl_cli_enum!(
   KeygenRole,
@@ -125,7 +126,8 @@ impl_cli_enum!(
     (Root, "root", ["root"]),
     (Witness, "witness", ["witness"]),
     (Timestamp, "timestamp", ["timestamp"]),
-    (Snapshot, "snapshot", ["snapshot"])
+    (Snapshot, "snapshot", ["snapshot"]),
+    (Targets, "targets", ["targets"])
   ]
 );
 #[derive(Debug, Clone, PartialEq)]
@@ -151,10 +153,14 @@ pub struct RunWasmOptions {
   pub provenance_build_types: Vec<String>,
   pub provenance_max_age_secs: Option<u64>,
   pub provenance_min_finished_on_unix_secs: Option<u64>,
+  pub require_tuf: bool,
+  pub tuf_state: Option<String>,
+  pub tuf_targets_threshold: Option<usize>,
   pub listen: Option<String>,
   pub host: Option<String>,
   pub port: Option<u16>,
   pub variables: Vec<(String, String)>,
+  pub secrets: Vec<(String, String)>,
   pub kv_store: Option<String>,
   pub blob_store: Option<String>,
   pub sql_databases: Vec<String>,
@@ -438,6 +444,60 @@ pub struct TrustDelegateClearOptions {
   pub json: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSignTargetsOptions {
+  pub store_path: String,
+  pub version: u64,
+  pub expires_at: u64,
+  pub role_name: String,
+  pub targets: Vec<String>,
+  pub signing_keys: Vec<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub out_path: String,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSignSnapshotOptions {
+  pub store_path: String,
+  pub version: u64,
+  pub expires_at: u64,
+  pub targets_files: Vec<String>,
+  pub signing_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub out_path: String,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSignTimestampOptions {
+  pub store_path: String,
+  pub version: u64,
+  pub expires_at: u64,
+  pub snapshot_path: String,
+  pub signing_key_path: Option<String>,
+  pub key_env: Option<String>,
+  pub password_stdin: bool,
+  pub out_path: String,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustVerifyTufOptions {
+  pub store_path: String,
+  pub timestamp_path: String,
+  pub snapshot_path: String,
+  pub targets_path: Option<String>,
+  pub target_files: Vec<String>,
+  pub state_path: Option<String>,
+  pub targets_threshold: usize,
+  pub now: Option<u64>,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustInspectTufOptions {
+  pub path: String,
+  pub json: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustAction {
   Inspect(TrustInspectOptions),
   Init(TrustInitOptions),
@@ -448,6 +508,11 @@ pub enum TrustAction {
   DelegateAdd(TrustDelegateAddOptions),
   DelegateRemove(TrustDelegateRemoveOptions),
   DelegateClear(TrustDelegateClearOptions),
+  SignTargets(TrustSignTargetsOptions),
+  SignSnapshot(TrustSignSnapshotOptions),
+  SignTimestamp(TrustSignTimestampOptions),
+  VerifyTuf(TrustVerifyTufOptions),
+  InspectTuf(TrustInspectTufOptions),
 }
 impl TrustAction {
   pub const fn json(&self) -> bool {
@@ -461,6 +526,11 @@ impl TrustAction {
       Self::DelegateAdd(o) => o.json,
       Self::DelegateRemove(o) => o.json,
       Self::DelegateClear(o) => o.json,
+      Self::SignTargets(o) => o.json,
+      Self::SignSnapshot(o) => o.json,
+      Self::SignTimestamp(o) => o.json,
+      Self::VerifyTuf(o) => o.json,
+      Self::InspectTuf(o) => o.json,
     }
   }
 }
@@ -553,6 +623,9 @@ pub struct OciPushOptions {
   pub manifest_path: Option<String>,
   pub sig_path: Option<String>,
   pub provenance_path: Option<String>,
+  pub tuf_timestamp_path: Option<String>,
+  pub tuf_snapshot_path: Option<String>,
+  pub tuf_targets_path: Option<String>,
   pub annotations: Vec<(String, String)>,
   pub username: Option<String>,
   pub password_stdin: bool,
@@ -573,6 +646,13 @@ pub struct OciPullOptions {
   pub provenance_build_types: Vec<String>,
   pub provenance_max_age_secs: Option<u64>,
   pub provenance_min_finished_on_unix_secs: Option<u64>,
+  pub require_tuf: bool,
+  pub tuf_state: Option<String>,
+  pub tuf_targets_threshold: Option<usize>,
+  pub tuf_timestamp_path: Option<String>,
+  pub tuf_snapshot_path: Option<String>,
+  pub tuf_targets_path: Option<String>,
+  pub tuf_target_path: Option<String>,
   pub username: Option<String>,
   pub password_stdin: bool,
   pub token_env: Option<String>,
@@ -756,9 +836,9 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         let is_oci = is_oci_target_ref(&wasm_path);
         const RUN_WASM_ALLOWED: &[&str] = &[
           "wasm-profile", "wasm-manifest", "dep", "env-allow", "env", "dir", "trust-key", "trust-store", "allow-unsigned-wasm", "require-provenance", "provenance-builder", "provenance-build-type",
-          "provenance-max-age", "provenance-min-finished-on", "listen", "host", "port", "variable", "kv-store", "blob-store", "sql-db", "otlp-endpoint", "otlp-traces-endpoint",
-          "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "username", "password-stdin", "token-env", "ca-cert",
-          "insecure-http", "cache-dir", "help",
+          "provenance-max-age", "provenance-min-finished-on", "require-tuf", "tuf-state", "tuf-targets-threshold", "listen", "host", "port", "variable", "secret", "kv-store", "blob-store", "sql-db",
+          "otlp-endpoint", "otlp-traces-endpoint", "otlp-metrics-endpoint", "otlp-logs-endpoint", "otlp-header", "otlp-service-name", "otlp-allow-private-ips", "allow-loopback-http", "username",
+          "password-stdin", "token-env", "ca-cert", "insecure-http", "cache-dir", "help",
         ];
         let seen = p.flags | p.set_vals;
         for (oi, opt) in spec.options.iter().enumerate() {
@@ -795,6 +875,8 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
         let provenance_max_age_secs = parse_ts("provenance-max-age")?.or(base.provenance_max_age_secs);
         let provenance_min_finished_on_unix_secs = parse_ts("provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
+        let require_tuf = base.require_tuf || p.fl("require-tuf");
+        let tuf_targets_threshold = p.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.or(base.tuf_targets_threshold);
         let listen = match p.opt("listen") {
           Some(raw) => {
             let _ = parse_listen_addr(c, raw)?;
@@ -813,7 +895,10 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
         let port = p.opt("port").map(|raw| raw.trim().parse::<u16>().map_err(|_| syn(c, format!("invalid `--port` `{raw}`: expected 0..=65535")))).transpose()?;
         let mut variables = base.variables;
         parse_variable_specs(c, p.vals_iter("variable"), &mut variables)?;
+        let mut secrets = base.secrets;
+        parse_secret_specs(c, p.vals_iter("secret"), &mut secrets)?;
         let trim_opt = |flag: &str, msg: &str| p.opt(flag).map(|raw| Some(raw.trim()).filter(|t| !t.is_empty()).map(str::to_owned).ok_or_else(|| syn(c, msg))).transpose();
+        let tuf_state = trim_opt("tuf-state", "`--tuf-state` requires a non-empty file path")?.or(base.tuf_state);
         let kv_store = trim_opt("kv-store", "`--kv-store` requires a non-empty path")?.or(base.kv_store);
         let blob_store = trim_opt("blob-store", "`--blob-store` requires a non-empty path")?.or(base.blob_store);
         let mut sql_databases = base.sql_databases;
@@ -849,10 +934,14 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           provenance_build_types,
           provenance_max_age_secs,
           provenance_min_finished_on_unix_secs,
+          require_tuf,
+          tuf_state,
+          tuf_targets_threshold,
           listen,
           host,
           port,
           variables,
+          secrets,
           kv_store,
           blob_store,
           sql_databases,
@@ -1199,6 +1288,56 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           check_root_key(false)?;
           TrustAction::DelegateClear(TrustDelegateClearOptions { store_path, root_key_path, key_env, password_stdin, expires_at, out_path: p.sopt("out"), json })
         }
+        "sign-targets" => {
+          let version = p.opt("version").ok_or_else(|| syn(c, "missing required `--version <n>`"))?.trim().parse::<u64>().map_err(|_| syn(c, "invalid `--version` (expected positive integer)"))?;
+          ensure(version >= 1, || syn(c, "`--version` must be >= 1"))?;
+          let exp = expires_at.ok_or_else(|| syn(c, "missing required `--expires-at <ts>`"))?;
+          let out_path = p.sopt("out").ok_or_else(|| syn(c, "missing required `--out <path>`"))?;
+          let mut targets = Vec::new();
+          push_non_empty_vals(c, "target", p.vals_iter("target"), &mut targets)?;
+          ensure(!targets.is_empty(), || syn(c, "`trust sign-targets` requires at least one `--target <[path=]file>`"))?;
+          let mut signing_keys = Vec::new();
+          push_non_empty_vals(c, "key", p.vals_iter("key"), &mut signing_keys)?;
+          ensure(!(signing_keys.is_empty() && key_env.is_none()), || syn(c, "missing required `--key <sk>` or `--key-env [var]`"))?;
+          ensure(!(!signing_keys.is_empty() && key_env.is_some()), || syn(c, "cannot use `--key` and `--key-env` together"))?;
+          ensure(!(signing_keys.iter().any(|k| k == "-") && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+          let role_name = p.sopt("role-name").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "targets".to_owned());
+          TrustAction::SignTargets(TrustSignTargetsOptions { store_path, version, expires_at: exp, role_name, targets, signing_keys, key_env, password_stdin, out_path, json })
+        }
+        "sign-snapshot" => {
+          let version = p.opt("version").ok_or_else(|| syn(c, "missing required `--version <n>`"))?.trim().parse::<u64>().map_err(|_| syn(c, "invalid `--version` (expected positive integer)"))?;
+          ensure(version >= 1, || syn(c, "`--version` must be >= 1"))?;
+          let exp = expires_at.ok_or_else(|| syn(c, "missing required `--expires-at <ts>`"))?;
+          let out_path = p.sopt("out").ok_or_else(|| syn(c, "missing required `--out <path>`"))?;
+          let mut targets_files = Vec::new();
+          push_non_empty_vals(c, "tuf-targets", p.vals_iter("tuf-targets"), &mut targets_files)?;
+          ensure(!targets_files.is_empty(), || syn(c, "`trust sign-snapshot` requires at least one `--tuf-targets <targets.postcard>`"))?;
+          let signing_key_path = p.sopt("key");
+          check_key_source("key", "key-env", "[var]", &signing_key_path, &key_env, true)?;
+          ensure(!(signing_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+          TrustAction::SignSnapshot(TrustSignSnapshotOptions { store_path, version, expires_at: exp, targets_files, signing_key_path, key_env, password_stdin, out_path, json })
+        }
+        "sign-timestamp" => {
+          let version = p.opt("version").ok_or_else(|| syn(c, "missing required `--version <n>`"))?.trim().parse::<u64>().map_err(|_| syn(c, "invalid `--version` (expected positive integer)"))?;
+          ensure(version >= 1, || syn(c, "`--version` must be >= 1"))?;
+          let exp = expires_at.ok_or_else(|| syn(c, "missing required `--expires-at <ts>`"))?;
+          let out_path = p.sopt("out").ok_or_else(|| syn(c, "missing required `--out <path>`"))?;
+          let snapshot_path = p.sopt("tuf-snapshot").ok_or_else(|| syn(c, "missing required `--tuf-snapshot <snapshot.postcard>`"))?;
+          let signing_key_path = p.sopt("key");
+          check_key_source("key", "key-env", "[var]", &signing_key_path, &key_env, true)?;
+          ensure(!(signing_key_path.as_deref() == Some("-") && password_stdin), || syn(c, "cannot use `--key -` and `--password-stdin` together"))?;
+          TrustAction::SignTimestamp(TrustSignTimestampOptions { store_path, version, expires_at: exp, snapshot_path, signing_key_path, key_env, password_stdin, out_path, json })
+        }
+        "verify-tuf" => {
+          let timestamp_path = p.sopt("tuf-timestamp").ok_or_else(|| syn(c, "missing required `--tuf-timestamp <path>`"))?;
+          let snapshot_path = p.sopt("tuf-snapshot").ok_or_else(|| syn(c, "missing required `--tuf-snapshot <path>`"))?;
+          let targets_path = p.sopt("tuf-targets");
+          let mut target_files = Vec::new();
+          push_non_empty_vals(c, "target", p.vals_iter("target"), &mut target_files)?;
+          let targets_threshold = p.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.unwrap_or(1);
+          TrustAction::VerifyTuf(TrustVerifyTufOptions { store_path, timestamp_path, snapshot_path, targets_path, target_files, state_path: p.sopt("tuf-state"), targets_threshold, now, json })
+        }
+        "inspect-tuf" => TrustAction::InspectTuf(TrustInspectTufOptions { path: store_path, json }),
         other => return Err(syn(c, format_invalid_choice("unknown trust subcommand", other, spec.subcommands, ""))),
       }))
     }
@@ -1259,6 +1398,9 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
             manifest_path: p.sopt("manifest"),
             sig_path: p.sopt("sig"),
             provenance_path: p.sopt("provenance"),
+            tuf_timestamp_path: p.sopt("tuf-timestamp"),
+            tuf_snapshot_path: p.sopt("tuf-snapshot"),
+            tuf_targets_path: p.sopt("tuf-targets"),
             annotations,
             username,
             password_stdin,
@@ -1277,6 +1419,7 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
           push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
           let provenance_max_age_secs = parse_ts("provenance-max-age")?.or(base.provenance_max_age_secs);
           let provenance_min_finished_on_unix_secs = parse_ts("provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
+          let tuf_targets_threshold = p.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.or(base.tuf_targets_threshold);
           OciAction::Pull(OciPullOptions {
             reference,
             out_path: p.sopt("out"),
@@ -1288,6 +1431,13 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
             provenance_build_types,
             provenance_max_age_secs,
             provenance_min_finished_on_unix_secs,
+            require_tuf: base.require_tuf | p.fl("require-tuf"),
+            tuf_state: p.sopt("tuf-state").or(base.tuf_state),
+            tuf_targets_threshold,
+            tuf_timestamp_path: p.sopt("tuf-timestamp"),
+            tuf_snapshot_path: p.sopt("tuf-snapshot"),
+            tuf_targets_path: p.sopt("tuf-targets"),
+            tuf_target_path: p.sopt("tuf-target-path"),
             username,
             password_stdin,
             token_env,
@@ -1321,8 +1471,8 @@ pub fn unknown_cmd_err(ctx: &str, cmd: &str) -> CliError {
 
 mod helpers;
 use helpers::{
-  apply_worker, format_invalid_choice, parse_for_spec, parse_otlp_header_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs, parse_wasi_profile,
-  parse_wasm_dep_specs, posint, push_non_empty_vals,
+  apply_worker, format_invalid_choice, parse_for_spec, parse_otlp_header_specs, parse_secret_specs, parse_sql_db_specs, parse_variable_specs, parse_wasi_dir_specs, parse_wasi_env_specs,
+  parse_wasi_profile, parse_wasm_dep_specs, posint, push_non_empty_vals,
 };
 pub use helpers::{find_external_subcommand, find_external_subcommand_in_path, format_installed_commands, list_external_subcommands, list_external_subcommands_in_path, parse_wasi_dir_spec};
 pub(crate) use helpers::{normalize_host_str, normalize_wasi_guest_path, parse_listen_addr, validate_wasi_dir_paths};

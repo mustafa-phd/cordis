@@ -224,6 +224,13 @@ async fn materialize_run_target(opts: &RunWasmOptions) -> Result<(RunWasmOptions
       provenance_build_types: opts.provenance_build_types.clone(),
       provenance_max_age_secs: opts.provenance_max_age_secs,
       provenance_min_finished_on_unix_secs: opts.provenance_min_finished_on_unix_secs,
+      require_tuf: opts.require_tuf,
+      tuf_state: opts.tuf_state.clone(),
+      tuf_targets_threshold: opts.tuf_targets_threshold,
+      tuf_timestamp_path: None,
+      tuf_snapshot_path: None,
+      tuf_targets_path: None,
+      tuf_target_path: None,
       username: opts.oci_username.clone(),
       password_stdin: opts.oci_password_stdin,
       token_env: opts.oci_token_env.clone(),
@@ -322,6 +329,10 @@ async fn run_wasm_command_resolved(
   for (k, v) in &opts.variables {
     variables_store.set(k.clone(), v.clone());
   }
+  let secrets_store = cordis_package_wasm::SecretsStore::new();
+  for (k, v) in &opts.secrets {
+    secrets_store.set(k.clone(), cordis_package_wasm::SecretValue::string(v.clone()));
+  }
 
   let mut wasi_policy = WasmWasiPolicy::bounded_logger().with_stdin(true);
   wasi_policy.preopened_dirs = resolved_preopened_dirs;
@@ -337,6 +348,7 @@ async fn run_wasm_command_resolved(
     .with_variables_store(variables_store)
     .with_messaging_broker(cordis_package_wasm::MessagingBroker::in_memory().0)
     .with_sql_store(crate::runtime::default_sql_store())
+    .with_secrets_store(secrets_store)
     .with_trust_policy(if opts.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
   let mut caps = if manifest_trusted_for_ceiling && let Some(ref m) = manifest { WasmCapabilitySet::from_manifest(m).map_err(|e| e.to_string())? } else { WasmCapabilitySet::deny_all() };
   if !effective_allowed_env.is_empty() {
@@ -344,6 +356,10 @@ async fn run_wasm_command_resolved(
   }
   if !opts.variables.is_empty() || !effective_allowed_env.is_empty() {
     caps = caps.with_allowed_variables(opts.variables.iter().map(|(k, _)| k.clone()).chain(effective_allowed_env.iter().cloned()));
+  }
+  if !manifest_trusted_for_ceiling && !opts.secrets.is_empty() {
+    let secret_keys: Vec<String> = opts.secrets.iter().map(|(k, _)| k.clone()).collect();
+    caps = caps.with_allowed_secrets(secret_keys.clone()).with_allowed_secret_reveals(secret_keys);
   }
   if opts.kv_store.is_some() {
     caps = caps.with_allowed_kv_stores(["default"]);
@@ -382,6 +398,13 @@ async fn run_wasm_command_resolved(
   }
   if let Some(policy) = provenance_policy {
     loader = loader.with_provenance_policy(policy);
+  }
+  if opts.require_tuf || opts.tuf_state.is_some() {
+    let mut tuf_policy = cordis_package_wasm::TufFreshnessPolicy::new().with_targets_threshold(opts.tuf_targets_threshold.unwrap_or(1));
+    if let Some(ref sp) = opts.tuf_state {
+      tuf_policy = tuf_policy.with_state_path(resolve_relative_path(&base_dir, sp));
+    }
+    loader = loader.with_tuf_policy(tuf_policy).map_err(|e| e.to_string())?;
   }
   let has_manifest_deps = manifest.as_ref().is_some_and(|m| !m.dependencies.is_empty());
   if has_manifest_deps || !opts.deps.is_empty() {

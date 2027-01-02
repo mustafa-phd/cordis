@@ -124,6 +124,17 @@ impl NativeRuntime {
     let provenance_policy =
       build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types, config.provenance_max_age_secs, config.provenance_min_finished_on_unix_secs)
         .map_err(StartupError::boot)?;
+    let tuf_policy = (config.require_tuf || config.tuf_state.is_some()).then(|| {
+      let mut p = cordis_package_wasm::TufFreshnessPolicy::new().with_targets_threshold(config.tuf_targets_threshold.unwrap_or(1));
+      if let Some(ref sp) = config.tuf_state {
+        p = p.with_state_path(resolve_relative_path(&base_dir, sp));
+      }
+      p
+    });
+    let secrets_store = cordis_package_wasm::SecretsStore::new();
+    for (k, v) in &config.secrets {
+      secrets_store.set(k.clone(), cordis_package_wasm::SecretValue::string(v.clone()));
+    }
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let cli_wasm_deps = config.wasm_deps.clone();
     let base_dir_for_deps = base_dir.clone();
@@ -142,6 +153,7 @@ impl NativeRuntime {
         .with_blob_store(blob_store)
         .with_messaging_broker(messaging_broker)
         .with_sql_store(default_sql_store())
+        .with_secrets_store(secrets_store)
         .with_capability_ceiling(capabilities)
         .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
       for dep in loaded_cli_deps {
@@ -156,6 +168,7 @@ impl NativeRuntime {
       loader = if let Some(root) = validated_wasm_fs_root { loader.with_fs_root(root).map_err(StartupError::boot)? } else { loader };
       loader = if let Some(store) = trust_store { loader.with_trust_store(store) } else { loader };
       loader = if let Some(policy) = provenance_policy { loader.with_provenance_policy(policy) } else { loader };
+      loader = if let Some(policy) = tuf_policy { loader.with_tuf_policy(policy).map_err(StartupError::boot)? } else { loader };
       Ok(loader)
     })
     .await?;
@@ -608,6 +621,9 @@ async fn materialize_declarative_oci_plugins(
           provenance_build_types: config.provenance_build_types.clone(),
           provenance_max_age_secs: config.provenance_max_age_secs,
           provenance_min_finished_on_unix_secs: config.provenance_min_finished_on_unix_secs,
+          require_tuf: config.require_tuf,
+          tuf_state: config.tuf_state.as_deref().map(|p| resolve_relative_path(base_dir, p).to_string_lossy().into_owned()),
+          tuf_targets_threshold: config.tuf_targets_threshold,
           cache_dir: cache_dir.clone(),
           ca_cert: ca_cert.clone(),
           insecure_http,

@@ -347,7 +347,7 @@ impl PluginToolchain {
 }
 impl KeygenRole {
   pub const fn to_key_roles(self) -> KeyRoles {
-    [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT, KeyRoles::WITNESS, KeyRoles::TIMESTAMP, KeyRoles::SNAPSHOT][self as usize]
+    [KeyRoles::OPERATIONAL, KeyRoles::WASM_PLUGIN, KeyRoles::CHECKPOINT, KeyRoles::ROOT, KeyRoles::WITNESS, KeyRoles::TIMESTAMP, KeyRoles::SNAPSHOT, KeyRoles::TARGETS][self as usize]
   }
 }
 pub fn validate_wit_world(raw: &str) -> Result<&'static str, String> {

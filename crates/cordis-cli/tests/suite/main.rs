@@ -29,4 +29,8 @@ mod slsa_and_witness_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod trust_and_encrypted_keys_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod tuf_cli_and_oci_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod wasi_secrets_cli_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_runtime_and_bridges_tests;

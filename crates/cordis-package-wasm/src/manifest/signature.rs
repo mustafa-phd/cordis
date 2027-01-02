@@ -602,3 +602,130 @@ pub fn load_trust_store_from_path_with_roles(path: &Path, roles: KeyRoles) -> Re
 pub fn load_trust_store_from_path(path: &Path) -> Result<TrustStore, IntegrityError> {
   load_trust_store_from_path_with_roles(path, KeyRoles::OPERATIONAL)
 }
+
+pub use cordis_integrity::{
+  SignedSnapshotMeta, SignedTargetsMeta, SignedTimestampMeta, SnapshotEntry, SnapshotMeta, TargetEntry, TargetsMeta, TimestampMeta, TufMetadataState, VerifiedSnapshot, VerifiedTargets,
+};
+
+/// Maximum size in bytes for a single postcard-encoded TUF metadata file (Timestamp, Snapshot, or Targets).
+pub const MAX_TUF_METADATA_BYTES: usize = 512 * 1024;
+/// Maximum size in bytes for a persisted postcard-encoded [`TufMetadataState`] file.
+pub const MAX_TUF_STATE_BYTES: usize = 256 * 1024;
+/// Default filename for signed TUF Timestamp metadata sidecars.
+pub const TUF_TIMESTAMP_FILENAME: &str = "timestamp.postcard";
+/// Default filename for signed TUF Snapshot metadata sidecars.
+pub const TUF_SNAPSHOT_FILENAME: &str = "snapshot.postcard";
+/// Default filename for signed TUF Targets metadata sidecars.
+pub const TUF_TARGETS_FILENAME: &str = "targets.postcard";
+
+/// Raw postcard-encoded TUF metadata bundle (Timestamp + Snapshot + Targets) for freshness verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TufMetadataBundle {
+  pub timestamp_bytes: Vec<u8>,
+  pub snapshot_bytes: Vec<u8>,
+  pub targets_bytes: Vec<u8>,
+  pub target_path: Option<String>,
+}
+
+impl TufMetadataBundle {
+  pub fn new(timestamp_bytes: impl Into<Vec<u8>>, snapshot_bytes: impl Into<Vec<u8>>, targets_bytes: impl Into<Vec<u8>>) -> Self {
+    Self { timestamp_bytes: timestamp_bytes.into(), snapshot_bytes: snapshot_bytes.into(), targets_bytes: targets_bytes.into(), target_path: None }
+  }
+  pub fn with_target_path(mut self, target_path: impl Into<String>) -> Self {
+    self.target_path = Some(target_path.into());
+    self
+  }
+}
+
+/// Policy enabling TUF Timestamp -> Snapshot -> Targets freshness and rollback verification in [`crate::WasmPluginLoader`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TufFreshnessPolicy {
+  pub state_path: Option<PathBuf>,
+  pub targets_threshold: usize,
+  pub metadata_dir: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for TufFreshnessPolicy {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TufFreshnessPolicy {
+  pub fn new() -> Self {
+    Self { state_path: None, targets_threshold: 1, metadata_dir: None }
+  }
+  pub fn with_state_path(mut self, path: impl Into<PathBuf>) -> Self {
+    self.state_path = Some(path.into());
+    self
+  }
+  pub fn with_targets_threshold(mut self, threshold: usize) -> Self {
+    self.targets_threshold = threshold.max(1);
+    self
+  }
+  pub fn with_metadata_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+    self.metadata_dir = Some(dir.into());
+    self
+  }
+}
+
+/// Loads persisted [`TufMetadataState`] from `path` (returning default empty state if the file does not exist).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_tuf_state(path: &Path) -> Result<TufMetadataState, IntegrityError> {
+  let bytes = match cordis_fs::read_bounded_bytes(path, MAX_TUF_STATE_BYTES) {
+    Ok(b) => b,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TufMetadataState::new()),
+    Err(e) => return Err(IntegrityError::Io { path: path.display().to_string(), message: e.to_string() }),
+  };
+  TufMetadataState::from_postcard(&bytes)
+}
+
+/// Atomically persists [`TufMetadataState`] to `path` with symlink-safe write semantics.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_tuf_state_atomic(path: &Path, state: &TufMetadataState) -> Result<(), IntegrityError> {
+  let bytes = state.to_postcard()?;
+  if let Some(parent) = cordis_fs::non_empty_parent(path) {
+    cordis_fs::create_dir_all_nofollow(parent, None).map_err(|e| IntegrityError::Io { path: parent.display().to_string(), message: e.to_string() })?;
+  }
+  cordis_fs::write_file_atomic_nofollow(path, &bytes, 0o644, "TUF metadata state", true).map_err(|e| IntegrityError::Io { path: path.display().to_string(), message: e })
+}
+
+/// Discovers and reads `timestamp.postcard`, `snapshot.postcard`, and `targets.postcard` from `dir`.
+/// Returns `Ok(None)` if none of the three files exist; returns an error if only a partial set exists.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discover_tuf_bundle_in_dir(dir: &Path) -> Result<Option<TufMetadataBundle>, WasmHostError> {
+  let ts_path = dir.join(TUF_TIMESTAMP_FILENAME);
+  let snap_path = dir.join(TUF_SNAPSHOT_FILENAME);
+  let tgt_path = dir.join(TUF_TARGETS_FILENAME);
+  let present = [ts_path.exists(), snap_path.exists(), tgt_path.exists()];
+  if present.iter().all(|&p| !p) {
+    return Ok(None);
+  }
+  if !present.iter().all(|&p| p) {
+    return Err(WasmHostError::IntegrityMismatch {
+      plugin_name: dir.display().to_string(),
+      reason: format!("incomplete TUF metadata bundle in {}: expected {TUF_TIMESTAMP_FILENAME}, {TUF_SNAPSHOT_FILENAME}, and {TUF_TARGETS_FILENAME}", dir.display()),
+    });
+  }
+  let read_meta = |p: &Path| {
+    cordis_fs::read_bounded_bytes(p, MAX_TUF_METADATA_BYTES)
+      .map_err(|e| WasmHostError::IntegrityMismatch { plugin_name: p.display().to_string(), reason: format!("failed to read TUF metadata {}: {e}", p.display()) })
+  };
+  Ok(Some(TufMetadataBundle::new(read_meta(&ts_path)?, read_meta(&snap_path)?, read_meta(&tgt_path)?)))
+}
+
+/// Verifies a [`TufMetadataBundle`] against `store`, `state`, and `wasm_bytes` at `now_unix_secs`,
+/// advancing `state` only if the entire chain (Timestamp -> Snapshot -> Targets -> artifact digest) succeeds.
+pub fn verify_tuf_bundle_for_wasm_at(
+  store: &TrustStore, state: &mut TufMetadataState, bundle: &TufMetadataBundle, target_path: &str, wasm_bytes: &[u8], targets_threshold: usize, now_unix_secs: u64,
+) -> Result<(VerifiedSnapshot, VerifiedTargets), IntegrityError> {
+  let mut candidate = state.clone();
+  let (verified_snap, verified_targets) =
+    candidate.verify_and_advance_with_targets_at(store, &bundle.timestamp_bytes, &bundle.snapshot_bytes, &bundle.targets_bytes, targets_threshold.max(1), now_unix_secs)?;
+  verified_targets.verify_target_bytes(target_path, wasm_bytes)?;
+  *state = candidate;
+  Ok((verified_snap, verified_targets))
+}
