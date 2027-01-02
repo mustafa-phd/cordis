@@ -332,6 +332,10 @@ impl Drop for NtexHttpTransport {
   }
 }
 
+pub(super) fn request_wants_upgrade(headers: &crate::headers::HttpHeaders) -> bool {
+  headers.get("upgrade").is_some_and(|v| !v.trim().is_empty())
+}
+
 impl NtexHttpTransport {
   pub(crate) fn fetch_with_replay(&self, url: Url, init: FetchInit, header_replay: Option<HeaderReplay>) -> FetchFuture {
     type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>, bool);
@@ -341,7 +345,8 @@ impl NtexHttpTransport {
       #[cfg(feature = "tls")]
       let (tls, tls_digest, capture_tls_info) = {
         let capture = init.tls.as_deref().or(self.cfg.tls.as_ref()).is_some_and(HttpTlsConfig::tls_info);
-        let (tls, dig) = match (init.tls.as_deref(), init.http_version) {
+        let eff_ver = if init.http_version == HttpVersionPolicy::Auto && request_wants_upgrade(&init.headers) { HttpVersionPolicy::Http1Only } else { init.http_version };
+        let (tls, dig) = match (init.tls.as_deref(), eff_ver) {
           (None, HttpVersionPolicy::Auto) => (Arc::clone(self.default_tls.as_ref().ok_or_else(|| net_err(&init.method, url.as_str(), "transport closed"))?), None),
           (None, ver) => {
             static DEFAULT_TLS_CFG: OnceLock<HttpTlsConfig> = OnceLock::new();

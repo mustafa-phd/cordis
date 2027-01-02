@@ -118,17 +118,36 @@ impl H1FramingHooks<(), WriteBufs<'_>, io::Error> for ProxyWriteHooks<'_> {
 #[derive(Debug)]
 pub(super) struct ProxyOriginPrefix {
   origin: String,
-  state: RefCell<(H1Phase, CursorBuf)>,
+  state: RefCell<(H1Phase, CursorBuf, bool)>,
 }
 impl FilterLayer for ProxyOriginPrefix {
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
-    buf.with_read_buffers(|src, dst| src.take().into_iter().for_each(|b| move_read_bytes(b, dst)));
+    buf.with_read_buffers(|src, dst| {
+      if let Some(b) = src.take() {
+        let mut st = self.state.borrow_mut();
+        if !st.2 && b.starts_with(b"HTTP/1.") && b.len() >= 12 && &b[8..12] == b" 101" {
+          st.2 = true;
+        }
+        drop(st);
+        move_read_bytes(b, dst);
+      }
+    });
     Ok(())
   }
   fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
     let mut res = Ok(());
     buf.with_write_buffers(|src, dst| {
-      let (phase, cursor) = &mut *self.state.borrow_mut();
+      let (phase, cursor, passthrough) = &mut *self.state.borrow_mut();
+      if *passthrough {
+        if !cursor.is_empty() {
+          dst.extend_from_slice(cursor.as_slice());
+          cursor.clear();
+        }
+        if !src.is_empty() {
+          src.move_to(dst);
+        }
+        return;
+      }
       res = drive_h1_framing(phase, cursor, &mut WriteBufs(src, dst), &mut ProxyWriteHooks { origin: &self.origin }).map(|_| ());
     });
     res
@@ -212,7 +231,7 @@ impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let (h, p) = proxy_target(&req, self.0.bp, self.0.allow_loopback, "missing pinned address for proxied request")?;
     let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
-    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((H1Phase::Head, CursorBuf::new())) }))
+    Ok(self.0.wrap_io(self.0.connect_tcp(ctx.st().clone()).await?).await?.add_filter(ProxyOriginPrefix { origin, state: RefCell::new((H1Phase::Head, CursorBuf::new(), false)) }))
   }
 }
 #[derive(Clone)]

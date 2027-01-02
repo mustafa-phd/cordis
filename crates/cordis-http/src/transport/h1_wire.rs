@@ -319,6 +319,7 @@ impl<T> H1Phase<T> {
 pub(super) enum HeadStep<T> {
   NeedMore,
   Advance { consumed: usize, next: H1Phase<T> },
+  AdvancePassthrough { consumed: usize },
   Forward { consumed: usize, next: H1Phase<T> },
   Defer { consumed: usize, next: H1Phase<T> },
   Passthrough,
@@ -390,6 +391,7 @@ fn scan_slice<T, B: WireBufs, E, H: H1FramingHooks<T, B, E>>(phase: &mut H1Phase
         match hooks.on_head(data, dst, can_defer)? {
           HeadStep::NeedMore => return Ok(SliceExit::Refill { forward_pos: 0, discard_pos: 0, prev_rem: data.len() }),
           HeadStep::Advance { consumed, next } => return (*phase = next, Ok(SliceExit::Discard { pos: consumed, passthrough: false })).1,
+          HeadStep::AdvancePassthrough { consumed } => return Ok(SliceExit::Discard { pos: consumed, passthrough: true }),
           HeadStep::Forward { consumed, next } => (pos = consumed, *phase = next, None).2,
           HeadStep::Defer { consumed, next } => (can_defer.then(|| deferred_head = Some(consumed)), pos = consumed, *phase = next, None).3,
           HeadStep::Passthrough => return Ok(SliceExit::Passthrough),

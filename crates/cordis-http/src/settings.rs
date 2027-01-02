@@ -58,14 +58,7 @@ impl TcpKeepaliveConfig {
   pub fn new(idle: Duration) -> Self {
     Self { idle, interval: None, retries: None }
   }
-  pub fn interval(mut self, interval: Duration) -> Self {
-    self.interval = Some(interval);
-    self
-  }
-  pub fn retries(mut self, retries: u32) -> Self {
-    self.retries = Some(retries);
-    self
-  }
+  option_setters!(interval: Duration, retries: u32);
 }
 #[derive(Clone)]
 pub struct RedirectHop {
@@ -205,90 +198,25 @@ pub struct HttpConfig {
   #[serde(skip)]
   pub on_informational: Option<InformationalHook>,
 }
+macro_rules! eq_struct {
+  ($Self:ident, $a:expr, $b:expr; $($f:ident),* $(,)?; $($extra:tt)*) => {{
+    let $Self { $($f,)* $($extra)* } = $a;
+    $($f == &$b.$f)&&*
+  }};
+}
 impl PartialEq for HttpConfig {
   fn eq(&self, o: &Self) -> bool {
-    let Self {
-      base_url,
-      headers,
-      timeout,
-      connect_timeout,
-      headers_timeout,
-      body_timeout,
-      read_timeout,
-      redirect,
-      max_redirects,
-      max_body_bytes,
-      auto_decompress,
-      max_decompression_ratio,
-      keep_alive,
-      pool_idle_timeout,
-      pool_max_idle_per_host,
-      retry,
-      tls,
-      proxy,
-      block_private_ips,
-      allow_loopback,
-      https_only,
-      http_version,
-      http2_initial_stream_window_size,
-      http2_initial_connection_window_size,
-      http2_max_frame_size,
-      http2_keep_alive_interval,
-      unix_socket,
-      resolve_overrides,
-      local_address,
-      tcp_nodelay,
-      tcp_keepalive,
-      capture_trailers,
-      allow_data_urls,
-      file_root,
-      cache,
-      cache_store,
-      dns_resolver,
-      on_informational,
-    } = self;
-    base_url == &o.base_url
-      && headers == &o.headers
-      && timeout == &o.timeout
-      && connect_timeout == &o.connect_timeout
-      && headers_timeout == &o.headers_timeout
-      && body_timeout == &o.body_timeout
-      && read_timeout == &o.read_timeout
-      && redirect == &o.redirect
-      && max_redirects == &o.max_redirects
-      && max_body_bytes == &o.max_body_bytes
-      && auto_decompress == &o.auto_decompress
-      && max_decompression_ratio == &o.max_decompression_ratio
-      && keep_alive == &o.keep_alive
-      && pool_idle_timeout == &o.pool_idle_timeout
-      && pool_max_idle_per_host == &o.pool_max_idle_per_host
-      && retry == &o.retry
-      && tls == &o.tls
-      && proxy == &o.proxy
-      && block_private_ips == &o.block_private_ips
-      && allow_loopback == &o.allow_loopback
-      && https_only == &o.https_only
-      && http_version == &o.http_version
-      && http2_initial_stream_window_size == &o.http2_initial_stream_window_size
-      && http2_initial_connection_window_size == &o.http2_initial_connection_window_size
-      && http2_max_frame_size == &o.http2_max_frame_size
-      && http2_keep_alive_interval == &o.http2_keep_alive_interval
-      && unix_socket == &o.unix_socket
-      && resolve_overrides == &o.resolve_overrides
-      && local_address == &o.local_address
-      && tcp_nodelay == &o.tcp_nodelay
-      && tcp_keepalive == &o.tcp_keepalive
-      && capture_trailers == &o.capture_trailers
-      && allow_data_urls == &o.allow_data_urls
-      && file_root == &o.file_root
-      && cache == &o.cache
-      && cache_store == &o.cache_store
-      && dns_resolver == &o.dns_resolver
-      && match (on_informational, &o.on_informational) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
-        _ => false,
-      }
+    eq_struct!(Self, self, o;
+      base_url, headers, timeout, connect_timeout, headers_timeout, body_timeout, read_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio,
+      keep_alive, pool_idle_timeout, pool_max_idle_per_host, retry, tls, proxy, block_private_ips, allow_loopback, https_only, http_version,
+      http2_initial_stream_window_size, http2_initial_connection_window_size, http2_max_frame_size, http2_keep_alive_interval, unix_socket, resolve_overrides,
+      local_address, tcp_nodelay, tcp_keepalive, capture_trailers, allow_data_urls, file_root, cache, cache_store, dns_resolver;
+      on_informational: _
+    ) && match (&self.on_informational, &o.on_informational) {
+      (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+      (None, None) => true,
+      _ => false,
+    }
   }
 }
 impl fmt::Debug for HttpConfig {
@@ -327,6 +255,15 @@ macro_rules! effective_getters {
     $(pub fn $nf(&self) -> Option<usize> { self.$nfield.map_or(Some($nd), |n| (n > 0).then_some(n)) })*
   };
 }
+macro_rules! cfg_extra_setters {
+  ($($prefix:ident .)*) => {
+    pub fn base_url(mut self, v: impl Into<String>) -> Self { (self.$($prefix.)*base_url = Some(v.into()), self).1 }
+    pub fn unix_socket(mut self, v: impl Into<String>) -> Self { (self.$($prefix.)*unix_socket = Some(v.into()), self).1 }
+    pub fn file_root(mut self, v: impl Into<String>) -> Self { (self.$($prefix.)*file_root = Some(v.into()), self).1 }
+    pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self { (self.$($prefix.)*dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1 }
+    pub fn cache_store(mut self, store: Arc<dyn HttpCacheStore>) -> Self { (self.$($prefix.)*cache_store = Some(SharedCacheStore::new(store)), self).1 }
+  };
+}
 impl HttpConfig {
   default_new!();
   option_setters!(
@@ -348,26 +285,12 @@ impl HttpConfig {
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO]
   );
   http_version_setters!();
-  pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    (self.base_url = Some(v.into()), self).1
-  }
-  pub fn unix_socket(mut self, v: impl Into<String>) -> Self {
-    (self.unix_socket = Some(v.into()), self).1
-  }
-  pub fn file_root(mut self, v: impl Into<String>) -> Self {
-    (self.file_root = Some(v.into()), self).1
-  }
+  cfg_extra_setters!();
   pub fn resolve(self, host: impl Into<String>, addr: SocketAddr) -> Self {
     self.resolve_to_addrs(host, [addr])
   }
   pub fn resolve_to_addrs(mut self, host: impl Into<String>, addrs: impl IntoIterator<Item = SocketAddr>) -> Self {
     (self.resolve_overrides.insert(host.into().to_ascii_lowercase(), addrs.into_iter().collect()), self).1
-  }
-  pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
-    (self.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
-  }
-  pub fn cache_store(mut self, store: Arc<dyn HttpCacheStore>) -> Self {
-    (self.cache_store = Some(SharedCacheStore::new(store)), self).1
   }
   pub fn effective_pool_idle_timeout(&self) -> Duration {
     Duration::from_millis(self.pool_idle_timeout.unwrap_or(DEFAULT_POOL_IDLE_TIMEOUT_MS))
@@ -468,21 +391,7 @@ impl RequestConfig {
   );
   header_patch_builders!(config.headers);
   http_version_setters!();
-  pub fn base_url(mut self, v: impl Into<String>) -> Self {
-    (self.config.base_url = Some(v.into()), self).1
-  }
-  pub fn unix_socket(mut self, v: impl Into<String>) -> Self {
-    (self.config.unix_socket = Some(v.into()), self).1
-  }
-  pub fn file_root(mut self, v: impl Into<String>) -> Self {
-    (self.config.file_root = Some(v.into()), self).1
-  }
-  pub fn dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
-    (self.config.dns_resolver = Some(SharedDnsResolver::new(resolver)), self).1
-  }
-  pub fn cache_store(mut self, store: Arc<dyn HttpCacheStore>) -> Self {
-    (self.config.cache_store = Some(SharedCacheStore::new(store)), self).1
-  }
+  cfg_extra_setters!(config.);
   pub fn method(mut self, v: impl Into<String>) -> Self {
     (self.method = Some(v.into()), self).1
   }

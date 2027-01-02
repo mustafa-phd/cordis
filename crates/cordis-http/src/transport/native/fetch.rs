@@ -3,21 +3,21 @@ use super::connect::tls_info_key;
 use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, H2TransportOptions, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
-use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, native_to_bytes};
+use crate::body::{HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, UpgradeWriteCmd, UpgradeWriteErr, Upgraded, native_to_bytes};
 use crate::proxy::{ProxyScheme, ResolvedProxy, is_plain_http_proxy_header};
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
 use crate::transport::h1_wire::{parse_content_length, trim_ows};
 use crate::transport::proxy_wire::TlsArg;
-use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, parse_trailer_id};
+use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, UpgradeIoSlot, parse_trailer_id};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HeaderStripKind, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
 use ntex::client::{Client, error::ClientError};
 use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderName, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
 use ntex::{time::timeout, util::Bytes as NtexBytes};
-use std::{cell::RefCell, future::Future, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, time::Duration, time::Instant};
+use std::{cell::RefCell, collections::VecDeque, future::Future, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, time::Duration, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
@@ -48,6 +48,79 @@ async fn race_body_cancel<T>(
 
 async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, to_spec: Option<(Duration, u64)>, sig: Option<&AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
   super::race_timeout_and_abort(fut, to_spec, sig, m, u, timeout).await
+}
+
+async fn drive_upgraded_connection(
+  mut payload: ntex::http::Payload, io_ref: ntex::io::IoRef, read_tx: mpsc::Sender<Result<bytes::Bytes, io::Error>>, mut write_rx: mpsc::Receiver<UpgradeWriteCmd>, write_err: UpgradeWriteErr,
+  already_eof: bool,
+) {
+  let read_loop = async move {
+    if already_eof {
+      drop(read_tx);
+      return;
+    }
+    while let Ok(permit) = read_tx.reserve().await {
+      match crate::select_either(payload.next(), read_tx.closed()).await {
+        Ok(Some(Ok(chunk))) => {
+          if !chunk.is_empty() {
+            permit.send(Ok(native_to_bytes(chunk)));
+          }
+        }
+        Ok(Some(Err(err))) => {
+          let io_e = match err {
+            ntex::http::error::PayloadError::Io(e) | ntex::http::error::PayloadError::Incomplete(Some(e)) => e,
+            other => io::Error::other(other.to_string()),
+          };
+          permit.send(Err(io_e));
+          break;
+        }
+        Ok(None) | Err(()) => break,
+      }
+    }
+    drop(payload);
+  };
+  let write_loop = async move {
+    let record_err = |err: &io::Error| {
+      if let Ok(mut g) = write_err.lock() {
+        *g = Some((err.kind(), err.to_string()));
+      }
+    };
+    while let Some(cmd) = write_rx.recv().await {
+      match cmd {
+        UpgradeWriteCmd::Data(data) => {
+          if let Err(err) = io_ref.encode_slice(&data) {
+            record_err(&err);
+            break;
+          }
+          if io_ref.is_wr_backpressure()
+            && let Err(err) = io_ref.write_ready().await
+          {
+            record_err(&err);
+            break;
+          }
+        }
+        UpgradeWriteCmd::Flush(ack) => {
+          let res = io_ref.write_ready().await;
+          let failed = res.is_err();
+          if let Err(ref err) = res {
+            record_err(err);
+          }
+          let _ = ack.send(res);
+          if failed {
+            break;
+          }
+        }
+        UpgradeWriteCmd::Shutdown(ack) => {
+          let res = if io_ref.is_closed() { Ok(()) } else { io_ref.write_ready().await.or_else(|e| if e.kind() == io::ErrorKind::NotConnected { Ok(()) } else { Err(e) }) };
+          io_ref.close();
+          let _ = ack.send(res);
+          break;
+        }
+      }
+    }
+    io_ref.close();
+  };
+  futures_util::future::join(read_loop, write_loop).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,10 +224,12 @@ pub(super) async fn execute_fetch(
       HeaderReplay::strip(header_replay.as_mut(), &mut init.headers, HeaderStripKind::ContentLength);
     }
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
+    let wants_upgrade = super::request_wants_upgrade(&init.headers);
+    let upgrade_io_slot: Option<UpgradeIoSlot> = wants_upgrade.then(|| Rc::new(RefCell::new(None)));
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
     let has_on_info = init.on_informational.is_some();
-    let force_close = has_req_trailers || has_on_info || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
+    let force_close = has_req_trailers || has_on_info || wants_upgrade || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
     let no_ka = wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
@@ -331,8 +406,8 @@ pub(super) async fn execute_fetch(
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(&auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
-      let (client, tls_store) = if pending_req_trailers.is_some() || has_on_info {
-        build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), init.on_informational.clone())
+      let (client, tls_store) = if pending_req_trailers.is_some() || has_on_info || upgrade_io_slot.is_some() {
+        build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), init.on_informational.clone(), upgrade_io_slot.clone())
       } else {
         get_or_build_client(&env, &init, &pool_key, &tls)
       };
@@ -410,9 +485,19 @@ pub(super) async fn execute_fetch(
     let is_upgrade = status == 101 || resp_headers.get_all_iter("connection").any(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")));
     let decl_len = resp_headers.get_ntex_first(&CONTENT_LENGTH).and_then(|v| parse_content_length(v.as_bytes()));
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
-    let is_empty = method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te);
+    let is_empty = status != 101 && (method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te));
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
-    let is_h1_chunked = capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
+    let upgrade_io = if status == 101 {
+      upgrade_io_slot.as_ref().and_then(|s| s.borrow_mut().take()).or_else(|| {
+        raw_trailer_id.as_ref().and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)).and_then(|slot| match slot {
+          SlotState::Upgrade(io) => Some(io),
+          _ => None,
+        })
+      })
+    } else {
+      None
+    };
+    let is_h1_chunked = status != 101 && capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
     let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
     #[cfg(feature = "tls")]
     let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| s.borrow_mut().get(&tls_info_key(target_host, target_port, winning_addr)).cloned()) } else { None };
@@ -423,10 +508,10 @@ pub(super) async fn execute_fetch(
     };
     let sanitized_url = sanitize_parsed_url_owned(url);
     let payload = resp.take_payload();
-    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers))
+    Ok((payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers, upgrade_io))
   };
   let Ok(head_res) = crate::select_either(head_fut, reply.closed()).await else { return };
-  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers) = match head_res {
+  let (mut payload, status, status_text, sanitized_url, resp_headers, http_version, remote_addr, tls_info, is_empty, is_upgrade, decl_len, is_h1_chunked, h1_trailers, upgrade_io) = match head_res {
     Ok(v) => v,
     Err(e) => return drop(reply.send(Err(e))),
   };
@@ -436,6 +521,47 @@ pub(super) async fn execute_fetch(
     body.set_declared_content_length(decl_len);
     HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info)
   };
+  if let Some(io_ref) = upgrade_io {
+    let (mut initial_chunks, mut buffered_len, mut eof, mut immediate_err) = (VecDeque::new(), 0usize, false, None::<io::Error>);
+    loop {
+      match payload.next().now_or_never() {
+        None => break,
+        Some(None) => break eof = true,
+        Some(Some(Ok(c))) if !c.is_empty() => {
+          buffered_len = buffered_len.saturating_add(c.len());
+          initial_chunks.push_back(native_to_bytes(c));
+          if buffered_len > INLINE_BODY_LIMIT {
+            break;
+          }
+        }
+        Some(Some(Ok(_))) => {}
+        Some(Some(Err(e))) => {
+          let io_e = match e {
+            ntex::http::error::PayloadError::Io(ie) | ntex::http::error::PayloadError::Incomplete(Some(ie)) => ie,
+            other => io::Error::other(other.to_string()),
+          };
+          break immediate_err = Some(io_e);
+        }
+      }
+    }
+    let (read_tx, read_rx) = mpsc::channel::<Result<bytes::Bytes, io::Error>>(32);
+    let (write_tx, write_rx) = mpsc::channel::<UpgradeWriteCmd>(32);
+    let write_err: UpgradeWriteErr = Arc::new(Mutex::new(None));
+    let has_immediate_err = immediate_err.is_some();
+    if let Some(err) = immediate_err {
+      let _ = read_tx.try_send(Err(err));
+    }
+    let read_eof_now = eof && !has_immediate_err;
+    let body = ResponseBody::empty();
+    body.set_upgrade(Upgraded::new(initial_chunks, read_rx, read_eof_now, write_tx, Arc::clone(&write_err)));
+    let out = finish_resp(body, sanitized_url);
+    if reply.send(Ok(out)).is_err() {
+      io_ref.close();
+      return;
+    }
+    drive_upgraded_connection(payload, io_ref, read_tx, write_rx, write_err, eof || has_immediate_err).await;
+    return;
+  }
   bail_if!(is_empty, drop(reply.send(Ok(finish_resp(ResponseBody::empty(), sanitized_url)))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
@@ -460,6 +586,7 @@ pub(super) async fn execute_fetch(
     match h1_trailers {
       Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
       Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
+      Some(SlotState::Upgrade(_)) => return false,
       None if is_h1_chunked => body.set_ready_trailers(None),
       None => return false,
     }

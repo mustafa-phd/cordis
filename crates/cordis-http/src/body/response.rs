@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+use super::Upgraded;
 use super::{BoxByteStream, HttpRequestMeta, HttpVersion, TrailersFuture};
 use crate::{error::HttpError, headers::HttpHeaders, security::TlsInfo, url::from_postcard_bytes};
 use bytes::{Bytes, BytesMut};
@@ -36,6 +38,8 @@ pub(crate) enum TrailersSlot {
 struct ResponseBodyInner {
   slot: Option<BodyInner>,
   trailers: TrailersSlot,
+  #[cfg(not(target_arch = "wasm32"))]
+  upgrade: Option<Upgraded>,
 }
 
 struct ResponseBodyState {
@@ -184,9 +188,25 @@ impl ResponseBody {
     })
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn set_upgrade(&self, upgraded: Upgraded) {
+    if let Ok(mut g) = self.state.inner.lock() {
+      g.upgrade = Some(upgraded);
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn take_upgrade(&self) -> Option<Upgraded> {
+    self.state.inner.lock().ok().and_then(|mut g| g.upgrade.take())
+  }
+
   pub fn cancel(&self) {
     self.state.cancelled.store(true, Ordering::Release);
-    drop(self.state.inner.lock().ok().and_then(|mut s| s.slot.take()));
+    if let Ok(mut s) = self.state.inner.lock() {
+      drop(s.slot.take());
+      #[cfg(not(target_arch = "wasm32"))]
+      drop(s.upgrade.take());
+    }
   }
 
   fn check_declared_len_with(&self, max: Option<usize>) -> Result<(), HttpError> {
@@ -204,7 +224,15 @@ impl ResponseBody {
   fn wrap(inner: BodyInner) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let is_streaming = matches!(inner, BodyInner::Stream(_) | BodyInner::ReadyStream(_));
-    let state = Arc::new(ResponseBodyState { inner: Mutex::new(ResponseBodyInner { slot: Some(inner), trailers: TrailersSlot::None }), cancelled: AtomicBool::new(false) });
+    let state = Arc::new(ResponseBodyState {
+      inner: Mutex::new(ResponseBodyInner {
+        slot: Some(inner),
+        trailers: TrailersSlot::None,
+        #[cfg(not(target_arch = "wasm32"))]
+        upgrade: None,
+      }),
+      cancelled: AtomicBool::new(false),
+    });
     #[cfg(not(target_arch = "wasm32"))]
     return Self { state, max_body_bytes: None, max_body_is_default: false, declared_len: None, is_streaming };
     #[cfg(target_arch = "wasm32")]
@@ -491,5 +519,12 @@ impl HttpResponse {
 
   pub fn sse_with_config(&self, config: crate::sse::SseConfig) -> crate::sse::SseStream {
     crate::sse::SseStream::with_config(self.body.sse_stream(), config)
+  }
+
+  /// Extracts the bidirectional upgraded transport stream from an HTTP `101 Switching Protocols` response.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn upgrade(self) -> Result<Upgraded, HttpError> {
+    ensure!(self.status == 101, HttpError::protocol_error(format!("expected HTTP 101 Switching Protocols for upgrade, got {}", self.status)));
+    self.body.take_upgrade().ok_or_else(|| HttpError::protocol_error("upgraded connection is unavailable or already taken"))
   }
 }

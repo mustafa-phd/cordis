@@ -1,0 +1,371 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cordis_http::{HttpConfig, HttpErrorCode, Upgraded};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+
+use crate::common::*;
+
+fn assert_upgraded_bounds<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static>() {}
+
+async fn read_http_head_async(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+  let mut buf = Vec::with_capacity(512);
+  let mut tmp = [0u8; 256];
+  loop {
+    let n = stream.read(&mut tmp).await.expect("read request head");
+    assert!(n > 0, "unexpected EOF while reading HTTP request head");
+    buf.extend_from_slice(&tmp[..n]);
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+      return buf;
+    }
+  }
+}
+
+#[tokio::test]
+async fn http1_upgrade_tcp_bidirectional_and_buffered_tail() {
+  assert_upgraded_bounds::<Upgraded>();
+
+  let (eof_tx, eof_rx) = oneshot::channel::<()>();
+  let eof_tx = Arc::new(std::sync::Mutex::new(Some(eof_tx)));
+  let eof_tx_srv = Arc::clone(&eof_tx);
+
+  let srv = spawn_raw_server(move |mut stream| {
+    let eof_tx_srv = Arc::clone(&eof_tx_srv);
+    async move {
+      let req = read_http_head_async(&mut stream).await;
+      let req_str = String::from_utf8_lossy(&req).to_ascii_lowercase();
+      assert!(req_str.contains("upgrade: echo-proto"), "expected Upgrade header, got: {req_str}");
+
+      // Send 101 headers AND initial upgraded protocol bytes in a single write
+      // to verify already-buffered bytes after the 101 head are preserved in order.
+      let head_and_tail = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo-proto\r\nX-Proto-Version: 2\r\n\r\nHELLO-TAIL\n";
+      stream.write_all(head_and_tail).await.unwrap();
+      stream.flush().await.unwrap();
+
+      // Step 1: echo a small line-delimited message.
+      let mut small = [0u8; 7];
+      stream.read_exact(&mut small).await.unwrap();
+      assert_eq!(&small, b"ping-1\n");
+      stream.write_all(b"ECHO:ping-1\n").await.unwrap();
+      stream.flush().await.unwrap();
+
+      // Step 2: echo a 64 KiB payload to verify full-duplex streaming & backpressure.
+      let mut remaining = 64 * 1024usize;
+      let mut chunk = [0u8; 4096];
+      while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).await.unwrap();
+        assert!(n > 0, "unexpected EOF during bulk echo");
+        stream.write_all(&chunk[..n]).await.unwrap();
+        remaining -= n;
+      }
+      stream.flush().await.unwrap();
+
+      // Wait for client shutdown/EOF.
+      let mut drain = [0u8; 16];
+      let n = stream.read(&mut drain).await.unwrap_or(0);
+      assert_eq!(n, 0, "expected clean EOF after client shutdown");
+      if let Some(tx) = eof_tx_srv.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let url = format!("http://127.0.0.1:{}/upgrade", srv.addr().port());
+  let resp = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "echo-proto").send().await.unwrap();
+
+  assert_eq!(resp.status, 101);
+  assert_eq!(resp.headers.get("upgrade"), Some("echo-proto"));
+  assert_eq!(resp.headers.get("x-proto-version"), Some("2"));
+
+  let mut upgraded = resp.upgrade().await.expect("expected upgraded stream");
+
+  // 1. Read buffered tail that arrived in the same segment as the 101 headers.
+  let mut tail = [0u8; 11];
+  upgraded.read_exact(&mut tail).await.unwrap();
+  assert_eq!(&tail, b"HELLO-TAIL\n");
+
+  // 2. Small request/response over the upgraded stream.
+  upgraded.write_all(b"ping-1\n").await.unwrap();
+  upgraded.flush().await.unwrap();
+  let mut reply = [0u8; 12];
+  upgraded.read_exact(&mut reply).await.unwrap();
+  assert_eq!(&reply, b"ECHO:ping-1\n");
+
+  // 3. Full-duplex concurrent read/write of 64 KiB via tokio::io::split.
+  let payload: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+  let payload_write = payload.clone();
+  let (mut rd, mut wr) = tokio::io::split(upgraded);
+  let write_task = tokio::spawn(async move {
+    wr.write_all(&payload_write).await.unwrap();
+    wr.flush().await.unwrap();
+    wr
+  });
+  let mut echoed = vec![0u8; payload.len()];
+  rd.read_exact(&mut echoed).await.unwrap();
+  assert_eq!(echoed, payload);
+
+  let mut wr = write_task.await.unwrap();
+  wr.shutdown().await.unwrap();
+  drop(wr);
+  drop(rd);
+
+  eof_rx.await.expect("server must observe clean EOF after upgraded stream shutdown");
+}
+
+#[tokio::test]
+async fn http1_upgrade_without_capture_trailers_and_surprise_101() {
+  let srv = spawn_raw_server(|mut stream| async move {
+    let _req = read_http_head_async(&mut stream).await;
+    stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-proto\r\n\r\nINIT").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"PING");
+    stream.write_all(b"PONG").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut drain = [0u8; 8];
+    let _ = stream.read(&mut drain).await;
+  })
+  .await;
+
+  let url = format!("http://127.0.0.1:{}/raw", srv.addr().port());
+
+  // Case A: capture_trailers(false) with explicit Upgrade header.
+  let (_ctx_a, http_a) = single_worker_http(HttpConfig::default().capture_trailers(false));
+  let resp_a = http_a.get(&url).header("Connection", "Upgrade").header("Upgrade", "raw-proto").send().await.unwrap();
+  assert_eq!(resp_a.status, 101);
+  let mut up_a = resp_a.upgrade().await.unwrap();
+  let mut init = [0u8; 4];
+  up_a.read_exact(&mut init).await.unwrap();
+  assert_eq!(&init, b"INIT");
+  up_a.write_all(b"PING").await.unwrap();
+  up_a.flush().await.unwrap();
+  let mut pong = [0u8; 4];
+  up_a.read_exact(&mut pong).await.unwrap();
+  assert_eq!(&pong, b"PONG");
+  up_a.shutdown().await.unwrap();
+
+  // Case B: server returns 101 even without a client Upgrade header (surprise-101 path).
+  let (_ctx_b, http_b) = single_worker_http(HttpConfig::default());
+  let resp_b = http_b.get(&url).send().await.unwrap();
+  assert_eq!(resp_b.status, 101);
+  let mut up_b = resp_b.upgrade().await.unwrap();
+  up_b.read_exact(&mut init).await.unwrap();
+  assert_eq!(&init, b"INIT");
+  up_b.write_all(b"PING").await.unwrap();
+  up_b.flush().await.unwrap();
+  up_b.read_exact(&mut pong).await.unwrap();
+  assert_eq!(&pong, b"PONG");
+  up_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn http1_upgrade_error_cases_and_drop_cleanup() {
+  // 1. upgrade() on 200 OK returns ProtocolError.
+  let ok_srv = spawn_ok_server(b"not-an-upgrade").await;
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let ok_resp = http.get(format!("http://127.0.0.1:{}/ok", ok_srv.addr().port())).send().await.unwrap();
+  assert_eq!(ok_resp.status, 200);
+  let err = ok_resp.upgrade().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::ProtocolError), "expected ProtocolError for 200 OK, got: {err:?}");
+
+  // 2. Second upgrade() on a cloned 101 response returns ProtocolError,
+  // and dropping an un-upgraded 101 response closes the server socket promptly.
+  let (closed_tx, closed_rx) = oneshot::channel::<()>();
+  let closed_tx = Arc::new(std::sync::Mutex::new(Some(closed_tx)));
+  let closed_tx_srv = Arc::clone(&closed_tx);
+  let srv = spawn_raw_server(move |mut stream| {
+    let closed_tx_srv = Arc::clone(&closed_tx_srv);
+    async move {
+      let _req = read_http_head_async(&mut stream).await;
+      stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: drop-test\r\n\r\n").await.unwrap();
+      stream.flush().await.unwrap();
+      let mut buf = [0u8; 8];
+      let _ = stream.read(&mut buf).await;
+      if let Some(tx) = closed_tx_srv.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+    }
+  })
+  .await;
+  let url = format!("http://127.0.0.1:{}/drop", srv.addr().port());
+
+  // Cloned 101 response: first upgrade succeeds, second returns ProtocolError.
+  let r1 = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "drop-test").send().await.unwrap();
+  let r1_clone = r1.clone();
+  let up = r1.upgrade().await.expect("first upgrade succeeds");
+  let err2 = r1_clone.upgrade().await.unwrap_err();
+  assert_eq!(err2.code(), Some(HttpErrorCode::ProtocolError), "expected ProtocolError on second upgrade, got: {err2:?}");
+  drop(up);
+  closed_rx.await.expect("server observes EOF when upgraded stream drops");
+
+  // Un-upgraded 101 response dropped directly closes the server connection promptly.
+  let (drop_tx, drop_rx) = oneshot::channel::<()>();
+  let drop_tx = Arc::new(std::sync::Mutex::new(Some(drop_tx)));
+  let drop_tx_srv = Arc::clone(&drop_tx);
+  let srv2 = spawn_raw_server(move |mut stream| {
+    let drop_tx_srv = Arc::clone(&drop_tx_srv);
+    async move {
+      let _req = read_http_head_async(&mut stream).await;
+      stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: drop-test\r\n\r\n").await.unwrap();
+      stream.flush().await.unwrap();
+      let mut buf = [0u8; 8];
+      let _ = stream.read(&mut buf).await;
+      if let Some(tx) = drop_tx_srv.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
+    }
+  })
+  .await;
+  let r2 = http.get(format!("http://127.0.0.1:{}/drop2", srv2.addr().port())).header("Connection", "Upgrade").header("Upgrade", "drop-test").send().await.unwrap();
+  assert_eq!(r2.status, 101);
+  drop(r2);
+  drop_rx.await.expect("server observes EOF when un-upgraded 101 response drops");
+}
+
+#[tokio::test]
+async fn http1_upgrade_respects_ssrf_block_private_ips() {
+  let hits = Arc::new(AtomicUsize::new(0));
+  let hits_srv = Arc::clone(&hits);
+  let srv = spawn_raw_server(move |_stream| {
+    let hits_srv = Arc::clone(&hits_srv);
+    async move {
+      hits_srv.fetch_add(1, Ordering::Relaxed);
+    }
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default().block_private_ips(true).allow_loopback(false));
+  let url = format!("http://127.0.0.1:{}/ssrf-upgrade", srv.addr().port());
+  let err = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "echo-proto").send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::PolicyDenied), "expected SSRF PolicyDenied, got: {err:?}");
+  assert_eq!(hits.load(Ordering::Relaxed), 0, "SSRF guard must block before connecting");
+}
+
+#[cfg(feature = "tls")]
+mod tls_upgrade {
+  use std::io::{Read, Write};
+  use std::sync::Arc;
+
+  use cordis_http::{HttpConfig, ProxyConfig, TlsVersion, pq_crypto_provider};
+  use rustls::ServerConfig;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  use crate::common::tls_pki::{TEST_SERVER_CERT_PEM, TEST_SERVER_KEY_PEM, pem_certs, pem_key, spawn_tls_raw_server, test_tls_config};
+  use crate::common::*;
+
+  fn build_dual_alpn_tls_server_config() -> Arc<ServerConfig> {
+    let certs = pem_certs(TEST_SERVER_CERT_PEM);
+    let mut cfg = ServerConfig::builder_with_provider(pq_crypto_provider(false))
+      .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(certs, pem_key(TEST_SERVER_KEY_PEM))
+      .unwrap();
+    // Advertise h2 ahead of http/1.1 to verify upgrade requests force HTTP/1.1 ALPN under Auto.
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(cfg)
+  }
+
+  #[tokio::test]
+  async fn https_upgrade_tls_bidirectional_preserves_tls_info_and_dual_alpn() {
+    let _guard = tls_cache_read_guard().await;
+    let leaf_der = pem_certs(TEST_SERVER_CERT_PEM)[0].as_ref().to_vec();
+
+    let srv = spawn_tls_raw_server(build_dual_alpn_tls_server_config(), |stream| {
+      let mut buf = Vec::new();
+      if read_sync_http_head(stream, &mut buf).is_some() {
+        let head_and_tail = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tls-proto\r\n\r\nTLS-INIT";
+        if stream.write_all(head_and_tail).is_err() || stream.flush().is_err() {
+          return;
+        }
+        let mut msg = [0u8; 10];
+        if stream.read_exact(&mut msg).is_ok() && &msg == b"TLS-CLIENT" {
+          let _ = stream.write_all(b"TLS-SERVER");
+          let _ = stream.flush();
+          let mut drain = [0u8; 8];
+          let _ = stream.read(&mut drain);
+          stream.conn.send_close_notify();
+          let _ = stream.flush();
+        }
+      }
+    })
+    .await;
+
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)));
+    let url = format!("https://127.0.0.1:{}/tls-upgrade", srv.addr().port());
+    let resp = http.get(&url).header("Connection", "Upgrade").header("Upgrade", "tls-proto").send().await.unwrap();
+
+    assert_eq!(resp.status, 101);
+    assert_eq!(resp.headers.get("upgrade"), Some("tls-proto"));
+    let info = resp.tls_info().expect("expected TlsInfo on upgraded HTTPS response");
+    assert_eq!(info.peer_certificate(), Some(leaf_der.as_slice()));
+    assert_eq!(info.version(), Some(TlsVersion::Tls13));
+    assert_eq!(info.alpn_protocol(), Some(&b"http/1.1"[..]), "upgrade request must negotiate http/1.1 even on dual-stack h2/http1.1 TLS server");
+
+    let mut upgraded = resp.upgrade().await.expect("HTTPS 101 upgrade succeeds");
+    let mut init = [0u8; 8];
+    upgraded.read_exact(&mut init).await.unwrap();
+    assert_eq!(&init, b"TLS-INIT");
+
+    upgraded.write_all(b"TLS-CLIENT").await.unwrap();
+    upgraded.flush().await.unwrap();
+    let mut reply = [0u8; 10];
+    upgraded.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"TLS-SERVER");
+    upgraded.shutdown().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn https_upgrade_through_connect_proxy() {
+    let _guard = tls_cache_read_guard().await;
+    let leaf_der = pem_certs(TEST_SERVER_CERT_PEM)[0].as_ref().to_vec();
+
+    let target_srv = spawn_tls_raw_server(build_dual_alpn_tls_server_config(), |stream| {
+      let mut buf = Vec::new();
+      if read_sync_http_head(stream, &mut buf).is_some() {
+        let head_and_tail = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: proxy-proto\r\n\r\nPROXY-HELLO";
+        if stream.write_all(head_and_tail).is_err() || stream.flush().is_err() {
+          return;
+        }
+        let mut msg = [0u8; 6];
+        if stream.read_exact(&mut msg).is_ok() && &msg == b"TUNNEL" {
+          let _ = stream.write_all(b"OK-101");
+          let _ = stream.flush();
+          let mut drain = [0u8; 8];
+          let _ = stream.read(&mut drain);
+          stream.conn.send_close_notify();
+          let _ = stream.flush();
+        }
+      }
+    })
+    .await;
+
+    let (connect_proxy, targets) = spawn_connect_proxy(None).await;
+    let target_url = format!("https://127.0.0.1:{}/proxied-upgrade", target_srv.addr().port());
+    let (_ctx, http) = single_worker_http(HttpConfig::default().tls(test_tls_config().with_tls_info(true)).proxy(ProxyConfig::https(format!("http://127.0.0.1:{}", connect_proxy.addr().port()))));
+
+    let resp = http.get(&target_url).header("Connection", "Upgrade").header("Upgrade", "proxy-proto").send().await.unwrap();
+    assert_eq!(resp.status, 101);
+    let info = resp.tls_info().expect("proxied HTTPS upgrade must preserve TlsInfo");
+    assert_eq!(info.peer_certificate(), Some(leaf_der.as_slice()));
+    assert_eq!(info.alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert!(!targets.lock().unwrap().is_empty(), "CONNECT proxy must have tunneled the upgrade");
+
+    let mut upgraded = resp.upgrade().await.expect("proxied HTTPS upgrade succeeds");
+    let mut hello = [0u8; 11];
+    upgraded.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"PROXY-HELLO");
+
+    upgraded.write_all(b"TUNNEL").await.unwrap();
+    upgraded.flush().await.unwrap();
+    let mut reply = [0u8; 6];
+    upgraded.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"OK-101");
+    upgraded.shutdown().await.unwrap();
+  }
+}

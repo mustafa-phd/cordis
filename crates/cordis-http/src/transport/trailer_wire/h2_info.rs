@@ -1,4 +1,4 @@
-use super::{framing::MAX_HEAD_BYTES, status_text_for_1xx};
+use super::{framing::MAX_HEAD_BYTES, framing::parse_h2_frame_header, status_text_for_1xx};
 use crate::{
   body::HttpVersion,
   headers::HttpHeaders,
@@ -10,327 +10,34 @@ const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
 const MAX_DYNAMIC_TABLE_SIZE: usize = 65536;
 const MAX_HEADER_COUNT: usize = 256;
 
-const STATIC_TABLE: [(&str, &str); 61] = [
-  (":authority", ""),
-  (":method", "GET"),
-  (":method", "POST"),
-  (":path", "/"),
-  (":path", "/index.html"),
-  (":scheme", "http"),
-  (":scheme", "https"),
-  (":status", "200"),
-  (":status", "204"),
-  (":status", "206"),
-  (":status", "304"),
-  (":status", "400"),
-  (":status", "404"),
-  (":status", "500"),
-  ("accept-charset", ""),
-  ("accept-encoding", "gzip, deflate"),
-  ("accept-language", ""),
-  ("accept-ranges", ""),
-  ("accept", ""),
-  ("access-control-allow-origin", ""),
-  ("age", ""),
-  ("allow", ""),
-  ("authorization", ""),
-  ("cache-control", ""),
-  ("content-disposition", ""),
-  ("content-encoding", ""),
-  ("content-language", ""),
-  ("content-length", ""),
-  ("content-location", ""),
-  ("content-range", ""),
-  ("content-type", ""),
-  ("cookie", ""),
-  ("date", ""),
-  ("etag", ""),
-  ("expect", ""),
-  ("expires", ""),
-  ("from", ""),
-  ("host", ""),
-  ("if-match", ""),
-  ("if-modified-since", ""),
-  ("if-none-match", ""),
-  ("if-range", ""),
-  ("if-unmodified-since", ""),
-  ("last-modified", ""),
-  ("link", ""),
-  ("location", ""),
-  ("max-forwards", ""),
-  ("proxy-authenticate", ""),
-  ("proxy-authorization", ""),
-  ("range", ""),
-  ("referer", ""),
-  ("refresh", ""),
-  ("retry-after", ""),
-  ("server", ""),
-  ("set-cookie", ""),
-  ("strict-transport-security", ""),
-  ("transfer-encoding", ""),
-  ("user-agent", ""),
-  ("vary", ""),
-  ("via", ""),
-  ("www-authenticate", ""),
+const STATIC_TABLE: [&str; 61] = [
+  ":authority", ":method=GET", ":method=POST", ":path=/", ":path=/index.html", ":scheme=http", ":scheme=https", ":status=200", ":status=204", ":status=206", ":status=304", ":status=400",
+  ":status=404", ":status=500", "accept-charset", "accept-encoding=gzip, deflate", "accept-language", "accept-ranges", "accept", "access-control-allow-origin", "age", "allow", "authorization",
+  "cache-control", "content-disposition", "content-encoding", "content-language", "content-length", "content-location", "content-range", "content-type", "cookie", "date", "etag", "expect", "expires",
+  "from", "host", "if-match", "if-modified-since", "if-none-match", "if-range", "if-unmodified-since", "last-modified", "link", "location", "max-forwards", "proxy-authenticate",
+  "proxy-authorization", "range", "referer", "refresh", "retry-after", "server", "set-cookie", "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via", "www-authenticate",
 ];
 
-const HUFFMAN_CODES: [(u8, u32); 256] = [
-  (13, 0x1ff8),
-  (23, 0x7fffd8),
-  (28, 0xfffffe2),
-  (28, 0xfffffe3),
-  (28, 0xfffffe4),
-  (28, 0xfffffe5),
-  (28, 0xfffffe6),
-  (28, 0xfffffe7),
-  (28, 0xfffffe8),
-  (24, 0xffffea),
-  (30, 0x3ffffffc),
-  (28, 0xfffffe9),
-  (28, 0xfffffea),
-  (30, 0x3ffffffd),
-  (28, 0xfffffeb),
-  (28, 0xfffffec),
-  (28, 0xfffffed),
-  (28, 0xfffffee),
-  (28, 0xfffffef),
-  (28, 0xffffff0),
-  (28, 0xffffff1),
-  (28, 0xffffff2),
-  (30, 0x3ffffffe),
-  (28, 0xffffff3),
-  (28, 0xffffff4),
-  (28, 0xffffff5),
-  (28, 0xffffff6),
-  (28, 0xffffff7),
-  (28, 0xffffff8),
-  (28, 0xffffff9),
-  (28, 0xffffffa),
-  (28, 0xffffffb),
-  (6, 0x14),
-  (10, 0x3f8),
-  (10, 0x3f9),
-  (12, 0xffa),
-  (13, 0x1ff9),
-  (6, 0x15),
-  (8, 0xf8),
-  (11, 0x7fa),
-  (10, 0x3fa),
-  (10, 0x3fb),
-  (8, 0xf9),
-  (11, 0x7fb),
-  (8, 0xfa),
-  (6, 0x16),
-  (6, 0x17),
-  (6, 0x18),
-  (5, 0x0),
-  (5, 0x1),
-  (5, 0x2),
-  (6, 0x19),
-  (6, 0x1a),
-  (6, 0x1b),
-  (6, 0x1c),
-  (6, 0x1d),
-  (6, 0x1e),
-  (6, 0x1f),
-  (7, 0x5c),
-  (8, 0xfb),
-  (15, 0x7ffc),
-  (6, 0x20),
-  (12, 0xffb),
-  (10, 0x3fc),
-  (13, 0x1ffa),
-  (6, 0x21),
-  (7, 0x5d),
-  (7, 0x5e),
-  (7, 0x5f),
-  (7, 0x60),
-  (7, 0x61),
-  (7, 0x62),
-  (7, 0x63),
-  (7, 0x64),
-  (7, 0x65),
-  (7, 0x66),
-  (7, 0x67),
-  (7, 0x68),
-  (7, 0x69),
-  (7, 0x6a),
-  (7, 0x6b),
-  (7, 0x6c),
-  (7, 0x6d),
-  (7, 0x6e),
-  (7, 0x6f),
-  (7, 0x70),
-  (7, 0x71),
-  (7, 0x72),
-  (8, 0xfc),
-  (7, 0x73),
-  (8, 0xfd),
-  (13, 0x1ffb),
-  (19, 0x7fff0),
-  (13, 0x1ffc),
-  (14, 0x3ffc),
-  (6, 0x22),
-  (15, 0x7ffd),
-  (5, 0x3),
-  (6, 0x23),
-  (5, 0x4),
-  (6, 0x24),
-  (5, 0x5),
-  (6, 0x25),
-  (6, 0x26),
-  (6, 0x27),
-  (5, 0x6),
-  (7, 0x74),
-  (7, 0x75),
-  (6, 0x28),
-  (6, 0x29),
-  (6, 0x2a),
-  (5, 0x7),
-  (6, 0x2b),
-  (7, 0x76),
-  (6, 0x2c),
-  (5, 0x8),
-  (5, 0x9),
-  (6, 0x2d),
-  (7, 0x77),
-  (7, 0x78),
-  (7, 0x79),
-  (7, 0x7a),
-  (7, 0x7b),
-  (15, 0x7ffe),
-  (11, 0x7fc),
-  (14, 0x3ffd),
-  (13, 0x1ffd),
-  (28, 0xffffffc),
-  (20, 0xfffe6),
-  (22, 0x3fffd2),
-  (20, 0xfffe7),
-  (20, 0xfffe8),
-  (22, 0x3fffd3),
-  (22, 0x3fffd4),
-  (22, 0x3fffd5),
-  (23, 0x7fffd9),
-  (22, 0x3fffd6),
-  (23, 0x7fffda),
-  (23, 0x7fffdb),
-  (23, 0x7fffdc),
-  (23, 0x7fffdd),
-  (23, 0x7fffde),
-  (24, 0xffffeb),
-  (23, 0x7fffdf),
-  (24, 0xffffec),
-  (24, 0xffffed),
-  (22, 0x3fffd7),
-  (23, 0x7fffe0),
-  (24, 0xffffee),
-  (23, 0x7fffe1),
-  (23, 0x7fffe2),
-  (23, 0x7fffe3),
-  (23, 0x7fffe4),
-  (21, 0x1fffdc),
-  (22, 0x3fffd8),
-  (23, 0x7fffe5),
-  (22, 0x3fffd9),
-  (23, 0x7fffe6),
-  (23, 0x7fffe7),
-  (24, 0xffffef),
-  (22, 0x3fffda),
-  (21, 0x1fffdd),
-  (20, 0xfffe9),
-  (22, 0x3fffdb),
-  (22, 0x3fffdc),
-  (23, 0x7fffe8),
-  (23, 0x7fffe9),
-  (21, 0x1fffde),
-  (23, 0x7fffea),
-  (22, 0x3fffdd),
-  (22, 0x3fffde),
-  (24, 0xfffff0),
-  (21, 0x1fffdf),
-  (22, 0x3fffdf),
-  (23, 0x7fffeb),
-  (23, 0x7fffec),
-  (21, 0x1fffe0),
-  (21, 0x1fffe1),
-  (22, 0x3fffe0),
-  (21, 0x1fffe2),
-  (23, 0x7fffed),
-  (22, 0x3fffe1),
-  (23, 0x7fffee),
-  (23, 0x7fffef),
-  (20, 0xfffea),
-  (22, 0x3fffe2),
-  (22, 0x3fffe3),
-  (22, 0x3fffe4),
-  (23, 0x7ffff0),
-  (22, 0x3fffe5),
-  (22, 0x3fffe6),
-  (23, 0x7ffff1),
-  (26, 0x3ffffe0),
-  (26, 0x3ffffe1),
-  (20, 0xfffeb),
-  (19, 0x7fff1),
-  (22, 0x3fffe7),
-  (23, 0x7ffff2),
-  (22, 0x3fffe8),
-  (25, 0x1ffffec),
-  (26, 0x3ffffe2),
-  (26, 0x3ffffe3),
-  (26, 0x3ffffe4),
-  (27, 0x7ffffde),
-  (27, 0x7ffffdf),
-  (26, 0x3ffffe5),
-  (24, 0xfffff1),
-  (25, 0x1ffffed),
-  (19, 0x7fff2),
-  (21, 0x1fffe3),
-  (26, 0x3ffffe6),
-  (27, 0x7ffffe0),
-  (27, 0x7ffffe1),
-  (26, 0x3ffffe7),
-  (27, 0x7ffffe2),
-  (24, 0xfffff2),
-  (21, 0x1fffe4),
-  (21, 0x1fffe5),
-  (26, 0x3ffffe8),
-  (26, 0x3ffffe9),
-  (28, 0xffffffd),
-  (27, 0x7ffffe3),
-  (27, 0x7ffffe4),
-  (27, 0x7ffffe5),
-  (20, 0xfffec),
-  (24, 0xfffff3),
-  (20, 0xfffed),
-  (21, 0x1fffe6),
-  (22, 0x3fffe9),
-  (21, 0x1fffe7),
-  (21, 0x1fffe8),
-  (23, 0x7ffff3),
-  (22, 0x3fffea),
-  (22, 0x3fffeb),
-  (25, 0x1ffffee),
-  (25, 0x1ffffef),
-  (24, 0xfffff4),
-  (24, 0xfffff5),
-  (26, 0x3ffffea),
-  (23, 0x7ffff4),
-  (26, 0x3ffffeb),
-  (27, 0x7ffffe6),
-  (26, 0x3ffffec),
-  (26, 0x3ffffed),
-  (27, 0x7ffffe7),
-  (27, 0x7ffffe8),
-  (27, 0x7ffffe9),
-  (27, 0x7ffffea),
-  (27, 0x7ffffeb),
-  (28, 0xffffffe),
-  (27, 0x7ffffec),
-  (27, 0x7ffffed),
-  (27, 0x7ffffee),
-  (27, 0x7ffffef),
-  (27, 0x7fffff0),
-  (26, 0x3ffffee),
+// Packed (bits << 32) | code entries from RFC 7541 Appendix B.
+const HUFFMAN_CODES: [u64; 256] = [
+  0xd00001ff8, 0x17007fffd8, 0x1c0fffffe2, 0x1c0fffffe3, 0x1c0fffffe4, 0x1c0fffffe5, 0x1c0fffffe6, 0x1c0fffffe7, 0x1c0fffffe8, 0x1800ffffea, 0x1e3ffffffc, 0x1c0fffffe9, 0x1c0fffffea, 0x1e3ffffffd,
+  0x1c0fffffeb, 0x1c0fffffec, 0x1c0fffffed, 0x1c0fffffee, 0x1c0fffffef, 0x1c0ffffff0, 0x1c0ffffff1, 0x1c0ffffff2, 0x1e3ffffffe, 0x1c0ffffff3, 0x1c0ffffff4, 0x1c0ffffff5, 0x1c0ffffff6, 0x1c0ffffff7,
+  0x1c0ffffff8, 0x1c0ffffff9, 0x1c0ffffffa, 0x1c0ffffffb, 0x600000014, 0xa000003f8, 0xa000003f9, 0xc00000ffa, 0xd00001ff9, 0x600000015, 0x8000000f8, 0xb000007fa, 0xa000003fa, 0xa000003fb,
+  0x8000000f9, 0xb000007fb, 0x8000000fa, 0x600000016, 0x600000017, 0x600000018, 0x500000000, 0x500000001, 0x500000002, 0x600000019, 0x60000001a, 0x60000001b, 0x60000001c, 0x60000001d, 0x60000001e,
+  0x60000001f, 0x70000005c, 0x8000000fb, 0xf00007ffc, 0x600000020, 0xc00000ffb, 0xa000003fc, 0xd00001ffa, 0x600000021, 0x70000005d, 0x70000005e, 0x70000005f, 0x700000060, 0x700000061, 0x700000062,
+  0x700000063, 0x700000064, 0x700000065, 0x700000066, 0x700000067, 0x700000068, 0x700000069, 0x70000006a, 0x70000006b, 0x70000006c, 0x70000006d, 0x70000006e, 0x70000006f, 0x700000070, 0x700000071,
+  0x700000072, 0x8000000fc, 0x700000073, 0x8000000fd, 0xd00001ffb, 0x130007fff0, 0xd00001ffc, 0xe00003ffc, 0x600000022, 0xf00007ffd, 0x500000003, 0x600000023, 0x500000004, 0x600000024, 0x500000005,
+  0x600000025, 0x600000026, 0x600000027, 0x500000006, 0x700000074, 0x700000075, 0x600000028, 0x600000029, 0x60000002a, 0x500000007, 0x60000002b, 0x700000076, 0x60000002c, 0x500000008, 0x500000009,
+  0x60000002d, 0x700000077, 0x700000078, 0x700000079, 0x70000007a, 0x70000007b, 0xf00007ffe, 0xb000007fc, 0xe00003ffd, 0xd00001ffd, 0x1c0ffffffc, 0x14000fffe6, 0x16003fffd2, 0x14000fffe7,
+  0x14000fffe8, 0x16003fffd3, 0x16003fffd4, 0x16003fffd5, 0x17007fffd9, 0x16003fffd6, 0x17007fffda, 0x17007fffdb, 0x17007fffdc, 0x17007fffdd, 0x17007fffde, 0x1800ffffeb, 0x17007fffdf, 0x1800ffffec,
+  0x1800ffffed, 0x16003fffd7, 0x17007fffe0, 0x1800ffffee, 0x17007fffe1, 0x17007fffe2, 0x17007fffe3, 0x17007fffe4, 0x15001fffdc, 0x16003fffd8, 0x17007fffe5, 0x16003fffd9, 0x17007fffe6, 0x17007fffe7,
+  0x1800ffffef, 0x16003fffda, 0x15001fffdd, 0x14000fffe9, 0x16003fffdb, 0x16003fffdc, 0x17007fffe8, 0x17007fffe9, 0x15001fffde, 0x17007fffea, 0x16003fffdd, 0x16003fffde, 0x1800fffff0, 0x15001fffdf,
+  0x16003fffdf, 0x17007fffeb, 0x17007fffec, 0x15001fffe0, 0x15001fffe1, 0x16003fffe0, 0x15001fffe2, 0x17007fffed, 0x16003fffe1, 0x17007fffee, 0x17007fffef, 0x14000fffea, 0x16003fffe2, 0x16003fffe3,
+  0x16003fffe4, 0x17007ffff0, 0x16003fffe5, 0x16003fffe6, 0x17007ffff1, 0x1a03ffffe0, 0x1a03ffffe1, 0x14000fffeb, 0x130007fff1, 0x16003fffe7, 0x17007ffff2, 0x16003fffe8, 0x1901ffffec, 0x1a03ffffe2,
+  0x1a03ffffe3, 0x1a03ffffe4, 0x1b07ffffde, 0x1b07ffffdf, 0x1a03ffffe5, 0x1800fffff1, 0x1901ffffed, 0x130007fff2, 0x15001fffe3, 0x1a03ffffe6, 0x1b07ffffe0, 0x1b07ffffe1, 0x1a03ffffe7, 0x1b07ffffe2,
+  0x1800fffff2, 0x15001fffe4, 0x15001fffe5, 0x1a03ffffe8, 0x1a03ffffe9, 0x1c0ffffffd, 0x1b07ffffe3, 0x1b07ffffe4, 0x1b07ffffe5, 0x14000fffec, 0x1800fffff3, 0x14000fffed, 0x15001fffe6, 0x16003fffe9,
+  0x15001fffe7, 0x15001fffe8, 0x17007ffff3, 0x16003fffea, 0x16003fffeb, 0x1901ffffee, 0x1901ffffef, 0x1800fffff4, 0x1800fffff5, 0x1a03ffffea, 0x17007ffff4, 0x1a03ffffeb, 0x1b07ffffe6, 0x1a03ffffec,
+  0x1a03ffffed, 0x1b07ffffe7, 0x1b07ffffe8, 0x1b07ffffe9, 0x1b07ffffea, 0x1b07ffffeb, 0x1c0ffffffe, 0x1b07ffffec, 0x1b07ffffed, 0x1b07ffffee, 0x1b07ffffef, 0x1b07fffff0, 0x1a03ffffee,
 ];
 
 const LEAF_FLAG: u16 = 0x8000;
@@ -340,7 +47,8 @@ fn huffman_trie() -> &'static [[u16; 2]] {
   static TRIE: OnceLock<Vec<[u16; 2]>> = OnceLock::new();
   TRIE.get_or_init(|| {
     let mut nodes = vec![[INVALID_NODE; 2]];
-    for (sym, &(bits, code)) in HUFFMAN_CODES.iter().enumerate() {
+    for (sym, &packed) in HUFFMAN_CODES.iter().enumerate() {
+      let (bits, code) = ((packed >> 32) as u8, packed as u32);
       let mut cur = 0usize;
       for shift in (0..bits).rev() {
         let bit = ((code >> shift) & 1) as usize;
@@ -442,8 +150,8 @@ impl HpackDecoder {
     Self { dynamic: VecDeque::new(), size: 0, max_size: DEFAULT_DYNAMIC_TABLE_SIZE }
   }
 
-  fn evict(&mut self) {
-    while self.size > self.max_size {
+  fn evict(&mut self, target_size: usize) {
+    while self.size > target_size {
       let Some((k, v)) = self.dynamic.pop_back() else {
         self.size = 0;
         break;
@@ -459,13 +167,7 @@ impl HpackDecoder {
       self.size = 0;
       return;
     }
-    while self.size.saturating_add(entry_size) > self.max_size {
-      let Some((k, v)) = self.dynamic.pop_back() else {
-        self.size = 0;
-        break;
-      };
-      self.size = self.size.saturating_sub(k.len() + v.len() + 32);
-    }
+    self.evict(self.max_size - entry_size);
     self.size += entry_size;
     self.dynamic.push_front((name, value));
   }
@@ -475,7 +177,8 @@ impl HpackDecoder {
       return None;
     }
     if idx <= STATIC_TABLE.len() {
-      return Some(STATIC_TABLE[idx - 1]);
+      let entry = STATIC_TABLE[idx - 1];
+      return Some(entry.split_once('=').unwrap_or((entry, "")));
     }
     let dyn_idx = idx - STATIC_TABLE.len() - 1;
     self.dynamic.get(dyn_idx).map(|(k, v)| (k.as_str(), v.as_str()))
@@ -492,25 +195,21 @@ impl HpackDecoder {
         if out.len() < MAX_HEADER_COUNT {
           out.push((k.to_owned(), v.to_owned()));
         }
-      } else if (b & 0x40) != 0 {
-        let idx = decode_int(src, &mut pos, 6)?;
-        let name = if idx == 0 { decode_string(src, &mut pos)? } else { self.get(idx)?.0.to_owned() };
-        let value = decode_string(src, &mut pos)?;
-        self.insert(name.clone(), value.clone());
-        if out.len() < MAX_HEADER_COUNT {
-          out.push((name, value));
-        }
-      } else if (b & 0x20) != 0 {
+      } else if (b & 0xE0) == 0x20 {
         let new_max = decode_int(src, &mut pos, 5)?;
         if new_max > MAX_DYNAMIC_TABLE_SIZE {
           return None;
         }
         self.max_size = new_max;
-        self.evict();
+        self.evict(new_max);
       } else {
-        let idx = decode_int(src, &mut pos, 4)?;
+        let indexed = (b & 0x40) != 0;
+        let idx = decode_int(src, &mut pos, if indexed { 6 } else { 4 })?;
         let name = if idx == 0 { decode_string(src, &mut pos)? } else { self.get(idx)?.0.to_owned() };
         let value = decode_string(src, &mut pos)?;
+        if indexed {
+          self.insert(name.clone(), value.clone());
+        }
         if out.len() < MAX_HEADER_COUNT {
           out.push((name, value));
         }
@@ -556,10 +255,7 @@ impl H2InfoReader {
         if self.hdr_len < 9 {
           break;
         }
-        let len = ((self.hdr[0] as usize) << 16) | ((self.hdr[1] as usize) << 8) | (self.hdr[2] as usize);
-        let ftype = self.hdr[3];
-        let flags = self.hdr[4];
-        let stream_id = u32::from_be_bytes([self.hdr[5] & 0x7F, self.hdr[6], self.hdr[7], self.hdr[8]]);
+        let (len, ftype, flags, stream_id) = parse_h2_frame_header(&self.hdr);
         self.hdr_len = 0;
         self.payload_rem = len;
         self.action = match ftype {
@@ -600,8 +296,8 @@ impl H2InfoReader {
   }
 
   fn consume_payload(&mut self, mut chunk: &[u8]) {
-    match &mut self.action {
-      FrameAction::Skip => {}
+    let slice = match &mut self.action {
+      FrameAction::Skip => return,
       FrameAction::Headers { pad_len_pending, priority_rem, pad_rem, .. } => {
         if *pad_len_pending && !chunk.is_empty() {
           *pad_rem = usize::from(chunk[0]);
@@ -616,26 +312,16 @@ impl H2InfoReader {
         if chunk.is_empty() {
           return;
         }
-        let body_len = if self.payload_rem < *pad_rem {
-          let trim = (*pad_rem - self.payload_rem).min(chunk.len());
-          chunk.len() - trim
-        } else {
-          chunk.len()
-        };
-        if self.header_block.len().saturating_add(body_len) > MAX_HEAD_BYTES {
-          self.failed = true;
-          return;
-        }
-        self.header_block.extend_from_slice(&chunk[..body_len]);
+        let body_len = if self.payload_rem < *pad_rem { chunk.len() - (*pad_rem - self.payload_rem).min(chunk.len()) } else { chunk.len() };
+        &chunk[..body_len]
       }
-      FrameAction::Continuation { .. } => {
-        if self.header_block.len().saturating_add(chunk.len()) > MAX_HEAD_BYTES {
-          self.failed = true;
-          return;
-        }
-        self.header_block.extend_from_slice(chunk);
-      }
+      FrameAction::Continuation { .. } => chunk,
+    };
+    if self.header_block.len().saturating_add(slice.len()) > MAX_HEAD_BYTES {
+      self.failed = true;
+      return;
     }
+    self.header_block.extend_from_slice(slice);
   }
 
   fn finish_frame(&mut self, hook: &InformationalHook) {

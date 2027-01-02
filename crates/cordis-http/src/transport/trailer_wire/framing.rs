@@ -8,6 +8,12 @@ pub(super) const MAX_TRAILER_HEADERS: usize = 256;
 pub(super) const MAX_TRAILER_SECTION_BYTES: usize = 64 * 1024;
 const H2_MAX_FRAME_SIZE: usize = 16_384;
 
+#[inline]
+pub(super) fn parse_h2_frame_header(hdr: &[u8; 9]) -> (usize, u8, u8, u32) {
+  let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+  (len, hdr[3], hdr[4], u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]))
+}
+
 pub(in crate::transport) fn parse_trailer_id(raw: &str) -> Option<u128> {
   let s = raw.trim();
   if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {

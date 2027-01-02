@@ -27,3 +27,5 @@ mod tls_info;
 mod trailers;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
+#[cfg(not(target_arch = "wasm32"))]
+mod upgrade;

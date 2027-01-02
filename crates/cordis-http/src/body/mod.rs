@@ -1,10 +1,16 @@
 mod charset;
 mod request;
 mod response;
+#[cfg(not(target_arch = "wasm32"))]
+mod upgrade;
 
 pub use self::request::RequestBody;
 pub(crate) use self::response::CacheCaptureResult;
 pub use self::response::{HttpResponse, ResponseBody};
+#[cfg(not(target_arch = "wasm32"))]
+pub use self::upgrade::Upgraded;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use self::upgrade::{UpgradeWriteCmd, UpgradeWriteErr};
 
 use crate::{error::HttpError, headers::HttpHeaders};
 use bytes::Bytes;
