@@ -1,6 +1,9 @@
 use crate::common::{adv_ms, clock_now_ms, ms, wait_for_alive_tasks, yield_n, yield_until};
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, ExclusionCalendar, FailurePolicy, JobOptions, JobOptionsUpdate, OverlapPolicy, ScheduleError, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
+use cordis_timer::{
+  CronSchedule, ExclusionCalendar, FailurePolicy, JobOptions, JobOptionsUpdate, OverlapPolicy, RetryPolicy, ScheduleError, TimerCompletedEvent, TimerFailedEvent, TimerRemovalReason,
+  TimerRemovedEvent, TimerSchedule, TimerService, TimerStartedEvent,
+};
 use std::sync::{
   Arc, Mutex,
   atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -1076,4 +1079,151 @@ async fn failure_policy_pause_on_error_and_pause_after_consecutive_failures() {
   h3.cancel();
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_option_update_defers_eviction_for_running_skip_buffer_one_and_oneshot() {
+  async fn verify_case(name: &str, schedule: TimerSchedule, overlap: Option<OverlapPolicy>, trigger_buffered_tick: bool, use_end_at: bool) {
+    let ctx = Context::new();
+    let timer = TimerService;
+
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let removed_reason = Arc::new(Mutex::new(None::<TimerRemovalReason>));
+    let target_id = Arc::new(AtomicU64::new(0));
+
+    let (ev_s, tid_s) = (Arc::clone(&events), Arc::clone(&target_id));
+    let _ds = ctx
+      .on_default::<TimerStartedEvent, _>(move |p| {
+        if p.job_id == tid_s.load(Ordering::Acquire) {
+          ev_s.lock().unwrap().push("started");
+        }
+        Ok(())
+      })
+      .unwrap();
+    let (ev_f, tid_f) = (Arc::clone(&events), Arc::clone(&target_id));
+    let _df = ctx
+      .on_default::<TimerFailedEvent, _>(move |p| {
+        if p.job_id == tid_f.load(Ordering::Acquire) {
+          ev_f.lock().unwrap().push("failed");
+        }
+        Ok(())
+      })
+      .unwrap();
+    let (ev_c, tid_c) = (Arc::clone(&events), Arc::clone(&target_id));
+    let _dc = ctx
+      .on_default::<TimerCompletedEvent, _>(move |p| {
+        if p.job_id == tid_c.load(Ordering::Acquire) {
+          ev_c.lock().unwrap().push("completed");
+        }
+        Ok(())
+      })
+      .unwrap();
+    let (ev_r, rr_cb, tid_r) = (Arc::clone(&events), Arc::clone(&removed_reason), Arc::clone(&target_id));
+    let _dr = ctx
+      .on_default::<TimerRemovedEvent, _>(move |p| {
+        if p.job_id == tid_r.load(Ordering::Acquire) {
+          ev_r.lock().unwrap().push("removed");
+          *rr_cb.lock().unwrap() = Some(p.reason);
+        }
+        Ok(())
+      })
+      .unwrap();
+
+    let gate = Arc::new(Notify::new());
+    let attempts = Arc::new(Mutex::new(Vec::<(u64, u32, bool)>::new()));
+    let (gate_cb, attempts_cb) = (Arc::clone(&gate), Arc::clone(&attempts));
+
+    let mut opts = JobOptions::new().with_name(name).with_retry_policy(RetryPolicy::fixed(2, ms(25)));
+    if let Some(policy) = overlap {
+      opts = opts.with_overlap(policy);
+    }
+
+    let handle = timer
+      .try_schedule_in_with_context(&ctx, schedule, opts, move |jctx| {
+        let (gate, attempts) = (Arc::clone(&gate_cb), Arc::clone(&attempts_cb));
+        async move {
+          attempts.lock().unwrap().push((jctx.run_number(), jctx.attempt(), jctx.is_retry()));
+          if jctx.attempt() == 1 {
+            gate.notified().await;
+            return Err::<(), _>(cordis_core::CoreError::custom("transient failure"));
+          }
+          Ok(())
+        }
+      })
+      .unwrap();
+    target_id.store(handle.id(), Ordering::Release);
+
+    adv_ms(100).await;
+    yield_until(|| attempts.lock().unwrap().len() == 1, "initial attempt started").await;
+    assert!(handle.is_active());
+    assert!(handle.is_running());
+
+    if trigger_buffered_tick {
+      // Advance past one period while attempt 1 is still in-flight so BufferOne records a buffered tick.
+      adv_ms(100).await;
+      yield_n(4).await;
+    }
+
+    let (update, expected_reason) = if use_end_at {
+      let past = clock_now_ms(&ctx, &timer).saturating_sub(1);
+      (JobOptionsUpdate::new().with_end_at_ms(Some(past)), TimerRemovalReason::Completed)
+    } else {
+      (JobOptionsUpdate::new().with_max_runs(Some(1)), TimerRemovalReason::MaxRuns)
+    };
+    handle.update_options(update).unwrap();
+
+    // Eviction must be deferred while in-flight: job stays active/running, name remains exclusive, no Removed event yet.
+    assert!(handle.is_active(), "{name}: running job must remain active after terminal option update");
+    assert!(handle.is_running(), "{name}: running job must remain running after terminal option update");
+    assert_eq!(handle.next_run(), None, "{name}: stopped job must not advertise a next run");
+    assert_eq!(
+      timer.schedule_in(&ctx, TimerSchedule::After(ms(50)), JobOptions::new().with_name(name), || async {}).unwrap_err(),
+      ScheduleError::DuplicateName,
+      "{name}: unique name must remain reserved while in-flight"
+    );
+    assert_eq!(*events.lock().unwrap(), vec!["started"], "{name}: Removed must not emit before completion");
+
+    // Release attempt 1 so it fails; pending retry must be preserved rather than silently cancelled.
+    gate.notify_one();
+    yield_until(|| events.lock().unwrap().as_slice() == ["started", "failed"], "attempt 1 failed").await;
+    assert!(handle.is_active(), "{name}: job must remain active during retry backoff");
+    assert!(handle.is_running(), "{name}: job must remain running during retry backoff");
+    assert_eq!(
+      timer.schedule_in(&ctx, TimerSchedule::After(ms(50)), JobOptions::new().with_name(name), || async {}).unwrap_err(),
+      ScheduleError::DuplicateName,
+      "{name}: unique name must remain reserved during retry backoff"
+    );
+
+    // Advance past retry backoff; attempt 2 runs, succeeds, and only then evicts the job.
+    adv_ms(25).await;
+    yield_until(|| !handle.is_active() && removed_reason.lock().unwrap().is_some(), "retry completed and job evicted").await;
+
+    assert!(!handle.is_running());
+    assert_eq!(handle.runs(), 1);
+    assert_eq!(*attempts.lock().unwrap(), vec![(1, 1, false), (1, 2, true)], "{name}: retry attempt must execute after initial failure");
+    assert_eq!(*events.lock().unwrap(), vec!["started", "failed", "started", "completed", "removed"], "{name}: lifecycle events must end with Removed after Completed");
+    assert_eq!(*removed_reason.lock().unwrap(), Some(expected_reason));
+
+    // Unique name is now released and reusable.
+    let replacement = timer.schedule_in(&ctx, TimerSchedule::After(ms(50)), JobOptions::new().with_name(name), || async {}).unwrap();
+    replacement.cancel();
+
+    // Advancing further time must not trigger additional runs or buffered ticks.
+    step_ms(100, 3).await;
+    assert_eq!(attempts.lock().unwrap().len(), 2, "{name}: stopped job must not run again");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Default OverlapPolicy::Skip (via max_runs and via end_at_ms).
+  verify_case("defer-skip-max-runs", TimerSchedule::Every(ms(100)), None, false, false).await;
+  verify_case("defer-skip-end-at", TimerSchedule::Every(ms(100)), Some(OverlapPolicy::Skip), false, true).await;
+
+  // OverlapPolicy::BufferOne with a pending buffered tick recorded before update_options.
+  verify_case("defer-buffer-one-max-runs", TimerSchedule::Every(ms(100)), Some(OverlapPolicy::BufferOne), true, false).await;
+  verify_case("defer-buffer-one-end-at", TimerSchedule::Every(ms(100)), Some(OverlapPolicy::BufferOne), true, true).await;
+
+  // Oneshot TimerSchedule::After (via max_runs and via end_at_ms).
+  verify_case("defer-oneshot-max-runs", TimerSchedule::After(ms(100)), None, false, false).await;
+  verify_case("defer-oneshot-end-at", TimerSchedule::After(ms(100)), None, false, true).await;
 }
