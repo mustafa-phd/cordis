@@ -1104,3 +1104,49 @@ fn file_exporter_startup_cleanup_preserves_locked_live_gzip_temp_and_removes_unl
   assert!(!live_tmp.exists(), "once the advisory lock is released, startup cleanup must remove the now-orphaned .cordis-gz-*.tmp file");
   exp2.shutdown();
 }
+
+#[test]
+fn file_exporter_offloads_gzip_and_fsync_to_background_rotation_worker() {
+  const CHILD_ENV: &str = "CORDIS_TEST_FILE_ROT_WORKER_CHILD";
+  if std::env::var_os(CHILD_ENV).is_some() {
+    let dir = TempDir::new("file-rot-worker");
+    let active = dir.join("app.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true).with_max_files(Some(4))).unwrap();
+
+    // Before any rotation occurs, the background rotation worker must not be spawned.
+    exp.export(&make_msg(1, 1_700_000_000_001, "small-initial")).unwrap();
+    exp.flush();
+    #[cfg(target_os = "linux")]
+    assert!(!has_worker_thread(|n| n == "cordis-file-rot"), "rotation worker must be spawned lazily only on first rotation");
+
+    // Trigger several rotations with compressible payloads; cordis-file offloads gzip + fsync to cordis-file-rot.
+    let pad = "compressible-async-rotation-payload-".repeat(4);
+    for i in 0..6u64 {
+      exp.export(&make_msg(i + 2, 1_700_000_000_010 + i * 1_000, &format!("rot-{i}-{pad}"))).unwrap();
+    }
+    exp.flush();
+    #[cfg(target_os = "linux")]
+    assert!(has_worker_thread(|n| n == "cordis-file-rot"), "expected cordis-file-rot background worker thread after rotation");
+
+    // Shutdown must drain all queued rotations and join cordis-file-rot cleanly.
+    exp.shutdown();
+    #[cfg(target_os = "linux")]
+    assert!(!has_worker_thread(|n| n == "cordis-file-rot"), "cordis-file-rot must exit cleanly on shutdown");
+    assert_eq!(exp.last_error(), None);
+
+    let mut archives: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("app.log.")).collect();
+    archives.sort();
+    assert_eq!(archives.len(), 4, "expected 4 compressed archives retained: {archives:?}");
+    for name in &archives {
+      assert!(name.ends_with(".gz"), "expected .gz archive, got {name}");
+      let out = Command::new("gzip").args(["-dc"]).arg(dir.join(name)).output().expect("gzip -dc must run");
+      assert!(out.status.success(), "gzip -dc failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    std::process::exit(0);
+  }
+
+  let exe = std::env::current_exe().unwrap();
+  let status =
+    Command::new(exe).args(["--exact", "file_reopen::file_exporter_offloads_gzip_and_fsync_to_background_rotation_worker", "--nocapture", "--test-threads=1"]).env(CHILD_ENV, "1").status().unwrap();
+  assert!(status.success(), "child test failed: {status:?}");
+}

@@ -1,26 +1,29 @@
-use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, mpsc as std_mpsc};
+use std::thread;
 use std::time::Duration;
 
 use super::native::{ConsoleBackend, FILE_WRITE_BUF_CAP, Sink};
 use super::{ErrorSlot, Exporter, ExporterConfig, RotationPolicy};
 use crate::format::FormatOptions;
 use crate::message::Message;
+use cordis_core::lock::lock;
 #[cfg(unix)]
 use cordis_fs::local::safe_open::CapMetadataExt as _;
 use cordis_fs::local::safe_open::{
   CapDir, SafeOpenOptions, create_dir_all_nofollow_temp as create_dir_all_nofollow, has_trailing_separator, open_leaf_nofollow_in_dir, open_regular_file_in_dir, rename_noreplace, sync_dir,
 };
-use cordis_integrity::ascii::DEC_DIGITS_LUT;
+use cordis_integrity::ascii::{DEC_DIGITS_LUT, parse_ascii_u64};
 
 const GZIP_TEMP_ATTEMPTS: usize = 64;
+const ROTATION_QUEUE_CAP: usize = 64;
 static GZIP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static GZIP_TEMP_SEED: LazyLock<u64> = LazyLock::new(|| {
   let mut hasher = RandomState::new().build_hasher();
@@ -172,15 +175,8 @@ impl CachedArchive {
     (self.ts_ms, self.stamp, self.seq, self.name.as_os_str())
   }
 }
-fn parse_digits(b: &[u8]) -> Option<u32> {
-  let mut v = 0u32;
-  for &c in b {
-    v = v * 10 + u32::from(c.checked_sub(b'0')?);
-  }
-  Some(v)
-}
 fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
-  let (y, m, d) = (i64::from(parse_digits(&sb[0..4])?), parse_digits(&sb[5..7])?, parse_digits(&sb[8..10])?);
+  let (y, m, d) = (i64::try_from(parse_ascii_u64(&sb[0..4])?).ok()?, u32::try_from(parse_ascii_u64(&sb[5..7])?).ok()?, u32::try_from(parse_ascii_u64(&sb[8..10])?).ok()?);
   if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
     return None;
   }
@@ -188,8 +184,8 @@ fn stamp_epoch_ms(sb: &[u8]) -> Option<u64> {
   if cordis_integrity::civil_from_days(days) != (y, m as u8, d as u8) {
     return None;
   }
-  let hour = if sb.len() >= 13 { parse_digits(&sb[11..13])? } else { 0 };
-  let min = if sb.len() >= 16 { parse_digits(&sb[14..16])? } else { 0 };
+  let hour = if sb.len() >= 13 { u32::try_from(parse_ascii_u64(&sb[11..13])?).ok()? } else { 0 };
+  let min = if sb.len() >= 16 { u32::try_from(parse_ascii_u64(&sb[14..16])?).ok()? } else { 0 };
   if hour >= 24 || min >= 60 {
     return None;
   }
@@ -224,7 +220,7 @@ fn scan_archives(dir: &CapDir, base: &str, max_entries: usize) -> io::Result<(Ve
       };
       let mut key = [0u8; 16];
       key[..sb.len()].copy_from_slice(sb);
-      sq.parse().ok().map(|s| (key, s, bucket_start_ms, bucket_span_ms))
+      parse_ascii_u64(sq.as_bytes()).map(|s| (key, s, bucket_start_ms, bucket_span_ms))
     }) {
       let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
       let bucket_end_ms = bucket_start_ms.saturating_add(bucket_span_ms);
@@ -284,8 +280,204 @@ pub(super) struct BucketWindow {
   pub(super) end_ms: u64,
   pub(super) should_rotate: bool,
 }
+struct ArchiveTask {
+  src_name: String,
+  gz_name: Option<String>,
+  stamp: [u8; 16],
+  seq: u64,
+  archived_bytes: u64,
+  ts_ms: u64,
+  now_ms: u64,
+  invalidate_cache: bool,
+}
+
+enum RotationTask {
+  Archive(ArchiveTask),
+  InvalidateAndDrain(std_mpsc::SyncSender<()>),
+  Drain(std_mpsc::SyncSender<()>),
+}
+
+struct RotationState {
+  dir: Arc<CapDir>,
+  file_name: String,
+  max_files: Option<usize>,
+  max_age_ms: Option<u64>,
+  max_total_bytes: Option<u64>,
+  archives: Option<VecDeque<CachedArchive>>,
+  archives_total_bytes: u64,
+  pending: Arc<Mutex<HashSet<OsString>>>,
+  last_error: Arc<ErrorSlot>,
+}
+
+impl RotationState {
+  const fn has_retention(&self) -> bool {
+    self.max_files.is_some() || self.max_age_ms.is_some() || self.max_total_bytes.is_some()
+  }
+
+  fn invalidate_cache(&mut self) {
+    self.archives = None;
+    self.archives_total_bytes = 0;
+  }
+
+  fn load_archives(&mut self, just_archived: Option<(&OsStr, u64)>) -> io::Result<bool> {
+    let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
+    let pending = lock(&self.pending).clone();
+    let mut found: Vec<_> = entries
+      .into_iter()
+      .filter_map(|(mut a, reg)| {
+        if !reg || pending.contains(&a.name) {
+          return None;
+        }
+        if let Some((fresh_name, fresh_ts)) = just_archived
+          && a.name.as_os_str() == fresh_name
+        {
+          a.ts_ms = fresh_ts;
+        }
+        Some(a)
+      })
+      .collect();
+    found.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
+    self.archives = Some(VecDeque::from(found));
+    Ok(trunc)
+  }
+
+  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<&(OsString, u64)>) -> io::Result<()> {
+    let fresh_ref = just_archived.map(|(n, ts)| (n.as_os_str(), *ts));
+    let mut rescanned = self.archives.is_none();
+    let mut truncated = if self.archives.is_none() { self.load_archives(fresh_ref)? } else { false };
+    let mut err = None;
+    while let Some(front_name) = self.archives.as_ref().and_then(|a| {
+      let front = a.front()?;
+      let over_files = self.max_files.is_some_and(|lim| a.len() > lim);
+      let over_bytes = self.max_total_bytes.is_some_and(|lim| self.archives_total_bytes > lim);
+      let over_age = self.max_age_ms.is_some_and(|lim| now_ms.saturating_sub(front.ts_ms) > lim);
+      (over_files || over_bytes || over_age).then(|| front.name.clone())
+    }) {
+      match self.dir.symlink_metadata(&front_name).and_then(|m| if m.is_file() { self.dir.remove_file(&front_name) } else { Ok(()) }) {
+        Ok(()) => {
+          if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
+            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+          }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+          if !std::mem::replace(&mut rescanned, true) {
+            self.invalidate_cache();
+            truncated |= self.load_archives(fresh_ref)?;
+          } else if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
+            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
+          }
+        }
+        Err(e) => {
+          self.invalidate_cache();
+          err = Some(e);
+          break;
+        }
+      }
+    }
+    if truncated {
+      self.invalidate_cache();
+      err.get_or_insert_with(|| io::Error::other("archive scan truncated after 16384 entries"));
+    }
+    err.map_or(Ok(()), Err)
+  }
+
+  fn process_archive(&mut self, task: ArchiveTask) {
+    lock(&self.pending).remove(OsStr::new(&task.src_name));
+    if task.invalidate_cache {
+      self.invalidate_cache();
+    }
+    let (final_name, final_bytes, mut deferred_err) = if let Some(gz_name) = task.gz_name {
+      match stage_gzip_archive(&self.dir, &task.src_name, &gz_name) {
+        Ok(bytes) => (OsString::from(gz_name), bytes, None),
+        Err(e) => (OsString::from(task.src_name), task.archived_bytes, Some(e)),
+      }
+    } else {
+      (OsString::from(task.src_name), task.archived_bytes, None)
+    };
+    if let Err(e) = sync_dir(&self.dir) {
+      deferred_err.get_or_insert(e);
+    }
+    let arch = CachedArchive { stamp: task.stamp, seq: task.seq, name: final_name, bytes: final_bytes, ts_ms: task.ts_ms };
+    let just_archived = (arch.name.clone(), arch.ts_ms);
+    if let Some(archives) = self.archives.as_mut() {
+      self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
+      let pos = if archives.back().is_none_or(|l| l.sort_key() <= arch.sort_key()) { archives.len() } else { archives.iter().position(|c| c.sort_key() > arch.sort_key()).unwrap_or(archives.len()) };
+      archives.insert(pos, arch);
+    }
+    if self.has_retention()
+      && let Err(e) = self.prune_cached(task.now_ms, Some(&just_archived))
+    {
+      deferred_err.get_or_insert(e);
+    }
+    if let Some(err) = deferred_err {
+      self.last_error.set_err(err.to_string());
+    }
+  }
+}
+
+struct RotationWorker {
+  tx: Option<std_mpsc::SyncSender<RotationTask>>,
+  join: Option<thread::JoinHandle<()>>,
+}
+
+impl RotationWorker {
+  fn spawn(mut state: RotationState) -> io::Result<Self> {
+    let (tx, rx) = std_mpsc::sync_channel::<RotationTask>(ROTATION_QUEUE_CAP);
+    let join = thread::Builder::new()
+      .name("cordis-file-rot".to_owned())
+      .spawn(move || {
+        while let Ok(task) = rx.recv() {
+          match task {
+            RotationTask::Archive(arch) => state.process_archive(arch),
+            RotationTask::InvalidateAndDrain(ack) => {
+              state.invalidate_cache();
+              let _ = ack.send(());
+            }
+            RotationTask::Drain(ack) => {
+              let _ = ack.send(());
+            }
+          }
+        }
+      })
+      .map_err(|e| io::Error::other(format!("failed to spawn cordis-file-rot worker: {e}")))?;
+    Ok(Self { tx: Some(tx), join: Some(join) })
+  }
+
+  fn submit(&self, task: ArchiveTask) {
+    if let Some(tx) = self.tx.as_ref() {
+      match tx.try_send(RotationTask::Archive(task)) {
+        Ok(()) => {}
+        Err(std_mpsc::TrySendError::Full(msg)) => {
+          let _ = tx.send(msg);
+        }
+        Err(std_mpsc::TrySendError::Disconnected(_)) => {}
+      }
+    }
+  }
+
+  fn drain(&self, invalidate: bool) {
+    if let Some(tx) = self.tx.as_ref() {
+      let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+      let msg = if invalidate { RotationTask::InvalidateAndDrain(ack_tx) } else { RotationTask::Drain(ack_tx) };
+      if tx.send(msg).is_ok() {
+        let _ = ack_rx.recv();
+      }
+    }
+  }
+}
+
+impl Drop for RotationWorker {
+  fn drop(&mut self) {
+    self.tx.take();
+    if let Some(h) = self.join.take() {
+      let _ = h.join();
+    }
+  }
+}
+
 pub(super) struct FileState {
-  dir: CapDir,
+  dir: Arc<CapDir>,
   file_name: String,
   pub(super) policy: (u64, u64),
   compress: bool,
@@ -298,16 +490,48 @@ pub(super) struct FileState {
   bucket: Option<u64>,
   last_write_ts: Option<u64>,
   last_archive: Option<LastArchive>,
-  archives: Option<VecDeque<CachedArchive>>,
-  archives_total_bytes: u64,
+  rotator: Option<RotationWorker>,
+  inline_rot: Option<RotationState>,
+  pending_archives: Arc<Mutex<HashSet<OsString>>>,
   pub(super) last_error: Arc<ErrorSlot>,
 }
 impl FileState {
-  const fn has_retention(&self) -> bool {
-    self.max_files.is_some() || self.max_age_ms.is_some() || self.max_total_bytes.is_some()
-  }
   const fn cadence_secs(&self) -> u64 {
     if self.policy.0 == 0 { 86_400 } else { self.policy.0 / 1_000 }
+  }
+  fn make_rotation_state(&self) -> RotationState {
+    RotationState {
+      dir: Arc::clone(&self.dir),
+      file_name: self.file_name.clone(),
+      max_files: self.max_files,
+      max_age_ms: self.max_age_ms,
+      max_total_bytes: self.max_total_bytes,
+      archives: None,
+      archives_total_bytes: 0,
+      pending: Arc::clone(&self.pending_archives),
+      last_error: Arc::clone(&self.last_error),
+    }
+  }
+  fn submit_rotation(&mut self, task: ArchiveTask) {
+    lock(&self.pending_archives).insert(OsString::from(&task.src_name));
+    if self.rotator.is_none() && self.inline_rot.is_none() {
+      match RotationWorker::spawn(self.make_rotation_state()) {
+        Ok(worker) => self.rotator = Some(worker),
+        Err(_) => self.inline_rot = Some(self.make_rotation_state()),
+      }
+    }
+    if let Some(rot) = self.rotator.as_ref() {
+      rot.submit(task);
+    } else if let Some(st) = self.inline_rot.as_mut() {
+      st.process_archive(task);
+    }
+  }
+  fn drain_rotations(&mut self, invalidate: bool) {
+    if let Some(rot) = self.rotator.as_ref() {
+      rot.drain(invalidate);
+    } else if invalidate && let Some(st) = self.inline_rot.as_mut() {
+      st.invalidate_cache();
+    }
   }
   pub(super) fn bucket_for(&self, ts: u64) -> BucketWindow {
     let bms = self.policy.0;
@@ -368,10 +592,18 @@ impl FileState {
     }
     Ok(())
   }
+  pub(super) fn flush(&mut self, explicit: bool) -> io::Result<()> {
+    let res = self.flush_buf();
+    if explicit {
+      self.drain_rotations(false);
+    }
+    res
+  }
   pub(super) fn reopen(&mut self) -> io::Result<()> {
     let flush_err = self.flush_buf().err();
     self.write_buf.clear();
-    (self.file, self.size, self.bucket, self.last_write_ts, self.last_archive, self.archives, self.archives_total_bytes) = (None, 0, None, None, None, None, 0);
+    self.drain_rotations(true);
+    (self.file, self.size, self.bucket, self.last_write_ts, self.last_archive) = (None, 0, None, None, None);
     self.open_in_dir(None)?;
     if let Some(err) = flush_err {
       return Err(err);
@@ -379,10 +611,10 @@ impl FileState {
     self.last_error.clear();
     Ok(())
   }
-  fn archive_active_file(&mut self, archive_bucket: u64, ts_ms: u64) -> io::Result<(Option<CachedArchive>, Option<io::Error>)> {
+  fn archive_active_file(&mut self, archive_bucket: u64, ts_ms: u64, now_ms: u64) -> io::Result<Option<ArchiveTask>> {
     let archived_bytes = match self.dir.symlink_metadata(&self.file_name) {
       Ok(m) if !m.is_file() => return Err(invalid(if m.file_type().is_symlink() { "symlinked log file" } else { "log path is not a regular file" })),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
       Err(e) => return Err(e),
       Ok(m) => m.len(),
     };
@@ -420,96 +652,20 @@ impl FileState {
         match rename_no_clobber(&self.dir, &self.file_name, &cand) {
           Ok(()) => true,
           Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
           Err(e) => return Err(e),
         }
       };
       if renamed {
-        let (final_name, final_bytes, mut deferred_err) = if let Some(gz_name) = gz_cand {
-          match stage_gzip_archive(&self.dir, &cand, &gz_name) {
-            Ok(bytes) => (OsString::from(gz_name), bytes, None),
-            Err(e) => (OsString::from(cand), archived_bytes, Some(e)),
-          }
-        } else {
-          (OsString::from(cand), archived_bytes, None)
-        };
-        if let Err(e) = sync_dir(&self.dir) {
-          deferred_err.get_or_insert(e);
-        }
         self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-        return Ok((Some(CachedArchive { stamp: sb, seq, name: final_name, bytes: final_bytes, ts_ms }), deferred_err));
+        return Ok(Some(ArchiveTask { src_name: cand, gz_name: gz_cand, stamp: sb, seq, archived_bytes, ts_ms, now_ms, invalidate_cache: scanned }));
       }
       if !std::mem::replace(&mut scanned, true) {
-        self.archives = None;
-        self.archives_total_bytes = 0;
         seq = scan_archives(&self.dir, &self.file_name, 16_384)?.0.into_iter().filter(|(a, _)| a.stamp == sb).map(|(a, _)| a.seq).max().unwrap_or(seq).max(seq);
       }
       seq = seq.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"))?;
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 archive collision retries"))
-  }
-  fn load_archives(&mut self, just_archived: Option<(&OsStr, u64)>) -> io::Result<bool> {
-    let (entries, trunc) = scan_archives(&self.dir, &self.file_name, 16_384)?;
-    let mut found: Vec<_> = entries
-      .into_iter()
-      .filter_map(|(mut a, reg)| {
-        if !reg {
-          return None;
-        }
-        if let Some((fresh_name, fresh_ts)) = just_archived
-          && a.name.as_os_str() == fresh_name
-        {
-          a.ts_ms = fresh_ts;
-        }
-        Some(a)
-      })
-      .collect();
-    found.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    self.archives_total_bytes = found.iter().fold(0u64, |acc, a| acc.saturating_add(a.bytes));
-    self.archives = Some(VecDeque::from(found));
-    Ok(trunc)
-  }
-  fn prune_cached(&mut self, now_ms: u64, just_archived: Option<&(OsString, u64)>) -> io::Result<()> {
-    let fresh_ref = just_archived.map(|(n, ts)| (n.as_os_str(), *ts));
-    let mut rescanned = self.archives.is_none();
-    let mut truncated = if self.archives.is_none() { self.load_archives(fresh_ref)? } else { false };
-    let mut err = None;
-    while let Some(front_name) = self.archives.as_ref().and_then(|a| {
-      let front = a.front()?;
-      let over_files = self.max_files.is_some_and(|lim| a.len() > lim);
-      let over_bytes = self.max_total_bytes.is_some_and(|lim| self.archives_total_bytes > lim);
-      let over_age = self.max_age_ms.is_some_and(|lim| now_ms.saturating_sub(front.ts_ms) > lim);
-      (over_files || over_bytes || over_age).then(|| front.name.clone())
-    }) {
-      match self.dir.symlink_metadata(&front_name).and_then(|m| if m.is_file() { self.dir.remove_file(&front_name) } else { Ok(()) }) {
-        Ok(()) => {
-          if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
-            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
-          }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-          if !std::mem::replace(&mut rescanned, true) {
-            self.archives = None;
-            self.archives_total_bytes = 0;
-            truncated |= self.load_archives(fresh_ref)?;
-          } else if let Some(removed) = self.archives.as_mut().and_then(VecDeque::pop_front) {
-            self.archives_total_bytes = self.archives_total_bytes.saturating_sub(removed.bytes);
-          }
-        }
-        Err(e) => {
-          self.archives = None;
-          self.archives_total_bytes = 0;
-          err = Some(e);
-          break;
-        }
-      }
-    }
-    if truncated {
-      self.archives = None;
-      self.archives_total_bytes = 0;
-      err.get_or_insert_with(|| io::Error::other("archive scan truncated after 16384 entries"));
-    }
-    err.map_or(Ok(()), Err)
   }
   pub(super) fn write_batch(&mut self, ts: u64, bytes: &[u8]) -> io::Result<()> {
     let (rec_len, (bms, max_b)) = (bytes.len() as u64, self.policy);
@@ -520,24 +676,13 @@ impl FileState {
       self.bucket = Some(b);
     }
     let rotate = crossed || over_size;
-    let mut just_archived = None;
-    let mut deferred_err = None;
+    let mut pending_archive = None;
     if rotate {
       self.flush_buf()?;
       self.file = None;
       let archive_bucket = if bms == 0 { b } else { self.bucket.unwrap_or(b) };
       let archive_ts_ms = self.last_write_ts.unwrap_or_else(|| if crossed { archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000) } else { ts });
-      let (archived, arch_err) = self.archive_active_file(archive_bucket, archive_ts_ms)?;
-      deferred_err = arch_err;
-      if let Some(arch) = archived {
-        just_archived = Some((arch.name.clone(), arch.ts_ms));
-        if let Some(archives) = self.archives.as_mut() {
-          self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
-          let pos =
-            if archives.back().is_none_or(|l| l.sort_key() <= arch.sort_key()) { archives.len() } else { archives.iter().position(|c| c.sort_key() > arch.sort_key()).unwrap_or(archives.len()) };
-          archives.insert(pos, arch);
-        }
-      }
+      pending_archive = self.archive_active_file(archive_bucket, archive_ts_ms, ts)?;
       self.last_write_ts = None;
       self.open_in_dir((bms > 0).then_some(b))?;
     }
@@ -554,13 +699,10 @@ impl FileState {
     }
     self.size = self.size.saturating_add(rec_len);
     self.last_write_ts = Some(self.last_write_ts.map_or(ts, |prev| prev.max(ts)));
-    if rotate
-      && self.has_retention()
-      && let Err(e) = self.prune_cached(ts, just_archived.as_ref())
-    {
-      deferred_err.get_or_insert(e);
+    if let Some(task) = pending_archive {
+      self.submit_rotation(task);
     }
-    deferred_err.map_or(Ok(()), Err)
+    Ok(())
   }
 }
 pub struct FileExporter {
@@ -577,7 +719,7 @@ impl FileExporter {
     config.exporter.validate().map_err(invalid)?;
     let path = &config.path;
     let file_name = (!path.as_os_str().is_empty() && !has_trailing_separator(path)).then(|| path.file_name()?.to_str()).flatten().ok_or_else(|| invalid("invalid log file name"))?.to_owned();
-    let dir = create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?;
+    let dir = Arc::new(create_dir_all_nofollow(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")), true)?);
     let last_error = Arc::default();
     let mut state = FileState {
       dir,
@@ -593,8 +735,9 @@ impl FileExporter {
       bucket: None,
       last_write_ts: None,
       last_archive: None,
-      archives: None,
-      archives_total_bytes: 0,
+      rotator: None,
+      inline_rot: None,
+      pending_archives: Arc::new(Mutex::new(HashSet::new())),
       last_error: Arc::clone(&last_error),
     };
     cleanup_orphan_gzip_temps(&state.dir);

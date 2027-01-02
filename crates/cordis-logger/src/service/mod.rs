@@ -16,13 +16,14 @@ use cordis_core::lock::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, Disposable, EffectOutput, Scoped, Service};
 use serde::{Deserialize, Serialize};
 
+pub use dispatch::{LogHook, LogProcessor};
 pub use log_bridge::LogBridge;
 pub use logger::Logger;
 
 pub(crate) use dispatch::level_allows;
 use dispatch::{
-  CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, MessageMeta, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate, compute_stacktrace_level,
-  recycle_message,
+  CACHE_EPOCH_MASK, DispatchSnapshot, Entry, GATE_HAS_SPANS, HookProcessor, MessageMeta, OK_SHARDS, RingBuffer, alloc_message, classify_levels, compute_capture_thread, compute_gate,
+  compute_stacktrace_level, recycle_message,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use dispatch::{LOCAL, LOCAL_SHARD, SEQ_BATCH, SeqBatch};
@@ -49,6 +50,28 @@ const MAX_INITIAL_BUFFER_PREALLOC: usize = 1000;
 
 thread_local! {
   static IN_ERROR_LOG: Cell<bool> = const { Cell::new(false) };
+  static IN_LOG_PROCESSOR: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline(never)]
+fn run_processors(processors: &[(u64, Arc<dyn LogProcessor>)], msg: &mut Arc<Message>) -> bool {
+  struct Reset;
+  impl Drop for Reset {
+    fn drop(&mut self) {
+      let _ = IN_LOG_PROCESSOR.try_with(|c| c.set(false));
+    }
+  }
+  if !IN_LOG_PROCESSOR.try_with(|c| !c.replace(true)).unwrap_or(false) {
+    return true;
+  }
+  let _reset = Reset;
+  let m = Arc::make_mut(msg);
+  for (_, proc) in processors {
+    if !proc.on_emit(m) {
+      return false;
+    }
+  }
+  true
 }
 
 fn env_filter(get: impl Fn(&str) -> Option<String>) -> Option<LogLevelFilter> {
@@ -135,6 +158,7 @@ impl LoggerService {
     let snap = Arc::new(DispatchSnapshot {
       epoch: 1,
       exporters: vec![Entry { id: 1, exporter: Arc::new(ConsoleExporter::new()), config: cfg, rule, status: Arc::default() }],
+      processors: Vec::new(),
       env_filter,
       buffer_enabled: capacity > 0,
       capture_thread: 0,
@@ -359,6 +383,71 @@ impl LoggerService {
     Ok(updated)
   }
 
+  pub fn register_processor(&self, processor: Arc<dyn LogProcessor>) -> u64 {
+    self
+      .update_snapshot(|reg, next| {
+        reg.0 += 1;
+        next.processors.push((reg.0, processor));
+        Some(reg.0)
+      })
+      .unwrap_or(0)
+  }
+
+  pub fn remove_processor(&self, id: u64) -> bool {
+    self
+      .update_snapshot(|_, next| {
+        next.processors.remove(next.processors.iter().position(|(pid, _)| *pid == id)?);
+        Some(())
+      })
+      .is_some()
+  }
+
+  pub fn register_hook(&self, hook: LogHook) -> u64 {
+    self.register_processor(Arc::new(HookProcessor(hook)))
+  }
+
+  pub fn remove_hook(&self, id: u64) -> bool {
+    self.remove_processor(id)
+  }
+
+  pub fn with_processor(self, processor: Arc<dyn LogProcessor>) -> Self {
+    self.register_processor(processor);
+    self
+  }
+
+  pub fn with_hook(self, hook: LogHook) -> Self {
+    self.register_hook(hook);
+    self
+  }
+
+  pub fn processor(&self, ctx: &Context, processor: Arc<dyn LogProcessor>) -> Result<Disposable, CoreError> {
+    let svc = self.clone();
+    ctx.effect(
+      move || {
+        let id = svc.register_processor(processor);
+        Ok(EffectOutput::sync(move || {
+          svc.remove_processor(id);
+          Ok(())
+        }))
+      },
+      Some("logger.processor()"),
+    )
+  }
+
+  pub fn hook(&self, ctx: &Context, hook: LogHook) -> Result<Disposable, CoreError> {
+    let svc = self.clone();
+    ctx.effect(
+      move || {
+        let id = svc.register_hook(hook);
+        Ok(EffectOutput::sync(move || {
+          svc.remove_hook(id);
+          Ok(())
+        }))
+      },
+      Some("logger.hook()"),
+    )
+  }
+
   pub fn exporter(&self, ctx: &Context, exp: Arc<dyn Exporter>) -> Result<Disposable, CoreError> {
     let svc = self.clone();
     ctx.effect(
@@ -514,9 +603,13 @@ impl LoggerService {
     } else {
       self.prepare_dispatch(snap, meta, (name, shared_name, ov), make_args, explicit_span, fill_bindings)
     };
-    let Some(PreparedDispatch { msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer }) = prepared else {
+    let Some(PreparedDispatch { mut msg, sn, shard_idx, first_idx, match_mask, extra_matches, push_buffer }) = prepared else {
       return Vec::new();
     };
+    if !is_report && !snap.processors.is_empty() && !run_processors(&snap.processors, &mut msg) {
+      recycle_message(msg);
+      return Vec::new();
+    }
     let mut failures = Vec::new();
     let mut extra_pos = 0;
     for (idx, entry) in snap.exporters[first_idx..].iter().enumerate() {

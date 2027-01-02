@@ -398,6 +398,10 @@ impl Bindings {
     }
     Ok(PreparedBindings::Merged(merged))
   }
+  pub fn insert(&mut self, key: impl Into<String>, value: LogValue) {
+    let mut budget = MAX_LOG_TOTAL_BYTES.saturating_sub(approx_entries_bytes(&self.overlay));
+    clamp_entries_into_sorted(&mut self.overlay, [(key, value)], MAX_LOG_BINDINGS, &mut budget, None);
+  }
   pub fn get(&self, key: &str) -> Option<&LogValue> {
     [Some(self.overlay.as_slice()), self.parent.as_deref().map(|p| p.entries.as_slice())]
       .into_iter()
