@@ -1,6 +1,6 @@
 use super::super::FetchInit;
 use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, SocksProxyConnector, TlsArg};
-use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry};
+use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
 use super::connect::{HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
@@ -381,7 +381,7 @@ impl WorkerEnv {
   }
 }
 fn build_client_for_key(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>,
+  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
   let PoolKeyBase {
     capture_tls_info,
@@ -426,7 +426,7 @@ fn build_client_for_key(
     sc.build()
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, lb, ph, tls, tcp_opts);
-  let trailers = (env.trailer_registry.clone(), req_trailers, on_informational, capture_trailers);
+  let trailers = (env.trailer_registry.clone(), req_trailers, on_informational, upgrade_io, capture_trailers);
   let new_tls_store = || -> Option<TlsInfoStore> {
     #[cfg(feature = "tls")]
     {
@@ -475,14 +475,14 @@ fn build_client_for_key(
   }
 }
 pub(super) fn build_dedicated_client(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>,
+  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
-  build_client_for_key(env, init, key, tls, req_trailers, on_informational)
+  build_client_for_key(env, init, key, tls, req_trailers, on_informational, upgrade_io)
 }
 pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
   pool.get(key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
-    let client = build_client_for_key(env, init, key, tls, None, None);
+    let client = build_client_for_key(env, init, key, tls, None, None, None);
     (pool.insert((*key).to_owned(), client.clone()), client).1
   })
 }

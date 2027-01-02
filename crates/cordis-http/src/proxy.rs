@@ -314,41 +314,22 @@ impl ResolvedProxy {
 pub trait IntoProxy {
   fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError>;
 }
-impl IntoProxy for ResolvedProxy {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    Ok(self)
-  }
+macro_rules! impl_into_proxy {
+  ($($ty:ty => |$s:ident| $body:expr),* $(,)?) => {
+    $(impl IntoProxy for $ty {
+      fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> { let $s = self; $body }
+    })*
+  };
 }
-impl IntoProxy for &ResolvedProxy {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    Ok(self.clone())
-  }
-}
-impl IntoProxy for &str {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    ResolvedProxy::from_url(self)
-  }
-}
-impl IntoProxy for String {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    ResolvedProxy::from_url(&self)
-  }
-}
-impl IntoProxy for &String {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    ResolvedProxy::from_url(self)
-  }
-}
-impl IntoProxy for Url {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    ResolvedProxy::from_url(self.as_str())
-  }
-}
-impl IntoProxy for &Url {
-  fn into_resolved_proxy(self) -> Result<ResolvedProxy, HttpError> {
-    ResolvedProxy::from_url(self.as_str())
-  }
-}
+impl_into_proxy!(
+  ResolvedProxy => |s| Ok(s),
+  &ResolvedProxy => |s| Ok(s.clone()),
+  &str => |s| ResolvedProxy::from_url(s),
+  String => |s| ResolvedProxy::from_url(&s),
+  &String => |s| ResolvedProxy::from_url(s),
+  Url => |s| ResolvedProxy::from_url(s.as_str()),
+  &Url => |s| ResolvedProxy::from_url(s.as_str()),
+);
 type ProxySelectorFn = dyn Fn(&Url) -> Result<Option<ResolvedProxy>, HttpError> + Send + Sync;
 #[derive(Clone)]
 pub struct ProxyResolver(Arc<ProxySelectorFn>);

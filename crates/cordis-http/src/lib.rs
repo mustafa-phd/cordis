@@ -178,7 +178,7 @@ pub use body::{
   BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens, ready_trailers,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use body::{BoxNativeByteStream, NativeBytesWriter, bytes_to_native, native_to_bytes};
+pub use body::{BoxNativeByteStream, NativeBytesWriter, Upgraded, bytes_to_native, native_to_bytes};
 pub use bytes::Bytes;
 pub use cache::{
   CacheConfig, CacheControl, CacheFuture, CacheKey, CacheMode, CachedResponse, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS,
