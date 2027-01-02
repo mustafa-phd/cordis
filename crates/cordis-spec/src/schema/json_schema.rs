@@ -462,6 +462,11 @@ impl Importer {
     Ok(())
   }
   #[inline(never)]
+  fn push_guarded(parts: &mut Vec<SchemaType>, guard: fn() -> SchemaType, res: ImportRes) -> ImportRes<()> {
+    parts.push(SchemaType::conditional(guard(), Some(*res?), None));
+    Ok(())
+  }
+  #[inline(never)]
   fn finish_object_body(mut parts: Vec<SchemaType>, local_defs: Option<BTreeMap<String, SchemaType>>, meta: Option<Box<SchemaMeta>>) -> Box<SchemaType> {
     let mut schema = match parts.len() {
       0 => SchemaType::any(),
@@ -488,8 +493,7 @@ impl Importer {
       let Some(ty) = tv.as_str() else {
         return self.with_key("type", |t| t.with_idx(i, |t2| Err(t2.err(SchemaErrorCode::InvalidSchema, "type array entry must be a string"))));
       };
-      let mut ignore_enum = false;
-      Self::push_res(&mut variants, self.import_typed(ty, obj, depth, &mut ignore_enum))?;
+      Self::push_res(&mut variants, self.import_typed(ty, obj, depth, None))?;
     }
     Ok(Box::new(if variants.len() == 1 { variants.pop().unwrap() } else { SchemaType::union(variants) }))
   }
@@ -510,7 +514,7 @@ impl Importer {
     let mut consumed_str_enum = false;
     match obj.get("type") {
       Some(ConfigValue::String(ty)) => {
-        Self::push_res(&mut parts, self.import_typed(ty, obj, depth, &mut consumed_str_enum))?;
+        Self::push_res(&mut parts, self.import_typed(ty, obj, depth, Some(&mut consumed_str_enum)))?;
       }
       Some(ConfigValue::Array(tys)) => {
         Self::push_res(&mut parts, self.import_type_array(tys, obj, depth))?;
@@ -518,16 +522,16 @@ impl Importer {
       Some(_) => return Err(self.err(SchemaErrorCode::InvalidSchema, "type must be a string or array of strings")),
       None => {
         if has_object_kw(obj) {
-          Self::push_res(&mut parts, self.import_object_kind(obj, depth))?;
+          Self::push_guarded(&mut parts, guard_object, self.import_object_kind(obj, depth))?;
         }
         if has_array_kw(obj) {
-          Self::push_res(&mut parts, self.import_array_kind(obj, depth))?;
+          Self::push_guarded(&mut parts, guard_array, self.import_array_kind(obj, depth))?;
         }
         if has_string_kw(obj) {
-          Self::push_res(&mut parts, self.import_string_kind(obj, &mut consumed_str_enum))?;
+          Self::push_guarded(&mut parts, SchemaType::string, self.import_string_kind(obj, None))?;
         }
         if has_number_kw(obj) {
-          Self::push_res(&mut parts, self.import_number_kind(obj))?;
+          Self::push_guarded(&mut parts, SchemaType::number, self.import_number_kind(obj))?;
         }
       }
     }
@@ -548,7 +552,7 @@ impl Importer {
     self.path.pop();
     r
   }
-  fn import_typed(&mut self, ty: &str, obj: &ConfigObject, depth: usize, consumed_str_enum: &mut bool) -> ImportRes {
+  fn import_typed(&mut self, ty: &str, obj: &ConfigObject, depth: usize, consumed_str_enum: Option<&mut bool>) -> ImportRes {
     match ty {
       "null" => Ok(Box::new(SchemaType::null())),
       "boolean" => Ok(Box::new(SchemaType::boolean())),
@@ -584,14 +588,15 @@ impl Importer {
     }
     Ok(Box::new(SchemaType::from(SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of })))
   }
-  fn import_string_kind(&self, obj: &ConfigObject, consumed_str_enum: &mut bool) -> ImportRes {
+  fn import_string_kind(&self, obj: &ConfigObject, consumed_str_enum: Option<&mut bool>) -> ImportRes {
     let min_len = self.opt_usize(obj, "minLength")?;
     let max_len = self.opt_usize(obj, "maxLength")?;
     let format = self.opt_str(obj, "format")?.and_then(StringFormat::from_name);
-    let one_of = if let Some(ConfigValue::Array(arr)) = obj.get("enum")
+    let one_of = if let Some(consumed) = consumed_str_enum
+      && let Some(ConfigValue::Array(arr)) = obj.get("enum")
       && arr.iter().all(|v| matches!(v, ConfigValue::String(_)))
     {
-      *consumed_str_enum = true;
+      *consumed = true;
       Some(arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
     } else {
       None
@@ -743,6 +748,13 @@ impl Importer {
     }
     Ok(Box::new(SchemaType::from(SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required, dependent_schemas })))
   }
+}
+
+fn guard_object() -> SchemaType {
+  SchemaType::object().lenient().build()
+}
+fn guard_array() -> SchemaType {
+  SchemaType::tuple(Vec::new()).open().build()
 }
 
 fn has_object_kw(obj: &ConfigObject) -> bool {

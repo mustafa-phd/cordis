@@ -378,3 +378,119 @@ fn json_schema_2020_12_cycle_unresolved_depth_node_and_syntax_rejection() {
   assert_eq!(SchemaType::from_json_schema_str(r#"{"anyOf": []}"#).unwrap_err().code, SchemaErrorCode::InvalidSchema);
   assert_eq!(SchemaType::from_json_schema(&ConfigValue::Int(123)).unwrap_err().code, SchemaErrorCode::InvalidSchema);
 }
+
+#[test]
+fn json_schema_2020_12_untyped_single_and_multi_type_keywords() {
+  // 1. Untyped string keyword: constrains strings only, lets all other JSON types pass.
+  let min_len = SchemaType::from_json_schema_str(r#"{"minLength": 3}"#).unwrap();
+  assert!(min_len.validate(&ConfigValue::String("hello".into())).is_ok());
+  assert_eq!(min_len.validate(&ConfigValue::String("hi".into())).unwrap_err().code, SchemaErrorCode::MinLength);
+  for other in [ConfigValue::Int(42), ConfigValue::Float(1.5), ConfigValue::Bool(true), ConfigValue::Null, ConfigValue::Array(vec![]), ConfigValue::object(vec![])] {
+    assert!(min_len.validate(&other).is_ok(), "expected {other:?} to pass untyped minLength schema");
+  }
+
+  // 2. Untyped numeric keyword: constrains numbers only, lets all other JSON types pass.
+  let min_num = SchemaType::from_json_schema_str(r#"{"minimum": 10}"#).unwrap();
+  assert!(min_num.validate(&ConfigValue::Int(10)).is_ok());
+  assert!(min_num.validate(&ConfigValue::Float(12.5)).is_ok());
+  assert_eq!(min_num.validate(&ConfigValue::Int(5)).unwrap_err().code, SchemaErrorCode::Minimum);
+  assert_eq!(min_num.validate(&ConfigValue::Float(9.5)).unwrap_err().code, SchemaErrorCode::Minimum);
+  for other in [ConfigValue::String("hi".into()), ConfigValue::Bool(false), ConfigValue::Null, ConfigValue::Array(vec![]), ConfigValue::object(vec![])] {
+    assert!(min_num.validate(&other).is_ok(), "expected {other:?} to pass untyped minimum schema");
+  }
+
+  // 3. Untyped object keywords: constrain objects only, resolve defaults for objects, borrow non-objects.
+  let untyped_obj = SchemaType::from_json_schema_str(
+    r#"{
+      "properties": {
+        "a": { "type": "integer" },
+        "b": { "type": "string", "default": "fallback" }
+      },
+      "required": ["a"],
+      "additionalProperties": false
+    }"#,
+  )
+  .unwrap()
+  .compile();
+  assert!(untyped_obj.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])).is_ok());
+  assert_eq!(untyped_obj.validate(&ConfigValue::object(vec![])).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert_eq!(untyped_obj.validate(&ConfigValue::object(vec![("a".into(), "bad".into())])).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  assert_eq!(untyped_obj.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("extra".into(), ConfigValue::Bool(true))])).unwrap_err().code, SchemaErrorCode::UnknownField);
+  let resolved_obj = untyped_obj.resolve(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])).unwrap();
+  assert_eq!(resolved_obj.get("b"), Some(&ConfigValue::String("fallback".into())));
+  for other in [ConfigValue::String("x".into()), ConfigValue::Int(7), ConfigValue::Bool(true), ConfigValue::Null, ConfigValue::Array(vec![])] {
+    assert!(untyped_obj.validate(&other).is_ok());
+    assert!(matches!(untyped_obj.resolve_cow(&other).unwrap(), Cow::Borrowed(_)));
+  }
+
+  // 4. Untyped array keywords: constrain arrays only, lets all other JSON types pass.
+  let untyped_arr = SchemaType::from_json_schema_str(r#"{"minItems": 2, "items": {"type": "integer"}}"#).unwrap();
+  assert!(untyped_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Int(2)])).is_ok());
+  assert_eq!(untyped_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1)])).unwrap_err().code, SchemaErrorCode::MinItems);
+  assert_eq!(untyped_arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), "bad".into()])).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  for other in [ConfigValue::String("x".into()), ConfigValue::Int(7), ConfigValue::Bool(true), ConfigValue::Null, ConfigValue::object(vec![])] {
+    assert!(untyped_arr.validate(&other).is_ok());
+  }
+
+  // 5. Untyped multi-type keyword combination: {"minLength": 3, "minimum": 10}
+  let str_and_num = SchemaType::from_json_schema_str(r#"{"minLength": 3, "minimum": 10}"#).unwrap();
+  assert!(str_and_num.validate(&ConfigValue::String("hello".into())).is_ok());
+  assert!(str_and_num.validate(&ConfigValue::Int(42)).is_ok());
+  assert!(str_and_num.validate(&ConfigValue::Bool(true)).is_ok());
+  assert!(str_and_num.validate(&ConfigValue::Null).is_ok());
+  assert!(str_and_num.validate(&ConfigValue::Array(vec![])).is_ok());
+  assert!(str_and_num.validate(&ConfigValue::object(vec![])).is_ok());
+  assert_eq!(str_and_num.validate(&ConfigValue::String("hi".into())).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(str_and_num.validate(&ConfigValue::Int(5)).unwrap_err().code, SchemaErrorCode::Minimum);
+
+  // 6. All four type-specific keyword groups combined without `type`: satisfiable and independent.
+  let all_four = SchemaType::from_json_schema_str(
+    r#"{
+      "minLength": 3,
+      "minimum": 10,
+      "required": ["id"],
+      "minItems": 2
+    }"#,
+  )
+  .unwrap();
+  assert!(all_four.validate(&ConfigValue::String("hello".into())).is_ok());
+  assert_eq!(all_four.validate(&ConfigValue::String("hi".into())).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert!(all_four.validate(&ConfigValue::Int(10)).is_ok());
+  assert_eq!(all_four.validate(&ConfigValue::Int(9)).unwrap_err().code, SchemaErrorCode::Minimum);
+  assert!(all_four.validate(&ConfigValue::object(vec![("id".into(), ConfigValue::Int(1))])).is_ok());
+  assert_eq!(all_four.validate(&ConfigValue::object(vec![])).unwrap_err().code, SchemaErrorCode::MissingRequired);
+  assert!(all_four.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Int(2)])).is_ok());
+  assert_eq!(all_four.validate(&ConfigValue::Array(vec![ConfigValue::Int(1)])).unwrap_err().code, SchemaErrorCode::MinItems);
+  assert!(all_four.validate(&ConfigValue::Bool(true)).is_ok());
+  assert!(all_four.validate(&ConfigValue::Null).is_ok());
+
+  // Postcard roundtrip of imported untyped multi-keyword schema.
+  let encoded = postcard::to_allocvec(&all_four).unwrap();
+  let decoded: SchemaType = postcard::from_bytes(&encoded).unwrap();
+  assert_eq!(all_four, decoded);
+
+  // 7. Untyped string keyword combined with type-agnostic `enum`: enum still constrains all types.
+  let untyped_str_enum = SchemaType::from_json_schema_str(r#"{"minLength": 3, "enum": ["hello", "hi"]}"#).unwrap();
+  assert!(untyped_str_enum.validate(&ConfigValue::String("hello".into())).is_ok());
+  assert_eq!(untyped_str_enum.validate(&ConfigValue::String("hi".into())).unwrap_err().code, SchemaErrorCode::MinLength);
+  assert_eq!(untyped_str_enum.validate(&ConfigValue::String("world".into())).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+  assert_eq!(untyped_str_enum.validate(&ConfigValue::Int(42)).unwrap_err().code, SchemaErrorCode::EnumMismatch);
+
+  // 8. Explicit multi-type array with multiple type-specific keyword groups still rejects unlisted types.
+  let explicit_multi = SchemaType::from_json_schema_str(
+    r#"{
+      "type": ["string", "number"],
+      "minLength": 3,
+      "minimum": 10
+    }"#,
+  )
+  .unwrap();
+  assert!(explicit_multi.validate(&ConfigValue::String("hello".into())).is_ok());
+  assert!(explicit_multi.validate(&ConfigValue::Int(42)).is_ok());
+  assert!(explicit_multi.validate(&ConfigValue::String("hi".into())).is_err());
+  assert!(explicit_multi.validate(&ConfigValue::Int(5)).is_err());
+  assert!(explicit_multi.validate(&ConfigValue::Bool(true)).is_err());
+  assert!(explicit_multi.validate(&ConfigValue::Null).is_err());
+  assert!(explicit_multi.validate(&ConfigValue::Array(vec![])).is_err());
+  assert!(explicit_multi.validate(&ConfigValue::object(vec![])).is_err());
+}
