@@ -83,7 +83,11 @@ pub mod safe_open {
   };
 }
 #[cfg(not(target_arch = "wasm32"))]
+mod spooled;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod watcher;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use provider::LocalFs;
+#[cfg(not(target_arch = "wasm32"))]
+pub use spooled::{SpooledData, SpooledTempFile};

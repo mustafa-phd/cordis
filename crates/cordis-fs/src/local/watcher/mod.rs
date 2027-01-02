@@ -5,10 +5,8 @@ use super::{
 };
 use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, WatchDisposer, WatchEvent, WatchEventKind, WatchMode, Watcher, error::fserr, is_temporary_file};
 use cordis_core::{FastMap as FastHashMap, FastSet as FastHashSet, lock::lock};
-#[cfg(not(target_os = "linux"))]
-use notify::RecommendedWatcher;
 use notify::{
-  Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher as NotifyWatcher,
+  Event, EventKind,
   event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
 };
 use std::{
