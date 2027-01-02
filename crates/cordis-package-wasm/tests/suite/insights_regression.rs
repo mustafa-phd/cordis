@@ -2445,3 +2445,862 @@ async fn composed_component_preserves_wit_resources_across_dependency_boundary()
   assert_eq!(out, 42u32.to_le_bytes().to_vec(), "10 + 5 + 27 must equal 42 across composed resource boundary");
   fiber.dispose().await.unwrap();
 }
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn composed_call_rejection_drops_owned_resources_without_leak() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{SecretValue, SecretsBackend, SecretsError, SecretsFuture, SecretsStore, WasmCapabilitySet, WasmComponentDependency, WasmRpcCallerContext, WasmSource};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct DtorCounter(AtomicUsize);
+  impl SecretsBackend for DtorCounter {
+    fn get<'a>(&'a self, _caller: &'a WasmRpcCallerContext, key: &'a str, _field: Option<&'a str>) -> SecretsFuture<'a, SecretValue> {
+      if key == "dtor" {
+        self.0.fetch_add(1, Ordering::AcqRel);
+      }
+      Box::pin(async { Err(SecretsError::NotFound) })
+    }
+  }
+
+  // Dependency exports a resource `counter` whose destructor calls `wasmcloud:secrets/store.get("dtor")`
+  // so host observes destructor execution even when the caller traps on composed-call rejection.
+  let dep_wasm = wat::parse_str(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (component $iface
+        (import "sec" (instance $sec
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (alias export $sec "get" (func $sec-get))
+        (core module $impl
+          (memory (export "memory") 4)
+          (data (i32.const 512) "dtor")
+          (global $next (mut i32) (i32.const 1))
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+          (func (export "ctor") (param $init i32) (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (local.get $id)
+          )
+          (func (export "consume") (param $rep i32) (param $ptr i32) (param $len i32) (result i32)
+            (local.get $len)
+          )
+          (func (export "make-ret") (param $h i32) (param $len i32) (result i32)
+            (i32.store (i32.const 256) (local.get $h))
+            (i32.store (i32.const 260) (i32.const 1024))
+            (i32.store (i32.const 264) (local.get $len))
+            (i32.const 256)
+          )
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        (core func $c-get (canon lower (func $sec-get) (memory $mem) (realloc $realloc)))
+        (core module $dtor_mod
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (func (export "dtor") (param $rep i32)
+            (call $get (i32.const 512) (i32.const 4) (i32.const 768))
+          )
+        )
+        (core instance $dm (instantiate $dtor_mod (with "s" (instance (export "get" (func $c-get))))))
+        (alias core export $dm "dtor" (core func $dtor))
+        (type $counter (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $counter))
+        (core func $drop (canon resource.drop $counter))
+        (core module $shim
+          (import "i" "ctor" (func $c (param i32) (result i32)))
+          (import "i" "consume" (func $consume (param i32 i32 i32) (result i32)))
+          (import "i" "make-ret" (func $make_ret (param i32 i32) (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (import "r" "drop" (func $drop (param i32)))
+          (func (export "ctor") (param i32) (result i32) (call $new (call $c (local.get 0))))
+          (func (export "consume") (param i32 i32 i32) (result i32)
+            (local $r i32)
+            (local.set $r (call $consume (local.get 0) (local.get 1) (local.get 2)))
+            (call $drop (local.get 0))
+            (local.get $r)
+          )
+          (func (export "make") (param i32 i32) (result i32)
+            (call $make_ret (call $new (call $c (local.get 0))) (local.get 1))
+          )
+        )
+        (core instance $s (instantiate $shim
+          (with "i" (instance $i))
+          (with "r" (instance (export "new" (func $new)) (export "drop" (func $drop))))
+        ))
+        (export $c_exp "counter" (type $counter))
+        (func $f_ctor (param "init" u32) (result (own $c_exp)) (canon lift (core func $s "ctor")))
+        (func $f_consume (param "c" (own $c_exp)) (param "payload" string) (result u32) (canon lift (core func $s "consume") (memory $mem) (realloc $realloc)))
+        (func $f_make (param "init" u32) (param "len" u32) (result (tuple (own $c_exp) string)) (canon lift (core func $s "make") (memory $mem) (realloc $realloc)))
+        (export "[constructor]counter" (func $f_ctor))
+        (export "consume-with-payload" (func $f_consume))
+        (export "make-with-payload" (func $f_make))
+      )
+      (instance $exp (instantiate $iface (with "sec" (instance $sec-store))))
+      (export "acme:leak/counter@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leak dep component");
+
+  let mem = mem_mod_wat(4, 16384, "");
+  let root_wat = format!(
+    r#"(component
+      (import "acme:leak/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+        (export "[constructor]counter" (func (param "init" u32) (result (own $counter))))
+        (export "consume-with-payload" (func (param "c" (own $counter)) (param "payload" string) (result u32)))
+        (export "make-with-payload" (func (param "init" u32) (param "len" u32) (result (tuple (own $counter) string))))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (alias export $ctr "[constructor]counter" (func $ctor))
+      (alias export $ctr "consume-with-payload" (func $consume))
+      (alias export $ctr "make-with-payload" (func $make))
+      {mem}
+      (core func $c_ctor (canon lower (func $ctor)))
+      (core func $c_consume (canon lower (func $consume) (memory $memory) (realloc $realloc)))
+      (core func $c_make (canon lower (func $make) (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 4))
+        (import "c" "ctor" (func $ctor (param i32) (result i32)))
+        (import "c" "consume" (func $consume (param i32 i32 i32) (result i32)))
+        (import "c" "make" (func $make (param i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        ;; method len 1 = "p" (param reject), len 2 = "rr" (result reject)
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $h i32) (local $v i32)
+          (if (i32.eq (local.get 3) (i32.const 1))
+            (then
+              (local.set $h (call $ctor (i32.const 7)))
+              ;; Pass 2048-byte string which exceeds max_payload_bytes = 512.
+              (local.set $v (call $consume (local.get $h) (i32.const 2048) (i32.const 2048)))
+            )
+            (else
+              ;; Ask dep to return (own<counter>, 2048-byte string) which exceeds max_payload_bytes = 512.
+              (call $make (i32.const 9) (i32.const 2048) (i32.const 1024))
+              (local.set $v (i32.const 0))
+            )
+          )
+          (i32.store (i32.const 256) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance
+          (export "ctor" (func $c_ctor))
+          (export "consume" (func $c_consume))
+          (export "make" (func $c_make))
+        ))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse leak root component");
+
+  let counter = Arc::new(DtorCounter(AtomicUsize::new(0)));
+  let secrets = SecretsStore::from_backend(Arc::clone(&counter) as Arc<dyn SecretsBackend>);
+  let limits = WasmResourceLimits { max_payload_bytes: 512, ..WasmResourceLimits::default() };
+  let dep = WasmComponentDependency::new("leak-dep", dep_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["dtor"]));
+  let loader = permissive_loader(limits).with_secrets_store(secrets).with_allowed_secrets(["dtor"]).with_dependency(dep);
+  let compiled = loader.compile(WasmSource::bytes("leak-root", root_wasm), CompileOptions::default()).await.expect("compile").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+
+  // 1. Param-side rejection must drop the owned counter handle passed into the rejected call.
+  let err1 = handle.call_service("s", "p", Vec::new()).await.expect_err("oversized params must be rejected");
+  assert!(err1.to_string().contains("payload") || err1.to_string().contains("limit"), "unexpected param err: {err1}");
+  assert_eq!(counter.0.load(Ordering::Acquire), 1, "owned param resource destructor must run on param-side rejection");
+
+  // 2. Result-side rejection must drop the owned counter handle returned by the dependency.
+  let err2 = handle.call_service("s", "rr", Vec::new()).await.expect_err("oversized results must be rejected");
+  assert!(err2.to_string().contains("payload") || err2.to_string().contains("limit"), "unexpected result err: {err2}");
+  assert_eq!(counter.0.load(Ordering::Acquire), 2, "owned result resource destructor must run on result-side rejection");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn composed_transitive_resource_passing_across_three_components() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{WasmComponentDependency, WasmSource};
+
+  // Component C (leaf): defines `counter` resource with constructor, `inc(borrow)`, `dtor`, and `drop-count`.
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (component $iface
+        (core module $impl
+          (memory (export "memory") 1)
+          (global $next (mut i32) (i32.const 1))
+          (global $drops (mut i32) (i32.const 0))
+          (func (export "ctor") (param $init i32) (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (i32.store (i32.mul (local.get $id) (i32.const 4)) (local.get $init))
+            (local.get $id)
+          )
+          (func (export "inc") (param $rep i32) (param $delta i32) (result i32)
+            (local $addr i32) (local $val i32)
+            (local.set $addr (i32.mul (local.get $rep) (i32.const 4)))
+            (local.set $val (i32.add (i32.load (local.get $addr)) (local.get $delta)))
+            (i32.store (local.get $addr) (local.get $val))
+            (local.get $val)
+          )
+          (func (export "dtor") (param $rep i32)
+            (global.set $drops (i32.add (global.get $drops) (i32.const 1)))
+          )
+          (func (export "drop-count") (result i32) (global.get $drops))
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "dtor" (core func $dtor))
+        (type $counter (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $counter))
+        (core module $shim
+          (import "i" "ctor" (func $c (param i32) (result i32)))
+          (import "i" "inc" (func $inc (param i32 i32) (result i32)))
+          (import "i" "drop-count" (func $dc (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (func (export "ctor") (param i32) (result i32) (call $new (call $c (local.get 0))))
+          (func (export "inc") (param i32 i32) (result i32) (call $inc (local.get 0) (local.get 1)))
+          (func (export "drop-count") (result i32) (call $dc))
+        )
+        (core instance $s (instantiate $shim
+          (with "i" (instance $i))
+          (with "r" (instance (export "new" (func $new))))
+        ))
+        (export $c_exp "counter" (type $counter))
+        (func $f_ctor (param "init" u32) (result (own $c_exp)) (canon lift (core func $s "ctor")))
+        (func $f_inc (param "self" (borrow $c_exp)) (param "delta" u32) (result u32) (canon lift (core func $s "inc")))
+        (func $f_dc (result u32) (canon lift (core func $s "drop-count")))
+        (export "[constructor]counter" (func $f_ctor))
+        (export "[method]counter.inc" (func $f_inc))
+        (export "drop-count" (func $f_dc))
+      )
+      (instance $exp (instantiate $iface))
+      (export "acme:chain/counter@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf C component");
+
+  // Component B (middle): imports C's counter and relays own/borrow handles between A and C.
+  let mid_wasm = wat::parse_str(
+    r#"(component
+      (import "acme:chain/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+        (export "[constructor]counter" (func (param "init" u32) (result (own $counter))))
+        (export "[method]counter.inc" (func (param "self" (borrow $counter)) (param "delta" u32) (result u32)))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (alias export $ctr "[constructor]counter" (func $c_ctor_f))
+      (alias export $ctr "[method]counter.inc" (func $c_inc_f))
+      (core func $c_ctor (canon lower (func $c_ctor_f)))
+      (core func $c_inc (canon lower (func $c_inc_f)))
+      (core func $c_drop (canon resource.drop $ctr_ty))
+      (core module $mid_mod
+        (import "c" "ctor" (func $ctor (param i32) (result i32)))
+        (import "c" "inc" (func $inc (param i32 i32) (result i32)))
+        (import "c" "drop" (func $drop (param i32)))
+        (func (export "make") (param i32) (result i32) (call $ctor (local.get 0)))
+        (func (export "bump") (param i32 i32) (result i32)
+          (local $v i32)
+          (local.set $v (call $inc (local.get 0) (local.get 1)))
+          (call $drop (local.get 0))
+          (local.get $v)
+        )
+        (func (export "finish") (param i32 i32) (result i32)
+          (local $v i32)
+          (local.set $v (call $inc (local.get 0) (local.get 1)))
+          (call $drop (local.get 0))
+          (local.get $v)
+        )
+      )
+      (core instance $m (instantiate $mid_mod
+        (with "c" (instance (export "ctor" (func $c_ctor)) (export "inc" (func $c_inc)) (export "drop" (func $c_drop))))
+      ))
+      (func $f_make (param "init" u32) (result (own $ctr_ty)) (canon lift (core func $m "make")))
+      (func $f_bump (param "c" (borrow $ctr_ty)) (param "delta" u32) (result u32) (canon lift (core func $m "bump")))
+      (func $f_finish (param "c" (own $ctr_ty)) (param "delta" u32) (result u32) (canon lift (core func $m "finish")))
+      (instance $relay
+        (export "make" (func $f_make))
+        (export "bump" (func $f_bump))
+        (export "finish" (func $f_finish))
+      )
+      (export "acme:chain/relay@0.1.0" (instance $relay))
+    )"#,
+  )
+  .expect("parse middle B component");
+
+  // Component A (root): obtains own<counter> via B::make, borrows via B::bump and C::inc,
+  // transfers ownership back to B::finish, and checks C::drop-count == 1.
+  let mem = mem_mod_wat(1, 1024, "");
+  let root_wat = format!(
+    r#"(component
+      (import "acme:chain/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+        (export "[method]counter.inc" (func (param "self" (borrow $counter)) (param "delta" u32) (result u32)))
+        (export "drop-count" (func (result u32)))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (alias export $ctr "[method]counter.inc" (func $c_inc_f))
+      (alias export $ctr "drop-count" (func $c_dc_f))
+      (import "acme:chain/relay@0.1.0" (instance $relay
+        (export "make" (func (param "init" u32) (result (own $ctr_ty))))
+        (export "bump" (func (param "c" (borrow $ctr_ty)) (param "delta" u32) (result u32)))
+        (export "finish" (func (param "c" (own $ctr_ty)) (param "delta" u32) (result u32)))
+      ))
+      (alias export $relay "make" (func $r_make_f))
+      (alias export $relay "bump" (func $r_bump_f))
+      (alias export $relay "finish" (func $r_finish_f))
+      {mem}
+      (core func $c_inc (canon lower (func $c_inc_f)))
+      (core func $c_dc (canon lower (func $c_dc_f)))
+      (core func $r_make (canon lower (func $r_make_f)))
+      (core func $r_bump (canon lower (func $r_bump_f)))
+      (core func $r_finish (canon lower (func $r_finish_f)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "c" "inc" (func $inc (param i32 i32) (result i32)))
+        (import "c" "dc" (func $dc (result i32)))
+        (import "r" "make" (func $make (param i32) (result i32)))
+        (import "r" "bump" (func $bump (param i32 i32) (result i32)))
+        (import "r" "finish" (func $finish (param i32 i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $h i32) (local $v i32) (local $drops i32)
+          ;; 10 -> +5 via B::bump (15) -> +7 via C::inc (22) -> +20 via B::finish (42) + drop
+          (local.set $h (call $make (i32.const 10)))
+          (local.set $v (call $bump (local.get $h) (i32.const 5)))
+          (local.set $v (call $inc (local.get $h) (i32.const 7)))
+          (local.set $v (call $finish (local.get $h) (i32.const 20)))
+          (local.set $drops (call $dc))
+          (i32.store (i32.const 256) (local.get $v))
+          (i32.store (i32.const 260) (local.get $drops))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 8))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "inc" (func $c_inc)) (export "dc" (func $c_dc))))
+        (with "r" (instance (export "make" (func $r_make)) (export "bump" (func $r_bump)) (export "finish" (func $r_finish))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse root A component");
+
+  let loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("leaf-c", leaf_wasm)).with_dependency(WasmComponentDependency::new("mid-b", mid_wasm));
+  let compiled = loader.compile(WasmSource::bytes("root-a", root_wasm), CompileOptions::default()).await.expect("compile 3-tier").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let out = handle.call_service("chain", "run", Vec::new()).await.expect("transitive resource call succeeds");
+  assert_eq!(out.len(), 8);
+  let final_val = u32::from_le_bytes(out[0..4].try_into().unwrap());
+  let drops = u32::from_le_bytes(out[4..8].try_into().unwrap());
+  assert_eq!(final_val, 42, "10 + 5 (B) + 7 (C) + 20 (B) must equal 42");
+  assert_eq!(drops, 1, "transitively transferred counter must be dropped exactly once");
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn composed_call_depth_limit_fails_closed() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{WasmComponentDependency, WasmSource};
+
+  // Build a 33-level nested option type: option<option<...option<u32>...>> (depth 33 > MAX_VAL_ESTIMATE_DEPTH=32).
+  const LEVELS: usize = 33;
+  let mut type_defs = String::from("(type $t0 u32)\n");
+  for i in 1..=LEVELS {
+    type_defs.push_str(&format!("(type $t{i} (option $t{}))\n", i - 1));
+  }
+  let top_ty = format!("$t{LEVELS}");
+
+  // Lowered ABI for 33 nested options + u32 = 34 i32 params, passed via memory pointer when >16 flat params.
+  let dep_wat = format!(
+    r#"(component
+      (component $iface
+        (core module $impl
+          (memory (export "memory") 1)
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+          (func (export "accept") (param i32) (result i32) (i32.const 7))
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        {type_defs}
+        (func $f_accept (param "v" {top_ty}) (result u32) (canon lift (core func $i "accept") (memory $mem) (realloc $realloc)))
+        (export "accept" (func $f_accept))
+      )
+      (instance $exp (instantiate $iface))
+      (export "acme:deep/nest@0.1.0" (instance $exp))
+    )"#
+  );
+  let dep_wasm = wat::parse_str(&dep_wat).expect("parse deep dep");
+
+  // Fill memory at offset 2048 with 33 4-byte-aligned `1` tags (all Some) followed by u32(99).
+  let mut init_some = String::new();
+  for i in 0..LEVELS {
+    init_some.push_str(&format!("(i32.store8 (i32.const {}) (i32.const 1))\n", 2048 + i * 4));
+  }
+  init_some.push_str(&format!("(i32.store (i32.const {}) (i32.const 99))", 2048 + LEVELS * 4));
+
+  let mem = mem_mod_wat(2, 4096, "");
+  let root_wat = format!(
+    r#"(component
+      (import "acme:deep/nest@0.1.0" (instance $nest
+        {type_defs}
+        (export "accept" (func (param "v" {top_ty}) (result u32)))
+      ))
+      (alias export $nest "accept" (func $accept_f))
+      {mem}
+      (core func $c_accept (canon lower (func $accept_f) (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 2))
+        (import "n" "accept" (func $accept (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          {init_some}
+          (i32.store (i32.const 256) (call $accept (i32.const 2048)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "n" (instance (export "accept" (func $c_accept))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse deep root");
+
+  let loader = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("deep-dep", dep_wasm));
+  let compiled = loader.compile(WasmSource::bytes("deep-root", root_wasm), CompileOptions::default()).await.expect("compile deep").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+  let err = handle.call_service("deep", "run", Vec::new()).await.expect_err("deeply nested composed value must fail closed");
+  assert!(err.to_string().contains("nesting depth"), "expected fail-closed nesting depth error, got: {err}");
+  fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn blobstore_and_sql_hostcalls_enforce_max_call_duration() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat, mount_loaded};
+  use cordis_package_wasm::{
+    BlobBackend, BlobContainerMetadata, BlobObjectMetadata, BlobReadStream, BlobStore, BlobWriteStream, SqlBackend, SqlExecuteResult, SqlFuture, SqlRowSet, SqlStore, SqlValue,
+  };
+  use std::sync::{Condvar, Mutex};
+  use std::time::Duration;
+
+  // 1. Hanging SQL backend (never completes) -> must fail with SqlError::Timeout under max_call_duration.
+  struct HangingSqlBackend;
+  impl SqlBackend for HangingSqlBackend {
+    fn open<'a>(&'a self, _database: &'a str) -> SqlFuture<'a, String> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn close_connection<'a>(&'a self, _connection_id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+    fn query<'a>(&'a self, _connection_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn execute<'a>(&'a self, _connection_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn begin<'a>(&'a self, _connection_id: &'a str) -> SqlFuture<'a, String> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn tx_query<'a>(&'a self, _tx_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlRowSet> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn tx_execute<'a>(&'a self, _tx_id: &'a str, _sql: &'a str, _params: &'a [SqlValue]) -> SqlFuture<'a, SqlExecuteResult> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn commit<'a>(&'a self, _tx_id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async {
+        std::future::pending::<()>().await;
+        unreachable!()
+      })
+    }
+    fn rollback<'a>(&'a self, _tx_id: &'a str) -> SqlFuture<'a, ()> {
+      Box::pin(async { Ok(()) })
+    }
+  }
+
+  let sql_mem = mem_mod_wat(2, 8192, r#"(data (i32.const 4096) "main")"#);
+  let sql_wat = format!(
+    r#"(component
+      (import "cordis:sql/store@0.1.0" (instance $sql
+        (type $err-def (variant
+          (case "access-denied" string)
+          (case "invalid-query" string)
+          (case "timeout")
+          (case "connection" string)
+          (case "limit-exceeded" string)
+          (case "other" string)
+        ))
+        (export "error" (type $err (eq $err-def)))
+        (export "connection" (type $conn (sub resource)))
+        (export "open" (func (param "database" string) (result (result (own $conn) (error $err)))))
+      ))
+      {sql_mem}
+      (core func $open-f (canon lower (func $sql "open") (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 2))
+        (import "s" "open" (func $open (param i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        ;; Returns [result_tag, err_variant_tag] where result_tag=1 (Err) and err_variant_tag=2 (timeout).
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (call $open (i32.const 4096) (i32.const 4) (i32.const 1024))
+          (i32.store8 (i32.const 256) (i32.load8_u (i32.const 1024)))
+          (i32.store8 (i32.const 257) (i32.load8_u (i32.const 1028)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 2))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "s" (instance (export "open" (func $open-f))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let sql_wasm = wat::parse_str(&sql_wat).expect("parse sql timeout component");
+  let sql_limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(20)), ..WasmResourceLimits::default() };
+  let sql_loader = permissive_loader(sql_limits).with_sql_store(SqlStore::new(Arc::new(HangingSqlBackend))).with_allowed_sql_databases(["main"]);
+  let sql_ctx = Context::new();
+  let (sql_fiber, sql_handle) = mount_loaded(&sql_ctx, &sql_loader, "sql-timeout", sql_wasm).await.expect("mount sql");
+  let sql_out = sql_handle.call_service("s", "open", Vec::new()).await;
+  match sql_out {
+    Ok(bytes) => assert_eq!(bytes, vec![1, 2], "hanging sql::open must fail with Err(SqlError::Timeout) (tag 2)"),
+    Err(err) => assert!(err.to_string().to_lowercase().contains("timed out") || err.to_string().to_lowercase().contains("timeout"), "expected timeout error, got: {err}"),
+  }
+  sql_fiber.dispose().await.unwrap();
+
+  // 2. Blocking BlobBackend gated by a Condvar with RAII Drop guard (always released even on panic -> zero hang, zero wall-clock sleep).
+  struct GateGuard(Arc<(Mutex<bool>, Condvar)>);
+  impl Drop for GateGuard {
+    fn drop(&mut self) {
+      let (lock, cv) = &*self.0;
+      *lock.lock().unwrap() = true;
+      cv.notify_all();
+    }
+  }
+  struct GatedBlobBackend {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+  }
+  impl GatedBlobBackend {
+    fn wait_gate(&self) {
+      let (lock, cv) = &*self.gate;
+      let mut released = lock.lock().unwrap();
+      while !*released {
+        released = cv.wait(released).unwrap();
+      }
+    }
+  }
+  impl BlobBackend for GatedBlobBackend {
+    fn create_container(&self, _name: &str) -> Result<(), String> {
+      self.wait_gate();
+      Ok(())
+    }
+    fn get_container_info(&self, _name: &str) -> Result<BlobContainerMetadata, String> {
+      self.wait_gate();
+      Err("released".into())
+    }
+    fn delete_container(&self, _name: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn container_exists(&self, _name: &str) -> Result<bool, String> {
+      self.wait_gate();
+      Ok(false)
+    }
+    fn list_objects(&self, _container: &str) -> Result<Vec<String>, String> {
+      Ok(Vec::new())
+    }
+    fn has_object(&self, _container: &str, _object: &str) -> Result<bool, String> {
+      Ok(false)
+    }
+    fn object_info(&self, _container: &str, _object: &str) -> Result<BlobObjectMetadata, String> {
+      Err("not found".into())
+    }
+    fn open_read(&self, _container: &str, _object: &str, _start: u64, _end: u64) -> Result<Box<dyn BlobReadStream>, String> {
+      Err("not found".into())
+    }
+    fn begin_write(&self, _container: &str, _object: &str) -> Result<Box<dyn BlobWriteStream>, String> {
+      Err("unsupported".into())
+    }
+    fn delete_object(&self, _container: &str, _object: &str) -> Result<(), String> {
+      Ok(())
+    }
+    fn clear(&self, _container: &str) -> Result<(), String> {
+      Ok(())
+    }
+  }
+
+  let blob_mem = mem_mod_wat(2, 8192, r#"(data (i32.const 4096) "bucket")"#);
+  let blob_wat = format!(
+    r#"(component
+      (import "wasi:blobstore/blobstore@0.2.0-draft" (instance $bs
+        (export "container-exists" (func (param "name" string) (result (result bool (error string)))))
+      ))
+      {blob_mem}
+      (core func $exists-f (canon lower (func $bs "container-exists") (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 2))
+        (import "b" "exists" (func $exists (param i32 i32 i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        ;; Returns [tag, err_bytes..] from container-exists("bucket").
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $tag i32) (local $ptr i32) (local $len i32)
+          (call $exists (i32.const 4096) (i32.const 6) (i32.const 1024))
+          (local.set $tag (i32.load8_u (i32.const 1024)))
+          (local.set $ptr (i32.load (i32.const 1028)))
+          (local.set $len (i32.load (i32.const 1032)))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (local.get $ptr))
+          (i32.store (i32.const 520) (local.get $len))
+          (if (i32.eqz (local.get $tag))
+            (then
+              (i32.store8 (i32.const 256) (i32.const 0))
+              (i32.store (i32.const 516) (i32.const 256))
+              (i32.store (i32.const 520) (i32.const 1))
+            )
+          )
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "b" (instance (export "exists" (func $exists-f))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let blob_wasm = wat::parse_str(&blob_wat).expect("parse blob timeout component");
+  let gate = Arc::new((Mutex::new(false), Condvar::new()));
+  let _gate_guard = GateGuard(Arc::clone(&gate));
+  let blob_limits = WasmResourceLimits { max_call_duration: Some(Duration::from_millis(20)), ..WasmResourceLimits::default() };
+  let blob_loader = permissive_loader(blob_limits).with_blob_store(BlobStore::with_backend(GatedBlobBackend { gate: Arc::clone(&gate) })).with_allowed_blob_containers(["bucket"]);
+  let blob_ctx = Context::new();
+  let (blob_fiber, blob_handle) = mount_loaded(&blob_ctx, &blob_loader, "blob-timeout", blob_wasm).await.expect("mount blob");
+  let blob_res = blob_handle.call_service("b", "exists", Vec::new()).await;
+  drop(_gate_guard);
+  match blob_res {
+    Ok(blob_out) => {
+      let blob_msg = String::from_utf8_lossy(&blob_out);
+      assert!(blob_msg.contains("timed out"), "hanging blobstore hostcall must fail with timeout under max_call_duration, got: {blob_msg:?}");
+    }
+    Err(err) => {
+      assert!(err.to_string().to_lowercase().contains("timed out") || err.to_string().to_lowercase().contains("timeout"), "expected timeout error, got: {err}");
+    }
+  }
+  blob_fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn composed_dependency_capabilities_isolated_from_root() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{SecretsStore, WasmCapabilitySet, WasmComponentDependency, WasmSource};
+
+  // Helper that builds a dependency component exporting `<iface>::try-get(key: string) -> u32`
+  // returning 1 if `wasmcloud:secrets/store.get(key)` succeeded and 0 if denied/errored.
+  let build_secret_reader_dep = |iface: &str| -> Vec<u8> {
+    let mem = mem_mod_wat(2, 8192, "");
+    let wat = format!(
+      r#"(component
+        (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (alias export $sec-store "secret" (type $secret-ty))
+        (alias export $sec-store "get" (func $sec-get))
+        {mem}
+        (core func $c-get (canon lower (func $sec-get) (memory $memory) (realloc $realloc)))
+        (core func $c-drop (canon resource.drop $secret-ty))
+        (core module $impl
+          (import "m" "memory" (memory 2))
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (import "s" "drop" (func $drop (param i32)))
+          (func (export "try-get") (param $ptr i32) (param $len i32) (result i32)
+            (call $get (local.get $ptr) (local.get $len) (i32.const 1024))
+            (if (result i32) (i32.eqz (i32.load8_u (i32.const 1024)))
+              (then
+                (call $drop (i32.load (i32.const 1028)))
+                (i32.const 1)
+              )
+              (else (i32.const 0))
+            )
+          )
+        )
+        (core instance $i (instantiate $impl
+          (with "m" (instance $mem_inst))
+          (with "s" (instance (export "get" (func $c-get)) (export "drop" (func $c-drop))))
+        ))
+        (func $f-try (param "key" string) (result u32) (canon lift (core func $i "try-get") (memory $memory) (realloc $realloc)))
+        (instance $exp (export "try-get" (func $f-try)))
+        (export "{iface}" (instance $exp))
+      )"#
+    );
+    wat::parse_str(&wat).expect("parse secret reader dep")
+  };
+
+  let unpriv_dep_wasm = build_secret_reader_dep("acme:iso/unpriv@0.1.0");
+  let scoped_dep_wasm = build_secret_reader_dep("acme:iso/scoped@0.1.0");
+
+  // Root reads `root_key` itself (expects 1), asks unpriv-dep to read `root_key` (expects 0),
+  // asks scoped-dep to read `dep_key` (expects 1) and `root_key` (expects 0).
+  let root_mem = mem_mod_wat(
+    2, 8192, r#"
+      (data (i32.const 4096) "root_key")
+      (data (i32.const 4112) "dep_key")
+    "#,
+  );
+  let root_wat = format!(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (alias export $sec-store "secret" (type $secret-ty))
+      (alias export $sec-store "get" (func $sec-get))
+      (import "acme:iso/unpriv@0.1.0" (instance $unpriv
+        (export "try-get" (func (param "key" string) (result u32)))
+      ))
+      (import "acme:iso/scoped@0.1.0" (instance $scoped
+        (export "try-get" (func (param "key" string) (result u32)))
+      ))
+      {root_mem}
+      (core func $c-get (canon lower (func $sec-get) (memory $memory) (realloc $realloc)))
+      (core func $c-drop (canon resource.drop $secret-ty))
+      (core func $c-unpriv (canon lower (func $unpriv "try-get") (memory $memory) (realloc $realloc)))
+      (core func $c-scoped (canon lower (func $scoped "try-get") (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 2))
+        (import "s" "get" (func $get (param i32 i32 i32)))
+        (import "s" "drop" (func $drop (param i32)))
+        (import "u" "try-get" (func $unpriv_try (param i32 i32) (result i32)))
+        (import "k" "try-get" (func $scoped_try (param i32 i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          ;; byte 0: root reads root_key (expect 1)
+          (call $get (i32.const 4096) (i32.const 8) (i32.const 1024))
+          (if (i32.eqz (i32.load8_u (i32.const 1024)))
+            (then
+              (call $drop (i32.load (i32.const 1028)))
+              (i32.store8 (i32.const 256) (i32.const 1))
+            )
+            (else (i32.store8 (i32.const 256) (i32.const 0)))
+          )
+          ;; byte 1: unpriv-dep reads root_key (expect 0 - isolated from root!)
+          (i32.store8 (i32.const 257) (call $unpriv_try (i32.const 4096) (i32.const 8)))
+          ;; byte 2: scoped-dep reads dep_key (expect 1 - explicitly granted)
+          (i32.store8 (i32.const 258) (call $scoped_try (i32.const 4112) (i32.const 7)))
+          ;; byte 3: scoped-dep reads root_key (expect 0 - not in scoped-dep's grant)
+          (i32.store8 (i32.const 259) (call $scoped_try (i32.const 4096) (i32.const 8)))
+          ;; byte 4: root reads root_key again after dep calls to verify root scope restored (expect 1)
+          (call $get (i32.const 4096) (i32.const 8) (i32.const 1024))
+          (if (i32.eqz (i32.load8_u (i32.const 1024)))
+            (then
+              (call $drop (i32.load (i32.const 1028)))
+              (i32.store8 (i32.const 260) (i32.const 1))
+            )
+            (else (i32.store8 (i32.const 260) (i32.const 0)))
+          )
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 5))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "s" (instance (export "get" (func $c-get)) (export "drop" (func $c-drop))))
+        (with "u" (instance (export "try-get" (func $c-unpriv))))
+        (with "k" (instance (export "try-get" (func $c-scoped))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse isolation root");
+
+  let secrets = SecretsStore::new();
+  secrets.set_string("root_key", "r-val");
+  secrets.set_string("dep_key", "d-val");
+  let unpriv_dep = WasmComponentDependency::new("unpriv-dep", unpriv_dep_wasm);
+  let scoped_dep = WasmComponentDependency::new("scoped-dep", scoped_dep_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["dep_key"]));
+
+  let loader = permissive_loader(WasmResourceLimits { max_memories: 8, ..WasmResourceLimits::default() })
+    .with_secrets_store(secrets)
+    .with_allowed_secrets(["root_key", "dep_key"])
+    .with_dependency(unpriv_dep)
+    .with_dependency(scoped_dep);
+  let root_manifest = WasmPluginManifest::new("iso-root").with_allowed_secrets(["root_key"]);
+  let compiled = loader.compile(WasmSource::bytes("iso-root", root_wasm), CompileOptions::new().with_manifest(root_manifest.clone())).await.expect("compile").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), Some(root_manifest), WasmPluginConfig::default(), None).await;
+
+  let out = handle.call_service("iso", "check", Vec::new()).await.expect("isolation check call succeeds");
+  assert_eq!(out, vec![1, 0, 1, 0, 1], "expected [root_ok=1, unpriv_root=0, scoped_dep=1, scoped_root=0, root_restored=1], got: {out:?}");
+  fiber.dispose().await.unwrap();
+}

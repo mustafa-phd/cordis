@@ -610,6 +610,14 @@ pub(super) struct LazyEventDelivery {
   active_or_closed: AtomicBool,
   state: Mutex<LazyEventDeliveryState>,
 }
+pub(super) struct DepCapabilitySpec {
+  pub(super) name: Arc<str>,
+  pub(super) inject: Inject,
+  pub(super) wasi_policy: Arc<CompiledWasiPolicy>,
+  pub(super) fs_root: Option<Arc<str>>,
+  pub(super) capabilities: Arc<WasmCapabilitySet>,
+  pub(super) trusted: bool,
+}
 pub(super) struct ComponentSpec {
   pub(super) engine: Engine,
   pub(super) plugin_pre: Arc<PluginPre>,
@@ -642,6 +650,7 @@ pub(super) struct ComponentSpec {
   pub(super) digest: Blake3Hash,
   pub(super) signer: Option<Blake3Hash>,
   pub(super) dependency_ledger_entries: Vec<(String, Blake3Hash, Option<Blake3Hash>)>,
+  pub(super) dep_specs: Vec<DepCapabilitySpec>,
 }
 pub(super) struct InstanceFactory {
   pub(super) spec: Arc<ComponentSpec>,
@@ -772,7 +781,8 @@ impl InstanceFactory {
     let ephemeral = wasi_overrides.is_some();
     let spec = &self.spec;
     let inst = self.store_instance_context(wasi_overrides);
-    let state = if !spec.wasi_policy.policy.preopened_dirs.is_empty() {
+    let has_preopens = !spec.wasi_policy.policy.preopened_dirs.is_empty() || spec.dep_specs.iter().any(|d| !d.wasi_policy.policy.preopened_dirs.is_empty());
+    let state = if has_preopens {
       let spec = Arc::clone(spec);
       tokio::task::spawn_blocking(move || WasmStoreState::new(&spec, inst))
         .await

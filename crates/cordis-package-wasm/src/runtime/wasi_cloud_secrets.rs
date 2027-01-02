@@ -1,6 +1,6 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, reserve_host_heap, run_with_opt_timeout, secrets_wit},
+  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, reserve_host_heap, run_with_timeout_err, secrets_wit},
 };
 use crate::stores::{SecretValue, SecretsError};
 use cordis_integrity::pqc::Zeroizing;
@@ -73,8 +73,9 @@ fn fetch_secret<'a>(mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, me
   let caller = Arc::clone(&store.data().caller_context);
   let timeout = caller.limits.max_call_duration;
   Box::new(async move {
-    let Some(res) = run_with_opt_timeout(timeout, secrets_store.get_opaque(&caller, &key_str, field_str.as_deref())).await else {
-      return Ok((Err(WitErr::Io(format!("{metric} timed out after {}ms", timeout.map_or(0, |d| d.as_millis())))),));
+    let res = match run_with_timeout_err(timeout, metric, secrets_store.get_opaque(&caller, &key_str, field_str.as_deref())).await {
+      Ok(r) => r,
+      Err(err) => return Ok((Err(WitErr::Io(err)),)),
     };
     let value = match res {
       Ok(v) => v,

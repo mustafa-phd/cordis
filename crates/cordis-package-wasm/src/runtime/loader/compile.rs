@@ -153,6 +153,9 @@ impl WasmPluginLoader {
         provenance_signer_key_id,
         provenance_finished_on_unix_secs,
         verified_provenance_policy,
+        capabilities: dep.capabilities.clone(),
+        fs_root: dep.fs_root.clone(),
+        wasi_policy: dep.wasi_policy.clone(),
       });
     }
     Ok(out)

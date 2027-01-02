@@ -88,12 +88,7 @@ impl WasmPluginLoader {
       let (wasi, fs_root) = (Arc::new(CompiledWasiPolicy::new(self.resolve_manifest_wasi_policy_with_limits(&m, &limits)?, &limits)), self.resolve_manifest_fs_root(&m)?.map(Arc::from));
       let canonical_name = Self::resolve_canonical_plugin_name(trimmed_m_name, trimmed_compiled_name, manifest_sig_verified);
       let trust_verified = compiled.signer_key_id().is_some() && deps_all_signed && (!m.has_policy_overrides() || manifest_sig_verified);
-      let mut caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
-      for dep in &compiled.dependencies {
-        if !matches!(self.capability_ceiling, WasmCapabilityCeilingPolicy::TrustGatedPassthrough { .. }) || !trust_verified {
-          caps = caps.clamp_to(self.capability_ceiling.ceiling_for_plugin(&dep.name));
-        }
-      }
+      let caps = WasmCapabilitySet::from_manifest(&m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, canonical_name, trust_verified);
       let inject = if options.inject.iter().next().is_some() { Self::clamp_inject(options.inject, caps.allowed_inject()) } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
       if canonical_name != compiled.name() {
         compiled.name = canonical_name.to_owned();
@@ -105,14 +100,37 @@ impl WasmPluginLoader {
         return Err(self.reject_unsigned(compiled.name, compiled.root_digest));
       }
       self.validate_loader_wasi_policy()?;
-      let mut caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
-      for dep in &compiled.dependencies {
-        caps = caps.clamp_to(self.capability_ceiling.ceiling_for_plugin(&dep.name));
-      }
+      let caps = self.capability_ceiling.ceiling_for_plugin(compiled.name().trim()).clone();
       let inject = Self::clamp_inject(options.inject, caps.allowed_inject());
       (inject, Arc::clone(&self.limits), Arc::clone(&self.wasi_policy), self.fs_root.clone(), caps, CapabilitySource::Loader, None)
     };
     self.revalidate_compiled_provenance(&compiled, &trust_store, Some(compiled.name()))?;
+    let mut dep_specs = Vec::with_capacity(compiled.dependencies.len());
+    for dep in &compiled.dependencies {
+      let dep_trusted = dep.signer_key_id.is_some();
+      let dep_caps = match dep.capabilities.as_ref() {
+        Some(requested) => requested.clamp_to_policy_for_plugin(&self.capability_ceiling, &dep.name, dep_trusted),
+        None => WasmCapabilitySet::deny_all(),
+      };
+      let dep_fs_root = self.resolve_confined_fs_root(dep.fs_root.as_deref())?.map(Arc::from);
+      let dep_wasi_raw = match dep.wasi_policy.as_ref() {
+        Some(requested) => {
+          self.validate_loader_wasi_policy()?;
+          requested.validate()?;
+          clamp_wasi_with_limits(requested, &self.wasi_policy.policy, &limits)
+        }
+        None => WasmWasiPolicy::new(),
+      };
+      let dep_inject = Inject::from_names(dep_caps.allowed_inject().iter().cloned());
+      dep_specs.push(DepCapabilitySpec {
+        name: Arc::from(dep.name.as_str()),
+        inject: dep_inject,
+        wasi_policy: Arc::new(CompiledWasiPolicy::new(dep_wasi_raw, &limits)),
+        fs_root: dep_fs_root,
+        capabilities: Arc::new(dep_caps),
+        trusted: dep_trusted,
+      });
+    }
     let component_name = compiled.name;
     #[cfg(feature = "wasi-http")]
     let max_open_http_streams = limits.max_open_http_streams;
@@ -148,6 +166,7 @@ impl WasmPluginLoader {
       digest: compiled.root_digest,
       signer: compiled.signer_key_id,
       dependency_ledger_entries: compiled.dependencies.into_iter().map(|d| (d.name, d.digest, d.signer_key_id)).collect(),
+      dep_specs,
     });
     Ok(Self::build_component(component_name, inject, spec))
   }
