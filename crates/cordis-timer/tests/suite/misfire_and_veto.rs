@@ -1,8 +1,8 @@
 use crate::common::{adv_ms, clock_now_ms, spawn_child_ctx, yield_until};
 use cordis_core::{Context, EventOptions};
 use cordis_timer::{
-  CronSchedule, CustomTrigger, DailyIntervalUnit, DailyTimeIntervalTrigger, JobOptions, MisfirePolicy, OverlapPolicy, TimeOfDay, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerSchedule,
-  TimerService, TimerStartedEvent, TimerVetoEvent, TimerVetoPayload,
+  CronSchedule, CustomTrigger, DailyIntervalUnit, DailyTimeIntervalTrigger, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, TimeOfDay, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload,
+  TimerSchedule, TimerService, TimerStartedEvent, TimerVetoEvent, TimerVetoPayload,
 };
 use std::sync::{
   Arc, Mutex,
@@ -428,6 +428,209 @@ async fn veto_priority_short_circuit_cross_fiber_and_listener_disposal() {
   adv_ms(50).await;
   assert_eq!(runs.load(Ordering::Acquire), 1, "after listener fiber disposal, job must run unvetoed");
   assert_eq!(high_calls.load(Ordering::Acquire), 1);
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_overdue_cancel_other_defers_stacked_preemptions_and_resumes_catchup() {
+  let (root, timer) = (Context::new(), TimerService);
+  let misfired = Arc::new(AtomicUsize::new(0));
+  let mf_c = Arc::clone(&misfired);
+  let _sub_mf = root.on_default::<TimerMisfiredEvent, _>(move |_| {
+    mf_c.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+  });
+
+  let veto_once = Arc::new(AtomicBool::new(false));
+  let vo_c = Arc::clone(&veto_once);
+  let _sub_veto = root.on_default::<TimerVetoEvent, _>(move |_| if vo_c.swap(false, Ordering::AcqRel) { Ok(Some("veto chained run".to_string())) } else { Ok(None) });
+
+  let (gate_tx, gate_rx) = oneshot::channel::<()>();
+  let gate_slot = Arc::new(Mutex::new(Some(gate_rx)));
+  let started = Arc::new(AtomicUsize::new(0));
+  let preempted = Arc::new(AtomicBool::new(false));
+
+  let gs = Arc::clone(&gate_slot);
+  let st = Arc::clone(&started);
+  let pr = Arc::clone(&preempted);
+  let h = timer
+    .schedule_in_with_context(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(10)),
+      JobOptions::new().with_name("burst-cancel-other").with_overlap(OverlapPolicy::CancelOther).with_misfire(MisfirePolicy::Burst).with_cancel_grace_period(Duration::from_secs(60)),
+      move |jctx| {
+        let rx = gs.lock().unwrap().take();
+        let st = Arc::clone(&st);
+        let pr = Arc::clone(&pr);
+        async move {
+          st.fetch_add(1, Ordering::AcqRel);
+          if let Some(rx) = rx {
+            jctx.cancelled().await;
+            pr.store(true, Ordering::Release);
+            let _ = rx.await;
+          }
+        }
+      },
+    )
+    .unwrap();
+
+  // Start run 1 at t=10ms, then jump 5s ahead (500 missed burst ticks).
+  adv_ms(10).await;
+  yield_until(|| started.load(Ordering::Acquire) == 1, "run 1 started").await;
+  adv_ms(5_000).await;
+  yield_until(|| preempted.load(Ordering::Acquire), "run 1 preempted").await;
+
+  // Stacked burst preemptions must be deferred (bounded misfires, no chained handle storm).
+  assert_eq!(started.load(Ordering::Acquire), 1, "chained run must wait for run 1 without starting early");
+  assert!(misfired.load(Ordering::Acquire) <= 2, "must not spin misfire events while CancelOther chain is pending, got {}", misfired.load(Ordering::Acquire));
+
+  // Concurrent shard operations and companion timers must proceed without starvation.
+  assert!(timer.jobs().iter().any(|j| j.id() == h.id()));
+  let companion_ran = Arc::new(AtomicBool::new(false));
+  let cr = Arc::clone(&companion_ran);
+  let companion = timer.after_in(&root, Duration::ZERO, async move {
+    cr.store(true, Ordering::Release);
+  });
+  yield_until(|| companion_ran.load(Ordering::Acquire), "companion timer ran during pending CancelOther chain").await;
+  assert!(!companion.is_active());
+
+  // Veto the chained replacement once to verify veto clears pending-chain deferral without leaking.
+  veto_once.store(true, Ordering::Release);
+  let _ = gate_tx.send(());
+  yield_until(|| started.load(Ordering::Acquire) >= 20, "burst catch-up resumed after run 1 finished and chained veto cleared").await;
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_overdue_allow_all_defers_when_saturated_and_resumes_on_release() {
+  let (root, timer) = (Context::new(), TimerService);
+  let misfired = Arc::new(AtomicUsize::new(0));
+  let mf_c = Arc::clone(&misfired);
+  let _sub_mf = root.on_default::<TimerMisfiredEvent, _>(move |_| {
+    mf_c.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+  });
+
+  let (tx1, rx1) = oneshot::channel::<()>();
+  let (tx2, rx2) = oneshot::channel::<()>();
+  let (tx3, rx3) = oneshot::channel::<()>();
+  let gates = Arc::new(Mutex::new(std::collections::VecDeque::from([rx1, rx2, rx3])));
+  let started = Arc::new(AtomicUsize::new(0));
+
+  let gs = Arc::clone(&gates);
+  let st = Arc::clone(&started);
+  let h = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(10)),
+      JobOptions::new().with_name("burst-allow-all-saturated").with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(2).with_misfire(MisfirePolicy::Burst),
+      move || {
+        let rx = gs.lock().unwrap().pop_front();
+        let st = Arc::clone(&st);
+        async move {
+          st.fetch_add(1, Ordering::AcqRel);
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+        }
+      },
+    )
+    .unwrap();
+
+  // Saturate max_concurrent_runs = 2, then jump 2s ahead (200 missed burst ticks).
+  adv_ms(10).await;
+  yield_until(|| started.load(Ordering::Acquire) == 1, "run 1 started").await;
+  adv_ms(10).await;
+  yield_until(|| started.load(Ordering::Acquire) == 2, "run 2 started").await;
+  adv_ms(2_000).await;
+
+  assert_eq!(started.load(Ordering::Acquire), 2, "must stay capped at max_concurrent_runs");
+  assert!(misfired.load(Ordering::Acquire) <= 2, "must defer saturated AllowAll burst slot without spinning, got {}", misfired.load(Ordering::Acquire));
+
+  // Concurrent shard operations must remain responsive while saturated.
+  assert!(timer.jobs().iter().any(|j| j.id() == h.id()));
+  let companion_ran = Arc::new(AtomicBool::new(false));
+  let cr = Arc::clone(&companion_ran);
+  let _companion = timer.after_in(&root, Duration::ZERO, async move {
+    cr.store(true, Ordering::Release);
+  });
+  yield_until(|| companion_ran.load(Ordering::Acquire), "companion timer ran while AllowAll saturated").await;
+
+  // Release only run 1 (active drops 2 -> 1, still non-zero): deferred slot must wake and start run 3.
+  let _ = tx1.send(());
+  yield_until(|| started.load(Ordering::Acquire) == 3, "run 3 started when active dropped below max_concurrent_runs").await;
+
+  // Release remaining gates so burst catch-up completes.
+  let _ = tx2.send(());
+  let _ = tx3.send(());
+  yield_until(|| started.load(Ordering::Acquire) >= 20, "burst catch-up resumed after saturation cleared").await;
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn burst_overdue_allow_all_wakes_when_update_options_raises_max_concurrent_runs() {
+  let (root, timer) = (Context::new(), TimerService);
+  let misfired = Arc::new(AtomicUsize::new(0));
+  let mf_c = Arc::clone(&misfired);
+  let _sub_mf = root.on_default::<TimerMisfiredEvent, _>(move |_| {
+    mf_c.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+  });
+
+  let (tx1, rx1) = oneshot::channel::<()>();
+  let (tx2, rx2) = oneshot::channel::<()>();
+  let (tx3, rx3) = oneshot::channel::<()>();
+  let gates = Arc::new(Mutex::new(std::collections::VecDeque::from([rx1, rx2, rx3])));
+  let started = Arc::new(AtomicUsize::new(0));
+
+  let gs = Arc::clone(&gates);
+  let st = Arc::clone(&started);
+  let h = timer
+    .schedule_in(
+      &root,
+      TimerSchedule::Every(Duration::from_millis(10)),
+      JobOptions::new().with_name("burst-allow-all-update-max").with_overlap(OverlapPolicy::AllowAll).with_max_concurrent_runs(1).with_misfire(MisfirePolicy::Burst),
+      move || {
+        let rx = gs.lock().unwrap().pop_front();
+        let st = Arc::clone(&st);
+        async move {
+          st.fetch_add(1, Ordering::AcqRel);
+          if let Some(rx) = rx {
+            let _ = rx.await;
+          }
+        }
+      },
+    )
+    .unwrap();
+
+  // Saturate max_concurrent_runs = 1, then jump 1s ahead (100 missed burst ticks).
+  adv_ms(10).await;
+  yield_until(|| started.load(Ordering::Acquire) == 1, "run 1 started").await;
+  adv_ms(1_000).await;
+
+  assert_eq!(started.load(Ordering::Acquire), 1);
+  assert!(misfired.load(Ordering::Acquire) <= 2, "must defer saturated AllowAll burst slot, got {}", misfired.load(Ordering::Acquire));
+
+  // Unrelated live update must not wake or skip ticks while still saturated.
+  h.update_options(JobOptionsUpdate::new().with_priority(Some(1))).unwrap();
+  tokio::task::yield_now().await;
+  assert_eq!(started.load(Ordering::Acquire), 1);
+  assert!(misfired.load(Ordering::Acquire) <= 2);
+
+  // Raising max_concurrent_runs live must wake the deferred slot and start runs 2 & 3 immediately.
+  h.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(3))).unwrap();
+  yield_until(|| started.load(Ordering::Acquire) == 3, "runs 2 and 3 started after raising max_concurrent_runs").await;
+
+  let _ = tx1.send(());
+  let _ = tx2.send(());
+  let _ = tx3.send(());
+  yield_until(|| started.load(Ordering::Acquire) >= 20, "burst catch-up resumed after gates released").await;
 
   h.cancel();
   root.fiber().dispose().await.unwrap();

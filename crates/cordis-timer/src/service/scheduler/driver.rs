@@ -42,11 +42,14 @@ fn evict_inactive_heap_top(inner: &mut ShardInner, shard: &Shard, mut on_evict: 
   }
 }
 
+const MAX_DUE_HEAP_BATCH: usize = 64;
+
 struct BatchCycle {
   next_deadline: Option<Instant>,
   sleep_anchor: Instant,
   has_wall_clock: bool,
   park_standby: bool,
+  has_more_due: bool,
 }
 
 #[inline]
@@ -103,18 +106,25 @@ fn drain_manual_triggers(
 #[inline]
 fn collect_due_heap_batch(
   shard: &Shard, inner: &mut ShardInner, now: Instant, now_ms: i64, push_item: &mut impl FnMut(Option<DispatchItem>, usize, Option<EvictedJob>, Option<MisfireNotice>),
-) -> Option<Instant> {
+) -> (Option<Instant>, bool) {
+  let mut processed = 0usize;
   loop {
     evict_inactive_heap_top(inner, shard, |ev| push_item(None, 0, ev, None));
-    let ((top_deadline, _), top_slot) = inner.heap_keys.first().copied().zip(inner.heap_slots.first().copied())?;
+    let Some(((top_deadline, _), top_slot)) = inner.heap_keys.first().copied().zip(inner.heap_slots.first().copied()) else {
+      return (None, false);
+    };
     let slot = top_slot as usize;
     let Some(Slot::Occupied(job)) = inner.slots.get(slot) else {
       continue;
     };
     let flags = job.state.flags.load(Ordering::Acquire);
     if top_deadline > now {
-      return Some(top_deadline);
+      return (Some(top_deadline), false);
     }
+    if processed >= MAX_DUE_HEAP_BATCH {
+      return (Some(top_deadline), true);
+    }
+    processed += 1;
     if !job.can_dispatch_heap() {
       inner.heap_remove_at(0);
       inner.defer_slot(slot, top_deadline);
@@ -141,6 +151,7 @@ fn collect_dispatch_batch(
   let (now, now_ms) = prepare_clock_and_evictions(sched, shard, &mut inner, pending_ids, evicted_batch);
   let mut newly_running_batch = 0usize;
   let mut next_deadline = None;
+  let mut has_more_due = false;
   let mut push_item = |item: Option<DispatchItem>, nr: usize, ev: Option<EvictedJob>, mf: Option<MisfireNotice>| {
     newly_running_batch += nr;
     evicted_batch.extend(ev);
@@ -155,14 +166,14 @@ fn collect_dispatch_batch(
     inner.needs_driver()
   } else {
     drain_manual_triggers(shard, &mut inner, now, now_ms, requeue_triggers, &mut push_item);
-    next_deadline = collect_due_heap_batch(shard, &mut inner, now, now_ms, &mut push_item);
+    (next_deadline, has_more_due) = collect_due_heap_batch(shard, &mut inner, now, now_ms, &mut push_item);
     false
   };
   if newly_running_batch > 0 {
     shard.sync.running_count.fetch_add(newly_running_batch, Ordering::AcqRel);
   }
   inner.notify_pending = false;
-  BatchCycle { next_deadline, sleep_anchor: now, has_wall_clock: inner.wall_clock_count > 0, park_standby }
+  BatchCycle { next_deadline, sleep_anchor: now, has_wall_clock: inner.wall_clock_count > 0, park_standby, has_more_due }
 }
 
 #[inline]
@@ -570,6 +581,10 @@ pub(super) async fn driver_loop(mut guard: DriverDropGuard) {
           execute_repeat_inline(&sched, shard, rd, &mut started_at).await;
         }
       }
+    }
+    if cycle.has_more_due {
+      tokio::task::yield_now().await;
+      continue;
     }
     if had_repeat_work || (!pending_ids.is_empty() && (cycle.next_deadline.is_none() || inline_has_named || pending_ids.len() >= PENDING_EVICT_WAKE_THRESHOLD)) {
       continue;

@@ -5,7 +5,7 @@ use crate::service::scheduler::{
   EvictedJob, FiberKey, FiberMeta, JobBody, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MAX_SLEEP_CHUNK, NEXT_JOB_SEQ, NONE_SLOT, NextSchedule, REC_FLAG_SAVED_REM, REC_FLAG_WC_ANCHORED, RepeatSpec,
   SEQ_SHIFT, SHARD_MASK_U64, SHARD_SLOTS_SHRINK_THRESHOLD, SLOT_BITS, SLOT_MASK, Shard, ShardInner, delay_to_ms, split_sleep_chunk,
 };
-use crate::service::types::{DEFAULT_PRIORITY, JobOptions, MisfireNotice, TimerKind, TimerRemovalReason};
+use crate::service::types::{DEFAULT_PRIORITY, JobOptions, MisfireNotice, OverlapPolicy, TimerKind, TimerRemovalReason};
 use cordis_core::{AbortSignal, Context};
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -36,7 +36,8 @@ impl ShardInner {
       let _ = self.remove_deferred_slot(slot);
       return (None, false);
     };
-    if shard.sync.draining.load(Ordering::Acquire) || !job.state.is_active() || job.state.is_paused() || job.state.has_flag(FLAG_STOPPED) || !job.can_dispatch_heap() {
+    let allow_all_saturated = job.state.overlap_policy() == OverlapPolicy::AllowAll && job.state.allow_all_active().load(Ordering::SeqCst) >= job.state.max_concurrent_runs();
+    if shard.sync.draining.load(Ordering::Acquire) || !job.state.is_active() || job.state.is_paused() || job.state.has_flag(FLAG_STOPPED) || !job.can_dispatch_heap() || allow_all_saturated {
       return (None, false);
     }
     let h_idx = job.heap_index;
