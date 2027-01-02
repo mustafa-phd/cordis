@@ -376,6 +376,40 @@ pub(super) fn apply_declarative_logger_config(svc: &LoggerService, cfg: &Declara
   Ok(())
 }
 
+#[cfg(feature = "hmr")]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeclarativeHmrConfig {
+  #[serde(alias = "debounce", alias = "debounceMs")]
+  pub debounce_ms: Option<u64>,
+  #[serde(alias = "max_wait", alias = "maxWait", alias = "maxWaitMs")]
+  pub max_wait_ms: Option<u64>,
+  #[serde(alias = "maxPending")]
+  pub max_pending: Option<usize>,
+  #[serde(alias = "channelCapacity")]
+  pub channel_capacity: Option<usize>,
+}
+
+#[cfg(feature = "hmr")]
+pub(super) fn parse_hmr_plugin_config(decl: &ConfigValue) -> Result<HmrConfig, String> {
+  let raw: DeclarativeHmrConfig = decode_cv(decl)?;
+  ensure(raw.debounce_ms != Some(0), || "`debounce_ms` must be greater than zero".to_owned())?;
+  ensure(raw.max_wait_ms != Some(0), || "`max_wait_ms` must be greater than zero".to_owned())?;
+  ensure(raw.max_pending != Some(0), || "`max_pending` must be greater than zero".to_owned())?;
+  ensure(raw.channel_capacity != Some(0), || "`channel_capacity` must be greater than zero".to_owned())?;
+  let defaults = HmrConfig::default();
+  let debounce = raw.debounce_ms.map_or(defaults.debounce, Duration::from_millis);
+  let max_wait = match raw.max_wait_ms {
+    Some(ms) => {
+      let mw = Duration::from_millis(ms);
+      ensure(mw >= debounce, || format!("`max_wait_ms` ({ms}) must be greater than or equal to `debounce_ms` ({})", debounce.as_millis()))?;
+      mw
+    }
+    None => defaults.max_wait.max(debounce),
+  };
+  Ok(HmrConfig { debounce, max_wait, max_pending: raw.max_pending.unwrap_or(defaults.max_pending), channel_capacity: raw.channel_capacity.unwrap_or(defaults.channel_capacity) })
+}
+
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
     return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
@@ -405,7 +439,7 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     #[cfg(feature = "template")]
     "@cordisjs/template" => parse_template_config_value(cfg).map(|_| ()),
     #[cfg(feature = "hmr")]
-    "@cordisjs/hmr" => Ok(()),
+    "@cordisjs/hmr" => parse_hmr_plugin_config(cfg).map(|_| ()),
     other => {
       const KNOWN: &[&str] = &[
         "@cordisjs/cli", "@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/server-static", "@cordisjs/server-acl", "@cordisjs/http",

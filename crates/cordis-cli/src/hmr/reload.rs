@@ -32,6 +32,9 @@ impl WasmHmr {
   pub fn with_defaults(ctx: Context, loader: WasmPluginLoader) -> Self {
     Self::new(ctx, loader, HmrConfig::default())
   }
+  pub fn config(&self) -> &HmrConfig {
+    &self.inner.config
+  }
   pub fn register(&self, path: impl AsRef<Path>, component: CoreComponent, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>) -> Result<PathBuf, HmrError> {
     self.register_with_reload_context(path, component, manifest, observer, None)
   }
@@ -93,6 +96,13 @@ impl WasmHmr {
       Self::insert_dir_index(&mut dir_idx, &key);
     }
     Ok(key)
+  }
+  /// Registers a reverse-dependency edge (`dep_path -> dependent_path`) so reloads of
+  /// `dep_path` transitively trigger reloads of `dependent_path` and its dependents.
+  pub fn register_dependency(&self, dep_path: impl AsRef<Path>, dependent_path: impl AsRef<Path>) {
+    let dep = crate::canonical_key_path(dep_path.as_ref());
+    let dependent = crate::canonical_key_path(dependent_path.as_ref());
+    lock(&self.inner.dep_to_roots).entry(dep).or_default().insert(dependent);
   }
   pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
     let p = path.as_ref();
@@ -355,9 +365,73 @@ impl WasmHmr {
     pending.disarmed = true;
     Ok(watcher)
   }
+  fn collect_transitive_dependents(plugins: &HashMap<PathBuf, Entry>, deps: &HashMap<PathBuf, HashSet<PathBuf>>, canon: &Path, raw: &Path) -> Option<Vec<PathBuf>> {
+    let direct_canon = deps.get(canon);
+    let direct_raw = (raw != canon).then(|| deps.get(raw)).flatten();
+    if direct_canon.is_none() && direct_raw.is_none() {
+      return None;
+    }
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some((root_key, _)) = plugins.get_key_value(raw).or_else(|| plugins.get_key_value(canon))
+      && visited.insert(root_key.clone())
+    {
+      out.push(root_key.clone());
+      queue.push_back(root_key.clone());
+    }
+    let mut seeds: Vec<PathBuf> = direct_canon.into_iter().flatten().chain(direct_raw.into_iter().flatten()).cloned().collect();
+    seeds.sort();
+    seeds.dedup();
+    for s in seeds {
+      if visited.insert(s.clone()) {
+        queue.push_back(s);
+      }
+    }
+    while let Some(node) = queue.pop_front() {
+      if plugins.contains_key(&node) && !out.contains(&node) {
+        out.push(node.clone());
+      }
+      if let Some(parents) = deps.get(&node) {
+        let mut next_parents: Vec<PathBuf> = parents.iter().cloned().collect();
+        next_parents.sort();
+        for p in next_parents {
+          if visited.insert(p.clone()) {
+            queue.push_back(p);
+          }
+        }
+      }
+    }
+    Some(out)
+  }
   pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
     let _g = self.inner.reload_lock.lock().await;
-    let ev = self.reload_one(path.as_ref(), false).await;
+    let raw = path.as_ref().to_path_buf();
+    let raw_for_canon = raw.clone();
+    let canon = tokio::task::spawn_blocking(move || crate::canonical_key_path(&raw_for_canon)).await.unwrap_or_else(|_| raw.clone());
+    let affected = {
+      let plugins = lock(&self.inner.plugins);
+      let deps = lock(&self.inner.dep_to_roots);
+      Self::collect_transitive_dependents(&plugins, &deps, &canon, &raw)
+    };
+    if let Some(targets) = affected
+      && !targets.is_empty()
+    {
+      let mut first_ev: Option<ReloadEvent> = None;
+      let mut first_err: Option<ReloadEvent> = None;
+      for target in targets {
+        let ev = self.reload_one(&target, false).await;
+        let published = self.publish_event(ev).event;
+        if first_err.is_none() && matches!(published, ReloadEvent::Failed { .. }) {
+          first_err = Some(published.clone());
+        }
+        if first_ev.is_none() {
+          first_ev = Some(published);
+        }
+      }
+      return first_err.or(first_ev).unwrap_or_else(|| ReloadEvent::Skipped { path: raw.to_string_lossy().into_owned(), reason: "not registered".into() });
+    }
+    let ev = self.reload_one(&raw, false).await;
     self.publish_event(ev).event
   }
   pub async fn reload_paths(&self, paths: &[String]) -> Vec<ReloadEvent> {
@@ -374,9 +448,37 @@ impl WasmHmr {
     }
     let targets: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
     let canonicalized = tokio::task::spawn_blocking(move || targets.into_iter().map(|raw| (crate::canonical_key_path(&raw), raw)).collect::<Vec<_>>()).await.unwrap_or_default();
-    let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(canonicalized.len()));
-    for (c, raw) in canonicalized {
-      let ev = if !seen.insert(c) { ReloadEvent::Skipped { path: raw.to_string_lossy().into_owned(), reason: "duplicate".into() } } else { self.reload_one(&raw, false).await };
+    let expanded: Vec<Result<PathBuf, PathBuf>> = {
+      let plugins = lock(&self.inner.plugins);
+      let deps = lock(&self.inner.dep_to_roots);
+      let mut seen = HashSet::with_capacity(canonicalized.len());
+      let mut plan = Vec::with_capacity(canonicalized.len());
+      for (c, raw) in canonicalized {
+        if let Some(affected) = Self::collect_transitive_dependents(&plugins, &deps, &c, &raw) {
+          let mut added_any = false;
+          for rk in affected {
+            if seen.insert(rk.clone()) {
+              plan.push(Ok(rk));
+              added_any = true;
+            }
+          }
+          if !added_any {
+            plan.push(Err(raw));
+          }
+        } else if !seen.insert(c) {
+          plan.push(Err(raw));
+        } else {
+          plan.push(Ok(raw));
+        }
+      }
+      plan
+    };
+    let mut out = Vec::with_capacity(expanded.len());
+    for item in expanded {
+      let ev = match item {
+        Ok(target) => self.reload_one(&target, false).await,
+        Err(dup) => ReloadEvent::Skipped { path: dup.to_string_lossy().into_owned(), reason: "duplicate".into() },
+      };
       out.push(self.publish_event(ev).event);
     }
     out
@@ -626,15 +728,8 @@ impl WasmHmr {
               let dir_idx = lock(&h.inner.dir_to_plugins);
               let (mut seen, mut out) = (HashSet::with_capacity(resolved.len() + resolved_tuf_dirs.len()), Vec::with_capacity(resolved.len() + resolved_tuf_dirs.len()));
               for (canon, raw) in resolved {
-                if let Some(roots) = deps.get(&canon).or_else(|| deps.get(&raw)) {
-                  if let Some((root_key, _)) = plugins.get_key_value(&raw).or_else(|| plugins.get_key_value(&canon))
-                    && seen.insert(root_key.clone())
-                  {
-                    out.push(root_key.clone());
-                  }
-                  let mut dep_roots: Vec<PathBuf> = roots.iter().cloned().collect();
-                  dep_roots.sort();
-                  for rk in dep_roots {
+                if let Some(affected) = Self::collect_transitive_dependents(&plugins, &deps, &canon, &raw) {
+                  for rk in affected {
                     if seen.insert(rk.clone()) {
                       out.push(rk);
                     }

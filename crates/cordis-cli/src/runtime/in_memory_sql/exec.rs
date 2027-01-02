@@ -1,8 +1,15 @@
 use super::InMemorySqlBackend;
 use super::parser::{ParsedSqlQuery, SqlPredicate, SqlPredicateOp};
-use super::store::{SqlOverlay, SqlRow, SqlStagedOp, SqlTable, SqlTableOverlay, SqlTableStore, SqlTableView, SqlTablesState, lookup_base_table};
+use super::store::{SqlIndexKey, SqlOverlay, SqlRow, SqlStagedOp, SqlTable, SqlTableOverlay, SqlTableStore, SqlTableView, SqlTablesState, lookup_base_table};
 use cordis_core::FastMap as FxHashMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
+
+enum EqIndexLookup<'a> {
+  None,
+  Empty,
+  Slots(&'a BTreeSet<usize>),
+}
 
 impl InMemorySqlBackend {
   pub(super) fn limit_err(msg: impl Into<String>) -> cordis_package_wasm::SqlError {
@@ -36,13 +43,14 @@ impl InMemorySqlBackend {
               base_table.columns = cols;
               base_table.col_index = idx;
             }
-            base_table.rows.extend(appended_rows);
+            base_table.extend_rows(appended_rows);
           } else {
-            let mut table = SqlTable { rows: appended_rows, ..SqlTable::default() };
+            let mut table = SqlTable::default();
             if let Some((cols, idx)) = columns {
               table.columns = cols;
               table.col_index = idx;
             }
+            table.extend_rows(appended_rows);
             db_tables.insert(table_name, table);
             st.table_count += 1;
           }
@@ -90,10 +98,10 @@ impl InMemorySqlBackend {
           Self::validate_delete_predicates(&empty, op)?;
           return Ok(cordis_package_wasm::SqlExecuteResult::default());
         };
-        let before_rows = table.rows.len();
+        let before_rows = table.row_count();
         let res = Self::apply_op(table, op, true)?;
-        let removed = before_rows.saturating_sub(table.rows.len());
-        let remove_empty = table.rows.is_empty() && table.columns.is_empty();
+        let removed = before_rows.saturating_sub(table.row_count());
+        let remove_empty = table.is_empty() && table.columns.is_empty();
         if removed > 0 {
           store.add_rows(-(removed as isize));
         }
@@ -104,9 +112,9 @@ impl InMemorySqlBackend {
       }
       SqlStagedOp::CreateTable { .. } | SqlStagedOp::Insert { .. } => {
         if let Some(table) = store.get_table_mut(db, table_name) {
-          let before_rows = table.rows.len();
+          let before_rows = table.row_count();
           let res = Self::apply_op(table, op, true)?;
-          let added = table.rows.len().saturating_sub(before_rows);
+          let added = table.row_count().saturating_sub(before_rows);
           if added > 0 {
             store.add_rows(added as isize);
           }
@@ -114,7 +122,7 @@ impl InMemorySqlBackend {
         } else {
           let mut table = SqlTable::default();
           let res = Self::apply_op(&mut table, op, false)?;
-          let added = table.rows.len();
+          let added = table.row_count();
           store.insert_table(db, table_name.to_owned(), table);
           if added > 0 {
             store.add_rows(added as isize);
@@ -188,11 +196,51 @@ impl InMemorySqlBackend {
       }
     }
   }
+  fn pick_best_eq_index<'a>(table: &'a SqlTable, resolved: &[(usize, &SqlPredicateOp)]) -> EqIndexLookup<'a> {
+    let mut best: Option<&'a BTreeSet<usize>> = None;
+    for &(col_idx, op) in resolved {
+      if let SqlPredicateOp::Eq(val) = op {
+        let Some(key) = SqlIndexKey::from_value(val) else {
+          return EqIndexLookup::Empty;
+        };
+        let Some(slots) = table.lookup_eq_slots(col_idx, &key) else {
+          return EqIndexLookup::Empty;
+        };
+        if best.is_none_or(|cur| slots.len() < cur.len()) {
+          best = Some(slots);
+        }
+      }
+    }
+    best.map_or(EqIndexLookup::None, EqIndexLookup::Slots)
+  }
+
+  fn query_base_table(table: &SqlTable, resolved: &[(usize, &SqlPredicateOp)], out: &mut Vec<SqlRow>) {
+    if resolved.is_empty() {
+      out.extend(table.slots.iter().flatten().map(|r| (**r).clone()));
+      return;
+    }
+    match Self::pick_best_eq_index(table, resolved) {
+      EqIndexLookup::Empty => {}
+      EqIndexLookup::Slots(candidates) => {
+        for &slot in candidates {
+          if let Some(Some(row)) = table.slots.get(slot)
+            && Self::row_matches_resolved(row, resolved)
+          {
+            out.push((**row).clone());
+          }
+        }
+      }
+      EqIndexLookup::None => {
+        out.extend(table.slots.iter().flatten().filter(|r| Self::row_matches_resolved(r, resolved)).map(|r| (**r).clone()));
+      }
+    }
+  }
+
   fn apply_op(table: &mut SqlTable, op: &SqlStagedOp, table_exists: bool) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
     use cordis_package_wasm::{SqlError, SqlExecuteResult};
     match op {
       SqlStagedOp::CreateTable { table: table_name, columns, if_not_exists } => {
-        let already_exists = table_exists || !table.columns.is_empty() || !table.rows.is_empty();
+        let already_exists = table_exists || !table.columns.is_empty() || !table.is_empty();
         if already_exists {
           if *if_not_exists {
             return Ok(SqlExecuteResult::default());
@@ -209,20 +257,33 @@ impl InMemorySqlBackend {
         if let Some(cols) = new_cols {
           table.set_columns(cols);
         }
-        table.rows.push(Arc::new(row));
-        Ok(SqlExecuteResult { rows_affected: 1, last_insert_id: Some(table.rows.len() as i64) })
+        table.push_row(Arc::new(row));
+        Ok(SqlExecuteResult { rows_affected: 1, last_insert_id: Some(table.row_count() as i64) })
       }
       SqlStagedOp::Delete { predicates, .. } => {
         if predicates.is_empty() {
-          let removed = table.rows.len() as u64;
-          table.rows.clear();
+          let removed = table.row_count() as u64;
+          table.clear_rows();
           return Ok(SqlExecuteResult { rows_affected: removed, last_insert_id: None });
         }
         // Validate and resolve all WHERE predicates before mutating rows so errors never wipe the table.
         let resolved = Self::resolve_predicates(table, predicates)?;
-        let before = table.rows.len();
-        table.rows.retain(|row| !Self::row_matches_resolved(row, &resolved));
-        let removed = (before - table.rows.len()) as u64;
+        let matched_slots: Vec<usize> = match Self::pick_best_eq_index(table, &resolved) {
+          EqIndexLookup::Empty => return Ok(SqlExecuteResult { rows_affected: 0, last_insert_id: None }),
+          EqIndexLookup::Slots(candidates) => {
+            candidates.iter().copied().filter(|&slot| table.slots.get(slot).and_then(Option::as_ref).is_some_and(|row| Self::row_matches_resolved(row, &resolved))).collect()
+          }
+          EqIndexLookup::None => table.slots.iter().enumerate().filter_map(|(slot, opt)| opt.as_ref().filter(|row| Self::row_matches_resolved(row, &resolved)).map(|_| slot)).collect(),
+        };
+        let mut removed = 0u64;
+        for slot in matched_slots {
+          if table.delete_slot(slot) {
+            removed += 1;
+          }
+        }
+        if removed > 0 {
+          table.maybe_compact();
+        }
         Ok(SqlExecuteResult { rows_affected: removed, last_insert_id: None })
       }
     }
@@ -236,23 +297,20 @@ impl InMemorySqlBackend {
         let empty = SqlTable::default();
         let view = lookup(&table_name).unwrap_or(SqlTableView::Base(&empty));
         let resolved = Self::resolve_predicates_view(&view, &predicates)?;
-        let rows: Vec<SqlRow> = match view {
-          SqlTableView::Base(t) => {
-            if resolved.is_empty() {
-              t.rows.iter().map(|r| (**r).clone()).collect()
-            } else {
-              t.rows.iter().filter(|r| Self::row_matches_resolved(r, &resolved)).map(|r| (**r).clone()).collect()
-            }
-          }
+        let mut rows: Vec<SqlRow> = Vec::new();
+        match view {
+          SqlTableView::Base(t) => Self::query_base_table(t, &resolved, &mut rows),
           SqlTableView::Appended { base, appended_rows, .. } => {
-            let base_rows = base.map_or(&[][..], |b| b.rows.as_slice());
+            if let Some(b) = base {
+              Self::query_base_table(b, &resolved, &mut rows);
+            }
             if resolved.is_empty() {
-              base_rows.iter().chain(appended_rows.iter()).map(|r| (**r).clone()).collect()
+              rows.extend(appended_rows.iter().map(|r| (**r).clone()));
             } else {
-              base_rows.iter().chain(appended_rows.iter()).filter(|r| Self::row_matches_resolved(r, &resolved)).map(|r| (**r).clone()).collect()
+              rows.extend(appended_rows.iter().filter(|r| Self::row_matches_resolved(r, &resolved)).map(|r| (**r).clone()));
             }
           }
-        };
+        }
         let view_cols = view.columns();
         let col_count = rows.first().map_or(view_cols.len(), Vec::len);
         let cols = (0..col_count).map(|i| SqlColumn { name: view_cols.get(i).cloned().unwrap_or_else(|| format!("col_{i}")), type_name: "any".into() }).collect();

@@ -18,6 +18,8 @@ mod env_tests;
 mod hardening_and_features_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod hmr_and_bridges_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod migration_parity_tests;
 #[cfg(all(feature = "http", feature = "json", not(target_arch = "wasm32")))]
 mod oci_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

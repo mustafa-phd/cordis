@@ -119,6 +119,15 @@ impl Include {
     let digest = composite_digest(base_digest, &ov_digests);
     Ok((content, base_digest, ov_texts, ov_digests, digest))
   }
+  fn canonical_include_key(url: &Url) -> String {
+    if url.scheme() == "file"
+      && let Ok(path) = url.to_file_path()
+    {
+      let canon = cordis_fs::canonicalize_best_effort(&path).unwrap_or(path);
+      return canon.to_string_lossy().into_owned();
+    }
+    url.as_str().to_owned()
+  }
   async fn start_internal(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>, preloaded: Option<PreloadedInclude>,
     (manifest_registry, verified_boot, otlp_exporter, oci_materializer): (
@@ -129,6 +138,14 @@ impl Include {
     ),
   ) -> Result<Self, IncludeError> {
     let (url, overlay_urls) = Self::resolve_config_urls(&fs, config.path.as_str(), config.mode.as_deref())?;
+    let canon_key = Self::canonical_include_key(&url);
+    let mut include_stack: Vec<String> = ctx.meta::<Vec<String>>(INCLUDE_STACK_KEY).map_or_else(Vec::new, |s| (*s).clone());
+    if include_stack.iter().any(|entry| entry == &canon_key) {
+      include_stack.push(canon_key);
+      return Err(IncludeError::InvalidConfig(format!("circular include detected: {}", include_stack.join(" -> "))));
+    }
+    include_stack.push(canon_key);
+    let ctx = ctx.extend_with(INCLUDE_STACK_KEY, include_stack);
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
     let fiber_index: FiberIndex = Arc::new(Mutex::new(FxHashMap::default()));
     let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
@@ -452,7 +469,8 @@ impl Include {
       if !seen.insert(id.to_owned()) {
         return Err(IncludeError::InvalidConfig(format!("duplicate declaration id `{id}`")));
       }
-      if let Some(members) = group_members(item) {
+      if item.spec_name() == Some(GROUP_NAME) {
+        let members = group_items_checked(item).map_err(IncludeError::InvalidConfig)?;
         Self::validate_unique_tree_ids(members, seen)?;
       }
     }

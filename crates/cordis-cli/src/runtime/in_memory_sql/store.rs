@@ -1,20 +1,113 @@
 use super::InMemorySqlBackend;
 use super::parser::SqlPredicate;
 use cordis_core::FastMap as FxHashMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) type SqlRow = Vec<cordis_package_wasm::SqlValue>;
 pub(super) type SqlTableKey = (String, String);
 pub(super) type SqlColumnsSchema = (Arc<Vec<String>>, Arc<FxHashMap<String, usize>>);
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum SqlIndexKey {
+  Bool(bool),
+  S64(i64),
+  F64Bits(u64),
+  Text(String),
+  Blob(Vec<u8>),
+}
+
+impl SqlIndexKey {
+  pub(super) fn from_value(v: &cordis_package_wasm::SqlValue) -> Option<Self> {
+    use cordis_package_wasm::SqlValue;
+    match v {
+      SqlValue::Null => None,
+      SqlValue::Bool(b) => Some(Self::Bool(*b)),
+      SqlValue::S64(n) => Some(Self::S64(*n)),
+      SqlValue::F64(f) => (!f.is_nan()).then(|| Self::F64Bits(if *f == 0.0 { 0.0f64.to_bits() } else { f.to_bits() })),
+      SqlValue::Text(s) => Some(Self::Text(s.clone())),
+      SqlValue::Blob(b) => Some(Self::Blob(b.clone())),
+    }
+  }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct SqlTable {
-  pub(super) rows: Vec<Arc<SqlRow>>,
+  pub(super) slots: Vec<Option<Arc<SqlRow>>>,
+  pub(super) live_count: usize,
+  eq_indexes: FxHashMap<usize, FxHashMap<SqlIndexKey, BTreeSet<usize>>>,
   pub(super) columns: Arc<Vec<String>>,
   pub(super) col_index: Arc<FxHashMap<String, usize>>,
 }
 
 impl SqlTable {
+  pub(super) fn row_count(&self) -> usize {
+    self.live_count
+  }
+
+  pub(super) fn is_empty(&self) -> bool {
+    self.live_count == 0
+  }
+
+  pub(super) fn push_row(&mut self, row: Arc<SqlRow>) {
+    let slot = self.slots.len();
+    for (col_idx, cell) in row.iter().enumerate() {
+      if let Some(key) = SqlIndexKey::from_value(cell) {
+        self.eq_indexes.entry(col_idx).or_default().entry(key).or_default().insert(slot);
+      }
+    }
+    self.slots.push(Some(row));
+    self.live_count += 1;
+  }
+
+  pub(super) fn extend_rows(&mut self, rows: impl IntoIterator<Item = Arc<SqlRow>>) {
+    for row in rows {
+      self.push_row(row);
+    }
+  }
+
+  pub(super) fn delete_slot(&mut self, slot: usize) -> bool {
+    let Some(row) = self.slots.get_mut(slot).and_then(Option::take) else {
+      return false;
+    };
+    self.live_count = self.live_count.saturating_sub(1);
+    for (col_idx, cell) in row.iter().enumerate() {
+      if let Some(key) = SqlIndexKey::from_value(cell)
+        && let Some(col_map) = self.eq_indexes.get_mut(&col_idx)
+        && let Some(set) = col_map.get_mut(&key)
+      {
+        set.remove(&slot);
+        if set.is_empty() {
+          col_map.remove(&key);
+        }
+      }
+    }
+    true
+  }
+
+  pub(super) fn clear_rows(&mut self) {
+    self.slots.clear();
+    self.live_count = 0;
+    self.eq_indexes.clear();
+  }
+
+  pub(super) fn maybe_compact(&mut self) {
+    if self.live_count == 0 {
+      self.clear_rows();
+      return;
+    }
+    if self.slots.len() > 64 && self.live_count.saturating_mul(2) < self.slots.len() {
+      let live: Vec<Arc<SqlRow>> = self.slots.drain(..).flatten().collect();
+      self.live_count = 0;
+      self.eq_indexes.clear();
+      self.extend_rows(live);
+    }
+  }
+
+  pub(super) fn lookup_eq_slots(&self, col_idx: usize, key: &SqlIndexKey) -> Option<&BTreeSet<usize>> {
+    self.eq_indexes.get(&col_idx).and_then(|m| m.get(key))
+  }
+
   pub(super) fn set_columns(&mut self, columns: Vec<String>) {
     let mut index = FxHashMap::with_capacity_and_hasher(columns.len(), Default::default());
     for (idx, col) in columns.iter().enumerate() {
@@ -68,8 +161,8 @@ impl<'a> SqlTableView<'a> {
   }
   pub(super) fn row_count(&self) -> usize {
     match self {
-      Self::Base(t) => t.rows.len(),
-      Self::Appended { base, appended_rows, .. } => base.map_or(0, |b| b.rows.len()) + appended_rows.len(),
+      Self::Base(t) => t.row_count(),
+      Self::Appended { base, appended_rows, .. } => base.map_or(0, SqlTable::row_count) + appended_rows.len(),
     }
   }
   pub(super) fn resolve_col_index(&self, col: &str) -> Result<usize, cordis_package_wasm::SqlError> {
@@ -163,7 +256,7 @@ impl SqlTableStore for SqlTablesState {
     lookup_base_table(&self.tables, db, table).is_some()
   }
   fn table_row_count(&self, db: &str, table: &str) -> usize {
-    lookup_base_table(&self.tables, db, table).map_or(0, |t| t.rows.len())
+    lookup_base_table(&self.tables, db, table).map_or(0, SqlTable::row_count)
   }
   fn table_count(&self) -> usize {
     self.table_count
@@ -244,7 +337,7 @@ impl SqlTableStore for SqlOverlayStore<'_> {
     };
     appended_rows.push(Arc::new(row));
     self.overlay.row_delta += 1;
-    let total_rows = base_table.map_or(0, |b| b.rows.len()) + appended_rows.len();
+    let total_rows = base_table.map_or(0, SqlTable::row_count) + appended_rows.len();
     Some(Ok(cordis_package_wasm::SqlExecuteResult { rows_affected: 1, last_insert_id: Some(total_rows as i64) }))
   }
   fn get_table_mut(&mut self, db: &str, table: &str) -> Option<&mut SqlTable> {
@@ -263,7 +356,7 @@ impl SqlTableStore for SqlOverlayStore<'_> {
         merged.columns = cols;
         merged.col_index = idx;
       }
-      merged.rows.extend(appended_rows);
+      merged.extend_rows(appended_rows);
       self.overlay.touched.insert(key.clone(), SqlTableOverlay::Replaced(Some(merged)));
     } else if !self.overlay.touched.contains_key(&key) {
       let base_table = lookup_base_table(&self.base.tables, db, table)?;

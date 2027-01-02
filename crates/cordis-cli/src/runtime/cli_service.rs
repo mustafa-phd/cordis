@@ -1,7 +1,7 @@
 use cordis_core::lock::{read, write};
 use cordis_core::{AsyncCascadeMode, AsyncMode, Context, CoreError, Disposable, EffectOutput, EventKey, FastMap as FxHashMap, Service};
 use futures_util::future::BoxFuture;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
@@ -15,6 +15,7 @@ pub enum CliArgValue {
   Number(f64),
   Integer(i64),
   Date(String),
+  List(Vec<CliArgValue>),
 }
 
 impl CliArgValue {
@@ -43,6 +44,12 @@ impl CliArgValue {
       _ => None,
     }
   }
+  pub fn as_list(&self) -> Option<&[CliArgValue]> {
+    match self {
+      Self::List(items) => Some(items.as_slice()),
+      _ => None,
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +66,10 @@ pub struct CliOptionDef {
   pub short: Option<char>,
   pub type_name: Option<String>,
   pub description: String,
+  pub required: bool,
+  pub variadic: bool,
+  pub default: Option<CliArgValue>,
+  pub(crate) has_long: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -113,8 +124,9 @@ struct CliCommandEntry {
 
 impl CliCommandEntry {
   fn add_option(&mut self, opt: CliOptionDef) -> Result<(), String> {
-    if self.long_index.contains_key(&opt.name) {
-      return Err(format!("duplicate option `--{}` on command `{}`", opt.name, self.name));
+    if self.options.iter().any(|existing| existing.name == opt.name) {
+      let flag = if opt.has_long { format!("--{}", opt.name) } else { format!("-{}", opt.name) };
+      return Err(format!("duplicate option `{flag}` on command `{}`", self.name));
     }
     if let Some(ch) = opt.short {
       if !ch.is_ascii() || ch == '-' {
@@ -125,7 +137,9 @@ impl CliCommandEntry {
       }
     }
     let idx = self.options.len();
-    self.long_index.insert(opt.name.clone(), idx);
+    if opt.has_long {
+      self.long_index.insert(opt.name.clone(), idx);
+    }
     if let Some(ch) = opt.short {
       self.short_index[ch as usize] = Some(idx);
     }
@@ -133,10 +147,10 @@ impl CliCommandEntry {
     Ok(())
   }
 
-  fn format_help(&self) -> String {
+  fn format_help(&self, subcommands: &[&CliCommandEntry]) -> String {
     let mut out = String::new();
     let usage = self.usage.clone().unwrap_or_else(|| {
-      let mut u = self.name.clone();
+      let mut u = if self.name.is_empty() { "(root)".to_owned() } else { self.name.replace('.', " ") };
       for a in &self.args {
         u.push(' ');
         let dots = if a.rest { "..." } else { "" };
@@ -161,9 +175,23 @@ impl CliCommandEntry {
     if !self.options.is_empty() {
       out.push_str("\nOptions:\n");
       for opt in &self.options {
-        let short = opt.short.map_or_else(String::new, |c| format!("-{c}, "));
-        let ty = opt.type_name.as_deref().map_or_else(String::new, |t| format!(" <{t}>"));
-        out.push_str(&format!("  {short}--{}{ty}  {}\n", opt.name, opt.description));
+        let flag = if opt.has_long {
+          let short = opt.short.map_or_else(String::new, |c| format!("-{c}, "));
+          format!("{short}--{}", opt.name)
+        } else {
+          format!("-{}", opt.short.unwrap_or('?'))
+        };
+        let ty = opt.type_name.as_deref().map_or_else(String::new, |t| {
+          let dots = if opt.variadic { "..." } else { "" };
+          if opt.required { format!(" <{dots}{t}>") } else { format!(" [{dots}{t}]") }
+        });
+        out.push_str(&format!("  {flag}{ty}  {}\n", opt.description));
+      }
+    }
+    if !subcommands.is_empty() {
+      out.push_str("\nSubcommands:\n");
+      for sub in subcommands {
+        out.push_str(&format!("  {:<16} {}\n", sub.name, sub.description));
       }
     }
     out
@@ -238,9 +266,20 @@ impl CliCommandHandle {
     Ok(self)
   }
 
-  /// Registers an option on this command (e.g. `"-v, --verbose"`, `"--count <n:posint>"`, `"-o, --out <path:string>"`).
+  /// Registers an option on this command (e.g. `"-v, --verbose"`, `"-v"`, `"--count <n:posint>"`, `"--tag [...tags:string]"`).
   pub fn option(self, decl: &str, description: impl Into<String>) -> Result<Self, CoreError> {
     let opt = parse_option_decl(decl, description.into()).map_err(CoreError::custom)?;
+    self.register_option(opt)
+  }
+
+  /// Registers an option on this command with a default value applied when omitted (and not negated via `--no-<opt>`).
+  pub fn option_with_default(self, decl: &str, description: impl Into<String>, default: CliArgValue) -> Result<Self, CoreError> {
+    let mut opt = parse_option_decl(decl, description.into()).map_err(CoreError::custom)?;
+    opt.default = Some(default);
+    self.register_option(opt)
+  }
+
+  fn register_option(self, opt: CliOptionDef) -> Result<Self, CoreError> {
     {
       let mut reg = write(&self.service.inner.registry);
       let Some(cmd) = reg.commands.get_mut(&self.name) else {
@@ -351,15 +390,50 @@ impl CliService {
       let Some(cmd) = reg.commands.get(canon) else {
         return Err(format!("unknown cli command `{name}`"));
       };
-      return Ok(cmd.format_help());
+      let mut subcommands: Vec<&CliCommandEntry> = if canon.is_empty() {
+        reg.commands.values().filter(|e| !e.name.is_empty()).collect()
+      } else {
+        let prefix = format!("{canon}.");
+        reg.commands.values().filter(|e| e.name.starts_with(&prefix)).collect()
+      };
+      subcommands.sort_by(|a, b| a.name.cmp(&b.name));
+      return Ok(cmd.format_help(&subcommands));
     }
     let mut entries: Vec<&CliCommandEntry> = reg.commands.values().collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut out = String::from("Commands:\n");
     for e in entries {
-      out.push_str(&format!("  {:<16} {}\n", e.name, e.description));
+      let display = if e.name.is_empty() { "(root)" } else { e.name.as_str() };
+      out.push_str(&format!("  {display:<16} {}\n", e.description));
     }
     Ok(out)
+  }
+
+  fn has_command(&self, name: &str) -> bool {
+    read(&self.inner.registry).commands.contains_key(name)
+  }
+
+  fn command_defines_help_flag(&self, cmd_name: &str, raw_argv: &[String]) -> bool {
+    let reg = read(&self.inner.registry);
+    let Some(cmd) = reg.commands.get(cmd_name) else {
+      return false;
+    };
+    let mut saw_long = false;
+    let mut saw_short = false;
+    for tok in raw_argv.iter().take_while(|t| t.as_str() != "--") {
+      if tok == "--help" {
+        saw_long = true;
+      } else if tok == "-h" {
+        saw_short = true;
+      }
+    }
+    if saw_long && !cmd.long_index.contains_key("help") {
+      return false;
+    }
+    if saw_short && cmd.short_index[b'h' as usize].is_none() {
+      return false;
+    }
+    saw_long || saw_short
   }
 
   /// Parses a command line string (quote-aware, non-regex) and executes it.
@@ -373,23 +447,35 @@ impl CliService {
 
   /// Executes a pre-tokenized argv slice against registered commands.
   pub async fn execute_argv(&self, argv: &[String]) -> Result<Option<String>, String> {
-    let Some(raw_cmd) = argv.first().map(String::as_str).filter(|s| !s.is_empty()) else {
-      return self.dispatch_error(None, argv.to_vec(), "empty command".into()).await;
-    };
-    let parsed = self.resolve_and_parse(raw_cmd, &argv[1..], argv);
-    let (invocation, handler) = match parsed {
-      Ok(pair) => pair,
-      Err(err) => return self.dispatch_error(Some(raw_cmd.to_owned()), argv.to_vec(), err).await,
-    };
-    let cmd_name = invocation.command.clone();
-    match self.inner.ctx.bail_async::<CliExecuteEvent, _>(Arc::new(invocation.clone())).await {
+    let resolved = self.resolve_candidate(argv);
+    let pre_command = resolved.as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
+    let pre_invocation = CliInvocation { command: pre_command.clone(), args: Vec::new(), options: BTreeMap::new(), raw_argv: argv.to_vec() };
+    match self.inner.ctx.bail_async::<CliExecuteEvent, _>(Arc::new(pre_invocation)).await {
       Ok(Some(res)) => match res {
         Ok(out) => return Ok(out),
-        Err(err) => return self.dispatch_error(Some(cmd_name), argv.to_vec(), err).await,
+        Err(err) => {
+          let err_cmd = (!pre_command.is_empty()).then_some(pre_command);
+          return self.dispatch_error(err_cmd, argv.to_vec(), err).await;
+        }
       },
       Ok(None) => {}
-      Err(err) => return self.dispatch_error(Some(cmd_name), argv.to_vec(), err.to_string()).await,
+      Err(err) => {
+        let err_cmd = (!pre_command.is_empty()).then_some(pre_command);
+        return self.dispatch_error(err_cmd, argv.to_vec(), err.to_string()).await;
+      }
     }
+
+    let Some((cmd_name, consumed)) = resolved else {
+      let Some(raw_cmd) = argv.first().filter(|s| !s.is_empty()) else {
+        return self.dispatch_error(None, argv.to_vec(), "empty command".into()).await;
+      };
+      return self.dispatch_error(Some(raw_cmd.clone()), argv.to_vec(), format!("unknown cli command `{raw_cmd}`")).await;
+    };
+
+    let (invocation, handler) = match self.parse_resolved(&cmd_name, &argv[consumed..], argv) {
+      Ok(pair) => pair,
+      Err(err) => return self.dispatch_error(Some(cmd_name), argv.to_vec(), err).await,
+    };
     let Some(action) = handler else {
       return self.dispatch_error(Some(cmd_name.clone()), argv.to_vec(), format!("command `{cmd_name}` has no action handler")).await;
     };
@@ -407,34 +493,108 @@ impl CliService {
     }
   }
 
-  fn resolve_and_parse(&self, raw_cmd: &str, rest: &[String], full_argv: &[String]) -> Result<(CliInvocation, Option<CliActionHandler>), String> {
+  fn resolve_candidate(&self, argv: &[String]) -> Option<(String, usize)> {
     let reg = read(&self.inner.registry);
-    let canon = reg.aliases.get(raw_cmd).map_or(raw_cmd, String::as_str);
-    let Some(cmd) = reg.commands.get(canon) else {
-      return Err(format!("unknown cli command `{raw_cmd}`"));
+    if argv.is_empty() {
+      return reg.commands.contains_key("").then(|| (String::new(), 0));
+    }
+    if argv[0].is_empty() {
+      return None;
+    }
+    if argv[0].starts_with('-') {
+      return reg.commands.contains_key("").then(|| (String::new(), 0));
+    }
+
+    let first_alias = reg.aliases.get(&argv[0]).cloned();
+    let mut best: Option<(String, usize)> = None;
+    let mut joined = String::new();
+    for (idx, tok) in argv.iter().enumerate() {
+      if tok.is_empty() || tok.starts_with('-') {
+        break;
+      }
+      if idx > 0 {
+        joined.push('.');
+      }
+      joined.push_str(tok);
+      if reg.commands.contains_key(&joined) {
+        best = Some((joined.clone(), idx + 1));
+      } else if let Some(target) = reg.aliases.get(&joined) {
+        best = Some((target.clone(), idx + 1));
+      } else if idx > 0
+        && let Some(base) = first_alias.as_deref()
+      {
+        let alias_joined = format!("{base}.{}", argv[1..=idx].join("."));
+        if reg.commands.contains_key(&alias_joined) {
+          best = Some((alias_joined, idx + 1));
+        } else if let Some(target) = reg.aliases.get(&alias_joined) {
+          best = Some((target.clone(), idx + 1));
+        }
+      }
+    }
+
+    if best.is_some() {
+      return best;
+    }
+    reg.commands.contains_key("").then(|| (String::new(), 0))
+  }
+
+  fn parse_resolved(&self, cmd_name: &str, rest: &[String], full_argv: &[String]) -> Result<(CliInvocation, Option<CliActionHandler>), String> {
+    let reg = read(&self.inner.registry);
+    let Some(cmd) = reg.commands.get(cmd_name) else {
+      return Err(format!("unknown cli command `{cmd_name}`"));
     };
     let mut parser = lexopt::Parser::from_args(rest.iter().map(OsString::from));
     let mut options = BTreeMap::new();
+    let mut negated = BTreeSet::new();
     let mut raw_pos = Vec::new();
     while let Some(arg) = parser.next().map_err(|e| format!("invalid arguments for `{}`: {e}", cmd.name))? {
       match arg {
         lexopt::Arg::Long(long) => {
-          let Some(&idx) = cmd.long_index.get(long) else {
+          if let Some(&idx) = cmd.long_index.get(long) {
+            let opt = &cmd.options[idx];
+            let val = parse_option_value(&mut parser, opt, &reg.types)?;
+            record_option_value(&mut options, &mut negated, opt, val);
+          } else if let Some(base) = long.strip_prefix("no-")
+            && let Some(&idx) = cmd.long_index.get(base)
+          {
+            let opt = &cmd.options[idx];
+            if parser.optional_value().is_some() {
+              return Err(format!("negated option `--no-{}` does not take a value for command `{}`", opt.name, cmd.name));
+            }
+            if is_boolean_option(opt) {
+              negated.remove(&opt.name);
+              options.insert(opt.name.clone(), CliArgValue::Bool(false));
+            } else {
+              options.remove(&opt.name);
+              negated.insert(opt.name.clone());
+            }
+          } else {
             return Err(format!("unknown option `--{long}` for command `{}`", cmd.name));
-          };
-          let opt = &cmd.options[idx];
-          let val = parse_option_value(&mut parser, opt, &reg.types)?;
-          options.insert(opt.name.clone(), val);
+          }
         }
         lexopt::Arg::Short(ch) => {
           let idx = (ch.is_ascii()).then(|| cmd.short_index[ch as usize]).flatten().ok_or_else(|| format!("unknown option `-{ch}` for command `{}`", cmd.name))?;
           let opt = &cmd.options[idx];
           let val = parse_option_value(&mut parser, opt, &reg.types)?;
-          options.insert(opt.name.clone(), val);
+          record_option_value(&mut options, &mut negated, opt, val);
         }
         lexopt::Arg::Value(v) => {
           let s = v.into_string().map_err(|_| "argument is not valid UTF-8".to_owned())?;
           raw_pos.push(s);
+        }
+      }
+    }
+    for opt in &cmd.options {
+      if !options.contains_key(&opt.name) {
+        if !negated.contains(&opt.name)
+          && let Some(default_val) = &opt.default
+        {
+          options.insert(opt.name.clone(), default_val.clone());
+          continue;
+        }
+        if opt.required {
+          let flag = if opt.has_long { format!("--{}", opt.name) } else { format!("-{}", opt.short.unwrap_or('?')) };
+          return Err(format!("missing required option `{flag}` for command `{}`", cmd.name));
         }
       }
     }
@@ -470,43 +630,91 @@ impl CliService {
   }
 }
 
-/// Registers `@cordisjs/cli` on `ctx`, providing `std:cli` and its built-in `help` command.
+/// Registers `@cordisjs/cli` on `ctx`, providing `std:cli`, its built-in `help` command, and the `--help` / `-h` pre-parse hook.
 pub fn register_cli_service(ctx: &Context) -> Result<EffectOutput, CoreError> {
   let svc = Arc::new(CliService::new(ctx.clone()));
   let d_provide = ctx.provide(Arc::clone(&svc))?;
   let help_svc = Arc::clone(&svc);
-  svc.command(ctx, "help [command:string]", "Show registered CLI commands or command help")?.action(move |inv| {
+  svc.command(ctx, "help [...command:string]", "Show registered CLI commands or command help")?.action(move |inv| {
     let help_svc = Arc::clone(&help_svc);
     async move {
-      let target = inv.args.first().and_then(CliArgValue::as_str);
+      let joined = inv.args.iter().filter_map(CliArgValue::as_str).collect::<Vec<_>>().join(".");
+      let target = (!joined.is_empty()).then_some(joined.as_str());
       help_svc.render_help(target).map(Some)
     }
   });
-  Ok(EffectOutput::Children(vec![d_provide]))
+  let hook_svc = Arc::clone(&svc);
+  let d_help_hook = ctx.on_async_default::<CliExecuteEvent, _, _>(move |inv| {
+    let hook_svc = Arc::clone(&hook_svc);
+    async move {
+      let has_help_flag = inv.raw_argv.iter().take_while(|tok| tok.as_str() != "--").any(|tok| tok == "--help" || tok == "-h");
+      if !has_help_flag {
+        return Ok(None);
+      }
+      if hook_svc.command_defines_help_flag(&inv.command, &inv.raw_argv) {
+        return Ok(None);
+      }
+      let target = if inv.command.is_empty() {
+        let first_non_flag = inv.raw_argv.iter().take_while(|tok| tok.as_str() != "--").find(|tok| !tok.starts_with('-'));
+        if hook_svc.has_command("") { Some("") } else { first_non_flag.map(String::as_str) }
+      } else {
+        Some(inv.command.as_str())
+      };
+      Ok(Some(hook_svc.render_help(target).map(Some)))
+    }
+  })?;
+  Ok(EffectOutput::Children(vec![d_provide, d_help_hook]))
+}
+
+fn is_boolean_option(opt: &CliOptionDef) -> bool {
+  opt.type_name.is_none() || matches!(opt.type_name.as_deref(), Some("boolean" | "bool"))
+}
+
+fn record_option_value(options: &mut BTreeMap<String, CliArgValue>, negated: &mut BTreeSet<String>, opt: &CliOptionDef, val: CliArgValue) {
+  negated.remove(&opt.name);
+  if opt.variadic {
+    match options.get_mut(&opt.name) {
+      Some(CliArgValue::List(items)) => items.push(val),
+      _ => {
+        options.insert(opt.name.clone(), CliArgValue::List(vec![val]));
+      }
+    }
+  } else {
+    options.insert(opt.name.clone(), val);
+  }
 }
 
 fn parse_option_value(parser: &mut lexopt::Parser, opt: &CliOptionDef, custom: &FxHashMap<String, CliTypeParser>) -> Result<CliArgValue, String> {
+  let flag = if opt.has_long { format!("--{}", opt.name) } else { format!("-{}", opt.short.unwrap_or('?')) };
   let Some(ref ty) = opt.type_name else {
     return Ok(CliArgValue::Bool(true));
   };
   if ty == "boolean" || ty == "bool" {
     return match parser.optional_value() {
       Some(v) => {
-        let s = v.into_string().map_err(|_| format!("invalid UTF-8 for `--{}`", opt.name))?;
+        let s = v.into_string().map_err(|_| format!("invalid UTF-8 for `{flag}`"))?;
         parse_typed_value(ty, &s, custom)
       }
       None => Ok(CliArgValue::Bool(true)),
     };
   }
-  let raw = parser.value().map_err(|_| format!("missing value for `--{}`", opt.name))?;
-  let s = raw.into_string().map_err(|_| format!("invalid UTF-8 for `--{}`", opt.name))?;
+  let raw = parser.value().map_err(|_| format!("missing value for `{flag}`"))?;
+  let s = raw.into_string().map_err(|_| format!("invalid UTF-8 for `{flag}`"))?;
   parse_typed_value(ty, &s, custom)
 }
 
 fn parse_command_decl(decl: &str) -> Result<(String, Vec<CliArgSpec>), String> {
-  let mut parts = decl.split_whitespace();
-  let Some(name) = parts.next().filter(|s| !s.is_empty()) else {
-    return Err("command declaration cannot be empty".into());
+  let mut parts = decl.split_whitespace().peekable();
+  let name = match parts.peek() {
+    None => String::new(),
+    Some(first) if first.starts_with('<') || first.starts_with('[') => String::new(),
+    Some(_) => {
+      let raw = parts.next().unwrap_or_default();
+      if raw.starts_with('.') || raw.ends_with('.') || raw.split('.').any(str::is_empty) {
+        return Err(format!("invalid command name `{raw}` (empty dot segment)"));
+      }
+      raw.to_owned()
+    }
   };
   let mut args = Vec::new();
   for tok in parts {
@@ -530,13 +738,15 @@ fn parse_command_decl(decl: &str) -> Result<(String, Vec<CliArgSpec>), String> {
     }
     args.push(CliArgSpec { name: arg_name.to_owned(), type_name, required, rest });
   }
-  Ok((name.to_owned(), args))
+  Ok((name, args))
 }
 
 fn parse_option_decl(decl: &str, description: String) -> Result<CliOptionDef, String> {
   let mut short = None;
   let mut long = None;
   let mut type_name = None;
+  let mut required = false;
+  let mut variadic = false;
   for raw_tok in decl.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()) {
     if let Some(l) = raw_tok.strip_prefix("--") {
       if l.is_empty() {
@@ -552,20 +762,36 @@ fn parse_option_decl(decl: &str, description: String) -> Result<CliOptionDef, St
         return Err(format!("short option `-{s}` must be a single character"));
       }
       short = Some(ch);
-    } else if let Some(inner) = raw_tok.strip_prefix('<').and_then(|s| s.strip_suffix('>')).or_else(|| raw_tok.strip_prefix('[').and_then(|s| s.strip_suffix(']'))) {
-      let ty = inner.split_once(':').map_or("string", |(_, t)| t).trim().to_ascii_lowercase();
-      if ty.is_empty() {
-        return Err(format!("empty option type in `{decl}`"));
+    } else if let Some((is_req, inner)) =
+      raw_tok.strip_prefix('<').and_then(|s| s.strip_suffix('>')).map(|s| (true, s)).or_else(|| raw_tok.strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(|s| (false, s)))
+    {
+      if type_name.is_some() {
+        return Err(format!("option declaration `{decl}` accepts at most one value parameter"));
       }
+      let (is_var, inner) = match inner.strip_prefix("...") {
+        Some(rest) => (true, rest),
+        None => (false, inner),
+      };
+      let (param_name, ty) = match inner.split_once(':') {
+        Some((n, t)) => (n.trim(), t.trim().to_ascii_lowercase()),
+        None => (inner.trim(), "string".to_owned()),
+      };
+      if param_name.is_empty() || ty.is_empty() {
+        return Err(format!("empty option parameter or type in `{decl}`"));
+      }
+      required = is_req;
+      variadic = is_var;
       type_name = Some(ty);
     } else {
       return Err(format!("unexpected token `{raw_tok}` in option declaration `{decl}`"));
     }
   }
-  let Some(name) = long else {
-    return Err(format!("option declaration `{decl}` must include a `--long` name"));
+  let (name, has_long) = match (long, short) {
+    (Some(l), _) => (l, true),
+    (None, Some(ch)) => (ch.to_string(), false),
+    (None, None) => return Err(format!("option declaration `{decl}` must include a `--long` or `-s` flag")),
   };
-  Ok(CliOptionDef { name, short, type_name, description })
+  Ok(CliOptionDef { name, short, type_name, description, required, variadic, default: None, has_long })
 }
 
 fn parse_typed_value(type_name: &str, raw: &str, custom: &FxHashMap<String, CliTypeParser>) -> Result<CliArgValue, String> {
