@@ -150,7 +150,7 @@ pub(super) struct MessageMeta {
 
 #[cfg_attr(target_arch = "wasm32", allow(clippy::needless_pass_by_value))]
 pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
-  MessageMeta { sn, ts, kind, level, location }: MessageMeta, (name, shared_name): (&str, &Arc<str>), args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>,
+  MessageMeta { sn, ts, kind, level, location }: MessageMeta, (name, shared_name): (&str, Option<&Arc<str>>), args: Vec<LogValue>, span: Option<(SpanContext, Option<&SpanMeta>)>,
   (capture_thread, should_capture_stacktrace): (u8, bool), pooled: Option<Arc<Message>>, fill: F,
 ) -> Arc<Message> {
   let args = if args.is_empty() { args } else { clamp_args(args) };
@@ -163,7 +163,10 @@ pub(super) fn alloc_message<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(
     _ => (None, None, None, 0, None),
   };
   let clamped_name = crate::clamp_str(name, MAX_SPAN_NAME_BYTES);
-  let resolve_name = || shared_or_arc_str(shared_name, clamped_name);
+  let resolve_name = || match shared_name {
+    Some(shared) => shared_or_arc_str(shared, clamped_name),
+    None => Arc::from(clamped_name),
+  };
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(mut pooled) = pooled
     && let Some(m) = Arc::get_mut(&mut pooled)

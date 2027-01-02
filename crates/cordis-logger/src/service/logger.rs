@@ -106,14 +106,13 @@ impl Logger {
       return;
     }
     if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate_and_span(self.service.inner.gate.0.1.load(Ordering::Relaxed), level, Some(meta)) {
-      let args = vec![LogValue::String(event.to_owned())];
       self.service.dispatch_with_span(
-        super::DispatchMeta { kind, level, is_report: false, known_epoch, location: None },
-        (&self.name, &self.shared_name, self.level),
-        args,
+        super::DispatchMeta { kind, level, is_report: false, span_resolved: true, known_epoch, location: None },
+        (&self.name, Some(&self.shared_name), self.level),
+        || vec![LogValue::String(event.to_owned())],
         Some((ctx, meta)),
         cached_snap,
-        |b, span| {
+        |b, span, _| {
           if let Some((busy_ns, idle_ns)) = timing {
             b.fill_flat_overlay(span, self.flat_bindings.as_ref(), [("time.busy", LogValue::Uint(busy_ns)), ("time.idle", LogValue::Uint(idle_ns))])
           } else {
@@ -220,12 +219,12 @@ impl Logger {
   fn dispatch_enabled<F: FnOnce(&mut Bindings, Option<&SpanFieldsArc>)>(&self, kind: LoggerType, level: u8, loc: &'static std::panic::Location<'static>, args: Vec<LogValue>, fill: F) {
     if let Some((known_epoch, cached_snap)) = self.check_enabled_with_gate(self.service.inner.gate.0.1.load(Ordering::Relaxed), level) {
       self.service.dispatch_with_span(
-        super::DispatchMeta { kind, level, is_report: false, known_epoch, location: Some((loc.file(), loc.line())) },
-        (&self.name, &self.shared_name, self.level),
-        args,
+        super::DispatchMeta { kind, level, is_report: false, span_resolved: false, known_epoch, location: Some((loc.file(), loc.line())) },
+        (&self.name, Some(&self.shared_name), self.level),
+        || args,
         None,
         cached_snap,
-        fill,
+        |b, span, _| fill(b, span),
       );
     }
   }

@@ -229,3 +229,44 @@ fn install_log_bridge_routes_global_log_macros_into_logger_service() {
     .unwrap();
   assert!(status.success(), "child test failed: {status:?}");
 }
+
+#[test]
+fn filtered_out_records_never_format_arguments_or_allocate() {
+  struct CountingDisplay<'a>(&'a AtomicUsize, &'static str);
+  impl std::fmt::Display for CountingDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      self.0.fetch_add(1, Ordering::Relaxed);
+      f.write_str(self.1)
+    }
+  }
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+  let cap = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+  svc.register_exporter(cap.clone());
+  svc.set_base_bindings([("service", LogValue::from("gw"))]);
+  svc.set_level_filter(Some(LogLevelFilter::parse_strict("warn,ntex=debug,rpc[req]=trace").unwrap()));
+
+  let bridge = svc.log_bridge();
+  let fmt_calls = AtomicUsize::new(0);
+
+  // 1. Filtered out by target rule (debug on unmatched target).
+  emit_record(&bridge, Level::Debug, "other::mod", None, None, format_args!("dropped={}", CountingDisplay(&fmt_calls, "a")));
+  // 2. Filtered out by span directive (trace outside matching span).
+  emit_record(&bridge, Level::Trace, "rpc::client", None, None, format_args!("dropped={}", CountingDisplay(&fmt_calls, "b")));
+  // 3. Filtered out by global ceiling after narrowing filter to error-only.
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 0, "filtered-out LogBridge records must never format arguments");
+  assert_eq!(cap.len(), 0);
+
+  // 4. Matching record formats exactly once and carries base bindings + span context.
+  let span = Span::named("req");
+  span.in_scope(|| {
+    emit_record(&bridge, Level::Trace, "rpc::client", Some("src/rpc.rs"), Some(12), format_args!("ok={}", CountingDisplay(&fmt_calls, "c")));
+  });
+  assert_eq!(fmt_calls.load(Ordering::Relaxed), 1, "active LogBridge record must format arguments exactly once");
+  let records = cap.snapshot();
+  assert_eq!(records.len(), 1);
+  assert_eq!(records[0].args, vec![LogValue::from("ok=c")]);
+  assert_eq!(records[0].bindings.get("service"), Some(&LogValue::from("gw")));
+  assert_eq!(records[0].trace_id, Some(span.context().trace_id()));
+}

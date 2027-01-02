@@ -990,3 +990,57 @@ fn bench_json_schema_and_flattened_bindings() {
     black_box(scratch.as_bytes().len());
   });
 }
+
+#[test]
+#[ignore = "LogBridge filtered-out and active bridged log benchmark; run with cargo test --release --all-features -p cordis-logger --test perf_bench bench_log_bridge -- --exact --ignored --nocapture --test-threads=1"]
+fn bench_log_bridge() {
+  use log::{Level, Log, Metadata, Record};
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  if let Some(cid) = svc.console_exporter_id() {
+    svc.remove_exporter(cid);
+  }
+  svc.set_base_bindings([("service.name", LogValue::from("api")), ("env", LogValue::from("prod"))]);
+  svc.set_level_filter(LogLevelFilter::parse("warn,ntex::http=debug,svc00=trace,svc01=trace"));
+  svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::default())));
+
+  let bridge = svc.log_bridge();
+
+  let filtered_meta = Metadata::builder().level(Level::Debug).target("other::module::handler").build();
+  bench("log_bridge_filtered_target_fmt", 500_000, || {
+    let n = black_box(42u64);
+    bridge.log(&Record::builder().metadata(filtered_meta.clone()).args(format_args!("request failed id={n}")).file_static(Some("src/handler.rs")).line(Some(42)).build());
+  });
+
+  let active_meta = Metadata::builder().level(Level::Debug).target("ntex::http::h1").build();
+  bench("log_bridge_active_static_str", 200_000, || {
+    bridge.log(&Record::builder().metadata(active_meta.clone()).args(format_args!("request completed")).file_static(Some("src/h1.rs")).line(Some(100)).build());
+  });
+  bench("log_bridge_active_fmt_args", 200_000, || {
+    let n = black_box(200u32);
+    bridge.log(&Record::builder().metadata(active_meta.clone()).args(format_args!("status={n}")).file_static(Some("src/h1.rs")).line(Some(101)).build());
+  });
+
+  // Span-directive service
+  let span_svc = LoggerService::with_buffer_capacity(0);
+  if let Some(cid) = span_svc.console_exporter_id() {
+    span_svc.remove_exporter(cid);
+  }
+  span_svc.set_base_bindings([("service.name", LogValue::from("api"))]);
+  span_svc.set_level_filter(LogLevelFilter::parse("warn,ntex[http_request{tenant=acme}]=trace"));
+  span_svc.register_exporter(Arc::new(NoopExporter(ExporterConfig::default())));
+  let span_bridge = span_svc.log_bridge();
+  let span_meta = Metadata::builder().level(Level::Trace).target("ntex::http::h1").build();
+
+  bench("log_bridge_span_filtered_out", 300_000, || {
+    let n = black_box(7u64);
+    span_bridge.log(&Record::builder().metadata(span_meta.clone()).args(format_args!("trace id={n}")).build());
+  });
+
+  let span = Span::named_with_fields("http_request", [("tenant", LogValue::from("acme"))]);
+  span.in_scope(|| {
+    bench("log_bridge_span_active", 200_000, || {
+      span_bridge.log(&Record::builder().metadata(span_meta.clone()).args(format_args!("inside span")).build());
+    });
+  });
+}

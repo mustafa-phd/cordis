@@ -1075,3 +1075,32 @@ fn file_exporter_sigkill_mid_gzip_rotation_recovers_cleanly() {
     start = last_reported + 50;
   }
 }
+
+#[test]
+fn file_exporter_startup_cleanup_preserves_locked_live_gzip_temp_and_removes_unlocked_orphan() {
+  use std::io::Write as _;
+
+  let dir = TempDir::new("file-gzip-locked-temp");
+  let active = dir.join("app.log");
+  let live_tmp = dir.join(".cordis-gz-live-0000000000000001.tmp");
+  let orphan_tmp = dir.join(".cordis-gz-orphan-0000000000000002.tmp");
+
+  let mut live_file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&live_tmp).unwrap();
+  live_file.try_lock().expect("exclusive advisory lock on simulated live gzip temp");
+  live_file.write_all(b"in-flight-gzip-staging-bytes").unwrap();
+  live_file.flush().unwrap();
+
+  std::fs::write(&orphan_tmp, b"crashed-orphan-gzip-staging-bytes").unwrap();
+
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true)).unwrap();
+  assert!(live_tmp.exists(), "startup cleanup must NOT unlink a .cordis-gz-*.tmp file held by an active advisory lock");
+  assert_eq!(std::fs::read(&live_tmp).unwrap(), b"in-flight-gzip-staging-bytes");
+  assert!(!orphan_tmp.exists(), "startup cleanup must unlink an unlocked orphan .cordis-gz-*.tmp file");
+  exp.shutdown();
+
+  drop(live_file);
+
+  let exp2 = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true)).unwrap();
+  assert!(!live_tmp.exists(), "once the advisory lock is released, startup cleanup must remove the now-orphaned .cordis-gz-*.tmp file");
+  exp2.shutdown();
+}

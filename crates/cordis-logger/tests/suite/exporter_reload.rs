@@ -133,7 +133,7 @@ fn invalid_config_is_rejected_and_preserves_previous_state() {
 }
 
 #[test]
-fn reload_preserves_worker_initialized_queue_limits() {
+fn reload_updates_queue_limits_and_rejects_zero_limits() {
   let svc = LoggerService::with_buffer_capacity(0);
   strip_console(&svc);
 
@@ -142,24 +142,31 @@ fn reload_preserves_worker_initialized_queue_limits() {
   let id = svc.register_exporter(exp.clone());
 
   let replacement = ExporterConfig::new().with_queue_capacity(8).with_queue_max_bytes(1_024).with_timestamps(false);
-  assert_eq!(svc.update_exporter_config(id, replacement), Ok(true));
-  let live = svc.exporter_config(id).unwrap();
-  assert_eq!(live.queue_capacity, 128);
-  assert_eq!(live.queue_max_bytes, 65_536);
-  assert!(!live.timestamps);
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    assert_eq!(svc.update_exporter_config(id, replacement), Ok(true));
+    let live = svc.exporter_config(id).unwrap();
+    assert_eq!(live.queue_capacity, 8);
+    assert_eq!(live.queue_max_bytes, 1_024);
+    assert!(!live.timestamps);
 
-  assert_eq!(
-    svc.modify_exporter_config(id, |cfg| {
-      cfg.queue_capacity = 0;
-      cfg.queue_max_bytes = 0;
-      cfg.ansi = true;
-    }),
-    Ok(true)
-  );
-  let live = svc.exporter_config(id).unwrap();
-  assert_eq!(live.queue_capacity, 128);
-  assert_eq!(live.queue_max_bytes, 65_536);
-  assert!(live.ansi);
+    assert_eq!(
+      svc.modify_exporter_config(id, |cfg| {
+        cfg.queue_capacity = 0;
+        cfg.queue_max_bytes = 0;
+        cfg.ansi = true;
+      }),
+      Err("queue_capacity and queue_max_bytes must be greater than 0")
+    );
+    let live = svc.exporter_config(id).unwrap();
+    assert_eq!(live.queue_capacity, 8);
+    assert_eq!(live.queue_max_bytes, 1_024);
+    assert!(!live.ansi);
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    assert_eq!(svc.update_exporter_config(id, replacement), Err("exporter does not support runtime queue limit updates"));
+  }
 
   exp.shutdown();
 }
@@ -405,10 +412,10 @@ fn file_exporter_reload_preserves_open_handle_telemetry_and_skips_drop() {
     Ok(true)
   );
 
-  // Worker-initialized queue limits and telemetry stay intact across reload.
+  // Runtime queue limits are updated while open handle and telemetry stay intact across reload.
   let live = svc.exporter_config(id).unwrap();
-  assert_eq!(live.queue_capacity, 32);
-  assert_eq!(live.queue_max_bytes, 16_384);
+  assert_eq!(live.queue_capacity, 999);
+  assert_eq!(live.queue_max_bytes, 999_999);
   assert!(live.file && live.line_number);
   assert_eq!(Arc::strong_count(&exp), 2, "FileExporter must remain registered without Drop");
   assert_eq!(exp.dropped_count(), 0);
@@ -691,4 +698,128 @@ fn json_output_format_rejected_without_json_feature() {
   svc.logger("app").info(vec!["still-working".into()]);
   assert_eq!(active.len(), 1);
   assert_eq!(json_exp.len(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn runtime_queue_resize_enforces_shrink_and_grow_on_live_worker() {
+  let svc = LoggerService::with_buffer_capacity(0);
+  strip_console(&svc);
+
+  let gate = WriteGate::new();
+  let out = SharedBuf::default();
+  let exp = Arc::new(WriterExporter::with_config(
+    GatedWriter::new(Arc::clone(&gate), out.clone(), false),
+    ExporterConfig::new().with_timestamps(false).with_queue_capacity(16).with_queue_max_bytes(128 * 1024).with_backpressure(BackpressureMode::Lossy),
+  ));
+  let id = svc.register_exporter(exp.clone());
+  let log = svc.logger("resize:q");
+
+  // Trigger worker spawn and pause worker inside GatedWriter::write by exceeding 64 KiB BufWriter.
+  log.info(vec![LogValue::from("w".repeat(65 * 1024))]);
+  gate.wait_entered();
+
+  // Shrink queue_capacity from 16 to 2 while worker is paused with 1 in-flight record.
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.queue_capacity = 2;
+      cfg.queue_max_bytes = 4 * 1024;
+    }),
+    Ok(true)
+  );
+  assert_eq!(svc.exporter_config(id).unwrap().queue_capacity, 2);
+  assert_eq!(svc.exporter_config(id).unwrap().queue_max_bytes, 4 * 1024);
+
+  // Release gate and flush so in-flight debt is paid down cleanly.
+  gate.release();
+  exp.flush();
+  let drops_after_flush = exp.dropped_count();
+
+  // Now shrink queue_max_bytes to 256 bytes: a 512-byte payload must be dropped immediately.
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.queue_max_bytes = 256;
+    }),
+    Ok(true)
+  );
+  log.info(vec![LogValue::from("x".repeat(512))]);
+  assert_eq!(exp.dropped_count(), drops_after_flush + 1, "shrunk queue_max_bytes must reject oversized record");
+
+  // Grow queue_max_bytes back to 64 KiB and queue_capacity to 32: 512-byte payloads now succeed.
+  assert_eq!(
+    svc.modify_exporter_config(id, |cfg| {
+      cfg.queue_capacity = 32;
+      cfg.queue_max_bytes = 64 * 1024;
+    }),
+    Ok(true)
+  );
+  exp.flush();
+  let lines_before = out.line_count();
+  for i in 0..16u64 {
+    log.info(vec![LogValue::from(format!("grown-{i:02}-{}", "y".repeat(512)))]);
+  }
+  exp.flush();
+  assert_eq!(exp.dropped_count(), drops_after_flush + 1);
+  assert_eq!(out.line_count(), lines_before + 16);
+  exp.shutdown();
+}
+
+#[test]
+fn runtime_queue_resize_reports_error_for_unsupported_and_shared_exporters() {
+  use cordis_logger::ConsoleExporter;
+
+  let svc = LoggerService::with_buffer_capacity(0);
+  let console_id = svc.console_exporter_id().expect("default shared console exporter");
+
+  // Shared ConsoleExporter cannot resize its global worker queue.
+  let initial_console = svc.exporter_config(console_id).unwrap();
+  #[cfg(not(target_arch = "wasm32"))]
+  let expected_console_err = "cannot resize shared console exporter queue";
+  #[cfg(target_arch = "wasm32")]
+  let expected_console_err = "exporter does not support runtime queue limit updates";
+  assert_eq!(
+    svc.modify_exporter_config(console_id, |cfg| {
+      cfg.queue_capacity = 16;
+      cfg.levels = LogLevelFilter::parse("trace");
+    }),
+    Err(expected_console_err)
+  );
+  assert_eq!(svc.exporter_config(console_id), Some(initial_console));
+
+  // Custom Exporter that does not override update_queue_limits reports explicit error on queue change,
+  // while non-queue config updates continue to succeed.
+  let custom = RecordingExporter::with_level(LoggerLevel::Info);
+  let custom_id = svc.register_exporter(custom);
+  let initial_custom = svc.exporter_config(custom_id).unwrap();
+  assert_eq!(
+    svc.modify_exporter_config(custom_id, |cfg| {
+      cfg.queue_max_bytes = 2048;
+    }),
+    Err("exporter does not support runtime queue limit updates")
+  );
+  assert_eq!(svc.exporter_config(custom_id), Some(initial_custom));
+  assert_eq!(
+    svc.modify_exporter_config(custom_id, |cfg| {
+      cfg.levels = LogLevelFilter::parse("debug");
+    }),
+    Ok(true)
+  );
+
+  // Dedicated ConsoleExporter (constructed with non-default queue limits) supports dynamic resizing on native.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let dedicated = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_queue_capacity(64).with_queue_max_bytes(8 * 1024)));
+    let ded_id = svc.register_exporter(dedicated.clone());
+    assert_eq!(
+      svc.modify_exporter_config(ded_id, |cfg| {
+        cfg.queue_capacity = 128;
+        cfg.queue_max_bytes = 16 * 1024;
+      }),
+      Ok(true)
+    );
+    let updated = svc.exporter_config(ded_id).unwrap();
+    assert_eq!(updated.queue_capacity, 128);
+    assert_eq!(updated.queue_max_bytes, 16 * 1024);
+    dedicated.shutdown();
+  }
 }

@@ -165,6 +165,9 @@ macro_rules! impl_exporter_boilerplate {
       fn dropped_count(&self) -> u64 {
         self.backend.dropped_count()
       }
+      fn update_queue_limits(&self, queue_capacity: usize, queue_max_bytes: usize) -> Result<(), &'static str> {
+        self.backend.update_queue_limits(queue_capacity, queue_max_bytes)
+      }
     }
     impl Drop for $ty {
       fn drop(&mut self) {
@@ -235,6 +238,9 @@ pub trait Exporter: Send + Sync {
   fn flush(&self) {}
   fn dropped_count(&self) -> u64 {
     0
+  }
+  fn update_queue_limits(&self, _queue_capacity: usize, _queue_max_bytes: usize) -> Result<(), &'static str> {
+    Err("exporter does not support runtime queue limit updates")
   }
 }
 const STATIC_ERRS: [&str; 6] = [
@@ -329,6 +335,9 @@ mod backend {
     }
     pub(super) fn dropped_count(&self) -> u64 {
       0
+    }
+    pub(super) fn update_queue_limits(&self, _: usize, _: usize) -> Result<(), &'static str> {
+      Err("exporter does not support runtime queue limit updates")
     }
     pub(super) fn sync(&self, close: bool) {
       match self {
