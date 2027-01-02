@@ -836,7 +836,7 @@ impl FilterLayer for TrailerWireFilter {
             if *hdr_len < 9 {
               break;
             }
-            let (len, ftype, flags, stream_id) = parse_h2_frame_header(hdr);
+            let framing::H2FrameHeader { len, ftype, flags, stream_id } = parse_h2_frame_header(hdr);
             *hdr_len = 0;
             if ftype == 0x00
               && (flags & 0x01) != 0

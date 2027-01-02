@@ -247,7 +247,9 @@ async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() 
     let moved = base.join(format!("root_old_{i}"));
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("data.txt"), format!("v{i}")).unwrap();
+    let tmp = root.join(format!(".data.{i}.tmp"));
+    std::fs::write(&tmp, format!("v{i}")).unwrap();
+    std::fs::rename(&tmp, root.join("data.txt")).unwrap();
     let _ = fs.mkdir_all(&sub_url).await;
     let _ = fs.remove_all(&sub_url).await;
     std::fs::remove_dir_all(&moved).unwrap();
@@ -261,7 +263,9 @@ async fn pinned_root_cache_concurrent_reads_and_invalidations_recover_cleanly() 
   assert!(total_ok_reads > 0, "expected concurrent readers to complete at least one successful read during root rotation");
 
   // Final read must recover cleanly onto the live root without leaking fds.
-  std::fs::write(root.join("data.txt"), "v-final").unwrap();
+  let tmp_final = root.join(".data.final.tmp");
+  std::fs::write(&tmp_final, "v-final").unwrap();
+  std::fs::rename(&tmp_final, root.join("data.txt")).unwrap();
   wait_until("concurrent pinned -> v-final", || async { fs.read_text(&data_url).await.ok().as_deref() == Some("v-final") }).await;
   assert_eq!(fs.read_text(&data_url).await.unwrap(), "v-final");
   #[cfg(target_os = "linux")]

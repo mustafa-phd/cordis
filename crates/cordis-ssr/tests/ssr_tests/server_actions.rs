@@ -26,8 +26,10 @@ fn action_name_and_url_validation() {
   assert_eq!(action_url("/_actions", "create_todo").unwrap(), "/_actions/create_todo");
   assert_eq!(action_url("/_actions/", "create_todo").unwrap(), "/_actions/create_todo");
   assert_eq!(action_url("/", "create_todo").unwrap(), "/create_todo");
-  assert!(action_url("https://evil.test", "create_todo").is_err());
-  assert!(action_url("/_actions", "../escape").is_err());
+  let err = action_url("https://evil.test", "create_todo").unwrap_err();
+  assert!(err.to_string().contains("base") || err.to_string().contains("relative") || err.to_string().contains("origin") || err.to_string().contains("/"), "unexpected error: {err}");
+  let err = action_url("/_actions", "../escape").unwrap_err();
+  assert!(err.to_string().contains("action") || err.to_string().contains("name") || err.to_string().contains("invalid"), "unexpected error: {err}");
 }
 
 #[test]
@@ -103,7 +105,15 @@ async fn action_registry_dispatches_form_postcard_and_errors() {
   assert_eq!(nf.status, 404);
 
   // CRLF redirect injection rejected
-  assert!(ActionOutcome::redirect("/ok\r\nSet-Cookie: evil=1").is_err());
+  let crlf_err = ActionOutcome::redirect("/ok\r\nSet-Cookie: evil=1").err().expect("CRLF redirect must fail");
+  assert!(
+    crlf_err.to_string().to_ascii_lowercase().contains("control")
+      || crlf_err.to_string().to_ascii_lowercase().contains("header")
+      || crlf_err.to_string().to_ascii_lowercase().contains("redirect")
+      || crlf_err.to_string().to_ascii_lowercase().contains("crlf")
+      || crlf_err.to_string().to_ascii_lowercase().contains("newline"),
+    "unexpected error: {crlf_err}"
+  );
 }
 
 #[cfg(feature = "json")]
@@ -142,7 +152,8 @@ fn server_island_cipher_ring_matches_wire_format_and_rotates_keys() {
   // Rotation: v2 decrypts v1 token via fallback, and v2 tokens fail under v1
   assert_eq!(cipher_v2.decrypt_payload_at("card", &tok_from_ring, 4096, 1_700_000_000).unwrap().0, payload);
   let tok_v2 = cipher_v2.encrypt_props("card", payload).unwrap();
-  assert!(cipher_v1.decrypt_payload_at("card", &tok_v2, 4096, 1_700_000_000).is_err());
+  let dec_err = cipher_v1.decrypt_payload_at("card", &tok_v2, 4096, 1_700_000_000).unwrap_err();
+  assert!(matches!(dec_err, cordis_ssr::SsrError::Codec(_)), "expected Codec error on wrong key, got: {dec_err:?}");
   assert_eq!(decrypt_server_island_payload_at(&ring_v2, "card", &tok_v2, 4096, 1_700_000_000).unwrap().0, payload);
 }
 

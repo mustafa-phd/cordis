@@ -608,6 +608,7 @@ fn collect_oci_plugin_refs(items: &[ConfigValue], out: &mut Vec<String>) {
   }
 }
 
+#[cfg(all(feature = "http", feature = "json"))]
 fn rewrite_oci_plugin_refs(items: &mut [ConfigValue], resolved: &HashMap<String, String>) {
   for item in items {
     if item.get("disabled") == Some(&ConfigValue::Bool(true)) {
@@ -640,7 +641,7 @@ async fn materialize_declarative_oci_plugins(effective_tree: &mut [ConfigValue],
   #[cfg(not(all(feature = "http", feature = "json")))]
   {
     let _ = (config, extra_trust_keys, base_dir, cfg_dir);
-    return Err("declarative `oci://` plugins require the `http` and `json` features".to_owned());
+    Err("declarative `oci://` plugins require the `http` and `json` features".to_owned())
   }
   #[cfg(all(feature = "http", feature = "json"))]
   {

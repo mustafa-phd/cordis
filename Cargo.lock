@@ -680,6 +680,7 @@ dependencies = [
  "ntex",
  "percent-encoding",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -694,6 +695,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

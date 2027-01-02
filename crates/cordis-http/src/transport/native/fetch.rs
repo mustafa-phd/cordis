@@ -493,7 +493,7 @@ pub(super) async fn execute_fetch(
       let expect_gate = use_expect_continue.then(ExpectContinueGate::new);
       let mut dedicated = pending_req_trailers.is_some() || upgrade_io_slot.is_some() || expect_gate.is_some();
       let (client, tls_store, timing_store, _info_guard) = if !dedicated {
-        let (c, ts, tm, dispatch) = get_or_build_client(&env, &init, &pool_key, &tls);
+        let super::pool::PooledClient { client: c, tls_store: ts, timing_store: tm, info_dispatch: dispatch } = get_or_build_client(&env, &init, &pool_key, &tls);
         match (&init.on_informational, &dispatch) {
           (Some(hook), Some(d)) => match d.try_acquire(hook) {
             Some(guard) => (c, ts, tm, Some(guard)),
@@ -507,13 +507,15 @@ pub(super) async fn execute_fetch(
       } else {
         let dedicated_dispatch = init.on_informational.as_ref().map(|_| InfoHookDispatch::default());
         let guard = dedicated_dispatch.as_ref().zip(init.on_informational.as_ref()).and_then(|(d, h)| d.try_acquire(h));
-        let (c, ts, tm, _) = build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), dedicated_dispatch, expect_gate.clone(), upgrade_io_slot.clone());
+        let super::pool::PooledClient { client: c, tls_store: ts, timing_store: tm, .. } =
+          build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), dedicated_dispatch, expect_gate.clone(), upgrade_io_slot.clone());
         (c, ts, tm, guard)
       };
       let (client, tls_store, timing_store, _info_guard) = if dedicated && _info_guard.is_none() && init.on_informational.is_some() {
         let dedicated_dispatch = InfoHookDispatch::default();
         let guard = init.on_informational.as_ref().and_then(|h| dedicated_dispatch.try_acquire(h));
-        let (c, ts, tm, _) = build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), Some(dedicated_dispatch), expect_gate.clone(), upgrade_io_slot.clone());
+        let super::pool::PooledClient { client: c, tls_store: ts, timing_store: tm, .. } =
+          build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), Some(dedicated_dispatch), expect_gate.clone(), upgrade_io_slot.clone());
         (c, ts, tm, guard)
       } else {
         (client, tls_store, timing_store, _info_guard)

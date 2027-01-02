@@ -6,10 +6,16 @@ use std::sync::Arc;
 #[cfg(unix)]
 #[tokio::test]
 async fn wasi_preopened_dir_rejects_symlink_host_path() {
-  let root = std::env::temp_dir().join(format!("cordis-preopen-symlink-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&root);
-  let real_dir = root.join("real");
-  let link_dir = root.join("link");
+  struct TempDirGuard(std::path::PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+  let root = TempDirGuard(std::env::temp_dir().join(format!("cordis-preopen-symlink-{}", std::process::id())));
+  let _ = std::fs::remove_dir_all(&root.0);
+  let real_dir = root.0.join("real");
+  let link_dir = root.0.join("link");
   std::fs::create_dir_all(&real_dir).unwrap();
   std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
 
@@ -22,7 +28,6 @@ async fn wasi_preopened_dir_rejects_symlink_host_path() {
   let fiber = ctx.use_component(comp).unwrap();
   let err = fiber.await_active().await.expect_err("symlink preopened_dir must be rejected");
   assert!(err.to_string().contains("symlink") || err.to_string().contains("preopened"), "unexpected error: {err}");
-  let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]

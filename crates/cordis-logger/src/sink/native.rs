@@ -73,6 +73,7 @@ fn handle_reopens(sink: &mut Sink, closed: bool, reopens: &mut Vec<std_mpsc::Syn
 struct ParkState {
   flushes: Vec<std_mpsc::SyncSender<()>>,
   reopens: Vec<std_mpsc::SyncSender<io::Result<()>>>,
+  exited: bool,
 }
 impl ParkState {
   fn is_empty(&self) -> bool {
@@ -98,6 +99,7 @@ struct SharedQueue {
   park: Mutex<ParkState>,
   not_empty: Condvar,
   not_full: Condvar,
+  exited_cv: Condvar,
 }
 impl SharedQueue {
   #[inline]
@@ -517,9 +519,11 @@ impl WorkerHandle {
         sink.flush(true);
         let mut p = lock(&wq.park);
         wq.closed.store(true, Ordering::SeqCst);
+        p.exited = true;
         p.flushes.drain(..).for_each(|ack| _ = ack.send(()));
         p.reopens.drain(..).for_each(|ack| _ = ack.send(Err(disconnected_err())));
         wq.not_full.notify_all();
+        wq.exited_cv.notify_all();
       })
       .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
     Ok(Self { q, join: Mutex::new(Some(handle)) })
@@ -623,13 +627,19 @@ impl WorkerHandle {
         self.q.not_empty.notify_one();
         Some(rx)
       } else {
-        None
+        while !p.exited {
+          p = self.q.exited_cv.wait(p).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        return;
       }
     };
     if let Some(rx) = rx {
       let _ = rx.recv();
-    } else if close && let Some(h) = lock(&self.join).take() {
-      let _ = h.join();
+    } else if close {
+      let mut j = lock(&self.join);
+      if let Some(h) = j.take() {
+        let _ = h.join();
+      }
     }
   }
   fn reopen(&self) -> io::Result<()> {

@@ -286,7 +286,7 @@ impl H2InfoReader {
         if self.hdr_len < 9 {
           break;
         }
-        let (len, ftype, flags, stream_id) = parse_h2_frame_header(&self.hdr);
+        let super::framing::H2FrameHeader { len, ftype, flags, stream_id } = parse_h2_frame_header(&self.hdr);
         self.hdr_len = 0;
         self.payload_rem = len;
         self.action = match ftype {

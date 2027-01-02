@@ -64,7 +64,10 @@ pub(super) fn run_ntex(
     match res {
       Ok(b) => {
         let srv = b.run();
-        let _ = rtx.send(Ok((srv.clone(), ntex::rt::System::current())));
+        if rtx.send(Ok((srv.clone(), ntex::rt::System::current()))).is_err() {
+          srv.stop(false).await;
+          return;
+        }
         let _ = srv.await;
       }
       Err(e) => _ = rtx.send(Err(e.to_string())),

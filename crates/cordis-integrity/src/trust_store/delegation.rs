@@ -177,7 +177,7 @@ pub(super) fn normalize_hash_prefix(raw: &str) -> Result<Cow<'_, str>, Integrity
 }
 
 /// O(log P) prefix match against strictly sorted canonical lowercase hex prefixes.
-pub(super) fn hash_prefix_matches(prefixes: &[String], digest_hex: &str) -> bool {
+fn hash_prefix_matches(prefixes: &[String], digest_hex: &str) -> bool {
   let idx = prefixes.partition_point(|p| p.as_str() <= digest_hex);
   if idx == 0 {
     return false;
@@ -262,7 +262,7 @@ pub(super) fn normalize_path_pattern(raw: &str) -> Result<Cow<'_, str>, Integrit
 
 /// Deterministic zero-regex matcher supporting exact paths, segment prefixes (`dir/`),
 /// single-segment `*` / `?` wildcards, and multi-segment `**` wildcards over UTF-8 target paths.
-pub(super) fn pattern_matches(pattern: &str, text: &str) -> bool {
+fn pattern_matches(pattern: &str, text: &str) -> bool {
   let has_wildcards = pattern.bytes().any(|b| b == b'*' || b == b'?');
   if !has_wildcards {
     return if pattern.ends_with('/') { text.starts_with(pattern) } else { text == pattern };
@@ -356,15 +356,6 @@ fn push_unique_u16(vec: &mut Vec<u16>, val: u16) {
 }
 
 #[inline]
-fn parse_hex_nibble(b: u8) -> u8 {
-  match b {
-    b'0'..=b'9' => b - b'0',
-    b'a'..=b'f' => b - b'a' + 10,
-    _ => 0,
-  }
-}
-
-#[inline]
 fn mark_matching_rules<R: DelegationRule>(matched: &mut [u64; 4], delegations: &[R], rules: &[u16], role_mask: u8) {
   for &r in rules {
     if (delegations[r as usize].roles_bits() & role_mask) != 0 {
@@ -413,10 +404,10 @@ impl DelegationIndex {
         for prefix in rule.path_hash_prefixes() {
           let pb = prefix.as_bytes();
           if pb.len() == 1 {
-            let nib = parse_hex_nibble(pb[0]) as usize;
+            let nib = crate::hex_nibble(pb[0]).unwrap_or(0) as usize;
             push_unique_u16(&mut self.hash_nibble_buckets[nib], r);
           } else if pb.len() >= 2 {
-            let byte = (parse_hex_nibble(pb[0]) << 4) | parse_hex_nibble(pb[1]);
+            let byte = (crate::hex_nibble(pb[0]).unwrap_or(0) << 4) | crate::hex_nibble(pb[1]).unwrap_or(0);
             if pb.len() == 2 {
               push_unique_u16(self.hash_byte_exact.entry(byte).or_default(), r);
             } else {

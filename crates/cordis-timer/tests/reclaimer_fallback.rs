@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use cordis_core::Context;
@@ -40,15 +40,11 @@ fn job_seq(h: &TimerHandle) -> u64 {
 
 fn wait_until_cond(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
   let deadline = std::time::Instant::now() + timeout;
-  let pair = (Mutex::new(false), Condvar::new());
   while !cond() {
-    let now = std::time::Instant::now();
-    if now >= deadline {
+    if std::time::Instant::now() >= deadline {
       return false;
     }
-    let step = (deadline - now).min(Duration::from_millis(10));
-    let guard = pair.0.lock().unwrap();
-    let _ = pair.1.wait_timeout(guard, step).unwrap();
+    std::thread::yield_now();
   }
   true
 }

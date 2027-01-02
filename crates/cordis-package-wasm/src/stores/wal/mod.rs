@@ -172,9 +172,7 @@ impl PostcardWalBackend {
   }
   #[cfg(unix)]
   fn sync_parent_dir_best_effort(dir: &CapDir) {
-    if let Ok(dir_file) = dir.open_with(Path::new("."), &SafeOpenOptions::read_only().to_cap_options(true)) {
-      let _ = dir_file.sync_all();
-    }
+    let _ = cordis_integrity::fs_confinement::sync_dir(dir);
   }
   pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
     use std::io::Write;

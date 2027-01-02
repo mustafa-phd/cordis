@@ -20,7 +20,13 @@ use std::{
 const AUTHORITY_TARGET_CAP: usize = 4096;
 #[cfg(feature = "tls")]
 const TLS_INFO_CACHE_CAP: usize = 256;
-pub(super) type PooledClient = (Client, Option<TlsInfoStore>, Option<ConnectTimingStore>, Option<InfoHookDispatch>);
+#[derive(Clone)]
+pub(super) struct PooledClient {
+  pub(super) client: Client,
+  pub(super) tls_store: Option<TlsInfoStore>,
+  pub(super) timing_store: Option<ConnectTimingStore>,
+  pub(super) info_dispatch: Option<InfoHookDispatch>,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(in crate::transport) struct TcpSocketOptions {
@@ -447,8 +453,8 @@ fn build_client_for_key(
     #[cfg(unix)]
     (Some(uds_path), _, _) => {
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (
-        build_ntex_client(
+      PooledClient {
+        client: build_ntex_client(
           UnixSocketConnector { path: uds_path.to_owned() },
           tls,
           cfg("cordis-http-uds-noka", "cordis-http-uds"),
@@ -459,35 +465,35 @@ fn build_client_for_key(
           store.clone(),
           tstore.clone(),
         ),
-        store,
-        tstore,
+        tls_store: store,
+        timing_store: tstore,
         info_dispatch,
-      )
+      }
     }
     (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
       let conn = SocksProxyConnector { base: pbase(p, false, pa), proxy: p.clone() };
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (
-        build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
-        store,
-        tstore,
+      PooledClient {
+        client: build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
+        tls_store: store,
+        timing_store: tstore,
         info_dispatch,
-      )
+      }
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
       let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), proxy: p.clone() };
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (
-        build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
-        store,
-        tstore,
+      PooledClient {
+        client: build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
+        tls_store: store,
+        timing_store: tstore,
         info_dispatch,
-      )
+      }
     }
     (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
       let tstore = new_timing_store();
-      (
-        build_ntex_client(
+      PooledClient {
+        client: build_ntex_client(
           HttpProxyConnector(pbase(p, scheme.is_https(), pa)),
           tls,
           cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"),
@@ -498,15 +504,15 @@ fn build_client_for_key(
           None,
           tstore.clone(),
         ),
-        None,
-        tstore,
+        tls_store: None,
+        timing_store: tstore,
         info_dispatch,
-      )
+      }
     }
     _ => {
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (
-        build_ntex_client(
+      PooledClient {
+        client: build_ntex_client(
           HappyEyeballsConnector { block_private_ips: bp, allow_loopback: lb, preconnected: Rc::clone(&env.preconnected), tcp_opts },
           tls,
           if bp { cfg("cordis-http-direct-ssrf-noka", "cordis-http-direct-ssrf") } else { cfg("cordis-http-direct-noka", "cordis-http-direct") },
@@ -517,10 +523,10 @@ fn build_client_for_key(
           store.clone(),
           tstore.clone(),
         ),
-        store,
-        tstore,
+        tls_store: store,
+        timing_store: tstore,
         info_dispatch,
-      )
+      }
     }
   }
 }

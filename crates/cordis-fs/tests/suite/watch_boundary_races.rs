@@ -1966,6 +1966,7 @@ async fn linux_inotify_stale_ignored_does_not_drop_reused_wd() {
 #[tokio::test]
 async fn linux_inotify_ignored_under_overflow_releases_max_os_watches_quota() {
   let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
 
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -2029,12 +2030,14 @@ async fn linux_inotify_ignored_under_overflow_releases_max_os_watches_quota() {
   fresh.dispose();
   victim.dispose();
   pauser.dispose();
+  wait_until("overflow quota cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_restore_watch_if_stale_rolls_back_failed_aliased_inode() {
   let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
 
   let local: Arc<dyn FsProvider> = Arc::new(LocalFs::new());
   let fs = Fs::new();
@@ -2097,12 +2100,14 @@ async fn linux_restore_watch_if_stale_rolls_back_failed_aliased_inode() {
 
   slot_w.dispose();
   live_w.dispose();
+  wait_until("aliased restore cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_follow_confined_watch_widens_on_narrow_dispose() {
   let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
 
   let base_fs = Fs::new();
   let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -2146,12 +2151,18 @@ async fn linux_follow_confined_watch_widens_on_narrow_dispose() {
   wide_w.expect(WatchEventKind::Create, "/wide/narrow/link_shared/restored.txt").await;
 
   wide_w.dispose();
+  drop(wide_fs);
+  drop(narrow_fs);
+  drop(_mount);
+  drop(base_fs);
+  wait_until("follow confined widen cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_follow_confined_watch_narrows_on_narrow_add() {
   let _test_guard = watch_hub_lock().write().await;
+  let initial_wd = count_inotify_watches();
 
   let base_fs = Fs::new();
   let _mount = base_fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -2201,4 +2212,9 @@ async fn linux_follow_confined_watch_narrows_on_narrow_add() {
   }
 
   narrow_w.dispose();
+  drop(narrow_fs);
+  drop(wide_fs);
+  drop(_mount);
+  drop(base_fs);
+  wait_until("follow confined narrow cleanup", || async { count_inotify_watches() <= initial_wd }).await;
 }

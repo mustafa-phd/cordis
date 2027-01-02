@@ -87,9 +87,9 @@ fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
 
 fn is_loopback_url(raw: &str) -> bool {
   url::Url::parse(raw).is_ok_and(|u| match u.host() {
-    Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost"),
-    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+    Some(url::Host::Domain(d)) => cordis_integrity::is_loopback_domain(d),
+    Some(url::Host::Ipv4(ip)) => cordis_integrity::is_loopback_ip(std::net::IpAddr::V4(ip)),
+    Some(url::Host::Ipv6(ip)) => cordis_integrity::is_loopback_ip(std::net::IpAddr::V6(ip)),
     None => false,
   })
 }

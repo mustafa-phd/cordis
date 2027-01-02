@@ -29,7 +29,9 @@ runtime = [
   "dep:chacha20poly1305",
   "dep:futures-util",
   "dep:getrandom",
+  "dep:lexopt",
   "dep:saphyr-parser",
+  "dep:strsim",
   "dep:tokio",
   "dep:url",
 ]
@@ -48,9 +50,7 @@ path = "src/main.rs"
 required-features = ["builder"]
 [dependencies]
 cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["std"] }
-lexopt.workspace = true
 serde = { workspace = true, features = ["std"] }
-strsim.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 argon2 = { workspace = true, optional = true }
@@ -68,8 +68,10 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+lexopt = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["std"], optional = true }
+strsim = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

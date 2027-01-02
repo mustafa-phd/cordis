@@ -52,6 +52,7 @@ enum BuiltinIntercept {
   #[cfg(feature = "http")]
   Http(Box<cordis_http::HttpConfig>),
 }
+#[cfg(any(feature = "server", feature = "http"))]
 fn strip_required_key(meta: &ConfigValue) -> std::borrow::Cow<'_, ConfigValue> {
   if let ConfigValue::Object(entries) = meta
     && entries.contains_key("required")

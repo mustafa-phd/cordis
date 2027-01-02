@@ -38,7 +38,7 @@ impl StreamingTimingState {
   }
 
   #[inline]
-  pub(crate) fn completed_total(&self) -> Option<Duration> {
+  fn completed_total(&self) -> Option<Duration> {
     let ns = self.completed_total_ns.load(Ordering::Acquire);
     (ns > 0).then(|| Duration::from_nanos(ns))
   }

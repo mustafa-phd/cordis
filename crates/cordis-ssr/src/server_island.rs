@@ -325,9 +325,7 @@ fn encrypt_server_island_with_cipher(cipher: &ChaCha20Poly1305, island_name: &st
   Ok(URL_SAFE_NO_PAD.encode(&buf))
 }
 
-pub(crate) fn encrypt_server_island_payload(
-  key: impl AsRef<SymmetricKey>, island_name: &str, props: &[u8], slots: &[(String, String)], expires_at_epoch_secs: Option<u64>,
-) -> Result<String, SsrError> {
+fn encrypt_server_island_payload(key: impl AsRef<SymmetricKey>, island_name: &str, props: &[u8], slots: &[(String, String)], expires_at_epoch_secs: Option<u64>) -> Result<String, SsrError> {
   let cipher = derive_aead_cipher(key.as_ref());
   encrypt_server_island_with_cipher(&cipher, island_name, props, slots, expires_at_epoch_secs)
 }
@@ -344,7 +342,12 @@ pub fn encrypt_server_island_props_with_expiry(key: impl AsRef<SymmetricKey>, is
   encrypt_server_island_payload(key, island_name, props, &[], expires_at_epoch_secs)
 }
 
-type DecodedRawToken = (Vec<u8>, [u8; NONCE_LEN], [u8; TAG_LEN], usize);
+struct DecodedRawToken {
+  raw: Vec<u8>,
+  nonce_bytes: [u8; NONCE_LEN],
+  tag_bytes: [u8; TAG_LEN],
+  ct_end: usize,
+}
 
 fn decode_raw_server_island_token(island_name: &str, token: &str, max_bytes: usize) -> Result<DecodedRawToken, SsrError> {
   if !is_valid_server_island_name(island_name) {
@@ -365,7 +368,7 @@ fn decode_raw_server_island_token(island_name: &str, token: &str, max_bytes: usi
   nonce_bytes.copy_from_slice(&raw[1..1 + NONCE_LEN]);
   let mut tag_bytes = [0u8; TAG_LEN];
   tag_bytes.copy_from_slice(&raw[ct_end..]);
-  Ok((raw, nonce_bytes, tag_bytes, ct_end))
+  Ok(DecodedRawToken { raw, nonce_bytes, tag_bytes, ct_end })
 }
 
 fn decrypt_server_island_with_iter<I, C>(ciphers: I, island_name: &str, token: &str, max_bytes: usize, now_epoch_secs: u64) -> Result<(Vec<u8>, ServerIslandSlots), SsrError>
@@ -373,7 +376,7 @@ where
   I: IntoIterator<Item = C>,
   C: std::borrow::Borrow<ChaCha20Poly1305>,
 {
-  let (mut raw, nonce_bytes, tag_bytes, ct_end) = decode_raw_server_island_token(island_name, token, max_bytes)?;
+  let DecodedRawToken { mut raw, nonce_bytes, tag_bytes, ct_end } = decode_raw_server_island_token(island_name, token, max_bytes)?;
   let nonce = Nonce::from_slice(&nonce_bytes);
   let tag = Tag::from_slice(&tag_bytes);
   let (aad_buf, aad_len) = build_aad_stack(island_name);

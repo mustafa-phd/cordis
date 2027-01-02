@@ -232,6 +232,12 @@ pub const fn is_loopback_ip(ip: IpAddr) -> bool {
   normalize_ip(ip).is_loopback()
 }
 
+/// Returns `true` if `domain` is `localhost` or a `.localhost` subdomain (ASCII case-insensitive).
+#[inline]
+pub fn is_loopback_domain(domain: &str) -> bool {
+  domain.eq_ignore_ascii_case("localhost") || (domain.len() > 10 && domain.as_bytes()[domain.len() - 10..].eq_ignore_ascii_case(b".localhost"))
+}
+
 /// Returns `true` if `ip` is blocked under default private-IP blocking with configurable loopback allowance.
 #[inline]
 pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
