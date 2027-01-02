@@ -12797,3 +12797,93 @@ async fn deeply_nested_suspense_list_streams_without_stack_overflow() {
   }
   assert!(col_rest.contains("COL-0") && col_rest.contains("COL-1") && col_rest.contains("AFTER"), "all deep items must resolve: {col_rest}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn error_boundary_isolates_subtree_failures_across_all_modes() {
+  use cordis_ssr::{AbortController, error_boundary, try_blocking, try_suspense};
+
+  // 1. Healthy subtree renders transparently without emitting fallback.
+  let healthy =
+    || h("main").children([h("p").text("before"), error_boundary(h("div").attr("class", "err").text("BOUNDARY_FB"), suspense("wait", async { h("span").text("OK_CONTENT") })), h("p").text("after")]);
+  let s_buf = render_to_string(healthy()).await;
+  assert!(s_buf.contains("<p>before</p><span>OK_CONTENT</span><p>after</p>") && !s_buf.contains("BOUNDARY_FB"), "buf: {s_buf}");
+  let s_io = collect_stream_str(healthy(), Some(in_order_opts(ErrorMode::Strict))).await;
+  assert!(s_io.contains("<p>before</p><span>OK_CONTENT</span><p>after</p>") && !s_io.contains("BOUNDARY_FB"), "in_order: {s_io}");
+  let s_ooo = collect_stream_str(healthy(), Some(no_nonce_opts().with_error_mode(ErrorMode::Strict))).await;
+  assert!(s_ooo.contains("OK_CONTENT") && !s_ooo.contains("BOUNDARY_FB"), "ooo: {s_ooo}");
+
+  // 2. Multiple failing leaves inside ONE ErrorBoundary render ONE scoped fallback (not repeated per leaf)
+  //    even under ErrorMode::Strict, while preserving surrounding siblings.
+  let multi_fail = || {
+    h("main").children([
+      h("header").text("TOP"),
+      error_boundary(
+        h("section").attr("class", "eb-fb").text("SCOPED_FALLBACK"),
+        h("div")
+          .children([try_suspense("leaf-1", async { Err::<Html, _>(SsrError::Deferred("boom-1".into())) }), try_suspense("leaf-2", async { Err::<Html, _>(SsrError::Deferred("boom-2".into())) })]),
+      ),
+      h("footer").text("BOTTOM"),
+    ])
+  };
+  for mode in [ErrorMode::Fallback, ErrorMode::Strict] {
+    let buf_out = render_to_string_with_options(multi_fail(), &no_nonce_opts().with_error_mode(mode)).await.expect("buffered boundary catches");
+    assert!(buf_out.contains("<header>TOP</header>") && buf_out.contains("<footer>BOTTOM</footer>"), "buf {mode:?}: {buf_out}");
+    assert_eq!(buf_out.matches("SCOPED_FALLBACK").count(), 1, "buf {mode:?} must emit fallback once: {buf_out}");
+    assert!(!buf_out.contains("boom-1") && !buf_out.contains("boom-2"));
+
+    let io_out = collect_stream_str(multi_fail(), Some(in_order_opts(mode))).await;
+    assert!(io_out.contains("<header>TOP</header>") && io_out.contains("<footer>BOTTOM</footer>"), "in_order {mode:?}: {io_out}");
+    assert_eq!(io_out.matches("SCOPED_FALLBACK").count(), 1, "in_order {mode:?} must emit fallback once: {io_out}");
+
+    let ooo_out = collect_stream_str(multi_fail(), Some(no_nonce_opts().with_error_mode(mode))).await;
+    assert!(ooo_out.contains("<header>TOP</header>") && ooo_out.contains("<footer>BOTTOM</footer>"), "ooo {mode:?}: {ooo_out}");
+    assert_eq!(ooo_out.matches("SCOPED_FALLBACK").count(), 1, "ooo {mode:?} must emit fallback once: {ooo_out}");
+  }
+
+  // 3. Nested ErrorBoundary: inner failure triggers only inner fallback; outer content survives.
+  let nested = || {
+    error_boundary(
+      h("div").text("OUTER_FB"),
+      h("article").children([h("h1").text("OUTER_OK"), error_boundary(h("p").text("INNER_FB"), try_suspense("inner", async { Err::<Html, _>(SsrError::Deferred("inner-boom".into())) }))]),
+    )
+  };
+  for out in [
+    render_to_string_with_options(nested(), &no_nonce_opts().with_error_mode(ErrorMode::Strict)).await.unwrap(),
+    collect_stream_str(nested(), Some(in_order_opts(ErrorMode::Strict))).await,
+    collect_stream_str(nested(), Some(no_nonce_opts().with_error_mode(ErrorMode::Strict))).await,
+  ] {
+    assert!(out.contains("OUTER_OK"), "nested: {out}");
+    assert_eq!(out.matches("INNER_FB").count(), 1, "nested: {out}");
+    assert!(!out.contains("OUTER_FB"), "outer boundary must not trip on inner-caught error: {out}");
+  }
+
+  // 4. Blocking failure inside ErrorBoundary is caught during blocking pre-pass.
+  let blocking_fail =
+    || h("main").children([error_boundary(h("p").text("BLOCKING_CAUGHT"), try_blocking(async { Err::<Html, _>(SsrError::Deferred("blocking-boom".into())) })), h("p").text("SIBLING_OK")]);
+  for out in [
+    render_to_string_with_options(blocking_fail(), &no_nonce_opts().with_error_mode(ErrorMode::Strict)).await.unwrap(),
+    collect_stream_str(blocking_fail(), Some(in_order_opts(ErrorMode::Strict))).await,
+    collect_stream_str(blocking_fail(), Some(no_nonce_opts().with_error_mode(ErrorMode::Strict))).await,
+  ] {
+    assert_eq!(out.matches("BLOCKING_CAUGHT").count(), 1, "blocking: {out}");
+    assert!(out.contains("SIBLING_OK"), "blocking: {out}");
+  }
+
+  // 5. AbortSignal (SsrError::Aborted) and SsrError::Limit still propagate out of ErrorBoundary.
+  let ac = AbortController::new();
+  ac.abort();
+  let aborted_res =
+    render_to_string_with_options(error_boundary(h("p").text("FB"), try_suspense("ab", async { Ok::<Html, SsrError>(h("p").text("ok")) })), &no_nonce_opts().with_abort_signal(ac.signal())).await;
+  assert!(matches!(aborted_res, Err(SsrError::Aborted)));
+
+  let limit_res = render_to_string_with_options(error_boundary(h("p").text("FB"), h("p").text("x".repeat(256))), &no_nonce_opts().with_max_output_bytes(Some(32))).await;
+  assert!(matches!(limit_res, Err(SsrError::Limit(_))));
+
+  // 6. Iterative Drop handles deeply nested ErrorBoundary without stack overflow.
+  let mut deep = Html::from("leaf");
+  for _ in 0..20_000 {
+    deep = error_boundary(Html::Empty, deep);
+  }
+  drop(deep);
+}

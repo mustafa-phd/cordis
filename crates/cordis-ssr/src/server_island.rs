@@ -368,11 +368,10 @@ fn decode_raw_server_island_token(island_name: &str, token: &str, max_bytes: usi
   Ok((raw, nonce_bytes, tag_bytes, ct_end))
 }
 
-fn decrypt_server_island_with_ciphers<'a, I>(
-  primary: &ChaCha20Poly1305, fallbacks: I, island_name: &str, token: &str, max_bytes: usize, now_epoch_secs: u64,
-) -> Result<(Vec<u8>, ServerIslandSlots), SsrError>
+fn decrypt_server_island_with_iter<I, C>(ciphers: I, island_name: &str, token: &str, max_bytes: usize, now_epoch_secs: u64) -> Result<(Vec<u8>, ServerIslandSlots), SsrError>
 where
-  I: IntoIterator<Item = &'a ChaCha20Poly1305>,
+  I: IntoIterator<Item = C>,
+  C: std::borrow::Borrow<ChaCha20Poly1305>,
 {
   let (mut raw, nonce_bytes, tag_bytes, ct_end) = decode_raw_server_island_token(island_name, token, max_bytes)?;
   let nonce = Nonce::from_slice(&nonce_bytes);
@@ -380,33 +379,27 @@ where
   let (aad_buf, aad_len) = build_aad_stack(island_name);
   let aad = &aad_buf[..aad_len];
   let pt_start = 1 + NONCE_LEN;
-  if primary.decrypt_in_place_detached(nonce, aad, &mut raw[pt_start..ct_end], tag).is_ok() {
-    return decode_v2_plaintext_in_place(raw, pt_start, ct_end, max_bytes, now_epoch_secs);
-  }
-  for fb in fallbacks {
-    if fb.decrypt_in_place_detached(nonce, aad, &mut raw[pt_start..ct_end], tag).is_ok() {
+  for cipher in ciphers {
+    if cipher.borrow().decrypt_in_place_detached(nonce, aad, &mut raw[pt_start..ct_end], tag).is_ok() {
       return decode_v2_plaintext_in_place(raw, pt_start, ct_end, max_bytes, now_epoch_secs);
     }
   }
   Err(SsrError::Codec("invalid or undecryptable server island props".into()))
 }
 
+fn decrypt_server_island_with_ciphers<'a, I>(
+  primary: &'a ChaCha20Poly1305, fallbacks: I, island_name: &str, token: &str, max_bytes: usize, now_epoch_secs: u64,
+) -> Result<(Vec<u8>, ServerIslandSlots), SsrError>
+where
+  I: IntoIterator<Item = &'a ChaCha20Poly1305>,
+{
+  decrypt_server_island_with_iter(std::iter::once(primary).chain(fallbacks), island_name, token, max_bytes, now_epoch_secs)
+}
+
 /// Decrypts and authenticates a base64url Server Island token across `ring` at `now_epoch_secs`,
 /// returning both the raw `postcard` props and any authenticated [`ServerIslandSlots`].
 pub fn decrypt_server_island_payload_at(ring: &SymmetricKeyRing, island_name: &str, token: &str, max_bytes: usize, now_epoch_secs: u64) -> Result<(Vec<u8>, ServerIslandSlots), SsrError> {
-  let (mut raw, nonce_bytes, tag_bytes, ct_end) = decode_raw_server_island_token(island_name, token, max_bytes)?;
-  let nonce = Nonce::from_slice(&nonce_bytes);
-  let tag = Tag::from_slice(&tag_bytes);
-  let (aad_buf, aad_len) = build_aad_stack(island_name);
-  let aad = &aad_buf[..aad_len];
-  let pt_start = 1 + NONCE_LEN;
-  for key in ring.iter() {
-    let cipher = derive_aead_cipher(key);
-    if cipher.decrypt_in_place_detached(nonce, aad, &mut raw[pt_start..ct_end], tag).is_ok() {
-      return decode_v2_plaintext_in_place(raw, pt_start, ct_end, max_bytes, now_epoch_secs);
-    }
-  }
-  Err(SsrError::Codec("invalid or undecryptable server island props".into()))
+  decrypt_server_island_with_iter(ring.iter().map(derive_aead_cipher), island_name, token, max_bytes, now_epoch_secs)
 }
 
 /// Decrypts and authenticates a base64url Server Island props token across `ring` at `now_epoch_secs`.

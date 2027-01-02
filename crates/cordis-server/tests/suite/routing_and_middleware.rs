@@ -3058,6 +3058,83 @@ async fn tls_config_validation_and_live_mtls_matrix() {
 
 #[cfg(feature = "tls")]
 #[tokio::test]
+async fn tls_sni_selection_and_zero_downtime_hot_reload() {
+  use cordis_server::SniCertConfig;
+  use rustls::pki_types::ServerName;
+  use std::io::{Read, Write};
+
+  let (ca, issuer) = generate_ca("Cordis SNI & Reload Test CA");
+  let def_v1 = generate_leaf(vec!["default.cordis.test".into(), "other.cordis.test".into(), "a.b.wild.cordis.test".into()], "default-v1", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+  let def_v2 = generate_leaf(vec!["default.cordis.test".into(), "other.cordis.test".into()], "default-v2", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+  let alpha_v1 = generate_leaf(vec!["alpha.cordis.test".into()], "alpha-v1", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+  let alpha_v2 = generate_leaf(vec!["alpha.cordis.test".into()], "alpha-v2", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+  let wild_v1 = generate_leaf(vec!["*.wild.cordis.test".into()], "wild-v1", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+  let beta_v1 = generate_leaf(vec!["beta.cordis.test".into()], "beta-v1", ExtendedKeyUsagePurpose::ServerAuth, &issuer);
+
+  let tls = ServerTlsConfig::from_pem(def_v1.cert_pem.clone(), def_v1.key_pem.clone())
+    .with_sni_cert(SniCertConfig::from_pem("alpha.cordis.test", alpha_v1.cert_pem.clone(), alpha_v1.key_pem.clone()))
+    .with_sni_cert(SniCertConfig::from_pem("*.wild.cordis.test", wild_v1.cert_pem.clone(), wild_v1.key_pem.clone()));
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::new(0).with_tls(tls)).await;
+  get_sync(&server, &ctx, "/ok", |_req, res| {
+    res.text("tls-ok");
+    Ok(())
+  });
+  let port = server.port();
+  let handle = server.tls_reload_handle().expect("TLS server must expose TlsReloadHandle");
+
+  let fetch_peer_cert_der = |sni: &'static str| {
+    let ca_pem = ca.cert_pem.clone();
+    async move {
+      tokio::task::spawn_blocking(move || {
+        // Fresh ClientConfig per probe avoids TLS 1.3 session ticket resumption caching the previous peer cert.
+        let cfg = cordis_http::build_rustls_client_config(&HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca_pem), vec![b"http/1.1".to_vec()]).unwrap();
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let server_name = ServerName::try_from(sni).unwrap();
+        let conn = rustls::ClientConnection::new(cfg, server_name).unwrap();
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        tls_stream.write_all(format!("GET /ok HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        let _ = tls_stream.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp).into_owned();
+        assert!(resp_str.contains("200 OK") && resp_str.ends_with("tls-ok"), "TLS GET failed for {sni}: {resp_str:?}");
+        tls_stream.conn.peer_certificates().unwrap()[0].as_ref().to_vec()
+      })
+      .await
+      .unwrap()
+    }
+  };
+
+  // 1. Exact SNI match, single-label wildcard match, multi-label wildcard non-match, and default fallback.
+  assert_eq!(fetch_peer_cert_der("alpha.cordis.test").await, alpha_v1.cert_der);
+  assert_eq!(fetch_peer_cert_der("sub.wild.cordis.test").await, wild_v1.cert_der);
+  assert_eq!(fetch_peer_cert_der("a.b.wild.cordis.test").await, def_v1.cert_der, "wildcard must only match a single DNS label");
+  assert_eq!(fetch_peer_cert_der("other.cordis.test").await, def_v1.cert_der);
+
+  // 2. Zero-downtime hot-reload of default cert + upsert/update/remove SNI certs on live server.
+  handle.reload_default_pem(&def_v2.cert_pem, &def_v2.key_pem).expect("reload default cert");
+  assert_eq!(fetch_peer_cert_der("other.cordis.test").await, def_v2.cert_der);
+
+  handle.upsert_sni_cert(&SniCertConfig::from_pem("alpha.cordis.test", alpha_v2.cert_pem.clone(), alpha_v2.key_pem.clone())).expect("rotate alpha SNI cert");
+  assert_eq!(fetch_peer_cert_der("alpha.cordis.test").await, alpha_v2.cert_der);
+
+  handle.upsert_sni_cert(&SniCertConfig::from_pem("beta.cordis.test", beta_v1.cert_pem.clone(), beta_v1.key_pem.clone())).expect("add beta SNI cert");
+  assert_eq!(fetch_peer_cert_der("beta.cordis.test").await, beta_v1.cert_der);
+
+  assert!(handle.remove_sni_cert("beta.cordis.test"));
+  assert!(!handle.remove_sni_cert("beta.cordis.test"));
+
+  // 3. Invalid reload (mismatched key) fails cleanly without clobbering active certificates.
+  assert_internal_err(handle.reload_default_pem(&def_v1.cert_pem, &alpha_v1.key_pem), "");
+  assert_eq!(fetch_peer_cert_der("other.cordis.test").await, def_v2.cert_der, "failed reload must preserve active default cert");
+  assert_eq!(fetch_peer_cert_der("alpha.cordis.test").await, alpha_v2.cert_der, "failed reload must preserve active SNI cert");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
 async fn tls_key_redaction_zeroize_and_version_bounds() {
   use cordis_server::TlsVersion;
   use zeroize::Zeroize;

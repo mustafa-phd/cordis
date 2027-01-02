@@ -77,6 +77,8 @@ mod runtime {
 pub use runtime::server;
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 pub mod tls;
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+pub use tls::TlsReloadHandle;
 pub mod wasm;
 type Res<T> = Result<T, ServerError>;
 pub type Headers = HttpHeaders;

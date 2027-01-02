@@ -1,6 +1,6 @@
 use super::{
   HeadState, Seg, WalkBudget,
-  emit::{emit_slot_marker, push_defer, push_pend, push_seg},
+  emit::{alloc_slot_id, emit_slot_marker, push_defer, push_pend, push_seg},
 };
 use crate::{
   head::HeadCollector,
@@ -145,6 +145,16 @@ pub(in crate::stream) trait WalkMode {
     0
   }
   fn record_suspense_list(&mut self, _order: RevealOrder, _pend_start: usize) {}
+  fn on_error_boundary_start<T: TmplSink>(&mut self, _fallback: Html, _out: &mut String, _tmpl: &mut T, _budget: &mut WalkBudget, _scanning: bool) -> Option<(u64, bool)> {
+    None
+  }
+  fn on_error_boundary_end(&mut self, _id: u64, _out: &mut String, _budget: &mut WalkBudget) {}
+}
+
+pub(in crate::stream) struct ErrorBoundaryDef {
+  pub(in crate::stream) id: u64,
+  pub(in crate::stream) parent: Option<u64>,
+  pub(in crate::stream) fallback: Html,
 }
 
 fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: Vec<Html>) -> Option<Vec<Html>> {
@@ -178,6 +188,8 @@ pub(in crate::stream) struct BufferedWalk {
   pub(in crate::stream) dirty_tail: bool,
   pub(in crate::stream) blocked_slots: Vec<u64>,
   pub(in crate::stream) slot_scanners: Vec<(u64, Box<Html5Scanner>)>,
+  pub(in crate::stream) error_boundaries: Vec<ErrorBoundaryDef>,
+  pub(in crate::stream) eb_stack: Vec<u64>,
 }
 impl BufferedWalk {
   #[cold]
@@ -284,6 +296,19 @@ impl WalkMode for BufferedWalk {
       self.push_seg_clean(out, Seg::Slot(id), budget);
     }
   }
+  fn on_error_boundary_start<T: TmplSink>(&mut self, fallback: Html, out: &mut String, _tmpl: &mut T, budget: &mut WalkBudget, _scanning: bool) -> Option<(u64, bool)> {
+    self.in_order = true;
+    let id = alloc_slot_id(&mut self.pend.1, budget)?;
+    let parent = self.eb_stack.last().copied();
+    self.error_boundaries.push(ErrorBoundaryDef { id, parent, fallback });
+    self.eb_stack.push(id);
+    self.push_seg_clean(out, Seg::ErrorBoundaryStart(id), budget);
+    Some((id, false))
+  }
+  fn on_error_boundary_end(&mut self, id: u64, out: &mut String, budget: &mut WalkBudget) {
+    self.eb_stack.pop();
+    self.push_seg_clean(out, Seg::ErrorBoundaryEnd(id), budget);
+  }
 }
 
 pub(in crate::stream) struct SuspenseListGroup {
@@ -295,6 +320,9 @@ pub(in crate::stream) struct OooWalk<'a, 'b, 'l, 'p> {
   pub(in crate::stream) head: Option<&'a mut HeadState>,
   pub(in crate::stream) pend: Option<&'b mut Pend>,
   pub(in crate::stream) lists: Option<&'l mut Vec<SuspenseListGroup>>,
+  pub(in crate::stream) error_boundaries: Option<&'l mut Vec<ErrorBoundaryDef>>,
+  pub(in crate::stream) slot_ebs: Option<&'l mut Vec<(u64, u64)>>,
+  pub(in crate::stream) eb_stack: Vec<u64>,
   pub(in crate::stream) id_prefix: &'p str,
   pub(in crate::stream) hoist_island_preload: bool,
 }
@@ -331,6 +359,11 @@ impl WalkMode for OooWalk<'_, '_, '_, '_> {
     let slot_id = match self.pend.as_deref_mut().filter(|_| !blocked) {
       Some((v, nid)) => {
         let id = push_pend(v, nid, err_fb, content, budget)?;
+        if let Some(&eb_id) = self.eb_stack.last()
+          && let Some(slot_ebs) = self.slot_ebs.as_deref_mut()
+        {
+          slot_ebs.push((id, eb_id));
+        }
         emit_slot_marker(tmpl, out, self.id_prefix, id);
         Some(id)
       }
@@ -339,9 +372,30 @@ impl WalkMode for OooWalk<'_, '_, '_, '_> {
     Some((fb_node, slot_id))
   }
   fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
-    if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !is_walk_blocked(tmpl, budget)) {
-      let _ = push_defer(v, nid, key, fut, budget);
+    if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !is_walk_blocked(tmpl, budget))
+      && let Some(id) = push_defer(v, nid, key, fut, budget)
+      && let Some(&eb_id) = self.eb_stack.last()
+      && let Some(slot_ebs) = self.slot_ebs.as_deref_mut()
+    {
+      slot_ebs.push((id, eb_id));
     }
+  }
+  fn on_error_boundary_start<T: TmplSink>(&mut self, fallback: Html, out: &mut String, tmpl: &mut T, budget: &mut WalkBudget, _scanning: bool) -> Option<(u64, bool)> {
+    if is_walk_blocked(tmpl, budget) || self.error_boundaries.is_none() {
+      return None;
+    }
+    let (_, nid) = self.pend.as_deref_mut()?;
+    let id = alloc_slot_id(nid, budget)?;
+    let parent = self.eb_stack.last().copied();
+    if let Some(ebs) = self.error_boundaries.as_deref_mut() {
+      ebs.push(ErrorBoundaryDef { id, parent, fallback });
+    }
+    self.eb_stack.push(id);
+    emit_slot_marker(tmpl, out, self.id_prefix, id);
+    Some((id, true))
+  }
+  fn on_error_boundary_end(&mut self, _id: u64, _out: &mut String, _budget: &mut WalkBudget) {
+    self.eb_stack.pop();
   }
   fn is_ooo_list_mode(&self) -> bool {
     self.pend.is_some() && self.lists.is_some()

@@ -1931,10 +1931,10 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
       assert_eq!(send_ae(&server, "/index.html", enc).await.text(), "<h1>root</h1>");
     }
   }
-  for (path, loc) in [("/docs?page=2", "/docs/?page=2"), ("//docs", "/docs/")] {
-    let r = send_get(&server, path).await;
-    assert_eq!((r.status, r.header("location").as_deref()), (301, Some(loc)));
-  }
+  let r_docs = send_get(&server, "/docs?page=2").await;
+  assert_eq!((r_docs.status, r_docs.header("location").as_deref()), (301, Some("/docs/?page=2")));
+  // Protocol-relative leading `//` targets are rejected at the live request target boundary.
+  assert_eq!(send_get(&server, "//docs").await.status, 400);
   assert_eq!(send_get(&server, "/docs/").await.text(), "<h1>docs</h1>");
 
   let (ctx2, fs2) = (Context::new(), Fs::new());
@@ -2268,23 +2268,33 @@ async fn static_files_exclude_blocks_unnormalized_paths_fallbacks_index_precompr
   })
   .await;
   assert_eq!(send_get(&server, "/public.txt").await.text(), "PUBLIC_PLAIN");
-  for p in ["/secret.txt", "/./secret.txt", "//secret.txt", "/././secret.txt", "/secret.txt/", "/nested//hidden.txt", "/nested/./hidden.txt", "//nested//./hidden.txt"] {
+  for p in ["/secret.txt", "/./secret.txt", "/././secret.txt", "/secret.txt/", "/nested//hidden.txt", "/nested/./hidden.txt"] {
     let r = send_get(&server, p).await;
     assert!(r.status == 404 && !r.text().contains("SECRET"));
   }
+  for p in ["//secret.txt", "//nested//./hidden.txt"] {
+    let r = send_get(&server, p).await;
+    assert!(r.status == 400 && !r.text().contains("SECRET"));
+  }
   for enc in ["gzip", "br", "br, gzip"] {
-    for p in ["/secret.txt", "/./secret.txt", "//secret.txt"] {
+    for p in ["/secret.txt", "/./secret.txt"] {
       let r = send_ae(&server, p, enc).await;
       assert!(r.status == 404 && !r.text().contains("SECRET"));
     }
+    let r_proto = send_ae(&server, "//secret.txt", enc).await;
+    assert!(r_proto.status == 400 && !r_proto.text().contains("SECRET"));
     let pub_r = send_ae(&server, "/public.txt", enc).await;
     assert_eq!((pub_r.status, pub_r.header("content-encoding"), pub_r.text().as_str()), (200, None, "PUBLIC_PLAIN"));
     let only = send_ae(&server, "/onlycomp.txt", enc).await;
     assert!(only.status == 404 && !only.text().contains("ONLYCOMP"));
   }
-  for p in ["/docs", "/docs/", "/./docs/", "//docs/", "/private", "/./private", "//private"] {
+  for p in ["/docs", "/docs/", "/./docs/", "/private", "/./private"] {
     let r = send_ae(&server, p, "gzip, br").await;
     assert!(r.status == 404 && !r.text().contains("EXCLUDED_"));
+  }
+  for p in ["//docs/", "//private"] {
+    let r = send_ae(&server, p, "gzip, br").await;
+    assert!(r.status == 400 && !r.text().contains("EXCLUDED_"));
   }
   #[cfg(unix)]
   for p in ["/alias.txt", "/public_dir_link/"] {
@@ -2313,7 +2323,7 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
   dispose(&ctx).await;
   let (ctx2, srv2, _m2) = mount_static(tmp.path(), Arc::new(LocalFs::new()), ServerConfig::default(), |c| c.fallthrough = true).await;
   text_route(&srv2, &ctx2, "GET", "/*rest", "fell-through");
-  assert_eq!((send_get(&srv2, "/%FF").await.text().as_str(), send_get(&srv2, "/%ZZ").await.status()), ("fell-through", 400));
+  assert_eq!((send_get(&srv2, "/missing.txt").await.text().as_str(), send_get(&srv2, "/%FF").await.status(), send_get(&srv2, "/%ZZ").await.status()), ("fell-through", 400, 400));
   dispose(&ctx2).await;
 }
 

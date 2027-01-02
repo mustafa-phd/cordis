@@ -332,10 +332,7 @@ fn encrypt_cookie_with_cipher(name: &str, value: &str, cipher: &XChaCha20Poly130
   Ok(URL_SAFE_NO_PAD.encode(&buf))
 }
 
-fn decrypt_cookie_in_place<'a, I>(name: &str, encrypted: &str, primary: &XChaCha20Poly1305, fallbacks: I) -> Option<DecryptedCookie>
-where
-  I: IntoIterator<Item = &'a XChaCha20Poly1305>,
-{
+fn decrypt_cookie_with_iter<C: std::borrow::Borrow<XChaCha20Poly1305>>(name: &str, encrypted: &str, ciphers: impl IntoIterator<Item = C>) -> Option<DecryptedCookie> {
   let mut raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
   if raw.len() < PRIVATE_COOKIE_NONCE_LEN + PRIVATE_COOKIE_TAG_LEN {
     return None;
@@ -348,12 +345,9 @@ where
   let nonce = XNonce::from_slice(&nonce_bytes);
   let tag = Tag::from_slice(&tag_bytes);
   let rotated = with_private_cookie_aad(name, |aad| {
-    if primary.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
-      return Some(false);
-    }
-    for fb in fallbacks {
-      if fb.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
-        return Some(true);
+    for (idx, cipher) in ciphers.into_iter().enumerate() {
+      if cipher.borrow().decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
+        return Some(idx > 0);
       }
     }
     None
@@ -363,6 +357,10 @@ where
   raw.truncate(pt_len);
   let value = String::from_utf8(raw).ok()?;
   Some(DecryptedCookie { value, rotated })
+}
+
+fn decrypt_cookie_in_place<'a, I: Iterator<Item = &'a XChaCha20Poly1305>>(name: &str, encrypted: &str, primary: &'a XChaCha20Poly1305, fallbacks: I) -> Option<DecryptedCookie> {
+  decrypt_cookie_with_iter(name, encrypted, std::iter::once(primary).chain(fallbacks))
 }
 
 /// Pre-derived `XChaCha20Poly1305` cipher ring for zero-derivation private cookie encryption/decryption.
@@ -420,35 +418,7 @@ pub fn encrypt_cookie_value(name: &str, value: &str, ring: &CookieKeyRing) -> Re
 }
 
 pub fn decrypt_cookie_value(name: &str, encrypted: &str, ring: &CookieKeyRing) -> Option<DecryptedCookie> {
-  let mut raw = URL_SAFE_NO_PAD.decode(encrypted).ok()?;
-  if raw.len() < PRIVATE_COOKIE_NONCE_LEN + PRIVATE_COOKIE_TAG_LEN {
-    return None;
-  }
-  let ct_end = raw.len() - PRIVATE_COOKIE_TAG_LEN;
-  let mut nonce_bytes = [0u8; PRIVATE_COOKIE_NONCE_LEN];
-  nonce_bytes.copy_from_slice(&raw[..PRIVATE_COOKIE_NONCE_LEN]);
-  let mut tag_bytes = [0u8; PRIVATE_COOKIE_TAG_LEN];
-  tag_bytes.copy_from_slice(&raw[ct_end..]);
-  let nonce = XNonce::from_slice(&nonce_bytes);
-  let tag = Tag::from_slice(&tag_bytes);
-  let rotated = with_private_cookie_aad(name, |aad| {
-    let primary = derive_private_cookie_cipher(ring.primary());
-    if primary.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
-      return Some(false);
-    }
-    for key in ring.fallbacks() {
-      let fb = derive_private_cookie_cipher(key);
-      if fb.decrypt_in_place_detached(nonce, aad, &mut raw[PRIVATE_COOKIE_NONCE_LEN..ct_end], tag).is_ok() {
-        return Some(true);
-      }
-    }
-    None
-  })?;
-  let pt_len = ct_end - PRIVATE_COOKIE_NONCE_LEN;
-  raw.copy_within(PRIVATE_COOKIE_NONCE_LEN..ct_end, 0);
-  raw.truncate(pt_len);
-  let value = String::from_utf8(raw).ok()?;
-  Some(DecryptedCookie { value, rotated })
+  decrypt_cookie_with_iter(name, encrypted, std::iter::once(ring.primary()).chain(ring.fallbacks()).map(derive_private_cookie_cipher))
 }
 
 #[derive(Debug, Clone)]

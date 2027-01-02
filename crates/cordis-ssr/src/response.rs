@@ -409,8 +409,9 @@ impl ResponseMeta {
   pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), false)
   }
-  fn apply_and_seal(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
-    let mut g = lock(&self.0.state);
+  /// Applies stored status and headers to `sink` without sealing.
+  pub fn apply_to(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
+    let g = lock(&self.0.state);
     if let Some(status) = g.status {
       sink.set_status(status);
     }
@@ -423,7 +424,10 @@ impl ResponseMeta {
         }
       }
     }
-    g.sealed = true;
+  }
+  fn apply_and_seal(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
+    self.apply_to(sink);
+    lock(&self.0.state).sealed = true;
   }
   pub fn seal(&self) {
     lock(&self.0.state).sealed = true;
@@ -565,7 +569,7 @@ pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
 pub fn try_generate_csp_nonce() -> Result<String, SsrError> {
   Err(SsrError::from("non-WASI wasm32 has no OS CSPRNG; supply a nonce generator via RenderOptions::with_nonce_generator or RenderOptions::try_for_request_with, or set NoncePolicy::Disabled"))
 }
-fn is_safe_redirect_location(loc: &str) -> bool {
+pub(crate) fn is_safe_redirect_location(loc: &str) -> bool {
   let trimmed = loc.trim_start_matches(|c: char| (c as u32) <= 0x20);
   if trimmed.is_empty() || is_protocol_relative(trimmed) || trimmed.starts_with(['\\', '\'', '"']) {
     return false;

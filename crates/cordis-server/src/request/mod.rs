@@ -649,37 +649,20 @@ impl Request {
   }
 
   #[inline]
-  fn valid_target_bytes(s: &str, strict_utf8: bool) -> bool {
+  fn valid_target_bytes(s: &str) -> bool {
     let bytes = s.as_bytes();
     let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
     if (acc & 2) != 0 {
       return false;
     }
-    if (acc & 1) == 0 {
-      return true;
-    }
-    if strict_utf8 {
-      return cordis_http::decode_percent_strict(s).is_ok();
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-      if bytes[i] == b'%' {
-        if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
-          return false;
-        }
-        i += 3;
-      } else {
-        i += 1;
-      }
-    }
-    true
+    (acc & 1) == 0 || cordis_http::decode_percent_strict(s).is_ok()
   }
 
   #[inline]
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method().as_bytes(), self.url());
     let bytes = t.as_bytes();
-    bail_if!(bytes.is_empty() || !Self::valid_target_bytes(t, true), false);
+    bail_if!(bytes.is_empty() || !Self::valid_target_bytes(t), false);
     if bytes[0] == b'/' && m != b"CONNECT" {
       bytes.get(1) != Some(&b'/')
     } else if t == "*" {
@@ -696,20 +679,20 @@ impl Request {
   pub(in crate::runtime) fn is_valid_live_target(method: &[u8], scheme: Option<&str>, authority: Option<&str>, path_and_query: &str) -> bool {
     match (scheme, authority) {
       (None, None) => {
-        if path_and_query.is_empty() || !Self::valid_target_bytes(path_and_query, false) {
+        if path_and_query.is_empty() || !Self::valid_target_bytes(path_and_query) {
           return false;
         }
         if path_and_query.starts_with('/') && method != b"CONNECT" {
-          true
+          path_and_query.as_bytes().get(1) != Some(&b'/')
         } else if path_and_query == "*" {
           method == b"OPTIONS"
         } else {
           false
         }
       }
-      (None, Some(auth)) => method == b"CONNECT" && Self::valid_target_bytes(auth, false) && Self::valid_connect_authority(auth),
+      (None, Some(auth)) => method == b"CONNECT" && Self::valid_target_bytes(auth) && Self::valid_connect_authority(auth),
       (Some(_), Some(auth)) => {
-        method != b"CONNECT" && !auth.is_empty() && !auth.contains('@') && Self::valid_target_bytes(auth, false) && (path_and_query.is_empty() || Self::valid_target_bytes(path_and_query, false))
+        method != b"CONNECT" && !auth.is_empty() && !auth.contains('@') && Self::valid_target_bytes(auth) && (path_and_query.is_empty() || Self::valid_target_bytes(path_and_query))
       }
       (Some(_), None) => false,
     }

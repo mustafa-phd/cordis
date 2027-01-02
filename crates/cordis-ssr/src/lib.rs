@@ -29,8 +29,8 @@ mod stream;
 mod value;
 #[cfg(feature = "runtime")]
 pub use action::{
-  ActionError, ActionOutcome, ActionPayload, ActionRegistry, ActionResponse, DEFAULT_MAX_ACTION_BODY_BYTES, DEFAULT_SERVER_ACTION_BASE_PATH, FormData, SERVER_ACTION_ID_HEADER, action_form,
-  action_form_at, action_form_with_csrf, action_url, is_valid_action_name,
+  ActionError, ActionOutcome, ActionPayload, ActionRegistry, ActionResponse, DEFAULT_MAX_ACTION_BODY_BYTES, DEFAULT_MAX_FORM_FIELDS, DEFAULT_SERVER_ACTION_BASE_PATH, FormData,
+  SERVER_ACTION_ID_HEADER, action_form, action_form_at, action_form_with_csrf, action_url, is_valid_action_name,
 };
 #[cfg(feature = "runtime")]
 pub use error::{DeferredError, SsrError};
@@ -47,7 +47,7 @@ pub use head::{DEFAULT_MAX_HEAD_ELEMENTS, MAX_HEAD_COLLECT_DEPTH, PageInfo, Rend
 #[cfg(feature = "runtime")]
 pub use html::{
   ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, RevealOrder, ServerIsland, SuspenseListTail, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset,
-  defer_bytes, defer_payload, defer_postcard, document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module,
+  defer_bytes, defer_payload, defer_postcard, document, error_boundary, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module,
   preinit_module_with_options, preinit_script, preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw,
   server_island, style, suspense, suspense_list, title, try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_server_island, try_suspense,
   try_suspense_with_fallback, verified_chunk,

@@ -30,7 +30,7 @@ use splice::{
 #[cfg(feature = "json")]
 use splice::{import_map_tag_len, resolve_import_map, write_import_map_tag};
 use std::{borrow::Cow, pin::Pin, prelude::v1::*, time::Duration};
-use walk::{Seg, WalkBudget};
+use walk::{ErrorBoundaryDef, Seg, WalkBudget};
 
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 const REDACTED_DEFERRED_ERROR_MSG: &str = "An error occurred while rendering deferred data.";
@@ -143,6 +143,12 @@ fn validate_opt_nonce(nonce: Option<&str>) -> Result<Option<&str>, SsrError> {
   require_script_nonce(nonce, NoncePolicy::Disabled)
 }
 
+struct ErrorBoundaryState {
+  parent: Option<u64>,
+  fallback: Option<Html>,
+  tripped: bool,
+}
+
 #[derive(Default)]
 struct StreamCore {
   base_id: u64,
@@ -150,6 +156,8 @@ struct StreamCore {
   inf: InFlight,
   err_fbs: Vec<Option<Html>>,
   err_fb_islands: Vec<Option<()>>,
+  error_boundaries: Vec<Option<ErrorBoundaryState>>,
+  slot_ebs: Vec<Option<u64>>,
   defer_keys: Vec<Option<Cow<'static, str>>>,
   head_keys: HeadKeySet,
   head_slots: Vec<Option<()>>,
@@ -272,12 +280,59 @@ impl StreamCore {
       }
     }
   }
-  fn register_buffered_pending(&mut self, pend: Pend, is_head: bool, blocked_slots: &[u64], slot_scanners: Vec<(u64, Box<Html5Scanner>)>) {
+  fn register_error_boundaries(&mut self, ebs: Vec<ErrorBoundaryDef>) {
+    for eb in ebs {
+      if let Ok(idx) = slot_index(eb.id, self.base_id) {
+        slot_set(&mut self.error_boundaries, idx, ErrorBoundaryState { parent: eb.parent, fallback: Some(eb.fallback), tripped: false });
+      }
+    }
+  }
+  fn register_slot_ebs(&mut self, pairs: Vec<(u64, u64)>) {
+    for (slot_id, eb_id) in pairs {
+      if let Ok(idx) = slot_index(slot_id, self.base_id) {
+        slot_set(&mut self.slot_ebs, idx, eb_id);
+      }
+    }
+  }
+  fn slot_eb(&self, id: u64) -> Option<u64> {
+    slot_index(id, self.base_id).ok().and_then(|idx| self.slot_ebs.get(idx).copied().flatten())
+  }
+  fn is_eb_tripped(&self, mut eb_id: Option<u64>) -> bool {
+    while let Some(id) = eb_id {
+      let Some(st) = slot_index(id, self.base_id).ok().and_then(|idx| self.error_boundaries.get(idx).and_then(Option::as_ref)) else {
+        break;
+      };
+      if st.tripped {
+        return true;
+      }
+      eb_id = st.parent;
+    }
+    false
+  }
+  fn trip_error_boundary(&mut self, eb_id: u64) -> Option<(u64, Option<u64>, Html)> {
+    if self.is_eb_tripped(Some(eb_id)) {
+      return None;
+    }
+    let idx = slot_index(eb_id, self.base_id).ok()?;
+    let st = self.error_boundaries.get_mut(idx)?.as_mut()?;
+    st.tripped = true;
+    let parent = st.parent;
+    let fb = st.fallback.take().unwrap_or(Html::Empty);
+    Some((eb_id, parent, fb))
+  }
+  fn take_eb_fallback(&mut self, eb_id: u64) -> Option<Html> {
+    let idx = slot_index(eb_id, self.base_id).ok()?;
+    let st = self.error_boundaries.get_mut(idx)?.as_mut()?;
+    st.tripped = true;
+    st.fallback.take()
+  }
+  fn register_buffered_pending(&mut self, pend: Pend, is_head: bool, blocked_slots: &[u64], slot_scanners: Vec<(u64, Box<Html5Scanner>)>, error_boundaries: Vec<ErrorBoundaryDef>) {
     if is_head {
       self.mark_head_slots(&pend.0);
     }
     self.mark_blocked_defer_slots(blocked_slots);
     self.record_slot_scanners(slot_scanners);
+    self.register_error_boundaries(error_boundaries);
     self.nid = pend.1;
     self.spawn(pend.0, None);
   }

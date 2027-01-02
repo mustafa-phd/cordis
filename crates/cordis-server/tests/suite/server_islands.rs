@@ -483,3 +483,56 @@ async fn live_http_server_islands_enforce_aead_tag_aad_expiry_key_rotation_get_c
 
   dispose(&ctx2).await;
 }
+
+#[tokio::test]
+async fn server_islands_enforce_rfc6454_scheme_and_proxy_aware_origin() {
+  use cordis_server::middleware::forwarded::TrustProxyConfig;
+  use std::net::IpAddr;
+
+  let mut reg = ServerIslandRegistry::new();
+  reg.register("ping", |(): (), _| async move { Ok(h("p").text("pong")) }).unwrap();
+
+  let ctx = Context::new();
+  let cfg = ServerConfig { trust_proxy: TrustProxyConfig::Ranges(vec!["loopback".into()]), ..Default::default() };
+  let srv = Server::new_in_memory(&ctx, cfg).unwrap();
+  let _route = srv.mount_server_islands(&ctx, reg).unwrap();
+
+  // 1. HTTP request with https:// Origin must be rejected (403).
+  let r_mismatch = srv.inject(Request::post("/_server-islands/ping").with_headers(island_post_headers()).with_header("host", "app.example").with_header("origin", "https://app.example")).await;
+  assert_eq!(r_mismatch.status, 403);
+
+  // 2. HTTPS request with matching https:// Origin succeeds (200).
+  let r_tls_ok =
+    srv.inject(Request::post("/_server-islands/ping").with_tls(true).with_headers(island_post_headers()).with_header("host", "app.example").with_header("origin", "https://app.example")).await;
+  assert_eq!(r_tls_ok.status, 200);
+
+  // 3. Trusted proxy X-Forwarded-Proto + X-Forwarded-Host governs same-origin comparison.
+  let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+  let r_proxy_ok = srv
+    .inject(
+      Request::post("/_server-islands/ping")
+        .with_remote_ip(loopback)
+        .with_headers(island_post_headers())
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "public.example")
+        .with_header("origin", "https://public.example"),
+    )
+    .await;
+  assert_eq!(r_proxy_ok.status, 200);
+
+  let r_proxy_bad = srv
+    .inject(
+      Request::post("/_server-islands/ping")
+        .with_remote_ip(loopback)
+        .with_headers(island_post_headers())
+        .with_header("host", "internal.local:8080")
+        .with_header("x-forwarded-proto", "https")
+        .with_header("x-forwarded-host", "public.example")
+        .with_header("origin", "http://public.example"),
+    )
+    .await;
+  assert_eq!(r_proxy_bad.status, 403);
+
+  dispose(&ctx).await;
+}

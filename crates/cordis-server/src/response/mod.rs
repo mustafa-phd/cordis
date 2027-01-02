@@ -381,8 +381,7 @@ impl Response {
     Ok(EarlyHintsReservation { slot: &self.slot, block_bytes, active: true })
   }
 
-  /// Validates, records, and immediately flushes an RFC 8297 HTTP `103 Early Hints` interim response block.
-  pub fn write_early_hints<I, K, V>(&self, headers: I) -> Res<&Self>
+  fn prepare_early_hints<I, K, V>(&self, headers: I) -> Res<Option<(Headers, EarlyHintsReservation<'_>)>>
   where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
@@ -390,27 +389,36 @@ impl Response {
   {
     ensure!(!self.is_finalized(), ServerError::internal("cannot write early hints after response is finalized"));
     let Some((block, block_bytes)) = build_early_hints_block(headers)? else {
-      return Ok(self);
+      return Ok(None);
     };
     let reservation = self.reserve_early_hints(block_bytes)?;
-    let delivered = {
-      #[cfg(not(target_arch = "wasm32"))]
-      {
-        match self.slot.early_hints_sink.as_ref() {
-          Some(sink) => sink.flush(&block)?,
-          None => true,
-        }
-      }
-      #[cfg(target_arch = "wasm32")]
-      {
-        true
-      }
-    };
+    Ok(Some((block, reservation)))
+  }
+
+  #[inline]
+  fn finish_early_hints(reservation: EarlyHintsReservation<'_>, block: Headers, delivered: bool) {
     if delivered {
       reservation.commit(block);
     } else {
       reservation.rollback();
     }
+  }
+
+  /// Validates, records, and immediately flushes an RFC 8297 HTTP `103 Early Hints` interim response block.
+  pub fn write_early_hints<I, K, V>(&self, headers: I) -> Res<&Self>
+  where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+  {
+    let Some((block, reservation)) = self.prepare_early_hints(headers)? else {
+      return Ok(self);
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let delivered = self.slot.early_hints_sink.as_ref().map_or(Ok(true), |sink| sink.flush(&block))?;
+    #[cfg(target_arch = "wasm32")]
+    let delivered = true;
+    Self::finish_early_hints(reservation, block, delivered);
     Ok(self)
   }
 
@@ -421,29 +429,17 @@ impl Response {
     K: AsRef<str>,
     V: AsRef<str>,
   {
-    ensure!(!self.is_finalized(), ServerError::internal("cannot write early hints after response is finalized"));
-    let Some((block, block_bytes)) = build_early_hints_block(headers)? else {
+    let Some((block, reservation)) = self.prepare_early_hints(headers)? else {
       return Ok(self);
     };
-    let reservation = self.reserve_early_hints(block_bytes)?;
-    let delivered = {
-      #[cfg(not(target_arch = "wasm32"))]
-      {
-        match self.slot.early_hints_sink.as_ref() {
-          Some(sink) => sink.flush_async(&block).await?,
-          None => true,
-        }
-      }
-      #[cfg(target_arch = "wasm32")]
-      {
-        true
-      }
+    #[cfg(not(target_arch = "wasm32"))]
+    let delivered = match self.slot.early_hints_sink.as_ref() {
+      Some(sink) => sink.flush_async(&block).await?,
+      None => true,
     };
-    if delivered {
-      reservation.commit(block);
-    } else {
-      reservation.rollback();
-    }
+    #[cfg(target_arch = "wasm32")]
+    let delivered = true;
+    Self::finish_early_hints(reservation, block, delivered);
     Ok(self)
   }
 

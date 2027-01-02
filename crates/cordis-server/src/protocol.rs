@@ -85,6 +85,58 @@ fn ct_eq_opt_bytes(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
     _ => false,
   }
 }
+/// Per-hostname SNI TLS certificate and private key configuration.
+#[derive(Clone, Default, Eq, Serialize, Deserialize)]
+pub struct SniCertConfig {
+  /// Exact DNS hostname (e.g. `"api.example.com"`) or single-label wildcard (e.g. `"*.example.com"`).
+  pub server_name: String,
+  #[serde(default)]
+  pub cert_chain_pem: Option<Vec<u8>>,
+  #[serde(default)]
+  pub private_key_pem: Option<Vec<u8>>,
+  #[serde(default)]
+  pub cert_chain_der: Vec<Vec<u8>>,
+  #[serde(default)]
+  pub private_key_der: Option<Vec<u8>>,
+}
+impl PartialEq for SniCertConfig {
+  fn eq(&self, other: &Self) -> bool {
+    let Self { server_name, cert_chain_pem, private_key_pem, cert_chain_der, private_key_der } = self;
+    *server_name == other.server_name
+      && *cert_chain_pem == other.cert_chain_pem
+      && ct_eq_opt_bytes(private_key_pem.as_deref(), other.private_key_pem.as_deref())
+      && *cert_chain_der == other.cert_chain_der
+      && ct_eq_opt_bytes(private_key_der.as_deref(), other.private_key_der.as_deref())
+  }
+}
+impl std::fmt::Debug for SniCertConfig {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SniCertConfig")
+      .field("server_name", &self.server_name)
+      .field("cert_chain_pem", &self.cert_chain_pem.as_ref().map(Vec::len))
+      .field("private_key_pem", &self.private_key_pem.as_ref().map(|_| "[REDACTED]"))
+      .field("cert_chain_der", &self.cert_chain_der.len())
+      .field("private_key_der", &self.private_key_der.as_ref().map(|_| "[REDACTED]"))
+      .finish()
+  }
+}
+impl_zeroize_on_drop!(SniCertConfig, |s| {
+  if let Some(ref mut k) = s.private_key_pem {
+    k.zeroize();
+  }
+  if let Some(ref mut k) = s.private_key_der {
+    k.zeroize();
+  }
+});
+impl SniCertConfig {
+  pub fn from_pem(server_name: impl Into<String>, c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self { server_name: server_name.into(), cert_chain_pem: Some(c.into()), private_key_pem: Some(k.into()), cert_chain_der: Vec::new(), private_key_der: None }
+  }
+  pub fn from_der(server_name: impl Into<String>, c: Vec<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
+    Self { server_name: server_name.into(), cert_chain_pem: None, private_key_pem: None, cert_chain_der: c, private_key_der: Some(k.into()) }
+  }
+}
+
 #[derive(Clone, Default, Eq, Serialize, Deserialize)]
 pub struct ServerTlsConfig {
   #[serde(default)]
@@ -95,6 +147,8 @@ pub struct ServerTlsConfig {
   pub cert_chain_der: Vec<Vec<u8>>,
   #[serde(default)]
   pub private_key_der: Option<Vec<u8>>,
+  #[serde(default)]
+  pub sni_certs: Vec<SniCertConfig>,
   #[serde(default)]
   pub client_ca_pem: Vec<Vec<u8>>,
   #[serde(default)]
@@ -112,12 +166,25 @@ pub struct ServerTlsConfig {
 }
 impl PartialEq for ServerTlsConfig {
   fn eq(&self, other: &Self) -> bool {
-    let Self { cert_chain_pem, private_key_pem, cert_chain_der, private_key_der, client_ca_pem, client_ca_der, require_client_cert, alpn_protocols, require_pq_kex, min_tls_version, max_tls_version } =
-      self;
+    let Self {
+      cert_chain_pem,
+      private_key_pem,
+      cert_chain_der,
+      private_key_der,
+      sni_certs,
+      client_ca_pem,
+      client_ca_der,
+      require_client_cert,
+      alpn_protocols,
+      require_pq_kex,
+      min_tls_version,
+      max_tls_version,
+    } = self;
     *cert_chain_pem == other.cert_chain_pem
       && ct_eq_opt_bytes(private_key_pem.as_deref(), other.private_key_pem.as_deref())
       && *cert_chain_der == other.cert_chain_der
       && ct_eq_opt_bytes(private_key_der.as_deref(), other.private_key_der.as_deref())
+      && *sni_certs == other.sni_certs
       && *client_ca_pem == other.client_ca_pem
       && *client_ca_der == other.client_ca_der
       && *require_client_cert == other.require_client_cert
@@ -134,6 +201,7 @@ impl std::fmt::Debug for ServerTlsConfig {
       .field("private_key_pem", &self.private_key_pem.as_ref().map(|_| "[REDACTED]"))
       .field("cert_chain_der", &self.cert_chain_der.len())
       .field("private_key_der", &self.private_key_der.as_ref().map(|_| "[REDACTED]"))
+      .field("sni_certs", &self.sni_certs)
       .field("client_ca_pem", &self.client_ca_pem.len())
       .field("client_ca_der", &self.client_ca_der.len())
       .field("require_client_cert", &self.require_client_cert)
@@ -151,6 +219,9 @@ impl_zeroize_on_drop!(ServerTlsConfig, |s| {
   if let Some(ref mut k) = s.private_key_der {
     k.zeroize();
   }
+  for c in &mut s.sni_certs {
+    c.zeroize();
+  }
 });
 impl ServerTlsConfig {
   pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
@@ -162,6 +233,10 @@ impl ServerTlsConfig {
     let mut cfg = Self::default();
     (cfg.cert_chain_der, cfg.private_key_der) = (c, Some(k.into()));
     cfg
+  }
+  pub fn with_sni_cert(mut self, cert: SniCertConfig) -> Self {
+    self.sni_certs.push(cert);
+    self
   }
   pub fn validate_version_bounds(&self) -> Result<(), ServerError> {
     TlsVersion::validate_bounds(self.min_tls_version, self.max_tls_version, self.require_pq_kex).map_err(ServerError::internal)
