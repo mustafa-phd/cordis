@@ -577,4 +577,5 @@ macro_rules! schema_mutators {
 }
 
 mod builders;
+mod json_schema;
 pub use builders::{ArrayBuilder, ObjectBuilder, TupleBuilder};

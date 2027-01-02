@@ -597,3 +597,94 @@ fn run_unique_items_benchmarks() {
   let strip_v = ConfigValue::object(strip_entries);
   b!(ok "compiled_resolve_strip_obj_16", 50_000, strip_c.resolve(black_box(&strip_v)));
 }
+
+#[test]
+#[ignore]
+fn run_cow_benchmarks() {
+  macro_rules! b {
+    (ok $name:expr, $n:expr, $e:expr) => {
+      bench($name, $n, || {
+        black_box($e).unwrap();
+      });
+    };
+  }
+
+  // 1. Array of 200 objects where every item has a default injected (tests array COW pre-cloning waste)
+  let arr_def_c = SchemaType::array(make_obj_schema(8, true)).build().compile();
+  let arr_def_v = ConfigValue::Array((0..200).map(|_| make_obj_val(8, true)).collect());
+  b!(ok "cow_resolve_arr_200_all_defs", 1_000, arr_def_c.resolve(black_box(&arr_def_v)));
+  b!(ok "cow_resolve_cow_arr_200_all_defs", 1_000, arr_def_c.resolve_cow(black_box(&arr_def_v)));
+  bench("cow_resolve_owned_arr_200_all_defs", 1_000, || {
+    let v = arr_def_v.clone();
+    black_box(arr_def_c.resolve_owned(black_box(v))).unwrap();
+  });
+
+  // 2. Array of 64 heavy objects where only 1 item mutates (unchanged sibling cloning test)
+  let full_obj_8 = make_obj_schema(8, true).resolve(&make_obj_val(8, true)).unwrap();
+  let mut arr_one_items: Vec<ConfigValue> = (0..64).map(|_| full_obj_8.clone()).collect();
+  arr_one_items[0] = make_obj_val(8, true);
+  let arr_one_v = ConfigValue::Array(arr_one_items);
+  b!(ok "cow_resolve_arr_64_one_mut", 5_000, arr_def_c.resolve(black_box(&arr_one_v)));
+  bench("cow_resolve_owned_arr_64_one_mut", 5_000, || {
+    let v = arr_one_v.clone();
+    black_box(arr_def_c.resolve_owned(black_box(v))).unwrap();
+  });
+
+  // 3. Nested object with 12 unchanged siblings + 1 child (present vs missing default)
+  let nested_c = SchemaType::object()
+    .required_field("child", SchemaType::object().required_field("a", SchemaType::integer()).field_with_default("b", SchemaType::integer(), ConfigValue::Int(2)).build())
+    .required_field("k01", SchemaType::string())
+    .required_field("k02", SchemaType::string())
+    .required_field("k03", SchemaType::string())
+    .required_field("k04", SchemaType::string())
+    .required_field("k05", SchemaType::string())
+    .required_field("k06", SchemaType::string())
+    .required_field("k07", SchemaType::string())
+    .required_field("k08", SchemaType::string())
+    .required_field("k09", SchemaType::string())
+    .required_field("k10", SchemaType::string())
+    .required_field("k11", SchemaType::string())
+    .required_field("k12", SchemaType::string())
+    .build()
+    .compile();
+  let mut entries_present: Vec<(String, ConfigValue)> = (1..=12).map(|i| (format!("k{i:02}"), ConfigValue::String(format!("payload_value_string_{i:02}")))).collect();
+  entries_present.insert(0, ("child".into(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Int(2))])));
+  let nested_present_v = ConfigValue::object(entries_present);
+  b!(ok "cow_resolve_cow_nested_13_unchanged", 100_000, nested_c.resolve_cow(black_box(&nested_present_v)));
+
+  let mut entries_missing: Vec<(String, ConfigValue)> = (1..=12).map(|i| (format!("k{i:02}"), ConfigValue::String(format!("payload_value_string_{i:02}")))).collect();
+  entries_missing.insert(0, ("child".into(), ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])));
+  let nested_missing_v = ConfigValue::object(entries_missing);
+  b!(ok "cow_resolve_nested_13_child_mut", 50_000, nested_c.resolve(black_box(&nested_missing_v)));
+  bench("cow_resolve_owned_nested_13_child_mut", 50_000, || {
+    let v = ConfigValue::object(nested_missing_v.as_object().unwrap().to_vec());
+    black_box(nested_c.resolve_owned(black_box(v))).unwrap();
+  });
+
+  // 4. Map (dict) of 32 string entries where 1 entry needs trim
+  let map_c = SchemaType::map(SchemaType::string().trim()).compile();
+  let mut map_entries: Vec<(String, ConfigValue)> = (0..32).map(|i| (format!("entry_{i:02}"), ConfigValue::String(format!("clean_value_{i:02}")))).collect();
+  map_entries[0].1 = ConfigValue::String("  trimmed_value  ".into());
+  let map_v = ConfigValue::object(map_entries);
+  b!(ok "cow_resolve_map_32_one_trim", 20_000, map_c.resolve(black_box(&map_v)));
+  bench("cow_resolve_owned_map_32_one_trim", 20_000, || {
+    let v = ConfigValue::object(map_v.as_object().unwrap().to_vec());
+    black_box(map_c.resolve_owned(black_box(v))).unwrap();
+  });
+
+  // 5. Strip object of 16 fields + 4 extra fields
+  let mut strip_b = SchemaType::object().strip();
+  for i in 0..16 {
+    strip_b = strip_b.required_field(&format!("f{i:02}"), SchemaType::string());
+  }
+  let strip_c = strip_b.build().compile();
+  let mut strip_entries: Vec<(String, ConfigValue)> = (0..16).map(|i| (format!("f{i:02}"), ConfigValue::String(format!("val_{i:02}")))).collect();
+  for i in 0..4 {
+    strip_entries.push((format!("extra_{i:02}"), ConfigValue::Int(i)));
+  }
+  let strip_v = ConfigValue::object(strip_entries);
+  bench("cow_resolve_owned_strip_obj_16", 20_000, || {
+    let v = ConfigValue::object(strip_v.as_object().unwrap().to_vec());
+    black_box(strip_c.resolve_owned(black_box(v))).unwrap();
+  });
+}
