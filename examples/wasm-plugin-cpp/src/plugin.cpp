@@ -283,11 +283,50 @@ bool decode_wire_config_greeting(
     return offset == len;
 }
 
+/*
+ * Under the Component Model C ABI (wit-bindgen), exported functions take
+ * ownership of pointer-bearing arguments and must release them before
+ * returning. The host unit-test stub (`STUB_PLUGIN_H`) passes borrowed
+ * stack/static buffers and omits `plugin_list_u8_free`.
+ */
+struct OwnedPluginString {
+    plugin_string_t *value;
+
+    explicit OwnedPluginString(plugin_string_t *v) : value(v) {}
+    OwnedPluginString(const OwnedPluginString &) = delete;
+    OwnedPluginString &operator=(const OwnedPluginString &) = delete;
+
+    ~OwnedPluginString() {
+#ifndef STUB_PLUGIN_H
+        if (value != nullptr) {
+            plugin_string_free(value);
+        }
+#endif
+    }
+};
+
+struct OwnedPluginListU8 {
+    plugin_list_u8_t *value;
+
+    explicit OwnedPluginListU8(plugin_list_u8_t *v) : value(v) {}
+    OwnedPluginListU8(const OwnedPluginListU8 &) = delete;
+    OwnedPluginListU8 &operator=(const OwnedPluginListU8 &) = delete;
+
+    ~OwnedPluginListU8() {
+#ifndef STUB_PLUGIN_H
+        if (value != nullptr) {
+            plugin_list_u8_free(value);
+        }
+#endif
+    }
+};
+
 }  // namespace
 
 extern "C" {
 
 bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
+    OwnedPluginListU8 config_guard(config);
     g_greeting = "Hello";
     if (config->len > 0) {
         std::string_view entry_greeting;
@@ -318,8 +357,8 @@ bool exports_cordis_plugin_guest_on_event(
     plugin_list_u8_t *payload,
     plugin_string_t *err
 ) {
-    (void)topic;
-    (void)payload;
+    OwnedPluginString topic_guard(topic);
+    OwnedPluginListU8 payload_guard(payload);
     (void)err;
     return true;
 }
@@ -331,6 +370,10 @@ bool exports_cordis_plugin_guest_on_call(
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
+    OwnedPluginString service_guard(service);
+    OwnedPluginString method_guard(method);
+    OwnedPluginListU8 payload_guard(payload);
+
     std::string_view svc_name(reinterpret_cast<const char *>(service->ptr), service->len);
     if (svc_name != "example") {
         plugin_string_dup(err, "unknown service");
