@@ -186,7 +186,7 @@ fn json_schema_2020_12_booleans_primitives_numbers_strings_and_meta() {
 
 #[test]
 fn json_schema_2020_12_objects_arrays_tuples_combinators_and_conditionals() {
-  // Object with properties, required (including unlisted required key), default, additionalProperties, dependentRequired, dependentSchemas
+  // Object with properties, required, default, additionalProperties: false, dependentRequired
   let obj_s = SchemaType::from_json_schema_str(
     r#"{
       "type": "object",
@@ -195,16 +195,29 @@ fn json_schema_2020_12_objects_arrays_tuples_combinators_and_conditionals() {
         "tls": { "type": "boolean" },
         "cert": { "type": "string" }
       },
-      "required": ["host", "extra_req"],
+      "required": ["host"],
       "additionalProperties": false,
       "dependentRequired": { "tls": ["cert"] }
     }"#,
   )
   .unwrap();
-  let resolved = obj_s.resolve(&ConfigValue::object(vec![("extra_req".into(), ConfigValue::Bool(true))])).unwrap();
+  let resolved = obj_s.resolve(&ConfigValue::object(vec![])).unwrap();
   assert_eq!(resolved.get("host"), Some(&ConfigValue::String("127.0.0.1".into())));
-  assert!(obj_s.validate(&ConfigValue::object(vec![("host".into(), "a".into()), ("extra_req".into(), ConfigValue::Null), ("tls".into(), ConfigValue::Bool(true))])).is_err());
-  assert!(obj_s.validate(&ConfigValue::object(vec![("host".into(), "a".into()), ("extra_req".into(), ConfigValue::Null), ("unknown".into(), ConfigValue::Int(1))])).is_err());
+  assert!(obj_s.validate(&ConfigValue::object(vec![("host".into(), "a".into()), ("tls".into(), ConfigValue::Bool(true))])).is_err());
+  assert!(obj_s.validate(&ConfigValue::object(vec![("host".into(), "a".into()), ("unknown".into(), ConfigValue::Int(1))])).is_err());
+
+  // Unlisted required key with additionalProperties: false is unsatisfiable per JSON Schema 2020-12 §10.3.2.3
+  let closed_unlisted = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "object",
+      "properties": { "host": { "type": "string", "default": "127.0.0.1" } },
+      "required": ["host", "extra_req"],
+      "additionalProperties": false
+    }"#,
+  )
+  .unwrap();
+  let err = closed_unlisted.resolve(&ConfigValue::object(vec![("extra_req".into(), ConfigValue::Bool(true))])).unwrap_err();
+  assert_eq!(err.code, SchemaErrorCode::UnknownField);
 
   // Default additionalProperties in JSON Schema 2020-12 is Open (true)
   let open_obj = SchemaType::from_json_schema_str(r#"{"type": "object", "properties": {"a": {"type": "integer"}}}"#).unwrap();
@@ -493,4 +506,401 @@ fn json_schema_2020_12_untyped_single_and_multi_type_keywords() {
   assert!(explicit_multi.validate(&ConfigValue::Null).is_err());
   assert!(explicit_multi.validate(&ConfigValue::Array(vec![])).is_err());
   assert!(explicit_multi.validate(&ConfigValue::object(vec![])).is_err());
+}
+
+#[test]
+fn json_schema_2020_12_strict_keywords_unknown_formats_and_i64_precision() {
+  // Unsupported Draft 2020-12 / legacy validation keywords must fail closed with InvalidSchema
+  let unsupported = [
+    r#"{"type": "string", "pattern": "^[a-z]+$"}"#, r#"{"type": "object", "patternProperties": {"^S_": {"type": "string"}}}"#, r#"{"type": "object", "propertyNames": {"minLength": 2}}"#,
+    r#"{"type": "object", "unevaluatedProperties": false}"#, r#"{"type": "array", "unevaluatedItems": false}"#, r#"{"type": "array", "prefixItems": [{"type": "string"}], "additionalItems": false}"#,
+    r#"{"type": "object", "dependencies": {"a": ["b"]}}"#, r##"{"$dynamicRef": "#meta"}"##, r#"{"$dynamicAnchor": "meta", "type": "string"}"#, r##"{"$recursiveRef": "#"}"##,
+    r#"{"$recursiveAnchor": true}"#, r#"{"type": "string", "contentEncoding": "base64"}"#, r#"{"type": "string", "contentMediaType": "application/json"}"#,
+    r#"{"type": "string", "contentSchema": {"type": "object"}}"#,
+  ];
+  for raw in unsupported {
+    let err = SchemaType::from_json_schema_str(raw).expect_err(raw);
+    assert_eq!(err.code, SchemaErrorCode::InvalidSchema, "expected InvalidSchema for {raw}, got {err:?}");
+    assert!(err.message.contains("unsupported JSON Schema keyword"), "unexpected message for {raw}: {err}");
+  }
+
+  // Unrecognized format names must fail closed with InvalidSchema
+  for fmt in ["unknown-format", "regex", "relative-json-pointer", "idn-email", ""] {
+    let raw = format!(r#"{{"type": "string", "format": "{fmt}"}}"#);
+    let err = SchemaType::from_json_schema_str(&raw).expect_err(&raw);
+    assert_eq!(err.code, SchemaErrorCode::InvalidSchema, "expected InvalidSchema for format {fmt:?}, got {err:?}");
+    assert!(err.message.contains("unsupported JSON Schema format"), "unexpected message for format {fmt:?}: {err}");
+  }
+
+  // Large i64 precision (> 2^53) preserved by serde_json without f64 rounding
+  let big_schema = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "integer",
+      "minimum": 9007199254740993,
+      "maximum": 9223372036854775807
+    }"#,
+  )
+  .unwrap();
+  assert!(big_schema.validate(&ConfigValue::Int(9_007_199_254_740_993)).is_ok());
+  assert!(big_schema.validate(&ConfigValue::Int(i64::MAX)).is_ok());
+  assert_eq!(big_schema.validate(&ConfigValue::Int(9_007_199_254_740_992)).unwrap_err().code, SchemaErrorCode::Minimum);
+
+  let min_i64_schema = SchemaType::from_json_schema_str(r#"{"const": -9223372036854775808}"#).unwrap();
+  assert!(min_i64_schema.validate(&ConfigValue::Int(i64::MIN)).is_ok());
+  assert_eq!(min_i64_schema.validate(&ConfigValue::Int(i64::MIN + 1)).unwrap_err().code, SchemaErrorCode::ConstMismatch);
+
+  // Overflowing float literal rejected as NonFiniteNumber
+  let non_finite = SchemaType::from_json_schema_str(r#"{"minimum": 1e400}"#).unwrap_err();
+  assert_eq!(non_finite.code, SchemaErrorCode::NonFiniteNumber);
+}
+
+#[test]
+fn json_schema_2020_12_unlisted_required_keys_with_additional_properties() {
+  // 1. additionalProperties: false -> unlisted required key rejected with UnknownField
+  let closed = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "object",
+      "properties": { "a": { "type": "integer" } },
+      "required": ["a", "b"],
+      "additionalProperties": false
+    }"#,
+  )
+  .unwrap();
+  assert_eq!(closed.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Int(2))])).unwrap_err().code, SchemaErrorCode::UnknownField);
+  assert_eq!(closed.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))])).unwrap_err().code, SchemaErrorCode::MissingRequired);
+
+  // 2. Typed additionalProperties -> unlisted required key must be present AND match additionalProperties schema
+  let typed_extra = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "object",
+      "properties": { "name": { "type": "string" } },
+      "required": ["name", "count"],
+      "additionalProperties": { "type": "integer", "minimum": 1 }
+    }"#,
+  )
+  .unwrap();
+  assert!(typed_extra.validate(&ConfigValue::object(vec![("name".into(), "x".into()), ("count".into(), ConfigValue::Int(5))])).is_ok());
+  assert_eq!(typed_extra.validate(&ConfigValue::object(vec![("name".into(), "x".into()), ("count".into(), "not-an-int".into())])).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+  assert_eq!(typed_extra.validate(&ConfigValue::object(vec![("name".into(), "x".into()), ("count".into(), ConfigValue::Int(0))])).unwrap_err().code, SchemaErrorCode::Minimum);
+  assert_eq!(typed_extra.validate(&ConfigValue::object(vec![("name".into(), "x".into())])).unwrap_err().code, SchemaErrorCode::MissingRequired);
+
+  // 3. Open additionalProperties (default / true) -> unlisted required key accepts any value
+  let open = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "object",
+      "properties": { "name": { "type": "string" } },
+      "required": ["name", "meta"],
+      "additionalProperties": true
+    }"#,
+  )
+  .unwrap();
+  assert!(open.validate(&ConfigValue::object(vec![("name".into(), "x".into()), ("meta".into(), ConfigValue::Bool(true))])).is_ok());
+  assert_eq!(open.validate(&ConfigValue::object(vec![("name".into(), "x".into())])).unwrap_err().code, SchemaErrorCode::MissingRequired);
+}
+
+#[test]
+fn json_schema_2020_12_defs_vs_definitions_and_no_lexical_shadowing() {
+  // $defs and definitions with the same key name must remain distinct
+  let distinct = SchemaType::from_json_schema_str(
+    r##"{
+      "$defs": { "x": { "type": "string" } },
+      "definitions": { "x": { "type": "integer" } },
+      "type": "object",
+      "properties": {
+        "from_defs": { "$ref": "#/$defs/x" },
+        "from_definitions": { "$ref": "#/definitions/x" }
+      },
+      "required": ["from_defs", "from_definitions"]
+    }"##,
+  )
+  .unwrap();
+  assert!(distinct.validate(&ConfigValue::object(vec![("from_defs".into(), "hi".into()), ("from_definitions".into(), ConfigValue::Int(7))])).is_ok());
+  assert_eq!(
+    distinct.validate(&ConfigValue::object(vec![("from_defs".into(), ConfigValue::Int(1)), ("from_definitions".into(), ConfigValue::Int(7))])).unwrap_err().code,
+    SchemaErrorCode::TypeMismatch
+  );
+  assert_eq!(distinct.validate(&ConfigValue::object(vec![("from_defs".into(), "hi".into()), ("from_definitions".into(), "bad".into())])).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+
+  // Nested $defs/item must NOT lexically shadow document-root #/$defs/item
+  let no_shadow = SchemaType::from_json_schema_str(
+    r##"{
+      "$defs": {
+        "item": { "type": "integer" }
+      },
+      "type": "object",
+      "properties": {
+        "nested": {
+          "$defs": {
+            "item": { "type": "string" }
+          },
+          "type": "object",
+          "properties": {
+            "root_ref": { "$ref": "#/$defs/item" },
+            "local_ref": { "$ref": "#/properties/nested/$defs/item" }
+          },
+          "required": ["root_ref", "local_ref"]
+        }
+      },
+      "required": ["nested"]
+    }"##,
+  )
+  .unwrap();
+  let good = ConfigValue::object(vec![("nested".into(), ConfigValue::object(vec![("root_ref".into(), ConfigValue::Int(42)), ("local_ref".into(), "ok".into())]))]);
+  assert!(no_shadow.validate(&good).is_ok());
+  let swapped = ConfigValue::object(vec![("nested".into(), ConfigValue::object(vec![("root_ref".into(), "wrong".into()), ("local_ref".into(), "ok".into())]))]);
+  assert_eq!(no_shadow.validate(&swapped).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+}
+
+#[test]
+fn json_schema_2020_12_pointers_rfc6901_and_plain_name_anchors() {
+  // 1. Root self-reference "#" (recursive linked list)
+  let root_self = SchemaType::from_json_schema_str(
+    r##"{
+      "type": "object",
+      "properties": {
+        "val": { "type": "integer" },
+        "next": { "$ref": "#" }
+      },
+      "required": ["val"],
+      "additionalProperties": false
+    }"##,
+  )
+  .unwrap();
+  let list_ok = ConfigValue::object(vec![("val".into(), ConfigValue::Int(1)), ("next".into(), ConfigValue::object(vec![("val".into(), ConfigValue::Int(2))]))]);
+  assert!(root_self.validate(&list_ok).is_ok());
+  let list_bad = ConfigValue::object(vec![("val".into(), ConfigValue::Int(1)), ("next".into(), ConfigValue::object(vec![("val".into(), "bad".into())]))]);
+  assert_eq!(root_self.validate(&list_bad).unwrap_err().code, SchemaErrorCode::TypeMismatch);
+
+  // 2. Nested JSON Pointers with RFC 6901 ~0/~1 unescaping, percent-decoding, and array indices
+  let ptr_schema = SchemaType::from_json_schema_str(
+    r##"{
+      "$defs": {
+        "a/b": {
+          "properties": {
+            "c~d": { "type": "string", "minLength": 2 },
+            "with space": { "type": "integer", "minimum": 10 }
+          }
+        }
+      },
+      "anyOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "s": { "$ref": "#/$defs/a~1b/properties/c~0d" },
+            "n": { "$ref": "#/$defs/a~1b/properties/with%20space" },
+            "b": { "$ref": "#/anyOf/0" }
+          },
+          "required": ["s", "n", "b"]
+        }
+      ]
+    }"##,
+  )
+  .unwrap();
+  let ptr_ok = ConfigValue::object(vec![("s".into(), "hi".into()), ("n".into(), ConfigValue::Int(12)), ("b".into(), ConfigValue::Bool(true))]);
+  assert!(ptr_schema.validate(&ptr_ok).is_ok());
+  let ptr_bad = ConfigValue::object(vec![("s".into(), "x".into()), ("n".into(), ConfigValue::Int(12)), ("b".into(), ConfigValue::Bool(true))]);
+  assert!(ptr_schema.validate(&ptr_bad).is_err());
+
+  // 3. Plain-name $anchor on root and nested subschemas (plus $anchor inside default/const ignored)
+  let anchor_schema = SchemaType::from_json_schema_str(
+    r##"{
+      "$anchor": "rootNode",
+      "$defs": {
+        "leaf": {
+          "$anchor": "my_leaf-1.0",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "type": "object",
+      "properties": {
+        "leaf": { "$ref": "#my_leaf-1.0", "default": 5 },
+        "child": { "$ref": "#rootNode" },
+        "data": {
+          "default": { "$anchor": "not_a_schema_anchor" }
+        }
+      },
+      "required": ["leaf"]
+    }"##,
+  )
+  .unwrap();
+  let resolved = anchor_schema.resolve(&ConfigValue::object(vec![])).unwrap();
+  assert_eq!(resolved.get("leaf"), Some(&ConfigValue::Int(5)));
+  assert!(anchor_schema.validate(&ConfigValue::object(vec![("leaf".into(), ConfigValue::Int(1)), ("child".into(), ConfigValue::object(vec![("leaf".into(), ConfigValue::Int(2))])),])).is_ok());
+  assert_eq!(
+    anchor_schema.validate(&ConfigValue::object(vec![("leaf".into(), ConfigValue::Int(1)), ("child".into(), ConfigValue::object(vec![("leaf".into(), ConfigValue::Int(-1))])),])).unwrap_err().code,
+    SchemaErrorCode::Minimum
+  );
+
+  // Unresolved, invalid, and duplicate $anchor rejection
+  assert_eq!(SchemaType::from_json_schema_str(r##"{"$ref": "#missingAnchor"}"##).unwrap_err().code, SchemaErrorCode::UnresolvedRef);
+  assert_eq!(SchemaType::from_json_schema_str(r#"{"$anchor": "1startsWithDigit"}"#).unwrap_err().code, SchemaErrorCode::InvalidSchema);
+  assert_eq!(
+    SchemaType::from_json_schema_str(
+      r#"{
+        "$defs": {
+          "a": { "$anchor": "dup", "type": "string" },
+          "b": { "$anchor": "dup", "type": "integer" }
+        }
+      }"#
+    )
+    .unwrap_err()
+    .code,
+    SchemaErrorCode::InvalidSchema
+  );
+}
+
+#[test]
+fn json_schema_2020_12_unguarded_cycles_in_dependent_schemas_cross_scope_and_anchors() {
+  // 1. Unguarded cycle via dependentSchemas
+  let dep_cycle = SchemaType::from_json_schema_str(
+    r##"{
+      "$defs": {
+        "loop": {
+          "type": "object",
+          "dependentSchemas": {
+            "trigger": { "$ref": "#/$defs/loop" }
+          }
+        }
+      },
+      "$ref": "#/$defs/loop"
+    }"##,
+  )
+  .unwrap_err();
+  assert_eq!(dep_cycle.code, SchemaErrorCode::InvalidSchema);
+  assert!(dep_cycle.message.contains("unguarded"), "got: {dep_cycle}");
+
+  // 2. Cross-scope $ref cycle (#/$defs/a -> #/properties/b -> #/$defs/a)
+  let cross_cycle = SchemaType::from_json_schema_str(
+    r##"{
+      "$defs": {
+        "a": { "$ref": "#/properties/b" }
+      },
+      "properties": {
+        "b": { "$ref": "#/$defs/a" }
+      },
+      "$ref": "#/$defs/a"
+    }"##,
+  )
+  .unwrap_err();
+  assert_eq!(cross_cycle.code, SchemaErrorCode::InvalidSchema);
+  assert!(cross_cycle.message.contains("unguarded"), "got: {cross_cycle}");
+
+  // 3. Direct root "#" unguarded cycle
+  let root_cycle = SchemaType::from_json_schema_str(r##"{"$ref": "#"}"##).unwrap_err();
+  assert_eq!(root_cycle.code, SchemaErrorCode::InvalidSchema);
+  assert!(root_cycle.message.contains("unguarded"), "got: {root_cycle}");
+
+  // 4. Plain-name $anchor unguarded cycle
+  let anchor_cycle = SchemaType::from_json_schema_str(r##"{"$anchor": "selfLoop", "allOf": [{"$ref": "#selfLoop"}]}"##).unwrap_err();
+  assert_eq!(anchor_cycle.code, SchemaErrorCode::InvalidSchema);
+  assert!(anchor_cycle.message.contains("unguarded"), "got: {anchor_cycle}");
+}
+
+#[test]
+fn owned_eval_in_place_parity_and_pointer_preservation_for_combinators_and_deps() {
+  // Helper asserting exact parity across resolve, resolve_cow, resolve_owned, and compiled variants
+  let check_parity = |schema: &SchemaType, val: &ConfigValue| {
+    let compiled = schema.compile();
+    let r_bor = schema.resolve(val);
+    let r_cow = schema.resolve_cow(val).map(Cow::into_owned);
+    let r_own = schema.resolve_owned(val.clone());
+    let c_bor = compiled.resolve(val);
+    let c_own = compiled.resolve_owned(val.clone());
+    assert_eq!(r_cow, r_bor, "resolve_cow mismatch");
+    assert_eq!(r_own, r_bor, "resolve_owned mismatch");
+    assert_eq!(c_bor, r_bor, "compiled.resolve mismatch");
+    assert_eq!(c_own, r_bor, "compiled.resolve_owned mismatch");
+  };
+
+  // 1. AllOf with default injection + string trim + unchanged sibling pointer preservation
+  let all_of_schema = SchemaType::all_of(vec![
+    SchemaType::object().required_field("keep", SchemaType::string()).required_field("trimmed", SchemaType::string().trim()).lenient().build(),
+    SchemaType::object().field_with_default("injected", SchemaType::integer(), ConfigValue::Int(99)).lenient().build(),
+  ]);
+  let mut keep_val = ConfigValue::String("unchanged-payload-value-for-pointer-check".into());
+  let keep_ptr = keep_val.as_str().unwrap().as_ptr();
+  let input = ConfigValue::object(vec![("keep".into(), keep_val.clone()), ("trimmed".into(), "  hi  ".into())]);
+  check_parity(&all_of_schema, &input);
+  let owned_in = ConfigValue::object(vec![("keep".into(), std::mem::replace(&mut keep_val, ConfigValue::Null)), ("trimmed".into(), "  hi  ".into())]);
+  let resolved = all_of_schema.resolve_owned(owned_in).unwrap();
+  assert_eq!(resolved.get("keep").unwrap().as_str().unwrap().as_ptr(), keep_ptr, "AllOf resolve_owned should preserve unchanged sibling String pointer");
+  assert_eq!(resolved.get("trimmed"), Some(&ConfigValue::String("hi".into())));
+  assert_eq!(resolved.get("injected"), Some(&ConfigValue::Int(99)));
+
+  // 2. Conditional (then and else branches) with in-place mutation
+  let cond_schema = SchemaType::conditional(
+    SchemaType::object().required_field("mode", SchemaType::one_of(["strict"])).lenient().build(),
+    Some(SchemaType::object().field_with_default("retries", SchemaType::integer(), ConfigValue::Int(0)).lenient().build()),
+    Some(SchemaType::object().field_with_default("retries", SchemaType::integer(), ConfigValue::Int(3)).lenient().build()),
+  );
+  let cond_then = ConfigValue::object(vec![("mode".into(), "strict".into()), ("payload".into(), "preserve-me-then".into())]);
+  let cond_else = ConfigValue::object(vec![("mode".into(), "relaxed".into()), ("payload".into(), "preserve-me-else".into())]);
+  check_parity(&cond_schema, &cond_then);
+  check_parity(&cond_schema, &cond_else);
+  let then_ptr = cond_then.get("payload").unwrap().as_str().unwrap().as_ptr();
+  let then_res = cond_schema.resolve_owned(cond_then).unwrap();
+  assert_eq!(then_res.get("payload").unwrap().as_str().unwrap().as_ptr(), then_ptr, "Conditional then branch should mutate in place");
+  assert_eq!(then_res.get("retries"), Some(&ConfigValue::Int(0)));
+
+  // 3. Non-discriminated unique-by-kind Union (object vs string vs integer)
+  let kind_union = SchemaType::union(vec![
+    SchemaType::string().trim(),
+    SchemaType::integer_range(Some(0), Some(100)),
+    SchemaType::object().required_field("big", SchemaType::string()).field_with_default("flag", SchemaType::boolean(), ConfigValue::Bool(true)).build(),
+  ]);
+  for v in [ConfigValue::String("  padded  ".into()), ConfigValue::Int(42), ConfigValue::object(vec![("big".into(), "keep-union-ptr".into())]), ConfigValue::Bool(false)] {
+    check_parity(&kind_union, &v);
+  }
+  let union_obj = ConfigValue::object(vec![("big".into(), "keep-union-ptr".into())]);
+  let union_ptr = union_obj.get("big").unwrap().as_str().unwrap().as_ptr();
+  let union_res = kind_union.resolve_owned(union_obj).unwrap();
+  assert_eq!(union_res.get("big").unwrap().as_str().unwrap().as_ptr(), union_ptr, "unique-by-kind Union should mutate in place");
+  assert_eq!(union_res.get("flag"), Some(&ConfigValue::Bool(true)));
+
+  // 4. Coerce and Fallback
+  let coerce_int = SchemaType::integer_range(Some(1), Some(100)).coerce();
+  for v in [ConfigValue::String("42".into()), ConfigValue::Int(7), ConfigValue::String("bad".into())] {
+    check_parity(&coerce_int, &v);
+  }
+  let fallback_obj = SchemaType::object()
+    .required_field("keep", SchemaType::string())
+    .field_with_default("d", SchemaType::integer(), ConfigValue::Int(1))
+    .build()
+    .fallback(ConfigValue::object(vec![("keep".into(), "default".into()), ("d".into(), ConfigValue::Int(0))]));
+  check_parity(&fallback_obj, &ConfigValue::object(vec![("keep".into(), "ok".into())]));
+  check_parity(&fallback_obj, &ConfigValue::Int(123));
+  let fb_in = ConfigValue::object(vec![("keep".into(), "fallback-keep-ptr".into())]);
+  let fb_ptr = fb_in.get("keep").unwrap().as_str().unwrap().as_ptr();
+  let fb_res = fallback_obj.resolve_owned(fb_in).unwrap();
+  assert_eq!(fb_res.get("keep").unwrap().as_str().unwrap().as_ptr(), fb_ptr, "Fallback inner success should mutate in place");
+
+  // 5. Object with dependentSchemas
+  let dep_obj = SchemaType::from_json_schema_str(
+    r#"{
+      "type": "object",
+      "properties": {
+        "keep": { "type": "string" },
+        "tls": { "type": "boolean" }
+      },
+      "dependentSchemas": {
+        "tls": {
+          "type": "object",
+          "properties": {
+            "port": { "type": "integer", "default": 443 }
+          },
+          "required": ["port"]
+        }
+      }
+    }"#,
+  )
+  .unwrap();
+  let dep_in = ConfigValue::object(vec![("keep".into(), "dep-keep-ptr".into()), ("tls".into(), ConfigValue::Bool(true))]);
+  check_parity(&dep_obj, &dep_in);
+  check_parity(&dep_obj, &ConfigValue::object(vec![("keep".into(), "no-tls".into())]));
+  let dep_ptr = dep_in.get("keep").unwrap().as_str().unwrap().as_ptr();
+  let dep_res = dep_obj.resolve_owned(dep_in).unwrap();
+  assert_eq!(dep_res.get("keep").unwrap().as_str().unwrap().as_ptr(), dep_ptr, "Object with dependentSchemas should mutate in place");
+  assert_eq!(dep_res.get("port"), Some(&ConfigValue::Int(443)));
 }

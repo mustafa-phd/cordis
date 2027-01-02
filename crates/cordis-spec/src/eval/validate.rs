@@ -208,9 +208,6 @@ impl CompiledSchema {
   #[inline(never)]
   fn check_contains<const SILENT: bool>(&self, cidx: u32, arr: &[ConfigValue], d: usize, steps: &mut usize) -> Result<(), EvalErr> {
     let (cnode, min, max) = self.tuple_contains[cidx as usize];
-    if min > max {
-      return Err(EvalErr::Fatal(FatalKind::InvalidContains(cidx)));
-    }
     if min == 0 && max == usize::MAX {
       return Ok(());
     }
@@ -383,11 +380,11 @@ impl CompiledSchema {
       check_depth(d)?;
       return match (self.nodes[node as usize], val) {
         (CompiledNode::Any, _) | (CompiledNode::Null, V::Null) | (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(M::default()),
-        (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None), NO_IDX).map(|()| M::default()),
-        (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize], ix).map(|()| M::default()),
+        (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
+        (CompiledNode::Integer(ix), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, self.integers[ix as usize]).map(|()| M::default()),
         (CompiledNode::Number(nx), V::Int(_) | V::Float(_)) => {
           let num = self.numbers[nx as usize];
-          check_f64::<SILENT>(val, nx, (num.min, num.max, num.flags), num.mult, (num.mult != NO_IDX).then(|| self.mults[num.mult as usize])).map(|()| M::default())
+          check_f64::<SILENT>(val, (num.min, num.max, num.flags), (num.mult != NO_IDX).then(|| self.mults[num.mult as usize])).map(|()| M::default())
         }
         (n @ (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_)), V::String(s)) => self.check_str_node::<SILENT>(n, s).map(|()| M::default()),
         (CompiledNode::StringRule(ri), V::String(s)) => self.eval_str_rule::<SILENT, M>(ri, s),
@@ -609,15 +606,16 @@ impl CompiledSchema {
       };
     }
   }
-  pub(super) fn eval_node_owned(&self, mut node: u32, val: &mut ConfigValue, mut d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+  pub(super) fn eval_node_owned<const SILENT: bool>(&self, mut node: u32, val: &mut ConfigValue, mut d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
     use ConfigValue as V;
+    let mut mutated = false;
     loop {
       if (self.node_flags[node as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
-        return self.eval_val::<false>(node, val, d, steps);
+        return self.eval_val::<SILENT>(node, val, d, steps).map(|()| mutated);
       }
       check_depth(d)?;
       return match (self.nodes[node as usize], &mut *val) {
-        (CompiledNode::Optional(_), V::Null) => Ok(()),
+        (CompiledNode::Optional(_), V::Null) => Ok(mutated),
         (CompiledNode::Optional(inner) | CompiledNode::Ref(inner), _) => {
           matches!(self.nodes[node as usize], CompiledNode::Ref(_)).then(|| consume_step(steps)).transpose()?;
           (node, d) = (inner, d + 1);
@@ -625,81 +623,170 @@ impl CompiledSchema {
         }
         (CompiledNode::StringRule(ri), v @ V::String(_)) => {
           if let V::String(s) = v
-            && let Some(new_v) = self.eval_str_rule::<false, Option<ConfigValue>>(ri, s)?
+            && let Some(new_v) = self.eval_str_rule::<SILENT, Option<ConfigValue>>(ri, s)?
           {
             *v = new_v;
+            mutated = true;
           }
-          Ok(())
+          Ok(mutated)
         }
         (CompiledNode::Tuple(tid), V::Array(arr)) => {
           let tuple = self.tuples[tid as usize];
-          check_len::<false>(arr.len(), tuple.min_items, tuple.max_items, true)?;
+          check_len::<SILENT>(arr.len(), tuple.min_items, tuple.max_items, true)?;
           let ps = self.variant_slice(tuple.prefix);
           let head = if tuple.rest != NO_IDX { arr.len() } else { arr.len().min(ps.len()) };
           if head > 0 {
             consume_steps(steps, head)?;
             for (i, item) in arr[..head].iter_mut().enumerate() {
               let n = ps.get(i).map_or(tuple.rest, |&(n, _)| n);
-              self.eval_node_owned(n, item, d + 1, steps).map_err(|e| err_idx::<false>(e, i))?;
+              mutated |= self.eval_node_owned::<SILENT>(n, item, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, i))?;
             }
           }
-          tuple.unique_items.then(|| check_unique::<false>(arr, d, steps)).transpose()?;
+          tuple.unique_items.then(|| check_unique::<SILENT>(arr, d, steps)).transpose()?;
           if tuple.contains != NO_IDX {
-            self.check_contains::<false>(tuple.contains, arr, d, steps)?;
+            self.check_contains::<SILENT>(tuple.contains, arr, d, steps)?;
           }
-          Ok(())
+          Ok(mutated)
         }
         (CompiledNode::Object(oid, _), v @ V::Object(_)) => {
           let obj = &self.objects[oid as usize];
-          let use_owned = obj.dep_schemas.0 == obj.dep_schemas.1 && matches!(v, V::Object(e) if e.is_unique());
-          if use_owned {
-            let V::Object(entries) = v else { unreachable!() };
-            self.eval_object_owned(obj, entries, d, steps)
-          } else if let Some(next) = self.eval_node::<false, Option<ConfigValue>>(node, v, d, steps)? {
+          if matches!(v, V::Object(e) if e.is_unique()) {
+            self.eval_object_owned::<SILENT>(obj, v, d, steps).map(|c| mutated || c)
+          } else if let Some(next) = self.eval_node::<SILENT, Option<ConfigValue>>(node, v, d, steps)? {
             *v = next;
-            Ok(())
+            Ok(true)
           } else {
-            Ok(())
+            Ok(mutated)
           }
         }
         (CompiledNode::Pipe(pid), v) => {
           let (from, to) = self.pipes[pid as usize];
-          self.eval_node_owned(from, v, d + 1, steps)?;
+          mutated |= self.eval_node_owned::<SILENT>(from, v, d + 1, steps)?;
           (node, d) = (to, d + 1);
           continue;
         }
         (CompiledNode::Refine(rid), v) => {
           let r = self.refines[rid as usize];
-          self.eval_node_owned(r.inner, v, d + 1, steps)?;
+          mutated |= self.eval_node_owned::<SILENT>(r.inner, v, d + 1, steps)?;
           for hook in &self.refine_fns[r.funcs.0 as usize..r.funcs.1 as usize] {
             consume_step(steps)?;
             match &hook.0 {
-              SchemaHook::Refine(f) => run_refine_hook::<false>(f.as_ref(), v)?,
+              SchemaHook::Refine(f) => run_refine_hook::<SILENT>(f.as_ref(), v)?,
               SchemaHook::Transform(f) => {
                 let mut ctx = RefinementContext::default();
                 let input = std::mem::replace(v, V::Null);
                 let res = f(input, &mut ctx);
                 if let Some((rel_path, msg)) = ctx.into_issue() {
-                  return Err(err_custom::<false>(rel_path, msg));
+                  return Err(err_custom::<SILENT>(rel_path, msg));
                 }
-                *v = res.ok_or_else(|| err_custom::<false>(Vec::new(), "transform failed".to_owned()))?;
+                *v = res.ok_or_else(|| err_custom::<SILENT>(Vec::new(), "transform failed".to_owned()))?;
+                mutated = true;
               }
             }
           }
-          Ok(())
+          Ok(mutated)
         }
-        (CompiledNode::Union(uid), v) if self.unions[uid as usize].discriminated => {
+        (CompiledNode::Union(uid), v) => self.eval_union_owned::<SILENT>(uid, v, d, steps).map(|c| mutated || c),
+        (CompiledNode::AllOf(vspan), v) => {
+          consume_step(steps)?;
+          self.eval_all_of_owned::<SILENT>(vspan, v, d, steps).map(|c| mutated || c)
+        }
+        (CompiledNode::Conditional(ci), v) => {
           consume_step(steps)?;
           check_depth(d + 1)?;
-          let (_, _, var) = self.resolve_discriminated_variant::<false>(&self.unions[uid as usize], v)?;
-          (node, d) = (var, d + 1);
-          continue;
-        }
-        (_, v) => {
-          if let Some(next) = self.eval_node::<false, Option<ConfigValue>>(node, v, d, steps)? {
-            *v = next;
+          let cond = self.conditionals[ci as usize];
+          let branch = self.pick_conditional_branch(cond, v, d + 1, steps)?;
+          if branch == NO_IDX {
+            return Ok(mutated);
           }
-          Ok(())
+          if (self.node_flags[branch as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
+            (node, d) = (branch, d + 1);
+            continue;
+          }
+          if self.eval_node_owned::<SILENT>(branch, v, d + 1, steps)? {
+            mutated = true;
+            consume_step(steps)?;
+            let new_branch = self.pick_conditional_branch(cond, v, d + 1, steps)?;
+            if new_branch != branch && new_branch != NO_IDX {
+              if (self.node_flags[new_branch as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
+                self.eval_val::<SILENT>(new_branch, v, d + 1, steps)?;
+              } else if self.eval_node_owned::<SILENT>(new_branch, v, d + 1, steps)? {
+                consume_step(steps)?;
+                let final_branch = self.pick_conditional_branch(cond, v, d + 1, steps)?;
+                if final_branch != new_branch && final_branch != NO_IDX {
+                  self.reval_node::<SILENT>(final_branch, v, d + 1, steps)?;
+                }
+              }
+            }
+          }
+          Ok(mutated)
+        }
+        (CompiledNode::Fallback(fi), v) => {
+          consume_step(steps)?;
+          let (inner, ref fb) = self.fallbacks[fi as usize];
+          match self.eval_node_owned::<true>(inner, v, d + 1, steps) {
+            Ok(c) => Ok(mutated || c),
+            Err(e) if e.is_fatal() => Err(e),
+            Err(_) => {
+              *v = fb.clone();
+              Ok(true)
+            }
+          }
+        }
+        (CompiledNode::Coerce(inner), v) => match (self.nodes[inner as usize], &mut *v) {
+          (CompiledNode::Boolean, V::Bool(_)) => Ok(mutated),
+          (CompiledNode::Boolean, V::String(s)) => match coerce_bool_str(s) {
+            Some(b) => {
+              *v = V::Bool(b);
+              Ok(true)
+            }
+            None => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to boolean"))),
+          },
+          (CompiledNode::Integer32(..) | CompiledNode::Integer(_) | CompiledNode::Number(_), V::Int(_) | V::Float(_)) => self.eval_val::<SILENT>(inner, v, d, steps).map(|()| mutated),
+          (CompiledNode::Integer32(..) | CompiledNode::Integer(_), V::String(s)) => match s.trim().parse::<i64>() {
+            Ok(i) => {
+              let coerced = V::Int(i);
+              self.eval_val::<SILENT>(inner, &coerced, d, steps)?;
+              *v = coerced;
+              Ok(true)
+            }
+            Err(_) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to integer"))),
+          },
+          (CompiledNode::Number(_), V::String(s)) => match s.trim().parse::<f64>() {
+            Ok(f) if f.is_finite() => {
+              let coerced = V::Float(f);
+              self.eval_val::<SILENT>(inner, &coerced, d, steps)?;
+              *v = coerced;
+              Ok(true)
+            }
+            Ok(f) => Err(err_non_finite::<SILENT>(f)),
+            Err(_) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to number"))),
+          },
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::String(_)) => {
+            node = inner;
+            continue;
+          }
+          (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::Bool(_) | V::Int(_) | V::Float(_)) => {
+            let mut coerced = V::String(match *v {
+              V::Bool(b) => if b { "true" } else { "false" }.to_owned(),
+              V::Int(i) => i.to_string(),
+              V::Float(f) if f.is_finite() => f.to_string(),
+              V::Float(f) => return Err(err_non_finite::<SILENT>(f)),
+              _ => String::new(),
+            });
+            self.eval_node_owned::<SILENT>(inner, &mut coerced, d, steps)?;
+            *v = coerced;
+            Ok(true)
+          }
+          (_, got) => Err(err_type::<SILENT>(self.node_names[node as usize], got)),
+        },
+        (_, v) => {
+          if let Some(next) = self.eval_node::<SILENT, Option<ConfigValue>>(node, v, d, steps)? {
+            *v = next;
+            Ok(true)
+          } else {
+            Ok(mutated)
+          }
         }
       };
     }

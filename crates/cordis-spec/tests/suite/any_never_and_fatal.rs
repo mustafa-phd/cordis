@@ -61,8 +61,57 @@ fn invalid_schema_parameters_propagate_fatally_through_combinators() {
 
   assert_invalid_schema(&SchemaType::not(bad_int.clone()), &ConfigValue::Int(4), "Not(bad_int)");
   assert_invalid_schema(&SchemaType::union(vec![bad_int.clone(), SchemaType::string()]), &ConfigValue::Int(4), "Union(bad_int, string)");
-  assert_invalid_schema(&SchemaType::one_of_schemas(vec![bad_float, SchemaType::string()]), &ConfigValue::Float(1.0), "OneOf(bad_float, string)");
+  assert_invalid_schema(&SchemaType::one_of_schemas(vec![bad_float.clone(), SchemaType::string()]), &ConfigValue::Float(1.0), "OneOf(bad_float, string)");
   assert_invalid_schema(&SchemaType::conditional(bad_int.clone(), Some(SchemaType::string()), Some(SchemaType::any())), &ConfigValue::Int(4), "Conditional(bad_int, ..)");
-  assert_invalid_schema(&bad_int.fallback(ConfigValue::Int(0)), &ConfigValue::Int(4), "Fallback(bad_int, ..)");
-  assert_invalid_schema(&SchemaType::not(bad_tuple), &ConfigValue::Array(vec![ConfigValue::String("a".into())]), "Not(bad_tuple)");
+  assert_invalid_schema(&bad_int.clone().fallback(ConfigValue::Int(0)), &ConfigValue::Int(4), "Fallback(bad_int, ..)");
+  assert_invalid_schema(&SchemaType::not(bad_tuple.clone()), &ConfigValue::Array(vec![ConfigValue::String("a".into())]), "Not(bad_tuple)");
+
+  // Fatal InvalidSchema must NEVER be masked by non-fatal type/bound/length mismatches
+  let bad_int_bounded = SchemaType::integer_range(Some(10), Some(20)).multiple_of_i64(-2);
+  let bad_float_mult = SchemaType::number_range(Some(0.0), Some(10.0)).multiple_of_f64(0.0);
+  let bad_float_excl_nan = SchemaType::number_exclusive_range(None, Some(f64::NAN));
+  let bad_array = SchemaType::array(SchemaType::integer()).min_items(3).contains(SchemaType::integer()).min_contains(4).max_contains(1).build();
+
+  let fatal_schemas = [
+    ("bad_int_bounded", bad_int_bounded),
+    ("bad_float_nan", bad_float),
+    ("bad_float_excl_nan", bad_float_excl_nan),
+    ("bad_float_mult", bad_float_mult),
+    ("bad_array", bad_array),
+    ("bad_tuple", bad_tuple),
+  ];
+  let masking_inputs = [
+    ConfigValue::Null,
+    ConfigValue::Bool(true),
+    ConfigValue::String("wrong-type".into()),
+    ConfigValue::Int(-999),
+    ConfigValue::Float(f64::NAN),
+    ConfigValue::Array(vec![]),
+    ConfigValue::Object(ConfigObject::default()),
+  ];
+
+  for (name, bad) in fatal_schemas {
+    let wrapped = [
+      (format!("direct({name})"), bad.clone()),
+      (format!("Not({name})"), SchemaType::not(bad.clone())),
+      (format!("Union({name}, any)"), SchemaType::union(vec![bad.clone(), SchemaType::any()])),
+      (format!("OneOf({name}, any)"), SchemaType::one_of_schemas(vec![bad.clone(), SchemaType::any()])),
+      (format!("Conditional({name})"), SchemaType::conditional(bad.clone(), Some(SchemaType::any()), Some(SchemaType::any()))),
+      (format!("Fallback({name})"), bad.clone().fallback(ConfigValue::Int(0))),
+      (format!("Coerce({name})"), bad.clone().coerce()),
+    ];
+    for (label, schema) in wrapped {
+      let compiled = schema.compile();
+      for input in &masking_inputs {
+        let v_err = schema.validate(input).expect_err(&label);
+        assert_eq!(v_err.code, SchemaErrorCode::InvalidSchema, "{label} validate({input:?}): {v_err:?}");
+        let r_err = schema.resolve(input).expect_err(&label);
+        assert_eq!(r_err.code, SchemaErrorCode::InvalidSchema, "{label} resolve({input:?}): {r_err:?}");
+        let c_err = compiled.validate(input).expect_err(&label);
+        assert_eq!(c_err.code, SchemaErrorCode::InvalidSchema, "{label} compiled.validate({input:?}): {c_err:?}");
+        let o_err = compiled.resolve_owned(input.clone()).expect_err(&label);
+        assert_eq!(o_err.code, SchemaErrorCode::InvalidSchema, "{label} resolve_owned({input:?}): {o_err:?}");
+      }
+    }
+  }
 }
