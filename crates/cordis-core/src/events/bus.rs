@@ -1,4 +1,9 @@
-use super::{store::*, trace::TraceOutput, types::*, wildcard::*};
+use super::{
+  store::*,
+  trace::{TraceOutput, TracerState},
+  types::*,
+  wildcard::*,
+};
 use crate::{
   context::Context,
   utils::{AggregateError, CachePadded, CoreError, DropGuard, FastMap, IdPath, hash_str_const, lock::lock},
@@ -58,16 +63,15 @@ pub(crate) struct EventBus {
   pub(super) wild_counts: [CachePadded<AtomicUsize>; 2],
   pub(super) wild_locks: [Mutex<()>; 2],
   pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
-  pub(super) wild_cache_mask: AtomicU64,
+  pub(super) wild_cache_mask: CachePadded<AtomicU64>,
   pub(super) meta_counts: [CachePadded<AtomicUsize>; 2],
   pub(super) internal_counts: [CachePadded<AtomicUsize>; 5],
-  pub(crate) live_hooks: CachePadded<AtomicUsize>,
-  pub(super) max_listeners: AtomicUsize,
+  pub(super) max_listeners: CachePadded<AtomicUsize>,
   pub(super) max_listeners_gen: AtomicU64,
   pub(super) max_listeners_hook: ArcSwapOption<MaxListenersHook>,
   pub(super) listener_observer: ArcSwapOption<ListenerObserverHook>,
   pub(super) root_error_reporter: OnceLock<RootErrorReporter>,
-  pub(super) observer_active: AtomicBool,
+  pub(super) observer_active: CachePadded<AtomicBool>,
   pub(super) trace_active: CachePadded<AtomicBool>,
   pub(super) trace_state: Mutex<TracerState>,
   pub(super) shards: [EventShard; EVENT_SHARDS],
@@ -78,16 +82,15 @@ impl Default for EventBus {
       wild_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
       wild_locks: [Mutex::new(()), Mutex::new(())],
       wildcards: OnceLock::new(),
-      wild_cache_mask: AtomicU64::new(0),
+      wild_cache_mask: CachePadded(AtomicU64::new(0)),
       meta_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
       internal_counts: std::array::from_fn(|_| CachePadded(AtomicUsize::new(0))),
-      live_hooks: CachePadded(AtomicUsize::new(0)),
-      max_listeners: AtomicUsize::new(0),
+      max_listeners: CachePadded(AtomicUsize::new(0)),
       max_listeners_gen: AtomicU64::new(1),
       max_listeners_hook: ArcSwapOption::empty(),
       listener_observer: ArcSwapOption::empty(),
       root_error_reporter: OnceLock::new(),
-      observer_active: AtomicBool::new(false),
+      observer_active: CachePadded(AtomicBool::new(false)),
       trace_active: CachePadded(AtomicBool::new(false)),
       trace_state: Mutex::default(),
       shards: std::array::from_fn(|_| EventShard::new()),
@@ -113,11 +116,21 @@ impl EventBus {
       let nh = const { hash_str_const(E::NAME) };
       if s.wild_counts[0].load(Ordering::Acquire) == 0 { s.shard_hashed(nh).load_topic_snap(E::NAME).map(|sn| Arc::clone(&sn.entries)) } else { s.merged_entries_hashed_for(nh, E::NAME, true) }
     };
-    visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.live_hooks.load(Ordering::Acquire) != 0 && (s.shards.iter().any(|sh| sh.visit_topics(&mut f)) || (s.has_wild_for(false) && s.wildcards_opt().is_some_and(|w| w.visit_all(f)))) };
+    visit_buckets[F: FnMut(&str, &[Arc<HookEntry>]) -> bool](f: F) -> bool => |s| { let mut f = f; s.shards.iter().any(|sh| sh.live_hooks.load(Ordering::Acquire) != 0 && sh.visit_topics(&mut f)) || (s.has_wild_for(false) && s.wildcards_opt().is_some_and(|w| w.visit_all(f))) };
     set_listener_observer(hook: Option<Arc<ListenerObserverHook>>) -> () => |s| { let (st, has_obs) = (lock(&s.trace_state), hook.is_some()); s.listener_observer.store(hook); s.observer_active.store(has_obs, Ordering::Release); s.set_shards_bit(TRACE_ACTIVE_BIT, st.active() || has_obs); };
     set_tracing(enabled: bool) -> () => |s| { let mut st = lock(&s.trace_state); let was = st.active(); st.manual_enabled = enabled; (was != st.active()).then(|| s.sync_trace_flag(st.active())); };
     remove_entry(entry: &HookEntry, already_bumped: bool) -> () => |s| match &entry.slot { HookSlot::Exact(nh, name, prio) => _ = s.shard_hashed(*nh).remove_items(&[(name, *prio, entry)], already_bumped), HookSlot::Wildcard(wk, prio) => _ = s.wildcards_opt().map(|w| w.remove_items(&[(wk.as_ref(), *prio, entry)])) };
-    has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| { let mut hit = false; if s.live_hooks.load(Ordering::Acquire) != 0 { s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit }); } hit };
+    has_any_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, sync_only: bool, caller_fiber: Option<&IdPath>) -> bool => |s| {
+      let mut hit = false;
+      if s.shard_hashed(nh).live_hooks.load(Ordering::Acquire) != 0 || s.has_wild_for(sync_only) {
+        s.visit_named(nh, name, sync_only, |es| { hit = es.iter().any(|h| (!sync_only || h.handler.wild_bits() != 2) && h.is_eligible(scope) && h.visible_to(caller_fiber)); hit });
+      }
+      hit
+    };
+    has_exact_for_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> bool => |s| {
+      let sh = s.shard_hashed(nh);
+      sh.live_hooks.load(Ordering::Acquire) != 0 && sh.load_topic_snap(name).is_some_and(|sn| sn.entries.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)))
+    };
     count_hashed(nh: u64, name: &str, scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> usize => |s| { let mut n = 0; s.visit_named(nh, name, false, |es| { n += es.iter().filter(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)).count(); false }); n };
     event_names(scope: Option<&Scope>, caller_fiber: Option<&IdPath>) -> Vec<String> => |s| { let mut names = Vec::new(); s.visit_buckets(|name, es| { if es.iter().any(|h| h.is_eligible(scope) && h.visible_to(caller_fiber)) { names.push(name.to_owned()); } false }); names.sort_unstable(); names.dedup(); names };
     merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| { let si = Self::shard_idx(name_hash); match s.shards[si].load_topic_snap(name) { Some(snap) => (s.has_wild_for(sync_only).then(|| s.wildcards_opt()).flatten().and_then(|w| snap.load_wild_merged(name, w, sync_only, &s.wild_cache_mask, si))).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.has_wild_for(sync_only).then(|| s.wildcards_opt().and_then(|w| w.lookup_resolved(name_hash, name, sync_only, |h| h.map(|c| Arc::clone(&c.entries))))).flatten() } };
@@ -164,11 +177,15 @@ impl EventBus {
       Some(4)
     }
   }
+  #[inline]
+  pub(super) fn has_any_live_hooks(&self) -> bool {
+    self.wild_counts[0].load(Ordering::Acquire) != 0 || self.wild_counts[1].load(Ordering::Acquire) != 0 || self.shards.iter().any(|sh| sh.live_hooks.load(Ordering::Acquire) != 0)
+  }
   #[inline(always)]
   pub(crate) fn has_internal_targets<E: EventKey>(&self) -> bool {
     match const { Self::internal_index_const(E::NAME) } {
       Some(idx) => self.internal_counts[idx].load(Ordering::Acquire) != 0,
-      None => self.live_hooks.load(Ordering::Acquire) != 0,
+      None => self.has_any_live_hooks(),
     }
   }
   #[inline(always)]
@@ -186,23 +203,24 @@ impl EventBus {
   #[inline(always)]
   pub(super) fn delta_live(&self, entry: &HookEntry, add: bool) {
     let wild_bits = entry.handler.wild_bits();
-    _ = if add { self.live_hooks.fetch_add(1, Ordering::AcqRel) } else { self.live_hooks.fetch_sub(1, Ordering::AcqRel) };
     if (wild_bits & 1) != 0 {
       self.delta_wild_count(0, WILD_ACTIVE_BIT, add);
     }
     if (wild_bits & 2) != 0 {
       self.delta_wild_count(1, ASYNC_WILD_ACTIVE_BIT, add);
     }
-    if let HookSlot::Exact(nh, name, _) = &entry.slot
-      && entry.handler.kind() == EventListenerKind::Sync
-    {
-      if entry.payload_ty == TypeId::of::<ListenerInfo>()
-        && let Some(idx) = Self::meta_index(*nh, name)
-      {
-        _ = if add { self.meta_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.meta_counts[idx].fetch_sub(1, Ordering::AcqRel) };
-      }
-      if let Some(idx) = Self::internal_index(*nh, name) {
-        _ = if add { self.internal_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.internal_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+    if let HookSlot::Exact(nh, name, _) = &entry.slot {
+      let sh_live = &self.shard_hashed(*nh).live_hooks;
+      _ = if add { sh_live.fetch_add(1, Ordering::AcqRel) } else { sh_live.fetch_sub(1, Ordering::AcqRel) };
+      if entry.handler.kind() == EventListenerKind::Sync {
+        if entry.payload_ty == TypeId::of::<ListenerInfo>()
+          && let Some(idx) = Self::meta_index(*nh, name)
+        {
+          _ = if add { self.meta_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.meta_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+        }
+        if let Some(idx) = Self::internal_index(*nh, name) {
+          _ = if add { self.internal_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.internal_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+        }
       }
     }
   }
@@ -494,17 +512,22 @@ impl EventBus {
     }
   }
   pub(crate) fn dispose_hook(&self, entry: &HookEntry) -> bool {
-    let prev = entry.state.swap(STATE_DEAD, Ordering::AcqRel);
+    let prev = entry.state.swap(STATE_DEAD, Ordering::SeqCst);
     if prev == STATE_DEAD {
       return false;
     }
     if (prev & STATE_LIVE_BIT) != 0 {
+      let mut bumped = false;
       if let HookSlot::Exact(nh, _, _) = &entry.slot {
-        self.shard_hashed(*nh).dispose_epoch.fetch_add(1, Ordering::AcqRel);
+        let shard = self.shard_hashed(*nh);
+        if (shard.version.load(Ordering::SeqCst) & SHARD_HAS_SNAP_BIT) != 0 {
+          shard.dispose_epoch.fetch_add(1, Ordering::AcqRel);
+          bumped = true;
+        }
       }
       entry.teardown(false);
       self.delta_live(entry, false);
-      self.remove_entry(entry, true);
+      self.remove_entry(entry, bumped);
       if matches!(entry.slot, HookSlot::Wildcard(..)) {
         self.clear_wild_caches();
       }
@@ -517,7 +540,7 @@ impl EventBus {
     true
   }
   pub(super) fn remove_all_listeners(&self, name: Option<&str>, scope: &Scope, only_matching: bool, caller_fiber: Option<&IdPath>) -> usize {
-    if self.live_hooks.load(Ordering::Acquire) == 0 {
+    if !self.has_any_live_hooks() {
       return 0;
     }
     let pred = |h: &HookEntry| match caller_fiber {

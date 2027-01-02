@@ -1,7 +1,7 @@
 use super::{
   bus::{EventBus, OnceGuard},
   store::{HookEntry, HookSnap, mismatch_err, payload_needs_auth},
-  trace::{TraceAcc, TraceOutput},
+  trace::{TraceAcc, TraceOutput, TraceSpan},
   types::*,
 };
 use crate::{
@@ -193,13 +193,13 @@ struct TrackedNextFut<O> {
 impl<O> Future for TrackedNextFut<O> {
   type Output = Result<O, CoreError>;
   fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    self.poll_unwinding = true;
     if self.fut.is_none() {
       self.nf.store(true, Ordering::Release);
       if let Some(rn) = self.raw_next.take() {
         self.fut = Some(rn());
       }
     }
-    self.poll_unwinding = true;
     let Some(fut) = self.fut.as_mut() else {
       self.poll_unwinding = false;
       return std::task::Poll::Ready(Err(CoreError::custom("cascade next() polled after completion")));
@@ -417,23 +417,36 @@ impl Context {
                 let tracked: AsyncNext<E::Output> =
                   Arc::new(move || Box::pin(TrackedNextFut { nf: Arc::clone(&nf), raw_next: Some(Arc::clone(&raw_next)), fut: None, st: Arc::clone(&st_next), poll_unwinding: false }));
                 let span = TraceSpan::start(obs, e, E::NAME);
-                let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| f(Arc::clone(&payload), tracked))) {
-                  Ok(fut) => fut,
+                let mut fut = match std::panic::catch_unwind(AssertUnwindSafe(|| f(Arc::clone(&payload), tracked))) {
+                  Ok(fut) => {
+                    lock(st).unwinding_panic = None;
+                    fut
+                  }
                   Err(p) => {
                     let err = CoreError::from_panic(p, E::NAME);
                     let mut s = lock(st);
                     s.had_error = true;
+                    s.unwinding_panic = None;
                     s.called[slot_idx].1 = Some(span.finish(false, Some(err.to_string())));
                     return Some(Box::pin(ready(Err(err))));
                   }
                 };
                 let (e, st_fut) = (Arc::clone(e), Arc::clone(st));
                 Box::pin(async move {
-                  let res = match AssertUnwindSafe(fut).catch_unwind().await {
-                    Ok(res) => {
+                  let poll_res = std::future::poll_fn(|cx| match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+                    Ok(std::task::Poll::Pending) => {
                       lock(&st_fut).unwinding_panic = None;
-                      res
+                      std::task::Poll::Pending
                     }
+                    Ok(std::task::Poll::Ready(res)) => {
+                      lock(&st_fut).unwinding_panic = None;
+                      std::task::Poll::Ready(Ok(res))
+                    }
+                    Err(p) => std::task::Poll::Ready(Err(p)),
+                  })
+                  .await;
+                  let res = match poll_res {
+                    Ok(res) => res,
                     Err(p) => {
                       let fp = panic_fingerprint(&p);
                       let already = lock(&st_fut).unwinding_panic.as_ref() == Some(&fp);

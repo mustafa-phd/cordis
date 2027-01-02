@@ -1,6 +1,6 @@
 use super::{
   bus::EventBus,
-  store::{DirtyKeys, HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version, clear_keep_cap, drain_keys, pack_scope_tags},
+  store::{DirtyKeys, HookEntry, HookHandler, TopicBucket, TopicBuckets, bump_even_version, clear_keep_cap, drain_keys, is_internal_event_name, pack_scope_tags},
   types::{EVENT_SHARDS, MAX_WILD_CACHE_PER_SHARD, MAX_WILDCARD_MULTI_SEGMENTS, MAX_WILDCARD_PATTERN_BYTES, MAX_WILDCARD_SEGMENTS, ScopeTag, WILD_PREFIX_SHARDS, WildcardFn},
 };
 use crate::utils::{CachePadded, CoreError, EffectLabel, FAST_HASH_K, FastMap, HASH_GOLDEN_RATIO, SingleOrMap, hash_str_const, lock::lock};
@@ -448,7 +448,22 @@ impl WildcardRegistry {
     static CATCH_ALL_PAT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("**"));
     static SINGLE_ANY_PAT: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("*"));
     self.ensure_clean();
-    if self.catch_all.load().as_deref().is_some_and(|w| !w.0.is_empty() && f(0, &CATCH_ALL_PAT, &w.0)) {
+    let internal = is_internal_event_name(name);
+    let mut call_f = |depth: usize, pat: &Arc<str>, es: &Arc<[Arc<HookEntry>]>| -> bool {
+      if es.is_empty() {
+        return false;
+      }
+      if !internal || es.iter().all(|h| h.is_root) {
+        return f(depth, pat, es);
+      }
+      let filtered: Vec<_> = es.iter().filter(|h| h.is_root).cloned().collect();
+      if filtered.is_empty() {
+        return false;
+      }
+      let arc: Arc<[Arc<HookEntry>]> = Arc::from(filtered);
+      f(depth, pat, &arc)
+    };
+    if self.catch_all.load().as_deref().is_some_and(|w| call_f(0, &CATCH_ALL_PAT, &w.0)) {
       return;
     }
     let pat_count = self.pattern_count.load(Ordering::Acquire);
@@ -468,7 +483,7 @@ impl WildcardRegistry {
         break;
       }
     }
-    if (mask == 0 && !name.is_empty() && single.as_deref().is_some_and(|w| !w.0.is_empty() && f(1, &SINGLE_ANY_PAT, &w.0))) || pat_count == 0 || name.is_empty() {
+    if (mask == 0 && !name.is_empty() && single.as_deref().is_some_and(|w| call_f(1, &SINGLE_ANY_PAT, &w.0))) || pat_count == 0 || name.is_empty() {
       return;
     }
     drop(single);
@@ -483,11 +498,11 @@ impl WildcardRegistry {
       if !seg0.is_empty() {
         let h0 = hash_str_const(seg0);
         let si = wild_seg_shard(delim, h0);
-        if (prefix_mask & (1u64 << si)) != 0 && self.prefix_maps[si].load().as_deref().and_then(|m| m.get(seg0, h0)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+        if (prefix_mask & (1u64 << si)) != 0 && self.prefix_maps[si].load().as_deref().and_then(|m| m.get(seg0, h0)).is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut call_f)) {
           return;
         }
       }
-      if (other_mask & (1u8 << di)) != 0 && self.other_pats[di].load().as_deref().is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut f)) {
+      if (other_mask & (1u8 << di)) != 0 && self.other_pats[di].load().as_deref().is_some_and(|pats| visit_wild_pats(pats, delim, name, &mut call_f)) {
         return;
       }
     }

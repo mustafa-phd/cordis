@@ -33,13 +33,18 @@ thread_local! {
 
 #[must_use]
 pub struct ContextScopeGuard {
-  active: bool,
+  seq: Option<u64>,
   _not_send: PhantomData<*const ()>,
 }
 impl Drop for ContextScopeGuard {
   fn drop(&mut self) {
-    if self.active {
-      _ = AMBIENT_SYNC_CTX.try_with(|s| drop(s.borrow_mut().pop()));
+    if let Some(seq) = self.seq.take() {
+      _ = AMBIENT_SYNC_CTX.try_with(|s| {
+        let mut stack = s.borrow_mut();
+        if let Some(pos) = stack.iter().rposition(|(entry_seq, _)| *entry_seq == seq) {
+          stack.remove(pos);
+        }
+      });
     }
   }
 }
@@ -217,13 +222,20 @@ impl Context {
     Self { inner: Arc::new(i) }
   }
   pub fn run_in_scope<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> + use<F> {
-    let seq = NEXT_AMBIENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    AMBIENT_ASYNC_CTX.scope((seq, self.clone()), fut)
+    let ctx = self.clone();
+    async move {
+      let mut fut = std::pin::pin!(fut);
+      std::future::poll_fn(|cx| {
+        let seq = NEXT_AMBIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        AMBIENT_ASYNC_CTX.sync_scope((seq, ctx.clone()), || fut.as_mut().poll(cx))
+      })
+      .await
+    }
   }
   pub fn enter_scope(&self) -> ContextScopeGuard {
     let seq = NEXT_AMBIENT_SEQ.fetch_add(1, Ordering::Relaxed);
     let active = AMBIENT_SYNC_CTX.try_with(|s| s.borrow_mut().push((seq, self.clone()))).is_ok();
-    ContextScopeGuard { active, _not_send: PhantomData }
+    ContextScopeGuard { seq: active.then_some(seq), _not_send: PhantomData }
   }
   pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
     let _guard = self.enter_scope();
