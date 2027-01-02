@@ -90,13 +90,26 @@ pub(super) struct OciClient {
 }
 
 impl OciClient {
-  pub(super) fn new(registry: &str, insecure_http: bool, ca_cert: Option<&Path>, creds: Option<RegistryCredentials>, static_token: Option<String>) -> Result<Self, String> {
+  pub(super) async fn new_async(registry: &str, insecure_http: bool, ca_cert: Option<std::path::PathBuf>, creds: Option<RegistryCredentials>, static_token: Option<String>) -> Result<Self, String> {
+    let ca_pem = match ca_cert {
+      Some(ca_path) => Some(
+        crate::blocking(
+          move || read_bounded_bytes(&ca_path, MAX_CA_CERT_BYTES).map_err(|e| format!("failed to read CA cert `{}`: {e}", ca_path.display())),
+          |e| format!("CA cert read task failed: {e}"),
+        )
+        .await?,
+      ),
+      None => None,
+    };
+    Self::new_with_ca_pem(registry, insecure_http, ca_pem, creds, static_token)
+  }
+
+  fn new_with_ca_pem(registry: &str, insecure_http: bool, ca_pem: Option<Vec<u8>>, creds: Option<RegistryCredentials>, static_token: Option<String>) -> Result<Self, String> {
     let scheme = if insecure_http { "http" } else { "https" };
     let base_url = Url::parse(&format!("{scheme}://{registry}/")).map_err(|e| format!("invalid registry URL `{registry}`: {e}"))?;
     let host_is_loopback = is_loopback_url(&base_url);
     let mut cfg = HttpConfig::new().https_only(!insecure_http).block_private_ips(true).allow_loopback(false).redirect(RedirectMode::Manual).max_body_bytes(MAX_WASM_FILE_BYTES);
-    if let Some(ca_path) = ca_cert {
-      let pem = read_bounded_bytes(ca_path, MAX_CA_CERT_BYTES).map_err(|e| format!("failed to read CA cert `{}`: {e}", ca_path.display()))?;
+    if let Some(pem) = ca_pem {
       cfg = cfg.tls(HttpTlsConfig::new().with_custom_ca_pem(pem));
     }
     let ctx = Context::new();

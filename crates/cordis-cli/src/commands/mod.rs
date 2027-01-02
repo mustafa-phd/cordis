@@ -3,6 +3,7 @@ mod format;
 mod inspect;
 mod run_wasm;
 mod store;
+mod test_cmd;
 mod wit_schema;
 
 pub use doctor::run_doctor;
@@ -12,6 +13,7 @@ pub use format::{format_check_report, format_dependency_graph, format_doctor_rep
 pub use inspect::{InspectOutput, format_inspect_output, format_inspect_text, format_inspect_wit, run_inspect, run_inspect_output};
 pub use run_wasm::{run_wasm_command, run_wasm_command_with_io, run_wasm_command_with_shutdown};
 pub use store::run_store;
+pub use test_cmd::{PluginTestResult, PluginTestStatus, TestReport, format_test_report, run_test};
 #[cfg(feature = "json")]
 pub use wit_schema::{export_config_json_schema, export_schema_type_json_schema, run_schema_for_type};
 pub use wit_schema::{

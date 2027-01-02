@@ -66,7 +66,7 @@ fn read_password_from_stdin() -> Result<String, String> {
 
 type ResolvedAuth = (Option<RegistryCredentials>, Option<String>);
 
-fn resolve_explicit_auth(username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<Option<ResolvedAuth>, String> {
+async fn resolve_explicit_auth(username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<Option<ResolvedAuth>, String> {
   if password_stdin && token_env.is_some() {
     return Err("cannot use `--password-stdin` and `--token-env` together".to_owned());
   }
@@ -83,14 +83,14 @@ fn resolve_explicit_auth(username: Option<&str>, password_stdin: bool, token_env
   }
   if password_stdin {
     let user = username.map(str::trim).filter(|u| !u.is_empty()).ok_or_else(|| "`--password-stdin` requires a non-empty `--username <user>`".to_owned())?;
-    let pw = read_password_from_stdin()?;
+    let pw = crate::blocking(read_password_from_stdin, |e| format!("stdin password read task failed: {e}")).await?;
     return Ok(Some((Some(RegistryCredentials { username: user.to_owned(), password: pw }), None)));
   }
   Ok(None)
 }
 
 async fn resolve_auth(registry: &str, username: Option<&str>, password_stdin: bool, token_env: Option<&str>) -> Result<ResolvedAuth, String> {
-  if let Some(explicit) = resolve_explicit_auth(username, password_stdin, token_env)? {
+  if let Some(explicit) = resolve_explicit_auth(username, password_stdin, token_env).await? {
     return Ok(explicit);
   }
   if let Some(mut creds) = resolve_stored_credentials(registry, None).await? {
@@ -201,7 +201,7 @@ pub async fn run_oci_push(opts: &OciPushOptions) -> Result<OciPushOutput, String
   )
   .await?;
 
-  let client = OciClient::new(&reference.registry, opts.insecure_http, ca_path.as_deref(), creds, static_token)?;
+  let client = OciClient::new_async(&reference.registry, opts.insecure_http, ca_path, creds, static_token).await?;
   let res = async {
     let config_digest = sha256_digest(OCI_EMPTY_CONFIG_BYTES);
     let descriptors: Vec<OciDescriptor> =
@@ -257,13 +257,22 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
   let out_path = opts.out_path.as_deref().map(|p| resolve_relative_path(&base_dir, p)).unwrap_or_else(|| base_dir.join(reference.default_wasm_filename()));
   let cache_root = resolve_cache_dir(opts.cache_dir.as_deref(), &base_dir);
   let (creds, static_token) = resolve_auth(&reference.registry, opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref()).await?;
-  let trust_store = build_runtime_trust_store(&opts.trust_keys, extra_trust_keys, Some(&base_dir), None)?;
+  let trust_keys_b = opts.trust_keys.clone();
+  let extra_keys_b = extra_trust_keys.to_vec();
+  let base_dir_b = base_dir.clone();
+  let trust_store = crate::blocking(move || build_runtime_trust_store(&trust_keys_b, &extra_keys_b, Some(&base_dir_b), None), |e| format!("trust store load task failed: {e}")).await?;
   let provenance_policy =
     build_slsa_provenance_policy(opts.require_provenance, &opts.provenance_builders, &opts.provenance_build_types, opts.provenance_max_age_secs, opts.provenance_min_finished_on_unix_secs)?;
   if provenance_policy.is_some() && trust_store.is_none() {
     return Err("SLSA provenance verification requires `--trust-key` or `--trust-store`".to_owned());
   }
-  let tuf_requested = opts.require_tuf || opts.tuf_state.is_some() || opts.tuf_targets_threshold.is_some();
+  let tuf_requested = opts.require_tuf
+    || opts.tuf_state.is_some()
+    || opts.tuf_targets_threshold.is_some()
+    || opts.tuf_timestamp_path.is_some()
+    || opts.tuf_snapshot_path.is_some()
+    || opts.tuf_targets_path.is_some()
+    || opts.tuf_target_path.is_some();
   if tuf_requested && trust_store.is_none() {
     return Err("TUF freshness verification requires `--trust-key` or `--trust-store`".to_owned());
   }
@@ -274,7 +283,7 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
     return Err(format!("refusing to pull unverified OCI artifact `{}` without `--trust-key` / `--trust-store` (pass `--allow-unsigned-wasm` to allow unsigned pulls in local/dev)", opts.reference));
   }
   let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
-  let client = OciClient::new(&reference.registry, opts.insecure_http, ca_path.as_deref(), creds, static_token)?;
+  let client = OciClient::new_async(&reference.registry, opts.insecure_http, ca_path, creds, static_token).await?;
 
   let res = async {
     let (manifest_bytes, hdr_digest) = client.get_manifest(&reference.repository, reference.manifest_ref()).await?;
@@ -379,77 +388,94 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
         LayerKind::TufTargets => tuf_tgt_bytes = Some(bytes),
       }
     }
-    if let Some(ref p) = opts.tuf_timestamp_path {
-      let full = resolve_relative_path(&base_dir, p);
-      tuf_ts_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF timestamp `{}`: {e}", full.display()))?));
-    }
-    if let Some(ref p) = opts.tuf_snapshot_path {
-      let full = resolve_relative_path(&base_dir, p);
-      tuf_snap_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF snapshot `{}`: {e}", full.display()))?));
-    }
-    if let Some(ref p) = opts.tuf_targets_path {
-      let full = resolve_relative_path(&base_dir, p);
-      tuf_tgt_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF targets `{}`: {e}", full.display()))?));
-    }
-    validate_wasm_component_header(Some(&out_path), &wasm_bytes).map_err(|e| e.to_string())?;
+    let tuf_ts_path = opts.tuf_timestamp_path.clone();
+    let tuf_snap_path = opts.tuf_snapshot_path.clone();
+    let tuf_tgt_path = opts.tuf_targets_path.clone();
+    let tuf_state_opt = opts.tuf_state.clone();
+    let tuf_target_path_opt = opts.tuf_target_path.clone();
+    let tuf_targets_threshold = opts.tuf_targets_threshold;
+    let plugin_name_opt = opts.plugin_name.clone();
+    let ref_label = opts.reference.clone();
+    let ref_registry = reference.registry.clone();
+    let ref_repo = reference.repository.clone();
+    let ref_default_filename = reference.default_wasm_filename();
+    let base_dir_verify = base_dir.clone();
+    let out_path_verify = out_path.clone();
+    let cache_root_verify = cache_root.clone();
+    let (wasm_bytes, sig_bytes, sidecar_manifest_bytes, prov_bytes, tuf_ts_bytes, tuf_snap_bytes, tuf_tgt_bytes, verified, tuf_verified) = crate::blocking(
+      move || -> Result<_, String> {
+        if let Some(ref p) = tuf_ts_path {
+          let full = resolve_relative_path(&base_dir_verify, p);
+          tuf_ts_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF timestamp `{}`: {e}", full.display()))?));
+        }
+        if let Some(ref p) = tuf_snap_path {
+          let full = resolve_relative_path(&base_dir_verify, p);
+          tuf_snap_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF snapshot `{}`: {e}", full.display()))?));
+        }
+        if let Some(ref p) = tuf_tgt_path {
+          let full = resolve_relative_path(&base_dir_verify, p);
+          tuf_tgt_bytes = Some(Bytes::from(read_bounded_bytes(&full, MAX_TUF_METADATA_BYTES).map_err(|e| format!("failed to read TUF targets `{}`: {e}", full.display()))?));
+        }
+        validate_wasm_component_header(Some(&out_path_verify), &wasm_bytes).map_err(|e| e.to_string())?;
 
-    let (verified, tuf_verified) = if let Some(ref store) = trust_store {
-      let decoded_manifest = decode_optional_sidecar(Some(&oci_manifest_sidecar_path(&out_path)), sidecar_manifest_bytes.as_deref())?.map(|(_, m)| m);
-      let envelope = decode_bundle_envelope(sig_bytes.as_deref(), decoded_manifest.as_ref())
-        .map_err(|e| format!("failed to decode ML-DSA-65 signature from OCI artifact: {e}"))?
-        .ok_or_else(|| format!("OCI artifact `{}` is unsigned (missing ML-DSA-65 signature layer)", opts.reference))?;
-      let expected_name = opts
-        .plugin_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| reference.repository.rsplit('/').next().map(|leaf| leaf.strip_suffix(".wasm").unwrap_or(leaf)).filter(|s| !s.is_empty()));
-      verify_wasm_bundle_envelope(store, &out_path, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name, ManifestCheckMode::WithFallback)
-        .map_err(|e| format!("ML-DSA-65 signature verification failed for OCI artifact `{}`: {e}", opts.reference))?;
-      if let Some(ref pb) = prov_bytes {
-        let prov_json = std::str::from_utf8(pb).map_err(|e| format!("invalid SLSA provenance UTF-8 in OCI artifact `{}`: {e}", opts.reference))?;
-        let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid SLSA provenance DSSE envelope in OCI artifact `{}`: {e}", opts.reference))?;
-        let default_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
-        let active_policy = provenance_policy.as_ref().unwrap_or(&default_policy);
-        verify_wasm_slsa_provenance(store, &wasm_bytes, &prov_env, expected_name, active_policy)
-          .map_err(|e| format!("SLSA provenance verification failed for OCI artifact `{}`: {e}", opts.reference))?;
-      } else if provenance_policy.is_some() {
-        return Err(format!("OCI artifact `{}` is missing required SLSA provenance layer (`{OCI_PROVENANCE_LAYER_MEDIA_TYPE}`)", opts.reference));
-      }
-      let has_any_tuf = tuf_ts_bytes.is_some() || tuf_snap_bytes.is_some() || tuf_tgt_bytes.is_some();
-      let tuf_ok = if tuf_requested || has_any_tuf {
-        let (Some(ts), Some(snap), Some(tgt)) = (tuf_ts_bytes.as_deref(), tuf_snap_bytes.as_deref(), tuf_tgt_bytes.as_deref()) else {
-          return Err(format!("OCI artifact `{}` is missing required TUF metadata layers (timestamp, snapshot, targets)", opts.reference));
+        let (verified, tuf_verified) = if let Some(ref store) = trust_store {
+          let decoded_manifest = decode_optional_sidecar(Some(&oci_manifest_sidecar_path(&out_path_verify)), sidecar_manifest_bytes.as_deref())?.map(|(_, m)| m);
+          let envelope = decode_bundle_envelope(sig_bytes.as_deref(), decoded_manifest.as_ref())
+            .map_err(|e| format!("failed to decode ML-DSA-65 signature from OCI artifact: {e}"))?
+            .ok_or_else(|| format!("OCI artifact `{ref_label}` is unsigned (missing ML-DSA-65 signature layer)"))?;
+          let expected_name = plugin_name_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| ref_repo.rsplit('/').next().map(|leaf| leaf.strip_suffix(".wasm").unwrap_or(leaf)).filter(|s| !s.is_empty()));
+          verify_wasm_bundle_envelope(store, &out_path_verify, &wasm_bytes, &envelope, decoded_manifest.as_ref(), expected_name, ManifestCheckMode::WithFallback)
+            .map_err(|e| format!("ML-DSA-65 signature verification failed for OCI artifact `{ref_label}`: {e}"))?;
+          if let Some(ref pb) = prov_bytes {
+            let prov_json = std::str::from_utf8(pb).map_err(|e| format!("invalid SLSA provenance UTF-8 in OCI artifact `{ref_label}`: {e}"))?;
+            let prov_env = DsseEnvelope::from_json(prov_json).map_err(|e| format!("invalid SLSA provenance DSSE envelope in OCI artifact `{ref_label}`: {e}"))?;
+            let default_policy = SlsaProvenancePolicy::new().allow_any_builder().allow_any_build_type();
+            let active_policy = provenance_policy.as_ref().unwrap_or(&default_policy);
+            verify_wasm_slsa_provenance(store, &wasm_bytes, &prov_env, expected_name, active_policy).map_err(|e| format!("SLSA provenance verification failed for OCI artifact `{ref_label}`: {e}"))?;
+          } else if provenance_policy.is_some() {
+            return Err(format!("OCI artifact `{ref_label}` is missing required SLSA provenance layer (`{OCI_PROVENANCE_LAYER_MEDIA_TYPE}`)"));
+          }
+          let has_any_tuf = tuf_ts_bytes.is_some() || tuf_snap_bytes.is_some() || tuf_tgt_bytes.is_some();
+          let tuf_ok = if tuf_requested || has_any_tuf {
+            let (Some(ts), Some(snap), Some(tgt)) = (tuf_ts_bytes.as_deref(), tuf_snap_bytes.as_deref(), tuf_tgt_bytes.as_deref()) else {
+              return Err(format!("OCI artifact `{ref_label}` is missing required TUF metadata layers (timestamp, snapshot, targets)"));
+            };
+            let state_path = tuf_state_opt
+              .as_deref()
+              .map(|p| resolve_relative_path(&base_dir_verify, p))
+              .or_else(|| {
+                cache_root_verify.as_deref().map(|root| {
+                  let repo_key = cordis_integrity::blake3_hash(format!("{ref_registry}/{ref_repo}").as_bytes()).to_hex();
+                  root.join("tuf").join(format!("{repo_key}.state.postcard"))
+                })
+              })
+              .ok_or_else(|| {
+                "TUF rollback protection requires a persistent state path: pass `--tuf-state <path>`, `--cache-dir <dir>`, or set `CORDIS_CACHE_DIR` / `XDG_CACHE_HOME` / `HOME`".to_owned()
+              })?;
+            let target_path = tuf_target_path_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or(ref_default_filename);
+            let bundle = TufMetadataBundle::new(ts.to_vec(), snap.to_vec(), tgt.to_vec());
+            let now = cordis_integrity::current_unix_secs("run_oci_pull").map_err(|e| e.to_string())?;
+            let threshold = tuf_targets_threshold.unwrap_or(1);
+            let mut tuf_state = cordis_integrity::TufMetadataState::new();
+            update_tuf_state_locked(&state_path, &mut tuf_state, |state| verify_tuf_bundle_for_wasm_at(store, state, &bundle, &target_path, &wasm_bytes, threshold, now))
+              .map_err(|e| format!("TUF freshness verification failed for OCI artifact `{ref_label}`: {e}"))?;
+            true
+          } else {
+            false
+          };
+          (true, tuf_ok)
+        } else {
+          (false, false)
         };
-        let state_path = opts
-          .tuf_state
-          .as_deref()
-          .map(|p| resolve_relative_path(&base_dir, p))
-          .or_else(|| {
-            cache_root.as_deref().map(|root| {
-              let repo_key = cordis_integrity::blake3_hash(format!("{}/{}", reference.registry, reference.repository).as_bytes()).to_hex();
-              root.join("tuf").join(format!("{repo_key}.state.postcard"))
-            })
-          })
-          .ok_or_else(|| {
-            "TUF rollback protection requires a persistent state path: pass `--tuf-state <path>`, `--cache-dir <dir>`, or set `CORDIS_CACHE_DIR` / `XDG_CACHE_HOME` / `HOME`".to_owned()
-          })?;
-        let target_path = opts.tuf_target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| reference.default_wasm_filename());
-        let bundle = TufMetadataBundle::new(ts.to_vec(), snap.to_vec(), tgt.to_vec());
-        let now = cordis_integrity::current_unix_secs("run_oci_pull").map_err(|e| e.to_string())?;
-        let threshold = opts.tuf_targets_threshold.unwrap_or(1);
-        let ref_label = opts.reference.clone();
-        let mut tuf_state = cordis_integrity::TufMetadataState::new();
-        update_tuf_state_locked(&state_path, &mut tuf_state, |state| verify_tuf_bundle_for_wasm_at(store, state, &bundle, &target_path, &wasm_bytes, threshold, now))
-          .map_err(|e| format!("TUF freshness verification failed for OCI artifact `{ref_label}`: {e}"))?;
-        true
-      } else {
-        false
-      };
-      (true, tuf_ok)
-    } else {
-      (false, false)
-    };
+        Ok((wasm_bytes, sig_bytes, sidecar_manifest_bytes, prov_bytes, tuf_ts_bytes, tuf_snap_bytes, tuf_tgt_bytes, verified, tuf_verified))
+      },
+      |e| format!("OCI artifact verification task failed: {e}"),
+    )
+    .await?;
 
     let wasm_len = wasm_bytes.len();
     let out_for_write = out_path.clone();
@@ -530,12 +556,12 @@ pub(crate) async fn run_oci_pull_with_extra_keys(opts: &OciPullOptions, extra_tr
 
 pub async fn run_oci_login(opts: &OciLoginOptions) -> Result<OciLoginOutput, String> {
   let server = normalize_registry_server(opts.server.as_deref())?;
-  let Some((creds, static_token)) = resolve_explicit_auth(opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref())? else {
+  let Some((creds, static_token)) = resolve_explicit_auth(opts.username.as_deref(), opts.password_stdin, opts.token_env.as_deref()).await? else {
     return Err("`cordis oci login` requires credentials via `--username <user> --password-stdin` or `--token-env <var>`".to_owned());
   };
   let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
   let ca_path = opts.ca_cert.as_deref().map(|p| resolve_relative_path(&base_dir, p));
-  let client = OciClient::new(&server, opts.insecure_http, ca_path.as_deref(), creds.clone(), static_token.clone())?;
+  let client = OciClient::new_async(&server, opts.insecure_http, ca_path, creds.clone(), static_token.clone()).await?;
   let verify_res = client.verify_login(&server).await;
   client.dispose().await;
   verify_res?;

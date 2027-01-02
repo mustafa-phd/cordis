@@ -163,6 +163,24 @@ impl Default for BuildOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestOptions {
+  pub path: String,
+  pub env: EnvLoadOptions,
+  pub config_overrides: Vec<(String, String)>,
+  pub plugins: Vec<String>,
+  pub filter: Option<String>,
+  pub jobs: Option<usize>,
+  pub no_fail_fast: bool,
+  pub json: bool,
+}
+
+impl Default for TestOptions {
+  fn default() -> Self {
+    Self { path: crate::DEFAULT_CONFIG_PATH.into(), env: Default::default(), config_overrides: vec![], plugins: vec![], filter: None, jobs: None, no_fail_fast: false, json: false }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoOptions {
   pub config_path: String,
   pub log_level: Option<String>,
@@ -384,6 +402,7 @@ pub enum CliAction {
   RunWasm(RunWasmOptions),
   Dev(Box<DevOptions>),
   Build(BuildOptions),
+  Test(TestOptions),
   Info(InfoOptions),
   Check(CheckOptions),
   Config(ConfigOptions),

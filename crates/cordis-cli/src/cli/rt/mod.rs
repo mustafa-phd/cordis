@@ -130,6 +130,36 @@ impl Parsed {
       (None, None) => Err(syn(c, "missing required `--key <path>` or `--key-env [var]`")),
     }
   }
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn provenance_and_tuf_opts(
+    &self, c: &str, base_req_prov: bool, mut provenance_builders: Vec<String>, mut provenance_build_types: Vec<String>, base_max_age: Option<u64>, base_min_finished: Option<u64>, base_req_tuf: bool,
+    base_tuf_threshold: Option<usize>,
+  ) -> Result<ParsedSupplyChainOpts, CliError> {
+    push_non_empty_vals(c, "provenance-builder", self.vals_iter("provenance-builder"), &mut provenance_builders)?;
+    push_non_empty_vals(c, "provenance-build-type", self.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
+    let provenance_max_age_secs = self.parse_ts(c, "provenance-max-age")?.or(base_max_age);
+    let provenance_min_finished_on_unix_secs = self.parse_ts(c, "provenance-min-finished-on")?.or(base_min_finished);
+    let tuf_targets_threshold = self.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.or(base_tuf_threshold);
+    Ok(ParsedSupplyChainOpts {
+      require_provenance: base_req_prov || self.fl("require-provenance"),
+      provenance_builders,
+      provenance_build_types,
+      provenance_max_age_secs,
+      provenance_min_finished_on_unix_secs,
+      require_tuf: base_req_tuf || self.fl("require-tuf"),
+      tuf_targets_threshold,
+    })
+  }
+}
+
+pub(super) struct ParsedSupplyChainOpts {
+  pub(super) require_provenance: bool,
+  pub(super) provenance_builders: Vec<String>,
+  pub(super) provenance_build_types: Vec<String>,
+  pub(super) provenance_max_age_secs: Option<u64>,
+  pub(super) provenance_min_finished_on_unix_secs: Option<u64>,
+  pub(super) require_tuf: bool,
+  pub(super) tuf_targets_threshold: Option<usize>,
 }
 
 pub fn parse_args(args: &[String], base: WorkerConfig) -> Result<CliAction, CliError> {
@@ -153,17 +183,27 @@ fn parse_args_impl<S: AsRef<str>>(args: &[S], base: WorkerConfig) -> Result<CliA
   };
   let (spec, p) = (&CMD_SPECS[ci], parse_for_spec(ci, &args[1..])?);
   let false = p.fl("help") else {
-    return Ok(CliAction::Output(p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list)));
+    let nested_help = p.pos.first().zip(p.pos.get(1)).and_then(|(s1, s2)| show_command_help(&format!("{} {s1} {s2}", spec.name)));
+    return Ok(CliAction::Output(
+      nested_help.or_else(|| p.pos.first().and_then(|sub| show_command_help(&format!("{} {sub}", spec.name)))).or_else(|| show_command_help(spec.name)).unwrap_or_else(show_command_list),
+    ));
   };
-  if let Some(sub) = p.pos.first().map(String::as_str)
-    && let Some(allowed_opts) = subcommand_options(spec.name, sub)
-  {
+  let sub_opt_match: Option<(String, &'static [OptSpec])> = p
+    .pos
+    .first()
+    .zip(p.pos.get(1))
+    .and_then(|(s1, s2)| {
+      let nested = format!("{s1} {s2}");
+      subcommand_options(spec.name, &nested).map(|opts| (nested, opts))
+    })
+    .or_else(|| p.pos.first().and_then(|sub| subcommand_options(spec.name, sub).map(|opts| (sub.clone(), opts))));
+  if let Some((sub, allowed_opts)) = sub_opt_match {
     let seen = p.flags | p.set_vals;
     for (oi, opt) in spec.options.iter().enumerate() {
       if (seen & (1u64 << oi)) != 0 && !allowed_opts.iter().any(|ao| ao.long == opt.long) {
         let mut owners = spec.subcommands.iter().copied().filter(|&sc| subcommand_options(spec.name, sc).is_some_and(|os| os.iter().any(|ao| ao.long == opt.long)));
         let msg = match (owners.next(), owners.next()) {
-          (Some(only), None) => format!("`--{}` is only valid with `cordis {} {only}`", opt.long, spec.name),
+          (Some(only), None) if !sub.starts_with(only) => format!("`--{}` is only valid with `cordis {} {only}`", opt.long, spec.name),
           _ => {
             let valid: Vec<String> = allowed_opts.iter().map(|o| format!("--{}", o.long)).collect();
             format!("option `--{}` is not valid for `cordis {} {sub}` (valid options: {})", opt.long, spec.name, valid.join(", "))

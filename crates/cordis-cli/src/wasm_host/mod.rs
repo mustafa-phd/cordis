@@ -370,9 +370,10 @@ pub(crate) async fn spawn_wasm_inner_fiber(
         let deps_spec = manifest.dependencies.clone();
         let mdir = manifest_dir.clone().unwrap_or_else(|| PathBuf::from("."));
         let load_prov = loader.provenance_policy().is_some();
+        let load_tuf = loader.tuf_policy().is_some();
         let max_dep_bytes = loader.resolve_manifest_limits(manifest).map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?.max_wasm_module_bytes;
         let loaded_deps = crate::blocking(
-          move || load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov).map_err(|e| cerr(format!("WASM_DEPENDENCY_LOAD_FAILED: {e}"))),
+          move || load_manifest_wasm_dependencies(&deps_spec, &mdir, max_dep_bytes, load_prov, load_tuf).map_err(|e| cerr(format!("WASM_DEPENDENCY_LOAD_FAILED: {e}"))),
           |e| cerr(format!("WASM_DEPENDENCY_JOIN_ERROR: {e}")),
         )
         .await?;

@@ -23,6 +23,8 @@ mod oci_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod parity_and_security_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+mod regression_and_boundary_tests;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod run_wasm_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod runtime_and_supervisor_tests;

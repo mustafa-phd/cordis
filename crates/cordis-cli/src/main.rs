@@ -378,6 +378,15 @@ mod app {
         }
         exit_if(out.exit_code);
       }
+      CliAction::Test(o) => {
+        reject_json("test", o.json, c_err);
+        vdiag(out_opts, "test", format!("cwd={} config={} plugins={:?} filter={:?}", cwd.display(), o.path, o.plugins, o.filter));
+        let report = run_async(run_test(&o, None), c_err).unwrap_or_else(|e| die("test", e, c_err));
+        if !quiet || o.json || !report.is_ok() {
+          emit_report("test", o.json, &report, format_test_report, !report.is_ok() && !o.json, c_out, c_err);
+        }
+        exit_if(i32::from(!report.is_ok()));
+      }
       CliAction::Store(action) => {
         emit_out("store", run_store(&action).unwrap_or_else(|e| die("store", e, c_err)), c_err);
       }

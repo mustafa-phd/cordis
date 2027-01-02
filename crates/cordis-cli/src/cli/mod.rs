@@ -466,6 +466,16 @@ pub(crate) fn subcommand_options(cmd: &str, sub: &str) -> Option<&'static [OptSp
     ("oci", "pull") => Some(OCI_PULL_O),
     ("oci", "login") => Some(OCI_LOGIN_O),
     ("oci", "logout") => Some(OCI_LOGOUT_O),
+    ("store", "kv") => Some(STORE_KV_O),
+    ("store", "blob") => Some(STORE_BLOB_O),
+    ("store", "kv list") => Some(STORE_KV_LIST_O),
+    ("store", "kv get") => Some(STORE_KV_GET_O),
+    ("store", "kv set") => Some(STORE_KV_SET_O),
+    ("store", "kv delete" | "kv del" | "kv rm") => Some(STORE_KV_DELETE_O),
+    ("store", "blob list") => Some(STORE_BLOB_LIST_O),
+    ("store", "blob get") => Some(STORE_BLOB_GET_O),
+    ("store", "blob put" | "blob set") => Some(STORE_BLOB_PUT_O),
+    ("store", "blob delete" | "blob del" | "blob rm") => Some(STORE_BLOB_DELETE_O),
     _ => None,
   }
 }
@@ -476,18 +486,25 @@ const SCHEMA_O: &[OptSpec] = &[
   OUT,
   H,
 ];
-const STORE_O: &[OptSpec] = &[
-  OptSpec::vl("store", Some('s'), "path", "Local KV snapshot file or blobstore directory path"),
-  KV,
-  BLOB,
-  OptSpec::vl("bucket", Some('b'), "name", "KV bucket name (default: default)"),
-  OptSpec::vl("prefix", None, "pfx", "Filter KV keys by prefix"),
-  OptSpec::vl("file", Some('f'), "path", "Read value/object bytes from file"),
-  OptSpec::vl("ttl-ms", None, "ms", "Optional KV entry TTL in milliseconds"),
-  OUT,
-  JS,
-  H,
-];
+const TEST_FILTER: OptSpec = OptSpec::vl("filter", Some('f'), "pattern", "Filter tests by name or pattern");
+const TEST_NO_FAIL_FAST: OptSpec = OptSpec::fl("no-fail-fast", None, "Continue running remaining plugin test suites after a failure");
+const TEST_O: &[OptSpec] = &[PL, TEST_FILTER, JB, TEST_NO_FAIL_FAST, MD, EF, NE, EP, NEP, CF, JS, H];
+const STORE_PATH: OptSpec = OptSpec::vl("store", Some('s'), "path", "Local KV snapshot file or blobstore directory path");
+const STORE_BUCKET: OptSpec = OptSpec::vl("bucket", Some('b'), "name", "KV bucket name (default: default)");
+const STORE_PREFIX: OptSpec = OptSpec::vl("prefix", None, "pfx", "Filter KV keys by prefix");
+const STORE_FILE: OptSpec = OptSpec::vl("file", Some('f'), "path", "Read value/object bytes from file");
+const STORE_TTL_MS: OptSpec = OptSpec::vl("ttl-ms", None, "ms", "Optional KV entry TTL in milliseconds");
+const STORE_KV_LIST_O: &[OptSpec] = &[STORE_PATH, KV, STORE_BUCKET, STORE_PREFIX, JS, H];
+const STORE_KV_GET_O: &[OptSpec] = &[STORE_PATH, KV, STORE_BUCKET, OUT, JS, H];
+const STORE_KV_SET_O: &[OptSpec] = &[STORE_PATH, KV, STORE_BUCKET, STORE_FILE, STORE_TTL_MS, JS, H];
+const STORE_KV_DELETE_O: &[OptSpec] = &[STORE_PATH, KV, STORE_BUCKET, JS, H];
+const STORE_KV_O: &[OptSpec] = &[STORE_PATH, KV, STORE_BUCKET, STORE_PREFIX, STORE_FILE, STORE_TTL_MS, OUT, JS, H];
+const STORE_BLOB_LIST_O: &[OptSpec] = &[STORE_PATH, BLOB, JS, H];
+const STORE_BLOB_GET_O: &[OptSpec] = &[STORE_PATH, BLOB, OUT, JS, H];
+const STORE_BLOB_PUT_O: &[OptSpec] = &[STORE_PATH, BLOB, STORE_FILE, JS, H];
+const STORE_BLOB_DELETE_O: &[OptSpec] = &[STORE_PATH, BLOB, JS, H];
+const STORE_BLOB_O: &[OptSpec] = &[STORE_PATH, BLOB, STORE_FILE, OUT, JS, H];
+const STORE_O: &[OptSpec] = &[STORE_PATH, KV, BLOB, STORE_BUCKET, STORE_PREFIX, STORE_FILE, STORE_TTL_MS, OUT, JS, H];
 pub const CMD_SPECS: &[CmdSpec] = &[
   cmd("", &[], &[], "cordis [-C <dir>] <command> [options]", "Cordis CLI", ROOT_O),
   cmd("help", &["h"], &[], "cordis help [command]", "Display command help", &[H]),
@@ -504,6 +521,7 @@ pub const CMD_SPECS: &[CmdSpec] = &[
     "Build configured WASM plugins",
     &[BW, BR, PL, TG, WD, RL, JB, SK, PROV_FLAG, BUILDER_ID, BUILD_TYPE, TK, TS, UW, MD, EF, NE, EP, NEP, CF, JS, H],
   ),
+  cmd("test", &[], &[], "cordis test [config] [options]", "Run tests for configured plugins", TEST_O),
   cmd("info", &[], &[], "cordis info [config] [options]", "Show runtime and config summary", &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("check", &["validate"], &[], "cordis check [config] [options]", "Validate config & policies", &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H]),
   cmd("config", &[], &[], "cordis config [config] [options]", "Inspect resolved configuration", &[FMT, KY, OR, DF, RV, MD, EF, NE, EP, NEP, CF, H]),

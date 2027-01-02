@@ -131,25 +131,23 @@ pub(super) fn parse_oci_command(spec: &CmdSpec, p: &Parsed, base: WorkerConfig) 
     "pull" => {
       let reference = p.req(c, 1, "missing required OCI <reference>")?;
       ensure(p.pos.len() <= 2, || syn(c, format!("unexpected argument `{}`", p.pos[2])))?;
-      let mut provenance_builders = base.provenance_builders;
-      let mut provenance_build_types = base.provenance_build_types;
-      push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
-      push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
-      let provenance_max_age_secs = p.parse_ts(c, "provenance-max-age")?.or(base.provenance_max_age_secs);
-      let provenance_min_finished_on_unix_secs = p.parse_ts(c, "provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
-      let tuf_targets_threshold = p.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.or(base.tuf_targets_threshold);
+      let ParsedSupplyChainOpts { require_provenance, provenance_builders, provenance_build_types, provenance_max_age_secs, provenance_min_finished_on_unix_secs, require_tuf, tuf_targets_threshold } =
+        p.provenance_and_tuf_opts(
+          c, base.require_provenance, base.provenance_builders, base.provenance_build_types, base.provenance_max_age_secs, base.provenance_min_finished_on_unix_secs, base.require_tuf,
+          base.tuf_targets_threshold,
+        )?;
       OciAction::Pull(OciPullOptions {
         reference,
         out_path: p.sopt("out"),
         plugin_name: p.sopt("plugin-name"),
         trust_keys: p.trust_keys(base.trust_keys),
         allow_unsigned_wasm: base.allow_unsigned_wasm | p.fl("allow-unsigned-wasm"),
-        require_provenance: base.require_provenance | p.fl("require-provenance"),
+        require_provenance,
         provenance_builders,
         provenance_build_types,
         provenance_max_age_secs,
         provenance_min_finished_on_unix_secs,
-        require_tuf: base.require_tuf | p.fl("require-tuf"),
+        require_tuf,
         tuf_state: p.sopt("tuf-state").or(base.tuf_state),
         tuf_targets_threshold,
         tuf_timestamp_path: p.sopt("tuf-timestamp"),

@@ -673,6 +673,27 @@ fn parse_target_spec(raw: &str) -> Result<(String, PathBuf), String> {
   }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_authorized_tuf_key(
+  store: &TrustStore, store_path: &str, key_path: Option<&str>, key_env: Option<&str>, password_stdin: bool, role: KeyRoles, role_label: &'static str, at_ctx: &'static str,
+) -> Result<(cordis_integrity::MlDsa65SecretKey, Blake3Hash), String> {
+  let src = resolve_secret_key_source(key_path, key_env)?;
+  let sk = load_secret_key_with_password_stdin(&src, password_stdin)?;
+  let kid = sk.key_id();
+  let now_secs = now_unix_secs(at_ctx)?;
+  store.resolve_key_for_role_at(&kid, role, now_secs).map_err(|e| format!("signing key {} is not authorized for {role_label} role in {store_path}: {e}", kid.to_hex()))?;
+  Ok((sk, kid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_signed_tuf_output(
+  out_path: &str, role: String, version: u64, expires_at: u64, entries: usize, signer_key_ids: Vec<Blake3Hash>, bytes: &[u8], label: &str,
+) -> Result<TrustSignTufOutput, String> {
+  let out_path = PathBuf::from(out_path);
+  cordis_fs::write_file_atomic_nofollow(&out_path, bytes, 0o644, label, true)?;
+  Ok(TrustSignTufOutput { role, out_path, version, expires_at, entries, signer_key_ids, metadata_blake3: blake3_hash(bytes) })
+}
+
 pub fn run_trust_sign_targets(o: &TrustSignTargetsOptions) -> Result<TrustSignTufOutput, String> {
   let store = load_store_file(Path::new(&o.store_path))?;
   let mut entries = Vec::with_capacity(o.targets.len());
@@ -682,36 +703,50 @@ pub fn run_trust_sign_targets(o: &TrustSignTargetsOptions) -> Result<TrustSignTu
     entries.push(TargetEntry::for_bytes(target_path, &bytes).map_err(|e| format!("build TUF target entry: {e}"))?);
   }
   let meta = TargetsMeta::new_for_role(&o.role_name, o.version, o.expires_at, entries).map_err(|e| format!("build TUF targets metadata: {e}"))?;
-  let mut secret_keys = Vec::new();
+  let mut sources = Vec::new();
   if let Some(ref env_var) = o.key_env {
-    let src = resolve_secret_key_source(None, Some(env_var.as_str()))?;
-    secret_keys.push(load_secret_key_with_password_stdin(&src, o.password_stdin)?);
+    sources.push(resolve_secret_key_source(None, Some(env_var.as_str()))?);
   } else {
     for kp in &o.signing_keys {
-      let src = resolve_secret_key_source(Some(kp.as_str()), None)?;
-      secret_keys.push(load_secret_key_with_password_stdin(&src, o.password_stdin)?);
+      sources.push(resolve_secret_key_source(Some(kp.as_str()), None)?);
     }
   }
-  let now_secs = crate::now_epoch_ms() / 1000;
+  let stdin_keys = sources.iter().filter(|s| matches!(s, SecretKeySource::Stdin)).count();
+  ensure(stdin_keys <= 1, || "cannot read multiple secret keys from stdin (`--key -`)".to_owned())?;
+  ensure(!(stdin_keys > 0 && o.password_stdin), || "cannot read both secret key (`--key -`) and passphrase (`--password-stdin`) from stdin".to_owned())?;
+  let passphrase = crate::signing::resolve_passphrase(o.password_stdin, None)?;
+  let stdin_busy = o.password_stdin || stdin_keys > 0;
+  let mut secret_keys = Vec::with_capacity(sources.len());
+  for src in &sources {
+    secret_keys.push(crate::signing::load_secret_key_interactive(src, passphrase.as_deref().map(Vec::as_slice), !stdin_busy, "Enter key passphrase: ", DEFAULT_KEY_PASSWORD_ENV)?);
+  }
+  let now_secs = now_unix_secs("trust sign-targets")?;
   let mut sk_refs = Vec::with_capacity(secret_keys.len());
   for sk in &secret_keys {
     let kid = sk.key_id();
-    store.resolve_key_for_role_at(&kid, KeyRoles::TARGETS, now_secs).map_err(|e| format!("signing key {} is not authorized for TARGETS role in {}: {e}", kid.to_hex(), o.store_path))?;
+    if meta.targets.is_empty() {
+      store.resolve_key_for_role_at(&kid, KeyRoles::TARGETS, now_secs).map_err(|e| format!("signing key {} is not authorized for TARGETS role in {}: {e}", kid.to_hex(), o.store_path))?;
+    } else {
+      for target in &meta.targets {
+        store
+          .resolve_key_for_role_and_path_at(&kid, KeyRoles::TARGETS, &target.path, now_secs)
+          .map_err(|e| format!("signing key {} is not authorized for TARGETS role on `{}` in {}: {e}", kid.to_hex(), target.path, o.store_path))?;
+      }
+    }
     sk_refs.push(sk);
   }
   let signed = TargetsMeta::sign_multi(&sk_refs, meta).map_err(|e| format!("sign TUF targets metadata: {e}"))?;
   let bytes = signed.to_postcard().map_err(|e| format!("encode TUF targets metadata: {e}"))?;
-  let out_path = PathBuf::from(&o.out_path);
-  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF targets metadata", true)?;
-  Ok(TrustSignTufOutput {
-    role: signed.body.role,
-    out_path,
-    version: signed.body.version,
-    expires_at: signed.body.expires_at,
-    entries: signed.body.targets.len(),
-    signer_key_ids: signed.signatures.iter().map(|s| s.key_id).collect(),
-    metadata_blake3: blake3_hash(&bytes),
-  })
+  write_signed_tuf_output(
+    &o.out_path,
+    signed.body.role,
+    signed.body.version,
+    signed.body.expires_at,
+    signed.body.targets.len(),
+    signed.signatures.iter().map(|s| s.key_id).collect(),
+    &bytes,
+    "TUF targets metadata",
+  )
 }
 
 pub fn run_trust_sign_snapshot(o: &TrustSignSnapshotOptions) -> Result<TrustSignTufOutput, String> {
@@ -725,24 +760,10 @@ pub fn run_trust_sign_snapshot(o: &TrustSignSnapshotOptions) -> Result<TrustSign
     entries.push(entry);
   }
   let meta = SnapshotMeta::new(o.version, o.expires_at, entries).map_err(|e| format!("build TUF snapshot metadata: {e}"))?;
-  let src = resolve_secret_key_source(o.signing_key_path.as_deref(), o.key_env.as_deref())?;
-  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  let kid = sk.key_id();
-  let now_secs = crate::now_epoch_ms() / 1000;
-  store.resolve_key_for_role_at(&kid, KeyRoles::SNAPSHOT, now_secs).map_err(|e| format!("signing key {} is not authorized for SNAPSHOT role in {}: {e}", kid.to_hex(), o.store_path))?;
+  let (sk, kid) = load_authorized_tuf_key(&store, &o.store_path, o.signing_key_path.as_deref(), o.key_env.as_deref(), o.password_stdin, KeyRoles::SNAPSHOT, "SNAPSHOT", "trust sign-snapshot")?;
   let signed = SnapshotMeta::sign(&sk, meta).map_err(|e| format!("sign TUF snapshot metadata: {e}"))?;
   let bytes = signed.to_postcard().map_err(|e| format!("encode TUF snapshot metadata: {e}"))?;
-  let out_path = PathBuf::from(&o.out_path);
-  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF snapshot metadata", true)?;
-  Ok(TrustSignTufOutput {
-    role: "snapshot".to_owned(),
-    out_path,
-    version: signed.body.version,
-    expires_at: signed.body.expires_at,
-    entries: signed.body.entries.len(),
-    signer_key_ids: vec![kid],
-    metadata_blake3: blake3_hash(&bytes),
-  })
+  write_signed_tuf_output(&o.out_path, "snapshot".to_owned(), signed.body.version, signed.body.expires_at, signed.body.entries.len(), vec![kid], &bytes, "TUF snapshot metadata")
 }
 
 pub fn run_trust_sign_timestamp(o: &TrustSignTimestampOptions) -> Result<TrustSignTufOutput, String> {
@@ -751,24 +772,10 @@ pub fn run_trust_sign_timestamp(o: &TrustSignTimestampOptions) -> Result<TrustSi
   let snap_bytes = read_bounded_bytes(snap_path, MAX_TUF_METADATA_BYTES).map_err(|e| format!("read TUF snapshot metadata `{}`: {e}", snap_path.display()))?;
   let signed_snap = SnapshotMeta::from_postcard(&snap_bytes).map_err(|e| format!("invalid TUF snapshot metadata `{}`: {e}", snap_path.display()))?;
   let meta = TimestampMeta::for_snapshot_bytes(o.version, o.expires_at, signed_snap.body.version, &snap_bytes);
-  let src = resolve_secret_key_source(o.signing_key_path.as_deref(), o.key_env.as_deref())?;
-  let sk = load_secret_key_with_password_stdin(&src, o.password_stdin)?;
-  let kid = sk.key_id();
-  let now_secs = crate::now_epoch_ms() / 1000;
-  store.resolve_key_for_role_at(&kid, KeyRoles::TIMESTAMP, now_secs).map_err(|e| format!("signing key {} is not authorized for TIMESTAMP role in {}: {e}", kid.to_hex(), o.store_path))?;
+  let (sk, kid) = load_authorized_tuf_key(&store, &o.store_path, o.signing_key_path.as_deref(), o.key_env.as_deref(), o.password_stdin, KeyRoles::TIMESTAMP, "TIMESTAMP", "trust sign-timestamp")?;
   let signed = TimestampMeta::sign(&sk, meta).map_err(|e| format!("sign TUF timestamp metadata: {e}"))?;
   let bytes = signed.to_postcard().map_err(|e| format!("encode TUF timestamp metadata: {e}"))?;
-  let out_path = PathBuf::from(&o.out_path);
-  cordis_fs::write_file_atomic_nofollow(&out_path, &bytes, 0o644, "TUF timestamp metadata", true)?;
-  Ok(TrustSignTufOutput {
-    role: "timestamp".to_owned(),
-    out_path,
-    version: signed.body.version,
-    expires_at: signed.body.expires_at,
-    entries: 1,
-    signer_key_ids: vec![kid],
-    metadata_blake3: blake3_hash(&bytes),
-  })
+  write_signed_tuf_output(&o.out_path, "timestamp".to_owned(), signed.body.version, signed.body.expires_at, 1, vec![kid], &bytes, "TUF timestamp metadata")
 }
 
 pub fn run_trust_verify_tuf(o: &TrustVerifyTufOptions) -> Result<TrustVerifyTufOutput, String> {

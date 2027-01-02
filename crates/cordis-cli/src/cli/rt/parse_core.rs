@@ -39,15 +39,11 @@ pub(super) fn parse_run_command(spec: &CmdSpec, p: Parsed, base: WorkerConfig) -
     parse_wasi_dir_specs(c, p.vals_iter("dir"), &mut preopened_dirs)?;
     let trust_keys = p.trust_keys(base.trust_keys);
     let allow_unsigned_wasm = base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm");
-    let require_provenance = base.require_provenance || p.fl("require-provenance");
-    let mut provenance_builders = base.provenance_builders;
-    push_non_empty_vals(c, "provenance-builder", p.vals_iter("provenance-builder"), &mut provenance_builders)?;
-    let mut provenance_build_types = base.provenance_build_types;
-    push_non_empty_vals(c, "provenance-build-type", p.vals_iter("provenance-build-type"), &mut provenance_build_types)?;
-    let provenance_max_age_secs = p.parse_ts(c, "provenance-max-age")?.or(base.provenance_max_age_secs);
-    let provenance_min_finished_on_unix_secs = p.parse_ts(c, "provenance-min-finished-on")?.or(base.provenance_min_finished_on_unix_secs);
-    let require_tuf = base.require_tuf || p.fl("require-tuf");
-    let tuf_targets_threshold = p.opt("tuf-targets-threshold").map(|raw| posint(c, "tuf-targets-threshold", raw)).transpose()?.or(base.tuf_targets_threshold);
+    let ParsedSupplyChainOpts { require_provenance, provenance_builders, provenance_build_types, provenance_max_age_secs, provenance_min_finished_on_unix_secs, require_tuf, tuf_targets_threshold } =
+      p.provenance_and_tuf_opts(
+        c, base.require_provenance, base.provenance_builders, base.provenance_build_types, base.provenance_max_age_secs, base.provenance_min_finished_on_unix_secs, base.require_tuf,
+        base.tuf_targets_threshold,
+      )?;
     let listen = match p.opt("listen") {
       Some(raw) => {
         let _ = parse_listen_addr(c, raw)?;
@@ -219,6 +215,19 @@ pub(super) fn parse_core_command(spec: &CmdSpec, p: Parsed, base: WorkerConfig) 
       let (path, env, build, config_overrides, plugins, trust_keys) =
         (path(), p.env(c)?, p.build_opts(c)?, p.merge_overrides(base.config_overrides, c)?, p.list("plugin"), p.trust_keys(base.trust_keys));
       Ok(CliAction::Build(BuildOptions { path, build, env, config_overrides, plugins, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), json, watch, run }))
+    }
+    "test" => {
+      let jobs = p.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
+      Ok(CliAction::Test(TestOptions {
+        path: path(),
+        env: p.env(c)?,
+        config_overrides: p.merge_overrides(base.config_overrides, c)?,
+        plugins: p.list("plugin"),
+        filter: p.sopt("filter"),
+        jobs,
+        no_fail_fast: p.fl("no-fail-fast"),
+        json: p.fl("json"),
+      }))
     }
     "info" => {
       let (config_path, env, log_level, config_overrides, json, graph) =

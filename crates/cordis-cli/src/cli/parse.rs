@@ -251,6 +251,22 @@ fn resolve_subcommand_help(spec: &CmdSpec, sub: &str) -> Option<(&'static str, S
     ("oci", "pull") => Some(("Pull and verify a WASM component from an OCI v1.1 registry", "cordis oci pull <ref> [options]".into())),
     ("oci", "login") => Some(("Authenticate with an OCI registry and store credentials", "cordis oci login [server] (--username <user> --password-stdin | --token-env <var>) [options]".into())),
     ("oci", "logout") => Some(("Remove stored credentials for an OCI registry", "cordis oci logout [server] [--json]".into())),
+    ("store", "kv") => Some(("Inspect and mutate keys in a local KV snapshot file", "cordis store kv <list|get|set|delete> [args...] --store <path> [options]".into())),
+    ("store", "kv list") => Some(("List keys in a local KV snapshot bucket", "cordis store kv list --store <path> [--bucket <name>] [--prefix <pfx>] [--json]".into())),
+    ("store", "kv get") => Some(("Read a key from a local KV snapshot bucket", "cordis store kv get <key> --store <path> [--bucket <name>] [--out <path> | --json]".into())),
+    ("store", "kv set") => {
+      Some(("Write a key value into a local KV snapshot bucket", "cordis store kv set <key> [<value> | --file <path>] --store <path> [--bucket <name>] [--ttl-ms <ms>] [--json]".into()))
+    }
+    ("store", "kv delete" | "kv del" | "kv rm") => Some(("Delete a key from a local KV snapshot bucket", "cordis store kv delete <key> --store <path> [--bucket <name>] [--json]".into())),
+    ("store", "blob") => Some(("Inspect and mutate containers and objects in a local blob store", "cordis store blob <list|get|put|delete> [args...] --store <dir> [options]".into())),
+    ("store", "blob list") => Some(("List containers or objects in a local blob store", "cordis store blob list [container] --store <dir> [--json]".into())),
+    ("store", "blob get") => Some(("Read an object from a local blob store container", "cordis store blob get <container> <object> --store <dir> [--out <path> | --json]".into())),
+    ("store", "blob put" | "blob set") => {
+      Some(("Write an object into a local blob store container", "cordis store blob put <container> <object> [<value> | --file <path>] --store <dir> [--json]".into()))
+    }
+    ("store", "blob delete" | "blob del" | "blob rm") => {
+      Some(("Delete an object or container from a local blob store", "cordis store blob delete <container> [object] --store <dir> [--json]".into()))
+    }
     ("wit", "export") => Some(("Export plugin WIT contract", "cordis wit export [options]".into())),
     ("completions", s) => Shell::parse(s).ok().map(|sh| ("Generate shell completions", format!("cordis completions {}", sh.as_str()))),
     _ => spec.subcommands.contains(&sub).then(|| (spec.desc, format!("cordis {} {sub} [options]", spec.name))),
@@ -270,10 +286,23 @@ pub fn show_command_help(name: &str) -> Option<String> {
   static HELP_CACHE: LazyLock<Vec<String>> = LazyLock::new(|| CMD_SPECS.iter().map(|s| render_help_body(s.desc, s.usage, s.aliases, s.subcommands, s.options)).collect());
   let mut parts = name.split_whitespace();
   let Some(cmd) = parts.next() else { return Some(show_command_list()) };
-  let (ci, sub) = (cmd_index(cmd)?, parts.next());
+  let (ci, sub1, sub2) = (cmd_index(cmd)?, parts.next(), parts.next());
   let None = parts.next() else { return None };
-  let Some(sub) = sub else { return Some(HELP_CACHE[ci].clone()) };
+  let Some(sub1) = sub1 else { return Some(HELP_CACHE[ci].clone()) };
   let s = &CMD_SPECS[ci];
+  let sub_owned;
+  let sub = match sub2 {
+    Some(s2) => {
+      sub_owned = format!("{sub1} {s2}");
+      sub_owned.as_str()
+    }
+    None => sub1,
+  };
   let (d, u) = resolve_subcommand_help(s, sub)?;
-  Some(render_help_body(d, &u, &[], &[], subcommand_options(s.name, sub).unwrap_or(s.options)))
+  let nested_subs: &[&str] = match (s.name, sub) {
+    ("store", "kv") => &["list", "get", "set", "delete"],
+    ("store", "blob") => &["list", "get", "put", "delete"],
+    _ => &[],
+  };
+  Some(render_help_body(d, &u, &[], nested_subs, subcommand_options(s.name, sub).unwrap_or(s.options)))
 }
