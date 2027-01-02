@@ -97,9 +97,6 @@ impl RepeatSpec {
     }
   }
   pub(in crate::service) fn next_fire_ms(&self, state: &JobState, cur_ms: i64) -> Option<i64> {
-    self.next_fire_ms_at(state, cur_ms, state.runs())
-  }
-  pub(in crate::service) fn next_fire_ms_at(&self, state: &JobState, cur_ms: i64, _sim_runs: u64) -> Option<i64> {
     let (start_at_ms, end_at_ms) = state.with_opts(|o| (o.start_at_ms, o.end_at_ms)).unwrap_or((None, None));
     match self {
       Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0).and_then(|ms| {
@@ -169,13 +166,7 @@ impl RepeatSpec {
   }
   pub(super) fn plan(&mut self, state: &JobState, now: Instant, now_ms: i64, next: &NextSchedule) -> Option<RepeatPlan> {
     match *next {
-      NextSchedule::Delay(delay, logical) => {
-        let period_ms = match self {
-          Self::Every(p) => i64::try_from(p.as_millis()).ok().filter(|&ms| ms > 0),
-          Self::FixedDelay(_) | Self::Cron(..) => None,
-        };
-        compute_delay_plan(state, now, now_ms, delay, logical, period_ms)
-      }
+      NextSchedule::Delay(delay, logical) => compute_delay_plan(state, now, now_ms, delay, logical),
       NextSchedule::Cursor(cursor) => {
         ret_if!(state.has_reached_max_runs(), (state.set_removal_reason(TimerRemovalReason::MaxRuns), None).1);
         let Self::Cron(cron, next_ts) = self else { return None };

@@ -3,7 +3,7 @@ mod handle;
 mod scheduler;
 mod types;
 
-pub use async_timer::TimerInterval;
+pub use async_timer::{MissedTickBehavior, TimerInterval};
 pub use handle::{JobContext, TimerHandle};
 #[cfg(feature = "reclaim-test-hooks")]
 #[doc(hidden)]
@@ -229,6 +229,11 @@ impl TimerService {
   /// Sleeps for `delay`, returning `Err(CoreError::Disposed)` immediately if `ctx`'s fiber disposes first.
   pub async fn sleep_in(&self, ctx: &Context, delay: Duration) -> Result<(), CoreError> {
     async_timer::sleep_in(ctx, delay).await
+  }
+  /// Awaits `future` bounded by `duration`, returning `Err(CoreError::Disposed)` immediately if `ctx`'s fiber disposes first
+  /// or `Err(CoreError::Timeout { .. })` if `duration` elapses before `future` completes.
+  pub async fn timeout_in<F: Future>(&self, ctx: &Context, duration: Duration, future: F) -> Result<F::Output, CoreError> {
+    async_timer::timeout_in(ctx, duration, future).await
   }
   /// Creates a fiber-scoped repeating async interval ticker that yields every `period` (clamped to 1ms) and returns `Err(CoreError::Disposed)` on disposal.
   pub fn interval_in(&self, ctx: &Context, period: Duration) -> TimerInterval {

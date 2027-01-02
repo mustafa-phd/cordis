@@ -69,7 +69,7 @@ pub(super) fn apply_start_and_window(opts: &JobOptions, mut cand_ms: i64) -> Opt
   }
   opts.end_at_ms.is_none_or(|end| cand_ms <= end).then_some((cand_ms, anchored))
 }
-pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>, _period_ms: Option<i64>) -> Option<RepeatPlan> {
+pub(super) fn compute_delay_plan(state: &JobState, now: Instant, now_ms: i64, delay: Duration, logical: Option<Instant>) -> Option<RepeatPlan> {
   let mut target_ms = delay_to_ms(delay).and_then(|ms| now_ms.checked_add(ms));
   let Some(opts) = state.opts_cloned() else {
     let (chunk, rem) = split_sleep_chunk(now, delay);
@@ -571,6 +571,23 @@ pub(super) async fn finish_cooperative_cancel(job_ctx: Option<&JobContext>, grac
   }
 }
 
+fn poll_cancel_notify<'a>(
+  cx: &mut std::task::Context<'_>, mut notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'a>>, notify: &'a Notify, check_stop: &impl Fn() -> Option<RunOutcome>,
+) -> Option<RunOutcome> {
+  while notified.as_mut().poll(cx).is_ready() {
+    if let Some(out) = check_stop() {
+      return Some(out);
+    }
+    notified.set(notify.notified());
+    notified.as_mut().enable();
+    fence(Ordering::SeqCst);
+    if let Some(out) = check_stop() {
+      return Some(out);
+    }
+  }
+  None
+}
+
 async fn run_guarded_poll_with_interrupt<I>(
   sched: &Scheduler, st: &JobState, task_ctx: &Context, (timeout_at, start_gen): (Option<(Duration, Instant)>, u64), job_ctx: Option<&JobContext>,
   mut poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
@@ -613,16 +630,8 @@ async fn run_guarded_poll_with_interrupt<I>(
     let mut register_only = true;
     std::future::poll_fn(|cx| {
       ret_if!(aborted.as_mut().poll(cx).is_ready(), Poll::Ready(Ok(RunOutcome::Cancelled)));
-      while notified.as_mut().poll(cx).is_ready() {
-        if let Some(out) = check_stop() {
-          return Poll::Ready(Ok(out));
-        }
-        notified.set(notify.notified());
-        notified.as_mut().enable();
-        fence(Ordering::SeqCst);
-        if let Some(out) = check_stop() {
-          return Poll::Ready(Ok(out));
-        }
+      if let Some(out) = poll_cancel_notify(cx, notified.as_mut(), notify, &check_stop) {
+        return Poll::Ready(Ok(out));
       }
       ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(RunOutcome::Interrupted)));
       if let Some((dur, _)) = timeout_at
@@ -648,15 +657,6 @@ async fn run_guarded_poll_with_interrupt<I>(
     finish_cooperative_cancel(job_ctx, st.cancel_grace_period(), &mut poll_once).await;
   }
   res
-}
-
-async fn run_guarded_poll(
-  sched: &Scheduler, st: &JobState, task_ctx: &Context, timeout_at: Option<(Duration, Instant)>, job_ctx: Option<&JobContext>, start_gen: u64,
-  poll_once: impl FnMut(&mut std::task::Context<'_>) -> Poll<RunOutcome>,
-) -> RunOutcome {
-  let timeout_at = timeout_at.or_else(|| st.with_opts(|o| o.run_timeout).flatten().and_then(|d| Instant::now().checked_add(d).map(|dl| (d, dl))));
-  let Ok(out) = run_guarded_poll_with_interrupt(sched, st, task_ctx, (timeout_at, start_gen), job_ctx, poll_once, |_| Poll::<std::convert::Infallible>::Pending).await;
-  out
 }
 
 pub(super) async fn sleep_retry_backoff<I>(
@@ -697,16 +697,8 @@ pub(super) async fn sleep_retry_backoff<I>(
       st.set_removal_reason(TimerRemovalReason::Drained);
       return Poll::Ready(Ok(Some(RunOutcome::Cancelled)));
     }
-    while notified.as_mut().poll(cx).is_ready() {
-      if let Some(out) = check_stop() {
-        return Poll::Ready(Ok(Some(out)));
-      }
-      notified.set(notify.notified());
-      notified.as_mut().enable();
-      fence(Ordering::SeqCst);
-      if let Some(out) = check_stop() {
-        return Poll::Ready(Ok(Some(out)));
-      }
+    if let Some(out) = poll_cancel_notify(cx, notified.as_mut(), notify, &check_stop) {
+      return Poll::Ready(Ok(Some(out)));
     }
     ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(Some(RunOutcome::Interrupted))));
     if sleep.as_mut().poll(cx).is_ready() { Poll::Ready(Ok(None)) } else { Poll::Pending }
@@ -767,11 +759,66 @@ fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: 
   if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Failed(streak) }
 }
 
-pub(super) type RunningAttempt = (Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>);
-
-pub(super) enum OneshotPendingInit {
+pub(in crate::service::scheduler) enum PendingRunInit {
   Running { timeout_at: Option<(Duration, Instant)>, job_ctx: Option<JobContext>, fut: BoxFuture<'static, RunOutcome> },
   Backoff(Duration),
+}
+
+pub(super) async fn run_retry_loop<I, Fut>(
+  (sched, ctx, state): (&Arc<Scheduler>, &Context, &JobState), (label, run_number, can_retry): (&str, u64, bool), (mut started_at, mut start_gen): (Instant, u64), init: PendingRunInit,
+  mut invoke_next: impl FnMut(u32) -> Fut, is_preempted: impl Fn() -> bool, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
+) -> Result<(Instant, Instant, RunOutcome), I>
+where
+  Fut: Future<Output = Result<(Instant, u64, RepeatInvokeRes), ()>>,
+{
+  let mut attempt: u32 = 1;
+  let (mut cur_running, mut pending_backoff) = match init {
+    PendingRunInit::Running { timeout_at, job_ctx, fut } => (Some((timeout_at, job_ctx, fut)), None),
+    PendingRunInit::Backoff(delay) => (None, Some(delay)),
+  };
+  loop {
+    let outcome = if let Some(delay) = pending_backoff.take() {
+      if let Some(stop_out) = sleep_retry_backoff(sched, state, ctx, start_gen, delay, &mut poll_interrupt).await? {
+        return Ok((started_at, Instant::now(), stop_out));
+      }
+      attempt = attempt.saturating_add(1);
+      let Ok((new_start, new_gen, (timeout_at, job_ctx, inv))) = invoke_next(attempt).await else {
+        // Preempted while acquiring task_fn: poll_interrupt will immediately return Ready(ev).
+        return std::future::poll_fn(|cx| poll_interrupt(cx).map(Err)).await;
+      };
+      started_at = new_start;
+      start_gen = new_gen;
+      match inv {
+        Err(fut) => {
+          cur_running = Some((timeout_at, job_ctx, fut));
+          continue;
+        }
+        Ok(outcome) => outcome,
+      }
+    } else {
+      let Some((timeout_at, job_ctx, mut fut)) = cur_running.take() else {
+        return Ok((started_at, Instant::now(), RunOutcome::Cancelled));
+      };
+      let eff_timeout = timeout_at.or_else(|| state.with_opts(|o| o.run_timeout).flatten().and_then(|d| Instant::now().checked_add(d).map(|dl| (d, dl))));
+      let res = run_guarded_poll_with_interrupt(sched, state, ctx, (eff_timeout, start_gen), job_ctx.as_ref(), |cx| fut.as_mut().poll(cx), &mut poll_interrupt).await;
+      if res.is_err() {
+        finish_cooperative_cancel(job_ctx.as_ref(), state.cancel_grace_period(), &mut |cx| fut.as_mut().poll(cx)).await;
+      }
+      drop(fut);
+      res?
+    };
+    let ended_at = Instant::now();
+    if can_retry
+      && is_retryable_outcome(&outcome)
+      && !is_preempted()
+      && let Some(next_delay) = next_retry_delay(sched, state, ctx, attempt)
+    {
+      record_attempt_failure(ctx, state, label, run_number, (started_at, ended_at), sched.clock.now_ms_at(ended_at), outcome);
+      pending_backoff = Some(next_delay);
+      continue;
+    }
+    return Ok((started_at, ended_at, outcome));
+  }
 }
 
 pub(super) struct PendingOneshotRun {
@@ -784,75 +831,36 @@ pub(super) struct PendingOneshotRun {
   pub(super) started_at: Instant,
   pub(super) start_gen: u64,
   pub(super) task_fn: Option<RepeatTaskFn>,
-  pub(super) init: OneshotPendingInit,
+  pub(super) init: PendingRunInit,
 }
 
 pub(super) fn spawn_pending_oneshot(sched: &Arc<Scheduler>, run: PendingOneshotRun) {
   let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), run.ctx.clone(), Arc::clone(&run.state));
-  let PendingOneshotRun { state, ctx, run_number, scheduled_ms, prev_ms, is_manual_trigger, mut started_at, mut start_gen, mut task_fn, init } = run;
+  let PendingOneshotRun { state, ctx, run_number, scheduled_ms, prev_ms, is_manual_trigger, started_at, start_gen, mut task_fn, init } = run;
   match ctx.fiber().task(async move {
     let mut g = CallbackExitGuard { sched: sched_clone, state: guard_state, ctx: task_ctx, completed_normally: false };
-    let mut attempt: u32 = 1;
-    let mut pending_backoff: Option<Duration>;
-    let mut cur_running: Option<RunningAttempt>;
-    match init {
-      OneshotPendingInit::Running { timeout_at, job_ctx, fut } => {
-        cur_running = Some((timeout_at, job_ctx, fut));
-        pending_backoff = None;
-      }
-      OneshotPendingInit::Backoff(delay) => {
-        cur_running = None;
-        pending_backoff = Some(delay);
-      }
-    }
-    loop {
-      if let Some(delay) = pending_backoff.take() {
-        let Ok(stop_opt) = sleep_retry_backoff(&g.sched, &g.state, &g.ctx, start_gen, delay, |_| Poll::<std::convert::Infallible>::Pending).await;
-        if let Some(stop_out) = stop_opt {
-          g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), stop_out);
-          break;
-        }
-        attempt = attempt.saturating_add(1);
-        started_at = Instant::now();
-        start_gen = g.state.interrupt_gen();
-        let fire_ms = g.sched.clock.now_ms_at(started_at);
-        let Some(tf) = task_fn.as_mut() else {
-          g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), RunOutcome::Cancelled);
-          break;
+    let label = oneshot_label(&g.state);
+    let can_retry = task_fn.is_some();
+    let Ok((att_start, ended_at, outcome)) = run_retry_loop(
+      (&g.sched, &g.ctx, &g.state),
+      (label, run_number, can_retry),
+      (started_at, start_gen),
+      init,
+      |attempt| {
+        let now = Instant::now();
+        let next_gen = g.state.interrupt_gen();
+        let fire_ms = g.sched.clock.now_ms_at(now);
+        let inv = match task_fn.as_mut() {
+          Some(tf) => invoke_repeat_fn(&g.sched, &g.ctx, &g.state, tf, (run_number, attempt, is_manual_trigger, false), RepeatFireTimes { scheduled_ms, fire_ms, prev_ms, next_ms: None }, now),
+          None => (None, None, Ok(RunOutcome::Cancelled)),
         };
-        let (timeout_at, job_ctx, inv) =
-          invoke_repeat_fn(&g.sched, &g.ctx, &g.state, tf, (run_number, attempt, is_manual_trigger, false), RepeatFireTimes { scheduled_ms, fire_ms, prev_ms, next_ms: None }, started_at);
-        match inv {
-          Err(fut) => cur_running = Some((timeout_at, job_ctx, fut)),
-          Ok(outcome) => {
-            let ended_at = Instant::now();
-            if is_retryable_outcome(&outcome)
-              && let Some(next_delay) = next_retry_delay(&g.sched, &g.state, &g.ctx, attempt)
-            {
-              record_attempt_failure(&g.ctx, &g.state, oneshot_label(&g.state), run_number, (started_at, ended_at), g.sched.clock.now_ms_at(ended_at), outcome);
-              pending_backoff = Some(next_delay);
-              continue;
-            }
-            g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, ended_at, outcome);
-            break;
-          }
-        }
-      }
-      let Some((timeout_at, job_ctx, mut fut)) = cur_running.take() else { break };
-      let outcome = run_guarded_poll(&g.sched, &g.state, &g.ctx, timeout_at, job_ctx.as_ref(), start_gen, |cx| fut.as_mut().poll(cx)).await;
-      drop(fut);
-      let ended_at = Instant::now();
-      if task_fn.is_some()
-        && is_retryable_outcome(&outcome)
-        && let Some(next_delay) = next_retry_delay(&g.sched, &g.state, &g.ctx, attempt)
-      {
-        record_attempt_failure(&g.ctx, &g.state, oneshot_label(&g.state), run_number, (started_at, ended_at), g.sched.clock.now_ms_at(ended_at), outcome);
-        pending_backoff = Some(next_delay);
-        continue;
-      }
-      g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, ended_at, outcome);
-      break;
-    }
+        std::future::ready(Ok((now, next_gen, inv)))
+      },
+      || false,
+      |_| Poll::<std::convert::Infallible>::Pending,
+    )
+    .await;
+    g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, att_start, ended_at, outcome);
   }) {
     Ok(tracked) => drop(sched.runtime.spawn(tracked)),
     Err(_) => sched.cancel_running_job(&state, state.id),

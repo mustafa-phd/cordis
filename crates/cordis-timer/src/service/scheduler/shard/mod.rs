@@ -380,17 +380,8 @@ impl Shard {
     let (job_id, mut h_idx, remaining_delay, next_run_ms, paused, wake_allow_all) = {
       let Some(job) = inner.get_slot_mut(slot) else { return Ok(SlotPlanOutcome::empty()) };
       let paused = flags & FLAG_PAUSED != 0;
-      let wake = new_policy == OverlapPolicy::AllowAll && !paused && matches!(&job.body, JobBody::Repeat(_)) && job.can_dispatch_manual_work(false);
+      let wake = !paused && matches!(&job.body, JobBody::Repeat(rb) if rb.next_dispatch_policy(new_policy, job.pending_triggers) == OverlapPolicy::AllowAll) && job.can_dispatch_manual_work(false);
       (job.state.id, job.heap_index, job.remaining_delay, load_ts(&job.state.next_run_ms), paused, wake)
-    };
-    let enqueue_allow_all_wake = |inner: &mut ShardInner, dg: Option<u64>, notify: bool| -> (Option<u64>, bool) {
-      inner.manual_triggers.push_back(job_id);
-      if dg.is_some() || notify {
-        (dg, notify)
-      } else {
-        let dg = inner.ensure_driver_gen(self);
-        (dg, dg.is_none() && inner.take_notify_token())
-      }
     };
     let (mut pre_dg, mut pre_notify) = (None, false);
     if paused || h_idx == NONE_SLOT {
@@ -412,7 +403,7 @@ impl Shard {
       }
       h_idx = inner.get_slot_mut(slot).map_or(NONE_SLOT, |j| j.heap_index);
       if paused || h_idx == NONE_SLOT {
-        let (driver_gen, should_notify) = if wake_allow_all { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
+        let (driver_gen, should_notify) = if wake_allow_all { inner.enqueue_manual_trigger(self, job_id, dg, notify) } else { (dg, notify) };
         return Ok(SlotPlanOutcome { driver_gen, should_notify, evicted: None, misfired: None });
       }
       pre_dg = dg;
@@ -424,7 +415,7 @@ impl Shard {
         let dl = inner.heap_keys[h_idx as usize].0;
         inner.heap_upsert_at(slot, h_idx, dl);
       }
-      let (driver_gen, should_notify) = if wake_allow_all { enqueue_allow_all_wake(inner, pre_dg, pre_notify) } else { (pre_dg, pre_notify) };
+      let (driver_gen, should_notify) = if wake_allow_all { inner.enqueue_manual_trigger(self, job_id, pre_dg, pre_notify) } else { (pre_dg, pre_notify) };
       return Ok(SlotPlanOutcome { driver_gen, should_notify, evicted: None, misfired: None });
     }
     let heap_dl = inner.heap_keys[h_idx as usize].0;
@@ -452,7 +443,7 @@ impl Shard {
       Err(next) => SlotPlanOutcome::from_repeat(inner.schedule_repeat_or_evict(self, slot, now, now_ms, next, true)),
     };
     let (dg, notify) = (out.driver_gen.or(pre_dg), out.should_notify || pre_notify);
-    let (driver_gen, should_notify) = if wake_allow_all && out.evicted.is_none() { enqueue_allow_all_wake(inner, dg, notify) } else { (dg, notify) };
+    let (driver_gen, should_notify) = if wake_allow_all && out.evicted.is_none() { inner.enqueue_manual_trigger(self, job_id, dg, notify) } else { (dg, notify) };
     out.driver_gen = driver_gen;
     out.should_notify = should_notify;
     Ok(out)
@@ -655,12 +646,7 @@ impl Shard {
             }
         }
       };
-      if enqueue {
-        inner.manual_triggers.push_back(job_id);
-        inner.ensure_driver_gen(self).map_or_else(|| (None, inner.take_notify_token()), |dg| (Some(dg), false))
-      } else {
-        (None, false)
-      }
+      if enqueue { inner.enqueue_manual_trigger(self, job_id, None, false) } else { (None, false) }
     };
     self.maybe_wake(None, spawn_driver, should_notify);
     true
@@ -738,12 +724,7 @@ impl Shard {
       }
       should_enqueue.then(|| job.sync_pending_work());
       let push_to_worklist = should_enqueue && job.can_dispatch_manual_work(false) && (was_empty || policy == OverlapPolicy::CancelOther);
-      let (dg, notify) = if push_to_worklist {
-        inner.manual_triggers.push_back(job_id);
-        inner.ensure_driver_gen(self).map_or_else(|| (None, inner.take_notify_token()), |dg| (Some(dg), false))
-      } else {
-        (None, false)
-      };
+      let (dg, notify) = if push_to_worklist { inner.enqueue_manual_trigger(self, job_id, None, false) } else { (None, false) };
       (Ok(Some(BackfillOutcome { scheduled_times_ms: candidates, skipped, truncated })), dg, notify)
     };
     self.maybe_wake(sched_opt, spawn_driver, should_notify);

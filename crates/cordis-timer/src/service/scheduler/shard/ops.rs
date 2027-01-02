@@ -50,6 +50,19 @@ impl ShardInner {
     (dg, dg.is_none() && prev_top.is_none_or(|top| dl <= top) && self.take_notify_token())
   }
   #[inline]
+  pub(in crate::service::scheduler) fn enqueue_manual_trigger(&mut self, shard: &Shard, job_id: u64, mut dg: Option<u64>, mut notify: bool) -> (Option<u64>, bool) {
+    self.manual_triggers.push_back(job_id);
+    dg = dg.or_else(|| self.ensure_driver_gen(shard));
+    notify = notify || (dg.is_none() && self.take_notify_token());
+    (dg, notify)
+  }
+  pub(in crate::service::scheduler) fn requeue_and_wake_slot(&mut self, shard: &Shard, slot: usize, job_id: u64) -> (Option<u64>, bool) {
+    let draining = shard.sync.draining.load(Ordering::Acquire);
+    let enqueue_manual = self.get_slot_mut(slot).is_some_and(|j| j.can_dispatch_manual_work(draining));
+    let (dg, notify) = self.requeue_deferred_slot(shard, slot);
+    if enqueue_manual { self.enqueue_manual_trigger(shard, job_id, dg, notify) } else { (dg, notify) }
+  }
+  #[inline]
   fn slot_for_id(id: u64) -> Option<usize> {
     (id != 0).then_some((id & SLOT_MASK) as usize)
   }
@@ -566,7 +579,7 @@ impl ShardInner {
     let mut misfired = None;
     let Some((h_idx, dl)) = self.get_slot_mut(slot).and_then(|j| {
       let plan = match target {
-        Ok(delay) => compute_delay_plan(&j.state, now, now_ms, delay, None, None),
+        Ok(delay) => compute_delay_plan(&j.state, now, now_ms, delay, None),
         Err(ts) => {
           let (plan, info) = compute_at_plan(&j.state, now, now_ms, ts);
           misfired = info.map(|info| MisfireNotice { ctx: j.ctx.clone(), state: Arc::clone(&j.state), timestamp_ms: now_ms, info });

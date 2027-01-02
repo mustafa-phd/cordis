@@ -1,8 +1,8 @@
 use super::exec::{
-  CancelOtherInit, CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, OneshotPendingInit, PendingOneshotRun, PendingRepeatInit, PendingRepeatRun, RepeatDispatch, RepeatDispatchMode,
-  RepeatFireTimes, RepeatRetryMeta, apply_allow_all_disposition_locked, eval_oneshot_outcome, eval_repeat_disposition, finish_cooperative_cancel, finish_repeat_locked, invoke_repeat_fn,
-  is_retryable_outcome, is_run_vetoed, next_retry_delay, oneshot_label, poll_once_caught, post_allow_all_release_locked, prepare_after_dispatch_slot, prepare_repeat_dispatch_slot,
-  record_attempt_failure, return_repeat_task, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke, stop_repeat_at_max_runs,
+  CancelOtherInit, CancelOtherRun, DispatchItem, FinishRepeatCtx, OneshotDispatch, PendingOneshotRun, PendingRepeatRun, PendingRunInit, RepeatDispatch, RepeatDispatchMode, RepeatFireTimes,
+  RepeatRetryMeta, apply_allow_all_disposition_locked, eval_oneshot_outcome, eval_repeat_disposition, finish_cooperative_cancel, finish_repeat_locked, invoke_repeat_fn, is_retryable_outcome,
+  is_run_vetoed, next_retry_delay, oneshot_label, poll_once_caught, post_allow_all_release_locked, prepare_after_dispatch_slot, prepare_repeat_dispatch_slot, record_attempt_failure,
+  return_repeat_task, return_repeat_task_locked, spawn_cancel_other_task, spawn_pending_oneshot, spawn_pending_repeat, start_and_invoke, stop_repeat_at_max_runs,
 };
 use super::{
   AfterTask, DriverDropGuard, EvictedJob, JobBody, PENDING_EVICT_WAKE_THRESHOLD, RepeatTaskFn, RunOutcome, Scheduler, Shard, ShardInner, Slot, check_cancelled_or_disposed, drop_evicted,
@@ -226,7 +226,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
                 started_at: start,
                 start_gen,
                 task_fn: Some(task_fn),
-                init: OneshotPendingInit::Running { timeout_at, job_ctx, fut },
+                init: PendingRunInit::Running { timeout_at, job_ctx, fut },
               },
             );
             *started_at = Some(Instant::now());
@@ -259,7 +259,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
                 started_at: start,
                 start_gen,
                 task_fn: None,
-                init: OneshotPendingInit::Running { timeout_at: None, job_ctx: None, fut: box_unit(fut) },
+                init: PendingRunInit::Running { timeout_at: None, job_ctx: None, fut: box_unit(fut) },
               },
             );
             *started_at = Some(Instant::now());
@@ -296,7 +296,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
                 started_at: start,
                 start_gen,
                 task_fn: None,
-                init: OneshotPendingInit::Running { timeout_at, job_ctx: Some(jctx), fut },
+                init: PendingRunInit::Running { timeout_at, job_ctx: Some(jctx), fut },
               },
             );
             *started_at = Some(Instant::now());
@@ -316,7 +316,7 @@ async fn execute_oneshot_inline(sched: &Arc<Scheduler>, shard: &Shard, dispatch:
     drop(fut_opt);
     spawn_pending_oneshot(
       sched,
-      PendingOneshotRun { state, ctx, run_number, scheduled_ms, prev_ms, is_manual_trigger, started_at: start, start_gen, task_fn: Some(tf), init: OneshotPendingInit::Backoff(delay) },
+      PendingOneshotRun { state, ctx, run_number, scheduled_ms, prev_ms, is_manual_trigger, started_at: start, start_gen, task_fn: Some(tf), init: PendingRunInit::Backoff(delay) },
     );
     return;
   }
@@ -340,7 +340,7 @@ struct PendingCancelOther {
   was_cron_backoff: bool,
   start: Instant,
   start_gen: u64,
-  init: PendingRepeatInit,
+  init: PendingRunInit,
   task_fn: RepeatTaskFn,
 }
 
@@ -394,7 +394,7 @@ fn handle_pending_cancel_other(sched: &Arc<Scheduler>, shard: &Shard, pending: P
         init: CancelOtherInit::Started { meta, started_at: start, start_gen, init },
       },
     );
-  } else if let PendingRepeatInit::Running { job_ctx: Some(jctx), mut fut, .. } = init {
+  } else if let PendingRunInit::Running { job_ctx: Some(jctx), mut fut, .. } = init {
     jctx.cancel();
     sched.sync.active_drivers.fetch_add(1, Ordering::AcqRel);
     sched.sync.activity_gen.fetch_add(1, Ordering::AcqRel);
@@ -467,7 +467,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
     let (start, start_gen) = (*started_at.get_or_insert_with(Instant::now), state.interrupt_gen());
     let meta = RepeatRetryMeta { label, run_number, fire_times, is_manual_trigger, is_backfill };
     let (timeout_at, job_ctx, inv) = invoke_repeat_fn(sched, &ctx, &state, &mut task_fn, (run_number, 1, is_manual_trigger, is_backfill), fire_times, start);
-    let spawn_handoff = |state: Arc<JobState>, ctx: Context, kind: InlineRepeatKind, init: PendingRepeatInit, task_fn: RepeatTaskFn| match kind {
+    let spawn_handoff = |state: Arc<JobState>, ctx: Context, kind: InlineRepeatKind, init: PendingRunInit, task_fn: RepeatTaskFn| match kind {
       InlineRepeatKind::CancelOther { run_gen, resched_gen, was_cron_backoff } => {
         handle_pending_cancel_other(sched, shard, PendingCancelOther { state, ctx, meta, run_gen, resched_gen, was_cron_backoff, start, start_gen, init, task_fn });
       }
@@ -488,7 +488,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
           out
         }
         Poll::Pending => {
-          spawn_handoff(state, ctx, kind, PendingRepeatInit::Running { timeout_at, job_ctx, fut }, task_fn);
+          spawn_handoff(state, ctx, kind, PendingRunInit::Running { timeout_at, job_ctx, fut }, task_fn);
           *started_at = Some(Instant::now());
           return;
         }
@@ -500,7 +500,7 @@ async fn execute_repeat_inline(sched: &Arc<Scheduler>, shard: &Shard, rd: Repeat
       && let Some(delay) = next_retry_delay(sched, &state, &ctx, 1)
     {
       record_attempt_failure(&ctx, &state, label, run_number, (start, end), end_ms, ready_outcome);
-      spawn_handoff(state, ctx, kind, PendingRepeatInit::Backoff(delay), task_fn);
+      spawn_handoff(state, ctx, kind, PendingRunInit::Backoff(delay), task_fn);
       return;
     }
     let disp = eval_repeat_disposition(&ctx, &state, label, run_number, (start, end), || end_ms, ready_outcome);

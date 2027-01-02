@@ -456,9 +456,8 @@ impl TimerHandle {
     };
     let mut out = Vec::with_capacity(limit.min(1024));
     out.push(cur);
-    let base_runs = s.runs();
-    for step in 1..limit {
-      let Some(next) = spec.next_fire_ms_at(s, cur, base_runs.saturating_add(step as u64)) else { break };
+    for _ in 1..limit {
+      let Some(next) = spec.next_fire_ms(s, cur) else { break };
       if next <= cur {
         break;
       }
