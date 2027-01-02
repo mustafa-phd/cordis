@@ -356,3 +356,119 @@ async fn ssr_early_hints_flushes_preloads_before_blocking_render_without_duplica
 
   dispose(&ctx).await;
 }
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn http10_ssr_prepared_stream_attaches_standard_and_extra_link_headers_without_103() {
+  use cordis_ssr::{BootstrapScript, NoncePolicy, RenderOptions, blocking, document, fragment, h, head};
+
+  let (ctx, server) = start_with(|_| {}).await;
+  let gate = Arc::new(Notify::new());
+  let g = Arc::clone(&gate);
+  server
+    .get_async(&ctx, "/ssr-h10", move |_, res| {
+      let gate = Arc::clone(&g);
+      async move {
+        let page = document(
+          "en",
+          h("head").child(h("title").text("Http10SSR")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/page.css")),
+          h("body").child(blocking(async move {
+            timed(gate.notified(), "ssr h10 blocking gate").await;
+            fragment([head([h("link").attr("rel", "stylesheet").attr("href", "/static/dynamic.css")]), h("main").text("ssr-h10-body")])
+          })),
+        );
+        let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_bootstrap_modules([BootstrapScript::new("/static/app.js")]);
+        let extra = vec!["</static/page.css>; rel=preload; as=style".to_owned(), "</static/hero.webp>; rel=preload; as=image".to_owned(), "</static/extra.js>; rel=modulepreload".to_owned()];
+        res.set_html_stream_prepared_with_early_hints(page, opts, &extra).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let port = server.port();
+  let mut tcp = connect_loopback(port).await;
+  tcp.write_all(format!("GET /ssr-h10 HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).await.unwrap();
+  // Release the blocking gate immediately; HTTP/1.0 must not wait for or emit 103 Early Hints.
+  gate.notify_one();
+
+  let mut raw = Vec::new();
+  timed(tcp.read_to_end(&mut raw), "read http1.0 ssr response").await.unwrap();
+  let text = String::from_utf8(raw).expect("utf8 http1.0 ssr response");
+  assert!(!text.contains("103 Early Hints"), "HTTP/1.0 must not emit 103 Early Hints: {text:?}");
+  let (head_part, body_part) = text.split_once("\r\n\r\n").expect("HTTP/1.0 header/body separator");
+  assert!(head_part.starts_with("HTTP/1.0 200 OK\r\n") || head_part.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected status line: {head_part:?}");
+
+  let link_values: Vec<&str> = head_part
+    .lines()
+    .filter_map(|l| {
+      let (k, v) = l.split_once(':')?;
+      k.trim().eq_ignore_ascii_case("link").then(|| v.trim())
+    })
+    .collect();
+  for expected in [
+    "</static/app.js>; rel=modulepreload", "</static/page.css>; rel=preload; as=style", "</static/dynamic.css>; rel=preload; as=style", "</static/hero.webp>; rel=preload; as=image",
+    "</static/extra.js>; rel=modulepreload",
+  ] {
+    let count = link_values.iter().filter(|&&v| v == expected).count();
+    assert_eq!(count, 1, "expected Link header {expected:?} exactly once on HTTP/1.0 200 response; got {link_values:?}");
+  }
+  assert!(body_part.contains("ssr-h10-body"), "missing rendered HTTP/1.0 SSR content: {body_part:?}");
+
+  dispose(&ctx).await;
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn http11_ssr_prepared_stream_deduplicates_extra_links_and_keeps_dynamic_links() {
+  use cordis_ssr::{BootstrapScript, NoncePolicy, RenderOptions, blocking, document, fragment, h, head};
+
+  let (ctx, server) = start_with(|_| {}).await;
+  let gate = Arc::new(Notify::new());
+  let g = Arc::clone(&gate);
+  server
+    .get_async(&ctx, "/ssr-h11-dedup", move |_, res| {
+      let gate = Arc::clone(&g);
+      async move {
+        let page = document(
+          "en",
+          h("head").child(h("title").text("Http11SSR")).child(h("link").attr("rel", "stylesheet").attr("href", "/static/page.css")),
+          h("body").child(blocking(async move {
+            timed(gate.notified(), "ssr h11 blocking gate").await;
+            fragment([head([h("link").attr("rel", "stylesheet").attr("href", "/static/dynamic.css")]), h("main").text("ssr-h11-body")])
+          })),
+        );
+        let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_bootstrap_modules([BootstrapScript::new("/static/app.js")]);
+        let extra = vec!["</static/page.css>; rel=preload; as=style".to_owned(), "</static/hero.webp>; rel=preload; as=image".to_owned(), "</static/extra.js>; rel=modulepreload".to_owned()];
+        res.set_html_stream_prepared_with_early_hints(page, opts, &extra).await?;
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let port = server.port();
+  let mut tcp = connect_loopback(port).await;
+  let mut buf = Vec::new();
+  tcp.write_all(format!("GET /ssr-h11-dedup HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+
+  let hint_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(hint_head.starts_with("HTTP/1.1 103 Early Hints\r\n"), "unexpected 103 head: {hint_head:?}");
+  for early in ["</static/app.js>; rel=modulepreload", "</static/page.css>; rel=preload; as=style", "</static/hero.webp>; rel=preload; as=image", "</static/extra.js>; rel=modulepreload"] {
+    assert!(hint_head.contains(early), "missing {early:?} in 103 Early Hints: {hint_head:?}");
+  }
+
+  gate.notify_one();
+
+  let final_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(final_head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected final head: {final_head:?}");
+  for early in ["</static/app.js>; rel=modulepreload", "</static/page.css>; rel=preload; as=style", "</static/hero.webp>; rel=preload; as=image", "</static/extra.js>; rel=modulepreload"] {
+    assert!(!final_head.contains(early), "duplicate {early:?} on HTTP/1.1 final 200: {final_head:?}");
+  }
+  assert!(final_head.contains("</static/dynamic.css>; rel=preload; as=style"), "missing dynamic Link on HTTP/1.1 final 200: {final_head:?}");
+
+  let mut rest = buf;
+  timed(tcp.read_to_end(&mut rest), "read h11 ssr body").await.unwrap();
+  let body = String::from_utf8(rest).expect("utf8 h11 ssr body");
+  assert!(body.contains("ssr-h11-body"), "missing rendered HTTP/1.1 SSR content: {body:?}");
+
+  dispose(&ctx).await;
+}

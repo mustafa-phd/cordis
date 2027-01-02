@@ -709,9 +709,13 @@ impl Response {
     self.finish_with(|d| Self::apply_ssr_options_inner(d, &opts), FinalizedBody::NativeStream { stream: wrap(stream), content_length: None })
   }
 
+  fn ssr_byte_stream(stream: cordis_ssr::HtmlStream) -> BoxByteStream {
+    Box::pin(futures_util::StreamExt::map(stream, |r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string()))))
+  }
+
   pub fn set_prepared_stream(&self, prepared: cordis_ssr::PreparedStream) -> &Self {
     let (opts, stream) = prepared.into_parts();
-    self.finish_ssr_stream(&opts, Box::pin(futures_util::StreamExt::map(stream, |r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())))))
+    self.finish_ssr_stream(&opts, Self::ssr_byte_stream(stream))
   }
 
   pub async fn set_html_stream_prepared(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> Res<&Self> {
@@ -720,12 +724,26 @@ impl Response {
   }
 
   /// Flushes validated preload `Link` headers as HTTP `103 Early Hints` before awaiting
-  /// `cordis_ssr::prepare_stream_with_options`, avoiding duplicate `Link` headers on the final response.
+  /// `cordis_ssr::prepare_stream_with_options`, avoiding duplicate `Link` headers on the final response
+  /// and attaching any undelivered `Link` headers to the final response when `103 Early Hints` are unsupported.
   pub async fn set_html_stream_prepared_with_early_hints(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions, link_headers: &[String]) -> Res<&Self> {
     Self::resolve_ssr_nonce(&mut opts)?;
     let links = collect_ssr_early_hint_links(&opts, link_headers);
     self.write_early_hints_links(&links)?;
-    Ok(self.set_prepared_stream(cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?))
+    let prepared = cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
+    let (opts, stream) = prepared.into_parts();
+    Ok(self.finish_with(
+      |d| {
+        Self::apply_ssr_options_inner(d, &opts);
+        for hdr in &links {
+          let trimmed = hdr.trim_matches(|c| c == ' ' || c == '\t');
+          if !trimmed.is_empty() && !early_hints_has_link(&d.early_hints, trimmed) && !d.headers.get_all_iter("link").any(|v| v == trimmed) {
+            cordis_ssr::SsrHeaderSink::append_header(d, "link", trimmed);
+          }
+        }
+      },
+      FinalizedBody::Stream { stream: Self::ssr_byte_stream(stream), content_length: None },
+    ))
   }
 
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions) -> &Self {
