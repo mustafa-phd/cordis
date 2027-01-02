@@ -97,7 +97,6 @@ pub(in super::super) fn find_incoming_handler_export(engine: &wasmtime::Engine, 
   super::super::inspect::find_exported_handle_fn(engine, component, super::super::inspect::is_wasi_http_incoming_handler)
 }
 
-pub(in super::super) type WasiHttpProxyPre = super::super::inspect::IncomingHandlerPre<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>;
 pub(in super::super) type WasiHttpProxy = super::super::inspect::IncomingHandler<(Resource<WasiHttpIncomingRequest>, Resource<WasiHttpResponseOutparam>), ()>;
 
 impl WasiHttpProxy {

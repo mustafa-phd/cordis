@@ -177,10 +177,20 @@ async fn wasi_cli_command_stdin_args_env_overrides_policy_and_pool_isolation() {
     "expected CapabilityDenied for max_wasi_env_entries, got: {over_env_entries:?}"
   );
 
-  let exact_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(62))])).await.expect("exact env byte cap (64) must succeed");
+  // Base policy retains BASE=1 (5 bytes) + SHARED=base (10 bytes) = 15 bytes when not overridden.
+  // Adding K1 + 47-byte value (49 bytes) => merged total == 64 bytes (exact cap).
+  let exact_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(47))])).await.expect("exact merged env byte cap (64) must succeed");
   assert_eq!(exact_env_bytes.exit_code, 0);
-  let over_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(63))])).await.expect_err("exceeding env byte cap (65 > 64) must fail");
-  assert!(matches!(root_err(&over_env_bytes), WasmHostError::PayloadTooLarge { actual_bytes: 65, max_bytes: 64 }), "expected PayloadTooLarge for env bytes, got: {over_env_bytes:?}");
+  // Adding K1 + 48-byte value (50 bytes) + 15 retained policy bytes => 65 > 64 (rejected).
+  let over_env_bytes = h.run_wasi_command_with(WasiCommandInput::new().with_env([("K1", "v".repeat(48))])).await.expect_err("exceeding merged env byte cap (65 > 64) must fail");
+  assert!(matches!(root_err(&over_env_bytes), WasmHostError::PayloadTooLarge { actual_bytes: 65, max_bytes: 64 }), "expected PayloadTooLarge for merged env bytes, got: {over_env_bytes:?}");
+  // Overriding BASE and SHARED replaces their retained bytes rather than double-counting them:
+  // BASE=1 (5) + SHARED=1 (7) + K1 + 50-byte value (52) => 64 bytes (allowed).
+  let replaced_env_bytes = h
+    .run_wasi_command_with(WasiCommandInput::new().with_env([("BASE", "1".to_owned()), ("SHARED", "1".to_owned()), ("K1", "v".repeat(50))]))
+    .await
+    .expect("overriding base keys replaces retained bytes");
+  assert_eq!(replaced_env_bytes.exit_code, 0);
 
   f.dispose().await.unwrap();
 

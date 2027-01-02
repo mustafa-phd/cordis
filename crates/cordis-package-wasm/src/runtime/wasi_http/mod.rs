@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{Semaphore, oneshot};
 
 pub(super) use body::ClientCancelGuard;
-pub(super) use linker::{WasiHttpProxy, WasiHttpProxyPre, add_to_linker, find_incoming_handler_export};
+pub(super) use linker::{WasiHttpProxy, add_to_linker, find_incoming_handler_export};
 pub(super) use resources::{
   CapturedOutgoingResponse, CapturedResponseError, finalize_captured_response, into_streaming_response, push_incoming_request_and_outparam, push_streaming_incoming_request_and_outparam,
 };

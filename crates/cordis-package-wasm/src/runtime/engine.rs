@@ -359,28 +359,58 @@ fn configure_compilation_cache(cfg: &mut Config, limits: &WasmResourceLimits) ->
   }))
 }
 pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmComponent) -> Result<PluginPre, wasmtime::Error> {
-  if component.get_export_index(None, "cordis:plugin/guest@1.0.0").is_some() {
-    let instance_pre =
-      linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: cordis:plugin@1.0.0 component failed to link against 1.0.0 host imports: {err}")))?;
-    return Ok(PluginPre::CordisPlugin(bindings::PluginPre::new(instance_pre)?));
+  let has_cordis = component.get_export_index(None, "cordis:plugin/guest@1.0.0").is_some();
+  #[cfg(feature = "wasi-http")]
+  let http_export = wasi_http::find_incoming_handler_export(linker.engine(), component);
+  #[cfg(feature = "wasi-cloud")]
+  let messaging_export = wasi_cloud_messaging::find_incoming_handler_export(linker.engine(), component);
+  let has_cli = component.component_type().exports(linker.engine()).any(|(name, _)| super::inspect::is_wasi_cli_run(name));
+
+  let mut exported_worlds = Vec::new();
+  if has_cordis {
+    exported_worlds.push(super::WasmComponentWorld::CordisPlugin);
   }
   #[cfg(feature = "wasi-http")]
-  if let Some((iface, handle_idx)) = wasi_http::find_incoming_handler_export(linker.engine(), component) {
-    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
-    return Ok(PluginPre::WasiHttpProxy(wasi_http::WasiHttpProxyPre::new(instance_pre, handle_idx)));
+  if http_export.is_some() {
+    exported_worlds.push(super::WasmComponentWorld::WasiHttpProxy);
   }
   #[cfg(feature = "wasi-cloud")]
-  if let Some((iface, handle_idx)) = wasi_cloud_messaging::find_incoming_handler_export(linker.engine(), component) {
-    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {iface} component failed to link against host imports: {err}")))?;
-    return Ok(PluginPre::WasiMessagingHandler(wasi_cloud_messaging::WasiMessagingHandlerPre::new(instance_pre, handle_idx)));
+  if messaging_export.is_some() {
+    exported_worlds.push(super::WasmComponentWorld::WasiMessagingHandler);
   }
-  if component.component_type().exports(linker.engine()).any(|(name, _)| super::inspect::is_wasi_cli_run(name)) {
-    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: wasi:cli/command component failed to link against host imports: {err}")))?;
-    return Ok(PluginPre::WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre::new(instance_pre)?));
+  if has_cli {
+    exported_worlds.push(super::WasmComponentWorld::WasiCliCommand);
   }
-  Err(wasmtime::Error::msg(
-    "ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, `wasi:messaging/incoming-handler@0.2.0-draft`, or `wasi:cli/run@0.2.x`",
-  ))
+  let Some(&primary_world) = exported_worlds.first() else {
+    return Err(wasmtime::Error::msg(
+      "ABI mismatch: component must export `cordis:plugin/guest@1.0.0`, `wasi:http/incoming-handler@0.2.x`, `wasi:messaging/incoming-handler@0.2.0-draft`, or `wasi:cli/run@0.2.x`",
+    ));
+  };
+
+  let primary_label = match primary_world {
+    super::WasmComponentWorld::CordisPlugin => "cordis:plugin@1.0.0",
+    #[cfg(feature = "wasi-http")]
+    super::WasmComponentWorld::WasiHttpProxy => http_export.as_ref().map_or("wasi:http/incoming-handler", |(iface, _)| iface.as_str()),
+    #[cfg(feature = "wasi-cloud")]
+    super::WasmComponentWorld::WasiMessagingHandler => messaging_export.as_ref().map_or("wasi:messaging/incoming-handler", |(iface, _)| iface.as_str()),
+    super::WasmComponentWorld::WasiCliCommand => "wasi:cli/command",
+  };
+  let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: {primary_label} component failed to link against host imports: {err}")))?;
+
+  let cordis_plugin_indices = if has_cordis { Some(bindings::PluginIndices::new(&instance_pre)?) } else { None };
+  let wasi_cli_command_indices = if has_cli { Some(wasmtime_wasi::p2::bindings::CommandIndices::new(&instance_pre)?) } else { None };
+
+  Ok(PluginPre::Single(super::handle::SinglePluginPre {
+    instance_pre,
+    primary_world,
+    exported_worlds: exported_worlds.into_boxed_slice(),
+    cordis_plugin_indices,
+    #[cfg(feature = "wasi-http")]
+    wasi_http_handle_index: http_export.map(|(_, idx)| idx),
+    #[cfg(feature = "wasi-cloud")]
+    wasi_messaging_handle_index: messaging_export.map(|(_, idx)| idx),
+    wasi_cli_command_indices,
+  }))
 }
 static INSPECTION_ENGINE: OnceLock<Engine> = OnceLock::new();
 static INSPECTION_LINKER: OnceLock<Linker<WasmStoreState>> = OnceLock::new();
@@ -474,7 +504,7 @@ pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<Bui
 }
 impl LivePluginInstance {
   pub(super) fn should_recycle_on_checkin(&self) -> bool {
-    if matches!(self.bindings, LiveBindings::WasiCliCommand(_)) {
+    if self.bindings.is_pure_wasi_cli_command() {
       return true;
     }
     if self.ephemeral {
@@ -488,12 +518,8 @@ impl LivePluginInstance {
     if d.host_heap_used_bytes() >= (self.limits.max_wasi_http_host_bytes / 2).max(1) {
       return true;
     }
-    #[cfg(all(feature = "wasi-http", feature = "wasi-cloud"))]
-    if matches!(self.bindings, LiveBindings::WasiHttpProxy(_) | LiveBindings::WasiMessagingHandler(_)) && d.live_wasi_cloud_handles() > 0 {
-      return true;
-    }
-    #[cfg(all(not(feature = "wasi-http"), feature = "wasi-cloud"))]
-    if matches!(self.bindings, LiveBindings::WasiMessagingHandler(_)) && d.live_wasi_cloud_handles() > 0 {
+    #[cfg(feature = "wasi-cloud")]
+    if self.bindings.is_stateless_incoming_handler() && d.live_wasi_cloud_handles() > 0 {
       return true;
     }
     d.live_wasi_handles() >= (self.limits.max_wasi_resources / 2).max(1)
@@ -528,7 +554,7 @@ impl LivePluginInstance {
     if clear_abort_callback {
       self.store.data_mut().ignore_abort = true;
     }
-    let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
+    let Some(plugin_bindings) = &self.bindings.cordis_plugin else {
       return Ok(());
     };
     Self::arm_store(&mut self.store, &self.limits, &self.tick_epoch, self.limits.dispose_fuel, 0)
@@ -807,57 +833,54 @@ impl InstanceFactory {
       Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Instantiate, timeout)),
     };
     store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
-    match bindings {
-      LiveBindings::CordisPlugin(ref plugin_bindings) => {
-        store.data_mut().set_reapply(is_reapply);
-        let apply_outcome = {
-          let call = with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes));
-          match (spec.limits.max_call_duration, init_started) {
-            (Some(total), Some(started)) => match total.saturating_sub(started.elapsed()) {
-              rem if rem.is_zero() => Err(total),
-              rem => run_with_timeout(Some(rem), call).await.map_err(|_| total),
-            },
-            _ => run_with_timeout(None, call).await,
-          }
-        };
-        let d = store.data_mut();
-        match apply_outcome {
-          Ok(Ok(Ok(()))) => {
-            d.set_reapply(false);
-            d.flush_stdio();
-            d.reset_transient_wasi_state();
-            #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-            check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().host_heap_used_bytes(), spec.limits.max_wasi_http_host_bytes, "bytes of host heap (max_wasi_http_host_bytes)")?;
-            #[cfg(feature = "wasi-cloud")]
-            check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().live_wasi_cloud_handles(), spec.limits.max_wasi_resources, "live WASI Cloud handles (max_wasi_resources)")?;
-            check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
-          }
-          Ok(Ok(Err(msg))) => {
-            d.flush_stdio();
-            d.reset_transient_wasi_state();
-            return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
-          }
-          Ok(Err(e)) => {
-            let ex = d.flush_stdio_and_take_stderr_excerpt();
-            d.reset_transient_wasi_state();
-            return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
-          }
-          Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Init, timeout)),
+    if let Some(ref plugin_bindings) = bindings.cordis_plugin {
+      store.data_mut().set_reapply(is_reapply);
+      let apply_outcome = {
+        let call = with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes));
+        match (spec.limits.max_call_duration, init_started) {
+          (Some(total), Some(started)) => match total.saturating_sub(started.elapsed()) {
+            rem if rem.is_zero() => Err(total),
+            rem => run_with_timeout(Some(rem), call).await.map_err(|_| total),
+          },
+          _ => run_with_timeout(None, call).await,
         }
-      }
-      ref other => {
-        let label = match other {
-          #[cfg(feature = "wasi-http")]
-          LiveBindings::WasiHttpProxy(_) => "WASI HTTP proxy instantiation",
+      };
+      let d = store.data_mut();
+      match apply_outcome {
+        Ok(Ok(Ok(()))) => {
+          d.set_reapply(false);
+          d.flush_stdio();
+          d.reset_transient_wasi_state();
+          #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+          check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().host_heap_used_bytes(), spec.limits.max_wasi_http_host_bytes, "bytes of host heap (max_wasi_http_host_bytes)")?;
           #[cfg(feature = "wasi-cloud")]
-          LiveBindings::WasiMessagingHandler(_) => "WASI messaging handler instantiation",
-          _ => "WASI CLI command instantiation",
-        };
-        let d = store.data_mut();
-        d.flush_stdio();
-        d.reset_transient_wasi_state();
-        check_hw(WasmLifecycleStage::Instantiate, label, store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
+          check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().live_wasi_cloud_handles(), spec.limits.max_wasi_resources, "live WASI Cloud handles (max_wasi_resources)")?;
+          check_hw(WasmLifecycleStage::Init, "plugin apply()", store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
+        }
+        Ok(Ok(Err(msg))) => {
+          d.flush_stdio();
+          d.reset_transient_wasi_state();
+          return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
+        }
+        Ok(Err(e)) => {
+          let ex = d.flush_stdio_and_take_stderr_excerpt();
+          d.reset_transient_wasi_state();
+          return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
+        }
+        Err(timeout) => return Err(call_timeout_err(&spec.plugin_name, WasmLifecycleStage::Init, timeout)),
       }
+    } else {
+      let label = match spec.plugin_pre.world() {
+        #[cfg(feature = "wasi-http")]
+        super::WasmComponentWorld::WasiHttpProxy => "WASI HTTP proxy instantiation",
+        #[cfg(feature = "wasi-cloud")]
+        super::WasmComponentWorld::WasiMessagingHandler => "WASI messaging handler instantiation",
+        _ => "WASI CLI command instantiation",
+      };
+      let d = store.data_mut();
+      d.flush_stdio();
+      d.reset_transient_wasi_state();
+      check_hw(WasmLifecycleStage::Instantiate, label, store.data().live_wasi_handles(), spec.limits.max_wasi_resources, "live WASI handles (max_wasi_resources)")?;
     }
     Ok(LivePluginInstance {
       store,

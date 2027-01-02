@@ -116,7 +116,7 @@ pub use handle::{CompiledWasmPlugin, WasiCommandInput, WasiCommandOutput, WasmPl
 pub use http_policy::{ClientIdentity, HttpTlsConfig, WasmHttpPolicy, WasmOutboundTlsConfig, WasmOutboundTlsPolicy};
 pub use inspect::{
   DetectedWasmWorld, InferredCapability, WasmComponentInspection, WasmComponentInterface, WasmLinkCheckResult, WasmManifestCapabilityDiff, detect_component_world_from_exports,
-  diff_manifest_capabilities, infer_capability_for_wit_interface, inspect_wasm_component,
+  detect_component_worlds_from_exports, diff_manifest_capabilities, infer_capability_for_wit_interface, inspect_wasm_component,
 };
 pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
 #[cfg(feature = "wasi-cloud")]

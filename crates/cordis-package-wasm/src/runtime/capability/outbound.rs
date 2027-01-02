@@ -2,6 +2,8 @@ use crate::error::WasmHostError;
 use cordis_integrity::fxhash::FxHashMap;
 use url::Url;
 
+pub(in crate::runtime) type CanonicalHostRule = (String, u8, Vec<(u16, u8)>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SchemeFilter {
   Any,
@@ -486,6 +488,32 @@ impl OutboundHostMatcher {
   }
   pub fn is_empty(&self) -> bool {
     self.rule_count == 0
+  }
+  pub(in crate::runtime) fn canonical_rules(&self) -> (Vec<CanonicalHostRule>, Vec<CanonicalHostRule>) {
+    fn collect_table(table: &HostRuleTable) -> Vec<CanonicalHostRule> {
+      let mut out = Vec::with_capacity(table.len());
+      let mut push_entry = |host: &str, rules: &SchemePortRules| {
+        let mut ports = Vec::new();
+        rules.for_each_port(|p, m| ports.push((p, m)));
+        ports.sort_unstable();
+        out.push((host.to_owned(), rules.any_port_mask, ports));
+      };
+      match table {
+        HostRuleTable::Small(a) => {
+          for &(s, e, ref r) in &a.entries {
+            push_entry(a.slice(s, e), r);
+          }
+        }
+        HostRuleTable::Large(m) => {
+          for (host, r) in m {
+            push_entry(host, r);
+          }
+        }
+      }
+      out.sort_unstable();
+      out
+    }
+    (collect_table(&self.exact), collect_table(&self.wildcards))
   }
   fn insert_intersected(dst_map: &mut HostRuleTable, count: &mut usize, key: &str, a: &SchemePortRules, b: &SchemePortRules) {
     let matched = SchemePortRules::intersect(a, b);

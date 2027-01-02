@@ -73,6 +73,7 @@ pub struct WasmComponentInspection {
   #[serde(serialize_with = "ser_blake3_hex")]
   pub digest: Blake3Hash,
   pub world: DetectedWasmWorld,
+  pub worlds: Vec<DetectedWasmWorld>,
   pub imports: Vec<WasmComponentInterface>,
   pub exports: Vec<WasmComponentInterface>,
   pub inferred_capabilities: Vec<InferredCapability>,
@@ -131,26 +132,36 @@ pub(super) fn is_wasi_cli_run(name: &str) -> bool {
   name == "wasi:cli/run" || name.starts_with("wasi:cli/run@0.2.")
 }
 
-/// Detects the target Cordis world from a component's exported WIT interface names.
-pub fn detect_component_world_from_exports<'a>(exports: impl IntoIterator<Item = &'a str>) -> DetectedWasmWorld {
-  let (mut has_http, mut has_messaging, mut has_cli) = (false, false, false);
+/// Detects all supported Cordis and WASI worlds exported by a component in canonical precedence order.
+pub fn detect_component_worlds_from_exports<'a>(exports: impl IntoIterator<Item = &'a str>) -> Vec<DetectedWasmWorld> {
+  let (mut has_cordis, mut has_http, mut has_messaging, mut has_cli) = (false, false, false, false);
   for name in exports {
     if name == "cordis:plugin/guest@1.0.0" {
-      return DetectedWasmWorld::CordisPlugin;
+      has_cordis = true;
     }
     has_http |= is_wasi_http_incoming_handler(name);
     has_messaging |= is_wasi_messaging_incoming_handler(name);
     has_cli |= is_wasi_cli_run(name);
   }
-  if has_http {
-    DetectedWasmWorld::WasiHttpProxy
-  } else if has_messaging {
-    DetectedWasmWorld::WasiMessagingHandler
-  } else if has_cli {
-    DetectedWasmWorld::WasiCliCommand
-  } else {
-    DetectedWasmWorld::Unknown
+  let mut worlds = Vec::new();
+  if has_cordis {
+    worlds.push(DetectedWasmWorld::CordisPlugin);
   }
+  if has_http {
+    worlds.push(DetectedWasmWorld::WasiHttpProxy);
+  }
+  if has_messaging {
+    worlds.push(DetectedWasmWorld::WasiMessagingHandler);
+  }
+  if has_cli {
+    worlds.push(DetectedWasmWorld::WasiCliCommand);
+  }
+  worlds
+}
+
+/// Detects the primary target Cordis world from a component's exported WIT interface names.
+pub fn detect_component_world_from_exports<'a>(exports: impl IntoIterator<Item = &'a str>) -> DetectedWasmWorld {
+  detect_component_worlds_from_exports(exports).into_iter().next().unwrap_or(DetectedWasmWorld::Unknown)
 }
 
 fn manifest_grants_capability(manifest: &WasmPluginManifest, cap: &str) -> bool {
@@ -216,7 +227,8 @@ pub fn inspect_wasm_component(path: Option<&Path>, bytes: &[u8], check_link: boo
   let mut exports: Vec<WasmComponentInterface> = ty.exports(engine).map(|(name, item)| reflect_component_item(engine, name, item.ty)).collect();
   exports.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
-  let world = detect_component_world_from_exports(exports.iter().map(|e| e.name.as_str()));
+  let worlds = detect_component_worlds_from_exports(exports.iter().map(|e| e.name.as_str()));
+  let world = worlds.first().copied().unwrap_or(DetectedWasmWorld::Unknown);
 
   let mut caps: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
   for imp in &imports {
@@ -231,7 +243,7 @@ pub fn inspect_wasm_component(path: Option<&Path>, bytes: &[u8], check_link: boo
     Err(err) => WasmLinkCheckResult { ok: false, error: Some(err.to_string()) },
   });
 
-  Ok(WasmComponentInspection { size_bytes: bytes.len(), digest, world, imports, exports, inferred_capabilities, link_check })
+  Ok(WasmComponentInspection { size_bytes: bytes.len(), digest, world, worlds, imports, exports, inferred_capabilities, link_check })
 }
 
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -247,28 +259,6 @@ pub(super) fn find_exported_handle_fn(engine: &wasmtime::Engine, component: &Was
 }
 
 #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-pub(super) struct IncomingHandlerPre<Params, Results> {
-  instance_pre: wasmtime::component::InstancePre<super::store::WasmStoreState>,
-  handle_index: wasmtime::component::ComponentExportIndex,
-  _marker: std::marker::PhantomData<fn(Params) -> Results>,
-}
-
-#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-impl<Params, Results> IncomingHandlerPre<Params, Results>
-where
-  Params: wasmtime::component::ComponentNamedList + wasmtime::component::Lower,
-  Results: wasmtime::component::ComponentNamedList + wasmtime::component::Lift,
-{
-  pub(super) fn new(instance_pre: wasmtime::component::InstancePre<super::store::WasmStoreState>, handle_index: wasmtime::component::ComponentExportIndex) -> Self {
-    Self { instance_pre, handle_index, _marker: std::marker::PhantomData }
-  }
-  pub(super) async fn instantiate_async(&self, store: &mut wasmtime::Store<super::store::WasmStoreState>) -> wasmtime::Result<IncomingHandler<Params, Results>> {
-    let instance = self.instance_pre.instantiate_async(&mut *store).await?;
-    Ok(IncomingHandler { handle: instance.get_typed_func::<Params, Results>(&mut *store, &self.handle_index)? })
-  }
-}
-
-#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
 pub(super) struct IncomingHandler<Params, Results> {
   handle: wasmtime::component::TypedFunc<Params, Results>,
 }
@@ -279,6 +269,11 @@ where
   Params: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,
   Results: wasmtime::component::ComponentNamedList + wasmtime::component::Lift + Send + Sync + 'static,
 {
+  pub(super) fn from_instance(
+    store: &mut wasmtime::Store<super::store::WasmStoreState>, instance: &wasmtime::component::Instance, handle_index: &wasmtime::component::ComponentExportIndex,
+  ) -> wasmtime::Result<Self> {
+    Ok(Self { handle: instance.get_typed_func::<Params, Results>(store, handle_index)? })
+  }
   pub(super) async fn call(&self, store: &mut wasmtime::Store<super::store::WasmStoreState>, params: Params) -> wasmtime::Result<Results> {
     self.handle.call_async(store, params).await
   }

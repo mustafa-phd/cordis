@@ -94,7 +94,53 @@ impl WasmPluginLoader {
       other => other,
     })
   }
-  fn prepare_dependencies(&self, root_name: &str, root_bytes_len: usize, trust_store: &TrustStore, trust_store_gen: u64) -> Result<Vec<VerifiedDependencyMeta>, WasmHostError> {
+  fn discover_tuf_bundle_confined(&self, dir: &Path) -> Result<Option<TufMetadataBundle>, WasmHostError> {
+    let Some(anchor) = self.module_root_anchor_sync()? else {
+      return discover_tuf_bundle_in_dir(dir);
+    };
+    let raw_rel = if !dir.is_absolute() {
+      dir
+    } else if let Ok(r) = dir.strip_prefix(&anchor.canonical_root) {
+      r
+    } else if let Some(raw_root) = self.module_root.as_deref()
+      && let Ok(r) = dir.strip_prefix(raw_root)
+    {
+      r
+    } else {
+      let matched = dir.ancestors().find_map(|anc| if std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path()) { dir.strip_prefix(anc).ok() } else { None });
+      let Some(r) = matched else {
+        return Err(WasmHostError::CapabilityDenied(format!("TUF metadata directory {} escapes configured module root {}", dir.display(), anchor.canonical_root.display())));
+      };
+      r
+    };
+    let norm_rel = cordis_fs::normalize_confined_rel_path(raw_rel)
+      .ok_or_else(|| WasmHostError::CapabilityDenied(format!("TUF metadata directory {} escapes configured module root {}", dir.display(), anchor.canonical_root.display())))?;
+    let (rel_opt, display) = if norm_rel.as_os_str().is_empty() { (None, anchor.canonical_root.clone()) } else { (Some(norm_rel.as_path()), anchor.canonical_root.join(&norm_rel)) };
+    discover_tuf_bundle_in_cap_dir(&anchor.dir, rel_opt, &display)
+  }
+  #[allow(clippy::too_many_arguments)]
+  fn verify_tuf_bundle_locked(
+    &self, trust_store: &TrustStore, bundle: &TufMetadataBundle, target_path: &str, bytes: &[u8], targets_threshold: usize, now: u64, plugin_name: &str, digest: Blake3Hash,
+  ) -> Result<(VerifiedTufMeta, VerifiedTargets), WasmHostError> {
+    let mut state_guard = lock(&self.tuf_state);
+    let verify_res = if let Some(state_path) = self.tuf_policy.as_deref().and_then(|p| p.state_path.as_deref()) {
+      update_tuf_state_locked(state_path, &mut state_guard, |candidate| verify_tuf_bundle_for_wasm_at(trust_store, candidate, bundle, target_path, bytes, targets_threshold, now))
+    } else {
+      verify_tuf_bundle_for_wasm_at(trust_store, &mut state_guard, bundle, target_path, bytes, targets_threshold, now)
+    };
+    let (verified_snap, verified_targets) = match verify_res {
+      Ok(pair) => pair,
+      Err(err) => {
+        self.record_ledger_event("wasm.rejected", plugin_name, digest, None);
+        return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: format!("TUF freshness verification failed: {err}") });
+      }
+    };
+    let meta = VerifiedTufMeta::from_verified(&verified_snap, &verified_targets, targets_threshold);
+    Ok((meta, verified_targets))
+  }
+  fn prepare_dependencies(
+    &self, root_name: &str, root_bytes_len: usize, trust_store: &TrustStore, trust_store_gen: u64, root_tuf: Option<(&VerifiedTufMeta, &VerifiedTargets)>,
+  ) -> Result<Vec<VerifiedDependencyMeta>, WasmHostError> {
     if self.dependencies.is_empty() {
       return Ok(Vec::new());
     }
@@ -145,6 +191,29 @@ impl WasmPluginLoader {
       } else {
         (None, None, None)
       };
+      let verified_tuf = if let Some(ref dep_bundle) = dep.tuf_metadata {
+        let dep_target_path = dep_bundle.target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(dep_name);
+        let targets_threshold = self.tuf_policy.as_deref().map_or(1, |p| p.targets_threshold);
+        let now = self.now_unix_secs()?;
+        let (meta, _) = self.verify_tuf_bundle_locked(trust_store, dep_bundle, dep_target_path, &dep.bytes, targets_threshold, now, dep_name, dep_digest)?;
+        Some(meta)
+      } else if self.tuf_policy.is_some() {
+        if let Some((root_meta, root_targets)) = root_tuf {
+          if let Err(err) = root_targets.verify_target_bytes(dep_name, &dep.bytes) {
+            self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
+            return Err(WasmHostError::IntegrityMismatch { plugin_name: dep_name.to_owned(), reason: format!("TUF freshness verification failed for composed dependency `{dep_name}`: {err}") });
+          }
+          Some(root_meta.clone())
+        } else {
+          self.record_ledger_event("wasm.rejected", dep_name, dep_digest, None);
+          return Err(WasmHostError::IntegrityMismatch {
+            plugin_name: dep_name.to_owned(),
+            reason: format!("TUF freshness policy is configured but composed dependency `{dep_name}` has no verified TUF metadata"),
+          });
+        }
+      } else {
+        None
+      };
       out.push(VerifiedDependencyMeta {
         name: dep_name.to_owned(),
         digest: dep_digest,
@@ -153,6 +222,7 @@ impl WasmPluginLoader {
         provenance_signer_key_id,
         provenance_finished_on_unix_secs,
         verified_provenance_policy,
+        verified_tuf,
         capabilities: dep.capabilities.clone(),
         fs_root: dep.fs_root.clone(),
         wasi_policy: dep.wasi_policy.clone(),
@@ -195,11 +265,13 @@ impl WasmPluginLoader {
           name: source_name,
           digest,
           composed_digest: digest,
+          composition_state_digest: digest,
           signer: None,
           provenance_signer_key_id: None,
           provenance_finished_on_unix_secs: None,
           verified_provenance_policy: None,
           verified_provenance_subject: None,
+          verified_tuf: None,
           verified_manifest_digest: None,
           verified_manifest_envelope: None,
           trust_store_gen,
@@ -209,7 +281,6 @@ impl WasmPluginLoader {
       }));
     }
     let ((trust_store, trust_store_gen), manifest_digest) = (self.load_trust_store(), manifest.as_ref().map(manifest_canonical_digest));
-    let dependencies = self.prepare_dependencies(&source_name, bytes.len(), &trust_store, trust_store_gen)?;
     let (v_signer, verified_manifest_envelope, manifest_window) = match manifest.as_mut() {
       Some(m) => {
         let label = if !m.name.trim().is_empty() { m.name.trim() } else { source_name.as_str() };
@@ -269,13 +340,13 @@ impl WasmPluginLoader {
     } else {
       (None, None, None, None)
     };
-    if self.tuf_policy.is_some() || tuf_metadata.is_some() {
+    let root_tuf = if self.tuf_policy.is_some() || tuf_metadata.is_some() {
       let resolved_bundle = if let Some(bundle) = tuf_metadata {
         Some(bundle)
       } else if let Some(dir) = self.tuf_policy.as_deref().and_then(|p| p.metadata_dir.as_deref()) {
-        discover_tuf_bundle_in_dir(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
+        self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
       } else if let Some(dir) = path.as_deref().and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
-        discover_tuf_bundle_in_dir(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
+        self.discover_tuf_bundle_confined(dir).inspect_err(|_| self.record_ledger_event("wasm.rejected", &name, digest, None))?
       } else {
         None
       };
@@ -286,22 +357,15 @@ impl WasmPluginLoader {
       let target_path = bundle.target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).or_else(|| path.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())).unwrap_or(name.as_str());
       let targets_threshold = self.tuf_policy.as_deref().map_or(1, |p| p.targets_threshold);
       let now = self.now_unix_secs()?;
-      let mut state_guard = lock(&self.tuf_state);
-      let mut candidate = state_guard.clone();
-      if let Err(err) = verify_tuf_bundle_for_wasm_at(&trust_store, &mut candidate, &bundle, target_path, &bytes, targets_threshold, now) {
-        self.record_ledger_event("wasm.rejected", &name, digest, None);
-        return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: format!("TUF freshness verification failed: {err}") });
-      }
-      if let Some(state_path) = self.tuf_policy.as_deref().and_then(|p| p.state_path.as_deref())
-        && let Err(err) = save_tuf_state_atomic(state_path, &candidate)
-      {
-        self.record_ledger_event("wasm.rejected", &name, digest, None);
-        return Err(WasmHostError::IntegrityMismatch { plugin_name: name, reason: format!("failed to persist TUF rollback state: {err}") });
-      }
-      *state_guard = candidate;
-    }
+      Some(self.verify_tuf_bundle_locked(&trust_store, &bundle, target_path, &bytes, targets_threshold, now, &name, digest)?)
+    } else {
+      None
+    };
+    let dependencies = self.prepare_dependencies(&name, bytes.len(), &trust_store, trust_store_gen, root_tuf.as_ref().map(|(m, t)| (m, t)))?;
+    let verified_tuf = root_tuf.map(|(m, _)| m);
     let composed_digest = composition_cache_key(digest, &self.dependencies);
-    if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == composed_digest) {
+    let state_digest = composition_state_digest(digest, &self.dependencies);
+    if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == state_digest) {
       return Ok(None);
     }
     Ok(Some(PreparedWasmModule {
@@ -310,11 +374,13 @@ impl WasmPluginLoader {
         name,
         digest,
         composed_digest,
+        composition_state_digest: state_digest,
         signer,
         provenance_signer_key_id,
         provenance_finished_on_unix_secs,
         verified_provenance_policy,
         verified_provenance_subject,
+        verified_tuf,
         verified_manifest_digest,
         verified_manifest_envelope,
         trust_store_gen,

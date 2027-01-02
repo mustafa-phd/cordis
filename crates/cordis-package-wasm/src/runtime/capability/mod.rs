@@ -151,6 +151,31 @@ impl WasmCapabilitySet {
   pub fn deny_all() -> Self {
     Self::default()
   }
+  pub(in crate::runtime) fn hash_canonical_postcard(&self, h: &mut cordis_integrity::Blake3Hasher) {
+    struct SortedCapSet<'a>(&'a CapStringSet);
+    impl serde::Serialize for SortedCapSet<'_> {
+      fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut items: Vec<&str> = self.0.as_hash_set().iter().map(String::as_str).collect();
+        items.sort_unstable();
+        serializer.collect_seq(items)
+      }
+    }
+    let outbound = self.allowed_outbound_hosts.canonical_rules();
+    let messaging = self.allowed_messaging_topics.canonical_patterns();
+    let sets = [
+      SortedCapSet(&self.allowed_inject),
+      SortedCapSet(&self.allowed_events),
+      SortedCapSet(&self.allowed_env),
+      SortedCapSet(&self.allowed_kv_stores),
+      SortedCapSet(&self.allowed_variables),
+      SortedCapSet(&self.allowed_provides),
+      SortedCapSet(&self.allowed_blob_containers),
+      SortedCapSet(&self.allowed_sql_databases),
+      SortedCapSet(&self.allowed_secrets),
+      SortedCapSet(&self.allowed_secret_reveals),
+    ];
+    let _ = h.update_postcard(&(sets, outbound, messaging));
+  }
   pub fn allowed_outbound_hosts(&self) -> &OutboundHostMatcher {
     &self.allowed_outbound_hosts
   }

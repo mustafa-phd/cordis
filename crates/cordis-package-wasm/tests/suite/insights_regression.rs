@@ -3307,3 +3307,29 @@ async fn composed_dependency_capabilities_isolated_from_root() {
   assert_eq!(out, vec![1, 0, 1, 0, 1], "expected [root_ok=1, unpriv_root=0, scoped_dep=1, scoped_root=0, root_restored=1], got: {out:?}");
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn composed_state_digest_tracks_dep_policy_changes_while_reusing_bytecode_cache() {
+  use cordis_package_wasm::{WasmCapabilitySet, WasmComponentDependency, WasmSource};
+
+  let (leaf_wasm, root_wasm) = build_leaf_and_root_pair(11);
+  let loader_a = permissive_loader(WasmResourceLimits::default()).with_dependency(WasmComponentDependency::new("leaf", leaf_wasm.clone()).with_capabilities(WasmCapabilitySet::deny_all()));
+  let c1 = loader_a.compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::default()).await.expect("compile c1").expect("c1");
+
+  // Changing dependency capabilities changes composition_state_digest while keeping bytecode digest() identical.
+  let loader_b = permissive_loader(WasmResourceLimits::default())
+    .with_dependency(WasmComponentDependency::new("leaf", leaf_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_env(["ALLOWED_KEY"])));
+  let c2 = loader_b
+    .compile(WasmSource::bytes("root", root_wasm.clone()), CompileOptions::new().with_skip_if_digest(Some(c1.composition_state_digest())))
+    .await
+    .expect("compile c2")
+    .expect("policy change must not be skipped by skip_if_digest");
+  assert_eq!(c1.digest(), c1.composition_state_digest());
+  assert_eq!(c2.digest(), c2.composition_state_digest());
+  assert_ne!(c2.composition_state_digest(), c1.composition_state_digest(), "composition_state_digest must change when dependency capabilities change");
+
+  // Passing c2.composition_state_digest() to loader_b skips recompilation.
+  let skipped =
+    loader_b.compile(WasmSource::bytes("root", root_wasm), CompileOptions::new().with_skip_if_digest(Some(c2.composition_state_digest()))).await.expect("skip check with matching state digest");
+  assert!(skipped.is_none(), "unchanged root + dep policy must skip recompilation");
+}
