@@ -1556,3 +1556,262 @@ async fn confined_poll_wide_sibling_tree_bounds_open_fds_and_scans_all_dirs() {
   #[cfg(target_os = "linux")]
   wait_until("confined poll thread shutdown after wide sibling test", || async { count_poll_threads() == 0 }).await;
 }
+
+#[cfg(unix)]
+async fn start_hub_pauser(fs: &Fs, pause_url: &url::Url, trigger_name: &str) -> (WatchHarness, oneshot::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+  let (paused_tx, paused_rx) = oneshot::channel();
+  let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+  let paused_tx = Mutex::new(Some(paused_tx));
+  let resume_rx = Mutex::new(Some(resume_rx));
+  let tname = trigger_name.to_owned();
+  let wh = WatchHarness::start_exclusive(
+    fs,
+    pause_url,
+    WatchOptions {
+      debounce_ms: Some(0),
+      recursive: false,
+      mode: WatchMode::Native,
+      filter: Some(WatchFilter::Predicate(Arc::new(move |rel, _| {
+        if rel.ends_with(&tname)
+          && let Some(tx) = paused_tx.lock().unwrap().take()
+        {
+          let _ = tx.send(());
+          if let Some(rx) = resume_rx.lock().unwrap().take() {
+            let _ = rx.recv();
+          }
+        }
+        true
+      }))),
+      ..Default::default()
+    },
+  )
+  .await;
+  (wh, paused_rx, resume_tx)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_rejects_nonexistent_child_under_file_root_and_symlink_toctou() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-file-root-reject");
+  dir.mkdir("pause_dir");
+  dir.mkdir("root_replaced/sub");
+  dir.write("sym_root.txt", "initial");
+  let outside = dir.write("outside.txt", "outside");
+
+  let unconfined = local_fs();
+  let poll_follow = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+
+  // 1. Directory confinement root replaced by a regular file before hub registers child watch.
+  let (pauser1, paused_rx1, resume_tx1) = start_hub_pauser(&unconfined, &dir.url("pause_dir/"), "p1.txt").await;
+  dir.write("pause_dir/p1.txt", "1");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx1).await.expect("pauser1 did not trigger").unwrap();
+
+  let conf_dir_fs = confined_local_fs(&dir.url("root_replaced/"), FsPermissionSet::all());
+  let w_child = conf_dir_fs.watch_async_with(dir.url("root_replaced/sub/"), poll_follow.clone()).await.unwrap();
+  let (err_tx1, err_rx1) = oneshot::channel();
+  let err_tx1 = Mutex::new(Some(err_tx1));
+  let _eu1 = w_child.on_error(move |e| {
+    if let Some(tx) = err_tx1.lock().unwrap().take() {
+      let _ = tx.send(e);
+    }
+  });
+  let ready1 = Arc::new(AtomicUsize::new(0));
+  let r1 = Arc::clone(&ready1);
+  let _ru1 = w_child.on_ready(move || {
+    r1.fetch_add(1, Ordering::AcqRel);
+  });
+
+  std::fs::remove_dir_all(dir.join("root_replaced")).unwrap();
+  std::fs::write(dir.join("root_replaced"), "now-a-regular-file").unwrap();
+  let _ = resume_tx1.send(());
+
+  let err1 = tokio::time::timeout(Duration::from_secs(5), err_rx1).await.expect("timed out waiting for nonexistent child under file root error").unwrap();
+  assert_eq!(err1.code, FsErrorCode::NotFound, "nonexistent child under file root must fail with NotFound, got {err1:?}");
+  assert_eq!(ready1.load(Ordering::Acquire), 0, "invalid confined poll root must never emit ready");
+  w_child.dispose();
+  pauser1.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("zero poll threads after rejected child under file root", || async { count_poll_threads() == 0 }).await;
+
+  // 2. Single-file confinement root replaced by a symlink before hub registers watch (no TOCTOU).
+  let (pauser2, paused_rx2, resume_tx2) = start_hub_pauser(&unconfined, &dir.url("pause_dir/"), "p2.txt").await;
+  dir.write("pause_dir/p2.txt", "2");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx2).await.expect("pauser2 did not trigger").unwrap();
+
+  let conf_file_fs = confined_local_fs(&dir.url("sym_root.txt"), FsPermissionSet::all());
+  let w_sym = conf_file_fs.watch_async_with(dir.url("sym_root.txt"), WatchOptions { recursive: false, ..poll_follow }).await.unwrap();
+  let (err_tx2, err_rx2) = oneshot::channel();
+  let err_tx2 = Mutex::new(Some(err_tx2));
+  let _eu2 = w_sym.on_error(move |e| {
+    if let Some(tx) = err_tx2.lock().unwrap().take() {
+      let _ = tx.send(e);
+    }
+  });
+  let ready2 = Arc::new(AtomicUsize::new(0));
+  let r2 = Arc::clone(&ready2);
+  let _ru2 = w_sym.on_ready(move || {
+    r2.fetch_add(1, Ordering::AcqRel);
+  });
+
+  std::fs::remove_file(dir.join("sym_root.txt")).unwrap();
+  std::os::unix::fs::symlink(&outside, dir.join("sym_root.txt")).unwrap();
+  let _ = resume_tx2.send(());
+
+  let err2 = tokio::time::timeout(Duration::from_secs(5), err_rx2).await.expect("timed out waiting for symlink-replaced file root error").unwrap();
+  assert_eq!(err2.code, FsErrorCode::NotFound, "symlink-replaced file root must fail with NotFound, got {err2:?}");
+  assert_eq!(ready2.load(Ordering::Acquire), 0, "symlink-replaced file root must never emit ready");
+  w_sym.dispose();
+  pauser2.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("zero poll threads after rejected symlink file root", || async { count_poll_threads() == 0 }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_poll_rejects_nonexistent_path_under_unreadable_dir() {
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+  use std::os::unix::process::CommandExt as _;
+
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-unreadable-dir");
+  if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+    assert!(std::env::var_os("CORDIS_FS_DROPPED_UID").is_none(), "privilege drop failed for watch_polling::confined_poll_rejects_nonexistent_path_under_unreadable_dir: still running as uid 0");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "watch_polling::confined_poll_rejects_nonexistent_path_under_unreadable_dir", "--nocapture"])
+      .env("CORDIS_FS_DROPPED_UID", "1")
+      .uid(65534)
+      .gid(65534)
+      .output()
+      .expect("spawn unprivileged UID 65534 probe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "unprivileged probe failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("1 passed"), "unprivileged probe did not run target test:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    return;
+  }
+
+  dir.mkdir("pause_dir");
+  let unreadable_dir = dir.mkdir("unreadable");
+  dir.mkdir("unreadable/child");
+
+  let unconfined = local_fs();
+  let (pauser, paused_rx, resume_tx) = start_hub_pauser(&unconfined, &dir.url("pause_dir/"), "p.txt").await;
+  dir.write("pause_dir/p.txt", "1");
+  tokio::time::timeout(Duration::from_secs(3), paused_rx).await.expect("pauser did not trigger").unwrap();
+
+  let conf_fs = confined_local_fs(&dir.url("unreadable/"), FsPermissionSet::all());
+  let opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+  let w = conf_fs.watch_async_with(dir.url("unreadable/child/"), opts).await.unwrap();
+  let (err_tx, err_rx) = oneshot::channel();
+  let err_tx = Mutex::new(Some(err_tx));
+  let _eu = w.on_error(move |e| {
+    if let Some(tx) = err_tx.lock().unwrap().take() {
+      let _ = tx.send(e);
+    }
+  });
+  let ready = Arc::new(AtomicUsize::new(0));
+  let r = Arc::clone(&ready);
+  let _ru = w.on_ready(move || {
+    r.fetch_add(1, Ordering::AcqRel);
+  });
+
+  // Remove child and revoke all permissions on the confinement directory before hub processes registration.
+  std::fs::remove_dir(dir.join("unreadable/child")).unwrap();
+  std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let _ = resume_tx.send(());
+
+  let err_res = tokio::time::timeout(Duration::from_secs(5), err_rx).await;
+  let _ = std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o755));
+
+  let err = err_res.expect("timed out waiting for unreadable directory error").unwrap();
+  assert_eq!(err.code, FsErrorCode::PermissionDenied, "nonexistent path under unreadable dir must fail with PermissionDenied, got {err:?}");
+  assert_eq!(ready.load(Ordering::Acquire), 0, "unreadable confined poll root must never emit ready");
+
+  w.dispose();
+  pauser.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("zero poll threads after rejected unreadable dir", || async { count_poll_threads() == 0 }).await;
+}
+
+#[tokio::test]
+async fn confined_poll_valid_single_file_and_directory_roots() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let dir = TestDir::new("confined-poll-valid-roots");
+  let file_a = dir.write("a.txt", "aaaa");
+  let file_b = dir.write("b.txt", "1111");
+  dir.mkdir("tree/sub");
+
+  let fs_a = confined_local_fs(&dir.url("a.txt"), FsPermissionSet::all());
+  let fs_b = confined_local_fs(&dir.url("b.txt"), FsPermissionSet::all());
+  let fs_tree = confined_local_fs(&dir.url("tree/"), FsPermissionSet::all());
+
+  // 1. Two sibling single-file confined poll roots (both mtime and compare_contents modes) work accurately without colliding.
+  for compare_contents in [false, true] {
+    let opts = WatchOptions { debounce_ms: Some(0), recursive: false, mode: WatchMode::Poll, poll_interval_ms: Some(25), compare_contents, follow_symlinks: true, ..Default::default() };
+    let mut w_a = WatchHarness::start_exclusive(&fs_a, &dir.url("a.txt"), opts.clone()).await;
+    let mut w_b = WatchHarness::start_exclusive(&fs_b, &dir.url("b.txt"), opts).await;
+
+    if compare_contents {
+      let mtime_a = std::fs::metadata(&file_a).unwrap().modified().unwrap();
+      let mtime_b = std::fs::metadata(&file_b).unwrap().modified().unwrap();
+      std::fs::write(&file_a, "bbbb-v2").unwrap();
+      std::fs::File::options().write(true).open(&file_a).unwrap().set_modified(mtime_a).unwrap();
+      std::fs::write(&file_b, "2222-v2").unwrap();
+      std::fs::File::options().write(true).open(&file_b).unwrap().set_modified(mtime_b).unwrap();
+    } else {
+      std::fs::write(&file_a, "aaaa-v2").unwrap();
+      bump_mtime(&fs_a, &dir.url("a.txt"), 2_000).await;
+      std::fs::write(&file_b, "1111-v2").unwrap();
+      bump_mtime(&fs_b, &dir.url("b.txt"), 2_000).await;
+    }
+
+    let mut a_saw_b = false;
+    let got_a = next_matching_event(
+      &mut w_a.rx,
+      Duration::from_secs(5),
+      |e| {
+        if e.url.as_str().ends_with("/b.txt") {
+          a_saw_b = true;
+        }
+      },
+      |e| e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/a.txt"),
+    )
+    .await;
+    assert!(got_a.is_some(), "single-file confined poll root a.txt must emit Modify (compare_contents={compare_contents})");
+    assert!(!a_saw_b, "single-file confined poll root a.txt must not receive events for b.txt");
+
+    let mut b_saw_a = false;
+    let got_b = next_matching_event(
+      &mut w_b.rx,
+      Duration::from_secs(5),
+      |e| {
+        if e.url.as_str().ends_with("/a.txt") {
+          b_saw_a = true;
+        }
+      },
+      |e| e.kind == WatchEventKind::Modify && e.url.as_str().ends_with("/b.txt"),
+    )
+    .await;
+    assert!(got_b.is_some(), "single-file confined poll root b.txt must emit Modify (compare_contents={compare_contents})");
+    assert!(!b_saw_a, "single-file confined poll root b.txt must not receive events for a.txt");
+
+    w_a.dispose();
+    w_b.dispose();
+    #[cfg(target_os = "linux")]
+    wait_until("confined poll threads shutdown after single-file root test", || async { count_poll_threads() == 0 }).await;
+  }
+
+  // 2. Valid subdirectory under a confined directory poll root works accurately.
+  let dir_opts = WatchOptions { debounce_ms: Some(0), recursive: true, mode: WatchMode::Poll, poll_interval_ms: Some(25), follow_symlinks: true, ..Default::default() };
+  let mut w_sub = WatchHarness::start_exclusive(&fs_tree, &dir.url("tree/sub/"), dir_opts).await;
+  dir.write("tree/sub/nested.txt", "hello");
+  w_sub.expect(WatchEventKind::Create, "/tree/sub/nested.txt").await;
+
+  w_sub.dispose();
+  #[cfg(target_os = "linux")]
+  wait_until("confined poll thread shutdown after directory root test", || async { count_poll_threads() == 0 }).await;
+}
