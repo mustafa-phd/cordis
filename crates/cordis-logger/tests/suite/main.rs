@@ -13,6 +13,7 @@ mod file_reopen;
 mod instrument;
 #[cfg(feature = "json")]
 mod json_schema;
+mod log_bridge;
 mod logger;
 #[cfg(not(target_arch = "wasm32"))]
 mod queue_races;

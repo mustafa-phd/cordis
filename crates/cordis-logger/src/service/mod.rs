@@ -1,4 +1,5 @@
 mod dispatch;
+mod log_bridge;
 mod logger;
 
 use std::cell::Cell;
@@ -15,6 +16,7 @@ use cordis_core::lock::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, Disposable, EffectOutput, Scoped, Service};
 use serde::{Deserialize, Serialize};
 
+pub use log_bridge::LogBridge;
 pub use logger::Logger;
 
 pub(crate) use dispatch::level_allows;
