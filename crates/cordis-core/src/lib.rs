@@ -12,7 +12,7 @@ mod reflect;
 mod service;
 
 pub use component::{Component, Plugin};
-pub use context::{Context, RootHandle};
+pub use context::{Context, ContextScopeGuard, RootHandle};
 pub use events::{
   AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, DispatchReport, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventMode, EventOptions, EventSubscriber,
   EventSubscriptions, EventTraceReport, EventTraceSession, FiberErrorReport, InternalFiberEvent, InternalFiberPayload, InternalReplaceEvent, InternalReplacePayload, InternalStatusEvent,
@@ -29,11 +29,11 @@ pub use utils::{AbortController, AbortSignal, AbortSubscription, AggregateError,
 pub mod prelude {
   pub use crate::{
     AbortController, AbortSignal, AbortSubscription, AggregateError, AsyncCascadeMode, AsyncMode, AsyncNext, AsyncWildcardEvent, BoxFuture, CallableService, Component, ContainerSnapshot, Context,
-    CoreError, DependencyEdge, DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventOptions, EventSubscriber,
-    EventSubscriptions, EventTraceReport, EventTraceSession, Fiber, FiberErrorReport, FiberInfo, FiberOptions, FiberSnapshot, FiberState, Inject, InternalFiberEvent, InternalFiberPayload,
-    InternalReplaceEvent, InternalReplacePayload, InternalServiceEvent, InternalServicePayload, InternalStatusEvent, InternalStatusPayload, ListenerEvent, ListenerInfo, ListenerTrace,
-    MaxListenersWarning, MultiLifetime, MutAsyncMode, MutSyncMode, NewListenerEvent, Plugin, RealmId, RemoveListenerEvent, RootHandle, Scoped, Service, ServiceChangePayload, ServiceDecoratorInfo,
-    ServiceEvent, ServiceInfo, ServiceKind, ServiceLocator, ServiceTarget, ServiceVisibility, SkipReason, SkippedListener, SyncMode, ValidationIssue, ValidationOptions, ValidationReport,
-    WildcardEvent, event_key, impl_service,
+    ContextScopeGuard, CoreError, DependencyEdge, DispatchReport, Disposable, EffectOutput, ErrorEvent, EventControl, EventKey, EventListenerKind, EventListenerObserver, EventOptions,
+    EventSubscriber, EventSubscriptions, EventTraceReport, EventTraceSession, Fiber, FiberErrorReport, FiberInfo, FiberOptions, FiberSnapshot, FiberState, Inject, InternalFiberEvent,
+    InternalFiberPayload, InternalReplaceEvent, InternalReplacePayload, InternalServiceEvent, InternalServicePayload, InternalStatusEvent, InternalStatusPayload, ListenerEvent, ListenerInfo,
+    ListenerTrace, MaxListenersWarning, MultiLifetime, MutAsyncMode, MutSyncMode, NewListenerEvent, Plugin, RealmId, RemoveListenerEvent, RootHandle, Scoped, Service, ServiceChangePayload,
+    ServiceDecoratorInfo, ServiceEvent, ServiceInfo, ServiceKind, ServiceLocator, ServiceTarget, ServiceVisibility, SkipReason, SkippedListener, SyncMode, ValidationIssue, ValidationOptions,
+    ValidationReport, WildcardEvent, event_key, impl_service,
   };
 }

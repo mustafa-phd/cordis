@@ -737,11 +737,16 @@ impl EventShard {
   );
   #[cold]
   #[inline(never)]
-  fn flush_pending(&self) -> Arc<ShardSnap> {
+  fn flush_pending_for(&self, target: Option<&str>) -> Option<Arc<ShardSnap>> {
     let (out, old, old_fast) = {
       let mut st = lock(&self.state);
+      if let Some(name) = target
+        && st.buckets.get(name).is_none()
+      {
+        return None;
+      }
       if !self.pending_inserts.load(Ordering::Acquire) {
-        return self.snap.load_full();
+        return Some(self.snap.load_full());
       }
       let ShardState { buckets, pending_keys, has_snap } = &mut *st;
       let mut pending = Vec::new();
@@ -797,7 +802,7 @@ impl EventShard {
       (out, old, old_fast)
     };
     drop((old, old_fast));
-    out
+    Some(out)
   }
   #[cold]
   #[inline(never)]
@@ -816,8 +821,8 @@ impl EventShard {
   }
   #[inline]
   fn load_clean_snap(&self) -> Arc<ShardSnap> {
-    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
-    if matches!(&*snap, ShardSnap::Dirty) { self.flush_pending() } else { snap }
+    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending_for(None).unwrap_or_else(|| self.snap.load_full()) } else { self.snap.load_full() };
+    if matches!(&*snap, ShardSnap::Dirty) { self.flush_pending_for(None).unwrap_or(snap) } else { snap }
   }
   #[inline]
   fn load_slot(&self, name: &str, slot: &TopicSlot) -> Option<Arc<HookSnap>> {
@@ -828,7 +833,13 @@ impl EventShard {
   }
   #[inline]
   pub(super) fn load_topic_snap(&self, name: &str) -> Option<Arc<HookSnap>> {
-    let slot = match &*self.load_clean_snap() {
+    let snap = if self.pending_inserts.load(Ordering::Acquire) {
+      self.flush_pending_for(Some(name))?
+    } else {
+      let s = self.snap.load_full();
+      if matches!(&*s, ShardSnap::Dirty) { self.flush_pending_for(Some(name))? } else { s }
+    };
+    let slot = match &*snap {
       ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
       ShardSnap::Map(m) => m.get(name).cloned()?,
       _ => return None,

@@ -2,7 +2,7 @@ use super::{
   ServiceVisibility, ValueCheckFn,
   binding::{ServiceBinding, SlotData},
   registry::ServiceRegistryInner,
-  tls::{OverrideMode, SVC_SHARDS},
+  tls::{OverrideMode, SVC_SHARDS, TypedBucket},
 };
 use crate::{
   context::Context,
@@ -10,7 +10,7 @@ use crate::{
   utils::{AnyArc, CachePadded, IdPath, RealmMap, SingleOrMap, lock::lock},
 };
 use arc_swap::ArcSwap;
-use std::sync::{Arc, LazyLock, Mutex, atomic::Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Clone)]
 pub(super) struct OverrideEntry {
@@ -23,7 +23,7 @@ pub(super) struct OverrideEntry {
 type OverrideShardMap = RealmMap<Arc<[OverrideEntry]>>;
 static EMPTY_OVERRIDE_SHARD: LazyLock<Arc<OverrideShardMap>> = LazyLock::new(|| Arc::new(OverrideShardMap::default()));
 struct OverrideShard {
-  write_lock: Mutex<()>,
+  write_lock: Mutex<usize>,
   entries: ArcSwap<OverrideShardMap>,
 }
 pub(super) struct OverrideRegistry {
@@ -31,28 +31,31 @@ pub(super) struct OverrideRegistry {
 }
 impl Default for OverrideRegistry {
   fn default() -> Self {
-    Self { shards: std::array::from_fn(|_| CachePadded(OverrideShard { write_lock: Mutex::new(()), entries: ArcSwap::new(Arc::clone(&EMPTY_OVERRIDE_SHARD)) })) }
+    Self { shards: std::array::from_fn(|_| CachePadded(OverrideShard { write_lock: Mutex::new(0), entries: ArcSwap::new(Arc::clone(&EMPTY_OVERRIDE_SHARD)) })) }
   }
 }
 impl OverrideRegistry {
-  pub(super) fn insert(&self, si: usize, name: Arc<str>, realm: RealmId, entry: OverrideEntry) {
+  pub(super) fn insert(&self, si: usize, name: Arc<str>, realm: RealmId, entry: OverrideEntry, bucket: &TypedBucket) {
     let shard = &self.shards[si & (SVC_SHARDS - 1)];
     let old = {
-      let _w = lock(&shard.write_lock);
+      let mut count = lock(&shard.write_lock);
       let mut next_map = (**shard.entries.load()).clone();
       let mut next = next_map.get(&name, realm).map(|v| v.to_vec()).unwrap_or_default();
       let key = (entry.scope_path.len(), entry.id);
       let pos = next.partition_point(|e| (e.scope_path.len(), e.id) > key);
       next.insert(pos, entry);
       next_map.insert(name, realm, Arc::from(next));
-      shard.entries.swap(Arc::new(next_map))
+      let old = shard.entries.swap(Arc::new(next_map));
+      *count += 1;
+      bucket.set_overrides_and_bump(true);
+      old
     };
     drop(old);
   }
-  fn remove(&self, si: usize, name: &str, realm: RealmId, id: u64) -> bool {
+  fn remove(&self, si: usize, name: &str, realm: RealmId, id: u64, bucket: &TypedBucket) -> bool {
     let shard = &self.shards[si & (SVC_SHARDS - 1)];
     let (removed, old) = {
-      let _w = lock(&shard.write_lock);
+      let mut count = lock(&shard.write_lock);
       let cur = shard.entries.load();
       let Some(list) = cur.get(name, realm) else { return false };
       let Some(pos) = list.iter().position(|e| e.id == id) else { return false };
@@ -64,7 +67,10 @@ impl OverrideRegistry {
       } else {
         next_map.insert(Arc::from(name), realm, Arc::from(next));
       }
-      (true, shard.entries.swap(Arc::new(next_map)))
+      let old = shard.entries.swap(Arc::new(next_map));
+      *count = count.saturating_sub(1);
+      bucket.set_overrides_and_bump(*count > 0);
+      (true, old)
     };
     drop(old);
     removed
@@ -106,7 +112,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn has_shard_overrides(&self, si: usize) -> bool {
-    self.by_type[si & (SVC_SHARDS - 1)].override_count.load(Ordering::Acquire) != 0
+    self.by_type[si & (SVC_SHARDS - 1)].has_overrides()
   }
   #[inline]
   fn slot_check_in_realm(&self, name: &str, si: usize, realm: RealmId) -> Option<ValueCheckFn> {
@@ -135,16 +141,7 @@ impl ServiceRegistryInner {
   }
   fn remove_override(&self, name: &str, name_hash: u64, realm: RealmId, id: u64) -> bool {
     let si = self.shard_idx(name_hash, realm);
-    if let Some(reg) = self.overrides.get()
-      && reg.remove(si, name, realm, id)
-    {
-      let bucket = &self.by_type[si];
-      bucket.override_count.fetch_sub(1, Ordering::AcqRel);
-      bucket.ver.fetch_add(1, Ordering::Release);
-      true
-    } else {
-      false
-    }
+    self.overrides.get().is_some_and(|reg| reg.remove(si, name, realm, id, &self.by_type[si]))
   }
   #[inline]
   pub(crate) fn notify_if_active_override(&self, binding: &ServiceBinding) {

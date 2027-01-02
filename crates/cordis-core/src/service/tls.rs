@@ -18,7 +18,7 @@ use std::{
   collections::VecDeque,
   sync::{
     Arc, LazyLock, OnceLock, RwLock, Weak,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
   },
 };
 
@@ -346,9 +346,26 @@ pub(super) struct NamedSlotLookup<'a> {
   pub(super) override_mode: OverrideMode,
 }
 
+pub(super) const TYPED_VER_HAS_OVERRIDES: u64 = 1 << 63;
+const TYPED_VER_MASK: u64 = !TYPED_VER_HAS_OVERRIDES;
+
 pub(super) struct TypedBucket {
   pub(super) single: ArcSwapOption<TypedEntry>,
   pub(super) map: ArcSwap<TypedShard>,
   pub(super) ver: AtomicU64,
-  pub(super) override_count: AtomicUsize,
+}
+impl TypedBucket {
+  #[inline(always)]
+  pub(super) fn bump_ver(&self) {
+    _ = self.ver.try_update(Ordering::Release, Ordering::Relaxed, |v| Some((v & TYPED_VER_HAS_OVERRIDES) | (v.wrapping_add(1) & TYPED_VER_MASK)));
+  }
+  #[inline(always)]
+  pub(super) fn set_overrides_and_bump(&self, has_overrides: bool) {
+    let flag = if has_overrides { TYPED_VER_HAS_OVERRIDES } else { 0 };
+    _ = self.ver.try_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(flag | (v.wrapping_add(1) & TYPED_VER_MASK)));
+  }
+  #[inline(always)]
+  pub(super) fn has_overrides(&self) -> bool {
+    (self.ver.load(Ordering::Acquire) & TYPED_VER_HAS_OVERRIDES) != 0
+  }
 }

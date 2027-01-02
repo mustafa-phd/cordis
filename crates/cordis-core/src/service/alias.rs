@@ -44,7 +44,7 @@ impl ServiceRegistryInner {
     }
     let old_single = slot.single.load().as_deref().is_some_and(|e| e.tid == tid && e.realm == realm && e.binding.id == bid).then(|| slot.single.swap(None)).flatten();
     let old = cell.swap(None);
-    slot.ver.fetch_add(1, Ordering::Release);
+    slot.bump_ver();
     Some((old, old_single))
   }
   pub(super) fn remove_reverse_alias(&self, target: &str, target_realm: RealmId, bid: u64) {
@@ -77,7 +77,7 @@ impl ServiceRegistryInner {
     if let Some(cell) = cur.get(&(tid, realm)) {
       let old = cell.swap(Some(Arc::clone(&entry)));
       let old_single = slot.single.swap(Some(entry));
-      slot.ver.fetch_add(1, Ordering::Release);
+      slot.bump_ver();
       return (None, old, old_single);
     }
     let mut next = (**cur).clone();
@@ -87,7 +87,7 @@ impl ServiceRegistryInner {
     next.insert((tid, realm), Arc::new(ArcSwapOption::from(Some(Arc::clone(&entry)))));
     let old_map = slot.map.swap(Arc::new(next));
     let old_single = slot.single.swap(Some(entry));
-    slot.ver.fetch_add(1, Ordering::Release);
+    slot.bump_ver();
     (Some(old_map), None, old_single)
   }
   pub(super) fn write_slot(
@@ -289,7 +289,7 @@ impl ServiceRegistryInner {
       }
     };
     let si = self.shard_idx(binding.name_hash, binding.realm);
-    self.by_type[si].ver.fetch_add(1, Ordering::Release);
+    self.by_type[si].bump_ver();
     let had_deps = first_dep.is_some() || !rest_deps.is_empty();
     if notify {
       self.notify_service_change_with_deps(&binding.ctx, &binding.name, binding.realm, binding.visibility, first_dep, rest_deps);

@@ -115,6 +115,7 @@ impl Context {
     emit_with[E: EventKey<Mode = SyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if s.has_lazy::<E>(true) { s.emit::<E>(&make_payload()) } else { Ok(()) } };
     emit_mut_with[E: EventKey<Mode = MutSyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if !s.has_lazy::<E>(true) { Ok(None) } else { let mut p = make_payload(); s.emit_mut::<E>(&mut p).map(|st| Some((p, st))) } };
     bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; dispatch_traced!(&s.inner.root.events, &s.inner.scope, s.fiber().ancestor_ids(), |T| s.bail_inner::<T, E, R>(payload)) };
+    bail_with[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; if s.has_lazy::<E>(true) { s.bail::<E, R>(&make_payload()) } else { Ok(None) } };
   );
   impl_ctx_fwd!(async:
     bail_async_traced[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { if let Err(e) = s.check_can_emit::<E>() { return (Err(e), DispatchReport::empty(E::NAME)); } let (r, rep) = s.bail_async_inner::<true, E, R>(payload).await; (r, s.finish_traced_report(E::NAME, rep)) };
@@ -227,6 +228,13 @@ impl Context {
     emit_async_parallel[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| async move { s.check_can_emit_agg::<E>()?; EventBus::emit_async_parallel_fast::<E>(s, payload, concurrency).await };
     emit_mut_async[E: EventKey<Mode = MutAsyncMode>](payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ => |s| async move { s.check_can_emit::<E>()?; EventBus::emit_mut_async_in_scope::<E>(s, payload).await };
   );
+  pub(crate) fn report_error_in_scope(&self, scope: &Scope, err: CoreError) {
+    if self.inner.scope == *scope {
+      self.report_error(err);
+    } else {
+      self.map_inner(|i| i.scope = scope.clone()).report_error(err);
+    }
+  }
   pub fn report_error(&self, err: CoreError) {
     let (fiber, err) = (self.fiber(), err.with_fiber(&self.fiber().name()));
     let extra = if SyncDepthGuard::is_at_limit() {
@@ -356,7 +364,7 @@ impl Context {
     let disp = fiber.attach_event_hook(self, Arc::clone(bus), Arc::clone(&entry), effect_label).inspect_err(|_| {
       entry.state.swap(STATE_DEAD, Ordering::SeqCst);
     })?;
-    let disp_weak = disp.downgrade();
+    let disp_weak = disp.downgrade_with_fiber(fiber);
     _ = entry.disposable.set(disp_weak.clone());
     if let Some(sig) = options.signal {
       let sub = sig.on_abort_scoped(move || disp_weak.dispose_sync());
@@ -366,7 +374,7 @@ impl Context {
     }
     let needs_new_meta = bus.has_meta_targets(0);
     if needs_new_meta && entry.state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != STATE_DEAD).then_some(s | STATE_ANNOUNCED_BIT)).is_ok() {
-      bus.emit_meta_event::<NewListenerEvent>(&entry);
+      bus.emit_meta_event::<NewListenerEvent>(&entry, Some(self));
     }
     if entry.is_alive() {
       bus.delta_live(&entry, true);
