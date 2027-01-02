@@ -51,6 +51,27 @@ pub(crate) fn write_chunked_and_flush<W, E>(
   }
   flush(writer)
 }
+#[inline]
+pub(crate) fn with_fmt_str<R>(args: core::fmt::Arguments<'_>, f: impl FnOnce(&str) -> R) -> R {
+  match args.as_str() {
+    Some(msg) => f(msg),
+    None => f(&alloc::fmt::format(args)),
+  }
+}
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http", feature = "wasi-cloud")))]
+pub(crate) fn take_memory_chunk(data: &mut Vec<u8>, offset: &mut usize, max_bytes: usize) -> Option<Vec<u8>> {
+  if *offset >= data.len() {
+    return None;
+  }
+  let n = (data.len() - *offset).min(max_bytes.max(1));
+  if *offset == 0 && n == data.len() {
+    return Some(core::mem::take(data));
+  }
+  let end = *offset + n;
+  let chunk = data[*offset..end].to_vec();
+  *offset = end;
+  Some(chunk)
+}
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]
@@ -86,8 +107,8 @@ pub mod prelude {
   #[cfg(feature = "json")]
   pub use crate::wasi_http::Json;
   pub use crate::wasi_http::{
-    Extension, Extensions, ExtractError, FromRef, FromRequest, HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Next, Params, Path, Postcard, Query, Request, Response,
-    Router, Scheme, State, StreamingHttpHandler, StreamingRequest, StreamingResponse,
+    Extension, Extensions, ExtractError, FromRef, FromRequest, Handler, Headers, HttpError, HttpHandler, HttpHeaders, IntoErrorResponse, IntoResponse, Method, Next, Params, Path, Postcard, Query,
+    Request, Response, Router, Scheme, State, StreamingHttpHandler, StreamingRequest, StreamingResponse,
   };
   pub use crate::{
     ConfigEncoding, ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope,

@@ -4,14 +4,10 @@ use crate::services::{SERVICE_LOGGER, logger::LogEntry, logger::LogEntryRef, log
 rpc_fns! { SERVICE_LOGGER; log(entry: &LogEntry) => "log", entry => (); }
 pub fn log_fmt(level: LogLevel, target: impl AsRef<str>, args: core::fmt::Arguments<'_>) -> Result<(), String> {
   let target = target.as_ref();
-  let send = |message: &str| {
+  crate::with_fmt_str(args, |message| {
     let entry = LogEntryRef { level, target, message, fields: &[] as &[(&str, &str)] };
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
-  };
-  match args.as_str() {
-    Some(msg) => send(msg),
-    None => send(&alloc::fmt::format(args)),
-  }
+  })
 }
 macro_rules! logger_level_fns {
   ($($name:ident => $level:ident;)*) => {
@@ -74,10 +70,7 @@ impl Logger {
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
   }
   pub fn log_fmt(&self, level: LogLevel, args: core::fmt::Arguments<'_>) -> Result<(), String> {
-    match args.as_str() {
-      Some(msg) => self.log(level, msg),
-      None => self.log(level, alloc::fmt::format(args)),
-    }
+    crate::with_fmt_str(args, |msg| self.log(level, msg))
   }
   pub fn with_fields<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, fields: I) -> Self {
     let iter = fields.into_iter();
@@ -103,10 +96,7 @@ impl Logger {
     rpc_raw(SERVICE_LOGGER, "log", &entry).map(|_| ())
   }
   pub fn log_fmt_with_fields<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(&self, level: LogLevel, args: core::fmt::Arguments<'_>, fields: I) -> Result<(), String> {
-    match args.as_str() {
-      Some(msg) => self.log_with_fields(level, msg, fields),
-      None => self.log_with_fields(level, alloc::fmt::format(args), fields),
-    }
+    crate::with_fmt_str(args, |msg| self.log_with_fields(level, msg, fields))
   }
   logger_methods! { error / error_with => Error; warn / warn_with => Warn; info / info_with => Info; debug / debug_with => Debug; trace / trace_with => Trace; }
 }

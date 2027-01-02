@@ -2,7 +2,7 @@
 
 #[cfg(feature = "json")]
 use super::Json;
-use super::{IntoErrorResponse, IntoResponse, Params, Request, Response};
+use super::{HttpHeaders, IntoErrorResponse, IntoResponse, Method, Params, Request, Response};
 use alloc::{format, string::String, vec::Vec};
 use core::{
   fmt,
@@ -100,6 +100,32 @@ pub struct State<T>(pub T);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Extension<T>(pub T);
 
+/// Extracts the incoming request's [`HttpHeaders`] (also implements [`IntoResponse`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Headers(pub HttpHeaders);
+
+impl Deref for Headers {
+  type Target = HttpHeaders;
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl DerefMut for Headers {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl IntoResponse for Headers {
+  #[inline]
+  fn into_response(self) -> Response {
+    self.0.into_response()
+  }
+}
+
 macro_rules! impl_wrapper_deref {
   ($($ty:ident),+ $(,)?) => {
     $(
@@ -188,6 +214,48 @@ impl<S> FromRequest<S> for Request {
   #[inline]
   fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
     Ok(req)
+  }
+}
+
+impl<S> FromRequest<S> for HttpHeaders {
+  type Error = ExtractError;
+
+  #[inline]
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(req.headers.clone())
+  }
+
+  #[inline]
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(req.headers)
+  }
+}
+
+impl<S> FromRequest<S> for Headers {
+  type Error = ExtractError;
+
+  #[inline]
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(Self(req.headers.clone()))
+  }
+
+  #[inline]
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(Self(req.headers))
+  }
+}
+
+impl<S> FromRequest<S> for Method {
+  type Error = ExtractError;
+
+  #[inline]
+  fn from_request(req: &Request, _params: &Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(req.method.clone())
+  }
+
+  #[inline]
+  fn from_request_owned(req: Request, _params: Params, _state: &S) -> Result<Self, Self::Error> {
+    Ok(req.method)
   }
 }
 
@@ -455,3 +523,55 @@ impl_from_request_tuple!(A => a, B => b; C => c);
 impl_from_request_tuple!(A => a, B => b, C => c; D => d);
 impl_from_request_tuple!(A => a, B => b, C => c, D => d; E => e);
 impl_from_request_tuple!(A => a, B => b, C => c, D => d, E => e; F => f);
+
+/// Axum-style multi-argument route handler accepting zero or more [`FromRequest`] extractors
+/// and returning any [`IntoResponse`] value.
+///
+/// Earlier arguments extract by reference (`FromRequest::from_request`), while the final
+/// argument extracts by value (`FromRequest::from_request_owned`) to avoid cloning bodies
+/// or owned request payloads.
+pub trait Handler<T, S = ()>: 'static {
+  fn call(&self, req: Request, params: Params, state: &S) -> Response;
+}
+
+impl<F, R, S> Handler<(), S> for F
+where
+  F: Fn() -> R + 'static,
+  R: IntoResponse,
+{
+  #[inline]
+  fn call(&self, _req: Request, _params: Params, _state: &S) -> Response {
+    (self)().into_response()
+  }
+}
+
+macro_rules! impl_handler {
+  ($($ty:ident => $var:ident),* ; $last_ty:ident => $last_var:ident) => {
+    impl<F, R, S, $($ty: FromRequest<S>,)* $last_ty: FromRequest<S>> Handler<($($ty,)* $last_ty,), S> for F
+    where
+      F: Fn($($ty,)* $last_ty) -> R + 'static,
+      R: IntoResponse,
+    {
+      fn call(&self, req: Request, params: Params, state: &S) -> Response {
+        $(let $var = match $ty::from_request(&req, &params, state) {
+          Ok(v) => v,
+          Err(err) => return err.into_error_response(),
+        };)*
+        let $last_var = match $last_ty::from_request_owned(req, params, state) {
+          Ok(v) => v,
+          Err(err) => return err.into_error_response(),
+        };
+        (self)($($var,)* $last_var).into_response()
+      }
+    }
+  };
+}
+
+impl_handler!(; T1 => t1);
+impl_handler!(T1 => t1; T2 => t2);
+impl_handler!(T1 => t1, T2 => t2; T3 => t3);
+impl_handler!(T1 => t1, T2 => t2, T3 => t3; T4 => t4);
+impl_handler!(T1 => t1, T2 => t2, T3 => t3, T4 => t4; T5 => t5);
+impl_handler!(T1 => t1, T2 => t2, T3 => t3, T4 => t4, T5 => t5; T6 => t6);
+impl_handler!(T1 => t1, T2 => t2, T3 => t3, T4 => t4, T5 => t5, T6 => t6; T7 => t7);
+impl_handler!(T1 => t1, T2 => t2, T3 => t3, T4 => t4, T5 => t5, T6 => t6, T7 => t7; T8 => t8);

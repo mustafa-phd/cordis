@@ -84,10 +84,7 @@ pub fn log(level: HostLogLevel, message: &str) {
   host::log(level, message);
 }
 pub fn log_fmt(level: HostLogLevel, args: core::fmt::Arguments<'_>) {
-  match args.as_str() {
-    Some(msg) => log(level, msg),
-    None => log(level, &alloc::fmt::format(args)),
-  }
+  crate::with_fmt_str(args, |msg| log(level, msg));
 }
 #[macro_export]
 macro_rules! trace {

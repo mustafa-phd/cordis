@@ -21,10 +21,7 @@ impl_err!(BlobError, |s, f| match s {
   Self::Utf8(msg) => write!(f, "blobstore UTF-8 error: {msg}"),
 });
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> BlobError {
-  BlobError::Store(String::from("wasi:blobstore requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(BlobError, BlobError::Store, "wasi:blobstore");
 
 pub struct Container {
   name: String,
@@ -214,17 +211,7 @@ impl IncomingValueStream {
   }
   #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
   pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, BlobError> {
-    if self.offset >= self.data.len() {
-      return Ok(None);
-    }
-    let n = (self.data.len() - self.offset).min(max_bytes.clamp(1, 65_536));
-    if self.offset == 0 && n == self.data.len() {
-      return Ok(Some(core::mem::take(&mut self.data)));
-    }
-    let end = self.offset + n;
-    let chunk = self.data[self.offset..end].to_vec();
-    self.offset = end;
-    Ok(Some(chunk))
+    Ok(crate::take_memory_chunk(&mut self.data, &mut self.offset, max_bytes.clamp(1, 65_536)))
   }
 }
 
