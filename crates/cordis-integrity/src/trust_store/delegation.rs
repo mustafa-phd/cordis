@@ -67,13 +67,7 @@ impl PathDelegation {
     self.validate_common()?;
     self.key_ids.sort_unstable();
     self.key_ids.dedup();
-    normalize_items(&mut self.path_patterns, normalize_path_pattern)?;
-    if !self.path_hash_prefixes.is_empty() {
-      normalize_items(&mut self.path_hash_prefixes, normalize_hash_prefix)?;
-      self.path_hash_prefixes.sort_unstable();
-      self.path_hash_prefixes.dedup();
-    }
-    Ok(())
+    normalize_paths_and_prefixes(&mut self.path_patterns, &mut self.path_hash_prefixes)
   }
 
   /// Validates that this delegation is already in canonical wire form.
@@ -82,12 +76,7 @@ impl PathDelegation {
     if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
       return Err(IntegrityError::Serialization(format!("path delegation {:?} key_ids must be strictly sorted and unique", self.name)));
     }
-    check_canonical_items(&self.path_patterns, normalize_path_pattern, "path delegation pattern")?;
-    check_canonical_items(&self.path_hash_prefixes, normalize_hash_prefix, "path delegation hash prefix")?;
-    if !self.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]) {
-      return Err(IntegrityError::Serialization(format!("path delegation {:?} path_hash_prefixes must be strictly sorted and unique", self.name)));
-    }
-    Ok(())
+    validate_canonical_paths_and_prefixes(&self.name, &self.path_patterns, &self.path_hash_prefixes, "path delegation")
   }
 
   pub(super) fn prune_revoked_keys(&mut self, revoked: &[Blake3Hash]) {
@@ -134,19 +123,37 @@ pub(super) fn target_path_hash_hex(normalized_path: &str) -> [u8; 64] {
   crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes())
 }
 
-fn normalize_items(items: &mut [String], normalize: fn(&str) -> Result<Cow<'_, str>, IntegrityError>) -> Result<(), IntegrityError> {
-  for item in items {
-    if let Cow::Owned(owned) = normalize(item)? {
-      *item = owned;
-    }
+pub(super) fn normalize_paths_and_prefixes(patterns: &mut [String], prefixes: &mut Vec<String>) -> Result<(), IntegrityError> {
+  normalize_items(patterns, normalize_path_pattern)?;
+  if !prefixes.is_empty() {
+    normalize_items(prefixes, normalize_hash_prefix)?;
+    prefixes.sort_unstable();
+    prefixes.dedup();
   }
   Ok(())
 }
 
-fn check_canonical_items(items: &[String], normalize: fn(&str) -> Result<Cow<'_, str>, IntegrityError>, label: &str) -> Result<(), IntegrityError> {
+pub(super) fn validate_canonical_paths_and_prefixes(name: &str, patterns: &[String], prefixes: &[String], label: &str) -> Result<(), IntegrityError> {
+  for item in patterns {
+    if normalize_path_pattern(item)?.as_ref() != item.as_str() {
+      return Err(IntegrityError::Serialization(format!("non-canonical {label} pattern {item:?}")));
+    }
+  }
+  for item in prefixes {
+    if normalize_hash_prefix(item)?.as_ref() != item.as_str() {
+      return Err(IntegrityError::Serialization(format!("non-canonical {label} hash prefix {item:?}")));
+    }
+  }
+  if !prefixes.windows(2).all(|w| w[0] < w[1]) {
+    return Err(IntegrityError::Serialization(format!("{label} {name:?} path_hash_prefixes must be strictly sorted and unique")));
+  }
+  Ok(())
+}
+
+fn normalize_items(items: &mut [String], normalize: fn(&str) -> Result<Cow<'_, str>, IntegrityError>) -> Result<(), IntegrityError> {
   for item in items {
-    if normalize(item)?.as_ref() != item.as_str() {
-      return Err(IntegrityError::Serialization(format!("non-canonical {label} {item:?}")));
+    if let Cow::Owned(owned) = normalize(item)? {
+      *item = owned;
     }
   }
   Ok(())
@@ -280,6 +287,47 @@ fn literal_dir_prefix(pattern: &str) -> &str {
   pattern
 }
 
+/// Common pattern/hash-prefix accessors shared by [`PathDelegation`] and TUF [`super::DelegatedRole`]
+/// for zero-allocation indexed delegation matching.
+pub(super) trait DelegationRule {
+  fn roles_bits(&self) -> u8;
+  fn path_patterns(&self) -> &[String];
+  fn path_hash_prefixes(&self) -> &[String];
+  #[inline]
+  fn uses_hash_prefixes(&self) -> bool {
+    !self.path_hash_prefixes().is_empty()
+  }
+}
+
+impl DelegationRule for PathDelegation {
+  #[inline]
+  fn roles_bits(&self) -> u8 {
+    self.roles.bits()
+  }
+  #[inline]
+  fn path_patterns(&self) -> &[String] {
+    &self.path_patterns
+  }
+  #[inline]
+  fn path_hash_prefixes(&self) -> &[String] {
+    &self.path_hash_prefixes
+  }
+}
+
+/// Iterates set rule indices in a 256-bit delegation match mask in ascending declaration order.
+#[inline]
+pub(super) fn for_each_rule_bit<B>(mask: &[u64; 4], mut f: impl FnMut(usize) -> core::ops::ControlFlow<B>) -> core::ops::ControlFlow<B> {
+  for (word_idx, &word) in mask.iter().enumerate() {
+    let mut w = word;
+    while w != 0 {
+      let tz = w.trailing_zeros() as usize;
+      w &= w - 1;
+      f((word_idx << 6) + tz)?;
+    }
+  }
+  core::ops::ControlFlow::Continue(())
+}
+
 /// Precompiled zero-regex delegation index for O(1) exact/prefix/hash-bin lookup and
 /// prefix-pruned wildcard evaluation with zero heap allocations during lookup.
 #[derive(Debug, Clone, Default)]
@@ -316,8 +364,37 @@ fn parse_hex_nibble(b: u8) -> u8 {
   }
 }
 
+#[inline]
+fn mark_matching_rules<R: DelegationRule>(matched: &mut [u64; 4], delegations: &[R], rules: &[u16], role_mask: u8) {
+  for &r in rules {
+    if (delegations[r as usize].roles_bits() & role_mask) != 0 {
+      set_rule_bit(matched, r);
+    }
+  }
+}
+
+#[inline]
+fn mark_matching_wildcards<R: DelegationRule>(matched: &mut [u64; 4], delegations: &[R], entries: &[(u16, u16)], normalized_path: &str, role_mask: u8) {
+  for &(r, pat_idx) in entries {
+    let ri = r as usize;
+    if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
+      continue;
+    }
+    let rule = &delegations[ri];
+    if (rule.roles_bits() & role_mask) != 0 && pattern_matches(&rule.path_patterns()[pat_idx as usize], normalized_path) {
+      set_rule_bit(matched, r);
+    }
+  }
+}
+
 impl DelegationIndex {
-  pub(super) fn rebuild(&mut self, delegations: &[PathDelegation]) {
+  pub(super) fn from_rules<R: DelegationRule>(delegations: &[R]) -> Self {
+    let mut index = Self::default();
+    index.rebuild(delegations);
+    index
+  }
+
+  pub(super) fn rebuild<R: DelegationRule>(&mut self, delegations: &[R]) {
     self.exact_paths.clear();
     self.dir_prefixes.clear();
     self.prefix_wildcards.clear();
@@ -333,7 +410,7 @@ impl DelegationIndex {
       let r = rule_idx as u16;
       if rule.uses_hash_prefixes() {
         self.has_hash_prefixes = true;
-        for prefix in &rule.path_hash_prefixes {
+        for prefix in rule.path_hash_prefixes() {
           let pb = prefix.as_bytes();
           if pb.len() == 1 {
             let nib = parse_hex_nibble(pb[0]) as usize;
@@ -349,7 +426,7 @@ impl DelegationIndex {
         }
         continue;
       }
-      for (pat_idx, pat) in rule.path_patterns.iter().enumerate() {
+      for (pat_idx, pat) in rule.path_patterns().iter().enumerate() {
         let has_wild = pat.bytes().any(|b| b == b'*' || b == b'?');
         if !has_wild {
           if pat.ends_with('/') {
@@ -371,15 +448,18 @@ impl DelegationIndex {
 
   /// Returns a 256-bit mask of delegation indices (in `delegations`) matching `normalized_path`
   /// whose `roles` overlap `role_mask`, with zero heap allocations.
-  pub(super) fn match_rules(&self, delegations: &[PathDelegation], normalized_path: &str, role_mask: u8) -> [u64; 4] {
+  #[inline]
+  pub(super) fn match_rules<R: DelegationRule>(&self, delegations: &[R], normalized_path: &str, role_mask: u8) -> [u64; 4] {
+    self.match_rules_with_digest(delegations, normalized_path, role_mask, &mut None)
+  }
+
+  /// Same as [`Self::match_rules`], reusing a lazily computed target-path BLAKE3 digest across
+  /// multiple delegation levels when hash-prefix rules are present.
+  pub(super) fn match_rules_with_digest<R: DelegationRule>(&self, delegations: &[R], normalized_path: &str, role_mask: u8, target_digest: &mut Option<Blake3Hash>) -> [u64; 4] {
     let mut matched = [0u64; 4];
 
     if let Some(rules) = self.exact_paths.get(normalized_path) {
-      for &r in rules {
-        if (delegations[r as usize].roles.bits() & role_mask) != 0 {
-          set_rule_bit(&mut matched, r);
-        }
-      }
+      mark_matching_rules(&mut matched, delegations, rules, role_mask);
     }
 
     let check_dir = !self.dir_prefixes.is_empty();
@@ -392,52 +472,22 @@ impl DelegationIndex {
         }
         let prefix = &normalized_path[..=i];
         if check_dir && let Some(rules) = self.dir_prefixes.get(prefix) {
-          for &r in rules {
-            if (delegations[r as usize].roles.bits() & role_mask) != 0 {
-              set_rule_bit(&mut matched, r);
-            }
-          }
+          mark_matching_rules(&mut matched, delegations, rules, role_mask);
         }
         if check_pw && let Some(entries) = self.prefix_wildcards.get(prefix) {
-          for &(r, pat_idx) in entries {
-            let ri = r as usize;
-            if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
-              continue;
-            }
-            let rule = &delegations[ri];
-            if (rule.roles.bits() & role_mask) != 0 && pattern_matches(&rule.path_patterns[pat_idx as usize], normalized_path) {
-              set_rule_bit(&mut matched, r);
-            }
-          }
+          mark_matching_wildcards(&mut matched, delegations, entries, normalized_path, role_mask);
         }
       }
     }
 
-    for &(r, pat_idx) in &self.root_wildcards {
-      let ri = r as usize;
-      if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
-        continue;
-      }
-      let rule = &delegations[ri];
-      if (rule.roles.bits() & role_mask) != 0 && pattern_matches(&rule.path_patterns[pat_idx as usize], normalized_path) {
-        set_rule_bit(&mut matched, r);
-      }
-    }
+    mark_matching_wildcards(&mut matched, delegations, &self.root_wildcards, normalized_path, role_mask);
 
     if self.has_hash_prefixes {
-      let digest = crate::hash::blake3_hash(normalized_path.as_bytes());
+      let digest = *target_digest.get_or_insert_with(|| crate::hash::blake3_hash(normalized_path.as_bytes()));
       let b0 = digest.as_bytes()[0];
-      for &r in &self.hash_nibble_buckets[(b0 >> 4) as usize] {
-        if (delegations[r as usize].roles.bits() & role_mask) != 0 {
-          set_rule_bit(&mut matched, r);
-        }
-      }
+      mark_matching_rules(&mut matched, delegations, &self.hash_nibble_buckets[(b0 >> 4) as usize], role_mask);
       if let Some(rules) = self.hash_byte_exact.get(&b0) {
-        for &r in rules {
-          if (delegations[r as usize].roles.bits() & role_mask) != 0 {
-            set_rule_bit(&mut matched, r);
-          }
-        }
+        mark_matching_rules(&mut matched, delegations, rules, role_mask);
       }
       if let Some(rules) = self.hash_byte_long.get(&b0) {
         let mut hex_buf: Option<[u8; 64]> = None;
@@ -447,11 +497,11 @@ impl DelegationIndex {
             continue;
           }
           let rule = &delegations[ri];
-          if (rule.roles.bits() & role_mask) == 0 {
+          if (rule.roles_bits() & role_mask) == 0 {
             continue;
           }
           let buf = hex_buf.get_or_insert_with(|| crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes()));
-          if hash_prefix_matches(&rule.path_hash_prefixes, core::str::from_utf8(buf).unwrap_or("")) {
+          if hash_prefix_matches(rule.path_hash_prefixes(), core::str::from_utf8(buf).unwrap_or("")) {
             set_rule_bit(&mut matched, r);
           }
         }

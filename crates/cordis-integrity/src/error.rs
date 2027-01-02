@@ -139,6 +139,10 @@ pub enum IntegrityError {
     threshold: usize,
     valid_signatures: usize,
   },
+  DsseThresholdNotMet {
+    threshold: usize,
+    valid_signatures: usize,
+  },
   Serialization(String),
   SequenceMismatch {
     index: usize,
@@ -253,6 +257,9 @@ impl_display_error!(IntegrityError, |s, f| match s {
   }
   Self::TargetsThresholdNotMet { target_role, threshold, valid_signatures } => {
     write!(f, "TUF targets metadata {target_role:?} signature threshold not met: required {threshold}, got {valid_signatures}")
+  }
+  Self::DsseThresholdNotMet { threshold, valid_signatures } => {
+    write!(f, "DSSE signature threshold not met: required {threshold}, got {valid_signatures}")
   }
   Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
   Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),

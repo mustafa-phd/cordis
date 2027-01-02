@@ -286,28 +286,14 @@ fn is_valid_lowercase_hex(hex: &str) -> bool {
   !hex.is_empty() && hex.len().is_multiple_of(2) && is_lowercase_hex(hex)
 }
 
-const B64_LUT: [u8; 256] = {
-  let mut t = [0xFFu8; 256];
-  let mut i = 0u8;
-  while i < 26 {
-    t[(b'A' + i) as usize] = i;
-    t[(b'a' + i) as usize] = i + 26;
-    i += 1;
-  }
-  let mut d = 0u8;
-  while d < 10 {
-    t[(b'0' + d) as usize] = d + 52;
-    d += 1;
-  }
-  t[b'+' as usize] = 62;
-  t[b'/' as usize] = 63;
-  t
-};
-
 /// Validates RFC 4648 standard base64 (canonical padding & zero trailing bits) and its decoded
-/// byte length in a single pass without allocating a decoded buffer.
+/// byte length using `base64::engine::general_purpose::STANDARD` without heap allocation.
 fn validate_standard_base64(input: &str, max_decoded: usize, limit_kind: &'static str, err_label: &'static str) -> Result<usize, IntegrityError> {
   use crate::error::{check_limit, ser_err};
+  use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+  const CHUNK_B64: usize = 1024;
+  const CHUNK_RAW: usize = (CHUNK_B64 / 4) * 3;
 
   let bytes = input.as_bytes();
   if bytes.is_empty() {
@@ -316,44 +302,20 @@ fn validate_standard_base64(input: &str, max_decoded: usize, limit_kind: &'stati
   if !bytes.len().is_multiple_of(4) {
     return Err(ser_err(format!("invalid {err_label} base64: length {} is not a multiple of 4", bytes.len())));
   }
-  let chunks = bytes.as_chunks::<4>().0;
-  let (last, prefix) = chunks.split_last().ok_or_else(|| ser_err(format!("invalid {err_label} base64")))?;
-  for &[a, b, c, d] in prefix {
-    if (B64_LUT[a as usize] | B64_LUT[b as usize] | B64_LUT[c as usize] | B64_LUT[d as usize]) >= 64 {
-      return Err(ser_err(format!("invalid {err_label} base64: unexpected character")));
+  let mut scratch = [0u8; CHUNK_RAW];
+  let mut decoded_len = 0usize;
+  let mut offset = 0usize;
+  while offset < bytes.len() {
+    let end = (offset + CHUNK_B64).min(bytes.len());
+    let chunk = &bytes[offset..end];
+    let n = BASE64_STANDARD.decode_slice(chunk, &mut scratch).map_err(|e| ser_err(format!("invalid {err_label} base64: {e}")))?;
+    if end < bytes.len() && n != CHUNK_RAW {
+      return Err(ser_err(format!("invalid {err_label} base64: misplaced padding")));
     }
+    decoded_len = decoded_len.saturating_add(n);
+    check_limit(decoded_len, max_decoded, limit_kind)?;
+    offset = end;
   }
-  let [a, b, c, d] = *last;
-  let (va, vb) = (B64_LUT[a as usize], B64_LUT[b as usize]);
-  if (va | vb) >= 64 {
-    return Err(ser_err(format!("invalid {err_label} base64: unexpected character")));
-  }
-  let decoded_len = match (c, d) {
-    (b'=', b'=') => {
-      if (vb & 0x0F) != 0 {
-        return Err(ser_err(format!("invalid {err_label} base64: non-zero trailing bits")));
-      }
-      prefix.len() * 3 + 1
-    }
-    (_, b'=') => {
-      let vc = B64_LUT[c as usize];
-      if vc >= 64 {
-        return Err(ser_err(format!("invalid {err_label} base64: unexpected character")));
-      }
-      if (vc & 0x03) != 0 {
-        return Err(ser_err(format!("invalid {err_label} base64: non-zero trailing bits")));
-      }
-      prefix.len() * 3 + 2
-    }
-    (b'=', _) => return Err(ser_err(format!("invalid {err_label} base64: misplaced padding"))),
-    _ => {
-      if (B64_LUT[c as usize] | B64_LUT[d as usize]) >= 64 {
-        return Err(ser_err(format!("invalid {err_label} base64: unexpected character")));
-      }
-      chunks.len() * 3
-    }
-  };
-  check_limit(decoded_len, max_decoded, limit_kind)?;
   Ok(decoded_len)
 }
 

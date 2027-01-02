@@ -1644,3 +1644,458 @@ fn tuf_targets_cycle_with_distinct_keys_terminates_cleanly_and_honors_terminatin
   assert_eq!(res, None);
   assert!(!fetched.iter().any(|r| r == "fallback"), "fallback sibling must not be traversed after terminating cyclic back-edge");
 }
+
+#[test]
+fn tuf_delegation_rejects_revoked_key_expired_metadata_and_snapshot_mismatches() {
+  let (ts_kp, snap_kp, root_targets_kp, del_kp) = (kp(190), kp(191), kp(192), kp(193));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let del_id = del_kp.public_key().key_id();
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(TargetsDelegations::new(vec![del_kp.public_key().clone()], vec![DelegatedRole::new("team-sec", vec![del_id], 1, vec!["sec/**".into()], true).unwrap()]).unwrap())
+    .unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta).unwrap().to_postcard().unwrap();
+
+  let target_entry = TargetEntry::for_bytes("sec/app.wasm", b"secure-wasm").unwrap();
+  let child_meta = TargetsMeta::new_for_role("team-sec", 2, 5_000, vec![target_entry.clone()]).unwrap();
+  let child_bytes = TargetsMeta::sign_deterministic(del_kp.secret_key(), child_meta).unwrap().to_postcard().unwrap();
+
+  // 1. Revoked delegated key fails closed with IntegrityError::RevokedKey.
+  let snap_ok = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("team-sec", 2, Some(child_bytes.len() as u64), Some(blake3_hash(&child_bytes))).unwrap(),
+  ];
+  let (ts_ok, snap_ok_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_ok);
+  let mut revoked_store = store.clone();
+  revoked_store.revoke(del_id);
+  let vs_rev = TufMetadataState::new().verify_at(&revoked_store, &ts_ok, &snap_ok_bytes, 1_000).unwrap();
+  let mut v_rev = TufTargetsVerifier::new(&revoked_store, &vs_rev, 1_000);
+  v_rev.verify_targets(&top_bytes, 1).unwrap();
+  assert_eq!(v_rev.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_bytes.clone()))), Err(IntegrityError::RevokedKey(del_id)));
+
+  // 2. Expired delegated metadata fails closed with IntegrityError::TargetsExpired.
+  let exp_child = TargetsMeta::sign_deterministic(del_kp.secret_key(), TargetsMeta::new_for_role("team-sec", 2, 999, vec![target_entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  let snap_exp = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("team-sec", 2, Some(exp_child.len() as u64), Some(blake3_hash(&exp_child))).unwrap(),
+  ];
+  let (ts_exp, snap_exp_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_exp);
+  let vs_exp = TufMetadataState::new().verify_at(&store, &ts_exp, &snap_exp_bytes, 1_000).unwrap();
+  let mut v_exp = TufTargetsVerifier::new(&store, &vs_exp, 1_000);
+  v_exp.verify_targets(&top_bytes, 1).unwrap();
+  assert_eq!(
+    v_exp.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| exp_child.clone()))),
+    Err(IntegrityError::TargetsExpired { target_role: "team-sec".to_owned(), version: 2, expires_at: 999, now: 1_000 })
+  );
+
+  // 3. Snapshot length mismatch & digest mismatch on delegated role.
+  let vs_ok = TufMetadataState::new().verify_at(&store, &ts_ok, &snap_ok_bytes, 1_000).unwrap();
+  let mut v_len = TufTargetsVerifier::new(&store, &vs_ok, 1_000);
+  v_len.verify_targets(&top_bytes, 1).unwrap();
+  let mut child_extra = child_bytes.clone();
+  child_extra.push(0x00);
+  assert_eq!(
+    v_len.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_extra.clone()))),
+    Err(IntegrityError::TargetsLengthMismatch { target_role: "team-sec".to_owned(), expected: child_bytes.len() as u64, actual: child_extra.len() as u64 })
+  );
+  let mut child_flipped = child_bytes.clone();
+  child_flipped[0] ^= 0xFF;
+  assert!(matches!(
+    v_len.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_flipped.clone()))),
+    Err(IntegrityError::TargetsDigestMismatch { target_role, .. }) if target_role == "team-sec"
+  ));
+
+  // 4. Snapshot version rollback & version mismatch on delegated role (unpinned snapshot entry).
+  let snap_unpinned = vec![SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(), SnapshotEntry::new("team-sec", 2, None, None).unwrap()];
+  let (ts_u, snap_u_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_unpinned);
+  let vs_u = TufMetadataState::new().verify_at(&store, &ts_u, &snap_u_bytes, 1_000).unwrap();
+  let mut v_u = TufTargetsVerifier::new(&store, &vs_u, 1_000);
+  v_u.verify_targets(&top_bytes, 1).unwrap();
+
+  let child_v1 = TargetsMeta::sign_deterministic(del_kp.secret_key(), TargetsMeta::new_for_role("team-sec", 1, 5_000, vec![target_entry.clone()]).unwrap()).unwrap().to_postcard().unwrap();
+  assert_eq!(
+    v_u.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_v1.clone()))),
+    Err(IntegrityError::TargetRoleRollback { target_role: "team-sec".to_owned(), current_version: 2, incoming_version: 1 })
+  );
+
+  let child_v3 = TargetsMeta::sign_deterministic(del_kp.secret_key(), TargetsMeta::new_for_role("team-sec", 3, 5_000, vec![target_entry]).unwrap()).unwrap().to_postcard().unwrap();
+  assert_eq!(
+    v_u.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_v3.clone()))),
+    Err(IntegrityError::TargetsVersionMismatch { target_role: "team-sec".to_owned(), expected: 2, actual: 3 })
+  );
+
+  // 5. Delegated role omitted from Snapshot fails closed with PolicyViolation.
+  let snap_missing = vec![SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap()];
+  let (ts_m, snap_m_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_missing);
+  let vs_m = TufMetadataState::new().verify_at(&store, &ts_m, &snap_m_bytes, 1_000).unwrap();
+  let mut v_m = TufTargetsVerifier::new(&store, &vs_m, 1_000);
+  v_m.verify_targets(&top_bytes, 1).unwrap();
+  assert!(matches!(
+    v_m.resolve_target("sec/app.wasm", |r| Ok((r == "team-sec").then(|| child_bytes.clone()))),
+    Err(IntegrityError::PolicyViolation(msg)) if msg.contains("team-sec")
+  ));
+}
+
+#[test]
+fn tuf_delegation_crafted_wire_inputs_rejected() {
+  let (root_kp, k1, k2) = (kp(194), kp(195), kp(196));
+  let (mut pk_a, mut pk_b) = (k1.public_key().clone(), k2.public_key().clone());
+  if pk_a.key_id() > pk_b.key_id() {
+    core::mem::swap(&mut pk_a, &mut pk_b);
+  }
+  let (id_a, id_b) = (pk_a.key_id(), pk_b.key_id());
+
+  let valid_sig = TargetsMeta::sign_deterministic(root_kp.secret_key(), TargetsMeta::new(1, 5_000, Vec::new()).unwrap()).unwrap().signatures;
+  let encode_with_del = |delegations: TargetsDelegations| -> Vec<u8> {
+    let raw = SignedTargetsMeta {
+      version: TUF_TARGETS_VERSION,
+      body: TargetsMeta { role: TUF_TARGETS_ROLE.to_owned(), version: 1, expires_at: 5_000, targets: Vec::new(), delegations: Some(delegations) },
+      signatures: valid_sig.clone(),
+    };
+    encode_postcard(&raw).unwrap()
+  };
+
+  let valid_role = DelegatedRole::new("role-a", vec![id_a], 1, vec!["pkg/*".into()], false).unwrap();
+
+  // Unsorted delegation keys rejected.
+  let unsorted_keys = encode_with_del(TargetsDelegations { keys: vec![pk_b.clone(), pk_a.clone()], roles: vec![valid_role.clone()] });
+  assert!(matches!(TargetsMeta::from_postcard(&unsorted_keys), Err(IntegrityError::Serialization(m)) if m.contains("out-of-order")));
+
+  // Duplicate delegation keys rejected.
+  let dup_keys = encode_with_del(TargetsDelegations { keys: vec![pk_a.clone(), pk_a.clone()], roles: vec![valid_role.clone()] });
+  assert!(matches!(TargetsMeta::from_postcard(&dup_keys), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
+
+  // Duplicate role names rejected.
+  let dup_roles = encode_with_del(TargetsDelegations { keys: vec![pk_a.clone()], roles: vec![valid_role.clone(), valid_role.clone()] });
+  assert!(matches!(TargetsMeta::from_postcard(&dup_roles), Err(IntegrityError::Serialization(m)) if m.contains("duplicate")));
+
+  // Unsorted role key_ids rejected.
+  let unsorted_role_keys = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a.clone(), pk_b.clone()],
+    roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_b, id_a], threshold: 1, paths: vec!["pkg/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&unsorted_role_keys), Err(IntegrityError::Serialization(_))));
+
+  // Non-canonical path pattern rejected.
+  let non_canon_pat = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a.clone()],
+    roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_a], threshold: 1, paths: vec!["./pkg/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&non_canon_pat), Err(IntegrityError::Serialization(m)) if m.contains("non-canonical")));
+
+  // Non-canonical uppercase & unsorted hash prefixes rejected.
+  let upper_pfx = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a.clone()],
+    roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_a], threshold: 1, paths: Vec::new(), path_hash_prefixes: vec!["AB".to_owned()], terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&upper_pfx), Err(IntegrityError::Serialization(m)) if m.contains("non-canonical")));
+
+  let unsorted_pfx = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a.clone()],
+    roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_a], threshold: 1, paths: Vec::new(), path_hash_prefixes: vec!["ff".to_owned(), "00".to_owned()], terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&unsorted_pfx), Err(IntegrityError::Serialization(_))));
+
+  // Reserved role name on wire rejected.
+  let reserved_wire = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a.clone()],
+    roles: vec![DelegatedRole { name: "root".to_owned(), key_ids: vec![id_a], threshold: 1, paths: vec!["pkg/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&reserved_wire), Err(IntegrityError::PolicyViolation(_))));
+
+  // Threshold 0 and threshold > key_ids.len() on wire rejected.
+  for bad_thresh in [0u32, 2u32] {
+    let bad_t = encode_with_del(TargetsDelegations {
+      keys: vec![pk_a.clone()],
+      roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_a], threshold: bad_thresh, paths: vec!["pkg/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false }],
+    });
+    assert!(matches!(TargetsMeta::from_postcard(&bad_t), Err(IntegrityError::PolicyViolation(_))));
+  }
+
+  // Unknown key_id referenced by role on wire rejected.
+  let unknown_kid = encode_with_del(TargetsDelegations {
+    keys: vec![pk_a],
+    roles: vec![DelegatedRole { name: "role-a".to_owned(), key_ids: vec![id_b], threshold: 1, paths: vec!["pkg/*".to_owned()], path_hash_prefixes: Vec::new(), terminating: false }],
+  });
+  assert!(matches!(TargetsMeta::from_postcard(&unknown_kid), Err(IntegrityError::PolicyViolation(_))));
+}
+
+#[test]
+fn tuf_delegation_terminating_sibling_preserves_earlier_verification_error() {
+  let (ts_kp, snap_kp, root_targets_kp, bad_kp, wrong_kp, term_kp) = (kp(197), kp(198), kp(199), kp(200), kp(121), kp(122));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![bad_kp.public_key().clone(), term_kp.public_key().clone()],
+        vec![
+          // Non-terminating sibling comes first.
+          DelegatedRole::new("non-term-bad", vec![bad_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+          // Terminating sibling comes second.
+          DelegatedRole::new("term-sibling", vec![term_kp.public_key().key_id()], 1, vec!["pkg/**".into()], true).unwrap(),
+        ],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta).unwrap().to_postcard().unwrap();
+
+  let term_empty = TargetsMeta::sign_deterministic(term_kp.secret_key(), TargetsMeta::new_for_role("term-sibling", 1, 5_000, Vec::new()).unwrap()).unwrap().to_postcard().unwrap();
+  let term_with_target =
+    TargetsMeta::sign_deterministic(term_kp.secret_key(), TargetsMeta::new_for_role("term-sibling", 1, 5_000, vec![TargetEntry::for_bytes("pkg/ok.wasm", b"found-in-term").unwrap()]).unwrap())
+      .unwrap()
+      .to_postcard()
+      .unwrap();
+
+  // Case A: Non-terminating sibling has wrong signature (UntrustedKey), later terminating sibling omits target -> MUST return UntrustedKey (NOT Ok(None)).
+  let wrong_sig_bytes = TargetsMeta::sign_deterministic(wrong_kp.secret_key(), TargetsMeta::new_for_role("non-term-bad", 1, 5_000, Vec::new()).unwrap()).unwrap().to_postcard().unwrap();
+  let snap_a = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("non-term-bad", 1, Some(wrong_sig_bytes.len() as u64), Some(blake3_hash(&wrong_sig_bytes))).unwrap(),
+    SnapshotEntry::new("term-sibling", 1, Some(term_empty.len() as u64), Some(blake3_hash(&term_empty))).unwrap(),
+  ];
+  let (ts_a, snap_a_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_a);
+  let vs_a = TufMetadataState::new().verify_at(&store, &ts_a, &snap_a_bytes, 1_000).unwrap();
+  let mut v_a = TufTargetsVerifier::new(&store, &vs_a, 1_000);
+  v_a.verify_targets(&top_bytes, 1).unwrap();
+  assert_eq!(
+    v_a.resolve_target("pkg/missing.wasm", |r| {
+      Ok(match r {
+        "non-term-bad" => Some(wrong_sig_bytes.clone()),
+        "term-sibling" => Some(term_empty.clone()),
+        _ => None,
+      })
+    }),
+    Err(IntegrityError::UntrustedKey(wrong_kp.public_key().key_id()))
+  );
+
+  // Case B: Non-terminating sibling tampered (TargetsDigestMismatch), later terminating sibling omits target -> MUST return TargetsDigestMismatch.
+  let mut tampered_bad = wrong_sig_bytes.clone();
+  tampered_bad[0] ^= 0xFF;
+  let mut v_b = TufTargetsVerifier::new(&store, &vs_a, 1_000);
+  v_b.verify_targets(&top_bytes, 1).unwrap();
+  assert!(matches!(
+    v_b.resolve_target("pkg/missing.wasm", |r| {
+      Ok(match r {
+        "non-term-bad" => Some(tampered_bad.clone()),
+        "term-sibling" => Some(term_empty.clone()),
+        _ => None,
+      })
+    }),
+    Err(IntegrityError::TargetsDigestMismatch { target_role, .. }) if target_role == "non-term-bad"
+  ));
+
+  // Case C: Non-terminating sibling rolled back (TargetRoleRollback), later terminating sibling omits target -> MUST return TargetRoleRollback.
+  let snap_c = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("non-term-bad", 5, None, None).unwrap(),
+    SnapshotEntry::new("term-sibling", 1, Some(term_empty.len() as u64), Some(blake3_hash(&term_empty))).unwrap(),
+  ];
+  let (ts_c, snap_c_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_c);
+  let vs_c = TufMetadataState::new().verify_at(&store, &ts_c, &snap_c_bytes, 1_000).unwrap();
+  let mut v_c = TufTargetsVerifier::new(&store, &vs_c, 1_000);
+  v_c.verify_targets(&top_bytes, 1).unwrap();
+  let rolled_back = TargetsMeta::sign_deterministic(bad_kp.secret_key(), TargetsMeta::new_for_role("non-term-bad", 2, 5_000, Vec::new()).unwrap()).unwrap().to_postcard().unwrap();
+  assert_eq!(
+    v_c.resolve_target("pkg/missing.wasm", |r| {
+      Ok(match r {
+        "non-term-bad" => Some(rolled_back.clone()),
+        "term-sibling" => Some(term_empty.clone()),
+        _ => None,
+      })
+    }),
+    Err(IntegrityError::TargetRoleRollback { target_role: "non-term-bad".to_owned(), current_version: 5, incoming_version: 2 })
+  );
+
+  // Case D: If the later terminating sibling actually *finds* the target, resolution succeeds.
+  let snap_d = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("non-term-bad", 1, Some(wrong_sig_bytes.len() as u64), Some(blake3_hash(&wrong_sig_bytes))).unwrap(),
+    SnapshotEntry::new("term-sibling", 1, Some(term_with_target.len() as u64), Some(blake3_hash(&term_with_target))).unwrap(),
+  ];
+  let (ts_d, snap_d_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_d);
+  let vs_d = TufMetadataState::new().verify_at(&store, &ts_d, &snap_d_bytes, 1_000).unwrap();
+  let mut v_d = TufTargetsVerifier::new(&store, &vs_d, 1_000);
+  v_d.verify_targets(&top_bytes, 1).unwrap();
+  let found = v_d
+    .resolve_target("pkg/ok.wasm", |r| {
+      Ok(match r {
+        "non-term-bad" => Some(wrong_sig_bytes.clone()),
+        "term-sibling" => Some(term_with_target.clone()),
+        _ => None,
+      })
+    })
+    .unwrap()
+    .unwrap();
+  assert_eq!(found.path, "pkg/ok.wasm");
+}
+
+#[test]
+fn tuf_delegation_differential_graph_matches_reference_dfs() {
+  use std::collections::{BTreeMap, BTreeSet};
+
+  let (ts_kp, snap_kp, root_kp) = (kp(130), kp(131), kp(132));
+  let role_kps: Vec<MlDsa65Keypair> = (0..8u8).map(|i| kp(133 + i)).collect();
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let hash_p1 = "bins/h1-item.bin";
+  let hash_p2 = "bins/h2-item.bin";
+  let hash_p3 = "bins/h3-item.bin";
+  let h1 = blake3_hash(hash_p1.as_bytes()).to_hex()[..1].to_owned();
+  let h2 = blake3_hash(hash_p2.as_bytes()).to_hex()[..2].to_owned();
+  let h3 = blake3_hash(hash_p3.as_bytes()).to_hex()[..3].to_owned();
+
+  // Build a multi-level delegation graph with exact, dir-prefix, single-seg wildcard, globstar,
+  // 1/2/3-char hash prefixes, terminating vs non-terminating, and attenuation.
+  let role_metas: BTreeMap<&str, TargetsMeta> = BTreeMap::from([
+    ("r-exact", TargetsMeta::new_for_role("r-exact", 1, 5_000, vec![TargetEntry::for_bytes("exact/only.wasm", b"exact").unwrap()]).unwrap()),
+    ("r-dir", TargetsMeta::new_for_role("r-dir", 1, 5_000, vec![TargetEntry::for_bytes("dir/sub/a.wasm", b"dir-a").unwrap()]).unwrap()),
+    (
+      "r-wild",
+      TargetsMeta::new_for_role("r-wild", 1, 5_000, vec![TargetEntry::for_bytes("wild/p-1-s/mod.wasm", b"wild").unwrap(), TargetEntry::for_bytes("wild/blocked.wasm", b"wild-blocked").unwrap()])
+        .unwrap(),
+    ),
+    (
+      "r-term",
+      TargetsMeta::new_for_role("r-term", 1, 5_000, vec![TargetEntry::for_bytes("intl/日本語/ok.wasm", b"utf8-ok").unwrap()])
+        .unwrap()
+        .with_delegations(
+          TargetsDelegations::new(
+            vec![role_kps[7].public_key().clone()],
+            vec![DelegatedRole::new("r-leaf", vec![role_kps[7].public_key().key_id()], 1, vec!["intl/sub/**".into(), "outside/**".into()], true).unwrap()],
+          )
+          .unwrap(),
+        )
+        .unwrap(),
+    ),
+    (
+      "r-leaf",
+      TargetsMeta::new_for_role("r-leaf", 1, 5_000, vec![TargetEntry::for_bytes("intl/sub/deep/app.wasm", b"leaf").unwrap(), TargetEntry::for_bytes("outside/escape.wasm", b"escape").unwrap()])
+        .unwrap(),
+    ),
+    ("r-h1", TargetsMeta::new_for_role("r-h1", 1, 5_000, vec![TargetEntry::for_bytes(hash_p1, b"h1").unwrap()]).unwrap()),
+    ("r-h2", TargetsMeta::new_for_role("r-h2", 1, 5_000, vec![TargetEntry::for_bytes(hash_p2, b"h2").unwrap()]).unwrap()),
+    ("r-h3", TargetsMeta::new_for_role("r-h3", 1, 5_000, vec![TargetEntry::for_bytes(hash_p3, b"h3").unwrap()]).unwrap()),
+    (
+      "r-fallback",
+      TargetsMeta::new_for_role(
+        "r-fallback",
+        1,
+        5_000,
+        vec![TargetEntry::for_bytes("intl/missing.wasm", b"must-not-reach").unwrap(), TargetEntry::for_bytes("dir/other.wasm", b"fallback-dir").unwrap()],
+      )
+      .unwrap(),
+    ),
+  ]);
+
+  let key_for = |name: &str| -> &MlDsa65Keypair {
+    match name {
+      "r-exact" => &role_kps[0],
+      "r-dir" => &role_kps[1],
+      "r-wild" => &role_kps[2],
+      "r-term" => &role_kps[3],
+      "r-h1" => &role_kps[4],
+      "r-h2" => &role_kps[5],
+      "r-h3" => &role_kps[6],
+      "r-leaf" => &role_kps[7],
+      _ => &role_kps[0],
+    }
+  };
+
+  let top_del = TargetsDelegations::new(
+    role_kps.iter().map(|k| k.public_key().clone()).collect(),
+    vec![
+      DelegatedRole::new("r-exact", vec![key_for("r-exact").public_key().key_id()], 1, vec!["exact/only.wasm".into()], true).unwrap(),
+      DelegatedRole::new("r-dir", vec![key_for("r-dir").public_key().key_id()], 1, vec!["dir/".into()], false).unwrap(),
+      DelegatedRole::new("r-wild", vec![key_for("r-wild").public_key().key_id()], 1, vec!["wild/p-?-s/*.wasm".into()], false).unwrap(),
+      DelegatedRole::new("r-term", vec![key_for("r-term").public_key().key_id()], 1, vec!["intl/**".into()], true).unwrap(),
+      DelegatedRole::new_hash_prefixes("r-h1", vec![key_for("r-h1").public_key().key_id()], 1, vec![h1], false).unwrap(),
+      DelegatedRole::new_hash_prefixes("r-h2", vec![key_for("r-h2").public_key().key_id()], 1, vec![h2], false).unwrap(),
+      DelegatedRole::new_hash_prefixes("r-h3", vec![key_for("r-h3").public_key().key_id()], 1, vec![h3], false).unwrap(),
+      DelegatedRole::new("r-fallback", vec![key_for("r-fallback").public_key().key_id()], 1, vec!["**".into()], false).unwrap(),
+    ],
+  )
+  .unwrap();
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new()).unwrap().with_delegations(top_del).unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_kp.secret_key(), top_meta.clone()).unwrap().to_postcard().unwrap();
+
+  let mut wire_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+  let mut snap_entries = vec![SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap()];
+  for (&name, meta) in &role_metas {
+    let bytes = TargetsMeta::sign_deterministic(key_for(name).secret_key(), meta.clone()).unwrap().to_postcard().unwrap();
+    snap_entries.push(SnapshotEntry::new(name, 1, Some(bytes.len() as u64), Some(blake3_hash(&bytes))).unwrap());
+    wire_map.insert(name.to_owned(), bytes);
+  }
+  let (ts_bytes, snap_bytes) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_entries);
+  let vs = TufMetadataState::new().verify_at(&store, &ts_bytes, &snap_bytes, 1_000).unwrap();
+  let mut verifier = TufTargetsVerifier::new(&store, &vs, 1_000);
+  verifier.verify_targets(&top_bytes, 1).unwrap();
+
+  // Independent linear-scan reference DFS using PathDelegation::matches_path for differential comparison.
+  fn ref_matches(role: &DelegatedRole, path: &str) -> bool {
+    let dummy_id = blake3_hash(b"ref");
+    let pd = if !role.path_hash_prefixes.is_empty() {
+      PathDelegation::new_hash_prefixes(&role.name, KeyRoles::TARGETS, vec![dummy_id], role.path_hash_prefixes.clone(), role.terminating).unwrap()
+    } else {
+      PathDelegation::new(&role.name, KeyRoles::TARGETS, vec![dummy_id], role.paths.clone(), role.terminating).unwrap()
+    };
+    pd.matches_path(path).unwrap()
+  }
+  fn ref_dfs(metas: &BTreeMap<&str, TargetsMeta>, cur: &TargetsMeta, path: &str, visited: &mut BTreeSet<String>) -> (Option<TargetEntry>, bool) {
+    if let Some(entry) = cur.targets.iter().find(|t| t.path == path) {
+      return (Some(entry.clone()), false);
+    }
+    let Some(del) = &cur.delegations else { return (None, false) };
+    for role in &del.roles {
+      if !ref_matches(role, path) {
+        continue;
+      }
+      if !visited.insert(role.name.clone()) {
+        if role.terminating {
+          return (None, true);
+        }
+        continue;
+      }
+      if let Some(child) = metas.get(role.name.as_str()) {
+        let (found, term) = ref_dfs(metas, child, path, visited);
+        if found.is_some() || term {
+          return (found, term);
+        }
+      }
+      if role.terminating {
+        return (None, true);
+      }
+    }
+    (None, false)
+  }
+
+  let probe_paths = [
+    "exact/only.wasm", "exact/other.wasm", "dir/sub/a.wasm", "dir/other.wasm", "wild/p-1-s/mod.wasm", "wild/p-12-s/mod.wasm", "wild/blocked.wasm", "intl/日本語/ok.wasm", "intl/sub/deep/app.wasm",
+    "intl/missing.wasm", "outside/escape.wasm", hash_p1, hash_p2, hash_p3, "completely/unknown.bin",
+  ];
+
+  let mut fetch_counts: BTreeMap<String, usize> = BTreeMap::new();
+  for round in 0..2 {
+    for path in probe_paths {
+      let actual = verifier
+        .resolve_target(path, |role| {
+          *fetch_counts.entry(role.to_owned()).or_default() += 1;
+          Ok(wire_map.get(role).cloned())
+        })
+        .unwrap();
+      let mut visited = BTreeSet::from([TUF_TARGETS_ROLE.to_owned()]);
+      let (expected, _) = ref_dfs(&role_metas, &top_meta, path, &mut visited);
+      assert_eq!(actual, expected, "differential mismatch on round {round} for path {path:?}");
+    }
+  }
+  // Every fetched role must have been verified & cached on the first round and never re-fetched on the second round.
+  for (role, count) in &fetch_counts {
+    assert_eq!(*count, 1, "role {role:?} should be fetched once and served from Arc cache thereafter");
+  }
+}

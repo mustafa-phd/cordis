@@ -3224,3 +3224,125 @@ fn verify_multisig_dsse_attestation_path_delegation_with_derived_subject() {
     assert_eq!(e1.seq, 1);
   }
 }
+
+#[test]
+fn dsse_cosigning_and_m_of_n_threshold_verification() {
+  use cordis_integrity::PathDelegation;
+
+  let (k1, k2, k3, wrong_role_kp, expired_kp, rogue_kp) = (kp(140), kp(141), kp(142), kp(143), kp(144), kp(145));
+  let (id1, id2, id3) = (k1.public_key().key_id(), k2.public_key().key_id(), k3.public_key().key_id());
+  let payload = b"{\"release\":\"cordis-1.0.0\"}";
+
+  // 1. Co-signing via sign_deterministic + add_signature_deterministic matches sign_multi_deterministic.
+  let mut env = DsseEnvelope::sign_deterministic(k1.secret_key(), "application/json", payload).unwrap();
+  env.add_signature_deterministic(k2.secret_key()).unwrap();
+  env.add_signature_deterministic(k3.secret_key()).unwrap();
+  let env_multi = DsseEnvelope::sign_multi_deterministic(&[k1.secret_key(), k2.secret_key(), k3.secret_key()], "application/json", payload).unwrap();
+  assert_eq!(env, env_multi);
+  assert_eq!(env.signatures.len(), 3);
+
+  // Randomized sign_multi & add_signature also work.
+  let mut env_rand = DsseEnvelope::sign_multi(&[k1.secret_key(), k2.secret_key()], "application/json", payload).unwrap();
+  env_rand.add_signature(k3.secret_key()).unwrap();
+  let (rand_signers, rand_payload) = env_rand.verify_with_keys_threshold(&[k1.public_key(), k2.public_key(), k3.public_key()], 3).unwrap();
+  assert_eq!(rand_signers, vec![id1, id2, id3]);
+  assert_eq!(rand_payload, payload);
+
+  // sign_statement_multi_deterministic signs an in-toto statement with multiple keys.
+  let stmt = sample_slsa_statement(b"multi-signed-artifact");
+  let stmt_env = DsseEnvelope::sign_statement_multi_deterministic(&[k1.secret_key(), k2.secret_key()], &stmt).unwrap();
+  assert_eq!(stmt_env.signatures.len(), 2);
+  let (stmt_signers, _) = stmt_env.verify_with_keys_threshold(&[k1.public_key(), k2.public_key()], 2).unwrap();
+  assert_eq!(stmt_signers, vec![id1, id2]);
+
+  // Duplicate signer rejected during co-signing (including mixed-case hex keyid) and sign_multi.
+  assert!(matches!(env.add_signature_deterministic(k2.secret_key()), Err(IntegrityError::PolicyViolation(_))));
+  let mut upper_env = DsseEnvelope::sign_deterministic(k1.secret_key(), "application/json", payload).unwrap();
+  upper_env.signatures[0].keyid = upper_env.signatures[0].keyid.to_ascii_uppercase();
+  assert!(matches!(upper_env.add_signature_deterministic(k1.secret_key()), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(DsseEnvelope::sign_multi_deterministic(&[k1.secret_key(), k1.secret_key()], "application/json", payload), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(DsseEnvelope::sign_multi_deterministic(&[], "application/json", payload), Err(IntegrityError::PolicyViolation(_))));
+
+  // 2. Explicit key-set threshold verification: 2-of-3, 3-of-3, duplicate rejection, and tamper fault tolerance.
+  let (s2, p2) = env.verify_with_keys_threshold(&[k1.public_key(), k2.public_key(), k3.public_key()], 2).unwrap();
+  assert_eq!(s2, vec![id1, id2]);
+  assert_eq!(p2, payload);
+
+  let (s3, _) = env.verify_with_keys_threshold(&[k1.public_key(), k2.public_key(), k3.public_key()], 3).unwrap();
+  assert_eq!(s3, vec![id1, id2, id3]);
+
+  // Duplicate signatures from the same key (even with different hex casing) MUST NOT satisfy threshold=2.
+  let mut dup_env = DsseEnvelope::sign_deterministic(k1.secret_key(), "application/json", payload).unwrap();
+  let mut dup_sig = dup_env.signatures[0].clone();
+  dup_sig.keyid = dup_sig.keyid.to_ascii_uppercase();
+  dup_env.signatures.push(dup_sig);
+  assert_eq!(dup_env.verify_with_keys_threshold(&[k1.public_key(), k1.public_key()], 2), Err(IntegrityError::DsseThresholdNotMet { threshold: 2, valid_signatures: 1 }));
+
+  // Tampering one signature leaves 2 valid signers: 2-of-3 succeeds, 3-of-3 fails with valid_signatures=2.
+  let mut one_bad = env.clone();
+  one_bad.signatures[1].sig = "AAAA".to_owned();
+  let (s_ft, _) = one_bad.verify_with_keys_threshold(&[k1.public_key(), k2.public_key(), k3.public_key()], 2).unwrap();
+  assert_eq!(s_ft, vec![id1, id3]);
+  assert_eq!(one_bad.verify_with_keys_threshold(&[k1.public_key(), k2.public_key(), k3.public_key()], 3), Err(IntegrityError::DsseThresholdNotMet { threshold: 3, valid_signatures: 2 }));
+
+  // Prepending a forged signature with k1's keyid does not DoS k1's genuine signature later in the list.
+  let mut forged_first = DsseEnvelope::sign_deterministic(k1.secret_key(), "application/json", payload).unwrap();
+  forged_first.signatures.insert(0, DsseSignature { keyid: id1.to_hex(), sig: "AAAA".to_owned() });
+  let (s_recovered, _) = forged_first.verify_with_keys_threshold(&[k1.public_key()], 1).unwrap();
+  assert_eq!(s_recovered, vec![id1]);
+
+  // Invalid thresholds (0, > MAX_DSSE_SIGNATURES) and empty signatures fail closed.
+  assert!(matches!(env.verify_with_keys_threshold(&[k1.public_key()], 0), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(env.verify_with_keys_threshold(&[k1.public_key()], MAX_DSSE_SIGNATURES + 1), Err(IntegrityError::PolicyViolation(_))));
+  let mut empty_sigs = env.clone();
+  empty_sigs.signatures.clear();
+  assert_eq!(empty_sigs.verify_with_keys_threshold(&[k1.public_key()], 1), Err(IntegrityError::DsseThresholdNotMet { threshold: 1, valid_signatures: 0 }));
+
+  // Backward compatibility: single-signer verify_with_key still works on multi-signed envelopes.
+  assert_eq!(env.verify_with_key(k2.public_key()).unwrap(), payload);
+  assert_eq!(env.verify_with_key(rogue_kp.public_key()), Err(IntegrityError::VerificationFailed));
+
+  // 3. TrustStore threshold verification with roles, validity windows, revocation, and path delegations.
+  let mut store = TrustStore::new();
+  store.insert_with_window_and_roles(k1.public_key().clone(), Some(100), Some(10_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.insert_with_window_and_roles(k2.public_key().clone(), Some(100), Some(10_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.insert_with_window_and_roles(k3.public_key().clone(), Some(100), Some(10_000), KeyRoles::WASM_PLUGIN).unwrap();
+  store.insert_with_window_and_roles(wrong_role_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::CHECKPOINT).unwrap();
+  store.insert_with_window_and_roles(expired_kp.public_key().clone(), Some(100), Some(500), KeyRoles::WASM_PLUGIN).unwrap();
+
+  let (ts_signers, ts_payload) = env.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 3, 1_000).unwrap();
+  assert_eq!(ts_signers, vec![id1, id2, id3]);
+  assert_eq!(ts_payload, payload);
+
+  // Wrong-role, expired, and untrusted signers do not count toward threshold.
+  let mixed_env = DsseEnvelope::sign_multi_deterministic(&[k1.secret_key(), wrong_role_kp.secret_key(), expired_kp.secret_key(), rogue_kp.secret_key()], "application/json", payload).unwrap();
+  assert_eq!(mixed_env.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 2, 1_000), Err(IntegrityError::DsseThresholdNotMet { threshold: 2, valid_signatures: 1 }));
+  let (mixed_ok, _) = mixed_env.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 1, 1_000).unwrap();
+  assert_eq!(mixed_ok, vec![id1]);
+
+  // Revoking k3 leaves 2 valid authorized signers: 2-of-3 passes, 3-of-3 fails.
+  store.revoke(id3);
+  let (rev_signers, _) = env.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 2, 1_000).unwrap();
+  assert_eq!(rev_signers, vec![id1, id2]);
+  assert_eq!(env.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 3, 1_000), Err(IntegrityError::DsseThresholdNotMet { threshold: 3, valid_signatures: 2 }));
+
+  // Single-signature threshold=1 preserves specific TrustStore error variant (RevokedKey).
+  let single_revoked = DsseEnvelope::sign_deterministic(k3.secret_key(), "application/json", payload).unwrap();
+  assert_eq!(single_revoked.verify_with_trust_store_threshold_at(&store, KeyRoles::WASM_PLUGIN, 1, 1_000), Err(IntegrityError::RevokedKey(id3)));
+
+  // Path delegation enforcement with threshold: only k1 is delegated for plugins/acme/*, while both k1 and k2 are delegated for plugins/shared/*.
+  store.add_delegation(PathDelegation::new("acme", KeyRoles::WASM_PLUGIN, vec![id1], vec!["plugins/acme/*".into()], true).unwrap()).unwrap();
+  store.add_delegation(PathDelegation::new("shared", KeyRoles::WASM_PLUGIN, vec![id1, id2], vec!["plugins/shared/*".into()], true).unwrap()).unwrap();
+  assert_eq!(
+    env.verify_with_trust_store_for_role_and_path_threshold_at(&store, KeyRoles::WASM_PLUGIN, Some("plugins/acme/app.wasm"), 2, 1_000),
+    Err(IntegrityError::DsseThresholdNotMet { threshold: 2, valid_signatures: 1 })
+  );
+  let (shared_signers, _) = env.verify_with_trust_store_for_role_and_path_threshold_at(&store, KeyRoles::WASM_PLUGIN, Some("plugins/shared/app.wasm"), 2, 1_000).unwrap();
+  assert_eq!(shared_signers, vec![id1, id2]);
+
+  // Duplicate signature from k1 cannot satisfy TrustStore threshold=2.
+  assert_eq!(
+    dup_env.verify_with_trust_store_for_role_and_path_threshold_at(&store, KeyRoles::WASM_PLUGIN, Some("plugins/acme/app.wasm"), 2, 1_000),
+    Err(IntegrityError::DsseThresholdNotMet { threshold: 2, valid_signatures: 1 })
+  );
+}
