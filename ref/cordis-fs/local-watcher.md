@@ -6,7 +6,7 @@ This document covers Part 2 (dependencies, constants, types, functions, intercon
 
 - `crates/cordis-fs/src/local/watcher/mod.rs` (550 lines)
 - `crates/cordis-fs/src/local/watcher/hub.rs` (487 lines)
-- `crates/cordis-fs/src/local/watcher/os_watch.rs` (848 lines)
+- `crates/cordis-fs/src/local/watcher/os_watch/` (`mod.rs`, `backend.rs`, `confined_poll.rs`, `linux_inotify.rs`, `notify_backend.rs`, `parent.rs`, `registry.rs`)
 
 ---
 
@@ -88,7 +88,7 @@ Process-wide multiplexed local watcher hub (`LocalWatchHub` + `HubWorker`). Runs
 
 ---
 
-## `crates/cordis-fs/src/local/watcher/os_watch.rs` (848 lines)
+## `crates/cordis-fs/src/local/watcher/os_watch/` (7 submodules)
 
 ### Role
 

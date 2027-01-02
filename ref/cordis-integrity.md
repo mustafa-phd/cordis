@@ -9,8 +9,8 @@
 - [`ref/cordis-integrity/primitives.md`](cordis-integrity/primitives.md) — `ascii`, `fxhash`, `inline_map`, `wire`, `config_de`, `http`, `ssrf`, `fs_confinement`, `posix`, `unix_socket`, `symmetric_key`
 - [`ref/cordis-integrity/codec.md`](cordis-integrity/codec.md) — `codec/{mod,depth,varint}.rs`
 - [`ref/cordis-integrity/crypto-and-ledger.md`](cordis-integrity/crypto-and-ledger.md) — `hash`, `merkle`, `pqc`, `mldsa65_verify`, `checkpoint`, `witness`, `ledger`
-- [`ref/cordis-integrity/trust-store.md`](cordis-integrity/trust-store.md) — `trust_store/{mod,serde_wire,update}.rs`
-- [`ref/cordis-integrity/attestation.md`](cordis-integrity/attestation.md) — `attestation/{mod,dsse,in_toto,slsa,value,vsa}.rs`
+- [`ref/cordis-integrity/trust-store.md`](cordis-integrity/trust-store.md) — `trust_store/{mod,delegation,serde_wire,update}.rs` and `trust_store/metadata/{mod,delegations,seeds,snapshot,state,targets,timestamp}.rs`
+- [`ref/cordis-integrity/attestation.md`](cordis-integrity/attestation.md) — `attestation/{mod,dsse,in_toto,json,slsa,value,vsa}.rs`
 - [`ref/cordis-integrity/tile.md`](cordis-integrity/tile.md) — `tile/{mod,ledger_store,memory,reader}.rs`, `tile/posix/{mod,commit,recover,wal}.rs`
 - [`ref/cordis-integrity/tests-and-benches.md`](cordis-integrity/tests-and-benches.md) — `benches/*` and `tests/suite/*`
 
@@ -50,16 +50,26 @@ crates/cordis-integrity/
 │   ├── witness.rs                     (317 lines) [c2sp] C2SP tlog-witness protocol, MemoryWitnessStore, PosixWitnessStore, TlogWitness
 │   ├── ledger.rs                      (483 lines) [ledger] IntegrityLedger, hash-chained LedgerEntry, bounded eviction, Merkle proofs
 │   ├── trust_store/
-│   │   ├── mod.rs                     (714 lines) [pqc] KeyRoles, TrustStore (sorted + open-addressing index), permanent revocations
-│   │   ├── serde_wire.rs              (126 lines) [pqc] Canonical Postcard/JSON codec + OptionSeed for TrustStore
-│   │   └── update.rs                  (273 lines) [pqc] TrustStoreUpdate, RootCounterSignature, monotonic sequential/chain rotation
+│   │   ├── mod.rs                     [pqc] KeyRoles, TrustStore (sorted + open-addressing index), permanent revocations, M-of-N thresholds
+│   │   ├── delegation.rs              [pqc] O(1) delegation index, path-pattern matching, key authorization
+│   │   ├── serde_wire.rs              [pqc] Canonical symmetric Postcard/JSON codec + OptionSeed for TrustStore
+│   │   ├── update.rs                  [pqc] TrustStoreUpdate, M-of-N primary signers (sign_multi/add_signature), RootCounterSignature, chain rotation
+│   │   └── metadata/                  [pqc] TUF 1.0 repository metadata (split from monolithic metadata.rs)
+│   │       ├── mod.rs                 Submodule wiring & TUF metadata re-exports
+│   │       ├── delegations.rs         TargetsDelegations, DelegatedRole, DFS terminating & auth-keyed visited semantics
+│   │       ├── seeds.rs               Bounded canonical DeserializeSeed implementations for TUF metadata
+│   │       ├── snapshot.rs            SnapshotMetadata & rollback/freeze verification
+│   │       ├── state.rs               TufState atomic metadata state machine
+│   │       ├── targets.rs             TargetsMetadata & Targets-to-Targets delegation resolution
+│   │       └── timestamp.rs           TimestampMetadata freshness & expiration checks
 │   ├── attestation/
-│   │   ├── mod.rs                     (474 lines) [attestation] Dual-format serialize macro, ledger anchoring, strict base64 & bounded seeds
-│   │   ├── dsse.rs                    (228 lines) [attestation] DsseEnvelope, PAE, ML-DSA-65 signing/verification
-│   │   ├── in_toto.rs                 (263 lines) [attestation] InTotoStatement<P>, ResourceDescriptor, digest/subject validation
-│   │   ├── slsa.rs                    (393 lines) [attestation] SlsaProvenanceV1, SlsaProvenancePolicy, RFC 3339 validator
-│   │   ├── value.rs                   (656 lines) [attestation] AttestationValue lossless dual JSON/Postcard tree with JSON byte budget
-│   │   └── vsa.rs                     (327 lines) [attestation] SlsaVerificationSummaryV1, SlsaVsaPolicy, verify_slsa_vsa_v1_at
+│   │   ├── mod.rs                     [attestation] Dual-format serialize macro, ledger anchoring, strict base64 & bounded seeds
+│   │   ├── dsse.rs                    [attestation] DsseEnvelope, PAE, ML-DSA-65 signing/verification
+│   │   ├── in_toto.rs                 [attestation] InTotoStatement<P>, ResourceDescriptor, digest/subject validation
+│   │   ├── json.rs                    [attestation] Strict JSON parsing/emission helpers for attestation envelopes
+│   │   ├── slsa.rs                    [attestation] SlsaProvenanceV1, SlsaProvenancePolicy, RFC 3339 validator
+│   │   ├── value.rs                   [attestation] AttestationValue lossless dual JSON/Postcard tree with JSON byte budget
+│   │   └── vsa.rs                     [attestation] SlsaVerificationSummaryV1, SlsaVsaPolicy, verify_slsa_vsa_v1_at
 │   └── tile/
 │       ├── mod.rs                     (411 lines) [ledger] C2SP tlog-tiles paths, data-tile codec, MerkleTileStore trait, stateless proofs
 │       ├── ledger_store.rs            (532 lines) [ledger] LedgerTileStore (HashIndex/Memory/External) with ActiveHashTile/ActiveDataTile
@@ -72,8 +82,8 @@ crates/cordis-integrity/
 │           └── wal.rs                 (326 lines) [ledger] Append-only BLAKE3-checksummed postcard WAL frame codec
 ├── benches/                           (5 files)   common/mod, merkle_and_wal_perf, mldsa65_verify, trust_store_lookup, witness_perf
 └── tests/
-    ├── fixtures/                      (1 file)    mldsa65_acvp_sigver.json (NIST ACVP FIPS 204 ML-DSA-65 sigver vectors)
-    └── suite/                         (15 files)  Unified integration test binary (`harness = true` via `tests/suite/main.rs`, incl. `mldsa65_acvp.rs`)
+    ├── fixtures/                      (5 files)   NIST ACVP vectors: mldsa65_acvp_{keygen,siggen,sigver}.json, mlkem768_acvp_{encapdecap,keygen}.json
+    └── suite/                         (17 files)  Unified integration test binary (`tests/suite/main.rs`, incl. `mldsa65_acvp.rs`, `mlkem768_acvp.rs`, `tuf_metadata.rs`)
 ```
 
 ### 1.2 Feature Graph (`Cargo.toml:14-23`)

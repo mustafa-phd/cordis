@@ -140,7 +140,7 @@ Largest test module in the crate; validates `LocalFs`, `confine::*`, `safe_open:
 
 ### Role
 
-Targeted Linux `inotify` and `CanonDirCache` race-condition regression suite (all 9 tests verify subtle concurrency invariants in `os_watch.rs` and `watcher/mod.rs`):
+Targeted Linux `inotify` and `CanonDirCache` race-condition regression suite (all 9 tests verify subtle concurrency invariants in `os_watch/` and `watcher/mod.rs`):
 
 | Test                                                                                           | Lines     | Invariant Verified                                                                                                                 |
 | ---------------------------------------------------------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------- |

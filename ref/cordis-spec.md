@@ -5,9 +5,9 @@ Pure, `#![forbid(unsafe_code)]`, native + `wasm32-unknown-unknown` specification
 ## Submodule Reference Index
 
 - [Value Representation (`ref/cordis-spec/value.md`)](./cordis-spec/value.md) — `src/value/mod.rs`, `src/value/object.rs`
-- [Schema AST & Builders (`ref/cordis-spec/schema.md`)](./cordis-spec/schema.md) — `src/schema/mod.rs`, `src/schema/builders.rs`
-- [Compiler & Evaluator (`ref/cordis-spec/eval.md`)](./cordis-spec/eval.md) — `src/eval/mod.rs`, `src/eval/compile.rs`, `src/eval/validate.rs`
-- [Test & Benchmark Suite (`ref/cordis-spec/tests.md`)](./cordis-spec/tests.md) — `tests/perf_bench.rs`, `tests/suite/main.rs`, `tests/suite/value.rs`, `tests/suite/schema.rs`
+- [Schema AST, Builders & JSON Schema Import (`ref/cordis-spec/schema.md`)](./cordis-spec/schema.md) — `src/schema/mod.rs`, `src/schema/builders.rs`, `src/schema/json_schema.rs`
+- [Compiler & Evaluator (`ref/cordis-spec/eval.md`)](./cordis-spec/eval.md) — `src/eval/mod.rs`, `src/eval/compile.rs`, `src/eval/validate.rs`, `src/eval/combinators.rs`, `src/eval/object.rs`
+- [Test & Benchmark Suite (`ref/cordis-spec/tests.md`)](./cordis-spec/tests.md) — `tests/perf_bench.rs`, `tests/suite/{main,value,schema,any_never_and_fatal,differential_schema,discriminated_unions,json_schema_import}.rs`
 
 ---
 
@@ -24,18 +24,25 @@ crates/cordis-spec/
 │   │   ├── mod.rs             # ConfigValue, PathSegment, cmp_i64_f64, deep_equal(_budgeted), hash_config_value_budgeted
 │   │   └── object.rs          # ConfigObject (COW Arc<ObjectData> + SlotTable), wyhash, SerdeGuard
 │   ├── schema/
-│   │   ├── mod.rs             # SchemaType (OnceLock<Box<CompiledSchema>>), SchemaKind, SchemaMeta, Field, StringFormat, TupleRest, ObjectAdditional (incl. Strip)
-│   │   └── builders.rs        # Fluent builders (ObjectBuilder, ArrayBuilder, TupleBuilder) & SchemaType constructors/combinators (incl. one_of_schemas)
+│   │   ├── mod.rs             # SchemaType (OnceLock<Box<CompiledSchema>>), SchemaKind (incl. Null), SchemaMeta, Field, StringFormat, TupleRest, ObjectAdditional
+│   │   ├── builders.rs        # Fluent builders (ObjectBuilder, ArrayBuilder, TupleBuilder, nullable()) & combinators (one_of_schemas, fallback)
+│   │   └── json_schema.rs     # JSON Schema Draft 2020-12 importer (from_json_schema*), untyped type-specific keyword guards (push_guarded)
 │   └── eval/
-│       ├── mod.rs             # CompiledSchema arena layout, SchemaError, EvalErr, CompiledMult, numeric/string/unique helpers
+│       ├── mod.rs             # CompiledSchema arena layout, SchemaError, EvalErr, CompiledMult, CoW owned eval entry points
 │       ├── compile.rs         # SchemaType -> CompiledSchema compiler, precompiled dep/tag indices, Tarjan SCC kind masks, default pre-eval
-│       └── validate.rs        # Eval engine: zero-copy resolve, validate_leaf, eval_node, eval_object_fast/slow, eval_union, check_contains
+│       ├── validate.rs        # Eval engine: zero-copy resolve, CoW owned evaluation (eval_owned), validate_leaf, eval_node, check_contains
+│       ├── combinators.rs     # Union/OneOf/AnyOf/AllOf/Discriminated-union/Not/If-Then-Else evaluators (split from validate.rs)
+│       └── object.rs          # Fast/slow object validation, CoW owned object resolution, dependentRequired/dependentSchemas (split from validate.rs)
 └── tests/
-    ├── perf_bench.rs          # Ignored microbenchmark suite (599 lines; uses ../../../tests/common_bench.rs)
+    ├── perf_bench.rs          # Ignored microbenchmark suite (690 lines; uses ../../../tests/common_bench.rs)
     └── suite/
-        ├── main.rs            # Integration test harness (8 lines; loads ../../../../tests/common_cfg_val.rs)
-        ├── value.rs           # ConfigObject lifecycle/O(1) removal/COW, cmp_i64_f64, postcard, SerdeGuard tests (530 lines)
-        └── schema.rs          # 4,297-line schema validation, resolution, parity, Draft 2020-12, budget & depth tests
+        ├── main.rs            # Integration test harness (12 lines; loads ../../../../tests/common_cfg_val.rs)
+        ├── value.rs           # ConfigObject lifecycle/O(1) removal/COW, cmp_i64_f64, postcard, SerdeGuard tests (578 lines)
+        ├── schema.rs          # 5,870-line schema validation, resolution, parity, Draft 2020-12, budget & depth tests
+        ├── any_never_and_fatal.rs   # Any/Never schemas and fatal InvalidSchema classification tests
+        ├── differential_schema.rs   # Seeded differential oracle verifying compiled vs reference evaluation
+        ├── discriminated_unions.rs  # Tagged/discriminated union dispatch & O(1) tag lookup tests
+        └── json_schema_import.rs    # JSON Schema 2020-12 import & untyped type-specific keyword guard tests
 ```
 
 ### Internal Module Communication
@@ -126,5 +133,5 @@ crates/cordis-spec/
 
 All five findings from the initial audit have been resolved on `main`:
 
-- **Resolved**: `is_uri` in `src/format.rs` now delegates to `is_scheme`; redundant `NUM_INT` and `SchemaKind::Number.integer` were removed; `SchemaType::one_of_schemas` was added alongside `SchemaMeta` and `ObjectAdditional::Strip`; stale `COMPILED_CACHE` comments in `tests/suite/schema.rs` were cleaned up; and `eval_union` uses precompiled tag/dependency indices with unified zero-copy resolution.
-- No active production bloat findings remain in `crates/cordis-spec/` (15 files, 9,146 lines).
+- **Resolved**: `is_uri` in `src/format.rs` now delegates to `is_scheme`; redundant `NUM_INT` and `SchemaKind::Number.integer` were removed; `SchemaType::one_of_schemas`, `SchemaKind::Null`, `nullable()`, `fallback()`, CoW owned evaluation (`eval_owned`), and JSON Schema Draft 2020-12 import (`src/schema/json_schema.rs`, guarding untyped type-specific keywords via `push_guarded` with `guard_object`/`guard_array`/`SchemaType::string`/`SchemaType::number`) were added; `validate.rs` was modularized into `combinators.rs` and `object.rs`; stale `COMPILED_CACHE` comments in `tests/suite/schema.rs` were cleaned up.
+- No active production bloat findings remain in `crates/cordis-spec/` (22 files, 14,506 lines).

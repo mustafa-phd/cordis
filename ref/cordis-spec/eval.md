@@ -1,6 +1,6 @@
 # `cordis-spec::eval` Line-by-Line Reference
 
-Covers `crates/cordis-spec/src/eval/mod.rs` (555 lines), `crates/cordis-spec/src/eval/compile.rs` (501 lines), and `crates/cordis-spec/src/eval/validate.rs` (579 lines).
+Covers `crates/cordis-spec/src/eval/mod.rs` (812 lines), `crates/cordis-spec/src/eval/compile.rs` (704 lines), `crates/cordis-spec/src/eval/validate.rs` (707 lines), `crates/cordis-spec/src/eval/combinators.rs` (259 lines), and `crates/cordis-spec/src/eval/object.rs` (455 lines).
 
 ---
 
@@ -8,14 +8,16 @@ Covers `crates/cordis-spec/src/eval/mod.rs` (555 lines), `crates/cordis-spec/src
 
 ```text
 crates/cordis-spec/src/eval/
-├── mod.rs       # Constants, SchemaError, EvalErr, EvalMode, CompiledMult, check_i64/f64/str/len/unique, CompiledSchema arena structs, public validate/resolve entry points
-├── compile.rs   # tag_of, detect_tag, CompiledSchema::compile_from, Tarjan SCC union kind masks, CSR reverse-graph ancestor propagation, default pre-validation
-└── validate.rs  # all_ints_in_range, validate_leaf, eval_val, eval_node, eval_object_fast/slow, eval_union, union_none, check_contains
+├── mod.rs         # Constants, SchemaError, EvalErr, EvalMode, CompiledMult, check_i64/f64/str/len/unique, CompiledSchema arena structs, public validate/resolve/resolve_owned entry points
+├── compile.rs     # tag_of, detect_tag, CompiledSchema::compile_from, Tarjan SCC union kind masks, CSR reverse-graph ancestor propagation, default pre-validation
+├── validate.rs    # all_ints_in_range, validate_leaf, eval_val, eval_node, CoW owned evaluation (eval_owned), check_contains
+├── combinators.rs # Union/OneOf/AnyOf/AllOf/Discriminated-union/Not/Conditional/Fallback evaluation (split from validate.rs)
+└── object.rs      # eval_object_fast/slow, CoW owned object resolution, dependentRequired/dependentSchemas (split from validate.rs)
 ```
 
-- `mod.rs` owns the arena-allocated `CompiledSchema` data structures (flat `Vec`s indexed by `u32` and `(u32, u32)` `Span`s) and implements `SchemaType::{compiled, compile, validate, resolve}` and `CompiledSchema::{validate, resolve}`.
+- `mod.rs` owns the arena-allocated `CompiledSchema` data structures (flat `Vec`s indexed by `u32` and `(u32, u32)` `Span`s) and implements `SchemaType::{compiled, compile, validate, resolve, resolve_owned}` and `CompiledSchema::{validate, resolve, resolve_owned}`.
 - `compile.rs` lowers a `SchemaType` tree into a `CompiledSchema` arena in O(V + E) time.
-- `validate.rs` executes validation (`M = ()`) and default resolution (`M = Option<ConfigValue>`) over `CompiledSchema` using const-generic `SILENT: bool` (suppressing error formatting during speculative `Union`/`OneOf`/`Not`/`Conditional`/`contains` probes) and `M: EvalMode` (zero-overhead monomorphization for validate vs resolve).
+- `validate.rs`, `combinators.rs`, and `object.rs` execute validation (`M = ()`), borrowed resolution (`M = Option<ConfigValue>`), and **CoW owned evaluation** (mutating owned `ConfigValue`/`ConfigObject` in-place via copy-on-write without cloning unchanged subtrees) over `CompiledSchema` using const-generic `SILENT: bool` and `M: EvalMode`.
 
 ---
 

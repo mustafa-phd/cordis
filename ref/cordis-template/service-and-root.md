@@ -19,7 +19,7 @@ Covers:
   - `server = ["dep:cordis-server"]` — enables `src/server.rs` HTTP route mounting on non-wasm32 targets.
 - **Shared Dependencies (L12-23)**:
   - `arc-swap` — lock-free RCU swaps for host registries, async slot maps, and `ResolvedCache`.
-  - `cordis-config`, `cordis-core`, `cordis-integrity`, `cordis-ssr` (workspace crates).
+  - `cordis-spec`, `cordis-core`, `cordis-integrity`, `cordis-ssr` (workspace crates).
   - `futures-core`, `futures-util` (`default-features = false`, `alloc`) — `BoxFuture`, `Stream`, `FuturesUnordered` without std-only bloat on wasm32.
   - `serde` (`derive`), `thiserror`.
 - **Native-Only Dependencies (`cfg(not(target_arch = "wasm32"))`, L25-30)**:
@@ -72,7 +72,7 @@ Covers:
 - **`TemplateConfig` (L54-71)** & **`TemplateConfigRaw` (L73-138)**:
   - Fields: `max_source_bytes`, `max_artifacts`, `max_concurrent_renders`, `max_render_queue_wait_ms`, `max_slots_per_template`, `limits: VmLimits`, `render_options: RenderOptions`.
   - Custom `Deserialize` via `TemplateConfigRaw` + `RenderOptionsRaw` translates declarative JSON fields (`streaming_mode`, `error_mode`, `nonce_policy`, `boundary_timeout_ms`, `render_timeout_ms`, `max_output_bytes`, `emit_link_headers`, `bootstrap_scripts`, `bootstrap_modules`, `bootstrap_script_content`). Crucially, `render_timeout_ms: Some(0)` maps to `None` (disables timeout), whereas omitted `render_timeout_ms` preserves `DEFAULT_RENDER_TIMEOUT` (5s).
-- **`config_schema() -> &'static Schema` (L140-173)**: `OnceLock<Schema>` describing all `TemplateConfig` JSON fields for `cordis-config` validation (merged by `cordis-cli/src/wasm_host/manifest.rs:85`).
+- **`config_schema() -> &'static Schema` (L140-173)**: `OnceLock<Schema>` describing all `TemplateConfig` JSON fields for `cordis-spec` validation (merged by `cordis-cli/src/wasm_host/manifest.rs:85`).
 
 #### Concurrency Control: `PermitPool` & `RenderPermit` (L175-232)
 

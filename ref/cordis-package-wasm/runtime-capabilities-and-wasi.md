@@ -103,7 +103,7 @@ To prevent DoS via huge guest-supplied lists/strings before allocation, 5 interf
 
 ---
 
-## 5. `src/runtime/wasi_cloud.rs` (807 lines)
+## 5. `src/runtime/wasi_cloud/` (`mod.rs`, `keyvalue.rs`, `config_logging.rs`, `otel.rs`, plus `wasi_cloud_secrets.rs` & `wasi_cloud_sql.rs`)
 
 Implements WASI Cloud interfaces via `wasmtime::component::bindgen!` over `wit/wasi-cloud` (lines 13–23):
 

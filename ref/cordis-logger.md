@@ -1,13 +1,13 @@
 # `cordis-logger` — Line-by-Line Reference Documentation
 
-> Crate root: `crates/cordis-logger/` (35 files, 17,915 lines total — 6,220 lines in `src/`, 11,647 lines in `tests/`, plus `Cargo.toml` and `README.md`).  
+> Crate root: `crates/cordis-logger/` (41 files: 21 `src/` files, 18 `tests/` files, plus `Cargo.toml` and `README.md`).  
 > Safety posture: `#![forbid(unsafe_code)]` enforced in `src/lib.rs`, `tests/perf_bench.rs`, and `tests/suite/main.rs`.  
 > Submodule references:
 >
-> - [`ref/cordis-logger/format.md`](./cordis-logger/format.md) — `src/format/{mod,json,pretty}.rs`
+> - [`ref/cordis-logger/format.md`](./cordis-logger/format.md) — `src/format/{mod,json,pretty}.rs` (incl. `FormatOptions::OTLP` JSON preset)
 > - [`ref/cordis-logger/message.md`](./cordis-logger/message.md) — `src/message/{mod,decode}.rs`
-> - [`ref/cordis-logger/service.md`](./cordis-logger/service.md) — `src/service/{mod,logger,dispatch}.rs`
-> - [`ref/cordis-logger/sink.md`](./cordis-logger/sink.md) — `src/sink/{mod,file,native}.rs`
+> - [`ref/cordis-logger/service.md`](./cordis-logger/service.md) — `src/service/{mod,logger,dispatch,log_bridge}.rs`
+> - [`ref/cordis-logger/sink.md`](./cordis-logger/sink.md) — `src/sink/{mod,file,gzip,native}.rs`
 > - [`ref/cordis-logger/trace.md`](./cordis-logger/trace.md) — `src/trace/{mod,context,fields,lifecycle,tracestate}.rs`
 > - [`ref/cordis-logger/tests.md`](./cordis-logger/tests.md) — `tests/perf_bench.rs` and `tests/suite/*.rs`
 
@@ -26,8 +26,8 @@ crates/cordis-logger/
 │   ├── level.rs                   # `LoggerType`, `LoggerLevel`, `PrefixMap`, `LogLevelFilter`
 │   ├── sampler.rs                 # Lock-free 2-way set-associative rate-limiting `LogSampler`
 │   ├── format/
-│   │   ├── mod.rs                 # `OutputFormat`, `TimestampFormat`, `FormatOptions`, `EncodeScratch`, `encode_record`
-│   │   ├── json.rs                # `#[cfg(feature = "json")]` RFC 8259 safe JSON serializer + OTel source keys
+│   │   ├── mod.rs                 # `OutputFormat`, `TimestampFormat`, `FormatOptions` (incl. `FormatOptions::OTLP`), `EncodeScratch`, `encode_record`
+│   │   ├── json.rs                # `#[cfg(feature = "json")]` RFC 8259 safe JSON serializer + OTel source keys + OTLP JSON preset (`OtlpLogRecord`, `OtlpAttributes`, `OtlpAnyValue`)
 │   │   └── pretty.rs              # Terminal/plain pretty formatter with ANSI & control-char escaping
 │   ├── message/
 │   │   ├── mod.rs                 # `LogValue`, `Bindings`, `MergedLayersIter`, `Message`, `MessageWire`
@@ -35,11 +35,13 @@ crates/cordis-logger/
 │   ├── service/
 │   │   ├── mod.rs                 # `LoggerService`, `LoggerIntercept`, `RingBuffer`, `ExporterStatus`, `attach`
 │   │   ├── logger.rs              # `Logger` handle (`#[track_caller]` log/child/span methods)
-│   │   └── dispatch.rs            # Lock-free `DispatchSnapshot`, fast gate (`compute_gate`), TLS `SeqBatch`
+│   │   ├── dispatch.rs            # Lock-free `DispatchSnapshot`, fast gate (`compute_gate`), TLS `SeqBatch`
+│   │   └── log_bridge.rs          # Zero-alloc `LogBridge` (`log::Log` adapter with lock-free prefix/level pre-filtering)
 │   ├── sink/
 │   │   ├── mod.rs                 # `Exporter` trait, `ExporterConfig`, `RotationPolicy`, `ConsoleExporter`, `WriterExporter`, `ErrorSlot`
 │   │   ├── file.rs                # `#[cfg(not(target_arch = "wasm32"))]` `FileExporter`, `FileExporterConfig`, safe-open rotation
-│   │   └── native.rs              # `#[cfg(not(target_arch = "wasm32"))]` sharded `SharedQueue`, background worker, coalesced writes
+│   │   ├── gzip.rs                # `#[cfg(not(target_arch = "wasm32"))]` rotated log gzip compression with temp-file lock guards
+│   │   └── native.rs              # `#[cfg(not(target_arch = "wasm32"))]` sharded `SharedQueue`, dynamic queue resize (`update_queue_limits` synchronized with lazy worker init), background worker, coalesced writes
 │   └── trace/
 │       ├── mod.rs                 # `Span`, `SpanGuard`, `SpanMeta`, `Instrumented<F>`, `Instrument`
 │       ├── context.rs             # `SpanContext` (W3C trace/span IDs, `traceparent` parse/format)
@@ -52,14 +54,18 @@ crates/cordis-logger/
         ├── main.rs                # Unified integration test harness (`#![forbid(unsafe_code)]`)
         ├── common.rs              # Shared `TestExporter`, `CapturingExporter`, helpers
         ├── decode_budgets.rs      # Postcard/JSON decode depth, byte, length, and key-budget tests
-        ├── file_reopen.rs         # `FileExporter` rotation, SIGHUP/reopen, symlink rejection, pruning
+        ├── exporter_reload.rs     # Live exporter hot-reload & dynamic queue resize tests
+        ├── file_reopen.rs         # `FileExporter` rotation, gzip temp locks, SIGHUP/reopen, symlink rejection, pruning
         ├── instrument.rs          # Async `Instrument` / `Instrumented` future span propagation tests
-        ├── json_schema.rs         # Structured JSON schema, key validation & error chain serialization tests (407 lines)
-        ├── logger.rs              # Monolithic core test suite (6,477 lines)
-        ├── queue_races.rs         # `SharedQueue` concurrency, backpressure, shutdown, drop-accounting tests
+        ├── json_schema.rs         # Structured JSON schema, OTLP JSON preset, key validation & error chain serialization tests
+        ├── log_bridge.rs          # Zero-alloc `LogBridge` filtering & forwarding tests
+        ├── logger.rs              # Monolithic core test suite
+        ├── queue_races.rs         # `SharedQueue` concurrency, `update_queue_limits` lazy-init sync, backpressure, shutdown tests
         ├── sampling.rs            # `LogSampler` hashing, periodicity, saturation, and clock-skew tests
         ├── service_runtime.rs     # `LoggerService` lifecycle, `cordis-core` integration, error hook tests
         ├── source_locations.rs    # `#[track_caller]` `file`/`line` capture & serialization tests
+        ├── span_filter.rs         # Span-scoped level & target filtering tests
+        ├── stacktrace.rs          # Stacktrace capture & serialization tests
         ├── trace_context.rs       # `SpanContext`, `TraceState`, span nesting, and field precedence tests
         └── writer_exporter.rs     # `WriterExporter` formatting, error-slot, and flush tests
 ```

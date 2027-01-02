@@ -2,7 +2,7 @@
 
 > Back to crate index: [`../cordis-timer.md`](../cordis-timer.md)
 
-The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression parser (5-, 6-, and 7-field formats plus `@` presets and Quartz extensions `L`, `LW`, `W`, `#`, `?`) and fast next-fire-time calculator supporting fixed UTC offsets and full DST/IANA timezones (`feature = "cron-tz"`).
+The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression parser (5-, 6-, and 7-field formats plus `@` presets and Quartz extensions `L`, `LW`, `W`, `#`, `?`) and fast next-fire-time calculator supporting UTC and fixed UTC offsets.
 
 ---
 
@@ -16,10 +16,9 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 
 **Communication flow**:
 
-- `src/lib.rs:55-58` re-exports `CronError`, `CronSchedule`, `MAX_CRON_EXPR_BYTES`, `MAX_CRON_FIELD_SEGMENTS`, `MAX_UTC_OFFSET_SECS`, `MIN_UTC_OFFSET_SECS`, and (under `cron-tz`) `MAX_TIMEZONE_BYTES` + `tz` types.
+- `src/lib.rs` re-exports `CronError`, `CronSchedule`, `MAX_CRON_EXPR_BYTES`, `MAX_CRON_FIELD_SEGMENTS`, `MAX_UTC_OFFSET_SECS`, and `MIN_UTC_OFFSET_SECS`.
 - `crates/cordis-package-wasm/src/bridges/timer.rs` uses `CronSchedule` directly in WASM builds.
-- `src/calendar/eval.rs` calls `CronSchedule::match_end_utc_secs` and `next_utc_millis_after_cached` / `next_utc_millis_after`.
-- `src/service/scheduler/task.rs` and `exec/mod.rs` call `CronSchedule::next_utc_millis_after` and `with_timezone`/`with_dst_policy`.
+- `src/service/scheduler/task.rs` and `exec/mod.rs` call `CronSchedule::next_utc_millis_after`.
 
 ---
 
@@ -28,7 +27,7 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 ### Constants (`lines 8-33`)
 
 - `SECS_PER_DAY = 86_400`, `MIN_UTC_OFFSET_SECS = -43_200` (-12h), `MAX_UTC_OFFSET_SECS = 50_400` (+14h).
-- `MAX_CRON_EXPR_BYTES = 1024`, `MAX_CRON_FIELD_SEGMENTS = 64`, `MAX_TIMEZONE_BYTES = 128` (`cron-tz`).
+- `MAX_CRON_EXPR_BYTES = 1024`, `MAX_CRON_FIELD_SEGMENTS = 64`.
 - Bitflag constants for `CronFastPath::flags`:
   - `DOM_WILD = 1`, `DOW_WILD = 2`, `DOM_LW = 4`, `ALL_DAYS_WILD = 3`.
   - `FLAG_ALL_WILD = 8` (every day/month/year matches).
@@ -58,8 +57,8 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
   - `dow_nth: u64`: 5 × 7 = 35 bits encoding `d#n` (`n in 1..=5`, bit `(n - 1) * 7 + d`).
 - **`CronFastPath` (`lines 114-121`)**: Precomputed `uniform_period`, `uniform_recip` (Lemire fastmod reciprocal), `first_sod`, `first_ms`, `first_sec`, `flags`.
 - **`CronSchedule` (`lines 124-241`)**:
-  - Holds `m: CronMasks`, `year: [u64; 3]` (`[0; 3]` means wildcard; otherwise bit `y - 1970` in `1970..=2099`), `f: CronFastPath`, `timezone` + `dst_policy` (or `utc_offset_secs`), and `expression: ExprText`.
-  - Public API: `parse`, `parse_with_offset`, `expression`, `utc_offset_secs`, plus under `cron-tz`: `parse_with_timezone`, `parse_in_timezone`, `with_timezone`, `with_dst_policy`, `timezone`, `dst_policy`.
+  - Holds `m: CronMasks`, `year: [u64; 3]` (`[0; 3]` means wildcard; otherwise bit `y - 1970` in `1970..=2099`), `f: CronFastPath`, `utc_offset_secs: i32`, and `expression: ExprText`.
+  - Public API: `parse`, `parse_with_offset`, `expression`, `utc_offset_secs`, `next_utc_secs_after`, `next_utc_millis_after`.
   - `Serialize`/`Deserialize` via `Wire` (bounded `MAX_CRON_EXPR_BYTES`, re-parses on deserialize so internal bitmasks and fast-path fields are always consistent).
 
 ---
@@ -106,19 +105,9 @@ The `cron` module is a zero-dependency, WASM-compatible bitmask cron expression 
 
 ### Core Methods & Line-by-Line Rationale
 
-- **`match_end_utc_secs(&self, utc_secs: i64) -> Option<i64>` (`lines 78-116`) & `match_end_local_secs` (`lines 118-189`)**:
-  - Used by `ExclusionCalendar` to determine if `utc_secs` matches a cron exclusion rule and, if so, the first second `> utc_secs` where the contiguous match run ends.
-  - Escalates from seconds (`run_end_bit`) → minutes → hours → weekdays (`dow_only`) → days of month → months (up to 40 years or `YEAR_MAX`).
-  - Under `cron-tz`, clamps `end_utc` at the current `OffsetSegment::end_utc` (and at `fold_start` when `DstFoldPolicy::Second` would skip the first occurrence of a fall-back fold).
-
-- **`next_utc_secs_after` / `next_utc_secs_after_cached` / `next_utc_millis_after` / `next_utc_millis_after_cached` (`lines 192-270`)**:
+- **`next_utc_secs_after` / `next_utc_millis_after`**:
   - Advances to `after_unix_secs + 1` (or `div_euclid_pos(after_unix_millis, 1_000)`).
-  - For `Utc` and `FixedOffset`: shifts to local seconds, calls `next_local_secs_at_or_after`, and shifts back.
-  - For `Dst` and `Iana`: runs `next_utc_secs_segmented` (`lines 229-265`), iterating up to 128 offset segments:
-    - Reuses optional `seg_cache` when `cur_utc in [s.start_utc, s.end_utc)`.
-    - **Spring-forward gap (`off > prev_off` or `next_off > off`)**: if a matching local time falls inside the skipped gap and `DstGapPolicy::ShiftForward` is set, returns the transition instant `seg.start_utc` / `seg.end_utc`; if `DstGapPolicy::Skip`, advances past the gap.
-    - **Fall-back fold (`next_off < off` or `off < prev_off`)**: `DstFoldPolicy::First` fires during the pre-transition pass and skips the repeated local interval after transition; `DstFoldPolicy::Second` skips the pre-transition fold interval and fires during the post-transition pass.
-    - **Fast multi-segment skip (`line 262`)**: when `cand_local` is far ahead of `seg.end_utc`, jumps `cur_utc` to `(cand_local - max_off).max(seg.end_utc)` so multi-year gaps don't iterate every 6-month DST transition.
+  - Shifts to local seconds using `utc_offset_secs`, calls `next_local_secs_at_or_after`, and shifts back to UTC.
 
 - **`next_sod_delta` (`lines 273-294`) & `next_local_secs_at_or_after` (`lines 297-313`)**:
   - O(1) fast paths:

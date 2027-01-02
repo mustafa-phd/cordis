@@ -6,25 +6,27 @@
 
 ```text
 crates/cordis-core/src/service/
-├── mod.rs        (191 lines) — `impl_service!` macro, `Service`, `CallableService`, `Scoped<T>`,
+├── mod.rs        (261 lines) — `impl_service!` macro, `Service`, `CallableService`, `Scoped<T>`,
 │                               `CombinedLease<T>`, `ServiceChangePayload`, `ServiceEvent`, `resolve_intercept_internal`
-├── bucket.rs     ( 64 lines) — `SortedRealmEntry`, `RealmBucket`, `RealmBucketRegistry<B>` (shared ArcSwap bucket base)
-├── alias.rs      (300 lines) — Slot write/remove, type-slot maintenance, watcher/contender updates,
+├── binding.rs    (298 lines) — `CopyInlineVec`, `BindingChain`, `SlotData`, `ServiceBinding`, `SlotEntry`, `TypedEntry` (split from `registry.rs`)
+├── bucket.rs     ( 83 lines) — `SortedRealmEntry`, `RealmBucket`, `RealmBucketRegistry<B>` (shared ArcSwap bucket base)
+├── alias.rs      (324 lines) — Slot write/remove, type-slot maintenance, watcher/contender updates,
 │                               reverse-alias graph, alias cycle check & chain resolution, `unregister_binding_with_detach`
-├── decorator.rs  (304 lines) — `DecoratorRegistry`, `DecoratorBucket`, eager recomposition & `StaleEager` recovery,
+├── decorator.rs  (301 lines) — `DecoratorRegistry`, `DecoratorBucket`, eager recomposition & `StaleEager` recovery,
 │                               `Context::decorate*` APIs
-├── init.rs       (412 lines) — `InitCoordinator` (sync single-flight + Condvar + cycle check + Tokio flavor guard),
+├── facade.rs     (345 lines) — `Context::{provide*, set_service, set_named, service*, get_service*, with_service*}` public facade (split from `registry.rs`)
+├── init.rs       (795 lines) — `InitCoordinator` (sync single-flight + Condvar + cycle check + Tokio flavor guard),
 │                               `AsyncInitCoordinator` (async single-flight + task-local chain + BFS cycle check),
-│                               `FactorySlot`, `LazySlot`, `ScopeStore`, `TRANSIENT_STACK`
-├── multi.rs      (163 lines) — `MultiRegistry`, `MultiBucket` (cached `fast_typed_slice`), `Context::provide_multi*`
+│                               `FactorySlot`, `LazySlot`, `ScopeStore` (`drain_lifecycle` `pop_front` rollback safety), `TRANSIENT_STACK`
+├── keyed.rs      (231 lines) — Keyed service locator (`ServiceLocator`) & per-key registration/resolution helpers
+├── multi.rs      (316 lines) — `MultiRegistry`, `MultiBucket` (cached `fast_typed_slice`), `Context::provide_multi*`
 │                               & `multi_services*` / `with_multi_services` APIs
-├── registry.rs   (784 lines) — `CopyInlineVec`, `BindingChain`, `SlotData`, `ServiceBinding`, `SlotEntry`, `TypedEntry`,
-│                               `SvcTlsCache` (32 sets x 2 ways), `ServiceRegistryInner` (128 shards),
-│                               `Context::{provide*, set_service, set_named, service*, get_service*, with_service*}`,
-│                               `snapshot_services`, `resolve_provider_fiber_id`
-└── resolve.rs    (614 lines) — Wait-free TLS fast path (`try_resolve_typed_fast`, `check_combined_slot`),
-                                typed/named sync & async resolution, lazy promotion (`promote_lazy_slot`),
-                                `lookup_slot`, bound-dependency fallback
+├── overrides.rs  (176 lines) — Sharded subtree service overrides & ancestor check fallback (split from `registry.rs`)
+├── registry.rs   (255 lines) — `ServiceRegistryInner` (128 shards), `snapshot_services`, `resolve_provider_fiber_id`
+├── resolve.rs    (688 lines) — Wait-free TLS fast path (`try_resolve_typed_fast`, `check_combined_slot`),
+│                               typed/named sync & async resolution, lazy promotion (`promote_lazy_slot`),
+│                               `lookup_slot`, bound-dependency fallback
+└── tls.rs        (371 lines) — `SvcTlsCache` (32 sets x 2 ways), 16-shard lease tables, drop-epoch sweeps (split from `registry.rs`)
 ```
 
 ### Internal & Cross-Crate Communication
@@ -115,7 +117,7 @@ crates/cordis-core/src/service/
   - `FactorySlot<LazyFactoryFn>::create`: uses thread-local `TRANSIENT_STACK` with `DropGuard` to detect sync transient recursion cycles.
   - `FactorySlot<AsyncFactoryFn>::create_async`: uses `ASYNC_RESOLVE_CHAIN` to detect async transient recursion cycles.
   - `scope_store`: requires `ctx.inner.scoped_instances` (errors if called outside `Context::with_child_scope()`).
-- **`ScopeStore` (lines 366–411):** Lazily allocates `OnceLock<Box<ScopeStoreInner>>` (`RwLock<FastMap<u64, AnyArc>>`) so child scopes that never resolve a scoped service pay zero map allocation. Uses `(self as *const _ as usize, slot.binding_id)` as `InitKey` so different child scopes initialize independently in parallel.
+- **`ScopeStore`:** Lazily allocates `OnceLock<Box<ScopeStoreInner>>` (`RwLock<FastMap<u64, AnyArc>>`) so child scopes that never resolve a scoped service pay zero map allocation. Uses `(self as *const _ as usize, slot.binding_id)` as `InitKey` so different child scopes initialize independently in parallel. **`drain_lifecycle` & `restore_lifecycle` rollback safety**: `drain_lifecycle` drains `lc.children` via `while let Some(w) = lc.children.pop_front()` (clearing `child.parent_child_key = u64::MAX`) rather than `std::mem::take(&mut lc.children)`, preserving `ChainStore`'s generational arena slot counters so that if synchronous disposal fails with `AsyncDisposalRequired` and calls `restore_lifecycle`, re-inserted children receive fresh valid generations without colliding with stale keys.
 
 ---
 

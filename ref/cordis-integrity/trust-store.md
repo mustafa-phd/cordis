@@ -1,6 +1,6 @@
 # `crates/cordis-integrity` — Trust Store (`src/trust_store/*`)
 
-Covers `src/trust_store/mod.rs` (714 lines), `src/trust_store/serde_wire.rs` (126 lines), and `src/trust_store/update.rs` (273 lines), gated under `#[cfg(feature = "pqc")]`.
+Covers `src/trust_store/{mod,delegation,serde_wire,update}.rs` and `src/trust_store/metadata/{mod,delegations,seeds,snapshot,state,targets,timestamp}.rs`, gated under `#[cfg(feature = "pqc")]`.
 
 ---
 
@@ -8,9 +8,18 @@ Covers `src/trust_store/mod.rs` (714 lines), `src/trust_store/serde_wire.rs` (12
 
 ```text
 src/trust_store/
-├── mod.rs         (714 lines) KeyRoles, KeyMeta, TrustStore (sorted storage + open-addressing index), permanent revocations
-├── serde_wire.rs  (126 lines) Canonical Postcard/JSON wire codec + OptionSeed
-└── update.rs      (273 lines) TrustStoreUpdate, RootCounterSignature, monotonic TUF-style sequential & chain rotations
+├── mod.rs         KeyRoles, KeyMeta, TrustStore (sorted storage + open-addressing index), permanent revocations, M-of-N root thresholds
+├── delegation.rs  O(1) delegation index, path-pattern matching (`matches_path`), key authorization (`authorizes_key`)
+├── serde_wire.rs  Canonical symmetric Postcard/JSON wire codec + OptionSeed
+├── update.rs      TrustStoreUpdate, M-of-N primary signers (`sign_multi`, `add_signature`), `RootCounterSignature` (`counter_sign`), monotonic TUF-style sequential & chain rotations
+└── metadata/      TUF 1.0 repository metadata (split from monolithic `metadata.rs`)
+    ├── mod.rs           Submodule wiring & TUF metadata public exports
+    ├── delegations.rs   `TargetsDelegations`, `DelegatedRole` (`paths` & `path_hash_prefixes`), DFS resolution with `terminating` & auth-keyed visited semantics
+    ├── seeds.rs         Bounded canonical `DeserializeSeed` implementations
+    ├── snapshot.rs      `SnapshotMetadata` rollback/freeze verification
+    ├── state.rs         `TufState` verified metadata state container
+    ├── targets.rs       `TargetsMetadata` & Targets-to-Targets delegation resolution
+    └── timestamp.rs     `TimestampMetadata` freshness & expiration checks
 ```
 
 ### Internal & Cross-Module Communication
@@ -64,9 +73,14 @@ src/trust_store/
   - `RootCounterSignature { key_id: Blake3Hash, signature: MlDsa65Signature }`.
   - `TrustStoreUpdateBody { version: u64, expires_at: u64, store: TrustStore, root_counter_signatures: Vec<RootCounterSignature> }`.
   - `TrustStoreUpdate = SignedEnvelope<TrustStoreUpdateBody>`.
-- **Signing**:
-  - `sign` / `sign_deterministic` (standard operational/non-root update).
-  - `sign_rotation` / `sign_rotation_deterministic` (root rotation: old root signs the envelope AND new root signs a proof-of-possession `RootCounterSignature` over the update digest).
+- **Signing (including M-of-N primary signer)**:
+  - `sign` / `sign_deterministic` (single-signer operational/non-root update).
+  - `sign_multi` / `sign_multi_deterministic` and `add_signature` / `add_signature_deterministic` (M-of-N multi-signature root updates where `TrustStore::root_threshold` distinct `ROOT` keys must sign; primary signer key ID is bound into `signing_payload` and `counter_signing_payload`).
+  - `sign_rotation` / `sign_rotation_deterministic` and `counter_sign` / `counter_sign_deterministic` (root rotation: old root(s) sign the envelope AND each new root signs a proof-of-possession `RootCounterSignature` over `counter_signing_payload`).
+- **TUF 1.0 Delegations & O(1) Delegation Index (`delegation.rs` & `metadata/{delegations,targets}.rs`)**:
+  - `delegation.rs` maintains an O(1) delegation lookup index for fast `authorizes_key` and `matches_path` checks.
+  - `metadata/delegations.rs` and `metadata/targets.rs` implement full TUF 1.0 Targets-to-Targets delegations (`TargetsDelegations`, `DelegatedRole` supporting both `paths` globs and `path_hash_prefixes`).
+  - **DFS terminating & auth-keyed visited semantics**: Delegation traversal runs depth-first search keyed by `(role_name, authorizing_key_set_digest)` in the visited set (so reaching the same role name through a different authorizing key set is not falsely pruned) and enforces TUF 1.0 `terminating: true` rules (once a matching terminating delegation is traversed, sibling/subsequent delegations at higher levels are halted even if the target is not found in the terminating subtree).
 - **Verification & application (`verify_signed_update_at`, `apply_signed_update_at`, `apply_signed_update_chain_at`)**:
   - **Strict TUF invariants**:
     1. Rejects rollback (`update.version <= current.version` -> `TrustStoreRollback`), version skips (`update.version != current.version + 1` -> `TrustStoreVersionSkip`), and `u64::MAX` overflow (`TrustStoreVersionOverflow`).
