@@ -1,6 +1,6 @@
 # `crates/cordis-cli` — WASM Host, Signing & Trust Store Reference
 
-Line-by-line reference documentation for `src/wasm_host/{mod,manifest,policy}.rs` (1,351 lines), `src/signing.rs` (930 lines), and `src/trust.rs` (443 lines).
+Line-by-line reference documentation for `src/wasm_host/{mod,manifest,policy}.rs`, `src/signing/` (`mod.rs`, `keys.rs`, `policy.rs`, `wasm.rs`), and `src/trust.rs`.
 
 ---
 
@@ -11,8 +11,8 @@ Line-by-line reference documentation for `src/wasm_host/{mod,manifest,policy}.rs
 | `src/wasm_host/mod.rs`      |   321 | `WasmPluginTable`, `WasmPluginEntry`, `WasmDeclReloadContext`, `walk_config_objects`, `config_value_to_wire`, `wrap_component_with_wasi_http_routes`, and `pub mod wasm_bridges` (RPC adapters for `server`, `http`, `fs`, `ssr`, `template`, `kv`)                                                                                                                                                                                                                                     | Consumed by `src/include/spawn.rs`, `src/runtime/services.rs`, `src/hmr/reload.rs`, `src/dev/*`, `src/commands/*`                                            |
 | `src/wasm_host/manifest.rs` |   597 | Declarative YAML manifest parser (`parse_decl_wasm_manifest`, `parse_decl_wasi_http_routes`), `load_wasm_manifest_file`, `load_confined_sidecar_manifest`, `resolve_wasm_manifest_from_preread`, `validate_decl_wasm_config`, `builtin_config_schema`, `server_service_config_schema`                                                                                                                                                                                                   | Uses `cordis_package_wasm`, `cordis_spec::SchemaType`, `src/yaml`; called by `include`, `hmr`, `builder`, `commands`                                         |
 | `src/wasm_host/policy.rs`   |   433 | `ManifestCheckMode` (`Strict`/`Permissive`), `validate_manifest_policy`, `verify_wasm_bundle_envelope`, overlay immutability enforcement for signed/detached-sig artifacts, unverified-sidecar capability escalation guard                                                                                                                                                                                                                                                              | Enforces trust invariants for `include/spawn.rs`, `hmr/reload.rs`, `commands/doctor.rs`                                                                      |
-| `src/signing.rs`            |   930 | `KeyRole` (`Root`, `WasmPlugin`, `TrustAdmin`, `Any`), `PluginToolchain` (`Auto`, `Rust`), `PluginBuildConfig`, `BuildRunOptions`, `PluginPolicyError`, ML-DSA-65 `run_keygen`, `run_sign_wasm`, `run_verify_wasm`, `run_key_inspect`, `run_key_public`, `run_key_passwd`, v1/v2 encrypted secret key envelopes (Argon2id + XChaCha20-Poly1305), `load_secret_key`, `load_trust_store_from_paths_with_fallback`, `write_file_atomic`, `validate_wasm_plugin_path`, `validate_wit_world` | Uses `cordis_integrity`, `cordis_package_wasm`, `argon2`, `chacha20poly1305`, `getrandom`, `base64`; called by `main`, `builder`, `dev`, `trust`, `commands` |
-| `src/trust.rs`              |   443 | TUF-style signed trust store operations: `run_trust_inspect`, `run_trust_add`, `run_trust_revoke`, `run_trust_rotate`, `run_trust_apply` (with monotonic version checks, role separation of duties, and atomic persistence)                                                                                                                                                                                                                                                             | Uses `cordis_integrity::SignedTrustStore`, `src/signing.rs` key loaders & `write_file_atomic`                                                                |
+| `src/signing/`              | 4 files | `KeyRole` (`Root`, `WasmPlugin`, `TrustAdmin`, `Any`), `PluginToolchain` (`Auto`, `Rust`), `PluginBuildConfig`, `BuildRunOptions`, `PluginPolicyError`, ML-DSA-65 `run_keygen`, `run_sign_wasm`, `run_verify_wasm`, `run_key_inspect`, `run_key_public`, `run_key_passwd`, v1/v2 encrypted secret key envelopes (Argon2id + XChaCha20-Poly1305), `load_secret_key`, `load_trust_store_from_paths_with_fallback`, `write_file_atomic`, `validate_wasm_plugin_path`, `validate_wit_world` | Uses `cordis_integrity`, `cordis_package_wasm`, `argon2`, `chacha20poly1305`, `getrandom`, `base64`; called by `main`, `builder`, `dev`, `trust`, `commands` |
+| `src/trust.rs`              |   443 | TUF-style signed trust store operations: `run_trust_inspect`, `run_trust_add`, `run_trust_revoke`, `run_trust_rotate`, `run_trust_apply` (with monotonic version checks, role separation of duties, and atomic persistence)                                                                                                                                                                                                                                                             | Uses `cordis_integrity::SignedTrustStore`, `src/signing/` key loaders & `write_file_atomic`                                                                |
 
 ### Trust & Manifest Security Boundary
 
@@ -54,7 +54,7 @@ cordis.yml decl + optional CLI --wasm-manifest/--wasm-inject + optional .manifes
   - `validate_manifest_policy(loader, manifest)`: Enforces loader resource limits and capability ceilings.
   - Enforces that unverified sidecar manifests cannot escalate capabilities or `profile`, and detached-signature plugins reject conflicting inline/CLI overlays in both `Strict` and `Permissive` modes.
 
-### 2.3 `src/signing.rs` (Lines 1–930)
+### 2.3 `src/signing/` (`mod.rs`, `keys.rs`, `policy.rs`, `wasm.rs`)
 
 - **Key Roles & Separation of Duties**:
   - `KeyRole`: `Root`, `WasmPlugin`, `TrustAdmin`, `Any`. Ephemeral dev keys generated by `cordis dev` are scoped strictly to `WasmPlugin`.
@@ -89,7 +89,7 @@ Implements offline/online TUF-style signed trust store lifecycle on top of `cord
    - **Finding**: `trust.rs` manually checks `DEFAULT_KEY_PASSWORD_ENV` and `read_passphrase_stdin` inline instead of calling `crate::signing::resolve_passphrase`.
    - **Recommendation**: Make `signing::resolve_passphrase` `pub(crate)` and reuse it directly in `trust.rs`.
 
-2. **`src/signing.rs:312–361` & `825–831` — Duplicated AEAD AAD construction & secret-key source labeling**
+2. **`src/signing/keys.rs` — AEAD AAD construction & secret-key source labeling (resolved via `build_v2_aad`)**
    - **Finding**: `encrypt_secret_key_envelope` and `decrypt_secret_key_envelope` repeat the AAD argument assembly, and `secret_key_source_label` (lines 825–831) duplicates source-description formatting already computed in `read_secret_key_source_bytes` (lines 539–559).
    - **Recommendation**: Extract a small `build_v2_aad(header)` helper and return `(bytes, label)` directly from `read_secret_key_source_bytes`.
 

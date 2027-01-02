@@ -4,16 +4,16 @@ Complete line-by-line reference documentation for `crates/cordis-cli`, the unifi
 
 ## Submodule Documentation Index
 
-Because `crates/cordis-cli` spans 84 files (42,625 lines total — ~18.0k LOC in `src/`, 1 browser asset, shared + per-template scaffold files, and 14 test/benchmark files ~23.4k LOC), detailed line-by-line references are organized into six focused companion documents:
+Because `crates/cordis-cli` spans 116 files (64 source files in `src/`, 1 browser asset, shared + 5 per-template scaffold sets, and 19 test/benchmark files), detailed line-by-line references are organized into six focused companion documents:
 
 | Document                                                                               | Covered Source Files                                                                                                           | Scope                                                                                                                                                                                                                                                  |
 | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`ref/cordis-cli/cli-and-completions.md`](./cordis-cli/cli-and-completions.md)         | `src/cli/{mod,parse}.rs`, `src/cli/rt/{mod,helpers}.rs`, `src/completions.rs`                                                  | `CMD_SPECS` table (incl. `inspect`), `lexopt` + `strsim` CLI parser, global options, structural colored help rendering, Bash/Zsh/Fish/PowerShell completions                                                                                           |
+| [`ref/cordis-cli/cli-and-completions.md`](./cordis-cli/cli-and-completions.md)         | `src/cli/{mod,parse}.rs`, `src/cli/rt/{mod,helpers,options,parse_core,parse_oci,parse_trust}.rs`, `src/completions.rs`         | `CMD_SPECS` table (incl. `inspect`, `run-wasm`, `store`, `oci`, `trust`), `lexopt` + `strsim` CLI parser, global options, structural colored help rendering, Bash/Zsh/Fish/PowerShell completions                                                      |
 | [`ref/cordis-cli/env-yaml-config.md`](./cordis-cli/env-yaml-config.md)                 | `src/env/{mod,dotenv,runtime}.rs`, `src/yaml/{mod,dump,patch}.rs`, `src/config/{mod,interp}.rs`, `src/json_schema.rs`          | `.env` cascade & expansion, `LiveEnv`, `saphyr-parser` YAML parser/dumper/patcher (YAML quoting & server ID dedup), layered config resolution, `${VAR}` interpolation, Draft 2020-12 JSON Schema export                                                |
-| [`ref/cordis-cli/include-runtime-ipc.md`](./cordis-cli/include-runtime-ipc.md)         | `src/include/{mod,loader,spawn}.rs`, `src/runtime/{mod,boot,services}.rs`, `src/ipc.rs`                                        | Declarative `Include` reconciler, `NativeRuntime` boot & built-in `@cordisjs/*` services, `WatchDebouncer`, logger rotation, Unix-socket `Supervisor` IPC                                                                                              |
-| [`ref/cordis-cli/wasm-signing-trust.md`](./cordis-cli/wasm-signing-trust.md)           | `src/wasm_host/{mod,manifest,policy}.rs`, `src/signing.rs`, `src/trust.rs`                                                     | WASM host bridges (server/http/fs/ssr/template/kv), manifest & sidecar confinement, ML-DSA-65 signing, SLSA provenance & C2SP witness verification, Argon2id+XChaCha20-Poly1305 encrypted keys, TUF trust store                                        |
+| [`ref/cordis-cli/include-runtime-ipc.md`](./cordis-cli/include-runtime-ipc.md)         | `src/include/{mod,loader,spawn}.rs`, `src/runtime/{mod,boot,cli_service,in_memory_sql,services}.rs`, `src/ipc.rs`              | Declarative `Include` reconciler, `NativeRuntime` boot & built-in `@cordisjs/*` services (`std:cli` `CliService`, `InMemorySqlBackend`), `WatchDebouncer`, logger rotation, Unix-socket `Supervisor` IPC                                               |
+| [`ref/cordis-cli/wasm-signing-trust.md`](./cordis-cli/wasm-signing-trust.md)           | `src/wasm_host/{mod,manifest,policy}.rs`, `src/signing/{mod,envelope,ledger,policy,wasm}.rs`, `src/trust.rs`, `src/oci/{mod,auth}.rs`, `src/oci/client/{mod,commands,transport}.rs` | WASM host bridges, manifest & sidecar confinement, ML-DSA-65 signing, SLSA provenance & C2SP witness verification, Argon2id+XChaCha20-Poly1305 encrypted keys, TUF trust store, OCI registry auth & pull/push client |
 | [`ref/cordis-cli/builder-dev-hmr.md`](./cordis-cli/builder-dev-hmr.md)                 | `src/builder/{mod,exec,validate}.rs`, `src/dev/{mod,watch}.rs`, `src/hmr/{mod,reload,server,watch}.rs`, `assets/hmr_client.js` | Plugin builder (`run_command_bounded_sync`) & Cargo supply-chain gate, `cordis dev` watch/TTY/ephemeral-signing/HMR-script-injection loop, `WasmHmr` SSE/postcard server, template HMR & browser client                                                |
-| [`ref/cordis-cli/commands-scaffold-tests.md`](./cordis-cli/commands-scaffold-tests.md) | `src/commands/{mod,doctor,format,inspect,wit_schema}.rs`, `src/scaffold.rs`, `templates/**`, `tests/**`                        | `check`/`config`/`doctor`/`info`/`inspect`/`graph`/`wit`/`schema`/`manifest`/`add` commands, offline polyglot scaffolding (`templates/shared/` + `CANONICAL_WASI_CLOUD_WIT_FILES`), benchmarks & integration suite (incl. `slsa_and_witness_tests.rs`) |
+| [`ref/cordis-cli/commands-scaffold-tests.md`](./cordis-cli/commands-scaffold-tests.md) | `src/commands/{mod,doctor,format,inspect,run_wasm,store,wit_schema}.rs`, `src/scaffold/{mod,fs_ops,git_fetch,templates,yaml_merge}.rs`, `templates/**`, `tests/**` | `check`/`config`/`doctor`/`info`/`inspect`/`run-wasm`/`store`/`graph`/`wit`/`schema`/`manifest`/`add` commands, offline+git polyglot scaffolding (incl. `wasi-messaging-handler`), benchmarks & integration suite (18 suite modules) |
 
 ---
 
@@ -23,32 +23,33 @@ Because `crates/cordis-cli` spans 84 files (42,625 lines total — ~18.0k LOC in
 
 ```text
 crates/cordis-cli/
-├── Cargo.toml                     (95 lines)  — Package manifest, 11 feature flags, target-gated deps, bin+lib targets
-├── README.md                      (24 lines)  — Crate overview and quickstart commands
+├── Cargo.toml                     — Package manifest, 10 feature flags, target-gated deps, bin+lib targets
+├── README.md                      — Crate overview and quickstart commands
 ├── assets/
-│   └── hmr_client.js             (347 lines)  — Embedded browser SSE HMR client (include_str! in src/hmr/server.rs)
-├── src/
-│   ├── lib.rs                    (154 lines)  — Crate root, #![forbid(unsafe_code)], module gating, re-exports, constants, shared helpers
-│   ├── main.rs                   (302 lines)  — Binary entrypoint (`cordis`), signal handling, supervisor auto-bootstrap, command dispatch
-│   ├── cli/                       — CLI option specs, parser, and help formatting (4 files)
-│   ├── completions.rs            (483 lines)  — Shell completion script generator
+│   └── hmr_client.js              — Embedded browser SSE HMR client (include_str! in src/hmr/server.rs)
+├── src/                           (64 files)
+│   ├── lib.rs                     — Crate root, #![forbid(unsafe_code)] (no #![recursion_limit]), module gating, re-exports, constants, shared helpers
+│   ├── main.rs                    — Binary entrypoint (`cordis`), #![forbid(unsafe_code)] (no #![recursion_limit]), signal handling, supervisor auto-bootstrap, command dispatch
+│   ├── cli/                       — Split CLI option specs, parser, help formatting, and rt/{mod,helpers,options,parse_core,parse_oci,parse_trust}.rs (8 files)
+│   ├── completions.rs             — Shell completion script generator
 │   ├── env/                       — .env parser, expander, cascade loader, LiveEnv watcher (3 files)
 │   ├── yaml/                      — Bounded YAML parser, YAML/JSON dumpers, overlay patch engine (3 files)
 │   ├── config/                    — WorkerConfig, layered config resolution, ${VAR} interpolation, feature registry (2 files)
-│   ├── json_schema.rs            (212 lines)  — SchemaType -> JSON Schema Draft 2020-12 converter
+│   ├── json_schema.rs             — SchemaType -> JSON Schema Draft 2020-12 converter
 │   ├── include/                   — Declarative config tree reconciler, group nesting, intercepts, WASM loader (3 files)
-│   ├── runtime/                   — NativeRuntime boot, logger, WatchDebouncer, built-in @cordisjs/* services (3 files)
-│   ├── ipc.rs                    (505 lines)  — Unix domain socket Supervisor/Worker IPC, heartbeats, restart backoff
+│   ├── runtime/                   — NativeRuntime boot, logger, WatchDebouncer, built-in @cordisjs/* services, std:cli (`cli_service.rs`), `in_memory_sql.rs` (5 files)
+│   ├── ipc.rs                     — Unix domain socket Supervisor/Worker IPC, heartbeats, restart backoff
+│   ├── oci/                       — Split OCI registry client: mod.rs, auth.rs, client/{mod,commands,transport}.rs (5 files)
 │   ├── wasm_host/                 — WASM RPC bridges, manifest/sidecar confinement, trust policy verification (3 files)
-│   ├── signing.rs                (930 lines)  — ML-DSA-65 keygen/sign/verify, v1/v2 encrypted secret keys, atomic writes
-│   ├── trust.rs                  (443 lines)  — TUF-style signed trust store inspect/add/revoke/rotate/apply
+│   ├── signing/                   — Split ML-DSA-65 signing/verification: mod.rs, envelope.rs, ledger.rs, policy.rs, wasm.rs (5 files)
+│   ├── trust.rs                   — TUF-style signed trust store inspect/add/revoke/rotate/apply
 │   ├── builder/                   — Plugin build orchestrator, bounded subprocess runner, Cargo security gate (3 files)
 │   ├── dev/                       — `cordis dev` orchestrator, ephemeral dev signing, TTY shortcuts, LAN URL probe (2 files)
 │   ├── hmr/                       — WasmHmr reload engine, loopback HTTP/SSE/postcard control server, template HMR (4 files)
-│   ├── commands/                  — check, config, doctor (+ --fix), info, inspect, graph, wit, schema (title precedence), manifest (5 files)
-│   └── scaffold.rs               — `cordis init` / `create` offline polyglot scaffolder (`CANONICAL_WASI_CLOUD_WIT_FILES`, 13 WIT files)
-├── templates/                     — Shared (`templates/shared/{gitignore.tmpl,wasm-rust-toolchain.toml}`) + per-template files (rust-app, wasm-plugin, wasi-http, wasi-cloud)
-└── tests/                         — env_expansion_parity.json, perf_bench.rs, suite/{main,common,*_tests}.rs (14 files, incl. `slsa_and_witness_tests.rs`)
+│   ├── commands/                  — check, config, doctor (+ --fix), format, info, inspect, run_wasm, store, graph, wit, schema, manifest (7 files)
+│   └── scaffold/                  — Split `cordis init`/`create` scaffolder: mod.rs, fs_ops.rs, git_fetch.rs, templates.rs, yaml_merge.rs (5 files)
+├── templates/                     — Shared (`templates/shared/`) + 5 per-template sets (rust-app, wasm-plugin, wasi-http, wasi-cloud, wasi-messaging-handler)
+└── tests/                         — env_expansion_parity.json, perf_bench.rs, suite/{main,common,*_tests}.rs (18 suite files incl. oci_tests, run_wasm_tests, tuf_cli_and_oci_tests, wasi_secrets_cli_tests)
 ```
 
 ### Cross-Crate & Cross-Module Communication Map
@@ -60,8 +61,8 @@ crates/cordis-cli/
                                 │ parses args via src/cli/*
           ┌─────────────────────┼─────────────────────┬────────────────────┐
           ▼                     ▼                     ▼                    ▼
-  src/commands/*         src/builder/* &        src/runtime/* &       src/signing.rs &
-  src/scaffold.rs        src/dev/*              src/ipc.rs            src/trust.rs
+  src/commands/*         src/builder/* &        src/runtime/* &       src/signing/* &
+  src/scaffold/*         src/dev/*              src/ipc.rs            src/trust.rs & src/oci/*
   src/completions.rs            │                     │                    │
           │                     ├────► src/hmr/* ◄────┤                    │
           │                     │        (WasmHmr)    │                    │
@@ -86,34 +87,29 @@ crates/cordis-cli/
 
 ## Part 2 — Dependencies, Functions, Constants, Interconnections & Line-by-Line Rationale
 
-### 2.1 `crates/cordis-cli/Cargo.toml` (Lines 1–95)
+### 2.1 `crates/cordis-cli/Cargo.toml`
 
-- **Lines 1–10 (`[package]`)**: Inherits `version`, `edition`, `rust-version`, `license`, `repository` from workspace; sets `name = "cordis-cli"` and `description`.
-- **Lines 12–17 (`[lib]` & `[[bin]]`)**: Exposes library `cordis_cli` (`src/lib.rs`) and binary `cordis` (`src/main.rs`, `required-features = ["runtime"]`).
-- **Lines 19–32 (`[features]`)**:
-  - `default = ["runtime", "builder", "json", "server", "http", "ssr", "template", "hmr"]` — full-featured CLI out of the box.
-  - `runtime` — enables `cordis-core`, `cordis-fs`, `cordis-integrity`, `cordis-logger`, `cordis-package-sdk`, `cordis-package-wasm`, `cordis-timer`, `saphyr-parser`, `tokio`, `url`, `futures-util`, `argon2`, `chacha20poly1305`, `getrandom`, `base64`.
-  - `builder = ["runtime", "dep:toml"]` — adds Cargo metadata/manifest validation and `build`/`dev` commands.
-  - `json = ["dep:serde_json"]` — enables `--json`, `--format json`, and `cordis schema`.
-  - `server = ["runtime", "dep:cordis-server"]` — enables `@cordisjs/server` built-in service and server WASM bridge.
-  - `http = ["runtime", "dep:cordis-http"]` — enables `@cordisjs/http` built-in service and HTTP WASM bridge.
-  - `ssr = ["runtime", "dep:cordis-ssr"]` — enables `@cordisjs/ssr` built-in service and SSR WASM bridge.
-  - `template = ["runtime", "ssr", "dep:cordis-template"]` — enables `@cordisjs/template` and template HMR.
-  - `hmr = ["runtime", "server", "json"]` — enables `WasmHmr` and loopback HTTP/SSE/postcard control server.
-  - `full-services = ["server", "http", "ssr", "template", "hmr", "builder", "json"]` — convenience aggregate.
-  - `cli-minimal = ["runtime"]` — lean runtime-only build without built-in web services or builder.
-- **Lines 34–37 (`[dependencies]`)**: Always-on cross-target dependencies: `cordis-spec` (path) and `serde` (workspace). This allows `env` module compilation even on `wasm32` or `--no-default-features`.
-- **Lines 39–84 (`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`)**: All 11 remaining workspace crates (path deps) plus `argon2`, `base64`, `chacha20poly1305`, `futures-util`, `getrandom`, `lexopt`, `saphyr-parser`, `serde_json` (`features = ["std"]`), `strsim`, `tokio` (`features = ["full"]`), `toml`, `url`. All gated behind `optional = true` and activated by features above.
-- **Lines 86–92 (`[dev-dependencies]`)**: `postcard`, `serde_json` (always), plus non-wasm `wat.workspace = true` and `tokio` (`features = ["full", "test-util"]` for `start_paused = true` deterministic time tests).
-- **Lines 94–95 (`[lints]`)**: `workspace = true` (inherits `forbid(unsafe_code)`, `warn(unreachable_pub)`, and `clippy::all`).
+- **`[package]`**: Inherits `version`, `edition`, `rust-version`, `license`, `repository` from workspace; sets `name = "cordis-cli"` and `description`.
+- **`[[bin]]`**: Exposes binary `cordis` (`src/main.rs`, `required-features = ["builder"]`) alongside library `cordis_cli` (`src/lib.rs`).
+- **`[features]`**:
+  - `default = ["runtime", "builder", "full-services", "json"]` — full-featured CLI out of the box.
+  - `json = ["runtime", "dep:serde_json", "cordis-http?/json", "cordis-logger?/json", "cordis-server?/json", "cordis-ssr?/json"]` — propagates optional JSON support across the CLI and enabled web/logger crates.
+  - `runtime` — enables `cordis-core`, `cordis-fs` (`local`), `cordis-integrity/{pqc,ledger,attestation,c2sp}`, `cordis-logger`, `cordis-spec`, `cordis-package-wasm/{host,wasi-cloud,bridges}`, `argon2`, `base64`, `chacha20poly1305`, `futures-util`, `getrandom`, `saphyr-parser`, `tokio`, `url`.
+  - `builder = ["runtime", "dep:serde_json", "dep:toml"]` — adds Cargo metadata/manifest validation and `build`/`dev` commands.
+  - `full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]` — convenience aggregate.
+  - `server`, `http`, `timer`, `ssr` (`cordis-ssr/runtime`), `template` (`ssr`, `cordis-package-wasm/bridge-template`), `hmr` (`cordis-server`, `bridge-server`, `serde_json`).
+- **`[dependencies]`**: Always-on cross-target dependencies: `cordis-integrity` (`default-features = false, features = ["std"]`), `lexopt`, `serde` (`std`), `strsim`.
+- **`[target.'cfg(not(target_arch = "wasm32"))'.dependencies]`**: Optional workspace crates + `argon2`, `base64`, `chacha20poly1305`, `futures-util`, `getrandom`, `saphyr-parser`, `serde_json` (`std`), `tokio` (scoped features: `io-util`, `macros`, `net`, `process`, `rt`, `rt-multi-thread`, `signal`, `sync`, `time`), `toml`, `url`.
+- **`[dev-dependencies]`**: `cordis-fs` (`memory`), `postcard`, `serde_json` (unconditional for `--no-default-features` tests), plus native `cordis-package-sdk` (`default-features = false`), `tokio` (`test-util`), `wat`.
+- **`[lints]`**: `workspace = true` (inherits `forbid(unsafe_code)`, `warn(unreachable_pub)`, and `clippy::all`).
 
-### 2.2 `crates/cordis-cli/README.md` (Lines 1–24)
+### 2.2 `crates/cordis-cli/README.md`
 
 Documents the crate's role (`cordis` binary + library), feature-flag matrix, and core subcommand examples (`init`, `dev`, `build`, `run`, `check`, `doctor`, `keygen`, `sign-wasm`, `verify-wasm`, `trust`).
 
-### 2.3 `crates/cordis-cli/src/lib.rs` (Lines 1–154)
+### 2.3 `crates/cordis-cli/src/lib.rs`
 
-- **Lines 1–3**: `#![forbid(unsafe_code)]`, `#![recursion_limit = "256"]`, crate doc comment.
+- **Crate attributes**: `#![forbid(unsafe_code)]` only (redundant `#![recursion_limit]` was removed from both `src/lib.rs` and `src/main.rs`).
 - **Module Tree & Feature Gating (Lines 5–33)**:
   - `pub mod env;` (always compiled — works on `wasm32` and `--no-default-features`).
   - Under `#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]`: `pub mod cli;`, `pub mod commands;`, `pub mod completions;`, `pub mod config;`, `pub mod include;`, `pub mod ipc;`, `#[cfg(feature = "json")] pub mod json_schema;`, `pub mod runtime;`, `pub mod scaffold;`, `pub mod signing;`, `pub mod trust;`, `pub mod wasm_host;`, `pub mod yaml;`, `#[cfg(feature = "builder")] pub mod builder;`, `#[cfg(feature = "builder")] pub mod dev;`, `#[cfg(feature = "hmr")] pub mod hmr;`.
@@ -172,7 +168,7 @@ Documents the crate's role (`cordis` binary + library), feature-flag matrix, and
 
 Most crate-root and submodule findings from the initial audit have been resolved on `main`:
 
-- **Resolved**: Removed duplicate constant aliases (`CORDIS_PLUGIN_WIT_V1_0_0`, `DEFAULT_MAX_PENDING`), replaced ad-hoc help colorization with structural rendering in `src/cli/mod.rs`, added `OptSpec::takes_value()`, removed `WARM_OBJECT_HASH_SEED`, removed `SseEventBody`, extracted `build_v2_aad`, unified bounded subprocess execution via `run_command_bounded_sync`, deduplicated shared scaffold templates into `templates/shared/{gitignore.tmpl,wasm-rust-toolchain.toml}`, and unified ledger checkpoint signing/output (`sign_and_write_ledger_checkpoint`) and trust-store path merge loops (`merge_trust_stores_from_paths`) in `src/signing.rs`.
+- **Resolved**: Removed duplicate constant aliases (`CORDIS_PLUGIN_WIT_V1_0_0`, `DEFAULT_MAX_PENDING`), replaced ad-hoc help colorization with structural rendering in `src/cli/mod.rs`, added `OptSpec::takes_value()`, removed `WARM_OBJECT_HASH_SEED`, removed `SseEventBody`, extracted `build_v2_aad`, unified bounded subprocess execution via `run_command_bounded_sync`, deduplicated shared scaffold templates into `templates/shared/{gitignore.tmpl,wasm-rust-toolchain.toml}`, and unified ledger checkpoint signing/output (`sign_and_write_ledger_checkpoint`) and trust-store path merge loops (`merge_trust_stores_from_paths`) in `src/signing/`.
 
 1. **`crates/cordis-cli/Cargo.toml` — Intentional dual `serde_json` dependency entry**
    - `serde_json` is declared with `features = ["std"]` under `[target.'cfg(not(target_arch = "wasm32"))'.dependencies]` (optional via `json`) and again under `[dev-dependencies]` so `--no-default-features` tests can still parse `env_expansion_parity.json`.

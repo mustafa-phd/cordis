@@ -1,4 +1,4 @@
-# `cordis-package-sdk` — WASI HTTP & WASI Cloud Wrappers (`src/wasi_http/`, `src/wasi_cloud.rs`)
+# `cordis-package-sdk` — WASI HTTP & WASI Cloud Wrappers (`src/wasi_http/`, `src/wasi_cloud/`)
 
 This document provides the line-by-line reference for the WASI HTTP (`wasi:http@0.2.0`) and WASI Cloud (`wasi:keyvalue`, `wasi:config`, `wasi:logging`, `wasi:otel/{tracing,metrics,logs}`) guest wrappers in `crates/cordis-package-sdk/`.
 
@@ -7,7 +7,7 @@ Files covered:
 - `crates/cordis-package-sdk/src/wasi_http/mod.rs`
 - `crates/cordis-package-sdk/src/wasi_http/error.rs`
 - `crates/cordis-package-sdk/src/wasi_http/transport.rs`
-- `crates/cordis-package-sdk/src/wasi_cloud.rs`
+- `crates/cordis-package-sdk/src/wasi_cloud/` (`mod.rs`, `blobstore.rs`, `config.rs`, `kv.rs`, `logging.rs`, `messaging.rs`, `otel.rs`, `secrets.rs`, `sql.rs`)
 
 ---
 
@@ -95,25 +95,25 @@ Files covered:
 
 ---
 
-## `src/wasi_cloud.rs`
+## `src/wasi_cloud/`
 
-Provides six WASI Cloud submodules with dual `wasm32` (`wasi-cloud` feature) / native stub implementations, sharing `impl_err!`, `impl_wasi_methods!`, and `impl_named_debug!` macros (`src/wasi_cloud.rs:12-35`).
+Provides WASI Cloud submodules (`kv`, `config`, `logging`, `tracing`, `metrics`, `logs`, `blobstore`, `messaging`, `secrets`, `sql`) with dual `wasm32` (`wasi-cloud` feature) / native stub implementations, sharing `impl_err!`, `impl_wasi_methods!`, and `impl_named_debug!` macros (`src/wasi_cloud/mod.rs`).
 
-- **WIT Generation** (`src/wasi_cloud.rs:6-11`): `wit_bindgen::generate!` on `../cordis-package-wasm/wit/wasi-cloud`, world `"wasi-cloud-sdk"`.
-- **`pub mod kv`** (`src/wasi_cloud.rs:36-179`, `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`):
+- **WIT Generation** (`src/wasi_cloud/mod.rs`): `wit_bindgen::generate!` on `../cordis-package-wasm/wit/wasi-cloud`, world `"wasi-cloud-sdk"`.
+- **`pub mod kv`** (`src/wasi_cloud/kv.rs`, `wasi:keyvalue/{store,atomics,batch}@0.2.0-draft2`):
   - `KvError` (`NoSuchStore`, `AccessDenied`, `Codec`, optional `Json`, `Utf8`, `Other`), `KeyValueEntry`, `KeyResponse`, `Store`, `CasError`, `Cas`.
   - `Store`: `open`, `open_default` (`""`), `name`, `get`, `set`, `delete`, `exists`, `list_keys`, `increment`, `get_many`, `set_many`, `delete_many`, `cas`, plus typed helpers via `kv_typed_ops!` (`get_str`, `get_postcard`, `get_json`, `set_str`, `set_postcard`, `set_json`).
   - `Cas`: `new`, `key`, `current`, `swap` (returns updated `Cas` handle inside `CasError::CasFailed(Cas)` on conflict for retry loops), plus `current_str`/`current_postcard`/`current_json` and `swap_str`/`swap_postcard`/`swap_json`.
-- **`pub mod config`** (`src/wasi_cloud.rs:180-223`, `wasi:config/store@0.2.0-rc.1`):
+- **`pub mod config`** (`src/wasi_cloud/config.rs`, `wasi:config/store@0.2.0-rc.1`):
   - `ConfigError` (`Upstream`, `Io`, `Other`), `get`, `get_all`, `get_or`, `get_required`.
-- **`pub mod logging`** (`src/wasi_cloud.rs:224-250`, `wasi:logging/logging@0.1.0-draft`):
+- **`pub mod logging`** (`src/wasi_cloud/logging.rs`, `wasi:logging/logging@0.1.0-draft`):
   - `Level` (`Trace`, `Debug`, `Info`, `Warn`, `Error`, `Critical`), `log`, level shorthands (`trace`, `debug`, `info`, `warn`, `error`, `critical`), and `LogRecord`.
-- **`pub mod tracing`** (`src/wasi_cloud.rs:251-647`, `wasi:otel/tracing@0.2.0-rc.2`):
+- **`pub mod tracing`** (`src/wasi_cloud/otel.rs`, `wasi:otel/tracing@0.2.0-rc.2`):
   - `Datetime` (`new`, `from_unix_nanos`, `to_unix_nanos`, `now` using `wasi:clocks/wall-clock` on `wasm32`, `SystemTime::now()` on native `std`, or epoch zero on `no_std`).
-  - `encode_json_string` (`src/wasi_cloud.rs:287-311`): minimal `no_std` RFC 8259 JSON string escaper so `KeyValue::new` works without `serde_json`.
+  - `encode_json_string` (`src/wasi_cloud/otel.rs`): minimal `no_std` RFC 8259 JSON string escaper so `KeyValue::new` works without `serde_json`.
   - `KeyValue` (`new`, `from_json`, `bool`, `i64`, `f64`, optional `typed`), `InstrumentationScope`, `SpanContext` (`is_valid` validates W3C 32-hex `trace_id` and 16-hex `span_id`, rejecting all-zeros), `SpanKind`, `SpanStatus`, `SpanEvent`, `SpanLink`, `SpanData` (builder methods).
   - Host calls: `outer_span_context()`, `on_start(&SpanContext)`, `on_end(&SpanData)`, `child_span(name, span_id)`.
-  - **`SpanGuard`** (`src/wasi_cloud.rs:579-646`): RAII guard emitting `on_start` on `start()` and `on_end` once on `end()` or `Drop`, clamping `end_time >= start_time` if wall clock moves backward; `start_child_span` shorthand.
+  - **`SpanGuard`** (`src/wasi_cloud/otel.rs`): RAII guard emitting `on_start` on `start()` and `on_end` once on `end()` or `Drop`, clamping `end_time >= start_time` if wall clock moves backward; `start_child_span` shorthand.
 - **`pub mod metrics`** (`wasi:otel/metrics@0.2.0-rc.2`):
   - `ResourceMetrics`, `ScopeMetrics`, `Metric`, `MetricData`, `MetricDataPoint`, `HistogramDataPoint`, and `export(&ResourceMetrics)` for exporting OTel metrics to the host `WasmPluginObserver`.
 - **`pub mod logs`** (`wasi:otel/logs@0.2.0-rc.2`):

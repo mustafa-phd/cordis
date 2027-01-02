@@ -230,7 +230,7 @@ Encapsulates resolved filesystem targets (`ConfinedRoot`, `CapHandle`, `Target`)
   - Variants: `Dir(Arc<ConfinedDir>)` or `File { identity, dir: CapDir, name: OsString }`.
   - `open` (L23–L35): Tries `get_or_open_root`; falls back to `Self::File` on `NotADirectory` (or `NotFound` when `allow_missing`) by opening the parent via `open_parent_nofollow` and verifying parent identity.
   - `refresh` (L36–L43): Reopens if `!is_live_now()` / `!is_still_valid(...)`.
-  - `symlink_meta` (L44–L61), `follow_is_dir` (L62–L71), `resolve_path_buf` (L72–L77), `read_dir` (L78–L89): Root-confined inspection primitives used heavily by `local/watcher/os_watch.rs`.
+  - `symlink_meta` (L44–L61), `follow_is_dir` (L62–L71), `resolve_path_buf` (L72–L77), `read_dir` (L78–L89): Root-confined inspection primitives used heavily by `local/watcher/os_watch/`.
 - **`CapHandle` (L92–L109)**: Enum over `Cached(Arc<ConfinedDir>)` or `Owned(CapDir)` implementing `Deref<Target = CapDir>` and `Borrow<CapDir>`.
 - **`Target` (L111–L217)**:
   - Represents an operation's `(handle, rel, is_root, confined, ambient_path)` tuple.

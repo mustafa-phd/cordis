@@ -118,7 +118,7 @@ crates/cordis-core/src/events/
   - `FiberErrorReport` + `ErrorEvent` (`"error"`): Reports fiber/listener errors upward; delivered only to ancestor scopes (enforced in `HookEntry::allows_payload`).
   - `WildcardEvent` (`SyncMode`) and `AsyncWildcardEvent` (`AsyncMode`): Payloads delivered to wildcard subscribers with `(topic, payload)`.
   - `MaxListenersWarning`, `ListenerEvent`, `EventListenerObserver`: Diagnostic hooks fired when a topic exceeds `max_listeners` or when listeners are added/removed.
-- **`EventOptions`**: Builder struct (`priority: i32`, `prepend: bool`, `global: bool`, `once: bool`, `max_calls: Option<usize>`, plus `explicit: u8` bitmask). The `explicit` bitmask lets `EventSubscriptions::merge_options` distinguish an explicitly set `false`/`0` from an unset default.
+- **`EventOptions`**: Builder struct with private `Option`-backed fields (`prepend: Option<bool>`, `global: Option<bool>`, `priority: Option<i32>`, `label: Option<Arc<str>>`, `max_calls: Option<usize>`, `signal: Option<AbortSignal>`). Using `Option<T>` instead of a separate bitmask lets `EventSubscriptions::merge_options` cleanly distinguish an explicitly set `false`/`0` from an unset default (`o.priority.or(d.priority)`). **Numeric priority ordering**: `EventBus` orders listeners by **ascending `i32` priority — lower numeric priority runs first** (default `0`; e.g., `-10` executes before `0`, which executes before `10`). Ties at the same priority preserve registration order (`prepend: true` inserts at the front of that priority's `Chain`, `prepend: false` appends at the back), and when merging exact and wildcard listeners (`merge_by_priority_filtered`), exact listeners run before wildcard listeners at equal priority (`exact[i].priority <= wild[j].priority`).
 - **`TraceSpan` & Tracing DTOs**:
   - `TraceSpan`: RAII guard for async/sync spans; if dropped before explicit completion, records a `"cancelled"` status so dropped futures are visible in traces.
   - `EventListenerKind`, `ListenerInfo`, `SkipReason`, `ListenerTrace`, `SkippedListener`, `DispatchReport`, `EventTraceReport`, `EventTraceSession`, `TracerState`: Full structured observability types returned by `trace_events()` / `inspect`.
@@ -167,7 +167,7 @@ crates/cordis-core/src/events/
   - **`allows_payload(&self, emitter_scope: &Scope, is_error_report: bool) -> bool`**: For normal events, delegates to `self.global || self.scope.hears(emitter_scope)`. For `FiberErrorReport` (`ErrorEvent`), strictly enforces ancestor-only delivery so sibling/child fibers cannot intercept unrelated error reports.
   - **`claim_capped(&self) -> bool`**: Atomically decrements `remaining` via a `fetch_update` / `try_update` CAS loop: returns `true` immediately for `STATE_UNBOUNDED`, returns `false` for `STATE_DEAD`, and decrements `n -> n - 1` (triggering disposal when reaching `0`) without underflow under concurrent emits.
 - **`TopicBuckets`**:
-  - Four-state enum (`Empty`, `One`, `OnePrio`, `Multi`) optimizing memory and sorting for the common 1-listener and single-priority cases, only allocating a `BTreeMap<i32, SmallVec<...>>` (or sorted multi-bucket) when multiple distinct priorities coexist on the same topic.
+  - Four-state enum (`Empty`, `One`, `OnePrio`, `Multi(usize, BTreeMap<i32, Chain<Arc<HookEntry>>>)`) optimizing memory and sorting for the common 1-listener and single-priority cases, only allocating a `BTreeMap<i32, Chain<Arc<HookEntry>>>` when multiple distinct priorities coexist on the same topic. Iterating `BTreeMap` in ascending key order guarantees **lower numeric priority runs first** (with `prepend: true` pushing to the front of the priority bucket's `Chain` and `prepend: false` pushing to the back).
 - **`pack_scope_tags`**: Packs listener scope identity + `UNSCOPED_BIT` into compact `u64` tags for branch-minimal scope filtering during sync dispatch.
 
 #### Snapshot Hierarchy & Memory Layout
@@ -205,7 +205,8 @@ crates/cordis-core/src/events/
 - **`delta_wild_count`**:
   - Maintains sync/async wildcard listener counts with a lock-free CAS fast path when transitioning `n > 0 -> n + 1` or `n > 1 -> n - 1`.
   - Only acquires the transition lock on the `0 <-> 1` edge, where it atomically sets or clears `WILD_ACTIVE_BIT` / `ASYNC_WILD_ACTIVE_BIT` across all 64 `EventShard::version` words so emitters detect wildcard presence in their single existing version load.
-- **`dispose_hook` & `remove_all_listeners`**: Marks `HookEntry::remaining = STATE_DEAD`, removes the entry from its shard/wildcard registry, bumps `dispose_epoch`, decrements `live_hooks`, and invokes `EventListenerObserver` if installed.
+- **`emit_meta_event` / `emit_meta_event_slow`**: Emits `NewListenerEvent` and `RemoveListenerEvent` meta-events when `has_meta_targets` is true. If a meta-event listener returns an error or panics, `emit_meta_event_slow` enters a thread-local re-entrancy guard (`IN_META_ERROR_REPORT`) and routes `CoreError::Aggregate(err)` to `ErrorEvent` via `ctx.report_error(...)`, `entry.disposable.report_error(&entry.scope, ...)` (via `WeakDispose`), or `self.root_error_reporter`, falling back to `eprintln!` only if already inside meta-error reporting or if no reporter is available.
+- **`dispose_hook` & `remove_all_listeners`**: Marks `HookEntry::remaining = STATE_DEAD`, removes the entry from its shard/wildcard registry, bumps `dispose_epoch`, decrements `live_hooks`, and invokes `EventListenerObserver` / `RemoveListenerEvent` if installed.
 
 ---
 
@@ -244,10 +245,7 @@ crates/cordis-core/src/events/
    - **Issue**: In the `Self::One` match arm, the code matches `Self::One` and then immediately runs a second `match std::mem::take(self) { Self::One(_, e) => Some(e), _ => None }` with an unreachable wildcard arm (same redundant pattern noted in `SingleOrMap::remove` in `utils.md`).
    - **Recommendation**: Replace the inner `match` with `if let Self::One(_, e) = std::mem::take(self)` or `unreachable!()` only where statically guaranteed, or factor out a small `take_one(&mut self)` helper.
 
-4. **Asymmetric override semantics in `EventSubscriptions::merge_options`**
-   - **Location**: `crates/cordis-core/src/events/types.rs` (line 666)
-   - **Issue**: `merge_options` checks `(o.explicit & OPT_PRIORITY_SET) != 0 || o.priority != 0` for `priority` (allowing direct struct literals like `EventOptions { priority: 5, ..Default::default() }` to override defaults), whereas `prepend` and `global` use `o.prepend || d.prepend` unless explicitly set via builder methods — meaning `EventOptions { prepend: false, .. }` silently fails to override a default `prepend: true`.
-   - **Recommendation**: Either document this struct-literal limitation explicitly on `EventOptions` (or mark `EventOptions` fields private / `#[non_exhaustive]` to steer callers to builder methods) so the `explicit` bitmask is always authoritative.
+4. **Resolved**: `EventOptions` now stores private `Option<T>` fields (`prepend: Option<bool>`, `global: Option<bool>`, `priority: Option<i32>`, etc.) constructed via builder methods, eliminating the asymmetric `explicit` bitmask override issue.
 
 5. **Continued reliance on `crate::context::PaddedLease<T>` instead of unified `CachePadded<T>`**
    - **Location**: `crates/cordis-core/src/events/store.rs` (`SnapLeaseTable`) and `crates/cordis-core/src/events/bus.rs`

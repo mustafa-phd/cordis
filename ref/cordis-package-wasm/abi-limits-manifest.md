@@ -213,4 +213,4 @@ Vendored WASI HTTP `0.2.0` (`proxy.wit`, `deps/clocks/clocks.wit`, `deps/io/io.w
 
 ### `wit/wasi-cloud/` (280 lines total)
 
-Vendored WASI Cloud interfaces (`world.wit` + `deps/` for `wasi:keyvalue` draft & draft2, `wasi:config/store` draft & rc1, `wasi:logging/logging` draft, `wasi:otel/{tracing,metrics,logs,types}` rc2, `wasi:clocks`) bound in `src/runtime/wasi_cloud.rs` so standard WASI Cloud guests run directly on top of Cordis's WAL-backed KV store, `VariablesStore`, log sink, trace context, and `WasmPluginObserver` telemetry hooks.
+Vendored WASI Cloud interfaces (`world.wit` + `deps/` for `wasi:keyvalue` draft & draft2, `wasi:config/store` draft & rc1, `wasi:logging/logging` draft, `wasi:otel/{tracing,metrics,logs,types}` rc2, `wasi:clocks`, `wasi:blobstore`, `wasi:messaging`, `wasi:secrets`, `wasi:sql`) bound in `src/runtime/wasi_cloud/` (plus `wasi_cloud_secrets.rs` and `wasi_cloud_sql.rs`) so standard WASI Cloud guests run directly on top of Cordis's WAL-backed KV store, `VariablesStore`, `SecretsStore`, `SqlStore`, log sink, trace context, and `WasmPluginObserver` telemetry hooks.

@@ -1,24 +1,24 @@
 # `cordis-core` — Line-by-Line Crate Reference & Bloat Audit
 
-> Complete line-by-line reference documentation for `crates/cordis-core/` (51 files, 41,086 lines total — 15,148 lines in `src/`, 824 lines in `benches/`, 25,041 lines in `tests/suite/`, plus `Cargo.toml` and `README.md`).
+> Complete line-by-line reference documentation for `crates/cordis-core/` (62 files: 43 `src/` files, 1 bench, 16 `tests/suite/` files, plus `Cargo.toml` and `README.md`).
 
 ## Submodule Reference Index
 
-| Document                                                                     | Covered Files                                                             | Lines  | Focus                                                                                  |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------- |
-| [`ref/cordis-core/utils.md`](./cordis-core/utils.md)                         | `src/utils/{mod,abort,chain,collections,error,lru}.rs`                    | 1,324  | Macros, hashing, `FastMap`/`SingleOrMap`, arena `ChainStore`, `LruCache`, `Abort`, err |
-| [`ref/cordis-core/core-runtime.md`](./cordis-core/core-runtime.md)           | `src/{context,component,reflect,inspect}.rs`                              | 1,077  | `Context`, `RootHandle`, `Component`, `Plugin`, `Inject`, `RealmId`, introspection     |
-| [`ref/cordis-core/fiber.md`](./cordis-core/fiber.md)                         | `src/fiber/{mod,state,disposable,lifecycle,driver}.rs`                    | 2,384  | 7-state `Fiber` FSM, `Disposable`, mount/update/restart/replace/dispose driver         |
-| [`ref/cordis-core/service.md`](./cordis-core/service.md)                     | `src/service/{mod,bucket,alias,decorator,init,multi,registry,resolve}.rs` | 2,825  | Sharded `ServiceRegistry`, lazy/async/transient/scoped, aliases, decorators, TLS       |
-| [`ref/cordis-core/events-core.md`](./cordis-core/events-core.md)             | `src/events/{mod,types,wildcard,store,bus,trace}.rs`                      | 2,909  | `EventKey`, `EventOptions`, segment wildcard trie, 32-shard store, `EventBus`, trace   |
-| [`ref/cordis-core/events-dispatch.md`](./cordis-core/events-dispatch.md)     | `src/events/{sync_dispatch,async_dispatch,bail,cascade,context_api}.rs`   | 2,428  | Wait-free fast slices, sync/async/mut/bail/collect/cascade dispatchers, `Context` API  |
-| [`ref/cordis-core/tests-and-benches.md`](./cordis-core/tests-and-benches.md) | `benches/wait_free_service_lookup.rs`, `tests/suite/*.rs` (13 files)      | 25,865 | Standalone microbenchmark binary + 12 integration test modules + `common.rs`           |
+| Document                                                                     | Covered Files                                                                                   | Focus                                                                                      |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| [`ref/cordis-core/utils.md`](./cordis-core/utils.md)                         | `src/utils/{mod,abort,chain,collections,error,lru}.rs`                                          | Macros, hashing, `FastMap`/`SingleOrMap`, arena `ChainStore`, `LruCache`, `Abort`, err     |
+| [`ref/cordis-core/core-runtime.md`](./cordis-core/core-runtime.md)           | `src/{context,component,reflect,inspect}.rs`                                                    | `Context` (incl. ambient scope), `RootHandle`, `Component`, `Plugin`, `Inject`, `RealmId`  |
+| [`ref/cordis-core/fiber.md`](./cordis-core/fiber.md)                         | `src/fiber/{mod,state,disposable,lifecycle,attachments,dispose,updates,driver}.rs`              | 7-state `Fiber` FSM, `Disposable` (`WeakDispose`), mount/update/restart/replace/dispose    |
+| [`ref/cordis-core/service.md`](./cordis-core/service.md)                     | `src/service/{mod,binding,bucket,alias,decorator,facade,init,keyed,multi,overrides,registry,resolve,tls}.rs` | Sharded `ServiceRegistry`, lazy/async/transient/scoped (`ScopeStore`), overrides, TLS      |
+| [`ref/cordis-core/events-core.md`](./cordis-core/events-core.md)             | `src/events/{mod,types,wildcard,store,bus,trace}.rs`                                            | `EventKey`, `EventOptions`, segment wildcard trie, 64-shard `EventBus`, priority, tracing  |
+| [`ref/cordis-core/events-dispatch.md`](./cordis-core/events-dispatch.md)     | `src/events/{sync_dispatch,async_dispatch,bail,cascade,context_api}.rs`                         | Wait-free fast slices, sync/async/mut/bail (`bail_with`)/collect/cascade, `Context` API    |
+| [`ref/cordis-core/tests-and-benches.md`](./cordis-core/tests-and-benches.md) | `benches/wait_free_service_lookup.rs`, `tests/suite/*.rs` (16 files)                            | Standalone microbenchmark binary + 15 integration test modules + `common.rs`               |
 
 ---
 
 ## Part 1 — Directory, File & Branch Hierarchy + Communication
 
-### 1.1 Complete File Tree (51 Files, 41,086 Lines)
+### 1.1 Complete File Tree (62 Files)
 
 ```text
 crates/cordis-core/
@@ -42,45 +42,56 @@ crates/cordis-core/
 │   ├── fiber/                            # lifecycle FSM, task tracking, resource disposal
 │   │   ├── mod.rs                        # submodule wiring & pub(crate) exports
 │   │   ├── state.rs                      # Fiber, FiberInner, FiberData, FiberState (7 states), FiberSnapshot, admission cache
-│   │   ├── disposable.rs                 # Disposable, DisposerFn, EffectEntry, RuntimeTracker, spawn_tracked, async disposal
-│   │   ├── lifecycle.rs                  # use_component*, update, restart, replace, try_replace, dispose cascade
+│   │   ├── disposable.rs                 # Disposable, WeakDispose/WeakEffectRef, DisposerFn, EffectEntry, RuntimeTracker, async disposal
+│   │   ├── lifecycle.rs                  # core Fiber lifecycle transitions, derived-root attach, running-gen guards
+│   │   ├── attachments.rs                # provider/dependency/watcher/child-fiber attachment helpers (split from lifecycle.rs)
+│   │   ├── dispose.rs                    # sync/async disposal cascade, two-phase terminal cleanup (split from lifecycle.rs)
+│   │   ├── updates.rs                    # update/restart/replace_runtime & on_update cascade wiring (split from lifecycle.rs)
 │   │   └── driver.rs                     # step_eval, mount/apply/timeout driver, attach_mount, OneShotWakerFuture, dependency readiness
 │   ├── service/                          # typed/named DI registry, factories, aliases & decorators
 │   │   ├── mod.rs                        # Service, CallableService, Scoped<T> (unboxed ScopedRepr), ServiceEvent, ServiceChangePayload
+│   │   ├── binding.rs                    # ServiceBinding, BindingChain, SlotData, SlotEntry, TypedEntry (split from registry.rs)
 │   │   ├── bucket.rs                     # RealmSlot (One/Many), ServiceSlot, SlotData
 │   │   ├── alias.rs                      # 8-hop alias chain resolution, cycle detection, mirror propagation
 │   │   ├── decorator.rs                  # typed/named/alias decorators, priority recomposition, rollback
-│   │   ├── init.rs                       # Lazy/AsyncLazy/Scoped/AsyncScoped single-flight & cycle coordinator
+│   │   ├── facade.rs                     # Context service registration/query public facade methods (split from registry.rs)
+│   │   ├── init.rs                       # Lazy/AsyncLazy/Scoped/AsyncScoped single-flight, ScopeStore::drain_lifecycle pop_front rollback safety
+│   │   ├── keyed.rs                      # keyed service locator helpers
 │   │   ├── multi.rs                      # provide_multi* multi-binding service collections
-│   │   ├── registry.rs                   # 64-shard ServiceRegistry, TypedEntry, 16-shard lease tables (get_or_init_lease), provide/set
-│   │   └── resolve.rs                    # wait-free TLS service lookup, admission checks, intercept, finalize_bound_dep
+│   │   ├── overrides.rs                  # sharded subtree service overrides & ancestor check fallback (split from registry.rs)
+│   │   ├── registry.rs                   # 128-shard ServiceRegistryInner core state & snapshot_services
+│   │   ├── resolve.rs                    # wait-free TLS service lookup, admission checks, intercept, finalize_bound_dep
+│   │   └── tls.rs                        # SvcTlsCache (32 sets x 2 ways), 16-shard lease tables, drop-epoch sweeps (split from registry.rs)
 │   └── events/                           # typed/wildcard pub-sub, bail, collect, cascade & tracing
 │       ├── mod.rs                        # submodule wiring & pub(crate) exports
 │       ├── types.rs                      # EventKey, EventMode, EventOptions, EventTlsState, ListenerInfo, EventSubscriptions, unit_output
 │       ├── wildcard.rs                   # segment wildcard trie (* / **), DoS caps, merge & negative cache
-│       ├── store.rs                      # 32-shard EventStore, TopicBuckets, FastSlice::{One,Two,Many}, SnapLeaseTable
-│       ├── bus.rs                        # EventBus registration, disposal, remove_all_listeners, max_listeners guard
+│       ├── store.rs                      # 64-shard EventShard/EventStore, TopicBuckets (ascending i32 priority: lower runs first), FastSlice, SnapLeaseTable
+│       ├── bus.rs                        # EventBus registration, disposal, meta-event ErrorEvent routing, remove_all_listeners, max_listeners guard
 │       ├── trace.rs                      # EventTraceSession, EventTraceReport, DispatchReport, EventListenerObserver
 │       ├── sync_dispatch.rs              # emit_sync, emit_mut_sync, emit_collect_sync, output_fast, recursion depth guard, traced variants
 │       ├── async_dispatch.rs             # emit_async, emit_async_parallel, emit_mut_async, serial/parallel_collect, drain_futs_until
 │       ├── bail.rs                       # sync & async short-circuiting bail + traced bail
 │       ├── cascade.rs                    # onion-style async middleware cascade, CalledFlags (>64 heap), double-next guard
-│       └── context_api.rs                # Context & RootHandle public event registration, wait_for*, dispatch & introspection API
+│       └── context_api.rs                # Context & RootHandle public event registration, wait_for*, bail_with, dispatch & introspection API
 └── tests/
-    └── suite/                            # 25,041 lines — single consolidated #![forbid(unsafe_code)] integration test crate
-        ├── main.rs                       #     14 lines — test binary root
-        ├── common.rs                     #     65 lines — shared test helpers (CountingObserver, DropCounter, noop_comp)
-        ├── dx.rs                         #    224 lines — Plugin, Component config, Inject & spawn DX tests
-        ├── primitives.rs                 #    391 lines — Abort, Disposable, lock, CoreError, CachePadded tests
-        ├── decorators.rs                 #    546 lines — decorator priority, rollback, lazy/async/scoped/alias tests
-        ├── eventbus_perf_and_inject.rs   #    550 lines — EventBus fast-path, inject scoping & performance tests
-        ├── introspection_and_perf.rs     #    555 lines — container snapshot, wildcard merge, FastShard churn tests
-        ├── regressions.rs                #  1,646 lines — regression tests (derived-root, fast-slice, size_of::<Context>, ScopeStore)
-        ├── security.rs                   #  1,744 lines — security-boundary & capability-isolation tests
-        ├── lifecycle.rs                  #  2,199 lines — fiber lifecycle, timeout, deep-tree & cancellation tests
-        ├── core_insights.rs              #  2,207 lines — TLS poisoning, observer fast-path, multi-binding, lease tests
-        ├── services.rs                   #  4,361 lines — service registry, factory, alias & cycle tests
-        └── events.rs                     # 10,539 lines — event bus, wildcard, bail, cascade, collect & TLS stress tests
+    └── suite/                            # single consolidated #![forbid(unsafe_code)] integration test crate (16 files)
+        ├── main.rs                       # test binary root
+        ├── common.rs                     # shared test helpers (CountingObserver, DropCounter, noop_comp)
+        ├── dx.rs                         # Plugin, Component config, Inject & spawn DX tests
+        ├── primitives.rs                 # Abort, Disposable, lock, CoreError, CachePadded tests
+        ├── decorators.rs                 # decorator priority, rollback, lazy/async/scoped/alias tests
+        ├── differential_wildcard.rs      # seeded differential oracle for wildcard dispatch
+        ├── eventbus_perf_and_inject.rs   # EventBus fast-path, inject scoping & performance tests
+        ├── fixes_and_context.rs          # Send/Sync cycle, ambient Context, bail_with, meta-event ErrorEvent tests
+        ├── introspection_and_perf.rs     # container snapshot, wildcard merge, FastShard churn tests
+        ├── lifecycle_scopes_tests.rs     # ScopeStore, tagged scopes & transient child scope tests
+        ├── regressions.rs                # regression tests (derived-root, fast-slice, size_of::<Context>, ScopeStore)
+        ├── security.rs                   # security-boundary & capability-isolation tests
+        ├── lifecycle.rs                  # fiber lifecycle, timeout, deep-tree & cancellation tests
+        ├── core_insights.rs              # TLS poisoning, observer fast-path, multi-binding, lease, ScopeStore rollback tests
+        ├── services.rs                   # service registry, factory, alias & cycle tests
+        └── events.rs                     # event bus, wildcard, priority, bail, cascade, collect & TLS stress tests
 ```
 
 ### 1.2 Internal Architecture & Dataflow
@@ -96,7 +107,7 @@ crates/cordis-core/
                      ┌────────────┐ ┌──────────┐ ┌────────────┐
                      │   Fiber    │ │ Service  │ │  EventBus  │
                      │ src/fiber/ │ │ Registry │ │ src/events │
-                     │ 7-state FSM│ │ 64-shard │ │  32-shard  │
+                     │ 7-state FSM│ │ 128-shard│ │  64-shard  │
                      │ + Dispos.  │ │ + TLS    │ │ + Trie/TLS │
                      └─────┬──────┘ └────┬─────┘ └─────┬──────┘
                            │             │             │

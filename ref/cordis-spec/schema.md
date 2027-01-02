@@ -1,6 +1,6 @@
 # `cordis-spec::schema` Line-by-Line Reference
 
-Covers `crates/cordis-spec/src/schema/mod.rs` (268 lines) and `crates/cordis-spec/src/schema/builders.rs` (304 lines).
+Covers `crates/cordis-spec/src/schema/mod.rs` (581 lines), `crates/cordis-spec/src/schema/builders.rs` (406 lines), and `crates/cordis-spec/src/schema/json_schema.rs` (857 lines).
 
 ---
 
@@ -8,13 +8,15 @@ Covers `crates/cordis-spec/src/schema/mod.rs` (268 lines) and `crates/cordis-spe
 
 ```text
 crates/cordis-spec/src/schema/
-├── mod.rs       # MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, StringFormat, TupleRest, ObjectAdditional, SchemaKind, SchemaType, Field, macros
-└── builders.rs  # SeqBounds, ArrayBuilder, TupleBuilder, ObjectBuilder, SchemaType constructors/mutators/combinators/name()
+├── mod.rs          # MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, StringFormat, TupleRest, ObjectAdditional, SchemaKind (incl. Null), SchemaType, Field, macros
+├── builders.rs     # SeqBounds, ArrayBuilder, TupleBuilder, ObjectBuilder, nullable(), fallback(), SchemaType constructors/mutators/combinators/name()
+└── json_schema.rs  # JSON Schema Draft 2020-12 importer (SchemaType::from_json_schema*), untyped type-specific keyword guards (push_guarded + guard_object/guard_array/SchemaType::string/SchemaType::number)
 ```
 
-- `mod.rs` defines the AST (`SchemaKind`), the cache-bearing wrapper (`SchemaType`), and helper macros (`builder_setters!`, `schema_mutators!`) which are lexically scoped into `mod builders;` (declared at line 267 so both macros are visible in `builders.rs`).
+- `mod.rs` defines the AST (`SchemaKind`), the cache-bearing wrapper (`SchemaType`), and helper macros (`builder_setters!`, `schema_mutators!`) which are lexically scoped into `mod builders;`.
+- `json_schema.rs` imports Draft 2020-12 JSON Schema objects (`ConfigObject`) into `SchemaType`, enforcing `MAX_SCHEMA_DEPTH`/`MAX_SCHEMA_NODES`, resolving `$defs`/`$ref` pointers, and guarding type-specific keywords (`properties`/`required`/`minProperties`/etc., `items`/`prefixItems`/`minItems`/etc., `minLength`/`maxLength`/`format`, `minimum`/`maximum`/`multipleOf`) on **untyped** schemas via `push_guarded` (`guard_object()`, `guard_array()`, `SchemaType::string`, `SchemaType::number`) so non-matching value types pass through untouched per JSON Schema 2020-12 semantics.
 - `mod.rs` re-exports `pub use crate::eval::SchemaError;` and `pub use builders::{ArrayBuilder, ObjectBuilder, TupleBuilder};`.
-- `eval/mod.rs:539-555` adds `compile()`, `validate()`, and `resolve()` onto `SchemaType` using `SchemaType::compiled: OnceLock<Box<CompiledSchema>>`.
+- `eval/mod.rs` adds `compile()`, `validate()`, `resolve()`, and CoW `resolve_owned()` onto `SchemaType` using `SchemaType::compiled: OnceLock<Box<CompiledSchema>>`.
 
 ---
 

@@ -6,17 +6,20 @@
 
 ```text
 crates/cordis-core/src/fiber/
-├── mod.rs         ( 10 lines) — Re-exports public & crate-internal fiber symbols
-├── state.rs       (591 lines) — `FiberOptions`, `FiberState` (bit-packed atomic flags), `FiberSnapshot`,
+├── mod.rs         ( 14 lines) — Re-exports public & crate-internal fiber symbols
+├── state.rs       (709 lines) — `FiberOptions`, `FiberState` (bit-packed atomic flags), `FiberSnapshot`,
 │                                `Fiber`, `WeakFiber`, `FiberInner`, `FiberData`, `FiberCold`,
 │                                `ChildCombinedMap`, `ChildCombinedTable`, inspection & admission helpers
-├── disposable.rs  (459 lines) — `DisposerFn`, `EffectOutput`, `Disposable`, `EffectEntry`, `InternalDisposer`,
+├── disposable.rs  (780 lines) — `DisposerFn`, `EffectOutput`, `Disposable`, `WeakDisposable`/`WeakDispose`/`WeakEffectRef`
+│                                (type-erased `Arc<dyn WeakDispose>` breaking the `Send`/`Sync` auto-trait cycle while
+│                                enabling fiber-scoped `report_error`), `EffectEntry`, `InternalDisposer`,
 │                                `RuntimeTracker`, `LOCAL_APPLY_STACK` re-entrancy guards
-├── lifecycle.rs   (711 lines) — Public & internal lifecycle APIs on `Fiber`: `dispose`, `restart`, `update`,
-│                                `on_update`, `settle`, `await_active`, `signal`, `task`, `spawn`,
-│                                `replace_runtime`, `attach_provider`, lazy derived-root attachment,
-│                                synchronous fast-path disposal
-└── driver.rs      (618 lines) — Single-flight driver state machine (`drive`, `run_steps`, `step_stop`,
+├── lifecycle.rs   (372 lines) — Core `Fiber` lifecycle APIs (`settle`, `await_active`, `signal`, `task`, `spawn`,
+│                                lazy derived-root attachment, running-generation guards, `poke_and_notify`)
+├── attachments.rs (296 lines) — Provider, dependency, watcher, contender, and child-fiber attachment helpers (split from `lifecycle.rs`)
+├── dispose.rs     (368 lines) — Synchronous fast-path disposal, async disposal cascade, and two-phase terminal cleanup (split from `lifecycle.rs`)
+├── updates.rs     (195 lines) — `update`, `on_update`, `restart`, and `replace_runtime` hot-replacement transitions (split from `lifecycle.rs`)
+└── driver.rs      (916 lines) — Single-flight driver state machine (`drive`, `run_steps`, `step_stop`,
                                  `step_eval`, `run_update`, `finish_mount`, `commit_apply_result`,
                                  `cleanup_effects_and_deps`, sync fallback cleanup)
 ```
@@ -35,9 +38,9 @@ crates/cordis-core/src/fiber/
 
 ### 2.1 `src/fiber/mod.rs` (10 lines)
 
-- Declares submodules `disposable`, `driver`, `lifecycle`, `state`.
+- Declares submodules `attachments`, `disposable`, `dispose`, `driver`, `lifecycle`, `state`, `updates`.
 - Re-exports `pub`: `Disposable`, `DisposerFn`, `EffectOutput`, `Fiber`, `FiberOptions`, `FiberSnapshot`, `FiberState`.
-- Re-exports `pub(crate)`: `EffectEntry`, `RuntimeTracker`, `ChildCombinedMap`, `ChildCombinedTable`, `WeakFiber`.
+- Re-exports `pub(crate)`: `EffectEntry`, `RuntimeTracker`, `ChildCombinedMap`, `ChildCombinedTable`, `WeakDisposable`, `WeakFiber`.
 
 ---
 
