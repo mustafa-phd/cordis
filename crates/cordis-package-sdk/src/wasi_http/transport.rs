@@ -589,7 +589,7 @@ mod imp {
     pub(super) fn start_request_impl(_r: &Request, _o: Option<&RequestOptions>) -> PendingOutgoingResponse;
     pub(super) fn start_streaming_impl(_r: &Request, _o: Option<&RequestOptions>) -> (OutgoingBodyWriter, PendingOutgoingResponse);
   }
-  fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
+  pub(in super::super) fn run_in_memory_streaming(r: Request, run: impl FnOnce(StreamingRequest, ResponseWriter) -> Result<(), HttpError>) -> Result<Response, HttpError> {
     let is_head = r.method == Method::Head;
     let slot = Rc::new(RefCell::new(NativeResponseSlot::Unstarted));
     run(r.map_body(IncomingBodyStream::from_request_bytes), ResponseWriter { suppress_body: is_head, slot: Rc::clone(&slot) })?;
@@ -616,6 +616,8 @@ pub fn start_streaming_request(request: &Request, options: Option<&RequestOption
 }
 #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
 pub use imp::dispatch_streaming_handler;
+#[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+pub(super) use imp::run_in_memory_streaming;
 #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
 #[doc(hidden)]
 pub use imp::{handle_incoming as __handle_wasi_incoming, handle_streaming_incoming as __handle_wasi_streaming_incoming};
