@@ -306,10 +306,34 @@ pub(super) struct Entry {
   pub(super) status: Arc<ExporterStatus>,
 }
 
+/// Pre-export record processor invoked before a log record is exported or buffered.
+///
+/// Processors can inspect or enrich `Message` in place and return `false` to drop
+/// the record before it reaches exporters and the history ring buffer.
+pub trait LogProcessor: Send + Sync {
+  /// Invoked before `message` is dispatched to exporters.
+  ///
+  /// Return `true` to continue exporting `message`, or `false` to drop it.
+  fn on_emit(&self, message: &mut Message) -> bool;
+}
+
+/// Read-only observation hook invoked before a log record is exported or buffered.
+pub type LogHook = Arc<dyn Fn(&Message) + Send + Sync>;
+
+pub(super) struct HookProcessor(pub(super) LogHook);
+
+impl LogProcessor for HookProcessor {
+  fn on_emit(&self, message: &mut Message) -> bool {
+    (self.0)(message);
+    true
+  }
+}
+
 #[derive(Clone)]
 pub(super) struct DispatchSnapshot {
   pub(super) epoch: u64,
   pub(super) exporters: Vec<Entry>,
+  pub(super) processors: Vec<(u64, Arc<dyn LogProcessor>)>,
   pub(super) env_filter: Option<LogLevelFilter>,
   pub(super) buffer_enabled: bool,
   pub(super) capture_thread: u8,

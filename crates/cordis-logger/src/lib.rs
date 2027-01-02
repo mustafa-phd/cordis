@@ -17,7 +17,9 @@ pub use message::{
   MAX_LOG_TOTAL_BYTES, MAX_LOG_VALUE_DEPTH, MAX_TLS_POOL_BINDING_BYTES, MAX_TLS_POOL_BINDING_ENTRIES, Message,
 };
 pub use sampler::{SamplingDecision, SamplingHook, SamplingPolicy};
-pub use service::{DEFAULT_BUFFER_CAPACITY, DEFAULT_BUFFER_MAX_BYTES, LogBridge, Logger, LoggerIntercept, LoggerService, logger_component, logger_component_with_buffer_capacity};
+pub use service::{
+  DEFAULT_BUFFER_CAPACITY, DEFAULT_BUFFER_MAX_BYTES, LogBridge, LogHook, LogProcessor, Logger, LoggerIntercept, LoggerService, logger_component, logger_component_with_buffer_capacity,
+};
 pub use sink::{BackpressureMode, ConsoleExporter, ConsoleStream, DEFAULT_QUEUE_CAPACITY, DEFAULT_QUEUE_MAX_BYTES, Exporter, ExporterConfig, RotationPolicy, WriterExporter};
 #[cfg(not(target_arch = "wasm32"))]
 pub use sink::{FileExporter, FileExporterConfig};

@@ -311,6 +311,9 @@ mod backend {
     pub(super) fn stdio(_: usize, _: usize, _: &Arc<ErrorSlot>) -> Self {
       Self::Stdio(Mutex::new(EncodeScratch::new(256)))
     }
+    pub(super) fn shared_stdio() -> Self {
+      Self::Stdio(Mutex::new(EncodeScratch::new(256)))
+    }
     pub(super) fn writer(_: usize, _: usize, writer: Box<dyn Write + Send>, _: &Arc<ErrorSlot>) -> Self {
       Self::Writer(Mutex::new((EncodeScratch::new(256), Some(writer))))
     }
@@ -394,6 +397,19 @@ impl ConsoleExporter {
   }
   pub fn with_config(config: ExporterConfig) -> Self {
     Self::try_with_config(config).unwrap_or_else(|err| panic!("invalid console exporter config: {err}"))
+  }
+  pub fn shared() -> Self {
+    Self::shared_with_config(ExporterConfig::default())
+  }
+  pub fn try_shared_with_config(config: ExporterConfig) -> Result<Self, &'static str> {
+    let (config, last_error) = prepare_config(config)?;
+    if config.queue_capacity != DEFAULT_QUEUE_CAPACITY || config.queue_max_bytes != DEFAULT_QUEUE_MAX_BYTES {
+      return Err("shared console exporter requires default queue limits");
+    }
+    Ok(Self { config, backend: backend::ConsoleBackend::shared_stdio(), last_error })
+  }
+  pub fn shared_with_config(config: ExporterConfig) -> Self {
+    Self::try_shared_with_config(config).unwrap_or_else(|err| panic!("invalid shared console exporter config: {err}"))
   }
   fn write_record(&self, msg: &Arc<Message>, cfg: &ExporterConfig) -> Result<(), String> {
     let is_stderr = matches!(cfg.stream, ConsoleStream::Stderr) || matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
