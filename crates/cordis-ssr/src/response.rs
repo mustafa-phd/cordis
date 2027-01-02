@@ -737,7 +737,7 @@ impl Default for RenderOptions {
       identifier_prefix: None,
       server_island_keys: None,
       server_island_base_path: None,
-      server_island_ttl: None,
+      server_island_ttl: Some(crate::server_island::DEFAULT_SERVER_ISLAND_TTL),
     }
   }
 }

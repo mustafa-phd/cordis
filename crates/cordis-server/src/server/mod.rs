@@ -103,36 +103,85 @@ pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync
   Arc::new(move |req, res, next| Box::pin(f(req, res, next)))
 }
 
+#[cfg(feature = "ssr")]
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+  let origin = origin.trim();
+  let host = host.trim();
+  if host.is_empty() || host.bytes().any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')) {
+    return false;
+  }
+  let (default_port, auth) = if origin.as_bytes().get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
+    (":443", &origin[8..])
+  } else if origin.as_bytes().get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
+    (":80", &origin[7..])
+  } else {
+    return false;
+  };
+  if auth.is_empty() || auth.bytes().any(|b| b <= 0x20 || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\')) {
+    return false;
+  }
+  auth.strip_suffix(default_port).unwrap_or(auth).eq_ignore_ascii_case(host.strip_suffix(default_port).unwrap_or(host))
+}
+
+#[cfg(feature = "ssr")]
+fn validate_server_island_post_csrf(req: &Request) -> Res {
+  let ct_ok = req.header("content-type").is_some_and(|v| v.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-cordis-island")));
+  ensure!(ct_ok, ServerError::forbidden("Forbidden"));
+  if let Some(sfs) = req.header("sec-fetch-site") {
+    let sfs = sfs.trim();
+    ensure!(sfs.eq_ignore_ascii_case("same-origin") || sfs.eq_ignore_ascii_case("none"), ServerError::forbidden("Forbidden"));
+  }
+  if let Some(origin) = req.header("origin") {
+    let Some(host) = req.header("host") else {
+      return Err(ServerError::forbidden("Forbidden"));
+    };
+    ensure!(origin_matches_host(&origin, &host), ServerError::forbidden("Forbidden"));
+  }
+  Ok(())
+}
+
 /// Builds an [`HttpMiddleware`] that dispatches deferred Server Island requests to `registry`.
 ///
-/// Accepts `GET`/`HEAD` (with optional `x-cordis-island-props` header) and `POST` (with encrypted
-/// props in the UTF-8 request body, falling back to `x-cordis-island-props`).
+/// Accepts `GET`/`HEAD` (with optional `x-cordis-island-props` header) and `POST` (with
+/// `Content-Type: application/x-cordis-island` and encrypted props in the UTF-8 request body,
+/// falling back to `x-cordis-island-props`).
 #[cfg(feature = "ssr")]
 pub fn server_island_handler(registry: cordis_ssr::ServerIslandRegistry) -> HttpMiddleware {
   let registry = Arc::new(registry);
   async_handler(move |req, res| {
     let registry = Arc::clone(&registry);
     async move {
-      let encrypted_props = match req.method() {
+      let method = req.method();
+      if !matches!(method, "GET" | "HEAD" | "POST") {
+        return Err(ServerError::method_not_allowed("Method Not Allowed").with_header("allow", "GET, HEAD, POST"));
+      }
+      let name = req.param("name").unwrap_or_default();
+      if !cordis_ssr::is_valid_server_island_name(name) || !registry.contains(name) {
+        return Err(ServerError::not_found("Not Found"));
+      }
+      if method == "POST" {
+        validate_server_island_post_csrf(&req)?;
+      }
+      let encrypted_props = match method {
         "GET" | "HEAD" => req.header(cordis_ssr::SERVER_ISLAND_PROPS_HEADER).map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()),
         "POST" => {
           let body = req.text().await?;
           let trimmed = body.trim();
           if !trimmed.is_empty() { Some(trimmed.to_owned()) } else { req.header(cordis_ssr::SERVER_ISLAND_PROPS_HEADER).map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()) }
         }
-        _ => return Err(ServerError::method_not_allowed("Method Not Allowed").with_header("allow", "GET, HEAD, POST")),
+        _ => unreachable!(),
       };
-      let name = req.param("name").unwrap_or_default();
-      if !cordis_ssr::is_valid_server_island_name(name) || !registry.contains(name) {
-        return Err(ServerError::not_found("Not Found"));
-      }
       match registry.render(name, encrypted_props.as_deref()).await {
         Ok(island) => {
           let mut opts = cordis_ssr::RenderOptions::new().with_nonce_policy(island.nonce_policy).with_response_meta(island.meta);
           if let Some(nonce) = island.nonce {
             opts = opts.with_nonce(nonce);
           }
+          if !res.has_header("cache-control") {
+            res.set_header("cache-control", "private, no-store");
+          }
           res.set_html_with_options(island.html, &opts);
+          res.with_headers(|h| crate::http::merge_vary_token(h, cordis_ssr::SERVER_ISLAND_PROPS_HEADER));
           Ok(())
         }
         Err(cordis_ssr::SsrError::Codec(_)) => Err(ServerError::bad_request("Bad Request")),
@@ -182,7 +231,8 @@ macro_rules! impl_route_methods {
     pub fn mount_server_islands_at(&self, $($ca: $ct,)? base_path: impl AsRef<str>, registry: cordis_ssr::ServerIslandRegistry) -> RouteRes {
       let norm = RoutePath::new(base_path.as_ref());
       let pattern = if norm.as_str() == "/" { "/:name".to_owned() } else { format!("{}/:name", norm.as_str()) };
-      self.$reg($($cp,)? "ALL", pattern, crate::server::server_island_handler(registry), RouteOptions::new())
+      let opts = RouteOptions::new().with_body_limit(crate::BodyLimit::Bytes(registry.max_token_bytes()));
+      self.$reg($($cp,)? "ALL", pattern, crate::server::server_island_handler(registry), opts)
     }
     pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
       self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| {

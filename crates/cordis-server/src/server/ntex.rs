@@ -185,6 +185,7 @@ fn flush_h1_early_hints(io: &ntex::io::IoRef, headers: &Headers) -> Res<()> {
   };
   res.map_err(|e| ServerError::internal(format!("early hints flush failed: {e}")))
 }
+const EARLY_HINTS_BRIDGE_CAPACITY: usize = 256;
 struct EarlyHintsSlot {
   generation: u64,
   transport: EarlyHintsTransport,
@@ -193,10 +194,10 @@ struct EarlyHintsCmd {
   slot: usize,
   generation: u64,
   headers: Headers,
-  reply: std::sync::mpsc::SyncSender<Res<bool>>,
+  reply: oneshot::Sender<Res<bool>>,
 }
 struct EarlyHintsBridge {
-  cmd_tx: mpsc::UnboundedSender<EarlyHintsCmd>,
+  cmd_tx: mpsc::Sender<EarlyHintsCmd>,
 }
 struct EarlyHintsSlab {
   entries: Vec<Option<EarlyHintsSlot>>,
@@ -213,7 +214,7 @@ impl EarlyHintsSlab {
     if let Some(bridge) = self.bridge.as_ref().filter(|b| !b.cmd_tx.is_closed()) {
       return Arc::clone(bridge);
     }
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EarlyHintsCmd>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<EarlyHintsCmd>(EARLY_HINTS_BRIDGE_CAPACITY);
     ntex::rt::spawn(async move {
       while let Some(cmd) = cmd_rx.recv().await {
         let _ = cmd.reply.send(flush_early_hints_local(cmd.slot, cmd.generation, &cmd.headers));
@@ -239,11 +240,31 @@ impl EarlyHintsSlab {
   }
   #[inline]
   fn remove(&mut self, slot: usize, generation: u64) {
-    if let Some(entry) = self.entries.get_mut(slot)
-      && entry.as_ref().is_some_and(|s| s.generation == generation)
-    {
-      *entry = None;
+    let Some(entry) = self.entries.get_mut(slot) else { return };
+    if !entry.as_ref().is_some_and(|s| s.generation == generation) {
+      return;
+    }
+    *entry = None;
+    if slot + 1 == self.entries.len() {
+      let mut popped = 0usize;
+      while self.entries.last().is_some_and(Option::is_none) {
+        self.entries.pop();
+        popped += 1;
+      }
+      if self.entries.is_empty() {
+        self.free.clear();
+      } else if popped > 1 {
+        let len = self.entries.len();
+        self.free.retain(|&idx| idx < len);
+      }
+    } else {
       self.free.push(slot);
+    }
+    if self.entries.capacity() > SLAB_SHRINK_THRESHOLD && self.entries.len().saturating_mul(4) < self.entries.capacity() {
+      self.entries.shrink_to(self.entries.len().saturating_mul(2).max(64));
+    }
+    if self.free.capacity() > SLAB_SHRINK_THRESHOLD && self.free.len().saturating_mul(4) < self.free.capacity() {
+      self.free.shrink_to(self.free.len().saturating_mul(2).max(64));
     }
   }
 }
@@ -274,9 +295,32 @@ impl EarlyHintsSink {
         if current_thread_id() == *owner {
           flush_early_hints_local(*slot, *generation, headers)
         } else {
-          let (reply, rx) = std::sync::mpsc::sync_channel(1);
-          bridge.cmd_tx.send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).map_err(|_| ServerError::internal("early hints worker unavailable"))?;
-          rx.recv().map_err(|_| ServerError::internal("early hints worker unavailable"))?
+          if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.block_on(std::future::ready(())))).is_err()
+          {
+            return Err(ServerError::internal("cannot synchronously flush early hints off-owner on an async runtime worker; use write_early_hints_async"));
+          }
+          let (reply, rx) = oneshot::channel();
+          bridge.cmd_tx.try_send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => ServerError::internal("early hints bridge queue full"),
+            mpsc::error::TrySendError::Closed(_) => ServerError::internal("early hints worker unavailable"),
+          })?;
+          rx.blocking_recv().map_err(|_| ServerError::internal("early hints worker unavailable"))?
+        }
+      }
+    }
+  }
+
+  pub(in crate::runtime) async fn flush_async(&self, headers: &Headers) -> Res<bool> {
+    match &self.0 {
+      EarlyHintsSinkInner::Unsupported => Ok(false),
+      EarlyHintsSinkInner::Live { owner, slot, generation, bridge } => {
+        if current_thread_id() == *owner {
+          flush_early_hints_local(*slot, *generation, headers)
+        } else {
+          let (reply, rx) = oneshot::channel();
+          bridge.cmd_tx.send(EarlyHintsCmd { slot: *slot, generation: *generation, headers: headers.clone(), reply }).await.map_err(|_| ServerError::internal("early hints worker unavailable"))?;
+          rx.await.map_err(|_| ServerError::internal("early hints worker unavailable"))?
         }
       }
     }

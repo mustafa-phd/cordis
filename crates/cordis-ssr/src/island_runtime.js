@@ -352,7 +352,7 @@ if (!customElements.get('cordis-island')) {
           ? {
               method: 'POST',
               credentials: 'same-origin',
-              headers: { 'Content-Type': 'text/plain; charset=utf-8', Accept: 'text/html' },
+              headers: { 'Content-Type': 'application/x-cordis-island', Accept: 'text/html' },
               body: p,
               signal: ac ? ac.signal : undefined,
             }

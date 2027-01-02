@@ -166,6 +166,7 @@ impl HttpResponseData {
 struct ResponseInner {
   data: HttpResponseData,
   early_hints_bytes: usize,
+  pending_early_hints_flushes: usize,
 }
 
 impl ResponseInner {
@@ -192,6 +193,65 @@ impl ResponseSlot {
     self.finalized.store(true, Ordering::Release);
     g.take_data()
   }
+}
+
+struct EarlyHintsReservation<'a> {
+  slot: &'a ResponseSlot,
+  block_bytes: usize,
+  active: bool,
+}
+
+impl EarlyHintsReservation<'_> {
+  fn commit(mut self, block: Headers) {
+    self.active = false;
+    let mut g = lock(&self.slot.inner);
+    g.pending_early_hints_flushes = g.pending_early_hints_flushes.saturating_sub(1);
+    g.data.early_hints.push(block);
+  }
+
+  fn rollback(mut self) {
+    self.active = false;
+    self.release_budget();
+  }
+
+  fn release_budget(&self) {
+    let mut g = lock(&self.slot.inner);
+    g.pending_early_hints_flushes = g.pending_early_hints_flushes.saturating_sub(1);
+    g.early_hints_bytes = g.early_hints_bytes.saturating_sub(self.block_bytes);
+  }
+}
+
+impl Drop for EarlyHintsReservation<'_> {
+  fn drop(&mut self) {
+    if self.active {
+      self.release_budget();
+    }
+  }
+}
+
+fn build_early_hints_block<I, K, V>(headers: I) -> Res<Option<(Headers, usize)>>
+where
+  I: IntoIterator<Item = (K, V)>,
+  K: AsRef<str>,
+  V: AsRef<str>,
+{
+  let mut block = Headers::new();
+  let mut block_bytes = 0usize;
+  let mut count = 0usize;
+  for (k, v) in headers {
+    let name = k.as_ref();
+    let raw_val = v.as_ref();
+    ensure!(cordis_integrity::is_valid_http_token(name), ServerError::internal("invalid early-hints header name"));
+    ensure!(!is_forbidden_early_hint_header(name), ServerError::internal("forbidden early-hints header"));
+    ensure!(cordis_integrity::is_valid_http_field_value(raw_val), ServerError::internal("invalid early-hints header value"));
+    let val = cordis_http::sanitize_header_value(raw_val);
+    let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+    block_bytes = block_bytes.saturating_add(name.len() + trimmed.len() + 4);
+    ensure!(block_bytes <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
+    block.append(name, trimmed);
+    count += 1;
+  }
+  Ok((count > 0).then_some((block, block_bytes)))
 }
 
 pub struct ResponseBatch<'a> {
@@ -290,7 +350,7 @@ impl Response {
     Self {
       slot: Arc::new(ResponseSlot {
         finalized: AtomicBool::new(false),
-        inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0 }),
+        inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0, pending_early_hints_flushes: 0 }),
         #[cfg(not(target_arch = "wasm32"))]
         early_hints_sink: None,
       }),
@@ -301,8 +361,24 @@ impl Response {
   #[inline]
   pub(in crate::runtime) fn new_with_early_hints(early_hints_sink: Option<crate::runtime::server::EarlyHintsSink>) -> Self {
     Self {
-      slot: Arc::new(ResponseSlot { finalized: AtomicBool::new(false), inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0 }), early_hints_sink }),
+      slot: Arc::new(ResponseSlot {
+        finalized: AtomicBool::new(false),
+        inner: Mutex::new(ResponseInner { data: HttpResponseData::new(200, Bytes::new()), early_hints_bytes: 0, pending_early_hints_flushes: 0 }),
+        early_hints_sink,
+      }),
     }
+  }
+
+  fn reserve_early_hints(&self, block_bytes: usize) -> Res<EarlyHintsReservation<'_>> {
+    let mut g = lock(&self.slot.inner);
+    ensure!(!self.slot.finalized.load(Ordering::Acquire), ServerError::internal("cannot write early hints after response is finalized"));
+    let total_flushes = g.data.early_hints.len().saturating_add(g.pending_early_hints_flushes);
+    ensure!(total_flushes < MAX_EARLY_HINTS_FLUSHES, ServerError::internal("early-hints flush limit exceeded"));
+    let new_total = g.early_hints_bytes.saturating_add(block_bytes);
+    ensure!(new_total <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
+    g.pending_early_hints_flushes += 1;
+    g.early_hints_bytes = new_total;
+    Ok(EarlyHintsReservation { slot: &self.slot, block_bytes, active: true })
   }
 
   /// Validates, records, and immediately flushes an RFC 8297 HTTP `103 Early Hints` interim response block.
@@ -313,30 +389,10 @@ impl Response {
     V: AsRef<str>,
   {
     ensure!(!self.is_finalized(), ServerError::internal("cannot write early hints after response is finalized"));
-    let mut block = Headers::new();
-    let mut block_bytes = 0usize;
-    let mut count = 0usize;
-    for (k, v) in headers {
-      let name = k.as_ref();
-      let raw_val = v.as_ref();
-      ensure!(cordis_integrity::is_valid_http_token(name), ServerError::internal("invalid early-hints header name"));
-      ensure!(!is_forbidden_early_hint_header(name), ServerError::internal("forbidden early-hints header"));
-      ensure!(cordis_integrity::is_valid_http_field_value(raw_val), ServerError::internal("invalid early-hints header value"));
-      let val = cordis_http::sanitize_header_value(raw_val);
-      let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
-      block_bytes = block_bytes.saturating_add(name.len() + trimmed.len() + 4);
-      ensure!(block_bytes <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
-      block.append(name, trimmed);
-      count += 1;
-    }
-    if count == 0 {
+    let Some((block, block_bytes)) = build_early_hints_block(headers)? else {
       return Ok(self);
-    }
-    let mut g = lock(&self.slot.inner);
-    ensure!(!self.slot.finalized.load(Ordering::Acquire), ServerError::internal("cannot write early hints after response is finalized"));
-    ensure!(g.data.early_hints.len() < MAX_EARLY_HINTS_FLUSHES, ServerError::internal("early-hints flush limit exceeded"));
-    let new_total = g.early_hints_bytes.saturating_add(block_bytes);
-    ensure!(new_total <= MAX_EARLY_HINTS_BYTES, ServerError::internal("early-hints byte limit exceeded"));
+    };
+    let reservation = self.reserve_early_hints(block_bytes)?;
     let delivered = {
       #[cfg(not(target_arch = "wasm32"))]
       {
@@ -351,8 +407,42 @@ impl Response {
       }
     };
     if delivered {
-      g.early_hints_bytes = new_total;
-      g.data.early_hints.push(block);
+      reservation.commit(block);
+    } else {
+      reservation.rollback();
+    }
+    Ok(self)
+  }
+
+  /// Validates, records, and asynchronously flushes an RFC 8297 HTTP `103 Early Hints` interim response block.
+  pub async fn write_early_hints_async<I, K, V>(&self, headers: I) -> Res<&Self>
+  where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+  {
+    ensure!(!self.is_finalized(), ServerError::internal("cannot write early hints after response is finalized"));
+    let Some((block, block_bytes)) = build_early_hints_block(headers)? else {
+      return Ok(self);
+    };
+    let reservation = self.reserve_early_hints(block_bytes)?;
+    let delivered = {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        match self.slot.early_hints_sink.as_ref() {
+          Some(sink) => sink.flush_async(&block).await?,
+          None => true,
+        }
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        true
+      }
+    };
+    if delivered {
+      reservation.commit(block);
+    } else {
+      reservation.rollback();
     }
     Ok(self)
   }
@@ -364,6 +454,15 @@ impl Response {
     S: AsRef<str>,
   {
     self.write_early_hints(links.into_iter().map(|v| ("link", v)))
+  }
+
+  /// Validates, records, and asynchronously flushes an RFC 8297 HTTP `103 Early Hints` block containing `Link` headers.
+  pub async fn write_early_hints_links_async<I, S>(&self, links: I) -> Res<&Self>
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    self.write_early_hints_async(links.into_iter().map(|v| ("link", v))).await
   }
 
   pub fn batch<R>(&self, f: impl FnOnce(&mut ResponseBatch<'_>) -> R) -> R {
@@ -729,7 +828,7 @@ impl Response {
   pub async fn set_html_stream_prepared_with_early_hints(&self, html: cordis_ssr::Html, mut opts: cordis_ssr::RenderOptions, link_headers: &[String]) -> Res<&Self> {
     Self::resolve_ssr_nonce(&mut opts)?;
     let links = collect_ssr_early_hint_links(&opts, link_headers);
-    self.write_early_hints_links(&links)?;
+    self.write_early_hints_links_async(&links).await?;
     let prepared = cordis_ssr::prepare_stream_with_options(html, opts).await.map_err(|e| ServerError::internal(e.to_string()))?;
     let (opts, stream) = prepared.into_parts();
     Ok(self.finish_with(

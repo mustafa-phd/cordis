@@ -20,6 +20,8 @@ use std::{borrow::Cow, fmt, future::Future, prelude::v1::*, sync::Arc, time::Dur
 pub const DEFAULT_SERVER_ISLAND_BASE_PATH: &str = "/_server-islands";
 /// Default maximum decrypted `postcard` props + slots payload size (64 KiB).
 pub const DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES: usize = 64 * 1024;
+/// Default capability token lifetime for streaming Server Island renders (5 minutes).
+pub const DEFAULT_SERVER_ISLAND_TTL: Duration = Duration::from_secs(300);
 /// Standard HTTP request header name for transporting Server Island capability tokens out of URLs.
 pub const SERVER_ISLAND_PROPS_HEADER: &str = "x-cordis-island-props";
 
@@ -61,6 +63,11 @@ pub(crate) const fn encrypted_server_island_payload_len(payload_len: usize) -> u
   let raw_len = payload_len.saturating_add(OVERHEAD_LEN + V2_PLAIN_HEADER_LEN);
   let (q, r) = (raw_len / 3, raw_len % 3);
   q.saturating_mul(4).saturating_add(if r == 0 { 0 } else { r + 1 })
+}
+
+#[inline]
+const fn max_server_island_token_bytes(max_props_bytes: usize) -> usize {
+  encrypted_server_island_payload_len(max_props_bytes.saturating_add(MAX_SLOTS_COUNT * 8))
 }
 
 /// Returns `true` when `name` is a safe single URL path segment for a Server Island.
@@ -272,10 +279,7 @@ pub fn decrypt_server_island_payload_at(ring: &SymmetricKeyRing, island_name: &s
   if !is_valid_server_island_name(island_name) {
     return Err(SsrError::Codec("invalid server island name".into()));
   }
-  let max_plain = max_bytes.saturating_add(V2_PLAIN_HEADER_LEN).saturating_add(MAX_SLOTS_COUNT * 8);
-  let max_raw = max_plain.saturating_add(OVERHEAD_LEN);
-  let max_b64 = max_raw.div_ceil(3).saturating_mul(4);
-  if token.len() > max_b64 {
+  if token.len() > max_server_island_token_bytes(max_bytes) {
     return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
   }
   let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| SsrError::Codec("invalid base64url server island props".into()))?;
@@ -365,6 +369,12 @@ impl ServerIslandRegistry {
   pub fn with_max_props_bytes(mut self, max_bytes: usize) -> Self {
     self.max_props_bytes = max_bytes;
     self
+  }
+
+  /// Returns the exact maximum encoded base64url token size in bytes permitted by this registry.
+  #[inline]
+  pub fn max_token_bytes(&self) -> usize {
+    max_server_island_token_bytes(self.max_props_bytes)
   }
 
   /// Configures base [`RenderOptions`] used when rendering fragment HTML.
