@@ -1891,6 +1891,8 @@ async fn fluent_config_builders_timeout_drop_and_connect_codec() {
       cache_store: None,
       dns_resolver: None,
       on_informational: None,
+      expect_continue: None,
+      expect_continue_timeout: None,
     }
   );
   validate_http_config(&cfg_f).unwrap();

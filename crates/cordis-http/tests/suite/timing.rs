@@ -435,4 +435,149 @@ mod native_timing {
       assert_eq!(conns.load(Ordering::Relaxed), 1, "expected HTTP/2 TLS requests to share one connection");
     }
   }
+
+  #[tokio::test]
+  async fn concurrent_pooled_requests_correlate_connect_timing_without_theft() {
+    let conns = Arc::new(AtomicUsize::new(0));
+    let conns_srv = Arc::clone(&conns);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let barrier_srv = Arc::clone(&barrier);
+
+    let srv = spawn_raw_server(move |mut stream| {
+      let conns_srv = Arc::clone(&conns_srv);
+      let barrier_srv = Arc::clone(&barrier_srv);
+      async move {
+        let conn_idx = conns_srv.fetch_add(1, Ordering::Relaxed);
+        let mut leftover = Vec::new();
+        if read_http_head(&mut stream, &mut leftover).await.is_none() {
+          return;
+        }
+        // Synchronize both concurrent connections before replying so they overlap in flight.
+        if conn_idx < 2 {
+          barrier_srv.wait().await;
+        }
+        let body = format!("conn-{conn_idx}");
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len());
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        // Handle a follow-up keep-alive request on the same connection.
+        if read_http_head(&mut stream, &mut leftover).await.is_some() {
+          let resp2 = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nreused";
+          let _ = stream.write_all(resp2.as_bytes()).await;
+          let _ = stream.flush().await;
+        }
+      }
+    })
+    .await;
+
+    let url = format!("http://127.0.0.1:{}/conc-timing", srv.addr().port());
+    let (_ctx, http) = single_worker_http(HttpConfig::default().capture_timing(true).pool_max_idle_per_host(4));
+
+    let (r1, r2) = tokio::join!(http.get(&url).send(), http.get(&url).send());
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let t1 = *r1.timing().expect("r1 timing");
+    let t2 = *r2.timing().expect("r2 timing");
+    assert!(t1.tcp_connect.is_some(), "concurrent fresh connection 1 must report tcp_connect: {t1:?}");
+    assert!(t2.tcp_connect.is_some(), "concurrent fresh connection 2 must report tcp_connect: {t2:?}");
+    assert!(!t1.is_reused_connection());
+    assert!(!t2.is_reused_connection());
+    assert_timing_monotonic(&t1);
+    assert_timing_monotonic(&t2);
+    let _ = r1.text().await.unwrap();
+    let _ = r2.text().await.unwrap();
+
+    // Third request reuses one of the pooled connections.
+    let r3 = http.get(&url).send().await.unwrap();
+    let t3 = *r3.timing().expect("r3 timing");
+    assert!(t3.tcp_connect.is_none(), "reused connection must not report tcp_connect: {t3:?}");
+    assert!(t3.is_reused_connection());
+    assert_timing_monotonic(&t3);
+    assert_eq!(r3.text().await.unwrap(), "reused");
+    assert_eq!(conns.load(Ordering::Relaxed), 2);
+  }
+
+  #[tokio::test]
+  async fn streaming_body_completed_timing_tracks_body_eof() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+    let first_chunk_sent = Arc::new(tokio::sync::Notify::new());
+    let first_chunk_srv = Arc::clone(&first_chunk_sent);
+
+    let srv = spawn_raw_server(move |mut stream| {
+      let release_srv = Arc::clone(&release_srv);
+      let first_chunk_srv = Arc::clone(&first_chunk_srv);
+      async move {
+        let _req = read_http_head(&mut stream, &mut Vec::new()).await;
+        // Send >64 KiB across two chunks so it takes the streaming response path.
+        let chunk1 = vec![b'a'; 40 * 1024];
+        let chunk2 = vec![b'b'; 40 * 1024];
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", chunk1.len() + chunk2.len());
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&chunk1).await.unwrap();
+        stream.flush().await.unwrap();
+        first_chunk_srv.notify_one();
+        release_srv.notified().await;
+        stream.write_all(&chunk2).await.unwrap();
+        stream.flush().await.unwrap();
+      }
+    })
+    .await;
+
+    let url = format!("http://127.0.0.1:{}/stream-timing", srv.addr().port());
+    let (_ctx, http) = single_worker_http(HttpConfig::default().capture_timing(true));
+
+    let mut resp = http.get(&url).send().await.unwrap();
+    first_chunk_sent.notified().await;
+    let head_t = *resp.timing().expect("head timing present");
+    assert_timing_monotonic(&head_t);
+    assert_eq!(resp.completed_timing(), Some(head_t), "before streaming EOF completed_timing returns header timing");
+
+    release.notify_one();
+    let mut total_bytes = 0usize;
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+      total_bytes += chunk.len();
+    }
+    assert_eq!(total_bytes, 80 * 1024);
+
+    let done_t = resp.completed_timing().expect("completed_timing must be populated after streaming EOF");
+    assert_timing_monotonic(&done_t);
+    assert!(done_t.total >= head_t.total, "completed total ({:?}) must be >= head total ({:?})", done_t.total, head_t.total);
+    assert!(done_t.total >= head_t.ttfb, "completed total ({:?}) must be >= head ttfb ({:?})", done_t.total, head_t.ttfb);
+  }
+
+  #[tokio::test]
+  async fn cache_hit_populates_http_timing_when_capture_timing_enabled() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let srv = spawn_raw_server(move |mut stream| {
+      let hits_srv = Arc::clone(&hits_srv);
+      async move {
+        let _req = read_http_head(&mut stream, &mut Vec::new()).await;
+        hits_srv.fetch_add(1, Ordering::Relaxed);
+        let resp = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 9\r\nConnection: close\r\n\r\ncacheable";
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+      }
+    })
+    .await;
+
+    let url = format!("http://127.0.0.1:{}/cached-timed", srv.addr().port());
+    let (_ctx, http) = single_worker_http(HttpConfig::default().cache(cordis_http::CacheConfig::default()).capture_timing(true));
+
+    let r1 = http.get(&url).send().await.unwrap();
+    let t1 = *r1.timing().expect("origin timing");
+    assert!(t1.tcp_connect.is_some());
+    assert_eq!(r1.text().await.unwrap(), "cacheable");
+
+    let r2 = http.get(&url).send().await.unwrap();
+    assert!(r2.headers.get("age").is_some(), "expected Age header on cache hit");
+    let t2 = *r2.timing().expect("cache hit must populate HttpTiming when capture_timing is enabled");
+    assert!(t2.dns_lookup.is_none());
+    assert!(t2.tcp_connect.is_none());
+    assert!(t2.tls_handshake.is_none());
+    assert!(t2.is_reused_connection());
+    assert_timing_monotonic(&t2);
+    assert_eq!(r2.text().await.unwrap(), "cacheable");
+    assert_eq!(hits.load(Ordering::Relaxed), 1, "second request must be served from HTTP cache");
+  }
 }

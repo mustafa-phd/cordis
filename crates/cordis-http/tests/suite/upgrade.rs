@@ -1031,3 +1031,36 @@ mod tls_upgrade {
     upgraded.shutdown().await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn http1_upgrade_write_path_passthrough_preserves_http_like_bytes() {
+  let http_like_payload = b"POST /not-a-new-http-req HTTP/1.1\r\nHost: fake\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n\x00\xffBINARY-TAIL";
+  let expected_len = http_like_payload.len();
+
+  let srv = spawn_raw_server(move |mut stream| async move {
+    let _req = read_http_head_async(&mut stream).await;
+    stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw-tunnel\r\n\r\n").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut received = vec![0u8; expected_len];
+    stream.read_exact(&mut received).await.unwrap();
+    stream.write_all(&received).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut drain = [0u8; 8];
+    let _ = stream.read(&mut drain).await;
+  })
+  .await;
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let resp = http.get(format!("http://127.0.0.1:{}/write-passthrough", srv.addr().port())).header("Connection", "Upgrade").header("Upgrade", "raw-tunnel").send().await.unwrap();
+  assert_eq!(resp.status, 101);
+
+  let mut upgraded = resp.upgrade().await.expect("upgrade succeeds");
+  upgraded.write_all(http_like_payload).await.unwrap();
+  upgraded.flush().await.unwrap();
+
+  let mut echoed = vec![0u8; expected_len];
+  upgraded.read_exact(&mut echoed).await.unwrap();
+  assert_eq!(echoed.as_slice(), http_like_payload, "101 write path must switch to raw passthrough without HTTP framing interference");
+  upgraded.shutdown().await.unwrap();
+}

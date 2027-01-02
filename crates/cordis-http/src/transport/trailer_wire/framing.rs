@@ -2,6 +2,7 @@ use crate::headers::{HttpHeaders, is_valid_http_field_value, is_valid_http_token
 use ntex::util::BytesMut as NtexBytesMut;
 
 pub(in crate::transport) const INTERNAL_TRAILER_ID_HEADER: &str = "x-cordis-internal-trailer-id";
+pub(in crate::transport) const INTERNAL_CONNECT_ID_HEADER: &str = "x-cordis-internal-connect-id";
 pub(super) const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub(super) const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub(super) const MAX_TRAILER_HEADERS: usize = 256;
@@ -82,46 +83,49 @@ pub(super) fn write_h1_trailers(dst: &mut ntex::util::BytePages, trailers: &Http
   }
 }
 
-fn format_trailer_id_line(mut id: u128, buf: &mut [u8; INTERNAL_TRAILER_ID_HEADER.len() + 36]) -> &[u8] {
-  const PREFIX_LEN: usize = INTERNAL_TRAILER_ID_HEADER.len() + 2;
-  buf[..INTERNAL_TRAILER_ID_HEADER.len()].copy_from_slice(INTERNAL_TRAILER_ID_HEADER.as_bytes());
-  buf[INTERNAL_TRAILER_ID_HEADER.len()..PREFIX_LEN].copy_from_slice(b": ");
-  for i in (PREFIX_LEN..PREFIX_LEN + 32).rev() {
-    buf[i] = cordis_integrity::HEX_LOWER[(id & 0xf) as usize];
+fn append_internal_id_line(dst: &mut NtexBytesMut, name: &str, mut id: u128) {
+  let mut hex = [0u8; 32];
+  for i in (0..32).rev() {
+    hex[i] = cordis_integrity::HEX_LOWER[(id & 0xf) as usize];
     id >>= 4;
   }
-  buf[PREFIX_LEN + 32..PREFIX_LEN + 34].copy_from_slice(b"\r\n");
-  buf
+  dst.extend_from_slice(name.as_bytes());
+  dst.extend_from_slice(b": ");
+  dst.extend_from_slice(&hex);
+  dst.extend_from_slice(b"\r\n");
 }
 
-pub(super) fn write_head_with_trailer_id(dst: &mut NtexBytesMut, head: &[u8], id: u128, has_spoof: bool) {
+pub(super) fn write_head_with_internal_ids(dst: &mut NtexBytesMut, head: &[u8], trailer_id: Option<u128>, connect_id: Option<u128>, has_spoof: bool) {
   let Some(end) = head.len().checked_sub(2) else {
     dst.extend_from_slice(head);
     return;
   };
-  let mut id_buf = [0u8; INTERNAL_TRAILER_ID_HEADER.len() + 36];
-  let id_line = format_trailer_id_line(id, &mut id_buf);
   if !has_spoof {
     dst.extend_from_slice(&head[..end]);
-    dst.extend_from_slice(id_line);
-    dst.extend_from_slice(b"\r\n");
-    return;
-  }
-  let needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
-  let mut pos = 0usize;
-  if let Some(first_lf) = memchr::memchr(b'\n', &head[..end]) {
-    dst.extend_from_slice(&head[..=first_lf]);
-    pos = first_lf + 1;
-  }
-  while pos < end {
-    let line_end = memchr::memchr(b'\n', &head[pos..end]).map_or(end, |i| pos + i + 1);
-    let line = &head[pos..line_end];
-    let is_spoof = line.len() > needle.len() && line[..needle.len()].eq_ignore_ascii_case(needle) && line[needle.len()] == b':';
-    if !is_spoof {
-      dst.extend_from_slice(line);
+  } else {
+    let trailer_needle = INTERNAL_TRAILER_ID_HEADER.as_bytes();
+    let connect_needle = INTERNAL_CONNECT_ID_HEADER.as_bytes();
+    let mut pos = 0usize;
+    if let Some(first_lf) = memchr::memchr(b'\n', &head[..end]) {
+      dst.extend_from_slice(&head[..=first_lf]);
+      pos = first_lf + 1;
     }
-    pos = line_end;
+    while pos < end {
+      let line_end = memchr::memchr(b'\n', &head[pos..end]).map_or(end, |i| pos + i + 1);
+      let line = &head[pos..line_end];
+      let is_spoof = (line.len() > trailer_needle.len() && line[..trailer_needle.len()].eq_ignore_ascii_case(trailer_needle) && line[trailer_needle.len()] == b':')
+        || (line.len() > connect_needle.len() && line[..connect_needle.len()].eq_ignore_ascii_case(connect_needle) && line[connect_needle.len()] == b':');
+      if !is_spoof {
+        dst.extend_from_slice(line);
+      }
+      pos = line_end;
+    }
   }
-  dst.extend_from_slice(id_line);
+  if let Some(id) = trailer_id {
+    append_internal_id_line(dst, INTERNAL_TRAILER_ID_HEADER, id);
+  }
+  if let Some(id) = connect_id {
+    append_internal_id_line(dst, INTERNAL_CONNECT_ID_HEADER, id);
+  }
   dst.extend_from_slice(b"\r\n");
 }

@@ -1,6 +1,5 @@
 use super::h1_wire::{
-  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, has_bare_lf, move_read_bytes, parse_h1_request_head,
-  parse_h1_response_head,
+  CursorBuf, FramingError, H1FramingError, H1FramingHooks, H1Phase, HeadParseError, HeadStep, ReadBufs, WriteBufs, drive_h1_framing, has_bare_lf, parse_h1_request_head, parse_h1_response_head,
 };
 use super::native::{TcpSocketOptions, connect_tcp_addrs, filter_addrs_for_local_address};
 use crate::{error::HttpErrorCode, headers::is_valid_http_field_value, proxy::ProxyScheme, proxy::ResolvedProxy, security::SSRF_BLOCKED_PREFIX, security::is_blocked_ip};
@@ -198,14 +197,7 @@ impl FilterLayer for ProxyOriginPrefix {
     buf.with_read_buffers(|src_opt, dst| {
       let st = &mut *self.state.borrow_mut();
       if st.read_passthrough {
-        if !st.read_cursor.is_empty() {
-          dst.extend_from_slice(st.read_cursor.as_slice());
-          st.read_cursor.clear();
-        }
-        if let Some(src) = src_opt.take().filter(|b| !b.is_empty()) {
-          move_read_bytes(src, dst);
-        }
-        return;
+        return super::h1_wire::drain_read_passthrough(&mut st.read_cursor, src_opt, dst);
       }
       let Some(mut src) = src_opt.take().filter(|b| !b.is_empty()) else {
         return;
@@ -228,14 +220,7 @@ impl FilterLayer for ProxyOriginPrefix {
     buf.with_write_buffers(|src, dst| {
       let st = &mut *self.state.borrow_mut();
       if st.write_passthrough {
-        if !st.write_cursor.is_empty() {
-          dst.extend_from_slice(st.write_cursor.as_slice());
-          st.write_cursor.clear();
-        }
-        if !src.is_empty() {
-          src.move_to(dst);
-        }
-        return;
+        return super::h1_wire::drain_write_passthrough(&mut st.write_cursor, src, dst);
       }
       let mut hooks = ProxyWriteHooks { origin: &self.origin, pending_req_is_head: &mut st.pending_req_is_head, track_head: !st.read_passthrough };
       res = drive_h1_framing(&mut st.write_phase, &mut st.write_cursor, &mut WriteBufs(src, dst), &mut hooks).map(|_| ());

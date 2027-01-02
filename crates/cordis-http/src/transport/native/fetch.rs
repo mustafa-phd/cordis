@@ -1,26 +1,38 @@
 use super::LocalPermit;
-use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_target_key, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
+#[cfg(feature = "tls")]
+use super::connect::lookup_tls_info;
+use super::connect::{HAPPY_EYEBALLS_DELAY, PreconnectGuard, connect_tcp_with_options, filter_addrs_for_local_address, happy_eyeballs_race, interleave_addrs};
 use super::errors::{classify_client_error, classify_dns_error, classify_io_error, classify_payload_error, classify_ssrf_error, net_err};
 use super::pool::{AuthorityKeyRef, ClientPoolKeyRef, H2TransportOptions, PoolKeyBase, PoolTarget, TcpSocketOptions, WorkerEnv, build_dedicated_client, get_or_build_client};
-use crate::body::{HttpResponse, HttpTiming, HttpVersion, RequestBody, ResponseBody, TrailersFuture, UpgradeWriteCmd, UpgradeWriteErr, Upgraded, native_to_bytes};
+use crate::body::{HttpResponse, HttpTiming, HttpVersion, RequestBody, ResponseBody, StreamingTimingState, TrailersFuture, UpgradeWriteCmd, UpgradeWriteErr, Upgraded, native_to_bytes};
 use crate::proxy::{ProxyScheme, ResolvedProxy, is_plain_http_proxy_header};
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
 use crate::settings::{HttpVersionPolicy, duration_to_ms, validate_tcp_keepalive};
 use crate::transport::FetchInit;
 use crate::transport::h1_wire::{parse_content_length, trim_ows};
 use crate::transport::proxy_wire::TlsArg;
-use crate::transport::trailer_wire::{INTERNAL_TRAILER_ID_HEADER, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, UpgradeIoSlot, parse_trailer_id};
+use crate::transport::trailer_wire::{
+  ExpectContinueGate, ExpectGateOutcome, INTERNAL_CONNECT_ID_HEADER, INTERNAL_TRAILER_ID_HEADER, InfoHookDispatch, PendingReqTrailers, SlotState, TrailersRx, TrailersTx, UpgradeIoSlot,
+  parse_trailer_id,
+};
 use crate::{AsciiStr, error::HttpError, error::HttpErrorCode, headers::HeaderReplay, headers::HeaderStripKind, headers::HttpHeaders, url::sanitize_parsed_url, url::sanitize_parsed_url_owned};
 use cordis_core::AbortSignal;
 use futures_util::{FutureExt, StreamExt, future, stream};
 use ntex::client::{Client, error::ClientError};
-use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::HOST, header::HeaderName, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
+use ntex::http::{Method, header::CONNECTION, header::CONTENT_LENGTH, header::EXPECT, header::HOST, header::HeaderName, header::HeaderValue, header::PROXY_AUTHORIZATION, header::TRANSFER_ENCODING};
 use ntex::{time::timeout, util::Bytes as NtexBytes};
 use std::{cell::RefCell, collections::VecDeque, future::Future, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc, sync::Mutex, time::Duration, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 const INLINE_BODY_LIMIT: usize = 64 * 1024;
+
+fn payload_err_to_io(err: ntex::http::error::PayloadError) -> io::Error {
+  match err {
+    ntex::http::error::PayloadError::Io(e) | ntex::http::error::PayloadError::Incomplete(Some(e)) => e,
+    other => io::Error::other(other.to_string()),
+  }
+}
 
 async fn race_body_cancel<T>(
   fut: impl Future<Output = T>, abort_fut: &mut Option<Pin<Box<dyn Future<Output = String> + Send>>>, body_sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>, bt: Option<u64>,
@@ -66,11 +78,7 @@ async fn drive_upgraded_connection(
           }
         }
         Ok(Some(Err(err))) => {
-          let io_e = match err {
-            ntex::http::error::PayloadError::Io(e) | ntex::http::error::PayloadError::Incomplete(Some(e)) => e,
-            other => io::Error::other(other.to_string()),
-          };
-          permit.send(Err(io_e));
+          permit.send(Err(payload_err_to_io(err)));
           break;
         }
         Ok(None) | Err(()) => break,
@@ -239,10 +247,18 @@ pub(super) async fn execute_fetch(
     let pending_req_trailers: Option<PendingReqTrailers> = has_req_trailers.then(|| Rc::new(RefCell::new(None)));
     let wants_upgrade = super::request_wants_upgrade(&init.headers);
     let upgrade_io_slot: Option<UpgradeIoSlot> = wants_upgrade.then(|| Rc::new(RefCell::new(None)));
+    let has_non_empty_body = match &init.body {
+      RequestBody::Empty => false,
+      RequestBody::Bytes { data, .. } => !data.is_empty(),
+      RequestBody::Stream { .. } => true,
+    };
+    let req_has_expect_100 = init.headers.get_all_iter("expect").any(|v| v.trim().eq_ignore_ascii_case("100-continue"));
+    let use_expect_continue = has_non_empty_body && (init.expect_continue.unwrap_or(false) || (init.expect_continue != Some(false) && req_has_expect_100));
+    let expect_timeout_ms = init.expect_continue_timeout.unwrap_or(1000);
     let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     let (eff_idle_ms, eff_max_idle) = (init.pool_idle_timeout.unwrap_or_else(|| duration_to_ms(env.pool_idle_timeout)), init.pool_max_idle_per_host.unwrap_or(env.pool_max_idle_per_host));
     let has_on_info = init.on_informational.is_some();
-    let force_close = has_req_trailers || has_on_info || wants_upgrade || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
+    let force_close = has_req_trailers || wants_upgrade || use_expect_continue || (init.block_private_ips && env.pin_ttl.is_zero()) || eff_idle_ms == 0 || eff_max_idle == 0;
     let no_ka = wants_close || force_close || (init.proxy.as_ref().is_some_and(|p| !p.is_socks()) && !is_https && !init.body.is_replayable());
     let (idle_secs, max_idle_per_host) = if no_ka { (0, 0) } else { (eff_idle_ms.div_ceil(1000).clamp(1, u16::MAX as u64) as u16, eff_max_idle) };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
@@ -262,6 +278,7 @@ pub(super) async fn execute_fetch(
       no_keep_alive: no_ka,
       capture_trailers,
       capture_timing,
+      has_on_informational: has_on_info,
       idle_secs,
       max_idle_per_host,
       block_private_ips: init.block_private_ips,
@@ -280,11 +297,16 @@ pub(super) async fn execute_fetch(
     let custom_has_proxy_auth = plain_http_proxy.is_some_and(ResolvedProxy::has_custom_proxy_auth);
     let proxy_auth = plain_http_proxy.filter(|_| !req_has_proxy_auth && !custom_has_proxy_auth).and_then(ResolvedProxy::authorization);
     let req_timeout = init.headers_timeout.filter(|&ms| ms > 0);
-    let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE) && init.body.is_replayable() && !no_ka && !is_https;
+    let can_retry_stale = matches!(method, Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE)
+      && init.body.is_replayable()
+      && !no_ka
+      && !is_https
+      && !has_on_info
+      && !use_expect_continue;
     let (target_host, target_port) = (url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 }));
     let ka_lifetime =
       Duration::from_secs(if init.block_private_ips && !no_ka && !env.pin_ttl.is_zero() { env.pin_ttl.as_secs().clamp(1, u16::MAX as u64).min(u64::from(idle_secs)) } else { u64::from(idle_secs) });
-    let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>, headers: Option<HttpHeaders>, fallback_headers: &HttpHeaders| {
+    let send_once = |client: &Client, body: RequestBody, addr: Option<SocketAddr>, headers: Option<HttpHeaders>, fallback_headers: &HttpHeaders, expect_gate: Option<ExpectContinueGate>| {
       enum PreparedBody {
         Empty,
         Bytes(ntex::util::Bytes),
@@ -328,6 +350,18 @@ pub(super) async fn execute_fetch(
         }
       }
       (init.keep_alive == Some(false) && !req.headers().contains_key(&CONNECTION)).then(|| req.headers_mut().append(CONNECTION, HeaderValue::from_static("close")));
+      if expect_gate.is_some() {
+        if !req.headers().contains_key(&EXPECT) {
+          req.headers_mut().append(EXPECT, HeaderValue::from_static("100-continue"));
+        }
+        if let Ok(PreparedBody::Bytes(ref data)) = prepared
+          && !req.headers().contains_key(&CONTENT_LENGTH)
+          && !req.headers().contains_key(&TRANSFER_ENCODING)
+          && let Ok(hv) = HeaderValue::from_str(&data.len().to_string())
+        {
+          req.headers_mut().insert(CONTENT_LENGTH, hv);
+        }
+      }
       async move {
         let with_trailers = |st: Pin<Box<dyn futures_util::Stream<Item = Result<NtexBytes, io::Error>>>>, tr_fut: TrailersFuture, slot: Option<PendingReqTrailers>| {
           Box::pin(stream::unfold(Some((st, Some(tr_fut), slot)), |state| async move {
@@ -353,11 +387,44 @@ pub(super) async fn execute_fetch(
             }
           }))
         };
-        match prepared? {
-          PreparedBody::Empty => req.send().await,
-          PreparedBody::Bytes(data) => req.send_body(data).await,
-          PreparedBody::Stream(stream, None) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
-          PreparedBody::Stream(stream, Some(tr)) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot)).await,
+        let gate_stream = |inner: Pin<Box<dyn futures_util::Stream<Item = Result<NtexBytes, io::Error>>>>, gate: ExpectContinueGate| {
+          let mut state = Some((inner, gate, false, None::<Pin<Box<tokio::time::Sleep>>>));
+          Box::pin(stream::poll_fn(move |cx| {
+            let Some((inner, gate, released, sleep)) = state.as_mut() else {
+              return std::task::Poll::Ready(None);
+            };
+            if !*released {
+              match gate.poll_outcome(cx) {
+                std::task::Poll::Ready(ExpectGateOutcome::Continue) => *released = true,
+                std::task::Poll::Ready(ExpectGateOutcome::EarlyResponse) => {
+                  state = None;
+                  return std::task::Poll::Ready(Some(Err(io::Error::other("expect-100-continue-early-response"))));
+                }
+                std::task::Poll::Pending => {
+                  if expect_timeout_ms == 0 {
+                    *released = true;
+                  } else {
+                    let sl = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(expect_timeout_ms))));
+                    if sl.as_mut().poll(cx).is_ready() {
+                      *released = true;
+                    } else {
+                      return std::task::Poll::Pending;
+                    }
+                  }
+                }
+              }
+            }
+            inner.as_mut().poll_next(cx)
+          }))
+        };
+        match (prepared?, expect_gate) {
+          (PreparedBody::Empty, _) => req.send().await,
+          (PreparedBody::Bytes(data), None) => req.send_body(data).await,
+          (PreparedBody::Bytes(data), Some(gate)) => req.send_stream(gate_stream(Box::pin(stream::once(async move { Ok(data) })), gate)).await,
+          (PreparedBody::Stream(stream, None), None) => req.send_stream(stream.map(|r| r.map_err(io::Error::other))).await,
+          (PreparedBody::Stream(stream, None), Some(gate)) => req.send_stream(gate_stream(Box::pin(stream.map(|r| r.map_err(io::Error::other))), gate)).await,
+          (PreparedBody::Stream(stream, Some(tr)), None) => req.send_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot)).await,
+          (PreparedBody::Stream(stream, Some(tr)), Some(gate)) => req.send_stream(gate_stream(with_trailers(Box::pin(stream.map(|r| r.map_err(io::Error::other))), tr, req_tr_slot), gate)).await,
         }
       }
     };
@@ -417,25 +484,49 @@ pub(super) async fn execute_fetch(
       }
     }
     let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
-    let (mut last_res, mut winning_addr, mut winning_tls_store, mut winning_conn_timing) = (None, None, None, None);
+    let (mut last_res, mut winning_addr, mut winning_tls_store, mut winning_timing_store) = (None, None, None, None);
     for idx in 0..addr_count {
       let (attempt_to, addr, is_last) = (remaining_to()?, resolved_pinned.as_ref().map(|v| v[idx]), idx + 1 == addr_count);
       winning_addr = addr;
       let isolation = if no_ka { None } else { env.authority_targets.borrow_mut().resolve(&auth_key, addr, ka_lifetime) };
       let pool_key = shared_pool_key.with_isolation(isolation);
-      let (client, tls_store, timing_store) = if pending_req_trailers.is_some() || has_on_info || upgrade_io_slot.is_some() {
-        build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), init.on_informational.clone(), upgrade_io_slot.clone())
+      let expect_gate = use_expect_continue.then(ExpectContinueGate::new);
+      let mut dedicated = pending_req_trailers.is_some() || upgrade_io_slot.is_some() || expect_gate.is_some();
+      let (client, tls_store, timing_store, _info_guard) = if !dedicated {
+        let (c, ts, tm, dispatch) = get_or_build_client(&env, &init, &pool_key, &tls);
+        match (&init.on_informational, &dispatch) {
+          (Some(hook), Some(d)) => match d.try_acquire(hook) {
+            Some(guard) => (c, ts, tm, Some(guard)),
+            None => {
+              dedicated = true;
+              (c, ts, tm, None)
+            }
+          },
+          _ => (c, ts, tm, None),
+        }
       } else {
-        get_or_build_client(&env, &init, &pool_key, &tls)
+        let dedicated_dispatch = init.on_informational.as_ref().map(|_| InfoHookDispatch::default());
+        let guard = dedicated_dispatch.as_ref().zip(init.on_informational.as_ref()).and_then(|(d, h)| d.try_acquire(h));
+        let (c, ts, tm, _) = build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), dedicated_dispatch, expect_gate.clone(), upgrade_io_slot.clone());
+        (c, ts, tm, guard)
+      };
+      let (client, tls_store, timing_store, _info_guard) = if dedicated && _info_guard.is_none() && init.on_informational.is_some() {
+        let dedicated_dispatch = InfoHookDispatch::default();
+        let guard = init.on_informational.as_ref().and_then(|h| dedicated_dispatch.try_acquire(h));
+        let (c, ts, tm, _) = build_dedicated_client(&env, &init, &pool_key, &tls, pending_req_trailers.clone(), Some(dedicated_dispatch), expect_gate.clone(), upgrade_io_slot.clone());
+        (c, ts, tm, guard)
+      } else {
+        (client, tls_store, timing_store, _info_guard)
       };
       winning_tls_store = tls_store;
+      winning_timing_store = timing_store.clone();
       let take_body = |b: &mut RequestBody, clone: bool| if clone { b.try_clone_replayable().unwrap_or_else(|| std::mem::take(b)) } else { std::mem::take(b) };
       let owned_hdrs = if let Some(replay) = &header_replay {
         Some(if idx == 0 { std::mem::take(&mut init.headers) } else { replay.rebuild() })
       } else {
         (is_last && !can_retry_stale).then(|| std::mem::take(&mut init.headers))
       };
-      let send_fut = send_once(&client, take_body(&mut init.body, !is_last || can_retry_stale), addr, owned_hdrs, &init.headers);
+      let send_fut = send_once(&client, take_body(&mut init.body, !is_last || can_retry_stale), addr, owned_hdrs, &init.headers, expect_gate);
       let is_stale_err = |e: &ClientError| {
         matches!(e, ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)))
           || matches!(
@@ -446,16 +537,15 @@ pub(super) async fn execute_fetch(
       };
       let res = match run_with_timeout_and_abort(send_fut, attempt_to, init.signal.as_ref(), &init.method, url.as_str()).await {
         Ok(Err(e)) if can_retry_stale && is_stale_err(&e) => {
-          if let Some(ts) = &timing_store {
-            let _ = ts.borrow_mut().take(&connect_target_key(target_host, target_port, addr));
+          if let (Some(ts), Some(t0)) = (&timing_store, req_start) {
+            let _ = ts.borrow_mut().take_h2(target_host, target_port, addr, t0);
           }
           let retry_hdrs = if let Some(replay) = &header_replay { Some(replay.rebuild()) } else { is_last.then(|| std::mem::take(&mut init.headers)) };
-          let retry_fut = send_once(&client, take_body(&mut init.body, !is_last), addr, retry_hdrs, &init.headers);
+          let retry_fut = send_once(&client, take_body(&mut init.body, !is_last), addr, retry_hdrs, &init.headers, None);
           run_with_timeout_and_abort(retry_fut, remaining_to()?, init.signal.as_ref(), &init.method, url.as_str()).await
         }
         other => other,
       };
-      winning_conn_timing = timing_store.as_ref().and_then(|ts| ts.borrow_mut().take(&connect_target_key(target_host, target_port, addr)));
       let is_fallback_connect_err = |e: &ClientError| match e {
         ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) => {
           #[cfg(feature = "tls")]
@@ -513,6 +603,16 @@ pub(super) async fn execute_fetch(
     let has_te = resp_headers.contains_ntex(&TRANSFER_ENCODING);
     let is_empty = status != 101 && (method == Method::HEAD || matches!(status, 204 | 304) || (decl_len == Some(0) && !has_te));
     let raw_trailer_id = resp_headers.remove(INTERNAL_TRAILER_ID_HEADER);
+    let raw_connect_id = resp_headers.remove(INTERNAL_CONNECT_ID_HEADER);
+    let h1_conn_timing = raw_connect_id.as_ref().and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)).and_then(|slot| match slot {
+      SlotState::ConnectTiming(ct) => Some(ct),
+      _ => None,
+    });
+    let winning_conn_timing = if http_version == Some(HttpVersion::Http2) {
+      winning_timing_store.as_ref().zip(req_start).and_then(|(ts, t0)| ts.borrow_mut().take_h2(target_host, target_port, winning_addr, t0))
+    } else {
+      h1_conn_timing
+    };
     let upgrade_io = if status == 101 {
       upgrade_io_slot.as_ref().and_then(|s| s.borrow_mut().take()).or_else(|| {
         raw_trailer_id.as_ref().and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id)).and_then(|slot| match slot {
@@ -526,7 +626,7 @@ pub(super) async fn execute_fetch(
     let is_h1_chunked = status != 101 && capture_trailers && http_version == Some(HttpVersion::Http11) && has_te && !is_empty;
     let h1_trailers: Option<SlotState> = is_h1_chunked.then(|| raw_trailer_id.and_then(|vals| vals.first().and_then(|s| parse_trailer_id(s))).and_then(|id| env.trailer_registry.take(id))).flatten();
     #[cfg(feature = "tls")]
-    let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| s.borrow_mut().get(&connect_target_key(target_host, target_port, winning_addr)).cloned()) } else { None };
+    let tls_info = if is_https { winning_tls_store.as_ref().and_then(|s| lookup_tls_info(s, target_host, target_port, winning_addr)) } else { None };
     #[cfg(not(feature = "tls"))]
     let tls_info = {
       let _ = winning_tls_store;
@@ -572,14 +672,14 @@ pub(super) async fn execute_fetch(
   };
   let rx_to_trailers_fut =
     |rx: TrailersRx, method: std::borrow::Cow<'static, str>, url: String| -> TrailersFuture { Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err(&method, &url, "transport closed"))) }) };
-  let finish_resp = |mut body: ResponseBody, url: String| {
+  let finish_resp = |mut body: ResponseBody, url: String, streaming_timing: Option<Arc<StreamingTimingState>>| {
     body.set_declared_content_length(decl_len);
     let timing = req_start.map(|t0| {
       let total = t0.elapsed();
       let ttfb = ttfb.unwrap_or(total).min(total);
       HttpTiming { dns_lookup, tcp_connect, tls_handshake, ttfb, total }
     });
-    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info, timing)
+    HttpResponse::from_parts(status, status_text, resp_headers, url, body, http_version, remote_addr, tls_info, timing, streaming_timing)
   };
   if let Some(io_ref) = upgrade_io {
     let (mut initial_chunks, mut buffered_len, mut eof, mut immediate_err) = (VecDeque::new(), 0usize, false, None::<io::Error>);
@@ -595,13 +695,7 @@ pub(super) async fn execute_fetch(
           }
         }
         Some(Some(Ok(_))) => {}
-        Some(Some(Err(e))) => {
-          let io_e = match e {
-            ntex::http::error::PayloadError::Io(ie) | ntex::http::error::PayloadError::Incomplete(Some(ie)) => ie,
-            other => io::Error::other(other.to_string()),
-          };
-          break immediate_err = Some(io_e);
-        }
+        Some(Some(Err(e))) => break immediate_err = Some(payload_err_to_io(e)),
       }
     }
     let (read_tx, read_rx) = mpsc::channel::<Result<bytes::Bytes, io::Error>>(32);
@@ -614,7 +708,7 @@ pub(super) async fn execute_fetch(
     let read_eof_now = eof && !has_immediate_err;
     let body = ResponseBody::empty();
     body.set_upgrade(Upgraded::new(initial_chunks, read_rx, read_eof_now, write_tx, Arc::clone(&write_err)));
-    let out = finish_resp(body, sanitized_url);
+    let out = finish_resp(body, sanitized_url, None);
     if reply.send(Ok(out)).is_err() {
       io_ref.close();
       return;
@@ -623,7 +717,7 @@ pub(super) async fn execute_fetch(
     drive_upgraded_connection(payload, io_ref, read_tx, write_rx, write_err, eof || has_immediate_err).await;
     return;
   }
-  bail_if!(is_empty, drop(reply.send(Ok(finish_resp(ResponseBody::empty(), sanitized_url)))));
+  bail_if!(is_empty, drop(reply.send(Ok(finish_resp(ResponseBody::empty(), sanitized_url, None)))));
   let upgrade_done = |len: u64| is_upgrade && decl_len.is_some_and(|n| len >= n);
   let inline_cap = init.max_body_bytes.map_or(INLINE_BODY_LIMIT, |m| m.min(INLINE_BODY_LIMIT));
   let (mut chunks, mut buffered_len, mut eof, mut immediate_err) = (Vec::<NtexBytes>::new(), 0usize, false, None);
@@ -647,7 +741,7 @@ pub(super) async fn execute_fetch(
     match h1_trailers {
       Some(SlotState::Ready(headers)) => body.set_ready_trailers(headers),
       Some(SlotState::Pending(rx)) => body.set_trailers(rx_to_trailers_fut(rx, init.method.clone(), sanitized_url.clone())),
-      Some(SlotState::Upgrade(_)) => return false,
+      Some(SlotState::Upgrade(_) | SlotState::ConnectTiming(_)) => return false,
       None if is_h1_chunked => body.set_ready_trailers(None),
       None => return false,
     }
@@ -664,12 +758,12 @@ pub(super) async fn execute_fetch(
     {
       body.set_ready_trailers(Some(HttpHeaders::from_ntex_owned(h2_tr)));
     }
-    return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
+    return drop(reply.send(Ok(finish_resp(body, sanitized_url, None))));
   }
   let buf_stream = |cs: Vec<NtexBytes>| stream::iter(cs.into_iter().map(|b| Ok(native_to_bytes(b))));
   if let Some(err) = immediate_err {
     let body = ResponseBody::from_stream(buf_stream(chunks).chain(stream::once(async move { Err(err) })));
-    return drop(reply.send(Ok(finish_resp(body, sanitized_url))));
+    return drop(reply.send(Ok(finish_resp(body, sanitized_url, None))));
   }
   let (tx, rx) = mpsc::channel::<Result<NtexBytes, HttpError>>(16);
   let terminal_err: Arc<Mutex<Option<HttpError>>> = Arc::new(Mutex::new(None));
@@ -688,11 +782,13 @@ pub(super) async fn execute_fetch(
     None
   };
   let url_str = sanitized_url.clone();
-  let out = finish_resp(body, sanitized_url);
+  let streaming_timing = req_start.map(StreamingTimingState::new);
+  let out = finish_resp(body, sanitized_url, streaming_timing.clone());
   bail_if!(reply.send(Ok(out)).is_err());
   struct StreamFinishGuard {
     terminal_err: Arc<Mutex<Option<HttpError>>>,
     h2_trailers_tx: Option<TrailersTx>,
+    streaming_timing: Option<Arc<StreamingTimingState>>,
     method: std::borrow::Cow<'static, str>,
     url: String,
     finished: bool,
@@ -707,6 +803,9 @@ pub(super) async fn execute_fetch(
   }
   impl Drop for StreamFinishGuard {
     fn drop(&mut self) {
+      if let Some(st) = &self.streaming_timing {
+        st.mark_completed();
+      }
       if !self.finished {
         let err = net_err(&self.method, &self.url, "transport closed");
         self.fail_trailers(&err);
@@ -718,7 +817,7 @@ pub(super) async fn execute_fetch(
       }
     }
   }
-  let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), h2_trailers_tx, method: init.method, url: url_str, finished: false };
+  let mut finish_guard = StreamFinishGuard { terminal_err: Arc::clone(&terminal_err), h2_trailers_tx, streaming_timing, method: init.method, url: url_str, finished: false };
   let bt = init.body_timeout.filter(|&ms| ms > 0);
   let rt = init.read_timeout.filter(|&ms| ms > 0);
   let mut body_sleep = bt.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));

@@ -15,6 +15,34 @@ use std::{
     atomic::{AtomicBool, Ordering},
   },
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{sync::atomic::AtomicU64, time::Duration};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct StreamingTimingState {
+  start: std::time::Instant,
+  completed_total_ns: AtomicU64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StreamingTimingState {
+  pub(crate) fn new(start: std::time::Instant) -> Arc<Self> {
+    Arc::new(Self { start, completed_total_ns: AtomicU64::new(0) })
+  }
+
+  #[inline]
+  pub(crate) fn mark_completed(&self) {
+    let ns = self.start.elapsed().as_nanos().clamp(1, u128::from(u64::MAX)) as u64;
+    let _ = self.completed_total_ns.compare_exchange(0, ns, Ordering::AcqRel, Ordering::Acquire);
+  }
+
+  #[inline]
+  pub(crate) fn completed_total(&self) -> Option<Duration> {
+    let ns = self.completed_total_ns.load(Ordering::Acquire);
+    (ns > 0).then(|| Duration::from_nanos(ns))
+  }
+}
 
 #[cfg(feature = "json")]
 fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
@@ -398,6 +426,8 @@ pub struct HttpResponse {
   remote_addr: Option<SocketAddr>,
   tls_info: Option<Arc<TlsInfo>>,
   timing: Option<Arc<HttpTiming>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  streaming_timing: Option<Arc<StreamingTimingState>>,
 }
 
 macro_rules! resp_accessors {
@@ -441,8 +471,27 @@ impl HttpResponse {
     self.timing.as_deref()
   }
 
+  /// Returns timing with `total` updated to the body-completion timestamp once a streaming body finishes.
+  /// For buffered/empty responses, returns the same timing as [`Self::timing`].
+  pub fn completed_timing(&self) -> Option<HttpTiming> {
+    let t = *self.timing.as_deref()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let t = if let Some(st) = &self.streaming_timing
+      && let Some(done_total) = st.completed_total()
+    {
+      HttpTiming { total: done_total.max(t.ttfb), ..t }
+    } else {
+      t
+    };
+    Some(t)
+  }
+
   pub fn with_timing(mut self, v: HttpTiming) -> Self {
     self.timing = Some(Arc::new(v));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.streaming_timing = None;
+    }
     self
   }
 
@@ -479,24 +528,54 @@ impl HttpResponse {
   }
 
   pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
-    self.body.chunk().await
+    let res = self.body.chunk().await;
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(res, Ok(None) | Err(_))
+      && let Some(st) = &self.streaming_timing
+    {
+      st.mark_completed();
+      if let (Some(done_total), Some(timing_arc)) = (st.completed_total(), &mut self.timing) {
+        let mut t = **timing_arc;
+        t.total = done_total.max(t.ttfb);
+        *timing_arc = Arc::new(t);
+      }
+    }
+    res
   }
 
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
-    self.body.bytes().await
+    let res = self.body.bytes().await;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(st) = &self.streaming_timing {
+      st.mark_completed();
+    }
+    res
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn from_parts(
     status: u16, status_text: &'static str, headers: HttpHeaders, url: String, body: ResponseBody, version: Option<HttpVersion>, remote_addr: Option<SocketAddr>, tls_info: Option<Arc<TlsInfo>>,
-    timing: Option<HttpTiming>,
+    timing: Option<HttpTiming>, streaming_timing: Option<Arc<StreamingTimingState>>,
   ) -> Self {
-    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr, tls_info, timing: timing.map(Arc::new) }
+    Self { status, status_text: Cow::Borrowed(status_text), headers, url, body, meta: None, version, remote_addr, tls_info, timing: timing.map(Arc::new), streaming_timing }
   }
 
   fn with_body(status: u16, status_text: impl Into<Cow<'static, str>>, body: ResponseBody) -> Self {
-    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None, version: None, remote_addr: None, tls_info: None, timing: None }
+    Self {
+      status,
+      status_text: status_text.into(),
+      headers: HttpHeaders::new(),
+      url: String::new(),
+      body,
+      meta: None,
+      version: None,
+      remote_addr: None,
+      tls_info: None,
+      timing: None,
+      #[cfg(not(target_arch = "wasm32"))]
+      streaming_timing: None,
+    }
   }
 
   fn status_err(&self, with_resp: Option<Self>) -> HttpError {

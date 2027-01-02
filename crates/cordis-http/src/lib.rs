@@ -248,10 +248,10 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     ]
     .into_iter()
     .fold(SchemaType::object(), |b, (k, ty, desc)| desc.into_iter().fold(b.field(k, ty, false), cordis_spec::ObjectBuilder::with_description));
-    let b = ["auto_decompress", "keep_alive", "capture_trailers", "capture_timing"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
+    let b = ["auto_decompress", "keep_alive", "capture_trailers", "capture_timing", "expect_continue"].into_iter().fold(b, |b, k| b.field(k, SchemaType::boolean().optional(), false));
     [
       "headers_timeout", "body_timeout", "read_timeout", "max_redirects", "max_body_bytes", "max_decompression_ratio", "pool_idle_timeout", "pool_max_idle_per_host",
-      "http2_initial_stream_window_size", "http2_initial_connection_window_size", "http2_max_frame_size", "http2_keep_alive_interval",
+      "http2_initial_stream_window_size", "http2_initial_connection_window_size", "http2_max_frame_size", "http2_keep_alive_interval", "expect_continue_timeout",
     ]
     .into_iter()
     .fold(b, |b, k| b.field(k, u0().optional(), false))

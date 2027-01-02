@@ -134,7 +134,7 @@ macro_rules! header_patch_builders {
     duration_setters!(
       timeout_duration => timeout, connect_timeout_duration => connect_timeout, headers_timeout_duration => headers_timeout,
       body_timeout_duration => body_timeout, read_timeout_duration => read_timeout, pool_idle_timeout_duration => pool_idle_timeout,
-      http2_keep_alive_interval_duration => http2_keep_alive_interval
+      http2_keep_alive_interval_duration => http2_keep_alive_interval, expect_continue_timeout_duration => expect_continue_timeout
     );
   };
 }
@@ -188,6 +188,10 @@ pub struct HttpConfig {
   #[serde(default)]
   pub capture_timing: Option<bool>,
   #[serde(default)]
+  pub expect_continue: Option<bool>,
+  #[serde(default)]
+  pub expect_continue_timeout: Option<u64>,
+  #[serde(default)]
   pub allow_data_urls: Option<bool>,
   #[serde(default)]
   pub file_root: Option<String>,
@@ -212,7 +216,7 @@ impl PartialEq for HttpConfig {
       base_url, headers, timeout, connect_timeout, headers_timeout, body_timeout, read_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio,
       keep_alive, pool_idle_timeout, pool_max_idle_per_host, retry, tls, proxy, block_private_ips, allow_loopback, https_only, http_version,
       http2_initial_stream_window_size, http2_initial_connection_window_size, http2_max_frame_size, http2_keep_alive_interval, unix_socket, resolve_overrides,
-      local_address, tcp_nodelay, tcp_keepalive, capture_trailers, capture_timing, allow_data_urls, file_root, cache, cache_store, dns_resolver;
+      local_address, tcp_nodelay, tcp_keepalive, capture_trailers, capture_timing, expect_continue, expect_continue_timeout, allow_data_urls, file_root, cache, cache_store, dns_resolver;
       on_informational: _
     ) && match (&self.on_informational, &o.on_informational) {
       (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -247,7 +251,7 @@ macro_rules! for_copy_cfg_fields {
     $m!(
       timeout, connect_timeout, headers_timeout, body_timeout, read_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, pool_idle_timeout,
       pool_max_idle_per_host, block_private_ips, allow_loopback, https_only, http_version, http2_initial_stream_window_size, http2_initial_connection_window_size, http2_max_frame_size,
-      http2_keep_alive_interval, local_address, tcp_nodelay, tcp_keepalive, capture_trailers, capture_timing, allow_data_urls
+      http2_keep_alive_interval, local_address, tcp_nodelay, tcp_keepalive, capture_trailers, capture_timing, expect_continue, expect_continue_timeout, allow_data_urls
     )
   };
 }
@@ -274,7 +278,7 @@ impl HttpConfig {
     keep_alive: bool, pool_idle_timeout: u64, pool_max_idle_per_host: usize, retry: RetryConfig, tls: HttpTlsConfig,
     proxy: ProxyConfig, block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
     http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64,
-    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, allow_data_urls: bool, cache: CacheConfig, on_informational: InformationalHook,
+    local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, expect_continue: bool, expect_continue_timeout: u64, allow_data_urls: bool, cache: CacheConfig, on_informational: InformationalHook,
   );
   header_patch_builders!(headers);
   effective_getters!(
@@ -283,7 +287,9 @@ impl HttpConfig {
       effective_auto_decompress => auto_decompress: bool = true, effective_https_only => https_only: bool = false,
       effective_http_version => http_version: HttpVersionPolicy = HttpVersionPolicy::Auto,
       effective_capture_trailers => capture_trailers: bool = true,
-      effective_capture_timing => capture_timing: bool = false
+      effective_capture_timing => capture_timing: bool = false,
+      effective_expect_continue => expect_continue: bool = false,
+      effective_expect_continue_timeout_ms => expect_continue_timeout: u64 = 1000
     ];
     nz: [effective_max_body_bytes => max_body_bytes = DEFAULT_MAX_BODY_BYTES, effective_max_decompression_ratio => max_decompression_ratio = DEFAULT_MAX_DECOMPRESSION_RATIO]
   );
@@ -386,7 +392,7 @@ impl RequestConfig {
       auto_decompress: bool, max_decompression_ratio: usize, pool_idle_timeout: u64, pool_max_idle_per_host: usize,
       retry: RetryConfig, proxy: ProxyConfig, tls: HttpTlsConfig, http_version: HttpVersionPolicy,
       http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, allow_data_urls: bool,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, expect_continue: bool, expect_continue_timeout: u64, allow_data_urls: bool,
       redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool, https_only: bool, cache: CacheConfig
     ];
     own: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, on_informational: InformationalHook, cache_mode: CacheMode];

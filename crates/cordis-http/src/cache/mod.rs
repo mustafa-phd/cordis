@@ -117,9 +117,7 @@ fn build_cached_http_response(entry: Arc<CachedResponse>, method: Cow<'static, s
     Ok(e) => (e.status, e.status_text, e.headers, e.body, e.url),
     Err(e) => (e.status, e.status_text.clone(), e.headers.clone(), e.body.clone(), e.url.clone()),
   };
-  let mut age_buf = [0u8; 20];
-  let age_str = std::str::from_utf8(cordis_integrity::ascii::fmt_u64(age_secs, &mut age_buf)).unwrap_or("0");
-  headers.set_str("age", age_str);
+  headers.set_age_override(age_secs);
   let body = if method.eq_ignore_ascii_case("HEAD") { ResponseBody::empty() } else { ResponseBody::from_bytes(body_bytes) };
   let mut resp = HttpResponse::empty(status, status_text).with_headers(headers).with_url(url).with_meta(HttpRequestMeta { method, url: String::new() });
   resp.body = body;

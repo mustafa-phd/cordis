@@ -242,21 +242,27 @@ pub(crate) fn resolve_url_with_base(raw: &str, base: Option<&Url>, params: &[(St
   }
   Ok(url)
 }
+pub(crate) fn strip_raw_url_userinfo(raw: &str) -> Cow<'_, str> {
+  if memchr::memchr(b'@', raw.as_bytes()).is_none() {
+    return Cow::Borrowed(raw);
+  }
+  if let Some(scheme_end) = raw.find("://") {
+    let after_scheme = scheme_end + 3;
+    let rest = &raw[after_scheme..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..auth_end].rfind('@') {
+      let mut out = String::with_capacity(raw.len() - at - 1);
+      out.push_str(&raw[..after_scheme]);
+      out.push_str(&rest[at + 1..]);
+      return Cow::Owned(out);
+    }
+  }
+  Cow::Borrowed(raw)
+}
 pub fn sanitize_url(raw: &str) -> String {
   let stripped = match memchr::memchr(b'@', raw.as_bytes()) {
     None => Cow::Borrowed(raw),
-    Some(_) => Cow::Owned(Url::parse(raw).map_or_else(
-      |_| {
-        raw
-          .find("://")
-          .and_then(|s| {
-            let r = &raw[s + 3..];
-            r[..r.find(['/', '?', '#']).unwrap_or(r.len())].rfind('@').map(|at| format!("{}{}", &raw[..s + 3], &r[at + 1..]))
-          })
-          .unwrap_or_else(|| raw.to_owned())
-      },
-      strip_parsed_userinfo,
-    )),
+    Some(_) => Url::parse(raw).map_or_else(|_| strip_raw_url_userinfo(raw), |u| Cow::Owned(strip_parsed_userinfo(u))),
   };
   redact_or_owned(stripped)
 }
