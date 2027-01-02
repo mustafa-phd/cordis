@@ -29,10 +29,7 @@ fn map_err(err: wit_store::SecretsError) -> SecretsError {
   }
 }
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> SecretsError {
-  SecretsError::Other(String::from("wasmcloud:secrets requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(SecretsError, SecretsError::Other, "wasmcloud:secrets");
 
 #[inline]
 fn zeroize_bytes(bytes: &mut [u8]) {

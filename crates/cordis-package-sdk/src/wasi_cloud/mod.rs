@@ -56,6 +56,15 @@ macro_rules! impl_wasi_fns {
   )* };
 }
 
+macro_rules! impl_unsup {
+  ($ty:ty, $ctor:path, $iface:literal) => {
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
+    fn unsup() -> $ty {
+      $ctor(alloc::string::String::from(concat!($iface, " requires wasm32 with the `wasi-cloud` feature")))
+    }
+  };
+}
+
 macro_rules! impl_named_debug {
   ($($ty:ty => $name:literal $(, $field:ident)?;)*) => {
     $(impl ::core::fmt::Debug for $ty {

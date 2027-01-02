@@ -24,10 +24,7 @@ fn map_err(err: wit_cfg::Error) -> ConfigError {
   }
 }
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> ConfigError {
-  ConfigError::Other(String::from("wasi:config requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(ConfigError, ConfigError::Other, "wasi:config");
 
 impl_wasi_fns! {
   get(key: &str) -> Result<Option<String>, ConfigError> { wit_cfg::get(key).map_err(map_err) }

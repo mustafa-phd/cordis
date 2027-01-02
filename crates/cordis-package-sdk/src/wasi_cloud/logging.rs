@@ -21,10 +21,7 @@ macro_rules! define_levels {
 define_levels! { Trace => trace, "trace"; Debug => debug, "debug"; Info => info, "info"; Warn => warn, "warn"; Error => error, "error"; Critical => critical, "critical"; }
 
 pub fn log_fmt(level: Level, context: &str, args: fmt::Arguments<'_>) {
-  match args.as_str() {
-    Some(msg) => log(level, context, msg),
-    None => log(level, context, &alloc::fmt::format(args)),
-  }
+  crate::with_fmt_str(args, |msg| log(level, context, msg));
 }
 
 #[macro_export]

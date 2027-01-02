@@ -508,16 +508,11 @@ mod imp {
       self
     }
     pub fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, HttpError> {
-      if self.offset >= self.data.len() {
+      let chunk = crate::take_memory_chunk(&mut self.data, &mut self.offset, max_bytes);
+      if chunk.is_none() {
         self.eof = true;
-        return Ok(None);
       }
-      let n = (self.data.len() - self.offset).min(max_bytes.max(1));
-      if self.offset == 0 && n == self.data.len() {
-        return Ok(Some(core::mem::take(&mut self.data)));
-      }
-      self.offset += n;
-      Ok(Some(self.data[self.offset - n..self.offset].to_vec()))
+      Ok(chunk)
     }
     pub fn trailers(&mut self) -> Result<Option<HttpHeaders>, HttpError> {
       if !self.eof { Err(transport_err(TRAILERS_BEFORE_EOF_ERR)) } else { Ok(self.trailers.clone()) }

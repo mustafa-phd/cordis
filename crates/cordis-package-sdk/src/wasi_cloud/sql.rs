@@ -4,10 +4,7 @@ use super::wit::cordis::sql::store as wit_store;
 use alloc::{format, string::String, vec::Vec};
 pub use cordis_package_wasm::wire::cloud::{SqlColumn, SqlError, SqlExecuteResult, SqlRowSet, SqlValue};
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> SqlError {
-  SqlError::Other(String::from("cordis:sql requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(SqlError, SqlError::Other, "cordis:sql");
 
 #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]
 fn map_err(err: wit_store::Error) -> SqlError {

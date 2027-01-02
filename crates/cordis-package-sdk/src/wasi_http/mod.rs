@@ -21,7 +21,7 @@ pub use error::{DnsErrorPayload, ErrorCode, FieldSizePayload, HttpError, TlsAler
 pub use extensions::Extensions;
 #[cfg(feature = "json")]
 pub use extract::DEFAULT_MAX_JSON_BODY_BYTES;
-pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Extension, ExtractError, FromRef, FromRequest, Path, Postcard, Query, State};
+pub use extract::{DEFAULT_MAX_POSTCARD_BODY_BYTES, Extension, ExtractError, FromRef, FromRequest, Handler, Headers, Path, Postcard, Query, State};
 #[cfg(feature = "http")]
 pub use http_interop::{headers_from_http_map, headers_to_http_map};
 pub use router::{Next, Params, Router};

@@ -1127,3 +1127,314 @@ fn router_nest_merge_prefix_middleware_and_custom_fallback() {
   assert_eq!(dyn_root.handle(Request::get("/tenants/acme/info")).body_text().unwrap(), "t=acme");
   assert_eq!(dyn_root.handle(Request::get("/tenants/acme/docs/readme")).body_text().unwrap(), "t=acme,d=readme");
 }
+
+#[test]
+fn router_dynamic_nest_scopes_middlewares_fallbacks_and_avoids_double_encoding() {
+  // Nested sub-router under `/users/:id` with its own middleware, scoped middleware, static/dynamic routes, and fallback.
+  let mut posts_sub = Router::with_state(String::from("st"));
+  posts_sub
+    .middleware(|req, next| next.run(req).header("x-posts-mw", "1"))
+    .get("/:post_id", |_req, params| Response::text(format!("u={},p={}", params.get("id").unwrap_or(""), params.get("post_id").unwrap_or(""))))
+    .fallback(|req| Response::not_found(format!("posts-404:{}", req.path())));
+
+  let mut user_sub = Router::with_state(String::from("st"));
+  user_sub
+    .middleware(|req, next| next.run(req).header("x-user-mw", "1"))
+    .middleware_for("/100%", |req, next| next.run(req).header("x-pct-mw", "1"))
+    .get("/", |_req, params| Response::text(format!("user-root:{}", params.get("id").unwrap_or(""))))
+    .get("/100%", |req, params| Response::text(format!("pct:{}|{}", params.get("id").unwrap_or(""), req.path())))
+    .get("/a?b", |req, params| Response::text(format!("q:{}|k={}", params.get("id").unwrap_or(""), req.query_param("k").as_deref().unwrap_or("none"))))
+    .get("/tag#1", |_req, params| Response::text(format!("hash:{}", params.get("id").unwrap_or(""))))
+    .nest("/posts", posts_sub)
+    .fallback_with_state(|req, state| Response::not_found(format!("user-404:{state}:{}", req.path())));
+
+  let mut me_sub = Router::with_state(String::from("st"));
+  me_sub.fallback(|req| Response::not_found(format!("me-404:{}", req.path())));
+
+  let mut files_sub = Router::with_state(String::from("st"));
+  files_sub
+    .middleware(|req, next| next.run(req).header("x-files-mw", "1"))
+    .get("/meta", |_req, params| Response::text(format!("meta:{}", params.get("rest").unwrap_or(""))))
+    .fallback(|req| Response::not_found(format!("files-404:{}", req.path())));
+
+  let mut pct_prefix_sub = Router::with_state(String::from("st"));
+  pct_prefix_sub
+    .middleware(|req, next| next.run(req).header("x-pct-prefix-mw", "1"))
+    .get("/info", |_req, params| Response::text(format!("pct-prefix:{}", params.get("id").unwrap_or(""))))
+    .fallback(|req| Response::not_found(format!("pct-prefix-404:{}", req.path())));
+
+  let mut root = Router::with_state(String::from("st"));
+  root
+    .middleware(|req, next| next.run(req).header("x-root-mw", "1"))
+    .middleware_for("/tenants/:tid", |req, next| next.run(req).header("x-tenant-mw", "1"))
+    .get("/health", |_req, _params| Response::text("ok"))
+    .get("/tenants/:tid/ping", |_req, params| Response::text(format!("ping:{}", params.get("tid").unwrap_or(""))))
+    .nest("/users/:id", user_sub)
+    .nest("/users/me", me_sub)
+    .nest("/files/*rest", files_sub)
+    .nest("/100%/:id", pct_prefix_sub)
+    .fallback(|req| Response::not_found(format!("root-404:{}", req.path())));
+
+  // 1. Sibling and outer routes must NOT receive nested dynamic middlewares or fallbacks.
+  let health = root.handle(Request::get("/health"));
+  assert_eq!((health.status, health.body_text().unwrap()), (200, "ok"));
+  assert_eq!(health.headers.get("x-root-mw"), Some("1"));
+  assert_eq!(health.headers.get("x-user-mw"), None);
+  assert_eq!(health.headers.get("x-posts-mw"), None);
+  assert_eq!(health.headers.get("x-files-mw"), None);
+  assert_eq!(health.headers.get("x-tenant-mw"), None);
+
+  let root_404 = root.handle(Request::get("/unknown"));
+  assert_eq!((root_404.status, root_404.body_text().unwrap()), (404, "root-404:/unknown"));
+  assert_eq!(root_404.headers.get("x-user-mw"), None);
+
+  // `/users` lacks the `:id` segment, so `/users/:id` middleware & fallback must NOT run.
+  let users_bare = root.handle(Request::get("/users"));
+  assert_eq!((users_bare.status, users_bare.body_text().unwrap()), (404, "root-404:/users"));
+  assert_eq!(users_bare.headers.get("x-user-mw"), None);
+
+  // 2. Dynamic prefix `/users/:id` matches root, nested routes, and scoped fallback with middleware preserved.
+  let u_root = root.handle(Request::get("/users/42"));
+  assert_eq!((u_root.status, u_root.body_text().unwrap()), (200, "user-root:42"));
+  assert_eq!(u_root.headers.get("x-root-mw"), Some("1"));
+  assert_eq!(u_root.headers.get("x-user-mw"), Some("1"));
+  assert_eq!(u_root.headers.get("x-posts-mw"), None);
+
+  let u_404 = root.handle(Request::get("/users/42/nope"));
+  assert_eq!((u_404.status, u_404.body_text().unwrap()), (404, "user-404:st:/users/42/nope"));
+  assert_eq!(u_404.headers.get("x-user-mw"), Some("1"));
+  assert_eq!(u_404.headers.get("x-posts-mw"), None);
+
+  // Multi-level nesting: `/users/:id/posts/:post_id` and its deeper fallback.
+  let post_hit = root.handle(Request::get("/users/42/posts/99"));
+  assert_eq!((post_hit.status, post_hit.body_text().unwrap()), (200, "u=42,p=99"));
+  assert_eq!(post_hit.headers.get("x-user-mw"), Some("1"));
+  assert_eq!(post_hit.headers.get("x-posts-mw"), Some("1"));
+
+  let post_404 = root.handle(Request::get("/users/42/posts/99/extra"));
+  assert_eq!((post_404.status, post_404.body_text().unwrap()), (404, "posts-404:/users/42/posts/99/extra"));
+  assert_eq!(post_404.headers.get("x-user-mw"), Some("1"));
+  assert_eq!(post_404.headers.get("x-posts-mw"), Some("1"));
+
+  // Static `/users/me` fallback has higher specificity than dynamic `/users/:id` fallback.
+  let me_404 = root.handle(Request::get("/users/me/unknown"));
+  assert_eq!((me_404.status, me_404.body_text().unwrap()), (404, "me-404:/users/me/unknown"));
+
+  // 405 takes precedence over nested fallback.
+  let r405 = root.handle(Request::post("/users/42/posts/99"));
+  assert_eq!((r405.status, r405.headers.get("allow")), (405, Some("GET, HEAD")));
+
+  // 3. No double-encoding for static routes (`%`, `?`, `#`), `middleware_for`, or dynamic prefix itself.
+  let pct = root.handle(Request::get("/users/42/100%25"));
+  assert_eq!((pct.status, pct.body_text().unwrap()), (200, "pct:42|/users/42/100%25"));
+  assert_eq!(pct.headers.get("x-user-mw"), Some("1"));
+  assert_eq!(pct.headers.get("x-pct-mw"), Some("1"));
+
+  let q = root.handle(Request::get("/users/42/a%3Fb?k=v"));
+  assert_eq!((q.status, q.body_text().unwrap()), (200, "q:42|k=v"));
+  assert_eq!(q.headers.get("x-pct-mw"), None);
+
+  let hash = root.handle(Request::get("/users/42/tag%231"));
+  assert_eq!((hash.status, hash.body_text().unwrap()), (200, "hash:42"));
+
+  let pct_pre = root.handle(Request::get("/100%25/7/info"));
+  assert_eq!((pct_pre.status, pct_pre.body_text().unwrap()), (200, "pct-prefix:7"));
+  assert_eq!(pct_pre.headers.get("x-pct-prefix-mw"), Some("1"));
+
+  let pct_pre_404 = root.handle(Request::get("/100%25/7/missing"));
+  assert_eq!((pct_pre_404.status, pct_pre_404.body_text().unwrap()), (404, "pct-prefix-404:/100%25/7/missing"));
+  assert_eq!(pct_pre_404.headers.get("x-pct-prefix-mw"), Some("1"));
+
+  // 4. Wildcard dynamic prefix scopes routes, middlewares, and fallbacks.
+  let file_meta = root.handle(Request::get("/files/a/b/meta"));
+  assert_eq!((file_meta.status, file_meta.body_text().unwrap()), (200, "meta:a/b"));
+  assert_eq!(file_meta.headers.get("x-files-mw"), Some("1"));
+
+  let file_404 = root.handle(Request::get("/files/a/b/other"));
+  assert_eq!((file_404.status, file_404.body_text().unwrap()), (404, "files-404:/files/a/b/other"));
+  assert_eq!(file_404.headers.get("x-files-mw"), Some("1"));
+
+  // 5. Direct `middleware_for` with dynamic prefix.
+  let t_hit = root.handle(Request::get("/tenants/acme/ping"));
+  assert_eq!((t_hit.status, t_hit.body_text().unwrap(), t_hit.headers.get("x-tenant-mw")), (200, "ping:acme", Some("1")));
+  let t_miss = root.handle(Request::get("/tenants"));
+  assert_eq!((t_miss.status, t_miss.headers.get("x-tenant-mw")), (404, None));
+}
+
+#[test]
+fn router_head_runs_middlewares_before_dispatch_and_handles_method_rewrites() {
+  use cordis_package_sdk::wasi_http::HttpHeaders;
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  let handler_hits = Arc::new(AtomicUsize::new(0));
+  let handler_hits_clone = Arc::clone(&handler_hits);
+
+  let mut sub = Router::new();
+  sub
+    .middleware(|req, next| {
+      let method_seen = req.method().as_str().to_string();
+      next.run(req).header("x-sub-mw", method_seen)
+    })
+    .get("/doc", move |_req, params| {
+      handler_hits_clone.fetch_add(1, Ordering::Relaxed);
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-trail", "t");
+      Response::text(format!("doc-body-for-{}", params.get("id").unwrap_or(""))).with_trailers(trailers)
+    })
+    .fallback(|_req| Response::not_found("sub-missing"));
+
+  let mut router = Router::new();
+  router
+    .middleware(|mut req, next| {
+      if req.header_value("x-deny") == Some("1") {
+        return Response::unauthorized("denied-in-mw");
+      }
+      if req.header_value("x-override-head") == Some("1") {
+        req.method = Method::Head;
+      }
+      let resp = next.run(req);
+      let len = resp.body_bytes().len().to_string();
+      resp.header("x-outer-mw", "ran").header("content-length", len)
+    })
+    .nest("/items/:id", sub);
+
+  // 1. HEAD runs outer + nested dynamic middleware BEFORE GET fallback; middleware sees body len, final response strips body & trailers.
+  let head_ok = router.handle(Request::head("/items/9/doc"));
+  assert_eq!(head_ok.status, 200);
+  assert_eq!(head_ok.headers.get("x-outer-mw"), Some("ran"));
+  assert_eq!(head_ok.headers.get("x-sub-mw"), Some("HEAD"));
+  assert_eq!(head_ok.headers.get("content-length"), Some("14")); // "doc-body-for-9".len()
+  assert!(head_ok.body_bytes().is_empty());
+  assert_eq!(head_ok.trailers(), None);
+  assert_eq!(handler_hits.load(Ordering::Relaxed), 1);
+
+  // 2. Middleware short-circuit on HEAD prevents GET handler from executing at all.
+  let head_denied = router.handle(Request::head("/items/9/doc").header("x-deny", "1"));
+  assert_eq!(head_denied.status, 401);
+  assert!(head_denied.body_bytes().is_empty());
+  assert_eq!(handler_hits.load(Ordering::Relaxed), 1);
+
+  // 3. HEAD 404 runs middlewares before scoped fallback and strips body.
+  let head_404 = router.handle(Request::head("/items/9/missing"));
+  assert_eq!(head_404.status, 404);
+  assert_eq!(head_404.headers.get("x-outer-mw"), Some("ran"));
+  assert_eq!(head_404.headers.get("x-sub-mw"), Some("HEAD"));
+  assert!(head_404.body_bytes().is_empty());
+
+  // 4. Middleware rewriting GET -> HEAD still dispatches HEAD/GET fallback and strips body & trailers.
+  let rewritten = router.handle(Request::get("/items/9/doc").header("x-override-head", "1"));
+  assert_eq!(rewritten.status, 200);
+  assert_eq!(rewritten.headers.get("x-sub-mw"), Some("HEAD"));
+  assert_eq!(rewritten.headers.get("content-length"), Some("14"));
+  assert!(rewritten.body_bytes().is_empty());
+  assert_eq!(rewritten.trailers(), None);
+}
+
+#[test]
+fn axum_style_multi_argument_handler_extractors() {
+  use cordis_package_sdk::Deserialize;
+  use cordis_package_sdk::wasi_http::{Extension, ExtractError, FromRef, FromRequest, Handler, Headers, HttpHeaders, Path, Postcard, Query, State};
+
+  #[derive(Clone)]
+  struct AppState {
+    prefix: String,
+  }
+
+  impl FromRef<AppState> for String {
+    fn from_ref(input: &AppState) -> Self {
+      input.prefix.clone()
+    }
+  }
+
+  #[derive(Clone)]
+  struct ReqId(u32);
+
+  #[derive(Deserialize)]
+  struct Filter {
+    limit: u32,
+  }
+
+  struct ApiKey(String);
+  impl FromRequest<AppState> for ApiKey {
+    type Error = ExtractError;
+    fn from_request(req: &Request, _params: &Params, _state: &AppState) -> Result<Self, Self::Error> {
+      req.header_value("x-api-key").map(|v| Self(String::from(v))).ok_or_else(|| ExtractError::new(401, "missing api key"))
+    }
+  }
+
+  fn named_fn_handler(State(prefix): State<String>, Path(id): Path<u64>, Query(filter): Query<Filter>, Headers(hdrs): Headers) -> String {
+    format!("{prefix}:{id}:{}:{}", filter.limit, hdrs.get("x-tag").unwrap_or("none"))
+  }
+
+  // Verify `Handler` trait bound directly on a function item.
+  fn assert_handler<T, S, H: Handler<T, S>>(_: &H) {}
+  assert_handler::<(State<String>, Path<u64>, Query<Filter>, Headers), AppState, _>(&named_fn_handler);
+
+  let mut router = Router::with_state(AppState { prefix: String::from("v2") });
+  router
+    .middleware(|mut req, next| {
+      req.extensions_mut().insert(ReqId(77));
+      next.run(req)
+    })
+    .get_typed("/zero", || "zero-ok")
+    .get_typed("/named/:id", named_fn_handler)
+    .post_typed(
+      "/eight/:id",
+      |State(app): State<AppState>, Extension(rid): Extension<ReqId>, Path(id): Path<u64>, Query(f): Query<Filter>, hdrs: HttpHeaders, method: Method, key: ApiKey, body: Vec<u8>| {
+        format!("{}|{}|{id}|{}|{}|{}|{}|{}", app.prefix, rid.0, f.limit, hdrs.get("x-extra").unwrap_or(""), method, key.0, body.as_ptr() as usize)
+      },
+    )
+    .put_typed("/postcard/:id", |Path(id): Path<u32>, Postcard(val): Postcard<u32>| format!("{id}:{val}"))
+    .any_typed("/any/:slug", |method: Method, Path(slug): Path<String>, req: Request| format!("{method}:{slug}:{}", req.body.len()));
+
+  // 0-arg handler + HEAD fallback on `get_typed`.
+  let z = router.handle(Request::get("/zero"));
+  assert_eq!((z.status, z.body_text().unwrap()), (200, "zero-ok"));
+  let z_head = router.handle(Request::head("/zero"));
+  assert_eq!((z_head.status, z_head.body_bytes()), (200, b"".as_slice()));
+
+  // Named function item with 4 extractors (State substate, Path, Query, Headers).
+  let named = router.handle(Request::get("/named/42?limit=10").header("x-tag", "beta"));
+  assert_eq!((named.status, named.body_text().unwrap()), (200, "v2:42:10:beta"));
+
+  // 8-argument handler with zero-clone ownership transfer for final `Vec<u8>` argument.
+  let payload = b"eight-arg-body".to_vec();
+  let ptr = payload.as_ptr() as usize;
+  let eight = router.handle(Request::post("/eight/9?limit=5").header("x-extra", "ok").header("x-api-key", "k123").body(payload));
+  assert_eq!((eight.status, eight.body_text().unwrap()), (200, format!("v2|77|9|5|ok|POST|k123|{ptr}").as_str()));
+
+  // Failing custom extractor returns its error status without calling handler.
+  let unauth = router.handle(Request::post("/eight/9?limit=5"));
+  assert_eq!((unauth.status, unauth.body_text().unwrap()), (401, "missing api key"));
+
+  // Failing Path extractor returns 400.
+  let bad_path = router.handle(Request::get("/named/not-a-num?limit=1"));
+  assert_eq!(bad_path.status, 400);
+
+  // Postcard multi-arg handler.
+  let pc = router.handle(Request::put("/postcard/3").body_postcard(&99u32).unwrap());
+  assert_eq!((pc.status, pc.body_text().unwrap()), (200, "3:99"));
+
+  // `any_typed` with Method + Path + Request.
+  let any = router.handle(Request::patch("/any/hello").body_text("abc"));
+  assert_eq!((any.status, any.body_text().unwrap()), (200, "PATCH:hello:3"));
+
+  #[cfg(feature = "json")]
+  {
+    use cordis_package_sdk::Serialize;
+    use cordis_package_sdk::wasi_http::Json;
+
+    #[derive(Serialize, Deserialize)]
+    struct Item {
+      name: String,
+    }
+
+    router.post_typed("/json/:id", |State(prefix): State<String>, Path(id): Path<u64>, Json(item): Json<Item>| Json(Item { name: format!("{prefix}:{id}:{}", item.name) }));
+    let j = router.handle(Request::post("/json/5").body_json(r#"{"name":"bolt"}"#));
+    assert_eq!(j.status, 200);
+    assert_eq!(j.body_json::<Item>().unwrap().name, "v2:5:bolt");
+  }
+}

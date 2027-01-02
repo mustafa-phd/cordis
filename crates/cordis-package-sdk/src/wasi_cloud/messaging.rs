@@ -34,10 +34,7 @@ fn to_wit_err(err: MessagingError) -> wit_ty::Error {
   }
 }
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> MessagingError {
-  MessagingError::Other(String::from("wasi:messaging requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(MessagingError, MessagingError::Other, "wasi:messaging");
 
 pub struct Message {
   #[cfg(all(target_arch = "wasm32", feature = "wasi-cloud"))]

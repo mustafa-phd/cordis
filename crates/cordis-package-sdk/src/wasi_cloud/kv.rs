@@ -43,10 +43,7 @@ fn map_err(err: wit_kv::Error) -> KvError {
   }
 }
 
-#[cfg(not(all(target_arch = "wasm32", feature = "wasi-cloud")))]
-fn unsup() -> KvError {
-  KvError::Other(String::from("wasi:keyvalue requires wasm32 with the `wasi-cloud` feature"))
-}
+impl_unsup!(KvError, KvError::Other, "wasi:keyvalue");
 
 pub type KeyValueEntry = (String, Option<Vec<u8>>);
 

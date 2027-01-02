@@ -1,13 +1,27 @@
-use super::{FromRequest, IntoErrorResponse, IntoResponse, Method, Request, Response};
+use super::{Handler, IntoResponse, Method, Request, Response};
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use cordis_integrity::{HeapTable, fxhash::fx_hash_str};
+use core::cell::Cell;
 
 type BoxedHandler<S> = Box<dyn Fn(Request, Params, &S) -> Response>;
 type BoxedMiddleware<S> = Box<dyn Fn(Request, Next<'_, S>) -> Response>;
 type BoxedFallback<S> = Box<dyn Fn(Request, &S) -> Response>;
 
+#[derive(Clone, PartialEq, Eq)]
+enum PrefixSeg {
+  Static(Box<str>),
+  Param,
+  Wildcard,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PathPrefix {
+  Static(Box<str>),
+  Dynamic(Box<[PrefixSeg]>),
+}
+
 struct MiddlewareEntry<S> {
-  prefix: Option<Box<str>>,
+  prefix: Option<PathPrefix>,
   handler: BoxedMiddleware<S>,
 }
 
@@ -43,13 +57,14 @@ pub struct Next<'a, S = ()> {
   router: &'a Router<S>,
   index: usize,
   prev_path: &'a str,
+  is_head: &'a Cell<bool>,
 }
 
 impl<S> Next<'_, S> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
-    self.router.run_middleware(self.index, req, self.prev_path)
+    self.router.run_middleware(self.index, req, self.prev_path, self.is_head)
   }
 
   /// Returns a shared reference to the [`Router`]'s state.
@@ -95,7 +110,7 @@ pub struct Router<S = ()> {
   has_dynamic: bool,
   has_wildcard_children: bool,
   middlewares: Vec<MiddlewareEntry<S>>,
-  fallbacks: Vec<(Option<Box<str>>, BoxedFallback<S>)>,
+  fallbacks: Vec<(Option<PathPrefix>, BoxedFallback<S>)>,
 }
 
 impl<S: Default> Default for Router<S> {
@@ -485,27 +500,166 @@ fn match_dynamic<'a, 'p, S>(
   None
 }
 
-fn normalize_prefix(prefix: &str) -> Option<Box<str>> {
-  let segs: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
-  if segs.is_empty() { None } else { Some(canonical_static_path(&segs)) }
+impl PathPrefix {
+  fn parse_segs(segs: &[&str]) -> Option<Self> {
+    if segs.is_empty() {
+      return None;
+    }
+    if segs.iter().any(|s| s.starts_with(':') || s.starts_with('*')) {
+      let parsed: Vec<PrefixSeg> = segs
+        .iter()
+        .map(|s| {
+          if s.starts_with('*') {
+            PrefixSeg::Wildcard
+          } else if s.starts_with(':') {
+            PrefixSeg::Param
+          } else {
+            PrefixSeg::Static(Box::from(canonical_segment(s).as_ref()))
+          }
+        })
+        .collect();
+      Some(Self::Dynamic(parsed.into_boxed_slice()))
+    } else {
+      Some(Self::Static(canonical_static_path(segs)))
+    }
+  }
+
+  fn parse(prefix: &str) -> Option<Self> {
+    let segs: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
+    Self::parse_segs(&segs)
+  }
+
+  #[inline]
+  fn matches(&self, path: &str) -> bool {
+    match self {
+      Self::Static(p) => path.strip_prefix(&**p).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+      Self::Dynamic(segs) => match_dynamic_prefix(segs, path),
+    }
+  }
+
+  fn into_segs(self, out: &mut Vec<PrefixSeg>) {
+    match self {
+      Self::Static(s) => out.extend(s.split('/').filter(|seg| !seg.is_empty()).map(|seg| PrefixSeg::Static(Box::from(seg)))),
+      Self::Dynamic(segs) => out.extend(segs.into_vec()),
+    }
+  }
+
+  fn push_segs(&self, out: &mut Vec<PrefixSeg>) {
+    match self {
+      Self::Static(s) => out.extend(s.split('/').filter(|seg| !seg.is_empty()).map(|seg| PrefixSeg::Static(Box::from(seg)))),
+      Self::Dynamic(segs) => out.extend(segs.iter().cloned()),
+    }
+  }
+
+  fn join(outer: Option<&Self>, inner: Option<Self>) -> Option<Self> {
+    match (outer, inner) {
+      (None, p) => p,
+      (Some(o), None) => Some(o.clone()),
+      (Some(Self::Static(o)), Some(Self::Static(i))) => {
+        let mut out = String::with_capacity(o.len() + i.len());
+        out.push_str(o);
+        out.push_str(&i);
+        Some(Self::Static(out.into_boxed_str()))
+      }
+      (Some(o), Some(i)) => {
+        let mut combined = Vec::new();
+        o.push_segs(&mut combined);
+        i.into_segs(&mut combined);
+        Some(Self::Dynamic(combined.into_boxed_slice()))
+      }
+    }
+  }
+
+  fn specificity(&self) -> (usize, usize, usize) {
+    match self {
+      Self::Static(s) => {
+        let n = s.bytes().filter(|&b| b == b'/').count();
+        (n, n, n)
+      }
+      Self::Dynamic(segs) => {
+        let non_wild = segs.iter().filter(|s| !matches!(s, PrefixSeg::Wildcard)).count();
+        let statics = segs.iter().filter(|s| matches!(s, PrefixSeg::Static(_))).count();
+        (non_wild, statics, segs.len())
+      }
+    }
+  }
+}
+
+fn match_dynamic_prefix(segs: &[PrefixSeg], path: &str) -> bool {
+  if !segs.iter().any(|s| matches!(s, PrefixSeg::Wildcard)) {
+    let mut path_segs = path.split('/').filter(|s| !s.is_empty());
+    for seg in segs {
+      let Some(actual) = path_segs.next() else {
+        return false;
+      };
+      if let PrefixSeg::Static(expected) = seg
+        && actual != &**expected
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+  let n = path_segs.len();
+  let mut dp = alloc::vec![false; n + 1];
+  let mut next = alloc::vec![false; n + 1];
+  dp[0] = true;
+  for seg in segs {
+    next.fill(false);
+    match seg {
+      PrefixSeg::Wildcard => {
+        let mut seen = false;
+        for j in 0..=n {
+          seen |= dp[j];
+          next[j] = seen;
+        }
+      }
+      PrefixSeg::Param => {
+        for j in 0..n {
+          if dp[j] {
+            next[j + 1] = true;
+          }
+        }
+      }
+      PrefixSeg::Static(expected) => {
+        for j in 0..n {
+          if dp[j] && path_segs[j] == &**expected {
+            next[j + 1] = true;
+          }
+        }
+      }
+    }
+    core::mem::swap(&mut dp, &mut next);
+    if !dp.iter().any(|&b| b) {
+      return false;
+    }
+  }
+  dp.iter().any(|&b| b)
 }
 
 #[inline]
-fn prefix_matches(path: &str, prefix: &str) -> bool {
-  path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+fn next_node<S>(next_id: &mut usize) -> RouteNode<S> {
+  let id = *next_id;
+  *next_id += 1;
+  RouteNode::new(id)
 }
 
-fn join_prefixes(outer: Option<&str>, inner: Option<Box<str>>) -> Option<Box<str>> {
-  match (outer, inner) {
-    (None, p) => p,
-    (Some(o), None) => Some(Box::from(o)),
-    (Some(o), Some(i)) => {
-      let mut out = String::with_capacity(o.len() + i.len());
-      out.push_str(o);
-      out.push_str(&i);
-      Some(out.into_boxed_str())
-    }
+#[inline]
+fn insert_static_child<'a, S>(node: &'a mut RouteNode<S>, canonical_seg: &str, next_id: &mut usize) -> &'a mut RouteNode<S> {
+  let hash = fx_hash_str(canonical_seg);
+  node.static_children.get_or_insert_by_hash(hash, |k| &**k == canonical_seg, || Box::from(canonical_seg), || next_node(next_id))
+}
+
+fn combine_param_names(prefix_params: &[Box<str>], inner: Box<[Box<str>]>) -> Box<[Box<str>]> {
+  if prefix_params.is_empty() {
+    return inner;
   }
+  let mut combined = Vec::with_capacity(prefix_params.len() + inner.len());
+  combined.extend(prefix_params.iter().cloned());
+  combined.extend(inner.into_vec());
+  combined.into_boxed_slice()
 }
 
 fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&str], node_count: &mut usize, has_wildcard_children: &mut bool) -> (&'a mut RouteNode<S>, Vec<Box<str>>, bool) {
@@ -519,32 +673,13 @@ fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&str], node_co
     if let Some(wild) = seg.strip_prefix('*') {
       seen_wildcard = true;
       param_names.push(Box::from(wild));
-      node = node.wildcard_child.get_or_insert_with(|| {
-        let id = *node_count;
-        *node_count += 1;
-        Box::new(RouteNode::new(id))
-      });
+      node = node.wildcard_child.get_or_insert_with(|| Box::new(next_node(node_count)));
     } else if let Some(param) = seg.strip_prefix(':') {
       param_names.push(Box::from(param));
-      node = node.param_child.get_or_insert_with(|| {
-        let id = *node_count;
-        *node_count += 1;
-        Box::new(RouteNode::new(id))
-      });
+      node = node.param_child.get_or_insert_with(|| Box::new(next_node(node_count)));
     } else {
       let canonical = canonical_segment(seg);
-      let seg_ref = canonical.as_ref();
-      let hash = fx_hash_str(seg_ref);
-      node = node.static_children.get_or_insert_by_hash(
-        hash,
-        |k| &**k == seg_ref,
-        || Box::from(seg_ref),
-        || {
-          let id = *node_count;
-          *node_count += 1;
-          RouteNode::new(id)
-        },
-      );
+      node = insert_static_child(node, canonical.as_ref(), node_count);
     }
   }
   (node, param_names, seen_wildcard)
@@ -552,44 +687,19 @@ fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&str], node_co
 
 fn merge_route_node<S>(dst: &mut RouteNode<S>, src: RouteNode<S>, next_id: &mut usize, prefix_params: &[Box<str>]) {
   for h in src.handlers {
-    let param_names = if prefix_params.is_empty() {
-      h.param_names
-    } else {
-      let mut combined = Vec::with_capacity(prefix_params.len() + h.param_names.len());
-      combined.extend(prefix_params.iter().cloned());
-      combined.extend(h.param_names.into_vec());
-      combined.into_boxed_slice()
-    };
+    let param_names = combine_param_names(prefix_params, h.param_names);
     insert_handler(&mut dst.handlers, h.method, param_names, h.handler);
   }
   for (seg, child) in src.static_children {
-    let hash = fx_hash_str(&seg);
-    let target = dst.static_children.get_or_insert_by_hash(
-      hash,
-      |k| *k == seg,
-      || seg.clone(),
-      || {
-        let id = *next_id;
-        *next_id += 1;
-        RouteNode::new(id)
-      },
-    );
+    let target = insert_static_child(dst, &seg, next_id);
     merge_route_node(target, child, next_id, prefix_params);
   }
   if let Some(child) = src.param_child {
-    let target = dst.param_child.get_or_insert_with(|| {
-      let id = *next_id;
-      *next_id += 1;
-      Box::new(RouteNode::new(id))
-    });
+    let target = dst.param_child.get_or_insert_with(|| Box::new(next_node(next_id)));
     merge_route_node(target, *child, next_id, prefix_params);
   }
   if let Some(child) = src.wildcard_child {
-    let target = dst.wildcard_child.get_or_insert_with(|| {
-      let id = *next_id;
-      *next_id += 1;
-      Box::new(RouteNode::new(id))
-    });
+    let target = dst.wildcard_child.get_or_insert_with(|| Box::new(next_node(next_id)));
     merge_route_node(target, *child, next_id, prefix_params);
   }
 }
@@ -651,21 +761,12 @@ impl<S> Router<S> {
     self.register(Some(method), pattern, handler)
   }
 
-  /// Registers a typed handler that extracts `T: FromRequest<S>` before invoking `handler`.
-  pub fn route_typed<T, F, R>(&mut self, method: Method, pattern: &str, handler: F) -> &mut Self
+  /// Registers a typed handler implementing [`Handler`] (zero or more [`FromRequest`](super::FromRequest) extractors).
+  pub fn route_typed<T, H>(&mut self, method: Method, pattern: &str, handler: H) -> &mut Self
   where
-    T: FromRequest<S>,
-    F: Fn(T) -> R + 'static,
-    R: IntoResponse,
+    H: Handler<T, S>,
   {
-    self.register_boxed(
-      Some(method),
-      pattern,
-      Box::new(move |req, params, state| match T::from_request_owned(req, params, state) {
-        Ok(extracted) => handler(extracted).into_response(),
-        Err(err) => err.into_error_response(),
-      }),
-    )
+    self.register_boxed(Some(method), pattern, Box::new(move |req, params, state| handler.call(req, params, state)))
   }
 
   /// Registers a fallback handler matching any HTTP method for `pattern`.
@@ -675,6 +776,14 @@ impl<S> Router<S> {
     R: IntoResponse,
   {
     self.register(None, pattern, handler)
+  }
+
+  /// Registers a typed fallback handler matching any HTTP method for `pattern`.
+  pub fn any_typed<T, H>(&mut self, pattern: &str, handler: H) -> &mut Self
+  where
+    H: Handler<T, S>,
+  {
+    self.register_boxed(None, pattern, Box::new(move |req, params, state| handler.call(req, params, state)))
   }
 
   /// Appends a middleware to the router's execution chain (first registered is outermost).
@@ -693,7 +802,7 @@ impl<S> Router<S> {
     F: Fn(Request, Next<'_, S>) -> R + 'static,
     R: IntoResponse,
   {
-    self.middlewares.push(MiddlewareEntry { prefix: normalize_prefix(prefix), handler: Box::new(move |req, next| mw(req, next).into_response()) });
+    self.middlewares.push(MiddlewareEntry { prefix: PathPrefix::parse(prefix), handler: Box::new(move |req, next| mw(req, next).into_response()) });
     self
   }
 
@@ -716,7 +825,7 @@ impl<S> Router<S> {
     self
   }
 
-  fn insert_fallback(&mut self, prefix: Option<Box<str>>, handler: BoxedFallback<S>) {
+  fn insert_fallback(&mut self, prefix: Option<PathPrefix>, handler: BoxedFallback<S>) {
     if let Some(existing) = self.fallbacks.iter_mut().find(|(p, _)| *p == prefix) {
       existing.1 = handler;
     } else {
@@ -727,24 +836,42 @@ impl<S> Router<S> {
   /// Mounts a sub-router under `prefix`, scoping its routes, middlewares, and fallbacks.
   pub fn nest(&mut self, prefix: &str, sub: Router<S>) -> &mut Self {
     let prefix_segs: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
-    let prefix_is_dynamic = prefix_segs.iter().any(|s| s.starts_with(':') || s.starts_with('*'));
-    let prefix_canonical = if prefix_segs.is_empty() || prefix_is_dynamic { None } else { Some(canonical_static_path(&prefix_segs)) };
+    let prefix_scope = PathPrefix::parse_segs(&prefix_segs);
+    let prefix_is_dynamic = matches!(prefix_scope, Some(PathPrefix::Dynamic(_)));
 
-    for (sub_path, handlers) in sub.static_routes {
-      if prefix_is_dynamic {
-        let mut full = String::with_capacity(prefix.len() + sub_path.len() + 1);
-        for seg in &prefix_segs {
-          full.push('/');
-          full.push_str(seg);
+    if prefix_is_dynamic {
+      if !sub.static_routes.is_empty() || sub.has_dynamic {
+        self.has_dynamic = true;
+        self.has_wildcard_children |= sub.has_wildcard_children;
+        let (node, prefix_params, seen_wildcard) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count, &mut self.has_wildcard_children);
+        let prefix_params_slice = prefix_params.as_slice();
+        for (sub_path, handlers) in sub.static_routes {
+          let mut target = &mut *node;
+          for seg in sub_path.split('/').filter(|s| !s.is_empty()) {
+            if seen_wildcard {
+              self.has_wildcard_children = true;
+            }
+            target = insert_static_child(target, seg, &mut self.node_count);
+          }
+          for h in handlers {
+            let param_names = combine_param_names(prefix_params_slice, h.param_names);
+            insert_handler(&mut target.handlers, h.method, param_names, h.handler);
+          }
         }
-        if &*sub_path != "/" {
-          full.push_str(&sub_path);
+        if sub.has_dynamic {
+          if seen_wildcard && sub.root.has_children() {
+            self.has_wildcard_children = true;
+          }
+          merge_route_node(node, sub.root, &mut self.node_count, prefix_params_slice);
         }
-        for h in handlers {
-          self.register_boxed(h.method, &full, h.handler);
-        }
-      } else {
-        let key = match &prefix_canonical {
+      }
+    } else {
+      let prefix_static = match &prefix_scope {
+        Some(PathPrefix::Static(pre)) => Some(pre),
+        _ => None,
+      };
+      for (sub_path, handlers) in sub.static_routes {
+        let key = match prefix_static {
           None => sub_path,
           Some(pre) if &*sub_path == "/" => pre.clone(),
           Some(pre) => {
@@ -760,25 +887,24 @@ impl<S> Router<S> {
           insert_handler(dst, h.method, h.param_names, h.handler);
         }
       }
-    }
-
-    if sub.has_dynamic {
-      self.has_dynamic = true;
-      self.has_wildcard_children |= sub.has_wildcard_children;
-      let (node, prefix_params, seen_wildcard) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count, &mut self.has_wildcard_children);
-      if seen_wildcard && sub.root.has_children() {
-        self.has_wildcard_children = true;
+      if sub.has_dynamic {
+        self.has_dynamic = true;
+        self.has_wildcard_children |= sub.has_wildcard_children;
+        let (node, prefix_params, seen_wildcard) = walk_or_insert_trie(&mut self.root, &prefix_segs, &mut self.node_count, &mut self.has_wildcard_children);
+        if seen_wildcard && sub.root.has_children() {
+          self.has_wildcard_children = true;
+        }
+        merge_route_node(node, sub.root, &mut self.node_count, &prefix_params);
       }
-      merge_route_node(node, sub.root, &mut self.node_count, &prefix_params);
     }
 
     for entry in sub.middlewares {
-      let scoped = join_prefixes(prefix_canonical.as_deref(), entry.prefix);
+      let scoped = PathPrefix::join(prefix_scope.as_ref(), entry.prefix);
       self.middlewares.push(MiddlewareEntry { prefix: scoped, handler: entry.handler });
     }
 
     for (fb_prefix, fb_handler) in sub.fallbacks {
-      let scoped = join_prefixes(prefix_canonical.as_deref(), fb_prefix);
+      let scoped = PathPrefix::join(prefix_scope.as_ref(), fb_prefix);
       self.insert_fallback(scoped, fb_handler);
     }
 
@@ -790,25 +916,28 @@ impl<S> Router<S> {
     self.nest("/", other)
   }
 
-  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str) -> Response {
+  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str, is_head: &Cell<bool>) -> Response {
     if req.path() != prev_path {
       if normalize_request_in_place(&mut req).is_err() {
         return Response::bad_request("Bad Request");
       }
       let next_path = String::from(req.path());
-      return self.run_middleware(index, req, &next_path);
+      return self.run_middleware(index, req, &next_path, is_head);
     }
     let mut idx = index;
     while let Some(entry) = self.middlewares.get(idx) {
-      if entry.prefix.as_deref().is_none_or(|p| prefix_matches(prev_path, p)) {
-        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path });
+      if entry.prefix.as_ref().is_none_or(|p| p.matches(prev_path)) {
+        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path, is_head });
       }
       idx += 1;
     }
-    self.dispatch_normalized(req)
+    self.dispatch_normalized(req, is_head)
   }
 
-  fn dispatch_normalized(&self, req: Request) -> Response {
+  fn dispatch_normalized(&self, req: Request, is_head: &Cell<bool>) -> Response {
+    if req.method == Method::Head {
+      is_head.set(true);
+    }
     let normalized = req.path();
     let mut allowed: Option<BTreeSet<&str>> = None;
     if let Some(static_handlers) = self.lookup_static_canonical(normalized) {
@@ -848,7 +977,7 @@ impl<S> Router<S> {
       let allow = format_allow_header(methods);
       return Response::method_not_allowed("Method Not Allowed").header("allow", allow);
     }
-    if let Some((_, fb)) = self.fallbacks.iter().filter(|(p, _)| p.as_deref().is_none_or(|pre| prefix_matches(normalized, pre))).max_by_key(|(p, _)| p.as_deref().map_or(0, str::len)) {
+    if let Some((_, fb)) = self.fallbacks.iter().filter(|(p, _)| p.as_ref().is_none_or(|pre| pre.matches(normalized))).max_by_key(|(p, _)| p.as_ref().map_or((0, 0, 0), PathPrefix::specificity)) {
       return fb(req, &self.state);
     }
     Response::not_found("Not Found")
@@ -857,16 +986,16 @@ impl<S> Router<S> {
   /// Dispatches an incoming [`Request`], normalizing the request path before running
   /// registered middlewares and returning automatic `404` or `405` (`Allow`) responses.
   pub fn handle(&self, mut req: Request) -> Response {
-    let is_head = req.method == Method::Head;
+    let is_head = Cell::new(req.method == Method::Head);
     let mut resp = if normalize_request_in_place(&mut req).is_err() {
       Response::bad_request("Bad Request")
     } else if self.middlewares.is_empty() {
-      self.dispatch_normalized(req)
+      self.dispatch_normalized(req, &is_head)
     } else {
       let normalized_path = String::from(req.path());
-      self.run_middleware(0, req, &normalized_path)
+      self.run_middleware(0, req, &normalized_path, &is_head)
     };
-    if is_head {
+    if is_head.get() {
       resp.body.clear();
       resp.trailers = None;
     }
@@ -875,7 +1004,7 @@ impl<S> Router<S> {
 }
 
 macro_rules! impl_router_methods {
-  ($($fn:ident => $variant:ident),+ $(,)?) => {
+  ($($fn:ident / $typed_fn:ident => $variant:ident),+ $(,)?) => {
     impl<S> Router<S> {
       $(
         pub fn $fn<F, R>(&mut self, pattern: &str, handler: F) -> &mut Self
@@ -885,9 +1014,23 @@ macro_rules! impl_router_methods {
         {
           self.route(Method::$variant, pattern, handler)
         }
+        pub fn $typed_fn<T, H>(&mut self, pattern: &str, handler: H) -> &mut Self
+        where
+          H: Handler<T, S>,
+        {
+          self.route_typed(Method::$variant, pattern, handler)
+        }
       )+
     }
   };
 }
 
-impl_router_methods!(get => Get, post => Post, put => Put, patch => Patch, delete => Delete, head => Head, options => Options);
+impl_router_methods!(
+  get / get_typed => Get,
+  post / post_typed => Post,
+  put / put_typed => Put,
+  patch / patch_typed => Patch,
+  delete / delete_typed => Delete,
+  head / head_typed => Head,
+  options / options_typed => Options
+);
