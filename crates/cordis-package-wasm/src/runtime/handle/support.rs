@@ -24,7 +24,7 @@ pub(in crate::runtime) struct SinglePluginPre {
   pub(in crate::runtime) cordis_plugin_indices: Option<bindings::PluginIndices>,
   #[cfg(feature = "wasi-http")]
   pub(in crate::runtime) wasi_http_handle_index: Option<wasmtime::component::ComponentExportIndex>,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(in crate::runtime) wasi_messaging_handle_index: Option<wasmtime::component::ComponentExportIndex>,
   pub(in crate::runtime) wasi_cli_command_indices: Option<wasmtime_wasi::p2::bindings::CommandIndices>,
 }
@@ -40,7 +40,7 @@ impl SinglePluginPre {
       Some(handle_idx) => Some(wasi_http::WasiHttpProxy::from_instance(&mut *store, &instance, handle_idx)?),
       None => None,
     };
-    #[cfg(feature = "wasi-cloud")]
+    #[cfg(feature = "wasi-messaging")]
     let wasi_messaging_handler = match &self.wasi_messaging_handle_index {
       Some(handle_idx) => Some(super::super::wasi_cloud_messaging::WasiMessagingHandler::from_instance(&mut *store, &instance, handle_idx)?),
       None => None,
@@ -53,7 +53,7 @@ impl SinglePluginPre {
       cordis_plugin,
       #[cfg(feature = "wasi-http")]
       wasi_http_proxy,
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(feature = "wasi-messaging")]
       wasi_messaging_handler,
       wasi_cli_command,
     })
@@ -106,7 +106,7 @@ pub(in crate::runtime) struct LiveBindings {
   pub(in crate::runtime) cordis_plugin: Option<bindings::Plugin>,
   #[cfg(feature = "wasi-http")]
   pub(in crate::runtime) wasi_http_proxy: Option<wasi_http::WasiHttpProxy>,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(in crate::runtime) wasi_messaging_handler: Option<super::super::wasi_cloud_messaging::WasiMessagingHandler>,
   pub(in crate::runtime) wasi_cli_command: Option<wasmtime_wasi::p2::bindings::Command>,
 }
@@ -116,9 +116,9 @@ impl LiveBindings {
     let no_http = self.wasi_http_proxy.is_none();
     #[cfg(not(feature = "wasi-http"))]
     let no_http = true;
-    #[cfg(feature = "wasi-cloud")]
+    #[cfg(feature = "wasi-messaging")]
     let no_messaging = self.wasi_messaging_handler.is_none();
-    #[cfg(not(feature = "wasi-cloud"))]
+    #[cfg(not(feature = "wasi-messaging"))]
     let no_messaging = true;
     self.wasi_cli_command.is_some() && self.cordis_plugin.is_none() && no_http && no_messaging
   }
@@ -131,7 +131,11 @@ impl LiveBindings {
     if self.wasi_http_proxy.is_some() {
       return true;
     }
-    self.wasi_messaging_handler.is_some()
+    #[cfg(feature = "wasi-messaging")]
+    if self.wasi_messaging_handler.is_some() {
+      return true;
+    }
+    false
   }
 }
 /// Per-invocation input overrides for [`WasmPluginHandle::run_wasi_command_with`].

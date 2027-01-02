@@ -2,6 +2,10 @@ use super::handle::{
   ActivePluginStack, LiveBindings, MAX_GUEST_ERROR_BYTES, PluginPre, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginObserver, run_with_timeout, truncate_guest_error, with_active_plugin_fiber,
   with_inherited_plugin_stack,
 };
+#[cfg(feature = "wasi-cloud")]
+use super::wasi_cloud;
+#[cfg(feature = "wasi-messaging")]
+use super::wasi_cloud_messaging;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
 use super::wire::SharedWasmEvent;
@@ -13,8 +17,6 @@ use super::{
   rpc::PluginResourceRegistry,
   store::{CompiledWasiPolicy, WasmStoreState, add_host_to_linker},
 };
-#[cfg(feature = "wasi-cloud")]
-use super::{wasi_cloud, wasi_cloud_messaging};
 use crate::{
   abi::{WasmLogSink, WasmPluginConfig, decode_postcard},
   error::{WasmBacktraceFrame, WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind},
@@ -363,7 +365,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
   let has_cordis = component.get_export_index(None, "cordis:plugin/guest@1.0.0").is_some();
   #[cfg(feature = "wasi-http")]
   let http_export = wasi_http::find_incoming_handler_export(linker.engine(), component);
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   let messaging_export = wasi_cloud_messaging::find_incoming_handler_export(linker.engine(), component);
   let has_cli = component.component_type().exports(linker.engine()).any(|(name, _)| super::inspect::is_wasi_cli_run(name));
 
@@ -375,7 +377,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
   if http_export.is_some() {
     exported_worlds.push(super::WasmComponentWorld::WasiHttpProxy);
   }
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   if messaging_export.is_some() {
     exported_worlds.push(super::WasmComponentWorld::WasiMessagingHandler);
   }
@@ -392,7 +394,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     super::WasmComponentWorld::CordisPlugin => "cordis:plugin@1.0.0",
     #[cfg(feature = "wasi-http")]
     super::WasmComponentWorld::WasiHttpProxy => http_export.as_ref().map_or("wasi:http/incoming-handler", |(iface, _)| iface.as_str()),
-    #[cfg(feature = "wasi-cloud")]
+    #[cfg(feature = "wasi-messaging")]
     super::WasmComponentWorld::WasiMessagingHandler => messaging_export.as_ref().map_or("wasi:messaging/incoming-handler", |(iface, _)| iface.as_str()),
     super::WasmComponentWorld::WasiCliCommand => "wasi:cli/command",
   };
@@ -408,7 +410,7 @@ pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component:
     cordis_plugin_indices,
     #[cfg(feature = "wasi-http")]
     wasi_http_handle_index: http_export.map(|(_, idx)| idx),
-    #[cfg(feature = "wasi-cloud")]
+    #[cfg(feature = "wasi-messaging")]
     wasi_messaging_handle_index: messaging_export.map(|(_, idx)| idx),
     wasi_cli_command_indices,
   }))
@@ -660,7 +662,7 @@ pub(super) struct ComponentSpec {
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) blob_store: Option<crate::stores::BlobStore>,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(super) messaging_broker: Option<crate::stores::MessagingBroker>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) sql_store: Option<crate::stores::SqlStore>,
@@ -874,7 +876,7 @@ impl InstanceFactory {
       let label = match spec.plugin_pre.world() {
         #[cfg(feature = "wasi-http")]
         super::WasmComponentWorld::WasiHttpProxy => "WASI HTTP proxy instantiation",
-        #[cfg(feature = "wasi-cloud")]
+        #[cfg(feature = "wasi-messaging")]
         super::WasmComponentWorld::WasiMessagingHandler => "WASI messaging handler instantiation",
         _ => "WASI CLI command instantiation",
       };

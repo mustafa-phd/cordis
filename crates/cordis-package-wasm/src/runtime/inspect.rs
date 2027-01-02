@@ -246,7 +246,7 @@ pub fn inspect_wasm_component(path: Option<&Path>, bytes: &[u8], check_link: boo
   Ok(WasmComponentInspection { size_bytes: bytes.len(), digest, world, worlds, imports, exports, inferred_capabilities, link_check })
 }
 
-#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-messaging"))]
 pub(super) fn find_exported_handle_fn(engine: &wasmtime::Engine, component: &WasmComponent, matches_iface: fn(&str) -> bool) -> Option<(String, wasmtime::component::ComponentExportIndex)> {
   component.component_type().exports(engine).find_map(|(name, _)| {
     if !matches_iface(name) {
@@ -258,12 +258,12 @@ pub(super) fn find_exported_handle_fn(engine: &wasmtime::Engine, component: &Was
   })
 }
 
-#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-messaging"))]
 pub(super) struct IncomingHandler<Params, Results> {
   handle: wasmtime::component::TypedFunc<Params, Results>,
 }
 
-#[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+#[cfg(any(feature = "wasi-http", feature = "wasi-messaging"))]
 impl<Params, Results> IncomingHandler<Params, Results>
 where
   Params: wasmtime::component::ComponentNamedList + wasmtime::component::Lower + Send + Sync,

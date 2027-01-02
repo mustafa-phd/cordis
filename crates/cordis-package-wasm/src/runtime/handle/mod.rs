@@ -435,7 +435,7 @@ impl WasmPluginHandle {
       WasmComponentWorld::CordisPlugin => "cordis:plugin/guest@1.0.0",
       #[cfg(feature = "wasi-http")]
       WasmComponentWorld::WasiHttpProxy => "wasi:http/incoming-handler@0.2.0",
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(feature = "wasi-messaging")]
       WasmComponentWorld::WasiMessagingHandler => "wasi:messaging/incoming-handler@0.2.0-draft",
       WasmComponentWorld::WasiCliCommand => "wasi:cli/run@0.2.x",
     };
@@ -553,7 +553,7 @@ impl WasmPluginHandle {
     }
     Ok(())
   }
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub async fn handle_wasi_messaging_message(&self, message: crate::stores::BrokerMessage) -> Result<Vec<crate::stores::BrokerMessage>, WasmHostError> {
     let (stage, label_str) = (WasmLifecycleStage::Call, "wasi:messaging/incoming-handler.handle");
     let max = self.host.factory.spec.limits.max_payload_bytes;

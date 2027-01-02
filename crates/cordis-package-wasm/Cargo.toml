@@ -8,12 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["host", "wasi-http", "wasi-cloud"]
+default = ["host", "wasi-http", "wasi-cloud", "wasi-messaging"]
 std = []
 ssr = ["dep:cordis-ssr"]
 safe-open = ["dep:cordis-fs", "cordis-fs/local"]
 wasi-http = ["host"]
 wasi-cloud = ["host", "dep:serde_json"]
+wasi-messaging = ["wasi-cloud"]
 bridges = ["host"]
 bridge-server = ["bridges", "dep:cordis-server"]
 bridge-http = ["bridges"]

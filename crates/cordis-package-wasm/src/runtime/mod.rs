@@ -77,7 +77,7 @@ pub(crate) mod trace;
 mod wasi_cloud;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud_blob;
-#[cfg(feature = "wasi-cloud")]
+#[cfg(feature = "wasi-messaging")]
 mod wasi_cloud_messaging;
 #[cfg(feature = "wasi-cloud")]
 mod wasi_cloud_secrets;
@@ -100,7 +100,7 @@ pub enum WasmComponentWorld {
   CordisPlugin,
   #[cfg(feature = "wasi-http")]
   WasiHttpProxy,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   WasiMessagingHandler,
   WasiCliCommand,
 }

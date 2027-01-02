@@ -3494,3 +3494,530 @@ async fn composed_state_digest_tracks_dep_policy_changes_while_reusing_bytecode_
     loader_b.compile(WasmSource::bytes("root", root_wasm), CompileOptions::new().with_skip_if_digest(Some(c2.composition_state_digest()))).await.expect("skip check with matching state digest");
   assert!(skipped.is_none(), "unchanged root + dep policy must skip recompilation");
 }
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn composed_call_failure_after_unwrap_drops_owned_and_borrowed_resources() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{SecretValue, SecretsBackend, SecretsError, SecretsFuture, SecretsStore, WasmCapabilitySet, WasmComponentDependency, WasmRpcCallerContext, WasmSource};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct DtorCounter(AtomicUsize);
+  impl SecretsBackend for DtorCounter {
+    fn get<'a>(&'a self, _caller: &'a WasmRpcCallerContext, key: &'a str, _field: Option<&'a str>) -> SecretsFuture<'a, SecretValue> {
+      if key == "dtor" {
+        self.0.fetch_add(1, Ordering::AcqRel);
+      }
+      Box::pin(async { Err(SecretsError::NotFound) })
+    }
+  }
+
+  // Owner dep (slot 0) exports `counter` whose dtor increments DtorCounter.
+  let owner_wasm = wat::parse_str(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (component $iface
+        (import "sec" (instance $sec
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (alias export $sec "get" (func $sec-get))
+        (core module $impl
+          (memory (export "memory") 1)
+          (data (i32.const 512) "dtor")
+          (global $next (mut i32) (i32.const 1))
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+          (func (export "ctor") (param $init i32) (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (local.get $id)
+          )
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        (core func $c-get (canon lower (func $sec-get) (memory $mem) (realloc $realloc)))
+        (core module $dtor_mod
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (func (export "dtor") (param $rep i32)
+            (call $get (i32.const 512) (i32.const 4) (i32.const 768))
+          )
+        )
+        (core instance $dm (instantiate $dtor_mod (with "s" (instance (export "get" (func $c-get))))))
+        (alias core export $dm "dtor" (core func $dtor))
+        (type $counter (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $counter))
+        (core module $shim
+          (import "i" "ctor" (func $c (param i32) (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (func (export "ctor") (param i32) (result i32) (call $new (call $c (local.get 0))))
+        )
+        (core instance $s (instantiate $shim (with "i" (instance $i)) (with "r" (instance (export "new" (func $new))))))
+        (export $c_exp "counter" (type $counter))
+        (func $f_ctor (param "init" u32) (result (own $c_exp)) (canon lift (core func $s "ctor")))
+        (export "[constructor]counter" (func $f_ctor))
+      )
+      (instance $exp (instantiate $iface (with "sec" (instance $sec-store))))
+      (export "acme:fail/counter@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse owner dep component");
+
+  // Failing consumer dep (slot 1): imports `counter` and exports:
+  // 1. `consume-bad-realloc(payload, borrow<counter>, own<counter>)` whose realloc returns OOB.
+  // 2. `consume-trap-body(b: borrow<counter>, o: own<counter>)` which traps inside the callee.
+  let consumer_wasm = wat::parse_str(
+    r#"(component
+      (import "acme:fail/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (core module $impl
+        (memory (export "memory") 1)
+        (func (export "realloc_oob") (param i32 i32 i32 i32) (result i32) (i32.const 2147483632))
+        (func (export "consume") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+      )
+      (core instance $i (instantiate $impl))
+      (alias core export $i "memory" (core memory $mem))
+      (alias core export $i "realloc_oob" (core func $realloc_oob))
+      (func $f_consume (param "payload" string) (param "b" (borrow $ctr_ty)) (param "o" (own $ctr_ty)) (result u32)
+        (canon lift (core func $i "consume") (memory $mem) (realloc $realloc_oob))
+      )
+      (instance $exp (export "consume-bad-realloc" (func $f_consume)))
+      (export "acme:fail/consumer@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse consumer dep component");
+
+  // Also test direct owner dep where param 0 is own<counter> (unwrapped via unwrap_composed_resource),
+  // param 1 is borrow<counter>, and param 2 triggers a translation depth-limit failure (depth 33 > MAX_VAL_ESTIMATE_DEPTH=32).
+  let mut deep_type_defs = String::from("(type $d0 u32)\n");
+  for i in 1..=33 {
+    deep_type_defs.push_str(&format!("(type $d{i} (option $d{}))\n", i - 1));
+  }
+  let deep_owner_wat = format!(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (component $iface
+        (import "sec" (instance $sec
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (alias export $sec "get" (func $sec-get))
+        (core module $impl
+          (memory (export "memory") 1)
+          (data (i32.const 512) "dtor")
+          (global $next (mut i32) (i32.const 1))
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+          (func (export "ctor") (param $init i32) (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (local.get $id)
+          )
+          (func (export "consume_deep") (param i32) (result i32) (i32.const 0))
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        (core func $c-get (canon lower (func $sec-get) (memory $mem) (realloc $realloc)))
+        (core module $dtor_mod
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (func (export "dtor") (param $rep i32)
+            (call $get (i32.const 512) (i32.const 4) (i32.const 768))
+          )
+        )
+        (core instance $dm (instantiate $dtor_mod (with "s" (instance (export "get" (func $c-get))))))
+        (alias core export $dm "dtor" (core func $dtor))
+        (type $counter (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $counter))
+        (core module $shim
+          (import "i" "ctor" (func $c (param i32) (result i32)))
+          (import "i" "consume_deep" (func $cd (param i32) (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (func (export "ctor") (param i32) (result i32) (call $new (call $c (local.get 0))))
+          (func (export "consume_deep") (param i32) (result i32) (call $cd (local.get 0)))
+        )
+        (core instance $s (instantiate $shim (with "i" (instance $i)) (with "r" (instance (export "new" (func $new))))))
+        {deep_type_defs}
+        (export $c_exp "counter" (type $counter))
+        (func $f_ctor (param "init" u32) (result (own $c_exp)) (canon lift (core func $s "ctor")))
+        (func $f_deep (param "o" (own $c_exp)) (param "b" (borrow $c_exp)) (param "deep" $d33) (result u32)
+          (canon lift (core func $s "consume_deep") (memory $mem) (realloc $realloc))
+        )
+        (export "[constructor]counter" (func $f_ctor))
+        (export "consume-deep" (func $f_deep))
+      )
+      (instance $exp (instantiate $iface (with "sec" (instance $sec-store))))
+      (export "acme:fail/deep@0.1.0" (instance $exp))
+    )"#
+  );
+  let deep_owner_wasm = wat::parse_str(&deep_owner_wat).expect("parse deep owner dep");
+
+  let mem = mem_mod_wat(1, 4096, r#"(data (i32.const 1024) "boom")"#);
+  let root_wat = format!(
+    r#"(component
+      (import "acme:fail/counter@0.1.0" (instance $ctr
+        (export "counter" (type $counter (sub resource)))
+        (export "[constructor]counter" (func (param "init" u32) (result (own $counter))))
+      ))
+      (alias export $ctr "counter" (type $ctr_ty))
+      (alias export $ctr "[constructor]counter" (func $ctor))
+      (import "acme:fail/consumer@0.1.0" (instance $cons
+        (export "consume-bad-realloc" (func (param "payload" string) (param "b" (borrow $ctr_ty)) (param "o" (own $ctr_ty)) (result u32)))
+      ))
+      (alias export $cons "consume-bad-realloc" (func $consume))
+      (import "acme:fail/deep@0.1.0" (instance $deep_inst
+        {deep_type_defs}
+        (export "counter" (type $dcounter (sub resource)))
+        (export "[constructor]counter" (func (param "init" u32) (result (own $dcounter))))
+        (export "consume-deep" (func (param "o" (own $dcounter)) (param "b" (borrow $dcounter)) (param "deep" $d33) (result u32)))
+      ))
+      (alias export $deep_inst "[constructor]counter" (func $dctor))
+      (alias export $deep_inst "consume-deep" (func $dconsume))
+      {mem}
+      (core func $c_ctor (canon lower (func $ctor)))
+      (core func $c_consume (canon lower (func $consume) (memory $memory) (realloc $realloc)))
+      (core func $c_dctor (canon lower (func $dctor)))
+      (core func $c_dconsume (canon lower (func $dconsume) (memory $memory) (realloc $realloc)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "c" "ctor" (func $ctor (param i32) (result i32)))
+        (import "c" "consume" (func $consume (param i32 i32 i32 i32) (result i32)))
+        (import "d" "ctor" (func $dctor (param i32) (result i32)))
+        (import "d" "consume" (func $dconsume (param i32) (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        ;; method len 4 ("fail") => realloc_oob failing downstream call; len 4 != ("deep_...") => mid-translation failure after unwrap.
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $h1 i32) (local $h2 i32)
+          (if (i32.eq (local.get 3) (i32.const 4))
+            (then
+              (local.set $h1 (call $ctor (i32.const 1)))
+              (local.set $h2 (call $ctor (i32.const 2)))
+              (drop (call $consume (i32.const 1024) (i32.const 4) (local.get $h1) (local.get $h2)))
+            )
+            (else
+              (local.set $h1 (call $dctor (i32.const 1)))
+              (local.set $h2 (call $dctor (i32.const 2)))
+              ;; Memory at 2048 holds: own h2 at +0, borrow h1 at +4, and 33 4-byte-aligned Some(1) discriminants + u32(7) at +140.
+              (i32.store (i32.const 2048) (local.get $h2))
+              (i32.store (i32.const 2052) (local.get $h1))
+              (local.set $h1 (i32.const 0))
+              (loop $fill
+                (i32.store (i32.add (i32.const 2056) (i32.mul (local.get $h1) (i32.const 4))) (i32.const 1))
+                (local.set $h1 (i32.add (local.get $h1) (i32.const 1)))
+                (br_if $fill (i32.lt_u (local.get $h1) (i32.const 33)))
+              )
+              (i32.store (i32.const 2188) (i32.const 7))
+              (drop (call $dconsume (i32.const 2048)))
+            )
+          )
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 0))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "c" (instance (export "ctor" (func $c_ctor)) (export "consume" (func $c_consume))))
+        (with "d" (instance (export "ctor" (func $c_dctor)) (export "consume" (func $c_dconsume))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse bad-realloc root component");
+
+  let counter = Arc::new(DtorCounter(AtomicUsize::new(0)));
+  let secrets = SecretsStore::from_backend(Arc::clone(&counter) as Arc<dyn SecretsBackend>);
+  let owner_dep = WasmComponentDependency::new("owner-dep", owner_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["dtor"]));
+  let consumer_dep = WasmComponentDependency::new("consumer-dep", consumer_wasm).with_capabilities(WasmCapabilitySet::deny_all());
+  let deep_owner_dep = WasmComponentDependency::new("deep-owner-dep", deep_owner_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["dtor"]));
+  let limits = WasmResourceLimits { max_memories: 8, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_secrets_store(secrets).with_allowed_secrets(["dtor"]).with_dependency(owner_dep).with_dependency(consumer_dep).with_dependency(deep_owner_dep);
+  let compiled = loader.compile(WasmSource::bytes("bad-realloc-root", root_wasm), CompileOptions::default()).await.expect("compile").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+
+  // 1. Mid-translation failure after unwrap_composed_resource must drop the unwrapped owned resource (dtor runs)
+  // and clean up the borrowed param without double-dropping it.
+  let err_deep = handle.call_service("s", "deep_fail", Vec::new()).await.expect_err("depth limit must fail composed call");
+  assert!(err_deep.to_string().contains("depth"), "unexpected depth error: {err_deep}");
+  assert_eq!(counter.0.load(Ordering::Acquire), 1, "unwrapped owned resource destructor must run on mid-translation failure without double-dropping borrowed param");
+
+  // 2. Failing downstream call_async (oob realloc) must clean up owned + borrowed params without borrow-leak trap.
+  let err_realloc = handle.call_service("s", "fail", Vec::new()).await.expect_err("oob realloc must fail composed call");
+  assert!(err_realloc.to_string().contains("realloc") || err_realloc.to_string().contains("memory"), "unexpected realloc error: {err_realloc}");
+  assert!(!err_realloc.to_string().contains("borrow handles still remain"), "borrowed params must be cleaned up on failing downstream call: {err_realloc}");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[cfg(feature = "wasi-cloud")]
+#[tokio::test]
+async fn composed_cross_dependency_drop_while_owner_scope_active_does_not_trap() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, OK_UNIT_WAT, mem_mod_wat};
+  use cordis_package_wasm::{SecretValue, SecretsBackend, SecretsError, SecretsFuture, SecretsStore, WasmCapabilitySet, WasmComponentDependency, WasmRpcCallerContext, WasmSource};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  struct ScopedDtorTracker {
+    leaf_dtors: AtomicUsize,
+    mid_dtors: AtomicUsize,
+  }
+  impl SecretsBackend for ScopedDtorTracker {
+    fn get<'a>(&'a self, _caller: &'a WasmRpcCallerContext, key: &'a str, _field: Option<&'a str>) -> SecretsFuture<'a, SecretValue> {
+      match key {
+        "leaf_dtor" => {
+          self.leaf_dtors.fetch_add(1, Ordering::AcqRel);
+        }
+        "mid_dtor" => {
+          self.mid_dtors.fetch_add(1, Ordering::AcqRel);
+        }
+        _ => {}
+      }
+      Box::pin(async { Err(SecretsError::NotFound) })
+    }
+  }
+
+  // Leaf dep (slot 0): exports `leaf-tok` whose dtor accesses secret "leaf_dtor".
+  let leaf_wasm = wat::parse_str(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (component $iface
+        (import "sec" (instance $sec
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (alias export $sec "get" (func $sec-get))
+        (core module $impl
+          (memory (export "memory") 1)
+          (data (i32.const 512) "leaf_dtor")
+          (global $next (mut i32) (i32.const 1))
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+          (func (export "ctor") (result i32)
+            (local $id i32)
+            (local.set $id (global.get $next))
+            (global.set $next (i32.add (local.get $id) (i32.const 1)))
+            (local.get $id)
+          )
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        (core func $c-get (canon lower (func $sec-get) (memory $mem) (realloc $realloc)))
+        (core module $dtor_mod
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (func (export "dtor") (param $rep i32)
+            (call $get (i32.const 512) (i32.const 9) (i32.const 768))
+          )
+        )
+        (core instance $dm (instantiate $dtor_mod (with "s" (instance (export "get" (func $c-get))))))
+        (alias core export $dm "dtor" (core func $dtor))
+        (type $tok (resource (rep i32) (dtor (core func $dtor))))
+        (core func $new (canon resource.new $tok))
+        (core module $shim
+          (import "i" "ctor" (func $c (result i32)))
+          (import "r" "new" (func $new (param i32) (result i32)))
+          (func (export "ctor") (result i32) (call $new (call $c)))
+        )
+        (core instance $s (instantiate $shim (with "i" (instance $i)) (with "r" (instance (export "new" (func $new))))))
+        (export $t_exp "leaf-tok" (type $tok))
+        (func $f_ctor (result (own $t_exp)) (canon lift (core func $s "ctor")))
+        (export "[constructor]leaf-tok" (func $f_ctor))
+      )
+      (instance $exp (instantiate $iface (with "sec" (instance $sec-store))))
+      (export "acme:nested/leaf@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse leaf dep");
+
+  // Mid dep (slot 1): imports `leaf-tok` and exports `holder` whose dtor accesses "mid_dtor" and drops its owned `leaf-tok`,
+  // plus `make-and-drop-leaf` which creates and drops `leaf-tok` while Mid's dep scope is active.
+  let mid_wasm = wat::parse_str(
+    r#"(component
+      (import "wasmcloud:secrets/store@0.1.0-draft" (instance $sec-store
+        (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+        (export "secrets-error" (type $se (eq $se-def)))
+        (export "secret" (type $secret (sub resource)))
+        (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+      ))
+      (import "acme:nested/leaf@0.1.0" (instance $leaf-in
+        (export "leaf-tok" (type $leaf-tok (sub resource)))
+        (export "[constructor]leaf-tok" (func (result (own $leaf-tok))))
+      ))
+      (component $iface
+        (import "sec" (instance $sec
+          (type $se-def (variant (case "upstream" string) (case "io" string) (case "not-found")))
+          (export "secrets-error" (type $se (eq $se-def)))
+          (export "secret" (type $secret (sub resource)))
+          (export "get" (func (param "key" string) (result (result (own $secret) (error $se)))))
+        ))
+        (import "leaf" (instance $leaf
+          (export "leaf-tok" (type $leaf-tok (sub resource)))
+          (export "[constructor]leaf-tok" (func (result (own $leaf-tok))))
+        ))
+        (alias export $leaf "leaf-tok" (type $lt_ty))
+        (alias export $leaf "[constructor]leaf-tok" (func $lt_ctor_f))
+        (alias export $sec "get" (func $sec-get))
+        (core module $impl
+          (memory (export "memory") 1)
+          (data (i32.const 512) "mid_dtor")
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $p) (local.get 3)) (i32.const 7)) (i32.const -8)))
+            (local.get $p)
+          )
+        )
+        (core instance $i (instantiate $impl))
+        (alias core export $i "memory" (core memory $mem))
+        (alias core export $i "realloc" (core func $realloc))
+        (core func $c-get (canon lower (func $sec-get) (memory $mem) (realloc $realloc)))
+        (core func $c-lt-ctor (canon lower (func $lt_ctor_f)))
+        (core func $c-lt-drop (canon resource.drop $lt_ty))
+        (core module $dtor_mod
+          (import "s" "get" (func $get (param i32 i32 i32)))
+          (import "l" "drop" (func $lt_drop (param i32)))
+          (func (export "dtor") (param $leaf_handle i32)
+            (call $get (i32.const 512) (i32.const 8) (i32.const 768))
+            (call $lt_drop (local.get $leaf_handle))
+          )
+        )
+        (core instance $dm (instantiate $dtor_mod
+          (with "s" (instance (export "get" (func $c-get))))
+          (with "l" (instance (export "drop" (func $c-lt-drop))))
+        ))
+        (alias core export $dm "dtor" (core func $dtor))
+        (type $holder (resource (rep i32) (dtor (core func $dtor))))
+        (core func $h_new (canon resource.new $holder))
+        (core module $shim
+          (import "l" "ctor" (func $lt_ctor (result i32)))
+          (import "l" "drop" (func $lt_drop (param i32)))
+          (import "h" "new" (func $h_new (param i32) (result i32)))
+          (func (export "ctor") (result i32) (call $h_new (call $lt_ctor)))
+          (func (export "make_and_drop") (result i32)
+            (call $lt_drop (call $lt_ctor))
+            (i32.const 7)
+          )
+        )
+        (core instance $s (instantiate $shim
+          (with "l" (instance (export "ctor" (func $c-lt-ctor)) (export "drop" (func $c-lt-drop))))
+          (with "h" (instance (export "new" (func $h_new))))
+        ))
+        (export $h_exp "holder" (type $holder))
+        (func $f_ctor (result (own $h_exp)) (canon lift (core func $s "ctor")))
+        (func $f_mad (result u32) (canon lift (core func $s "make_and_drop")))
+        (export "[constructor]holder" (func $f_ctor))
+        (export "make-and-drop-leaf" (func $f_mad))
+      )
+      (instance $exp (instantiate $iface (with "sec" (instance $sec-store)) (with "leaf" (instance $leaf-in))))
+      (export "acme:nested/mid@0.1.0" (instance $exp))
+    )"#,
+  )
+  .expect("parse mid dep");
+
+  let mem = mem_mod_wat(1, 1024, "");
+  let root_wat = format!(
+    r#"(component
+      (import "acme:nested/mid@0.1.0" (instance $mid
+        (export "holder" (type $holder (sub resource)))
+        (export "[constructor]holder" (func (result (own $holder))))
+        (export "make-and-drop-leaf" (func (result u32)))
+      ))
+      (alias export $mid "holder" (type $h_ty))
+      (alias export $mid "[constructor]holder" (func $h_ctor_f))
+      (alias export $mid "make-and-drop-leaf" (func $mad_f))
+      {mem}
+      (core func $c_h_ctor (canon lower (func $h_ctor_f)))
+      (core func $c_h_drop (canon resource.drop $h_ty))
+      (core func $c_mad (canon lower (func $mad_f)))
+      (core module $guest
+        (import "m" "memory" (memory 1))
+        (import "d" "ctor" (func $h_ctor (result i32)))
+        (import "d" "drop" (func $h_drop (param i32)))
+        (import "d" "mad" (func $mad (result i32)))
+        (func (export "apply") (param i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "on-event") (param i32 i32 i32 i32) (result i32) {OK_UNIT_WAT})
+        (func (export "dispose"))
+        (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+          (local $v i32)
+          ;; 1. Create holder (which owns leaf-tok) and drop it -> triggers Mid dtor -> Leaf dtor across active dep scopes.
+          (call $h_drop (call $h_ctor))
+          ;; 2. Create and drop leaf-tok inside active Mid scope.
+          (local.set $v (call $mad))
+          (i32.store (i32.const 256) (local.get $v))
+          (i32.store8 (i32.const 512) (i32.const 0))
+          (i32.store (i32.const 516) (i32.const 256))
+          (i32.store (i32.const 520) (i32.const 4))
+          (i32.const 512)
+        )
+      )
+      (core instance $impl_inst (instantiate $guest
+        (with "m" (instance $mem_inst))
+        (with "d" (instance (export "ctor" (func $c_h_ctor)) (export "drop" (func $c_h_drop)) (export "mad" (func $c_mad))))
+      ))
+      {GUEST_LIFTS_AND_EXPORT_WAT}
+    )"#
+  );
+  let root_wasm = wat::parse_str(&root_wat).expect("parse nested root");
+
+  let tracker = Arc::new(ScopedDtorTracker { leaf_dtors: AtomicUsize::new(0), mid_dtors: AtomicUsize::new(0) });
+  let secrets = SecretsStore::from_backend(Arc::clone(&tracker) as Arc<dyn SecretsBackend>);
+  let leaf_dep = WasmComponentDependency::new("leaf-dep", leaf_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["leaf_dtor"]));
+  let mid_dep = WasmComponentDependency::new("mid-dep", mid_wasm).with_capabilities(WasmCapabilitySet::deny_all().with_allowed_secrets(["mid_dtor"]));
+  let limits = WasmResourceLimits { max_memories: 8, ..WasmResourceLimits::default() };
+  let loader = permissive_loader(limits).with_secrets_store(secrets).with_allowed_secrets(["leaf_dtor", "mid_dtor"]).with_dependency(leaf_dep).with_dependency(mid_dep);
+  let compiled = loader.compile(WasmSource::bytes("nested-root", root_wasm), CompileOptions::default()).await.expect("compile").expect("compiled");
+  let ctx = Context::new();
+  let (fiber, handle, _) = mount_compiled(&ctx, &loader, compiled, Inject::default(), None, WasmPluginConfig::default(), None).await;
+
+  let out = handle.call_service("nested", "run", Vec::new()).await.expect("cross-dep drop must succeed without scope re-entry trap");
+  assert_eq!(out, 7u32.to_le_bytes().to_vec());
+  assert_eq!(tracker.mid_dtors.load(Ordering::Acquire), 1, "Mid holder dtor must run with Mid's capabilities");
+  assert_eq!(tracker.leaf_dtors.load(Ordering::Acquire), 2, "Leaf dtor must run twice (via holder dtor and active Mid drop) with Leaf's capabilities");
+
+  fiber.dispose().await.unwrap();
+}

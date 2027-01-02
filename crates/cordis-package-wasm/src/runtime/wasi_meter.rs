@@ -198,11 +198,34 @@ macro_rules! meter_methods {
       $($tr)::+::$fn(wasi_view!(self.0, $view), this, $($a),*)
     }
   };
+  (@one $($tr:ident)::+, $view:ident, (tcp_prop $wit:literal, $get:ident, $set:ident, $t:ty)) => {
+    meter_methods!(@one $($tr)::+, $view, (tcp_sock charge_socket $wit fn $get() -> SocketResult<$t>));
+    fn $set(&mut self, this: Resource<sockets::tcp::TcpSocket>, value: $t) -> SocketResult<()> {
+      self.charge_socket(concat!("wasi:sockets/tcp.tcp-socket.set-", $wit))?;
+      $($tr)::+::$set(wasi_view!(self.0, $view), this, value)
+    }
+  };
   (@one $($tr:ident)::+, $view:ident, (drop_track $kind:ident $t:ty)) => {
     fn drop(&mut self, this: Resource<$t>) -> wasmtime::Result<()> {
       self.0.wasi_transient_resources.untrack(TransientKind::$kind, this.rep());
       $($tr)::+::drop(wasi_view!(self.0, $view), this)
     }
+  };
+}
+macro_rules! meter_cli_getters {
+  ($($mod:ident, $label:literal, $fn:ident -> $ret:ty;)+) => {
+    $(impl cli::$mod::Host for MeteredWasi<'_> {
+      fn $fn(&mut self) -> wasmtime::Result<$ret> {
+        self.charge(concat!("wasi:cli/", $label))?;
+        cli::$mod::Host::$fn(&mut self.0.cli())
+      }
+    })+
+  };
+}
+macro_rules! meter_empty_drop {
+  ($($mod:ident)::+, $host_res:ident, $view:ident, $res_ty:ident) => {
+    impl $($mod)::+::Host for MeteredWasi<'_> {}
+    meter_methods!($($mod)::+::$host_res, $view; (raw_sync fn drop(r: Resource<$($mod)::+::$res_ty>) -> wasmtime::Result<()>));
   };
 }
 macro_rules! wrap_wasi {
@@ -255,6 +278,20 @@ macro_rules! wrap_wasi {
       if let Err(err) = charge_wasi_store(&mut store, concat!($pfx, ".", $op)) { ready_ret!(Err(err)); }
       Box::new(async move { Ok(($($func)::+(wasi_view!(store.data_mut(), $view), $($a),*).await?,)) })
     })?;)+
+  };
+  (sync_prop $inst:expr, $view:ident, $map:ident, $pfx:literal, $res_wit:literal, $tr:ident, $res_ty:ty; $($op:literal, $get:ident, $set:ident, $t:ty;)+) => {
+    $(
+      $inst.func_wrap(concat!("[method]", $res_wit, ".", $op), |mut store, (this,): (Resource<$res_ty>,)| {
+        charge_wasi_store(&mut store, concat!($pfx, ".", $res_wit, ".", $op))?;
+        let res = $tr::$get(wasi_view!(store.data_mut(), $view), this);
+        $map(store.data_mut(), res)
+      })?;
+      $inst.func_wrap(concat!("[method]", $res_wit, ".set-", $op), |mut store, (this, value): (Resource<$res_ty>, $t)| {
+        charge_wasi_store(&mut store, concat!($pfx, ".", $res_wit, ".set-", $op))?;
+        let res = $tr::$set(wasi_view!(store.data_mut(), $view), this, value);
+        $map(store.data_mut(), res)
+      })?;
+    )+
   };
   (drop_sync $inst:expr, $view:ident, $wit:literal, $res_ty:ty, $kind:ident, $($tr:ident)::+) => {
     $inst.resource($wit, ResourceType::host::<$res_ty>(), |mut store, rep| {
@@ -315,9 +352,14 @@ meter_methods!(random::insecure::Host, random;
 meter_methods!(random::insecure_seed::Host, random;
   (sync_random0 "wasi:random/insecure-seed.insecure-seed" fn insecure_seed() -> wasmtime::Result<(u64, u64)>)
 );
-meter_methods!(cli::stdin::Host, cli; (sync charge "wasi:cli/stdin.get-stdin" fn get_stdin() -> wasmtime::Result<Resource<io::streams::InputStream>>));
-meter_methods!(cli::stdout::Host, cli; (sync charge "wasi:cli/stdout.get-stdout" fn get_stdout() -> wasmtime::Result<Resource<io::streams::OutputStream>>));
-meter_methods!(cli::stderr::Host, cli; (sync charge "wasi:cli/stderr.get-stderr" fn get_stderr() -> wasmtime::Result<Resource<io::streams::OutputStream>>));
+meter_cli_getters!(
+  stdin, "stdin.get-stdin", get_stdin -> Resource<io::streams::InputStream>;
+  stdout, "stdout.get-stdout", get_stdout -> Resource<io::streams::OutputStream>;
+  stderr, "stderr.get-stderr", get_stderr -> Resource<io::streams::OutputStream>;
+  terminal_stdin, "terminal-stdin.get-terminal-stdin", get_terminal_stdin -> Option<Resource<cli::terminal_input::TerminalInput>>;
+  terminal_stdout, "terminal-stdout.get-terminal-stdout", get_terminal_stdout -> Option<Resource<cli::terminal_output::TerminalOutput>>;
+  terminal_stderr, "terminal-stderr.get-terminal-stderr", get_terminal_stderr -> Option<Resource<cli::terminal_output::TerminalOutput>>;
+);
 meter_methods!(cli::environment::Host, cli;
   (sync charge "wasi:cli/environment.get-environment" fn get_environment() -> wasmtime::Result<Vec<(String, String)>>)
   (sync charge "wasi:cli/environment.get-arguments" fn get_arguments() -> wasmtime::Result<Vec<String>>)
@@ -327,19 +369,8 @@ meter_methods!(cli::exit::Host, cli;
   (sync charge "wasi:cli/exit.exit" fn exit(status: Result<(), ()>) -> wasmtime::Result<()>)
   (sync charge "wasi:cli/exit.exit-with-code" fn exit_with_code(status_code: u8) -> wasmtime::Result<()>)
 );
-impl cli::terminal_input::Host for MeteredWasi<'_> {}
-meter_methods!(cli::terminal_input::HostTerminalInput, cli; (raw_sync fn drop(r: Resource<cli::terminal_input::TerminalInput>) -> wasmtime::Result<()>));
-impl cli::terminal_output::Host for MeteredWasi<'_> {}
-meter_methods!(cli::terminal_output::HostTerminalOutput, cli; (raw_sync fn drop(r: Resource<cli::terminal_output::TerminalOutput>) -> wasmtime::Result<()>));
-meter_methods!(cli::terminal_stdin::Host, cli;
-  (sync charge "wasi:cli/terminal-stdin.get-terminal-stdin" fn get_terminal_stdin() -> wasmtime::Result<Option<Resource<cli::terminal_input::TerminalInput>>>)
-);
-meter_methods!(cli::terminal_stdout::Host, cli;
-  (sync charge "wasi:cli/terminal-stdout.get-terminal-stdout" fn get_terminal_stdout() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>)
-);
-meter_methods!(cli::terminal_stderr::Host, cli;
-  (sync charge "wasi:cli/terminal-stderr.get-terminal-stderr" fn get_terminal_stderr() -> wasmtime::Result<Option<Resource<cli::terminal_output::TerminalOutput>>>)
-);
+meter_empty_drop!(cli::terminal_input, HostTerminalInput, cli, TerminalInput);
+meter_empty_drop!(cli::terminal_output, HostTerminalOutput, cli, TerminalOutput);
 meter_methods!(filesystem::preopens::Host, fs;
   (sync charge "wasi:filesystem/preopens.get-directories" fn get_directories() -> wasmtime::Result<Vec<(Resource<filesystem::types::Descriptor>, String)>>)
 );
@@ -394,20 +425,13 @@ impl sockets::tcp::HostTcpSocket for MeteredWasi<'_> {
     (tcp_sock charge "is-listening" fn is_listening() -> wasmtime::Result<bool>)
     (tcp_sock charge "address-family" fn address_family() -> wasmtime::Result<sockets::network::IpAddressFamily>)
     (tcp_sock charge_socket "set-listen-backlog-size" fn set_listen_backlog_size(value: u64) -> SocketResult<()>)
-    (tcp_sock charge_socket "keep-alive-enabled" fn keep_alive_enabled() -> SocketResult<bool>)
-    (tcp_sock charge_socket "set-keep-alive-enabled" fn set_keep_alive_enabled(value: bool) -> SocketResult<()>)
-    (tcp_sock charge_socket "keep-alive-idle-time" fn keep_alive_idle_time() -> SocketResult<u64>)
-    (tcp_sock charge_socket "set-keep-alive-idle-time" fn set_keep_alive_idle_time(value: u64) -> SocketResult<()>)
-    (tcp_sock charge_socket "keep-alive-interval" fn keep_alive_interval() -> SocketResult<u64>)
-    (tcp_sock charge_socket "set-keep-alive-interval" fn set_keep_alive_interval(value: u64) -> SocketResult<()>)
-    (tcp_sock charge_socket "keep-alive-count" fn keep_alive_count() -> SocketResult<u32>)
-    (tcp_sock charge_socket "set-keep-alive-count" fn set_keep_alive_count(value: u32) -> SocketResult<()>)
-    (tcp_sock charge_socket "hop-limit" fn hop_limit() -> SocketResult<u8>)
-    (tcp_sock charge_socket "set-hop-limit" fn set_hop_limit(value: u8) -> SocketResult<()>)
-    (tcp_sock charge_socket "receive-buffer-size" fn receive_buffer_size() -> SocketResult<u64>)
-    (tcp_sock charge_socket "set-receive-buffer-size" fn set_receive_buffer_size(value: u64) -> SocketResult<()>)
-    (tcp_sock charge_socket "send-buffer-size" fn send_buffer_size() -> SocketResult<u64>)
-    (tcp_sock charge_socket "set-send-buffer-size" fn set_send_buffer_size(value: u64) -> SocketResult<()>)
+    (tcp_prop "keep-alive-enabled", keep_alive_enabled, set_keep_alive_enabled, bool)
+    (tcp_prop "keep-alive-idle-time", keep_alive_idle_time, set_keep_alive_idle_time, u64)
+    (tcp_prop "keep-alive-interval", keep_alive_interval, set_keep_alive_interval, u64)
+    (tcp_prop "keep-alive-count", keep_alive_count, set_keep_alive_count, u32)
+    (tcp_prop "hop-limit", hop_limit, set_hop_limit, u8)
+    (tcp_prop "receive-buffer-size", receive_buffer_size, set_receive_buffer_size, u64)
+    (tcp_prop "send-buffer-size", send_buffer_size, set_send_buffer_size, u64)
     (tcp_sock charge_socket "shutdown" fn shutdown(shutdown_type: sockets::tcp::ShutdownType) -> SocketResult<()>)
     (pollable "wasi:sockets/tcp.tcp-socket.subscribe" fn subscribe(this: Resource<sockets::tcp::TcpSocket>))
     (drop_track Tcp sockets::tcp::TcpSocket)
@@ -732,13 +756,12 @@ fn add_borrowed_udp(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()>
     "udp-socket.finish-bind", HostUdpSocket::finish_bind(this: Resource<UdpSocket>);
     "udp-socket.local-address", HostUdpSocket::local_address(this: Resource<UdpSocket>);
     "udp-socket.remote-address", HostUdpSocket::remote_address(this: Resource<UdpSocket>);
-    "udp-socket.unicast-hop-limit", HostUdpSocket::unicast_hop_limit(this: Resource<UdpSocket>);
-    "udp-socket.set-unicast-hop-limit", HostUdpSocket::set_unicast_hop_limit(this: Resource<UdpSocket>, value: u8);
-    "udp-socket.receive-buffer-size", HostUdpSocket::receive_buffer_size(this: Resource<UdpSocket>);
-    "udp-socket.set-receive-buffer-size", HostUdpSocket::set_receive_buffer_size(this: Resource<UdpSocket>, value: u64);
-    "udp-socket.send-buffer-size", HostUdpSocket::send_buffer_size(this: Resource<UdpSocket>);
-    "udp-socket.set-send-buffer-size", HostUdpSocket::set_send_buffer_size(this: Resource<UdpSocket>, value: u64);
     "outgoing-datagram-stream.check-send", HostOutgoingDatagramStream::check_send(this: Resource<OutgoingDatagramStream>);
+  );
+  wrap_wasi!(sync_prop inst, sockets, map_socket_result, "wasi:sockets/udp", "udp-socket", HostUdpSocket, UdpSocket;
+    "unicast-hop-limit", unicast_hop_limit, set_unicast_hop_limit, u8;
+    "receive-buffer-size", receive_buffer_size, set_receive_buffer_size, u64;
+    "send-buffer-size", send_buffer_size, set_send_buffer_size, u64;
   );
   wrap_wasi!(sync_clamp inst, sockets, map_socket_result, "wasi:sockets/udp", |_s| MAX_UDP_DATAGRAMS as u64;
     "incoming-datagram-stream.receive", HostIncomingDatagramStream::receive(this: Resource<IncomingDatagramStream>, max_results: u64) clamp max_results;
