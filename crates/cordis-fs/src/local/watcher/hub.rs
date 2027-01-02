@@ -162,12 +162,21 @@ impl HubWorker {
   }
 
   fn release_sub_watch(&mut self, sub: Subscriber) {
-    let (root, os_rec, using_poll, poll_interval_ms, compare_contents, follow_symlinks, native_mode, confine_root) =
-      (sub.root.clone(), sub.os_recursive(), sub.using_poll, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks, sub.native_mode(), sub.confine_root().map(Path::to_path_buf));
+    let (root, poll_root, os_rec, using_poll, poll_interval_ms, compare_contents, follow_symlinks, native_mode, confine_root) = (
+      sub.root.clone(),
+      sub.poll_root().to_path_buf(),
+      sub.os_recursive(),
+      sub.using_poll,
+      sub.poll_interval_ms,
+      sub.compare_contents,
+      sub.follow_symlinks,
+      sub.native_mode(),
+      sub.confine_root().map(Path::to_path_buf),
+    );
     LocalWatchHub::release_active(sub.hub_epoch, &sub.hub_released);
     drop(sub);
     if using_poll {
-      self.poll_watches.remove(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confine_root.as_deref());
+      self.poll_watches.remove(&poll_root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confine_root.as_deref());
     } else {
       self.remove_os_watch(&root, os_rec, native_mode, confine_root.as_deref());
     }
@@ -227,14 +236,14 @@ impl HubWorker {
       let reg_res = match sub.mode {
         WatchMode::Poll => {
           sub.using_poll = true;
-          self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents, follow, confine_root.as_deref())
+          self.poll_watches.add(sub.poll_root(), os_rec, sub.poll_interval_ms, sub.compare_contents, follow, confine_root.as_deref())
         }
         WatchMode::Native => self.ensure_os_watches(native_mode).and_then(|os| os.add(&sub.root, os_rec, confine_root.as_deref())),
         WatchMode::Auto => match self.ensure_os_watches(native_mode).and_then(|os| os.add(&sub.root, os_rec, confine_root.as_deref())) {
           Ok(()) => Ok(()),
           Err(e) if is_os_watch_limit_err(&e) => {
             sub.using_poll = true;
-            self.poll_watches.add(&sub.root, os_rec, sub.poll_interval_ms, sub.compare_contents, follow, confine_root.as_deref())
+            self.poll_watches.add(sub.poll_root(), os_rec, sub.poll_interval_ms, sub.compare_contents, follow, confine_root.as_deref())
           }
           Err(e) => Err(e),
         },
@@ -379,7 +388,7 @@ impl HubWorker {
     for (id, p) in matched {
       let Some(loc) = self.by_id.get(&id) else { continue };
       let (root, os_rec, idx) = (loc.root.clone(), loc.recursive, loc.idx);
-      let (w, mode, poll_interval_ms, compare_contents, follow_symlinks, confine_root) = {
+      let (w, mode, poll_root, poll_interval_ms, compare_contents, follow_symlinks, confine_root) = {
         let Some(sub) = self.by_root.get(&root).and_then(|b| (if os_rec { &b.recursive } else { &b.direct }).get(idx)) else { continue };
         let Some(w) = sub.alive() else {
           dead.push(id);
@@ -388,10 +397,10 @@ impl HubWorker {
         if sub.using_poll || sub.native_mode() != native_mode {
           continue;
         }
-        (w, sub.mode, sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks, sub.confine_root().map(Path::to_path_buf))
+        (w, sub.mode, sub.poll_root().to_path_buf(), sub.poll_interval_ms, sub.compare_contents, sub.follow_symlinks, sub.confine_root().map(Path::to_path_buf))
       };
       if mode == WatchMode::Auto {
-        match self.poll_watches.add(&root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confine_root.as_deref()) {
+        match self.poll_watches.add(&poll_root, os_rec, poll_interval_ms, compare_contents, follow_symlinks, confine_root.as_deref()) {
           Ok(()) => {
             if let Some(sub) = self.by_root.get_mut(&root).and_then(|b| b.vec_mut(os_rec).get_mut(idx)) {
               sub.using_poll = true;

@@ -458,6 +458,18 @@ impl Subscriber {
   fn confine_root(&self) -> Option<&Path> {
     self.conf.as_ref().map(ConfinedRoot::canon_root)
   }
+  fn poll_root(&self) -> &Path {
+    if self.is_file
+      && let Some(target) = self.target_file.as_deref()
+      && let Some(conf) = self.confine_root()
+      && conf.parent() == Some(self.root.as_path())
+      && conf.file_name() == Some(target)
+    {
+      conf
+    } else {
+      &self.root
+    }
+  }
   fn native_mode(&self) -> NativeMode {
     if !self.follow_symlinks {
       NativeMode::NoFollow

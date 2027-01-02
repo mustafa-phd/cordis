@@ -82,7 +82,8 @@ enum ScanFrame {
 fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> FastHashMap<PathBuf, ConfinedPathData> {
   let mut out = FastHashMap::default();
   let Ok(root_cap) = open_dir_nofollow(confine_root) else {
-    if let Ok(file) = open_file_nofollow(confine_root, SafeOpenOptions::read_only())
+    if root == confine_root
+      && let Ok(file) = open_file_nofollow(confine_root, SafeOpenOptions::read_only())
       && let Ok(meta) = file.metadata()
       && meta.is_file()
     {
@@ -232,14 +233,28 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
 }
 
 fn check_confined_poll_root(root: &Path, confine_root: &Path) -> notify::Result<()> {
-  if let Ok(root_cap) = open_dir_nofollow(confine_root) {
-    if resolve_confined_in_cap(&root_cap, confine_root, root).is_some() {
-      return Ok(());
+  match open_dir_nofollow(confine_root) {
+    Ok(root_cap) => {
+      if resolve_confined_in_cap(&root_cap, confine_root, root).is_some_and(|(_, meta)| meta.is_dir() || meta.is_file()) {
+        return Ok(());
+      }
+      Err(notify::Error::new(notify::ErrorKind::PathNotFound))
     }
-  } else if std::fs::symlink_metadata(confine_root).is_ok_and(|m| !m.file_type().is_symlink()) {
-    return Ok(());
+    Err(dir_err) => {
+      if root == confine_root {
+        match open_file_nofollow(confine_root, SafeOpenOptions::read_only()) {
+          Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => return Ok(()),
+          Err(file_err) if file_err.kind() == std::io::ErrorKind::PermissionDenied => return Err(notify::Error::io(file_err)),
+          _ => {}
+        }
+      }
+      let err = match dir_err.kind() {
+        std::io::ErrorKind::PermissionDenied => notify::Error::io(dir_err),
+        _ => notify::Error::new(notify::ErrorKind::PathNotFound),
+      };
+      Err(err)
+    }
   }
-  Err(notify::Error::new(notify::ErrorKind::PathNotFound))
 }
 
 pub(super) struct ConfinedPollSlot {
