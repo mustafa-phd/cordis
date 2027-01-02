@@ -1,4 +1,4 @@
-use crate::headers::{HttpHeaders, is_valid_http_field_value, is_valid_http_token};
+use crate::headers::{HttpHeaders, is_valid_http_token};
 use ntex::util::{BytePages, BytesMut as NtexBytesMut};
 use ntex_httparse::{self as httparse, HeadersStatus, Status};
 use std::mem::MaybeUninit;
@@ -107,6 +107,11 @@ pub(super) struct ParsedResponseHead<'a> {
   pub(super) headers: Option<HttpHeaders>,
 }
 
+#[inline]
+pub(super) fn is_valid_http_field_value_bytes(bytes: &[u8]) -> bool {
+  bytes.iter().all(|&b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
 fn scan_headers_framing(
   buf: &[u8], start: usize, max_headers: usize, forbid_body: bool, check_te: bool, detect_header: Option<&[u8]>, mut collect_headers: Option<&mut HttpHeaders>,
 ) -> Result<Status<(usize, H1Framing, bool)>, HeadParseError> {
@@ -122,11 +127,13 @@ fn scan_headers_framing(
       let name = &slice[h.name.start..h.name.end];
       let value = &slice[h.value.start..h.value.end];
       if let Some(out) = collect_headers.as_deref_mut()
-        && let (Ok(k), Ok(v)) = (std::str::from_utf8(name), std::str::from_utf8(trim_ows(value)))
+        && let Ok(k) = std::str::from_utf8(name)
         && is_valid_http_token(k)
-        && is_valid_http_field_value(v)
       {
-        out.append_str(k, v);
+        let trimmed = trim_ows(value);
+        if is_valid_http_field_value_bytes(trimmed) {
+          out.append_bytes(k, trimmed);
+        }
       }
       if name.eq_ignore_ascii_case(b"content-length") {
         ensure!(!forbid_body, HeadParseError::Framing(FramingError::ForbiddenContentLength));
@@ -194,6 +201,28 @@ pub(super) fn parse_h1_response_head<'a>(
 pub(super) fn move_read_bytes(src: NtexBytesMut, dst: &mut NtexBytesMut) {
   bail_if!(src.is_empty());
   if dst.is_empty() { *dst = src } else { dst.extend_from_slice(&src) }
+}
+
+#[inline]
+pub(super) fn drain_read_passthrough(cursor: &mut CursorBuf, src_opt: &mut Option<NtexBytesMut>, dst: &mut NtexBytesMut) {
+  if !cursor.is_empty() {
+    dst.extend_from_slice(cursor.as_slice());
+    cursor.clear();
+  }
+  if let Some(src) = src_opt.take().filter(|b| !b.is_empty()) {
+    move_read_bytes(src, dst);
+  }
+}
+
+#[inline]
+pub(super) fn drain_write_passthrough(cursor: &mut CursorBuf, src: &mut BytePages, dst: &mut BytePages) {
+  if !cursor.is_empty() {
+    dst.extend_from_slice(cursor.as_slice());
+    cursor.clear();
+  }
+  if !src.is_empty() {
+    src.move_to(dst);
+  }
 }
 
 pub(super) trait WireDst {

@@ -1,13 +1,13 @@
 use super::super::FetchInit;
 use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, SocksProxyConnector, TlsArg};
-use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
+use super::super::trailer_wire::{ExpectContinueGate, InfoHookDispatch, PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
 use super::connect::{ClientTrailerHooks, ConnectTimingMap, ConnectTimingStore, HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
 use crate::AsciiStr;
 use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
-use crate::settings::{HttpVersionPolicy, InformationalHook, TcpKeepaliveConfig};
+use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use cordis_core::{FastBuildHasher, FastMap, LruCache};
 use ntex::client::{Client, ClientConfig};
 use ntex::io::IoConfig;
@@ -20,7 +20,7 @@ use std::{
 const AUTHORITY_TARGET_CAP: usize = 4096;
 #[cfg(feature = "tls")]
 const TLS_INFO_CACHE_CAP: usize = 256;
-pub(super) type PooledClient = (Client, Option<TlsInfoStore>, Option<ConnectTimingStore>);
+pub(super) type PooledClient = (Client, Option<TlsInfoStore>, Option<ConnectTimingStore>, Option<InfoHookDispatch>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(in crate::transport) struct TcpSocketOptions {
@@ -58,6 +58,7 @@ pub(super) struct PoolKeyBase {
   pub(super) no_keep_alive: bool,
   pub(super) capture_trailers: bool,
   pub(super) capture_timing: bool,
+  pub(super) has_on_informational: bool,
   pub(super) idle_secs: u16,
   pub(super) max_idle_per_host: usize,
   pub(super) block_private_ips: bool,
@@ -381,8 +382,10 @@ impl WorkerEnv {
     (pair.0, ActiveDns::Custom(pair.1))
   }
 }
+#[allow(clippy::too_many_arguments)]
 fn build_client_for_key(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, upgrade_io: Option<UpgradeIoSlot>,
+  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>,
+  expect_gate: Option<ExpectContinueGate>, upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
   let PoolKeyBase {
     capture_tls_info,
@@ -428,7 +431,7 @@ fn build_client_for_key(
     sc.build()
   };
   let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, lb, ph, tls, tcp_opts);
-  let trailers = ClientTrailerHooks { registry: env.trailer_registry.clone(), req_trailers, on_informational, upgrade_io, capture_trailers };
+  let trailers = ClientTrailerHooks { registry: env.trailer_registry.clone(), req_trailers, info_dispatch: info_dispatch.clone(), expect_gate, upgrade_io, capture_trailers };
   let new_tls_store = || -> Option<TlsInfoStore> {
     #[cfg(feature = "tls")]
     {
@@ -458,17 +461,28 @@ fn build_client_for_key(
         ),
         store,
         tstore,
+        info_dispatch,
       )
     }
     (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
       let conn = SocksProxyConnector { base: pbase(p, false, pa), proxy: p.clone() };
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()), store, tstore)
+      (
+        build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
+        store,
+        tstore,
+        info_dispatch,
+      )
     }
     (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
       let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), proxy: p.clone() };
       let (store, tstore) = (new_tls_store(), new_timing_store());
-      (build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()), store, tstore)
+      (
+        build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
+        store,
+        tstore,
+        info_dispatch,
+      )
     }
     (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
       let tstore = new_timing_store();
@@ -486,6 +500,7 @@ fn build_client_for_key(
         ),
         None,
         tstore,
+        info_dispatch,
       )
     }
     _ => {
@@ -504,19 +519,23 @@ fn build_client_for_key(
         ),
         store,
         tstore,
+        info_dispatch,
       )
     }
   }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_dedicated_client(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, upgrade_io: Option<UpgradeIoSlot>,
+  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>,
+  expect_gate: Option<ExpectContinueGate>, upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
-  build_client_for_key(env, init, key, tls, req_trailers, on_informational, upgrade_io)
+  build_client_for_key(env, init, key, tls, req_trailers, info_dispatch, expect_gate, upgrade_io)
 }
 pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
   pool.get(key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
-    let client = build_client_for_key(env, init, key, tls, None, None, None);
+    let info_dispatch = key.base.has_on_informational.then(InfoHookDispatch::default);
+    let client = build_client_for_key(env, init, key, tls, None, info_dispatch, None, None);
     (pool.insert((*key).to_owned(), client.clone()), client).1
   })
 }

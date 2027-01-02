@@ -52,6 +52,8 @@ pub struct FetchInit {
   pub tcp_keepalive: Option<TcpKeepaliveConfig>,
   pub capture_trailers: Option<bool>,
   pub capture_timing: Option<bool>,
+  pub expect_continue: Option<bool>,
+  pub expect_continue_timeout: Option<u64>,
   pub dns_resolver: Option<SharedDnsResolver>,
   pub on_informational: Option<InformationalHook>,
 }

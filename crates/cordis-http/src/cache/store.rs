@@ -39,21 +39,7 @@ pub type CacheFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 #[inline]
 pub(super) fn normalize_cache_url(raw: &str) -> Cow<'_, str> {
   let base = memchr::memchr(b'#', raw.as_bytes()).map_or(raw, |h| &raw[..h]);
-  if memchr::memchr(b'@', base.as_bytes()).is_none() {
-    return Cow::Borrowed(base);
-  }
-  if let Some(scheme_end) = base.find("://") {
-    let after_scheme = scheme_end + 3;
-    let rest = &base[after_scheme..];
-    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    if let Some(at) = rest[..auth_end].rfind('@') {
-      let mut out = String::with_capacity(base.len() - at - 1);
-      out.push_str(&base[..after_scheme]);
-      out.push_str(&rest[at + 1..]);
-      return Cow::Owned(out);
-    }
-  }
-  Cow::Borrowed(base)
+  crate::url::strip_raw_url_userinfo(base)
 }
 
 fn normalize_cache_url_owned(mut raw: String) -> String {
@@ -373,34 +359,52 @@ impl MemoryCacheShard {
   fn put(&mut self, method: &str, url: &str, entry: CachedResponse, resp_cc: CacheControl) {
     let size_bytes = entry.estimated_bytes();
     bail_if!(self.max_entries == 0 || self.max_bytes == 0 || size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes);
-    // Evict any existing slots for the same (url, method) whose Vary header set is superseded (or all on Vary: *).
+    // Single initial lookup on `url_index` to scan incompatible variants, matching variant, and per-key cap.
     let is_vary_star = entry.vary.iter().any(|(k, _)| k.trim_ascii() == "*");
     let mut incompatible = Vec::new();
-    if let Some(slots) = self.url_index.get(url) {
+    let mut existing_idx = None;
+    let mut first_same_method = None;
+    let mut same_method_count = 0usize;
+    let mut url_arc = None;
+    if let Some((k, slots)) = self.url_index.get_key_value(url) {
+      url_arc = Some(Arc::clone(k));
       for &idx in slots {
-        if let Some(se) = &self.nodes[idx as usize].slot
-          && se.method.as_ref() == method
-          && (is_vary_star || !same_vary_header_names(&se.entry.vary, &entry.vary))
-        {
-          incompatible.push(idx);
+        let Some(se) = &self.nodes[idx as usize].slot else { continue };
+        if se.method.as_ref() != method {
+          continue;
         }
+        if is_vary_star || !same_vary_header_names(&se.entry.vary, &entry.vary) {
+          incompatible.push(idx);
+          continue;
+        }
+        if existing_idx.is_none() && se.entry.vary == entry.vary && credential_fingerprints_match(se.entry.credential_fingerprint, entry.credential_fingerprint) {
+          existing_idx = Some(idx);
+        }
+        if first_same_method.is_none() {
+          first_same_method = Some(idx);
+        }
+        same_method_count += 1;
       }
     }
-    for idx in incompatible {
-      if let Some(removed) = self.remove_node(idx) {
-        self.detach_from_index(&removed.url, idx);
+    if !incompatible.is_empty() {
+      let mut drop_key = false;
+      if let Some(slots) = self.url_index.get_mut(url) {
+        for &idx in &incompatible {
+          if let Some(pos) = slots.iter().position(|&s| s == idx) {
+            slots.remove(pos);
+          }
+        }
+        drop_key = slots.is_empty();
+      }
+      if drop_key {
+        self.url_index.remove(url);
+      }
+      for idx in incompatible {
+        let _ = self.remove_node(idx);
       }
     }
     bail_if!(is_vary_star);
     // Replace existing matching variant in-place if present
-    let existing_idx = self.url_index.get(url).and_then(|slots| {
-      slots.iter().copied().find(|&idx| {
-        self.nodes[idx as usize]
-          .slot
-          .as_ref()
-          .is_some_and(|se| se.method.as_ref() == method && se.entry.vary == entry.vary && credential_fingerprints_match(se.entry.credential_fingerprint, entry.credential_fingerprint))
-      })
-    });
     if let Some(idx) = existing_idx {
       let old_bytes = self.nodes[idx as usize].slot.as_ref().map_or(0, |se| se.size_bytes);
       self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
@@ -425,20 +429,8 @@ impl MemoryCacheShard {
       return;
     }
     // Enforce per-key variant cap by evicting the oldest variant slot for this (url, method)
-    let evict_idx = self.url_index.get(url).and_then(|slots| {
-      let mut first = None;
-      let mut count = 0usize;
-      for &idx in slots {
-        if self.nodes[idx as usize].slot.as_ref().is_some_and(|se| se.method.as_ref() == method) {
-          if first.is_none() {
-            first = Some(idx);
-          }
-          count += 1;
-        }
-      }
-      (count >= self.max_variants_per_key).then_some(first).flatten()
-    });
-    if let Some(evict_idx) = evict_idx
+    if same_method_count >= self.max_variants_per_key
+      && let Some(evict_idx) = first_same_method
       && let Some(removed) = self.remove_node(evict_idx)
     {
       self.detach_from_index(&removed.url, evict_idx);
@@ -449,7 +441,7 @@ impl MemoryCacheShard {
         break;
       }
     }
-    let url_arc = self.url_index.get_key_value(url).map(|(k, _)| Arc::clone(k)).unwrap_or_else(|| Arc::<str>::from(url));
+    let url_arc = url_arc.unwrap_or_else(|| Arc::<str>::from(url));
     let slab_entry = SlabEntry { url: Arc::clone(&url_arc), method: method_cow(method), entry: Arc::new(entry), resp_cc, size_bytes };
     let idx = if self.free_head != NIL {
       let i = self.free_head;

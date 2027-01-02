@@ -45,6 +45,17 @@ fn finish_fallback_timing(start: FallbackTimingStart) -> HttpTiming {
 fn finish_fallback_timing((): FallbackTimingStart) -> HttpTiming {
   HttpTiming::default()
 }
+
+#[inline]
+fn attach_fallback_timing(resp: HttpResponse, start: Option<FallbackTimingStart>) -> HttpResponse {
+  if let Some(s) = start
+    && resp.timing().is_none()
+  {
+    resp.with_timing(finish_fallback_timing(s))
+  } else {
+    resp
+  }
+}
 fn normalize_method(mut s: String) -> Cow<'static, str> {
   let t = s.trim();
   for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT"] {
@@ -203,8 +214,15 @@ impl<'a> HopCtx<'a> {
       (self.eff(|c| c.block_private_ips).unwrap_or(false), self.eff(|c| c.allow_loopback).unwrap_or(false), self.eff(|c| c.http_version).unwrap_or_default());
     (init.http2_initial_stream_window_size, init.http2_initial_connection_window_size, init.http2_max_frame_size, init.http2_keep_alive_interval) =
       (self.eff(|c| c.http2_initial_stream_window_size), self.eff(|c| c.http2_initial_connection_window_size), self.eff(|c| c.http2_max_frame_size), self.eff(|c| c.http2_keep_alive_interval));
-    (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers, init.capture_timing) =
-      (self.eff(|c| c.local_address), self.eff(|c| c.tcp_nodelay), self.eff(|c| c.tcp_keepalive), self.eff(|c| c.capture_trailers), self.eff(|c| c.capture_timing));
+    (init.local_address, init.tcp_nodelay, init.tcp_keepalive, init.capture_trailers, init.capture_timing, init.expect_continue, init.expect_continue_timeout) = (
+      self.eff(|c| c.local_address),
+      self.eff(|c| c.tcp_nodelay),
+      self.eff(|c| c.tcp_keepalive),
+      self.eff(|c| c.capture_trailers),
+      self.eff(|c| c.capture_timing),
+      self.eff(|c| c.expect_continue),
+      self.eff(|c| c.expect_continue_timeout),
+    );
     init.dns_resolver = self.ov.and_then(|c| c.dns_resolver.clone()).or_else(|| self.base.config.dns_resolver.clone());
     init.on_informational = self.on_informational.cloned().or_else(|| self.ov.and_then(|c| c.on_informational.clone())).or_else(|| self.base.config.on_informational.clone());
     init
@@ -450,8 +468,10 @@ impl Http {
       return self.run_fetch_hops(Cow::Owned(target), init, hop_ctx, header_replay, None).await;
     }
     let cache_tx = if has_cache && let Some(store) = cache_store {
+      let cache_timing_start = hop_ctx.eff(|c| c.capture_timing).unwrap_or(false).then(fallback_timing_start);
       match cache::begin_request(store, &base_compiled.cache_config, cache_mode, method.clone(), &target, &mut base_headers, &mut header_replay).await? {
         CacheLookup::Hit(resp) => {
+          let resp = attach_fallback_timing(resp, cache_timing_start);
           let (max_body, max_body_is_default) = hop_ctx.max_body_spec();
           return hop_ctx.finalize(resp, method, Some(Cow::Borrowed(&target)), max_body, max_body_is_default);
         }
@@ -561,20 +581,14 @@ impl Http {
       match cur_url.scheme() {
         "data" => {
           let timing_start = init.capture_timing.unwrap_or(false).then(fallback_timing_start);
-          let mut resp = crate::local::fetch_data_url(cur_url.as_ref(), init.method, max_body)?;
-          if let Some(start) = timing_start {
-            resp = resp.with_timing(finish_fallback_timing(start));
-          }
+          let mut resp = attach_fallback_timing(crate::local::fetch_data_url(cur_url.as_ref(), init.method, max_body)?, timing_start);
           resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
           return Ok(resp);
         }
         "file" => {
           let timing_start = init.capture_timing.unwrap_or(false).then(fallback_timing_start);
           let root = hop_ctx.file_root().ok_or_else(|| HttpError::config_error("unsupported URL scheme 'file'"))?;
-          let mut resp = crate::local::fetch_file_url(cur_url.as_ref(), init.method, root, max_body).await?;
-          if let Some(start) = timing_start {
-            resp = resp.with_timing(finish_fallback_timing(start));
-          }
+          let mut resp = attach_fallback_timing(crate::local::fetch_file_url(cur_url.as_ref(), init.method, root, max_body).await?, timing_start);
           resp.body.set_max_body_bytes_with_source(max_body, max_body_is_default);
           return Ok(resp);
         }
@@ -601,26 +615,12 @@ impl Http {
         ntex_t.fetch_with_replay(req_url, hop_init, header_replay.clone()).await?
       } else {
         let timing_start = capture_timing.then(fallback_timing_start);
-        let resp = self.shared.transport.fetch(req_url, hop_init).await?;
-        if let Some(start) = timing_start
-          && resp.timing().is_none()
-        {
-          resp.with_timing(finish_fallback_timing(start))
-        } else {
-          resp
-        }
+        attach_fallback_timing(self.shared.transport.fetch(req_url, hop_init).await?, timing_start)
       };
       #[cfg(target_arch = "wasm32")]
       let resp = {
         let timing_start = capture_timing.then(fallback_timing_start);
-        let resp = self.shared.transport.fetch(req_url, hop_init).await?;
-        if let Some(start) = timing_start
-          && resp.timing().is_none()
-        {
-          resp.with_timing(finish_fallback_timing(start))
-        } else {
-          resp
-        }
+        attach_fallback_timing(self.shared.transport.fetch(req_url, hop_init).await?, timing_start)
       };
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
         let redir_url = match saved_url {
@@ -733,7 +733,7 @@ impl RequestBuilder<'_> {
       block_private_ips: bool, allow_loopback: bool, https_only: bool, http_version: HttpVersionPolicy,
       http2_initial_stream_window_size: u32, http2_initial_connection_window_size: u32, http2_max_frame_size: u32, http2_keep_alive_interval: u64, http2_keep_alive_interval_duration: Duration,
       unix_socket: impl Into<String>, file_root: impl Into<String>, allow_data_urls: bool,
-      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, dns_resolver: Arc<dyn DnsResolver>,
+      local_address: IpAddr, tcp_nodelay: bool, tcp_keepalive: TcpKeepaliveConfig, capture_trailers: bool, capture_timing: bool, expect_continue: bool, expect_continue_timeout: u64, expect_continue_timeout_duration: Duration, dns_resolver: Arc<dyn DnsResolver>,
       cache: CacheConfig, cache_store: Arc<dyn HttpCacheStore>, cache_mode: CacheMode,
       signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, on_redirect: RedirectHook, on_informational: InformationalHook, multipart: crate::multipart::Form
     ];

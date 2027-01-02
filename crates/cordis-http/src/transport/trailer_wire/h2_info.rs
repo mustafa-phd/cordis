@@ -1,9 +1,9 @@
-use super::{framing::MAX_HEAD_BYTES, framing::parse_h2_frame_header, status_text_for_1xx};
-use crate::{
-  body::HttpVersion,
-  headers::HttpHeaders,
-  settings::{InformationalHook, InformationalResponse},
+use super::{
+  ExpectContinueGate, InfoHookDispatch,
+  framing::{MAX_HEAD_BYTES, parse_h2_frame_header},
+  status_text_for_1xx,
 };
+use crate::{body::HttpVersion, headers::HttpHeaders, settings::InformationalResponse};
 use std::{collections::VecDeque, sync::OnceLock};
 
 const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
@@ -128,26 +128,39 @@ fn decode_int(src: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
   }
 }
 
-fn decode_string(src: &[u8], pos: &mut usize) -> Option<String> {
+fn decode_bytes(src: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
   let first = *src.get(*pos)?;
   let huffman = (first & 0x80) != 0;
   let len = decode_int(src, pos, 7)?;
   let end = pos.checked_add(len)?;
   let raw = src.get(*pos..end)?;
   *pos = end;
-  let bytes = if huffman { decode_huffman(raw)? } else { raw.to_vec() };
-  String::from_utf8(bytes).ok()
+  if huffman { decode_huffman(raw) } else { Some(raw.to_vec()) }
+}
+
+fn decode_name(src: &[u8], pos: &mut usize) -> Option<String> {
+  String::from_utf8(decode_bytes(src, pos)?).ok()
 }
 
 struct HpackDecoder {
-  dynamic: VecDeque<(String, String)>,
+  dynamic: VecDeque<(String, Vec<u8>)>,
   size: usize,
   max_size: usize,
+  settings_max_size: usize,
 }
 
 impl HpackDecoder {
   fn new() -> Self {
-    Self { dynamic: VecDeque::new(), size: 0, max_size: DEFAULT_DYNAMIC_TABLE_SIZE }
+    Self { dynamic: VecDeque::new(), size: 0, max_size: DEFAULT_DYNAMIC_TABLE_SIZE, settings_max_size: MAX_DYNAMIC_TABLE_SIZE }
+  }
+
+  fn apply_settings_table_size(&mut self, new_limit: usize) {
+    let clamped = new_limit.min(MAX_DYNAMIC_TABLE_SIZE);
+    self.settings_max_size = clamped;
+    if self.max_size > clamped {
+      self.max_size = clamped;
+      self.evict(clamped);
+    }
   }
 
   fn evict(&mut self, target_size: usize) {
@@ -160,7 +173,7 @@ impl HpackDecoder {
     }
   }
 
-  fn insert(&mut self, name: String, value: String) {
+  fn insert(&mut self, name: String, value: Vec<u8>) {
     let entry_size = name.len().saturating_add(value.len()).saturating_add(32);
     if entry_size > self.max_size {
       self.dynamic.clear();
@@ -172,19 +185,20 @@ impl HpackDecoder {
     self.dynamic.push_front((name, value));
   }
 
-  fn get(&self, idx: usize) -> Option<(&str, &str)> {
+  fn get(&self, idx: usize) -> Option<(&str, &[u8])> {
     if idx == 0 {
       return None;
     }
     if idx <= STATIC_TABLE.len() {
       let entry = STATIC_TABLE[idx - 1];
-      return Some(entry.split_once('=').unwrap_or((entry, "")));
+      let (k, v) = entry.split_once('=').unwrap_or((entry, ""));
+      return Some((k, v.as_bytes()));
     }
     let dyn_idx = idx - STATIC_TABLE.len() - 1;
-    self.dynamic.get(dyn_idx).map(|(k, v)| (k.as_str(), v.as_str()))
+    self.dynamic.get(dyn_idx).map(|(k, v)| (k.as_str(), v.as_slice()))
   }
 
-  fn decode_block(&mut self, src: &[u8]) -> Option<Vec<(String, String)>> {
+  fn decode_block(&mut self, src: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     while pos < src.len() {
@@ -193,11 +207,11 @@ impl HpackDecoder {
         let idx = decode_int(src, &mut pos, 7)?;
         let (k, v) = self.get(idx)?;
         if out.len() < MAX_HEADER_COUNT {
-          out.push((k.to_owned(), v.to_owned()));
+          out.push((k.to_owned(), v.to_vec()));
         }
       } else if (b & 0xE0) == 0x20 {
         let new_max = decode_int(src, &mut pos, 5)?;
-        if new_max > MAX_DYNAMIC_TABLE_SIZE {
+        if new_max > self.settings_max_size.max(MAX_DYNAMIC_TABLE_SIZE) {
           return None;
         }
         self.max_size = new_max;
@@ -205,8 +219,8 @@ impl HpackDecoder {
       } else {
         let indexed = (b & 0x40) != 0;
         let idx = decode_int(src, &mut pos, if indexed { 6 } else { 4 })?;
-        let name = if idx == 0 { decode_string(src, &mut pos)? } else { self.get(idx)?.0.to_owned() };
-        let value = decode_string(src, &mut pos)?;
+        let name = if idx == 0 { decode_name(src, &mut pos)? } else { self.get(idx)?.0.to_owned() };
+        let value = decode_bytes(src, &mut pos)?;
         if indexed {
           self.insert(name.clone(), value.clone());
         }
@@ -219,9 +233,12 @@ impl HpackDecoder {
   }
 }
 
+const MAX_SETTINGS_BYTES: usize = 64 * 6;
+
 enum FrameAction {
   Skip,
-  Headers { pad_len_pending: bool, priority_rem: usize, pad_rem: usize, end_headers: bool },
+  Settings,
+  Headers { pad_len_pending: bool, skip_rem: usize, pad_rem: usize, end_headers: bool },
   Continuation { end_headers: bool },
 }
 
@@ -232,17 +249,31 @@ pub(super) struct H2InfoReader {
   action: FrameAction,
   active_stream_id: Option<u32>,
   active_end_stream: bool,
+  active_is_push_promise: bool,
   header_block: Vec<u8>,
+  settings_buf: Vec<u8>,
   hpack: HpackDecoder,
   failed: bool,
 }
 
 impl H2InfoReader {
   pub(super) fn new() -> Self {
-    Self { hdr: [0; 9], hdr_len: 0, payload_rem: 0, action: FrameAction::Skip, active_stream_id: None, active_end_stream: false, header_block: Vec::new(), hpack: HpackDecoder::new(), failed: false }
+    Self {
+      hdr: [0; 9],
+      hdr_len: 0,
+      payload_rem: 0,
+      action: FrameAction::Skip,
+      active_stream_id: None,
+      active_end_stream: false,
+      active_is_push_promise: false,
+      header_block: Vec::new(),
+      settings_buf: Vec::new(),
+      hpack: HpackDecoder::new(),
+      failed: false,
+    }
   }
 
-  pub(super) fn observe(&mut self, mut data: &[u8], hook: &InformationalHook) {
+  pub(super) fn observe(&mut self, mut data: &[u8], info_dispatch: Option<&InfoHookDispatch>, expect_gate: Option<&ExpectContinueGate>) {
     if self.failed || data.is_empty() {
       return;
     }
@@ -266,8 +297,28 @@ impl H2InfoReader {
             }
             self.active_stream_id = Some(stream_id);
             self.active_end_stream = (flags & 0x01) != 0;
+            self.active_is_push_promise = false;
             self.header_block.clear();
-            FrameAction::Headers { pad_len_pending: (flags & 0x08) != 0, priority_rem: if (flags & 0x20) != 0 { 5 } else { 0 }, pad_rem: 0, end_headers: (flags & 0x04) != 0 }
+            FrameAction::Headers { pad_len_pending: (flags & 0x08) != 0, skip_rem: if (flags & 0x20) != 0 { 5 } else { 0 }, pad_rem: 0, end_headers: (flags & 0x04) != 0 }
+          }
+          0x05 if stream_id != 0 => {
+            if self.active_stream_id.is_some() {
+              self.failed = true;
+              break;
+            }
+            self.active_stream_id = Some(stream_id);
+            self.active_end_stream = false;
+            self.active_is_push_promise = true;
+            self.header_block.clear();
+            FrameAction::Headers { pad_len_pending: (flags & 0x08) != 0, skip_rem: 4, pad_rem: 0, end_headers: (flags & 0x04) != 0 }
+          }
+          0x04 if stream_id == 0 && (flags & 0x01) == 0 && len.is_multiple_of(6) => {
+            if self.active_stream_id.is_some() {
+              self.failed = true;
+              break;
+            }
+            self.settings_buf.clear();
+            if len <= MAX_SETTINGS_BYTES { FrameAction::Settings } else { FrameAction::Skip }
           }
           0x09 if stream_id != 0 && self.active_stream_id == Some(stream_id) => FrameAction::Continuation { end_headers: (flags & 0x04) != 0 },
           _ => {
@@ -279,7 +330,7 @@ impl H2InfoReader {
           }
         };
         if self.payload_rem == 0 {
-          self.finish_frame(hook);
+          self.finish_frame(info_dispatch, expect_gate);
         }
         continue;
       }
@@ -290,7 +341,7 @@ impl H2InfoReader {
       self.payload_rem -= take;
       self.consume_payload(chunk);
       if self.payload_rem == 0 && !self.failed {
-        self.finish_frame(hook);
+        self.finish_frame(info_dispatch, expect_gate);
       }
     }
   }
@@ -298,15 +349,21 @@ impl H2InfoReader {
   fn consume_payload(&mut self, mut chunk: &[u8]) {
     let slice = match &mut self.action {
       FrameAction::Skip => return,
-      FrameAction::Headers { pad_len_pending, priority_rem, pad_rem, .. } => {
+      FrameAction::Settings => {
+        if self.settings_buf.len().saturating_add(chunk.len()) <= MAX_SETTINGS_BYTES {
+          self.settings_buf.extend_from_slice(chunk);
+        }
+        return;
+      }
+      FrameAction::Headers { pad_len_pending, skip_rem, pad_rem, .. } => {
         if *pad_len_pending && !chunk.is_empty() {
           *pad_rem = usize::from(chunk[0]);
           *pad_len_pending = false;
           chunk = &chunk[1..];
         }
-        if *priority_rem > 0 && !chunk.is_empty() {
-          let skip = chunk.len().min(*priority_rem);
-          *priority_rem -= skip;
+        if *skip_rem > 0 && !chunk.is_empty() {
+          let skip = chunk.len().min(*skip_rem);
+          *skip_rem -= skip;
           chunk = &chunk[skip..];
         }
         if chunk.is_empty() {
@@ -324,10 +381,22 @@ impl H2InfoReader {
     self.header_block.extend_from_slice(slice);
   }
 
-  fn finish_frame(&mut self, hook: &InformationalHook) {
+  fn finish_frame(&mut self, info_dispatch: Option<&InfoHookDispatch>, expect_gate: Option<&ExpectContinueGate>) {
     let end_headers = match self.action {
-      FrameAction::Headers { pad_len_pending, priority_rem, end_headers, .. } => {
-        if pad_len_pending || priority_rem > 0 {
+      FrameAction::Settings => {
+        for entry in self.settings_buf.as_chunks::<6>().0 {
+          let id = u16::from_be_bytes([entry[0], entry[1]]);
+          let val = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+          if id == 0x01 {
+            self.hpack.apply_settings_table_size(val as usize);
+          }
+        }
+        self.settings_buf.clear();
+        self.action = FrameAction::Skip;
+        return;
+      }
+      FrameAction::Headers { pad_len_pending, skip_rem, end_headers, .. } => {
+        if pad_len_pending || skip_rem > 0 {
           self.failed = true;
           return;
         }
@@ -341,33 +410,48 @@ impl H2InfoReader {
       return;
     }
     let end_stream = self.active_end_stream;
+    let is_push_promise = self.active_is_push_promise;
     self.active_stream_id = None;
     self.active_end_stream = false;
+    self.active_is_push_promise = false;
     let Some(decoded) = self.hpack.decode_block(&self.header_block) else {
       self.failed = true;
       return;
     };
     self.header_block.clear();
-    if end_stream {
+    if is_push_promise {
       return;
     }
     let mut status: Option<u16> = None;
     for (k, v) in &decoded {
       if k == ":status" {
-        status = v.parse::<u16>().ok();
+        status = std::str::from_utf8(v).ok().and_then(|s| s.parse::<u16>().ok());
         break;
       }
     }
     let Some(code) = status else { return };
-    if !(100..=199).contains(&code) || code == 101 {
+    if code == 100
+      && let Some(gate) = expect_gate
+    {
+      gate.allow_continue();
+    } else if code >= 200
+      && let Some(gate) = expect_gate
+    {
+      gate.early_response();
+    }
+    if end_stream || !(100..=199).contains(&code) || code == 101 {
       return;
     }
-    let mut headers = HttpHeaders::new();
-    for (k, v) in decoded {
-      if !k.starts_with(':') {
-        headers.append_str(&k, &v);
+    if let Some(dispatch) = info_dispatch
+      && dispatch.has_hook()
+    {
+      let mut headers = HttpHeaders::new();
+      for (k, v) in decoded {
+        if !k.starts_with(':') {
+          headers.append_bytes(&k, &v);
+        }
       }
+      dispatch.invoke(&InformationalResponse { status: code, status_text: status_text_for_1xx(code, &[]), version: HttpVersion::Http2, headers });
     }
-    hook(&InformationalResponse { status: code, status_text: status_text_for_1xx(code, &[]), version: HttpVersion::Http2, headers });
   }
 }

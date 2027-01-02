@@ -1,12 +1,13 @@
 use super::super::proxy_wire::{TlsArg, conn_err, typed_conn_err};
-use super::super::trailer_wire::{PendingReqTrailers, TrailerRegistry, TrailerWireConnector, UpgradeIoSlot};
+use super::super::trailer_wire::{ConnectTiming, ExpectContinueGate, H2ConnectRecorder, InfoHookDispatch, PendingReqTrailers, TrailerRegistry, TrailerWireConnector, UpgradeIoSlot};
 use super::pool::TcpSocketOptions;
+use crate::AsciiStr;
 use crate::error::HttpErrorCode;
 #[cfg(feature = "tls")]
 use crate::security::TlsInfo;
 use crate::security::{SSRF_BLOCKED_PREFIX, is_blocked_ip};
-use crate::settings::{HttpVersionPolicy, InformationalHook, TcpKeepaliveConfig};
-use cordis_core::FastMap;
+use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
+use cordis_core::{FastMap, LruCache};
 use futures_util::{StreamExt, future, stream::FuturesUnordered};
 use ntex::client::Client;
 use ntex::connect::{Connect, ConnectError};
@@ -18,7 +19,21 @@ use ntex::{Error as NtexError, SharedCfg, service::Ctx, service::Service, time::
 use std::io::{BufRead, IoSlice, Write};
 #[cfg(feature = "tls")]
 use std::sync::Arc;
-use std::{cell::RefCell, collections::VecDeque, future::Future, io, net::IpAddr, net::SocketAddr, pin::Pin, rc::Rc, task::Poll, time::Duration, time::Instant};
+use std::sync::{
+  Weak,
+  atomic::{AtomicBool, Ordering},
+};
+use std::{
+  cell::{Cell, RefCell},
+  collections::VecDeque,
+  future::Future,
+  io,
+  net::{IpAddr, SocketAddr},
+  pin::Pin,
+  rc::Rc,
+  task::Poll,
+  time::{Duration, Instant},
+};
 
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 pub fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -310,45 +325,96 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
     Ok(io)
   }
 }
-pub(super) type ConnectTargetKey = (String, u16, Option<SocketAddr>);
+#[derive(Debug, Clone)]
+pub(super) struct ConnectTargetKey {
+  host: String,
+  port: u16,
+  addr: Option<SocketAddr>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ConnectTargetKeyRef<'a> {
+  host: AsciiStr<'a>,
+  port: u16,
+  addr: Option<SocketAddr>,
+}
+impl<'a> ConnectTargetKeyRef<'a> {
+  #[inline]
+  pub(super) fn new(host: &'a str, port: u16, addr: Option<SocketAddr>) -> Self {
+    Self { host: AsciiStr(strip_host_port(host)), port, addr }
+  }
+  fn to_owned(self) -> ConnectTargetKey {
+    ConnectTargetKey { host: self.host.0.to_ascii_lowercase(), port: self.port, addr: self.addr }
+  }
+}
+impl ConnectTargetKey {
+  fn as_ref(&self) -> ConnectTargetKeyRef<'_> {
+    ConnectTargetKeyRef { host: AsciiStr(self.host.as_str()), port: self.port, addr: self.addr }
+  }
+}
+impl_key_lookup!(ConnectTargetLookup, as_connect_target_ref, ConnectTargetKey, ConnectTargetKeyRef<'_>);
+
 #[cfg(feature = "tls")]
-pub(super) type TlsInfoStore = Rc<RefCell<cordis_core::LruCache<ConnectTargetKey, Arc<TlsInfo>>>>;
+pub(super) type TlsInfoStore = Rc<RefCell<LruCache<ConnectTargetKey, Arc<TlsInfo>>>>;
+#[cfg(feature = "tls")]
+pub(super) fn lookup_tls_info(store: &TlsInfoStore, host: &str, port: u16, addr: Option<SocketAddr>) -> Option<Arc<TlsInfo>> {
+  let key_ref = ConnectTargetKeyRef::new(host, port, addr);
+  store.borrow_mut().get(&key_ref as &dyn ConnectTargetLookup).cloned()
+}
 #[cfg(not(feature = "tls"))]
 #[derive(Clone)]
 pub(super) struct TlsInfoStore;
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ConnectTiming {
-  pub(super) tcp: Duration,
-  pub(super) tls: Option<Duration>,
-}
-
 const CONNECT_TIMING_MAX_KEYS: usize = 256;
 const CONNECT_TIMING_MAX_SAMPLES_PER_KEY: usize = 64;
 
-#[derive(Default)]
+struct H2ConnectSample {
+  dial_done_at: Instant,
+  timing: ConnectTiming,
+  alive: Weak<AtomicBool>,
+}
+
 pub(super) struct ConnectTimingMap {
-  entries: FastMap<ConnectTargetKey, VecDeque<ConnectTiming>>,
+  entries: LruCache<ConnectTargetKey, VecDeque<H2ConnectSample>>,
+}
+impl Default for ConnectTimingMap {
+  fn default() -> Self {
+    Self { entries: LruCache::with_capacity(CONNECT_TIMING_MAX_KEYS) }
+  }
 }
 
 impl ConnectTimingMap {
-  pub(super) fn record(&mut self, key: ConnectTargetKey, sample: ConnectTiming) {
-    if !self.entries.contains_key(&key) && self.entries.len() >= CONNECT_TIMING_MAX_KEYS {
-      self.entries.clear();
+  pub(super) fn record_h2(&mut self, host: &str, port: u16, addr: Option<SocketAddr>, timing: ConnectTiming, alive: Weak<AtomicBool>) {
+    let key_ref = ConnectTargetKeyRef::new(host, port, addr);
+    let sample = H2ConnectSample { dial_done_at: Instant::now(), timing, alive };
+    if let Some(queue) = self.entries.get_mut(&key_ref as &dyn ConnectTargetLookup) {
+      queue.retain(|s| s.alive.upgrade().is_some_and(|a| a.load(Ordering::Acquire)));
+      if queue.len() >= CONNECT_TIMING_MAX_SAMPLES_PER_KEY {
+        queue.pop_front();
+      }
+      queue.push_back(sample);
+      return;
     }
-    let queue = self.entries.entry(key).or_default();
-    if queue.len() >= CONNECT_TIMING_MAX_SAMPLES_PER_KEY {
-      queue.pop_front();
-    }
+    let mut queue = VecDeque::with_capacity(2);
     queue.push_back(sample);
+    self.entries.insert(key_ref.to_owned(), queue);
   }
 
-  pub(super) fn take(&mut self, key: &ConnectTargetKey) -> Option<ConnectTiming> {
-    let sample = self.entries.get_mut(key).and_then(VecDeque::pop_front);
-    if self.entries.get(key).is_some_and(VecDeque::is_empty) {
-      self.entries.remove(key);
+  pub(super) fn take_h2(&mut self, host: &str, port: u16, addr: Option<SocketAddr>, req_start: Instant) -> Option<ConnectTiming> {
+    let key_ref = ConnectTargetKeyRef::new(host, port, addr);
+    let queue = self.entries.get_mut(&key_ref as &dyn ConnectTargetLookup)?;
+    let mut matched = None;
+    while let Some(front) = queue.front() {
+      let live = front.alive.upgrade().is_some_and(|a| a.load(Ordering::Acquire));
+      if !live {
+        queue.pop_front();
+        continue;
+      }
+      if req_start <= front.dial_done_at {
+        matched = queue.pop_front().map(|s| s.timing);
+      }
+      break;
     }
-    sample
+    matched
   }
 }
 
@@ -365,34 +431,50 @@ fn strip_host_port(host: &str) -> &str {
   }
 }
 
-pub(super) fn connect_target_key(host: &str, port: u16, addr: Option<SocketAddr>) -> ConnectTargetKey {
-  (strip_host_port(host).to_ascii_lowercase(), port, addr)
+#[derive(Debug)]
+struct ConnectTimingFilter {
+  timing: Cell<Option<ConnectTiming>>,
+}
+impl FilterLayer for ConnectTimingFilter {
+  fn query(&self, id: std::any::TypeId) -> Option<Box<dyn std::any::Any>> {
+    if id == std::any::TypeId::of::<ConnectTiming>() {
+      return self.timing.take().map(|t| Box::new(t) as Box<dyn std::any::Any>);
+    }
+    None
+  }
+  fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    buf.with_read_buffers(|src, dst| src.take().filter(|b| !b.is_empty()).into_iter().for_each(|b| crate::transport::h1_wire::move_read_bytes(b, dst)));
+    Ok(())
+  }
+  fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+    buf.with_write_buffers(|src, dst| {
+      (!src.is_empty()).then(|| src.move_to(dst));
+    });
+    Ok(())
+  }
 }
 
 #[derive(Clone)]
 struct TimingConnector<S> {
   inner: S,
-  timing: Option<ConnectTimingStore>,
+  capture_timing: bool,
 }
 
 impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for TimingConnector<S> {
-  type Res = Io<F>;
+  type Res = Io<Layer<ConnectTimingFilter, F>>;
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-    let Some(tstore) = &self.timing else {
-      return ctx.call(&self.inner, req).await;
-    };
-    let key = connect_target_key(req.host(), req.port(), req.addrs().next());
-    let tcp_start = Instant::now();
+    let tcp_start = self.capture_timing.then(Instant::now);
     let io = ctx.call(&self.inner, req).await?;
-    tstore.borrow_mut().record(key, ConnectTiming { tcp: tcp_start.elapsed(), tls: None });
-    Ok(io)
+    let timing = tcp_start.map(|t0| ConnectTiming { tcp: t0.elapsed(), tls: None });
+    Ok(io.add_filter(ConnectTimingFilter { timing: Cell::new(timing) }))
   }
 }
 #[cfg(feature = "tls")]
 #[derive(Debug)]
 struct CaptureTlsFilter {
   session: RefCell<rustls::ClientConnection>,
+  connect_timing: Cell<Option<ConnectTiming>>,
 }
 #[cfg(feature = "tls")]
 impl CaptureTlsFilter {
@@ -479,6 +561,9 @@ impl FilterLayer for CaptureTlsFilter {
       let proto = if self.session.try_borrow().ok().and_then(|s| s.alpn_protocol().map(|p| p == b"h2")).unwrap_or(false) { HttpProtocol::Http2 } else { HttpProtocol::Http1 };
       return Some(Box::new(proto));
     }
+    if id == std::any::TypeId::of::<ConnectTiming>() {
+      return self.connect_timing.take().map(|t| Box::new(t) as Box<dyn std::any::Any>);
+    }
     None
   }
   fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
@@ -537,7 +622,7 @@ struct CaptureTlsConnector<S> {
   inner: S,
   config: Arc<rustls::ClientConfig>,
   store: Option<TlsInfoStore>,
-  timing: Option<ConnectTimingStore>,
+  capture_timing: bool,
 }
 #[cfg(feature = "tls")]
 impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Error = NtexError<ConnectError>>> Service<SharedCfg, Connect<ntex::url::Url>> for CaptureTlsConnector<S> {
@@ -545,14 +630,14 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   type Error = NtexError<ConnectError>;
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let host = strip_host_port(req.host()).to_owned();
-    let key = connect_target_key(&host, req.port(), req.addrs().next());
-    let tcp_start = self.timing.as_ref().map(|_| Instant::now());
+    let (port, addr) = (req.port(), req.addrs().next());
+    let tcp_start = self.capture_timing.then(Instant::now);
     let io = ctx.call(&self.inner, req).await?;
     let tls_start = tcp_start.map(|_| Instant::now());
-    let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
+    let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
     let mut session = rustls::ClientConnection::new(Arc::clone(&self.config), name).map_err(|e| NtexError::from(ConnectError::Io(io::Error::other(e))))?;
     session.set_buffer_limit(Some(io.cfg().write_size().capacity()));
-    let io = io.add_filter(CaptureTlsFilter { session: RefCell::new(session) });
+    let io = io.add_filter(CaptureTlsFilter { session: RefCell::new(session), connect_timing: Cell::new(None) });
     let mut eof = false;
     loop {
       if let Err(err) = io.flush(false).await {
@@ -574,35 +659,48 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
         Err(err) => return Err(NtexError::from(ConnectError::Io(err))),
       }
     }
-    if let (Some(tstore), Some(t0), Some(t1)) = (&self.timing, tcp_start, tls_start) {
+    if let (Some(t0), Some(t1)) = (tcp_start, tls_start) {
       let t2 = Instant::now();
-      tstore.borrow_mut().record(key.clone(), ConnectTiming { tcp: t1.saturating_duration_since(t0), tls: Some(t2.saturating_duration_since(t1)) });
+      io.filter().connect_timing.set(Some(ConnectTiming { tcp: t1.saturating_duration_since(t0), tls: Some(t2.saturating_duration_since(t1)) }));
     }
     if let Some(store) = &self.store {
       let info = Arc::new(TlsInfo::from_rustls_client(&io.filter().session.borrow()));
-      store.borrow_mut().insert(key, info);
+      let key_ref = ConnectTargetKeyRef::new(&host, port, addr);
+      let mut guard = store.borrow_mut();
+      if let Some(slot) = guard.get_mut(&key_ref as &dyn ConnectTargetLookup) {
+        *slot = info;
+      } else {
+        guard.insert(key_ref.to_owned(), info);
+      }
     }
     Ok(io)
   }
 }
 macro_rules! attach_connector {
-  ($b:expr, $method:ident, $base:expr, $h2_wrap:ident, $force_h2:expr, $timeout:expr, $registry:expr, $req_trailers:expr, $on_info:expr, $upgrade_io:expr, $capture_trailers:expr) => {{
-    let (b, base, timeout, req_trailers, on_informational, upgrade_io) = ($b, $base, $timeout, $req_trailers, $on_info, $upgrade_io);
+  ($b:expr, $method:ident, $base:expr, $h2_wrap:ident, $force_h2:expr, $timeout:expr, $registry:expr, $req_trailers:expr, $info_dispatch:expr, $expect_gate:expr, $upgrade_io:expr, $capture_trailers:expr, $h2_recorder:expr) => {{
+    let (b, base, timeout, req_trailers, info_dispatch, expect_gate, upgrade_io, h2_connect_recorder) = ($b, $base, $timeout, $req_trailers, $info_dispatch, $expect_gate, $upgrade_io, $h2_recorder);
     if $force_h2 {
-      if req_trailers.is_none() && on_informational.is_none() {
+      if req_trailers.is_none() && info_dispatch.is_none() && expect_gate.is_none() && h2_connect_recorder.is_none() {
         b.$method(TimeoutConnector($h2_wrap(base), timeout))
       } else {
-        b.$method(TimeoutConnector($h2_wrap(TrailerWireConnector { inner: base, registry: $registry, req_trailers, on_informational, upgrade_io, capture_trailers: $capture_trailers }), timeout))
+        b.$method(TimeoutConnector(
+          TrailerWireConnector { inner: $h2_wrap(base), registry: $registry, req_trailers, info_dispatch, expect_gate, upgrade_io, capture_trailers: $capture_trailers, h2_connect_recorder },
+          timeout,
+        ))
       }
     } else {
-      b.$method(TimeoutConnector(TrailerWireConnector { inner: base, registry: $registry, req_trailers, on_informational, upgrade_io, capture_trailers: $capture_trailers }, timeout))
+      b.$method(TimeoutConnector(
+        TrailerWireConnector { inner: base, registry: $registry, req_trailers, info_dispatch, expect_gate, upgrade_io, capture_trailers: $capture_trailers, h2_connect_recorder },
+        timeout,
+      ))
     }
   }};
 }
 pub(super) struct ClientTrailerHooks {
   pub(super) registry: TrailerRegistry,
   pub(super) req_trailers: Option<PendingReqTrailers>,
-  pub(super) on_informational: Option<InformationalHook>,
+  pub(super) info_dispatch: Option<InfoHookDispatch>,
+  pub(super) expect_gate: Option<ExpectContinueGate>,
   pub(super) upgrade_io: Option<UpgradeIoSlot>,
   pub(super) capture_trailers: bool,
 }
@@ -613,8 +711,14 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
 ) -> Client {
   #[cfg(not(feature = "tls"))]
   let _ = (tls, with_tls, tls_info_store);
-  let ClientTrailerHooks { registry, req_trailers, on_informational: on_info, upgrade_io, capture_trailers } = trailers;
-  let plain_conn = TimingConnector { inner: conn.clone(), timing: timing_store.clone() };
+  let ClientTrailerHooks { registry, req_trailers, info_dispatch, expect_gate, upgrade_io, capture_trailers } = trailers;
+  let capture_timing = timing_store.is_some();
+  let h2_recorder: Option<H2ConnectRecorder> = timing_store.map(|ts| {
+    Rc::new(move |host: &str, port: u16, addr: Option<SocketAddr>, ct: ConnectTiming, alive: Weak<AtomicBool>| {
+      ts.borrow_mut().record_h2(host, port, addr, ct, alive);
+    }) as H2ConnectRecorder
+  });
+  let plain_conn = TimingConnector { inner: conn.clone(), capture_timing };
   let b = attach_connector!(
     Client::builder(),
     connector,
@@ -624,19 +728,21 @@ pub(super) fn build_ntex_client<F: Filter, C: Service<SharedCfg, Connect<ntex::u
     connect_timeout_ms,
     registry.clone(),
     req_trailers.clone(),
-    on_info.clone(),
+    info_dispatch.clone(),
+    expect_gate.clone(),
     upgrade_io.clone(),
-    capture_trailers
+    capture_trailers,
+    h2_recorder.clone()
   );
   #[cfg(feature = "tls")]
   let b = if with_tls {
     let force_h2 = matches!(http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge);
-    if tls_info_store.is_some() || timing_store.is_some() {
-      let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store: tls_info_store, timing: timing_store };
-      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, on_info, upgrade_io, capture_trailers)
+    if tls_info_store.is_some() || capture_timing {
+      let base_tls = CaptureTlsConnector { inner: conn, config: Arc::clone(tls), store: tls_info_store, capture_timing };
+      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, info_dispatch, expect_gate, upgrade_io, capture_trailers, h2_recorder)
     } else {
       let base_tls = TlsConnector::from(Arc::clone(tls)).connector(conn);
-      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, on_info, upgrade_io, capture_trailers)
+      attach_connector!(b, tls_connector, base_tls, RequireHttp2Connector, force_h2, connect_timeout_ms, registry, req_trailers, info_dispatch, expect_gate, upgrade_io, capture_trailers, h2_recorder)
     }
   } else {
     b

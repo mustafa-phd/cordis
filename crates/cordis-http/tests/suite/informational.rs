@@ -917,4 +917,292 @@ mod h2_info_wire {
       assert_eq!(tags, vec![format!("stream-hint-{suffix}")], "each concurrent stream must receive only its own 103 hint");
     }
   }
+
+  #[tokio::test]
+  async fn h2_info_reader_obs_text_and_settings_dynamic_table() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.expect("accept");
+      let sid = accept_h2c_stream(&mut sock).await;
+
+      // 1. Send SETTINGS with SETTINGS_HEADER_TABLE_SIZE (0x01) = 256.
+      let settings_payload: [u8; 6] = [0x00, 0x01, 0x00, 0x00, 0x01, 0x00];
+      sock.write_all(&build_h2_frame(FRAME_SETTINGS, 0x00, 0, &settings_payload)).await.unwrap();
+
+      // 2. Send first 103 Early Hints updating dynamic table size to 256, inserting x-dyn: synced (index 62), and carrying obs-text (0x80..=0xFF).
+      let mut h103_a = Vec::new();
+      encode_table_size_update(&mut h103_a, 256);
+      encode_literal_indexed_name(&mut h103_a, 8, b"103", false, false);
+      encode_literal_new_name(&mut h103_a, b"x-dyn", b"synced", true, false);
+      encode_literal_new_name(&mut h103_a, b"x-latin1", b"caf\xe9", false, false);
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h103_a)).await.unwrap();
+
+      // 3. Send second 103 Early Hints referencing dynamic table index 62.
+      let mut h103_b = Vec::new();
+      encode_literal_indexed_name(&mut h103_b, 8, b"103", false, false);
+      encode_indexed(&mut h103_b, 62);
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h103_b)).await.unwrap();
+
+      // 4. Send final 200 OK.
+      let mut f200 = build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &[0x88]);
+      f200.extend_from_slice(&build_h2_frame(FRAME_DATA, FLAG_END_STREAM, sid, b"h2-dyn-ok"));
+      sock.write_all(&f200).await.unwrap();
+      sock.flush().await.unwrap();
+      let mut drain = [0u8; 64];
+      while let Ok(n) = sock.read(&mut drain).await {
+        if n == 0 {
+          break;
+        }
+      }
+    });
+
+    let (_ctx, http) = single_worker_http(HttpConfig { http_version: Some(HttpVersionPolicy::Http2PriorKnowledge), ..HttpConfig::default() });
+    let captured = Arc::new(Mutex::new(Vec::<InformationalResponse>::new()));
+    let cap_cb = Arc::clone(&captured);
+    let resp = timed(
+      http
+        .get(format!("http://127.0.0.1:{port}/h2-dyn"))
+        .on_informational(Arc::new(move |info| {
+          cap_cb.lock().unwrap().push(info.clone());
+        }))
+        .send(),
+      "h2 dyn+obs-text",
+    )
+    .await
+    .expect("h2 request ok");
+    assert_eq!(resp.text().await.unwrap(), "h2-dyn-ok");
+    drop(http);
+    server.await.expect("server");
+
+    let infos = captured.lock().unwrap();
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0].status, 103);
+    assert_eq!(infos[0].headers.get("x-dyn"), Some("synced"));
+    assert_eq!(infos[0].headers.get_bytes("x-latin1"), Some(&b"caf\xe9"[..]), "H2 1xx must preserve RFC 9110 obs-text bytes");
+    assert_eq!(infos[1].status, 103);
+    assert_eq!(infos[1].headers.get("x-dyn"), Some("synced"), "second 103 must decode dynamic table entry after SETTINGS resize");
+  }
+
+  #[tokio::test]
+  async fn on_informational_shared_hook_multiplexes_on_single_h2_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conns_srv = Arc::clone(&conns);
+
+    let server = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.expect("accept");
+      conns_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      let mut preface = [0u8; 24];
+      sock.read_exact(&mut preface).await.unwrap();
+      sock.write_all(&build_h2_frame(FRAME_SETTINGS, 0x00, 0, &[])).await.unwrap();
+      sock.flush().await.unwrap();
+
+      let mut handled = 0usize;
+      while handled < 2 {
+        let mut hdr = [0u8; 9];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let ftype = hdr[3];
+        let flags = hdr[4];
+        let sid = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+          sock.read_exact(&mut payload).await.unwrap();
+        }
+        if ftype == FRAME_SETTINGS && (flags & 0x01) == 0 {
+          sock.write_all(&build_h2_frame(FRAME_SETTINGS, 0x01, 0, &[])).await.unwrap();
+          sock.flush().await.unwrap();
+        } else if ftype == FRAME_HEADERS && sid != 0 {
+          handled += 1;
+          let mut h103 = Vec::new();
+          encode_literal_indexed_name(&mut h103, 8, b"103", false, false);
+          encode_literal_new_name(&mut h103, b"x-hint", format!("h-{handled}").as_bytes(), false, false);
+          sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h103)).await.unwrap();
+          let mut f200 = build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &[0x88]);
+          f200.extend_from_slice(&build_h2_frame(FRAME_DATA, FLAG_END_STREAM, sid, format!("ok-{handled}").as_bytes()));
+          sock.write_all(&f200).await.unwrap();
+          sock.flush().await.unwrap();
+        }
+      }
+      let mut drain = [0u8; 64];
+      while let Ok(n) = sock.read(&mut drain).await {
+        if n == 0 {
+          break;
+        }
+      }
+    });
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let shared_hook: InformationalHook = Arc::new(move |info| {
+      if let Some(h) = info.headers.get("x-hint") {
+        seen_cb.lock().unwrap().push(h.to_owned());
+      }
+    });
+    let (_ctx, http) = single_worker_http(HttpConfig::default().http_version(HttpVersionPolicy::Http2PriorKnowledge).on_informational(shared_hook));
+    let (r1, r2) = timed(async { tokio::join!(http.get(format!("http://127.0.0.1:{port}/m1")).send(), http.get(format!("http://127.0.0.1:{port}/m2")).send()) }, "shared hook h2 mux").await;
+    let b1 = r1.unwrap().text().await.unwrap();
+    let b2 = r2.unwrap().text().await.unwrap();
+    assert!(matches!((b1.as_str(), b2.as_str()), ("ok-1", "ok-2") | ("ok-2", "ok-1")));
+    drop(http);
+    server.await.expect("server");
+    assert_eq!(conns.load(std::sync::atomic::Ordering::Relaxed), 1, "shared on_informational hook must multiplex on a single H2 connection");
+    let mut hints = seen.lock().unwrap().clone();
+    hints.sort();
+    assert_eq!(hints, vec!["h-1", "h-2"]);
+  }
+}
+
+#[tokio::test]
+async fn http1_on_informational_preserves_keepalive_and_obs_text_headers() {
+  use tokio::io::AsyncReadExt;
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let port = listener.local_addr().unwrap().port();
+  let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let conns_srv = Arc::clone(&conns);
+
+  let server = tokio::spawn(async move {
+    let (mut sock, _) = listener.accept().await.expect("accept");
+    conns_srv.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for idx in 1..=2usize {
+      let mut buf = Vec::new();
+      let mut byte = [0u8; 1];
+      while !buf.ends_with(b"\r\n\r\n") {
+        let n = sock.read(&mut byte).await.unwrap();
+        if n == 0 {
+          return;
+        }
+        buf.push(byte[0]);
+      }
+      let mut h103 = Vec::from(&b"HTTP/1.1 103 Early Hints\r\nX-Latin1: caf\xe9\r\nX-Seq: "[..]);
+      h103.extend_from_slice(idx.to_string().as_bytes());
+      h103.extend_from_slice(b"\r\n\r\n");
+      sock.write_all(&h103).await.unwrap();
+      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nok{idx}");
+      sock.write_all(resp.as_bytes()).await.unwrap();
+      sock.flush().await.unwrap();
+    }
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  for idx in 1..=2usize {
+    let seen = Arc::new(Mutex::new(Vec::<InformationalResponse>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let r = http.get(format!("http://127.0.0.1:{port}/ka-{idx}")).on_informational(Arc::new(move |info| seen_cb.lock().unwrap().push(info.clone()))).send().await.unwrap();
+    assert_eq!(r.text().await.unwrap(), format!("ok{idx}"));
+    let infos = seen.lock().unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].status, 103);
+    assert_eq!(infos[0].headers.get("x-seq"), Some(idx.to_string().as_str()));
+    assert_eq!(infos[0].headers.get_bytes("x-latin1"), Some(&b"caf\xe9"[..]), "H1 1xx must preserve RFC 9110 obs-text bytes");
+  }
+  drop(http);
+  server.await.expect("server");
+  assert_eq!(conns.load(std::sync::atomic::Ordering::Relaxed), 1, "sequential H1 requests with on_informational must reuse keep-alive connection");
+}
+
+#[tokio::test]
+async fn expect_100_continue_proceed_reject_timeout_and_config_schema() {
+  use tokio::io::AsyncReadExt;
+  // 0. Config / RequestConfig / schema surface.
+  let cfg = HttpConfig::new().expect_continue(true).expect_continue_timeout(250);
+  assert_eq!(cfg.expect_continue, Some(true));
+  assert_eq!(cfg.expect_continue_timeout, Some(250));
+  let schema = cordis_http::config_schema();
+  let schema_str = format!("{schema:?}");
+  assert!(schema_str.contains("expect_continue"), "config_schema must include expect_continue");
+  assert!(schema_str.contains("expect_continue_timeout"), "config_schema must include expect_continue_timeout");
+
+  // 1. Server sends 100 Continue -> client releases body and receives 200 OK.
+  let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port1 = listener1.local_addr().unwrap().port();
+  let srv1 = tokio::spawn(async move {
+    let (mut sock, _) = listener1.accept().await.unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+      sock.read_exact(&mut b).await.unwrap();
+      head.push(b[0]);
+    }
+    let head_str = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    assert!(head_str.contains("expect: 100-continue"), "missing Expect: 100-continue in {head_str}");
+    assert!(head_str.contains("content-length: 11"), "missing Content-Length: 11 in {head_str}");
+    sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+    sock.flush().await.unwrap();
+    let mut body = [0u8; 11];
+    sock.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"hello-world");
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+    sock.flush().await.unwrap();
+  });
+
+  let (_ctx, http) = single_worker_http(HttpConfig::default());
+  let info_codes = Arc::new(Mutex::new(Vec::<u16>::new()));
+  let info_cb = Arc::clone(&info_codes);
+  let r1 = http
+    .post(format!("http://127.0.0.1:{port1}/upload"))
+    .expect_continue(true)
+    .expect_continue_timeout(5_000)
+    .on_informational(Arc::new(move |info| info_cb.lock().unwrap().push(info.status)))
+    .body("hello-world")
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.text().await.unwrap(), "ok");
+  assert_eq!(*info_codes.lock().unwrap(), vec![100]);
+  srv1.await.unwrap();
+
+  // 2. Server immediately rejects with 417 Expectation Failed -> client skips body completely (0 body bytes sent).
+  let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port2 = listener2.local_addr().unwrap().port();
+  let body_bytes_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let recv_srv = Arc::clone(&body_bytes_received);
+  let srv2 = tokio::spawn(async move {
+    let (mut sock, _) = listener2.accept().await.unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+      sock.read_exact(&mut b).await.unwrap();
+      head.push(b[0]);
+    }
+    sock.write_all(b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 8\r\nConnection: close\r\n\r\nrejected").await.unwrap();
+    sock.flush().await.unwrap();
+    let mut rest = Vec::new();
+    let _ = sock.read_to_end(&mut rest).await;
+    recv_srv.store(rest.len(), std::sync::atomic::Ordering::Relaxed);
+  });
+
+  let large_body = vec![b'X'; 32 * 1024];
+  let r2 = http.post(format!("http://127.0.0.1:{port2}/reject")).expect_continue(true).expect_continue_timeout(5_000).body(large_body).send().await.unwrap();
+  assert_eq!(r2.status, 417);
+  assert_eq!(r2.text().await.unwrap(), "rejected");
+  srv2.await.unwrap();
+  assert_eq!(body_bytes_received.load(std::sync::atomic::Ordering::Relaxed), 0, "early 417 rejection must skip sending request body bytes");
+
+  // 3. Server never sends 100 Continue -> expect_continue_timeout expires and client falls back to sending body.
+  let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port3 = listener3.local_addr().unwrap().port();
+  let srv3 = tokio::spawn(async move {
+    let (mut sock, _) = listener3.accept().await.unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+      sock.read_exact(&mut b).await.unwrap();
+      head.push(b[0]);
+    }
+    let mut body = [0u8; 13];
+    sock.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"fallback-body");
+    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await.unwrap();
+    sock.flush().await.unwrap();
+  });
+
+  let r3 = http.post(format!("http://127.0.0.1:{port3}/fallback")).expect_continue(true).expect_continue_timeout(1).body("fallback-body").send().await.unwrap();
+  assert_eq!(r3.status, 200);
+  assert_eq!(r3.text().await.unwrap(), "done");
+  srv3.await.unwrap();
 }
