@@ -2,10 +2,10 @@ mod normalize;
 mod sse;
 mod trie;
 
-use super::{DEFAULT_MAX_HTTP_BODY_BYTES, Handler, HttpError, IntoResponse, Method, Request, Response, ResponseWriter, StreamingRequest};
+use super::{DEFAULT_MAX_HTTP_BODY_BYTES, Handler, HttpError, IncomingBodyStream, IntoResponse, Method, Request, Response, ResponseWriter, StreamingRequest};
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use cordis_integrity::{HeapTable, fxhash::fx_hash_str};
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 pub(super) use normalize::percent_decode;
 use normalize::{canonical_static_path, normalize_request_in_place};
 pub use sse::{Body, EVENT_STREAM_CONTENT_TYPE, Event, Sse, SseWriter};
@@ -61,13 +61,14 @@ pub struct Next<'a, S = ()> {
   index: usize,
   prev_path: &'a str,
   is_head: &'a Cell<bool>,
+  deferred_streaming: Option<&'a RefCell<Option<Request>>>,
 }
 
 impl<S> Next<'_, S> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
-    self.router.run_middleware(self.index, req, self.prev_path, self.is_head)
+    self.router.run_middleware(self.index, req, self.prev_path, self.is_head, self.deferred_streaming)
   }
 
   /// Returns a shared reference to the [`Router`]'s state.
@@ -434,25 +435,25 @@ impl<S> Router<S> {
     self.fallbacks.iter().filter(|(p, _)| p.as_ref().is_none_or(|pre| pre.matches(normalized))).max_by_key(|(p, _)| p.as_ref().map_or((0, 0, 0), PathPrefix::specificity)).map(|(_, fb)| fb)
   }
 
-  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str, is_head: &Cell<bool>) -> Response {
+  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str, is_head: &Cell<bool>, deferred_streaming: Option<&RefCell<Option<Request>>>) -> Response {
     if req.path() != prev_path {
       if normalize_request_in_place(&mut req).is_err() {
         return Response::bad_request("Bad Request");
       }
       let next_path = String::from(req.path());
-      return self.run_middleware(index, req, &next_path, is_head);
+      return self.run_middleware(index, req, &next_path, is_head, deferred_streaming);
     }
     let mut idx = index;
     while let Some(entry) = self.middlewares.get(idx) {
       if entry.prefix.as_ref().is_none_or(|p| p.matches(prev_path)) {
-        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path, is_head });
+        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path, is_head, deferred_streaming });
       }
       idx += 1;
     }
-    self.dispatch_normalized(req, is_head)
+    self.dispatch_normalized(req, is_head, deferred_streaming)
   }
 
-  fn dispatch_normalized(&self, req: Request, is_head: &Cell<bool>) -> Response {
+  fn dispatch_normalized(&self, req: Request, is_head: &Cell<bool>, deferred_streaming: Option<&RefCell<Option<Request>>>) -> Response {
     if req.method == Method::Head {
       is_head.set(true);
     }
@@ -460,10 +461,21 @@ impl<S> Router<S> {
     match self.match_route(normalized, &req.method) {
       RouteMatch::Hit(handler, params) => match &handler.handler {
         HandlerKind::Buffered(h) => h(req, params, &self.state),
-        #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
-        HandlerKind::Streaming(h) => super::transport::run_in_memory_streaming(req, |sreq, writer| h(sreq, params, &self.state, writer)).unwrap_or_else(|e| e.to_response()),
-        #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
-        HandlerKind::Streaming(_) => Response::internal_error("streaming route requires Router::handle_streaming"),
+        HandlerKind::Streaming(h) => {
+          if let Some(slot) = deferred_streaming {
+            *slot.borrow_mut() = Some(req);
+            return Response::new(200, Vec::new());
+          }
+          #[cfg(not(all(target_arch = "wasm32", feature = "wasi-http")))]
+          {
+            super::transport::run_in_memory_streaming(req, |sreq, writer| h(sreq, params, &self.state, writer)).unwrap_or_else(|e| e.to_response())
+          }
+          #[cfg(all(target_arch = "wasm32", feature = "wasi-http"))]
+          {
+            let _ = (h, params);
+            Response::internal_error("streaming route requires Router::handle_streaming")
+          }
+        }
       },
       RouteMatch::MethodNotAllowed(allow) => Response::method_not_allowed("Method Not Allowed").header("allow", allow),
       RouteMatch::NotFound => self.find_fallback(normalized).map_or_else(|| Response::not_found("Not Found"), |fb| fb(req, &self.state)),
@@ -477,10 +489,10 @@ impl<S> Router<S> {
     let mut resp = if normalize_request_in_place(&mut req).is_err() {
       Response::bad_request("Bad Request")
     } else if self.middlewares.is_empty() {
-      self.dispatch_normalized(req, &is_head)
+      self.dispatch_normalized(req, &is_head, None)
     } else {
       let normalized_path = String::from(req.path());
-      self.run_middleware(0, req, &normalized_path, &is_head)
+      self.run_middleware(0, req, &normalized_path, &is_head, None)
     };
     if is_head.get() {
       resp.body.clear();
@@ -494,7 +506,7 @@ impl<S> Router<S> {
   /// Streaming and SSE routes execute without buffering request or response bodies;
   /// buffered routes read the request body up to [`Self::max_request_body_bytes`] and
   /// send their response through `writer`.
-  pub fn handle_streaming(&self, mut req: StreamingRequest, writer: ResponseWriter) -> Result<(), HttpError> {
+  pub fn handle_streaming(&self, mut req: StreamingRequest, mut writer: ResponseWriter) -> Result<(), HttpError> {
     if normalize_request_in_place(&mut req).is_err() {
       return writer.send(Response::bad_request("Bad Request"));
     }
@@ -507,7 +519,32 @@ impl<S> Router<S> {
         Ok(b) => b,
         Err(err) => return writer.send(err.to_response()),
       };
-      return writer.send(self.handle(req.map_body(|_| body)));
+      let req_trailers = req.body.trailers().ok().flatten();
+      let req = req.map_body(|_| body);
+      let is_head = Cell::new(req.method == Method::Head);
+      let deferred_streaming = RefCell::new(None);
+      let normalized_path = String::from(req.path());
+      let mut resp = self.run_middleware(0, req, &normalized_path, &is_head, Some(&deferred_streaming));
+      if is_head.get() {
+        writer.suppress_body();
+      }
+      if let Some(streaming_req) = deferred_streaming.into_inner()
+        && resp.status == 200
+        && resp.body.is_empty()
+      {
+        let sreq = streaming_req.map_body(|b| IncomingBodyStream::from_buffered_request(b, req_trailers));
+        if let RouteMatch::Hit(handler, params) = self.match_route(sreq.path(), &sreq.method)
+          && let HandlerKind::Streaming(h) = &handler.handler
+        {
+          writer.append_headers(resp.headers);
+          return h(sreq, params, &self.state, writer);
+        }
+      }
+      if is_head.get() {
+        resp.body.clear();
+        resp.trailers = None;
+      }
+      return writer.send(resp);
     }
 
     match self.match_route(req.path(), &req.method) {
