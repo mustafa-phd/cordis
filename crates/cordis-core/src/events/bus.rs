@@ -148,7 +148,13 @@ impl EventBus {
       return;
     };
     let mut p = &payload;
-    let eligible = |h: &HookEntry, p: &&E::Payload| h.check_eligible_for(scope, *p);
+    let is_internal_non_fiber = const { is_internal_event_name(E::NAME) } && !payload_needs_auth::<E::Payload>();
+    let eligible = |h: &HookEntry, p: &&E::Payload| {
+      if is_internal_non_fiber && !h.is_root && !h.fiber_path.as_ref().is_some_and(|fp| fp.is_ancestor_of(emitter)) {
+        return Err(SkipReason::OutOfScope);
+      }
+      h.check_eligible_for(scope, *p)
+    };
     let dispatch = |h: &HookEntry, wild: Option<&WildcardFn>, p: &mut &E::Payload, _: &mut EventControl| Self::dispatch_sync::<E>(h, wild, *p);
     if self.is_traced() {
       let pair = self.run_sync_entries_with::<true, E, _>((Some(entries), EventListenerKind::Sync, scope), &mut p, eligible, |_| true, dispatch);
@@ -371,7 +377,7 @@ impl EventBus {
   #[inline(always)]
   pub(super) fn fast_entry_eligible<P: 'static>(snap: &HookSnap, shard_ep: &AtomicU64, all_unscoped: bool, target_scope: &[u64], snap_ep: u64, i: usize, payload: &P) -> bool {
     (all_unscoped || scope_tag_matches(snap.scopes()[i], target_scope))
-      && (TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() || snap.entries[i].allows_payload(payload))
+      && (!payload_needs_auth::<P>() || snap.entries[i].allows_payload(payload))
       && (shard_ep.load(Ordering::Relaxed) == snap_ep || Self::check_entry_alive_cold(&snap.entries, i))
   }
   #[inline(always)]
@@ -471,7 +477,7 @@ pub(super) struct FastEntryGate<'a> {
 impl<'a> FastEntryGate<'a> {
   #[inline(always)]
   pub(super) fn is_unscoped_fast_for<P: 'static>(shard_ep: &AtomicU64, snap: &HookSnap) -> bool {
-    TypeId::of::<P>() != TypeId::of::<FiberErrorReport>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
+    !payload_needs_auth::<P>() && (shard_ep.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch
   }
   #[inline(always)]
   pub(super) fn new<P: 'static>(snap: &'a HookSnap, shard_ep: &'a AtomicU64, scope: &'a Scope) -> Self {

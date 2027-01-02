@@ -631,3 +631,278 @@ async fn nested_and_tagged_scopes_sharing_shadowing_disposables_and_lifo_cascade
   t_sync.dispose_scope_sync().unwrap();
   assert_eq!(*sync_log.lock().unwrap(), vec!["child", "parent"]);
 }
+
+#[tokio::test]
+async fn scope_store_sync_disposal_rollback_preserves_all_unvisited_children_and_lifo_order() {
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+  let parent = root.with_child_scope();
+  for tag in ["p1", "p2"] {
+    let l = Arc::clone(&log);
+    parent
+      .on_dispose(move || {
+        l.lock().unwrap().push(tag);
+        Ok(())
+      })
+      .unwrap();
+  }
+
+  // Three child scopes: c1 (sync, unvisited when c2 fails), c2 (async), c3 (sync).
+  let c1 = parent.with_child_scope();
+  {
+    let l = Arc::clone(&log);
+    c1.on_dispose(move || {
+      l.lock().unwrap().push("c1");
+      Ok(())
+    })
+    .unwrap();
+  }
+  let c2 = parent.with_child_scope();
+  {
+    let l = Arc::clone(&log);
+    c2.effect(
+      move || {
+        let l = Arc::clone(&l);
+        Ok(EffectOutput::async_fn(move || async move {
+          l.lock().unwrap().push("c2_async");
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+  }
+  let c3 = parent.with_child_scope();
+  {
+    let l = Arc::clone(&log);
+    c3.on_dispose(move || {
+      l.lock().unwrap().push("c3");
+      Ok(())
+    })
+    .unwrap();
+  }
+
+  // Sync disposal must fail with AsyncDisposalRequired without orphaning c1 or reversing p1/p2.
+  assert!(matches!(parent.dispose_scope_sync(), Err(CoreError::AsyncDisposalRequired)));
+  assert!(log.lock().unwrap().is_empty(), "pre-check must not partially dispose before failing");
+
+  // Subsequent async disposal must dispose all children and parent disposables in exact LIFO order.
+  parent.dispose_scope().await.unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["c3", "c2_async", "c1", "p2", "p1"]);
+}
+
+#[test]
+fn scope_store_concurrent_is_sync_disposable_and_dispose_sync_never_deadlocks() {
+  use std::sync::Barrier;
+  for _ in 0..25 {
+    let root = Context::new();
+    let parent = root.with_child_scope();
+    let child = parent.with_child_scope();
+    parent.on_dispose(|| Ok(())).unwrap();
+    child.on_dispose(|| Ok(())).unwrap();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let (b1, b2) = (Arc::clone(&barrier), Arc::clone(&barrier));
+    let (p1, p2) = (parent.clone(), parent.clone());
+
+    let t1 = std::thread::spawn(move || {
+      b1.wait();
+      for _ in 0..20 {
+        let _ = p1.dispose_scope_sync();
+      }
+    });
+    let t2 = std::thread::spawn(move || {
+      b2.wait();
+      for _ in 0..20 {
+        let sub = p2.with_child_scope();
+        let _ = sub.on_dispose(|| Ok(()));
+        let _ = sub.dispose_scope_sync();
+      }
+    });
+
+    barrier.wait();
+    for _ in 0..20 {
+      let _ = child.dispose_scope_sync();
+    }
+    t1.join().unwrap();
+    t2.join().unwrap();
+  }
+}
+
+#[tokio::test]
+async fn disposed_child_scope_rejects_parent_seeds_and_tagged_scoped_services() {
+  #[derive(Debug)]
+  struct ParentTaggedSvc(u32);
+  cordis_core::impl_service!(ParentTaggedSvc => "parent_tagged_svc");
+
+  #[derive(Debug)]
+  struct LocalScopedSvc(u32);
+  cordis_core::impl_service!(LocalScopedSvc => "local_scoped_svc");
+
+  let root = Context::new();
+  root.provide(Arc::new(UnrelatedSingleton("still-live"))).unwrap();
+  root.provide_tagged_scoped("tenant", |_ctx| Ok(Arc::new(ParentTaggedSvc(7)))).unwrap();
+  root.provide_scoped(|_ctx| Ok(Arc::new(LocalScopedSvc(9)))).unwrap();
+
+  let parent = root.with_tagged_scope("tenant");
+  parent.seed_scoped(Arc::new(SeededItem(77))).unwrap();
+  let child = parent.with_child_scope();
+
+  assert_eq!(child.service::<SeededItem>().unwrap().0, 77);
+  assert_eq!(child.service::<ParentTaggedSvc>().unwrap().0, 7);
+  assert_eq!(child.service::<LocalScopedSvc>().unwrap().0, 9);
+
+  // Dispose only the child scope while parent remains open.
+  child.dispose_scope().await.unwrap();
+
+  assert!(matches!(child.service::<SeededItem>(), Err(CoreError::Disposed)));
+  assert!(matches!(child.service::<ParentTaggedSvc>(), Err(CoreError::Disposed)));
+  assert!(matches!(child.service::<LocalScopedSvc>(), Err(CoreError::Disposed)));
+  // Unrelated root singleton remains accessible.
+  assert_eq!(child.service::<UnrelatedSingleton>().unwrap().0, "still-live");
+
+  // Parent scope itself remains live and unaffected.
+  assert_eq!(parent.service::<SeededItem>().unwrap().0, 77);
+  assert_eq!(parent.service::<ParentTaggedSvc>().unwrap().0, 7);
+}
+
+#[tokio::test]
+async fn transient_factories_bind_to_caller_child_scope_across_primary_multi_and_keyed() {
+  use cordis_core::MultiLifetime;
+  #[derive(Debug)]
+  struct SyncPrimaryTransient(u32);
+  cordis_core::impl_service!(SyncPrimaryTransient => "sync_primary_transient");
+
+  #[derive(Debug)]
+  struct AsyncPrimaryTransient(u32);
+  cordis_core::impl_service!(AsyncPrimaryTransient => "async_primary_transient");
+
+  #[derive(Debug)]
+  struct MultiTransient(u32);
+  cordis_core::impl_service!(MultiTransient => "multi_transient");
+
+  #[derive(Debug)]
+  struct KeyedTransient(u32);
+  cordis_core::impl_service!(KeyedTransient => "keyed_transient");
+
+  let root = Context::new();
+  let disposed = Arc::new(Mutex::new(Vec::<String>::new()));
+
+  let d1 = Arc::clone(&disposed);
+  root
+    .provide_transient(move |ctx| {
+      let id = ctx.service::<SeededItem>()?.0;
+      let d = Arc::clone(&d1);
+      ctx.on_dispose(move || {
+        d.lock().unwrap().push(format!("primary_sync:{id}"));
+        Ok(())
+      })?;
+      Ok(Arc::new(SyncPrimaryTransient(id)))
+    })
+    .unwrap();
+
+  let d2 = Arc::clone(&disposed);
+  root
+    .provide_transient_async(move |ctx| {
+      let d = Arc::clone(&d2);
+      async move {
+        let id = ctx.service::<SeededItem>()?.0;
+        ctx.on_dispose(move || {
+          d.lock().unwrap().push(format!("primary_async:{id}"));
+          Ok(())
+        })?;
+        Ok(Arc::new(AsyncPrimaryTransient(id)))
+      }
+    })
+    .unwrap();
+
+  let d3 = Arc::clone(&disposed);
+  root
+    .provide_multi_factory(MultiLifetime::Transient, 0, move |ctx| {
+      let id = ctx.service::<SeededItem>()?.0;
+      let d = Arc::clone(&d3);
+      ctx.on_dispose(move || {
+        d.lock().unwrap().push(format!("multi_sync:{id}"));
+        Ok(())
+      })?;
+      Ok(Arc::new(MultiTransient(id)))
+    })
+    .unwrap();
+
+  let d4 = Arc::clone(&disposed);
+  root
+    .provide_multi_factory_async(MultiLifetime::Transient, 1, move |ctx| {
+      let d = Arc::clone(&d4);
+      async move {
+        let id = ctx.service::<SeededItem>()?.0;
+        ctx.on_dispose(move || {
+          d.lock().unwrap().push(format!("multi_async:{id}"));
+          Ok(())
+        })?;
+        Ok(Arc::new(MultiTransient(id + 1000)))
+      }
+    })
+    .unwrap();
+
+  let d5 = Arc::clone(&disposed);
+  root
+    .provide_keyed_factory("sync", MultiLifetime::Transient, move |ctx| {
+      let id = ctx.service::<SeededItem>()?.0;
+      let d = Arc::clone(&d5);
+      ctx.on_dispose(move || {
+        d.lock().unwrap().push(format!("keyed_sync:{id}"));
+        Ok(())
+      })?;
+      Ok(Arc::new(KeyedTransient(id)))
+    })
+    .unwrap();
+
+  let d6 = Arc::clone(&disposed);
+  root
+    .provide_keyed_factory_async("async", MultiLifetime::Transient, move |ctx| {
+      let d = Arc::clone(&d6);
+      async move {
+        let id = ctx.service::<SeededItem>()?.0;
+        ctx.on_dispose(move || {
+          d.lock().unwrap().push(format!("keyed_async:{id}"));
+          Ok(())
+        })?;
+        Ok(Arc::new(KeyedTransient(id + 2000)))
+      }
+    })
+    .unwrap();
+
+  let s1 = root.with_child_scope();
+  s1.seed_scoped(Arc::new(SeededItem(101))).unwrap();
+  let s2 = root.with_child_scope();
+  s2.seed_scoped(Arc::new(SeededItem(202))).unwrap();
+
+  assert_eq!(s1.service::<SyncPrimaryTransient>().unwrap().0, 101);
+  assert_eq!(s1.service_async::<AsyncPrimaryTransient>().await.unwrap().0, 101);
+  let m1: Vec<u32> = s1.multi_services_async::<MultiTransient>().await.unwrap().into_iter().map(|s| s.0).collect();
+  assert_eq!(m1, vec![101, 1101]);
+  assert_eq!(s1.service_keyed::<KeyedTransient>("sync").unwrap().0, 101);
+  assert_eq!(s1.service_keyed_async::<KeyedTransient>("async").await.unwrap().0, 2101);
+
+  assert_eq!(s2.service::<SyncPrimaryTransient>().unwrap().0, 202);
+  assert_eq!(s2.service_async::<AsyncPrimaryTransient>().await.unwrap().0, 202);
+  assert_eq!(s2.service_keyed::<KeyedTransient>("sync").unwrap().0, 202);
+
+  // Disposing s1 cleans up only s1's transient disposables (not s2's and not leaked onto root).
+  s1.dispose_scope().await.unwrap();
+  let mut after_s1 = disposed.lock().unwrap().clone();
+  after_s1.sort();
+  assert_eq!(after_s1, vec!["keyed_async:101", "keyed_sync:101", "multi_async:101", "multi_sync:101", "primary_async:101", "primary_sync:101",]);
+
+  // Disposed child scope rejects further transient resolution with CoreError::Disposed.
+  assert!(matches!(s1.service::<SyncPrimaryTransient>(), Err(CoreError::Disposed)));
+  assert!(matches!(s1.service_async::<AsyncPrimaryTransient>().await, Err(CoreError::Disposed)));
+
+  // Disposing s2 cleans up s2's transient disposables.
+  s2.dispose_scope().await.unwrap();
+  let after_s2 = disposed.lock().unwrap().clone();
+  assert!(after_s2.contains(&"primary_sync:202".to_owned()));
+  assert!(after_s2.contains(&"primary_async:202".to_owned()));
+  assert!(after_s2.contains(&"keyed_sync:202".to_owned()));
+}

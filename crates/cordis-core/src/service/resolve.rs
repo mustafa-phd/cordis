@@ -171,7 +171,7 @@ impl ServiceRegistryInner {
       SlotData::Eager(v) => Ok(Some(v)),
       SlotData::StaleEager => self.recompose_stale_eager(binding).map(Some),
       SlotData::Lazy(lazy) => self.materialize_slot(binding, &lazy).map(Some),
-      SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create()?, &binding.ctx, binding.visibility).map(Some),
+      SlotData::Transient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create(ctx)?, &binding.ctx, binding.visibility).map(Some),
       SlotData::Scoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped(ctx, &self.lazy_coord)?, &binding.ctx, binding.visibility).map(Some),
       SlotData::AsyncLazy(_) | SlotData::AsyncTransient(_) | SlotData::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(binding.name.as_ref().to_owned())),
       SlotData::Alias { .. } | SlotData::Reserved => Ok(None),
@@ -180,7 +180,7 @@ impl ServiceRegistryInner {
   async fn materialize_data_async(&self, ctx: &Context, binding: &Arc<ServiceBinding>, data: SlotData) -> Result<Option<AnyArc>, CoreError> {
     match data {
       SlotData::AsyncLazy(lazy) => self.materialize_async_slot(binding, &lazy).await.map(Some),
-      SlotData::AsyncTransient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create_async().await?, &binding.ctx, binding.visibility).map(Some),
+      SlotData::AsyncTransient(transient) => self.apply_decorators(&binding.name, binding.realm, transient.create_async(ctx).await?, &binding.ctx, binding.visibility).map(Some),
       SlotData::AsyncScoped(scoped) => self.apply_decorators(&binding.name, binding.realm, scoped.get_or_init_scoped_async(ctx, &self.async_coord).await?, &binding.ctx, binding.visibility).map(Some),
       sync => self.materialize_data(ctx, binding, sync),
     }

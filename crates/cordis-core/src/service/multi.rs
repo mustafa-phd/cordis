@@ -39,7 +39,7 @@ impl MultiSlot {
     match self {
       Self::Eager(v) => Ok(Arc::clone(v)),
       Self::Lazy(slot) => slot.get_or_init(&svcs.lazy_coord),
-      Self::Transient(slot) => slot.create(),
+      Self::Transient(slot) => slot.create(ctx),
       Self::Scoped(slot) => slot.get_or_init_scoped(ctx, &svcs.lazy_coord),
       Self::AsyncLazy(_) | Self::AsyncTransient(_) | Self::AsyncScoped(_) => Err(CoreError::AsyncResolutionRequired(name.to_owned())),
     }
@@ -47,7 +47,7 @@ impl MultiSlot {
   pub(super) async fn materialize_async(&self, name: &str, ctx: &Context, svcs: &ServiceRegistryInner) -> Result<AnyArc, CoreError> {
     match self {
       Self::AsyncLazy(slot) => slot.get_or_init_async(&svcs.async_coord).await,
-      Self::AsyncTransient(slot) => slot.create_async().await,
+      Self::AsyncTransient(slot) => slot.create_async(ctx).await,
       Self::AsyncScoped(slot) => slot.get_or_init_scoped_async(ctx, &svcs.async_coord).await,
       _ => self.materialize_sync(name, ctx, svcs),
     }

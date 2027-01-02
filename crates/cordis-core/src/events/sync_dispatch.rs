@@ -147,7 +147,7 @@ fn run_unscoped_sync_loop<const CHUNK8: bool, F, E: fmt::Display>(
 fn run_packed_sync_loop<E: EventKey<Mode = SyncMode>>(
   entries: &[Arc<HookEntry>], scopes: &[ScopeTag], all_unscoped: bool, len: usize, scope: &Scope, payload: &E::Payload, mut invoke: impl FnMut(usize, &WildcardEvent<'_>, &mut Option<Box<ErrList>>),
 ) -> Result<usize, Box<AggregateError>> {
-  let is_err_rep = TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>();
+  let needs_auth = payload_needs_auth::<E::Payload>();
   let target_scope: &[u64] = &scope.0;
   let ev = WildcardEvent { name: E::NAME, payload };
   let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
@@ -160,7 +160,7 @@ fn run_packed_sync_loop<E: EventKey<Mode = SyncMode>>(
     |_| false,
     |idx, skipped, errs| {
       let h = &entries[idx];
-      if (!all_unscoped && !scope_tag_matches(scopes[idx], target_scope)) || (is_err_rep && !h.allows_payload(payload)) || !h.is_alive() {
+      if (!all_unscoped && !scope_tag_matches(scopes[idx], target_scope)) || (needs_auth && !h.allows_payload(payload)) || !h.is_alive() {
         *skipped = skipped.wrapping_add(1);
       } else {
         invoke(idx, &ev, errs);
@@ -272,19 +272,19 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
     if (shard.dispose_epoch.load(Ordering::Relaxed) | UNSCOPED_BIT) == snap.dispose_epoch {
       match fast {
         FastSync::One(f) => {
-          if TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>() && !snap.entries[0].allows_payload(payload) {
+          if payload_needs_auth::<E::Payload>() && !snap.entries[0].allows_payload(payload) {
             return Some(Ok(0));
           }
           return Some(Self::run_fast_one(E::NAME, || f.call(payload)).map(|()| 1));
         }
-        FastSync::Two(pair) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
+        FastSync::Two(pair) if !payload_needs_auth::<E::Payload>() => {
           let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
           return Some(EventBus::run_fast_two(E::NAME, us, pair, |f| f.call(payload)));
         }
-        FastSync::Many(slice) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
+        FastSync::Many(slice) if !payload_needs_auth::<E::Payload>() => {
           return Some(EventBus::run_fast_sync_unscoped(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, slice, payload));
         }
-        FastSync::Mono(batch) if TypeId::of::<E::Payload>() != TypeId::of::<FiberErrorReport>() => {
+        FastSync::Mono(batch) if !payload_needs_auth::<E::Payload>() => {
           return Some(batch.run_unscoped(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, payload));
         }
         _ => {}
@@ -477,11 +477,11 @@ impl EventBus {
     ctx: FastDispatchCtx<'_>, count: usize, state: &mut S, mut allows: impl FnMut(&HookEntry, &S) -> bool, mut call: impl FnMut(usize, &mut S) -> Option<ErrMsg>, stopped: impl Fn(&S) -> bool,
   ) -> Result<usize, Box<AggregateError>> {
     let FastDispatchCtx { name, snap, dispose_epoch: bus_disp_ep, scope } = ctx;
-    let (snap_disp_ep, is_err_rep) = (snap.dispose_epoch(), TypeId::of::<P>() == TypeId::of::<FiberErrorReport>());
+    let (snap_disp_ep, needs_auth) = (snap.dispose_epoch(), payload_needs_auth::<P>());
     let (scopes, target_scope) = if SCOPED { (snap.scopes(), &*scope.0) } else { (&[][..], &[][..]) };
     let len = if SCOPED {
       count.min(scopes.len())
-    } else if is_err_rep {
+    } else if needs_auth {
       count.min(snap.entries.len())
     } else {
       count
@@ -489,7 +489,7 @@ impl EventBus {
     let (mut next_i, mut skipped, mut errs): (usize, usize, Option<Box<ErrList>>) = (0, 0, None);
     run_panic_resuming_loop::<STOPPABLE, _>(name, len, &mut next_i, state, &mut errs, &stopped, |idx, state, errs| {
       if (SCOPED && !scope_tag_matches(scopes[idx], target_scope))
-        || (is_err_rep && !allows(&snap.entries[idx], state))
+        || (needs_auth && !allows(&snap.entries[idx], state))
         || (bus_disp_ep.load(Ordering::Relaxed) != snap_disp_ep && !Self::check_entry_alive_cold(&snap.entries, idx))
       {
         skipped = skipped.wrapping_add(1);
@@ -687,11 +687,7 @@ impl EventBus {
     }
     let gate = FastEntryGate::new::<E::Payload>(snap, &shard.dispose_epoch, scope);
     let slice = fast.as_slice();
-    let len = if snap.all_unscoped() {
-      if TypeId::of::<E::Payload>() == TypeId::of::<FiberErrorReport>() { slice.len().min(snap.entries.len()) } else { slice.len() }
-    } else {
-      slice.len().min(snap.scopes().len())
-    };
+    let len = if snap.all_unscoped() { if payload_needs_auth::<E::Payload>() { slice.len().min(snap.entries.len()) } else { slice.len() } } else { slice.len().min(snap.scopes().len()) };
     Some(Self::collect_sync_loop(E::NAME, &slice[..len], payload, |idx| gate.eligible(idx, payload)))
   }
   #[cold]

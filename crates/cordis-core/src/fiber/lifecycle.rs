@@ -188,24 +188,23 @@ impl Fiber {
     Ok(self.push_internal_disposable(&mut d, disposer, Some(label)))
   }
   #[inline]
-  pub(super) fn emit_internal_status(&self, old_state: FiberState, new_state: FiberState) {
-    if old_state != new_state && self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
-      if let Some(parent) = &self.inner.parent {
-        parent.emit_internal_with::<crate::events::InternalStatusEvent>(|| crate::events::InternalStatusPayload { fiber: self.clone(), old_state, new_state });
-      } else {
-        self.ctx().emit_internal_with::<crate::events::InternalStatusEvent>(|| crate::events::InternalStatusPayload { fiber: self.clone(), old_state, new_state });
+  fn emit_internal_from_parent<E: crate::events::EventKey<Mode = crate::events::SyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) {
+    if self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
+      match &self.inner.parent {
+        Some(parent) => parent.emit_internal_with::<E>(make_payload),
+        None => self.ctx().emit_internal_with::<E>(make_payload),
       }
     }
   }
   #[inline]
-  pub(super) fn emit_internal_fiber_disposed(&self) {
-    if self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
-      if let Some(parent) = &self.inner.parent {
-        parent.emit_internal_with::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: self.clone(), disposed: true });
-      } else {
-        self.ctx().emit_internal_with::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: self.clone(), disposed: true });
-      }
+  pub(super) fn emit_internal_status(&self, old_state: FiberState, new_state: FiberState) {
+    if old_state != new_state {
+      self.emit_internal_from_parent::<crate::events::InternalStatusEvent>(|| crate::events::InternalStatusPayload { fiber: self.clone(), old_state, new_state });
     }
+  }
+  #[inline]
+  pub(super) fn emit_internal_fiber_disposed(&self) {
+    self.emit_internal_from_parent::<crate::events::InternalFiberEvent>(|| crate::events::InternalFiberPayload { fiber: self.clone(), disposed: true });
   }
   pub(super) fn set_state_locked(&self, d: &mut FiberData, st: FiberState) -> StateTransition {
     let old = d.state;
