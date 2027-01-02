@@ -34,17 +34,16 @@ fn fallback_timing_start() -> FallbackTimingStart {
 }
 
 #[inline]
+#[cfg(not(target_arch = "wasm32"))]
 fn finish_fallback_timing(start: FallbackTimingStart) -> HttpTiming {
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let elapsed = start.elapsed();
-    HttpTiming { dns_lookup: None, tcp_connect: None, tls_handshake: None, ttfb: elapsed, total: elapsed }
-  }
-  #[cfg(target_arch = "wasm32")]
-  {
-    let _ = start;
-    HttpTiming::default()
-  }
+  let elapsed = start.elapsed();
+  HttpTiming { dns_lookup: None, tcp_connect: None, tls_handshake: None, ttfb: elapsed, total: elapsed }
+}
+
+#[inline]
+#[cfg(target_arch = "wasm32")]
+fn finish_fallback_timing((): FallbackTimingStart) -> HttpTiming {
+  HttpTiming::default()
 }
 fn normalize_method(mut s: String) -> Cow<'static, str> {
   let t = s.trim();

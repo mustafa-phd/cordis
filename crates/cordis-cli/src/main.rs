@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![recursion_limit = "256"]
 #[cfg(not(target_arch = "wasm32"))]
 mod app {
   use cordis_cli::*;

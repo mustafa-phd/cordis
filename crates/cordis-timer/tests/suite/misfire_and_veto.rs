@@ -616,3 +616,52 @@ async fn burst_overdue_allow_all_wakes_when_update_options_raises_max_concurrent
   h.cancel();
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn veto_bail_with_no_listener_and_dynamic_listener_lifecycle() {
+  let (root, timer) = (Context::new(), TimerService);
+  let ran = Arc::new(AtomicUsize::new(0));
+  let ran_c = Arc::clone(&ran);
+  let h = timer
+    .schedule_in(&root, TimerSchedule::Every(Duration::from_millis(50)), JobOptions::new().with_name("lazy-veto-job").with_group("lazy-veto-grp"), move || {
+      let c = Arc::clone(&ran_c);
+      async move {
+        c.fetch_add(1, Ordering::AcqRel);
+      }
+    })
+    .unwrap();
+
+  // 1. No TimerVetoEvent listener registered: lazy bail_with fast path allows execution.
+  adv_ms(50).await;
+  yield_until(|| ran.load(Ordering::Acquire) == 1, "first tick ran without veto listener").await;
+
+  // 2. Attach a TimerVetoEvent listener: payload is constructed accurately and veto skips the run.
+  let seen = Arc::new(Mutex::new(Vec::<TimerVetoPayload>::new()));
+  let seen_c = Arc::clone(&seen);
+  let sub = root.on_default::<TimerVetoEvent, _>(move |ev| {
+    seen_c.lock().unwrap().push(ev.clone());
+    Ok(Some("maintenance".to_owned()))
+  });
+
+  adv_ms(50).await;
+  tokio::task::yield_now().await;
+  assert_eq!(ran.load(Ordering::Acquire), 1, "vetoed tick must not execute callback");
+  {
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].job_id, h.id());
+    assert_eq!(captured[0].name.as_deref(), Some("lazy-veto-job"));
+    assert_eq!(captured[0].group.as_deref(), Some("lazy-veto-grp"));
+    assert_eq!(captured[0].kind, TimerKind::Every);
+    assert!(!captured[0].is_manual_trigger);
+    assert_eq!(captured[0].runs, 1);
+  }
+
+  // 3. Remove veto listener: returns to fast path and resumes firing.
+  sub.unwrap().dispose().await.unwrap();
+  adv_ms(50).await;
+  yield_until(|| ran.load(Ordering::Acquire) == 2, "tick ran after removing veto listener").await;
+
+  h.cancel();
+  root.fiber().dispose().await.unwrap();
+}

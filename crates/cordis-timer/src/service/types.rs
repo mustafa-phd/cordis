@@ -76,8 +76,6 @@ pub enum TimerKind {
   Cron = 2,
   At = 3,
   FixedDelay = 4,
-  #[doc(hidden)]
-  Custom = 5,
 }
 /// Policy controlling how repeating timers handle overdue ticks after a slow run or runtime pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -51,6 +51,44 @@ fn is_valid_sri_integrity(s: &str) -> bool {
 }
 #[cfg(feature = "json")]
 fn is_valid_json_object(s: &str) -> bool {
+  struct StrictJsonVal;
+  impl<'de> serde::de::Deserialize<'de> for StrictJsonVal {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      d.deserialize_any(StrictJsonVal)
+    }
+  }
+  impl<'de> serde::de::Visitor<'de> for StrictJsonVal {
+    type Value = Self;
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("valid JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+      Ok(Self)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+      while seq.next_element::<Self>()?.is_some() {}
+      Ok(Self)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+      while map.next_entry::<Self, Self>()?.is_some() {}
+      Ok(Self)
+    }
+  }
   struct JsonObjectCheck;
   impl<'de> serde::de::Visitor<'de> for JsonObjectCheck {
     type Value = ();
@@ -58,7 +96,7 @@ fn is_valid_json_object(s: &str) -> bool {
       f.write_str("a JSON object")
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-      while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+      while map.next_entry::<StrictJsonVal, StrictJsonVal>()?.is_some() {}
       Ok(())
     }
   }

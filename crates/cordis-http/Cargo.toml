@@ -37,14 +37,14 @@ ntex = { workspace = true, features = ["tokio"] }
 ntex-httparse = { workspace = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
-rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"], optional = true }
+rustls-webpki = { workspace = true, optional = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "macros", "net", "test-util"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 
 [lints]
 workspace = true
