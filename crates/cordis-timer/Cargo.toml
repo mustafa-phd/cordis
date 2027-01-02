@@ -9,11 +9,6 @@ repository.workspace = true
 
 [features]
 default = []
-reclaim-test-hooks = []
-
-[[test]]
-name = "reclaimer_fallback"
-required-features = ["reclaim-test-hooks"]
 
 [dependencies]
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
