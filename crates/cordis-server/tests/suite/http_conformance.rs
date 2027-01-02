@@ -729,15 +729,21 @@ async fn credentialed_cors_rejects_reflect_and_wildcards_over_live_http() {
   let (ctx, srv) = start_no_comp().await;
 
   // Reject Reflect and Any with credentials: true
-  assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).is_err());
-  assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).is_err());
+  let err = cors::register(&ctx, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap_err();
+  assert!(err.to_string().contains("credentials"), "unexpected error: {err}");
+  let err = cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).unwrap_err();
+  assert!(err.to_string().contains("credentials"), "unexpected error: {err}");
 
   // Reject wildcard '*' in methods, allowed_headers, and exposed_headers when credentials: true
   let base_exact = CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, ..CorsConfig::default() };
-  assert!(cors::register(&ctx, CorsConfig { methods: vec!["GET".into(), " * ".into()], ..base_exact.clone() }).is_err());
-  assert!(cors::register(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), ..base_exact.clone() }).is_err());
-  assert!(cors::register(&ctx, CorsConfig { exposed_headers: vec![" * ".into()], ..base_exact.clone() }).is_err());
-  assert!(cors::register_with_origin(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), credentials: true, ..CorsConfig::default() }, |_, _| true).is_err());
+  let err = cors::register(&ctx, CorsConfig { methods: vec!["GET".into(), " * ".into()], ..base_exact.clone() }).unwrap_err();
+  assert!(err.to_string().contains("wildcard") || err.to_string().contains("credentials"), "unexpected error: {err}");
+  let err = cors::register(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), ..base_exact.clone() }).unwrap_err();
+  assert!(err.to_string().contains("wildcard") || err.to_string().contains("credentials"), "unexpected error: {err}");
+  let err = cors::register(&ctx, CorsConfig { exposed_headers: vec![" * ".into()], ..base_exact.clone() }).unwrap_err();
+  assert!(err.to_string().contains("wildcard") || err.to_string().contains("credentials"), "unexpected error: {err}");
+  let err = cors::register_with_origin(&ctx, CorsConfig { allowed_headers: Some(vec!["*".into()]), credentials: true, ..CorsConfig::default() }, |_, _| true).unwrap_err();
+  assert!(err.to_string().contains("wildcard") || err.to_string().contains("credentials"), "unexpected error: {err}");
 
   // Explicit origin + non-wildcard headers with credentials: true succeeds over live HTTP
   cors::register(

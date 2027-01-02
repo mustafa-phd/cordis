@@ -6,26 +6,26 @@ fn cur_obj<'a>(cur: &'a Option<ConfigValue>, entries: &'a ConfigObject) -> &'a C
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct DepSchemaCtx<'a> {
-  pub(super) obj: &'a CompiledObject,
-  pub(super) fields: &'a [CompiledField],
-  pub(super) val: &'a ConfigValue,
-  pub(super) entries: &'a ConfigObject,
+struct DepSchemaCtx<'a> {
+  obj: &'a CompiledObject,
+  fields: &'a [CompiledField],
+  val: &'a ConfigValue,
+  entries: &'a ConfigObject,
 }
 
 impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
-  pub(super) fn check_missing_req<const SILENT: bool>(&self, fields: &[CompiledField], wi: usize, missing: u64) -> Result<(), EvalErr> {
+  fn check_missing_req<const SILENT: bool>(&self, fields: &[CompiledField], wi: usize, missing: u64) -> Result<(), EvalErr> {
     (missing == 0)
       .then_some(())
       .ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))
   }
   #[inline(always)]
-  pub(super) fn has_dep_key(&self, field_idx: u32, span: Span, seen: &[u64], entries: &ConfigObject) -> bool {
+  fn has_dep_key(&self, field_idx: u32, span: Span, seen: &[u64], entries: &ConfigObject) -> bool {
     if field_idx != NO_IDX { (seen[field_idx as usize >> 6] & (1u64 << (field_idx & 63))) != 0 } else { entries.contains_key(self.str_at(span)) }
   }
   #[cold]
-  pub(super) fn check_dep_req<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &[u64], entries: &ConfigObject) -> Result<(), EvalErr> {
+  fn check_dep_req<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &[u64], entries: &ConfigObject) -> Result<(), EvalErr> {
     let mw = seen.len();
     for dr in &self.dep_reqs[obj.dep_reqs.0 as usize..obj.dep_reqs.1 as usize] {
       if !self.has_dep_key(dr.trig_field, dr.trig_span, seen, entries) {
@@ -51,7 +51,7 @@ impl CompiledSchema {
   }
   #[cold]
   #[inline(never)]
-  pub(super) fn eval_dep_schemas<const SILENT: bool, M: EvalMode>(&self, ctx: DepSchemaCtx<'_>, seen: &mut [u64], cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
+  fn eval_dep_schemas<const SILENT: bool, M: EvalMode>(&self, ctx: DepSchemaCtx<'_>, seen: &mut [u64], cur: &mut Option<ConfigValue>, d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
     let DepSchemaCtx { obj, fields, val, entries } = ctx;
     let (ds, bytes, child_depth) = (&self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize], self.strings.as_bytes(), d + 1);
     if !M::CARRY_VALUE {

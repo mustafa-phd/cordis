@@ -105,7 +105,7 @@ impl DelegatedRole {
   /// Each `key_id` is already the cached BLAKE3 digest of the corresponding 1,952-byte ML-DSA-65
   /// public key, so hashing the digests cryptographically commits to every authorized key without
   /// rehashing raw public key bytes on lookup.
-  pub(super) fn auth_fingerprint(&self) -> Blake3Hash {
+  fn auth_fingerprint(&self) -> Blake3Hash {
     let mut h = StackBlake3Hasher::<256>::new();
     h.update(b"cordis:integrity:tuf-delegation-auth:v1\0");
     h.update_len_prefixed(self.name.as_bytes());

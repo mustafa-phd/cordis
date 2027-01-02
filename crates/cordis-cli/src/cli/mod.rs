@@ -83,6 +83,7 @@ impl From<CliSyntaxError> for CliError {
     Self::Syntax(err)
   }
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
   CliError::Syntax(CliSyntaxError { command: cmd.into(), message: msg.into() })
 }
@@ -106,9 +107,11 @@ pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
 pub fn discover_config_path(start_dir: &std::path::Path) -> String {
   start_dir.ancestors().find_map(|d| ["cordis.yml", "cordis.yaml"].into_iter().map(|n| d.join(n)).find(|p| p.is_file())).map_or_else(|| "./cordis.yml".to_owned(), |p| p.to_string_lossy().into_owned())
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn format_did_you_mean(input: &str, cands: &[&str], prefix: &str) -> String {
   find_closest_match(&input.to_ascii_lowercase(), cands).map_or_else(String::new, |m| format!(" Did you mean '{prefix}{m}'?"))
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn format_invalid_opt_value(lbl: &str, raw: &str, valid: &[&str]) -> String {
   format!("invalid value `{raw}` for `{lbl}` (expected one of: {}).{}", valid.join(", "), format_did_you_mean(raw, valid, ""))
 }
@@ -142,6 +145,7 @@ impl GlobalOptions {
     CliOutputOptions { quiet: self.quiet, verbose: self.verbose, color: self.color }
   }
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl CmdOptIndex {
   #[inline]
   fn get_short(&self, ch: char) -> Option<usize> {
@@ -184,6 +188,7 @@ pub enum ColorChoice {
 }
 impl_cli_enum!(ColorChoice, "invalid color mode", [(Auto, "auto", ["auto"]), (Always, "always", ["always"]), (Never, "never", ["never"])]);
 impl OptSpec {
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   pub(crate) const fn takes_value(&self) -> bool {
     matches!(self.kind, OptKind::Value(_) | OptKind::Multi(_))
   }
@@ -595,33 +600,30 @@ pub(crate) fn validate_open_path(raw: &str) -> Result<&str, String> {
   Ok(trimmed)
 }
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn is_oci_target_ref(raw: &str) -> bool {
   raw.trim().strip_prefix("oci://").is_some_and(|rest| !rest.trim().is_empty())
 }
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn is_standalone_run_target(raw: &str) -> bool {
   is_wasm_target_path(raw) || is_oci_target_ref(raw)
 }
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) fn is_wasm_target_path(path: &str) -> bool {
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  {
-    cordis_package_wasm::is_wasm_path(path)
-  }
-  #[cfg(not(all(feature = "runtime", not(target_arch = "wasm32"))))]
-  {
-    let s = path.split('#').next().unwrap_or(path);
-    let clean = s.split('?').next().unwrap_or(s).trim();
-    clean.len() >= 5 && clean.as_bytes()[clean.len() - 5..].eq_ignore_ascii_case(b".wasm")
-  }
+  cordis_package_wasm::is_wasm_path(path)
 }
 
 mod parse;
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use parse::CmdOptIndex;
 pub(crate) use parse::SUBCMD_GLOBAL_O;
-pub use parse::{extract_global_options, find_closest_match, show_command_help, show_command_list};
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub use parse::{extract_global_options, find_closest_match};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use parse::{lexopt_parser, opt_index_for_idx, os_to_string, parse_bool_val, take_lexopt_val};
+pub use parse::{show_command_help, show_command_list};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod rt;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

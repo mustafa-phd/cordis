@@ -333,14 +333,18 @@ fn abort_signal_timeout_outside_tokio_runtime() {
   let fired = Arc::new(AtomicUsize::new(0));
   let f2 = Arc::clone(&fired);
   {
-    let sig_drop = AbortSignal::timeout(Duration::from_millis(30));
+    let sig_drop = AbortSignal::timeout(Duration::from_millis(20));
     sig_drop.on_abort(move || {
       f2.fetch_add(1, Ordering::SeqCst);
     });
     drop(sig_drop);
   }
-  let (_never_tx, never_rx) = mpsc::channel::<()>();
-  assert!(never_rx.recv_timeout(Duration::from_millis(60)).is_err());
+  let (sentinel_tx, sentinel_rx) = mpsc::channel();
+  let sentinel = AbortSignal::timeout(Duration::from_millis(50));
+  sentinel.on_abort(move || {
+    let _ = sentinel_tx.send(());
+  });
+  sentinel_rx.recv_timeout(Duration::from_secs(2)).expect("sentinel timeout must fire");
   assert_eq!(fired.load(Ordering::SeqCst), 0);
 
   // Duration::MAX does not panic outside Tokio runtime.

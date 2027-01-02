@@ -9,10 +9,18 @@ pub(super) const MAX_TRAILER_HEADERS: usize = 256;
 pub(super) const MAX_TRAILER_SECTION_BYTES: usize = 64 * 1024;
 const H2_MAX_FRAME_SIZE: usize = 16_384;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct H2FrameHeader {
+  pub(super) len: usize,
+  pub(super) ftype: u8,
+  pub(super) flags: u8,
+  pub(super) stream_id: u32,
+}
+
 #[inline]
-pub(super) fn parse_h2_frame_header(hdr: &[u8; 9]) -> (usize, u8, u8, u32) {
+pub(super) fn parse_h2_frame_header(hdr: &[u8; 9]) -> H2FrameHeader {
   let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
-  (len, hdr[3], hdr[4], u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]))
+  H2FrameHeader { len, ftype: hdr[3], flags: hdr[4], stream_id: u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]) }
 }
 
 pub(in crate::transport) fn parse_trailer_id(raw: &str) -> Option<u128> {

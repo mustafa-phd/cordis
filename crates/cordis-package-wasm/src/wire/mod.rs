@@ -19,9 +19,6 @@ macro_rules! wire_dto {
   ($($(#[$meta:meta])* ser_only $name:ident < $lt:lifetime $(, $tp:ident : $tb:path)? > { $($field:ident: $ty:ty),+ $(,)? };)+) => {
     $(#[derive(Debug, Clone, Copy, Serialize)] $(#[$meta])* pub struct $name<$lt $(, $tp: $tb)?> { $(pub $field: $ty,)+ })+
   };
-  ($(hash $name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
-    $(#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
-  };
   ($($name:ident { $($field:ident: $ty:ty),+ $(,)? };)+) => {
     $(#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct $name { $(pub $field: $ty,)+ })+
   };

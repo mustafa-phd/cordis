@@ -659,7 +659,7 @@ async fn run_guarded_poll_with_interrupt<I>(
   res
 }
 
-pub(super) async fn sleep_retry_backoff<I>(
+async fn sleep_retry_backoff<I>(
   sched: &Scheduler, st: &JobState, task_ctx: &Context, start_gen: u64, delay: Duration, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
 ) -> Result<Option<RunOutcome>, I> {
   let check_stop = || {

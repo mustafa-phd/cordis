@@ -111,6 +111,8 @@ struct ReclaimerState {
   disable_spawn: bool,
   #[cfg(feature = "reclaim-test-hooks")]
   virtual_now: Option<std::time::Instant>,
+  #[cfg(feature = "reclaim-test-hooks")]
+  in_flight: usize,
 }
 
 impl ReclaimerState {
@@ -171,6 +173,8 @@ impl Reclaimer {
         disable_spawn: false,
         #[cfg(feature = "reclaim-test-hooks")]
         virtual_now: None,
+        #[cfg(feature = "reclaim-test-hooks")]
+        in_flight: 0,
       }),
       cvar: Condvar::new(),
     }
@@ -223,6 +227,10 @@ fn reclaimer_loop(reclaimer: &'static Reclaimer) {
         let now = st.now();
         if top.deadline <= now {
           if let Some(Reverse(ready)) = st.queue.pop() {
+            #[cfg(feature = "reclaim-test-hooks")]
+            {
+              st.in_flight += 1;
+            }
             break ready;
           }
           continue;
@@ -236,9 +244,23 @@ fn reclaimer_loop(reclaimer: &'static Reclaimer) {
         st = reclaimer.cvar.wait_timeout(st, wait_dur).unwrap_or_else(std::sync::PoisonError::into_inner).0;
       }
     };
-    if let Some(s) = entry.sched.upgrade()
-      && let Some(next_gen) = s.run_deferred_reclaim(entry.expected_gen)
+    let next_rearm = entry.sched.upgrade().and_then(|s| s.run_deferred_reclaim(entry.expected_gen).map(|next_gen| (s, next_gen)));
+    #[cfg(feature = "reclaim-test-hooks")]
     {
+      let mut st = lock(&reclaimer.state);
+      st.in_flight = st.in_flight.saturating_sub(1);
+      if let Some((s, next_gen)) = next_rearm {
+        if st.stop_requested() {
+          drop(st);
+          s.reclaim_inline_fallback(next_gen);
+          return;
+        }
+        let deadline = st.now() + RECLAIM_GRACE;
+        st.push(deadline, next_gen, Arc::downgrade(&s));
+      }
+    }
+    #[cfg(not(feature = "reclaim-test-hooks"))]
+    if let Some((s, next_gen)) = next_rearm {
       let mut st = lock(&reclaimer.state);
       if st.stop_requested() {
         drop(st);
@@ -290,7 +312,8 @@ pub mod __reclaim_test {
   use super::{Duration, RECLAIMER, lock};
 
   pub fn pending_len() -> usize {
-    lock(&RECLAIMER.state).queue.len()
+    let st = lock(&RECLAIMER.state);
+    st.queue.len() + st.in_flight
   }
 
   pub fn is_worker_live() -> bool {

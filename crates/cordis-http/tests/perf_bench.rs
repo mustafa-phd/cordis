@@ -1159,12 +1159,18 @@ fn perf_bench_multipart_file() {
 
   println!("=== cordis-http Multipart Part::file Streaming Benchmarks ===");
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-  let dir = std::env::temp_dir().join(format!("cordis-http-multipart-bench-{}", std::process::id()));
-  let _ = std::fs::create_dir_all(&dir);
+  struct TempDirGuard(std::path::PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+  let dir = TempDirGuard(std::env::temp_dir().join(format!("cordis-http-multipart-bench-{}", std::process::id())));
+  let _ = std::fs::create_dir_all(&dir.0);
 
   let cases: &[(&str, usize, u32)] = &[("4kib", 4 * 1024, 2_000), ("64kib", 64 * 1024, 1_000), ("1mib", 1024 * 1024, 200)];
   for &(label, size, iters) in cases {
-    let path = dir.join(format!("payload-{label}.bin"));
+    let path = dir.0.join(format!("payload-{label}.bin"));
     let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     std::fs::write(&path, &data).unwrap();
 
@@ -1188,7 +1194,6 @@ fn perf_bench_multipart_file() {
     });
     let _ = std::fs::remove_file(&path);
   }
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

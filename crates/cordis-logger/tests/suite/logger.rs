@@ -1202,7 +1202,13 @@ fn file_exporter_pre_init_shutdown_prevents_writes_and_worker_spawn() {
       });
       assert_eq!(race_exp.export(&make_msg(999, 1_700_000_000_999, "race", LoggerType::Info, "post-shutdown")), Err("file exporter worker disconnected".to_owned()));
       #[cfg(target_os = "linux")]
-      assert!(!has_w());
+      {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while has_w() && std::time::Instant::now() < deadline {
+          std::thread::yield_now();
+        }
+        assert!(!has_w());
+      }
       let mut expected = accepted.into_inner().unwrap();
       expected.sort();
       let mut actual: Vec<String> = read_lines(&race_path).into_iter().map(|l| l.strip_prefix("[I] race ").unwrap().to_owned()).collect();

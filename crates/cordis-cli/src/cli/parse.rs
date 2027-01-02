@@ -1,9 +1,11 @@
 use super::*;
 
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) struct CmdOptIndex {
   pub(super) by_long: FxHashMap<&'static str, u8>,
   pub(super) by_short: [u8; 128],
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) fn opt_index_for_idx(cmd_idx: usize) -> &'static CmdOptIndex {
   static OPT_INDICES: LazyLock<Vec<CmdOptIndex>> = LazyLock::new(|| {
     CMD_SPECS
@@ -22,23 +24,28 @@ pub(super) fn opt_index_for_idx(cmd_idx: usize) -> &'static CmdOptIndex {
   });
   &OPT_INDICES[cmd_idx]
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) fn parse_bool_val(cmd: &str, lbl: &str, raw: &str) -> Result<bool, CliError> {
   let false = ["true", "1", "yes"].iter().any(|s| raw.eq_ignore_ascii_case(s)) else { return Ok(true) };
   let false = ["false", "0", "no"].iter().any(|s| raw.eq_ignore_ascii_case(s)) else { return Ok(false) };
   Err(syn(cmd, format!("invalid boolean `{raw}` for `{lbl}` (expected one of: true, false)")))
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn apply_cwd(cwd: &mut Option<PathBuf>, raw: &str) -> Result<(), CliError> {
   ensure(!raw.is_empty(), || syn("", "global option `-C`/`--cwd` requires a non-empty directory path"))?;
   let p = PathBuf::from(raw);
   *cwd = Some(cwd.take().filter(|_| !p.is_absolute()).map_or_else(|| p.clone(), |prev| prev.join(&p)));
   Ok(())
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) fn os_to_string(v: std::ffi::OsString) -> String {
   v.into_string().unwrap_or_else(|os| os.to_string_lossy().into_owned())
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) fn lexopt_parser<S: AsRef<str>>(args: &[S]) -> lexopt::Parser {
   lexopt::Parser::from_iter(std::iter::once("cordis").chain(args.iter().map(AsRef::as_ref)))
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(super) fn take_lexopt_val(parser: &mut lexopt::Parser, is_short: bool, cmd: &str, err: impl FnOnce() -> String) -> Result<String, CliError> {
   if is_short && let Some(v) = parser.optional_value() {
     let s = os_to_string(v);
@@ -51,6 +58,7 @@ pub(super) fn take_lexopt_val(parser: &mut lexopt::Parser, is_short: bool, cmd: 
 }
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>`, `-q` / `--quiet`,
 /// `--verbose`, and `--color <auto|always|never>` flags before or after any subcommand (stopping at `--`).
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<String>), CliError> {
   let (mut globals, mut out) = (GlobalOptions::default(), Vec::with_capacity(args.len()));
   let (mut active_cmd_idx, mut active_opt_idx, mut seen_cmd, mut seen_cmd_pos) = (None::<usize>, None::<&'static CmdOptIndex>, false, false);
@@ -144,6 +152,7 @@ pub fn extract_global_options(args: &[String]) -> Result<(GlobalOptions, Vec<Str
   }
   Ok((globals, out))
 }
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn find_closest_match<'a>(input: &str, cands: &[&'a str]) -> Option<&'a str> {
   let (mut cap, mut best) = ((input.len() / 2).clamp(1, 3), None::<(usize, &'a str)>);
   for &c in cands {

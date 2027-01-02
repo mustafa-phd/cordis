@@ -15,7 +15,7 @@ pub(in super::super) fn percent_decode(input: &str, plus_as_space: bool) -> Stri
         i += 1;
       }
       b'%' if i + 2 < bytes.len() => {
-        if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+        if let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(bytes[i + 1]), cordis_integrity::hex_nibble(bytes[i + 2])) {
           out.push((hi << 4) | lo);
           i += 3;
         } else {
@@ -30,16 +30,6 @@ pub(in super::super) fn percent_decode(input: &str, plus_as_space: bool) -> Stri
     }
   }
   String::from_utf8_lossy(&out).into_owned()
-}
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
 }
 
 fn push_canonical_segment(out: &mut String, seg: &str) {
@@ -136,7 +126,7 @@ fn decode_path_segment(raw: &str) -> Result<Cow<'_, str>, ()> {
         if i + 2 >= bytes.len() {
           return Err(());
         }
-        let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+        let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(bytes[i + 1]), cordis_integrity::hex_nibble(bytes[i + 2])) else {
           return Err(());
         };
         let decoded = (hi << 4) | lo;

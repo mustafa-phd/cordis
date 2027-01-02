@@ -513,8 +513,10 @@ fn wasi_secrets_inspect_manifest_diff_redaction_and_schema() {
   assert!(!b_dbg.contains("super-secret-bytes") && b_dbg.contains("REDACTED"));
 
   // Manifest validation, canonical digest sensitivity, and declarative schema
-  assert!(WasmPluginManifest::new("bad").with_allowed_secrets(["  "]).validate().is_err());
-  assert!(WasmPluginManifest::new("bad").with_allowed_secret_reveals(["  "]).validate().is_err());
+  let err = WasmPluginManifest::new("bad").with_allowed_secrets(["  "]).validate().unwrap_err();
+  assert!(err.to_string().contains("secret") || err.to_string().contains("empty"), "unexpected error: {err}");
+  let err = WasmPluginManifest::new("bad").with_allowed_secret_reveals(["  "]).validate().unwrap_err();
+  assert!(err.to_string().contains("secret") || err.to_string().contains("empty"), "unexpected error: {err}");
   let m1 = WasmPluginManifest::new("p").with_allowed_secrets(["k1"]);
   let m2 = WasmPluginManifest::new("p").with_allowed_secrets(["k1", "k2"]);
   let m3 = WasmPluginManifest::new("p").with_allowed_secrets(["k1"]).with_allowed_secret_reveals(["k1"]);

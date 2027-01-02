@@ -582,7 +582,7 @@ impl FileState {
     (self.file, self.size, self.bucket) = (Some(file), meta.len(), bucket);
     Ok(())
   }
-  pub(super) fn flush_buf(&mut self) -> io::Result<()> {
+  fn flush_buf(&mut self) -> io::Result<()> {
     if !self.write_buf.is_empty()
       && let Some(file) = self.file.as_mut()
     {

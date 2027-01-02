@@ -203,6 +203,16 @@ for (const file of files) {
     if (/(?<![\w.])park_timeout\s*\(/.test(line) && !/\bfn\s+park_timeout\s*\(/.test(line)) {
       bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
     }
+    if (/\.wait_timeout\s*\(/.test(line)) {
+      bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
+    }
+    if (/\bnever_rx\.recv_timeout\s*\(/.test(line) || /\blet\s+\(\s*_\w*\s*,\s*(\w+)\s*\)\s*=\s*(?:std::sync::)?mpsc::channel/.test(line)) {
+      const m = line.match(/\blet\s+\(\s*_\w*\s*,\s*(\w+)\s*\)\s*=\s*(?:std::sync::)?mpsc::channel/)
+      const nextCode = (codeLines[idx + 1] ?? '') + ' ' + (codeLines[idx + 2] ?? '')
+      if (!m || new RegExp(`\\b${m[1]}\\.recv_timeout\\s*\\(`).test(nextCode)) {
+        bad.push(`${file}:${idx + 1}: ${rawLine.trim()}`)
+      }
+    }
     const hasInterval =
       /(?:tokio::)?time::interval\s*\(/.test(line) ||
       (/(?<![\w.])interval_at\s*\(/.test(line) && !/\bfn\s+interval_at\s*\(/.test(line))

@@ -338,14 +338,21 @@ impl SpanDirectiveIndex {
 
   #[inline]
   fn lookup(&self, target: &str, meta: &SpanMeta) -> Option<(usize, u8)> {
-    type SpanMatchRank = (usize, bool, usize, usize, u32);
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct SpanMatchRank {
+      target_len: usize,
+      has_span_name: bool,
+      field_count: usize,
+      depth: usize,
+      order: u32,
+    }
     let mut best: Option<(SpanMatchRank, u8)> = None;
     let mut eval_list = |list: &[SpanDirective], depth: usize| {
       for dir in list {
         if !target_prefix_matches(dir.target.as_deref(), target) {
           continue;
         }
-        let rank = (dir.target.as_deref().map_or(0, str::len), dir.span_name.is_some(), dir.fields.len(), depth, dir.order);
+        let rank = SpanMatchRank { target_len: dir.target.as_deref().map_or(0, str::len), has_span_name: dir.span_name.is_some(), field_count: dir.fields.len(), depth, order: dir.order };
         if best.is_some_and(|(br, _)| rank <= br) {
           continue;
         }
@@ -369,7 +376,7 @@ impl SpanDirectiveIndex {
     if !self.any_span.is_empty() {
       eval_list(&self.any_span, 0);
     }
-    best.map(|(rank, lvl)| (rank.0, lvl))
+    best.map(|(rank, lvl)| (rank.target_len, lvl))
   }
 }
 

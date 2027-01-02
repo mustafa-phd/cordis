@@ -75,7 +75,7 @@ pub(crate) fn unquote_http_string(v: &str) -> Option<Cow<'_, str>> {
 }
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression", feature = "ssr")))]
 #[inline]
-pub(crate) fn has_vary_token(h: &Headers, token: &str) -> bool {
+fn has_vary_token(h: &Headers, token: &str) -> bool {
   h.get_all_iter("vary").any(|v| {
     v.split(',').any(|p| {
       let t = trim_http_ows(p);

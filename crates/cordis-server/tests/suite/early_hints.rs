@@ -60,14 +60,15 @@ async fn inject_records_early_hints_and_rejects_invalid_forbidden_capped_and_fin
       }
 
       // Invalid header names and CRLF values fail safely.
-      assert!(res.write_early_hints([("", "x")]).is_err());
-      assert!(res.write_early_hints([(":status", "200")]).is_err());
-      assert!(res.write_early_hints([("bad name", "x")]).is_err());
-      assert!(res.write_early_hints([("link", "</ok>; rel=preload\r\nX-Injected: 1")]).is_err());
+      for (name, val) in [("", "x"), (":status", "200"), ("bad name", "x"), ("link", "</ok>; rel=preload\r\nX-Injected: 1")] {
+        let err = res.write_early_hints([(name, val)]).err().expect("invalid early hint header must fail");
+        assert!(matches!(err, cordis_server::ServerError::Internal(_)), "expected ServerError::Internal for ({name:?}, {val:?}), got: {err:?}");
+      }
 
       res.text("ok");
       // Post-finalization writes fail safely.
-      assert!(res.write_early_hints_links(["</late.css>; rel=preload; as=style"]).is_err());
+      let err = res.write_early_hints_links(["</late.css>; rel=preload; as=style"]).err().expect("post-finalization early hint must fail");
+      assert!(matches!(err, cordis_server::ServerError::Internal(_)), "unexpected post-finalization error: {err:?}");
       Ok(())
     })
     .unwrap();
@@ -77,7 +78,8 @@ async fn inject_records_early_hints_and_rejects_invalid_forbidden_capped_and_fin
       for i in 0..8 {
         res.write_early_hints_links([format!("</a{i}.css>; rel=preload; as=style")])?;
       }
-      assert!(res.write_early_hints_links(["</overflow.css>; rel=preload; as=style"]).is_err());
+      let err = res.write_early_hints_links(["</overflow.css>; rel=preload; as=style"]).err().expect("block cap overflow must fail");
+      assert!(matches!(err, cordis_server::ServerError::Internal(_)), "expected ServerError::Internal on block cap, got: {err:?}");
       res.text("capped");
       Ok(())
     })
@@ -86,7 +88,8 @@ async fn inject_records_early_hints_and_rejects_invalid_forbidden_capped_and_fin
   srv
     .get_async(&ctx, "/byte-cap", |_, res| async move {
       let huge = format!("</{}>; rel=preload; as=style", "a".repeat(17 * 1024));
-      assert!(res.write_early_hints_links([huge]).is_err());
+      let err = res.write_early_hints_links([huge]).err().expect("byte cap overflow must fail");
+      assert!(matches!(err, cordis_server::ServerError::Internal(_)), "expected ServerError::Internal on byte cap, got: {err:?}");
       res.text("byte-capped");
       Ok(())
     })

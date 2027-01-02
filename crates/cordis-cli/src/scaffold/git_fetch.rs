@@ -130,7 +130,7 @@ pub fn fetch_git_template_files_with_bounds(
   ensure(status.success(), || format!("`git clone` failed for `{url}`: {}", String::from_utf8_lossy(&stderr).trim()))?;
   let src_root = match subdir_rel {
     Some(ref rel) => tmp_dir.join(rel),
-    None => tmp_dir.clone(),
+    None => tmp_dir,
   };
   let root_meta = std::fs::symlink_metadata(&src_root).map_err(|e| format!("template directory `{}` not found in repository: {e}", src_root.display()))?;
   ensure(root_meta.is_dir() && !root_meta.file_type().is_symlink(), || format!("template subdirectory `{}` is not a regular directory", subdir.unwrap_or(".")))?;

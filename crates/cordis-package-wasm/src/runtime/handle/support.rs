@@ -112,18 +112,15 @@ pub(in crate::runtime) struct LiveBindings {
 }
 impl LiveBindings {
   pub(in crate::runtime) fn is_pure_wasi_cli_command(&self) -> bool {
-    if self.wasi_cli_command.is_none() || self.cordis_plugin.is_some() {
-      return false;
-    }
     #[cfg(feature = "wasi-http")]
-    if self.wasi_http_proxy.is_some() {
-      return false;
-    }
+    let no_http = self.wasi_http_proxy.is_none();
+    #[cfg(not(feature = "wasi-http"))]
+    let no_http = true;
     #[cfg(feature = "wasi-cloud")]
-    if self.wasi_messaging_handler.is_some() {
-      return false;
-    }
-    true
+    let no_messaging = self.wasi_messaging_handler.is_none();
+    #[cfg(not(feature = "wasi-cloud"))]
+    let no_messaging = true;
+    self.wasi_cli_command.is_some() && self.cordis_plugin.is_none() && no_http && no_messaging
   }
   #[cfg(feature = "wasi-cloud")]
   pub(in crate::runtime) fn is_stateless_incoming_handler(&self) -> bool {

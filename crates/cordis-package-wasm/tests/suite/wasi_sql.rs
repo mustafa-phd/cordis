@@ -418,9 +418,10 @@ fn build_wasi_sql_component() -> Vec<u8> {
 fn sql_capability_inference_manifest_schema_and_validation() {
   assert_eq!(infer_capability_for_wit_interface("cordis:sql/store@0.1.0"), Some("allowed_sql_databases"));
   assert!(validate_sql_database_name("app_db-1.primary").is_ok());
-  assert!(validate_sql_database_name("").is_err());
-  assert!(validate_sql_database_name("postgres://user:pass@host/db").is_err());
-  assert!(validate_sql_database_name("../escape").is_err());
+  for bad_db in ["", "postgres://user:pass@host/db", "../escape"] {
+    let err = validate_sql_database_name(bad_db).unwrap_err();
+    assert!(err.to_string().contains("database") || err.to_string().contains("invalid") || err.to_string().contains("empty"), "unexpected error for {bad_db:?}: {err}");
+  }
 
   let wasm = build_wasi_sql_component();
   let inspection = inspect_wasm_component(None, &wasm, true).expect("inspect sql component");

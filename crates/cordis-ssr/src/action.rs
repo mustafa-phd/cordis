@@ -205,16 +205,6 @@ impl FormData {
   }
 }
 
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
-
 fn decode_form_component(raw: &[u8]) -> String {
   let mut out = Vec::with_capacity(raw.len());
   let mut i = 0;
@@ -225,7 +215,7 @@ fn decode_form_component(raw: &[u8]) -> String {
         i += 1;
       }
       b'%' if i + 2 < raw.len() => {
-        if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
+        if let (Some(hi), Some(lo)) = (cordis_integrity::hex_nibble(raw[i + 1]), cordis_integrity::hex_nibble(raw[i + 2])) {
           out.push((hi << 4) | lo);
           i += 3;
         } else {

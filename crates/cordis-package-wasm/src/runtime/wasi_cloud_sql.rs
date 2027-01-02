@@ -71,7 +71,12 @@ impl Drop for WasiSqlTransaction {
   }
 }
 
-type PreparedSqlStatement = (String, Vec<SqlValue>, usize, HostHeapReservation);
+struct PreparedSqlStatement {
+  sql: String,
+  params: Vec<SqlValue>,
+  param_bytes: usize,
+  reservation: HostHeapReservation,
+}
 
 fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, sql: &WasmStr, raw_params: &WasmList<BorrowedWitSqlValue>) -> wasmtime::Result<Result<PreparedSqlStatement, SqlError>> {
   let count = raw_params.len();
@@ -124,7 +129,7 @@ fn prepare_statement(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, 
     };
     params.push(owned);
   }
-  Ok(Ok((sql_str, params, param_bytes, reservation)))
+  Ok(Ok(PreparedSqlStatement { sql: sql_str, params, param_bytes, reservation }))
 }
 
 fn check_row_set(state: &WasmStoreState, rs: SqlRowSet, bytes: usize) -> Result<(SqlRowSet, HostHeapReservation), SqlError> {
@@ -184,7 +189,7 @@ where
   Fut: Future<Output = Result<Raw, SqlError>> + Send + 'static,
 {
   charge_async!(store, metric, SqlError::Other);
-  let (sql_str, params, param_bytes, req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
+  let PreparedSqlStatement { sql: sql_str, params, param_bytes, reservation: req_res } = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
   let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
   let timeout = store.data().caller_context.limits.max_call_duration;
   Box::new(async move {

@@ -392,15 +392,22 @@ async fn server_start_with_prebound_tcp_and_unix_listeners() {
   // 2. Pre-bound Unix listener (Unix only) must serve requests and NOT unlink the socket on close.
   #[cfg(unix)]
   {
-    let sock_path = std::env::temp_dir().join(format!("cordis-prebound-{}-{}.sock", std::process::id(), expected_addr.port()));
-    let _ = std::fs::remove_file(&sock_path);
-    let unix_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    struct SocketFileGuard(std::path::PathBuf);
+    impl Drop for SocketFileGuard {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+      }
+    }
+    let sock_guard = SocketFileGuard(std::env::temp_dir().join(format!("cordis-prebound-{}-{}.sock", std::process::id(), expected_addr.port())));
+    let sock_path = &sock_guard.0;
+    let _ = std::fs::remove_file(sock_path);
+    let unix_listener = std::os::unix::net::UnixListener::bind(sock_path).unwrap();
     let uctx = Context::new();
     let usrv = Server::start_with_unix_listener(&uctx, ServerConfig::default(), unix_listener).await.unwrap();
     assert_eq!(usrv.unix_socket(), sock_path.to_str());
     text_route(&usrv, &uctx, "GET", "/unix", "prebound-unix");
 
-    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let mut stream = tokio::net::UnixStream::connect(sock_path).await.unwrap();
     stream.write_all(b"GET /unix HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
     let mut raw = Vec::new();
     timed(stream.read_to_end(&mut raw), "pre-bound unix response").await.unwrap();
@@ -409,6 +416,5 @@ async fn server_start_with_prebound_tcp_and_unix_listeners() {
     assert!(text.ends_with("prebound-unix"), "unexpected unix body: {text}");
 
     dispose(&uctx).await;
-    let _ = std::fs::remove_file(&sock_path);
   }
 }
