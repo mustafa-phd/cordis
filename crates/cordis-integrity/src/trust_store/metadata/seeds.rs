@@ -8,6 +8,7 @@ use crate::error::{ErrorSlot, IntegrityError, OptionSeed, bounded_seq_seed, boun
 use crate::hash::Blake3Hash;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65Signature};
 use crate::trust_store::delegation::{PathDelegation, normalize_hash_prefix, normalize_path_pattern, normalize_target_path};
+use crate::trust_store::serde_wire::CanonicalStrSeed;
 use serde::de;
 use std::collections::BTreeMap;
 
@@ -146,27 +147,6 @@ impl_seq_seed!(
 );
 
 #[derive(Clone, Copy)]
-struct DelegatedStrSeed<'a> {
-  err: &'a ErrorSlot,
-  max: usize,
-  kind: &'static str,
-  empty_err: &'static str,
-  label: &'static str,
-  normalize: fn(&str) -> Result<std::borrow::Cow<'_, str>, IntegrityError>,
-}
-impl<'de> de::DeserializeSeed<'de> for DelegatedStrSeed<'_> {
-  type Value = String;
-  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<String, D::Error> {
-    let raw = bounded_str_seed(self.max, self.kind, Some(self.empty_err), Some(self.err)).deserialize(d)?;
-    let normalized = slot_check(Some(self.err), (self.normalize)(&raw))?;
-    if normalized.as_ref() != raw.as_str() {
-      return slot_check(Some(self.err), Err(ser_err(format!("non-canonical {} {raw:?}", self.label))));
-    }
-    Ok(raw)
-  }
-}
-
-#[derive(Clone, Copy)]
 struct DelegatedRoleSeed<'a>(&'a ErrorSlot);
 impl_seq_seed!(
   DelegatedRoleSeed<'_> => DelegatedRole,
@@ -181,8 +161,8 @@ impl_seq_seed!(
       .next_element_seed(bounded_seq_seed(PathDelegation::MAX_KEYS, "TUF delegated role keys", Some(s.0), core::marker::PhantomData::<Blake3Hash>))?
       .ok_or_else(|| de::Error::invalid_length(1, &s))?;
     let threshold: u32 = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &s))?;
-    let path_seed = DelegatedStrSeed {
-      err: s.0,
+    let path_seed = CanonicalStrSeed {
+      err: Some(s.0),
       max: PathDelegation::MAX_PATH_BYTES,
       kind: "path delegation pattern bytes",
       empty_err: "path delegation pattern cannot be empty",
@@ -190,8 +170,8 @@ impl_seq_seed!(
       normalize: normalize_path_pattern,
     };
     let paths = seq.next_element_seed(bounded_seq_seed(PathDelegation::MAX_PATTERNS, "TUF delegated role paths", Some(s.0), path_seed))?.ok_or_else(|| de::Error::invalid_length(3, &s))?;
-    let pfx_seed = DelegatedStrSeed {
-      err: s.0,
+    let pfx_seed = CanonicalStrSeed {
+      err: Some(s.0),
       max: PathDelegation::MAX_HASH_PREFIX_BYTES,
       kind: "path delegation hash prefix bytes",
       empty_err: "path delegation hash prefix cannot be empty",

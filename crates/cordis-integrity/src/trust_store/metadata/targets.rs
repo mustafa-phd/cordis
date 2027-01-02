@@ -1,4 +1,6 @@
-use super::delegations::{DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_DELEGATIONS_VISITED, DelegationSearchCtx, MAX_DELEGATION_DEPTH, SearchOutcome, TargetsDelegations, resolve_target_dfs};
+use super::delegations::{
+  DEFAULT_MAX_DELEGATION_DEPTH, DEFAULT_MAX_DELEGATIONS_VISITED, DelegatedRoleIndex, DelegationSearchCtx, MAX_DELEGATION_DEPTH, SearchOutcome, TargetsDelegations, resolve_target_dfs,
+};
 use super::seeds::SignedTargetsMetaSeed;
 use super::snapshot::VerifiedSnapshot;
 use super::{TUF_TARGETS_CONTEXT, TUF_TARGETS_DOMAIN, TUF_TARGETS_LABEL, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, check_u64_len, hash_opt_bytes, validate_positive_version, validate_target_role};
@@ -10,6 +12,7 @@ use crate::pqc::{MlDsa65SecretKey, MlDsa65Signature, sign_digest};
 use crate::trust_store::TrustStore;
 use crate::trust_store::delegation::normalize_target_path;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Single artifact target entry recorded inside TUF [`TargetsMeta`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +274,7 @@ impl TargetsMeta {
 }
 
 /// Verified TUF Targets handle with an O(1) target path lookup index.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VerifiedTargets {
   role: String,
   version: u64,
@@ -280,7 +283,21 @@ pub struct VerifiedTargets {
   targets_blake3: Blake3Hash,
   targets: FxHashMap<String, TargetEntry>,
   delegations: Option<TargetsDelegations>,
+  delegation_index: Option<DelegatedRoleIndex>,
 }
+
+impl PartialEq for VerifiedTargets {
+  fn eq(&self, other: &Self) -> bool {
+    self.role == other.role
+      && self.version == other.version
+      && self.expires_at == other.expires_at
+      && self.signer_key_ids == other.signer_key_ids
+      && self.targets_blake3 == other.targets_blake3
+      && self.targets == other.targets
+      && self.delegations == other.delegations
+  }
+}
+impl Eq for VerifiedTargets {}
 
 impl VerifiedTargets {
   pub(super) fn from_verified(body: TargetsMeta, signer_key_ids: Vec<Blake3Hash>, targets_blake3: Blake3Hash) -> Self {
@@ -288,7 +305,8 @@ impl VerifiedTargets {
     for target in body.targets {
       targets.insert(target.path.clone(), target);
     }
-    Self { role: body.role, version: body.version, expires_at: body.expires_at, signer_key_ids, targets_blake3, targets, delegations: body.delegations }
+    let delegation_index = body.delegations.as_ref().map(DelegatedRoleIndex::build);
+    Self { role: body.role, version: body.version, expires_at: body.expires_at, signer_key_ids, targets_blake3, targets, delegations: body.delegations, delegation_index }
   }
 
   #[must_use]
@@ -336,6 +354,11 @@ impl VerifiedTargets {
     self.delegations.as_ref()
   }
 
+  #[inline]
+  pub(super) fn delegation_index(&self) -> Option<&DelegatedRoleIndex> {
+    self.delegation_index.as_ref()
+  }
+
   /// O(1) lookup of a target artifact's [`TargetEntry`] after canonical path normalization.
   pub fn get(&self, target_path: &str) -> Result<Option<&TargetEntry>, IntegrityError> {
     let normalized = normalize_target_path(target_path)?;
@@ -361,8 +384,8 @@ pub struct TufTargetsVerifier<'a> {
   store: &'a TrustStore,
   snapshot: &'a VerifiedSnapshot,
   now_unix_secs: u64,
-  verified_roles: FxHashMap<String, VerifiedTargets>,
-  verified_delegations: FxHashMap<(String, Blake3Hash), VerifiedTargets>,
+  verified_roles: FxHashMap<String, Arc<VerifiedTargets>>,
+  verified_delegations: FxHashMap<Blake3Hash, Arc<VerifiedTargets>>,
 }
 
 impl<'a> TufTargetsVerifier<'a> {
@@ -387,16 +410,16 @@ impl<'a> TufTargetsVerifier<'a> {
     });
     if !cache_hit {
       let verified = self.snapshot.verify_targets_for_role_at(self.store, target_role, targets_bytes, threshold, self.now_unix_secs)?;
-      self.verified_roles.insert(target_role.to_owned(), verified);
+      self.verified_roles.insert(target_role.to_owned(), Arc::new(verified));
     }
-    self.verified_roles.get(target_role).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {target_role:?} missing from verifier cache")))
+    self.verified_roles.get(target_role).map(Arc::as_ref).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {target_role:?} missing from verifier cache")))
   }
 
   /// O(1) lookup of an already-verified role in this verifier's cache.
   #[inline]
   #[must_use]
   pub fn get_role(&self, target_role: &str) -> Option<&VerifiedTargets> {
-    self.verified_roles.get(target_role)
+    self.verified_roles.get(target_role).map(Arc::as_ref)
   }
 
   #[must_use]
@@ -423,8 +446,9 @@ impl<'a> TufTargetsVerifier<'a> {
   ) -> Result<Option<TargetEntry>, IntegrityError> {
     check_limit(max_depth, MAX_DELEGATION_DEPTH, "TUF delegation depth")?;
     let normalized = normalize_target_path(target_path)?;
-    let root_targets =
-      self.verified_roles.get(TUF_TARGETS_ROLE).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {TUF_TARGETS_ROLE:?} must be verified before resolving delegations")))?.clone();
+    let root_targets = Arc::clone(
+      self.verified_roles.get(TUF_TARGETS_ROLE).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {TUF_TARGETS_ROLE:?} must be verified before resolving delegations")))?,
+    );
 
     let mut ancestors = FxHashSet::default();
     ancestors.insert(TUF_TARGETS_ROLE.to_owned());
@@ -439,13 +463,12 @@ impl<'a> TufTargetsVerifier<'a> {
       visited: FxHashSet::default(),
       roles_visited: 1,
       first_verify_err: None,
-      target_hash_hex: None,
+      target_digest: None,
       fetch_role,
     };
     match resolve_target_dfs(&mut ctx, &root_targets, normalized.as_ref(), 0)? {
       SearchOutcome::Found(entry) => Ok(Some(entry)),
-      SearchOutcome::Terminated => Ok(None),
-      SearchOutcome::NotFound => match ctx.first_verify_err {
+      SearchOutcome::Terminated | SearchOutcome::NotFound => match ctx.first_verify_err {
         Some(err) => Err(err),
         None => Ok(None),
       },

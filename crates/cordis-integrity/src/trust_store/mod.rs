@@ -607,25 +607,23 @@ impl TrustStore {
     let has_delegation = self.delegated_roles_mask & req;
     let mut authorized: u8 = 0;
     let matched = self.delegation_matcher.match_rules(&self.delegations, &normalized, req);
-    for (word_idx, &word) in matched.iter().enumerate() {
-      let mut w = word;
-      while w != 0 {
-        let tz = w.trailing_zeros() as usize;
-        w &= w - 1;
-        let rule = &self.delegations[(word_idx << 6) + tz];
-        let undecided = (rule.roles.bits() & req) & !authorized;
-        if undecided == 0 {
-          continue;
-        }
-        if rule.authorizes_key(id) {
-          authorized |= undecided;
-          if authorized == has_delegation {
-            return Ok(pk);
-          }
-        } else if rule.terminating {
-          return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() });
-        }
+    if let core::ops::ControlFlow::Break(res) = delegation::for_each_rule_bit(&matched, |rule_idx| {
+      let rule = &self.delegations[rule_idx];
+      let undecided = (rule.roles.bits() & req) & !authorized;
+      if undecided == 0 {
+        return core::ops::ControlFlow::Continue(());
       }
+      if rule.authorizes_key(id) {
+        authorized |= undecided;
+        if authorized == has_delegation {
+          return core::ops::ControlFlow::Break(Ok(pk));
+        }
+      } else if rule.terminating {
+        return core::ops::ControlFlow::Break(Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.as_ref().to_owned() }));
+      }
+      core::ops::ControlFlow::Continue(())
+    }) {
+      return res;
     }
     if (has_delegation & !authorized) != 0 {
       return Err(IntegrityError::UnauthorizedTargetPath { key_id: *id, role: required, target_path: normalized.into_owned() });

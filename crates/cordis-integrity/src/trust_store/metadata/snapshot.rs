@@ -2,15 +2,15 @@ use super::seeds::SnapshotMetaSeed;
 use super::targets::{SignedTargetsMeta, TargetsMeta, VerifiedTargets};
 use super::timestamp::TimestampMeta;
 use super::{
-  TUF_SNAPSHOT_CONTEXT, TUF_SNAPSHOT_DOMAIN, TUF_SNAPSHOT_LABEL, TUF_SNAPSHOT_VERSION, TUF_TARGETS_CONTEXT, TUF_TARGETS_LABEL, TUF_TARGETS_ROLE, TUF_TARGETS_VERSION, check_u64_len, hash_opt_bytes,
-  validate_positive_version, validate_target_role,
+  TUF_SNAPSHOT_CONTEXT, TUF_SNAPSHOT_DOMAIN, TUF_SNAPSHOT_LABEL, TUF_SNAPSHOT_VERSION, TUF_TARGETS_CONTEXT, TUF_TARGETS_ROLE, check_u64_len, hash_opt_bytes, validate_positive_version,
+  validate_target_role,
 };
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_canonical_seed_with_limits};
-use crate::error::{ErrorSlot, IntegrityError, check_limit, check_strictly_sorted, check_version};
+use crate::error::{ErrorSlot, IntegrityError, check_limit, check_strictly_sorted};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher, blake3_hash, constant_time_eq_32};
 use crate::pqc::{MlDsa65SecretKey, SignedEnvelope, current_unix_secs};
-use crate::trust_store::delegation::{PathDelegation, target_path_hash_hex};
+use crate::trust_store::delegation::{PathDelegation, for_each_rule_bit, target_path_hash_hex};
 use crate::trust_store::{KeyRoles, TrustStore};
 use serde::{Deserialize, Serialize};
 
@@ -203,9 +203,6 @@ impl VerifiedSnapshot {
     if actual_version < entry.version {
       return Err(IntegrityError::TargetRoleRollback { target_role: target_role.to_owned(), current_version: entry.version, incoming_version: actual_version });
     }
-    if actual_version == 0 {
-      return Err(IntegrityError::PolicyViolation(format!("target role {target_role:?} version must be >= 1")));
-    }
     if actual_version != entry.version {
       return Err(IntegrityError::PolicyViolation(format!("target role {target_role:?} version {actual_version} does not match snapshot pinned version {}", entry.version)));
     }
@@ -247,7 +244,6 @@ impl VerifiedSnapshot {
     }
 
     let signed = TargetsMeta::from_postcard(targets_bytes)?;
-    check_version(signed.version, TUF_TARGETS_VERSION, TUF_TARGETS_LABEL)?;
     if signed.body.role != target_role {
       return Err(IntegrityError::PolicyViolation(format!("TUF targets metadata role {:?} does not match expected role {target_role:?}", signed.body.role)));
     }
@@ -359,24 +355,19 @@ impl VerifiedSnapshot {
           let mut authorized_for_t = 0u64;
           let mut terminated_for_t = 0u64;
           let matched_rules = store.match_delegations_for_role(&target.path, KeyRoles::TARGETS.bits());
-          for (word_idx, &word) in matched_rules.iter().enumerate() {
-            let mut w = word;
-            while w != 0 {
-              let undecided = eligible_mask & !authorized_for_t & !terminated_for_t;
-              if undecided == 0 {
-                break;
-              }
-              let tz = w.trailing_zeros() as usize;
-              w &= w - 1;
-              let rule_idx = (word_idx << 6) + tz;
-              let rule = &store.delegations[rule_idx];
-              let rule_mask = rule_masks[rule_idx];
-              authorized_for_t |= undecided & rule_mask;
-              if rule.terminating {
-                terminated_for_t |= undecided & !rule_mask;
-              }
+          let _ = for_each_rule_bit(&matched_rules, |rule_idx| {
+            let undecided = eligible_mask & !authorized_for_t & !terminated_for_t;
+            if undecided == 0 {
+              return core::ops::ControlFlow::Break(());
             }
-          }
+            let rule = &store.delegations[rule_idx];
+            let rule_mask = rule_masks[rule_idx];
+            authorized_for_t |= undecided & rule_mask;
+            if rule.terminating {
+              terminated_for_t |= undecided & !rule_mask;
+            }
+            core::ops::ControlFlow::Continue(())
+          });
           let dropped = eligible_mask & !authorized_for_t;
           if dropped != 0 && candidates.len() == 1 && single_err.is_none() {
             single_err = Some(IntegrityError::UnauthorizedTargetPath { key_id: candidates[0].0, role: KeyRoles::TARGETS, target_path: target.path.clone() });

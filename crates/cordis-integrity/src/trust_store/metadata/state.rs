@@ -91,9 +91,6 @@ impl TufMetadataState {
     if snap.version != ts.snapshot_version {
       return Err(IntegrityError::SnapshotVersionMismatch { expected: ts.snapshot_version, actual: snap.version });
     }
-    if snap.version < self.snapshot_version {
-      return Err(IntegrityError::SnapshotRollback { current_version: self.snapshot_version, incoming_version: snap.version });
-    }
     if now_unix_secs > snap.expires_at {
       return Err(IntegrityError::SnapshotExpired { version: snap.version, expires_at: snap.expires_at, now: now_unix_secs });
     }

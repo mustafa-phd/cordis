@@ -3,6 +3,7 @@ use super::{
   MAX_DSSE_PAYLOAD_B64_BYTES, MAX_DSSE_PAYLOAD_BYTES, MAX_DSSE_PAYLOAD_TYPE_BYTES, MAX_DSSE_SIG_B64_BYTES, MAX_DSSE_SIGNATURES, validate_standard_base64,
 };
 use crate::error::{IntegrityError, check_bounded_str, check_limit, ser_err};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_bytes};
 use crate::trust_store::{KeyRoles, TrustStore};
@@ -61,37 +62,96 @@ pub(super) struct IndexedVerification {
 }
 
 impl DsseEnvelope {
-  fn sign_with(sk: &MlDsa65SecretKey, payload_type: String, payload: &[u8], deterministic: bool) -> Result<Self, IntegrityError> {
+  fn sign_multi_with(signers: &[&MlDsa65SecretKey], payload_type: String, payload: &[u8], deterministic: bool) -> Result<Self, IntegrityError> {
+    if signers.is_empty() {
+      return Err(IntegrityError::PolicyViolation("DSSE signing requires at least one secret key".into()));
+    }
+    check_limit(signers.len(), MAX_DSSE_SIGNATURES, "DSSE signatures")?;
     check_bounded_str(payload_type.len(), MAX_DSSE_PAYLOAD_TYPE_BYTES, "DSSE payloadType bytes", Some("DSSE payloadType cannot be empty"))?;
     check_limit(payload.len(), MAX_DSSE_PAYLOAD_BYTES, "DSSE payload bytes")?;
     let pae = dsse_pae(&payload_type, payload);
-    let sig = sign_bytes(sk, &pae, DSSE_ML_DSA_65_CONTEXT, deterministic)?;
-    let entry = DsseSignature { keyid: sk.key_id().to_hex(), sig: BASE64_STANDARD.encode(sig.as_slice()) };
-    Ok(Self { payload_type, payload: BASE64_STANDARD.encode(payload), signatures: vec![entry] })
+    let mut seen = FxHashSet::with_capacity_and_hasher(signers.len(), Default::default());
+    let mut signatures = Vec::with_capacity(signers.len());
+    for sk in signers {
+      let key_id = sk.key_id();
+      if !seen.insert(key_id) {
+        return Err(IntegrityError::PolicyViolation(format!("duplicate DSSE signature for ML-DSA-65 key {key_id}")));
+      }
+      let sig = sign_bytes(sk, &pae, DSSE_ML_DSA_65_CONTEXT, deterministic)?;
+      signatures.push(DsseSignature { keyid: key_id.to_hex(), sig: BASE64_STANDARD.encode(sig.as_slice()) });
+    }
+    Ok(Self { payload_type, payload: BASE64_STANDARD.encode(payload), signatures })
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign(sk: &MlDsa65SecretKey, payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
-    Self::sign_with(sk, payload_type.into(), payload, false)
+    Self::sign_multi_with(&[sk], payload_type.into(), payload, false)
   }
 
   pub fn sign_deterministic(sk: &MlDsa65SecretKey, payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
-    Self::sign_with(sk, payload_type.into(), payload, true)
+    Self::sign_multi_with(&[sk], payload_type.into(), payload, true)
   }
 
-  fn sign_statement_with<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>, deterministic: bool) -> Result<Self, IntegrityError> {
+  /// Signs `payload` with multiple distinct ML-DSA-65 keys into a single multi-signature [`DsseEnvelope`].
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign_multi(signers: &[&MlDsa65SecretKey], payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
+    Self::sign_multi_with(signers, payload_type.into(), payload, false)
+  }
+
+  /// Deterministically signs `payload` with multiple distinct ML-DSA-65 keys into a single [`DsseEnvelope`].
+  pub fn sign_multi_deterministic(signers: &[&MlDsa65SecretKey], payload_type: impl Into<String>, payload: &[u8]) -> Result<Self, IntegrityError> {
+    Self::sign_multi_with(signers, payload_type.into(), payload, true)
+  }
+
+  fn sign_statement_multi_with<P: Serialize>(signers: &[&MlDsa65SecretKey], statement: &InTotoStatement<P>, deterministic: bool) -> Result<Self, IntegrityError> {
     statement.validate()?;
     let payload = super::json::to_vec(statement)?;
-    Self::sign_with(sk, IN_TOTO_PAYLOAD_TYPE.to_owned(), &payload, deterministic)
+    Self::sign_multi_with(signers, IN_TOTO_PAYLOAD_TYPE.to_owned(), &payload, deterministic)
   }
 
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sign_statement<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
-    Self::sign_statement_with(sk, statement, false)
+    Self::sign_statement_multi_with(&[sk], statement, false)
   }
 
   pub fn sign_statement_deterministic<P: Serialize>(sk: &MlDsa65SecretKey, statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
-    Self::sign_statement_with(sk, statement, true)
+    Self::sign_statement_multi_with(&[sk], statement, true)
+  }
+
+  /// Signs an in-toto statement with multiple distinct ML-DSA-65 keys into a single [`DsseEnvelope`].
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign_statement_multi<P: Serialize>(signers: &[&MlDsa65SecretKey], statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+    Self::sign_statement_multi_with(signers, statement, false)
+  }
+
+  /// Deterministically signs an in-toto statement with multiple distinct ML-DSA-65 keys into a single [`DsseEnvelope`].
+  pub fn sign_statement_multi_deterministic<P: Serialize>(signers: &[&MlDsa65SecretKey], statement: &InTotoStatement<P>) -> Result<Self, IntegrityError> {
+    Self::sign_statement_multi_with(signers, statement, true)
+  }
+
+  fn add_signature_with(&mut self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<(), IntegrityError> {
+    self.validate_bounds()?;
+    check_limit(self.signatures.len().saturating_add(1), MAX_DSSE_SIGNATURES, "DSSE signatures")?;
+    let key_id = sk.key_id();
+    if self.signatures.iter().any(|s| Blake3Hash::from_hex(&s.keyid).is_ok_and(|existing| existing == key_id)) {
+      return Err(IntegrityError::PolicyViolation(format!("duplicate DSSE signature for ML-DSA-65 key {key_id}")));
+    }
+    let payload = self.decode_payload()?;
+    let pae = dsse_pae(&self.payload_type, &payload);
+    let sig = sign_bytes(sk, &pae, DSSE_ML_DSA_65_CONTEXT, deterministic)?;
+    self.signatures.push(DsseSignature { keyid: key_id.to_hex(), sig: BASE64_STANDARD.encode(sig.as_slice()) });
+    Ok(())
+  }
+
+  /// Co-signs this [`DsseEnvelope`] with an additional distinct ML-DSA-65 secret key.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn add_signature(&mut self, sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+    self.add_signature_with(sk, false)
+  }
+
+  /// Deterministically co-signs this [`DsseEnvelope`] with an additional distinct ML-DSA-65 secret key.
+  pub fn add_signature_deterministic(&mut self, sk: &MlDsa65SecretKey) -> Result<(), IntegrityError> {
+    self.add_signature_with(sk, true)
   }
 
   fn validate_bounds(&self) -> Result<(), IntegrityError> {
@@ -246,5 +306,89 @@ impl DsseEnvelope {
     &self, store: &TrustStore, required_role: KeyRoles, target_path: Option<&str>, now_unix_secs: u64,
   ) -> Result<(Blake3Hash, Vec<u8>), IntegrityError> {
     self.verify_signatures(|kid| store.resolve_key_for_role_opt_path_at(kid, required_role, target_path, now_unix_secs), false)
+  }
+
+  fn verify_signatures_threshold<'a>(
+    &self, threshold: usize, mut resolve: impl FnMut(&Blake3Hash) -> Result<&'a MlDsa65PublicKey, IntegrityError>, preserve_single_err: bool,
+  ) -> Result<(Vec<Blake3Hash>, Vec<u8>), IntegrityError> {
+    if threshold == 0 || threshold > MAX_DSSE_SIGNATURES {
+      return Err(IntegrityError::PolicyViolation(format!("DSSE signature threshold {threshold} must be within 1..={MAX_DSSE_SIGNATURES}")));
+    }
+    self.validate_bounds()?;
+    let payload = self.decode_payload()?;
+    if self.signatures.len() < threshold {
+      return Err(IntegrityError::DsseThresholdNotMet { threshold, valid_signatures: 0 });
+    }
+    let pae = dsse_pae(&self.payload_type, &payload);
+    let mut seen_valid = FxHashSet::with_capacity_and_hasher(threshold, Default::default());
+    let mut verified_signers = Vec::with_capacity(threshold);
+    let mut first_err: Option<IntegrityError> = None;
+
+    for s in &self.signatures {
+      let mut step = || -> Result<Option<Blake3Hash>, IntegrityError> {
+        let kid = Blake3Hash::from_hex(&s.keyid)?;
+        if seen_valid.contains(&kid) {
+          return Ok(None);
+        }
+        let pk = resolve(&kid)?;
+        let sig = Self::decode_signature(&s.sig)?;
+        pk.verify_strict(&pae, &sig, DSSE_ML_DSA_65_CONTEXT)?;
+        Ok(Some(kid))
+      };
+      match step() {
+        Ok(Some(kid)) => {
+          seen_valid.insert(kid);
+          verified_signers.push(kid);
+          if verified_signers.len() >= threshold {
+            return Ok((verified_signers, payload));
+          }
+        }
+        Ok(None) => {}
+        Err(e) => {
+          let _ = first_err.get_or_insert(e);
+        }
+      }
+    }
+
+    if preserve_single_err
+      && threshold == 1
+      && self.signatures.len() == 1
+      && let Some(err) = first_err
+    {
+      return Err(err);
+    }
+    Err(IntegrityError::DsseThresholdNotMet { threshold, valid_signatures: verified_signers.len() })
+  }
+
+  /// Verifies that at least `threshold` distinct keys from `keys` produced valid ML-DSA-65
+  /// signatures over this envelope's canonical DSSE PAE. Duplicate signatures from the same key
+  /// are counted at most once. Verification stops once `threshold` distinct valid signers confirm.
+  pub fn verify_with_keys_threshold(&self, keys: &[&MlDsa65PublicKey], threshold: usize) -> Result<(Vec<Blake3Hash>, Vec<u8>), IntegrityError> {
+    let mut key_map = FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+    for &pk in keys {
+      key_map.entry(pk.key_id()).or_insert(pk);
+    }
+    self.verify_signatures_threshold(threshold, |kid| key_map.get(kid).copied().ok_or(IntegrityError::UntrustedKey(*kid)), false)
+  }
+
+  /// Verifies that at least `threshold` distinct active keys authorized for `required_role` in
+  /// `store` (at the current system wall clock) produced valid ML-DSA-65 signatures.
+  pub fn verify_with_trust_store_threshold(&self, store: &TrustStore, required_role: KeyRoles, threshold: usize) -> Result<(Vec<Blake3Hash>, Vec<u8>), IntegrityError> {
+    self.verify_with_trust_store_threshold_at(store, required_role, threshold, current_unix_secs("verify_with_trust_store_threshold_at")?)
+  }
+
+  /// Verifies that at least `threshold` distinct active keys authorized for `required_role` in
+  /// `store` at `now_unix_secs` produced valid ML-DSA-65 signatures.
+  pub fn verify_with_trust_store_threshold_at(&self, store: &TrustStore, required_role: KeyRoles, threshold: usize, now_unix_secs: u64) -> Result<(Vec<Blake3Hash>, Vec<u8>), IntegrityError> {
+    self.verify_with_trust_store_for_role_and_path_threshold_at(store, required_role, None, threshold, now_unix_secs)
+  }
+
+  /// Verifies that at least `threshold` distinct active keys authorized for `required_role` (and
+  /// optional delegated `target_path`) in `store` at `now_unix_secs` produced valid ML-DSA-65
+  /// signatures. Duplicate signatures from the same key are counted at most once.
+  pub fn verify_with_trust_store_for_role_and_path_threshold_at(
+    &self, store: &TrustStore, required_role: KeyRoles, target_path: Option<&str>, threshold: usize, now_unix_secs: u64,
+  ) -> Result<(Vec<Blake3Hash>, Vec<u8>), IntegrityError> {
+    self.verify_signatures_threshold(threshold, |kid| store.resolve_key_for_role_opt_path_at(kid, required_role, target_path, now_unix_secs), true)
   }
 }
