@@ -140,22 +140,6 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
       inner.rearm_slot_delay(slot, now, Duration::from_millis(rem_ms as u64));
       return DispatchSlotPrep::empty(0);
     }
-    if let Some(cal) = job.state.exclusion_calendar_arc()
-      && cal.is_excluded_ms(now_ms)
-    {
-      let next = if let JobBody::Repeat(rb) = &job.body {
-        match &rb.spec {
-          RepeatSpec::Every(p) => NextSchedule::Delay(*p, now.checked_add(*p)),
-          RepeatSpec::FixedDelay(_) => NextSchedule::Delay(Duration::ZERO, Some(now)),
-          RepeatSpec::Cron(..) | RepeatSpec::Custom(..) => NextSchedule::Cursor(now_ms),
-        }
-      } else {
-        NextSchedule::None
-      };
-      let evict_if_none = !job.state.is_running();
-      let (_, _, ev) = inner.schedule_repeat_or_evict(shard, slot, now, now_ms, next, evict_if_none);
-      return DispatchSlotPrep::evicted_only(0, ev, None);
-    }
     job.remaining_delay = Duration::ZERO;
     job.rec_flags = 0;
   }
@@ -236,7 +220,7 @@ pub(in crate::service::scheduler) fn prepare_repeat_dispatch_slot(
     let ct = rb.cron_target();
     (rb.logical_deadline.take().or(heap_deadline), ct, ct.or(rb.scheduled_ms).unwrap_or(now_ms))
   };
-  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) if *ts == NONE_TS));
+  let (label, resched_gen, was_cron_backoff) = (rb.spec.label(), rb.resched_gen, matches!(&rb.spec, RepeatSpec::Cron(_, ts) if *ts == NONE_TS));
   if !is_backfill && !is_buffered_tick {
     job.state.last_scheduled_ms.store(scheduled_ms, Ordering::Release);
   }
@@ -341,7 +325,7 @@ fn schedule_buffered_tick_locked(shard: &Shard, inner: &mut ShardInner, slot: us
     && let JobBody::Repeat(rb) = &mut job.body
   {
     rb.buffered_tick = false;
-    if let RepeatSpec::Cron(_, ts) | RepeatSpec::Custom(_, ts) = &mut rb.spec {
+    if let RepeatSpec::Cron(_, ts) = &mut rb.spec {
       *ts = NONE_TS;
     }
   }

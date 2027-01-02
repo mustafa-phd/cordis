@@ -21,7 +21,7 @@ use cordis_core::{AbortSignal, AbortSubscription, BoxFuture, Context, CoreError,
 use handle::NONE_TS;
 use scheduler::{
   AfterTask, CtxTask, DrainedStep, GroupMutation, IntoRunOutcome, LIST_ACTIVE, LIST_FIBER, LIST_GROUP, MIN_INTERVAL, RepeatSpec, RepeatTask, RunOutcome, Scheduler, Shard, ZeroArgTask,
-  apply_cron_options, apply_custom_options, collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
+  collect_active_list_into, current_scheduler, fiber_key_of, is_context_live, schedule_after_job, schedule_repeat_job, standby_current, validate_options,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -202,22 +202,22 @@ macro_rules! oneshot_in_pair {
   ($plain:ident, $plain_doc:literal, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $target:expr) => {
     #[doc = $plain_doc]
     pub fn $plain<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: Fut) -> TimerHandle {
-      schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), $target, (None, None)).unwrap_or(TimerHandle(None))
+      schedule_after_job(ctx, AfterTask::Unit(Box::pin(task)), $target, (None, None), false).unwrap_or(TimerHandle(None))
     }
     #[doc = $ctx_doc]
     pub fn $ctx_fn<F: FnOnce(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), $target, (None, None)).unwrap_or(TimerHandle(None))
+      schedule_after_job(ctx, AfterTask::WithContext(Box::new(move |jctx| box_unit(task(jctx)))), $target, (None, None), false).unwrap_or(TimerHandle(None))
     }
   };
 }
 macro_rules! repeat_in_pair {
   ($plain:ident, $ctx_fn:ident, $ctx_doc:literal, $arg:ident: $arg_ty:ty, $spec:expr) => {
     pub fn $plain<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_repeat_job(ctx, $spec, (None, None), ZeroArgTask(task)).unwrap_or(TimerHandle(None))
+      schedule_repeat_job(ctx, $spec, (None, None), false, ZeroArgTask(task)).unwrap_or(TimerHandle(None))
     }
     #[doc = $ctx_doc]
     pub fn $ctx_fn<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, $arg: $arg_ty, task: F) -> TimerHandle {
-      schedule_repeat_job(ctx, $spec, (None, None), CtxTask(task)).unwrap_or(TimerHandle(None))
+      schedule_repeat_job(ctx, $spec, (None, None), false, CtxTask(task)).unwrap_or(TimerHandle(None))
     }
   };
 }
@@ -266,17 +266,16 @@ impl TimerService {
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T,
   ) -> Result<TimerHandle, ScheduleError> {
-    let (extra, opts) = validate_options(options)?;
+    let (extra, opts, replace_existing) = validate_options(options)?;
     match schedule {
-      TimerSchedule::After(delay) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Ok(delay), (extra, opts)),
-      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Err(timestamp_ms), (extra, opts)),
-      TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), (extra, opts), task),
+      TimerSchedule::After(delay) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Ok(delay), (extra, opts), replace_existing),
+      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Err(timestamp_ms), (extra, opts), replace_existing),
+      TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), (extra, opts), replace_existing, task),
       TimerSchedule::FixedDelay(delay) => {
         ensure!(!matches!(opts.as_ref().and_then(|o| o.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
-        schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), (extra, opts), task)
+        schedule_repeat_job(ctx, RepeatSpec::FixedDelay(delay.max(MIN_INTERVAL)), (extra, opts), replace_existing, task)
       }
-      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(apply_cron_options(cron, opts.as_ref())?), NONE_TS), (extra, opts), task),
-      TimerSchedule::Custom(trigger) => schedule_repeat_job(ctx, RepeatSpec::Custom(apply_custom_options(trigger, opts.as_ref())?, NONE_TS), (extra, opts), task),
+      TimerSchedule::Cron(cron) => schedule_repeat_job(ctx, RepeatSpec::Cron(Arc::new(cron), NONE_TS), (extra, opts), replace_existing, task),
     }
   }
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(

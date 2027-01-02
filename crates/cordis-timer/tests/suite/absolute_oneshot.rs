@@ -1,6 +1,6 @@
 use crate::common::{adv_ms, clock_now_ms, yield_until};
 use cordis_core::Context;
-use cordis_timer::{CronSchedule, ExclusionCalendar, JobOptions, MisfirePolicy, ScheduleError, TimerKind, TimerSchedule, TimerService};
+use cordis_timer::{CronSchedule, JobOptions, MisfirePolicy, ScheduleError, TimerKind, TimerSchedule, TimerService};
 use std::sync::{
   Arc,
   atomic::{AtomicUsize, Ordering},
@@ -268,7 +268,7 @@ async fn reschedule_between_after_and_at_and_reject_repeat_mismatch() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn at_honors_start_at_end_at_exclusion_calendar_and_jitter() {
+async fn at_honors_start_at_end_at_and_jitter() {
   let (root, timer) = (Context::new(), TimerService);
   let now_ms = clock_now_ms(&root, &timer);
 
@@ -306,30 +306,7 @@ async fn at_honors_start_at_end_at_exclusion_calendar_and_jitter() {
   assert!(!timer.has_job("beyond-end"));
   assert_eq!(runs_end.load(Ordering::Relaxed), 0);
 
-  // 3. exclusion_calendar shifts At out of blocked range to the first allowed ms, and evicts if no allowed slot before end_at_ms.
-  let now3_ms = clock_now_ms(&root, &timer);
-  let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now3_ms + 2_000, now3_ms + 6_000).unwrap());
-  let (tx_cal, mut rx_cal) = mpsc::unbounded_channel::<()>();
-  let h_cal = timer
-    .schedule_in(&root, TimerSchedule::At(now3_ms + 3_000), JobOptions::new().with_exclusion_calendar(Arc::clone(&cal)), move || {
-      let tx = tx_cal.clone();
-      async move {
-        let _ = tx.send(());
-      }
-    })
-    .unwrap();
-  assert_eq!(h_cal.next_run(), Some(now3_ms + 6_000));
-  adv_ms(5_999).await;
-  assert_eq!(rx_cal.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-  adv_ms(1).await;
-  assert_eq!(rx_cal.try_recv(), Ok(()));
-  yield_until(|| !h_cal.is_active(), "calendar-shifted At completed").await;
-
-  // No allowed slot before end_at_ms -> evicted immediately.
-  let h_cal_evict = timer.schedule_in(&root, TimerSchedule::At(now3_ms + 3_000), JobOptions::new().with_exclusion_calendar(cal).with_end_at_ms(now3_ms + 5_000), || async {}).unwrap();
-  assert!(!h_cal_evict.is_active());
-
-  // 4. jitter adds bounded delay without exceeding end_at_ms.
+  // 3. jitter adds bounded delay without exceeding end_at_ms.
   let now4_ms = clock_now_ms(&root, &timer);
   let target_j = now4_ms + 1_000;
   let (tx_j, mut rx_j) = mpsc::unbounded_channel::<()>();

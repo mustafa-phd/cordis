@@ -1,8 +1,7 @@
 use crate::common::{adv_ms, clock_now_ms, ms, recv_msg, wait_notified, yield_until};
 use cordis_core::{Context, CoreError};
 use cordis_timer::{
-  BackfillRequest, CronSchedule, CustomTrigger, DEFAULT_MAX_BUFFERED_RUNS, DrainOutcome, ExclusionCalendar, FailurePolicy, FnTrigger, JobContext, JobOptions, JobOptionsUpdate, OverlapPolicy,
-  ScheduleError, TimerSchedule, TimerService, TriggerContext,
+  BackfillRequest, CronSchedule, DEFAULT_MAX_BUFFERED_RUNS, DrainOutcome, FailurePolicy, JobContext, JobOptions, JobOptionsUpdate, OverlapPolicy, ScheduleError, TimerSchedule, TimerService,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -31,7 +30,7 @@ fn event_from(jctx: &JobContext) -> RunEvent {
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffer_all_every_cron_custom_serial_fifo_and_live_next_run() {
+async fn buffer_all_every_cron_serial_fifo_and_live_next_run() {
   let root = Context::new();
   let timer = TimerService;
 
@@ -147,56 +146,13 @@ async fn buffer_all_every_cron_custom_serial_fifo_and_live_next_run() {
     handle.cancel();
   }
 
-  // 3. Slow Custom trigger (+500ms) overruns 2 ticks -> buffers both nominal timestamps in FIFO order.
-  {
-    let now0 = clock_now_ms(&root, &timer);
-    let base = now0 + 500;
-    let trigger = CustomTrigger::new(FnTrigger::new(move |tctx: &TriggerContext| Some(tctx.last_scheduled_ms.map_or(base, |last| last + 500))));
-    let gate = Arc::new(Notify::new());
-    let (tx, mut rx) = mpsc::unbounded_channel::<RunEvent>();
-    let g = Arc::clone(&gate);
-
-    let handle = timer
-      .schedule_in_with_context(&root, TimerSchedule::Custom(trigger), JobOptions::new().with_overlap(OverlapPolicy::BufferAll), move |jctx: JobContext| {
-        let (gate, tx) = (Arc::clone(&g), tx.clone());
-        async move {
-          let ev = event_from(&jctx);
-          let _ = tx.send(ev);
-          if ev.run == 1 {
-            gate.notified().await;
-          }
-        }
-      })
-      .unwrap();
-
-    assert_eq!(handle.next_run(), Some(base));
-    adv_ms(500).await;
-    let r1 = recv_msg(&mut rx, "Custom BufferAll run 1").await;
-    assert_eq!(r1.scheduled_ms, base);
-    assert_eq!(handle.next_run(), Some(base + 500));
-
-    adv_ms(500).await;
-    assert_eq!(handle.next_run(), Some(base + 1_000));
-    adv_ms(500).await;
-    assert_eq!(handle.next_run(), Some(base + 1_500));
-    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-
-    gate.notify_one();
-    let r2 = recv_msg(&mut rx, "Custom buffered run 2").await;
-    let r3 = recv_msg(&mut rx, "Custom buffered run 3").await;
-    assert_eq!(r2.scheduled_ms, base + 500);
-    assert_eq!(r3.scheduled_ms, base + 1_000);
-    assert!(!r2.manual && !r2.backfill && !r3.manual && !r3.backfill);
-    handle.cancel();
-  }
-
   assert!(timer.wait_idle(Some(Duration::from_secs(1))).await);
   assert_eq!(timer.active_count(), 0);
   root.fiber().dispose().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-async fn buffer_all_validation_bounds_max_runs_calendar_and_end_at() {
+async fn buffer_all_validation_bounds_max_runs_and_end_at() {
   let root = Context::new();
   let timer = TimerService;
 
@@ -284,44 +240,7 @@ async fn buffer_all_validation_bounds_max_runs_calendar_and_end_at() {
     assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
   }
 
-  // 3. ExclusionCalendar skips excluded ticks while running under BufferAll.
-  {
-    let now0 = clock_now_ms(&root, &timer);
-    // Exclude [now0 + 150, now0 + 350] so t2 (now0 + 200) and t3 (now0 + 300) are excluded; t4 (now0 + 400) is allowed.
-    let cal = Arc::new(ExclusionCalendar::new().exclude_range_ms(now0 + 150, now0 + 350).unwrap());
-    let gate = Arc::new(Notify::new());
-    let (tx, mut rx) = mpsc::unbounded_channel::<RunEvent>();
-    let g = Arc::clone(&gate);
-    let handle = timer
-      .schedule_in_with_context(&root, TimerSchedule::Every(ms(100)), JobOptions::new().with_overlap(OverlapPolicy::BufferAll).with_exclusion_calendar(cal), move |jctx| {
-        let (gate, tx) = (Arc::clone(&g), tx.clone());
-        async move {
-          let ev = event_from(&jctx);
-          let _ = tx.send(ev);
-          if ev.run == 1 {
-            gate.notified().await;
-          }
-        }
-      })
-      .unwrap();
-
-    adv_ms(100).await;
-    let r1 = recv_msg(&mut rx, "cal run 1").await;
-    assert_eq!(r1.scheduled_ms, now0 + 100);
-    let next_after_r1 = handle.next_run().expect("next_run must jump past excluded window");
-    assert!(next_after_r1 > now0 + 350, "expected next_run past exclusion window, got {next_after_r1}");
-
-    adv_ms(300).await; // now0 + 400
-    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    gate.notify_one();
-    let r2 = recv_msg(&mut rx, "cal run 2").await;
-    assert_eq!(r2.scheduled_ms, next_after_r1);
-    yield_until(|| !handle.is_running(), "cal idle").await;
-    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-    handle.cancel();
-  }
-
-  // 4. end_at_ms: buffered ticks <= end_at_ms still drain after run 1 finishes past end_at_ms, then job completes cleanly.
+  // 3. end_at_ms: buffered ticks <= end_at_ms still drain after run 1 finishes past end_at_ms, then job completes cleanly.
   {
     let now0 = clock_now_ms(&root, &timer);
     let end_at = now0 + 350;

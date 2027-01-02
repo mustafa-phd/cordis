@@ -1,8 +1,8 @@
 use crate::common::{adv_ms, clock_now_ms, spawn_child_ctx, yield_until};
 use cordis_core::{Context, EventOptions};
 use cordis_timer::{
-  CronSchedule, CustomTrigger, DailyIntervalUnit, DailyTimeIntervalTrigger, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, TimeOfDay, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload,
-  TimerSchedule, TimerService, TimerStartedEvent, TimerVetoEvent, TimerVetoPayload,
+  CronSchedule, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerVetoEvent,
+  TimerVetoPayload,
 };
 use std::sync::{
   Arc, Mutex,
@@ -156,7 +156,7 @@ async fn misfired_event_every_policies_and_threshold() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn misfired_event_cron_and_custom_triggers() {
+async fn misfired_event_cron_trigger() {
   let (root, timer) = (Context::new(), TimerService);
   let events = Arc::new(Mutex::new(Vec::<TimerMisfiredPayload>::new()));
   let ev_c = Arc::clone(&events);
@@ -180,38 +180,19 @@ async fn misfired_event_cron_and_custom_triggers() {
     })
     .unwrap();
 
-  // Custom: DailyTimeIntervalTrigger every 1 second all day, block first run for 5 seconds.
-  let (tx_u, rx_u) = oneshot::channel::<()>();
-  let rx_u_slot = Arc::new(Mutex::new(Some(rx_u)));
-  let daily = DailyTimeIntervalTrigger::new(TimeOfDay::new(0, 0, 0).unwrap(), TimeOfDay::new(23, 59, 59).unwrap(), 1, DailyIntervalUnit::Second).unwrap();
-  let h_custom = timer
-    .schedule_in(&root, TimerSchedule::Custom(CustomTrigger::new(daily)), JobOptions::new().with_name("custom-misfire").with_misfire(MisfirePolicy::Skip), move || {
-      let rx = rx_u_slot.lock().unwrap().take();
-      async move {
-        if let Some(rx) = rx {
-          let _ = rx.await;
-        }
-      }
-    })
-    .unwrap();
-
-  // Advance to trigger both first runs.
+  // Advance to trigger first run, then advance 180s while blocked so subsequent ticks are missed.
   adv_ms(60_000).await;
-  // Advance 180s while both first runs are blocked so both miss subsequent ticks.
   adv_ms(180_000).await;
   let _ = tx_c.send(());
-  let _ = tx_u.send(());
   tokio::task::yield_now().await;
   adv_ms(1).await;
 
   {
     let evs = events.lock().unwrap();
     assert!(evs.iter().any(|e| e.job_id == h_cron.id() && e.kind == TimerKind::Cron && e.policy == MisfirePolicy::Skip), "expected Cron misfire event, got {evs:?}");
-    assert!(evs.iter().any(|e| e.job_id == h_custom.id() && e.kind == TimerKind::Custom && e.policy == MisfirePolicy::Skip), "expected Custom misfire event, got {evs:?}");
   }
 
   h_cron.cancel();
-  h_custom.cancel();
   root.fiber().dispose().await.unwrap();
 }
 

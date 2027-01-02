@@ -4,10 +4,6 @@
 #[path = "../../../../tests/common_async.rs"]
 mod common_async;
 
-#[cfg(all(feature = "cron-tz", not(target_arch = "wasm32")))]
-#[path = "../../../../tests/common_temp_dir.rs"]
-mod common_temp_dir;
-
 mod common;
 mod cron_oracle;
 
@@ -23,9 +19,6 @@ mod backfill;
 mod buffer_all;
 #[cfg(not(target_arch = "wasm32"))]
 mod cron_serial_overlap;
-mod custom_trigger;
-mod daily_interval_trigger;
-mod exclusion_calendar;
 #[cfg(not(target_arch = "wasm32"))]
 mod fixed_delay;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,6 +34,8 @@ mod misfire_and_veto;
 #[cfg(not(target_arch = "wasm32"))]
 mod misfire_threshold_and_priority;
 mod regressions_and_tzif;
+#[cfg(not(target_arch = "wasm32"))]
+mod replace_existing;
 #[cfg(not(target_arch = "wasm32"))]
 mod retry_policy;
 #[cfg(not(target_arch = "wasm32"))]

@@ -3,9 +3,6 @@ use super::types::{
   BackfillOutcome, BackfillRequest, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions,
   JobOptionsUpdate, MisfirePolicy, OverlapPolicy, RetryPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
 };
-use crate::ExclusionCalendar;
-#[cfg(feature = "cron-tz")]
-use crate::{CronTimeZone, DstPolicy};
 use cordis_core::AbortSignal;
 use cordis_core::lock::lock;
 use std::pin::pin;
@@ -288,7 +285,6 @@ impl JobState {
     pub(super) group -> Option<&str>: |s| s.extra.as_deref().and_then(|e| e.group.as_deref()),
     pub(super) name_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.name.clone()),
     pub(super) group_arc -> Option<Arc<str>>: |s| s.extra.as_deref().and_then(|e| e.group.clone()),
-    pub(super) exclusion_calendar_arc -> Option<Arc<ExclusionCalendar>>: |s| s.with_opts(|o| o.exclusion_calendar.clone()).flatten(),
     pub(super) overlap_policy -> OverlapPolicy: |s| s.with_opts(|o| o.overlap).flatten().unwrap_or_default(),
     pub(super) kind -> TimerKind: |s| [TimerKind::After, TimerKind::Every, TimerKind::Cron, TimerKind::At, TimerKind::FixedDelay, TimerKind::Custom][s.kind.load(Ordering::Acquire).min(5) as usize],
     pub(super) has_reached_max_runs -> bool: |s| s.with_opts(|o| o.max_runs).flatten().is_some_and(|max| s.runs() >= max),
@@ -396,16 +392,9 @@ impl TimerHandle {
     max_concurrent_runs => max_concurrent_runs: usize,
     max_pending_triggers => max_pending_triggers: u32,
     max_buffered_runs => max_buffered_runs: usize,
-    #[cfg(feature = "cron-tz")]
-    dst_policy => dst_policy: DstPolicy,
   );
-  #[cfg(feature = "cron-tz")]
-  pub fn timezone(&self) -> Option<CronTimeZone> {
-    self.0.as_deref().and_then(|s| s.with_opts(|o| o.timezone.clone()).flatten())
-  }
   field_getters!(
     pub id -> u64: |h| h.0.as_deref().map_or(0, |s| s.id),
-    pub exclusion_calendar -> Option<Arc<ExclusionCalendar>>: |h| h.0.as_deref().and_then(JobState::exclusion_calendar_arc),
     pub name -> Option<&str>: |h| h.0.as_deref().and_then(JobState::name),
     pub group -> Option<&str>: |h| h.0.as_deref().and_then(JobState::group),
     pub kind -> Option<TimerKind>: |h| h.0.as_deref().map(JobState::kind),
