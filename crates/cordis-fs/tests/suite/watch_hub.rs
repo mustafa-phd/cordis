@@ -404,13 +404,57 @@ async fn watch_hub_tenant_isolation_downgrade_and_async_quota_release() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted() {
-  let _test_guard = watch_hub_lock().write().await;
-  use cordis_fs::FsErrorCode;
+fn count_root_watch_threads() -> usize {
+  let Ok(rd) = std::fs::read_dir("/proc/self/task") else { return 0 };
+  rd.flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "cordis-fs-root")).count()
+}
 
-  let max_instances = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(128);
-  let target_count = max_instances.min(256) + 2;
+#[cfg(target_os = "linux")]
+fn read_nofile_soft_limit() -> Option<usize> {
+  let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+  let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+  let soft = line.strip_prefix("Max open files")?.split_whitespace().next()?;
+  if soft == "unlimited" { Some(usize::MAX) } else { soft.parse::<usize>().ok() }
+}
+
+#[cfg(target_os = "linux")]
+#[ignore = "invoked by confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted"]
+#[tokio::test]
+async fn confined_root_inotify_exhaustion_child_helper() {
+  use cordis_fs::FsErrorCode;
+  use rustix::fs::inotify::{self, CreateFlags};
+  use rustix::io::Errno;
+
+  assert!(std::env::var_os("CORDIS_FS_INOTIFY_EXHAUST_CHILD").is_some(), "confined_root_inotify_exhaustion_child_helper requires CORDIS_FS_INOTIFY_EXHAUST_CHILD=1");
+  assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads initially");
+  assert_eq!(count_inotify_watches(), 0, "expected 0 inotify watches initially");
+
+  let Some(max_instances) = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances").ok().and_then(|s| s.trim().parse::<usize>().ok()) else {
+    eprintln!("skipping inotify exhaustion check: unable to read /proc/sys/fs/inotify/max_user_instances");
+    return;
+  };
+  let Some(soft_nofile) = read_nofile_soft_limit() else {
+    eprintln!("skipping inotify exhaustion check: unable to read Max open files from /proc/self/limits");
+    return;
+  };
+  if max_instances > 4096 || soft_nofile < max_instances.saturating_add(64) {
+    eprintln!("skipping inotify exhaustion check: insufficient headroom (max_user_instances={max_instances}, soft_nofile={soft_nofile})");
+    return;
+  }
+
+  let mut held_inotify_fds = Vec::with_capacity(max_instances);
+  let mut exhausted = false;
+  for _ in 0..max_instances.saturating_add(16) {
+    match inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK) {
+      Ok(fd) => held_inotify_fds.push(fd),
+      Err(Errno::MFILE | Errno::NFILE) => {
+        exhausted = true;
+        break;
+      }
+      Err(err) => panic!("unexpected inotify::init error while exhausting quota: {err:?}"),
+    }
+  }
+  assert!(exhausted, "expected inotify::init to hit EMFILE/ENFILE within bounded loop (max_user_instances={max_instances}, opened={})", held_inotify_fds.len());
 
   let base = TempDir::new_canonical("fs-inotify-exhaust");
   let outside = TempDir::new_canonical("fs-inotify-outside");
@@ -421,27 +465,57 @@ async fn confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted() 
   let ok_url = dir_url(&base, "root/ok.txt");
   let secret_url = dir_url(&base, "root/secret.txt");
 
-  let before = count_inotify_watches();
-  let mut holders = Vec::with_capacity(target_count);
-  for _ in 0..target_count {
-    let fs = Fs::new();
-    let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root_path))).unwrap();
-    // Every LocalFs::confined must still open and read even after OS inotify instance quota is exhausted.
-    assert_eq!(fs.read_text(&ok_url).await.unwrap(), "fallback-ok");
-    holders.push((fs, mount));
-  }
+  let fs = Fs::new();
+  let mount = fs.mount("file:///", Arc::new(LocalFs::confined(&root_path))).unwrap();
+  // LocalFs::confined must still open and read even after OS inotify instance quota is exhausted.
+  assert_eq!(fs.read_text(&ok_url).await.unwrap(), "fallback-ok");
+  assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads when inotify quota is exhausted");
+  assert_eq!(count_inotify_watches(), 0, "expected 0 inotify watches when inotify quota is exhausted");
 
-  // The last LocalFs::confined instance (opened under exhausted quota) must still detect symlink swap via dir_is_live.
+  // With WATCH_ACTIVE unset, symlink swap must be rejected synchronously via dir_is_live without waiting.
   std::fs::remove_dir_all(&root_path).unwrap();
   std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
-  let (last_fs, _) = holders.last().unwrap();
-  assert_eq!(last_fs.read_text(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
-  assert_eq!(last_fs.stat(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.read_text(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs.stat(&secret_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 
-  // Dropping all confined LocalFs instances deterministically releases every inotify watch.
-  drop(holders);
-  let after = count_inotify_watches();
-  assert!(after <= before, "expected deterministic watch cleanup after dropping exhausted holders (before={before}, after={after})");
+  // Drop the fallback mount and release all held inotify instances.
+  drop(mount);
+  drop(fs);
+  drop(held_inotify_fds);
+  assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads after dropping fallback mount");
+  assert_eq!(count_inotify_watches(), 0, "expected 0 inotify watches after dropping fallback mount");
+
+  // Verify normal watcher recovery once inotify quota is available again.
+  std::fs::remove_file(&root_path).unwrap();
+  base.create_dir("root");
+  base.write_file("root/ok.txt", "recovered-ok");
+  let recovered_fs = Fs::new();
+  let recovered_mount = recovered_fs.mount("file:///", Arc::new(LocalFs::confined(&root_path))).unwrap();
+  assert_eq!(recovered_fs.read_text(&ok_url).await.unwrap(), "recovered-ok");
+  assert!(count_inotify_watches() > 0, "expected active inotify watches after quota recovery");
+  crate::common::wait_until("cordis-fs-root thread active after quota recovery", || async { count_root_watch_threads() == 1 }).await;
+
+  drop(recovered_mount);
+  drop(recovered_fs);
+  assert_eq!(count_root_watch_threads(), 0, "expected 0 cordis-fs-root threads after dropping recovered mount");
+  assert_eq!(count_inotify_watches(), 0, "expected 0 inotify watches after dropping recovered mount");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn confined_root_falls_back_to_dir_is_live_when_inotify_quota_exhausted() {
+  let _test_guard = watch_hub_lock().write().await;
+
+  let exe = std::env::current_exe().expect("current_exe");
+  let output = std::process::Command::new(exe)
+    .env("CORDIS_FS_INOTIFY_EXHAUST_CHILD", "1")
+    .args(["--exact", "watch_hub::confined_root_inotify_exhaustion_child_helper", "--ignored", "--nocapture"])
+    .output()
+    .expect("spawn child test");
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(output.status.success(), "isolated inotify exhaustion child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+  assert!(stdout.contains("1 passed"), "isolated inotify exhaustion child did not execute target test (expected '1 passed'):\nstdout:\n{stdout}\nstderr:\n{stderr}");
 }
 
 #[cfg(target_os = "linux")]
