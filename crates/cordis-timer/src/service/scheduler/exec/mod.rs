@@ -31,9 +31,20 @@ pub(in crate::service) fn schedule_repeat_job<T: RepeatTask<Fut>, Fut: Future<Ou
 ) -> Result<TimerHandle, ScheduleError> {
   register_job(ctx, Err((spec, task.into_repeat_fn())), extra_opts).map(|state| TimerHandle(Some(state)))
 }
+pub(super) fn oneshot_label(state: &JobState) -> &'static str {
+  if state.kind() == TimerKind::At { "timer at" } else { "timer after" }
+}
+#[inline]
+pub(super) fn is_retryable_outcome(outcome: &RunOutcome) -> bool {
+  matches!(outcome, RunOutcome::Failed(_) | RunOutcome::Panicked(_) | RunOutcome::TimedOut(_))
+}
+pub(super) fn next_retry_delay(sched: &Scheduler, state: &JobState, ctx: &Context, attempt: u32) -> Option<Duration> {
+  ret_if!(state.is_cancelled() || !is_context_live(ctx) || sched.sync.draining.load(Ordering::Acquire), None);
+  let policy = state.retry_policy()?;
+  (attempt < policy.max_attempts).then(|| policy.delay_for_retry(attempt.saturating_sub(1)))
+}
 pub(super) fn eval_oneshot_outcome(clock: &VirtualClock, ctx: &Context, state: &JobState, run_number: u64, started_at: Instant, ended_at: Instant, outcome: RunOutcome) -> bool {
-  let label = if state.kind() == TimerKind::At { "timer at" } else { "timer after" };
-  match record_run_outcome(ctx, state, label, run_number, (started_at, ended_at), || clock.now_ms_at(ended_at), outcome) {
+  match record_run_outcome(ctx, state, oneshot_label(state), run_number, (started_at, ended_at), || clock.now_ms_at(ended_at), outcome) {
     RecordedOutcome::Cancelled => false,
     RecordedOutcome::Completed => {
       state.set_removal_reason(TimerRemovalReason::Completed);
@@ -664,33 +675,105 @@ async fn run_guarded_poll(
   out
 }
 
-fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome) -> RecordedOutcome {
-  ret_if!(matches!(outcome, RunOutcome::Cancelled | RunOutcome::Interrupted), RecordedOutcome::Cancelled);
-  let duration = ended_at.saturating_duration_since(started_at);
-  state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
-  let reason = match outcome {
-    RunOutcome::Completed => {
-      let ts_ms = get_ts();
-      state.last_completion_ms.store(ts_ms, Ordering::Release);
-      (state.consecutive_failures.load(Ordering::Relaxed) != 0).then(|| state.consecutive_failures.store(0, Ordering::Release));
-      let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, ts_ms, run_number, duration));
-      return if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Completed };
+pub(super) async fn sleep_retry_backoff<I>(
+  sched: &Scheduler, st: &JobState, task_ctx: &Context, start_gen: u64, delay: Duration, mut poll_interrupt: impl FnMut(&mut std::task::Context<'_>) -> Poll<I>,
+) -> Result<Option<RunOutcome>, I> {
+  let check_stop = || {
+    if sched.sync.draining.load(Ordering::Acquire) {
+      st.set_removal_reason(TimerRemovalReason::Drained);
+      Some(RunOutcome::Cancelled)
+    } else if st.is_cancelled() || !is_context_live(task_ctx) {
+      Some(RunOutcome::Cancelled)
+    } else if st.interrupt_gen() != start_gen {
+      Some(RunOutcome::Interrupted)
+    } else {
+      None
     }
+  };
+  if let Some(out) = check_stop() {
+    return Ok(Some(out));
+  }
+  let notify = st.cancel_notify.get_or_init(|| Box::new(Notify::new()));
+  let mut notified = pin!(notify.notified());
+  notified.as_mut().enable();
+  let mut drain_notified = pin!(sched.sync.drain_notify.notified());
+  drain_notified.as_mut().enable();
+  fence(Ordering::SeqCst);
+  if let Some(out) = check_stop() {
+    return Ok(Some(out));
+  }
+  let mut aborted = pin!(st.signal.aborted());
+  let mut sleep = pin!(tokio::time::sleep(delay));
+  std::future::poll_fn(|cx| {
+    if let Poll::Ready(ev) = poll_interrupt(cx) {
+      return Poll::Ready(Err(ev));
+    }
+    ret_if!(aborted.as_mut().poll(cx).is_ready(), Poll::Ready(Ok(Some(RunOutcome::Cancelled))));
+    if sched.sync.draining.load(Ordering::Acquire) || drain_notified.as_mut().poll(cx).is_ready() {
+      st.set_removal_reason(TimerRemovalReason::Drained);
+      return Poll::Ready(Ok(Some(RunOutcome::Cancelled)));
+    }
+    while notified.as_mut().poll(cx).is_ready() {
+      if let Some(out) = check_stop() {
+        return Poll::Ready(Ok(Some(out)));
+      }
+      notified.set(notify.notified());
+      notified.as_mut().enable();
+      fence(Ordering::SeqCst);
+      if let Some(out) = check_stop() {
+        return Poll::Ready(Ok(Some(out)));
+      }
+    }
+    ret_if!(st.interrupt_gen() != start_gen, Poll::Ready(Ok(Some(RunOutcome::Interrupted))));
+    if sleep.as_mut().poll(cx).is_ready() { Poll::Ready(Ok(None)) } else { Poll::Pending }
+  })
+  .await
+}
+
+fn report_failure_reason(ctx: &Context, state: &JobState, label: &str, outcome: RunOutcome) -> Option<TimerFailureReason> {
+  match outcome {
     RunOutcome::Failed(err) => {
       ctx.report_error(err.clone());
-      TimerFailureReason::Error(err.to_string())
+      Some(TimerFailureReason::Error(err.to_string()))
     }
     RunOutcome::Panicked(payload) => {
       let err = CoreError::from_panic(payload, label);
       ctx.report_error(err.clone());
-      TimerFailureReason::Panic(err.to_string())
+      Some(TimerFailureReason::Panic(err.to_string()))
     }
     RunOutcome::TimedOut(d) => {
       let timeout_ms = Some(d.as_millis().min(u128::from(u64::MAX)) as u64);
       ctx.report_error(CoreError::Timeout { component: state.name().map(str::to_owned), phase: label.to_owned(), timeout_ms });
-      TimerFailureReason::Timeout(d)
+      Some(TimerFailureReason::Timeout(d))
     }
-    RunOutcome::Cancelled | RunOutcome::Interrupted => return RecordedOutcome::Cancelled,
+    RunOutcome::Completed | RunOutcome::Cancelled | RunOutcome::Interrupted => None,
+  }
+}
+
+pub(super) fn record_attempt_failure(ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), ts_ms: i64, outcome: RunOutcome) {
+  let Some(reason) = report_failure_reason(ctx, state, label, outcome) else { return };
+  let duration = ended_at.saturating_duration_since(started_at);
+  state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
+  state.last_completion_ms.store(ts_ms, Ordering::Release);
+  state.error_count.fetch_add(1, Ordering::AcqRel);
+  state.last_error_at_ms.store(ts_ms, Ordering::Release);
+  let streak = state.consecutive_failures.load(Ordering::Acquire);
+  let _ = ctx.emit_with::<TimerFailedEvent>(|| TimerFailedPayload::new(state, ts_ms, run_number, duration, streak, reason));
+}
+
+fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: u64, (started_at, ended_at): (Instant, Instant), get_ts: impl FnOnce() -> i64, outcome: RunOutcome) -> RecordedOutcome {
+  ret_if!(matches!(outcome, RunOutcome::Cancelled | RunOutcome::Interrupted), RecordedOutcome::Cancelled);
+  let duration = ended_at.saturating_duration_since(started_at);
+  state.last_run_duration_ms.store(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX), Ordering::Release);
+  if matches!(outcome, RunOutcome::Completed) {
+    let ts_ms = get_ts();
+    state.last_completion_ms.store(ts_ms, Ordering::Release);
+    (state.consecutive_failures.load(Ordering::Relaxed) != 0).then(|| state.consecutive_failures.store(0, Ordering::Release));
+    let _ = ctx.emit_with::<TimerCompletedEvent>(|| TimerCompletedPayload::new(state, ts_ms, run_number, duration));
+    return if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Completed };
+  }
+  let Some(reason) = report_failure_reason(ctx, state, label, outcome) else {
+    return RecordedOutcome::Cancelled;
   };
   let (ts_ms, streak) = (get_ts(), state.consecutive_failures.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
   state.last_completion_ms.store(ts_ms, Ordering::Release);
@@ -700,18 +783,94 @@ fn record_run_outcome(ctx: &Context, state: &JobState, label: &str, run_number: 
   if state.is_cancelled() { RecordedOutcome::Cancelled } else { RecordedOutcome::Failed(streak) }
 }
 
-pub(super) fn spawn_pending_oneshot(
-  sched: &Arc<Scheduler>, state: &Arc<JobState>, ctx: &Context, run_number: u64, (started_at, timeout_at, start_gen): (Instant, Option<(Duration, Instant)>, u64), job_ctx: Option<JobContext>,
-  mut fut: BoxFuture<'static, RunOutcome>,
-) {
-  let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), ctx.clone(), Arc::clone(state));
+pub(super) type RunningAttempt = (Option<(Duration, Instant)>, Option<JobContext>, BoxFuture<'static, RunOutcome>);
+
+pub(super) enum OneshotPendingInit {
+  Running { timeout_at: Option<(Duration, Instant)>, job_ctx: Option<JobContext>, fut: BoxFuture<'static, RunOutcome> },
+  Backoff(Duration),
+}
+
+pub(super) struct PendingOneshotRun {
+  pub(super) state: Arc<JobState>,
+  pub(super) ctx: Context,
+  pub(super) run_number: u64,
+  pub(super) scheduled_ms: i64,
+  pub(super) prev_ms: Option<i64>,
+  pub(super) is_manual_trigger: bool,
+  pub(super) started_at: Instant,
+  pub(super) start_gen: u64,
+  pub(super) task_fn: Option<RepeatTaskFn>,
+  pub(super) init: OneshotPendingInit,
+}
+
+pub(super) fn spawn_pending_oneshot(sched: &Arc<Scheduler>, run: PendingOneshotRun) {
+  let (sched_clone, task_ctx, guard_state) = (Arc::clone(sched), run.ctx.clone(), Arc::clone(&run.state));
+  let PendingOneshotRun { state, ctx, run_number, scheduled_ms, prev_ms, is_manual_trigger, mut started_at, mut start_gen, mut task_fn, init } = run;
   match ctx.fiber().task(async move {
     let mut g = CallbackExitGuard { sched: sched_clone, state: guard_state, ctx: task_ctx, completed_normally: false };
-    let outcome = run_guarded_poll(&g.sched, &g.state, &g.ctx, timeout_at, job_ctx.as_ref(), start_gen, |cx| fut.as_mut().poll(cx)).await;
-    drop(fut);
-    g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), outcome);
+    let mut attempt: u32 = 1;
+    let mut pending_backoff: Option<Duration>;
+    let mut cur_running: Option<RunningAttempt>;
+    match init {
+      OneshotPendingInit::Running { timeout_at, job_ctx, fut } => {
+        cur_running = Some((timeout_at, job_ctx, fut));
+        pending_backoff = None;
+      }
+      OneshotPendingInit::Backoff(delay) => {
+        cur_running = None;
+        pending_backoff = Some(delay);
+      }
+    }
+    loop {
+      if let Some(delay) = pending_backoff.take() {
+        let Ok(stop_opt) = sleep_retry_backoff(&g.sched, &g.state, &g.ctx, start_gen, delay, |_| Poll::<std::convert::Infallible>::Pending).await;
+        if let Some(stop_out) = stop_opt {
+          g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), stop_out);
+          break;
+        }
+        attempt = attempt.saturating_add(1);
+        started_at = Instant::now();
+        start_gen = g.state.interrupt_gen();
+        let fire_ms = g.sched.clock.now_ms_at(started_at);
+        let Some(tf) = task_fn.as_mut() else {
+          g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, Instant::now(), RunOutcome::Cancelled);
+          break;
+        };
+        let (timeout_at, job_ctx, inv) =
+          invoke_repeat_fn(&g.sched, &g.ctx, &g.state, tf, (run_number, attempt, is_manual_trigger, false), RepeatFireTimes { scheduled_ms, fire_ms, prev_ms, next_ms: None }, started_at);
+        match inv {
+          Err(fut) => cur_running = Some((timeout_at, job_ctx, fut)),
+          Ok(outcome) => {
+            let ended_at = Instant::now();
+            if is_retryable_outcome(&outcome)
+              && let Some(next_delay) = next_retry_delay(&g.sched, &g.state, &g.ctx, attempt)
+            {
+              record_attempt_failure(&g.ctx, &g.state, oneshot_label(&g.state), run_number, (started_at, ended_at), g.sched.clock.now_ms_at(ended_at), outcome);
+              pending_backoff = Some(next_delay);
+              continue;
+            }
+            g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, ended_at, outcome);
+            break;
+          }
+        }
+      }
+      let Some((timeout_at, job_ctx, mut fut)) = cur_running.take() else { break };
+      let outcome = run_guarded_poll(&g.sched, &g.state, &g.ctx, timeout_at, job_ctx.as_ref(), start_gen, |cx| fut.as_mut().poll(cx)).await;
+      drop(fut);
+      let ended_at = Instant::now();
+      if task_fn.is_some()
+        && is_retryable_outcome(&outcome)
+        && let Some(next_delay) = next_retry_delay(&g.sched, &g.state, &g.ctx, attempt)
+      {
+        record_attempt_failure(&g.ctx, &g.state, oneshot_label(&g.state), run_number, (started_at, ended_at), g.sched.clock.now_ms_at(ended_at), outcome);
+        pending_backoff = Some(next_delay);
+        continue;
+      }
+      g.completed_normally = eval_oneshot_outcome(&g.sched.clock, &g.ctx, &g.state, run_number, started_at, ended_at, outcome);
+      break;
+    }
   }) {
     Ok(tracked) => drop(sched.runtime.spawn(tracked)),
-    Err(_) => sched.cancel_running_job(state, state.id),
+    Err(_) => sched.cancel_running_job(&state, state.id),
   }
 }

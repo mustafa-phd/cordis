@@ -1,7 +1,7 @@
 use super::scheduler::{FiberKey, JobBody, Scheduler, Shard};
 use super::types::{
   BackfillOutcome, BackfillRequest, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY, FailurePolicy, JobOptions,
-  JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
+  JobOptionsUpdate, MisfirePolicy, OverlapPolicy, RetryPolicy, ScheduleError, TimerKind, TimerRemovalReason, TimerSchedule,
 };
 use crate::ExclusionCalendar;
 #[cfg(feature = "cron-tz")]
@@ -47,6 +47,7 @@ struct JobContextInner {
   name: Option<Arc<str>>,
   group: Option<Arc<str>>,
   run_number: u64,
+  attempt: u32,
   scheduled_fire_time_ms: i64,
   fire_time_ms: i64,
   previous_fire_time_ms: Option<i64>,
@@ -70,12 +71,13 @@ macro_rules! field_getters {
 }
 
 impl JobContext {
-  pub(super) fn new(s: &JobState, run_number: u64, fire_times: super::scheduler::RepeatFireTimes, manual: bool, backfill: bool, deadline: Option<Instant>) -> Self {
+  pub(super) fn new(s: &JobState, run_number: u64, attempt: u32, fire_times: super::scheduler::RepeatFireTimes, manual: bool, backfill: bool, deadline: Option<Instant>) -> Self {
     Self(Arc::new(JobContextInner {
       job_id: s.id,
       name: s.name_arc(),
       group: s.group_arc(),
       run_number,
+      attempt,
       scheduled_fire_time_ms: fire_times.scheduled_ms,
       fire_time_ms: fire_times.fire_ms,
       previous_fire_time_ms: fire_times.prev_ms,
@@ -94,6 +96,10 @@ impl JobContext {
   field_getters!(
     pub job_id -> u64: |s| s.0.job_id,
     pub run_number -> u64: |s| s.0.run_number,
+    /// 1-based attempt number for this occurrence (`1` for the initial attempt, `2+` for retries).
+    pub attempt -> u32: |s| s.0.attempt,
+    /// Returns `true` if this execution is a retry attempt (`attempt() > 1`).
+    pub is_retry -> bool: |s| s.0.attempt > 1,
     pub scheduled_fire_time_ms -> i64: |s| s.0.scheduled_fire_time_ms,
     pub fire_time_ms -> i64: |s| s.0.fire_time_ms,
     pub previous_fire_time_ms -> Option<i64>: |s| s.0.previous_fire_time_ms,
@@ -295,6 +301,7 @@ impl JobState {
     pub(super) max_buffered_runs -> usize: |s| s.with_opts(|o| o.max_buffered_runs).flatten().unwrap_or(DEFAULT_MAX_BUFFERED_RUNS),
     pub(super) misfire_threshold -> Duration: |s| s.with_opts(|o| o.misfire_threshold).flatten().unwrap_or(DEFAULT_MISFIRE_THRESHOLD),
     pub(super) priority -> i32: |s| s.with_opts(|o| o.priority).flatten().unwrap_or(DEFAULT_PRIORITY),
+    pub(super) retry_policy -> Option<RetryPolicy>: |s| s.with_opts(|o| o.retry_policy).flatten(),
   );
   #[inline]
   pub(super) fn is_within_end_at(&self, ts_ms: i64) -> bool {
@@ -381,6 +388,7 @@ impl TimerHandle {
     jitter => jitter: Duration,
     initial_delay => initial_delay: Duration,
     failure_policy => failure_policy: FailurePolicy,
+    retry_policy => retry_policy: RetryPolicy,
     max_consecutive_failures => max_consecutive_failures: u64,
     pause_after_consecutive_failures => pause_after_consecutive_failures: u64,
     overlap => overlap: OverlapPolicy,

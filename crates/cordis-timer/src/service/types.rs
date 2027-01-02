@@ -88,6 +88,12 @@ pub enum MisfirePolicy {
   Burst,
   FireOnceNow,
 }
+/// Computes a bounded exponential backoff delay for zero-based `step`.
+pub(super) fn compute_bounded_backoff(initial_delay: Duration, max_delay: Duration, multiplier: u32, step: u64) -> Duration {
+  let base = initial_delay.min(max_delay);
+  if multiplier <= 1 || base.is_zero() { base } else { (0..step.min(128)).fold(base, |d, _| d.saturating_mul(multiplier).min(max_delay)) }
+}
+
 /// Policy controlling how repeating timers respond to callback errors, panics, or timeouts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum FailurePolicy {
@@ -100,6 +106,53 @@ pub enum FailurePolicy {
     max_delay: Duration,
     multiplier: u32,
   },
+}
+/// Policy controlling bounded per-occurrence retries with exponential backoff when a single
+/// job occurrence fails with an error, panic, or timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+  /// Maximum total attempts for a single occurrence, including the initial attempt (must be >= 1).
+  pub max_attempts: u32,
+  /// Initial delay before the first retry attempt (must be greater than zero).
+  pub initial_delay: Duration,
+  /// Maximum delay cap for exponential backoff (must be >= `initial_delay`).
+  pub max_delay: Duration,
+  /// Backoff multiplier applied on each subsequent retry (must be >= 1).
+  pub multiplier: u32,
+}
+impl RetryPolicy {
+  /// Creates a per-occurrence retry policy with bounded exponential backoff.
+  pub const fn new(max_attempts: u32, initial_delay: Duration, max_delay: Duration, multiplier: u32) -> Self {
+    Self { max_attempts, initial_delay, max_delay, multiplier }
+  }
+  /// Creates a per-occurrence retry policy with a constant delay between attempts.
+  pub const fn fixed(max_attempts: u32, delay: Duration) -> Self {
+    Self { max_attempts, initial_delay: delay, max_delay: delay, multiplier: 1 }
+  }
+  /// Sets the maximum total attempts for a single occurrence.
+  pub const fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+    self.max_attempts = max_attempts;
+    self
+  }
+  /// Sets the initial delay before the first retry attempt.
+  pub const fn with_initial_delay(mut self, initial_delay: Duration) -> Self {
+    self.initial_delay = initial_delay;
+    self
+  }
+  /// Sets the maximum backoff delay cap.
+  pub const fn with_max_delay(mut self, max_delay: Duration) -> Self {
+    self.max_delay = max_delay;
+    self
+  }
+  /// Sets the exponential backoff multiplier.
+  pub const fn with_multiplier(mut self, multiplier: u32) -> Self {
+    self.multiplier = multiplier;
+    self
+  }
+  /// Computes the bounded backoff delay before retry `retry_index` (0-indexed: `0` is the delay before attempt 2).
+  pub fn delay_for_retry(&self, retry_index: u32) -> Duration {
+    compute_bounded_backoff(self.initial_delay, self.max_delay, self.multiplier, u64::from(retry_index))
+  }
 }
 /// Policy controlling how repeating timers handle new ticks or manual triggers while a previous invocation is still running.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +186,8 @@ pub struct JobOptions {
   #[cfg(feature = "cron-tz")]
   pub dst_policy: Option<DstPolicy>,
   pub failure_policy: Option<FailurePolicy>,
+  /// Optional bounded per-occurrence retry policy with exponential backoff for transient errors, panics, or timeouts.
+  pub retry_policy: Option<RetryPolicy>,
   pub max_consecutive_failures: Option<u64>,
   pub pause_after_consecutive_failures: Option<u64>,
   pub overlap: Option<OverlapPolicy>,
@@ -171,6 +226,7 @@ impl JobOptions {
     with_jitter => jitter: Duration,
     with_initial_delay => initial_delay: Duration,
     with_failure_policy => failure_policy: FailurePolicy,
+    with_retry_policy => retry_policy: RetryPolicy,
     with_max_consecutive_failures => max_consecutive_failures: u64,
     with_pause_after_consecutive_failures => pause_after_consecutive_failures: u64,
     with_overlap => overlap: OverlapPolicy,
@@ -198,6 +254,7 @@ pub struct JobOptionsUpdate {
   pub max_consecutive_failures: Option<Option<u64>>,
   pub pause_after_consecutive_failures: Option<Option<u64>>,
   pub failure_policy: Option<FailurePolicy>,
+  pub retry_policy: Option<Option<RetryPolicy>>,
   pub max_runs: Option<Option<u64>>,
   pub misfire: Option<Option<MisfirePolicy>>,
   pub misfire_threshold: Option<Option<Duration>>,
@@ -220,6 +277,7 @@ impl JobOptionsUpdate {
     with_max_consecutive_failures => max_consecutive_failures: Option<u64>,
     with_pause_after_consecutive_failures => pause_after_consecutive_failures: Option<u64>,
     with_failure_policy => failure_policy: FailurePolicy,
+    with_retry_policy => retry_policy: Option<RetryPolicy>,
     with_max_runs => max_runs: Option<u64>,
     with_misfire => misfire: Option<MisfirePolicy>,
     with_misfire_threshold => misfire_threshold: Option<Duration>,
@@ -231,54 +289,32 @@ impl JobOptionsUpdate {
     with_max_buffered_runs => max_buffered_runs: Option<usize>,
   );
   pub(super) fn apply_to(&self, opts: &mut JobOptions) {
-    if let Some(cal) = &self.exclusion_calendar {
-      opts.exclusion_calendar = cal.clone();
+    macro_rules! apply_fields {
+      (opt: [$($opt_field:ident),* $(,)?], some: [$($some_field:ident),* $(,)?]) => {
+        $( if let Some(val) = &self.$opt_field { opts.$opt_field = val.clone(); } )*
+        $( if let Some(val) = self.$some_field { opts.$some_field = Some(val); } )*
+      };
     }
-    if let Some(jitter) = self.jitter {
-      opts.jitter = jitter;
-    }
-    if let Some(overlap) = self.overlap {
-      opts.overlap = Some(overlap);
-    }
-    if let Some(end_at_ms) = self.end_at_ms {
-      opts.end_at_ms = end_at_ms;
-    }
-    if let Some(max) = self.max_consecutive_failures {
-      opts.max_consecutive_failures = max;
-    }
-    if let Some(max) = self.pause_after_consecutive_failures {
-      opts.pause_after_consecutive_failures = max;
-    }
-    if let Some(policy) = self.failure_policy {
-      opts.failure_policy = Some(policy);
-    }
-    if let Some(max_runs) = self.max_runs {
-      opts.max_runs = max_runs;
-    }
-    if let Some(misfire) = self.misfire {
-      opts.misfire = misfire;
-    }
-    if let Some(threshold) = self.misfire_threshold {
-      opts.misfire_threshold = threshold;
-    }
-    if let Some(priority) = self.priority {
-      opts.priority = priority;
-    }
-    if let Some(timeout) = self.run_timeout {
-      opts.run_timeout = timeout;
-    }
-    if let Some(grace) = self.cancel_grace_period {
-      opts.cancel_grace_period = grace;
-    }
-    if let Some(max) = self.max_concurrent_runs {
-      opts.max_concurrent_runs = max;
-    }
-    if let Some(max) = self.max_pending_triggers {
-      opts.max_pending_triggers = max;
-    }
-    if let Some(max) = self.max_buffered_runs {
-      opts.max_buffered_runs = max;
-    }
+    apply_fields!(
+      opt: [
+        exclusion_calendar,
+        jitter,
+        end_at_ms,
+        max_consecutive_failures,
+        pause_after_consecutive_failures,
+        retry_policy,
+        max_runs,
+        misfire,
+        misfire_threshold,
+        priority,
+        run_timeout,
+        cancel_grace_period,
+        max_concurrent_runs,
+        max_pending_triggers,
+        max_buffered_runs,
+      ],
+      some: [overlap, failure_policy]
+    );
   }
 }
 /// Schedule specification for [`TimerService::schedule_in`], [`TimerHandle::reschedule`], and [`TimerService::reschedule_by_name`].
@@ -303,6 +339,7 @@ pub enum ScheduleError {
   #[cfg(feature = "cron-tz")]
   InvalidTimezone,
   InvalidFailurePolicy,
+  InvalidRetryPolicy,
   InvalidOverlapPolicy,
   InvalidConcurrencyLimit,
   InvalidCalendar,
@@ -320,6 +357,7 @@ impl fmt::Display for ScheduleError {
       #[cfg(feature = "cron-tz")]
       Self::InvalidTimezone => "invalid timer timezone configuration",
       Self::InvalidFailurePolicy => "invalid timer failure policy configuration",
+      Self::InvalidRetryPolicy => "invalid timer retry policy configuration",
       Self::InvalidOverlapPolicy => "invalid timer overlap policy: fixed-delay jobs require serial execution (Skip, BufferOne, or BufferAll)",
       Self::InvalidConcurrencyLimit => "invalid timer concurrency, buffer, or pending trigger limit: value must be greater than zero",
       Self::InvalidCalendar => "invalid timer exclusion calendar configuration",
