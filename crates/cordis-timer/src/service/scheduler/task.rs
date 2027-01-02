@@ -356,6 +356,7 @@ pub(in crate::service) struct RepeatBody {
   pub(super) resched_gen: u64,
   pub(super) run_gen: u64,
   pub(super) active_cancel: Option<ActiveCancelHandle>,
+  pub(super) cancel_chain_pending: bool,
   pub(super) buffered_tick: bool,
   pub(super) buffered_ticks: VecDeque<i64>,
   pub(super) backfill_queue: VecDeque<BackfillEntry>,
@@ -371,6 +372,7 @@ impl RepeatBody {
       resched_gen: 0,
       run_gen: 0,
       active_cancel: None,
+      cancel_chain_pending: false,
       buffered_tick: false,
       buffered_ticks: VecDeque::new(),
       backfill_queue: VecDeque::new(),
@@ -386,6 +388,9 @@ impl RepeatBody {
     if pending_triggers == 0 && self.buffered_ticks.is_empty() { self.backfill_queue.front().map_or(default_policy, |e| e.overlap) } else { default_policy }
   }
   pub(super) fn can_dispatch(&self, policy: OverlapPolicy) -> bool {
+    if policy == OverlapPolicy::CancelOther && self.cancel_chain_pending {
+      return false;
+    }
     self.task_fn.is_some() || (policy == OverlapPolicy::CancelOther && self.active_cancel.is_some())
   }
 }
