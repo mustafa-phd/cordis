@@ -1,12 +1,25 @@
 use super::{Field, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, ObjectAdditional, SchemaError, SchemaErrorCode, SchemaKind, SchemaMeta, SchemaType, StringFormat, TupleRest};
 use crate::value::{ConfigObject, ConfigValue, PathSegment, f64_as_exact_i64};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 impl SchemaType {
   pub fn from_json_schema(value: &ConfigValue) -> Result<Self, SchemaError> {
-    let mut imp = Importer { nodes: 0, path: Vec::new(), scopes: Vec::new() };
-    imp.import(value, 0).map(|b| *b).map_err(|e| *e)
+    let mut imp =
+      Importer { root: value, nodes: 0, path: Vec::new(), ptr: String::from("#"), anchors: HashMap::new(), resolved_defs: BTreeMap::new(), in_progress: HashSet::new(), needed_defs: HashSet::new() };
+    imp.collect_anchors(value).map_err(|e| *e)?;
+    let mut root_schema = *imp.import(value, 0).map_err(|e| *e)?;
+    if !imp.resolved_defs.is_empty() {
+      if let Err(msg) = check_unguarded_cycles(&imp.resolved_defs) {
+        return Err(*make_err(SchemaErrorCode::InvalidSchema, Vec::new(), msg));
+      }
+      let root_meta = value.as_object_ref().map(|obj| imp.extract_meta(obj)).transpose().map_err(|e| *e)?.flatten();
+      root_schema = SchemaType::defs(imp.resolved_defs, root_schema);
+      if let Some(m) = root_meta {
+        root_schema = root_schema.with_meta(*m);
+      }
+    }
+    Ok(root_schema)
   }
 
   pub fn from_json_schema_str(json: &str) -> Result<Self, SchemaError> {
@@ -17,6 +30,11 @@ impl SchemaType {
 
 type ImportErr = Box<SchemaError>;
 type ImportRes<T = Box<SchemaType>> = Result<T, ImportErr>;
+
+const UNSUPPORTED_KEYWORDS: &[&str] = &[
+  "pattern", "patternProperties", "propertyNames", "unevaluatedProperties", "unevaluatedItems", "additionalItems", "dependencies", "$dynamicRef", "$dynamicAnchor", "$recursiveRef",
+  "$recursiveAnchor", "contentEncoding", "contentMediaType", "contentSchema",
+];
 
 fn make_err(code: SchemaErrorCode, segments: Vec<PathSegment>, message: impl Into<String>) -> ImportErr {
   let mut path = String::from("$");
@@ -29,243 +47,214 @@ fn make_err(code: SchemaErrorCode, segments: Vec<PathSegment>, message: impl Int
   Box::new(SchemaError { code, path, segments, message: message.into() })
 }
 
-struct JsonParser<'a> {
-  b: &'a [u8],
-  pos: usize,
-  nodes: usize,
-}
-
-impl<'a> JsonParser<'a> {
-  fn err(&self, code: SchemaErrorCode, msg: impl Into<String>) -> ImportErr {
-    make_err(code, Vec::new(), msg)
+fn json_to_config_value(root: serde_json::Value) -> ImportRes<ConfigValue> {
+  enum Frame {
+    Array { iter: std::vec::IntoIter<serde_json::Value>, out: Vec<ConfigValue> },
+    Object { iter: serde_json::map::IntoIter, out: Vec<(String, ConfigValue)>, cur_key: Option<String> },
   }
-  fn skip_ws(&mut self) {
-    while self.pos < self.b.len() && matches!(self.b[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
-      self.pos += 1;
-    }
-  }
-  fn peek(&self) -> Option<u8> {
-    self.b.get(self.pos).copied()
-  }
-  fn expect_bytes(&mut self, lit: &[u8]) -> ImportRes<()> {
-    if self.b[self.pos..].starts_with(lit) {
-      self.pos += lit.len();
-      Ok(())
-    } else {
-      Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON token at byte {}", self.pos)))
-    }
-  }
-  fn parse_value(&mut self, depth: usize) -> ImportRes<ConfigValue> {
-    if depth >= MAX_SCHEMA_DEPTH {
-      return Err(self.err(SchemaErrorCode::MaxDepthExceeded, format!("JSON nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
-    }
-    if self.nodes >= MAX_SCHEMA_NODES * 4 {
-      return Err(self.err(SchemaErrorCode::MaxNodesExceeded, format!("JSON node limit exceeded (limit: {})", MAX_SCHEMA_NODES * 4)));
-    }
-    self.nodes += 1;
-    self.skip_ws();
-    match self.peek() {
-      Some(b'n') => self.expect_bytes(b"null").map(|()| ConfigValue::Null),
-      Some(b't') => self.expect_bytes(b"true").map(|()| ConfigValue::Bool(true)),
-      Some(b'f') => self.expect_bytes(b"false").map(|()| ConfigValue::Bool(false)),
-      Some(b'"') => self.parse_string().map(ConfigValue::String),
-      Some(b'[') => self.parse_array(depth + 1),
-      Some(b'{') => self.parse_object(depth + 1),
-      Some(b'-' | b'0'..=b'9') => self.parse_number(),
-      _ => Err(self.err(SchemaErrorCode::InvalidSchema, format!("unexpected JSON byte at offset {}", self.pos))),
-    }
-  }
-  fn parse_hex4(&mut self) -> ImportRes<u16> {
-    if self.pos + 4 > self.b.len() {
-      return Err(self.err(SchemaErrorCode::InvalidSchema, "truncated unicode escape in JSON string"));
-    }
-    let s = std::str::from_utf8(&self.b[self.pos..self.pos + 4]).map_err(|_| self.err(SchemaErrorCode::InvalidSchema, "invalid UTF-8 in unicode escape"))?;
-    self.pos += 4;
-    u16::from_str_radix(s, 16).map_err(|_| self.err(SchemaErrorCode::InvalidSchema, format!("invalid unicode escape \\u{s}")))
-  }
-  fn parse_string(&mut self) -> ImportRes<String> {
-    self.pos += 1; // opening '"'
-    let start = self.pos;
-    let mut out: Option<String> = None;
-    let mut seg_start = start;
-    while self.pos < self.b.len() {
-      match self.b[self.pos] {
-        b'"' => {
-          let tail = std::str::from_utf8(&self.b[seg_start..self.pos]).map_err(|_| self.err(SchemaErrorCode::InvalidSchema, "invalid UTF-8 in JSON string"))?;
-          self.pos += 1;
-          return Ok(match out {
-            None => tail.to_owned(),
-            Some(mut s) => {
-              s.push_str(tail);
-              s
-            }
-          });
-        }
-        b'\\' => {
-          let head = std::str::from_utf8(&self.b[seg_start..self.pos]).map_err(|_| self.err(SchemaErrorCode::InvalidSchema, "invalid UTF-8 in JSON string"))?;
-          let buf = out.get_or_insert_with(String::new);
-          buf.push_str(head);
-          self.pos += 1;
-          let esc = self.peek().ok_or_else(|| self.err(SchemaErrorCode::InvalidSchema, "unterminated escape in JSON string"))?;
-          self.pos += 1;
-          match esc {
-            b'"' => buf.push('"'),
-            b'\\' => buf.push('\\'),
-            b'/' => buf.push('/'),
-            b'b' => buf.push('\u{0008}'),
-            b'f' => buf.push('\u{000C}'),
-            b'n' => buf.push('\n'),
-            b'r' => buf.push('\r'),
-            b't' => buf.push('\t'),
-            b'u' => {
-              let cp = self.parse_hex4()?;
-              let ch = if (0xD800..=0xDBFF).contains(&cp) {
-                if !self.b[self.pos..].starts_with(b"\\u") {
-                  return Err(self.err(SchemaErrorCode::InvalidSchema, "unpaired high surrogate in JSON string"));
-                }
-                self.pos += 2;
-                let lo = self.parse_hex4()?;
-                if !(0xDC00..=0xDFFF).contains(&lo) {
-                  return Err(self.err(SchemaErrorCode::InvalidSchema, "invalid low surrogate in JSON string"));
-                }
-                let combined = 0x10000 + (((u32::from(cp) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
-                char::from_u32(combined).ok_or_else(|| self.err(SchemaErrorCode::InvalidSchema, "invalid surrogate pair"))?
-              } else {
-                char::from_u32(u32::from(cp)).ok_or_else(|| self.err(SchemaErrorCode::InvalidSchema, "unpaired low surrogate in JSON string"))?
-              };
-              buf.push(ch);
-            }
-            _ => return Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON escape \\{}", esc as char))),
+  let mut nodes = 0usize;
+  let mut stack: Vec<Frame> = Vec::new();
+  let mut cur = Some(root);
+  loop {
+    let val = if let Some(v) = cur.take() {
+      if stack.len() >= MAX_SCHEMA_DEPTH {
+        return Err(make_err(SchemaErrorCode::MaxDepthExceeded, Vec::new(), format!("JSON nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")));
+      }
+      if nodes >= MAX_SCHEMA_NODES * 4 {
+        return Err(make_err(SchemaErrorCode::MaxNodesExceeded, Vec::new(), format!("JSON node limit exceeded (limit: {})", MAX_SCHEMA_NODES * 4)));
+      }
+      nodes += 1;
+      match v {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(b) => ConfigValue::Bool(b),
+        serde_json::Value::Number(n) => {
+          if let Some(i) = n.as_i64() {
+            ConfigValue::Int(i)
+          } else if let Some(f) = n.as_f64().filter(|x| x.is_finite()) {
+            ConfigValue::Float(f)
+          } else {
+            return Err(make_err(SchemaErrorCode::NonFiniteNumber, Vec::new(), format!("non-finite JSON number {n}")));
           }
-          seg_start = self.pos;
         }
-        0..=0x1F => return Err(self.err(SchemaErrorCode::InvalidSchema, "unescaped control character in JSON string")),
-        _ => self.pos += 1,
-      }
-    }
-    Err(self.err(SchemaErrorCode::InvalidSchema, "unterminated JSON string"))
-  }
-  fn parse_number(&mut self) -> ImportRes<ConfigValue> {
-    let start = self.pos;
-    if self.peek() == Some(b'-') {
-      self.pos += 1;
-    }
-    match self.peek() {
-      Some(b'0') => self.pos += 1,
-      Some(b'1'..=b'9') => {
-        self.pos += 1;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-          self.pos += 1;
+        serde_json::Value::String(s) => ConfigValue::String(s),
+        serde_json::Value::Array(arr) => {
+          let cap = arr.len();
+          let mut iter = arr.into_iter();
+          if let Some(first) = iter.next() {
+            stack.push(Frame::Array { iter, out: Vec::with_capacity(cap) });
+            cur = Some(first);
+            continue;
+          }
+          ConfigValue::Array(Vec::new())
+        }
+        serde_json::Value::Object(map) => {
+          let cap = map.len();
+          let mut iter = map.into_iter();
+          if let Some((k, first)) = iter.next() {
+            stack.push(Frame::Object { iter, out: Vec::with_capacity(cap), cur_key: Some(k) });
+            cur = Some(first);
+            continue;
+          }
+          ConfigValue::Object(ConfigObject::new())
         }
       }
-      _ => return Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON number at offset {start}"))),
-    }
-    let mut is_float = false;
-    if self.peek() == Some(b'.') {
-      is_float = true;
-      self.pos += 1;
-      if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        return Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON fraction at offset {}", self.pos)));
-      }
-      while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        self.pos += 1;
-      }
-    }
-    if matches!(self.peek(), Some(b'e' | b'E')) {
-      is_float = true;
-      self.pos += 1;
-      if matches!(self.peek(), Some(b'+' | b'-')) {
-        self.pos += 1;
-      }
-      if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        return Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON exponent at offset {}", self.pos)));
-      }
-      while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-        self.pos += 1;
-      }
-    }
-    let raw = std::str::from_utf8(&self.b[start..self.pos]).map_err(|_| self.err(SchemaErrorCode::InvalidSchema, "invalid UTF-8 in number"))?;
-    if !is_float && let Ok(i) = raw.parse::<i64>() {
-      return Ok(ConfigValue::Int(i));
-    }
-    let f = raw.parse::<f64>().map_err(|_| self.err(SchemaErrorCode::InvalidSchema, format!("invalid JSON number {raw}")))?;
-    if !f.is_finite() {
-      return Err(self.err(SchemaErrorCode::NonFiniteNumber, format!("non-finite JSON number {raw}")));
-    }
-    Ok(ConfigValue::Float(f))
-  }
-  fn parse_array(&mut self, depth: usize) -> ImportRes<ConfigValue> {
-    self.pos += 1;
-    let mut items = Vec::new();
-    self.skip_ws();
-    if self.peek() == Some(b']') {
-      self.pos += 1;
-      return Ok(ConfigValue::Array(items));
-    }
+    } else {
+      unreachable!()
+    };
+    let mut ready = val;
     loop {
-      items.push(self.parse_value(depth)?);
-      self.skip_ws();
-      match self.peek() {
-        Some(b',') => self.pos += 1,
-        Some(b']') => {
-          self.pos += 1;
-          return Ok(ConfigValue::Array(items));
+      match stack.last_mut() {
+        None => return Ok(ready),
+        Some(Frame::Array { iter, out }) => {
+          out.push(ready);
+          if let Some(next) = iter.next() {
+            cur = Some(next);
+            break;
+          }
+          let Some(Frame::Array { out, .. }) = stack.pop() else { unreachable!() };
+          ready = ConfigValue::Array(out);
         }
-        _ => return Err(self.err(SchemaErrorCode::InvalidSchema, format!("expected ',' or ']' at offset {}", self.pos))),
-      }
-    }
-  }
-  fn parse_object(&mut self, depth: usize) -> ImportRes<ConfigValue> {
-    self.pos += 1;
-    let mut entries = Vec::new();
-    self.skip_ws();
-    if self.peek() == Some(b'}') {
-      self.pos += 1;
-      return Ok(ConfigValue::Object(ConfigObject::new()));
-    }
-    loop {
-      self.skip_ws();
-      if self.peek() != Some(b'"') {
-        return Err(self.err(SchemaErrorCode::InvalidSchema, format!("expected object key string at offset {}", self.pos)));
-      }
-      let key = self.parse_string()?;
-      self.skip_ws();
-      if self.peek() != Some(b':') {
-        return Err(self.err(SchemaErrorCode::InvalidSchema, format!("expected ':' after key {key:?} at offset {}", self.pos)));
-      }
-      self.pos += 1;
-      let val = self.parse_value(depth)?;
-      entries.push((key, val));
-      self.skip_ws();
-      match self.peek() {
-        Some(b',') => self.pos += 1,
-        Some(b'}') => {
-          self.pos += 1;
-          return Ok(ConfigValue::Object(ConfigObject::from_entries(entries)));
+        Some(Frame::Object { iter, out, cur_key }) => {
+          let k = cur_key.take().unwrap();
+          out.push((k, ready));
+          if let Some((nk, next)) = iter.next() {
+            *cur_key = Some(nk);
+            cur = Some(next);
+            break;
+          }
+          let Some(Frame::Object { out, .. }) = stack.pop() else { unreachable!() };
+          ready = ConfigValue::Object(ConfigObject::from_entries(out));
         }
-        _ => return Err(self.err(SchemaErrorCode::InvalidSchema, format!("expected ',' or '}}' at offset {}", self.pos))),
       }
     }
   }
 }
 
 fn parse_json(input: &str) -> ImportRes<ConfigValue> {
-  let mut p = JsonParser { b: input.as_bytes(), pos: 0, nodes: 0 };
-  let val = p.parse_value(0)?;
-  p.skip_ws();
-  if p.pos != p.b.len() {
-    return Err(p.err(SchemaErrorCode::InvalidSchema, format!("trailing data at byte {}", p.pos)));
-  }
-  Ok(val)
+  let raw: serde_json::Value = serde_json::from_str(input).map_err(|e| {
+    let msg = e.to_string();
+    let code = if msg.contains("recursion limit exceeded") {
+      SchemaErrorCode::MaxDepthExceeded
+    } else if msg.contains("number out of range") {
+      SchemaErrorCode::NonFiniteNumber
+    } else {
+      SchemaErrorCode::InvalidSchema
+    };
+    make_err(code, Vec::new(), msg)
+  })?;
+  json_to_config_value(raw)
 }
 
-struct Importer {
+fn is_valid_anchor(name: &str) -> bool {
+  let mut bytes = name.bytes();
+  let Some(first) = bytes.next() else { return false };
+  (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn append_ptr_token(out: &mut String, token: &str) {
+  out.push('/');
+  for ch in token.chars() {
+    match ch {
+      '~' => out.push_str("~0"),
+      '/' => out.push_str("~1"),
+      _ => out.push(ch),
+    }
+  }
+}
+
+fn push_ptr_token(base: &str, token: &str) -> String {
+  let mut out = String::with_capacity(base.len() + 1 + token.len());
+  out.push_str(base);
+  append_ptr_token(&mut out, token);
+  out
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+  if !s.contains('%') {
+    return Some(s.to_owned());
+  }
+  let b = s.as_bytes();
+  let mut out = Vec::with_capacity(b.len());
+  let mut i = 0;
+  while i < b.len() {
+    if b[i] == b'%' {
+      if i + 2 >= b.len() {
+        return None;
+      }
+      let hi = (b[i + 1] as char).to_digit(16)?;
+      let lo = (b[i + 2] as char).to_digit(16)?;
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+    } else {
+      out.push(b[i]);
+      i += 1;
+    }
+  }
+  String::from_utf8(out).ok()
+}
+
+fn unescape_ptr_token(token: &str) -> Option<String> {
+  if !token.contains('~') {
+    return Some(token.to_owned());
+  }
+  let mut out = String::with_capacity(token.len());
+  let mut chars = token.chars();
+  while let Some(c) = chars.next() {
+    if c == '~' {
+      match chars.next()? {
+        '0' => out.push('~'),
+        '1' => out.push('/'),
+        _ => return None,
+      }
+    } else {
+      out.push(c);
+    }
+  }
+  Some(out)
+}
+
+fn parse_array_index(token: &str) -> Option<usize> {
+  if token == "0" {
+    return Some(0);
+  }
+  if token.is_empty() || token.starts_with('0') || !token.bytes().all(|b| b.is_ascii_digit()) {
+    return None;
+  }
+  token.parse::<usize>().ok()
+}
+
+fn resolve_json_pointer<'a>(root: &'a ConfigValue, pointer: &str) -> Option<(&'a ConfigValue, String)> {
+  if pointer == "#" {
+    return Some((root, "#".to_owned()));
+  }
+  let rest = pointer.strip_prefix("#/")?;
+  let decoded = percent_decode(rest)?;
+  let mut cur = root;
+  let mut canonical = String::from("#");
+  for raw_tok in decoded.split('/') {
+    let tok = unescape_ptr_token(raw_tok)?;
+    cur = match cur {
+      ConfigValue::Object(obj) => obj.get(&tok)?,
+      ConfigValue::Array(arr) => arr.get(parse_array_index(&tok)?)?,
+      _ => return None,
+    };
+    canonical = push_ptr_token(&canonical, &tok);
+  }
+  Some((cur, canonical))
+}
+
+struct Importer<'a> {
+  root: &'a ConfigValue,
   nodes: usize,
   path: Vec<PathSegment>,
-  scopes: Vec<HashSet<String>>,
+  ptr: String,
+  anchors: HashMap<String, String>,
+  resolved_defs: BTreeMap<String, SchemaType>,
+  in_progress: HashSet<String>,
+  needed_defs: HashSet<String>,
 }
 
-impl Importer {
+impl<'a> Importer<'a> {
   fn err(&self, code: SchemaErrorCode, msg: impl Into<String>) -> ImportErr {
     make_err(code, self.path.clone(), msg)
   }
@@ -281,8 +270,52 @@ impl Importer {
     self.path.pop();
     r
   }
-  fn has_def(&self, name: &str) -> bool {
-    self.scopes.iter().rev().any(|s| s.contains(name))
+  #[inline(never)]
+  fn collect_anchors(&mut self, root: &'a ConfigValue) -> ImportRes<()> {
+    let mut visited = 0usize;
+    let mut stack: Vec<(&'a ConfigValue, String, usize)> = vec![(root, String::from("#"), 0)];
+    while let Some((value, ptr, depth)) = stack.pop() {
+      if depth >= MAX_SCHEMA_DEPTH || visited >= MAX_SCHEMA_NODES * 4 {
+        continue;
+      }
+      visited += 1;
+      let Some(obj) = value.as_object_ref() else {
+        continue;
+      };
+      if let Some(av) = obj.get("$anchor") {
+        let Some(name) = av.as_str() else {
+          return Err(self.err(SchemaErrorCode::InvalidSchema, "$anchor must be a string"));
+        };
+        if !is_valid_anchor(name) {
+          return Err(self.err(SchemaErrorCode::InvalidSchema, format!("invalid $anchor name {name:?}")));
+        }
+        if self.anchors.insert(name.to_owned(), ptr.clone()).is_some() {
+          return Err(self.err(SchemaErrorCode::InvalidSchema, format!("duplicate $anchor {name:?}")));
+        }
+      }
+      for map_kw in ["$defs", "definitions", "properties", "dependentSchemas"] {
+        if let Some(mobj) = obj.get(map_kw).and_then(ConfigValue::as_object_ref) {
+          let base = push_ptr_token(&ptr, map_kw);
+          for (k, v) in mobj.as_slice() {
+            stack.push((v, push_ptr_token(&base, k), depth + 1));
+          }
+        }
+      }
+      for arr_kw in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        if let Some(arr) = obj.get(arr_kw).and_then(ConfigValue::as_array) {
+          let base = push_ptr_token(&ptr, arr_kw);
+          for (i, v) in arr.iter().enumerate() {
+            stack.push((v, push_ptr_token(&base, &i.to_string()), depth + 1));
+          }
+        }
+      }
+      for sub_kw in ["additionalProperties", "items", "contains", "not", "if", "then", "else"] {
+        if let Some(sub) = obj.get(sub_kw) {
+          stack.push((sub, push_ptr_token(&ptr, sub_kw), depth + 1));
+        }
+      }
+    }
+    Ok(())
   }
   fn opt_usize(&self, obj: &ConfigObject, key: &str) -> ImportRes<Option<usize>> {
     let Some(v) = obj.get(key) else { return Ok(None) };
@@ -319,12 +352,26 @@ impl Importer {
       Some(_) => Err(self.err(SchemaErrorCode::InvalidSchema, format!("{key} must be a boolean"))),
     }
   }
-  fn opt_str<'a>(&self, obj: &'a ConfigObject, key: &str) -> ImportRes<Option<&'a str>> {
+  fn opt_str<'b>(&self, obj: &'b ConfigObject, key: &str) -> ImportRes<Option<&'b str>> {
     match obj.get(key) {
       None => Ok(None),
       Some(ConfigValue::String(s)) => Ok(Some(s.as_str())),
       Some(_) => Err(self.err(SchemaErrorCode::InvalidSchema, format!("{key} must be a string"))),
     }
+  }
+  #[inline(never)]
+  fn check_unsupported_keywords(&self, obj: &ConfigObject) -> ImportRes<()> {
+    for &kw in UNSUPPORTED_KEYWORDS {
+      if obj.contains_key(kw) {
+        return Err(self.err(SchemaErrorCode::InvalidSchema, format!("unsupported JSON Schema keyword {kw:?}")));
+      }
+    }
+    if let Some(id) = obj.get("$id")
+      && !matches!(id, ConfigValue::String(_))
+    {
+      return Err(self.err(SchemaErrorCode::InvalidSchema, "$id must be a string"));
+    }
+    Ok(())
   }
   fn import(&mut self, value: &ConfigValue, depth: usize) -> ImportRes {
     if depth >= MAX_SCHEMA_DEPTH {
@@ -333,64 +380,103 @@ impl Importer {
     if self.nodes >= MAX_SCHEMA_NODES {
       return Err(self.err(SchemaErrorCode::MaxNodesExceeded, format!("JSON Schema node limit exceeded (limit: {MAX_SCHEMA_NODES})")));
     }
+    if self.resolved_defs.contains_key(&self.ptr) {
+      return Ok(Box::new(SchemaType::ref_def(self.ptr.clone())));
+    }
     self.nodes += 1;
-    match value {
+    self.in_progress.insert(self.ptr.clone());
+    let imported = match value {
       ConfigValue::Bool(true) => Ok(Box::new(SchemaType::any())),
       ConfigValue::Bool(false) => Ok(Box::new(SchemaType::never())),
       ConfigValue::Object(obj) => self.import_object_schema(obj, depth),
       other => Err(self.err(SchemaErrorCode::InvalidSchema, format!("JSON Schema must be a boolean or object, got {}", other.kind()))),
+    };
+    self.in_progress.remove(&self.ptr);
+    let schema = imported?;
+    if self.needed_defs.remove(&self.ptr) {
+      let key = self.ptr.clone();
+      self.resolved_defs.insert(key.clone(), *schema);
+      return Ok(Box::new(SchemaType::ref_def(key)));
     }
+    Ok(schema)
   }
   fn import_object_schema(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes {
-    let has_defs = obj.contains_key("$defs") || obj.contains_key("definitions");
-    let mut local_defs = if has_defs { Some(self.import_defs(obj, depth)?) } else { None };
-    let res = self.import_object_body(obj, depth, local_defs.take());
-    if has_defs {
-      self.scopes.pop();
+    self.check_unsupported_keywords(obj)?;
+    if obj.contains_key("$defs") || obj.contains_key("definitions") {
+      self.import_defs(obj, depth)?;
     }
-    res
+    self.import_object_body(obj, depth)
   }
   #[inline(never)]
-  fn import_defs(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes<BTreeMap<String, SchemaType>> {
-    let mut scope_names = HashSet::new();
+  fn import_defs(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes<()> {
     for dk in ["$defs", "definitions"] {
       if let Some(dv) = obj.get(dk) {
         let Some(dobj) = dv.as_object_ref() else {
           return Err(self.err(SchemaErrorCode::InvalidSchema, format!("{dk} must be an object")));
         };
-        for (name, _) in dobj.as_slice() {
-          scope_names.insert(name.clone());
-        }
-      }
-    }
-    self.scopes.push(scope_names);
-    let mut local_defs = BTreeMap::new();
-    for dk in ["$defs", "definitions"] {
-      if let Some(dobj) = obj.get(dk).and_then(ConfigValue::as_object_ref) {
+        let ptr_before_dk = self.ptr.len();
+        append_ptr_token(&mut self.ptr, dk);
         self.path.push(PathSegment::Key(dk.to_owned()));
         for (name, ds) in dobj.as_slice() {
+          let ptr_before_name = self.ptr.len();
+          append_ptr_token(&mut self.ptr, name);
+          if self.resolved_defs.contains_key(&self.ptr) || self.in_progress.contains(&self.ptr) {
+            self.ptr.truncate(ptr_before_name);
+            continue;
+          }
           self.path.push(PathSegment::Key(name.clone()));
           let imported = self.import(ds, depth + 1);
           self.path.pop();
           match imported {
             Ok(s) => {
-              local_defs.insert(name.clone(), *s);
+              if !self.resolved_defs.contains_key(&self.ptr) {
+                self.resolved_defs.insert(self.ptr.clone(), *s);
+              }
+              self.ptr.truncate(ptr_before_name);
             }
             Err(e) => {
+              self.ptr.truncate(ptr_before_dk);
               self.path.pop();
-              self.scopes.pop();
               return Err(e);
             }
           }
         }
+        self.ptr.truncate(ptr_before_dk);
         self.path.pop();
       }
     }
-    if let Err(msg) = check_unguarded_cycles(&local_defs) {
-      self.scopes.pop();
-      return Err(self.err(SchemaErrorCode::InvalidSchema, msg));
+    Ok(())
+  }
+  #[inline(never)]
+  fn resolve_local_ref(&mut self, r: &str, depth: usize) -> ImportRes {
+    let (target_val, canon_ptr) = if r == "#" {
+      (self.root, "#".to_owned())
+    } else if r.starts_with("#/") {
+      resolve_json_pointer(self.root, r).ok_or_else(|| self.err(SchemaErrorCode::UnresolvedRef, format!("unresolved $ref {r:?}")))?
+    } else if let Some(anchor) = r.strip_prefix('#') {
+      if anchor.is_empty() {
+        return Err(self.err(SchemaErrorCode::UnresolvedRef, format!("unresolved $ref {r:?}")));
+      }
+      let target_ptr = self.anchors.get(anchor).cloned().ok_or_else(|| self.err(SchemaErrorCode::UnresolvedRef, format!("unresolved $ref {r:?}")))?;
+      resolve_json_pointer(self.root, &target_ptr).ok_or_else(|| self.err(SchemaErrorCode::UnresolvedRef, format!("unresolved $ref {r:?}")))?
+    } else {
+      return Err(self.err(SchemaErrorCode::UnresolvedRef, format!("unsupported or external $ref {r:?}")));
+    };
+    if self.resolved_defs.contains_key(&canon_ptr) {
+      return Ok(Box::new(SchemaType::ref_def(canon_ptr)));
     }
-    Ok(local_defs)
+    if self.in_progress.contains(&canon_ptr) {
+      self.needed_defs.insert(canon_ptr.clone());
+      return Ok(Box::new(SchemaType::ref_def(canon_ptr)));
+    }
+    let saved_ptr = std::mem::replace(&mut self.ptr, canon_ptr.clone());
+    let imported = self.import(target_val, depth + 1);
+    self.ptr = saved_ptr;
+    let imported = imported?;
+    if !self.resolved_defs.contains_key(&canon_ptr) {
+      self.resolved_defs.insert(canon_ptr.clone(), *imported);
+    }
+    Ok(Box::new(SchemaType::ref_def(canon_ptr)))
   }
   #[inline(never)]
   fn extract_meta(&self, obj: &ConfigObject) -> ImportRes<Option<Box<SchemaMeta>>> {
@@ -426,20 +512,27 @@ impl Importer {
         if arr.is_empty() {
           return Err(self.err(SchemaErrorCode::InvalidSchema, format!("{kw} must not be empty")));
         }
+        let ptr_before_kw = self.ptr.len();
+        append_ptr_token(&mut self.ptr, kw);
         let mut variants = Vec::with_capacity(arr.len());
         self.path.push(PathSegment::Key(kw.to_owned()));
         for (i, s) in arr.iter().enumerate() {
+          let ptr_before_idx = self.ptr.len();
+          _ = write!(self.ptr, "/{i}");
           self.path.push(PathSegment::Index(i));
           let res = self.import(s, depth + 1);
           self.path.pop();
+          self.ptr.truncate(ptr_before_idx);
           match res {
             Ok(v) => variants.push(*v),
             Err(e) => {
+              self.ptr.truncate(ptr_before_kw);
               self.path.pop();
               return Err(e);
             }
           }
         }
+        self.ptr.truncate(ptr_before_kw);
         self.path.pop();
         parts.push(ctor(variants));
       }
@@ -467,17 +560,12 @@ impl Importer {
     Ok(())
   }
   #[inline(never)]
-  fn finish_object_body(mut parts: Vec<SchemaType>, local_defs: Option<BTreeMap<String, SchemaType>>, meta: Option<Box<SchemaMeta>>) -> Box<SchemaType> {
+  fn finish_object_body(mut parts: Vec<SchemaType>, meta: Option<Box<SchemaMeta>>) -> Box<SchemaType> {
     let mut schema = match parts.len() {
       0 => SchemaType::any(),
       1 => parts.pop().unwrap(),
       _ => SchemaType::all_of(parts),
     };
-    if let Some(defs) = local_defs
-      && !defs.is_empty()
-    {
-      schema = SchemaType::defs(defs, schema);
-    }
     if let Some(m) = meta {
       schema = schema.with_meta(*m);
     }
@@ -497,16 +585,12 @@ impl Importer {
     }
     Ok(Box::new(if variants.len() == 1 { variants.pop().unwrap() } else { SchemaType::union(variants) }))
   }
-  fn import_object_body(&mut self, obj: &ConfigObject, depth: usize, local_defs: Option<BTreeMap<String, SchemaType>>) -> ImportRes {
+  fn import_object_body(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes {
     let meta = self.extract_meta(obj)?;
     let mut parts: Vec<SchemaType> = Vec::new();
     if let Some(rv) = obj.get("$ref") {
       let r = rv.as_str().ok_or_else(|| self.err(SchemaErrorCode::InvalidSchema, "$ref must be a string"))?;
-      let name = parse_local_ref(r).ok_or_else(|| self.err(SchemaErrorCode::UnresolvedRef, format!("unsupported or external $ref {r:?}")))?;
-      if !self.has_def(&name) {
-        return Err(self.err(SchemaErrorCode::UnresolvedRef, format!("unresolved $ref {r:?}")));
-      }
-      Self::push_res(&mut parts, Ok(Box::new(SchemaType::ref_def(name))))?;
+      Self::push_res(&mut parts, self.resolve_local_ref(r, depth))?;
     }
     if let Some(cv) = obj.get("const") {
       Self::push_res(&mut parts, Ok(Box::new(SchemaType::literal(cv.clone()))))?;
@@ -544,12 +628,15 @@ impl Importer {
     if ["anyOf", "oneOf", "allOf", "not", "if"].iter().any(|k| obj.contains_key(k)) {
       self.import_combinators(obj, depth, &mut parts)?;
     }
-    Ok(Self::finish_object_body(parts, local_defs, meta))
+    Ok(Self::finish_object_body(parts, meta))
   }
   fn import_at_key(&mut self, key: &str, v: &ConfigValue, depth: usize) -> ImportRes {
+    let ptr_len = self.ptr.len();
+    append_ptr_token(&mut self.ptr, key);
     self.path.push(PathSegment::Key(key.to_owned()));
     let r = self.import(v, depth);
     self.path.pop();
+    self.ptr.truncate(ptr_len);
     r
   }
   fn import_typed(&mut self, ty: &str, obj: &ConfigObject, depth: usize, consumed_str_enum: Option<&mut bool>) -> ImportRes {
@@ -564,6 +651,7 @@ impl Importer {
       other => Err(self.err(SchemaErrorCode::InvalidSchema, format!("unknown JSON Schema type {other:?}"))),
     }
   }
+  #[inline(never)]
   fn import_integer_kind(&self, obj: &ConfigObject) -> ImportRes {
     let min = self.opt_i64_bound(obj, "minimum", true)?;
     let max = self.opt_i64_bound(obj, "maximum", false)?;
@@ -577,6 +665,7 @@ impl Importer {
     };
     Ok(Box::new(SchemaType::from(SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of })))
   }
+  #[inline(never)]
   fn import_number_kind(&self, obj: &ConfigObject) -> ImportRes {
     let min = self.opt_f64(obj, "minimum")?;
     let max = self.opt_f64(obj, "maximum")?;
@@ -588,10 +677,14 @@ impl Importer {
     }
     Ok(Box::new(SchemaType::from(SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of })))
   }
+  #[inline(never)]
   fn import_string_kind(&self, obj: &ConfigObject, consumed_str_enum: Option<&mut bool>) -> ImportRes {
     let min_len = self.opt_usize(obj, "minLength")?;
     let max_len = self.opt_usize(obj, "maxLength")?;
-    let format = self.opt_str(obj, "format")?.and_then(StringFormat::from_name);
+    let format = match self.opt_str(obj, "format")? {
+      None => None,
+      Some(name) => Some(StringFormat::from_name(name).ok_or_else(|| self.err(SchemaErrorCode::InvalidSchema, format!("unsupported JSON Schema format {name:?}")))?),
+    };
     let one_of = if let Some(consumed) = consumed_str_enum
       && let Some(ConfigValue::Array(arr)) = obj.get("enum")
       && arr.iter().all(|v| matches!(v, ConfigValue::String(_)))
@@ -607,6 +700,7 @@ impl Importer {
   fn box_kind(kind: SchemaKind) -> Box<SchemaType> {
     Box::new(SchemaType::from(kind))
   }
+  #[inline(never)]
   fn import_array_kind(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes {
     let min_items = self.opt_usize(obj, "minItems")?;
     let max_items = self.opt_usize(obj, "maxItems")?;
@@ -618,20 +712,27 @@ impl Importer {
       let Some(arr) = pv.as_array() else {
         return Err(self.err(SchemaErrorCode::InvalidSchema, "prefixItems must be an array"));
       };
+      let ptr_before_kw = self.ptr.len();
+      append_ptr_token(&mut self.ptr, "prefixItems");
       let mut prefix_items = Vec::with_capacity(arr.len());
       self.path.push(PathSegment::Key("prefixItems".to_owned()));
       for (i, s) in arr.iter().enumerate() {
+        let ptr_before_idx = self.ptr.len();
+        _ = write!(self.ptr, "/{i}");
         self.path.push(PathSegment::Index(i));
         let res = self.import(s, depth + 1);
         self.path.pop();
+        self.ptr.truncate(ptr_before_idx);
         match res {
           Ok(v) => prefix_items.push(*v),
           Err(e) => {
+            self.ptr.truncate(ptr_before_kw);
             self.path.pop();
             return Err(e);
           }
         }
       }
+      self.ptr.truncate(ptr_before_kw);
       self.path.pop();
       let rest = match obj.get("items") {
         None | Some(ConfigValue::Bool(true)) => TupleRest::Open,
@@ -649,6 +750,7 @@ impl Importer {
     };
     Ok(Self::box_kind(SchemaKind::Array { items, min_items, max_items, unique_items, contains, min_contains, max_contains }))
   }
+  #[inline(never)]
   fn import_object_kind(&mut self, obj: &ConfigObject, depth: usize) -> ImportRes {
     let min_properties = self.opt_usize(obj, "minProperties")?;
     let max_properties = self.opt_usize(obj, "maxProperties")?;
@@ -672,11 +774,14 @@ impl Importer {
       let Some(pobj) = pv.as_object_ref() else {
         return Err(self.err(SchemaErrorCode::InvalidSchema, "properties must be an object"));
       };
+      let ptr_before_props = self.ptr.len();
+      append_ptr_token(&mut self.ptr, "properties");
       self.path.push(PathSegment::Key("properties".to_owned()));
       for (k, prop_val) in pobj.as_slice() {
         let schema = match self.import_at_key(k, prop_val, depth + 1) {
           Ok(s) => *s,
           Err(e) => {
+            self.ptr.truncate(ptr_before_props);
             self.path.pop();
             return Err(e);
           }
@@ -692,16 +797,33 @@ impl Importer {
         }
         fields.insert(k.clone(), field);
       }
+      self.ptr.truncate(ptr_before_props);
       self.path.pop();
-    }
-    for req_key in req_list {
-      fields.entry(req_key).or_insert_with(|| Field::new(SchemaType::any(), true));
     }
     let additional = match obj.get("additionalProperties") {
       None | Some(ConfigValue::Bool(true)) => ObjectAdditional::Open,
       Some(ConfigValue::Bool(false)) => ObjectAdditional::Closed,
       Some(av) => ObjectAdditional::Schema(self.import_at_key("additionalProperties", av, depth + 1)?),
     };
+    let unlisted_req: Vec<String> = req_list.into_iter().filter(|k| !fields.contains_key(k)).collect();
+    let mut req_companion = None;
+    if !unlisted_req.is_empty() {
+      if matches!(additional, ObjectAdditional::Open) {
+        for req_key in unlisted_req {
+          fields.insert(req_key, Field::new(SchemaType::any(), true));
+        }
+      } else {
+        let req_fields: BTreeMap<String, Field> = unlisted_req.into_iter().map(|k| (k, Field::new(SchemaType::any(), true))).collect();
+        req_companion = Some(SchemaType::from(SchemaKind::Object {
+          fields: req_fields,
+          additional: ObjectAdditional::Open,
+          min_properties: None,
+          max_properties: None,
+          dependent_required: BTreeMap::new(),
+          dependent_schemas: BTreeMap::new(),
+        }));
+      }
+    }
     let mut dependent_required = BTreeMap::new();
     if let Some(drv) = obj.get("dependentRequired") {
       let Some(drobj) = drv.as_object_ref() else {
@@ -726,27 +848,36 @@ impl Importer {
       let Some(dsobj) = dsv.as_object_ref() else {
         return Err(self.err(SchemaErrorCode::InvalidSchema, "dependentSchemas must be an object"));
       };
+      let ptr_before_deps = self.ptr.len();
+      append_ptr_token(&mut self.ptr, "dependentSchemas");
       self.path.push(PathSegment::Key("dependentSchemas".to_owned()));
       for (k, v) in dsobj.as_slice() {
         let s = match self.import_at_key(k, v, depth + 1) {
           Ok(s) => *s,
           Err(e) => {
+            self.ptr.truncate(ptr_before_deps);
             self.path.pop();
             return Err(e);
           }
         };
         dependent_schemas.insert(k.clone(), s);
       }
+      self.ptr.truncate(ptr_before_deps);
       self.path.pop();
     }
-    if fields.is_empty()
+    let main_schema = if fields.is_empty()
       && dependent_required.is_empty()
       && dependent_schemas.is_empty()
       && let ObjectAdditional::Schema(values) = additional
     {
-      return Ok(Box::new(SchemaType::from(SchemaKind::Map { values, min_properties, max_properties })));
-    }
-    Ok(Box::new(SchemaType::from(SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required, dependent_schemas })))
+      SchemaType::from(SchemaKind::Map { values, min_properties, max_properties })
+    } else {
+      SchemaType::from(SchemaKind::Object { fields, additional, min_properties, max_properties, dependent_required, dependent_schemas })
+    };
+    Ok(Box::new(match req_companion {
+      Some(comp) => SchemaType::all_of(vec![main_schema, comp]),
+      None => main_schema,
+    }))
   }
 }
 
@@ -770,30 +901,12 @@ fn has_number_kw(obj: &ConfigObject) -> bool {
   ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"].iter().any(|k| obj.contains_key(k))
 }
 
-fn parse_local_ref(r: &str) -> Option<String> {
-  let rest = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/"))?;
-  if rest.is_empty() || rest.contains('/') {
-    return None;
-  }
-  let mut out = String::with_capacity(rest.len());
-  let mut chars = rest.chars();
-  while let Some(c) = chars.next() {
-    if c == '~' {
-      match chars.next()? {
-        '0' => out.push('~'),
-        '1' => out.push('/'),
-        _ => return None,
-      }
-    } else {
-      out.push(c);
-    }
-  }
-  Some(out)
-}
-
 fn collect_unguarded_refs<'a>(schema: &'a SchemaType, out: &mut Vec<&'a str>) {
   match schema.kind() {
     SchemaKind::Ref(name) => out.push(name.as_str()),
+    SchemaKind::Object { dependent_schemas, .. } => {
+      dependent_schemas.values().for_each(|ds| collect_unguarded_refs(ds, out));
+    }
     SchemaKind::Union { variants } | SchemaKind::OneOf { variants } | SchemaKind::AllOf { variants } | SchemaKind::DiscriminatedUnion { variants, .. } => {
       variants.iter().for_each(|v| collect_unguarded_refs(v, out));
     }

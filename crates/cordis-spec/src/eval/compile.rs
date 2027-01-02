@@ -163,22 +163,9 @@ impl CompiledSchema {
       CompiledNode::Any => 63,
       CompiledNode::Never => 0,
       CompiledNode::Boolean => 2,
-      CompiledNode::Integer32(..) => 4,
-      CompiledNode::Integer(ix) => 4 | if self.integers[ix as usize].2.is_some_and(|s| s <= 0) { MASK_FATAL } else { 0 },
-      CompiledNode::Number(nx) => {
-        let num = self.numbers[nx as usize];
-        let bad = ((num.flags & NUM_MIN) != 0 && num.min.is_nan()) || ((num.flags & NUM_MAX) != 0 && num.max.is_nan()) || (num.mult != NO_IDX && self.mults[num.mult as usize].int_mult.is_none());
-        4 | if bad { MASK_FATAL } else { 0 }
-      }
+      CompiledNode::Integer32(..) | CompiledNode::Integer(_) | CompiledNode::Number(_) => 4,
       CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_) => 8,
-      CompiledNode::Tuple(tid) => {
-        let c = self.tuples[tid as usize].contains;
-        let bad = c != NO_IDX && {
-          let (_, min, max) = self.tuple_contains[c as usize];
-          min > max
-        };
-        16 | if bad { MASK_FATAL } else { 0 }
-      }
+      CompiledNode::Tuple(_) => 16,
       CompiledNode::Object(..) => 32,
       CompiledNode::Optional(inner) => 1 | masks[inner as usize],
       CompiledNode::Ref(t) => masks[t as usize],
@@ -444,8 +431,23 @@ impl CompiledSchema {
       SchemaKind::Never => (CompiledNode::Never, 0),
       SchemaKind::Boolean => (CompiledNode::Boolean, 0),
       SchemaKind::Number { min, max, exclusive_min, exclusive_max, multiple_of } => {
+        if min.is_some_and(|x| x.is_nan()) || exclusive_min.is_some_and(|x| x.is_nan()) {
+          (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str("invalid minimum bound NaN")), 0);
+          return Some(0);
+        }
+        if max.is_some_and(|x| x.is_nan()) || exclusive_max.is_some_and(|x| x.is_nan()) {
+          (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str("invalid maximum bound NaN")), 0);
+          return Some(0);
+        }
+        if let Some(step) = *multiple_of
+          && !(step.is_finite() && step > 0.0)
+        {
+          let msg = format!("invalid multipleOf {step}: expected positive finite number");
+          (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str(&msg)), 0);
+          return Some(0);
+        }
         let pick = |incl: Option<f64>, excl: Option<f64>, hb: u8, eb: u8, is_min: bool| match (incl, excl) {
-          (Some(a), Some(b)) if !a.is_nan() && (b.is_nan() || if is_min { b >= a } else { b <= a }) => (b, hb | eb),
+          (Some(a), Some(b)) if if is_min { b >= a } else { b <= a } => (b, hb | eb),
           (Some(a), _) => (a, hb),
           (None, Some(b)) => (b, hb | eb),
           _ => (0.0, 0),
@@ -455,6 +457,13 @@ impl CompiledSchema {
         (CompiledNode::Number(push_idx(&mut self.numbers, CompiledNumber { min: lo, max: hi, flags: fl | fh, mult: mult_idx })), 0)
       }
       SchemaKind::Integer { min, max, exclusive_min, exclusive_max, multiple_of } => {
+        if let Some(step) = *multiple_of
+          && step <= 0
+        {
+          let msg = format!("invalid multipleOf {step}: expected positive integer");
+          (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str(&msg)), 0);
+          return Some(0);
+        }
         let (a, b) = (min.unwrap_or(i64::MIN), max.unwrap_or(i64::MAX));
         let (lo, hi) =
           if *exclusive_min == Some(i64::MAX) || *exclusive_max == Some(i64::MIN) { (1, 0) } else { (exclusive_min.map_or(a, |e| a.max(e + 1)), exclusive_max.map_or(b, |e| b.min(e - 1))) };
@@ -485,6 +494,14 @@ impl CompiledSchema {
         )
       }
       SchemaKind::Array { items, max_items, min_items, unique_items, contains, min_contains, max_contains } => {
+        if contains.is_some() {
+          let (min_c, max_c) = (min_contains.unwrap_or(1), max_contains.unwrap_or(usize::MAX));
+          if min_c > max_c {
+            let msg = format!("unsatisfiable contains bounds (minContains {min_c} > maxContains {max_c})");
+            (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str(&msg)), 0);
+            return Some(0);
+          }
+        }
         let (c, fl) = self.compile_node(items, depth + 1, defs, hr)?;
         let cidx = self.compile_contains(contains.as_deref(), *min_contains, *max_contains, depth, defs, hr)?;
         (
@@ -609,6 +626,14 @@ impl CompiledSchema {
       },
       SchemaKind::AllOf { variants } => self.compile_variants(variants, depth + 1, 63, defs, hr).map(|(v, fl)| (CompiledNode::AllOf(v), fl))?,
       SchemaKind::Tuple { prefix_items, rest, min_items, max_items, unique_items, contains, min_contains, max_contains } => {
+        if contains.is_some() {
+          let (min_c, max_c) = (min_contains.unwrap_or(1), max_contains.unwrap_or(usize::MAX));
+          if min_c > max_c {
+            let msg = format!("unsatisfiable contains bounds (minContains {min_c} > maxContains {max_c})");
+            (self.nodes[idx], self.node_flags[idx]) = (CompiledNode::InvalidSchema(self.push_str(&msg)), 0);
+            return Some(0);
+          }
+        }
         let ((prefix, mut any_flags), max) = (self.compile_variants(prefix_items, depth + 1, 63, defs, hr)?, max_items.unwrap_or(usize::MAX));
         let (rest_node, fmax) = rest
           .as_opt()

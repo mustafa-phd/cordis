@@ -101,10 +101,6 @@ enum FatalKind {
   MaxNodes,
   UnresolvedRef(Span),
   InvalidSchema(Span),
-  InvalidIntMult(u32),
-  InvalidFloatBound(u32, bool),
-  InvalidFloatMult(u32),
-  InvalidContains(u32),
 }
 impl FatalKind {
   const fn code(self) -> SchemaErrorCode {
@@ -113,7 +109,7 @@ impl FatalKind {
       Self::MaxDepth => SchemaErrorCode::MaxDepthExceeded,
       Self::MaxNodes => SchemaErrorCode::MaxNodesExceeded,
       Self::UnresolvedRef(_) => SchemaErrorCode::UnresolvedRef,
-      Self::InvalidSchema(_) | Self::InvalidIntMult(_) | Self::InvalidFloatBound(..) | Self::InvalidFloatMult(_) | Self::InvalidContains(_) => SchemaErrorCode::InvalidSchema,
+      Self::InvalidSchema(_) => SchemaErrorCode::InvalidSchema,
     }
   }
 }
@@ -252,7 +248,7 @@ fn float_int_err(f: f64) -> Option<(SchemaErrorCode, String)> {
   }
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64, Option<i64>), ix: u32) -> Result<(), EvalErr> {
+fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64, Option<i64>)) -> Result<(), EvalErr> {
   let bnd = |v: &dyn fmt::Display, i: i64| {
     (
       if i < min { SchemaErrorCode::Minimum } else { SchemaErrorCode::Maximum },
@@ -273,7 +269,6 @@ fn check_i64<const SILENT: bool>(val: &ConfigValue, (min, max, mult): (i64, i64,
     _ => return Err(err_type::<SILENT>("number", val)),
   };
   match mult {
-    Some(s) if s <= 0 => Err(EvalErr::Fatal(FatalKind::InvalidIntMult(ix))),
     Some(s) if i % s != 0 => Err(err_plain::<SILENT>(SchemaErrorCode::MultipleOf, || format!("{i} is not a multiple of {s}"))),
     _ => Ok(()),
   }
@@ -420,7 +415,7 @@ impl CompiledMult {
       })
   }
 }
-fn check_f64<const SILENT: bool>(val: &ConfigValue, nx: u32, (min, max, flags): (f64, f64, u8), mult_idx: u32, mult: Option<CompiledMult>) -> Result<(), EvalErr> {
+fn check_f64<const SILENT: bool>(val: &ConfigValue, (min, max, flags): (f64, f64, u8), mult: Option<CompiledMult>) -> Result<(), EvalErr> {
   let (o_min, o_max) = match *val {
     ConfigValue::Float(f) if !f.is_finite() => return Err(err_non_finite::<SILENT>(f)),
     ConfigValue::Float(f) => (f.partial_cmp(&min), f.partial_cmp(&max)),
@@ -433,9 +428,6 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, nx: u32, (min, max, flags): 
     [((flags & NUM_MIN) != 0, o_min, min, Ordering::Less, (flags & NUM_EMIN) != 0, true), ((flags & NUM_MAX) != 0, o_max, max, Ordering::Greater, (flags & NUM_EMAX) != 0, false)]
   {
     if has && !ord.is_some_and(|o| o != bad && (!excl || o != Ordering::Equal)) {
-      if ord.is_none() {
-        return Err(EvalErr::Fatal(FatalKind::InvalidFloatBound(nx, is_min)));
-      }
       let code = if is_min { SchemaErrorCode::Minimum } else { SchemaErrorCode::Maximum };
       let msg = ["is above the maximum", "must be less than", "is below the minimum", "must be greater than"][usize::from(is_min) * 2 + usize::from(excl)];
       return Err(err_plain::<SILENT>(code, || match val {
@@ -446,7 +438,7 @@ fn check_f64<const SILENT: bool>(val: &ConfigValue, nx: u32, (min, max, flags): 
     }
   }
   let Some(mult) = mult else { return Ok(()) };
-  let Some(im) = mult.int_mult else { return Err(EvalErr::Fatal(FatalKind::InvalidFloatMult(mult_idx))) };
+  let Some(im) = mult.int_mult else { return Ok(()) };
   match *val {
     ConfigValue::Int(i) if !im.matches(i) => Some(i.to_string()),
     ConfigValue::Float(f) if !mult.matches_f64(f) => Some(f.to_string()),
@@ -711,16 +703,6 @@ impl CompiledSchema {
       FatalKind::MaxNodes => format!("schema node limit exceeded (limit: {MAX_SCHEMA_NODES})"),
       FatalKind::UnresolvedRef(sp) => format!("unresolved schema reference \"{}\"", self.str_at(sp)),
       FatalKind::InvalidSchema(sp) => self.str_at(sp).to_owned(),
-      FatalKind::InvalidIntMult(ix) => format!("invalid multipleOf {}: expected positive integer", self.integers[ix as usize].2.unwrap_or(0)),
-      FatalKind::InvalidFloatBound(nx, is_min) => {
-        let num = self.numbers[nx as usize];
-        format!("invalid {} bound {}", if is_min { "minimum" } else { "maximum" }, if is_min { num.min } else { num.max })
-      }
-      FatalKind::InvalidFloatMult(mx) => format!("invalid multipleOf {}: expected positive finite number", self.mults[mx as usize].step),
-      FatalKind::InvalidContains(cx) => {
-        let (_, min, max) = self.tuple_contains[cx as usize];
-        format!("unsatisfiable contains bounds (minContains {min} > maxContains {max})")
-      }
     }
   }
   #[cfg_attr(not(debug_assertions), inline(always))]
@@ -777,7 +759,7 @@ impl CompiledSchema {
     if self.node_flags[0] == 0 {
       self.validate(&value).map(|()| value)
     } else {
-      self.eval_node_owned(0, &mut value, 0, &mut { MAX_EVAL_STEPS }).map(|()| value).map_err(|e| into_schema_error(self, e))
+      self.eval_node_owned::<false>(0, &mut value, 0, &mut { MAX_EVAL_STEPS }).map(|_| value).map_err(|e| into_schema_error(self, e))
     }
   }
   #[inline]

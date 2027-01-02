@@ -336,11 +336,55 @@ impl CompiledSchema {
     }
     Ok(())
   }
+  #[cold]
+  #[inline(never)]
+  fn eval_dep_schemas_owned<const SILENT: bool>(&self, obj: &CompiledObject, fields: &[CompiledField], seen: &mut [u64], val: &mut ConfigValue, d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
+    let (ds, bytes, lookup, child_depth) = (&self.dep_schemas[obj.dep_schemas.0 as usize..obj.dep_schemas.1 as usize], self.strings.as_bytes(), self.obj_lookup(obj), d + 1);
+    let (mut dep_mutated, mut i, mut clean, mut checks, max_checks) = (false, 0usize, 0usize, 0usize, ds.len().saturating_mul(ds.len()));
+    while clean < ds.len() && checks < max_checks {
+      consume_step(steps)?;
+      let dep = ds[i];
+      let triggered = val.as_object_ref().is_some_and(|cur_obj| self.has_dep_key(dep.trig_field, dep.trig_span, seen, cur_obj));
+      if triggered {
+        if (self.node_flags[dep.sub_node as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
+          self.eval_val::<SILENT>(dep.sub_node, val, child_depth, steps)?;
+          clean += 1;
+        } else if self.eval_node_owned::<SILENT>(dep.sub_node, val, child_depth, steps)? {
+          if let Some(next_obj) = val.as_object_ref() {
+            seen.fill(0);
+            for (k, _) in next_obj.as_slice() {
+              if let Some(fi) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
+                seen[fi >> 6] |= 1u64 << (fi & 63);
+              }
+            }
+          }
+          (dep_mutated, clean) = (true, 1);
+        } else {
+          clean += 1;
+        }
+      } else {
+        clean += 1;
+      }
+      checks += 1;
+      i = if i + 1 == ds.len() { 0 } else { i + 1 };
+    }
+    if dep_mutated {
+      let ConfigValue::Object(final_obj) = &*val else {
+        return Err(err_type::<SILENT>("object", val));
+      };
+      self.reval_object::<SILENT>(obj, val, final_obj, d, steps, false)?;
+      return Ok(true);
+    }
+    Ok(false)
+  }
   #[cfg_attr(not(debug_assertions), inline(always))]
-  pub(super) fn eval_object_owned(&self, obj: &CompiledObject, entries: &mut ConfigObject, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
+  pub(super) fn eval_object_owned<const SILENT: bool>(&self, obj: &CompiledObject, val: &mut ConfigValue, d: usize, steps: &mut usize) -> Result<bool, EvalErr> {
     let fields = self.field_slice(obj.fields);
-    if Self::obj_fast_ok(obj, d) && entries.len() == fields.len() {
-      let (bytes, len) = (self.strings.as_bytes(), entries.len());
+    if Self::obj_fast_ok(obj, d)
+      && let ConfigValue::Object(entries) = val
+      && entries.len() == fields.len()
+    {
+      let (bytes, len, mut changed) = (self.strings.as_bytes(), entries.len(), false);
       consume_steps(steps, len)?;
       let slice = entries.entries_mut();
       for (idx, ((k, v), &cf)) in slice.iter_mut().zip(fields).enumerate() {
@@ -348,108 +392,128 @@ impl CompiledSchema {
           if idx == 0 {
             *steps += len;
           }
-          return self.eval_object_owned_slow(obj, entries, d, steps, idx);
+          return self.eval_object_owned_slow::<SILENT>(obj, val, d, steps, idx, changed);
         }
         if (self.node_flags[cf.1 as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) != 0 {
-          self.eval_node_owned(cf.1, v, d + 1, steps).map_err(|e| err_key::<false>(e, k))?;
+          changed |= self.eval_node_owned::<SILENT>(cf.1, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
         } else if !self.validate_leaf(cf.1, v) {
-          self.eval_node::<false, ()>(cf.1, v, d + 1, steps).map_err(|e| err_key::<false>(e, k))?;
+          self.eval_node::<SILENT, ()>(cf.1, v, d + 1, steps).map_err(|e| err_key::<SILENT>(e, k))?;
         }
       }
-      return Ok(());
+      return Ok(changed);
     }
-    self.eval_object_owned_slow(obj, entries, d, steps, 0)
+    self.eval_object_owned_slow::<SILENT>(obj, val, d, steps, 0, false)
   }
   #[inline(never)]
-  fn eval_object_owned_slow(&self, obj: &CompiledObject, entries: &mut ConfigObject, d: usize, steps: &mut usize, prefix: usize) -> Result<(), EvalErr> {
+  fn eval_object_owned_slow<const SILENT: bool>(&self, obj: &CompiledObject, val: &mut ConfigValue, d: usize, steps: &mut usize, prefix: usize, mut changed: bool) -> Result<bool, EvalErr> {
     let (fields, bytes) = (self.field_slice(obj.fields), self.strings.as_bytes());
-    let (mw, lookup, strip, len) = (fields.len().div_ceil(64).max(1), self.obj_lookup(obj), obj.addl == ADDL_STRIP, entries.len());
-    if prefix == 0 {
-      if !strip {
-        check_len::<false>(len, 0, obj.max_props, false)?;
-      }
-      consume_steps(steps, len)?;
-    }
+    let (mw, lookup, strip) = (fields.len().div_ceil(64).max(1), self.obj_lookup(obj), obj.addl == ADDL_STRIP);
     let (mut stack, mut large) = ([0u64; 4], Vec::new());
     let seen = validate::bitmask_slice(&mut stack, &mut large, mw);
-    if prefix > 0 {
-      let full = prefix >> 6;
-      seen[..full].fill(u64::MAX);
-      let rem = prefix & 63;
-      if rem != 0 {
-        seen[full] = (1u64 << rem) - 1;
-      }
-    }
-    let (mut first_unknown, mut stripped, mut write, mut cursor, child_depth) = (None::<usize>, false, prefix, prefix, d + 1);
     {
-      let slice = entries.entries_mut();
-      for read in prefix..len {
-        let node_id = {
-          let k = slice[read].0.as_str();
-          if let Some(idx) = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) { Some(cursor) } else { find_span(lookup, bytes, fields, |cf| cf.0, k) } {
-            (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
-          } else if obj.addl >= ADDL_STRIP {
-            if obj.addl == NO_IDX {
-              first_unknown.get_or_insert(read);
-            } else if strip {
-              stripped = true;
+      let ConfigValue::Object(entries) = val else { unreachable!() };
+      let len = entries.len();
+      if prefix == 0 {
+        if !strip {
+          check_len::<SILENT>(len, 0, obj.max_props, false)?;
+        }
+        consume_steps(steps, len)?;
+      }
+      if prefix > 0 {
+        let full = prefix >> 6;
+        seen[..full].fill(u64::MAX);
+        let rem = prefix & 63;
+        if rem != 0 {
+          seen[full] = (1u64 << rem) - 1;
+        }
+      }
+      let (mut first_unknown, mut stripped, mut write, mut cursor, child_depth) = (None::<usize>, false, prefix, prefix, d + 1);
+      {
+        let slice = entries.entries_mut();
+        for read in prefix..len {
+          let node_id = {
+            let k = slice[read].0.as_str();
+            if let Some(idx) = if cursor < fields.len() && eq_span(bytes, fields[cursor].0, k.as_bytes()) { Some(cursor) } else { find_span(lookup, bytes, fields, |cf| cf.0, k) } {
+              (cursor = if idx < cursor { usize::MAX } else { idx + 1 }, seen[idx >> 6] |= 1u64 << (idx & 63), fields[idx].1).2
+            } else if obj.addl >= ADDL_STRIP {
+              if obj.addl == NO_IDX {
+                first_unknown.get_or_insert(read);
+              } else if strip {
+                stripped = true;
+                continue;
+              }
+              if write != read {
+                slice.swap(write, read);
+              }
+              write += 1;
               continue;
+            } else {
+              obj.addl
             }
-            if write != read {
-              slice.swap(write, read);
-            }
-            write += 1;
-            continue;
-          } else {
-            obj.addl
-          }
-        };
-        let (k, v) = &mut slice[read];
-        if (self.node_flags[node_id as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
-          self.eval_val::<false>(node_id, v, child_depth, steps).map_err(|e| err_key::<false>(e, k))?;
-        } else {
-          self.eval_node_owned(node_id, v, child_depth, steps).map_err(|e| err_key::<false>(e, k))?;
-        }
-        if write != read {
-          slice.swap(write, read);
-        }
-        write += 1;
-      }
-    }
-    if stripped {
-      entries.truncate_and_reindex(write);
-    }
-    let old_len = entries.len();
-    let (req_m, def_m) = (&self.bitmasks[obj.masks as usize..obj.masks as usize + mw], &self.bitmasks[obj.masks as usize + mw..obj.masks as usize + mw * 2]);
-    for (wi, ((&r, &dm), &s)) in req_m.iter().zip(def_m).zip(seen.iter()).enumerate() {
-      self.check_missing_req::<false>(fields, wi, (r & !dm) & !s)?;
-      let mut rem = dm & !s;
-      if rem != 0 {
-        let count = rem.count_ones() as usize;
-        consume_steps(steps, count)?;
-        let out_vec = entries.extend_new_entries(count);
-        while rem != 0 {
-          let (name_sp, node_id, def_idx) = fields[(wi << 6) + rem.trailing_zeros() as usize];
-          let (cd, fname) = ((rem &= rem - 1, &self.defaults[def_idx as usize]).1, self.str_at(name_sp));
-          let resolved = if child_depth < usize::from(cd.cache_until)
-            && let Some(cached) = &cd.cached
-          {
-            cached.clone()
-          } else {
-            self.eval_node::<false, Option<ConfigValue>>(node_id, &cd.raw, child_depth, steps).map_err(|e| err_key::<false>(e, fname))?.unwrap_or_else(|| cd.raw.clone())
           };
-          out_vec.push((fname.to_owned(), resolved));
+          let (k, v) = &mut slice[read];
+          if (self.node_flags[node_id as usize] & (FLAG_RESOLVE | FLAG_TRANSFORM)) == 0 {
+            self.eval_val::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?;
+          } else {
+            changed |= self.eval_node_owned::<SILENT>(node_id, v, child_depth, steps).map_err(|e| err_key::<SILENT>(e, k))?;
+          }
+          if write != read {
+            slice.swap(write, read);
+          }
+          write += 1;
         }
       }
+      if stripped {
+        entries.truncate_and_reindex(write);
+        changed = true;
+      }
+      let old_len = entries.len();
+      let (req_m, def_m) = (&self.bitmasks[obj.masks as usize..obj.masks as usize + mw], &self.bitmasks[obj.masks as usize + mw..obj.masks as usize + mw * 2]);
+      for (wi, ((&r, &dm), &s)) in req_m.iter().zip(def_m).zip(seen.iter()).enumerate() {
+        self.check_missing_req::<SILENT>(fields, wi, (r & !dm) & !s)?;
+        let mut rem = dm & !s;
+        if rem != 0 {
+          let count = rem.count_ones() as usize;
+          consume_steps(steps, count)?;
+          let out_vec = entries.extend_new_entries(count);
+          while rem != 0 {
+            let (name_sp, node_id, def_idx) = fields[(wi << 6) + rem.trailing_zeros() as usize];
+            let (cd, fname) = ((rem &= rem - 1, &self.defaults[def_idx as usize]).1, self.str_at(name_sp));
+            let resolved = if child_depth < usize::from(cd.cache_until)
+              && let Some(cached) = &cd.cached
+            {
+              cached.clone()
+            } else {
+              self.eval_node::<SILENT, Option<ConfigValue>>(node_id, &cd.raw, child_depth, steps).map_err(|e| err_key::<SILENT>(e, fname))?.unwrap_or_else(|| cd.raw.clone())
+            };
+            out_vec.push((fname.to_owned(), resolved));
+          }
+        }
+      }
+      if entries.len() > old_len {
+        entries.sync_index_after_append(old_len);
+        changed = true;
+      }
+      if let Some(ui) = first_unknown {
+        return Err(err_unknown_field::<SILENT>(&entries.as_slice()[ui].0));
+      }
+      seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm);
+      if obj.dep_schemas.0 == obj.dep_schemas.1 {
+        if obj.dep_reqs.0 != obj.dep_reqs.1 {
+          self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
+        }
+        check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
+        return Ok(changed);
+      }
     }
-    entries.sync_index_after_append(old_len);
-    if let Some(ui) = first_unknown {
-      return Err(err_unknown_field::<false>(&entries.as_slice()[ui].0));
+    let handled = self.eval_dep_schemas_owned::<SILENT>(obj, fields, seen, val, d, steps)?;
+    if !handled {
+      let ConfigValue::Object(entries) = val else { unreachable!() };
+      if obj.dep_reqs.0 != obj.dep_reqs.1 {
+        self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
+      }
+      check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
     }
-    seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm);
-    if obj.dep_reqs.0 != obj.dep_reqs.1 {
-      self.check_dep_req::<false>(obj, fields, seen, entries)?;
-    }
-    check_len::<false>(entries.len(), obj.min_props, obj.max_props, false)
+    Ok(changed || handled)
   }
 }

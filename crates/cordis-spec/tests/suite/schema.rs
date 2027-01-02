@@ -3330,14 +3330,15 @@ fn precompiled_multiple_of_boundaries_and_parity() {
   check_cases(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0)], &[(cfg_val!(0.5), "expected integer, got 0.5")]);
   assert_compiled_parity(&int_num, &[cfg_val!(0), cfg_val!(5), cfg_val!(5.0), cfg_val!(0.5)]);
 
-  // 6. Invalid multiple_of steps and error precedence (bounds checked before invalid multipleOf)
+  // 6. Invalid multiple_of steps fail fatally with InvalidSchema before non-fatal value/bound checks
   for bad_step in [0.0, -0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
     let s = SchemaType::number_range(Some(0.0), Some(10.0)).multiple_of_f64(bad_step);
-    assert_err_contains(s.validate(&cfg_val!(5)), "invalid multipleOf");
-    assert_err_contains(s.validate(&cfg_val!(5.0)), "invalid multipleOf");
-    assert_err_contains(s.validate(&cfg_val!(-1)), "below the minimum");
-    assert_err_contains(s.validate(&cfg_val!(f64::NAN)), "expected finite number");
-    assert_compiled_parity(&s, &[cfg_val!(5), cfg_val!(5.0), cfg_val!(-1), cfg_val!(f64::NAN)]);
+    for val in [cfg_val!(5), cfg_val!(5.0), cfg_val!(-1), cfg_val!(f64::NAN), cfg_val!("not a number")] {
+      let err = s.validate(&val).expect_err("expected fatal InvalidSchema");
+      assert_eq!(err.code, SchemaErrorCode::InvalidSchema, "expected InvalidSchema for {val:?}, got {err:?}");
+      assert!(err.message.contains("invalid multipleOf"), "expected invalid multipleOf, got {err}");
+    }
+    assert_compiled_parity(&s, &[cfg_val!(5), cfg_val!(5.0), cfg_val!(-1), cfg_val!(f64::NAN), cfg_val!("not a number")]);
   }
 
   // 7. 4-field object with 0.01, 0.1, 0.05
