@@ -1308,3 +1308,339 @@ fn tuf_targets_to_targets_cycle_protection_limits_and_wire_validation() {
   mixed.path_hash_prefixes = vec!["ab".into()];
   assert!(matches!(TargetsDelegations::new(vec![a_kp.public_key().clone()], vec![mixed]), Err(IntegrityError::PolicyViolation(_))));
 }
+
+#[test]
+fn tuf_targets_terminating_delegation_blocks_later_siblings_even_when_role_visited_earlier() {
+  let (ts_kp, snap_kp, root_targets_kp, branch_a_kp, branch_b_kp, shared_kp, fallback_kp) = (kp(160), kp(161), kp(162), kp(163), kp(164), kp(165), kp(166));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  // `shared` has no target for `pkg/blocked.wasm`.
+  let shared_meta = TargetsMeta::new_for_role("shared", 1, 5_000, Vec::new()).unwrap();
+  let shared_bytes = TargetsMeta::sign_deterministic(shared_kp.secret_key(), shared_meta).unwrap().to_postcard().unwrap();
+
+  // `fallback` has `pkg/blocked.wasm`, which must NOT be reached after a terminating `shared` delegation.
+  let fallback_meta = TargetsMeta::new_for_role("fallback", 1, 5_000, vec![TargetEntry::for_bytes("pkg/blocked.wasm", b"must-not-be-reached").unwrap()]).unwrap();
+  let fallback_bytes = TargetsMeta::sign_deterministic(fallback_kp.secret_key(), fallback_meta).unwrap().to_postcard().unwrap();
+
+  // `branch-a` delegates non-terminating to `shared`.
+  let branch_a_meta = TargetsMeta::new_for_role("branch-a", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![shared_kp.public_key().clone()], vec![DelegatedRole::new("shared", vec![shared_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let branch_a_bytes = TargetsMeta::sign_deterministic(branch_a_kp.secret_key(), branch_a_meta).unwrap().to_postcard().unwrap();
+
+  // `branch-b` delegates terminating to `shared` (same role name & key set already visited under `branch-a`).
+  let branch_b_meta = TargetsMeta::new_for_role("branch-b", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![shared_kp.public_key().clone()], vec![DelegatedRole::new("shared", vec![shared_kp.public_key().key_id()], 1, vec!["pkg/**".into()], true).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let branch_b_bytes = TargetsMeta::sign_deterministic(branch_b_kp.secret_key(), branch_b_meta).unwrap().to_postcard().unwrap();
+
+  // Case 1: top-level `targets` -> `branch-a` (visits `shared` non-terminating) -> `shared` (terminating) -> `fallback`.
+  let top_direct_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![branch_a_kp.public_key().clone(), shared_kp.public_key().clone(), fallback_kp.public_key().clone()],
+        vec![
+          DelegatedRole::new("branch-a", vec![branch_a_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+          DelegatedRole::new("shared", vec![shared_kp.public_key().key_id()], 1, vec!["pkg/**".into()], true).unwrap(),
+          DelegatedRole::new("fallback", vec![fallback_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+        ],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let top_direct_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_direct_meta).unwrap().to_postcard().unwrap();
+
+  let snap_direct = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_direct_bytes.len() as u64), Some(blake3_hash(&top_direct_bytes))).unwrap(),
+    SnapshotEntry::new("branch-a", 1, Some(branch_a_bytes.len() as u64), Some(blake3_hash(&branch_a_bytes))).unwrap(),
+    SnapshotEntry::new("shared", 1, Some(shared_bytes.len() as u64), Some(blake3_hash(&shared_bytes))).unwrap(),
+    SnapshotEntry::new("fallback", 1, Some(fallback_bytes.len() as u64), Some(blake3_hash(&fallback_bytes))).unwrap(),
+  ];
+  let (ts1, snap1) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_direct);
+  let vs1 = TufMetadataState::new().verify_at(&store, &ts1, &snap1, 1_000).unwrap();
+  let mut v1 = TufTargetsVerifier::new(&store, &vs1, 1_000);
+  v1.verify_targets(&top_direct_bytes, 1).unwrap();
+
+  let mut fetched_direct = Vec::new();
+  let res1 = v1
+    .resolve_target("pkg/blocked.wasm", |role| {
+      fetched_direct.push(role.to_owned());
+      Ok(match role {
+        "branch-a" => Some(branch_a_bytes.clone()),
+        "shared" => Some(shared_bytes.clone()),
+        "fallback" => Some(fallback_bytes.clone()),
+        _ => None,
+      })
+    })
+    .unwrap();
+  assert_eq!(res1, None);
+  assert!(!fetched_direct.iter().any(|r| r == "fallback"), "fallback sibling must not be traversed after terminating shared role");
+
+  // Case 2: nested terminating re-entry: `targets` -> `branch-a` -> `shared` (non-term), then `branch-b` -> `shared` (term), then `fallback`.
+  let top_nested_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![branch_a_kp.public_key().clone(), branch_b_kp.public_key().clone(), fallback_kp.public_key().clone()],
+        vec![
+          DelegatedRole::new("branch-a", vec![branch_a_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+          DelegatedRole::new("branch-b", vec![branch_b_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+          DelegatedRole::new("fallback", vec![fallback_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+        ],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let top_nested_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_nested_meta).unwrap().to_postcard().unwrap();
+
+  let snap_nested = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_nested_bytes.len() as u64), Some(blake3_hash(&top_nested_bytes))).unwrap(),
+    SnapshotEntry::new("branch-a", 1, Some(branch_a_bytes.len() as u64), Some(blake3_hash(&branch_a_bytes))).unwrap(),
+    SnapshotEntry::new("branch-b", 1, Some(branch_b_bytes.len() as u64), Some(blake3_hash(&branch_b_bytes))).unwrap(),
+    SnapshotEntry::new("shared", 1, Some(shared_bytes.len() as u64), Some(blake3_hash(&shared_bytes))).unwrap(),
+    SnapshotEntry::new("fallback", 1, Some(fallback_bytes.len() as u64), Some(blake3_hash(&fallback_bytes))).unwrap(),
+  ];
+  let (ts2, snap2) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_nested);
+  let vs2 = TufMetadataState::new().verify_at(&store, &ts2, &snap2, 1_000).unwrap();
+  let mut v2 = TufTargetsVerifier::new(&store, &vs2, 1_000);
+  v2.verify_targets(&top_nested_bytes, 1).unwrap();
+
+  let mut fetched_nested = Vec::new();
+  let res2 = v2
+    .resolve_target("pkg/blocked.wasm", |role| {
+      fetched_nested.push(role.to_owned());
+      Ok(match role {
+        "branch-a" => Some(branch_a_bytes.clone()),
+        "branch-b" => Some(branch_b_bytes.clone()),
+        "shared" => Some(shared_bytes.clone()),
+        "fallback" => Some(fallback_bytes.clone()),
+        _ => None,
+      })
+    })
+    .unwrap();
+  assert_eq!(res2, None);
+  assert!(!fetched_nested.iter().any(|r| r == "fallback"), "fallback sibling must not be traversed after nested terminating shared role");
+}
+
+#[test]
+fn tuf_targets_multipath_same_role_with_alternate_keys_and_thresholds() {
+  let (ts_kp, snap_kp, root_targets_kp, b1_kp, b2_kp, wrong_kp, good_kp, extra_kp) = (kp(170), kp(171), kp(172), kp(173), kp(174), kp(175), kp(176), kp(177));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let payload = b"verified-via-alternate-key-path";
+  let shared_meta = TargetsMeta::new_for_role("shared", 1, 5_000, vec![TargetEntry::for_bytes("pkg/app.wasm", payload).unwrap()]).unwrap();
+  let shared_bytes = TargetsMeta::sign_deterministic(good_kp.secret_key(), shared_meta).unwrap().to_postcard().unwrap();
+
+  // `branch-wrong` delegates `shared` under `wrong_kp` (fails verification), non-terminating.
+  let branch_wrong_meta = TargetsMeta::new_for_role("branch-wrong", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![wrong_kp.public_key().clone()], vec![DelegatedRole::new("shared", vec![wrong_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let branch_wrong_bytes = TargetsMeta::sign_deterministic(b1_kp.secret_key(), branch_wrong_meta).unwrap().to_postcard().unwrap();
+
+  // `branch-right` delegates `shared` under `good_kp` (valid alternate key), non-terminating.
+  let branch_right_meta = TargetsMeta::new_for_role("branch-right", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![good_kp.public_key().clone()], vec![DelegatedRole::new("shared", vec![good_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let branch_right_bytes = TargetsMeta::sign_deterministic(b2_kp.secret_key(), branch_right_meta).unwrap().to_postcard().unwrap();
+
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![b1_kp.public_key().clone(), b2_kp.public_key().clone()],
+        vec![
+          DelegatedRole::new("branch-wrong", vec![b1_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+          DelegatedRole::new("branch-right", vec![b2_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap(),
+        ],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta).unwrap().to_postcard().unwrap();
+
+  let snap_entries = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("branch-wrong", 1, Some(branch_wrong_bytes.len() as u64), Some(blake3_hash(&branch_wrong_bytes))).unwrap(),
+    SnapshotEntry::new("branch-right", 1, Some(branch_right_bytes.len() as u64), Some(blake3_hash(&branch_right_bytes))).unwrap(),
+    SnapshotEntry::new("shared", 1, Some(shared_bytes.len() as u64), Some(blake3_hash(&shared_bytes))).unwrap(),
+  ];
+  let (ts1, snap1) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_entries);
+  let vs1 = TufMetadataState::new().verify_at(&store, &ts1, &snap1, 1_000).unwrap();
+  let mut v1 = TufTargetsVerifier::new(&store, &vs1, 1_000);
+  v1.verify_targets(&top_bytes, 1).unwrap();
+
+  let fetch = |role: &str| -> Result<Option<Vec<u8>>, IntegrityError> {
+    Ok(match role {
+      "branch-wrong" => Some(branch_wrong_bytes.clone()),
+      "branch-right" => Some(branch_right_bytes.clone()),
+      "shared" => Some(shared_bytes.clone()),
+      _ => None,
+    })
+  };
+  let entry = v1.verify_delegated_target_bytes("pkg/app.wasm", payload, fetch).unwrap();
+  assert_eq!(entry.length, payload.len() as u64);
+
+  // Distinct threshold on same key: first path requires threshold 2 (fails), second path requires threshold 1 (succeeds).
+  let branch_thresh2_meta = TargetsMeta::new_for_role("branch-wrong", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![good_kp.public_key().clone(), extra_kp.public_key().clone()],
+        vec![DelegatedRole::new("shared", vec![good_kp.public_key().key_id(), extra_kp.public_key().key_id()], 2, vec!["pkg/**".into()], false).unwrap()],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let branch_thresh2_bytes = TargetsMeta::sign_deterministic(b1_kp.secret_key(), branch_thresh2_meta).unwrap().to_postcard().unwrap();
+  let snap_thresh = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("branch-wrong", 1, Some(branch_thresh2_bytes.len() as u64), Some(blake3_hash(&branch_thresh2_bytes))).unwrap(),
+    SnapshotEntry::new("branch-right", 1, Some(branch_right_bytes.len() as u64), Some(blake3_hash(&branch_right_bytes))).unwrap(),
+    SnapshotEntry::new("shared", 1, Some(shared_bytes.len() as u64), Some(blake3_hash(&shared_bytes))).unwrap(),
+  ];
+  let (ts2, snap2) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_thresh);
+  let vs2 = TufMetadataState::new().verify_at(&store, &ts2, &snap2, 1_000).unwrap();
+  let mut v2 = TufTargetsVerifier::new(&store, &vs2, 1_000);
+  v2.verify_targets(&top_bytes, 1).unwrap();
+  v2.verify_delegated_target_bytes("pkg/app.wasm", payload, |role| {
+    Ok(match role {
+      "branch-wrong" => Some(branch_thresh2_bytes.clone()),
+      "branch-right" => Some(branch_right_bytes.clone()),
+      "shared" => Some(shared_bytes.clone()),
+      _ => None,
+    })
+  })
+  .unwrap();
+
+  // Fail closed when only the mismatched-key path exists (no alternate valid path).
+  let top_only_wrong_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![b1_kp.public_key().clone()], vec![DelegatedRole::new("branch-wrong", vec![b1_kp.public_key().key_id()], 1, vec!["pkg/**".into()], false).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let top_only_wrong_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_only_wrong_meta).unwrap().to_postcard().unwrap();
+  let snap_only_wrong = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_only_wrong_bytes.len() as u64), Some(blake3_hash(&top_only_wrong_bytes))).unwrap(),
+    SnapshotEntry::new("branch-wrong", 1, Some(branch_wrong_bytes.len() as u64), Some(blake3_hash(&branch_wrong_bytes))).unwrap(),
+    SnapshotEntry::new("shared", 1, Some(shared_bytes.len() as u64), Some(blake3_hash(&shared_bytes))).unwrap(),
+  ];
+  let (ts3, snap3) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_only_wrong);
+  let vs3 = TufMetadataState::new().verify_at(&store, &ts3, &snap3, 1_000).unwrap();
+  let mut v3 = TufTargetsVerifier::new(&store, &vs3, 1_000);
+  v3.verify_targets(&top_only_wrong_bytes, 1).unwrap();
+  let err = v3.resolve_target("pkg/app.wasm", fetch).unwrap_err();
+  assert!(matches!(err, IntegrityError::UntrustedKey(id) if id == good_kp.public_key().key_id()));
+}
+
+#[test]
+fn tuf_targets_cycle_with_distinct_keys_terminates_cleanly_and_honors_terminating_backedge() {
+  let (ts_kp, snap_kp, root_targets_kp, a_kp1, a_kp2, b_kp, fallback_kp) = (kp(180), kp(181), kp(182), kp(183), kp(184), kp(185), kp(186));
+  let mut store = build_tuf_store(&ts_kp, &snap_kp);
+  store.insert_with_window_and_roles(root_targets_kp.public_key().clone(), Some(100), Some(10_000), KeyRoles::TARGETS).unwrap();
+
+  let fallback_payload = b"after-non-terminating-cycle";
+  let fallback_meta = TargetsMeta::new_for_role("fallback", 1, 5_000, vec![TargetEntry::for_bytes("cyc/found.wasm", fallback_payload).unwrap()]).unwrap();
+  let fallback_bytes = TargetsMeta::sign_deterministic(fallback_kp.secret_key(), fallback_meta).unwrap().to_postcard().unwrap();
+
+  // `role-a` is multi-signed by both `a_kp1` and `a_kp2`; `targets` trusts `a_kp1`, while `role-b` loops back to `role-a` with `a_kp2`.
+  let role_a_meta = TargetsMeta::new_for_role("role-a", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(TargetsDelegations::new(vec![b_kp.public_key().clone()], vec![DelegatedRole::new("role-b", vec![b_kp.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap()]).unwrap())
+    .unwrap();
+  let role_a_bytes = TargetsMeta::sign_multi_deterministic(&[a_kp1.secret_key(), a_kp2.secret_key()], role_a_meta).unwrap().to_postcard().unwrap();
+
+  let role_b_non_term_meta = TargetsMeta::new_for_role("role-b", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![a_kp2.public_key().clone()], vec![DelegatedRole::new("role-a", vec![a_kp2.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let role_b_non_term_bytes = TargetsMeta::sign_deterministic(b_kp.secret_key(), role_b_non_term_meta).unwrap().to_postcard().unwrap();
+
+  let role_b_term_meta = TargetsMeta::new_for_role("role-b", 1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(vec![a_kp2.public_key().clone()], vec![DelegatedRole::new("role-a", vec![a_kp2.public_key().key_id()], 1, vec!["cyc/**".into()], true).unwrap()]).unwrap(),
+    )
+    .unwrap();
+  let role_b_term_bytes = TargetsMeta::sign_deterministic(b_kp.secret_key(), role_b_term_meta).unwrap().to_postcard().unwrap();
+
+  let top_meta = TargetsMeta::new(1, 5_000, Vec::new())
+    .unwrap()
+    .with_delegations(
+      TargetsDelegations::new(
+        vec![a_kp1.public_key().clone(), fallback_kp.public_key().clone()],
+        vec![
+          DelegatedRole::new("role-a", vec![a_kp1.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap(),
+          DelegatedRole::new("fallback", vec![fallback_kp.public_key().key_id()], 1, vec!["cyc/**".into()], false).unwrap(),
+        ],
+      )
+      .unwrap(),
+    )
+    .unwrap();
+  let top_bytes = TargetsMeta::sign_deterministic(root_targets_kp.secret_key(), top_meta).unwrap().to_postcard().unwrap();
+
+  // Non-terminating back-edge: cycle terminates cleanly without infinite recursion and falls through to `fallback`.
+  let snap_non_term = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("role-a", 1, Some(role_a_bytes.len() as u64), Some(blake3_hash(&role_a_bytes))).unwrap(),
+    SnapshotEntry::new("role-b", 1, Some(role_b_non_term_bytes.len() as u64), Some(blake3_hash(&role_b_non_term_bytes))).unwrap(),
+    SnapshotEntry::new("fallback", 1, Some(fallback_bytes.len() as u64), Some(blake3_hash(&fallback_bytes))).unwrap(),
+  ];
+  let (ts1, snap1) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_non_term);
+  let vs1 = TufMetadataState::new().verify_at(&store, &ts1, &snap1, 1_000).unwrap();
+  let mut v1 = TufTargetsVerifier::new(&store, &vs1, 1_000);
+  v1.verify_targets(&top_bytes, 1).unwrap();
+  v1.verify_delegated_target_bytes("cyc/found.wasm", fallback_payload, |role| {
+    Ok(match role {
+      "role-a" => Some(role_a_bytes.clone()),
+      "role-b" => Some(role_b_non_term_bytes.clone()),
+      "fallback" => Some(fallback_bytes.clone()),
+      _ => None,
+    })
+  })
+  .unwrap();
+
+  // Terminating back-edge: cycle terminates cleanly and blocks backtracking to `fallback`.
+  let snap_term = vec![
+    SnapshotEntry::new(TUF_TARGETS_ROLE, 1, Some(top_bytes.len() as u64), Some(blake3_hash(&top_bytes))).unwrap(),
+    SnapshotEntry::new("role-a", 1, Some(role_a_bytes.len() as u64), Some(blake3_hash(&role_a_bytes))).unwrap(),
+    SnapshotEntry::new("role-b", 1, Some(role_b_term_bytes.len() as u64), Some(blake3_hash(&role_b_term_bytes))).unwrap(),
+    SnapshotEntry::new("fallback", 1, Some(fallback_bytes.len() as u64), Some(blake3_hash(&fallback_bytes))).unwrap(),
+  ];
+  let (ts2, snap2) = sign_pair(&ts_kp, &snap_kp, 1, 5_000, 1, 5_000, snap_term);
+  let vs2 = TufMetadataState::new().verify_at(&store, &ts2, &snap2, 1_000).unwrap();
+  let mut v2 = TufTargetsVerifier::new(&store, &vs2, 1_000);
+  v2.verify_targets(&top_bytes, 1).unwrap();
+
+  let mut fetched = Vec::new();
+  let res = v2
+    .resolve_target("cyc/found.wasm", |role| {
+      fetched.push(role.to_owned());
+      Ok(match role {
+        "role-a" => Some(role_a_bytes.clone()),
+        "role-b" => Some(role_b_term_bytes.clone()),
+        "fallback" => Some(fallback_bytes.clone()),
+        _ => None,
+      })
+    })
+    .unwrap();
+  assert_eq!(res, None);
+  assert!(!fetched.iter().any(|r| r == "fallback"), "fallback sibling must not be traversed after terminating cyclic back-edge");
+}
