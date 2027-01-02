@@ -2800,3 +2800,75 @@ fn prop_text_fallback_does_not_double_charge_fuel_under_tight_budgets() {
   let expected: String = nums.iter().map(|n| format!("{n}|")).collect();
   assert_eq!(render_to_string(&loop_tpl, &loop_props, &RenderContext::new()).unwrap(), expected);
 }
+
+#[test]
+fn straight_line_loop_wide_body_gt32_parity_and_budgets() {
+  // Straight-line loop body with >32 ops covering static HTML, item fields (text/attr/url/unquoted/int/missing/bool),
+  // outer map fields, index & outer AddInt, item & outer ternaries, prop fields (including nested "props" key),
+  // and URL sanitization fallback.
+  let body = concat!(
+    r#"<tr class={item.active ? "on" : "off"} data-outer={outer.flag ? "y" : "n"} data-u={item.u} data-q="{item.q}">"#,
+    r#"<td>{i + 1}</td><td>{base + 5}</td><td>{outer.tag}</td><td>{props.site}</td>"#, r#"<td>{item.f0}</td><td>{item.f1}</td><td>{item.f2}</td><td>{item.f3}</td>"#,
+    r#"<td>{item.f4}</td><td>{item.f5}</td><td>{item.f6}</td><td>{item.f7}</td>"#, r#"<td>{item.f8}</td><td>{item.f9}</td><td>{item.missing}</td><td>{item.num}</td>"#,
+    r#"<td>{item.flag}</td><td><a href={item.url}>{item.f0}</a></td>"#, r#"</tr>"#,
+  );
+  let header = "---\nconst base = 10\nconst outer = props.outer\n---\n";
+  let straight_src = format!("{header}<table>{{#each items as item, i}}{body}{{/each}}</table>");
+  let non_straight_src = format!("{header}<table>{{#each items as item, i}}{{#if true}}{body}{{/if}}{{/each}}</table>");
+  let straight_tpl = compile(&straight_src);
+  let non_straight_tpl = compile(&non_straight_src);
+  assert!(straight_tpl.op_count() > 40, "expected >32 ops in wide loop body, got {}", straight_tpl.op_count());
+
+  let items: Vec<TemplateValue> = (0..20)
+    .map(|i| {
+      let url = if i % 4 == 0 { "javascript:alert(1)".to_owned() } else { format!("https://example.com/p/{i}") };
+      TemplateValue::Map(map([
+        ("active", TemplateValue::Bool(i % 2 == 0)),
+        ("u", TemplateValue::Int(i)),
+        ("q", TemplateValue::String(format!(r#"q"{i}"&"#))),
+        ("f0", TemplateValue::String(format!("<a{i}>"))),
+        ("f1", TemplateValue::String(format!("b{i}"))),
+        ("f2", TemplateValue::String(format!("c{i}"))),
+        ("f3", TemplateValue::String(format!("d{i}"))),
+        ("f4", TemplateValue::String(format!("e{i}"))),
+        ("f5", TemplateValue::String(format!("f{i}"))),
+        ("f6", TemplateValue::String(format!("g{i}"))),
+        ("f7", TemplateValue::String(format!("h{i}"))),
+        ("f8", TemplateValue::String(format!("j{i}"))),
+        ("f9", TemplateValue::String(format!("k{i}"))),
+        ("num", TemplateValue::Int(i * 11 - 3)),
+        ("flag", TemplateValue::Bool(i % 3 == 0)),
+        ("url", TemplateValue::String(url)),
+      ]))
+    })
+    .collect();
+  let outer = TemplateValue::Map(map([("flag", TemplateValue::Bool(true)), ("tag", TemplateValue::String("O&K".into()))]));
+  let p_flat = props([("items", TemplateValue::List(items.clone())), ("outer", outer.clone()), ("site", TemplateValue::String("Cordis".into()))]);
+  let p_nested = props([
+    ("items", TemplateValue::List(items)),
+    ("outer", outer),
+    ("site", TemplateValue::String("Top".into())),
+    ("props", TemplateValue::Map(map([("site", TemplateValue::String("Nested".into()))]))),
+  ]);
+
+  let mut ctx = RenderContext::new();
+  ctx.limits = VmLimits { max_fuel: 200_000, max_depth: 64, max_loop_iterations: 1_000, max_allocations: 1024 * 1024 };
+
+  for p in [&p_flat, &p_nested] {
+    let out_straight = render_to_string(&straight_tpl, p, &ctx).unwrap();
+    let out_non_straight = render_to_string(&non_straight_tpl, p, &ctx).unwrap();
+    assert_eq!(out_straight, out_non_straight);
+    assert!(!out_straight.contains("javascript:"));
+  }
+
+  // Cancellation flag active (forces chunk <= 16 in charge_loop_batch) must still match output identically.
+  let cancel = Arc::new(AtomicBool::new(false));
+  let cancel_ctx = ctx.clone().with_cancel_flag(Arc::clone(&cancel));
+  assert_eq!(render_to_string(&straight_tpl, &p_flat, &cancel_ctx).unwrap(), render_to_string(&non_straight_tpl, &p_flat, &ctx).unwrap());
+
+  // Tight max_output_bytes enforcement on >32-op straight-line loop.
+  let full_len = render_to_string(&straight_tpl, &p_flat, &ctx).unwrap().len();
+  let tight_out = ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(full_len - 1)));
+  let err_out = render_to_string(&straight_tpl, &p_flat, &tight_out).unwrap_err();
+  assert!(matches!(err_out, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err_out:?}");
+}
