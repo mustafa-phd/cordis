@@ -6,7 +6,7 @@ use super::{
   registry::ServiceRegistryInner,
   tls::{
     MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK, SVC_TLS_SETS,
-    SVC_TLS_SKIP_ADM, SlotLookup, SvcTlsCache, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, svc_tls_set,
+    SVC_TLS_SKIP_ADM, SlotLookup, SvcTlsCache, SvcTlsCold, SvcTlsHot, TYPED_VER_HAS_OVERRIDES, TlsCacheMeta, TypedEntry, svc_tls_set,
   },
   typed_check_if_match,
 };
@@ -281,6 +281,9 @@ impl ServiceRegistryInner {
   #[cold]
   #[inline(never)]
   fn try_resolve_typed_non_combined<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
+    if ctx.inner.scoped_instances.is_some() {
+      return None;
+    }
     let (si, realm, lease_shard) = self.tls_lookup::<S, _>(ctx, true, |_, co, si, sf, ls| ((sf & SVC_TLS_FAST_WEAK) == 0).then(|| (si, co.realm.get(), ls)), |_| None)?;
     if self.has_shard_overrides(si) {
       return None;
@@ -294,7 +297,12 @@ impl ServiceRegistryInner {
       return None;
     }
     let combined = (sf & SVC_TLS_COMBINED) != 0;
-    if !combined && (cold.reg_id.get() != self.id || cold.iso_id.get() != ctx.inner.isolate_id || cold.adm_fiber_id.get() != if ctx.inner.is_root_fiber { 0 } else { ctx.fiber().id() }) {
+    if !combined
+      && (ctx.inner.scoped_instances.is_some()
+        || cold.reg_id.get() != self.id
+        || cold.iso_id.get() != ctx.inner.isolate_id
+        || cold.adm_fiber_id.get() != if ctx.inner.is_root_fiber { 0 } else { ctx.fiber().id() })
+    {
       return None;
     }
     let si = (sf as usize) & (SVC_SHARDS - 1);
@@ -304,8 +312,7 @@ impl ServiceRegistryInner {
       let (se, ve) = ctx.inner.root.adm_epochs(name_hash);
       cold.adm_ep_tag.get() == (se ^ ve.rotate_left(32)) && Self::check_tls_adm(cold, sf, ctx.fiber())
     };
-    let bucket = &self.by_type[si];
-    if !ok || bucket.ver.load(Ordering::Acquire) != hot.shard_ver.get() || bucket.override_count.load(Ordering::Acquire) != 0 {
+    if !ok || self.by_type[si].ver.load(Ordering::Acquire) != hot.shard_ver.get() {
       return None;
     }
     Self::upgrade_slot_weak(hot).map(|arc| (arc, combined))
@@ -345,9 +352,7 @@ impl ServiceRegistryInner {
   }
   #[inline(always)]
   pub(super) fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
-    if !ctx.has_scoped_seeds()
-      && let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx)
-    {
+    if let Some(scoped) = self.try_resolve_typed_fast::<S>(ctx) {
       return Ok(scoped);
     }
     self.resolve_typed_slow::<S>(ctx)
@@ -422,7 +427,7 @@ impl ServiceRegistryInner {
   }
   #[inline]
   fn populate_tls_cache(&self, ctx: &Context, l: &SlotLookup<'_>, tid: TypeId, shard_idx: usize, fast_lease: Option<FastLeaseEntry>) {
-    if l.tls_meta.adm_fiber_id == u64::MAX {
+    if l.tls_meta.adm_fiber_id == u64::MAX || ctx.inner.scoped_instances.is_some() {
       return;
     }
     let is_ancestor = l.tls_meta.adm_ancestor.is_some();
@@ -518,7 +523,7 @@ impl ServiceRegistryInner {
         }
         if allow_cache && !e.binding.is_closing() && provider_visible_to(e.provider_is_root, e.visibility, &e.provider, ctx) {
           let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
-          let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver && !self.has_shard_overrides(si))
+          let fast_lease = (always_vis && e.check.is_none() && (ver & TYPED_VER_HAS_OVERRIDES) == 0 && self.by_type[si].ver.load(Ordering::Acquire) == ver)
             .then(|| {
               let shard = SVC_TLS_CACHE.try_with(SvcTlsCache::lease_shard).unwrap_or(0);
               let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));

@@ -103,7 +103,7 @@ impl Fiber {
   }
   #[inline]
   fn emit_internal_from_parent<E: crate::events::EventKey<Mode = crate::events::SyncMode>>(&self, make_payload: impl FnOnce() -> E::Payload) {
-    if self.inner.root.events.live_hooks.load(Ordering::Acquire) != 0 {
+    if self.inner.root.events.has_internal_targets::<E>() {
       match &self.inner.parent {
         Some(parent) => parent.emit_internal_with::<E>(make_payload),
         None => self.ctx().emit_internal_with::<E>(make_payload),

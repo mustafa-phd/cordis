@@ -10,13 +10,39 @@ use futures_util::future::BoxFuture;
 use std::{
   any::Any,
   borrow::Cow,
+  cell::RefCell,
   fmt,
+  future::Future,
+  marker::PhantomData,
   ops::Deref,
   sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
   },
 };
+
+static NEXT_AMBIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+tokio::task_local! {
+  static AMBIENT_ASYNC_CTX: (u64, Context);
+}
+
+thread_local! {
+  static AMBIENT_SYNC_CTX: RefCell<Vec<(u64, Context)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[must_use]
+pub struct ContextScopeGuard {
+  active: bool,
+  _not_send: PhantomData<*const ()>,
+}
+impl Drop for ContextScopeGuard {
+  fn drop(&mut self) {
+    if self.active {
+      _ = AMBIENT_SYNC_CTX.try_with(|s| drop(s.borrow_mut().pop()));
+    }
+  }
+}
 
 type SmallArcMap<K, V> = SingleOrMap<K, V, Arc<FastMap<K, V>>>;
 
@@ -128,6 +154,14 @@ impl RootHandle {
   pub fn new() -> Self {
     let root = Arc::new(RootState::default());
     let rf = Fiber::new_root(Arc::clone(&root), None);
+    let weak_root = rf.downgrade();
+    root.events.set_root_error_reporter(Box::new(move |scope, err| {
+      if let Some(fiber) = weak_root.upgrade() {
+        fiber.ctx().report_error_in_scope(scope, err);
+        return true;
+      }
+      false
+    }));
     Self { ctx: Context::root_with_fiber(root, rf, true) }
   }
   #[inline(always)]
@@ -177,10 +211,36 @@ impl Context {
     (self.inner.is_root_admin && fiber.same_runtime(&self.inner.root)).then(|| fiber.ctx())
   }
   #[inline]
-  fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
+  pub(super) fn map_inner(&self, f: impl FnOnce(&mut ContextInner)) -> Self {
     let mut i = (*self.inner).clone();
     f(&mut i);
     Self { inner: Arc::new(i) }
+  }
+  pub fn run_in_scope<F: Future>(&self, fut: F) -> impl Future<Output = F::Output> + use<F> {
+    let seq = NEXT_AMBIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    AMBIENT_ASYNC_CTX.scope((seq, self.clone()), fut)
+  }
+  pub fn enter_scope(&self) -> ContextScopeGuard {
+    let seq = NEXT_AMBIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let active = AMBIENT_SYNC_CTX.try_with(|s| s.borrow_mut().push((seq, self.clone()))).is_ok();
+    ContextScopeGuard { active, _not_send: PhantomData }
+  }
+  pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+    let _guard = self.enter_scope();
+    f()
+  }
+  #[must_use]
+  pub fn try_current() -> Option<Context> {
+    let async_cur = AMBIENT_ASYNC_CTX.try_with(|(seq, ctx)| (*seq, ctx.clone())).ok();
+    let sync_cur = AMBIENT_SYNC_CTX.try_with(|s| s.borrow().last().cloned()).ok().flatten();
+    match (async_cur, sync_cur) {
+      (Some((a_seq, a_ctx)), Some((s_seq, s_ctx))) => Some(if s_seq > a_seq { s_ctx } else { a_ctx }),
+      (Some((_, ctx)), None) | (None, Some((_, ctx))) => Some(ctx),
+      (None, None) => None,
+    }
+  }
+  pub fn current() -> Result<Context, CoreError> {
+    Self::try_current().ok_or_else(|| CoreError::custom("no ambient Context active in current scope"))
   }
   #[inline]
   pub(super) fn set_child_fiber(&self, fiber: Fiber, generation: u64) -> Self {

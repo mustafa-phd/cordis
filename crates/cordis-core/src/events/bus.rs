@@ -1,14 +1,39 @@
 use super::{store::*, trace::TraceOutput, types::*, wildcard::*};
-use crate::utils::{AggregateError, CachePadded, FastMap, IdPath, hash_str_const, lock::lock};
+use crate::{
+  context::Context,
+  utils::{AggregateError, CachePadded, CoreError, DropGuard, FastMap, IdPath, hash_str_const, lock::lock},
+};
 use arc_swap::ArcSwapOption;
 use std::{
   any::TypeId,
+  cell::Cell,
   fmt,
   sync::{
     Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
   },
 };
+
+thread_local! {
+  static IN_META_ERROR_REPORT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) type RootErrorReporter = Box<dyn Fn(&Scope, CoreError) -> bool + Send + Sync>;
+
+const fn str_eq_const(a: &str, b: &str) -> bool {
+  let (ab, bb) = (a.as_bytes(), b.as_bytes());
+  if ab.len() != bb.len() {
+    return false;
+  }
+  let mut i = 0;
+  while i < ab.len() {
+    if ab[i] != bb[i] {
+      return false;
+    }
+    i += 1;
+  }
+  true
+}
 
 #[must_use]
 pub(super) struct OnceGuard<'a>(pub(super) &'a EventBus, pub(super) Vec<Arc<HookEntry>>);
@@ -17,7 +42,7 @@ impl Drop for OnceGuard<'_> {
     if !self.1.is_empty() {
       self.0.cleanup_once(&self.1);
       self.1.iter().for_each(|h| h.teardown(true));
-      self.1.iter().for_each(|h| self.0.emit_meta_event::<RemoveListenerEvent>(h));
+      self.1.iter().for_each(|h| self.0.emit_meta_event::<RemoveListenerEvent>(h, None));
     }
   }
 }
@@ -35,11 +60,13 @@ pub(crate) struct EventBus {
   pub(super) wildcards: OnceLock<Box<WildcardRegistry>>,
   pub(super) wild_cache_mask: AtomicU64,
   pub(super) meta_counts: [CachePadded<AtomicUsize>; 2],
+  pub(super) internal_counts: [CachePadded<AtomicUsize>; 5],
   pub(crate) live_hooks: CachePadded<AtomicUsize>,
   pub(super) max_listeners: AtomicUsize,
   pub(super) max_listeners_gen: AtomicU64,
   pub(super) max_listeners_hook: ArcSwapOption<MaxListenersHook>,
   pub(super) listener_observer: ArcSwapOption<ListenerObserverHook>,
+  pub(super) root_error_reporter: OnceLock<RootErrorReporter>,
   pub(super) observer_active: AtomicBool,
   pub(super) trace_active: CachePadded<AtomicBool>,
   pub(super) trace_state: Mutex<TracerState>,
@@ -53,11 +80,13 @@ impl Default for EventBus {
       wildcards: OnceLock::new(),
       wild_cache_mask: AtomicU64::new(0),
       meta_counts: [CachePadded(AtomicUsize::new(0)), CachePadded(AtomicUsize::new(0))],
+      internal_counts: std::array::from_fn(|_| CachePadded(AtomicUsize::new(0))),
       live_hooks: CachePadded(AtomicUsize::new(0)),
       max_listeners: AtomicUsize::new(0),
       max_listeners_gen: AtomicU64::new(1),
       max_listeners_hook: ArcSwapOption::empty(),
       listener_observer: ArcSwapOption::empty(),
+      root_error_reporter: OnceLock::new(),
       observer_active: AtomicBool::new(false),
       trace_active: CachePadded(AtomicBool::new(false)),
       trace_state: Mutex::default(),
@@ -94,6 +123,54 @@ impl EventBus {
     merged_entries_hashed_for(name_hash: u64, name: &str, sync_only: bool) -> Option<Arc<[Arc<HookEntry>]>> => |s| { let si = Self::shard_idx(name_hash); match s.shards[si].load_topic_snap(name) { Some(snap) => (s.has_wild_for(sync_only).then(|| s.wildcards_opt()).flatten().and_then(|w| snap.load_wild_merged(name, w, sync_only, &s.wild_cache_mask, si))).or_else(|| (!snap.entries.is_empty()).then(|| Arc::clone(&snap.entries))), None => s.has_wild_for(sync_only).then(|| s.wildcards_opt().and_then(|w| w.lookup_resolved(name_hash, name, sync_only, |h| h.map(|c| Arc::clone(&c.entries))))).flatten() } };
     visit_named(nh: u64, name: &str, sync_only: bool, f: impl FnMut(&[Arc<HookEntry>]) -> bool) -> () => |s| { let mut f = f; if let Some(wk) = Self::parse_wild_name(name) { if s.has_wild_for(sync_only) && let Some(es) = s.wildcards_opt().and_then(|w| w.bucket(&wk)) { f(&es); } } else if !s.shard_hashed(nh).load_topic_snap(name).is_some_and(|sn| f(&sn.entries)) && s.has_wild_for(sync_only) && let Some(w) = s.wildcards_opt() { w.visit_matching(name, |_, _, es| f(es)); } };
   );
+  pub(crate) fn set_root_error_reporter(&self, reporter: RootErrorReporter) {
+    _ = self.root_error_reporter.set(reporter);
+  }
+  #[inline(always)]
+  const fn internal_index_const(name: &str) -> Option<usize> {
+    if !is_internal_event_name(name) {
+      return None;
+    }
+    if str_eq_const(name, InternalFiberEvent::NAME) {
+      Some(0)
+    } else if str_eq_const(name, InternalReplaceEvent::NAME) {
+      Some(1)
+    } else if str_eq_const(name, InternalStatusEvent::NAME) {
+      Some(2)
+    } else if str_eq_const(name, crate::service::InternalServiceEvent::NAME) {
+      Some(3)
+    } else {
+      Some(4)
+    }
+  }
+  #[inline(always)]
+  fn internal_index(name_hash: u64, name: &str) -> Option<usize> {
+    const FIBER_HASH: u64 = hash_str_const(InternalFiberEvent::NAME);
+    const REPLACE_HASH: u64 = hash_str_const(InternalReplaceEvent::NAME);
+    const STATUS_HASH: u64 = hash_str_const(InternalStatusEvent::NAME);
+    const SERVICE_HASH: u64 = hash_str_const(crate::service::InternalServiceEvent::NAME);
+    if !is_internal_event_name(name) {
+      return None;
+    }
+    if name_hash == FIBER_HASH && Self::str_eq_fast(name, InternalFiberEvent::NAME) {
+      Some(0)
+    } else if name_hash == REPLACE_HASH && Self::str_eq_fast(name, InternalReplaceEvent::NAME) {
+      Some(1)
+    } else if name_hash == STATUS_HASH && Self::str_eq_fast(name, InternalStatusEvent::NAME) {
+      Some(2)
+    } else if name_hash == SERVICE_HASH && Self::str_eq_fast(name, crate::service::InternalServiceEvent::NAME) {
+      Some(3)
+    } else {
+      Some(4)
+    }
+  }
+  #[inline(always)]
+  pub(crate) fn has_internal_targets<E: EventKey>(&self) -> bool {
+    match const { Self::internal_index_const(E::NAME) } {
+      Some(idx) => self.internal_counts[idx].load(Ordering::Acquire) != 0,
+      None => self.live_hooks.load(Ordering::Acquire) != 0,
+    }
+  }
   #[inline(always)]
   fn meta_index(name_hash: u64, name: &str) -> Option<usize> {
     const NEW_HASH: u64 = hash_str_const(NewListenerEvent::NAME);
@@ -118,10 +195,15 @@ impl EventBus {
     }
     if let HookSlot::Exact(nh, name, _) = &entry.slot
       && entry.handler.kind() == EventListenerKind::Sync
-      && entry.payload_ty == TypeId::of::<ListenerInfo>()
-      && let Some(idx) = Self::meta_index(*nh, name)
     {
-      _ = if add { self.meta_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.meta_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+      if entry.payload_ty == TypeId::of::<ListenerInfo>()
+        && let Some(idx) = Self::meta_index(*nh, name)
+      {
+        _ = if add { self.meta_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.meta_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+      }
+      if let Some(idx) = Self::internal_index(*nh, name) {
+        _ = if add { self.internal_counts[idx].fetch_add(1, Ordering::AcqRel) } else { self.internal_counts[idx].fetch_sub(1, Ordering::AcqRel) };
+      }
     }
   }
   #[inline(always)]
@@ -130,7 +212,7 @@ impl EventBus {
   }
   #[inline(always)]
   pub(crate) fn emit_exact_only_with<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, emitter: &IdPath, make_payload: impl FnOnce() -> E::Payload) {
-    if self.live_hooks.load(Ordering::Acquire) == 0 {
+    if !self.has_internal_targets::<E>() {
       return;
     }
     let Some(snap) = self.shard_hashed(const { hash_str_const(E::NAME) }).load_topic_snap(E::NAME) else {
@@ -165,16 +247,16 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  pub(super) fn emit_meta_event<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry) {
+  pub(super) fn emit_meta_event<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry, ctx: Option<&Context>) {
     let idx = usize::from(TypeId::of::<E>() != TypeId::of::<NewListenerEvent>());
     if !self.has_meta_targets(idx) {
       return;
     }
-    self.emit_meta_event_slow::<E>(entry);
+    self.emit_meta_event_slow::<E>(entry, ctx);
   }
   #[cold]
   #[inline(never)]
-  fn emit_meta_event_slow<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry) {
+  fn emit_meta_event_slow<E: EventKey<Mode = SyncMode, Payload = ListenerInfo>>(&self, entry: &HookEntry, ctx: Option<&Context>) {
     let Some(_depth) = SyncDepthGuard::enter() else {
       return;
     };
@@ -207,7 +289,27 @@ impl EventBus {
       self.run_sync_entries_with::<false, E, _>((Some(&snap.entries), EventListenerKind::Sync, &entry.scope), &mut info, eligible, |_| true, dispatch).0
     };
     if let Err(err) = res {
-      eprintln!("[cordis] meta-event \"{}\" listener failed (fiber #{} <{}>): {err}", E::NAME, entry.fiber_id, entry.fiber_name_str());
+      let entered = IN_META_ERROR_REPORT
+        .try_with(|flag| {
+          if flag.get() {
+            false
+          } else {
+            flag.set(true);
+            true
+          }
+        })
+        .unwrap_or(false);
+      if !entered {
+        eprintln!("[cordis] meta-event \"{}\" listener failed (fiber #{} <{}>): {err}", E::NAME, entry.fiber_id, entry.fiber_name_str());
+        return;
+      }
+      let _guard = DropGuard(Some(|| _ = IN_META_ERROR_REPORT.try_with(|flag| flag.set(false))));
+      let core_err = CoreError::Aggregate(err);
+      if let Some(c) = ctx {
+        c.report_error(core_err);
+      } else if !entry.disposable.get().is_some_and(|d| d.report_error(&entry.scope, core_err.clone())) && !self.root_error_reporter.get().is_some_and(|r| r(&entry.scope, core_err.clone())) {
+        eprintln!("[cordis] meta-event \"{}\" listener failed (fiber #{} <{}>): {core_err}", E::NAME, entry.fiber_id, entry.fiber_name_str());
+      }
     }
   }
   fn clear_wild_caches(&self) {
@@ -410,7 +512,7 @@ impl EventBus {
       entry.teardown(false);
     }
     if (prev & STATE_ANNOUNCED_BIT) != 0 {
-      self.emit_meta_event::<RemoveListenerEvent>(entry);
+      self.emit_meta_event::<RemoveListenerEvent>(entry, None);
     }
     true
   }
@@ -455,7 +557,7 @@ impl EventBus {
     }
     if !removed.is_empty() && self.has_meta_targets(1) {
       for h in &removed {
-        self.emit_meta_event::<RemoveListenerEvent>(h);
+        self.emit_meta_event::<RemoveListenerEvent>(h, None);
       }
     }
     removed.len()

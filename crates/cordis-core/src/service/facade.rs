@@ -139,10 +139,7 @@ impl Context {
     let reg = Arc::clone(&self.inner.root.services);
     let si = reg.shard_idx(name_hash, realm);
     let binding = ServiceBinding::new_override(id, name_hash, Arc::clone(&name), self.clone(), realm, (SlotData::Eager(Arc::clone(&value)), None, check));
-    reg.override_registry().insert(si, name, realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) });
-    let bucket = &reg.by_type[si];
-    bucket.override_count.fetch_add(1, Ordering::AcqRel);
-    bucket.ver.fetch_add(1, Ordering::Release);
+    reg.override_registry().insert(si, name, realm, OverrideEntry { id, scope_path: fiber.ancestor_ids().clone(), value, check, binding: Arc::clone(&binding) }, &reg.by_type[si]);
     fiber
       .attach_override(self, Arc::clone(&reg), Arc::clone(&binding))
       .map(|disp| (fiber.is_ready().then(|| reg.notify_service_change(self, &binding.name, realm, ServiceVisibility::Private)), disp).1)
