@@ -1,6 +1,7 @@
 use super::{FromRequest, IntoErrorResponse, IntoResponse, Method, Request, Response};
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use cordis_integrity::{HeapTable, fxhash::fx_hash_str};
+use core::cell::Cell;
 
 type BoxedHandler<S> = Box<dyn Fn(Request, Params, &S) -> Response>;
 type BoxedMiddleware<S> = Box<dyn Fn(Request, Next<'_, S>) -> Response>;
@@ -43,13 +44,14 @@ pub struct Next<'a, S = ()> {
   router: &'a Router<S>,
   index: usize,
   prev_path: &'a str,
+  is_head: &'a Cell<bool>,
 }
 
 impl<S> Next<'_, S> {
   /// Runs the next middleware in the chain, or dispatches to the matched route handler.
   #[inline]
   pub fn run(self, req: Request) -> Response {
-    self.router.run_middleware(self.index, req, self.prev_path)
+    self.router.run_middleware(self.index, req, self.prev_path, self.is_head)
   }
 
   /// Returns a shared reference to the [`Router`]'s state.
@@ -790,18 +792,19 @@ impl<S> Router<S> {
     self.nest("/", other)
   }
 
-  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str) -> Response {
+  fn run_middleware(&self, index: usize, mut req: Request, prev_path: &str, is_head: &Cell<bool>) -> Response {
+    is_head.set(req.method == Method::Head);
     if req.path() != prev_path {
       if normalize_request_in_place(&mut req).is_err() {
         return Response::bad_request("Bad Request");
       }
       let next_path = String::from(req.path());
-      return self.run_middleware(index, req, &next_path);
+      return self.run_middleware(index, req, &next_path, is_head);
     }
     let mut idx = index;
     while let Some(entry) = self.middlewares.get(idx) {
       if entry.prefix.as_deref().is_none_or(|p| prefix_matches(prev_path, p)) {
-        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path });
+        return (entry.handler)(req, Next { router: self, index: idx + 1, prev_path, is_head });
       }
       idx += 1;
     }
@@ -857,16 +860,16 @@ impl<S> Router<S> {
   /// Dispatches an incoming [`Request`], normalizing the request path before running
   /// registered middlewares and returning automatic `404` or `405` (`Allow`) responses.
   pub fn handle(&self, mut req: Request) -> Response {
-    let is_head = req.method == Method::Head;
+    let is_head = Cell::new(req.method == Method::Head);
     let mut resp = if normalize_request_in_place(&mut req).is_err() {
       Response::bad_request("Bad Request")
     } else if self.middlewares.is_empty() {
       self.dispatch_normalized(req)
     } else {
       let normalized_path = String::from(req.path());
-      self.run_middleware(0, req, &normalized_path)
+      self.run_middleware(0, req, &normalized_path, &is_head)
     };
-    if is_head {
+    if is_head.get() {
       resp.body.clear();
       resp.trailers = None;
     }

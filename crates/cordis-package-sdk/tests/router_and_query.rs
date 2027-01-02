@@ -1127,3 +1127,70 @@ fn router_nest_merge_prefix_middleware_and_custom_fallback() {
   assert_eq!(dyn_root.handle(Request::get("/tenants/acme/info")).body_text().unwrap(), "t=acme");
   assert_eq!(dyn_root.handle(Request::get("/tenants/acme/docs/readme")).body_text().unwrap(), "t=acme,d=readme");
 }
+
+#[test]
+fn router_handle_evaluates_head_stripping_after_middleware_method_rewrites() {
+  use cordis_package_sdk::wasi_http::HttpHeaders;
+
+  let mut router = Router::new();
+  router
+    .middleware(|mut req, next| {
+      if let Some(target) = req.header_value("x-rewrite-method") {
+        req.method = Method::parse(target);
+      }
+      next.run(req).header("x-outer", "1")
+    })
+    .middleware(|mut req, next| {
+      if let Some(target) = req.header_value("x-rewrite-method-2") {
+        req.method = Method::parse(target);
+      }
+      if req.header_value("x-block") == Some("1") {
+        let mut trailers = HttpHeaders::new();
+        trailers.append("x-blocked-trailer", "1");
+        return Response::forbidden("blocked by inner middleware").with_trailers(trailers);
+      }
+      next.run(req)
+    })
+    .get("/resource", |_req, _params| {
+      let mut trailers = HttpHeaders::new();
+      trailers.append("x-digest", "sha256:abc");
+      Response::text("resource-body").header("x-resource", "yes").with_trailers(trailers)
+    });
+
+  // 1. Non-HEAD (GET / POST) rewritten to HEAD -> body & trailers stripped, headers preserved.
+  for orig in [Request::get("/resource"), Request::post("/resource")] {
+    let resp = router.handle(orig.header("x-rewrite-method", "HEAD"));
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.header_value("x-resource"), Some("yes"));
+    assert_eq!(resp.header_value("x-outer"), Some("1"));
+    assert!(resp.body_bytes().is_empty(), "body must be stripped when middleware rewrites method to HEAD");
+    assert_eq!(resp.trailers(), None, "trailers must be stripped when middleware rewrites method to HEAD");
+  }
+
+  // Downstream middleware short-circuit after rewrite to HEAD also strips body & trailers.
+  let blocked_head = router.handle(Request::get("/resource").header("x-rewrite-method", "HEAD").header("x-block", "1"));
+  assert_eq!((blocked_head.status, blocked_head.body_bytes(), blocked_head.trailers()), (403, b"".as_slice(), None));
+
+  // 2. HEAD rewritten to GET -> body & trailers preserved.
+  let head_to_get = router.handle(Request::head("/resource").header("x-rewrite-method", "GET"));
+  assert_eq!(head_to_get.status, 200);
+  assert_eq!(head_to_get.header_value("x-resource"), Some("yes"));
+  assert_eq!(head_to_get.header_value("x-outer"), Some("1"));
+  assert_eq!(head_to_get.body_text().unwrap(), "resource-body");
+  assert_eq!(head_to_get.trailers().and_then(|t| t.get("x-digest")), Some("sha256:abc"));
+
+  // Downstream short-circuit after HEAD -> GET preserves body & trailers.
+  let blocked_get = router.handle(Request::head("/resource").header("x-rewrite-method", "GET").header("x-block", "1"));
+  assert_eq!(blocked_get.status, 403);
+  assert_eq!(blocked_get.body_text().unwrap(), "blocked by inner middleware");
+  assert_eq!(blocked_get.trailers().and_then(|t| t.get("x-blocked-trailer")), Some("1"));
+
+  // 3. Chained rewrites reflect final method: HEAD -> GET -> HEAD strips; GET -> HEAD -> GET preserves.
+  let head_get_head = router.handle(Request::head("/resource").header("x-rewrite-method", "GET").header("x-rewrite-method-2", "HEAD"));
+  assert_eq!((head_get_head.status, head_get_head.body_bytes(), head_get_head.trailers()), (200, b"".as_slice(), None));
+
+  let get_head_get = router.handle(Request::get("/resource").header("x-rewrite-method", "HEAD").header("x-rewrite-method-2", "GET"));
+  assert_eq!(get_head_get.status, 200);
+  assert_eq!(get_head_get.body_text().unwrap(), "resource-body");
+  assert_eq!(get_head_get.trailers().and_then(|t| t.get("x-digest")), Some("sha256:abc"));
+}
