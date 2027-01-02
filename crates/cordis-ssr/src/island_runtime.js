@@ -65,7 +65,9 @@ if (!customElements.get('cordis-island')) {
           if (root && root.childNodes) {
             for (let i = 0; i < root.childNodes.length; i++) {
               const ch = root.childNodes[i]
-              ns.push(typeof document.importNode === 'function' ? document.importNode(ch, true) : ch)
+              ns.push(
+                typeof document.importNode === 'function' ? document.importNode(ch, true) : ch,
+              )
             }
           }
         }
@@ -237,7 +239,9 @@ if (!customElements.get('cordis-island')) {
         const wasHydrated = this._k === 1
         if (this._k) this._k = 0
         this._m()
-        if (wasHydrated) ev(this, 'cordis:unmount', { name: this.getAttribute('data-cordis-island') })
+        if (wasHydrated) {
+          ev(this, 'cordis:unmount', { name: this.getAttribute('data-cordis-island') })
+        }
       }
       _m() {
         const us = this._u
@@ -269,8 +273,9 @@ if (!customElements.get('cordis-island')) {
             t._x()
             t._y()
           }
-          if (!t._k && qs.length < 16)
+          if (!t._k && qs.length < 16) {
             qs.push({ t: evObj && evObj.target ? evObj.target : t, e: evObj })
+          }
         }
         for (let i = 0; i < es.length; i++) add.call(t, es[i], f, true)
         t._i = [es, f]

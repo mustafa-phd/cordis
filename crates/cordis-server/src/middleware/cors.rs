@@ -77,21 +77,6 @@ mod native {
     b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b',' | b'\\' | b'@' | b'?' | b'#')
   }
   #[inline]
-  fn validate_origin_port(port: &[u8]) -> Option<()> {
-    if port.is_empty() || port.len() > 5 {
-      return None;
-    }
-    let mut pval = 0u32;
-    for &b in port {
-      let d = b.wrapping_sub(b'0');
-      if d >= 10 {
-        return None;
-      }
-      pval = pval * 10 + u32::from(d);
-    }
-    (pval <= u32::from(u16::MAX)).then_some(())
-  }
-  #[inline]
   fn check_origin_authority(auth: &[u8]) -> Option<bool> {
     if auth.is_empty() {
       return None;
@@ -116,7 +101,8 @@ mod native {
         if rest[0] != b':' {
           return None;
         }
-        validate_origin_port(&rest[1..])?;
+        let port = &rest[1..];
+        (port.len() <= 5).then(|| cordis_http::parse_port_bytes(port)).flatten()?;
       }
       return Some(false);
     }
@@ -153,7 +139,8 @@ mod native {
       }
     }
     if host_end < auth.len() {
-      validate_origin_port(&auth[host_end + 1..])?;
+      let port = &auth[host_end + 1..];
+      (port.len() <= 5).then(|| cordis_http::parse_port_bytes(port)).flatten()?;
     }
     Some(simple)
   }
@@ -374,20 +361,20 @@ mod native {
     Ok(middleware_compiled(CompiledCors::new(cfg, Some(Box::new(predicate)))?))
   }
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, super::super::resolve_server_prefix(ctx), CompiledCors::new(cfg, None)?)
+    register_compiled(ctx, super::super::resolve_scope_prefix(ctx, None), CompiledCors::new(cfg, None)?)
   }
   pub fn register_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: CorsConfig, predicate: F,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, super::super::resolve_server_prefix(ctx), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
+    register_compiled(ctx, super::super::resolve_scope_prefix(ctx, None), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
   }
   pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), CompiledCors::new(cfg, None)?)
+    register_compiled(ctx, super::super::resolve_scope_prefix(ctx, Some(prefix.as_ref())), CompiledCors::new(cfg, None)?)
   }
   pub fn register_prefix_with_origin<F: Fn(&str, &crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: CorsConfig, predicate: F,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_compiled(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
+    register_compiled(ctx, super::super::resolve_scope_prefix(ctx, Some(prefix.as_ref())), CompiledCors::new(cfg, Some(Box::new(predicate)))?)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

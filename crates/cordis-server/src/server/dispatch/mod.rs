@@ -92,6 +92,43 @@ fn has_route_host_acl(state: &ServerState) -> bool {
   }
 }
 
+#[cfg(feature = "cors")]
+#[inline]
+fn has_route_cors(state: &ServerState) -> bool {
+  state.flags.has_route_cors.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "cors")]
+async fn try_route_cors_preflight(state: &ServerState, req: &Request, res: &Response, has_event_check: bool, candidates: &[RouteCandidate<'_>]) -> Res<bool> {
+  let req_method = req.headers().get_ntex_first(&header::ACCESS_CONTROL_REQUEST_METHOD).map(str::trim).filter(|m| !m.is_empty());
+  let mut fallback = None;
+  let mut selected = None;
+  for (_, entry, params) in candidates {
+    let Some(ref mw) = entry.preflight_cors else { continue };
+    if route_denied(state, req, entry, params.as_ref(), has_event_check) {
+      continue;
+    }
+    if fallback.is_none() {
+      fallback = Some((entry, params.as_ref(), mw));
+    }
+    if let Some(rm) = req_method {
+      let RouteKind::Http { method: ref em } = entry.desc.kind;
+      if em.eq_ignore_ascii_case(rm) || (rm.eq_ignore_ascii_case("HEAD") && em.eq_ignore_ascii_case("GET")) {
+        selected = Some((entry, params.as_ref(), mw));
+        break;
+      }
+    }
+  }
+  let Some((entry, params, mw)) = selected.or(fallback) else {
+    return Ok(false);
+  };
+  let req_for_route = if params.is_some() || entry.scoped_state.is_some() { req.with_step(params.cloned(), Some(Arc::clone(&entry.desc)), entry.scoped_state.clone()) } else { req.clone() };
+  if let Some(data) = mw(req_for_route, res.clone(), RouteNext::noop()).await? {
+    res.apply_data(data);
+  }
+  Ok(res.is_finalized())
+}
+
 #[cfg(feature = "acl")]
 pub(crate) struct EntryHostCheck {
   state: Arc<ServerState>,
@@ -629,8 +666,19 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &Arc<Dispa
       all_bailed = bailed;
       out
     }
-    RouteLookup::MethodNotAllowed(allow_hdr) => return respond_allow(state, res, is_options, allow_hdr).map(|_| None),
+    RouteLookup::MethodNotAllowed(allow_hdr) => {
+      #[cfg(feature = "cors")]
+      if is_options && has_route_cors(state) {
+        let other = snap.routes.other_methods_for_path(req.method(), req.path());
+        bail_if!(try_route_cors_preflight(state, req, res, has_event_check, &other).await?, Ok(None));
+      }
+      return respond_allow(state, res, is_options, allow_hdr).map(|_| None);
+    }
     RouteLookup::OtherMethods(other) => {
+      #[cfg(feature = "cors")]
+      if is_options && has_route_cors(state) {
+        bail_if!(try_route_cors_preflight(state, req, res, has_event_check, &other).await?, Ok(None));
+      }
       bail_if!(resolve_other_methods(state, req, res, is_options, has_event_check, other)?, Ok(None));
       None
     }

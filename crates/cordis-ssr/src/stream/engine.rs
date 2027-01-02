@@ -5,13 +5,13 @@ use super::{
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
   require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
-  walk::{HeadState, OooWalk, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
+  walk::{HeadState, OooWalk, SuspenseListGroup, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
 use crate::{
   error::SsrError,
   head::HeadCollector,
-  html::{Html, raw},
+  html::{Html, RevealOrder, raw},
   response::{AbortRegistration, ErrorMode, NoncePolicy, RenderOptions, StreamingMode, TimeoutFuture, validate_identifier_prefix},
   scan::TemplateScanState,
 };
@@ -128,6 +128,120 @@ struct TemplateWriteCtx<'a> {
   budget: &'a mut WalkBudget,
 }
 
+pub(super) struct SuspenseListState {
+  order: RevealOrder,
+  slots: Vec<u64>,
+  ready: Vec<bool>,
+  emitted: Vec<bool>,
+}
+impl SuspenseListState {
+  fn from_group(g: SuspenseListGroup) -> Self {
+    let len = g.slots.len();
+    Self { order: g.order, slots: g.slots, ready: vec![false; len], emitted: vec![false; len] }
+  }
+  fn contains(&self, id: u64) -> bool {
+    self.slots.contains(&id)
+  }
+  fn mark_ready(&mut self, id: u64) -> bool {
+    if let Some(pos) = self.slots.iter().position(|&s| s == id) {
+      self.ready[pos] = true;
+      true
+    } else {
+      false
+    }
+  }
+  fn is_unlocked(&self, id: u64) -> bool {
+    let Some(pos) = self.slots.iter().position(|&s| s == id) else {
+      return true;
+    };
+    match self.order {
+      RevealOrder::Forwards => self.ready[..=pos].iter().all(|&r| r),
+      RevealOrder::Backwards => self.ready[pos..].iter().all(|&r| r),
+      RevealOrder::Together => self.ready.iter().all(|&r| r),
+    }
+  }
+  fn next_candidate_slots(&self) -> Vec<u64> {
+    let mut out = Vec::new();
+    match self.order {
+      RevealOrder::Forwards => {
+        for (i, &id) in self.slots.iter().enumerate() {
+          if !self.ready[i] {
+            break;
+          }
+          if !self.emitted[i] {
+            out.push(id);
+          }
+        }
+      }
+      RevealOrder::Backwards => {
+        for (i, &id) in self.slots.iter().enumerate().rev() {
+          if !self.ready[i] {
+            break;
+          }
+          if !self.emitted[i] {
+            out.push(id);
+          }
+        }
+      }
+      RevealOrder::Together => {
+        if self.ready.iter().all(|&r| r) {
+          for (i, &id) in self.slots.iter().enumerate() {
+            if !self.emitted[i] {
+              out.push(id);
+            }
+          }
+        }
+      }
+    }
+    out
+  }
+  fn mark_emitted(&mut self, id: u64) {
+    if let Some(pos) = self.slots.iter().position(|&s| s == id) {
+      self.emitted[pos] = true;
+    }
+  }
+  fn is_complete(&self) -> bool {
+    self.emitted.iter().all(|&e| e)
+  }
+}
+
+#[derive(Default)]
+pub(super) struct SuspenseListCoord {
+  lists: Vec<SuspenseListState>,
+  held_slots: Vec<(u64, bool, Html)>,
+}
+impl SuspenseListCoord {
+  fn from_groups(groups: Vec<SuspenseListGroup>) -> Option<Box<Self>> {
+    (!groups.is_empty()).then(|| Box::new(Self { lists: groups.into_iter().map(SuspenseListState::from_group).collect(), held_slots: Vec::new() }))
+  }
+  fn take_ready_list_slots(&mut self) -> Vec<(u64, bool, Html)> {
+    let mut ready = Vec::new();
+    loop {
+      let mut candidates = Vec::new();
+      for list in &self.lists {
+        for id in list.next_candidate_slots() {
+          if !candidates.contains(&id) && self.lists.iter().all(|l| l.is_unlocked(id)) {
+            candidates.push(id);
+          }
+        }
+      }
+      if candidates.is_empty() {
+        break;
+      }
+      for id in candidates {
+        for list in &mut self.lists {
+          list.mark_emitted(id);
+        }
+        if let Some(pos) = self.held_slots.iter().position(|(sid, _, _)| *sid == id) {
+          ready.push(self.held_slots.remove(pos));
+        }
+      }
+      self.lists.retain(|l| !l.is_complete());
+    }
+    ready
+  }
+}
+
 #[derive(Default)]
 pub(super) struct OooMode {
   pub(super) queued: Option<Result<String, SsrError>>,
@@ -135,11 +249,14 @@ pub(super) struct OooMode {
   pub(super) pending_chunk: String,
   pub(super) open: String,
   pub(super) act: Vec<Option<()>>,
+  pub(super) list_coord: Option<Box<SuspenseListCoord>>,
   pub(super) tmpl_state: Option<Box<TemplateScanState>>,
   pub(super) tmpl_scratch: String,
 }
 impl OooMode {
-  fn write_template<I: IntoIterator<Item = Html>>(&mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>) {
+  fn write_template<I: IntoIterator<Item = Html>>(
+    &mut self, write_open: impl FnOnce(&mut String), nodes: I, ctx: TemplateWriteCtx<'_>, head: Option<&mut HeadState>, p: Option<&mut Pend>, lists: Option<&mut Vec<SuspenseListGroup>>,
+  ) {
     let TemplateWriteCtx { out, has_island, nonce, require_nonce, id_prefix, budget } = ctx;
     let state = self.tmpl_state.get_or_insert_with(Box::default);
     write_open(out);
@@ -150,7 +267,7 @@ impl OooMode {
       has_island,
       (nonce, require_nonce),
       budget,
-      &mut OooWalk { head, pend: p, id_prefix, hoist_island_preload: false },
+      &mut OooWalk { head, pend: p, lists, id_prefix, hoist_island_preload: false },
       WithTmpl(state, &mut self.tmpl_scratch),
     );
     if self.tmpl_scratch.capacity() > 8192 {
@@ -166,18 +283,24 @@ impl OooMode {
   fn write_slot(&mut self, core: &mut StreamCore, (id, init_has_island): (u64, bool), body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
     let (body, is_head_slot) = core.filter_head_slot(id, body);
     let (pend_start, mut hs, mut has_island) = (p.as_deref().map_or(0, |(v, _)| v.len()), HeadState::default(), init_has_island);
+    let mut new_lists = Vec::new();
     let prefix = core.id_prefix.as_str();
     let nonce = core.opts.nonce.as_deref();
     let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce.is_none();
+    let lists_opt = p.is_some().then_some(&mut new_lists);
     self.write_template(
       |o| write_tpl_open(o, "cordis-c-", prefix, id, Some("data-cordis-c"), "\">"),
       [body],
       TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
       Some(&mut hs),
       p.as_deref_mut(),
+      lists_opt,
     );
     if budget.err.is_some() {
       return;
+    }
+    if !new_lists.is_empty() {
+      self.list_coord.get_or_insert_with(Box::default).lists.extend(new_lists.into_iter().map(SuspenseListState::from_group));
     }
     if is_head_slot && let Some((v, _)) = p.as_deref() {
       core.mark_head_slots(&v[pend_start..]);
@@ -197,6 +320,7 @@ impl OooMode {
         TemplateWriteCtx { out, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget },
         None,
         p.as_deref_mut(),
+        None,
       );
       if budget.err.is_some() {
         return;
@@ -222,6 +346,7 @@ impl OooMode {
     core.err_fbs.clear();
     core.err_fb_islands.clear();
     core.defer_keys.clear();
+    self.list_coord = None;
     for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
       self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, budget);
       budget.check_err()?;
@@ -285,6 +410,7 @@ impl OooMode {
               TemplateWriteCtx { out: &mut chunk, has_island: &mut has_island, nonce, require_nonce, id_prefix: prefix, budget: &mut budget },
               None,
               None,
+              None,
             );
             budget.check_err()?;
             core.emit_swap_rc(&mut chunk, id)?;
@@ -308,14 +434,47 @@ impl OooMode {
             n
           }
         };
-        self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
-        budget.check_err()?;
+        if let Some(coord) = self.list_coord.as_deref_mut().filter(|c| c.lists.iter().any(|l| l.contains(id))) {
+          for list in &mut coord.lists {
+            list.mark_ready(id);
+          }
+          coord.held_slots.push((id, fb_island, node));
+          let ready = coord.take_ready_list_slots();
+          if coord.lists.is_empty() && coord.held_slots.is_empty() {
+            self.list_coord = None;
+          }
+          for (sid, s_island, s_node) in ready {
+            self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
+            budget.check_err()?;
+          }
+        } else {
+          self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
+          budget.check_err()?;
+        }
         core.nid = pend.1;
         core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
       }
       match core.inf.poll_next_item(cx) {
         Poll::Ready(Some(item)) => cur = item,
         Poll::Ready(None) => {
+          if let Some(coord) = self.list_coord.take() {
+            for (sid, s_island, s_node) in coord.held_slots {
+              self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
+              budget.check_err()?;
+            }
+          }
+          core.nid = pend.1;
+          if !pend.0.is_empty() {
+            core.spawn(std::mem::take(&mut pend.0), Some(&mut self.act));
+            match core.inf.poll_next_item(cx) {
+              Poll::Ready(Some(item)) => {
+                cur = item;
+                continue;
+              }
+              Poll::Pending => break,
+              Poll::Ready(None) => {}
+            }
+          }
           chunk.push_str(self.tail.take().as_deref().unwrap_or(""));
           done = true;
           break;
@@ -323,9 +482,12 @@ impl OooMode {
         Poll::Pending => break,
       }
     }
-    if !done && chunk.len() < core.opts.progressive_chunk_size.unwrap_or(0) {
+    if !done && (chunk.is_empty() || chunk.len() < core.opts.progressive_chunk_size.unwrap_or(0)) {
       self.pending_chunk = chunk;
       return Ok(Poll::Pending);
+    }
+    if done && chunk.is_empty() {
+      return Ok(Poll::Ready(None));
     }
     core.account_bytes(chunk.len())?;
     Ok(Poll::Ready(Some(chunk)))
@@ -360,29 +522,38 @@ impl StreamEngine {
     }
   }
   fn init_ooo_core(html: Html, mut core: StreamCore) -> Result<Self, SsrError> {
-    let (mut pend, mut head_pend_start) = ((Vec::new(), core.base_id), 0usize);
+    let (mut pend, mut lists, mut head_pend_start) = ((Vec::new(), core.base_id), Vec::new(), 0usize);
     let mut budget = WalkBudget::new(0, core.opts.max_output_bytes, core.opts.max_suspense_boundaries).with_server_island_opts(&core.opts);
     let id_prefix = core.id_prefix.clone();
     let nonce_owned = validate_opt_nonce(core.opts.nonce.as_deref())?.map(str::to_owned);
     let require_nonce = core.opts.nonce_policy == NoncePolicy::PerRequest && nonce_owned.is_none();
     let (opts_ref, emitted_links, link_headers, has_island, head_keys) = (&core.opts, &mut core.emitted_links, &mut core.link_headers, &mut core.island_emitted, &mut core.head_keys);
+    let mut walk_state = (&mut pend, &mut lists);
     let (shell, head_html, mut body, root_attrs) = walk_body_then_head(
       html,
       nonce_owned.as_deref(),
       (&mut budget, has_island, head_keys),
-      &mut pend,
+      &mut walk_state,
       (
-        |pend, html, hs, body, hi, n, b| {
-          walk_with_sink::<_, _, _, true>([html], body, hi, (n, require_nonce), b, &mut OooWalk { head: Some(hs), pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: true }, ())
+        |(pend, lists), html, hs, body, hi, n, b| {
+          walk_with_sink::<_, _, _, true>(
+            [html],
+            body,
+            hi,
+            (n, require_nonce),
+            b,
+            &mut OooWalk { head: Some(hs), pend: Some(*pend), lists: Some(*lists), id_prefix: &id_prefix, hoist_island_preload: true },
+            (),
+          )
         },
-        |pend, hoisted| {
+        |(pend, _), hoisted| {
           validate_bootstrap(opts_ref)?;
           StreamCore::synthesize_links_into(opts_ref, emitted_links, link_headers, Some(hoisted), true);
           head_pend_start = pend.0.len();
           Ok(())
         },
-        |pend, hoisted, hh, hi, n, b| {
-          walk_with_sink::<_, _, _, true>(hoisted, hh, hi, (n, require_nonce), b, &mut OooWalk { head: None, pend: Some(pend), id_prefix: &id_prefix, hoist_island_preload: false }, ())
+        |(pend, _), hoisted, hh, hi, n, b| {
+          walk_with_sink::<_, _, _, true>(hoisted, hh, hi, (n, require_nonce), b, &mut OooWalk { head: None, pend: Some(*pend), lists: None, id_prefix: &id_prefix, hoist_island_preload: false }, ())
         },
       ),
     )?;
@@ -417,7 +588,7 @@ impl StreamEngine {
       core.import_map_emitted = true;
     }
     Self::append_ooo_scripts(&mut core, &mut init, &open, has_slots, has_island, has_deferred);
-    Self::finish_ooo_pending(core, init, tail, open, pending)
+    Self::finish_ooo_pending_with_lists(core, init, tail, open, pending, lists)
   }
   pub(super) fn queued_ooo_chunk(core: StreamCore, init: String) -> Self {
     Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), ..OooMode::default() }) }
@@ -445,11 +616,15 @@ impl StreamEngine {
       write_bootstrap_scripts(init, core.opts.nonce.as_deref(), &core.opts);
     }
   }
-  pub(super) fn finish_ooo_pending(mut core: StreamCore, init: String, tail: Option<String>, open: String, pending: Vec<PendItem>) -> Result<Self, SsrError> {
+  pub(super) fn finish_ooo_pending(core: StreamCore, init: String, tail: Option<String>, open: String, pending: Vec<PendItem>) -> Result<Self, SsrError> {
+    Self::finish_ooo_pending_with_lists(core, init, tail, open, pending, Vec::new())
+  }
+  fn finish_ooo_pending_with_lists(mut core: StreamCore, init: String, tail: Option<String>, open: String, pending: Vec<PendItem>, lists: Vec<SuspenseListGroup>) -> Result<Self, SsrError> {
     core.account_bytes(init.len())?;
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
-    Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act, ..OooMode::default() }) })
+    let list_coord = SuspenseListCoord::from_groups(lists);
+    Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act, list_coord, ..OooMode::default() }) })
   }
   fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {
     self.core.opts.notify_error(&e);

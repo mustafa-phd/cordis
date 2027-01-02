@@ -18,9 +18,7 @@ pub enum TrustProxyConfig {
 }
 pub(super) fn trust_proxy_schema() -> cordis_spec::SchemaType {
   use cordis_spec::SchemaType;
-  let b = SchemaType::boolean;
-  let u0 = || SchemaType::integer_range(Some(0), None);
-  let sa = || SchemaType::array(SchemaType::string()).build();
+  let (b, u0, sa) = (SchemaType::boolean, super::schema_u0, super::schema_str_array);
   SchemaType::union([
     SchemaType::one_of(["none", "None"]),
     SchemaType::object().required_field("all", b()).build(),
@@ -260,40 +258,28 @@ impl TrustProxyMatcher {
     Some(selected)
   }
 
-  pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
-    let x_proto = || extract_header_hop(headers, "x-forwarded-proto", self.trusted_hops_from_xff(peer_ip, headers)).map(Cow::Borrowed);
-    match self.use_forwarded_for_headers(headers, Some("x-forwarded-proto"))? {
-      true => match self.resolve_forwarded_param(peer_ip, headers, "proto") {
+  fn resolve_policy_param<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers, x_header: &str, fwd_key: &str) -> Option<Cow<'a, str>> {
+    let x_val = || extract_header_hop(headers, x_header, self.trusted_hops_from_xff(peer_ip, headers)).map(Cow::Borrowed);
+    match self.use_forwarded_for_headers(headers, Some(x_header))? {
+      true => match self.resolve_forwarded_param(peer_ip, headers, fwd_key) {
         Some(v) => v,
-        None if self.policy == ForwardedHeaderPolicy::ForwardedFirst => x_proto(),
+        None if self.policy == ForwardedHeaderPolicy::ForwardedFirst => x_val(),
         None => None,
       },
-      false => x_proto().or_else(|| (self.policy == ForwardedHeaderPolicy::XForwardedFirst).then(|| self.resolve_forwarded_param(peer_ip, headers, "proto").flatten()).flatten()),
+      false => x_val().or_else(|| (self.policy == ForwardedHeaderPolicy::XForwardedFirst).then(|| self.resolve_forwarded_param(peer_ip, headers, fwd_key).flatten()).flatten()),
     }
+  }
+
+  pub(crate) fn resolve_forwarded_proto<'a>(&self, peer_ip: IpAddr, headers: &'a crate::Headers) -> Option<Cow<'a, str>> {
+    self.resolve_policy_param(peer_ip, headers, "x-forwarded-proto", "proto")
   }
 
   pub(crate) fn resolve_forwarded_host<'a>(
     &self, peer_ip: IpAddr, headers: &'a crate::Headers, cached_forwarded: impl FnOnce() -> Option<&'a str>, cache_owned: impl FnOnce(String) -> Option<&'a str>,
   ) -> Option<&'a str> {
-    let x_host = || extract_header_hop(headers, "x-forwarded-host", self.trusted_hops_from_xff(peer_ip, headers));
-    match self.use_forwarded_for_headers(headers, Some("x-forwarded-host"))? {
-      true => match self.resolve_forwarded_param(peer_ip, headers, "host") {
-        Some(Some(Cow::Borrowed(h))) => Some(h),
-        Some(Some(Cow::Owned(h))) => cached_forwarded().or_else(|| cache_owned(h)),
-        Some(None) => None,
-        None if self.policy == ForwardedHeaderPolicy::ForwardedFirst => x_host(),
-        None => None,
-      },
-      false => x_host().or_else(|| {
-        if self.policy != ForwardedHeaderPolicy::XForwardedFirst {
-          return None;
-        }
-        match self.resolve_forwarded_param(peer_ip, headers, "host") {
-          Some(Some(Cow::Borrowed(h))) => Some(h),
-          Some(Some(Cow::Owned(h))) => cached_forwarded().or_else(|| cache_owned(h)),
-          _ => None,
-        }
-      }),
+    match self.resolve_policy_param(peer_ip, headers, "x-forwarded-host", "host")? {
+      Cow::Borrowed(h) => Some(h),
+      Cow::Owned(h) => cached_forwarded().or_else(|| cache_owned(h)),
     }
   }
 }

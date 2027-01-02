@@ -82,6 +82,23 @@ impl VerifiedHtmlChunk {
     self.1
   }
 }
+/// Reveal order for coordinated [`suspense_list`] streaming boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RevealOrder {
+  #[default]
+  Forwards,
+  Backwards,
+  Together,
+}
+
+/// Tail visibility policy for unrevealed items in a [`suspense_list`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SuspenseListTail {
+  #[default]
+  Collapsed,
+  Hidden,
+}
+
 pub enum Html {
   Element(&'static str, Attrs, Vec<Html>),
   Text(Cow<'static, str>),
@@ -90,6 +107,7 @@ pub enum Html {
   Fragment(Vec<Html>),
   Head(Vec<Html>),
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
+  SuspenseList(RevealOrder, Option<SuspenseListTail>, Vec<Html>),
   Blocking(Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Postponed(Cow<'static, str>, Box<Html>, Option<Box<Html>>),
   DeferredData(Cow<'static, str>, BoxFuture<'static, Result<DeferredPayload, SsrError>>),
@@ -106,7 +124,7 @@ impl Html {
     let mut stack = vec![std::mem::replace(self, Html::Empty)];
     while let Some(mut node) = stack.pop() {
       match &mut node {
-        Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) => stack.extend(std::mem::take(v)),
+        Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) | Html::SuspenseList(_, _, v) => stack.extend(std::mem::take(v)),
         Html::Island(i) => stack.extend([std::mem::replace(&mut i.child, Html::Empty)].into_iter().chain(i.fallback.take())),
         Html::ServerIsland(i) => {
           stack.push(std::mem::replace(&mut i.fallback, Html::Empty));
@@ -123,7 +141,7 @@ impl Drop for Html {
   #[inline]
   fn drop(&mut self) {
     match self {
-      Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => self.drop_iterative(),
+      Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) | Html::SuspenseList(_, _, v) if !v.is_empty() => self.drop_iterative(),
       Html::Island(i) if !matches!(i.child, Html::Empty) || i.fallback.is_some() => self.drop_iterative(),
       Html::ServerIsland(i) if !matches!(i.fallback, Html::Empty) || !i.slots.is_empty() => self.drop_iterative(),
       Html::Suspense(fb, efb, _) | Html::Postponed(_, fb, efb) if !matches!(**fb, Html::Empty) || efb.is_some() => self.drop_iterative(),
@@ -366,6 +384,11 @@ macro_rules! boundary_helpers {
   };
 }
 boundary_helpers!(suspense, try_suspense, try_suspense_with_fallback, loading: impl Into<Html>, |efb, fut| Html::Suspense(Box::new(loading.into()), efb.map(Box::new), fut));
+/// Coordinates streaming reveal order and tail fallback visibility across a list of child nodes
+/// containing [`suspense`] boundaries without blocking unrelated page sections.
+pub fn suspense_list(reveal_order: RevealOrder, tail: Option<SuspenseListTail>, items: impl IntoIterator<Item = impl Into<Html>>) -> Html {
+  Html::SuspenseList(reveal_order, tail, items.into_iter().map(Into::into).collect())
+}
 boundary_helpers!(blocking, try_blocking, try_blocking_with_fallback, |efb, fut| Html::Blocking(efb.map(Box::new), fut));
 pub fn postpone(key: impl Into<Cow<'static, str>>, loading: impl Into<Html>) -> Html {
   postpone_with_fallback(key, loading, None)

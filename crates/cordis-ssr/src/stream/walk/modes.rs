@@ -4,10 +4,10 @@ use super::{
 };
 use crate::{
   head::HeadCollector,
-  html::{Attrs, Html, TemplateChunkFlags},
+  html::{Attrs, Html, RevealOrder, TemplateChunkFlags},
   sanitize::TagFlags,
   scan::{Html5Scanner, Html5State, TemplateScanState},
-  stream::{DeferFut, Pend, SuspFut},
+  stream::{DeferFut, Pend, PendKind, SuspFut},
 };
 use std::{borrow::Cow, prelude::v1::*};
 
@@ -138,6 +138,13 @@ pub(in crate::stream) trait WalkMode {
   fn on_deferred<T: TmplSink>(&mut self, _key: Cow<'static, str>, _fut: DeferFut, _out: &mut String, _tmpl: &T, _budget: &mut WalkBudget, _scanning: bool) {}
   fn on_end_slot(&mut self, _id: u64, _end_off: usize) {}
   fn record_nonce_offset(&mut self, _off: usize) {}
+  fn is_ooo_list_mode(&self) -> bool {
+    false
+  }
+  fn pend_slot_count(&self) -> usize {
+    0
+  }
+  fn record_suspense_list(&mut self, _order: RevealOrder, _pend_start: usize) {}
 }
 
 fn hoist_or_flatten_head(head: Option<&mut HeadState>, v: Vec<Html>) -> Option<Vec<Html>> {
@@ -279,13 +286,19 @@ impl WalkMode for BufferedWalk {
   }
 }
 
-pub(in crate::stream) struct OooWalk<'a, 'b, 'p> {
+pub(in crate::stream) struct SuspenseListGroup {
+  pub(in crate::stream) order: RevealOrder,
+  pub(in crate::stream) slots: Vec<u64>,
+}
+
+pub(in crate::stream) struct OooWalk<'a, 'b, 'l, 'p> {
   pub(in crate::stream) head: Option<&'a mut HeadState>,
   pub(in crate::stream) pend: Option<&'b mut Pend>,
+  pub(in crate::stream) lists: Option<&'l mut Vec<SuspenseListGroup>>,
   pub(in crate::stream) id_prefix: &'p str,
   pub(in crate::stream) hoist_island_preload: bool,
 }
-impl WalkMode for OooWalk<'_, '_, '_> {
+impl WalkMode for OooWalk<'_, '_, '_, '_> {
   #[inline(always)]
   fn track_rawtext(&self) -> bool {
     self.pend.is_some() || self.head.is_some()
@@ -328,6 +341,20 @@ impl WalkMode for OooWalk<'_, '_, '_> {
   fn on_deferred<T: TmplSink>(&mut self, key: Cow<'static, str>, fut: DeferFut, _out: &mut String, tmpl: &T, budget: &mut WalkBudget, _scanning: bool) {
     if let Some((v, nid)) = self.pend.as_deref_mut().filter(|_| !is_walk_blocked(tmpl, budget)) {
       let _ = push_defer(v, nid, key, fut, budget);
+    }
+  }
+  fn is_ooo_list_mode(&self) -> bool {
+    self.pend.is_some() && self.lists.is_some()
+  }
+  fn pend_slot_count(&self) -> usize {
+    self.pend.as_deref().map_or(0, |(v, _)| v.len())
+  }
+  fn record_suspense_list(&mut self, order: RevealOrder, pend_start: usize) {
+    if let (Some((v, _)), Some(lists)) = (self.pend.as_deref(), self.lists.as_deref_mut()) {
+      let slots: Vec<u64> = v[pend_start..].iter().filter_map(|(id, kind)| matches!(kind, PendKind::Slot(..)).then_some(*id)).collect();
+      if slots.len() > 1 {
+        lists.push(SuspenseListGroup { order, slots });
+      }
     }
   }
 }

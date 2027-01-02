@@ -626,3 +626,56 @@ function runSwapTest(useTemplate) {
 
   run_node_vm(js, &[("CORDIS_RUNTIME_JS", &runtime_js)]);
 }
+
+#[tokio::test]
+async fn server_island_per_request_nonce_and_csp_headers() {
+  struct VecSink(Vec<(String, String)>);
+  impl cordis_ssr::SsrHeaderSink for VecSink {
+    fn has_header(&self, name: &str) -> bool {
+      self.0.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+    fn set_header(&mut self, name: &str, value: &str) {
+      self.0.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+      self.0.push((name.to_ascii_lowercase(), value.to_owned()));
+    }
+    fn append_header(&mut self, name: &str, value: &str) {
+      self.0.push((name.to_ascii_lowercase(), value.to_owned()));
+    }
+    fn set_status(&mut self, _status: u16) {}
+  }
+
+  let mut reg = ServerIslandRegistry::new().with_render_options(RenderOptions::new());
+  reg.register("scripted", |(): (), _| async move { Ok(h("div").child(h("script").text("window.__island = 1;")).child(h("p").text("ok"))) }).expect("register");
+
+  let r1 = reg.render("scripted", None).await.expect("default PerRequest render must succeed");
+  let n1 = r1.nonce.as_deref().expect("PerRequest must resolve a nonce");
+  assert!(!n1.is_empty());
+  assert_eq!(r1.nonce_policy, NoncePolicy::PerRequest);
+  assert!(r1.html.contains(&format!("<script nonce=\"{n1}\">")), "unexpected html: {}", r1.html);
+
+  let mut sink = VecSink(Vec::new());
+  r1.apply_response_headers_to(&mut sink);
+  let csp = sink.0.iter().find(|(k, _)| k == "content-security-policy").map(|(_, v)| v.as_str()).expect("CSP header must be emitted");
+  assert!(csp.contains(&format!("'nonce-{n1}'")), "unexpected CSP: {csp}");
+
+  let r2 = reg.render("scripted", None).await.expect("second render must succeed");
+  let n2 = r2.nonce.as_deref().expect("second render must resolve a nonce");
+  assert_ne!(n1, n2, "PerRequest must generate a fresh nonce per request");
+}
+
+#[tokio::test]
+async fn server_island_subsecond_ttl_and_cumulative_slot_budget() {
+  let key = test_key(b"ttl-budget-k1");
+  let opts_subsec = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key.clone()).with_server_island_ttl(std::time::Duration::from_millis(500));
+  let shell = render_to_string_with_options(server_island("ping", Vec::new(), h("span").text("...")), &opts_subsec).await.expect("render subsecond ttl shell");
+  let tok = shell.split("data-cordis-props=\"").nth(1).and_then(|s| s.split('"').next()).expect("token");
+
+  let mut reg = ServerIslandRegistry::new().with_keys(key.clone());
+  reg.register("ping", |(): (), _| async move { Ok(h("b").text("alive")) }).expect("register");
+  assert_eq!(reg.render("ping", Some(tok)).await.expect("positive sub-second TTL must not expire immediately").html, "<b>alive</b>");
+
+  // Cumulative slot budget: 3 slots of 100 bytes each exceed max_output_bytes(250) even though each slot individually fits.
+  let opts_budget = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key).with_max_output_bytes(Some(250));
+  let node = server_island("slots", Vec::new(), h("span").text("...")).slot("a", h("p").text("a".repeat(100))).slot("b", h("p").text("b".repeat(100))).slot("c", h("p").text("c".repeat(100)));
+  assert!(matches!(render_to_string_with_options(node, &opts_budget).await, Err(SsrError::Limit(_))));
+}

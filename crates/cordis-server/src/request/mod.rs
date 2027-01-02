@@ -642,19 +642,48 @@ impl Request {
   }
 
   #[inline]
+  fn valid_connect_authority(auth: &str) -> bool {
+    !auth.contains(['/', '?', '@']) && auth.rsplit_once(':').is_some_and(|(h, p)| cordis_http::parse_port_bytes(p.as_bytes()).is_some_and(|port| port != 0) && url::Host::parse(h).is_ok())
+  }
+
+  #[inline]
+  fn valid_target_bytes(s: &str, strict_utf8: bool) -> bool {
+    let bytes = s.as_bytes();
+    let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
+    if (acc & 2) != 0 {
+      return false;
+    }
+    if (acc & 1) == 0 {
+      return true;
+    }
+    if strict_utf8 {
+      return cordis_http::decode_percent_strict(s).is_ok();
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+      if bytes[i] == b'%' {
+        if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
+          return false;
+        }
+        i += 3;
+      } else {
+        i += 1;
+      }
+    }
+    true
+  }
+
+  #[inline]
   pub fn has_valid_target(&self) -> bool {
     let (m, t) = (self.method().as_bytes(), self.url());
     let bytes = t.as_bytes();
-    bail_if!(bytes.is_empty(), false);
-    let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
-    if (acc & 2) != 0 || ((acc & 1) != 0 && cordis_http::decode_percent_strict(t).is_err()) {
-      false
-    } else if bytes[0] == b'/' && m != b"CONNECT" {
+    bail_if!(bytes.is_empty() || !Self::valid_target_bytes(t, true), false);
+    if bytes[0] == b'/' && m != b"CONNECT" {
       bytes.get(1) != Some(&b'/')
     } else if t == "*" {
       m == b"OPTIONS"
     } else if m == b"CONNECT" {
-      !t.contains(['/', '?', '@']) && t.rsplit_once(':').is_some_and(|(h, p)| cordis_http::parse_port_bytes(p.as_bytes()).is_some_and(|port| port != 0) && url::Host::parse(h).is_ok())
+      Self::valid_connect_authority(t)
     } else {
       url::Url::parse(t).is_ok_and(|u| u.has_host() && !u.authority().contains('@'))
     }
@@ -663,30 +692,9 @@ impl Request {
   #[cfg(not(target_arch = "wasm32"))]
   #[inline]
   pub(in crate::runtime) fn is_valid_live_target(method: &[u8], scheme: Option<&str>, authority: Option<&str>, path_and_query: &str) -> bool {
-    #[inline]
-    fn valid_percent_escapes(bytes: &[u8]) -> bool {
-      let mut i = 0;
-      while i < bytes.len() {
-        if bytes[i] == b'%' {
-          if i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() || !bytes[i + 2].is_ascii_hexdigit() {
-            return false;
-          }
-          i += 3;
-        } else {
-          i += 1;
-        }
-      }
-      true
-    }
-    #[inline]
-    fn valid_target_bytes(s: &str) -> bool {
-      let bytes = s.as_bytes();
-      let acc = http::scan_lut_or(bytes, &TARGET_BYTE_LUT);
-      (acc & 2) == 0 && ((acc & 1) == 0 || valid_percent_escapes(bytes))
-    }
     match (scheme, authority) {
       (None, None) => {
-        if path_and_query.is_empty() || !valid_target_bytes(path_and_query) {
+        if path_and_query.is_empty() || !Self::valid_target_bytes(path_and_query, false) {
           return false;
         }
         if path_and_query.starts_with('/') && method != b"CONNECT" {
@@ -697,13 +705,10 @@ impl Request {
           false
         }
       }
-      (None, Some(auth)) => {
-        method == b"CONNECT"
-          && valid_target_bytes(auth)
-          && !auth.contains(['/', '?', '@'])
-          && auth.rsplit_once(':').is_some_and(|(h, p)| cordis_http::parse_port_bytes(p.as_bytes()).is_some_and(|port| port != 0) && url::Host::parse(h).is_ok())
+      (None, Some(auth)) => method == b"CONNECT" && Self::valid_target_bytes(auth, false) && Self::valid_connect_authority(auth),
+      (Some(_), Some(auth)) => {
+        method != b"CONNECT" && !auth.is_empty() && !auth.contains('@') && Self::valid_target_bytes(auth, false) && (path_and_query.is_empty() || Self::valid_target_bytes(path_and_query, false))
       }
-      (Some(_), Some(auth)) => method != b"CONNECT" && !auth.is_empty() && !auth.contains('@') && valid_target_bytes(auth) && (path_and_query.is_empty() || valid_target_bytes(path_and_query)),
       (Some(_), None) => false,
     }
   }
