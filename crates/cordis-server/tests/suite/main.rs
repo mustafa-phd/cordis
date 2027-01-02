@@ -15,6 +15,8 @@ mod arch_pass;
 #[cfg(not(target_arch = "wasm32"))]
 mod compression_and_streaming;
 #[cfg(not(target_arch = "wasm32"))]
+mod csrf_and_actions;
+#[cfg(not(target_arch = "wasm32"))]
 mod early_hints;
 #[cfg(not(target_arch = "wasm32"))]
 mod extractors_and_routing;

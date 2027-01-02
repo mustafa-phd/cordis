@@ -14,12 +14,12 @@ use crate::{
   response::RenderOptions,
   sanitize::{TagFlag, TagFlags, sanitize_precedence},
   scan::{Html5Op, Html5Scanner, Html5State},
-  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, compute_expiry_secs, encrypt_server_island_payload, encrypted_server_island_payload_len, resolve_server_island_endpoint, try_now_epoch_secs},
+  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, ServerIslandCipherRing, compute_expiry_secs, encrypted_server_island_payload_len, resolve_server_island_endpoint, try_now_epoch_secs},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cordis_integrity::{SymmetricKey, ascii::push_u64};
+use cordis_integrity::ascii::push_u64;
 use emit::{island_open_min_bytes, server_island_open_min_bytes, take_prefix_keeping_cap, write_budgeted_attr, write_island_open_prefix};
-use std::{borrow::Cow, prelude::v1::*, time::Duration};
+use std::{borrow::Cow, prelude::v1::*, sync::Arc, time::Duration};
 
 pub(super) type HeadShell = (Option<String>, Option<&'static str>);
 
@@ -73,7 +73,7 @@ pub(super) struct WalkBudget {
   head_non_root_data: bool,
   body_root_data: Option<bool>,
   last_raw_end: usize,
-  pub(in crate::stream) server_island_key: Option<SymmetricKey>,
+  pub(in crate::stream) server_island_ciphers: Option<Arc<ServerIslandCipherRing>>,
   pub(in crate::stream) server_island_base_path: Option<String>,
   pub(in crate::stream) server_island_ttl: Option<Duration>,
   pub(super) err: Option<SsrError>,
@@ -93,7 +93,7 @@ impl WalkBudget {
       head_non_root_data: false,
       body_root_data: None,
       last_raw_end: 0,
-      server_island_key: None,
+      server_island_ciphers: None,
       server_island_base_path: None,
       server_island_ttl: None,
       err: None,
@@ -102,14 +102,14 @@ impl WalkBudget {
     b
   }
   pub(in crate::stream) fn with_server_island_opts(mut self, opts: &RenderOptions) -> Self {
-    self.server_island_key = opts.server_island_keys.as_ref().map(|r| r.primary().clone());
+    self.server_island_ciphers = opts.server_island_cipher_ring();
     self.server_island_base_path = opts.server_island_base_path.clone();
     self.server_island_ttl = opts.server_island_ttl;
     self
   }
   pub(in crate::stream) fn child_budget(&self, base_bytes: usize) -> Self {
     let mut b = Self::new(base_bytes, self.max_bytes, self.max_suspense);
-    b.server_island_key = self.server_island_key.clone();
+    b.server_island_ciphers = self.server_island_ciphers.clone();
     b.server_island_base_path = self.server_island_base_path.clone();
     b.server_island_ttl = self.server_island_ttl;
     b
@@ -517,7 +517,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             }
           }
         }
-        let needs_token = self.budget.server_island_key.is_some() || !island.props.is_empty() || !rendered_slots.is_empty();
+        let needs_token = self.budget.server_island_ciphers.is_some() || !island.props.is_empty() || !rendered_slots.is_empty();
         let enc_props_len = needs_token.then(|| encrypted_server_island_payload_len(island.props.len().saturating_add(slot_payload_bytes)));
         let min_bytes = server_island_open_min_bytes(island, &endpoint, enc_props_len);
         if self.budget.max_bytes.is_some() && !self.budget.check_bytes(self.out.len().saturating_add(min_bytes)) {
@@ -526,7 +526,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         let enc_props = if !needs_token {
           None
         } else {
-          let Some(key) = self.budget.server_island_key.as_ref() else {
+          let Some(ciphers) = self.budget.server_island_ciphers.as_ref() else {
             self.budget.err.get_or_insert_with(|| SsrError::Codec("server island props require server_island_keys on RenderOptions".into()));
             return;
           };
@@ -540,7 +540,7 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             },
             None => None,
           };
-          match encrypt_server_island_payload(key, &island.name, &island.props, &rendered_slots, exp_secs) {
+          match ciphers.encrypt_payload(&island.name, &island.props, &rendered_slots, exp_secs) {
             Ok(tok) => Some(tok),
             Err(e) => {
               self.budget.err.get_or_insert(e);

@@ -160,12 +160,13 @@ pub use events::*;
 pub use extract::{ClientIp, Extension, Form, FromRef, FromRequest, FromRequestParts, Host, MatchedPath, Method, Path, Query, RawQuery, Scheme, State, Uri};
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
-pub use http::cookie::{self, CookieJar, CookieKey, CookieKeyRing, DecryptedCookie, PrivateCookieJar, SignedCookieJar, VerifiedCookie};
+pub use http::cookie::{self, CookieJar, CookieKey, CookieKeyRing, DecryptedCookie, PrivateCookieJar, PrivateCookieKeyRing, SignedCookieJar, VerifiedCookie};
 pub use http::{accept, sse};
 #[cfg(feature = "acl")]
 pub use middleware::acl;
 #[cfg(feature = "cors")]
 pub use middleware::cors;
+pub use middleware::csrf::{self, CsrfConfig, CsrfToken};
 pub use middleware::etag;
 #[cfg(feature = "forwarded")]
 pub use middleware::forwarded;
@@ -188,12 +189,12 @@ pub use runtime::response::{
   AppendHeaders, ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, IntoResponseParts, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseParts,
   ResponseRef, ResponseTrailers, Text,
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
-pub use server::server_island_handler;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
   FallbackHandle, HttpMiddleware, HttpRoute, OnSendHook, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler, typed_middleware,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+pub use server::{ServerActionOptions, server_action_handler, server_action_handler_with_options, server_island_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
 #[cfg(not(target_arch = "wasm32"))]
 pub use {

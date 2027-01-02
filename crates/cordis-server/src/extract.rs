@@ -1,6 +1,6 @@
 #[cfg(feature = "json")]
 use crate::Json;
-use crate::http::cookie::{CookieJar, CookieKeyRing, PrivateCookieJar, SignedCookieJar};
+use crate::http::cookie::{CookieJar, CookieKeyRing, PrivateCookieJar, PrivateCookieKeyRing, SignedCookieJar};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::server::RouteNext;
 use crate::{Headers, Postcard, Request, Res, ServerError, protocol::RouteDescriptor};
@@ -155,8 +155,15 @@ impl_extract! {
   impl[] MatchedPath => |req| req.matched_route_descriptor().map(Self).ok_or_else(|| ServerError::internal("missing matched route path"));
   impl[] Request => |req| Ok(req.clone());
   impl[] CookieJar => |req| Ok(CookieJar::from_cookies(req.cookies().clone()));
+  impl[] crate::middleware::csrf::CsrfToken => |req| req.ext::<Self>().map(|t| (*t).clone()).ok_or_else(|| ServerError::internal("missing CSRF token extension"));
   impl[] SignedCookieJar => |req| extract_keyed_cookie_jar(req, Self::from_jar);
-  impl[] PrivateCookieJar => |req| extract_keyed_cookie_jar(req, Self::from_jar);
+  impl[] PrivateCookieJar => |req| {
+    if let Some(ring) = req.state::<PrivateCookieKeyRing>() {
+      Ok(Self::from_private_ring(CookieJar::from_cookies(req.cookies().clone()), ring))
+    } else {
+      extract_keyed_cookie_jar(req, Self::from_jar)
+    }
+  };
 }
 #[inline]
 fn extract_keyed_cookie_jar<T>(req: &Request, f: fn(CookieJar, Arc<CookieKeyRing>) -> T) -> Res<T> {

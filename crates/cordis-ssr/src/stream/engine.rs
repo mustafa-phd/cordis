@@ -128,117 +128,177 @@ struct TemplateWriteCtx<'a> {
   budget: &'a mut WalkBudget,
 }
 
+#[derive(Default)]
+struct SlotListEntry {
+  memberships: Vec<(usize, usize)>,
+  blocking_lists: u32,
+  resolved: bool,
+  emitted: bool,
+}
+
 pub(super) struct SuspenseListState {
   order: RevealOrder,
   slots: Vec<u64>,
   ready: Vec<bool>,
-  emitted: Vec<bool>,
-}
-impl SuspenseListState {
-  fn from_group(g: SuspenseListGroup) -> Self {
-    let len = g.slots.len();
-    Self { order: g.order, slots: g.slots, ready: vec![false; len], emitted: vec![false; len] }
-  }
-  fn contains(&self, id: u64) -> bool {
-    self.slots.contains(&id)
-  }
-  fn mark_ready(&mut self, id: u64) -> bool {
-    if let Some(pos) = self.slots.iter().position(|&s| s == id) {
-      self.ready[pos] = true;
-      true
-    } else {
-      false
-    }
-  }
-  fn is_unlocked(&self, id: u64) -> bool {
-    let Some(pos) = self.slots.iter().position(|&s| s == id) else {
-      return true;
-    };
-    match self.order {
-      RevealOrder::Forwards => self.ready[..=pos].iter().all(|&r| r),
-      RevealOrder::Backwards => self.ready[pos..].iter().all(|&r| r),
-      RevealOrder::Together => self.ready.iter().all(|&r| r),
-    }
-  }
-  fn next_candidate_slots(&self) -> Vec<u64> {
-    let mut out = Vec::new();
-    match self.order {
-      RevealOrder::Forwards => {
-        for (i, &id) in self.slots.iter().enumerate() {
-          if !self.ready[i] {
-            break;
-          }
-          if !self.emitted[i] {
-            out.push(id);
-          }
-        }
-      }
-      RevealOrder::Backwards => {
-        for (i, &id) in self.slots.iter().enumerate().rev() {
-          if !self.ready[i] {
-            break;
-          }
-          if !self.emitted[i] {
-            out.push(id);
-          }
-        }
-      }
-      RevealOrder::Together => {
-        if self.ready.iter().all(|&r| r) {
-          for (i, &id) in self.slots.iter().enumerate() {
-            if !self.emitted[i] {
-              out.push(id);
-            }
-          }
-        }
-      }
-    }
-    out
-  }
-  fn mark_emitted(&mut self, id: u64) {
-    if let Some(pos) = self.slots.iter().position(|&s| s == id) {
-      self.emitted[pos] = true;
-    }
-  }
-  fn is_complete(&self) -> bool {
-    self.emitted.iter().all(|&e| e)
-  }
+  frontier: usize,
+  ready_count: usize,
+  completed: bool,
 }
 
-#[derive(Default)]
 pub(super) struct SuspenseListCoord {
+  base_id: u64,
   lists: Vec<SuspenseListState>,
-  held_slots: Vec<(u64, bool, Html)>,
+  active_lists: usize,
+  slot_entries: Vec<SlotListEntry>,
+  held_slots: Vec<Option<(u64, bool, Html)>>,
+  held_count: usize,
 }
 impl SuspenseListCoord {
-  fn from_groups(groups: Vec<SuspenseListGroup>) -> Option<Box<Self>> {
-    (!groups.is_empty()).then(|| Box::new(Self { lists: groups.into_iter().map(SuspenseListState::from_group).collect(), held_slots: Vec::new() }))
+  fn new(base_id: u64) -> Self {
+    Self { base_id, lists: Vec::new(), active_lists: 0, slot_entries: Vec::new(), held_slots: Vec::new(), held_count: 0 }
   }
-  fn take_ready_list_slots(&mut self) -> Vec<(u64, bool, Html)> {
-    let mut ready = Vec::new();
-    loop {
-      let mut candidates = Vec::new();
-      for list in &self.lists {
-        for id in list.next_candidate_slots() {
-          if !candidates.contains(&id) && self.lists.iter().all(|l| l.is_unlocked(id)) {
-            candidates.push(id);
-          }
-        }
-      }
-      if candidates.is_empty() {
-        break;
-      }
-      for id in candidates {
-        for list in &mut self.lists {
-          list.mark_emitted(id);
-        }
-        if let Some(pos) = self.held_slots.iter().position(|(sid, _, _)| *sid == id) {
-          ready.push(self.held_slots.remove(pos));
-        }
-      }
-      self.lists.retain(|l| !l.is_complete());
+  fn from_groups(base_id: u64, groups: Vec<SuspenseListGroup>) -> Option<Box<Self>> {
+    if groups.iter().all(|g| g.slots.is_empty()) {
+      return None;
     }
-    ready
+    let mut coord = Box::new(Self::new(base_id));
+    coord.add_groups(groups);
+    Some(coord)
+  }
+  fn add_groups(&mut self, groups: Vec<SuspenseListGroup>) {
+    for g in groups {
+      self.add_group(g);
+    }
+  }
+  fn add_group(&mut self, g: SuspenseListGroup) {
+    let len = g.slots.len();
+    if len == 0 {
+      return;
+    }
+    let list_idx = self.lists.len();
+    for (pos, &id) in g.slots.iter().enumerate() {
+      let Some(idx) = id.checked_sub(self.base_id).and_then(|d| usize::try_from(d).ok()) else { continue };
+      if idx >= self.slot_entries.len() {
+        self.slot_entries.resize_with(idx + 1, SlotListEntry::default);
+        self.held_slots.resize_with(idx + 1, || None);
+      }
+      let entry = &mut self.slot_entries[idx];
+      entry.memberships.push((list_idx, pos));
+      entry.blocking_lists = entry.blocking_lists.saturating_add(1);
+    }
+    let frontier = match g.order {
+      RevealOrder::Backwards => len,
+      RevealOrder::Forwards | RevealOrder::Together => 0,
+    };
+    self.lists.push(SuspenseListState { order: g.order, slots: g.slots, ready: vec![false; len], frontier, ready_count: 0, completed: false });
+    self.active_lists += 1;
+  }
+  #[inline]
+  fn unlock_slot(&mut self, id: u64, out: &mut Vec<(u64, bool, Html)>) {
+    let Some(idx) = id.checked_sub(self.base_id).and_then(|d| usize::try_from(d).ok()) else { return };
+    let Some(entry) = self.slot_entries.get_mut(idx) else { return };
+    entry.blocking_lists = entry.blocking_lists.saturating_sub(1);
+    if entry.blocking_lists == 0 && entry.resolved && !entry.emitted {
+      entry.emitted = true;
+      if let Some(slot) = self.held_slots[idx].take() {
+        self.held_count -= 1;
+        out.push(slot);
+      }
+    }
+  }
+  fn advance_list(&mut self, list_idx: usize, pos: usize, out: &mut Vec<(u64, bool, Html)>) {
+    let (order, complete_together) = {
+      let list = &mut self.lists[list_idx];
+      if list.completed {
+        return;
+      }
+      if !list.ready[pos] {
+        list.ready[pos] = true;
+        list.ready_count += 1;
+      }
+      (list.order, list.order == RevealOrder::Together && list.ready_count == list.slots.len())
+    };
+    match order {
+      RevealOrder::Forwards => loop {
+        let unlocked_id = {
+          let list = &mut self.lists[list_idx];
+          if list.frontier < list.slots.len() && list.ready[list.frontier] {
+            let id = list.slots[list.frontier];
+            list.frontier += 1;
+            Some(id)
+          } else {
+            if list.frontier == list.slots.len() {
+              list.completed = true;
+              list.slots = Vec::new();
+              list.ready = Vec::new();
+              self.active_lists -= 1;
+            }
+            None
+          }
+        };
+        let Some(id) = unlocked_id else { break };
+        self.unlock_slot(id, out);
+      },
+      RevealOrder::Backwards => loop {
+        let unlocked_id = {
+          let list = &mut self.lists[list_idx];
+          if list.frontier > 0 && list.ready[list.frontier - 1] {
+            list.frontier -= 1;
+            Some(list.slots[list.frontier])
+          } else {
+            if list.frontier == 0 {
+              list.completed = true;
+              list.slots = Vec::new();
+              list.ready = Vec::new();
+              self.active_lists -= 1;
+            }
+            None
+          }
+        };
+        let Some(id) = unlocked_id else { break };
+        self.unlock_slot(id, out);
+      },
+      RevealOrder::Together if complete_together => {
+        let slots = {
+          let list = &mut self.lists[list_idx];
+          list.completed = true;
+          list.ready = Vec::new();
+          self.active_lists -= 1;
+          std::mem::take(&mut list.slots)
+        };
+        for id in slots {
+          self.unlock_slot(id, out);
+        }
+      }
+      RevealOrder::Together => {}
+    }
+  }
+  fn resolve_slot(&mut self, id: u64, fb_island: bool, node: Html, out: &mut Vec<(u64, bool, Html)>) -> Result<(), (bool, Html)> {
+    let Some(idx) = id.checked_sub(self.base_id).and_then(|d| usize::try_from(d).ok()) else {
+      return Err((fb_island, node));
+    };
+    let Some(entry) = self.slot_entries.get_mut(idx) else {
+      return Err((fb_island, node));
+    };
+    if entry.memberships.is_empty() {
+      return Err((fb_island, node));
+    }
+    entry.resolved = true;
+    self.held_slots[idx] = Some((id, fb_island, node));
+    self.held_count += 1;
+    let mlen = self.slot_entries[idx].memberships.len();
+    for mi in 0..mlen {
+      let (list_idx, pos) = self.slot_entries[idx].memberships[mi];
+      self.advance_list(list_idx, pos, out);
+    }
+    Ok(())
+  }
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.active_lists == 0 && self.held_count == 0
+  }
+  fn drain_remaining(self) -> impl Iterator<Item = (u64, bool, Html)> {
+    self.held_slots.into_iter().flatten()
   }
 }
 
@@ -250,6 +310,7 @@ pub(super) struct OooMode {
   pub(super) open: String,
   pub(super) act: Vec<Option<()>>,
   pub(super) list_coord: Option<Box<SuspenseListCoord>>,
+  pub(super) ready_slots_buf: Vec<(u64, bool, Html)>,
   pub(super) tmpl_state: Option<Box<TemplateScanState>>,
   pub(super) tmpl_scratch: String,
 }
@@ -300,7 +361,8 @@ impl OooMode {
       return;
     }
     if !new_lists.is_empty() {
-      self.list_coord.get_or_insert_with(Box::default).lists.extend(new_lists.into_iter().map(SuspenseListState::from_group));
+      let base_id = core.base_id;
+      self.list_coord.get_or_insert_with(|| Box::new(SuspenseListCoord::new(base_id))).add_groups(new_lists);
     }
     if is_head_slot && let Some((v, _)) = p.as_deref() {
       core.mark_head_slots(&v[pend_start..]);
@@ -434,18 +496,25 @@ impl OooMode {
             n
           }
         };
-        if let Some(coord) = self.list_coord.as_deref_mut().filter(|c| c.lists.iter().any(|l| l.contains(id))) {
-          for list in &mut coord.lists {
-            list.mark_ready(id);
-          }
-          coord.held_slots.push((id, fb_island, node));
-          let ready = coord.take_ready_list_slots();
-          if coord.lists.is_empty() && coord.held_slots.is_empty() {
-            self.list_coord = None;
-          }
-          for (sid, s_island, s_node) in ready {
-            self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
-            budget.check_err()?;
+        if let Some(coord) = self.list_coord.as_deref_mut() {
+          let mut ready = std::mem::take(&mut self.ready_slots_buf);
+          ready.clear();
+          match coord.resolve_slot(id, fb_island, node, &mut ready) {
+            Ok(()) => {
+              if coord.is_empty() {
+                self.list_coord = None;
+              }
+              for (sid, s_island, s_node) in ready.drain(..) {
+                self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
+                budget.check_err()?;
+              }
+              self.ready_slots_buf = ready;
+            }
+            Err((fb_island, node)) => {
+              self.ready_slots_buf = ready;
+              self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
+              budget.check_err()?;
+            }
           }
         } else {
           self.write_slot(core, (id, fb_island), node, &mut chunk, Some(&mut pend), &mut budget);
@@ -458,7 +527,7 @@ impl OooMode {
         Poll::Ready(Some(item)) => cur = item,
         Poll::Ready(None) => {
           if let Some(coord) = self.list_coord.take() {
-            for (sid, s_island, s_node) in coord.held_slots {
+            for (sid, s_island, s_node) in coord.drain_remaining() {
               self.write_slot(core, (sid, s_island), s_node, &mut chunk, Some(&mut pend), &mut budget);
               budget.check_err()?;
             }
@@ -624,7 +693,7 @@ impl StreamEngine {
     core.account_bytes(init.len())?;
     let mut act = Vec::new();
     core.spawn(pending, Some(&mut act));
-    let list_coord = SuspenseListCoord::from_groups(lists);
+    let list_coord = SuspenseListCoord::from_groups(core.base_id, lists);
     Ok(Self { core, mode: EngineMode::Ooo(OooMode { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act, list_coord, ..OooMode::default() }) })
   }
   fn abort_in_place(&mut self, e: SsrError) -> Poll<Option<Result<String, SsrError>>> {

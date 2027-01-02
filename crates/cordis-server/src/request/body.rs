@@ -133,6 +133,15 @@ impl Request {
     self.raw_body_bytes().await
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) async fn peek_body_bytes(&self) -> Res<Bytes> {
+    let bytes = self.body_bytes().await?;
+    #[cfg(feature = "compression")]
+    self.inner.decompression_override.store(1, Ordering::Release);
+    *lock(&self.inner.body) = IncomingBody::Buffered(crate::NativeBytes::copy_from_slice(&bytes));
+    Ok(bytes)
+  }
+
   pub async fn bytes(&self) -> Res<Vec<u8>> {
     Ok(Vec::from(self.body_bytes().await?))
   }

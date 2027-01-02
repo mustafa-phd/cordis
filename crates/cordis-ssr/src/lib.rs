@@ -5,6 +5,8 @@ extern crate alloc;
 #[cfg(feature = "runtime")]
 extern crate std;
 #[cfg(feature = "runtime")]
+mod action;
+#[cfg(feature = "runtime")]
 mod error;
 #[cfg(feature = "runtime")]
 mod escape;
@@ -25,6 +27,11 @@ mod server_island;
 #[cfg(feature = "runtime")]
 mod stream;
 mod value;
+#[cfg(feature = "runtime")]
+pub use action::{
+  ActionError, ActionOutcome, ActionPayload, ActionRegistry, ActionResponse, DEFAULT_MAX_ACTION_BODY_BYTES, DEFAULT_SERVER_ACTION_BASE_PATH, FormData, SERVER_ACTION_ID_HEADER, action_form,
+  action_form_at, action_form_with_csrf, action_url, is_valid_action_name,
+};
 #[cfg(feature = "runtime")]
 pub use error::{DeferredError, SsrError};
 #[cfg(feature = "runtime")]
@@ -61,8 +68,8 @@ pub use sanitize::{
 };
 #[cfg(feature = "runtime")]
 pub use server_island::{
-  DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES, DEFAULT_SERVER_ISLAND_BASE_PATH, DEFAULT_SERVER_ISLAND_TTL, SERVER_ISLAND_PROPS_HEADER, ServerIslandKey, ServerIslandKeyRing, ServerIslandRegistry,
-  ServerIslandResponse, ServerIslandSlots, decrypt_server_island_payload_at, decrypt_server_island_props, decrypt_server_island_props_at, encrypt_server_island_props,
+  DEFAULT_MAX_SERVER_ISLAND_PROPS_BYTES, DEFAULT_SERVER_ISLAND_BASE_PATH, DEFAULT_SERVER_ISLAND_TTL, SERVER_ISLAND_PROPS_HEADER, ServerIslandCipherRing, ServerIslandKey, ServerIslandKeyRing,
+  ServerIslandRegistry, ServerIslandResponse, ServerIslandSlots, decrypt_server_island_payload_at, decrypt_server_island_props, decrypt_server_island_props_at, encrypt_server_island_props,
   encrypt_server_island_props_with_expiry, is_valid_server_island_name,
 };
 #[cfg(feature = "runtime")]
