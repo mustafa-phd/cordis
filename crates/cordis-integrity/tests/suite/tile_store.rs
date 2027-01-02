@@ -4172,11 +4172,11 @@ fn posix_zero_clone_and_batched_proof_invalidation_on_wal_and_lock_changes() {
   let orig_lvl1_wal = fs::read(&lvl1_wal).unwrap();
   fs::write(&lvl1_wal, &orig_lvl1_wal[..orig_lvl1_wal.len() - 1]).unwrap();
   let root_err = tile_merkle_root(store_a.as_ref(), total).unwrap_err();
-  assert!(root_err.to_string().to_ascii_lowercase().contains("tile"), "expected tile error on truncated WAL, got: {root_err}");
+  assert!(matches!(root_err, IntegrityError::SequenceMismatch { .. }), "expected ledger sequence mismatch on truncated WAL, got: {root_err}");
   let inc_err = tile_inclusion_proof(store_a.as_ref(), total, 784).unwrap_err();
-  assert!(inc_err.to_string().to_ascii_lowercase().contains("tile"), "expected tile error on truncated WAL, got: {inc_err}");
+  assert!(matches!(inc_err, IntegrityError::SequenceMismatch { .. }), "expected ledger sequence mismatch on truncated WAL, got: {inc_err}");
   let cons_err = tile_consistency_proof(store_a.as_ref(), 300, total).unwrap_err();
-  assert!(cons_err.to_string().to_ascii_lowercase().contains("tile"), "expected tile error on truncated WAL, got: {cons_err}");
+  assert!(matches!(cons_err, IntegrityError::SequenceMismatch { .. }), "expected ledger sequence mismatch on truncated WAL, got: {cons_err}");
   assert_eq!(store_a.read_encoded_tile(1, 0, 3).unwrap(), None);
   assert_eq!(store_a.read_tile_hash(1, 0, 3, 2).unwrap(), None);
   fs::write(&lvl1_wal, &orig_lvl1_wal).unwrap();

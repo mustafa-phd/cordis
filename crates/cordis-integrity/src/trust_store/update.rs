@@ -20,13 +20,12 @@ pub struct RootCounterSignature {
 }
 
 /// Postcard-native payload for a signed monotonic [`TrustStore`] update.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustStoreUpdate {
   pub version: u64,
   pub expires_at: u64,
   pub store: TrustStore,
   pub counter_signature: Option<RootCounterSignature>,
-  #[serde(default)]
   pub additional_signatures: Vec<RootCounterSignature>,
 }
 
@@ -61,7 +60,10 @@ impl TrustStoreUpdate {
     update.body.counter_signature = Some(RootCounterSignature { key_id: new_key_id, signature });
     Ok(())
   }
-  fn sign_rotation_with(old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore, deterministic: bool) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+  fn sign_rotation_with(
+    old_sk: &MlDsa65SecretKey, new_sk: &MlDsa65SecretKey, version: u64, expires_at: u64, mut store: TrustStore, deterministic: bool,
+  ) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+    store.version = version;
     let store_digest = store.digest(TRUST_STORE_UPDATE_DOMAIN);
     let mut update = SignedEnvelope::sign_with(
       old_sk,
@@ -92,11 +94,12 @@ impl TrustStoreUpdate {
     update.body.additional_signatures.insert(pos, RootCounterSignature { key_id, signature });
     Ok(())
   }
-  fn sign_multi_with(signers: &[&MlDsa65SecretKey], version: u64, expires_at: u64, store: TrustStore, deterministic: bool) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+  fn sign_multi_with(signers: &[&MlDsa65SecretKey], version: u64, expires_at: u64, mut store: TrustStore, deterministic: bool) -> Result<SignedTrustStoreUpdate, IntegrityError> {
     let Some((&first, rest)) = signers.split_first() else {
       return Err(IntegrityError::PolicyViolation("trust store update signing requires at least one secret key".into()));
     };
     check_limit(signers.len(), TrustStore::DEFAULT_MAX_ROOT_SIGNATURES, "trust store root signatures")?;
+    store.version = version;
     let store_digest = store.digest(TRUST_STORE_UPDATE_DOMAIN);
     let mut update = SignedEnvelope::sign_with(
       first,
@@ -159,28 +162,13 @@ impl TrustStoreUpdate {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
-    let mut first_err: Option<IntegrityError> = None;
-    for (store_has_threshold, has_additional_sigs) in [(false, false), (true, false), (false, true), (true, true)] {
-      let err = ErrorSlot::default();
-      let seed = SignedEnvelope::de_seed(TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL, &err, TrustStoreUpdateSeed(&err, store_has_threshold, has_additional_sigs));
-      match decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", TRUST_STORE_UPDATE_LABEL, &err) {
-        Ok(signed) => {
-          if signed.body.additional_signatures.binary_search_by_key(&signed.key_id, |s| s.key_id).is_ok() {
-            return Err(ser_err(format!("duplicate trust store root signature for ML-DSA-65 key {}", signed.key_id)));
-          }
-          return Ok(signed);
-        }
-        Err(e) => {
-          if matches!(&e, IntegrityError::LimitExceeded { kind: "postcard bytes", .. }) || matches!(&e, IntegrityError::Serialization(m) if m.contains("non-canonical varint")) {
-            return Err(e);
-          }
-          if first_err.is_none() {
-            first_err = Some(e);
-          }
-        }
-      }
+    let err = ErrorSlot::default();
+    let seed = SignedEnvelope::de_seed(TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL, &err, TrustStoreUpdateSeed(&err));
+    let signed = decode_postcard_canonical_seed_with_limits(seed, bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH, "postcard bytes", TRUST_STORE_UPDATE_LABEL, &err)?;
+    if signed.body.additional_signatures.binary_search_by_key(&signed.key_id, |s| s.key_id).is_ok() {
+      return Err(ser_err(format!("duplicate trust store root signature for ML-DSA-65 key {}", signed.key_id)));
     }
-    Err(first_err.unwrap_or_else(|| ser_err("failed to decode trust store update")))
+    Ok(signed)
   }
 }
 
@@ -208,53 +196,51 @@ impl TrustStore {
     if update.body.version != expected_version {
       return Err(IntegrityError::TrustStoreVersionSkip { current_version: self.version, expected_version, update_version: update.body.version });
     }
+    if inc.version != update.body.version {
+      return Err(IntegrityError::PolicyViolation(format!("trust store update body store version {} does not match update version {}", inc.version, update.body.version)));
+    }
     if enforce_update_expiry {
       (now <= update.body.expires_at).then_some(()).ok_or(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now })?;
     }
+    let sig_count = 1usize.saturating_add(update.body.additional_signatures.len());
+    check_limit(sig_count, Self::DEFAULT_MAX_ROOT_SIGNATURES, "trust store root signatures")?;
     let store_digest = inc.digest(TRUST_STORE_UPDATE_DOMAIN);
-    let sig_count = 1 + update.body.additional_signatures.len();
+
+    // Primary signer must always verify as an active KeyRoles::ROOT key in `self`.
+    let primary_pk = self.resolve_slot(&update.key_id, Some(now), Some(KeyRoles::ROOT))?;
+    let primary_digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &update.key_id, &update.body, &store_digest);
+    primary_pk.verify_strict(primary_digest.as_bytes(), &update.signature, TRUST_STORE_UPDATE_CONTEXT)?;
+
     let mut seen_keys = FxHashSet::with_capacity_and_hasher(sig_count, Default::default());
     let mut valid_old_roots = FxHashSet::with_capacity_and_hasher(sig_count, Default::default());
     let mut valid_new_roots = FxHashSet::with_capacity_and_hasher(sig_count + 1, Default::default());
-    let mut primary_err: Option<IntegrityError> = None;
+    seen_keys.insert(update.key_id);
+    valid_old_roots.insert(update.key_id);
+    if self.resolve_effective_root(inc, &update.key_id, now).is_ok() {
+      valid_new_roots.insert(update.key_id);
+    }
 
-    for (idx, (&key_id, signature)) in core::iter::once((&update.key_id, &update.signature)).chain(update.body.additional_signatures.iter().map(|s| (&s.key_id, &s.signature))).enumerate() {
-      if !seen_keys.insert(key_id) {
-        continue;
+    for sig in &update.body.additional_signatures {
+      if !seen_keys.insert(sig.key_id) {
+        return Err(IntegrityError::PolicyViolation(format!("duplicate trust store root signature for ML-DSA-65 key {}", sig.key_id)));
       }
-      let old_res = self.resolve_slot(&key_id, Some(now), Some(KeyRoles::ROOT));
-      let new_res = self.resolve_effective_root(inc, &key_id, now);
+      let old_res = self.resolve_slot(&sig.key_id, Some(now), Some(KeyRoles::ROOT));
+      let new_res = self.resolve_effective_root(inc, &sig.key_id, now);
       let Some(&pk) = old_res.as_ref().ok().or(new_res.as_ref().ok()) else {
-        if idx == 0 {
-          primary_err = old_res.err();
-        }
         continue;
       };
-      let digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &key_id, &update.body, &store_digest);
-      match pk.verify_strict(digest.as_bytes(), signature, TRUST_STORE_UPDATE_CONTEXT) {
-        Ok(()) => {
-          if old_res.is_ok() {
-            valid_old_roots.insert(key_id);
-          }
-          if new_res.is_ok() {
-            valid_new_roots.insert(key_id);
-          }
+      let digest = TrustStoreUpdate::signing_payload_with_digest(update.version, &sig.key_id, &update.body, &store_digest);
+      if pk.verify_strict(digest.as_bytes(), &sig.signature, TRUST_STORE_UPDATE_CONTEXT).is_ok() {
+        if old_res.is_ok() {
+          valid_old_roots.insert(sig.key_id);
         }
-        Err(err) => {
-          if idx == 0 {
-            primary_err = Some(err);
-          }
+        if new_res.is_ok() {
+          valid_new_roots.insert(sig.key_id);
         }
       }
     }
 
     if valid_old_roots.len() < self.root_threshold {
-      if self.root_threshold == 1
-        && update.body.additional_signatures.is_empty()
-        && let Some(err) = primary_err
-      {
-        return Err(err);
-      }
       return Err(IntegrityError::TrustStoreRootThresholdNotMet { version: update.body.version, threshold: self.root_threshold, valid_signatures: valid_old_roots.len() });
     }
 

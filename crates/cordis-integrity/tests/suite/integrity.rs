@@ -93,7 +93,7 @@ const EMPTY_DELEGATIONS: &[()] = &[];
 
 #[cfg(feature = "pqc")]
 fn build_store_wire(pk: &MlDsa65PublicKey, f: [&[u8]; 8]) -> Vec<u8> {
-  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()], &[0], &[0]])
+  concat(&[f[0], f[1], pk.as_bytes(), f[2], f[3], &[1], f[4], &[1], f[5], f[6], f[7], &[KeyRoles::ROOT.bits()], &[0], &[0], &[1]])
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
@@ -805,6 +805,7 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
     vec![KeyRoles::OPERATIONAL.bits(); 2],
     &empty_names,
     EMPTY_DELEGATIONS,
+    1u32,
   ))
   .unwrap();
   let dup_store = TrustStore::from_postcard(&dup_ok).unwrap();
@@ -818,12 +819,14 @@ fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
     vec![KeyRoles::OPERATIONAL.bits(); 2],
     &empty_names,
     EMPTY_DELEGATIONS,
+    1u32,
   ))
   .unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_disjoint), Err(IntegrityError::InvalidKey(_))));
 
   let valid_win =
-    encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()], &empty_names, EMPTY_DELEGATIONS)).unwrap();
+    encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))], 0u64, vec![KeyRoles::OPERATIONAL.bits()], &empty_names, EMPTY_DELEGATIONS, 1u32))
+      .unwrap();
   let mut corrupt_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
   corrupt_win.extend_from_slice(&[1u8, 0xFF]);
   let mismatched_win = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new(), 0u64, vec![KeyRoles::OPERATIONAL.bits()])).unwrap();
@@ -890,7 +893,7 @@ fn trust_store_version_persists_across_reload_and_supports_legacy_wire_formats()
   trailing.push(0x00);
   assert!(matches!(TrustStore::from_postcard(&trailing), Err(IntegrityError::Serialization(ref m)) if m.contains("trailing byte")));
 
-  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new(), EMPTY_DELEGATIONS)).unwrap();
+  let high_ver = encode_postcard(&(&pk_v, &rev_v, &win_v, 128u64, vec![KeyRoles::ROOT.bits()], Vec::<(Blake3Hash, String)>::new(), EMPTY_DELEGATIONS, 1u32)).unwrap();
   assert_eq!(TrustStore::from_postcard(&high_ver).unwrap().version(), 128);
   assert!(matches!(TrustStore::from_postcard(&high_ver[..high_ver.len() - 1]), Err(IntegrityError::Serialization(_))));
 
@@ -946,6 +949,7 @@ fn trust_store_extend_from_propagates_capacity_and_window_errors_without_mutatin
     vec![KeyRoles::OPERATIONAL.bits(); wire_keys.len()],
     Vec::<(Blake3Hash, String)>::new(),
     EMPTY_DELEGATIONS,
+    1u32,
   ))
   .unwrap();
   let mut key_base = TrustStore::new();
@@ -1620,16 +1624,17 @@ fn trust_store_and_update_reject_overlong_non_canonical_varints() {
   let update = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), 1, 10, store.clone()).unwrap();
   let u_wire = update.to_postcard().unwrap();
   assert_eq!(TrustStoreUpdate::from_postcard(&u_wire).unwrap(), update);
+  let store_v1_wire = update.body.store.to_postcard().unwrap();
   let sig_len = encode_postcard(&(ML_DSA_65_SIGNATURE_LEN as u64)).unwrap();
-  let bu = |ev: &[u8], bv: &[u8], exp: &[u8], sb: &[u8], sl: &[u8]| concat(&[ev, update.key_id.as_bytes(), bv, exp, sb, &[0], sl, update.signature.as_slice()]);
-  assert_eq!(bu(&[1], &[1], &[0x0A], &wire, &sig_len), u_wire);
-  let over_inner = b(&[1], &pk_len, &[0], &[1], &[1], &[0x80, 0], &[1]);
+  let bu = |ev: &[u8], bv: &[u8], exp: &[u8], sb: &[u8], sl: &[u8]| concat(&[ev, update.key_id.as_bytes(), bv, exp, sb, &[0], &[0], sl, update.signature.as_slice()]);
+  assert_eq!(bu(&[1], &[1], &[0x0A], &store_v1_wire, &sig_len), u_wire);
+  let over_inner = b(&[1], &pk_len, &[0], &[1], &[1], &[0x81, 0], &[1]);
   for bad in [
-    bu(&[0x81, 0], &[1], &[0x0A], &wire, &sig_len),
-    bu(&[1], &[0x81, 0], &[0x0A], &wire, &sig_len),
-    bu(&[1], &[1], &[0x8A, 0], &wire, &sig_len),
+    bu(&[0x81, 0], &[1], &[0x0A], &store_v1_wire, &sig_len),
+    bu(&[1], &[0x81, 0], &[0x0A], &store_v1_wire, &sig_len),
+    bu(&[1], &[1], &[0x8A, 0], &store_v1_wire, &sig_len),
     bu(&[1], &[1], &[0x0A], &over_inner, &sig_len),
-    bu(&[1], &[1], &[0x0A], &wire, &[0xED, 0x99, 0x00]),
+    bu(&[1], &[1], &[0x0A], &store_v1_wire, &[0xED, 0x99, 0x00]),
   ] {
     assert!(matches!(TrustStoreUpdate::from_postcard(&bad), Err(IntegrityError::Serialization(ref m)) if m.contains("non-canonical varint")));
   }
@@ -1891,6 +1896,7 @@ fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
     vec![KeyRoles::ROOT.bits()],
     Vec::<(Blake3Hash, String)>::new(),
     EMPTY_DELEGATIONS,
+    1u32,
   ))
   .unwrap();
   let forged = TrustStore::from_postcard(&forged_wire).unwrap();
@@ -1907,12 +1913,13 @@ fn trust_store_digest_and_signed_update_authenticate_embedded_store_version() {
     &encode_postcard(&update.body.expires_at).unwrap(),
     &forged_wire,
     &[0],
+    &[0],
     &encode_postcard(&update.signature).unwrap(),
   ]);
   let decoded = TrustStoreUpdate::from_postcard(&u_forged).unwrap();
   assert_eq!(decoded.body.store.version(), u64::MAX);
-  assert_eq!(base.verify_signed_update_at(&decoded, 250), Err(IntegrityError::VerificationFailed));
-  assert_eq!(base.apply_signed_update_at(&decoded, 250), Err(IntegrityError::VerificationFailed));
+  assert!(matches!(base.verify_signed_update_at(&decoded, 250), Err(IntegrityError::PolicyViolation(_))));
+  assert!(matches!(base.apply_signed_update_at(&decoded, 250), Err(IntegrityError::PolicyViolation(_))));
 }
 
 #[cfg(feature = "pqc")]
@@ -2926,10 +2933,10 @@ fn trust_store_signed_update_authenticates_and_preserves_signer_names() {
   assert_eq!(applied.signer_name(&w_id), Some("witness-auth.example/v1"));
 
   // Tampering signer_names (modifying or stripping) on the signed update fails signature verification.
-  let mut tampered_modified = target.clone();
+  let mut tampered_modified = update.body.store.clone();
   tampered_modified.set_signer_name(&w_id, "witness-spoofed.example/v1").unwrap();
-  let mut tampered_stripped = TrustStore::new();
-  tampered_stripped.insert_with_roles(root_kp.public_key().clone(), KeyRoles::ROOT).unwrap();
+  let mut tampered_stripped = update.body.store.clone();
+  tampered_stripped.remove(&w_id);
   tampered_stripped.insert_with_roles(w_kp.public_key().clone(), KeyRoles::WITNESS).unwrap();
 
   for tampered_store in [tampered_modified, tampered_stripped] {
@@ -2939,6 +2946,7 @@ fn trust_store_signed_update_authenticates_and_preserves_signer_names() {
       &encode_postcard(&update.body.version).unwrap(),
       &encode_postcard(&update.body.expires_at).unwrap(),
       &tampered_store.to_postcard().unwrap(),
+      &[0],
       &[0],
       &encode_postcard(&update.signature).unwrap(),
     ]);
@@ -3009,8 +3017,8 @@ fn trust_store_signer_names_malformed_wire_and_serde_rejected_fail_closed() {
   let windows = vec![(None::<u64>, None::<u64>); 2];
   let roles = vec![KeyRoles::WITNESS.bits(); 2];
 
-  let encode_with_names = |names: Vec<(Blake3Hash, String)>| encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS)).unwrap();
-  let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS)).unwrap();
+  let encode_with_names = |names: Vec<(Blake3Hash, String)>| encode_postcard(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS, 1u32)).unwrap();
+  let encode_json_with_names = |names: Vec<(Blake3Hash, String)>| serde_json::to_string(&(&keys, &revoked, &windows, 0u64, &roles, &names, EMPTY_DELEGATIONS, 1u32)).unwrap();
 
   // Duplicate key, out-of-order keys, orphan/unknown key, revoked key, empty/invalid signer names.
   let bad_cases: Vec<(Vec<(Blake3Hash, String)>, &str)> = vec![
@@ -3193,7 +3201,8 @@ fn trust_store_tuf_sequential_versions_reject_skip_replay_rollback_and_overflow(
   // Overflow when current store is at u64::MAX fails with TrustStoreVersionOverflow.
   let empty_names = Vec::<(Blake3Hash, String)>::new();
   let max_wire =
-    encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], &empty_names, EMPTY_DELEGATIONS)).unwrap();
+    encode_postcard(&(vec![root_kp.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(None::<u64>, None::<u64>)], u64::MAX, vec![KeyRoles::ROOT.bits()], &empty_names, EMPTY_DELEGATIONS, 1u32))
+      .unwrap();
   let mut max_store = TrustStore::from_postcard(&max_wire).unwrap();
   assert_eq!(max_store.version(), u64::MAX);
   let u_max = TrustStoreUpdate::sign_deterministic(root_kp.secret_key(), u64::MAX, 5_000, target).unwrap();
@@ -3454,7 +3463,7 @@ fn trust_store_sorted_storage_index_consistency_and_reference_digest() {
   let mut dup_revoked: Vec<_> = revoked_ids.iter().rev().copied().collect();
   dup_revoked.push(revoked_ids[0]);
   let signer_vec: Vec<_> = signer_map.iter().map(|(&id, n)| (id, n.clone())).collect();
-  let legacy_wire = encode_postcard(&(rev_keys, dup_revoked, rev_windows, store.version(), rev_roles, signer_vec, EMPTY_DELEGATIONS)).unwrap();
+  let legacy_wire = encode_postcard(&(rev_keys, dup_revoked, rev_windows, store.version(), rev_roles, signer_vec, EMPTY_DELEGATIONS, 1u32)).unwrap();
   let reloaded = TrustStore::from_postcard(&legacy_wire).unwrap();
   assert_eq!(reloaded, store);
   assert_eq!(reloaded.to_postcard().unwrap(), store.to_postcard().unwrap());
@@ -3855,7 +3864,7 @@ fn c2sp_vkey_roundtrip_validation_and_trust_store_helpers() {
   // Reject invalid signer names on format
   for bad_name in ["", "bad name", "bad+name", "bad\nname", "bad\tname"] {
     let err = log_kp.public_key().to_c2sp_vkey(bad_name, C2spKeyType::Checkpoint).unwrap_err();
-    assert!(matches!(err, IntegrityError::InvalidC2spFormat(_)), "expected InvalidC2spFormat for {bad_name:?}, got: {err}");
+    assert!(matches!(err, IntegrityError::Serialization(_)), "expected Serialization for {bad_name:?}, got: {err}");
   }
 
   let (v_name, rest) = log_vkey.split_once('+').unwrap();
@@ -4288,17 +4297,26 @@ fn trust_store_path_delegations_postcard_digest_signed_update_and_bounds() {
     ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["a/*".to_owned()], empty_prefixes.clone(), false),
     ("dup".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_b], vec!["b/*".to_owned()], empty_prefixes.clone(), false),
   ];
-  let dup_wire = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, &dup_dels)).unwrap();
+  let dup_wire = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, &dup_dels, 1u32)).unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_wire), Err(IntegrityError::Serialization(_))));
 
   let (hi, lo) = if id_a > id_b { (id_a, id_b) } else { (id_b, id_a) };
-  let unsorted_keys_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![hi, lo], vec!["a/*".to_owned()], empty_prefixes.clone(), false)]))
-      .unwrap();
+  let unsorted_keys_wire = encode_postcard(&(
+    &keys,
+    &empty_rev,
+    &wins,
+    0u64,
+    &roles,
+    &empty_names,
+    vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![hi, lo], vec!["a/*".to_owned()], empty_prefixes.clone(), false)],
+    1u32,
+  ))
+  .unwrap();
   assert!(matches!(TrustStore::from_postcard(&unsorted_keys_wire), Err(IntegrityError::Serialization(_))));
 
   let traversal_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("t".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["../x".to_owned()], empty_prefixes, false)])).unwrap();
+    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("t".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_a], vec!["../x".to_owned()], empty_prefixes, false)], 1u32))
+      .unwrap();
   assert!(matches!(TrustStore::from_postcard(&traversal_wire), Err(IntegrityError::PolicyViolation(_))));
 
   let prefix = encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names)).unwrap();
@@ -4377,9 +4395,17 @@ fn trust_store_path_delegation_rejects_root_role_via_api_and_postcard_wire() {
   let empty_names = Vec::<(Blake3Hash, String)>::new();
   let empty_prefixes = Vec::<String>::new();
   for forbidden_bits in [KeyRoles::ROOT.bits(), (KeyRoles::ROOT | KeyRoles::WASM_PLUGIN).bits(), KeyRoles::ALL.bits()] {
-    let wire =
-      encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("root-wire".to_owned(), forbidden_bits, vec![id_op], vec!["acme/*".to_owned()], empty_prefixes.clone(), false)]))
-        .unwrap();
+    let wire = encode_postcard(&(
+      &keys,
+      &empty_rev,
+      &wins,
+      0u64,
+      &roles,
+      &empty_names,
+      vec![("root-wire".to_owned(), forbidden_bits, vec![id_op], vec!["acme/*".to_owned()], empty_prefixes.clone(), false)],
+      1u32,
+    ))
+    .unwrap();
     assert!(matches!(TrustStore::from_postcard(&wire), Err(IntegrityError::PolicyViolation(_))));
   }
 }
@@ -4490,9 +4516,17 @@ fn trust_store_path_hash_prefixes_delegations_and_wire_codec() {
   let empty_names = Vec::<(Blake3Hash, String)>::new();
   let empty_pats = Vec::<String>::new();
 
-  let upper_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], empty_pats.clone(), vec!["AB".to_owned()], false)]))
-      .unwrap();
+  let upper_wire = encode_postcard(&(
+    &keys,
+    &empty_rev,
+    &wins,
+    0u64,
+    &roles,
+    &empty_names,
+    vec![("u".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], empty_pats.clone(), vec!["AB".to_owned()], false)],
+    1u32,
+  ))
+  .unwrap();
   assert!(matches!(TrustStore::from_postcard(&upper_wire), Err(IntegrityError::Serialization(_))));
 
   let unsorted_wire = encode_postcard(&(
@@ -4503,13 +4537,22 @@ fn trust_store_path_hash_prefixes_delegations_and_wire_codec() {
     &roles,
     &empty_names,
     vec![("s".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], empty_pats, vec!["ff".to_owned(), "00".to_owned()], false)],
+    1u32,
   ))
   .unwrap();
   assert!(matches!(TrustStore::from_postcard(&unsorted_wire), Err(IntegrityError::Serialization(_))));
 
-  let both_wire =
-    encode_postcard(&(&keys, &empty_rev, &wins, 0u64, &roles, &empty_names, vec![("b".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], vec!["a/*".to_owned()], vec!["00".to_owned()], false)]))
-      .unwrap();
+  let both_wire = encode_postcard(&(
+    &keys,
+    &empty_rev,
+    &wins,
+    0u64,
+    &roles,
+    &empty_names,
+    vec![("b".to_owned(), KeyRoles::WASM_PLUGIN.bits(), vec![id_bin], vec!["a/*".to_owned()], vec!["00".to_owned()], false)],
+    1u32,
+  ))
+  .unwrap();
   assert!(matches!(TrustStore::from_postcard(&both_wire), Err(IntegrityError::PolicyViolation(_))));
 }
 

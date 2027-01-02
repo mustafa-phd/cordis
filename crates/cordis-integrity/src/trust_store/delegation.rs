@@ -1,5 +1,6 @@
 use super::KeyRoles;
 use crate::error::{IntegrityError, check_bounded_str, check_limit};
+use crate::fxhash::FxHashMap;
 use crate::hash::Blake3Hash;
 use std::borrow::Cow;
 
@@ -169,7 +170,7 @@ pub(super) fn normalize_hash_prefix(raw: &str) -> Result<Cow<'_, str>, Integrity
 }
 
 /// O(log P) prefix match against strictly sorted canonical lowercase hex prefixes.
-fn hash_prefix_matches(prefixes: &[String], digest_hex: &str) -> bool {
+pub(super) fn hash_prefix_matches(prefixes: &[String], digest_hex: &str) -> bool {
   let idx = prefixes.partition_point(|p| p.as_str() <= digest_hex);
   if idx == 0 {
     return false;
@@ -254,7 +255,7 @@ pub(super) fn normalize_path_pattern(raw: &str) -> Result<Cow<'_, str>, Integrit
 
 /// Deterministic zero-regex matcher supporting exact paths, segment prefixes (`dir/`),
 /// single-segment `*` / `?` wildcards, and multi-segment `**` wildcards over UTF-8 target paths.
-fn pattern_matches(pattern: &str, text: &str) -> bool {
+pub(super) fn pattern_matches(pattern: &str, text: &str) -> bool {
   let has_wildcards = pattern.bytes().any(|b| b == b'*' || b == b'?');
   if !has_wildcards {
     return if pattern.ends_with('/') { text.starts_with(pattern) } else { text == pattern };
@@ -263,6 +264,202 @@ fn pattern_matches(pattern: &str, text: &str) -> bool {
     return wildcard_match(pattern, "") || text.match_indices('/').any(|(idx, _)| wildcard_match(pattern, &text[..=idx]));
   }
   wildcard_match(pattern, text)
+}
+
+/// Extracts the longest literal directory prefix (ending in `/`) before the first wildcard segment.
+fn literal_dir_prefix(pattern: &str) -> &str {
+  let mut last_slash_end = 0usize;
+  for (i, &b) in pattern.as_bytes().iter().enumerate() {
+    if b == b'*' || b == b'?' {
+      return &pattern[..last_slash_end];
+    }
+    if b == b'/' {
+      last_slash_end = i + 1;
+    }
+  }
+  pattern
+}
+
+/// Precompiled zero-regex delegation index for O(1) exact/prefix/hash-bin lookup and
+/// prefix-pruned wildcard evaluation with zero heap allocations during lookup.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DelegationIndex {
+  exact_paths: FxHashMap<String, Vec<u16>>,
+  dir_prefixes: FxHashMap<String, Vec<u16>>,
+  prefix_wildcards: FxHashMap<String, Vec<(u16, u16)>>,
+  root_wildcards: Vec<(u16, u16)>,
+  has_hash_prefixes: bool,
+  hash_nibble_buckets: [Vec<u16>; 16],
+  hash_byte_exact: FxHashMap<u8, Vec<u16>>,
+  hash_byte_long: FxHashMap<u8, Vec<u16>>,
+}
+
+#[inline(always)]
+fn set_rule_bit(bits: &mut [u64; 4], idx: u16) {
+  let i = idx as usize;
+  bits[i >> 6] |= 1u64 << (i & 63);
+}
+
+#[inline(always)]
+fn push_unique_u16(vec: &mut Vec<u16>, val: u16) {
+  if vec.last().copied() != Some(val) {
+    vec.push(val);
+  }
+}
+
+#[inline]
+fn parse_hex_nibble(b: u8) -> u8 {
+  match b {
+    b'0'..=b'9' => b - b'0',
+    b'a'..=b'f' => b - b'a' + 10,
+    _ => 0,
+  }
+}
+
+impl DelegationIndex {
+  pub(super) fn rebuild(&mut self, delegations: &[PathDelegation]) {
+    self.exact_paths.clear();
+    self.dir_prefixes.clear();
+    self.prefix_wildcards.clear();
+    self.root_wildcards.clear();
+    self.has_hash_prefixes = false;
+    for b in &mut self.hash_nibble_buckets {
+      b.clear();
+    }
+    self.hash_byte_exact.clear();
+    self.hash_byte_long.clear();
+
+    for (rule_idx, rule) in delegations.iter().enumerate() {
+      let r = rule_idx as u16;
+      if rule.uses_hash_prefixes() {
+        self.has_hash_prefixes = true;
+        for prefix in &rule.path_hash_prefixes {
+          let pb = prefix.as_bytes();
+          if pb.len() == 1 {
+            let nib = parse_hex_nibble(pb[0]) as usize;
+            push_unique_u16(&mut self.hash_nibble_buckets[nib], r);
+          } else if pb.len() >= 2 {
+            let byte = (parse_hex_nibble(pb[0]) << 4) | parse_hex_nibble(pb[1]);
+            if pb.len() == 2 {
+              push_unique_u16(self.hash_byte_exact.entry(byte).or_default(), r);
+            } else {
+              push_unique_u16(self.hash_byte_long.entry(byte).or_default(), r);
+            }
+          }
+        }
+        continue;
+      }
+      for (pat_idx, pat) in rule.path_patterns.iter().enumerate() {
+        let has_wild = pat.bytes().any(|b| b == b'*' || b == b'?');
+        if !has_wild {
+          if pat.ends_with('/') {
+            push_unique_u16(self.dir_prefixes.entry(pat.clone()).or_default(), r);
+          } else {
+            push_unique_u16(self.exact_paths.entry(pat.clone()).or_default(), r);
+          }
+        } else {
+          let pfx = literal_dir_prefix(pat);
+          if pfx.is_empty() {
+            self.root_wildcards.push((r, pat_idx as u16));
+          } else {
+            self.prefix_wildcards.entry(pfx.to_owned()).or_default().push((r, pat_idx as u16));
+          }
+        }
+      }
+    }
+  }
+
+  /// Returns a 256-bit mask of delegation indices (in `delegations`) matching `normalized_path`
+  /// whose `roles` overlap `role_mask`, with zero heap allocations.
+  pub(super) fn match_rules(&self, delegations: &[PathDelegation], normalized_path: &str, role_mask: u8) -> [u64; 4] {
+    let mut matched = [0u64; 4];
+
+    if let Some(rules) = self.exact_paths.get(normalized_path) {
+      for &r in rules {
+        if (delegations[r as usize].roles.bits() & role_mask) != 0 {
+          set_rule_bit(&mut matched, r);
+        }
+      }
+    }
+
+    let check_dir = !self.dir_prefixes.is_empty();
+    let check_pw = !self.prefix_wildcards.is_empty();
+    if check_dir || check_pw {
+      let bytes = normalized_path.as_bytes();
+      for (i, &b) in bytes.iter().enumerate() {
+        if b != b'/' {
+          continue;
+        }
+        let prefix = &normalized_path[..=i];
+        if check_dir && let Some(rules) = self.dir_prefixes.get(prefix) {
+          for &r in rules {
+            if (delegations[r as usize].roles.bits() & role_mask) != 0 {
+              set_rule_bit(&mut matched, r);
+            }
+          }
+        }
+        if check_pw && let Some(entries) = self.prefix_wildcards.get(prefix) {
+          for &(r, pat_idx) in entries {
+            let ri = r as usize;
+            if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
+              continue;
+            }
+            let rule = &delegations[ri];
+            if (rule.roles.bits() & role_mask) != 0 && pattern_matches(&rule.path_patterns[pat_idx as usize], normalized_path) {
+              set_rule_bit(&mut matched, r);
+            }
+          }
+        }
+      }
+    }
+
+    for &(r, pat_idx) in &self.root_wildcards {
+      let ri = r as usize;
+      if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
+        continue;
+      }
+      let rule = &delegations[ri];
+      if (rule.roles.bits() & role_mask) != 0 && pattern_matches(&rule.path_patterns[pat_idx as usize], normalized_path) {
+        set_rule_bit(&mut matched, r);
+      }
+    }
+
+    if self.has_hash_prefixes {
+      let digest = crate::hash::blake3_hash(normalized_path.as_bytes());
+      let b0 = digest.as_bytes()[0];
+      for &r in &self.hash_nibble_buckets[(b0 >> 4) as usize] {
+        if (delegations[r as usize].roles.bits() & role_mask) != 0 {
+          set_rule_bit(&mut matched, r);
+        }
+      }
+      if let Some(rules) = self.hash_byte_exact.get(&b0) {
+        for &r in rules {
+          if (delegations[r as usize].roles.bits() & role_mask) != 0 {
+            set_rule_bit(&mut matched, r);
+          }
+        }
+      }
+      if let Some(rules) = self.hash_byte_long.get(&b0) {
+        let mut hex_buf: Option<[u8; 64]> = None;
+        for &r in rules {
+          let ri = r as usize;
+          if (matched[ri >> 6] & (1u64 << (ri & 63))) != 0 {
+            continue;
+          }
+          let rule = &delegations[ri];
+          if (rule.roles.bits() & role_mask) == 0 {
+            continue;
+          }
+          let buf = hex_buf.get_or_insert_with(|| crate::codec::encode_hex_lower_stack::<32, 64>(digest.as_bytes()));
+          if hash_prefix_matches(&rule.path_hash_prefixes, core::str::from_utf8(buf).unwrap_or("")) {
+            set_rule_bit(&mut matched, r);
+          }
+        }
+      }
+    }
+
+    matched
+  }
 }
 
 /// Linear-time single-segment glob matching with `*` (zero or more UTF-8 chars) and `?` (one UTF-8 char).
@@ -306,45 +503,33 @@ fn segment_wildcard_match(pattern: &str, text: &str) -> bool {
   pi == pb.len()
 }
 
-/// Path-aware glob matching:
-/// - `*` matches zero or more non-`/` UTF-8 characters (never crosses `/`).
-/// - `?` matches one non-`/` UTF-8 scalar value.
-/// - `**` matches zero or more UTF-8 characters including `/` (`**/` also matches zero segments).
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-  if !pattern.contains("**") {
-    let mut p_segs = pattern.split('/');
-    let mut t_segs = text.split('/');
-    loop {
-      match (p_segs.next(), t_segs.next()) {
-        (Some(p), Some(t)) => {
-          if !segment_wildcard_match(p, t) {
-            return false;
-          }
-        }
-        (None, None) => return true,
-        _ => return false,
-      }
-    }
-  }
-
-  let text_chars: Vec<char> = text.chars().collect();
-  let n = text_chars.len();
-  let mut dp = vec![false; n + 1];
-  let mut next = vec![false; n + 1];
+/// Stack-allocated zero-heap globstar DP over slices of `Copy + Eq` tokens (ASCII bytes or UTF-8 chars).
+fn globstar_dp<T: Copy + Eq>(p_tokens: &[T], t_tokens: &[T], star: T, qmark: T, slash: T) -> bool {
+  let n = t_tokens.len();
+  let mut dp_stack = [false; PathDelegation::MAX_PATH_BYTES + 1];
+  let mut next_stack = [false; PathDelegation::MAX_PATH_BYTES + 1];
+  let mut dp_heap;
+  let mut next_heap;
+  let (dp, next): (&mut [bool], &mut [bool]) = if n <= PathDelegation::MAX_PATH_BYTES {
+    (&mut dp_stack[..=n], &mut next_stack[..=n])
+  } else {
+    dp_heap = vec![false; n + 1];
+    next_heap = vec![false; n + 1];
+    (&mut dp_heap, &mut next_heap)
+  };
   dp[0] = true;
 
-  let p_chars: Vec<char> = pattern.chars().collect();
   let mut pi = 0usize;
-  while pi < p_chars.len() {
+  while pi < p_tokens.len() {
     next.fill(false);
-    if p_chars[pi] == '*' {
+    if p_tokens[pi] == star {
       let start = pi;
-      while pi < p_chars.len() && p_chars[pi] == '*' {
+      while pi < p_tokens.len() && p_tokens[pi] == star {
         pi += 1;
       }
       if pi - start >= 2 {
-        let is_seg_start = start == 0 || p_chars[start - 1] == '/';
-        if is_seg_start && pi < p_chars.len() && p_chars[pi] == '/' {
+        let is_seg_start = start == 0 || p_tokens[start - 1] == slash;
+        if is_seg_start && pi < p_tokens.len() && p_tokens[pi] == slash {
           pi += 1;
           let mut active = false;
           for j in 0..=n {
@@ -352,7 +537,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
               next[j] = true;
               active = true;
             }
-            if active && j < n && text_chars[j] == '/' {
+            if active && j < n && t_tokens[j] == slash {
               next[j + 1] = true;
             }
           }
@@ -376,31 +561,77 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
           if active {
             next[j] = true;
           }
-          if j < n && text_chars[j] == '/' {
+          if j < n && t_tokens[j] == slash {
             active = false;
           }
         }
       }
-    } else if p_chars[pi] == '?' {
+    } else if p_tokens[pi] == qmark {
       pi += 1;
       for j in 0..n {
-        if dp[j] && text_chars[j] != '/' {
+        if dp[j] && t_tokens[j] != slash {
           next[j + 1] = true;
         }
       }
     } else {
-      let pc = p_chars[pi];
+      let pc = p_tokens[pi];
       pi += 1;
       for j in 0..n {
-        if dp[j] && text_chars[j] == pc {
+        if dp[j] && t_tokens[j] == pc {
           next[j + 1] = true;
         }
       }
     }
-    core::mem::swap(&mut dp, &mut next);
+    dp.copy_from_slice(next);
     if !dp.iter().any(|&b| b) {
       return false;
     }
   }
   dp[n]
+}
+
+/// Path-aware glob matching:
+/// - `*` matches zero or more non-`/` UTF-8 characters (never crosses `/`).
+/// - `?` matches one non-`/` UTF-8 scalar value.
+/// - `**` matches zero or more UTF-8 characters including `/` (`**/` also matches zero segments).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+  if !pattern.contains("**") {
+    let mut p_segs = pattern.split('/');
+    let mut t_segs = text.split('/');
+    loop {
+      match (p_segs.next(), t_segs.next()) {
+        (Some(p), Some(t)) => {
+          if !segment_wildcard_match(p, t) {
+            return false;
+          }
+        }
+        (None, None) => return true,
+        _ => return false,
+      }
+    }
+  }
+
+  if pattern.is_ascii() && text.is_ascii() {
+    return globstar_dp(pattern.as_bytes(), text.as_bytes(), b'*', b'?', b'/');
+  }
+
+  if pattern.len() <= PathDelegation::MAX_PATH_BYTES && text.len() <= PathDelegation::MAX_PATH_BYTES {
+    let mut p_buf = ['\0'; PathDelegation::MAX_PATH_BYTES];
+    let mut t_buf = ['\0'; PathDelegation::MAX_PATH_BYTES];
+    let mut pn = 0usize;
+    for c in pattern.chars() {
+      p_buf[pn] = c;
+      pn += 1;
+    }
+    let mut tn = 0usize;
+    for c in text.chars() {
+      t_buf[tn] = c;
+      tn += 1;
+    }
+    return globstar_dp(&p_buf[..pn], &t_buf[..tn], '*', '?', '/');
+  }
+
+  let p_chars: Vec<char> = pattern.chars().collect();
+  let t_chars: Vec<char> = text.chars().collect();
+  globstar_dp(&p_chars, &t_chars, '*', '?', '/')
 }

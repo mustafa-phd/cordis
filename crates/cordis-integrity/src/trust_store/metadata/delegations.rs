@@ -1,0 +1,363 @@
+use super::snapshot::VerifiedSnapshot;
+use super::targets::{SignedTargetsMeta, TargetEntry, TargetsMeta, VerifiedTargets};
+use super::{TUF_TARGETS_CONTEXT, TUF_TARGETS_ROLE};
+use crate::error::{IntegrityError, check_limit, check_strictly_sorted, ser_err};
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::hash::{Blake3Hash, StackBlake3Hasher};
+use crate::pqc::MlDsa65PublicKey;
+use crate::trust_store::TrustStore;
+use crate::trust_store::delegation::{PathDelegation, hash_prefix_matches, normalize_hash_prefix, normalize_path_pattern, pattern_matches, target_path_hash_hex, validate_delegation_name};
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 16;
+pub const MAX_DELEGATION_DEPTH: usize = 32;
+pub const DEFAULT_MAX_DELEGATIONS_VISITED: usize = 64;
+
+const RESERVED_DELEGATED_ROLES: [&str; 4] = ["root", "timestamp", "snapshot", TUF_TARGETS_ROLE];
+
+pub(super) fn validate_delegated_role_name(name: &str) -> Result<(), IntegrityError> {
+  validate_delegation_name(name)?;
+  if RESERVED_DELEGATED_ROLES.contains(&name) {
+    return Err(IntegrityError::PolicyViolation(format!("TUF delegated role name {name:?} is reserved")));
+  }
+  Ok(())
+}
+
+/// Single TUF 1.0 §4.3.2 delegated targets role entry inside [`TargetsDelegations`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedRole {
+  pub name: String,
+  pub key_ids: Vec<Blake3Hash>,
+  pub threshold: u32,
+  pub paths: Vec<String>,
+  pub path_hash_prefixes: Vec<String>,
+  pub terminating: bool,
+}
+
+impl DelegatedRole {
+  /// Creates and canonicalizes a path-pattern [`DelegatedRole`].
+  pub fn new(name: impl Into<String>, key_ids: Vec<Blake3Hash>, threshold: usize, paths: Vec<String>, terminating: bool) -> Result<Self, IntegrityError> {
+    let threshold_u32 = u32::try_from(threshold).map_err(|_| IntegrityError::PolicyViolation(format!("TUF delegated role threshold {threshold} exceeds u32")))?;
+    let mut role = Self { name: name.into(), key_ids, threshold: threshold_u32, paths, path_hash_prefixes: Vec::new(), terminating };
+    role.normalize_and_validate()?;
+    Ok(role)
+  }
+
+  /// Creates and canonicalizes a hash-prefix [`DelegatedRole`] (TUF 1.0 §4.3.2 hash bins).
+  pub fn new_hash_prefixes(name: impl Into<String>, key_ids: Vec<Blake3Hash>, threshold: usize, path_hash_prefixes: Vec<String>, terminating: bool) -> Result<Self, IntegrityError> {
+    let threshold_u32 = u32::try_from(threshold).map_err(|_| IntegrityError::PolicyViolation(format!("TUF delegated role threshold {threshold} exceeds u32")))?;
+    let mut role = Self { name: name.into(), key_ids, threshold: threshold_u32, paths: Vec::new(), path_hash_prefixes, terminating };
+    role.normalize_and_validate()?;
+    Ok(role)
+  }
+
+  fn validate_common(&self) -> Result<(), IntegrityError> {
+    validate_delegated_role_name(&self.name)?;
+    if self.key_ids.is_empty() {
+      return Err(IntegrityError::PolicyViolation(format!("TUF delegated role {:?} must specify at least one key_id", self.name)));
+    }
+    check_limit(self.key_ids.len(), PathDelegation::MAX_KEYS, "TUF delegated role keys")?;
+    let threshold = self.threshold as usize;
+    if threshold == 0 || threshold > SignedTargetsMeta::MAX_SIGNATURES || threshold > self.key_ids.len() {
+      return Err(IntegrityError::PolicyViolation(format!(
+        "TUF delegated role {:?} threshold {} must be within 1..={}",
+        self.name,
+        threshold,
+        self.key_ids.len().min(SignedTargetsMeta::MAX_SIGNATURES)
+      )));
+    }
+    let has_paths = !self.paths.is_empty();
+    let has_prefixes = !self.path_hash_prefixes.is_empty();
+    if has_paths == has_prefixes {
+      let msg = if has_paths {
+        format!("TUF delegated role {:?} cannot specify both paths and path_hash_prefixes", self.name)
+      } else {
+        format!("TUF delegated role {:?} must specify at least one path pattern or path_hash_prefix", self.name)
+      };
+      return Err(IntegrityError::PolicyViolation(msg));
+    }
+    check_limit(self.paths.len(), PathDelegation::MAX_PATTERNS, "TUF delegated role paths")?;
+    check_limit(self.path_hash_prefixes.len(), PathDelegation::MAX_HASH_PREFIXES, "TUF delegated role hash prefixes")
+  }
+
+  pub(super) fn normalize_and_validate(&mut self) -> Result<(), IntegrityError> {
+    self.key_ids.sort_unstable();
+    self.key_ids.dedup();
+    self.validate_common()?;
+    for pat in &mut self.paths {
+      if let Cow::Owned(norm) = normalize_path_pattern(pat)? {
+        *pat = norm;
+      }
+    }
+    if !self.path_hash_prefixes.is_empty() {
+      for pfx in &mut self.path_hash_prefixes {
+        if let Cow::Owned(norm) = normalize_hash_prefix(pfx)? {
+          *pfx = norm;
+        }
+      }
+      self.path_hash_prefixes.sort_unstable();
+      self.path_hash_prefixes.dedup();
+    }
+    Ok(())
+  }
+
+  pub(super) fn validate_canonical(&self) -> Result<(), IntegrityError> {
+    self.validate_common()?;
+    if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
+      return Err(ser_err(format!("TUF delegated role {:?} key_ids must be strictly sorted and unique", self.name)));
+    }
+    for pat in &self.paths {
+      if normalize_path_pattern(pat)?.as_ref() != pat.as_str() {
+        return Err(ser_err(format!("non-canonical TUF delegated role path pattern {pat:?}")));
+      }
+    }
+    for pfx in &self.path_hash_prefixes {
+      if normalize_hash_prefix(pfx)?.as_ref() != pfx.as_str() {
+        return Err(ser_err(format!("non-canonical TUF delegated role hash prefix {pfx:?}")));
+      }
+    }
+    if !self.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]) {
+      return Err(ser_err(format!("TUF delegated role {:?} path_hash_prefixes must be strictly sorted and unique", self.name)));
+    }
+    Ok(())
+  }
+
+  #[inline]
+  pub(super) fn matches_normalized(&self, normalized_path: &str, target_hash_hex: &mut Option<[u8; 64]>) -> bool {
+    if !self.path_hash_prefixes.is_empty() {
+      let buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(normalized_path));
+      hash_prefix_matches(&self.path_hash_prefixes, core::str::from_utf8(buf).unwrap_or(""))
+    } else {
+      self.paths.iter().any(|pat| pattern_matches(pat, normalized_path))
+    }
+  }
+
+  /// Stable fingerprint of this role's authorization policy (`name`, `threshold`, `key_ids`) used to
+  /// scope cached verifications so distinct parent delegations cannot confuse authorization.
+  pub(super) fn auth_fingerprint(&self, parent_keys: &[MlDsa65PublicKey]) -> Blake3Hash {
+    let mut h = StackBlake3Hasher::<256>::new();
+    h.update(b"cordis:integrity:tuf-delegation-auth:v1\0");
+    h.update_len_prefixed(self.name.as_bytes());
+    h.update(&self.threshold.to_le_bytes());
+    h.update(&(self.key_ids.len() as u64).to_le_bytes());
+    for id in &self.key_ids {
+      h.update(id.as_bytes());
+      if let Ok(idx) = parent_keys.binary_search_by_key(id, MlDsa65PublicKey::key_id) {
+        h.update(parent_keys[idx].as_bytes());
+      }
+    }
+    h.finalize()
+  }
+}
+
+/// TUF 1.0 §4.3.2 Targets-to-Targets delegations section embedded in [`TargetsMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetsDelegations {
+  pub keys: Vec<MlDsa65PublicKey>,
+  pub roles: Vec<DelegatedRole>,
+}
+
+impl TargetsDelegations {
+  pub const MAX_KEYS: usize = 256;
+  pub const MAX_ROLES: usize = 256;
+
+  /// Builds a canonical [`TargetsDelegations`], sorting `keys` by `key_id` and validating all
+  /// delegated roles and key references.
+  pub fn new(mut keys: Vec<MlDsa65PublicKey>, mut roles: Vec<DelegatedRole>) -> Result<Self, IntegrityError> {
+    check_limit(keys.len(), Self::MAX_KEYS, "TUF targets delegation keys")?;
+    check_limit(roles.len(), Self::MAX_ROLES, "TUF targets delegation roles")?;
+    keys.sort_by_key(MlDsa65PublicKey::key_id);
+    keys.dedup_by_key(|k| k.key_id());
+    for role in &mut roles {
+      role.normalize_and_validate()?;
+    }
+    let delegations = Self { keys, roles };
+    delegations.validate_canonical()?;
+    Ok(delegations)
+  }
+
+  /// Validates canonical key ordering, unique role names, and that every referenced `key_id` exists
+  /// in `self.keys`.
+  pub fn validate_canonical(&self) -> Result<(), IntegrityError> {
+    check_limit(self.keys.len(), Self::MAX_KEYS, "TUF targets delegation keys")?;
+    check_limit(self.roles.len(), Self::MAX_ROLES, "TUF targets delegation roles")?;
+    let mut prev_key: Option<Blake3Hash> = None;
+    for key in &self.keys {
+      check_strictly_sorted(&mut prev_key, key.key_id(), |kind, cur| format!("{kind} TUF targets delegation key {cur}"))?;
+    }
+    let mut seen_roles = FxHashSet::with_capacity_and_hasher(self.roles.len(), Default::default());
+    for role in &self.roles {
+      role.validate_canonical()?;
+      if !seen_roles.insert(role.name.as_str()) {
+        return Err(ser_err(format!("duplicate TUF delegated role {:?}", role.name)));
+      }
+      for key_id in &role.key_ids {
+        if self.keys.binary_search_by_key(key_id, MlDsa65PublicKey::key_id).is_err() {
+          return Err(IntegrityError::PolicyViolation(format!("TUF delegated role {:?} references unknown key {key_id}", role.name)));
+        }
+      }
+    }
+    Ok(())
+  }
+
+  pub(super) fn hash_into(&self, h: &mut StackBlake3Hasher<512>) {
+    h.update(&(self.keys.len() as u64).to_le_bytes());
+    for key in &self.keys {
+      h.update(key.key_id().as_bytes());
+    }
+    h.update(&(self.roles.len() as u64).to_le_bytes());
+    for role in &self.roles {
+      h.update_len_prefixed(role.name.as_bytes());
+      h.update(&role.threshold.to_le_bytes());
+      h.update(&[u8::from(role.terminating)]);
+      h.update(&(role.key_ids.len() as u64).to_le_bytes());
+      for id in &role.key_ids {
+        h.update(id.as_bytes());
+      }
+      h.update(&(role.paths.len() as u64).to_le_bytes());
+      for pat in &role.paths {
+        h.update_len_prefixed(pat.as_bytes());
+      }
+      h.update(&(role.path_hash_prefixes.len() as u64).to_le_bytes());
+      for pfx in &role.path_hash_prefixes {
+        h.update_len_prefixed(pfx.as_bytes());
+      }
+    }
+  }
+}
+
+/// Verifies a delegated TUF Targets role against `snapshot` and the parent's [`TargetsDelegations`]
+/// keys + threshold (without requiring Root rotations), while still honoring `store` revocations.
+pub(super) fn verify_delegated_role_at(
+  store: &TrustStore, snapshot: &VerifiedSnapshot, parent: &TargetsDelegations, role_spec: &DelegatedRole, targets_bytes: &[u8], now_unix_secs: u64,
+) -> Result<VerifiedTargets, IntegrityError> {
+  let threshold = role_spec.threshold as usize;
+  let (signed, targets_blake3) = snapshot.decode_and_check_targets(&role_spec.name, targets_bytes, now_unix_secs)?;
+  if signed.signatures.len() < threshold {
+    return Err(IntegrityError::TargetsThresholdNotMet { target_role: role_spec.name.clone(), threshold, valid_signatures: 0 });
+  }
+
+  let payload = TargetsMeta::signing_payload(signed.version, &signed.body);
+  let mut seen = FxHashSet::with_capacity_and_hasher(signed.signatures.len(), Default::default());
+  let mut signer_key_ids = Vec::with_capacity(signed.signatures.len().min(threshold));
+  let mut single_err: Option<IntegrityError> = None;
+
+  for sig in &signed.signatures {
+    if !seen.insert(sig.key_id) {
+      continue;
+    }
+    if store.is_revoked(&sig.key_id) {
+      if single_err.is_none() {
+        single_err = Some(IntegrityError::RevokedKey(sig.key_id));
+      }
+      continue;
+    }
+    if role_spec.key_ids.binary_search(&sig.key_id).is_err() {
+      if single_err.is_none() {
+        single_err = Some(IntegrityError::UntrustedKey(sig.key_id));
+      }
+      continue;
+    }
+    let Ok(idx) = parent.keys.binary_search_by_key(&sig.key_id, MlDsa65PublicKey::key_id) else {
+      if single_err.is_none() {
+        single_err = Some(IntegrityError::UntrustedKey(sig.key_id));
+      }
+      continue;
+    };
+    match parent.keys[idx].verify_strict(payload.as_bytes(), &sig.signature, TUF_TARGETS_CONTEXT) {
+      Ok(()) => signer_key_ids.push(sig.key_id),
+      Err(err) => {
+        if single_err.is_none() {
+          single_err = Some(err);
+        }
+      }
+    }
+  }
+
+  if signer_key_ids.len() < threshold {
+    if threshold == 1
+      && signed.signatures.len() == 1
+      && let Some(err) = single_err
+    {
+      return Err(err);
+    }
+    return Err(IntegrityError::TargetsThresholdNotMet { target_role: role_spec.name.clone(), threshold, valid_signatures: signer_key_ids.len() });
+  }
+
+  Ok(VerifiedTargets::from_verified(signed.body, signer_key_ids, targets_blake3))
+}
+
+pub(super) enum SearchOutcome {
+  Found(TargetEntry),
+  NotFound,
+  Terminated,
+}
+
+pub(super) struct DelegationSearchCtx<'a, 'b, F> {
+  pub(super) store: &'a TrustStore,
+  pub(super) snapshot: &'a VerifiedSnapshot,
+  pub(super) now_unix_secs: u64,
+  pub(super) max_depth: usize,
+  pub(super) max_roles_visited: usize,
+  pub(super) cache: &'b mut FxHashMap<(String, Blake3Hash), VerifiedTargets>,
+  pub(super) visited: FxHashSet<String>,
+  pub(super) target_hash_hex: Option<[u8; 64]>,
+  pub(super) fetch_role: F,
+}
+
+pub(super) fn resolve_target_dfs<B, F>(ctx: &mut DelegationSearchCtx<'_, '_, F>, current: &VerifiedTargets, normalized_path: &str, depth: usize) -> Result<SearchOutcome, IntegrityError>
+where
+  B: AsRef<[u8]>,
+  F: FnMut(&str) -> Result<Option<B>, IntegrityError>,
+{
+  if let Some(entry) = current.targets().get(normalized_path) {
+    return Ok(SearchOutcome::Found(entry.clone()));
+  }
+  let Some(delegations) = current.delegations() else {
+    return Ok(SearchOutcome::NotFound);
+  };
+
+  for role_spec in &delegations.roles {
+    if !role_spec.matches_normalized(normalized_path, &mut ctx.target_hash_hex) {
+      continue;
+    }
+    if ctx.visited.contains(role_spec.name.as_str()) {
+      continue;
+    }
+    if depth >= ctx.max_depth {
+      return Err(IntegrityError::LimitExceeded { kind: "TUF delegation depth", limit: ctx.max_depth, actual: depth.saturating_add(1) });
+    }
+    if ctx.visited.len() >= ctx.max_roles_visited {
+      return Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: ctx.max_roles_visited, actual: ctx.visited.len().saturating_add(1) });
+    }
+    ctx.visited.insert(role_spec.name.clone());
+
+    let cache_key = (role_spec.name.clone(), role_spec.auth_fingerprint(&delegations.keys));
+    let verified_child = if let Some(cached) = ctx.cache.get(&cache_key) {
+      cached.clone()
+    } else {
+      let Some(raw_bytes) = (ctx.fetch_role)(&role_spec.name)? else {
+        if role_spec.terminating {
+          return Ok(SearchOutcome::Terminated);
+        }
+        continue;
+      };
+      let verified = verify_delegated_role_at(ctx.store, ctx.snapshot, delegations, role_spec, raw_bytes.as_ref(), ctx.now_unix_secs)?;
+      ctx.cache.insert(cache_key, verified.clone());
+      verified
+    };
+
+    match resolve_target_dfs(ctx, &verified_child, normalized_path, depth + 1)? {
+      SearchOutcome::Found(entry) => return Ok(SearchOutcome::Found(entry)),
+      SearchOutcome::Terminated => return Ok(SearchOutcome::Terminated),
+      SearchOutcome::NotFound => {
+        if role_spec.terminating {
+          return Ok(SearchOutcome::Terminated);
+        }
+      }
+    }
+  }
+
+  Ok(SearchOutcome::NotFound)
+}
