@@ -2715,7 +2715,7 @@ async fn bootstrap_validation_and_injection_across_sync_async_stream_and_service
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_headers() {
-  use crate::{extract_csp_nonce, inject_bytes, inject_stream, start_server_with_templates};
+  use crate::{extract_csp_nonce, inject_bytes, start_server_with_templates};
   use cordis_ssr::h;
   use cordis_template::{mount_template_route, mount_template_stream_route};
 
@@ -2755,8 +2755,17 @@ async fn mounted_http_routes_validate_bootstrap_and_emit_scripts_and_link_header
   assert_valid_response("buf-static", st_b, &hdr_b, &body_b);
   assert_eq!(body_b.matches(r#"type="module" src="/mod.mjs""#).count(), 1);
 
-  let (st_s, hdr_s, body_s) = inject_stream(&server, "/stream-static").await;
-  assert_valid_response("stream-static", st_s, &hdr_s, &body_s);
+  let resp_s = server.inject(crate::get_req("/stream-static")).await;
+  let body_s = crate::drain_finalized_body(resp_s.body, "/stream-static").await;
+  assert_eq!(resp_s.status, 200, "stream-static status");
+  let nonce_s = extract_csp_nonce(resp_s.headers.get("content-security-policy").expect("CSP header"));
+  assert_eq!(body_s.matches(&format!(r#"<script nonce="{nonce_s}">window.__BOOT__=1;</script>"#)).count(), 1);
+  assert!(body_s.contains(&format!(r#"<script nonce="{nonce_s}" src="/app.js" async></script>"#)));
+  assert!(body_s.contains(&format!(r#"<script nonce="{nonce_s}" type="module" src="/mod.mjs" async></script>"#)));
+  assert!(body_s.ends_with("</body></html>"));
+  let eh_links: Vec<&str> = resp_s.early_hints.iter().flat_map(|h| h.get_all("link")).collect();
+  assert_eq!(eh_links, vec!["</app.js>; rel=preload; as=script", "</mod.mjs>; rel=modulepreload"], "stream-static expected 103 Early Hints Link headers");
+  assert!(resp_s.headers.get_all("link").is_empty(), "stream-static must not duplicate Link headers already sent in 103 Early Hints");
 
   // 1-slot buffered route (exercises resolve_async_segments 1-slot fast path guard).
   svc.register_async_slot("s", || async { Ok("<span>slot</span>".into()) });
@@ -5589,8 +5598,19 @@ async fn unified_template_ssr_headers_parity_and_sanitization_across_all_four_pa
   assert_parity("inline", st_i, &h_i, &b_i);
   let (st_b, h_b, b_b) = inject_bytes(&server, "/p-sync").await;
   assert_parity("sync-buffered", st_b, &h_b, &b_b);
-  let (st_s, h_s, b_s) = inject_stream(&server, "/p-stream").await;
-  assert_parity("streaming", st_s, &h_s, &b_s);
+  let resp_s = server.inject(crate::get_req("/p-stream")).await;
+  let b_s = crate::drain_finalized_body(resp_s.body, "/p-stream").await;
+  assert_eq!(resp_s.status, 200, "streaming status");
+  assert_eq!(resp_s.headers.get("content-type"), Some("text/html; charset=utf-8"));
+  assert_eq!(resp_s.headers.get("x-content-type-options"), Some("nosniff"));
+  assert_eq!(resp_s.headers.get("cache-control"), Some("no-store"));
+  let csp_s = resp_s.headers.get("content-security-policy").expect("CSP header");
+  let nonce_s = extract_csp_nonce(csp_s);
+  assert_eq!(csp_s, format!("script-src 'nonce-{nonce_s}' 'strict-dynamic'; style-src 'nonce-{nonce_s}' 'self'; object-src 'none'; base-uri 'none'"));
+  assert!(b_s.contains(&format!(r#"<script nonce="{nonce_s}" src="/app.js" async></script>"#)));
+  let eh_links_s: Vec<&str> = resp_s.early_hints.iter().flat_map(|h| h.get_all("link")).collect();
+  assert_eq!(eh_links_s, vec!["</app.js>; rel=preload; as=script", "</mod.mjs>; rel=modulepreload"], "streaming 103 Early Hints link headers");
+  assert!(resp_s.headers.get_all("link").is_empty(), "streaming must not duplicate Link headers in final response");
 
   // Activate RenderHead to exercise the async-buffered path (res.set_html_with_options).
   let mut head = RenderHead::new();
@@ -6131,4 +6151,180 @@ async fn incremental_max_output_bytes_enforced_in_loops_components_stream_and_fl
   }
   let raw_fits_escaped_overflows = svc_med.render("page.cordis", &props([("msg", "&".repeat(150).into())])).unwrap_err();
   assert!(matches!(raw_fits_escaped_overflows, TemplateError::Render(ref m) if m.contains("max_output_bytes (200)")), "got {raw_fits_escaped_overflows:?}");
+}
+
+#[test]
+fn flat_plan_componentless_and_attribute_props_parity_and_budgets() {
+  use crate::map;
+  use cordis_template::TemplateCompiler;
+  // 1. Component-less template with text, quoted attr, and unquoted attr props hits FlatPlan when warm.
+  let svc = TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts(), ..TemplateConfig::default() });
+  let tpl_src = r#"<div class="card {cls}" data-k={key} data-empty={empty}>{title}</div>"#;
+  svc.register_template("card.cordis", tpl_src).unwrap();
+  let compiled = TemplateCompiler::new().compile(tpl_src).unwrap();
+  let vm_ctx = RenderContext::new().with_options(no_nonce_opts());
+
+  let cases = [
+    props([("cls", "a\"b'c&d".into()), ("key", "x<y>&\"z".into()), ("empty", "".into()), ("title", "Hi <world> & \"all\"".into())]),
+    props([("cls", "".into()), ("key", "".into()), ("empty", "nonempty".into()), ("title", "".into())]),
+    // Missing/non-string props fall back cleanly to VM with identical output.
+    props([("cls", TemplateValue::Int(42)), ("title", TemplateValue::Null)]),
+    // Nested `props` key falls back cleanly to VM.
+    props([
+      ("cls", "top".into()),
+      ("key", "k1".into()),
+      ("empty", "".into()),
+      ("title", "t1".into()),
+      ("props", TemplateValue::Map(map([("cls", "nested".into()), ("key", "nk".into()), ("empty", "ne".into()), ("title", "nt".into())]))),
+    ]),
+  ];
+  // Warm twice so ResolvedEntry::resolved_plan builds FlatPlan for this component-less template.
+  for _ in 0..3 {
+    for p in &cases {
+      let expected = cordis_template::render_to_string(&compiled, p, &vm_ctx).unwrap();
+      assert_eq!(svc.render("card.cordis", p).unwrap().html, expected);
+    }
+  }
+
+  // 2. Child component with quoted/unquoted attribute props (Empty, SingleProp match/mismatch, SingleStatic match/mismatch).
+  register_templates(
+    &svc,
+    &[
+      "badge.cordis", r#"<span class="b {props.cls}" data-v={props.val}>{props.label}</span>"#, "wrap.cordis",
+      "---\nimport Badge from './badge.cordis';\n---\n<div><Badge /><Badge cls={c} /><Badge val={v} /><Badge cls='a&b\"c' /><Badge val=\"x'y\" /><Badge val=\"\" /></div>",
+    ],
+  );
+  let wp = props([("c", "hi\"there".into()), ("v", "1&2<3".into())]);
+  let first = svc.render("wrap.cordis", &wp).unwrap().html;
+  let warm1 = svc.render("wrap.cordis", &wp).unwrap().html;
+  let warm2 = svc.render("wrap.cordis", &wp).unwrap().html;
+  assert_eq!(first, warm1);
+  assert_eq!(first, warm2);
+  assert!(first.contains(r#"data-v="""#), "missing/empty unquoted attr must emit empty quoted attr: {first}");
+  assert!(first.contains(r#"data-v="1&amp;2&lt;3""#), "forwarded unquoted attr must be escaped and quoted: {first}");
+  assert!(first.contains(r#"data-v="x&#39;y""#), "static unquoted attr must be escaped and quoted: {first}");
+
+  // 3. Exact max_output_bytes enforcement on component-less FlatPlan with unquoted/quoted attr expansion.
+  let out_sample = svc.render("card.cordis", &cases[0]).unwrap().html;
+  let svc_exact = TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts().with_max_output_bytes(Some(out_sample.len())), ..TemplateConfig::default() });
+  svc_exact.register_template("card.cordis", tpl_src).unwrap();
+  for _ in 0..3 {
+    assert_eq!(svc_exact.render("card.cordis", &cases[0]).unwrap().html, out_sample);
+  }
+  let svc_short = TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts().with_max_output_bytes(Some(out_sample.len() - 1)), ..TemplateConfig::default() });
+  svc_short.register_template("card.cordis", tpl_src).unwrap();
+  // Warm with a shorter input first so FlatPlan is built, then test overflow on FlatPlan.
+  let short_p = props([("cls", "a".into()), ("key", "b".into()), ("empty", "".into()), ("title", "c".into())]);
+  for _ in 0..2 {
+    assert!(svc_short.render("card.cordis", &short_p).is_ok());
+  }
+  let err = svc_short.render("card.cordis", &cases[0]).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err:?}");
+}
+
+#[tokio::test]
+async fn cache_hash_delta_overflow_and_fifo_eviction() {
+  // 1. Over 64 distinct template reloads invalidate resolved.all cleanly without stale hash-to-path entries.
+  let svc = TemplateService::with_config(TemplateConfig { render_options: no_nonce_opts(), ..TemplateConfig::default() });
+  for i in 0..80 {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("<p>v0-{i}</p>")).unwrap();
+  }
+  let _ = svc.render_context().unwrap();
+  for i in 0..80 {
+    svc.register_template(format!("pages/p{i}.cordis"), &format!("<p>v1-{i}</p>")).unwrap();
+  }
+  let _ = svc.render_context().unwrap();
+  for i in 0..80 {
+    assert_eq!(svc.render(format!("pages/p{i}.cordis"), &HashMap::new()).unwrap().html, format!("<p>v1-{i}</p>"));
+  }
+
+  // 2. Scoped FifoMap eviction respects max_scoped_per_shard under churn and remains consistent.
+  let (app, scoped_svc) = start_template_service_with_config(TemplateConfig { max_scoped_per_shard: 2, render_options: no_nonce_opts(), ..TemplateConfig::default() }).await;
+  for i in 0..6 {
+    scoped_svc.register_template(format!("ns{i}/page.cordis"), &format!("<span>ns-{i}</span>")).unwrap();
+  }
+  for i in 0..6 {
+    let html = call_path(&scoped_service(&app, &format!("ns{i}")).1, "page.cordis").unwrap().html;
+    assert_eq!(html, format!("<span>ns-{i}</span>"));
+  }
+  assert!(scoped_svc.cache().read().unwrap().scoped_resolved_max_shard_len() <= 2);
+  app.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_stream_route_flushes_early_hints_before_async_render_and_inline_ignores_unreachable_host() {
+  use crate::{start_server_with_templates, start_tcp_server_with_templates, tcp_open_raw};
+  use cordis_server::FinalizedBody;
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+  use std::task::{Context as TaskContext, Poll, Waker};
+  use tokio::io::AsyncReadExt;
+
+  // 1. TCP test: HTTP 103 Early Hints arrives BEFORE the Notify-gated async slot completes,
+  //    and the final 200 OK response does not duplicate the Link headers.
+  let gate = Arc::new(tokio::sync::Notify::new());
+  let gate_slot = Arc::clone(&gate);
+  let cfg = TemplateConfig { render_options: RenderOptions::default().with_emit_link_headers(true).with_bootstrap_scripts(["/app.js"]).with_bootstrap_modules(["/mod.mjs"]), ..Default::default() };
+  let (tcp_ctx, tcp_srv, tcp_svc, addr) = start_tcp_server_with_templates(cfg).await;
+  tcp_svc.register_template("eh.cordis", "<!doctype html><html><head></head><body><slot name=\"slow\">loading</slot></body></html>").unwrap();
+  tcp_svc.register_async_slot("slow", move || {
+    let g = Arc::clone(&gate_slot);
+    async move {
+      g.notified().await;
+      Ok("<p>done</p>".into())
+    }
+  });
+  mount_template_stream_route(&tcp_ctx, "/eh-stream", "eh.cordis", |_| HashMap::new()).unwrap();
+
+  let mut stream = tcp_open_raw(&addr, "/eh-stream").await;
+  let mut wire = Vec::new();
+  let mut tmp = [0u8; 1024];
+  let early_block = tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let n = stream.read(&mut tmp).await.unwrap();
+      assert!(n > 0, "unexpected EOF before 103 Early Hints");
+      wire.extend_from_slice(&tmp[..n]);
+      let text = String::from_utf8_lossy(&wire);
+      if let Some(pos) = text.find("\r\n\r\n") {
+        break text[..pos + 4].to_owned();
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for 103 Early Hints before async slot release");
+  assert!(early_block.starts_with("HTTP/1.1 103 Early Hints\r\n"), "expected 103 Early Hints first, got: {early_block}");
+  assert!(early_block.contains("</app.js>; rel=preload; as=script"), "missing script preload in 103: {early_block}");
+  assert!(early_block.contains("</mod.mjs>; rel=modulepreload"), "missing modulepreload in 103: {early_block}");
+
+  // Release the async slot and verify final 200 OK arrives without duplicate Link headers.
+  gate.notify_one();
+  tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut wire)).await.unwrap().unwrap();
+  let full = String::from_utf8_lossy(&wire);
+  let rest = &full[early_block.len()..];
+  assert!(rest.starts_with("HTTP/1.1 200 OK\r\n"), "expected 200 OK after 103, got: {rest}");
+  let (final_head, final_body) = rest.split_once("\r\n\r\n").expect("final response header/body split");
+  assert!(!final_head.to_ascii_lowercase().contains("\r\nlink:"), "final 200 headers must not duplicate 103 Link headers: {final_head}");
+  assert!(final_body.contains("<p>done</p>"), "expected rendered async slot in body: {final_body}");
+  tokio::time::timeout(Duration::from_secs(5), tcp_srv.close()).await.unwrap();
+  tcp_ctx.fiber().dispose().await.unwrap();
+
+  // 2. is_inline_safe ignores unreachable components that invoke host functions.
+  let (ctx, server, svc) = start_server_with_templates(None).await;
+  svc.register_host_fn("secret_host", |_| Ok(TemplateValue::String("host".into())));
+  register_templates(
+    &svc,
+    &[
+      "unreachable_host.cordis", "<span>{secret_host()}</span>", "used_leaf.cordis", "<em>{props.v}</em>", "root.cordis",
+      "---\nimport Used from './used_leaf.cordis';\nimport Unused from './unreachable_host.cordis';\n---\n<div><Used v={msg} /></div>",
+    ],
+  );
+  let p = props([("msg", "fast".into())]);
+  assert_eq!(svc.render("root.cordis", &p).unwrap().html, "<div><em>fast</em></div>");
+  mount_template_route(&ctx, "/inline-ok", "root.cordis", move |_| p.clone()).unwrap();
+  let mut tcx = TaskContext::from_waker(Waker::noop());
+  let mut fut = Box::pin(server.inject(crate::get_req("/inline-ok")));
+  let Poll::Ready(resp) = fut.as_mut().poll(&mut tcx) else { panic!("expected sync inline fast path when host-calling component is unreachable") };
+  let FinalizedBody::Bytes(bytes) = resp.body else { panic!("expected bytes") };
+  assert_eq!((resp.status, std::str::from_utf8(&bytes).unwrap()), (200, "<div><em>fast</em></div>"));
+  ctx.fiber().dispose().await.unwrap();
 }

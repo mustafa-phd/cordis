@@ -229,16 +229,24 @@ fn push_i64_rem(n: i64, quote: bool, buf: &mut String, rem: &mut usize) -> bool 
 }
 
 #[inline(always)]
-fn push_escaped_rem<const ATTR: bool>(s: &str, buf: &mut String, rem: &mut usize) -> bool {
-  if s.len().saturating_mul(6) > *rem {
+fn push_escaped_rem<const ATTR: bool, const QUOTE: bool>(s: &str, buf: &mut String, rem: &mut usize) -> bool {
+  if s.len().saturating_mul(6).saturating_add(usize::from(QUOTE) * 2) > *rem {
     return false;
   }
-  if !s.is_empty() {
+  if QUOTE || !s.is_empty() {
     let before = buf.len();
-    if ATTR {
-      write_escaped_attr(s, buf);
-    } else {
-      write_escaped_text(s, buf);
+    if QUOTE {
+      buf.push('"');
+    }
+    if !s.is_empty() {
+      if ATTR {
+        write_escaped_attr(s, buf);
+      } else {
+        write_escaped_text(s, buf);
+      }
+    }
+    if QUOTE {
+      buf.push('"');
     }
     *rem -= buf.len() - before;
   }
@@ -273,18 +281,33 @@ fn eval_prop_field_text<'a>(props: super::super::Props<'a>, prop_schema: Option<
 }
 
 #[inline(always)]
-fn write_map_field_fast(m: &BTreeMap<String, TemplateValue>, field: &str, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut usize) -> bool {
-  match m.get(field) {
+fn write_map_val_fast(val: Option<&TemplateValue>, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut usize) -> bool {
+  match val {
     Some(TemplateValue::String(s)) => match ctx {
-      Some(EscapeContext::Text) => push_escaped_rem::<false>(s, buf, rem),
-      Some(EscapeContext::AttrQuoted) => push_escaped_rem::<true>(s, buf, rem),
-      Some(EscapeContext::UrlAttr) if is_fast_http_url(s) => push_escaped_rem::<true>(s, buf, rem),
+      Some(EscapeContext::Text) => push_escaped_rem::<false, false>(s, buf, rem),
+      Some(EscapeContext::AttrQuoted) => push_escaped_rem::<true, false>(s, buf, rem),
+      Some(EscapeContext::AttrUnquoted) => push_escaped_rem::<true, true>(s, buf, rem),
+      Some(EscapeContext::UrlAttr) if is_fast_http_url(s) => push_escaped_rem::<true, false>(s, buf, rem),
       _ => false,
     },
     Some(TemplateValue::Int(n)) => push_i64_rem(*n, ctx == Some(EscapeContext::AttrUnquoted), buf, rem),
-    None if ctx != Some(EscapeContext::AttrUnquoted) => true,
+    None | Some(TemplateValue::Null) => {
+      if ctx == Some(EscapeContext::AttrUnquoted) {
+        if *rem < 2 {
+          return false;
+        }
+        *rem -= 2;
+        buf.push_str("\"\"");
+      }
+      true
+    }
     _ => false,
   }
+}
+
+#[inline(always)]
+fn write_map_field_fast(m: &BTreeMap<String, TemplateValue>, field: &str, ctx: Option<EscapeContext>, buf: &mut String, rem: &mut usize) -> bool {
+  write_map_val_fast(m.get(field), ctx, buf, rem)
 }
 
 #[inline(always)]
@@ -293,8 +316,8 @@ fn write_add_int_fast(fast_int: Option<i64>, imm: i32, ctx: Option<EscapeContext
 }
 
 #[inline(always)]
-fn write_map_ternary_fast(m: &BTreeMap<String, TemplateValue>, field: &str, then_str: &str, else_str: &str, buf: &mut String, rem: &mut usize) -> bool {
-  let chosen = if m.get(field).is_some_and(TemplateValue::is_truthy) { then_str } else { else_str };
+fn write_ternary_val_fast(val: Option<&TemplateValue>, then_str: &str, else_str: &str, buf: &mut String, rem: &mut usize) -> bool {
+  let chosen = if val.is_some_and(TemplateValue::is_truthy) { then_str } else { else_str };
   if chosen.len() > *rem {
     return false;
   }
@@ -306,8 +329,13 @@ fn write_map_ternary_fast(m: &BTreeMap<String, TemplateValue>, field: &str, then
 }
 
 #[inline(always)]
+fn write_map_ternary_fast(m: &BTreeMap<String, TemplateValue>, field: &str, then_str: &str, else_str: &str, buf: &mut String, rem: &mut usize) -> bool {
+  write_ternary_val_fast(m.get(field), then_str, else_str, buf, rem)
+}
+
+#[inline(always)]
 fn write_prop_field_fast(env: &EvalEnv<'_, '_>, prog: &ExecProgram, name_span: (u32, u32), check_props_key: bool, buf: &mut String, rem: &mut usize) -> bool {
-  eval_prop_field_text(env.props, env.prop_schema, prog.pool_str(name_span), check_props_key).is_some_and(|s| push_escaped_rem::<false>(s, buf, rem))
+  eval_prop_field_text(env.props, env.prop_schema, prog.pool_str(name_span), check_props_key).is_some_and(|s| push_escaped_rem::<false, false>(s, buf, rem))
 }
 
 #[inline]
@@ -385,21 +413,77 @@ fn loop_straight_line_fallback<'a, 's>(
   res
 }
 
+const MAX_CACHED_FIELDS: usize = 16;
+
+#[derive(Clone, Copy)]
+enum ItemFieldSrc<'a> {
+  Direct(&'a str),
+  Load(&'a str, u8),
+  Cached(u8),
+}
+
 #[derive(Clone, Copy)]
 enum LoopFastOp<'a, 's> {
   Static(&'a str),
-  ItemFieldText(&'a str),
-  ItemFieldAttr(&'a str),
-  ItemFieldUrl(&'a str),
-  ItemFieldOther(&'a str, Option<EscapeContext>),
+  ItemField(ItemFieldSrc<'a>, Option<EscapeContext>),
   OuterField(&'s BTreeMap<String, TemplateValue>, &'a str, Option<EscapeContext>),
   IdxAddInt(i64, bool),
   ItemAddInt(i64, bool),
   OuterAddInt(i64, bool),
-  ItemTernary(&'a str, &'a str, &'a str),
+  ItemTernary(ItemFieldSrc<'a>, &'a str, &'a str),
   OuterTernary(&'s BTreeMap<String, TemplateValue>, &'a str, &'a str, &'a str),
   PropText(&'a str),
   Fallback,
+}
+
+impl<'a, 's> LoopFastOp<'a, 's> {
+  #[inline(always)]
+  fn item_field_src_mut(&mut self) -> Option<&mut ItemFieldSrc<'a>> {
+    match self {
+      Self::ItemField(src, _) | Self::ItemTernary(src, _, _) => Some(src),
+      _ => None,
+    }
+  }
+}
+
+fn assign_repeated_field_slots(fast_ops: &mut [LoopFastOp<'_, '_>]) {
+  let mut next_slot = 0u8;
+  for i in 0..fast_ops.len() {
+    if usize::from(next_slot) >= MAX_CACHED_FIELDS {
+      break;
+    }
+    let Some(ItemFieldSrc::Direct(field)) = fast_ops[i].item_field_src_mut().copied() else {
+      continue;
+    };
+    let mut matched = false;
+    for op in &mut fast_ops[i + 1..] {
+      if let Some(src) = op.item_field_src_mut()
+        && matches!(*src, ItemFieldSrc::Direct(other) if other == field)
+      {
+        *src = ItemFieldSrc::Cached(next_slot);
+        matched = true;
+      }
+    }
+    if matched {
+      if let Some(src) = fast_ops[i].item_field_src_mut() {
+        *src = ItemFieldSrc::Load(field, next_slot);
+      }
+      next_slot += 1;
+    }
+  }
+}
+
+#[inline(always)]
+fn resolve_item_field<'s>(src: ItemFieldSrc<'_>, m: &'s BTreeMap<String, TemplateValue>, cache: &mut [Option<&'s TemplateValue>; MAX_CACHED_FIELDS]) -> Option<&'s TemplateValue> {
+  match src {
+    ItemFieldSrc::Direct(field) => m.get(field),
+    ItemFieldSrc::Load(field, slot) => {
+      let v = m.get(field);
+      cache[usize::from(slot)] = v;
+      v
+    }
+    ItemFieldSrc::Cached(slot) => cache[usize::from(slot)],
+  }
 }
 
 #[inline(always)]
@@ -410,12 +494,7 @@ fn pre_resolve_loop_op<'a, 's>(op: ExecOp, item_slot: Option<u32>, idx_slot: Opt
     ExecOp::WriteLocalField { slot, field, ctx, .. } => {
       let field_str = prog.pool_str(field);
       if item_slot == Some(slot) {
-        match ctx {
-          Some(EscapeContext::Text) => LoopFastOp::ItemFieldText(field_str),
-          Some(EscapeContext::AttrQuoted) => LoopFastOp::ItemFieldAttr(field_str),
-          Some(EscapeContext::UrlAttr) => LoopFastOp::ItemFieldUrl(field_str),
-          _ => LoopFastOp::ItemFieldOther(field_str, ctx),
-        }
+        LoopFastOp::ItemField(ItemFieldSrc::Direct(field_str), ctx)
       } else if idx_slot == Some(slot) {
         LoopFastOp::Fallback
       } else if let SlotVal::Ref(TemplateValue::Map(m)) = slot_buf.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
@@ -443,7 +522,7 @@ fn pre_resolve_loop_op<'a, 's>(op: ExecOp, item_slot: Option<u32>, idx_slot: Opt
       }
       let (field, then_str, else_str) = (prog.pool_str(t.field), prog.pool_str(t.then_str), prog.pool_str(t.else_str));
       if item_slot == Some(t.slot) {
-        LoopFastOp::ItemTernary(field, then_str, else_str)
+        LoopFastOp::ItemTernary(ItemFieldSrc::Direct(field), then_str, else_str)
       } else if idx_slot == Some(t.slot) {
         LoopFastOp::Fallback
       } else if let SlotVal::Ref(TemplateValue::Map(m)) = slot_buf.get(t.slot as usize).copied().unwrap_or(SlotVal::Empty) {
@@ -486,6 +565,7 @@ fn exec_loop_fast_ops<'a, 's>(
   let mut start_rem = budget.alloc_remaining.min(budget.output_remaining);
   let mut rem = start_rem;
   let first_before = if slice.len() >= 16 { Some(buf.len()) } else { None };
+  let mut field_cache = [None::<&'s TemplateValue>; MAX_CACHED_FIELDS];
   for (iter_n, elem) in slice.iter().enumerate() {
     maybe_reserve_loop_buf(iter_n, first_before, slice.len(), rem, buf);
     let idx_val = (start_idx + iter_n) as i64;
@@ -498,44 +578,8 @@ fn exec_loop_fast_ops<'a, 's>(
           }
           true
         }
-        LoopFastOp::ItemFieldText(field) => {
-          if let Some(m) = elem_map {
-            match m.get(field) {
-              Some(TemplateValue::String(s)) => push_escaped_rem::<false>(s, buf, &mut rem),
-              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-              None => true,
-              _ => false,
-            }
-          } else {
-            false
-          }
-        }
-        LoopFastOp::ItemFieldAttr(field) => {
-          if let Some(m) = elem_map {
-            match m.get(field) {
-              Some(TemplateValue::String(s)) => push_escaped_rem::<true>(s, buf, &mut rem),
-              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-              None => true,
-              _ => false,
-            }
-          } else {
-            false
-          }
-        }
-        LoopFastOp::ItemFieldUrl(field) => {
-          if let Some(m) = elem_map {
-            match m.get(field) {
-              Some(TemplateValue::String(s)) if is_fast_http_url(s) => push_escaped_rem::<true>(s, buf, &mut rem),
-              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-              None => true,
-              _ => false,
-            }
-          } else {
-            false
-          }
-        }
-        LoopFastOp::ItemFieldOther(field, ctx) => match elem_map {
-          Some(m) => write_map_field_fast(m, field, ctx, buf, &mut rem),
+        LoopFastOp::ItemField(src, ctx) => match elem_map {
+          Some(m) => write_map_val_fast(resolve_item_field(src, m, &mut field_cache), ctx, buf, &mut rem),
           None => false,
         },
         LoopFastOp::OuterField(m, field, ctx) => write_map_field_fast(m, field, ctx, buf, &mut rem),
@@ -551,12 +595,12 @@ fn exec_loop_fast_ops<'a, 's>(
           _ => false,
         },
         LoopFastOp::OuterAddInt(sum, quote) => push_i64_rem(sum, quote, buf, &mut rem),
-        LoopFastOp::ItemTernary(field, then_str, else_str) => match elem_map {
-          Some(m) => write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem),
+        LoopFastOp::ItemTernary(src, then_str, else_str) => match elem_map {
+          Some(m) => write_ternary_val_fast(resolve_item_field(src, m, &mut field_cache), then_str, else_str, buf, &mut rem),
           None => false,
         },
         LoopFastOp::OuterTernary(m, field, then_str, else_str) => write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem),
-        LoopFastOp::PropText(s) => push_escaped_rem::<false>(s, buf, &mut rem),
+        LoopFastOp::PropText(s) => push_escaped_rem::<false, false>(s, buf, &mut rem),
         LoopFastOp::Fallback => false,
       };
       if !ok
@@ -591,7 +635,10 @@ fn exec_loop_fast_ops_heap<'a, 's>(
   ops: &[ExecOp], slice: &'s [TemplateValue], start_idx: usize, item_slot: Option<u32>, idx_slot: Option<u32>, slot_buf: &mut [SlotVal<'s>], base_env: &EvalEnv<'a, 's>, prog: &'a ExecProgram,
   hosts: HostLookup<'a>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool,
 ) -> Result<(), TemplateError> {
-  let heap_ops: Vec<LoopFastOp<'a, 's>> = ops.iter().map(|&op| pre_resolve_loop_op(op, item_slot, idx_slot, slot_buf, base_env, prog)).collect();
+  let mut heap_ops: Vec<LoopFastOp<'a, 's>> = ops.iter().map(|&op| pre_resolve_loop_op(op, item_slot, idx_slot, slot_buf, base_env, prog)).collect();
+  if item_slot.is_some() {
+    assign_repeated_field_slots(&mut heap_ops);
+  }
   exec_loop_fast_ops(ops, &heap_ops, slice, start_idx, item_slot, idx_slot, slot_buf, base_env, prog, hosts, budget, buf, tag_has_nonce)
 }
 
@@ -605,6 +652,9 @@ pub(super) fn exec_straight_line_loop<'a, 's>(
     let mut fast_ops = [LoopFastOp::Fallback; FAST_LOOP_OPS];
     for (dst, &op) in fast_ops.iter_mut().zip(ops) {
       *dst = pre_resolve_loop_op(op, item_slot, idx_slot, slot_buf, base_env, prog);
+    }
+    if item_slot.is_some() {
+      assign_repeated_field_slots(&mut fast_ops[..ops.len()]);
     }
     exec_loop_fast_ops(ops, &fast_ops[..ops.len()], slice, start_idx, item_slot, idx_slot, slot_buf, base_env, prog, hosts, budget, buf, tag_has_nonce)
   } else {

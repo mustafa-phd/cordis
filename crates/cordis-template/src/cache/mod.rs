@@ -399,8 +399,9 @@ impl TemplateCache {
           };
           (h, v)
         });
-        Arc::new(ResolvedGraph::new(Arc::clone(&prev.components), Arc::new(prev.scoped.patch_hashes(updates))))
+        prev.scoped.patch_hashes(updates).map(|scoped| Arc::new(ResolvedGraph::new(Arc::clone(&prev.components), Arc::new(scoped))))
       })
+      .flatten()
     });
     self.resolved.all.store(next);
   }

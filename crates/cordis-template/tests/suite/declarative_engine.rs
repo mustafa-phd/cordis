@@ -2872,3 +2872,57 @@ fn straight_line_loop_wide_body_gt32_parity_and_budgets() {
   let err_out = render_to_string(&straight_tpl, &p_flat, &tight_out).unwrap_err();
   assert!(matches!(err_out, TemplateError::Render(ref m) if m.contains("max_output_bytes")), "expected max_output_bytes error, got {err_out:?}");
 }
+
+#[test]
+fn straight_line_loop_unquoted_attrs_and_repeated_item_fields_parity() {
+  // Straight-line loop reading repeated item fields across unquoted attr, quoted attr, text, URL, and ternary.
+  let straight_src = concat!(
+    r#"<ul>{#each items as item}"#,
+    r#"<li class={item.active ? "on" : "off"} data-a={item.label} data-b={item.label} data-empty={item.empty} data-miss={item.missing} data-null={item.nil} title="t:{item.label}">"#,
+    r#"<a href={item.url} data-u={item.url}>{item.label}:{item.active ? "Y" : "N"}</a>"#, r#"</li>{/each}</ul>"#,
+  );
+  // Non-straight-line equivalent (same body with `{#if true}` wrapper to bypass straight-line loop fast path).
+  let non_straight_src = concat!(
+    r#"<ul>{#each items as item}{#if true}"#,
+    r#"<li class={item.active ? "on" : "off"} data-a={item.label} data-b={item.label} data-empty={item.empty} data-miss={item.missing} data-null={item.nil} title="t:{item.label}">"#,
+    r#"<a href={item.url} data-u={item.url}>{item.label}:{item.active ? "Y" : "N"}</a>"#, r#"</li>{/if}{/each}</ul>"#,
+  );
+  let straight_tpl = compile(straight_src);
+  let non_straight_tpl = compile(non_straight_src);
+
+  let items = vec![
+    TemplateValue::Map(map([
+      ("active", TemplateValue::Bool(true)),
+      ("label", TemplateValue::String("a\"b'c<d>&e".into())),
+      ("empty", TemplateValue::String(String::new())),
+      ("nil", TemplateValue::Null),
+      ("url", TemplateValue::String("https://example.com/a?x=1&y=2".into())),
+    ])),
+    TemplateValue::Map(map([
+      ("active", TemplateValue::Bool(false)),
+      ("label", TemplateValue::String("plain".into())),
+      ("empty", TemplateValue::String("non-empty".into())),
+      ("nil", TemplateValue::Int(7)),
+      ("url", TemplateValue::String("javascript:alert(1)".into())),
+    ])),
+    // Non-map element exercises fallback without reading stale cached fields from previous iteration.
+    TemplateValue::Null,
+    TemplateValue::Map(map([("active", TemplateValue::Bool(true)), ("label", TemplateValue::String("after-null".into())), ("url", TemplateValue::String("https://example.com/ok".into()))])),
+  ];
+  let p = props([("items", TemplateValue::List(items))]);
+  let ctx = RenderContext::new();
+  let got = render_to_string(&straight_tpl, &p, &ctx).unwrap();
+  let expected = render_to_string(&non_straight_tpl, &p, &ctx).unwrap();
+  assert_eq!(got, expected);
+  assert!(got.contains(r#"data-a="a&quot;b&#39;c&lt;d&gt;&amp;e""#));
+  assert!(got.contains(r#"data-empty="""#));
+  assert!(got.contains(r#"data-miss="""#));
+  assert!(got.contains(r#"data-null="""#));
+  assert!(got.contains(r#"href="about:blank""#));
+
+  // Tight max_output_bytes boundary check.
+  let tight_ok = ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(got.len())));
+  assert_eq!(render_to_string(&straight_tpl, &p, &tight_ok).unwrap(), got);
+  let tight_err = ctx.clone().with_options(no_nonce_opts().with_max_output_bytes(Some(got.len() - 1)));
+  assert!(matches!(render_to_string(&straight_tpl, &p, &tight_err), Err(TemplateError::Render(ref m)) if m.contains("max_output_bytes")));
+}
