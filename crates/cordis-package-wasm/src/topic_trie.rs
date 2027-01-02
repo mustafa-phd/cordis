@@ -90,7 +90,7 @@ impl<V> Default for TrieNode<V> {
   }
 }
 
-#[cfg(all(feature = "wasi-cloud", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "wasi-messaging", not(target_arch = "wasm32")))]
 impl<V> TrieNode<V> {
   #[inline]
   fn is_empty(&self) -> bool {
@@ -137,12 +137,12 @@ impl<V> TopicTrie<V> {
   }
 
   #[inline]
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(crate) fn get_exact(&self, topic: &str) -> Option<&V> {
     self.exact.get(topic)
   }
 
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(crate) fn get_pattern(&self, pattern: &str) -> Option<&V> {
     if !is_wildcard_topic_pattern(pattern) {
       return self.exact.get(pattern);
@@ -204,7 +204,7 @@ impl<V> TopicTrie<V> {
     node.value.get_or_insert_with(init)
   }
 
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(crate) fn mutate_and_prune(&mut self, pattern: &str, f: impl FnOnce(&mut V) -> bool) {
     if !is_wildcard_topic_pattern(pattern) {
       if let Some(val) = self.exact.get_mut(pattern)
@@ -226,7 +226,7 @@ impl<V> TopicTrie<V> {
     }
   }
 
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   fn remove_in_child(child: &mut TrieNode<V>, rest: Option<&str>, f: impl FnOnce(&mut V) -> bool) -> (bool, bool) {
     match rest {
       Some(next) => Self::remove_wildcard(child, next, f),
@@ -243,7 +243,7 @@ impl<V> TopicTrie<V> {
     }
   }
 
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   fn remove_wildcard(node: &mut TrieNode<V>, remaining: &str, f: impl FnOnce(&mut V) -> bool) -> (bool, bool) {
     let (seg, rest) = split_first_segment(remaining);
     let mut removed = false;
@@ -273,7 +273,7 @@ impl<V> TopicTrie<V> {
   }
 
   /// Zero-allocation lookup visiting all exact and wildcard entries matching concrete `topic`.
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(crate) fn for_each_match<'a>(&'a self, topic: &str, mut f: impl FnMut(&'a V)) {
     if let Some(val) = self.exact.get(topic) {
       f(val);
@@ -286,7 +286,7 @@ impl<V> TopicTrie<V> {
     }
   }
 
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   fn visit_wildcard<'a>(node: &'a TrieNode<V>, remaining: &str, f: &mut impl FnMut(&'a V)) {
     if let Some(ref gt_val) = node.gt {
       f(gt_val);

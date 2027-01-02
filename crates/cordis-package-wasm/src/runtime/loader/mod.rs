@@ -217,7 +217,7 @@ pub struct WasmPluginLoader {
   variables_store: Option<crate::stores::VariablesStore>,
   #[cfg(feature = "wasi-cloud")]
   blob_store: Option<crate::stores::BlobStore>,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   messaging_broker: Option<crate::stores::MessagingBroker>,
   #[cfg(feature = "wasi-cloud")]
   sql_store: Option<crate::stores::SqlStore>,
@@ -383,7 +383,7 @@ impl WasmPluginLoader {
       variables_store: None,
       #[cfg(feature = "wasi-cloud")]
       blob_store: None,
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(feature = "wasi-messaging")]
       messaging_broker: None,
       #[cfg(feature = "wasi-cloud")]
       sql_store: None,
@@ -534,7 +534,7 @@ impl WasmPluginLoader {
     with_variables_store(store: crate::stores::VariablesStore) => variables_store = Some(store);
     #[cfg(feature = "wasi-cloud")]
     with_blob_store(store: crate::stores::BlobStore) => blob_store = Some(store);
-    #[cfg(feature = "wasi-cloud")]
+    #[cfg(feature = "wasi-messaging")]
     with_messaging_broker(broker: crate::stores::MessagingBroker) => messaging_broker = Some(broker);
     #[cfg(feature = "wasi-cloud")]
     with_sql_store(store: crate::stores::SqlStore) => sql_store = Some(store);
@@ -561,7 +561,7 @@ impl WasmPluginLoader {
     #[cfg(feature = "wasi-cloud")] kv_store(&self) -> Option<&crate::stores::KvStore> => self.kv_store.as_ref();
     #[cfg(feature = "wasi-cloud")] variables_store(&self) -> Option<&crate::stores::VariablesStore> => self.variables_store.as_ref();
     #[cfg(feature = "wasi-cloud")] blob_store(&self) -> Option<&crate::stores::BlobStore> => self.blob_store.as_ref();
-    #[cfg(feature = "wasi-cloud")] messaging_broker(&self) -> Option<&crate::stores::MessagingBroker> => self.messaging_broker.as_ref();
+    #[cfg(feature = "wasi-messaging")] messaging_broker(&self) -> Option<&crate::stores::MessagingBroker> => self.messaging_broker.as_ref();
     #[cfg(feature = "wasi-cloud")] sql_store(&self) -> Option<&crate::stores::SqlStore> => self.sql_store.as_ref();
     #[cfg(feature = "wasi-cloud")] secrets_store(&self) -> Option<&crate::stores::SecretsStore> => self.secrets_store.as_ref();
     wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy.policy;

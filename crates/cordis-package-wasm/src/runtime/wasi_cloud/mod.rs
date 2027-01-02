@@ -14,8 +14,17 @@ use std::{
 use wasmtime::component::{Linker, Resource, WasmList, WasmStr};
 use wasmtime_wasi::ResourceTable;
 
+#[cfg(feature = "wasi-messaging")]
+#[allow(unreachable_pub)]
+pub use super::wasi_cloud_messaging::{WasiMessagingClient, WasiMessagingMessage};
 #[allow(unreachable_pub)]
 pub use kv::{WasiKvBucket, WasiKvCas};
+#[cfg(not(feature = "wasi-messaging"))]
+#[allow(unreachable_pub, dead_code)]
+pub struct WasiMessagingClient;
+#[cfg(not(feature = "wasi-messaging"))]
+#[allow(unreachable_pub, dead_code)]
+pub struct WasiMessagingMessage;
 
 wasmtime::component::bindgen!({
   path: "wit/wasi-cloud",
@@ -30,8 +39,8 @@ wasmtime::component::bindgen!({
     "wasi:blobstore/types@0.2.0-draft.outgoing-value": super::wasi_cloud_blob::WasiBlobOutgoingValue,
     "wasi:blobstore/container@0.2.0-draft.container": super::wasi_cloud_blob::WasiBlobContainer,
     "wasi:blobstore/container@0.2.0-draft.stream-object-names": super::wasi_cloud_blob::WasiBlobObjectNameStream,
-    "wasi:messaging/types@0.2.0-draft.client": super::wasi_cloud_messaging::WasiMessagingClient,
-    "wasi:messaging/types@0.2.0-draft.message": super::wasi_cloud_messaging::WasiMessagingMessage,
+    "wasi:messaging/types@0.2.0-draft.client": WasiMessagingClient,
+    "wasi:messaging/types@0.2.0-draft.message": WasiMessagingMessage,
     "cordis:sql/store@0.1.0.connection": super::wasi_cloud_sql::WasiSqlConnection,
     "cordis:sql/store@0.1.0.transaction": super::wasi_cloud_sql::WasiSqlTransaction,
     "wasmcloud:secrets/store@0.1.0-draft.secret": super::wasi_cloud_secrets::WasiSecretHandle,
@@ -40,6 +49,7 @@ wasmtime::component::bindgen!({
 });
 
 pub(super) use self::wasi::blobstore as blobstore_wit;
+#[cfg(feature = "wasi-messaging")]
 pub(super) use self::wasi::messaging as messaging_wit;
 pub(super) use self::wasmcloud::secrets as secrets_wit;
 
@@ -279,6 +289,7 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   }
   otel::add_otel_to_linker(linker)?;
   super::wasi_cloud_blob::add_to_linker(linker)?;
+  #[cfg(feature = "wasi-messaging")]
   super::wasi_cloud_messaging::add_to_linker(linker)?;
   super::wasi_cloud_sql::add_to_linker(linker)?;
   super::wasi_cloud_secrets::add_to_linker(linker)?;

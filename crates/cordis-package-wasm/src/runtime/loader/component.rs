@@ -189,7 +189,7 @@ impl WasmPluginLoader {
       variables_store: self.variables_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       blob_store: self.blob_store.clone(),
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(feature = "wasi-messaging")]
       messaging_broker: self.messaging_broker.clone(),
       #[cfg(feature = "wasi-cloud")]
       sql_store: self.sql_store.clone(),

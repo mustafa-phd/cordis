@@ -192,10 +192,10 @@ pub(super) struct DepCapabilityScope {
   service_cache_epoch: (u64, u64),
 }
 
-pub(super) struct DepScopeToken {
-  slot: usize,
-  prev_slot: Option<usize>,
-  saved: Option<DepCapabilityScope>,
+pub(super) enum DepScopeToken {
+  Noop,
+  Entered { slot: usize, prev_slot: Option<usize> },
+  SwappedFromStack { stack_idx: usize, prev_slot: Option<usize>, orig_owner: Option<usize> },
 }
 
 pub struct WasmStoreState {
@@ -212,6 +212,7 @@ pub struct WasmStoreState {
   pub(super) wasi_transient_resources: WasiTransientResourceTracker,
   pub(super) dep_instances: Vec<wasmtime::component::Instance>,
   dep_scopes: Vec<Option<DepCapabilityScope>>,
+  saved_dep_scopes: Vec<(Option<usize>, DepCapabilityScope)>,
   active_dep_slot: Option<usize>,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(super) host_heap_budget: HostHeapBudget,
@@ -229,7 +230,7 @@ pub struct WasmStoreState {
   pub(super) variables_store: Option<crate::stores::VariablesStore>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) blob_store: Option<crate::stores::BlobStore>,
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   pub(super) messaging_broker: Option<crate::stores::MessagingBroker>,
   #[cfg(feature = "wasi-cloud")]
   pub(super) sql_store: Option<crate::stores::SqlStore>,
@@ -382,6 +383,7 @@ impl WasmStoreState {
       wasi_transient_resources: WasiTransientResourceTracker::default(),
       dep_instances: Vec::new(),
       dep_scopes,
+      saved_dep_scopes: Vec::new(),
       active_dep_slot: None,
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
@@ -399,7 +401,7 @@ impl WasmStoreState {
       variables_store: spec.variables_store.clone(),
       #[cfg(feature = "wasi-cloud")]
       blob_store: spec.blob_store.clone(),
-      #[cfg(feature = "wasi-cloud")]
+      #[cfg(feature = "wasi-messaging")]
       messaging_broker: spec.messaging_broker.clone(),
       #[cfg(feature = "wasi-cloud")]
       sql_store: spec.sql_store.clone(),
@@ -470,25 +472,80 @@ impl WasmStoreState {
   pub(super) fn enter_dep_scope(&mut self, slot: usize) -> wasmtime::Result<DepScopeToken> {
     let prev_slot = self.active_dep_slot;
     if prev_slot == Some(slot) {
-      return Ok(DepScopeToken { slot, prev_slot, saved: None });
+      return Ok(DepScopeToken::Noop);
     }
     let Some(mut next_scope) = self.dep_scopes.get_mut(slot).and_then(Option::take) else {
       return Err(wasmtime::Error::msg(format!("composed dependency capability scope for slot {slot} is unavailable or re-entrant")));
     };
     self.swap_active_scope(&mut next_scope);
+    self.saved_dep_scopes.push((prev_slot, next_scope));
     self.active_dep_slot = Some(slot);
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
     self.push_lowering_scope();
-    Ok(DepScopeToken { slot, prev_slot, saved: Some(next_scope) })
+    Ok(DepScopeToken::Entered { slot, prev_slot })
   }
-  pub(super) fn exit_dep_scope(&mut self, mut token: DepScopeToken) {
-    if let Some(mut saved) = token.saved.take() {
+  pub(super) fn enter_dep_scope_for_drop(&mut self, slot: usize) -> wasmtime::Result<DepScopeToken> {
+    let prev_slot = self.active_dep_slot;
+    if prev_slot == Some(slot) {
+      return Ok(DepScopeToken::Noop);
+    }
+    if let Some(mut next_scope) = self.dep_scopes.get_mut(slot).and_then(Option::take) {
+      self.swap_active_scope(&mut next_scope);
+      self.saved_dep_scopes.push((prev_slot, next_scope));
+      self.active_dep_slot = Some(slot);
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-      self.pop_lowering_scope();
-      self.swap_active_scope(&mut saved);
-      self.active_dep_slot = token.prev_slot;
-      if let Some(slot_entry) = self.dep_scopes.get_mut(token.slot) {
-        *slot_entry = Some(saved);
+      self.push_lowering_scope();
+      return Ok(DepScopeToken::Entered { slot, prev_slot });
+    }
+    if let Some(stack_idx) = self.saved_dep_scopes.iter().rposition(|(owner, _)| *owner == Some(slot)) {
+      let mut temp = self.saved_dep_scopes.swap_remove(stack_idx);
+      let orig_owner = temp.0;
+      self.swap_active_scope(&mut temp.1);
+      temp.0 = prev_slot;
+      if stack_idx == self.saved_dep_scopes.len() {
+        self.saved_dep_scopes.push(temp);
+      } else {
+        self.saved_dep_scopes.push(temp);
+        let last = self.saved_dep_scopes.len() - 1;
+        self.saved_dep_scopes.swap(stack_idx, last);
+      }
+      self.active_dep_slot = Some(slot);
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      self.push_lowering_scope();
+      return Ok(DepScopeToken::SwappedFromStack { stack_idx, prev_slot, orig_owner });
+    }
+    Err(wasmtime::Error::msg(format!("composed dependency capability scope for slot {slot} is unavailable")))
+  }
+  pub(super) fn exit_dep_scope(&mut self, token: DepScopeToken) {
+    match token {
+      DepScopeToken::Noop => {}
+      DepScopeToken::Entered { slot, prev_slot } => {
+        #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+        self.pop_lowering_scope();
+        if let Some((_, mut saved)) = self.saved_dep_scopes.pop() {
+          self.swap_active_scope(&mut saved);
+          self.active_dep_slot = prev_slot;
+          if let Some(slot_entry) = self.dep_scopes.get_mut(slot) {
+            *slot_entry = Some(saved);
+          }
+        }
+      }
+      DepScopeToken::SwappedFromStack { stack_idx, prev_slot, orig_owner } => {
+        #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+        self.pop_lowering_scope();
+        if stack_idx < self.saved_dep_scopes.len() {
+          let mut temp = self.saved_dep_scopes.swap_remove(stack_idx);
+          self.swap_active_scope(&mut temp.1);
+          temp.0 = orig_owner;
+          if stack_idx == self.saved_dep_scopes.len() {
+            self.saved_dep_scopes.push(temp);
+          } else {
+            self.saved_dep_scopes.push(temp);
+            let last = self.saved_dep_scopes.len() - 1;
+            self.saved_dep_scopes.swap(stack_idx, last);
+          }
+          self.active_dep_slot = prev_slot;
+        }
       }
     }
   }

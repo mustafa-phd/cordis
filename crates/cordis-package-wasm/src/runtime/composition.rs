@@ -477,7 +477,7 @@ fn translate_val_resources(store: &mut wasmtime::StoreContextMut<'_, WasmStoreSt
 }
 
 async fn drop_composed_inner(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, handle: ComposedResourceHandle) -> wasmtime::Result<()> {
-  let tok = store.data_mut().enter_dep_scope(handle.owner_slot)?;
+  let tok = store.data_mut().enter_dep_scope_for_drop(handle.owner_slot)?;
   let res = handle.inner.resource_drop_async(&mut *store).await;
   store.data_mut().exit_dep_scope(tok);
   res
@@ -494,7 +494,7 @@ async fn drop_owned_resource_any(store: &mut wasmtime::StoreContextMut<'_, WasmS
       let _ = drop_composed_inner(store, handle).await;
     }
   } else if let Some(slot) = owner_slot {
-    if let Ok(tok) = store.data_mut().enter_dep_scope(slot) {
+    if let Ok(tok) = store.data_mut().enter_dep_scope_for_drop(slot) {
       let _ = res.resource_drop_async(&mut *store).await;
       store.data_mut().exit_dep_scope(tok);
     }
@@ -617,6 +617,7 @@ fn forward_dep_func(
           if let Err(err) = translate_val_resources(&mut store, val, &param_ty, slot, 0) {
             drop_translated_owned_params(&mut store, params, &translated, Some(slot)).await;
             store.data_mut().exit_dep_scope(scope_token);
+            drop_borrowed_val_resources(&mut store, params).await;
             return Err(err);
           }
         }
@@ -629,6 +630,9 @@ fn forward_dep_func(
         None => func.call_async(&mut store, params, results).await,
       };
       if let Err(err) = call_res {
+        if let Some(translated) = translated_opt.as_deref() {
+          drop_translated_owned_params(&mut store, params, translated, Some(slot)).await;
+        }
         store.data_mut().exit_dep_scope(scope_token);
         if has_param_resource {
           drop_borrowed_val_resources(&mut store, params).await;

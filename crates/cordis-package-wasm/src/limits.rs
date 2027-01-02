@@ -80,9 +80,9 @@ mod native {
     DEFAULT_MAX_GUEST_SPANS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_METRICS_PER_INVOCATION: u32 = 64; DEFAULT_MAX_GUEST_LOGS_PER_INVOCATION: u32 = 64;
     DEFAULT_MAX_SPAN_ATTRIBUTES: usize = 32; DEFAULT_MAX_SPAN_EVENTS: usize = 16; DEFAULT_MAX_METRIC_DATA_POINTS: usize = 16; DEFAULT_MAX_SPAN_STRING_BYTES: usize = 1_024;
   }
-  #[cfg(feature = "wasi-cloud")]
+  #[cfg(feature = "wasi-messaging")]
   const DEFAULT_MESSAGING_TIMEOUT_CAP_MS: u32 = crate::stores::DEFAULT_MAX_MESSAGING_REQUEST_TIMEOUT_MS;
-  #[cfg(not(feature = "wasi-cloud"))]
+  #[cfg(not(feature = "wasi-messaging"))]
   const DEFAULT_MESSAGING_TIMEOUT_CAP_MS: u32 = 30_000;
   struct ProfileTier {
     max_memory_bytes: usize,
