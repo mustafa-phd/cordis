@@ -1,7 +1,7 @@
 use super::{
   bus::{EventBus, FastEntryGate, OnceGuard},
   store::*,
-  trace::{TraceAcc, TraceOutput},
+  trace::{TraceAcc, TraceOutput, TraceSpan},
   types::*,
 };
 use crate::{
@@ -406,16 +406,16 @@ impl EventBus {
   #[cold]
   #[inline(never)]
   fn start_slow_fut<'a, In, Out, Pend>(
-    st: &mut FastFut<'a, In, Out, Box<Pend>>, ctx: &'a Context, inp: Option<In>, on_empty: &mut impl FnMut(Option<In>) -> Out, make_slow: &mut impl FnMut(&'a Context, In) -> BoxFuture<'a, Out>,
+    st: &mut FastFut<'a, In, Out, Box<Pend>>, ctx: &'a Context, inp: Option<In>, on_empty: fn(Option<In>) -> Out, make_slow: &mut impl FnMut(&'a Context, In) -> BoxFuture<'a, Out>,
     cx: &mut TaskContext<'_>,
   ) -> Poll<Out> {
     let Some(p) = inp else { return Poll::Ready(on_empty(None)) };
     *st = FastFut::Slow(make_slow(ctx, p));
     if let FastFut::Slow(f) = st { f.as_mut().poll(cx) } else { Poll::Pending }
   }
-  #[inline(always)]
+  #[inline]
   pub(super) fn drive_fast_fut<'a, E: EventKey, In: 'a, Out: 'a, Step: 'a, Pend: 'a>(
-    start: FastFutStart<'a, In>, mut on_empty: impl FnMut(Option<In>) -> Out + 'a,
+    start: FastFutStart<'a, In>, on_forbidden: fn(CoreError) -> Out, on_empty: fn(Option<In>) -> Out,
     mut try_fast: impl FnMut(&'a Context, &'a EventShard, &mut TaskContext<'_>, &Arc<HookSnap>, &mut Option<In>) -> Option<Result<Out, Box<Pend>>> + 'a,
     mut poll_step: impl FnMut(&mut Pend, &mut TaskContext<'_>) -> Poll<Step> + 'a, mut resume: impl FnMut(&'a Context, &'a EventShard, &mut Pend, Step, &mut TaskContext<'_>) -> Poll<Out> + 'a,
     mut make_slow: impl FnMut(&'a Context, In) -> BoxFuture<'a, Out> + 'a,
@@ -426,13 +426,16 @@ impl EventBus {
     let shard = bus.shard_hashed(nh);
     std::future::poll_fn(move |cx| match &mut st {
       FastFut::Start(slot) => {
+        if let Err(err) = ctx.check_can_emit::<E>() {
+          return Poll::Ready(on_forbidden(err));
+        }
         let mut inp = slot.take();
         let hit = bus.try_fast_snap::<E, _>(shard, nh, wild_sync_only, |snap| try_fast(ctx, shard, cx, snap, &mut inp).ok_or(())).ok();
         match hit {
           Some(None) => Poll::Ready(on_empty(inp)),
           Some(Some(Ok(done))) => Poll::Ready(done),
           Some(Some(Err(pm))) => (st = FastFut::Pending(pm), Poll::Pending).1,
-          None => Self::start_slow_fut(&mut st, ctx, inp, &mut on_empty, &mut make_slow, cx),
+          None => Self::start_slow_fut(&mut st, ctx, inp, on_empty, &mut make_slow, cx),
         }
       }
       FastFut::Pending(pm) => {
@@ -466,6 +469,7 @@ impl EventBus {
   pub(super) fn emit_mut_async_in_scope<'a, E: EventKey<Mode = MutAsyncMode>>(ctx: &'a Context, payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + 'a {
     Self::drive_fast_fut::<E, _, _, _, _>(
       FastFutStart { ctx, input: payload, wild_sync_only: Some(true) },
+      Err,
       |inp| inp.map_or_else(|| Err(CoreError::custom(format!("event \"{}\" payload missing", E::NAME))), |p| Ok((p, false))),
       |ctx, shard, cx, snap, inp| {
         let slice = snap.fast.as_ref()?.downcast_ref::<FastMutAsync<E::Payload>>()?;
@@ -518,6 +522,7 @@ impl EventBus {
   pub(super) fn emit_async_seq<'a, E: EventKey<Mode = AsyncMode>>(ctx: &'a Context, payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + 'a {
     Self::drive_fast_fut::<E, _, _, _, _>(
       FastFutStart { ctx, input: payload, wild_sync_only: Some(false) },
+      |e| Err(AggregateError::new(E::NAME, vec![e.to_string()])),
       |_| Ok(()),
       |ctx, shard, cx, snap, inp| {
         let fast = snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>()?;
@@ -614,6 +619,7 @@ impl EventBus {
     let limit = concurrency.max(1);
     Self::drive_fast_fut::<E, _, _, _, _>(
       FastFutStart { ctx, input: payload, wild_sync_only: Some(false) },
+      |e| Err(AggregateError::new(E::NAME, vec![e.to_string()])),
       |_| Ok(()),
       move |ctx, shard, cx, snap, inp| {
         let fast = snap.fast.as_ref()?.downcast_ref::<FastAsync<E::Payload>>()?;
@@ -708,6 +714,7 @@ impl EventBus {
     let limit = concurrency.max(1);
     Self::drive_fast_fut::<E, _, _, _, _>(
       FastFutStart { ctx, input: payload, wild_sync_only: Some(false) },
+      |e| Err(AggregateError::new(E::NAME, vec![e.to_string()])),
       |_| Ok(Vec::new()),
       move |ctx, shard, cx, snap, inp| {
         let fast = collect_fast::<E>(snap)?;

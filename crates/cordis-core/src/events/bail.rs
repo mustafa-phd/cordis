@@ -149,6 +149,43 @@ impl Context {
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
     run_bail_loop!(self, TRACED, E, R, entries, EventListenerKind::Sync, TypedSync<E::Payload, Option<R>>, payload, |f, _idx| catch_sync(E::NAME, || f(payload)))
   }
+  #[inline(always)]
+  pub(super) fn bail_fast<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: &E::Payload) -> Result<Option<R>, CoreError> {
+    self.check_can_emit::<E>()?;
+    SyncDepthGuard::with_tls_depth(
+      || {
+        let bus = &self.inner.root.events;
+        let nh = const { hash_str_const(E::NAME) };
+        let shard = bus.shard_hashed(nh);
+        match bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
+          Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
+        }) {
+          Ok(opt) => opt.unwrap_or(Ok(None)),
+          Err(()) => self.bail_slow::<E, R>(shard, payload),
+        }
+      },
+      || {
+        let bus = &self.inner.root.events;
+        if bus.trace_active.load(Ordering::Acquire) {
+          bus.record_trace(&self.inner.scope, self.fiber().ancestor_ids(), self.depth_limit_trace(E::NAME, EventListenerKind::Sync));
+        }
+        Err(CoreError::custom(SyncDepthGuard::depth_err(E::NAME)))
+      },
+    )
+  }
+  #[cold]
+  #[inline(never)]
+  fn bail_slow<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, shard: &EventShard, payload: &E::Payload) -> Result<Option<R>, CoreError> {
+    let bus = &self.inner.root.events;
+    if bus.is_traced() {
+      let pair =
+        shard.load_topic_snap(E::NAME).map_or_else(|| (Ok(None), Some((DispatchReport::empty(E::NAME), Vec::new(), Vec::new()))), |s| self.run_bail_sync_entries::<true, E, R>(&s.entries, payload));
+      return bus.finish_traced_opt(&self.inner.scope, self.fiber().ancestor_ids(), pair);
+    }
+    shard
+      .load_topic_snap(E::NAME)
+      .map_or(Ok(None), |s| Self::run_fast_bail_sync::<E, R>(shard, &s, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&s.entries, payload).0))
+  }
   pub(super) fn bail_inner<const TRACED: bool, E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(
     &self, payload: &E::Payload,
   ) -> (Result<Option<R>, CoreError>, Option<TraceOutput>) {
@@ -157,13 +194,6 @@ impl Context {
         let bus = &self.inner.root.events;
         let nh = const { hash_str_const(E::NAME) };
         let shard = bus.shard_hashed(nh);
-        if !TRACED
-          && let Ok(opt) = bus.try_fast_snap::<E, _>(shard, nh, None, |snap| {
-            Ok(Self::run_fast_bail_sync::<E, R>(shard, snap, &self.inner.scope, payload).unwrap_or_else(|| self.run_bail_sync_entries::<false, E, R>(&snap.entries, payload).0))
-          })
-        {
-          return (opt.unwrap_or(Ok(None)), None);
-        }
         shard.load_topic_snap(E::NAME).map_or_else(
           || (Ok(None), TRACED.then(|| (DispatchReport::empty(E::NAME), Vec::new(), Vec::new()))),
           |s| {
@@ -206,6 +236,7 @@ impl Context {
   ) -> impl Future<Output = Result<Option<R>, CoreError>> + 'a {
     EventBus::drive_fast_fut::<E, _, _, _, _>(
       super::async_dispatch::FastFutStart { ctx: self, input: payload, wild_sync_only: None },
+      Err,
       |_| Ok(None),
       |ctx, shard, cx, snap, inp| {
         let fast = snap.output_fast::<TypedAsync<E::Payload, Option<R>>>(EventListenerKind::Async)?;

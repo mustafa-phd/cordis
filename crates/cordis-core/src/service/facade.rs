@@ -67,6 +67,13 @@ macro_rules! impl_provide_factory {
   };
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvideMode {
+  Contender,
+  Strict,
+  IfAbsent,
+}
+
 impl Context {
   pub fn service_provider(&self, name: &str) -> Option<Fiber> {
     let reg = &self.inner.root.services;
@@ -121,6 +128,22 @@ impl Context {
   pub fn provide_with_visibility<S: Service>(&self, service: Arc<S>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
     self.provide_typed::<S>(SlotSource::Data(SlotData::Eager(service)), visibility)
   }
+  pub fn try_provide<S: Service>(&self, service: Arc<S>) -> Result<Option<Disposable>, CoreError> {
+    self.try_provide_with_visibility(service, ServiceVisibility::Public)
+  }
+  pub fn try_provide_private<S: Service>(&self, service: Arc<S>) -> Result<Option<Disposable>, CoreError> {
+    self.try_provide_with_visibility(service, ServiceVisibility::Private)
+  }
+  pub fn try_provide_with_visibility<S: Service>(&self, service: Arc<S>, visibility: ServiceVisibility) -> Result<Option<Disposable>, CoreError> {
+    self.provide_slot_inner(
+      Arc::from(S::NAME),
+      Some(TypeId::of::<S>()),
+      SlotSource::Data(SlotData::Eager(service)),
+      S::HAS_CHECK.then_some(typed_check::<S> as ValueCheckFn),
+      visibility,
+      ProvideMode::IfAbsent,
+    )
+  }
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
     self.provide_named_with_visibility(name, value, ServiceVisibility::Public)
   }
@@ -129,6 +152,15 @@ impl Context {
   }
   pub fn provide_named_with_visibility<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, visibility: ServiceVisibility) -> Result<Disposable, CoreError> {
     self.provide_slot(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, true, visibility)
+  }
+  pub fn try_provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Option<Disposable>, CoreError> {
+    self.try_provide_named_with_visibility(name, value, ServiceVisibility::Public)
+  }
+  pub fn try_provide_named_private<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Option<Disposable>, CoreError> {
+    self.try_provide_named_with_visibility(name, value, ServiceVisibility::Private)
+  }
+  pub fn try_provide_named_with_visibility<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>, visibility: ServiceVisibility) -> Result<Option<Disposable>, CoreError> {
+    self.provide_slot_inner(Arc::from(name.into()), None, SlotSource::Data(SlotData::Eager(value)), None, visibility, ProvideMode::IfAbsent)
   }
   fn override_inner(&self, name: Arc<str>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
     let fiber = self.fiber();
@@ -268,11 +300,26 @@ impl Context {
   fn provide_slot(
     &self, name: Arc<str>, typed_key: Option<TypeId>, src: SlotSource, check: Option<ValueCheckFn>, register_contender: bool, visibility: ServiceVisibility,
   ) -> Result<Disposable, CoreError> {
+    let mode = if register_contender { ProvideMode::Contender } else { ProvideMode::Strict };
+    match self.provide_slot_inner(name, typed_key, src, check, visibility, mode)? {
+      Some(disp) => Ok(disp),
+      None => Err(CoreError::custom("unexpected absent disposable on strict provide")),
+    }
+  }
+  fn provide_slot_inner(
+    &self, name: Arc<str>, typed_key: Option<TypeId>, src: SlotSource, check: Option<ValueCheckFn>, visibility: ServiceVisibility, mode: ProvideMode,
+  ) -> Result<Option<Disposable>, CoreError> {
     let (inner, realm, fiber) = (&self.inner.root.services, self.realm_id(&name), self.fiber());
     if let SlotSource::Data(SlotData::Alias { target, target_hash, target_realm }) = &src {
       inner.check_alias_cycle(&name, realm, target, *target_hash, *target_realm, Some(fiber.name()))?;
     }
     fiber.assert_running_generation(self.generation())?;
+    let name_hash = hash_str_const(&name);
+    let si = inner.shard_idx(name_hash, realm);
+    if mode == ProvideMode::IfAbsent && inner.by_name[si].load().get(&name, realm).and_then(|c| c.load_full()).is_some_and(|e| !(matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id()))
+    {
+      return Ok(None);
+    }
     let binding_id = NEXT_BINDING_ID.fetch_add(1, Ordering::Relaxed);
     let data = match src {
       SlotSource::Data(d) => d,
@@ -288,8 +335,7 @@ impl Context {
     if !fiber.is_root() {
       fiber.validate_provide(&name, realm)?;
     }
-    let name_hash = hash_str_const(&name);
-    let (si, binding) = (inner.shard_idx(name_hash, realm), ServiceBinding::new(binding_id, name_hash, Arc::clone(&name), self.clone(), realm, visibility, (data.clone(), typed_key, check)));
+    let binding = ServiceBinding::new(binding_id, name_hash, Arc::clone(&name), self.clone(), realm, visibility, (data.clone(), typed_key, check));
     let alias_info = match &data {
       SlotData::Alias { target, target_hash, target_realm } => Some((Arc::clone(target), *target_hash, *target_realm)),
       _ => None,
@@ -308,8 +354,11 @@ impl Context {
       let slot_entry = Arc::new(SlotEntry { provider_is_root: fiber.is_root(), visibility, data: pub_data, typed_key, check, binding: Arc::clone(&binding), provider: fiber.clone() });
       let (_w, guard) = (lock(&inner.shard_locks[si]), inner.by_name[si].load());
       if let Some(ex) = guard.get(&name, realm).and_then(|c| c.load_full()).filter(|e| !(matches!(e.data, SlotData::Reserved) && e.provider.id() == fiber.id())) {
+        if mode == ProvideMode::IfAbsent {
+          return Ok(None);
+        }
         let ex = &ex.binding;
-        let registered = register_contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id();
+        let registered = mode == ProvideMode::Contender && !fiber.is_root() && ex.ctx.fiber().id() != fiber.id();
         if registered {
           inner.register_contenders(fiber, [(&name, realm)]);
         }
@@ -339,7 +388,7 @@ impl Context {
     }
     fiber
       .attach_provider(self, Arc::clone(inner), Arc::clone(&binding), EffectLabel::Shared(name))
-      .map(|disp| (fiber.is_ready().then(|| inner.notify_service_change(self, &binding.name, realm, visibility)), disp).1)
+      .map(|disp| Some((fiber.is_ready().then(|| inner.notify_service_change(self, &binding.name, realm, visibility)), disp).1))
       .inspect_err(|_| rollback())
   }
 }

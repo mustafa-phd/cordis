@@ -582,14 +582,24 @@ pub(super) fn bump_even_version(atom: &AtomicU64, mask: u64, flag_mask: u64) {
     Some((v & flag_mask) | if next == 0 { 2 } else { next })
   });
 }
-fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>) {
+fn bump_shard_version(atom: &AtomicU64, set_nonempty: Option<bool>, set_has_snap: Option<bool>) {
   _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
     let next = (v & VERSION_MASK).wrapping_add(2) & VERSION_MASK;
-    let flags = match set_nonempty {
-      Some(true) => (v & ALL_FLAG_BITS) | SHARD_NONEMPTY_BIT,
-      Some(false) => v & ALL_FLAG_BITS,
-      None => v & (ALL_FLAG_BITS | SHARD_NONEMPTY_BIT),
-    };
+    let mut flags = v & (ALL_FLAG_BITS | SHARD_NONEMPTY_BIT | SHARD_HAS_SNAP_BIT);
+    if let Some(ne) = set_nonempty {
+      if ne {
+        flags |= SHARD_NONEMPTY_BIT;
+      } else {
+        flags &= !SHARD_NONEMPTY_BIT;
+      }
+    }
+    if let Some(hs) = set_has_snap {
+      if hs {
+        flags |= SHARD_HAS_SNAP_BIT;
+      } else {
+        flags &= !SHARD_HAS_SNAP_BIT;
+      }
+    }
     Some(flags | if next == 0 { 2 } else { next })
   });
 }
@@ -601,6 +611,7 @@ pub(super) struct EventShard {
   pub(super) version: AtomicU64,
   pub(super) dispose_epoch: AtomicU64,
   fast_table: ArcSwapOption<FastTable>,
+  pub(super) live_hooks: CachePadded<AtomicUsize>,
   snap: CachePadded<ArcSwap<ShardSnap>>,
   pub(super) pending_inserts: CachePadded<AtomicBool>,
   state: CachePadded<Mutex<ShardState>>,
@@ -612,6 +623,7 @@ impl EventShard {
       version: AtomicU64::new(0),
       dispose_epoch: AtomicU64::new(0),
       fast_table: ArcSwapOption::empty(),
+      live_hooks: CachePadded(AtomicUsize::new(0)),
       snap: CachePadded(ArcSwap::new(Arc::clone(&EMPTY_SHARD_SNAP))),
       pending_inserts: CachePadded(AtomicBool::new(false)),
       state: CachePadded(Mutex::new(ShardState { buckets: SingleOrMap::Empty, pending_keys: DirtyKeys::default(), has_snap: false })),
@@ -659,7 +671,12 @@ impl EventShard {
   }
   fn rebuild_topic_slot(&self, st: &ShardState, name: &str, slot: &TopicSlot) -> (Option<Arc<HookSnap>>, Option<Arc<HookSnap>>) {
     let next = match st.buckets.get(name) {
-      Some(b) if b.slot.as_deref().is_some_and(|s| std::ptr::eq(s, slot)) && !b.buckets.is_empty() => Some(Arc::new(build_hook_snap(b.topic, &b.buckets, &self.dispose_epoch))),
+      Some(b) if b.slot.as_deref().is_some_and(|s| std::ptr::eq(s, slot)) && !b.buckets.is_empty() => {
+        if (self.version.load(Ordering::Relaxed) & SHARD_HAS_SNAP_BIT) == 0 {
+          self.version.fetch_or(SHARD_HAS_SNAP_BIT, Ordering::SeqCst);
+        }
+        Some(Arc::new(build_hook_snap(b.topic, &b.buckets, &self.dispose_epoch)))
+      }
       _ => None,
     };
     let old = slot.snap.swap(next.clone());
@@ -732,21 +749,16 @@ impl EventShard {
     drop((old_fast, old_hooks));
   }
   impl_ctx_fwd!(priv:
-    bump_version() -> () => |s| bump_shard_version(&s.version, None);
+    bump_version() -> () => |s| bump_shard_version(&s.version, None, None);
     set_version_bit(bit: u64, active: bool) -> () => |s| if active { s.version.fetch_or(bit, Ordering::SeqCst); if bit == TRACE_ACTIVE_BIT { drop(s.clear_fast()); } } else { s.version.fetch_and(!bit, Ordering::SeqCst); };
   );
   #[cold]
   #[inline(never)]
-  fn flush_pending_for(&self, target: Option<&str>) -> Option<Arc<ShardSnap>> {
+  fn flush_pending(&self) -> Arc<ShardSnap> {
     let (out, old, old_fast) = {
       let mut st = lock(&self.state);
-      if let Some(name) = target
-        && st.buckets.get(name).is_none()
-      {
-        return None;
-      }
       if !self.pending_inserts.load(Ordering::Acquire) {
-        return Some(self.snap.load_full());
+        return self.snap.load_full();
       }
       let ShardState { buckets, pending_keys, has_snap } = &mut *st;
       let mut pending = Vec::new();
@@ -760,6 +772,9 @@ impl EventShard {
         let (next, next_fast) = match &*cur {
           ShardSnap::Empty | ShardSnap::Dirty | ShardSnap::Single(..) if pending.len() == 1 && buckets.len() == 1 => {
             if let Some(b) = buckets.get_mut(pending[0]) {
+              if (self.version.load(Ordering::Relaxed) & SHARD_HAS_SNAP_BIT) == 0 {
+                self.version.fetch_or(SHARD_HAS_SNAP_BIT, Ordering::SeqCst);
+              }
               let single = Arc::new(build_hook_snap(pending[0], &b.buckets, &self.dispose_epoch));
               (b.in_snap = true, b.slot = None, (Arc::new(ShardSnap::Single(Arc::clone(&single))), Some(single))).2
             } else {
@@ -794,7 +809,9 @@ impl EventShard {
           }
         };
         let (out, old, old_fast) = (Arc::clone(&next), self.snap.swap(next), self.publish_fast_single(next_fast));
-        (*has_snap = true, self.bump_version(), (out, Some(old), old_fast)).2
+        *has_snap = true;
+        bump_shard_version(&self.version, None, Some(true));
+        (out, Some(old), old_fast)
       } else {
         (self.snap.load_full(), None, (None, None))
       };
@@ -802,7 +819,7 @@ impl EventShard {
       (out, old, old_fast)
     };
     drop((old, old_fast));
-    Some(out)
+    out
   }
   #[cold]
   #[inline(never)]
@@ -821,8 +838,8 @@ impl EventShard {
   }
   #[inline]
   fn load_clean_snap(&self) -> Arc<ShardSnap> {
-    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending_for(None).unwrap_or_else(|| self.snap.load_full()) } else { self.snap.load_full() };
-    if matches!(&*snap, ShardSnap::Dirty) { self.flush_pending_for(None).unwrap_or(snap) } else { snap }
+    let snap = if self.pending_inserts.load(Ordering::Acquire) { self.flush_pending() } else { self.snap.load_full() };
+    if matches!(&*snap, ShardSnap::Dirty) { self.flush_pending() } else { snap }
   }
   #[inline]
   fn load_slot(&self, name: &str, slot: &TopicSlot) -> Option<Arc<HookSnap>> {
@@ -833,12 +850,7 @@ impl EventShard {
   }
   #[inline]
   pub(super) fn load_topic_snap(&self, name: &str) -> Option<Arc<HookSnap>> {
-    let snap = if self.pending_inserts.load(Ordering::Acquire) {
-      self.flush_pending_for(Some(name))?
-    } else {
-      let s = self.snap.load_full();
-      if matches!(&*s, ShardSnap::Dirty) { self.flush_pending_for(Some(name))? } else { s }
-    };
+    let snap = self.load_clean_snap();
     let slot = match &*snap {
       ShardSnap::Single(s) if EventBus::str_eq_fast(s.topic, name) => return (!s.entries.is_empty()).then(|| Arc::clone(s)),
       ShardSnap::Map(m) => m.get(name).cloned()?,
@@ -889,7 +901,7 @@ impl EventShard {
         _ = st.pending_keys.insert(name, ());
         self.pending_inserts.store(true, Ordering::Release);
         let old_fast = if st.buckets.len() == 1 {
-          bump_shard_version(&self.version, Some(true));
+          bump_shard_version(&self.version, Some(true), None);
           (None, None)
         } else {
           self.clear_fast()
@@ -933,7 +945,7 @@ impl EventShard {
         ctx.drops.0.extend(os);
         ctx.drops.2.extend(ot);
         ctx.drops.1.push(self.snap.swap(Arc::clone(&DIRTY_SHARD_SNAP)));
-        self.bump_version();
+        bump_shard_version(&self.version, None, Some(false));
       }
     }
     empty
@@ -949,7 +961,7 @@ impl EventShard {
         drops.2.extend(ot);
         st.has_snap = false;
       }
-      return bump_shard_version(&self.version, Some(false));
+      return bump_shard_version(&self.version, Some(false), Some(false));
     }
     if rem.is_empty() {
       return;
@@ -978,7 +990,7 @@ impl EventShard {
     let (os, ot) = self.publish_fast_single(next_fast);
     drops.0.extend(os);
     drops.2.extend(ot);
-    self.bump_version();
+    bump_shard_version(&self.version, None, Some(st.has_snap));
   }
   fn remove_with<R>(&self, f: impl FnOnce(&mut ShardState, &mut ShardDrops, &mut Vec<&'static str>) -> (R, bool)) -> R {
     let (res, drops) = {

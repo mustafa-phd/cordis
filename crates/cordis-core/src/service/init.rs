@@ -446,7 +446,7 @@ impl Drop for ScopeStore {
 }
 impl ScopeStore {
   pub(crate) fn new_child(owner_fiber: WeakFiber, parent: Option<Arc<ScopeStore>>, tag: Option<Arc<str>>) -> Arc<Self> {
-    let initial = if parent.as_deref().is_some_and(|p| !p.is_open()) { SCOPE_DISPOSED } else { SCOPE_OPEN };
+    let initial = if parent.as_deref().is_some_and(Self::is_disposed) { SCOPE_DISPOSED } else { SCOPE_OPEN };
     let has_tagged_ancestor = parent.as_deref().is_some_and(|p| p.tag.is_some() || p.has_tagged_ancestor);
     let tree_has_seeds = parent.as_deref().map_or_else(|| Arc::new(AtomicBool::new(false)), |p| Arc::clone(&p.tree_has_seeds));
     let parent_link = parent.as_ref().map(|p| if has_tagged_ancestor { ParentScope::Strong(Arc::clone(p)) } else { ParentScope::Weak(Arc::downgrade(p)) });
@@ -466,7 +466,7 @@ impl ScopeStore {
     {
       let p_inner = p.inner();
       let mut lc = lock(&p_inner.lifecycle);
-      if !p.is_open() {
+      if p.disposed.load(Ordering::SeqCst) == SCOPE_DISPOSED {
         child.disposed.store(SCOPE_DISPOSED, Ordering::SeqCst);
       } else {
         let key = lc.children.push_back(Arc::downgrade(&child));
@@ -666,9 +666,41 @@ impl ScopeStore {
       self.restore_lifecycle(inner, Vec::new(), pending, first_err);
       return Err(CoreError::AsyncDisposalRequired);
     }
+    loop {
+      let extra_children = {
+        let mut lc = lock(&inner.lifecycle);
+        let mut children = Vec::with_capacity(lc.children.len());
+        while let Some(w) = lc.children.pop_front() {
+          if let Some(child) = w.upgrade() {
+            child.parent_child_key.store(u64::MAX, Ordering::Release);
+            children.push(child);
+          }
+        }
+        if children.is_empty() {
+          self.disposed.store(SCOPE_DISPOSED, Ordering::SeqCst);
+          break;
+        }
+        children
+      };
+      if extra_children.iter().any(|c| !c.is_sync_disposable()) {
+        self.restore_lifecycle(inner, extra_children, Vec::new(), first_err);
+        return Err(CoreError::AsyncDisposalRequired);
+      }
+      let mut extra = extra_children;
+      while let Some(child) = extra.pop() {
+        match child.dispose_sync() {
+          Ok(()) => {}
+          Err(CoreError::AsyncDisposalRequired) => {
+            extra.push(child);
+            self.restore_lifecycle(inner, extra, Vec::new(), first_err);
+            return Err(CoreError::AsyncDisposalRequired);
+          }
+          Err(e) => first_err = first_err.or(Some(e)),
+        }
+      }
+    }
     write(&inner.instances).clear();
     write(&inner.seeded).values_mut().for_each(|m| m.values_mut().for_each(|v| *v = None));
-    self.disposed.store(SCOPE_DISPOSED, Ordering::SeqCst);
     Self::detach_owner_hook(inner);
     inner.checking_done.notify_waiters();
     first_err.map_or(Ok(()), Err)
@@ -687,6 +719,12 @@ impl ScopeStore {
     }
     let Some(inner) = self.state.get() else {
       self.finish_checking(SCOPE_DISPOSED);
+      if let Some(inner) = self.state.get() {
+        let (children, _, _) = Self::drain_lifecycle(inner);
+        for child in children.into_iter().rev() {
+          _ = child.dispose_sync();
+        }
+      }
       return Ok(());
     };
     let (mut children, drained, prior_err) = Self::drain_lifecycle(inner);

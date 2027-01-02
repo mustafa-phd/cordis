@@ -279,7 +279,7 @@ impl<E: EventKey<Mode = SyncMode>> SyncDispatch<E> for SyncModeDispatch {
         }
         FastSync::Two(pair) if !payload_needs_auth::<E::Payload>() => {
           let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
-          return Some(EventBus::run_fast_two(E::NAME, us, pair, |f| f.call(payload)));
+          return Some(EventBus::run_fast_two::<false, _, _>(E::NAME, us, pair, &mut (), |f, _| f.call(payload), |_| false));
         }
         FastSync::Many(slice) if !payload_needs_auth::<E::Payload>() => {
           return Some(EventBus::run_fast_sync_unscoped(E::NAME, snap.dispose_epoch, &snap.entries, &shard.dispose_epoch, slice, payload));
@@ -341,7 +341,9 @@ impl<E: EventKey<Mode = MutSyncMode>> SyncDispatch<E> for MutSyncModeDispatch {
         }
         FastSlice::Two(pair) => {
           let us = UnscopedSnap { ep: snap.dispose_epoch(), entries: &snap.entries, disp_ep: &shard.dispose_epoch };
-          return Some(EventBus::run_fast_two_mut(E::NAME, us, pair, &mut state).map(|()| usize::from(state.1.is_propagation_stopped())));
+          return Some(
+            EventBus::run_fast_two::<true, _, _>(E::NAME, us, pair, &mut state, |f, s| f(s.0, &mut s.1), |s| s.1.is_propagation_stopped()).map(|_| usize::from(state.1.is_propagation_stopped())),
+          );
         }
         FastSlice::Many(_) => {}
       }
@@ -398,50 +400,26 @@ impl EventBus {
     }
   }
   #[inline(always)]
-  fn run_fast_two_mut<P>(name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[TypedMutSyncEmit<P>; 2], state: &mut (&mut P, EventControl)) -> Result<(), Box<AggregateError>> {
-    let (mut errs, mut second_started): (Option<Box<ErrList>>, bool) = (None, false);
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-      if let Some(err) = f0(state.0, &mut state.1) {
-        Self::push_err(&mut errs, err);
-      }
-      if !state.1.is_propagation_stopped() && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
-        second_started = true;
-        if let Some(err) = f1(state.0, &mut state.1) {
-          Self::push_err(&mut errs, err);
-        }
-      }
-    }));
-    if let Err(p) = res {
-      Self::push_err(&mut errs, CoreError::from_panic(p, name));
-      if !second_started && !state.1.is_propagation_stopped() && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
-        match std::panic::catch_unwind(AssertUnwindSafe(|| f1(state.0, &mut state.1))) {
-          Ok(Some(err)) => Self::push_err(&mut errs, err),
-          Ok(None) => {}
-          Err(p2) => Self::push_err(&mut errs, CoreError::from_panic(p2, name)),
-        }
-      }
-    }
-    errs.map_or(Ok(()), |e| Err(Box::new(Self::make_agg_err(name, *e))))
-  }
-  #[inline(always)]
-  fn run_fast_two<F>(name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[F; 2], mut call: impl FnMut(&F) -> Option<ErrMsg>) -> Result<usize, Box<AggregateError>> {
+  fn run_fast_two<const STOPPABLE: bool, F, S>(
+    name: &'static str, us: UnscopedSnap<'_>, [f0, f1]: &[F; 2], state: &mut S, mut call: impl FnMut(&F, &mut S) -> Option<ErrMsg>, stopped: impl Fn(&S) -> bool,
+  ) -> Result<usize, Box<AggregateError>> {
     let (mut errs, mut ran, mut second_started): (Option<Box<ErrList>>, usize, bool) = (None, 1, false);
     let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-      if let Some(err) = call(f0) {
+      if let Some(err) = call(f0, state) {
         Self::push_err(&mut errs, err);
       }
-      if us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1) {
+      if (!STOPPABLE || !stopped(state)) && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
         (second_started, ran) = (true, 2);
-        if let Some(err) = call(f1) {
+        if let Some(err) = call(f1, state) {
           Self::push_err(&mut errs, err);
         }
       }
     }));
     if let Err(p) = res {
       Self::push_err(&mut errs, CoreError::from_panic(p, name));
-      if !second_started && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
+      if !second_started && (!STOPPABLE || !stopped(state)) && (us.disp_ep.load(Ordering::Relaxed) == us.ep || Self::check_entry_alive_cold(us.entries, 1)) {
         ran = 2;
-        match std::panic::catch_unwind(AssertUnwindSafe(|| call(f1))) {
+        match std::panic::catch_unwind(AssertUnwindSafe(|| call(f1, state))) {
           Ok(Some(err)) => Self::push_err(&mut errs, err),
           Ok(None) => {}
           Err(p2) => Self::push_err(&mut errs, CoreError::from_panic(p2, name)),

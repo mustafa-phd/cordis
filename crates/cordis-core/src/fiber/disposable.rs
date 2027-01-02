@@ -36,7 +36,28 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_FIBER_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) type UpdateHookFn = Arc<dyn Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync>;
 
-thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
+thread_local! {
+  static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) };
+  static LOCAL_EFFECT_ID_RANGE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn next_effect_id() -> u64 {
+  const BATCH: u64 = 64;
+  LOCAL_EFFECT_ID_RANGE
+    .try_with(|c| {
+      let (cur, end) = c.get();
+      if cur < end {
+        c.set((cur + 1, end));
+        cur
+      } else {
+        let base = NEXT_EFFECT_ID.fetch_add(BATCH, Ordering::Relaxed);
+        c.set((base + 1, base + BATCH));
+        base
+      }
+    })
+    .unwrap_or_else(|_| NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed))
+}
 
 pub(super) fn in_active_apply(fiber: &Fiber) -> bool {
   LOCAL_APPLY_STACK.try_with(|s| s.borrow().iter().any(|cur| fiber.is_ancestor_of(cur))).unwrap_or(false)
@@ -238,7 +259,7 @@ impl EffectEntry {
   }
   pub(super) fn mk(has_async_subtree: bool, children: Vec<Arc<Self>>, disposer: Option<InternalDisposer>, label: Option<EffectLabel>, owner: Option<Weak<FiberInner>>, key: Option<Key>) -> Arc<Self> {
     Arc::new(Self {
-      id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
+      id: next_effect_id(),
       label,
       has_async_subtree,
       disposed: AtomicBool::new(false),
@@ -560,40 +581,25 @@ async fn spawn_tracked_dispose<F: Future<Output = Result<(), CoreError>> + Send 
   }
 }
 
-trait WeakDispose: Send + Sync {
-  fn dispose_sync(&self);
-  fn report_error(&self, scope: &Scope, err: CoreError) -> bool;
-}
-
-struct WeakEffectRef {
+#[derive(Clone)]
+pub(crate) struct WeakDisposable {
   entry: Weak<EffectEntry>,
   fiber: Weak<FiberInner>,
 }
-impl WeakDispose for WeakEffectRef {
-  fn dispose_sync(&self) {
+impl WeakDisposable {
+  #[inline]
+  pub(crate) fn dispose_sync(&self) {
     if let Some(entry) = self.entry.upgrade() {
       _ = Disposable { entry }.dispose_sync();
     }
   }
-  fn report_error(&self, scope: &Scope, err: CoreError) -> bool {
+  #[inline]
+  pub(crate) fn report_error(&self, scope: &Scope, err: CoreError) -> bool {
     let Some(inner) = self.fiber.upgrade() else {
       return false;
     };
     Fiber { inner }.ctx().report_error_in_scope(scope, err);
     true
-  }
-}
-
-#[derive(Clone)]
-pub(crate) struct WeakDisposable(Arc<dyn WeakDispose>);
-impl WeakDisposable {
-  #[inline]
-  pub(crate) fn dispose_sync(&self) {
-    self.0.dispose_sync();
-  }
-  #[inline]
-  pub(crate) fn report_error(&self, scope: &Scope, err: CoreError) -> bool {
-    self.0.report_error(scope, err)
   }
 }
 
@@ -604,11 +610,11 @@ pub struct Disposable {
 impl Disposable {
   #[inline]
   pub(crate) fn downgrade(&self) -> WeakDisposable {
-    WeakDisposable(Arc::new(WeakEffectRef { entry: Arc::downgrade(&self.entry), fiber: Weak::new() }))
+    WeakDisposable { entry: Arc::downgrade(&self.entry), fiber: Weak::new() }
   }
   #[inline]
   pub(crate) fn downgrade_with_fiber(&self, fiber: &Fiber) -> WeakDisposable {
-    WeakDisposable(Arc::new(WeakEffectRef { entry: Arc::downgrade(&self.entry), fiber: Arc::downgrade(&fiber.inner) }))
+    WeakDisposable { entry: Arc::downgrade(&self.entry), fiber: Arc::downgrade(&fiber.inner) }
   }
   #[inline]
   pub(crate) fn with_event_hook<R>(&self, f: impl FnOnce(&EventBus, &HookEntry) -> R) -> Option<R> {

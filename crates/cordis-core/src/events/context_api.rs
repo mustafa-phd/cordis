@@ -49,7 +49,7 @@ impl RootHandle {
   impl_ctx_inspect!(of_common);
   impl_ctx_fwd!(must_use:
     trace_events() -> EventTraceSession => |s| s.ctx.inner.root.events.start_trace_session(s.ctx.inner.scope.clone());
-    has_any_hooks() -> bool => |s| s.ctx.inner.root.events.live_hooks.load(Ordering::Acquire) > 0;
+    has_any_hooks() -> bool => |s| s.ctx.inner.root.events.has_any_live_hooks();
     has_hooks(name: &str) -> bool => |s| s.ctx.inner.root.events.has_any_for_hashed(hash_str_const(name), name, None, false, None);
     listener_count(name: &str) -> usize => |s| s.ctx.inner.root.events.count_hashed(hash_str_const(name), name, None, None);
     event_names() -> Vec<String> => |s| s.ctx.inner.root.events.event_names(None, None);
@@ -114,13 +114,12 @@ impl Context {
     bail_traced[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { if let Err(e) = s.check_can_emit::<E>() { return (Err(e), DispatchReport::empty(E::NAME)); } let (r, rep) = s.bail_inner::<true, E, R>(payload); (r, s.finish_traced_report(E::NAME, rep)) };
     emit_with[E: EventKey<Mode = SyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if s.has_lazy::<E>(true) { s.emit::<E>(&make_payload()) } else { Ok(()) } };
     emit_mut_with[E: EventKey<Mode = MutSyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if !s.has_lazy::<E>(true) { Ok(None) } else { let mut p = make_payload(); s.emit_mut::<E>(&mut p).map(|st| Some((p, st))) } };
-    bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; dispatch_traced!(&s.inner.root.events, &s.inner.scope, s.fiber().ancestor_ids(), |T| s.bail_inner::<T, E, R>(payload)) };
-    bail_with[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; if s.has_lazy::<E>(true) { s.bail::<E, R>(&make_payload()) } else { Ok(None) } };
+    bail[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: &E::Payload) -> Result<Option<R>, CoreError> => |s| s.bail_fast::<E, R>(payload);
+    bail_with[E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; if s.has_lazy_exact::<E>() { s.bail_fast::<E, R>(&make_payload()) } else { Ok(None) } };
   );
   impl_ctx_fwd!(async:
     bail_async_traced[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> (Result<Option<R>, CoreError>, DispatchReport) => |s| { if let Err(e) = s.check_can_emit::<E>() { return (Err(e), DispatchReport::empty(E::NAME)); } let (r, rep) = s.bail_async_inner::<true, E, R>(payload).await; (r, s.finish_traced_report(E::NAME, rep)) };
     emit_async_traced[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> DispatchReport => |s| s.emit_async_parallel_traced::<E>(payload, 1).await;
-    bail_async[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> => |s| { s.check_can_emit::<E>()?; s.bail_async_fast::<E, R>(payload).await };
     emit_mut_async_with[E: EventKey<Mode = MutAsyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<Option<(E::Payload, bool)>, CoreError> => |s| { s.check_can_emit::<E>()?; if s.has_lazy::<E>(true) { s.emit_mut_async::<E>(make_payload()).await.map(Some) } else { Ok(None) } };
     emit_async_with[E: EventKey<Mode = AsyncMode>](make_payload: impl FnOnce() -> E::Payload) -> Result<(), AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if s.has_lazy::<E>(false) { s.emit_async::<E>(Arc::new(make_payload())).await } else { Ok(()) } };
     emit_async_parallel_with[E: EventKey<Mode = AsyncMode>](make_payload: impl FnOnce() -> E::Payload, concurrency: usize) -> Result<(), AggregateError> => |s| { s.check_can_emit_agg::<E>()?; if s.has_lazy::<E>(false) { s.emit_async_parallel::<E>(Arc::new(make_payload()), concurrency).await } else { Ok(()) } };
@@ -144,7 +143,13 @@ impl Context {
     has_lazy[E: EventKey](sync_only: bool) -> bool => |s| {
       let (bus, nh) = (&s.inner.root.events, const { hash_str_const(E::NAME) });
       let has = bus.has_any_for_hashed(nh, E::NAME, Some(&s.inner.scope), sync_only, None);
-      (!has && bus.trace_active.load(Ordering::Acquire)).then(|| bus.record_skipped_trace(nh, E::NAME, &s.inner.scope, s.fiber().ancestor_ids(), sync_only));
+      (!has && bus.trace_active.load(Ordering::Acquire)).then(|| bus.record_skipped_trace(nh, E::NAME, &s.inner.scope, s.fiber().ancestor_ids(), sync_only, false));
+      has
+    };
+    has_lazy_exact[E: EventKey]() -> bool => |s| {
+      let (bus, nh) = (&s.inner.root.events, const { hash_str_const(E::NAME) });
+      let has = bus.has_exact_for_hashed(nh, E::NAME, Some(&s.inner.scope), None);
+      (!has && bus.trace_active.load(Ordering::Acquire)).then(|| bus.record_skipped_trace(nh, E::NAME, &s.inner.scope, s.fiber().ancestor_ids(), true, true));
       has
     };
   );
@@ -221,12 +226,13 @@ impl Context {
   impl_ctx_fwd!(pub_inline:
     emit[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> Result<(), AggregateError> => |s| { s.check_can_emit_agg::<E>()?; s.inner.root.events.emit_sync::<E>(s, payload).map(|_| ()).map_err(|e| *e) };
     emit_collect[E: EventKey<Mode = SyncMode>](payload: &E::Payload) -> Result<Vec<E::Output>, AggregateError> => |s| { s.check_can_emit_agg::<E>()?; s.inner.root.events.emit_collect_sync::<E>(s, payload) };
-    serial_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| async move { s.check_can_emit_agg::<E>()?; EventBus::parallel_collect_fast::<E>(s, payload, 1).await };
-    parallel_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| async move { s.check_can_emit_agg::<E>()?; EventBus::parallel_collect_fast::<E>(s, payload, concurrency).await };
+    serial_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| EventBus::parallel_collect_fast::<E>(s, payload, 1);
+    parallel_collect[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<Vec<E::Output>, AggregateError>> + Send + '_ => |s| EventBus::parallel_collect_fast::<E>(s, payload, concurrency);
     emit_mut[E: EventKey<Mode = MutSyncMode>](payload: &mut E::Payload) -> Result<bool, AggregateError> => |s| { s.check_can_emit_agg::<E>()?; s.inner.root.events.emit_mut_sync::<E>(s, payload).map(|v| v != 0).map_err(|e| *e) };
-    emit_async[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| async move { s.check_can_emit_agg::<E>()?; EventBus::emit_async_seq::<E>(s, payload).await };
-    emit_async_parallel[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| async move { s.check_can_emit_agg::<E>()?; EventBus::emit_async_parallel_fast::<E>(s, payload, concurrency).await };
-    emit_mut_async[E: EventKey<Mode = MutAsyncMode>](payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ => |s| async move { s.check_can_emit::<E>()?; EventBus::emit_mut_async_in_scope::<E>(s, payload).await };
+    emit_async[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| EventBus::emit_async_seq::<E>(s, payload);
+    emit_async_parallel[E: EventKey<Mode = AsyncMode>](payload: Arc<E::Payload>, concurrency: usize) -> impl Future<Output = Result<(), AggregateError>> + Send + '_ => |s| EventBus::emit_async_parallel_fast::<E>(s, payload, concurrency);
+    emit_mut_async[E: EventKey<Mode = MutAsyncMode>](payload: E::Payload) -> impl Future<Output = Result<(E::Payload, bool), CoreError>> + Send + '_ => |s| EventBus::emit_mut_async_in_scope::<E>(s, payload);
+    bail_async[E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static](payload: Arc<E::Payload>) -> impl Future<Output = Result<Option<R>, CoreError>> + Send + '_ => |s| s.bail_async_fast::<E, R>(payload);
   );
   pub(crate) fn report_error_in_scope(&self, scope: &Scope, err: CoreError) {
     if self.inner.scope == *scope {
@@ -342,7 +348,7 @@ impl Context {
     let entry = Arc::new(HookEntry {
       state: AtomicUsize::new(effective_max.map_or(STATE_UNBOUNDED, |n| n.min(STATE_UNBOUNDED - 1))),
       chain_key: AtomicU64::new(u64::MAX),
-      id: NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed),
+      id: next_hook_id(),
       slot,
       disposable: OnceLock::new(),
       abort_sub: OnceLock::new(),
@@ -365,12 +371,14 @@ impl Context {
       entry.state.swap(STATE_DEAD, Ordering::SeqCst);
     })?;
     let disp_weak = disp.downgrade_with_fiber(fiber);
-    _ = entry.disposable.set(disp_weak.clone());
     if let Some(sig) = options.signal {
+      _ = entry.disposable.set(disp_weak.clone());
       let sub = sig.on_abort_scoped(move || disp_weak.dispose_sync());
       _ = entry.abort_sub.set(Box::new(Mutex::new(Some(sub))));
       std::sync::atomic::fence(Ordering::SeqCst);
       (!entry.is_alive()).then(|| entry.abort_sub.get().map(|slot| lock(slot).take()));
+    } else {
+      _ = entry.disposable.set(disp_weak);
     }
     let needs_new_meta = bus.has_meta_targets(0);
     if needs_new_meta && entry.state.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != STATE_DEAD).then_some(s | STATE_ANNOUNCED_BIT)).is_ok() {

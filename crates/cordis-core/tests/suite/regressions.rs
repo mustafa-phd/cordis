@@ -2324,3 +2324,357 @@ async fn eventbus_wildcard_cache_sync_does_not_resurrect_disposed_async_wildcard
   assert_eq!(async_hits.load(Ordering::Relaxed), 1);
   assert_eq!(async_weak.strong_count(), 0);
 }
+
+#[test]
+fn context_scope_guard_out_of_order_drop_preserves_outer_context() {
+  let root = Context::new();
+  let ctx_a = root.with_child_scope();
+  let ctx_b = root.with_child_scope();
+
+  assert!(Context::try_current().is_none());
+  let g_a = ctx_a.enter_scope();
+  assert_eq!(Context::current().unwrap().scope_tag(), ctx_a.scope_tag());
+  let g_b = ctx_b.enter_scope();
+  assert_eq!(Context::current().unwrap().scope_tag(), ctx_b.scope_tag());
+
+  // Drop outer guard while inner guard is still active.
+  drop(g_a);
+  assert_eq!(Context::current().unwrap().scope_tag(), ctx_b.scope_tag(), "dropping outer guard out-of-order must not pop inner guard");
+
+  drop(g_b);
+  assert!(Context::try_current().is_none(), "ambient stack must be empty after both guards drop");
+}
+
+#[tokio::test]
+async fn run_in_scope_async_precedence_uses_poll_time_sequence() {
+  let root = Context::new();
+  let ctx_a = root.with_child_scope();
+  let ctx_b = root.with_child_scope();
+
+  // Construct the future BEFORE entering the sync guard for ctx_b.
+  let fut = ctx_a.run_in_scope(async { Context::try_current() });
+
+  // Poll the future while ctx_b's sync guard is active; poll-time seq must win for ctx_a.
+  let observed = {
+    let _g_b = ctx_b.enter_scope();
+    assert_eq!(Context::current().unwrap().scope_tag(), ctx_b.scope_tag());
+    let inside = fut.await;
+    assert_eq!(Context::current().unwrap().scope_tag(), ctx_b.scope_tag());
+    inside
+  };
+
+  assert_eq!(observed.as_ref().map(|c| c.scope_tag()), Some(ctx_a.scope_tag()), "run_in_scope polled inside a sync guard must see its own context");
+  assert!(Context::try_current().is_none());
+}
+
+#[tokio::test]
+async fn try_provide_registers_atomically_when_absent_without_error_or_reload() {
+  use std::sync::Barrier;
+
+  #[derive(Debug)]
+  struct TrySvc(u32);
+  impl Service for TrySvc {
+    const NAME: &'static str = "try-provide-svc";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let d1 = root.try_provide(Arc::new(TrySvc(1))).unwrap().expect("first try_provide must register");
+  assert_eq!(root.service::<TrySvc>().unwrap().0, 1);
+
+  // Second try_provide returns Ok(None) without AlreadyRegistered error or mutating value.
+  assert!(root.try_provide(Arc::new(TrySvc(2))).unwrap().is_none());
+  assert_eq!(root.service::<TrySvc>().unwrap().0, 1);
+
+  // Named try_provide behaves identically.
+  let dn1 = root.try_provide_named("try-named", Arc::new(10u32)).unwrap().expect("first named try_provide");
+  assert!(root.try_provide_named("try-named", Arc::new(20u32)).unwrap().is_none());
+  assert_eq!(*root.get_named::<u32>("try-named").unwrap(), 10);
+
+  // Private try_provide isolates to child fiber subtree and returns Ok(None) on duplicate.
+  #[derive(Debug)]
+  struct PrivTrySvc(u32);
+  impl Service for PrivTrySvc {
+    const NAME: &'static str = "try-provide-priv-svc";
+    type Metadata = ();
+  }
+
+  let captured = Arc::new(std::sync::Mutex::new(None));
+  let cap = Arc::clone(&captured);
+  let _child_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        *cap.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .with_name("try-priv-child"),
+    )
+    .unwrap();
+  let child_ctx = captured.lock().unwrap().take().expect("child fiber context");
+  let dp1 = child_ctx.try_provide_private(Arc::new(PrivTrySvc(99))).unwrap().expect("private try_provide");
+  assert!(child_ctx.try_provide_private(Arc::new(PrivTrySvc(100))).unwrap().is_none());
+  assert_eq!(child_ctx.service::<PrivTrySvc>().unwrap().0, 99);
+  assert!(matches!(root.service::<PrivTrySvc>(), Err(CoreError::NotProvided(_))));
+
+  dp1.dispose().await.unwrap();
+  dn1.dispose().await.unwrap();
+  d1.dispose().await.unwrap();
+
+  // After disposal, try_provide succeeds again.
+  let d3 = root.try_provide(Arc::new(TrySvc(3))).unwrap().expect("try_provide after dispose");
+  assert_eq!(root.service::<TrySvc>().unwrap().0, 3);
+  d3.dispose().await.unwrap();
+
+  // Multi-threaded race: exactly one thread wins, zero errors.
+  let barrier = Arc::new(Barrier::new(8));
+  let winners = Arc::new(AtomicUsize::new(0));
+  let mut handles = Vec::new();
+  for i in 0..8u32 {
+    let ctx = root.clone();
+    let b = Arc::clone(&barrier);
+    let w = Arc::clone(&winners);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      match ctx.try_provide(Arc::new(TrySvc(100 + i))) {
+        Ok(Some(d)) => {
+          w.fetch_add(1, Ordering::Relaxed);
+          Some(d)
+        }
+        Ok(None) => None,
+        Err(e) => panic!("try_provide must not error on contention: {e}"),
+      }
+    }));
+  }
+  let mut disps = Vec::new();
+  for h in handles {
+    if let Some(d) = h.join().unwrap() {
+      disps.push(d);
+    }
+  }
+  assert_eq!(winners.load(Ordering::Relaxed), 1, "exactly one contender must win try_provide");
+  assert_eq!(disps.len(), 1);
+  for d in disps {
+    d.dispose().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn wildcard_non_root_cannot_intercept_internal_events() {
+  use cordis_core::{AsyncMode, EventKey, SyncMode};
+
+  struct InternalAuditSync;
+  impl EventKey for InternalAuditSync {
+    const NAME: &'static str = "internal/audit-sync";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct InternalAuditAsync;
+  impl EventKey for InternalAuditAsync {
+    const NAME: &'static str = "internal/audit-async";
+    type Mode = AsyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let child_ctx = root.with_child_scope();
+
+  let child_hits = Arc::new(AtomicUsize::new(0));
+  let ch1 = Arc::clone(&child_hits);
+  let _c_any = child_ctx
+    .on_any_default(move |_| {
+      ch1.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let ch2 = Arc::clone(&child_hits);
+  let _c_pat = child_ctx
+    .on_pattern_default("*/*", move |_| {
+      ch2.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+  let ch3 = Arc::clone(&child_hits);
+  let _c_async = child_ctx
+    .on_any_async_default(move |_| {
+      let ch3 = Arc::clone(&ch3);
+      async move {
+        ch3.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let root_hits = Arc::new(AtomicUsize::new(0));
+  let rh1 = Arc::clone(&root_hits);
+  let _r_any = root
+    .on_any_default(move |ev| {
+      if ev.name == InternalAuditSync::NAME || ev.name == InternalAuditAsync::NAME {
+        rh1.fetch_add(1, Ordering::Relaxed);
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  root.emit::<InternalAuditSync>(&1).unwrap();
+  root.emit_async::<InternalAuditAsync>(Arc::new(2)).await.unwrap();
+
+  assert_eq!(child_hits.load(Ordering::Relaxed), 0, "non-root wildcard listeners must never intercept internal/* events");
+  assert_eq!(root_hits.load(Ordering::Relaxed), 2, "root wildcard listener should still receive internal/* events");
+  assert!(!child_ctx.has_hooks(InternalAuditSync::NAME));
+  assert_eq!(child_ctx.listener_count(InternalAuditSync::NAME), 0);
+}
+
+#[test]
+fn bail_with_skips_closure_and_wildcard_trace_when_only_wildcards_exist() {
+  use cordis_core::{EventKey, RootHandle, SyncMode};
+
+  struct BailWildOnlyEv;
+  impl EventKey for BailWildOnlyEv {
+    const NAME: &'static str = "bail/wild-only";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = Option<u32>;
+  }
+
+  let root = RootHandle::new();
+  root.set_event_tracing(true);
+  let _wild = root.on_any_default(|_| Ok(())).unwrap();
+
+  let closure_calls = Arc::new(AtomicUsize::new(0));
+  let cc = Arc::clone(&closure_calls);
+  let res = root
+    .bail_with::<BailWildOnlyEv, _>(|| {
+      cc.fetch_add(1, Ordering::Relaxed);
+      42
+    })
+    .unwrap();
+
+  assert_eq!(res, None);
+  assert_eq!(closure_calls.load(Ordering::Relaxed), 0, "bail_with must not evaluate payload closure when only wildcards exist");
+
+  let report = root.event_trace_report();
+  assert!(report.dispatches.iter().flat_map(|d| d.skipped.iter()).all(|s| !s.wildcard), "bail_with must not record skipped wildcards: {:?}", report.dispatches);
+}
+
+#[test]
+fn trace_overflow_eviction_preserves_dropped_counts_for_child_scopes() {
+  use cordis_core::{EventKey, RootHandle, SyncMode};
+
+  struct TraceFloodEv;
+  impl EventKey for TraceFloodEv {
+    const NAME: &'static str = "trace/flood";
+    type Mode = SyncMode;
+    type Payload = ();
+    type Output = ();
+  }
+
+  let root = RootHandle::new();
+  root.set_event_trace_limit(1);
+  root.set_event_tracing(true);
+
+  let child_ctx = root.with_child_scope();
+  let _session = root.trace_events();
+
+  // Emit enough dispatches across distinct scopes/epochs to force overflow map eviction
+  // (MAX_DROPPED_TRACE_LOG = 4096, MAX_DROPPED_TRACE_ORIGINS = 4096).
+  for _ in 0..4200u32 {
+    let sub = root.with_child_scope();
+    sub.emit::<TraceFloodEv>(&()).unwrap();
+  }
+  // Also emit from child_ctx and push past dropped_log + overflow.
+  child_ctx.emit::<TraceFloodEv>(&()).unwrap();
+  for _ in 0..4200u32 {
+    root.emit::<TraceFloodEv>(&()).unwrap();
+  }
+
+  let child_rep = child_ctx.event_trace_report();
+  assert!(child_rep.dropped_dispatches > 0, "child scope must preserve non-zero dropped_dispatches after overflow eviction");
+  assert!(child_rep.is_truncated());
+}
+
+#[tokio::test]
+async fn cascade_async_traced_preserves_outer_panic_with_identical_static_string() {
+  use cordis_core::{AsyncCascadeMode, EventKey};
+  use futures_util::FutureExt;
+
+  struct CascadeSameStrEv;
+  impl EventKey for CascadeSameStrEv {
+    const NAME: &'static str = "cascade/same-static-str";
+    type Mode = AsyncCascadeMode;
+    type Payload = ();
+    type Output = u32;
+  }
+
+  let root = Context::new();
+  let _outer = root
+    .on_cascade_async::<CascadeSameStrEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let caught = std::panic::AssertUnwindSafe(next()).catch_unwind().await;
+          assert!(caught.is_err());
+          tokio::task::yield_now().await;
+          panic!("identical-static-boom");
+        })
+      },
+      EventOptions::default().with_priority(1).with_label("outer"),
+    )
+    .unwrap();
+  let _inner_mw = root
+    .on_cascade_async::<CascadeSameStrEv, _>(
+      |_, _next| {
+        Box::pin(async move {
+          panic!("identical-static-boom");
+        })
+      },
+      EventOptions::default().with_priority(2).with_label("inner-mw"),
+    )
+    .unwrap();
+
+  let (res, report) = root.cascade_async_traced::<CascadeSameStrEv, _>(Arc::new(()), || Box::pin(std::future::ready(Ok(1)))).await;
+  assert!(res.is_err());
+  let outer_trace = report.called.iter().find(|t| t.label.as_deref() == Some("outer")).expect("outer trace");
+  let inner_trace = report.called.iter().find(|t| t.label.as_deref() == Some("inner-mw")).expect("inner-mw trace");
+  assert!(inner_trace.error.as_deref().is_some_and(|e| e.contains("identical-static-boom")));
+  assert!(outer_trace.error.as_deref().is_some_and(|e| e.contains("identical-static-boom")), "outer middleware panic with identical static string must not be lost: {:?}", outer_trace.error);
+}
+
+#[test]
+fn event_shard_unregistered_lookup_flushes_pending_inserts_cleanly() {
+  use cordis_core::{EventKey, SyncMode};
+
+  struct RegEv;
+  impl EventKey for RegEv {
+    const NAME: &'static str = "shard-flush/registered";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+  struct UnregEv;
+  impl EventKey for UnregEv {
+    const NAME: &'static str = "shard-flush/unregistered";
+    type Mode = SyncMode;
+    type Payload = u32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let _d = root
+    .on_default::<RegEv, _>(move |v| {
+      h.fetch_add(*v as usize, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  // Repeatedly query/emit unregistered topic before ever emitting RegEv.
+  for _ in 0..100 {
+    assert!(!root.has_hooks(UnregEv::NAME));
+    root.emit::<UnregEv>(&1).unwrap();
+  }
+  // Registered event must still fire properly.
+  root.emit::<RegEv>(&7).unwrap();
+  assert_eq!(hits.load(Ordering::Relaxed), 7);
+}
