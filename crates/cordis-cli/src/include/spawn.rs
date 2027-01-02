@@ -257,7 +257,32 @@ async fn start_inner(iso: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
     _ => Err(CoreError::NotRunning),
   }
 }
+fn validate_group_decls(decls: &[ConfigValue]) -> Result<(), String> {
+  let mut counts: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(decls.len(), Default::default());
+  decls.iter().filter_map(ConfigValue::spec_id).filter(|s| !s.is_empty()).for_each(|id| *counts.entry(id).or_default() += 1);
+  let issues: Vec<String> = decls
+    .iter()
+    .enumerate()
+    .filter_map(|(i, d)| match (d.as_object_ref(), d.spec_id()) {
+      (None, _) => Some(format!("declaration must be an object (at {i})")),
+      (_, Some(id)) if !id.is_empty() && counts.get(id).copied().unwrap_or(0) > 1 => Some(format!("duplicate id {id} (at {i}.id)")),
+      _ => None,
+    })
+    .collect();
+  if issues.is_empty() { Ok(()) } else { Err(format!("invalid group config: {}", issues.join("; "))) }
+}
+pub(super) fn validate_group_tree(decls: &[ConfigValue]) -> Result<(), IncludeError> {
+  validate_group_decls(decls).map_err(IncludeError::InvalidConfig)?;
+  for decl in decls {
+    if decl.spec_name() == Some(GROUP_NAME) {
+      let members = group_items_checked(decl).map_err(IncludeError::InvalidConfig)?;
+      validate_group_tree(members)?;
+    }
+  }
+  Ok(())
+}
 pub(super) fn validate_and_diff(prev: &[ConfigValue], next: Vec<ConfigValue>, components: &ComponentMap) -> Result<(Vec<ConfigValue>, Vec<GroupAction>), IncludeError> {
+  validate_group_tree(&next)?;
   let actions = diff_group(prev, &next);
   actions.iter().try_for_each(|a| match a {
     GroupAction::Create { config, .. } | GroupAction::Update { config, .. } => validate_decl_target(config, components, false),
@@ -274,7 +299,11 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     parse_decl_intercepts(decl).map_err(|(code, msg)| HostError::new(code, msg))?;
     parse_decl_inject(decl).map_err(|e| HostError::new("INVALID_CONFIG", e.to_string()))?;
   }
-  let false = name == GROUP_NAME else { return group_items(decl).iter().try_for_each(|item| validate_decl_target(item, components, dis)) };
+  if name == GROUP_NAME {
+    let items = group_items_checked(decl).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?;
+    validate_group_decls(items).map_err(|msg| HostError::new("INVALID_CONFIG", msg))?;
+    return items.iter().try_for_each(|item| validate_decl_target(item, components, dis));
+  }
   let false = dis else { return Ok(()) };
   if components.contains(name) {
     if builtin_service_feature(name).is_some()
@@ -311,7 +340,7 @@ async fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) ->
   let inner_ctx = if batch.is_empty() { ctx.clone() } else { ctx.intercept_named_batch(batch) };
   let decl_inject = parse_decl_inject(decl)?;
   let (comp, cfg): (CoreComponent, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
-    let items = group_items(decl).to_vec();
+    let items = group_items_checked(decl).map_err(crate::wasm_host::cerr)?.to_vec();
     let mut child_env = env.clone();
     child_env.group_path.push(decl.spec_id().unwrap_or_default().to_owned());
     let child_index = child_env.fiber_index.clone();
@@ -356,7 +385,44 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
         aborted: bool,
         in_place_updating: bool,
       }
-      let state = Arc::new(Mutex::new(SpecControllerState { config: init, realms, inner, aborted: false, in_place_updating: false }));
+      let state = Arc::new(Mutex::new(SpecControllerState { config: init, realms, inner: inner.clone(), aborted: false, in_place_updating: false }));
+      let attach_self_disable = {
+        let state = Arc::clone(&state);
+        let spec_handle = Arc::clone(&spec_handle);
+        let base_ctx = base_ctx.clone();
+        let ctrl_signal = ctx.fiber().signal();
+        move |fiber: &Fiber| {
+          let inner_id = fiber.id();
+          let fiber_ref = fiber.clone();
+          let (st_ref, spec_ref, spawn_ctx, sig_ref) = (Arc::clone(&state), Arc::clone(&spec_handle), base_ctx.clone(), ctrl_signal.clone());
+          fiber.signal().on_abort(move || {
+            if !fiber_ref.is_disposed() {
+              return;
+            }
+            let should_commit = {
+              let mut st = lock(&st_ref);
+              if st.aborted || st.in_place_updating || sig_ref.is_aborted() || is_decl_disabled(&st.config) || !st.inner.as_ref().is_some_and(|f| f.id() == inner_id) {
+                false
+              } else {
+                st.inner = None;
+                if let Some(obj) = st.config.as_object_mut() {
+                  obj.insert("disabled".to_owned(), ConfigValue::Bool(true));
+                }
+                spec_ref.set_declaration(st.config.clone());
+                spec_ref.is_persistent()
+              }
+            };
+            if should_commit {
+              spawn_ctx.spawn(Box::pin(async move {
+                let _ = spec_ref.commit_disable(true).await;
+              }));
+            }
+          });
+        }
+      };
+      if let Some(ref inner_fiber) = inner {
+        attach_self_disable(inner_fiber);
+      }
       let (ctrl_signal, abort_st) = (ctx.fiber().signal(), Arc::clone(&state));
       ctrl_signal.on_abort(move || {
         let inner = {
@@ -368,9 +434,9 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
           inner.begin_dispose();
         }
       });
-      let (u_st, u_env, u_ctx, u_sig, u_spec) = (Arc::clone(&state), env, base_ctx, ctrl_signal, spec_handle);
+      let (u_st, u_env, u_ctx, u_sig, u_spec, u_attach) = (Arc::clone(&state), env, base_ctx, ctrl_signal, spec_handle, Arc::new(attach_self_disable));
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
-        let (u_st, u_env, u_ctx, u_sig, u_spec) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone(), Arc::clone(&u_spec));
+        let (u_st, u_env, u_ctx, u_sig, u_spec, u_attach) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone(), Arc::clone(&u_spec), Arc::clone(&u_attach));
         Box::pin(async move {
           let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| crate::wasm_host::cerr("spec update config type mismatch"))?);
           enum UpdateAction {
@@ -393,7 +459,8 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
                 UpdateAction::Noop
               } else if let Some(inner) = st.inner.clone() {
                 st.in_place_updating = true;
-                let payload: Arc<dyn Any + Send + Sync> = if name == GROUP_NAME { Arc::new(group_items(&next).to_vec()) } else { Arc::new(next.get("config").cloned().unwrap_or(ConfigValue::Null)) };
+                let payload: Arc<dyn Any + Send + Sync> =
+                  if name == GROUP_NAME { Arc::new(group_items_checked(&next).map_err(crate::wasm_host::cerr)?.to_vec()) } else { Arc::new(next.get("config").cloned().unwrap_or(ConfigValue::Null)) };
                 UpdateAction::InPlace(inner, payload)
               } else {
                 st.config = next.clone();
@@ -409,16 +476,21 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
             UpdateAction::Noop => Ok(()),
             UpdateAction::InPlace(inner, payload) => {
               let res = inner.update(payload).await;
-              let aborted = {
+              let (aborted, reattach) = {
                 let mut st = lock(&u_st);
                 st.in_place_updating = false;
                 let aborted = st.aborted || u_sig.is_aborted();
                 if res.is_ok() && !aborted {
                   st.config = next.clone();
                   u_spec.set_declaration(next);
+                  (aborted, true)
+                } else {
+                  (aborted, false)
                 }
-                aborted
               };
+              if reattach {
+                u_attach(&inner);
+              }
               match res {
                 Err(CoreError::Disposed) if aborted => Ok(()),
                 other => other,
@@ -428,16 +500,20 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
               dispose_opt(old).await;
               let false = (lock(&u_st).aborted || u_sig.is_aborted()) else { return Ok(()) };
               let started = start_inner(&iso, &next, &u_env).await?;
-              let dispose = {
+              let (dispose, attached) = {
                 let mut st = lock(&u_st);
                 if st.aborted || u_sig.is_aborted() {
-                  started
+                  (started, None)
                 } else {
                   st.config = next.clone();
                   u_spec.set_declaration(next);
-                  std::mem::replace(&mut st.inner, started)
+                  let attached = started.clone();
+                  (std::mem::replace(&mut st.inner, started), attached)
                 }
               };
+              if let Some(ref f) = attached {
+                u_attach(f);
+              }
               dispose_opt(dispose).await;
               Ok(())
             }

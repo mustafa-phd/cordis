@@ -60,6 +60,13 @@ pub(crate) fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<Conf
 fn is_decl_disabled(d: &ConfigValue) -> bool {
   matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
 }
+fn group_items_checked(d: &ConfigValue) -> Result<&[ConfigValue], String> {
+  match d.get("config") {
+    Some(ConfigValue::Array(items)) => Ok(items.as_slice()),
+    Some(other) => Err(format!("group config must be an array, got {}", other.kind())),
+    None => Err("group config must be an array, got missing".to_owned()),
+  }
+}
 fn group_items(d: &ConfigValue) -> &[ConfigValue] {
   d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
 }
@@ -203,6 +210,7 @@ impl_from!(
 );
 type FiberIndex = Arc<Mutex<FxHashMap<String, Fiber>>>;
 const GROUP_META_KEY: &str = "cordis.group";
+const INCLUDE_STACK_KEY: &str = "cordis.include.stack";
 pub type SpecSpawner = Arc<dyn Fn(&Context, ConfigValue) -> Result<Fiber, CoreError> + Send + Sync + 'static>;
 #[derive(Clone)]
 pub struct Group {

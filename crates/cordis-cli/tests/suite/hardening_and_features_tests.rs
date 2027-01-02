@@ -217,10 +217,10 @@ async fn std_cli_service_fiber_scoping_types_and_hooks() {
   let help_one = cli.execute("help hi").await.unwrap().unwrap();
   assert!(help_one.contains("Aliases: hi") && help_one.contains("-e, --exclaim"));
 
-  // `cli/execute` bail hook can short-circuit execution.
+  // `cli/execute` bail hook fires before argument parsing and can short-circuit execution.
   let bail_guard = root
     .on_async_default::<CliExecuteEvent, _, _>(|inv| async move {
-      if inv.command == "greet" && inv.args.first().and_then(CliArgValue::as_str) == Some("BLOCKED") {
+      if inv.command == "greet" && inv.raw_argv.get(1).map(String::as_str) == Some("blocked") {
         return Ok(Some(Ok(Some("intercepted".to_owned()))));
       }
       Ok(None)

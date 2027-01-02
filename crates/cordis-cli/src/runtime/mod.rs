@@ -197,6 +197,10 @@ pub use cli_service::{
   CLI_SERVICE_NAME, CliActionHandler, CliArgSpec, CliArgValue, CliCommandHandle, CliErrorEvent, CliErrorPayload, CliExecuteEvent, CliInvocation, CliOptionDef, CliService, CliTypeParser,
   parse_cli_value, register_cli_service,
 };
+#[cfg(feature = "hmr")]
+pub use config::DeclarativeHmrConfig;
+#[cfg(feature = "hmr")]
+use config::parse_hmr_plugin_config;
 #[cfg(feature = "server")]
 use config::parse_server_plugin_config;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32"), feature = "template"))]

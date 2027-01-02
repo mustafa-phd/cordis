@@ -383,9 +383,10 @@ pub(super) fn register_builtin_components_internal(map: &ComponentMap, deps: Bui
     });
   }
   #[cfg(feature = "hmr")]
-  reg_sync(map, "@cordisjs/hmr", move |ctx, _| {
+  reg_sync(map, "@cordisjs/hmr", move |ctx, decl| {
     let loader = wasm_loader.clone().ok_or_else(|| ce("@cordisjs/hmr", "WasmPluginLoader is required for @cordisjs/hmr"))?;
-    let hmr = WasmHmr::new(ctx.clone(), loader, HmrConfig::default());
+    let cfg = parse_hmr_plugin_config(&decl).map_err(|e| ce("@cordisjs/hmr config", e))?;
+    let hmr = WasmHmr::new(ctx.clone(), loader, cfg);
     #[cfg(feature = "template")]
     hmr_tpl_reg.as_ref().into_iter().for_each(|reg| hmr.bind_template_registry(reg));
     let h = hmr.clone();
