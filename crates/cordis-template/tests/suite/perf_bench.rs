@@ -76,6 +76,45 @@ fn perf_bench_all() {
     bench_sync("vm_loop_10k", 3, 25, || render_to_string(&tpl, &p, &ctx).unwrap().len());
   }
 
+  // 1b. vm_loop_wide_gt32: straight-line #each loop with >32 ops in body (tests wide-body loop dispatch)
+  {
+    let tpl = TemplateCompiler::new()
+      .compile(concat!(
+        r#"<table><tbody>{#each items as item, i}"#, r#"<tr class={item.active ? "on" : "off"} data-tier={item.tier}>"#,
+        r#"<td>{i + 1}</td><td>{item.f0}</td><td>{item.f1}</td><td>{item.f2}</td><td>{item.f3}</td>"#, r#"<td>{item.f4}</td><td>{item.f5}</td><td>{item.f6}</td><td>{item.f7}</td>"#,
+        r#"<td>{item.f8}</td><td>{item.f9}</td><td>{item.score}</td><td>{site}</td>"#, r#"<td><a href={item.url} title={item.label}>{item.label}</a></td>"#,
+        r#"<td class={item.vip ? "vip" : "std"}>{i + 100}:{item.f0}:{item.f1}:{item.f2}</td>"#, r#"</tr>{/each}</tbody></table>"#,
+      ))
+      .unwrap();
+    assert!(tpl.op_count() > 40, "expected >32 ops in wide loop body, got {}", tpl.op_count());
+    let items: Vec<TemplateValue> = (0..5_000)
+      .map(|i| {
+        TemplateValue::Map(map([
+          ("active", TemplateValue::Bool(i % 2 == 0)),
+          ("vip", TemplateValue::Bool(i % 5 == 0)),
+          ("tier", TemplateValue::String("gold".into())),
+          ("f0", TemplateValue::String(format!("a{i}"))),
+          ("f1", TemplateValue::String(format!("b{i}"))),
+          ("f2", TemplateValue::String(format!("c{i}"))),
+          ("f3", TemplateValue::String(format!("d{i}"))),
+          ("f4", TemplateValue::String(format!("e{i}"))),
+          ("f5", TemplateValue::String(format!("f{i}"))),
+          ("f6", TemplateValue::String(format!("g{i}"))),
+          ("f7", TemplateValue::String(format!("h{i}"))),
+          ("f8", TemplateValue::String(format!("j{i}"))),
+          ("f9", TemplateValue::String(format!("k{i}"))),
+          ("score", TemplateValue::Int(i * 7 + 3)),
+          ("url", TemplateValue::String(format!("https://example.com/u/{i}"))),
+          ("label", TemplateValue::String(format!("Profile #{i}"))),
+        ]))
+      })
+      .collect();
+    let p = props([("items", TemplateValue::List(items)), ("site", TemplateValue::String("Cordis".into()))]);
+    let mut ctx = RenderContext::new();
+    ctx.limits = VmLimits { max_fuel: 4_000_000, max_depth: 64, max_loop_iterations: 20_000, max_allocations: 32 * 1024 * 1024 };
+    bench_sync("vm_loop_wide_gt32", 3, 25, || render_to_string(&tpl, &p, &ctx).unwrap().len());
+  }
+
   // 2. compile_{small,complex,large}: full template compilation across small, medium, and large templates
   {
     let compiler = TemplateCompiler::new();

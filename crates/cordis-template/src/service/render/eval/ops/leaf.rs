@@ -310,21 +310,6 @@ fn write_prop_field_fast(env: &EvalEnv<'_, '_>, prog: &ExecProgram, name_span: (
   eval_prop_field_text(env.props, env.prop_schema, prog.pool_str(name_span), check_props_key).is_some_and(|s| push_escaped_rem::<false>(s, buf, rem))
 }
 
-#[inline(always)]
-fn resolve_loop_map<'s>(
-  slot: u32, item_slot: Option<u32>, idx_slot: Option<u32>, elem_map: Option<&'s BTreeMap<String, TemplateValue>>, slot_buf: &[SlotVal<'s>],
-) -> Option<&'s BTreeMap<String, TemplateValue>> {
-  if item_slot == Some(slot) {
-    elem_map
-  } else if idx_slot == Some(slot) {
-    None
-  } else if let SlotVal::Ref(TemplateValue::Map(m)) = slot_buf.get(slot as usize).copied().unwrap_or(SlotVal::Empty) {
-    Some(m)
-  } else {
-    None
-  }
-}
-
 #[inline]
 pub(super) fn exec_straight_line(ops: &[ExecOp], st: &mut StraightLine<'_, '_>) -> Result<(), TemplateError> {
   let prog = st.prog;
@@ -492,159 +477,137 @@ fn maybe_reserve_loop_buf(iter_n: usize, first_before: Option<usize>, slice_len:
   }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn exec_loop_fast_ops<'a, 's>(
+  ops: &[ExecOp], fast_slice: &[LoopFastOp<'a, 's>], slice: &'s [TemplateValue], start_idx: usize, item_slot: Option<u32>, idx_slot: Option<u32>, slot_buf: &mut [SlotVal<'s>],
+  base_env: &EvalEnv<'a, 's>, prog: &'a ExecProgram, hosts: HostLookup<'a>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool,
+) -> Result<(), TemplateError> {
+  let mut start_rem = budget.alloc_remaining.min(budget.output_remaining);
+  let mut rem = start_rem;
+  let first_before = if slice.len() >= 16 { Some(buf.len()) } else { None };
+  for (iter_n, elem) in slice.iter().enumerate() {
+    maybe_reserve_loop_buf(iter_n, first_before, slice.len(), rem, buf);
+    let idx_val = (start_idx + iter_n) as i64;
+    let elem_map = if let TemplateValue::Map(m) = elem { Some(m) } else { None };
+    for (op_idx, &fop) in fast_slice.iter().enumerate() {
+      let ok = match fop {
+        LoopFastOp::Static(s) => {
+          if !s.is_empty() {
+            buf.push_str(s);
+          }
+          true
+        }
+        LoopFastOp::ItemFieldText(field) => {
+          if let Some(m) = elem_map {
+            match m.get(field) {
+              Some(TemplateValue::String(s)) => push_escaped_rem::<false>(s, buf, &mut rem),
+              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
+              None => true,
+              _ => false,
+            }
+          } else {
+            false
+          }
+        }
+        LoopFastOp::ItemFieldAttr(field) => {
+          if let Some(m) = elem_map {
+            match m.get(field) {
+              Some(TemplateValue::String(s)) => push_escaped_rem::<true>(s, buf, &mut rem),
+              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
+              None => true,
+              _ => false,
+            }
+          } else {
+            false
+          }
+        }
+        LoopFastOp::ItemFieldUrl(field) => {
+          if let Some(m) = elem_map {
+            match m.get(field) {
+              Some(TemplateValue::String(s)) if is_fast_http_url(s) => push_escaped_rem::<true>(s, buf, &mut rem),
+              Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
+              None => true,
+              _ => false,
+            }
+          } else {
+            false
+          }
+        }
+        LoopFastOp::ItemFieldOther(field, ctx) => match elem_map {
+          Some(m) => write_map_field_fast(m, field, ctx, buf, &mut rem),
+          None => false,
+        },
+        LoopFastOp::OuterField(m, field, ctx) => write_map_field_fast(m, field, ctx, buf, &mut rem),
+        LoopFastOp::IdxAddInt(imm, quote) => match idx_val.checked_add(imm) {
+          Some(sum) => push_i64_rem(sum, quote, buf, &mut rem),
+          None => false,
+        },
+        LoopFastOp::ItemAddInt(imm, quote) => match elem {
+          TemplateValue::Int(n) => match n.checked_add(imm) {
+            Some(sum) => push_i64_rem(sum, quote, buf, &mut rem),
+            None => false,
+          },
+          _ => false,
+        },
+        LoopFastOp::OuterAddInt(sum, quote) => push_i64_rem(sum, quote, buf, &mut rem),
+        LoopFastOp::ItemTernary(field, then_str, else_str) => match elem_map {
+          Some(m) => write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem),
+          None => false,
+        },
+        LoopFastOp::OuterTernary(m, field, then_str, else_str) => write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem),
+        LoopFastOp::PropText(s) => push_escaped_rem::<false>(s, buf, &mut rem),
+        LoopFastOp::Fallback => false,
+      };
+      if !ok
+        && let Err(err) = loop_straight_line_fallback(
+          ops[op_idx],
+          prog,
+          base_env,
+          slot_buf,
+          item_slot.map(|s| (s as usize, elem)),
+          idx_slot.map(|s| (s as usize, idx_val)),
+          hosts,
+          budget,
+          buf,
+          tag_has_nonce,
+          &mut start_rem,
+          &mut rem,
+        )
+      {
+        sync_spent_to_budget(budget, start_rem, rem);
+        return Err(err);
+      }
+    }
+  }
+  sync_spent_to_budget(budget, start_rem, rem);
+  Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_loop_fast_ops_heap<'a, 's>(
+  ops: &[ExecOp], slice: &'s [TemplateValue], start_idx: usize, item_slot: Option<u32>, idx_slot: Option<u32>, slot_buf: &mut [SlotVal<'s>], base_env: &EvalEnv<'a, 's>, prog: &'a ExecProgram,
+  hosts: HostLookup<'a>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool,
+) -> Result<(), TemplateError> {
+  let heap_ops: Vec<LoopFastOp<'a, 's>> = ops.iter().map(|&op| pre_resolve_loop_op(op, item_slot, idx_slot, slot_buf, base_env, prog)).collect();
+  exec_loop_fast_ops(ops, &heap_ops, slice, start_idx, item_slot, idx_slot, slot_buf, base_env, prog, hosts, budget, buf, tag_has_nonce)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exec_straight_line_loop<'a, 's>(
   ops: &[ExecOp], slice: &'s [TemplateValue], start_idx: usize, item_slot: Option<u32>, idx_slot: Option<u32>, slot_buf: &mut [SlotVal<'s>], base_env: &EvalEnv<'a, 's>, prog: &'a ExecProgram,
   hosts: HostLookup<'a>, budget: &mut VmBudget, buf: &mut String, tag_has_nonce: &mut bool,
 ) -> Result<(), TemplateError> {
-  let pv = prog.view();
-  let (ternaries, prop_names) = (pv.ternaries, pv.prop_names);
-  let mut start_rem = budget.alloc_remaining.min(budget.output_remaining);
-  let mut rem = start_rem;
-  let mut idx = start_idx;
-  let first_before = if slice.len() >= 16 { Some(buf.len()) } else { None };
   if ops.len() <= FAST_LOOP_OPS {
     let mut fast_ops = [LoopFastOp::Fallback; FAST_LOOP_OPS];
     for (dst, &op) in fast_ops.iter_mut().zip(ops) {
       *dst = pre_resolve_loop_op(op, item_slot, idx_slot, slot_buf, base_env, prog);
     }
-    let fast_slice = &fast_ops[..ops.len()];
-    for (iter_n, elem) in slice.iter().enumerate() {
-      maybe_reserve_loop_buf(iter_n, first_before, slice.len(), rem, buf);
-      let idx_val = idx as i64;
-      let elem_map = if let TemplateValue::Map(m) = elem { Some(m) } else { None };
-      for (op_idx, &fop) in fast_slice.iter().enumerate() {
-        let ok = match fop {
-          LoopFastOp::Static(s) => {
-            if !s.is_empty() {
-              buf.push_str(s);
-            }
-            true
-          }
-          LoopFastOp::ItemFieldText(field) => elem_map.is_some_and(|m| match m.get(field) {
-            Some(TemplateValue::String(s)) => push_escaped_rem::<false>(s, buf, &mut rem),
-            Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-            None => true,
-            _ => false,
-          }),
-          LoopFastOp::ItemFieldAttr(field) => elem_map.is_some_and(|m| match m.get(field) {
-            Some(TemplateValue::String(s)) => push_escaped_rem::<true>(s, buf, &mut rem),
-            Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-            None => true,
-            _ => false,
-          }),
-          LoopFastOp::ItemFieldUrl(field) => elem_map.is_some_and(|m| match m.get(field) {
-            Some(TemplateValue::String(s)) if is_fast_http_url(s) => push_escaped_rem::<true>(s, buf, &mut rem),
-            Some(TemplateValue::Int(n)) => push_i64_rem(*n, false, buf, &mut rem),
-            None => true,
-            _ => false,
-          }),
-          LoopFastOp::ItemFieldOther(field, ctx) => elem_map.is_some_and(|m| write_map_field_fast(m, field, ctx, buf, &mut rem)),
-          LoopFastOp::OuterField(m, field, ctx) => write_map_field_fast(m, field, ctx, buf, &mut rem),
-          LoopFastOp::IdxAddInt(imm, quote) => idx_val.checked_add(imm).is_some_and(|sum| push_i64_rem(sum, quote, buf, &mut rem)),
-          LoopFastOp::ItemAddInt(imm, quote) => match elem {
-            TemplateValue::Int(n) => n.checked_add(imm).is_some_and(|sum| push_i64_rem(sum, quote, buf, &mut rem)),
-            _ => false,
-          },
-          LoopFastOp::OuterAddInt(sum, quote) => push_i64_rem(sum, quote, buf, &mut rem),
-          LoopFastOp::ItemTernary(field, then_str, else_str) => elem_map.is_some_and(|m| write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem)),
-          LoopFastOp::OuterTernary(m, field, then_str, else_str) => write_map_ternary_fast(m, field, then_str, else_str, buf, &mut rem),
-          LoopFastOp::PropText(s) => push_escaped_rem::<false>(s, buf, &mut rem),
-          LoopFastOp::Fallback => false,
-        };
-        if !ok
-          && let Err(err) = loop_straight_line_fallback(
-            ops[op_idx],
-            prog,
-            base_env,
-            slot_buf,
-            item_slot.map(|s| (s as usize, elem)),
-            idx_slot.map(|s| (s as usize, idx_val)),
-            hosts,
-            budget,
-            buf,
-            tag_has_nonce,
-            &mut start_rem,
-            &mut rem,
-          )
-        {
-          sync_spent_to_budget(budget, start_rem, rem);
-          return Err(err);
-        }
-      }
-      idx += 1;
-    }
-    sync_spent_to_budget(budget, start_rem, rem);
-    return Ok(());
+    exec_loop_fast_ops(ops, &fast_ops[..ops.len()], slice, start_idx, item_slot, idx_slot, slot_buf, base_env, prog, hosts, budget, buf, tag_has_nonce)
+  } else {
+    exec_loop_fast_ops_heap(ops, slice, start_idx, item_slot, idx_slot, slot_buf, base_env, prog, hosts, budget, buf, tag_has_nonce)
   }
-  for (iter_n, elem) in slice.iter().enumerate() {
-    maybe_reserve_loop_buf(iter_n, first_before, slice.len(), rem, buf);
-    let idx_val = idx as i64;
-    let elem_map = if let TemplateValue::Map(m) = elem { Some(m) } else { None };
-    for &op in ops {
-      match op {
-        ExecOp::StaticHtml(span) => {
-          if span.1 > 0 {
-            buf.push_str(prog.pool_str(span));
-          }
-          continue;
-        }
-        ExecOp::WriteLocalField { slot, field, ctx, .. } => {
-          if let Some(m) = resolve_loop_map(slot, item_slot, idx_slot, elem_map, slot_buf)
-            && write_map_field_fast(m, prog.pool_str(field), ctx, buf, &mut rem)
-          {
-            continue;
-          }
-        }
-        ExecOp::WriteLocalAddInt { slot, imm, ctx, .. } => {
-          let fast_int = if idx_slot == Some(slot) {
-            Some(idx_val)
-          } else if item_slot == Some(slot) {
-            if let TemplateValue::Int(n) = elem { Some(*n) } else { None }
-          } else {
-            slot_int(slot_buf, slot)
-          };
-          if write_add_int_fast(fast_int, imm, ctx, buf, &mut rem) {
-            continue;
-          }
-        }
-        ExecOp::WriteLocalFieldTernary(tidx) => {
-          let t = ternaries[tidx as usize];
-          if t.has_pre
-            && let Some(m) = resolve_loop_map(t.slot, item_slot, idx_slot, elem_map, slot_buf)
-            && write_map_ternary_fast(m, prog.pool_str(t.field), prog.pool_str(t.then_str), prog.pool_str(t.else_str), buf, &mut rem)
-          {
-            continue;
-          }
-        }
-        ExecOp::WriteRef { target: SimpleRef::PropField(pidx, check_props_key), ctx: Some(EscapeContext::Text), .. }
-          if write_prop_field_fast(base_env, prog, prop_names[pidx as usize], check_props_key, buf, &mut rem) =>
-        {
-          continue;
-        }
-        _ => {}
-      }
-      if let Err(err) = loop_straight_line_fallback(
-        op,
-        prog,
-        base_env,
-        slot_buf,
-        item_slot.map(|s| (s as usize, elem)),
-        idx_slot.map(|s| (s as usize, idx_val)),
-        hosts,
-        budget,
-        buf,
-        tag_has_nonce,
-        &mut start_rem,
-        &mut rem,
-      ) {
-        sync_spent_to_budget(budget, start_rem, rem);
-        return Err(err);
-      }
-    }
-    idx += 1;
-  }
-  sync_spent_to_budget(budget, start_rem, rem);
-  Ok(())
 }
