@@ -924,3 +924,141 @@ fn file_exporter_gzip_rotation_never_overwrites_existing_gz_file_or_symlink() {
     std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")).collect();
   assert!(leftover_tmps.is_empty(), "no staging temp files should remain: {leftover_tmps:?}");
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "worker invoked by file_exporter_sigkill_mid_gzip_rotation_recovers_cleanly"]
+fn file_exporter_sigkill_gzip_rotation_worker() {
+  use std::io::Write as _;
+
+  let Ok(path) = std::env::var("CORDIS_LOGGER_SIGKILL_GZ_PATH") else { return };
+  let start: u64 = std::env::var("CORDIS_LOGGER_SIGKILL_GZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+  let max_count: u64 = std::env::var("CORDIS_LOGGER_SIGKILL_GZ_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(2_000);
+
+  let exp = FileExporter::new(FileExporterConfig::new(&path).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(96)).with_compress(true).with_max_files(Some(32))).unwrap();
+  let pad = "gzip-sigkill-repeated-payload-".repeat(2);
+  let mut stdout = io::stdout().lock();
+  for i in start..max_count {
+    exp.export(&make_msg(i + 1, 1_700_000_000_000 + i, &format!("gz-rot-{i:05}-{pad}"))).unwrap();
+    exp.flush();
+    writeln!(stdout, "PROGRESS:{}", i + 1).unwrap();
+    stdout.flush().unwrap();
+  }
+  exp.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_sigkill_mid_gzip_rotation_recovers_cleanly() {
+  use std::io::{BufRead as _, BufReader};
+  use std::os::unix::fs::{MetadataExt as _, symlink};
+  use std::os::unix::process::ExitStatusExt as _;
+  use std::process::Stdio;
+
+  let dir = TempDir::new("file-sigkill-gzip-rotation");
+  let outside_dir = TempDir::new("file-sigkill-gzip-outside");
+  let outside_canary = outside_dir.join("canary.txt");
+  let canary_sentinel = b"ORPHAN-SYMLINK-CANARY\n";
+  std::fs::write(&outside_canary, canary_sentinel).unwrap();
+
+  let active = dir.join("rot-gz.log");
+  let exe = std::env::current_exe().unwrap();
+
+  let mut start = 0u64;
+  for round in 0..2u64 {
+    let kill_after = start + 12;
+    let mut child = Command::new(&exe)
+      .args(["--exact", "file_reopen::file_exporter_sigkill_gzip_rotation_worker", "--ignored", "--nocapture"])
+      .env("CORDIS_LOGGER_SIGKILL_GZ_PATH", &active)
+      .env("CORDIS_LOGGER_SIGKILL_GZ_START", start.to_string())
+      .env("CORDIS_LOGGER_SIGKILL_GZ_MAX", (start + 4_000).to_string())
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::inherit())
+      .spawn()
+      .unwrap();
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut last_reported = start;
+    loop {
+      line.clear();
+      let n = reader.read_line(&mut line).unwrap();
+      assert!(n > 0, "round {round}: gzip logger SIGKILL worker exited before PROGRESS:{kill_after} (last={last_reported})");
+      if let Some(rest) = line.trim().strip_prefix("PROGRESS:")
+        && let Ok(count) = rest.parse::<u64>()
+      {
+        last_reported = count;
+        if count >= kill_after {
+          break;
+        }
+      }
+    }
+
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "round {round}: expected worker killed by SIGKILL (9), got {status:?}");
+
+    // Plant an orphaned regular gzip staging temp file (simulating SIGKILL mid-stage_gzip_archive)
+    // and a symlinked temp name pointing outside the log directory (which startup cleanup must not follow or remove).
+    let orphan_tmp = dir.join(format!(".cordis-gz-999999-{round:016x}.tmp"));
+    let symlink_tmp = dir.join(format!(".cordis-gz-symlink-{round:016x}.tmp"));
+    std::fs::write(&orphan_tmp, b"partial-truncated-gzip-bytes").unwrap();
+    symlink(&outside_canary, &symlink_tmp).unwrap();
+
+    // Reopen FileExporter after SIGKILL: must sweep regular orphan temps, preserve symlink & canary,
+    // write post-recovery records, and report zero errors.
+    let recovered = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(96)).with_compress(true).with_max_files(Some(32))).unwrap();
+    assert!(!orphan_tmp.exists(), "round {round}: startup recovery must remove orphaned .cordis-gz-*.tmp regular files");
+    assert!(std::fs::symlink_metadata(&symlink_tmp).unwrap().file_type().is_symlink(), "round {round}: startup recovery must not follow or delete symlinked .cordis-gz-*.tmp entries");
+    assert_eq!(std::fs::read(&outside_canary).unwrap(), canary_sentinel, "round {round}: symlink target outside log dir must remain untouched");
+
+    let post_sn = last_reported + 10_000 + round * 10;
+    for j in 0..4u64 {
+      recovered.export(&make_msg(post_sn + j, 1_700_000_100_000 + round * 100 + j, &format!("gz-recovered-r{round}-{j}-payload-padding"))).unwrap();
+    }
+    recovered.flush();
+    recovered.shutdown();
+    assert_eq!(recovered.last_error(), None);
+
+    let active_meta = std::fs::metadata(&active).unwrap();
+    let mut gz_archive_count = 0usize;
+    let mut all_lines = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+      let entry = entry.unwrap();
+      let path = entry.path();
+      let name = entry.file_name().to_string_lossy().into_owned();
+      if name.starts_with(".cordis-gz-") && name.ends_with(".tmp") {
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink(), "round {round}: unexpected regular orphan temp file remained: {name}");
+        continue;
+      }
+      if path != active {
+        let am = std::fs::symlink_metadata(&path).unwrap();
+        assert!(am.is_file() && !am.file_type().is_symlink(), "round {round}: archive {name} must be a regular file");
+        assert_ne!((am.dev(), am.ino()), (active_meta.dev(), active_meta.ino()), "round {round}: archive {name} shares inode with active log");
+      }
+      if name.ends_with(".gz") {
+        gz_archive_count += 1;
+        let out = Command::new("gzip").args(["-dc"]).arg(&path).output().expect("gzip -dc must run");
+        assert!(out.status.success(), "round {round}: corrupt .gz archive {name}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8(out.stdout).unwrap();
+        for l in text.lines() {
+          assert!(l.starts_with("[I] reopen "), "round {round}: corrupted decompressed line in {name}: {l:?}");
+          all_lines.push(l.to_owned());
+        }
+      } else {
+        for l in read_lines(&path) {
+          assert!(l.starts_with("[I] reopen "), "round {round}: corrupted log line in {name}: {l:?}");
+          all_lines.push(l);
+        }
+      }
+    }
+    assert!(gz_archive_count > 0, "round {round}: expected compressed .gz archives after SIGKILL rotation");
+    for j in 0..4u64 {
+      let expected = format!("[I] reopen gz-recovered-r{round}-{j}-payload-padding");
+      assert!(all_lines.iter().any(|l| l == &expected), "round {round}: missing post-recovery line {expected}");
+    }
+    std::fs::remove_file(&symlink_tmp).unwrap();
+    start = last_reported + 50;
+  }
+}
