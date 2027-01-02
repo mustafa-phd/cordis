@@ -14,6 +14,8 @@ mod local_and_security;
 mod open_temp_file;
 mod seeded_rng;
 mod slice;
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+mod spooled_temp_file;
 #[cfg(feature = "memory")]
 mod walk_ignores;
 #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]

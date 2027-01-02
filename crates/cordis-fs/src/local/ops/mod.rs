@@ -440,6 +440,6 @@ mod handle;
 mod mut_ops;
 mod walk;
 use handle::read_grow;
-pub(in crate::local) use handle::{LocalFileHandle, batched_stream, open_for_write, open_temp_file_sync, stream_from_file, stream_write_chunks};
+pub(in crate::local) use handle::{LocalFileHandle, batched_stream, open_anon_temp_in_dir, open_for_write, open_temp_file_sync, stream_from_file, stream_write_chunks};
 pub(in crate::local) use mut_ops::{access_sync, copy_sync, hard_link_sync, mkdir_sync, read_link_sync, rename_sync, symlink_sync, sync_parent_dir_sync, unlink_if_inode, walk_missing_ancestors};
 pub(in crate::local) use walk::{LocalWalkState, resolve_with_root, walk_next_batch};

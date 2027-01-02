@@ -522,7 +522,7 @@ pub(in crate::local) fn open_for_write(path: &Path, root: Option<&Path>, cache: 
 }
 
 #[cfg(unix)]
-fn open_anon_temp_in_dir(dir: &CapDir, mode: u32) -> io::Result<std::fs::File> {
+pub(in crate::local) fn open_anon_temp_in_dir(dir: &CapDir, mode: u32) -> io::Result<std::fs::File> {
   use rustix::fs::{Mode, openat};
   use std::os::fd::AsFd as _;
   let raw_mode = Mode::from_raw_mode((mode & 0o7777) as _);
@@ -549,7 +549,7 @@ fn open_anon_temp_in_dir(dir: &CapDir, mode: u32) -> io::Result<std::fs::File> {
 }
 
 #[cfg(windows)]
-fn open_anon_temp_in_dir(dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
+pub(in crate::local) fn open_anon_temp_in_dir(dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
   use cap_std::fs::{OpenOptions as CapOpenOptions, OpenOptionsExt as _};
   const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
   let mut opts = CapOpenOptions::new();
@@ -566,7 +566,7 @@ fn open_anon_temp_in_dir(dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> 
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_anon_temp_in_dir(_dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
+pub(in crate::local) fn open_anon_temp_in_dir(_dir: &CapDir, _mode: u32) -> io::Result<std::fs::File> {
   Err(io::Error::new(ErrorKind::Unsupported, "anonymous temporary files are unsupported on this platform"))
 }
 

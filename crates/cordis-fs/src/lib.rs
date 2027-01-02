@@ -39,6 +39,8 @@ pub use local::safe_open::{
   self, CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
   open_file_nofollow_in, open_file_nofollow_in_dir,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub use local::{SpooledData, SpooledTempFile};
 #[cfg(feature = "memory")]
 pub use memory::{MemoryFs, MemoryTree};
 pub use path::{
