@@ -1,6 +1,6 @@
 use crate::common::{adv_ms, clock_now_ms, ms, spawn_child_ctx, yield_until};
 use cordis_core::Context;
-use cordis_timer::{JobOptions, OverlapPolicy, ScheduleError, TimerHandle, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
+use cordis_timer::{DrainOutcome, JobOptions, OverlapPolicy, ScheduleError, TimerHandle, TimerRemovalReason, TimerRemovedEvent, TimerSchedule, TimerService};
 use std::sync::{
   Arc, Barrier, Mutex,
   atomic::{AtomicUsize, Ordering},
@@ -377,6 +377,299 @@ async fn replace_existing_concurrent_races_leave_single_winner_and_cancel_losers
 
   assert_eq!(timer.active_count(), 0);
   assert_eq!(cancelled_ids.lock().unwrap().len(), expected_cancelled);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replace_existing_cross_shard_preserves_live_job_on_invalid_inactive_and_draining() {
+  let (root, timer) = (Context::new(), TimerService);
+  let rt_handle = tokio::runtime::Handle::current();
+  let now_ms = clock_now_ms(&root, &timer);
+
+  let removed = Arc::new(Mutex::new(Vec::<(u64, TimerRemovalReason)>::new()));
+  let rem_c = Arc::clone(&removed);
+  let _sub = root.on_default::<TimerRemovedEvent, _>(move |ev| {
+    if ev.name.as_deref() == Some("cross-protected") {
+      rem_c.lock().unwrap().push((ev.job_id, ev.reason));
+    }
+    Ok(())
+  });
+
+  let (tx, mut rx) = mpsc::unbounded_channel::<&'static str>();
+  let tx1 = tx.clone();
+  let live = timer
+    .schedule_in(&root, TimerSchedule::After(ms(500)), JobOptions::new().with_name("cross-protected"), move || {
+      let tx = tx1.clone();
+      async move {
+        let _ = tx.send("live-survived");
+      }
+    })
+    .unwrap();
+
+  // Helper to run a failing replacement on a fresh OS thread (distinct shard from `live`).
+  let attempt_other_shard = |ctx: Context, sched: TimerSchedule, opts: JobOptions| {
+    let rt_c = rt_handle.clone();
+    std::thread::spawn(move || {
+      let _guard = rt_c.enter();
+      timer.schedule_in(&ctx, sched, opts, || async {})
+    })
+    .join()
+    .unwrap()
+  };
+
+  // 1. Invalid options on another shard must not disturb the live timer.
+  assert_eq!(
+    attempt_other_shard(
+      root.clone(),
+      TimerSchedule::After(ms(100)),
+      JobOptions::new().with_name("cross-protected").with_replace_existing(true).with_start_at_ms(now_ms + 5_000).with_end_at_ms(now_ms + 1_000),
+    )
+    .unwrap_err(),
+    ScheduleError::InvalidWindow
+  );
+  assert_eq!(
+    attempt_other_shard(root.clone(), TimerSchedule::After(ms(100)), JobOptions::new().with_name("cross-protected").with_replace_existing(true).with_run_timeout(Duration::ZERO)).unwrap_err(),
+    ScheduleError::InvalidTimeout
+  );
+  assert_eq!(
+    attempt_other_shard(root.clone(), TimerSchedule::FixedDelay(ms(100)), JobOptions::new().with_name("cross-protected").with_replace_existing(true).with_overlap(OverlapPolicy::AllowAll))
+      .unwrap_err(),
+    ScheduleError::InvalidOverlapPolicy
+  );
+
+  // 2. InactiveContext from another shard must fail without evicting the live timer.
+  let (child_fiber, child_ctx) = spawn_child_ctx(&root).await;
+  child_fiber.dispose().await.unwrap();
+  assert_eq!(attempt_other_shard(child_ctx, TimerSchedule::After(ms(100)), JobOptions::new().with_name("cross-protected").with_replace_existing(true)).unwrap_err(), ScheduleError::InactiveContext);
+
+  assert!(live.is_active());
+  assert_eq!(timer.job_by_name("cross-protected").map(|h| h.id()), Some(live.id()));
+  assert_eq!(timer.active_count(), 1);
+  assert!(removed.lock().unwrap().is_empty());
+
+  adv_ms(500).await;
+  assert_eq!(rx.try_recv(), Ok("live-survived"));
+  yield_until(|| !live.is_active(), "cross-shard protected job completed").await;
+  assert_eq!(*removed.lock().unwrap(), vec![(live.id(), TimerRemovalReason::Completed)]);
+
+  // 3. Draining from another shard must fail with Draining without evicting the in-flight job.
+  let (started_tx, started_rx) = oneshot::channel::<()>();
+  let (release_tx, release_rx) = oneshot::channel::<()>();
+  let started_slot = Arc::new(Mutex::new(Some(started_tx)));
+  let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+  let in_flight = timer
+    .schedule_in(&root, TimerSchedule::After(ms(10)), JobOptions::new().with_name("cross-drain"), move || {
+      let s_tx = started_slot.lock().unwrap().take();
+      let r_rx = release_slot.lock().unwrap().take();
+      async move {
+        if let Some(tx) = s_tx {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = r_rx {
+          let _ = rx.await;
+        }
+      }
+    })
+    .unwrap();
+
+  adv_ms(10).await;
+  started_rx.await.unwrap();
+
+  let drain_fut = timer.drain(Some(ms(5)));
+  tokio::pin!(drain_fut);
+  tokio::time::advance(ms(5)).await;
+  let outcome = drain_fut.await;
+  assert!(!outcome.is_idle());
+
+  assert_eq!(attempt_other_shard(root.clone(), TimerSchedule::After(ms(100)), JobOptions::new().with_name("cross-drain").with_replace_existing(true)).unwrap_err(), ScheduleError::Draining);
+  assert!(in_flight.is_running());
+
+  let _ = release_tx.send(());
+  yield_until(|| !in_flight.is_running(), "cross-shard in-flight drain job finished").await;
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replace_existing_cross_shard_concurrent_fiber_disposal_preserves_live_job_on_error() {
+  let (root, timer) = (Context::new(), TimerService);
+  let rt_handle = tokio::runtime::Handle::current();
+
+  for round in 0..48usize {
+    let name = format!("cross-dispose-race-{round}");
+    let (fired_tx, mut fired_rx) = mpsc::unbounded_channel::<()>();
+    let live = timer
+      .schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(name.clone()), move || {
+        let tx = fired_tx.clone();
+        async move {
+          let _ = tx.send(());
+        }
+      })
+      .unwrap();
+
+    let (child_fiber, child_ctx) = spawn_child_ctx(&root).await;
+    let barrier = Arc::new(Barrier::new(2));
+
+    let b1 = Arc::clone(&barrier);
+    let rt_c = rt_handle.clone();
+    let name_c = name.clone();
+    let replace_thread = std::thread::spawn(move || {
+      let _guard = rt_c.enter();
+      b1.wait();
+      timer.schedule_in(&child_ctx, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(name_c).with_replace_existing(true), || async {})
+    });
+
+    let b2 = Arc::clone(&barrier);
+    let dispose_task = tokio::task::spawn_blocking(move || {
+      b2.wait();
+    });
+    dispose_task.await.unwrap();
+    child_fiber.dispose().await.unwrap();
+
+    let replace_res = replace_thread.join().unwrap();
+    match replace_res {
+      Err(ScheduleError::InactiveContext) => {
+        // Replacement failed: the original live timer on the other shard MUST remain intact and runnable.
+        assert!(live.is_active(), "round {round}: failed cross-shard replacement must not destroy live timer");
+        assert_eq!(timer.job_by_name(&name).map(|h| h.id()), Some(live.id()));
+        assert_eq!(timer.active_count(), 1);
+        assert!(live.trigger(), "round {round}: surviving live timer must still be triggerable");
+        tokio::time::timeout(Duration::from_secs(2), fired_rx.recv()).await.expect("surviving live timer fired").expect("channel open");
+        yield_until(|| !live.is_active(), "surviving live timer completed").await;
+      }
+      Ok(new_h) => {
+        assert!(!live.is_active(), "round {round}: succeeded cross-shard replacement must cancel previous timer");
+        yield_until(|| !new_h.is_active(), "replaced job disposed with child fiber").await;
+      }
+      Err(other) => panic!("round {round}: unexpected error {other:?}"),
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.job_by_name(&name).is_none());
+  }
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replace_existing_cross_shard_bidirectional_lock_order_no_deadlock() {
+  let (root, timer) = (Context::new(), TimerService);
+  let rt_handle = tokio::runtime::Handle::current();
+
+  // Seed two named jobs on distinct shards.
+  let seed_a = {
+    let (r, rt) = (root.clone(), rt_handle.clone());
+    std::thread::spawn(move || {
+      let _guard = rt.enter();
+      timer.schedule_in(&r, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("bidir-a"), || async {}).unwrap()
+    })
+    .join()
+    .unwrap()
+  };
+  let seed_b = {
+    let (r, rt) = (root.clone(), rt_handle.clone());
+    std::thread::spawn(move || {
+      let _guard = rt.enter();
+      timer.schedule_in(&r, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name("bidir-b"), || async {}).unwrap()
+    })
+    .join()
+    .unwrap()
+  };
+  assert!(seed_a.is_active() && seed_b.is_active());
+
+  const THREADS: usize = 8;
+  const ITERS: usize = 25;
+  let barrier = Arc::new(Barrier::new(THREADS));
+  let mut joins = Vec::with_capacity(THREADS);
+
+  for tid in 0..THREADS {
+    let (b, r, rt) = (Arc::clone(&barrier), root.clone(), rt_handle.clone());
+    joins.push(std::thread::spawn(move || {
+      let _guard = rt.enter();
+      b.wait();
+      for _ in 0..ITERS {
+        let (first, second) = if tid % 2 == 0 { ("bidir-a", "bidir-b") } else { ("bidir-b", "bidir-a") };
+        let _ = timer.schedule_in(&r, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(first).with_replace_existing(true), || async {}).unwrap();
+        let _ = timer.schedule_in(&r, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(second).with_replace_existing(true), || async {}).unwrap();
+      }
+    }));
+  }
+
+  for j in joins {
+    j.join().unwrap();
+  }
+
+  let wa = timer.job_by_name("bidir-a").expect("bidir-a must have an active winner");
+  let wb = timer.job_by_name("bidir-b").expect("bidir-b must have an active winner");
+  assert!(wa.is_active() && wb.is_active());
+  assert_eq!(timer.active_count(), 2);
+
+  wa.cancel();
+  wb.cancel();
+  assert_eq!(timer.active_count(), 0);
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replace_existing_cross_shard_racing_drain_detach_never_orphans_jobs() {
+  let (root, timer) = (Context::new(), TimerService);
+  let rt_handle = tokio::runtime::Handle::current();
+
+  for round in 0..32usize {
+    let name = format!("cross-detach-race-{round}");
+    let seed = timer.schedule_in(&root, TimerSchedule::After(Duration::from_secs(60)), JobOptions::new().with_name(name.clone()), || async {}).unwrap();
+    assert!(seed.is_active());
+
+    let (fired_tx, mut fired_rx) = oneshot::channel::<()>();
+    let fired_slot = Arc::new(Mutex::new(Some(fired_tx)));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let b1 = Arc::clone(&barrier);
+    let r1 = root.clone();
+    let rt1 = rt_handle.clone();
+    let name_c = name.clone();
+    let replace_thread = std::thread::spawn(move || {
+      let _guard = rt1.enter();
+      b1.wait();
+      timer.schedule_in(&r1, TimerSchedule::After(Duration::ZERO), JobOptions::new().with_name(name_c).with_replace_existing(true), move || {
+        let tx = fired_slot.lock().unwrap().take();
+        async move {
+          if let Some(tx) = tx {
+            let _ = tx.send(());
+          }
+        }
+      })
+    });
+
+    let b2 = Arc::clone(&barrier);
+    let drain_task = tokio::spawn(async move {
+      tokio::task::spawn_blocking(move || b2.wait()).await.unwrap();
+      timer.drain(Some(Duration::from_secs(2))).await
+    });
+
+    let replace_res = replace_thread.join().unwrap();
+    let drain_outcome = drain_task.await.unwrap();
+    assert_eq!(drain_outcome, DrainOutcome::Idle);
+
+    match replace_res {
+      Err(ScheduleError::Draining) => {
+        assert!(!seed.is_active());
+      }
+      Ok(h) => {
+        // Must never be orphaned on a detached scheduler: it either fired cleanly or was drained.
+        yield_until(|| !h.is_active(), "cross-shard replacement must complete or be drained, never orphaned").await;
+        if !h.is_cancelled() {
+          tokio::time::timeout(Duration::from_secs(2), &mut fired_rx).await.expect("completed replacement must have fired").expect("channel open");
+        }
+      }
+      Err(other) => panic!("round {round}: unexpected error {other:?}"),
+    }
+
+    assert_eq!(timer.drain(Some(Duration::from_secs(2))).await, DrainOutcome::Idle);
+    assert_eq!(timer.active_count(), 0);
+  }
 
   root.fiber().dispose().await.unwrap();
 }
