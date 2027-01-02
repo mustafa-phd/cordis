@@ -65,6 +65,18 @@ fn create_gzip_temp_file(dir: &CapDir) -> io::Result<(File, TempCleanup<'_>)> {
   Err(io::Error::new(io::ErrorKind::AlreadyExists, "exceeded 64 gzip temp file collision retries"))
 }
 
+fn rename_no_clobber(dir: &CapDir, from: &str, to: &str) -> io::Result<()> {
+  match rename_noreplace(dir, OsStr::new(from), OsStr::new(to)) {
+    Ok(()) => Ok(()),
+    Err(e) if e.kind() == io::ErrorKind::Unsupported => match dir.symlink_metadata(to) {
+      Err(me) if me.kind() == io::ErrorKind::NotFound => dir.rename(from, dir, to),
+      Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "archive destination already exists")),
+      Err(me) => Err(me),
+    },
+    Err(e) => Err(e),
+  }
+}
+
 fn stage_gzip_archive(dir: &CapDir, src_name: &str, gz_name: &str) -> io::Result<u64> {
   let mut src = open_regular_file_in_dir(dir, OsStr::new(src_name), false)?;
   let (mut dst, mut cleanup) = create_gzip_temp_file(dir)?;
@@ -72,11 +84,7 @@ fn stage_gzip_archive(dir: &CapDir, src_name: &str, gz_name: &str) -> io::Result
   dst.flush()?;
   drop(dst);
   drop(src);
-  match rename_noreplace(dir, OsStr::new(&cleanup.name), OsStr::new(gz_name)) {
-    Ok(()) => {}
-    Err(e) if e.kind() == io::ErrorKind::Unsupported => dir.rename(&cleanup.name, dir, gz_name)?,
-    Err(e) => return Err(e),
-  }
+  rename_no_clobber(dir, &cleanup.name, gz_name)?;
   cleanup.committed = true;
   let _ = dir.remove_file(src_name);
   Ok(compressed)
@@ -304,10 +312,10 @@ impl FileState {
     self.last_error.clear();
     Ok(())
   }
-  fn archive_active_file(&mut self, archive_bucket: u64, ts_ms: u64) -> io::Result<Option<CachedArchive>> {
+  fn archive_active_file(&mut self, archive_bucket: u64, ts_ms: u64) -> io::Result<(Option<CachedArchive>, Option<io::Error>)> {
     let archived_bytes = match self.dir.symlink_metadata(&self.file_name) {
       Ok(m) if !m.is_file() => return Err(invalid(if m.file_type().is_symlink() { "symlinked log file" } else { "log path is not a regular file" })),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
       Err(e) => return Err(e),
       Ok(m) => m.len(),
     };
@@ -342,31 +350,27 @@ impl FileState {
       let renamed = if gz_exists {
         false
       } else {
-        match rename_noreplace(&self.dir, OsStr::new(&self.file_name), OsStr::new(&cand)) {
+        match rename_no_clobber(&self.dir, &self.file_name, &cand) {
           Ok(()) => true,
           Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-          Err(e) if e.kind() == io::ErrorKind::Unsupported => match self.dir.symlink_metadata(&cand) {
-            Err(me) if me.kind() == io::ErrorKind::NotFound => {
-              self.dir.rename(&self.file_name, &self.dir, &cand)?;
-              true
-            }
-            Ok(_) => false,
-            Err(me) => return Err(me),
-          },
+          Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
           Err(e) => return Err(e),
         }
       };
       if renamed {
-        let (final_name, final_bytes) = if let Some(gz_name) = gz_cand {
-          let bytes = stage_gzip_archive(&self.dir, &cand, &gz_name)?;
-          (OsString::from(gz_name), bytes)
+        let (final_name, final_bytes, mut deferred_err) = if let Some(gz_name) = gz_cand {
+          match stage_gzip_archive(&self.dir, &cand, &gz_name) {
+            Ok(bytes) => (OsString::from(gz_name), bytes, None),
+            Err(e) => (OsString::from(cand), archived_bytes, Some(e)),
+          }
         } else {
-          (OsString::from(cand), archived_bytes)
+          (OsString::from(cand), archived_bytes, None)
         };
-        sync_dir(&self.dir)?;
+        if let Err(e) = sync_dir(&self.dir) {
+          deferred_err.get_or_insert(e);
+        }
         self.last_archive = Some(LastArchive { bucket: archive_bucket, stamp_buf: sb, stamp_len: sl, seq });
-        return Ok(Some(CachedArchive { stamp: sb, seq, name: final_name, bytes: final_bytes, ts_ms }));
+        return Ok((Some(CachedArchive { stamp: sb, seq, name: final_name, bytes: final_bytes, ts_ms }), deferred_err));
       }
       if !std::mem::replace(&mut scanned, true) {
         self.archives = None;
@@ -450,12 +454,15 @@ impl FileState {
     }
     let rotate = crossed || over_size;
     let mut just_archived = None;
+    let mut deferred_err = None;
     if rotate {
       self.flush_buf()?;
       self.file = None;
       let archive_bucket = if bms == 0 { b } else { self.bucket.unwrap_or(b) };
       let archive_ts_ms = self.last_write_ts.unwrap_or_else(|| if crossed { archive_bucket.saturating_mul(self.cadence_secs()).saturating_mul(1_000) } else { ts });
-      if let Some(arch) = self.archive_active_file(archive_bucket, archive_ts_ms)? {
+      let (archived, arch_err) = self.archive_active_file(archive_bucket, archive_ts_ms)?;
+      deferred_err = arch_err;
+      if let Some(arch) = archived {
         just_archived = Some((arch.name.clone(), arch.ts_ms));
         if let Some(archives) = self.archives.as_mut() {
           self.archives_total_bytes = self.archives_total_bytes.saturating_add(arch.bytes);
@@ -480,10 +487,13 @@ impl FileState {
     }
     self.size = self.size.saturating_add(rec_len);
     self.last_write_ts = Some(self.last_write_ts.map_or(ts, |prev| prev.max(ts)));
-    if rotate && self.has_retention() {
-      self.prune_cached(ts, just_archived.as_ref())?;
+    if rotate
+      && self.has_retention()
+      && let Err(e) = self.prune_cached(ts, just_archived.as_ref())
+    {
+      deferred_err.get_or_insert(e);
     }
-    Ok(())
+    deferred_err.map_or(Ok(()), Err)
   }
 }
 pub struct FileExporter {

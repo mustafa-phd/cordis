@@ -810,3 +810,117 @@ fn file_exporter_gzip_rotation_ignores_preplanted_tmp_symlink() {
     std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")).collect();
   assert!(leftover_tmps.is_empty(), "no staging temp files should remain after rotation: {leftover_tmps:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_gzip_staging_failure_preserves_batch_and_tracks_uncompressed_archive() {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let dir = TempDir::new("file-gzip-staging-fail");
+  let active = dir.join("app.log");
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true).with_max_files(Some(2))).unwrap();
+
+  let pad = "repeated-log-payload-for-staging-failure-".repeat(3);
+  let base_ts = 1_700_000_000_000u64;
+
+  // Write the first record (>128B) and flush so the next write triggers rotation.
+  exp.export(&make_msg(1, base_ts, &format!("before-fail-{pad}"))).unwrap();
+  exp.flush();
+
+  // Strip read permission from the active log so renaming it to the uncompressed archive succeeds
+  // (rename only needs directory write permission) while stage_gzip_archive fails opening it for read.
+  std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o200)).unwrap();
+  if std::fs::File::open(&active).is_ok() {
+    // Running as root bypasses DAC read bits; restore perms and exit early.
+    std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644)).unwrap();
+    exp.shutdown();
+    return;
+  }
+
+  // Trigger rotation with record 2: gzip staging must fail, record 2 must NOT be lost,
+  // and the uncompressed archive must remain intact and tracked.
+  exp.export(&make_msg(2, base_ts + 1_000, &format!("surviving-batch-{pad}"))).unwrap();
+  exp.flush();
+
+  assert!(exp.last_error().is_some(), "gzip staging failure must surface via last_error()");
+  let active_lines = read_lines(&active);
+  assert_eq!(active_lines, vec![format!("[I] reopen surviving-batch-{pad}")], "incoming write batch must not be lost when gzip staging fails");
+
+  let uncompressed = dir.join("app.log.2023-11-14.000001");
+  assert!(uncompressed.exists(), "fallback uncompressed archive must remain on disk");
+  assert!(!dir.join("app.log.2023-11-14.000001.gz").exists(), "failed gzip archive must not be committed");
+  std::fs::set_permissions(&uncompressed, std::fs::Permissions::from_mode(0o644)).unwrap();
+  assert_eq!(read_lines(&uncompressed), vec![format!("[I] reopen before-fail-{pad}")]);
+
+  let leftover_tmps: Vec<String> =
+    std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")).collect();
+  assert!(leftover_tmps.is_empty(), "failed gzip staging must clean up temp files: {leftover_tmps:?}");
+
+  // Trigger two more rotations (000002.gz and 000003.gz). Because max_files=2 and the fallback
+  // uncompressed 000001 archive was tracked (not stranded), retention must prune 000001.
+  exp.export(&make_msg(3, base_ts + 2_000, &format!("after-fail-a-{pad}"))).unwrap();
+  exp.export(&make_msg(4, base_ts + 3_000, &format!("after-fail-b-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.last_error(), None, "subsequent successful rotations must clear last_error()");
+  assert!(!uncompressed.exists(), "tracked fallback uncompressed archive must be pruned by max_files=2");
+  let mut archives: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("app.log.")).collect();
+  archives.sort();
+  assert_eq!(archives, vec!["app.log.2023-11-14.000002.gz", "app.log.2023-11-14.000003.gz"]);
+  assert_eq!(read_lines(&active), vec![format!("[I] reopen after-fail-b-{pad}")]);
+}
+
+#[test]
+fn file_exporter_gzip_rotation_never_overwrites_existing_gz_file_or_symlink() {
+  let dir = TempDir::new("file-gzip-no-clobber-gz");
+  let active = dir.join("app.log");
+
+  // Pinned timestamp 1_700_000_000_000 ms is 2023-11-14 UTC.
+  let base_ts = 1_700_000_000_000u64;
+  let existing_gz = dir.join("app.log.2023-11-14.000001.gz");
+  let existing_sentinel = b"PREEXISTING-GZ-FILE-SENTINEL\n";
+  std::fs::write(&existing_gz, existing_sentinel).unwrap();
+
+  #[cfg(unix)]
+  let (outside_dir, outside_canary, sym_gz) = {
+    use std::os::unix::fs::symlink;
+    let outside = TempDir::new("file-gzip-no-clobber-outside");
+    let canary = outside.join("canary.txt");
+    std::fs::write(&canary, b"PREEXISTING-GZ-SYMLINK-CANARY\n").unwrap();
+    let sym = dir.join("app.log.2023-11-14.000002.gz");
+    symlink(&canary, &sym).unwrap();
+    (outside, canary, sym)
+  };
+  #[cfg(unix)]
+  let _keep_outside = outside_dir;
+
+  let exp = FileExporter::new(FileExporterConfig::new(&active).with_exporter_config(block_cfg()).with_rotation(RotationPolicy::Size(128)).with_compress(true)).unwrap();
+  let pad = "repeated-log-payload-for-gz-no-clobber-".repeat(3);
+  exp.export(&make_msg(1, base_ts, &format!("first-gz-{pad}"))).unwrap();
+  exp.export(&make_msg(2, base_ts + 1_000, &format!("second-gz-{pad}"))).unwrap();
+  exp.flush();
+  exp.shutdown();
+
+  assert_eq!(exp.last_error(), None);
+  assert_eq!(std::fs::read(&existing_gz).unwrap(), existing_sentinel, "pre-existing .gz file must not be overwritten");
+  #[cfg(unix)]
+  {
+    assert!(std::fs::symlink_metadata(&sym_gz).unwrap().file_type().is_symlink(), "pre-existing .gz symlink must remain a symlink");
+    assert_eq!(std::fs::read(&outside_canary).unwrap(), b"PREEXISTING-GZ-SYMLINK-CANARY\n", "pre-existing .gz symlink target must not be overwritten");
+  }
+
+  let expected_name = if cfg!(unix) { "app.log.2023-11-14.000003.gz" } else { "app.log.2023-11-14.000002.gz" };
+  let rotated_gz = dir.join(expected_name);
+  let meta = std::fs::symlink_metadata(&rotated_gz).unwrap();
+  assert!(meta.is_file() && !meta.file_type().is_symlink(), "{expected_name} must be a regular file");
+  let out = Command::new("gzip").args(["-dc"]).arg(&rotated_gz).output().expect("gzip -dc must run");
+  assert!(out.status.success(), "gzip -dc failed on {expected_name}: {}", String::from_utf8_lossy(&out.stderr));
+  let text = String::from_utf8(out.stdout).unwrap();
+  assert!(text.contains(&format!("[I] reopen first-gz-{pad}")), "unexpected decompressed content in {expected_name}: {text:?}");
+  assert_eq!(read_lines(&active), vec![format!("[I] reopen second-gz-{pad}")]);
+
+  let leftover_tmps: Vec<String> =
+    std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".cordis-gz-") && n.ends_with(".tmp")).collect();
+  assert!(leftover_tmps.is_empty(), "no staging temp files should remain: {leftover_tmps:?}");
+}
