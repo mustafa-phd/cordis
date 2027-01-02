@@ -12768,3 +12768,40 @@ async fn suspense_list_forwards_backwards_together_and_unrelated_sections() {
     render_to_string(suspense_list(RevealOrder::Together, Some(SuspenseListTail::Hidden), [suspense("fb", async { h("span").text("X") }), suspense("fb", async { h("span").text("Y") })])).await;
   assert_eq!(sync_out, "<span>X</span><span>Y</span>");
 }
+
+#[tokio::test]
+async fn deeply_nested_suspense_list_streams_without_stack_overflow() {
+  use cordis_ssr::{RevealOrder, SuspenseListTail, suspense_list};
+
+  // 1. 2,000-level deep SuspenseList tree (far beyond REC_WALK_DEPTH = 64) with Hidden tail.
+  let mut deep = suspense("fb-deep-leaf", async { h("p").text("DEEP-OK") });
+  for _ in 0..2_000 {
+    deep = suspense_list(RevealOrder::Forwards, Some(SuspenseListTail::Hidden), [deep]);
+  }
+  let mut stream = render_stream_with_options(deep, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let shell = stream.next().await.expect("deep shell").expect("ok");
+  assert!(!shell.contains("fb-deep-leaf"), "Hidden tail must suppress leaf fallback on heap stack: {shell}");
+  let mut rest = String::new();
+  while let Some(chunk) = stream.next().await {
+    rest.push_str(&chunk.expect("ok"));
+  }
+  assert!(rest.contains("DEEP-OK"), "deeply nested SuspenseList must resolve leaf content: {rest}");
+
+  // 2. Deeply nested SuspenseList with Collapsed tail past REC_WALK_DEPTH verifies per-item fallback visibility and restoration.
+  let inner_collapsed =
+    suspense_list(RevealOrder::Forwards, Some(SuspenseListTail::Collapsed), [suspense("fb-vis", async { h("span").text("COL-0") }), suspense("fb-hid", async { h("span").text("COL-1") })]);
+  let mut wrapped = h("div").children([inner_collapsed, suspense("fb-after", async { h("span").text("AFTER") })]);
+  for _ in 0..128 {
+    wrapped = suspense_list(RevealOrder::Forwards, None, [wrapped]);
+  }
+  let mut col_stream = render_stream_with_options(wrapped, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let col_shell = col_stream.next().await.expect("collapsed shell").expect("ok");
+  assert!(col_shell.contains("fb-vis"), "first Collapsed item must remain visible past REC_WALK_DEPTH: {col_shell}");
+  assert!(!col_shell.contains("fb-hid"), "second Collapsed item must be hidden past REC_WALK_DEPTH: {col_shell}");
+  assert!(col_shell.contains("fb-after"), "sibling after Collapsed list must restore fallback visibility: {col_shell}");
+  let mut col_rest = String::new();
+  while let Some(chunk) = col_stream.next().await {
+    col_rest.push_str(&chunk.expect("ok"));
+  }
+  assert!(col_rest.contains("COL-0") && col_rest.contains("COL-1") && col_rest.contains("AFTER"), "all deep items must resolve: {col_rest}");
+}

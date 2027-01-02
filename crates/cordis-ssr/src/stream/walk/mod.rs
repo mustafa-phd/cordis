@@ -49,6 +49,8 @@ enum Frame {
   Node(Html),
   Close(&'static str, TagFlags, bool),
   EndSlot(u64),
+  SetHideFallback(bool),
+  EndSuspenseList(RevealOrder, usize, bool),
 }
 pub(super) enum Seg {
   Html(String),
@@ -228,6 +230,11 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         self.mode.on_end_slot(id, self.out.len());
       }
       Frame::Node(node) => self.walk_node(node, 0),
+      Frame::SetHideFallback(hide) => self.hide_suspense_fallback = hide,
+      Frame::EndSuspenseList(order, pend_start, prev_hide) => {
+        self.hide_suspense_fallback = prev_hide;
+        self.mode.record_suspense_list(order, pend_start);
+      }
     }
   }
   #[cold]
@@ -244,17 +251,6 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     self.walk_node(child, depth - 1);
     if depth == 1 && self.stack.len() > base {
       self.drain_stack(base);
-    }
-  }
-  fn walk_subtree(&mut self, child: Html, depth: usize) {
-    if depth > 0 {
-      self.walk_child(child, depth);
-    } else {
-      let base = self.stack.len();
-      self.walk_node(child, 0);
-      if self.stack.len() > base {
-        self.drain_stack(base);
-      }
     }
   }
   #[inline(always)]
@@ -603,13 +599,29 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           },
           _ => None,
         };
+        let hide_for = |idx: usize| match tail {
+          None => prev_hide,
+          Some(SuspenseListTail::Hidden) => true,
+          Some(SuspenseListTail::Collapsed) => prev_hide || visible_idx != Some(idx),
+        };
+        if depth == 0 {
+          self.stack.push(Frame::EndSuspenseList(order, pend_start, prev_hide));
+          if matches!(tail, Some(SuspenseListTail::Collapsed)) {
+            for (idx, item) in items.into_iter().enumerate().rev() {
+              self.stack.push(Frame::Node(item));
+              self.stack.push(Frame::SetHideFallback(hide_for(idx)));
+            }
+          } else {
+            self.stack.extend(items.into_iter().rev().map(Frame::Node));
+            if matches!(tail, Some(SuspenseListTail::Hidden)) {
+              self.stack.push(Frame::SetHideFallback(true));
+            }
+          }
+          return;
+        }
         for (idx, item) in items.into_iter().enumerate() {
-          self.hide_suspense_fallback = match tail {
-            None => prev_hide,
-            Some(SuspenseListTail::Hidden) => true,
-            Some(SuspenseListTail::Collapsed) => prev_hide || visible_idx != Some(idx),
-          };
-          self.walk_subtree(item, depth);
+          self.hide_suspense_fallback = hide_for(idx);
+          self.walk_child(item, depth);
           if self.budget.err.is_some() {
             self.hide_suspense_fallback = prev_hide;
             return;
