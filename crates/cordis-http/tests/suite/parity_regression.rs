@@ -1,44 +1,11 @@
-use std::collections::HashMap;
 use std::sync::{
   Arc, Mutex,
   atomic::{AtomicUsize, Ordering},
 };
 
 use cordis_core::Context;
-use cordis_http::{
-  CacheConfig, CacheFuture, CachedResponse, FetchFuture, FetchInit, Http, HttpCacheStore, HttpConfig, HttpHeaders, HttpResponse, HttpTransport, HttpVersion, HttpVersionPolicy, InformationalHook,
-  InformationalResponse, RequestConfig,
-};
+use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport, HttpVersion, HttpVersionPolicy, InformationalHook, InformationalResponse, RequestConfig};
 use url::Url;
-
-/// Minimal custom `HttpCacheStore` that intentionally stores only by `(method, url)` without
-/// implementing `Vary` matching itself, exercising `SharedCacheStore`'s RFC 9111 enforcement.
-#[derive(Default)]
-struct NaiveCustomCacheStore {
-  entries: Mutex<HashMap<(String, String), CachedResponse>>,
-}
-
-impl HttpCacheStore for NaiveCustomCacheStore {
-  fn get(&self, method: &str, url: &str, _req_headers: &HttpHeaders) -> CacheFuture<Option<CachedResponse>> {
-    let hit = self.entries.lock().unwrap().get(&(method.to_ascii_uppercase(), url.to_owned())).cloned();
-    Box::pin(std::future::ready(hit))
-  }
-
-  fn put(&self, method: &str, url: &str, entry: CachedResponse) -> CacheFuture<()> {
-    self.entries.lock().unwrap().insert((method.to_ascii_uppercase(), url.to_owned()), entry);
-    Box::pin(std::future::ready(()))
-  }
-
-  fn delete_url(&self, url: &str) -> CacheFuture<()> {
-    self.entries.lock().unwrap().retain(|(_, u), _| u != url);
-    Box::pin(std::future::ready(()))
-  }
-
-  fn clear(&self) -> CacheFuture<()> {
-    self.entries.lock().unwrap().clear();
-    Box::pin(std::future::ready(()))
-  }
-}
 
 type SeqHandler = Arc<dyn Fn(usize, &FetchInit) -> HttpResponse + Send + Sync>;
 
@@ -53,82 +20,6 @@ impl HttpTransport for SequenceTransport {
     let resp = (self.handler)(n, &init);
     Box::pin(std::future::ready(Ok(resp)))
   }
-}
-
-#[tokio::test]
-async fn custom_cache_store_enforces_vary_auth_fingerprint_and_nostore_vary_star_invalidation() {
-  let store = Arc::new(NaiveCustomCacheStore::default());
-  let calls = Arc::new(AtomicUsize::new(0));
-  let transport = Arc::new(SequenceTransport {
-    calls: Arc::clone(&calls),
-    handler: Arc::new(|n, init| match n {
-      0 => HttpResponse::new(200, "OK", "en-body").with_header("cache-control", "max-age=60").with_header("vary", "accept-language"),
-      1 => HttpResponse::new(200, "OK", "fr-body").with_header("cache-control", "max-age=60").with_header("vary", "accept-language"),
-      2 => HttpResponse::new(200, "OK", format!("auth-{}", init.headers.get("authorization").unwrap_or_default())).with_header("cache-control", "private, max-age=60"),
-      3 => HttpResponse::new(200, "OK", "other-user").with_header("cache-control", "private, max-age=60"),
-      4 => HttpResponse::new(200, "OK", "cached-before-invalidation").with_header("cache-control", "max-age=60"),
-      5 => HttpResponse::new(200, "OK", "fresh-no-store").with_header("cache-control", "no-store"),
-      6 => HttpResponse::new(200, "OK", "after-no-store").with_header("cache-control", "max-age=60"),
-      7 => HttpResponse::new(200, "OK", "fresh-vary-star").with_header("cache-control", "max-age=60").with_header("vary", "*"),
-      _ => HttpResponse::new(200, "OK", "after-vary-star"),
-    }),
-  });
-
-  let ctx = Context::new();
-  let http = Http::register_with_transport(&ctx, HttpConfig::new().cache(CacheConfig::new().shared(false)).cache_store(store.clone()), transport.clone()).unwrap();
-
-  // 1. Vary mismatch must miss even when custom store ignores Vary.
-  let r0 = http.get("https://cache.test/item").header("accept-language", "en").send().await.unwrap();
-  assert_eq!(r0.text().await.unwrap(), "en-body");
-  assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-  let r0_hit = http.get("https://cache.test/item").header("accept-language", "en").send().await.unwrap();
-  assert_eq!(r0_hit.text().await.unwrap(), "en-body");
-  assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-  let r1_miss = http.get("https://cache.test/item").header("accept-language", "fr").send().await.unwrap();
-  assert_eq!(r1_miss.text().await.unwrap(), "fr-body");
-  assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-  // 2. Authenticated lookups must hit across separate Http/SharedCacheStore instances sharing the same custom store.
-  let r_auth = http.get("https://cache.test/private").header("authorization", "Bearer alice").send().await.unwrap();
-  assert_eq!(r_auth.text().await.unwrap(), "auth-Bearer alice");
-  assert_eq!(calls.load(Ordering::SeqCst), 3);
-
-  let ctx2 = Context::new();
-  let http2 = Http::register_with_transport(&ctx2, HttpConfig::new().cache(CacheConfig::new().shared(false)).cache_store(store.clone()), transport.clone()).unwrap();
-
-  let r_auth_hit = http2.get("https://cache.test/private").header("authorization", "Bearer alice").send().await.unwrap();
-  assert_eq!(r_auth_hit.text().await.unwrap(), "auth-Bearer alice");
-  assert_eq!(calls.load(Ordering::SeqCst), 3);
-
-  // Different credentials must miss.
-  let r_auth_other = http2.get("https://cache.test/private").header("authorization", "Bearer bob").send().await.unwrap();
-  assert_eq!(r_auth_other.text().await.unwrap(), "other-user");
-  assert_eq!(calls.load(Ordering::SeqCst), 4);
-
-  // 3. `Cache-Control: no-store` invalidates previously cached entry for the URL.
-  let r_inv1 = http.get("https://cache.test/inval-nostore").send().await.unwrap();
-  assert_eq!(r_inv1.text().await.unwrap(), "cached-before-invalidation");
-  assert_eq!(calls.load(Ordering::SeqCst), 5);
-
-  let r_nostore = http.get("https://cache.test/inval-nostore").header("cache-control", "no-cache").send().await.unwrap();
-  assert_eq!(r_nostore.text().await.unwrap(), "fresh-no-store");
-  assert_eq!(calls.load(Ordering::SeqCst), 6);
-
-  // Entry must have been deleted by no-store, so next normal GET hits origin again.
-  let r_after_nostore = http.get("https://cache.test/inval-nostore").send().await.unwrap();
-  assert_eq!(r_after_nostore.text().await.unwrap(), "after-no-store");
-  assert_eq!(calls.load(Ordering::SeqCst), 7);
-
-  // 4. `Vary: *` invalidates previously cached entry for the URL.
-  let r_vary_star = http.get("https://cache.test/inval-nostore").header("cache-control", "no-cache").send().await.unwrap();
-  assert_eq!(r_vary_star.text().await.unwrap(), "fresh-vary-star");
-  assert_eq!(calls.load(Ordering::SeqCst), 8);
-
-  let r_after_vary_star = http.get("https://cache.test/inval-nostore").send().await.unwrap();
-  assert_eq!(r_after_vary_star.text().await.unwrap(), "after-vary-star");
-  assert_eq!(calls.load(Ordering::SeqCst), 9);
 }
 
 #[tokio::test]

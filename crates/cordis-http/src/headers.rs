@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 pub use cordis_integrity::{is_valid_http_field_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, validate_authority_and_host, validate_http_headers};
 #[cfg(not(target_arch = "wasm32"))]
 use ntex::http::header::{ACCEPT_ENCODING, HeaderName, HeaderValue, SET_COOKIE};
@@ -5,6 +6,18 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 use std::{borrow::Cow, collections::HashMap, fmt, sync::Arc, sync::LazyLock};
+use zeroize::Zeroizing;
+
+pub(crate) fn encode_basic_auth(user: &str, pass: &str) -> String {
+  let mut raw = Zeroizing::new(Vec::with_capacity(user.len() + 1 + pass.len()));
+  raw.extend_from_slice(user.as_bytes());
+  raw.push(b':');
+  raw.extend_from_slice(pass.as_bytes());
+  let mut out = String::with_capacity(6 + raw.len().div_ceil(3) * 4);
+  out.push_str("Basic ");
+  BASE64_STANDARD.encode_string(&*raw, &mut out);
+  out
+}
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 #[cfg(not(all(not(target_arch = "wasm32"), feature = "compression")))]
@@ -78,87 +91,10 @@ fn is_sensitive_header_name(name: &str) -> bool {
       | b"x-goog-api-key"
   )
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AgeBuf {
-  len: u8,
-  bytes: [u8; 20],
-}
-impl AgeBuf {
-  #[inline]
-  fn from_u64(v: u64) -> Self {
-    let mut bytes = [0u8; 20];
-    let n = cordis_integrity::ascii::fmt_u64(v, &mut bytes).len();
-    Self { len: n as u8, bytes }
-  }
-  #[inline]
-  fn as_str(&self) -> &str {
-    std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("0")
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  #[inline]
-  fn as_bytes(&self) -> &[u8] {
-    &self.bytes[..usize::from(self.len)]
-  }
-}
-#[inline]
-fn is_age_str(k: &str) -> bool {
-  k.eq_ignore_ascii_case("age")
-}
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn is_age_ntex(k: &HeaderName) -> bool {
-  *k == ntex::http::header::AGE
-}
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpHeaders {
   map: Arc<HeaderMapInner>,
-  age_override: Option<AgeBuf>,
 }
-impl PartialEq for HttpHeaders {
-  fn eq(&self, other: &Self) -> bool {
-    if self.age_override == other.age_override && self.map == other.map {
-      return true;
-    }
-    if self.age_override.is_none() && other.age_override.is_none() {
-      return false;
-    }
-    if self.len() != other.len() || self.get("age") != other.get("age") {
-      return false;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      for k in self.map.keys() {
-        if is_age_ntex(k) {
-          continue;
-        }
-        if !self.map.get_all(k).eq(other.map.get_all(k)) {
-          return false;
-        }
-      }
-      for k in other.map.keys() {
-        if !is_age_ntex(k) && !self.map.contains_key(k) {
-          return false;
-        }
-      }
-      true
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      for (k, v) in self.map.iter() {
-        if k != "age" && other.map.get(k) != Some(v) {
-          return false;
-        }
-      }
-      for k in other.map.keys() {
-        if k != "age" && !self.map.contains_key(k) {
-          return false;
-        }
-      }
-      true
-    }
-  }
-}
-impl Eq for HttpHeaders {}
 impl fmt::Debug for HttpHeaders {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let mut map = f.debug_map();
@@ -171,7 +107,7 @@ impl fmt::Debug for HttpHeaders {
 }
 impl Default for HttpHeaders {
   fn default() -> Self {
-    Self { map: Arc::clone(&EMPTY_HEADERS), age_override: None }
+    Self { map: Arc::clone(&EMPTY_HEADERS) }
   }
 }
 #[derive(Serialize, Deserialize)]
@@ -202,44 +138,11 @@ macro_rules! hdr_pairs {
 impl HttpHeaders {
   default_new!();
   hdr_pairs!(mode: [set_sanitized, append_sanitized => mutate_sanitized(k: &str, v: &str), set, append => set_owned(k: impl AsRef<str>, v: impl Into<String>)]);
-  pub(crate) fn set_age_override(&mut self, age_secs: u64) {
-    let ab = AgeBuf::from_u64(age_secs);
-    if self.age_override.is_none() {
-      let mut it = self.get_all_iter("age");
-      if it.next() == Some(ab.as_str()) && it.next().is_none() {
-        return;
-      }
-    }
-    self.age_override = Some(ab);
-  }
-  fn materialize_age(&mut self) {
-    if let Some(ab) = self.age_override.take() {
-      #[cfg(not(target_arch = "wasm32"))]
-      if let Ok(hv) = HeaderValue::from_bytes(ab.as_bytes()) {
-        Arc::make_mut(&mut self.map).insert(ntex::http::header::AGE, hv);
-      }
-      #[cfg(target_arch = "wasm32")]
-      {
-        Arc::make_mut(&mut self.map).insert("age".to_owned(), vec![ab.as_str().to_owned()]);
-      }
-    }
-  }
   pub fn is_empty(&self) -> bool {
-    self.age_override.is_none() && self.map.is_empty()
+    self.map.is_empty()
   }
   pub fn len(&self) -> usize {
-    if self.age_override.is_none() {
-      return self.map.len();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let existing_age = self.map.get_all(ntex::http::header::AGE).count();
-      self.map.len() - existing_age + 1
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      self.map.len() + usize::from(!self.map.contains_key("age"))
-    }
+    self.map.len()
   }
   pub fn get_all(&self, k: &str) -> Vec<&str> {
     self.get_all_iter(k).collect()
@@ -271,95 +174,44 @@ impl HttpHeaders {
   }
   pub fn extend_from(&mut self, other: &Self) {
     bail_if!(other.is_empty());
-    bail_if!(self.is_empty(), {
-      self.map = Arc::clone(&other.map);
-      self.age_override = other.age_override;
-    });
-    self.materialize_age();
+    bail_if!(self.is_empty(), self.map = Arc::clone(&other.map));
     let map = Arc::make_mut(&mut self.map);
     map.reserve(other.len());
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      for (k, v) in other.map.iter() {
-        if other.age_override.is_some() && is_age_ntex(k) {
-          continue;
-        }
-        map.append(k.clone(), v.clone());
-      }
-      if let Some(ab) = other.age_override
-        && let Ok(hv) = HeaderValue::from_bytes(ab.as_bytes())
-      {
-        map.append(ntex::http::header::AGE, hv);
-      }
+    for (k, v) in other.map.iter() {
+      map.append(k.clone(), v.clone());
     }
     #[cfg(target_arch = "wasm32")]
-    {
-      for (k, vs) in other.map.iter() {
-        if other.age_override.is_some() && k == "age" {
-          continue;
-        }
-        map.entry(k.clone()).or_default().extend(vs.iter().cloned());
-      }
-      if let Some(ab) = other.age_override {
-        map.entry("age".to_owned()).or_default().push(ab.as_str().to_owned());
-      }
+    for (k, vs) in other.map.iter() {
+      map.entry(k.clone()).or_default().extend(vs.iter().cloned());
     }
   }
   pub fn override_from(&mut self, other: &Self) {
     bail_if!(other.is_empty());
-    bail_if!(self.is_empty(), {
-      self.map = Arc::clone(&other.map);
-      self.age_override = other.age_override;
-    });
-    self.materialize_age();
+    bail_if!(self.is_empty(), self.map = Arc::clone(&other.map));
     let map = Arc::make_mut(&mut self.map);
     map.reserve(other.len());
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      let _ = other
-        .map
-        .iter()
-        .filter(|(k, _)| !(other.age_override.is_some() && is_age_ntex(k)))
-        .fold(None, |prev: Option<&HeaderName>, (k, v)| if k == SET_COOKIE || prev == Some(k) { (map.append(k.clone(), v.clone()), prev).1 } else { (map.insert(k.clone(), v.clone()), Some(k)).1 });
-      if let Some(ab) = other.age_override
-        && let Ok(hv) = HeaderValue::from_bytes(ab.as_bytes())
-      {
-        map.insert(ntex::http::header::AGE, hv);
-      }
-    }
+    let _ = other.map.iter().fold(
+      None,
+      |prev: Option<&HeaderName>, (k, v)| {
+        if k == SET_COOKIE || prev == Some(k) { (map.append(k.clone(), v.clone()), prev).1 } else { (map.insert(k.clone(), v.clone()), Some(k)).1 }
+      },
+    );
     #[cfg(target_arch = "wasm32")]
-    {
-      other
-        .map
-        .iter()
-        .filter(|(k, _)| !(other.age_override.is_some() && k.as_str() == "age"))
-        .for_each(|(k, vs)| if k == "set-cookie" { map.entry(k.clone()).or_default().extend(vs.iter().cloned()) } else { drop(map.insert(k.clone(), vs.clone())) });
-      if let Some(ab) = other.age_override {
-        drop(map.insert("age".to_owned(), vec![ab.as_str().to_owned()]));
-      }
-    }
+    other.map.iter().for_each(|(k, vs)| if k == "set-cookie" { map.entry(k.clone()).or_default().extend(vs.iter().cloned()) } else { drop(map.insert(k.clone(), vs.clone())) });
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl HttpHeaders {
   hdr_pairs!(mode: [set_str, append_str => set_str_mode(k: &str, v: &str), set_ntex_header, append_ntex_header => put_ntex(name: HeaderName, value: HeaderValue)]);
   pub fn contains(&self, k: &str) -> bool {
-    (self.age_override.is_some() && is_age_str(k)) || self.map.contains_key(k)
+    self.map.contains_key(k)
   }
   pub fn get(&self, k: &str) -> Option<&str> {
-    if let Some(ref ab) = self.age_override
-      && is_age_str(k)
-    {
-      return Some(ab.as_str());
-    }
     self.map.get(k).and_then(|v| v.to_str().ok())
   }
   pub fn get_bytes(&self, k: &str) -> Option<&[u8]> {
-    if let Some(ref ab) = self.age_override
-      && is_age_str(k)
-    {
-      return Some(ab.as_bytes());
-    }
     self.map.get(k).map(HeaderValue::as_bytes)
   }
   pub fn append_bytes(&mut self, k: &str, v: &[u8]) {
@@ -368,66 +220,37 @@ impl HttpHeaders {
     }
   }
   pub fn remove_discard(&mut self, k: &str) {
-    if is_age_str(k) {
-      self.age_override = None;
-    }
     if self.map.contains_key(k) {
       Arc::make_mut(&mut self.map).remove(k);
     }
   }
   pub fn contains_ntex(&self, k: &HeaderName) -> bool {
-    (self.age_override.is_some() && is_age_ntex(k)) || self.map.contains_key(k)
+    self.map.contains_key(k)
   }
   pub fn get_ntex_first(&self, k: &HeaderName) -> Option<&str> {
-    if let Some(ref ab) = self.age_override
-      && is_age_ntex(k)
-    {
-      return Some(ab.as_str());
-    }
     self.map.get(k).and_then(|v| v.to_str().ok())
   }
   pub fn remove_ntex(&mut self, k: &HeaderName) {
-    if is_age_ntex(k) {
-      self.age_override = None;
-    }
     if self.map.contains_key(k) {
       Arc::make_mut(&mut self.map).remove(k);
     }
   }
   pub fn get_ntex_joined(&self, name: &HeaderName) -> Option<Cow<'_, str>> {
-    if let Some(ref ab) = self.age_override
-      && is_age_ntex(name)
-    {
-      return Some(Cow::Borrowed(ab.as_str()));
-    }
     join_header_vals(self.map.get_all(name).filter_map(|v| v.to_str().ok()))
   }
   pub fn get_all_iter(&self, k: &str) -> impl Iterator<Item = &str> {
-    let age_hit = self.age_override.as_ref().filter(|_| is_age_str(k)).map(AgeBuf::as_str);
-    let base = if age_hit.is_some() { None } else { Some(self.map.get_all(k).filter_map(|v| v.to_str().ok())) };
-    age_hit.into_iter().chain(base.into_iter().flatten())
+    self.map.get_all(k).filter_map(|v| v.to_str().ok())
   }
   pub fn get_all_bytes_iter(&self, k: &str) -> impl Iterator<Item = &[u8]> {
-    let age_hit = self.age_override.as_ref().filter(|_| is_age_str(k)).map(AgeBuf::as_bytes);
-    let base = if age_hit.is_some() { None } else { Some(self.map.get_all(k).map(HeaderValue::as_bytes)) };
-    age_hit.into_iter().chain(base.into_iter().flatten())
+    self.map.get_all(k).map(HeaderValue::as_bytes)
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    let has_age = self.age_override.is_some();
-    let age_item = self.age_override.as_ref().map(|ab| ("age", ab.as_str()));
-    self.map.iter().filter(move |(k, _)| !(has_age && is_age_ntex(k))).filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))).chain(age_item)
+    self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
   }
   pub(crate) fn as_ntex(&self) -> &ntex::http::HeaderMap {
     &self.map
   }
   fn put_ntex(&mut self, name: HeaderName, value: HeaderValue, append: bool) {
-    if is_age_ntex(&name) {
-      if append {
-        self.materialize_age();
-      } else {
-        self.age_override = None;
-      }
-    }
     let map = Arc::make_mut(&mut self.map);
     if append { map.append(name, value) } else { map.insert(name, value) }
   }
@@ -445,56 +268,35 @@ impl HttpHeaders {
     Self::from_ntex_owned(if map.is_empty() { ntex::http::HeaderMap::new() } else { map.clone() })
   }
   pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self {
-    if map.is_empty() { Self::new() } else { Self { map: Arc::new(map), age_override: None } }
+    if map.is_empty() { Self::new() } else { Self { map: Arc::new(map) } }
   }
-  pub fn into_ntex(mut self) -> ntex::http::HeaderMap {
-    self.materialize_age();
+  pub fn into_ntex(self) -> ntex::http::HeaderMap {
     Arc::unwrap_or_clone(self.map)
   }
   pub fn set_ntex_if_absent(&mut self, name: &HeaderName, value: &HeaderValue) {
     (!self.contains_ntex(name)).then(|| Arc::make_mut(&mut self.map).insert(name.clone(), value.clone()));
   }
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
-    if is_age_str(k)
-      && let Some(ab) = self.age_override.take()
-    {
-      if self.map.contains_key(k) {
-        Arc::make_mut(&mut self.map).remove(k);
-      }
-      return Some(vec![ab.as_str().to_owned()]);
-    }
     self.map.contains_key(k).then(|| (self.get_all_iter(k).map(str::to_owned).collect::<Vec<_>>(), Arc::make_mut(&mut self.map).remove(k)).0)
   }
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    if self.age_override.is_some() && !keep("age") {
-      self.age_override = None;
-    }
     let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
     (!drop_keys.is_empty()).then(|| drop_keys.into_iter().for_each(|k| Arc::make_mut(&mut self.map).remove(k)));
   }
   fn append_all_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
     out.reserve(self.len());
     for (k, v) in self.map.iter() {
-      if self.age_override.is_some() && is_age_ntex(k) {
-        continue;
-      }
       out.append(k.clone(), v.clone());
-    }
-    if let Some(ab) = self.age_override
-      && let Ok(hv) = HeaderValue::from_bytes(ab.as_bytes())
-    {
-      out.append(ntex::http::header::AGE, hv);
     }
   }
   pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
     bail_if!(self.is_empty());
-    bail_if!(out.is_empty() && self.age_override.is_none(), *out = (*self.map).clone());
+    bail_if!(out.is_empty(), *out = (*self.map).clone());
     self.append_all_to_ntex(out);
   }
-  pub fn write_owned_to_ntex(mut self, out: &mut ntex::http::HeaderMap) {
+  pub fn write_owned_to_ntex(self, out: &mut ntex::http::HeaderMap) {
     bail_if!(self.is_empty());
     if out.is_empty() {
-      self.materialize_age();
       *out = Arc::unwrap_or_clone(self.map);
       return;
     }
@@ -503,24 +305,18 @@ impl HttpHeaders {
   pub fn set_ntex_if_absent_batch(&mut self, extra: Option<(&HeaderName, &HeaderValue)>, pairs: &[(HeaderName, HeaderValue)]) {
     let missing = usize::from(extra.is_some_and(|(k, _)| !self.contains_ntex(k))) + pairs.iter().filter(|(k, _)| !self.contains_ntex(k)).count();
     bail_if!(missing == 0);
-    let has_age = self.age_override.is_some();
     let map = Arc::make_mut(&mut self.map);
     map.reserve(missing);
-    extra.into_iter().chain(pairs.iter().map(|(k, v)| (k, v))).for_each(|(k, v)| _ = (!(has_age && is_age_ntex(k)) && !map.contains_key(k)).then(|| map.insert(k.clone(), v.clone())));
+    extra.into_iter().chain(pairs.iter().map(|(k, v)| (k, v))).for_each(|(k, v)| _ = (!map.contains_key(k)).then(|| map.insert(k.clone(), v.clone())));
   }
 }
 #[cfg(target_arch = "wasm32")]
 impl HttpHeaders {
   hdr_pairs!(mode: [set_str, append_str => set_str_mode(k: &str, v: &str)]);
   pub fn contains(&self, k: &str) -> bool {
-    (self.age_override.is_some() && is_age_str(k)) || self.map.contains_key(lower_key(k).as_ref())
+    self.map.contains_key(lower_key(k).as_ref())
   }
   pub fn get(&self, k: &str) -> Option<&str> {
-    if let Some(ref ab) = self.age_override
-      && is_age_str(k)
-    {
-      return Some(ab.as_str());
-    }
     self.map.get(lower_key(k).as_ref()).and_then(|v| v.first()).map(String::as_str)
   }
   pub fn get_bytes(&self, k: &str) -> Option<&[u8]> {
@@ -532,17 +328,13 @@ impl HttpHeaders {
     }
   }
   pub fn get_all_iter(&self, k: &str) -> impl Iterator<Item = &str> {
-    let age_hit = self.age_override.as_ref().filter(|_| is_age_str(k)).map(AgeBuf::as_str);
-    let base = if age_hit.is_some() { None } else { self.map.get(lower_key(k).as_ref()).map(|v| v.iter().map(String::as_str)) };
-    age_hit.into_iter().chain(base.into_iter().flatten())
+    self.map.get(lower_key(k).as_ref()).map(|v| v.iter().map(String::as_str)).into_iter().flatten()
   }
   pub fn get_all_bytes_iter(&self, k: &str) -> impl Iterator<Item = &[u8]> {
     self.get_all_iter(k).map(str::as_bytes)
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    let has_age = self.age_override.is_some();
-    let age_item = self.age_override.as_ref().map(|ab| ("age", ab.as_str()));
-    self.map.iter().filter(move |(k, _)| !(has_age && k.as_str() == "age")).flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str()))).chain(age_item)
+    self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
   }
   fn set_str_mode(&mut self, k: &str, v: &str, append: bool) {
     self.set_owned(k, v.to_owned(), append)
@@ -551,36 +343,17 @@ impl HttpHeaders {
     drop(self.remove(k));
   }
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
-    if is_age_str(k)
-      && let Some(ab) = self.age_override.take()
-    {
-      let lk = lower_key(k);
-      if self.map.contains_key(lk.as_ref()) {
-        Arc::make_mut(&mut self.map).remove(lk.as_ref());
-      }
-      return Some(vec![ab.as_str().to_owned()]);
-    }
     let lk = lower_key(k);
     self.map.contains_key(lk.as_ref()).then(|| Arc::make_mut(&mut self.map).remove(lk.as_ref())).flatten()
   }
   fn set_owned(&mut self, k: impl AsRef<str>, v: impl Into<String>, append: bool) {
     let (k, v) = (k.as_ref(), v.into());
     if is_valid_http_token(k) && is_valid_http_field_value(&v) {
-      if is_age_str(k) {
-        if append {
-          self.materialize_age();
-        } else {
-          self.age_override = None;
-        }
-      }
       let (key, map) = (k.to_ascii_lowercase(), Arc::make_mut(&mut self.map));
       if append { map.entry(key).or_default().push(v) } else { drop(map.insert(key, vec![v])) }
     }
   }
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    if self.age_override.is_some() && !keep("age") {
-      self.age_override = None;
-    }
     (!self.map.keys().all(|k| keep(k.as_str()))).then(|| Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str())));
   }
 }
@@ -847,17 +620,12 @@ impl HeaderPatch {
 
 const CROSS_ORIGIN_STRIP_HEADERS: [&str; 6] = ["authorization", "proxy-authorization", "cookie", "host", "upgrade", "connection"];
 const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
-const CACHE_VALIDATOR_STRIP_HEADERS: [&str; 2] = ["if-none-match", "if-modified-since"];
-
 impl HttpHeaders {
   fn strip_cross_origin_headers(&mut self) {
     CROSS_ORIGIN_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
   }
   fn strip_body_headers(&mut self) {
     BODY_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
-  }
-  fn strip_cache_validators(&mut self) {
-    CACHE_VALIDATOR_STRIP_HEADERS.into_iter().for_each(|k| self.remove_discard(k));
   }
   fn apply_default_body_headers(&mut self, default_ct: Option<&str>, content_len: Option<u64>) {
     if let Some(ct) = default_ct {
@@ -878,7 +646,6 @@ pub(crate) enum HeaderStripKind {
   Body = 1 << 1,
   #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
   ContentLength = 1 << 2,
-  CacheValidators = 1 << 3,
 }
 
 #[derive(Clone)]
@@ -938,7 +705,6 @@ impl HeaderReplay {
       HeaderStripKind::CrossOrigin => headers.strip_cross_origin_headers(),
       HeaderStripKind::Body => headers.strip_body_headers(),
       HeaderStripKind::ContentLength => headers.remove_discard("content-length"),
-      HeaderStripKind::CacheValidators => headers.strip_cache_validators(),
     }
     if let Some(r) = replay {
       r.removed_mask |= kind as u8;
@@ -961,9 +727,6 @@ impl HeaderReplay {
       h.strip_body_headers();
     } else if (self.removed_mask & (HeaderStripKind::ContentLength as u8)) != 0 {
       h.remove_discard("content-length");
-    }
-    if (self.removed_mask & (HeaderStripKind::CacheValidators as u8)) != 0 {
-      h.strip_cache_validators();
     }
     h
   }

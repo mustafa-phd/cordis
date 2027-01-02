@@ -2,7 +2,6 @@ use crate::{
   body::{HttpResponse, RequestBody},
   error::HttpError,
   headers::HttpHeaders,
-  proxy::ResolvedProxy,
   security::{HttpTlsConfig, SharedDnsResolver},
   settings::{HttpVersionPolicy, InformationalHook, RedirectMode, TcpKeepaliveConfig},
 };
@@ -14,8 +13,6 @@ use url::Url;
 mod h1_wire;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
-#[cfg(not(target_arch = "wasm32"))]
-mod proxy_wire;
 #[cfg(not(target_arch = "wasm32"))]
 mod trailer_wire;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,7 +37,6 @@ pub struct FetchInit {
   pub block_private_ips: bool,
   pub allow_loopback: bool,
   pub tls: Option<Arc<HttpTlsConfig>>,
-  pub proxy: Option<ResolvedProxy>,
   pub http_version: HttpVersionPolicy,
   pub http2_initial_stream_window_size: Option<u32>,
   pub http2_initial_connection_window_size: Option<u32>,

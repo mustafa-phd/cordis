@@ -158,22 +158,21 @@ pub(crate) fn hash_ascii_lower(s: &str, h: &mut impl std::hash::Hasher) {
 }
 mod addr;
 mod body;
-mod cache;
 mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub mod codec;
 mod error;
 mod headers;
 mod local;
-pub mod multipart;
-mod proxy;
 mod retry;
 pub mod security;
 mod settings;
 mod sse;
 mod transport;
 mod url;
-pub use addr::{parse_bracketed_ipv6, parse_ip, parse_ip_raw, parse_port_bytes, split_host_port};
+#[doc(hidden)]
+pub use addr::ProxyConfig;
+pub use addr::{HostPatternSet, IpRange, parse_bracketed_ipv6, parse_ip, parse_ip_raw, parse_port_bytes, split_host_port};
 pub use body::{
   BoxByteStream, ChunkBatch, CompressionEncoding, HttpRequestMeta, HttpResponse, HttpTiming, HttpVersion, RequestBody, ResponseBody, TrailersFuture, WireBytes, iter_content_encoding_tokens,
   ready_trailers,
@@ -181,10 +180,6 @@ pub use body::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use body::{BoxNativeByteStream, NativeBytesWriter, Upgraded, bytes_to_native, native_to_bytes};
 pub use bytes::Bytes;
-pub use cache::{
-  CacheConfig, CacheControl, CacheFuture, CacheKey, CacheMode, CachedResponse, DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_ENTRY_BYTES, DEFAULT_CACHE_MAX_VARIANTS,
-  FreshnessDecision, HttpCacheStore, MemoryCacheStore, SharedCacheStore, parse_cache_control,
-};
 pub use client::{Http, HttpFetchEvent, HttpFetchPayload, RequestBuilder};
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
 pub use error::{ConfigValidationError, HttpError, HttpErrorCode, HttpErrorMeta};
@@ -192,8 +187,6 @@ pub use headers::{
   HeaderPatch, HeaderPatchOp, HttpHeaders, is_valid_http_field_value, is_valid_http_host, is_valid_http_host_bytes, is_valid_http_token, sanitize_header_value, validate_authority_and_host,
   validate_http_headers,
 };
-pub use multipart::{Form, Part};
-pub use proxy::{HostPatternSet, IntoProxy, IpRange, ProxyConfig, ProxyResolver, ProxyScheme, ResolvedProxy};
 pub use retry::{
   ResolvedRetryPolicy, RetryBudgetConfig, RetryClassifier, RetryConfig, RetryDecision, compute_backoff_delay, compute_backoff_delay_with_random, parse_retry_after, parse_retry_after_at,
   resolve_retry_policy,
@@ -217,13 +210,6 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
     let any = || SchemaType::object().lenient().build();
     let header_op = SchemaType::union([SchemaType::object().required_field("Set", s()).build(), SchemaType::object().required_field("Append", s()).build(), SchemaType::one_of(["Omit"])]);
     let headers = SchemaType::object().required_field("ops", SchemaType::array(SchemaType::tuple([s(), header_op]).closed().build()).build()).build();
-    let proxy_headers = SchemaType::array(SchemaType::tuple([s(), s()]).closed().build()).build();
-    let proxy =
-      ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].into_iter().fold(SchemaType::object(), |b, k| b.field(k, s().optional(), false)).field("headers", proxy_headers.optional(), false).build();
-    let cache = ["max_entries", "max_bytes", "max_entry_bytes", "max_variants_per_key", "default_ttl_secs"]
-      .into_iter()
-      .fold(SchemaType::object().field("enabled", SchemaType::boolean().optional(), false).field("shared", SchemaType::boolean().optional(), false), |b, k| b.field(k, u0().optional(), false))
-      .build();
     let b = [
       ("base_url", s().optional(), Some("Default base URL for outbound requests")),
       ("headers", headers, Some("Default request headers")),
@@ -231,8 +217,6 @@ pub fn config_schema() -> &'static cordis_spec::SchemaType {
       ("connect_timeout", u0().optional(), Some("TCP connect timeout in milliseconds")),
       ("retry", any().optional(), Some("Retry policy configuration")),
       ("tls", any().optional(), Some("Outbound TLS configuration")),
-      ("proxy", proxy.optional(), Some("Outbound proxy configuration")),
-      ("cache", cache.optional(), Some("RFC 9111 HTTP response cache configuration")),
       ("block_private_ips", SchemaType::boolean().optional(), Some("SSRF protection blocking private IP ranges")),
       ("allow_loopback", SchemaType::boolean().optional(), Some("Permit requests to loopback addresses")),
       ("https_only", SchemaType::boolean().optional(), Some("Require HTTPS scheme for all outbound requests")),

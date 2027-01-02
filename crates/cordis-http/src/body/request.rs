@@ -187,10 +187,6 @@ impl RequestBody {
     Self::encoded_bytes(url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish().into_bytes(), "application/x-www-form-urlencoded")
   }
 
-  pub fn multipart(form: crate::multipart::Form) -> Self {
-    form.into_body()
-  }
-
   pub fn content_length(&self) -> Option<u64> {
     self.as_bytes().map(|b| b.len() as u64).or(match self {
       Self::Stream { content_length, .. } => *content_length,

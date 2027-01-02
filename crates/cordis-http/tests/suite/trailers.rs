@@ -566,7 +566,6 @@ async fn http10_gating_and_malformed_or_aborted_chunked_responses_reclaim_traile
 #[tokio::test]
 async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
-  use cordis_http::ProxyConfig;
 
   const PAYLOAD_LEN: usize = 64 * 1024;
 
@@ -612,17 +611,6 @@ async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
   });
 
   // 2. Proxy server verifying origin-form -> absolute-form rewrite and 64 KiB of 1-byte chunked request body.
-  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy wire test srv");
-  let proxy_port = proxy_listener.local_addr().unwrap().port();
-  let (proxy_req_tx, proxy_req_rx) = oneshot::channel::<(String, usize)>();
-  let proxy_srv = tokio::spawn(async move {
-    let (mut sock, _) = proxy_listener.accept().await.expect("accept proxy");
-    let (head, body, _) = read_h1_request_with_trailers(&mut sock).await;
-    let first_line = head.lines().next().unwrap_or("").to_owned();
-    let _ = proxy_req_tx.send((first_line, body.len()));
-    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxy-ok").await;
-  });
-
   let (_ctx, http) = single_worker_http(HttpConfig::default());
 
   // Stream 64 KiB of 1-byte chunks through TrailerWireFilter (preceded by 103 Early Hints).
@@ -644,16 +632,6 @@ async fn h1_wire_64kib_one_byte_chunks_and_1xx_head_and_proxy_origin_rewrite() {
   assert_eq!(r_get.text().await.expect("ka get body"), "next");
   assert_eq!(tr_get.await.expect("ka get tr ok").expect("ka get tr some").get("x-after-head"), Some("ok"));
 
-  // Stream 64 KiB of 1-byte chunks through ProxyOriginPrefix.
-  let (_ctx_p, http_p) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(format!("http://127.0.0.1:{proxy_port}"))));
-  let chunks = (0..PAYLOAD_LEN).map(|_| Ok::<_, HttpError>(Bytes::from_static(b"p")));
-  let r_proxy = http_p.post("http://origin.wire.test/upload").body(RequestBody::stream(Box::pin(stream::iter(chunks)), None)).send().await.expect("proxy 1-byte chunks");
-  assert_eq!(r_proxy.text().await.expect("proxy body"), "proxy-ok");
-  let (first_line, received_len) = proxy_req_rx.await.expect("proxy captured");
-  assert!(first_line.starts_with("POST http://origin.wire.test/upload HTTP/1.1"), "expected rewritten absolute-URI request line, got: {first_line}");
-  assert_eq!(received_len, PAYLOAD_LEN);
-
-  proxy_srv.await.expect("proxy srv");
   srv.abort();
 }
 

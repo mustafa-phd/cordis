@@ -12,8 +12,8 @@ use bytes::Bytes;
 use cordis_core::{Context, EventOptions};
 use cordis_http::{
   AbortController, DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, DnsCacheConfig, FetchInit, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent,
-  HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, ResolvedProxy, RetryBudgetConfig, RetryConfig,
-  RetryDecision, SsrfDnsCache, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+  HttpResponse, HttpTransport, HttpVersion, IpClass, NtexHttpTransport, NtexTransportConfig, RedirectAction, RedirectMode, RequestBody, RequestConfig, RetryBudgetConfig, RetryConfig, RetryDecision,
+  SsrfDnsCache, classify_ip, decode_percent_strict, from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
 #[cfg(feature = "tls")]
 use cordis_http::{
@@ -103,16 +103,6 @@ fn transport_unit_config_ip_percent_proxy_and_connect_deadlines() {
     ("%FF%2", Err("malformed percent-encoding")),
   ] {
     assert_eq!(decode_percent_strict(input).as_deref(), expected.as_deref(), "input={input}");
-  }
-
-  for (raw, expected_msg) in [
-    ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
-    ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
-    ("http://user%FF:pass@127.0.0.1:8080", "invalid proxy username encoding: invalid UTF-8"),
-    ("http://user:pass%FF@127.0.0.1:8080", "invalid proxy password encoding: invalid UTF-8"),
-  ] {
-    let err = ResolvedProxy::from_url(raw).expect_err(raw);
-    assert_eq!((err.code(), err.message()), (Some(HttpErrorCode::ConfigError), expected_msg));
   }
 
   #[cfg(feature = "compression")]
@@ -279,7 +269,6 @@ http_test!(http_fetch_hooks_fast_path_schemes_and_init_mutations, {
     .route("/redir", |_| RouteAction::redirect(302, "/echo"))
     .spawn()
     .await;
-  let proxy = spawn_raw_reply_server(|req_line, _, _| http_ok_response(format!("via-proxy:{req_line}").as_bytes(), false)).await;
   let (ctx, http) = http_client(HttpConfig { base_url: Some(origin.url()), headers: HeaderPatch::new().set("X-Client-Default", "preserved"), ..HttpConfig::default() });
 
   // Non-HTTP schemes rejected
@@ -352,10 +341,6 @@ http_test!(http_fetch_hooks_fast_path_schemes_and_init_mutations, {
   });
   with_init!(|i: &mut FetchInit| i.max_body_bytes = Some(16), {
     assert_eq!(http.get("/final").max_body_bytes(4).send().await.unwrap().text().await.unwrap(), "0123456789");
-  });
-  let custom_proxy = ResolvedProxy::from_url(&proxy.url()).unwrap();
-  with_init!(|i: &mut FetchInit| i.proxy = Some(custom_proxy.clone()), {
-    assert!(get_text(&http, "http://example.invalid/hook-proxied").await.starts_with("via-proxy:GET http://example.invalid/hook-proxied HTTP/1.1"));
   });
   let ctrl = AbortController::new();
   ctrl.abort_with_reason("hook-cancelled");
@@ -3301,7 +3286,6 @@ http_test!(typed_error_codes_cover_all_variants_and_wire_paths, {
 
 #[cfg(unix)]
 http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_redirects, {
-  use cordis_http::ProxyConfig;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::UnixListener;
 
@@ -3404,10 +3388,9 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
   let (_conns_s, shut_s, h_s) = spawn_uds_server(sock_stall, "stall", None, true).await;
   let (_conns_r, shut_r, h_r) = spawn_uds_server(sock_redir, "redir", Some(tcp_target.url_for("/landed")), false).await;
 
-  // 1. Validation errors (empty, NUL byte, proxy conflict)
+  // 1. Validation errors (empty, NUL byte)
   assert_eq!(validate_http_config(&HttpConfig::new().unix_socket("")).unwrap_err().path, "unix_socket");
   assert_eq!(validate_http_config(&HttpConfig::new().unix_socket("/tmp/bad\0.sock")).unwrap_err().path, "unix_socket");
-  assert_eq!(validate_http_config(&HttpConfig::new().unix_socket(&sock_a_str).proxy(ProxyConfig::http("http://127.0.0.1:8080"))).unwrap_err().path, "unix_socket");
 
   // 2. GET, POST, keep-alive reuse, and pool isolation across two sockets
   let (ctx, http) = single_worker_http(HttpConfig::new().keep_alive(true));
@@ -3429,7 +3412,6 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
   // Per-request validation errors through Http::request
   expect_err_code(http.get("http://localhost/x").unix_socket("").send().await, HttpErrorCode::ConfigError);
   expect_err_code(http.get("http://localhost/x").unix_socket("/tmp/a\0b").send().await, HttpErrorCode::ConfigError);
-  expect_err_code(http.get("http://localhost/x").unix_socket(&sock_a_str).proxy(ProxyConfig::http("http://127.0.0.1:8080")).send().await, HttpErrorCode::ConfigError);
 
   // 3. SSRF enforcement: blocked when block_private_ips && !allow_loopback, allowed with allow_loopback
   let err_ssrf = http.get("http://localhost/ssrf").unix_socket(&sock_a_str).block_private_ips(true).send().await.unwrap_err();
@@ -3481,7 +3463,7 @@ http_test!(unix_domain_socket_get_post_keepalive_isolation_validation_ssrf_and_r
 });
 
 http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_isolation, {
-  use cordis_http::{HttpVersionPolicy, ProxyConfig};
+  use cordis_http::HttpVersionPolicy;
   use ntex::http::{HttpService, Request as NtexReq, Response as NtexResp, Version as NtexVer};
 
   struct H2cTestServer {
@@ -3598,11 +3580,7 @@ http_test!(http_version_policy_h1_only_strict_h2_h2c_tcp_uds_overrides_and_pool_
   let err_plain_h2 = http_auto.get(format!("http://127.0.0.1:{tcp_port}/nope")).http2_only().send().await.unwrap_err();
   assert_err_code(&err_plain_h2, HttpErrorCode::ConfigError);
 
-  // 3. Reject Http2PriorKnowledge through non-CONNECT plaintext HTTP proxy with ConfigError
-  let err_proxy_h2c = http_auto.get(format!("http://127.0.0.1:{tcp_port}/via-proxy")).proxy(ProxyConfig::http("http://127.0.0.1:8080")).http2_prior_knowledge().send().await.unwrap_err();
-  assert_err_code(&err_proxy_h2c, HttpErrorCode::ConfigError);
-
-  // 4. Cleartext h2c (Http2PriorKnowledge) over Unix socket
+  // 3. Cleartext h2c (Http2PriorKnowledge) over Unix socket
   #[cfg(unix)]
   {
     let dir = TempDir::new("cordis-h2c-uds");

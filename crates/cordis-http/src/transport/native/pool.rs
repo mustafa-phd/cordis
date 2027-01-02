@@ -1,11 +1,9 @@
-use super::super::FetchInit;
-use super::super::proxy_wire::{HttpProxyConnector, ProxyBase, ProxyConnectConnector, SocksProxyConnector, TlsArg};
 use super::super::trailer_wire::{ExpectContinueGate, InfoHookDispatch, PendingReqTrailers, TrailerRegistry, UpgradeIoSlot};
 #[cfg(unix)]
 use super::connect::UnixSocketConnector;
 use super::connect::{ClientTrailerHooks, ConnectTimingMap, ConnectTimingStore, HappyEyeballsConnector, PreconnectMap, TlsInfoStore, build_ntex_client};
+use super::errors::TlsArg;
 use crate::AsciiStr;
-use crate::proxy::ProxyScheme;
 use crate::security::{DnsCacheConfig, SharedDnsResolver, SsrfDnsCache};
 use crate::settings::{HttpVersionPolicy, TcpKeepaliveConfig};
 use cordis_core::{FastBuildHasher, FastMap, LruCache};
@@ -74,21 +72,11 @@ pub(super) struct PoolKeyBase {
   pub(super) dns_resolver_id: u64,
   pub(super) tcp_opts: TcpSocketOptions,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct PoolTarget<S, A> {
-  pub(super) is_https: bool,
-  pub(super) scheme: ProxyScheme,
-  pub(super) host: S,
-  pub(super) port: u16,
-  pub(super) addrs: Option<A>,
-  pub(super) auth_digest: Option<[u8; 32]>,
-}
 pub(super) type PoolIsolation = Option<Option<SocketAddr>>;
 #[derive(Debug, Clone)]
 pub(super) struct ClientPoolKey {
   hash: u64,
   base: PoolKeyBase,
-  target: Option<PoolTarget<String, Box<[SocketAddr]>>>,
   isolation: PoolIsolation,
   unix_socket: Option<String>,
 }
@@ -96,14 +84,13 @@ pub(super) struct ClientPoolKey {
 pub(super) struct ClientPoolKeyRef<'a> {
   hash: u64,
   pub(super) base: PoolKeyBase,
-  pub(super) target: Option<PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>>,
   pub(super) isolation: PoolIsolation,
   pub(super) unix_socket: Option<&'a str>,
 }
 impl PartialEq for ClientPoolKeyRef<'_> {
   #[inline]
   fn eq(&self, other: &Self) -> bool {
-    self.hash == other.hash && self.base == other.base && self.target == other.target && self.isolation == other.isolation && self.unix_socket == other.unix_socket
+    self.hash == other.hash && self.base == other.base && self.isolation == other.isolation && self.unix_socket == other.unix_socket
   }
 }
 impl Eq for ClientPoolKeyRef<'_> {}
@@ -118,14 +105,13 @@ impl<'a> ClientPoolKeyRef<'a> {
   fn compute_hash(&self) -> u64 {
     let mut h = FastBuildHasher::default().build_hasher();
     self.base.hash(&mut h);
-    self.target.hash(&mut h);
     self.isolation.hash(&mut h);
     self.unix_socket.hash(&mut h);
     h.finish()
   }
   #[inline]
-  pub(super) fn new(base: PoolKeyBase, target: Option<PoolTarget<AsciiStr<'a>, &'a [SocketAddr]>>, isolation: PoolIsolation, unix_socket: Option<&'a str>) -> Self {
-    let mut key = Self { hash: 0, base, target, isolation, unix_socket };
+  pub(super) fn new(base: PoolKeyBase, isolation: PoolIsolation, unix_socket: Option<&'a str>) -> Self {
+    let mut key = Self { hash: 0, base, isolation, unix_socket };
     key.hash = key.compute_hash();
     key
   }
@@ -138,31 +124,12 @@ impl<'a> ClientPoolKeyRef<'a> {
     self
   }
   fn to_owned(self) -> ClientPoolKey {
-    ClientPoolKey {
-      hash: self.hash,
-      base: self.base,
-      target: self.target.map(|t| PoolTarget {
-        is_https: t.is_https,
-        scheme: t.scheme,
-        host: t.host.0.to_ascii_lowercase(),
-        port: t.port,
-        addrs: t.addrs.map(|s| s.to_vec().into_boxed_slice()),
-        auth_digest: t.auth_digest,
-      }),
-      isolation: self.isolation,
-      unix_socket: self.unix_socket.map(str::to_owned),
-    }
+    ClientPoolKey { hash: self.hash, base: self.base, isolation: self.isolation, unix_socket: self.unix_socket.map(str::to_owned) }
   }
 }
 impl ClientPoolKey {
   fn as_ref(&self) -> ClientPoolKeyRef<'_> {
-    ClientPoolKeyRef {
-      hash: self.hash,
-      base: self.base,
-      target: self.target.as_ref().map(|t| PoolTarget { is_https: t.is_https, scheme: t.scheme, host: AsciiStr(t.host.as_str()), port: t.port, addrs: t.addrs.as_deref(), auth_digest: t.auth_digest }),
-      isolation: self.isolation,
-      unix_socket: self.unix_socket.as_deref(),
-    }
+    ClientPoolKeyRef { hash: self.hash, base: self.base, isolation: self.isolation, unix_socket: self.unix_socket.as_deref() }
   }
 }
 impl_key_lookup!(ClientPoolLookup, as_pool_ref, ClientPoolKey, ClientPoolKeyRef<'_>);
@@ -390,8 +357,8 @@ impl WorkerEnv {
 }
 #[allow(clippy::too_many_arguments)]
 fn build_client_for_key(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>,
-  expect_gate: Option<ExpectContinueGate>, upgrade_io: Option<UpgradeIoSlot>,
+  env: &WorkerEnv, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>, expect_gate: Option<ExpectContinueGate>,
+  upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
   let PoolKeyBase {
     capture_tls_info,
@@ -436,7 +403,6 @@ fn build_client_for_key(
     }
     sc.build()
   };
-  let pbase = |p: &crate::proxy::ResolvedProxy, ph, pa: Option<&[SocketAddr]>| ProxyBase::new(p.host().to_owned(), pa.map(Arc::from), bp, lb, ph, tls, tcp_opts);
   let trailers = ClientTrailerHooks { registry: env.trailer_registry.clone(), req_trailers, info_dispatch: info_dispatch.clone(), expect_gate, upgrade_io, capture_trailers };
   let new_tls_store = || -> Option<TlsInfoStore> {
     #[cfg(feature = "tls")]
@@ -449,9 +415,9 @@ fn build_client_for_key(
     }
   };
   let new_timing_store = || -> Option<ConnectTimingStore> { capture_timing.then(|| Rc::new(RefCell::new(ConnectTimingMap::default()))) };
-  match (key.unix_socket, key.target, &init.proxy) {
+  match key.unix_socket {
     #[cfg(unix)]
-    (Some(uds_path), _, _) => {
+    Some(uds_path) => {
       let (store, tstore) = (new_tls_store(), new_timing_store());
       PooledClient {
         client: build_ntex_client(
@@ -466,45 +432,6 @@ fn build_client_for_key(
           tstore.clone(),
         ),
         tls_store: store,
-        timing_store: tstore,
-        info_dispatch,
-      }
-    }
-    (_, Some(PoolTarget { scheme, addrs: pa, .. }), Some(p)) if scheme.is_socks() => {
-      let conn = SocksProxyConnector { base: pbase(p, false, pa), proxy: p.clone() };
-      let (store, tstore) = (new_tls_store(), new_timing_store());
-      PooledClient {
-        client: build_ntex_client(conn, tls, cfg("cordis-http-proxy-socks-noka", "cordis-http-proxy-socks"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
-        tls_store: store,
-        timing_store: tstore,
-        info_dispatch,
-      }
-    }
-    (_, Some(PoolTarget { is_https: true, scheme, addrs: pa, .. }), Some(p)) => {
-      let conn = ProxyConnectConnector { base: pbase(p, scheme.is_https(), pa), proxy: p.clone() };
-      let (store, tstore) = (new_tls_store(), new_timing_store());
-      PooledClient {
-        client: build_ntex_client(conn, tls, cfg("cordis-http-proxy-connect-noka", "cordis-http-proxy-connect"), connect_to, true, http_version, trailers, store.clone(), tstore.clone()),
-        tls_store: store,
-        timing_store: tstore,
-        info_dispatch,
-      }
-    }
-    (_, Some(PoolTarget { is_https: false, scheme, addrs: pa, .. }), Some(p)) => {
-      let tstore = new_timing_store();
-      PooledClient {
-        client: build_ntex_client(
-          HttpProxyConnector(pbase(p, scheme.is_https(), pa)),
-          tls,
-          cfg("cordis-http-proxy-http-noka", "cordis-http-proxy-http"),
-          connect_to,
-          false,
-          http_version,
-          trailers,
-          None,
-          tstore.clone(),
-        ),
-        tls_store: None,
         timing_store: tstore,
         info_dispatch,
       }
@@ -532,16 +459,16 @@ fn build_client_for_key(
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_dedicated_client(
-  env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>,
-  expect_gate: Option<ExpectContinueGate>, upgrade_io: Option<UpgradeIoSlot>,
+  env: &WorkerEnv, key: &ClientPoolKeyRef<'_>, tls: &TlsArg, req_trailers: Option<PendingReqTrailers>, info_dispatch: Option<InfoHookDispatch>, expect_gate: Option<ExpectContinueGate>,
+  upgrade_io: Option<UpgradeIoSlot>,
 ) -> PooledClient {
-  build_client_for_key(env, init, key, tls, req_trailers, info_dispatch, expect_gate, upgrade_io)
+  build_client_for_key(env, key, tls, req_trailers, info_dispatch, expect_gate, upgrade_io)
 }
-pub(super) fn get_or_build_client(env: &WorkerEnv, init: &FetchInit, key: &ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
+pub(super) fn get_or_build_client(env: &WorkerEnv, key: &ClientPoolKeyRef<'_>, tls: &TlsArg) -> PooledClient {
   let mut pool = env.pool.borrow_mut();
   pool.get(key as &dyn ClientPoolLookup).cloned().unwrap_or_else(|| {
     let info_dispatch = key.base.has_on_informational.then(InfoHookDispatch::default);
-    let client = build_client_for_key(env, init, key, tls, None, info_dispatch, None, None);
+    let client = build_client_for_key(env, key, tls, None, info_dispatch, None, None);
     (pool.insert((*key).to_owned(), client.clone()), client).1
   })
 }
