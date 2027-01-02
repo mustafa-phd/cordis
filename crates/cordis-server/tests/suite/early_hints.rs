@@ -472,3 +472,229 @@ async fn http11_ssr_prepared_stream_deduplicates_extra_links_and_keeps_dynamic_l
 
   dispose(&ctx).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_early_hints_concurrent_cross_thread_rollback_backpressure_and_slab_reclaim() {
+  use std::sync::Mutex as StdMutex;
+  use tokio::sync::oneshot;
+
+  let (ctx, server) = start_with(|c| {
+    c.workers = Some(1);
+    c.max_connections = 512;
+    c.compression.enabled = false;
+  })
+  .await;
+  let off_rt = tokio::runtime::Handle::current();
+
+  // 1. Concurrent cross-thread async flushes + off-owner sync fail-closed + rollback budget preservation.
+  let rt_conc = off_rt.clone();
+  server
+    .get_async(&ctx, "/concurrent-async", move |_, res| {
+      let rt = rt_conc.clone();
+      async move {
+        let worker_tid = std::thread::current().id();
+        // Sync write_early_hints off-owner from an active async runtime worker must fail closed and roll back budget.
+        let res_sync = res.clone();
+        let sync_err = rt
+          .spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            res_sync.write_early_hints_links(["</sync-fail.css>; rel=preload; as=style"]).map(|_| ())
+          })
+          .await
+          .expect("join sync fail task");
+        assert!(sync_err.is_err(), "sync off-owner write_early_hints on async worker must fail closed");
+
+        // All 8 flush slots must still be available after rollback; run them concurrently off-owner.
+        let mut handles = Vec::with_capacity(8);
+        for i in 0..8 {
+          let r = res.clone();
+          handles.push(rt.spawn(async move {
+            assert_ne!(std::thread::current().id(), worker_tid);
+            r.write_early_hints_links_async([format!("</c{i}.css>; rel=preload; as=style")]).await.map(|_| ())
+          }));
+        }
+        for h in handles {
+          h.await.expect("join async flush")?;
+        }
+        // 9th flush must hit MAX_EARLY_HINTS_FLUSHES (8).
+        assert!(res.write_early_hints_links_async(["</overflow.css>; rel=preload; as=style"]).await.is_err());
+        res.text("concurrent-ok");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  // 2. Unsupported transport (HTTP/1.0) rolls back flush count and byte budget on every call.
+  server
+    .get_async(&ctx, "/h10-rollback", |_, res| async move {
+      for i in 0..12 {
+        res.write_early_hints_links_async([format!("</h10-{i}.css>; rel=preload; as=style")]).await?;
+      }
+      res.text("h10-rollback-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  // 3. Burst capture route (> SLAB_SHRINK_THRESHOLD = 256) + worker park route for backpressure & slab reclaim.
+  let captured = Arc::new(StdMutex::new(Vec::<(cordis_server::Response, oneshot::Sender<()>)>::new()));
+  let captured_notify = Arc::new(Notify::new());
+  let cap_ref = Arc::clone(&captured);
+  let cap_ntf = Arc::clone(&captured_notify);
+  server
+    .get_async(&ctx, "/capture-eh", move |_, res| {
+      let cap_ref = Arc::clone(&cap_ref);
+      let cap_ntf = Arc::clone(&cap_ntf);
+      async move {
+        let (tx, rx) = oneshot::channel::<()>();
+        cap_ref.lock().unwrap().push((res.clone(), tx));
+        cap_ntf.notify_one();
+        let _ = rx.await;
+        res.text("released");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  let worker_parked = Arc::new(Notify::new());
+  let unpark_rx = Arc::new(StdMutex::new(None::<std::sync::mpsc::Receiver<()>>));
+  let wp_ref = Arc::clone(&worker_parked);
+  let rx_ref = Arc::clone(&unpark_rx);
+  server
+    .get_async(&ctx, "/park-eh-worker", move |_, res| {
+      let wp = Arc::clone(&wp_ref);
+      let rx_slot = Arc::clone(&rx_ref);
+      async move {
+        let rx = rx_slot.lock().unwrap().take().expect("unpark rx");
+        wp.notify_one();
+        let _ = rx.recv();
+        res.text("unparked");
+        Ok(())
+      }
+    })
+    .unwrap();
+
+  server
+    .get_async(&ctx, "/after-reclaim", |_, res| async move {
+      res.write_early_hints_links_async(["</reclaimed.css>; rel=preload; as=style"]).await?;
+      res.text("reclaim-ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let port = server.port();
+
+  // Verify Part 1: 8 concurrent off-owner 103 Early Hints arrive before 200 OK.
+  {
+    let mut tcp = connect_loopback(port).await;
+    let mut buf = Vec::new();
+    tcp.write_all(format!("GET /concurrent-async HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut seen_103 = 0usize;
+    for _ in 0..8 {
+      let head = read_until_double_crlf(&mut tcp, &mut buf).await;
+      assert!(head.starts_with("HTTP/1.1 103 Early Hints\r\n"), "expected 103 head #{seen_103}, got: {head:?}");
+      seen_103 += 1;
+    }
+    assert_eq!(seen_103, 8);
+    let final_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+    assert!(final_head.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected final head: {final_head:?}");
+    let cl = parse_content_length(&final_head);
+    let body = read_exact_from_buf(&mut tcp, &mut buf, cl).await;
+    assert_eq!(body, b"concurrent-ok");
+  }
+
+  // Verify Part 2: HTTP/1.0 rollback allows > 8 calls without hitting flush cap.
+  {
+    let mut tcp = connect_loopback(port).await;
+    tcp.write_all(format!("GET /h10-rollback HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    timed(tcp.read_to_end(&mut raw), "read h10 rollback").await.unwrap();
+    let text = String::from_utf8(raw).expect("utf8 h10 rollback");
+    assert!(!text.contains("103 Early Hints"));
+    assert!(text.ends_with("\r\n\r\nh10-rollback-ok"), "unexpected h10 rollback response: {text:?}");
+  }
+
+  // Verify Part 3: Bounded bridge backpressure (capacity 256) + EarlyHintsSlab burst (> 256) & reclaim.
+  const BURST: usize = 300;
+  let mut conns = Vec::with_capacity(BURST);
+  let req_bytes = format!("GET /capture-eh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+  for _ in 0..BURST {
+    let mut s = connect_loopback(port).await;
+    s.write_all(req_bytes.as_bytes()).await.unwrap();
+    conns.push(s);
+  }
+  loop {
+    let notified = captured_notify.notified();
+    if captured.lock().unwrap().len() >= BURST {
+      break;
+    }
+    timed(notified, "wait for burst capture").await;
+  }
+  let captured_items: Vec<_> = captured.lock().unwrap().drain(..).collect();
+
+  // Park the single worker thread so the EarlyHintsBridge queue fills up.
+  let (unpark_tx, rx) = std::sync::mpsc::channel::<()>();
+  *unpark_rx.lock().unwrap() = Some(rx);
+  let parked_fut = worker_parked.notified();
+  let park_task = tokio::spawn(async move {
+    let mut s = connect_loopback(port).await;
+    s.write_all(format!("GET /park-eh-worker HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+  });
+  timed(parked_fut, "wait for worker park").await;
+
+  // Fill all 256 slots of the bounded queue deterministically while the worker is parked.
+  let mut queued_futs: Vec<_> = captured_items
+    .iter()
+    .take(260)
+    .map(|(res, _)| {
+      let r = res.clone();
+      Box::pin(async move { r.write_early_hints_links_async(["</queued.css>; rel=preload; as=style"]).await.map(|_| ()) })
+    })
+    .collect();
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  for fut in &mut queued_futs {
+    assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(), "queued flush should wait while worker is parked");
+  }
+  // Channel is now guaranteed 256/256 full: dedicated non-Tokio thread hits immediate bounded backpressure and rolls back.
+  let probe_res = captured_items[260].0.clone();
+  let (backpressure_tx, backpressure_rx) = oneshot::channel::<String>();
+  std::thread::spawn(move || {
+    let err = probe_res.write_early_hints_links(["</bp.css>; rel=preload; as=style"]).map(|_| ()).expect_err("expected bounded queue full error");
+    let _ = backpressure_tx.send(err.to_string());
+  });
+  let bp_err = timed(backpressure_rx, "wait for bounded bridge backpressure").await.expect("bp rx");
+  assert!(bp_err.contains("early hints bridge queue full"), "expected bounded queue full error, got: {bp_err:?}");
+
+  // Unpark worker: all 260 queued async flushes drain cleanly and probe_res still has full budget after rollback.
+  let _ = unpark_tx.send(());
+  timed(park_task, "wait for park task").await.expect("join park task");
+  for fut in queued_futs {
+    timed(fut, "drain queued async early hints").await.expect("queued async flush ok");
+  }
+  captured_items[260].0.write_early_hints_links_async(["</after-bp-rollback.css>; rel=preload; as=style"]).await.expect("probe_res budget rolled back cleanly");
+
+  // Release all 300 responses so EarlyHintsGuard drops compact and shrink EarlyHintsSlab.
+  for (_, tx) in captured_items {
+    let _ = tx.send(());
+  }
+  for mut s in conns {
+    let mut out = Vec::new();
+    let _ = timed(s.read_to_end(&mut out), "drain burst response").await;
+  }
+
+  // Server remains healthy and serves fresh 103 Early Hints after slab reclamation.
+  let mut tcp = connect_loopback(port).await;
+  let mut buf = Vec::new();
+  tcp.write_all(format!("GET /after-reclaim HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+  let hint_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(hint_head.starts_with("HTTP/1.1 103 Early Hints\r\n"), "unexpected 103 after reclaim: {hint_head:?}");
+  assert!(hint_head.to_ascii_lowercase().contains("link: </reclaimed.css>; rel=preload; as=style\r\n"));
+  let final_head = read_until_double_crlf(&mut tcp, &mut buf).await;
+  assert!(final_head.starts_with("HTTP/1.1 200 OK\r\n"));
+  let cl = parse_content_length(&final_head);
+  let body = read_exact_from_buf(&mut tcp, &mut buf, cl).await;
+  assert_eq!(body, b"reclaim-ok");
+
+  dispose(&ctx).await;
+}

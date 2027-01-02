@@ -1,4 +1,4 @@
-use crate::common::{dispose, start_with};
+use crate::common::{connect_loopback, dispose, start_with, timed};
 use cordis_core::Context;
 use cordis_server::{Headers, Request, Server, ServerConfig};
 use cordis_ssr::{
@@ -6,6 +6,13 @@ use cordis_ssr::{
   render_to_string_with_options, try_server_island,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn island_post_headers() -> Headers {
+  let mut h = Headers::new();
+  h.set_str("content-type", "application/x-cordis-island");
+  h
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CardProps {
@@ -46,11 +53,12 @@ async fn mount_server_islands_handles_encrypted_post_header_get_slots_meta_and_e
   assert_eq!(url, format!("{DEFAULT_SERVER_ISLAND_BASE_PATH}/user-card"));
 
   // 1. POST with encrypted props in body (island_runtime.js wire protocol).
-  let post_res = srv.inject(Request::post(url).with_body(token.as_bytes().to_vec())).await;
+  let post_res = srv.inject(Request::post(url).with_headers(island_post_headers()).with_body(token.as_bytes().to_vec())).await;
   assert_eq!(post_res.status, 200);
   assert_eq!(post_res.headers.get("content-type"), Some("text/html; charset=utf-8"));
   assert_eq!(post_res.headers.get("x-content-type-options"), Some("nosniff"));
-  assert_eq!(post_res.headers.get("cache-control"), Some("no-store"));
+  assert_eq!(post_res.headers.get("cache-control"), Some("private, no-store"));
+  assert_eq!(post_res.headers.get("vary"), Some(SERVER_ISLAND_PROPS_HEADER));
   assert_eq!(post_res.headers.get("x-island"), Some("user-card"));
   let post_body = post_res.into_text().await.unwrap();
   assert!(post_body.contains("<strong>Ada</strong>"), "unexpected POST island HTML: {post_body:?}");
@@ -61,6 +69,8 @@ async fn mount_server_islands_handles_encrypted_post_header_get_slots_meta_and_e
   hdrs.set_str(SERVER_ISLAND_PROPS_HEADER, token);
   let get_res = srv.inject(Request::get(url).with_headers(hdrs)).await;
   assert_eq!(get_res.status, 200);
+  assert_eq!(get_res.headers.get("cache-control"), Some("private, no-store"));
+  assert_eq!(get_res.headers.get("vary"), Some(SERVER_ISLAND_PROPS_HEADER));
   assert_eq!(get_res.headers.get("x-island"), Some("user-card"));
   let get_body = get_res.into_text().await.unwrap();
   assert!(get_body.contains("<strong>Ada</strong>"), "unexpected GET island HTML: {get_body:?}");
@@ -72,13 +82,13 @@ async fn mount_server_islands_handles_encrypted_post_header_get_slots_meta_and_e
   // 4. Missing or tampered capability token -> 400.
   let no_tok = srv.inject(Request::get(url)).await;
   assert_eq!(no_tok.status, 400);
-  let bad_tok = srv.inject(Request::post(url).with_body(b"tampered-token".to_vec())).await;
+  let bad_tok = srv.inject(Request::post(url).with_headers(island_post_headers()).with_body(b"tampered-token".to_vec())).await;
   assert_eq!(bad_tok.status, 400);
 
   // 5. Oversized props exceeding registry max_props_bytes -> 413.
   let big_raw = vec![0x61u8; 256];
   let big_tok = encrypt_server_island_props(&key, "user-card", &big_raw).unwrap();
-  let too_big = srv.inject(Request::post(url).with_body(big_tok.into_bytes())).await;
+  let too_big = srv.inject(Request::post(url).with_headers(island_post_headers()).with_body(big_tok.into_bytes())).await;
   assert_eq!(too_big.status, 413);
 
   // 6. Disallowed HTTP method -> 405 with Allow header.
@@ -109,14 +119,115 @@ async fn mount_server_islands_at_and_route_group_support_keyless_get_head_and_cu
   let res = srv.inject(Request::get("/custom-islands/ping")).await;
   assert_eq!(res.status, 201);
   assert_eq!(res.headers.get("cache-control"), Some("public, max-age=60"));
+  assert_eq!(res.headers.get("vary"), Some(SERVER_ISLAND_PROPS_HEADER));
   assert_eq!(res.headers.get("x-ping"), Some("pong"));
   assert_eq!(res.into_text().await.unwrap(), "<p>island-pong</p>");
 
   // RouteGroup mounted at /app/_server-islands/ping with HEAD strips body while preserving status/headers.
   let head_res = srv.inject(Request::head("/app/_server-islands/ping")).await;
   assert_eq!(head_res.status, 201);
+  assert_eq!(head_res.headers.get("cache-control"), Some("public, max-age=60"));
+  assert_eq!(head_res.headers.get("vary"), Some(SERVER_ISLAND_PROPS_HEADER));
   assert_eq!(head_res.headers.get("x-ping"), Some("pong"));
   assert_eq!(head_res.into_text().await.unwrap(), "");
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn mount_server_islands_enforces_pre_body_404_body_limit_413_csrf_403_and_vary_merge() {
+  let key = ServerIslandKey::from_bytes([0x77; 32]);
+  let ring = ServerIslandKeyRing::new(key.clone());
+
+  let mut reg = ServerIslandRegistry::new().with_keys(ring).with_max_props_bytes(128);
+  let max_token_bytes = reg.max_token_bytes();
+  reg
+    .register("user-card", |props: CardProps, meta| async move {
+      meta.insert_header("vary", "Accept-Language");
+      Ok(h("div").text(props.user))
+    })
+    .unwrap();
+  reg
+    .register("public-card", |props: CardProps, meta| async move {
+      meta.insert_header("cache-control", "public, max-age=60");
+      Ok(h("div").text(props.user))
+    })
+    .unwrap();
+
+  let (ctx, srv) = start_with(|c| c.compression.enabled = false).await;
+  let _route = srv.mount_server_islands(&ctx, reg).unwrap();
+  let port = srv.port();
+
+  let shell_opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key.clone());
+  let shell_user = render_to_string_with_options(try_server_island("user-card", &CardProps { user: "Grace".into() }, h("span")).unwrap(), &shell_opts).await.unwrap();
+  let token = extract_attr(&shell_user, "data-cordis-props").to_owned();
+  let shell_pub = render_to_string_with_options(try_server_island("public-card", &CardProps { user: "Pub".into() }, h("span")).unwrap(), &shell_opts).await.unwrap();
+  let pub_token = extract_attr(&shell_pub, "data-cordis-props").to_owned();
+
+  async fn raw_exchange(port: u16, req_bytes: &[u8]) -> String {
+    let mut tcp = connect_loopback(port).await;
+    tcp.write_all(req_bytes).await.unwrap();
+    let mut resp = Vec::new();
+    timed(tcp.read_to_end(&mut resp), "read raw island response").await.unwrap();
+    String::from_utf8(resp).expect("utf8 http response")
+  }
+
+  // 1. Unknown island with large Content-Length and NO body sent returns 404 immediately (pre-body).
+  let r404 = raw_exchange(
+    port,
+    format!("POST /_server-islands/does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n").as_bytes(),
+  )
+  .await;
+  assert!(r404.starts_with("HTTP/1.1 404 "), "expected pre-body 404, got: {r404:?}");
+
+  // 2. CSRF rejections return 403 immediately before reading body (large Content-Length, no body bytes sent).
+  let bad_csrf_requests = [
+    format!("POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"),
+    format!("POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"),
+    format!(
+      "POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+    ),
+    format!(
+      "POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: same-site\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+    ),
+    format!(
+      "POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nOrigin: https://evil.example\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+    ),
+    format!("POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nOrigin: null\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"),
+  ];
+  for req in &bad_csrf_requests {
+    let resp = raw_exchange(port, req.as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 403 "), "expected pre-body 403 for {req:?}, got: {resp:?}");
+  }
+
+  // 3. Body exceeding registry.max_token_bytes() returns 413 Payload Too Large at route body-limit boundary.
+  let over_body = "A".repeat(max_token_bytes + 1);
+  let req_413 = format!(
+    "POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{over_body}",
+    over_body.len()
+  );
+  let r413 = raw_exchange(port, req_413.as_bytes()).await;
+  assert!(r413.starts_with("HTTP/1.1 413 "), "expected 413 at route body-limit boundary, got: {r413:?}");
+
+  // 4. Valid same-origin POST succeeds, defaults Cache-Control: private, no-store, and merges Vary.
+  let req_ok = format!(
+    "POST /_server-islands/user-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-cordis-island\r\nSec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token}",
+    token.len()
+  );
+  let r_ok = raw_exchange(port, req_ok.as_bytes()).await;
+  assert!(r_ok.starts_with("HTTP/1.1 200 OK\r\n"), "expected 200 OK, got: {r_ok:?}");
+  let r_ok_lower = r_ok.to_ascii_lowercase();
+  assert!(r_ok_lower.contains("cache-control: private, no-store\r\n"), "missing default private cache-control: {r_ok:?}");
+  assert!(r_ok_lower.contains("vary: accept-language, x-cordis-island-props\r\n"), "missing merged vary header: {r_ok:?}");
+  assert!(r_ok.ends_with("<div>Grace</div>"), "unexpected body: {r_ok:?}");
+
+  // 5. Explicit Cache-Control via ResponseMeta is preserved while still emitting Vary: x-cordis-island-props.
+  let req_pub = format!("GET /_server-islands/public-card HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{SERVER_ISLAND_PROPS_HEADER}: {pub_token}\r\nConnection: close\r\n\r\n");
+  let r_pub = raw_exchange(port, req_pub.as_bytes()).await;
+  assert!(r_pub.starts_with("HTTP/1.1 200 OK\r\n"), "expected 200 OK, got: {r_pub:?}");
+  let r_pub_lower = r_pub.to_ascii_lowercase();
+  assert!(r_pub_lower.contains("cache-control: public, max-age=60\r\n"), "explicit cache-control must be preserved: {r_pub:?}");
+  assert!(r_pub_lower.contains("vary: x-cordis-island-props\r\n"), "missing vary header on public island: {r_pub:?}");
 
   dispose(&ctx).await;
 }

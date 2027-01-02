@@ -331,7 +331,7 @@ function createServerEnv(fetchImpl) {
 (async () => {
   const calls = [];
   const env = createServerEnv(async (url, init) => {
-    calls.push({ url, method: init.method, body: init.body, signal: init.signal });
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body, signal: init.signal });
     if (url.startsWith('/_server-islands/fail')) return { ok: false, status: 503, text: async () => 'err' };
     if (url.startsWith('/_server-islands/neterr')) throw new Error('offline');
     if (url.startsWith('/_server-islands/nested')) {
@@ -351,9 +351,11 @@ function createServerEnv(fetchImpl) {
   await new Promise((r) => setImmediate(r));
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[0].url, '/_server-islands/cart');
+  assert.equal(calls[0].headers['Content-Type'], 'application/x-cordis-island');
   assert.equal(calls[0].body, pSmall);
   assert.equal(calls[1].method, 'POST');
   assert.equal(calls[1].url, '/_server-islands/cart');
+  assert.equal(calls[1].headers['Content-Type'], 'application/x-cordis-island');
   assert.equal(calls[1].body, pLarge);
   assert.equal(calls[2].method, 'GET');
   assert.equal(calls[2].url, '/_server-islands/cart');
@@ -678,4 +680,61 @@ async fn server_island_subsecond_ttl_and_cumulative_slot_budget() {
   let opts_budget = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key).with_max_output_bytes(Some(250));
   let node = server_island("slots", Vec::new(), h("span").text("...")).slot("a", h("p").text("a".repeat(100))).slot("b", h("p").text("b".repeat(100))).slot("c", h("p").text("c".repeat(100)));
   assert!(matches!(render_to_string_with_options(node, &opts_budget).await, Err(SsrError::Limit(_))));
+}
+
+#[tokio::test]
+async fn server_island_default_ttl_v1_rejection_and_max_token_bytes() {
+  use cordis_ssr::{DEFAULT_SERVER_ISLAND_TTL, decrypt_server_island_props_at};
+
+  assert_eq!(RenderOptions::default().server_island_ttl, Some(DEFAULT_SERVER_ISLAND_TTL));
+  assert_eq!(DEFAULT_SERVER_ISLAND_TTL, std::time::Duration::from_secs(300));
+
+  let reg_small = ServerIslandRegistry::new().with_max_props_bytes(128);
+  let reg_default = ServerIslandRegistry::new();
+  assert!(reg_small.max_token_bytes() < reg_default.max_token_bytes());
+  assert!(reg_default.max_token_bytes() < 100 * 1024, "default max_token_bytes should be tightly bounded (~86 KiB), got {}", reg_default.max_token_bytes());
+
+  let key = test_key(b"default-ttl-k1");
+  let ring = ServerIslandKeyRing::new(key.clone());
+
+  // Default RenderOptions streaming render emits an expiring v2 token (TTL = DEFAULT_SERVER_ISLAND_TTL).
+  let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("unix epoch").as_secs();
+  let opts = RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled).with_server_island_key(key);
+  let shell = render_to_string_with_options(server_island("widget", b"hello".to_vec(), h("span").text("...")), &opts).await.expect("render with default TTL");
+  let tok = extract_attr(&shell, "data-cordis-props").expect("emitted token");
+  assert_eq!(decrypt_server_island_props_at(&ring, "widget", tok, 1024, now).expect("valid before default TTL expiry"), b"hello");
+  assert!(
+    matches!(decrypt_server_island_props_at(&ring, "widget", tok, 1024, now + DEFAULT_SERVER_ISLAND_TTL.as_secs() + 10), Err(SsrError::Codec(_))),
+    "default RenderOptions token must expire after DEFAULT_SERVER_ISLAND_TTL"
+  );
+
+  // Oversized token exceeding max_token_bytes() fails with Limit before base64 decoding.
+  let over_tok = "A".repeat(reg_small.max_token_bytes() + 1);
+  assert!(matches!(decrypt_server_island_props_at(&ring, "widget", &over_tok, 128, now), Err(SsrError::Limit(_))));
+
+  // Legacy v1 envelope (version byte = 1) must be rejected with Codec error.
+  let mut legacy_v1 = vec![1u8];
+  legacy_v1.extend_from_slice(&[0x55u8; 12 + 16 + 8]);
+  let legacy_tok = base64_url_no_pad(&legacy_v1);
+  assert!(matches!(decrypt_server_island_props_at(&ring, "widget", &legacy_tok, 1024, now), Err(SsrError::Codec(_))));
+}
+
+fn base64_url_no_pad(bytes: &[u8]) -> String {
+  const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+  for chunk in bytes.chunks(3) {
+    let b0 = chunk[0] as u32;
+    let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+    let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+    let n = (b0 << 16) | (b1 << 8) | b2;
+    out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+    out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+    if chunk.len() > 1 {
+      out.push(TBL[((n >> 6) & 0x3f) as usize] as char);
+    }
+    if chunk.len() > 2 {
+      out.push(TBL[(n & 0x3f) as usize] as char);
+    }
+  }
+  out
 }

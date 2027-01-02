@@ -83,6 +83,28 @@ pub(crate) fn append_vary_accept_encoding(h: &mut Headers) {
   });
   (!has).then(|| h.append_sanitized("vary", "Accept-Encoding"));
 }
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+pub(crate) fn merge_vary_token(h: &mut Headers, token: &str) {
+  let has = h.get_all_iter("vary").any(|v| {
+    v.split(',').any(|p| {
+      let t = trim_http_ows(p);
+      t == "*" || t.eq_ignore_ascii_case(token)
+    })
+  });
+  if has {
+    return;
+  }
+  match h.get_joined("vary") {
+    Some(existing) if !existing.is_empty() => {
+      let mut merged = String::with_capacity(existing.len() + 2 + token.len());
+      merged.push_str(&existing);
+      merged.push_str(", ");
+      merged.push_str(token);
+      h.set_sanitized("vary", &merged);
+    }
+    _ => h.set_sanitized("vary", token),
+  }
+}
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn sanitized_header_value(s: &str) -> Option<ntex::http::header::HeaderValue> {
