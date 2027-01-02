@@ -7,12 +7,12 @@ use cordis_timer::TimerService;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
   Arc, Mutex,
-  atomic::{AtomicBool, AtomicUsize, Ordering},
+  atomic::{AtomicBool, Ordering},
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 pub(crate) fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
@@ -25,10 +25,6 @@ pub(crate) fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> 
   days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec)
 }
 
-pub(crate) fn utc_ms(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
-  utc(year, month, day, hour, min, sec) * 1_000
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DropFlag {
   flag: Arc<AtomicBool>,
@@ -37,10 +33,6 @@ pub(crate) struct DropFlag {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DropFlag {
-  pub(crate) fn new(flag: Arc<AtomicBool>) -> Self {
-    Self { flag, tx: None }
-  }
-
   pub(crate) fn with_signal(flag: Arc<AtomicBool>, tx: Option<oneshot::Sender<()>>) -> Self {
     Self { flag, tx }
   }
@@ -57,114 +49,8 @@ impl Drop for DropFlag {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) enum DropSignal {
-  Oneshot(Option<oneshot::Sender<()>>),
-  Unbounded(mpsc::UnboundedSender<u64>, u64),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl DropSignal {
-  pub(crate) fn oneshot(tx: Option<oneshot::Sender<()>>) -> Self {
-    Self::Oneshot(tx)
-  }
-
-  pub(crate) fn unbounded(tx: mpsc::UnboundedSender<u64>, val: u64) -> Self {
-    Self::Unbounded(tx, val)
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for DropSignal {
-  fn drop(&mut self) {
-    match self {
-      Self::Oneshot(tx) => {
-        if let Some(tx) = tx.take() {
-          let _ = tx.send(());
-        }
-      }
-      Self::Unbounded(tx, val) => {
-        let _ = tx.send(*val);
-      }
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct ActiveGuard {
-  active: Arc<AtomicUsize>,
-  dropped_tx: Option<mpsc::UnboundedSender<()>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ActiveGuard {
-  pub(crate) fn new(active: Arc<AtomicUsize>) -> Self {
-    Self { active, dropped_tx: None }
-  }
-
-  pub(crate) fn with_signal(active: Arc<AtomicUsize>, dropped_tx: mpsc::UnboundedSender<()>) -> Self {
-    Self { active, dropped_tx: Some(dropped_tx) }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for ActiveGuard {
-  fn drop(&mut self) {
-    self.active.fetch_sub(1, Ordering::SeqCst);
-    if let Some(tx) = &self.dropped_tx {
-      let _ = tx.send(());
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, what: &str) {
-  tokio::time::timeout(Duration::from_secs(5), async {
-    while metrics.num_alive_tasks() != expected {
-      tokio::task::yield_now().await;
-    }
-  })
-  .await
-  .unwrap_or_else(|_| panic!("timed out waiting for {what}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks()));
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn ms(v: u64) -> Duration {
   Duration::from_millis(v)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn yield_n(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn adv_ms(millis: u64) {
-  tokio::time::advance(Duration::from_millis(millis)).await;
-  yield_n(8).await;
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn yield_until(mut ready: impl FnMut() -> bool, context: &str) {
-  if matches!(tokio::runtime::Handle::current().runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-      while !ready() {
-        tokio::task::yield_now().await;
-      }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {context}"));
-    return;
-  }
-  const MAX_YIELDS: usize = 10_000;
-  for _ in 0..MAX_YIELDS {
-    if ready() {
-      return;
-    }
-    tokio::task::yield_now().await;
-  }
-  panic!("timed out waiting for {context}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -173,11 +59,6 @@ pub(crate) fn clock_now_ms(ctx: &Context, timer: &TimerService) -> i64 {
   let now = probe.next_run().unwrap_or_else(|| cordis_core::now_epoch_ms() as i64);
   probe.cancel();
   now
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn wait_notified(notify: &Notify, what: &str) {
-  common_async::timed(notify.notified(), &format!("timed out waiting for {what}")).await;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,9 +79,4 @@ pub(crate) async fn spawn_child_ctx(root: &Context) -> (Fiber, Context) {
   child.await_active().await.unwrap();
   let ctx = slot.lock().unwrap().take().unwrap();
   (child, ctx)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn make_child_context(root: &Context) -> Context {
-  spawn_child_ctx(root).await.1
 }

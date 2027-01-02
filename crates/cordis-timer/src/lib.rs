@@ -26,14 +26,10 @@ macro_rules! define_string_error {
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
     $vis struct $name(String);
     impl<'de> serde::Deserialize<'de> for $name {
-      fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        crate::cron::de_bounded_string::<4096, String, D>(d).map(Self)
-      }
+      fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { crate::cron::de_bounded_string::<4096, String, D>(d).map(Self) }
     }
     impl std::fmt::Display for $name {
-      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-      }
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
     }
     impl std::error::Error for $name {}
   };
@@ -45,13 +41,5 @@ pub mod cron;
 mod service;
 
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
-#[cfg(all(not(target_arch = "wasm32"), feature = "reclaim-test-hooks"))]
-#[doc(hidden)]
-pub use service::__reclaim_test;
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{
-  BackfillOutcome, BackfillRequest, DEFAULT_BACKFILL_MAX_RUNS, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY,
-  DrainOutcome, FailurePolicy, JobContext, JobOptions, JobOptionsUpdate, MisfirePolicy, MissedTickBehavior, OverlapPolicy, RetryPolicy, ScheduleError, ScheduledHandle, TimerCompletedEvent,
-  TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload, TimerFailureReason, TimerHandle, TimerInterval, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason,
-  TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerService, TimerStartedEvent, TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
-};
+pub use service::{MissedTickBehavior, ScheduledHandle, TimerHandle, TimerInterval, TimerKind, TimerService};
