@@ -180,7 +180,7 @@ impl SchemaType {
     Self::new(SchemaKind::Boolean)
   }
   pub const fn coerce_boolean() -> Self {
-    Self::new_coerced(SchemaKind::Boolean)
+    Self::boolean().with_coerce()
   }
   const fn string_with(format: Option<StringFormat>, one_of: Option<Vec<String>>) -> Self {
     Self::new(SchemaKind::String { min_len: None, max_len: None, one_of, format, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
@@ -189,13 +189,13 @@ impl SchemaType {
     Self::string_with(None, None)
   }
   pub const fn coerce_string() -> Self {
-    Self::new_coerced(SchemaKind::String { min_len: None, max_len: None, one_of: None, format: None, starts_with: None, ends_with: None, contains: None, trim: false, case: None })
+    Self::string().with_coerce()
   }
   pub const fn coerce_integer() -> Self {
-    Self::new_coerced(SchemaKind::Integer { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None })
+    Self::integer().with_coerce()
   }
   pub const fn coerce_number() -> Self {
-    Self::new_coerced(SchemaKind::Number { min: None, max: None, exclusive_min: None, exclusive_max: None, multiple_of: None })
+    Self::number().with_coerce()
   }
   pub const fn string_format(format: StringFormat) -> Self {
     Self::string_with(Some(format), None)

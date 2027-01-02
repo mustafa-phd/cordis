@@ -138,3 +138,81 @@ fn discriminated_union_invalid_schema_detection() {
     assert_eq!(err_res.code, SchemaErrorCode::InvalidSchema);
   }
 }
+
+#[test]
+fn invalid_schema_propagates_as_fatal_across_combinators() {
+  let invalid_disc = SchemaType::discriminated_union(
+    "kind",
+    vec![SchemaType::object().required_field("kind", SchemaType::literal("dup")).build(), SchemaType::object().required_field("kind", SchemaType::literal("dup")).build()],
+  );
+  let empty_disc = SchemaType::discriminated_union("kind", vec![]);
+
+  let assert_invalid = |schema: &SchemaType, val: &ConfigValue, expected_path: &str, expected_msg: &str| {
+    let check = |err: cordis_spec::SchemaError| {
+      assert_eq!(err.code, SchemaErrorCode::InvalidSchema, "unexpected error code: {err:?}");
+      assert_eq!(err.path, expected_path, "unexpected path: {err:?}");
+      assert!(err.message.contains(expected_msg), "expected {expected_msg:?} in {err:?}");
+    };
+    check(schema.validate(val).unwrap_err());
+    check(schema.resolve(val).unwrap_err());
+    check(schema.resolve_cow(val).unwrap_err());
+    check(schema.resolve_owned(val.clone()).unwrap_err());
+    let compiled = schema.compile();
+    check(compiled.validate(val).unwrap_err());
+    check(compiled.resolve(val).unwrap_err());
+    check(compiled.resolve_cow(val).unwrap_err());
+    check(compiled.resolve_owned(val.clone()).unwrap_err());
+  };
+
+  let dup_msg = "duplicate discriminator value \"dup\"";
+  let empty_msg = "must have at least one variant";
+
+  // 1. Not: must NOT swallow InvalidSchema as a negated mismatch.
+  let not_invalid = SchemaType::not(invalid_disc.clone());
+  assert_invalid(&not_invalid, &cfg_val!(42i64), "$", dup_msg);
+  assert_invalid(&not_invalid, &cfg_val!({ "kind": "dup" }), "$", dup_msg);
+  // Path preservation when Not(InvalidSchema) is nested inside an object field.
+  let nested_not = SchemaType::object().required_field("inner", not_invalid).build();
+  assert_invalid(&nested_not, &cfg_val!({ "inner": 42i64 }), "$.inner", dup_msg);
+
+  // 2. Union: InvalidSchema must carry MASK_FATAL so unique_by_kind / kind-mask never skips it.
+  // 2a. InvalidSchema before a matching primitive variant.
+  let union_first = SchemaType::union([invalid_disc.clone(), SchemaType::integer()]);
+  assert_invalid(&union_first, &cfg_val!(42i64), "$", dup_msg);
+  // 2b. InvalidSchema after a non-matching variant.
+  let union_after_miss = SchemaType::union([SchemaType::string(), invalid_disc.clone()]);
+  assert_invalid(&union_after_miss, &cfg_val!(42i64), "$", dup_msg);
+  // 2c. InvalidSchema nested inside an object variant alongside non-object variants (propagated MASK_FATAL).
+  let union_nested = SchemaType::union([SchemaType::string(), SchemaType::object().required_field("cfg", empty_disc.clone()).build()]);
+  assert_invalid(&union_nested, &cfg_val!({ "cfg": "anything" }), "$", empty_msg);
+  // 2d. InvalidSchema nested inside an auto-detected tagged union variant.
+  let tagged_union = SchemaType::union([
+    SchemaType::object().required_field("tag", SchemaType::literal("bad")).required_field("payload", empty_disc.clone()).build(),
+    SchemaType::object().required_field("tag", SchemaType::literal("ok")).required_field("payload", SchemaType::integer()).build(),
+  ]);
+  assert_invalid(&tagged_union, &cfg_val!({ "tag": "bad", "payload": 1i64 }), "$", empty_msg);
+  assert!(tagged_union.validate(&cfg_val!({ "tag": "ok", "payload": 1i64 })).is_ok());
+
+  // 3. OneOf: must evaluate InvalidSchema even when another variant already matched (MASK_FATAL prevents skipping).
+  let one_of_first = SchemaType::one_of_schemas([invalid_disc.clone(), SchemaType::integer()]);
+  assert_invalid(&one_of_first, &cfg_val!(42i64), "$", dup_msg);
+  let one_of_second = SchemaType::one_of_schemas([SchemaType::integer(), invalid_disc.clone()]);
+  assert_invalid(&one_of_second, &cfg_val!(42i64), "$", dup_msg);
+  assert_invalid(&one_of_second, &cfg_val!("not-int"), "$", dup_msg);
+
+  // 4. Conditional: InvalidSchema in if_schema, then_schema, or else_schema must propagate.
+  let cond_if = SchemaType::conditional(invalid_disc.clone(), Some(SchemaType::integer()), Some(SchemaType::string()));
+  assert_invalid(&cond_if, &cfg_val!("would-match-else"), "$", dup_msg);
+  let cond_then = SchemaType::conditional(SchemaType::integer(), Some(empty_disc.clone()), Some(SchemaType::string()));
+  assert_invalid(&cond_then, &cfg_val!(7i64), "$", empty_msg);
+  assert!(cond_then.validate(&cfg_val!("else-ok")).is_ok());
+  let cond_else = SchemaType::conditional(SchemaType::integer(), Some(SchemaType::integer()), Some(empty_disc.clone()));
+  assert_invalid(&cond_else, &cfg_val!("takes-else"), "$", empty_msg);
+  assert!(cond_else.validate(&cfg_val!(7i64)).is_ok());
+
+  // 5. Fallback: must NOT swallow InvalidSchema and return the fallback value.
+  let fb_invalid = invalid_disc.fallback(cfg_val!({ "kind": "safe" }));
+  assert_invalid(&fb_invalid, &cfg_val!(42i64), "$", dup_msg);
+  let nested_fb = SchemaType::object().required_field("item", empty_disc.fallback(cfg_val!("fallback"))).build();
+  assert_invalid(&nested_fb, &cfg_val!({ "item": 1i64 }), "$.item", empty_msg);
+}

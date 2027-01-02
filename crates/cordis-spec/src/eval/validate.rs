@@ -29,6 +29,21 @@ fn needs_case(s: &str, case: StringCase) -> bool {
 fn cur_obj<'a>(cur: &'a Option<ConfigValue>, entries: &'a ConfigObject) -> &'a ConfigObject {
   cur.as_ref().and_then(ConfigValue::as_object_ref).unwrap_or(entries)
 }
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn bitmask_slice<'a, const N: usize>(stack: &'a mut [u64; N], large: &'a mut Vec<u64>, words: usize) -> &'a mut [u64] {
+  if words <= N {
+    &mut stack[..words]
+  } else {
+    large.resize(words, 0);
+    &mut large[..]
+  }
+}
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn run_refine_hook<const SILENT: bool>(f: &dyn Fn(&ConfigValue, &mut RefinementContext), val: &ConfigValue) -> Result<(), EvalErr> {
+  let mut ctx = RefinementContext::default();
+  f(val, &mut ctx);
+  ctx.into_issue().map_or(Ok(()), |(rel_path, msg)| Err(err_custom::<SILENT>(rel_path, msg)))
+}
 #[inline]
 fn coerce_bool_str(s: &str) -> Option<bool> {
   let t = s.trim();
@@ -43,10 +58,26 @@ fn coerce_bool_str(s: &str) -> Option<bool> {
 impl CompiledSchema {
   #[cfg_attr(not(debug_assertions), inline(always))]
   pub(super) fn eval_val<const SILENT: bool>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<(), EvalErr> {
-    if d >= MAX_SCHEMA_DEPTH {
-      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-    }
+    check_depth(d)?;
     if self.validate_leaf(node, val) { Ok(()) } else { self.eval_node::<SILENT, ()>(node, val, d, steps) }
+  }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn eval_mode<const SILENT: bool, M: EvalMode>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
+    if !M::CARRY_VALUE { self.eval_val::<SILENT>(node, val, d, steps).map(|()| M::default()) } else { self.eval_node::<SILENT, M>(node, val, d, steps) }
+  }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn check_missing_req<const SILENT: bool>(&self, fields: &[CompiledField], wi: usize, missing: u64) -> Result<(), EvalErr> {
+    (missing == 0)
+      .then_some(())
+      .ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))
+  }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn pick_conditional_branch(&self, (if_n, then_n, else_n): (u32, u32, u32), target: &ConfigValue, child_depth: usize, steps: &mut usize) -> Result<u32, EvalErr> {
+    match self.eval_val::<true>(if_n, target, child_depth, steps) {
+      Ok(()) => Ok(then_n),
+      Err(e) if e.is_fatal() => Err(e),
+      Err(_) => Ok(else_n),
+    }
   }
   #[inline(always)]
   fn eval_carrying<const SILENT: bool, M: EvalMode>(&self, node: u32, val: &ConfigValue, d: usize, steps: &mut usize) -> Result<Option<ConfigValue>, EvalErr> {
@@ -84,8 +115,8 @@ impl CompiledSchema {
   fn eval_str_rule<const SILENT: bool, M: EvalMode>(&self, ri: u32, s: &str) -> Result<M, EvalErr> {
     let rule = &self.str_rules[ri as usize];
     let trimmed = if rule.trim { s.trim() } else { s };
+    let max_err = || err_plain::<SILENT>(SchemaErrorCode::MaxLength, || format!("string longer than {} chars", rule.max_len));
     if rule.max_len < usize::MAX {
-      let max_err = || err_plain::<SILENT>(SchemaErrorCode::MaxLength, || format!("string longer than {} chars", rule.max_len));
       if trimmed.len() > rule.max_len.saturating_mul(4) && trimmed.len() >= rule.min_len.saturating_mul(4) {
         return Err(max_err());
       }
@@ -113,14 +144,14 @@ impl CompiledSchema {
             StringCase::Upper => c.to_uppercase().count(),
           };
           if early_max && folded_len > rule.max_len {
-            return Err(err_plain::<SILENT>(SchemaErrorCode::MaxLength, || format!("string longer than {} chars", rule.max_len)));
+            return Err(max_err());
           }
         }
         if folded_len < rule.min_len {
           return Err(err_plain::<SILENT>(SchemaErrorCode::MinLength, || format!("string shorter than {} chars", rule.min_len)));
         }
         if folded_len > rule.max_len {
-          return Err(err_plain::<SILENT>(SchemaErrorCode::MaxLength, || format!("string longer than {} chars", rule.max_len)));
+          return Err(max_err());
         }
         return Ok(M::default());
       }
@@ -187,7 +218,7 @@ impl CompiledSchema {
       }
       return Ok(false);
     }
-    let lookup = (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]);
+    let lookup = self.obj_lookup(obj);
     let base_obj = cur_obj(cur, entries).clone();
     let (mut dep_mutated, mut need_full_reval, mut i, mut clean, mut checks, max_checks) = (false, false, 0usize, 0usize, 0usize, ds.len().saturating_mul(ds.len()));
     while clean < ds.len() && checks < max_checks {
@@ -228,7 +259,7 @@ impl CompiledSchema {
     if dep_mutated {
       let Some(resolved) = cur.as_ref() else { return Ok(false) };
       let ConfigValue::Object(final_obj) = resolved else {
-        return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", resolved.kind())));
+        return Err(err_type::<SILENT>("object", resolved));
       };
       let (base, fin) = (base_obj.as_slice(), final_obj.as_slice());
       if need_full_reval || clean < ds.len() || fin.len() < base.len() || base.iter().zip(fin).any(|((bk, _), (fk, _))| bk != fk) {
@@ -238,7 +269,7 @@ impl CompiledSchema {
           let node_id = if let Some(fi) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
             fields[fi].1
           } else if obj.addl == NO_IDX {
-            return Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{k}\"")));
+            return Err(err_unknown_field::<SILENT>(k));
           } else if obj.addl >= ADDL_STRIP {
             return Ok(());
           } else {
@@ -299,7 +330,7 @@ impl CompiledSchema {
   #[inline(never)]
   fn eval_object_slow<const SILENT: bool, M: EvalMode>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize, prefix: usize) -> Result<M, EvalErr> {
     let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
-    let (mw, lookup, strip) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]), M::APPLY_DEFAULTS && obj.addl == ADDL_STRIP);
+    let (mw, lookup, strip) = (fields.len().div_ceil(64).max(1), self.obj_lookup(obj), M::APPLY_DEFAULTS && obj.addl == ADDL_STRIP);
     if prefix == 0 {
       if !strip {
         check_len::<SILENT>(entries.len(), if M::APPLY_DEFAULTS { 0 } else { obj.min_props }, obj.max_props, false)?;
@@ -307,7 +338,7 @@ impl CompiledSchema {
       consume_steps(steps, slice.len())?;
     }
     let (mut stack, mut large) = ([0u64; 4], Vec::new());
-    let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
+    let seen = bitmask_slice(&mut stack, &mut large, mw);
     if prefix > 0 {
       let full = prefix >> 6;
       seen[..full].fill(u64::MAX);
@@ -349,10 +380,7 @@ impl CompiledSchema {
     }
     let (req_m, def_m) = (&self.bitmasks[obj.masks as usize..obj.masks as usize + mw], &self.bitmasks[obj.masks as usize + mw..obj.masks as usize + mw * 2]);
     for (wi, ((&r, &dm), &s)) in req_m.iter().zip(def_m).zip(seen.iter()).enumerate() {
-      let missing = (if M::APPLY_DEFAULTS { r & !dm } else { r }) & !s;
-      (missing == 0)
-        .then_some(())
-        .ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))?;
+      self.check_missing_req::<SILENT>(fields, wi, (if M::APPLY_DEFAULTS { r & !dm } else { r }) & !s)?;
       let mut rem = if M::APPLY_DEFAULTS { dm & !s } else { 0 };
       if rem != 0 {
         let count = rem.count_ones() as usize;
@@ -373,7 +401,7 @@ impl CompiledSchema {
         }
       }
     }
-    first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{u}\""))))?;
+    first_unknown.map_or(Ok(()), |u| Err(err_unknown_field::<SILENT>(u)))?;
     if M::APPLY_DEFAULTS {
       seen.iter_mut().zip(def_m).for_each(|(s, &dm)| *s |= dm);
     }
@@ -453,9 +481,7 @@ impl CompiledSchema {
     if arr.is_empty() {
       return Ok(());
     }
-    if d + 1 >= MAX_SCHEMA_DEPTH {
-      return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-    }
+    check_depth(d + 1)?;
     let mut matches = 0usize;
     for (i, item) in arr.iter().enumerate() {
       consume_step(steps)?;
@@ -487,7 +513,7 @@ impl CompiledSchema {
     let obj = &self.objects[oid as usize];
     let fields = self.field_slice(obj.fields);
     for (i, it) in arr.iter().enumerate() {
-      let ConfigValue::Object(e) = it else { return Err(err_idx::<SILENT>(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", it.kind())), base + i)) };
+      let ConfigValue::Object(e) = it else { return Err(err_idx::<SILENT>(err_type::<SILENT>("object", it), base + i)) };
       self.eval_object_fast::<SILENT, ()>(obj, fields, it, e, d + 1, steps).map_err(|e| err_idx::<SILENT>(e, base + i))?;
     }
     Ok(())
@@ -533,7 +559,7 @@ impl CompiledSchema {
   }
   fn resolve_discriminated_variant<const SILENT: bool>(&self, union: &CompiledUnion, v: &ConfigValue) -> Result<(usize, usize, u32), EvalErr> {
     let ConfigValue::Object(entries) = v else {
-      return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", v.kind())));
+      return Err(err_type::<SILENT>("object", v));
     };
     let (tag, slice) = (&self.union_tags[union.tag_idx as usize], entries.as_slice());
     let disc_name = self.str_at(tag.field);
@@ -570,7 +596,7 @@ impl CompiledSchema {
       return Ok(None);
     }
     consume_steps(steps, f.len())?;
-    let lookup = (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]);
+    let lookup = self.obj_lookup(obj);
     let mut fi_hint = usize::from(tag_fi == 0);
     for (si, (ek, ev)) in slice.iter().enumerate() {
       if si == pos {
@@ -600,9 +626,7 @@ impl CompiledSchema {
     let (union, cd) = (&self.unions[uid as usize], d + 1);
     let at_limit = cd >= MAX_SCHEMA_DEPTH;
     if union.discriminated {
-      if at_limit {
-        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-      }
+      check_depth(cd)?;
       let (pos, vi, var) = self.resolve_discriminated_variant::<SILENT>(union, v)?;
       if !M::CARRY_VALUE
         && let ConfigValue::Object(entries) = v
@@ -616,11 +640,9 @@ impl CompiledSchema {
           self.eval_val::<false>(var, v, cd, steps).map(|()| M::default())
         };
       }
-      return if !M::CARRY_VALUE { self.eval_val::<SILENT>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<SILENT, M>(var, v, cd, steps) };
+      return self.eval_mode::<SILENT, M>(var, v, cd, steps);
     }
-    let try_m = |var: u32, steps: &mut usize| -> Result<M, EvalErr> {
-      if !M::CARRY_VALUE { self.eval_val::<true>(var, v, cd, steps).map(|()| M::default()) } else { self.eval_node::<true, M>(var, v, cd, steps) }
-    };
+    let try_m = |var: u32, steps: &mut usize| self.eval_mode::<true, M>(var, v, cd, steps);
     let try_single = |var: u32, steps: &mut usize| -> Result<M, EvalErr> {
       match try_m(var, steps) {
         Ok(m) => Ok(m),
@@ -670,7 +692,7 @@ impl CompiledSchema {
             }
             matched = Some(m);
           } else {
-            return Err(err_plain::<SILENT>(SchemaErrorCode::OneOfAmbiguous, || format!("value matched more than one oneOf variant for a {}", v.kind())));
+            return Err(err_one_of_ambiguous::<SILENT>(v));
           }
         }
         Err(e) if e.is_fatal() => return Err(e),
@@ -683,11 +705,11 @@ impl CompiledSchema {
   #[inline(never)]
   fn reval_object<const SILENT: bool>(&self, obj: &CompiledObject, val: &ConfigValue, entries: &ConfigObject, d: usize, steps: &mut usize, check_dep_schemas: bool) -> Result<(), EvalErr> {
     let (fields, slice, bytes) = (self.field_slice(obj.fields), entries.as_slice(), self.strings.as_bytes());
-    let (mw, lookup) = (fields.len().div_ceil(64).max(1), (obj.lookup != NO_IDX).then(|| &self.obj_lookups[obj.lookup as usize]));
+    let (mw, lookup) = (fields.len().div_ceil(64).max(1), self.obj_lookup(obj));
     check_len::<SILENT>(entries.len(), obj.min_props, obj.max_props, false)?;
     consume_steps(steps, slice.len())?;
     let (mut stack, mut large) = ([0u64; 4], Vec::new());
-    let seen = if mw <= 4 { &mut stack[..mw] } else { (large.resize(mw, 0), &mut large[..]).1 };
+    let seen = bitmask_slice(&mut stack, &mut large, mw);
     let mut first_unknown = None::<&str>;
     for (k, v) in slice {
       let node_id = if let Some(idx) = find_span(lookup, bytes, fields, |cf| cf.0, k) {
@@ -705,12 +727,9 @@ impl CompiledSchema {
     }
     let req_m = &self.bitmasks[obj.masks as usize..obj.masks as usize + mw];
     for (wi, (&r, &s)) in req_m.iter().zip(seen.iter()).enumerate() {
-      let missing = r & !s;
-      (missing == 0)
-        .then_some(())
-        .ok_or_else(|| err_plain::<SILENT>(SchemaErrorCode::MissingRequired, || format!("missing required field \"{}\"", self.str_at(fields[(wi << 6) + missing.trailing_zeros() as usize].0))))?;
+      self.check_missing_req::<SILENT>(fields, wi, r & !s)?;
     }
-    first_unknown.map_or(Ok(()), |u| Err(err_plain::<SILENT>(SchemaErrorCode::UnknownField, || format!("unknown field \"{u}\""))))?;
+    first_unknown.map_or(Ok(()), |u| Err(err_unknown_field::<SILENT>(u)))?;
     if obj.dep_reqs.0 != obj.dep_reqs.1 {
       self.check_dep_req::<SILENT>(obj, fields, seen, entries)?;
     }
@@ -732,9 +751,7 @@ impl CompiledSchema {
       if (self.node_flags[node as usize] & FLAG_CUSTOM_TRANSFORM) == 0 {
         return self.eval_val::<SILENT>(node, val, d, steps);
       }
-      if d >= MAX_SCHEMA_DEPTH {
-        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-      }
+      check_depth(d)?;
       return match self.nodes[node as usize] {
         CompiledNode::Refine(rid) => {
           let r = self.refines[rid as usize];
@@ -748,24 +765,20 @@ impl CompiledSchema {
           for hook in &hooks[post_start..] {
             consume_step(steps)?;
             if let SchemaHook::Refine(f) = &hook.0 {
-              let mut ctx = RefinementContext::default();
-              f(val, &mut ctx);
-              if let Some((rel_path, msg)) = ctx.into_issue() {
-                return Err(err_custom::<SILENT>(rel_path, msg));
-              }
+              run_refine_hook::<SILENT>(f.as_ref(), val)?;
             }
           }
           Ok(())
         }
         CompiledNode::Object(oid, _) => {
           let ConfigValue::Object(entries) = val else {
-            return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected object, got {}", val.kind())));
+            return Err(err_type::<SILENT>("object", val));
           };
           self.reval_object::<SILENT>(&self.objects[oid as usize], val, entries, d, steps, true)
         }
         CompiledNode::Tuple(tid) => {
           let ConfigValue::Array(arr) = val else {
-            return Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected array, got {}", val.kind())));
+            return Err(err_type::<SILENT>("array", val));
           };
           let tuple = self.tuples[tid as usize];
           check_len::<SILENT>(arr.len(), tuple.min_items, tuple.max_items, true)?;
@@ -810,15 +823,8 @@ impl CompiledSchema {
         }
         CompiledNode::Conditional(ci) => {
           consume_step(steps)?;
-          if d + 1 >= MAX_SCHEMA_DEPTH {
-            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-          }
-          let (if_n, then_n, else_n) = self.conditionals[ci as usize];
-          let branch = match self.eval_val::<true>(if_n, val, d + 1, steps) {
-            Ok(()) => then_n,
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(_) => else_n,
-          };
+          check_depth(d + 1)?;
+          let branch = self.pick_conditional_branch(self.conditionals[ci as usize], val, d + 1, steps)?;
           if branch == NO_IDX {
             Ok(())
           } else {
@@ -830,9 +836,7 @@ impl CompiledSchema {
           consume_step(steps)?;
           let union = &self.unions[uid as usize];
           if union.discriminated {
-            if d + 1 >= MAX_SCHEMA_DEPTH {
-              return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-            }
+            check_depth(d + 1)?;
             let (_, _, var) = self.resolve_discriminated_variant::<SILENT>(union, val)?;
             return self.reval_node::<SILENT>(var, val, d + 1, steps);
           }
@@ -841,7 +845,7 @@ impl CompiledSchema {
             consume_step(steps)?;
             match self.reval_node::<true>(var, val, d + 1, steps) {
               Ok(()) if !union.exclusive => return Ok(()),
-              Ok(()) if matched => return Err(err_plain::<SILENT>(SchemaErrorCode::OneOfAmbiguous, || format!("value matched more than one oneOf variant for a {}", val.kind()))),
+              Ok(()) if matched => return Err(err_one_of_ambiguous::<SILENT>(val)),
               Ok(()) => matched = true,
               Err(e) if e.is_fatal() => return Err(e),
               Err(_) => {}
@@ -858,15 +862,27 @@ impl CompiledSchema {
       };
     }
   }
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  fn reval_all_of_branch<const SILENT: bool, M: EvalMode>(&self, var: u32, is_transformed: bool, target: &ConfigValue, d: usize, steps: &mut usize) -> Result<Option<ConfigValue>, EvalErr> {
+    if is_transformed || (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
+      self.reval_node::<SILENT>(var, target, d + 1, steps)?;
+      Ok(None)
+    } else if (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0 {
+      self.eval_node::<SILENT, M>(var, target, d + 1, steps).map(M::into_opt)
+    } else {
+      self.eval_val::<SILENT>(var, target, d + 1, steps)?;
+      Ok(None)
+    }
+  }
   #[inline(never)]
   fn eval_all_of_carry<const SILENT: bool, M: EvalMode>(&self, vspan: Span, v: &ConfigValue, d: usize, steps: &mut usize) -> Result<M, EvalErr> {
     let variants = self.variant_slice(vspan);
     let last_mutating = variants.iter().rposition(|&(var, _)| (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0).unwrap_or(0);
     let words = variants.len().div_ceil(64).max(1);
     let (mut stack_def, mut large_def) = ([0u64; 1], Vec::new());
-    let deferred = if words == 1 { &mut stack_def[..] } else { (large_def.resize(words, 0), &mut large_def[..]).1 };
+    let deferred = bitmask_slice(&mut stack_def, &mut large_def, words);
     let (mut stack_mut, mut large_mut) = ([0u64; 1], Vec::new());
-    let transformed = if words == 1 { &mut stack_mut[..] } else { (large_mut.resize(words, 0), &mut large_mut[..]).1 };
+    let transformed = bitmask_slice(&mut stack_mut, &mut large_mut, words);
     let (mut cur, mut last_changed, mut deferred_err, mut last_deferred) = (None::<ConfigValue>, 0usize, None::<EvalErr>, 0usize);
     for (i, &(var, _)) in variants.iter().enumerate() {
       consume_step(steps)?;
@@ -909,15 +925,9 @@ impl CompiledSchema {
             cur = Some(next);
             last_reval_changed = Some(i);
           }
-        } else if (transformed[i >> 6] & bit) != 0 || (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
-          self.reval_node::<SILENT>(var, target, d + 1, steps)?;
-        } else if (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0 {
-          if let Some(next) = self.eval_node::<SILENT, M>(var, target, d + 1, steps)?.into_opt() {
-            cur = Some(next);
-            last_reval_changed = Some(i);
-          }
-        } else {
-          self.eval_val::<SILENT>(var, target, d + 1, steps)?;
+        } else if let Some(next) = self.reval_all_of_branch::<SILENT, M>(var, (transformed[i >> 6] & bit) != 0, target, d, steps)? {
+          cur = Some(next);
+          last_reval_changed = Some(i);
         }
       }
       while let Some(last_rc) = last_reval_changed.take() {
@@ -927,15 +937,9 @@ impl CompiledSchema {
           }
           consume_step(steps)?;
           let resolved = cur.as_ref().unwrap_or(v);
-          if (transformed[i >> 6] & (1u64 << (i & 63))) != 0 || (self.node_flags[var as usize] & FLAG_CUSTOM_TRANSFORM) != 0 {
-            self.reval_node::<SILENT>(var, resolved, d + 1, steps)?;
-          } else if (self.node_flags[var as usize] & M::NEEDED_FLAGS) != 0 {
-            if let Some(next) = self.eval_node::<SILENT, M>(var, resolved, d + 1, steps)?.into_opt() {
-              cur = Some(next);
-              last_reval_changed = Some(i);
-            }
-          } else {
-            self.eval_val::<SILENT>(var, resolved, d + 1, steps)?;
+          if let Some(next) = self.reval_all_of_branch::<SILENT, M>(var, (transformed[i >> 6] & (1u64 << (i & 63))) != 0, resolved, d, steps)? {
+            cur = Some(next);
+            last_reval_changed = Some(i);
           }
         }
       }
@@ -948,9 +952,7 @@ impl CompiledSchema {
       if M::CARRY_VALUE && (self.node_flags[node as usize] & M::NEEDED_FLAGS) == 0 {
         return self.eval_node::<SILENT, ()>(node, val, d, steps).map(|()| M::default());
       }
-      if d >= MAX_SCHEMA_DEPTH {
-        return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-      }
+      check_depth(d)?;
       return match (self.nodes[node as usize], val) {
         (CompiledNode::Null, V::Null) | (CompiledNode::Boolean, V::Bool(_)) | (CompiledNode::Optional(_), V::Null) => Ok(M::default()),
         (CompiledNode::Integer32(lo, hi), V::Int(_) | V::Float(_)) => check_i64::<SILENT>(val, (i64::from(lo), i64::from(hi), None)).map(|()| M::default()),
@@ -1047,16 +1049,9 @@ impl CompiledSchema {
         }
         (CompiledNode::Conditional(ci), v) => {
           consume_step(steps)?;
-          if d + 1 >= MAX_SCHEMA_DEPTH {
-            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-          }
-          let (if_n, then_n, else_n) = self.conditionals[ci as usize];
-          let pick = |target: &ConfigValue, steps: &mut usize| match self.eval_val::<true>(if_n, target, d + 1, steps) {
-            Ok(()) => Ok(then_n),
-            Err(e) if e.is_fatal() => Err(e),
-            Err(_) => Ok(else_n),
-          };
-          let branch = pick(v, steps)?;
+          check_depth(d + 1)?;
+          let cond = self.conditionals[ci as usize];
+          let branch = self.pick_conditional_branch(cond, v, d + 1, steps)?;
           if branch == NO_IDX {
             return Ok(M::default());
           }
@@ -1068,13 +1063,13 @@ impl CompiledSchema {
           let mut out = self.eval_carrying::<SILENT, M>(branch, v, d + 1, steps)?;
           if let Some(ref resolved) = out {
             consume_step(steps)?;
-            let new_branch = pick(resolved, steps)?;
+            let new_branch = self.pick_conditional_branch(cond, resolved, d + 1, steps)?;
             if new_branch != branch && new_branch != NO_IDX {
               if (self.node_flags[new_branch as usize] & needed) == 0 {
                 self.eval_val::<SILENT>(new_branch, resolved, d + 1, steps)?;
               } else if let Some(resolved2) = self.eval_carrying::<SILENT, M>(new_branch, resolved, d + 1, steps)? {
                 consume_step(steps)?;
-                let final_branch = pick(&resolved2, steps)?;
+                let final_branch = self.pick_conditional_branch(cond, &resolved2, d + 1, steps)?;
                 if final_branch != new_branch && final_branch != NO_IDX {
                   self.reval_node::<SILENT>(final_branch, &resolved2, d + 1, steps)?;
                 }
@@ -1086,9 +1081,7 @@ impl CompiledSchema {
         }
         (CompiledNode::Not(inner), v) => {
           consume_step(steps)?;
-          if d + 1 >= MAX_SCHEMA_DEPTH {
-            return Err(EvalErr::Fatal(FatalKind::MaxDepth));
-          }
+          check_depth(d + 1)?;
           match self.eval_val::<true>(inner, v, d + 1, steps) {
             Ok(()) => Err(err_plain::<SILENT>(SchemaErrorCode::NotMatched, || "value matched negated schema".to_owned())),
             Err(e) if e.is_fatal() => Err(e),
@@ -1100,15 +1093,10 @@ impl CompiledSchema {
           let mut cur = self.eval_carrying::<SILENT, M>(r.inner, v, d + 1, steps)?;
           for hook in &self.refine_fns[r.funcs.0 as usize..r.funcs.1 as usize] {
             consume_step(steps)?;
-            let mut ctx = RefinementContext::default();
             match &hook.0 {
-              SchemaHook::Refine(f) => {
-                f(cur.as_ref().unwrap_or(v), &mut ctx);
-                if let Some((rel_path, msg)) = ctx.into_issue() {
-                  return Err(err_custom::<SILENT>(rel_path, msg));
-                }
-              }
+              SchemaHook::Refine(f) => run_refine_hook::<SILENT>(f.as_ref(), cur.as_ref().unwrap_or(v))?,
               SchemaHook::Transform(f) => {
+                let mut ctx = RefinementContext::default();
                 let input = cur.take().unwrap_or_else(|| v.clone());
                 let res = f(input, &mut ctx);
                 if let Some((rel_path, msg)) = ctx.into_issue() {
@@ -1162,7 +1150,7 @@ impl CompiledSchema {
               self.eval_node::<SILENT, ()>(inner, &coerced, d, steps)?;
               Ok(M::from_opt(Some(coerced)))
             }
-            Ok(f) => Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))),
+            Ok(f) => Err(err_non_finite::<SILENT>(f)),
             Err(_) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("cannot coerce string {s:?} to number"))),
           },
           (CompiledNode::String(..) | CompiledNode::StringConst(_) | CompiledNode::StringEnum(_) | CompiledNode::StringRule(_), V::String(_)) => self.eval_node::<SILENT, M>(inner, v, d, steps),
@@ -1171,18 +1159,18 @@ impl CompiledSchema {
               V::Bool(b) => if b { "true" } else { "false" }.to_owned(),
               V::Int(i) => i.to_string(),
               V::Float(f) if f.is_finite() => f.to_string(),
-              V::Float(f) => return Err(err_plain::<SILENT>(SchemaErrorCode::NonFiniteNumber, || format!("expected finite number, got {f}"))),
+              V::Float(f) => return Err(err_non_finite::<SILENT>(f)),
               _ => String::new(),
             });
             let out = self.eval_node::<SILENT, M>(inner, &coerced, d, steps)?.into_opt();
             Ok(M::from_opt(Some(out.unwrap_or(coerced))))
           }
-          (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
+          (_, got) => Err(err_type::<SILENT>(self.node_names[node as usize], got)),
         },
         (CompiledNode::UnresolvedRef(sp), _) => Err(EvalErr::Fatal(FatalKind::UnresolvedRef(sp))),
-        (CompiledNode::InvalidSchema(sp), _) => Err(err_plain::<SILENT>(SchemaErrorCode::InvalidSchema, || self.str_at(sp).to_owned())),
+        (CompiledNode::InvalidSchema(sp), _) => Err(EvalErr::Fatal(FatalKind::InvalidSchema(sp))),
         (CompiledNode::Limit(node), _) => Err(EvalErr::Fatal(if node { FatalKind::MaxNodes } else { FatalKind::MaxDepth })),
-        (_, got) => Err(err_plain::<SILENT>(SchemaErrorCode::TypeMismatch, || format!("expected {}, got {}", self.node_names[node as usize], got.kind()))),
+        (_, got) => Err(err_type::<SILENT>(self.node_names[node as usize], got)),
       };
     }
   }

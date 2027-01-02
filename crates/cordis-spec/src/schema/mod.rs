@@ -309,8 +309,9 @@ impl SchemaType {
   const fn new(kind: SchemaKind) -> Self {
     Self { kind, meta: None, coerce: false, hooks: Vec::new(), fallback: None, compiled: OnceLock::new() }
   }
-  const fn new_coerced(kind: SchemaKind) -> Self {
-    Self { kind, meta: None, coerce: true, hooks: Vec::new(), fallback: None, compiled: OnceLock::new() }
+  const fn with_coerce(mut self) -> Self {
+    self.coerce = true;
+    self
   }
   fn from_parts(kind: SchemaKind, meta: Option<Box<SchemaMeta>>, coerce: bool, fallback: Option<Box<ConfigValue>>) -> Self {
     let coerce = coerce && kind.is_coercible();
