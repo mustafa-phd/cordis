@@ -220,22 +220,25 @@ fn get_or_init_fiber_meta(sched: &Arc<Scheduler>, fk: FiberKey, signal: &AbortSi
   Ok(Some(meta))
 }
 
-fn evict_existing_in_shard(inner: &mut ShardInner, shard: &Shard, existing_id: u64, replace_existing: bool, pending_evicted: &mut Vec<EvictedJob>) -> Result<bool, ScheduleError> {
+fn has_live_duplicate(inner: &ShardInner, existing_id: u64) -> bool {
+  inner.get_by_id(existing_id).is_some_and(|(_, e)| e.state.is_active() && is_context_live(&e.ctx))
+}
+
+fn evict_existing_in_shard(inner: &mut ShardInner, shard: &Shard, existing_id: u64, pending_evicted: &mut Vec<EvictedJob>) -> bool {
   match inner.get_by_id(existing_id) {
     Some((_, e)) if e.state.is_active() && is_context_live(&e.ctx) => {
-      ensure!(replace_existing, ScheduleError::DuplicateName);
       let (changed, ev, was_top) = inner.cancel_slot(existing_id, shard);
       pending_evicted.extend(ev);
-      Ok(changed && (was_top || !inner.needs_driver()))
+      changed && (was_top || !inner.needs_driver())
     }
     Some((slot, e)) => {
       note_fiber_disposed(&e.state, &e.ctx);
       let ev = inner.terminal_evict_slot(slot, shard, FLAG_CANCELLED | FLAG_FINISHED);
       let notify = ev.is_some() && !inner.needs_driver();
       pending_evicted.extend(ev);
-      Ok(notify)
+      notify
     }
-    None => Ok(false),
+    None => false,
   }
 }
 
@@ -263,16 +266,40 @@ fn register_job(
       s.note_activity(now);
       (None, Arc::clone(&s.shards[shard_idx]))
     };
-    let (pending_ids, mut pending_evicted) = (shard.take_pending_evictions(), Vec::new());
+    let (pending_ids, mut pending_evicted, mut wake_existing_shard) = (shard.take_pending_evictions(), Vec::new(), None::<Arc<Shard>>);
     let now_ms = shard.clock.now_ms_at(now);
     let locked_res = 'locked: {
       let name_arc = extra_opt.as_deref().and_then(|e| e.name.clone());
       let mut by_name_guard = name_arc.as_deref().and_then(|k| sched_opt.as_ref().map(|s| lock(&s.sync.by_name[name_shard_idx(k)])));
-      let mut inner = lock(&shard.inner);
-      if inner.detached {
+      let existing_entry = by_name_guard.as_ref().zip(sched_opt.as_ref()).zip(name_arc.as_deref()).and_then(|((bn, sched), k)| bn.get(k).copied().map(|id| (id, sched.shard_for_id(id))));
+      // Acquire both shards in ascending shard.index order (matching prune_if_idle_impl) so cross-shard replacement is atomic and deadlock-free.
+      let (mut inner, mut existing_cross) = match existing_entry {
+        Some((existing_id, existing_shard)) if existing_shard.index != shard.index => {
+          let existing_pending = existing_shard.take_pending_evictions();
+          let (inner, e_inner) = if shard.index < existing_shard.index {
+            let inner = lock(&shard.inner);
+            let e_inner = lock(&existing_shard.inner);
+            (inner, e_inner)
+          } else {
+            let e_inner = lock(&existing_shard.inner);
+            let inner = lock(&shard.inner);
+            (inner, e_inner)
+          };
+          (inner, Some((existing_id, existing_shard, e_inner, existing_pending)))
+        }
+        _ => (lock(&shard.inner), None),
+      };
+      if inner.detached || existing_cross.as_ref().is_some_and(|(_, _, e, _)| e.detached) || sched_opt.as_ref().is_some_and(|s| s.sync.detached.load(Ordering::Acquire)) {
         break 'locked Err(false);
       }
       inner.evict_ids(&pending_ids, &shard, &mut pending_evicted);
+      if let Some((_, existing_shard, e_inner, existing_pending)) = &mut existing_cross {
+        let before = pending_evicted.len();
+        e_inner.evict_ids(existing_pending, existing_shard, &mut pending_evicted);
+        if pending_evicted.len() > before && !e_inner.needs_driver() && e_inner.driver_gen.is_some() && e_inner.take_notify_token() {
+          wake_existing_shard = Some(Arc::clone(existing_shard));
+        }
+      }
       let pre_err = shard
         .sync
         .draining
@@ -280,70 +307,26 @@ fn register_job(
         .then_some(ScheduleError::Draining)
         .or_else(|| (signal_opt.as_ref().is_none_or(AbortSignal::is_aborted) || !is_fiber_live(fiber, ctx)).then_some(ScheduleError::InactiveContext));
       if let Some(err) = pre_err {
-        break 'locked Ok((Err(err), None, !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0, None, None));
+        break 'locked Ok((Err(err), None, !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0, None));
+      }
+      if !replace_existing {
+        let duplicate = match (&existing_cross, existing_entry) {
+          (Some((existing_id, _, e_inner, _)), _) => has_live_duplicate(e_inner, *existing_id),
+          (None, Some((existing_id, _))) => has_live_duplicate(&inner, existing_id),
+          (None, None) => false,
+        };
+        if duplicate {
+          break 'locked Ok((
+            Err(ScheduleError::DuplicateName),
+            None,
+            !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(),
+            inner.driver_gen.is_none() && inner.live_count == 0,
+            None,
+          ));
+        }
       }
       if fiber_meta_opt.is_none() && !inner.by_fiber.contains_key(&fk) && !inner.cached_fiber_meta.as_ref().is_some_and(|(k, _)| *k == fk) {
         break 'locked Err(true);
-      }
-      let mut same_shard_replaced_top = false;
-      let mut wake_existing_shard: Option<Arc<Shard>> = None;
-      if let (Some(bn), Some(sched), Some(k)) = (&mut by_name_guard, &sched_opt, name_arc.as_deref())
-        && let Some(&existing_id) = bn.get(k)
-      {
-        let existing_shard = sched.shard_for_id(existing_id);
-        if existing_shard.index == shard.index {
-          match evict_existing_in_shard(&mut inner, &shard, existing_id, replace_existing, &mut pending_evicted) {
-            Ok(notify) => {
-              same_shard_replaced_top = notify;
-              bn.remove(k);
-            }
-            Err(err) => {
-              break 'locked Ok((Err(err), None, !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0, None, None));
-            }
-          }
-        } else {
-          if fiber_meta_opt.is_none()
-            && let Some(m) = inner.by_fiber.get(&fk).map(|l| Arc::clone(&l.meta)).or_else(|| inner.cached_fiber_meta.as_ref().filter(|(key, _)| *key == fk).map(|(_, m)| Arc::clone(m)))
-          {
-            fiber_meta_opt = Some((Arc::clone(sched), m));
-          }
-          drop(inner);
-          let existing_pending = existing_shard.take_pending_evictions();
-          let res = {
-            let mut e_inner = lock(&existing_shard.inner);
-            e_inner.evict_ids(&existing_pending, existing_shard, &mut pending_evicted);
-            evict_existing_in_shard(&mut e_inner, existing_shard, existing_id, replace_existing, &mut pending_evicted)
-              .map(|notify| notify && e_inner.driver_gen.is_some() && e_inner.take_notify_token())
-          };
-          match res {
-            Ok(notify) => {
-              bn.remove(k);
-              if notify {
-                wake_existing_shard = Some(Arc::clone(existing_shard));
-              }
-            }
-            Err(err) => {
-              break 'locked Ok((Err(err), None, false, false, None, None));
-            }
-          }
-          inner = lock(&shard.inner);
-          let post_err = shard
-            .sync
-            .draining
-            .load(Ordering::Acquire)
-            .then_some(ScheduleError::Draining)
-            .or_else(|| (signal_opt.as_ref().is_none_or(AbortSignal::is_aborted) || !is_fiber_live(fiber, ctx)).then_some(ScheduleError::InactiveContext));
-          if let Some(err) = post_err {
-            break 'locked Ok((
-              Err(err),
-              None,
-              !pending_evicted.is_empty() && !inner.needs_driver() && inner.take_notify_token(),
-              inner.driver_gen.is_none() && inner.live_count == 0,
-              None,
-              wake_existing_shard,
-            ));
-          }
-        }
       }
       let (body, after_target) = match kind_opt.take() {
         Some(Ok((task, target))) => (JobBody::After(Some(task), target.err()), Some(target)),
@@ -352,17 +335,26 @@ fn register_job(
       };
       let (slot, state) =
         inner.insert_job(&shard, ctx.clone(), (fk, fiber_meta_opt.take().map(|(_, m)| m)), body, (extra_opt.take(), opts_opt.take()), signal_opt.take().unwrap_or_else(|| fiber.signal()));
-      if state.signal.is_aborted() || !is_fiber_live(fiber, ctx) {
+      let post_err =
+        shard.sync.draining.load(Ordering::Acquire).then_some(ScheduleError::Draining).or_else(|| (state.signal.is_aborted() || !is_fiber_live(fiber, ctx)).then_some(ScheduleError::InactiveContext));
+      if let Some(err) = post_err {
         state.suppress_removal_event();
         pending_evicted.extend(inner.terminal_evict_slot(slot, &shard, FLAG_CANCELLED | FLAG_FINISHED));
-        break 'locked Ok((
-          Err(ScheduleError::InactiveContext),
-          None,
-          !inner.needs_driver() && inner.driver_gen.is_some() && inner.take_notify_token(),
-          inner.driver_gen.is_none() && inner.live_count == 0,
-          None,
-          wake_existing_shard,
-        ));
+        break 'locked Ok((Err(err), None, !inner.needs_driver() && inner.driver_gen.is_some() && inner.take_notify_token(), inner.driver_gen.is_none() && inner.live_count == 0, None));
+      }
+      // Point of no return: commit eviction of any replaced/stale named job only after the new job is validated and live.
+      let mut same_shard_replaced_top = false;
+      if let (Some(bn), Some(k)) = (&mut by_name_guard, name_arc.as_deref()) {
+        if let Some((existing_id, existing_shard, mut e_inner, _)) = existing_cross.take() {
+          let notify = evict_existing_in_shard(&mut e_inner, existing_shard, existing_id, &mut pending_evicted);
+          bn.remove(k);
+          if notify && e_inner.driver_gen.is_some() && e_inner.take_notify_token() {
+            wake_existing_shard = Some(Arc::clone(existing_shard));
+          }
+        } else if let Some((existing_id, _)) = existing_entry {
+          same_shard_replaced_top = evict_existing_in_shard(&mut inner, &shard, existing_id, &mut pending_evicted);
+          bn.remove(k);
+        }
       }
       let super::shard::SlotPlanOutcome { driver_gen, should_notify, evicted: ev, misfired } = if let Some(target) = after_target {
         inner.schedule_after_or_evict(&shard, slot, now, now_ms, target)
@@ -375,10 +367,13 @@ fn register_job(
       let should_notify = should_notify || (same_shard_replaced_top && driver_gen.is_none() && inner.driver_gen.is_some() && inner.take_notify_token());
       ev.is_none().then(|| by_name_guard.as_mut().zip(name_arc).map(|(bn, key)| bn.insert(key, state.id)));
       pending_evicted.extend(ev);
-      Ok((Ok(state), driver_gen, should_notify, driver_gen.is_none() && inner.driver_gen.is_none() && inner.live_count == 0, misfired, wake_existing_shard))
+      Ok((Ok(state), driver_gen, should_notify, driver_gen.is_none() && inner.driver_gen.is_none() && inner.live_count == 0, misfired))
     };
     drop_evicted(sched_opt.as_deref(), Some(&shard), pending_evicted);
-    let (ok, driver_gen, should_notify, needs_prune, misfired, wake_existing_shard) = match locked_res {
+    if let Some(ex_shard) = wake_existing_shard {
+      ex_shard.sync.driver_notify.notify_one();
+    }
+    let (ok, driver_gen, should_notify, needs_prune, misfired) = match locked_res {
       Err(false) => {
         fiber_meta_opt = None;
         continue;
@@ -390,9 +385,6 @@ fn register_job(
       }
       Ok(done) => done,
     };
-    if let Some(ex_shard) = wake_existing_shard {
-      ex_shard.sync.driver_notify.notify_one();
-    }
     if needs_prune {
       sched_opt.as_ref().cloned().or_else(|| shard.sched()).inspect(Scheduler::schedule_reclaim_if_idle);
     } else {
