@@ -218,6 +218,7 @@ fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'stat
           if t.auto_detect_bots() {
             opts = opts.with_user_agent(req.header_first("user-agent"));
           }
+          res.write_early_hints_ssr_options(&opts)?;
           let slot_cancelled = Arc::new(AtomicBool::new(false));
           let slot_cancelled_bg = Arc::clone(&slot_cancelled);
           let (prepared, permit) = poll_with_abort(caller_abort.as_ref(), || guard.trigger(), async {

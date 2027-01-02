@@ -5,7 +5,7 @@ use crate::ir::{CompiledTemplate, ComponentLibrary, EscapeContext, ExecOp, ExecP
 use arc_swap::ArcSwapOption;
 use cordis_core::{FastMap, FastSet, lock};
 use cordis_integrity::Blake3Hash;
-use cordis_ssr::{TemplateChunkFlags, TemplateValue, write_escaped_text};
+use cordis_ssr::{TemplateChunkFlags, TemplateValue, write_escaped_attr, write_escaped_text};
 use std::{
   collections::VecDeque,
   path::Path,
@@ -18,11 +18,13 @@ use std::{
 pub(super) static EMPTY_COMPONENTS: LazyLock<Arc<ComponentLibrary>> = LazyLock::new(|| Arc::new(ComponentLibrary::new()));
 static EMPTY_BY_PATH: LazyLock<Arc<ScopedByPath>> = LazyLock::new(|| Arc::new(FastMap::default()));
 static EMPTY_HASH_PATH: LazyLock<Arc<HashPathTable>> = LazyLock::new(|| Arc::new(FastMap::default()));
+static EMPTY_HASH_DELTA: LazyLock<Arc<HashDeltaMap>> = LazyLock::new(|| Arc::new(FastMap::default()));
 static EMPTY_FLAT_PATHS: LazyLock<Arc<FlatPaths>> = LazyLock::new(|| Arc::new(FastMap::default()));
 pub(crate) type ScopeMap = FastMap<Arc<str>, (Arc<Path>, Arc<CompiledTemplate>)>;
 type ScopedByPath = FastMap<Arc<Path>, ScopeMap>;
 type FlatPaths = FastMap<Arc<str>, (Blake3Hash, Arc<Path>)>;
 type HashPathTable = FastMap<Blake3Hash, Option<Arc<Path>>>;
+type HashDeltaMap = FastMap<Blake3Hash, Option<Option<Arc<Path>>>>;
 type PlanCallEntry = (u32, Option<Box<[u8]>>, Option<Box<[u8]>>);
 struct PlanNode {
   template: Arc<CompiledTemplate>,
@@ -31,9 +33,15 @@ struct PlanNode {
   calls: Vec<Option<PlanCallEntry>>,
 }
 type PlanCallParts<'a> = ((&'a CompiledTemplate, &'a ExecProgram, Option<&'a Path>, u32), (Option<&'a [u8]>, Option<&'a [u8]>));
+#[derive(Clone, Copy)]
+enum FlatEscapeCtx {
+  Text,
+  AttrQuoted,
+  AttrUnquoted,
+}
 enum FlatStep {
   Static(Box<str>),
-  PropText(Box<str>),
+  Prop(Box<str>, FlatEscapeCtx),
 }
 pub(crate) struct FlatPlan {
   steps: Box<[FlatStep]>,
@@ -46,9 +54,19 @@ pub(crate) struct FlatPlan {
 }
 #[cold]
 #[inline(never)]
-fn write_escaped_text_bounded(s: &str, buf: &mut String, max: usize) -> Result<(), usize> {
+fn write_escaped_bounded(s: &str, buf: &mut String, max: usize, ctx: FlatEscapeCtx) -> Result<(), usize> {
   let before = buf.len();
-  write_escaped_text(s, buf);
+  match ctx {
+    FlatEscapeCtx::Text => write_escaped_text(s, buf),
+    FlatEscapeCtx::AttrQuoted => write_escaped_attr(s, buf),
+    FlatEscapeCtx::AttrUnquoted => {
+      buf.push('"');
+      if !s.is_empty() {
+        write_escaped_attr(s, buf);
+      }
+      buf.push('"');
+    }
+  }
   if buf.len() > max {
     buf.truncate(before);
     return Err(max);
@@ -86,24 +104,37 @@ impl FlatPlan {
           }
           buf.push_str(s);
         }
-        FlatStep::PropText(name) => {
+        FlatStep::Prop(name, ctx) => {
           let Some(TemplateValue::String(s)) = props.get(&**name) else { return Ok(None) };
+          let quote = matches!(ctx, FlatEscapeCtx::AttrUnquoted);
+          let q_bytes = usize::from(quote) * 2;
           if let Some(max) = max_output_bytes
-            && buf.len().saturating_add(s.len()) > max
+            && buf.len().saturating_add(s.len()).saturating_add(q_bytes) > max
           {
             return Err(max);
           }
-          if s.len().saturating_mul(6) > alloc_rem {
+          let max_expand = s.len().saturating_mul(6).saturating_add(q_bytes);
+          if max_expand > alloc_rem {
             return Ok(None);
           }
-          if !s.is_empty() {
+          if quote || !s.is_empty() {
             let before = buf.len();
             if let Some(max) = max_output_bytes
-              && buf.len().saturating_add(s.len().saturating_mul(5)) > max
+              && buf.len().saturating_add(max_expand) > max
             {
-              write_escaped_text_bounded(s, &mut buf, max)?;
+              write_escaped_bounded(s, &mut buf, max, *ctx)?;
             } else {
-              write_escaped_text(s, &mut buf);
+              match ctx {
+                FlatEscapeCtx::Text => write_escaped_text(s, &mut buf),
+                FlatEscapeCtx::AttrQuoted => write_escaped_attr(s, &mut buf),
+                FlatEscapeCtx::AttrUnquoted => {
+                  buf.push('"');
+                  if !s.is_empty() {
+                    write_escaped_attr(s, &mut buf);
+                  }
+                  buf.push('"');
+                }
+              }
             }
             alloc_rem -= buf.len() - before;
           }
@@ -136,6 +167,28 @@ impl FlatPlan {
           self.steps.push(FlatStep::Static(std::mem::take(&mut self.pending).into_boxed_str()));
         }
       }
+      fn push_empty_ctx(&mut self, ctx: FlatEscapeCtx) {
+        if matches!(ctx, FlatEscapeCtx::AttrUnquoted) {
+          self.pending.push_str("\"\"");
+          self.static_bytes = self.static_bytes.saturating_add(2);
+        }
+      }
+      fn push_static_escaped(&mut self, val: &str, ctx: FlatEscapeCtx) {
+        let before = self.pending.len();
+        match ctx {
+          FlatEscapeCtx::Text if !val.is_empty() => write_escaped_text(val, &mut self.pending),
+          FlatEscapeCtx::AttrQuoted if !val.is_empty() => write_escaped_attr(val, &mut self.pending),
+          FlatEscapeCtx::AttrUnquoted => {
+            self.pending.push('"');
+            if !val.is_empty() {
+              write_escaped_attr(val, &mut self.pending);
+            }
+            self.pending.push('"');
+          }
+          _ => {}
+        }
+        self.static_bytes = self.static_bytes.saturating_add(self.pending.len() - before);
+      }
       fn visit(&mut self, nodes: &[PlanNode], node_idx: usize, arg: ChildArg<'_>, depth: usize) -> Option<()> {
         if depth > 8 {
           return None;
@@ -167,7 +220,12 @@ impl FlatPlan {
                 self.pending.push_str(node.program.pool_str(sp));
               }
             }
-            ExecOp::WriteRef { target: SimpleRef::PropField(pid, check_props_key), ctx: Some(EscapeContext::Text), .. } => {
+            ExecOp::WriteRef { target: SimpleRef::PropField(pid, check_props_key), ctx: Some(esc_ctx @ (EscapeContext::Text | EscapeContext::AttrQuoted | EscapeContext::AttrUnquoted)), .. } => {
+              let flat_ctx = match esc_ctx {
+                EscapeContext::Text => FlatEscapeCtx::Text,
+                EscapeContext::AttrQuoted => FlatEscapeCtx::AttrQuoted,
+                _ => FlatEscapeCtx::AttrUnquoted,
+              };
               let name = node.program.pool_str(pv.prop_names[pid as usize]);
               let ref_fuel = if check_props_key { 3 } else { 2 };
               let ref_depth = if check_props_key { 2 } else { 1 };
@@ -177,9 +235,9 @@ impl FlatPlan {
                 ChildArg::Root => {
                   self.has_check_props_key |= check_props_key;
                   self.flush();
-                  self.steps.push(FlatStep::PropText(name.into()));
+                  self.steps.push(FlatStep::Prop(name.into(), flat_ctx));
                 }
-                ChildArg::Empty => {}
+                ChildArg::Empty => self.push_empty_ctx(flat_ctx),
                 ChildArg::SingleProp(k, parent_name, parent_check) => {
                   if check_props_key && k == "props" {
                     return None;
@@ -187,17 +245,19 @@ impl FlatPlan {
                   if k == name {
                     self.has_check_props_key |= parent_check;
                     self.flush();
-                    self.steps.push(FlatStep::PropText(parent_name.into()));
+                    self.steps.push(FlatStep::Prop(parent_name.into(), flat_ctx));
+                  } else {
+                    self.push_empty_ctx(flat_ctx);
                   }
                 }
                 ChildArg::SingleStatic(k, val) => {
                   if check_props_key && k == "props" {
                     return None;
                   }
-                  if k == name && !val.is_empty() {
-                    let before = self.pending.len();
-                    write_escaped_text(val, &mut self.pending);
-                    self.static_bytes = self.static_bytes.saturating_add(self.pending.len() - before);
+                  if k == name {
+                    self.push_static_escaped(val, flat_ctx);
+                  } else {
+                    self.push_empty_ctx(flat_ctx);
                   }
                 }
               }
@@ -267,7 +327,11 @@ impl ResolvedPlan {
     Some(((c.template.as_ref(), c.program.as_ref(), c.path.as_deref(), *child_idx), (pm.as_deref(), sm.as_deref())))
   }
   fn build(tpl: &Arc<CompiledTemplate>, root_path: Option<&Arc<Path>>, graph: &ResolvedGraph) -> Option<Arc<Self>> {
-    let mut nodes = vec![PlanNode { template: Arc::clone(tpl), program: tpl.has_comp().then(|| Arc::clone(tpl.exec_prog()))?, path: root_path.cloned(), calls: Vec::new() }];
+    let mut nodes = vec![PlanNode { template: Arc::clone(tpl), program: Arc::clone(tpl.exec_prog()), path: root_path.cloned(), calls: Vec::new() }];
+    if !tpl.has_comp() {
+      let flat = FlatPlan::build(&nodes)?;
+      return Some(Arc::new(Self { nodes, flat: Some(flat) }));
+    }
     let mut node_index: FastMap<(*const CompiledTemplate, Option<Arc<Path>>), u32> = FastMap::default();
     node_index.insert((Arc::as_ptr(tpl), root_path.cloned()), 0);
     for cur in 0.. {
@@ -306,7 +370,7 @@ pub(crate) struct ScopedComponents {
   root_hash: Option<Blake3Hash>,
   by_path: Arc<ScopedByPath>,
   hash_to_path: Arc<HashPathTable>,
-  hash_delta: Vec<(Blake3Hash, Option<Option<Arc<Path>>>)>,
+  hash_delta: Arc<HashDeltaMap>,
   flat_paths: Arc<FlatPaths>,
 }
 fn arc_or_empty<K, V>(map: FastMap<K, V>, empty: &LazyLock<Arc<FastMap<K, V>>>) -> Arc<FastMap<K, V>> {
@@ -320,41 +384,44 @@ impl From<Arc<Path>> for ScopedComponents {
 impl ScopedComponents {
   pub(super) fn from_parts(root: Option<Arc<Path>>, root_hash: Option<Blake3Hash>, by_path: ScopedByPath, hash_to_path: HashPathTable, flat_paths: FlatPaths) -> Self {
     let (by_path, hash_to_path, flat_paths) = (arc_or_empty(by_path, &EMPTY_BY_PATH), arc_or_empty(hash_to_path, &EMPTY_HASH_PATH), arc_or_empty(flat_paths, &EMPTY_FLAT_PATHS));
-    Self { root, root_hash, by_path, hash_to_path, hash_delta: Vec::new(), flat_paths }
+    Self { root, root_hash, by_path, hash_to_path, hash_delta: Arc::clone(&EMPTY_HASH_DELTA), flat_paths }
   }
   pub(super) fn has_by_path(&self, path: &Path) -> bool {
     self.by_path.contains_key(path)
   }
-  pub(super) fn patch_hashes(&self, updates: impl Iterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Self {
-    let mut hash_delta = self.hash_delta.clone();
+  pub(super) fn patch_hashes(&self, updates: impl Iterator<Item = (Blake3Hash, Option<Option<Arc<Path>>>)>) -> Option<Self> {
+    let mut delta: Option<HashDeltaMap> = None;
     for (h, v) in updates {
-      if self.hash_to_path.get(&h) == v.as_ref() {
-        if let Some(pos) = hash_delta.iter().position(|(eh, _)| *eh == h) {
-          hash_delta.swap_remove(pos);
-        }
-      } else if let Some(slot) = hash_delta.iter_mut().find(|(eh, _)| *eh == h) {
-        slot.1 = v;
+      let cur = if let Some(d) = delta.as_ref() {
+        d.get(&h).map_or_else(|| self.hash_to_path.get(&h), Option::as_ref)
+      } else if !self.hash_delta.is_empty() {
+        self.hash_delta.get(&h).map_or_else(|| self.hash_to_path.get(&h), Option::as_ref)
       } else {
-        hash_delta.push((h, v));
+        self.hash_to_path.get(&h)
+      };
+      if cur == v.as_ref() {
+        continue;
+      }
+      let d = delta.get_or_insert_with(|| (*self.hash_delta).clone());
+      if self.hash_to_path.get(&h) == v.as_ref() {
+        d.remove(&h);
+      } else {
+        d.insert(h, v);
+        if d.len() > 64 {
+          return None;
+        }
       }
     }
-    let hash_to_path = if hash_delta.len() > 64 {
-      let mut base = (*self.hash_to_path).clone();
-      for (h, v) in hash_delta.drain(..) {
-        if let Some(p) = v {
-          base.insert(h, p);
-        } else {
-          base.remove(&h);
-        }
-      }
-      Arc::new(base)
-    } else {
-      Arc::clone(&self.hash_to_path)
+    let hash_delta = match delta {
+      Some(d) => arc_or_empty(d, &EMPTY_HASH_DELTA),
+      None => Arc::clone(&self.hash_delta),
     };
-    Self { root: None, root_hash: None, by_path: Arc::clone(&self.by_path), hash_to_path, hash_delta, flat_paths: Arc::clone(&self.flat_paths) }
+    Some(Self { root: None, root_hash: None, by_path: Arc::clone(&self.by_path), hash_to_path: Arc::clone(&self.hash_to_path), hash_delta, flat_paths: Arc::clone(&self.flat_paths) })
   }
   fn hash_path(&self, hash: &Blake3Hash) -> Option<&Arc<Path>> {
-    if let Some((_, v)) = self.hash_delta.iter().find(|(h, _)| h == hash) {
+    if !self.hash_delta.is_empty()
+      && let Some(v) = self.hash_delta.get(hash)
+    {
       return v.as_ref().and_then(Option::as_ref);
     }
     self.hash_to_path.get(hash).and_then(Option::as_ref)
@@ -434,9 +501,7 @@ impl ResolvedEntry {
     if let Some(plan) = self.plan.get() {
       plan.as_ref()
     } else {
-      (self.tpl.has_comp() && (self.tpl.has_loop() || self.warm.swap(true, AtomicOrdering::Relaxed)))
-        .then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref())
-        .flatten()
+      (self.tpl.has_loop() || self.warm.swap(true, AtomicOrdering::Relaxed)).then(|| self.plan.get_or_init(|| ResolvedPlan::build(&self.tpl, Some(&self.root_path), &self.graph)).as_ref()).flatten()
     }
   }
   #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -456,31 +521,30 @@ pub(super) fn push_inline_unique<T: Eq + std::hash::Hash + Clone>(item: T, out: 
 }
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn is_inline_safe(tpl: &CompiledTemplate, g: &ResolvedGraph) -> bool {
-  fn visit<'a>(
-    g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, seen: &mut FastSet<*const CompiledTemplate>, st: &mut (usize, usize),
-  ) -> bool {
-    let prog = t.exec_prog();
+  if !tpl.has_comp() {
+    return !tpl.has_host() && tpl.estimated_size <= 16 * 1024 && tpl.inline_op_count() <= 256;
+  }
+  fn visit<'a>(g: &'a ResolvedGraph, p: Option<&'a Path>, t: &'a CompiledTemplate, act: &mut Vec<*const CompiledTemplate>, st: &mut (usize, usize)) -> bool {
     let ptr = std::ptr::from_ref(t);
     *st = (st.0.saturating_add(t.inline_op_count()), st.1.saturating_add(t.estimated_size));
     if act.len() > DEFAULT_MAX_COMPONENT_DEPTH || act.contains(&ptr) || t.has_host() || st.1 > 16 * 1024 || st.0 > 256 {
       return false;
     }
-    seen.insert(ptr);
+    if !t.has_comp() {
+      return true;
+    }
+    let prog = t.exec_prog();
     act.push(ptr);
-    let ok = !t.has_comp()
-      || prog.view().components.iter().all(|comp| {
-        let name = prog.pool_str(comp.name);
-        g.scoped
-          .resolve_in_scope(&g.components, p.and_then(|cp| g.scoped.scope_map(cp)), p.is_none() || g.scoped.root.as_deref() == p, name)
-          .is_some_and(|(cp, ct)| visit(g, cp.map(Arc::as_ref), ct.as_ref(), act, seen, st))
-      });
+    let ok = prog.view().components.iter().all(|comp| {
+      let name = prog.pool_str(comp.name);
+      g.scoped
+        .resolve_in_scope(&g.components, p.and_then(|cp| g.scoped.scope_map(cp)), p.is_none() || g.scoped.root.as_deref() == p, name)
+        .is_some_and(|(cp, ct)| visit(g, cp.map(Arc::as_ref), ct.as_ref(), act, st))
+    });
     (act.pop(), ok).1
   }
-  let (mut act, mut seen, mut st) = (Vec::new(), FastSet::default(), (0, 0));
-  let ok_u = |c: &CompiledTemplate, seen: &mut FastSet<*const CompiledTemplate>| !seen.insert(std::ptr::from_ref(c)) || !c.has_host();
-  visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut seen, &mut st)
-    && g.components.values().all(|c| ok_u(c.as_ref(), &mut seen))
-    && g.scoped.by_path.values().flat_map(|m| m.values().map(|(_, c)| c)).all(|c| ok_u(c, &mut seen))
+  let (mut act, mut st) = (Vec::new(), (0, 0));
+  visit(g, g.scoped.root.as_deref(), tpl, &mut act, &mut st)
 }
 #[inline]
 pub(crate) fn path_shard_idx(path: &Path) -> usize {
@@ -508,13 +572,27 @@ impl<K1: Eq + std::hash::Hash + Clone, K2: Eq + std::hash::Hash + Clone, V> Fifo
     (self.len += usize::from(inserted), self.order.push_back((seq, k1, k2)), self.evict_to(cap, &mut on_evict), inserted).3
   }
   pub(super) fn evict_to(&mut self, cap: usize, mut on_evict: impl FnMut(&K1, &K2)) {
+    use std::collections::hash_map::Entry;
     while self.len > cap
       && let Some((seq, k1, k2)) = self.order.pop_front()
     {
-      if self.map.get(&k1).and_then(|m| m.get(&k2)).is_some_and(|(s, _)| *s == seq) {
-        map_remove_if_empty(&mut self.map, &k1, |m| m.remove(&k2).is_some() && m.is_empty());
-        self.len -= 1;
-        on_evict(&k1, &k2);
+      if let Entry::Occupied(mut outer) = self.map.entry(k1) {
+        let evicted_k2 = if let Entry::Occupied(inner) = outer.get_mut().entry(k2)
+          && inner.get().0 == seq
+        {
+          Some(inner.remove_entry().0)
+        } else {
+          None
+        };
+        if let Some(k2) = evicted_k2 {
+          self.len -= 1;
+          if outer.get().is_empty() {
+            let (k1, _) = outer.remove_entry();
+            on_evict(&k1, &k2);
+          } else {
+            on_evict(outer.key(), &k2);
+          }
+        }
       }
     }
     if self.len == 0 {
