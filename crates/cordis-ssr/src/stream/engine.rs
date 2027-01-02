@@ -4,7 +4,7 @@ use super::{
   DeferFut, FALLBACK, Pend, PendItem, PendKind, PendingOutcome, RootAttrAssemblyOpts, SWAP_RUNTIME_BODY, StreamCore, SuspFut, To, assemble_sync_final, assemble_with_root_attrs, check_aborted,
   find_closing_tail_start_with_head,
   in_order::InOrderMode,
-  require_script_nonce, runtime_len, slot_index, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
+  require_script_nonce, runtime_len, slot_index, slot_set, slot_take, tail_scripts_extra, validate_bootstrap, validate_opt_nonce,
   walk::{HeadState, OooWalk, SuspenseListGroup, WalkBudget, WithTmpl, initial_capacity, segs_bytes, walk_body_then_head, walk_with_sink},
   write_bootstrap_scripts, write_root_attr_tpls, write_runtime_script, write_script, write_swap_rc_call, write_tpl_open,
 };
@@ -408,7 +408,13 @@ impl OooMode {
     core.err_fbs.clear();
     core.err_fb_islands.clear();
     core.defer_keys.clear();
-    self.list_coord = None;
+    if let Some(coord) = self.list_coord.take() {
+      for (sid, _, _) in coord.drain_remaining() {
+        if let Ok(idx) = slot_index(sid, core.base_id) {
+          slot_set(&mut self.act, idx, ());
+        }
+      }
+    }
     for idx in std::mem::take(&mut self.act).into_iter().enumerate().filter_map(|(i, a)| a.map(|()| i)) {
       self.write_slot(core, (core.base_id + idx as u64, false), raw(FALLBACK), &mut chunk, None, budget);
       budget.check_err()?;

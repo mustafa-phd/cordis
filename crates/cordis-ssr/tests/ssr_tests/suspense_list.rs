@@ -1,7 +1,7 @@
 use crate::{assert_js_free_in_order_html, body_doc, doc, drain_to_string, next_err, next_ok, no_nonce_opts};
 use cordis_ssr::{
   AbortController, ErrorMode, Html, NoncePolicy, PostponedSlots, RenderOptions, RevealOrder, SsrError, StreamingMode, SuspenseListTail, h, postpone, prerender_with_options,
-  render_stream_with_options, resume, suspense, suspense_list, try_suspense, try_suspense_with_fallback,
+  render_stream_with_options, resume, suspense, suspense_list, try_defer_bytes, try_suspense, try_suspense_with_fallback,
 };
 use futures_util::{FutureExt, StreamExt};
 use std::sync::{Arc, Mutex};
@@ -228,18 +228,196 @@ async fn suspense_list_error_mode_strict_aborts_clears_coord_and_closes_active_s
   tokio::task::yield_now().await;
   assert!(stream.next().now_or_never().is_none(), "slot 2 must be held before strict failure");
 
-  // Trigger strict failure on slot 0: abort_strict clears list_coord, emits fallback for active slots + tail, then yields Err.
+  // Trigger strict failure on slot 0: abort_strict drains held slots from list_coord, emits fallback for all active & held slots + tail, then yields Err.
   let _ = tx0.send(());
   let cleanup_chunk = next_ok(&mut stream).await;
-  assert!(cleanup_chunk.contains("role=\"alert\""), "abort_strict must close active slots with fallback alert: {cleanup_chunk}");
-  assert!(cleanup_chunk.contains("$cordisRC(0)") && cleanup_chunk.contains("$cordisRC(1)"), "abort_strict must close active slots 0 and 1: {cleanup_chunk}");
-  assert!(!cleanup_chunk.contains("$cordisRC(2)"), "slot 2 was already settled into held_slots and cleared: {cleanup_chunk}");
+  assert!(cleanup_chunk.contains("role=\"alert\""), "abort_strict must close active and held slots with fallback alert: {cleanup_chunk}");
+  let rc0 = cleanup_chunk.find("$cordisRC(0)").expect("abort_strict must close failing slot 0");
+  let rc1 = cleanup_chunk.find("$cordisRC(1)").expect("abort_strict must close active slot 1");
+  let rc2 = cleanup_chunk.find("$cordisRC(2)").expect("abort_strict must settle held slot 2");
+  assert!(rc0 < rc1 && rc1 < rc2, "abort_strict must settle slots in deterministic ascending order 0 < 1 < 2: {cleanup_chunk}");
+  assert_eq!(cleanup_chunk.matches("role=\"alert\"").count(), 3, "every unswapped slot (0, 1, 2) must receive a fallback alert template: {cleanup_chunk}");
   assert!(cleanup_chunk.contains("</body></html>"), "abort_strict must flush closing tail: {cleanup_chunk}");
   assert!(!cleanup_chunk.contains("HELD-2") && !cleanup_chunk.contains("NEVER-1"), "abort_strict must clear held_slots without leaking them: {cleanup_chunk}");
 
   let err = next_err(&mut stream).await;
   assert!(matches!(err, SsrError::Deferred(ref msg) if msg.as_str() == "strict-boom"), "unexpected strict error: {err:?}");
   assert!(stream.next().await.is_none(), "stream must end immediately after strict error");
+}
+
+#[tokio::test]
+async fn suspense_list_strict_abort_settles_held_slots_across_orders_and_partial_reveal() {
+  // 1. Backwards: slot 0 resolves first (held by list_coord), then slot 2 fails under strict mode.
+  let (tx0, rx0) = oneshot::channel::<()>();
+  let (_tx1, rx1) = oneshot::channel::<()>();
+  let (tx2, rx2) = oneshot::channel::<()>();
+  let bw_tree = body_doc([suspense_list(
+    RevealOrder::Backwards,
+    None,
+    [
+      suspense("bw-fb-0", async move {
+        let _ = rx0.await;
+        h("p").text("BW-HELD-0")
+      }),
+      suspense("bw-fb-1", async move {
+        let _ = rx1.await;
+        h("p").text("BW-PENDING-1")
+      }),
+      try_suspense("bw-fb-2", async move {
+        let _ = rx2.await;
+        Err::<Html, SsrError>(SsrError::Deferred("bw-strict-boom".into()))
+      }),
+    ],
+  )]);
+  let mut bw_stream = render_stream_with_options(bw_tree, no_nonce_opts().with_error_mode(ErrorMode::Strict));
+  let bw_shell = next_ok(&mut bw_stream).await;
+  assert!(bw_shell.contains("bw-fb-0") && bw_shell.contains("bw-fb-1") && bw_shell.contains("bw-fb-2"));
+
+  let _ = tx0.send(());
+  tokio::task::yield_now().await;
+  assert!(bw_stream.next().now_or_never().is_none(), "Backwards must hold slot 0 until slot 2 settles");
+
+  let _ = tx2.send(());
+  let bw_cleanup = next_ok(&mut bw_stream).await;
+  let b0 = bw_cleanup.find("$cordisRC(0)").expect("Backwards abort must settle held slot 0");
+  let b1 = bw_cleanup.find("$cordisRC(1)").expect("Backwards abort must settle pending slot 1");
+  let b2 = bw_cleanup.find("$cordisRC(2)").expect("Backwards abort must settle failing slot 2");
+  assert!(b0 < b1 && b1 < b2, "Backwards strict abort must settle slots in deterministic order 0 < 1 < 2: {bw_cleanup}");
+  assert_eq!(bw_cleanup.matches("role=\"alert\"").count(), 3, "all three Backwards slots must receive fallback alert: {bw_cleanup}");
+  assert!(!bw_cleanup.contains("BW-HELD-0") && !bw_cleanup.contains("BW-PENDING-1"), "held content must not leak on Backwards strict abort: {bw_cleanup}");
+  assert!(bw_cleanup.contains("</body></html>"));
+  assert!(matches!(next_err(&mut bw_stream).await, SsrError::Deferred(ref msg) if msg.as_str() == "bw-strict-boom"));
+  assert!(bw_stream.next().await.is_none());
+
+  // 2. Together: slots 0 and 2 resolve first (both held by list_coord), then slot 1 fails under strict mode.
+  let (tx0, rx0) = oneshot::channel::<()>();
+  let (tx1, rx1) = oneshot::channel::<()>();
+  let (tx2, rx2) = oneshot::channel::<()>();
+  let tg_tree = body_doc([suspense_list(
+    RevealOrder::Together,
+    None,
+    [
+      suspense("tg-fb-0", async move {
+        let _ = rx0.await;
+        h("p").text("TG-HELD-0")
+      }),
+      try_suspense("tg-fb-1", async move {
+        let _ = rx1.await;
+        Err::<Html, SsrError>(SsrError::Deferred("tg-strict-boom".into()))
+      }),
+      suspense("tg-fb-2", async move {
+        let _ = rx2.await;
+        h("p").text("TG-HELD-2")
+      }),
+    ],
+  )]);
+  let mut tg_stream = render_stream_with_options(tg_tree, no_nonce_opts().with_error_mode(ErrorMode::Strict));
+  let _tg_shell = next_ok(&mut tg_stream).await;
+
+  let _ = tx2.send(());
+  let _ = tx0.send(());
+  tokio::task::yield_now().await;
+  assert!(tg_stream.next().now_or_never().is_none(), "Together must hold slots 0 and 2 until slot 1 settles");
+
+  let _ = tx1.send(());
+  let tg_cleanup = next_ok(&mut tg_stream).await;
+  let t0 = tg_cleanup.find("$cordisRC(0)").expect("Together abort must settle held slot 0");
+  let t1 = tg_cleanup.find("$cordisRC(1)").expect("Together abort must settle failing slot 1");
+  let t2 = tg_cleanup.find("$cordisRC(2)").expect("Together abort must settle held slot 2");
+  assert!(t0 < t1 && t1 < t2, "Together strict abort must settle slots in deterministic order 0 < 1 < 2: {tg_cleanup}");
+  assert_eq!(tg_cleanup.matches("role=\"alert\"").count(), 3, "all three Together slots must receive fallback alert: {tg_cleanup}");
+  assert!(!tg_cleanup.contains("TG-HELD-0") && !tg_cleanup.contains("TG-HELD-2"), "held content must not leak on Together strict abort: {tg_cleanup}");
+  assert!(tg_cleanup.contains("</body></html>"));
+  assert!(matches!(next_err(&mut tg_stream).await, SsrError::Deferred(ref msg) if msg.as_str() == "tg-strict-boom"));
+  assert!(tg_stream.next().await.is_none());
+
+  // 3. Partial reveal before strict abort: slot 0 reveals first, slot 2 resolves and is held, then slot 1 fails.
+  //    Slot 0 must NOT be double-swapped on abort, while slots 1 and 2 must be settled in order 1 < 2.
+  let (tx0, rx0) = oneshot::channel::<()>();
+  let (tx1, rx1) = oneshot::channel::<()>();
+  let (tx2, rx2) = oneshot::channel::<()>();
+  let partial_tree = body_doc([suspense_list(
+    RevealOrder::Forwards,
+    None,
+    [
+      suspense("p-fb-0", async move {
+        let _ = rx0.await;
+        h("p").text("PARTIAL-OK-0")
+      }),
+      try_suspense("p-fb-1", async move {
+        let _ = rx1.await;
+        Err::<Html, SsrError>(SsrError::Deferred("partial-strict-boom".into()))
+      }),
+      suspense("p-fb-2", async move {
+        let _ = rx2.await;
+        h("p").text("PARTIAL-HELD-2")
+      }),
+    ],
+  )]);
+  let mut partial_stream = render_stream_with_options(partial_tree, no_nonce_opts().with_error_mode(ErrorMode::Strict));
+  let _partial_shell = next_ok(&mut partial_stream).await;
+
+  let _ = tx0.send(());
+  let revealed_chunk = next_ok(&mut partial_stream).await;
+  assert!(revealed_chunk.contains("PARTIAL-OK-0") && revealed_chunk.contains("$cordisRC(0)"));
+
+  let _ = tx2.send(());
+  tokio::task::yield_now().await;
+  assert!(partial_stream.next().now_or_never().is_none(), "slot 2 must be held while slot 1 is pending");
+
+  let _ = tx1.send(());
+  let partial_cleanup = next_ok(&mut partial_stream).await;
+  assert!(!partial_cleanup.contains("$cordisRC(0)"), "already-revealed slot 0 must not be double-swapped on abort: {partial_cleanup}");
+  let p1 = partial_cleanup.find("$cordisRC(1)").expect("abort must settle failing slot 1");
+  let p2 = partial_cleanup.find("$cordisRC(2)").expect("abort must settle held slot 2");
+  assert!(p1 < p2, "abort must settle remaining slots in ascending order 1 < 2: {partial_cleanup}");
+  assert_eq!(partial_cleanup.matches("role=\"alert\"").count(), 2, "only unswapped slots 1 and 2 must receive fallback alerts: {partial_cleanup}");
+  assert!(!partial_cleanup.contains("PARTIAL-HELD-2"), "held slot 2 content must not leak on strict abort: {partial_cleanup}");
+  assert!(partial_cleanup.contains("</body></html>"));
+  assert!(matches!(next_err(&mut partial_stream).await, SsrError::Deferred(ref msg) if msg.as_str() == "partial-strict-boom"));
+  assert!(partial_stream.next().await.is_none());
+
+  // 4. Deferred future fails under strict mode while a SuspenseList slot is held.
+  let (_tx0, rx0) = oneshot::channel::<()>();
+  let (tx1, rx1) = oneshot::channel::<()>();
+  let (tx_def, rx_def) = oneshot::channel::<()>();
+  let defer_tree = body_doc([
+    suspense_list(
+      RevealOrder::Forwards,
+      None,
+      [
+        suspense("d-fb-0", async move {
+          let _ = rx0.await;
+          h("p").text("D-PENDING-0")
+        }),
+        suspense("d-fb-1", async move {
+          let _ = rx1.await;
+          h("p").text("D-HELD-1")
+        }),
+      ],
+    ),
+    try_defer_bytes("strict-def", async move {
+      let _ = rx_def.await;
+      Err::<Vec<u8>, SsrError>(SsrError::Deferred("defer-strict-boom".into()))
+    }),
+  ]);
+  let mut defer_stream = render_stream_with_options(defer_tree, no_nonce_opts().with_error_mode(ErrorMode::Strict));
+  let _defer_shell = next_ok(&mut defer_stream).await;
+
+  let _ = tx1.send(());
+  tokio::task::yield_now().await;
+  assert!(defer_stream.next().now_or_never().is_none(), "slot 1 must be held while slot 0 is pending");
+
+  let _ = tx_def.send(());
+  let defer_cleanup = next_ok(&mut defer_stream).await;
+  let d0 = defer_cleanup.find("$cordisRC(0)").expect("deferred strict abort must settle active slot 0");
+  let d1 = defer_cleanup.find("$cordisRC(1)").expect("deferred strict abort must settle held slot 1");
+  assert!(d0 < d1, "deferred strict abort must settle slots 0 < 1: {defer_cleanup}");
+  assert_eq!(defer_cleanup.matches("role=\"alert\"").count(), 2, "both active and held slots must receive fallback alerts: {defer_cleanup}");
+  assert!(!defer_cleanup.contains("D-HELD-1") && !defer_cleanup.contains("D-PENDING-0"));
+  assert!(defer_cleanup.contains("</body></html>"));
+  assert!(matches!(next_err(&mut defer_stream).await, SsrError::Deferred(ref msg) if msg.as_str() == "defer-strict-boom"));
+  assert!(defer_stream.next().await.is_none());
 }
 
 #[tokio::test]
