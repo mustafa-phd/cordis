@@ -296,7 +296,7 @@ impl TrailerWireFilter {
   fn new(
     registry: TrailerRegistry, req_trailers: Option<PendingReqTrailers>, on_informational: Option<InformationalHook>, upgrade_io: Option<UpgradeIoSlot>, is_h2: bool, capture_trailers: bool,
   ) -> Self {
-    let h1_read_framing = !is_h2 && (capture_trailers || on_informational.is_some() || upgrade_io.is_some());
+    let h1_read_framing = !is_h2;
     let write = if req_trailers.is_some() || (!is_h2 && on_informational.is_some()) {
       WriteState::Detect(Vec::new())
     } else if h1_read_framing {
@@ -760,8 +760,7 @@ impl<F: Filter, S: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<F>, Erro
   async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
     let io = ctx.call(&self.inner, req).await?;
     let is_h2 = io.query::<HttpProtocol>().get() == Some(HttpProtocol::Http2);
-    let need_read_framing = (!is_h2 && (self.capture_trailers || self.upgrade_io.is_some())) || self.on_informational.is_some();
-    if !need_read_framing && self.req_trailers.is_none() {
+    if is_h2 && self.on_informational.is_none() && self.req_trailers.is_none() {
       return Ok(io.seal());
     }
     Ok(io.add_filter(TrailerWireFilter::new(self.registry.clone(), self.req_trailers.clone(), self.on_informational.clone(), self.upgrade_io.clone(), is_h2, self.capture_trailers)).seal())

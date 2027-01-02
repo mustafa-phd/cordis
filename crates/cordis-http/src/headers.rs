@@ -556,7 +556,7 @@ impl HeaderPatch {
   }
 }
 
-const CROSS_ORIGIN_STRIP_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "host"];
+const CROSS_ORIGIN_STRIP_HEADERS: [&str; 6] = ["authorization", "proxy-authorization", "cookie", "host", "upgrade", "connection"];
 const BODY_STRIP_HEADERS: [&str; 3] = ["content-length", "content-type", "transfer-encoding"];
 const CACHE_VALIDATOR_STRIP_HEADERS: [&str; 2] = ["if-none-match", "if-modified-since"];
 

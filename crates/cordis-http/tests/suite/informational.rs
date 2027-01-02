@@ -441,3 +441,480 @@ async fn pooled_keep_alive_get_still_retries_once_on_stale_idle_connection() {
   assert_eq!(conns.load(Ordering::SeqCst), 2, "expected stale retry to open a second connection");
   assert_eq!(reqs.load(Ordering::SeqCst), 3, "expected 1 warm + 1 stale drop + 1 retry");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod h2_info_wire {
+  use std::sync::{Arc, Mutex};
+
+  use cordis_http::{HttpConfig, HttpVersion, HttpVersionPolicy, InformationalHook, InformationalResponse};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::{TcpListener, TcpStream};
+  use tokio::sync::Notify;
+
+  use crate::common::{single_worker_http, timed};
+
+  const FRAME_DATA: u8 = 0x00;
+  const FRAME_HEADERS: u8 = 0x01;
+  const FRAME_SETTINGS: u8 = 0x04;
+  const FRAME_PING: u8 = 0x06;
+  const FRAME_CONTINUATION: u8 = 0x09;
+
+  const FLAG_END_STREAM: u8 = 0x01;
+  const FLAG_ACK: u8 = 0x01;
+  const FLAG_END_HEADERS: u8 = 0x04;
+  const FLAG_PADDED: u8 = 0x08;
+  const FLAG_PRIORITY: u8 = 0x20;
+
+  fn build_h2_frame(ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = Vec::with_capacity(9 + len);
+    out.push(((len >> 16) & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push((len & 0xFF) as u8);
+    out.push(ftype);
+    out.push(flags);
+    out.extend_from_slice(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+  }
+
+  // RFC 7541 Appendix B Huffman codes for ASCII bytes used in test strings.
+  fn huffman_code(b: u8) -> (u8, u32) {
+    match b {
+      b' ' => (6, 0x14),
+      b'-' => (6, 0x16),
+      b'.' => (6, 0x17),
+      b'/' => (6, 0x18),
+      b'0' => (5, 0x00),
+      b'1' => (5, 0x01),
+      b'2' => (5, 0x02),
+      b'3' => (6, 0x19),
+      b'4' => (6, 0x1a),
+      b'5' => (6, 0x1b),
+      b'6' => (6, 0x1c),
+      b'7' => (6, 0x1d),
+      b'8' => (6, 0x1e),
+      b'9' => (6, 0x1f),
+      b':' => (7, 0x5c),
+      b';' => (8, 0xfb),
+      b'<' => (15, 0x7ffc),
+      b'=' => (6, 0x20),
+      b'>' => (12, 0xffb),
+      b'a' => (5, 0x03),
+      b'b' => (6, 0x23),
+      b'c' => (5, 0x04),
+      b'd' => (6, 0x24),
+      b'e' => (5, 0x05),
+      b'f' => (6, 0x25),
+      b'g' => (6, 0x26),
+      b'h' => (6, 0x27),
+      b'i' => (5, 0x06),
+      b'j' => (7, 0x74),
+      b'k' => (7, 0x75),
+      b'l' => (6, 0x28),
+      b'm' => (6, 0x29),
+      b'n' => (6, 0x2a),
+      b'o' => (5, 0x07),
+      b'p' => (6, 0x2b),
+      b'q' => (7, 0x76),
+      b'r' => (6, 0x2c),
+      b's' => (5, 0x08),
+      b't' => (5, 0x09),
+      b'u' => (6, 0x2d),
+      b'v' => (7, 0x77),
+      b'w' => (7, 0x78),
+      b'x' => (7, 0x79),
+      b'y' => (7, 0x7a),
+      b'z' => (7, 0x7b),
+      other => panic!("unexpected byte in test Huffman encoder: {other:#x}"),
+    }
+  }
+
+  fn encode_huffman(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut acc = 0u64;
+    let mut bits = 0u8;
+    for &b in src {
+      let (nbits, code) = huffman_code(b);
+      acc = (acc << nbits) | u64::from(code);
+      bits += nbits;
+      while bits >= 8 {
+        bits -= 8;
+        out.push(((acc >> bits) & 0xFF) as u8);
+      }
+    }
+    if bits > 0 {
+      let pad = 8 - bits;
+      out.push((((acc << pad) | ((1u64 << pad) - 1)) & 0xFF) as u8);
+    }
+    out
+  }
+
+  fn encode_hpack_int(dst: &mut Vec<u8>, prefix_mask: u8, prefix_bits: u8, mut val: usize) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if val < max_prefix {
+      dst.push(prefix_mask | (val as u8));
+    } else {
+      dst.push(prefix_mask | (max_prefix as u8));
+      val -= max_prefix;
+      while val >= 128 {
+        dst.push(((val & 0x7F) as u8) | 0x80);
+        val >>= 7;
+      }
+      dst.push(val as u8);
+    }
+  }
+
+  fn encode_hpack_str(dst: &mut Vec<u8>, bytes: &[u8], huffman: bool) {
+    if huffman {
+      let enc = encode_huffman(bytes);
+      encode_hpack_int(dst, 0x80, 7, enc.len());
+      dst.extend_from_slice(&enc);
+    } else {
+      encode_hpack_int(dst, 0x00, 7, bytes.len());
+      dst.extend_from_slice(bytes);
+    }
+  }
+
+  fn encode_literal_indexed_name(dst: &mut Vec<u8>, name_idx: usize, value: &[u8], incremental: bool, huffman: bool) {
+    if incremental {
+      encode_hpack_int(dst, 0x40, 6, name_idx);
+    } else {
+      encode_hpack_int(dst, 0x00, 4, name_idx);
+    }
+    encode_hpack_str(dst, value, huffman);
+  }
+
+  fn encode_literal_new_name(dst: &mut Vec<u8>, name: &[u8], value: &[u8], incremental: bool, huffman: bool) {
+    dst.push(if incremental { 0x40 } else { 0x00 });
+    encode_hpack_str(dst, name, huffman);
+    encode_hpack_str(dst, value, huffman);
+  }
+
+  fn encode_indexed(dst: &mut Vec<u8>, idx: usize) {
+    encode_hpack_int(dst, 0x80, 7, idx);
+  }
+
+  fn encode_table_size_update(dst: &mut Vec<u8>, new_size: usize) {
+    encode_hpack_int(dst, 0x20, 5, new_size);
+  }
+
+  async fn accept_h2c_stream(sock: &mut TcpStream) -> u32 {
+    let mut preface = [0u8; 24];
+    sock.read_exact(&mut preface).await.expect("read h2 preface");
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+    let srv_settings = build_h2_frame(FRAME_SETTINGS, 0x00, 0, &[]);
+    sock.write_all(&srv_settings).await.expect("write server settings");
+    sock.flush().await.expect("flush server settings");
+
+    loop {
+      let mut hdr = [0u8; 9];
+      sock.read_exact(&mut hdr).await.expect("read client frame hdr");
+      let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+      let ftype = hdr[3];
+      let flags = hdr[4];
+      let sid = u32::from_be_bytes([hdr[5] & 0x7F, hdr[6], hdr[7], hdr[8]]);
+      let mut payload = vec![0u8; len];
+      if len > 0 {
+        sock.read_exact(&mut payload).await.expect("read client frame payload");
+      }
+      if ftype == FRAME_SETTINGS && (flags & FLAG_ACK) == 0 {
+        let ack = build_h2_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]);
+        sock.write_all(&ack).await.expect("write settings ack");
+        sock.flush().await.expect("flush settings ack");
+      } else if ftype == FRAME_HEADERS && sid != 0 {
+        return sid;
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn h2_info_reader_huffman_padded_priority_continuation_and_byte_split_reads() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let seen_103 = Arc::new(Notify::new());
+    let seen_103_srv = Arc::clone(&seen_103);
+
+    let server = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.expect("accept");
+      sock.set_nodelay(true).unwrap();
+      let sid = accept_h2c_stream(&mut sock).await;
+
+      // Build Huffman-encoded 103 Early Hints header block.
+      let mut hblock = Vec::new();
+      encode_literal_indexed_name(&mut hblock, 8, b"103", false, true);
+      encode_literal_indexed_name(&mut hblock, 45, b"</assets/app.css>; rel=preload; as=style", true, true);
+      encode_literal_new_name(&mut hblock, b"x-huff-hint", b"split-cont-ok", true, true);
+
+      // Split header block across HEADERS (with PADDED + PRIORITY, no END_HEADERS) + 2 CONTINUATION frames.
+      let split1 = hblock.len() / 3;
+      let split2 = (hblock.len() * 2) / 3;
+      let pad_len = 7usize;
+      let mut first_payload = Vec::with_capacity(1 + 5 + split1 + pad_len);
+      first_payload.push(pad_len as u8);
+      // 5-byte PRIORITY: stream dependency = 0, weight = 16.
+      first_payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x10]);
+      first_payload.extend_from_slice(&hblock[..split1]);
+      first_payload.extend(std::iter::repeat_n(0u8, pad_len));
+
+      let mut wire = Vec::new();
+      wire.extend_from_slice(&build_h2_frame(FRAME_HEADERS, FLAG_PADDED | FLAG_PRIORITY, sid, &first_payload));
+      wire.extend_from_slice(&build_h2_frame(FRAME_CONTINUATION, 0x00, sid, &hblock[split1..split2]));
+      wire.extend_from_slice(&build_h2_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, sid, &hblock[split2..]));
+
+      // Drip the entire 103 HEADERS + CONTINUATION sequence byte-by-byte to exercise split TCP reads.
+      for &b in &wire {
+        sock.write_all(&[b]).await.expect("write split byte");
+        sock.flush().await.expect("flush split byte");
+        tokio::task::yield_now().await;
+      }
+
+      // Prove on_informational fires before the final 200 OK is sent.
+      seen_103_srv.notified().await;
+
+      let mut f200 = build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &[0x88]);
+      f200.extend_from_slice(&build_h2_frame(FRAME_DATA, FLAG_END_STREAM, sid, b"huff-cont-ok"));
+      sock.write_all(&f200).await.expect("write 200");
+      sock.flush().await.expect("flush 200");
+    });
+
+    let (_ctx, http) = single_worker_http(HttpConfig { http_version: Some(HttpVersionPolicy::Http2PriorKnowledge), ..HttpConfig::default() });
+    let frames: Arc<Mutex<Vec<InformationalResponse>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_cb = Arc::clone(&frames);
+    let seen_103_cb = Arc::clone(&seen_103);
+    let hook: InformationalHook = Arc::new(move |info: &InformationalResponse| {
+      frames_cb.lock().unwrap().push(info.clone());
+      if info.status == 103 {
+        seen_103_cb.notify_one();
+      }
+    });
+
+    let resp = timed(http.get(format!("http://127.0.0.1:{port}/h2-huff")).on_informational(hook).send(), "h2 huffman+cont").await.expect("request ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.expect("body"), "huff-cont-ok");
+    server.await.expect("server");
+
+    let got = frames.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].status, 103);
+    assert_eq!(got[0].version, HttpVersion::Http2);
+    assert_eq!(got[0].headers.get("link"), Some("</assets/app.css>; rel=preload; as=style"));
+    assert_eq!(got[0].headers.get("x-huff-hint"), Some("split-cont-ok"));
+  }
+
+  #[tokio::test]
+  async fn h2_info_reader_dynamic_table_updates_reuse_eviction_and_multiple_103() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let seen_all = Arc::new(Notify::new());
+    let seen_all_srv = Arc::clone(&seen_all);
+
+    let server = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.expect("accept");
+      let sid = accept_h2c_stream(&mut sock).await;
+
+      // 1st 103: insert `link: </first.css>` (size 4+12+32=48) then `x-dyn-a: alpha` (size 7+5+32=44).
+      // After insertion: dyn[0] (idx 62) = x-dyn-a: alpha, dyn[1] (idx 63) = link: </first.css>.
+      let mut h1 = Vec::new();
+      encode_literal_indexed_name(&mut h1, 8, b"103", false, false);
+      encode_literal_indexed_name(&mut h1, 45, b"</first.css>", true, false);
+      encode_literal_new_name(&mut h1, b"x-dyn-a", b"alpha", true, true);
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h1)).await.unwrap();
+
+      // Interleave a non-HEADERS frame (PING) between 103 responses.
+      sock.write_all(&build_h2_frame(FRAME_PING, 0x00, 0, b"12345678")).await.unwrap();
+
+      // 2nd 103: reuse both dynamic table entries by index (62 & 63).
+      let mut h2 = Vec::new();
+      encode_literal_indexed_name(&mut h2, 8, b"103", false, false);
+      encode_indexed(&mut h2, 62); // x-dyn-a: alpha
+      encode_indexed(&mut h2, 63); // link: </first.css>
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h2)).await.unwrap();
+
+      // 3rd 103: RFC 7541 §4.2 table size update MUST appear at the start of the header block.
+      // Shrinking max size to 48 evicts idx 63 (`link: </first.css>`) while keeping idx 62 (`x-dyn-a: alpha`).
+      // Then inserting `x-dyn-b: beta` (43 bytes) evicts `x-dyn-a: alpha` (44+43=87 > 48) and becomes idx 62.
+      let mut h3 = Vec::new();
+      encode_table_size_update(&mut h3, 48);
+      encode_literal_indexed_name(&mut h3, 8, b"103", false, false);
+      encode_indexed(&mut h3, 62); // x-dyn-a: alpha (still present before x-dyn-b is inserted)
+      encode_literal_new_name(&mut h3, b"x-dyn-b", b"beta", true, false);
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h3)).await.unwrap();
+
+      // 4th 103: reuse idx 62 (which must now be `x-dyn-b: beta` after eviction).
+      let mut h4 = Vec::new();
+      encode_literal_indexed_name(&mut h4, 8, b"103", false, true);
+      encode_indexed(&mut h4, 62);
+      sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &h4)).await.unwrap();
+      sock.flush().await.unwrap();
+
+      seen_all_srv.notified().await;
+
+      let mut f200 = build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &[0x88]);
+      f200.extend_from_slice(&build_h2_frame(FRAME_DATA, FLAG_END_STREAM, sid, b"multi-103-ok"));
+      sock.write_all(&f200).await.unwrap();
+      sock.flush().await.unwrap();
+      let mut drain = [0u8; 64];
+      while let Ok(n) = sock.read(&mut drain).await {
+        if n == 0 {
+          break;
+        }
+      }
+    });
+
+    let (_ctx, http) = single_worker_http(HttpConfig { http_version: Some(HttpVersionPolicy::Http2PriorKnowledge), ..HttpConfig::default() });
+    let frames: Arc<Mutex<Vec<InformationalResponse>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_cb = Arc::clone(&frames);
+    let seen_all_cb = Arc::clone(&seen_all);
+    let hook: InformationalHook = Arc::new(move |info: &InformationalResponse| {
+      let mut g = frames_cb.lock().unwrap();
+      g.push(info.clone());
+      if g.len() == 4 {
+        seen_all_cb.notify_one();
+      }
+    });
+
+    let resp = timed(http.get(format!("http://127.0.0.1:{port}/h2-dyn")).on_informational(hook).send(), "h2 dynamic table").await.expect("request ok");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text().await.expect("body"), "multi-103-ok");
+    server.await.expect("server");
+
+    let got = frames.lock().unwrap().clone();
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[0].headers.get("link"), Some("</first.css>"));
+    assert_eq!(got[0].headers.get("x-dyn-a"), Some("alpha"));
+    assert_eq!(got[1].headers.get("x-dyn-a"), Some("alpha"));
+    assert_eq!(got[1].headers.get("link"), Some("</first.css>"));
+    assert_eq!(got[2].headers.get("x-dyn-a"), Some("alpha"));
+    assert_eq!(got[2].headers.get("x-dyn-b"), Some("beta"));
+    assert_eq!(got[3].headers.get("x-dyn-b"), Some("beta"));
+    assert!(got[3].headers.get("x-dyn-a").is_none(), "evicted entry must not appear");
+  }
+
+  #[tokio::test]
+  async fn h2_info_reader_rejects_invalid_huffman_padding_and_eos() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+
+    // 1. Non-1 trailing padding bits: '0' is 5 bits (00000), followed by 000 instead of 111 -> 0x00.
+    // 2. Overlong >7-bit padding: '0' (00000) + '111' -> 0x07, followed by 0xFF (8 trailing 1-bits).
+    // 3. Literal EOS symbol (30 ones): [0xFF, 0xFF, 0xFF, 0xFF].
+    let bad_cases: &[(&str, &[u8])] = &[("non-1 huffman padding", &[0x00]), ("overlong 8-bit huffman padding", &[0x07, 0xFF]), ("literal EOS symbol", &[0xFF, 0xFF, 0xFF, 0xFF])];
+
+    for &(label, bad_huff_val) in bad_cases {
+      let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+      let port = listener.local_addr().unwrap().port();
+      let bad_bytes = bad_huff_val.to_vec();
+
+      let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let sid = accept_h2c_stream(&mut sock).await;
+        let mut hblock = Vec::new();
+        encode_literal_indexed_name(&mut hblock, 8, b"103", false, false);
+        // Literal header without indexing, new name "x-bad", Huffman-flagged malformed value.
+        hblock.push(0x00);
+        encode_hpack_str(&mut hblock, b"x-bad", false);
+        encode_hpack_int(&mut hblock, 0x80, 7, bad_bytes.len());
+        hblock.extend_from_slice(&bad_bytes);
+        let _ = sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &hblock)).await;
+        let _ = sock.flush().await;
+        let mut drain = [0u8; 64];
+        while let Ok(n) = sock.read(&mut drain).await {
+          if n == 0 {
+            break;
+          }
+        }
+      });
+
+      let (_ctx, http) = single_worker_http(HttpConfig { http_version: Some(HttpVersionPolicy::Http2PriorKnowledge), ..HttpConfig::default() });
+      let calls = Arc::new(Mutex::new(Vec::<u16>::new()));
+      let calls_cb = Arc::clone(&calls);
+      let hook: InformationalHook = Arc::new(move |info: &InformationalResponse| {
+        calls_cb.lock().unwrap().push(info.status);
+      });
+
+      let err = timed(http.get(format!("http://127.0.0.1:{port}/bad-huff")).on_informational(hook).send(), label).await.expect_err(&format!("{label} must fail"));
+      assert!(!err.message().is_empty());
+      assert!(calls.lock().unwrap().is_empty(), "{label}: malformed Huffman 103 must not fire on_informational");
+      server.await.expect("server");
+    }
+  }
+
+  #[tokio::test]
+  async fn h2_info_reader_concurrent_multiplexed_streams() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+      let mut tasks = Vec::new();
+      for idx in 0..4usize {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        tasks.push(tokio::spawn(async move {
+          let sid = accept_h2c_stream(&mut sock).await;
+          let hint_val = format!("stream-hint-{idx}");
+          let body_val = format!("stream-body-{idx}");
+
+          let mut h103 = Vec::new();
+          encode_literal_indexed_name(&mut h103, 8, b"103", false, true);
+          encode_literal_new_name(&mut h103, b"x-stream-tag", hint_val.as_bytes(), true, true);
+          let split = h103.len() / 2;
+          let mut pad_payload = Vec::with_capacity(1 + split + 3);
+          pad_payload.push(3);
+          pad_payload.extend_from_slice(&h103[..split]);
+          pad_payload.extend_from_slice(&[0, 0, 0]);
+
+          sock.write_all(&build_h2_frame(FRAME_HEADERS, FLAG_PADDED, sid, &pad_payload)).await.unwrap();
+          sock.write_all(&build_h2_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, sid, &h103[split..])).await.unwrap();
+          sock.write_all(&build_h2_frame(FRAME_PING, 0x00, 0, b"abcdefgh")).await.unwrap();
+
+          let mut f200 = build_h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, &[0x88]);
+          f200.extend_from_slice(&build_h2_frame(FRAME_DATA, FLAG_END_STREAM, sid, body_val.as_bytes()));
+          sock.write_all(&f200).await.unwrap();
+          sock.flush().await.unwrap();
+          let mut drain = [0u8; 64];
+          while let Ok(n) = sock.read(&mut drain).await {
+            if n == 0 {
+              break;
+            }
+          }
+        }));
+      }
+      for t in tasks {
+        t.await.expect("stream task");
+      }
+    });
+
+    let (_ctx, http) = single_worker_http(HttpConfig { http_version: Some(HttpVersionPolicy::Http2PriorKnowledge), ..HttpConfig::default() });
+    let run_one = |i: usize| {
+      let http = http.clone();
+      async move {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let resp = http
+          .get(format!("http://127.0.0.1:{port}/mux-{i}"))
+          .on_informational(Arc::new(move |info: &InformationalResponse| {
+            if let Some(tag) = info.headers.get("x-stream-tag") {
+              seen_cb.lock().unwrap().push(tag.to_owned());
+            }
+          }))
+          .send()
+          .await
+          .expect("mux request ok");
+        let body = resp.text().await.expect("mux body");
+        let tags = seen.lock().unwrap().clone();
+        (body, tags)
+      }
+    };
+
+    let (r0, r1, r2, r3) = timed(async { tokio::join!(run_one(0), run_one(1), run_one(2), run_one(3)) }, "concurrent h2 streams").await;
+    server.await.expect("server");
+
+    for (body, tags) in [r0, r1, r2, r3] {
+      let suffix = body.strip_prefix("stream-body-").expect("valid stream body");
+      assert_eq!(tags, vec![format!("stream-hint-{suffix}")], "each concurrent stream must receive only its own 103 hint");
+    }
+  }
+}

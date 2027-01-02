@@ -17,7 +17,6 @@ use crate::body::HttpResponse;
 use crate::security::{DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolver, HttpTlsConfig, SharedDnsResolver, SsrfDnsCache};
 #[cfg(feature = "tls")]
 use crate::security::{cached_http_rustls_client_config, cached_http_rustls_client_config_for_version, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-#[cfg(feature = "tls")]
 use crate::settings::HttpVersionPolicy;
 use crate::settings::{DEFAULT_POOL_IDLE_TIMEOUT_MS, DEFAULT_POOL_MAX_IDLE_PER_HOST, TcpKeepaliveConfig, validate_tcp_keepalive};
 use crate::{error::HttpError, headers::HeaderReplay, url::sanitize_parsed_url};
@@ -336,12 +335,20 @@ pub(super) fn request_wants_upgrade(headers: &crate::headers::HttpHeaders) -> bo
   headers.get("upgrade").is_some_and(|v| !v.trim().is_empty())
 }
 
+fn request_has_h2_upgrade_headers(headers: &crate::headers::HttpHeaders) -> bool {
+  headers.contains("upgrade") || headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+}
+
 impl NtexHttpTransport {
   pub(crate) fn fetch_with_replay(&self, url: Url, init: FetchInit, header_replay: Option<HeaderReplay>) -> FetchFuture {
     type PrepOk<'a> = (&'a [mpsc::Sender<WorkerCmd>], TlsArg, Option<[u8; 32]>, bool);
     let prep = (|| -> Result<PrepOk<'_>, HttpError> {
       ensure!(!self.is_closed() && self.worker_count > 0, net_err(&init.method, url.as_str(), "transport closed"));
       crate::client::check_abort(init.signal.as_ref())?;
+      ensure!(
+        !(matches!(init.http_version, HttpVersionPolicy::Http2Only | HttpVersionPolicy::Http2PriorKnowledge) && request_has_h2_upgrade_headers(&init.headers)),
+        HttpError::config_error("HTTP/2 does not support protocol upgrades via Upgrade/Connection headers (RFC 9113 section 8.6)")
+      );
       #[cfg(feature = "tls")]
       let (tls, tls_digest, capture_tls_info) = {
         let capture = init.tls.as_deref().or(self.cfg.tls.as_ref()).is_some_and(HttpTlsConfig::tls_info);
