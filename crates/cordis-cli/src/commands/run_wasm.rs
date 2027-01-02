@@ -1,5 +1,5 @@
 use crate::cli::RunWasmOptions;
-use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, load_kv_store_snapshot, resolve_host_wasi_preopened_dirs};
+use crate::runtime::{build_runtime_trust_store, build_slsa_provenance_policy, build_tuf_freshness_policy, load_kv_store_snapshot, resolve_host_wasi_preopened_dirs};
 use crate::wasm_host::{
   ManifestCheckMode, load_cli_wasm_dependencies, load_confined_sidecar_manifest, load_manifest_wasm_dependencies, load_wasm_manifest_file, read_confined_provenance_async,
   read_confined_tuf_bundle_async, verify_wasm_bundle_envelope,
@@ -332,7 +332,7 @@ async fn run_wasm_command_resolved(
   }
   let secrets_store = cordis_package_wasm::SecretsStore::new();
   for (k, v) in &opts.secrets {
-    secrets_store.set(k.clone(), cordis_package_wasm::SecretValue::string(v.clone()));
+    secrets_store.set(k.clone(), v.to_wasm_secret());
   }
 
   let mut wasi_policy = WasmWasiPolicy::bounded_logger().with_stdin(true);
@@ -400,11 +400,7 @@ async fn run_wasm_command_resolved(
   if let Some(policy) = provenance_policy {
     loader = loader.with_provenance_policy(policy);
   }
-  if opts.require_tuf || opts.tuf_state.is_some() {
-    let mut tuf_policy = cordis_package_wasm::TufFreshnessPolicy::new().with_targets_threshold(opts.tuf_targets_threshold.unwrap_or(1));
-    if let Some(ref sp) = opts.tuf_state {
-      tuf_policy = tuf_policy.with_state_path(resolve_relative_path(&base_dir, sp));
-    }
+  if let Some(tuf_policy) = build_tuf_freshness_policy(opts.require_tuf, opts.tuf_state.as_deref(), opts.tuf_targets_threshold, &base_dir)? {
     loader = loader.with_tuf_policy(tuf_policy).map_err(|e| e.to_string())?;
   }
   let has_manifest_deps = manifest.as_ref().is_some_and(|m| !m.dependencies.is_empty());

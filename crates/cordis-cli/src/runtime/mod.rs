@@ -164,6 +164,7 @@ pub struct RegisteredWasmBridges {
 }
 pub struct NativeRuntime {
   ctx: Context,
+  prelude_include: Option<Include>,
   include: Include,
   loader: WasmPluginLoader,
   bridges: RegisteredWasmBridges,
@@ -567,13 +568,120 @@ fn parse_include_plugin_config(v: &ConfigValue) -> Result<IncludePluginConfig, S
   ensure(!path.trim().is_empty(), || "`path` must be a non-empty config file path".to_owned())?;
   Ok(IncludePluginConfig { path, mode, watch, initial, patches })
 }
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeclarativeLoggerConfig {
+  pub level: Option<String>,
+  pub format: Option<cordis_logger::OutputFormat>,
+  pub timestamps: Option<bool>,
+  pub ansi: Option<bool>,
+  pub span_list: Option<bool>,
+  pub file: Option<bool>,
+  pub line_number: Option<bool>,
+  pub thread_ids: Option<bool>,
+  pub thread_names: Option<bool>,
+  pub stream: Option<String>,
+  pub log_file: Option<String>,
+  pub log_rotate: Option<String>,
+  pub log_max_files: Option<usize>,
+}
+
+fn parse_logger_plugin_config(decl: &ConfigValue) -> Result<DeclarativeLoggerConfig, String> {
+  let cfg: DeclarativeLoggerConfig = decode_cv(decl)?;
+  if let Some(ref rot) = cfg.log_rotate {
+    let _ = rot.parse::<RotationPolicy>()?;
+  }
+  ensure(cfg.log_max_files != Some(0), || "`log_max_files` must be greater than zero".to_owned())?;
+  ensure(!(cfg.log_file.as_deref().is_none_or(|f| f.trim().is_empty()) && (cfg.log_rotate.is_some() || cfg.log_max_files.is_some())), || {
+    "`log_rotate` and `log_max_files` require `log_file`".to_owned()
+  })?;
+  if let Some(ref s) = cfg.stream {
+    parse_console_stream(s)?;
+  }
+  if let Some(fmt) = cfg.format {
+    ExporterConfig::default().with_format(fmt).validate().map_err(str::to_owned)?;
+  }
+  Ok(cfg)
+}
+
+fn parse_console_stream(raw: &str) -> Result<cordis_logger::ConsoleStream, String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "stderr" => Ok(cordis_logger::ConsoleStream::Stderr),
+    "split" => Ok(cordis_logger::ConsoleStream::Split),
+    _ => Err(format!("invalid logger stream `{raw}` (expected `stderr` or `split`)")),
+  }
+}
+
+fn apply_declarative_logger_config(svc: &LoggerService, cfg: &DeclarativeLoggerConfig, base_dir: Option<&Path>) -> Result<(), String> {
+  if let Some(ref lvl) = cfg.level {
+    let trimmed = lvl.trim();
+    if !trimmed.is_empty() {
+      svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| trimmed.to_owned()));
+    }
+  }
+  let has_console_override = cfg.format.is_some()
+    || cfg.timestamps.is_some()
+    || cfg.ansi.is_some()
+    || cfg.span_list.is_some()
+    || cfg.file.is_some()
+    || cfg.line_number.is_some()
+    || cfg.thread_ids.is_some()
+    || cfg.thread_names.is_some()
+    || cfg.stream.is_some();
+  let mut exp_cfg = ExporterConfig::default();
+  if let Some(fmt) = cfg.format {
+    exp_cfg = exp_cfg.with_format(fmt);
+  }
+  if let Some(v) = cfg.timestamps {
+    exp_cfg = exp_cfg.with_timestamps(v);
+  }
+  if let Some(v) = cfg.ansi {
+    exp_cfg = exp_cfg.with_ansi(v);
+  }
+  if let Some(v) = cfg.span_list {
+    exp_cfg = exp_cfg.with_span_list(v);
+  }
+  if let Some(v) = cfg.file {
+    exp_cfg = exp_cfg.with_file(v);
+  }
+  if let Some(v) = cfg.line_number {
+    exp_cfg = exp_cfg.with_line_number(v);
+  }
+  if let Some(v) = cfg.thread_ids {
+    exp_cfg = exp_cfg.with_thread_ids(v);
+  }
+  if let Some(v) = cfg.thread_names {
+    exp_cfg = exp_cfg.with_thread_names(v);
+  }
+  if let Some(ref s) = cfg.stream {
+    exp_cfg = exp_cfg.with_stream(parse_console_stream(s)?);
+  }
+  if has_console_override {
+    let console = Arc::new(ConsoleExporter::try_with_config(exp_cfg.clone())?);
+    if let Some(id) = svc.console_exporter_id() {
+      let _ = svc.remove_exporter(id);
+    }
+    svc.try_register_exporter(console)?;
+  }
+  if let Some(ref raw_path) = cfg.log_file
+    && !raw_path.trim().is_empty()
+  {
+    let resolved = resolve_relative_if_local(raw_path.trim(), base_dir);
+    let rotation = cfg.log_rotate.as_deref().map_or(Ok(RotationPolicy::None), str::parse)?;
+    let fcfg = FileExporterConfig::new(&resolved).with_exporter_config(exp_cfg.with_ansi(false)).with_rotation(rotation).with_max_files(cfg.log_max_files);
+    svc.try_register_exporter(Arc::new(FileExporter::new(fcfg).map_err(|e| format!("failed to open log file `{resolved}`: {e}"))?))?;
+  }
+  Ok(())
+}
+
 pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
   if let Some(cap) = builtin_service_feature(name).filter(|c| !c.enabled) {
     return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
   }
   match name {
     "@cordisjs/env" => decode_cv::<EnvConfig>(cfg).map(|_| ()),
-    "@cordisjs/fs" | "@cordisjs/logger" => Ok(()),
+    "@cordisjs/fs" | "@cordisjs/cli" => Ok(()),
+    "@cordisjs/logger" => parse_logger_plugin_config(cfg).map(|_| ()),
     "@cordisjs/include" => parse_include_plugin_config(cfg).map(|_| ()),
     #[cfg(feature = "server")]
     "@cordisjs/server" => parse_server_plugin_config(cfg).map(|_| ()),
@@ -598,8 +706,8 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     "@cordisjs/hmr" => Ok(()),
     other => {
       const KNOWN: &[&str] = &[
-        "@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/server-static", "@cordisjs/server-acl", "@cordisjs/http", "@cordisjs/timer",
-        "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr",
+        "@cordisjs/cli", "@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/server-static", "@cordisjs/server-acl", "@cordisjs/http",
+        "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr",
       ];
       let hint = crate::cli::find_closest_match(other, KNOWN).map_or_else(String::new, |m| format!("; did you mean `{m}`?"));
       Err(format!("unknown built-in service `{other}`{hint}"))
@@ -815,9 +923,16 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
     }
   });
   reg_sync(map, "@cordisjs/fs", move |ctx, _| ctx.provide(Arc::new(fs.clone())).map(|_| EffectOutput::None));
-  let log_logger = logger.clone();
-  reg_sync(map, "@cordisjs/logger", move |ctx, _| {
+  reg_sync(map, "@cordisjs/cli", |ctx, _| cli_service::register_cli_service(&ctx));
+  let (log_logger, log_base_dir) = (logger.clone(), base_dir.clone());
+  reg_sync(map, "@cordisjs/logger", move |ctx, decl| {
+    let parsed = parse_logger_plugin_config(&decl).map_err(|e| ce("@cordisjs/logger config", e))?;
+    if let Some(existing) = ctx.get_service::<LoggerService>() {
+      apply_declarative_logger_config(&existing, &parsed, log_base_dir.as_deref()).map_err(|e| ce("@cordisjs/logger", e))?;
+      return Ok(EffectOutput::None);
+    }
     let svc = Arc::new(log_logger.service().clone());
+    apply_declarative_logger_config(&svc, &parsed, log_base_dir.as_deref()).map_err(|e| ce("@cordisjs/logger", e))?;
     let d_provide = ctx.provide(Arc::clone(&svc))?;
     let d_attach = svc.attach(&ctx)?;
     Ok(EffectOutput::Children(vec![d_provide, d_attach]))
@@ -1037,6 +1152,7 @@ pub struct BootOptions<'a> {
 pub struct LiveEnvReader(LiveEnvMap);
 
 mod boot;
+mod cli_service;
 mod in_memory_sql;
 mod services;
 #[cfg(feature = "builder")]
@@ -1045,7 +1161,11 @@ pub use boot::{
   WatchBatch, WatchDebouncer, build_logger_async, matches_env_watch_path, next_debounced_batch, run_debounced_channel_loop, run_in_process_with_boot_options, run_in_process_with_env,
   run_supervised_worker,
 };
-pub(crate) use boot::{build_slsa_provenance_policy, load_kv_store_snapshot};
+pub(crate) use boot::{build_slsa_provenance_policy, build_tuf_freshness_policy, load_kv_store_snapshot};
+pub use cli_service::{
+  CLI_SERVICE_NAME, CliActionHandler, CliArgSpec, CliArgValue, CliCommandHandle, CliErrorEvent, CliErrorPayload, CliExecuteEvent, CliInvocation, CliOptionDef, CliService, CliTypeParser,
+  parse_cli_value, register_cli_service,
+};
 use services::{
   EnvWatchCtx, arm_env_watchers, collect_confined_env_watch_targets, emit_log, reg_async, reg_sync, register_wasm_rpc_bridges, resolve_blob_store_path, resolve_kv_store_path, spawn_env_watcher_task,
   sync_disposer, warn_clamped_wasi_preopened_dirs,

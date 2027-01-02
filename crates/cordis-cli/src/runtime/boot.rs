@@ -1,8 +1,11 @@
 use super::*;
 
-async fn rollback_boot(include: Option<Include>, ctx: &Context, bridges: RegisteredWasmBridges, otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>) {
+async fn rollback_boot(prelude_include: Option<Include>, include: Option<Include>, ctx: &Context, bridges: RegisteredWasmBridges, otlp_exporter: Option<cordis_package_wasm::OtlpExporterHandle>) {
   if let Some(include) = include {
     let _ = include.dispose().await;
+  }
+  if let Some(prelude) = prelude_include {
+    let _ = prelude.dispose().await;
   }
   let _ = ctx.fiber().dispose().await;
   bridges.dispose();
@@ -139,16 +142,10 @@ impl NativeRuntime {
     let provenance_policy =
       build_slsa_provenance_policy(config.require_provenance, &config.provenance_builders, &config.provenance_build_types, config.provenance_max_age_secs, config.provenance_min_finished_on_unix_secs)
         .map_err(StartupError::boot)?;
-    let tuf_policy = (config.require_tuf || config.tuf_state.is_some()).then(|| {
-      let mut p = cordis_package_wasm::TufFreshnessPolicy::new().with_targets_threshold(config.tuf_targets_threshold.unwrap_or(1));
-      if let Some(ref sp) = config.tuf_state {
-        p = p.with_state_path(resolve_relative_path(&base_dir, sp));
-      }
-      p
-    });
+    let tuf_policy = build_tuf_freshness_policy(config.require_tuf, config.tuf_state.as_deref(), config.tuf_targets_threshold, &base_dir).map_err(StartupError::boot)?;
     let secrets_store = cordis_package_wasm::SecretsStore::new();
     for (k, v) in &config.secrets {
-      secrets_store.set(k.clone(), cordis_package_wasm::SecretValue::string(v.clone()));
+      secrets_store.set(k.clone(), v.to_wasm_secret());
     }
     let blob_store_path = resolve_blob_store_path(config.blob_store.as_deref(), &base_dir);
     let cli_wasm_deps = config.wasm_deps.clone();
@@ -237,18 +234,46 @@ impl NativeRuntime {
         })
       })
     };
+    let prelude_include = if config.prelude.is_empty() {
+      None
+    } else {
+      let prelude_cfg = IncludeConfig { path: cfg_str.clone(), watch: false, env: icfg.env.clone(), env_prefix: icfg.env_prefix.clone(), ..Default::default() };
+      let prelude_preloaded = crate::include::PreloadedInclude::from_items(config.prelude.clone());
+      let prelude = match Include::start_with_wasm_loader_and_preloaded(
+        ctx.clone(),
+        fs.clone(),
+        prelude_cfg,
+        components.clone(),
+        loader.clone(),
+        prelude_preloaded,
+        (wasm_manifests.clone(), Default::default(), otlp_exporter.clone(), Some(Arc::clone(&oci_materializer))),
+      )
+      .await
+      {
+        Ok(inc) => inc,
+        Err(err) => {
+          rollback_boot(None, None, &ctx, bridges, otlp_exporter).await;
+          return Err(StartupError::boot(format!("prelude boot failed: {err}")));
+        }
+      };
+      if let Err(err) = prelude.settle().await {
+        rollback_boot(Some(prelude), None, &ctx, bridges, otlp_exporter).await;
+        return Err(StartupError::boot(format!("prelude settle failed: {err}")));
+      }
+      Some(prelude)
+    };
     let include =
       match Include::start_with_wasm_loader_and_preloaded(ctx.clone(), fs, icfg, components, loader.clone(), preloaded, (wasm_manifests, verified_boot, otlp_exporter.clone(), Some(oci_materializer)))
         .await
       {
         Ok(include) => include,
         Err(err) => {
-          rollback_boot(None, &ctx, bridges, otlp_exporter).await;
+          rollback_boot(prelude_include, None, &ctx, bridges, otlp_exporter).await;
           return Err(StartupError::boot(err));
         }
       };
     if let Err(err) = include.settle().await {
-      rollback_boot(Some(include), &ctx, bridges, otlp_exporter).await;
+      rollback_boot(prelude_include, Some(include), &ctx, bridges, otlp_exporter).await;
       return Err(StartupError::boot(err));
     }
     include.clear_verified_boot_cache();
@@ -269,6 +294,7 @@ impl NativeRuntime {
     let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| resolve_relative_path(&base_dir, raw));
     Ok(Self {
       ctx,
+      prelude_include,
       include,
       loader,
       bridges,
@@ -293,7 +319,11 @@ impl NativeRuntime {
     let template_ledger = self.ledger_out.is_some().then(|| self.template_services.snapshot_unified_ledger(self.ctx.get_service::<cordis_template::TemplateService>().map(|s| s.cache()))).flatten();
     #[cfg(not(feature = "template"))]
     let template_ledger: Option<IntegrityLedger> = None;
-    let _ = (self.include.dispose().await, self.ctx.fiber().dispose().await, self.bridges.dispose());
+    let _ = self.include.dispose().await;
+    if let Some(prelude) = self.prelude_include.take() {
+      let _ = prelude.dispose().await;
+    }
+    let _ = (self.ctx.fiber().dispose().await, self.bridges.dispose());
     #[cfg(feature = "http")]
     if let Some(iso_ctx) = self.bridges.http_bridge_ctx.take() {
       let _ = iso_ctx.fiber().dispose().await;
@@ -485,6 +515,22 @@ pub async fn next_debounced_batch<T: Eq + Hash>(rx: &mut mpsc::Receiver<T>, over
       }
     }
   }
+}
+pub(crate) fn build_tuf_freshness_policy(
+  require_tuf: bool, tuf_state: Option<&str>, tuf_targets_threshold: Option<usize>, base_dir: &Path,
+) -> Result<Option<cordis_package_wasm::TufFreshnessPolicy>, String> {
+  if !require_tuf && tuf_state.is_none() && tuf_targets_threshold.is_none() {
+    return Ok(None);
+  }
+  let threshold = tuf_targets_threshold.unwrap_or(1);
+  ensure(threshold > 0, || "`--tuf-targets-threshold` must be greater than zero".to_owned())?;
+  let mut policy = cordis_package_wasm::TufFreshnessPolicy::new().with_targets_threshold(threshold);
+  if let Some(raw) = tuf_state {
+    let trimmed = raw.trim();
+    ensure(!trimmed.is_empty(), || "`--tuf-state` requires a non-empty file path".to_owned())?;
+    policy = policy.with_state_path(resolve_relative_path(base_dir, trimmed));
+  }
+  Ok(Some(policy))
 }
 pub(crate) fn build_slsa_provenance_policy(
   require_provenance: bool, builders: &[String], build_types: &[String], max_age_secs: Option<u64>, min_finished_on_unix_secs: Option<u64>,

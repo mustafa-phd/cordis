@@ -1,42 +1,81 @@
-use std::collections::{HashMap, HashSet};
+use cordis_core::FastMap as FxHashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 type SqlRow = Vec<cordis_package_wasm::SqlValue>;
 type SqlTableKey = (String, String);
+type SqlColumnsSchema = (Arc<Vec<String>>, Arc<FxHashMap<String, usize>>);
 
 #[derive(Clone, Default)]
 struct SqlTable {
-  rows: Vec<SqlRow>,
-  columns: Vec<String>,
-  col_index: HashMap<String, usize>,
+  rows: Vec<Arc<SqlRow>>,
+  columns: Arc<Vec<String>>,
+  col_index: Arc<FxHashMap<String, usize>>,
 }
 
 impl SqlTable {
   fn set_columns(&mut self, columns: Vec<String>) {
-    self.col_index.clear();
-    self.col_index.reserve(columns.len());
+    let mut index = FxHashMap::with_capacity_and_hasher(columns.len(), Default::default());
     for (idx, col) in columns.iter().enumerate() {
-      self.col_index.insert(col.clone(), idx);
+      index.insert(col.clone(), idx);
     }
-    self.columns = columns;
+    self.columns = Arc::new(columns);
+    self.col_index = Arc::new(index);
   }
 
-  fn resolve_col_index(&self, col: &str) -> Result<usize, cordis_package_wasm::SqlError> {
-    if let Some(&idx) = self.col_index.get(col) {
+  fn resolve_col_index_parts(columns: &[String], col_index: &FxHashMap<String, usize>, col: &str) -> Result<usize, cordis_package_wasm::SqlError> {
+    if let Some(&idx) = col_index.get(col) {
       return Ok(idx);
     }
     if let Some(idx) = col.strip_prefix("col_").and_then(|n| n.parse::<usize>().ok()) {
       return Ok(idx);
     }
-    if self.columns.is_empty() && col == "id" {
+    if columns.is_empty() && col == "id" {
       return Ok(0);
     }
     Err(cordis_package_wasm::SqlError::InvalidQuery(format!("unknown column `{col}` in WHERE clause")))
   }
+
+  fn resolve_col_index(&self, col: &str) -> Result<usize, cordis_package_wasm::SqlError> {
+    Self::resolve_col_index_parts(&self.columns, &self.col_index, col)
+  }
 }
 
-type SqlTablesMap = HashMap<SqlTableKey, SqlTable>;
+type SqlTablesMap = FxHashMap<String, FxHashMap<String, SqlTable>>;
+
+fn lookup_base_table<'a>(tables: &'a SqlTablesMap, db: &str, table: &str) -> Option<&'a SqlTable> {
+  tables.get(db).and_then(|db_tables| db_tables.get(table))
+}
+
+enum SqlTableView<'a> {
+  Base(&'a SqlTable),
+  Appended { base: &'a SqlTable, columns: Option<&'a SqlColumnsSchema>, appended_rows: &'a [Arc<SqlRow>] },
+}
+
+impl<'a> SqlTableView<'a> {
+  fn columns(&self) -> &'a [String] {
+    match self {
+      Self::Base(t) => &t.columns,
+      Self::Appended { base, columns, .. } => columns.map_or(&base.columns, |(c, _)| c),
+    }
+  }
+  fn col_index(&self) -> &'a FxHashMap<String, usize> {
+    match self {
+      Self::Base(t) => &t.col_index,
+      Self::Appended { base, columns, .. } => columns.map_or(&base.col_index, |(_, idx)| idx),
+    }
+  }
+  fn row_count(&self) -> usize {
+    match self {
+      Self::Base(t) => t.rows.len(),
+      Self::Appended { base, appended_rows, .. } => base.rows.len() + appended_rows.len(),
+    }
+  }
+  fn resolve_col_index(&self, col: &str) -> Result<usize, cordis_package_wasm::SqlError> {
+    SqlTable::resolve_col_index_parts(self.columns(), self.col_index(), col)
+  }
+}
 
 #[derive(Clone)]
 enum SqlPredicateOp {
@@ -66,20 +105,32 @@ impl SqlStagedOp {
   }
 }
 
+enum SqlTableOverlay {
+  Appended { columns: Option<SqlColumnsSchema>, appended_rows: Vec<Arc<SqlRow>> },
+  Replaced(Option<SqlTable>),
+}
+
 #[derive(Default)]
 struct SqlOverlay {
-  touched: HashMap<SqlTableKey, Option<SqlTable>>,
+  touched: FxHashMap<SqlTableKey, SqlTableOverlay>,
   op_count: usize,
   table_delta: isize,
   row_delta: isize,
 }
 
 impl SqlOverlay {
-  fn get<'a>(&'a self, base: &'a SqlTablesMap, key: &SqlTableKey) -> Option<&'a SqlTable> {
-    match self.touched.get(key) {
-      Some(opt) => opt.as_ref(),
-      None => base.get(key),
+  fn get_view<'a>(&'a self, base: &'a SqlTablesMap, db: &str, table: &str) -> Option<SqlTableView<'a>> {
+    if !self.touched.is_empty()
+      && let Some(entry) = self.touched.get(&(db.to_owned(), table.to_owned()))
+    {
+      return match entry {
+        SqlTableOverlay::Replaced(opt) => opt.as_ref().map(SqlTableView::Base),
+        SqlTableOverlay::Appended { columns, appended_rows } => {
+          lookup_base_table(base, db, table).map(|b| SqlTableView::Appended { base: b, columns: columns.as_ref(), appended_rows: appended_rows.as_slice() })
+        }
+      };
     }
+    lookup_base_table(base, db, table).map(SqlTableView::Base)
   }
 }
 
@@ -110,38 +161,54 @@ impl Default for InMemorySqlLimits {
 #[derive(Default)]
 struct SqlTablesState {
   tables: SqlTablesMap,
+  table_count: usize,
   total_rows: usize,
   version: u64,
 }
 
 trait SqlTableStore {
-  fn get_table(&self, key: &SqlTableKey) -> Option<&SqlTable>;
+  fn table_exists(&self, db: &str, table: &str) -> bool;
+  fn table_row_count(&self, db: &str, table: &str) -> usize;
   fn table_count(&self) -> usize;
   fn total_rows(&self) -> usize;
-  fn get_table_mut(&mut self, key: &SqlTableKey) -> Option<&mut SqlTable>;
-  fn insert_table(&mut self, key: SqlTableKey, table: SqlTable);
-  fn remove_table(&mut self, key: &SqlTableKey);
+  fn get_table_mut(&mut self, db: &str, table: &str) -> Option<&mut SqlTable>;
+  fn try_append_row(&mut self, db: &str, table: &str, op: &SqlStagedOp) -> Option<Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError>> {
+    let _ = (db, table, op);
+    None
+  }
+  fn insert_table(&mut self, db: &str, table: String, value: SqlTable);
+  fn remove_table(&mut self, db: &str, table: &str);
   fn add_rows(&mut self, delta: isize);
 }
 
 impl SqlTableStore for SqlTablesState {
-  fn get_table(&self, key: &SqlTableKey) -> Option<&SqlTable> {
-    self.tables.get(key)
+  fn table_exists(&self, db: &str, table: &str) -> bool {
+    lookup_base_table(&self.tables, db, table).is_some()
+  }
+  fn table_row_count(&self, db: &str, table: &str) -> usize {
+    lookup_base_table(&self.tables, db, table).map_or(0, |t| t.rows.len())
   }
   fn table_count(&self) -> usize {
-    self.tables.len()
+    self.table_count
   }
   fn total_rows(&self) -> usize {
     self.total_rows
   }
-  fn get_table_mut(&mut self, key: &SqlTableKey) -> Option<&mut SqlTable> {
-    self.tables.get_mut(key)
+  fn get_table_mut(&mut self, db: &str, table: &str) -> Option<&mut SqlTable> {
+    self.tables.get_mut(db).and_then(|db_tables| db_tables.get_mut(table))
   }
-  fn insert_table(&mut self, key: SqlTableKey, table: SqlTable) {
-    self.tables.insert(key, table);
+  fn insert_table(&mut self, db: &str, table: String, value: SqlTable) {
+    let db_tables = self.tables.entry(db.to_owned()).or_default();
+    if db_tables.insert(table, value).is_none() {
+      self.table_count += 1;
+    }
   }
-  fn remove_table(&mut self, key: &SqlTableKey) {
-    self.tables.remove(key);
+  fn remove_table(&mut self, db: &str, table: &str) {
+    if let Some(db_tables) = self.tables.get_mut(db)
+      && db_tables.remove(table).is_some()
+    {
+      self.table_count = self.table_count.saturating_sub(1);
+    }
   }
   fn add_rows(&mut self, delta: isize) {
     self.total_rows = self.total_rows.saturating_add_signed(delta);
@@ -154,28 +221,78 @@ struct SqlOverlayStore<'a> {
 }
 
 impl SqlTableStore for SqlOverlayStore<'_> {
-  fn get_table(&self, key: &SqlTableKey) -> Option<&SqlTable> {
-    self.overlay.get(&self.base.tables, key)
+  fn table_exists(&self, db: &str, table: &str) -> bool {
+    self.overlay.get_view(&self.base.tables, db, table).is_some()
+  }
+  fn table_row_count(&self, db: &str, table: &str) -> usize {
+    self.overlay.get_view(&self.base.tables, db, table).map_or(0, |v| v.row_count())
   }
   fn table_count(&self) -> usize {
-    self.base.tables.len().saturating_add_signed(self.overlay.table_delta)
+    self.base.table_count.saturating_add_signed(self.overlay.table_delta)
   }
   fn total_rows(&self) -> usize {
     self.base.total_rows.saturating_add_signed(self.overlay.row_delta)
   }
-  fn get_table_mut(&mut self, key: &SqlTableKey) -> Option<&mut SqlTable> {
-    if !self.overlay.touched.contains_key(key) {
-      let base_table = self.base.tables.get(key)?;
-      self.overlay.touched.insert(key.clone(), Some(base_table.clone()));
-    }
-    self.overlay.touched.get_mut(key).and_then(Option::as_mut)
+  fn try_append_row(&mut self, db: &str, table: &str, op: &SqlStagedOp) -> Option<Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError>> {
+    let SqlStagedOp::Insert { columns, values, .. } = op else { return None };
+    let key = (db.to_owned(), table.to_owned());
+    let base_table = lookup_base_table(&self.base.tables, db, table)?;
+    let entry = self.overlay.touched.entry(key).or_insert_with(|| SqlTableOverlay::Appended { columns: None, appended_rows: Vec::new() });
+    let SqlTableOverlay::Appended { columns: ov_cols, appended_rows } = entry else {
+      return None;
+    };
+    let (eff_cols, eff_idx) = match ov_cols.as_ref() {
+      Some((c, idx)) => (c.as_slice(), idx.as_ref()),
+      None => (base_table.columns.as_slice(), base_table.col_index.as_ref()),
+    };
+    let row = match InMemorySqlBackend::build_insert_row(eff_cols, eff_idx, columns.as_deref(), values) {
+      Ok((row, new_cols)) => {
+        if let Some(cols) = new_cols {
+          let mut index = FxHashMap::with_capacity_and_hasher(cols.len(), Default::default());
+          for (i, c) in cols.iter().enumerate() {
+            index.insert(c.clone(), i);
+          }
+          *ov_cols = Some((Arc::new(cols), Arc::new(index)));
+        }
+        row
+      }
+      Err(err) => return Some(Err(err)),
+    };
+    appended_rows.push(Arc::new(row));
+    self.overlay.row_delta += 1;
+    let total_rows = base_table.rows.len() + appended_rows.len();
+    Some(Ok(cordis_package_wasm::SqlExecuteResult { rows_affected: 1, last_insert_id: Some(total_rows as i64) }))
   }
-  fn insert_table(&mut self, key: SqlTableKey, table: SqlTable) {
-    self.overlay.touched.insert(key, Some(table));
+  fn get_table_mut(&mut self, db: &str, table: &str) -> Option<&mut SqlTable> {
+    let key = (db.to_owned(), table.to_owned());
+    let materialize_appended = matches!(self.overlay.touched.get(&key), Some(SqlTableOverlay::Appended { .. }));
+    if materialize_appended {
+      let base_table = lookup_base_table(&self.base.tables, db, table)?;
+      let Some(SqlTableOverlay::Appended { columns, appended_rows }) = self.overlay.touched.remove(&key) else {
+        unreachable!();
+      };
+      let mut merged = base_table.clone();
+      if let Some((cols, idx)) = columns {
+        merged.columns = cols;
+        merged.col_index = idx;
+      }
+      merged.rows.extend(appended_rows);
+      self.overlay.touched.insert(key.clone(), SqlTableOverlay::Replaced(Some(merged)));
+    } else if !self.overlay.touched.contains_key(&key) {
+      let base_table = lookup_base_table(&self.base.tables, db, table)?;
+      self.overlay.touched.insert(key.clone(), SqlTableOverlay::Replaced(Some(base_table.clone())));
+    }
+    match self.overlay.touched.get_mut(&key) {
+      Some(SqlTableOverlay::Replaced(Some(t))) => Some(t),
+      _ => None,
+    }
+  }
+  fn insert_table(&mut self, db: &str, table: String, value: SqlTable) {
+    self.overlay.touched.insert((db.to_owned(), table), SqlTableOverlay::Replaced(Some(value)));
     self.overlay.table_delta += 1;
   }
-  fn remove_table(&mut self, key: &SqlTableKey) {
-    self.overlay.touched.insert(key.clone(), None);
+  fn remove_table(&mut self, db: &str, table: &str) {
+    self.overlay.touched.insert((db.to_owned(), table.to_owned()), SqlTableOverlay::Replaced(None));
     self.overlay.table_delta -= 1;
   }
   fn add_rows(&mut self, delta: isize) {
@@ -184,9 +301,9 @@ impl SqlTableStore for SqlOverlayStore<'_> {
 }
 
 struct InMemorySqlBackend {
-  state: Mutex<SqlTablesState>,
-  connections: Mutex<HashMap<String, String>>,
-  transactions: Mutex<HashMap<String, SqlTxState>>,
+  state: RwLock<SqlTablesState>,
+  connections: RwLock<FxHashMap<String, String>>,
+  transactions: RwLock<FxHashMap<String, SqlTxState>>,
   next_id: AtomicU64,
   limits: InMemorySqlLimits,
 }
@@ -196,7 +313,13 @@ impl InMemorySqlBackend {
     Self::with_limits(InMemorySqlLimits::default())
   }
   fn with_limits(limits: InMemorySqlLimits) -> Arc<Self> {
-    Arc::new(Self { state: Mutex::new(SqlTablesState::default()), connections: Mutex::new(HashMap::new()), transactions: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1), limits })
+    Arc::new(Self {
+      state: RwLock::new(SqlTablesState::default()),
+      connections: RwLock::new(FxHashMap::default()),
+      transactions: RwLock::new(FxHashMap::default()),
+      next_id: AtomicU64::new(1),
+      limits,
+    })
   }
   fn limit_err(msg: impl Into<String>) -> cordis_package_wasm::SqlError {
     cordis_package_wasm::SqlError::LimitExceeded(msg.into())
@@ -205,7 +328,7 @@ impl InMemorySqlBackend {
     cordis_package_wasm::SqlError::Connection("in-memory sql store lock poisoned".to_owned())
   }
   fn validate_overlay_limits(&self, st: &SqlTablesState, overlay: &SqlOverlay) -> Result<usize, cordis_package_wasm::SqlError> {
-    let new_table_count = st.tables.len().saturating_add_signed(overlay.table_delta);
+    let new_table_count = st.table_count.saturating_add_signed(overlay.table_delta);
     let new_total_rows = st.total_rows.saturating_add_signed(overlay.row_delta);
     if new_table_count > self.limits.max_tables {
       return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
@@ -216,13 +339,31 @@ impl InMemorySqlBackend {
     Ok(new_total_rows)
   }
   fn apply_overlay(st: &mut SqlTablesState, overlay: SqlOverlay, new_total_rows: usize) {
-    for (key, entry) in overlay.touched {
+    for ((db, table_name), entry) in overlay.touched {
       match entry {
-        Some(table) => {
-          st.tables.insert(key, table);
+        SqlTableOverlay::Appended { columns, appended_rows } => {
+          if let Some(base_table) = st.tables.get_mut(&db).and_then(|m| m.get_mut(&table_name)) {
+            if let Some((cols, idx)) = columns
+              && base_table.columns.is_empty()
+            {
+              base_table.columns = cols;
+              base_table.col_index = idx;
+            }
+            base_table.rows.extend(appended_rows);
+          }
         }
-        None => {
-          st.tables.remove(&key);
+        SqlTableOverlay::Replaced(Some(table)) => {
+          let db_tables = st.tables.entry(db).or_default();
+          if db_tables.insert(table_name, table).is_none() {
+            st.table_count += 1;
+          }
+        }
+        SqlTableOverlay::Replaced(None) => {
+          if let Some(db_tables) = st.tables.get_mut(&db)
+            && db_tables.remove(&table_name).is_some()
+          {
+            st.table_count = st.table_count.saturating_sub(1);
+          }
         }
       }
     }
@@ -230,24 +371,26 @@ impl InMemorySqlBackend {
     st.version = st.version.wrapping_add(1);
   }
   fn apply_op_to_store(&self, store: &mut impl SqlTableStore, db: &str, op: &SqlStagedOp) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
-    let key = (db.to_owned(), op.table().to_owned());
-    let existing = store.get_table(&key);
-    let exists = existing.is_some();
+    let table_name = op.table();
+    let exists = store.table_exists(db, table_name);
     if !exists && matches!(op, SqlStagedOp::CreateTable { .. } | SqlStagedOp::Insert { .. }) && store.table_count() >= self.limits.max_tables {
       return Err(Self::limit_err(format!("in-memory sql table limit exceeded (max {})", self.limits.max_tables)));
     }
     if matches!(op, SqlStagedOp::Insert { .. }) {
-      let existing_rows = existing.map_or(0, |t| t.rows.len());
+      let existing_rows = if exists { store.table_row_count(db, table_name) } else { 0 };
       if existing_rows >= self.limits.max_rows_per_table {
-        return Err(Self::limit_err(format!("in-memory sql table `{}` row limit exceeded (max {})", key.1, self.limits.max_rows_per_table)));
+        return Err(Self::limit_err(format!("in-memory sql table `{table_name}` row limit exceeded (max {})", self.limits.max_rows_per_table)));
       }
       if store.total_rows() >= self.limits.max_total_rows {
         return Err(Self::limit_err(format!("in-memory sql total row limit exceeded (max {})", self.limits.max_total_rows)));
       }
+      if exists && let Some(res) = store.try_append_row(db, table_name, op) {
+        return res;
+      }
     }
     match op {
       SqlStagedOp::Delete { .. } => {
-        let Some(table) = store.get_table_mut(&key) else {
+        let Some(table) = store.get_table_mut(db, table_name) else {
           let empty = SqlTable::default();
           Self::validate_delete_predicates(&empty, op)?;
           return Ok(cordis_package_wasm::SqlExecuteResult::default());
@@ -260,12 +403,12 @@ impl InMemorySqlBackend {
           store.add_rows(-(removed as isize));
         }
         if remove_empty {
-          store.remove_table(&key);
+          store.remove_table(db, table_name);
         }
         Ok(res)
       }
       SqlStagedOp::CreateTable { .. } | SqlStagedOp::Insert { .. } => {
-        if let Some(table) = store.get_table_mut(&key) {
+        if let Some(table) = store.get_table_mut(db, table_name) {
           let before_rows = table.rows.len();
           let res = Self::apply_op(table, op, true)?;
           let added = table.rows.len().saturating_sub(before_rows);
@@ -277,7 +420,7 @@ impl InMemorySqlBackend {
           let mut table = SqlTable::default();
           let res = Self::apply_op(&mut table, op, false)?;
           let added = table.rows.len();
-          store.insert_table(key, table);
+          store.insert_table(db, table_name.to_owned(), table);
           if added > 0 {
             store.add_rows(added as isize);
           }
@@ -583,6 +726,13 @@ impl InMemorySqlBackend {
     };
     Ok((table, predicates))
   }
+  fn resolve_predicates_view<'a>(view: &SqlTableView<'_>, predicates: &'a [SqlPredicate]) -> Result<Vec<(usize, &'a SqlPredicateOp)>, cordis_package_wasm::SqlError> {
+    let mut resolved = Vec::with_capacity(predicates.len());
+    for pred in predicates {
+      resolved.push((view.resolve_col_index(&pred.col)?, &pred.op));
+    }
+    Ok(resolved)
+  }
   fn resolve_predicates<'a>(table: &SqlTable, predicates: &'a [SqlPredicate]) -> Result<Vec<(usize, &'a SqlPredicateOp)>, cordis_package_wasm::SqlError> {
     let mut resolved = Vec::with_capacity(predicates.len());
     for pred in predicates {
@@ -693,8 +843,35 @@ impl InMemorySqlBackend {
     }
     Ok(SqlStagedOp::Insert { table, columns, values })
   }
+  fn build_insert_row(
+    table_cols: &[String], table_col_index: &FxHashMap<String, usize>, insert_cols: Option<&[String]>, values: &[cordis_package_wasm::SqlValue],
+  ) -> Result<(SqlRow, Option<Vec<String>>), cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::{SqlError, SqlValue};
+    match insert_cols {
+      Some(cols) => {
+        if table_cols.is_empty() {
+          Ok((values.to_vec(), Some(cols.to_vec())))
+        } else {
+          let mut row = vec![SqlValue::Null; table_cols.len()];
+          for (col, val) in cols.iter().zip(values.iter()) {
+            let Some(&idx) = table_col_index.get(col) else {
+              return Err(SqlError::InvalidQuery(format!("unknown column `{col}` in INSERT INTO")));
+            };
+            row[idx] = val.clone();
+          }
+          Ok((row, None))
+        }
+      }
+      None => {
+        if !table_cols.is_empty() && values.len() != table_cols.len() {
+          return Err(SqlError::InvalidQuery(format!("INSERT INTO VALUES count ({}) does not match table column count ({})", values.len(), table_cols.len())));
+        }
+        Ok((values.to_vec(), None))
+      }
+    }
+  }
   fn apply_op(table: &mut SqlTable, op: &SqlStagedOp, table_exists: bool) -> Result<cordis_package_wasm::SqlExecuteResult, cordis_package_wasm::SqlError> {
-    use cordis_package_wasm::{SqlError, SqlExecuteResult, SqlValue};
+    use cordis_package_wasm::{SqlError, SqlExecuteResult};
     match op {
       SqlStagedOp::CreateTable { table: table_name, columns, if_not_exists } => {
         let already_exists = table_exists || !table.columns.is_empty() || !table.rows.is_empty();
@@ -710,30 +887,11 @@ impl InMemorySqlBackend {
         Ok(SqlExecuteResult::default())
       }
       SqlStagedOp::Insert { columns, values, .. } => {
-        let row = match columns {
-          Some(cols) => {
-            if table.columns.is_empty() {
-              table.set_columns(cols.clone());
-              values.clone()
-            } else {
-              let mut row = vec![SqlValue::Null; table.columns.len()];
-              for (col, val) in cols.iter().zip(values.iter()) {
-                let Some(&idx) = table.col_index.get(col) else {
-                  return Err(SqlError::InvalidQuery(format!("unknown column `{col}` in INSERT INTO")));
-                };
-                row[idx] = val.clone();
-              }
-              row
-            }
-          }
-          None => {
-            if !table.columns.is_empty() && values.len() != table.columns.len() {
-              return Err(SqlError::InvalidQuery(format!("INSERT INTO VALUES count ({}) does not match table column count ({})", values.len(), table.columns.len())));
-            }
-            values.clone()
-          }
-        };
-        table.rows.push(row);
+        let (row, new_cols) = Self::build_insert_row(&table.columns, &table.col_index, columns.as_deref(), values)?;
+        if let Some(cols) = new_cols {
+          table.set_columns(cols);
+        }
+        table.rows.push(Arc::new(row));
         Ok(SqlExecuteResult { rows_affected: 1, last_insert_id: Some(table.rows.len() as i64) })
       }
       SqlStagedOp::Delete { predicates, .. } => {
@@ -751,31 +909,53 @@ impl InMemorySqlBackend {
       }
     }
   }
-  fn run_query_with_table<'a>(
-    sql: &str, params: &[cordis_package_wasm::SqlValue], lookup: impl FnOnce(&str) -> Option<&'a SqlTable>,
-  ) -> Result<cordis_package_wasm::SqlRowSet, cordis_package_wasm::SqlError> {
+  fn parse_query(sql: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<ParsedSqlQuery, cordis_package_wasm::SqlError> {
     use cordis_package_wasm::{SqlColumn, SqlError, SqlRowSet, SqlValue};
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if upper == "SELECT 1" {
-      return Ok(SqlRowSet { columns: vec![SqlColumn { name: "1".into(), type_name: "s64".into() }], rows: vec![vec![SqlValue::S64(1)]] });
+    if trimmed.eq_ignore_ascii_case("SELECT 1") {
+      return Ok(ParsedSqlQuery::Immediate(SqlRowSet { columns: vec![SqlColumn { name: "1".into(), type_name: "s64".into() }], rows: vec![vec![SqlValue::S64(1)]] }));
     }
-    if upper == "SELECT $1" || upper == "SELECT ?" {
+    if trimmed.eq_ignore_ascii_case("SELECT $1") || trimmed.eq_ignore_ascii_case("SELECT ?") {
       let val = params.first().cloned().unwrap_or(SqlValue::Null);
-      return Ok(SqlRowSet { columns: vec![SqlColumn { name: "value".into(), type_name: "any".into() }], rows: vec![vec![val]] });
+      return Ok(ParsedSqlQuery::Immediate(SqlRowSet { columns: vec![SqlColumn { name: "value".into(), type_name: "any".into() }], rows: vec![vec![val]] }));
     }
-    if upper.starts_with("SELECT * FROM ") {
-      let rest = trimmed["SELECT * FROM ".len()..].trim();
+    if trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case("SELECT * FROM ") {
+      let rest = trimmed[14..].trim();
       let (table_name, predicates) = Self::parse_table_and_where(rest, params)?;
-      let empty = SqlTable::default();
-      let table = lookup(&table_name).unwrap_or(&empty);
-      let resolved = Self::resolve_predicates(table, &predicates)?;
-      let rows: Vec<SqlRow> = if resolved.is_empty() { table.rows.clone() } else { table.rows.iter().filter(|row| Self::row_matches_resolved(row, &resolved)).cloned().collect() };
-      let col_count = rows.first().map_or(table.columns.len(), Vec::len);
-      let cols = (0..col_count).map(|i| SqlColumn { name: table.columns.get(i).cloned().unwrap_or_else(|| format!("col_{i}")), type_name: "any".into() }).collect();
-      return Ok(SqlRowSet { columns: cols, rows });
+      return Ok(ParsedSqlQuery::SelectAll { table_name, predicates });
     }
     Err(SqlError::InvalidQuery(format!("unsupported in-memory sql query: {trimmed}")))
+  }
+  fn execute_parsed_query<'a>(parsed: ParsedSqlQuery, lookup: impl FnOnce(&str) -> Option<SqlTableView<'a>>) -> Result<cordis_package_wasm::SqlRowSet, cordis_package_wasm::SqlError> {
+    use cordis_package_wasm::{SqlColumn, SqlRowSet};
+    match parsed {
+      ParsedSqlQuery::Immediate(row_set) => Ok(row_set),
+      ParsedSqlQuery::SelectAll { table_name, predicates } => {
+        let empty = SqlTable::default();
+        let view = lookup(&table_name).unwrap_or(SqlTableView::Base(&empty));
+        let resolved = Self::resolve_predicates_view(&view, &predicates)?;
+        let rows: Vec<SqlRow> = match view {
+          SqlTableView::Base(t) => {
+            if resolved.is_empty() {
+              t.rows.iter().map(|r| (**r).clone()).collect()
+            } else {
+              t.rows.iter().filter(|r| Self::row_matches_resolved(r, &resolved)).map(|r| (**r).clone()).collect()
+            }
+          }
+          SqlTableView::Appended { base, appended_rows, .. } => {
+            if resolved.is_empty() {
+              base.rows.iter().chain(appended_rows.iter()).map(|r| (**r).clone()).collect()
+            } else {
+              base.rows.iter().chain(appended_rows.iter()).filter(|r| Self::row_matches_resolved(r, &resolved)).map(|r| (**r).clone()).collect()
+            }
+          }
+        };
+        let view_cols = view.columns();
+        let col_count = rows.first().map_or(view_cols.len(), Vec::len);
+        let cols = (0..col_count).map(|i| SqlColumn { name: view_cols.get(i).cloned().unwrap_or_else(|| format!("col_{i}")), type_name: "any".into() }).collect();
+        Ok(SqlRowSet { columns: cols, rows })
+      }
+    }
   }
   fn parse_execute(sql: &str, params: &[cordis_package_wasm::SqlValue]) -> Result<SqlStagedOp, cordis_package_wasm::SqlError> {
     use cordis_package_wasm::SqlError;
@@ -809,79 +989,79 @@ impl InMemorySqlBackend {
   }
 }
 
+enum ParsedSqlQuery {
+  Immediate(cordis_package_wasm::SqlRowSet),
+  SelectAll { table_name: String, predicates: Vec<SqlPredicate> },
+}
+
 impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
   fn open<'a>(&'a self, database: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
-    let db = database.to_owned();
     Box::pin(async move {
-      let mut conns = self.connections.lock().map_err(|_| Self::lock_err())?;
+      let mut conns = self.connections.write().map_err(|_| Self::lock_err())?;
       if conns.len() >= self.limits.max_connections {
         return Err(Self::limit_err(format!("in-memory sql connection limit exceeded (max {})", self.limits.max_connections)));
       }
       let id = format!("sql-conn-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-      conns.insert(id.clone(), db);
+      conns.insert(id.clone(), database.to_owned());
       Ok(id)
     })
   }
   fn close_connection<'a>(&'a self, connection_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
-    let id = connection_id.to_owned();
     Box::pin(async move {
-      self.connections.lock().map_err(|_| Self::lock_err())?.remove(&id);
-      self.transactions.lock().map_err(|_| Self::lock_err())?.retain(|_, tx| tx.conn_id != id);
+      self.connections.write().map_err(|_| Self::lock_err())?.remove(connection_id);
+      self.transactions.write().map_err(|_| Self::lock_err())?.retain(|_, tx| tx.conn_id != connection_id);
       Ok(())
     })
   }
   fn query<'a>(&'a self, connection_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlRowSet> {
-    let (id, sql, params) = (connection_id.to_owned(), sql.to_owned(), params.to_vec());
     Box::pin(async move {
-      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
-      let st = self.state.lock().map_err(|_| Self::lock_err())?;
-      Self::run_query_with_table(&sql, &params, |table| st.tables.get(&(db.clone(), table.to_owned())))
+      let db = self.connections.read().map_err(|_| Self::lock_err())?.get(connection_id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let parsed = Self::parse_query(sql, params)?;
+      let st = self.state.read().map_err(|_| Self::lock_err())?;
+      Self::execute_parsed_query(parsed, |table| lookup_base_table(&st.tables, &db, table).map(SqlTableView::Base))
     })
   }
   fn execute<'a>(&'a self, connection_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlExecuteResult> {
-    let (id, sql, params) = (connection_id.to_owned(), sql.to_owned(), params.to_vec());
     Box::pin(async move {
-      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
-      let op = Self::parse_execute(&sql, &params)?;
-      let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
+      let db = self.connections.read().map_err(|_| Self::lock_err())?.get(connection_id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let op = Self::parse_execute(sql, params)?;
+      let mut st = self.state.write().map_err(|_| Self::lock_err())?;
       let res = self.apply_op_to_store(&mut *st, &db, &op)?;
       st.version = st.version.wrapping_add(1);
       Ok(res)
     })
   }
   fn begin<'a>(&'a self, connection_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, String> {
-    let id = connection_id.to_owned();
     Box::pin(async move {
-      let db = self.connections.lock().map_err(|_| Self::lock_err())?.get(&id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
-      let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
+      let db = self.connections.read().map_err(|_| Self::lock_err())?.get(connection_id).cloned().ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql connection".into()))?;
+      let mut txs = self.transactions.write().map_err(|_| Self::lock_err())?;
       if txs.len() >= self.limits.max_transactions {
         return Err(Self::limit_err(format!("in-memory sql transaction limit exceeded (max {})", self.limits.max_transactions)));
       }
-      let base_version = self.state.lock().map_err(|_| Self::lock_err())?.version;
+      let base_version = self.state.read().map_err(|_| Self::lock_err())?.version;
       let tx_id = format!("sql-tx-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-      txs.insert(tx_id.clone(), SqlTxState { conn_id: id, db, base_version, overlay: SqlOverlay::default(), ops: Vec::new() });
+      txs.insert(tx_id.clone(), SqlTxState { conn_id: connection_id.to_owned(), db, base_version, overlay: SqlOverlay::default(), ops: Vec::new() });
       Ok(tx_id)
     })
   }
   fn tx_query<'a>(&'a self, tx_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlRowSet> {
-    let (id, sql, params) = (tx_id.to_owned(), sql.to_owned(), params.to_vec());
     Box::pin(async move {
-      let txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
-      let tx = txs.get(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
-      let st = self.state.lock().map_err(|_| Self::lock_err())?;
-      Self::run_query_with_table(&sql, &params, |table| tx.overlay.get(&st.tables, &(tx.db.clone(), table.to_owned())))
+      let parsed = Self::parse_query(sql, params)?;
+      let txs = self.transactions.read().map_err(|_| Self::lock_err())?;
+      let tx = txs.get(tx_id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      let st = self.state.read().map_err(|_| Self::lock_err())?;
+      Self::execute_parsed_query(parsed, |table| tx.overlay.get_view(&st.tables, &tx.db, table))
     })
   }
   fn tx_execute<'a>(&'a self, tx_id: &'a str, sql: &'a str, params: &'a [cordis_package_wasm::SqlValue]) -> cordis_package_wasm::SqlFuture<'a, cordis_package_wasm::SqlExecuteResult> {
-    let (id, sql, params) = (tx_id.to_owned(), sql.to_owned(), params.to_vec());
     Box::pin(async move {
-      let op = Self::parse_execute(&sql, &params)?;
-      let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
-      let tx = txs.get_mut(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      let op = Self::parse_execute(sql, params)?;
+      let mut txs = self.transactions.write().map_err(|_| Self::lock_err())?;
+      let tx = txs.get_mut(tx_id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
       if tx.overlay.op_count >= self.limits.max_tx_ops {
         return Err(Self::limit_err(format!("in-memory sql transaction operation limit exceeded (max {})", self.limits.max_tx_ops)));
       }
-      let st = self.state.lock().map_err(|_| Self::lock_err())?;
+      let st = self.state.read().map_err(|_| Self::lock_err())?;
       let mut overlay_store = SqlOverlayStore { base: &st, overlay: &mut tx.overlay };
       let res = self.apply_op_to_store(&mut overlay_store, &tx.db, &op)?;
       tx.overlay.op_count += 1;
@@ -890,14 +1070,13 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
     })
   }
   fn commit<'a>(&'a self, tx_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
-    let id = tx_id.to_owned();
     Box::pin(async move {
-      let mut txs = self.transactions.lock().map_err(|_| Self::lock_err())?;
-      let tx = txs.get(&id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
-      let mut st = self.state.lock().map_err(|_| Self::lock_err())?;
+      let mut txs = self.transactions.write().map_err(|_| Self::lock_err())?;
+      let tx = txs.get(tx_id).ok_or_else(|| cordis_package_wasm::SqlError::Connection("unknown sql transaction".into()))?;
+      let mut st = self.state.write().map_err(|_| Self::lock_err())?;
       if st.version == tx.base_version {
         let new_total_rows = self.validate_overlay_limits(&st, &tx.overlay)?;
-        let Some(tx) = txs.remove(&id) else { return Ok(()) };
+        let Some(tx) = txs.remove(tx_id) else { return Ok(()) };
         Self::apply_overlay(&mut st, tx.overlay, new_total_rows);
         return Ok(());
       }
@@ -912,15 +1091,14 @@ impl cordis_package_wasm::SqlBackend for InMemorySqlBackend {
         }
       }
       let new_total_rows = self.validate_overlay_limits(&st, &replay)?;
-      txs.remove(&id);
+      txs.remove(tx_id);
       Self::apply_overlay(&mut st, replay, new_total_rows);
       Ok(())
     })
   }
   fn rollback<'a>(&'a self, tx_id: &'a str) -> cordis_package_wasm::SqlFuture<'a, ()> {
-    let id = tx_id.to_owned();
     Box::pin(async move {
-      self.transactions.lock().map_err(|_| Self::lock_err())?.remove(&id);
+      self.transactions.write().map_err(|_| Self::lock_err())?.remove(tx_id);
       Ok(())
     })
   }

@@ -160,6 +160,7 @@ enum Change {
   WasmSig(PathBuf),
   WasmManifest(PathBuf),
   WasmProvenance(PathBuf),
+  WasmTuf(PathBuf),
   Css(PathBuf, Option<Arc<Path>>),
   #[cfg(feature = "template")]
   Template(PathBuf, cordis_fs::WatchEventKind),
@@ -209,6 +210,7 @@ struct Entry {
   sig_digest: Option<Blake3Hash>,
   manifest_digest: Option<Blake3Hash>,
   prov_digest: Option<Blake3Hash>,
+  tuf_digest: Option<Blake3Hash>,
   canon_sidecar_base: Option<Arc<Path>>,
   manifest_dir: Option<PathBuf>,
   dep_paths: Vec<PathBuf>,
@@ -231,6 +233,7 @@ struct Inner {
   config: HmrConfig,
   plugins: Mutex<HashMap<PathBuf, Entry>>,
   dep_to_roots: Mutex<HashMap<PathBuf, HashSet<PathBuf>>>,
+  dir_to_plugins: Mutex<HashMap<PathBuf, HashSet<PathBuf>>>,
   reload_lock: AsyncMutex<()>,
   events_tx: broadcast::Sender<HmrEventEnvelope>,
   next_seq: AtomicU64,
