@@ -40,6 +40,8 @@ mod routing_and_middleware;
 mod scoped_error_hooks;
 #[cfg(not(target_arch = "wasm32"))]
 mod security_and_routing_fixes;
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+mod server_islands;
 #[cfg(not(target_arch = "wasm32"))]
 mod typed_middleware;
 #[cfg(not(target_arch = "wasm32"))]

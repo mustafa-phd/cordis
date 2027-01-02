@@ -188,6 +188,8 @@ pub use runtime::response::{
   AppendHeaders, ContentDisposition, DispositionType, FinalizedBody, Html, HttpResponseData, IntoResponse, IntoResponseParts, Postcard, Redirect, Response, ResponseBatch, ResponseInfo, ResponseParts,
   ResponseRef, ResponseTrailers, Text,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "ssr"))]
+pub use server::server_island_handler;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{
   FallbackHandle, HttpMiddleware, HttpRoute, OnSendHook, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler, typed_middleware,

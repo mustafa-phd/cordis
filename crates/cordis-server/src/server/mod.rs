@@ -103,6 +103,44 @@ pub fn async_middleware<F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync
   Arc::new(move |req, res, next| Box::pin(f(req, res, next)))
 }
 
+/// Builds an [`HttpMiddleware`] that dispatches deferred Server Island requests to `registry`.
+///
+/// Accepts `GET`/`HEAD` (with optional `x-cordis-island-props` header) and `POST` (with encrypted
+/// props in the UTF-8 request body, falling back to `x-cordis-island-props`).
+#[cfg(feature = "ssr")]
+pub fn server_island_handler(registry: cordis_ssr::ServerIslandRegistry) -> HttpMiddleware {
+  let registry = Arc::new(registry);
+  async_handler(move |req, res| {
+    let registry = Arc::clone(&registry);
+    async move {
+      let encrypted_props = match req.method() {
+        "GET" | "HEAD" => req.header(cordis_ssr::SERVER_ISLAND_PROPS_HEADER).map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()),
+        "POST" => {
+          let body = req.text().await?;
+          let trimmed = body.trim();
+          if !trimmed.is_empty() { Some(trimmed.to_owned()) } else { req.header(cordis_ssr::SERVER_ISLAND_PROPS_HEADER).map(|v| v.trim().to_owned()).filter(|s| !s.is_empty()) }
+        }
+        _ => return Err(ServerError::method_not_allowed("Method Not Allowed").with_header("allow", "GET, HEAD, POST")),
+      };
+      let name = req.param("name").unwrap_or_default();
+      if !cordis_ssr::is_valid_server_island_name(name) || !registry.contains(name) {
+        return Err(ServerError::not_found("Not Found"));
+      }
+      match registry.render(name, encrypted_props.as_deref()).await {
+        Ok(island) => {
+          let opts = cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled).with_response_meta(island.meta);
+          res.set_html_with_options(island.html, &opts);
+          Ok(())
+        }
+        Err(cordis_ssr::SsrError::Codec(_)) => Err(ServerError::bad_request("Bad Request")),
+        Err(cordis_ssr::SsrError::Limit(_)) => Err(ServerError::payload_too_large("Payload Too Large")),
+        Err(cordis_ssr::SsrError::Timeout(_)) => Err(ServerError::gateway_timeout("Gateway Timeout")),
+        Err(err) => Err(ServerError::internal(err.to_string())),
+      }
+    }
+  })
+}
+
 macro_rules! impl_route_methods {
   (server) => { impl_route_methods!(@emit (ctx: &Context,) (ctx,) register_route register_route_with_hooks fallback); };
   (group) => { impl_route_methods!(@emit () () register_http register_http_with_hooks fallback); };
@@ -133,6 +171,16 @@ macro_rules! impl_route_methods {
       get/get_async/get_handler=>"GET", post/post_async/post_handler=>"POST", put/put_async/put_handler=>"PUT", patch/patch_async/patch_handler=>"PATCH",
       delete/delete_async/delete_handler=>"DELETE", head/head_async/head_handler=>"HEAD", options/options_async/options_handler=>"OPTIONS", all/all_async/all_handler=>"ALL"
     );
+    #[cfg(feature = "ssr")]
+    pub fn mount_server_islands(&self, $($ca: $ct,)? registry: cordis_ssr::ServerIslandRegistry) -> RouteRes {
+      self.mount_server_islands_at($($cp,)? cordis_ssr::DEFAULT_SERVER_ISLAND_BASE_PATH, registry)
+    }
+    #[cfg(feature = "ssr")]
+    pub fn mount_server_islands_at(&self, $($ca: $ct,)? base_path: impl AsRef<str>, registry: cordis_ssr::ServerIslandRegistry) -> RouteRes {
+      let norm = RoutePath::new(base_path.as_ref());
+      let pattern = if norm.as_str() == "/" { "/:name".to_owned() } else { format!("{}/:name", norm.as_str()) };
+      self.$reg($($cp,)? "ALL", pattern, crate::server::server_island_handler(registry), RouteOptions::new())
+    }
     pub fn register_wasm_route(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: WasmPluginHandler, o: RouteOptions) -> RouteRes {
       self.register_typed_wasm_route($($cp,)? m, p, Arc::new(move |env| {
         let h = Arc::clone(&h);
