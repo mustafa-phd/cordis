@@ -2006,10 +2006,14 @@ fn merkle_inclusion_proofs_cover_single_pow2_non_pow2_eviction_and_tampering() {
   assert_eq!((extra.verify_inclusion(&leaf, &root), short.verify_inclusion(&leaf, &root)), (Err(IntegrityError::VerificationFailed), Err(IntegrityError::VerificationFailed)));
 
   let mut bounded = IntegrityLedger::with_max_entries(4);
-  let mut tiled = IntegrityLedger::with_memory_tile_store(LedgerLimits { max_entries: 4, ..LedgerLimits::default() });
+  #[cfg(not(target_arch = "wasm32"))]
+  let tile_dir = crate::common_temp_dir::TempDir::new("integrity-merkle-tiled");
+  #[cfg(not(target_arch = "wasm32"))]
+  let mut tiled = IntegrityLedger::with_tile_store(LedgerLimits { max_entries: 4, ..LedgerLimits::default() }, std::sync::Arc::new(cordis_integrity::PosixTileStore::new(tile_dir.path()).unwrap()));
   let mut hashes = Vec::new();
   for i in 0..11u64 {
     let eh = bounded.append(format!("b-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash;
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(eh, tiled.append(format!("b-{i}"), blake3_hash(&i.to_le_bytes())).unwrap().entry_hash);
     hashes.push(eh);
   }
@@ -2018,11 +2022,14 @@ fn merkle_inclusion_proofs_cover_single_pow2_non_pow2_eviction_and_tampering() {
   for seq in 7..11u64 {
     assert!(bounded.merkle_inclusion_proof(seq).unwrap().verify_inclusion(&hashes[seq as usize], &bounded.merkle_root()).is_ok());
   }
-  for seq in 0..11u64 {
-    assert!(tiled.merkle_inclusion_proof(seq).unwrap().verify_inclusion(&hashes[seq as usize], &tiled.merkle_root()).is_ok());
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    for seq in 0..11u64 {
+      assert!(tiled.merkle_inclusion_proof(seq).unwrap().verify_inclusion(&hashes[seq as usize], &tiled.merkle_root()).is_ok());
+    }
+    let untiled = IntegrityLedger::from_postcard_verified(&tiled.to_postcard().unwrap()).unwrap();
+    assert!(matches!(untiled.merkle_inclusion_proof(6), Err(IntegrityError::SequenceMismatch { .. })));
   }
-  let untiled = IntegrityLedger::from_postcard_verified(&tiled.to_postcard().unwrap()).unwrap();
-  assert!(matches!(untiled.merkle_inclusion_proof(6), Err(IntegrityError::SequenceMismatch { .. })));
 
   let mut frontier = MerkleFrontier::new();
   assert!(frontier.is_empty());

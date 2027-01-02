@@ -236,9 +236,6 @@ impl IntegrityLedger {
   pub fn with_limits(limits: LedgerLimits) -> Self {
     Self::with_limits_and_tiles(limits, LedgerTileStore::default())
   }
-  pub fn with_memory_tile_store(limits: LedgerLimits) -> Self {
-    Self::with_limits_and_tiles(limits, LedgerTileStore::memory())
-  }
   pub fn with_tile_store(limits: LedgerLimits, store: Arc<dyn MerkleTileStore>) -> Self {
     Self::with_limits_and_tiles(limits, LedgerTileStore::external(store))
   }

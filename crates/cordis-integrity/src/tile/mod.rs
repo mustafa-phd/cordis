@@ -1,15 +1,20 @@
-//! C2SP `tlog-tiles` height-8 Merkle tile storage (`MemoryTileStore` and `PosixTileStore`).
+//! C2SP `tlog-tiles` height-8 Merkle tile storage (`PosixTileStore`).
 
 use super::ledger::{DEFAULT_LEDGER_MAX_KIND_BYTES, LedgerEntry};
-use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, StackOrVecBuf, StackOrVecFlavor, decode_postcard_with_limits, encode_postcard_bounded, postcard_varint_len};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::codec::postcard_varint_len;
+use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, StackOrVecBuf, StackOrVecFlavor, decode_postcard_with_limits, encode_postcard_bounded};
 use crate::error::{IntegrityError, check_bounded_str, check_digest, check_limit, de_bounded_seq, map_decode_err, map_encode_bounded_err, ser_err};
 use crate::fxhash::FxHashMap;
 use crate::hash::{BLAKE3_HASH_LEN, Blake3Hash, Blake3Hasher};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::inline_map::InlineMap;
 use crate::merkle::{MerkleConsistencyProof, MerkleInclusionProof, largest_power_of_two_less_than, merkle_empty_root, merkle_leaf_hash, merkle_node_hash};
 use serde::Deserialize;
 use std::fmt::Write as _;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::PoisonError;
 
 pub const TILE_HEIGHT: u8 = 8;
 pub const TILE_WIDTH: usize = 1 << TILE_HEIGHT;
@@ -48,6 +53,7 @@ fn fold_hash_prefix_digest(mut acc: Blake3Hash, hashes: &[Blake3Hash]) -> Blake3
   acc
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fold_data_prefix_digest(mut acc: Blake3Hash, entries: &[LedgerEntry]) -> Blake3Hash {
   for e in entries {
     acc = advance_data_prefix_digest(acc, e);
@@ -84,12 +90,14 @@ fn validate_tile_prefix(prefix: &str) -> Result<&str, IntegrityError> {
   let invalid = prefix.starts_with('/') || (!trimmed.is_empty() && (trimmed.bytes().any(|b| matches!(b, b'\\' | b':' | 0)) || trimmed.split('/').any(|s| s.is_empty() || s == "." || s == "..")));
   (!invalid).then_some(trimmed).ok_or_else(|| IntegrityError::Serialization(format!("invalid tile path prefix: {prefix:?}")))
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn parse_3_digits(b: &[u8]) -> Option<u64> {
   let [d0, d1, d2] = *b else { return None };
   let (a, b, c) = (d0.wrapping_sub(b'0'), d1.wrapping_sub(b'0'), d2.wrapping_sub(b'0'));
   (a <= 9 && b <= 9 && c <= 9).then(|| u64::from(a) * 100 + u64::from(b) * 10 + u64::from(c))
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 fn parse_partial_width_bytes(bytes: &[u8]) -> Option<usize> {
   let (&first, rest) = bytes.split_first()?;
@@ -138,6 +146,7 @@ fn check_data_tile_kinds(entries: &[LedgerEntry]) -> Result<(), IntegrityError> 
   validate_tile_width(entries.len())?;
   entries.iter().try_for_each(|e| check_bounded_str(e.kind.len(), DEFAULT_LEDGER_MAX_KIND_BYTES, "ledger entry kind bytes", None))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn check_data_tile_limits(entries: &[LedgerEntry]) -> Result<usize, IntegrityError> {
   check_data_tile_kinds(entries)?;
   let encoded_len = postcard::serialize_with_flavor(entries, postcard::ser_flavors::Size::default()).map_err(ser_err)?;
@@ -218,6 +227,7 @@ fn update_internal_tree_on_push(hashes: &[Blake3Hash], internal: &mut Vec<Blake3
   }
 }
 /// Computes the RFC 9162 Merkle root of a non-empty power-of-two slice (`1..=256` hashes).
+#[cfg(not(target_arch = "wasm32"))]
 fn merkle_complete_root(hashes: &[Blake3Hash]) -> Blake3Hash {
   let true = hashes.len() > 2 else { return if hashes.len() == 1 { hashes[0] } else { merkle_node_hash(&hashes[0], &hashes[1]) } };
   let (mut buf, mut n) = ([Blake3Hash::ZERO; TILE_WIDTH / 2], hashes.len() / 2);
@@ -401,10 +411,12 @@ impl<S: MerkleTileStore + ?Sized> MerkleTileStore for Arc<S> {
     (**self).append_tiles_with_data(batch, data_tile)
   }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn check_append_item<T: PartialEq>(prior: usize, items: &[T], trailing: &T, kind: &'static str, msg: &'static str) -> Result<(), IntegrityError> {
   (prior.checked_add(1) == Some(items.len())).then_some(()).ok_or(IntegrityError::InvalidLength { kind, expected: prior.saturating_add(1), actual: items.len() })?;
   (items[prior] == *trailing).then_some(()).ok_or_else(|| IntegrityError::Serialization(msg.into()))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_append_inputs(batch: &[TileAppend<'_>], data_tile: Option<DataTileAppend<'_>>) -> Result<(), IntegrityError> {
   for t in batch {
     validate_tile_coords(t.level, t.hashes.len())?;
@@ -416,6 +428,7 @@ fn validate_append_inputs(batch: &[TileAppend<'_>], data_tile: Option<DataTileAp
   }
   Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn tile_prefix_mismatch_err(path: String, is_full: bool, is_data: bool) -> IntegrityError {
   let message = match (is_full, is_data) {
     (true, false) => "cannot overwrite immutable full Merkle tile with differing content",
@@ -425,16 +438,20 @@ fn tile_prefix_mismatch_err(path: String, is_full: bool, is_data: bool) -> Integ
   };
   IntegrityError::Io { path, message: message.into() }
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn check_prefix_compatible<T: PartialEq>(existing: &[T], incoming: &[T], path: Result<String, IntegrityError>, is_data: bool) -> Result<(), IntegrityError> {
   let cmp = existing.len().min(incoming.len());
   (existing[..cmp] == incoming[..cmp]).then_some(()).ok_or_else(|| tile_prefix_mismatch_err(path.unwrap_or_default(), existing.len() == TILE_WIDTH, is_data))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn check_tile_prefix_compatible(level: u8, index: u64, existing: &[Blake3Hash], incoming: &[Blake3Hash]) -> Result<(), IntegrityError> {
   check_prefix_compatible(existing, incoming, format_tile_path("", level, index, incoming.len()), false)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn check_data_prefix_compatible(index: u64, existing: &[LedgerEntry], incoming: &[LedgerEntry]) -> Result<(), IntegrityError> {
   check_prefix_compatible(existing, incoming, format_data_tile_path("", index, incoming.len()), true)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>, IntegrityError> {
   if batch.len() <= 1 {
     batch.first().map_or(Ok(()), |t| validate_tile_coords(t.level, t.hashes.len()))?;
@@ -453,7 +470,9 @@ fn coalesce_tile_batch<'a>(batch: &[TileWrite<'a>]) -> Result<Vec<TileWrite<'a>>
   }
   Ok(out)
 }
+#[cfg(not(target_arch = "wasm32"))]
 type CoalescedDataTile<'a> = (u64, &'a [LedgerEntry], usize);
+#[cfg(not(target_arch = "wasm32"))]
 fn coalesce_data_batch<'a>(data_tiles: &[(u64, &'a [LedgerEntry])]) -> Result<Vec<CoalescedDataTile<'a>>, IntegrityError> {
   let (mut out, mut seen) = (Vec::<CoalescedDataTile<'a>>::with_capacity(data_tiles.len()), InlineMap::<u64, usize, 16>::new());
   for &(index, entries) in data_tiles {
@@ -472,17 +491,9 @@ fn coalesce_data_batch<'a>(data_tiles: &[(u64, &'a [LedgerEntry])]) -> Result<Ve
   Ok(out)
 }
 mod ledger_store;
-mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 mod posix;
-mod reader;
 pub(in crate::transparency) use ledger_store::{LedgerTileStore, ProofTileCache, build_consistency_subproof_with, build_inclusion_path_with};
 pub use ledger_store::{tile_consistency_proof, tile_inclusion_proof, tile_merkle_root};
-use memory::MemoryLevels;
-pub use memory::MemoryTileStore;
 #[cfg(not(target_arch = "wasm32"))]
 pub use posix::PosixTileStore;
-pub use reader::{
-  CheckpointProvider, TILE_CHECKPOINT_CONTENT_TYPE, TILE_IMMUTABLE_CACHE_CONTROL, TILE_NO_CACHE_CONTROL, TILE_OCTET_STREAM_CONTENT_TYPE, TileReadResponse, TileRequest, TlogTileReader,
-  parse_tile_index, parse_tile_path,
-};

@@ -21,8 +21,6 @@ mod ssrf;
 #[cfg(feature = "hash")]
 mod symmetric_key;
 #[cfg(feature = "ledger")]
-mod tile_reader;
-#[cfg(feature = "ledger")]
 mod tile_store;
 #[cfg(feature = "pqc")]
 mod tuf_metadata;
