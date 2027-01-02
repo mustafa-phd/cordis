@@ -1,9 +1,8 @@
 use super::{
   InternalServiceEvent, InternalServicePayload, ServiceChangePayload, ServiceEvent, ServiceVisibility, ValueCheckFn,
-  registry::{
-    BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, OldTypedSlot, OverrideMode, RemovedTypedSlot, SVC_SHARDS, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, TypedEntry,
-    empty_hop_checks, prune_realm_map, weak_alive,
-  },
+  binding::{BindingChain, CopyInlineVec, HopChecks, MAX_ALIAS_HOPS, ServiceBinding, SlotData, SlotEntry, empty_hop_checks, prune_realm_map, weak_alive},
+  registry::ServiceRegistryInner,
+  tls::{NamedShard, OldTypedSlot, OverrideMode, RemovedTypedSlot, SVC_SHARDS, TypedEntry},
 };
 use crate::{
   context::Context,
@@ -92,8 +91,8 @@ impl ServiceRegistryInner {
     (Some(old_map), None, old_single)
   }
   pub(super) fn write_slot(
-    &self, shard_idx: usize, cur: &super::registry::NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>,
-  ) -> (Option<Arc<super::registry::NamedShard>>, Option<Arc<SlotEntry>>, Option<OldTypedSlot>) {
+    &self, shard_idx: usize, cur: &NamedShard, name: &Arc<str>, realm: RealmId, typed_key: Option<TypeId>, entry: Arc<SlotEntry>,
+  ) -> (Option<Arc<NamedShard>>, Option<Arc<SlotEntry>>, Option<OldTypedSlot>) {
     let old_typed = typed_key.and_then(|tid| match &entry.data {
       SlotData::Eager(val) => Some(self.set_type_slot(shard_idx, tid, realm, Arc::new(TypedEntry::from_slot(tid, realm, &entry, Arc::clone(val))))),
       _ => None,

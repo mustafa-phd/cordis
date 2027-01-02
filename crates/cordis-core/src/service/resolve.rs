@@ -1,10 +1,12 @@
 use super::{
   CombinedLease, Scoped, Service, ServiceVisibility, ValueCheckFn,
+  binding::{BindingChain, HopChecks, ServiceBinding, SlotData, SlotEntry, binding_visible_to, empty_hop_checks, entry_visible_to, provider_visible_to},
   init::{AsyncFactoryFn, LazyFactoryFn, LazySlot},
-  registry::{
-    BindingChain, HopChecks, MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK,
-    SVC_TLS_SETS, SVC_TLS_SKIP_ADM, ServiceBinding, ServiceRegistryInner, SlotData, SlotEntry, SlotLookup, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, binding_visible_to, empty_hop_checks,
-    entry_visible_to, provider_visible_to, svc_tls_set,
+  overrides::OverrideEntry,
+  registry::ServiceRegistryInner,
+  tls::{
+    MakeLeaseFn, NamedSlotLookup, OverrideMode, PreparedSlotLookup, SVC_SHARDS, SVC_TLS_ANCESTOR_ADM, SVC_TLS_CACHE, SVC_TLS_COMBINED, SVC_TLS_DROP_GEN, SVC_TLS_FAST_WEAK, SVC_TLS_SETS,
+    SVC_TLS_SKIP_ADM, SlotLookup, SvcTlsCache, SvcTlsCold, SvcTlsHot, TlsCacheMeta, TypedEntry, svc_tls_set,
   },
   typed_check_if_match,
 };
@@ -117,7 +119,7 @@ impl ServiceRegistryInner {
   }
   #[cold]
   #[inline(never)]
-  fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64, extra_check: Option<ValueCheckFn>) -> Option<Result<super::registry::OverrideEntry, CoreError>> {
+  fn lookup_override_checked(&self, ctx: &Context, name: &str, name_hash: u64, extra_check: Option<ValueCheckFn>) -> Option<Result<OverrideEntry, CoreError>> {
     let realm = ctx.realm_id(name);
     let si = self.shard_idx(name_hash, realm);
     if !self.has_shard_overrides(si) {
@@ -518,7 +520,7 @@ impl ServiceRegistryInner {
           let always_vis = e.provider_is_root || (e.visibility == ServiceVisibility::Public && e.provider.is_derived_root() && e.provider.is_ready()) || e.provider.is_ancestor_of(ctx.fiber());
           let fast_lease = (always_vis && e.check.is_none() && self.by_type[si].ver.load(Ordering::Acquire) == ver && !self.has_shard_overrides(si))
             .then(|| {
-              let shard = SVC_TLS_CACHE.try_with(super::registry::SvcTlsCache::lease_shard).unwrap_or(0);
+              let shard = SVC_TLS_CACHE.try_with(SvcTlsCache::lease_shard).unwrap_or(0);
               let skip_adm = l.tls_meta.adm_ancestor.is_none() && (ctx.inner.is_root_fiber || ctx.inner.is_derived_root || ctx.ptr_eq(&e.provider_ctx));
               l.make_lease.and_then(|mk| mk(e, shard, ctx)).map(|(weak, combined)| FastLeaseEntry { shard_ver: ver, weak, combined, skip_adm })
             })
