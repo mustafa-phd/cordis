@@ -132,9 +132,11 @@ pub(super) async fn run_with_opt_timeout<T>(timeout: Option<Duration>, fut: impl
     None => Some(fut.await),
   }
 }
+pub(super) async fn run_with_timeout_err<T>(timeout: Option<Duration>, label: &'static str, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+  run_with_opt_timeout(timeout, fut).await.ok_or_else(|| format!("{label} timed out after {}ms", timeout.map_or(0, |d| d.as_millis())))
+}
 async fn run_wasi_kv_write<T: Send + 'static>(kv: KvStore, timeout: Option<Duration>, label: &'static str, op: impl FnOnce(KvStore) -> Result<T, String> + Send + 'static) -> Result<T, KvErr> {
-  let res = run_with_opt_timeout(timeout, kv.run_blocking_write(op)).await.ok_or_else(|| KvErr::Other(format!("{label} timed out after {}ms", timeout.map_or(0, |d| d.as_millis()))))?;
-  res.map_err(KvErr::Other)
+  run_with_timeout_err(timeout, label, kv.run_blocking_write(op)).await.and_then(|res| res).map_err(KvErr::Other)
 }
 type KvKeyPage = (Vec<String>, Option<String>);
 type ReservedKvValue = (Option<Vec<u8>>, HostHeapReservation);

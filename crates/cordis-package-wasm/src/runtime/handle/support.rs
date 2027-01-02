@@ -26,10 +26,17 @@ pub(in crate::runtime) enum PluginPre {
   WasiCliCommand(wasmtime_wasi::p2::bindings::CommandPre<WasmStoreState>),
   Composed {
     deps: Vec<wasmtime::component::InstancePre<WasmStoreState>>,
+    dep_indices: Vec<usize>,
     root: Box<PluginPre>,
   },
 }
 impl PluginPre {
+  pub(in crate::runtime) fn composed_dep_indices(&self) -> &[usize] {
+    match self {
+      Self::Composed { dep_indices, .. } => dep_indices,
+      _ => &[],
+    }
+  }
   pub(in crate::runtime) fn world(&self) -> WasmComponentWorld {
     match self {
       Self::CordisPlugin(_) => WasmComponentWorld::CordisPlugin,
@@ -49,10 +56,13 @@ impl PluginPre {
       #[cfg(feature = "wasi-cloud")]
       Self::WasiMessagingHandler(pre) => Ok(LiveBindings::WasiMessagingHandler(pre.instantiate_async(store).await?)),
       Self::WasiCliCommand(pre) => Ok(LiveBindings::WasiCliCommand(pre.instantiate_async(store).await?)),
-      Self::Composed { deps, root } => {
+      Self::Composed { deps, root, .. } => {
         store.data_mut().dep_instances.clear();
-        for dep_pre in deps {
-          let inst = dep_pre.instantiate_async(&mut *store).await?;
+        for (slot, dep_pre) in deps.iter().enumerate() {
+          let scope_token = store.data_mut().enter_dep_scope(slot)?;
+          let inst_res = dep_pre.instantiate_async(&mut *store).await;
+          store.data_mut().exit_dep_scope(scope_token);
+          let inst = inst_res?;
           store.data_mut().dep_instances.push(inst);
         }
         Box::pin(root.instantiate_async(store)).await
@@ -114,6 +124,9 @@ pub(in crate::runtime) struct VerifiedDependencyMeta {
   pub(in crate::runtime) provenance_signer_key_id: Option<Blake3Hash>,
   pub(in crate::runtime) provenance_finished_on_unix_secs: Option<u64>,
   pub(in crate::runtime) verified_provenance_policy: Option<Arc<crate::signature::SlsaProvenancePolicy>>,
+  pub(in crate::runtime) capabilities: Option<crate::runtime::WasmCapabilitySet>,
+  pub(in crate::runtime) fs_root: Option<String>,
+  pub(in crate::runtime) wasi_policy: Option<crate::manifest::WasmWasiPolicy>,
 }
 #[derive(Clone)]
 pub struct CompiledWasmPlugin {

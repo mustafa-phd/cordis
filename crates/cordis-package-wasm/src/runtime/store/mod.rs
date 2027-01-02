@@ -51,6 +51,152 @@ use wasmtime_wasi::{
   p2::pipe::{AsyncWriteStream, SinkOutputStream},
   sockets::SocketAddrUse,
 };
+struct WasiScopeBuilt {
+  wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_dns_policy: Arc<WasiDnsPolicy>,
+  has_bind_addrs: bool,
+  allow_outbound_tcp: bool,
+  allow_outbound_udp: bool,
+  allow_monotonic_clock: bool,
+  allow_random: bool,
+  stdout_stream: BoundedStdioStream,
+  stderr_stream: BoundedStdioStream,
+}
+
+fn build_wasi_scope(
+  compiled: &CompiledWasiPolicy, limits: &crate::limits::WasmResourceLimits, capabilities: &crate::runtime::WasmCapabilitySet, capability_source: CapabilitySource, plugin_name: &str,
+  wasi_overrides: Option<super::handle::WasiCommandInput>, shared_stdio: Option<(BoundedStdioStream, BoundedStdioStream)>,
+) -> Result<WasiScopeBuilt, WasmHostError> {
+  let wp = &compiled.policy;
+  let (max_buf, max_line) = (compiled.max_stdio_buffer_bytes, compiled.max_stdio_line_bytes);
+  let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
+  let (stdout_stream, stderr_stream) = if let Some((out, err)) = shared_stdio {
+    if compiled.allow_stdout {
+      wb.stdout(out.clone());
+    }
+    if compiled.allow_stderr {
+      wb.stderr(err.clone());
+    }
+    (out, err)
+  } else {
+    let mut make_stdio = |allow: bool, attach: fn(&mut wasmtime_wasi::WasiCtxBuilder, BoundedStdioStream) -> &mut wasmtime_wasi::WasiCtxBuilder| {
+      if !allow {
+        return BoundedStdioStream::disabled();
+      }
+      let s = BoundedStdioStream::new(max_line, max_buf);
+      attach(&mut wb, s.clone());
+      s
+    };
+    (make_stdio(compiled.allow_stdout, |b, s| b.stdout(s)), make_stdio(compiled.allow_stderr, |b, s| b.stderr(s)))
+  };
+  let (ov_stdin, ov_args, ov_env) = match wasi_overrides {
+    Some(o) => (o.stdin, o.args, o.env),
+    None => (None, None, None),
+  };
+  if let Some(stdin_bytes) = ov_stdin {
+    wb.stdin(wasmtime_wasi::p2::pipe::MemoryInputPipe::new(stdin_bytes));
+  }
+  let effective_args = ov_args.as_deref().unwrap_or(&wp.args);
+  if !effective_args.is_empty() {
+    wb.args(effective_args);
+  }
+  let mut merged_env;
+  let effective_env = if let Some(ov_env) = ov_env {
+    merged_env = wp.env.clone();
+    merged_env.extend(ov_env);
+    &merged_env
+  } else {
+    &wp.env
+  };
+  if !effective_env.is_empty() {
+    let allowed_env = capabilities.allowed_env();
+    for k in effective_env.keys() {
+      if !allowed_env.contains(k.as_str()) {
+        return Err(WasmHostError::CapabilityDenied(crate::runtime::capability::format_capability_denial_with_source(Some(plugin_name), "env key", k, "allowed_env", capability_source)));
+      }
+    }
+    let env: Vec<(&str, &str)> = effective_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    wb.envs(&env);
+  }
+  if !wp.allow_wall_clock {
+    wb.wall_clock(DeniedWallClock);
+  }
+  if !wp.allow_monotonic_clock {
+    wb.monotonic_clock(DeniedMonotonicClock);
+  }
+  wb.max_random_size(limits.max_payload_bytes as u64);
+  if !wp.allow_random {
+    wb.secure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random_seed(0);
+  } else if let Some(seed) = wp.deterministic_random_seed {
+    let mut sec_in = [0u8; 16];
+    sec_in[..8].copy_from_slice(b"wasi-sec");
+    sec_in[8..].copy_from_slice(&seed.to_le_bytes());
+    let sec_hash = cordis_integrity::blake3_hash(&sec_in);
+    let mut insec_in = [0u8; 16];
+    insec_in[..8].copy_from_slice(b"wasi-ins");
+    insec_in[8..].copy_from_slice(&seed.to_le_bytes());
+    let insec_hash = cordis_integrity::blake3_hash(&insec_in);
+    let seed_128 = u128::from_le_bytes(insec_hash.as_bytes()[..16].try_into().unwrap_or([0u8; 16]));
+    wb.secure_random(wasmtime_wasi::random::Deterministic::new(sec_hash.as_bytes().to_vec()))
+      .insecure_random(wasmtime_wasi::random::Deterministic::new(insec_hash.as_bytes().to_vec()))
+      .insecure_random_seed(seed_128);
+  }
+  for mount in &wp.preopened_dirs {
+    let pinned_dir = crate::safe_open::open_dir_nofollow(std::path::Path::new(&mount.host_path))
+      .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open WASI preopened host directory {:?}: {e}", mount.host_path)))?;
+    let perms = match mount.mode {
+      WasmWasiPreopenMode::ReadOnly => FsPerms::ReadOnly,
+      WasmWasiPreopenMode::ReadWrite => FsPerms::ReadWrite,
+    };
+    #[cfg(target_os = "linux")]
+    let preopen_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pinned_dir)));
+    #[cfg(not(target_os = "linux"))]
+    let preopen_path = std::path::Path::new(&mount.host_path);
+    wb.preopened_dir(&preopen_path, &mount.guest_path, perms)
+      .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
+    drop(pinned_dir);
+  }
+  wb.allow_tcp(wp.allow_tcp).allow_udp(wp.allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
+  let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = if let Some(sp) = &compiled.socket_policy {
+    let sp_check = Arc::clone(sp);
+    wb.socket_addr_check(move |addr, reason| Box::pin(std::future::ready(sp_check.check(addr, reason))));
+    (sp.has_bind_addrs, sp.allow_outbound_tcp, sp.allow_outbound_udp)
+  } else {
+    wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
+    (false, false, false)
+  };
+  Ok(WasiScopeBuilt {
+    wasi_ctx: wb.build(),
+    wasi_dns_policy: Arc::clone(&compiled.dns_policy),
+    has_bind_addrs,
+    allow_outbound_tcp,
+    allow_outbound_udp,
+    allow_monotonic_clock: wp.allow_monotonic_clock,
+    allow_random: wp.allow_random,
+    stdout_stream,
+    stderr_stream,
+  })
+}
+
+pub(super) struct DepCapabilityScope {
+  wasi_ctx: wasmtime_wasi::WasiCtx,
+  wasi_dns_policy: Arc<WasiDnsPolicy>,
+  has_bind_addrs: bool,
+  allow_outbound_tcp: bool,
+  allow_outbound_udp: bool,
+  allow_monotonic_clock: bool,
+  allow_random: bool,
+  inject: Inject,
+  caller_context: Arc<WasmRpcCallerContext>,
+  service_cache: FxHashMap<String, Arc<WasmRpcService>>,
+}
+
+pub(super) struct DepScopeToken {
+  slot: usize,
+  prev_slot: Option<usize>,
+  saved: Option<DepCapabilityScope>,
+}
+
 pub struct WasmStoreState {
   pub(super) limits: TrackingStoreLimits,
   wasi_ctx: wasmtime_wasi::WasiCtx,
@@ -64,6 +210,8 @@ pub struct WasmStoreState {
   pub(super) confined_clock_pollable_parents: [Option<u32>; 2],
   pub(super) wasi_transient_resources: WasiTransientResourceTracker,
   pub(super) dep_instances: Vec<wasmtime::component::Instance>,
+  dep_scopes: Vec<Option<DepCapabilityScope>>,
+  active_dep_slot: Option<usize>,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   pub(super) host_heap_budget: HostHeapBudget,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
@@ -160,125 +308,79 @@ impl WasmStoreState {
   }
   pub(super) fn new(spec: &super::engine::ComponentSpec, inst: StoreInstanceContext) -> Result<Self, WasmHostError> {
     let (compiled, limits, slot_id) = (&spec.wasi_policy, &spec.limits, inst.resources.alloc_slot_id());
-    let wp = &compiled.policy;
     let (max_buf, max_line, stdio_enabled) = (compiled.max_stdio_buffer_bytes, compiled.max_stdio_line_bytes, compiled.stdio_enabled);
-    let mut wb = wasmtime_wasi::WasiCtxBuilder::new();
-    let mut make_stdio = |allow: bool, attach: fn(&mut wasmtime_wasi::WasiCtxBuilder, BoundedStdioStream) -> &mut wasmtime_wasi::WasiCtxBuilder| {
-      if !allow {
-        return BoundedStdioStream::disabled();
-      }
-      let s = BoundedStdioStream::new(max_line, max_buf);
-      attach(&mut wb, s.clone());
-      s
-    };
-    let (stdout_stream, stderr_stream) = (make_stdio(compiled.allow_stdout, |b, s| b.stdout(s)), make_stdio(compiled.allow_stderr, |b, s| b.stderr(s)));
-    let (ov_stdin, ov_args, ov_env) = match inst.wasi_overrides {
-      Some(o) => (o.stdin, o.args, o.env),
-      None => (None, None, None),
-    };
-    if let Some(stdin_bytes) = ov_stdin {
-      wb.stdin(wasmtime_wasi::p2::pipe::MemoryInputPipe::new(stdin_bytes));
-    }
-    let effective_args = ov_args.as_deref().unwrap_or(&wp.args);
-    if !effective_args.is_empty() {
-      wb.args(effective_args);
-    }
-    let mut merged_env;
-    let effective_env = if let Some(ov_env) = ov_env {
-      merged_env = wp.env.clone();
-      merged_env.extend(ov_env);
-      &merged_env
-    } else {
-      &wp.env
-    };
-    if !effective_env.is_empty() {
-      let allowed_env = spec.capabilities.allowed_env();
-      for k in effective_env.keys() {
-        if !allowed_env.contains(k.as_str()) {
-          return Err(WasmHostError::CapabilityDenied(crate::runtime::capability::format_capability_denial_with_source(Some(&spec.plugin_name), "env key", k, "allowed_env", spec.capability_source)));
-        }
-      }
-      let env: Vec<(&str, &str)> = effective_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-      wb.envs(&env);
-    }
-    if !wp.allow_wall_clock {
-      wb.wall_clock(DeniedWallClock);
-    }
-    if !wp.allow_monotonic_clock {
-      wb.monotonic_clock(DeniedMonotonicClock);
-    }
-    wb.max_random_size(limits.max_payload_bytes as u64);
-    if !wp.allow_random {
-      wb.secure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random(wasmtime_wasi::random::Deterministic::new(vec![0u8; 32])).insecure_random_seed(0);
-    } else if let Some(seed) = wp.deterministic_random_seed {
-      let mut sec_in = [0u8; 16];
-      sec_in[..8].copy_from_slice(b"wasi-sec");
-      sec_in[8..].copy_from_slice(&seed.to_le_bytes());
-      let sec_hash = cordis_integrity::blake3_hash(&sec_in);
-      let mut insec_in = [0u8; 16];
-      insec_in[..8].copy_from_slice(b"wasi-ins");
-      insec_in[8..].copy_from_slice(&seed.to_le_bytes());
-      let insec_hash = cordis_integrity::blake3_hash(&insec_in);
-      let seed_128 = u128::from_le_bytes(insec_hash.as_bytes()[..16].try_into().unwrap_or([0u8; 16]));
-      wb.secure_random(wasmtime_wasi::random::Deterministic::new(sec_hash.as_bytes().to_vec()))
-        .insecure_random(wasmtime_wasi::random::Deterministic::new(insec_hash.as_bytes().to_vec()))
-        .insecure_random_seed(seed_128);
-    }
-    for mount in &wp.preopened_dirs {
-      let pinned_dir = crate::safe_open::open_dir_nofollow(std::path::Path::new(&mount.host_path))
-        .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open WASI preopened host directory {:?}: {e}", mount.host_path)))?;
-      let perms = match mount.mode {
-        WasmWasiPreopenMode::ReadOnly => FsPerms::ReadOnly,
-        WasmWasiPreopenMode::ReadWrite => FsPerms::ReadWrite,
-      };
-      #[cfg(target_os = "linux")]
-      let preopen_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pinned_dir)));
-      #[cfg(not(target_os = "linux"))]
-      let preopen_path = std::path::Path::new(&mount.host_path);
-      wb.preopened_dir(&preopen_path, &mount.guest_path, perms)
-        .map_err(|e| WasmHostError::CapabilityDenied(format!("failed to configure WASI preopened directory {:?} -> {:?}: {e}", mount.host_path, mount.guest_path)))?;
-      drop(pinned_dir);
-    }
-    wb.allow_tcp(wp.allow_tcp).allow_udp(wp.allow_udp).allow_ip_name_lookup(wp.allow_ip_name_lookup);
-    let (has_bind_addrs, allow_outbound_tcp, allow_outbound_udp) = if let Some(sp) = &compiled.socket_policy {
-      let sp_check = Arc::clone(sp);
-      wb.socket_addr_check(move |addr, reason| Box::pin(std::future::ready(sp_check.check(addr, reason))));
-      (sp.has_bind_addrs, sp.allow_outbound_tcp, sp.allow_outbound_udp)
-    } else {
-      wb.socket_addr_check(|_, _| Box::pin(std::future::ready(false)));
-      (false, false, false)
-    };
-    let wasi_dns_policy = Arc::clone(&compiled.dns_policy);
+    let root_wasi = build_wasi_scope(compiled, limits, &spec.capabilities, spec.capability_source, &spec.plugin_name, inst.wasi_overrides, None)?;
     let mut wasi_table = wasmtime_wasi::ResourceTable::new();
     wasi_table.set_max_capacity(limits.max_wasi_resources.max(1));
+    let call_flags = Arc::new(AtomicU16::new(0));
     let caller_context = Arc::new(WasmRpcCallerContext {
       owner_id: Some(inst.ctx.fiber().id()),
       plugin_name: Some(Arc::clone(&spec.plugin_name)),
       ctx: Some(inst.ctx.clone()),
-      plugin_handle: inst.handle_slot,
+      plugin_handle: inst.handle_slot.clone(),
       capability_source: spec.capability_source,
       fs_root: spec.fs_root.clone(),
       capabilities: Some(Arc::clone(&spec.capabilities)),
       limits: Arc::clone(&spec.limits),
       trusted: spec.signer.is_some(),
-      call_flags: Arc::new(AtomicU16::new(0)),
+      call_flags: Arc::clone(&call_flags),
     });
+    let dep_indices = spec.plugin_pre.composed_dep_indices();
+    let mut dep_scopes = Vec::with_capacity(dep_indices.len());
+    for &dep_idx in dep_indices {
+      let dep_spec = spec.dep_specs.get(dep_idx).ok_or_else(|| WasmHostError::InvalidArtifact { message: format!("composed dependency slot index {dep_idx} out of bounds") })?;
+      let dep_wasi = build_wasi_scope(
+        &dep_spec.wasi_policy,
+        limits,
+        &dep_spec.capabilities,
+        CapabilitySource::Loader,
+        &dep_spec.name,
+        None,
+        Some((root_wasi.stdout_stream.clone(), root_wasi.stderr_stream.clone())),
+      )?;
+      let dep_caller_context = Arc::new(WasmRpcCallerContext {
+        owner_id: Some(inst.ctx.fiber().id()),
+        plugin_name: Some(Arc::clone(&dep_spec.name)),
+        ctx: Some(inst.ctx.clone()),
+        plugin_handle: inst.handle_slot.clone(),
+        capability_source: CapabilitySource::Loader,
+        fs_root: dep_spec.fs_root.clone(),
+        capabilities: Some(Arc::clone(&dep_spec.capabilities)),
+        limits: Arc::clone(&spec.limits),
+        trusted: dep_spec.trusted,
+        call_flags: Arc::clone(&call_flags),
+      });
+      dep_scopes.push(Some(DepCapabilityScope {
+        wasi_ctx: dep_wasi.wasi_ctx,
+        wasi_dns_policy: dep_wasi.wasi_dns_policy,
+        has_bind_addrs: dep_wasi.has_bind_addrs,
+        allow_outbound_tcp: dep_wasi.allow_outbound_tcp,
+        allow_outbound_udp: dep_wasi.allow_outbound_udp,
+        allow_monotonic_clock: dep_wasi.allow_monotonic_clock,
+        allow_random: dep_wasi.allow_random,
+        inject: dep_spec.inject.clone(),
+        caller_context: dep_caller_context,
+        service_cache: FxHashMap::default(),
+      }));
+    }
     let service_cache_epoch = (inst.resources.service_epoch(), inst.wire.as_ref().map_or(0, |w| w.service_epoch()));
     #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
     let host_heap_budget = HostHeapBudget::new(limits.max_wasi_http_host_bytes);
     Ok(Self {
       limits: TrackingStoreLimits::new(limits.build_store_limits()),
-      wasi_ctx: wb.build(),
+      wasi_ctx: root_wasi.wasi_ctx,
       wasi_table,
-      wasi_dns_policy,
-      has_bind_addrs,
-      allow_outbound_tcp,
-      allow_outbound_udp,
-      allow_monotonic_clock: wp.allow_monotonic_clock,
-      allow_random: wp.allow_random,
+      wasi_dns_policy: root_wasi.wasi_dns_policy,
+      has_bind_addrs: root_wasi.has_bind_addrs,
+      allow_outbound_tcp: root_wasi.allow_outbound_tcp,
+      allow_outbound_udp: root_wasi.allow_outbound_udp,
+      allow_monotonic_clock: root_wasi.allow_monotonic_clock,
+      allow_random: root_wasi.allow_random,
       confined_clock_pollable_parents: [None, None],
       wasi_transient_resources: WasiTransientResourceTracker::default(),
       dep_instances: Vec::new(),
+      dep_scopes,
+      active_dep_slot: None,
       #[cfg(feature = "wasi-http")]
       wasi_http: spec.wasi_http.clone(),
       #[cfg(feature = "wasi-http")]
@@ -321,8 +423,8 @@ impl WasmStoreState {
       max_metric_data_points: limits.max_metric_data_points,
       #[cfg(feature = "wasi-cloud")]
       max_span_string_bytes: limits.max_span_string_bytes,
-      stdout_stream,
-      stderr_stream,
+      stdout_stream: root_wasi.stdout_stream,
+      stderr_stream: root_wasi.stderr_stream,
       stdio_enabled,
       max_stdio_line_bytes: max_line,
       max_stdio_buffer_bytes: max_buf,
@@ -349,6 +451,39 @@ impl WasmStoreState {
       aborted: inst.aborted,
       ignore_abort: false,
     })
+  }
+  fn swap_active_scope(&mut self, scope: &mut DepCapabilityScope) {
+    std::mem::swap(&mut self.wasi_ctx, &mut scope.wasi_ctx);
+    std::mem::swap(&mut self.wasi_dns_policy, &mut scope.wasi_dns_policy);
+    std::mem::swap(&mut self.has_bind_addrs, &mut scope.has_bind_addrs);
+    std::mem::swap(&mut self.allow_outbound_tcp, &mut scope.allow_outbound_tcp);
+    std::mem::swap(&mut self.allow_outbound_udp, &mut scope.allow_outbound_udp);
+    std::mem::swap(&mut self.allow_monotonic_clock, &mut scope.allow_monotonic_clock);
+    std::mem::swap(&mut self.allow_random, &mut scope.allow_random);
+    std::mem::swap(&mut self.inject, &mut scope.inject);
+    std::mem::swap(&mut self.caller_context, &mut scope.caller_context);
+    std::mem::swap(&mut self.service_cache, &mut scope.service_cache);
+  }
+  pub(super) fn enter_dep_scope(&mut self, slot: usize) -> wasmtime::Result<DepScopeToken> {
+    let prev_slot = self.active_dep_slot;
+    if prev_slot == Some(slot) {
+      return Ok(DepScopeToken { slot, prev_slot, saved: None });
+    }
+    let Some(mut next_scope) = self.dep_scopes.get_mut(slot).and_then(Option::take) else {
+      return Err(wasmtime::Error::msg(format!("composed dependency capability scope for slot {slot} is unavailable or re-entrant")));
+    };
+    self.swap_active_scope(&mut next_scope);
+    self.active_dep_slot = Some(slot);
+    Ok(DepScopeToken { slot, prev_slot, saved: Some(next_scope) })
+  }
+  pub(super) fn exit_dep_scope(&mut self, mut token: DepScopeToken) {
+    if let Some(mut saved) = token.saved.take() {
+      self.swap_active_scope(&mut saved);
+      self.active_dep_slot = token.prev_slot;
+      if let Some(slot_entry) = self.dep_scopes.get_mut(token.slot) {
+        *slot_entry = Some(saved);
+      }
+    }
   }
   pub(super) fn plugin_name(&self) -> &str {
     self.caller_context.plugin_name().unwrap_or("")

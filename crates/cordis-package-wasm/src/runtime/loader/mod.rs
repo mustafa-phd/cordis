@@ -3,8 +3,9 @@ mod component;
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
 use super::composition::{WasmComponentDependency, compile_composed_pre, composition_cache_key};
 use super::engine::{
-  ComponentSpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_provenance_suffix, has_wasm_sig_suffix,
-  instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
+  ComponentSpec, DepCapabilitySpec, InstanceFactory, LazyEventDelivery, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, has_wasm_provenance_suffix,
+  has_wasm_sig_suffix, instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header,
+  validate_wasm_file_path,
 };
 use super::handle::{
   CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, VerifiedDependencyMeta, WasmPluginHandle,
@@ -747,8 +748,8 @@ impl WasmPluginLoader {
       Ok(clamp_wasi_with_limits(&req, ceiling, l))
     }
   }
-  pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
-    let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
+  fn resolve_confined_fs_root(&self, requested: Option<&str>) -> Result<Option<String>, WasmHostError> {
+    let manifest_root = requested.map(validate_fs_root).transpose()?;
     let (Some(loader_root), Some(manifest_root)) = (self.fs_root.as_deref(), manifest_root) else {
       return Ok(None);
     };
@@ -764,6 +765,9 @@ impl WasmPluginLoader {
       return Ok(None);
     };
     Ok((!narrower.is_empty()).then(|| narrower.join("/")))
+  }
+  pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
+    self.resolve_confined_fs_root(m.fs_root.as_deref())
   }
   #[inline]
   fn lookup_cached_component(&self, digest: &Blake3Hash) -> Option<CachedCompiledPlugin> {

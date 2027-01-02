@@ -1,25 +1,33 @@
 use super::{
+  capability::WasmCapabilitySet,
   engine::{instantiate_plugin_pre, validate_wasm_component_header},
   handle::PluginPre,
   store::{WasmStoreState, charge_host_call},
 };
-use crate::signature::{DsseEnvelope, WasmSignedEnvelope};
+use crate::{
+  manifest::WasmWasiPolicy,
+  signature::{DsseEnvelope, WasmSignedEnvelope},
+};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, blake3_hash};
 use std::{collections::HashMap, sync::Arc};
 use wasmtime::{
   Engine,
-  component::{Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, Resource, ResourceAny, ResourceType, Val, types::ComponentItem},
+  component::{
+    Component as WasmComponent, ComponentExportIndex, InstancePre, Linker, Resource, ResourceAny, ResourceType, Val,
+    types::{ComponentItem, Type},
+  },
 };
 
 struct ComposedResourceHandle {
   inner: ResourceAny,
+  owner_slot: usize,
   #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
   _reservation: super::store::HostHeapReservation,
 }
 
 /// A local or configured WASM component whose exported WIT interfaces can be imported
 /// by another component compiled and instantiated in the same runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct WasmComponentDependency {
   pub name: String,
   pub bytes: Arc<[u8]>,
@@ -27,11 +35,14 @@ pub struct WasmComponentDependency {
   pub provenance: Option<DsseEnvelope>,
   pub expected_blake3: Option<String>,
   pub manifest_digest: Option<Blake3Hash>,
+  pub capabilities: Option<WasmCapabilitySet>,
+  pub fs_root: Option<String>,
+  pub wasi_policy: Option<WasmWasiPolicy>,
 }
 
 impl WasmComponentDependency {
   pub fn new(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
-    Self { name: name.into(), bytes: Arc::from(bytes.into()), envelope: None, provenance: None, expected_blake3: None, manifest_digest: None }
+    Self { name: name.into(), bytes: Arc::from(bytes.into()), envelope: None, provenance: None, expected_blake3: None, manifest_digest: None, capabilities: None, fs_root: None, wasi_policy: None }
   }
 
   opt_builders! {
@@ -39,6 +50,9 @@ impl WasmComponentDependency {
     with_provenance(provenance: DsseEnvelope) => provenance = Some(provenance);
     with_expected_blake3(expected: impl Into<String>) => expected_blake3 = Some(expected.into());
     with_manifest_digest(digest: Blake3Hash) => manifest_digest = Some(digest);
+    with_capabilities(capabilities: WasmCapabilitySet) => capabilities = Some(capabilities);
+    with_fs_root(fs_root: impl Into<String>) => fs_root = Some(fs_root.into());
+    with_wasi_policy(wasi_policy: WasmWasiPolicy) => wasi_policy = Some(wasi_policy);
   }
 
   pub fn digest(&self) -> Blake3Hash {
@@ -160,65 +174,82 @@ type ForwardFut<'a> = Box<dyn Future<Output = wasmtime::Result<()>> + Send + 'a>
 
 const MAX_VAL_ESTIMATE_DEPTH: usize = 32;
 
-fn estimate_val_bytes(val: &Val, depth: usize) -> usize {
+fn depth_limit_err() -> wasmtime::Error {
+  wasmtime::Error::msg(format!("composed dependency call value nesting depth exceeds maximum allowed ({MAX_VAL_ESTIMATE_DEPTH})"))
+}
+
+fn estimate_val_bytes(val: &Val, depth: usize) -> wasmtime::Result<usize> {
   if depth >= MAX_VAL_ESTIMATE_DEPTH {
-    return 64;
+    return Err(depth_limit_err());
   }
   match val {
-    Val::Bool(_) | Val::S8(_) | Val::U8(_) | Val::S16(_) | Val::U16(_) | Val::S32(_) | Val::U32(_) | Val::Float32(_) | Val::Char(_) => 8,
-    Val::S64(_) | Val::U64(_) | Val::Float64(_) | Val::Resource(_) => 16,
-    Val::String(s) => s.len(),
-    Val::Enum(s) => s.len(),
-    Val::Flags(fs) => fs.iter().map(String::len).fold(fs.len().saturating_mul(8), usize::saturating_add),
-    Val::List(items) | Val::Tuple(items) => items.iter().map(|v| estimate_val_bytes(v, depth + 1)).fold(items.len().saturating_mul(8), usize::saturating_add),
-    Val::Record(fields) => fields.iter().map(|(k, v)| k.len().saturating_add(estimate_val_bytes(v, depth + 1))).fold(0usize, usize::saturating_add),
-    Val::Variant(name, payload) => name.len().saturating_add(payload.as_deref().map_or(0, |v| estimate_val_bytes(v, depth + 1))),
-    Val::Option(inner) => inner.as_deref().map_or(0, |v| estimate_val_bytes(v, depth + 1)),
+    Val::Bool(_) | Val::S8(_) | Val::U8(_) | Val::S16(_) | Val::U16(_) | Val::S32(_) | Val::U32(_) | Val::Float32(_) | Val::Char(_) => Ok(8),
+    Val::S64(_) | Val::U64(_) | Val::Float64(_) | Val::Resource(_) => Ok(16),
+    Val::String(s) | Val::Enum(s) => Ok(s.len()),
+    Val::Flags(fs) => Ok(fs.iter().map(String::len).fold(fs.len().saturating_mul(8), usize::saturating_add)),
+    Val::List(items) | Val::Tuple(items) => {
+      let mut total = items.len().saturating_mul(8);
+      for v in items {
+        total = total.saturating_add(estimate_val_bytes(v, depth + 1)?);
+      }
+      Ok(total)
+    }
+    Val::Record(fields) => {
+      let mut total = 0usize;
+      for (k, v) in fields {
+        total = total.saturating_add(k.len()).saturating_add(estimate_val_bytes(v, depth + 1)?);
+      }
+      Ok(total)
+    }
+    Val::Variant(name, payload) => Ok(name.len().saturating_add(match payload.as_deref() {
+      Some(v) => estimate_val_bytes(v, depth + 1)?,
+      None => 0,
+    })),
+    Val::Option(inner) => match inner.as_deref() {
+      Some(v) => estimate_val_bytes(v, depth + 1),
+      None => Ok(0),
+    },
     Val::Result(inner) => match inner {
       Ok(Some(v)) | Err(Some(v)) => estimate_val_bytes(v, depth + 1),
-      Ok(None) | Err(None) => 0,
+      Ok(None) | Err(None) => Ok(0),
     },
-    _ => 16,
+    _ => Ok(16),
   }
 }
 
-fn estimate_vals_bytes(vals: &[Val]) -> usize {
-  vals.iter().map(|v| estimate_val_bytes(v, 0)).fold(0usize, usize::saturating_add)
+fn estimate_vals_bytes(vals: &[Val]) -> wasmtime::Result<usize> {
+  let mut total = 0usize;
+  for v in vals {
+    total = total.saturating_add(estimate_val_bytes(v, 0)?);
+  }
+  Ok(total)
 }
 
-fn val_has_resource(val: &Val, depth: usize) -> bool {
+fn val_has_resource(val: &Val, depth: usize) -> wasmtime::Result<bool> {
   if depth >= MAX_VAL_ESTIMATE_DEPTH {
-    return false;
+    return Err(depth_limit_err());
   }
   match val {
-    Val::Resource(_) => true,
-    Val::List(items) | Val::Tuple(items) => items.iter().any(|v| val_has_resource(v, depth + 1)),
-    Val::Record(fields) => fields.iter().any(|(_, v)| val_has_resource(v, depth + 1)),
-    Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => val_has_resource(v, depth + 1),
-    _ => false,
-  }
-}
-
-fn map_val_resources(val: &mut Val, depth: usize, f: &mut impl FnMut(ResourceAny) -> wasmtime::Result<ResourceAny>) -> wasmtime::Result<()> {
-  if depth >= MAX_VAL_ESTIMATE_DEPTH {
-    return Ok(());
-  }
-  match val {
-    Val::Resource(res) => *res = f(*res)?,
+    Val::Resource(_) => Ok(true),
     Val::List(items) | Val::Tuple(items) => {
       for v in items {
-        map_val_resources(v, depth + 1, f)?;
+        if val_has_resource(v, depth + 1)? {
+          return Ok(true);
+        }
       }
+      Ok(false)
     }
     Val::Record(fields) => {
       for (_, v) in fields {
-        map_val_resources(v, depth + 1, f)?;
+        if val_has_resource(v, depth + 1)? {
+          return Ok(true);
+        }
       }
+      Ok(false)
     }
-    Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => map_val_resources(v, depth + 1, f)?,
-    _ => {}
+    Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => val_has_resource(v, depth + 1),
+    _ => Ok(false),
   }
-  Ok(())
 }
 
 fn unwrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny) -> wasmtime::Result<ResourceAny> {
@@ -230,7 +261,7 @@ fn unwrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreS
   if owned { Ok(store.data_mut().wasi_table.delete(host_res)?.inner) } else { Ok(store.data().wasi_table.get(&host_res)?.inner) }
 }
 
-fn wrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny) -> wasmtime::Result<ResourceAny> {
+fn wrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny, owner_slot: usize) -> wasmtime::Result<ResourceAny> {
   if res.ty() == ResourceType::host::<ComposedResourceHandle>() {
     return Ok(res);
   }
@@ -241,6 +272,7 @@ fn wrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreSta
     .wasi_table
     .push(ComposedResourceHandle {
       inner: res,
+      owner_slot,
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       _reservation: reservation,
     })
@@ -248,54 +280,251 @@ fn wrap_composed_resource(store: &mut wasmtime::StoreContextMut<'_, WasmStoreSta
   ResourceAny::try_from_resource(host_res, store)
 }
 
+fn translate_resource_for_type(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny, expected: ResourceType, owner_slot: usize) -> wasmtime::Result<ResourceAny> {
+  if res.ty() == expected {
+    return Ok(res);
+  }
+  let composed_ty = ResourceType::host::<ComposedResourceHandle>();
+  if res.ty() == composed_ty {
+    unwrap_composed_resource(store, res)
+  } else if expected == composed_ty {
+    wrap_composed_resource(store, res, owner_slot)
+  } else {
+    Ok(res)
+  }
+}
+
+fn translate_val_resources(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, val: &mut Val, ty: &Type, owner_slot: usize, depth: usize) -> wasmtime::Result<()> {
+  if depth >= MAX_VAL_ESTIMATE_DEPTH {
+    return Err(depth_limit_err());
+  }
+  match (val, ty) {
+    (Val::Resource(res), Type::Own(expected) | Type::Borrow(expected)) => {
+      *res = translate_resource_for_type(store, *res, *expected, owner_slot)?;
+    }
+    (Val::List(items), Type::List(list_ty)) => {
+      let elem_ty = list_ty.ty();
+      for v in items {
+        translate_val_resources(store, v, &elem_ty, owner_slot, depth + 1)?;
+      }
+    }
+    (Val::Tuple(items), Type::Tuple(tuple_ty)) => {
+      for (v, elem_ty) in items.iter_mut().zip(tuple_ty.types()) {
+        translate_val_resources(store, v, &elem_ty, owner_slot, depth + 1)?;
+      }
+    }
+    (Val::Record(fields), Type::Record(rec_ty)) => {
+      for ((_, v), field) in fields.iter_mut().zip(rec_ty.fields()) {
+        translate_val_resources(store, v, &field.ty, owner_slot, depth + 1)?;
+      }
+    }
+    (Val::Variant(name, Some(v)), Type::Variant(var_ty)) => {
+      if let Some(case_ty) = var_ty.cases().find(|c| c.name == name.as_str()).and_then(|c| c.ty) {
+        translate_val_resources(store, v, &case_ty, owner_slot, depth + 1)?;
+      }
+    }
+    (Val::Option(Some(v)), Type::Option(opt_ty)) => {
+      translate_val_resources(store, v, &opt_ty.ty(), owner_slot, depth + 1)?;
+    }
+    (Val::Result(Ok(Some(v))), Type::Result(res_ty)) => {
+      if let Some(ok_ty) = res_ty.ok() {
+        translate_val_resources(store, v, &ok_ty, owner_slot, depth + 1)?;
+      }
+    }
+    (Val::Result(Err(Some(v))), Type::Result(res_ty)) => {
+      if let Some(err_ty) = res_ty.err() {
+        translate_val_resources(store, v, &err_ty, owner_slot, depth + 1)?;
+      }
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+async fn drop_composed_inner(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, handle: ComposedResourceHandle) -> wasmtime::Result<()> {
+  let tok = store.data_mut().enter_dep_scope(handle.owner_slot)?;
+  let res = handle.inner.resource_drop_async(&mut *store).await;
+  store.data_mut().exit_dep_scope(tok);
+  res
+}
+
+async fn drop_owned_resource_any(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, res: ResourceAny) {
+  if !res.owned() {
+    return;
+  }
+  if res.ty() == ResourceType::host::<ComposedResourceHandle>() {
+    if let Ok(host_res) = res.try_into_resource::<ComposedResourceHandle>(&mut *store)
+      && let Ok(handle) = store.data_mut().wasi_table.delete(host_res)
+    {
+      let _ = drop_composed_inner(store, handle).await;
+    }
+  } else {
+    let _ = res.resource_drop_async(&mut *store).await;
+  }
+}
+
+async fn drop_owned_val_resources(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, vals: &[Val]) {
+  let mut stack: Vec<&Val> = vals.iter().collect();
+  while let Some(val) = stack.pop() {
+    match val {
+      Val::Resource(res) => drop_owned_resource_any(store, *res).await,
+      Val::List(items) | Val::Tuple(items) => stack.extend(items.iter()),
+      Val::Record(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+      Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => stack.push(v),
+      _ => {}
+    }
+  }
+}
+
+async fn drop_borrowed_val_resources(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, vals: &[Val]) {
+  let mut stack: Vec<&Val> = vals.iter().collect();
+  while let Some(val) = stack.pop() {
+    match val {
+      Val::Resource(res) if !res.owned() => {
+        let _ = res.resource_drop_async(&mut *store).await;
+      }
+      Val::List(items) | Val::Tuple(items) => stack.extend(items.iter()),
+      Val::Record(fields) => stack.extend(fields.iter().map(|(_, v)| v)),
+      Val::Variant(_, Some(v)) | Val::Option(Some(v)) | Val::Result(Ok(Some(v)) | Err(Some(v))) => stack.push(v),
+      _ => {}
+    }
+  }
+}
+
+async fn drop_translated_owned_params(store: &mut wasmtime::StoreContextMut<'_, WasmStoreState>, orig: &[Val], translated: &[Val]) {
+  let mut stack: Vec<(&Val, &Val)> = orig.iter().zip(translated.iter()).collect();
+  while let Some((o, t)) = stack.pop() {
+    match (o, t) {
+      (Val::Resource(orig_res), Val::Resource(cur_res)) if orig_res.owned() => drop_owned_resource_any(store, *cur_res).await,
+      (Val::List(oi), Val::List(ti)) | (Val::Tuple(oi), Val::Tuple(ti)) => stack.extend(oi.iter().zip(ti.iter())),
+      (Val::Record(of), Val::Record(tf)) => stack.extend(of.iter().zip(tf.iter()).map(|((_, ov), (_, tv))| (ov, tv))),
+      (Val::Variant(_, Some(ov)), Val::Variant(_, Some(tv)))
+      | (Val::Option(Some(ov)), Val::Option(Some(tv)))
+      | (Val::Result(Ok(Some(ov))), Val::Result(Ok(Some(tv))))
+      | (Val::Result(Err(Some(ov))), Val::Result(Err(Some(tv)))) => stack.push((ov, tv)),
+      _ => {}
+    }
+  }
+}
+
 fn forward_dep_func(
   slot: usize, export_idx: ComponentExportIndex,
 ) -> impl for<'a> Fn(wasmtime::StoreContextMut<'a, WasmStoreState>, wasmtime::component::types::ComponentFunc, &'a [Val], &'a mut [Val]) -> ForwardFut<'a> + Send + Sync + 'static {
-  move |mut store, _ty, params, results| {
-    if let Err(err) = match charge_host_call(&mut store, "component.dep.call") {
-      Ok(Ok(())) => Ok(()),
-      Ok(Err(msg)) => Err(wasmtime::Error::msg(msg)),
-      Err(trap) => Err(trap),
-    } {
-      return Box::new(std::future::ready(Err(err)));
-    }
-    let params_bytes = estimate_vals_bytes(params);
-    if let Err(msg) = store.data().check_payload_size(params_bytes) {
-      return Box::new(std::future::ready(Err(wasmtime::Error::msg(format!("composed dependency call params {msg}")))));
-    }
-    #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
-    let Some(params_reservation) = store.data().host_heap_budget.try_reserve(params_bytes) else {
-      return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded"))));
-    };
-    let Some(dep_inst) = store.data().dep_instances.get(slot).copied() else {
-      return Box::new(std::future::ready(Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized"))));
-    };
+  move |mut store, caller_ty, params, results| {
     Box::new(async move {
-      let func = dep_inst.get_func(&mut store, export_idx).ok_or_else(|| wasmtime::Error::msg("composed dependency export function not found"))?;
-      let call_res = if params.iter().any(|v| val_has_resource(v, 0)) {
-        let mut translated = params.to_vec();
-        for val in &mut translated {
-          map_val_resources(val, 0, &mut |r| unwrap_composed_resource(&mut store, r))?;
-        }
-        func.call_async(&mut store, &translated, results).await
-      } else {
-        func.call_async(&mut store, params, results).await
+      let charge_res = match charge_host_call(&mut store, "component.dep.call") {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(msg)) => Err(wasmtime::Error::msg(msg)),
+        Err(trap) => Err(trap),
       };
+      if let Err(err) = charge_res {
+        drop_owned_val_resources(&mut store, params).await;
+        return Err(err);
+      }
+      let params_bytes = match estimate_vals_bytes(params) {
+        Ok(n) => n,
+        Err(err) => {
+          drop_owned_val_resources(&mut store, params).await;
+          return Err(err);
+        }
+      };
+      if let Err(msg) = store.data().check_payload_size(params_bytes) {
+        drop_owned_val_resources(&mut store, params).await;
+        return Err(wasmtime::Error::msg(format!("composed dependency call params {msg}")));
+      }
+      #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
+      let Some(params_reservation) = store.data().host_heap_budget.try_reserve(params_bytes) else {
+        drop_owned_val_resources(&mut store, params).await;
+        return Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded"));
+      };
+      let Some(dep_inst) = store.data().dep_instances.get(slot).copied() else {
+        drop_owned_val_resources(&mut store, params).await;
+        return Err(wasmtime::Error::msg("composed dependency instance slot is uninitialized"));
+      };
+      let Some(func) = dep_inst.get_func(&mut store, export_idx) else {
+        drop_owned_val_resources(&mut store, params).await;
+        return Err(wasmtime::Error::msg("composed dependency export function not found"));
+      };
+      let mut has_param_resource = false;
+      for v in params {
+        match val_has_resource(v, 0) {
+          Ok(true) => {
+            has_param_resource = true;
+            break;
+          }
+          Ok(false) => {}
+          Err(err) => {
+            drop_owned_val_resources(&mut store, params).await;
+            return Err(err);
+          }
+        }
+      }
+      let translated_opt = if has_param_resource {
+        let mut translated = params.to_vec();
+        let callee_param_tys: Vec<Type> = func.ty(&store).params().map(|(_, t)| t).collect();
+        for (val, param_ty) in translated.iter_mut().zip(callee_param_tys.iter()) {
+          if let Err(err) = translate_val_resources(&mut store, val, param_ty, slot, 0) {
+            drop_translated_owned_params(&mut store, params, &translated).await;
+            return Err(err);
+          }
+        }
+        Some(translated)
+      } else {
+        None
+      };
+      let scope_token = match store.data_mut().enter_dep_scope(slot) {
+        Ok(tok) => tok,
+        Err(err) => {
+          if let Some(ref translated) = translated_opt {
+            drop_translated_owned_params(&mut store, params, translated).await;
+          } else {
+            drop_owned_val_resources(&mut store, params).await;
+          }
+          return Err(err);
+        }
+      };
+      let call_res = match translated_opt.as_deref() {
+        Some(translated) => func.call_async(&mut store, translated, results).await,
+        None => func.call_async(&mut store, params, results).await,
+      };
+      store.data_mut().exit_dep_scope(scope_token);
+      if has_param_resource {
+        drop_borrowed_val_resources(&mut store, params).await;
+      }
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       drop(params_reservation);
       call_res?;
-      for val in results.iter_mut() {
-        if val_has_resource(val, 0) {
-          map_val_resources(val, 0, &mut |r| wrap_composed_resource(&mut store, r))?;
+      let caller_result_tys: Vec<Type> = caller_ty.results().collect();
+      for (val, res_ty) in results.iter_mut().zip(caller_result_tys.iter()) {
+        let has_res = match val_has_resource(val, 0) {
+          Ok(b) => b,
+          Err(err) => {
+            drop_owned_val_resources(&mut store, results).await;
+            return Err(err);
+          }
+        };
+        if has_res && let Err(err) = translate_val_resources(&mut store, val, res_ty, slot, 0) {
+          drop_owned_val_resources(&mut store, results).await;
+          return Err(err);
         }
       }
-      let results_bytes = estimate_vals_bytes(results);
+      let results_bytes = match estimate_vals_bytes(results) {
+        Ok(n) => n,
+        Err(err) => {
+          drop_owned_val_resources(&mut store, results).await;
+          return Err(err);
+        }
+      };
       if let Err(msg) = store.data().check_payload_size(results_bytes) {
+        drop_owned_val_resources(&mut store, results).await;
         return Err(wasmtime::Error::msg(format!("composed dependency call results {msg}")));
       }
       #[cfg(any(feature = "wasi-http", feature = "wasi-cloud"))]
       if results_bytes > 0 {
-        let res = store.data().host_heap_budget.try_reserve(results_bytes).ok_or_else(|| wasmtime::Error::msg("composed dependency call host heap budget exceeded"))?;
+        let Some(res) = store.data().host_heap_budget.try_reserve(results_bytes) else {
+          drop_owned_val_resources(&mut store, results).await;
+          return Err(wasmtime::Error::msg("composed dependency call host heap budget exceeded"));
+        };
         store.data_mut().retain_lowering_reservation(res);
       }
       Ok(())
@@ -321,7 +550,7 @@ fn bind_dependency_imports(
           inst.resource_async(res_name, ResourceType::host::<ComposedResourceHandle>(), |mut store, rep| {
             Box::new(async move {
               let handle = store.data_mut().wasi_table.delete(Resource::<ComposedResourceHandle>::new_own(rep))?;
-              handle.inner.resource_drop_async(&mut store).await
+              drop_composed_inner(&mut store, handle).await
             })
           })?;
         }
@@ -362,5 +591,5 @@ pub(super) fn compile_composed_pre(engine: &Engine, base_linker: &Linker<WasmSto
   }
   let root_linker = bind_dependency_imports(engine, base_linker, &root, &providers, &slot_map)?;
   let root_pre = instantiate_plugin_pre(&root_linker, &root)?;
-  Ok(PluginPre::Composed { deps: dep_pres, root: Box::new(root_pre) })
+  Ok(PluginPre::Composed { deps: dep_pres, dep_indices: topo, root: Box::new(root_pre) })
 }

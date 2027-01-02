@@ -1,8 +1,9 @@
 use super::{
   store::{HostHeapReservation, WasmStoreState, charge_host_call},
-  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, spawn_drop_cleanup},
+  wasi_cloud::{check_payload_len, drop_cloud_resource, lift_bounded_str, push_cloud_resource, run_with_opt_timeout, spawn_drop_cleanup},
 };
 use crate::stores::{DEFAULT_MAX_SQL_PARAMS, SqlError, SqlExecuteResult, SqlRowSet, SqlStore, SqlValue, validate_sql_database_name};
+use std::time::Duration;
 use wasmtime::component::{ComponentType, Lift, Linker, Resource, ResourceType, WasmList, WasmStr};
 
 const HOST_HEAP_BUDGET_ERR: &str = "cordis:sql host heap budget exceeded";
@@ -173,6 +174,10 @@ fn resolve_transaction(state: &WasmStoreState, this: &Resource<WasiSqlTransactio
 
 type SqlResourceResolver<R> = fn(&WasmStoreState, &Resource<R>) -> wasmtime::Result<Result<(String, SqlStore), SqlError>>;
 
+async fn run_sql_with_timeout<T>(timeout: Option<Duration>, fut: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
+  run_with_opt_timeout(timeout, fut).await.unwrap_or(Err(SqlError::Timeout))
+}
+
 fn run_sql_op<'a, R: 'static, Raw: Send + 'static, Out: Send + 'static, Fut>(
   mut store: wasmtime::StoreContextMut<'a, WasmStoreState>, metric: &'static str, (this, sql, params): (Resource<R>, WasmStr, WasmList<BorrowedWitSqlValue>), resolve: SqlResourceResolver<R>,
   op: impl FnOnce(SqlStore, String, String, Vec<SqlValue>, usize) -> Fut + Send + 'static, map_ok: impl FnOnce(&mut WasmStoreState, Raw) -> Result<Out, SqlError> + Send + 'static,
@@ -183,8 +188,9 @@ where
   charge_async!(store, metric, SqlError::Other);
   let (sql_str, params, param_bytes, req_res) = try_res_async!(try_trap_async!(prepare_statement(&mut store, &sql, &params)));
   let (id, sql_store) = try_res_async!(try_trap_async!(resolve(store.data(), &this)));
+  let timeout = store.data().caller_context.limits.max_call_duration;
   Box::new(async move {
-    let res = op(sql_store, id, sql_str, params, param_bytes).await;
+    let res = run_sql_with_timeout(timeout, op(sql_store, id, sql_str, params, param_bytes)).await;
     drop(req_res);
     let out = match res {
       Ok(raw) => map_ok(store.data_mut(), raw),
@@ -233,8 +239,9 @@ fn finish_transaction<'a>(
 ) -> Box<dyn Future<Output = wasmtime::Result<(Result<(), SqlError>,)>> + Send + 'a> {
   charge_async!(store, metric, SqlError::Other);
   let (tx_id, sql_store) = try_res_async!(try_trap_async!(resolve_transaction(store.data(), &this)));
+  let timeout = store.data().caller_context.limits.max_call_duration;
   Box::new(async move {
-    let res = if commit { sql_store.commit(&tx_id).await } else { sql_store.rollback(&tx_id).await };
+    let res = run_sql_with_timeout(timeout, async { if commit { sql_store.commit(&tx_id).await } else { sql_store.rollback(&tx_id).await } }).await;
     if res.is_ok()
       && let Ok(entry) = store.data_mut().wasi_table.get_mut(&this)
     {
@@ -257,8 +264,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
     let Some(sql_store) = store.data().sql_store.clone() else {
       ready_ret!(Ok((Err(SqlError::Connection(NO_STORE_ERR.to_owned())),)));
     };
+    let timeout = store.data().caller_context.limits.max_call_duration;
     Box::new(async move {
-      let conn_id = match sql_store.open(&db_name).await {
+      let conn_id = match run_sql_with_timeout(timeout, sql_store.open(&db_name)).await {
         Ok(id) => id,
         Err(err) => return Ok((Err(err),)),
       };
@@ -284,8 +292,9 @@ pub(super) fn add_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Re
   inst.func_wrap_async("[method]connection.begin", |mut store, (this,): (Resource<WasiSqlConnection>,)| {
     charge_async!(store, "cordis:sql/store@0.1.0.connection.begin", SqlError::Other);
     let (conn_id, sql_store) = try_res_async!(try_trap_async!(resolve_connection(store.data(), &this)));
+    let timeout = store.data().caller_context.limits.max_call_duration;
     Box::new(async move {
-      let tx_id = match sql_store.begin(&conn_id).await {
+      let tx_id = match run_sql_with_timeout(timeout, sql_store.begin(&conn_id)).await {
         Ok(id) => id,
         Err(err) => return Ok((Err(err),)),
       };
