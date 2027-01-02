@@ -347,7 +347,34 @@ static bool decode_wire_config_greeting(
     return offset == len;
 }
 
+/*
+ * Under the Component Model C ABI (wit-bindgen), exported functions take
+ * ownership of pointer-bearing arguments and must release them before
+ * returning. The host unit-test stub (`STUB_PLUGIN_H`) passes borrowed
+ * stack/static buffers and omits `plugin_list_u8_free`.
+ */
+static void free_owned_list_u8(plugin_list_u8_t *list) {
+#ifdef STUB_PLUGIN_H
+    (void)list;
+#else
+    if (list != NULL) {
+        plugin_list_u8_free(list);
+    }
+#endif
+}
+
+static void free_owned_string(plugin_string_t *str) {
+#ifdef STUB_PLUGIN_H
+    (void)str;
+#else
+    if (str != NULL) {
+        plugin_string_free(str);
+    }
+#endif
+}
+
 bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
+    bool ok = false;
     memcpy(g_greeting, "Hello", 5);
     g_greeting_len = 5;
 
@@ -366,15 +393,21 @@ bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t
             if (!read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting), &raw_greeting_len) ||
                 offset != config->len) {
                 plugin_string_dup(err, "invalid postcard PluginConfig payload");
-                return false;
+                goto cleanup;
             }
             g_greeting_len = trim_ascii_slice((const uint8_t *)raw_greeting, raw_greeting_len, g_greeting, sizeof(g_greeting), "Hello", 5);
         }
     }
 
-    plugin_string_t svc;
-    plugin_string_set(&svc, "example");
-    return cordis_plugin_host_provide(&svc, err);
+    {
+        plugin_string_t svc;
+        plugin_string_set(&svc, "example");
+        ok = cordis_plugin_host_provide(&svc, err);
+    }
+
+cleanup:
+    free_owned_list_u8(config);
+    return ok;
 }
 
 bool exports_cordis_plugin_guest_on_event(
@@ -382,9 +415,9 @@ bool exports_cordis_plugin_guest_on_event(
     plugin_list_u8_t *payload,
     plugin_string_t *err
 ) {
-    (void)topic;
-    (void)payload;
     (void)err;
+    free_owned_string(topic);
+    free_owned_list_u8(payload);
     return true;
 }
 
@@ -395,9 +428,11 @@ bool exports_cordis_plugin_guest_on_call(
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
+    bool ok = false;
+
     if (service->len != 7 || memcmp(service->ptr, "example", 7) != 0) {
         plugin_string_dup(err, "unknown service");
-        return false;
+        goto cleanup;
     }
 
     if (method->len == 7 && memcmp(method->ptr, "request", 7) == 0) {
@@ -409,7 +444,7 @@ bool exports_cordis_plugin_guest_on_call(
             !read_varint_u32(payload->ptr, payload->len, &offset, &count) ||
             offset != payload->len) {
             plugin_string_dup(err, "invalid postcard PluginRequest payload");
-            return false;
+            goto cleanup;
         }
 
         char clean_name[MAX_TEXT_LEN];
@@ -420,7 +455,7 @@ bool exports_cordis_plugin_guest_on_call(
         size_t formatted_len = g_len + 2 + n_len + 1;
         if (formatted_len > sizeof(greeting_out)) {
             plugin_string_dup(err, "formatted greeting exceeds buffer");
-            return false;
+            goto cleanup;
         }
         memcpy(greeting_out, g_greeting, g_len);
         greeting_out[g_len] = ',';
@@ -436,18 +471,19 @@ bool exports_cordis_plugin_guest_on_call(
             !write_varint_u32(out_buf, sizeof(out_buf), &out_len, next_count) ||
             !write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME, sizeof(PLUGIN_NAME) - 1)) {
             plugin_string_dup(err, "failed to encode postcard PluginResponse");
-            return false;
+            goto cleanup;
         }
 
         uint8_t *heap_buf = (uint8_t *)malloc(out_len);
         if (heap_buf == NULL) {
             plugin_string_dup(err, "out of memory");
-            return false;
+            goto cleanup;
         }
         memcpy(heap_buf, out_buf, out_len);
         ret->ptr = heap_buf;
         ret->len = out_len;
-        return true;
+        ok = true;
+        goto cleanup;
     }
 
     if (method->len == 10 && memcmp(method->ptr, "host_greet", 10) == 0) {
@@ -455,11 +491,17 @@ bool exports_cordis_plugin_guest_on_call(
         plugin_string_t target_method;
         plugin_string_set(&svc, "greeter");
         plugin_string_set(&target_method, "greet");
-        return cordis_plugin_host_call(&svc, &target_method, payload, ret, err);
+        ok = cordis_plugin_host_call(&svc, &target_method, payload, ret, err);
+        goto cleanup;
     }
 
     plugin_string_dup(err, "unknown method");
-    return false;
+
+cleanup:
+    free_owned_string(service);
+    free_owned_string(method);
+    free_owned_list_u8(payload);
+    return ok;
 }
 
 void exports_cordis_plugin_guest_dispose(void) {
