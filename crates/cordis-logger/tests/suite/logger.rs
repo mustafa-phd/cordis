@@ -2299,7 +2299,7 @@ fn shared_console_exporter_full_queue_drop_flushes_without_deadlock_in_subproces
 fn dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging() {
   let output = run_child("dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging", "CORDIS_TEST_SHARED_CONSOLE_SIBLING_CHILD", || {
     println!();
-    let (exp_a, exp_b) = (ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)), ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+    let (exp_a, exp_b) = (ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false)), ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false)));
     exp_a.export(&make_msg(1, 1, "sib", LoggerType::Info, "a-out-1")).unwrap();
     exp_a.export(&make_msg(2, 2, "sib", LoggerType::Error, "a-err-1")).unwrap();
     exp_b.export(&make_msg(3, 3, "sib", LoggerType::Info, "b-out-before")).unwrap();
@@ -2309,7 +2309,7 @@ fn dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging(
     exp_b.export(&make_msg(6, 6, "sib", LoggerType::Warn, "b-err-after")).unwrap();
     exp_b.flush();
     assert_eq!((exp_b.dropped_count(), exp_b.last_error()), (0, None));
-    let exp_c = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    let exp_c = ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false));
     exp_c.export(&make_msg(7, 7, "sib", LoggerType::Info, "c-out-after")).unwrap();
     exp_c.export(&make_msg(8, 8, "sib", LoggerType::Error, "c-err-after")).unwrap();
     assert_eq!((exp_c.dropped_count(), exp_c.last_error()), (0, None));
@@ -2324,7 +2324,7 @@ fn dropping_one_shared_console_exporter_flushes_while_sibling_continues_logging(
 fn unused_default_console_exporter_drops_and_shuts_down_without_spawning_worker() {
   let _ = run_child("unused_default_console_exporter_drops_and_shuts_down_without_spawning_worker", "CORDIS_TEST_UNUSED_DEFAULT_CONSOLE_CHILD", || {
     #[cfg(target_os = "linux")]
-    let has_w = || has_worker_thread(|n| n == "cordis-console-0" || n == "cordis-console-");
+    let has_w = || has_worker_thread(|n| n == "cordis-console" || n == "cordis-console-0" || n == "cordis-console-");
     #[cfg(target_os = "linux")]
     assert!(!has_w());
 
@@ -2351,7 +2351,7 @@ fn unused_default_console_exporter_drops_and_shuts_down_without_spawning_worker(
     #[cfg(target_os = "linux")]
     assert!(!has_w());
 
-    // Active write spawns cordis-console-0.
+    // Active write spawns cordis-console.
     let active = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
     active.export(&make_msg(1, 1, "lazy", LoggerType::Info, "spawn-now")).unwrap();
     active.flush();
@@ -2552,7 +2552,7 @@ fn update_civil_ts_checked_sub_handles_wrap_max_backward_and_same_second() {
 #[test]
 fn shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_works() {
   let output = run_child("shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_works", "CORDIS_TEST_SHARED_CONSOLE_SHUTDOWN_REJECT_CHILD", || {
-    let unused = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    let unused = ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false));
     unused.shutdown();
     assert_eq!(unused.export(&make_msg(0, 0, "shcls", LoggerType::Info, "unused-after-sd")).unwrap_err(), "console exporter worker disconnected");
     assert_eq!((unused.last_error().as_deref(), unused.dropped_count()), (Some("console exporter worker disconnected"), 0));
@@ -2560,7 +2560,7 @@ fn shared_console_exporter_shutdown_rejects_post_shutdown_writes_while_sibling_w
     assert!(!has_worker_thread(|n| n == "cordis-console-0" || n == "cordis-console-"));
 
     println!();
-    let (exp_a, exp_b) = (ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)), ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false)));
+    let (exp_a, exp_b) = (ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false)), ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false)));
     exp_a.export(&make_msg(1, 1, "shcls", LoggerType::Info, "a-out-before")).unwrap();
     exp_a.export(&make_msg(2, 2, "shcls", LoggerType::Error, "a-err-before")).unwrap();
     exp_b.export(&make_msg(3, 3, "shcls", LoggerType::Info, "b-out-before")).unwrap();
@@ -2593,7 +2593,7 @@ fn shared_console_exporter_full_queue_explicit_shutdown_drains_and_rejects_after
     &[(COUNTS_ENV, counts_path.as_os_str())],
     Duration::from_secs(20),
     || {
-      let exp = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+      let exp = ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false));
       exp.export(&make_msg(0, 0, "warm", LoggerType::Info, "init")).unwrap();
       exp.flush();
       let (out_c, err_c, pad) = (AtomicUsize::new(0), AtomicUsize::new(0), "Q".repeat(512));
@@ -3089,7 +3089,7 @@ fn shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subproces
 
     // 1. Churn 16 shared exporters (write, flush, shutdown, drop) to verify slot reuse and cleanup.
     for round in 0..16usize {
-      let tmp = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+      let tmp = ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false));
       let _ = tmp.export(&make_msg((round + 1) as u64, 1, "churn", LoggerType::Warn, "stderr-ok"));
       tmp.shutdown();
     }
@@ -3104,8 +3104,8 @@ fn shared_console_multi_exporter_error_slot_propagation_and_cleanup_in_subproces
     let _ = std::io::stdin().read(&mut byte);
 
     // 2. Create 32 active shared exporters + 1 untouched exporter; parent closed stdout so stdout flush fails with BrokenPipe.
-    let exporters: Vec<ConsoleExporter> = (0..32).map(|_| ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false))).collect();
-    let untouched = ConsoleExporter::with_config(ExporterConfig::new().with_timestamps(false));
+    let exporters: Vec<ConsoleExporter> = (0..32).map(|_| ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false))).collect();
+    let untouched = ConsoleExporter::shared_with_config(ExporterConfig::new().with_timestamps(false));
     for (idx, exp) in exporters.iter().enumerate() {
       // Write multiple times per exporter to ensure O(1) deduped pending-slot tracking.
       for j in 0..4usize {

@@ -160,14 +160,23 @@ impl SharedQueue {
     }
   }
   fn reclaim_to_global(&self, skip_idx: usize) {
-    let mut reclaimed = 0u64;
+    let (mut items, mut bytes) = (0u64, 0u64);
     for (j, shard) in self.shards.iter().enumerate() {
       if j != skip_idx && shard.0.avail.load(Ordering::Relaxed) != 0 {
-        reclaimed += shard.0.avail.swap(0, Ordering::Relaxed);
+        let av = shard.0.avail.swap(0, Ordering::Relaxed);
+        items += av >> ITEMS_SHIFT;
+        bytes += av & BYTES_MASK;
       }
     }
-    if reclaimed != 0 {
-      self.global_avail.0.fetch_add(reclaimed, Ordering::Relaxed);
+    if items != 0 {
+      items -= Self::pay_debt(&self.debt_items, items);
+    }
+    if bytes != 0 {
+      bytes -= Self::pay_debt(&self.debt_bytes, bytes);
+    }
+    let rem = (items << ITEMS_SHIFT) | bytes;
+    if rem != 0 {
+      self.global_avail.0.fetch_add(rem, Ordering::Release);
     }
   }
   #[inline]
@@ -209,6 +218,39 @@ impl SharedQueue {
     let _g = lock(&self.park);
     self.not_full.notify_all();
   }
+  fn drain_global_debt(&self, debt: &AtomicU64, shift: u32, mask: u64) {
+    loop {
+      let d = debt.load(Ordering::Acquire);
+      if d == 0 {
+        break;
+      }
+      let taken = match self.global_avail.0.try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+        let t = ((g >> shift) & mask).min(d);
+        (t > 0).then(|| g - (t << shift))
+      }) {
+        Ok(prev) => ((prev >> shift) & mask).min(d),
+        Err(_) => 0,
+      };
+      if taken == 0 {
+        break;
+      }
+      let paid = Self::pay_debt(debt, taken);
+      if taken > paid {
+        self.global_avail.0.fetch_add((taken - paid) << shift, Ordering::Release);
+      }
+    }
+  }
+  fn adjust_limit_after_reclaim(&self, old: u64, new: u64, debt: &AtomicU64, shift: u32, mask: u64) {
+    if new > old {
+      let add = new - old;
+      let credit = add - Self::pay_debt(debt, add);
+      if credit > 0 {
+        self.global_avail.0.fetch_add(credit << shift, Ordering::Release);
+      }
+    } else if new < old {
+      self.drain_global_debt(debt, shift, mask);
+    }
+  }
   fn resize(&self, cap: usize, max_bytes: usize) -> Result<(), &'static str> {
     let _g = lock(&self.park);
     if self.closed.load(Ordering::Acquire) {
@@ -223,65 +265,15 @@ impl SharedQueue {
     }
     self.batch_items.store((new_cap / QUEUE_SHARDS as u64).max(1), Ordering::Release);
     self.batch_bytes.store((new_bytes / QUEUE_SHARDS as u64).max(1), Ordering::Release);
-    self.reclaim_to_global(usize::MAX);
-    if new_cap > old_cap {
-      let add = new_cap - old_cap;
-      let credit = add - Self::pay_debt(&self.debt_items, add);
-      if credit > 0 {
-        self.global_avail.0.fetch_add(credit << ITEMS_SHIFT, Ordering::Release);
-      }
-    } else if new_cap < old_cap {
+    if new_cap < old_cap {
       self.debt_items.fetch_add(old_cap - new_cap, Ordering::AcqRel);
-      loop {
-        let d = self.debt_items.load(Ordering::Acquire);
-        if d == 0 {
-          break;
-        }
-        let taken = match self.global_avail.0.try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
-          let t = (g >> ITEMS_SHIFT).min(d);
-          (t > 0).then(|| g - (t << ITEMS_SHIFT))
-        }) {
-          Ok(prev) => (prev >> ITEMS_SHIFT).min(d),
-          Err(_) => 0,
-        };
-        if taken == 0 {
-          break;
-        }
-        let paid = Self::pay_debt(&self.debt_items, taken);
-        if taken > paid {
-          self.global_avail.0.fetch_add((taken - paid) << ITEMS_SHIFT, Ordering::Release);
-        }
-      }
     }
-    if new_bytes > old_bytes {
-      let add = new_bytes - old_bytes;
-      let credit = add - Self::pay_debt(&self.debt_bytes, add);
-      if credit > 0 {
-        self.global_avail.0.fetch_add(credit, Ordering::Release);
-      }
-    } else if new_bytes < old_bytes {
+    if new_bytes < old_bytes {
       self.debt_bytes.fetch_add(old_bytes - new_bytes, Ordering::AcqRel);
-      loop {
-        let d = self.debt_bytes.load(Ordering::Acquire);
-        if d == 0 {
-          break;
-        }
-        let taken = match self.global_avail.0.try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
-          let t = (g & BYTES_MASK).min(d);
-          (t > 0).then(|| g - t)
-        }) {
-          Ok(prev) => (prev & BYTES_MASK).min(d),
-          Err(_) => 0,
-        };
-        if taken == 0 {
-          break;
-        }
-        let paid = Self::pay_debt(&self.debt_bytes, taken);
-        if taken > paid {
-          self.global_avail.0.fetch_add(taken - paid, Ordering::Release);
-        }
-      }
     }
+    self.reclaim_to_global(usize::MAX);
+    self.adjust_limit_after_reclaim(old_cap, new_cap, &self.debt_items, ITEMS_SHIFT, u64::MAX);
+    self.adjust_limit_after_reclaim(old_bytes, new_bytes, &self.debt_bytes, 0, BYTES_MASK);
     self.not_full.notify_all();
     Ok(())
   }
@@ -377,7 +369,7 @@ impl Sink {
         cur_slot.take_if(|_| explicit && !*dedicated);
       }
       Self::File(fs) => {
-        let _ = fs.flush_buf().map_err(|e| fs.last_error.set_err(e.to_string()));
+        let _ = fs.flush(explicit).map_err(|e| fs.last_error.set_err(e.to_string()));
       }
       Self::Writer { io, last_error } => {
         let _ = io.flush().map_err(|e| last_error.set_err(e.to_string()));
@@ -682,11 +674,10 @@ impl ConsoleBackend {
     Self::Lazy(Box::new(LazyState { err_base, dropped: AtomicU64::new(0), init: Mutex::new(Some(LazyWorkerInit { name, capacity: cap, max_bytes, sink })), worker: OnceLock::new() }))
   }
   pub(super) fn stdio(cap: usize, max_bytes: usize, last_error: &Arc<ErrorSlot>) -> Self {
-    if cap == DEFAULT_QUEUE_CAPACITY && max_bytes == DEFAULT_QUEUE_MAX_BYTES {
-      Self::Shared { state: AtomicU8::new(0), dropped: CachePadded::default() }
-    } else {
-      Self::lazy("cordis-console", 0, cap, max_bytes, Sink::console(Some(Arc::clone(last_error)), true))
-    }
+    Self::lazy("cordis-console", 0, cap, max_bytes, Sink::console(Some(Arc::clone(last_error)), true))
+  }
+  pub(super) fn shared_stdio() -> Self {
+    Self::Shared { state: AtomicU8::new(0), dropped: CachePadded::default() }
   }
   pub(super) fn writer(cap: usize, max_bytes: usize, writer: Box<dyn Write + Send>, last_error: &Arc<ErrorSlot>) -> Self {
     Self::lazy("cordis-writer", 4, cap, max_bytes, Sink::Writer { io: BufWriter::with_capacity(64 * 1024, writer), last_error: Arc::clone(last_error) })

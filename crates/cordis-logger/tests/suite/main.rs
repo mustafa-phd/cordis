@@ -10,6 +10,7 @@ mod decode_budgets;
 mod exporter_reload;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_reopen;
+mod hooks;
 mod instrument;
 #[cfg(feature = "json")]
 mod json_schema;

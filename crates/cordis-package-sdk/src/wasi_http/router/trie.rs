@@ -53,6 +53,53 @@ pub(super) enum Capture<'a> {
   Wildcard(&'a [&'a str]),
 }
 
+pub(super) struct CaptureBuf<'a> {
+  inline: [Capture<'a>; 8],
+  inline_len: usize,
+  heap: Option<Vec<Capture<'a>>>,
+}
+
+impl<'a> CaptureBuf<'a> {
+  #[inline]
+  pub(super) const fn new() -> Self {
+    Self { inline: [Capture::Segment(""); 8], inline_len: 0, heap: None }
+  }
+
+  #[inline]
+  pub(super) fn len(&self) -> usize {
+    self.heap.as_ref().map_or(self.inline_len, Vec::len)
+  }
+
+  #[inline]
+  pub(super) fn push(&mut self, cap: Capture<'a>) {
+    if let Some(vec) = &mut self.heap {
+      vec.push(cap);
+    } else if self.inline_len < self.inline.len() {
+      self.inline[self.inline_len] = cap;
+      self.inline_len += 1;
+    } else {
+      let mut vec = Vec::with_capacity(self.inline.len() * 2);
+      vec.extend_from_slice(&self.inline);
+      vec.push(cap);
+      self.heap = Some(vec);
+    }
+  }
+
+  #[inline]
+  pub(super) fn truncate(&mut self, len: usize) {
+    if let Some(vec) = &mut self.heap {
+      vec.truncate(len);
+    } else {
+      self.inline_len = self.inline_len.min(len);
+    }
+  }
+
+  #[inline]
+  pub(super) fn as_slice(&self) -> &[Capture<'a>] {
+    self.heap.as_deref().unwrap_or(&self.inline[..self.inline_len])
+  }
+}
+
 pub(super) struct MatchCache {
   stride: usize,
   node_failed: Vec<u64>,
@@ -162,68 +209,75 @@ pub(super) fn build_params(param_names: &[Box<str>], captures: &[Capture<'_>]) -
   Params::from_entries(entries)
 }
 
-pub(super) fn match_dynamic<'a, 'p, S>(
-  node: &'a RouteNode<S>, segs: &'p [&'p str], offset: usize, method: &Method, captures: &mut Vec<Capture<'p>>, allowed: &mut Option<BTreeSet<&'a str>>, cache: &mut Option<MatchCache>,
-) -> Option<&'a RouteHandler<S>> {
-  if let Some(c) = cache.as_ref()
+pub(super) struct MatchState<'a, 'p> {
+  pub(super) segs: &'p [&'p str],
+  pub(super) method: &'p Method,
+  pub(super) node_count: usize,
+  pub(super) captures: CaptureBuf<'p>,
+  pub(super) allowed: &'p mut Option<BTreeSet<&'a str>>,
+  pub(super) cache: Option<MatchCache>,
+}
+
+pub(super) fn match_dynamic<'a, 'p, S>(node: &'a RouteNode<S>, offset: usize, st: &mut MatchState<'a, 'p>) -> Option<&'a RouteHandler<S>> {
+  if let Some(c) = st.cache.as_ref()
     && c.is_node_failed(node.id, offset)
   {
     return None;
   }
-  if let Some(&head) = segs.get(offset) {
+  if let Some(&head) = st.segs.get(offset) {
     if let Some(child) = node.static_children.get_by_hash(fx_hash_str(head), |k| &**k == head)
-      && let Some(hit) = match_dynamic(child, segs, offset + 1, method, captures, allowed, cache)
+      && let Some(hit) = match_dynamic(child, offset + 1, st)
     {
       return Some(hit);
     }
     if let Some(child) = &node.param_child {
-      let cp = captures.len();
-      captures.push(Capture::Segment(head));
-      if let Some(hit) = match_dynamic(child, segs, offset + 1, method, captures, allowed, cache) {
+      let cp = st.captures.len();
+      st.captures.push(Capture::Segment(head));
+      if let Some(hit) = match_dynamic(child, offset + 1, st) {
         return Some(hit);
       }
-      captures.truncate(cp);
+      st.captures.truncate(cp);
     }
     if let Some(child) = &node.wildcard_child {
-      let cp = captures.len();
+      let cp = st.captures.len();
       if child.has_children() {
-        let limit = cache.as_ref().map_or(segs.len(), |c| c.wild_min_failed(child.id));
+        let limit = st.cache.get_or_insert_with(|| MatchCache::new(st.node_count, st.segs.len())).wild_min_failed(child.id);
         for k in (offset..limit).rev() {
-          captures.push(Capture::Wildcard(&segs[offset..k]));
-          if let Some(hit) = match_dynamic(child, segs, k, method, captures, allowed, cache) {
+          st.captures.push(Capture::Wildcard(&st.segs[offset..k]));
+          if let Some(hit) = match_dynamic(child, k, st) {
             return Some(hit);
           }
-          captures.truncate(cp);
-          if let Some(c) = cache.as_mut() {
+          st.captures.truncate(cp);
+          if let Some(c) = st.cache.as_mut() {
             c.set_wild_min_failed(child.id, k);
           }
         }
       }
       if !child.handlers.is_empty() || child.wildcard_child.is_some() {
-        captures.push(Capture::Wildcard(&segs[offset..]));
-        if let Some(hit) = match_dynamic(child, segs, segs.len(), method, captures, allowed, cache) {
+        st.captures.push(Capture::Wildcard(&st.segs[offset..]));
+        if let Some(hit) = match_dynamic(child, st.segs.len(), st) {
           return Some(hit);
         }
-        captures.truncate(cp);
+        st.captures.truncate(cp);
       }
     }
   } else {
     if !node.handlers.is_empty() {
-      if let Some(hit) = find_handler(&node.handlers, method) {
+      if let Some(hit) = find_handler(&node.handlers, st.method) {
         return Some(hit);
       }
-      record_allowed(&node.handlers, allowed);
+      record_allowed(&node.handlers, st.allowed);
     }
     if let Some(child) = &node.wildcard_child {
-      let cp = captures.len();
-      captures.push(Capture::Wildcard(&[]));
-      if let Some(hit) = match_dynamic(child, segs, offset, method, captures, allowed, cache) {
+      let cp = st.captures.len();
+      st.captures.push(Capture::Wildcard(&[]));
+      if let Some(hit) = match_dynamic(child, offset, st) {
         return Some(hit);
       }
-      captures.truncate(cp);
+      st.captures.truncate(cp);
     }
   }
-  if let Some(c) = cache.as_mut() {
+  if let Some(c) = st.cache.as_mut() {
     c.mark_node_failed(node.id, offset);
   }
   None
@@ -391,16 +445,11 @@ pub(super) fn combine_param_names(prefix_params: &[Box<str>], inner: Box<[Box<st
   combined.into_boxed_slice()
 }
 
-pub(super) fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&str], node_count: &mut usize, has_wildcard_children: &mut bool) -> (&'a mut RouteNode<S>, Vec<Box<str>>, bool) {
+pub(super) fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&str], node_count: &mut usize) -> (&'a mut RouteNode<S>, Vec<Box<str>>) {
   let mut node = root;
   let mut param_names = Vec::new();
-  let mut seen_wildcard = false;
   for seg in segs {
-    if seen_wildcard {
-      *has_wildcard_children = true;
-    }
     if let Some(wild) = seg.strip_prefix('*') {
-      seen_wildcard = true;
       param_names.push(Box::from(wild));
       node = node.wildcard_child.get_or_insert_with(|| Box::new(next_node(node_count)));
     } else if let Some(param) = seg.strip_prefix(':') {
@@ -411,7 +460,7 @@ pub(super) fn walk_or_insert_trie<'a, S>(root: &'a mut RouteNode<S>, segs: &[&st
       node = insert_static_child(node, canonical.as_ref(), node_count);
     }
   }
-  (node, param_names, seen_wildcard)
+  (node, param_names)
 }
 
 pub(super) fn merge_route_node<S>(dst: &mut RouteNode<S>, src: RouteNode<S>, next_id: &mut usize, prefix_params: &[Box<str>]) {

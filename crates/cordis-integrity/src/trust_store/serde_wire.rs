@@ -21,13 +21,13 @@ impl_seq_seed!(
   }
 );
 #[derive(Clone, Copy)]
-struct CanonicalStrSeed<'a> {
-  err: Option<&'a ErrorSlot>,
-  max: usize,
-  kind: &'static str,
-  empty_err: &'static str,
-  label: &'static str,
-  normalize: fn(&str) -> Result<std::borrow::Cow<'_, str>, IntegrityError>,
+pub(super) struct CanonicalStrSeed<'a> {
+  pub(super) err: Option<&'a ErrorSlot>,
+  pub(super) max: usize,
+  pub(super) kind: &'static str,
+  pub(super) empty_err: &'static str,
+  pub(super) label: &'static str,
+  pub(super) normalize: fn(&str) -> Result<std::borrow::Cow<'_, str>, IntegrityError>,
 }
 impl<'de> de::DeserializeSeed<'de> for CanonicalStrSeed<'_> {
   type Value = String;

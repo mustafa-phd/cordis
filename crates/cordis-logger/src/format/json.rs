@@ -1,7 +1,7 @@
 use std::io::{self, Write as _};
 use std::sync::Arc;
 
-use cordis_integrity::ascii::fmt_i64;
+use cordis_integrity::ascii::{fmt_i64, fmt_u64, fmt_u128};
 use cordis_integrity::codec::DEFAULT_MAX_POSTCARD_DEPTH;
 use cordis_integrity::encode_hex_lower_stack;
 use serde::Serialize;
@@ -20,18 +20,42 @@ const LEVEL_LOWER: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
 const LEVEL_UPPER: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
 const OTLP_SEVERITY_NUMBER: [u8; 5] = [17, 13, 9, 5, 1];
 
-#[inline]
-fn fmt_u128(mut n: u128, buf: &mut [u8; 32]) -> &str {
-  let mut i = buf.len();
-  loop {
-    i -= 1;
-    buf[i] = b'0' + (n % 10) as u8;
-    n /= 10;
-    if n == 0 {
-      break;
-    }
+struct HexSpanIds {
+  tid: [u8; 32],
+  sid: [u8; 16],
+  pid: Option<[u8; 16]>,
+  flags: u8,
+}
+impl HexSpanIds {
+  fn from_msg(msg: &Message) -> Option<Self> {
+    let ctx = msg.valid_span_context()?;
+    Some(Self {
+      tid: encode_hex_lower_stack::<16, 32>(&ctx.trace_id()),
+      sid: encode_hex_lower_stack::<8, 16>(&ctx.span_id()),
+      pid: ctx.parent_span_id().map(|p| encode_hex_lower_stack::<8, 16>(&p)),
+      flags: ctx.trace_flags(),
+    })
   }
-  std::str::from_utf8(&buf[i..]).unwrap_or("0")
+  fn as_strs(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+    (std::str::from_utf8(&self.tid).ok(), std::str::from_utf8(&self.sid).ok(), self.pid.as_ref().and_then(|p| std::str::from_utf8(p).ok()))
+  }
+}
+
+fn finish_json_serialize(record: &impl Serialize, msg: &Message, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), String> {
+  buf.reserve(256.min(max_bytes));
+  let mut writer = BoundedVecWriter { buf, max_bytes, overflow: false };
+  let mut ser = serde_json::Serializer::with_formatter(&mut writer, SafeJsonFormatter);
+  let res = record.serialize(&mut ser).map_err(|e| e.to_string()).and_then(|()| writer.write_all(b"\n").map_err(|e| e.to_string()));
+  let overflow = writer.overflow;
+  if let Err(err) = res {
+    buf.clear();
+    if overflow {
+      check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
+      return Err(enc_err_msg(EncErr::MaxBytes, max_bytes));
+    }
+    return Err(err);
+  }
+  Ok(())
 }
 
 struct OtlpKeyValue<'a, V: Serialize> {
@@ -48,23 +72,23 @@ impl<V: Serialize> Serialize for OtlpKeyValue<'_, V> {
   }
 }
 
-struct OtlpStrValue<'a>(&'a str);
-impl Serialize for OtlpStrValue<'_> {
+struct OtlpTagged<'a, V: Serialize>(&'a str, V);
+impl<V: Serialize> Serialize for OtlpTagged<'_, V> {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
     let mut map = ser.serialize_map(Some(1))?;
-    map.serialize_entry("stringValue", self.0)?;
+    map.serialize_entry(self.0, &self.1)?;
     map.end()
   }
 }
 
-struct OtlpIntStrValue<'a>(&'a str);
-impl Serialize for OtlpIntStrValue<'_> {
+struct OtlpUintValue(u64);
+impl Serialize for OtlpUintValue {
   #[inline]
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-    let mut map = ser.serialize_map(Some(1))?;
-    map.serialize_entry("intValue", self.0)?;
-    map.end()
+    let mut buf = [0u8; 20];
+    let s = std::str::from_utf8(fmt_u64(self.0, &mut buf)).unwrap_or("0");
+    OtlpTagged(if self.0 <= i64::MAX as u64 { "intValue" } else { "stringValue" }, s).serialize(ser)
   }
 }
 
@@ -77,9 +101,7 @@ impl Serialize for OtlpArrayValues<'_> {
         ser.collect_seq(self.0.iter().map(|v| OtlpAnyValue(v, self.1)))
       }
     }
-    let mut map = ser.serialize_map(Some(1))?;
-    map.serialize_entry("values", &Values(self.0, self.1))?;
-    map.end()
+    OtlpTagged("values", Values(self.0, self.1)).serialize(ser)
   }
 }
 
@@ -92,9 +114,7 @@ impl Serialize for OtlpKvList<'_> {
         ser.collect_seq(self.0.iter().map(|(k, v)| OtlpKeyValue { key: k, value: OtlpAnyValue(v, self.1) }))
       }
     }
-    let mut map = ser.serialize_map(Some(1))?;
-    map.serialize_entry("values", &Values(self.0, self.1))?;
-    map.end()
+    OtlpTagged("values", Values(self.0, self.1)).serialize(ser)
   }
 }
 
@@ -102,39 +122,19 @@ struct OtlpAnyValue<'a>(&'a LogValue, usize);
 impl Serialize for OtlpAnyValue<'_> {
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
     match self.0 {
-      LogValue::String(s) => OtlpStrValue(s).serialize(ser),
-      LogValue::Bool(b) => {
-        let mut map = ser.serialize_map(Some(1))?;
-        map.serialize_entry("boolValue", b)?;
-        map.end()
-      }
+      LogValue::String(s) => OtlpTagged("stringValue", s.as_str()).serialize(ser),
+      LogValue::Bool(b) => OtlpTagged("boolValue", b).serialize(ser),
       LogValue::Int(n) => {
         let mut buf = [0u8; 21];
-        OtlpIntStrValue(std::str::from_utf8(fmt_i64(*n, &mut buf)).unwrap_or("0")).serialize(ser)
+        OtlpTagged("intValue", std::str::from_utf8(fmt_i64(*n, &mut buf)).unwrap_or("0")).serialize(ser)
       }
-      LogValue::Uint(n) => {
-        let mut buf = [0u8; 32];
-        let s = fmt_u128(u128::from(*n), &mut buf);
-        if *n <= i64::MAX as u64 { OtlpIntStrValue(s).serialize(ser) } else { OtlpStrValue(s).serialize(ser) }
-      }
-      LogValue::Float(f) if f.is_finite() => {
-        let mut map = ser.serialize_map(Some(1))?;
-        map.serialize_entry("doubleValue", f)?;
-        map.end()
-      }
+      LogValue::Uint(n) => OtlpUintValue(*n).serialize(ser),
+      LogValue::Float(f) if f.is_finite() => OtlpTagged("doubleValue", f).serialize(ser),
       LogValue::Float(_) => Err(S::Error::custom("cannot serialize non-finite float to JSON")),
       LogValue::Null => ser.serialize_map(Some(0))?.end(),
       LogValue::Array(_) | LogValue::Object(_) if self.1 >= DEFAULT_MAX_POSTCARD_DEPTH => Err(S::Error::custom(enc_err_msg(EncErr::Depth, 0))),
-      LogValue::Array(items) => {
-        let mut map = ser.serialize_map(Some(1))?;
-        map.serialize_entry("arrayValue", &OtlpArrayValues(items, self.1 + 1))?;
-        map.end()
-      }
-      LogValue::Object(obj) => {
-        let mut map = ser.serialize_map(Some(1))?;
-        map.serialize_entry("kvlistValue", &OtlpKvList(obj, self.1 + 1))?;
-        map.end()
-      }
+      LogValue::Array(items) => OtlpTagged("arrayValue", OtlpArrayValues(items, self.1 + 1)).serialize(ser),
+      LogValue::Object(obj) => OtlpTagged("kvlistValue", OtlpKvList(obj, self.1 + 1)).serialize(ser),
     }
   }
 }
@@ -142,13 +142,7 @@ impl Serialize for OtlpAnyValue<'_> {
 struct OtlpBody<'a>(&'a [LogValue]);
 impl Serialize for OtlpBody<'_> {
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-    if self.0.len() == 1 {
-      OtlpAnyValue(&self.0[0], 0).serialize(ser)
-    } else {
-      let mut map = ser.serialize_map(Some(1))?;
-      map.serialize_entry("arrayValue", &OtlpArrayValues(self.0, 0))?;
-      map.end()
-    }
+    if self.0.len() == 1 { OtlpAnyValue(&self.0[0], 0).serialize(ser) } else { OtlpTagged("arrayValue", OtlpArrayValues(self.0, 0)).serialize(ser) }
   }
 }
 
@@ -168,39 +162,24 @@ impl Serialize for OtlpAttributes<'_> {
   fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
     let mut seq = ser.serialize_seq(None)?;
     if !self.name.is_empty() {
-      seq.serialize_element(&OtlpKeyValue { key: "logger.name", value: OtlpStrValue(self.name) })?;
+      seq.serialize_element(&OtlpKeyValue { key: "logger.name", value: OtlpTagged("stringValue", self.name) })?;
     }
     self.bindings.try_for_each_entry(|k, v| seq.serialize_element(&OtlpKeyValue { key: k, value: OtlpAnyValue(v, 0) }))?;
-    if let Some(sn) = self.span_name {
-      seq.serialize_element(&OtlpKeyValue { key: "span.name", value: OtlpStrValue(sn) })?;
-    }
-    if let Some(pid) = self.parent_span_id {
-      seq.serialize_element(&OtlpKeyValue { key: "parent.span.id", value: OtlpStrValue(pid) })?;
-    }
-    if let Some(ts) = self.tracestate {
-      seq.serialize_element(&OtlpKeyValue { key: "tracestate", value: OtlpStrValue(ts) })?;
-    }
-    if let Some(path) = self.code_file_path {
-      seq.serialize_element(&OtlpKeyValue { key: "code.file.path", value: OtlpStrValue(path) })?;
-    }
-    if let Some(line) = self.code_line_number {
-      let mut buf = [0u8; 32];
-      seq.serialize_element(&OtlpKeyValue { key: "code.line.number", value: OtlpIntStrValue(fmt_u128(u128::from(line), &mut buf)) })?;
-    }
-    if let Some(tid) = self.thread_id {
-      let mut buf = [0u8; 32];
-      let s = fmt_u128(u128::from(tid), &mut buf);
-      if tid <= i64::MAX as u64 {
-        seq.serialize_element(&OtlpKeyValue { key: "thread.id", value: OtlpIntStrValue(s) })?;
-      } else {
-        seq.serialize_element(&OtlpKeyValue { key: "thread.id", value: OtlpStrValue(s) })?;
+    for (key, val) in [("span.name", self.span_name), ("parent.span.id", self.parent_span_id), ("tracestate", self.tracestate), ("code.file.path", self.code_file_path)] {
+      if let Some(s) = val {
+        seq.serialize_element(&OtlpKeyValue { key, value: OtlpTagged("stringValue", s) })?;
       }
     }
-    if let Some(tn) = self.thread_name {
-      seq.serialize_element(&OtlpKeyValue { key: "thread.name", value: OtlpStrValue(tn) })?;
+    if let Some(line) = self.code_line_number {
+      seq.serialize_element(&OtlpKeyValue { key: "code.line.number", value: OtlpUintValue(u64::from(line)) })?;
     }
-    if let Some(st) = self.exception_stacktrace {
-      seq.serialize_element(&OtlpKeyValue { key: "exception.stacktrace", value: OtlpStrValue(st) })?;
+    if let Some(tid) = self.thread_id {
+      seq.serialize_element(&OtlpKeyValue { key: "thread.id", value: OtlpUintValue(tid) })?;
+    }
+    for (key, val) in [("thread.name", self.thread_name), ("exception.stacktrace", self.exception_stacktrace)] {
+      if let Some(s) = val {
+        seq.serialize_element(&OtlpKeyValue { key, value: OtlpTagged("stringValue", s) })?;
+      }
     }
     seq.end()
   }
@@ -241,23 +220,14 @@ impl Serialize for OtlpLogRecord<'_> {
 }
 
 fn encode_otlp_json_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
-  let max_bytes = scratch.max_bytes;
-  let mut ts_buf = [0u8; 32];
-  let time_unix_nano = fmt_u128(u128::from(msg.ts) * 1_000_000, &mut ts_buf);
-  let (tid_buf, sid_buf, pid_buf);
-  let (span_name, trace_id, span_id, parent_span_id, flags, tracestate) = match msg.valid_span_context() {
-    Some(ctx) => {
-      tid_buf = encode_hex_lower_stack::<16, 32>(&ctx.trace_id());
-      sid_buf = encode_hex_lower_stack::<8, 16>(&ctx.span_id());
-      let parent_span_id = match ctx.parent_span_id() {
-        Some(pid) => {
-          pid_buf = encode_hex_lower_stack::<8, 16>(&pid);
-          std::str::from_utf8(&pid_buf).ok()
-        }
-        None => None,
-      };
+  let mut ts_buf = [0u8; 40];
+  let time_unix_nano = std::str::from_utf8(fmt_u128(u128::from(msg.ts) * 1_000_000, &mut ts_buf)).unwrap_or("0");
+  let hex = HexSpanIds::from_msg(msg);
+  let (span_name, trace_id, span_id, parent_span_id, flags, tracestate) = match hex.as_ref() {
+    Some(h) => {
+      let (tid, sid, pid) = h.as_strs();
       let tracestate = msg.tracestate.as_deref().filter(|ts| !ts.is_empty()).map(TraceState::as_str);
-      (msg.span_name.as_deref(), std::str::from_utf8(&tid_buf).ok(), std::str::from_utf8(&sid_buf).ok(), parent_span_id, Some(u32::from(ctx.trace_flags())), tracestate)
+      (msg.span_name.as_deref(), tid, sid, pid, Some(u32::from(h.flags)), tracestate)
     }
     None => (None, None, None, None, None, None),
   };
@@ -282,20 +252,7 @@ fn encode_otlp_json_into(opts: FormatOptions, msg: &Message, scratch: &mut Encod
     span_id,
     flags,
   };
-  scratch.buf.reserve(256.min(max_bytes));
-  let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };
-  let mut ser = serde_json::Serializer::with_formatter(&mut writer, SafeJsonFormatter);
-  let res = record.serialize(&mut ser).map_err(|e| e.to_string()).and_then(|()| writer.write_all(b"\n").map_err(|e| e.to_string()));
-  let overflow = writer.overflow;
-  if let Err(err) = res {
-    scratch.buf.clear();
-    if overflow {
-      check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
-      return Err(enc_err_msg(EncErr::MaxBytes, max_bytes));
-    }
-    return Err(err);
-  }
-  Ok(())
+  finish_json_serialize(&record, msg, &mut scratch.buf, scratch.max_bytes)
 }
 
 struct BoundedVecWriter<'a> {
@@ -560,7 +517,6 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     return encode_otlp_json_into(opts, msg, scratch);
   }
   let (core_slots, core_len_mask) = scratch.resolve_json_core_slots(&opts.json)?;
-  let max_bytes = scratch.max_bytes;
   let iso_ok = opts.timestamps && !matches!(opts.timestamp_format, TimestampFormat::EpochMs) && scratch.update_civil_ts(msg.ts);
   let ts = opts.timestamps.then(|| {
     if matches!(opts.timestamp_format, TimestampFormat::EpochMs) || (matches!(opts.timestamp_format, TimestampFormat::Iso8601) && !iso_ok) {
@@ -570,21 +526,13 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
       JsonTs::Ascii(std::str::from_utf8(slice).unwrap_or(""))
     }
   });
-  let (tid_buf, sid_buf, pid_buf);
-  let (span_name, spans, trace_id, span_id, parent_span_id, trace_flags, tracestate) = match msg.valid_span_context() {
-    Some(ctx) => {
-      tid_buf = encode_hex_lower_stack::<16, 32>(&ctx.trace_id());
-      sid_buf = encode_hex_lower_stack::<8, 16>(&ctx.span_id());
-      let parent_span_id = match ctx.parent_span_id() {
-        Some(pid) => {
-          pid_buf = encode_hex_lower_stack::<8, 16>(&pid);
-          std::str::from_utf8(&pid_buf).ok()
-        }
-        None => None,
-      };
+  let hex = HexSpanIds::from_msg(msg);
+  let (span_name, spans, trace_id, span_id, parent_span_id, trace_flags, tracestate) = match hex.as_ref() {
+    Some(h) => {
+      let (tid, sid, pid) = h.as_strs();
       let spans = opts.span_list.then(|| msg.span_names()).filter(|s| !s.is_empty());
       let tracestate = msg.tracestate.as_deref().filter(|ts| !ts.is_empty()).map(TraceState::as_str);
-      (msg.span_name.as_deref(), spans, std::str::from_utf8(&tid_buf).ok(), std::str::from_utf8(&sid_buf).ok(), parent_span_id, (ctx.trace_flags() != 0).then_some(ctx.trace_flags()), tracestate)
+      (msg.span_name.as_deref(), spans, tid, sid, pid, (h.flags != 0).then_some(h.flags), tracestate)
     }
     None => (None, None, None, None, None, None, None),
   };
@@ -643,18 +591,5 @@ pub(super) fn encode_json_into(opts: FormatOptions, msg: &Message, scratch: &mut
     thread_name,
     exception_stacktrace,
   };
-  scratch.buf.reserve(256.min(max_bytes));
-  let mut writer = BoundedVecWriter { buf: &mut scratch.buf, max_bytes, overflow: false };
-  let mut ser = serde_json::Serializer::with_formatter(&mut writer, SafeJsonFormatter);
-  let res = env.serialize(&mut ser).map_err(|e| e.to_string()).and_then(|()| writer.write_all(b"\n").map_err(|e| e.to_string()));
-  let overflow = writer.overflow;
-  if let Err(err) = res {
-    scratch.buf.clear();
-    if overflow {
-      check_msg_depth(msg).map_err(|e| enc_err_msg(e, max_bytes))?;
-      return Err(enc_err_msg(EncErr::MaxBytes, max_bytes));
-    }
-    return Err(err);
-  }
-  Ok(())
+  finish_json_serialize(&env, msg, &mut scratch.buf, scratch.max_bytes)
 }

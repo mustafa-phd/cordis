@@ -197,15 +197,7 @@ impl ResponseWriter {
   }
   pub fn start(mut self, status: u16, headers: impl Into<HttpHeaders>) -> Result<OutgoingBodyWriter, HttpError> {
     let mut headers = headers.into();
-    if !self.extra_headers.is_empty() {
-      if headers.is_empty() {
-        headers = core::mem::take(&mut self.extra_headers);
-      } else {
-        for (k, v) in self.extra_headers.iter() {
-          headers.append(k, v);
-        }
-      }
-    }
+    merge_headers_replace(&mut headers, core::mem::take(&mut self.extra_headers));
     validate_head(status, &headers)?;
     self.start_validated(status, headers)
   }

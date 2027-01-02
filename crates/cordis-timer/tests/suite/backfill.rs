@@ -5,7 +5,7 @@ use std::sync::{
 use std::time::Duration;
 
 use cordis_core::Context;
-use cordis_timer::{BackfillRequest, CronSchedule, JobContext, JobOptions, OverlapPolicy, ScheduleError, TimerSchedule, TimerService};
+use cordis_timer::{BackfillRequest, CronSchedule, JobContext, JobOptions, JobOptionsUpdate, OverlapPolicy, ScheduleError, TimerSchedule, TimerService};
 use tokio::sync::Notify;
 
 use crate::common::{utc_ms, yield_until};
@@ -318,4 +318,120 @@ async fn cancel_other_backfill_preempts_inflight_once_and_runs_all_entries_in_or
   assert_eq!(preempted.load(Ordering::SeqCst), 1, "in-flight CancelOther run should be preempted exactly once");
   assert_eq!(*backfill_seen.lock().unwrap(), expected);
   h.cancel();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn parallel_backfill_on_non_allow_all_job_refills_freed_slots_without_wave_barrier() {
+  let timer = TimerService;
+  for base_policy in [OverlapPolicy::Skip, OverlapPolicy::BufferOne, OverlapPolicy::BufferAll] {
+    let root = Context::new();
+    let gates: Arc<Vec<Notify>> = Arc::new((0..4).map(|_| Notify::new()).collect());
+    let started = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+
+    let (gates_cl, st_cl, act_cl, dn_cl) = (Arc::clone(&gates), Arc::clone(&started), Arc::clone(&active), Arc::clone(&done));
+    let h = timer
+      .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(base_policy).with_max_concurrent_runs(2), move |_jctx: JobContext| {
+        let (gates, st, act, dn) = (Arc::clone(&gates_cl), Arc::clone(&st_cl), Arc::clone(&act_cl), Arc::clone(&dn_cl));
+        async move {
+          let idx = st.fetch_add(1, Ordering::SeqCst);
+          act.fetch_add(1, Ordering::SeqCst);
+          gates[idx].notified().await;
+          act.fetch_sub(1, Ordering::SeqCst);
+          dn.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    let out = h.backfill(BackfillRequest::new(0, 180_000).with_overlap(OverlapPolicy::AllowAll)).unwrap();
+    assert_eq!(out.enqueued(), 4);
+
+    // Wave 1: entries 0 and 1 run concurrently.
+    yield_until(|| started.load(Ordering::SeqCst) == 2 && active.load(Ordering::SeqCst) == 2, "first two parallel backfill runs started").await;
+
+    // Release ONLY entry 0 while entry 1 remains blocked: entry 2 must start immediately without waiting for entry 1.
+    gates[0].notify_one();
+    yield_until(|| done.load(Ordering::SeqCst) == 1 && started.load(Ordering::SeqCst) == 3 && active.load(Ordering::SeqCst) == 2, "entry 2 refilled freed slot while entry 1 still running").await;
+
+    // Release ONLY entry 2 while entry 1 is still blocked: entry 3 must start immediately too.
+    gates[2].notify_one();
+    yield_until(|| done.load(Ordering::SeqCst) == 2 && started.load(Ordering::SeqCst) == 4 && active.load(Ordering::SeqCst) == 2, "entry 3 refilled freed slot while entry 1 still running").await;
+
+    // Release remaining entries 1 and 3.
+    gates[1].notify_one();
+    gates[3].notify_one();
+    yield_until(|| done.load(Ordering::SeqCst) == 4 && active.load(Ordering::SeqCst) == 0, "all four parallel backfill runs completed").await;
+
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn live_concurrency_increase_immediately_refills_queued_parallel_backfill_on_active_and_paused_jobs() {
+  let timer = TimerService;
+  for pause_job in [false, true] {
+    let root = Context::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+
+    let (st_cl, act_cl, dn_cl, rel_cl) = (Arc::clone(&started), Arc::clone(&active), Arc::clone(&done), Arc::clone(&release));
+    let h = timer
+      .schedule_in_with_context(&root, TimerSchedule::Every(Duration::from_secs(60)), JobOptions::new().with_overlap(OverlapPolicy::Skip).with_max_concurrent_runs(1), move |_jctx: JobContext| {
+        let (st, act, dn, rel) = (Arc::clone(&st_cl), Arc::clone(&act_cl), Arc::clone(&dn_cl), Arc::clone(&rel_cl));
+        async move {
+          st.fetch_add(1, Ordering::SeqCst);
+          act.fetch_add(1, Ordering::SeqCst);
+          rel.notified().await;
+          act.fetch_sub(1, Ordering::SeqCst);
+          dn.fetch_add(1, Ordering::SeqCst);
+        }
+      })
+      .unwrap();
+
+    if pause_job {
+      assert!(h.pause());
+      assert!(h.is_paused());
+    }
+
+    let out = h.backfill(BackfillRequest::new(0, 180_000).with_overlap(OverlapPolicy::AllowAll)).unwrap();
+    assert_eq!(out.enqueued(), 4);
+    yield_until(|| started.load(Ordering::SeqCst) == 1 && active.load(Ordering::SeqCst) == 1, "initial single-slot backfill run started").await;
+
+    // Increase max_concurrent_runs live from 1 -> 3 while entry 0 is still blocked.
+    h.update_options(JobOptionsUpdate::new().with_max_concurrent_runs(Some(3))).unwrap();
+    if pause_job {
+      // Raising max_concurrent_runs on a paused job must NOT wake queued work on update_options.
+      for _ in 0..8 {
+        tokio::task::yield_now().await;
+      }
+      assert!(h.is_paused());
+      assert_eq!(started.load(Ordering::SeqCst), 1, "paused job must not wake queued backfill on update_options");
+      assert_eq!(active.load(Ordering::SeqCst), 1);
+
+      // Completing entry 0 drops active below the raised cap and must immediately refill all 3 remaining parallel backfill runs.
+      release.notify_one();
+      yield_until(
+        || done.load(Ordering::SeqCst) == 1 && started.load(Ordering::SeqCst) == 4 && active.load(Ordering::SeqCst) == 3,
+        "releasing a slot on a paused job refilled queued parallel backfill up to the raised cap",
+      )
+      .await;
+    } else {
+      yield_until(|| started.load(Ordering::SeqCst) == 3 && active.load(Ordering::SeqCst) == 3, "live concurrency increase refilled 2 queued backfill slots").await;
+      assert_eq!(done.load(Ordering::SeqCst), 0);
+
+      // Release all in-flight runs; entry 3 drains and finishes.
+      release.notify_waiters();
+      yield_until(|| done.load(Ordering::SeqCst) == 3 && started.load(Ordering::SeqCst) == 4 && active.load(Ordering::SeqCst) == 1, "final backfill run started").await;
+    }
+    release.notify_waiters();
+    yield_until(|| done.load(Ordering::SeqCst) == 4 && active.load(Ordering::SeqCst) == 0, "all four backfill runs completed").await;
+    assert_eq!(h.is_paused(), pause_job, "paused state must be preserved");
+
+    h.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
 }

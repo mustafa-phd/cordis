@@ -769,22 +769,56 @@ fn runtime_queue_resize_reports_error_for_unsupported_and_shared_exporters() {
   use cordis_logger::ConsoleExporter;
 
   let svc = LoggerService::with_buffer_capacity(0);
-  let console_id = svc.console_exporter_id().expect("default shared console exporter");
+  let console_id = svc.console_exporter_id().expect("default console exporter");
 
-  // Shared ConsoleExporter cannot resize its global worker queue.
+  // Default ConsoleExporter (constructed via ConsoleExporter::new()) supports live queue resizing on native.
   let initial_console = svc.exporter_config(console_id).unwrap();
   #[cfg(not(target_arch = "wasm32"))]
-  let expected_console_err = "cannot resize shared console exporter queue";
+  {
+    assert_eq!(
+      svc.modify_exporter_config(console_id, |cfg| {
+        cfg.queue_capacity = 16;
+        cfg.queue_max_bytes = 8 * 1024;
+        cfg.levels = LogLevelFilter::parse("trace");
+      }),
+      Ok(true)
+    );
+    let updated_console = svc.exporter_config(console_id).unwrap();
+    assert_eq!(updated_console.queue_capacity, 16);
+    assert_eq!(updated_console.queue_max_bytes, 8 * 1024);
+    assert_eq!(updated_console.levels, LogLevelFilter::parse("trace"));
+  }
   #[cfg(target_arch = "wasm32")]
-  let expected_console_err = "exporter does not support runtime queue limit updates";
+  {
+    assert_eq!(
+      svc.modify_exporter_config(console_id, |cfg| {
+        cfg.queue_capacity = 16;
+        cfg.levels = LogLevelFilter::parse("trace");
+      }),
+      Err("exporter does not support runtime queue limit updates")
+    );
+    assert_eq!(svc.exporter_config(console_id), Some(initial_console));
+  }
+  let _ = initial_console;
+
+  // Explicit opt-in ConsoleExporter::shared() rejects custom queue limits at construction and runtime resize.
+  assert_eq!(ConsoleExporter::try_shared_with_config(ExporterConfig::new().with_queue_capacity(32)).err(), Some("shared console exporter requires default queue limits"));
+  let shared = Arc::new(ConsoleExporter::shared());
+  let shared_id = svc.register_exporter(shared.clone());
+  let initial_shared = svc.exporter_config(shared_id).unwrap();
+  #[cfg(not(target_arch = "wasm32"))]
+  let expected_shared_err = "cannot resize shared console exporter queue";
+  #[cfg(target_arch = "wasm32")]
+  let expected_shared_err = "exporter does not support runtime queue limit updates";
   assert_eq!(
-    svc.modify_exporter_config(console_id, |cfg| {
+    svc.modify_exporter_config(shared_id, |cfg| {
       cfg.queue_capacity = 16;
       cfg.levels = LogLevelFilter::parse("trace");
     }),
-    Err(expected_console_err)
+    Err(expected_shared_err)
   );
-  assert_eq!(svc.exporter_config(console_id), Some(initial_console));
+  assert_eq!(svc.exporter_config(shared_id), Some(initial_shared));
+  shared.shutdown();
 
   // Custom Exporter that does not override update_queue_limits reports explicit error on queue change,
   // while non-queue config updates continue to succeed.
@@ -805,7 +839,7 @@ fn runtime_queue_resize_reports_error_for_unsupported_and_shared_exporters() {
     Ok(true)
   );
 
-  // Dedicated ConsoleExporter (constructed with non-default queue limits) supports dynamic resizing on native.
+  // Dedicated ConsoleExporter with custom initial queue limits also supports dynamic resizing on native.
   #[cfg(not(target_arch = "wasm32"))]
   {
     let dedicated = Arc::new(ConsoleExporter::with_config(ExporterConfig::new().with_queue_capacity(64).with_queue_max_bytes(8 * 1024)));

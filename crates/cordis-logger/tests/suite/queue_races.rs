@@ -340,3 +340,59 @@ fn update_queue_limits_after_shutdown_returns_disconnected() {
   post_exp.shutdown();
   assert_eq!(post_exp.update_queue_limits(8, 1024), Err("exporter worker disconnected"));
 }
+
+#[test]
+fn shared_queue_shrink_records_debt_before_reclaim_and_retires_cached_shard_tokens() {
+  const INITIAL_CAP: usize = 64;
+  const INITIAL_MAX_BYTES: usize = 1024 * 1024;
+  const SHRUNK_CAP: usize = 2;
+  const SHRUNK_MAX_BYTES: usize = 512;
+  const IDLE_THREADS: usize = 12;
+
+  let gate = WriteGate::new();
+  let out = SharedBuf::default();
+  let cfg = ExporterConfig::new().with_timestamps(false).with_backpressure(BackpressureMode::Lossy).with_queue_capacity(INITIAL_CAP).with_queue_max_bytes(INITIAL_MAX_BYTES);
+  let exp = Arc::new(WriterExporter::with_config(GatedWriter::new(Arc::clone(&gate), out.clone(), false), cfg));
+
+  // Pause the worker with a >64 KiB record so subsequent shard budgets stay cached while in flight.
+  let trigger = "t".repeat(65 * 1024);
+  exp.export(&make_msg(1, 1_700_000_000_001, "shrink", LoggerType::Info, &trigger)).expect("trigger record must succeed");
+  gate.wait_entered();
+
+  // Populate cached per-shard tokens across 12 threads (each pulls batch_items=4, uses 1, strands 3).
+  std::thread::scope(|s| {
+    for i in 0..IDLE_THREADS {
+      let exp = Arc::clone(&exp);
+      s.spawn(move || {
+        let sn = (i + 2) as u64;
+        exp.export(&make_msg(sn, 1_700_000_000_000 + sn, "shard", LoggerType::Info, "ok")).expect("initial shard record must succeed");
+      });
+    }
+  });
+
+  // Shrink queue limits well below the 13 in-flight records: debt must be recorded before reclaiming
+  // shard budgets, and reclaim_to_global must retire debt before returning cached tokens to global_avail.
+  exp.update_queue_limits(SHRUNK_CAP, SHRUNK_MAX_BYTES).expect("shrink resize must succeed");
+
+  // Because 13 records are still in flight (exceeding shrunk cap=2 and bytes=512), a new record
+  // must immediately hit queue full rather than borrowing stale cached shard tokens.
+  let err = exp.export(&make_msg(99, 1_700_000_000_099, "shrink", LoggerType::Info, "after-shrink")).expect_err("shrunk queue with in-flight debt must reject new lossy records");
+  assert!(err.contains("queue full"), "expected queue full error after shrink, got: {err}");
+  assert_eq!(exp.dropped_count(), 1);
+
+  // Release the worker and flush so all in-flight records pay down the shrink debt cleanly.
+  gate.release();
+  exp.flush();
+  assert_eq!(out.line_count(), 1 + IDLE_THREADS);
+
+  // Once debt is paid down, shrunk limits are active: small records fit, oversized records are dropped.
+  exp.export(&make_msg(100, 1_700_000_000_100, "shrink", LoggerType::Info, "fits")).expect("small record must succeed once shrink debt is retired");
+  let oversized = "x".repeat(SHRUNK_MAX_BYTES + 64);
+  let err2 = exp.export(&make_msg(101, 1_700_000_000_101, "shrink", LoggerType::Info, &oversized)).expect_err("oversized record must be rejected under shrunk max_bytes");
+  assert!(err2.contains("queue full"), "expected queue full for oversized record, got: {err2}");
+  assert_eq!(exp.dropped_count(), 2);
+
+  exp.flush();
+  exp.shutdown();
+  assert_eq!(out.line_count(), 1 + IDLE_THREADS + 1);
+}

@@ -6,9 +6,12 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::hash::{Blake3Hash, StackBlake3Hasher};
 use crate::pqc::MlDsa65PublicKey;
 use crate::trust_store::TrustStore;
-use crate::trust_store::delegation::{PathDelegation, hash_prefix_matches, normalize_hash_prefix, normalize_path_pattern, pattern_matches, target_path_hash_hex, validate_delegation_name};
+use crate::trust_store::delegation::{
+  DelegationIndex, DelegationRule, PathDelegation, for_each_rule_bit, normalize_paths_and_prefixes, validate_canonical_paths_and_prefixes, validate_delegation_name,
+};
+use core::ops::ControlFlow;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::sync::Arc;
 
 pub const DEFAULT_MAX_DELEGATION_DEPTH: usize = 16;
 pub const MAX_DELEGATION_DEPTH: usize = 32;
@@ -85,21 +88,7 @@ impl DelegatedRole {
     self.key_ids.sort_unstable();
     self.key_ids.dedup();
     self.validate_common()?;
-    for pat in &mut self.paths {
-      if let Cow::Owned(norm) = normalize_path_pattern(pat)? {
-        *pat = norm;
-      }
-    }
-    if !self.path_hash_prefixes.is_empty() {
-      for pfx in &mut self.path_hash_prefixes {
-        if let Cow::Owned(norm) = normalize_hash_prefix(pfx)? {
-          *pfx = norm;
-        }
-      }
-      self.path_hash_prefixes.sort_unstable();
-      self.path_hash_prefixes.dedup();
-    }
-    Ok(())
+    normalize_paths_and_prefixes(&mut self.paths, &mut self.path_hash_prefixes)
   }
 
   pub(super) fn validate_canonical(&self) -> Result<(), IntegrityError> {
@@ -107,35 +96,16 @@ impl DelegatedRole {
     if !self.key_ids.windows(2).all(|w| w[0] < w[1]) {
       return Err(ser_err(format!("TUF delegated role {:?} key_ids must be strictly sorted and unique", self.name)));
     }
-    for pat in &self.paths {
-      if normalize_path_pattern(pat)?.as_ref() != pat.as_str() {
-        return Err(ser_err(format!("non-canonical TUF delegated role path pattern {pat:?}")));
-      }
-    }
-    for pfx in &self.path_hash_prefixes {
-      if normalize_hash_prefix(pfx)?.as_ref() != pfx.as_str() {
-        return Err(ser_err(format!("non-canonical TUF delegated role hash prefix {pfx:?}")));
-      }
-    }
-    if !self.path_hash_prefixes.windows(2).all(|w| w[0] < w[1]) {
-      return Err(ser_err(format!("TUF delegated role {:?} path_hash_prefixes must be strictly sorted and unique", self.name)));
-    }
-    Ok(())
-  }
-
-  #[inline]
-  pub(super) fn matches_normalized(&self, normalized_path: &str, target_hash_hex: &mut Option<[u8; 64]>) -> bool {
-    if !self.path_hash_prefixes.is_empty() {
-      let buf = target_hash_hex.get_or_insert_with(|| target_path_hash_hex(normalized_path));
-      hash_prefix_matches(&self.path_hash_prefixes, core::str::from_utf8(buf).unwrap_or(""))
-    } else {
-      self.paths.iter().any(|pat| pattern_matches(pat, normalized_path))
-    }
+    validate_canonical_paths_and_prefixes(&self.name, &self.paths, &self.path_hash_prefixes, "TUF delegated role")
   }
 
   /// Stable fingerprint of this role's authorization policy (`name`, `threshold`, `key_ids`) used to
   /// scope cached verifications so distinct parent delegations cannot confuse authorization.
-  pub(super) fn auth_fingerprint(&self, parent_keys: &[MlDsa65PublicKey]) -> Blake3Hash {
+  ///
+  /// Each `key_id` is already the cached BLAKE3 digest of the corresponding 1,952-byte ML-DSA-65
+  /// public key, so hashing the digests cryptographically commits to every authorized key without
+  /// rehashing raw public key bytes on lookup.
+  pub(super) fn auth_fingerprint(&self) -> Blake3Hash {
     let mut h = StackBlake3Hasher::<256>::new();
     h.update(b"cordis:integrity:tuf-delegation-auth:v1\0");
     h.update_len_prefixed(self.name.as_bytes());
@@ -143,11 +113,39 @@ impl DelegatedRole {
     h.update(&(self.key_ids.len() as u64).to_le_bytes());
     for id in &self.key_ids {
       h.update(id.as_bytes());
-      if let Ok(idx) = parent_keys.binary_search_by_key(id, MlDsa65PublicKey::key_id) {
-        h.update(parent_keys[idx].as_bytes());
-      }
     }
     h.finalize()
+  }
+}
+
+impl DelegationRule for DelegatedRole {
+  #[inline]
+  fn roles_bits(&self) -> u8 {
+    u8::MAX
+  }
+  #[inline]
+  fn path_patterns(&self) -> &[String] {
+    &self.paths
+  }
+  #[inline]
+  fn path_hash_prefixes(&self) -> &[String] {
+    &self.path_hash_prefixes
+  }
+}
+
+/// Precompiled per-role delegation index and cached authorization fingerprints built once when a
+/// [`VerifiedTargets`] handle is constructed.
+#[derive(Debug, Clone)]
+pub(super) struct DelegatedRoleIndex {
+  matcher: DelegationIndex,
+  auth_fingerprints: Vec<Blake3Hash>,
+}
+
+impl DelegatedRoleIndex {
+  pub(super) fn build(delegations: &TargetsDelegations) -> Self {
+    let matcher = DelegationIndex::from_rules(&delegations.roles);
+    let auth_fingerprints = delegations.roles.iter().map(DelegatedRole::auth_fingerprint).collect();
+    Self { matcher, auth_fingerprints }
   }
 }
 
@@ -300,12 +298,12 @@ pub(super) struct DelegationSearchCtx<'a, 'b, F> {
   pub(super) now_unix_secs: u64,
   pub(super) max_depth: usize,
   pub(super) max_roles_visited: usize,
-  pub(super) cache: &'b mut FxHashMap<(String, Blake3Hash), VerifiedTargets>,
+  pub(super) cache: &'b mut FxHashMap<Blake3Hash, Arc<VerifiedTargets>>,
   pub(super) ancestors: FxHashSet<String>,
   pub(super) visited: FxHashSet<Blake3Hash>,
   pub(super) roles_visited: usize,
   pub(super) first_verify_err: Option<IntegrityError>,
-  pub(super) target_hash_hex: Option<[u8; 64]>,
+  pub(super) target_digest: Option<Blake3Hash>,
   pub(super) fetch_role: F,
 }
 
@@ -317,53 +315,50 @@ where
   if let Some(entry) = current.targets().get(normalized_path) {
     return Ok(SearchOutcome::Found(entry.clone()));
   }
-  let Some(delegations) = current.delegations() else {
+  let (Some(delegations), Some(role_index)) = (current.delegations(), current.delegation_index()) else {
     return Ok(SearchOutcome::NotFound);
   };
 
-  for role_spec in &delegations.roles {
-    if !role_spec.matches_normalized(normalized_path, &mut ctx.target_hash_hex) {
-      continue;
-    }
-    let auth_fp = role_spec.auth_fingerprint(&delegations.keys);
+  let matched = role_index.matcher.match_rules_with_digest(&delegations.roles, normalized_path, u8::MAX, &mut ctx.target_digest);
+  match for_each_rule_bit(&matched, |role_idx| {
+    let role_spec = &delegations.roles[role_idx];
+    let auth_fp = role_index.auth_fingerprints[role_idx];
     if ctx.ancestors.contains(role_spec.name.as_str()) || ctx.visited.contains(&auth_fp) {
-      if role_spec.terminating {
-        return Ok(SearchOutcome::Terminated);
-      }
-      continue;
+      return if role_spec.terminating { ControlFlow::Break(Ok(SearchOutcome::Terminated)) } else { ControlFlow::Continue(()) };
     }
     if depth >= ctx.max_depth {
-      return Err(IntegrityError::LimitExceeded { kind: "TUF delegation depth", limit: ctx.max_depth, actual: depth.saturating_add(1) });
+      return ControlFlow::Break(Err(IntegrityError::LimitExceeded { kind: "TUF delegation depth", limit: ctx.max_depth, actual: depth.saturating_add(1) }));
     }
     if ctx.roles_visited >= ctx.max_roles_visited {
-      return Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: ctx.max_roles_visited, actual: ctx.roles_visited.saturating_add(1) });
+      return ControlFlow::Break(Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: ctx.max_roles_visited, actual: ctx.roles_visited.saturating_add(1) }));
     }
     ctx.roles_visited = ctx.roles_visited.saturating_add(1);
 
-    let cache_key = (role_spec.name.clone(), auth_fp);
-    let verified_child = if let Some(cached) = ctx.cache.get(&cache_key) {
-      cached.clone()
+    let verified_child = if let Some(cached) = ctx.cache.get(&auth_fp) {
+      Arc::clone(cached)
     } else {
-      let Some(raw_bytes) = (ctx.fetch_role)(&role_spec.name)? else {
+      let raw_opt = match (ctx.fetch_role)(&role_spec.name) {
+        Ok(opt) => opt,
+        Err(err) => return ControlFlow::Break(Err(err)),
+      };
+      let Some(raw_bytes) = raw_opt else {
         ctx.visited.insert(auth_fp);
-        if role_spec.terminating {
-          return Ok(SearchOutcome::Terminated);
-        }
-        continue;
+        return if role_spec.terminating { ControlFlow::Break(Ok(SearchOutcome::Terminated)) } else { ControlFlow::Continue(()) };
       };
       match verify_delegated_role_at(ctx.store, ctx.snapshot, delegations, role_spec, raw_bytes.as_ref(), ctx.now_unix_secs) {
         Ok(verified) => {
-          ctx.cache.insert(cache_key, verified.clone());
-          verified
+          let arc = Arc::new(verified);
+          ctx.cache.insert(auth_fp, Arc::clone(&arc));
+          arc
         }
         Err(err) => {
           if role_spec.terminating {
-            return Err(err);
+            return ControlFlow::Break(Err(err));
           }
           if ctx.first_verify_err.is_none() {
             ctx.first_verify_err = Some(err);
           }
-          continue;
+          return ControlFlow::Continue(());
         }
       }
     };
@@ -373,16 +368,20 @@ where
     let outcome = resolve_target_dfs(ctx, &verified_child, normalized_path, depth + 1);
     ctx.ancestors.remove(role_spec.name.as_str());
 
-    match outcome? {
-      SearchOutcome::Found(entry) => return Ok(SearchOutcome::Found(entry)),
-      SearchOutcome::Terminated => return Ok(SearchOutcome::Terminated),
-      SearchOutcome::NotFound => {
+    match outcome {
+      Ok(SearchOutcome::Found(entry)) => ControlFlow::Break(Ok(SearchOutcome::Found(entry))),
+      Ok(SearchOutcome::Terminated) => ControlFlow::Break(Ok(SearchOutcome::Terminated)),
+      Ok(SearchOutcome::NotFound) => {
         if role_spec.terminating {
-          return Ok(SearchOutcome::Terminated);
+          ControlFlow::Break(Ok(SearchOutcome::Terminated))
+        } else {
+          ControlFlow::Continue(())
         }
       }
+      Err(err) => ControlFlow::Break(Err(err)),
     }
+  }) {
+    ControlFlow::Break(res) => res,
+    ControlFlow::Continue(()) => Ok(SearchOutcome::NotFound),
   }
-
-  Ok(SearchOutcome::NotFound)
 }
