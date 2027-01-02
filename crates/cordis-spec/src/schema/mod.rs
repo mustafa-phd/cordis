@@ -199,6 +199,8 @@ pub enum SchemaKind {
     to: Box<SchemaType>,
   },
   Null,
+  Any,
+  Never,
   DiscriminatedUnion {
     discriminator: String,
     #[serde(with = "guarded")]

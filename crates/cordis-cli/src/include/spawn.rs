@@ -47,6 +47,24 @@ enum BuiltinIntercept {
   Logger(cordis_logger::LoggerIntercept),
   #[cfg(feature = "template")]
   Template(cordis_template::TemplateInterceptMeta),
+  #[cfg(feature = "server")]
+  Server(cordis_server::ServerIntercept),
+  #[cfg(feature = "http")]
+  Http(Box<cordis_http::HttpConfig>),
+}
+fn strip_required_key(meta: &ConfigValue) -> std::borrow::Cow<'_, ConfigValue> {
+  if let ConfigValue::Object(entries) = meta
+    && entries.contains_key("required")
+  {
+    let mut filtered = cordis_spec::ConfigObject::with_capacity(entries.len().saturating_sub(1));
+    for (k, v) in entries {
+      if k != "required" {
+        filtered.insert(k.clone(), v.clone());
+      }
+    }
+    return std::borrow::Cow::Owned(ConfigValue::Object(filtered));
+  }
+  std::borrow::Cow::Borrowed(meta)
 }
 fn parse_builtin_intercept(canon: &str, meta: &ConfigValue) -> Result<Option<BuiltinIntercept>, (&'static str, String)> {
   match canon {
@@ -58,7 +76,33 @@ fn parse_builtin_intercept(canon: &str, meta: &ConfigValue) -> Result<Option<Bui
       #[cfg(not(feature = "template"))]
       {
         let _ = meta;
-        Err(("FEATURE_DISABLED", feature_disabled_msg("std:template", None)))
+        Err(("FEATURE_DISABLED", feature_disabled_msg("std:template", Some("template"))))
+      }
+    }
+    s if s == SERVER_SERVICE_NAME => {
+      #[cfg(feature = "server")]
+      {
+        let clean = strip_required_key(meta);
+        crate::runtime::decode_cv::<cordis_server::ServerIntercept>(&clean).map(|m| Some(BuiltinIntercept::Server(m))).map_err(|e| ("INVALID_CONFIG", e))
+      }
+      #[cfg(not(feature = "server"))]
+      {
+        let _ = meta;
+        Err(("FEATURE_DISABLED", feature_disabled_msg("std:server", Some("server"))))
+      }
+    }
+    s if s == HTTP_SERVICE_NAME => {
+      #[cfg(feature = "http")]
+      {
+        let clean = strip_required_key(meta);
+        let cfg = crate::runtime::decode_cv::<cordis_http::HttpConfig>(&clean).map_err(|e| ("INVALID_CONFIG", e))?;
+        cordis_http::validate_http_config(&cfg).map_err(|e| ("INVALID_CONFIG", e.to_string()))?;
+        Ok(Some(BuiltinIntercept::Http(Box::new(cfg))))
+      }
+      #[cfg(not(feature = "http"))]
+      {
+        let _ = meta;
+        Err(("FEATURE_DISABLED", feature_disabled_msg("std:http", Some("http"))))
       }
     }
     _ => Ok(None),
@@ -84,7 +128,11 @@ fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
               Some(BuiltinIntercept::Logger(m)) => add_inject_meta(inject, optional, LoggerService::NAME.to_owned(), m),
               #[cfg(feature = "template")]
               Some(BuiltinIntercept::Template(m)) => add_inject_meta(inject, optional, TEMPLATE_SERVICE_NAME.to_owned(), m),
-              None => add_inject_meta(inject, optional, svc.clone(), other.clone()),
+              #[cfg(feature = "server")]
+              Some(BuiltinIntercept::Server(m)) => add_inject_meta(inject, optional, SERVER_SERVICE_NAME.to_owned(), m),
+              #[cfg(feature = "http")]
+              Some(BuiltinIntercept::Http(m)) => add_inject_meta(inject, optional, HTTP_SERVICE_NAME.to_owned(), *m),
+              None => add_inject_meta(inject, optional, canon.to_owned(), other.clone()),
             };
           }
         }
@@ -141,14 +189,19 @@ pub(crate) fn parse_decl_intercepts(decl: &ConfigValue) -> Result<InterceptBatch
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
   for (svc, meta) in entries.iter().filter(|(s, m)| !s.is_empty() && !matches!(m, ConfigValue::Null)) {
-    match parse_builtin_intercept(normalize_service_alias(svc), meta)? {
+    let canon = normalize_service_alias(svc);
+    match parse_builtin_intercept(canon, meta)? {
       Some(BuiltinIntercept::Fs(m)) => batch.push((Fs::NAME.to_owned(), Arc::new(m))),
       Some(BuiltinIntercept::Logger(m)) => batch.push((LoggerService::NAME.to_owned(), Arc::new(m))),
       #[cfg(feature = "template")]
       Some(BuiltinIntercept::Template(m)) => batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(m))),
+      #[cfg(feature = "server")]
+      Some(BuiltinIntercept::Server(m)) => batch.push((SERVER_SERVICE_NAME.to_owned(), Arc::new(m))),
+      #[cfg(feature = "http")]
+      Some(BuiltinIntercept::Http(m)) => batch.push((HTTP_SERVICE_NAME.to_owned(), Arc::new(*m))),
       None => {
-        batch.push((svc.clone(), Arc::new(meta.clone())));
-        batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
+        batch.push((canon.to_owned(), Arc::new(meta.clone())));
+        batch.push((canon.to_owned(), Arc::new(Some(meta.clone()))));
       }
     }
   }
@@ -289,7 +342,10 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
     let env = env.clone();
     Box::pin(async move {
       let init = Arc::unwrap_or_clone(initial_cfg);
-      let (base_ctx, mut realms) = (ctx.clone(), HashMap::new());
+      let spec_ctx = ctx.isolate_named(SPEC_SERVICE_NAME, Some(RealmId::new()));
+      let spec_handle = Arc::new(Spec::new(init.spec_id().unwrap_or_default().to_owned(), crate::wasm_host::decl_name(&init).to_owned(), init.clone(), ctx.fiber().clone(), env.include.clone()));
+      spec_ctx.provide(Arc::clone(&spec_handle))?;
+      let (base_ctx, mut realms) = (spec_ctx, HashMap::new());
       let iso = apply_decl_isolates(&base_ctx, &init, &mut realms, &env.global_realms)?;
       let inner = start_inner(&iso, &init, &env).await?;
       struct SpecControllerState {
@@ -311,9 +367,9 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
           inner.begin_dispose();
         }
       });
-      let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&state), env, base_ctx, ctrl_signal);
+      let (u_st, u_env, u_ctx, u_sig, u_spec) = (Arc::clone(&state), env, base_ctx, ctrl_signal, spec_handle);
       let _sub = ctx.fiber().on_update(move |next_cfg, _| {
-        let (u_st, u_env, u_ctx, u_sig) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone());
+        let (u_st, u_env, u_ctx, u_sig, u_spec) = (Arc::clone(&u_st), u_env.clone(), u_ctx.clone(), u_sig.clone(), Arc::clone(&u_spec));
         Box::pin(async move {
           let next = Arc::unwrap_or_clone(next_cfg.downcast::<ConfigValue>().map_err(|_| crate::wasm_host::cerr("spec update config type mismatch"))?);
           enum UpdateAction {
@@ -332,6 +388,7 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
               let same_config = st.config.get("config") == next.get("config");
               if same_config {
                 st.config = next.clone();
+                u_spec.set_declaration(next.clone());
                 UpdateAction::Noop
               } else if let Some(inner) = st.inner.clone() {
                 st.in_place_updating = true;
@@ -339,6 +396,7 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
                 UpdateAction::InPlace(inner, payload)
               } else {
                 st.config = next.clone();
+                u_spec.set_declaration(next.clone());
                 UpdateAction::Noop
               }
             } else {
@@ -355,7 +413,8 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
                 st.in_place_updating = false;
                 let aborted = st.aborted || u_sig.is_aborted();
                 if res.is_ok() && !aborted {
-                  st.config = next;
+                  st.config = next.clone();
+                  u_spec.set_declaration(next);
                 }
                 aborted
               };
@@ -373,7 +432,8 @@ pub(super) fn spawn_decl_fiber(parent_ctx: &Context, decl: ConfigValue, env: &Sp
                 if st.aborted || u_sig.is_aborted() {
                   started
                 } else {
-                  st.config = next;
+                  st.config = next.clone();
+                  u_spec.set_declaration(next);
                   std::mem::replace(&mut st.inner, started)
                 }
               };

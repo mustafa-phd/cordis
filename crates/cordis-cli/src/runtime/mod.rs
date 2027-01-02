@@ -33,7 +33,124 @@ struct EnvReloadEntry {
   ctx: Context,
   config: EnvConfig,
   reader_dir: PathBuf,
+  has_base_dir: bool,
   process_env: Arc<BTreeMap<String, String>>,
+  populate_tracker: Option<Arc<Mutex<EnvPopulateTracker>>>,
+}
+struct EnvPopulateTracker {
+  live_env: LiveEnvMap,
+  populated: BTreeMap<String, String>,
+}
+impl EnvPopulateTracker {
+  fn new(live_env: LiveEnvMap) -> Self {
+    Self { live_env, populated: BTreeMap::new() }
+  }
+  fn apply(&mut self, loaded: &crate::env::LoadedEnv) {
+    let mut desired = BTreeMap::new();
+    for key in &loaded.file_keys {
+      if crate::env::is_dangerous_env_key(key) {
+        continue;
+      }
+      if let Some(val) = loaded.env.get(key) {
+        desired.insert(key.clone(), val.to_owned());
+      }
+    }
+    let mut guard = cordis_core::lock::write(&self.live_env);
+    let mut next_map = (**guard).clone();
+    for (k, prev_v) in &self.populated {
+      if !desired.contains_key(k) && next_map.get(k) == Some(prev_v) {
+        next_map.remove(k);
+      }
+    }
+    let mut next_populated = BTreeMap::new();
+    for (k, v) in desired {
+      let can_write = match self.populated.get(&k) {
+        Some(prev_v) => next_map.get(&k) == Some(prev_v),
+        None => !next_map.contains_key(&k),
+      };
+      if can_write {
+        next_map.insert(k.clone(), v.clone());
+        next_populated.insert(k, v);
+      }
+    }
+    *guard = Arc::new(next_map);
+    self.populated = next_populated;
+  }
+  fn restore(&mut self) {
+    let prev = std::mem::take(&mut self.populated);
+    if prev.is_empty() {
+      return;
+    }
+    let mut guard = cordis_core::lock::write(&self.live_env);
+    let mut next_map = (**guard).clone();
+    for (k, written_v) in prev {
+      if next_map.get(&k) == Some(&written_v) {
+        next_map.remove(&k);
+      }
+    }
+    *guard = Arc::new(next_map);
+  }
+}
+struct PrefetchedEnvReader(HashMap<String, Result<String, crate::env::EnvError>>);
+impl crate::env::FileReader for PrefetchedEnvReader {
+  fn read_to_string(&self, path: &str) -> Result<String, crate::env::EnvError> {
+    self.0.get(path).cloned().unwrap_or_else(|| Err(crate::env::EnvError::NotFound(path.to_owned())))
+  }
+}
+async fn read_env_file_via_fs(fs: &Fs, path: &str, reader_dir: &Path, has_base_dir: bool) -> Result<String, crate::env::EnvError> {
+  use futures_util::StreamExt;
+  let input = if has_base_dir && fs.base_url().is_some_and(|u| u.scheme() == "file") {
+    Url::from_file_path(resolve_relative_path(reader_dir, path)).map_or_else(|()| cordis_fs::PathInput::from(path), cordis_fs::PathInput::from)
+  } else {
+    cordis_fs::PathInput::from(path)
+  };
+  let file = fs.file(input).map_err(|e| map_fs_env_err(path, e))?;
+  let mut stream = file.stream().map_err(|e| map_fs_env_err(path, e))?;
+  let mut buf = Vec::new();
+  while let Some(chunk) = stream.next().await {
+    let bytes = chunk.map_err(|e| map_fs_env_err(path, e))?;
+    if buf.len().saturating_add(bytes.len()) > crate::env::DEFAULT_MAX_ENV_FILE_BYTES {
+      return Err(crate::env::EnvError::Io(format!("env file `{path}` exceeds maximum allowed size of {} bytes", crate::env::DEFAULT_MAX_ENV_FILE_BYTES)));
+    }
+    buf.extend_from_slice(&bytes);
+  }
+  String::from_utf8(buf).map_err(|e| crate::env::EnvError::Io(format!("env file `{path}` is not valid UTF-8: {e}")))
+}
+fn map_fs_env_err(path: &str, err: cordis_fs::FsError) -> crate::env::EnvError {
+  match err.code {
+    cordis_fs::FsErrorCode::NotFound => crate::env::EnvError::NotFound(path.to_owned()),
+    cordis_fs::FsErrorCode::PermissionDenied => crate::env::EnvError::PermissionDenied(err.to_string()),
+    _ => crate::env::EnvError::Io(err.to_string()),
+  }
+}
+async fn load_env_for_context(ctx: &Context, reader_dir: &Path, has_base_dir: bool, process_env: &Arc<BTreeMap<String, String>>, cfg: &EnvConfig) -> Result<crate::env::LoadedEnv, CoreError> {
+  if let Some(ctx_fs) = ctx.get_service::<Fs>() {
+    let files = crate::env::try_resolve_env_files(cfg, process_env).map_err(|e| ce("@cordisjs/env", e))?;
+    let mut prefetched = HashMap::with_capacity(files.len());
+    for file in &files {
+      let res = read_env_file_via_fs(&ctx_fs, file, reader_dir, has_base_dir).await;
+      prefetched.insert(file.clone(), res);
+    }
+    return crate::env::load_env_from_files(&PrefetchedEnvReader(prefetched), process_env, &files, !cfg.env_file_path.is_empty(), cfg).map_err(|e| ce("@cordisjs/env", e));
+  }
+  let (rd_b, penv_b, cfg_b) = (reader_dir.to_path_buf(), Arc::clone(process_env), cfg.clone());
+  crate::blocking(move || load_env_with_config(&FsFileReader::new(rd_b), &penv_b, &cfg_b).map_err(|e| ce("@cordisjs/env", e)), |e| ce("@cordisjs/env task", e)).await
+}
+fn resolve_relative_if_local(raw: &str, base_dir: Option<&Path>) -> String {
+  if !raw.contains("://")
+    && !Path::new(raw).is_absolute()
+    && let Some(base) = base_dir
+  {
+    resolve_relative_path(base, raw).to_string_lossy().into_owned()
+  } else {
+    raw.to_owned()
+  }
+}
+async fn start_include_with_opt_loader(ctx: Context, cfg: IncludeConfig, fs: Fs, map: ComponentMap, loader: Option<WasmPluginLoader>) -> Result<Include, crate::include::IncludeError> {
+  match loader {
+    Some(l) => Include::start_with_wasm_loader(ctx, fs, cfg, map, l).await,
+    None => Include::start(ctx, fs, cfg, map).await,
+  }
 }
 pub struct RegisteredWasmBridges {
   pub live_env: LiveEnvMap,
@@ -214,11 +331,13 @@ impl EnvReloadRegistry {
     Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) }
   }
   pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 {
-    self.register_arc(ctx, config, reader_dir, Arc::new(process_env))
+    self.register_arc(ctx, config, reader_dir, true, Arc::new(process_env), None)
   }
-  fn register_arc(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: Arc<BTreeMap<String, String>>) -> u64 {
+  fn register_arc(
+    &self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, has_base_dir: bool, process_env: Arc<BTreeMap<String, String>>, populate_tracker: Option<Arc<Mutex<EnvPopulateTracker>>>,
+  ) -> u64 {
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env });
+    lock(&self.entries).insert(id, EnvReloadEntry { ctx, config, reader_dir, has_base_dir, process_env, populate_tracker });
     id
   }
   pub fn unregister(&self, id: u64) {
@@ -229,14 +348,17 @@ impl EnvReloadRegistry {
     let snapshot: Vec<_> = {
       let mut entries = lock(&self.entries);
       entries.retain(|_, e| !dead(&e.ctx));
-      entries.iter().map(|(&id, e)| (id, e.ctx.clone(), e.config.clone(), e.reader_dir.clone(), Arc::clone(&e.process_env))).collect()
+      entries.iter().map(|(&id, e)| (id, e.ctx.clone(), e.config.clone(), e.reader_dir.clone(), e.has_base_dir, Arc::clone(&e.process_env), e.populate_tracker.clone())).collect()
     };
-    for (id, ctx, config, reader_dir, process_env) in snapshot {
+    for (id, ctx, config, reader_dir, has_base_dir, process_env, populate_tracker) in snapshot {
       if dead(&ctx) {
         self.unregister(id);
-      } else if let Ok(Ok(loaded)) = tokio::task::spawn_blocking(move || load_env_with_config(&FsFileReader::new(reader_dir), &process_env, &config)).await
+      } else if let Ok(loaded) = load_env_for_context(&ctx, &reader_dir, has_base_dir, &process_env, &config).await
         && lock(&self.entries).contains_key(&id)
       {
+        if let Some(ref tracker) = populate_tracker {
+          lock(tracker).apply(&loaded);
+        }
         let _ = ctx.set_named("std:env", Arc::new(loaded));
       }
     }
@@ -455,6 +577,15 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     "@cordisjs/include" => parse_include_plugin_config(cfg).map(|_| ()),
     #[cfg(feature = "server")]
     "@cordisjs/server" => parse_server_plugin_config(cfg).map(|_| ()),
+    #[cfg(feature = "server")]
+    "@cordisjs/server-static" => {
+      let sf: cordis_server::static_files::StaticConfig = crate::config::extract_config(cfg)?;
+      let r = sf.root.trim();
+      ensure(!r.is_empty(), || "`root` cannot be empty".to_owned())?;
+      ensure(!r.as_bytes().contains(&0), || "`root` cannot contain NUL bytes".to_owned())
+    }
+    #[cfg(feature = "server")]
+    "@cordisjs/server-acl" => decode_cv::<cordis_server::acl::AclConfig>(cfg).map(|_| ()),
     #[cfg(feature = "http")]
     "@cordisjs/http" => decode_cv::<HttpConfig>(cfg).map(|_| ()),
     #[cfg(feature = "timer")]
@@ -466,8 +597,10 @@ pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<
     #[cfg(feature = "hmr")]
     "@cordisjs/hmr" => Ok(()),
     other => {
-      const KNOWN: &[&str] =
-        &["@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/http", "@cordisjs/timer", "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr"];
+      const KNOWN: &[&str] = &[
+        "@cordisjs/env", "@cordisjs/fs", "@cordisjs/include", "@cordisjs/logger", "@cordisjs/server", "@cordisjs/server-static", "@cordisjs/server-acl", "@cordisjs/http", "@cordisjs/timer",
+        "@cordisjs/ssr", "@cordisjs/template", "@cordisjs/hmr",
+      ];
       let hint = crate::cli::find_closest_match(other, KNOWN).map_or_else(String::new, |m| format!("; did you mean `{m}`?"));
       Err(format!("unknown built-in service `{other}`{hint}"))
     }
@@ -577,26 +710,46 @@ fn preload_templates_from_dir(svc: &cordis_template::TemplateService, root: &Pat
   (ok_paths, errors)
 }
 pub fn register_builtin_components_with_wasm_loader(map: &ComponentMap, deps: BuiltinComponentDeps) {
-  register_builtin_components_internal(map, deps, None, false);
+  register_builtin_components_internal(map, deps, None, false, None);
 }
-fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinComponentDeps, port_fallback: Option<bool>, inject_hmr_client: bool) {
+pub fn register_builtin_components_with_live_env(map: &ComponentMap, deps: BuiltinComponentDeps, live_env: LiveEnvMap) {
+  register_builtin_components_internal(map, deps, None, false, Some(live_env));
+}
+fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinComponentDeps, port_fallback: Option<bool>, inject_hmr_client: bool, live_env: Option<LiveEnvMap>) {
   let (fs, logger, base_dir, env_map, route_registry, allow_loopback_http, wasm_loader, env_reload) =
     (deps.fs, deps.logger, deps.base_dir, deps.env_map, deps.route_registry, deps.allow_loopback_http, deps.wasm_loader, deps.env_reload);
   #[cfg(feature = "template")]
   let template_registry = deps.template_registry;
   let (bd, em) = (base_dir.clone(), env_map);
   reg_async(map, "@cordisjs/env", move |ctx, decl| {
-    let (bd, em, env_reload) = (bd.clone(), em.clone(), env_reload.clone());
+    let (bd, em, env_reload, live_env) = (bd.clone(), em.clone(), env_reload.clone(), live_env.clone());
     async move {
       let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
+      let has_base_dir = bd.is_some();
       let (reader_dir, penv) = (bd.unwrap_or_else(|| PathBuf::from(".")), em.unwrap_or_else(|| Arc::new(std::env::vars().collect())));
-      let (rd_b, penv_b, cfg_b) = (reader_dir.clone(), Arc::clone(&penv), cfg.clone());
-      let loaded = crate::blocking(move || load_env_with_config(&FsFileReader::new(rd_b), &penv_b, &cfg_b).map_err(|e| ce("@cordisjs/env", e)), |e| ce("@cordisjs/env task", e)).await?;
+      let loaded = load_env_for_context(&ctx, &reader_dir, has_base_dir, &penv, &cfg).await?;
+      let populate_tracker = if cfg.populate
+        && let Some(le) = live_env
+      {
+        let mut tracker = EnvPopulateTracker::new(le);
+        tracker.apply(&loaded);
+        Some(Arc::new(Mutex::new(tracker)))
+      } else {
+        None
+      };
       let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
-      env_reload.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-        let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
-        Ok(sync_disposer(move || reg_c.unregister(id)))
-      })
+      let reload_id = env_reload.as_ref().map(|reg| reg.register_arc(ctx.clone(), cfg, reader_dir, has_base_dir, penv, populate_tracker.clone()));
+      if reload_id.is_none() && populate_tracker.is_none() {
+        return Ok(EffectOutput::None);
+      }
+      Ok(sync_disposer(move || {
+        if let (Some(reg), Some(id)) = (env_reload, reload_id) {
+          reg.unregister(id);
+        }
+        if let Some(tracker) = populate_tracker {
+          lock(&tracker).restore();
+        }
+      }))
     }
   });
   let inc_fs = fs.clone();
@@ -606,26 +759,10 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
   reg_async(map, "@cordisjs/include", move |ctx, decl| {
     let (inc_fs, inc_map, inc_base_dir, inc_wasm_loader) = (inc_fs.clone(), inc_map.clone(), inc_base_dir.clone(), inc_wasm_loader.clone());
     async move {
-      let resolve_path = |raw: &str| {
-        if !raw.contains("://")
-          && !Path::new(raw).is_absolute()
-          && let Some(ref base) = inc_base_dir
-        {
-          resolve_relative_path(base, raw).to_string_lossy().into_owned()
-        } else {
-          raw.to_owned()
-        }
-      };
-      let start_inc = |ctx: Context, cfg: IncludeConfig, fs: Fs, map: ComponentMap, loader: Option<WasmPluginLoader>| async move {
-        match loader {
-          Some(l) => Include::start_with_wasm_loader(ctx, fs, cfg, map, l).await,
-          None => Include::start(ctx, fs, cfg, map).await,
-        }
-      };
       let parsed = parse_include_plugin_config(&decl).map_err(|e| ce("@cordisjs/include config", e))?;
-      let resolved_path = resolve_path(&parsed.path);
+      let resolved_path = resolve_relative_if_local(&parsed.path, inc_base_dir.as_deref());
       let cfg = IncludeConfig { path: resolved_path.clone(), mode: parsed.mode.clone(), initial: parsed.initial.clone(), patches: parsed.patches.clone(), watch: parsed.watch, ..Default::default() };
-      let inc = start_inc(ctx.clone(), cfg, inc_fs.clone(), inc_map.clone(), inc_wasm_loader.clone()).await.map_err(|e| ce("@cordisjs/include", e))?;
+      let inc = start_include_with_opt_loader(ctx.clone(), cfg, inc_fs.clone(), inc_map.clone(), inc_wasm_loader.clone()).await.map_err(|e| ce("@cordisjs/include", e))?;
       struct IncludePluginState {
         resolved_path: String,
         mode: Option<String>,
@@ -640,14 +777,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         Box::pin(async move {
           let next = next_cfg.downcast::<ConfigValue>().map_err(|_| ce("@cordisjs/include update", "config type mismatch"))?;
           let parsed_next = parse_include_plugin_config(&next).map_err(|e| ce("@cordisjs/include update", e))?;
-          let next_path = if !parsed_next.path.contains("://")
-            && !Path::new(&parsed_next.path).is_absolute()
-            && let Some(ref base) = base_upd
-          {
-            resolve_relative_path(base, &parsed_next.path).to_string_lossy().into_owned()
-          } else {
-            parsed_next.path.clone()
-          };
+          let next_path = resolve_relative_if_local(&parsed_next.path, base_upd.as_deref());
           let mut st = st_upd.lock().await;
           let structural_same = st.resolved_path == next_path && st.mode == parsed_next.mode && st.watch == parsed_next.watch && st.initial == parsed_next.initial;
           if structural_same && let Some(ref inc) = st.inc {
@@ -664,11 +794,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
             watch: parsed_next.watch,
             ..Default::default()
           };
-          let next_inc = match ldr_upd {
-            Some(l) => Include::start_with_wasm_loader(ctx_upd, fs_upd, cfg, map_upd, l).await,
-            None => Include::start(ctx_upd, fs_upd, cfg, map_upd).await,
-          }
-          .map_err(|e| ce("@cordisjs/include update", e))?;
+          let next_inc = start_include_with_opt_loader(ctx_upd, cfg, fs_upd, map_upd, ldr_upd).await.map_err(|e| ce("@cordisjs/include update", e))?;
           st.resolved_path = next_path;
           st.mode = parsed_next.mode;
           st.watch = parsed_next.watch;
@@ -726,12 +852,7 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
           cordis_server::rate_limit::register(&ctx, rl).map_err(|e| ce("@cordisjs/server rate_limit", e))?;
         }
         for mut sf in mw.static_files {
-          if !sf.root.contains("://")
-            && !Path::new(&sf.root).is_absolute()
-            && let Some(ref base) = srv_base_dir
-          {
-            sf.root = resolve_relative_path(base, &sf.root).to_string_lossy().into_owned();
-          }
+          sf.root = resolve_relative_if_local(&sf.root, srv_base_dir.as_deref());
           cordis_server::static_files::register(&ctx, sf).map_err(|e| ce("@cordisjs/server static_files", e))?;
         }
         let br = Arc::new(wasm_bridges::WasmHttpBridge::new(server));
@@ -740,6 +861,30 @@ fn register_builtin_components_internal(map: &ComponentMap, deps: BuiltinCompone
         Ok(sync_disposer(move || rr.detach_http_bridge_if(id)))
       }
     });
+    let static_base_dir = base_dir.clone();
+    map.register(
+      "@cordisjs/server-static",
+      CoreComponent::with_config::<ConfigValue, _>(move |ctx, decl| {
+        let mut sf: cordis_server::static_files::StaticConfig = crate::config::extract_config(&decl).map_err(|e| ce("@cordisjs/server-static config", e))?;
+        let r = sf.root.trim();
+        ensure(!r.is_empty() && !r.as_bytes().contains(&0), || ce("@cordisjs/server-static config", "`root` must be a non-empty path without NUL bytes"))?;
+        sf.root = resolve_relative_if_local(&sf.root, static_base_dir.as_deref());
+        cordis_server::static_files::register(&ctx, sf).map_err(|e| ce("@cordisjs/server-static", e))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("@cordisjs/server-static")
+      .with_inject(cordis_core::Inject::from_names(["std:server"])),
+    );
+    map.register(
+      "@cordisjs/server-acl",
+      CoreComponent::with_config::<ConfigValue, _>(move |ctx, decl| {
+        let acl: cordis_server::acl::AclConfig = decode_cv(&decl).map_err(|e| ce("@cordisjs/server-acl config", e))?;
+        cordis_server::acl::register(&ctx, acl).map_err(|e| ce("@cordisjs/server-acl", e))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("@cordisjs/server-acl")
+      .with_inject(cordis_core::Inject::from_names(["std:server"])),
+    );
   }
   #[cfg(not(feature = "server"))]
   let _ = (route_registry, port_fallback);

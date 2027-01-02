@@ -2188,3 +2188,94 @@ async fn declarative_oci_plugins_in_cordis_yml_check_doctor_and_boot() {
 
   reg_handle.abort();
 }
+
+#[tokio::test]
+async fn oci_pull_removes_stale_sidecars_when_overwriting_with_unsigned_artifact() {
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let dir = TestProject::new("oci-stale-sidecars");
+  let kg = gen_key(&dir, "stale-key", KeygenRole::WasmPlugin, None, true).unwrap();
+  let pk_path = kg.trust_store_path.clone().unwrap();
+
+  let wasm_v1 = build_static_plugin_wasm(b"v1", b"v1-body");
+  let wasm_v1_path = dir.write_file("v1.wasm", &wasm_v1);
+  let manifest_v1 = WasmPluginManifest::new("plug");
+  let manifest_v1_path = dir.write_file("v1.wasm.postcard", encode_postcard(&manifest_v1).unwrap());
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_v1_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    manifest_path: Some(ps(&manifest_v1_path)),
+    ..Default::default()
+  })
+  .unwrap();
+
+  let ref_v1 = format!("{host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { reference: ref_v1.clone(), wasm_path: ps(&wasm_v1_path), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  let dest = dir.join("pulled.wasm");
+  run_oci_pull(&OciPullOptions { reference: ref_v1, out_path: Some(ps(&dest)), trust_keys: vec![ps(&pk_path)], insecure_http: true, ..Default::default() }).await.unwrap();
+
+  let dest_sig = dir.join("pulled.wasm.sig");
+  let dest_manifest = dir.join("pulled.wasm.postcard");
+  assert!(dest_sig.exists(), "signed pull must write .sig sidecar");
+  assert!(dest_manifest.exists(), "signed pull must write .wasm.postcard sidecar");
+
+  let wasm_v2 = build_static_plugin_wasm(b"v2", b"v2-body");
+  let wasm_v2_path = dir.write_file("v2.wasm", &wasm_v2);
+  let ref_v2 = format!("{host}/org/plug:v2");
+  run_oci_push(&OciPushOptions { reference: ref_v2.clone(), wasm_path: ps(&wasm_v2_path), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  run_oci_pull(&OciPullOptions { reference: ref_v2, out_path: Some(ps(&dest)), allow_unsigned_wasm: true, insecure_http: true, ..Default::default() }).await.unwrap();
+
+  assert!(!dest_sig.exists(), "stale .sig sidecar must be removed on unsigned overwrite");
+  assert!(!dest_manifest.exists(), "stale .wasm.postcard sidecar must be removed on unsigned overwrite");
+
+  reg_handle.abort();
+}
+
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declarative_oci_plugin_survives_config_hot_reload() {
+  use cordis_cli::NativeRuntime;
+  use std::collections::BTreeMap;
+
+  let state = Arc::new(Mutex::new(MockRegistryState::default()));
+  let (host, reg_handle) = spawn_mock_oci_registry(Arc::clone(&state)).await;
+  let dir = TestProject::new("oci-hot-reload");
+  let kg = gen_key(&dir, "reload-key", KeygenRole::WasmPlugin, None, true).unwrap();
+  let pk_path = kg.trust_store_path.clone().unwrap();
+
+  let wasm_bytes = build_static_plugin_wasm(b"ok", b"hello-reload");
+  let wasm_path = dir.write_file("src/reload-plug.wasm", &wasm_bytes);
+  let manifest = WasmPluginManifest::new("plug");
+  let manifest_path = dir.write_file("src/reload-plug.wasm.postcard", encode_postcard(&manifest).unwrap());
+  run_sign_wasm(&SignWasmOptions {
+    wasm_path: ps(&wasm_path),
+    secret_key_path: ps(&kg.secret_key_path),
+    plugin_name: Some("plug".into()),
+    manifest_path: Some(ps(&manifest_path)),
+    ..Default::default()
+  })
+  .unwrap();
+
+  let ref_str = format!("{host}/org/plug:v1");
+  run_oci_push(&OciPushOptions { reference: ref_str.clone(), wasm_path: ps(&wasm_path), insecure_http: true, ..Default::default() }).await.unwrap();
+
+  let cfg_path = dir.write_file("cordis.yml", format!("- id: reload-plug\n  name: oci://{ref_str}\n"));
+  let cache_dir = dir.join("oci-cache");
+  let wcfg = WorkerConfig { path: ps(&cfg_path), base_url: Some(ps(dir.path())), trust_keys: vec![ps(&pk_path)], allow_loopback_http: true, oci_cache_dir: Some(ps(&cache_dir)), ..Default::default() };
+  let logger = cordis_cli::build_logger(&wcfg).unwrap().logger("test");
+  let rt = NativeRuntime::boot(&wcfg, &logger, cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
+
+  // Rewrite config on disk keeping the `oci://` plugin reference and updating config, then hot-reload.
+  std::fs::write(&cfg_path, format!("- id: reload-plug\n  name: oci://{ref_str}\n  config:\n    reloaded: true\n")).unwrap();
+  rt.include().refresh().await.expect("hot reload with declarative oci:// plugin must materialize and succeed");
+  rt.include().settle().await.unwrap();
+  let effective = rt.include().effective_tree();
+  assert_eq!(effective.len(), 1);
+  assert!(!effective[0].spec_name().unwrap().starts_with("oci://"), "reloaded effective tree must materialize oci:// to local path");
+
+  rt.shutdown().await;
+  reg_handle.abort();
+}

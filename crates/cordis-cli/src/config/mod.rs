@@ -352,6 +352,8 @@ pub fn parse_cli_config_value(raw: &str) -> ConfigValue {
 }
 pub const BUILTIN_SERVICE_FEATURES: &[BuiltinServiceFeature] = &[
   bsf("@cordisjs/server", "server", cfg!(feature = "server")),
+  bsf("@cordisjs/server-static", "server", cfg!(feature = "server")),
+  bsf("@cordisjs/server-acl", "server", cfg!(feature = "server")),
   bsf("@cordisjs/http", "http", cfg!(feature = "http")),
   bsf("@cordisjs/timer", "timer", cfg!(feature = "timer")),
   bsf("@cordisjs/ssr", "ssr", cfg!(feature = "ssr")),

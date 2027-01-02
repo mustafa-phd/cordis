@@ -578,7 +578,7 @@ impl InMemorySqlBackend {
       let matched = match op {
         SqlPredicateOp::IsNull => matches!(cell, SqlValue::Null),
         SqlPredicateOp::IsNotNull => !matches!(cell, SqlValue::Null),
-        SqlPredicateOp::Eq(expected) => cell == expected,
+        SqlPredicateOp::Eq(expected) => !matches!(cell, SqlValue::Null) && !matches!(expected, SqlValue::Null) && cell == expected,
       };
       if !matched {
         return false;

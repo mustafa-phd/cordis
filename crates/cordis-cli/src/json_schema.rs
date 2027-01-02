@@ -145,7 +145,10 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     push_meta(out, meta, &mut skip_meta);
   }
   let ty = match schema.kind() {
-    SchemaKind::Union { .. }
+    SchemaKind::Any
+    | SchemaKind::Never
+    | SchemaKind::Union { .. }
+    | SchemaKind::DiscriminatedUnion { .. }
     | SchemaKind::OneOf { .. }
     | SchemaKind::AllOf { .. }
     | SchemaKind::Optional { .. }
@@ -156,9 +159,13 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
     | SchemaKind::Defs { .. }
     | SchemaKind::Not { .. }
     | SchemaKind::Pipe { .. } => None,
+    SchemaKind::Null => Some("null"),
+    SchemaKind::Boolean => Some("boolean"),
+    SchemaKind::Number { .. } => Some("number"),
     SchemaKind::Integer { .. } => Some("integer"),
-    SchemaKind::Map { .. } => Some("object"),
-    _ => Some(schema.name()),
+    SchemaKind::String { .. } => Some("string"),
+    SchemaKind::Array { .. } | SchemaKind::Tuple { .. } => Some("array"),
+    SchemaKind::Object { .. } | SchemaKind::Map { .. } => Some("object"),
   };
   _ = ty.map(|s| out.push(("type".into(), V::String(s.into()))));
   let mut push_nk = |vs: [Option<V>; 5]| NK.into_iter().zip(vs).for_each(|(k, v)| _ = v.map(|v| out.push((k.into(), v))));
@@ -253,8 +260,9 @@ fn write_json_schema<'a>(schema: &'a SchemaType, depth: usize, em: &mut JsonSche
       _ = em.1.as_mut().map(|(_, _, sc)| undo.into_iter().rev().for_each(|(k, p)| _ = if let Some(p) = p { sc.insert(k, p) } else { sc.remove(k) }));
     }
     SchemaKind::Not { inner } => out.push(("not".into(), em.node(inner, depth + 1))),
+    SchemaKind::Never => out.push(("not".into(), V::Object(obj([])))),
     SchemaKind::Pipe { from, .. } if depth + 1 < MAX_SCHEMA_DEPTH => write_json_schema(from, depth + 1, em, out, skip_meta),
-    SchemaKind::Null | SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } | SchemaKind::Pipe { .. } => {}
+    SchemaKind::Any | SchemaKind::Null | SchemaKind::Boolean | SchemaKind::String { .. } | SchemaKind::Defs { .. } | SchemaKind::Pipe { .. } => {}
   }
 }
 
