@@ -301,7 +301,10 @@ pub(super) struct DelegationSearchCtx<'a, 'b, F> {
   pub(super) max_depth: usize,
   pub(super) max_roles_visited: usize,
   pub(super) cache: &'b mut FxHashMap<(String, Blake3Hash), VerifiedTargets>,
-  pub(super) visited: FxHashSet<String>,
+  pub(super) ancestors: FxHashSet<String>,
+  pub(super) visited: FxHashSet<Blake3Hash>,
+  pub(super) roles_visited: usize,
+  pub(super) first_verify_err: Option<IntegrityError>,
   pub(super) target_hash_hex: Option<[u8; 64]>,
   pub(super) fetch_role: F,
 }
@@ -322,33 +325,55 @@ where
     if !role_spec.matches_normalized(normalized_path, &mut ctx.target_hash_hex) {
       continue;
     }
-    if ctx.visited.contains(role_spec.name.as_str()) {
+    let auth_fp = role_spec.auth_fingerprint(&delegations.keys);
+    if ctx.ancestors.contains(role_spec.name.as_str()) || ctx.visited.contains(&auth_fp) {
+      if role_spec.terminating {
+        return Ok(SearchOutcome::Terminated);
+      }
       continue;
     }
     if depth >= ctx.max_depth {
       return Err(IntegrityError::LimitExceeded { kind: "TUF delegation depth", limit: ctx.max_depth, actual: depth.saturating_add(1) });
     }
-    if ctx.visited.len() >= ctx.max_roles_visited {
-      return Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: ctx.max_roles_visited, actual: ctx.visited.len().saturating_add(1) });
+    if ctx.roles_visited >= ctx.max_roles_visited {
+      return Err(IntegrityError::LimitExceeded { kind: "TUF delegated roles visited", limit: ctx.max_roles_visited, actual: ctx.roles_visited.saturating_add(1) });
     }
-    ctx.visited.insert(role_spec.name.clone());
+    ctx.roles_visited = ctx.roles_visited.saturating_add(1);
 
-    let cache_key = (role_spec.name.clone(), role_spec.auth_fingerprint(&delegations.keys));
+    let cache_key = (role_spec.name.clone(), auth_fp);
     let verified_child = if let Some(cached) = ctx.cache.get(&cache_key) {
       cached.clone()
     } else {
       let Some(raw_bytes) = (ctx.fetch_role)(&role_spec.name)? else {
+        ctx.visited.insert(auth_fp);
         if role_spec.terminating {
           return Ok(SearchOutcome::Terminated);
         }
         continue;
       };
-      let verified = verify_delegated_role_at(ctx.store, ctx.snapshot, delegations, role_spec, raw_bytes.as_ref(), ctx.now_unix_secs)?;
-      ctx.cache.insert(cache_key, verified.clone());
-      verified
+      match verify_delegated_role_at(ctx.store, ctx.snapshot, delegations, role_spec, raw_bytes.as_ref(), ctx.now_unix_secs) {
+        Ok(verified) => {
+          ctx.cache.insert(cache_key, verified.clone());
+          verified
+        }
+        Err(err) => {
+          if role_spec.terminating {
+            return Err(err);
+          }
+          if ctx.first_verify_err.is_none() {
+            ctx.first_verify_err = Some(err);
+          }
+          continue;
+        }
+      }
     };
 
-    match resolve_target_dfs(ctx, &verified_child, normalized_path, depth + 1)? {
+    ctx.visited.insert(auth_fp);
+    ctx.ancestors.insert(role_spec.name.clone());
+    let outcome = resolve_target_dfs(ctx, &verified_child, normalized_path, depth + 1);
+    ctx.ancestors.remove(role_spec.name.as_str());
+
+    match outcome? {
       SearchOutcome::Found(entry) => return Ok(SearchOutcome::Found(entry)),
       SearchOutcome::Terminated => return Ok(SearchOutcome::Terminated),
       SearchOutcome::NotFound => {

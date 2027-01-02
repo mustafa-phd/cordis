@@ -426,8 +426,8 @@ impl<'a> TufTargetsVerifier<'a> {
     let root_targets =
       self.verified_roles.get(TUF_TARGETS_ROLE).ok_or_else(|| IntegrityError::PolicyViolation(format!("TUF targets role {TUF_TARGETS_ROLE:?} must be verified before resolving delegations")))?.clone();
 
-    let mut visited = FxHashSet::default();
-    visited.insert(TUF_TARGETS_ROLE.to_owned());
+    let mut ancestors = FxHashSet::default();
+    ancestors.insert(TUF_TARGETS_ROLE.to_owned());
     let mut ctx = DelegationSearchCtx {
       store: self.store,
       snapshot: self.snapshot,
@@ -435,13 +435,20 @@ impl<'a> TufTargetsVerifier<'a> {
       max_depth,
       max_roles_visited,
       cache: &mut self.verified_delegations,
-      visited,
+      ancestors,
+      visited: FxHashSet::default(),
+      roles_visited: 1,
+      first_verify_err: None,
       target_hash_hex: None,
       fetch_role,
     };
     match resolve_target_dfs(&mut ctx, &root_targets, normalized.as_ref(), 0)? {
       SearchOutcome::Found(entry) => Ok(Some(entry)),
-      SearchOutcome::NotFound | SearchOutcome::Terminated => Ok(None),
+      SearchOutcome::Terminated => Ok(None),
+      SearchOutcome::NotFound => match ctx.first_verify_err {
+        Some(err) => Err(err),
+        None => Ok(None),
+      },
     }
   }
 
