@@ -10,9 +10,9 @@ pub use handle::{JobContext, TimerHandle};
 pub use scheduler::__reclaim_test;
 pub use types::{
   BackfillOutcome, BackfillRequest, DEFAULT_BACKFILL_MAX_RUNS, DEFAULT_MAX_BUFFERED_RUNS, DEFAULT_MAX_CONCURRENT_RUNS, DEFAULT_MAX_PENDING_TRIGGERS, DEFAULT_MISFIRE_THRESHOLD, DEFAULT_PRIORITY,
-  DrainOutcome, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent, TimerFailedPayload,
-  TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent, TimerStartedPayload,
-  TimerVetoEvent, TimerVetoPayload,
+  DrainOutcome, FailurePolicy, JobOptions, JobOptionsUpdate, MisfirePolicy, OverlapPolicy, RetryPolicy, ScheduleError, TimerCompletedEvent, TimerCompletedPayload, TimerFailedEvent,
+  TimerFailedPayload, TimerFailureReason, TimerKind, TimerMisfiredEvent, TimerMisfiredPayload, TimerRemovalReason, TimerRemovedEvent, TimerRemovedPayload, TimerSchedule, TimerStartedEvent,
+  TimerStartedPayload, TimerVetoEvent, TimerVetoPayload,
 };
 
 use crate::CronSchedule;
@@ -264,12 +264,12 @@ impl TimerService {
     schedule: CronSchedule, RepeatSpec::Cron(Arc::new(schedule), NONE_TS)
   );
   fn schedule_inner<T: RepeatTask<Fut>, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
-    ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T, wrap_after: impl FnOnce(T) -> AfterTask,
+    ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: T,
   ) -> Result<TimerHandle, ScheduleError> {
     let (extra, opts) = validate_options(options)?;
     match schedule {
-      TimerSchedule::After(delay) => schedule_after_job(ctx, wrap_after(task), Ok(delay), (extra, opts)),
-      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, wrap_after(task), Err(timestamp_ms), (extra, opts)),
+      TimerSchedule::After(delay) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Ok(delay), (extra, opts)),
+      TimerSchedule::At(timestamp_ms) => schedule_after_job(ctx, AfterTask::Factory(task.into_repeat_fn()), Err(timestamp_ms), (extra, opts)),
       TimerSchedule::Every(period) => schedule_repeat_job(ctx, RepeatSpec::Every(period.max(MIN_INTERVAL)), (extra, opts), task),
       TimerSchedule::FixedDelay(delay) => {
         ensure!(!matches!(opts.as_ref().and_then(|o| o.overlap), Some(OverlapPolicy::AllowAll | OverlapPolicy::CancelOther)), ScheduleError::InvalidOverlapPolicy);
@@ -282,12 +282,12 @@ impl TimerService {
   fn schedule_zero<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, ZeroArgTask(task), |mut t| AfterTask::Outcome(Box::pin(async move { (t.0)().await.into_run_outcome() })))
+    Self::schedule_inner(ctx, schedule, options, ZeroArgTask(task))
   }
   fn schedule_ctx<F: FnMut(JobContext) -> Fut + Send + 'static, Fut: Future<Output = Out> + Send + 'static, Out: IntoRunOutcome + Send + 'static>(
     ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,
   ) -> Result<TimerHandle, ScheduleError> {
-    Self::schedule_inner(ctx, schedule, options, CtxTask(task), |mut t| AfterTask::WithContext(Box::new(move |jctx| Box::pin(async move { (t.0)(jctx).await.into_run_outcome() }))))
+    Self::schedule_inner(ctx, schedule, options, CtxTask(task))
   }
   pub fn schedule_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
     &self, ctx: &Context, schedule: TimerSchedule, options: JobOptions, task: F,

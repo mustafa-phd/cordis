@@ -1,7 +1,7 @@
 use super::exec::{compute_bounded_jitter, compute_delay_plan};
 use super::{NextSchedule, RepeatPlan, split_sleep_chunk};
 use crate::service::handle::{ActiveCancelHandle, JobContext, JobExtra, JobState, NONE_TS, load_ts};
-use crate::service::types::{FailurePolicy, JobOptions, OverlapPolicy, ScheduleError, TimerRemovalReason};
+use crate::service::types::{FailurePolicy, JobOptions, OverlapPolicy, RetryPolicy, ScheduleError, TimerRemovalReason};
 use crate::{CronSchedule, CustomTrigger, ExclusionCalendar, MAX_CALENDAR_SKIP_ITERATIONS, TriggerContext};
 use cordis_core::{BoxFuture, CoreError};
 use std::collections::VecDeque;
@@ -13,8 +13,8 @@ use tokio::time::Instant;
 
 pub(in crate::service) enum AfterTask {
   Unit(BoxFuture<'static, ()>),
-  Outcome(BoxFuture<'static, RunOutcome>),
   WithContext(Box<dyn FnOnce(JobContext) -> BoxFuture<'static, RunOutcome> + Send>),
+  Factory(RepeatTaskFn),
 }
 
 pub(in crate::service) type RepeatTaskFn = (bool, Box<dyn FnMut(Option<JobContext>) -> BoxFuture<'static, RunOutcome> + Send>);
@@ -411,6 +411,10 @@ pub(super) fn validate_job_options(options: &mut JobOptions) -> Result<(), Sched
   ensure!(
     !matches!(options.failure_policy, Some(FailurePolicy::Backoff { initial_delay, max_delay, multiplier }) if initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0),
     ScheduleError::InvalidFailurePolicy
+  );
+  ensure!(
+    !matches!(options.retry_policy, Some(RetryPolicy { max_attempts, initial_delay, max_delay, multiplier }) if max_attempts == 0 || initial_delay.is_zero() || max_delay < initial_delay || multiplier == 0),
+    ScheduleError::InvalidRetryPolicy
   );
   #[cfg(feature = "cron-tz")]
   if let Some(tz) = options.timezone.take() {

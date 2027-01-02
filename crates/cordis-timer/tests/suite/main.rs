@@ -42,6 +42,8 @@ mod misfire_and_veto;
 mod misfire_threshold_and_priority;
 mod regressions_and_tzif;
 #[cfg(not(target_arch = "wasm32"))]
+mod retry_policy;
+#[cfg(not(target_arch = "wasm32"))]
 mod sharding;
 #[cfg(not(target_arch = "wasm32"))]
 mod standby;
