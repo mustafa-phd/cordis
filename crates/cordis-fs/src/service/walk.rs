@@ -129,6 +129,83 @@ pub(crate) struct AncestorIgnoreLayer {
   pub(crate) content: String,
 }
 
+pub(crate) enum AncestorStep<D> {
+  Dir(D),
+  Skip,
+  Stop,
+}
+
+pub(crate) trait AncestorIgnoreReader {
+  type Dir;
+  fn read_git_exclude_root(&self) -> impl Future<Output = (bool, Option<String>)>;
+  fn step_parent(&mut self) -> Option<(String, AncestorStep<Self::Dir>)>;
+  fn read_git_exclude(&self, dir: &Self::Dir) -> impl Future<Output = (bool, Option<String>)>;
+  fn read_ignore_file(&self, dir: &Self::Dir, filename: &str) -> impl Future<Output = Option<String>>;
+  fn read_global_ignore(&self) -> impl Future<Output = Option<String>> {
+    std::future::ready(None)
+  }
+}
+
+pub(crate) async fn collect_ancestor_ignores<R: AncestorIgnoreReader>(mut reader: R, opts: &WalkOptions) -> Vec<AncestorIgnoreLayer> {
+  let want_parents = opts.parents && opts.has_dir_ignore_files();
+  let mut found_git = false;
+  let mut git_exclude: Option<AncestorIgnoreLayer> = None;
+  let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
+  if opts.git_exclude {
+    let (found, content) = reader.read_git_exclude_root().await;
+    found_git = found;
+    if let Some(content) = content {
+      git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
+    }
+  }
+  let mut prefix = String::new();
+  while (want_parents || (opts.git_exclude && !found_git))
+    && let Some((leaf, step)) = reader.step_parent()
+  {
+    if prefix.is_empty() {
+      prefix = leaf;
+    } else {
+      prefix = format!("{leaf}/{prefix}");
+    }
+    let dir = match step {
+      AncestorStep::Dir(d) => d,
+      AncestorStep::Skip => continue,
+      AncestorStep::Stop => break,
+    };
+    if opts.git_exclude && !found_git {
+      let (found, content) = reader.read_git_exclude(&dir).await;
+      found_git = found;
+      if let Some(content) = content {
+        git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+      }
+    }
+    if want_parents {
+      let mut group = Vec::new();
+      for filename in opts.dir_ignore_filenames() {
+        if let Some(content) = reader.read_ignore_file(&dir, filename).await {
+          group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+        }
+      }
+      if !group.is_empty() {
+        anc_groups.push(group);
+      }
+    }
+  }
+  let mut out = Vec::new();
+  if opts.git_global
+    && let Some(content) = reader.read_global_ignore().await
+  {
+    out.push(AncestorIgnoreLayer { prefix: String::new(), content });
+  }
+  if let Some(layer) = git_exclude {
+    out.push(layer);
+  }
+  for group in anc_groups.into_iter().rev() {
+    out.extend(group);
+  }
+  out
+}
+
 #[derive(Default)]
 struct GitignoreGroup {
   neg: bool,
@@ -147,12 +224,12 @@ impl GitignoreGroup {
   }
 }
 
-struct GitignoreLayer {
+pub(crate) struct GitignoreLayer {
   groups: Vec<GitignoreGroup>,
   has_path_rules: bool,
 }
 impl GitignoreLayer {
-  fn parse(content: &str) -> Option<Self> {
+  pub(crate) fn parse(content: &str) -> Option<Self> {
     let mut groups: Vec<GitignoreGroup> = Vec::new();
     let mut has_path_rules = false;
     for raw_line in content.lines() {
@@ -213,19 +290,29 @@ impl GitignoreLayer {
   }
 }
 
-enum IgnoreScope {
+pub(crate) enum IgnoreScope {
   Descendant(usize),
   Ancestor(Box<str>),
 }
 
-struct IgnoreChain {
-  parent: Option<Arc<IgnoreChain>>,
-  scope: IgnoreScope,
-  layer: GitignoreLayer,
+pub(crate) struct IgnoreChain {
+  pub(crate) parent: Option<Arc<IgnoreChain>>,
+  pub(crate) scope: IgnoreScope,
+  pub(crate) layer: GitignoreLayer,
 }
 impl IgnoreChain {
+  pub(crate) fn from_ancestors(layers: Vec<AncestorIgnoreLayer>) -> Option<Arc<Self>> {
+    let mut chain: Option<Arc<Self>> = None;
+    for AncestorIgnoreLayer { prefix, content } in layers {
+      if let Some(layer) = GitignoreLayer::parse(&content) {
+        let scope = if prefix.is_empty() { IgnoreScope::Descendant(0) } else { IgnoreScope::Ancestor(prefix.into_boxed_str()) };
+        chain = Some(Arc::new(Self { parent: chain.take(), scope, layer }));
+      }
+    }
+    chain
+  }
   #[inline]
-  fn is_ignored(&self, name: &str, rel: &str, is_dir: bool, scratch: &mut String) -> bool {
+  pub(crate) fn is_ignored(&self, name: &str, rel: &str, is_dir: bool, scratch: &mut String) -> bool {
     let mut cur = Some(self);
     while let Some(node) = cur {
       let sub_rel = match &node.scope {
@@ -376,15 +463,8 @@ impl<P> WalkDriver<P> {
         Ok(Some((start_dir, root_dev, canon))) => {
           self.s.root_dev = root_dev;
           let canon = canon.and_then(|u| self.visit_canon(u));
-          let mut init_ignore: Option<Arc<IgnoreChain>> = None;
-          if self.opts.needs_ancestor_ignores() {
-            for AncestorIgnoreLayer { prefix, content } in backend.load_ancestor_ignores(&self.root_url, &self.opts, self.policy.as_deref()).await {
-              if let Some(layer) = GitignoreLayer::parse(&content) {
-                let scope = if prefix.is_empty() { IgnoreScope::Descendant(0) } else { IgnoreScope::Ancestor(prefix.into_boxed_str()) };
-                init_ignore = Some(Arc::new(IgnoreChain { parent: init_ignore.take(), scope, layer }));
-              }
-            }
-          }
+          let init_ignore =
+            if self.opts.needs_ancestor_ignores() { IgnoreChain::from_ancestors(backend.load_ancestor_ignores(&self.root_url, &self.opts, self.policy.as_deref()).await) } else { None };
           self.stack.push(WalkTask::Enter(WalkFrame { dir: (start_dir, self.root_url.clone()), canon, rel: String::new(), depth: 1, ignore: init_ignore }));
         }
         Ok(None) => {
@@ -567,79 +647,56 @@ impl WalkBackend for FsWalkBackend {
     self.read_bounded_file(&url).await
   }
   async fn load_ancestor_ignores(&self, root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> Vec<AncestorIgnoreLayer> {
-    let mut cur_url = root_url.clone();
-    ensure_trailing_slash(&mut cur_url);
-    let mut prefix = String::new();
-    let mut found_git = false;
-    let mut git_exclude: Option<AncestorIgnoreLayer> = None;
-    let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
-    if opts.git_exclude {
-      let (found, content) = self.read_git_exclude_at(&cur_url, policy).await;
-      found_git = found;
-      if let Some(content) = content {
-        git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
-      }
+    struct FsAncestorReader<'a> {
+      backend: &'a FsWalkBackend,
+      root_url: Url,
+      cur_url: Url,
+      policy: Option<&'a FsPolicy>,
     }
-    let want_parents = opts.parents && opts.has_dir_ignore_files();
-    while (want_parents || (opts.git_exclude && !found_git))
-      && let Some((parent_url, encoded_leaf, _)) = crate::path::split_parent_leaf(&cur_url)
-    {
-      let leaf = crate::path::percent_decode_segment(&encoded_leaf, &cur_url).unwrap_or(encoded_leaf);
-      if prefix.is_empty() {
-        prefix = leaf;
-      } else {
-        prefix = format!("{leaf}/{prefix}");
+    impl AncestorIgnoreReader for FsAncestorReader<'_> {
+      type Dir = Url;
+      async fn read_git_exclude_root(&self) -> (bool, Option<String>) {
+        self.backend.read_git_exclude_at(&self.root_url, self.policy).await
       }
-      cur_url = parent_url;
-      if self.0.route(&cur_url).is_err() {
-        break;
-      }
-      let dir_permitted = policy.is_none_or(|p| p.permits(&cur_url, FsPermissionSet::READ));
-      if !dir_permitted {
-        continue;
-      }
-      if opts.git_exclude && !found_git {
-        let (found, content) = self.read_git_exclude_at(&cur_url, policy).await;
-        found_git = found;
-        if let Some(content) = content {
-          git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
+      fn step_parent(&mut self) -> Option<(String, AncestorStep<Url>)> {
+        let (parent_url, encoded_leaf, _) = crate::path::split_parent_leaf(&self.cur_url)?;
+        let leaf = crate::path::percent_decode_segment(&encoded_leaf, &self.cur_url).unwrap_or(encoded_leaf);
+        self.cur_url = parent_url.clone();
+        if self.backend.0.route(&parent_url).is_err() {
+          return Some((leaf, AncestorStep::Stop));
         }
-      }
-      if want_parents {
-        let mut group = Vec::new();
-        for filename in opts.dir_ignore_filenames() {
-          if let Ok(file_url) = join_child_url(&cur_url, filename)
-            && policy.is_none_or(|p| p.permits(&file_url, FsPermissionSet::READ))
-            && let Some(content) = self.read_bounded_file(&file_url).await
-          {
-            group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
-          }
+        if !self.policy.is_none_or(|p| p.permits(&parent_url, FsPermissionSet::READ)) {
+          return Some((leaf, AncestorStep::Skip));
         }
-        if !group.is_empty() {
-          anc_groups.push(group);
+        Some((leaf, AncestorStep::Dir(parent_url)))
+      }
+      async fn read_git_exclude(&self, dir: &Url) -> (bool, Option<String>) {
+        self.backend.read_git_exclude_at(dir, self.policy).await
+      }
+      async fn read_ignore_file(&self, dir: &Url, filename: &str) -> Option<String> {
+        let file_url = join_child_url(dir, filename).ok()?;
+        if !self.policy.is_none_or(|p| p.permits(&file_url, FsPermissionSet::READ)) {
+          return None;
         }
+        self.backend.read_bounded_file(&file_url).await
+      }
+      async fn read_global_ignore(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.root_url.scheme() == "file"
+          && self.backend.0.route(&self.root_url).is_ok_and(|m| m.provider.capabilities().local_confinement && !m.provider.is_confined())
+          && conf_root(self.policy, &self.root_url, &self.root_url, FsPermissionSet::READ, "walk").ok().flatten().is_none()
+          && let Some(global_path) = resolve_global_gitignore_path(self.policy)
+          && let Ok(global_url) = Url::from_file_path(&global_path)
+          && self.policy.is_none_or(|p| p.permits(&global_url, FsPermissionSet::READ))
+        {
+          return self.backend.read_bounded_file(&global_url).await;
+        }
+        None
       }
     }
-    let mut out = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    if opts.git_global
-      && root_url.scheme() == "file"
-      && self.0.route(root_url).is_ok_and(|m| m.provider.capabilities().local_confinement && !m.provider.is_confined())
-      && conf_root(policy, root_url, root_url, FsPermissionSet::READ, "walk").ok().flatten().is_none()
-      && let Some(global_path) = resolve_global_gitignore_path(policy)
-      && let Ok(global_url) = Url::from_file_path(&global_path)
-      && policy.is_none_or(|p| p.permits(&global_url, FsPermissionSet::READ))
-      && let Some(content) = self.read_bounded_file(&global_url).await
-    {
-      out.push(AncestorIgnoreLayer { prefix: String::new(), content });
-    }
-    if let Some(layer) = git_exclude {
-      out.push(layer);
-    }
-    for group in anc_groups.into_iter().rev() {
-      out.extend(group);
-    }
-    out
+    let mut start = root_url.clone();
+    ensure_trailing_slash(&mut start);
+    collect_ancestor_ignores(FsAncestorReader { backend: self, root_url: start.clone(), cur_url: start, policy }, opts).await
   }
 }
 

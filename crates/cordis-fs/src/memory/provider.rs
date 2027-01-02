@@ -553,98 +553,75 @@ impl WalkBackend for MemWalkBackend<'_> {
   fn read_ignore_file(&self, dir: &String, _dir_url: &Url, filename: &str) -> impl Future<Output = Option<String>> {
     std::future::ready(self.store.and_then(|s| read_mem_ignore_file(s, &join_key(dir, filename))))
   }
-  fn load_ancestor_ignores(&self, _root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> impl Future<Output = Vec<AncestorIgnoreLayer>> {
-    std::future::ready((|| {
-      let (Some(store), Some(root_key), Some(start_key)) = (self.store, self.root_key.as_deref(), self.start_key.as_deref()) else {
-        return Vec::new();
-      };
-      let parsed_base;
-      let base_url = if let Some(u) = self.base_url.as_ref() {
-        u
-      } else {
-        let Ok(u) = parse_url(root_key) else { return Vec::new() };
-        parsed_base = u;
-        &parsed_base
-      };
-      let permits = |key: &str, is_dir: bool| policy.is_none_or(|p| p.permits(&key_to_url_from_base(base_url, key, is_dir), FsPermissionSet::READ));
-      let read_git_exclude = |dir_key: &str| -> (bool, Option<String>) {
+  async fn load_ancestor_ignores(&self, _root_url: &Url, opts: &WalkOptions, policy: Option<&FsPolicy>) -> Vec<AncestorIgnoreLayer> {
+    struct MemAncestorReader<'a> {
+      store: &'a RootStore,
+      base_url: Url,
+      start_key: &'a str,
+      cur: &'a str,
+      policy: Option<&'a FsPolicy>,
+    }
+    impl MemAncestorReader<'_> {
+      fn permits(&self, key: &str, is_dir: bool) -> bool {
+        self.policy.is_none_or(|p| p.permits(&key_to_url_from_base(&self.base_url, key, is_dir), FsPermissionSet::READ))
+      }
+      fn read_git_exclude_key(&self, dir_key: &str) -> (bool, Option<String>) {
         let git_key = join_key(dir_key, ".git");
-        if !permits(&git_key, false) {
+        if !self.permits(&git_key, false) {
           return (false, None);
         }
-        match store.entries.get(&git_key).map(Entry::entry_type) {
+        match self.store.entries.get(&git_key).map(Entry::entry_type) {
           Some(EntryType::Directory) => {
             let ex_key = join_key(&git_key, "info/exclude");
-            let content = permits(&ex_key, false).then(|| read_mem_ignore_file(store, &ex_key)).flatten();
+            let content = self.permits(&ex_key, false).then(|| read_mem_ignore_file(self.store, &ex_key)).flatten();
             (true, content)
           }
           Some(EntryType::File) => {
-            let content = read_mem_ignore_file(store, &git_key)
+            let content = read_mem_ignore_file(self.store, &git_key)
               .as_deref()
               .and_then(parse_gitdir_file)
               .and_then(|raw| resolve_mem_rel_key(dir_key, raw))
               .map(|gd| join_key(&gd, "info/exclude"))
-              .filter(|ex_key| permits(ex_key, false))
-              .and_then(|ex_key| read_mem_ignore_file(store, &ex_key));
+              .filter(|ex_key| self.permits(ex_key, false))
+              .and_then(|ex_key| read_mem_ignore_file(self.store, &ex_key));
             (true, content)
           }
           _ => (false, None),
         }
-      };
-      let want_parents = opts.parents && opts.has_dir_ignore_files();
-      let mut found_git = false;
-      let mut git_exclude: Option<AncestorIgnoreLayer> = None;
-      let mut anc_groups: Vec<Vec<AncestorIgnoreLayer>> = Vec::new();
-      if opts.git_exclude {
-        let (found, content) = read_git_exclude(start_key);
-        found_git = found;
-        if let Some(content) = content {
-          git_exclude = Some(AncestorIgnoreLayer { prefix: String::new(), content });
-        }
       }
-      let mut cur = start_key;
-      let mut prefix = String::new();
-      while !cur.is_empty() && (want_parents || (opts.git_exclude && !found_git)) {
-        let (parent, leaf) = split_parent_name(cur);
-        if prefix.is_empty() {
-          prefix = leaf.to_owned();
-        } else {
-          prefix = format!("{leaf}/{prefix}");
-        }
-        cur = parent;
-        if !permits(cur, true) {
-          continue;
-        }
-        if opts.git_exclude && !found_git {
-          let (found, content) = read_git_exclude(cur);
-          found_git = found;
-          if let Some(content) = content {
-            git_exclude = Some(AncestorIgnoreLayer { prefix: prefix.clone(), content });
-          }
-        }
-        if want_parents {
-          let mut group = Vec::new();
-          for filename in opts.dir_ignore_filenames() {
-            let fk = join_key(cur, filename);
-            if permits(&fk, false)
-              && let Some(content) = read_mem_ignore_file(store, &fk)
-            {
-              group.push(AncestorIgnoreLayer { prefix: prefix.clone(), content });
-            }
-          }
-          if !group.is_empty() {
-            anc_groups.push(group);
-          }
-        }
+    }
+    impl<'a> crate::service::AncestorIgnoreReader for MemAncestorReader<'a> {
+      type Dir = &'a str;
+      fn read_git_exclude_root(&self) -> impl Future<Output = (bool, Option<String>)> {
+        std::future::ready(self.read_git_exclude_key(self.start_key))
       }
-      let mut out = Vec::new();
-      if let Some(layer) = git_exclude {
-        out.push(layer);
+      fn step_parent(&mut self) -> Option<(String, crate::service::AncestorStep<&'a str>)> {
+        if self.cur.is_empty() {
+          return None;
+        }
+        let (parent, leaf) = split_parent_name(self.cur);
+        self.cur = parent;
+        let step = if self.permits(parent, true) { crate::service::AncestorStep::Dir(parent) } else { crate::service::AncestorStep::Skip };
+        Some((leaf.to_owned(), step))
       }
-      for group in anc_groups.into_iter().rev() {
-        out.extend(group);
+      fn read_git_exclude(&self, dir: &&'a str) -> impl Future<Output = (bool, Option<String>)> {
+        std::future::ready(self.read_git_exclude_key(dir))
       }
-      out
-    })())
+      fn read_ignore_file(&self, dir: &&'a str, filename: &str) -> impl Future<Output = Option<String>> {
+        let fk = join_key(dir, filename);
+        std::future::ready(self.permits(&fk, false).then(|| read_mem_ignore_file(self.store, &fk)).flatten())
+      }
+    }
+    let (Some(store), Some(root_key), Some(start_key)) = (self.store, self.root_key.as_deref(), self.start_key.as_deref()) else {
+      return Vec::new();
+    };
+    let base_url = match self.base_url.as_ref() {
+      Some(u) => u.clone(),
+      None => match parse_url(root_key) {
+        Ok(u) => u,
+        Err(_) => return Vec::new(),
+      },
+    };
+    crate::service::collect_ancestor_ignores(MemAncestorReader { store, base_url, start_key, cur: start_key, policy }, opts).await
   }
 }

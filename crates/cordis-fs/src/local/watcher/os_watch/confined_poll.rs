@@ -39,6 +39,12 @@ struct ConfinedPollWatch {
   recursive: bool,
   confine_root: PathBuf,
   entries: FastHashMap<PathBuf, ConfinedPathData>,
+  in_error: bool,
+}
+
+struct ConfinedScanResult {
+  entries: FastHashMap<PathBuf, ConfinedPathData>,
+  failed_dirs: Vec<PathBuf>,
 }
 
 struct ConfinedPollState {
@@ -79,45 +85,68 @@ enum ScanFrame {
   Exit(PathBuf),
 }
 
-fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> FastHashMap<PathBuf, ConfinedPathData> {
+fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_state: Option<&RandomState>) -> notify::Result<ConfinedScanResult> {
   let mut out = FastHashMap::default();
-  let Ok(root_cap) = open_dir_nofollow(confine_root) else {
-    if root == confine_root
-      && let Ok(file) = open_file_nofollow(confine_root, SafeOpenOptions::read_only())
-      && let Ok(meta) = file.metadata()
-      && meta.is_file()
-    {
-      let mtime = meta.modified().ok();
-      let len = meta.len();
-      let hash = hasher_state.and_then(|hs| hash_opened_file(file, hs));
-      out.insert(confine_root.to_path_buf(), ConfinedPathData { mtime, len, hash });
+  let mut failed_dirs = Vec::new();
+  let root_err = |e: std::io::Error| notify::Error::io(e).add_path(root.to_path_buf());
+  let root_cap = match open_dir_nofollow(confine_root) {
+    Ok(cap) => cap,
+    Err(dir_err) => {
+      if root == confine_root {
+        match open_file_nofollow(confine_root, SafeOpenOptions::read_only()) {
+          Ok(file) => {
+            if let Ok(meta) = file.metadata()
+              && meta.is_file()
+            {
+              let mtime = meta.modified().ok();
+              let len = meta.len();
+              let hash = hasher_state.and_then(|hs| hash_opened_file(file, hs));
+              out.insert(confine_root.to_path_buf(), ConfinedPathData { mtime, len, hash });
+            }
+            return Ok(ConfinedScanResult { entries: out, failed_dirs });
+          }
+          Err(file_err) if file_err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfinedScanResult { entries: out, failed_dirs });
+          }
+          Err(file_err) => return Err(root_err(file_err)),
+        }
+      }
+      if dir_err.kind() == std::io::ErrorKind::NotFound {
+        return Ok(ConfinedScanResult { entries: out, failed_dirs });
+      }
+      return Err(root_err(dir_err));
     }
-    return out;
   };
-  let Ok(url) = Url::parse("file:///") else { return out };
-  let Ok(root_rel) = root.strip_prefix(confine_root) else { return out };
+  let url = Url::parse("file:///").map_err(|e| notify::Error::generic(&e.to_string()).add_path(root.to_path_buf()))?;
+  let root_rel = root.strip_prefix(confine_root).map_err(|_| notify::Error::generic("watched root outside confinement root").add_path(root.to_path_buf()))?;
   let (canon_start, start_cap) = if root_rel.as_os_str().is_empty() {
-    let Ok(cap) = root_cap.try_clone() else { return out };
+    let cap = root_cap.try_clone().map_err(root_err)?;
     (confine_root.to_path_buf(), cap)
   } else {
-    let Ok(resolved) = resolve_rel_in_dir(&root_cap, confine_root, confine_root, root_rel, false, &url, false) else {
-      return out;
+    let resolved = match resolve_rel_in_dir(&root_cap, confine_root, confine_root, root_rel, false, &url, false) {
+      Ok(r) => r,
+      Err(fs_err) if fs_err.code == crate::FsErrorCode::NotFound => return Ok(ConfinedScanResult { entries: out, failed_dirs }),
+      Err(fs_err) => return Err(notify::Error::generic(&fs_err.message).add_path(root.to_path_buf())),
     };
     if resolved.rel.as_os_str().is_empty() {
-      let Ok(cap) = root_cap.try_clone() else { return out };
+      let cap = root_cap.try_clone().map_err(root_err)?;
       (confine_root.to_path_buf(), cap)
     } else {
-      let Some(start_meta) = resolved.meta else { return out };
+      let Some(start_meta) = resolved.meta else { return Ok(ConfinedScanResult { entries: out, failed_dirs }) };
       let base = resolved.parent_dir.as_ref().unwrap_or(&root_cap);
-      let Some(leaf) = resolved.rel.file_name() else { return out };
+      let Some(leaf) = resolved.rel.file_name() else { return Ok(ConfinedScanResult { entries: out, failed_dirs }) };
       if !start_meta.is_dir() {
         if start_meta.is_file() {
           let hash = hasher_state.and_then(|hs| open_leaf_nofollow_in_dir(base, leaf, SafeOpenOptions::read_only()).ok().and_then(|f| hash_opened_file(f, hs)));
           out.insert(root.to_path_buf(), ConfinedPathData { mtime: start_meta.modified().ok().map(cap_std::time::SystemTime::into_std), len: start_meta.len(), hash });
         }
-        return out;
+        return Ok(ConfinedScanResult { entries: out, failed_dirs });
       }
-      let Ok(cap) = open_dir_step(base, leaf, false) else { return out };
+      let cap = match open_dir_step(base, leaf, false) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfinedScanResult { entries: out, failed_dirs }),
+        Err(e) => return Err(root_err(e)),
+      };
       (confine_root.join(&resolved.rel), cap)
     }
   };
@@ -160,9 +189,20 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
       continue;
     }
     let Some(dir_cap) = dir_cap.or_else(|| reopen_canon_dir_in_cap(&root_cap, confine_root, &canon_dir)) else {
+      if depth == 0 {
+        return Err(notify::Error::generic("failed to reopen confined watch root").add_path(root.to_path_buf()));
+      }
       continue;
     };
-    let Ok(rd) = dir_cap.entries() else { continue };
+    let rd = match dir_cap.entries() {
+      Ok(rd) => rd,
+      Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+      Err(e) if depth == 0 => return Err(root_err(e)),
+      Err(_) => {
+        failed_dirs.push(logical_dir);
+        continue;
+      }
+    };
     for entry in rd.flatten() {
       let Ok(ft) = entry.file_type() else { continue };
       let entry_name = entry.file_name();
@@ -229,7 +269,7 @@ fn scan_confined_tree(root: &Path, recursive: bool, confine_root: &Path, hasher_
       }
     }
   }
-  out
+  Ok(ConfinedScanResult { entries: out, failed_dirs })
 }
 
 fn check_confined_poll_root(root: &Path, confine_root: &Path) -> notify::Result<()> {
@@ -328,34 +368,58 @@ impl ConfinedPollSlot {
             if shutdown.load(Ordering::Acquire) {
               return;
             }
-            let next = scan_confined_tree(&root, recursive, &confine_root, hasher_state.as_ref());
-            let events = {
+            let scan_res = scan_confined_tree(&root, recursive, &confine_root, hasher_state.as_ref());
+            let (events, err_to_send) = {
               let mut guard = lock(mu);
               if guard.stop {
                 return;
               }
               let Some(entry) = guard.watches.get_mut(&root) else { continue };
-              let prev = std::mem::replace(&mut entry.entries, next);
-              let mut evs = Vec::new();
-              for (path, cur) in &entry.entries {
-                match prev.get(path) {
-                  None => evs.push(Event::new(EventKind::Create(CreateKind::Any)).add_path(path.clone())),
-                  Some(old) => {
-                    if cur.mtime != old.mtime || cur.len != old.len {
-                      evs.push(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::WriteTime))).add_path(path.clone()));
-                    } else if cur.hash != old.hash {
-                      evs.push(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(path.clone()));
+              match scan_res {
+                Err(err) => {
+                  let emit = if !entry.in_error {
+                    entry.in_error = true;
+                    Some(err)
+                  } else {
+                    None
+                  };
+                  (Vec::new(), emit)
+                }
+                Ok(mut scan) => {
+                  entry.in_error = false;
+                  if !scan.failed_dirs.is_empty() {
+                    for (path, old_data) in &entry.entries {
+                      if scan.failed_dirs.iter().any(|dir| path.starts_with(dir)) {
+                        scan.entries.entry(path.clone()).or_insert_with(|| old_data.clone());
+                      }
                     }
                   }
+                  let prev = std::mem::replace(&mut entry.entries, scan.entries);
+                  let mut evs = Vec::new();
+                  for (path, cur) in &entry.entries {
+                    match prev.get(path) {
+                      None => evs.push(Event::new(EventKind::Create(CreateKind::Any)).add_path(path.clone())),
+                      Some(old) => {
+                        if cur.mtime != old.mtime || cur.len != old.len {
+                          evs.push(Event::new(EventKind::Modify(MK::Metadata(MetadataKind::WriteTime))).add_path(path.clone()));
+                        } else if cur.hash != old.hash {
+                          evs.push(Event::new(EventKind::Modify(MK::Data(DataChange::Any))).add_path(path.clone()));
+                        }
+                      }
+                    }
+                  }
+                  for path in prev.keys() {
+                    if !entry.entries.contains_key(path) {
+                      evs.push(Event::new(EventKind::Remove(RK::Any)).add_path(path.clone()));
+                    }
+                  }
+                  (evs, None)
                 }
               }
-              for path in prev.keys() {
-                if !entry.entries.contains_key(path) {
-                  evs.push(Event::new(EventKind::Remove(RK::Any)).add_path(path.clone()));
-                }
-              }
-              evs
             };
+            if let Some(err) = err_to_send {
+              send_hub_ev(&tx, &ov_flag, &ov_state, &shutdown, source, Err(err));
+            }
             for ev in events {
               send_hub_ev(&tx, &ov_flag, &ov_state, &shutdown, source, Ok(ev));
             }
@@ -379,16 +443,18 @@ impl ConfinedPollSlot {
     if has_subsumed {
       self.refs.maximal_descendants(root, &mut subsumed);
     }
+    let next_conf = WatchRefSet::wider_path(prev_conf.as_deref(), Some(confine_root)).map(Path::to_path_buf);
+    let effective_rec = recursive || self.refs.is_recursive(root);
+    let snapshot = if needs_watch || next_conf != prev_conf {
+      let conf = next_conf.clone().unwrap_or_else(|| confine_root.to_path_buf());
+      let entries = scan_confined_tree(root, effective_rec, &conf, self.hasher_state.as_ref())?.entries;
+      Some(ConfinedPollWatch { recursive: effective_rec, confine_root: conf, entries, in_error: false })
+    } else {
+      None
+    };
     let shared = Arc::clone(self.ensure_worker(sink, new_min_ms)?);
     self.refs.record_add(root, recursive, Some(confine_root));
     self.intervals.add(eff_ms);
-    let next_conf = self.refs.widest_confine_root_for(root);
-    let effective_rec = self.refs.is_recursive(root);
-    let snapshot = (needs_watch || next_conf != prev_conf).then(|| {
-      let conf = next_conf.clone().unwrap_or_else(|| confine_root.to_path_buf());
-      let entries = scan_confined_tree(root, effective_rec, &conf, self.hasher_state.as_ref());
-      ConfinedPollWatch { recursive: effective_rec, confine_root: conf, entries }
-    });
     let subsumed_to_remove: Vec<PathBuf> =
       if snapshot.is_some() { subsumed.into_iter().filter(|(desc, _)| self.refs.widest_confine_root_for(desc) == next_conf).map(|(desc, _)| desc).collect() } else { Vec::new() };
     let wake = {
@@ -434,6 +500,7 @@ impl ConfinedPollSlot {
     }
     let new_min_ms = self.intervals.min_or(DEFAULT_POLL_INTERVAL_MS);
     let next_conf = self.refs.widest_confine_root_for(root);
+    let anc_conf = covered.then(|| self.refs.widest_strict_recursive_confine_root_for(root)).flatten();
     let mut reseed = Vec::new();
     let remove_root = if !covered && matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
       if action == RemoveAction::Downgrade
@@ -451,21 +518,58 @@ impl ConfinedPollSlot {
         }
       }
       true
-    } else if action == RemoveAction::Unwatch {
-      true
-    } else {
-      if next_conf != prev_conf
+    } else if matches!(action, RemoveAction::Unwatch | RemoveAction::Downgrade) {
+      if action == RemoveAction::Downgrade
+        && next_conf != anc_conf
         && let Some(conf) = next_conf
       {
-        reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+        reseed.push((root.to_path_buf(), false, conf));
       }
+      if recursive || action == RemoveAction::Downgrade {
+        let mut descendants = Vec::new();
+        self.refs.maximal_descendants(root, &mut descendants);
+        for (desc, desc_rec) in descendants {
+          let desc_conf = self.refs.widest_confine_root_for(&desc);
+          if desc_conf != anc_conf
+            && let Some(conf) = desc_conf
+          {
+            reseed.push((desc, desc_rec, conf));
+          }
+        }
+      }
+      true
+    } else if next_conf != prev_conf {
+      if covered && next_conf == anc_conf {
+        true
+      } else {
+        if let Some(conf) = next_conf.clone() {
+          reseed.push((root.to_path_buf(), self.refs.is_recursive(root), conf));
+        }
+        if self.refs.is_recursive(root) {
+          let mut descendants = Vec::new();
+          self.refs.maximal_descendants(root, &mut descendants);
+          for (desc, desc_rec) in descendants {
+            let desc_conf = self.refs.widest_confine_root_for(&desc);
+            if desc_conf != next_conf
+              && let Some(conf) = desc_conf
+            {
+              reseed.push((desc, desc_rec, conf));
+            }
+          }
+        }
+        false
+      }
+    } else {
       false
     };
     let seeded: Vec<_> = reseed
       .into_iter()
       .map(|(p, rec, conf)| {
-        let entries = scan_confined_tree(&p, rec, &conf, self.hasher_state.as_ref());
-        (p, ConfinedPollWatch { recursive: rec, confine_root: conf, entries })
+        let (entries, in_error) = match scan_confined_tree(&p, rec, &conf, self.hasher_state.as_ref()) {
+          Ok(scan) => (scan.entries, false),
+          Err(_) => (FastHashMap::default(), true),
+        };
+        (p, ConfinedPollWatch { recursive: rec, confine_root: conf, entries, in_error })
       })
       .collect();
     if let Some(ref shared) = self.shared {

@@ -9,10 +9,11 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["cordis-integrity/fs-confinement", "dep:arc-swap", "dep:cap-std", "dep:notify", "dep:rustix"]
+local = ["cordis-integrity/fs-confinement", "dep:cap-std", "dep:notify", "dep:rustix"]
 memory = []
 
 [dependencies]
+arc-swap = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 fast-glob = { workspace = true }
@@ -21,7 +22,6 @@ serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-arc-swap = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "time"] }

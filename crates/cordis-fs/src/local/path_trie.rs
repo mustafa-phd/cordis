@@ -143,7 +143,6 @@ impl<V> PathTrie<V> {
     false
   }
 
-  #[cfg(target_os = "linux")]
   pub(in crate::local) fn visit_ancestors<'a>(&'a self, path: &Path, mut f: impl FnMut(&'a V, bool)) {
     let mut cur = 0usize;
     for comp in path.components() {

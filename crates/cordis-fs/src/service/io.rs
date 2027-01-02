@@ -292,6 +292,7 @@ impl Fs {
         .insert_unique(&key, Arc::new(MountInner { id, prefix: Box::from(key.as_str()), provider }))
         .map_err(|e| FsError::new(FsErrorCode::AlreadyExists, None, format!("mount {key} overlaps {}", e.map_or(key.as_str(), |o| &o.prefix))))?;
       st.next_mount_id += 1;
+      self.inner.mounts.store(Arc::new(st.mounts.clone()));
       self.inner.mount_generation.fetch_add(1, Ordering::Release);
     }
     self.reroute_watchers();
@@ -318,11 +319,11 @@ impl Fs {
     }
     let mut runs: Vec<ResolveRun> = Vec::new();
     {
-      let st = read(&self.inner.state);
+      let mounts = self.inner.mounts.load();
       for (idx, u) in urls.iter().enumerate() {
         assert_location(u)?;
         let root = conf_root(self.policy.as_deref(), u, u, FsPermissionSet::READ, op)?;
-        let m = match_mount_ref(&st.mounts, u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
+        let m = match_mount_ref(&mounts, u).ok_or_else(|| fserr(FsErrorCode::NoProvider, u, format!("no provider for {u}")))?;
         m.require_op(|o| o.stat, op, u)?;
         need_read.then(|| m.require_op(|o| o.read, op, u)).transpose()?;
         if let Some(last) = runs.last_mut().filter(|l| l.mount.id == m.id && l.root == root) {
