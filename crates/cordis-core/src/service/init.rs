@@ -627,14 +627,20 @@ impl ScopeStore {
   }
   fn drain_lifecycle(inner: &ScopeStoreInner) -> (Vec<Arc<ScopeStore>>, Vec<Disposable>, Option<CoreError>) {
     let mut lc = lock(&inner.lifecycle);
-    let children: Vec<Arc<ScopeStore>> = std::mem::take(&mut lc.children).iter().filter_map(|(_, w)| w.upgrade()).collect();
+    let mut children = Vec::with_capacity(lc.children.len());
+    while let Some(w) = lc.children.pop_front() {
+      if let Some(child) = w.upgrade() {
+        child.parent_child_key.store(u64::MAX, Ordering::Release);
+        children.push(child);
+      }
+    }
     (children, std::mem::take(&mut lc.items), lc.pending_err.take())
   }
   fn restore_lifecycle(&self, inner: &ScopeStoreInner, children: Vec<Arc<ScopeStore>>, mut items: Vec<Disposable>, first_err: Option<CoreError>) {
     {
       let mut lc = lock(&inner.lifecycle);
-      for child in children {
-        let key = lc.children.push_back(Arc::downgrade(&child));
+      for child in &children {
+        let key = lc.children.push_back(Arc::downgrade(child));
         child.parent_child_key.store(u64::from(key), Ordering::Release);
       }
       items.append(&mut lc.items);
@@ -643,6 +649,7 @@ impl ScopeStore {
         lc.pending_err.get_or_insert(err);
       }
     }
+    drop(children);
     self.finish_checking(SCOPE_OPEN);
   }
   fn finish_dispose_sync(&self, inner: &ScopeStoreInner, drained: Vec<Disposable>, mut first_err: Option<CoreError>) -> Result<(), CoreError> {

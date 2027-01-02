@@ -103,6 +103,11 @@ impl<T> Chain<T> {
     self.nodes.as_slice().get(key.0 as usize).filter(|n| n.generation == key.1)?.value.as_ref()
   }
   #[inline]
+  pub(crate) fn pop_front(&mut self) -> Option<T> {
+    let i = self.head;
+    (i != NIL).then(|| self.remove(Key(i, self.nodes.as_slice()[i as usize].generation))).flatten()
+  }
+  #[inline]
   pub(crate) fn pop_back(&mut self) -> Option<T> {
     let i = self.tail;
     (i != NIL).then(|| self.remove(Key(i, self.nodes.as_slice()[i as usize].generation))).flatten()
