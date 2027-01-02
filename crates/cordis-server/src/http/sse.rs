@@ -42,13 +42,9 @@ impl SseEvent {
   }
   #[inline]
   fn field(mut self, pfx: &[u8], val: &str, nul: bool) -> Res<Self> {
-    let (chunks, rem) = val.as_bytes().as_chunks::<8>();
-    let bad = chunks.iter().any(|c| {
-      let w = u64::from_ne_bytes(*c);
-      (has_zero_byte(w ^ CR_MASK) | has_zero_byte(w ^ LF_MASK) | if nul { has_zero_byte(w) } else { 0 }) != 0
-    }) || rem.iter().any(|&c| c == b'\r' || c == b'\n' || (nul && c == 0));
-    ensure!(!bad, ServerError::internal("invalid SSE field"));
-    self.push_line(pfx, val.as_bytes());
+    let bytes = val.as_bytes();
+    ensure!(find_crlf_swar(bytes).is_none() && (!nul || !bytes.contains(&0)), ServerError::internal("invalid SSE field"));
+    self.push_line(pfx, bytes);
     Ok(self)
   }
   #[cfg(target_arch = "wasm32")]

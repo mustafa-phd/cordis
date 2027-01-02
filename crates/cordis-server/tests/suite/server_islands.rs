@@ -120,3 +120,29 @@ async fn mount_server_islands_at_and_route_group_support_keyless_get_head_and_cu
 
   dispose(&ctx).await;
 }
+
+#[tokio::test]
+async fn mount_server_islands_emits_per_request_nonce_and_csp_header() {
+  let mut reg = ServerIslandRegistry::new().with_render_options(RenderOptions::new());
+  reg.register("scripted", |(): (), _| async move { Ok(h("div").child(h("script").text("window.__ok = 1;")).child(h("p").text("hi"))) }).unwrap();
+
+  let ctx = Context::new();
+  let srv = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let _route = srv.mount_server_islands(&ctx, reg).unwrap();
+
+  let r1 = srv.inject(Request::get("/_server-islands/scripted")).await;
+  assert_eq!(r1.status, 200);
+  let csp1 = r1.headers.get("content-security-policy").expect("CSP header must be present").to_owned();
+  let nonce1 = csp1.split("'nonce-").nth(1).and_then(|s| s.split('\'').next()).expect("nonce in CSP").to_owned();
+  assert!(!nonce1.is_empty());
+  let body1 = r1.into_text().await.unwrap();
+  assert!(body1.contains(&format!("<script nonce=\"{nonce1}\">")), "body1 missing matching script nonce: {body1}");
+
+  let r2 = srv.inject(Request::get("/_server-islands/scripted")).await;
+  assert_eq!(r2.status, 200);
+  let csp2 = r2.headers.get("content-security-policy").expect("second CSP header").to_owned();
+  let nonce2 = csp2.split("'nonce-").nth(1).and_then(|s| s.split('\'').next()).expect("second nonce").to_owned();
+  assert_ne!(nonce1, nonce2, "PerRequest must generate a fresh nonce on each island request");
+
+  dispose(&ctx).await;
+}

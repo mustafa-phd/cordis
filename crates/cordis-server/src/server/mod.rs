@@ -128,7 +128,10 @@ pub fn server_island_handler(registry: cordis_ssr::ServerIslandRegistry) -> Http
       }
       match registry.render(name, encrypted_props.as_deref()).await {
         Ok(island) => {
-          let opts = cordis_ssr::RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled).with_response_meta(island.meta);
+          let mut opts = cordis_ssr::RenderOptions::new().with_nonce_policy(island.nonce_policy).with_response_meta(island.meta);
+          if let Some(nonce) = island.nonce {
+            opts = opts.with_nonce(nonce);
+          }
           res.set_html_with_options(island.html, &opts);
           Ok(())
         }
@@ -254,6 +257,13 @@ macro_rules! impl_hook_builders {
 }
 pub(super) use impl_hook_builders;
 
+#[derive(Default)]
+pub(super) struct RouteExtras {
+  pub(super) scoped_state: Option<Arc<AppStateMap>>,
+  #[cfg(feature = "cors")]
+  pub(super) preflight_cors: Option<HttpMiddleware>,
+}
+
 #[derive(Clone)]
 pub struct Server {
   state: Arc<ServerState>,
@@ -356,51 +366,10 @@ impl Server {
     Ok(())
   }
 
-  pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
-    #[cfg(unix)]
-    let mut unix_socket_cleanup = None;
-    let (port, bound_addr, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
-      ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
-      ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
-      ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
-      if let Some(mode) = cfg.unix_socket_mode {
-        ensure!(mode <= 0o777, ServerError::internal("unix_socket_mode must be <= 0o777"));
-      }
-      #[cfg(unix)]
-      {
-        let path = raw_path.clone();
-        let mode = cfg.unix_socket_mode;
-        let (tx, rx) = oneshot::channel();
-        drop(tokio::task::spawn_blocking(move || {
-          let res = bind_unix_listener(&path, mode);
-          if let Err(Ok((listener, cleanup))) = tx.send(res) {
-            drop(listener);
-            drop(cleanup);
-          }
-        }));
-        let (listener, cleanup) = rx.await.map_err(|_| ServerError::internal("bind unix socket task failed"))??;
-        unix_socket_cleanup = Some(cleanup);
-        (0, None, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
-      }
-      #[cfg(not(unix))]
-      return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
-    } else {
-      ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
-      let (host, start_port, end_port) = (cfg.host.clone(), cfg.port, cfg.max_port.unwrap_or(cfg.port));
-      let (port, addr, listener) = tokio::task::spawn_blocking(move || {
-        (start_port..=end_port)
-          .find_map(|p| {
-            std::net::TcpListener::bind((host.as_str(), p)).ok().map(|l| {
-              let addr = l.local_addr().ok();
-              (addr.map_or(p, |a| a.port()), addr, l)
-            })
-          })
-          .ok_or_else(|| ServerError::internal(format!("bind {host}:{start_port}-{end_port}: no port")))
-      })
-      .await
-      .map_err(|e| ServerError::internal(format!("bind tcp listener task failed: {e}")))??;
-      (port, addr, None, ntex::ServerListener::Tcp(listener))
-    };
+  async fn start_with_listener(
+    ctx: &Context, cfg: ServerConfig, port: u16, bound_addr: Option<SocketAddr>, bound_unix_socket: Option<String>, #[cfg(unix)] unix_socket_cleanup: Option<UnixSocketCleanup>,
+    listener: ntex::ServerListener,
+  ) -> Res<Self> {
     #[cfg(feature = "tls")]
     let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
     #[cfg(not(feature = "tls"))]
@@ -455,6 +424,82 @@ impl Server {
     Ok(server)
   }
 
+  pub async fn start_with_tcp_listener(ctx: &Context, cfg: ServerConfig, listener: std::net::TcpListener) -> Res<Self> {
+    ensure!(cfg.unix_socket.is_none(), ServerError::internal("start_with_tcp_listener cannot be used with unix_socket config"));
+    ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
+    let addr = listener.local_addr().map_err(|e| ServerError::internal(format!("tcp listener local_addr: {e}")))?;
+    Self::start_with_listener(
+      ctx,
+      cfg,
+      addr.port(),
+      Some(addr),
+      None,
+      #[cfg(unix)]
+      None,
+      ntex::ServerListener::Tcp(listener),
+    )
+    .await
+  }
+
+  #[cfg(unix)]
+  pub async fn start_with_unix_listener(ctx: &Context, cfg: ServerConfig, listener: std::os::unix::net::UnixListener) -> Res<Self> {
+    ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
+    let bound_unix_socket = listener.local_addr().ok().and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned())).or_else(|| cfg.unix_socket.clone());
+    Self::start_with_listener(ctx, cfg, 0, None, bound_unix_socket, None, ntex::ServerListener::Unix(listener)).await
+  }
+
+  pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
+    #[cfg(unix)]
+    let mut unix_socket_cleanup = None;
+    let (port, bound_addr, bound_unix_socket, listener) = if let Some(ref raw_path) = cfg.unix_socket {
+      ensure!(!raw_path.is_empty(), ServerError::internal("unix_socket path must not be empty"));
+      ensure!(!raw_path.contains('\0'), ServerError::internal("unix_socket path must not contain NUL bytes"));
+      ensure!(cfg.tls.is_none(), ServerError::internal("unix_socket listener does not support TLS"));
+      if let Some(mode) = cfg.unix_socket_mode {
+        ensure!(mode <= 0o777, ServerError::internal("unix_socket_mode must be <= 0o777"));
+      }
+      #[cfg(unix)]
+      {
+        let path = raw_path.clone();
+        let mode = cfg.unix_socket_mode;
+        let (tx, rx) = oneshot::channel();
+        drop(tokio::task::spawn_blocking(move || {
+          let res = bind_unix_listener(&path, mode);
+          if let Err(Ok((listener, cleanup))) = tx.send(res) {
+            drop(listener);
+            drop(cleanup);
+          }
+        }));
+        let (listener, cleanup) = rx.await.map_err(|_| ServerError::internal("bind unix socket task failed"))??;
+        unix_socket_cleanup = Some(cleanup);
+        (0, None, Some(raw_path.clone()), ntex::ServerListener::Unix(listener))
+      }
+      #[cfg(not(unix))]
+      return Err(ServerError::internal("unix_socket listener is only supported on Unix targets"));
+    } else {
+      ensure!(cfg.unix_socket_mode.is_none(), ServerError::internal("unix_socket_mode requires unix_socket"));
+      let (host, start_port, end_port) = (cfg.host.clone(), cfg.port, cfg.max_port.unwrap_or(cfg.port));
+      let (port, addr, listener) = tokio::task::spawn_blocking(move || {
+        (start_port..=end_port)
+          .find_map(|p| {
+            std::net::TcpListener::bind((host.as_str(), p)).ok().map(|l| {
+              let addr = l.local_addr().ok();
+              (addr.map_or(p, |a| a.port()), addr, l)
+            })
+          })
+          .ok_or_else(|| ServerError::internal(format!("bind {host}:{start_port}-{end_port}: no port")))
+      })
+      .await
+      .map_err(|e| ServerError::internal(format!("bind tcp listener task failed: {e}")))??;
+      (port, addr, None, ntex::ServerListener::Tcp(listener))
+    };
+    Self::start_with_listener(
+      ctx, cfg, port, bound_addr, bound_unix_socket, #[cfg(unix)]
+      unix_socket_cleanup, listener,
+    )
+    .await
+  }
+
   pub fn new_in_memory(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
     let p = cfg.port;
     let server = Self::build_state(
@@ -496,7 +541,16 @@ impl Server {
   }
 
   pub fn group(&self, ctx: &Context, prefix: impl Into<String>) -> RouteGroup {
-    RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix: prefix_from_path(prefix.into()), options: RouteOptions::new(), hooks: RouteHooks::new(), state: None }
+    RouteGroup {
+      server: self.clone(),
+      ctx: ctx.clone(),
+      prefix: prefix_from_path(prefix.into()),
+      options: RouteOptions::new(),
+      hooks: RouteHooks::new(),
+      state: None,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
+      preflight_cors: None,
+    }
   }
 
   pub fn with_state<T: Send + Sync + 'static>(&self, value: T) -> &Self {
@@ -643,16 +697,26 @@ impl Server {
   }
 
   pub fn register_route(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> RouteRes {
-    self.register_route_with_state(ctx, m, p, h, options, None)
+    self.register_route_with_state(ctx, m, p, h, options, RouteExtras::default())
   }
 
-  pub(super) fn register_route_with_state(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, scoped_state: Option<Arc<AppStateMap>>) -> RouteRes {
+  pub(super) fn register_route_with_state(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, extras: RouteExtras) -> RouteRes {
     let (id, method) = (self.state.ids.route.fetch_add(1, Ordering::Relaxed) + 1, m.to_ascii_lowercase());
     let (full, desc) = self.make_descriptor(ctx, id, method.clone(), p, options);
     let has_timeout = desc.options.timeout_ms.is_some();
     let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
+    #[cfg(feature = "cors")]
+    if extras.preflight_cors.is_some() {
+      self.state.flags.has_route_cors.store(true, Ordering::Release);
+    }
     self.write_dirty(has_timeout, |dm| {
-      let entry = RouteEntry::new(Arc::clone(&desc), h, scoped_state);
+      let entry = RouteEntry::new(
+        Arc::clone(&desc),
+        h,
+        extras.scoped_state,
+        #[cfg(feature = "cors")]
+        extras.preflight_cors,
+      );
       dm.routes.insert(id, method, &full, desc, entry);
       dm.routes_dirty = true;
     });
@@ -719,6 +783,8 @@ impl Server {
       [&f.has_app_state, &f.has_global_hooks, &f.has_error_hooks, &f.has_on_response, &f.has_fallbacks, &f.dispatch_dirty].into_iter().for_each(|fl| fl.store(false, Ordering::Release));
       #[cfg(feature = "acl")]
       f.has_route_host_acl.store(false, Ordering::Release);
+      #[cfg(feature = "cors")]
+      f.has_route_cors.store(false, Ordering::Release);
       self.state.ids.dispatch_ver.fetch_add(1, Ordering::Release);
       pair
     });

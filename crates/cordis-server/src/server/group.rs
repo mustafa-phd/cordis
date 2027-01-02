@@ -139,6 +139,8 @@ pub struct RouteGroup {
   pub(super) options: RouteOptions,
   pub(super) hooks: RouteHooks,
   pub(super) state: Option<Arc<AppStateMap>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
+  pub(super) preflight_cors: Option<HttpMiddleware>,
 }
 
 pub(super) fn derive_from_outer<Outer: Send + Sync + 'static, Inner: crate::extract::FromRef<Outer>>(outer: Option<Arc<Outer>>) -> Res<Inner> {
@@ -182,13 +184,17 @@ impl RouteGroup {
   }
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
-  pub fn with_cors(self, cfg: crate::middleware::cors::CorsConfig) -> Res<Self> {
-    Ok(self.middleware(crate::middleware::cors::middleware(cfg)?))
+  pub fn with_cors(mut self, cfg: crate::middleware::cors::CorsConfig) -> Res<Self> {
+    let mw = crate::middleware::cors::middleware(cfg)?;
+    self.preflight_cors = Some(Arc::clone(&mw));
+    Ok(self.middleware(mw))
   }
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "cors"))]
-  pub fn with_cors_origin<F: Fn(&str, &Request) -> bool + Send + Sync + 'static>(self, cfg: crate::middleware::cors::CorsConfig, predicate: F) -> Res<Self> {
-    Ok(self.middleware(crate::middleware::cors::middleware_with_origin(cfg, predicate)?))
+  pub fn with_cors_origin<F: Fn(&str, &Request) -> bool + Send + Sync + 'static>(mut self, cfg: crate::middleware::cors::CorsConfig, predicate: F) -> Res<Self> {
+    let mw = crate::middleware::cors::middleware_with_origin(cfg, predicate)?;
+    self.preflight_cors = Some(Arc::clone(&mw));
+    Ok(self.middleware(mw))
   }
 
   #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
@@ -227,7 +233,18 @@ impl RouteGroup {
     opts.merge_overrides(&o);
     opts.name = o.name;
     hooks.extend_from(&rh);
-    self.server.register_route_with_state(&self.ctx, m, join_prefix(&self.prefix, p.into().as_str()), wrap_with_hooks(cb, hooks), opts, self.state.clone())
+    self.server.register_route_with_state(
+      &self.ctx,
+      m,
+      join_prefix(&self.prefix, p.into().as_str()),
+      wrap_with_hooks(cb, hooks),
+      opts,
+      super::RouteExtras {
+        scoped_state: self.state.clone(),
+        #[cfg(feature = "cors")]
+        preflight_cors: self.preflight_cors.clone(),
+      },
+    )
   }
 
   impl_route_methods!(group);

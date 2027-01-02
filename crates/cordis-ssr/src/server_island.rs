@@ -3,7 +3,7 @@ use crate::{
   fragment::decode_postcard,
   html::Html,
   http::is_same_origin_path,
-  response::{NoncePolicy, RenderOptions, ResponseMeta},
+  response::{NoncePolicy, RenderOptions, ResponseMeta, SsrHeaderSink},
   stream::render_to_string_with_options,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -14,7 +14,7 @@ use chacha20poly1305::{
 use cordis_integrity::{FxHashMap, SymmetricKey, SymmetricKeyRing};
 use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
-use std::{borrow::Cow, fmt, future::Future, prelude::v1::*, sync::Arc};
+use std::{borrow::Cow, fmt, future::Future, prelude::v1::*, sync::Arc, time::Duration};
 
 /// Default same-origin endpoint prefix for deferred Server Islands.
 pub const DEFAULT_SERVER_ISLAND_BASE_PATH: &str = "/_server-islands";
@@ -28,28 +28,32 @@ pub type ServerIslandKey = SymmetricKey;
 /// Primary encryption key plus fallback decryption keys for zero-downtime Server Island key rotation.
 pub type ServerIslandKeyRing = SymmetricKeyRing;
 
-const ENVELOPE_VERSION_V1: u8 = 1;
 const ENVELOPE_VERSION: u8 = 2;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const OVERHEAD_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
 const V2_PLAIN_HEADER_LEN: usize = 8 + 4 + 4;
 const KEY_DOMAIN: &[u8] = b"cordis-ssr:server-island-key:v1";
-const AAD_PREFIX_V1: &[u8] = b"cordis-ssr:server-island:v1\0";
 const AAD_PREFIX_V2: &[u8] = b"cordis-ssr:server-island:v2\0";
 const MAX_ISLAND_NAME_LEN: usize = 128;
 const MAX_SLOTS_COUNT: usize = 64;
 
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 #[inline]
-pub(crate) fn now_epoch_secs() -> u64 {
-  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+pub(crate) fn try_now_epoch_secs() -> Result<u64, SsrError> {
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| SsrError::Codec("system clock before UNIX epoch".into()))
 }
 
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 #[inline]
-pub(crate) fn now_epoch_secs() -> u64 {
-  0
+pub(crate) fn try_now_epoch_secs() -> Result<u64, SsrError> {
+  Err(SsrError::Codec("non-WASI wasm32 has no wall clock; use decrypt_server_island_props_at with an explicit timestamp".into()))
+}
+
+#[inline]
+pub(crate) fn compute_expiry_secs(now_secs: u64, ttl: Duration) -> u64 {
+  let secs = ttl.as_secs().saturating_add(u64::from(ttl.subsec_nanos() > 0));
+  now_secs.saturating_add(secs)
 }
 
 #[inline]
@@ -175,51 +179,57 @@ pub(crate) fn encode_v2_plaintext(props: &[u8], slots: &[(String, String)], expi
   Ok(pt)
 }
 
+#[inline]
+fn take_bytes<'a>(rem: &mut &'a [u8], len: usize, err: &'static str) -> Result<&'a [u8], SsrError> {
+  let (head, tail) = rem.split_at_checked(len).ok_or_else(|| SsrError::Codec(err.into()))?;
+  *rem = tail;
+  Ok(head)
+}
+
+#[inline]
+fn take_u32_le(rem: &mut &[u8], err: &'static str) -> Result<u32, SsrError> {
+  let bytes: [u8; 4] = take_bytes(rem, 4, err)?.try_into().map_err(|_| SsrError::Codec(err.into()))?;
+  Ok(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn take_len_prefixed_utf8(rem: &mut &[u8], len_err: &'static str, body_err: &'static str, utf8_err: &'static str) -> Result<String, SsrError> {
+  let len = usize::try_from(take_u32_le(rem, len_err)?).map_err(|_| SsrError::Codec(body_err.into()))?;
+  let slice = take_bytes(rem, len, body_err)?;
+  std::str::from_utf8(slice).map(str::to_owned).map_err(|_| SsrError::Codec(utf8_err.into()))
+}
+
 fn decode_v2_plaintext(pt: &[u8], max_bytes: usize, now_secs: u64) -> Result<(Vec<u8>, ServerIslandSlots), SsrError> {
   if pt.len() < V2_PLAIN_HEADER_LEN {
     return Err(SsrError::Codec("truncated server island v2 payload".into()));
   }
-  let exp_secs = u64::from_le_bytes(pt[0..8].try_into().unwrap());
+  let mut rem = pt;
+  let exp_bytes: [u8; 8] = take_bytes(&mut rem, 8, "truncated server island v2 payload")?.try_into().map_err(|_| SsrError::Codec("truncated server island v2 payload".into()))?;
+  let exp_secs = u64::from_le_bytes(exp_bytes);
   if exp_secs != 0 && now_secs >= exp_secs {
     return Err(SsrError::Codec("server island token expired".into()));
   }
-  let props_len = u32::from_le_bytes(pt[8..12].try_into().unwrap()) as usize;
-  let props_end = 12usize.checked_add(props_len).ok_or_else(|| SsrError::Codec("corrupt server island props length".into()))?;
+  let props_len = usize::try_from(take_u32_le(&mut rem, "corrupt server island props length")?).map_err(|_| SsrError::Codec("corrupt server island props length".into()))?;
   if props_len > max_bytes {
     return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
   }
-  if props_end + 4 > pt.len() {
-    return Err(SsrError::Codec("corrupt server island props bounds".into()));
-  }
-  let props = pt[12..props_end].to_vec();
-  let slot_count = u32::from_le_bytes(pt[props_end..props_end + 4].try_into().unwrap()) as usize;
+  let props = take_bytes(&mut rem, props_len, "corrupt server island props bounds")?.to_vec();
+  let slot_count = usize::try_from(take_u32_le(&mut rem, "corrupt server island props bounds")?).map_err(|_| SsrError::Limit(format!("server island slots exceed max ({MAX_SLOTS_COUNT})")))?;
   if slot_count > MAX_SLOTS_COUNT {
     return Err(SsrError::Limit(format!("server island slots exceed max ({MAX_SLOTS_COUNT})")));
   }
-  let mut cursor = props_end + 4;
   let mut slots = Vec::with_capacity(slot_count);
   let mut payload_bytes = props_len;
   for _ in 0..slot_count {
-    if cursor + 4 > pt.len() {
-      return Err(SsrError::Codec("truncated server island slot name length".into()));
-    }
-    let klen = u32::from_le_bytes(pt[cursor..cursor + 4].try_into().unwrap()) as usize;
-    cursor += 4;
-    let kend = cursor.checked_add(klen).filter(|&e| e + 4 <= pt.len()).ok_or_else(|| SsrError::Codec("truncated server island slot name".into()))?;
-    let name = std::str::from_utf8(&pt[cursor..kend]).map_err(|_| SsrError::Codec("non-utf8 server island slot name".into()))?.to_owned();
-    cursor = kend;
-    let vlen = u32::from_le_bytes(pt[cursor..cursor + 4].try_into().unwrap()) as usize;
-    cursor += 4;
-    let vend = cursor.checked_add(vlen).filter(|&e| e <= pt.len()).ok_or_else(|| SsrError::Codec("truncated server island slot html".into()))?;
-    let html = std::str::from_utf8(&pt[cursor..vend]).map_err(|_| SsrError::Codec("non-utf8 server island slot html".into()))?.to_owned();
-    cursor = vend;
-    payload_bytes = payload_bytes.saturating_add(klen).saturating_add(vlen);
+    let name = take_len_prefixed_utf8(&mut rem, "truncated server island slot name length", "truncated server island slot name", "non-utf8 server island slot name")?;
+    let html = take_len_prefixed_utf8(&mut rem, "truncated server island slot html", "truncated server island slot html", "non-utf8 server island slot html")?;
+    payload_bytes = payload_bytes.saturating_add(name.len()).saturating_add(html.len());
     if payload_bytes > max_bytes {
       return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
     }
     slots.push((name, html));
   }
-  if cursor != pt.len() {
+  if !rem.is_empty() {
     return Err(SsrError::Codec("trailing bytes in server island v2 payload".into()));
   }
   Ok((props, ServerIslandSlots { slots }))
@@ -272,23 +282,16 @@ pub fn decrypt_server_island_payload_at(ring: &SymmetricKeyRing, island_name: &s
   if raw.len() < OVERHEAD_LEN {
     return Err(SsrError::Codec("truncated server island props envelope".into()));
   }
-  let ver = raw[0];
-  let aad_prefix = match ver {
-    ENVELOPE_VERSION => AAD_PREFIX_V2,
-    ENVELOPE_VERSION_V1 => AAD_PREFIX_V1,
-    _ => return Err(SsrError::Codec("unsupported server island props version".into())),
-  };
-  let plain_len = raw.len() - OVERHEAD_LEN;
-  if ver == ENVELOPE_VERSION_V1 && plain_len > max_bytes {
-    return Err(SsrError::Limit(format!("server island props exceed max ({max_bytes}) bytes")));
+  if raw[0] != ENVELOPE_VERSION {
+    return Err(SsrError::Codec("unsupported server island props version".into()));
   }
   let nonce = Nonce::from_slice(&raw[1..1 + NONCE_LEN]);
   let ct = &raw[1 + NONCE_LEN..];
-  let aad = build_aad(aad_prefix, island_name);
+  let aad = build_aad(AAD_PREFIX_V2, island_name);
   for key in ring.iter() {
     let cipher = derive_aead_cipher(key);
     if let Ok(pt) = cipher.decrypt(nonce, Payload { msg: ct, aad: &aad }) {
-      return if ver == ENVELOPE_VERSION { decode_v2_plaintext(&pt, max_bytes, now_epoch_secs) } else { Ok((pt, ServerIslandSlots::default())) };
+      return decode_v2_plaintext(&pt, max_bytes, now_epoch_secs);
     }
   }
   Err(SsrError::Codec("invalid or undecryptable server island props".into()))
@@ -302,16 +305,27 @@ pub fn decrypt_server_island_props_at(ring: &SymmetricKeyRing, island_name: &str
 /// Decrypts and authenticates a base64url Server Island props token across `ring` (primary
 /// then fallback keys), verifying the format version, expiry, `island_name` AAD, and `max_bytes` bound.
 pub fn decrypt_server_island_props(ring: &SymmetricKeyRing, island_name: &str, token: &str, max_bytes: usize) -> Result<Vec<u8>, SsrError> {
-  decrypt_server_island_props_at(ring, island_name, token, max_bytes, now_epoch_secs())
+  decrypt_server_island_props_at(ring, island_name, token, max_bytes, try_now_epoch_secs()?)
 }
 
 type ServerIslandHandler = Arc<dyn Fn(&[u8], usize, ServerIslandSlots, ResponseMeta) -> BoxFuture<'static, Result<Html, SsrError>> + Send + Sync>;
 
-/// Rendered Server Island HTML fragment along with its per-island [`ResponseMeta`].
+/// Rendered Server Island HTML fragment along with its per-island [`ResponseMeta`] and CSP nonce metadata.
 #[derive(Debug, Clone)]
 pub struct ServerIslandResponse {
   pub html: String,
   pub meta: ResponseMeta,
+  pub nonce: Option<String>,
+  pub nonce_policy: NoncePolicy,
+}
+
+impl ServerIslandResponse {
+  /// Applies the island's [`ResponseMeta`] and HTML security headers (including CSP) to `sink`.
+  pub fn apply_response_headers_to(&self, sink: &mut (impl SsrHeaderSink + ?Sized)) {
+    let mut opts = RenderOptions::new().with_nonce_policy(self.nonce_policy).with_response_meta(self.meta.clone());
+    opts.nonce = self.nonce.clone();
+    opts.apply_response_headers_to(sink);
+  }
 }
 
 /// Framework-agnostic O(1) registry for deferred Server Island handlers.
@@ -424,19 +438,24 @@ impl ServerIslandRegistry {
     };
     let keys = self.keys.as_ref().or(opts.server_island_keys.as_ref());
     let (raw_props, slots) = match (keys, encrypted_props.filter(|s| !s.is_empty())) {
-      (Some(ring), Some(token)) => decrypt_server_island_payload_at(ring, name, token, self.max_props_bytes, now_epoch_secs())?,
+      (Some(ring), Some(token)) => decrypt_server_island_payload_at(ring, name, token, self.max_props_bytes, try_now_epoch_secs()?)?,
       (Some(_), None) => return Err(SsrError::Codec("missing server island capability token".into())),
       (None, Some(_)) => return Err(SsrError::Codec("server island keys not configured".into())),
       (None, None) => (Vec::new(), ServerIslandSlots::default()),
     };
+    let mut req_opts = opts.clone();
+    if req_opts.nonce.is_none() {
+      req_opts.nonce = req_opts.try_resolve_nonce()?;
+    } else {
+      req_opts.validate_nonce()?;
+    }
     let meta = ResponseMeta::new();
     let html_node = handler(&raw_props, self.max_props_bytes, slots, meta.clone()).await?;
-    let mut req_opts = opts.clone();
     req_opts.response = meta.clone();
     if req_opts.server_island_keys.is_none() {
       req_opts.server_island_keys = self.keys.clone();
     }
     let html = render_to_string_with_options(html_node, &req_opts).await?;
-    Ok(ServerIslandResponse { html, meta })
+    Ok(ServerIslandResponse { html, meta, nonce: req_opts.nonce, nonce_policy: req_opts.nonce_policy })
   }
 }

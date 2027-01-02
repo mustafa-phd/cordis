@@ -179,11 +179,11 @@ mod native {
   }
 
   pub fn register(ctx: &cordis_core::Context, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
-    register_scoped(ctx, super::super::resolve_server_prefix(ctx), cfg)
+    register_scoped(ctx, super::super::resolve_scope_prefix(ctx, None), cfg)
   }
 
   pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: EtagConfig) -> crate::Res<std::sync::Arc<crate::ServerHookHandle>> {
-    register_scoped(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), cfg)
+    register_scoped(ctx, super::super::resolve_scope_prefix(ctx, Some(prefix.as_ref())), cfg)
   }
 }
 

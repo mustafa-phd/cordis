@@ -426,7 +426,7 @@ mod native {
   pub fn register_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, cfg: RateLimitConfig, extractor: E, skip: S,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_scoped(ctx, super::super::resolve_server_prefix(ctx), cfg, extractor, skip)
+    register_scoped(ctx, super::super::resolve_scope_prefix(ctx, None), cfg, extractor, skip)
   }
   pub fn register_prefix(ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
     let extractor = ClientIpKeyExtractor::with_policy(&cfg.trust_proxy, cfg.forwarded_headers);
@@ -435,7 +435,7 @@ mod native {
   pub fn register_prefix_with<E: KeyExtractor, S: Fn(&crate::Request) -> bool + Send + Sync + 'static>(
     ctx: &cordis_core::Context, prefix: impl AsRef<str>, cfg: RateLimitConfig, extractor: E, skip: S,
   ) -> Result<cordis_core::Disposable, crate::ServerError> {
-    register_scoped(ctx, super::super::combine_server_prefix(ctx, prefix.as_ref()), cfg, extractor, skip)
+    register_scoped(ctx, super::super::resolve_scope_prefix(ctx, Some(prefix.as_ref())), cfg, extractor, skip)
   }
 }
 #[cfg(not(target_arch = "wasm32"))]

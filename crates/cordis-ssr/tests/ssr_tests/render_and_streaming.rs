@@ -12624,3 +12624,147 @@ async fn island_runtime_reconnect_async_dynamic_import_and_observer_lifecycle() 
     &[("CORDIS_RUNTIME_JS", extract_script(&html))],
   );
 }
+
+#[tokio::test]
+async fn suspense_list_forwards_backwards_together_and_unrelated_sections() {
+  use cordis_ssr::{RevealOrder, SuspenseListTail, suspense_list};
+  use futures_util::StreamExt;
+
+  // 1. Forwards: unrelated section streams immediately; list items held until earlier items resolve, then revealed in document order.
+  let (tx_u, rx_u) = tokio::sync::oneshot::channel::<()>();
+  let (tx0, rx0) = tokio::sync::oneshot::channel::<()>();
+  let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+  let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+  let tree = doc(
+    [h("title").text("List")],
+    [
+      suspense("fb-u", async move {
+        let _ = rx_u.await;
+        h("p").text("UNRELATED")
+      }),
+      suspense_list(
+        RevealOrder::Forwards,
+        None,
+        [
+          suspense("fb-0", async move {
+            let _ = rx0.await;
+            h("p").text("ITEM-0")
+          }),
+          suspense("fb-1", async move {
+            let _ = rx1.await;
+            h("p").text("ITEM-1")
+          }),
+          suspense("fb-2", async move {
+            let _ = rx2.await;
+            h("p").text("ITEM-2")
+          }),
+        ],
+      ),
+    ],
+  );
+  let mut stream = render_stream_with_options(tree, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let shell = stream.next().await.expect("shell").expect("shell ok");
+  assert!(shell.contains("fb-u") && shell.contains("fb-0") && shell.contains("fb-1") && shell.contains("fb-2"));
+
+  // Unrelated section resolves while all list items are still pending -> streams immediately.
+  let _ = tx_u.send(());
+  let c_u = stream.next().await.expect("unrelated chunk").expect("ok");
+  assert!(c_u.contains("UNRELATED") && !c_u.contains("ITEM-"));
+
+  // Resolve item 2 and item 1 out of order -> neither is emitted yet; resolve item 0 -> all 3 emit in order 0, 1, 2.
+  let _ = tx2.send(());
+  let _ = tx1.send(());
+  tokio::task::yield_now().await;
+  assert!(futures_util::FutureExt::now_or_never(stream.next()).is_none(), "forwards list must hold items 1 and 2 until item 0 resolves");
+
+  let _ = tx0.send(());
+  let mut rest = String::new();
+  while let Some(c) = stream.next().await {
+    rest.push_str(&c.expect("chunk ok"));
+  }
+  let p0 = rest.find("ITEM-0").expect("ITEM-0");
+  let p1 = rest.find("ITEM-1").expect("ITEM-1");
+  let p2 = rest.find("ITEM-2").expect("ITEM-2");
+  assert!(p0 < p1 && p1 < p2, "Forwards must reveal 0 < 1 < 2, got: {rest}");
+
+  // 2. Backwards: items 0 and 1 held until item 2 resolves, then revealed in reverse order 2, 1, 0.
+  let (tx0, rx0) = tokio::sync::oneshot::channel::<()>();
+  let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+  let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+  let bw_tree = suspense_list(
+    RevealOrder::Backwards,
+    Some(SuspenseListTail::Collapsed),
+    [
+      suspense("fb-0", async move {
+        let _ = rx0.await;
+        h("p").text("BW-0")
+      }),
+      suspense("fb-1", async move {
+        let _ = rx1.await;
+        h("p").text("BW-1")
+      }),
+      suspense("fb-2", async move {
+        let _ = rx2.await;
+        h("p").text("BW-2")
+      }),
+    ],
+  );
+  let mut bw_stream = render_stream_with_options(bw_tree, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let bw_shell = bw_stream.next().await.expect("bw shell").expect("ok");
+  assert!(!bw_shell.contains("fb-0") && !bw_shell.contains("fb-1") && bw_shell.contains("fb-2"), "Backwards+Collapsed must show only last fallback: {bw_shell}");
+
+  let _ = tx0.send(());
+  let _ = tx1.send(());
+  tokio::task::yield_now().await;
+  assert!(futures_util::FutureExt::now_or_never(bw_stream.next()).is_none(), "Backwards must hold 0 and 1 until 2 resolves");
+
+  let _ = tx2.send(());
+  let mut bw_rest = String::new();
+  while let Some(c) = bw_stream.next().await {
+    bw_rest.push_str(&c.expect("ok"));
+  }
+  let b2 = bw_rest.find("BW-2").expect("BW-2");
+  let b1 = bw_rest.find("BW-1").expect("BW-1");
+  let b0 = bw_rest.find("BW-0").expect("BW-0");
+  assert!(b2 < b1 && b1 < b0, "Backwards must reveal 2 < 1 < 0, got: {bw_rest}");
+
+  // 3. Together + Hidden tail: no fallbacks shown; all items held until all resolve.
+  let (tx0, rx0) = tokio::sync::oneshot::channel::<()>();
+  let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+  let tg_tree = suspense_list(
+    RevealOrder::Together,
+    Some(SuspenseListTail::Hidden),
+    [
+      suspense("fb-0", async move {
+        let _ = rx0.await;
+        h("p").text("TG-0")
+      }),
+      suspense("fb-1", async move {
+        let _ = rx1.await;
+        h("p").text("TG-1")
+      }),
+    ],
+  );
+  let mut tg_stream = render_stream_with_options(tg_tree, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let tg_shell = tg_stream.next().await.expect("tg shell").expect("ok");
+  assert!(!tg_shell.contains("fb-0") && !tg_shell.contains("fb-1"), "Hidden tail must suppress all fallbacks: {tg_shell}");
+
+  let _ = tx0.send(());
+  tokio::task::yield_now().await;
+  assert!(futures_util::FutureExt::now_or_never(tg_stream.next()).is_none(), "Together must hold item 0 until item 1 resolves");
+
+  let _ = tx1.send(());
+  let tg_chunk = tg_stream.next().await.expect("together chunk").expect("ok");
+  assert!(tg_chunk.contains("TG-0") && tg_chunk.contains("TG-1"), "Together must reveal both items together: {tg_chunk}");
+  assert!(tg_stream.next().await.is_none());
+
+  // 4. Forwards + Collapsed tail + render_to_string compatibility.
+  let collapsed_tree = suspense_list(RevealOrder::Forwards, Some(SuspenseListTail::Collapsed), [suspense("fb-first", async { h("p").text("A") }), suspense("fb-second", async { h("p").text("B") })]);
+  let mut col_stream = render_stream_with_options(collapsed_tree, RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled));
+  let col_shell = col_stream.next().await.expect("shell").expect("ok");
+  assert!(col_shell.contains("fb-first") && !col_shell.contains("fb-second"), "Forwards+Collapsed must show only first fallback: {col_shell}");
+
+  let sync_out =
+    render_to_string(suspense_list(RevealOrder::Together, Some(SuspenseListTail::Hidden), [suspense("fb", async { h("span").text("X") }), suspense("fb", async { h("span").text("Y") })])).await;
+  assert_eq!(sync_out, "<span>X</span><span>Y</span>");
+}

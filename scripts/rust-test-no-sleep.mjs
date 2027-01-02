@@ -205,7 +205,8 @@ for (const file of files) {
     if (/(?<![\w.])sleep\s*\(/.test(line) && !/\bfn\s+sleep\s*\(/.test(line)) {
       const isNonTokioSleep =
         /\bthread::sleep\s*\(/.test(line) ||
-        (/(?:\w+::)+sleep\s*\(/.test(line) && !/(?:^|[^\w:])(?:tokio::)?time::sleep\s*\(/.test(line))
+        (/(?:\w+::)+sleep\s*\(/.test(line) &&
+          !/(?:^|[^\w:])(?:tokio::)?time::sleep\s*\(/.test(line))
       if (isNonTokioSleep || !pausedOnLine) {
         bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
       }
@@ -217,7 +218,8 @@ for (const file of files) {
       (/(?:tokio::)?time::interval\s*\(/.test(line) ||
         (/(?<![\w.])interval_at\s*\(/.test(line) && !/\bfn\s+interval_at\s*\(/.test(line))) &&
       !inPollUntilOnLine
-    const hasSleepUntil = /(?<![\w.])sleep_until\s*\(/.test(line) && !/\bfn\s+sleep_until\s*\(/.test(line)
+    const hasSleepUntil =
+      /(?<![\w.])sleep_until\s*\(/.test(line) && !/\bfn\s+sleep_until\s*\(/.test(line)
     if ((hasInterval || hasSleepUntil) && !pausedOnLine) {
       bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
     }

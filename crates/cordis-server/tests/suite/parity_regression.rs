@@ -1,8 +1,15 @@
+#[cfg(feature = "forwarded")]
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use cordis_core::Context;
-use cordis_server::{Headers, Request, Server, ServerConfig, ServerIntercept};
+#[cfg(feature = "forwarded")]
+use cordis_server::Headers;
+#[cfg(any(feature = "forwarded", feature = "acl"))]
+use cordis_server::Request;
+#[cfg(feature = "acl")]
+use cordis_server::ServerIntercept;
+use cordis_server::{Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
@@ -313,4 +320,95 @@ async fn builtin_middleware_scoping_route_group_prefix_and_server_intercept() {
   assert_eq!(r_open2.header("etag"), None);
 
   dispose(&ctx).await;
+}
+
+#[cfg(feature = "cors")]
+#[tokio::test]
+async fn route_group_with_cors_handles_preflight_options_for_allowed_and_disallowed_origins() {
+  use cordis_server::middleware::cors::{CorsConfig, OriginPolicy};
+
+  let (ctx, srv) = start_no_comp().await;
+  let api = srv.group(&ctx, "/cors-api").with_cors(CorsConfig { origin: OriginPolicy::Exact("https://app.test".into()), ..CorsConfig::default() }).unwrap();
+  api
+    .post_async("/items", |_req, res| async move {
+      res.text("created");
+      Ok(())
+    })
+    .unwrap();
+
+  let dyn_api = srv.group(&ctx, "/dyn-cors").with_cors_origin(CorsConfig::default(), |origin, _req| origin == "https://partner.test").unwrap();
+  dyn_api
+    .get_async("/data", |_req, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  text_route(&srv, &ctx, "GET", "/plain", "plain");
+
+  // Allowed preflight OPTIONS on RouteGroup::with_cors -> 204 with CORS headers.
+  let ok_pre = send(&srv, TestRequest::new("OPTIONS", "/cors-api/items").header("origin", "https://app.test").header("access-control-request-method", "POST")).await;
+  assert_eq!(ok_pre.status(), 204);
+  assert_eq!(ok_pre.header("access-control-allow-origin").as_deref(), Some("https://app.test"));
+  assert!(ok_pre.header("access-control-allow-methods").is_some());
+
+  // Disallowed preflight OPTIONS on RouteGroup::with_cors -> 403 without ACAO.
+  let bad_pre = send(&srv, TestRequest::new("OPTIONS", "/cors-api/items").header("origin", "https://evil.test").header("access-control-request-method", "POST")).await;
+  assert_eq!(bad_pre.status(), 403);
+  assert_eq!(bad_pre.header("access-control-allow-origin"), None);
+
+  // RouteGroup::with_cors_origin preflight OPTIONS.
+  let dyn_ok = send(&srv, TestRequest::new("OPTIONS", "/dyn-cors/data").header("origin", "https://partner.test").header("access-control-request-method", "GET")).await;
+  assert_eq!(dyn_ok.status(), 204);
+  assert_eq!(dyn_ok.header("access-control-allow-origin").as_deref(), Some("https://partner.test"));
+
+  let dyn_bad = send(&srv, TestRequest::new("OPTIONS", "/dyn-cors/data").header("origin", "https://other.test").header("access-control-request-method", "GET")).await;
+  assert_eq!(dyn_bad.status(), 403);
+
+  // Route without CORS still gets normal 204 + Allow header without CORS headers.
+  let plain_opt = send(&srv, TestRequest::new("OPTIONS", "/plain").header("origin", "https://app.test").header("access-control-request-method", "GET")).await;
+  assert_eq!(plain_opt.status(), 204);
+  assert!(plain_opt.header("allow").is_some());
+  assert_eq!(plain_opt.header("access-control-allow-origin"), None);
+
+  dispose(&ctx).await;
+}
+
+#[tokio::test]
+async fn server_start_with_prebound_tcp_and_unix_listeners() {
+  // 1. Pre-bound TCP listener.
+  let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let expected_addr = tcp_listener.local_addr().unwrap();
+  let ctx = Context::new();
+  let srv = Server::start_with_tcp_listener(&ctx, ServerConfig::default(), tcp_listener).await.unwrap();
+  assert_eq!(srv.port(), expected_addr.port());
+  assert_eq!(srv.local_addr(), Some(expected_addr));
+  text_route(&srv, &ctx, "GET", "/hello", "prebound-tcp");
+  let res = send_get(&srv, "/hello").await;
+  assert_eq!(res.status(), 200);
+  assert_eq!(res.text(), "prebound-tcp");
+  dispose(&ctx).await;
+
+  // 2. Pre-bound Unix listener (Unix only) must serve requests and NOT unlink the socket on close.
+  #[cfg(unix)]
+  {
+    let sock_path = std::env::temp_dir().join(format!("cordis-prebound-{}-{}.sock", std::process::id(), expected_addr.port()));
+    let _ = std::fs::remove_file(&sock_path);
+    let unix_listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let uctx = Context::new();
+    let usrv = Server::start_with_unix_listener(&uctx, ServerConfig::default(), unix_listener).await.unwrap();
+    assert_eq!(usrv.unix_socket(), sock_path.to_str());
+    text_route(&usrv, &uctx, "GET", "/unix", "prebound-unix");
+
+    let mut stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    stream.write_all(b"GET /unix HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut raw = Vec::new();
+    timed(stream.read_to_end(&mut raw), "pre-bound unix response").await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected unix response: {text}");
+    assert!(text.ends_with("prebound-unix"), "unexpected unix body: {text}");
+
+    dispose(&uctx).await;
+    let _ = std::fs::remove_file(&sock_path);
+  }
 }

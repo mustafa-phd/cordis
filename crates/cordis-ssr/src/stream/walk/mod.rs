@@ -2,19 +2,19 @@ mod emit;
 mod modes;
 
 pub(super) use emit::{alloc_slot_id, deferred_entry_bytes, emit_slot_marker, initial_capacity, push_segs_front, segs_bytes, shell_bytes, take_single_html_tagged, write_one_elem_attr};
-pub(super) use modes::{BufferedWalk, OooWalk, TmplSink, WalkMode, WithTmpl};
+pub(super) use modes::{BufferedWalk, OooWalk, SuspenseListGroup, TmplSink, WalkMode, WithTmpl};
 
 use super::{AttrCollector, REC_WALK_DEPTH, limit_err};
 use crate::{
   error::SsrError,
   escape::write_escaped_text,
   head::{HeadCollector, HeadKeySet},
-  html::{Attrs, ClientDirective, DeferredPayload, Html},
+  html::{Attrs, ClientDirective, DeferredPayload, Html, RevealOrder, SuspenseListTail},
   http::is_same_origin_path,
   response::RenderOptions,
   sanitize::{TagFlag, TagFlags, sanitize_precedence},
   scan::{Html5Op, Html5Scanner, Html5State},
-  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, encrypt_server_island_payload, encrypted_server_island_payload_len, now_epoch_secs, resolve_server_island_endpoint},
+  server_island::{DEFAULT_SERVER_ISLAND_BASE_PATH, compute_expiry_secs, encrypt_server_island_payload, encrypted_server_island_payload_len, resolve_server_island_endpoint, try_now_epoch_secs},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cordis_integrity::{SymmetricKey, ascii::push_u64};
@@ -180,6 +180,7 @@ struct WalkCtx<'a, M, T, const WITH_OPTS: bool> {
   tmpl_depth: usize,
   ctx_elem_depth: usize,
   saw_raw: bool,
+  hide_suspense_fallback: bool,
 }
 impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPTS> {
   #[inline(always)]
@@ -243,6 +244,17 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
     self.walk_node(child, depth - 1);
     if depth == 1 && self.stack.len() > base {
       self.drain_stack(base);
+    }
+  }
+  fn walk_subtree(&mut self, child: Html, depth: usize) {
+    if depth > 0 {
+      self.walk_child(child, depth);
+    } else {
+      let base = self.stack.len();
+      self.walk_node(child, 0);
+      if self.stack.len() > base {
+        self.drain_stack(base);
+      }
     }
   }
   #[inline(always)]
@@ -496,7 +508,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
           let raw_slots = std::mem::take(&mut island.slots);
           rendered_slots.reserve(raw_slots.len());
           for (slot_name, slot_node) in raw_slots {
-            match render_static_slot_html(slot_node, self.budget) {
+            let slot_base = self.budget.base_bytes.saturating_add(self.out.len()).saturating_add(slot_payload_bytes);
+            match render_static_slot_html(slot_node, self.budget, slot_base) {
               Ok(html) => {
                 slot_payload_bytes = slot_payload_bytes.saturating_add(8).saturating_add(slot_name.len()).saturating_add(html.len());
                 rendered_slots.push((slot_name.into_owned(), html));
@@ -521,7 +534,16 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
             self.budget.err.get_or_insert_with(|| SsrError::Codec("server island props require server_island_keys on RenderOptions".into()));
             return;
           };
-          let exp_secs = self.budget.server_island_ttl.map(|ttl| now_epoch_secs().saturating_add(ttl.as_secs()));
+          let exp_secs = match self.budget.server_island_ttl {
+            Some(ttl) => match try_now_epoch_secs() {
+              Ok(now) => Some(compute_expiry_secs(now, ttl)),
+              Err(e) => {
+                self.budget.err.get_or_insert(e);
+                return;
+              }
+            },
+            None => None,
+          };
           match encrypt_server_island_payload(key, &island.name, &island.props, &rendered_slots, exp_secs) {
             Ok(tok) => Some(tok),
             Err(e) => {
@@ -549,7 +571,15 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
       }
       Html::Suspense(_, _, _) | Html::Blocking(_, _) => {
         let (fb, e, c) = match &mut node {
-          Html::Suspense(fb, e, c) => (Some(std::mem::replace(fb.as_mut(), Html::Empty)), e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
+          Html::Suspense(fb, e, c) => {
+            let fallback = if self.hide_suspense_fallback {
+              let _ = std::mem::replace(fb.as_mut(), Html::Empty);
+              Html::Empty
+            } else {
+              std::mem::replace(fb.as_mut(), Html::Empty)
+            };
+            (Some(fallback), e.take(), std::mem::replace(c, Box::pin(std::future::pending())))
+          }
           Html::Blocking(e, c) => (None, e.take(), std::mem::replace(c, Box::pin(std::future::pending()))),
           _ => return,
         };
@@ -557,6 +587,36 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
         if let Some((fb_node, slot_id)) = self.mode.on_async((fb, e), c, self.out, &mut self.tmpl, self.budget, track_ctx) {
           self.walk_single_scoped(fb_node, depth, slot_id.map(Frame::EndSlot));
         }
+      }
+      Html::SuspenseList(order, tail, items) => {
+        let (order, tail, items) = (*order, *tail, std::mem::take(items));
+        if !self.mode.is_ooo_list_mode() {
+          self.walk_list(items, depth);
+          return;
+        }
+        let pend_start = self.mode.pend_slot_count();
+        let prev_hide = self.hide_suspense_fallback;
+        let visible_idx = match tail {
+          Some(SuspenseListTail::Collapsed) => match order {
+            RevealOrder::Backwards => items.iter().rposition(contains_suspense),
+            RevealOrder::Forwards | RevealOrder::Together => items.iter().position(contains_suspense),
+          },
+          _ => None,
+        };
+        for (idx, item) in items.into_iter().enumerate() {
+          self.hide_suspense_fallback = match tail {
+            None => prev_hide,
+            Some(SuspenseListTail::Hidden) => true,
+            Some(SuspenseListTail::Collapsed) => prev_hide || visible_idx != Some(idx),
+          };
+          self.walk_subtree(item, depth);
+          if self.budget.err.is_some() {
+            self.hide_suspense_fallback = prev_hide;
+            return;
+          }
+        }
+        self.hide_suspense_fallback = prev_hide;
+        self.mode.record_suspense_list(order, pend_start);
       }
       Html::Postponed(key, fb, e) => {
         let (key, fb, e) = (std::mem::take(key), std::mem::replace(fb.as_mut(), Html::Empty), e.take());
@@ -576,7 +636,8 @@ impl<M: WalkMode, T: TmplSink, const WITH_OPTS: bool> WalkCtx<'_, M, T, WITH_OPT
 pub(super) fn walk_with_sink<I: IntoIterator<Item = Html>, M: WalkMode, T: TmplSink, const WITH_OPTS: bool>(
   nodes: I, out: &mut String, has_island: &mut bool, (nonce, require_nonce): (Option<&str>, bool), budget: &mut WalkBudget, mode: &mut M, tmpl: T,
 ) {
-  let mut ctx = WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, require_nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false };
+  let mut ctx =
+    WalkCtx::<M, T, WITH_OPTS> { out, mode, tmpl, has_island, nonce, require_nonce, budget, stack: Vec::new(), tmpl_depth: 0, ctx_elem_depth: 0, saw_raw: false, hide_suspense_fallback: false };
   for node in nodes {
     ctx.walk_node(node, REC_WALK_DEPTH);
     if ctx.budget.err.is_some() {
@@ -633,11 +694,36 @@ impl WalkMode for StaticSlotMode {
   }
 }
 
-fn render_static_slot_html(node: Html, parent_budget: &WalkBudget) -> Result<String, SsrError> {
+fn contains_suspense(root: &Html) -> bool {
+  let mut stack = vec![root];
+  while let Some(node) = stack.pop() {
+    match node {
+      Html::Suspense(..) => return true,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) | Html::SuspenseList(_, _, ch) => stack.extend(ch.iter()),
+      Html::Island(i) => {
+        if matches!(i.directive, Some(ClientDirective::Only(_))) {
+          if let Some(fb) = i.fallback.as_ref() {
+            stack.push(fb);
+          }
+        } else {
+          stack.push(&i.child);
+        }
+      }
+      Html::ServerIsland(i) => {
+        stack.push(&i.fallback);
+        stack.extend(i.slots.iter().map(|(_, h)| h));
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn render_static_slot_html(node: Html, parent_budget: &WalkBudget, base_bytes: usize) -> Result<String, SsrError> {
   let mut out = String::with_capacity(initial_capacity(&node));
   let mut has_island = false;
   let mut mode = StaticSlotMode;
-  let mut slot_budget = parent_budget.child_budget(0);
+  let mut slot_budget = parent_budget.child_budget(base_bytes);
   walk_with_sink::<_, _, _, false>(std::iter::once(node), &mut out, &mut has_island, (None, false), &mut slot_budget, &mut mode, ());
   slot_budget.check_err()?;
   Ok(out)

@@ -39,10 +39,11 @@ pub use fragment::{decode_postcard, is_safe_head_element, render_head_elements};
 pub use head::{DEFAULT_MAX_HEAD_ELEMENTS, MAX_HEAD_COLLECT_DEPTH, PageInfo, RenderHead};
 #[cfg(feature = "runtime")]
 pub use html::{
-  ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, ServerIsland, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset, defer_bytes, defer_payload,
-  defer_postcard, document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module, preinit_module_with_options, preinit_script,
-  preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw, server_island, style, suspense, title,
-  try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_server_island, try_suspense, try_suspense_with_fallback, verified_chunk,
+  ClientDirective, DeferredPayload, Html, IntoHtml, Island, ResourceHintOptions, RevealOrder, ServerIsland, SuspenseListTail, TemplateChunkFlags, VerifiedHtmlChunk, blocking, body_attrs, charset,
+  defer_bytes, defer_payload, defer_postcard, document, fragment, h, head, html_attrs, island, meta, postpone, postpone_with_fallback, preconnect, prefetch_dns, preinit_module,
+  preinit_module_with_options, preinit_script, preinit_script_with_options, preinit_style, preinit_style_with_options, preload, preload_module, preload_module_with_options, preload_with_options, raw,
+  server_island, style, suspense, suspense_list, title, try_blocking, try_blocking_with_fallback, try_defer_bytes, try_defer_payload, try_defer_postcard, try_server_island, try_suspense,
+  try_suspense_with_fallback, verified_chunk,
 };
 #[cfg(all(feature = "runtime", feature = "json"))]
 pub use html::{defer_json, try_defer_json};

@@ -16,12 +16,21 @@ pub(super) struct RouteEntry {
   pub(super) handler: HttpMiddleware,
   pub(super) scoped_state: Option<Arc<AppStateMap>>,
   pub(super) static_step: Arc<RouteStep>,
+  #[cfg(feature = "cors")]
+  pub(super) preflight_cors: Option<HttpMiddleware>,
 }
 
 impl RouteEntry {
-  pub(super) fn new(desc: Arc<RouteDescriptor>, handler: HttpMiddleware, scoped_state: Option<Arc<AppStateMap>>) -> Arc<Self> {
+  pub(super) fn new(desc: Arc<RouteDescriptor>, handler: HttpMiddleware, scoped_state: Option<Arc<AppStateMap>>, #[cfg(feature = "cors")] preflight_cors: Option<HttpMiddleware>) -> Arc<Self> {
     let static_step = RouteStep::new(None, Some(Arc::clone(&desc)), scoped_state.clone());
-    Arc::new(Self { desc, handler, scoped_state, static_step })
+    Arc::new(Self {
+      desc,
+      handler,
+      scoped_state,
+      static_step,
+      #[cfg(feature = "cors")]
+      preflight_cors,
+    })
   }
 }
 
@@ -109,6 +118,8 @@ pub(super) struct ServerFlags {
   pub(super) has_route_timeout_override: AtomicBool,
   #[cfg(feature = "acl")]
   pub(super) has_route_host_acl: AtomicBool,
+  #[cfg(feature = "cors")]
+  pub(super) has_route_cors: AtomicBool,
   pub(super) dispatch_dirty: AtomicBool,
 }
 

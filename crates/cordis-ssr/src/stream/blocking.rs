@@ -45,7 +45,7 @@ async fn resolve_blocking_wave(pending: Vec<BlockingPendItem>, opts: &RenderOpti
 }
 fn visit_html_children_mut<'a>(node: &'a mut Html, mut f: impl FnMut(&'a mut Html, bool) -> bool) -> bool {
   match node {
-    Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => ch.iter_mut().all(|c| f(c, false)),
+    Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) | Html::SuspenseList(_, _, ch) => ch.iter_mut().all(|c| f(c, false)),
     Html::Island(i) => if matches!(i.directive, Some(ClientDirective::Only(_))) { i.fallback.as_mut() } else { Some(&mut i.child) }.is_none_or(|c| f(c, false)),
     Html::ServerIsland(i) => f(&mut i.fallback, false) && i.slots.iter_mut().all(|(_, h)| f(h, false)),
     Html::Suspense(fb, err_fb, _) | Html::Postponed(_, fb, err_fb) => f(fb, true) && err_fb.as_mut().is_none_or(|e| f(e, true)),
